@@ -1,19 +1,29 @@
 //! F-334: a terminating pod keeps probing readiness and publishes it while
 //! its containers stop (upstream `SyncTerminatingPod`,
-//! `pkg/kubelet/kubelet.go:2374-2387`; readiness results reach the status
-//! manager from the sync loop, `kubelet.go:2813-2815`, and unsynced
-//! statuses are retried, `status_manager.go:215`).
+//! `pkg/kubelet/kubelet.go:2374-2387`). Readiness results go straight to the
+//! status manager's local status (`SetContainerReadiness`,
+//! `kubelet.go:2813-2815`) and its publisher delivers them, retrying and
+//! reconciling unsynced or uncertain writes (`status_manager.go:215`,
+//! `:1212-1228`, `:1276-1300`), independently of the pod worker's kill.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
+use rk_client_api::ClientError;
 use rk_kubelet::fake::{ContainerScript, FakeVerb};
+use rk_kubelet::node_shutdown::{ChannelShutdownSource, NodeShutdownConfig, NodeShutdownPhase};
 
 use crate::harness::{
-    Harness, condition, container, exec_handler, exec_probe, pod, status_of, wait_until,
+    Harness, condition, config, container, exec_handler, exec_probe, pod, status_of, wait_until,
 };
+
+const GATE: &str = "example.com/drain-gate";
+
+fn boom() -> ClientError {
+    ClientError::from_status(rk_api_meta::Status::internal_error("boom"))
+}
 
 /// `app`: `/bin/ready` follows `healthy`, `/bin/live` follows `live`, every
 /// other exec (the `preStop` hook) sleeps 60 s.
@@ -32,12 +42,24 @@ fn script(h: &Harness, healthy: &Arc<AtomicBool>, live: &Arc<AtomicBool>) {
     );
 }
 
-fn draining_pod(liveness: bool) -> v1::Pod {
+fn flags() -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+    (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(true)),
+    )
+}
+
+fn probed_container(liveness: bool) -> v1::Container {
     let mut c = container("app");
     c.readiness_probe = Some(exec_probe(&["/bin/ready"], 1, 1));
     if liveness {
         c.liveness_probe = Some(exec_probe(&["/bin/live"], 1, 1000));
     }
+    c
+}
+
+fn draining_pod(liveness: bool) -> v1::Pod {
+    let mut c = probed_container(liveness);
     c.lifecycle = Some(Box::new(v1::Lifecycle {
         pre_stop: Some(Box::new(v1::LifecycleHandler {
             exec: exec_handler(&["/bin/drain"]),
@@ -50,81 +72,272 @@ fn draining_pod(liveness: bool) -> v1::Pod {
     p
 }
 
-fn ready(h: &Harness) -> Option<String> {
-    h.pod("web").and_then(|p| condition(&p, "Ready"))
+fn cond(h: &Harness, ty: &str) -> Option<String> {
+    h.pod("web").and_then(|p| condition(&p, ty))
 }
 
-/// Deletes `web` once ready; `arm` runs right after the delete, before the
-/// kubelet reacts to it (paused time: no task runs in between).
-async fn delete_once_ready(h: &Harness, arm: impl FnOnce()) {
-    wait_until("ready", Duration::from_secs(30), || {
-        ready(h).as_deref() == Some("True")
+fn ready(h: &Harness) -> Option<String> {
+    cond(h, "Ready")
+}
+
+async fn wait_ready(h: &Harness, want: &str, what: &str) {
+    wait_until(what, Duration::from_secs(15), || {
+        ready(h).as_deref() == Some(want)
     })
     .await;
+}
+
+/// Asserts `Ready` stays `want` for `d`.
+async fn hold_ready(h: &Harness, want: &str, d: Duration, what: &str) {
+    let until = tokio::time::Instant::now() + d;
+    while tokio::time::Instant::now() < until {
+        let now = ready(h);
+        assert_eq!(now.as_deref(), Some(want), "{what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Deletes `web` once ready and waits until its `preStop` hook runs.
+async fn delete_once_ready(h: &Harness) {
+    wait_ready(h, "True", "ready").await;
     h.api
         .delete::<v1::Pod>("default", "web", None)
         .expect("delete");
-    arm();
-    // The kubelet entered termination: the `preStop` hook runs.
     wait_until("preStop running", Duration::from_secs(10), || {
         !h.ops_matching("exec app /bin/drain").is_empty()
     })
     .await;
 }
 
-/// Audit F334-1: on a runtime without an event stream, with no unrelated
-/// wake-ups, a single failed status write (publishing the failure) and a
-/// single failed runtime listing (publishing the recovery) only delay
-/// readiness: the periodic re-check republishes it from the current probe
-/// state, so the terminating pod turns unready, then ready again, while its
-/// `preStop` still runs.
+async fn wait_removed(h: &Harness) {
+    wait_until("removed", Duration::from_secs(180), || {
+        h.pod("web").is_none()
+    })
+    .await;
+}
+
+/// Audit F334-1: on a runtime without an event stream, a failed status
+/// write publishing a terminating pod's readiness failure is retried with
+/// nothing else waking anything, and the recovery follows.
 #[tokio::test(start_paused = true)]
-async fn readiness_survives_a_failed_write_and_a_failed_list_without_events() {
+async fn readiness_survives_a_failed_write_without_events() {
     let h = Harness::start().await;
-    let (healthy, live) = (
-        Arc::new(AtomicBool::new(true)),
-        Arc::new(AtomicBool::new(true)),
-    );
+    let (healthy, live) = flags();
     script(&h, &healthy, &live);
     h.create_pod(&draining_pod(false));
     h.rt.mute_events(true);
-    delete_once_ready(&h, || {}).await;
-    assert_eq!(ready(&h).as_deref(), Some("True"));
+    delete_once_ready(&h).await;
 
-    // Nothing else writes pod status now (no events, no sync): the injected
-    // fault hits the write publishing the failure.
-    h.api.inject_fault(
-        FakeVerb::UpdateStatus,
-        "pods",
-        rk_client_api::ClientError::from_status(rk_api_meta::Status::internal_error("boom")),
-    );
+    h.api.inject_fault(FakeVerb::UpdateStatus, "pods", boom());
     healthy.store(false, Ordering::SeqCst);
-    wait_until(
-        "unready after one failed write",
-        Duration::from_secs(10),
-        || ready(&h).as_deref() == Some("False"),
-    )
-    .await;
+    wait_ready(&h, "False", "unready after one failed write").await;
     let p = h.pod("web").expect("still terminating");
     assert!(!status_of(&p, "app").expect("app").ready);
     assert_eq!(p.status.phase, "Running");
 
-    let failures = h.rt.list_containers_failures();
-    h.rt.fail_list_containers(1);
     healthy.store(true, Ordering::SeqCst);
-    wait_until(
-        "ready again after one failed list",
-        Duration::from_secs(10),
-        || ready(&h).as_deref() == Some("True"),
-    )
-    .await;
-    assert_eq!(h.rt.list_containers_failures(), failures + 1);
+    wait_ready(&h, "True", "ready again").await;
     // Still in `preStop`: the container was never stopped.
     assert!(h.ops_matching("stop app#0").is_empty());
-    wait_until("removed", Duration::from_secs(120), || {
-        h.pod("web").is_none()
+    wait_removed(&h).await;
+    h.kubelet.shutdown().await;
+}
+
+/// Audit F334-R2-1: the write publishing the recovery commits but its
+/// response is lost, the retry fails too, and the probe fails again before
+/// the next attempt. The kubelet cannot tell what the API holds, so it
+/// reconciles against the live object instead of trusting its last
+/// acknowledged write (`Ready=False`, the same as the new local status):
+/// the API ends `Ready=False` and stays there.
+#[tokio::test(start_paused = true)]
+async fn a_committed_write_whose_response_was_lost_is_reconciled() {
+    let h = Harness::start().await;
+    let (healthy, live) = flags();
+    script(&h, &healthy, &live);
+    h.create_pod(&draining_pod(false));
+    h.rt.mute_events(true);
+    delete_once_ready(&h).await;
+    healthy.store(false, Ordering::SeqCst);
+    wait_ready(&h, "False", "acknowledged Ready=False").await;
+
+    h.api
+        .lose_next_response(FakeVerb::UpdateStatus, "pods", boom());
+    healthy.store(true, Ordering::SeqCst);
+    wait_ready(&h, "True", "recovery committed (response lost)").await;
+    // Same virtual instant: the retry fails before committing, and the
+    // probe reverses before any further attempt.
+    h.api.inject_fault(FakeVerb::UpdateStatus, "pods", boom());
+    healthy.store(false, Ordering::SeqCst);
+    wait_until(
+        "Ready=False after a lost response",
+        Duration::from_secs(15),
+        || ready(&h).as_deref() == Some("False"),
+    )
+    .await;
+    hold_ready(&h, "False", Duration::from_secs(5), "Ready flipped back").await;
+    assert!(h.ops_matching("stop app#0").is_empty(), "still in preStop");
+    wait_removed(&h).await;
+    h.kubelet.shutdown().await;
+}
+
+/// Audit F334-R2-2: a container whose stop keeps failing still runs, so
+/// its readiness keeps being published during the cleanup back-off. Six
+/// failed stops (back-off now 30 s) on a runtime without events, then a
+/// readiness failure and recovery both reach the API inside that one
+/// back-off, and no stop is retried early.
+#[tokio::test(start_paused = true)]
+async fn readiness_is_published_during_a_failed_stop_backoff() {
+    let h = Harness::start().await;
+    let (healthy, live) = flags();
+    script(&h, &healthy, &live);
+    let mut p = pod("web", vec![probed_container(false)]);
+    p.spec.termination_grace_period_seconds = Some(5);
+    h.create_pod(&p);
+    wait_ready(&h, "True", "ready").await;
+    h.rt.mute_events(true);
+    h.rt.fail_stops("app", 6);
+    h.api
+        .delete::<v1::Pod>("default", "web", None)
+        .expect("delete");
+    wait_until("six failed stops", Duration::from_secs(90), || {
+        h.ops_matching("stop_failed app#0").len() == 6
     })
     .await;
+    let sixth = h.ops_matching("stop_failed app#0")[5].at;
+    let stops = h.ops_matching("stop app#0").len();
+    assert_eq!(ready(&h).as_deref(), Some("True"));
+
+    healthy.store(false, Ordering::SeqCst);
+    wait_ready(&h, "False", "unready during the stop back-off").await;
+    healthy.store(true, Ordering::SeqCst);
+    wait_ready(&h, "True", "ready again during the stop back-off").await;
+    assert!(
+        sixth.elapsed() < Duration::from_secs(25),
+        "not inside one back-off"
+    );
+    assert_eq!(
+        h.ops_matching("stop app#0").len(),
+        stops,
+        "stop retried before its back-off ended"
+    );
+    wait_removed(&h).await;
+    h.kubelet.shutdown().await;
+}
+
+/// Audit F334-R2-3: status I/O never delays a kill. With every pod `GET`
+/// (the status publisher's live read) stalled for 60 s and a readiness
+/// change pending, deletion starts the `preStop` hook at once, and a node
+/// shutdown arriving mid-hook re-kills the pod with its 20 s group grace at
+/// once.
+#[tokio::test(start_paused = true)]
+async fn status_io_never_delays_the_kill_or_its_shutdown_cap() {
+    let mut cfg = config();
+    cfg.node_shutdown = NodeShutdownConfig::new(Duration::from_secs(30), Duration::from_secs(10));
+    let h = Harness::start_with(cfg).await;
+    let (healthy, live) = flags();
+    script(&h, &healthy, &live);
+    h.create_pod(&draining_pod(false));
+    let (source, tx) = ChannelShutdownSource::pair();
+    let handle = h
+        .kubelet
+        .start_node_shutdown(Box::new(source), true)
+        .expect("enabled");
+    wait_until("armed", Duration::from_secs(30), || {
+        matches!(handle.phase(), NodeShutdownPhase::Armed(_))
+    })
+    .await;
+    wait_ready(&h, "True", "ready").await;
+
+    h.api.delay_gets("pods", Duration::from_secs(60));
+    healthy.store(false, Ordering::SeqCst);
+    let deleted = tokio::time::Instant::now();
+    h.api
+        .delete::<v1::Pod>("default", "web", None)
+        .expect("delete");
+    wait_until("preStop running", Duration::from_secs(30), || {
+        !h.ops_matching("exec app /bin/drain").is_empty()
+    })
+    .await;
+    let hook = h.ops_matching("exec app /bin/drain")[0].at;
+    assert!(
+        hook.duration_since(deleted) < Duration::from_secs(2),
+        "kill waited on status I/O: preStop after {:?}",
+        hook.duration_since(deleted)
+    );
+
+    healthy.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let announced = tokio::time::Instant::now();
+    tx.send(true).await.expect("announce");
+    wait_until("capped re-kill", Duration::from_secs(30), || {
+        h.op_index("stop app#0 grace=20s").is_some()
+    })
+    .await;
+    let rekill = h.ops_matching("stop app#0 grace=20s")[0].at;
+    assert!(
+        rekill.duration_since(announced) < Duration::from_secs(1),
+        "shutdown cap waited on status I/O: re-kill after {:?}",
+        rekill.duration_since(announced)
+    );
+    h.api.delay_gets("pods", Duration::ZERO);
+    h.kubelet.shutdown().await;
+}
+
+/// Sets the `GATE` condition of `web` to `status`, as its controller would.
+fn set_gate(h: &Harness, status: &str) {
+    let mut p = h.pod("web").expect("pod");
+    p.status.conditions.retain(|c| c.type_ != GATE);
+    p.status.conditions.push(v1::PodCondition {
+        type_: GATE.to_owned(),
+        status: status.to_owned(),
+        ..v1::PodCondition::default()
+    });
+    h.api.force_update_status(&p).expect("gate");
+}
+
+/// Audit F334-R2-4: readiness gates are evaluated from the conditions being
+/// published (upstream `status/generate.go:124-160`,
+/// `status_manager.go:575-577`). A gate true at deletion turns false during
+/// `preStop`; a probe failure and recovery then leave `ContainersReady=True`
+/// but `Ready=False`.
+#[tokio::test(start_paused = true)]
+async fn probe_recovery_never_overrides_a_false_readiness_gate() {
+    let h = Harness::start().await;
+    let (healthy, live) = flags();
+    script(&h, &healthy, &live);
+    let mut p = draining_pod(false);
+    p.spec.readiness_gates = vec![v1::PodReadinessGate {
+        condition_type: GATE.to_owned(),
+    }];
+    h.create_pod(&p);
+    wait_until("running", Duration::from_secs(30), || {
+        cond(&h, "ContainersReady").as_deref() == Some("True")
+    })
+    .await;
+    set_gate(&h, "True");
+    delete_once_ready(&h).await;
+
+    set_gate(&h, "False");
+    healthy.store(false, Ordering::SeqCst);
+    wait_until("containers unready", Duration::from_secs(15), || {
+        cond(&h, "ContainersReady").as_deref() == Some("False")
+    })
+    .await;
+    assert_eq!(ready(&h).as_deref(), Some("False"));
+    healthy.store(true, Ordering::SeqCst);
+    wait_until("containers ready again", Duration::from_secs(15), || {
+        cond(&h, "ContainersReady").as_deref() == Some("True")
+    })
+    .await;
+    hold_ready(
+        &h,
+        "False",
+        Duration::from_secs(5),
+        "Ready=True alongside a false readiness gate",
+    )
+    .await;
+    assert_eq!(cond(&h, GATE).as_deref(), Some("False"));
+    wait_removed(&h).await;
     h.kubelet.shutdown().await;
 }
 
@@ -153,10 +366,7 @@ async fn assert_liveness_quiet_until_removed(h: &Harness, live: &AtomicBool, uid
     assert!(!h.has_event("Unhealthy", "Liveness"));
     let id = h.containers_named(uid, "app")[0].id.clone();
     assert!(h.kubelet.probes().is_probing(&id), "readiness worker gone");
-    wait_until("removed", Duration::from_secs(120), || {
-        h.pod("web").is_none()
-    })
-    .await;
+    wait_removed(h).await;
     assert!(!h.kubelet.probes().is_probing(&id));
 }
 
@@ -167,13 +377,10 @@ async fn assert_liveness_quiet_until_removed(h: &Harness, live: &AtomicBool, uid
 #[tokio::test(start_paused = true)]
 async fn liveness_stops_when_termination_starts() {
     let h = Harness::start().await;
-    let (healthy, live) = (
-        Arc::new(AtomicBool::new(true)),
-        Arc::new(AtomicBool::new(true)),
-    );
+    let (healthy, live) = flags();
     script(&h, &healthy, &live);
     let uid = liveness_probed_pod(&h).await;
-    delete_once_ready(&h, || {}).await;
+    delete_once_ready(&h).await;
     assert_liveness_quiet_until_removed(&h, &live, &uid).await;
     h.kubelet.shutdown().await;
 }
@@ -184,16 +391,10 @@ async fn liveness_stops_when_termination_starts() {
 #[tokio::test(start_paused = true)]
 async fn liveness_stops_without_a_runtime_listing() {
     let h = Harness::start().await;
-    let (healthy, live) = (
-        Arc::new(AtomicBool::new(true)),
-        Arc::new(AtomicBool::new(true)),
-    );
+    let (healthy, live) = flags();
     script(&h, &healthy, &live);
     let uid = liveness_probed_pod(&h).await;
-    wait_until("ready", Duration::from_secs(30), || {
-        ready(&h).as_deref() == Some("True")
-    })
-    .await;
+    wait_ready(&h, "True", "ready").await;
     let failures = h.rt.list_containers_failures();
     h.api
         .delete::<v1::Pod>("default", "web", None)

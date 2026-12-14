@@ -9,7 +9,8 @@
 
 use super::*;
 use rk_api_core::{
-    ContainerPort, ExecAction, Lifecycle, LifecycleHandler, Probe, ProbeHandler, ServicePort,
+    ContainerPort, ExecAction, Lifecycle, LifecycleHandler, PodCondition, PodReadinessGate, Probe,
+    ProbeHandler, ServicePort,
 };
 use rk_api_discovery::{EndpointConditions, EndpointSlice};
 use rk_api_meta::IntOrString;
@@ -413,6 +414,119 @@ async fn a_stopped_container_stops_serving_while_its_sibling_drains() {
     // The sibling still drains.
     assert!(side.state.running.is_some(), "{side:?}");
     assert!(deleted.elapsed() < PRE_STOP);
+    wait_removed(&remote, &ctx).await;
+    stop(handle).await;
+}
+
+const GATE: &str = "example.com/drain-gate";
+
+/// Sets the pod's `GATE` condition to `status`, as its controller would
+/// (`pods/status` update, retried on conflicts with the kubelet's writes).
+async fn set_gate(r: &RemoteClient, ctx: &RequestContext, status: &str) {
+    for _ in 0..50 {
+        let mut p = r
+            .get_typed::<PodObj>(
+                ctx,
+                NamespaceScope::Namespaced(NS.to_owned()),
+                POD,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        p.0.status.conditions.retain(|c| c.type_ != GATE);
+        p.0.status.conditions.push(PodCondition {
+            type_: GATE.to_owned(),
+            status: status.to_owned(),
+            ..PodCondition::default()
+        });
+        if r.update_status(ctx, &p, &UpdateOptions::default())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("could not set {GATE}={status}");
+}
+
+fn condition(p: &Pod, ty: &str) -> Option<String> {
+    p.status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == ty)
+        .map(|c| c.status.clone())
+}
+
+/// Audit F334-R2-4: readiness gates are evaluated from the conditions being
+/// published (upstream `status/generate.go:124-160`,
+/// `status_manager.go:575-577`). A gate true at deletion turns false during
+/// `preStop`; after a probe failure and recovery the pod reports
+/// `ContainersReady=True` but `Ready=False`, so its endpoint keeps
+/// `serving=false`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_false_readiness_gate_keeps_a_recovered_terminating_pod_from_serving() {
+    let (_dir, handle, remote, ctx) = boot().await;
+    let healthy = Arc::new(AtomicBool::new(true));
+    script(&handle, "app", &healthy);
+    let mut p = pod();
+    p.0.spec.readiness_gates = vec![PodReadinessGate {
+        condition_type: GATE.to_owned(),
+    }];
+    remote
+        .create_typed(&ctx, &service(), &CreateOptions::default())
+        .await
+        .unwrap();
+    remote
+        .create_typed(&ctx, &p, &CreateOptions::default())
+        .await
+        .unwrap();
+    wait_for_pod_running(&remote, &ctx, NS, POD, Duration::from_secs(30)).await;
+    set_gate(&remote, &ctx, "True").await;
+    eventually("endpoint ready", Duration::from_secs(30), || async {
+        (endpoint(&remote, &ctx).await? == conds(true, true, false)).then_some(())
+    })
+    .await;
+    delete_pod(&remote, &ctx).await;
+    eventually(
+        "endpoint serving + terminating",
+        Duration::from_secs(30),
+        || async { (endpoint(&remote, &ctx).await? == conds(false, true, true)).then_some(()) },
+    )
+    .await;
+
+    set_gate(&remote, &ctx, "False").await;
+    healthy.store(false, Ordering::SeqCst);
+    eventually("endpoint not serving", Duration::from_secs(15), || async {
+        (endpoint(&remote, &ctx).await? == conds(false, false, true)).then_some(())
+    })
+    .await;
+    healthy.store(true, Ordering::SeqCst);
+    eventually(
+        "containers ready again",
+        Duration::from_secs(15),
+        || async {
+            let p = get_pod(&remote, &ctx).await?;
+            (condition(&p, "ContainersReady").as_deref() == Some("True")).then_some(())
+        },
+    )
+    .await;
+    let held = Instant::now();
+    while held.elapsed() < Duration::from_secs(5) {
+        let p = get_pod(&remote, &ctx).await.expect("pod still terminating");
+        assert_eq!(
+            (
+                condition(&p, "Ready").as_deref(),
+                condition(&p, GATE).as_deref()
+            ),
+            (Some("False"), Some("False")),
+            "Ready=True alongside a false readiness gate: {:?}",
+            p.status.conditions
+        );
+        let ep = endpoint(&remote, &ctx).await;
+        assert_eq!(ep, Some(conds(false, false, true)), "serving again");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     wait_removed(&remote, &ctx).await;
     stop(handle).await;
 }
