@@ -371,7 +371,7 @@ net_check() { # kc tag case-suffix
   if [ "$ok" = yes ] && [ "$now" = "$svc" ]; then case_line "svc_clusterip_$3" PASS "ClusterIP $svc:8080 (unchanged) answers from the host"
   else case_line "svc_clusterip_$3" FAIL "ClusterIP before ${svc:-?} now ${now:-absent}, answers from the host: $ok"; fi
   wait_phase "$1" rr-dnsclient Running 180 || true; out=""
-  for _ in $(seq 1 30); do out=$(kc "$1" exec rr-dnsclient -- wget -q -T 3 -O - "http://$DNS_NAME:8080/" 2>&1 | tail -1); [ "$out" = ipkeep ] && break; sleep 1; done
+  for _ in $(seq 1 30); do out=$(kc "$1" exec rr-dnsclient -- wget -q -T 3 -O - "http://$DNS_NAME:8080/" 2>&1 | tail -1 || true); [ "$out" = ipkeep ] && break; sleep 1; done
   if [ "$out" = ipkeep ]; then case_line "svc_dns_$3" PASS "$DNS_NAME:8080 answers from rr-dnsclient through cluster DNS"
   else case_line "svc_dns_$3" FAIL "$DNS_NAME:8080 from rr-dnsclient: ${out:-no output}"; fi
 }
