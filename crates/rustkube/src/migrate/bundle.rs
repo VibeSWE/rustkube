@@ -192,7 +192,7 @@ fn items(data: &[u8]) -> Result<(Items, Kinds), Error> {
     }
     // Two passes (RC16FA-04-C): every bundled CRD's kinds are known before any
     // document is classified.
-    let kinds = Kinds::collect(&docs);
+    let kinds = Kinds::collect(&docs)?;
     for doc in docs {
         flatten(doc, &kinds, &mut out, 0)?;
     }
@@ -316,20 +316,71 @@ fn group_kind(o: &Map<String, Value>) -> (&str, &str) {
 /// `listKind` of every CustomResourceDefinition in the bundle (collected first, from
 /// any document order); objects are the built-in kinds and the bundled CRDs' kinds
 /// ([`migration_resources`] plus the bundle's CRDs, which also key its custom
-/// resources).
+/// resources). RC16FA-04-G: each bundled collection also maps to its item kind, so
+/// its items take that type like a built-in typed list's.
 #[derive(Default)]
 struct Kinds {
     crds: CrdKinds,
     crd_lists: GroupKinds,
+    /// `(group, listKind)` of each bundled CRD → its `kind`.
+    crd_items: BTreeMap<(String, String), String>,
+    /// The first collection two definitions map to different item kinds.
+    ambiguous: Option<String>,
 }
 
 impl Kinds {
-    fn collect(docs: &[Value]) -> Self {
+    /// The kinds of every bundled CRD; refused when one collection would hold two
+    /// different item kinds (two bundled CRDs, or a CRD and a built-in list kind).
+    fn collect(docs: &[Value]) -> Result<Self, Error> {
         let mut k = Self::default();
         for d in docs {
             k.scan(d, 0, None);
         }
-        k
+        match k.ambiguous.take() {
+            Some(m) => Err(incomplete(m)),
+            None => Ok(k),
+        }
+    }
+
+    /// Records that bundled collection `(group, list)` holds `kind` items.
+    fn map_collection(&mut self, group: &str, list: &str, kind: &str) {
+        let builtin = migration_resources().find(|d| d.group == group && d.list_kind == list);
+        let other = match builtin {
+            Some(d) => Some(d.kind.to_owned()),
+            None => self
+                .crd_items
+                .get(&(group.to_owned(), list.to_owned()))
+                .cloned(),
+        };
+        match other {
+            Some(o) if o != kind => {
+                let m = format!(
+                    "collection kind `{list}` of group `{group}` holds both `{o}` and `{kind}` \
+                     items (built-in or bundled CustomResourceDefinitions): refusing to guess \
+                     its item type"
+                );
+                if self.ambiguous.is_none() {
+                    self.ambiguous = Some(m);
+                }
+            }
+            _ => {
+                self.crd_items
+                    .insert((group.to_owned(), list.to_owned()), kind.to_owned());
+            }
+        }
+    }
+
+    /// RC16FA-04-F/G: the item type of the typed list `o` — its `apiVersion` and the
+    /// item kind of a built-in or opt-in list kind ([`typed_item`]) or of a bundled
+    /// CRD's collection; `None` for a generic `List` and anything else.
+    fn item_type(&self, o: &Map<String, Value>) -> Option<(String, String)> {
+        if let Some((av, kind)) = typed_item(o) {
+            return Some((av.to_owned(), kind.to_owned()));
+        }
+        let (g, k) = group_kind(o);
+        let kind = self.crd_items.get(&(g.to_owned(), k.to_owned()))?;
+        let av = o.get("apiVersion").and_then(Value::as_str)?;
+        Some((av.to_owned(), kind.clone()))
     }
 
     /// Records the CRDs in `v`, descending into arrays and built-in `List`s (the only
@@ -359,6 +410,9 @@ impl Kinds {
                     };
                     let plural = str_at(v, &["spec", "names", "plural"]).to_owned();
                     let namespaced = str_at(v, &["spec", "scope"]) == "Namespaced";
+                    if !kind.is_empty() {
+                        self.map_collection(&group, &list, &kind);
+                    }
                     self.crd_lists.insert((group.clone(), list));
                     self.crds.insert((group, kind), (plural, namespaced));
                 }
@@ -412,24 +466,37 @@ fn typed_item(o: &Map<String, Value>) -> Option<(&str, &'static str)> {
 /// RC16FA-04-F: an item of a typed list carries the list's item type. Kubernetes
 /// lets a typed list's items omit `apiVersion` and `kind`; an omitted (absent, null
 /// or empty) field is filled from the list, and a conflicting one is refused.
+/// RC16FA-04-H: every item of a typed list is an object (upstream decodes each entry
+/// as one); anything else, an array included, is refused before any defaulting.
 fn with_item_type(mut d: Value, list_kind: &str, av: &str, kind: &str) -> Result<Value, Error> {
-    if let Value::Object(m) = &mut d {
-        for (field, want) in [("apiVersion", av), ("kind", kind)] {
-            let got = m.get(field);
-            let omitted = match got {
-                None | Some(Value::Null) => true,
-                Some(Value::String(g)) => g.is_empty(),
-                Some(_) => false,
+    let m = match &mut d {
+        Value::Object(m) => m,
+        other => {
+            let what = match other {
+                Value::Array(_) => "an array",
+                Value::Null => "null",
+                _ => "a scalar",
             };
-            if omitted {
-                m.insert(field.to_owned(), Value::String(want.to_owned()));
-            } else if got.and_then(Value::as_str) != Some(want) {
-                return Err(incomplete(format!(
-                    "an item of a {list_kind} has {field} {}, but the list holds `{want}`: \
-                     refusing to guess its type",
-                    got.map_or_else(String::new, Value::to_string)
-                )));
-            }
+            return Err(incomplete(format!(
+                "an item of a {list_kind} is {what}, not an object: refusing the list"
+            )));
+        }
+    };
+    for (field, want) in [("apiVersion", av), ("kind", kind)] {
+        let got = m.get(field);
+        let omitted = match got {
+            None | Some(Value::Null) => true,
+            Some(Value::String(g)) => g.is_empty(),
+            Some(_) => false,
+        };
+        if omitted {
+            m.insert(field.to_owned(), Value::String(want.to_owned()));
+        } else if got.and_then(Value::as_str) != Some(want) {
+            return Err(incomplete(format!(
+                "an item of a {list_kind} has {field} {}, but the list holds `{want}`: \
+                 refusing to guess its type",
+                got.map_or_else(String::new, Value::to_string)
+            )));
         }
     }
     Ok(d)
@@ -469,7 +536,7 @@ fn flatten(doc: Value, kinds: &Kinds, out: &mut Items, depth: usize) -> Result<(
         Value::Object(mut o) => {
             // The envelope's metadata first, whatever `items` holds (RC16FA-04-A).
             let list_rv = check_list(&o)?;
-            let typed = typed_item(&o).map(|(av, kind)| (av.to_owned(), kind));
+            let typed = kinds.item_type(&o);
             let list_kind = group_kind(&o).1.to_owned();
             let a = match o.remove("items") {
                 Some(Value::Array(a)) => a,
