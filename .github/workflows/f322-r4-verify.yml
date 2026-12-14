@@ -25,10 +25,8 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - 562c461198fd04e6c1010e3b0d47ae29139d3cf0
-          - d010d1cb810b5c10d9d8c9ea57bc3e6509a72971
-          - 6f1cc9ecc1968441af8ee26be7124381e7e0dd01
-          - 876a8f36167dad7c8915e54fd7301a296010280c
+          - 93dbef03a826d5fda120cfc0d6962ac18624ce43
+          - 1c314c696e2a8f233b8dadae38e3d479a3e745c3
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 876a8f36167dad7c8915e54fd7301a296010280c
+          ref: 1c314c696e2a8f233b8dadae38e3d479a3e745c3
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -77,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7383fca60a36b33cdc513f3c1e5b501ee3e0508d
+          ref: df90c137899b64a7b55c0b276f34ddf0a3a958b7
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -103,7 +101,8 @@ jobs:
             uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_with_persistence \
             uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_keep_data \
             uninstall_cni::f322_r3_3_unresolvable_worker_settings_refuse_every_role \
-            uninstall_cni::f322_r3_5_unreadable_record_rk_cni_tolerates_keeps_the_root; do
+            uninstall_cni::f322_r3_5_unreadable_record_rk_cni_tolerates_keeps_the_root \
+            uninstall_cni::f322_rc16_join_unit_is_the_server_role_everywhere; do
             if grep -qx "test $t ... FAILED" all.txt; then echo "FAILED as intended: $t"; else echo "NOT FAILED: $t"; bad=1; fi
           done
           grep -A4 "panicked at" all.txt || true
@@ -117,7 +116,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 876a8f36167dad7c8915e54fd7301a296010280c
+          ref: 1c314c696e2a8f233b8dadae38e3d479a3e745c3
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.85.0
