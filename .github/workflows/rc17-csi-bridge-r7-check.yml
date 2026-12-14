@@ -1,0 +1,38 @@
+# rc17 CSI bridge r7 quick check (branch-only, never lands): clippy of the
+# touched crates with every target, and the rk-volume-manager unit tests.
+name: rc17 CSI bridge r7 check
+
+on:
+  push:
+    branches: ["t3/rc17-csi-bridge-r7-check*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: |
+          set +e
+          cargo clippy --locked -p rk-volume-manager -p rk-kubelet -p rustkube-server-single --all-targets -- -D warnings 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -E -A12 '^(error|warning)' out.txt | head -900
+          test "$rc" -eq 0
+      - name: rk-volume-manager lib tests
+        run: cargo test --locked -p rk-volume-manager --lib 2>&1 | tail -40
