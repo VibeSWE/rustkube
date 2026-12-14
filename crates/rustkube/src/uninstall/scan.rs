@@ -27,7 +27,7 @@ pub fn logind_dropin(f: &Path) -> LogindDropin {
     match std::fs::read_to_string(f) {
         Ok(c) if rk_kubelet::logind::is_own_dropin(&c) => LogindDropin::Ours,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => LogindDropin::Absent,
-        Ok(_) => LogindDropin::Foreign,
+        Ok(_) => LogindDropin::Ours,
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => LogindDropin::Foreign,
         Err(e) => LogindDropin::Unreadable(e.to_string()),
     }
