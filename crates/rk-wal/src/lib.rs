@@ -122,6 +122,8 @@ pub mod wal;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_tail;
 
 pub use crc32c::{crc32c, crc32c_append, crc32c_append_soft};
 pub use device::{
@@ -132,8 +134,8 @@ pub use engine::{CommitInfo, EngineOptions, EngineStats, ReplayStats, WalEngine}
 pub use error::{Result, WalError, WalErrorKind};
 pub use frame::{
     BLOCK, BatchBuf, FORMAT_MINOR, FORMAT_VERSION, FORMAT_VERSION_LARGE, FrameError,
-    LEGACY_MAX_FRAME_BYTES, MAX_FRAME_BYTES, MAX_SEGMENT_LEN, RecordRef, WalRecordKind,
-    max_frame_len, max_single_record_len,
+    LEGACY_MAX_FRAME_BYTES, MAX_FRAME_BYTES, MAX_SEGMENT_LEN, MINOR_ZEROED, RecordRef,
+    WalRecordKind, max_frame_len, max_single_record_len,
 };
 pub use io::{AlignedBuf, BlockStore, Geometry, MemStore};
 pub use probe::{
