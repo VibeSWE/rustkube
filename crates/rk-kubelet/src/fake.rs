@@ -225,6 +225,9 @@ struct ApiState {
     open_watches: usize,
     /// Per-resource `GET` latency (tokio time).
     get_delays: HashMap<String, Duration>,
+    /// One-shot `events` create latencies: the next create whose body
+    /// contains the needle is answered (and stored) after the delay.
+    event_holds: Vec<(String, Duration)>,
     /// Maximum `TokenRequest` lifetime the server grants (seconds).
     token_ttl_cap: Option<i64>,
 }
@@ -660,6 +663,15 @@ impl FakeApiServer {
             .push_back((verb, resource.to_owned(), error));
     }
 
+    /// Holds the next `events` create whose encoded body contains `needle`
+    /// (e.g. an event message) for `d` (tokio time) before it is stored and
+    /// answered; later creates are not held.
+    pub fn hold_event_create(&self, needle: &str, d: Duration) {
+        lock(&self.inner.state)
+            .event_holds
+            .push((needle.to_owned(), d));
+    }
+
     /// Delays every `GET` of `resource` by `d` (tokio time; the call is
     /// logged and faults are taken when it arrives, the object is read when
     /// the delay elapsed). `Duration::ZERO` removes the delay.
@@ -959,11 +971,28 @@ impl RkClient for FakeApiServer {
         _opts: &CreateOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
         let res = collection.gvr.resource.as_str();
-        let now = self.now();
-        let out = self
-            .begin(FakeVerb::Create, res, &ns_of(&collection.namespace), "")
-            .and_then(|mut st| dispatch!(res, op_create, &mut st, now, collection, &body));
-        ready(out)
+        let held = (res == "events")
+            .then(|| {
+                let mut st = lock(&self.inner.state);
+                let i = st.event_holds.iter().position(|(needle, _)| {
+                    body.bytes
+                        .windows(needle.len().max(1))
+                        .any(|w| w == needle.as_bytes())
+                })?;
+                Some(st.event_holds.remove(i).1)
+            })
+            .flatten();
+        let this = self.clone();
+        let collection = collection.clone();
+        async move {
+            if let Some(d) = held {
+                tokio::time::sleep(d).await;
+            }
+            let res = collection.gvr.resource.as_str();
+            let now = this.now();
+            this.begin(FakeVerb::Create, res, &ns_of(&collection.namespace), "")
+                .and_then(|mut st| dispatch!(res, op_create, &mut st, now, &collection, &body))
+        }
     }
 
     fn update(
@@ -1285,6 +1314,9 @@ pub enum ListingStep {
     Fail,
     /// Stays pending this long (tokio time), then fails.
     Pending(Duration),
+    /// Stays pending this long (tokio time), then answers normally (the
+    /// containers as they were when it was called).
+    Slow(Duration),
 }
 
 /// One runtime operation (for ordering assertions).
@@ -1920,17 +1952,21 @@ impl FakeRuntime {
         let step = pod_uid
             .and_then(|u| st.listing_script.get_mut(u))
             .and_then(VecDeque::pop_front);
-        if let Some(step) = step {
-            st.list_containers_failures += 1;
-            let delay = match step {
-                ListingStep::Fail => None,
-                ListingStep::Pending(d) => Some(d),
-            };
-            return (
-                delay,
-                Err(err(ErrorKind::Runtime, "scripted list_containers failure")),
-            );
-        }
+        let slow = match step {
+            Some(ListingStep::Slow(d)) => Some(d),
+            Some(step) => {
+                st.list_containers_failures += 1;
+                let delay = match step {
+                    ListingStep::Pending(d) => Some(d),
+                    ListingStep::Fail | ListingStep::Slow(_) => None,
+                };
+                return (
+                    delay,
+                    Err(err(ErrorKind::Runtime, "scripted list_containers failure")),
+                );
+            }
+            None => None,
+        };
         if pod_uid.is_some_and(|u| st.fail_listing_of.contains(u)) {
             st.list_containers_failures += 1;
             return (
@@ -1955,7 +1991,7 @@ impl FakeRuntime {
             .filter(|c| pod_uid.is_none_or(|u| u == c.info.pod_uid))
             .map(|c| c.info.clone())
             .collect();
-        (None, Ok(out))
+        (slow, Ok(out))
     }
 
     /// Answers the next `list_containers(Some(pod_uid))` calls with `steps`,
@@ -1965,6 +2001,15 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .listing_script
             .insert(pod_uid.to_owned(), steps.iter().copied().collect());
+    }
+
+    /// Scripted listing answers of `pod_uid` not yet given.
+    #[must_use]
+    pub fn listing_steps_left(&self, pod_uid: &str) -> usize {
+        lock(&self.inner.state)
+            .listing_script
+            .get(pod_uid)
+            .map_or(0, VecDeque::len)
     }
 
     /// While `fail` is set, `list_containers(Some(pod_uid))` fails (the
