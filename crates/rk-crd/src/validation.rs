@@ -461,6 +461,55 @@ pub fn prepare_for_status_update(
 mod tests {
     use super::*;
 
+    /// A definition named `<plural>.<group>`.
+    fn named(plural: &str, group: &str) -> CustomResourceDefinition {
+        let mut crd = CustomResourceDefinition::default();
+        crd.metadata.name = format!("{plural}.{group}");
+        crd.spec.group = group.to_owned();
+        crd.spec.names.plural = plural.to_owned();
+        crd
+    }
+
+    /// A group of `n` labels of `len` bytes each (`a…`, `b…`, …).
+    fn long_group(len: usize, n: u8) -> String {
+        (0..n)
+            .map(|i| char::from(b'a' + i).to_string().repeat(len))
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    /// F-329-A2-R7-1: an empty plural is refused by the identity checks (the
+    /// name `.example.com` is `<plural>.<group>` for it).
+    #[test]
+    fn identity_requires_a_plural() {
+        let errs = validate_identity(&named("", "example.com"));
+        assert!(
+            errs.iter()
+                .any(|e| e.field == "spec.names.plural" && e.to_string().contains("Required")),
+            "an empty plural passed the identity checks: {errs:?}"
+        );
+    }
+
+    /// F-329-A2-R7-1: a 254-byte name is refused by the identity checks; the
+    /// same rules pass a 253-byte one (the control).
+    #[test]
+    fn identity_limits_the_name_to_253_bytes() {
+        let over = named("things", &long_group(61, 4));
+        assert_eq!(over.metadata.name.len(), 254);
+        let errs = validate_identity(&over);
+        assert!(
+            errs.iter()
+                .any(|e| e.field == "metadata.name" && e.to_string().contains("253")),
+            "a 254-byte name passed the identity checks: {errs:?}"
+        );
+        let mut group = long_group(61, 3);
+        group.push('.');
+        group.push_str(&"d".repeat(60));
+        let max = named("things", &group);
+        assert_eq!(max.metadata.name.len(), 253);
+        assert!(validate_identity(&max).is_empty());
+    }
+
     #[test]
     fn deprecation_warnings_must_be_printable_and_non_empty() {
         assert!(warning_printable("v1beta1 is deprecated; use v1 ✓"));
