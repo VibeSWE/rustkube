@@ -297,21 +297,8 @@ fn plan(st: &State, key: &UniqueVolumeName) -> Plan {
     }
 
     // 0. Make released stage consumers' departure durable first.
-    if let Some(a) = actual {
-        if let Some(csi) = a.csi.as_ref().filter(|c| !c.ephemeral) {
-            let pods: Vec<PodUid> = a
-                .retiring
-                .iter()
-                .filter(|p| !a.consumers.contains(*p))
-                .cloned()
-                .collect();
-            if !pods.is_empty() {
-                return Plan::Run(Box::new(Op::Retire {
-                    csi: csi.clone(),
-                    pods,
-                }));
-            }
-        }
+    if let Some(op) = actual.and_then(retire_step) {
+        return Plan::Run(Box::new(op));
     }
 
     // 1. Pods that no longer want the volume (at this directory): unpublish.
@@ -435,6 +422,22 @@ fn plan(st: &State, key: &UniqueVolumeName) -> Plan {
     Plan::Idle
 }
 
+/// The [`Op::Retire`] of released consumers still listed by the global
+/// journal (not re-added since).
+fn retire_step(a: &ActualVolume) -> Option<Op> {
+    let csi = a.csi.as_ref().filter(|c| !c.ephemeral)?;
+    let pods: Vec<PodUid> = a
+        .retiring
+        .iter()
+        .filter(|p| !a.consumers.contains(*p))
+        .cloned()
+        .collect();
+    (!pods.is_empty()).then(|| Op::Retire {
+        csi: csi.clone(),
+        pods,
+    })
+}
+
 /// Whether a (possibly reconstructed) publication of `pod` may be torn
 /// down: always for one this manager made; for a reconstructed one once the
 /// desired state is populated or the kubelet removed that pod explicitly.
@@ -480,7 +483,7 @@ fn prune_consumers(st: &mut State, key: &UniqueVolumeName) -> bool {
 /// Marks the transitional ASW state for `op`.
 fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
     match op {
-        Op::Capabilities { .. } => {}
+        Op::Capabilities { .. } | Op::Retire { .. } => {}
         Op::Stage {
             spec, consumers, ..
         } => {
@@ -540,7 +543,6 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
                 m.remount = false;
             }
         }
-        Op::Retire { .. } => {}
     }
 }
 

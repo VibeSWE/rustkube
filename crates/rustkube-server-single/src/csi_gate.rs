@@ -37,23 +37,25 @@
 //! stores them: a driver may echo a rejected credential, and these errors
 //! reach `last_error`, mount timeouts and `FailedMount` events.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_api_core::core_v1 as v1;
-use rk_client_api::{GetOptions, Identity, NamespaceScope, RequestContext, RkClient};
+use rk_client_api::{GetOptions, Identity, ListOptions, NamespaceScope, RequestContext, RkClient};
 use rk_csi_node::csi::{
     NodeExpandVolumeRequest, NodePublishVolumeRequest, NodeStageVolumeRequest,
     NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest,
 };
 use rk_csi_node::{Code, NodeCapabilities, Status};
-use rk_kubelet::api::PvObj;
+use rk_kubelet::api::{PodObj, PvObj};
 use rk_kubelet::volumes::{
     CsiVolume, SecretRef, node_affinity_hold, node_secrets, operation_csi_volume,
 };
-use rk_volume_manager::{CsiOperation, CsiVolumeSpec, PodUid, VolumeBackend, redacted_status};
+use rk_volume_manager::{
+    CsiOperation, CsiVolumeSpec, PodUid, RecoveredVolume, VolumeBackend, redacted_status,
+};
 
 /// What the kubelet resolved one pod's PV-backed CSI publication from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +142,19 @@ pub(crate) trait OpResolver: Send + Sync + 'static {
         entry: &'a GateEntry,
         op: GateOp,
     ) -> BoxFuture<'a, Result<Fresh, Status>>;
+
+    /// UIDs of every pod currently assigned to this node (a fresh list from
+    /// the API, `spec.nodeName=<node>`), or why it could not be read.
+    fn assigned_pods(&self) -> BoxFuture<'_, Result<BTreeSet<String>, String>>;
+
+    /// Whether the PV `pv_name` exists and still names `driver` /
+    /// `volume_id` (`false` also when it cannot be read).
+    fn names_volume<'a>(
+        &'a self,
+        pv_name: &'a str,
+        driver: &'a str,
+        volume_id: &'a str,
+    ) -> BoxFuture<'a, bool>;
 }
 
 /// [`OpResolver`] over the API, as `system:node:<node>` (the node
@@ -279,6 +294,61 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
     ) -> BoxFuture<'a, Result<Fresh, Status>> {
         Box::pin(self.check(driver, volume_id, entry, op))
     }
+
+    fn assigned_pods(&self) -> BoxFuture<'_, Result<BTreeSet<String>, String>> {
+        Box::pin(async move {
+            let opts =
+                ListOptions::default().with_field_selector(format!("spec.nodeName={}", self.node));
+            let list = Box::pin(self.client.list_typed::<PodObj>(
+                &self.ctx,
+                NamespaceScope::Cluster,
+                &opts,
+            ))
+            .await
+            .map_err(|e| format!("list the pods of node {}: {e}", self.node))?;
+            Ok(list
+                .items
+                .into_iter()
+                .map(|p| p.0.metadata.uid)
+                .filter(|u| !u.is_empty())
+                .collect())
+        })
+    }
+
+    fn names_volume<'a>(
+        &'a self,
+        pv_name: &'a str,
+        driver: &'a str,
+        volume_id: &'a str,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let got = Box::pin(self.client.get_typed::<PvObj>(
+                &self.ctx,
+                NamespaceScope::Cluster,
+                pv_name,
+                &GetOptions::default(),
+            ))
+            .await;
+            let entry = GateEntry {
+                pv_name: pv_name.to_owned(),
+                pv_uid: String::new(),
+                stage_ref: None,
+                publish_ref: None,
+            };
+            got.is_ok_and(|pv| identity_mismatch(&entry, driver, volume_id, &pv.0).is_none())
+        })
+    }
+}
+
+/// A recovered volume identity reserved before new registrations
+/// ([`Gate::reserve`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Reservation {
+    /// The journaled PV, verified against the API (`None`: unknown: no
+    /// recorded PV name, several, or the PV no longer names this volume).
+    pv_name: Option<String>,
+    /// Pods holding it (publication or stage pin) when recovered.
+    holders: BTreeSet<String>,
 }
 
 /// `(pod uid, driver, volume handle)`.
@@ -288,10 +358,17 @@ type EntryKey = (String, String, String);
 /// manager refuses the pod ([`Gate::restore`]).
 pub(crate) type Registered = Vec<(EntryKey, GateEntry)>;
 
+#[derive(Default)]
+struct GateState {
+    entries: BTreeMap<EntryKey, GateEntry>,
+    /// Recovered identities by `(driver, volume handle)`.
+    reserved: BTreeMap<(String, String), Reservation>,
+}
+
 /// The kubelet PV publications the node CSI stack serves, per pod and
 /// volume, and how to re-derive their operations.
 pub(crate) struct Gate {
-    entries: Mutex<BTreeMap<EntryKey, GateEntry>>,
+    state: Mutex<GateState>,
     resolver: Option<Arc<dyn OpResolver>>,
 }
 
@@ -308,13 +385,65 @@ impl Gate {
     /// configured node Secret reference then holds its operation).
     pub(crate) fn new(resolver: Option<Arc<dyn OpResolver>>) -> Self {
         Self {
-            entries: Mutex::new(BTreeMap::new()),
+            state: Mutex::new(GateState::default()),
             resolver,
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<EntryKey, GateEntry>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The resolver, if this gate re-validates through the API.
+    pub(crate) fn resolver(&self) -> Option<&Arc<dyn OpResolver>> {
+        self.resolver.as_ref()
+    }
+
+    /// Reserves every recovered PV-backed volume (live stages and
+    /// publications found at startup) for the pods holding it, before any
+    /// new registration is accepted: a pod that is not a holder may only
+    /// register the same handle through the journaled PV, and only once
+    /// that PV is verified to still name the volume. An unknown or
+    /// conflicting identity holds every other pod conservatively until the
+    /// reservation's last holder is gone ([`Self::retire`],
+    /// [`Self::release`]).
+    pub(crate) async fn reserve(&self, volumes: &[RecoveredVolume]) {
+        let mut reserved = BTreeMap::new();
+        for v in volumes.iter().filter(|v| !v.pods.is_empty()) {
+            let single = (!v.unnamed && v.pv_names.len() == 1)
+                .then(|| v.pv_names.iter().next().cloned())
+                .flatten();
+            let pv_name = match (single, &self.resolver) {
+                (Some(name), Some(r)) => {
+                    if r.names_volume(&name, &v.driver, &v.volume_handle).await {
+                        Some(name)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            reserved.insert(
+                (v.driver.clone(), v.volume_handle.clone()),
+                Reservation {
+                    pv_name,
+                    holders: v.pods.iter().map(|p| p.as_str().to_owned()).collect(),
+                },
+            );
+        }
+        self.lock().reserved.extend(reserved);
+    }
+
+    /// Releases `pods` from every reservation (e.g. departed stage
+    /// consumers the volume manager retired).
+    pub(crate) fn release(&self, pods: &[PodUid]) {
+        let mut st = self.lock();
+        for r in st.reserved.values_mut() {
+            for p in pods {
+                r.holders.remove(p.as_str());
+            }
+        }
+        st.reserved.retain(|_, r| !r.holders.is_empty());
     }
 
     /// Replaces pod `pod`'s entries with the PVs of `volumes` (before they
@@ -323,17 +452,44 @@ impl Gate {
     ///
     /// # Errors
     /// Another pod on this node uses one of these volume handles through a
-    /// different PV: nothing changes (upstream would serve two PVs of one
-    /// handle as one device; here they could not be told apart per
-    /// operation).
+    /// different PV (upstream would serve two PVs of one handle as one
+    /// device; here they could not be told apart per operation), or a
+    /// volume recovered at startup is reserved for its holders through
+    /// another (or an unknown) PV ([`Self::reserve`]): nothing changes.
     pub(crate) fn register(
         &self,
         pod: &str,
         volumes: &[(&str, &CsiVolume)],
     ) -> Result<Registered, String> {
-        let mut entries = self.lock();
+        let mut st = self.lock();
+        let GateState { entries, reserved } = &mut *st;
         let mut next = BTreeMap::new();
+        let mut learned = Vec::new();
         for (_, v) in volumes.iter().filter(|(_, v)| !v.pv_name.is_empty()) {
+            if let Some(r) = reserved.get(&(v.driver.clone(), v.volume_handle.clone())) {
+                let holder = r.holders.contains(pod);
+                match &r.pv_name {
+                    Some(name) if *name == v.pv_name => {}
+                    // A returning holder names the PV of an unknown identity.
+                    None if holder => {
+                        learned.push((v.driver.clone(), v.volume_handle.clone(), v.pv_name.clone()))
+                    }
+                    known => {
+                        return Err(format!(
+                            "volume {}/{} of persistentvolume {} is still in use on this node \
+                             since before the restart (pods {}) through {}",
+                            v.driver,
+                            v.volume_handle,
+                            v.pv_name,
+                            r.holders.iter().cloned().collect::<Vec<_>>().join(", "),
+                            known.as_ref().map_or_else(
+                                || "a persistentvolume that is not verified".to_owned(),
+                                |n| format!("persistentvolume {n}")
+                            ),
+                        ));
+                    }
+                }
+            }
             let entry = GateEntry::of(v);
             let conflict = entries.iter().find(|((p, d, h), e)| {
                 p != pod && *d == v.driver && *h == v.volume_handle && !e.same_pv(&entry)
@@ -350,21 +506,32 @@ impl Gate {
                 entry,
             );
         }
-        let previous = Self::take(&mut entries, pod);
+        for (driver, handle, name) in learned {
+            if let Some(r) = reserved.get_mut(&(driver, handle)) {
+                r.pv_name = Some(name);
+            }
+        }
+        let previous = Self::take(entries, pod);
         entries.extend(next);
         Ok(previous)
     }
 
     /// Puts back what [`Self::register`] replaced.
     pub(crate) fn restore(&self, pod: &str, previous: Registered) {
-        let mut entries = self.lock();
-        Self::take(&mut entries, pod);
-        entries.extend(previous);
+        let mut st = self.lock();
+        Self::take(&mut st.entries, pod);
+        st.entries.extend(previous);
     }
 
-    /// Drops pod `pod`'s entries (once its volumes are torn down).
+    /// Drops pod `pod`'s entries and its reservation holds (once its
+    /// volumes are torn down): a reservation goes with its last holder.
     pub(crate) fn retire(&self, pod: &str) {
-        Self::take(&mut self.lock(), pod);
+        let mut st = self.lock();
+        Self::take(&mut st.entries, pod);
+        for r in st.reserved.values_mut() {
+            r.holders.remove(pod);
+        }
+        st.reserved.retain(|_, r| !r.holders.is_empty());
     }
 
     fn take(entries: &mut BTreeMap<EntryKey, GateEntry>, pod: &str) -> Registered {
@@ -378,7 +545,8 @@ impl Gate {
     /// The entry `op` runs for: the publishing pod's, or (stage) the first
     /// consumer's (one PV per handle, see [`Self::register`]).
     fn entry_for(&self, op: &CsiOperation, driver: &str, handle: &str) -> Option<GateEntry> {
-        let entries = self.lock();
+        let st = self.lock();
+        let entries = &st.entries;
         let get = |pod: &PodUid| {
             entries
                 .get(&(

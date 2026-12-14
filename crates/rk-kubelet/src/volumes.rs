@@ -155,6 +155,10 @@ pub struct CsiVolume {
     /// The consuming pod's `securityContext.fsGroupChangePolicy` (set by
     /// [`plan_volumes`]; empty: `Always`).
     pub fs_group_change_policy: String,
+    /// `CSIDriver.spec.requiresRepublish`: the CSI host publishes the live
+    /// volume again whenever the pod is re-processed (upstream
+    /// `RequiresRemount`), with the current secrets and publish context.
+    pub requires_republish: bool,
 }
 
 /// How a pod's `persistentVolumeClaim` resolved.
@@ -789,6 +793,10 @@ async fn resolve_csi_attachment<C: RkClient>(
         Err(e) => return Err(Error::api("get csidriver", e)),
     };
     csi.fs_group_policy = driver_fs_group_policy(driver.as_ref());
+    csi.requires_republish = driver
+        .as_ref()
+        .and_then(|d| d.spec.requires_republish)
+        .unwrap_or(false);
     if !rk_volume_binding::attach_required(driver.as_ref()) {
         return Ok(ClaimSource::Csi(Box::new(csi)));
     }
