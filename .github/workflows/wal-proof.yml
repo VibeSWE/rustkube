@@ -41,7 +41,9 @@ jobs:
         run: |
           set -euo pipefail
           G='${{ steps.p.outputs.gcc }}'
-          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler gcc-13=$G gcc-13-x86-64-linux-gnu=$G libgcc-13-dev=$G >/dev/null && dpkg-query -W gcc-13 libgcc-13-dev
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list; sudo apt-get update -qq || true   # a third-party repo 403 must not skip the pin
+          sudo apt-get install -y -qq protobuf-compiler gcc-13=$G gcc-13-x86-64-linux-gnu=$G libgcc-13-dev=$G >/dev/null
+          for p in gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev; do got=$(dpkg-query -W -f='${Version}' $p); [ "$got" = "$G" ] || { echo "GCC pin not applied: $p $got"; exit 1; }; done; echo "GCC pin OK $G"
           curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain '${{ steps.p.outputs.rustc }}'
       - name: Release build of the binary under test (full release profile, --locked, clean env)
         run: |
