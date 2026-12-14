@@ -2855,6 +2855,7 @@ dependencies = [
  "rk-volume-manager",
  "rk-wal",
  "rk-wire",
+ "rk-workqueue",
  "rustix 1.1.6",
  "rustkube-cri-client",
  "rustkube-kubelet-rt",
