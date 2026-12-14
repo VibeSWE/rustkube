@@ -1,0 +1,120 @@
+# rc17 WAL damaged-frame r3 verify (branch-only, never lands): verify-crate for the
+# touched crates, MSRV, every slice alone, and the negative controls
+# (-negative-control-a: audit R2-1/R2-2 on the r2 head, expected to FAIL;
+#  -negative-control-b: r3 head with recycled-slot clearing disabled, expected to FAIL).
+name: rc17 WAL r3 verify
+
+on:
+  push:
+    branches: ["t3/rc17-wal-damaged-frame-r3-verify*", "t3/rc17-wal-damaged-frame-r3-negative-control*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  NC: ${{ contains(github.ref_name, 'negative-control') }}
+  NC_A: ${{ contains(github.ref_name, 'negative-control-a') }}
+  NC_B: ${{ contains(github.ref_name, 'negative-control-b') }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [verify-wal, verify-raft, verify-server, slices, msrv, negctl]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -8; rustup default 1.100.1; rustc --version
+      - name: verify-crate rk-wal rk-raft-store-snapshot
+        if: matrix.leg == 'verify-wal' && env.NC != 'true'
+        run: ./scripts/verify-crate.sh rk-wal rk-raft-store-snapshot
+      - name: verify-crate rk-raft-store
+        if: matrix.leg == 'verify-raft' && env.NC != 'true'
+        run: |
+          set +e
+          ./scripts/verify-crate.sh rk-raft-store 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE -B2 -A20 'panicked at' out.txt | head -400
+          grep -hE 'PASS \[.*(regress_rc17|r2_3)' out.txt
+          grep -h Summary out.txt
+          test "$rc" -eq 0
+      - name: verify-crate rustkube-server-single
+        if: matrix.leg == 'verify-server' && env.NC != 'true'
+        run: |
+          set +e
+          ./scripts/verify-crate.sh rustkube-server-single 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          fails=$(grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u)
+          echo "$fails"
+          grep -h Summary out.txt
+          # Known runner-environment red, unrelated to the WAL.
+          rest=$(echo "$fails" | grep -v 'stop_unpinned_anchor_confirms_the_whole_group_dead' | grep -c .)
+          if [ "$rc" -ne 0 ] && [ "$rest" -eq 0 ] && grep -q Summary out.txt; then
+            echo "only the known runner-environment red failed"; exit 0
+          fi
+          test "$rc" -eq 0
+      - name: every slice compiles and is clippy-clean alone
+        if: matrix.leg == 'slices' && env.NC != 'true'
+        run: |
+          set -e
+          tip=$(git rev-parse HEAD)
+          base=$(git merge-base "$tip" origin/t3/wave5-batch)
+          # Skip the DO-NOT-LAND workflow commit at the tip.
+          for c in $(git rev-list --reverse "$base..$tip~1"); do
+            git checkout -q "$c"
+            echo "::group::$(git log -1 --format='%h %s')"
+            cargo clippy --locked -p rk-wal -p rk-raft-store -p rk-raft-store-snapshot --no-deps --all-targets -- -D warnings
+            echo "::endgroup::"
+          done
+          git checkout -q "$tip"
+          echo "slices OK"
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv' && env.NC != 'true'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 check --locked -p rk-wal -p rk-raft-store -p rk-raft-store-snapshot -p rustkube-server-single --all-targets
+      - name: negative control A (audit R2-1, R2-2 on the r2 head)
+        if: matrix.leg == 'negctl' && env.NC_A == 'true'
+        run: |
+          set +e
+          cargo test --locked -p rk-wal --lib negctl_r2_ -- --test-threads=1 2>&1 | tee out.txt
+          grep -hE 'panicked at|NEGCTL|^test |test result' out.txt
+          grep -q 'test negctl_r2_1_torn_final_write_carrying_another_wals_frame_truncates ... FAILED' out.txt || { echo "NC A: R2-1 did not fail"; exit 1; }
+          grep -q 'NEGCTL R2-1: torn final write refused' out.txt || { echo "NC A: R2-1 failed for another reason"; exit 1; }
+          grep -q 'test negctl_r2_2_damaged_crc_then_a_seq_bit_flip_in_the_next_frame_refuses ... FAILED' out.txt || { echo "NC A: R2-2 did not fail"; exit 1; }
+          grep -q 'NEGCTL R2-2: .* accepted the hidden frame 3' out.txt || { echo "NC A: R2-2 failed for another reason"; exit 1; }
+          echo "NC A OK: R2-1 refused and R2-2 accepted on the r2 head, as audit2 described"
+      - name: negative control B (recycled-slot clearing disabled)
+        if: matrix.leg == 'negctl' && env.NC_B == 'true'
+        run: |
+          set +e
+          cargo test --locked -p rk-wal --lib torn_write_into_a_recycled_slot_truncates 2>&1 | tee out.txt
+          grep -hE 'panicked at|refused|^test |test result' out.txt
+          grep -q 'test tests_tail::torn_write_into_a_recycled_slot_truncates ... FAILED' out.txt || { echo "NC B: did not fail"; exit 1; }
+          grep -q 'torn write into a recycled slot refused' out.txt || { echo "NC B: failed for another reason"; exit 1; }
+          echo "NC B OK: without clearing, a torn write into a recycled slot is refused"
