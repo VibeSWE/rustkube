@@ -161,6 +161,9 @@ struct CrDel<'a> {
     w: CrWrite<'a>,
 }
 
+/// A custom resource DELETE's storage state machine (a read: the entry).
+type CrFlow = DeleteFlow<Value, KvEntry>;
+
 /// The custom resource a request addresses.
 #[derive(Clone)]
 pub(crate) struct CrRef {
@@ -3428,14 +3431,15 @@ where
             .preconditions
             .as_deref()
             .is_some_and(|p| p.resource_version.is_some());
-        let mut flow = DeleteFlow::<Value>::new(pinned_rv, dry_run);
+        let mut flow = CrFlow::new(pinned_rv, dry_run);
         // F-308: lost delete races retry until the request deadline.
         let mut budget = PatchRetry::new();
         while budget.next_round().await {
-            let entry = self
-                .cr_entry(r, &key, name)
-                .await?
-                .ok_or_else(|| ApiError::not_found(r.gr(), name))?;
+            let read = match flow.take_read() {
+                Some(read) => read,
+                None => self.cr_entry(r, &key, name).await?,
+            };
+            let entry = read.ok_or_else(|| ApiError::not_found(r.gr(), name))?;
             let rv = rv_string(entry.mod_rev);
             let obj = match with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv))
                 .await
@@ -3467,7 +3471,6 @@ where
                 Begin::Run => {}
                 Begin::Fail(e) => return Err(e),
                 Begin::AlreadyDeleting(first) => return Ok(DeleteOutcome::Pending(first)),
-                Begin::Unfilled => return Ok(DeleteOutcome::Unfilled(r.empty_object())),
             }
             if let Some(out) = Box::pin(self.cr_delete_round(d, &entry, obj, &mut flow)).await? {
                 return Ok(out);
@@ -3484,7 +3487,7 @@ where
         d: CrDel<'_>,
         entry: &KvEntry,
         obj: Value,
-        flow: &mut DeleteFlow<Value>,
+        flow: &mut CrFlow,
     ) -> ApiResult<Option<DeleteOutcome<Value>>> {
         let meta = stored_meta(&obj)?;
         if flow.is_first() {
@@ -3526,15 +3529,16 @@ where
     /// The finalizer update (`store.go:1116-1199`) on `obj` for a strategy
     /// without graceful deletion: admission, the GC finalizers, then the
     /// object marked as deleting while finalizers remain
-    /// ([`DeleteOutcome::Pending`]) or `errDeleteNow` when none do.
-    /// `Ok(None)` = read again.
+    /// ([`DeleteOutcome::Pending`]) or `errDeleteNow` when none do. An
+    /// object already marked whose GC finalizers stay is not written
+    /// ([`Self::cr_confirm_unchanged`]). `Ok(None)` = read again.
     async fn cr_delete_update(
         &self,
         d: CrDel<'_>,
         entry: &KvEntry,
         mut obj: Value,
         mut meta: ObjectMeta,
-        flow: &mut DeleteFlow<Value>,
+        flow: &mut CrFlow,
     ) -> ApiResult<Option<DeleteOutcome<Value>>> {
         if let Err(e) = self.cr_admit_delete(d.r, d.name, &obj, &meta, d.w).await {
             flow.failed(entry.mod_rev, e)?;
@@ -3554,7 +3558,12 @@ where
         let was_deleting = meta.deletion_timestamp.is_some();
         mark_as_deleting(&mut meta, self.now());
         set_meta(&mut obj, &meta)?;
-        if (gc_changed || !was_deleting) && !d.w.dry_run {
+        if !gc_changed && was_deleting {
+            match self.cr_confirm_unchanged(d, entry, flow).await? {
+                Some(rev) => set_rv(&mut obj, &rv_string(rev)),
+                None => return Ok(None),
+            }
+        } else if !d.w.dry_run {
             let enc = Encode::Splice {
                 raw: &entry.value,
                 obj: &obj,
@@ -3588,6 +3597,30 @@ where
         Ok(Some(DeleteOutcome::Pending(obj)))
     }
 
+    /// The finalizer update's result equals the stored bytes
+    /// (`etcd3/store.go:562-585`): the revision it stands at, or `None` to
+    /// read again. On a suggested state storage is read again
+    /// ([`DeleteFlow::confirm_unchanged`]): the same bytes, the result
+    /// stands at the revision read; changed or gone, the update runs again
+    /// on that read ([`DeleteFlow::restart_on`]).
+    async fn cr_confirm_unchanged(
+        &self,
+        d: CrDel<'_>,
+        entry: &KvEntry,
+        flow: &mut CrFlow,
+    ) -> ApiResult<Option<Revision>> {
+        if !flow.confirm_unchanged() {
+            return Ok(Some(entry.mod_rev));
+        }
+        match self.cr_entry(d.r, d.key, d.name).await? {
+            Some(fresh) if fresh.value == entry.value => Ok(Some(fresh.mod_rev)),
+            read => {
+                flow.restart_on(read);
+                Ok(None)
+            }
+        }
+    }
+
     /// `Storage.Delete` (`etcd3/store.go:371-470`) of the stored `obj`:
     /// removal admission of that object (its original finalizers included)
     /// and the fenced removal with its quota release. As on built-in kinds,
@@ -3599,7 +3632,7 @@ where
         entry: &KvEntry,
         obj: Value,
         meta: &ObjectMeta,
-        flow: &mut DeleteFlow<Value>,
+        flow: &mut CrFlow,
     ) -> ApiResult<Option<DeleteOutcome<Value>>> {
         let mut probe = meta.clone();
         apply_gc_finalizers(
