@@ -18,7 +18,15 @@
 //! * R6-03: every conflict after the first read is a storage error
 //!   (`storage/interfaces.go:155-170`, `storage/errors.go:123-126`) naming
 //!   the key upstream reports and the plural resource
-//!   (`apimachinery/pkg/api/errors/errors.go:232-244`).
+//!   (`apimachinery/pkg/api/errors/errors.go:232-244`);
+//! * R7-01: a dry run reads storage once and runs the callback on that
+//!   read (`registry/dryrun.go:49-59,74-107`): a change during its review
+//!   is never seen, whatever the review answers;
+//! * R7-02: an update that leaves the stored bytes as they are writes
+//!   nothing, but on a suggested state storage is read again first
+//!   (`etcd3/store.go:562-585`): a change during the review reruns the
+//!   update on the changed object, client preconditions first; a deletion
+//!   during it is `404`.
 //!
 //! A child of [`super`] (the delete-time option regressions).
 
@@ -32,6 +40,7 @@ use super::*;
 /// One resource path of the shared driver.
 struct Res {
     what: &'static str,
+    kind: &'static str,
     coll: &'static str,
     held: fn(&str) -> Value,
     /// `GroupResource.String()` in the conflict message.
@@ -45,6 +54,7 @@ struct Res {
 const RES: [Res; 2] = [
     Res {
         what: "ConfigMap",
+        kind: "ConfigMap",
         coll: CMS,
         held: held_cm,
         qr: "configmaps",
@@ -54,6 +64,7 @@ const RES: [Res; 2] = [
     },
     Res {
         what: "Widget",
+        kind: "Widget",
         coll: WIDGETS,
         held: held_widget,
         qr: "widgets.example.com",
@@ -346,5 +357,172 @@ async fn delete_conflicts_are_upstream_storage_errors() {
             k.what,
             r.body
         );
+    }
+}
+
+/// `held` with a non-GC finalizer in place of `orphan`.
+fn on_hold(k: &Res, name: &str) -> Value {
+    let mut o = (k.held)(name);
+    o["metadata"]["finalizers"] = json!(["example.com/hold"]);
+    o
+}
+
+/// `held` with no finalizer: removed directly.
+fn unheld(k: &Res, name: &str) -> Value {
+    let mut o = (k.held)(name);
+    o["metadata"].as_object_mut().unwrap().remove("finalizers");
+    o
+}
+
+/// The never filled output of a dry-run `errDeleteNow`: the request's
+/// kind, no object data.
+fn assert_unfilled(k: &Res, r: &Resp, name: &str) {
+    let what = k.what;
+    assert_eq!(r.code, 200, "{what} {name}: {}", r.body);
+    assert_eq!(r.body["kind"], k.kind, "{what} {name}: {}", r.body);
+    assert!(
+        r.body["metadata"]["name"].is_null() && r.body["metadata"]["uid"].is_null(),
+        "{what} {name}: the unfilled output: {}",
+        r.body
+    );
+}
+
+/// R7-01: B relabels each object while A's dry-run Background DELETE is in
+/// its first review. A dry run never re-reads: an `orphan`-held object is
+/// `errDeleteNow` after one review per hook, pinned to the revision A read
+/// (no `409` against B's) or not, even when a second review would refuse;
+/// a refused direct removal stays refused. Only B's change is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dry_run_reviews_once_the_object_it_read() {
+    let (gate, mock, api) = setup(refuse_nth()).await;
+    let relabel = json!({"metadata": {"labels": {"raced": "yes"}}});
+    for k in &RES {
+        let what = k.what;
+        for name in ["dry-pinned", "deny2-dry", "deny1-dry-unheld"] {
+            let obj = if name.ends_with("unheld") {
+                unheld(k, name)
+            } else {
+                (k.held)(name)
+            };
+            let created = create(&api, k.coll, &obj).await;
+            let mut opts = json!({"dryRun": ["All"]});
+            if name == "dry-pinned" {
+                opts["preconditions"] = json!({"resourceVersion": rv_of(&created)});
+            }
+            let target = k.target(name);
+            let n = mock.calls().len();
+            let (a, b) = race(
+                &gate,
+                req(&api, Method::Delete, &target, &background(&opts)),
+                req(&api, Method::Patch, &target, &relabel),
+            )
+            .await;
+            assert_eq!(b.code, 200, "{what} {name} B: {}", b.body);
+            assert_eq!(counts(&mock, n), (1, 1), "{what} {name}: one read");
+            if name.ends_with("unheld") {
+                assert_eq!(a.code, 403, "{what} {name}: {}", a.body);
+            } else {
+                assert_unfilled(k, &a, name);
+            }
+            let r = req(&api, Method::Get, &target, &Value::Null).await;
+            assert_eq!(r.code, 200, "{what} {name}: {}", r.body);
+            assert_eq!(rv_of(&r.body), rv_of(&b.body), "{what} {name}: B's");
+            let meta = &r.body["metadata"];
+            assert_eq!(meta["labels"]["raced"], "yes", "{what} {name}");
+            assert_eq!(meta["finalizers"], obj["metadata"]["finalizers"], "{what}");
+            assert!(
+                meta["deletionTimestamp"].is_null(),
+                "{what} {name}: {}",
+                r.body
+            );
+        }
+    }
+}
+
+/// R7-02: a second live Background DELETE of an object already held by a
+/// non-GC finalizer changes nothing. Unchanged, it writes nothing after one
+/// review per hook. When B relabels during its first review, storage is
+/// read again: pinned to the revision A read, it is storage's `409`
+/// against B's; unpinned, the update reruns on B's object, whose refusal
+/// stands; and when B clears the finalizer (so the object goes), it is
+/// `404`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unchanged_update_rereads_storage_before_it_stands() {
+    let (gate, mock, api) = setup(refuse_nth()).await;
+    let relabel = json!({"metadata": {"labels": {"raced": "yes"}}});
+    let clear = json!({"metadata": {"finalizers": null}});
+    for k in &RES {
+        let what = k.what;
+        for name in ["noop", "noop-pinned", "deny3-noop", "noop-gone"] {
+            create(&api, k.coll, &on_hold(k, name)).await;
+            let target = k.target(name);
+            let first = req(&api, Method::Delete, &target, &background(&json!({}))).await;
+            assert_eq!(first.code, 200, "{what} {name}: {}", first.body);
+            let pending = rv_of(&first.body);
+            assert!(!first.body["metadata"]["deletionTimestamp"].is_null());
+            let opts = if name == "noop-pinned" {
+                background(&json!({"preconditions": {"resourceVersion": pending}}))
+            } else {
+                background(&json!({}))
+            };
+            let n = mock.calls().len();
+            if name == "noop" {
+                let a = req(&api, Method::Delete, &target, &opts).await;
+                assert_eq!(a.code, 200, "{what} {name}: {}", a.body);
+                assert_eq!(rv_of(&a.body), pending, "{what} {name}: nothing written");
+                assert_eq!(counts(&mock, n), (1, 1), "{what} {name}");
+                let r = req(&api, Method::Get, &target, &Value::Null).await;
+                assert_eq!(rv_of(&r.body), pending, "{what} {name}");
+                continue;
+            }
+            let patch = if name == "noop-gone" {
+                &clear
+            } else {
+                &relabel
+            };
+            let (a, b) = race(
+                &gate,
+                req(&api, Method::Delete, &target, &opts),
+                req(&api, Method::Patch, &target, patch),
+            )
+            .await;
+            assert_eq!(b.code, 200, "{what} {name} B: {}", b.body);
+            let r = req(&api, Method::Get, &target, &Value::Null).await;
+            match name {
+                "noop-pinned" => {
+                    let detail = format!(
+                        "ResourceVersion in precondition: {}, ResourceVersion in object meta: {}",
+                        s(&pending),
+                        s(&rv_of(&b.body))
+                    );
+                    k.assert_conflict(&a, name, &detail);
+                    assert_eq!(counts(&mock, n), (1, 1), "{what} {name}: before admission");
+                }
+                "deny3-noop" => {
+                    assert_eq!(a.code, 403, "{what} {name}: {}", a.body);
+                    assert_eq!(counts(&mock, n), (2, 2), "{what} {name}");
+                    for path in ["/m", "/v"] {
+                        assert_eq!(
+                            seen(&mock, n, path, "/metadata/labels/raced"),
+                            vec![Value::Null, json!("yes")],
+                            "{what} {name} {path}: A's read, then B's"
+                        );
+                    }
+                }
+                _ => {
+                    assert_eq!(a.code, 404, "{what} {name}: {}", a.body);
+                    assert_eq!(a.body["reason"], "NotFound", "{what} {name}");
+                    assert_eq!(counts(&mock, n), (1, 1), "{what} {name}");
+                    assert_eq!(r.code, 404, "{what} {name}: B removed it");
+                    continue;
+                }
+            }
+            assert_eq!(r.code, 200, "{what} {name}: {}", r.body);
+            assert_eq!(rv_of(&r.body), rv_of(&b.body), "{what} {name}: B's");
+            assert_eq!(
+                r.body["metadata"]["finalizers"],
+                json!(["example.com/hold"])
+            );
+        }
     }
 }
