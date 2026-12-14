@@ -14206,3 +14206,79 @@ fn rc16fc07_failed_udp_reconcile_retries_against_the_latest_state() {
     assert_eq!(cleaner.entries(), vec![fb, fc]);
     assert_eq!(cleaner.reconciles().len(), done + 1);
 }
+
+/// RC16FC-07-R4-5: `rustkube uninstall` reads the UDP frontends of the kept
+/// table before deleting it ([`rk_proxy_nft::kept_table_udp_frontends`]) and
+/// then deletes every UDP conntrack entry the table translated: flows to any
+/// UDP Service `ip:port` (served, reject-only, both families) and translated
+/// flows to a UDP NodePort. A host listener on the NodePort number (not
+/// translated), TCP and other UDP ports survive; an absent table finds
+/// nothing.
+#[test]
+fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
+    use std::sync::Arc;
+
+    use rk_proxy_nft::{
+        ConntrackCleaner, FakeConntrackCleaner, LocalRouteTable, kept_table_udp_frontends,
+    };
+
+    let cfg = ProxyConfig::for_node("node-a");
+    let svcs = [
+        r6_make_svc("dns", "10.96.95.1", "UDP", 53, 5353, 30_553, "None"),
+        r6_make_svc("dns6", "fd00:96::1", "UDP", 53, 5353, 0, "None"),
+        r6_make_svc("idle", "10.96.95.3", "UDP", 54, 5353, 0, "None"),
+        r6_make_svc("web", "10.96.95.2", "TCP", 80, 8080, 0, "None"),
+    ];
+    let st = |a: &str| {
+        ProxyState::from_snapshots(
+            &cfg,
+            &svcs,
+            &[
+                r6_make_eps("dns", "UDP", 5353, &[a]),
+                rc16fc07_eps("dns6", "UDP", 5353, &[("fd00:244::1", true, true, false)]),
+                r6_make_eps("web", "TCP", 8080, &["10.244.31.9"]),
+            ],
+        )
+    };
+    let backend = Arc::new(FakeNftBackend::new());
+    assert!(
+        kept_table_udp_frontends(&*backend, RUSTKUBE_TABLE)
+            .unwrap()
+            .is_empty(),
+        "no table"
+    );
+    let mut applier = ProxyNftApplier::new(Arc::clone(&backend))
+        .unwrap()
+        .with_node_port_addr_discoverer(|_| Ok(vec!["192.0.2.10".parse::<IpAddr>().unwrap()]))
+        .with_local_route_table_discoverer(|| Ok(LocalRouteTable::default()));
+    applier.sync_full(&st("10.244.31.1")).unwrap();
+    applier.sync_full(&st("10.244.31.2")).unwrap(); // a later generation
+    drop(applier); // default stop: the table stays
+
+    let frontends = kept_table_udp_frontends(&*backend, RUSTKUBE_TABLE).unwrap();
+    let cl = ("10.244.40.5", 40_000);
+    let ext = ("198.51.100.50", 5000);
+    let vip = rc16fc07_flow(17, cl, ("10.96.95.1", 53), ("10.244.31.2", 5353));
+    let vip6 = rc16fc07_flow(
+        17,
+        ("fd00:244::9", 7),
+        ("fd00:96::1", 53),
+        ("fd00:244::1", 5353),
+    );
+    let idle = rc16fc07_flow(17, cl, ("10.96.95.3", 54), ("10.244.31.1", 5353));
+    let np = rc16fc07_flow(17, ext, ("192.0.2.10", 30_553), ("10.244.31.2", 5353));
+    let np_host = rc16fc07_flow(17, ext, ("192.0.2.10", 30_553), ("192.0.2.10", 30_553));
+    let tcp = rc16fc07_flow(6, cl, ("10.96.95.2", 80), ("10.244.31.9", 8080));
+    let other = rc16fc07_flow(17, cl, ("10.96.95.1", 5353), ("10.244.31.2", 5353));
+    let all = [vip, vip6, idle, np, np_host, tcp, other];
+    let mut cleaner = FakeConntrackCleaner::new();
+    for e in all {
+        cleaner.insert_entry(e);
+    }
+    backend.simulate_external_delete_table(NFPROTO_INET, RUSTKUBE_TABLE);
+    assert_eq!(cleaner.reconcile_udp(&frontends).unwrap(), 4);
+    assert_eq!(
+        rc16fc07_order(&all, &cleaner.entries()),
+        vec![np_host, tcp, other]
+    );
+}

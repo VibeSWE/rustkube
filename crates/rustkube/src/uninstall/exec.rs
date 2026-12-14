@@ -70,7 +70,13 @@ fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
                 .map_err(|e| format!("delete table {REPLY_TABLE} route {dst}/{prefix}: {e}"))
         }
         Step::DeleteOverlayDevice { name, .. } => delete_overlay_device(name),
-        Step::DeleteNftTable { family, name } => delete_nft_table(family, name),
+        Step::DeleteNftTable { family, name } => {
+            if family == "inet" && name == rk_proxy::rk_proxy_nft::RUSTKUBE_TABLE {
+                retire_proxy_table(name)
+            } else {
+                delete_nft_table(family, name)
+            }
+        }
         Step::RemoveTree(t) => remove_tree(t),
         Step::RemoveFile(f) => remove_file(f),
     }
@@ -315,6 +321,47 @@ fn delete_hostport(h: &HostportRules) -> Result<(), String> {
             "{prog} --noflush: {}",
             String::from_utf8_lossy(&o.stderr).trim()
         ))
+    }
+}
+
+/// RC16FC-07-R4-5: deletes the Service proxy table `inet <name>` **and** the
+/// UDP conntrack entries it translated. A default stop keeps the table (and
+/// its live translations); after `rustkube uninstall` nothing reconciles them,
+/// and an older release started next does not reconcile flows it never
+/// programmed, so a sustained UDP flow would keep reaching a retired backend.
+/// The table's UDP frontends are read first
+/// ([`kept_table_udp_frontends`](rk_proxy::rk_proxy_nft::kept_table_udp_frontends)),
+/// the table is deleted (no new translation), then every UDP entry to those
+/// frontends is deleted. The table is deleted even when the read fails; the
+/// step then fails.
+fn retire_proxy_table(name: &str) -> Result<(), String> {
+    use rk_proxy::rk_proxy_nft::{
+        ConntrackCleaner, NetlinkNftBackend, NftBackend as _, kept_table_udp_frontends,
+    };
+    let read = NetlinkNftBackend::open()
+        .map_err(|e| format!("nf_tables netlink: {e}"))
+        .and_then(|backend| {
+            kept_table_udp_frontends(&backend, name)
+                .map(|frontends| (backend, frontends))
+                .map_err(|e| format!("read the UDP frontends of inet {name}: {e}"))
+        });
+    let deleted = delete_nft_table("inet", name);
+    let flushed = read.and_then(|(backend, frontends)| {
+        if frontends.is_empty() {
+            return Ok(());
+        }
+        let mut cleaner = backend
+            .default_conntrack_cleaner()
+            .map_err(|e| format!("conntrack netlink: {e}"))?
+            .ok_or_else(|| "conntrack netlink: unavailable".to_owned())?;
+        ConntrackCleaner::reconcile_udp(&mut *cleaner, &frontends)
+            .map(drop)
+            .map_err(|e| format!("flush the UDP conntrack entries of inet {name}: {e}"))
+    });
+    match (deleted, flushed) {
+        (Ok(()), flushed) => flushed,
+        (Err(e), Ok(())) => Err(e),
+        (Err(a), Err(b)) => Err(format!("{a}; {b}")),
     }
 }
 

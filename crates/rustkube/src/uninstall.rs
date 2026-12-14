@@ -58,6 +58,14 @@
 //! **`--keep-data`** keeps the data dirs and `/etc/rustkube` (config, join
 //! token), so a reinstall resumes the same cluster; mounts below the data
 //! dirs are still unmounted and pods still stopped.
+//!
+//! **Rollback** (RC16FC-07-R4-5): a default stop keeps the Service proxy
+//! table `inet rustkube_proxy`, which keeps translating Service traffic.
+//! Before installing an **older** release, run this release's
+//! `rustkube uninstall --keep-data`: deleting that table also deletes the UDP
+//! conntrack entries it translated (`exec`), so no sustained UDP flow keeps
+//! reaching a retired backend that the older release never reconciles.
+//! Starting an older release over a kept table is unsupported.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -86,6 +94,11 @@ options:
   --keep-data     keep the data dirs and /etc/rustkube (reinstall resumes the cluster)
   --bin PATH      the installed binary (default: /usr/local/bin/rustkube)
   -o json         one JSON object on stdout
+
+rollback to an older release: run this release's `rustkube uninstall
+--keep-data` first, then install the older one. A default stop keeps the
+Service proxy table; uninstall deletes it and the UDP conntrack entries it
+translated. Starting an older release over a kept table is unsupported.
 
 exit codes: 0 removed (or dry run), 1 something was left behind, 2 usage,
 4 refused (not root).
