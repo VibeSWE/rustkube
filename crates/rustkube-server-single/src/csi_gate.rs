@@ -297,8 +297,10 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
 
     fn assigned_pods(&self) -> BoxFuture<'_, Result<BTreeSet<String>, String>> {
         Box::pin(async move {
-            let opts =
-                ListOptions::default().with_field_selector(format!("spec.nodeName={}", self.node));
+            let opts = ListOptions {
+                field_selector: format!("spec.nodeName={}", self.node),
+                ..ListOptions::default()
+            };
             let list = Box::pin(self.client.list_typed::<PodObj>(
                 &self.ctx,
                 NamespaceScope::Cluster,
@@ -306,6 +308,10 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
             ))
             .await
             .map_err(|e| format!("list the pods of node {}: {e}", self.node))?;
+            if !list.metadata.continue_.is_empty() {
+                // Never decide "departed" from a partial page.
+                return Err(format!("the pod list of node {} is incomplete", self.node));
+            }
             Ok(list
                 .items
                 .into_iter()

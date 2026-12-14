@@ -12,7 +12,7 @@ use rk_api_core::core_v1 as v1;
 use rk_client_api::{Identity, RequestContext};
 use rk_kubelet::SystemClock;
 use rk_kubelet::downward::PodRuntimeFacts;
-use rk_kubelet::fake::FakeApiServer;
+use rk_kubelet::fake::{FakeApiServer, FakeVerb};
 use rk_kubelet::volumes::{HostVolumeManager, VolumeManager, fetch_volume_sources, plan_volumes};
 
 use crate::harness::{Harness, NS, container, pod, wait_until, waiting_reason};
@@ -3338,9 +3338,10 @@ async fn pv_node_affinity_is_checked_against_this_node_at_mount_time() {
 
 /// rc17 audit2 RC16FC-02-B: node affinity gates only NEW mounts (upstream
 /// `checkNodeAffinity` runs in the mount operation). A running pod whose
-/// node loses the PV's label keeps its claim and keeps refreshing its
-/// other volumes (periodic rematerialisation, projected tokens) instead of
-/// failing every refresh until the label returns.
+/// node loses the PV's label keeps its claim untouched (never re-planned)
+/// instead of failing every refresh until the label returns; its other
+/// volumes keep refreshing (see
+/// `pv_node_affinity_drift_still_refreshes_projections_across_a_restart`).
 #[tokio::test(start_paused = true)]
 async fn pv_node_affinity_drift_never_stalls_a_running_pods_volume_refresh() {
     const ZONE: &str = "topology.example.com/zone";
@@ -3370,11 +3371,170 @@ async fn pv_node_affinity_drift_never_stalls_a_running_pods_volume_refresh() {
             .map(|e| e.message.clone())
             .collect::<Vec<_>>()
     );
-    assert!(
-        h.vols.setup_count(&uid) > before,
-        "the running pod's volumes were never refreshed after the drift"
+    // Round 4: the claim (its pod's only volume) waits; it is never
+    // re-planned from a stale path (which would re-open or create it).
+    assert_eq!(
+        h.vols.setup_count(&uid),
+        before,
+        "the waiting claim was set up again"
     );
     assert_eq!(h.pod("drift").expect("pod").status.phase, "Running");
+    h.kubelet.shutdown().await;
+}
+
+/// The `drift-r4` pod: claim `data` plus a projected service-account token
+/// (`token`) and a ConfigMap (`cfg`), all mounted by its one container.
+fn drift_pod_with_projections(name: &str, claim: &str) -> v1::Pod {
+    let mut p = claim_pod(name, claim, false);
+    p.spec.service_account_name = "default".to_owned();
+    if let Some(c) = p.spec.containers.first_mut() {
+        for (vol, path) in [("token", "/var/run/token"), ("cfg", "/etc/cfg")] {
+            c.volume_mounts.push(v1::VolumeMount {
+                name: vol.to_owned(),
+                mount_path: path.to_owned(),
+                ..v1::VolumeMount::default()
+            });
+        }
+    }
+    p.spec.volumes.push(vol(
+        "token",
+        v1::VolumeSource {
+            projected: Some(Box::new(v1::ProjectedVolumeSource {
+                sources: Some(vec![v1::VolumeProjection {
+                    service_account_token: Some(Box::new(v1::ServiceAccountTokenProjection {
+                        audience: "api".to_owned(),
+                        expiration_seconds: Some(600),
+                        path: "token".to_owned(),
+                        user: None,
+                    })),
+                    ..v1::VolumeProjection::default()
+                }]),
+                ..v1::ProjectedVolumeSource::default()
+            })),
+            ..v1::VolumeSource::default()
+        },
+    ));
+    p.spec.volumes.push(vol(
+        "cfg",
+        v1::VolumeSource {
+            config_map: Some(Box::new(v1::ConfigMapVolumeSource {
+                local_object_reference: cm_source("drift-cfg"),
+                ..v1::ConfigMapVolumeSource::default()
+            })),
+            ..v1::VolumeSource::default()
+        },
+    ));
+    p
+}
+
+/// File `file` of payload volume `vol` in `plans` (`None`: not planned).
+fn planned_file(
+    plans: &[rk_kubelet::volumes::VolumePlan],
+    vol: &str,
+    file: &str,
+) -> Option<Vec<u8>> {
+    plans
+        .iter()
+        .find(|p| p.name == vol)
+        .and_then(|p| match &p.kind {
+            rk_kubelet::volumes::VolumeKind::Payload { payload, .. } => {
+                payload.get(file).map(|f| f.data.clone())
+            }
+            _ => None,
+        })
+}
+
+/// rc17 audit2 RC16FC-02-B (round 4): a claim that must wait (its PV's
+/// node affinity no longer admits the node) never stalls the INDEPENDENT
+/// projections of a verified running pod, not even across a kubelet
+/// restart (a fresh worker has no previous claim to keep): its token is
+/// re-issued before it expires and a rotated ConfigMap is projected, while
+/// the claim itself is never re-planned (no `hostPath` re-open or create)
+/// and the wait is reported as `FailedMount`. Its sandbox and containers
+/// are left alone, and a new pod of the claim on the drifted node gets no
+/// setup at all.
+#[tokio::test(start_paused = true)]
+async fn pv_node_affinity_drift_still_refreshes_projections_across_a_restart() {
+    const ZONE: &str = "topology.example.com/zone";
+    let mut h = Harness::start().await;
+    h.api.cap_token_ttl(600);
+    let dir = tempfile::tempdir().expect("tempdir");
+    set_node_label(&h, ZONE, "a");
+    bound_csi_claim_with(&h, "drift-r4", None, "unused", "drift-r4-handle", |pv| {
+        into_local_pv(pv, dir.path());
+        pv.spec.node_affinity = required_label(ZONE, "a");
+    });
+    h.api
+        .create(&config_map("drift-cfg", &[("mode", "v1")]))
+        .expect("configmap");
+    let uid = h
+        .create_pod(&drift_pod_with_projections("drift-r4", "drift-r4"))
+        .metadata
+        .uid;
+    wait_until("drift-r4 running", Duration::from_secs(60), || {
+        h.pod("drift-r4")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let token = planned_file(&h.vols.plans(&uid).expect("plans"), "token", "token");
+    assert!(token.is_some(), "token projected");
+    let starts = h.ops_matching("start ").len();
+    let sandboxes = h.ops_matching("create_sandbox").len();
+
+    set_node_label(&h, ZONE, "b");
+    h.restart_kubelet().await;
+    let mut cm = config_map("drift-cfg", &[("mode", "v2")]);
+    cm.metadata.resource_version = String::new();
+    h.api.force_update(&cm).expect("rotate configmap");
+    let tokens = h.api.count(FakeVerb::CreateSubresource, "serviceaccounts");
+    // Past the token's expiry (600 s): it must have been re-issued.
+    tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+    let after = h.api.count(FakeVerb::CreateSubresource, "serviceaccounts");
+    assert!(
+        after > tokens,
+        "no token was issued after the restart under the drifted label ({tokens} -> {after})"
+    );
+    let plans = h.vols.plans(&uid).expect("plans");
+    assert_ne!(
+        planned_file(&plans, "token", "token"),
+        token,
+        "the projected token was never refreshed"
+    );
+    assert!(
+        !plans.iter().any(|p| p.name == "data"),
+        "the waiting claim was re-planned"
+    );
+    assert_eq!(
+        planned_file(&plans, "cfg", "mode").as_deref(),
+        Some(&b"v2"[..]),
+        "the rotated ConfigMap was never projected"
+    );
+    assert!(
+        h.has_event("FailedMount", "node affinity"),
+        "the claim's wait is reported: {:?}",
+        h.events()
+            .iter()
+            .map(|e| e.message.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        h.ops_matching("start ").len(),
+        starts,
+        "a container restarted"
+    );
+    assert_eq!(
+        h.ops_matching("create_sandbox").len(),
+        sandboxes,
+        "the sandbox was recreated"
+    );
+
+    // A new pod of the claim on the drifted node: nothing is set up.
+    let q = h
+        .create_pod(&claim_pod("drift-r4-new", "drift-r4", false))
+        .metadata
+        .uid;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_held(&h, "drift-r4-new", &q);
     h.kubelet.shutdown().await;
 }
 

@@ -56,6 +56,20 @@
 //!   `fsGroupPolicy`, both ways.
 //! * RC16FC-05-F: a pending adoption never runs after its ownership
 //!   handoff or its `Retain` policy is withdrawn.
+//!
+//! audit2 round 4 (recovery matches upstream: a live publication found at
+//! startup is published again, idempotently, with the current Secrets and
+//! context, and never walked):
+//!
+//! * RC16FC-05-G: the built-in driver re-verifies a recovered publication:
+//!   a covered target is held (no teardown, no journal removal) until the
+//!   cover goes away.
+//! * RC16FC-05-D: a consumer deleted before the restart is retired against
+//!   the API's pods of this node: one final unstage, no call for it.
+//! * RC16FC-02-C: identities recovered at startup are reserved before any
+//!   new registration, whatever the arrival order.
+//! * RC16FC-06-C: a restart republishes with the current Secret;
+//!   `requiresRepublish` also republishes on every later refresh.
 
 use super::*;
 use std::os::unix::fs::MetadataExt as _;
@@ -1563,11 +1577,11 @@ fn publishes(mock: &MockCsiDriver, volume_id: &str) -> usize {
         .count()
 }
 
-/// rc17 audit2 RC16FC-05-A: a server restart never sets up or re-owns a
-/// running pod's own adopted `local` publication again: still mounted, it
-/// is reconstructed as published (upstream `local` `SetUpAt` returns at
-/// once for a mounted target), so a private file created since the first
-/// mount keeps its mode and no `NodePublishVolume` is repeated.
+/// rc17 audit2 RC16FC-05-A: a server restart never re-owns a running
+/// pod's own adopted `local` publication: still mounted, it is published
+/// again (round 4: upstream re-runs `SetUp`, idempotent per the CSI spec)
+/// without any ownership change, so a private file created since the
+/// first mount keeps its mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csi_bridge_restart_never_reowns_a_running_pods_own_volume() {
     let b = Box::pin(Bridge::start()).await;
@@ -1590,7 +1604,11 @@ async fn csi_bridge_restart_never_reowns_a_running_pods_own_volume() {
         0o600,
         "the restart re-owned the running pod's live files"
     );
-    assert_eq!(publishes(&b.rec.mock, "pvc-own"), 1, "no repeated publish");
+    assert_eq!(
+        publishes(&b.rec.mock, "pvc-own"),
+        2,
+        "one idempotent republish"
+    );
     Bridge::unpublish_direct(&csi2, &uid).await;
     assert_eq!(applied(&b.rec.mock, "pvc-own"), (0, 0));
     csi2.shutdown();
@@ -1977,5 +1995,379 @@ async fn csi_bridge_pending_adoption_never_runs_after_consent_is_withdrawn() {
     unpublish_eventually(&b.node_csi, &wd.metadata.uid).await;
     unpublish_eventually(&b.node_csi, &rt.metadata.uid).await;
     drop(late);
+    b.stop().await;
+}
+
+// ------------------------------------------------------------------ audit2 round 4
+
+/// rc17 audit2 RC16FC-05-G: after a restart the built-in driver re-verifies
+/// a recovered publication (volume and target identity, mode, ownership)
+/// before the pod is released. A target covered by something foreign (here
+/// a foreign symlink over the symlink publication, the unprivileged form
+/// of a foreign mount over a bind) is held: an error, nothing torn down,
+/// the journal and the driver's record kept, the foreign content intact.
+/// Once the cover goes away the publication is verified and released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_holds_a_covered_builtin_publication_after_a_restart() {
+    let b = Box::pin(Bridge::start()).await;
+    let dir = b.data.join("local-path-provisioner").join("pvc-cov");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("sentinel"), b"volume data").unwrap();
+    b.bind("cov", "pvc-cov", REC, "unused", adopted_with_handoff(&dir))
+        .await;
+    let p = b.create_pod(pod("cov-app", NODE, "cov", false)).await;
+    let uid = p.metadata.uid.clone();
+    let csi = b.planned_csi(&p).await;
+    assert_eq!(csi.driver, rk_csi_local::DRIVER_NAME);
+    let target = Bridge::publish_direct(&b.node_csi, &uid, &csi)
+        .await
+        .expect("adopted volume published");
+    let ours = std::fs::read_link(&target).expect("a symlink publication");
+    let journal = target.parent().unwrap().join("vol_data.json");
+    assert!(journal.exists());
+
+    // The cover.
+    let foreign = b.data.join("foreign");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(foreign.join("other"), b"not ours").unwrap();
+    std::fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(&foreign, &target).unwrap();
+
+    let csi2 = b.restart_node_csi(REC).await;
+    let err = Bridge::publish_direct(&csi2, &uid, &csi)
+        .await
+        .expect_err("a covered publication was released without verification");
+    assert!(err.contains("foreign"), "{err}");
+    assert_eq!(
+        std::fs::read_link(&target).unwrap(),
+        foreign,
+        "cover touched"
+    );
+    assert_eq!(std::fs::read(foreign.join("other")).unwrap(), b"not ours");
+    assert!(journal.exists(), "journal removed");
+    assert!(
+        csi2.driver().publications().contains(&target),
+        "record dropped"
+    );
+    assert_eq!(std::fs::read(dir.join("sentinel")).unwrap(), b"volume data");
+
+    // The cover goes away.
+    std::fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(&ours, &target).unwrap();
+    let again = Bridge::publish_direct(&csi2, &uid, &csi)
+        .await
+        .expect("verified once the cover is gone");
+    assert_eq!(again, target);
+    assert_eq!(
+        std::fs::read(target.join("sentinel")).unwrap(),
+        b"volume data"
+    );
+    Bridge::unpublish_direct(&csi2, &uid).await;
+    csi2.shutdown();
+    b.stop().await;
+}
+
+/// Force-deletes pod `name` from the API and waits until it is gone.
+async fn delete_pod_now(b: &Bridge, name: &str) {
+    let force = DeleteOptions {
+        grace_period_seconds: Some(0),
+        ..DeleteOptions::default()
+    };
+    Box::pin(b.remote.delete_typed::<PodObj>(
+        &admin(),
+        NamespaceScope::namespaced(NS),
+        name,
+        &force,
+    ))
+    .await
+    .expect("delete pod");
+    let r = &b.remote;
+    eventually(&format!("pod {name} gone"), move || async move {
+        Box::pin(r.get_typed::<PodObj>(
+            &admin(),
+            NamespaceScope::namespaced(NS),
+            name,
+            &GetOptions::default(),
+        ))
+        .await
+        .is_err()
+        .then_some(())
+    })
+    .await;
+}
+
+/// `method` calls of `mock` whose path names pod `uid`.
+fn calls_for(mock: &MockCsiDriver, method: &str, uid: &str) -> usize {
+    mock.calls()
+        .iter()
+        .filter(|c| c.method.ends_with(method) && c.path.contains(uid))
+        .count()
+}
+
+/// rc17 audit2 RC16FC-05-D: pods A and B share a staged volume; A is fully
+/// deleted (unpublished, gone from the API) while B stays mounted; the
+/// server restarts; B is deleted. A's UID, left in the stage's consumer
+/// journal, is retired against the API's pods of this node, so B's
+/// deletion is the one final unstage, promptly, with no call for A; a
+/// further restart finds nothing left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_retires_a_consumer_deleted_before_the_restart() {
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("dep", "pv-dep", REC, "h-dep", |_| {}).await;
+    let pa = b.create_pod(pod("dep-a", NODE, "dep", false)).await;
+    let pb = b.create_pod(pod("dep-b", NODE, "dep", false)).await;
+    let (ua, ub) = (pa.metadata.uid.clone(), pb.metadata.uid.clone());
+    let csi = b.planned_csi(&pa).await;
+    for u in [&ua, &ub] {
+        Bridge::publish_direct(&b.node_csi, u, &csi).await.unwrap();
+    }
+    Bridge::unpublish_direct(&b.node_csi, &ua).await;
+    delete_pod_now(&b, "dep-a").await;
+    assert_eq!(applied(&b.rec.mock, "h-dep"), (1, 1));
+    // A is retired durably (the consumer journal is no longer grow-only).
+    let global = walk_files(&csi_root(&b.data.join("kubelet")))
+        .into_iter()
+        .find(|f| {
+            f.ends_with("vol_data.json")
+                && f.to_string_lossy().contains("/plugins/kubernetes.io/csi/")
+        })
+        .expect("the stage's journal");
+    let (g, a) = (&global, &ua);
+    eventually("a retired from the stage's journal", move || async move {
+        let text = std::fs::read_to_string(g).unwrap();
+        (!text.contains(a.as_str())).then_some(())
+    })
+    .await;
+    // As an rc16 node (or a crash before A was retired) leaves it: A is
+    // still a consumer in the stage's journal at the restart.
+    let text = std::fs::read_to_string(&global).unwrap().replacen(
+        "\"rkConsumers\":[",
+        &format!("\"rkConsumers\":[\"{ua}\","),
+        1,
+    );
+    assert!(text.contains(&ua), "{text}");
+    std::fs::write(&global, text).unwrap();
+    let a_calls = b
+        .rec
+        .mock
+        .calls()
+        .iter()
+        .filter(|c| c.path.contains(&ua))
+        .count();
+
+    let csi2 = b.restart_node_csi(REC).await;
+    Bridge::publish_direct(&csi2, &ub, &csi).await.unwrap();
+    let started = Instant::now();
+    Bridge::unpublish_direct(&csi2, &ub).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "b released late"
+    );
+    assert_eq!(applied(&b.rec.mock, "h-dep"), (0, 0), "never unstaged");
+    assert_eq!(
+        b.rec.mock.call_count(rk_csi_node::csi::NODE_UNSTAGE_VOLUME),
+        1
+    );
+    assert_eq!(
+        b.rec
+            .mock
+            .calls()
+            .iter()
+            .filter(|c| c.path.contains(&ua))
+            .count(),
+        a_calls,
+        "a call for the departed pod"
+    );
+    assert_eq!(calls_for(&b.rec.mock, "NodeUnpublishVolume", &ua), 1);
+    assert!(!global.exists(), "the stage's journal is left");
+    csi2.shutdown();
+
+    let csi3 = Arc::new(start_node_csi(
+        &b.handle,
+        &b.data,
+        csi2.driver().clone(),
+        &b.mounts,
+    ));
+    Bridge::unpublish_direct(&csi3, &ua).await;
+    assert_eq!(
+        b.rec.mock.call_count(rk_csi_node::csi::NODE_UNSTAGE_VOLUME),
+        1
+    );
+    let left: Vec<_> = walk_files(&csi_root(&b.data.join("kubelet")))
+        .into_iter()
+        .filter(|f| f.ends_with("vol_data.json"))
+        .collect();
+    assert!(left.is_empty(), "journals left: {left:?}");
+    csi3.shutdown();
+    b.stop().await;
+}
+
+fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() && !p.is_symlink() {
+            out.extend(walk_files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// rc17 audit2 RC16FC-02-C: identities recovered at startup are reserved
+/// before any new registration. Pod A uses PV X of a volume handle; the
+/// server restarts; pod B, naming the same handle through a different PV
+/// (own label and Secret), arrives FIRST: it is refused before any RPC,
+/// and A's recovered publication keeps its own PV and Secret.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_reserves_recovered_identities_before_new_registrations() {
+    let b = Box::pin(Bridge::start()).await;
+    for (claim, pv) in [("rev-x", "pv-rev-x"), ("rev-y", "pv-rev-y")] {
+        b.bind(claim, pv, REC, "h-rev", move |pv| {
+            pv.metadata
+                .labels
+                .get_or_insert_with(BTreeMap::new)
+                .insert("tier".to_owned(), claim.to_owned());
+            let csi = pv.spec.persistent_volume_source.csi.as_mut().unwrap();
+            csi.node_publish_secret_ref = secret_ref(&format!("{claim}-pub"));
+        })
+        .await;
+    }
+    b.put_secret("rev-x-pub", &[("token", "x-token")]).await;
+    b.put_secret("rev-y-pub", &[("token", "y-token")]).await;
+    let px = b.create_pod(pod("rev-a", NODE, "rev-x", false)).await;
+    let py = b.create_pod(pod("rev-b", NODE, "rev-y", false)).await;
+    let (cx, cy) = (b.planned_csi(&px).await, b.planned_csi(&py).await);
+    Bridge::publish_direct(&b.node_csi, &px.metadata.uid, &cx)
+        .await
+        .expect("first PV mounts");
+
+    let csi2 = b.restart_node_csi(REC).await;
+    let err = Bridge::publish_direct(&csi2, &py.metadata.uid, &cy)
+        .await
+        .expect_err("a second PV of a recovered volume handle was published");
+    assert!(err.contains("in use"), "{err}");
+    let tokens = || {
+        b.rec
+            .mock
+            .publish_requests()
+            .iter()
+            .filter(|r| r.volume_id == "h-rev")
+            .map(|r| r.secrets.get("token").cloned().unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tokens(), ["x-token"]);
+    Bridge::publish_direct(&csi2, &px.metadata.uid, &cx)
+        .await
+        .expect("the recovered publication is verified");
+    assert_eq!(tokens(), ["x-token", "x-token"]);
+    Bridge::unpublish_direct(&csi2, &px.metadata.uid).await;
+    unpublish_eventually(&csi2, &py.metadata.uid).await;
+    assert_eq!(applied(&b.rec.mock, "h-rev"), (0, 0));
+    csi2.shutdown();
+    b.stop().await;
+}
+
+/// Recording driver whose `CSIDriver` sets `requiresRepublish: true`.
+const RPB: &str = "rpb.csi.example.com";
+
+/// rc17 audit2 RC16FC-06-C: after a restart, a live publication is
+/// published again with the CURRENT Secret (upstream re-runs `SetUp`),
+/// and only a driver with `requiresRepublish: true` is republished on
+/// every later refresh (upstream `RequiresRemount`); neither ever tears
+/// the mount down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_republishes_with_rotated_secrets_across_a_restart() {
+    let b = Box::pin(Bridge::start()).await;
+    let d = Kube::new(CSIDriver {
+        metadata: ObjectMeta {
+            name: RPB.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: CSIDriverSpec {
+            attach_required: Some(false),
+            fs_group_policy: Some("File".to_owned()),
+            requires_republish: Some(true),
+            ..CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+    Box::pin(
+        b.remote
+            .create_typed(&admin(), &d, &CreateOptions::default()),
+    )
+    .await
+    .expect("create CSIDriver");
+    let rpb = b.install(RPB, &[]).await;
+    let mut cases = Vec::new();
+    for (driver, claim) in [(REC, "rot-off"), (RPB, "rot-on")] {
+        let secret = format!("{claim}-pub");
+        b.bind(claim, &format!("pv-{claim}"), driver, claim, |pv| {
+            let csi = pv.spec.persistent_volume_source.csi.as_mut().unwrap();
+            csi.node_publish_secret_ref = secret_ref(&secret);
+        })
+        .await;
+        b.put_secret(&secret, &[("token", "v1")]).await;
+        let p = b
+            .create_pod(pod(&format!("{claim}-app"), NODE, claim, false))
+            .await;
+        let csi = b.planned_csi(&p).await;
+        assert_eq!(csi.requires_republish, driver == RPB);
+        Bridge::publish_direct(&b.node_csi, &p.metadata.uid, &csi)
+            .await
+            .unwrap();
+        cases.push((driver, claim, secret, p.metadata.uid.clone(), csi));
+    }
+    let tokens = |driver: &str, handle: &str| {
+        let mock = if driver == RPB {
+            &rpb.mock
+        } else {
+            &b.rec.mock
+        };
+        mock.publish_requests()
+            .iter()
+            .filter(|r| r.volume_id == handle)
+            .map(|r| r.secrets.get("token").cloned().unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    for (_, _, secret, _, _) in &cases {
+        b.put_secret(secret, &[("token", "v2")]).await;
+    }
+    let csi2 = b.restart_node_csi(REC).await;
+    for (driver, claim, _, uid, csi) in &cases {
+        Bridge::publish_direct(&csi2, uid, csi).await.unwrap();
+        assert_eq!(tokens(*driver, *claim), ["v1", "v2"], "{claim}: restart");
+    }
+    for (_, _, secret, _, _) in &cases {
+        b.put_secret(secret, &[("token", "v3")]).await;
+    }
+    for (_, _, _, uid, csi) in &cases {
+        Bridge::publish_direct(&csi2, uid, csi).await.unwrap();
+    }
+    eventually("requiresRepublish refresh", || async {
+        (tokens(RPB, "rot-on") == ["v1", "v2", "v3"]).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        tokens(REC, "rot-off"),
+        ["v1", "v2"],
+        "republished without opt-in"
+    );
+    for (driver, claim, _, uid, _) in &cases {
+        let mock = if *driver == RPB {
+            &rpb.mock
+        } else {
+            &b.rec.mock
+        };
+        assert_eq!(applied(mock, claim), (1, 1), "{claim}: torn down");
+        Bridge::unpublish_direct(&csi2, uid).await;
+    }
+    csi2.shutdown();
+    drop(rpb);
     b.stop().await;
 }

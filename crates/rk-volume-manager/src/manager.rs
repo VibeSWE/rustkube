@@ -1989,9 +1989,9 @@ impl OtherReferences {
     ///   pending bind after a crash): only holds outside its directory are
     ///   collected. A live mount beneath one is skipped when it is another
     ///   pod's owed first bind of this volume, or when the mount table
-    ///   proves it a different filesystem tree (`major:minor` + root) than
-    ///   this target; anything else (including an unreadable directory)
-    ///   is uncertain.
+    ///   proves it a disjoint filesystem tree ([`disjoint`]) from this
+    ///   target; anything else (including an unreadable directory) is
+    ///   uncertain.
     fn sharing(&self, mounts: &MountTable, own: &Path) -> Sharing {
         for (target, dir) in &self.targets {
             if mounts.is_mount_point(target) && !self.unstarted(dir) {
@@ -2013,8 +2013,7 @@ impl OtherReferences {
                 if point.parent().is_some_and(|d| self.unstarted(d)) {
                     continue;
                 }
-                let other = mount_source(mounts, point);
-                if own_source.is_some() && other.is_some() && own_source != other {
+                if disjoint(own_source, mount_source(mounts, point)) {
                     continue;
                 }
                 return Sharing::Uncertain(format!(
@@ -2036,6 +2035,16 @@ impl OtherReferences {
                 && j.driver_name == self.driver
                 && j.volume_handle == self.volume_handle
         )
+    }
+}
+
+/// Whether two mounted trees (`major:minor`, root) provably share no
+/// file: other devices, or roots on the same device neither of which
+/// contains the other. Unknown is never disjoint.
+fn disjoint(a: Option<(&str, &Path)>, b: Option<(&str, &Path)>) -> bool {
+    match (a, b) {
+        (Some((da, ra)), Some((db, rb))) => da != db || !(ra.starts_with(rb) || rb.starts_with(ra)),
+        _ => false,
     }
 }
 
@@ -2897,5 +2906,113 @@ mod expansion_tests {
         assert!(!excludes_expansion(&Op::Capabilities {
             driver: "d".to_owned()
         }));
+    }
+}
+
+#[cfg(test)]
+mod sharing_tests {
+    use super::*;
+
+    /// rc17 audit2 RC16FC-05-H: a live mount beneath an unresolved hold
+    /// only stops counting as a possible other use of the volume when the
+    /// mount table proves the trees disjoint; the same device with nested
+    /// roots (a whole-filesystem mount containing the volume) or an
+    /// unknown source stays uncertain, and another pod's owed first bind
+    /// of this volume (never started) is not a user.
+    #[test]
+    fn sharing_needs_proof_before_an_unattributed_mount_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let csi = |p: &str, d: &str| {
+            tmp.path()
+                .join("pods")
+                .join(p)
+                .join("volumes/kubernetes.io~csi")
+                .join(d)
+        };
+        let own = csi("a", "pv").join("mount");
+        let hold = csi("x", "pv-z");
+        let stray = hold.join("mount");
+        let table = |dev: &str, root: &str| {
+            MountTable::parse(&format!(
+                "100 1 8:1 /data/vol {} rw - ext4 /dev/sda1 rw\n\
+                 101 1 {dev} {root} {} rw - ext4 /dev/sdx rw\n",
+                own.display(),
+                stray.display()
+            ))
+        };
+        let refs = OtherReferences {
+            driver: "d".to_owned(),
+            volume_handle: "h".to_owned(),
+            targets: Vec::new(),
+            holds: vec![(hold.clone(), HoldKind::Mount)],
+        };
+        let shares = |t: &MountTable| refs.sharing(t, &own);
+        assert!(matches!(shares(&table("8:17", "/")), Sharing::Unshared));
+        assert!(matches!(shares(&table("8:1", "/other")), Sharing::Unshared));
+        for (dev, root) in [("8:1", "/"), ("8:1", "/data"), ("8:1", "/data/vol/sub")] {
+            assert!(
+                matches!(shares(&table(dev, root)), Sharing::Uncertain(_)),
+                "{dev} {root}"
+            );
+        }
+        let unknown = MountTable::from_mount_points([own.clone(), stray.clone()]);
+        assert!(matches!(shares(&unknown), Sharing::Uncertain(_)));
+        let unreadable = OtherReferences {
+            holds: vec![(hold.clone(), HoldKind::Unreadable)],
+            ..refs_clone(&refs)
+        };
+        assert!(matches!(
+            unreadable.sharing(&table("8:17", "/"), &own),
+            Sharing::Uncertain(_)
+        ));
+
+        // Another pod's owed first bind of this volume beneath the hold.
+        let journal = VolData {
+            driver_name: "d".to_owned(),
+            volume_handle: "h".to_owned(),
+            state: JournalState::Pending,
+            ownership_owed: true,
+            ..VolData::default()
+        };
+        std::fs::create_dir_all(&hold).unwrap();
+        std::fs::write(
+            hold.join(crate::paths::VOL_DATA_FILE),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(shares(&table("8:1", "/")), Sharing::Unshared));
+        // ... and as a recorded publication whose target is mounted.
+        let started = OtherReferences {
+            targets: vec![(stray.clone(), hold.clone())],
+            holds: Vec::new(),
+            ..refs_clone(&refs)
+        };
+        assert!(matches!(
+            started.sharing(&table("8:1", "/"), &own),
+            Sharing::Unshared
+        ));
+        let complete = VolData {
+            state: JournalState::Complete,
+            ownership_owed: false,
+            ..journal
+        };
+        std::fs::write(
+            hold.join(crate::paths::VOL_DATA_FILE),
+            serde_json::to_vec(&complete).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            started.sharing(&table("8:1", "/"), &own),
+            Sharing::Verified
+        ));
+    }
+
+    fn refs_clone(r: &OtherReferences) -> OtherReferences {
+        OtherReferences {
+            driver: r.driver.clone(),
+            volume_handle: r.volume_handle.clone(),
+            targets: r.targets.clone(),
+            holds: r.holds.clone(),
+        }
     }
 }

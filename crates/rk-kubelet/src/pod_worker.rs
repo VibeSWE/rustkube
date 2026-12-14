@@ -2141,7 +2141,7 @@ impl<E: KubeletEnv> Worker<E> {
         let pending = self.fetch_sources(true).await?;
         let waiting = waiting_claims(&self.pod, &pending);
         if !waiting.is_empty() {
-            return Box::pin(self.refresh_independent(pending, &waiting)).await;
+            return Box::pin(self.refresh_independent(pending, &waiting, false)).await;
         }
         let plans = plan_volumes(&self.pod, &pending, &self.facts())?;
         let vols = Arc::clone(&self.sh.deps.volumes);
@@ -2162,11 +2162,15 @@ impl<E: KubeletEnv> Worker<E> {
     /// needs it cannot start), and only the independent projections
     /// (tokens, ConfigMaps, Secrets, downwardAPI) are refreshed and
     /// committed, so a running container never outlives its credentials.
-    /// The wait is reported as `FailedMount`.
+    /// `report`: the wait is reported as `FailedMount` (a fresh worker,
+    /// whose claim this process never set up; a claim this worker already
+    /// mounted is not re-checked, as upstream never re-runs the mount
+    /// operation of a mounted volume).
     async fn refresh_independent(
         &mut self,
         pending: Arc<VolumeSources>,
         waiting: &[(String, String)],
+        report: bool,
     ) -> Result<()> {
         let plans = plan_independent_volumes(&self.pod, &pending, &self.facts())?;
         if !plans.is_empty() {
@@ -2182,6 +2186,9 @@ impl<E: KubeletEnv> Worker<E> {
         }
         self.st.sources = Some(pending);
         self.st.sources_stale = false;
+        if !report {
+            return Ok(());
+        }
         let why: Vec<String> = waiting
             .iter()
             .map(|(name, why)| format!("volume {name:?}: {why}"))
@@ -2342,7 +2349,7 @@ impl<E: KubeletEnv> Worker<E> {
             // restart): refresh its independent projections while the claim
             // waits; its sandbox and containers are left alone and nothing
             // new is mounted or started until the claim resolves.
-            let refreshed = Box::pin(self.refresh_independent(pending, &waiting)).await;
+            let refreshed = Box::pin(self.refresh_independent(pending, &waiting, true)).await;
             if let Err(e) = refreshed {
                 let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
                 self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
