@@ -292,3 +292,22 @@ fn handshake_inhibit_and_root_only_signals_over_a_fake_bus() {
     drop(bus);
     watcher.join().expect("watcher");
 }
+
+#[test]
+fn only_an_exact_rustkube_dropin_is_ours() {
+    for secs in [0, 5, 90, 3600] {
+        assert!(is_own_dropin(&dropin_contents(Duration::from_secs(secs))));
+    }
+    let ours = dropin_contents(Duration::from_secs(90));
+    for foreign in [
+        String::new(),
+        "[Login]\nInhibitDelayMaxSec=90\n".to_owned(),
+        ours.replace("=90", "=+90"),
+        ours.replace("=90", "=90s"),
+        format!("{ours}HandleLidSwitch=ignore\n"),
+        ours.trim_end().to_owned(),
+        ours.replace("rustkube", "someone else"),
+    ] {
+        assert!(!is_own_dropin(&foreign), "{foreign:?}");
+    }
+}

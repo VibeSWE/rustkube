@@ -142,8 +142,9 @@ pub fn fd_path(fd: BorrowedFd<'_>) -> PathBuf {
 }
 
 /// The fixed roots of `layout`: its data, run, `/etc` and unit dirs,
-/// cgroup parents, pin roots, the parents of unit files elsewhere and the
-/// binary's directory (its aliases live there).
+/// cgroup parents, pin roots, the parents of unit files elsewhere, the
+/// binary's directory (its aliases live there) and the logind drop-in's
+/// directory (F-342).
 #[must_use]
 pub fn roots(layout: &super::Layout) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = layout
@@ -162,6 +163,8 @@ pub fn roots(layout: &super::Layout) -> Vec<PathBuf> {
             .filter_map(|(_, f)| f.parent().map(Path::to_path_buf)),
     );
     v.extend(layout.bin.parent().map(Path::to_path_buf));
+    // F-342: the logind drop-in is read and removed through its directory.
+    v.extend(layout.logind_dropin.parent().map(Path::to_path_buf));
     v
 }
 
