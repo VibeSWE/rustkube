@@ -796,11 +796,16 @@ pub struct CtEntry {
 /// Service the dataplane dispatches it to (`ProxyState` `dispatch_v4/v6`, built
 /// first-claimant-wins by `rk-proxy-model`); upstream overwrites in Go map order
 /// (cleanup.go:103-121), so the owner is unspecified there.
+///
+/// [`Self::retire_node_port`] adds a NodePort with no serving set that matches
+/// only translated flows (`rustkube uninstall`: nothing serves it afterwards).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UdpStaleFilter {
     ip_frontends: BTreeMap<(IpAddr, u16), BTreeSet<(IpAddr, u16)>>,
     /// Keyed `(is_ipv6, node_port)`.
     node_ports: BTreeMap<(bool, u16), BTreeSet<(IpAddr, u16)>>,
+    /// Keyed `(is_ipv6, node_port)`: retired NodePorts (see [`UdpStaleFilter`]).
+    retired_node_ports: BTreeSet<(bool, u16)>,
 }
 
 impl UdpStaleFilter {
@@ -834,10 +839,19 @@ impl UdpStaleFilter {
         }
     }
 
+    /// Marks the UDP NodePort of family `is_ipv6` retired: every flow to that
+    /// port whose reply source differs from its original destination (it was
+    /// translated) is stale.
+    pub fn retire_node_port(&mut self, is_ipv6: bool, port: u16) {
+        self.retired_node_ports.insert((is_ipv6, port));
+    }
+
     /// Whether no frontend is present (a reconcile would delete nothing).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.ip_frontends.is_empty() && self.node_ports.is_empty()
+        self.ip_frontends.is_empty()
+            && self.node_ports.is_empty()
+            && self.retired_node_ports.is_empty()
     }
 
     /// Whether any frontend of the family (`is_ipv6`) is present.
@@ -847,6 +861,7 @@ impl UdpStaleFilter {
             .keys()
             .any(|(ip, _)| ip.is_ipv6() == is_ipv6)
             || self.node_ports.keys().any(|&(v6, _)| v6 == is_ipv6)
+            || self.retired_node_ports.iter().any(|&(v6, _)| v6 == is_ipv6)
     }
 
     /// Whether `entry` is a stale UDP flow (see [`UdpStaleFilter`]).
@@ -864,9 +879,15 @@ impl UdpStaleFilter {
         {
             return true;
         }
-        self.node_ports
-            .get(&(dst.is_ipv6(), entry.orig.dst_port))
+        let node_port = (dst.is_ipv6(), entry.orig.dst_port);
+        if self
+            .node_ports
+            .get(&node_port)
             .is_some_and(|serving| !serving.contains(&backend))
+        {
+            return true;
+        }
+        self.retired_node_ports.contains(&node_port) && backend != (dst, entry.orig.dst_port)
     }
 }
 
