@@ -383,6 +383,9 @@ enum Op {
         mount_group: bool,
         /// How an existing target is treated ([`Live`]).
         live: Live,
+        /// The publication completed before ([`ActualPodMount::completed_once`]):
+        /// this setup never walks ownership (rc17 audit2 r8 S2).
+        completed_once: bool,
     },
     Unpublish {
         pod: PodUid,
@@ -455,6 +458,15 @@ fn live_kind(have: Option<&ActualPodMount>, dm: &DesiredMount) -> Live {
 /// on disk) survives failed attempts and policy changes until a republish
 /// verifies and finalizes it. A confirmed-lost target (rc17 audit2
 /// RC16FC-05-J-repair) is a first setup whose walk follows the same rule.
+///
+/// rc17 audit2 r8 S2: `walk` is owed only by a publication's first-ever
+/// completion ([`ActualPodMount::completed_once`], the sticky
+/// `rkEverCompleted` of its pod journal). A re-setup, repair or rebind of
+/// a publication that completed before never walks, whatever its runtime
+/// use (RC16FC-05-I-restart: a target lost before a restart is set up
+/// again without changing the files a running container may still use).
+/// [parity] Upstream re-applies ownership on every `SetUp`; this is the
+/// conservative difference: ownership is applied once per publication.
 ///
 /// # Errors
 /// A legacy publication whose pod's runtime use is unknown, or a lost one
@@ -721,6 +733,7 @@ fn setup_op(
         staged,
         mount_group,
         live: live_kind(have.filter(|_| is_csi), dm),
+        completed_once: have.is_some_and(|m| m.completed_once),
     })
 }
 
@@ -846,6 +859,7 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
                 root: None,
                 lost: false,
                 refreshing: false,
+                completed_once: false,
             });
             // The planner never retargets an existing publication (its
             // directory is the only record of where it is mounted).
@@ -946,6 +960,7 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
                 m.legacy = false;
                 m.lost = false;
                 m.refreshing = false;
+                m.completed_once = true;
                 if let Outcome::Published(root) = outcome {
                     m.root = Some(root.clone());
                 }
@@ -1858,6 +1873,7 @@ fn same_op(a: &Op, b: &Op) -> bool {
                 staged,
                 mount_group,
                 live,
+                completed_once,
             },
             Op::Publish {
                 pod: p2,
@@ -1865,8 +1881,16 @@ fn same_op(a: &Op, b: &Op) -> bool {
                 staged: s2,
                 mount_group: m2,
                 live: l2,
+                completed_once: c2,
             },
-        ) => pod == p2 && mount == d2 && staged == s2 && mount_group == m2 && live == l2,
+        ) => {
+            pod == p2
+                && mount == d2
+                && staged == s2
+                && mount_group == m2
+                && live == l2
+                && completed_once == c2
+        }
         _ => false,
     }
 }
@@ -1962,12 +1986,14 @@ async fn execute<B: VolumeBackend>(
             staged,
             mount_group,
             live,
+            completed_once,
         } => match &*mount.spec {
             VolumeSpec::Csi(c) => {
                 let how = PublishHow {
                     staged: *staged,
                     mount_group: *mount_group,
                     live: *live,
+                    completed_once: *completed_once,
                 };
                 publish_csi(shared, key, pod, fresh.unwrap_or(c), mount, how)
                     .await
@@ -2864,6 +2890,7 @@ struct PublishHow {
     staged: bool,
     mount_group: bool,
     live: Live,
+    completed_once: bool,
 }
 
 /// rc17 audit2 RC16FC-05-J: a live republish (recovered, `requiresRepublish`
@@ -2923,6 +2950,7 @@ fn pending_journal(
     mount: &DesiredMount,
     staging_path: String,
     ownership_owed: bool,
+    ever_completed: bool,
 ) -> VolData {
     VolData {
         driver_name: spec.driver.clone(),
@@ -2939,6 +2967,8 @@ fn pending_journal(
         // Durable before the first bind: a crash before or during the walk
         // never loses it (cleared only by the `complete` record).
         ownership_owed,
+        // Sticky across every re-setup (rc17 audit2 r8 S2).
+        ever_completed,
         stage_mounted: false,
         stage_mount_required: false,
         stage_generation: None,
@@ -2987,8 +3017,10 @@ async fn publish_csi<B: VolumeBackend>(
         String::new()
     };
     let fs_group = spec.local_fs_group(mount.fs_group, how.mount_group);
+    // rc17 audit2 r8 S2: only a publication's first-ever completion walks.
+    let walk = fs_group.is_some() && !how.completed_once;
     let settled = settle_live(shared, key, pod, mount, how.live).await?;
-    let (live, owed) = publish_decision(settled, fs_group.is_some(), &target)?;
+    let (live, mut owed) = publish_decision(settled, walk, &target)?;
     if !live && matches!(settled, Live::Yes | Live::Legacy(_)) {
         forget_live(&mut shared.lock(), key, pod, &mount.dir_name);
     }
@@ -2999,22 +3031,26 @@ async fn publish_csi<B: VolumeBackend>(
         mount,
         staging.clone(),
         owed,
+        how.completed_once,
     );
     let finalized = matches!(settled, Live::Legacy(_)).then(|| VolData {
         state: JournalState::Complete,
         ownership_owed: false,
+        ever_completed: true,
         ..fresh.clone()
     });
     if !live {
         // The `pending` journal of a first setup is durable before its
         // `NodePublishVolume`: it is what attributes the stage to the pod
-        // (rc17 audit2 r8 S1).
+        // (rc17 audit2 r8 S1). A journal on disk that shows an earlier
+        // completion keeps this setup walk-free (S2).
         let s = Arc::clone(shared);
         let (pod, name) = (pod.clone(), mount.dir_name.clone());
-        blocking(move || {
-            fsops::prepare_publish(&s.root, &s.paths, &s.durable, &pod, &name, &fresh)
+        let ever = blocking(move || {
+            fsops::prepare_publish(&s.root, &s.paths, &s.durable, &pod, &name, fresh)
         })
         .await?;
+        owed &= !ever;
     }
     let group = mount.fs_group.filter(|_| how.mount_group);
     let volume_context = publish_volume_context(spec);
@@ -3039,7 +3075,7 @@ async fn publish_csi<B: VolumeBackend>(
             let s = scrub_csi_status(s, &spec.publish_secrets, token_val);
             csi_op_error("NodePublishVolume", s, secret_bearing)
         })?;
-    let root = capture_publication(shared, &target).await?;
+    let (root, fd) = capture_publication(shared, spec, &target).await?;
     if live {
         // Content refresh only: never an ownership change of a volume in use.
         if let Some(finalized) = finalized {
@@ -3050,46 +3086,44 @@ async fn publish_csi<B: VolumeBackend>(
         }
         return Ok(root);
     }
-    finish_first_setup(
-        shared,
-        spec,
+    let first = FirstSetup {
+        key,
         pod,
         mount,
-        &target,
-        dir,
-        fs_group.filter(|_| owed),
-    )
-    .await?;
+        target: &target,
+        fs_group: fs_group.filter(|_| owed),
+        root: &root,
+    };
+    finish_first_setup(shared, spec, first, dir, fd).await?;
     Ok(root)
 }
 
-/// The root a target opens to right after its `NodePublishVolume`: the
-/// only one a handoff may pin (rc17 audit2 r7 R2). It must be the driver's
-/// publication (a mount point, or the driver's symlink); anything else, or
-/// an unreadable target, fails the publish (retried; nothing is handed
-/// over meanwhile).
+/// The root a target opens to right after its `NodePublishVolume`, and the
+/// `O_PATH` descriptor it was read from: the only root a handoff may pin
+/// (rc17 audit2 r7 R2) and the only tree an owed walk may change. It must
+/// be the driver's publication (rc17 audit2 RC16FC-05-J-capture): a mount
+/// point whose mount ID in the mount table is the descriptor's own, or a
+/// symlink whose text is the source the driver itself reports for this
+/// very publication ([`VolumeBackend::publication_link`]). Anything else,
+/// or an unreadable target, fails the publish (retried; nothing is handed
+/// over or walked meanwhile).
 async fn capture_publication<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
+    spec: &CsiVolumeSpec,
     target: &Path,
-) -> Result<Root> {
+) -> Result<(Root, OwnedFd)> {
     let s = Arc::clone(shared);
     let t = target.to_path_buf();
+    let (driver, volume) = (spec.driver.clone(), spec.volume_handle.clone());
     blocking(move || {
-        let fail = |why: String| {
+        let mount_id = s.snapshot_mounts()?.mount_id_at(&t);
+        let link = s.backend.publication_link(&driver, &volume, &t);
+        observe::capture_publication(&t, mount_id, link.as_deref()).map_err(|why| {
             Error::new(
                 ErrorKind::NotPublished,
                 format!("{} after NodePublishVolume: {why}", t.display()),
             )
-        };
-        let mounted = s.snapshot_mounts()?.is_mount_point(&t);
-        let root = observe::capture(&t).map_err(|e| fail(e.to_string()))?;
-        if mounted || root.is_link() {
-            Ok(root)
-        } else {
-            Err(fail(
-                "neither a mount point nor the driver's symlink".to_owned(),
-            ))
-        }
+        })
     })
     .await
 }
@@ -3127,32 +3161,57 @@ async fn settle_live<B: VolumeBackend>(
     }
 }
 
+/// What [`finish_first_setup`] completes.
+struct FirstSetup<'a> {
+    key: &'a UniqueVolumeName,
+    pod: &'a PodUid,
+    mount: &'a DesiredMount,
+    target: &'a Path,
+    /// The owed walk's group (`None`: nothing owed).
+    fs_group: Option<u32>,
+    /// The captured root ([`capture_publication`]).
+    root: &'a Root,
+}
+
 /// The local steps after a first setup's `NodePublishVolume`: the owed
 /// ownership walk (`fs_group`), then the completion record. A crash in
 /// between leaves a `pending` journal (ownership still owed) that
 /// reconstruction re-runs.
+///
+/// rc17 audit2 RC16FC-05-J-capture: the walk runs on the captured
+/// descriptor (reopened `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`), never on
+/// the path again, and the target must still open to the captured root
+/// right before the completion is recorded. If it does not, the
+/// completion is withheld (r8 P6): the journal stays `pending` (a later
+/// first completion may walk), a confirmed loss marks the target lost, and
+/// the publish fails (retried).
 async fn finish_first_setup<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     spec: &CsiVolumeSpec,
-    pod: &PodUid,
-    mount: &DesiredMount,
-    target: &Path,
+    first: FirstSetup<'_>,
     dir: PathBuf,
-    fs_group: Option<u32>,
+    fd: OwnedFd,
 ) -> Result<()> {
     let s = Arc::clone(shared);
+    let fs_group = first.fs_group;
     // Upstream `local`: ownership only while no other pod mounts the
     // volume. The actor serializes this volume's operations, so the set of
     // other publications cannot change before the walk below.
     let others = if spec.fs_group_policy == FsGroupPolicy::LocalVolume && fs_group.is_some() {
-        Some(other_references(shared, spec, pod, &mount.dir_name))
+        Some(other_references(
+            shared,
+            spec,
+            first.pod,
+            &first.mount.dir_name,
+        ))
     } else {
         None
     };
     let read_only = spec.read_only;
-    let policy = mount.fs_group_change_policy;
-    let target = target.to_path_buf();
-    blocking(move || {
+    let policy = first.mount.fs_group_change_policy;
+    let target = first.target.to_path_buf();
+    let expected = first.root.clone();
+    let withheld = blocking(move || {
         if let Some(gid) = fs_group {
             let walk = match &others {
                 None => true,
@@ -3163,15 +3222,53 @@ async fn finish_first_setup<B: VolumeBackend>(
                     Sharing::Uncertain(why) => return Err(owed_walk_held(&target, &why)),
                 },
             };
-            if walk {
-                fsops::apply_fs_group_to_target(
-                    &s.root, &s.paths, &target, gid, read_only, policy,
-                )?;
+            // [parity] Upstream `SetVolumeOwnership` walks with
+            // `filepath.Walk`, which never descends a symlink root: the
+            // driver's symlink publication keeps its source's ownership.
+            if walk && !expected.is_link() {
+                fsops::apply_fs_group_to_root(&fd, gid, read_only, policy)?;
             }
         }
-        fsops::set_journal_complete(&dir)
+        let mounted = s.mounts.snapshot().map(|t| t.is_mount_point(&target));
+        if let Err(seen) = observe::pin(&target, Some(&expected), mounted) {
+            return Ok(Some(seen));
+        }
+        fsops::set_journal_complete(&dir)?;
+        Ok(None)
     })
-    .await
+    .await?;
+    let why = match withheld {
+        None => return Ok(()),
+        Some(Observed::Lost(why)) => {
+            let dir_name = &first.mount.dir_name;
+            mark_target_lost(
+                &mut shared.lock(),
+                first.key,
+                first.pod,
+                dir_name,
+                None,
+                &why,
+            );
+            why
+        }
+        Some(Observed::Unknown(why)) => why,
+        Some(Observed::Intact) => "withheld".to_owned(),
+    };
+    Err(completion_withheld(first.target, &why))
+}
+
+/// A first setup whose target no longer opens to the captured root before
+/// its completion: the journal stays `pending` and the publish is retried.
+#[cold]
+#[inline(never)]
+fn completion_withheld(target: &Path, why: &str) -> Error {
+    Error::new(
+        ErrorKind::NotPublished,
+        format!(
+            "{} changed before its completion was recorded ({why}): completion withheld",
+            target.display()
+        ),
+    )
 }
 
 /// An owed ownership walk whose sharing state is uncertain: the journal
@@ -4425,6 +4522,7 @@ mod expansion_tests {
                 root: None,
                 lost: false,
                 refreshing: false,
+                completed_once: true,
             },
         );
         let t = check(&st).expect("live publication");
@@ -4487,6 +4585,7 @@ mod expansion_tests {
             staged: true,
             mount_group: false,
             live: Live::No,
+            completed_once: false,
         }));
         assert!(!excludes_expansion(&Op::Capabilities {
             driver: "d".to_owned()
