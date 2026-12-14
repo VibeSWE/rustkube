@@ -202,6 +202,10 @@ pub struct Report {
     /// `ClusterTrustBundle`s converted from `certificates.k8s.io/v1beta1` to
     /// `certificates.k8s.io/v1`.
     pub converted_cluster_trust_bundles: Vec<ConvertedClusterTrustBundle>,
+    /// CustomResourceDefinitions converted from upstream's
+    /// `apiextensions.k8s.io/v1beta1` storage version to `v1` (F-329; see
+    /// [`super::crd_v1beta1`]).
+    pub converted_crds: Vec<String>,
     /// Not portable (with reasons).
     pub skipped: Vec<Item>,
     /// Not importable faithfully (with reasons).
@@ -896,22 +900,47 @@ impl Planner {
         *self.report.resources.entry(resource).or_insert(0) += 1;
     }
 
-    fn crd(&mut self, kv: &SourceKv, key: &str) -> Result<(), String> {
+    /// Imports a CRD (or records its reject). F-329: a CRD that cannot be
+    /// converted from upstream's `v1beta1` storage form, or that is a legacy
+    /// non-pruning CRD, is a mandatory reject: skipping it would silently drop
+    /// the CRD and every object of it.
+    fn crd(&mut self, kv: &SourceKv, key: &str) {
         let name = key.strip_prefix(rk_crd::CRD_PREFIX).unwrap_or_default();
         let (plural, group) = name.split_once('.').unwrap_or((name, ""));
         let gp = (group.to_owned(), plural.to_owned());
-        let r = self.crd_inner(kv, name);
+        let mut mandatory = false;
+        let r = self.crd_inner(kv, name, &mut mandatory);
         self.crds.insert(
             gp,
             r.clone()
                 .map_err(|e| format!("its CustomResourceDefinition `{name}` was rejected: {e}")),
         );
-        r.map(|_| ())
+        match r {
+            Err(e) if mandatory => self.reject_mandatory(key, e),
+            Err(e) => self.reject(key, e),
+            Ok(_) => {}
+        }
     }
 
-    fn crd_inner(&mut self, kv: &SourceKv, name: &str) -> Result<CompiledCrd, String> {
+    fn crd_inner(
+        &mut self,
+        kv: &SourceKv,
+        name: &str,
+        mandatory: &mut bool,
+    ) -> Result<CompiledCrd, String> {
         let (c, m, v) = map_revs(kv, self.offset)?;
-        let (mut crd, d) = decode_typed::<CustomResourceDefinition>(&kv.value)?;
+        *mandatory = true;
+        let converted = super::crd_v1beta1::v1beta1_to_v1(&kv.value)
+            .map_err(|e| format!("cannot convert from upstream storage: {e}"))?;
+        if converted
+            .as_ref()
+            .is_some_and(|c| c.preserve_unknown_fields)
+        {
+            return Err(super::crd_v1beta1::PRESERVE_UNKNOWN_FIELDS_REASON.to_owned());
+        }
+        *mandatory = false;
+        let raw = converted.as_ref().map_or(kv.value.as_slice(), |c| &c.json);
+        let (mut crd, d) = decode_typed::<CustomResourceDefinition>(raw)?;
         check_meta(&d.meta, "", name)?;
         // RC16FA-04-T/U/V: the bundle reader's accepted-names check.
         let (spec, accepted) = (&crd.spec.names, &crd.status.accepted_names);
@@ -945,6 +974,9 @@ impl Planner {
         }
         self.note_value(d.transcoded);
         self.entries.push(entry(kv.key.clone(), d.value, c, m, v));
+        if converted.is_some() {
+            self.report.converted_crds.push(name.to_owned());
+        }
         self.report.crds.push(name.to_owned());
         self.report.builtin_objects += 1;
         self.count("customresourcedefinitions.apiextensions.k8s.io".to_owned());
@@ -1278,9 +1310,7 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
         } else if kv.lease != 0 {
             p.skip(key, "bound to an etcd lease (TTL); not migrated");
         } else if key.starts_with(rk_crd::CRD_PREFIX) {
-            if let Err(e) = p.crd(kv, key) {
-                p.reject(key, e);
-            }
+            p.crd(kv, key);
         } else {
             rest.push((kv, key));
         }
