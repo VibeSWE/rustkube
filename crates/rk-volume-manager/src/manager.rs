@@ -2211,6 +2211,21 @@ async fn stage<B: VolumeBackend>(
         // The root of a mounted stage, for every later observation (an
         // unreadable one stays unknown: staged publishes then hold).
         let root = mounted.then(|| observe::capture(&staging).ok()).flatten();
+        // rc17 audit2 RC16FC-05-L-restage (r8 S3): a stage once proven a
+        // mount point completes only as a verifiable mount again; an
+        // idempotent `NodeStageVolume` that left the path bare (or a mount
+        // gone before this snapshot) is retried, never recorded mountless.
+        // A driver whose stage never was a mount point is unaffected.
+        let required = VolData::load(&dir)?.is_some_and(|j| j.stage_mount_required);
+        if required && root.is_none() {
+            return Err(Error::new(
+                ErrorKind::NotPublished,
+                format!(
+                    "{} was a mount point before and NodeStageVolume left no verifiable mount                      there: not staged (retried)",
+                    staging.display()
+                ),
+            ));
+        }
         fsops::set_stage_complete(&dir, mounted, root.as_ref().map(Root::generation))?;
         Ok((mounted, root))
     })
@@ -3067,6 +3082,12 @@ async fn publish_csi<B: VolumeBackend>(
     let token_val = spec.publish_attributes.get(TOKENS_ATTR).map(String::as_str);
     // Projected tokens in the volume context are credentials too.
     let secret_bearing = !req.secrets.is_empty() || token_val.is_some();
+    if how.staged {
+        // rc17 audit2 RC16FC-05-L-preflight (r8 S3): the stage is observed
+        // against its recorded generation right before the dispatch, after
+        // every API preflight and the durable setup.
+        stage_gate(shared, key, None).await?;
+    }
     shared
         .backend
         .node_publish_volume(&spec.driver, req)
@@ -3075,6 +3096,12 @@ async fn publish_csi<B: VolumeBackend>(
             let s = scrub_csi_status(s, &spec.publish_secrets, token_val);
             csi_op_error("NodePublishVolume", s, secret_bearing)
         })?;
+    if how.staged {
+        // ... and again after it: a stage that changed during the RPC
+        // withholds the completion (the target is set up again once the
+        // stage is).
+        stage_gate(shared, key, Some((pod, &mount.dir_name))).await?;
+    }
     let (root, fd) = capture_publication(shared, spec, &target).await?;
     if live {
         // Content refresh only: never an ownership change of a volume in use.
@@ -3159,6 +3186,57 @@ async fn settle_live<B: VolumeBackend>(
             ),
         )),
     }
+}
+
+/// rc17 audit2 RC16FC-05-L-preflight (r8 S3): the stage of `key` still
+/// opens to its recorded generation. A confirmed loss demotes it (staged
+/// again first); an unreadable stage holds. `after`: the publication whose
+/// `NodePublishVolume` just ran: its completion is withheld, and a
+/// confirmed loss marks its target lost (set up again after the stage, r8
+/// P6). A mountless stage (its record says so) is not observed.
+async fn stage_gate<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    key: &UniqueVolumeName,
+    after: Option<(&PodUid, &String)>,
+) -> Result<()> {
+    let (lost, why) = match observe_stage(shared, key).await {
+        Seen::NotApplicable | Seen::Observed(Observed::Intact) => return Ok(()),
+        Seen::Observed(Observed::Lost(why)) => (true, why),
+        Seen::Observed(Observed::Unknown(why)) => (false, why),
+    };
+    if lost {
+        let mut st = shared.lock();
+        if let Some((pod, dir)) = after {
+            mark_target_lost(&mut st, key, pod, dir, None, &why);
+        }
+        if let Some(v) = st.asw.volume_mut(key) {
+            if v.global == GlobalMountState::Staged {
+                demote_stage(v);
+            }
+        }
+    }
+    Err(stage_gate_error(after.is_some(), lost, &why))
+}
+
+/// A staged publish whose stage no longer opens to its recorded generation.
+#[cold]
+#[inline(never)]
+fn stage_gate_error(after: bool, lost: bool, why: &str) -> Error {
+    let when = if after {
+        "changed during NodePublishVolume"
+    } else {
+        "is not intact before NodePublishVolume"
+    };
+    let then = match (after, lost) {
+        (false, true) => "staged again first, nothing published",
+        (false, false) => "held, nothing published",
+        (true, true) => "completion withheld, staged and published again",
+        (true, false) => "completion withheld",
+    };
+    Error::new(
+        ErrorKind::NotPublished,
+        format!("the stage {when} ({why}): {then}"),
+    )
 }
 
 /// What [`finish_first_setup`] completes.
@@ -3673,11 +3751,15 @@ impl<B: VolumeBackend> VolumeManager<B> {
         desires_changed(&self.shared, &mut st, &touched);
         mark_remount_required(&mut st, &pod.uid, &touched);
         // A kubelet sync makes the pod's held publish targets eligible at
-        // once (still a retry: the shared retry budget paces it).
+        // once (still a retry: the shared retry budget paces it). A retry
+        // that already holds a budget reservation keeps its reserved time:
+        // spending it early would let a resync jump the queue and overrun
+        // the shared rate (rc17 audit2 RC16FC-05-rate-fairness).
         let now = Instant::now();
         for ((k, slot), b) in &mut st.backoff {
             if matches!(slot, Slot::Target(p, _) if *p == pod.uid)
                 && !b.unpublish
+                && !b.granted
                 && touched.contains(k)
             {
                 b.until = b.until.min(now);
