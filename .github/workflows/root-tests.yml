@@ -71,7 +71,7 @@ jobs:
           run=true
           if [ "$IS_WAVE5" = true ] && [ -n "$BEFORE" ] && [ "${BEFORE//0/}" != "" ] \
             && git fetch -q --depth=1 origin "$BEFORE"; then
-            python3 scripts/root-gated-tests.py --dep-dirs rustkube-rt rustkube-kubelet-rt rk-csi-local > dirs.txt
+            python3 scripts/root-gated-tests.py --dep-dirs rustkube-rt rustkube-kubelet-rt rk-csi-local rustkube > dirs.txt
             printf '%s\n' Cargo.toml Cargo.lock rust-toolchain.toml .github/workflows/root-tests.yml \
               scripts/root-gated-tests.py scripts/root-gated-tests.expected >> dirs.txt
             git diff --name-only "$BEFORE" HEAD > changed.txt
@@ -121,6 +121,14 @@ jobs:
             pkg: rk-csi-local
             select: ""
             lister: crates/rk-csi-local
+            nsprivate: "1"
+            quarantine: ""
+          # F-324 U5: uninstall's handle cases (bind mounts at and below
+          # fixed roots, nested cgroup mounts) in a private mount namespace.
+          - leg: rustkube-uninstall
+            pkg: rustkube
+            select: --lib
+            lister: crates/rustkube src/uninstall
             nsprivate: "1"
             quarantine: ""
     steps:
