@@ -878,8 +878,13 @@ async fn ensure_token<C: RkClient>(
         .create_token(ctx, fetch.ns, fetch.sa, &req, &CreateOptions::default())
         .await
         .map_err(|e| Error::api("create serviceaccount token", e))?;
-    let expires = time_to_system(&resp.0.status.expiration_timestamp)
-        .unwrap_or_else(|| fetch.now + Duration::from_secs(u64::try_from(exp).unwrap_or(0)));
+    let expires = time_to_system(&resp.0.status.expiration_timestamp).unwrap_or_else(|| {
+        // F-332: never `SystemTime + Duration` on a user-set value.
+        fetch
+            .now
+            .checked_add(Duration::from_secs(u64::try_from(exp).unwrap_or(0)))
+            .unwrap_or(fetch.now)
+    });
     out.token_lifetimes.insert(
         key.clone(),
         TokenLifetime {
