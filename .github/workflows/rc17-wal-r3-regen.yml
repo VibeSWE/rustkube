@@ -1,0 +1,43 @@
+# rc17 WAL r3: regenerate the v2-minor1 golden fixture (branch-only, never lands).
+name: rc17 WAL r3 regen
+
+on:
+  push:
+    branches: ["t3/rc17-wal-damaged-frame-r3-regen*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  regen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: regenerate twice, compare, run format_golden
+        run: |
+          set -x
+          F=crates/rk-raft-store/tests/format_golden
+          RK_REGEN_FORMAT_GOLDEN=1 cargo test --locked -p rk-raft-store --test linux_e2e format_golden::regenerate_when_requested
+          cp -r $F/v2-minor1 /tmp/a
+          RK_REGEN_FORMAT_GOLDEN=1 cargo test --locked -p rk-raft-store --test linux_e2e format_golden::regenerate_when_requested
+          diff -r /tmp/a $F/v2-minor1 && echo "REGEN DETERMINISTIC"
+          find $F -type f | sort | xargs sha256sum
+          for f in $F/v2/wal/* $F/v2-minor1/wal/*; do echo "$f: $(xxd -l 8 -s 0 -p $f) minor=$(xxd -l 1 -s 5 -p $f) epoch=$(xxd -l 8 -s 8 -p $f)"; done
+          set +e
+          cargo test --locked -p rk-raft-store --test linux_e2e format_golden -- --test-threads=1 2>&1 | tee out.txt
+          grep -E '^test |panicked|test result' out.txt
+          cd $F && tar czf /tmp/v2-minor1.tgz v2-minor1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v2-minor1
+          path: /tmp/v2-minor1.tgz
