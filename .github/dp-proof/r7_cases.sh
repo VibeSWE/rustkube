@@ -215,6 +215,6 @@ r7_port_edit_case down 41170 || true
 r7_ipv6_case live 41180 || true
 r7_ipv6_case down 41190 || true
 r7_new_flow_down_case 41200 10.77.0.223 || true
-r7_clean -- rk7-x rk7-y
+# rk7-x / rk7-y stay for the r8 cases (r8_cases.sh deletes them)
 if [ -n "$R7SEC" ]; then on rkB "sudo -n ip addr del $R7SEC dev host0" >>"$O/dp.log" 2>&1 || true; fi
 agent_ready || { helper stop agent >/dev/null 2>&1; helper start agent >>"$O/dp.log"; agent_ready || log "agent not Ready after the r7 cases"; }

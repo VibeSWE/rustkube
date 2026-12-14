@@ -5,7 +5,7 @@
 name: dp-proof
 on:
   push:
-    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5", "t3/dp-proof-gha-r6", "t3/dp-proof-gha-r7"]
+    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5", "t3/dp-proof-gha-r6", "t3/dp-proof-gha-r7", "t3/dp-proof-gha-r8"]
 permissions:
   contents: read
 concurrency:
@@ -32,6 +32,7 @@ jobs:
           . wf/.github/dp-proof/params.env
           S=${{ matrix.side }}; S=${S^^}
           c=${S}_COMMIT; h=${S}_SHA256
+          [[ "${!c}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::$c is not a 40-hex commit (held branch pushed before its head was pinned?)"; exit 1; }
           { echo "commit=${!c}"; echo "sha=${!h}"; echo "rustc=$RC_RUSTC"; echo "gcc=$RC_GCC"; } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:

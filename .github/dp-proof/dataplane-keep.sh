@@ -675,6 +675,10 @@ log "[4j] r7: drain then remove-all / Service delete / LB source-range narrowing
 # shellcheck source=.github/dp-proof/r7_cases.sh
 . "$HERE/r7_cases.sh"
 
+log "[4j8] r8: exact dispatch oracle cases (RC16FC-07 r7 audit2): selectorless Service delete, non-local ExternalIP removal, foreign DNAT, reject-only ExternalIP + last NodePort backend withdrawn"
+# shellcheck source=.github/dp-proof/r8_cases.sh
+. "$HERE/r8_cases.sh"
+
 log "[4k] R5-6: large-table first sync, readyz, RSS and stop latency on a table-keeping server restart (INFO; readyz/stop > 15 s = availability FAIL)"
 # shellcheck source=.github/dp-proof/r56_scale.sh
 . "$HERE/r56_scale.sh"
