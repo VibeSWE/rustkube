@@ -1507,7 +1507,7 @@ fn install_uninstall_reinstall_in_both_orders() {
     let join = service::AgentJoin {
         server: "https://10.0.0.5:6443".to_owned(),
         ca_cert: pb("/root/ca.crt"),
-        token_file: pb(service::JOIN_TOKEN_FILE),
+        token_file: None,
         node_name: "worker-1".to_owned(),
         data_dir: pb(service::AGENT_DATA_DIR),
     };
