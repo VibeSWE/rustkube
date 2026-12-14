@@ -1183,3 +1183,83 @@ async fn a_deferred_pod_gets_its_final_decision_when_the_reconcile_window_closes
     assert!(h.kubelet.allocation().allocated(&uid).is_some());
     h.kubelet.shutdown().await;
 }
+
+/// F-336: a stopping kubelet abandons an in-flight graceful kill instead of
+/// waiting its grace out (upstream returns from `run()` on its signal,
+/// `cmd/kubelet/app/server.go:304,1004-1009`). The runtime outlives the
+/// process (a detached managed runtime), so after the restart the pod is
+/// still terminating with its `SIGTERM`-ignoring container still running,
+/// and the new kubelet's worker kills it again — with the pod's full grace,
+/// as upstream (`pkg/kubelet/pod_workers.go:1009-1020`: a fresh worker has
+/// no recorded grace and takes `deletionGracePeriodSeconds`) — and never
+/// restarts it.
+#[tokio::test(start_paused = true)]
+async fn shutdown_abandons_a_long_graceful_kill_and_the_next_kubelet_rekills() {
+    let mut h = Harness::start().await;
+    h.rt.script("app", ContainerScript::default().ignoring_sigterm());
+    let mut p = pod("slow", vec![container("app")]);
+    p.spec.termination_grace_period_seconds = Some(3600);
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("app running", Duration::from_secs(30), || {
+        h.containers_named(&uid, "app")
+            .iter()
+            .any(rk_kubelet::runtime::ContainerInfo::is_running)
+    })
+    .await;
+    h.api.delete::<v1::Pod>(NS, "slow", None).expect("delete");
+    wait_until("3600 s stop in flight", Duration::from_secs(30), || {
+        h.op_index("stop app#0 grace=3600s").is_some()
+            || h.op_index("stop app#0 grace=3599s").is_some()
+    })
+    .await;
+
+    let stopping = tokio::time::Instant::now();
+    h.kubelet.shutdown().await;
+    let took = stopping.elapsed();
+    assert!(
+        took < Duration::from_secs(10),
+        "kubelet stop waited the graceful kill out: {took:?}"
+    );
+    assert!(
+        h.ops_matching("sigkill").is_empty(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    let pod_now = h.pod("slow").expect("still in the API");
+    assert!(pod_now.metadata.deletion_timestamp.is_some());
+    assert!(
+        h.containers_named(&uid, "app")
+            .iter()
+            .any(rk_kubelet::runtime::ContainerInfo::is_running),
+        "the abandoned stop must not have killed the container"
+    );
+
+    let next = Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
+    h.kubelet = next;
+    h.kubelet.start().await.expect("restart");
+    wait_until(
+        "re-killed by the new kubelet",
+        Duration::from_secs(30),
+        || h.ops_matching("stop app#0 grace=").len() >= 2,
+    )
+    .await;
+    let rekill = h.ops_matching("stop app#0 grace=");
+    let last = rekill.last().expect("re-kill");
+    assert!(
+        last.op == "stop app#0 grace=3600s" || last.op == "stop app#0 grace=3599s",
+        "{last:?}"
+    );
+    // The grace runs out (virtual time): SIGKILL, the pod is removed, and
+    // the container was never recreated.
+    wait_until("pod removed", Duration::from_secs(4000), || {
+        h.pod("slow").is_none()
+    })
+    .await;
+    assert!(!h.ops_matching("sigkill").is_empty());
+    assert!(
+        h.op_index("create app#1").is_none(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert!(h.op_index("start app#1").is_none(), "{:?}", h.rt.op_names());
+}

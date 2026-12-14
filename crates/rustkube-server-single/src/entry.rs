@@ -801,6 +801,36 @@ fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
         })
 }
 
+/// How long the stopped server's runtime may still wait for leftover
+/// blocking work (F-336). A pod worker that abandoned a graceful kill on
+/// shutdown can leave its runtime call (`StopContainer` with the pod's
+/// grace, up to ~49.7 days on the native runtime) running on a blocking
+/// thread; dropping the runtime would wait for it. The runtime keeps that
+/// stop on its own, so the call is abandoned after this bound — far inside
+/// the installed unit's `TimeoutStopSec` (`rustkube::service::STOP_TIMEOUT_SECS`,
+/// 150 s), which also covers the clean stop itself.
+pub const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Shuts `rt` down within [`RUNTIME_SHUTDOWN_TIMEOUT`], logging when work
+/// was still running at the bound (and is abandoned with the process).
+/// Used by `rustkube server` and `rustkube agent` (both run a kubelet).
+pub fn shutdown_runtime(rt: tokio::runtime::Runtime) {
+    let started = std::time::Instant::now();
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    if started.elapsed() >= RUNTIME_SHUTDOWN_TIMEOUT {
+        crate::log::warn(
+            "server",
+            "runtime_shutdown_timeout",
+            format!(
+                "blocking work still running {}s after the server stopped was abandoned \
+                 (e.g. a pod's graceful stop: the node runtime finishes it, the next \
+                 server re-kills a still-terminating pod)",
+                RUNTIME_SHUTDOWN_TIMEOUT.as_secs()
+            ),
+        );
+    }
+}
+
 /// Tokio worker thread stack size (8 MiB): provides ample headroom for deep
 /// unoptimised debug async chains (kubelet status writes over loopback and
 /// HTTP/1.1 workload writes) as well as release admission/webhook stacks.
@@ -883,7 +913,11 @@ pub fn run(args: &[String]) -> ExitCode {
             install_metrics_cap_warning();
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
             match build_runtime(workers) {
-                Ok(rt) => rt.block_on(run_single_node(cfg, opts)),
+                Ok(rt) => {
+                    let code = rt.block_on(run_single_node(cfg, opts));
+                    shutdown_runtime(rt);
+                    code
+                }
                 Err(code) => code,
             }
         }
