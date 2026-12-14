@@ -8,7 +8,7 @@
 name: dp-proof
 on:
   push:
-    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5", "t3/dp-proof-gha-r6", "t3/dp-proof-gha-r7", "t3/dp-proof-gha-r8", "t3/dp-proof-gha-r9", "t3/dp-proof-gha-r9b", "t3/dp-proof-gha-r9-shake"]
+    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5", "t3/dp-proof-gha-r6", "t3/dp-proof-gha-r7", "t3/dp-proof-gha-r8", "t3/dp-proof-gha-r9", "t3/dp-proof-gha-r9b", "t3/dp-proof-gha-r9-shake", "t3/dp-proof-gha-r9c"]
 permissions:
   contents: read
 concurrency:
@@ -204,9 +204,10 @@ jobs:
               d = {}
               try:
                   for l in open(p):
-                      f = l.split(None, 3)
+                      f = l.split(None, 5)
                       if len(f) >= 3 and f[0] == "CASE":
-                          d[f[1]] = f[2]
+                          tg = f[3] if len(f) > 3 and f[3].startswith("[") and f[3].endswith("]") else "-"
+                          d[f[1]] = (f[2], tg, len(f) > 4 and f[4] == "guard")
               except OSError:
                   pass
               return d
@@ -216,17 +217,22 @@ jobs:
           R9 = ["r9_" + x for x in ("restart_no_udp_slice_down restart_udp_slice_down service_only_change_live "
                 "endpoint_removed_live endpoint_removed_down service_emptied_live service_emptied_down "
                 "nodeport_backend_changed_live nodeport_backend_changed_down").split()]
-          print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
-          bad = 0
+          print("| case | tag | neg (pre-fix) | pos (fix) | pair |\n|---|---|---|---|---|")
+          bad = 0; per = {}
           for c in sorted(set(neg) | set(pos) | set(R9)):
-              n, p = neg.get(c, "-"), pos.get(c, "-")
-              guard = c.endswith("_removes")  # removal paths: rc16 removes the table too, so NEG PASS is expected
-              if c.endswith("_info") or "INFO" in (n, p):  # reported only (r7/r8 semantics, new binary path, kind leg, ...)
-                  print(f"| {c} | {n} | {p} | INFO |"); continue
-              v = ("GUARD OK" if guard else "PROVEN" if n == "FAIL" else "NOT DISCRIMINATING") if p == "PASS" else \
+              (n, tn, gn), (p, tp, gp) = neg.get(c, ("-", "-", False)), pos.get(c, ("-", "-", False))
+              tag = tp if tp != "-" else tn
+              guard = gp or gn or c.endswith("_removes")  # coordinator guards + removal paths: NEG PASS expected, never proof
+              if c.endswith("_info") or c.endswith("_gap") or "INFO" in (n, p):  # reported only (gaps, r7/r8 semantics, ...)
+                  print(f"| {c} | {tag} | {n} | {p} | INFO |"); continue
+              v = ("GUARD OK (not counted)" if guard else "PROVEN" if n == "FAIL" else "NOT DISCRIMINATING") if p == "PASS" else \
                   ("POS MISSING" if p == "-" else "POS FAIL")
               bad += p != "PASS"
-              print(f"| {c} | {n} | {p} | {v} |")
+              if not guard: per.setdefault(tag, []).append(f"{c}: NEG {n} / POS {p}")
+              print(f"| {c} | {tag} | {n} | {p} | {v} |")
+          print("\n| ledger id (counted, guards excluded) | NEG / POS per case |\n|---|---|")
+          for k in sorted(per):
+              print(f"| {k} | " + "; ".join(per[k]) + " |")
           print("\n| kind oracle (upstream v1.37.3) | status |\n|---|---|")
           for c in sorted(kind):
               print(f"| {c} | {kind[c]} (INFO) |")

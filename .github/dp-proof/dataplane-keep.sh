@@ -56,8 +56,17 @@ R9K=${5:-}   # the kind oracle's r9 role sets (r9_kind.sh); missing = every r9 c
 mkdir -p "$O"; : >"$O/cases.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd); H=$REPO/tools/two-node-cluster
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/dp.log"; }
+# audit2 ledger tags (user rule 2026-12-14; coordinator FC-07 r9 rulings after shake 49320124514): the discriminating cases
+# (the 6 r9 role sets NEG got wrong + udp_dup_vip_owner) carry the FC-07 blocker ids (PENDING until the worker's r9 ready
+# report maps them); the regression guards (NEG already passes: 3 r9 role sets + 7 others) are [parity] and listed as GUARD,
+# never counted as proof; every other counted case is [parity].
+declare -A TAG=([r9_restart_udp_slice_down]="[FC-07-PENDING]" [r9_endpoint_removed_live]="[FC-07-PENDING]"
+  [r9_endpoint_removed_down]="[FC-07-PENDING]" [r9_service_emptied_live]="[FC-07-PENDING]" [r9_nodeport_backend_changed_live]="[FC-07-PENDING]"
+  [r9_nodeport_backend_changed_down]="[FC-07-PENDING]" [udp_dup_vip_owner]="[FC-07-PENDING]")
+GUARDS=" r9_restart_no_udp_slice_down r9_service_only_change_live r9_service_emptied_down udp_reject_vip_nodeport_collision udp_disable_reenable_reconciles live_anchor_death_removes agent_fake_runtime_proxy_removes server_stop_runtime_removes rollback_rc16_proxy_off rollback_rc16_proxy_on_after_reboot "
 case_line() { # id PASS|FAIL text; with CASE_INFO set (the superseded r7/r8 semantics) the line is INFO, never counted
-  if [ -n "${CASE_INFO:-}" ]; then echo "CASE ${1}_info INFO (would-be $2; $CASE_INFO): ${*:3}"; else echo "CASE $1 $2 ${*:3}"; fi | tee -a "$O/cases.txt"; }
+  local t="${TAG[$1]:-[parity]}"; [ "${GUARDS/ $1 /}" != "$GUARDS" ] && t="[parity] guard"
+  if [ -n "${CASE_INFO:-}" ]; then echo "CASE ${1}_info INFO (would-be $2; $CASE_INFO): ${*:3}"; else echo "CASE $1 $2 $t ${*:3}"; fi | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 SSHO=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15)
 on() { local n=$1; shift; ssh "${SSHO[@]}" "$n" "$@"; }
@@ -389,7 +398,7 @@ EOF
 eps() { k get endpointslices -n rkdp -l "kubernetes.io/service-name=$1" -o "jsonpath={.items[*].endpoints[*].targetRef.name}" 2>/dev/null; }
 for _ in $(seq 1 90); do [ "$(eps rkdp-np)" = np-x ] && [ "$(eps rkdp-ov)" = ov-x ] && [ "$(eps rkdp-dr)" = dr-x ] && [ "$(k get pod np-y -n rkdp -o 'jsonpath={.status.phase}')" = Running ] && break; sleep 2; done
 OVIP=$(k get svc rkdp-ov -n rkdp -o 'jsonpath={.spec.clusterIP}'); DRIP=$(k get svc rkdp-dr -n rkdp -o 'jsonpath={.spec.clusterIP}')
-echo "NOTE ipv6_conntrack NOT RUN: venue gap accepted for rc17 (IPv4 single-stack venue and homelab; unit tests cover v6)" | tee -a "$O/cases.txt"
+echo "CASE ipv6_conntrack_gap INFO COVERAGE GAP (not a pass): NOT RUN, IPv4 single-stack venue; the IPv6 cleanup path is owed by worker unit/netns tests (coordinator 2026-12-14)" | tee -a "$O/cases.txt"
 ct_case() {
   local p1 p2 p3 p4 tstart tready tend
   on rkB "command -v conntrack >/dev/null || sudo -n apt-get install -y -q conntrack >/dev/null" || true
@@ -711,7 +720,7 @@ bulk_case() { # R4-1..4 at scale: a few thousand entries, the first commit's dum
   if [ "$iu" -eq $((2 * N)) ] && [ "$nst" -eq 0 ] && [ "$nkp" -eq "$N" ] && [ "$it" = 1 ] && [ "$ntcp" -eq 1 ]; then case_line ct_bulk_reconcile_tcp_untouched PASS "$why"
   else case_line ct_bulk_reconcile_tcp_untouched FAIL "$why"; fi
   if [ "$is_" = 1 ]; then { [ "$nsctp" -eq 1 ] && [ "$nst" -eq 0 ]; } && case_line ct_sctp_untouched PASS "SCTP entry with the stale UDP tuple kept ($nsctp) while the UDP ones went" || case_line ct_sctp_untouched FAIL "SCTP entry left $nsctp (stale UDP left $nst)"
-  else echo "NOTE ct_sctp_untouched NOT RUN: conntrack -I -p sctp refused in the venue (no SCTP conntrack)" | tee -a "$O/cases.txt"; fi
+  else echo "CASE ct_sctp_untouched_gap INFO COVERAGE GAP (not a pass): NOT RUN, conntrack -I -p sctp refused in the venue (no SCTP conntrack); the SCTP path is owed by worker unit/netns tests" | tee -a "$O/cases.txt"; fi
   on rkB "sudo -n conntrack -D -p udp -d $KEEP >/dev/null 2>&1; sudo -n conntrack -D -p tcp --orig-port-src 41000 >/dev/null 2>&1; sudo -n conntrack -D -p sctp --orig-port-src 41001 >/dev/null 2>&1; true"
 }
 bulk_case || true
