@@ -42,7 +42,8 @@
 //!      leftovers were never cleared) keeps the weaker rule: damage only when a CRC-valid
 //!      frame of the same epoch with `seq >= next_seq` ([`crate::frame::decode_successor`])
 //!      follows the in-flight write (the stop frame's extent when its header is credible,
-//!      else one frame cap). The
+//!      else one frame cap) and no intact frame of an older epoch that starts after the stop
+//!      encloses it (audit R4-A2: such bytes are old user data). The
 //!      exact rule is on `WalEngine::scan_tail`; what it still cannot see is listed on
 //!      [`InteriorDamage`]. Damage is recorded as [`RecoveryReport::interior_damage`]. Under
 //!      [`ChainBreakPolicy::Refuse`] (single voter) open refuses with
@@ -168,7 +169,11 @@ const _: () = assert!(core::mem::size_of::<InteriorDamage>() <= 24);
 /// lengths its record prefixes contradict) the in-flight write is assumed to reach one
 /// frame cap (audit RC16FA-01-R3-3: a torn rc16 write whose header sector never landed must
 /// not be refused on the first upgrade), and any frame inside that window is not evidence:
-/// damage there with successors within one frame cap is hidden on that first open.
+/// damage there with successors within one frame cap is hidden on that first open. Beyond
+/// the window, a CRC-valid current-epoch frame that an intact older-epoch frame starting
+/// after the stop encloses is old user data of the slot's previous life, not evidence
+/// (audit R4-A2); a payload that carries such an older frame over a real successor hides it
+/// on that first open as well.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InteriorDamage {
     /// Byte offset of the first invalid frame (where the chain scan stopped).

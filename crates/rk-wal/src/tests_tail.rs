@@ -1,14 +1,14 @@
-//! Tail-damage rule and next-slot preparation (RC16FA-01, rounds 3 and 4): the audit's exact
-//! R2-1, R2-2, R3-1, R3-2 and R3-3 images, torn writes into fresh and recycled slots, the
-//! legacy minor-0 rule, and [`WalEngine::prepare_step`].
+//! Tail-damage rule and next-slot preparation (RC16FA-01, rounds 3 to 5): the audit's exact
+//! R2-1, R2-2, R3-1, R3-2, R3-3 and R4-A2 images, torn writes into fresh and recycled
+//! slots, the legacy minor-0 rule, and [`WalEngine::prepare_step`].
 
 use core::ops::Range;
 
 use crate::engine::WalEngine;
 use crate::error::WalErrorKind;
 use crate::frame::{
-    BLOCK, BatchBuf, FRAME_HEADER_LEN, MINOR_ZEROED, SECTOR, WalRecordKind, encode_frame,
-    peek_frame_header,
+    BLOCK, BatchBuf, FRAME_HEADER_LEN, LEGACY_MAX_FRAME_BYTES, MINOR_ZEROED, SECTOR, SegmentHeader,
+    WalRecordKind, encode_frame, encode_segment_header_minor, peek_frame_header,
 };
 use crate::io::{BlockStore, Geometry, MemStore};
 use crate::recovery::{ChainBreakPolicy, SlotState};
@@ -505,4 +505,80 @@ fn r3_3_legacy_stale_header_does_not_bound_the_in_flight_write() {
     let mut eng = reopen_at(store, REFUSE, 6).unwrap();
     let idx: Vec<u64> = collect(&mut eng, 7).iter().map(|r| r.0).collect();
     assert_eq!(idx, vec![7, 8]);
+}
+
+/// One record of `data`, as a frame payload.
+fn one_record(data: &[u8]) -> Vec<u8> {
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, data));
+    b.as_bytes().to_vec()
+}
+
+/// The audit's R4-A2 image, as rc16 leaves it in a recycled 2 MiB slot: its previous life
+/// (epoch 1) still holds one-block frames from block 2 on, and the new life (epoch 5,
+/// legacy minor 0, base 1) acknowledged frame 1 at block 1 before a power cut, so the scan
+/// stops on the stale frame at block 2 and probes from block 2 + one frame cap (258). Old
+/// frame 257 (blocks 257..=259) carries in its record a byte-exact epoch-5 frame (seq and
+/// index 3) at block 258, exactly at the probe boundary. With `enclosed` false, frame 257 is
+/// a one-block frame and that epoch-5 frame at block 258 is a real successor.
+fn legacy_copy_at_the_probe_boundary(enclosed: bool) -> MemStore {
+    let seg = 2u64 << 20;
+    let probe = 2 + LEGACY_MAX_FRAME_BYTES / BLOCK;
+    let old = probe - 1;
+    let mut store = mem(seg, 2);
+    let img = store.image_mut(0).unwrap();
+    let mut put = |b: usize, epoch: u64, k: u64, data: &[u8]| {
+        let n = encode_frame(&mut img[b * BLOCK..], epoch, k, k, 1, &one_record(data));
+        n.unwrap()
+    };
+    for b in 2..old {
+        put(b, 1, b as u64, &rec(b as u64, 64));
+    }
+    let mut copy = vec![0u8; BLOCK];
+    encode_frame(&mut copy, 5, 3, 3, 1, &one_record(&rec(3, 64))).unwrap();
+    if enclosed {
+        let mut data = vec![0x11u8; BLOCK - FRAME_HEADER_LEN - 4];
+        data.extend_from_slice(&copy);
+        data.extend_from_slice(&[0x22; 100]);
+        assert_eq!(put(old, 1, old as u64, &data), 3 * BLOCK);
+    } else {
+        assert_eq!(put(old, 1, old as u64, &rec(old as u64, 64)), BLOCK);
+        assert_eq!(put(probe, 5, 3, &rec(3, 64)), BLOCK);
+    }
+    put(1, 5, 1, &rec(1, 64));
+    let img = store.image_mut(0).unwrap();
+    assert_eq!(&img[probe * BLOCK..(probe + 1) * BLOCK], &copy[..]);
+    let h = SegmentHeader {
+        epoch: 5,
+        slot: 0,
+        base_seq: 1,
+        base_index: 1,
+        segment_len: seg,
+    };
+    encode_segment_header_minor(&mut img[..BLOCK], &h, false, 0);
+    store
+}
+
+/// Audit RC16FA-01-R4-A2: on the first open after an rc16 recycle, a CRC-valid current-epoch
+/// frame beyond the probe that an intact older-epoch frame encloses is old user data, not a
+/// later write: the acknowledged prefix opens, the upgrade appends into a zero-initialised
+/// segment, and a restart replays it. The same frame at the same offset with nothing
+/// enclosing it is a real successor and still refuses.
+#[test]
+fn r4_a2_legacy_copy_at_the_probe_boundary_is_not_a_successor() {
+    let mut store = legacy_copy_at_the_probe_boundary(true);
+    let mut eng = reopen_at(&mut store, REFUSE, 0)
+        .unwrap_or_else(|e| panic!("old payload taken as a successor: {e}"));
+    assert_eq!(eng.recovery().interior_damage, None);
+    assert_eq!(eng.durable_index(), 1);
+    commit_n(&mut eng, 2, 1, 64);
+    assert_eq!(eng.segments().last().unwrap().slot, 1);
+    assert_eq!(eng.store().images()[1][5], MINOR_ZEROED);
+    drop(eng);
+    let mut eng = reopen_at(store, REFUSE, 0).unwrap();
+    let idx: Vec<u64> = collect(&mut eng, 1).iter().map(|r| r.0).collect();
+    assert_eq!(idx, vec![1, 2]);
+
+    let mut store = legacy_copy_at_the_probe_boundary(false);
+    assert_refused_interior(&mut store, 0, 2 * BLOCK, 3);
 }
