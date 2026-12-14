@@ -166,6 +166,13 @@ pub enum FsGroupPolicy {
     /// and a single-node-writer access mode (inline volumes always qualify).
     #[default]
     ReadWriteOnceWithFsType,
+    /// Upstream `pkg/volume/local` semantics (an adopted `local` PV served
+    /// by the built-in driver): ownership is applied only by the **first**
+    /// writable publication of the volume on this node. While any other
+    /// pod holds a publication of it (live, or recovered from its on-disk
+    /// journal after a restart; the global stage does not count), a new
+    /// publication never walks the shared backing tree.
+    LocalVolume,
 }
 
 /// Outcome of [`crate::VolumeManager::expand_pod_volume`].
@@ -222,6 +229,12 @@ pub struct CsiVolumeSpec {
     pub ephemeral: bool,
     /// `CSIDriver.spec.fsGroupPolicy`.
     pub fs_group_policy: FsGroupPolicy,
+    /// Whether the PV's full `accessModes` list contains `ReadWriteOnce` or
+    /// `ReadWriteOncePod` (upstream `hasReadWriteOnce`), which decides
+    /// `ReadWriteOnceWithFSType` eligibility independently of the single
+    /// CSI capability [`Self::access_mode`] sent to the driver. `None`
+    /// (not known): [`Self::access_mode`] decides.
+    pub pv_access_modes_rwo: Option<bool>,
 }
 
 /// Secret keys only: CSI node secrets are credentials and their values
@@ -253,6 +266,7 @@ impl fmt::Debug for CsiVolumeSpec {
             .field("publish_secrets", &SecretKeys(&self.publish_secrets))
             .field("ephemeral", &self.ephemeral)
             .field("fs_group_policy", &self.fs_group_policy)
+            .field("pv_access_modes_rwo", &self.pv_access_modes_rwo)
             .finish()
     }
 }
@@ -322,10 +336,14 @@ impl CsiVolumeSpec {
     /// (upstream `supportsFSGroup`): none when the driver took it via
     /// `VOLUME_MOUNT_GROUP`, for raw block, or when the [`FsGroupPolicy`]
     /// excludes this volume (`ReadWriteOnceWithFSType` needs an `fsType`
-    /// and a single-node-writer access mode, so RWX volumes are skipped).
+    /// and `ReadWriteOnce` / `ReadWriteOncePod` anywhere in the PV's
+    /// `accessModes` ([`Self::pv_access_modes_rwo`]), whatever their order;
+    /// a PV with only RWX / ROX modes is skipped).
     /// Read-only publications are never chowned / chmodded locally (upstream
     /// `supportsFSGroup`): the target is mounted `ro`, so it would only fail
-    /// with `EROFS` and retry forever.
+    /// with `EROFS` and retry forever. [`FsGroupPolicy::LocalVolume`] is
+    /// eligible here; the manager additionally skips it while the volume is
+    /// shared.
     #[must_use]
     pub fn local_fs_group(&self, fs_group: Option<u32>, driver_mount_group: bool) -> Option<u32> {
         let gid = fs_group?;
@@ -334,20 +352,22 @@ impl CsiVolumeSpec {
         }
         match self.fs_group_policy {
             FsGroupPolicy::None => None,
-            FsGroupPolicy::File => Some(gid),
+            FsGroupPolicy::File | FsGroupPolicy::LocalVolume => Some(gid),
             FsGroupPolicy::ReadWriteOnceWithFsType => {
                 if self.fs_type.is_empty() {
                     return None;
                 }
                 let rwo = self.ephemeral
-                    || matches!(
-                        self.access_mode,
-                        Some(
-                            AccessModeKind::SingleNodeWriter
-                                | AccessModeKind::SingleNodeSingleWriter
-                                | AccessModeKind::SingleNodeMultiWriter
+                    || self.pv_access_modes_rwo.unwrap_or_else(|| {
+                        matches!(
+                            self.access_mode,
+                            Some(
+                                AccessModeKind::SingleNodeWriter
+                                    | AccessModeKind::SingleNodeSingleWriter
+                                    | AccessModeKind::SingleNodeMultiWriter
+                            )
                         )
-                    );
+                    });
                 rwo.then_some(gid)
             }
         }
@@ -719,6 +739,42 @@ mod tests {
         assert_eq!(ro.local_fs_group(Some(7), false), None, "readonly skipped");
         let block = CsiVolumeSpec { block: true, ..rwo };
         assert_eq!(block.local_fs_group(Some(7), false), None);
+    }
+
+    /// RC16FC-05-C: `ReadWriteOnceWithFSType` eligibility follows the PV's
+    /// whole `accessModes` list, not the single CSI capability.
+    #[test]
+    fn rwo_with_fs_type_eligibility_uses_the_whole_pv_access_mode_list() {
+        let base = CsiVolumeSpec {
+            fs_type: "ext4".into(),
+            access_mode: Some(AccessModeKind::MultiNodeMultiWriter),
+            pv_access_modes_rwo: Some(true),
+            ..CsiVolumeSpec::default()
+        };
+        assert_eq!(base.local_fs_group(Some(7), false), Some(7), "RWX + RWO");
+        let single = CsiVolumeSpec {
+            access_mode: Some(AccessModeKind::SingleNodeWriter),
+            pv_access_modes_rwo: Some(false),
+            ..base.clone()
+        };
+        assert_eq!(single.local_fs_group(Some(7), false), None, "no RWO mode");
+        let no_fs = CsiVolumeSpec {
+            fs_type: String::new(),
+            ..base.clone()
+        };
+        assert_eq!(no_fs.local_fs_group(Some(7), false), None, "empty fsType");
+        let ro = CsiVolumeSpec {
+            read_only: true,
+            ..base.clone()
+        };
+        assert_eq!(ro.local_fs_group(Some(7), false), None, "read-only");
+        let local = CsiVolumeSpec {
+            fs_group_policy: FsGroupPolicy::LocalVolume,
+            fs_type: String::new(),
+            pv_access_modes_rwo: Some(false),
+            ..base
+        };
+        assert_eq!(local.local_fs_group(Some(7), false), Some(7));
     }
 
     #[test]
