@@ -61,10 +61,28 @@
 //! * **Unreadable file** (an I/O error such as `EIO` or `EMFILE`): never
 //!   taken as empty. Every write first reads it again, and fails until a
 //!   read succeeds.
-//! * **Bounded:** at most [`MAX_RECORDS_PER_POD`] history records per pod,
-//!   reasons cut to [`MAX_REASON`] bytes, a section at most [`MAX_SECTION`]
-//!   bytes and the file at most [`MAX_FILE`] bytes (a larger write fails and
-//!   changes nothing; nothing is ever truncated).
+//! * **Bounded by the pods, never by a count (F340-R3-13):** the
+//!   [`HISTORY`] section holds one constant-size record per container name
+//!   of the pod (reasons cut to [`MAX_REASON`] bytes), and names come only
+//!   from the pod's spec and its ephemeral containers: an admitted pod's
+//!   own API object bounds them, so the history of every admitted pod — and
+//!   the seeding of a large pod on upgrade — always fits, and no start ever
+//!   retries forever on a full history. Other (opaque) sections are at most
+//!   [`MAX_SECTION`] bytes each and together at most [`MAX_FILE`] bytes (a
+//!   larger write fails and changes nothing; nothing is ever truncated).
+//!
+//! # Rollback contract (F340-R3-14)
+//!
+//! Downgrading the kubelet below rc17 (for example to rc16) is **not
+//! supported** while this file holds a pod's history: an older kubelet
+//! ignores [`PRIOR_FILE`], and the history can be the only record that a
+//! container completed (its runtime record removed with a stale sandbox),
+//! so the older kubelet may run completed work again. Before reverting,
+//! every pod on the node must be terminal or deleted (or the node drained);
+//! the supported rollback for a cluster is the documented restore, never an
+//! in-place binary downgrade. In the other direction this kubelet treats a
+//! file written by a newer one as damaged history: it is set aside, never
+//! rewritten, and its pods are uncertain ([`RECOVERY_FILE`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -82,13 +100,12 @@ pub const RECOVERY_FILE: &str = "container_history_recovery";
 const VERSION: u32 = 2;
 /// Section tag of the F-340 container history.
 pub const HISTORY: char = 'h';
-/// History records kept per pod (one per container name).
-pub const MAX_RECORDS_PER_POD: usize = 256;
 /// Bytes of an exit reason kept.
 pub const MAX_REASON: usize = 256;
-/// Largest section (its lines, `\n` included).
+/// Largest opaque section (its lines, `\n` included); never applied to
+/// [`HISTORY`], which is bounded by the pod's container names.
 pub const MAX_SECTION: usize = 256 << 10;
-/// Largest encoded checkpoint.
+/// Largest encoded checkpoint, [`HISTORY`] sections not counted.
 pub const MAX_FILE: usize = 4 << 20;
 
 /// One container's newest exited attempt.
@@ -197,13 +214,13 @@ fn decode_record(line: &str) -> Option<PriorRecord> {
     (!r.name.is_empty()).then_some(r)
 }
 
-/// A pod's [`HISTORY`] lines as records; `None` when any line is bad, a
-/// container repeats, or there are too many.
+/// A pod's [`HISTORY`] lines as records; `None` when any line is bad or a
+/// container repeats.
 fn decode_history(lines: &[String]) -> Option<Vec<PriorRecord>> {
     let mut out: Vec<PriorRecord> = Vec::with_capacity(lines.len());
     for line in lines {
         let r = decode_record(line)?;
-        if out.iter().any(|x| x.name == r.name) || out.len() >= MAX_RECORDS_PER_POD {
+        if out.iter().any(|x| x.name == r.name) {
             return None;
         }
         out.push(r);
@@ -285,10 +302,10 @@ fn decode(raw: &[u8]) -> core::result::Result<BTreeMap<String, Sections>, bool> 
             .push(line.to_owned());
     }
     // Known sections are validated whole; unknown ones are kept as read.
-    let valid = out.values().filter_map(|s| s.get(&HISTORY)).all(|h| {
-        crate::container_journal::decode_all(h).is_some_and(|v| v.len() <= MAX_RECORDS_PER_POD)
-            && section_bytes(h) <= MAX_SECTION
-    });
+    let valid = out
+        .values()
+        .filter_map(|s| s.get(&HISTORY))
+        .all(|h| crate::container_journal::decode_all(h).is_some());
     if !valid {
         return Err(false);
     }
@@ -534,14 +551,8 @@ impl PriorCheckpoint {
     /// Unchanged history writes nothing.
     ///
     /// # Errors
-    /// As [`Self::record_section`], or too many records.
+    /// As [`Self::record_section`].
     pub fn record(&self, uid: &str, recs: &[PriorRecord]) -> Result<()> {
-        if recs.len() > MAX_RECORDS_PER_POD {
-            return Err(err(
-                ErrorKind::Invalid,
-                format!("container history of pod {uid}: {} records", recs.len()),
-            ));
-        }
         let lines: Vec<String> = recs
             .iter()
             .map(|r| {
@@ -564,18 +575,12 @@ impl PriorCheckpoint {
     /// removes it). Unchanged entries write nothing.
     ///
     /// # Errors
-    /// As [`Self::record_section`], or too many entries.
+    /// As [`Self::record_section`].
     pub fn record_journal(
         &self,
         uid: &str,
         entries: &[crate::container_journal::Entry],
     ) -> Result<()> {
-        if entries.len() > MAX_RECORDS_PER_POD {
-            return Err(err(
-                ErrorKind::Invalid,
-                format!("container journal of pod {uid}: {} entries", entries.len()),
-            ));
-        }
         let mut sorted: Vec<&crate::container_journal::Entry> = entries.iter().collect();
         sorted.sort_by(|a, b| a.name.cmp(&b.name));
         let lines: Vec<String> = sorted
@@ -601,19 +606,26 @@ impl PriorCheckpoint {
     /// write nothing. Lines are opaque, stored as given.
     ///
     /// # Errors
-    /// A line holding a raw `\n`, a whitespace or control `tag`, a section
-    /// over [`MAX_SECTION`] or a file over [`MAX_FILE`] bytes, a newer file
+    /// A line holding a raw `\n`, a whitespace or control `tag`, an opaque
+    /// section over [`MAX_SECTION`] or a file over [`MAX_FILE`] bytes
+    /// ([`HISTORY`] not counted for either), a newer file
     /// on disk, or a storage error (including the directory `fsync`);
     /// nothing then changes, in memory or on disk.
     pub fn record_section(&self, uid: &str, tag: char, lines: &[String]) -> Result<()> {
-        if uid.is_empty() || !tag_ok(tag) || lines.iter().any(|l| l.contains('\n')) {
+        if uid.is_empty()
+            || !tag_ok(tag)
+            || lines.iter().any(|l| l.contains('\n'))
+            || (tag == HISTORY && crate::container_journal::decode_all(lines).is_none())
+        {
             return Err(err(
                 ErrorKind::Invalid,
-                format!("pod {uid} record {tag:?}: empty uid, bad tag or a raw newline"),
+                format!(
+                    "pod {uid} record {tag:?}: empty uid, bad tag, a raw newline or a bad history line"
+                ),
             ));
         }
         let bytes = section_bytes(lines);
-        if bytes > MAX_SECTION {
+        if tag != HISTORY && bytes > MAX_SECTION {
             return Err(err(
                 ErrorKind::Invalid,
                 format!("pod {uid} record {tag:?}: {bytes} bytes"),
@@ -674,7 +686,12 @@ impl PriorCheckpoint {
             next.insert(uid.to_owned(), sections);
         }
         let body = encode(&next);
-        if body.len() > MAX_FILE {
+        let history: usize = next
+            .values()
+            .filter_map(|s| s.get(&HISTORY))
+            .map(|h| section_bytes(h))
+            .sum();
+        if body.len().saturating_sub(history) > MAX_FILE {
             return Err(err(
                 ErrorKind::Invalid,
                 format!("{PRIOR_FILE} would be {} bytes", body.len()),
@@ -1022,10 +1039,11 @@ mod tests {
     #[test]
     fn bounded_never_truncated() {
         let c = PriorCheckpoint::new(Arc::new(CheckpointDir::in_memory()));
-        let many: Vec<PriorRecord> = (0..=MAX_RECORDS_PER_POD)
-            .map(|i| rec(&format!("c{i}"), 0))
-            .collect();
-        assert!(c.record("u", &many).is_err());
+        assert!(
+            c.record_section("u", HISTORY, &lines(&["not a record"]))
+                .is_err(),
+            "history lines are validated before they are written"
+        );
         let big = vec!["x".repeat(4096); MAX_SECTION / 4096];
         assert!(c.record_section("u", 'f', &big).is_err(), "over the cap");
         assert!(c.section("u", 'f').is_empty(), "never truncated");
@@ -1037,5 +1055,27 @@ mod tests {
         let kept = c.get("u");
         let reason = &kept.first().unwrap().reason;
         assert!(reason.len() <= MAX_REASON && reason.chars().all(|ch| ch == 'é'));
+    }
+
+    /// F340-R3-13: no record cap: 1000 names of one pod (each a constant-size
+    /// record) are written and read back whole.
+    #[test]
+    fn f340_r3_13_a_large_pod_history_always_fits() {
+        use crate::container_journal::{Entry, Kind, Observed};
+        let store = Arc::new(CheckpointDir::in_memory());
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        let many: Vec<Entry> = (0..1000)
+            .map(|i| {
+                let o = Observed {
+                    attempt: 0,
+                    id: format!("k{i}-0"),
+                    ..Observed::default()
+                };
+                Entry::first(&format!("init-{i}"), Kind::Init, &o, false)
+            })
+            .collect();
+        c.record_journal("u", &many)
+            .expect("a large pod's history was refused");
+        assert_eq!(PriorCheckpoint::new(store).journal("u").len(), 1000);
     }
 }
