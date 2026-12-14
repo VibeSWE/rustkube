@@ -146,6 +146,9 @@ struct RegistryInner {
     drivers: RwLock<BTreeMap<String, Arc<RegisteredCsiDriver>>>,
     events: broadcast::Sender<RegistryEvent>,
     generation: watch::Sender<u64>,
+    /// Whether the watcher's initial scan completed (see
+    /// [`CsiPluginRegistry::mark_initial_scan_complete`]).
+    initial_scan: watch::Sender<bool>,
 }
 
 /// Shared `driver_name -> RegisteredCsiDriver` map. Cheap to clone.
@@ -166,11 +169,13 @@ impl CsiPluginRegistry {
     pub fn new() -> Self {
         let (events, _) = broadcast::channel(64);
         let (generation, _) = watch::channel(0);
+        let (initial_scan, _) = watch::channel(false);
         Self {
             inner: Arc::new(RegistryInner {
                 drivers: RwLock::new(BTreeMap::new()),
                 events,
                 generation,
+                initial_scan,
             }),
         }
     }
@@ -306,6 +311,36 @@ impl CsiPluginRegistry {
         self.inner.events.subscribe()
     }
 
+    /// Counter bumped by every change (registration, rollback,
+    /// deregistration).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        *self.inner.generation.borrow()
+    }
+
+    /// Records that the plugin watcher completed its initial scan: every
+    /// registration socket present at start-up got its first handshake
+    /// (and registration hook) attempt, and registrations of a previous
+    /// instance whose socket is gone were dropped. From then on the
+    /// registry is the complete set of live drivers (consumers may remove
+    /// what it no longer lists). Idempotent; never reset.
+    pub fn mark_initial_scan_complete(&self) {
+        self.inner.initial_scan.send_replace(true);
+    }
+
+    /// Whether [`Self::mark_initial_scan_complete`] was called.
+    #[must_use]
+    pub fn initial_scan_complete(&self) -> bool {
+        *self.inner.initial_scan.borrow()
+    }
+
+    /// Waits until [`Self::mark_initial_scan_complete`] is called.
+    pub async fn wait_initial_scan(&self) {
+        let mut rx = self.inner.initial_scan.subscribe();
+        // The sender lives in `self`, so this only ends once marked.
+        let _marked = rx.wait_for(|done| *done).await;
+    }
+
     /// Waits until `name` is registered (`None` on timeout).
     pub async fn wait_for_driver(
         &self,
@@ -431,5 +466,31 @@ mod tests {
         assert!(reg.deregister("a.csi", Some(Path::new("/r/a.sock"))));
         assert!(!reg.deregister("a.csi", None));
         assert_eq!(reg.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn generation_and_initial_scan_fence() {
+        let reg = CsiPluginRegistry::new();
+        let g0 = reg.generation();
+        let a = reg.register(driver("a.csi", "/r/a.sock"));
+        assert!(a.is_none());
+        assert_eq!(reg.generation(), g0 + 1);
+        assert!(reg.deregister("a.csi", None));
+        assert_eq!(reg.generation(), g0 + 2);
+        assert!(!reg.initial_scan_complete());
+        let waiter = tokio::spawn({
+            let reg = reg.clone();
+            async move { reg.wait_initial_scan().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        reg.mark_initial_scan_complete();
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("woken")
+            .expect("joined");
+        assert!(reg.initial_scan_complete());
+        reg.mark_initial_scan_complete();
+        reg.wait_initial_scan().await;
     }
 }
