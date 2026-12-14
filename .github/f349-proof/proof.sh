@@ -368,6 +368,93 @@ val d_prestop_runs "$dpn"
 why5="grace 1 s DELETE, runtime down 1.5 s: preStop runs $dpn, SIGTERM lines $(cnt d-sigterm), pod gone: $([ -n "$g35" ] && echo yes || echo no)"
 if [ "$dpn" = 1 ] && [ -n "$g35" ]; then case_line r3_5_grace_1s_prestop_after_one_inventory_failure PASS "$why5"
 else case_line r3_5_grace_1s_prestop_after_one_inventory_failure FAIL "$why5 (want exactly one preStop, pod gone)"; fi
+# ------------------------------------------------------------------------------------------------ r4 (coordinator 2026-12-14)
+# r4_image_restart_stop_fail_then_delete_prestop_once: an image change (same bytes, image ref switched to the digest form)
+# makes the kubelet kill the container: its preStop (appends a line, sleeps 3 s) runs, the runtime goes down 1.5 s into the
+# hook so the stop fails, and the pod is DELETEd the moment the runtime is back (before any replacement starts). The old
+# container's preStop must have run once in total. INFO NOT_COVERED if a replacement container started before the DELETE.
+log "[8] r4: image-restart whose stop fails, then DELETE"
+nodesh "rm -f $HP/e-*" || true
+k apply -f - >"$O/apply-r4i.out" 2>&1 <<EOF || die "apply f349r4i: $(tail -c 300 "$O/apply-r4i.out")"
+apiVersion: v1
+kind: Pod
+metadata: {name: f349r4i, namespace: $NS}
+spec:
+  terminationGracePeriodSeconds: 60
+  containers:
+  - name: main
+    image: $IMAGE
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.2; done"]
+    lifecycle: {preStop: {exec: {command: ["sh", "-c", "echo x >>/r/e-prestop-n; sleep 3"]}}}
+    volumeMounts: [{name: r, mountPath: /r}]
+  volumes:
+  - {name: r, hostPath: {path: $HP, type: Directory}}
+EOF
+running f349r4i; sleep 3
+if [ "$SIDE" = kind ]; then IMG2="docker.io/library/busybox@${BUSY_UP#*@}"
+else IMG2="127.0.0.1:$REG_PORT/rustkube/first-pod@$(curl -fsSI "http://127.0.0.1:$REG_PORT/v2/rustkube/first-pod/manifests/v1" | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')"; fi
+cid0=$(k -n "$NS" get pod f349r4i -o 'jsonpath={.status.containerStatuses[0].containerID}' 2>/dev/null)
+k -n "$NS" patch pod f349r4i --type=json -p "[{\"op\":\"replace\",\"path\":\"/spec/containers/0/image\",\"value\":\"$IMG2\"}]" >"$O/patch-r4i.out" 2>&1 || die "image patch: $(cat "$O/patch-r4i.out")"
+sleep 1.5; rt_down r4i; sleep 4; rt_up r4i
+k -n "$NS" delete pod f349r4i --wait=false >/dev/null 2>&1 || die "delete r4i"
+rc4=$(k -n "$NS" get pod f349r4i -o 'jsonpath={.status.containerStatuses[0].restartCount}/{.status.containerStatuses[0].containerID}' 2>/dev/null || true)
+g4=$(wait_gone f349r4i 240); epn=$(cnt e-prestop-n)
+val e_prestop_runs "$epn"
+why4="image $IMAGE -> $IMG2; preStop runs $epn; restartCount/containerID at the DELETE: $rc4 (first ${cid0: -12}); pod gone: $([ -n "$g4" ] && echo yes || echo no)"
+if [ -n "$rc4" ] && [ "${rc4%%/*}" != 0 ] && [ "${rc4%%/*}" != "" ]; then case_line r4_image_restart_stop_fail_then_delete_prestop_once_info INFO "NOT_COVERED: a replacement container started before the DELETE :: $why4"
+elif [ "$epn" = 1 ] && [ -n "$g4" ]; then case_line r4_image_restart_stop_fail_then_delete_prestop_once PASS "$why4"
+else case_line r4_image_restart_stop_fail_then_delete_prestop_once FAIL "$why4 (want one preStop in total, pod gone)"; fi
+
+# r4_job_sidecar_short_grace_delete: a Job (restartPolicy Never, grace 300) whose native sidecar (initContainer restartPolicy
+# Always) IGNORES SIGTERM and heartbeats every 0.2 s; the main container exits 0 after 3 s. 5 s after the main container
+# terminated (sidecar still alive), DELETE the pod --grace-period=3: the sidecar must stop within that grace (last heartbeat
+# <= 5 s after the DELETE second; class within|late, kind beside).
+log "[9] r4: successful Job with a live sidecar, DELETE --grace-period=3"
+nodesh "rm -f $HP/f-*" || true
+k apply -f - >"$O/apply-r4j.out" 2>&1 <<EOF || die "apply job f349r4j: $(tail -c 300 "$O/apply-r4j.out")"
+apiVersion: batch/v1
+kind: Job
+metadata: {name: f349r4j, namespace: $NS}
+spec:
+  backoffLimit: 0
+  template:
+    metadata: {labels: {app: f349r4j}}
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 300
+      initContainers:
+      - name: side
+        image: $IMAGE
+        imagePullPolicy: IfNotPresent
+        restartPolicy: Always
+        command: ["sh", "-c", "trap '' TERM; while true; do date +%s >/r/f-hb; sleep 0.2; done"]
+        volumeMounts: [{name: r, mountPath: /r}]
+      containers:
+      - name: main
+        image: $IMAGE
+        imagePullPolicy: IfNotPresent
+        command: ["sh", "-c", "sleep 3; exit 0"]
+      volumes:
+      - {name: r, hostPath: {path: $HP, type: Directory}}
+EOF
+jp=; for _ in $(seq 1 120); do jp=$(k -n "$NS" get pod -l app=f349r4j -o 'jsonpath={.items[0].metadata.name}' 2>/dev/null); [ -n "$jp" ] && break; sleep 1; done
+mt=; for _ in $(seq 1 180); do mt=$(k -n "$NS" get pod "$jp" -o 'jsonpath={.status.containerStatuses[?(@.name=="main")].state.terminated.exitCode}' 2>/dev/null); [ -n "$mt" ] && break; sleep 1; done
+sleep 5; hb0=$(rd f-hb); now0=$(date +%s); ph=$(k -n "$NS" get pod "$jp" -o 'jsonpath={.status.phase}' 2>/dev/null)
+live=no; [ -n "$hb0" ] && [ $(( now0 - hb0 )) -le 2 ] && live=yes
+jd=$(k -n "$NS" get job f349r4j -o 'jsonpath={.status.succeeded}/{.status.conditions[*].type}' 2>/dev/null)
+if [ -z "$mt" ] || [ "$live" != yes ]; then
+  case_line r4_job_sidecar_short_grace_delete_info INFO "NOT_COVERED: main exit=${mt:-never}, sidecar live=$live (hb ${hb0:-none} vs now $now0), pod phase $ph, job $jd"
+else
+  td=$(date +%s); k -n "$NS" delete pod "$jp" --grace-period=3 --wait=false >/dev/null 2>&1 || die "delete r4j pod"
+  g5=$(wait_gone "$jp" 240); sleep 1; hb1=$(rd f-hb); ss=$(( ${hb1:-0} - td ))
+  cl=late; [ -n "$hb1" ] && [ "$ss" -le 5 ] && cl=within
+  val g_sidecar_stop_class "$cl"
+  why6="main exit $mt, sidecar live 5 s later (phase $ph, job $jd); DELETE --grace-period=3: sidecar last heartbeat ${ss} s after the DELETE ($cl), pod gone: $([ -n "$g5" ] && echo yes || echo no)"
+  if [ "$cl" = within ] && [ -n "$g5" ]; then case_line r4_job_sidecar_short_grace_delete PASS "$why6"
+  else case_line r4_job_sidecar_short_grace_delete FAIL "$why6 (want the sidecar stopped within the 3 s grace)"; fi
+fi
+k -n "$NS" delete job f349r4j --wait=false >/dev/null 2>&1 || true
 # [F349-R2-4] needs a node-shutdown announcement (logind PrepareForShutdown) during a soft eviction's inventory retry
 case_line r3_4_shutdown_caps_eviction_grace_info INFO "[F349-R2-4] NOT_COVERED: a graceful node-shutdown announcement (and soft memory pressure) cannot be raised against release bytes on a hosted runner (unit-level)"
 # [F349-1] (shutdown replacing the kill while the first inventory is still pending) needs a gated runtime that holds one

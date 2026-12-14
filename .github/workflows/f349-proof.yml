@@ -164,7 +164,8 @@ jobs:
           VK = [("prestop_ran", "[parity]"), ("sigterm_after_prestop", "[parity]"), ("b_prestop_ran", "[parity]"),
                 ("b_sigterm_after_prestop", "[parity]"), ("b_stop_grace_after_hook_class", "[parity]"),
                 ("r31_plain_prestop_counts", "[F349-R2-1]"), ("r31_inv_fail_prestop_counts", "[F349-R2-1]"),
-                ("c_prestop_runs", "[F349-R2-2]"), ("c_stop_grace_after_hook_class", "[F349-R2-2]"), ("d_prestop_runs", "[F349-R2-5]")]
+                ("c_prestop_runs", "[F349-R2-2]"), ("c_stop_grace_after_hook_class", "[F349-R2-2]"), ("d_prestop_runs", "[F349-R2-5]"),
+                ("e_prestop_runs", "[parity]"), ("g_sidecar_stop_class", "[parity]")]
           print("\n| value (counted) | ledger id | pos | kind (upstream v1.37.3) | match |\n|---|---|---|---|---|")
           for k, t in VK:
               a, b = vpos.get(k, "<missing>"), vkind.get(k, "<missing>")
