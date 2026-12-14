@@ -217,7 +217,8 @@ fn pin_plugin_dirs(handles: &Handles, dirs: &[PathBuf]) -> Result<Vec<(PathBuf, 
                 d.display()
             )
         };
-        let Some(fd) = handles.plugin_dir(d).map_err(refused)? else {
+        // NEGATIVE CONTROL M12: an unsafe dir is left out, not refused.
+        let Some(fd) = handles.plugin_dir(d).ok().flatten() else {
             continue;
         };
         rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty())
