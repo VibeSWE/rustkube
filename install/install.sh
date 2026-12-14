@@ -6,8 +6,10 @@
 #
 #   sudo sh install.sh --binary ./rustkube                       # server node
 #   sudo sh install.sh --binary ./rustkube --enable-agent-join   # server that accepts workers
-#   sudo RUSTKUBE_JOIN_TOKEN=ID.SECRET sh install.sh --binary ./rustkube \
-#        --join https://cp:6443 --ca-cert ./ca.crt              # worker (agent)
+#   sudo install -d -m 0700 /etc/rustkube/agent
+#   sudo sh -c 'umask 077; cat >/etc/rustkube/agent/join-token'  # paste ID.SECRET, then Ctrl-D
+#   sudo sh install.sh --binary ./rustkube --join https://cp:6443 --ca-cert ./ca.crt \
+#        --token-file /etc/rustkube/agent/join-token            # worker (agent)
 #   curl -sfL "$URL/install.sh" | sudo RUSTKUBE_DOWNLOAD_URL=… RUSTKUBE_SHA256=… sh -
 #
 # Options (each also as an environment variable):
@@ -15,9 +17,10 @@
 #   --url URL              RUSTKUBE_DOWNLOAD_URL  download the binary (needs --sha256)
 #   --sha256 HEX           RUSTKUBE_SHA256        expected sha256 (mandatory with --url)
 #   --join URL             RUSTKUBE_JOIN_URL      agent mode: join this control plane (its
-#                                                 https:// API URL; alias --server); the
-#                                                 bootstrap token comes from RUSTKUBE_JOIN_TOKEN or
-#   --token-file PATH      RUSTKUBE_TOKEN_FILE    a 0600 file (never on a command line)
+#                                                 https:// API URL; alias --server)
+#   --token-file PATH      RUSTKUBE_TOKEN_FILE    agent mode: the bootstrap token in a 0600 root
+#                                                 file (never on a command line: `sudo VAR=TOKEN …`
+#                                                 would show it in sudo's argv)
 #   --ca-cert PATH         RUSTKUBE_CA_CERT       agent mode: the server's cluster CA (a copy of
 #                                                 /var/lib/rustkube/pki/ca.crt there)
 #   --node-name NAME       RUSTKUBE_NODE_NAME     agent mode: Node name (default: hostname)
@@ -63,8 +66,8 @@ usage: sudo sh install.sh [--binary PATH | --url URL --sha256 HEX]
 Installs rustkube to /usr/local/bin, writes /etc/rustkube/config.yaml and
 installs + starts the systemd unit (`rustkube install-service`). Re-running
 upgrades in place. Server mode by default; --join URL --ca-cert PATH installs
-an agent (bootstrap token ID.SECRET in RUSTKUBE_JOIN_TOKEN or a 0600
---token-file; the server must list it in its `bootstrap-token-file:`, and
+an agent (bootstrap token ID.SECRET in a 0600 root-owned --token-file, never
+on a command line; the server must list it in its `bootstrap-token-file:`, and
 --ca-cert is a copy of its /var/lib/rustkube/pki/ca.crt). There is no
 `rustkube token create`. Every option also reads an environment variable:
 RUSTKUBE_BINARY, RUSTKUBE_DOWNLOAD_URL, RUSTKUBE_SHA256, RUSTKUBE_JOIN_URL,
@@ -304,7 +307,7 @@ if [ "$MODE" = agent ]; then
     [ -f "$TOKEN_FILE" ] || fatal "--token-file $TOKEN_FILE: no such file"
     set -- "$@" --token-file "$TOKEN_FILE"
   elif [ -z "${RUSTKUBE_JOIN_TOKEN:-}" ] && [ ! -s /etc/rustkube/agent/join-token ]; then
-    fatal "agent mode needs the bootstrap token: RUSTKUBE_JOIN_TOKEN=ID.SECRET or a 0600 --token-file PATH (a token listed in the server's \`bootstrap-token-file:\`)"
+    fatal "agent mode needs the bootstrap token in a 0600 --token-file PATH (a token listed in the server's \`bootstrap-token-file:\`): sudo install -d -m 0700 /etc/rustkube/agent; sudo sh -c 'umask 077; cat >/etc/rustkube/agent/join-token'; then pass --token-file /etc/rustkube/agent/join-token"
   fi
 fi
 [ "$NO_START" = 1 ] && set -- "$@" --no-start
@@ -385,8 +388,10 @@ command -v kubectl >/dev/null 2>&1 ||
   echo "  (kubectl is not installed: https://kubernetes.io/docs/tasks/tools/)"
 if grep -Eq '^enable-agent-join:[[:space:]]*true' "$CONFIG"; then
   echo "  add a worker: put a token [a-z0-9]{6}.[a-z0-9]{16} in a 0600 file, add \`bootstrap-token-file: FILE\` to $CONFIG,"
-  echo "    \`systemctl restart rustkube\`, then on the worker: sudo RUSTKUBE_JOIN_TOKEN=TOKEN sh install.sh \\"
-  echo "    --binary ./rustkube --join https://THIS-HOST:6443 --ca-cert <copy of /var/lib/rustkube/pki/ca.crt>"
+  echo "    \`systemctl restart rustkube\`, then on the worker put the token in a 0600 file (never on a command line):"
+  echo "    sudo install -d -m 0700 /etc/rustkube/agent; sudo sh -c 'umask 077; cat >/etc/rustkube/agent/join-token'"
+  echo "    sudo sh install.sh --binary ./rustkube --join https://THIS-HOST:6443 \\"
+  echo "      --ca-cert <copy of /var/lib/rustkube/pki/ca.crt> --token-file /etc/rustkube/agent/join-token"
 else
   if "$BIN" features 2>/dev/null | grep -qx 'runtime-detach-adopt=true'; then
     KEEP="running pods are kept"
