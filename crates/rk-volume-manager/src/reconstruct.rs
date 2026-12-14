@@ -301,7 +301,22 @@ impl Ctx<'_> {
                 // Stage owners are never read from the record (rc17 audit2
                 // r8 S1): the pod journals scanned next attribute it.
                 self.record_volume(&j, []);
-                let global = global_state(j.state, mounted);
+                let mut global = global_state(j.state, mounted);
+                let mut root = None;
+                if global == GlobalMountState::Staged {
+                    root = crate::observe::capture(&staging).ok();
+                    // rc17 audit2 r8 S3: another root than the recorded
+                    // generation is a lost stage (staged again first, never
+                    // trusted as the old one).
+                    let moved = matches!(
+                        (&j.stage_generation, &root),
+                        (Some(g), Some(r)) if r.generation() != *g
+                    );
+                    if moved {
+                        global = GlobalMountState::Staging;
+                        root = None;
+                    }
+                }
                 if global == GlobalMountState::Staged {
                     self.report.staged += 1;
                 } else {
@@ -320,10 +335,11 @@ impl Ctx<'_> {
                 v.stage_required = Some(true);
                 v.reconstructed = true;
                 if global == GlobalMountState::Staged {
-                    // A `Staged` stage is a live mount point: trusted, and
-                    // its root recorded for every later observation.
+                    // A `Staged` stage is a live mount point of its recorded
+                    // generation: trusted, and its root recorded for every
+                    // later observation.
                     v.stage_mounted = Some(true);
-                    v.stage_root = crate::observe::capture(&staging).ok();
+                    v.stage_root = root;
                 }
                 self.accounted.insert(staging);
             }
