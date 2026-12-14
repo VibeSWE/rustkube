@@ -262,6 +262,9 @@ struct Faults {
     /// `nodes/status` patch (each one a genuine `409`).
     compete: AtomicBool,
     competed: AtomicUsize,
+    /// Runs once right after the next successful `csinodes` update (F-321
+    /// r9: a registry change between two writes of one pass).
+    after_update: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 fn status_error(code: i32, reason: &str) -> ClientError {
@@ -281,13 +284,15 @@ impl Faults {
             .push_back(code);
     }
 
+    /// The next scripted `csinodes` update failure (a scripted `0` lets
+    /// that update through).
     fn next_scripted(&self) -> Option<ClientError> {
         let code = self
             .script
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front()?;
-        Some(status_error(code, "RequestEntityTooLarge"))
+        (code != 0).then(|| status_error(code, "RequestEntityTooLarge"))
     }
 
     fn fail_next_csinode_get_with(&self, code: i32) {
@@ -601,6 +606,17 @@ impl<C: RkClient + Clone + Send + Sync + 'static> RkClient for Racing<C> {
                         .update_typed(ctx, &live, &UpdateOptions::default())
                         .await?;
                 }
+                let updated = self.inner.update(ctx, target, body, opts).await;
+                let then = self
+                    .faults
+                    .after_update
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take_if(|_| updated.is_ok());
+                if let Some(then) = then {
+                    then();
+                }
+                return updated;
             }
             self.inner.update(ctx, target, body, opts).await
         }
@@ -2803,6 +2819,289 @@ async fn r8_a_changed_topology_value_of_a_registered_driver_is_restored() {
     assert_eq!(label(&n, RACK), None, "a removed label stays removed");
     assert_eq!(label(&n, UNCLAIMED).as_deref(), Some("u2"), "left alone");
     assert_eq!(faults.node_patches(), patches + 1, "one Node write");
+
+    handle.shutdown().await.unwrap();
+}
+
+// ------------------------------------------------------------------ r9
+
+/// Admin JSON merge patch of `Node/<name>`.
+async fn admin_patch_node_named(r: &RemoteClient, name: &str, patch: serde_json::Value) {
+    r.patch_typed::<Kube<Node>>(
+        &admin(),
+        NamespaceScope::Cluster,
+        name,
+        PatchBody::merge_patch(patch.to_string().into_bytes()),
+        &PatchOptions::default(),
+    )
+    .await
+    .expect("admin patch of the Node");
+}
+
+/// F-321-A2-4-R8-2 (R9-B): a driver registered with a protected topology
+/// label the `Node` already carried (no label write needed), whose value an
+/// admin then changes, never blocks another driver: `y`'s registration
+/// patch carries `y`'s keys only and succeeds; the background restore of
+/// `x`'s value is refused (`403`, logged against `x`), the protected `z2`
+/// stays, and it is retried at most once per resync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_2_a_protected_label_of_one_driver_never_blocks_another() {
+    const X: &str = "x.csi.example.com";
+    const Y: &str = "y2.csi.example.com";
+    const ZONE: &str = "node-restriction.kubernetes.io/zone";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, faults, registry, sync) = Box::pin(converged_with_y(dir.path())).await;
+    let sync = sync.with_timing(CALL, Duration::from_secs(30), BUDGET);
+    let r = &remote;
+    admin_patch_node(r, serde_json::json!({"metadata": {"labels": {ZONE: "z1"}}})).await;
+    let x = registered(X, "x-1", None, &[(ZONE, "z1")]);
+    Box::pin(register(&sync, &registry, &x))
+        .await
+        .expect("x registers: its label is already there");
+    admin_patch_node(r, serde_json::json!({"metadata": {"labels": {ZONE: "z2"}}})).await;
+    let y = registered(Y, "y2-1", None, &[]);
+    Box::pin(register(&sync, &registry, &y))
+        .await
+        .expect("y registers despite x's protected label");
+    let n = node(r).await.unwrap();
+    assert_eq!(node_ids(&n).get(Y).map(String::as_str), Some("y2-1"));
+    assert_eq!(
+        find(&csi_node(r).await.unwrap(), Y),
+        Some(y.to_csi_node_driver())
+    );
+    assert_eq!(label(&n, ZONE).as_deref(), Some("z2"));
+    let patches = faults.node_patches();
+    pass_ok(&sync).await;
+    assert_eq!(faults.node_patches(), patches + 1, "one refused restore");
+    pass_ok(&sync).await;
+    assert_eq!(
+        faults.node_patches(),
+        patches + 1,
+        "not again within the resync"
+    );
+    let n = node(r).await.unwrap();
+    assert_eq!(
+        label(&n, ZONE).as_deref(),
+        Some("z2"),
+        "the protected label stays"
+    );
+    assert_eq!(node_ids(&n).get(Y).map(String::as_str), Some("y2-1"));
+
+    handle.shutdown().await.unwrap();
+}
+
+/// A joined node with a ready built-in driver, no external driver, the
+/// initial scan complete; its `Node` carries the string `{` as nodeid
+/// annotation (valid metadata, unparsable JSON) and its `CSINode` holds
+/// `drivers` (none: no `CSINode`).
+async fn builtin_with_bad_annotation(
+    dir: &Path,
+    drivers: Option<Vec<CSINodeDriver>>,
+) -> (ServerHandle, RemoteClient, Arc<Faults>, TestSync) {
+    const OTHER: &str = "csi-bad-annotation-node";
+    let (handle, remote, _) = Box::pin(start_server_with(dir, true)).await;
+    let (faults, registry, sync) = Box::pin(other_node_sync(&handle, &remote, OTHER)).await;
+    let sync = sync.with_builtin_driver(BuiltinDriverState::Ready);
+    registry.mark_initial_scan_complete();
+    admin_patch_node_named(
+        &remote,
+        OTHER,
+        serde_json::json!({"metadata": {"annotations": {NODE_ID_KEY: "{"}}}),
+    )
+    .await;
+    if let Some(drivers) = drivers {
+        Box::pin(admin_replace_csi_node(&remote, OTHER, drivers)).await;
+    }
+    (handle, remote, faults, sync)
+}
+
+/// RC16FC-01-B-R8-3 (R9-C): an unparsable external nodeid annotation is
+/// reported and left alone, and the built-in entry, planned from local
+/// state only, is still published (no `CSINode` before), or converged from
+/// an old `nodeID` (its removal and re-addition, two writes) and never
+/// left absent; an external entry stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_3_a_unparsable_annotation_never_blocks_the_builtin_entry() {
+    const OTHER: &str = "csi-bad-annotation-node";
+    let mut old = builtin_driver_entry(OTHER);
+    old.node_id = "old-node".to_owned();
+    let external = CSINodeDriver {
+        name: "e.csi.example.com".to_owned(),
+        node_id: "e-1".to_owned(),
+        ..CSINodeDriver::default()
+    };
+    for drivers in [None, Some(vec![old, external.clone()])] {
+        let dir = TempDir::new().unwrap();
+        let had = drivers.is_some();
+        let (handle, remote, _faults, sync) =
+            Box::pin(builtin_with_bad_annotation(dir.path(), drivers)).await;
+        let r = &remote;
+        for _ in 0..2 {
+            let errors = Box::pin(sync.pass()).await;
+            let e = errors
+                .get(super::reconcile::NODE_KEY)
+                .expect("the Node error");
+            assert!(e.message().contains(NODE_ID_KEY), "{e}");
+            assert!(
+                !errors.contains_key(super::reconcile::CSI_NODE_KEY),
+                "{errors:?}"
+            );
+        }
+        let n = node_named(r, OTHER).await.unwrap();
+        let ann = n
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(NODE_ID_KEY));
+        assert_eq!(ann.map(String::as_str), Some("{"), "left alone");
+        let c = csi_node_named(r, OTHER)
+            .await
+            .expect("the built-in entry is published");
+        assert_eq!(
+            find(&c, BUILTIN),
+            Some(builtin_driver_entry(OTHER)),
+            "the canonical built-in entry (old nodeID: {had})"
+        );
+        if had {
+            assert_eq!(find(&c, "e.csi.example.com"), Some(external.clone()));
+        }
+        handle.shutdown().await.unwrap();
+    }
+}
+
+/// F-321 r9 (R9-C): a built-in `nodeID` change is two consecutive writes;
+/// a registry change between them discards the pass, which is planned
+/// again at once and adds the entry; a failed addition leaves it absent
+/// only until the next pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r9_c_builtin_replacement_replans_and_retries_its_addition() {
+    const OTHER: &str = "csi-builtin-swap-node";
+    for fail_add in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let (handle, remote, _) = Box::pin(start_server_with(dir.path(), true)).await;
+        let r = &remote;
+        let (faults, registry, sync) = Box::pin(other_node_sync(&handle, r, OTHER)).await;
+        let sync = sync.with_builtin_driver(BuiltinDriverState::Ready);
+        registry.mark_initial_scan_complete();
+        let mut old = builtin_driver_entry(OTHER);
+        old.node_id = "old-node".to_owned();
+        Box::pin(admin_replace_csi_node(r, OTHER, vec![old])).await;
+        let g = registered("g.csi.example.com", "g-1", None, &[]);
+        if fail_add {
+            faults.fail_next_with(0);
+            faults.fail_next_with(500);
+        } else {
+            let (registry, g) = (registry.clone(), g.clone());
+            *faults.after_update.lock().unwrap() = Some(Box::new(move || {
+                registry.register(g);
+            }));
+        }
+        let errors = Box::pin(sync.pass()).await;
+        let c = csi_node_named(r, OTHER).await.unwrap();
+        if fail_add {
+            assert!(
+                errors.contains_key(super::reconcile::CSI_NODE_KEY),
+                "{errors:?}"
+            );
+            assert_eq!(find(&c, BUILTIN), None, "removed, its addition failed");
+            pass_ok(&sync).await;
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(find(&c, "g.csi.example.com"), Some(g.to_csi_node_driver()));
+        }
+        let c = csi_node_named(r, OTHER).await.unwrap();
+        assert_eq!(
+            find(&c, BUILTIN),
+            Some(builtin_driver_entry(OTHER)),
+            "fail_add={fail_add}"
+        );
+        handle.shutdown().await.unwrap();
+    }
+}
+
+/// F-321-A2-4-R8-4 (R9-D): under sustained contention the conflict
+/// throttle doubles to the production resync and stays there (1, 2, 4, 8,
+/// 10, 10 s on the controlled clock); once the contention stops, a stale
+/// `nodeID` injected during the sixth wait is repaired by the pass that
+/// ends it, at the next 10 s mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_4_a_conflict_backoff_is_capped_at_the_resync() {
+    const OTHER: &str = "csi-backoff-cap-node";
+    const X: &str = "x.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server_with(dir.path(), true)).await;
+    let r = &remote;
+    let (faults, registry, sync) = Box::pin(other_node_sync(&handle, r, OTHER)).await;
+    let sync = sync.with_timing(CALL, super::reconcile::RESYNC, BUDGET);
+    registry.mark_initial_scan_complete();
+    registry.register(registered(X, "x-1", None, &[]));
+    faults.compete.store(true, Ordering::SeqCst);
+    let (looping, mut clock) = run_clocked(&sync);
+    Box::pin(observe(async {
+        let mut waits = Vec::new();
+        let mut sixth = None;
+        for i in 0..6 {
+            let nap = clock.nap().await;
+            waits.push(nap.dur);
+            if i < 5 {
+                assert!(nap.release.send(()).is_ok());
+            } else {
+                sixth = Some(nap);
+            }
+        }
+        let s = Duration::from_secs;
+        assert_eq!(
+            waits,
+            [s(1), s(2), s(4), s(8), s(10), s(10)],
+            "throttle capped at the resync"
+        );
+        faults.compete.store(false, Ordering::SeqCst);
+        admin_patch_node_named(
+            r,
+            OTHER,
+            serde_json::json!({"metadata": {"annotations": {
+                NODE_ID_KEY: r#"{"stale.csi.example.com":"s-1"}"#,
+            }}}),
+        )
+        .await;
+        let next = clock.next_pass(sixth.expect("sixth wait")).await;
+        assert_eq!(next.dur, super::reconcile::RESYNC, "a clean pass");
+        assert_eq!(
+            node_ids(&node_named(r, OTHER).await.unwrap()),
+            BTreeMap::from([(X.to_owned(), "x-1".to_owned())]),
+            "the stale nodeID repaired by that pass"
+        );
+    }))
+    .await;
+    looping.abort();
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321 r9 (3): unregistering a name nothing published (before and past
+/// the initial scan) writes neither object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r9_unregistering_an_unpublished_name_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server(dir.path())).await;
+    let (faults, registry, sync) = racing_sync(&handle);
+    let y = registered("y.csi.example.com", "y-1", None, &[]);
+    Box::pin(register(&sync, &registry, &y))
+        .await
+        .expect("register y");
+    pass_ok(&sync).await;
+    for scanned in [false, true] {
+        if scanned {
+            registry.mark_initial_scan_complete();
+            pass_ok(&sync).await;
+        }
+        let writes = faults.writes();
+        assert!(!registry.deregister("never.csi.example.com", None));
+        pass_ok(&sync).await;
+        pass_ok(&sync).await;
+        assert_eq!(faults.writes(), writes, "no write (scanned={scanned})");
+    }
+    assert!(names(&csi_node(&remote).await.unwrap()).contains("y.csi.example.com"));
 
     handle.shutdown().await.unwrap();
 }
