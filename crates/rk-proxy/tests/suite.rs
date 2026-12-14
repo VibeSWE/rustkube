@@ -2891,6 +2891,7 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
     };
     use rk_proxy_nft::{
         ConntrackCleaner, NftError, NftErrorKind, UdpConntrackEviction, UdpSourceClassifier,
+        UdpStaleFilter,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2907,6 +2908,11 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
                 "conntrack",
                 "injected persistent post-commit cleanup failure",
             ))
+        }
+
+        fn reconcile_udp(&mut self, _filter: &UdpStaleFilter) -> Result<usize, NftError> {
+            // Only after adopting a predecessor's table: never here.
+            Ok(0)
         }
     }
 
@@ -3187,7 +3193,8 @@ fn probe_reconcile_lister_compile_allocations() {
         ProxyState::from_snapshots(&cfg, &svcs, &slices)
     });
     assert!(state.service_count() >= 45);
-    const LISTER_COMPILE_ALLOCS_BUDGET: usize = 2_129;
+    // RC16FC-07-R3-2: +2 per UDP rule (7 here) for its serving set.
+    const LISTER_COMPILE_ALLOCS_BUDGET: usize = 2_143;
     assert!(
         n <= LISTER_COMPILE_ALLOCS_BUDGET,
         "LISTER_COMPILE_ALLOCS measured {n}"
@@ -3211,7 +3218,8 @@ fn probe_reconcile_lister_refs_compile_allocations() {
     });
     let (services, slices) = build_43_service_homelab_corpus();
     assert_eq!(state, ProxyState::from_snapshots(&cfg, &services, &slices));
-    const LISTER_REFS_COMPILE_ALLOCS_BUDGET: usize = 1_009;
+    // RC16FC-07-R3-2: +2 per UDP rule (7 here) for its serving set.
+    const LISTER_REFS_COMPILE_ALLOCS_BUDGET: usize = 1_023;
     assert!(
         n <= LISTER_REFS_COMPILE_ALLOCS_BUDGET,
         "LISTER_REFS_COMPILE_ALLOCS measured {n}"
@@ -3225,7 +3233,8 @@ fn probe_model_compile_allocations() {
     let (services, slices) = build_43_service_homelab_corpus();
     let (n, state) = count_allocs(|| ProxyState::from_snapshots(&cfg, &services, &slices));
     assert!(state.service_count() >= 45);
-    const MODEL_COMPILE_ALLOCS_BUDGET: usize = 1_007;
+    // RC16FC-07-R3-2: +2 per UDP rule (7 here) for its serving set.
+    const MODEL_COMPILE_ALLOCS_BUDGET: usize = 1_021;
     assert!(
         n <= MODEL_COMPILE_ALLOCS_BUDGET,
         "MODEL_COMPILE_ALLOCS measured {n}"
@@ -3242,7 +3251,8 @@ fn probe_reconcile_target_clone_allocations() {
     let state = ProxyState::from_snapshots(&cfg, &services, &slices);
     let (n, cloned) = count_allocs(|| state.clone());
     assert_eq!(cloned, state);
-    const TARGET_CLONE_ALLOCS_BUDGET: usize = 728;
+    // RC16FC-07-R3-2: +1 per UDP rule (7 here) for its serving set.
+    const TARGET_CLONE_ALLOCS_BUDGET: usize = 735;
     assert!(
         n <= TARGET_CLONE_ALLOCS_BUDGET,
         "TARGET_CLONE_ALLOCS measured {n}"
