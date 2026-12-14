@@ -38,6 +38,15 @@
 #                                         uppercase metadata.generateName (name kept; its CRs and an unrelated ConfigMap
 #                                         stay): ctl snapshot save -> export-snapshot --skip-rejects exits 6 and leaves no
 #                                         snapshot or manifest in its (empty) output dir
+#   f329_r5_bundle_malformed_nonpruning_crd_exit6[_skip_rejects]
+#                                         (r5, audit2 on r3 900e05317) `--format bundle` JSON: a v1 CRD with a numeric
+#                                         metadata.name and preserveUnknownFields=true, its CR and an unrelated ConfigMap:
+#                                         exit 6, no data dir, bundle unchanged -- with --skip-rejects too
+#   f329_r5_bundle_beta_form_crd_item_refused[_skip_rejects]
+#                                         (r5) the same with the CRD as a v1beta1 CustomResourceDefinitionList item
+#                                         (preserveUnknownFields defaulted true): exit 6 (or 3), nothing installed
+#   f329_r5_bundle_duplicate_crd_refused[_skip_rejects]
+#                                         (r5) the CRD twice (pruning, then non-pruning): exit 6 (or 3), nothing installed
 #   f329_rejects_reported_info            INFO: every reject the strict import reported (NEG: the rc16 CRD rejects)
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
 set -euo pipefail
@@ -142,6 +151,78 @@ d = json.loads(sys.argv[1]); r = d.get("rejects") or []
 c = [x for x in r if "customresourcedefinitions/" in x.get("key", "")]
 print(len(r), len(c), d.get("crds", "?"), len(d.get("converted_crds") or []), "|",
       "; ".join(x["key"].rsplit("/", 1)[-1] + ("[mandatory]" if x.get("mandatory") else "") + ": " + x.get("reason", "")[:90] for x in c)[:700])' "$1"; }
+
+log "[r5] JSON bundle imports with a malformed / beta-form / duplicate non-pruning CRD (no K3s needed)"
+# Each bundle: Namespace, the bad CRD document(s), a CR of that CRD, an unrelated ConfigMap. The import must exit non-zero
+# (6 for the malformed CRD) with --skip-rejects too, create no data dir and leave the bundle byte-identical.
+mkdir -p "$W/r5"
+python3 -I - "$W/r5" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+ns = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "f329b", "uid": "e0000000-0000-4000-8000-000000000001",
+      "resourceVersion": "10", "creationTimestamp": "2026-01-02T03:04:05Z"}, "spec": {"finalizers": ["kubernetes"]},
+      "status": {"phase": "Active"}}
+names = {"plural": "gadgets", "singular": "gadget", "kind": "Gadget", "listKind": "GadgetList"}
+est = {"acceptedNames": names, "storedVersions": ["v1"],
+       "conditions": [{"type": "Established", "status": "True", "lastTransitionTime": "2026-01-02T03:04:05Z",
+                       "reason": "InitialNamesAccepted", "message": "the initial names have been accepted"}]}
+def v1crd(name, puf, rv):
+    return {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": name, "uid": f"e1000000-0000-4000-8000-0000000000{rv}", "resourceVersion": rv,
+                         "creationTimestamp": "2026-01-02T03:04:05Z", "generation": 1},
+            "spec": {"group": "f329b.example.com", "scope": "Namespaced", "names": names, "preserveUnknownFields": puf,
+                     "versions": [{"name": "v1", "served": True, "storage": True,
+                                   "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}]},
+            "status": est}
+beta = {"apiVersion": "apiextensions.k8s.io/v1beta1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": "gadgets.f329b.example.com", "uid": "e1000000-0000-4000-8000-000000000031", "resourceVersion": "31",
+                     "creationTimestamp": "2026-01-02T03:04:05Z", "generation": 1},
+        "spec": {"group": "f329b.example.com", "version": "v1", "scope": "Namespaced", "names": names,
+                 "versions": [{"name": "v1", "served": True, "storage": True}]},   # preserveUnknownFields omitted -> true
+        "status": est}
+cr = {"apiVersion": "f329b.example.com/v1", "kind": "Gadget",
+      "metadata": {"name": "g1", "namespace": "f329b", "uid": "e2000000-0000-4000-8000-000000000001", "resourceVersion": "40",
+                   "creationTimestamp": "2026-01-02T03:04:05Z", "generation": 1}, "spec": {"size": 1}, "extra": {"unpruned": True}}
+cm = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "f329b-unrelated", "namespace": "f329b",
+      "uid": "e3000000-0000-4000-8000-000000000001", "resourceVersion": "41", "creationTimestamp": "2026-01-02T03:04:05Z"},
+      "data": {"k": "v"}}
+malformed = v1crd("gadgets.f329b.example.com", True, "21"); malformed["metadata"]["name"] = 12345   # numeric metadata.name
+bundles = {
+    "malformed": [ns, malformed, cr, cm],
+    "beta-item": [ns, {"apiVersion": "apiextensions.k8s.io/v1beta1", "kind": "CustomResourceDefinitionList",
+                       "metadata": {"resourceVersion": "35"}, "items": [beta]}, cr, cm],
+    "duplicate": [ns, v1crd("gadgets.f329b.example.com", False, "22"), v1crd("gadgets.f329b.example.com", True, "23"), cr, cm],
+}
+for n, docs in bundles.items():
+    with open(os.path.join(d, n + ".json"), "w") as f:
+        f.write("\n".join(json.dumps(x) for x in docs))
+PY
+for v in malformed beta-item duplicate; do
+  for m in plain skip-rejects; do
+    extra=(); sfx=; [ "$m" = skip-rejects ] && { extra=(--skip-rejects); sfx=_skip_rejects; }
+    src=$W/r5/$v.json; dd=$W/r5-dd-$v-$m; before=$(sha256sum "$src" | cut -c1-64)
+    brc=0; "$B/rustkube" migrate import-snapshot "$src" --data-dir "$dd" --format bundle "${extra[@]}" --unsafe-allow-volatile -o json \
+      >"$O/r5-$v-$m.json" 2>"$O/r5-$v-$m.err" || brc=$?
+    bj=$(lastjson "$O/r5-$v-$m.json"); [ "$bj" != "{}" ] || bj=$(lastjson "$O/r5-$v-$m.err")
+    [ "$(sha256sum "$src" | cut -c1-64)" = "$before" ] && same=yes || same=no
+    [ -e "$dd" ] && created=yes || created=no
+    bsum=$(python3 -I -c 'import json, sys
+d = json.loads(sys.argv[1]); e = d.get("error") or {}
+r = d.get("rejects") or e.get("rejects") or []
+print("rejects: " + ("; ".join("{}[{}]".format(x.get("key", "?"), "mandatory" if x.get("mandatory") else "optional") for x in r) or "none")[:300]
+      + "; error: " + (str(e.get("kind", "")) + ": " + str(e.get("message", "")))[:220].replace("\n", " "))' "$bj" 2>/dev/null || echo "?")
+    case $v in
+      malformed) cn=f329_r5_bundle_malformed_nonpruning_crd_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
+                 what="v1 CRD with numeric metadata.name and preserveUnknownFields=true + its CR + unrelated ConfigMap ($m): want exit 6" ;;
+      beta-item) cn=f329_r5_bundle_beta_form_crd_item_refused$sfx; ok=no; { [ "$brc" = 6 ] || [ "$brc" = 3 ]; } && ok=yes
+                 what="CustomResourceDefinitionList (v1beta1) item, preserveUnknownFields defaulted true + its CR + unrelated ConfigMap ($m): want exit 6 (or 3)" ;;
+      duplicate) cn=f329_r5_bundle_duplicate_crd_refused$sfx; ok=no; { [ "$brc" = 6 ] || [ "$brc" = 3 ]; } && ok=yes
+                 what="the same CRD twice (pruning, then preserveUnknownFields=true) + a CR + unrelated ConfigMap ($m): want exit 6 (or 3)" ;;
+    esac
+    why="$what; rc=$brc, data dir created: $created, source unchanged: $same; $bsum"
+    if [ "$ok" = yes ] && [ "$created" = no ] && [ "$same" = yes ]; then case_line "$cn" PASS "$why"; else case_line "$cn" FAIL "$why"; fi
+  done
+done
 
 log "[0] install K3s $K3S_VERSION and etcdctl $ETCD_VERSION (sha256-checked) on $NODE"
 U=https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}
