@@ -10,7 +10,7 @@
 #                                  both present, the uid is the object's
 #   vap_field_manager              a ValidatingAdmissionPolicy denying request.options.fieldManager == 'blocked':
 #                                  kubectl create --field-manager=blocked gets 422 (an allowed manager gets 201)
-set -euo pipefail
+set -Eeuo pipefail
 B=$1; SIDE=$2; O=$3; HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$O"; : >"$O/cases.txt"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
@@ -20,6 +20,7 @@ R=/var/lib/rkadm; KC=$R/admin.kubeconfig; WL=$O/webhook.jsonl; NS=rk-adm; PORT=1
 RK_PID=; WH_PID=
 cleanup() { rc=$?; [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; [ -n "$WH_PID" ] && kill "$WH_PID" 2>/dev/null; wait 2>/dev/null; exit $rc; }
 trap cleanup EXIT
+trap 'echo "$(date -u +%FT%TZ) ERR rc=$? line $LINENO: $BASH_COMMAND" | tee -a "$O/proof.log" >&2' ERR
 k() { kubectl --kubeconfig "$KC" --request-timeout=20s "$@"; }
 log "[0] $SIDE rustkube $(sha256sum "$B/rustkube" | cut -c1-64)"
 rm -rf "$R"; mkdir -p "$R"
