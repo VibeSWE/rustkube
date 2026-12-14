@@ -76,12 +76,14 @@ pub(crate) enum ProxyTableOnStop {
     /// must keep its DNAT until the next start re-adopts and reconciles
     /// the table without a flush window.
     ///
-    /// RC16FC-07-R4-5: starting an **older release** over a kept table is
-    /// unsupported: it may neither adopt the table (with the proxy disabled
-    /// it keeps translating) nor reconcile the UDP flows this release
-    /// translated. The supported rollback runs this release's `rustkube
-    /// uninstall --keep-data` first, which deletes the table and the UDP
-    /// conntrack entries it translated (`rustkube::uninstall`).
+    /// RC16FC-07-R4-5, R5-4: starting an **older release** (or K3s) over a
+    /// kept table is unsupported: it may neither adopt the table (with the
+    /// proxy disabled it keeps translating) nor reconcile the UDP flows this
+    /// release translated. The supported rollback is this release's
+    /// `rustkube uninstall --keep-data`, which deletes the table and the UDP
+    /// conntrack entries it translated (`rustkube::uninstall`), **then a host
+    /// reboot**, which clears whatever no table names any more (a proxy
+    /// retired earlier, a failed cleanup), then the older release.
     Keep,
     /// Delete it (ownership-gated, through the programming applier): every
     /// pod is being torn down with this stop.
@@ -568,12 +570,54 @@ pub(crate) fn retire_kept_proxy_table(
 /// closed.
 pub(crate) fn retire_disabled_proxy_table(config: &ServerConfig) -> Result<(), ServerError> {
     #[cfg(target_os = "linux")]
-    if !runs_proxy(config) {
-        return retire_logged(&config.data_dir, "proxy_disabled");
+    if let Some(reason @ "proxy_disabled") = start_retirement_reason(config, false) {
+        return retire_logged(&config.data_dir, reason);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = config;
     Ok(())
+}
+
+/// RC16FC-07 (verifier `degraded_boot_retires`): a DEGRADED boot (corrupt
+/// persisted RBAC or admission configuration) starts no add-on, `rk-proxy`
+/// included, until the repair lets its bringup finish, so nothing reconciles
+/// a table a previous run kept. It is retired **immediately**, before the
+/// degraded handle is returned, exactly like a start without the proxy
+/// ([`retire_disabled_proxy_table`]): the running pods lose Service
+/// forwarding while degraded rather than keep it towards backends nothing
+/// checks; the bringup's `rk-proxy` programs a fresh table (and reconciles
+/// UDP conntrack on its first apply) once repaired.
+///
+/// # Errors
+/// [`ServerError`] when the table could not be retired; the start fails
+/// closed.
+pub(crate) fn retire_for_degraded_boot(config: &ServerConfig) -> Result<(), ServerError> {
+    #[cfg(target_os = "linux")]
+    if let Some(reason @ "degraded_boot") = start_retirement_reason(config, true) {
+        return retire_logged(&config.data_dir, reason);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = config;
+    Ok(())
+}
+
+/// Why a start retires a kept proxy table before serving: `proxy_disabled`
+/// when it will not run `rk-proxy` at all ([`runs_proxy`], retired before
+/// anything else), `degraded_boot` when it runs it but boots `degraded`
+/// ([`retire_for_degraded_boot`]); `None` when its `rk-proxy` adopts it.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) fn start_retirement_reason(
+    config: &ServerConfig,
+    degraded: bool,
+) -> Option<&'static str> {
+    if !runs_proxy(config) {
+        Some("proxy_disabled")
+    } else if degraded {
+        Some("degraded_boot")
+    } else {
+        None
+    }
 }
 
 /// RC16FC-07-R3-4: a stop that takes the pods down
@@ -765,6 +809,32 @@ fn socket_lb_cgroup(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    /// RC16FC-07 (verifier `degraded_boot_retires`): a start that runs
+    /// `rk-proxy` but boots DEGRADED retires a kept table immediately (no
+    /// `rk-proxy` runs until the repair); a healthy one adopts it; one
+    /// without the proxy retires it before anything else, degraded or not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn degraded_boot_retires_the_kept_proxy_table() {
+        use super::start_retirement_reason;
+        use crate::config::{RuntimeMode, ServerConfig};
+
+        let mut c = ServerConfig::for_tests("/tmp/rk-unused");
+        c.enable_proxy = true;
+        c.runtime = RuntimeMode::Rt {
+            socket: "/run/rk-unused/rt.sock".into(),
+        };
+        assert_eq!(start_retirement_reason(&c, false), None, "adopted");
+        assert_eq!(start_retirement_reason(&c, true), Some("degraded_boot"));
+        c.enable_proxy = false;
+        for degraded in [false, true] {
+            assert_eq!(
+                start_retirement_reason(&c, degraded),
+                Some("proxy_disabled")
+            );
+        }
+    }
 
     use std::collections::BTreeMap;
 
