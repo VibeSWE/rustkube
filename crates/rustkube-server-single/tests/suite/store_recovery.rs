@@ -1975,10 +1975,15 @@ enum R2Damage {
     TrailingRunCrc,
     /// cm-6's frame torn mid-sector: zeroed from a non-512-aligned byte inside cm-6's value to the frame end.
     TornPartialSector,
+    /// cm-6 carries 12 KiB of binaryData (client bytes). At a 4 KiB boundary inside that value sits a complete,
+    /// CRC-valid frame image of the same epoch (seq/index one past cm-6's, the records of cm-5), as another WAL's
+    /// frame copied into a value would be; cm-6's frame is then torn right after that image. A torn final append:
+    /// must truncate and start (audit2 R2-1).
+    TornEmbeddedFrame,
 }
 
 async fn rc16fa_01_r2_case(damage: R2Damage) {
-    use rk_wal::frame::{BLOCK, decode_segment_header, peek_frame_len};
+    use rk_wal::frame::{BLOCK, FRAME_HEADER_LEN, decode_segment_header, encode_frame, peek_frame_len};
     let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
         || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
         PathBuf::from,
@@ -1987,6 +1992,7 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
     let data_dir = dir.path();
     let store_dir = data_dir.join("store");
     let wal_dir = store_dir.join("wal");
+    let embedded = matches!(damage, R2Damage::TornEmbeddedFrame);
     let boot1 = SpawnedSingleNode::start(&bin, data_dir, "walr2-node").await;
     assert!(boot1.banner.contains("ready in"), "{}", boot1.banner);
     let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
@@ -1999,7 +2005,9 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
             &kc.ca_cert_pem,
             admin,
             &format!(
-                r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"walr2-cm-{i}","namespace":"default"}},"data":{{"k":"walr2-acked-{i}"}}}}"#
+                r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"walr2-cm-{i}","namespace":"default"}},"data":{{"k":"walr2-acked-{i}"}}{}}}"#,
+                // 12288 bytes of 'A' (base64 "QUFB" = "AAA")
+                if embedded && i == 6 { format!(r#","binaryData":{{"b":"{}"}}"#, "QUFB".repeat(4096)) } else { String::new() }
             ),
         )
         .await;
@@ -2048,7 +2056,7 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
         R2Damage::LastTwoCrc => (vec![5, 6], true),
         R2Damage::TwoCrcThenValid => (vec![4, 5], true),
         R2Damage::TrailingRunCrc => (vec![3, 4, 5, 6], true),
-        R2Damage::TornPartialSector => (vec![6], false),
+        R2Damage::TornPartialSector | R2Damage::TornEmbeddedFrame => (vec![6], false),
     };
     for w in damaged.windows(2) {
         assert_eq!(pos[w[1] - 1], pos[w[0] - 1] + 1, "damaged cms are adjacent frames: {pos:?}");
@@ -2057,6 +2065,33 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
         for &i in &damaged {
             crc(&mut img, i);
         }
+    } else if embedded {
+        let (o, l) = frames[pos[5]];
+        let le64 = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let (epoch, seq6, idx6) = (le64(&img, o + 8), le64(&img, o + 16), le64(&img, o + 24));
+        // protobuf storage keeps the raw bytes ('A'); a JSON encoding would keep the base64 text ("QUFB")
+        let raw = img[o..o + l].windows(BLOCK).position(|w| w.iter().all(|&b| b == b'A'));
+        let b64 = img[o..o + l].windows(BLOCK).position(|w| w.chunks(4).all(|c| c == b"QUFB" || c.len() < 4));
+        let run = raw.or(b64).expect("cm-6 value run in the frame") + o;
+        let q = run.div_ceil(BLOCK) * BLOCK;
+        assert!(q + BLOCK <= o + l, "a 4 KiB block inside cm-6's value");
+        println!("R2 embedded: value stored as {}", if raw.is_some() { "raw bytes" } else { "base64 text" });
+        let (o5, _) = frames[pos[4]];
+        let plen5 = u32::from_le_bytes(img[o5 + 32..o5 + 36].try_into().unwrap()) as usize;
+        let rc5 = u32::from_le_bytes(img[o5 + 36..o5 + 40].try_into().unwrap());
+        let payload5 = img[o5 + FRAME_HEADER_LEN..o5 + FRAME_HEADER_LEN + plen5].to_vec();
+        let mut image = vec![0u8; BLOCK];
+        let n = encode_frame(&mut image, epoch, seq6 + 1, idx6 + 1, rc5, &payload5).expect("frame image");
+        assert_eq!(n, BLOCK, "one-block frame image");
+        img[q..q + BLOCK].copy_from_slice(&image);
+        img[q + BLOCK..o + l].fill(0);
+        println!(
+            "R2 embedded: cm-6 frame {o} len {l} (epoch {epoch} seq {seq6} index {idx6}); CRC-valid image seq {} index {} at {q}; zeroed {}..{}",
+            seq6 + 1,
+            idx6 + 1,
+            q + BLOCK,
+            o + l
+        );
     } else {
         let (o, l) = frames[pos[5]];
         let needle = b"walr2-acked-6";
@@ -2166,4 +2201,9 @@ async fn rc16fa_01_r2_damaged_trailing_run_refuses() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rc16fa_01_r2_torn_partial_sector_truncates() {
     rc16fa_01_r2_case(R2Damage::TornPartialSector).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r2_torn_append_embedding_frame_image_truncates() {
+    rc16fa_01_r2_case(R2Damage::TornEmbeddedFrame).await;
 }
