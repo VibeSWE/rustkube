@@ -799,6 +799,11 @@ impl<E: KubeletEnv> Kubelet<E> {
         if let Some(rx) = lock(&self.probe_rx).take() {
             self.spawn(probe_pump(Arc::clone(sh), rx));
         }
+        // F-330 r3: pod statuses are set locally by the pod workers and
+        // delivered to the API by this publisher (upstream status manager),
+        // started before any worker can exist.
+        let publisher = Arc::clone(sh);
+        self.spawn(async move { publisher.status.run_publisher().await });
         self.start_informer();
         self.informer
             .wait_for_sync()
