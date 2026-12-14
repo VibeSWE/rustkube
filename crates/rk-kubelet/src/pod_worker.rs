@@ -1211,8 +1211,94 @@ impl<E: KubeletEnv> Worker<E> {
             }
             tokio::select! {
                 ok = &mut kill => return ok,
-                () = notified => {}
+                () = notified => Box::pin(self.publish_readiness()).await,
             }
+        }
+    }
+
+    /// Awaits a pod kill while publishing readiness changes
+    /// ([`Self::publish_readiness`]) on every wake-up.
+    async fn kill_publishing_readiness(&mut self, kill: impl Future<Output = bool>) -> bool {
+        let wake = Arc::clone(&self.wake);
+        let mut kill = std::pin::pin!(kill);
+        loop {
+            let notified = wake.notified();
+            tokio::select! {
+                ok = &mut kill => return ok,
+                () = notified => Box::pin(self.publish_readiness()).await,
+            }
+        }
+    }
+
+    /// F-334: while the containers of a terminating pod are being stopped
+    /// (`preStop` and the grace period, during which this worker does no
+    /// sync), readiness results still reach the API, as upstream: the
+    /// readiness prober keeps running until `killPod` returns
+    /// (`pkg/kubelet/kubelet.go:2374-2387`), and its results go to
+    /// `statusManager.SetContainerReadiness` straight from the sync loop
+    /// (`kubelet.go:2813-2815`), so a terminating pod that fails readiness
+    /// turns `Ready=False` and its endpoints `serving=false`. Applied to the
+    /// last written status ([`crate::status::with_container_readiness`]);
+    /// only containers with a readiness probe are updated (upstream: no
+    /// prober, no update), a stopped one reads unready (upstream
+    /// `worker.doProbe`: "Non-running container probed" → `Failure`).
+    async fn publish_readiness(&mut self) {
+        if self.removed {
+            return;
+        }
+        let Some(last) = self.sh.status.last(&self.uid) else {
+            // Upstream: "Container readiness changed before pod has synced".
+            return;
+        };
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        let Ok(list) = rt.list_containers(Some(&self.uid)).await else {
+            return;
+        };
+        let pod = Arc::clone(&self.pod);
+        let ready: Vec<(String, bool)> = list
+            .iter()
+            .filter_map(|x| {
+                let (c, _) = find_spec(&pod, &x.name)?;
+                c.readiness_probe.as_ref()?;
+                let ready = self.started(x, c) && self.sh.probes.ready(&x.id, c);
+                Some((
+                    format!("{}{}", crate::status::CONTAINER_ID_PREFIX, x.id),
+                    ready,
+                ))
+            })
+            .collect();
+        let now = self.sh.deps.clock.now();
+        let Some(next) = crate::status::with_container_readiness(&pod, &last, &ready, now) else {
+            return;
+        };
+        // Never claims `DisruptionTarget`: the live object's is kept.
+        match self.sh.status.sync(&pod, &next).await {
+            Ok(crate::status::StatusWrite::Gone) => self.removed = true,
+            Ok(crate::status::StatusWrite::Updated | crate::status::StatusWrite::Unchanged) => {}
+            Err(e) => {
+                // The next wake-up (or the final status) retries.
+                self.record("", EventType::Warning, reason::FAILED_SYNC, &e.to_string())
+                    .await;
+            }
+        }
+    }
+
+    /// Upstream `SyncTerminatingPod` → `probeManager.StopLivenessAndStartup`
+    /// before `killPod` (`pkg/kubelet/kubelet.go:2374`, regular containers
+    /// only: `prober_manager.go:249`): liveness and startup probes stop
+    /// quietly, readiness keeps probing until each container is stopped
+    /// ([`crate::probes::ProbeManager::stop_liveness_and_startup`]).
+    async fn stop_liveness_and_startup(&self) {
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        let Ok(list) = rt.list_containers(Some(&self.uid)).await else {
+            return;
+        };
+        let apps = app_containers(&self.pod);
+        for x in list
+            .iter()
+            .filter(|x| apps.iter().any(|c| c.name == x.name))
+        {
+            self.sh.probes.stop_liveness_and_startup(&x.id);
         }
     }
 
@@ -5719,10 +5805,15 @@ impl<E: KubeletEnv> Worker<E> {
             hooks: first,
         };
         let host = self.probe_host();
+        if first {
+            self.stop_liveness_and_startup().await;
+        }
         let killed = if first && self.kubelet_disruption().is_none() {
             Box::pin(self.kill_capped_by_node_shutdown(&pod, grace, &host)).await
         } else {
-            kill_pod(&self.sh, &pod, mode, &host).await
+            let sh = Arc::clone(&self.sh);
+            let kill = kill_pod(&sh, &pod, mode, &host);
+            Box::pin(self.kill_publishing_readiness(kill)).await
         };
         if !killed {
             return false;

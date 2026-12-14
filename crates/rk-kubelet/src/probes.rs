@@ -15,6 +15,7 @@
 //! pushed as [`ProbeEvent`]s so the pod worker re-syncs immediately.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -945,11 +946,23 @@ pub enum ProbeState {
     Failure,
 }
 
+/// One container's probe workers.
+#[derive(Debug)]
+struct Workers {
+    handles: Vec<(ProbeKind, JoinHandle<()>)>,
+    /// Wakes a readiness worker gated on the startup probe.
+    started: Arc<Notify>,
+    /// Set once liveness / startup probing stopped for a terminating pod:
+    /// those workers' in-flight results are dropped
+    /// ([`ProbeManager::stop_liveness_and_startup`]).
+    halted: Arc<AtomicBool>,
+}
+
 /// Probe results + worker registry.
 #[derive(Debug)]
 pub struct ProbeManager {
     results: Arc<Mutex<HashMap<Key, ProbeState>>>,
-    workers: Mutex<HashMap<String, Vec<JoinHandle<()>>>>,
+    workers: Mutex<HashMap<String, Workers>>,
     events: mpsc::Sender<ProbeEvent>,
 }
 
@@ -1049,6 +1062,7 @@ impl ProbeManager {
         // started, a readiness probe with no result yet runs at once
         // (`manualTriggerCh`) instead of after its period.
         let started = Arc::new(Notify::new());
+        let halted = Arc::new(AtomicBool::new(false));
         {
             let mut res = self.results.lock().unwrap_or_else(PoisonError::into_inner);
             for (kind, p) in &probes {
@@ -1078,21 +1092,70 @@ impl ProbeManager {
                 probe: p.clone(),
                 has_startup,
                 started: Arc::clone(&started),
+                halted: Arc::clone(&halted),
             };
-            handles.push(tokio::spawn(w.run()));
+            handles.push((kind, tokio::spawn(w.run())));
         }
-        workers.insert(target.container_id, handles);
+        workers.insert(
+            target.container_id,
+            Workers {
+                handles,
+                started,
+                halted,
+            },
+        );
+    }
+
+    /// Upstream `prober_manager.StopLivenessAndStartup`, called by
+    /// `SyncTerminatingPod` before `killPod` (`pkg/kubelet/kubelet.go:2374`),
+    /// and the deletion branch of `worker.doProbe`
+    /// (`pkg/kubelet/prober/worker.go:317-327`): once the pod is terminating,
+    /// the liveness and startup probes of `container_id` stop with a last
+    /// `Success` ("quiet shutdown": no restart, no `Unhealthy` event).
+    /// Readiness keeps probing until the container is stopped (`RemovePod`
+    /// only after `killPod`, `kubelet.go:2387`), so a terminating pod that
+    /// fails readiness turns `Ready=False`. A container whose startup probe
+    /// had not succeeded yet counts as started from now on, and its
+    /// readiness probe runs at once.
+    pub fn stop_liveness_and_startup(&self, container_id: &str) {
+        let started = {
+            let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(w) = workers.get_mut(container_id) else {
+                return;
+            };
+            // Before the results are written: a worker finishing a probe
+            // right now observes it under the results lock and drops its
+            // result (`Worker::set`).
+            w.halted.store(true, Ordering::Relaxed);
+            w.handles.retain(|(kind, h)| {
+                let keep = *kind == ProbeKind::Readiness;
+                if !keep {
+                    h.abort();
+                }
+                keep
+            });
+            Arc::clone(&w.started)
+        };
+        {
+            let mut res = self.results.lock().unwrap_or_else(PoisonError::into_inner);
+            for kind in [ProbeKind::Liveness, ProbeKind::Startup] {
+                if let Some(s) = res.get_mut(&(container_id.to_owned(), kind)) {
+                    *s = ProbeState::Success;
+                }
+            }
+        }
+        started.notify_one();
     }
 
     /// Stops a container's workers and forgets its results.
     pub fn stop(&self, container_id: &str) {
-        if let Some(hs) = self
+        if let Some(w) = self
             .workers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(container_id)
         {
-            for h in hs {
+            for (_, h) in w.handles {
                 h.abort();
             }
         }
@@ -1128,6 +1191,9 @@ struct Worker<R> {
     /// Signalled by the startup worker when its probe succeeds; the
     /// readiness worker then probes without waiting out its period.
     started: Arc<Notify>,
+    /// Liveness / startup probing stopped (terminating pod): results of
+    /// this worker are dropped.
+    halted: Arc<AtomicBool>,
 }
 
 impl<R: PodRuntime> Worker<R> {
@@ -1146,6 +1212,9 @@ impl<R: PodRuntime> Worker<R> {
             ProbeState::Failure
         };
         let mut r = self.results.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.kind != ProbeKind::Readiness && self.halted.load(Ordering::Relaxed) {
+            return false;
+        }
         r.insert((self.target.container_id.clone(), self.kind), state) != Some(state)
     }
 
@@ -1209,6 +1278,11 @@ impl<R: PodRuntime> Worker<R> {
                 };
                 let transition = decided.is_some_and(|v| self.set(v));
                 let current = decided.or_else(|| self.get(self.kind)).unwrap_or(false);
+                let halted =
+                    self.kind != ProbeKind::Readiness && self.halted.load(Ordering::Relaxed);
+                if halted {
+                    return;
+                }
                 if !out.ok || out.warning || transition {
                     // Upstream `prober.runProbe`: "<Kind> probe warning: …"
                     // (`ProbeWarning`) / "<Kind> probe failed: …" (`Unhealthy`).
@@ -1331,5 +1405,117 @@ mod tests {
         assert_eq!(grpc_health_status(&[0, 0, 0]), None);
         assert_eq!(grpc_health_status(&[0, 0, 0, 0, 1, 0x0d]), None);
         assert_eq!(serving_status_name(2), "NOT_SERVING");
+    }
+
+    fn exec_probe(argv: &str, failure_threshold: i32) -> Option<Box<v1::Probe>> {
+        Some(Box::new(v1::Probe {
+            probe_handler: v1::ProbeHandler {
+                exec: Some(Box::new(v1::ExecAction {
+                    command: vec![argv.to_owned()],
+                })),
+                ..v1::ProbeHandler::default()
+            },
+            period_seconds: 1,
+            failure_threshold,
+            ..v1::Probe::default()
+        }))
+    }
+
+    async fn wait_state(m: &ProbeManager, id: &str, kind: ProbeKind, want: ProbeState) {
+        for _ in 0..200 {
+            if m.state(id, kind) == Some(want) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{kind:?} never reached {want:?}: {:?}", m.state(id, kind));
+    }
+
+    /// F-334, upstream `SyncTerminatingPod` (`kubelet.go:2374,2387`) and
+    /// `worker.doProbe` (`worker.go:317-327`): a terminating pod's liveness
+    /// and startup probes stop with a last `Success` (no restart, no further
+    /// `Unhealthy`), while its readiness probe KEEPS running, so readiness
+    /// failing during the grace period turns the container unready.
+    #[tokio::test(start_paused = true)]
+    async fn terminating_pods_keep_probing_readiness_only() {
+        use crate::fake::{ContainerScript, FakeRuntime};
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::SystemClock);
+        let rt = Arc::new(FakeRuntime::new(clock));
+        let healthy = Arc::new(AtomicBool::new(true));
+        let h = Arc::clone(&healthy);
+        rt.script(
+            "app",
+            ContainerScript::default().with_exec(move |argv| {
+                let code = match argv.first().map(String::as_str) {
+                    Some("ready") => i32::from(!h.load(Ordering::SeqCst)),
+                    // Startup never succeeds; liveness always fails.
+                    _ => 1,
+                };
+                (Duration::ZERO, code, String::new())
+            }),
+        );
+        let id = rt.start_container_out_of_band("uid-1", "p", "ns", "app", "busybox");
+        let (tx, mut rx) = mpsc::channel(64);
+        let m = ProbeManager::new(tx);
+        let container = v1::Container {
+            name: "app".to_owned(),
+            startup_probe: exec_probe("startup", 1000),
+            liveness_probe: exec_probe("live", 1),
+            readiness_probe: exec_probe("ready", 1),
+            ..v1::Container::default()
+        };
+        m.start(
+            &rt,
+            ProbeTarget {
+                pod_uid: "uid-1".to_owned(),
+                container_id: id.clone(),
+                container: container.clone(),
+                host: "127.0.0.1".to_owned(),
+                running_for: Duration::ZERO,
+                seed_started: false,
+                seed_ready: false,
+            },
+        );
+        // Not started yet: readiness is gated on the startup probe.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(m.state(&id, ProbeKind::Startup), Some(ProbeState::Pending));
+        assert!(!m.ready(&id, &container));
+
+        // Deletion: liveness / startup stop quietly, readiness starts.
+        m.stop_liveness_and_startup(&id);
+        assert_eq!(m.state(&id, ProbeKind::Liveness), Some(ProbeState::Success));
+        assert_eq!(m.state(&id, ProbeKind::Startup), Some(ProbeState::Success));
+        assert_eq!(m.unhealthy(&id), None);
+        wait_state(&m, &id, ProbeKind::Readiness, ProbeState::Success).await;
+        assert!(m.ready(&id, &container));
+        while rx.try_recv().is_ok() {}
+
+        // Readiness fails mid-termination: the container turns unready and
+        // the transition is reported (the pod worker publishes it).
+        healthy.store(false, Ordering::SeqCst);
+        wait_state(&m, &id, ProbeKind::Readiness, ProbeState::Failure).await;
+        assert!(!m.ready(&id, &container));
+        let mut evs = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            evs.push(ev);
+        }
+        assert!(
+            evs.iter()
+                .any(|e| e.kind == ProbeKind::Readiness && e.transition && !e.result),
+            "{evs:?}"
+        );
+        // The stopped liveness / startup workers never report again.
+        assert!(
+            evs.iter().all(|e| e.kind == ProbeKind::Readiness),
+            "{evs:?}"
+        );
+        assert_eq!(m.state(&id, ProbeKind::Liveness), Some(ProbeState::Success));
+        assert_eq!(m.unhealthy(&id), None);
+        // And readiness recovers too: probing continues until the
+        // container is stopped.
+        healthy.store(true, Ordering::SeqCst);
+        wait_state(&m, &id, ProbeKind::Readiness, ProbeState::Success).await;
+        m.stop(&id);
+        assert!(!m.is_probing(&id));
     }
 }

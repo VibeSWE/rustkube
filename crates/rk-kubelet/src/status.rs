@@ -759,6 +759,123 @@ fn pod_conditions(
     conds
 }
 
+/// Upstream `statusManager.SetContainerReadiness`
+/// (`pkg/kubelet/status/status_manager.go:511-579`): the readiness prober's
+/// result for a container (`ready`: `(containerID, ready)`, `containerID` as
+/// published, [`CONTAINER_ID_PREFIX`] included) is applied to the status
+/// last written for the pod — only those containers' `ready` and the pod's
+/// `ContainersReady` / `Ready` conditions change
+/// (`generate.go` `GenerateContainersReadyCondition` /
+/// `GeneratePodReadyCondition`; messages as [`pod_conditions`] writes them).
+/// Upstream delivers readiness results to the status manager from the sync
+/// loop (`pkg/kubelet/kubelet.go:2813-2815`), independently of the pod
+/// worker, which may be blocked in `killPod` for the whole grace period of
+/// a terminating pod; the pod worker calls this while it stops containers.
+/// `None` when nothing changed, or for a terminal phase (its conditions are
+/// final).
+#[must_use]
+pub fn with_container_readiness(
+    pod: &v1::Pod,
+    last: &v1::PodStatus,
+    ready: &[(String, bool)],
+    now: SystemTime,
+) -> Option<v1::PodStatus> {
+    if is_terminal_phase(&last.phase) {
+        return None;
+    }
+    let mut next = last.clone();
+    let mut changed = false;
+    for (id, r) in ready {
+        let found = next
+            .container_statuses
+            .iter_mut()
+            .chain(next.init_container_statuses.iter_mut())
+            .find(|s| s.container_id == *id);
+        if let Some(st) = found.filter(|st| st.ready != *r) {
+            st.ready = *r;
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let (mut unknown, mut unready) = (Vec::new(), Vec::new());
+    let app = pod.spec.containers.as_deref().unwrap_or(&[]);
+    for c in pod
+        .spec
+        .init_containers
+        .iter()
+        .filter(|c| is_sidecar(c))
+        .chain(app)
+    {
+        let st = next
+            .container_statuses
+            .iter()
+            .chain(&next.init_container_statuses)
+            .find(|s| s.name == c.name);
+        match st {
+            None => unknown.push(c.name.as_str()),
+            Some(s) if !s.ready => unready.push(c.name.as_str()),
+            Some(_) => {}
+        }
+    }
+    let mut msgs = Vec::new();
+    if !unknown.is_empty() {
+        msgs.push(format!(
+            "containers with unknown status: [{}]",
+            unknown.join(" ")
+        ));
+    }
+    if !unready.is_empty() {
+        msgs.push(format!(
+            "containers with unready status: [{}]",
+            unready.join(" ")
+        ));
+    }
+    let msg = msgs.join(", ");
+    // As [`pod_conditions`]: never ready before the pod is initialized.
+    let initialized = last
+        .conditions
+        .iter()
+        .any(|c| c.type_ == "Initialized" && c.status == "True");
+    let containers_ready = msg.is_empty() && initialized;
+    let mut conds = vec![condition(
+        "ContainersReady",
+        containers_ready,
+        "ContainersNotReady",
+        &msg,
+    )];
+    conds.push(if containers_ready && !readiness_gates_ok(pod) {
+        condition(
+            "Ready",
+            false,
+            "ReadinessGatesNotReady",
+            "the status of pod readiness gate is not \"True\"",
+        )
+    } else {
+        condition("Ready", containers_ready, "ContainersNotReady", &msg)
+    });
+    for mut c in conds {
+        c.observed_generation = pod.metadata.generation;
+        let old = next.conditions.iter_mut().find(|o| o.type_ == c.type_);
+        match old {
+            Some(o) => {
+                c.last_transition_time = if o.status == c.status {
+                    o.last_transition_time
+                } else {
+                    to_time(now)
+                };
+                *o = c;
+            }
+            None => {
+                c.last_transition_time = to_time(now);
+                next.conditions.push(c);
+            }
+        }
+    }
+    Some(next)
+}
+
 /// Builds the `PodStatus` written when kubelet admission rejects a pod.
 ///
 /// Mirrors upstream `pkg/kubelet/kubelet.go:2640-2648` (`Kubelet.rejectPod`)
@@ -1552,6 +1669,94 @@ mod tests {
             }),
             logs_drained: Some(state == ContainerRunState::Exited),
         }
+    }
+
+    fn cond(ty: &str, ok: bool, secs: i64) -> v1::PodCondition {
+        v1::PodCondition {
+            type_: ty.to_owned(),
+            status: if ok { "True" } else { "False" }.to_owned(),
+            last_transition_time: Time::from_unix(secs, 0),
+            observed_generation: 1,
+            ..v1::PodCondition::default()
+        }
+    }
+
+    /// F-334: upstream `SetContainerReadiness` (`status_manager.go:511-579`)
+    /// on a running (terminating) pod's last status: only `ready` and
+    /// `ContainersReady` / `Ready` change; phase, states and the other
+    /// conditions are kept.
+    #[test]
+    fn container_readiness_updates_only_ready_and_its_conditions() {
+        let mut pod = v1::Pod::default();
+        pod.metadata.generation = 2;
+        pod.spec.containers = Some(vec![ctr("a"), ctr("b")]);
+        let st = |name: &str, ready: bool| v1::ContainerStatus {
+            name: name.to_owned(),
+            container_id: format!("{CONTAINER_ID_PREFIX}{name}-0"),
+            ready,
+            state: v1::ContainerState {
+                running: Some(Box::default()),
+                ..v1::ContainerState::default()
+            },
+            ..v1::ContainerStatus::default()
+        };
+        let last = v1::PodStatus {
+            phase: "Running".to_owned(),
+            conditions: vec![
+                cond("PodReadyToStartContainers", true, 1),
+                cond("Initialized", true, 1),
+                cond("ContainersReady", true, 2),
+                cond("Ready", true, 2),
+                cond("PodScheduled", true, 1),
+            ],
+            container_statuses: vec![st("a", true), st("b", true)],
+            ..v1::PodStatus::default()
+        };
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let id = |n: &str| format!("{CONTAINER_ID_PREFIX}{n}-0");
+        // Unchanged results and unknown ids: nothing to write.
+        assert!(with_container_readiness(&pod, &last, &[(id("a"), true)], now).is_none());
+        assert!(with_container_readiness(&pod, &last, &[(id("zz"), false)], now).is_none());
+
+        let next = with_container_readiness(&pod, &last, &[(id("b"), false)], now).unwrap();
+        assert_eq!(next.phase, "Running");
+        assert!(next.container_statuses[0].ready);
+        assert!(!next.container_statuses[1].ready);
+        assert_eq!(
+            next.container_statuses[1].state,
+            last.container_statuses[1].state
+        );
+        for ty in ["ContainersReady", "Ready"] {
+            let c = next.conditions.iter().find(|c| c.type_ == ty).unwrap();
+            assert_eq!(
+                (c.status.as_str(), c.reason.as_str(), c.message.as_str()),
+                (
+                    "False",
+                    "ContainersNotReady",
+                    "containers with unready status: [b]"
+                ),
+                "{ty}"
+            );
+            assert_eq!(c.last_transition_time, to_time(now));
+            assert_eq!(c.observed_generation, 2);
+        }
+        // Every other condition is untouched.
+        for ty in ["PodReadyToStartContainers", "Initialized", "PodScheduled"] {
+            assert_eq!(
+                next.conditions.iter().find(|c| c.type_ == ty),
+                last.conditions.iter().find(|c| c.type_ == ty)
+            );
+        }
+        // Recovery flips both back to True with a new transition time.
+        let later = now + std::time::Duration::from_secs(5);
+        let back = with_container_readiness(&pod, &next, &[(id("b"), true)], later).unwrap();
+        let ready = back.conditions.iter().find(|c| c.type_ == "Ready").unwrap();
+        assert_eq!((ready.status.as_str(), ready.reason.as_str()), ("True", ""));
+        assert_eq!(ready.last_transition_time, to_time(later));
+        // A terminal phase is final.
+        let mut done = last.clone();
+        done.phase = "Failed".to_owned();
+        assert!(with_container_readiness(&pod, &done, &[(id("a"), false)], now).is_none());
     }
 
     /// Previous (clone-based) implementation, kept as the oracle.
