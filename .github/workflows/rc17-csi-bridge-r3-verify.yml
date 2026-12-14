@@ -1,0 +1,116 @@
+# rc17 CSI bridge verify (branch-only, never lands): verify-crate for the
+# touched crates, the csi_* server suites, every slice alone, MSRV, and the
+# negative control (round-2 head + round-3 tests + the test mount seam, expected to FAIL). Toolchain 1.100.1.
+name: rc17 CSI bridge verify
+
+on:
+  push:
+    branches: ["t3/rc17-csi-bridge-r3-verify*", "t3/rc17-csi-bridge-r3-negative-control*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  NC: ${{ contains(github.ref_name, 'negative-control') }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [verify-kubelet, verify-server, suite, slices, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -6; rustup default 1.100.1; rustc --version
+      - name: verify-crate rk-volume-manager rk-kubelet
+        if: matrix.leg == 'verify-kubelet' && env.NC != 'true'
+        run: ./scripts/verify-crate.sh rk-volume-manager rk-kubelet
+      - name: verify-crate rustkube-server-single
+        if: matrix.leg == 'verify-server' && env.NC != 'true'
+        run: |
+          set +e
+          ./scripts/verify-crate.sh rustkube-server-single 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -h Summary out.txt
+          test "$rc" -eq 0
+      - name: csi server suites (csi_bridge, csi_local, csi_node_sync, controllers_storage)
+        if: matrix.leg == 'suite'
+        run: |
+          set +e
+          if [ "$NC" = true ]; then
+            filter='test(/csi_bridge::/)'
+          else
+            filter='test(/csi_bridge::|csi_local::|csi_node_sync::|controllers_storage::/)'
+          fi
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast -E "$filter" 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          cargo nextest run --locked -p rk-volume-manager --test suite --no-fail-fast \
+            -E 'test(/removed_pod_is_released_while|local_volume_ownership_counts_live_mounts|crash_before_fs_group|reboot_with_complete_journal/)' 2>&1 | tee -a out.txt
+          rc2=${PIPESTATUS[0]}
+          cargo nextest run --locked -p rk-kubelet --test suite --no-fail-fast \
+            -E 'test(/pv_node_affinity_drift_never_stalls|pv_node_affinity_is_checked|csi_node_secrets_and_fs_group_reach/)' 2>&1 | tee -a out.txt
+          rc3=${PIPESTATUS[0]}
+          grep -hE '^\s+(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE -B2 -A14 'panicked at' out.txt | head -700
+          grep -h Summary out.txt
+          if [ "$NC" = true ]; then
+            # Negative control: every round-3 test must FAIL on the round-2 head.
+            for t in csi_bridge_restart_never_reowns_a_running_pods_own_volume \
+                     csi_bridge_releases_a_deleted_pod_while_an_unreadded_consumer \
+                     csi_bridge_affinity_drift_never_fails_a_mounted_claims_refresh \
+                     csi_bridge_refuses_a_second_pv_for_a_volume_handle_in_use \
+                     csi_bridge_delayed_publish_uses_the_current_fs_group_policy \
+                     csi_bridge_pending_adoption_never_runs_after_consent_is_withdrawn \
+                     csi_bridge_keeps_local_volume_ownership_across_a_restart \
+                     removed_pod_is_released_while_a_reconstructed_consumer \
+                     local_volume_ownership_counts_live_mounts_across_restart_and_reboot \
+                     pv_node_affinity_drift_never_stalls_a_running_pods_volume_refresh; do
+              grep -qE "(FAIL|TIMEOUT) \[.*$t" out.txt || { echo "NC: $t did not fail"; exit 1; }
+            done
+            echo "NC OK: all 10 round-3 tests failed on the round-2 head"
+            exit 0
+          fi
+          test "$rc" -eq 0 && test "$rc2" -eq 0 && test "$rc3" -eq 0
+      - name: every round-3 slice compiles and is clippy-clean alone (slices 7-9)
+        if: matrix.leg == 'slices' && env.NC != 'true'
+        run: |
+          set -e
+          tip=$(git rev-parse HEAD)
+          for n in 4 3 2; do
+            git checkout -q "$(git rev-parse "$tip~$n")"
+            echo "::group::$(git log -1 --format='%h %s')"
+            cargo clippy --locked -p rk-volume-manager -p rk-kubelet -p rustkube-server-single -p rustkube --no-deps --all-targets -- -D warnings
+            echo "::endgroup::"
+          done
+          git checkout -q "$tip"
+          echo "slices 7-9 OK"
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv' && env.NC != 'true'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 check --locked -p rk-volume-manager -p rk-kubelet -p rustkube-server-single --all-targets
