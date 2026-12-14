@@ -24,11 +24,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: nca, rev: 6c05e67a33fa1fae586d01a6212f701e78d1217c }
-          - { name: ncb, rev: 4b344c986a19162ea609dc2f608a0e2e22f4824e }
-          - { name: s1, rev: bc117d4966bd7a710fc3c6009e0bd0cc51711218 }
-          - { name: s2, rev: 8ea02bea525883a04731a7b54599fcb18c373cfc }
-          - { name: s3, rev: 78355baec58bfa0059d628feeeab3cc407be8aad }
+          - { name: head, rev: 9d85dc4144249cd5040b1fd045e1d0411acce070 }
+          - { name: nca3, rev: d7d9fc43f6f7e4b5f4073b3f456e026be60aa998 }
     steps:
       - name: swap
         run: |
