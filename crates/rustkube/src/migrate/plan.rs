@@ -913,6 +913,27 @@ impl Planner {
         let (c, m, v) = map_revs(kv, self.offset)?;
         let (mut crd, d) = decode_typed::<CustomResourceDefinition>(&kv.value)?;
         check_meta(&d.meta, "", name)?;
+        // RC16FA-04-T/U/V: the bundle reader's accepted-names check.
+        let (spec, accepted) = (&crd.spec.names, &crd.status.accepted_names);
+        let mismatch = super::bundle::accepted_names_mismatch(
+            &super::bundle::CrdNames {
+                kind: spec.kind.clone(),
+                plural: spec.plural.clone(),
+                list_kind: spec.list_kind.clone(),
+                other_set: false,
+            },
+            &super::bundle::CrdNames {
+                kind: accepted.kind.clone(),
+                plural: accepted.plural.clone(),
+                list_kind: accepted.list_kind.clone(),
+                other_set: !accepted.singular.is_empty()
+                    || !accepted.short_names.is_empty()
+                    || !accepted.categories.is_empty(),
+            },
+        );
+        if let Some(e) = mismatch {
+            return Err(e);
+        }
         rk_crd::validation::set_defaults(&mut crd);
         let errs = rk_crd::validation::validate_crd(&crd);
         if !errs.is_empty() {

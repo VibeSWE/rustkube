@@ -341,16 +341,12 @@ enum Owner {
 struct Crd {
     id: String,
     group: String,
-    /// Every item kind it claims (`spec.names.kind`, `status.acceptedNames.kind`): the
-    /// names the table guards against collisions.
-    item_names: BTreeSet<String>,
-    /// Every list kind it claims (`spec.names.listKind`, inferred as `<kind>List` when
-    /// absent or malformed, and `status.acceptedNames.listKind`).
-    list_names: BTreeSet<String>,
-    /// RC16FA-04-R: the ONE kind its objects carry — the accepted kind when populated
-    /// (what upstream serves and the planner compiles), else the spec's (a pending
-    /// definition).
+    /// The ONE kind its objects carry (RC16FA-04-R): `spec.names.kind` — a populated
+    /// `status.acceptedNames` names the same kind ([`accepted_names_mismatch`]).
     item_kind: String,
+    /// Its list kind: `spec.names.listKind`, inferred as `<kind>List` when absent or
+    /// malformed.
+    list_kind: Option<String>,
     /// Its served or stored versions.
     versions: BTreeSet<String>,
     /// Where its objects are stored, when the definition resolves one: `(plural,
@@ -358,6 +354,9 @@ struct Crd {
     /// `spec.scope`. Unresolved when a required field is missing or any name or scope
     /// field is malformed.
     resource: Result<(String, bool), String>,
+    /// RC16FA-04-T/U/V: why its `status.acceptedNames` cannot be imported (malformed,
+    /// partial or naming other resources); the whole bundle is refused.
+    names_error: Option<String>,
 }
 
 /// How a document is read ([`Kinds::classify`]).
@@ -370,6 +369,23 @@ enum Class {
     Typed { av: String, kind: String },
 }
 
+/// RC16FA-04-T: the value at `path` of `v`: `Ok(None)` when it or a parent is missing
+/// or null, `Err(())` when a parent is present but not an object.
+fn walk<'v>(v: &'v Value, path: &[&str]) -> Result<Option<&'v Value>, ()> {
+    let mut cur = v;
+    for p in path {
+        cur = match cur {
+            Value::Object(m) => match m.get(*p) {
+                Some(n) => n,
+                None => return Ok(None),
+            },
+            Value::Null => return Ok(None),
+            _ => return Err(()),
+        };
+    }
+    Ok(Some(cur).filter(|c| !c.is_null()))
+}
+
 /// RC16FA-04-Q: a CRD name or scope field.
 #[derive(Clone, Copy)]
 enum Field<'v> {
@@ -377,18 +393,19 @@ enum Field<'v> {
     Absent,
     /// A non-empty string.
     Str(&'v str),
-    /// Any other JSON type, or an empty string where a value is required.
+    /// Any other JSON type, an empty string where a value is required, or a parent
+    /// that is present but not an object (RC16FA-04-T).
     Malformed,
 }
 
 impl<'v> Field<'v> {
     /// The field at `path` of `v`.
     fn at(v: &'v Value, path: &[&str], required: bool) -> Self {
-        match path.iter().try_fold(v, |cur, p| cur.get(p)) {
-            None | Some(Value::Null) => Self::Absent,
-            Some(Value::String(s)) if !s.is_empty() => Self::Str(s),
-            Some(Value::String(_)) if !required => Self::Absent,
-            Some(_) => Self::Malformed,
+        match walk(v, path) {
+            Ok(None) => Self::Absent,
+            Ok(Some(Value::String(s))) if !s.is_empty() => Self::Str(s),
+            Ok(Some(Value::String(_))) if !required => Self::Absent,
+            Ok(Some(_)) | Err(()) => Self::Malformed,
         }
     }
 
@@ -398,6 +415,80 @@ impl<'v> Field<'v> {
             Self::Absent | Self::Malformed => None,
         }
     }
+}
+
+/// A CRD's `spec.names` or `status.acceptedNames`, as [`accepted_names_mismatch`]
+/// compares them (an absent string is empty).
+#[derive(Default)]
+pub(super) struct CrdNames {
+    pub(super) kind: String,
+    pub(super) plural: String,
+    pub(super) list_kind: String,
+    /// `singular`, `shortNames` or `categories` is set.
+    pub(super) other_set: bool,
+}
+
+impl CrdNames {
+    /// The names at `path` of definition `v`; `None` when the container, a name or the
+    /// `shortNames` / `categories` array is malformed (RC16FA-04-T).
+    fn at(v: &Value, path: &[&str]) -> Option<Self> {
+        if !matches!(walk(v, path), Ok(None | Some(Value::Object(_)))) {
+            return None;
+        }
+        let text = |f: &str| match Field::at(v, &[path, &[f][..]].concat(), false) {
+            Field::Absent => Some(String::new()),
+            Field::Str(s) => Some(s.to_owned()),
+            Field::Malformed => None,
+        };
+        let strings = |f: &str| match walk(v, &[path, &[f][..]].concat()) {
+            Ok(None) => Some(false),
+            Ok(Some(Value::Array(a))) if a.iter().all(Value::is_string) => Some(!a.is_empty()),
+            Ok(Some(_)) | Err(()) => None,
+        };
+        let singular = !text("singular")?.is_empty();
+        let (short, categories) = (strings("shortNames")?, strings("categories")?);
+        Some(Self {
+            kind: text("kind")?,
+            plural: text("plural")?,
+            list_kind: text("listKind")?,
+            other_set: singular || short || categories,
+        })
+    }
+}
+
+/// RC16FA-04-T/U/V: the one accepted-names check, shared by the bundle reader and the
+/// planner. An empty `status.acceptedNames` is a pending definition: its spec names
+/// serve. A populated one (any field set) must name the spec's plural and kind, and
+/// its listKind, when set, the spec's (defaulted to `<kind>List`): upstream stores and
+/// serves the objects under the accepted names while the import keys and serves them
+/// under the spec's, so a partial or divergent set is refused.
+pub(super) fn accepted_names_mismatch(spec: &CrdNames, accepted: &CrdNames) -> Option<String> {
+    let populated = !accepted.kind.is_empty()
+        || !accepted.plural.is_empty()
+        || !accepted.list_kind.is_empty()
+        || accepted.other_set;
+    if !populated {
+        return None;
+    }
+    let spec_list = if spec.list_kind.is_empty() {
+        format!("{}List", spec.kind)
+    } else {
+        spec.list_kind.clone()
+    };
+    [
+        ("plural", &accepted.plural, &spec.plural, false),
+        ("kind", &accepted.kind, &spec.kind, false),
+        ("listKind", &accepted.list_kind, &spec_list, true),
+    ]
+    .into_iter()
+    .find(|(_, a, s, optional)| a != s && !(*optional && a.is_empty()))
+    .map(|(field, a, s, _)| {
+        format!(
+            "status.acceptedNames.{field} `{a}` is not spec.names.{field} `{s}` (a populated \
+             acceptedNames must name the spec's plural, kind and listKind: upstream stores and \
+             serves the objects under its accepted names, the import under the spec's)"
+        )
+    })
 }
 
 /// The non-empty string at `path`, if any.
@@ -411,44 +502,35 @@ impl Crd {
         let id = name_at(v, &["metadata", "name"]).map_or_else(|| format!("#{n}"), str::to_owned);
         let group = str_at(v, &["spec", "group"]).to_owned();
         let names = |f: &str, required: bool| Field::at(v, &["spec", "names", f], required);
-        let accepted = |f: &str| Field::at(v, &["status", "acceptedNames", f], false);
         let (spec_kind, spec_list) = (names("kind", true), names("listKind", false));
         let (spec_plural, scope) = (
             names("plural", true),
             Field::at(v, &["spec", "scope"], true),
         );
-        let (accepted_kind, accepted_list) = (accepted("kind"), accepted("listKind"));
         let namespaced = match scope.str() {
             Some("Namespaced") => Some(true),
             Some("Cluster") => Some(false),
             _ => None,
         };
-        let fields = [
-            spec_kind,
-            spec_list,
-            spec_plural,
-            names("singular", false),
-            scope,
-            accepted_kind,
-            accepted_list,
-            accepted("plural"),
-            accepted("singular"),
-        ];
-        let malformed = fields.iter().any(|f| matches!(f, Field::Malformed))
+        let spec_names = CrdNames::at(v, &["spec", "names"]);
+        let malformed = spec_names.is_none()
+            || [spec_kind, spec_plural, scope]
+                .iter()
+                .any(|f| matches!(f, Field::Malformed))
             || (scope.str().is_some() && namespaced.is_none());
-        let item_names: BTreeSet<String> = [spec_kind.str(), accepted_kind.str()]
-            .into_iter()
-            .flatten()
-            .map(str::to_owned)
-            .collect();
-        let inferred_list = spec_list
-            .str()
-            .map(str::to_owned)
-            .or_else(|| spec_kind.str().map(|k| format!("{k}List")));
-        let list_names = [inferred_list, accepted_list.str().map(str::to_owned)]
-            .into_iter()
-            .flatten()
-            .collect();
+        let names_error = match CrdNames::at(v, &["status", "acceptedNames"]) {
+            None => Some(
+                "status.acceptedNames is malformed (not an object, a name that is not a \
+                 string, or shortNames / categories that are not string arrays)"
+                    .to_owned(),
+            ),
+            Some(accepted) => match &spec_names {
+                Some(spec) => accepted_names_mismatch(spec, &accepted),
+                None => accepted_names_mismatch(&CrdNames::default(), &accepted).map(|_| {
+                    "spec.names is malformed while status.acceptedNames is set".to_owned()
+                }),
+            },
+        };
         let mut versions: BTreeSet<String> = BTreeSet::new();
         for ver in v
             .pointer("/spec/versions")
@@ -478,22 +560,20 @@ impl Crd {
             (false, Some(_), Some(p), Some(ns)) => Ok((p.to_owned(), ns)),
             _ => Err(format!(
                 "CustomResourceDefinition `{id}` has a missing or malformed spec.group, \
-                 spec.names / status.acceptedNames field or spec.scope, or no served or stored \
-                 version"
+                 spec.names field or spec.scope, or no served or stored version"
             )),
         };
         Self {
-            item_kind: accepted_kind
+            item_kind: spec_kind.str().unwrap_or_default().to_owned(),
+            list_kind: spec_list
                 .str()
-                .or(spec_kind.str())
-                .unwrap_or_default()
-                .to_owned(),
+                .map(str::to_owned)
+                .or_else(|| spec_kind.str().map(|k| format!("{k}List"))),
             id,
             group,
-            item_names,
-            list_names,
             versions,
             resource,
+            names_error,
         }
     }
 }
@@ -562,13 +642,20 @@ impl Kinds {
                     )));
                 }
                 None => {
+                    if let Some(e) = &crd.names_error {
+                        return Err(incomplete(format!(
+                            "CustomResourceDefinition `{}`: {e}: refusing to guess which names \
+                             its objects are stored and served under",
+                            crd.id
+                        )));
+                    }
                     seen.insert(crd.id.clone(), doc);
                     let i = k.crds.len();
-                    for name in &crd.item_names {
-                        k.claim(&crd.group, name, Owner::CrdItem(i))?;
+                    if !crd.item_kind.is_empty() {
+                        k.claim(&crd.group, &crd.item_kind, Owner::CrdItem(i))?;
                     }
-                    for name in &crd.list_names {
-                        k.claim(&crd.group, name, Owner::CrdList(i))?;
+                    if let Some(list) = &crd.list_kind {
+                        k.claim(&crd.group, list, Owner::CrdList(i))?;
                     }
                     k.crds.push(crd);
                 }
@@ -885,13 +972,8 @@ fn key_of(item: &Value, kinds: &Kinds) -> Result<String, String> {
             "no bundled CustomResourceDefinition for {av} {kind}"
         ));
     };
+    // The table claims only its item kind for a definition (RC16FA-04-R).
     let (plural, namespaced) = crd.resource.as_ref().map_err(String::clone)?;
-    if kind != crd.item_kind {
-        return Err(format!(
-            "{kind} `{name}`: CustomResourceDefinition `{}` serves its objects as kind `{}`",
-            crd.id, crd.item_kind
-        ));
-    }
     if !crd.versions.contains(version) {
         return Err(format!(
             "{kind} `{name}`: version `{version}` is neither served nor stored by \
@@ -921,6 +1003,8 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
         kinds,
     ) = items(data)?;
     let mut kvs: BTreeMap<String, SourceKv> = BTreeMap::new();
+    // RC16FA-04-S: the first parsed copy of each definition, for coalescing.
+    let mut first_crds: BTreeMap<String, Value> = BTreeMap::new();
     let mut conflicting: BTreeSet<String> = BTreeSet::new();
     let mut rejects = Vec::new();
     let mut unversioned = Vec::new();
@@ -966,13 +1050,12 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
             });
             continue;
         }
-        // RC16FA-04-P: identical copies of one definition coalesce, compared as JSON
-        // values (key order aside; different ones were refused before flattening).
+        // RC16FA-04-P/S: identical copies of one definition coalesce, compared as the
+        // two parsed values (key order aside; never re-read from the stored bytes, whose
+        // decimal round trip can differ; different ones were refused before
+        // flattening, and every revision check above has run).
         let crd = key.starts_with(registry::CUSTOMRESOURCEDEFINITIONS.prefix);
-        let same = |first: &SourceKv| {
-            serde_json::from_slice::<Value>(&first.value).is_ok_and(|f| f == item)
-        };
-        if crd && kvs.get(&key).is_some_and(same) {
+        if crd && first_crds.get(&key) == Some(&item) {
             continue;
         }
         if kvs.contains_key(&key) {
@@ -987,6 +1070,9 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
         head = head.max(rev);
         if rv.is_none() {
             unversioned.push(key.clone());
+        }
+        if crd {
+            first_crds.insert(key.clone(), item);
         }
         kvs.insert(
             key.clone(),
