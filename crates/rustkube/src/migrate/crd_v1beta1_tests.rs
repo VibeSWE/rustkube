@@ -202,13 +202,28 @@ fn conversion_details_follow_upstream() {
 
 #[test]
 fn go_encoding_matches_encoding_json() {
-    assert_eq!(go_float(1e21), "1e+21");
-    assert_eq!(go_float(1.5e-7), "1.5e-7");
-    assert_eq!(go_float(1e-10), "1e-10");
-    assert_eq!(go_float(1e20), "100000000000000000000");
-    assert_eq!(go_float(0.000_001), "0.000001");
-    assert_eq!(go_float(2.5), "2.5");
-    assert_eq!(go_float(1.0), "1");
+    // util/json decode + encoding/json encode of one number token.
+    let num = |t: &str| String::from_utf8(go_json(&serde_json::from_str(t).unwrap())).unwrap();
+    for (token, go) in [
+        ("1e21", "1e+21"),
+        ("1.5e-7", "1.5e-7"),
+        ("1e-10", "1e-10"),
+        ("1e20", "100000000000000000000"),
+        ("0.000001", "0.000001"),
+        ("2.5", "2.5"),
+        ("1.0", "1"),
+        // Shortest digits with a tie: Go picks the even digit (F-329 A2-R2-5).
+        ("1000000000000000.25", "1000000000000000.2"),
+        ("9007199254740992", "9007199254740992"),
+        ("9007199254740993", "9007199254740993"),
+        ("9223372036854775807", "9223372036854775807"),
+        ("-9223372036854775808", "-9223372036854775808"),
+        // Beyond int64: a float64, as util/json decodes it.
+        ("9223372036854775808", "9223372036854776000"),
+        ("18446744073709551617", "18446744073709552000"),
+    ] {
+        assert_eq!(num(token), go, "{token}");
+    }
     assert_eq!(
         go_json(&json!({"b": "<a & b>\u{2028}\n\u{1}\"\\", "a": [1, -2, 1.5, null, true]})),
         br#"{"a":[1,-2,1.5,null,true],"b":"\u003ca \u0026 b\u003e\u2028\n\u0001\"\\"}"#
@@ -613,13 +628,34 @@ fn export_self_check_compares_values_not_spelling() {
         assert_ne!(s, base);
         assert_ne!(view(s), view(base), "{s}");
     }
+    // Raw JSON keeps `[]` and `null` members (A2-R2-3): only typed fields
+    // treat them as absent.
+    let default_to = |v: &str| base.replacen(r#""default":1.0"#, &format!(r#""default":{v}"#), 1);
+    let no_default = base.replacen(r#","default":1.0"#, "", 1);
+    assert_ne!(view(&default_to("[]")), view(&no_default));
+    assert_ne!(
+        view(&default_to(r#"{"items":[],"limit":null}"#)),
+        view(&default_to("{}"))
+    );
+    let nested_null = base.replacen(r#""a": 2.50}}"#, r#""a": 2.50, "c": null}}"#, 1);
+    assert_ne!(nested_null, base);
+    assert_ne!(view(&nested_null), view(base));
+    // ... while a typed empty list still equals an absent one.
+    let typed_empty = base.replacen(
+        r#""type":"object","#,
+        r#""type":"object","required":[],"#,
+        1,
+    );
+    assert_ne!(typed_empty, base);
+    assert_eq!(view(&typed_empty), view(base));
 }
 
-/// A2-2: a CRD the export cannot convert is a mandatory reject, never an
-/// export missing the CRD. Here: a schema just shallow enough for CRD
-/// validation (which parses `openAPIV3Schema` alone) but too deep for the JSON
-/// parser once nested in the whole CRD (5 more levels). The window is found by
-/// scanning depths, so the test does not hard-code either parser's limit.
+/// A2-2 / A2-R2-1: a CRD the export cannot convert or validate is a
+/// mandatory reject, never an export missing the CRD. Depths are scanned
+/// across both limits: CRD validation (which parses `openAPIV3Schema` alone)
+/// and the conversion's JSON parse of the whole CRD (5 more levels), so the
+/// test hits the window where only the conversion fails without hard-coding
+/// either parser's limit.
 #[test]
 fn export_conversion_failure_is_mandatory() {
     use crate::migrate::export::{SecretPolicy, plan_export, read_rksnap_bytes};
@@ -656,11 +692,11 @@ fn export_conversion_failure_is_mandatory() {
         }
         assert_eq!(r.len(), 1, "{levels}: {r:#?}");
         assert_eq!(r[0].key, key);
-        if r[0].reason.starts_with("invalid CustomResourceDefinition") {
-            continue; // too deep for validation: not this test's case
-        }
-        // Valid and compiled, so the conversion failed: mandatory, labelled.
         assert!(r[0].mandatory, "{levels}: {r:#?}");
+        if r[0].reason.starts_with("invalid CustomResourceDefinition") {
+            continue; // too deep for validation
+        }
+        // Valid and compiled, so the conversion failed: labelled as such.
         assert!(
             r[0].reason.contains("cannot convert to upstream storage"),
             "{levels}: {r:#?}"
@@ -678,6 +714,121 @@ fn undecodable_crd_json_is_a_mandatory_reject() {
     assert_eq!(p.report.rejects.len(), 1, "{:#?}", p.report.rejects);
     assert!(p.report.rejects[0].mandatory);
     assert!(p.report.rejects[0].reason.contains("not decodable JSON"));
+}
+
+/// A `k8s\0` envelope (`runtime.Unknown`) for a `v1` CRD whose body is not
+/// a decodable CRD message.
+fn pb_envelope_with_bad_body() -> Vec<u8> {
+    let field = |tag: u8, b: &[u8]| {
+        let mut f = vec![tag, u8::try_from(b.len()).unwrap()];
+        f.extend_from_slice(b);
+        f
+    };
+    let type_meta = [
+        field(0x0a, API_VERSION_V1.as_bytes()),
+        field(0x12, KIND.as_bytes()),
+    ]
+    .concat();
+    // Field 1, length 5, one byte: a truncated message.
+    let unknown = [field(0x0a, &type_meta), field(0x12, &[0x0a, 0x05, 0x01])].concat();
+    [b"k8s\0".as_slice(), &unknown].concat()
+}
+
+/// A2-R2-2: every CRD value that does not decode as a CRD, whatever its form,
+/// is a mandatory reject (and so is each one's dependent object's import).
+#[test]
+fn unreadable_crd_values_in_any_form_are_mandatory_rejects() {
+    let bad_v1: &[u8] =
+        br#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+        "metadata":{"name":"widgets.example.com"},"spec":{"group":5}}"#;
+    let envelope = pb_envelope_with_bad_body();
+    // The envelope itself must be well-formed: only its body is bad.
+    let u = rk_wire::parse_unknown(&envelope).unwrap();
+    assert_eq!(u.api_version, API_VERSION_V1);
+    for (label, value) in [
+        ("empty", &b""[..]),
+        ("whitespace", b" \n\t "),
+        (
+            "no opening brace",
+            br#""apiVersion":"apiextensions.k8s.io/v1beta1"}"#,
+        ),
+        ("failing v1 decode", bad_v1),
+        ("protobuf with an undecodable body", &envelope),
+    ] {
+        let p = plan::plan(&k3s_source(&[("widgets.example.com", value)], true));
+        let r = &p.report.rejects;
+        let crd = r
+            .iter()
+            .find(|i| i.key == format!("{CRD_PREFIX}widgets.example.com"))
+            .unwrap_or_else(|| panic!("{label}: {r:#?}"));
+        assert!(crd.mandatory, "{label}: {r:#?}");
+        assert!(
+            r.iter().any(|i| i.key.contains("/widgets/")),
+            "{label}: its custom resources are rejected too: {r:#?}"
+        );
+    }
+}
+
+/// A2-R2-1: a stored CRD the export cannot validate (an update can keep a
+/// `generateName` that create validation refuses) is a mandatory reject:
+/// `--skip-rejects` must not publish a snapshot without it and its objects.
+#[test]
+fn any_crd_export_failure_is_mandatory_and_exports_nothing() {
+    use crate::migrate::ErrorKind;
+    use crate::migrate::export::{SecretPolicy, encode_and_verify, plan_export, read_rksnap_bytes};
+    let input = std::str::from_utf8(fixture!("native.input.json"))
+        .unwrap()
+        .replacen(
+            r#""name":"natives.example.com","#,
+            r#""name":"natives.example.com","generateName":"Natives-","#,
+            1,
+        );
+    let crd_key = format!("{CRD_PREFIX}natives.example.com");
+    let cr_key = "/registry/crds/example.com/natives/default/n1";
+    let cr = json!({"apiVersion": "example.com/v1", "kind": "Native",
+        "metadata": {"name": "n1", "namespace": "default", "uid": "uid-n1"},
+        "spec": {"a": 3, "b": 1}});
+    let mut cm = rk_api_core::ConfigMap {
+        metadata: rk_api_meta::ObjectMeta {
+            name: "unrelated".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-cm-unrelated".to_owned(),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        ..rk_api_core::ConfigMap::default()
+    };
+    cm.stamp_type_meta();
+    let mut cm_pb = Vec::new();
+    cm.encode_for_storage(&mut cm_pb).unwrap();
+    let r0 = rk_store_api::INITIAL_REVISION + 1;
+    let kv = |key: &str, value: Vec<u8>, rev: u64| rk_store_api::KvEntry {
+        key: key.to_owned().into_bytes().into(),
+        value: value.into(),
+        create_rev: rk_store_api::Revision(rev),
+        mod_rev: rk_store_api::Revision(rev),
+        version: 1,
+    };
+    // In key order, as an RKSNAP stores them.
+    let entries = [
+        kv(&crd_key, native_pb(input.as_bytes()), r0),
+        kv("/registry/configmaps/default/unrelated", cm_pb, r0 + 1),
+        kv(cr_key, serde_json::to_vec(&cr).unwrap(), r0 + 2),
+    ];
+    let snap = read_rksnap_bytes(&rksnap(&entries, r0 + 2)).unwrap();
+    let plan = plan_export(&snap, &[], &mut SecretPolicy::identity());
+    let r = &plan.report.rejects;
+    let crd = r
+        .iter()
+        .find(|i| i.key == crd_key)
+        .unwrap_or_else(|| panic!("{r:#?}"));
+    assert!(crd.mandatory, "{r:#?}");
+    assert!(crd.reason.contains("generateName"), "{r:#?}");
+    assert!(r.iter().any(|i| i.key == cr_key), "{r:#?}");
+    assert!(r.iter().all(|i| !i.key.contains("configmaps")), "{r:#?}");
+    assert_eq!(
+        encode_and_verify(plan, true).unwrap_err().kind(),
+        ErrorKind::Rejected
+    );
 }
 
 /// A2-3: the same non-pruning CRD as upstream's v1 view (a bundle item, or
