@@ -4,7 +4,11 @@
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
-use rk_kubelet::fake::ContainerScript;
+use rk_kubelet::fake::{ContainerScript, ListingStep};
+use rk_kubelet::node_shutdown::{
+    ChannelShutdownSource, NodeShutdownConfig, NodeShutdownHandle, NodeShutdownPhase,
+};
+use tokio::sync::mpsc;
 
 use crate::harness::{Harness, config, container, exec_handler, pod, wait_until};
 
@@ -132,14 +136,204 @@ async fn pre_stop_and_full_grace_survive_a_failed_kill_inventory() {
     );
     let stop = h.ops_matching("stop app#0");
     assert_eq!(stop.len(), 1, "{stop:?}");
-    // The whole 30 s grace from the real kill, less the 3 s hook.
-    assert_eq!(stop[0].op, "stop app#0 grace=27s");
+    // The 30 s grace counted from the deletion, less the failed
+    // attempts' back-off and the 3 s hook — never the 2 s retry minimum.
+    let g = stop_grace(&stop[0].op);
+    assert!((22..=27).contains(&g), "{:?}", stop[0]);
     assert!(stop[0].at.duration_since(exec[0].at) >= Duration::from_secs(3));
     assert_eq!(
         h.ops_matching("exited app#0")
             .first()
             .map(|o| o.op.as_str()),
         Some("exited app#0 code=143")
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// A kubelet with graceful node shutdown armed (30 s, 10 s for critical
+/// pods: regular pods get a 20 s group grace), running `web` (one `app`
+/// container ignoring `SIGTERM` whose `preStop` takes 1 s) with `grace`.
+async fn shutdown_armed_web(
+    grace: i64,
+) -> (Harness, String, NodeShutdownHandle, mpsc::Sender<bool>) {
+    let mut cfg = config();
+    cfg.node_shutdown = NodeShutdownConfig::new(Duration::from_secs(30), Duration::from_secs(10));
+    let h = Harness::start_with(cfg).await;
+    h.rt.script(
+        "app",
+        ContainerScript::default()
+            .ignoring_sigterm()
+            .with_exec(|_| (Duration::from_secs(1), 0, String::new())),
+    );
+    let mut p = pod(
+        "web",
+        vec![with_pre_stop(container("app"), &["/bin/drain"])],
+    );
+    p.spec.termination_grace_period_seconds = Some(grace);
+    let uid = h.create_pod(&p).metadata.uid.clone();
+    running(&h, "web").await;
+    let (source, tx) = ChannelShutdownSource::pair();
+    let handle = h
+        .kubelet
+        .start_node_shutdown(Box::new(source), true)
+        .expect("enabled");
+    wait_until("shutdown armed", Duration::from_secs(30), || {
+        matches!(handle.phase(), NodeShutdownPhase::Armed(_))
+    })
+    .await;
+    (h, uid, handle, tx)
+}
+
+/// Grace seconds of a `stop <name> grace=<n>s` op.
+fn stop_grace(op: &str) -> u64 {
+    op.rsplit("grace=")
+        .next()
+        .and_then(|g| g.strip_suffix('s'))
+        .and_then(|g| g.parse().ok())
+        .unwrap_or_else(|| panic!("no grace in {op:?}"))
+}
+
+fn untouched(h: &Harness) -> bool {
+    h.ops_matching("exec app /bin/drain").is_empty() && h.ops_matching("stop app#0").is_empty()
+}
+
+/// Audit F349-1: a node shutdown replacing a deletion kill that is still
+/// waiting on its container inventory keeps the `preStop` obligation (no
+/// container was dispatched), also when the replacement's inventory fails
+/// too. Once listing recovers the hook runs once, before the stop, which
+/// gets the 20 s group grace (counted from the announcement) less the
+/// retry back-off and the hook's time.
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_replacing_a_kill_still_waiting_on_its_inventory_keeps_the_hook() {
+    let (h, uid, _handle, tx) = shutdown_armed_web(300).await;
+    let failed = h.rt.list_containers_failures();
+    h.rt.script_container_listing(
+        &uid,
+        &[
+            ListingStep::Fail,
+            ListingStep::Pending(Duration::from_secs(120)),
+            ListingStep::Fail,
+        ],
+    );
+    h.api
+        .delete::<v1::Pod>("default", "web", None)
+        .expect("delete");
+    wait_until("retried inventory pending", Duration::from_secs(30), || {
+        h.rt.list_containers_failures() >= failed + 2
+    })
+    .await;
+    assert!(untouched(&h), "{:?}", h.rt.op_names());
+    tx.send(true).await.expect("announce");
+    wait_until(
+        "replacement inventory failed",
+        Duration::from_secs(10),
+        || h.rt.list_containers_failures() >= failed + 3,
+    )
+    .await;
+    assert!(untouched(&h), "{:?}", h.rt.op_names());
+
+    wait_until("stopped", Duration::from_secs(60), || {
+        !h.ops_matching("stop app#0").is_empty()
+    })
+    .await;
+    let exec = h.ops_matching("exec app /bin/drain");
+    assert_eq!(
+        exec.len(),
+        1,
+        "preStop skipped after a shutdown replaced a kill waiting on its inventory: {:?}",
+        h.rt.op_names()
+    );
+    let stop = h.ops_matching("stop app#0");
+    assert!(exec[0].at <= stop[0].at);
+    let g = stop_grace(&stop[0].op);
+    assert!(
+        (15..=19).contains(&g),
+        "stop grace {g}s, want the 20 s group grace less back-off and hook: {:?}",
+        stop[0]
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Audit F349-1, the other side: a shutdown arriving while the hook already
+/// runs re-kills with the group grace and never runs it again.
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_during_pre_stop_never_reruns_the_hook() {
+    let (h, _uid, _handle, tx) = shutdown_armed_web(300).await;
+    h.rt.script(
+        "app",
+        ContainerScript::default()
+            .ignoring_sigterm()
+            .with_exec(|_| (Duration::from_secs(60), 0, String::new())),
+    );
+    h.api
+        .delete::<v1::Pod>("default", "web", None)
+        .expect("delete");
+    wait_until("preStop running", Duration::from_secs(10), || {
+        !h.ops_matching("exec app /bin/drain").is_empty()
+    })
+    .await;
+    tx.send(true).await.expect("announce");
+    wait_until("capped re-kill", Duration::from_secs(10), || {
+        h.op_index("stop app#0 grace=20s").is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        h.ops_matching("exec app /bin/drain").len(),
+        1,
+        "hook re-run: {:?}",
+        h.rt.op_names()
+    );
+    assert_eq!(h.ops_matching("stop app#0").len(), 1);
+    h.kubelet.shutdown().await;
+}
+
+/// Audit F349-2: the grace still owed by a retried disruption kill only
+/// ever decreases (upstream `pod_workers.go:1009-1039`). A node shutdown's
+/// kill (20 s group grace) fails its inventory; a DELETE with an 8 s grace
+/// arrives during the back-off and is observed while listing still fails.
+/// After recovery the hook runs once and the stop gets what is left of the
+/// 8 s, not of the shutdown's 20 s.
+#[tokio::test(start_paused = true)]
+async fn a_shorter_delete_grace_bounds_a_retried_disruption_kill() {
+    let (h, uid, _handle, tx) = shutdown_armed_web(60).await;
+    let failed = h.rt.list_containers_failures();
+    h.rt.fail_container_listing_of(&uid, true);
+    tx.send(true).await.expect("announce");
+    wait_until(
+        "shutdown kill inventory failed",
+        Duration::from_secs(10),
+        || h.rt.list_containers_failures() >= failed + 1,
+    )
+    .await;
+    h.api
+        .delete::<v1::Pod>("default", "web", Some(8))
+        .expect("delete");
+    let seen = h.rt.list_containers_failures();
+    wait_until(
+        "retry failed after the DELETE",
+        Duration::from_secs(10),
+        || h.rt.list_containers_failures() > seen,
+    )
+    .await;
+    assert!(untouched(&h), "{:?}", h.rt.op_names());
+    h.rt.fail_container_listing_of(&uid, false);
+
+    wait_until("stopped", Duration::from_secs(60), || {
+        !h.ops_matching("stop app#0").is_empty()
+    })
+    .await;
+    assert_eq!(
+        h.ops_matching("exec app /bin/drain").len(),
+        1,
+        "{:?}",
+        h.rt.op_names()
+    );
+    let stop = &h.ops_matching("stop app#0")[0];
+    let g = stop_grace(&stop.op);
+    assert!(
+        g <= 6,
+        "stop grace {g}s exceeds the newer 8 s DELETE grace less elapsed and hook: {stop:?}"
     );
     h.kubelet.shutdown().await;
 }
