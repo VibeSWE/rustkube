@@ -4,7 +4,7 @@
 //! control files and walks, unmounts, CNI journals), never by name.
 
 use std::io::Write;
-use std::os::fd::{AsFd as _, BorrowedFd};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -159,9 +159,15 @@ pub fn run_step(handles: &Handles, layout: &Layout, st: &Step) -> Result<(), Str
         Step::DaemonReload => systemctl(&["daemon-reload"]),
         Step::StopProcesses { exe, .. } => stop_processes(exe, &layout.spared_cgroups()),
         Step::KillCgroup(cg) => kill_cgroup(handles, cg),
-        Step::CniDel(a) => handles
-            .journal_now(&a.state_dir)
-            .and_then(|d| cni_del(&d, a, &layout.cni_search_path(&a.state_dir))),
+        Step::CniDel(a) => handles.journal_now(&a.state_dir).and_then(|d| {
+            let dirs = layout.cni_search_path(&a.state_dir);
+            let pinned = pin_plugin_dirs(handles, &dirs)?;
+            let through: Vec<PathBuf> = pinned
+                .iter()
+                .map(|(_, fd)| handles::fd_path(fd.as_fd()))
+                .collect();
+            cni_del(&d, a, &through).map_err(|e| format!("{e} ({})", searched(&dirs, &pinned)))
+        }),
         Step::DeleteHostportRules(h) => delete_hostport(h),
         Step::DeleteForwardAccept(tool) => {
             rustkube_server_single::forward_accept::remove(tool).map(|_| ())
@@ -189,6 +195,51 @@ pub fn run_step(handles: &Handles, layout: &Layout, st: &Step) -> Result<(), Str
             remove_logind_dropin(handles, f, &rk_kubelet::logind::system_bus())
         }
     }
+}
+
+/// F-322 (U5/U6): opens each of `dirs` (absent ones left out) through
+/// [`Handles::plugin_dir`] for one CNI `DEL`, which then runs plugins only
+/// through those handles (`/proc/self/fd/<n>` paths). They are inheritable
+/// (no `FD_CLOEXEC`): `CNI_PATH` names the same paths, so a plugin's
+/// delegated plugins (IPAM) resolve through the same directories in the
+/// plugin's process. They are closed when the `DEL` returns.
+///
+/// # Errors
+/// A dir is not safe: no plugin runs (the step fails, its journal stays).
+fn pin_plugin_dirs(handles: &Handles, dirs: &[PathBuf]) -> Result<Vec<(PathBuf, OwnedFd)>, String> {
+    let mut out = Vec::new();
+    for d in dirs {
+        let refused = |why: String| {
+            format!(
+                "CNI DEL: plugin dir {}: {why}: no plugin was run",
+                d.display()
+            )
+        };
+        let Some(fd) = handles.plugin_dir(d).map_err(refused)? else {
+            continue;
+        };
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty())
+            .map_err(|e| refused(format!("clear FD_CLOEXEC: {e}")))?;
+        out.push((d.clone(), fd));
+    }
+    Ok(out)
+}
+
+/// The search path of a failed `DEL`, as run: each dir with the handle path
+/// the plugins saw, or absent.
+fn searched(dirs: &[PathBuf], pinned: &[(PathBuf, OwnedFd)]) -> String {
+    let each: Vec<String> = dirs
+        .iter()
+        .map(|d| match pinned.iter().find(|(p, _)| p == d) {
+            Some((_, fd)) => format!(
+                "{} as {}",
+                d.display(),
+                handles::fd_path(fd.as_fd()).display()
+            ),
+            None => format!("{} absent", d.display()),
+        })
+        .collect();
+    format!("plugin dirs: {}", each.join(", "))
 }
 
 /// F-342: removes `f` through `handles` (its directory is a fixed root,
