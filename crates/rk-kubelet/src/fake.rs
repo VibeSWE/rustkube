@@ -220,6 +220,8 @@ struct ApiState {
     log: Vec<LogEntry>,
     wakers: Vec<Waker>,
     faults: VecDeque<(FakeVerb, String, ClientError)>,
+    /// Writes committed and then failed (the response is lost).
+    lost_responses: VecDeque<(FakeVerb, String, ClientError)>,
     calls: Vec<FakeCall>,
     watch_epoch: u64,
     open_watches: usize,
@@ -684,7 +686,19 @@ impl FakeApiServer {
 
     /// Drops every injected fault not taken yet ([`Self::inject_fault`]).
     pub fn clear_faults(&self) {
-        lock(&self.inner.state).faults.clear();
+        let mut st = lock(&self.inner.state);
+        st.faults.clear();
+        st.lost_responses.clear();
+    }
+
+    /// The next `verb` (only [`FakeVerb::UpdateStatus`] honours it) on
+    /// `resource` is APPLIED and then answered with `error`: a response
+    /// lost after the server committed the write (timeout, dropped
+    /// connection) — the caller cannot tell whether it took effect.
+    pub fn lose_next_response(&self, verb: FakeVerb, resource: &str, error: ClientError) {
+        lock(&self.inner.state)
+            .lost_responses
+            .push_back((verb, resource.to_owned(), error));
     }
 
     /// Delays every `GET` of `resource` by `d` (tokio time; the call is
@@ -1168,6 +1182,20 @@ impl RkClient for FakeApiServer {
             .and_then(|mut st| dispatch!(res, op_update, &mut st, target, &body, true))
         } else {
             Err(unsupported(res, subresource.as_str()))
+        };
+        let out = match out {
+            Ok(raw) if *subresource == Subresource::Status => {
+                let mut st = lock(&self.inner.state);
+                let lost = st
+                    .lost_responses
+                    .iter()
+                    .position(|(v, r, _)| *v == FakeVerb::UpdateStatus && r == res);
+                match lost.and_then(|i| st.lost_responses.remove(i)) {
+                    Some((_, _, e)) => Err(e),
+                    None => Ok(raw),
+                }
+            }
+            other => other,
         };
         ready(out)
     }
