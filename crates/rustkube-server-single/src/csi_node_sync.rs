@@ -27,7 +27,9 @@
 //! * **Upstream semantics.** A topology label the `Node` carries with
 //!   another value is a collision: nothing of that driver is written (a
 //!   registration fails, as upstream's), never an overwrite. Labels are
-//!   added for registered drivers, never removed (they may be shared). The
+//!   added by a driver's registration only (upstream `InstallCSIDriver`):
+//!   a background pass never adds one (a label an admin removed stays
+//!   removed, F-321-A2-2) and never removes one (they may be shared). The
 //!   nodeid entry and the `CSINode` entry of a driver that is no longer
 //!   registered are removed; unrelated drivers' entries and unrelated
 //!   annotation keys are always preserved. A changed `nodeID` /
@@ -165,6 +167,11 @@ pub struct Desired {
     pub prune: bool,
     /// The built-in driver's state.
     pub builtin: BuiltinDriverState,
+    /// The registration in progress, if any: the only driver whose
+    /// topology labels are added and checked for collisions (upstream
+    /// writes labels in `InstallCSIDriver` only; a background pass never
+    /// re-adds a label an admin removed, F-321-A2-2).
+    pub labels_for: Option<String>,
 }
 
 /// One `Node` write converging its metadata to a [`Desired`] state.
@@ -177,11 +184,12 @@ pub struct NodePlan {
     pub blocked: BTreeMap<String, String>,
 }
 
-/// Plans the `Node` write (upstream `updateNodeIDInNode` +
-/// `updateTopologyLabels` per registered driver): each desired driver's
-/// `nodeID` set in [`NODE_ID_ANNOTATION`] and its topology segments the
-/// `Node` lacks added as labels, unless one of them collides (the driver is
-/// then [`NodePlan::blocked`]). With `removals` (and past the start-up
+/// Plans the `Node` write (upstream `updateNodeIDInNode` per registered
+/// driver, `updateTopologyLabels` for [`Desired::labels_for`]): each
+/// desired driver's `nodeID` set in [`NODE_ID_ANNOTATION`], and the
+/// registering driver's topology segments the `Node` lacks added as
+/// labels, unless one of them collides (that driver is then
+/// [`NodePlan::blocked`]). With `removals` (and past the start-up
 /// fence, [`Desired::prune`]), entries of drivers that are neither desired,
 /// kept, blocked nor built-in leave the map (removed once empty). Labels
 /// are never removed; other drivers' entries are kept.
@@ -216,41 +224,30 @@ pub fn plan_node(meta: &ObjectMeta, want: &Desired, removals: bool) -> Result<No
     })
 }
 
-/// The topology labels the desired drivers need that `meta` lacks, and the
-/// drivers blocked by a collision (a label of `meta`, or one another
-/// desired driver adds, with another value): upstream
-/// `updateTopologyLabels`, per driver.
+/// The topology labels [`Desired::labels_for`] needs that `meta` lacks,
+/// or (a label of `meta` with another value) it blocked by that collision:
+/// upstream `updateTopologyLabels`. Empty for a background pass.
 fn topology_plan(
     meta: &ObjectMeta,
     want: &Desired,
 ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-    let mut labels: BTreeMap<String, String> = BTreeMap::new();
+    let mut labels = BTreeMap::new();
     let mut blocked = BTreeMap::new();
-    for (name, d) in &want.drivers {
-        let mut add = BTreeMap::new();
-        let mut collision = None;
-        for (k, v) in &d.topology {
-            let have = meta
-                .labels
-                .as_ref()
-                .and_then(|l| l.get(k))
-                .or_else(|| labels.get(k));
-            match have {
-                Some(cur) if cur == v => {}
-                Some(cur) => {
-                    collision = Some(topology_collision(k, v, cur));
-                    break;
-                }
-                None => {
-                    add.insert(k.clone(), v.clone());
-                }
+    let registering = want.labels_for.as_ref();
+    let Some((name, d)) = registering.and_then(|n| want.drivers.get_key_value(n)) else {
+        return (labels, blocked);
+    };
+    for (k, v) in &d.topology {
+        match meta.labels.as_ref().and_then(|l| l.get(k)) {
+            Some(cur) if cur == v => {}
+            Some(cur) => {
+                blocked.insert(name.clone(), topology_collision(k, v, cur));
+                labels.clear();
+                break;
             }
-        }
-        match collision {
-            Some(e) => {
-                blocked.insert(name.clone(), e);
+            None => {
+                labels.insert(k.clone(), v.clone());
             }
-            None => labels.extend(add),
         }
     }
     (labels, blocked)
@@ -965,6 +962,7 @@ mod tests {
             keep: BTreeSet::new(),
             prune,
             builtin,
+            labels_for: None,
         }
     }
 
@@ -1146,8 +1144,8 @@ mod tests {
         assert!(plan_csi_drivers(&[canonical, ext], &w, &none, "n1").is_none());
     }
 
-    /// F-321 r6: the `Node` gains each desired driver's `nodeID` and
-    /// missing topology labels (other keys kept, sorted as Go's
+    /// F-321 r6: the `Node` gains each desired driver's `nodeID`, and the
+    /// registering driver's missing topology labels (other keys kept, sorted as Go's
     /// `encoding/json`); a collision blocks only that driver; removals only
     /// with `removals` past the fence, never of built-in, kept or blocked
     /// names; labels are never removed.
@@ -1156,11 +1154,18 @@ mod tests {
         let t = [("topology.hostpath.csi/node", "n1")];
         let h = candidate("hostpath.csi.k8s.io", "n1", &t);
         let m = meta(&[("kubernetes.io/hostname", "n1")], None);
-        let w = want(
+        let mut w = want(
             std::slice::from_ref(&h),
             false,
             BuiltinDriverState::Unmanaged,
         );
+        // F-321-A2-2: a background pass adds the nodeID, never a label.
+        let p = plan_node(&m, &w, false).unwrap();
+        assert!(
+            p.change.labels.is_empty(),
+            "no label outside a registration"
+        );
+        w.labels_for = Some(h.name.clone());
         let p = plan_node(&m, &w, false).unwrap();
         assert!(p.blocked.is_empty());
         assert_eq!(p.change.labels, topo(&t));
@@ -1211,9 +1216,11 @@ mod tests {
         assert!(plan_node(&m, &kept, true).unwrap().change.is_empty());
     }
 
-    /// F-321: an existing label with another value is a collision: that
-    /// driver is blocked (nothing of it written, its published entries
-    /// kept), never an overwrite; other drivers proceed.
+    /// F-321: an existing label with another value is a collision: the
+    /// registering driver is blocked (nothing of it written, its published
+    /// entries kept), never an overwrite; other drivers proceed. A
+    /// registered driver whose label changed later is never blocked by a
+    /// background pass (F-321-A2-2: labels are registration-time).
     #[test]
     fn topology_label_collision_blocks_only_that_driver() {
         let m = meta(
@@ -1222,26 +1229,29 @@ mod tests {
         );
         let a = candidate("a.csi", "a", &[("topology.example.com/zone", "z2")]);
         let b = candidate("b.csi", "b", &[("topology.example.com/rack", "r1")]);
-        let w = want(&[a, b], true, BuiltinDriverState::Unmanaged);
+        let mut w = want(&[a, b], true, BuiltinDriverState::Unmanaged);
+        w.labels_for = Some("a.csi".to_owned());
         let p = plan_node(&m, &w, true).unwrap();
         let err = p.blocked.get("a.csi").expect("a blocked");
         assert!(err.contains("topology value collision"), "{err}");
         assert!(err.contains(r#""topology.example.com/zone":"z1""#), "{err}");
+        assert!(p.change.labels.is_empty(), "nothing of a, no label of b");
+        assert_eq!(
+            p.change.node_id_annotation,
+            Some(Some(r#"{"a.csi":"a-old","b.csi":"b"}"#.to_owned()))
+        );
+        // Registering b: its label is added, a (registered) is not blocked.
+        w.labels_for = Some("b.csi".to_owned());
+        let p = plan_node(&m, &w, true).unwrap();
+        assert!(p.blocked.is_empty());
         assert_eq!(
             p.change.labels,
             topo(&[("topology.example.com/rack", "r1")])
         );
         assert_eq!(
             p.change.node_id_annotation,
-            Some(Some(r#"{"a.csi":"a-old","b.csi":"b"}"#.to_owned()))
+            Some(Some(r#"{"a.csi":"a","b.csi":"b"}"#.to_owned()))
         );
-        // Two desired drivers disagreeing on a new label: the second one
-        // (in name order) is blocked.
-        let c = candidate("c.csi", "c", &[("topology.example.com/rack", "r2")]);
-        let b = candidate("b.csi", "b", &[("topology.example.com/rack", "r1")]);
-        let w = want(&[b, c], false, BuiltinDriverState::Unmanaged);
-        let p = plan_node(&meta(&[], None), &w, false).unwrap();
-        assert_eq!(p.blocked.keys().collect::<Vec<_>>(), ["c.csi"]);
     }
 
     /// F-321 r6 (R5-9): a `CSINode` owned by an earlier `Node` (another UID

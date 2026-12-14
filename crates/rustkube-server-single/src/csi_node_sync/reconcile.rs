@@ -158,7 +158,8 @@ struct SyncInner<C> {
 /// an unchanged object, and is then undone like any drift), a stale
 /// removal, a failed or timed-out pass, a rolled-back registration, an
 /// admin edit or deletion. Exceptions, as upstream: topology labels are
-/// never removed, and before the initial scan completed nothing is
+/// written by a driver's registration only, never re-added nor removed by
+/// a pass (F-321-A2-2), and before the initial scan completed nothing is
 /// removed. Every API call has a deadline ([`CALL_TIMEOUT`]); a hung call
 /// ends only its object's part of one pass.
 pub struct CsiNodeSync<C> {
@@ -407,6 +408,9 @@ where
             }
         });
         Desired {
+            labels_for: candidate
+                .filter(|c| drivers.contains_key(&c.name))
+                .map(|c| c.name.clone()),
             drivers,
             keep,
             prune: registry.initial_scan_complete(),
@@ -577,7 +581,7 @@ where
     }
 
     /// One reconcile pass (upstream order): the `Node` gains the desired
-    /// drivers' `nodeID`s and labels, then the `CSINode` converges (adds,
+    /// drivers' `nodeID`s (and the candidate's labels), then the `CSINode` converges (adds,
     /// and past the start-up fence removals), then, past the fence and once
     /// the `CSINode` converged, unregistered `nodeID`s leave the `Node`.
     /// `candidate`: a registration in progress, desired as if registered
