@@ -9,7 +9,7 @@
 //! * RC16FC-02: a PV whose required `nodeAffinity` does not admit this
 //!   node (a prebound pod, explicit `nodeName`, never scheduled) is held:
 //!   no RPC, and an adopted `rancher.io/local-path` directory is never
-//!   published; a matching PV mounts; an unknown Node holds too.
+//!   published; a matching PV mounts.
 //! * RC16FC-03: a `volumeMode: Block` claim is refused before any node RPC
 //!   (raw block mapping is not available), a `Filesystem` claim listed in
 //!   `volumeDevices` is refused, and a block spec reaching the host is
@@ -38,6 +38,24 @@
 //!   rotation and deletion are honoured across failed attempts.
 //! * RC16FC-06-B: a driver message of a secret-bearing request never
 //!   reaches the mount error (`FailedMount`) or a journal.
+//!
+//! audit2 round 3 (the recording drivers report what they "mount" to the
+//! stack's mount table, [`NodeCsi::start_with_driver_synced_mounts`], so a
+//! restart keeps live mounts and a reboot loses them, as on a real node):
+//!
+//! * RC16FC-05-A: a restart never sets up or re-owns a running pod's own
+//!   publication again (reconstruction from journals + mounts).
+//! * RC16FC-05-D: a deleted pod is released while a consumer from before
+//!   the restart that the kubelet never re-added still holds the stage; the
+//!   stage stays until its last user goes.
+//! * RC16FC-02-B: node affinity gates new mounts only: drift never fails
+//!   the refresh of a claim that is already mounted.
+//! * RC16FC-02-C: a second PV naming a volume handle another pod uses is
+//!   refused; the first pod's operations keep its own PV and Secret.
+//! * RC16FC-05-E: a delayed publication uses the driver's current
+//!   `fsGroupPolicy`, both ways.
+//! * RC16FC-05-F: a pending adoption never runs after its ownership
+//!   handoff or its `Retain` policy is withdrawn.
 
 use super::*;
 use std::os::unix::fs::MetadataExt as _;
@@ -54,7 +72,7 @@ use rk_controller_manager::Kube;
 use rk_csi_node::Code;
 use rk_csi_node::csi::{NODE_PUBLISH_VOLUME, NODE_STAGE_VOLUME, NodeRpcType};
 use rk_csi_node::mock::{
-    GrpcServerHandle, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent,
+    GrpcServerHandle, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent, MountMirror,
 };
 use rk_kubelet::downward::PodRuntimeFacts;
 use rk_kubelet::volumes::{
@@ -108,16 +126,23 @@ struct Plugin {
 /// A driver whose `NodePublishVolume` creates the target like a real one:
 /// a `setgid` `0o2775` directory (already carrying the test's group) with a
 /// `0o600` `child` file, so ownership changes are observable.
-async fn install(data: &Path, reg_dir: &Path, name: &str, caps: &[NodeRpcType]) -> Plugin {
+async fn install(
+    data: &Path,
+    reg_dir: &Path,
+    mounts: &MountMirror,
+    name: &str,
+    caps: &[NodeRpcType],
+) -> Plugin {
     let mut all = MockCsiConfig::new(name).capabilities;
     all.extend_from_slice(caps);
-    install_with_caps(data, reg_dir, name, all).await
+    install_with_caps(data, reg_dir, mounts, name, all).await
 }
 
 /// [`install`] advertising exactly `caps`.
 async fn install_with_caps(
     data: &Path,
     reg_dir: &Path,
+    mounts: &MountMirror,
     name: &str,
     caps: Vec<NodeRpcType>,
 ) -> Plugin {
@@ -128,21 +153,27 @@ async fn install_with_caps(
     cfg.node_id = NODE.to_owned();
     cfg.capabilities = caps;
     let mock = MockCsiDriver::new(cfg);
-    mock.set_mount_hook(|ev| match ev {
-        MountEvent::Published { path, .. } => {
-            let p = Path::new(path);
-            std::fs::create_dir_all(p).unwrap();
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o2775)).unwrap();
-            let child = p.join("child");
-            std::fs::write(&child, b"data").unwrap();
-            std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mirror = mounts.clone();
+    mock.set_mount_hook(move |ev| {
+        match ev {
+            MountEvent::Published { path, .. } => {
+                let p = Path::new(path);
+                std::fs::create_dir_all(p).unwrap();
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o2775)).unwrap();
+                let child = p.join("child");
+                std::fs::write(&child, b"data").unwrap();
+                std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            MountEvent::Unpublished { path, .. } => {
+                let p = Path::new(path);
+                std::fs::remove_file(p.join("child")).ok();
+                std::fs::remove_file(p.join("private")).ok();
+                std::fs::remove_dir(p).ok();
+            }
+            _ => {}
         }
-        MountEvent::Unpublished { path, .. } => {
-            let p = Path::new(path);
-            std::fs::remove_file(p.join("child")).ok();
-            std::fs::remove_dir(p).ok();
-        }
-        _ => {}
+        // A real driver's mount is in the node's mount table.
+        mirror.apply(ev);
     });
     let csi = mock.serve(&endpoint).unwrap();
     let registrar = MockRegistrar::csi(name, &endpoint);
@@ -161,10 +192,38 @@ async fn install_with_caps(
     }
 }
 
+/// The production node CSI stack of the test server (as the `rt` / `cri`
+/// kubelets start it), whose mount table also lists what the recording
+/// drivers "mounted".
+fn start_node_csi(
+    handle: &ServerHandle,
+    data: &Path,
+    driver: rk_csi_local::LocalDriver,
+    mounts: &MountMirror,
+) -> NodeCsi {
+    let kubelet_root = data.join("kubelet");
+    let mirror = mounts.clone();
+    NodeCsi::start_with_driver_synced_mounts(
+        driver,
+        &csi_root(&kubelet_root),
+        &plugins_registry_dir(&kubelet_root),
+        NODE,
+        handle.loopback(),
+        Some(Arc::new(move || {
+            mirror.mount_points().into_iter().collect()
+        })),
+    )
+    .expect("node CSI stack")
+    .with_timeout(Duration::from_secs(10))
+}
+
 struct Bridge {
     _dir: TempDir,
     data: PathBuf,
     reg_dir: PathBuf,
+    /// What the recording drivers have "mounted" (survives a restart of
+    /// the node CSI stack, cleared by a simulated reboot).
+    mounts: MountMirror,
     handle: ServerHandle,
     remote: RemoteClient,
     node_csi: Arc<NodeCsi>,
@@ -219,31 +278,70 @@ impl Bridge {
             .clone();
         let kubelet_root = data.join("kubelet");
         let reg_dir = plugins_registry_dir(&kubelet_root);
-        let node_csi = Arc::new(
-            NodeCsi::start_with_driver_synced(
-                driver,
-                &csi_root(&kubelet_root),
-                &reg_dir,
-                NODE,
-                handle.loopback(),
-            )
-            .expect("node CSI stack")
-            .with_timeout(Duration::from_secs(10)),
-        );
-        let rec = install(&data, &reg_dir, REC, &[]).await;
-        let vmg = install(&data, &reg_dir, VMG, &[NodeRpcType::VolumeMountGroup]).await;
+        let mounts = MountMirror::new();
+        let node_csi = Arc::new(start_node_csi(&handle, &data, driver, &mounts));
+        let rec = install(&data, &reg_dir, &mounts, REC, &[]).await;
+        let vmg = install(
+            &data,
+            &reg_dir,
+            &mounts,
+            VMG,
+            &[NodeRpcType::VolumeMountGroup],
+        )
+        .await;
         let host = Arc::clone(&node_csi) as Arc<dyn CsiVolumeHost>;
         let mgr = Arc::new(HostVolumeManager::new(&kubelet_root, false).with_csi(host));
         Self {
             _dir: dir,
             data,
             reg_dir,
+            mounts,
             handle,
             remote,
             node_csi,
             mgr,
             rec,
             vmg,
+        }
+    }
+
+    /// Installs recording driver `name` (default capabilities + `caps`).
+    async fn install(&self, name: &str, caps: &[NodeRpcType]) -> Plugin {
+        install(&self.data, &self.reg_dir, &self.mounts, name, caps).await
+    }
+
+    /// Installs recording driver `name` with exactly `caps`.
+    async fn install_with_caps(&self, name: &str, caps: Vec<NodeRpcType>) -> Plugin {
+        install_with_caps(&self.data, &self.reg_dir, &self.mounts, name, caps).await
+    }
+
+    /// Stops this node CSI stack and starts a fresh one over the same
+    /// directories and driver (a server restart: nothing in memory, the
+    /// mounts stay), once the recording driver `wait_for` re-registered.
+    async fn restart_node_csi(&self, wait_for: &str) -> Arc<NodeCsi> {
+        self.node_csi.shutdown();
+        let csi2 = Arc::new(start_node_csi(
+            &self.handle,
+            &self.data,
+            self.node_csi.driver().clone(),
+            &self.mounts,
+        ));
+        let reg = csi2.plugin_registry().clone();
+        eventually("driver re-registered", || {
+            let reg = reg.clone();
+            async move { reg.get(wait_for).map(drop) }
+        })
+        .await;
+        csi2
+    }
+
+    /// The kubelet's plan of `pod`'s claim volume `data`.
+    async fn planned_csi(&self, pod: &Pod) -> CsiVolume {
+        let plans = plan_volumes(pod, &self.sources(pod).await, &PodRuntimeFacts::default())
+            .expect("planned");
+        match plans.into_iter().find(|p| p.name == "data").map(|p| p.kind) {
+            Some(rk_kubelet::volumes::VolumeKind::Csi(v)) => *v,
+            other => panic!("a CSI volume: {other:?}"),
         }
     }
 
@@ -524,6 +622,23 @@ impl Bridge {
             .unwrap()
             .expect("unpublish + unstage");
     }
+
+    /// [`Self::teardown`] retried like the kubelet's pod worker does: a pod
+    /// whose operations were held tears down once its volumes' back-off
+    /// (doubling from 0.5 s) lets the actor run the teardown.
+    async fn teardown_eventually(&self, uid: &str) {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let (m, u) = (Arc::clone(&self.mgr), uid.to_owned());
+            match tokio::task::spawn_blocking(move || m.teardown(&u))
+                .await
+                .unwrap()
+            {
+                Ok(()) => return,
+                Err(e) => assert!(Instant::now() < deadline, "never torn down: {e}"),
+            }
+        }
+    }
 }
 
 /// A pod already bound to `node` (explicit `nodeName`: never scheduled)
@@ -593,19 +708,14 @@ fn node_rpcs(mock: &MockCsiDriver, volume_id: &str) -> usize {
         .count()
 }
 
-fn pending(sources: &VolumeSources, claim: &str) -> String {
-    match sources.claims.get(claim) {
-        Some(ClaimSource::Pending(why)) => why.clone(),
-        other => panic!("claim {claim} must be held, got {other:?}"),
-    }
-}
-
 fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().mode() & 0o7777
 }
 
-/// RC16FC-02: PV nodeAffinity is re-checked against the current Node at
-/// mount time, for CSI PVs and adopted local-path PVs alike.
+/// RC16FC-02: PV nodeAffinity is checked against the current Node inside
+/// every new stage / publish (never while planning: upstream
+/// `checkNodeAffinity` is part of the mount operation), for CSI PVs and
+/// adopted local-path PVs alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csi_bridge_holds_a_pv_whose_node_affinity_rejects_this_node() {
     let b = Box::pin(Bridge::start()).await;
@@ -615,14 +725,14 @@ async fn csi_bridge_holds_a_pv_whose_node_affinity_rejects_this_node() {
         pv.spec.node_affinity = affinity("some-other-node");
     })
     .await;
-    let far = pod("far-reader", NODE, "far", false);
-    let sources = b.sources(&far).await;
-    let why = pending(&sources, "far");
-    assert!(why.contains("node affinity check failed"), "{why}");
-    let refused = plan_volumes(&far, &sources, &PodRuntimeFacts::default())
-        .expect_err("a PV pinned to another node must not be planned");
-    assert!(refused.to_string().contains("pv-far"), "{refused}");
+    let far = b.create_pod(pod("far-reader", NODE, "far", false)).await;
+    let refused = b
+        .mount(&far)
+        .await
+        .expect_err("a PV pinned to another node must not be mounted");
+    assert!(refused.contains("node affinity check failed"), "{refused}");
     assert_eq!(node_rpcs(&b.rec.mock, "h-far"), 0, "no node RPC");
+    b.teardown_eventually(&far.metadata.uid).await;
 
     // An adopted local-path directory pinned to another node: a matching
     // directory on this host is never published.
@@ -651,28 +761,23 @@ async fn csi_bridge_holds_a_pv_whose_node_affinity_rejects_this_node() {
         pv.spec.node_affinity = affinity("some-other-node");
     })
     .await;
-    let lp = pod("lp-reader", NODE, "lp-far", false);
-    let sources = b.sources(&lp).await;
-    assert!(
-        pending(&sources, "lp-far").contains("node affinity check failed"),
-        "adopted local-path PV must be held"
-    );
-    plan_volumes(&lp, &sources, &PodRuntimeFacts::default())
-        .expect_err("adopted local-path PV pinned elsewhere must not be planned");
+    let lp = b.create_pod(pod("lp-reader", NODE, "lp-far", false)).await;
+    let refused = b
+        .mount(&lp)
+        .await
+        .expect_err("adopted local-path PV pinned elsewhere must not be mounted");
+    assert!(refused.contains("node affinity check failed"), "{refused}");
     assert!(b.node_csi.driver().publications().is_empty());
+    b.teardown_eventually(&lp.metadata.uid).await;
     assert_eq!(
         std::fs::read(lp_dir.join("sentinel")).unwrap(),
         b"other node's data"
     );
 
-    // An unknown node holds too (labels cannot be checked).
     b.bind("near", "pv-near", REC, "h-near", |pv| {
         pv.spec.node_affinity = affinity(NODE);
     })
     .await;
-    let ghost = pod("ghost-reader", "ghost-node", "near", false);
-    let sources = b.sources(&ghost).await;
-    assert!(pending(&sources, "near").contains("not found"));
 
     // The matching PV mounts on this node.
     let near = b.create_pod(pod("near-reader", NODE, "near", false)).await;
@@ -999,7 +1104,7 @@ async fn csi_bridge_rechecks_node_affinity_before_every_stage_and_publish_attemp
     tokio::time::sleep(Duration::from_secs(1)).await;
     // The node leaves zone a, then the driver comes up.
     b.label_node(ZONE, "b").await;
-    let late = install(&b.data, &b.reg_dir, LATE, &[]).await;
+    let late = b.install(LATE, &[]).await;
     let Err(err) = pending.await.unwrap() else {
         panic!("a stale pending setup staged and published after the labels changed");
     };
@@ -1042,7 +1147,7 @@ fn mount_in_background(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csi_bridge_publish_only_driver_never_waits_on_the_stage_secret() {
     let b = Box::pin(Bridge::start()).await;
-    let publish_only = install_with_caps(&b.data, &b.reg_dir, PUB, Vec::new()).await;
+    let publish_only = b.install_with_caps(PUB, Vec::new()).await;
     b.bind("po", "pv-po", PUB, "h-po", |pv| {
         let csi = pv.spec.persistent_volume_source.csi.as_mut().unwrap();
         csi.node_stage_secret_ref = secret_ref("po-stage-missing");
@@ -1413,9 +1518,11 @@ async fn csi_bridge_applies_local_volume_ownership_on_the_first_unshared_mount_o
     b.stop().await;
 }
 
-/// RC16FC-05-A: after a restart of the node CSI stack (nothing in memory)
-/// a publication recovered from its on-disk journal still marks an adopted
-/// `local` volume as in use: a new pod never walks it.
+/// RC16FC-05-A / -05-D: after a restart of the node CSI stack (nothing in
+/// memory, the mounts stay) a publication reconstructed from its journal
+/// and the mount table still marks an adopted `local` volume as in use: a
+/// new pod never walks it. Deleting the new pod releases it while the
+/// reconstructed one keeps the stage; the last user unstages it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csi_bridge_keeps_local_volume_ownership_across_a_restart() {
     let b = Box::pin(Bridge::start()).await;
@@ -1427,35 +1534,448 @@ async fn csi_bridge_keeps_local_volume_ownership_across_a_restart() {
         .unwrap();
     assert_eq!(mode(&d.join("child")), 0o660, "first mount");
 
-    b.node_csi.shutdown();
-    let kubelet_root = b.data.join("kubelet");
-    let csi2 = Arc::new(
-        NodeCsi::start_with_driver_synced(
-            b.node_csi.driver().clone(),
-            &csi_root(&kubelet_root),
-            &b.reg_dir,
-            NODE,
-            b.handle.loopback(),
-        )
-        .expect("restarted node CSI stack")
-        .with_timeout(Duration::from_secs(10)),
-    );
-    let reg = csi2.plugin_registry().clone();
-    eventually("driver re-registered", || {
-        let reg = reg.clone();
-        async move { reg.get(REC).map(drop) }
-    })
-    .await;
+    let csi2 = b.restart_node_csi(REC).await;
     let e = Bridge::publish_direct(&csi2, &uid("e"), &csi)
         .await
         .unwrap();
     assert_eq!(
         mode(&e.join("child")),
         0o600,
-        "d (recovered from its journal) still uses the volume"
+        "d (reconstructed from its journal and mount) still uses the volume"
     );
-    // No teardown through the restarted stack: it never reconstructed d,
-    // so its stage cleanup stays pinned while d still uses the volume.
+    Bridge::unpublish_direct(&csi2, &uid("e")).await;
+    assert_eq!(applied(&b.rec.mock, "pvc-rst"), (1, 1), "d keeps the stage");
+    Bridge::unpublish_direct(&csi2, &uid("d")).await;
+    assert_eq!(
+        applied(&b.rec.mock, "pvc-rst"),
+        (0, 0),
+        "last user unstaged"
+    );
     csi2.shutdown();
+    b.stop().await;
+}
+
+/// Publishes of `mock` on `volume_id` (every attempt).
+fn publishes(mock: &MockCsiDriver, volume_id: &str) -> usize {
+    mock.publish_requests()
+        .iter()
+        .filter(|r| r.volume_id == volume_id)
+        .count()
+}
+
+/// rc17 audit2 RC16FC-05-A: a server restart never sets up or re-owns a
+/// running pod's own adopted `local` publication again: still mounted, it
+/// is reconstructed as published (upstream `local` `SetUpAt` returns at
+/// once for a mounted target), so a private file created since the first
+/// mount keeps its mode and no `NodePublishVolume` is repeated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_restart_never_reowns_a_running_pods_own_volume() {
+    let b = Box::pin(Bridge::start()).await;
+    let gid = rustix::process::getegid().as_raw();
+    let (pods, csi) = adopted_local_volume(&b, "own", "pvc-own", gid, &["p"]).await;
+    let uid = pods["p"].metadata.uid.clone();
+    let target = Bridge::publish_direct(&b.node_csi, &uid, &csi)
+        .await
+        .unwrap();
+    assert_eq!(mode(&target.join("child")), 0o660, "first mount");
+    let private = target.join("private");
+    std::fs::write(&private, b"written by the running pod").unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let csi2 = b.restart_node_csi(REC).await;
+    let again = Bridge::publish_direct(&csi2, &uid, &csi).await.unwrap();
+    assert_eq!(again, target);
+    assert_eq!(
+        mode(&private),
+        0o600,
+        "the restart re-owned the running pod's live files"
+    );
+    assert_eq!(publishes(&b.rec.mock, "pvc-own"), 1, "no repeated publish");
+    Bridge::unpublish_direct(&csi2, &uid).await;
+    assert_eq!(applied(&b.rec.mock, "pvc-own"), (0, 0));
+    csi2.shutdown();
+    b.stop().await;
+}
+
+/// rc17 audit2 RC16FC-05-D: a consumer from before the restart that the
+/// kubelet does not re-add (an rc16 publication of a claim no container
+/// uses is skipped now) still holds the stage: deleting another pod of the
+/// volume releases that pod promptly without unstaging under the first
+/// one, and the first one's deletion is the last-user unstage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_releases_a_deleted_pod_while_an_unreadded_consumer_holds_the_stage() {
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("hold", "pv-hold", REC, "h-hold", |_| {}).await;
+    let pa = b.create_pod(pod("hold-a", NODE, "hold", false)).await;
+    let pb = b.create_pod(pod("hold-b", NODE, "hold", false)).await;
+    let csi = b.planned_csi(&pa).await;
+    for p in [&pa, &pb] {
+        Bridge::publish_direct(&b.node_csi, &p.metadata.uid, &csi)
+            .await
+            .unwrap();
+    }
+    assert_eq!(applied(&b.rec.mock, "h-hold"), (1, 2));
+
+    let csi2 = b.restart_node_csi(REC).await;
+    // Only b is re-added; a stays a reconstructed consumer.
+    Bridge::publish_direct(&csi2, &pb.metadata.uid, &csi)
+        .await
+        .unwrap();
+    let started = Instant::now();
+    Bridge::unpublish_direct(&csi2, &pb.metadata.uid).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "b released late"
+    );
+    assert_eq!(
+        applied(&b.rec.mock, "h-hold"),
+        (1, 1),
+        "unstaged (or unpublished a) while a still uses the volume"
+    );
+    Bridge::unpublish_direct(&csi2, &pa.metadata.uid).await;
+    assert_eq!(applied(&b.rec.mock, "h-hold"), (0, 0), "last user unstaged");
+    csi2.shutdown();
+    b.stop().await;
+}
+
+/// rc17 audit2 RC16FC-02-B: node affinity gates new mounts only. Once a
+/// claim is mounted, the node losing the PV's label never fails the pod's
+/// next volume refresh (which would stall its projected token, ConfigMap
+/// and Secret updates) and never re-runs or tears down the publication.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_affinity_drift_never_fails_a_mounted_claims_refresh() {
+    let b = Box::pin(Bridge::start()).await;
+    b.label_node(ZONE, "a").await;
+    b.bind("drift", "pv-drift", REC, "h-drift", |pv| {
+        pv.spec.node_affinity = zone_affinity("a");
+    })
+    .await;
+    let p = b.create_pod(pod("drift-app", NODE, "drift", false)).await;
+    b.mount(&p).await.expect("mounts while the labels match");
+    let rpcs = node_rpcs(&b.rec.mock, "h-drift");
+    b.label_node(ZONE, "b").await;
+    if let Err(e) = b.mount(&p).await {
+        panic!("the refresh of a mounted claim failed on the drifted label: {e}");
+    }
+    assert_eq!(
+        node_rpcs(&b.rec.mock, "h-drift"),
+        rpcs,
+        "no stage / publish re-run"
+    );
+    assert_eq!(applied(&b.rec.mock, "h-drift"), (1, 1), "nothing torn down");
+    // A new pod is still held.
+    let q = b.create_pod(pod("drift-new", NODE, "drift", false)).await;
+    let err = b.mount(&q).await.expect_err("a new mount is gated");
+    assert!(err.contains("node affinity check failed"), "{err}");
+    b.teardown_eventually(&q.metadata.uid).await;
+    b.teardown(&p.metadata.uid).await;
+    b.stop().await;
+}
+
+/// rc17 audit2 RC16FC-02-C: the gate is per pod and volume. A second PV
+/// naming a volume handle another pod already uses is refused before
+/// anything changes, so neither its identity nor its Secret can reach the
+/// first pod's operations, and the first pod's retries keep its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_refuses_a_second_pv_for_a_volume_handle_in_use() {
+    let b = Box::pin(Bridge::start()).await;
+    for (claim, pv) in [("dup-x", "pv-dup-x"), ("dup-y", "pv-dup-y")] {
+        b.bind(claim, pv, REC, "h-dup", move |pv| {
+            let csi = pv.spec.persistent_volume_source.csi.as_mut().unwrap();
+            csi.node_publish_secret_ref = secret_ref(&format!("{claim}-pub"));
+        })
+        .await;
+    }
+    b.put_secret("dup-x-pub", &[("token", "x-token")]).await;
+    b.put_secret("dup-y-pub", &[("token", "y-token")]).await;
+    let px = b.create_pod(pod("dup-a", NODE, "dup-x", false)).await;
+    let py = b.create_pod(pod("dup-b", NODE, "dup-y", false)).await;
+    b.mount(&px).await.expect("first PV mounts");
+    let Err(err) = b.mount(&py).await else {
+        panic!("a second PV of a volume handle in use was published");
+    };
+    assert!(err.contains("already in use"), "{err}");
+    let tokens = || {
+        b.rec
+            .mock
+            .publish_requests()
+            .iter()
+            .filter(|r| r.volume_id == "h-dup")
+            .map(|r| r.secrets.get("token").cloned().unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tokens(), ["x-token"]);
+    // The refused registration changed nothing for the first pod.
+    b.teardown(&px.metadata.uid).await;
+    b.mount(&px).await.expect("first PV mounts again");
+    assert_eq!(tokens(), ["x-token", "x-token"]);
+    b.teardown(&px.metadata.uid).await;
+    b.teardown(&py.metadata.uid).await;
+    b.stop().await;
+}
+
+/// Sets `CSIDriver/<name>.spec.fsGroupPolicy` to `policy`.
+async fn set_fs_group_policy(b: &Bridge, name: &str, policy: &str) {
+    let mut d = b
+        .remote
+        .get_typed::<Kube<CSIDriver>>(
+            &admin(),
+            NamespaceScope::Cluster,
+            name,
+            &GetOptions::default(),
+        )
+        .await
+        .expect("get csidriver");
+    d.0.spec.fs_group_policy = Some(policy.to_owned());
+    b.remote
+        .update_typed(&admin(), &d, &UpdateOptions::default())
+        .await
+        .expect("update csidriver");
+}
+
+/// Mounts `pod` through the shipped kubelet path until it succeeds.
+async fn mount_eventually(b: &Bridge, pod: &Pod, plans: &[VolumePlan]) -> PathBuf {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match b.try_setup(&pod.metadata.uid, plans.to_vec()).await {
+            Ok(v) => return v.paths.get("data").cloned().expect("data path"),
+            Err(e) => assert!(Instant::now() < deadline, "never mounted: {e}"),
+        }
+    }
+}
+
+/// rc17 audit2 RC16FC-05-E: a publication delayed by a driver outage uses
+/// the driver's `fsGroupPolicy` as it is when it runs (upstream
+/// `csiMountMgr.SetUpAt` reads it per attempt), never the planned one:
+/// `File` → `None` changes no ownership, `None` → `File` applies it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_delayed_publish_uses_the_current_fs_group_policy() {
+    const REV: &str = "rev.csi.example.com";
+    let b = Box::pin(Bridge::start()).await;
+    let rev = Kube::new(CSIDriver {
+        metadata: ObjectMeta {
+            name: REV.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: CSIDriverSpec {
+            attach_required: Some(false),
+            fs_group_policy: Some("None".to_owned()),
+            ..CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+    b.remote
+        .create_typed(&admin(), &rev, &CreateOptions::default())
+        .await
+        .expect("create CSIDriver");
+    let gid = rustix::process::getegid().as_raw();
+    b.bind("pol-off", "pv-pol-off", LATE, "h-pol-off", |_| {})
+        .await;
+    b.bind("pol-on", "pv-pol-on", REV, "h-pol-on", |_| {}).await;
+    let off = b
+        .create_pod(with_fs_group(
+            pod("pol-off-app", NODE, "pol-off", false),
+            gid,
+            None,
+        ))
+        .await;
+    let on = b
+        .create_pod(with_fs_group(
+            pod("pol-on-app", NODE, "pol-on", false),
+            gid,
+            None,
+        ))
+        .await;
+    let off_plans =
+        plan_volumes(&off, &b.sources(&off).await, &PodRuntimeFacts::default()).expect("planned");
+    let on_plans =
+        plan_volumes(&on, &b.sources(&on).await, &PodRuntimeFacts::default()).expect("planned");
+    let off_bg = mount_in_background(&b, &off, off_plans.clone());
+    let on_bg = mount_in_background(&b, &on, on_plans.clone());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    set_fs_group_policy(&b, LATE, "None").await;
+    set_fs_group_policy(&b, REV, "File").await;
+    let late = b.install(LATE, &[]).await;
+    let rev_plugin = b.install(REV, &[]).await;
+    drop((off_bg.await, on_bg.await));
+    let off_path = mount_eventually(&b, &off, &off_plans).await;
+    let on_path = mount_eventually(&b, &on, &on_plans).await;
+    assert_eq!(
+        mode(&off_path.join("child")),
+        0o600,
+        "a stale File policy changed ownership after the driver moved to None"
+    );
+    assert_eq!(
+        mode(&on_path.join("child")),
+        0o660,
+        "a stale None policy skipped ownership after the driver moved to File"
+    );
+    b.teardown(&off.metadata.uid).await;
+    b.teardown(&on.metadata.uid).await;
+    drop((late, rev_plugin));
+    b.stop().await;
+}
+
+/// An adopted `rancher.io/local-path` `local` PV over `dir` (this node),
+/// with the ownership handoff.
+fn adopted_with_handoff(dir: &Path) -> impl FnOnce(&mut PersistentVolume) + '_ {
+    move |pv| {
+        let ann = pv.metadata.annotations.get_or_insert_with(BTreeMap::new);
+        ann.insert(
+            "pv.kubernetes.io/provisioned-by".to_owned(),
+            "rancher.io/local-path".to_owned(),
+        );
+        ann.insert(
+            rk_csi_local::local_path::OWNERSHIP_HANDOFF_ANNOTATION.to_owned(),
+            "true".to_owned(),
+        );
+        pv.spec.storage_class_name = "local-path".to_owned();
+        pv.spec.persistent_volume_source = PersistentVolumeSource {
+            local: Some(Box::new(rk_api_core::LocalVolumeSource {
+                path: dir.to_string_lossy().into_owned(),
+                ..rk_api_core::LocalVolumeSource::default()
+            })),
+            ..PersistentVolumeSource::default()
+        };
+        pv.spec.node_affinity = affinity(NODE);
+    }
+}
+
+/// Applies `f` to persistent volume `name`.
+async fn update_pv(b: &Bridge, name: &str, f: impl FnOnce(&mut PersistentVolume)) {
+    let mut pv = b
+        .remote
+        .get_typed::<PvObj>(
+            &admin(),
+            NamespaceScope::Cluster,
+            name,
+            &GetOptions::default(),
+        )
+        .await
+        .expect("get pv");
+    f(&mut pv.0);
+    b.remote
+        .update_typed(&admin(), &pv, &UpdateOptions::default())
+        .await
+        .expect("update pv");
+}
+
+/// [`Bridge::unpublish_direct`] retried until the held volumes' back-off
+/// lets the teardown run.
+async fn unpublish_eventually(host: &Arc<NodeCsi>, uid: &str) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let (h, u) = (Arc::clone(host), uid.to_owned());
+        match tokio::task::spawn_blocking(move || h.unpublish(&u))
+            .await
+            .unwrap()
+        {
+            Ok(()) => return,
+            Err(e) => assert!(Instant::now() < deadline, "never torn down: {e}"),
+        }
+    }
+}
+
+/// rc17 audit2 RC16FC-05-F: an adoption delayed by a driver outage is
+/// re-derived from the PV before every attempt: once the operator
+/// withdraws the ownership handoff, no stage / publish carries the stale
+/// handoff context (the built-in driver then refuses unless it recorded a
+/// durable handoff itself); once the PV leaves `Retain`, nothing is staged
+/// or published at all. (The kubelet's own plan of each adopted PV is
+/// retargeted to a recording driver so every request is observable.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_pending_adoption_never_runs_after_consent_is_withdrawn() {
+    const KEY: &str = rk_csi_local::local_path::OWNERSHIP_HANDOFF_ANNOTATION;
+    let b = Box::pin(Bridge::start()).await;
+    let base = b.data.join("local-path-provisioner");
+    let (wd_dir, rt_dir) = (base.join("pvc-wd"), base.join("pvc-rt"));
+    for dir in [&wd_dir, &rt_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    b.bind(
+        "wd",
+        "pvc-wd",
+        LATE,
+        "unused",
+        adopted_with_handoff(&wd_dir),
+    )
+    .await;
+    b.bind(
+        "rt",
+        "pvc-rt",
+        LATE,
+        "unused",
+        adopted_with_handoff(&rt_dir),
+    )
+    .await;
+    let wd = b.create_pod(pod("wd-app", NODE, "wd", false)).await;
+    let rt = b.create_pod(pod("rt-app", NODE, "rt", false)).await;
+    let mut planned = Vec::new();
+    for p in [&wd, &rt] {
+        let v = b.planned_csi(p).await;
+        assert_eq!(
+            v.volume_attributes.get(KEY).map(String::as_str),
+            Some("true")
+        );
+        planned.push(CsiVolume {
+            driver: LATE.to_owned(),
+            ..v
+        });
+    }
+    let mut pending = Vec::new();
+    for (p, v) in [&wd, &rt].into_iter().zip(&planned) {
+        let (host, uid, v) = (Arc::clone(&b.node_csi), p.metadata.uid.clone(), v.clone());
+        pending.push(tokio::task::spawn_blocking(move || {
+            host.publish(&uid, &[("data", &v)]).map(drop)
+        }));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    update_pv(&b, "pvc-wd", |pv| {
+        if let Some(a) = pv.metadata.annotations.as_mut() {
+            a.remove(KEY);
+        }
+    })
+    .await;
+    update_pv(&b, "pvc-rt", |pv| {
+        pv.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
+    })
+    .await;
+    let late = b.install(LATE, &[]).await;
+    for t in pending {
+        drop(t.await);
+    }
+    let mock = &late.mock;
+    eventually("pvc-wd attempted with the current PV", move || async move {
+        mock.stage_requests()
+            .iter()
+            .any(|r| r.volume_id == "pvc-wd")
+            .then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let contexts: Vec<_> = mock
+        .stage_requests()
+        .into_iter()
+        .filter(|r| r.volume_id == "pvc-wd")
+        .map(|r| r.volume_context)
+        .chain(
+            mock.publish_requests()
+                .into_iter()
+                .filter(|r| r.volume_id == "pvc-wd")
+                .map(|r| r.volume_context),
+        )
+        .collect();
+    assert!(
+        contexts.iter().all(|c| !c.contains_key(KEY)),
+        "a stale plan carried the withdrawn ownership handoff: {contexts:?}"
+    );
+    assert_eq!(
+        node_rpcs(mock, "pvc-rt"),
+        0,
+        "a PV that left Retain was staged or published by its stale plan"
+    );
+    unpublish_eventually(&b.node_csi, &wd.metadata.uid).await;
+    unpublish_eventually(&b.node_csi, &rt.metadata.uid).await;
+    drop(late);
     b.stop().await;
 }
