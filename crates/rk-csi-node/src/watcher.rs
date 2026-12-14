@@ -25,13 +25,12 @@
 //!    the [`CsiPluginRegistry`] and calls `NotifyRegistrationStatus(true)`.
 //!    Any failure is reported with `NotifyRegistrationStatus(false, error)`
 //!    instead; a rejected (or timed-out) candidate is never committed, so a
-//!    working registration of the same driver stays in place, and a failed
-//!    acknowledgement restores the entry the candidate replaced (one
-//!    compare-and-restore under the registry lock,
-//!    [`CsiPluginRegistry::rollback`]).
+//!    working registration of the same driver stays in place. A failed
+//!    acknowledgement deregisters the name outright, the entry the
+//!    candidate replaced included, as the kubelet's `DeRegisterPlugin` does.
 //!
 //! Transient handshake failures (and a failed `NotifyRegistrationStatus(true)`,
-//! which rolls the registration back) are retried with capped exponential
+//! which deregisters the name) are retried with capped exponential
 //! backoff for as long as the socket inode exists — there is no attempt cap.
 //! On startup, registry entries announced through a socket in the watched
 //! directory that no longer registers are deregistered. Shutdown is observed
@@ -499,7 +498,7 @@ impl PluginWatcher {
     }
 
     /// Re-runs the handshake for sockets whose last attempt failed with a
-    /// transient status (or whose registration was rolled back), with capped
+    /// transient status (or whose acknowledgement failed), with capped
     /// exponential backoff and no attempt limit while the socket exists.
     async fn retry_failed(&mut self) {
         let now = Instant::now();
@@ -644,7 +643,8 @@ impl PluginWatcher {
             }
         };
         let kept = match (&driver, prior) {
-            (None, prior) => prior,
+            // A failed acknowledgement deregistered the name: nothing kept.
+            (None, prior) => prior.filter(|p| self.registry.get(p).is_some()),
             (Some(name), Some(prior)) if *name != prior => {
                 self.deregister_from(prior, &path);
                 None
@@ -666,8 +666,8 @@ impl PluginWatcher {
 
     /// Runs the hook on the handshaken candidate, commits it into the
     /// registry and acknowledges the registration. Returns the registered
-    /// name (`None` when rejected or rolled back) and whether a failure is
-    /// retryable.
+    /// name (`None` when rejected, or deregistered after a failed
+    /// acknowledgement) and whether a failure is retryable.
     async fn publish(
         &mut self,
         reg: &RegistrationClient,
@@ -686,7 +686,7 @@ impl PluginWatcher {
             });
             return (None, status.is_transient());
         }
-        let replaced = self.registry.register_arc(Arc::clone(&candidate));
+        let _replaced = self.registry.register_arc(Arc::clone(&candidate));
         match reg.notify_registration_status(true, "").await {
             Ok(()) => {
                 self.emit(WatcherEvent::Registered {
@@ -696,11 +696,13 @@ impl PluginWatcher {
                 (Some(name), false)
             }
             Err(e) => {
-                // The plugin never learnt it is registered: undo the commit
-                // (restoring the entry it replaced, if the candidate is
-                // still current) and retry with backoff while the socket
-                // exists.
-                let _rolled_back = self.registry.rollback(&candidate, replaced);
+                // The plugin never learnt it is registered: drop `name`
+                // outright, the entry the candidate replaced included, as
+                // the kubelet does (`DeRegisterPlugin(name)` on a failed
+                // success notification, then `unregisterDriver(name)` with
+                // no endpoint or prior-registration check), and retry with
+                // backoff while the socket exists.
+                let _deregistered = self.registry.deregister(&name, None);
                 self.emit(WatcherEvent::Rejected {
                     socket: path.to_owned(),
                     error: format!("NotifyRegistrationStatus: {e}"),
