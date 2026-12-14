@@ -1308,36 +1308,198 @@ pub(crate) fn collect_subject_attribute(
     Ok(true)
 }
 
-/// One value of a request subject attribute as Go reads it: `crypto/x509`
-/// `readASN1Any` turns the string types (`UTF8String`, `PrintableString`,
-/// `T61String`, `IA5String`, `BMPString` and `NumericString`, the latter
-/// digits and spaces only) into a `string`, and
-/// `pkix.Name.FillFromRDNSequence` skips every non-string value (`INTEGER`,
-/// `OCTET STRING`, ...): `None`. A string value Go would refuse (Go then
-/// rejects the whole request) is `None` too, never an error: RustKube
-/// releases before rc17 never decoded these attributes, so requests they
-/// stored (also approved ones still pending) must keep parsing and signing.
-pub(crate) fn decode_request_attribute_value(tag: u8, value: &[u8]) -> Option<String> {
-    match tag {
-        TAG_NUMERIC_STRING if value.iter().all(|&b| b.is_ascii_digit() || b == b' ') => {
-            String::from_utf8(value.to_vec()).ok()
-        }
+/// One value of a certificate REQUEST's subject attribute as Go 1.27 reads
+/// it (`x509.ParseCertificateRequest` -> `parseName` -> `readASN1Any`, the
+/// tag compared as the whole identifier octet):
+///
+/// * the string types (`UTF8String`, `PrintableString` with `*` and `&`,
+///   `T61String` as Latin-1, `IA5String`, `BMPString`, and `NumericString`,
+///   digits and spaces only) are validated and decoded: `Ok(Some)`;
+/// * `INTEGER` (minimal, fits `int64`), `BIT STRING`, `OBJECT IDENTIFIER`,
+///   `UTCTime`, `GeneralizedTime` and `BOOLEAN` are validated as cryptobyte
+///   does, then `Ok(None)`: a valid non-string value, which
+///   `pkix.Name.FillFromRDNSequence` skips; `OCTET STRING`, `NULL` and every
+///   other tag are carried raw: `Ok(None)` too;
+/// * a value Go refuses is an error: Go then rejects the whole request
+///   (create validation refuses it, and the signer never signs it).
+///
+/// Certificate subjects are not decoded here (see `decode_directory_string`).
+///
+/// # Errors
+/// [`AuthError`] for a value Go's parser refuses.
+pub(crate) fn decode_request_value(tag: u8, value: &[u8]) -> AuthResult<Option<String>> {
+    let valid = match tag {
         TAG_UTF8_STRING | TAG_TELETEX_STRING | TAG_PRINTABLE_STRING | TAG_IA5_STRING
-        | TAG_BMP_STRING => decode_directory_string(tag, value).ok(),
+        | TAG_BMP_STRING => return decode_directory_string(tag, value).map(Some),
+        TAG_NUMERIC_STRING => {
+            if !value.iter().all(|&b| b.is_ascii_digit() || b == b' ') {
+                return Err(invalid_request_value("invalid NumericString"));
+            }
+            return Ok(Some(value.iter().map(|&b| char::from(b)).collect()));
+        }
+        TAG_INTEGER => go_int64_ok(value),
+        TAG_BIT_STRING => go_bit_string_ok(value),
+        TAG_OID => go_oid_ok(value),
+        TAG_UTC_TIME => go_time_ok(value, false, true) || go_time_ok(value, false, false),
+        TAG_GENERALIZED_TIME => go_time_ok(value, true, true),
+        TAG_BOOLEAN => matches!(value, [0x00 | 0xff]),
+        _ => true,
+    };
+    if valid {
+        Ok(None)
+    } else {
+        Err(invalid_request_value(format!(
+            "invalid ASN.1 value with tag 0x{tag:02x}"
+        )))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_request_value(detail: impl core::fmt::Display) -> AuthError {
+    AuthError::invalid_certificate(format!(
+        "invalid CSR subject: invalid attribute value: {detail}"
+    ))
+}
+
+/// cryptobyte `ReadASN1Integer` into an `int64`.
+fn go_int64_ok(v: &[u8]) -> bool {
+    match v {
+        [] => false,
+        [_] => true,
+        [0x00, b, ..] if b & 0x80 == 0 => false,
+        [0xff, b, ..] if b & 0x80 != 0 => false,
+        _ => v.len() <= 8,
+    }
+}
+
+/// cryptobyte `ReadASN1BitString`.
+fn go_bit_string_ok(v: &[u8]) -> bool {
+    let Some((&padding, bits)) = v.split_first() else {
+        return false;
+    };
+    if padding > 7 {
+        return false;
+    }
+    match bits.last() {
+        None => padding == 0,
+        Some(&last) => last & ((1u8 << padding) - 1) == 0,
+    }
+}
+
+/// cryptobyte `ReadASN1ObjectIdentifier`: base-128 components, each
+/// minimal, at most 5 octets and below `2^31`.
+fn go_oid_ok(v: &[u8]) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    let mut rest = v;
+    while !rest.is_empty() {
+        let mut ret: u32 = 0;
+        let mut done = false;
+        for i in 0..5 {
+            let Some((&b, tail)) = rest.split_first() else {
+                return false;
+            };
+            if ret >= 1 << (31 - 7) || (i == 0 && b == 0x80) {
+                return false;
+            }
+            ret = (ret << 7) | u32::from(b & 0x7f);
+            rest = tail;
+            if b & 0x80 == 0 {
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            return false;
+        }
+    }
+    true
+}
+
+/// Two ASCII digits at the front of `s`.
+fn two_digits(s: &[u8]) -> Option<(u32, &[u8])> {
+    match s {
+        [a, b, rest @ ..] if a.is_ascii_digit() && b.is_ascii_digit() => {
+            Some((u32::from(a - b'0') * 10 + u32::from(b - b'0'), rest))
+        }
         _ => None,
     }
 }
 
+/// cryptobyte's `UTCTime` (`060102150405Z0700`, else `0601021504Z0700`)
+/// and `GeneralizedTime` (`20060102150405Z0700`, no fractional seconds)
+/// checks: Go `time.Parse` with the layout, then the value must be exactly
+/// what `Format` prints back (`Z`, never `+0000`).
+fn go_time_ok(v: &[u8], long_year: bool, seconds: bool) -> bool {
+    match go_time_zone(v, long_year, seconds) {
+        Some(b"Z") => true,
+        Some([b'+' | b'-', zone @ ..]) => {
+            let Some((hh, rest)) = two_digits(zone) else {
+                return false;
+            };
+            let Some((mm, rest)) = two_digits(rest) else {
+                return false;
+            };
+            rest.is_empty() && hh <= 24 && mm <= 59 && (hh, mm) != (0, 0)
+        }
+        _ => false,
+    }
+}
+
+/// The zone suffix of a canonical [`go_time_ok`] date and time, or `None`.
+fn go_time_zone(v: &[u8], long_year: bool, seconds: bool) -> Option<&[u8]> {
+    let (year, rest) = if long_year {
+        let (hi, rest) = two_digits(v)?;
+        let (lo, rest) = two_digits(rest)?;
+        (hi * 100 + lo, rest)
+    } else {
+        let (yy, rest) = two_digits(v)?;
+        (if yy >= 69 { 1900 + yy } else { 2000 + yy }, rest)
+    };
+    let (month, rest) = two_digits(rest)?;
+    let (day, rest) = two_digits(rest)?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > days {
+        return None;
+    }
+    let (hour, rest) = two_digits(rest)?;
+    let (minute, mut rest) = two_digits(rest)?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    if seconds {
+        let (second, tail) = two_digits(rest)?;
+        if second > 59 {
+            return None;
+        }
+        rest = tail;
+    }
+    Some(rest)
+}
+
 /// [`collect_subject_attribute`] for a certificate REQUEST's subject, with
-/// Go's value handling ([`decode_request_attribute_value`]): an attribute
-/// is never an error, and a value Go does not carry is skipped. Returns
-/// `true` when `oid` is one of the collected attributes.
+/// Go's value handling ([`decode_request_value`]): a valid non-string value
+/// is skipped, a value Go refuses fails the request. Returns `true` when
+/// `oid` is one of the collected attributes.
+///
+/// # Errors
+/// [`AuthError`] for a value Go's parser refuses (any attribute).
 pub(crate) fn collect_request_attribute(
     oid: &[u8],
     tag: u8,
     value: &[u8],
     attrs: &mut crate::csr::SubjectAttributes,
-) -> bool {
+) -> AuthResult<bool> {
+    let text = decode_request_value(tag, value)?;
     let list = match oid {
         OID_COUNTRY => &mut attrs.country,
         OID_PROVINCE => &mut attrs.province,
@@ -1346,17 +1508,15 @@ pub(crate) fn collect_request_attribute(
         OID_POSTAL_CODE => &mut attrs.postal_code,
         OID_ORGANIZATIONAL_UNIT => &mut attrs.organizational_unit,
         OID_SERIAL_NUMBER => {
-            if let Some(v) = decode_request_attribute_value(tag, value) {
-                attrs.serial_number = Some(v);
+            if text.is_some() {
+                attrs.serial_number = text;
             }
-            return true;
+            return Ok(true);
         }
-        _ => return false,
+        _ => return Ok(false),
     };
-    if let Some(v) = decode_request_attribute_value(tag, value) {
-        list.push(v);
-    }
-    true
+    list.extend(text);
+    Ok(true)
 }
 
 /// `uri` with its scheme lowercased, as Go `url.Parse` + `URL.String`
@@ -1393,11 +1553,6 @@ pub fn parse_name_attributes(name_der: &[u8]) -> AuthResult<crate::csr::SubjectA
         }
     }
     Ok(attrs)
-}
-
-/// [`decode_directory_string`] for sibling modules (CSR subject parsing).
-pub(crate) fn decode_directory_string_pub(tag: u8, bytes: &[u8]) -> AuthResult<String> {
-    decode_directory_string(tag, bytes)
 }
 
 /// Parses a SAN extension value into DNS / IP entries; returns `true` when

@@ -161,7 +161,7 @@ fn diagnostics_match_upstream_type_checker() {
     let env = env();
     let config = CompileConfig::default();
     let mut mismatches = Vec::new();
-    for (expr, want) in CORPUS {
+    for (expr, want) in CORPUS.iter().chain(CONVERSIONS) {
         let got = check_diagnostics(expr, &env, &config)
             .map_or_else(|e| format!("<error: {e}>"), |d| d.to_celgo_string());
         if got != *want {
@@ -172,7 +172,7 @@ fn diagnostics_match_upstream_type_checker() {
         mismatches.is_empty(),
         "{} of {} expressions differ:\n{}",
         mismatches.len(),
-        CORPUS.len(),
+        CORPUS.len() + CONVERSIONS.len(),
         mismatches.join("\n")
     );
 }
@@ -244,6 +244,172 @@ fn compilation_is_unchanged_by_the_diagnostic_mode() {
 }
 
 // (expression, cel-go `Issues.String()`; the random digits of the root type name dropped)
+/// RC16FB-03-B: cel-go's type conversion overloads (`common/stdlib`
+/// `standard.go` plus the Kubernetes `ip` / `cidr` `string` overloads),
+/// upstream v1.37.3 `TypeChecker` output on Deployments (digits stripped).
+/// Not covered: `timestamp(null)` / `duration(null)`, which cel-go's literal
+/// validators (not the checker) report.
+const CONVERSIONS: &[(&str, &str)] = &[
+    (
+        "bool(object.spec.replicas)",
+        "ERROR: <input>:1:5: found no matching overload for 'bool' applied to '(int)'\n | bool(object.spec.replicas)\n | ....^",
+    ),
+    (
+        "bytes(object.spec.replicas)",
+        "ERROR: <input>:1:6: found no matching overload for 'bytes' applied to '(int)'\n | bytes(object.spec.replicas)\n | .....^",
+    ),
+    ("string(object.spec.replicas)", ""),
+    ("int(object.metadata.name)", ""),
+    ("double(object.spec.replicas)", ""),
+    ("uint(object.spec.replicas)", ""),
+    ("timestamp(object.spec.replicas)", ""),
+    (
+        "duration(object.spec.replicas)",
+        "ERROR: <input>:1:9: found no matching overload for 'duration' applied to '(int)'\n | duration(object.spec.replicas)\n | ........^",
+    ),
+    (
+        "int(object.spec.paused)",
+        "ERROR: <input>:1:4: found no matching overload for 'int' applied to '(bool)'\n | int(object.spec.paused)\n | ...^",
+    ),
+    (
+        "string(object.spec.template)",
+        "ERROR: <input>:1:7: found no matching overload for 'string' applied to '(Deployment.spec.template)'\n | string(object.spec.template)\n | ......^",
+    ),
+    ("dyn(object.spec).replicas", ""),
+    ("type(object) == type(oldObject)", ""),
+    ("bool(object.metadata.name)", ""),
+    ("bytes(object.metadata.name)", ""),
+    (
+        "uint(object.metadata.creationTimestamp)",
+        "ERROR: <input>:1:5: found no matching overload for 'uint' applied to '(timestamp)'\n | uint(object.metadata.creationTimestamp)\n | ....^",
+    ),
+    ("int(object.metadata.creationTimestamp)", ""),
+    ("string(object.metadata.creationTimestamp)", ""),
+    (
+        "double(object.metadata.creationTimestamp)",
+        "ERROR: <input>:1:7: found no matching overload for 'double' applied to '(timestamp)'\n | double(object.metadata.creationTimestamp)\n | ......^",
+    ),
+    ("timestamp(object.metadata.name)", ""),
+    ("duration(object.metadata.name)", ""),
+    ("int(duration('1s'))", ""),
+    ("string(object.spec.paused)", ""),
+    (
+        "double(object.spec.paused)",
+        "ERROR: <input>:1:7: found no matching overload for 'double' applied to '(bool)'\n | double(object.spec.paused)\n | ......^",
+    ),
+    ("bool(object.spec.paused)", ""),
+    ("string(duration('1s'))", ""),
+    ("uint(object.metadata.name)", ""),
+    ("double(object.metadata.name)", ""),
+    ("bytes(bytes('a'))", ""),
+    ("string(bytes('a'))", ""),
+    ("int(1u)", ""),
+    ("uint(1.5)", ""),
+    ("int(2.5)", ""),
+    ("double(1u)", ""),
+    ("string(1.5)", ""),
+    ("string(1u)", ""),
+    ("timestamp(object.metadata.creationTimestamp)", ""),
+    ("duration(duration('1s'))", ""),
+    (
+        "bool(1)",
+        "ERROR: <input>:1:5: found no matching overload for 'bool' applied to '(int)'\n | bool(1)\n | ....^",
+    ),
+    (
+        "bytes(object.metadata.labels)",
+        "ERROR: <input>:1:6: found no matching overload for 'bytes' applied to '(map(string, string))'\n | bytes(object.metadata.labels)\n | .....^",
+    ),
+    (
+        "string(object.metadata.labels)",
+        "ERROR: <input>:1:7: found no matching overload for 'string' applied to '(map(string, string))'\n | string(object.metadata.labels)\n | ......^",
+    ),
+    ("int(object.spec.strategy.rollingUpdate.maxSurge)", ""),
+    ("string(null)", ""),
+    (
+        "int(object.spec.template.spec.containers)",
+        "ERROR: <input>:1:4: found no matching overload for 'int' applied to '(list(Deployment.spec.template.spec.containers.@idx))'\n | int(object.spec.template.spec.containers)\n | ...^",
+    ),
+    (
+        "'x' + string(bool(object.spec.replicas))",
+        "ERROR: <input>:1:18: found no matching overload for 'bool' applied to '(int)'\n | 'x' + string(bool(object.spec.replicas))\n | .................^",
+    ),
+    (
+        "bool(null)",
+        "ERROR: <input>:1:5: found no matching overload for 'bool' applied to '(null)'\n | bool(null)\n | ....^",
+    ),
+    ("int(null)", ""),
+    (
+        "bytes(null)",
+        "ERROR: <input>:1:6: found no matching overload for 'bytes' applied to '(null)'\n | bytes(null)\n | .....^",
+    ),
+    (
+        "double(null)",
+        "ERROR: <input>:1:7: found no matching overload for 'double' applied to '(null)'\n | double(null)\n | ......^",
+    ),
+    (
+        "uint(null)",
+        "ERROR: <input>:1:5: found no matching overload for 'uint' applied to '(null)'\n | uint(null)\n | ....^",
+    ),
+    (
+        "string(quantity('1'))",
+        "ERROR: <input>:1:7: found no matching overload for 'string' applied to '(kubernetes.Quantity)'\n | string(quantity('1'))\n | ......^",
+    ),
+    (
+        "string(url('http://a'))",
+        "ERROR: <input>:1:7: found no matching overload for 'string' applied to '(kubernetes.URL)'\n | string(url('http://a'))\n | ......^",
+    ),
+    ("string(ip('1.2.3.4'))", ""),
+    ("string(cidr('1.2.3.0/24'))", ""),
+    (
+        "int(quantity('1'))",
+        "ERROR: <input>:1:4: found no matching overload for 'int' applied to '(kubernetes.Quantity)'\n | int(quantity('1'))\n | ...^",
+    ),
+    (
+        "string(semver('1.0.0'))",
+        "ERROR: <input>:1:7: found no matching overload for 'string' applied to '(kubernetes.Semver)'\n | string(semver('1.0.0'))\n | ......^",
+    ),
+    (
+        "string(optional.of(1))",
+        "ERROR: <input>:1:7: found no matching overload for 'string' applied to '(optional_type(int))'\n | string(optional.of(1))\n | ......^",
+    ),
+    (
+        "int(optional.of(1))",
+        "ERROR: <input>:1:4: found no matching overload for 'int' applied to '(optional_type(int))'\n | int(optional.of(1))\n | ...^",
+    ),
+    (
+        "string(type(1))",
+        "ERROR: <input>:1:7: found no matching overload for 'string' applied to '(type(int))'\n | string(type(1))\n | ......^",
+    ),
+    (
+        "string([1])",
+        "ERROR: <input>:1:7: found no matching overload for 'string' applied to '(list(int))'\n | string([1])\n | ......^",
+    ),
+    (
+        "int(true)",
+        "ERROR: <input>:1:4: found no matching overload for 'int' applied to '(bool)'\n | int(true)\n | ...^",
+    ),
+    ("bool(dyn(1))", ""),
+    (
+        "string(format.dns1123Label())",
+        "ERROR: <input>:1:7: found no matching overload for 'string' applied to '(kubernetes.NamedFormat)'\n | string(format.dns1123Label())\n | ......^",
+    ),
+    ("string(object.spec.replicas > 1)", ""),
+    ("double(object.spec.replicas)", ""),
+    (
+        "timestamp(1u)",
+        "ERROR: <input>:1:10: found no matching overload for 'timestamp' applied to '(uint)'\n | timestamp(1u)\n | .........^",
+    ),
+    (
+        "timestamp(1.5)",
+        "ERROR: <input>:1:10: found no matching overload for 'timestamp' applied to '(double)'\n | timestamp(1.5)\n | .........^",
+    ),
+    (
+        "duration(1)",
+        "ERROR: <input>:1:9: found no matching overload for 'duration' applied to '(int)'\n | duration(1)\n | ........^",
+    ),
+    ("string(b'a')", ""),
+];
+
 const CORPUS: &[(&str, &str)] = &[
     ("object.spec.replicas > 1", ""),
     (

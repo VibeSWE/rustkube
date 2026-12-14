@@ -136,8 +136,9 @@
 //! `--cluster-signing-duration`), never the agent-kubelet cap. A signing
 //! error (e.g. the CA not valid at the controller's clock) is retried
 //! ([`SignOutcome::Retry`], upstream's requeue) with upstream's per-request
-//! exponential backoff ([`CsrRetryQueue`]); only a request the signer
-//! refuses gets `Failed`. It is never auto-approved: an operator
+//! exponential backoff ([`CsrRetryQueue`]), and so is a stored request that
+//! does not parse (upstream `signer.go:168-171`): it is never signed. Only
+//! a parsed request the signer refuses gets `Failed`. It is never auto-approved: an operator
 //! with `approve` on `signers/kubernetes.io/kube-apiserver-client` approves
 //! it, and `CertificateSubjectRestriction` admission has already refused
 //! `system:masters` subjects at create.
@@ -2055,7 +2056,13 @@ pub fn sign_request_at(
     };
     let parsed = match rk_authn::parse_csr_pem_first(request) {
         Ok(p) => p,
-        Err(e) => return SignOutcome::Failed(format!("invalid certificate request: {e}")),
+        // Upstream `signer.go:168-171` returns the parse error to its work
+        // queue: a stored request Go cannot parse (a request subject value
+        // Go refuses, accepted by a release before rc17) stays readable,
+        // is retried with backoff, and is never signed nor marked Failed.
+        Err(e) => {
+            return SignOutcome::Retry(format!("unable to parse csr {:?}: {e}", csr.metadata.name));
+        }
     };
     let validity = issued_validity(csr, cfg);
     let spec = if signer == SIGNER_KUBE_APISERVER_CLIENT {

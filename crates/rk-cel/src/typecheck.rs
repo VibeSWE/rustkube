@@ -1411,6 +1411,9 @@ impl<'a> TypeChecker<'a> {
         arg_ids: &[ExprId],
         args: &[CelType],
     ) -> Result<CelType, CelError> {
+        if self.diag.is_some() && matches!(args, [arg] if !celgo_converts(func, arg)) {
+            return Err(err_type_mismatch());
+        }
         match func {
             "size" => {
                 require_arity(func, args.len(), 1)?;
@@ -2292,6 +2295,46 @@ fn celgo_sized(t: &CelType) -> bool {
             | CelType::IntOrString
             | CelType::Dyn
     )
+}
+
+/// cel-go's type conversion overloads (`common/stdlib/standard.go`, plus
+/// the Kubernetes `string(ip)` / `string(cidr)` overloads): whether
+/// `func(arg)` has one. Not a conversion: `true`. `int(null)` and
+/// `string(null)` type check in cel-go (null is assignable to their
+/// wrapper-typed overloads); `timestamp(null)` / `duration(null)` are left
+/// to cel-go's literal validators, which this checker does not run.
+fn celgo_converts(func: &str, arg: &CelType) -> bool {
+    use CelType as T;
+    if matches!(arg, T::Dyn | T::IntOrString) {
+        return true;
+    }
+    match func {
+        "bool" => matches!(arg, T::Bool | T::String { .. }),
+        "bytes" => matches!(arg, T::Bytes { .. } | T::String { .. }),
+        "double" => matches!(arg, T::Double | T::Int | T::Uint | T::String { .. }),
+        "int" => matches!(
+            arg,
+            T::Int | T::Uint | T::Double | T::String { .. } | T::Timestamp | T::Duration | T::Null
+        ),
+        "uint" => matches!(arg, T::Uint | T::Int | T::Double | T::String { .. }),
+        "string" => matches!(
+            arg,
+            T::String { .. }
+                | T::Bool
+                | T::Bytes { .. }
+                | T::Double
+                | T::Int
+                | T::Uint
+                | T::Timestamp
+                | T::Duration
+                | T::Ip
+                | T::Cidr
+                | T::Null
+        ),
+        "timestamp" => matches!(arg, T::Timestamp | T::String { .. } | T::Int | T::Null),
+        "duration" => matches!(arg, T::Duration | T::String { .. } | T::Null),
+        _ => true,
+    }
 }
 
 /// Collecting-mode "no overload matches" marker; the cel-go message is built

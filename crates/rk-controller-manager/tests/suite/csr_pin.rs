@@ -1880,6 +1880,115 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
+/// A request subject of single-valued RDNs `(oid, tag, value)`, raw DER
+/// (short lengths only).
+fn raw_subject(atvs: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag, u8::try_from(body.len()).unwrap()];
+        out.extend_from_slice(body);
+        out
+    }
+    let mut rdns = Vec::new();
+    for (oid, tag, value) in atvs {
+        let mut atv = tlv(0x06, oid);
+        atv.extend_from_slice(&tlv(*tag, value));
+        rdns.extend_from_slice(&tlv(0x31, &tlv(0x30, &atv)));
+    }
+    tlv(0x30, &rdns)
+}
+
+const CN: &[u8] = &[0x55, 0x04, 0x03];
+const O: &[u8] = &[0x55, 0x04, 0x0a];
+const OU: &[u8] = &[0x55, 0x04, 0x0b];
+const POSTAL_CODE: &[u8] = &[0x55, 0x04, 0x11];
+
+/// RC16FB-01-I, approved replay: stored, approved requests an earlier
+/// release accepted whose subject carries a value Go refuses (a
+/// `NumericString` postal code `78a01`, a `PrintableString` OU `a@b`) are
+/// never signed: each attempt is a retryable parse error (upstream
+/// `signer.go:168-171` requeues it) that writes nothing, so the request
+/// stays readable, approved, without a certificate or a `Failed`
+/// condition. A request whose `CN`, `O` and postal code are valid
+/// `NumericString`s signs with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rc17_client_signer_never_signs_stored_requests_go_refuses() {
+    let server = FakeServer::new();
+    let ctx = RequestContext::default();
+    let cfg = CsrControllerConfig::default();
+    let now = unix_now();
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    let malformed = [
+        (
+            "c-bad-postal",
+            raw_subject(&[(CN, 0x0c, b"alice"), (POSTAL_CODE, 0x12, b"78a01")]),
+        ),
+        (
+            "c-bad-ou",
+            raw_subject(&[(CN, 0x0c, b"alice"), (OU, 0x13, b"a@b")]),
+        ),
+    ];
+    for (name, subject) in &malformed {
+        let g = rk_authn::generate_csr_with_subject_der(subject, &[]).unwrap();
+        assert!(rk_authn::verify_pkcs10_pem(g.csr_pem.as_bytes()).is_err());
+        submit_request_pem(&server, name, g.csr_pem.into_bytes()).await;
+        operator_approve(&server, name, now).await;
+        let stored = fetch_csr(&server, name).await;
+        for attempt in 0..2 {
+            assert_eq!(
+                Box::pin(reconcile_csr_outcome_at(
+                    &server, &ctx, &ca, &cfg, name, now
+                ))
+                .await,
+                ReconcileOutcome::SigningRetry,
+                "{name} attempt {attempt}"
+            );
+            let after = fetch_csr(&server, name).await;
+            assert!(
+                after.status.certificate.is_none(),
+                "{name}: {:?}",
+                after.status
+            );
+            assert_eq!(
+                after.metadata.resource_version,
+                stored.metadata.resource_version
+            );
+            assert!(is_approved(&after), "{name}");
+            assert!(
+                after.status.conditions.iter().all(|c| c.type_ != "Failed"),
+                "{name}: {:?}",
+                after.status
+            );
+        }
+    }
+
+    let numeric = raw_subject(&[
+        (CN, 0x12, b"123"),
+        (O, 0x12, b"42"),
+        (POSTAL_CODE, 0x12, b"78701"),
+    ]);
+    let g = rk_authn::generate_csr_with_subject_der(&numeric, &[]).unwrap();
+    rk_authn::verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap();
+    submit_request_pem(&server, "c-numeric", g.csr_pem.into_bytes()).await;
+    operator_approve(&server, "c-numeric", now).await;
+    assert_eq!(
+        Box::pin(reconcile_csr_outcome_at(
+            &server,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-numeric",
+            now
+        ))
+        .await,
+        ReconcileOutcome::Done
+    );
+    let issued = fetch_csr(&server, "c-numeric").await;
+    let pem = String::from_utf8(issued.status.certificate.expect("issued")).unwrap();
+    let leaf = parse_certificate(&decode_pem_all(&pem, "CERTIFICATE").unwrap().remove(0)).unwrap();
+    assert_eq!(leaf.subject_cn.as_deref(), Some("123"));
+    assert_eq!(leaf.subject_orgs, ["42"]);
+}
+
 /// RC16FB-01-I: an approved request an earlier release accepted and stored
 /// (subject `CN=alice`, `postalCode` as `NumericString`, `serialNumber` as
 /// `INTEGER`, raw bytes) still signs after the upgrade, with the subject Go

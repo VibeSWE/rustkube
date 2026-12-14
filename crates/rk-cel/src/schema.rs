@@ -2,7 +2,7 @@
 //! and bridge trait [`CelSchemaView`] (keeping `rk-cel` free of `rk-schema`/`regex`).
 
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rk_dyndoc::{DynDoc, ValueRef};
 
@@ -115,7 +115,16 @@ struct ObjectSchemaMeta {
     /// cel-go object type name, rendered only in type-check diagnostics
     /// ([`crate::diag`]); compilation and evaluation never read it.
     type_name: Option<String>,
+    /// Declaration identity: two object types with the same name but a
+    /// different identity are distinct types (upstream gives independently
+    /// resolved declarations of one kind different random name suffixes).
+    /// Never rendered; compilation and evaluation never read it.
+    type_identity: u32,
 }
+
+/// Bytes of a declaration type name per work unit charged by
+/// [`CelType::assign_type_identity`].
+pub const TYPE_NAME_BYTES_PER_UNIT: usize = 16;
 
 /// Descriptor for a typed Kubernetes OpenAPI v3 `object` schema.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -409,6 +418,15 @@ impl ObjectSchema {
         self
     }
 
+    /// Sets the declaration identity (see [`CelType::assign_type_identity`]).
+    #[must_use]
+    fn with_type_identity(mut self, identity: u32) -> Self {
+        if identity != 0 || self.meta.is_some() {
+            self.meta_mut().type_identity = identity;
+        }
+        self
+    }
+
     /// The type name set by [`Self::with_type_name`], if any.
     #[must_use]
     pub fn type_name(&self) -> Option<&str> {
@@ -510,8 +528,11 @@ pub enum CelType {
     List(Box<ListSchema>),
     /// Typed map (`map<K, V>`).
     Map(Box<MapSchema>),
-    /// Typed structural object with declared properties and open/closed semantics.
-    Object(Box<ObjectSchema>),
+    /// Typed structural object with declared properties and open/closed
+    /// semantics. Shared: cloning a type that holds an object (a variable's
+    /// declaration copied into every node that reads it) never copies the
+    /// object's field tree.
+    Object(Arc<ObjectSchema>),
 }
 
 const _: () = assert!(core::mem::size_of::<CelType>() <= 24);
@@ -616,7 +637,7 @@ impl CelType {
     /// Wraps an [`ObjectSchema`] as a [`CelType`].
     #[must_use]
     pub fn object(schema: ObjectSchema) -> Self {
-        Self::Object(Box::new(schema))
+        Self::Object(Arc::new(schema))
     }
 
     /// Upstream `DeclType.MaybeAssignTypeName(name)`: every unnamed object
@@ -626,32 +647,69 @@ impl CelType {
     /// Names only appear in type-check diagnostics ([`crate::diag`]).
     #[must_use]
     pub fn assign_type_names(self, name: &str) -> Self {
+        let mut unbounded = u64::MAX;
+        self.assign_type_identity(name, 0, &mut unbounded)
+            .unwrap_or_default()
+    }
+
+    /// [`Self::assign_type_names`] that also marks every object type it names
+    /// with `identity`, so that two declarations resolved independently from
+    /// the same schema (upstream: a policy's `object` and its `params` of the
+    /// same kind, named `<Kind><random>`) stay distinct types while their
+    /// rendered names stay `<name>...`.
+    ///
+    /// Each name stored costs `len / TYPE_NAME_BYTES_PER_UNIT` units of
+    /// `budget` before it is built, so the names of a deep schema (each
+    /// `O(depth)` long) are bounded by the caller's work budget: `None` once
+    /// it runs out (`budget` is then 0).
+    #[must_use]
+    pub fn assign_type_identity(self, name: &str, identity: u32, budget: &mut u64) -> Option<Self> {
         match self {
-            Self::Object(mut obj) => {
-                let own = obj
-                    .type_name()
-                    .map_or_else(|| name.to_owned(), str::to_owned);
+            Self::Object(obj) => {
+                let mut obj = Arc::unwrap_or_clone(obj);
+                let own = match obj.type_name() {
+                    Some(own) => own.to_owned(),
+                    None => {
+                        let units = u64::try_from(name.len() / TYPE_NAME_BYTES_PER_UNIT)
+                            .unwrap_or(u64::MAX);
+                        let Some(rest) = budget.checked_sub(units) else {
+                            *budget = 0;
+                            return None;
+                        };
+                        *budget = rest;
+                        name.to_owned()
+                    }
+                };
                 let fields = core::mem::take(&mut obj.fields);
-                obj.fields = fields
-                    .into_iter()
-                    .map(|(field, ty)| {
-                        let child = escape_cel_ident(&field).unwrap_or_else(|| field.clone());
-                        let ty = ty.assign_type_names(&format!("{own}.{child}"));
-                        (field, ty)
-                    })
-                    .collect();
-                Self::Object(Box::new(obj.with_type_name(own)))
+                let mut named = Vec::with_capacity(fields.len());
+                for (field, ty) in fields {
+                    let child = escape_cel_ident(&field).unwrap_or_else(|| field.clone());
+                    let ty =
+                        ty.assign_type_identity(&format!("{own}.{child}"), identity, budget)?;
+                    named.push((field, ty));
+                }
+                obj.fields = named;
+                Some(Self::Object(Arc::new(
+                    obj.with_type_name(own).with_type_identity(identity),
+                )))
             }
             Self::List(mut ls) => {
-                ls.elem = core::mem::take(&mut ls.elem).assign_type_names(&format!("{name}.@idx"));
-                Self::List(ls)
+                ls.elem = core::mem::take(&mut ls.elem).assign_type_identity(
+                    &format!("{name}.@idx"),
+                    identity,
+                    budget,
+                )?;
+                Some(Self::List(ls))
             }
             Self::Map(mut ms) => {
-                ms.value =
-                    core::mem::take(&mut ms.value).assign_type_names(&format!("{name}.@elem"));
-                Self::Map(ms)
+                ms.value = core::mem::take(&mut ms.value).assign_type_identity(
+                    &format!("{name}.@elem"),
+                    identity,
+                    budget,
+                )?;
+                Some(Self::Map(ms))
             }
-            other => other,
+            other => Some(other),
         }
     }
 
