@@ -4629,6 +4629,13 @@ where
                 RequestContext::new(crate::authz::service_lb_controller_identity())
                     .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
             ),
+            // Upstream's `validatingadmissionpolicy-status-controller`
+            // identity (V19 grant).
+            (
+                ControllerName::ValidatingAdmissionPolicyStatus,
+                RequestContext::new(crate::authz::vap_status_controller_identity())
+                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            ),
         ],
         registry,
         // Match upstream `kube-controller-manager` default `GCIgnoredResources`

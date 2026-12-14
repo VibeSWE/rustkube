@@ -53,6 +53,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use rk_api_admissionregistration::ValidatingAdmissionPolicy;
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use rk_api_batch::{CronJob, Job};
 use rk_api_coordination::Lease;
@@ -119,6 +120,7 @@ use crate::util::{
     ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder, RecordedEvent,
     event_correlator, is_not_found,
 };
+use crate::vapstatus::ValidatingAdmissionPolicyStatusController;
 use crate::workloads::disruption::DEFAULT_DELETION_TIMEOUT;
 use crate::workloads::nodelifecycle::NODE_LEASE_NAMESPACE;
 use crate::workloads::{
@@ -153,7 +155,9 @@ use crate::workloads::{
 /// (`rk-controllers-rest`, [`crate::ephemeral`]), `clusterrole-aggregation`
 /// (`rk-controllers-rest`, [`crate::clusterroleaggregation`]),
 /// `serviceaccount-token` (`rk-controllers-rest`, [`crate::satoken`]; needs
-/// the server's signing key, [`ControllerManagerConfig::sa_token_issuer`]).
+/// the server's signing key, [`ControllerManagerConfig::sa_token_issuer`]),
+/// `validatingadmissionpolicy-status` (`rk-controllers-rest`,
+/// [`crate::vapstatus`]; `typeChecking` is always empty, see there).
 ///
 /// **Covered inside another controller here:**
 /// * `ttl-after-finished` — the `job` controller deletes finished Jobs
@@ -170,8 +174,7 @@ use crate::workloads::{
 /// **Not implemented (owned by this node, `rk-controllers-rest`; still to
 /// do):** `ttl` (node TTL annotation),
 /// `legacy-serviceaccount-token-cleaner` (legacy Secret-based tokens),
-/// `validatingadmissionpolicy-status`, and
-/// `service-cidr`. (`kubernetes.io/legacy-unknown` is intentionally excluded for new
+/// and `service-cidr`. (`kubernetes.io/legacy-unknown` is intentionally excluded for new
 /// CSRs: upstream v1 validation rejects new `legacy-unknown` requests and
 /// retains the name only for compatibility with pre-v1 stored data.)
 ///
@@ -271,11 +274,14 @@ pub enum ControllerName {
     /// [`ControllerManagerConfig::service_lb`] in `off` mode it only
     /// releases Services it served earlier.
     ServiceLb,
+    /// `validatingadmissionpolicy-status` (`status.observedGeneration` /
+    /// `typeChecking` of ValidatingAdmissionPolicies; [`crate::vapstatus`]).
+    ValidatingAdmissionPolicyStatus,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -307,6 +313,7 @@ impl ControllerName {
         Self::PersistentVolumeExpander,
         Self::ServiceAccountToken,
         Self::ServiceLb,
+        Self::ValidatingAdmissionPolicyStatus,
     ];
 
     /// Controllers enabled by default and by `--controllers=*`. The Track 09
@@ -314,7 +321,7 @@ impl ControllerName {
     /// attach/detach controller watch `storage.k8s.io/v1` kinds, which an API
     /// server without the storage group cannot serve (their caches would
     /// never sync).
-    pub const DEFAULT: [Self; 24] = [
+    pub const DEFAULT: [Self; 25] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -339,6 +346,7 @@ impl ControllerName {
         Self::PersistentVolumeExpander,
         Self::ServiceAccountToken,
         Self::ServiceLb,
+        Self::ValidatingAdmissionPolicyStatus,
     ];
 
     /// `true` for the Track 09 storage controllers.
@@ -389,6 +397,7 @@ impl ControllerName {
             Self::PersistentVolumeExpander => crate::storage::expand::CONTROLLER_NAME,
             Self::ServiceAccountToken => crate::satoken::CONTROLLER_NAME,
             Self::ServiceLb => crate::servicelb::CONTROLLER_NAME,
+            Self::ValidatingAdmissionPolicyStatus => crate::vapstatus::CONTROLLER_NAME,
         }
     }
 
@@ -917,6 +926,9 @@ struct Informers {
     /// `ClusterRole`s, created only when clusterrole aggregation is enabled
     /// (listed and watched as that controller).
     cluster_roles: Option<SharedIndexInformer<Kube<ClusterRole>>>,
+    /// `ValidatingAdmissionPolicy`s, created only when the policy status
+    /// controller is enabled (listed and watched as that controller).
+    vaps: Option<SharedIndexInformer<Kube<ValidatingAdmissionPolicy>>>,
 }
 
 /// Workload-controller caches (each kind only when a controller needs it,
@@ -1100,6 +1112,15 @@ impl Informers {
         } else {
             None
         };
+        let vaps = if cfg.is_enabled(ControllerName::ValidatingAdmissionPolicyStatus) {
+            Some(
+                f.informer_with(InformerConfig::default().with_request_context(
+                    cfg.request_for(ControllerName::ValidatingAdmissionPolicyStatus),
+                ))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             pods,
             rss: f.informer()?,
@@ -1116,6 +1137,7 @@ impl Informers {
             resourceclaim,
             svms,
             cluster_roles,
+            vaps,
         })
     }
 }
@@ -1345,6 +1367,11 @@ where
                         .ok_or_else(|| missing_informer(name))?;
                     let r = ClusterRoleAggregationController::new(ctrl_ctx, roles);
                     entry(name, r.into_controller(config, roles)?)
+                }
+                ControllerName::ValidatingAdmissionPolicyStatus => {
+                    let vaps = inf.vaps.as_ref().ok_or_else(|| missing_informer(name))?;
+                    let r = ValidatingAdmissionPolicyStatusController::new(ctrl_ctx, vaps);
+                    entry(name, r.into_controller(config, vaps)?)
                 }
                 ControllerName::ServiceAccountToken => {
                     let issuer = cfg
