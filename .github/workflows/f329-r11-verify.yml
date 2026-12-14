@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sha: [65b7f64dbdbf11c29940c7c42de468cb457e3311]
+        sha: [9f39b157702e8d58f26252eb8b64192cd305aa7b]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,7 +54,7 @@ jobs:
       - name: keep verify go module, checkout head
         run: |
           cp -r .github/f329 ../f329-go
-          git checkout 65b7f64dbdbf11c29940c7c42de468cb457e3311 && git log --oneline -1
+          git checkout 9f39b157702e8d58f26252eb8b64192cd305aa7b && git log --oneline -1
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: swap
         run: |
@@ -120,7 +120,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        nc: [70bc1b6f54684fe963cb736115e98dee33422cfe]
+        nc: [bdd0944f5fb0ef0e8abe15cb68478433d43a64c4]
     timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "2"
@@ -150,7 +150,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: git checkout 65b7f64dbdbf11c29940c7c42de468cb457e3311
+      - run: git checkout 9f39b157702e8d58f26252eb8b64192cd305aa7b
       - uses: dtolnay/rust-toolchain@1.85.0
       - name: check rustkube on MSRV
         run: cargo check --locked -p rustkube -p rk-crd --all-targets
