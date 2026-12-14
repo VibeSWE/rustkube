@@ -808,10 +808,11 @@ fn any_crd_export_failure_is_mandatory_and_exports_nothing() {
         mod_rev: rk_store_api::Revision(rev),
         version: 1,
     };
+    // In key order, as an RKSNAP stores them.
     let entries = [
         kv(&crd_key, native_pb(input.as_bytes()), r0),
-        kv(cr_key, serde_json::to_vec(&cr).unwrap(), r0 + 1),
-        kv("/registry/configmaps/default/unrelated", cm_pb, r0 + 2),
+        kv("/registry/configmaps/default/unrelated", cm_pb, r0 + 1),
+        kv(cr_key, serde_json::to_vec(&cr).unwrap(), r0 + 2),
     ];
     let snap = read_rksnap_bytes(&rksnap(&entries, r0 + 2)).unwrap();
     let plan = plan_export(&snap, &[], &mut SecretPolicy::identity());
