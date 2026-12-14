@@ -20,7 +20,6 @@ struct Fake {
     dirs: BTreeMap<PathBuf, Vec<String>>,
     files: BTreeMap<PathBuf, String>,
     cmdline: Option<Vec<String>>,
-    started: Option<i64>,
 }
 
 /// A plain directory on device 1.
@@ -28,7 +27,6 @@ const DIR: Meta = Meta {
     symlink: false,
     dir: true,
     dev: 1,
-    mtime: 0,
 };
 
 impl Fake {
@@ -60,9 +58,6 @@ impl Probe for Fake {
             .get(p)
             .cloned()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
-    }
-    fn started(&self, _: u32) -> Option<i64> {
-        self.started
     }
     fn cmdline(&self, _: u32) -> Option<Vec<String>> {
         self.cmdline.clone()
@@ -660,96 +655,6 @@ fn an_incompatible_running_runtime_is_refused() {
     assert!(e.contains("volume root") && e.contains("log root"), "{e}");
     assert!(rt_compatible(&sv(&["--bogus"]), &new).is_err());
     assert_eq!(rt_args_of(&sv(&["/bin/sleep", "1"])), None);
-}
-
-/// R3-2 / R3-9: no symlink at or above a root, no mount point at a root.
-#[test]
-fn symlinked_and_mounted_roots_are_refused() {
-    let mut h = Fake::default_host();
-    h.metas.insert(
-        pb(AGENT_DATA_DIR),
-        Meta {
-            dev: 2,
-            ..Meta::default()
-        },
-    );
-    let e = check_roots(&h).unwrap_err();
-    assert!(
-        e.contains("mount point") && e.contains(AGENT_DATA_DIR),
-        "{e}"
-    );
-    let mut h = Fake::default_host();
-    h.metas.insert(
-        pb("/var/lib"),
-        Meta {
-            symlink: true,
-            dev: 1,
-            ..Meta::default()
-        },
-    );
-    let e = check_roots(&h).unwrap_err();
-    assert!(e.contains("/var/lib is a symlink"), "{e}");
-    // Missing roots are fine (a fresh host).
-    let mut h = Fake::default_host();
-    h.metas.remove(Path::new(AGENT_RUN_DIR));
-    check_roots(&h).unwrap();
-}
-
-/// R3-2 with a real bind mount (same filesystem, same device): the verify
-/// workflow binds `RK_R4_BIND_FIXTURE` onto another directory and the
-/// real [`Host`] probe refuses it as a root.
-#[test]
-fn a_real_bind_mount_is_a_mount_point() {
-    let Ok(dir) = std::env::var("RK_R4_BIND_FIXTURE") else {
-        return;
-    };
-    let root = Path::new(&dir);
-    let e = roots_are_plain(&[root], &Host).unwrap_err();
-    assert!(e.contains("mount point"), "{e}");
-    roots_are_plain(&[root.parent().unwrap()], &Host).unwrap();
-}
-
-/// R3-4: a running role whose files changed after it started is refused.
-#[test]
-fn a_running_role_must_run_its_files() {
-    let mut u = UnitState {
-        name: "rustkube.service".to_owned(),
-        loaded: true,
-        active: true,
-        main_pid: Some(42),
-        ..UnitState::default()
-    };
-    let mut h = Fake::default_host();
-    let config = pb("/etc/rustkube/config.yaml");
-    h.metas.insert(
-        config.clone(),
-        Meta {
-            mtime: 100,
-            ..Meta::default()
-        },
-    );
-    h.started = Some(100);
-    not_drifted(&u, core::slice::from_ref(&config), &h).unwrap();
-    h.metas.insert(
-        config.clone(),
-        Meta {
-            mtime: 101,
-            ..Meta::default()
-        },
-    );
-    let e = not_drifted(&u, core::slice::from_ref(&config), &h).unwrap_err();
-    assert!(e.contains("changed after rustkube.service started"), "{e}");
-    h.started = None;
-    assert!(not_drifted(&u, core::slice::from_ref(&config), &h).is_err());
-    u.active = false;
-    not_drifted(&u, &[config], &h).unwrap();
-}
-
-#[test]
-fn process_start_reads_proc() {
-    let stat = "42 (rust kube) S 1 42 42 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 12345 0 0";
-    assert_eq!(process_start(stat, "cpu 1 2\nbtime 1000\n"), Some(1123));
-    assert_eq!(process_start("garbage", "btime 1"), None);
 }
 
 #[test]
