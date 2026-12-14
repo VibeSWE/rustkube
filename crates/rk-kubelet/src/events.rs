@@ -693,6 +693,94 @@ mod tests {
         assert_eq!(r.rec.counters(), (27, 0));
     }
 
+    /// Audit F349-R5-1: the FIFO under backlog. The writer is held on its
+    /// first create while 1,001 more events are recorded: the queue keeps
+    /// 1,000 and drops exactly one. Every queued event keeps its recording
+    /// time: the clock jumps 1,000 s before the writer is released, yet
+    /// timestamps and spam decisions follow the times the events were
+    /// recorded (25 of 30 repeats sent, the 31st after a 300 s token
+    /// refill with every observation counted).
+    #[tokio::test(start_paused = true)]
+    async fn a_full_queue_drops_one_and_keeps_recording_times() {
+        let r = rig();
+        let other = |name: &str| {
+            let mut p = r.pod.clone();
+            p.metadata.name = name.to_owned();
+            p.metadata.uid = format!("uid-{name}");
+            EventTarget::pod(&p, "spec.containers{app}")
+        };
+        let (gate, filler) = (other("gate"), other("filler"));
+        let backoff = EventTarget::pod(&r.pod, "spec.containers{app}");
+        r.api
+            .hold_event_create("release-gate", Duration::from_secs(3600));
+        let gate_at = r.clock.now();
+        r.rec
+            .enqueue(&gate, EventType::Normal, reason::PULLED, "release-gate");
+        // The writer takes the gate event and stalls on its create.
+        for _ in 0..100 {
+            if r.rec.queue.get().map(mpsc::Sender::capacity) == Some(MAX_QUEUED_EVENTS) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            r.rec.queue.get().map(mpsc::Sender::capacity),
+            Some(MAX_QUEUED_EVENTS),
+            "writer holds the gate event"
+        );
+        let dropped = r.rec.dropped();
+        let first_at = r.clock.now();
+        for _ in 0..30 {
+            r.rec
+                .enqueue(&backoff, EventType::Warning, reason::BACKOFF, BACK_OFF);
+            r.clock.advance(Duration::from_secs(1));
+        }
+        r.clock.advance(Duration::from_secs(300));
+        let refill_at = r.clock.now();
+        r.rec
+            .enqueue(&backoff, EventType::Warning, reason::BACKOFF, BACK_OFF);
+        // 31 + 969 fill the queue; the 970th filler is dropped.
+        for _ in 0..970 {
+            r.rec
+                .enqueue(&filler, EventType::Warning, reason::BACKOFF, "filler");
+        }
+        assert_eq!(r.rec.dropped() - dropped, 1, "exactly one dropped");
+        // Delivery happens 1,000 s after the last recording.
+        r.clock.advance(Duration::from_secs(1000));
+        r.rec.flush().await;
+
+        let evs = r.events();
+        let by_name = |name: &str| {
+            evs.iter()
+                .find(|e| e.involved_object.name == name)
+                .expect("event")
+        };
+        let g = by_name("gate");
+        assert_eq!(
+            (g.count, &g.last_timestamp),
+            (1, &to_time(gate_at)),
+            "{g:?}"
+        );
+        let b = by_name("stuck");
+        assert_eq!(b.count, 31, "every observation counted: {b:?}");
+        assert_eq!(b.first_timestamp, to_time(first_at), "{b:?}");
+        assert_eq!(
+            b.last_timestamp,
+            to_time(refill_at),
+            "lastTimestamp is the recording time, not the delivery time: {b:?}"
+        );
+        // 25 of 969 queued fillers pass the spam filter (never refilled).
+        assert_eq!(by_name("filler").count, 25);
+        assert_eq!(evs.len(), 3, "{evs:?}");
+        assert_eq!(r.api.count(FakeVerb::Create, "events"), 3);
+        assert_eq!(
+            r.api.count(FakeVerb::Patch, "events"),
+            24 + 1 + 24,
+            "back-off: 24 repeats + the refilled one; filler: 24 repeats"
+        );
+        assert_eq!(r.rec.counters(), (1 + 26 + 25, 0));
+    }
+
     #[tokio::test]
     async fn different_container_or_message_is_a_separate_event() {
         let r = rig();
