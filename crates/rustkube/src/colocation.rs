@@ -245,6 +245,11 @@ pub trait Probe {
     fn read(&self, p: &Path) -> std::io::Result<String>;
     /// Process `pid`'s argv.
     fn cmdline(&self, pid: u32) -> Option<Vec<String>>;
+    /// R6-5: `p` is (or a symlink resolves to) a regular file with an
+    /// execute bit (default: this host's filesystem).
+    fn executable(&self, p: &Path) -> bool {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+    }
 }
 
 /// This host.
@@ -707,6 +712,24 @@ pub fn rendered_path_problems(
         .chain(bin)
         .filter_map(|(p, kind)| path_problem(p, kind, probe, &mounts))
         .collect())
+}
+
+/// R6-5: an executable a unit runs (a peer role's, or the runtime's
+/// launch binary) outside the roles' trees: it neither is, holds nor lies
+/// in one of [`REMOVED_ROOTS`], also through an alias.
+///
+/// # Errors
+/// Where it lies, or an unreadable mount table.
+pub fn check_outside(path: &Path, probe: &dyn Probe) -> Result<(), String> {
+    let mounts = match probe.read(Path::new(MOUNTINFO)) {
+        Ok(text) => mount_table(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("{SCOPE}: cannot read {MOUNTINFO}: {e}")),
+    };
+    match path_problem(path, PathKind::Outside, probe, &mounts) {
+        Some((_, why)) => Err(why),
+        None => Ok(()),
+    }
 }
 
 /// [`rendered_path_problems`] as a check: the first problem.

@@ -157,7 +157,7 @@ mod tests {
         assert!(text.contains(&format!("runtime-detach-adopt={RUNTIME_DETACH_ADOPT}\n")));
         assert!(text.contains("install-service=true\n"));
         assert!(text.contains("uninstall=true\n"));
-        // No sd_notify support in the server yet: units stay `Type=simple`.
+        // No sd_notify support in the server yet: units use `Type=exec`.
         assert!(text.contains("sd-notify=false\n"));
         assert!(enabled("uninstall"));
         assert!(!enabled("no-such-feature"));
