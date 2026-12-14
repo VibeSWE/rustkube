@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+mod api_service_keys;
 mod bundle_kinds;
 mod first_boot;
 
