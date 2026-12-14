@@ -1458,8 +1458,8 @@ fn f322_cni_del_searches_the_journals_nodes_persisted_then_configured_path() {
         layout.cni_search_path(Path::new("/srv/rk/cni")),
         default_cni_search_path()
     );
-    // A persisted path is used verbatim and a configured one never
-    // replaces it.
+    // A persisted path comes first, the configured one after it (what a
+    // rollback to a binary that persists nothing ADDs with).
     layout.set_cni_path(
         Path::new("/srv/rk"),
         vec![pb("/opt/cni/bin")],
@@ -1468,7 +1468,18 @@ fn f322_cni_del_searches_the_journals_nodes_persisted_then_configured_path() {
     conf(&mut layout, &["/opt/elsewhere"]);
     assert_eq!(
         layout.cni_search_path(Path::new("/srv/rk/cni")),
-        [pb("/opt/cni/bin")]
+        [pb("/opt/cni/bin"), pb("/opt/elsewhere")]
+    );
+    // Persisted with nothing configured: the record alone.
+    let mut alone = Layout::default();
+    alone.set_cni_path(
+        Path::new("/srv/rk"),
+        vec![pb("/opt/rk")],
+        CniPathSource::Persisted,
+    );
+    assert_eq!(
+        alone.cni_search_path(Path::new("/srv/rk/cni")),
+        [pb("/opt/rk")]
     );
     assert_eq!(
         cni_data_dir(Path::new("/srv/rk/cni/results")),
@@ -1553,7 +1564,7 @@ fn f322_each_role_carries_the_cni_bin_dir_of_its_own_unit() {
 }
 
 #[test]
-fn f322_persisted_settings_win_over_the_configuration() {
+fn f322_persisted_settings_come_before_the_configuration() {
     let tmp = tempfile::TempDir::new().unwrap();
     let data = tmp.path().join("data");
     let record = rustkube_server_single::node_cni_settings::record;
@@ -1571,7 +1582,7 @@ fn f322_persisted_settings_win_over_the_configuration() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(
         layout.cni_search_path(&data.join("cni")),
-        [pb("/opt/new"), pb("/opt/old")]
+        [pb("/opt/new"), pb("/opt/old"), pb("/opt/configured")]
     );
     // A malformed record: a warning, and the configured dirs apply.
     std::fs::write(rustkube_server_single::node_cni_settings::path(&data), "{").unwrap();

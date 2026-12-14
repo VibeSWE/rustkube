@@ -57,14 +57,17 @@
 //! filesystem, and never while anything is still mounted below it.
 //!
 //! The CNI `DEL` searches the plugin dirs the node's `ADD` did (F-322): the
-//! search path each node persists at startup
-//! (`<data-dir>/cni/node-cni-settings.json`), else (a node started by an
-//! older binary) its own unit's configured `--cni-bin-dir`s (the server's
-//! config from its unit environment, the agent's argv), keyed by the data
-//! dir of each journal ([`Layout::cni_search_path`]). A plugin it cannot
-//! find fails that step, the attachment is reported as left behind, and the
-//! data dir holding its journal is kept even without `--keep-data`, so a
-//! later uninstall retries the `DEL`.
+//! search path each node persists durably before it can run an `ADD`
+//! (`<data-dir>/cni/node-cni-settings.json`; a node that cannot write it
+//! does not start), then its own unit's configured `--cni-bin-dir`s (the
+//! server's config from its unit environment, the agent's argv: what a
+//! node started by an older binary used), keyed by the data dir of each
+//! journal ([`Layout::cni_search_path`]). A plugin it cannot find, or a
+//! journal record it cannot read, fails that step and the run: the data dir
+//! holding the journal is kept even without `--keep-data`, and so is what a
+//! fresh `rustkube uninstall` needs to find it again (the unit files,
+//! `/etc/rustkube`, the binary: [`exec::execute`]); the exact command to
+//! rerun is printed.
 //!
 //! **`--keep-data`** keeps the data dirs and `/etc/rustkube` (config, join
 //! token), so a reinstall resumes the same cluster; mounts below the data
@@ -95,6 +98,7 @@ pub mod exec;
 pub mod overlay;
 pub mod planner;
 pub mod scan;
+pub mod unit_input;
 
 pub use planner::*;
 
@@ -243,6 +247,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             &[],
             &residue,
             &warnings,
+            &Retry::default(),
         );
     }
     let results = exec::execute(&layout, &pl.steps, err, as_json);
@@ -256,6 +261,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         .filter(|s| !s.is_housekeeping())
         .collect();
     let residue = overlay::overlay_residue(&layout, &after);
+    let retry = Retry {
+        unverified: after.unverified_journals,
+        command: rerun_command(&layout, role, a.keep_data),
+    };
     report(
         out,
         err,
@@ -267,18 +276,58 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         &left,
         &residue,
         &warnings,
+        &retry,
     )
+}
+
+/// What a failed uninstall tells the operator to retry with.
+#[derive(Default)]
+struct Retry {
+    /// CNI journals that could not be read after the run (their data dirs
+    /// were kept): a failure.
+    unverified: Vec<(PathBuf, String)>,
+    /// The exact command to rerun.
+    command: String,
+}
+
+/// The exact `rustkube uninstall` that retries this one.
+#[must_use]
+pub fn rerun_command(layout: &Layout, role: Role, keep_data: bool) -> String {
+    let mut c = format!(
+        "sudo {} uninstall --role {}",
+        layout.bin.display(),
+        role_name(role)
+    );
+    if keep_data {
+        c.push_str(" --keep-data");
+    }
+    if layout.bin != std::path::Path::new(crate::service::DEFAULT_BIN) {
+        c.push_str(" --bin ");
+        c.push_str(&layout.bin.display().to_string());
+    }
+    c
+}
+
+const fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::All => "all",
+        Role::Server => "server",
+        Role::Agent => "agent",
+    }
 }
 
 /// Reads the installed roles from systemd and their units' own
 /// environment ([`crate::hostroles`]) into `layout`, then narrows it to
 /// `role` ([`Layout::scope`]).
 ///
-/// For a role uninstall (`--role server|agent` with the other role
-/// installed) every fact must resolve, and no data / run dir of the plan
-/// may overlap the staying role's state: anything else refuses before a
-/// single step runs (A2-2, A2-5, A2-6). For `--role all` (the default) an
-/// unresolved fact is a warning and the defaults apply, as before.
+/// For every `--role` (the default `all` too) each present unit's settings
+/// must resolve, through inputs that mean the same to uninstall as to
+/// systemd ([`unit_input::check_plain`], F-322 R3-3): an unresolved unit
+/// would hide its data root and plugin dirs. Only the rc16 agent unit
+/// ([`unit_input::is_legacy_join_unit`], never runnable) is a warning. For
+/// a role uninstall no data / run dir of the plan may overlap the staying
+/// role's state either. Anything else refuses before a single step runs
+/// (A2-2, A2-5, A2-6).
 ///
 /// # Errors
 /// Why a role uninstall cannot be planned safely.
@@ -310,15 +359,9 @@ pub fn resolve_units(
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     use crate::hostroles::{agent_facts, discover, facts_of, server_command, unit_env};
-    let strict = role != Role::All;
-    let roles = match units.and_then(|u| discover(u, read)) {
-        Ok(r) => r,
-        Err(e) => {
-            soft(strict, warnings, e)?;
-            crate::hostroles::Roles::default()
-        }
-    };
+    let roles = units.and_then(|u| discover(u, read))?;
     for u in roles.units.iter().filter(|u| u.present()) {
+        unit_input::check_plain(u, read)?;
         if let Some(f) = &u.fragment {
             layout.unit_files.push((u.name.clone(), f.clone()));
         }
@@ -340,10 +383,9 @@ pub fn resolve_units(
         }
         Err(e) => {
             if roles.server.is_some() {
-                soft(strict, warnings, e)?;
-            } else {
-                warnings.push(format!("{e}; using the default paths"));
+                return Err(e);
             }
+            warnings.push(format!("{e}; using the default paths"));
             None
         }
     };
@@ -354,10 +396,13 @@ pub fn resolve_units(
                     layout.add_agent(&f);
                     Some(f)
                 }
-                Err(e) => {
-                    soft(strict, warnings, e)?;
+                Err(e) if unit_input::is_legacy_join_unit(settings) => {
+                    warnings.push(format!(
+                        "{e}: the rc16 agent unit, which never ran; its data dir is not added"
+                    ));
                     None
                 }
+                Err(e) => return Err(e),
             }
         }
         None => None,
@@ -443,16 +488,6 @@ fn staying_role(
     })
 }
 
-/// `Err(e)` for a role uninstall (`strict`), else a warning.
-fn soft(strict: bool, warnings: &mut Vec<String>, e: String) -> Result<(), String> {
-    if strict {
-        Err(e)
-    } else {
-        warnings.push(format!("{e}; using the default paths"));
-        Ok(())
-    }
-}
-
 /// The role to remove: `--role`, else [`Role::All`] (both roles on a
 /// two-role host, A2-1: omitting `--role` keeps its pre-F-324 meaning).
 #[must_use]
@@ -472,22 +507,28 @@ fn report(
     left: &[Step],
     residue: &[String],
     warnings: &[String],
+    retry: &Retry,
 ) -> u8 {
     let failed = results.is_some_and(|r| r.iter().any(Result::is_err));
-    let ok = left.is_empty() && !failed;
+    let ok = left.is_empty() && !failed && retry.unverified.is_empty();
+    let del_failed = results.is_some_and(|r| {
+        pl.steps
+            .iter()
+            .zip(r)
+            .any(|(st, res)| matches!(st, Step::CniDel(_)) && res.is_err())
+    }) || !retry.unverified.is_empty();
+    let unverified = json::array(retry.unverified.iter().map(|(p, why)| {
+        json::Obj::new()
+            .str("path", &p.display().to_string())
+            .str("error", why)
+            .finish()
+    }));
     if as_json {
-        let o = json::Obj::new()
+        let mut o = json::Obj::new()
             .bool("ok", ok)
             .str("command", "uninstall")
             .bool("dry_run", dry_run)
-            .str(
-                "role",
-                match role {
-                    Role::All => "all",
-                    Role::Server => "server",
-                    Role::Agent => "agent",
-                },
-            )
+            .str("role", role_name(role))
             .raw("steps", &steps_json(&pl.steps, results))
             .raw("kept", &kept_json(&pl.kept))
             .raw("left", &steps_json(left, None))
@@ -499,8 +540,11 @@ fn report(
                 "warnings",
                 &json::array(warnings.iter().map(String::as_str).map(json::string)),
             )
-            .finish();
-        drop(writeln!(out, "{o}"));
+            .raw("unverified", &unverified);
+        if !ok && !dry_run {
+            o = o.str("rerun", &retry.command);
+        }
+        drop(writeln!(out, "{}", o.finish()));
     } else {
         for w in warnings {
             drop(writeln!(err, "warning: {w}"));
@@ -534,6 +578,26 @@ fn report(
             }
             for r in residue {
                 drop(writeln!(err, "not removed (not proven RustKube's): {r}"));
+            }
+            for (p, why) in &retry.unverified {
+                drop(writeln!(
+                    err,
+                    "not verified: CNI journal {}: {why}",
+                    p.display()
+                ));
+            }
+            if del_failed {
+                drop(writeln!(
+                    err,
+                    "CNI teardown is unfinished: the data dirs with its journals, the unit \
+                     files, /etc/rustkube and the binary were kept so it can be retried. Fix \
+                     the cause above (e.g. restore the node's CNI plugins), then run:"
+                ));
+            } else if !ok {
+                drop(writeln!(err, "fix the cause above, then run:"));
+            }
+            if !ok {
+                drop(writeln!(err, "  {}", retry.command));
             }
             if ok {
                 let what = match role {
