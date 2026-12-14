@@ -161,10 +161,11 @@ jobs:
               v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
               bad += p != "PASS"
               print(f"| {c} | {n} | {p} | {v} |")
-          print("\n| value (counted, [F-349]) | pos | kind (upstream v1.37.3) | match |\n|---|---|---|---|")
-          for k in ("prestop_ran", "sigterm_after_prestop"):
+          print("\n| value (counted: [F-349] plain, [F349-2] b_*) | pos | kind (upstream v1.37.3) | match |\n|---|---|---|---|")
+          for k in ("prestop_ran", "sigterm_after_prestop", "b_prestop_ran", "b_sigterm_after_prestop", "b_stop_grace_after_hook_class"):
               a, b = vpos.get(k, "<missing>"), vkind.get(k, "<missing>")
               ok = a == b and a != "<missing>"; bad += not ok
               print(f"| pos_eq_kind_{k} | {a} | {b} | {'PASS' if ok else 'FAIL'} |")
+          print(f"\nstop grace after the hook (s): pos {vpos.get('b_stop_grace_after_hook_s', '-')}, kind {vkind.get('b_stop_grace_after_hook_s', '-')}")
           sys.exit(1 if bad or not pos else 0)
           PY
