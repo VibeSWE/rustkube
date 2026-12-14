@@ -115,7 +115,12 @@ set -euo pipefail
 B=$1; SIDE=$2; O=$3
 mkdir -p "$O"; : >"$O/cases.txt"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+# audit2 ledger ids (user rule 2026-12-14; coordinator for csi-bridge r6): counted cases without one are [parity]
+declare -A TAG=([csi_r6_slow_failing_publish_does_not_block_healthy_pod]="[RC16FC-05-K]"
+  [csi_r6_target_failed_precondition_sibling_mounts_and_refreshes]="[RC16FC-05-L]" [csi_r4_foreign_cover_held_then_recovers]="[RC16FC-02-B]"
+  [fc02_drift_restart_token]="[RC16FC-02-B]" [csi_r4_projections_refresh_while_claim_waits]="[RC16FC-02-B]"
+  [csi_r6_s5_waiting_claim_token_rotates_across_restart]="[RC16FC-02-B]" [csi_r6_d_unpinned_successor_stage_unstaged]="[RC16FC-05-D]")
+case_line() { local t=""; [ "$2" = INFO ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 die() { log "SETUP FAILED: $*"
   local c; for c in $(awk '$1 == "proof" {print $2}' "$HERE/expected.txt" 2>/dev/null); do
@@ -559,6 +564,77 @@ if until_true 180 running drift-1; then
     case_line fc02_affinity_drift_mounted PASS "$why"
   else case_line fc02_affinity_drift_mounted FAIL "$why; events: $(events_of drift-1 | tail -n 2 | tr '\n' ' ' | cut -c1-200)"; fi
 else case_line fc02_affinity_drift_mounted FAIL "precondition: drift-1 never Running (phase $(phase drift-1)): $(events_of drift-1 | tail -n 1 | cut -c1-200)"; fi
+
+# ---- r6p (coordinator 2026-12-14, csi-bridge r6 3b30741f4): S5 waiting-claim restart [RC16FC-02-B] and 05-D [RC16FC-05-D]
+fm_count() { kc get events --field-selector "involvedObject.name=$1,reason=FailedMount" -o 'jsonpath={range .items[*]}{.count}{"\n"}{end}' 2>/dev/null | awk '{s += $1} END {print s + 0}'; }
+log "[7b] r6 S5: running pod with a non-adopted local Directory claim + a 600 s projected token; source renamed -> claim setup fails"
+mkdir -p "$R/s5src"; echo s5 >"$R/s5src/sentinel"
+kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: rk-s5pv}
+spec:
+  capacity: {storage: 16Mi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: rk-none
+  local: {path: $R/s5src}
+  nodeAffinity: {required: {nodeSelectorTerms: [{matchExpressions: [{key: kubernetes.io/hostname, operator: In, values: [$NODE]}]}]}}
+EOF
+pvc rk-s5 rk-none Filesystem rk-s5pv; until_true 60 bound rk-s5 || true
+kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: s5-1, namespace: default}
+spec:
+  nodeName: $NODE
+  containers:
+  - name: c
+    image: $BUSY
+    command: ["sh", "-c", "while true; do date +%s > /tmp/hb; sleep 2; done"]
+    volumeMounts: [{name: v, mountPath: /data}, {name: tok, mountPath: /tok}]
+  volumes: [{name: v, persistentVolumeClaim: {claimName: rk-s5}},
+            {name: tok, projected: {sources: [{serviceAccountToken: {path: token, expirationSeconds: 600}}]}}]
+EOF
+S5_OK=no; S5_FM0=0; S5_TOKA=; S5_R0=
+if until_true 180 running s5-1; then
+  S5_R0=$(restarts s5-1); mv "$R/s5src" "$R/s5src.moved"
+  for _ in $(seq 1 60); do S5_FM0=$(fm_count s5-1); [ "$S5_FM0" -ge 1 ] && break; sleep 3; done
+  S5_TOKA=$(kc exec s5-1 -- sha256sum /tok/token 2>/dev/null | cut -c1-16 || true)
+  [ "$S5_FM0" -ge 1 ] && [ -n "$S5_TOKA" ] && S5_OK=yes
+fi
+log "S5 setup: $S5_OK (FailedMount count $S5_FM0, token ${S5_TOKA:-none}, s5-1 $(phase s5-1))"
+log "[7c] r6 05-D: d-a alone on a publish-secret hostpath volume (recovered by the next restart)"
+kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Secret
+metadata: {name: rk-d-sec, namespace: default}
+stringData: {rkProofKey: d-$SECRET_VALUE6}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: rk-hp-dsec}
+provisioner: hostpath.csi.k8s.io
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  csi.storage.k8s.io/node-publish-secret-name: rk-d-sec
+  csi.storage.k8s.io/node-publish-secret-namespace: default
+EOF
+pvc rk-d rk-hp-dsec Filesystem; until_true 120 bound rk-d || true
+dpod() { kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $1, namespace: default}
+spec:
+  nodeName: $NODE
+  containers: [{name: c, image: $BUSY, command: ["sh", "-c", "while true; do date +%s > /data/$1; sleep 2; done"], volumeMounts: [{name: v, mountPath: /data}]}]
+  volumes: [{name: v, persistentVolumeClaim: {claimName: rk-d}}]
+EOF
+}
+dpod d-a; D_OK=no; H_D=; D_RAW0=0
+if until_true 180 running d-a; then H_D=$(handle_of rk-d); D_RAW0=$(drv_raw | wc -l); [ -n "$H_D" ] && D_OK=yes; fi
+log "05-D setup: $D_OK (handle ${H_D:-none})"
 # the drift stays in place through the restart (fc02_drift_restart_token); the label is restored at the end
 
 log "[6] fc02 nodeAffinity mismatch (local + csi)"
@@ -795,6 +871,25 @@ dw_rc=0; dw_del=$("$B/rustkube-server-single" store delete-key --data-dir "$D" /
 dw_del=$(tail -n 2 <<<"$dw_del" | tr '\n' ' ')
 T_RESTART=$(date -u +%FT%TZ)
 start_server || log "server restart: not ready"
+T_RS_E=$(date +%s)
+# S5: the restart rewrite of the token (mtime <= T_RS_E + 30) does not count; sample the in-container token every 15 s
+# for 660 s after the restart (background, harness-only file)
+if [ "$S5_OK" = yes ]; then
+  ( set +e; for _ in $(seq 1 46); do t=$(kc exec s5-1 -- sha256sum /tok/token 2>/dev/null | cut -c1-16); m=$(kc exec s5-1 -- stat -L -c %Y /tok/token 2>/dev/null)
+      echo "$(date +%s) ${t:-none} ${m:-0}" >>"$O/s5-token-samples.txt"; [ "$(date +%s)" -ge $((T_RS_E + 660)) ] && break; sleep 15; done ) >/dev/null 2>&1 &
+  S5_SAMP=$!
+fi
+# 05-D: with d-a recovered, its publish Secret goes, d-b (same PV) is desired but cannot preflight; d-a then d-b leave
+D_STEPS=
+if [ "$D_OK" = yes ]; then
+  until_true 120 running d-a || true
+  kc delete secret rk-d-sec >/dev/null 2>&1 || true; dpod d-b; sleep 20; D_STEPS="d-b after the Secret delete: $(phase d-b) ($(events_of d-b | tail -n 1 | cut -c1-120))"
+  kc delete pod d-a --wait=false >/dev/null 2>&1 || true; for _ in $(seq 1 120); do kc get pod d-a >/dev/null 2>&1 || break; sleep 1; done
+  D_STEPS+="; d-a gone: $(kc get pod d-a >/dev/null 2>&1 && echo no || echo yes)"
+  kc delete pod d-b --wait=false >/dev/null 2>&1 || true; for _ in $(seq 1 120); do kc get pod d-b >/dev/null 2>&1 || break; sleep 1; done
+  D_STEPS+="; d-b gone: $(kc get pod d-b >/dev/null 2>&1 && echo no || echo yes)"
+  sleep 60; D_U1=$(drv_rpcs "$H_D" "$D_RAW0"); D_STEPS+="; 60 s later: $D_U1"
+fi
 
 kc create configmap rk-cm-drift --from-literal=v=3 --dry-run=client -o yaml | kc apply -f - >/dev/null 2>&1 || true
 kc label pod drift-1 rk.proof/pj=after --overwrite >/dev/null 2>&1 || true; T_PJ=$(date +%s)
@@ -916,15 +1011,18 @@ else case_line csi_r5_rwo_local_shared_cover_one_target FAIL "$why"; fi
 log "[14] fc02 drift + restart: projected token refresh (waits up to 660 s after the token was first read)"
 tok1=$tok0; tm1=$tm0
 if [ -n "${T_TOK:-}" ]; then
-  while [ $(( $(date +%s) - T_TOK )) -lt 660 ]; do
+  while [ "$(date +%s)" -lt $(( ${T_RS_E:-$T_TOK} + 660 )) ]; do
     tok1=$(kc exec drift-1 -- sha256sum /tok/token 2>/dev/null | cut -c1-16 || true); tm1=$(kc exec drift-1 -- stat -L -c %Y /tok/token 2>/dev/null || true)
-    [ -n "$tok1" ] && [ "$tok1" != "$tok0" ] && break; sleep 15
+    [ -n "$tok1" ] && [ "$tok1" != "$tok0" ] && [ "${tm1:-0}" -gt $(( ${T_RS_E:-0} + 30 )) ] && break; sleep 15
   done
 fi
 why="nodeAffinity drifted since case 3, server restarted since; token sha ${tok0:-none} -> ${tok1:-none}, mtime ${tm0:-?} -> ${tm1:-?} ($(( $(date +%s) - ${T_TOK:-0} )) s after first read); drift-1 $(phase drift-1)"
-# F-346 (coordinator 2026-12-14): in-container token rotation after a detached restart is counted in the F-346 pair; INFO here
-if [ -n "${tok0:-}" ] && [ -n "$tok1" ] && [ "$tok1" != "$tok0" ] && [ "${tm1:-0}" -gt "${tm0:-0}" ] && running drift-1; then case_line fc02_drift_restart_token INFO "F-346 (counted in the F-346 pair): would PASS: $why"
-else case_line fc02_drift_restart_token INFO "F-346 (counted in the F-346 pair): would FAIL: $why"; fi
+# r6p (coordinator 2026-12-14): counted again under [RC16FC-02-B]; the restart's own token rewrite (mtime <= restart + 30 s,
+# F-346 repro2 49334403609) does not count as a rotation
+tokrot=no; [ -n "${tok0:-}" ] && [ -n "$tok1" ] && [ "$tok1" != "$tok0" ] && [ "${tm1:-0}" -gt $(( ${T_RS_E:-0} + 30 )) ] && [ "${tm1:-0}" -le $(( ${T_RS_E:-0} + 660 )) ] && tokrot=yes
+why+="; rotation after the restart rewrite (restart at ${T_RS_E:-?}): $tokrot"
+if [ "$tokrot" = yes ] && running drift-1; then case_line fc02_drift_restart_token PASS "$why"
+else case_line fc02_drift_restart_token FAIL "$why"; fi
 cfg3=; pjv=; pjl=
 for _ in $(seq 1 40); do
   cfg3=$(kc exec drift-1 -- cat /cfg/v 2>/dev/null || true); pjv=$(kc exec drift-1 -- cat /pj/v 2>/dev/null || true)
@@ -933,9 +1031,25 @@ for _ in $(seq 1 40); do
 done
 wait_state=$(events_of drift-1 | grep -c FailedMount || true)
 why="claim rk-drift waiting (PV nodeAffinity drifted; FailedMount events on drift-1: $wait_state); after the restart ConfigMap v=3 + label rk.proof/pj=after at $T_PJ: /cfg/v=${cfg3:-none} /pj/v=${pjv:-none} /pj/labels ${pjl:-none} ($(( $(date +%s) - ${T_PJ:-0} )) s later); token sha ${tok0:-none} -> ${tok1:-none}; drift-1 $(phase drift-1)"
-if [ "$cfg3" = 3 ] && [ "$pjv" = 3 ] && [ "$pjl" = 'rk.proof/pj="after"' ] && [ -n "${tok0:-}" ] && [ -n "$tok1" ] && [ "$tok1" != "$tok0" ] && running drift-1; then
-  case_line csi_r4_projections_refresh_while_claim_waits INFO "F-346 (counted in the F-346 pair): would PASS: $why"
-else case_line csi_r4_projections_refresh_while_claim_waits INFO "F-346 (counted in the F-346 pair): would FAIL: $why"; fi
+why+="; token rotation after the restart rewrite: $tokrot"
+if [ "$cfg3" = 3 ] && [ "$pjv" = 3 ] && [ "$pjl" = 'rk.proof/pj="after"' ] && [ "$tokrot" = yes ] && running drift-1; then
+  case_line csi_r4_projections_refresh_while_claim_waits PASS "$why"
+else case_line csi_r4_projections_refresh_while_claim_waits FAIL "$why"; fi
+# S5 judgment [RC16FC-02-B]: the claim really waits (FailedMount before the stop and more after the restart), the container
+# keeps running, and the in-container token rotates by CONTENT after the restart rewrite, within 660 s of the restart
+if [ "$S5_OK" = yes ]; then
+  [ -n "${S5_SAMP:-}" ] && wait "$S5_SAMP" 2>/dev/null || true
+  s5rot=$(awk -v a="$S5_TOKA" -v rs="$T_RS_E" '$2 != "none" && $2 != a && $3 > rs + 30 && $3 <= rs + 660 {print $1 - rs "s:" $2 "@" $3 - rs; exit}' "$O/s5-token-samples.txt" 2>/dev/null)
+  s5rw=$(awk -v a="$S5_TOKA" -v rs="$T_RS_E" '$2 != "none" && $2 != a && $3 <= rs + 30 {print $2 "@" $3 - rs; exit}' "$O/s5-token-samples.txt" 2>/dev/null)
+  s5fm1=$(fm_count s5-1); s5r1=$(restarts s5-1); s5n=$(wc -l <"$O/s5-token-samples.txt" 2>/dev/null || echo 0)
+  why="s5-1 (local claim source renamed, container keeps its bind): FailedMount $S5_FM0 before the stop -> $s5fm1 at the end; restarts $S5_R0 -> $s5r1, $(phase s5-1); token before the stop $S5_TOKA; restart rewrite ${s5rw:-not seen} (relative mtime); rotation after it: ${s5rot:-none} (seen +s:sha@mtime, limit 660 s); $s5n samples"
+  if [ -n "$s5rot" ] && [ "$s5fm1" -gt "$S5_FM0" ] && [ "$s5r1" = "$S5_R0" ] && running s5-1; then case_line csi_r6_s5_waiting_claim_token_rotates_across_restart PASS "$why"
+  else case_line csi_r6_s5_waiting_claim_token_rotates_across_restart FAIL "$why"; fi
+else case_line csi_r6_s5_waiting_claim_token_rotates_across_restart_info INFO "[RC16FC-02-B] NOT_COVERED: the claim never waited / no token (FailedMount $S5_FM0, token ${S5_TOKA:-none}, s5-1 $(phase s5-1)): $(events_of s5-1 | tail -n 2 | tr '\n' ' ' | cut -c1-200)"; fi
+case_line csi_r6_05_i_legacy_republish_policy_change_info INFO "[RC16FC-05-I] NOT_COVERED: needs an rc16 mounted Pending legacy target and an fsGroupPolicy change between two failed NodePublish retries; unit-level (a_failed_legacy_republish_keeps_the_running_pods_ownership_across_a_policy_change)"
+case_line csi_r6_05_j_lost_target_info INFO "[RC16FC-05-J] NOT_COVERED here: unit/server-suite (csi_bridge_never_hands_out_a_lost_target_before_it_is_verified)"
+case_line csi_r6_05_rate_info INFO "[RC16FC-05-rate] NOT_COVERED: aggregate pacing at ~110 failing volumes; unit-level (retries_of_every_volume_share_one_budget)"
+case_line csi_r6_05_retry_state_info INFO "[RC16FC-05-retry-state] NOT_COVERED: retry-state growth is internal; unit-level (departed_held_targets_leave_no_retry_state)"
 kc label node "$NODE" rk.proof/drift=yes --overwrite >/dev/null 2>&1 || true
 
 log "[15] r5 cases (crash between unpublish and unstage, mixed-pod Secret rotation, attach metadata/detach during recovery, token rotations)"
@@ -1102,6 +1216,12 @@ kc patch volumeattachment "$VA_ED" --subresource=status --type=merge -p '{"statu
 e_chg="em VA [$(va_st "$VA_EM")]; ed VA [$(va_st "$VA_ED")]"
 stop_server; sleep 10; T_E=$(utc_ago 0)
 start_server || log "r5 (e) restart: not ready"
+if [ "${D_OK:-no}" = yes ]; then
+  sleep 60; D_U2=$(drv_rpcs "$H_D" "$D_RAW0"); D_UN=$(sed -n 's/.*unstage=\([0-9]*\).*/\1/p' <<<"$D_U2")
+  why="d-a recovered by a restart, its publish Secret deleted, d-b on the same PV desired (preflight cannot run), then d-a and d-b deleted: $D_STEPS; after a further restart (+60 s): $D_U2 (want exactly unstage=1 since d-a started)"
+  if [ "${D_UN:-0}" = 1 ] && [[ "$D_STEPS" == *"d-a gone: yes"*"d-b gone: yes"* ]]; then case_line csi_r6_d_unpinned_successor_stage_unstaged PASS "$why"
+  else case_line csi_r6_d_unpinned_successor_stage_unstaged FAIL "$why"; fi
+else case_line csi_r6_d_unpinned_successor_stage_unstaged FAIL "precondition: d-a never Running on the publish-secret volume (phase $(phase d-a))"; fi
 sleep 60
 f_em=$(fails_since em-1 "$T_E"); f_ed=$(fails_since ed-1 "$T_E")
 h_em="em-1 $(phase em-1) restarts $r_em -> $(restarts em-1), FailedMount since the restart $f_em, mounts [$(pubmounts "$U_EM")] (before [$pm_em])"

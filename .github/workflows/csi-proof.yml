@@ -7,7 +7,7 @@
 name: csi-proof
 on:
   push:
-    branches: ["t3/csi-proof-gha", "t3/csi-proof-gha-r3", "t3/csi-proof-gha-r4", "t3/csi-proof-gha-r5", "t3/csi-proof-gha-r6"]
+    branches: ["t3/csi-proof-gha", "t3/csi-proof-gha-r3", "t3/csi-proof-gha-r4", "t3/csi-proof-gha-r5", "t3/csi-proof-gha-r6", "t3/csi-proof-gha-r6p"]
 permissions:
   contents: read
 concurrency:
@@ -206,14 +206,17 @@ jobs:
           set -uo pipefail
           python3 -I - res/csi-proof-neg/cases.txt,res/csi-reboot-neg/cases.txt,res/csi-updown-neg/cases.txt res/csi-proof-pos/cases.txt,res/csi-reboot-pos/cases.txt,res/csi-updown-pos/cases.txt wf/.github/csi-proof/expected.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
+          TAGS = {}
           def load(ps):
               d = {}
               for p in ps.split(","):
                   try:
                       for l in open(p):
-                          f = l.split(None, 3)
+                          f = l.split(None, 4)
                           if len(f) >= 3 and f[0] == "CASE":
                               d[f[1]] = f[2]
+                              if len(f) >= 4 and f[3].startswith("["):
+                                  TAGS.setdefault(f[1], f[3])
                   except OSError:
                       pass
               return d
@@ -221,12 +224,20 @@ jobs:
           exp = [l.split()[1] for l in open(sys.argv[3]) if l.strip() and not l.startswith("#")]
           for c in exp:
               neg.setdefault(c, "MISSING"); pos.setdefault(c, "MISSING")
-          print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
+          print("| case | ledger id | neg | pos (fix) | pair |\n|---|---|---|---|---|")
+          rows = []
           bad = 0
           for c in sorted(set(neg) | set(pos)):
               n, p = neg.get(c, "-"), pos.get(c, "-")
+              if p == "INFO" or c.endswith("_info"):
+                  print(f"| {c} | - | {n} | {p} | INFO |"); continue
               v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
               bad += p != "PASS"
-              print(f"| {c} | {n} | {p} | {v} |")
+              t = TAGS.get(c, "[parity]"); rows.append((t, n, p))
+              print(f"| {c} | {t} | {n} | {p} | {v} |")
+          print("\n| ledger id | cases | NEG PASS | POS PASS |\n|---|---|---|---|")
+          for t in sorted({r[0] for r in rows}):
+              sel = [r for r in rows if r[0] == t]
+              print(f"| {t} | {len(sel)} | {sum(r[1] == 'PASS' for r in sel)} | {sum(r[2] == 'PASS' for r in sel)} |")
           sys.exit(1 if bad or not pos else 0)
           PY
