@@ -324,6 +324,14 @@ impl CsiPluginRegistry {
     /// instance whose socket is gone were dropped. From then on the
     /// registry is the complete set of live drivers (consumers may remove
     /// what it no longer lists). Idempotent; never reset.
+    ///
+    /// This fence gates only that pruning of names the registry does not
+    /// list (F-321 r7, R6-1): writes a registration in hand drives (and
+    /// the removal of its own immutable predecessor), a built-in driver's
+    /// publication from its known state, and removals of names a consumer
+    /// positively knows are absent (a candidate it refused, or whose
+    /// registration failed partway or expired) need not wait for it, as
+    /// on the upstream kubelet.
     pub fn mark_initial_scan_complete(&self) {
         self.inner.initial_scan.send_replace(true);
     }
