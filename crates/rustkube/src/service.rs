@@ -29,9 +29,18 @@
 //! token `[a-z0-9]{6}.[a-z0-9]{16}` to a `0600` file, add
 //! `bootstrap-token-file: PATH` to [`CONFIG_FILE`] (the server's
 //! `--bootstrap-token-file`, one token per line) and restart `rustkube`; the
-//! worker needs that token (in its `0600` `--token-file`, or
-//! `$RUSTKUBE_JOIN_TOKEN` at install time) and the server's cluster CA
+//! worker needs that token in a `0600` root-owned `--token-file` (A2-7:
+//! never on a command line; `sudo RUSTKUBE_JOIN_TOKEN=… rustkube …` would
+//! put it in sudo's argv, so `$RUSTKUBE_JOIN_TOKEN` is only for a shell
+//! that already is root) and the server's cluster CA
 //! (`/var/lib/rustkube/pki/ca.crt` by default) as `--ca-cert`.
+//!
+//! ```text
+//! sudo install -d -m 0700 /etc/rustkube/agent
+//! sudo sh -c 'umask 077; cat >/etc/rustkube/agent/join-token'   # paste ID.SECRET, Ctrl-D
+//! sudo rustkube install-service --agent --server https://cp:6443 --ca-cert ca.crt \
+//!      --token-file /etc/rustkube/agent/join-token
+//! ```
 //!
 //! Every unit: `Type=simple` (the server has no `sd_notify`, see
 //! `rustkube features`), `Restart=always`, `Delegate=yes` (cgroup v2),
@@ -52,7 +61,7 @@
 //! own node is refused next to an agent (two kubelets on one host).
 
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -137,14 +146,16 @@ HA voter). KillMode follows `rustkube features`.
 Bootstrap token: there is no `rustkube token create`. On the control plane put
 a token [a-z0-9]{6}.[a-z0-9]{16} in a 0600 file, add `bootstrap-token-file: PATH`
 to /etc/rustkube/config.yaml and restart rustkube. On the worker, put the same
-token in --token-file (0600) or set $RUSTKUBE_JOIN_TOKEN when installing.
+token in a 0600 root-owned --token-file, never on a command line:
+  sudo install -d -m 0700 /etc/rustkube/agent
+  sudo sh -c 'umask 077; cat >/etc/rustkube/agent/join-token'   # paste, Ctrl-D
 
 options:
   --agent             install the agent units instead of the server unit
   --server URL        control-plane API URL for --agent (https://HOST:PORT; alias --join)
   --ca-cert PATH      the server's cluster CA (its /var/lib/rustkube/pki/ca.crt)
-  --token-file PATH   bootstrap token file, 0600 (default: /etc/rustkube/agent/join-token,
-                      written from $RUSTKUBE_JOIN_TOKEN when that is set)
+  --token-file PATH   bootstrap token file, 0600 and owned by root
+                      (default: /etc/rustkube/agent/join-token)
   --node-name NAME    Node name (default: this host's lowercased hostname)
   --data-dir DIR      agent state root, also the runtime's log/volume root
                       (default: /var/lib/rustkube-agent)
@@ -254,10 +265,27 @@ fn host_node_name() -> Result<String, String> {
     Ok(name)
 }
 
+/// `true` for an absolute path in normal form, as the node runtime requires
+/// of its roots (`rustkube_rt::ids::is_normalized_absolute`, A2-9): no `.`
+/// or `..` segment, no empty segment (`//`, a trailing `/`), not `/`.
+#[must_use]
+pub fn is_normal_abs_path(s: &str) -> bool {
+    s.strip_prefix('/').is_some_and(|rest| {
+        rest.split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+    })
+}
+
 fn plain_abs_path<'a>(flag: &str, p: &'a Path) -> Result<&'a str, String> {
     p.to_str()
-        .filter(|s| unit_safe(s) && p.is_absolute())
-        .ok_or_else(|| format!("{flag} {} must be an absolute plain path", p.display()))
+        .filter(|s| unit_safe(s) && is_normal_abs_path(s))
+        .ok_or_else(|| {
+            format!(
+                "{flag} {} must be an absolute plain path in normal form (no `.`, `..`, \
+                 `//` or trailing `/`)",
+                p.display()
+            )
+        })
 }
 
 /// The agent's bootstrap kubeconfig: `server`, `certificate-authority`
@@ -340,10 +368,7 @@ pub fn render(
     bin: &Path,
     detach_adopt: bool,
 ) -> Result<Vec<(&'static str, String)>, String> {
-    let b = bin
-        .to_str()
-        .filter(|s| unit_safe(s) && bin.is_absolute())
-        .ok_or_else(|| format!("--bin {} must be an absolute plain path", bin.display()))?;
+    let b = plain_abs_path("--bin", bin)?;
     let kill = kill_mode(detach_adopt);
     match mode {
         Mode::Server => Ok(vec![(
@@ -375,6 +400,11 @@ pub fn render(
                     "--data-dir {data} is the server's data dir: give the agent its own"
                 ));
             }
+            let rt_args = format!(
+                "--anchor {AGENT_ANCHOR} --run-dir {AGENT_RUN_DIR} --launch {b} --log-root \
+                 {data}/logs --volume-root {data}/kubelet/pods --cgroup-parent {AGENT_CGROUP_PARENT}"
+            );
+            check_rt_args(&rt_args)?;
             let rt = format!(
                 "{}\
                  [Unit]\n\
@@ -386,7 +416,7 @@ pub fn render(
                  EnvironmentFile=-{AGENT_ENV_FILE}\n\
                  ExecStartPre=/bin/mkdir -p -m 0700 {AGENT_RUN_DIR}\n\
                  ExecStartPre=/bin/mkdir -p {AGENT_CGROUP_PARENT} {data}/logs {data}/kubelet/pods\n\
-                 ExecStart={b} __anchor --socket {AGENT_ANCHOR} -- {b} __rt --anchor {AGENT_ANCHOR} --run-dir {AGENT_RUN_DIR} --launch {b} --log-root {data}/logs --volume-root {data}/kubelet/pods --cgroup-parent {AGENT_CGROUP_PARENT}\n\
+                 ExecStart={b} __anchor --socket {AGENT_ANCHOR} -- {b} __rt {rt_args}\n\
                  {}",
                 header(AGENT_RT_UNIT),
                 // The agent's standalone runtime has no adopt path (the
@@ -416,6 +446,19 @@ pub fn render(
             Ok(vec![(AGENT_RT_UNIT, rt), (AGENT_UNIT, agent)])
         }
     }
+}
+
+/// Checks the agent runtime unit's `rustkube __rt` arguments with the
+/// runtime's own parser (A2-9), so a unit the runtime would refuse at
+/// every start (and restart forever) is never installed.
+fn check_rt_args(rt_args: &str) -> Result<(), String> {
+    let argv = rt_args
+        .split_whitespace()
+        .map(std::ffi::OsString::from)
+        .collect();
+    rustkube_rt::rt::RtConfig::parse(argv, 1)
+        .map(drop)
+        .map_err(|e| format!("the agent runtime would refuse its unit's arguments: {e}"))
 }
 
 #[derive(Default)]
@@ -462,7 +505,7 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
             "--bootstrap-token" => {
                 return Err(
                     "--bootstrap-token would put the secret on a command line: put it in a \
-                     0600 --token-file (or $RUSTKUBE_JOIN_TOKEN while installing)"
+                     0600 root-owned --token-file"
                         .to_owned(),
                 );
             }
@@ -702,42 +745,85 @@ fn agent_join(a: &Args) -> Result<Option<AgentJoin>, String> {
 }
 
 /// Writes an agent install's files: `token` (when given) to
-/// `join.token_file` (`0600`), the `--ca-cert` copy to `ca_dst` (`0644`) and
-/// [`bootstrap_kubeconfig`] to `kubeconfig_dst` (`0600`). `true` when a
-/// valid, owner-only token file is in place afterwards.
+/// `join.token_file` (`0600`), the `--ca-cert` certificates to `ca_dst`
+/// (`0644`) and [`bootstrap_kubeconfig`] to `kubeconfig_dst` (`0600`). `true`
+/// when a valid token file owned by this (root) user is in place afterwards.
+///
+/// Every file and the directories it creates belong to the installing user
+/// (root): an existing directory that holds them must be owned by it and
+/// not group/other-writable (A2-10). The CA copy holds only the validated
+/// certificate blocks, re-encoded, never other input bytes (A2-8), and is
+/// rewritten that way even when `--ca-cert` already is `ca_dst`.
 ///
 /// # Errors
-/// An invalid token or CA, a group/other-accessible token file, or I/O.
+/// An invalid token or CA (a private key in it included), a token file
+/// that is not owner-only or not ours, an unsafe directory, or I/O.
 fn write_agent_files(
     join: &AgentJoin,
     token: Option<&str>,
     ca_dst: &Path,
     kubeconfig_dst: &Path,
 ) -> Result<bool, String> {
-    let ca = read_ca_pem(&join.ca_cert)?;
+    let owner = rustix::process::geteuid().as_raw();
+    let in_place = (join.ca_cert == ca_dst).then_some(owner);
+    let ca = read_ca_pem(&join.ca_cert, in_place)?;
     let kubeconfig = bootstrap_kubeconfig(join)?;
     if let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) {
         check_token(token).map_err(|e| format!("{JOIN_TOKEN_ENV}: {e}"))?;
-        mkdir_parent(&join.token_file)?;
+        managed_parent(&join.token_file, owner)?;
         write_atomic(&join.token_file, format!("{token}\n").as_bytes(), 0o600)?;
     }
-    let have_token = check_token_file(&join.token_file)?;
-    mkdir_parent(ca_dst)?;
-    if join.ca_cert != ca_dst {
-        write_atomic(ca_dst, &ca, 0o644)?;
-    }
-    mkdir_parent(kubeconfig_dst)?;
+    let have_token = check_token_file(&join.token_file, owner)?;
+    managed_parent(ca_dst, owner)?;
+    write_atomic(ca_dst, ca.as_bytes(), 0o644)?;
+    managed_parent(kubeconfig_dst, owner)?;
     write_atomic(kubeconfig_dst, kubeconfig.as_bytes(), 0o600)?;
     Ok(have_token)
 }
 
-fn mkdir_parent(path: &Path) -> Result<(), String> {
-    match path.parent() {
-        Some(dir) => {
-            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))
-        }
-        None => Ok(()),
+/// Creates `path`'s parent directory (`0755`) when missing and checks it:
+/// a real directory (no symlink) owned by `owner`, not group/other-writable.
+fn managed_parent(path: &Path, owner: u32) -> Result<(), String> {
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "{} must be a directory, not a symlink",
+            dir.display()
+        ));
     }
+    owned_safe(
+        &dir.display().to_string(),
+        meta.uid(),
+        meta.mode(),
+        owner,
+        0o022,
+    )
+}
+
+/// `Ok` when `uid` is `owner` and `mode` has none of the `forbidden` bits.
+fn owned_safe(what: &str, uid: u32, mode: u32, owner: u32, forbidden: u32) -> Result<(), String> {
+    if uid != owner {
+        return Err(format!(
+            "{what} is owned by uid {uid}, not by uid {owner} (root): chown it or pick another path"
+        ));
+    }
+    if mode & forbidden != 0 {
+        return Err(format!(
+            "{what} has mode {:04o}: it must not be {} (chmod {:04o})",
+            mode & 0o7777,
+            if forbidden == 0o022 {
+                "group/other-writable"
+            } else {
+                "accessible by group/other"
+            },
+            mode & 0o7777 & !forbidden
+        ));
+    }
+    Ok(())
 }
 
 /// A bootstrap token `[a-z0-9]{6}.[a-z0-9]{16}`.
@@ -747,13 +833,13 @@ fn check_token(token: &str) -> Result<(), String> {
         .map_err(|e| format!("not a bootstrap token ID.SECRET: {e}"))
 }
 
-/// `false` when `path` does not exist; `true` for an owner-only regular
-/// file holding one bootstrap token.
+/// `false` when `path` does not exist; `true` for a regular file owned by
+/// `owner` with mode `0600` or `0400` holding one bootstrap token.
 ///
 /// # Errors
-/// A symlink, a non-regular or group/other-accessible file, or no valid
-/// token in it.
-fn check_token_file(path: &Path) -> Result<bool, String> {
+/// A symlink, a non-regular file, another owner, any other mode, or no
+/// valid token in it.
+fn check_token_file(path: &Path, owner: u32) -> Result<bool, String> {
     let shown = path.display();
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -765,9 +851,17 @@ fn check_token_file(path: &Path) -> Result<bool, String> {
             "--token-file {shown} must be a small regular file (no symlink)"
         ));
     }
-    if meta.permissions().mode() & 0o077 != 0 {
+    owned_safe(
+        &format!("--token-file {shown}"),
+        meta.uid(),
+        meta.mode(),
+        owner,
+        0o077,
+    )?;
+    if !matches!(meta.mode() & 0o7777, 0o600 | 0o400) {
         return Err(format!(
-            "--token-file {shown} must not be accessible by group/other (chmod 600)"
+            "--token-file {shown} has mode {:04o}: use 0600 (or 0400)",
+            meta.mode() & 0o7777
         ));
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("--token-file {shown}: {e}"))?;
@@ -775,21 +869,64 @@ fn check_token_file(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The `--ca-cert` PEM, checked to hold at least one certificate.
-fn read_ca_pem(path: &Path) -> Result<Vec<u8>, String> {
+/// The `--ca-cert` certificates, re-encoded as PEM (only the validated
+/// `CERTIFICATE` blocks, A2-8). Input with any other PEM block (a private
+/// key above all) is refused before anything is written. `in_place`: the
+/// file already is the managed copy, so it must belong to that uid and not
+/// be group/other-writable (A2-10).
+fn read_ca_pem(path: &Path, in_place: Option<u32>) -> Result<String, String> {
     let shown = path.display();
+    if let Some(owner) = in_place {
+        let meta =
+            std::fs::symlink_metadata(path).map_err(|e| format!("--ca-cert {shown}: {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "--ca-cert {shown} must be a regular file (no symlink)"
+            ));
+        }
+        owned_safe(
+            &format!("--ca-cert {shown}"),
+            meta.uid(),
+            meta.mode(),
+            owner,
+            0o022,
+        )?;
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("--ca-cert {shown}: {e}"))?;
     let text = core::str::from_utf8(&bytes)
         .map_err(|e| format!("--ca-cert {shown} is not a PEM file: {e}"))?;
-    let ders = rk_authn::decode_pem_all(text, "CERTIFICATE")
-        .map_err(|e| format!("--ca-cert {shown}: {e}"))?;
+    ca_certificates_pem(text).map_err(|e| format!("--ca-cert {shown}: {e}"))
+}
+
+/// The certificates of a CA PEM `text`, re-encoded (see [`read_ca_pem`]).
+fn ca_certificates_pem(text: &str) -> Result<String, String> {
+    for line in text.lines().map(str::trim) {
+        if let Some(label) = line
+            .strip_prefix("-----BEGIN ")
+            .and_then(|l| l.strip_suffix("-----"))
+        {
+            if label != "CERTIFICATE" {
+                let what = if label.contains("PRIVATE KEY") {
+                    "a private key"
+                } else {
+                    "a non-certificate block"
+                };
+                return Err(format!(
+                    "holds {what} ({label}): give a file with only the CA certificate(s)"
+                ));
+            }
+        }
+    }
+    let ders = rk_authn::decode_pem_all(text, "CERTIFICATE").map_err(|e| e.to_string())?;
     if ders.is_empty() {
-        return Err(format!("--ca-cert {shown} holds no CERTIFICATE"));
+        return Err("holds no CERTIFICATE".to_owned());
     }
+    let mut pem = String::new();
     for d in &ders {
-        rk_authn::parse_certificate(d).map_err(|e| format!("--ca-cert {shown}: {e}"))?;
+        rk_authn::parse_certificate(d).map_err(|e| e.to_string())?;
+        pem.push_str(&rk_authn::encode_pem("CERTIFICATE", d));
     }
-    Ok(bytes)
+    Ok(pem)
 }
 
 /// The bootstrap token environment variable `install-service --agent`
@@ -1123,21 +1260,52 @@ mod tests {
         assert!(auth.contains(JOIN_TOKEN_FILE), "{auth}");
     }
 
-    #[test]
-    fn agent_files_have_owner_only_secrets() {
+    struct AgentFixture {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        ca: rk_authn::ClusterCa,
+        j: AgentJoin,
+        ca_dst: PathBuf,
+        kc_dst: PathBuf,
+    }
+
+    fn agent_fixture() -> AgentFixture {
         let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
         let ca = rk_authn::ClusterCa::generate(
             &rk_authn::CaBootstrapConfig::default(),
             &rk_authn::SystemClock,
         )
         .unwrap();
-        let src = tmp.path().join("ca-src.crt");
+        let src = root.join("ca-src.crt");
         std::fs::write(&src, ca.cert_pem()).unwrap();
         let mut j = join("https://cp.example:6443");
         j.ca_cert = src;
-        j.token_file = tmp.path().join("etc/join-token");
-        let (ca_dst, kc_dst) = (tmp.path().join("etc/ca.crt"), tmp.path().join("etc/kc"));
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        j.token_file = root.join("etc/join-token");
+        AgentFixture {
+            ca_dst: root.join("etc/ca.crt"),
+            kc_dst: root.join("etc/kc"),
+            _tmp: tmp,
+            root,
+            ca,
+            j,
+        }
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn agent_files_have_owner_only_secrets() {
+        let AgentFixture {
+            ca,
+            j,
+            ca_dst,
+            kc_dst,
+            root,
+            _tmp,
+        } = agent_fixture();
 
         // No token yet: written, but only a joined node can start.
         assert!(!write_agent_files(&j, None, &ca_dst, &kc_dst).unwrap());
@@ -1164,11 +1332,139 @@ mod tests {
         assert!(write_agent_files(&j, Some("hunter2"), &ca_dst, &kc_dst).is_err());
         std::fs::set_permissions(&j.token_file, std::fs::Permissions::from_mode(0o644)).unwrap();
         let e = write_agent_files(&j, None, &ca_dst, &kc_dst).unwrap_err();
-        assert!(e.contains("chmod 600"), "{e}");
-        // A --ca-cert that holds no certificate is refused.
+        assert!(e.contains("chmod 0600"), "{e}");
+        // A2-10: an owner-only mode other than 0600/0400 is refused too.
+        std::fs::set_permissions(&j.token_file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let e = write_agent_files(&j, None, &ca_dst, &kc_dst).unwrap_err();
+        assert!(e.contains("use 0600"), "{e}");
+        std::fs::set_permissions(&j.token_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(write_agent_files(&j, None, &ca_dst, &kc_dst).unwrap());
         std::fs::set_permissions(&j.token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // A symlinked token file is refused.
+        let link = root.join("etc/token-link");
+        std::os::unix::fs::symlink(&j.token_file, &link).unwrap();
+        let mut linked = j.clone();
+        linked.token_file = link;
+        assert!(write_agent_files(&linked, None, &ca_dst, &kc_dst).is_err());
+    }
+
+    /// A2-8 / A2-10: the CA copy, the in-place CA and managed directories.
+    #[test]
+    fn ca_copy_holds_only_validated_certificates() {
+        let AgentFixture {
+            ca,
+            j,
+            ca_dst,
+            kc_dst,
+            root,
+            _tmp,
+        } = agent_fixture();
+        assert!(!write_agent_files(&j, None, &ca_dst, &kc_dst).unwrap());
+        // A combined certificate + private key PEM is refused before
+        // anything is written; the CA copy never holds non-certificate bytes.
+        let before = std::fs::read(&ca_dst).unwrap();
+        // Built at run time: no key-shaped literal in the source.
+        let label = ["PRIVATE", "KEY"].join(" ");
+        let key =
+            format!("-----BEGIN {label}-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END {label}-----\n");
+        for combined in [
+            format!("{}{key}", ca.cert_pem()),
+            format!("{key}{}", ca.cert_pem()),
+            format!(
+                "{}{}",
+                ca.cert_pem(),
+                key.replace(&label, &format!("EC {label}"))
+            ),
+        ] {
+            std::fs::write(&j.ca_cert, &combined).unwrap();
+            let e = write_agent_files(&j, None, &ca_dst, &kc_dst).unwrap_err();
+            assert!(e.contains("private key"), "{e}");
+            assert_eq!(std::fs::read(&ca_dst).unwrap(), before);
+        }
+        // Text around the certificate is dropped from the copy.
+        std::fs::write(&j.ca_cert, format!("subject=cluster-ca\n{}", ca.cert_pem())).unwrap();
+        assert!(write_agent_files(&j, None, &ca_dst, &kc_dst).unwrap());
+        assert_eq!(std::fs::read_to_string(&ca_dst).unwrap(), ca.cert_pem());
+        // Same-path reinstall (--ca-cert IS the managed copy): validated and
+        // rewritten, refused when others may write it.
+        let mut same = j.clone();
+        same.ca_cert = ca_dst.clone();
+        std::fs::write(&ca_dst, format!("# note\n{}", ca.cert_pem())).unwrap();
+        assert!(write_agent_files(&same, None, &ca_dst, &kc_dst).unwrap());
+        assert_eq!(std::fs::read_to_string(&ca_dst).unwrap(), ca.cert_pem());
+        assert_eq!(mode(&ca_dst), 0o644);
+        std::fs::set_permissions(&ca_dst, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let e = write_agent_files(&same, None, &ca_dst, &kc_dst).unwrap_err();
+        assert!(e.contains("group/other-writable"), "{e}");
+        std::fs::set_permissions(&ca_dst, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // A group/other-writable managed directory is refused.
+        std::fs::set_permissions(root.join("etc"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let e = write_agent_files(&j, None, &ca_dst, &kc_dst).unwrap_err();
+        assert!(e.contains("group/other-writable"), "{e}");
+        std::fs::set_permissions(root.join("etc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A --ca-cert that holds no certificate is refused.
         std::fs::write(&j.ca_cert, "not a pem").unwrap();
         assert!(write_agent_files(&j, None, &ca_dst, &kc_dst).is_err());
+    }
+
+    /// A2-10: managed files and the directories holding them belong to the
+    /// installing user (root); another owner is refused whatever the mode.
+    #[test]
+    fn foreign_owners_are_refused() {
+        assert!(owned_safe("f", 0, 0o100_600, 0, 0o077).is_ok());
+        let e = owned_safe("f", 1000, 0o100_600, 0, 0o077).unwrap_err();
+        assert!(e.contains("uid 1000") && e.contains("root"), "{e}");
+        assert!(owned_safe("d", 0, 0o040_755, 0, 0o022).is_ok());
+        assert!(owned_safe("d", 0, 0o040_775, 0, 0o022).is_err());
+        assert!(owned_safe("d", 0, 0o040_757, 0, 0o022).is_err());
+    }
+
+    /// A2-9: the runtime unit's `rustkube __rt` arguments parse with the
+    /// real runtime parser, and agent paths the runtime would refuse (so
+    /// the unit would restart forever) are refused at install time.
+    #[test]
+    fn rt_execstart_parses_with_the_real_rt_parser() {
+        for data in [AGENT_DATA_DIR, "/srv/rk-worker", "/data/w1"] {
+            let mut j = join("https://10.0.0.5:6443");
+            j.data_dir = PathBuf::from(data);
+            let u = agent_units(&j);
+            let exec = lines(&u[0].1)
+                .into_iter()
+                .find_map(|l| l.strip_prefix("ExecStart="))
+                .expect("ExecStart")
+                .to_owned();
+            let words: Vec<&str> = exec.split_whitespace().collect();
+            assert_eq!(
+                words.get(..5),
+                Some(&[DEFAULT_BIN, "__anchor", "--socket", AGENT_ANCHOR, "--"][..]),
+                "{exec}"
+            );
+            assert_eq!(words.get(5..7), Some(&[DEFAULT_BIN, "__rt"][..]), "{exec}");
+            let argv = words[7..].iter().map(std::ffi::OsString::from).collect();
+            let cfg = rustkube_rt::rt::RtConfig::parse(argv, 1).unwrap();
+            assert_eq!(cfg.run_dir, Path::new(AGENT_RUN_DIR));
+            assert_eq!(cfg.cgroup_parent, Path::new(AGENT_CGROUP_PARENT));
+            assert_eq!(cfg.log_root, Path::new(data).join("logs"));
+            assert_eq!(
+                cfg.volume_root.as_deref(),
+                Some(Path::new(data).join("kubelet/pods").as_path())
+            );
+        }
+        for bad in [
+            "/srv/./worker",
+            "/srv/old/../worker",
+            "/srv//worker",
+            "/srv/worker/",
+            "/",
+        ] {
+            let mut j = join("https://10.0.0.5:6443");
+            j.data_dir = PathBuf::from(bad);
+            let e = render(&Mode::Agent(j), Path::new(DEFAULT_BIN), false).unwrap_err();
+            assert!(e.contains("normal form"), "{bad}: {e}");
+            assert!(!is_normal_abs_path(bad), "{bad}");
+        }
+        assert!(render(&Mode::Server, Path::new("/usr/local/./bin/rustkube"), false).is_err());
+        assert!(check_rt_args("--anchor a --run-dir /run/x --volume-root /srv/../x").is_err());
     }
 
     #[test]
