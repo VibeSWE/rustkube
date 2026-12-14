@@ -1198,6 +1198,23 @@ async fn reconcile_node_spec<C: RkClient>(
         else {
             return false;
         };
+        // F-326 D3/D4: a member Node naming no range gets a block computed
+        // from ONE fresh snapshot of every Node (occupancy rebuilt from
+        // scratch, plus this instance's assignments in flight), and is
+        // written from that same snapshot under its resourceVersion: a
+        // conflict releases the block and recomputes from a new snapshot.
+        let needs_block =
+            |n: &Node| is_member && n.spec.pod_cidr.is_empty() && n.spec.pod_cidrs.is_empty();
+        if needs_block(&node.0) {
+            let Ok(snapshot) = ipam.refresh(client, ctx).await else {
+                return false;
+            };
+            let Some(current) = snapshot.into_iter().find(|n| n.metadata.name == node_name) else {
+                // Deleted since the GET.
+                return true;
+            };
+            node.0 = current;
+        }
 
         let reachable = match check_grace {
             Some(grace) => match heartbeat_fresh(client, ctx, tracker, &node.0, grace).await {
@@ -1212,65 +1229,30 @@ async fn reconcile_node_spec<C: RkClient>(
             (NodeHealthOwner::NodeLifecycle, None) => TaintPass::None,
         };
 
-        // Node IPAM (F-326 D2: one primary rule, `spec.podCIDRs[0]` else
-        // `spec.podCIDR`): a member Node keeps the range(s) it already
-        // names (recorded so no block of them is handed out again) or,
-        // naming none, gets the lowest free block. Disagreeing fields are
-        // refused for this Node alone (reported, never rewritten); its
-        // other spec passes still apply.
-        let assign = if is_member {
-            assign_pod_cidr(ipam, &node.0)
+        // A Node that names any range keeps it (never rewritten, even when
+        // its fields disagree: the snapshot reports that); its other spec
+        // passes still apply.
+        let assign = if needs_block(&node.0) {
+            ipam.allocate(node_name)
         } else {
             None
         };
         if !apply_node_spec_pass(&mut node.0, assign.as_deref(), is_member, pass) {
             return true;
         }
-        match client
+        let written = client
             .update_typed(ctx, &Typed(node.0), &UpdateOptions::default())
-            .await
-        {
+            .await;
+        if written.is_err() && assign.is_some() {
+            ipam.with(|a| a.release_pending(node_name));
+        }
+        match written {
             Err(e) if e.is_conflict() => {}
             Ok(_) => return true,
             Err(_) => return false,
         }
     }
     false
-}
-
-/// F-326 D2: the block to assign `node` (a member Node): `None` when it
-/// already names a range (recorded via
-/// [`crate::node_ipam::NodeCidrAllocator::observe_node`]) or has
-/// disagreeing pod CIDR fields (also reported, never repaired), else the
-/// lowest free block.
-fn assign_pod_cidr(ipam: &SharedIpam, node: &Node) -> Option<String> {
-    ipam.with(|a| {
-        if let Err((scalar, first)) = crate::node_ipam::node_primary_pod_cidr(node) {
-            a.report_inconsistent(&node.metadata.name, scalar, first);
-        }
-        match a.observe_node(node) {
-            Some(_) => None,
-            None => a.allocate(&node.metadata.name),
-        }
-    })
-}
-
-/// Node IPAM seeding, before any block is assigned: records every member
-/// Node's existing pod CIDRs, oldest first (F-326 D2: its primary,
-/// `spec.podCIDRs[0]` else `spec.podCIDR`, and every other range it
-/// names, [`crate::node_ipam::NodeCidrAllocator::observe_node`]).
-fn seed_ipam(ipam: &SharedIpam, mut members: Vec<Arc<NodeObj>>) {
-    members.sort_by(|a, b| {
-        a.0.metadata
-            .creation_timestamp
-            .cmp(&b.0.metadata.creation_timestamp)
-            .then_with(|| a.0.metadata.name.cmp(&b.0.metadata.name))
-    });
-    ipam.with(|a| {
-        for n in &members {
-            let _seen = a.observe_node(&n.0);
-        }
-    });
 }
 
 /// Node names one Node informer event queues for reconciliation. A deletion
@@ -1286,6 +1268,15 @@ fn node_event_names(tracker: &HeartbeatTracker, ev: &InformerEvent<NodeObj>) -> 
             Vec::new()
         }
     }
+}
+
+/// F-326 (d): re-derives the occupancy (and its overlap and inconsistency
+/// reports) from the synced informer store after a batch, so a range a
+/// third party wrote after an allocation's snapshot is reported on the
+/// Nodes involved. The controller's own allocations never rely on it: each
+/// LISTs afresh ([`SharedIpam::refresh`]).
+fn resync_ipam(ipam: &SharedIpam, nodes: &[Arc<NodeObj>]) {
+    ipam.with(|a| a.resync(nodes.iter().map(|n| &n.0)));
 }
 
 /// Frees a deleted Node's pod CIDR block unless a Node of that name
@@ -1495,15 +1486,29 @@ pub async fn run_node_controller_with_join<C>(
 
     let tracker = HeartbeatTracker::default();
     let mut init_ok = true;
-    let mut members = node_inf.lister().snapshot().list_all();
-    members.retain(|n| lease_grace.is_some() || n.0.metadata.name == local_node_name);
-    seed_ipam(&ipam, members);
-    for node in node_inf.lister().snapshot().list_all() {
+    // F-326 D3/D4: seed from and iterate ONE fresh snapshot of every Node
+    // (members or not: every named range is occupied).
+    let names: Vec<String> = match ipam.refresh(&client, &ctx).await {
+        Ok(nodes) => nodes.into_iter().map(|n| n.metadata.name).collect(),
+        Err(e) => {
+            log::error(
+                "node-controller",
+                "start_failed",
+                format!("error={}", log::quote_value(&format!("list nodes: {e}"))),
+            );
+            if let Some(tx) = initial_reconcile_tx.take() {
+                let _sent = tx.send(false);
+            }
+            handle.shutdown_and_join().await;
+            return;
+        }
+    };
+    for name in names {
         if !reconcile_node(
             &client,
             &ctx,
             &tracker,
-            &node.0.metadata.name,
+            &name,
             &local_node_name,
             &ipam,
             lease_grace,
@@ -1515,10 +1520,7 @@ pub async fn run_node_controller_with_join<C>(
             log::error(
                 "node-controller",
                 "reconcile_failed",
-                format!(
-                    "phase=initial node={}",
-                    log::quote_value(&node.0.metadata.name)
-                ),
+                format!("phase=initial node={}", log::quote_value(&name)),
             );
             init_ok = false;
         }
@@ -1530,6 +1532,7 @@ pub async fn run_node_controller_with_join<C>(
         handle.shutdown_and_join().await;
         return;
     }
+    resync_ipam(&ipam, &node_inf.lister().snapshot().list_all());
     post_ipam_reports(&client, &ctx, &ipam).await;
     log::info(
         "node-controller",
@@ -1582,6 +1585,7 @@ pub async fn run_node_controller_with_join<C>(
                 );
             }
         }
+        resync_ipam(&ipam, &node_inf.lister().snapshot().list_all());
         post_ipam_reports(&client, &ctx, &ipam).await;
     }
     handle.shutdown_and_join().await;
@@ -3682,11 +3686,9 @@ mod publisher_certify_tests {
 
 #[cfg(test)]
 mod imported_pod_cidr_tests {
-    //! F-326 D2: imported Nodes may carry `spec.podCIDRs` alone. The node
-    //! controller reserves every Node's primary (`spec.podCIDRs[0]`, else
-    //! `spec.podCIDR`) and every other range it names before assigning any
-    //! block, never rewrites a list, and refuses disagreeing fields for that
-    //! Node alone.
+    //! F-326: every allocation computes occupancy from one fresh snapshot of
+    //! ALL Nodes (every named IPv4 range, masked), never rewrites a list,
+    //! and refuses disagreeing fields for that Node alone.
     use rk_kubelet::clock::SystemClock;
     use rk_kubelet::fake::FakeApiServer;
 
@@ -3702,20 +3704,38 @@ mod imported_pod_cidr_tests {
         n
     }
 
-    async fn spec_of(api: &FakeApiServer, name: &str) -> (String, Vec<String>) {
+    fn policy() -> NodeCidrPolicy {
+        NodeCidrPolicy::new("10.244.0.0/16".parse().unwrap(), 24).unwrap()
+    }
+
+    fn spec_of(api: &FakeApiServer, name: &str) -> (String, Vec<String>) {
+        let n = api.get::<Node>("", name).unwrap();
+        (n.spec.pod_cidr.clone(), n.spec.pod_cidrs.clone())
+    }
+
+    fn block(c: &str) -> (String, Vec<String>) {
+        (c.to_owned(), vec![c.to_owned()])
+    }
+
+    async fn reconcile(api: &FakeApiServer, ipam: &SharedIpam, name: &str, join: bool) -> bool {
         let ctx = RequestContext::new(node_controller_identity());
-        let n = api
-            .get_typed::<NodeObj>(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
-            .await
-            .unwrap();
-        (n.0.spec.pod_cidr.clone(), n.0.spec.pod_cidrs.clone())
+        Box::pin(reconcile_node_spec(
+            api,
+            &ctx,
+            &HeartbeatTracker::default(),
+            name,
+            "cp",
+            ipam,
+            join,
+            NodeHealthOwner::NodeLifecycle,
+            None,
+        ))
+        .await
     }
 
     #[tokio::test]
     async fn list_only_nodes_keep_their_lists_and_new_nodes_never_overlap() {
-        let ctx = RequestContext::new(node_controller_identity());
         let api = FakeApiServer::new(Arc::new(SystemClock));
-        // Imported (oldest first), then a fresh Node naming no range.
         let imported = [
             node("a-single", 1, "", &["10.244.0.0/24"]),
             node("b-dual", 2, "", &["10.244.1.0/24", "fd00:1::/64"]),
@@ -3723,24 +3743,14 @@ mod imported_pod_cidr_tests {
             node("d-v6first", 4, "", &["fd00:3::/64", "10.244.3.0/24"]),
             node("e-bad", 5, "10.244.4.0/24", &["10.244.5.0/24"]),
         ];
-        let mut stored = Vec::new();
-        for n in imported.iter().cloned() {
-            stored.push(Arc::new(
-                api.create_typed(&ctx, &Typed(n), &CreateOptions::default())
-                    .await
-                    .unwrap(),
-            ));
+        for n in imported
+            .iter()
+            .chain(&[node("f-new", 6, "", &[]), node("g-new", 7, "", &[])])
+        {
+            api.create(n).unwrap();
         }
-        for n in [node("f-new", 6, "", &[]), node("g-new", 7, "", &[])] {
-            api.create_typed(&ctx, &Typed(n), &CreateOptions::default())
-                .await
-                .unwrap();
-        }
-        let ipam =
-            SharedIpam::new(NodeCidrPolicy::new("10.244.0.0/16".parse().unwrap(), 24).unwrap());
-        seed_ipam(&ipam, stored);
-        // Every Node reconciles (none fails: the inconsistent one is
-        // refused, not an error), in the controller's arbitrary order.
+        // A fresh allocator: nothing is seeded; each allocation LISTs.
+        let ipam = SharedIpam::new(policy());
         for name in [
             "g-new",
             "e-bad",
@@ -3750,45 +3760,14 @@ mod imported_pod_cidr_tests {
             "d-v6first",
             "c-k3s",
         ] {
-            assert!(
-                Box::pin(reconcile_node_spec(
-                    &api,
-                    &ctx,
-                    &HeartbeatTracker::default(),
-                    name,
-                    "cp",
-                    &ipam,
-                    true,
-                    NodeHealthOwner::NodeLifecycle,
-                    None,
-                ))
-                .await,
-                "{name}"
-            );
+            assert!(reconcile(&api, &ipam, name, true).await, "{name}");
         }
-        // Imported Nodes: both fields exactly as stored (never rewritten).
         for n in &imported {
-            assert_eq!(
-                spec_of(&api, &n.metadata.name).await,
-                (n.spec.pod_cidr.clone(), n.spec.pod_cidrs.clone()),
-                "{}",
-                n.metadata.name
-            );
+            let want = (n.spec.pod_cidr.clone(), n.spec.pod_cidrs.clone());
+            assert_eq!(spec_of(&api, &n.metadata.name), want, "{}", n.metadata.name);
         }
-        // New Nodes: the lowest blocks no imported Node names (0..=5 are
-        // taken: a list-only primary, a secondary IPv4 entry and both
-        // ranges of the inconsistent Node), one each.
-        let g = spec_of(&api, "g-new").await;
-        let f = spec_of(&api, "f-new").await;
-        assert_eq!(
-            g,
-            ("10.244.6.0/24".to_owned(), vec!["10.244.6.0/24".to_owned()])
-        );
-        assert_eq!(
-            f,
-            ("10.244.7.0/24".to_owned(), vec!["10.244.7.0/24".to_owned()])
-        );
-        // The inconsistent Node is reported once, by name.
+        assert_eq!(spec_of(&api, "g-new"), block("10.244.6.0/24"));
+        assert_eq!(spec_of(&api, "f-new"), block("10.244.7.0/24"));
         let reports = ipam.with(crate::node_ipam::NodeCidrAllocator::take_reports);
         let bad: Vec<_> = reports
             .iter()
@@ -3802,27 +3781,41 @@ mod imported_pod_cidr_tests {
             bad[0].message
         );
         // A re-run is stable: nothing new is assigned or reported.
-        for name in ["e-bad", "f-new", "b-dual"] {
-            assert!(
-                Box::pin(reconcile_node_spec(
-                    &api,
-                    &ctx,
-                    &HeartbeatTracker::default(),
-                    name,
-                    "cp",
-                    &ipam,
-                    true,
-                    NodeHealthOwner::NodeLifecycle,
-                    None,
-                ))
-                .await
-            );
+        for name in ["e-bad", "f-new", "b-dual", "h-new"] {
+            if name == "h-new" {
+                api.create(&node(name, 8, "", &[])).unwrap();
+            }
+            assert!(reconcile(&api, &ipam, name, true).await);
         }
-        assert_eq!(spec_of(&api, "f-new").await, f);
+        assert_eq!(spec_of(&api, "f-new"), block("10.244.7.0/24"));
+        assert_eq!(spec_of(&api, "h-new"), block("10.244.8.0/24"));
         assert!(
             ipam.with(crate::node_ipam::NodeCidrAllocator::take_reports)
                 .is_empty()
         );
+    }
+
+    /// F-326 D4: without agent join only the local Node is a member, but
+    /// every persisted Node's ranges are occupied (a renamed or imported
+    /// one included), so the local Node gets a disjoint block.
+    #[tokio::test]
+    async fn non_member_nodes_still_occupy_their_ranges() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("old-cp", 1, "10.244.0.0/24", &["10.244.0.0/24"]))
+            .unwrap();
+        api.create(&node("imported", 2, "", &["10.244.1.3/24"]))
+            .unwrap();
+        api.create(&node("cp", 3, "", &[])).unwrap();
+        let ipam = SharedIpam::new(policy());
+        for name in ["imported", "old-cp", "cp"] {
+            assert!(reconcile(&api, &ipam, name, false).await, "{name}");
+        }
+        assert_eq!(spec_of(&api, "cp"), block("10.244.2.0/24"));
+        assert_eq!(
+            spec_of(&api, "imported").1,
+            vec!["10.244.1.3/24".to_owned()]
+        );
+        assert_eq!(ipam.with(|a| a.claim_problem("cp")), None);
     }
 
     #[test]
