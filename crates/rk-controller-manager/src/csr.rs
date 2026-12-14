@@ -2088,7 +2088,23 @@ pub fn sign_request_at(
         }
     }
     .with_csr_usages(&csr.spec.usages);
-    match ca.sign_spki(&spec, &parsed.spki_der, clock) {
+    let signed = if signer == SIGNER_KUBE_APISERVER_CLIENT {
+        // Upstream `PermissiveSigningPolicy.apply`: `!now.Before(signerNotAfter)`
+        // is a signing error (retried), judged on the same clock sample the
+        // certificate is then issued at, so a leaf clipped to an expiring CA
+        // is never issued.
+        let now = clock.now_unix_secs();
+        if now >= ca.not_after_unix() {
+            return SignOutcome::Retry(format!(
+                "signing failed: the signer has expired: notAfter={}",
+                ca.not_after_unix()
+            ));
+        }
+        ca.sign_spki(&spec, &parsed.spki_der, &rk_authn::FixedClock::new(now))
+    } else {
+        ca.sign_spki(&spec, &parsed.spki_der, clock)
+    };
+    match signed {
         Ok(issued) => SignOutcome::Issued {
             pem: issued.cert_pem,
             not_after_unix: issued.not_after_unix,
@@ -2637,6 +2653,12 @@ impl CsrRetryQueue {
             .insert(name.to_owned(), (now + delay, failures));
     }
 
+    /// Forgets `name` and its failure count (the request was deleted, so a
+    /// new request reusing the name starts afresh).
+    pub fn forget(&mut self, name: &str) {
+        self.entries.remove(name);
+    }
+
     /// When the earliest retry is due, if any.
     #[must_use]
     pub fn next_due(&self) -> Option<tokio::time::Instant> {
@@ -2929,7 +2951,10 @@ pub async fn run_csr_controller<C>(
             ev = events.recv() => match ev {
                 Some(InformerEvent::Added(c) | InformerEvent::Resync(c)) => Some(c.0.metadata.name.clone()),
                 Some(InformerEvent::Modified { new, .. }) => Some(new.0.metadata.name.clone()),
-                Some(InformerEvent::Deleted(_)) => None,
+                Some(InformerEvent::Deleted(c)) => {
+                    queue.forget(&c.0.metadata.name);
+                    None
+                }
                 None => break,
             },
             () = sleep_until_due(queue.next_due()) => {
@@ -3612,6 +3637,37 @@ mod tests {
         ));
     }
 
+    /// RC16FB-01-J: the client signer issues until the second before the CA
+    /// expires (the leaf clipped to the CA), and at and after the CA's
+    /// `notAfter` returns a retryable signing error instead of an expiring
+    /// certificate (upstream `!now.Before(signerNotAfter)`).
+    #[test]
+    fn rc17_fb01j_client_signer_retries_at_and_after_ca_expiry() {
+        let t0 = unix_now();
+        let ca = ClusterCa::generate(
+            &CaBootstrapConfig::default(),
+            &rk_authn::FixedClock::new(t0),
+        )
+        .unwrap();
+        let end = ca.not_after_unix();
+        let subject =
+            rk_authn::encode_subject_name("alice", &[], &rk_authn::SubjectAttributes::default());
+        let c = client_request(&subject, &[]);
+        let cfg = CsrControllerConfig::default();
+        match sign_request_at(&ca, &c, &cfg, &rk_authn::FixedClock::new(end - 1)) {
+            SignOutcome::Issued { not_after_unix, .. } => assert_eq!(not_after_unix, end),
+            other => panic!("one second before expiry is signed: {other:?}"),
+        }
+        for at in [end, end + 1] {
+            let out = sign_request_at(&ca, &c, &cfg, &rk_authn::FixedClock::new(at));
+            assert!(
+                matches!(out, SignOutcome::Retry(ref m) if m.contains("the signer has expired")),
+                "at {} the signer has expired: {out:?}",
+                at - end
+            );
+        }
+    }
+
     /// RC16FB-01-F: a SAN-only request with an empty subject is signed with
     /// an empty subject and a CRITICAL subjectAltName (Go
     /// `buildCertExtensions`, RFC 5280 4.2.1.6).
@@ -3688,6 +3744,20 @@ mod tests {
         assert_eq!(q.next_due(), None);
         q.record("r", ReconcileOutcome::SigningRetry, now);
         assert_eq!(q.next_due(), Some(now + ms(200)));
+
+        // RC16FB-01-L: a request deleted at the 1000 s cap is forgotten; a
+        // new request reusing the name starts at 200 ms, and another due
+        // request keeps its own schedule.
+        for _ in 0..16 {
+            q.record("r", ReconcileOutcome::SigningRetry, now);
+        }
+        q.record("o", ReconcileOutcome::Retry, now);
+        assert_eq!(q.next_due(), Some(now + CSR_RETRY_INTERVAL));
+        q.forget("r");
+        q.record("r", ReconcileOutcome::SigningRetry, now);
+        assert_eq!(q.next_due(), Some(now + ms(200)));
+        advance(CSR_RETRY_INTERVAL).await;
+        assert_eq!(q.due(Instant::now()), ["o", "r"]);
     }
 
     /// RC16FB-01: an approved `kubernetes.io/kube-apiserver-client` request
