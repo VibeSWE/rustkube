@@ -32,6 +32,7 @@ use rk_wire::{
 
 use crate::aggregated::{self, Root, RootChoice};
 use crate::auth::{AuthzAttributes, check};
+use crate::delete_flow::Deadline;
 use crate::discovery::{self, Health};
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
@@ -2908,7 +2909,11 @@ where
         let opts = delete_options(c.req, c.q())?;
         let mut w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
         w.options = ClientOptions::Delete(&opts);
-        match self.delete::<K>(ns, c.name(), &opts, &w).await? {
+        let deadline = Deadline::named_delete(c.q().timeout);
+        match self
+            .delete_until::<K>(ns, c.name(), &opts, &w, deadline)
+            .await?
+        {
             DeleteOutcome::Deleted(o) if !K::DEF.return_deleted => {
                 status_reply(n, c.pretty(n), 200, &deleted_status(&o))
             }
@@ -2941,7 +2946,10 @@ where
         let opts = delete_options(c.req, c.q())?;
         let mut w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
         w.options = ClientOptions::DeleteCollection(&opts);
-        let (meta, mut items) = self.delete_collection::<K>(ns, &list, &opts, &w).await?;
+        let deadline = Deadline::request(c.q().timeout);
+        let (meta, mut items) = self
+            .delete_collection_until::<K>(ns, &list, &opts, &w, deadline)
+            .await?;
         items.iter_mut().for_each(clear_type_meta);
         self.items_reply(c, n, meta, items)
     }
