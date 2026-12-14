@@ -8,7 +8,7 @@
 name: dp-proof
 on:
   push:
-    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5", "t3/dp-proof-gha-r6", "t3/dp-proof-gha-r7", "t3/dp-proof-gha-r8", "t3/dp-proof-gha-r9", "t3/dp-proof-gha-r9b", "t3/dp-proof-gha-r9-shake", "t3/dp-proof-gha-r9c", "t3/dp-proof-gha-r9p", "t3/dp-proof-gha-r10", "t3/dp-proof-gha-r11"]
+    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5", "t3/dp-proof-gha-r6", "t3/dp-proof-gha-r7", "t3/dp-proof-gha-r8", "t3/dp-proof-gha-r9", "t3/dp-proof-gha-r9b", "t3/dp-proof-gha-r9-shake", "t3/dp-proof-gha-r9c", "t3/dp-proof-gha-r9p", "t3/dp-proof-gha-r10", "t3/dp-proof-gha-r11", "t3/dp-proof-gha-r12"]
 permissions:
   contents: read
 concurrency:
@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg, neg9, pos]   # r12: neg9 = the r9 head, a second NEG for RC16FC-07-R9-1
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -102,7 +102,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg, neg9, pos]
     runs-on: ubuntu-24.04
     timeout-minutes: 220
     steps:
@@ -198,7 +198,7 @@ jobs:
       - name: Pair verdict
         run: |
           set -uo pipefail
-          python3 -I - res/dp-proof-neg/cases.txt res/dp-proof-pos/cases.txt res/dp-proof-kind/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/dp-proof-neg/cases.txt res/dp-proof-pos/cases.txt res/dp-proof-kind/cases.txt res/dp-proof-neg9/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           def load(p):
               d = {}
@@ -211,25 +211,26 @@ jobs:
               except OSError:
                   pass
               return d
-          neg, pos, kind = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
+          neg, pos, kind, neg9 = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3]), load(sys.argv[4])
           # r9 (counted): RustKube's surviving UDP conntrack role set == the kind v1.37.3 oracle's, per scenario and mode;
           # expected in POS, a missing one counts as a POS failure
           R9 = ["r9_" + x for x in ("restart_no_udp_slice_down restart_udp_slice_down service_only_change_live "
                 "endpoint_removed_live endpoint_removed_down service_emptied_live service_emptied_down "
                 "nodeport_backend_changed_live nodeport_backend_changed_down").split()]
-          print("| case | tag | neg (pre-fix) | pos (fix) | pair |\n|---|---|---|---|---|")
+          print("| case | tag | neg (r11) | neg9 (r9) | pos (fix) | pair |\n|---|---|---|---|---|---|")
           bad = 0; per = {}
           for c in sorted(set(neg) | set(pos) | set(R9)):
               (n, tn, gn), (p, tp, gp) = neg.get(c, ("-", "-", False)), pos.get(c, ("-", "-", False))
+              n9 = neg9.get(c, ("-",))[0]
               tag = tp if tp != "-" else tn
               guard = gp or gn or c.endswith("_removes")  # coordinator guards + removal paths: NEG PASS expected, never proof
               if c.endswith("_info") or c.endswith("_gap") or "INFO" in (n, p):  # reported only (gaps, r7/r8 semantics, ...)
-                  print(f"| {c} | {tag} | {n} | {p} | INFO |"); continue
-              v = ("GUARD OK (not counted)" if guard else "PROVEN" if n == "FAIL" else "NOT DISCRIMINATING") if p == "PASS" else \
+                  print(f"| {c} | {tag} | {n} | {n9} | {p} | INFO |"); continue
+              v = ("GUARD OK (not counted)" if guard else "PROVEN (r11 NEG)" if n == "FAIL" else "PROVEN (r9 NEG only)" if n9 == "FAIL" else "NOT DISCRIMINATING") if p == "PASS" else \
                   ("POS MISSING" if p == "-" else "POS FAIL")
               bad += p != "PASS"
-              if not guard: per.setdefault(tag, []).append(f"{c}: NEG {n} / POS {p}")
-              print(f"| {c} | {tag} | {n} | {p} | {v} |")
+              if not guard: per.setdefault(tag, []).append(f"{c}: NEG r11 {n} / NEG r9 {n9} / POS {p}")
+              print(f"| {c} | {tag} | {n} | {n9} | {p} | {v} |")
           print("\n| ledger id (counted, guards excluded) | NEG / POS per case |\n|---|---|")
           for k in sorted(per):
               print(f"| {k} | " + "; ".join(per[k]) + " |")

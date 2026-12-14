@@ -53,7 +53,7 @@
 set -euo pipefail
 B=$1; O=$2; B2=${3:-$1}; B16=${4:-$1}   # <rc16-bin-dir>: the rollback target bytes (R4-5)
 # r10 (coordinator 2026-12-14): r9x_extip_port_eq_other_nodeport_live_kept [RC16FC-07-R9-1] and
-#   r9x_reject_only_local_vip_serving_nodeport_live_kept [RC16FC-07-R9-2]: a live UDP session survives an agent restart (no
+#   r9x_reject_only_local_vip_serving_nodeport_live_info (R9-2, r12: [parity] INFO, upstream deletes): a live UDP session survives an agent restart (no
 #   conntrack DESTROY) while a stale NodePort entry on the same port (reply from no endpoint) is deleted (guard sub-check).
 #   Judged against the live-VIP requirement, no kind comparison (upstream's port-only rule deletes both). LB ingress leg not run.
 R9K=${5:-}   # the kind oracle's r9 role sets (r9_kind.sh); missing = every r9 case FAILs "no kind oracle record"
@@ -69,10 +69,13 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/dp.log"; }
 declare -A TAG=([r9_restart_udp_slice_down]="[RC16FC-07-R8-2]" [r9_endpoint_removed_live]="[RC16FC-07-R8-1]"
   [r9_endpoint_removed_down]="[RC16FC-07-R8-1]" [r9_service_emptied_live]="[RC16FC-07-R8-3]" [r9_nodeport_backend_changed_live]="[RC16FC-07-R8-6]"
   [r9_nodeport_backend_changed_down]="[RC16FC-07-R8-7]"
-  [r9x_extip_port_eq_other_nodeport_live_kept]="[RC16FC-07-R9-1]" [r9x_reject_only_local_vip_serving_nodeport_live_kept]="[RC16FC-07-R9-2]"
+  [r9x_extip_port_eq_other_nodeport_live_kept]="[RC16FC-07-R9-1]"
   [r56_large_first_sync]="[RC16FC-07-R10-3]" [r56_large_readyz]="[RC16FC-07-R10-3]" [r56_large_stop]="[RC16FC-07-R10-3]"
   [r9_r10_shared_np_extip_withdrawn_live]="[RC16FC-07-R10-1]" [r9_r10_np_no_serving_entry_live]="[RC16FC-07-R10-2]"
-  [r11_nonlocal_extip_last_endpoint_withdrawn_cleared]="[RC16FC-07-R10-1]" [r9_r10_local_shared_np_extip_withdrawn_live]="[RC16FC-07-R10-1]")
+  [r11_nonlocal_extip_last_endpoint_withdrawn_cleared]="[RC16FC-07-R10-1]" [r9_r10_local_shared_np_extip_withdrawn_live]="[RC16FC-07-R10-1]"
+  [r12_r11_1_pna_dr_first_udp]="[RC16FC-07-R11-1]" [r12_r11_1_pna_dr_first_tcp]="[RC16FC-07-R11-1]" [r12_r11_1_pna_rep_first_udp]="[RC16FC-07-R11-1]"
+  [r12_r11_1_pna_rep_first_tcp]="[RC16FC-07-R11-1]" [r12_r9_1_extip_agent_live_kept]="[RC16FC-07-R9-1]" [r12_r9_1_lb_agent_live_kept]="[RC16FC-07-R9-1]"
+  [r12_r9_1_extip_server_live_kept]="[RC16FC-07-R9-1]" [r12_r9_1_lb_server_live_kept]="[RC16FC-07-R9-1]")
 GUARDS=" r9_restart_no_udp_slice_down r9_service_only_change_live r9_service_emptied_down udp_reject_vip_nodeport_collision udp_disable_reenable_reconciles live_anchor_death_removes agent_fake_runtime_proxy_removes server_stop_runtime_removes rollback_rc16_proxy_off rollback_rc16_proxy_on_after_reboot "
 case_line() { # id PASS|FAIL text; with CASE_INFO set (the superseded r7/r8 semantics) the line is INFO, never counted
   local t="${TAG[$1]:-[parity]}"; [ "${GUARDS/ $1 /}" != "$GUARDS" ] && t="[parity] guard"
@@ -86,11 +89,11 @@ BUSY="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e6
 log "[0] stage $(sha256sum "$B/rustkube" | cut -c1-16) (upgrade bytes $(sha256sum "$B2/rustkube" | cut -c1-16)) on rkA, rkB"
 tar -C "$B" -czf "$O/.b1.tgz" . ; tar -C "$B2" -czf "$O/.b2.tgz" . ; tar -C "$B16" -czf "$O/.b16.tgz" .
 for n in rkA rkB; do
-  scp -q "${SSHO[@]}" "$O/.b1.tgz" "$O/.b2.tgz" "$O/.b16.tgz" "$H/two_node_cluster.py" "$HERE/node_helper.py" "$HERE/udp_flow.py" "$n:/var/tmp/" || die "scp $n"
+  scp -q "${SSHO[@]}" "$O/.b1.tgz" "$O/.b2.tgz" "$O/.b16.tgz" "$H/two_node_cluster.py" "$HERE/node_helper.py" "$HERE/udp_flow.py" "$HERE/tcp_once.py" "$n:/var/tmp/" || die "scp $n"
   on "$n" "set -e; sudo -n rm -rf /opt/rk-dp $T; sudo -n mkdir -p $P $P2 $P16 $C $T
     sudo -n tar -xzf /var/tmp/.b1.tgz -C $P; sudo -n tar -xzf /var/tmp/.b2.tgz -C $P2; sudo -n tar -xzf /var/tmp/.b16.tgz -C $P16; sudo -n chown -R root:root /opt/rk-dp
     (cd $P && sha256sum -c --quiet SHA256SUMS); (cd $P2 && sha256sum -c --quiet SHA256SUMS); (cd $P16 && sha256sum -c --quiet SHA256SUMS)
-    sudo -n cp /var/tmp/two_node_cluster.py /var/tmp/node_helper.py /var/tmp/udp_flow.py $T/
+    sudo -n cp /var/tmp/two_node_cluster.py /var/tmp/node_helper.py /var/tmp/udp_flow.py /var/tmp/tcp_once.py $T/
     f() { curl -fsSL --retry 3 -o \"\$3\" \"\$1\" && echo \"\$2  \$3\" | sha256sum -c --quiet -; }
     f https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl 9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c /var/tmp/kubectl
     f https://github.com/containernetworking/plugins/releases/download/v1.9.0/cni-plugins-linux-amd64-v1.9.0.tgz 58c03705426e929658f45a851df15a86d06ef680cacbf3f2dc127731ca265c28 /var/tmp/cni.tgz
@@ -505,16 +508,16 @@ for _ in $(seq 1 150); do n=$(date +%s); read -r oa fa < <(counts a $((n-10)) "$
 log "[4i] r5: UDP conntrack reconciled like upstream CleanStaleEntries, on the real kernel (RC16FC-07-R4-1..5)"
 on rkB "command -v conntrack >/dev/null || sudo -n apt-get install -y -q conntrack >/dev/null" || true
 BIP=$WKIP
-ctlog_start() { on rkB "sudo -n rm -f /var/tmp/rkdp-ct-$1.log; sudo -n setsid stdbuf -oL conntrack -E -e DESTROY -o timestamp ${2:-} >/var/tmp/rkdp-ct-$1.log 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkdp-ct-$1.pid >/dev/null"; }
-ctlog_stop() { on rkB "sudo -n kill \$(cat /var/tmp/rkdp-ct-$1.pid) 2>/dev/null; sleep 1; cat /var/tmp/rkdp-ct-$1.log" >"$O/conntrack-$1.log" 2>&1 || true; }
-flow_start() { on rkB "sudo -n rm -f /var/tmp/rkdp-f$1.log; sudo -n setsid python3 $T/udp_flow.py $2 $1 loop ${3:-5353} ${4:-} >/var/tmp/rkdp-f$1.log 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkdp-f$1.pid >/dev/null"; }
-flow_stop() { on rkB "sudo -n kill \$(cat /var/tmp/rkdp-f$1.pid) 2>/dev/null; cat /var/tmp/rkdp-f$1.log" >"$O/udp-flow-$1.log" 2>&1 || true; }
+ctlog_start() { on "${FN:-rkB}" "sudo -n rm -f /var/tmp/rkdp-ct-$1.log; sudo -n setsid stdbuf -oL conntrack -E -e DESTROY -o timestamp ${2:-} >/var/tmp/rkdp-ct-$1.log 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkdp-ct-$1.pid >/dev/null"; }
+ctlog_stop() { on "${FN:-rkB}" "sudo -n kill \$(cat /var/tmp/rkdp-ct-$1.pid) 2>/dev/null; sleep 1; cat /var/tmp/rkdp-ct-$1.log" >"$O/conntrack-$1.log" 2>&1 || true; }
+flow_start() { on "${FN:-rkB}" "sudo -n rm -f /var/tmp/rkdp-f$1.log; sudo -n setsid python3 $T/udp_flow.py $2 $1 loop ${3:-5353} ${4:-} >/var/tmp/rkdp-f$1.log 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkdp-f$1.pid >/dev/null"; }
+flow_stop() { on "${FN:-rkB}" "sudo -n kill \$(cat /var/tmp/rkdp-f$1.pid) 2>/dev/null; cat /var/tmp/rkdp-f$1.log" >"$O/udp-flow-$1.log" 2>&1 || true; }
 destroys() { # log sport [from to] -> DESTROY lines for that source port inside [from, to] (conntrack -o timestamp: [epoch.usec])
   awk -v sp="sport=$2 " -v a="${3:-0}" -v b="${4:-9999999999}" 'index($0, sp) {t=$1; gsub(/[][]/, "", t); if (t + 0 >= a && t + 0 <= b) n++} END {print n + 0}' "$O/conntrack-$1.log"; }
 answers() { # sport want from to -> "want other noanswer"
   awk -v w="$2" -v a="$3" -v b="$4" '$1>=a && $1<=b {if ($2==w) x++; else if ($2=="T") t++; else o++} END {print x + 0, o + 0, t + 0}' "$O/udp-flow-$1.log"; }
 translated() { # sport -> conntrack entries of that UDP source port whose reply source differs from the original destination
-  on rkB "sudo -n conntrack -L -p udp --orig-port-src $1 2>/dev/null" | awk '{n=0; for (i=1;i<=NF;i++) if ($i ~ /^dst=/ && !d) d=substr($i,5); else if ($i ~ /^src=/) {n++; if (n==2) r=substr($i,5)}; if (d && r && d!=r) c++; d=""; r=""} END {print c + 0}'; }
+  on "${FN:-rkB}" "sudo -n conntrack -L -p udp --orig-port-src $1 2>/dev/null" | awk '{n=0; for (i=1;i<=NF;i++) if ($i ~ /^dst=/ && !d) d=substr($i,5); else if ($i ~ /^src=/) {n++; if (n==2) r=substr($i,5)}; if (d && r && d!=r) c++; d=""; r=""} END {print c + 0}'; }
 podip() { k get pod "$1" -n rkdp -o 'jsonpath={.status.podIP}' 2>/dev/null; }
 ka <<EOF
 apiVersion: v1
@@ -705,7 +708,7 @@ reject_collision_case || true
 # requirement (not kind: upstream's port-only rule deletes both). One agent restart (an otherwise unchanged restart runs
 # the first full cleanup); guards: a stale NodePort entry per port (reply from no endpoint) must still be deleted.
 NP3=31553; NP4=31554; E3=10.77.0.209; R9X_FAKE=10.244.1.250
-r9x_present() { on rkB "sudo -n conntrack -L -p udp --orig-port-src $1 2>/dev/null | grep -c . || true"; }
+r9x_present() { on "${FN:-rkB}" "sudo -n conntrack -L -p udp --orig-port-src $1 2>/dev/null | grep -c . || true"; }
 r9x_cases() {
   ka <<EOF
 apiVersion: v1
@@ -767,8 +770,9 @@ EOF
     fi
     if [ "$ok2" = yes ]; then
       local w2="live flow 40104 -> $WKIP:$NP4 served by rkdp-r92np's NodePort (r92-b; entries before $l4) beside the reject-only ExternalIP rkdp-r92rj ($WKIP:$NP4, no slice); agent restart: DESTROY for 40104: $d4; last 10 s r92-b=$x4 other=$o4 none=$t4; guard: stale NodePort entry 40106 ($WKIP:$NP4 reply $R9X_FAKE) $i6 -> $s6"
-      if [ "$d4" -eq 0 ] && [ "$x4" -ge 5 ] && [ "$o4" -eq 0 ] && [ "${i6:-0}" -ge 1 ] && [ "${s6:-1}" -eq 0 ]; then case_line r9x_reject_only_local_vip_serving_nodeport_live_kept PASS "$w2"
-      else case_line r9x_reject_only_local_vip_serving_nodeport_live_kept FAIL "$w2 (want no DESTROY for the live NodePort flow, the guard entry deleted)"; fi
+      # r12 ruling (coordinator): R9-2 is upstream parity (cleanup.go deletes this flow); reported only, never counted
+      local k2=deleted; [ "$d4" -eq 0 ] && [ "$x4" -ge 5 ] && [ "$o4" -eq 0 ] && k2=kept
+      case_line r9x_reject_only_local_vip_serving_nodeport_live_info INFO "[parity] R9-2 not counted (upstream deletes): flow $k2; $w2"
     fi
   fi
   k delete svc -n rkdp rkdp-r91np rkdp-r91x rkdp-r92np rkdp-r92rj --wait=false >/dev/null 2>&1 || true
@@ -853,6 +857,162 @@ EOF2
   k delete svc -n rkdp rkdp-r11lx rkdp-r11lnp --wait=false >/dev/null 2>&1 || true; k delete pod -n rkdp r11-l --wait=false >/dev/null 2>&1 || true
 }
 r11_local_extip_case || true
+
+# r12 (coordinator 2026-12-14, FC-07 r12 READY cff59b47f): counted R11-1 + R9-1 legs.
+# [RC16FC-07-R11-1] publishNotReadyAddresses reuse: a selectorless Service (publishNotReadyAddresses: true, TCP + UDP)
+#   with two slices for ONE address: a draining copy (ready, serving, terminating) and its replacement (ready, not serving,
+#   not terminating), in both slice orders (name order = creation order: draining first / replacement first). Upstream
+#   (endpointslicecache.go duplicate resolution, topology.go IsReady) keeps the replacement and routes it: the ClusterIP
+#   answers from the pod over TCP and UDP. Probed from the joined agent rkB.
+# [RC16FC-07-R9-1] an ExternalIP and a LoadBalancer ingress (foreign class, status set by hand) that translate a live UDP
+#   session on port P keep it across a proxy restart while another Service's NodePort P serves a different backend on the
+#   same node; guard: a stale NodePort entry on <node IP>:P (reply from no endpoint) is still deleted. Legs: the joined
+#   agent rkB (agent restart) and the server node rkA (single-node proxy, server restart).
+R111_POD=r111
+r12_r111_cases() {
+  local ok=yes cip dip du dt why sv first
+  ka <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $R111_POD, namespace: rkdp, labels: {app: rkdp-r111}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["sh", "-c", "udpsvd 0 5353 echo r111 & exec tcpsvd 0 5353 echo r111"]}]}
+EOF
+  for _ in $(seq 1 60); do [ "$(k get pod $R111_POD -n rkdp -o 'jsonpath={.status.phase}' 2>/dev/null)" = Running ] && [ -n "$(podip $R111_POD)" ] && break; sleep 2; done
+  dip=$(podip $R111_POD); sleep 3
+  du=$(on rkB "python3 $T/udp_flow.py $dip 40300 once 5353" 2>&1 | tail -1); dt=$(on rkB "python3 $T/tcp_once.py $dip 5353" 2>&1 | tail -1)
+  if [ "$du" != r111 ] || [ "$dt" != r111 ]; then
+    for sv in dr_first rep_first; do for pr in udp tcp; do
+      case_line "r12_r11_1_pna_${sv}_${pr}_info" INFO "NOT_COVERED: pod-direct control $dip:5353 udp '$du' tcp '$dt' (want r111 for both)"; done; done
+    k delete pod -n rkdp $R111_POD --wait=false >/dev/null 2>&1 || true; return
+  fi
+  for sv in dr_first rep_first; do
+    local s=rkdp-r111-${sv//_/}
+    local dr="{addresses: [\"$dip\"], nodeName: $CP, conditions: {ready: true, serving: true, terminating: true}}"
+    local rp="{addresses: [\"$dip\"], nodeName: $CP, conditions: {ready: true, serving: false, terminating: false}}"
+    local e1=$dr e2=$rp; [ "$sv" = rep_first ] && { e1=$rp; e2=$dr; }
+    ka <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: $s, namespace: rkdp}
+spec: {publishNotReadyAddresses: true, ports: [{name: u, protocol: UDP, port: 53, targetPort: 5353}, {name: t, protocol: TCP, port: 53, targetPort: 5353}]}
+EOF
+    sleep 2
+    ka <<EOF
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata: {name: $s-1, namespace: rkdp, labels: {kubernetes.io/service-name: $s, endpointslice.kubernetes.io/managed-by: rkdp.example/manual}}
+addressType: IPv4
+ports: [{name: u, protocol: UDP, port: 5353}, {name: t, protocol: TCP, port: 5353}]
+endpoints: [$e1]
+EOF
+    sleep 2
+    ka <<EOF
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata: {name: $s-2, namespace: rkdp, labels: {kubernetes.io/service-name: $s, endpointslice.kubernetes.io/managed-by: rkdp.example/manual}}
+addressType: IPv4
+ports: [{name: u, protocol: UDP, port: 5353}, {name: t, protocol: TCP, port: 5353}]
+endpoints: [$e2]
+EOF
+    cip=$(k get svc "$s" -n rkdp -o 'jsonpath={.spec.clusterIP}')
+    local au=T at=T i sp=40301; [ "$sv" = rep_first ] && sp=40311
+    for i in $(seq 1 12); do
+      sleep 2
+      [ "$au" = r111 ] || au=$(on rkB "python3 $T/udp_flow.py $cip $((sp + i % 8)) once 53" 2>&1 | tail -1)
+      [ "$at" = r111 ] || at=$(on rkB "python3 $T/tcp_once.py $cip 53" 2>&1 | tail -1)
+      [ "$au" = r111 ] && [ "$at" = r111 ] && break
+    done
+    first="draining copy (ready, serving, terminating) in $s-1, replacement (ready, not serving, not terminating) in $s-2"
+    [ "$sv" = rep_first ] && first="replacement (ready, not serving, not terminating) in $s-1, draining copy (ready, serving, terminating) in $s-2"
+    why="publishNotReadyAddresses Service $s ClusterIP $cip:53, one address $dip: $first (created in that order); pod-direct control udp/tcp r111"
+    [ "$au" = r111 ] && case_line "r12_r11_1_pna_${sv}_udp" PASS "$why; UDP $cip:53 from rkB answered '$au'" \
+      || case_line "r12_r11_1_pna_${sv}_udp" FAIL "$why; UDP $cip:53 from rkB answered '$au' for 24 s (want r111: the Ready replacement routes, as upstream)"
+    [ "$at" = r111 ] && case_line "r12_r11_1_pna_${sv}_tcp" PASS "$why; TCP $cip:53 from rkB answered '$at'" \
+      || case_line "r12_r11_1_pna_${sv}_tcp" FAIL "$why; TCP $cip:53 from rkB answered '$at' for 24 s (want r111: the Ready replacement routes, as upstream)"
+    k get endpointslices -n rkdp -l "kubernetes.io/service-name=$s" -o yaml >"$O/r12-r111-$sv-slices.yaml" 2>&1 || true
+    k delete svc -n rkdp "$s" --wait=false >/dev/null 2>&1 || true; k delete endpointslice -n rkdp "$s-1" "$s-2" >/dev/null 2>&1 || true
+  done
+  k delete pod -n rkdp $R111_POD --wait=false >/dev/null 2>&1 || true
+}
+log "[4r12a] r12: publishNotReadyAddresses reuse (RC16FC-07-R11-1), TCP + UDP, both slice orders"
+r12_r111_cases || true
+
+r12_r91() { # node role node-ip nodeport extip lbip sport-base suffix
+  local FN=$1 role=$2 nip=$3 np=$4 ex=$5 lb=$6 sb=$7 sfx=$8
+  local a=r12a-$sfx b=r12b-$sfx nps=rkdp-r12np-$sfx xs=rkdp-r12x-$sfx ls=rkdp-r12lb-$sfx where
+  where="joined agent rkB (agent restart)"; [ "$role" = server ] && where="server node rkA (single-node proxy, server restart)"
+  on "$FN" "command -v conntrack >/dev/null || sudo -n apt-get install -y -q conntrack >/dev/null" || true
+  ka <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $a, namespace: rkdp, labels: {app: rkdp-$a}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "$a"]}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: $b, namespace: rkdp, labels: {app: rkdp-$b}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "$b"]}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: $nps, namespace: rkdp}
+spec: {type: NodePort, selector: {app: rkdp-$a}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353, nodePort: $np}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: $xs, namespace: rkdp}
+spec: {selector: {app: rkdp-$b}, externalIPs: [$ex], ports: [{name: u, protocol: UDP, port: $np, targetPort: 5353}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: $ls, namespace: rkdp}
+spec: {type: LoadBalancer, loadBalancerClass: rkdp.example/none, allocateLoadBalancerNodePorts: false, selector: {app: rkdp-$b}, ports: [{name: u, protocol: UDP, port: $np, targetPort: 5353}]}
+EOF
+  k patch svc "$ls" -n rkdp --subresource=status --type=merge -p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$lb\"}]}}}" >/dev/null 2>&1 || true
+  for _ in $(seq 1 60); do [ "$(eps "$nps")" = "$a" ] && [ "$(eps "$xs")" = "$b" ] && [ "$(eps "$ls")" = "$b" ] && break; sleep 2; done
+  sleep 5
+  local pn px pl okx=yes okl=yes ing; ing=$(k get svc "$ls" -n rkdp -o 'jsonpath={.status.loadBalancer.ingress[*].ip}')
+  pn=$(on "$FN" "python3 $T/udp_flow.py $nip $sb once $np" 2>&1 | tail -1)
+  px=$(on "$FN" "python3 $T/udp_flow.py $ex $((sb + 1)) once $np" 2>&1 | tail -1)
+  pl=$(on "$FN" "python3 $T/udp_flow.py $lb $((sb + 2)) once $np" 2>&1 | tail -1)
+  [ "$pn" = "$a" ] && [ "$px" = "$b" ] || okx=no; [ "$pn" = "$a" ] && [ "$pl" = "$b" ] || okl=no
+  [ "$okx" = yes ] || case_line "r12_r9_1_extip_${role}_live_kept_info" INFO "NOT_COVERED ($where): setup answers NodePort $nip:$np '$pn' (want $a), ExternalIP $ex:$np '$px' (want $b)"
+  [ "$okl" = yes ] || case_line "r12_r9_1_lb_${role}_live_kept_info" INFO "NOT_COVERED ($where): setup answers NodePort $nip:$np '$pn' (want $a), LB ingress $lb:$np '$pl' (want $b; status ingress '$ing')"
+  if [ "$okx" = yes ] || [ "$okl" = yes ]; then
+    local fx=$((sb + 3)) fl=$((sb + 4)) gx=$((sb + 5)) gl=$((sb + 6)) R9X_FAKE=10.244.1.250
+    ctlog_start "r12$sfx" "-p udp"; flow_start $fx "$ex" "$np"; flow_start $fl "$lb" "$np"; sleep 6
+    local g; for g in $gx $gl; do
+      on "$FN" "sudo -n conntrack -I -p udp -s $nip -d $nip --sport $g --dport $np -r $R9X_FAKE -q $nip --reply-port-src 5353 --reply-port-dst $g -t 600" >>"$O/dp.log" 2>&1 || true; done
+    local igx igl lx ll tstart tend; igx=$(r9x_present $gx); igl=$(r9x_present $gl); lx=$(r9x_present $fx); ll=$(r9x_present $fl)
+    helper stop "$role" >>"$O/dp.log"; sleep 3; tstart=$(date +%s)
+    if [ "$role" = server ]; then helper start server "${DROP[@]}" >>"$O/dp.log"; ready_all || log "r12: server not ready after its restart"
+    else helper start agent >>"$O/dp.log"; agent_ready || log "r12: agent not Ready after its start"; fi
+    sleep 20; tend=$(date +%s)
+    ctlog_stop "r12$sfx"; flow_stop $fx; flow_stop $fl
+    local sgx sgl dx dl xx ox tx xl ol tl; sgx=$(r9x_present $gx); sgl=$(r9x_present $gl)
+    dx=$(destroys "r12$sfx" $fx $((tstart - 5)) "$tend"); dl=$(destroys "r12$sfx" $fl $((tstart - 5)) "$tend")
+    read -r xx ox tx < <(answers $fx "$b" $((tend - 10)) "$tend"); read -r xl ol tl < <(answers $fl "$b" $((tend - 10)) "$tend")
+    if [ "$okx" = yes ]; then
+      local w="$where: live flow $fx -> ExternalIP $ex:$np ($xs, backend $b; entries before $lx) while $nps's NodePort $np serves $a; restart: DESTROY for $fx: $dx; last 10 s $b=$xx other=$ox none=$tx; guard: stale NodePort entry $gx ($nip:$np reply $R9X_FAKE) $igx -> $sgx"
+      if [ "$dx" -eq 0 ] && [ "$xx" -ge 5 ] && [ "$ox" -eq 0 ] && [ "${igx:-0}" -ge 1 ] && [ "${sgx:-1}" -eq 0 ]; then case_line "r12_r9_1_extip_${role}_live_kept" PASS "$w"
+      else case_line "r12_r9_1_extip_${role}_live_kept" FAIL "$w (want no DESTROY for the live ExternalIP flow, the guard entry deleted)"; fi
+    fi
+    if [ "$okl" = yes ]; then
+      local w="$where: live flow $fl -> LB ingress $lb:$np ($ls, foreign class, backend $b; entries before $ll) while $nps's NodePort $np serves $a; restart: DESTROY for $fl: $dl; last 10 s $b=$xl other=$ol none=$tl; guard: stale NodePort entry $gl ($nip:$np reply $R9X_FAKE) $igl -> $sgl"
+      if [ "$dl" -eq 0 ] && [ "$xl" -ge 5 ] && [ "$ol" -eq 0 ] && [ "${igl:-0}" -ge 1 ] && [ "${sgl:-1}" -eq 0 ]; then case_line "r12_r9_1_lb_${role}_live_kept" PASS "$w"
+      else case_line "r12_r9_1_lb_${role}_live_kept" FAIL "$w (want no DESTROY for the live LB flow, the guard entry deleted)"; fi
+    fi
+  fi
+  k delete svc -n rkdp "$nps" "$xs" "$ls" --wait=false >/dev/null 2>&1 || true
+  k delete pod -n rkdp "$a" "$b" --wait=false >/dev/null 2>&1 || true
+}
+log "[4r12b] r12: ExternalIP / LB live UDP sessions beside a same-port NodePort, joined agent + server node (RC16FC-07-R9-1)"
+R12_SIP=$(k get node "$CP" -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')
+r12_r91 rkB agent "$WKIP" 31561 10.77.0.241 10.77.0.243 40320 ag || true
+r12_r91 rkA server "$R12_SIP" 31562 10.77.0.242 10.77.0.244 40340 sv || true
+echo "CASE r12_r9_1_r11_1_ipv6_gap INFO COVERAGE GAP (not a pass): NOT RUN, IPv4 single-stack venue; the IPv6 R9-1 / R11-1 legs are owed by worker unit/netns tests" | tee -a "$O/cases.txt"
+echo "CASE r12_r9_1_three_voter_ha_worker_info INFO NOT_COVERED: one-server venue; the joined worker leg is rkB of a one-voter cluster, no three-voter HA" | tee -a "$O/cases.txt"
+echo "CASE r12_r11_1_local_itp_info INFO NOT_COVERED: R11-1 is probed with internalTrafficPolicy Cluster only (client on rkB, backend on the server node)" | tee -a "$O/cases.txt"
 
 reenable_case() { # R4: proxy disabled (table retired, the flow untranslated), then re-enabled: its first commit reconciles the flow
   local tre tend have
