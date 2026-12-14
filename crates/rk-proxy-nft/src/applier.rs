@@ -23,7 +23,13 @@ use rk_proxy_model::{
 use crate::backend::{
     CommitStats, DEFAULT_MAX_GENID_RETRIES, NetlinkNftBackend, NftBackend, TableInventory,
 };
-use crate::conntrack::{ConntrackCleaner, UdpRevalidation, UdpStaleFilter};
+use crate::conntrack::{ConntrackCleaner, LocalRouteTable, UdpStaleFilter};
+use crate::dispatch::{NodePortGuard, UdpScope, udp_entry_is_stale};
+
+/// RC16FC-07-R8: the most distinct local route tables an applier keeps between
+/// successful UDP reconciles (`ProxyNftApplier::udp_route_history`); one more
+/// widens the NodePort scope instead of dropping any.
+pub const UDP_ROUTE_HISTORY_CAP: usize = 32;
 pub use crate::error::{ApplyKind, ApplyReport};
 use crate::error::{ERRNO_ENOENT, NftError, NftErrorKind};
 use crate::fwmark::{nft_bitwise_and_params, nft_bitwise_or_params};
@@ -187,6 +193,147 @@ pub fn kept_table_udp_frontends<B: NftBackend + ?Sized>(
         }
     }
     Ok(filter)
+}
+
+/// RC16FC-07-R8: the [`crate::UdpScope`] of the UDP frontends a
+/// kept `inet <table>` translates (every generation present), for the first
+/// reconcile after adoption: each UDP `ip:port` of the single-DNAT map (with
+/// its one backend) and of the Service verdict map, and each UDP NodePort of
+/// the NodePort verdict map at ANY destination, limited to that frontend's
+/// backends (R4-3: the kept table's guard and the node addresses it answered
+/// on are not recorded, and a flow through an address withdrawn while the
+/// proxy was down still reaches its old backend). The verdict stays the
+/// dispatch oracle under the committed model, so this widens what is judged,
+/// not what is deleted; the cost, a documented limit, is that at adoption
+/// another system's same-port translation to one of these backends at a
+/// destination the kept table never served is judged too. A NodePort whose
+/// backends are unknown (below) is instead admitted by `guard` (the CURRENT
+/// configuration's), so an unknown-backend scope never reaches past it. A
+/// verdict-map
+/// frontend's backends are the values of the endpoint maps of the chain it
+/// jumps to (`ep_<suffix>`, `ep_c_<suffix>`, `ep_e_<suffix>` for chain
+/// `svc_<suffix>` or `fw_<suffix>`); a chain with none of them (a table some
+/// other release wrote) scopes any backend. Reject and drop sets never
+/// translate, so they add nothing. An absent table yields an empty scope.
+///
+/// Improves on upstream's cold start (R5-7): the frontends a stopped proxy left
+/// translating are judged even when the current model no longer has them.
+pub fn kept_table_udp_scope<B: NftBackend + ?Sized>(
+    backend: &B,
+    table: &str,
+    guard: &crate::NodePortGuard,
+) -> Result<crate::UdpScope, NftError> {
+    let udp = Protocol::Udp.number();
+    let sets = backend.list_table_objects(table)?.sets;
+    let mut scope = crate::UdpScope::default();
+    let mut chain_backends: BTreeMap<String, Option<Vec<(IpAddr, u16)>>> = BTreeMap::new();
+    for set in &sets {
+        let base = generation_base_name(set);
+        let kind = match base {
+            SET_SVC_DNAT_SINGLE_V4 | SET_SVC_DNAT_SINGLE_V6 => 0,
+            SET_SVC_VMAP_V4 | SET_SVC_VMAP_V6 => 1,
+            SET_NODEPORT_VMAP_V4 => 2,
+            SET_NODEPORT_VMAP_V6 => 3,
+            _ => continue,
+        };
+        for (key, data) in backend.list_set_elems(table, set)? {
+            let backends = match &data {
+                SetElemData::Value(value) => decode_kept_endpoint(value).map(|b| vec![b]),
+                SetElemData::Verdict {
+                    chain: Some(chain), ..
+                } => {
+                    if !chain_backends.contains_key(chain) {
+                        let found = kept_chain_backends(backend, table, &sets, chain)?;
+                        chain_backends.insert(chain.clone(), found);
+                    }
+                    chain_backends.get(chain).cloned().flatten()
+                }
+                _ => continue,
+            };
+            match (kind, key.as_slice()) {
+                (2 | 3, &[proto, 0, 0, 0, p0, p1, 0, 0]) if proto == udp => {
+                    let family = if kind == 3 {
+                        IpFamily::V6
+                    } else {
+                        IpFamily::V4
+                    };
+                    let port = u16::from_be_bytes([p0, p1]);
+                    match backends {
+                        Some(list) => scope.add_node_port_any_destination(family, port, list),
+                        None => scope.add_node_port(family, port, guard.clone(), None::<Vec<_>>),
+                    }
+                }
+                (0 | 1, &[a, b, c, d, proto, 0, 0, 0, p0, p1, 0, 0]) if proto == udp => {
+                    let ip = IpAddr::from([a, b, c, d]);
+                    scope.add_exact(ip, u16::from_be_bytes([p0, p1]), backends);
+                }
+                (0 | 1, key) if key.len() == 24 => {
+                    let (Some(ip), Some(&[proto, 0, 0, 0, p0, p1, 0, 0])) =
+                        (key.first_chunk::<16>(), key.last_chunk::<8>())
+                    else {
+                        continue;
+                    };
+                    if proto == udp {
+                        let ip = IpAddr::from(*ip);
+                        scope.add_exact(ip, u16::from_be_bytes([p0, p1]), backends);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(scope)
+}
+
+/// Backends of a kept verdict-map entry chain (`svc_<suffix>` / `fw_<suffix>`):
+/// the values of its endpoint maps, or `None` when it has none.
+fn kept_chain_backends<B: NftBackend + ?Sized>(
+    backend: &B,
+    table: &str,
+    sets: &[String],
+    chain: &str,
+) -> Result<Option<Vec<(IpAddr, u16)>>, NftError> {
+    let Some(suffix) = chain
+        .strip_prefix("svc_")
+        .or_else(|| chain.strip_prefix("fw_"))
+    else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for map in [
+        format!("ep_{suffix}"),
+        format!("ep_c_{suffix}"),
+        format!("ep_e_{suffix}"),
+    ] {
+        if !sets.contains(&map) {
+            continue;
+        }
+        let list: &mut Vec<(IpAddr, u16)> = found.get_or_insert_with(Vec::new);
+        for (_, data) in backend.list_set_elems(table, &map)? {
+            if let SetElemData::Value(value) = data {
+                list.extend(decode_kept_endpoint(&value));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Decodes an endpoint map value ([`encode_endpoint`] layout).
+fn decode_kept_endpoint(value: &[u8]) -> Option<(IpAddr, u16)> {
+    match value {
+        &[a, b, c, d, p0, p1, 0, 0] => {
+            Some((IpAddr::from([a, b, c, d]), u16::from_be_bytes([p0, p1])))
+        }
+        _ if value.len() == 20 => {
+            let ip = value.first_chunk::<16>()?;
+            let port = value.get(16..18)?;
+            Some((
+                IpAddr::from(*ip),
+                u16::from_be_bytes([*port.first()?, *port.get(1)?]),
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// `base` of a [`generation_object_name`] (`{base}_g{N}` or `base`).
@@ -614,32 +761,39 @@ pub struct ProxyNftApplier<B> {
     cluster_cidrs: Vec<IpCidr>,
     node_port_addresses: Vec<IpAddr>,
     conntrack_cleaner: Option<Box<dyn ConntrackCleaner>>,
-    /// RC16FC-07: the [`UdpReconcileTarget`] of the last committed state,
-    /// `None` before this applier's first commit. R5-1: an apply that fails
-    /// keeps it (a definite failure leaves the old generation live; an
-    /// uncertain or partial one sets `needs_full_resync`, and no reconcile
-    /// runs until a full sync commits and replaces it).
-    udp_committed: Option<UdpReconcileTarget>,
-    /// RC16FC-07-R5-3, R6-2: per family ([`family_index`]), the UDP serving
-    /// endpoints the live conntrack table was last reconciled for; `None`
-    /// until the first reconcile of that family.
-    udp_swept_endpoints: [Option<UdpServingEndpoints>; 2],
-    /// RC16FC-07-R5-3, R6-2: per family, a reconcile is owed, as upstream runs
-    /// it (v1.37.3 nftables/proxier.go:1916-1919 after a sync whose UDP
-    /// endpoints of that family changed, endpointschangetracker.go:202-229):
-    /// set when an apply begins towards serving endpoints other than
-    /// [`Self::udp_swept_endpoints`] (so on every applier's first apply,
-    /// whatever a predecessor left), cleared only by a successful reconcile
-    /// of [`Self::udp_committed`].
-    udp_reconcile_due: [bool; 2],
-    /// RC16FC-07-R6-1: the frontends owed a state-based revalidation
-    /// ([`UdpRevalidation`]), with, for a NodePort, the backends a
-    /// possibly-live model served through it. Added when an apply begins (the
-    /// frontends whose rules differ between the committed model and the
-    /// target; every exact frontend when no model is committed), so an
-    /// uncertain or failed attempt leaves its obligation; cleared only by a
-    /// successful revalidation against the committed model.
-    udp_revalidate: BTreeMap<UdpFrontend, BTreeSet<(IpAddr, u16)>>,
+    /// RC16FC-07-R8: the UDP projection ([`udp_projection`]) of the last
+    /// committed model, `None` before this applier's first commit (or after
+    /// its table was forgotten). R5-1: an apply that fails keeps it (a
+    /// definite failure leaves the old generation live; an uncertain one sets
+    /// `needs_full_resync`, and no reconcile runs until a full sync commits).
+    udp_committed: Option<ProxyState>,
+    /// RC16FC-07-R8: a UDP conntrack reconcile is owed. Set when a change of
+    /// the UDP projection commits or may have committed (an uncertain
+    /// cutover), on this applier's first commit (adoption) and when the table
+    /// is forgotten; cleared only by a complete successful dump and judgement
+    /// of every family in [`Self::udp_scope`] against the committed model.
+    udp_owed: bool,
+    /// RC16FC-07-R8: the union of the [`UdpScope`] of every model that was or
+    /// may have been live since the last successful reconcile (the committed
+    /// one before each change, each committed or possibly committed target,
+    /// and at adoption the kept table's frontends: [`kept_table_udp_scope`]).
+    /// A target whose apply failed before any cutover could expose it adds
+    /// nothing (R7-5).
+    udp_scope: UdpScope,
+    /// RC16FC-07-R8 (R4-3): every distinct local route table read since the
+    /// last successful reconcile, starting with the one that reconcile used
+    /// (reset to just the current read on each success). An entry's NodePort
+    /// destination is in scope when it was local in any of them, so a flow
+    /// through a node address withdrawn before the model change is still
+    /// judged. At most [`UDP_ROUTE_HISTORY_CAP`] tables; see
+    /// [`Self::udp_route_history_overflow`].
+    udp_route_history: Vec<LocalRouteTable>,
+    /// RC16FC-07-R8: a route table did not fit in
+    /// [`Self::udp_route_history`]. Nothing is dropped from the history:
+    /// instead every destination counts as having been local (the NodePort
+    /// scope widens to the port at any address, still limited to its
+    /// backends) until a reconcile succeeds and resets the history.
+    udp_route_history_overflow: bool,
     pending_cleanup: PendingCleanup,
     tracker: InstalledTracker,
     /// R5 P1-3: whether this applier itself created `inet <table>` (see
@@ -783,9 +937,10 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             node_port_addresses: Vec::new(),
             conntrack_cleaner,
             udp_committed: None,
-            udp_swept_endpoints: [None, None],
-            udp_reconcile_due: [false, false],
-            udp_revalidate: BTreeMap::new(),
+            udp_owed: false,
+            udp_scope: UdpScope::default(),
+            udp_route_history: Vec::new(),
+            udp_route_history_overflow: false,
             pending_cleanup: PendingCleanup::default(),
             tracker: InstalledTracker::default(),
             table_ownership: TableOwnershipState::NotOwned,
@@ -876,27 +1031,12 @@ impl<B> ProxyNftApplier<B> {
         !self.pending_cleanup.is_empty()
     }
 
-    /// Returns `true` when a UDP conntrack cleanup obligation remains queued
-    /// for retry: a frontend revalidation ([`Self::pending_udp_eviction_count`])
-    /// or the global reconcile.
+    /// Returns `true` when a UDP conntrack reconcile of the committed model is
+    /// owed (RC16FC-07-R8), so the caller retries even with no new change.
     #[inline]
     #[must_use]
     pub fn has_pending_udp_evictions(&self) -> bool {
-        !self.udp_revalidate.is_empty() || self.udp_reconcile_owed()
-    }
-
-    /// Whether a UDP conntrack reconcile of the committed state is owed.
-    fn udp_reconcile_owed(&self) -> bool {
-        self.udp_reconcile_due.contains(&true) && self.udp_committed.is_some()
-    }
-
-    /// Number of scoped UDP conntrack obligations queued for retry: the
-    /// frontends owed a revalidation (RC16FC-07-R6-1); never the global
-    /// reconcile.
-    #[inline]
-    #[must_use]
-    pub fn pending_udp_eviction_count(&self) -> usize {
-        self.udp_revalidate.len()
+        self.udp_owed && self.udp_committed.is_some()
     }
 
     /// Active full-sync generation index (`0, 1, 2, ...`), or `None` before bootstrap.
@@ -1176,8 +1316,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     #[allow(clippy::too_many_lines)]
     pub fn sync_full(&mut self, state: &ProxyState) -> Result<ApplyReport, NftError> {
         validate_ifname(&state.config.tailscale.interface)?;
-        let udp_target = udp_reconcile_target(state);
-        self.begin_udp_apply(&udp_target);
+        let udp_target = udp_projection(state);
+        let mut udp_stage = self.udp_stage(&udp_target);
 
         // Probe kernel `nf_tables` availability via the fixed `NFT_MSG_GETGEN` request on
         // startup so missing nftables (`EINVAL` -> `Unsupported`) aborts immediately!
@@ -1191,6 +1331,27 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         // the programming path below (which flushes base chains and deletes
         // discovered chains/sets).
         let create = self.plan_table_creation()?;
+
+        // RC16FC-07-R8: on this applier's first commit (adoption), the kept
+        // table's live UDP frontends join the reconcile scope. A failed read
+        // fails this attempt before anything is written: the kept table stays
+        // live, and the retry reads it again. R4-4: when the owner probe above
+        // CONCLUSIVELY found no table (a probe error already failed this
+        // attempt), nothing records which backends earlier rules translated
+        // to (a fresh host, or a table retired or deleted while its flows
+        // lived on), so the first target's frontends are judged with any
+        // backend (NodePorts still behind the current guard).
+        if self.udp_committed.is_none() && self.conntrack_cleaner.is_some() {
+            if matches!(create, TableCreate::Exclusive(_)) {
+                if let Some(stage) = udp_stage.as_mut() {
+                    stage.extend(UdpScope::of_state_any_backend(&udp_target));
+                }
+            } else {
+                let guard = NodePortGuard::of(&state.config);
+                let kept = kept_table_udp_scope(&self.backend, &self.table, &guard)?;
+                self.udp_merge(Some(kept));
+            }
+        }
 
         // Inspect existing kernel table objects on first startup, full-resync recovery, or
         // when a prior cleanup ENOENT left active-generation verification pending so we allocate
@@ -1331,13 +1492,18 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             self.backend.max_datagram_bytes(),
             allow_merge_single,
         )?;
-        let (mut total, used_merged_single) =
-            self.commit_full_sync_cutover(&compiled, target_sync_gen, next_tracker.gen_counter)?;
+        let (mut total, used_merged_single) = self.commit_full_sync_cutover(
+            &compiled,
+            target_sync_gen,
+            next_tracker.gen_counter,
+            &mut udp_stage,
+        )?;
 
         // IMMEDIATELY adopt the committed new generation/tracker/config right after cutover!
         self.adopt_state_config(&state.config);
         self.tracker = next_tracker;
         self.udp_committed = Some(udp_target);
+        self.udp_merge(udp_stage);
         self.pending_cleanup.verify_active_gen = false;
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
@@ -1412,8 +1578,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         let Some(active_gen) = self.tracker.active_gen.clone() else {
             return self.sync_full(target_state);
         };
-        let udp_target = udp_reconcile_target(target_state);
-        self.begin_udp_apply(&udp_target);
+        let udp_target = udp_projection(target_state);
+        let mut udp_stage = self.udp_stage(&udp_target);
 
         let mut staged = StagedPlan::default();
         let mut next_tracker = self.tracker.clone();
@@ -1509,6 +1675,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
         if staged.is_empty() {
             self.udp_committed = Some(udp_target);
+            self.udp_merge(udp_stage);
             let mut commit = CommitStats::default();
             if let Err(cleanup_err) = self.flush_pending_cleanup(&mut commit) {
                 if self.tracker.needs_full_resync {
@@ -1532,16 +1699,20 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         }
 
         let compiled = staged.compile(&self.table, self.backend.max_datagram_bytes(), true)?;
-        let (mut total, used_merged_single) =
-            match self.commit_incremental_cutover(&compiled, next_tracker.gen_counter) {
-                Ok(res) => res,
-                Err(err) if err.is_desync() => return self.sync_full_as_fallback(target_state),
-                Err(err) => return Err(err),
-            };
+        let (mut total, used_merged_single) = match self.commit_incremental_cutover(
+            &compiled,
+            next_tracker.gen_counter,
+            &mut udp_stage,
+        ) {
+            Ok(res) => res,
+            Err(err) if err.is_desync() => return self.sync_full_as_fallback(target_state),
+            Err(err) => return Err(err),
+        };
 
         // IMMEDIATELY adopt the committed new tracker right after cutover!
         self.tracker = next_tracker;
         self.udp_committed = Some(udp_target);
+        self.udp_merge(udp_stage);
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
         }
@@ -1588,11 +1759,16 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         }
     }
 
+    /// `udp_stage` ([`Self::udp_stage`]) is merged here when a failed cutover
+    /// may have exposed the target (an uncertain merged or cutover batch);
+    /// the caller merges it after a success, and drops it after a definite
+    /// failure.
     fn commit_full_sync_cutover(
         &mut self,
         compiled: &CompiledStages,
         target_sync_gen: u64,
         next_gen_counter: u64,
+        udp_stage: &mut Option<UdpScope>,
     ) -> Result<(CommitStats, bool), NftError> {
         if let Some(single) = &compiled.merged_single {
             let res = self.apply_owned_batch(single);
@@ -1604,6 +1780,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                         self.tracker.needs_full_resync = true;
                     }
                     if err.is_ambiguous_commit() {
+                        self.udp_merge(udp_stage.take());
                         self.tracker.needs_full_resync = true;
                         self.tracker.next_sync_gen = target_sync_gen.wrapping_add(1);
                         self.tracker.gen_counter = next_gen_counter;
@@ -1657,6 +1834,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     enqueue_orphaned_prepare_objects(&compiled.prepare, &mut self.pending_cleanup);
                     self.tracker.next_sync_gen = target_sync_gen.wrapping_add(1);
                     self.tracker.gen_counter = next_gen_counter;
+                    if idx > 0 || err.is_ambiguous_commit() {
+                        self.udp_merge(udp_stage.take());
+                    }
                     if err.is_desync() || idx > 0 || err.is_ambiguous_commit() {
                         self.tracker.needs_full_resync = true;
                     }
@@ -1819,16 +1999,19 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// `udp_stage` as for [`Self::commit_full_sync_cutover`].
     fn commit_incremental_cutover(
         &mut self,
         compiled: &CompiledStages,
         next_gen_counter: u64,
+        udp_stage: &mut Option<UdpScope>,
     ) -> Result<(CommitStats, bool), NftError> {
         if let Some(single) = &compiled.merged_single {
             return match self.apply_owned_batch(single) {
                 Ok(stats) => Ok((stats, true)),
                 Err(err) => {
                     if err.is_ambiguous_commit() {
+                        self.udp_merge(udp_stage.take());
                         self.tracker.needs_full_resync = true;
                         self.tracker.gen_counter = next_gen_counter;
                     }
@@ -1870,6 +2053,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     enqueue_orphaned_prepare_objects(&compiled.prepare, &mut self.pending_cleanup);
                     self.tracker.gen_counter = next_gen_counter;
                     if idx > 0 || err.is_ambiguous_commit() {
+                        self.udp_merge(udp_stage.take());
                         self.tracker.needs_full_resync = true;
                     }
                     return Err(err);
@@ -1880,120 +2064,84 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         Ok((total, false))
     }
 
-    /// Runs the UDP conntrack reconcile ([`Self::flush_udp_reconcile`]) and
-    /// the state-based revalidation ([`Self::flush_udp_revalidation`]); each
-    /// is attempted, and stays owed for retry on failure.
-    fn flush_pending_udp_evictions(&mut self) -> Result<(), NftError> {
-        let reconciled = self.flush_udp_reconcile();
-        let revalidated = self.flush_udp_revalidation();
-        reconciled.and(revalidated)
-    }
-
-    /// RC16FC-07-R5-3, R6-2: an apply towards `target` begins. For each
-    /// family whose UDP serving endpoints differ from those last reconciled
-    /// (an upstream trigger, or this applier's first apply), a reconcile of
-    /// that family is owed; it stays owed, whatever the apply's outcome,
-    /// until it succeeds. A Service-only change (a new Service without
-    /// endpoints, a new port number or frontend address) is no trigger.
-    ///
-    /// RC16FC-07-R6-1: every frontend whose rules differ between the
-    /// committed model and `target` is owed a revalidation (for a NodePort,
-    /// with the backends either model serves through it: either may be live
-    /// after this attempt). With no committed model (this applier's first
-    /// apply, or after the table was forgotten) every exact frontend of
-    /// `target` is owed one (its predecessor's rules are unknown: R6-3).
-    fn begin_udp_apply(&mut self, target: &UdpReconcileTarget) {
-        for (i, endpoints) in target.endpoints.iter().enumerate() {
-            let swept = self.udp_swept_endpoints.get(i).and_then(Option::as_ref);
-            if swept != Some(endpoints) {
-                if let Some(due) = self.udp_reconcile_due.get_mut(i) {
-                    *due = true;
-                }
-            }
-        }
-        let Some(committed) = self.udp_committed.as_ref() else {
-            for frontend in target.exposure.keys() {
-                if matches!(frontend, UdpFrontend::Ip(..)) {
-                    self.udp_revalidate.entry(*frontend).or_default();
-                }
-            }
-            return;
+    /// RC16FC-07-R8: the UDP scope a commit of `target` (a [`udp_projection`])
+    /// adds to the reconcile obligation, staged until the commit is known:
+    /// on this applier's first commit `target`'s scope (adoption); after a
+    /// change of the projection the scopes of the committed model and of
+    /// `target` (flows either one translated may be live), for each family
+    /// whose part changed (R6-2: a change in one family owes no dump of the
+    /// other); `None` when nothing changed or no conntrack cleaner is wired.
+    fn udp_stage(&self, target: &ProxyState) -> Option<UdpScope> {
+        self.conntrack_cleaner.as_ref()?;
+        let Some(committed) = &self.udp_committed else {
+            return Some(UdpScope::of_state(target));
         };
-        let prev = &committed.exposure;
-        let next = &target.exposure;
-        for frontend in prev.keys().chain(next.keys()) {
-            let (old, new) = (prev.get(frontend), next.get(frontend));
-            if old == new {
-                continue;
-            }
-            let owed = self.udp_revalidate.entry(*frontend).or_default();
-            if matches!(frontend, UdpFrontend::NodePort(..)) {
-                for rules in old.into_iter().chain(new) {
-                    owed.extend(rules.serving.iter().copied());
-                }
-            }
+        let changed = |ipv6: bool| udp_family_changed(committed, target, ipv6);
+        if !changed(false) && !changed(true) {
+            return None;
+        }
+        let mut scope = UdpScope::of_state(committed);
+        scope.extend(UdpScope::of_state(target));
+        scope.retain_families(changed);
+        Some(scope)
+    }
+
+    /// RC16FC-07-R8: `staged` was or may have been exposed: a reconcile over
+    /// its scope is owed.
+    fn udp_merge(&mut self, staged: Option<UdpScope>) {
+        if let Some(scope) = staged {
+            self.udp_owed = true;
+            self.udp_scope.extend(scope);
         }
     }
 
-    /// RC16FC-07-R6-1: the state-based revalidation of every owed frontend
-    /// against the committed model ([`udp_revalidation`]). A failure keeps the
-    /// obligation for the next apply; without a conntrack cleaner nothing is
-    /// owed. R5-1: never after an uncertain or partial commit, whose live
-    /// rules match no known model, until a full sync commits one.
-    fn flush_udp_revalidation(&mut self) -> Result<(), NftError> {
-        if self.udp_revalidate.is_empty() || self.tracker.needs_full_resync {
+    /// RC16FC-07-R8: the owed UDP conntrack reconcile: one dump per family
+    /// [`Self::udp_scope`] covers, deleting each entry
+    /// [`udp_entry_is_stale`] finds stale (in scope, judged with every route
+    /// table in [`Self::udp_route_history`] plus the current one, and no
+    /// longer served by the committed model, judged with the current local
+    /// routes as the live rules are). Clears
+    /// the obligation only when every dump succeeded; a failed route read or
+    /// dump keeps it (and the scope) for the next apply. R5-1: never after an
+    /// uncertain or partial commit, whose live rules match no known model,
+    /// until a full sync commits one. Without a conntrack cleaner nothing is
+    /// owed.
+    fn flush_pending_udp_evictions(&mut self) -> Result<(), NftError> {
+        if !self.udp_owed || self.tracker.needs_full_resync {
             return Ok(());
         }
         let Some(committed) = self.udp_committed.as_ref() else {
             return Ok(());
         };
         if let Some(cleaner) = self.conntrack_cleaner.as_mut() {
-            let scope = udp_revalidation(&self.udp_revalidate, &committed.exposure);
-            if !scope.is_empty() {
-                cleaner.revalidate_udp(&scope)?;
-            }
-        }
-        self.udp_revalidate.clear();
-        Ok(())
-    }
-
-    /// RC16FC-07: upstream `CleanStaleEntries` (v1.37.3 nftables/proxier.go
-    /// 1916-1919 runs it after every sync whose UDP endpoints changed): when
-    /// the committed state's [`UdpStaleFilter`] differs from the one last
-    /// reconciled, deletes every live UDP entry it finds stale. The first
-    /// commit of an applier always reconciles, whatever a predecessor (a kept
-    /// or a retired table) left. A failure stays owed and is retried; without
-    /// a conntrack cleaner nothing is owed.
-    fn flush_udp_reconcile(&mut self) -> Result<(), NftError> {
-        // R5-1: after an uncertain or partial commit the live rules match no
-        // known state; the full sync that follows commits one first.
-        if !self.udp_reconcile_owed() || self.tracker.needs_full_resync {
-            return Ok(());
-        }
-        let Some(committed) = self.udp_committed.as_ref() else {
-            return Ok(());
-        };
-        for is_ipv6 in [false, true] {
-            let i = family_index(is_ipv6);
-            if self.udp_reconcile_due.get(i) != Some(&true) {
-                continue;
-            }
-            // R6-2: only the triggered family is swept.
-            let filter = committed.filter.for_family(is_ipv6);
-            if let Some(cleaner) = self.conntrack_cleaner.as_mut() {
-                if !filter.is_empty() {
-                    cleaner.reconcile_udp(&filter)?;
+            if !self.udp_scope.is_empty() {
+                let routes = cleaner.local_routes()?;
+                if !self.udp_route_history.contains(&routes) {
+                    if self.udp_route_history.len() < UDP_ROUTE_HISTORY_CAP {
+                        self.udp_route_history.push(routes.clone());
+                    } else {
+                        self.udp_route_history_overflow = true;
+                    }
                 }
-            }
-            if let (Some(swept), Some(endpoints), Some(due)) = (
-                self.udp_swept_endpoints.get_mut(i),
-                committed.endpoints.get(i),
-                self.udp_reconcile_due.get_mut(i),
-            ) {
-                *swept = Some(endpoints.clone());
-                *due = false;
+                let (history, overflow) =
+                    (&self.udp_route_history, self.udp_route_history_overflow);
+                let seen_local = |ip: IpAddr| {
+                    overflow || routes.is_local(ip) || history.iter().any(|t| t.is_local(ip))
+                };
+                let scope = &self.udp_scope;
+                for ipv6 in [false, true] {
+                    if scope.has_family(ipv6) {
+                        cleaner.evict_udp(ipv6, &|e| {
+                            udp_entry_is_stale(scope, &seen_local, committed, &routes, e)
+                        })?;
+                    }
+                }
+                self.udp_route_history = vec![routes];
+                self.udp_route_history_overflow = false;
             }
         }
+        self.udp_owed = false;
+        self.udp_scope = UdpScope::default();
         Ok(())
     }
 
@@ -2158,9 +2306,11 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         self.tracker.hairpin_v4.clear();
         self.tracker.hairpin_v6.clear();
         self.pending_cleanup.clear();
-        self.udp_committed = None;
-        self.udp_swept_endpoints = [None, None];
-        self.udp_reconcile_due = [true, true];
+        // RC16FC-07-R8: flows the forgotten table translated stay owed a
+        // judgement against the next committed model.
+        if let Some(committed) = self.udp_committed.take() {
+            self.udp_merge(Some(UdpScope::of_state(&committed)));
+        }
     }
 }
 
@@ -2369,201 +2519,49 @@ fn effective_node_port_addrs(config: &ProxyConfig) -> (BTreeSet<Ipv4Addr>, BTree
 /// 62-83,202-229 tracks each family; nftables/proxier.go:1916-1919 and
 /// iptables/proxier.go:1423-1425 clean up after it), never a Service-only
 /// change such as a new port number.
-type UdpServingEndpoints = BTreeMap<(String, String, String), BTreeSet<(IpAddr, u16)>>;
-
-/// RC16FC-07-R6-1: one UDP frontend of a committed model.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum UdpFrontend {
-    /// An exact `ip:port` frontend (`ClusterIP`, external or LoadBalancer IP).
-    Ip(IpAddr, u16),
-    /// A NodePort, `(is_ipv6, port)`.
-    NodePort(bool, u16),
-}
-
-/// RC16FC-07-R6-1: what the dataplane enforces for one UDP frontend: the
-/// serving endpoints flows may stay translated to (upstream `IsServing()`,
-/// R5-2), and the `loadBalancerSourceRanges` it admits (empty: any source).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct UdpFrontendRules {
-    serving: BTreeSet<(IpAddr, u16)>,
-    source_ranges: Vec<IpCidr>,
-    cluster_ip: bool,
-}
-
-/// RC16FC-07-R6-1: every UDP frontend of a model, as the dataplane dispatches
-/// it (the owner of a contested `ip:port` or NodePort).
-type UdpExposure = BTreeMap<UdpFrontend, UdpFrontendRules>;
-
-/// RC16FC-07: what a UDP conntrack reconcile of one state needs.
-#[derive(Clone, Debug, Default)]
-struct UdpReconcileTarget {
-    filter: UdpStaleFilter,
-    /// Indexed by [`family_index`].
-    endpoints: [UdpServingEndpoints; 2],
-    exposure: UdpExposure,
-}
-
-/// `0` for IPv4, `1` for IPv6.
-const fn family_index(is_ipv6: bool) -> usize {
-    if is_ipv6 { 1 } else { 0 }
-}
-
-fn udp_reconcile_target(state: &ProxyState) -> UdpReconcileTarget {
-    let mut endpoints: [UdpServingEndpoints; 2] = Default::default();
-    for (id, rule) in &state.services {
-        if id.protocol != Protocol::Udp || rule.serving_endpoints.is_empty() {
-            continue;
-        }
-        let key = (id.namespace.clone(), id.name.clone(), id.port_name.clone());
-        if let Some(by_family) = endpoints.get_mut(family_index(id.family == IpFamily::V6)) {
-            by_family
-                .entry(key)
-                .or_default()
-                .extend(rule.serving_endpoints.iter().map(|e| (e.ip, e.port)));
-        }
+/// RC16FC-07-R8: whether the `ipv6` family's UDP dispatch differs between
+/// the projections `a` and `b` (its dispatch keys, its service ports, or the
+/// configuration).
+fn udp_family_changed(a: &ProxyState, b: &ProxyState, ipv6: bool) -> bool {
+    fn services(s: &ProxyState, family: IpFamily) -> Vec<(&ServicePortId, &ServicePortRule)> {
+        s.services
+            .iter()
+            .filter(|(id, _)| id.family == family)
+            .collect()
     }
-    UdpReconcileTarget {
-        filter: udp_stale_filter(state),
-        endpoints,
-        exposure: udp_exposure(state),
+    fn dispatch(s: &ProxyState, ipv6: bool) -> &BTreeMap<DispatchKey, DispatchTarget> {
+        if ipv6 { &s.dispatch_v6 } else { &s.dispatch_v4 }
     }
+    let family = if ipv6 { IpFamily::V6 } else { IpFamily::V4 };
+    a.config != b.config
+        || dispatch(a, ipv6) != dispatch(b, ipv6)
+        || services(a, family) != services(b, family)
 }
 
-/// RC16FC-07-R6-1: the [`UdpExposure`] of `state`.
-fn udp_exposure(state: &ProxyState) -> UdpExposure {
-    let mut exposure = UdpExposure::new();
-    for (key, target) in state.dispatch_v4.iter().chain(&state.dispatch_v6) {
-        let rule = state.services.get(&target.service);
-        let serving = || {
-            rule.into_iter()
-                .flat_map(|r| r.serving_endpoints.iter().map(|e| (e.ip, e.port)))
-                .collect()
-        };
-        match *key {
-            DispatchKey::Vip {
-                ip,
-                protocol: Protocol::Udp,
-                port,
-            } => {
-                exposure.insert(
-                    UdpFrontend::Ip(ip, port),
-                    UdpFrontendRules {
-                        serving: serving(),
-                        source_ranges: target.source_ranges.clone(),
-                        cluster_ip: rule.is_some_and(|r| r.cluster_ip == ip),
-                    },
-                );
-            }
-            DispatchKey::NodePort {
-                family,
-                protocol: Protocol::Udp,
-                port,
-            } => {
-                exposure.insert(
-                    UdpFrontend::NodePort(family == IpFamily::V6, port),
-                    UdpFrontendRules {
-                        serving: serving(),
-                        ..UdpFrontendRules::default()
-                    },
-                );
-            }
-            _ => {}
-        }
-    }
-    exposure
-}
-
-/// RC16FC-07-R6-1: the [`UdpRevalidation`] of the `pending` frontends against
-/// the `current` model: an exact frontend by its current rules, a NodePort for
-/// its candidate backends; the current exact frontends on a judged NodePort's
-/// number are protected from it ([`UdpRevalidation::protect_exact_frontend`]:
-/// the dataplane dispatches them first). An exact frontend that no longer exists is judged by
-/// the current NodePort of its family and port, which the dataplane
-/// dispatches `ip:port` to once no exact rule shadows it (as upstream's
-/// fall-through, cleanup.go:149-155), and by nothing else: with no such
-/// NodePort every entry to it is stale.
-fn udp_revalidation(
-    pending: &BTreeMap<UdpFrontend, BTreeSet<(IpAddr, u16)>>,
-    current: &UdpExposure,
-) -> UdpRevalidation {
-    let mut scope = UdpRevalidation::default();
-    let none = UdpFrontendRules::default();
-    for (frontend, candidates) in pending {
-        let rules = current.get(frontend).unwrap_or_else(|| match *frontend {
-            UdpFrontend::Ip(ip, port) => current
-                .get(&UdpFrontend::NodePort(ip.is_ipv6(), port))
-                .unwrap_or(&none),
-            UdpFrontend::NodePort(..) => &none,
-        });
-        match *frontend {
-            UdpFrontend::Ip(ip, port) => scope.revalidate_ip_frontend(
-                ip,
-                port,
-                rules.serving.iter().copied(),
-                &rules.source_ranges,
-            ),
-            UdpFrontend::NodePort(is_ipv6, port) => {
-                if candidates.iter().any(|c| !rules.serving.contains(c)) {
-                    scope.revalidate_node_port(
-                        is_ipv6,
-                        port,
-                        rules.serving.iter().copied(),
-                        candidates.iter().copied(),
-                    );
-                }
-            }
-        }
-    }
-    for (frontend, rules) in current {
-        if let UdpFrontend::Ip(ip, port) = *frontend {
-            if scope.judges_node_port(ip.is_ipv6(), port) {
-                let serving = rules.serving.iter().copied();
-                scope.protect_exact_frontend(ip, port, rules.cluster_ip, serving);
-            }
-        }
-    }
-    scope
-}
-
-/// RC16FC-07-A2-2: the upstream `CleanStaleEntries` filter of `state`: each UDP
-/// Service port's `ClusterIP`, external and LoadBalancer IPs at the Service port
-/// and its NodePort, with its serving endpoints (R3-2: every `serving` endpoint,
-/// not just the new-connection targets).
-fn udp_stale_filter(state: &ProxyState) -> UdpStaleFilter {
-    let mut filter = UdpStaleFilter::default();
-    let serving = |id: &ServicePortId| {
-        state
-            .services
-            .get(id)
-            .into_iter()
-            .flat_map(|rule| rule.serving_endpoints.iter().map(|e| (e.ip, e.port)))
+/// RC16FC-07-R8: the part of `state` that decides UDP dispatch (its UDP
+/// service ports and dispatch keys, and the configuration), which the UDP
+/// reconcile judges against: [`crate::dispatch()`] of a UDP packet only reads it.
+fn udp_projection(state: &ProxyState) -> ProxyState {
+    let udp = |key: &&DispatchKey| key.protocol() == Protocol::Udp;
+    let pick = |map: &BTreeMap<DispatchKey, DispatchTarget>| {
+        map.iter()
+            .filter(|(key, _)| udp(key))
+            .map(|(key, target)| (*key, target.clone()))
+            .collect()
     };
-    for (key, target) in state.dispatch_v4.iter().chain(&state.dispatch_v6) {
-        match *key {
-            DispatchKey::Vip {
-                ip,
-                protocol: Protocol::Udp,
-                port,
-            } => {
-                let is_cluster_ip = state
-                    .services
-                    .get(&target.service)
-                    .is_some_and(|rule| rule.cluster_ip == ip);
-                if is_cluster_ip {
-                    filter.add_cluster_ip_frontend(ip, port, serving(&target.service));
-                } else {
-                    filter.add_ip_frontend(ip, port, serving(&target.service));
-                }
-            }
-            DispatchKey::NodePort {
-                family,
-                protocol: Protocol::Udp,
-                port,
-            } => filter.add_node_port(family == IpFamily::V6, port, serving(&target.service)),
-            _ => {}
-        }
+    ProxyState {
+        config: state.config.clone(),
+        services: state
+            .services
+            .iter()
+            .filter(|(id, _)| id.protocol == Protocol::Udp)
+            .map(|(id, rule)| (id.clone(), rule.clone()))
+            .collect(),
+        dispatch_v4: pick(&state.dispatch_v4),
+        dispatch_v6: pick(&state.dispatch_v6),
+        hairpin_v4: BTreeSet::new(),
+        hairpin_v6: BTreeSet::new(),
     }
-    filter
 }
 
 /// How a full sync's first batch treats `inet <table>` (R4 P1-3, R5 P1-2).
