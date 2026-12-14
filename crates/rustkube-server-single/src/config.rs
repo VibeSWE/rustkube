@@ -823,6 +823,23 @@ fn validate_bootstrap_token_specs(specs: &[String]) -> Result<(), ServerError> {
     for spec in specs {
         let token = rk_authn::BootstrapToken::parse_spec(spec)
             .map_err(|e| err_config(format!("invalid bootstrap token: {e}")))?;
+        // F-326-C1: a bound name must also fit its node-identity claim
+        // (`kube-system/rk-node-claim-<name>`, at most 253 bytes), or the
+        // token could never complete an enrollment.
+        if let Some(node) = token.node_binding() {
+            if rk_controller_manager::csr::claim_name(node).is_none() {
+                return Err(err_config(format!(
+                    "bootstrap token {:?} is bound to node name {node:?} ({} bytes), which is \
+                     too long to enroll: its node-identity claim \
+                     {}{node} would exceed 253 bytes; node names bound to a bootstrap token \
+                     may be at most {} bytes",
+                    token.id(),
+                    node.len(),
+                    rk_controller_manager::csr::CLAIM_NAME_PREFIX,
+                    253 - rk_controller_manager::csr::CLAIM_NAME_PREFIX.len()
+                )));
+            }
+        }
         let canonical = spec.trim();
         if let Some(prev) = seen.insert(token.id().to_owned(), canonical) {
             if prev
@@ -1961,6 +1978,37 @@ mod tests {
         assert!(c.validate().is_ok());
         c.agent_join = Some(AgentJoin::default());
         assert!(c.validate().is_ok());
+    }
+
+    /// F-326-C1: a bound name must fit `rk-node-claim-<name>` (253 bytes):
+    /// a valid 239-byte multi-label name passes, a 240-byte one is refused
+    /// with an actionable error.
+    #[test]
+    fn bound_names_must_fit_the_node_identity_claim() {
+        let name = |len: usize| {
+            // Labels of 63 bytes joined by dots, the last one shortened.
+            let mut n = String::new();
+            while n.len() < len {
+                if !n.is_empty() {
+                    n.push('.');
+                }
+                let take = (len - n.len()).min(63);
+                n.push_str(&"a".repeat(take));
+            }
+            assert_eq!(n.len(), len);
+            assert!(rk_api_meta::validation::is_dns1123_subdomain(&n).is_empty());
+            n
+        };
+        let spec = |n: &str| vec![format!("abcdef.0123456789abcdef node={n}")];
+        assert!(validate_bootstrap_token_specs(&spec(&name(239))).is_ok());
+        let e = validate_bootstrap_token_specs(&spec(&name(240)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("240 bytes") && e.contains("at most 239 bytes"),
+            "{e}"
+        );
+        assert!(!e.contains("0123456789abcdef"), "{e}");
     }
 
     /// F-326: node-bound token specs validate; one token id never carries
