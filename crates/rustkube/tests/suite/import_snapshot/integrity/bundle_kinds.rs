@@ -588,3 +588,73 @@ fn typed_list_items_take_the_list_type() {
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }
+
+/// RC16FA-06-B: an identifiable APIService the bundle cannot key (a namespace on the
+/// cluster-scoped kind, no name, no apiVersion) — as a singleton and inside a generic
+/// List — and two different documents for one APIService name (a managed local
+/// registration and a remote takeover, in either order) are mandatory rejects: exit
+/// 6, also with --skip-rejects, the source unchanged, nothing written, and the local
+/// half of a conflict is not skipped.
+#[test]
+fn unkeyable_and_conflicting_api_services_are_mandatory_rejects() {
+    let root = test_dir("integrity-bundle-apiservice-keys");
+    let remote = || api_service("v1beta1.metrics.k8s.io", "metrics.k8s.io", "30");
+    let mut namespaced = remote();
+    namespaced["metadata"]["namespace"] = json!("kube-system");
+    let mut nameless = remote();
+    nameless["metadata"].as_object_mut().unwrap().remove("name");
+    let versionless = untyped(remote(), &["apiVersion"]);
+    let generic =
+        |item: &Value| json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": [item]});
+    let mut fails = Vec::new();
+    for (name, doc) in [
+        ("namespaced", namespaced.clone()),
+        ("nameless", nameless.clone()),
+        ("versionless", versionless.clone()),
+        ("list-namespaced", generic(&namespaced)),
+        ("list-nameless", generic(&nameless)),
+    ] {
+        let p = bundle(&root, name, &[ns_doc(), doc]);
+        let (code, v, err, same, created) = run(&root, name, &p, &["--skip-rejects"]);
+        let r = rejects(&v);
+        if code != 6 || !same || created || r.len() != 1 || !r[0].1 {
+            fails.push(format!(
+                "{name}: one mandatory reject (6): {code} {v} {err}"
+            ));
+        }
+    }
+    // A managed local registration and a remote takeover of its name.
+    let mut local = remote();
+    local["spec"].as_object_mut().unwrap().remove("service");
+    local["spec"]
+        .as_object_mut()
+        .unwrap()
+        .remove("insecureSkipTLSVerify");
+    local["metadata"]["labels"] = json!({"kube-aggregator.kubernetes.io/automanaged": "onstart"});
+    let key = "/registry/apiregistration.k8s.io/apiservices/v1beta1.metrics.k8s.io";
+    for (name, docs) in [
+        ("local-then-remote", [local.clone(), remote()]),
+        ("remote-then-local", [remote(), local.clone()]),
+    ] {
+        let p = bundle(&root, name, &[ns_doc(), docs[0].clone(), docs[1].clone()]);
+        for (mode, args) in [
+            ("plain", &[][..]),
+            ("skip-rejects", &["--skip-rejects"][..]),
+        ] {
+            let label = format!("{name}-{mode}");
+            let (code, v, err, same, created) = run(&root, &label, &p, args);
+            let skipped = v["skipped_keys"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .any(|k| k["key"] == key);
+            if code != 6 || !same || created || rejects(&v) != [(key.to_owned(), true)] || skipped {
+                fails.push(format!(
+                    "{label}: one mandatory reject, nothing skipped: {code} {v} {err}"
+                ));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
