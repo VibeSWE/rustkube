@@ -70,14 +70,20 @@ fn push_frames(
     offs
 }
 
-/// A WAL header for [`SALTS`] followed by `frames`; returns the bytes, the running
-/// checksum after the last frame and the frame offsets.
+/// A WAL header for [`SALTS`] (checkpoint sequence 1: it has restarted once) followed
+/// by `frames`; returns the bytes, the running checksum after the last frame and the
+/// frame offsets.
 fn wal_frames(frames: Vec<WalFrame>) -> (Vec<u8>, (u32, u32), Vec<usize>) {
+    wal_frames_seq(1, frames)
+}
+
+/// [`wal_frames`] with the header's checkpoint sequence `seq`.
+fn wal_frames_seq(seq: u32, frames: Vec<WalFrame>) -> (Vec<u8>, (u32, u32), Vec<usize>) {
     let mut w = Vec::new();
     w.extend_from_slice(&0x377f_0682u32.to_be_bytes());
     w.extend_from_slice(&3_007_000u32.to_be_bytes());
     w.extend_from_slice(&(PS as u32).to_be_bytes());
-    w.extend_from_slice(&0u32.to_be_bytes());
+    w.extend_from_slice(&seq.to_be_bytes());
     w.extend_from_slice(&SALTS.0.to_be_bytes());
     w.extend_from_slice(&SALTS.1.to_be_bytes());
     let mut sum = wal_cksum(&w[..24], (0, 0));
@@ -266,11 +272,38 @@ fn kine_wal_ambiguous_tail_is_refused() {
     let msg = v["error"]["message"].as_str().unwrap().to_owned();
     assert!(msg.contains("interior corruption"), "{v}");
 
-    // 2. A damaged salt on the final commit frame (salt-2, or salt-1, which the
-    //    checksum does not cover) is not a leftover of an older generation.
-    for (name, at) in [("salt2", 12), ("salt1", 8)] {
+    // 1b. Only the final commit frame's commit-size word cleared: its page and stored
+    //     checksum still imply a commit frame, so the last transaction must not vanish.
+    let last = *offs.last().unwrap();
+    let mut word = wal.clone();
+    word[last + 4..last + 8].fill(0);
+    let (db, w) = case("commit-word", &word);
+    let v = assert_refused(&root, "commit-word", &[&db, &w], &[], 3);
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("commit-size"),
+        "{v}"
+    );
+
+    // 2. A damaged salt on the final commit frame (salt-2, salt-1, which the checksum
+    //    does not cover, or salt-1 one higher) is not a leftover of an older generation.
+    let up = (SALTS.0 + 1).to_be_bytes();
+    for (name, at, bytes) in [
+        ("salt2", 12, None),
+        ("salt1", 8, None),
+        ("salt1-up", 8, Some(up)),
+    ] {
         let mut b = wal.clone();
-        b[*offs.last().unwrap() + at] ^= 0x01;
+        match bytes {
+            Some(x) => {
+                // ... with a failing checksum too, so the chain alone cannot tell.
+                b[last + at..last + at + 4].copy_from_slice(&x);
+                b[last + 24 + 3] ^= 0x40;
+            }
+            None => b[last + at] ^= 0x01,
+        }
         let (db, w) = case(name, &b);
         let v = assert_refused(&root, name, &[&db, &w], &[], 3);
         assert!(
@@ -298,6 +331,18 @@ fn kine_wal_ambiguous_tail_is_refused() {
         txn(&mid, &full),
     );
     assert_eq!(dry("recycled", &old), first_only);
+    // ... but a header that never restarted (checkpoint sequence 0) draws random salts,
+    // so other-salt frames after it prove no earlier generation: refused.
+    let (mut fresh, _, _) = wal_frames_seq(0, txn(&base, &mid));
+    let mut stale = (7, 11);
+    push_frames(
+        &mut fresh,
+        (SALTS.0 - 1, 0x0bad_cafe),
+        &mut stale,
+        txn(&mid, &full),
+    );
+    let (db, w) = case("recycled-fresh-header", &fresh);
+    assert_refused(&root, "recycled-fresh-header", &[&db, &w], &[], 3);
 }
 
 /// RC16FA-04-A: pagination metadata of the wrong type or range (typed and nested
@@ -349,6 +394,92 @@ fn malformed_pagination_is_refused() {
         let (code, v, err) = import(&[s(&p), "--data-dir", s(&dd), "--dry-run", args[0], args[1]]);
         assert_eq!(code, 0, "{name}: {v} {err}");
     }
+}
+
+/// RC16FA-04-A: raw JSON that a map cannot represent — a duplicate key (in list
+/// metadata or in an object) — and a List envelope whose `items` is null, missing or
+/// not an array are judged on the envelope's own metadata, before any item: refused
+/// as incomplete even with --skip-rejects, next to a valid document. A complete List
+/// with `items: null` is an empty page.
+#[test]
+fn duplicate_keys_and_malformed_list_envelopes_are_refused() {
+    let root = test_dir("integrity-bundle-raw");
+    let args = ["--format", "bundle", "--skip-rejects"];
+    let ns = serde_json::to_string(&ns_doc()).unwrap();
+    let cm = serde_json::to_string(&cm_doc("11", "v")).unwrap();
+    let env = |meta: &str, items: &str| {
+        format!(r#"{ns} {{"apiVersion":"v1","kind":"List","metadata":{meta}{items}}}"#)
+    };
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "dup-continue",
+            env(
+                r#"{"continue":"next","continue":""}"#,
+                &format!(r#","items":[{cm}]"#),
+            ),
+        ),
+        (
+            "dup-remaining",
+            env(
+                r#"{"remainingItemCount":3,"remainingItemCount":0}"#,
+                &format!(r#","items":[{cm}]"#),
+            ),
+        ),
+        (
+            "dup-metadata",
+            env(
+                r#"{"continue":"next"},"metadata":{}"#,
+                &format!(r#","items":[{cm}]"#),
+            ),
+        ),
+        (
+            "dup-item-rv",
+            env(
+                "{}",
+                &format!(
+                    r#","items":[{}]"#,
+                    cm.replacen(
+                        r#""resourceVersion":"11""#,
+                        r#""resourceVersion":"99","resourceVersion":"11""#,
+                        1
+                    )
+                ),
+            ),
+        ),
+        (
+            "null-items-continue",
+            env(r#"{"continue":"next"}"#, r#","items":null"#),
+        ),
+        ("missing-items-continue", env(r#"{"continue":"next"}"#, "")),
+        ("missing-items", env("{}", "")),
+        ("object-items", env("{}", r#","items":{"a":1}"#)),
+        ("string-items", env("{}", r#","items":"x""#)),
+    ];
+    for (name, text) in &cases {
+        let p = write_fixture(&root, &format!("{name}.json"), text.as_bytes());
+        let v = assert_refused(&root, name, &[&p], &args, 3);
+        assert_eq!(v["error"]["kind"], "corrupt", "{name}: {v}");
+    }
+    assert!(
+        cases[3]
+            .1
+            .contains(r#""resourceVersion":"99","resourceVersion":"11""#)
+    );
+    // A complete List with `items: null` next to a valid document: an empty page.
+    let p = write_fixture(
+        &root,
+        "null-items.json",
+        env("{}", r#","items":null"#).as_bytes(),
+    );
+    let (code, v, err) = import(&[
+        s(&p),
+        "--data-dir",
+        s(&root.join("ok")),
+        "--dry-run",
+        args[0],
+        args[1],
+    ]);
+    assert_eq!(code, 0, "{v} {err}");
 }
 
 /// RC16FA-04-B: a collection revision that leaves no writable revisions, or no

@@ -2690,6 +2690,7 @@ dependencies = [
  "rustkube-server-single",
  "rustls",
  "rustls-pki-types",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
