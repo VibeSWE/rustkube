@@ -2672,3 +2672,591 @@ fn helm_chart_objects_warn_without_failing() {
         o.stdout
     );
 }
+
+/// RC16FA-10 / RC16FC-04: a bound non-local-path `hostPath` PV
+/// (`DirectoryOrCreate`, its directory absent here) is refused by a real
+/// import even with `--skip-rejects`: it is never served as stored, so no
+/// kubelet can create an empty directory in place of its data. Before the
+/// fix the override installed it unchanged (exit 0).
+#[test]
+fn skip_rejects_never_installs_a_pv_that_failed_adoption() {
+    let root = test_dir("import-pv-skip-rejects");
+    let missing = root.join("absent-data");
+    let pv = serde_json::to_vec(&json!({
+        "apiVersion": "v1", "kind": "PersistentVolume",
+        "metadata": {"name": "pv-static", "uid": "71000000-0000-4000-8000-000000000001"},
+        "spec": {
+            "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
+            "persistentVolumeReclaimPolicy": "Retain",
+            "storageClassName": "manual",
+            "hostPath": {"path": s(&missing), "type": "DirectoryOrCreate"},
+            "claimRef": {"kind": "PersistentVolumeClaim", "namespace": "default",
+                "name": "data", "uid": "71000000-0000-4000-8000-000000000002"}},
+        "status": {"phase": "Bound"}}))
+    .unwrap();
+    let snap = write_fixture(
+        &root,
+        "static-pv.db",
+        &etcd_snapshot(&[put(5, "/registry/persistentvolumes/pv-static", pv)]),
+    );
+    for extra in [
+        &[][..],
+        &["--skip-rejects"][..],
+        &["--skip-rejects", "--force"][..],
+    ] {
+        let dd = root.join(format!("dd-{}", extra.len()));
+        let mut args = vec![s(&snap), "--data-dir", s(&dd)];
+        args.extend_from_slice(extra);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 6, "{extra:?}: {v}");
+        assert_eq!(v["ok"], false, "{extra:?}: {v}");
+        let issues = v["pv_adoption_issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 1, "{extra:?}: {v}");
+        assert_eq!(issues[0]["name"], "pv-static");
+        assert_eq!(issues[0]["source_form"], "hostPath");
+        assert!(!dd.join("store").exists(), "{extra:?}: nothing written");
+    }
+    assert!(!missing.exists(), "no directory was created");
+}
+
+/// RC16FA-06: a remote `APIService` (its `spec.service` backend, `caBundle`
+/// and `uid`) survives a real import and is served by the shipped server;
+/// only the automanaged local registration is skipped. Before the fix the
+/// whole `/registry/apiregistration.k8s.io/` prefix was skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_api_service_survives_import_and_is_served() {
+    use rk_client_api::RequestContext;
+    use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
+    use rustkube_server_single::{ServerConfig, SingleNodeServer};
+
+    const CA_B64: &str =
+        "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClJDMTZGQTA2LUNBCi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K";
+    const REMOTE: &str = "/registry/apiregistration.k8s.io/apiservices/v1beta1.metrics.k8s.io";
+    const WARDLE: &str = "/registry/apiregistration.k8s.io/apiservices/v1alpha1.wardle.example.com";
+    const LOCAL: &str = "/registry/apiregistration.k8s.io/apiservices/v1.apps";
+    let root = test_dir("import-rc16fa06");
+    let remote = |name: &str, group: &str, version: &str, uid: &str, onstart: bool| {
+        let mut meta = json!({"name": name, "uid": uid,
+            "creationTimestamp": "2026-01-02T03:04:05Z"});
+        if onstart {
+            // A metrics-server takeover of an `onstart` name stays remote.
+            meta["labels"] = json!({"kube-aggregator.kubernetes.io/automanaged": "onstart"});
+        }
+        serde_json::to_vec(&json!({
+            "apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService",
+            "metadata": meta,
+            "spec": {"group": group, "version": version,
+                "service": {"namespace": "kube-system", "name": "metrics-server", "port": 443},
+                "caBundle": CA_B64, "groupPriorityMinimum": 100, "versionPriority": 100}}))
+        .unwrap()
+    };
+    let local = serde_json::to_vec(&json!({
+        "apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService",
+        "metadata": {"name": "v1.apps", "uid": "72000000-0000-4000-8000-000000000003",
+            "labels": {"kube-aggregator.kubernetes.io/automanaged": "onstart"}},
+        "spec": {"group": "apps", "version": "v1",
+            "groupPriorityMinimum": 17800, "versionPriority": 15}}))
+    .unwrap();
+    let snap = write_fixture(
+        &root,
+        "apiservices.db",
+        &etcd_snapshot(&[
+            put(
+                5,
+                REMOTE,
+                remote(
+                    "v1beta1.metrics.k8s.io",
+                    "metrics.k8s.io",
+                    "v1beta1",
+                    "72000000-0000-4000-8000-000000000001",
+                    true,
+                ),
+            ),
+            put(
+                6,
+                WARDLE,
+                remote(
+                    "v1alpha1.wardle.example.com",
+                    "wardle.example.com",
+                    "v1alpha1",
+                    "72000000-0000-4000-8000-000000000002",
+                    false,
+                ),
+            ),
+            put(7, LOCAL, local),
+        ]),
+    );
+    let dd = root.join("dd");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{v}\n{err}");
+    assert_eq!(
+        v["resources"]["apiservices.apiregistration.k8s.io"], 2,
+        "{v}"
+    );
+    let skipped: Vec<&str> = v["skipped_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(skipped, [LOCAL], "{v}");
+
+    let server = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(dd)))
+        .await
+        .unwrap();
+    let cfg = RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+        .unwrap()
+        .with_wire_format(WirePreference::JsonOnly);
+    let admin = RemoteClient::from_config(cfg).unwrap();
+    let ctx = RequestContext::default();
+    let (_, disc) = admin
+        .get_path(&ctx, "/apis/apiregistration.k8s.io/v1")
+        .await
+        .unwrap();
+    let disc: Value = serde_json::from_slice(&disc).unwrap();
+    assert!(
+        disc["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "apiservices"),
+        "{disc}"
+    );
+    for (name, uid) in [
+        (
+            "v1beta1.metrics.k8s.io",
+            "72000000-0000-4000-8000-000000000001",
+        ),
+        (
+            "v1alpha1.wardle.example.com",
+            "72000000-0000-4000-8000-000000000002",
+        ),
+    ] {
+        let path = format!("/apis/apiregistration.k8s.io/v1/apiservices/{name}");
+        let (_, body) = admin
+            .get_path(&ctx, &path)
+            .await
+            .unwrap_or_else(|e| panic!("GET {path}: {e}"));
+        let got: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(got["metadata"]["uid"], uid, "{got}");
+        assert_eq!(
+            got["spec"]["service"],
+            json!({"namespace": "kube-system", "name": "metrics-server", "port": 443}),
+            "{got}"
+        );
+        assert_eq!(got["spec"]["caBundle"], CA_B64, "{got}");
+    }
+    Box::pin(server.shutdown()).await.unwrap();
+}
+
+/// A Secret `default/<name>` holding `bytes` under `bin`, as storage JSON
+/// (`json`) or the storage protobuf.
+fn binary_secret(name: &str, uid: &str, bytes: &[u8], json: bool) -> Vec<u8> {
+    use rk_apiserver::kind::types::Secret;
+    let mut sec = Secret::default();
+    sec.metadata.name = name.to_owned();
+    sec.metadata.namespace = "default".to_owned();
+    sec.metadata.uid = uid.to_owned();
+    sec.type_ = "Opaque".to_owned();
+    sec.data = Some(BTreeMap::from([("bin".to_owned(), Some(bytes.to_vec()))]));
+    sec.stamp_type_meta();
+    let mut out = Vec::new();
+    if json {
+        rk_wire::encode_json(&sec, &mut out).unwrap();
+    } else {
+        sec.encode_for_storage(&mut out).unwrap();
+    }
+    out
+}
+
+fn kms_key(root: &Path, name: &str, byte: u8) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = root.join(name);
+    fs::write(&p, [byte; 32]).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+    p
+}
+
+fn checkpoint_bytes(data_dir: &Path) -> Vec<u8> {
+    let mut all = Vec::new();
+    for e in fs::read_dir(data_dir.join("store").join("checkpoints")).unwrap() {
+        all.extend(fs::read(e.unwrap().path()).unwrap());
+    }
+    assert!(!all.is_empty());
+    all
+}
+
+/// RC16FA-05: Secrets imported with the target's KMS flags are stored as KMS
+/// envelopes (no plaintext in the checkpoint), bound to that key by the
+/// cluster encryption marker, and read back byte-exact (NUL and non-UTF-8
+/// bytes, JSON-transcoded and protobuf sources) by the shipped server with
+/// that KMS. The same data dir is refused by a server with another key or
+/// without KMS, an import without KMS is refused by a KMS server, the HA
+/// seed path verifies the marker, and an encrypted source value is a
+/// mandatory reject. Before the fix the checkpoint held plaintext Secrets
+/// and no marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kms_import_seals_secrets_and_binds_the_marker() {
+    use rk_apiserver::kind::types::Secret;
+    use rk_client_api::RequestContext;
+    use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
+    use rustkube_server_single::store::{KEY_SECRETS_ENCRYPTION_MARKER, KmsConfig};
+    use rustkube_server_single::{ControlPlaneServer, ServerConfig, SingleNodeServer};
+
+    const SENT_J: &[u8] = b"RC16FA05-JSON-SENTINEL";
+    const SENT_P: &[u8] = b"RC16FA05-PB-SENTINEL";
+    let root = test_dir("import-rc16fa05");
+    let key = kms_key(&root, "kms.key", 0x42);
+    let wrong = kms_key(&root, "wrong.key", 0x24);
+    let bytes_j = [b"\x00\xff\xfe".as_slice(), SENT_J, b"\x80\x00 \xc3\x28"].concat();
+    let bytes_p = [b"\xc0\x00".as_slice(), SENT_P, b"\x00\xff"].concat();
+    let snap = write_fixture(
+        &root,
+        "secrets.db",
+        &etcd_snapshot(&[
+            put(
+                5,
+                "/registry/secrets/default/sj",
+                binary_secret("sj", "73000000-0000-4000-8000-000000000001", &bytes_j, true),
+            ),
+            put(
+                6,
+                "/registry/secrets/default/sp",
+                binary_secret(
+                    "sp",
+                    "73000000-0000-4000-8000-000000000002",
+                    &bytes_p,
+                    false,
+                ),
+            ),
+        ]),
+    );
+
+    let kms_cfg = |dir: &Path, k: &Path| {
+        let mut c = ServerConfig::for_tests(dir);
+        c.kms = Some(KmsConfig::key_file(k));
+        c
+    };
+    // Plaintext import: the raw sentinel is in the checkpoint, and a KMS
+    // server refuses to serve it (it would hand out plaintext Secrets as if
+    // they were sealed); the report and the marker say plaintext.
+    let plain_dd = root.join("plain");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&plain_dd)]);
+    assert_eq!(code, 0, "{v}\n{err}");
+    let ck = checkpoint_bytes(&plain_dd);
+    assert!(ck.windows(SENT_P.len()).any(|w| w == SENT_P));
+    let e = Box::pin(ControlPlaneServer::start(kms_cfg(&plain_dd, &key)))
+        .await
+        .err()
+        .expect("a KMS server started on a plaintext import");
+    assert!(e.to_string().contains("PLAINTEXT"), "{e}");
+    assert_eq!(v["secrets_encryption"], "plaintext", "{v}");
+
+    // KMS import.
+    let dd = root.join("kms");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd), "--kms-key-file", s(&key)]);
+    assert_eq!(code, 0, "{v}\n{err}");
+    assert_eq!(v["secrets_encryption"], "kms", "{v}");
+    assert_eq!(v["secrets_encrypted"], 2, "{v}");
+    let ck = checkpoint_bytes(&dd);
+    for sent in [SENT_J, SENT_P] {
+        assert!(
+            !ck.windows(sent.len()).any(|w| w == sent),
+            "plaintext {} in the checkpoint",
+            String::from_utf8_lossy(sent)
+        );
+    }
+    {
+        let store = open_imported(&dd);
+        let (_, all) = entries(&store);
+        for k in [
+            "/registry/secrets/default/sj",
+            "/registry/secrets/default/sp",
+        ] {
+            assert!(
+                all[k].value.starts_with(b"k8s:enc:kms:v2:local-kms:"),
+                "{k}"
+            );
+        }
+        let marker = &all[core::str::from_utf8(KEY_SECRETS_ENCRYPTION_MARKER).unwrap()];
+        assert!(marker.value.starts_with(b"rk-secrets-encryption:v1:kms:"));
+        store.shutdown();
+    }
+
+    // Another key, and no KMS at all: refused before serving.
+    let e = Box::pin(ControlPlaneServer::start(kms_cfg(&dd, &wrong)))
+        .await
+        .err()
+        .expect("a server with another KMS key started on the import");
+    assert!(e.to_string().contains("drift"), "{e}");
+    let e = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(&dd)))
+        .await
+        .err()
+        .expect("a server without KMS started on a KMS import");
+    assert!(e.to_string().contains("WITHOUT"), "{e}");
+
+    // The right key: real GETs decode to the exact bytes.
+    let server = Box::pin(ControlPlaneServer::start(kms_cfg(&dd, &key)))
+        .await
+        .unwrap();
+    let cfg = RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+        .unwrap()
+        .with_wire_format(WirePreference::JsonOnly);
+    let admin = RemoteClient::from_config(cfg).unwrap();
+    let ctx = RequestContext::default();
+    for (name, want) in [("sj", &bytes_j), ("sp", &bytes_p)] {
+        let path = format!("/api/v1/namespaces/default/secrets/{name}");
+        let (_, body) = admin.get_path(&ctx, &path).await.unwrap();
+        let mut w = Vec::new();
+        let got: Secret =
+            rk_wire::decode_json(&body, &rk_wire::DecodeOptions::default(), &mut w).unwrap();
+        let data = got.data.unwrap();
+        assert_eq!(data["bin"].as_deref(), Some(want.as_slice()), "{name}");
+    }
+    Box::pin(server.shutdown()).await.unwrap();
+
+    // HA seed of the import verifies the marker and every envelope.
+    let rksnap = root.join("import.rksnap");
+    let o = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&dd),
+        "--from-checkpoint",
+        "--created-unix-secs=1700000000",
+    ]);
+    assert_eq!(o.code, 0, "{o:?}");
+    let seed = |k: &Path, target: &Path| {
+        cli(&[
+            "ctl",
+            "snapshot",
+            "restore",
+            s(&rksnap),
+            "--ha-seed",
+            "--initial-cluster",
+            "1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003",
+            "--cluster-token",
+            "rc16fa05",
+            "--unsafe-allow-volatile",
+            "--voter-id",
+            "1",
+            "--data-dir",
+            s(target),
+            "--kms-key-file",
+            s(k),
+            "-o",
+            "json",
+        ])
+    };
+    let refused = root.join("seed-wrong");
+    assert_eq!(seed(&wrong, &refused).code, 4);
+    assert!(!refused.exists());
+    let o = seed(&key, &root.join("seed-ok"));
+    assert_eq!(o.code, 0, "{o:?}");
+
+    // An encrypted source value is a mandatory reject, even with --skip-rejects.
+    let enc_snap = write_fixture(
+        &root,
+        "enc.db",
+        &etcd_snapshot(&[put(
+            5,
+            "/registry/secrets/default/k3s",
+            b"k8s:enc:aescbc:v1:key1:\x01\x02\x03\x04".to_vec(),
+        )]),
+    );
+    let enc_dd = root.join("enc");
+    let (code, v, _) = import(&[s(&enc_snap), "--data-dir", s(&enc_dd), "--skip-rejects"]);
+    assert_eq!(code, 6, "{v}");
+    assert_eq!(v["rejects"][0]["mandatory"], true, "{v}");
+    assert!(
+        v["rejects"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("k8s:enc:aescbc:v1:key1"),
+        "{v}"
+    );
+    assert!(!enc_dd.join("store").exists());
+}
+
+/// Unpadded base64url (RFC 4648 section 5), for building JWT-shaped test tokens.
+fn b64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let byte = |i: usize| usize::from(chunk.get(i).copied().unwrap_or(0));
+        let n = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        for k in 0..=chunk.len() {
+            let idx = (n >> (18 - 6 * k)) & 63;
+            out.push(char::from(A.get(idx).copied().unwrap_or(b'A')));
+        }
+    }
+    out
+}
+
+/// RC16FA-07: a populated legacy ServiceAccount token Secret (signed by the
+/// source cluster's key, which RustKube never trusts) is a mandatory reject
+/// by default, `--skip-rejects` included; with `--reissue-legacy-sa-tokens`
+/// its token is cleared, the shipped server's token controller signs a new
+/// one, and that token authenticates a real request as the ServiceAccount
+/// while the source token is `401`. Before the fix the stale bytes were
+/// imported silently and never authenticated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_sa_tokens_are_refused_or_reissued_and_authenticate() {
+    use rk_apiserver::kind::types::Secret;
+    use rk_client_api::{
+        CollectionRef, ContentFormat, CreateOptions, EncodedBody, GroupVersionResource,
+        NamespaceScope, RequestContext, RkClient,
+    };
+    use rk_client_remote::{
+        ClientAuth, RemoteClient, RemoteClientConfig, TokenSource, WirePreference,
+    };
+    use rustkube_server_single::{ServerConfig, SingleNodeServer};
+
+    const SA_UID: &str = "74000000-0000-4000-8000-000000000001";
+    // A JWT signed by the source cluster's key (`kid: source`), built at run
+    // time: the target never holds that key.
+    let old_token = [
+        br#"{"alg":"ES256","kid":"source"}"#.as_slice(),
+        br#"{"sub":"source"}"#,
+        b"source",
+    ]
+    .map(b64url)
+    .join(".");
+    let root = test_dir("import-rc16fa07");
+    let ns = serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "Namespace",
+        "metadata": {"name": "default", "uid": "74000000-0000-4000-8000-000000000000"},
+        "spec": {"finalizers": ["kubernetes"]}, "status": {"phase": "Active"}}))
+    .unwrap();
+    let sa = serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "ServiceAccount",
+        "metadata": {"name": "runner", "namespace": "default", "uid": SA_UID}}))
+    .unwrap();
+    let mut sec = Secret::default();
+    sec.metadata.name = "runner-token".to_owned();
+    sec.metadata.namespace = "default".to_owned();
+    sec.metadata.uid = "74000000-0000-4000-8000-000000000002".to_owned();
+    sec.metadata.annotations = Some(BTreeMap::from([
+        (
+            "kubernetes.io/service-account.name".to_owned(),
+            "runner".to_owned(),
+        ),
+        (
+            "kubernetes.io/service-account.uid".to_owned(),
+            SA_UID.to_owned(),
+        ),
+    ]));
+    sec.type_ = "kubernetes.io/service-account-token".to_owned();
+    sec.data = Some(BTreeMap::from([
+        ("token".to_owned(), Some(old_token.as_bytes().to_vec())),
+        ("namespace".to_owned(), Some(b"default".to_vec())),
+    ]));
+    sec.stamp_type_meta();
+    let mut sec_json = Vec::new();
+    rk_wire::encode_json(&sec, &mut sec_json).unwrap();
+    let snap = write_fixture(
+        &root,
+        "legacy.db",
+        &etcd_snapshot(&[
+            put(4, "/registry/namespaces/default", ns),
+            put(5, "/registry/serviceaccounts/default/runner", sa),
+            put(6, "/registry/secrets/default/runner-token", sec_json),
+        ]),
+    );
+    for extra in [&[][..], &["--skip-rejects"][..]] {
+        let dd = root.join(format!("refused-{}", extra.len()));
+        let mut args = vec![s(&snap), "--data-dir", s(&dd)];
+        args.extend_from_slice(extra);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 6, "{extra:?}: {v}");
+        assert_eq!(
+            v["rejects"][0]["key"],
+            "/registry/secrets/default/runner-token"
+        );
+        assert_eq!(v["rejects"][0]["mandatory"], true, "{v}");
+        let why = v["rejects"][0]["reason"].as_str().unwrap();
+        assert!(why.contains("--reissue-legacy-sa-tokens"), "{why}");
+        assert!(!dd.join("store").exists());
+    }
+
+    let dd = root.join("reissued");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd), "--reissue-legacy-sa-tokens"]);
+    assert_eq!(code, 0, "{v}\n{err}");
+    assert_eq!(
+        v["reissued_legacy_sa_tokens"],
+        json!(["default/runner-token"]),
+        "{v}"
+    );
+
+    let mut config = ServerConfig::for_tests(&dd);
+    config.enable_controllers = true;
+    let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+    let base = RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+        .unwrap()
+        .with_wire_format(WirePreference::JsonOnly);
+    let admin = RemoteClient::from_config(base.clone()).unwrap();
+    let ctx = RequestContext::default();
+    let mut token = None;
+    for _ in 0..120 {
+        let (_, body) = admin
+            .get_path(&ctx, "/api/v1/namespaces/default/secrets/runner-token")
+            .await
+            .unwrap();
+        let mut w = Vec::new();
+        let got: Secret =
+            rk_wire::decode_json(&body, &rk_wire::DecodeOptions::default(), &mut w).unwrap();
+        let t = got
+            .data
+            .and_then(|d| d.get("token").cloned().flatten())
+            .filter(|t| !t.is_empty());
+        if let Some(t) = t {
+            token = Some(String::from_utf8(t).unwrap());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let token = token.expect("the token controller never reissued the token");
+    assert_ne!(token, old_token, "the source token was kept");
+
+    let review = |tok: &str| {
+        let client = RemoteClient::from_config(base.clone().with_auth(ClientAuth::Bearer(
+            TokenSource::Static(tok.to_owned().into()),
+        )))
+        .unwrap();
+        async move {
+            client
+                .create(
+                    &RequestContext::default(),
+                    &CollectionRef::new(
+                        GroupVersionResource::new(
+                            "authentication.k8s.io",
+                            "v1",
+                            "selfsubjectreviews",
+                        ),
+                        NamespaceScope::Cluster,
+                    ),
+                    EncodedBody::new(
+                        ContentFormat::Json,
+                        br#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}"#
+                            .to_vec(),
+                    ),
+                    &CreateOptions::default(),
+                )
+                .await
+        }
+    };
+    let ok = review(&token)
+        .await
+        .expect("the reissued token did not authenticate");
+    let body: Value = serde_json::from_slice(&ok.body.bytes).unwrap();
+    assert_eq!(
+        body["status"]["userInfo"]["username"], "system:serviceaccount:default:runner",
+        "{body}"
+    );
+    let old = review(&old_token)
+        .await
+        .err()
+        .expect("the source token authenticated");
+    assert!(old.is_unauthorized(), "{old}");
+    Box::pin(server.shutdown()).await.unwrap();
+}

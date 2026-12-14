@@ -493,6 +493,12 @@ pub struct AgentConfig {
     pub client_ca_file: Option<PathBuf>,
     /// State root (`pki/`, `kubelet/`, `logs/`).
     pub data_dir: PathBuf,
+    /// DO-NOT-LAND negctl shim (no behaviour on base).
+    pub local_csi: bool,
+    /// DO-NOT-LAND negctl shim.
+    pub adopt_k3s_local_path: bool,
+    /// DO-NOT-LAND negctl shim.
+    pub k3s_storage_root: PathBuf,
     /// `spec.podCIDR`.
     pub pod_cidr: Option<String>,
     /// Registration taints (`--register-with-taints`).
@@ -577,6 +583,9 @@ impl AgentConfig {
             kubelet_port: None,
             client_ca_file: None,
             data_dir: PathBuf::from(DEFAULT_AGENT_DATA_DIR),
+            local_csi: true,
+            adopt_k3s_local_path: false,
+            k3s_storage_root: PathBuf::from("/var/lib/rancher/k3s/storage"),
             pod_cidr: None,
             taints: Vec::new(),
             labels: BTreeMap::new(),
@@ -2473,7 +2482,7 @@ impl AgentKubelet {
                     OciImageService::new(cfg.data_dir.join("images"), RegistryConfig::default())
                         .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
                 );
-                let volumes = Arc::new(HostVolumeManager::new(&kcfg.root_dir, true));
+                let volumes = Arc::new(agent_volume_manager(cfg, &kcfg.root_dir, &client));
                 let (conf_dir, bin_dirs) = net.map_or_else(
                     || (cni_conf_dir.clone(), vec![cni_bin_dir.clone()]),
                     |p| (p.conf_dir.clone(), p.bin_dirs.clone()),
@@ -4525,6 +4534,15 @@ async fn wait_for_signal() {
     drop(tokio::signal::ctrl_c().await);
 }
 
+/// DO-NOT-LAND negctl: the base agent's volume manager, extracted unchanged.
+fn agent_volume_manager(
+    _cfg: &AgentConfig,
+    kubelet_root: &Path,
+    _client: &RemoteClient,
+) -> HostVolumeManager {
+    HostVolumeManager::new(kubelet_root, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6266,5 +6284,145 @@ mod tests {
         let e = finish_proxy_run(outcome(Some(a), failed), &own).unwrap_err();
         assert!(e.to_string().contains("refuse foreign"), "{e}");
         assert_eq!(backend.state_snapshot(), before, "foreign table untouched");
+    }
+
+    /// RC16FA-09 / RC16FC-01: the joined worker's real volume manager
+    /// ([`agent_volume_manager`], what [`AgentKubelet::build`] installs) has
+    /// the server's CSI volume host. A Retain `rancher.io/local-path`
+    /// hostPath PV with its ownership handoff (converted by the kubelet's own
+    /// `claim_source`) is published in place from the adopted K3s root (same
+    /// inode, data intact); without `--adopt-k3s-local-path` that root keeps
+    /// CSI volumes held with the reason, never set up as a host path;
+    /// `--no-local-csi` is the bare manager. Before, every CSI plan on a
+    /// worker failed "none is configured".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::unreachable)]
+    async fn joined_worker_volume_manager_publishes_adopted_local_path_volumes() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        use rk_kubelet::volumes::{ClaimSource, VolumeKind, VolumeManager, VolumePlan};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let k3s = tmp.path().join("k3s-storage");
+        let vol = k3s.join("pvc-0a1b_default_data");
+        std::fs::create_dir_all(&vol).expect("k3s volume");
+        std::fs::write(vol.join("payload"), b"rc16fa09").expect("payload");
+        let client = RemoteClient::from_config(
+            RemoteClientConfig::new("https://127.0.0.1:9")
+                .expect("client config")
+                .with_insecure_skip_tls_verify(true),
+        )
+        .expect("client");
+        let cfg_for = |name: &str, adopt: bool, local_csi: bool| {
+            let mut cfg = AgentConfig::new(
+                BootstrapSource::NodeKubeconfig(PathBuf::from("/nonexistent")),
+                "worker-1",
+            );
+            cfg.data_dir = tmp.path().join(name);
+            cfg.k3s_storage_root.clone_from(&k3s);
+            cfg.adopt_k3s_local_path = adopt;
+            cfg.local_csi = local_csi;
+            cfg
+        };
+        let mut pv = rk_api_core::core_v1::PersistentVolume::default();
+        pv.metadata.name = "pvc-0a1b".to_owned();
+        pv.metadata.uid = "uid-pv-0a1b".to_owned();
+        pv.metadata.annotations = Some(BTreeMap::from([
+            (
+                "pv.kubernetes.io/provisioned-by".to_owned(),
+                "rancher.io/local-path".to_owned(),
+            ),
+            (
+                "local.csi.rustkube.io/ownership-handoff".to_owned(),
+                "true".to_owned(),
+            ),
+        ]));
+        pv.spec.storage_class_name = "local-path".to_owned();
+        pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        pv.spec.persistent_volume_source.host_path =
+            Some(Box::new(rk_api_core::core_v1::HostPathVolumeSource {
+                path: vol.display().to_string(),
+                type_: Some("DirectoryOrCreate".to_owned()),
+            }));
+        let csi = match rk_kubelet::volumes::claim_source("pvc-0a1b", &pv) {
+            ClaimSource::Csi(c) => c,
+            other => unreachable!("not a CSI plan: {other:?}"),
+        };
+        let plan = vec![VolumePlan {
+            name: "data".to_owned(),
+            kind: VolumeKind::Csi(csi),
+        }];
+        let setup = |cfg: AgentConfig| {
+            let mgr = Arc::new(agent_volume_manager(
+                &cfg,
+                &cfg.data_dir.join("kubelet"),
+                &client,
+            ));
+            let plan = plan.clone();
+            async move {
+                let has_csi = mgr.has_csi();
+                let m = Arc::clone(&mgr);
+                let res = tokio::task::spawn_blocking(move || m.setup("uid-1", &plan))
+                    .await
+                    .expect("join");
+                (has_csi, mgr, res)
+            }
+        };
+
+        // Adopted: published in place.
+        let (has_csi, mgr, res) = setup(cfg_for("adopt", true, true)).await;
+        assert!(has_csi);
+        let vols = res.expect("the adopted volume is published on the worker");
+        let path = vols.paths.get("data").cloned().expect("path");
+        let ino = |p: &Path| {
+            let m = std::fs::metadata(p).expect("stat");
+            (m.dev(), m.ino())
+        };
+        assert_eq!(ino(&path), ino(&vol), "same directory, no copy");
+        assert_eq!(
+            std::fs::read(path.join("payload")).expect("read"),
+            b"rc16fa09"
+        );
+        let m = Arc::clone(&mgr);
+        tokio::task::spawn_blocking(move || m.teardown("uid-1"))
+            .await
+            .expect("join")
+            .expect("teardown");
+        assert_eq!(
+            std::fs::read(vol.join("payload")).expect("kept"),
+            b"rc16fa09"
+        );
+
+        // K3s root present without the opt-in: held with the reason.
+        let (has_csi, _, res) = setup(cfg_for("held", false, true)).await;
+        assert!(has_csi);
+        let e = res.expect_err("published without --adopt-k3s-local-path");
+        assert!(
+            e.to_string().contains("K3s local-path storage exists"),
+            "{e}"
+        );
+
+        // --no-local-csi: the bare manager.
+        let (has_csi, _, res) = setup(cfg_for("off", true, false)).await;
+        assert!(!has_csi);
+        assert!(res.is_err());
+        assert_eq!(
+            std::fs::read(vol.join("payload")).expect("kept"),
+            b"rc16fa09"
+        );
+
+        let parsed = |extra: &[&str]| {
+            let mut a = vec!["--kubeconfig", "/k", "--node-name", "w"];
+            a.extend_from_slice(extra);
+            match parse_args(&args(&a)).expect("parse") {
+                AgentCommand::Run(cfg) => (cfg.local_csi, cfg.adopt_k3s_local_path),
+                other => unreachable!("unexpected parse result: {other:?}"),
+            }
+        };
+        assert_eq!(parsed(&[]), (true, false));
+        assert_eq!(parsed(&["--no-local-csi"]), (false, false));
+        assert_eq!(parsed(&["--adopt-k3s-local-path"]), (true, true));
+        assert!(USAGE.contains("--adopt-k3s-local-path") && USAGE.contains("--no-local-csi"));
     }
 }
