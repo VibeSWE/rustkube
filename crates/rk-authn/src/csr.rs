@@ -981,6 +981,9 @@ fn parse_subject_fields(
             let atv = sr.expect_tag(TAG_SEQUENCE)?;
             let mut ar = DerReader::new(atv);
             let oid = ar.expect_tag(TAG_OID)?;
+            // Go `parseName` (`parser.go:225-233`): every attribute type is a
+            // valid OID, known or not.
+            der::validate_der_oid(oid, "CSR subject attribute type")?;
             let (tag, value) = ar.read_tlv()?;
             ar.ensure_empty()?;
             if oid == OID_COMMON_NAME || oid == OID_ORGANIZATION {

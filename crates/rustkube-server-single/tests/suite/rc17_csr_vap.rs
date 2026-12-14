@@ -498,28 +498,97 @@ async fn rc17_fb01_client_signer_keeps_subject_sans_lifetime_and_skips_denied() 
     h.shutdown().await.unwrap();
 }
 
+/// Attribute type OID contents Go refuses: a non-minimal component
+/// (`06 04 55 80 04 0a`) and a truncated one (`06 02 55 84`).
+const NON_MINIMAL_OID: &[u8] = &[0x55, 0x80, 0x04, 0x0a];
+const TRUNCATED_OID: &[u8] = &[0x55, 0x84];
+
+/// `CN=alice` as Go issues it (`PrintableString`).
+const CN_ALICE_NAME_DER: &[u8] = &[
+    0x30, 0x10, 0x31, 0x0e, 0x30, 0x0c, 0x06, 0x03, 0x55, 0x04, 0x03, 0x13, 0x05, b'a', b'l', b'i',
+    b'c', b'e',
+];
+
+/// Raw DER `tag length body` (short lengths only).
+fn raw_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag, u8::try_from(body.len()).unwrap()];
+    out.extend_from_slice(body);
+    out
+}
+
 /// A request subject of single-valued RDNs `(oid, tag, value)`, raw DER
 /// (short lengths only).
 fn raw_subject(atvs: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
-    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag, u8::try_from(body.len()).unwrap()];
-        out.extend_from_slice(body);
-        out
-    }
+    let elements: Vec<(&[u8], Vec<u8>)> = atvs
+        .iter()
+        .map(|(oid, tag, value)| (*oid, raw_tlv(*tag, value)))
+        .collect();
+    raw_subject_elements(&elements)
+}
+
+/// A request subject of single-valued RDNs `(attribute type OID contents,
+/// whole value element)`, raw DER: the element may use any identifier
+/// form (a high-tag-number one included).
+fn raw_subject_elements(atvs: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
     let mut rdns = Vec::new();
-    for (oid, tag, value) in atvs {
-        let mut atv = tlv(0x06, oid);
-        atv.extend_from_slice(&tlv(*tag, value));
-        rdns.extend_from_slice(&tlv(0x31, &tlv(0x30, &atv)));
+    for (oid, element) in atvs {
+        let mut atv = raw_tlv(0x06, oid);
+        atv.extend_from_slice(element);
+        rdns.extend_from_slice(&raw_tlv(0x31, &raw_tlv(0x30, &atv)));
     }
-    tlv(0x30, &rdns)
+    raw_tlv(0x30, &rdns)
+}
+
+/// Creates a `kube-apiserver-client` request whose subject is `CN=alice`
+/// plus a high-tag-number `O` (`1f 81 00 "abc"`): accepted and stored byte
+/// for byte; once approved, issued for exactly `CN=alice`, no group.
+async fn check_high_tag_org_signs_as_cn_only(remote: &RemoteClient) {
+    const CN: &[u8] = &[0x55, 0x04, 0x03];
+    const O: &[u8] = &[0x55, 0x04, 0x0a];
+    let ctx = RequestContext::new(Identity::default());
+    let high_tag = raw_subject_elements(&[
+        (CN, raw_tlv(0x0c, b"alice")),
+        (O, vec![0x1f, 0x81, 0x00, 0x03, b'a', b'b', b'c']),
+    ]);
+    let g = rk_authn::generate_csr_with_subject_der(&high_tag, &[]).unwrap();
+    let request = g.csr_pem.into_bytes();
+    let obj = csr_object(
+        "rc17-high-tag",
+        CLIENT_SIGNER,
+        CLIENT_USAGES,
+        request.clone(),
+    );
+    let created = remote
+        .create_typed(&ctx, &obj, &CreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(created.0.spec.request.as_deref(), Some(&request[..]));
+    let stored = get_csr(remote, "rc17-high-tag").await;
+    assert_eq!(stored.0.spec.request.as_deref(), Some(&request[..]));
+    Box::pin(approve(remote, created)).await;
+    let pem = eventually(
+        "high-tag O request certificate issued",
+        Duration::from_secs(20),
+        || async { get_csr(remote, "rc17-high-tag").await.0.status.certificate },
+    )
+    .await;
+    let der = rk_authn::decode_pem_all(&String::from_utf8(pem).unwrap(), "CERTIFICATE")
+        .unwrap()
+        .remove(0);
+    let cert = rk_authn::parse_certificate(&der).unwrap();
+    assert_eq!(cert.subject_der, CN_ALICE_NAME_DER);
+    assert!(cert.subject_orgs.is_empty());
 }
 
 /// RC16FB-01-I on the shipped server: create validation refuses a request
 /// whose subject carries a value Go's `x509.ParseCertificateRequest`
-/// refuses (`CN` and the other attributes alike: upstream
-/// `validation.go:96-102`), and accepts and signs valid `NumericString`
-/// `CN` / `O` values.
+/// refuses (`CN` and the other attributes alike, and a non-minimal or
+/// truncated attribute type OID beside an ordinary `CN`, with Go's parse
+/// error on `spec.request`: upstream `validation.go:96-102`), and stores
+/// nothing for it; it accepts and signs valid `NumericString` `CN` / `O`
+/// values, and accepts a high-tag-number `O` beside `CN=alice` (stored
+/// byte for byte), signing it as upstream does: subject exactly
+/// `CN=alice`, the `O` dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rc17_fb01i_create_refuses_request_subjects_go_refuses() {
     const CN: &[u8] = &[0x55, 0x04, 0x03];
@@ -545,6 +614,20 @@ async fn rc17_fb01i_create_refuses_request_subjects_go_refuses() {
             raw_subject(&[(CN, 0x0c, b"alice"), (OU, 0x13, b"a@b")]),
         ),
         ("rc17-bad-cn", raw_subject(&[(CN, 0x13, b"a@b")])),
+        (
+            "rc17-bad-type",
+            raw_subject_elements(&[
+                (CN, raw_tlv(0x0c, b"alice")),
+                (NON_MINIMAL_OID, raw_tlv(0x0c, b"a")),
+            ]),
+        ),
+        (
+            "rc17-trunc-type",
+            raw_subject_elements(&[
+                (CN, raw_tlv(0x0c, b"alice")),
+                (TRUNCATED_OID, raw_tlv(0x0c, b"a")),
+            ]),
+        ),
     ];
     for (name, subject) in refused {
         let g = rk_authn::generate_csr_with_subject_der(&subject, &[]).unwrap();
@@ -554,7 +637,25 @@ async fn rc17_fb01i_create_refuses_request_subjects_go_refuses() {
             .await
             .expect_err(name);
         assert_eq!(err.status_code(), Some(422), "{name}: {err}");
+        let text = err.to_string();
+        assert!(text.contains("spec.request"), "{name}: {text}");
+        let go = match name {
+            "rc17-bad-type" => Some("asn1: syntax error: integer is not minimally encoded"),
+            "rc17-trunc-type" => Some("asn1: syntax error: truncated base 128 integer"),
+            _ => None,
+        };
+        if let Some(go) = go {
+            assert!(text.contains(go), "{name}: {text}");
+        }
+        let (code, v) = api
+            .get(&format!(
+                "/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}"
+            ))
+            .await;
+        assert_eq!(code, 404, "{name}: nothing stored: {v}");
     }
+
+    Box::pin(check_high_tag_org_signs_as_cn_only(&remote)).await;
 
     let numeric = raw_subject(&[(CN, 0x12, b"123"), (O, 0x12, b"42")]);
     let g = rk_authn::generate_csr_with_subject_der(&numeric, &[]).unwrap();

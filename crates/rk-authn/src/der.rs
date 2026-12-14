@@ -1308,18 +1308,24 @@ pub(crate) fn collect_subject_attribute(
     Ok(true)
 }
 
-/// One value of a certificate REQUEST's subject attribute as Go 1.27 reads
-/// it (`x509.ParseCertificateRequest` -> `parseName` -> `readASN1Any`, the
-/// tag compared as the whole identifier octet):
+/// One value of a certificate REQUEST's subject attribute as upstream
+/// v1.37.3's Go (1.26) reads it (`x509.ParseCertificateRequest` ->
+/// `encoding/asn1.Unmarshal` into `pkix.RDNSequence`, an `ANY` value
+/// decoded only when universal and primitive, i.e. the tag compared as the
+/// whole identifier octet):
 ///
 /// * the string types (`UTF8String`, `PrintableString` with `*` and `&`,
 ///   `T61String` as Latin-1, `IA5String`, `BMPString`, and `NumericString`,
 ///   digits and spaces only) are validated and decoded: `Ok(Some)`;
 /// * `INTEGER` (minimal, fits `int64`), `BIT STRING`, `OBJECT IDENTIFIER`,
-///   `UTCTime`, `GeneralizedTime` and `BOOLEAN` are validated as cryptobyte
-///   does, then `Ok(None)`: a valid non-string value, which
-///   `pkix.Name.FillFromRDNSequence` skips; `OCTET STRING`, `NULL` and every
-///   other tag are carried raw: `Ok(None)` too;
+///   `UTCTime`, `GeneralizedTime` (fractional seconds allowed) and
+///   `BOOLEAN` are validated as `encoding/asn1` does, then `Ok(None)`: a
+///   valid non-string value, which `pkix.Name.FillFromRDNSequence` skips;
+///   `OCTET STRING`, `NULL` and every other identifier, constructed,
+///   non-universal or high-tag-number (a valid one: the reader already
+///   refused a malformed tag number as `parseTagAndLength` does), is not
+///   decoded: `Ok(None)` too, so the attribute is dropped (a high-tag value
+///   under `O` is no group);
 /// * a value Go refuses is an error: Go then rejects the whole request
 ///   (create validation refuses it, and the signer never signs it).
 ///
@@ -1428,12 +1434,29 @@ fn two_digits(s: &[u8]) -> Option<(u32, &[u8])> {
     }
 }
 
-/// cryptobyte's `UTCTime` (`060102150405Z0700`, else `0601021504Z0700`)
-/// and `GeneralizedTime` (`20060102150405Z0700`, no fractional seconds)
-/// checks: Go `time.Parse` with the layout, then the value must be exactly
-/// what `Format` prints back (`Z`, never `+0000`).
+/// `encoding/asn1`'s `UTCTime` (`0601021504Z0700`, else
+/// `060102150405Z0700`) and `GeneralizedTime`
+/// (`20060102150405.999999999Z0700`) checks: Go `time.Parse` with the
+/// layout, then the value must be exactly what `Format` prints back (`Z`,
+/// never `+0000`; a fraction of one to nine digits without a trailing
+/// zero).
 fn go_time_ok(v: &[u8], long_year: bool, seconds: bool) -> bool {
-    match go_time_zone(v, long_year, seconds) {
+    let zone = go_time_zone(v, long_year, seconds);
+    let zone = match zone {
+        Some([b'.', rest @ ..]) if long_year => {
+            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            match rest.split_at_checked(digits) {
+                Some((fraction, zone))
+                    if (1..=9).contains(&digits) && fraction.last() != Some(&b'0') =>
+                {
+                    Some(zone)
+                }
+                _ => return false,
+            }
+        }
+        zone => zone,
+    };
+    match zone {
         Some(b"Z") => true,
         Some([b'+' | b'-', zone @ ..]) => {
             let Some((hh, rest)) = two_digits(zone) else {
@@ -2222,7 +2245,9 @@ fn split_pem_line(data: &[u8]) -> (&[u8], &[u8], usize) {
 pub(crate) fn validate_der_oid(oid: &[u8], what: &str) -> AuthResult<()> {
     const MAX_OID_COMPONENT: u64 = 0x7FFF_FFFF;
     if oid.is_empty() {
-        return Err(AuthError::invalid_certificate(format!("empty {what}")));
+        return Err(AuthError::invalid_certificate(format!(
+            "empty {what}: asn1: syntax error: zero length OBJECT IDENTIFIER"
+        )));
     }
     let mut shifted: u8 = 0;
     let mut value: u64 = 0;
@@ -2230,12 +2255,14 @@ pub(crate) fn validate_der_oid(oid: &[u8], what: &str) -> AuthResult<()> {
         // 5 * 7 bits == 35 bits -> any 6th byte is either non-minimal or > i32::MAX.
         if shifted == 5 {
             return Err(AuthError::invalid_certificate(format!(
-                "base-128 OID component exceeds i32::MAX in {what}"
+                "base-128 OID component exceeds i32::MAX in {what}: asn1: structure error: base 128 \
+                 integer too large"
             )));
         }
         if shifted == 0 && b == 0x80 {
             return Err(AuthError::invalid_certificate(format!(
-                "non-minimal base-128 OID component in {what}"
+                "non-minimal base-128 OID component in {what}: asn1: syntax error: integer is not \
+                 minimally encoded"
             )));
         }
         value = (value << 7) | u64::from(b & 0x7F);
@@ -2243,7 +2270,8 @@ pub(crate) fn validate_der_oid(oid: &[u8], what: &str) -> AuthResult<()> {
         if b & 0x80 == 0 {
             if value > MAX_OID_COMPONENT {
                 return Err(AuthError::invalid_certificate(format!(
-                    "base-128 OID component exceeds i32::MAX in {what}"
+                    "base-128 OID component exceeds i32::MAX in {what}: asn1: structure error: base \
+                     128 integer too large"
                 )));
             }
             shifted = 0;
@@ -2252,7 +2280,8 @@ pub(crate) fn validate_der_oid(oid: &[u8], what: &str) -> AuthResult<()> {
     }
     if shifted != 0 {
         return Err(AuthError::invalid_certificate(format!(
-            "unterminated base-128 OID component in {what}"
+            "unterminated base-128 OID component in {what}: asn1: syntax error: truncated base \
+             128 integer"
         )));
     }
     Ok(())
