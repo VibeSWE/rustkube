@@ -135,15 +135,24 @@ pub(crate) fn set_journal_complete(dir: &Path) -> Result<()> {
     VolData::set_complete(dir)
 }
 
-/// Durably removes departed `pods` from the global journal in `global_dir`.
-pub(crate) fn remove_stage_consumers(
+/// Durably rewrites the stage owners of the global journal in
+/// `global_dir`: `keep` added and `retire` removed in one atomic step
+/// ([`VolData::record_owners`]).
+pub(crate) fn record_stage_owners(
     paths: &KubeletPaths,
     dirs: &DurableDirs,
     global_dir: &Path,
-    pods: &[PodUid],
+    keep: &[PodUid],
+    retire: &[PodUid],
 ) -> Result<()> {
-    let pods: Vec<String> = pods.iter().map(|p| p.as_str().to_owned()).collect();
-    VolData::remove_consumers(global_dir, &pods, paths.root(), dirs)
+    let names = |p: &[PodUid]| -> Vec<String> { p.iter().map(|p| p.as_str().to_owned()).collect() };
+    VolData::record_owners(global_dir, &names(keep), &names(retire), paths.root(), dirs)
+}
+
+/// Records a completed stage and whether its staging path is a mount
+/// point ([`VolData::set_stage_complete`]).
+pub(crate) fn set_stage_complete(dir: &Path, mounted: bool) -> Result<()> {
+    VolData::set_stage_complete(dir, mounted)
 }
 
 /// Removes the global dir after a successful unstage.
