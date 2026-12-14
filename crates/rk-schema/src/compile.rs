@@ -114,7 +114,7 @@ pub enum FormatKind {
     Byte,
     /// RFC 3339 full-date `YYYY-MM-DD` (`date`).
     Date,
-    /// RFC 3339 date-time with uppercase `T`/`Z` (`date-time`).
+    /// RFC 3339 date-time, any case (`date-time`, strfmt `IsDateTime`).
     DateTime,
     /// Informational password hint (`password`).
     Password,
@@ -132,8 +132,36 @@ pub enum FormatKind {
     Uri,
     /// Email address (`email`).
     Email,
-    /// Go / ISO-8601 duration (`duration`).
+    /// Go `time.ParseDuration` or the strfmt unit fallback (`duration`).
     Duration,
+    /// 24 hex digits (`bsonobjectid`).
+    BsonObjectId,
+    /// RFC 1034 host name (`hostname`).
+    Hostname,
+    /// Version-3 UUID (`uuid3`).
+    Uuid3,
+    /// Version-4 UUID (`uuid4`).
+    Uuid4,
+    /// Version-5 UUID (`uuid5`).
+    Uuid5,
+    /// ISBN-10 or ISBN-13 (`isbn`).
+    Isbn,
+    /// ISBN-10 (`isbn10`).
+    Isbn10,
+    /// ISBN-13 (`isbn13`).
+    Isbn13,
+    /// Card number with a Luhn checksum (`creditcard`).
+    CreditCard,
+    /// US social security number (`ssn`).
+    Ssn,
+    /// `#RGB` / `#RRGGBB` (`hexcolor`).
+    HexColor,
+    /// `rgb(r, g, b)` (`rgbcolor`).
+    RgbColor,
+    /// RFC 1123 label (`k8s-short-name`).
+    K8sShortName,
+    /// RFC 1123 subdomain (`k8s-long-name`).
+    K8sLongName,
     /// Unknown/custom format (accepted per OpenAPI v3 spec).
     Other,
 }
@@ -149,7 +177,7 @@ impl FormatKind {
             "double" => Self::Double,
             "byte" => Self::Byte,
             "date" => Self::Date,
-            "date-time" => Self::DateTime,
+            "date-time" | "datetime" => Self::DateTime,
             "password" => Self::Password,
             "uuid" => Self::Uuid,
             "ipv4" => Self::Ipv4,
@@ -159,6 +187,20 @@ impl FormatKind {
             "uri" => Self::Uri,
             "email" => Self::Email,
             "duration" => Self::Duration,
+            "bsonobjectid" => Self::BsonObjectId,
+            "hostname" => Self::Hostname,
+            "uuid3" => Self::Uuid3,
+            "uuid4" => Self::Uuid4,
+            "uuid5" => Self::Uuid5,
+            "isbn" => Self::Isbn,
+            "isbn10" => Self::Isbn10,
+            "isbn13" => Self::Isbn13,
+            "creditcard" => Self::CreditCard,
+            "ssn" => Self::Ssn,
+            "hexcolor" => Self::HexColor,
+            "rgbcolor" => Self::RgbColor,
+            "k8s-short-name" => Self::K8sShortName,
+            "k8s-long-name" => Self::K8sLongName,
             _ => Self::Other,
         }
     }
