@@ -5,7 +5,6 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash as _, Hasher};
-use std::net::{Ipv4Addr, Ipv6Addr};
 
 use rk_dyndoc::{DynDoc, DynNode, NodeId, ValueKind, ValueRef};
 
@@ -14,6 +13,7 @@ use crate::compile::{
     SchemaType,
 };
 use crate::error::{ErrorList, ValidationErrorKind};
+use crate::formats;
 use crate::props::ListType;
 
 const MAX_VALIDATE_DEPTH: usize = 128;
@@ -537,24 +537,7 @@ impl ValidateCtx<'_> {
     /// with a format of the registry that does not parse is
     /// `errors.InvalidType(path, in, format, value)`.
     fn check_openapi_string_format(&mut self, sn: &SchemaNode, fmt: FormatKind, s: &str) {
-        let ok = match fmt {
-            FormatKind::Byte => is_valid_base64(s),
-            FormatKind::Date => is_valid_rfc3339_date(s),
-            FormatKind::DateTime => is_valid_rfc3339_datetime(s),
-            FormatKind::Uuid => is_valid_uuid(s),
-            FormatKind::Ipv4 => s.parse::<Ipv4Addr>().is_ok(),
-            FormatKind::Ipv6 => s.parse::<Ipv6Addr>().is_ok(),
-            FormatKind::Cidr => is_valid_cidr(s),
-            FormatKind::Uri => is_valid_uri(s),
-            FormatKind::Email => is_valid_email(s),
-            FormatKind::Duration => is_valid_duration(s),
-            FormatKind::Password
-            | FormatKind::Other
-            | FormatKind::Int32
-            | FormatKind::Int64
-            | FormatKind::Float
-            | FormatKind::Double => true,
-        };
+        let (ok, _) = string_format_ok(fmt, s);
         if !ok {
             let name = self.schema.format_name(sn).to_owned();
             self.push_invalid_type(&name, s);
@@ -562,24 +545,7 @@ impl ValidateCtx<'_> {
     }
 
     fn check_string_format(&mut self, fmt: FormatKind, s: &str) {
-        let (ok, fmt_name) = match fmt {
-            FormatKind::Byte => (is_valid_base64(s), "byte"),
-            FormatKind::Date => (is_valid_rfc3339_date(s), "date"),
-            FormatKind::DateTime => (is_valid_rfc3339_datetime(s), "date-time"),
-            FormatKind::Uuid => (is_valid_uuid(s), "uuid"),
-            FormatKind::Ipv4 => (s.parse::<Ipv4Addr>().is_ok(), "ipv4"),
-            FormatKind::Ipv6 => (s.parse::<Ipv6Addr>().is_ok(), "ipv6"),
-            FormatKind::Cidr => (is_valid_cidr(s), "cidr"),
-            FormatKind::Uri => (is_valid_uri(s), "uri"),
-            FormatKind::Email => (is_valid_email(s), "email"),
-            FormatKind::Duration => (is_valid_duration(s), "duration"),
-            FormatKind::Password
-            | FormatKind::Other
-            | FormatKind::Int32
-            | FormatKind::Int64
-            | FormatKind::Float
-            | FormatKind::Double => (true, ""),
-        };
+        let (ok, fmt_name) = string_format_ok(fmt, s);
         if !ok {
             self.errs.push_parts(
                 ValidationErrorKind::Invalid,
@@ -1593,6 +1559,36 @@ fn hash_map_key_tuple(
     hasher.finish()
 }
 
+/// Whether `s` meets the string format `fmt`, and the format's name: one
+/// checker for custom resources and defaults.
+fn string_format_ok(fmt: FormatKind, s: &str) -> (bool, &'static str) {
+    match fmt {
+        FormatKind::Byte => (is_valid_base64(s), "byte"),
+        FormatKind::Date => (is_valid_rfc3339_date(s), "date"),
+        FormatKind::DateTime => (is_valid_rfc3339_datetime(s), "date-time"),
+        FormatKind::Uuid => (is_valid_uuid(s), "uuid"),
+        FormatKind::Ipv4 => (
+            formats::sloppy_parse_ip(s.as_bytes()) && s.contains('.'),
+            "ipv4",
+        ),
+        FormatKind::Ipv6 => (
+            formats::std_parse_ip(s.as_bytes()) && s.contains(':'),
+            "ipv6",
+        ),
+        FormatKind::Cidr => (formats::sloppy_parse_cidr(s.as_bytes()), "cidr"),
+        FormatKind::Mac => (formats::is_mac(s.as_bytes()), "mac"),
+        FormatKind::Uri => (formats::is_request_uri(s), "uri"),
+        FormatKind::Email => (is_valid_email(s), "email"),
+        FormatKind::Duration => (is_valid_duration(s), "duration"),
+        FormatKind::Password
+        | FormatKind::Other
+        | FormatKind::Int32
+        | FormatKind::Int64
+        | FormatKind::Float
+        | FormatKind::Double => (true, ""),
+    }
+}
+
 fn is_valid_api_version(s: &str) -> bool {
     if s.is_empty() || s.bytes().any(|b| b.is_ascii_whitespace()) {
         return false;
@@ -1735,54 +1731,6 @@ fn is_valid_uuid(s: &str) -> bool {
         }
     }
     true
-}
-
-/// Validates IPv4 or IPv6 CIDR notation (`<ip>/<prefix>`).
-fn is_valid_cidr(s: &str) -> bool {
-    let Some((ip_str, prefix_str)) = s.split_once('/') else {
-        return false;
-    };
-    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    let Ok(prefix) = prefix_str.parse::<u8>() else {
-        return false;
-    };
-    if ip_str.parse::<Ipv4Addr>().is_ok() {
-        prefix <= 32
-    } else if ip_str.parse::<Ipv6Addr>().is_ok() {
-        prefix <= 128
-    } else {
-        false
-    }
-}
-
-/// Validates RFC 3986 URI (`scheme ":" hier-part [ "?" query ] [ "#" fragment ]`).
-fn is_valid_uri(s: &str) -> bool {
-    let Some((scheme, rest)) = s.split_once(':') else {
-        return false;
-    };
-    let mut scheme_bytes = scheme.bytes();
-    let Some(first) = scheme_bytes.next() else {
-        return false;
-    };
-    if !first.is_ascii_alphabetic() {
-        return false;
-    }
-    if !scheme_bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
-        return false;
-    }
-    if rest.is_empty() {
-        return false;
-    }
-    !rest.bytes().any(|b| {
-        b <= 0x20
-            || b == 0x7f
-            || matches!(
-                b,
-                b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'
-            )
-    })
 }
 
 /// Lightweight email validator (`local@domain`).
