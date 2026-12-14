@@ -245,6 +245,8 @@ struct Faults {
     late_landed: tokio::sync::Notify,
     /// HTTP status codes failing the next `csinodes` `GET`s.
     get_script: Mutex<VecDeque<i32>>,
+    /// Likewise the next `nodes` `GET`s.
+    node_get_script: Mutex<VecDeque<i32>>,
 }
 
 fn status_error(code: i32, reason: &str) -> ClientError {
@@ -283,6 +285,22 @@ impl Faults {
     fn next_get_scripted(&self) -> Option<ClientError> {
         let code = self
             .get_script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()?;
+        Some(status_error(code, "InternalError"))
+    }
+
+    fn fail_next_node_get_with(&self, code: i32) {
+        self.node_get_script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(code);
+    }
+
+    fn next_node_get_scripted(&self) -> Option<ClientError> {
+        let code = self
+            .node_get_script
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front()?;
@@ -414,10 +432,10 @@ impl<C: RkClient + Clone + Send + Sync + 'static> RkClient for Racing<C> {
         target: &ObjectRef,
         opts: &GetOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        let scripted = if target.gvr.resource == "csinodes" {
-            self.faults.next_get_scripted()
-        } else {
-            None
+        let scripted = match target.gvr.resource.as_str() {
+            "csinodes" => self.faults.next_get_scripted(),
+            "nodes" => self.faults.next_node_get_scripted(),
+            _ => None,
         };
         let get = self.inner.get(ctx, target, opts);
         async move {
@@ -1894,6 +1912,70 @@ async fn held_writes_landing_after_cancellation_converge_to_the_registry() {
         let _errors = Box::pin(sync.pass()).await;
         Box::pin(assert_converged(r, NODE, &registry, &[BUILTIN])).await;
     }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-A2-4-R4-1: a registration of a deregistered driver that fails at
+/// its first read, with no registration after it, never strands the older
+/// registration: one pass later neither object lists the driver. Two
+/// first reads: the `Node` `GET` (the attempt's first read of all), and
+/// the first `CSINode` `GET` (after its `Node` step) of an attempt queued
+/// behind the older removal's held `CSINode` write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_1_a_failed_first_read_never_strands_an_older_removal() {
+    for node_read in [true, false] {
+        Box::pin(failed_first_read_after_a_removal(node_read)).await;
+    }
+}
+
+async fn failed_first_read_after_a_removal(node_read: bool) {
+    const X: &str = "x.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, faults, registry, sync) = Box::pin(converged_with_y(dir.path())).await;
+    let r = &remote;
+    let x1 = registered(X, "x-1", None, &[]);
+    Box::pin(register(&sync, &registry, &x1))
+        .await
+        .expect("register x-1");
+    assert!(registry.deregister(X, None));
+    let attempt = Arc::new(registered(X, "x-3", None, &[]));
+    let st = if node_read {
+        faults.fail_next_node_get_with(500);
+        sync.before_commit(attempt).await
+    } else {
+        faults.barrier.store(true, Ordering::SeqCst);
+        let older = tokio::spawn({
+            let sync = sync.clone();
+            async move { Box::pin(sync.pass()).await.len() }
+        });
+        tokio::time::timeout(Duration::from_secs(5), faults.barrier_arrived.notified())
+            .await
+            .expect("the older removal is held");
+        let hook = tokio::spawn({
+            let sync = sync.clone();
+            async move { sync.before_commit(attempt).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        faults.fail_next_csinode_get_with(500);
+        assert!(release_held(&faults).await, "the older removal landed");
+        let _older = older.await.unwrap();
+        hook.await.unwrap()
+    }
+    .expect_err("the attempt fails at its first read");
+    assert!(st.is_transient(), "{st:?}");
+    let _errors = Box::pin(sync.pass()).await;
+    let n = node(r).await.unwrap();
+    assert!(
+        !node_ids(&n).contains_key(X),
+        "no nodeid entry of the driver (node_read={node_read})"
+    );
+    let c = csi_node(r).await.unwrap();
+    assert!(
+        !names(&c).contains(X),
+        "no CSINode entry of the driver (node_read={node_read})"
+    );
+    Box::pin(assert_converged(r, NODE, &registry, &[BUILTIN])).await;
 
     handle.shutdown().await.unwrap();
 }
