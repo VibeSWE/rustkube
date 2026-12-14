@@ -461,52 +461,145 @@ pub struct ServerFacts {
     pub backend: PodNetworkBackend,
 }
 
-/// The server command a server unit with `settings` and environment `env`
-/// runs (its argv plus `RUSTKUBE_CONFIG` from `env`).
+/// F-324 R8-3: what a server unit runs with, read ONCE: its argv (after
+/// `server`) and its configuration file's path and text, read through
+/// [`read_config`]. Both parsers ([`Self::command`], [`Self::argv`]) take
+/// these checked bytes; nothing reopens the file by name.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServerInput {
+    /// The unit's words after `server` (its `--config` flags included).
+    pub args: Vec<String>,
+    /// The configuration file and its text (`None`: no file).
+    pub config: Option<(PathBuf, String)>,
+}
+
+impl ServerInput {
+    fn file(&self) -> Option<(&Path, &str)> {
+        self.config.as_ref().map(|(p, t)| (p.as_path(), t.as_str()))
+    }
+
+    fn origin(&self) -> String {
+        self.config.as_ref().map_or_else(
+            || "no configuration file".to_owned(),
+            |(p, _)| p.display().to_string(),
+        )
+    }
+
+    /// The parsed server command.
+    ///
+    /// # Errors
+    /// The configuration does not parse (A2-5: refused, never defaulted).
+    pub fn command(&self) -> Result<rustkube_server_single::cli::Command, String> {
+        rustkube_server_single::cli::parse_args_with_config_text(
+            core::iter::once("server".to_owned()).chain(self.args.iter().cloned()),
+            self.file(),
+        )
+        .map_err(|e| {
+            format!(
+                "{SERVER_UNIT}: its configuration ({}) does not parse: {e}",
+                self.origin()
+            )
+        })
+    }
+
+    /// The effective argv (after `server`): the configuration's flags
+    /// first, then the unit's own words.
+    ///
+    /// # Errors
+    /// As [`Self::command`].
+    pub fn argv(&self) -> Result<Vec<String>, String> {
+        rustkube_server_single::config_file::with_config_text(self.args.clone(), self.file())
+            .map_err(|e| {
+                format!(
+                    "{SERVER_UNIT}: its configuration ({}) does not parse: {e}",
+                    self.origin()
+                )
+            })
+    }
+}
+
+/// F-324 R8-3: the configuration file a server with argv `args` (after
+/// `server`) and `RUSTKUBE_CONFIG` `env_config` reads, and its text, read
+/// once through [`open_input`] (bounded, nonblocking, no symlink, FIFO or
+/// mount): the last `--config`, else `RUSTKUBE_CONFIG`, else the default
+/// path. `None`: no file named and the default is absent (a missing
+/// optional default is not a refused input).
 ///
 /// # Errors
-/// The unit's argv cannot be followed, or the configuration it names does
-/// not parse (A2-5: refused, never defaulted).
-pub fn server_command(
+/// A named file that is absent, or any file that is unsafe or unreadable.
+pub fn read_config(
+    args: &[String],
+    env_config: Option<&str>,
+) -> Result<Option<(PathBuf, String)>, String> {
+    read_config_with(args, env_config, &read_file)
+}
+
+/// [`read_config`] with the reader given (`read`: [`read_file`] on a host).
+///
+/// # Errors
+/// As [`read_config`].
+pub fn read_config_with(
+    args: &[String],
+    env_config: Option<&str>,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> Result<Option<(PathBuf, String)>, String> {
+    let mut flag = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if let Some(v) = a.strip_prefix("--config=") {
+            flag = Some(PathBuf::from(v));
+        } else if a == "--config" {
+            flag = Some(PathBuf::from(it.next().ok_or("--config has no value")?));
+        }
+    }
+    let named = flag.or_else(|| env_config.filter(|v| !v.is_empty()).map(PathBuf::from));
+    let path = named
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(rustkube_server_single::config_file::DEFAULT_CONFIG_PATH));
+    match read(&path) {
+        Ok(text) => Ok(Some((path, text))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && named.is_none() => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("{}: does not exist", path.display()))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// [`ServerInput`] of a server unit with `settings` and environment `env`
+/// (its argv plus `RUSTKUBE_CONFIG` from `env`).
+///
+/// # Errors
+/// The unit's argv cannot be followed, or its configuration file is
+/// absent (when named), unsafe or unreadable.
+pub fn server_input(
     settings: &UnitSettings,
     env: &BTreeMap<String, String>,
-) -> Result<rustkube_server_single::cli::Command, String> {
-    use rustkube_server_single::cli::parse_args_with_config_env;
+) -> Result<ServerInput, String> {
     let exec = settings
         .exec_start
         .as_deref()
         .ok_or_else(|| format!("{SERVER_UNIT} has no ExecStart="))?;
     let args = exec_args(exec, "server", env).map_err(|e| format!("{SERVER_UNIT}: {e}"))?;
-    let config = env.get("RUSTKUBE_CONFIG").map(String::as_str);
-    // U6: every configuration file the parser would read is opened safely
-    // first (a symlink, FIFO or mount refuses before any read).
-    let flagged = args
-        .iter()
-        .zip(args.iter().skip(1))
-        .filter(|(f, _)| *f == "--config")
-        .map(|(_, v)| v.as_str());
-    let inline = args.iter().filter_map(|a| a.strip_prefix("--config="));
-    let default = config.unwrap_or(rustkube_server_single::config_file::DEFAULT_CONFIG_PATH);
-    for c in core::iter::once(default).chain(flagged).chain(inline) {
-        match open_input(Path::new(c)) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{SERVER_UNIT}: its configuration {e}")),
-        }
-    }
-    parse_args_with_config_env(core::iter::once("server".to_owned()).chain(args), config).map_err(
-        |e| {
-            format!(
-                "{SERVER_UNIT}: its configuration (RUSTKUBE_CONFIG={}) does not parse: {e}",
-                config.unwrap_or(rustkube_server_single::config_file::DEFAULT_CONFIG_PATH)
-            )
-        },
-    )
+    let config = read_config(&args, env.get("RUSTKUBE_CONFIG").map(String::as_str))
+        .map_err(|e| format!("{SERVER_UNIT}: its configuration {e}"))?;
+    Ok(ServerInput { args, config })
+}
+
+/// The server command a server unit with `settings` and environment `env`
+/// runs ([`server_input`], then [`ServerInput::command`]).
+///
+/// # Errors
+/// As [`server_input`] and [`ServerInput::command`].
+pub fn server_command(
+    settings: &UnitSettings,
+    env: &BTreeMap<String, String>,
+) -> Result<rustkube_server_single::cli::Command, String> {
+    server_input(settings, env)?.command()
 }
 
 /// The effective argv (after `server`) of a server unit with `settings`
-/// and environment `env`: its configuration file's flags (`RUSTKUBE_CONFIG`
-/// from `env`, else the default path) first, then the unit's own words.
+/// and environment `env` ([`server_input`], then [`ServerInput::argv`]).
 ///
 /// # Errors
 /// As [`server_command`].
@@ -514,19 +607,26 @@ pub fn server_argv(
     settings: &UnitSettings,
     env: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, String> {
-    use rustkube_server_single::config_file::{DEFAULT_CONFIG_PATH, with_config_args};
-    let exec = settings
-        .exec_start
-        .as_deref()
-        .ok_or_else(|| format!("{SERVER_UNIT} has no ExecStart="))?;
-    let args = exec_args(exec, "server", env).map_err(|e| format!("{SERVER_UNIT}: {e}"))?;
-    let config = env.get("RUSTKUBE_CONFIG").map(String::as_str);
-    with_config_args(args, config, Path::new(DEFAULT_CONFIG_PATH)).map_err(|e| {
-        format!(
-            "{SERVER_UNIT}: its configuration (RUSTKUBE_CONFIG={}) does not parse: {e}",
-            config.unwrap_or(DEFAULT_CONFIG_PATH)
-        )
-    })
+    server_input(settings, env)?.argv()
+}
+
+/// F-324 R8-3: the server command with no unit (a lone `rustkube server`
+/// with `RUSTKUBE_CONFIG` `env_config`): its configuration read once with
+/// `read` ([`read_config_with`]).
+///
+/// # Errors
+/// As [`read_config`] and [`ServerInput::command`].
+pub fn default_server_command(
+    env_config: Option<&str>,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> Result<rustkube_server_single::cli::Command, String> {
+    let config =
+        read_config_with(&[], env_config, read).map_err(|e| format!("server configuration {e}"))?;
+    ServerInput {
+        args: Vec::new(),
+        config,
+    }
+    .command()
 }
 
 /// [`ServerFacts`] of a parsed server command.

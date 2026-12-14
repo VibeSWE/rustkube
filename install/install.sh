@@ -178,6 +178,16 @@ else
   [ -n "$NODE_NAME" ] && fatal "--node-name needs --join URL (agent mode)"
 fi
 
+# R8-3: an existing configuration or environment file this run reads or
+# writes must be a regular file: a symlink, FIFO or other special file is
+# refused here, before anything is staged or written (`cat` would follow
+# a symlink, and a FIFO would block or be taken for absent).
+for f in "$CONFIG" /etc/rustkube/rustkube.env /etc/rustkube/agent/agent.env; do
+  if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then
+    fatal "$f is not a regular file (a symlink, FIFO or other special file): refused before any change (nothing was installed or modified)"
+  fi
+done
+
 # --- binary --------------------------------------------------------------------
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then

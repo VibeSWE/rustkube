@@ -652,15 +652,6 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
     Ok(Some(a))
 }
 
-/// The server configuration this host runs with (`config.yaml` applied).
-fn server_config() -> Option<Box<rustkube_server_single::ServerConfig>> {
-    use rustkube_server_single::cli::{Command as Cli, parse_args};
-    match parse_args(["server"]) {
-        Ok(Cli::RunSingleNode(cfg)) => Some(cfg),
-        _ => None,
-    }
-}
-
 /// Runs `rustkube install-service <args>`.
 pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let a = match parse(args) {
@@ -759,7 +750,11 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         &bin,
         &unit_dir,
         &units,
-        Outcome { rt, both_roles },
+        &Outcome {
+            rt,
+            both_roles,
+            kubeconfig: plan.kubeconfig.clone(),
+        },
     );
     0
 }
@@ -792,6 +787,9 @@ struct Plan {
     /// U4: the other role's unit files to rewrite before any restart (a
     /// generated `Type=simple` unit as `Type=exec`).
     peers: Vec<(&'static str, String)>,
+    /// F-324 R8-3: the server's kubeconfig, from its checked configuration
+    /// (`None`: an agent install).
+    kubeconfig: Option<PathBuf>,
 }
 
 /// Every check of an install, before anything is written (and all that
@@ -821,6 +819,7 @@ fn preflight(
         bin,
         check_config: a.check_config.as_deref(),
         no_start: a.no_start,
+        server: None,
     };
     checks(mode, units, roles, &hostroles::read_file, probe, &inputs)
 }
@@ -837,6 +836,24 @@ fn checks(
     probe: &dyn colocation::Probe,
     inputs: &Inputs<'_>,
 ) -> Result<Plan, Stop> {
+    // R8-3: a server install's own unit, environment and configuration
+    // (the --check-config stand-in in place of the default) are read once
+    // through the checked reader and parsed from those bytes, alone or
+    // beside a worker; check_host and the summary reuse them.
+    let own = match mode {
+        Mode::Server => {
+            Some(own_server_input(units, read, inputs.check_config).map_err(Stop::Refused)?)
+        }
+        Mode::Agent(_) => None,
+    };
+    let kubeconfig = match &own {
+        Some(i) => Some(server_kubeconfig(&i.command().map_err(Stop::Refused)?)),
+        None => None,
+    };
+    let inputs = &Inputs {
+        server: own.as_ref(),
+        ..*inputs
+    };
     let rt_obs = observe_rt(&roles, probe).map_err(Stop::Refused)?;
     let host = HostView {
         roles: &roles,
@@ -873,7 +890,53 @@ fn checks(
         rt_obs,
         rt_expected,
         peers,
+        kubeconfig,
     })
+}
+
+/// F-324 R8-3: the [`hostroles::ServerInput`] of the server unit this
+/// install writes (`units`): its environment files read with `read`, its
+/// configuration through [`hostroles::read_config`] once, with
+/// `check_config` (install.sh's `--check-config`) standing in for the
+/// default file unless the environment or the unit names another one.
+///
+/// # Errors
+/// No server unit rendered, or an input that is absent (when named),
+/// unsafe or unreadable.
+fn own_server_input(
+    units: &[(&'static str, String)],
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+    check_config: Option<&Path>,
+) -> Result<hostroles::ServerInput, String> {
+    let settings = units
+        .iter()
+        .find(|(n, _)| *n == SERVER_UNIT)
+        .map(|(_, t)| hostroles::unit_settings(core::slice::from_ref(t)))
+        .ok_or_else(|| format!("no {SERVER_UNIT} rendered"))?;
+    let env = hostroles::unit_env(&settings, read)?;
+    let named = env.get("RUSTKUBE_CONFIG").filter(|c| !c.is_empty());
+    let exec = settings.exec_start.as_deref().unwrap_or_default();
+    let args = hostroles::exec_args(exec, "server", &env)?;
+    let flagged = args
+        .iter()
+        .any(|a| a == "--config" || a.starts_with("--config="));
+    match check_config {
+        Some(c) if !flagged && named.is_none_or(|n| Path::new(n) == Path::new(CONFIG_FILE)) => {
+            let config = hostroles::read_config(&[format!("--config={}", c.display())], None)
+                .map_err(|e| format!("--check-config {e}"))?;
+            Ok(hostroles::ServerInput { args, config })
+        }
+        _ => hostroles::server_input(&settings, &env),
+    }
+}
+
+/// The kubeconfig a parsed server command writes.
+fn server_kubeconfig(cmd: &rustkube_server_single::cli::Command) -> PathBuf {
+    use rustkube_server_single::cli::Command as Cli;
+    match cmd {
+        Cli::RunSingleNode(cfg) => cfg.kubeconfig_path(),
+        _ => PathBuf::from(rustkube_server_single::DEFAULT_DATA_DIR).join("admin.kubeconfig"),
+    }
 }
 
 /// F-324 R7-4 (U4): on a dual-role host the other role's unit files,
@@ -1233,6 +1296,9 @@ struct Inputs<'a> {
     check_config: Option<&'a Path>,
     /// `--no-start`: nothing is (re)started.
     no_start: bool,
+    /// F-324 R8-3: the server unit this install writes, its environment
+    /// and configuration as [`checks`] read them once (`None`: read here).
+    server: Option<&'a hostroles::ServerInput>,
 }
 
 /// The host as [`check_host`] sees it.
@@ -1335,10 +1401,13 @@ fn installed_rt_matches(
 }
 
 /// What the summary reports beyond the units.
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
 struct Outcome {
     rt: RtUnit,
     both_roles: bool,
+    /// F-324 R8-3: the server's kubeconfig, from the configuration
+    /// preflight read and parsed (`None`: an agent install).
+    kubeconfig: Option<PathBuf>,
 }
 
 /// Whether `mode` (rendered as `units`) may be installed on a host that
@@ -1371,14 +1440,25 @@ fn check_host(
     host: &HostView<'_>,
     inputs: &Inputs<'_>,
 ) -> Result<Option<&'static str>, String> {
-    use hostroles::{agent_config, server_command, unit_env, unit_settings};
-    if let (Mode::Server, Some(c)) = (mode, inputs.check_config) {
-        rustkube_server_single::cli::parse_args_with_config_env(
-            ["server"],
-            Some(c.display().to_string().as_str()),
-        )
-        .map_err(|e| format!("--check-config {}: {e}", c.display()))?;
+    use hostroles::{agent_config, unit_env, unit_settings};
+    // S6: a runtime unit without its agent unit refuses first, with a
+    // sequence that works, before any input of this install is read.
+    if matches!(mode, Mode::Server) && host.roles.has_agent() && host.roles.agent.is_none() {
+        return Err(runtime_only_guidance(host.roles));
     }
+    // R8-3: a server install's own inputs, read once (by `checks`, else
+    // here) through the checked reader and parsed from those bytes, alone
+    // or beside a worker.
+    let own;
+    let own_input = match (mode, inputs.server) {
+        (_, Some(i)) => Some(i),
+        (Mode::Server, None) => {
+            own = own_server_input(units, host.read, inputs.check_config)?;
+            own.command()?;
+            Some(&own)
+        }
+        (Mode::Agent(_), None) => None,
+    };
     let roles = host.roles;
     admit_peers(mode, roles, host.probe)?;
     let rendered = |name: &str| {
@@ -1425,9 +1505,17 @@ fn check_host(
             *e = c.display().to_string();
         }
     }
-    let server_facts = hostroles::facts_of(&server_command(&server, &server_env)?)?;
-    let server_layout =
-        colocation::ServerLayout::of_unit(&server, &server_env, inputs.check_config)?;
+    let server_input = match own_input {
+        Some(i) => i.clone(),
+        None => hostroles::server_input(&server, &server_env)?,
+    };
+    let server_facts = hostroles::facts_of(&server_input.command()?)?;
+    let server_layout = colocation::ServerLayout::of_input(
+        &server,
+        &server_env,
+        &server_input,
+        inputs.check_config,
+    )?;
     // R6-6: an installed worker this binary cannot read (an rc16 unit, or
     // an edited one) gets the sequence that works.
     let unreadable = |e: String| match mode {
@@ -2352,7 +2440,7 @@ fn summary(
     bin: &Path,
     unit_dir: &Path,
     units: &[(&'static str, String)],
-    outcome: Outcome,
+    outcome: &Outcome,
 ) {
     for (name, text) in units {
         // A2-13: each unit's own KillMode, as written.
@@ -2389,10 +2477,9 @@ fn summary(
     }
     match mode {
         Mode::Server => {
-            let kubeconfig = server_config().map_or_else(
-                || PathBuf::from(rustkube_server_single::DEFAULT_DATA_DIR).join("admin.kubeconfig"),
-                |c| c.kubeconfig_path(),
-            );
+            let kubeconfig = outcome.kubeconfig.clone().unwrap_or_else(|| {
+                PathBuf::from(rustkube_server_single::DEFAULT_DATA_DIR).join("admin.kubeconfig")
+            });
             drop(writeln!(
                 out,
                 "config: {CONFIG_FILE} (server flags as YAML; then `systemctl restart rustkube`)\n\
@@ -3352,9 +3439,10 @@ mod tests {
             Path::new(DEFAULT_BIN),
             Path::new(DEFAULT_UNIT_DIR),
             &units,
-            Outcome {
+            &Outcome {
                 rt: RtUnit::RestartPending,
                 both_roles: false,
+                kubeconfig: None,
             },
         );
         let out = String::from_utf8(out).unwrap();
@@ -3486,6 +3574,7 @@ mod tests {
             bin: Path::new(DEFAULT_BIN),
             check_config,
             no_start: false,
+            server: None,
         };
         check_host(mode, units, &host, &inputs).map(|_| ())
     }
@@ -3597,6 +3686,7 @@ mod tests {
             bin: Path::new(DEFAULT_BIN),
             check_config: None,
             no_start: false,
+            server: None,
         };
         let r = check_host(&Mode::Server, &units, &host, &inputs);
         assert!(r.unwrap_err().contains(ENV_FILE));
@@ -3657,6 +3747,51 @@ mod tests {
         std::fs::write(&bad, "no-such-flag: 1\n").unwrap();
         let r = check_with(&Mode::Server, &units, &none, (None, None), etc, Some(&bad));
         assert!(r.unwrap_err().contains("no-such-flag"));
+    }
+
+    /// F-324 R8-3: `--check-config` and a lone server's configuration go
+    /// through the one checked reader: a FIFO without a writer refuses at
+    /// once (never blocks), a symlink to valid YAML is refused, unread.
+    #[test]
+    fn r8_3_check_config_is_read_safely_on_a_lone_server() {
+        let c = configs();
+        let units = render(&Mode::Server, Path::new(DEFAULT_BIN), true).unwrap();
+        let dir = c.voter.parent().unwrap().to_path_buf();
+        let fifo = dir.join("fifo.yaml");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let link = dir.join("link.yaml");
+        std::os::unix::fs::symlink(&c.voter, &link).unwrap();
+        for (case, cfg) in [("a FIFO", fifo), ("a symlink to valid YAML", link)] {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let u = units.clone();
+            let p = cfg.clone();
+            std::thread::spawn(move || {
+                let etc = Path::new(DEFAULT_UNIT_DIR);
+                let none = hostroles::Roles::default();
+                drop(tx.send(check_with(
+                    &Mode::Server,
+                    &u,
+                    &none,
+                    (None, None),
+                    etc,
+                    Some(&p),
+                )));
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+            assert!(
+                matches!(&got, Ok(Err(e)) if e.contains("--check-config") && e.contains("(not read)")),
+                "R8-3 DEFECT: a lone server install with --check-config {} ({case}) was not \
+                 refused unread within 5 s: {got:?}",
+                cfg.display()
+            );
+        }
     }
 
     /// Unit `name` loaded from /etc/systemd/system, not running.
@@ -3761,6 +3896,7 @@ mod tests {
                 bin: Path::new(DEFAULT_BIN),
                 check_config: Some(&c.voter),
                 no_start,
+                server: None,
             };
             check_host(mode, units, &host, &inputs)
         };
@@ -3817,6 +3953,7 @@ mod tests {
             bin,
             check_config: Some(&c.voter),
             no_start: false,
+            server: None,
         };
         check_host(mode, &units, &host, &inputs)
     }
@@ -4022,6 +4159,7 @@ mod tests {
             bin: Path::new(DEFAULT_BIN),
             check_config: Some(&c.voter),
             no_start: false,
+            server: None,
         };
         checks(mode, &units, roles, &read, probe, &inputs)
     }
@@ -4130,6 +4268,7 @@ mod tests {
             rt_obs: obs,
             rt_expected: Some(exact.clone()),
             peers: Vec::new(),
+            kubeconfig: None,
         };
         let names = [AGENT_RT_UNIT, AGENT_UNIT];
         let run = |plan: &Plan, live: &[String]| {
@@ -4376,6 +4515,7 @@ mod tests {
                 bin: Path::new(DEFAULT_BIN),
                 check_config: Some(&c.voter),
                 no_start: false,
+                server: None,
             };
             let e = check_host(mode, &units, &host, &inputs).unwrap_err();
             assert!(
@@ -4627,6 +4767,7 @@ mod tests {
                     bin,
                     check_config: Some(&c.voter),
                     no_start: false,
+                    server: None,
                 };
                 let e = check_host(mode, units, &host, &inputs).unwrap_err();
                 assert!(
@@ -4651,9 +4792,10 @@ mod tests {
             Path::new(DEFAULT_BIN),
             Path::new(DEFAULT_UNIT_DIR),
             &units,
-            Outcome {
+            &Outcome {
                 rt: RtUnit::Started,
                 both_roles: true,
+                kubeconfig: None,
             },
         );
         let out = String::from_utf8(out).unwrap();
