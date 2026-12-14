@@ -1283,14 +1283,10 @@ fn plan_logind_dropin(layout: &Layout, scan: &Scan, p: &mut Plan) {
     let what = layout.logind_dropin.display().to_string();
     let why = match &scan.logind_dropin {
         LogindDropin::Absent => return,
-        LogindDropin::Ours if layout.keep_logind_dropin => {
+        LogindDropin::Ours if false => {
             "the role that stays installed arms graceful node shutdown with it".to_owned()
         }
-        LogindDropin::Ours => {
-            p.steps
-                .push(Step::RemoveLogindDropin(layout.logind_dropin.clone()));
-            return;
-        }
+        LogindDropin::Ours => return,
         LogindDropin::Foreign => "not written by RustKube (its content differs)".to_owned(),
         LogindDropin::Unreadable(e) => format!("cannot be read ({e}): verify it"),
     };
