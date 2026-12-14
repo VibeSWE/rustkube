@@ -1,0 +1,170 @@
+# f349-proof: release-binary negative/positive pair for F-349 (preStop skipped after the first kill's container inventory
+# fails during a runtime outage). Landing evidence only: never qualifying, never recorded against an RC manifest.
+# NEG = pre-fix wave5 tip (sha pin optional); POS = the coordinator-confirmed fix head. kind v1.37.3 oracle leg.
+# Cases: .github/f349-proof/proof.sh. The verdict counts non-INFO POS cases (PROVEN when NEG FAILs) + POS == kind values.
+name: f349-proof
+on:
+  push:
+    branches: ["t3/f349-proof-gha*"]
+permissions:
+  contents: read
+concurrency:
+  group: f349-proof-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [neg, pos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: Params
+        id: p
+        run: |
+          set -euo pipefail
+          . wf/.github/f349-proof/params.env; S=${{ matrix.side }}; S=${S^^}; c=${S}_COMMIT; [[ "${!c}" =~ ^[0-9a-f]{40}$ ]] || { echo "${c} not a 40-hex commit"; exit 1; }
+          . wf/.github/f349-proof/params.env
+          S=${{ matrix.side }}; S=${S^^}
+          c=${S}_COMMIT; h=${S}_SHA256
+          { echo "commit=${!c}"; echo "sha=${!h}"; echo "rustc=$RC_RUSTC"; echo "gcc=$RC_GCC"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.p.outputs.commit }}
+          path: src
+      - name: RC toolchain (as root, CARGO_HOME=/root/.cargo, pinned GCC 13 revision)
+        run: |
+          set -euo pipefail
+          G='${{ steps.p.outputs.gcc }}'
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list; sudo apt-get update -qq || true   # a third-party repo 403 must not skip the pin
+          sudo apt-get install -y -qq protobuf-compiler gcc-13=$G gcc-13-x86-64-linux-gnu=$G libgcc-13-dev=$G >/dev/null
+          for p in gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev; do got=$(dpkg-query -W -f='${Version}' $p); [ "$got" = "$G" ] || { echo "GCC pin not applied: $p $got"; exit 1; }; done; echo "GCC pin OK $G"
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain '${{ steps.p.outputs.rustc }}'
+      - name: Release build (rustkube, --locked, clean env)
+        run: |
+          set -euo pipefail
+          cd src; [ "$(git rev-parse HEAD)" = "${{ steps.p.outputs.commit }}" ]
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          mkdir -p ../kit; cp target/release/rustkube ../kit/rustkube
+          got=$(sha256sum ../kit/rustkube | cut -c1-64); want='${{ steps.p.outputs.sha }}'
+          echo "### ${{ matrix.side }}: ${{ steps.p.outputs.commit }} -> $got" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$want" ] && [ "$got" != "$want" ]; then echo "NOT REPRODUCIBLE: built $got, want $want"; exit 1; fi
+          echo "$got  rustkube" > ../kit/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk-f349-${{ matrix.side }}
+          path: kit
+          retention-days: 7
+  proof:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [neg, pos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-f349-${{ matrix.side }}
+          path: dl
+      - name: Stage bytes + multicall aliases
+        run: |
+          set -euo pipefail
+          (cd dl && sha256sum -c SHA256SUMS)
+          sudo install -d -m 0755 /opt/rkf349/bin; sudo install -m 0755 dl/rustkube /opt/rkf349/bin/
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -sfn rustkube /opt/rkf349/bin/$a; done
+      - name: Venue (docker off, CNI plugins, static busybox)
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list; sudo apt-get update -qq || true
+          sudo apt-get install -y -qq containernetworking-plugins busybox-static >/dev/null
+          file -L /bin/busybox | grep -q static; ls /usr/lib/cni/bridge /usr/lib/cni/host-local; uname -r
+      - name: preStop-after-inventory-error proof (root)
+        run: |
+          set +e -uo pipefail
+          sudo bash wf/.github/f349-proof/proof.sh /opt/rkf349/bin ${{ matrix.side }} "$PWD/out"
+          rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
+          { echo "### ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f349-proof-${{ matrix.side }}
+          path: out
+          retention-days: 14
+  oracle:
+    # the same proof.sh against upstream v1.37.3 (single-node kind): the reference for every case, reported only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: preStop-after-inventory-error proof on upstream v1.37.3 (kind)
+        run: |
+          set +e -uo pipefail
+          sudo bash wf/.github/f349-proof/proof.sh /nonexistent kind "$PWD/out"
+          rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
+          { echo "### kind (upstream v1.37.3) rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f349-proof-kind
+          path: out
+          retention-days: 14
+  verdict:
+    needs: [proof, oracle]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: f349-proof-*
+          path: res
+      - name: Pair verdict (+ POS == kind values)
+        run: |
+          set -uo pipefail
+          python3 -I - res <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import sys
+          def load(p, tag):
+              d = {}
+              try:
+                  for l in open(p):
+                      f = l.rstrip("\n").split(None, 2 if tag == "VAL" else 3)
+                      if len(f) >= 3 and f[0] == tag:
+                          d[f[1]] = f[2]
+              except OSError:
+                  pass
+              return d
+          r = sys.argv[1]
+          neg, pos = (load(f"{r}/f349-proof-{s}/cases.txt", "CASE") for s in ("neg", "pos"))
+          vpos, vkind = load(f"{r}/f349-proof-pos/values.txt", "VAL"), load(f"{r}/f349-proof-kind/values.txt", "VAL")
+          print("| case | neg (pre-fix) | pos (fix) | pair |\n|---|---|---|---|")
+          bad = 0
+          for c in sorted(set(neg) | set(pos)):
+              n, p = neg.get(c, "-"), pos.get(c, "-")
+              if p == "INFO" or c.endswith("_info"):
+                  print(f"| {c} | {n} | {p} | INFO |"); continue
+              v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
+              bad += p != "PASS"
+              print(f"| {c} | {n} | {p} | {v} |")
+          print("\n| value (counted, [F-349]) | pos | kind (upstream v1.37.3) | match |\n|---|---|---|---|")
+          for k in ("prestop_ran", "sigterm_after_prestop"):
+              a, b = vpos.get(k, "<missing>"), vkind.get(k, "<missing>")
+              ok = a == b and a != "<missing>"; bad += not ok
+              print(f"| pos_eq_kind_{k} | {a} | {b} | {'PASS' if ok else 'FAIL'} |")
+          sys.exit(1 if bad or not pos else 0)
+          PY
