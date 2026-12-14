@@ -459,13 +459,7 @@ impl SpecSchedule {
     /// activation within five years).
     fn next(&self, secs: i64, local: &Location) -> Option<i64> {
         let loc = self.location.as_ref().unwrap_or(local);
-        // F-332: `secs` is a user-settable status / metadata time (any i64
-        // over protobuf); outside years 0001..=9999 (what RFC 3339 JSON can
-        // carry) nothing is scheduled, instead of overflowing the civil
-        // calendar math below.
-        if !(RFC3339_MIN_SECS..RFC3339_MAX_SECS).contains(&secs) {
-            return None;
-        }
+        debug_assert!((RFC3339_MIN_SECS..RFC3339_MAX_SECS).contains(&secs));
         // Start at the earliest possible time (the upcoming second).
         let mut t = secs + 1;
         let mut added = false;
@@ -551,8 +545,16 @@ impl Schedule {
     /// (Unix time), as whole Unix seconds. `local` is the zone of a schedule
     /// without a `TZ=` prefix. `None` is Go's zero `time.Time`: the
     /// schedule has no activation within five years (e.g. `0 0 31 2 *`).
+    ///
+    /// F-332: `secs` is a user-settable status / metadata time (any `i64`
+    /// over protobuf). Outside years 0001..=9999 (what RFC 3339 JSON can
+    /// carry) nothing is scheduled, for both variants, instead of
+    /// overflowing the civil calendar math or the `@every` addition.
     #[must_use]
     pub fn next(&self, secs: i64, nanos: u32, local: &Location) -> Option<i64> {
+        if !(RFC3339_MIN_SECS..RFC3339_MAX_SECS).contains(&secs) {
+            return None;
+        }
         match self {
             Self::Spec(s) => s.next(secs, local),
             // `t.Add(Delay - t.Nanosecond())`: the nanoseconds are dropped.
@@ -590,6 +592,31 @@ mod tests {
             assert_eq!(s.next(secs, 0, &utc), None, "{secs}");
         }
         assert!(s.next(RFC3339_MAX_SECS - 86_400 * 400, 0, &utc).is_some());
+        // R3-2: `@every` goes through the same guard.
+        let every = parse_standard("@every 1s").unwrap();
+        for secs in [
+            i64::MAX,
+            i64::MAX - 1,
+            RFC3339_MAX_SECS,
+            i64::MIN,
+            i64::MIN + 1,
+            RFC3339_MIN_SECS - 1,
+        ] {
+            assert_eq!(every.next(secs, 0, &utc), None, "{secs}");
+        }
+        assert_eq!(
+            every.next(RFC3339_MIN_SECS, 0, &utc),
+            Some(RFC3339_MIN_SECS + 1)
+        );
+        assert_eq!(
+            every.next(RFC3339_MAX_SECS - 1, 0, &utc),
+            Some(RFC3339_MAX_SECS)
+        );
+        let longest = parse_standard("@every 2562047h").unwrap();
+        assert_eq!(
+            longest.next(RFC3339_MAX_SECS - 1, 0, &utc),
+            Some(RFC3339_MAX_SECS - 1 + 2_562_047 * 3600)
+        );
     }
 
     fn next(spec: &str, from: i64) -> Option<i64> {
