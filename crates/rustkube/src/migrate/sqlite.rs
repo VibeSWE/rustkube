@@ -273,68 +273,196 @@ fn wal_cksum(data: &[u8], big_endian: bool, mut s: (u32, u32)) -> (u32, u32) {
     s
 }
 
-/// Committed WAL frames: the newest image of every page plus the database size
-/// after the last commit (`None` when the WAL holds no valid commit).
-fn wal_overlay(wal: &[u8], page_size: usize) -> (BTreeMap<u32, &[u8]>, Option<u32>) {
-    let mut committed = BTreeMap::new();
-    let none = (BTreeMap::new(), None);
-    let (Some(magic), Some(ps)) = (be32(wal, 0), be32(wal, 8)) else {
-        return none;
+/// The committed state a WAL sidecar adds to its database.
+struct WalOverlay<'a> {
+    /// Newest committed image of every page.
+    pages: BTreeMap<u32, &'a [u8]>,
+    /// Database size in pages after the last commit (`None`: no commit).
+    size: Option<u32>,
+    /// Integrity facts worth reporting.
+    notes: Vec<String>,
+}
+
+/// SQLite WAL format version (`sqlite3WalOpen`'s `WAL_MAX_VERSION`).
+const WAL_VERSION: u32 = 3_007_000;
+
+fn wal_corrupt(msg: impl Into<String>) -> Error {
+    corrupt(format!(
+        "`-wal` sidecar: {}; refusing to import an older state than the source committed \
+         (copy a consistent offline backup: stop K3s first, or use `sqlite3 state.db \
+         \".backup copy.db\"`)",
+        msg.into()
+    ))
+}
+
+/// One complete WAL frame.
+struct Frame<'a> {
+    pgno: u32,
+    commit: u32,
+    salts: (u32, u32),
+    stored: (u32, u32),
+    header: &'a [u8],
+    data: &'a [u8],
+}
+
+impl Frame<'_> {
+    /// The running checksum after this frame, continuing from `prev`.
+    fn chain(&self, big: bool, prev: (u32, u32)) -> (u32, u32) {
+        wal_cksum(
+            self.data,
+            big,
+            wal_cksum(self.header.get(..8).unwrap_or_default(), big, prev),
+        )
+    }
+
+    /// Whether this frame belongs to the generation `salts` and verifies after `prev`.
+    fn valid(&self, big: bool, salts: (u32, u32), prev: (u32, u32)) -> bool {
+        self.salts == salts && self.pgno != 0 && self.chain(big, prev) == self.stored
+    }
+}
+
+/// The complete frame at byte offset `at`, if the WAL holds one there.
+fn wal_frame(wal: &[u8], at: usize, page_size: usize) -> Option<Frame<'_>> {
+    let frame = wal.get(at..at.checked_add(WAL_FRAME_HEADER + page_size)?)?;
+    let (header, data) = frame.split_at(WAL_FRAME_HEADER);
+    Some(Frame {
+        pgno: be32(header, 0)?,
+        commit: be32(header, 4)?,
+        salts: (be32(header, 8)?, be32(header, 12)?),
+        stored: (be32(header, 16)?, be32(header, 20)?),
+        header,
+        data,
+    })
+}
+
+/// A verified WAL header: `(big-endian checksums, salts, header checksum)`.
+fn wal_header(wal: &[u8], page_size: usize) -> Result<(bool, (u32, u32), (u32, u32)), Error> {
+    let (Some(head), Some(magic), Some(version), Some(ps)) =
+        (wal.get(..24), be32(wal, 0), be32(wal, 4), be32(wal, 8))
+    else {
+        return Err(wal_corrupt(format!(
+            "{} byte(s), shorter than its 32-byte header",
+            wal.len()
+        )));
     };
     let big = match magic {
         WAL_MAGIC_BE => true,
         WAL_MAGIC_LE => false,
-        _ => return none,
+        m => return Err(wal_corrupt(format!("bad header magic {m:#010x}"))),
     };
+    if version != WAL_VERSION {
+        return Err(wal_corrupt(format!(
+            "unsupported WAL format version {version}"
+        )));
+    }
     let wal_ps = if ps == 1 {
         65536
     } else {
         usize::try_from(ps).unwrap_or(0)
     };
-    let (Some(head), Some(salt1), Some(salt2), Some(c1), Some(c2)) = (
-        wal.get(..24),
-        be32(wal, 16),
-        be32(wal, 20),
-        be32(wal, 24),
-        be32(wal, 28),
-    ) else {
-        return none;
+    if wal_ps != page_size {
+        return Err(wal_corrupt(format!(
+            "page size {wal_ps} differs from the database's {page_size}"
+        )));
+    }
+    let (Some(salt1), Some(salt2), Some(c1), Some(c2)) =
+        (be32(wal, 16), be32(wal, 20), be32(wal, 24), be32(wal, 28))
+    else {
+        return Err(wal_corrupt("truncated header"));
     };
-    if wal_ps != page_size || wal_cksum(head, big, (0, 0)) != (c1, c2) {
-        return none;
+    if wal_cksum(head, big, (0, 0)) != (c1, c2) {
+        return Err(wal_corrupt("header checksum mismatch"));
     }
-    let mut s = (c1, c2);
+    Ok((big, (salt1, salt2), (c1, c2)))
+}
+
+/// After the chain broke at byte offset `bad` (frame number `frame_no`): refuses when
+/// any later frame of the same generation still verifies against the stored checksum
+/// of its predecessor — the chain broke in the middle, not at a torn tail.
+fn check_tail(
+    wal: &[u8],
+    page_size: usize,
+    big: bool,
+    salts: (u32, u32),
+    bad: usize,
+    frame_no: usize,
+) -> Result<(), Error> {
+    let frame_len = WAL_FRAME_HEADER + page_size;
+    let mut prev = bad;
+    let mut j = bad + frame_len;
+    while let Some(f) = wal_frame(wal, j, page_size) {
+        let prev_sum = wal_frame(wal, prev, page_size).map_or((0, 0), |p| p.stored);
+        if f.valid(big, salts, prev_sum) {
+            return Err(wal_corrupt(format!(
+                "frame {frame_no} fails its checksum, but frame {} after it is intact \
+                 (interior corruption)",
+                frame_no + (j - bad) / frame_len
+            )));
+        }
+        prev = j;
+        j += frame_len;
+    }
+    Ok(())
+}
+
+/// Committed WAL frames, fail-closed (RC16FA-03): an empty sidecar adds nothing, but a
+/// non-empty one must carry a valid header (magic, version, the database's page size,
+/// header checksum). Frames are applied up to the last commit of the valid checksum
+/// chain. The chain may end only in what SQLite's own recovery also discards: a torn or
+/// uncommitted tail, or frames left over from before a WAL restart (other salts). A
+/// frame that breaks the chain while a later frame with the current salts still
+/// verifies against its predecessor is interior corruption: those later commits would
+/// be silently lost, so the source is refused.
+fn wal_overlay(wal: &[u8], page_size: usize) -> Result<WalOverlay<'_>, Error> {
+    let mut out = WalOverlay {
+        pages: BTreeMap::new(),
+        size: None,
+        notes: Vec::new(),
+    };
+    if wal.is_empty() {
+        out.notes
+            .push("SQLite WAL: empty sidecar (no uncheckpointed commits)".to_owned());
+        return Ok(out);
+    }
+    let (big, salts, mut sum) = wal_header(wal, page_size)?;
+    let frame_len = WAL_FRAME_HEADER + page_size;
     let mut pending: Vec<(u32, &[u8])> = Vec::new();
-    let mut size = None;
     let mut at = WAL_HEADER;
-    while let Some(frame) = wal.get(at..at + WAL_FRAME_HEADER + page_size) {
-        let (fh, data) = frame.split_at(WAL_FRAME_HEADER);
-        let (Some(pgno), Some(commit), Some(fs1), Some(fs2), Some(f1), Some(f2)) = (
-            be32(fh, 0),
-            be32(fh, 4),
-            be32(fh, 8),
-            be32(fh, 12),
-            be32(fh, 16),
-            be32(fh, 20),
-        ) else {
-            break;
-        };
-        s = wal_cksum(
-            data,
-            big,
-            wal_cksum(fh.get(..8).unwrap_or_default(), big, s),
-        );
-        if (fs1, fs2) != (salt1, salt2) || s != (f1, f2) || pgno == 0 {
+    let mut frame_no = 0usize;
+    let mut broke_at = None;
+    while let Some(f) = wal_frame(wal, at, page_size) {
+        frame_no += 1;
+        if !f.valid(big, salts, sum) {
+            broke_at = Some(at);
             break;
         }
-        pending.push((pgno, data));
-        if commit != 0 {
-            committed.extend(pending.drain(..));
-            size = Some(commit);
+        sum = f.stored;
+        pending.push((f.pgno, f.data));
+        if f.commit != 0 {
+            out.pages.extend(pending.drain(..));
+            out.size = Some(f.commit);
         }
-        at += WAL_FRAME_HEADER + page_size;
+        at += frame_len;
     }
-    (committed, size)
+    if let Some(bad) = broke_at {
+        check_tail(wal, page_size, big, salts, bad, frame_no)?;
+        out.notes.push(format!(
+            "SQLite WAL: frame {frame_no} and after are a torn tail or a pre-restart \
+             leftover (discarded, as SQLite's recovery does)"
+        ));
+    } else if at < wal.len() {
+        out.notes.push(format!(
+            "SQLite WAL: {} byte(s) of a torn trailing frame discarded",
+            wal.len() - at
+        ));
+    }
+    if !pending.is_empty() {
+        out.notes.push(format!(
+            "SQLite WAL: {} uncommitted frame(s) after the last commit discarded",
+            pending.len()
+        ));
+    }
+    Ok(out)
 }
 
 /// Column names of a `CREATE TABLE` statement, in declaration order.
@@ -398,14 +526,18 @@ fn open<'a>(data: &'a [u8], wal: Option<&'a [u8]>) -> Result<(Db<'a>, Vec<String
         _ => file_pages,
     };
     let mut notes = Vec::new();
-    let (overlay, wal_size) =
-        wal.map_or_else(|| (BTreeMap::new(), None), |w| wal_overlay(w, page_size));
-    if wal.is_some() {
-        notes.push(format!(
-            "SQLite WAL: {} committed page image(s) applied",
-            overlay.len()
-        ));
-    }
+    let (overlay, wal_size) = match wal {
+        None => (BTreeMap::new(), None),
+        Some(w) => {
+            let o = wal_overlay(w, page_size)?;
+            notes.push(format!(
+                "SQLite WAL: {} committed page image(s) applied",
+                o.pages.len()
+            ));
+            notes.extend(o.notes);
+            (o.pages, o.size)
+        }
+    };
     let db = Db {
         base: data,
         overlay,
