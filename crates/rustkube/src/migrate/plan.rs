@@ -638,7 +638,7 @@ fn check_exported_marker(
                 MarkerCheck::Refused(format!(
                     "exported RustKube volume directory {} (spec.{source_form}, node {}) does \
                      not exist as a directory on this node; import where the data lives, \
-                     drop --node-name to leave it to that node's check, or use --skip-rejects",
+                     or drop --node-name to leave it to that node's check",
                     e.path, e.node
                 ))
             }

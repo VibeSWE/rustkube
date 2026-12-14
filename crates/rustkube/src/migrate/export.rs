@@ -944,6 +944,32 @@ pub fn plan_export(
     }
 }
 
+/// The first few `key: reason` pairs of a refused export, so the operator
+/// sees which object to fix without a second run.
+fn reject_details<'a>(rejects: impl Iterator<Item = &'a Item>) -> String {
+    const SHOWN: usize = 5;
+    let mut out = String::new();
+    let mut more = 0usize;
+    for (i, r) in rejects.enumerate() {
+        if i >= SHOWN {
+            more += 1;
+            continue;
+        }
+        if i > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(&r.key);
+        out.push_str(": ");
+        out.push_str(&r.reason);
+    }
+    if more > 0 {
+        out.push_str("; (+");
+        out.push_str(&more.to_string());
+        out.push_str(" more)");
+    }
+    out
+}
+
 /// Encodes `plan` into a K3s-restorable etcd v3 snapshot, constructs its
 /// [`ExportManifest`], and runs full export-time self-verification (both the
 /// restore-prep check and a 1:1 key/value/revision check against `plan`).
@@ -953,18 +979,20 @@ pub fn encode_and_verify(
 ) -> Result<ExportedSnapshot, Error> {
     let mandatory = plan.report.rejects.iter().filter(|r| r.mandatory).count();
     if mandatory > 0 {
+        let why = reject_details(plan.report.rejects.iter().filter(|r| r.mandatory));
         return Err(Error::new(
             ErrorKind::Rejected,
             format!(
-                "{mandatory} mandatory export reject(s) cannot be overridden by --skip-rejects; nothing was exported"
+                "{mandatory} mandatory export reject(s) cannot be overridden by --skip-rejects; nothing was exported: {why}"
             ),
         ));
     }
     if !plan.report.rejects.is_empty() && !skip_rejects {
         let n = plan.report.rejects.len();
+        let why = reject_details(plan.report.rejects.iter());
         return Err(Error::new(
             ErrorKind::Rejected,
-            format!("{n} key(s) rejected during export; nothing was exported"),
+            format!("{n} key(s) rejected during export; nothing was exported: {why}"),
         ));
     }
 

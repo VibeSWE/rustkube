@@ -4,9 +4,13 @@
 //! * `ClusterTrustBundle`: `certificates.k8s.io/v1` -> `certificates.k8s.io/v1beta1`
 //! * `HorizontalPodAutoscaler`: `autoscaling/v1` -> `autoscaling/v2`
 //! * `PersistentVolume`: `local.csi.rustkube.io` CSI PVs -> `rancher.io/local-path`
-//!   `hostPath` (adopted) or `local` with `Retain` (newly provisioned on RustKube),
-//!   preserving `uid`, `claimRef`, `nodeAffinity`, `capacity`, `accessModes` and
-//!   `status`. SeaweedFS and all other PVs pass through byte-for-byte.
+//!   `hostPath` of type `Directory` (adopted) or `local` (newly provisioned on
+//!   RustKube), both with `Retain`, preserving `uid`, `claimRef`, `nodeAffinity`,
+//!   `capacity`, `accessModes` and `status`. RC16FA-11: an adopted volume is
+//!   never exported as `DirectoryOrCreate` (K3s's kubelet would create an empty
+//!   directory in place of missing data) nor with `Delete`, and only with a
+//!   hostname node affinity naming the node that holds it. SeaweedFS and all
+//!   other PVs pass through byte-for-byte.
 
 use rk_api_certificates::{ClusterTrustBundle, certificates_v1beta1};
 use rk_api_meta::{ObjectMeta, TypeMeta};
@@ -118,7 +122,10 @@ pub(crate) fn export_hpa(raw: &[u8]) -> Result<(Vec<u8>, ObjectMeta, bool), Stri
 }
 
 /// Converts a `local.csi.rustkube.io` PV back to upstream K3s volume identity:
-/// - `origin == "local-path"` -> `hostPath` (`rancher.io/local-path`)
+/// - `origin == "local-path"` -> `hostPath` of type `Directory`
+///   (`rancher.io/local-path`, `reclaimPolicy: Retain`; refused without a
+///   hostname node affinity): a missing directory fails the mount on K3s
+///   instead of being created empty (RC16FA-11)
 /// - provisioned on RustKube -> `local` PV (`reclaimPolicy: Retain`), preserving
 ///   `nodeAffinity`, `claimRef`, `uid`, `capacity`, `accessModes`, `status`,
 ///   and (F-036) stamped with `rustkube.io/exported-local-pv: "<node>:<path>"`
@@ -160,6 +167,16 @@ pub(crate) fn export_pv(
     let is_adopted = attrs
         .and_then(|m| m.get(LOCAL_CSI_ORIGIN_ATTR))
         .is_some_and(|v| v == "local-path");
+    // RC16FA-11: an adopted directory lives on exactly one node; without a
+    // hostname affinity K3s could mount the PV on any node, where the data
+    // is not.
+    if is_adopted && hostname_affinity_node(&pv).is_none_or(|n| n.is_empty()) {
+        return Err(format!(
+            "adopted local.csi.rustkube.io PV `{}` has no kubernetes.io/hostname node affinity: \
+             refusing to export it as a hostPath K3s could mount on a node without its data",
+            pv.metadata.name
+        ));
+    }
 
     // F-036: only a PV pinned to one node with a uid can carry a verifiable
     // marker; any other RustKube-provisioned PV exports unmarked.
@@ -210,22 +227,22 @@ pub(crate) fn export_pv(
     let target_kind = if is_adopted {
         let mut hp = Map::new();
         hp.insert("path".to_owned(), Value::String(path.to_owned()));
-        hp.insert(
-            "type".to_owned(),
-            Value::String("DirectoryOrCreate".to_owned()),
-        );
+        // RC16FA-11: `Directory`, never `DirectoryOrCreate`: a missing
+        // backing directory must fail the mount, not become an empty one.
+        hp.insert("type".to_owned(), Value::String("Directory".to_owned()));
         spec.insert("hostPath".to_owned(), Value::Object(hp));
         "hostPath"
     } else {
         let mut loc = Map::new();
         loc.insert("path".to_owned(), Value::String(path.to_owned()));
         spec.insert("local".to_owned(), Value::Object(loc));
-        spec.insert(
-            "persistentVolumeReclaimPolicy".to_owned(),
-            Value::String("Retain".to_owned()),
-        );
         "local"
     };
+    // Both forms: K3s's reclaimers must never delete a migrated directory.
+    spec.insert(
+        "persistentVolumeReclaimPolicy".to_owned(),
+        Value::String("Retain".to_owned()),
+    );
 
     let rewritten = serde_json::to_vec(&doc).map_err(|e| format!("PV JSON serialize: {e}"))?;
     let opts = storage_opts();
