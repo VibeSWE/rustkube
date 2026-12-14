@@ -28,7 +28,7 @@
 //! multiplied together.
 
 use rk_api_meta::StatusCause;
-use rk_api_meta::validation::FieldPath;
+use rk_api_meta::validation::{BadValue, FieldError, FieldErrorType, FieldPath};
 use rk_cel::{
     CelType, CompileConfig, CompiledRuleSet, DEFAULT_PER_CRD_COST_BUDGET, EvalScratch,
     MAX_K8S_OBJECT_BYTES, ProgramCache, RuleFailure, ValidationRuleSpec,
@@ -528,9 +528,77 @@ impl CelTree {
             path: String::new(),
             remaining: budget,
             exhausted: false,
+            ratchet: true,
         };
-        root.validate(new, old, false, out, &mut st, 0);
+        root.validate(new, old, false, &mut Out::Causes(out), &mut st, 0);
         st.remaining
+    }
+
+    /// Upstream `cel.NewValidator(s, ..).Validate(path, s, value, old,
+    /// budget)` for the schema node `site` leads to, as `ValidateDefaults`
+    /// runs it on a default (`defaulting/validation.go:94-120,138-164`):
+    /// errors are never ratcheted (no correlation is passed), field paths
+    /// start at `path`, and a transition rule runs only with an `old` value.
+    /// `None` when no rule applies at or below the node; else the errors and
+    /// the remaining budget (`None` once exhausted).
+    #[must_use]
+    pub fn validate_at_site(
+        &self,
+        site: &[rk_schema::SchemaStep<'_>],
+        path: &str,
+        new: ValueRef<'_>,
+        old: Option<ValueRef<'_>>,
+        budget: u64,
+    ) -> Option<(Vec<FieldError>, Option<u64>)> {
+        let mut node = self.root.as_ref()?;
+        for step in site {
+            node = match step {
+                rk_schema::SchemaStep::Property(k) => node
+                    .props
+                    .iter()
+                    .find(|(n, _)| n.as_str() == *k)
+                    .map(|(_, c)| c)?,
+                rk_schema::SchemaStep::Items => node.items.as_deref()?,
+            };
+        }
+        let mut st = Walk {
+            scratch: EvalScratch::new(),
+            path: path.to_owned(),
+            remaining: budget,
+            exhausted: false,
+            ratchet: false,
+        };
+        let mut errs = Vec::new();
+        node.validate(new, old, false, &mut Out::Errors(&mut errs), &mut st, 0);
+        Some((errs, (!st.exhausted).then_some(st.remaining)))
+    }
+}
+
+/// Where a walk reports its failed rules: status causes of a custom
+/// resource write, or the field errors of a CRD default.
+enum Out<'a> {
+    Causes(&'a mut Vec<StatusCause>),
+    Errors(&'a mut Vec<FieldError>),
+}
+
+impl Out<'_> {
+    fn failure(&mut self, path: &str, type_name: &str, f: &RuleFailure) {
+        match self {
+            Self::Causes(out) => out.push(cause(path, type_name, f)),
+            Self::Errors(out) => out.push(failure_error(path, type_name, f)),
+        }
+    }
+
+    fn budget(&mut self, path: &str) {
+        match self {
+            Self::Causes(out) => out.push(budget_cause(path)),
+            Self::Errors(out) => out.push(FieldError {
+                type_: FieldErrorType::Invalid,
+                field: path.to_owned(),
+                bad_value: BadValue::Str("object".to_owned()),
+                detail: RUNTIME_BUDGET_EXHAUSTED.to_owned(),
+            }),
+        }
     }
 }
 
@@ -543,6 +611,9 @@ struct Walk {
     path: String,
     remaining: u64,
     exhausted: bool,
+    /// KEP-4008: drop the errors of plain rules on unchanged values (a
+    /// custom resource update); off for a default.
+    ratchet: bool,
 }
 
 /// Appends `.name` (or `name` at the root) to `path`, exactly like
@@ -608,12 +679,49 @@ fn quote(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
 }
 
-fn cause(path: &str, type_name: &str, f: &RuleFailure) -> StatusCause {
-    let field = match f.field_path.as_deref() {
+fn failure_field(path: &str, f: &RuleFailure) -> String {
+    match f.field_path.as_deref() {
         Some(fp) if fp.starts_with('.') || fp.starts_with('[') => format!("{path}{fp}"),
         Some(fp) => child_path(path, fp),
         None => path.to_owned(),
+    }
+}
+
+/// [`cause`] as the `field.Error` upstream builds (`cel/validation.go`
+/// `fieldErrorForReason`).
+fn failure_error(path: &str, type_name: &str, f: &RuleFailure) -> FieldError {
+    let (type_, bad_value, detail) = match f.reason.as_deref() {
+        Some("FieldValueForbidden") => (
+            FieldErrorType::Forbidden,
+            BadValue::Omitted,
+            f.message.clone(),
+        ),
+        Some("FieldValueRequired") => (
+            FieldErrorType::Required,
+            BadValue::Omitted,
+            f.message.clone(),
+        ),
+        Some("FieldValueDuplicate") => (
+            FieldErrorType::Duplicate,
+            BadValue::Str(type_name.to_owned()),
+            String::new(),
+        ),
+        _ => (
+            FieldErrorType::Invalid,
+            BadValue::Str(type_name.to_owned()),
+            f.message.clone(),
+        ),
     };
+    FieldError {
+        type_,
+        field: failure_field(path, f),
+        bad_value,
+        detail,
+    }
+}
+
+fn cause(path: &str, type_name: &str, f: &RuleFailure) -> StatusCause {
+    let field = failure_field(path, f);
     let (reason, message) = match f.reason.as_deref() {
         Some("FieldValueForbidden") => ("FieldValueForbidden", format!("Forbidden: {}", f.message)),
         Some("FieldValueRequired") => (
@@ -648,7 +756,7 @@ impl CelNode {
         new: ValueRef<'_>,
         old: Option<ValueRef<'_>>,
         old_same: bool,
-        out: &mut Vec<StatusCause>,
+        out: &mut Out<'_>,
         st: &mut Walk,
         depth: usize,
     ) {
@@ -657,14 +765,14 @@ impl CelNode {
         }
         // KEP-4008: errors of plain rules on an unchanged value are
         // ratcheted; transition rules still run.
-        let unchanged = old.is_some_and(|o| old_same || same(new, o));
+        let unchanged = st.ratchet && old.is_some_and(|o| old_same || same(new, o));
         if unchanged && !self.transition {
             return;
         }
         if let Some(rules) = &self.rules {
             if st.remaining == 0 {
                 st.exhausted = true;
-                out.push(budget_cause(&st.path));
+                out.budget(&st.path);
                 return;
             }
             let (failures, remaining) =
@@ -682,11 +790,11 @@ impl CelNode {
                     // Reported once, as the shared-budget exhaustion below.
                     continue;
                 }
-                out.push(cause(&st.path, &self.type_name, &f));
+                out.failure(&st.path, &self.type_name, &f);
             }
             if st.remaining == 0 {
                 st.exhausted = true;
-                out.push(budget_cause(&st.path));
+                out.budget(&st.path);
                 return;
             }
         }
