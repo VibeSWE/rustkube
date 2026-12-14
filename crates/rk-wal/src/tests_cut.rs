@@ -372,3 +372,35 @@ fn r5_activation_cut_mid_header_is_an_unactivated_slot() {
         }
     }
 }
+
+/// Sectors of one write may land out of order: a later sector of the final frame landed and
+/// an earlier one did not (still zero), on a fresh and on a recycled slot. The round-4 rule
+/// (an all-zero sector inside a credible frame) truncates it; the zero-suffix rule alone
+/// would not, since written bytes follow the zero sector.
+#[test]
+fn r5_out_of_order_sectors_of_a_final_frame_truncate() {
+    for missing in [1, 2] {
+        let (mut store, slot) = fresh_cut(1500, None, BLOCK);
+        let frame = 3 * BLOCK;
+        let img = store.image_mut(slot).unwrap();
+        img[frame + missing * SECTOR..frame + (missing + 1) * SECTOR].fill(0);
+        assert!(
+            img[frame + 3 * SECTOR..frame + content(1500)]
+                .iter()
+                .any(|&b| b != 0)
+        );
+        assert_truncates_and_continues(store, 2, &format!("sector {missing} missing"));
+    }
+    let mut eng = recycled_ring();
+    assert_eq!(commit_one(&mut eng, &rec(10, 1500)), 10);
+    let mut store = eng.into_store().tear_last(0..BLOCK);
+    store.image_mut(0).unwrap()[BLOCK + SECTOR..BLOCK + 2 * SECTOR].fill(0);
+    let mut eng = reopen_at(&mut store, REFUSE, 6).unwrap_or_else(|e| panic!("recycled: {e}"));
+    assert_eq!(eng.durable_index(), 9);
+    assert_eq!(eng.recovery().interior_damage, None);
+    commit_n(&mut eng, 10, 1, 4040);
+    drop(eng);
+    let mut eng = reopen_at(store, REFUSE, 6).unwrap();
+    let idx: Vec<u64> = collect(&mut eng, 7).iter().map(|r| r.0).collect();
+    assert_eq!(idx, (7..=10).collect::<Vec<_>>());
+}
