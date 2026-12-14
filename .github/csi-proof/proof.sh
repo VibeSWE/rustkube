@@ -9,7 +9,8 @@
 #   fc06_secrets         nodeStageSecretRef / nodePublishSecretRef reach the driver: its sanitized request log shows
 #                        `secrets:"***stripped***"` on NodeStageVolume AND NodePublishVolume for that volume, and not
 #                        for a volume without secrets (the sanitizer prints neither keys nor values)
-#   fc06_secret_not_logged  the random secret value appears in neither the driver log nor the server log
+#   fc06_secret_not_logged  the random secret value never appears in the RustKube server log (the upstream driver's
+#                        own raw gRPCCall log line is reported, not gated)
 #   fc02_affinity_local  in-tree `local` PV whose nodeAffinity excludes this node, pod pinned via nodeName: held,
 #                        no container ever starts
 #   fc02_affinity_csi    same with a CSI PV (a real, provisioned hostpath volume handle): held, never started
@@ -241,9 +242,11 @@ if ! running rk-sec; then case_line fc06_secrets FAIL "secret-backed pod never R
 elif [ "${st_sec:-0}" -ge 1 ] && [ "${pub_sec:-0}" -ge 1 ] && [ "${pub_fsg:-0}" -eq 0 ]; then
   case_line fc06_secrets PASS "driver saw secrets on NodeStage ($st_sec) and NodePublish ($pub_sec) for $H_SEC, none for the no-secret volume"
 else case_line fc06_secrets FAIL "secrets marker: stage=$st_sec publish=$pub_sec (want >=1 each), no-secret volume=$pub_fsg (want 0)"; fi
-leaks=$(grep -c -- "$SECRET_VALUE" "$R/driver.log" "$O/rk.log" 2>/dev/null | awk -F: '{s+=$2} END{print s+0}')
-[ "$leaks" -eq 0 ] && case_line fc06_secret_not_logged PASS "secret value absent from the driver and server logs" \
-                   || case_line fc06_secret_not_logged FAIL "secret value appears $leaks time(s) in the driver/server logs"
+# RustKube's own log is the gate. The upstream hostpath driver logs each raw request in its `gRPCCall` line (its own
+# debug logging, secrets included: run 49201921376), so its count is reported, not gated. grep -c exits 1 on 0 matches.
+rk_leaks=$(grep -c -- "$SECRET_VALUE" "$O/rk.log" 2>/dev/null || true); drv_leaks=$(grep -c -- "$SECRET_VALUE" "$R/driver.log" 2>/dev/null || true)
+if [ "${rk_leaks:-0}" -eq 0 ]; then case_line fc06_secret_not_logged PASS "secret value absent from the RustKube server log (upstream driver's own gRPCCall log: ${drv_leaks:-0})"
+else case_line fc06_secret_not_logged FAIL "secret value appears ${rk_leaks} time(s) in the RustKube server log (driver: ${drv_leaks:-0})"; fi
 
 log "[6] fc02 nodeAffinity mismatch (local + csi)"
 echo sentinel >"$R/localpv/sentinel"
