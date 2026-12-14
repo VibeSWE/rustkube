@@ -228,10 +228,16 @@ fn valid_schema() -> Value {
 
 /// Storage bytes of a CRD, as the server writes them.
 fn storage_bytes(crd: &Value) -> Vec<u8> {
+    storage_bytes_raw(&crd.to_string())
+}
+
+/// Storage bytes of a CRD given as JSON text: raw JSON values (`default`,
+/// `enum`, `example`) keep their exact bytes, spacing and key order included.
+fn storage_bytes_raw(crd: &str) -> Vec<u8> {
     use rk_apiserver::ApiKind as _;
     let mut warnings = Vec::new();
     let mut typed: rk_apiserver::kind::types::CustomResourceDefinition = rk_wire::decode_json(
-        crd.to_string().as_bytes(),
+        crd.as_bytes(),
         &rk_wire::DecodeOptions {
             validation: rk_wire::FieldValidation::Ignore,
             max_len: usize::MAX,
@@ -445,5 +451,213 @@ async fn f320_r2_nested_wrapper_rules_are_422_and_field_cel_covers_both_arms() {
             assert!(reply.text.contains("bad port"), "p={p}: {}", reply.text);
         }
     }
+    handle.shutdown().await.unwrap();
+}
+
+async fn seed(handle: &ServerHandle, name: &str, bytes: Vec<u8>) {
+    let key = format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{name}");
+    handle
+        .store()
+        .txn(TxnRequest::put(key, bytes))
+        .await
+        .unwrap();
+}
+
+/// F-320 r3 (audit2 R2-1): "schema unchanged" is decided semantically, like
+/// upstream (`v1/conversion.go:58-70` decodes raw JSON,
+/// `validation.go:203-218` compares). An rc16 CRD stored with a spaced array
+/// default and reordered object-default keys keeps its legacy forms through a
+/// GET, relabel, PUT round trip. A real default change, or a new version with
+/// a legacy form, is still 422.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r3_rc16_raw_json_defaults_compare_semantically_on_update() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-raw"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let mut schema = legacy_schema();
+    let spec = &mut schema["properties"]["spec"]["properties"];
+    spec["list"] = json!({"type": "array", "items": {"type": "integer"}, "default": "__ARR__"});
+    spec["obj"] = json!({"type": "object", "default": "__OBJ__", "properties": {
+        "a": {"type": "integer"}, "b": {"type": "integer"}}});
+    let crd = stored_crd("rawdefaults", "RawDefault", &schema, &valid_schema())
+        .to_string()
+        .replace(r#""__ARR__""#, "[1, 2]")
+        .replace(r#""__OBJ__""#, r#"{"b": 1, "a": 2}"#);
+    let bytes = storage_bytes_raw(&crd);
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    assert!(
+        has(b"[1, 2]") && has(br#"{"b": 1, "a": 2}"#),
+        "raw bytes stored as rc16 wrote them"
+    );
+    let name = format!("rawdefaults.{LEGACY_GROUP}");
+    seed(&handle, &name, bytes).await;
+    let crs = format!("/apis/{LEGACY_GROUP}/v1/namespaces/default/rawdefaults");
+    wait_listable(&admin, &crs).await;
+
+    let path = format!("{CRDS}/{name}");
+    let mut got = admin.get(&path).await.expect(200).json;
+    let list = &got["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["list"];
+    assert_eq!(list["default"], json!([1, 2]));
+    got["metadata"]["labels"] = json!({"f320": "relabeled"});
+    let relabeled = admin.put(&path, &got).await.expect(200).json;
+
+    let mut changed = relabeled.clone();
+    changed["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["list"]["default"] = json!([1, 3]);
+    let reply = admin.put(&path, &changed).await;
+    assert_eq!(
+        reply.code, 422,
+        "a real default change is Strict: {}",
+        reply.text
+    );
+    assert!(reply.text.contains("spec.versions[0]"), "{}", reply.text);
+
+    let mut added = relabeled.clone();
+    let versions = added["spec"]["versions"].as_array_mut().unwrap();
+    versions.push(json!({"name": "v2", "served": false, "storage": false,
+        "schema": {"openAPIV3Schema": legacy_schema()}}));
+    let reply = admin.put(&path, &added).await;
+    assert_eq!(reply.code, 422, "a new version is Strict: {}", reply.text);
+    assert!(reply.text.contains("spec.versions[2]"), "{}", reply.text);
+    let now = admin.get(&path).await.expect(200).json;
+    assert_eq!(now["spec"]["versions"].as_array().map(Vec::len), Some(2));
+    assert_eq!(now["spec"], relabeled["spec"], "nothing persisted");
+    handle.shutdown().await.unwrap();
+}
+
+/// F-320 r3 (audit2 R2-2): `properties.metadata` at a nested value-validation
+/// node is 422 on create and on a schema edit, with nothing stored (upstream
+/// `schema/validation.go:285-290,366-369`). Legal sibling constraints on the
+/// `allOf[0]` pair wrapper stay accepted and enforced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r3_nested_metadata_is_422_on_create_and_schema_edit() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-meta"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let pair = json!([{"type": "integer"}, {"type": "string"}]);
+    let bad = json!({"x-kubernetes-int-or-string": true,
+        "properties": {"metadata": {"type": "string"}},
+        "allOf": [{"anyOf": pair, "properties": {"metadata": {"maxLength": 1}}}]});
+    let reply = admin.post(CRDS, &crd_with("nestedmetas", &bad)).await;
+    assert_eq!(reply.code, 422, "{}", reply.text);
+    admin
+        .get(&format!("{CRDS}/nestedmetas.f320.example.com"))
+        .await
+        .expect(404);
+
+    let legal = json!({"x-kubernetes-int-or-string": true,
+        "allOf": [{"anyOf": pair, "maxLength": 5, "minimum": 1}]});
+    admin
+        .post(CRDS, &crd_with("legalwraps", &legal))
+        .await
+        .expect(201);
+    let crs = "/apis/f320.example.com/v1/namespaces/default/legalwraps";
+    wait_listable(&admin, crs).await;
+    for (i, (p, code)) in [
+        (json!(3), 201),
+        (json!(0), 422),
+        (json!("abc"), 201),
+        (json!("abcdef"), 422),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cr = json!({"apiVersion": "f320.example.com/v1", "kind": "F320",
+            "metadata": {"name": format!("w{i}")}, "spec": {"p": p}});
+        let reply = admin.post(crs, &cr).await;
+        assert_eq!(reply.code, code, "p={p}: {}", reply.text);
+    }
+
+    let path = format!("{CRDS}/legalwraps.f320.example.com");
+    let before = admin.get(&path).await.expect(200).json;
+    let mut edit = before.clone();
+    edit["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["p"] = bad;
+    let reply = admin.put(&path, &edit).await;
+    assert_eq!(reply.code, 422, "{}", reply.text);
+    let after = admin.get(&path).await.expect(200).json;
+    assert_eq!(after["spec"], before["spec"], "nothing persisted");
+    handle.shutdown().await.unwrap();
+}
+
+/// F-320 r3 (audit2 R2-3): persisted CRDs with a field-level rule plus a rule
+/// in an `allOf` branch. An ordinary branch is an rc16 shape: the CRD keeps
+/// serving and its field rule is enforced. The canonical `allOf[0]` pair
+/// wrapper with a rule was never admissible (not rc16, not upstream), so even
+/// the stored compile refuses it and that CRD is not served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r3_persisted_field_rule_with_allof_rule() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-rules"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let pair = json!([{"type": "integer"}, {"type": "string"}]);
+    let field_rule = json!([{"rule": "type(self) == int ? self > 0 : self != 'blocked'",
+        "message": "bad p"}]);
+    let with_p = |p: Value| {
+        json!({"type": "object", "properties": {"spec": {"type": "object",
+            "properties": {"p": p}}}})
+    };
+    let ordinary = with_p(json!({"x-kubernetes-int-or-string": true,
+        "x-kubernetes-validations": field_rule,
+        "allOf": [{"anyOf": pair}, {"x-kubernetes-validations": [{"rule": "true"}]}]}));
+    let wrapper = with_p(json!({"x-kubernetes-int-or-string": true,
+        "x-kubernetes-validations": field_rule,
+        "allOf": [{"anyOf": pair, "x-kubernetes-validations": [{"rule": "true"}]}]}));
+    let rc16 = stored_crd("ordinaryrules", "OrdinaryRule", &ordinary, &valid_schema());
+    let never = stored_crd("wrapperrules", "WrapperRule", &wrapper, &valid_schema());
+    seed(
+        &handle,
+        &format!("wrapperrules.{LEGACY_GROUP}"),
+        storage_bytes(&never),
+    )
+    .await;
+    seed(
+        &handle,
+        &format!("ordinaryrules.{LEGACY_GROUP}"),
+        storage_bytes(&rc16),
+    )
+    .await;
+
+    let crs = format!("/apis/{LEGACY_GROUP}/v1/namespaces/default/ordinaryrules");
+    wait_listable(&admin, &crs).await;
+    for (i, (p, code)) in [
+        (json!(5), 201),
+        (json!(0), 422),
+        (json!("ok"), 201),
+        (json!("blocked"), 422),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cr = json!({"apiVersion": format!("{LEGACY_GROUP}/v1"), "kind": "OrdinaryRule",
+            "metadata": {"name": format!("r{i}")}, "spec": {"p": p}});
+        let reply = admin.post(&crs, &cr).await;
+        assert_eq!(reply.code, code, "p={p}: {}", reply.text);
+        if code == 422 {
+            assert!(reply.text.contains("bad p"), "p={p}: {}", reply.text);
+        }
+    }
+    // Seeded first and refused on load; the stored object is left as it was.
+    admin
+        .get(&format!(
+            "/apis/{LEGACY_GROUP}/v1/namespaces/default/wrapperrules"
+        ))
+        .await
+        .expect(404);
+    let stored = admin
+        .get(&format!("{CRDS}/wrapperrules.{LEGACY_GROUP}"))
+        .await
+        .expect(200)
+        .json;
+    let p = &stored["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["p"];
+    assert_eq!(p["allOf"][0]["x-kubernetes-validations"][0]["rule"], "true");
     handle.shutdown().await.unwrap();
 }
