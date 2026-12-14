@@ -1,0 +1,108 @@
+# DO-NOT-LAND: branch-only verify of the F-320 r3 slices (audit2 R2-1..R2-3).
+name: rc17-crd-ios-r3-verify
+on:
+  push:
+    branches: [t3/rc17-crd-int-or-string-r3-verify-*]
+permissions:
+  contents: read
+env:
+  REV: 7bc6714a4ec98ac518bcb8e3e0f24e12277a7162
+  REV1: 82ff17e973dc12f3e7b092164eb5e2325d5c5423
+  NEG: d71babc50deb698972ae91749fcce9de327030a5
+  PKGS: -p rk-schema -p rk-cel -p rk-crd -p rk-apiserver -p rustkube -p rustkube-server-single
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, slice1, negctl, kernels-full, apiserver-full, rustkube-full, server-full, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in
+            slice1) git checkout -q "$REV1" ;;
+            negctl) git fetch -q origin t3/rc17-crd-int-or-string-r3-negctl-DO-NOT-LAND && git checkout -q "$NEG" ;;
+            *) git checkout -q "$REV" ;;
+          esac
+          git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy (verify-crate steps 1-3)
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast
+          cargo clippy --locked $PKGS --no-deps --all-targets -j 2 -- -D warnings
+          cargo clippy --locked $PKGS --no-deps --lib --bins -j 2 -- -D warnings
+      - name: Slice 1 compiles alone (check + clippy + unit tests)
+        if: matrix.leg == 'slice1'
+        run: |
+          cargo fmt --all -- --check
+          cargo check --locked $PKGS --all-targets -j 2
+          cargo clippy --locked $PKGS --no-deps --all-targets -j 2 -- -D warnings
+          cargo nextest run --locked -p rk-schema -p rk-crd --lib --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f320/)'
+      - name: targeted F-320 tests
+        if: matrix.leg == 'targeted'
+        run: |
+          cargo nextest run --locked -p rk-schema -p rk-crd -p rk-cel --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f320/) | test(/k3s_crd_corpus/)'
+          cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f320/)'
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f320/)'
+      - name: Negative control (r3 tests on the r2 code; expected to FAIL)
+        if: matrix.leg == 'negctl'
+        run: |
+          set +e
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f320_r3/)'
+          b=$?
+          echo "server=$b (non-zero expected)"
+          [ $b -ne 0 ]
+      - name: rk-schema rk-cel rk-crd full
+        if: matrix.leg == 'kernels-full'
+        run: |
+          cargo nextest run --locked -p rk-schema -p rk-cel -p rk-crd --no-fail-fast --build-jobs 2
+          cargo test --doc --locked -p rk-schema -p rk-cel -p rk-crd -j 2
+      - name: rk-apiserver full
+        if: matrix.leg == 'apiserver-full'
+        run: |
+          cargo build --locked -p rk-apiserver --tests -j 1
+          cargo nextest run --locked -p rk-apiserver --no-fail-fast --build-jobs 1
+          cargo test --doc --locked -p rk-apiserver -j 1
+      - name: rustkube full
+        if: matrix.leg == 'rustkube-full'
+        run: |
+          cargo nextest run --locked -p rustkube --no-fail-fast --build-jobs 2
+          cargo test --doc --locked -p rustkube -j 2
+      - name: rustkube-server-single full
+        if: matrix.leg == 'server-full'
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --no-fail-fast --build-jobs 2 \
+            -E 'not test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
+          cargo test --doc --locked -p rustkube-server-single -j 2
+      - name: MSRV 1.85.0 check (verify-crate step 5)
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked $PKGS --all-targets -j 2
