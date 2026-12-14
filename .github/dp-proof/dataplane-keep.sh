@@ -220,7 +220,8 @@ disable_case() { # case role node ready-fn start-args...  (the last start-arg ad
   fi
 }
 agent_ready() { for _ in $(seq 1 90); do node_ready "$WK" && return 0; sleep 1; done; return 1; }
-disable_case agent_disable_proxy_removes agent rkB agent_ready --add=--disable-proxy || true
+# the harness starts the agent with --enable-proxy, which the agent refuses next to --disable-proxy: drop it first
+disable_case agent_disable_proxy_removes agent rkB agent_ready --drop=--enable-proxy --add=--disable-proxy || true
 helper stop agent >>"$O/dp.log"; helper start agent >>"$O/dp.log"; agent_ready || log "agent not Ready after the proxy-enabled restart"
 disable_case server_disable_proxy_removes server rkA ready_all "${DROP[@]}" --add=--no-proxy || true
 helper stop server >>"$O/dp.log"; helper start server "${DROP[@]}" >>"$O/dp.log"; ready_all || log "server not ready after the proxy-enabled restart"
