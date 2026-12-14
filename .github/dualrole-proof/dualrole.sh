@@ -136,9 +136,10 @@ cp "$W/voter-paths.before" "$O/voter-paths.before.txt"
 set +e   # every check below records its own CASE line
 AGENV="RUSTKUBE_AGENT_ARGS=\"--node-ip $IP --pod-network-backend host-gw\""   # r4: explicit host-gw in the agent env
 agent_env() { install -d -m 0755 "$R/etc/rustkube/agent" && printf '%s\n' "$AGENV" >"$R/etc/rustkube/agent/agent.env"; }
-install_agent() { # <log> : the real install path; --no-start only to put --node-ip in agent.env first
-  on "rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --no-start" >"$1" 2>&1 \
-    && agent_env && on "systemctl start rustkube-agent-rt.service rustkube-agent.service" >>"$1" 2>&1; }
+install_agent() { # <log> : the real install path. r4 reads agent.env (explicit host-gw) at install time, so it is
+  # written first; --no-start then an explicit start keeps the r3 sequence otherwise
+  agent_env && on "rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --no-start" >"$1" 2>&1 \
+    && on "systemctl start rustkube-agent-rt.service rustkube-agent.service" >>"$1" 2>&1; }
 node_ready() { [ "$(kc get node "$WN" -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; }
 approve_serving() { kc get csr -o jsonpath='{range .items[*]}{.metadata.name} {.spec.signerName} {.spec.username} {.status.conditions[*].type}{"\n"}{end}' 2>/dev/null \
   | awk -v u="system:node:$WN" '$2=="kubernetes.io/kubelet-serving" && $3==u && NF==3 {print $1}' | while read -r c; do kc certificate approve "$c" >/dev/null 2>&1; echo "$c"; done; }
@@ -225,6 +226,9 @@ refused_any "$cu" && case_line dual_custom_root_refused PASS "/srv/rk-agent-cust
 set_cfg data-dir /var/lib/rustkube-agent; echo "== default taken" >>"$O/datadir-tries.txt"; dt=$(ag_try -); restore_cfg; on 'rm -rf /etc/rustkube/agent' >/dev/null 2>&1
 refused_any "$dt" && case_line dual_datadir_default_taken_refused PASS "voter data-dir /var/lib/rustkube-agent: agent default refused before any write ($dt)" \
   || case_line dual_datadir_default_taken_refused FAIL "voter data-dir /var/lib/rustkube-agent, agent default: $dt"
+# r4 refuses next to a voter whose files changed after it started (mtime): set_cfg / srv_try touched them
+vrestart() { on "systemctl restart rustkube.service" >/dev/null 2>&1; sleep 3; until_true 240 srv_ready || log "voter not ready after a drift restart ($1)"; }
+vrestart "after the voter-first data-dir probes"
 # Agent-first order: the agent units installed for real (default unit dir, --no-start: a scratch --unit-dir fails at
 # `systemctl enable` and is invisible to the server check; r3 run 49236342383), then `install-service` (server, scratch
 # unit dir, --no-start) with an overlapping data-dir.
@@ -273,6 +277,7 @@ r=$(on "rm -rf /etc/rustkube/agent; install -d -m 0755 /etc/rustkube/agent; prin
 refused_any "$r" && case_line dual_scratch_unit_dir_refused PASS "--unit-dir <scratch> on a dual-role host: refused before any write ($r)" \
   || case_line dual_scratch_unit_dir_refused FAIL "--unit-dir <scratch> on a dual-role host: $r"
 log "[2d] r4: refusals before ANY write, judged on the full on-disk manifest"
+vrestart "before [2d]"   # the [2a]-[2c] srv_try probes rewrote rustkube.service (same text, new mtime)
 AGPREP="rm -rf /etc/rustkube/agent; install -d -m 0755 /etc/rustkube/agent; printf '%s\n' '$AGENV' >/etc/rustkube/agent/agent.env"
 AGB="rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --node-name $WN --no-start"
 AGCMD="$AGB --token-file /root/rk-join-token"
@@ -308,7 +313,8 @@ if [ -n "$B16" ] && [ -x "$B16/rustkube" ]; then
   if [ "$oa" != active ]; then case_line dual_old_layout_rt_refused INFO "the rc16-layout rt unit did not stay active ($oa): not exercised"
   elif refused_any "$r" && [ "${st:-0}" -ge 1 ]; then case_line dual_old_layout_rt_refused PASS "active rc16-layout rt: refused before any write with a stop instruction ($r)"
   else case_line dual_old_layout_rt_refused FAIL "active rc16-layout rt: $r; stop instruction lines: ${st:-0}; $(on 'head -c 300 /tmp/rk-try.out' | tr '\n' ' ')"; fi
-  on 'systemctl stop rustkube-agent-rt.service; rm -f /etc/systemd/system/rustkube-agent-rt.service /etc/rustkube/join-token; systemctl daemon-reload; rm -rf /root/rk16 /etc/rustkube/agent' >/dev/null 2>&1
+  on 'systemctl stop rustkube-agent-rt.service; rm -f /etc/systemd/system/rustkube-agent-rt.service /etc/rustkube/join-token; systemctl daemon-reload; rm -rf /root/rk16 /etc/rustkube/agent
+    rm -f /run/rustkube/rt.sock' >/dev/null 2>&1   # the rc16-layout rt shared /run/rustkube: its socket would read as a voter node
 else case_line dual_old_layout_rt_refused INFO "no rc16 bytes given: not exercised"; fi
 # install.sh refused in both orders: binary, wrapper, config and units byte-identical
 snap_files() { on 'set +e; for f in $(ls -d /usr/local/bin/rustkube* /etc/rustkube /etc/systemd/system/rustkube* 2>/dev/null); do find "$f" \( -type f -o -type l \) 2>/dev/null; done | LC_ALL=C sort -u | while read -r f; do
@@ -506,10 +512,11 @@ left=$(left_state)
 if [ "$prc" = 0 ] && [[ "$left" == "$CLEAN"* ]]; then case_line dual_plain_uninstall_removes_both PASS "rc=0; $left"
 else case_line dual_plain_uninstall_removes_both FAIL "rc=$prc; $left; $(tail -c 300 "$O/uninstall-plain.json" | tr '\n' ' ')"; fi
 # The explicit rollback command on a dual-role host: reinstall both roles from the kept data, then --role all.
+# the plain uninstall removed /usr/local/bin/rustkube (+ aliases): the operator re-stages the binary first (always, so the
+# later probes run the binary even when the uninstall left something behind)
+install -D -m 0755 "$B/rustkube" "$R/usr/local/bin/rustkube"
+for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$R/usr/local/bin/$a"; done
 if [[ "$left" == "$CLEAN"* ]]; then
-  # the plain uninstall removed /usr/local/bin/rustkube (+ aliases): the operator re-stages the binary first
-  install -D -m 0755 "$B/rustkube" "$R/usr/local/bin/rustkube"
-  for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$R/usr/local/bin/$a"; done
   on "rustkube install-service" >"$O/install-server-3.log" 2>&1 && until_true 240 srv_ready && install_agent "$O/install-agent-3.log" && until_true 240 node_ready && until_true 240 pod_running dr-b \
     || note "reinstall of both roles from kept data before --role all: incomplete ($(tail -c 200 "$O/install-agent-3.log" 2>/dev/null | tr '\n' ' '))"
 fi
