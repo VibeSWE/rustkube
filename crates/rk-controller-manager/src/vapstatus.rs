@@ -30,26 +30,38 @@
 //!
 //! # Stored size
 //!
-//! A status write must stay storable: the server refuses an object whose
-//! storage encoding passes [`MAX_OBJECT_BYTES`] (1,572,864 bytes), and a
-//! controller that keeps retrying a refused write never advances. The
-//! warnings are therefore rendered within the room the policy leaves under
-//! [`STATUS_LIMIT`] ([`MAX_OBJECT_BYTES`] less [`STATUS_SIZE_MARGIN`]):
-//! rendering stops before that room is used up, and the result ends with
-//! [`crate::vaptypecheck::output_warning`], so it is visibly incomplete
-//! (still a result, kept until the next generation like any other). The
-//! candidate is measured once more before the write; one that would still
-//! pass the limit is reduced to that single warning, and one that cannot
-//! carry even that is not written at all ([`status_to_write`] returns
-//! `None`, deterministically, so the same write is never retried). A later
-//! edit that shrinks the policy reconciles as usual.
+//! A status write must stay storable: the server refuses (`413`) an object
+//! whose storage encoding passes [`MAX_OBJECT_BYTES`] (1,572,864 bytes).
+//!
+//! * **Rendering budget.** The warnings are rendered within the room the
+//!   policy leaves under [`RENDER_LIMIT`] ([`MAX_OBJECT_BYTES`] less
+//!   [`STATUS_SIZE_MARGIN`]): rendering stops before that room is used up
+//!   and the result ends with [`crate::vaptypecheck::output_warning`], so
+//!   it is visibly incomplete (still a result, kept until the next
+//!   generation like any other). A clean result (`{}`) has nothing to
+//!   render and is never reduced, however little room the policy leaves.
+//! * **Write decision.** The margin only sizes the rendering; whether a
+//!   status fits is decided exactly, by the server: the controller writes
+//!   the result ([`status_candidates`]) and, only on a confirmed size
+//!   rejection (`413`; any other error is retried with backoff as before),
+//!   falls back to the minimal incomplete result (the output warning
+//!   alone), then to `observedGeneration` alone (`typeChecking` absent: no
+//!   warnings and no completion claim). If not even that is storable,
+//!   nothing is written and one `Warning` Event (reason
+//!   [`STATUS_TOO_LARGE_REASON`]) is recorded for that generation; the
+//!   refused writes changed nothing, so nothing re-enqueues the policy and
+//!   no write is retried in a loop. A later edit that shrinks the policy
+//!   reconciles as usual.
 //!
 //! # Worker use
 //!
 //! A check is bounded (see [`crate::vaptypecheck`]: work budget and output
-//! allowance), and it runs on tokio's blocking pool (`spawn_blocking`), so
-//! a long one occupies this controller's single reconcile slot, never an
-//! async worker thread that other controllers' reconciles run on.
+//! allowance), and it runs on tokio's blocking pool (`spawn_blocking`).
+//! This controller runs exactly one reconcile at a time, whatever the
+//! manager's `--concurrent-syncs`
+//! ([`ValidatingAdmissionPolicyStatusController::into_controller`]), so at most one check
+//! holds a blocking thread and its schema and diagnostic allocations, and
+//! no async worker thread that other controllers' reconciles run on.
 //!
 //! # Differences from upstream
 //!
@@ -93,20 +105,25 @@ pub const FIELD_MANAGER: &str = "validatingadmissionpolicy-status";
 /// on both, asserts at compile time that the two agree.
 pub const MAX_OBJECT_BYTES: usize = 1_572_864;
 
-/// Bytes kept free below [`MAX_OBJECT_BYTES`] for what the measured
-/// encoding of the candidate does not include: the storage key (at most a
-/// few hundred bytes for a policy name), the `managedFields` entry the
-/// server records for [`FIELD_MANAGER`] (a few hundred bytes), the
-/// `apiVersion`/`kind` stamp and growth of varint fields such as
-/// `resourceVersion` and `generation`. Together they stay under 2 KiB; the
-/// margin is eight times that.
+/// Bytes the warning rendering leaves free below [`MAX_OBJECT_BYTES`] for
+/// what the measured encoding of the candidate does not include: the
+/// storage key (at most a few hundred bytes for a policy name), the
+/// `managedFields` entry the server records for [`FIELD_MANAGER`] (a few
+/// hundred bytes), the `apiVersion`/`kind` stamp and growth of varint
+/// fields such as `resourceVersion` and `generation`. Together they stay
+/// under 2 KiB; the margin is eight times that. It sizes the rendering
+/// only: the write decision is the server's ([module docs](self#stored-size)).
 pub const STATUS_SIZE_MARGIN: usize = 16 * 1024;
 
-/// The largest storage encoding a status write produces
+/// The encoded size up to which warnings are rendered
 /// ([module docs](self#stored-size)).
-pub const STATUS_LIMIT: usize = MAX_OBJECT_BYTES - STATUS_SIZE_MARGIN;
+pub const RENDER_LIMIT: usize = MAX_OBJECT_BYTES - STATUS_SIZE_MARGIN;
 
-const _: () = assert!(STATUS_SIZE_MARGIN >= 8 * 1024 && STATUS_LIMIT > 1_500_000);
+const _: () = assert!(STATUS_SIZE_MARGIN >= 8 * 1024 && RENDER_LIMIT > 1_500_000);
+
+/// Reason of the `Warning` Event recorded once per generation whose status
+/// no candidate could store.
+pub const STATUS_TOO_LARGE_REASON: &str = "StatusTooLarge";
 
 /// The storage encoding size of `policy` (what the server stores and
 /// measures), `usize::MAX` if it cannot be encoded.
@@ -120,7 +137,7 @@ pub fn encoded_len(policy: &ValidatingAdmissionPolicy) -> usize {
 }
 
 /// The status to write for `policy` (upstream `reconcile`), `conditions`
-/// always kept. With a `resolver`:
+/// always kept: the first of [`status_candidates`]. With a `resolver`:
 ///
 /// * a generation ahead of `status.observedGeneration`: `observedGeneration`
 ///   advanced to it and `typeChecking` set to the check result;
@@ -132,65 +149,95 @@ pub fn encoded_len(policy: &ValidatingAdmissionPolicy) -> usize {
 /// Without one, a new generation is written with `typeChecking` removed (a
 /// result of an earlier generation does not describe this one) and a stored
 /// `typeChecking: {}` (a completion claim nothing here verified) is cleared.
-///
-/// The written policy's storage encoding stays within [`STATUS_LIMIT`]
-/// ([module docs](self#stored-size)); a status that cannot is `None`.
 #[must_use]
 pub fn status_to_write(
     policy: &ValidatingAdmissionPolicy,
     resolver: Option<&dyn PolicySchemaResolver>,
 ) -> Option<ValidatingAdmissionPolicyStatus> {
+    status_candidates(policy, resolver).into_iter().next()
+}
+
+/// The statuses to try for `policy`, in order, each tried only when the
+/// server refused the previous one as too large
+/// ([module docs](self#stored-size)); empty when there is nothing to write.
+/// With a `resolver` and a check to publish: the check result (warnings
+/// rendered within [`RENDER_LIMIT`]), then the output warning alone (when
+/// the result has other warnings), then `observedGeneration` alone
+/// (`typeChecking` absent; omitted when it is the stored status). Without
+/// one: the single status [`status_to_write`] describes.
+#[must_use]
+pub fn status_candidates(
+    policy: &ValidatingAdmissionPolicy,
+    resolver: Option<&dyn PolicySchemaResolver>,
+) -> Vec<ValidatingAdmissionPolicyStatus> {
     let new_generation = policy.metadata.generation > policy.status.observed_generation;
     let stored = policy.status.type_checking.as_deref();
     let stored_empty = stored.is_some_and(|t| *t == TypeChecking::default());
-    let type_checking = match resolver {
-        None if new_generation || stored_empty => None,
+    let mut advanced = policy.status.clone();
+    advanced.observed_generation = advanced.observed_generation.max(policy.metadata.generation);
+    advanced.type_checking = None;
+    match resolver {
+        None if new_generation || stored_empty => vec![advanced],
         // Upstream controller.go:147-154: an observed generation with a
         // result present (`{}` included) is complete; only a missing one
         // is repaired.
         Some(r) if new_generation || stored.is_none() => {
-            return checked_status(policy, r);
+            let checked = checked_status(policy, r, &advanced);
+            let warnings = checked
+                .type_checking
+                .as_deref()
+                .map_or(&[][..], |t| &t.expression_warnings[..]);
+            let mut out = Vec::with_capacity(3);
+            if warnings.len() > 1
+                || warnings
+                    .first()
+                    .is_some_and(|w| w.warning != output_warning())
+            {
+                let mut minimal = advanced.clone();
+                minimal.type_checking = Some(Box::new(TypeChecking {
+                    expression_warnings: vec![ExpressionWarning {
+                        field_ref: "spec.validations[0].expression".to_owned(),
+                        warning: output_warning(),
+                    }],
+                }));
+                out.push(checked);
+                out.push(minimal);
+            } else {
+                out.push(checked);
+            }
+            if advanced != policy.status {
+                out.push(advanced);
+            }
+            out
         }
-        _ => return None,
-    };
-    let mut status = policy.status.clone();
-    status.observed_generation = status.observed_generation.max(policy.metadata.generation);
-    status.type_checking = type_checking;
-    Some(status)
+        _ => Vec::new(),
+    }
 }
 
-/// The advanced status of `policy` carrying its type-check result, rendered
-/// within the room the policy leaves under [`STATUS_LIMIT`].
+/// `advanced` carrying `policy`'s type-check result, rendered within the
+/// room the policy leaves under [`RENDER_LIMIT`].
 fn checked_status(
     policy: &ValidatingAdmissionPolicy,
     resolver: &dyn PolicySchemaResolver,
-) -> Option<ValidatingAdmissionPolicyStatus> {
+    advanced: &ValidatingAdmissionPolicyStatus,
+) -> ValidatingAdmissionPolicyStatus {
     let mut candidate = policy.clone();
-    candidate.status.observed_generation = candidate
-        .status
-        .observed_generation
-        .max(policy.metadata.generation);
+    candidate.status = advanced.clone();
     candidate.status.type_checking = Some(Box::default());
-    let room = STATUS_LIMIT.saturating_sub(encoded_len(&candidate));
+    let room = RENDER_LIMIT.saturating_sub(encoded_len(&candidate));
     let warnings = check_policy_within(resolver, policy, TYPE_CHECK_BUDGET, room);
     candidate.status.type_checking = Some(Box::new(TypeChecking {
         expression_warnings: warnings,
     }));
-    if encoded_len(&candidate) > STATUS_LIMIT {
-        // Not expected (the allowance over-counts each warning); keep the
-        // result storable and visibly incomplete.
-        let first = policy.spec.validations.first().map(|_| ExpressionWarning {
-            field_ref: "spec.validations[0].expression".to_owned(),
-            warning: output_warning(),
-        });
-        candidate.status.type_checking = Some(Box::new(TypeChecking {
-            expression_warnings: first.into_iter().collect(),
-        }));
-        if encoded_len(&candidate) > STATUS_LIMIT {
-            return None;
-        }
-    }
-    Some(candidate.status)
+    candidate.status
+}
+
+/// Whether the server refused a write as too large to store (`413
+/// RequestEntityTooLarge`), as opposed to any other (retried) failure.
+#[must_use]
+pub fn is_too_large(err: &ControllerError) -> bool {
+    err.client_error()
+        .is_some_and(|e| e.status_code() == Some(413))
 }
 
 /// Keeps every policy's `status.observedGeneration` (and, with a schema
@@ -199,6 +246,9 @@ pub struct ValidatingAdmissionPolicyStatusController<C, S> {
     ctx: ControllerContext<C, S>,
     policies: Lister<PolicyObj>,
     schema: Option<PolicySchemaSource>,
+    /// The generation, per policy, whose unstorable status was last
+    /// reported by Event (so each generation is reported once).
+    reported_too_large: std::sync::Mutex<std::collections::HashMap<String, i64>>,
 }
 impl<C, S> core::fmt::Debug for ValidatingAdmissionPolicyStatusController<C, S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -224,11 +274,14 @@ where
             ctx,
             policies: policies.lister(),
             schema,
+            reported_too_large: std::sync::Mutex::default(),
         }
     }
 
     /// Wires the informer: every add or update enqueues the policy
-    /// (upstream `enqueuePolicy`); deletes enqueue nothing.
+    /// (upstream `enqueuePolicy`); deletes enqueue nothing. The controller
+    /// runs one reconcile at a time, whatever `config` asks
+    /// ([module docs](self#worker-use)).
     ///
     /// # Errors
     /// Propagates [`Controller::new`] errors.
@@ -237,7 +290,7 @@ where
         config: ControllerConfig,
         policies: &SharedIndexInformer<PolicyObj>,
     ) -> Result<Controller<ObjectKey, Self>, ControllerError> {
-        let ctrl = Controller::new(self, config)?;
+        let ctrl = Controller::new(self, config.with_max_concurrent_reconciles(1))?;
         ctrl.watch_informer(policies, |ev: &InformerEvent<PolicyObj>| match ev {
             InformerEvent::Deleted(_) => None,
             ev => Some(ObjectKey::cluster(&ev.object().metadata.name)),
@@ -249,12 +302,12 @@ where
         let Some(cached) = self.policies.get_cluster(name) else {
             return Ok(ReconcileAction::Done);
         };
-        let status = match self.schema.clone() {
+        let candidates = match self.schema.clone() {
             // Type checking: bounded, but CPU work, so off the async workers
             // ([module docs](self#worker-use)).
             Some(schema) => {
                 let policy = std::sync::Arc::clone(&cached);
-                tokio::task::spawn_blocking(move || status_to_write(&policy.0, Some(&*schema.0)))
+                tokio::task::spawn_blocking(move || status_candidates(&policy.0, Some(&*schema.0)))
                     .await
                     .map_err(|e| {
                         ControllerError::reconcile(format!(
@@ -262,27 +315,61 @@ where
                         ))
                     })?
             }
-            None => status_to_write(&cached.0, None),
+            None => status_candidates(&cached.0, None),
         };
-        let Some(status) = status else {
+        if candidates.is_empty() {
             return Ok(ReconcileAction::Done);
-        };
-        let mut policy = cached.0.clone();
-        policy.status = status;
+        }
         let opts = UpdateOptions {
             field_manager: FIELD_MANAGER.to_owned(),
             ..UpdateOptions::default()
         };
-        self.ctx
-            .sink
-            .update_status(&self.ctx.request, &Kube::new(policy), &opts)
-            .await
-            .map_err(|e| {
-                ControllerError::reconcile(format!(
-                    "update validatingadmissionpolicy {name} status: {e}"
-                ))
-            })?;
+        for status in candidates {
+            let mut policy = cached.0.clone();
+            policy.status = status;
+            match self
+                .ctx
+                .sink
+                .update_status(&self.ctx.request, &Kube::new(policy), &opts)
+                .await
+            {
+                Ok(_) => return Ok(ReconcileAction::Done),
+                // Confirmed size rejection: try the next, smaller status.
+                Err(e) if is_too_large(&e) => {}
+                Err(e) => {
+                    return Err(ControllerError::reconcile(format!(
+                        "update validatingadmissionpolicy {name} status: {e}"
+                    )));
+                }
+            }
+        }
+        self.report_too_large(&cached);
         Ok(ReconcileAction::Done)
+    }
+
+    /// Records one `Warning` Event per generation whose status no candidate
+    /// could store.
+    fn report_too_large(&self, cached: &PolicyObj) {
+        let meta = &cached.0.metadata;
+        let mut reported = self
+            .reported_too_large
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = reported.insert(meta.name.clone(), meta.generation) != Some(meta.generation);
+        drop(reported);
+        if first {
+            self.ctx.emit_event(
+                CONTROLLER_NAME,
+                crate::util::object_ref(&cached.0),
+                "Warning",
+                STATUS_TOO_LARGE_REASON,
+                format!(
+                    "status of generation {} cannot be stored: the policy is too close to the \
+                     {MAX_OBJECT_BYTES}-byte object limit for observedGeneration to be written",
+                    meta.generation
+                ),
+            );
+        }
     }
 }
 
@@ -451,7 +538,7 @@ mod tests {
     /// RC16FB-03-F: a storable policy whose warnings would render to
     /// megabytes (50 validations of ~5 KB, eight typed errors each, every
     /// one quoting its 5 KB source line) gets a status that encodes within
-    /// [`STATUS_LIMIT`]: whole warnings for the leading expressions, then
+    /// [`RENDER_LIMIT`]: whole warnings for the leading expressions, then
     /// the output warning; the same result every time, and a later edit
     /// that fixes the expressions reconciles to `{}`.
     #[test]
@@ -486,8 +573,8 @@ mod tests {
         let mut written = p.clone();
         written.status = s.clone();
         let size = encoded_len(&written);
-        assert!(size <= STATUS_LIMIT, "{size}");
-        assert!(size > STATUS_LIMIT - 200_000, "the room is used: {size}");
+        assert!(size <= RENDER_LIMIT, "{size}");
+        assert!(size > RENDER_LIMIT - 200_000, "the room is used: {size}");
         assert_eq!(status_to_write(&p, Some(r)), Some(s));
 
         written.metadata.generation = 2;
@@ -498,29 +585,62 @@ mod tests {
         assert_eq!((s.observed_generation, result(&s)), (2, Some(vec![])));
     }
 
-    /// RC16FB-03-F fallback: a policy that leaves no room for any warning
-    /// gets only the output warning; one that cannot carry even that
-    /// (already at the limit) is not written.
-    #[test]
-    fn rc17_fb03f_no_room_reduces_or_skips_the_write() {
-        let r: &dyn PolicySchemaResolver = &Deployments;
-        let mut p = checked(1, 0, CONFUSED);
-        p.metadata.annotations =
-            Some([("pad".to_owned(), "p".repeat(STATUS_LIMIT - 1_000))].into());
-        let s = status_to_write(&p, Some(r)).unwrap();
-        assert_eq!(
-            result(&s),
-            Some(vec![(
-                "spec.validations[0].expression".to_owned(),
-                crate::vaptypecheck::output_warning()
-            )])
-        );
-        let mut written = p.clone();
-        written.status = s;
-        assert!(encoded_len(&written) <= STATUS_LIMIT);
+    /// A policy on Deployments with one validation `expr` whose message
+    /// is `message_bytes` long.
+    fn large_message(
+        generation: i64,
+        observed: i64,
+        expr: &str,
+        message_bytes: usize,
+    ) -> ValidatingAdmissionPolicy {
+        let mut p = checked(generation, observed, expr);
+        p.spec.validations[0].message = "m".repeat(message_bytes);
+        p
+    }
 
-        p.metadata.annotations = Some([("pad".to_owned(), "p".repeat(STATUS_LIMIT))].into());
-        assert_eq!(status_to_write(&p, Some(r)), None);
+    /// RC16FB-03-F write ladder: the check result first, whatever room the
+    /// policy leaves; a clean result is `{}` even when the policy alone
+    /// passes [`RENDER_LIMIT`] (the margin sizes rendering, not the write
+    /// decision); then, for the server to fall back to on a size
+    /// rejection, the output warning alone and `observedGeneration` alone.
+    #[test]
+    fn rc17_fb03f_candidates_put_the_result_first() {
+        let r: &dyn PolicySchemaResolver = &Deployments;
+        let clean = large_message(1, 0, "true", 1_560_000);
+        assert!(encoded_len(&clean) > RENDER_LIMIT);
+        let c = status_candidates(&clean, Some(r));
+        assert_eq!(c.len(), 2);
+        assert_eq!((c[0].observed_generation, result(&c[0])), (1, Some(vec![])));
+        assert_eq!((c[1].observed_generation, result(&c[1])), (1, None));
+        assert_eq!(status_to_write(&clean, Some(r)), Some(c[0].clone()));
+
+        // No room to render: the result is the output warning alone.
+        let incomplete = vec![(
+            "spec.validations[0].expression".to_owned(),
+            crate::vaptypecheck::output_warning(),
+        )];
+        let confused = large_message(2, 1, CONFUSED, 1_560_000);
+        let c = status_candidates(&confused, Some(r));
+        assert_eq!(c.len(), 2);
+        assert_eq!(result(&c[0]), Some(incomplete.clone()));
+        assert_eq!((c[1].observed_generation, result(&c[1])), (2, None));
+
+        // Room to render: the full result, then the two fallbacks.
+        let c = status_candidates(&checked(1, 0, CONFUSED), Some(r));
+        assert_eq!(c.len(), 3);
+        assert_eq!(
+            result(&c[0]).map(|w| w[0].1.clone()),
+            Some(CONFUSED_WARNING.to_owned())
+        );
+        assert_eq!(result(&c[1]), Some(incomplete));
+        assert_eq!(result(&c[2]), None);
+
+        // A missing result at an observed generation: no status-only
+        // fallback (it is the stored status).
+        let c = status_candidates(&large_message(3, 3, "true", 1_560_000), Some(r));
+        assert_eq!(c.len(), 1);
+        assert_eq!(result(&c[0]), Some(vec![]));
+        assert_eq!(c.iter().filter(|s| s.observed_generation == 3).count(), 1);
     }
 
     fn policy(generation: i64, observed: i64) -> ValidatingAdmissionPolicy {

@@ -251,9 +251,21 @@ pub(super) async fn create_policy_for(
 pub(super) async fn create_policy_with(
     api: &Api,
     name: &str,
-    (group, version, resource): (&str, &str, &str),
+    resource: (&str, &str, &str),
     validations: Value,
 ) {
+    let (code, v) = try_create_policy(api, name, resource, validations).await;
+    assert_eq!(code, 201, "create policy: {v}");
+}
+
+/// Creates policy `name` validating creates of `(group, version, resource)`
+/// with `validations`; returns the response status and body.
+async fn try_create_policy(
+    api: &Api,
+    name: &str,
+    (group, version, resource): (&str, &str, &str),
+    validations: Value,
+) -> (u16, Value) {
     let body = json!({
         "apiVersion": "admissionregistration.k8s.io/v1",
         "kind": "ValidatingAdmissionPolicy",
@@ -269,10 +281,23 @@ pub(super) async fn create_policy_with(
             "validations": validations,
         },
     });
+    api.write("POST", VAPS, "application/json", &body.to_string())
+        .await
+}
+
+/// Replaces policy `name`'s validations (a new generation).
+pub(super) async fn set_validations(api: &Api, name: &str, validations: Value) -> i64 {
+    let body = json!({"spec": {"validations": validations}});
     let (code, v) = api
-        .write("POST", VAPS, "application/json", &body.to_string())
+        .write(
+            "PATCH",
+            &format!("{VAPS}/{name}"),
+            "application/merge-patch+json",
+            &body.to_string(),
+        )
         .await;
-    assert_eq!(code, 201, "create policy: {v}");
+    assert_eq!(code, 200, "patch policy: {v}");
+    v["metadata"]["generation"].as_i64().unwrap()
 }
 
 /// Replaces policy `name`'s validation expression (a new generation).
@@ -1170,5 +1195,123 @@ async fn rc17_fb03f_vap_status_stays_storable() {
     let v = observed(&api, "rc17-heavy", 2).await;
     assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
     assert_eq!(status_writes(h.audit(), "rc17-heavy"), 2);
+    h.shutdown().await.unwrap();
+}
+
+/// One validation `expression` with a `message_bytes`-byte message.
+pub(super) fn large_message(expression: &str, message_bytes: usize) -> Value {
+    json!([{"expression": expression, "message": "m".repeat(message_bytes)}])
+}
+
+/// Above the status controller's 1,556,480-byte rendering limit, yet a
+/// storable policy with room for its status.
+pub(super) const LARGE_MESSAGE_BYTES: usize = 1_560_000;
+
+/// Creates policy `name` on Deployments (`expression: true`) with the
+/// longest message the server stores, to within 16 bytes: no status write
+/// fits on top of it. Returns the message length.
+pub(super) async fn create_largest_policy(api: &Api, name: &str) -> usize {
+    let mut bytes = rk_controller_manager::vapstatus::MAX_OBJECT_BYTES;
+    loop {
+        let (code, v) =
+            try_create_policy(api, name, DEPLOYMENTS, large_message("true", bytes)).await;
+        match code {
+            201 => return bytes,
+            413 => bytes -= 16,
+            _ => panic!("create policy: {code} {v}"),
+        }
+    }
+}
+
+/// `StatusTooLarge` Events recorded for policy `name`.
+pub(super) async fn too_large_events(api: &Api, name: &str) -> usize {
+    let (code, v) = api.get("/api/v1/namespaces/default/events").await;
+    assert_eq!(code, 200, "{v}");
+    v["items"].as_array().map_or(0, |items| {
+        items
+            .iter()
+            .filter(|e| e["reason"] == "StatusTooLarge" && e["involvedObject"]["name"] == name)
+            .count()
+    })
+}
+
+/// Policy `name`'s `/status` writes the server refused as too large.
+pub(super) fn refused_status_writes(audit: &AuditSink, name: &str) -> usize {
+    audit
+        .snapshot()
+        .iter()
+        .filter(|r| {
+            r.resource == "validatingadmissionpolicies"
+                && r.subresource == "status"
+                && r.name == name
+                && r.status_code == 413
+                && r.username == VAP_STATUS_USER
+        })
+        .count()
+}
+
+/// RC16FB-03-F, exact write decision on the shipped server: a valid policy
+/// whose message alone passes the controller's rendering limit still has
+/// every generation observed with a result (`{}` while clean, the
+/// incomplete warning when a warning has no room to render), with one
+/// status write each and nothing rewritten afterwards. A policy stored at
+/// the object limit, with no room for any status, is never written: the
+/// refused attempts are bounded, one `StatusTooLarge` Event is recorded,
+/// and an edit that shrinks it reconciles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc17_fb03f_vap_status_write_decision_is_exact() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+
+    create_policy_with(
+        &api,
+        "rc17-large",
+        DEPLOYMENTS,
+        large_message("true", LARGE_MESSAGE_BYTES),
+    )
+    .await;
+    let v = observed(&api, "rc17-large", 1).await;
+    assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
+    let generation = set_validations(
+        &api,
+        "rc17-large",
+        large_message("object.spec.replicas > '1'", LARGE_MESSAGE_BYTES),
+    )
+    .await;
+    assert_eq!(generation, 2);
+    let v = observed(&api, "rc17-large", 2).await;
+    assert_eq!(
+        v["status"]["typeChecking"],
+        type_checking(&[("spec.validations[0].expression", OUTPUT_WARNING)]),
+        "{v}"
+    );
+    let rv = v["metadata"]["resourceVersion"].clone();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(status_writes(h.audit(), "rc17-large"), 2);
+    let (_, v) = api.get(&format!("{VAPS}/rc17-large")).await;
+    assert_eq!(v["metadata"]["resourceVersion"], rv, "{v}");
+
+    create_largest_policy(&api, "rc17-full").await;
+    eventually(
+        "the unstorable status is reported",
+        Duration::from_secs(20),
+        || async { (too_large_events(&api, "rc17-full").await == 1).then_some(()) },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(too_large_events(&api, "rc17-full").await, 1);
+    assert_eq!(status_writes(h.audit(), "rc17-full"), 0);
+    let refused = refused_status_writes(h.audit(), "rc17-full");
+    assert!((1..=4).contains(&refused), "{refused} refused writes");
+    let (_, v) = api.get(&format!("{VAPS}/rc17-full")).await;
+    assert_eq!(v["metadata"]["generation"], 1, "{v}");
+    assert!(v["status"]["observedGeneration"].is_null(), "{v}");
+    let generation = set_validations(&api, "rc17-full", large_message("true", 10)).await;
+    let v = observed(&api, "rc17-full", generation).await;
+    assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
     h.shutdown().await.unwrap();
 }
