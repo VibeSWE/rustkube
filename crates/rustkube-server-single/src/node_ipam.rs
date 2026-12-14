@@ -35,7 +35,15 @@
 //! `resourceVersion` (`ExpectRev::Exact`), so at most one of the two can
 //! commit: once the fence commits, the old write never can, its block is
 //! freed and the Node is recomputed from a fresh snapshot that checks
-//! every holder. A refused fence frees nothing. In HA a new Lease term
+//! every holder. A refused fence frees nothing. D19: a fence counts as
+//! committed only on EVIDENCE: the `resourceVersion` it returns is greater
+//! than the one it was preconditioned on. A success that returns the old
+//! `resourceVersion` (an identical update the API server elides without a
+//! store write, or one admission turned back into the stored object)
+//! proves nothing, so the write stays pending until a snapshot settles it.
+//! Each fence writes a value the Node does not carry yet
+//! ([`AllocationGuard::fence_value`]), so it is never identical by
+//! construction. In HA a new Lease term
 //! starts a new allocator, and the old term's writes are fenced at the
 //! store (`lease_fence`). The controller writes the target Node from its
 //! allocation's snapshot under that `resourceVersion`; a conflict
@@ -356,23 +364,34 @@ pub enum Assignment {
 }
 
 /// The annotation a fencing update sets ([`Assignment::Fence`]): the
-/// `resourceVersion` it fenced. It carries nothing else and nothing reads
-/// it.
+/// `resourceVersion` it fenced and this allocator's fence counter
+/// (`<rv>:<n>`, [`AllocationGuard::fence_value`]). Nothing reads it.
 pub const FENCE_ANNOTATION: &str = "rustkube.io/pod-cidr-write-fence";
 
-/// F-326 D13/D14: the fencing update of `node` ([`Assignment::Fence`]):
+/// F-326 D13/D14/D19: the fencing update of `node` ([`Assignment::Fence`]):
 /// `node` as the snapshot showed it at `fenced_rv`, naming no range, with
-/// [`FENCE_ANNOTATION`] set to `fenced_rv`. Sent as an update carrying that
+/// [`FENCE_ANNOTATION`] set to `value` (one the Node does not carry:
+/// [`AllocationGuard::fence_value`]). Sent as an update carrying that
 /// `resourceVersion`, it commits only if nothing (the old write included)
 /// changed the Node since.
 #[must_use]
-pub fn fence_node(mut node: Node, fenced_rv: &str) -> Node {
+pub fn fence_node(mut node: Node, fenced_rv: &str, value: String) -> Node {
     node.metadata.resource_version = fenced_rv.to_owned();
     node.metadata
         .annotations
         .get_or_insert_with(BTreeMap::new)
-        .insert(FENCE_ANNOTATION.to_owned(), fenced_rv.to_owned());
+        .insert(FENCE_ANNOTATION.to_owned(), value);
     node
+}
+
+/// F-326 D19: `true` when a fence's response proves it committed: its
+/// `resourceVersion` is greater than the fenced one (both revisions).
+#[must_use]
+pub fn fence_committed(fenced_rv: &str, returned_rv: &str) -> bool {
+    match (fenced_rv.parse::<u64>(), returned_rv.parse::<u64>()) {
+        (Ok(fenced), Ok(returned)) => returned > fenced,
+        _ => false,
+    }
 }
 
 /// Why a snapshot was not applied ([`NodeCidrAllocator::apply_snapshot`]).
@@ -425,6 +444,8 @@ pub struct NodeCidrAllocator {
     inconsistent: BTreeMap<String, (String, String)>,
     /// `resourceVersion` of the last applied snapshot (`0`: none yet).
     snapshot_rv: u64,
+    /// Fences issued by this allocator ([`AllocationGuard::fence_value`]).
+    fences: u64,
     /// Problems already reported, per `(Node, reason)`: the Node
     /// incarnation (`metadata.uid`) and message (B2).
     reported: BTreeMap<(String, &'static str), (String, String)>,
@@ -443,6 +464,7 @@ impl NodeCidrAllocator {
             pins: BTreeMap::new(),
             inconsistent: BTreeMap::new(),
             snapshot_rv: 0,
+            fences: 0,
             reported: BTreeMap::new(),
             reports: Vec::new(),
         }
@@ -477,11 +499,13 @@ impl NodeCidrAllocator {
     /// with what `nodes` (ONE complete LIST of EVERY Node at `rv`, whatever
     /// their membership, cordon or lease) name, and settles the outstanding
     /// assignments against it. Refused (nothing changes) when `rv` is older
-    /// than the last applied snapshot: the caller re-LISTs.
+    /// than the last applied snapshot: the caller re-LISTs. `Ok(true)`: a
+    /// reserved block was freed without its Node naming it (the Node
+    /// changed or is gone: F-326 D23, waiting Nodes are requeued).
     ///
     /// # Errors
     /// [`SnapshotError`].
-    fn apply_snapshot(&mut self, nodes: &[Node], rv: &str) -> Result<(), SnapshotError> {
+    fn apply_snapshot(&mut self, nodes: &[Node], rv: &str) -> Result<bool, SnapshotError> {
         let got: u64 = rv
             .parse()
             .map_err(|_e: core::num::ParseIntError| SnapshotError::Unparsable(rv.to_owned()))?;
@@ -504,16 +528,22 @@ impl NodeCidrAllocator {
         }
         // Pins are never settled here: the server's own kubelet may still
         // (re-)create its Node with the pinned block.
+        let mut freed = false;
         self.pending
             .retain(|name, p| match seen.get(name.as_str()) {
-                // Unchanged target: a late commit of our write is still possible.
-                Some((false, rv)) => p.target_rv == *rv,
-                // Observed (the snapshot holds whatever the Node names), or
-                // gone (a preconditioned write can no longer commit).
-                Some((true, _)) | None => false,
+                // Observed: the snapshot holds whatever the Node names.
+                Some((true, _)) => false,
+                // Unchanged target: a late commit of our write is still
+                // possible. Changed (a preconditioned write can no longer
+                // commit, the same evidence a fence gives) or gone: freed.
+                Some((false, rv)) if p.target_rv == *rv => true,
+                Some((false, _)) | None => {
+                    freed = true;
+                    false
+                }
             });
         self.snapshot_rv = got;
-        Ok(())
+        Ok(freed)
     }
 
     /// Settles `node`'s outstanding write after it returned: a definite
@@ -1234,7 +1264,12 @@ impl AllocationGuard {
             let rv = list.metadata.resource_version.clone();
             let nodes: Vec<Node> = list.items.into_iter().map(|n| n.0).collect();
             match self.ipam.with(|a| a.apply_snapshot(&nodes, &rv)) {
-                Ok(()) => return Ok(nodes),
+                Ok(freed) => {
+                    if freed {
+                        self.ipam.released.notify_one();
+                    }
+                    return Ok(nodes);
+                }
                 Err(SnapshotError::Regressed { applied, got }) => lag = Some((applied, got)),
                 Err(SnapshotError::Unparsable(rv)) => {
                     return Err(ClientError::codec(format!(
@@ -1268,11 +1303,32 @@ impl AllocationGuard {
         }
     }
 
-    /// F-326 D13/D14: the fence of `node` at `fenced_rv`
-    /// ([`Assignment::Fence`]) committed, so its old write can never commit
-    /// any more: its block is freed (`true`), and `node` must be recomputed
-    /// from a fresh snapshot.
-    pub fn fenced(&mut self, node: &str, fenced_rv: &str) -> bool {
+    /// F-326 D19: a [`FENCE_ANNOTATION`] value for a fence of a Node at
+    /// `fenced_rv` that differs from `current` (the value the Node carries,
+    /// if any), so the fence is never an identical (elidable) update.
+    pub fn fence_value(&mut self, fenced_rv: &str, current: Option<&str>) -> String {
+        self.ipam.with(|a| {
+            loop {
+                a.fences += 1;
+                let value = format!("{fenced_rv}:{}", a.fences);
+                if current != Some(value.as_str()) {
+                    break value;
+                }
+            }
+        })
+    }
+
+    /// F-326 D13/D14/D19: the fence of `node` at `fenced_rv`
+    /// ([`Assignment::Fence`]) returned `returned_rv`. Only when that proves
+    /// it committed ([`fence_committed`]) can the old write never commit:
+    /// its block is freed (`true`) and `node` must be recomputed from a
+    /// fresh snapshot. A response at the old `resourceVersion` (an elided
+    /// or reverted update) frees nothing: the write stays pending until a
+    /// snapshot settles it.
+    pub fn fenced(&mut self, node: &str, fenced_rv: &str, returned_rv: &str) -> bool {
+        if !fence_committed(fenced_rv, returned_rv) {
+            return false;
+        }
         let freed = self.ipam.with(|a| a.settle_fenced(node, fenced_rv));
         if freed {
             self.ipam.released.notify_one();
