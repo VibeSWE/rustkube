@@ -796,6 +796,30 @@ enum RtUnit {
     RestartPending,
 }
 
+/// A2-13: what becomes of the agent's runtime unit. `running` is the unit
+/// file text of a running runtime (empty when it cannot be read: treated
+/// as changed), `rendered` the new text (`None`: not an agent install).
+/// A running runtime is never restarted by install-service: its stop
+/// stops every pod of the node, so a changed unit only waits for the
+/// operator's restart or the next boot.
+fn rt_unit_state(running: Option<&str>, rendered: Option<&str>) -> RtUnit {
+    match (running, rendered) {
+        (Some(old), Some(new)) if unit_body(old) == unit_body(new) => RtUnit::KeptRunning,
+        (Some(_), Some(_)) => RtUnit::RestartPending,
+        _ => RtUnit::Started,
+    }
+}
+
+/// The units install-service (re)starts: all of `names`, except the
+/// agent's runtime unit unless it was not running ([`rt_unit_state`]).
+fn restart_targets<'a>(names: &[&'a str], rt: RtUnit) -> Vec<&'a str> {
+    names
+        .iter()
+        .copied()
+        .filter(|n| rt == RtUnit::Started || *n != AGENT_RT_UNIT)
+        .collect()
+}
+
 /// The unit text without comment lines (the header names the version).
 fn unit_body(text: &str) -> Vec<&str> {
     text.lines().filter(|l| !l.starts_with('#')).collect()
@@ -832,22 +856,17 @@ fn install(
     // A2-13: a running agent runtime is never restarted here (its stop
     // would stop every pod of the node); a changed unit waits for the
     // operator's restart or the next boot.
-    let rt = roles.unit(AGENT_RT_UNIT).filter(|u| u.active);
-    let rt_state = match (rt, units.iter().find(|(n, _)| *n == AGENT_RT_UNIT)) {
-        (Some(u), Some((_, new))) => {
-            let old = u
-                .fragment
-                .as_deref()
-                .and_then(|f| std::fs::read_to_string(f).ok())
-                .unwrap_or_default();
-            if unit_body(&old) == unit_body(new) {
-                RtUnit::KeptRunning
-            } else {
-                RtUnit::RestartPending
-            }
-        }
-        _ => RtUnit::Started,
-    };
+    let running = roles.unit(AGENT_RT_UNIT).filter(|u| u.active).map(|u| {
+        u.fragment
+            .as_deref()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .unwrap_or_default()
+    });
+    let rendered = units
+        .iter()
+        .find(|(n, _)| *n == AGENT_RT_UNIT)
+        .map(|(_, t)| t.as_str());
+    let rt_state = rt_unit_state(running.as_deref(), rendered);
     std::fs::create_dir_all(unit_dir).map_err(|e| format!("mkdir {}: {e}", unit_dir.display()))?;
     for (name, text) in units {
         write_atomic(&unit_dir.join(name), text.as_bytes(), 0o644)?;
@@ -859,11 +878,7 @@ fn install(
     systemctl(&enable)?;
     if !a.no_start {
         let mut restart = vec!["restart"];
-        restart.extend(
-            names
-                .iter()
-                .filter(|n| rt_state == RtUnit::Started || **n != AGENT_RT_UNIT),
-        );
+        restart.extend(restart_targets(&names, rt_state));
         systemctl(&restart)?;
     }
     Ok(rt_state)
@@ -1744,6 +1759,34 @@ mod tests {
             printed.contains("tokenFile: \"/etc/rustkube/agent/join-token\""),
             "{printed}"
         );
+    }
+
+    /// A2-13: a running agent runtime is never restarted by a reinstall or
+    /// upgrade: unchanged it keeps running, changed it waits (restart
+    /// pending); only a stopped (or new) runtime is started. A comment-only
+    /// change (the version header) is not a change.
+    #[test]
+    fn a_running_agent_runtime_is_never_restarted() {
+        let unit = "# rustkube 1\n[Service]\nExecStart=/usr/local/bin/rustkube __anchor\n";
+        let bumped = unit.replace("# rustkube 1", "# rustkube 2");
+        let changed = unit.replace("__anchor", "__anchor --socket x");
+        assert_eq!(
+            rt_unit_state(Some(unit), Some(&bumped)),
+            RtUnit::KeptRunning
+        );
+        assert_eq!(
+            rt_unit_state(Some(unit), Some(&changed)),
+            RtUnit::RestartPending
+        );
+        // An unreadable running unit reads as empty: changed, not restarted.
+        assert_eq!(rt_unit_state(Some(""), Some(unit)), RtUnit::RestartPending);
+        assert_eq!(rt_unit_state(None, Some(unit)), RtUnit::Started);
+        assert_eq!(rt_unit_state(None, None), RtUnit::Started);
+        let names = [SERVER_UNIT, AGENT_RT_UNIT, AGENT_UNIT];
+        for rt in [RtUnit::KeptRunning, RtUnit::RestartPending] {
+            assert_eq!(restart_targets(&names, rt), [SERVER_UNIT, AGENT_UNIT]);
+        }
+        assert_eq!(restart_targets(&names, RtUnit::Started), names);
     }
 
     /// A2-3: a routing voter and a worker share a host only on host-gw;
