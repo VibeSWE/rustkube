@@ -508,9 +508,11 @@ fn install_sh_exit_trap_keeps_a_successful_exit_status() {
         }
         for with_tmp in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let tmp = dir.path().join("download");
+            // The private staging dir (R4-9) and the PKI scratch dir.
+            let tmp = dir.path().join("stage");
             let pki = dir.path().join("pki");
-            std::fs::write(&tmp, b"x").unwrap();
+            std::fs::create_dir(&tmp).unwrap();
+            std::fs::write(tmp.join("rustkube"), b"x").unwrap();
             std::fs::create_dir(&pki).unwrap();
             let (t, k) = if with_tmp {
                 (tmp.display().to_string(), pki.display().to_string())
@@ -1627,9 +1629,6 @@ impl crate::colocation::Probe for NoHost {
     }
     fn read(&self, _: &Path) -> std::io::Result<String> {
         Err(std::io::ErrorKind::NotFound.into())
-    }
-    fn started(&self, _: u32) -> Option<i64> {
-        None
     }
     fn cmdline(&self, _: u32) -> Option<Vec<String>> {
         None
