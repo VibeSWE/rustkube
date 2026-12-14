@@ -203,8 +203,12 @@ async fn replaced_sandbox_after_cold_restart_reruns_init_before_app() {
     h.kubelet.shutdown().await;
     h.net.forget(&uid);
     h.restart_kubelet().await;
+    // The app of the new sandbox started and is Ready (the stale `Ready`
+    // of the old one may still be stored when the sandbox is recreated).
     wait_until("Ready on a new sandbox", Duration::from_secs(300), || {
-        ready(&h) && h.ops_matching("create_sandbox").len() == 2
+        ready(&h)
+            && h.ops_matching("create_sandbox").len() == 2
+            && h.ops_matching("start app#").len() == 2
     })
     .await;
     let names = h.rt.op_names();
