@@ -129,6 +129,57 @@ pub fn should_restart(policy: &str, code: i32) -> bool {
     }
 }
 
+/// F340-R3-11: upstream `podutil.ContainerShouldRestart` (v1.37.3, the
+/// `ContainerRestartRules` gate on by default): whether container `c`
+/// restarts after exiting with `code`. A container-level `restartPolicy`
+/// wins over the pod's `pod_policy` (its first matching
+/// `restartPolicyRules` entry with action `Restart` first); without one the
+/// pod's policy decides. `RestartAllContainers` (gate off by default) falls
+/// back to the container's policy, as upstream.
+#[must_use]
+pub fn container_should_restart(c: &v1::Container, pod_policy: &str, code: i32) -> bool {
+    if let Some(policy) = c.restart_policy.as_deref() {
+        if matching_restart_rule(c, code).is_some_and(|r| r.action == "Restart") {
+            return true;
+        }
+        match policy {
+            "Always" => return true,
+            "OnFailure" => return code != 0,
+            "Never" => return false,
+            _ => {}
+        }
+    }
+    should_restart(pod_policy, code)
+}
+
+/// F340-R3-11: container `c` may be run more than once after a failure
+/// (`code` `1`): `false` for one-shot work (an effective `Never`).
+#[must_use]
+pub fn restarts_on_failure(c: &v1::Container, pod_policy: &str) -> bool {
+    container_should_restart(c, pod_policy, 1)
+}
+
+/// F340-R3-11: container `c` succeeds once and for all: its effective
+/// policy does not restart it after exit `0` (upstream `runOnce`).
+#[must_use]
+pub fn completes_on_success(c: &v1::Container, pod_policy: &str) -> bool {
+    !container_should_restart(c, pod_policy, 0)
+}
+
+/// Upstream `podutil.FindMatchingContainerRestartRule`.
+fn matching_restart_rule(c: &v1::Container, code: i32) -> Option<&v1::ContainerRestartRule> {
+    c.restart_policy_rules.iter().find(|r| {
+        r.exit_codes.as_deref().is_some_and(|ec| {
+            let listed = ec.values.contains(&code);
+            match ec.operator.as_str() {
+                "In" => listed,
+                "NotIn" => !listed,
+                _ => false,
+            }
+        })
+    })
+}
+
 /// Effective `imagePullPolicy` (`""` → `Always` for `:latest` / untagged, else `IfNotPresent`).
 #[must_use]
 pub fn pull_policy(c: &v1::Container) -> &str {
