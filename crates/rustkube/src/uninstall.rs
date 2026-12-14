@@ -182,6 +182,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         layout.bin = b;
     }
     let mut warnings: Vec<String> = Vec::new();
+    layout.add_agent_unit();
     if let Err(e) = layout.add_server_config() {
         warnings.push(format!(
             "server config not readable ({e}); using the default paths"

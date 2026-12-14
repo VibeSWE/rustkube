@@ -242,8 +242,9 @@ pub struct Layout {
 
 impl Layout {
     /// The default install: `/usr/local/bin/rustkube`, `/etc/rustkube`,
-    /// `/var/lib/rustkube` + `/var/lib/rustkube-agent`, `/run/rustkube`,
-    /// `/sys/fs/cgroup/rustkube`, `/sys/fs/bpf/rustkube-proxy`.
+    /// `/var/lib/rustkube` + `/var/lib/rustkube-agent`, `/run/rustkube` +
+    /// `/run/rustkube-agent`, `/sys/fs/cgroup/rustkube` +
+    /// `/sys/fs/cgroup/rustkube-agent`, `/sys/fs/bpf/rustkube-proxy`.
     #[must_use]
     pub fn defaults() -> Self {
         Self {
@@ -254,14 +255,30 @@ impl Layout {
                 PathBuf::from(rustkube_server_single::config::DEFAULT_DATA_DIR),
                 PathBuf::from(service::AGENT_DATA_DIR),
             ],
-            run_dirs: vec![PathBuf::from(service::RUN_DIR)],
-            cgroup_parents: vec![PathBuf::from(
-                rustkube_server_single::config::DEFAULT_RT_CGROUP_PARENT,
-            )],
+            run_dirs: vec![
+                PathBuf::from(service::RUN_DIR),
+                PathBuf::from(service::AGENT_RUN_DIR),
+            ],
+            cgroup_parents: vec![
+                PathBuf::from(rustkube_server_single::config::DEFAULT_RT_CGROUP_PARENT),
+                PathBuf::from(service::AGENT_CGROUP_PARENT),
+            ],
             bpf_pin_roots: vec![PathBuf::from(
                 rk_proxy::rk_proxy_ebpf::desired::DEFAULT_PIN_ROOT,
             )],
             vxlan_devices: vec![pod_overlay::DEFAULT_DEVICE.to_owned()],
+        }
+    }
+
+    /// Adds the `--data-dir` of the installed agent unit (`install-service
+    /// --agent --data-dir DIR`), if one is installed with a custom dir.
+    pub fn add_agent_unit(&mut self) {
+        let unit = self.unit_dir.join(service::AGENT_UNIT);
+        if let Some(d) = std::fs::read_to_string(unit)
+            .ok()
+            .and_then(|t| service::installed_agent_data_dir(&t))
+        {
+            push_unique(&mut self.data_dirs, d);
         }
     }
 

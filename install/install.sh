@@ -303,7 +303,7 @@ if [ "$MODE" = agent ]; then
   if [ -n "$TOKEN_FILE" ]; then
     [ -f "$TOKEN_FILE" ] || fatal "--token-file $TOKEN_FILE: no such file"
     set -- "$@" --token-file "$TOKEN_FILE"
-  elif [ -z "${RUSTKUBE_JOIN_TOKEN:-}" ] && [ ! -s /etc/rustkube/join-token ]; then
+  elif [ -z "${RUSTKUBE_JOIN_TOKEN:-}" ] && [ ! -s /etc/rustkube/agent/join-token ]; then
     fatal "agent mode needs the bootstrap token: RUSTKUBE_JOIN_TOKEN=ID.SECRET or a 0600 --token-file PATH (a token listed in the server's \`bootstrap-token-file:\`)"
   fi
 fi
