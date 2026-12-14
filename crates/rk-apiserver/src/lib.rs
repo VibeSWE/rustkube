@@ -121,7 +121,7 @@ pub use node_proxy::{
 };
 pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
-    ApiPipeline, Clock, CommitObserver, CreatePreconditions, DEFAULT_EVENT_TTL,
+    ApiPipeline, ClientOptions, Clock, CommitObserver, CreatePreconditions, DEFAULT_EVENT_TTL,
     DEFAULT_EVENT_TTL_SECS, DeleteOutcome, ListParams, PipelineConfig, Readiness,
     STORAGE_VERSION_MIGRATOR_USER, StorageCommit, SystemClock, UpdateMode, WriteOpts,
     with_create_preconditions,
