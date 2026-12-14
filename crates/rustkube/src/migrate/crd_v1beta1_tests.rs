@@ -320,3 +320,146 @@ fn v1_storage_codec_alone_refuses_the_k3s_value() {
         "{e}"
     );
 }
+
+// ---------------------------------------------------------------- export (rollback)
+
+/// Null members dropped (Go decodes `null` and absent alike), Go-encoded.
+fn canon(v: &Value) -> Vec<u8> {
+    fn strip(v: &Value) -> Value {
+        match v {
+            Value::Object(m) => Value::Object(
+                m.iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| (k.clone(), strip(v)))
+                    .collect(),
+            ),
+            Value::Array(a) => Value::Array(a.iter().map(strip).collect()),
+            v => v.clone(),
+        }
+    }
+    go_json(&strip(v))
+}
+
+fn rksnap(entries: &[rk_store_api::KvEntry], head: u64) -> Vec<u8> {
+    use rk_raft_store_snapshot::{InventoryBuilder, SnapshotHeader, SnapshotWriter, SourceKind};
+    let mut inv = InventoryBuilder::default();
+    for e in entries {
+        inv.observe(&e.key, &e.value);
+    }
+    let header = SnapshotHeader {
+        format_version: rk_raft_store_snapshot::FORMAT_VERSION,
+        created_unix_secs: 1_700_000_000,
+        head_rev: rk_store_api::Revision(head),
+        compacted_rev: rk_store_api::Revision(0),
+        source_term: 1,
+        source_applied_index: 5,
+        key_count: entries.len() as u64,
+        value_bytes: entries.iter().map(|e| e.value.len() as u64).sum(),
+        source: SourceKind::DataDir,
+        identity: rk_raft_store_snapshot::SourceIdentity::default(),
+        tool: "test".to_owned(),
+        inventory: inv.finish(),
+    };
+    let mut buf = Vec::new();
+    let mut w = SnapshotWriter::begin(&mut buf, &header).unwrap();
+    for e in entries {
+        w.push(e, None).unwrap();
+    }
+    w.finish().unwrap();
+    buf
+}
+
+#[test]
+fn export_writes_the_v1beta1_json_k3s_writes() {
+    let p = plan::plan(&k3s_source(
+        &[
+            ("widgets.example.com", WIDGETS),
+            ("gadgets.example.com", GADGETS),
+            ("oldies.example.com", OLDIES),
+        ],
+        false,
+    ));
+    for (name, restored) in [
+        ("widgets.example.com", fixture!("widgets.restored.json")),
+        ("gadgets.example.com", fixture!("gadgets.restored.json")),
+        ("oldies.example.com", fixture!("oldies.restored.json")),
+    ] {
+        let out = v1_to_v1beta1_storage(entry_value(&p, &format!("{CRD_PREFIX}{name}"))).unwrap();
+        let ours: Value = serde_json::from_slice(&out).unwrap();
+        let upstream: Value = serde_json::from_slice(restored).unwrap();
+        assert_eq!(
+            String::from_utf8(canon(&ours)).unwrap(),
+            String::from_utf8(canon(&upstream)).unwrap(),
+            "{name}"
+        );
+        assert_eq!(out, go_json(&ours), "{name}: Go encoding");
+    }
+}
+
+#[test]
+fn k3s_to_rustkube_to_k3s_round_trip_preserves_every_crd_and_cr() {
+    use crate::migrate::bolt;
+    use crate::migrate::export::{SecretPolicy, encode_and_verify, plan_export, read_rksnap_bytes};
+
+    let crds = [
+        ("widgets.example.com", WIDGETS),
+        ("gadgets.example.com", GADGETS),
+        ("oldies.example.com", OLDIES),
+    ];
+    let first = plan::plan(&k3s_source(&crds, true));
+    assert!(
+        first.report.rejects.is_empty(),
+        "{:#?}",
+        first.report.rejects
+    );
+    let snap = read_rksnap_bytes(&rksnap(&first.entries, first.head_rev)).unwrap();
+    let mut policy = SecretPolicy::identity();
+    let exported = plan_export(&snap, &[], &mut policy);
+    assert!(
+        exported.report.rejects.is_empty(),
+        "{:#?}",
+        exported.report.rejects
+    );
+    let exported = encode_and_verify(exported, false).unwrap();
+    let back = bolt::read_etcd(&exported.bytes).unwrap();
+    let get = |key: &str| {
+        back.kvs
+            .iter()
+            .find(|k| k.key == key.as_bytes())
+            .unwrap_or_else(|| panic!("{key} not exported"))
+            .value
+            .clone()
+    };
+    for (name, stored) in crds {
+        let v: Value = serde_json::from_slice(&get(&format!("{CRD_PREFIX}{name}"))).unwrap();
+        assert_eq!(v["apiVersion"], API_VERSION_V1BETA1, "{name}");
+        // Same object K3s had (up to decode-time defaults: compare v1 views).
+        assert_eq!(
+            strict(&v1beta1_to_v1(&go_json(&v)).unwrap().unwrap().json),
+            strict(&v1beta1_to_v1(stored).unwrap().unwrap().json),
+            "{name}"
+        );
+    }
+    for (key, value) in CRS {
+        assert_eq!(get(key), value, "{key}");
+    }
+    // And back into RustKube: identical stored CRDs and CRs.
+    let second = plan::plan(&back);
+    assert!(
+        second.report.rejects.is_empty(),
+        "{:#?}",
+        second.report.rejects
+    );
+    for (name, _) in crds {
+        assert_eq!(
+            stored_crd(&second, name),
+            stored_crd(&first, name),
+            "{name}"
+        );
+    }
+    for (key, value) in CRS {
+        let rest = key.strip_prefix("/registry/").unwrap();
+        let new_key = format!("{}{rest}", rk_crd::CR_STORAGE_ROOT);
+        assert_eq!(entry_value(&second, &new_key), value, "{key}");
+    }
+}
