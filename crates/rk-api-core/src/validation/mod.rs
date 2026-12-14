@@ -37,6 +37,7 @@ mod persistent_volume;
 mod pod;
 mod pod_subresource;
 mod pv;
+mod pvc;
 mod rc;
 mod service;
 mod template_security;
@@ -62,7 +63,8 @@ pub use self::pod::{
     validate_pod_specific_annotations, validate_pod_specific_annotations_with_options,
     validate_pod_template, validate_pod_template_spec, validate_pod_template_spec_with_options,
     validate_pod_template_update, validate_pod_update, validate_probe, validate_resize_policy,
-    validate_resource_requirements, validate_volume_devices, validate_volumes,
+    validate_resource_requirements, validate_signer_name, validate_volume_devices,
+    validate_volumes,
 };
 pub use self::pod_subresource::{
     RESIZE_NOT_REQUIRED, RESIZE_RESTART_CONTAINER, compute_pod_qos,
@@ -70,6 +72,14 @@ pub use self::pod_subresource::{
     get_pod_qos, validate_pod_resize,
 };
 pub use self::pv::{validate_persistent_volume, validate_persistent_volume_update};
+pub use self::pvc::{
+    PersistentVolumeClaimSpecValidationOptions, drop_disabled_pvc_fields,
+    enforce_data_source_backwards_compatibility, normalize_data_sources,
+    prepare_pvc_spec_for_create, prepare_pvc_spec_for_update, validate_persistent_volume_claim,
+    validate_persistent_volume_claim_spec, validate_persistent_volume_claim_spec_with_options,
+    validate_persistent_volume_claim_update, validate_persistent_volume_claim_update_with_options,
+    validate_persistent_volume_claim_with_options,
+};
 pub use self::rc::{validate_replication_controller, validate_replication_controller_update};
 pub use self::service::{
     DEFAULT_NODE_PORT_RANGE, MAX_CLIENT_IP_SERVICE_AFFINITY_SECONDS, ServiceValidationOptions,

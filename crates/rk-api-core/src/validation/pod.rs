@@ -2807,10 +2807,12 @@ fn cluster_trust_bundle_json(c: &ClusterTrustBundleProjection) -> String {
     )
 }
 
-/// `ValidateSignerName`: `<fqdn>/<path>` where the domain is at least two
-/// DNS-1123 labels (at most 253 bytes) and the path is DNS-1123 subdomains
-/// separated by dots; at most 571 bytes overall.
-fn validate_signer_name(signer: &str, path: &FieldPath) -> ErrorList {
+/// `ValidateSignerName` (`pkg/apis/core/validation/names.go:43-110`):
+/// `<fqdn>/<path>` where the domain is at least two DNS-1123 labels (at most
+/// 253 bytes) and the path is DNS-1123 subdomains separated by dots; at most
+/// 571 bytes overall.
+#[must_use]
+pub fn validate_signer_name(signer: &str, path: &FieldPath) -> ErrorList {
     let mut errs = ErrorList::new();
     if signer.is_empty() {
         errs.push(FieldError::required(path, ""));
@@ -2829,9 +2831,7 @@ fn validate_signer_name(signer: &str, path: &FieldPath) -> ErrorList {
     if domain.len() > DNS1123_SUBDOMAIN_MAX_LENGTH {
         errs.push(FieldError::too_long(path, SIGNER_DOMAIN_MAX_LENGTH));
     }
-    let mut domain_labels = 0_usize;
     for lbl in domain.split('.') {
-        domain_labels += 1;
         let msgs = is_dns1123_label(lbl);
         if !msgs.is_empty() {
             for m in msgs {
@@ -2844,7 +2844,7 @@ fn validate_signer_name(signer: &str, path: &FieldPath) -> ErrorList {
             break;
         }
     }
-    if domain_labels < 2 {
+    if !domain.contains('.') {
         errs.push(FieldError::invalid(
             path,
             domain,
