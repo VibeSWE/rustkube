@@ -6,7 +6,7 @@
 //! target the plan pinned ([`Handles::pin_plan`]).
 
 use std::io::Write;
-use std::os::fd::{AsFd as _, BorrowedFd};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -261,9 +261,23 @@ fn act(
         Step::RemoveCgroup(_) => handles.act_pinned(pin, Op::Rmdir(Duration::from_secs(5))),
         Step::KillCgroup(cg) => handles.act_pinned(pin, Op::InDir(&|fd| kill_cgroup(fd, cg))),
         Step::Unmount(_) => handles.act_pinned(pin, Op::Detach),
+        // F-322 (U5/U6): the plugin dirs are opened through their handles
+        // inside the act, once the journal is verified, and held for the
+        // `DEL` alone.
         Step::CniDel(a) => {
-            let bin_dirs = layout.cni_search_path(&a.state_dir);
-            handles.act_pinned(pin, Op::CniDel(&|dir| cni_del(dir, a, &bin_dirs)))
+            let dirs = layout.cni_search_path(&a.state_dir);
+            handles.act_pinned(
+                pin,
+                Op::CniDel(&|dir| {
+                    let pinned = pin_plugin_dirs(handles, &dirs)?;
+                    let through: Vec<PathBuf> = pinned
+                        .iter()
+                        .map(|(_, fd)| handles::fd_path(fd.as_fd()))
+                        .collect();
+                    cni_del(dir, a, &through)
+                        .map_err(|e| format!("{e} ({})", searched(&dirs, &pinned)))
+                }),
+            )
         }
         Step::DeleteLink(_) => handles.act_pinned(pin, Op::DeleteLink),
         Step::RemoveLogindDropin(f) => {
@@ -313,6 +327,51 @@ fn run_step(layout: &Layout, st: &Step, nft: &mut dyn NftCleanup) -> Result<(), 
         Step::CniDel(a) => Err(format!("skipped: {} was not pinned", a.state_dir.display())),
         Step::DeleteLink(l) => Err(format!("skipped: {l} was not pinned")),
     }
+}
+
+/// F-322 (U5/U6): opens each of `dirs` (absent ones left out) through
+/// [`Handles::plugin_dir`] for one CNI `DEL`, which then runs plugins only
+/// through those handles (`/proc/self/fd/<n>` paths). They are inheritable
+/// (no `FD_CLOEXEC`): `CNI_PATH` names the same paths, so a plugin's
+/// delegated plugins (IPAM) resolve through the same directories in the
+/// plugin's process. They are closed when the `DEL` returns.
+///
+/// # Errors
+/// A dir is not safe: no plugin runs (the step fails, its journal stays).
+fn pin_plugin_dirs(handles: &Handles, dirs: &[PathBuf]) -> Result<Vec<(PathBuf, OwnedFd)>, String> {
+    let mut out = Vec::new();
+    for d in dirs {
+        let refused = |why: String| {
+            format!(
+                "CNI DEL: plugin dir {}: {why}: no plugin was run",
+                d.display()
+            )
+        };
+        let Some(fd) = handles.plugin_dir(d).map_err(refused)? else {
+            continue;
+        };
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty())
+            .map_err(|e| refused(format!("clear FD_CLOEXEC: {e}")))?;
+        out.push((d.clone(), fd));
+    }
+    Ok(out)
+}
+
+/// The search path of a failed `DEL`, as run: each dir with the handle path
+/// the plugins saw, or absent.
+fn searched(dirs: &[PathBuf], pinned: &[(PathBuf, OwnedFd)]) -> String {
+    let each: Vec<String> = dirs
+        .iter()
+        .map(|d| match pinned.iter().find(|(p, _)| p == d) {
+            Some((_, fd)) => format!(
+                "{} as {}",
+                d.display(),
+                handles::fd_path(fd.as_fd()).display()
+            ),
+            None => format!("{} absent", d.display()),
+        })
+        .collect();
+    format!("plugin dirs: {}", each.join(", "))
 }
 
 /// F-342: removes the drop-in `f` (pinned at plan as `pin`, its directory
