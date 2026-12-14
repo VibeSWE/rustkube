@@ -71,6 +71,6 @@ pub use state::{
 };
 pub use types::{
     CoreVolume, CsiVolumeSpec, FsGroupChangePolicy, FsGroupPolicy, MountState, NodeExpansion,
-    PayloadSpec, PodUid, PodVolume, PodVolumes, UniqueVolumeName, VolumePlugin, VolumeSpec,
-    classify_core_volume,
+    PayloadSpec, PodUid, PodVolume, PodVolumes, RuntimeUse, UniqueVolumeName, VolumePlugin,
+    VolumeSpec, classify_core_volume,
 };
