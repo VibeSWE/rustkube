@@ -66,7 +66,16 @@ fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
         Step::DaemonReload => systemctl(&["daemon-reload"]),
         Step::StopProcesses { exe, .. } => stop_processes(exe, &layout.spared_cgroups()),
         Step::KillCgroup(cg) => kill_cgroup(cg),
-        Step::CniDel(a) => cni_del(a, &layout.cni_search_path(&a.state_dir)),
+        Step::CniDel(a) => {
+            // NEGATIVE CONTROL: the base's hardcoded, filtered plugin dirs.
+            let _ = layout.cni_search_path(&a.state_dir);
+            let base: Vec<PathBuf> = ["/opt/cni/bin", "/usr/libexec/cni", "/usr/lib/cni"]
+                .iter()
+                .map(PathBuf::from)
+                .filter(|d| d.is_dir())
+                .collect();
+            cni_del(a, &base)
+        }
         Step::DeleteHostportRules(h) => delete_hostport(h),
         Step::DeleteForwardAccept(tool) => {
             rustkube_server_single::forward_accept::remove(tool).map(|_| ())
