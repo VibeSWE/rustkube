@@ -239,8 +239,16 @@ impl NodeShutdownConfig {
     /// The whole budget (sum of the groups): what the host must wait.
     #[must_use]
     pub fn total(&self) -> Duration {
-        self.groups().iter().map(|g| g.grace).sum()
+        sum_graces(&self.groups())
     }
+}
+
+/// Saturating sum of the group graces (`Sum for Duration` panics on
+/// overflow; the graces are operator flags of any `u64` seconds — F-332).
+fn sum_graces(groups: &[PriorityGrace]) -> Duration {
+    groups
+        .iter()
+        .fold(Duration::ZERO, |t, g| t.saturating_add(g.grace))
 }
 
 /// Upstream `groupByPriority`: the group with the largest lower bound not
@@ -773,7 +781,7 @@ impl<E: KubeletEnv> Manager<E> {
         self.sh.node_shutdown.set_active(true);
         self.health.set_shutting_down(true);
         self.phase.send_replace(NodeShutdownPhase::ShuttingDown);
-        let budget: Duration = self.groups.iter().map(|g| g.grace).sum();
+        let budget = sum_graces(&self.groups);
         self.node_event(
             EventType::Normal,
             EVENT_SHUTDOWN,
@@ -934,6 +942,18 @@ mod tests {
 
     fn secs(s: u64) -> Duration {
         Duration::from_secs(s)
+    }
+
+    /// F-332: by-priority graces of any `u64` seconds never overflow the
+    /// budget sum (`Sum for Duration` panicked) or the drain deadline.
+    #[test]
+    fn huge_priority_graces_saturate() {
+        let groups = parse_by_pod_priority("0=18446744073709551615,1000=1").unwrap();
+        let c = NodeShutdownConfig::from_flags(None, None, Some(groups)).unwrap();
+        assert_eq!(c.total(), Duration::MAX);
+        for g in c.groups() {
+            let _ = crate::lifecycle::deadline_in(g.grace);
+        }
     }
 
     #[test]

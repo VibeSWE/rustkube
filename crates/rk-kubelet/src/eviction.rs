@@ -576,7 +576,7 @@ fn parse_go_duration(s: &str) -> Option<Duration> {
         } else {
             return None;
         };
-        total += Duration::try_from_secs_f64(n * unit).ok()?;
+        total = total.checked_add(Duration::try_from_secs_f64(n * unit).ok()?)?;
         rest = tail.get(len..)?;
     }
     Some(total)
@@ -1578,6 +1578,17 @@ mod tests {
 
     const MI: i64 = 1 << 20;
     const GI: i64 = 1 << 30;
+
+    /// F-332: a duration flag whose parts overflow `Duration` is rejected
+    /// instead of panicking in `+=`.
+    #[test]
+    fn overflowing_go_duration_is_rejected() {
+        assert_eq!(
+            parse_go_duration("18446744073709550000s18446744073709550000s"),
+            None
+        );
+        assert_eq!(parse_go_duration("1m30s"), Some(Duration::from_secs(90)));
+    }
 
     fn q(s: &str) -> Quantity {
         Quantity::parse(s).unwrap()
