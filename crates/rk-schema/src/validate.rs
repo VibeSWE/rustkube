@@ -62,12 +62,22 @@ impl CompiledSchema {
 
     /// Validates only the root property `key` of `new_doc` (with ratcheting
     /// against the same property of `old_doc`), as upstream validates a
-    /// `/status` write: `ValidateStatusUpdate` starts the status schema's own
-    /// validator at the status value (`customresource/validator.go:111-113`)
-    /// and prefixes the field path, so a cause's `field` is `status.<path>`
-    /// while the kube-openapi text inside its message names the path below
-    /// `status` (`<path> in body must be of type ...`). No error when the
-    /// property is absent or the schema does not declare it.
+    /// `/status` write: a separate validator over the status schema with an
+    /// empty root path (`customresource_handler.go:826-827`,
+    /// `validation.go:120-126`) starts at the status value
+    /// (`customresource/validator.go:111-113`, F-333 audit2 R2-05/R2-06):
+    /// - the kube-openapi text inside a message names the path below
+    ///   `status` (`<path> in body must be of type ...`), `[0]` for an array
+    ///   status;
+    /// - a cause's `field` is `field.NewPath(key).Child(path)`, so `status`,
+    ///   `status.x` or, for an array status, `status.[0]`
+    ///   (apimachinery `field/path.go:73-77,92-115`);
+    /// - ratcheting never correlates `kind` and `apiVersion` directly under
+    ///   that root (`ratcheting.go:166-175,220-222`), while an unchanged
+    ///   status as a whole still ratchets.
+    ///
+    /// No error when the property is absent or the schema does not declare
+    /// it.
     #[must_use]
     pub fn validate_update_property(
         &self,
@@ -84,9 +94,17 @@ impl CompiledSchema {
         };
         let old_id = old_doc.and_then(|o| o.root_ref().field(key).map(ValueRef::node_id));
         let mut ctx = ValidateCtx::new(self, new_doc, old_doc, &mut errs);
-        push_field_path(&mut ctx.path, key);
-        ctx.msg_from = ctx.path.len() + 1;
+        // Depth 1 keeps the custom-resource root rules (metadata, pruning)
+        // off; the validator root is the status value.
+        ctx.start_depth = 1;
         ctx.validate_node(schema_id, new_val.node_id(), old_id, 1);
+        for e in errs.iter_mut() {
+            e.field = if e.field.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{key}.{}", e.field)
+            };
+        }
         errs
     }
 }
@@ -163,9 +181,9 @@ struct ValidateCtx<'a> {
     raw: bool,
     /// Whether kept `format`s are enforced (`false`: [`CompiledSchema::validate_persisted`]).
     formats: bool,
-    /// Byte offset in `path` where the kube-openapi path inside a message
-    /// starts ([`CompiledSchema::validate_update_property`]).
-    msg_from: usize,
+    /// Depth of the validator root, where ratcheting skips `kind` and
+    /// `apiVersion` (`1`: [`CompiledSchema::validate_update_property`]).
+    start_depth: usize,
 }
 
 impl<'a> ValidateCtx<'a> {
@@ -184,13 +202,14 @@ impl<'a> ValidateCtx<'a> {
             depth_exceeded: false,
             formats: true,
             raw: false,
-            msg_from: 0,
+            start_depth: 0,
         }
     }
 
-    /// The path kube-openapi names in a message (below the validator's start).
+    /// The path kube-openapi names in a message: relative to the
+    /// validator's root, as `path` is.
     fn msg_path(&self) -> &str {
-        self.path.get(self.msg_from..).unwrap_or_default()
+        &self.path
     }
 }
 
@@ -938,7 +957,9 @@ impl ValidateCtx<'_> {
             // type meta (`ratcheting.go:167-168,220-221`, `isTypeMetaField`):
             // an unchanged `metadata.name` a later schema rejects is kept
             // (F-333 audit2 A2-03); ObjectMeta itself is validated apart.
-            let suppress_ratchet = is_crd_root && matches!(key, "apiVersion" | "kind");
+            // At a `/status` validator's root too (F-333 audit2 R2-05).
+            let at_start = is_crd_root || (self.start_depth > 0 && depth == self.start_depth);
+            let suppress_ratchet = at_start && matches!(key, "apiVersion" | "kind");
             let old_child_id = if suppress_ratchet {
                 None
             } else {
@@ -1260,7 +1281,7 @@ impl ValidateCtx<'_> {
             depth_exceeded: false,
             raw: self.raw,
             formats: self.formats,
-            msg_from: self.msg_from,
+            start_depth: self.start_depth,
         };
         sub_ctx.validate_node(sub_id, node_id, None, depth);
         let exceeded = sub_ctx.depth_exceeded;
