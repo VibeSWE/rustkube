@@ -4792,7 +4792,7 @@ impl<E: KubeletEnv> Worker<E> {
                 }
                 Some(p) => Box::pin(self.restart(c, &p, true)).await? && gated,
                 None => {
-                    let first = self.first_attempt(&c.name).await;
+                    let first = self.start_attempt(c).await;
                     Box::pin(self.start(c, first, true)).await? && gated
                 }
             },
@@ -4833,7 +4833,7 @@ impl<E: KubeletEnv> Worker<E> {
                 Box::pin(self.restart(c, &p, true)).await?;
             }
             None => {
-                let first = self.first_attempt(&c.name).await;
+                let first = self.start_attempt(c).await;
                 Box::pin(self.start(c, first, true)).await?;
             }
         }
@@ -4979,7 +4979,7 @@ impl<E: KubeletEnv> Worker<E> {
                     Box::pin(self.start(c, x.attempt, false)).await?;
                 }
                 None => {
-                    let first = self.first_attempt(&c.name).await;
+                    let first = self.start_attempt(c).await;
                     Box::pin(self.start(c, first, false)).await?;
                 }
             }
@@ -5867,6 +5867,31 @@ impl<E: KubeletEnv> Worker<E> {
     fn journal_rollback(&mut self, name: &str, before: Option<Entry>) {
         self.journal_restore(name, before);
         let _kept = self.persist_journal().is_err();
+    }
+
+    /// F-330 r3 (R2-7): the attempt to start a container the runtime has no
+    /// record of: [`Self::first_attempt`] (the surviving log directory,
+    /// upstream `calcRestartCountByLogDir`, `kuberuntime_container.go:223-244`)
+    /// reconciled with the restart count already recorded in the LOCAL
+    /// status — which counted a vanished incarnation once — so the history
+    /// is never undercut (attempt 0 over lost logs) nor counted twice: the
+    /// maximum of both.
+    async fn start_attempt(&self, c: &v1::Container) -> u32 {
+        let from_logs = self.first_attempt(&c.name).await;
+        let recorded = |st: &v1::PodStatus| {
+            st.init_container_statuses
+                .iter()
+                .chain(&st.container_statuses)
+                .filter(|cs| cs.name == c.name)
+                .map(|cs| u32::try_from(cs.restart_count).unwrap_or(0))
+                .max()
+                .unwrap_or(0)
+        };
+        let recorded = match self.sh.status.local_status(&self.uid) {
+            Some((_, s)) => recorded(&s),
+            None => recorded(&self.pod.status),
+        };
+        from_logs.max(recorded)
     }
 
     /// Stops a container in the indeterminate [`ContainerRunState::Unknown`]
