@@ -104,6 +104,7 @@ fn busy_host() -> (Layout, Scan) {
         data_dirs_with_state: vec![pb("/var/lib/rustkube")],
         etc_children: vec![],
         unverified_journals: vec![],
+        logind_dropin: LogindDropin::Absent,
     };
     (layout, scan)
 }
@@ -1023,6 +1024,7 @@ fn voter_and_agent_host(unit_dir: &Path) -> (Layout, Scan) {
             pb("/etc/rustkube/rustkube.env"),
         ],
         unverified_journals: vec![],
+        logind_dropin: LogindDropin::Absent,
         ..Scan::default()
     };
     (layout, scan)
@@ -3004,4 +3006,131 @@ fn f322_rerun_command_is_exact() {
         rerun_command(&layout, Role::Agent, true),
         "sudo /opt/rk/rustkube uninstall --role agent --keep-data --bin /opt/rk/rustkube"
     );
+}
+
+/// F-342: a drop-in the kubelet wrote, in a temp dir.
+fn own_dropin(dir: &Path) -> PathBuf {
+    let f = dir.join(rk_kubelet::logind::DROPIN_NAME);
+    std::fs::write(
+        &f,
+        rk_kubelet::logind::dropin_contents(std::time::Duration::from_secs(95)),
+    )
+    .unwrap();
+    f
+}
+
+/// `dir` opened as uninstall opens the drop-in's directory.
+fn dropin_handles(dir: &Path) -> handles::Handles {
+    handles::Handles::open(&[dir.to_path_buf()], &mountinfo()).unwrap()
+}
+
+fn dropin_plan(f: &Path, keep: bool, found: LogindDropin) -> Plan {
+    let layout = Layout {
+        logind_dropin: f.to_path_buf(),
+        keep_logind_dropin: keep,
+        ..Layout::default()
+    };
+    let scan = Scan {
+        logind_dropin: found,
+        ..Scan::default()
+    };
+    plan(&layout, &scan, Options::default())
+}
+
+#[test]
+fn f342_our_logind_dropin_is_removed_and_logind_reloaded() {
+    assert_eq!(
+        Layout::defaults().logind_dropin,
+        pb("/etc/systemd/logind.conf.d/99-rustkube.conf")
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let f = own_dropin(tmp.path());
+    assert_eq!(
+        scan::logind_dropin(&dropin_handles(tmp.path()), &f),
+        LogindDropin::Ours
+    );
+    let pl = dropin_plan(&f, false, LogindDropin::Ours);
+    assert_eq!(pl.steps, vec![Step::RemoveLogindDropin(f.clone())]);
+    assert!(pl.kept.is_empty(), "{:?}", pl.kept);
+    assert_eq!(pl.steps[0].action(), "remove-logind-dropin");
+    // No system bus: no logind to reload.
+    exec::remove_logind_dropin(&dropin_handles(tmp.path()), &f, &tmp.path().join("no-bus"))
+        .unwrap();
+    assert!(!f.exists());
+    assert_eq!(
+        scan::logind_dropin(&dropin_handles(tmp.path()), &f),
+        LogindDropin::Absent
+    );
+    assert_eq!(
+        dropin_plan(&f, false, LogindDropin::Absent),
+        Plan::default()
+    );
+    // A bus that cannot be reached: removed, and the failed reload reported.
+    let f = own_dropin(tmp.path());
+    let bus = tmp.path().join("not-a-socket");
+    std::fs::write(&bus, b"").unwrap();
+    let e = exec::remove_logind_dropin(&dropin_handles(tmp.path()), &f, &bus).unwrap_err();
+    assert!(!f.exists());
+    assert!(
+        e.contains("logind did not reload") && e.contains("InhibitDelayMaxSec stays"),
+        "{e}"
+    );
+}
+
+#[test]
+fn f342_logind_dropin_stays_for_the_staying_role() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = own_dropin(tmp.path());
+    let pl = dropin_plan(&f, true, LogindDropin::Ours);
+    assert!(pl.steps.is_empty(), "{:?}", pl.steps);
+    assert_eq!(pl.kept.len(), 1, "{:?}", pl.kept);
+    assert_eq!(pl.kept[0].what, f.display().to_string());
+    assert!(pl.kept[0].why.contains("stays installed"), "{:?}", pl.kept);
+    assert!(f.exists());
+}
+
+#[test]
+fn f342_a_foreign_logind_dropin_is_never_touched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join(rk_kubelet::logind::DROPIN_NAME);
+    let foreign = "[Login]\nInhibitDelayMaxSec=95\n";
+    std::fs::write(&f, foreign).unwrap();
+    assert_eq!(
+        scan::logind_dropin(&dropin_handles(tmp.path()), &f),
+        LogindDropin::Foreign
+    );
+    for keep in [false, true] {
+        let pl = dropin_plan(&f, keep, LogindDropin::Foreign);
+        assert!(pl.steps.is_empty(), "{:?}", pl.steps);
+        assert!(
+            pl.kept
+                .iter()
+                .any(|k| k.why.contains("not written by RustKube")),
+            "{:?}",
+            pl.kept
+        );
+    }
+    let pl = dropin_plan(&f, false, LogindDropin::Unreadable("EACCES".to_owned()));
+    assert!(
+        pl.steps.is_empty() && pl.kept[0].why.contains("EACCES"),
+        "{pl:?}"
+    );
+    // Swapped in after the scan: the step re-verifies and leaves it alone.
+    let e = exec::remove_logind_dropin(&dropin_handles(tmp.path()), &f, &tmp.path().join("no-bus"))
+        .unwrap_err();
+    assert!(e.contains("left alone"), "{e}");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), foreign);
+    // A symlink of that name (even to RustKube's own content) is never
+    // followed through the handle: unreadable, so kept.
+    let other = tmp.path().join("elsewhere");
+    std::fs::create_dir(&other).unwrap();
+    let target = own_dropin(&other);
+    std::fs::remove_file(&f).unwrap();
+    std::os::unix::fs::symlink(&target, &f).unwrap();
+    let found = scan::logind_dropin(&dropin_handles(tmp.path()), &f);
+    assert!(matches!(found, LogindDropin::Unreadable(_)), "{found:?}");
+    let e = exec::remove_logind_dropin(&dropin_handles(tmp.path()), &f, &tmp.path().join("no-bus"))
+        .unwrap_err();
+    assert!(e.contains("left alone"), "{e}");
+    assert!(f.symlink_metadata().is_ok() && target.exists());
 }
