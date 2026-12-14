@@ -87,6 +87,7 @@ async fn first_boot_verifies_the_imported_checkpoint() {
 
     let root = test_dir("integrity-first-boot");
     let golden = import_fixture(&root, "golden", "sentinel");
+    let other = import_fixture(&root, "other", "different");
     // The import binds its checkpoint in a one-voter manifest.
     let m = ClusterManifest::load(&golden).unwrap();
     assert!(m.is_single_voter(), "{m:?}");
