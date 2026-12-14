@@ -87,11 +87,13 @@ async fn wait_for_signal(mut sigterm: Option<tokio::signal::unix::Signal>) {
             }
         } => {}
     }
+    mark_stop_requested();
 }
 
 #[cfg(not(unix))]
 async fn wait_for_signal() {
     let _ignored = tokio::signal::ctrl_c().await;
+    mark_stop_requested();
 }
 
 /// Fatal unless `--no-preflight` (the preflight's opt-out) was given.
@@ -801,28 +803,56 @@ fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
         })
 }
 
-/// How long the stopped server's runtime may still wait for leftover
-/// blocking work (F-336). A pod worker that abandoned a graceful kill on
-/// shutdown can leave its runtime call (`StopContainer` with the pod's
-/// grace, up to ~49.7 days on the native runtime) running on a blocking
-/// thread; dropping the runtime would wait for it. The runtime keeps that
-/// stop on its own, so the call is abandoned after this bound — far inside
-/// the installed unit's `TimeoutStopSec` (`rustkube::service::STOP_TIMEOUT_SECS`,
-/// 150 s), which also covers the clean stop itself.
+/// How long a stopping server may still wait for leftover blocking work
+/// (F-336), counted from its stop request ([`mark_stop_requested`]), not
+/// from the end of its clean stop (F336-1). A pod worker that abandoned a
+/// graceful kill on shutdown can leave a runtime call (`StopContainer` with
+/// the pod's grace, up to ~49.7 days on the native runtime) running; the
+/// native adapter runs those on detached threads that never hold the
+/// runtime up, and any other leftover is abandoned at this bound — the
+/// runtime keeps the stop on its own. Far inside the installed unit's
+/// `TimeoutStopSec` (`rustkube::service::STOP_TIMEOUT_SECS`, 150 s).
 pub const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Shuts `rt` down within [`RUNTIME_SHUTDOWN_TIMEOUT`], logging when work
+/// What [`shutdown_runtime`] still grants leftover blocking work when the
+/// clean stop already used up [`RUNTIME_SHUTDOWN_TIMEOUT`].
+const RUNTIME_SHUTDOWN_FLOOR: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// When the process was first asked to stop ([`mark_stop_requested`]).
+static STOP_REQUESTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Records that the process was asked to stop (a signal, or a fatal
+/// component failure) — the start of [`RUNTIME_SHUTDOWN_TIMEOUT`]. Only the
+/// first call counts.
+pub fn mark_stop_requested() {
+    let _first = STOP_REQUESTED.get_or_init(std::time::Instant::now);
+}
+
+/// The budget [`shutdown_runtime`] still grants once the clean stop
+/// returned: [`RUNTIME_SHUTDOWN_TIMEOUT`] less the time since `requested`
+/// (the full bound when unset), never below [`RUNTIME_SHUTDOWN_FLOOR`].
+fn runtime_shutdown_budget(requested: Option<std::time::Instant>) -> std::time::Duration {
+    requested
+        .map_or(RUNTIME_SHUTDOWN_TIMEOUT, |t| {
+            RUNTIME_SHUTDOWN_TIMEOUT.saturating_sub(t.elapsed())
+        })
+        .max(RUNTIME_SHUTDOWN_FLOOR)
+}
+
+/// Shuts `rt` down within what is left of [`RUNTIME_SHUTDOWN_TIMEOUT`]
+/// since the stop request ([`runtime_shutdown_budget`]), logging when work
 /// was still running at the bound (and is abandoned with the process).
 /// Used by `rustkube server` and `rustkube agent` (both run a kubelet).
 pub fn shutdown_runtime(rt: tokio::runtime::Runtime) {
+    let budget = runtime_shutdown_budget(STOP_REQUESTED.get().copied());
     let started = std::time::Instant::now();
-    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
-    if started.elapsed() >= RUNTIME_SHUTDOWN_TIMEOUT {
+    rt.shutdown_timeout(budget);
+    if started.elapsed() >= budget {
         crate::log::warn(
             "server",
             "runtime_shutdown_timeout",
             format!(
-                "blocking work still running {}s after the server stopped was abandoned \
+                "blocking work still running {}s after the stop request was abandoned \
                  (e.g. a pod's graceful stop: the node runtime finishes it, the next \
                  server re-kills a still-terminating pod)",
                 RUNTIME_SHUTDOWN_TIMEOUT.as_secs()
@@ -1037,6 +1067,31 @@ fn run_preflight(cfg: &crate::ServerConfig) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F336-1: the runtime shutdown bound counts from the stop request,
+    /// not from the end of the clean stop.
+    #[test]
+    fn runtime_shutdown_budget_counts_from_the_stop_request() {
+        use std::time::{Duration, Instant};
+        assert_eq!(runtime_shutdown_budget(None), RUNTIME_SHUTDOWN_TIMEOUT);
+        let just_now = runtime_shutdown_budget(Some(Instant::now()));
+        assert!(just_now > Duration::from_secs(9) && just_now <= RUNTIME_SHUTDOWN_TIMEOUT);
+        let Some(four_ago) = Instant::now().checked_sub(Duration::from_secs(4)) else {
+            return;
+        };
+        let left = runtime_shutdown_budget(Some(four_ago));
+        assert!(
+            left <= Duration::from_secs(6) && left > Duration::from_secs(5),
+            "{left:?}"
+        );
+        let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(60)) else {
+            return;
+        };
+        assert_eq!(
+            runtime_shutdown_budget(Some(long_ago)),
+            RUNTIME_SHUTDOWN_FLOOR
+        );
+    }
 
     /// F-179 (Savant S-21): after the server stopped for a drained node
     /// shutdown (kubelet, pods and managed runtime stopped, the kubelet's
