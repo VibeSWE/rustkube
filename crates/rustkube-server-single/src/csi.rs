@@ -511,16 +511,24 @@ type Backend = GatedBackend<HybridBackend<CsiRegistryBackend>>;
 /// Mount table of the volume manager: the kernel's (external drivers'
 /// real mounts and the built-in driver's binds), plus the built-in
 /// driver's symlink publications (which are not kernel mounts).
-struct NodeMounts(LocalDriver);
+struct NodeMounts(LocalDriver, Option<ExtraMountPoints>);
+
+/// NEGATIVE CONTROL ONLY (never lands): the round-3 test mount seam,
+/// backported unchanged so the round-3 tests compile and see the same
+/// mount table on the round-2 head.
+#[doc(hidden)]
+pub type ExtraMountPoints = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
 
 impl MountInfoSource for NodeMounts {
     fn snapshot(&self) -> io::Result<MountTable> {
-        let kernel = ProcSelfMountInfo.snapshot()?;
+        let mut table = ProcSelfMountInfo.snapshot()?;
         if self.0.publish_mode() == PublishMode::Symlink {
-            Ok(kernel.with_mount_points(self.0.publications()))
-        } else {
-            Ok(kernel)
+            table = table.with_mount_points(self.0.publications());
         }
+        if let Some(extra) = &self.1 {
+            table = table.with_mount_points(extra());
+        }
+        Ok(table)
     }
 }
 
@@ -730,6 +738,7 @@ impl NodeCsi {
             CsiPluginRegistry::new(),
             None,
             None,
+            None,
         )
     }
 
@@ -753,6 +762,33 @@ impl NodeCsi {
         S: KvStore + 'static,
         S::Watch: 'static,
     {
+        Self::start_with_driver_synced_mounts(
+            driver,
+            csi_root,
+            plugins_dir,
+            node_name,
+            loopback,
+            None,
+        )
+    }
+
+    /// NEGATIVE CONTROL ONLY: the round-3 test seam.
+    ///
+    /// # Errors
+    /// As [`Self::start_with_driver_synced`].
+    #[doc(hidden)]
+    pub fn start_with_driver_synced_mounts<S>(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        loopback: AuditingLoopback<S>,
+        extra: Option<ExtraMountPoints>,
+    ) -> Result<Self, String>
+    where
+        S: KvStore + 'static,
+        S::Watch: 'static,
+    {
         let registry = CsiPluginRegistry::new();
         let resolver: Arc<dyn OpResolver> =
             Arc::new(ApiResolver::new(loopback.clone(), node_name)?);
@@ -765,6 +801,7 @@ impl NodeCsi {
             registry,
             Some(sync.hook()),
             Some(resolver),
+            extra,
         )?;
         let task = csi.runtime.spawn(sync.run());
         *csi.csi_node_sync
@@ -781,6 +818,7 @@ impl NodeCsi {
         registry: CsiPluginRegistry,
         hook: Option<Arc<dyn RegistrationHook>>,
         resolver: Option<Arc<dyn OpResolver>>,
+        extra: Option<ExtraMountPoints>,
     ) -> Result<Self, String> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|e| format!("the CSI volume manager needs a Tokio runtime: {e}"))?;
@@ -795,7 +833,7 @@ impl NodeCsi {
         let manager = VolumeManager::new(
             VolumeManagerConfig::new(csi_root, node_name),
             backend,
-            Arc::new(NodeMounts(driver.clone())),
+            Arc::new(NodeMounts(driver.clone(), extra)),
         )
         .map_err(|e| format!("start the CSI volume manager: {e}"))?;
         let watcher = {
