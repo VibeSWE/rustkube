@@ -1625,7 +1625,7 @@ impl<B> ProxyNftApplier<B> {
 
     /// Whether a UDP conntrack reconcile of the committed state is owed.
     fn udp_reconcile_owed(&self) -> bool {
-        self.udp_committed.is_some() && self.udp_reconciled != self.udp_committed
+        self.udp_committed.is_some() && self.udp_reconciled.is_none()
     }
 
     /// Number of stale UDP conntrack tuples and deferred NodePort eviction intents
@@ -3381,10 +3381,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     /// rules translating to backends outside the last reconciled filter: the
     /// reconcile is owed again, against the state that commits next.
     fn begin_udp_apply(&mut self, target: &UdpStaleFilter) {
-        if self.udp_reconciled.as_ref() != Some(target) {
-            self.udp_reconciled = None;
-            self.udp_committed = None;
-        }
+        // NEGATIVE CONTROL R4-1: a later serving change never voids the reconcile.
+        let _ = target;
     }
 
     /// RC16FC-07: upstream `CleanStaleEntries` (v1.37.3 nftables/proxier.go
