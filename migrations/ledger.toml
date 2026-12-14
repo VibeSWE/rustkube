@@ -27,3 +27,4 @@
 16 = "v16-clusterrole-aggregation-controller"
 17 = "v17-local-csi-resizer"
 18 = "v18-service-lb-controller"
+19 = "v19-validatingadmissionpolicy-status-controller"
