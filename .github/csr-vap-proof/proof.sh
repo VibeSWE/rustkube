@@ -246,14 +246,20 @@ start_voter() {
     --initial-cluster "$IC" --bind-addr "${IP[$1]}:${API[$1]}" --advertise-host "${IP[$1]}" \
     --data-dir "$H/node-$1" --pki-dir "$H/pki" >>"$O/ha-node-$1.log" 2>&1 & VPID[$1]=$!; PIDS+=("${VPID[$1]}"); }
 for i in 1 2 3; do start_voter $i; done
+raft_status() { kubectl --kubeconfig "${VKC[$1]}" --request-timeout=5s get --raw /raft/status 2>&1; }
 mk_vkc() { # rewrite voter-1's admin kubeconfig per voter
   for i in 1 2 3; do VKC[$i]=$H/voter-$i.kubeconfig
-    sed -E "s#server: https://[^ ]+#server: https://${IP[$i]}:${API[$i]}#" "$H/node-1/admin.kubeconfig" >"${VKC[$i]}"; chmod 0600 "${VKC[$i]}"; done; }
+    install -m 0600 "$H/node-1/admin.kubeconfig" "${VKC[$i]}"
+    kubectl --kubeconfig "${VKC[$i]}" config set-cluster "$(kubectl --kubeconfig "${VKC[$i]}" config view -o 'jsonpath={.contexts[0].context.cluster}')" \
+      --server="https://${IP[$i]}:${API[$i]}" >/dev/null
+    log "voter-$i kubeconfig server: $(kubectl --kubeconfig "${VKC[$i]}" config view --minify -o 'jsonpath={.clusters[0].cluster.server}')"; done; }
 for _ in $(seq 1 120); do [ -s "$H/node-1/admin.kubeconfig" ] && break; sleep 1; done
 HA_OK=1
 if [ -s "$H/node-1/admin.kubeconfig" ]; then mk_vkc; for i in 1 2 3; do wait_ready "${VKC[$i]}" "${VPID[$i]}" || { HA_OK=; log "voter $i never ready"; }; done
 else HA_OK=; log "voter-1 admin.kubeconfig never appeared"; fi
-raft_status() { kubectl --kubeconfig "${VKC[$1]}" --request-timeout=5s get --raw /raft/status 2>&1; }
+if [ -n "$HA_OK" ]; then for i in 1 2 3; do  # each per-voter kubeconfig must reach that voter
+  got=$(raft_status $i | python3 -Ic 'import json,sys; print(json.load(sys.stdin).get("id"))' 2>&1)
+  [ "$got" = "$i" ] || die "voter-$i kubeconfig reaches raft id '$got', not $i"; done; fi
 find_leader() { # among the given voter ids: the one whose own /raft/status says role=leader, or the nonzero `leader`
   # id every responding voter agrees on (and that is itself in the set) -> echo its id
   local t0=$SECONDS v raw n=0 ans; while [ $((SECONDS - t0)) -lt "$1" ]; do raw=; n=$((n + 1))
@@ -267,6 +273,8 @@ for line in sys.stdin.read().splitlines():
         st = json.loads(body)
     except ValueError:
         continue
+    if str(st.get("id")) != v:
+        continue  # only the voter own status counts
     roles[v] = st.get("role")
     if st.get("leader"):
         hints.add(str(st["leader"]))
