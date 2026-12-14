@@ -93,6 +93,7 @@ pub mod rbac_migration;
 pub mod redact;
 pub mod reseal;
 mod restore_gate;
+pub use restore_gate::IMPORT_PENDING_FILE;
 pub mod rlimit;
 pub mod server;
 pub mod storage_protection;

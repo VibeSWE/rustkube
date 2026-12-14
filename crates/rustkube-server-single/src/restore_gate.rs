@@ -184,13 +184,30 @@ pub(crate) fn refuse_ha_seeded_for_single(data_dir: &Path) -> Result<(), ServerE
     Ok(())
 }
 
+/// RC16FA-02: the marker `rustkube migrate import-snapshot` keeps in a data dir while
+/// it publishes the imported store and its [`MANIFEST_FILE`] (two renames). Every
+/// server mode refuses a data dir carrying it ([`is_restored`] fails), so a crash
+/// between the renames never starts the imported store without its restore guard.
+pub const IMPORT_PENDING_FILE: &str = "rk-import.pending";
+
 /// `true` when `data_dir` holds a restore manifest (any entry named [`MANIFEST_FILE`],
 /// symlinks included: the restored-store opener refuses those itself). Fails closed on
-/// any error other than `NotFound`.
+/// any error other than `NotFound`. A manifest is also what `migrate import-snapshot`
+/// leaves, so an imported dir opens through the same guard as a restored one.
 ///
 /// # Errors
-/// [`ServerError`] when the entry cannot be inspected.
+/// [`ServerError`] when the entry cannot be inspected, and a configuration error for a
+/// data dir with an unfinished import ([`IMPORT_PENDING_FILE`]): every start mode
+/// (single-node, HA, ephemeral) asks this first, so none of them starts on it.
 pub(crate) fn is_restored(data_dir: &Path) -> Result<bool, ServerError> {
+    if present(&data_dir.join(IMPORT_PENDING_FILE))? {
+        return Err(err_config(format!(
+            "refusing to start on data dir {}: `rustkube migrate import-snapshot` did not \
+             finish publishing into it ({IMPORT_PENDING_FILE}); re-run the import with \
+             --force; nothing was written",
+            data_dir.display()
+        )));
+    }
     let path = data_dir.join(MANIFEST_FILE);
     match std::fs::symlink_metadata(&path) {
         Ok(_) => Ok(true),
@@ -237,6 +254,19 @@ pub(crate) fn refuse_restored_for_ephemeral(data_dir: &Path) -> Result<(), Serve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unfinished_import_blocks_every_gate() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join(IMPORT_PENDING_FILE), b"x").unwrap();
+        for e in [
+            is_restored(dir.path()).unwrap_err(),
+            refuse_restored_for_ha(dir.path()).unwrap_err(),
+            refuse_restored_for_ephemeral(dir.path()).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains(IMPORT_PENDING_FILE), "{e}");
+        }
+    }
 
     #[test]
     fn manifest_presence_drives_every_gate() {

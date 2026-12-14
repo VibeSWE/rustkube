@@ -6,6 +6,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+mod first_boot;
+
 use super::{
     PS, etcd_snapshot, history, import, kine_rows, s, sqlite_db, test_dir, wal_cksum, write_fixture,
 };

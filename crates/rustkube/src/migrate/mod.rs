@@ -49,7 +49,9 @@ pub const USAGE: &str = "\
 usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
 
   Imports a cluster snapshot into a fresh rustkube-server-single data dir
-  (<DIR>/store), then start the server with `--data-dir DIR`.
+  (<DIR>/store plus a sealed <DIR>/rk-cluster.manifest binding its checkpoint), then
+  start the server with `--data-dir DIR`: its first start verifies the imported
+  checkpoint exactly as after `ctl snapshot restore`, and an HA start refuses DIR.
 
   SOURCE is one of (detected from its contents, or --format):
     etcd     etcd v3 snapshot (etcdctl snapshot save, k3s etcd-snapshot save);
@@ -76,7 +78,8 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 write nothing
       --force                   replace the store of a non-empty DIR (the previous one
                                 is kept as DIR/store.pre-import-*; PKI is kept); refused
-                                while a server runs on DIR
+                                while a server runs on DIR, and for HA (ha/), seeded,
+                                legacy-layout or `ctl snapshot restore`d data dirs
       --skip-rejects            import even when some keys are rejected (default: refuse)
       --node-name NODE          the node this import runs on: an exported RustKube volume
                                 (rustkube.io/exported-local-pv) pinned to NODE must exist
@@ -572,6 +575,12 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         || "null".to_owned(),
         |p| json::string(&p.display().to_string()),
     );
+    let replaced_manifest = written
+        .and_then(|w| w.replaced_manifest.as_ref())
+        .map_or_else(
+            || "null".to_owned(),
+            |p| json::string(&p.display().to_string()),
+        );
     Obj::new()
         .bool("ok", failed.is_none())
         .str("command", "import-snapshot")
@@ -616,6 +625,7 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
             &json::array(r.preserved_markers.iter().map(|c| json::string(c))),
         )
         .raw("replaced_store", &replaced)
+        .raw("replaced_manifest", &replaced_manifest)
         .bool(
             "previous_identical",
             written.is_some_and(|w| w.previous_identical),
@@ -763,6 +773,13 @@ fn print_outcome(
     )?;
     if let Some(p) = o.written.as_ref().and_then(|w| w.replaced.as_ref()) {
         writeln!(out, "  previous store kept as {}", p.display())?;
+    }
+    if let Some(p) = o
+        .written
+        .as_ref()
+        .and_then(|w| w.replaced_manifest.as_ref())
+    {
+        writeln!(out, "  previous manifest kept as {}", p.display())?;
     }
     for i in &r.skipped {
         writeln!(out, "  skipped {}: {}", i.key, i.reason)?;
