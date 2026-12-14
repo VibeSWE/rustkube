@@ -1273,6 +1273,10 @@ struct InstalledTracker {
     dispatch: BTreeMap<DispatchKey, InstalledDispatch>,
     affinity_maps: BTreeMap<ServicePortId, InstalledAffinityMap>,
     active_udp_routes: ExposedUdpRouteMap,
+    /// RC16FC-07-R5-2: every UDP `(frontend, serving endpoint)` pair of the
+    /// committed state ([`collect_state_serving_udp_routes`]); a scoped
+    /// eviction never retires one of them.
+    serving_udp_routes: ExposedUdpRouteMap,
     hairpin_v4: BTreeSet<Ipv4Addr>,
     hairpin_v6: BTreeSet<Ipv6Addr>,
 }
@@ -1990,6 +1994,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             dispatch: BTreeMap::new(),
             affinity_maps: BTreeMap::new(),
             active_udp_routes: collect_state_udp_routes(state, &next_np_scope),
+            serving_udp_routes: collect_state_serving_udp_routes(state, &next_np_scope),
             hairpin_v4: state.hairpin_v4.clone(),
             hairpin_v6: state.hairpin_v6.clone(),
         };
@@ -2116,6 +2121,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             &self.tracker.dispatch,
             &next_tracker.dispatch,
             &next_tracker.active_udp_routes,
+            &next_tracker.serving_udp_routes,
             &next_cluster_cidrs,
             &mut concrete_udp,
             &mut np_intents,
@@ -2352,6 +2358,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
         // Compute the new active UDP `(frontend, backend)` route set under the active config policy.
         next_tracker.active_udp_routes = collect_state_udp_routes(target_state, &active_np_scope);
+        next_tracker.serving_udp_routes =
+            collect_state_serving_udp_routes(target_state, &active_np_scope);
         let prev_cluster_cidrs = canonical_cluster_cidrs(&self.cluster_cidrs);
 
         if staged.is_empty() {
@@ -2365,11 +2373,13 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 &self.tracker.dispatch,
                 &next_tracker.dispatch,
                 &next_tracker.active_udp_routes,
+                &next_tracker.serving_udp_routes,
                 &prev_cluster_cidrs,
                 &mut concrete_udp,
                 &mut np_intents,
             );
             self.tracker.active_udp_routes = next_tracker.active_udp_routes;
+            self.tracker.serving_udp_routes = next_tracker.serving_udp_routes;
             self.udp_committed = Some(udp_target);
             let mut commit = CommitStats::default();
             self.enqueue_udp_evictions(&concrete_udp, &np_intents);
@@ -2457,6 +2467,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             &self.tracker.dispatch,
             &next_tracker.dispatch,
             &next_tracker.active_udp_routes,
+            &next_tracker.serving_udp_routes,
             &prev_cluster_cidrs,
             &mut concrete_udp,
             &mut np_intents,
@@ -3611,7 +3622,15 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         > = BTreeMap::new();
         let mut unresolved_active_np: BTreeSet<(IpFamily, u16, BackendEndpoint)> = BTreeSet::new();
 
-        for (route_key, active_exposure) in &self.tracker.active_udp_routes {
+        // RC16FC-07-R5-2: still-serving pairs survive too (see
+        // `collect_state_serving_udp_routes`), so a deferred retry never
+        // deletes a flow to an endpoint that started serving again.
+        let tracker = &self.tracker;
+        for (route_key, active_exposure) in tracker
+            .active_udp_routes
+            .iter()
+            .chain(&tracker.serving_udp_routes)
+        {
             match &route_key.frontend {
                 ExposedUdpFrontend::IpPort { vip, port }
                 | ExposedUdpFrontend::UnshadowedNodePortIp { vip, port, .. } => {
@@ -4142,6 +4161,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         self.tracker.dispatch.clear();
         self.tracker.affinity_maps.clear();
         self.tracker.active_udp_routes.clear();
+        self.tracker.serving_udp_routes.clear();
         self.tracker.hairpin_v4.clear();
         self.tracker.hairpin_v6.clear();
         self.exposed_udp_routes.clear();
@@ -4917,14 +4937,7 @@ fn collect_dispatch_key_udp_routes(
     if key.protocol() != Protocol::Udp {
         return;
     }
-    let frontend = match key {
-        DispatchKey::Vip { ip, port, .. } => ExposedUdpFrontend::IpPort { vip: ip, port },
-        DispatchKey::NodePort { family, port, .. } => ExposedUdpFrontend::NodePort {
-            family,
-            port,
-            scope: np_scope.clone(),
-        },
-    };
+    let frontend = udp_route_frontend(key, np_scope);
     let source_ranges = AllowedSourceRanges::from_source_ranges(&target.source_ranges);
     match target.traffic_class {
         TrafficClass::Internal => {
@@ -4974,6 +4987,52 @@ fn collect_dispatch_key_udp_routes(
                 }
             }
         }
+    }
+}
+
+/// RC16FC-07-R5-2: every UDP `(frontend, serving endpoint)` pair of `state`,
+/// exposed to every origin under the frontend's current
+/// `loadBalancerSourceRanges`. Upstream `CleanStaleEntries` keeps every flow
+/// to a serving endpoint (`IsServing()`; v1.37.3 cleanup.go:74-86 ignores
+/// traffic policy, topology and termination), so a scoped eviction never
+/// retires a pair on endpoint selection alone (a ready endpoint starting to
+/// drain, a local endpoint falling back, a traffic policy change); it still
+/// does for a removed frontend or address, a narrowed source range, and an
+/// endpoint that stopped serving.
+fn collect_state_serving_udp_routes(
+    state: &ProxyState,
+    np_scope: &NodePortAddrScope,
+) -> ExposedUdpRouteMap {
+    let mut routes = BTreeMap::new();
+    for (&key, target) in state.dispatch_v4.iter().chain(state.dispatch_v6.iter()) {
+        if key.protocol() != Protocol::Udp {
+            continue;
+        }
+        let Some(rule) = state.services.get(&target.service) else {
+            continue;
+        };
+        let frontend = udp_route_frontend(key, np_scope);
+        let ranges = AllowedSourceRanges::from_source_ranges(&target.source_ranges);
+        for &ep in &rule.serving_endpoints {
+            insert_udp_route(
+                &mut routes,
+                frontend.clone(),
+                ep,
+                UdpRouteExposure::both(ranges.clone()),
+            );
+        }
+    }
+    routes
+}
+
+fn udp_route_frontend(key: DispatchKey, np_scope: &NodePortAddrScope) -> ExposedUdpFrontend {
+    match key {
+        DispatchKey::Vip { ip, port, .. } => ExposedUdpFrontend::IpPort { vip: ip, port },
+        DispatchKey::NodePort { family, port, .. } => ExposedUdpFrontend::NodePort {
+            family,
+            port,
+            scope: np_scope.clone(),
+        },
     }
 }
 
@@ -6662,6 +6721,7 @@ fn collect_stale_udp_route_evictions(
     prev_dispatch: &BTreeMap<DispatchKey, InstalledDispatch>,
     next_dispatch: &BTreeMap<DispatchKey, InstalledDispatch>,
     active_routes: &ExposedUdpRouteMap,
+    serving_routes: &ExposedUdpRouteMap,
     next_cluster_cidrs: &[IpCidr],
     out: &mut BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
     np_intents: &mut BTreeMap<PendingNodePortUdpEvictionKey, UdpRouteExposure>,
@@ -6670,7 +6730,8 @@ fn collect_stale_udp_route_evictions(
         BTreeMap::new();
     let mut active_np_scopes: BTreeMap<(UdpFrontendKey, BackendEndpoint), &NodePortAddrScope> =
         BTreeMap::new();
-    for (route_key, exposure) in active_routes {
+    // RC16FC-07-R5-2: a still-serving pair survives whatever the selection.
+    for (route_key, exposure) in active_routes.iter().chain(serving_routes) {
         let pair = (route_key.frontend.key(), route_key.backend);
         active_by_key
             .entry(pair)
