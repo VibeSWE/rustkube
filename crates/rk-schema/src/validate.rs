@@ -1559,14 +1559,17 @@ fn hash_map_key_tuple(
     hasher.finish()
 }
 
-/// Whether `s` meets the string format `fmt`, and the format's name: one
-/// checker for custom resources and defaults.
+/// Whether `s` meets the string format `fmt` of the strfmt registry, and
+/// the format's name.
 fn string_format_ok(fmt: FormatKind, s: &str) -> (bool, &'static str) {
     match fmt {
-        FormatKind::Byte => (is_valid_base64(s), "byte"),
-        FormatKind::Date => (is_valid_rfc3339_date(s), "date"),
-        FormatKind::DateTime => (is_valid_rfc3339_datetime(s), "date-time"),
-        FormatKind::Uuid => (is_valid_uuid(s), "uuid"),
+        FormatKind::Byte => (formats::is_base64(s), "byte"),
+        FormatKind::Date => (formats::is_date(s), "date"),
+        FormatKind::DateTime => (formats::is_date_time(s), "date-time"),
+        FormatKind::Uuid => (formats::is_uuid(s), "uuid"),
+        FormatKind::Uuid3 => (formats::is_uuid3(s), "uuid3"),
+        FormatKind::Uuid4 => (formats::is_uuid4(s), "uuid4"),
+        FormatKind::Uuid5 => (formats::is_uuid5(s), "uuid5"),
         FormatKind::Ipv4 => (
             formats::sloppy_parse_ip(s.as_bytes()) && s.contains('.'),
             "ipv4",
@@ -1579,7 +1582,18 @@ fn string_format_ok(fmt: FormatKind, s: &str) -> (bool, &'static str) {
         FormatKind::Mac => (formats::is_mac(s.as_bytes()), "mac"),
         FormatKind::Uri => (formats::is_request_uri(s), "uri"),
         FormatKind::Email => (formats::is_email(s), "email"),
-        FormatKind::Duration => (is_valid_duration(s), "duration"),
+        FormatKind::Duration => (formats::is_duration(s), "duration"),
+        FormatKind::BsonObjectId => (formats::is_bson_object_id(s), "bsonobjectid"),
+        FormatKind::Hostname => (formats::is_hostname(s), "hostname"),
+        FormatKind::Isbn => (formats::is_isbn10(s) || formats::is_isbn13(s), "isbn"),
+        FormatKind::Isbn10 => (formats::is_isbn10(s), "isbn10"),
+        FormatKind::Isbn13 => (formats::is_isbn13(s), "isbn13"),
+        FormatKind::CreditCard => (formats::is_credit_card(s), "creditcard"),
+        FormatKind::Ssn => (formats::is_ssn(s), "ssn"),
+        FormatKind::HexColor => (formats::is_hexcolor(s), "hexcolor"),
+        FormatKind::RgbColor => (formats::is_rgbcolor(s), "rgbcolor"),
+        FormatKind::K8sShortName => (formats::is_short_name(s), "k8s-short-name"),
+        FormatKind::K8sLongName => (formats::is_long_name(s), "k8s-long-name"),
         FormatKind::Password
         | FormatKind::Other
         | FormatKind::Int32
@@ -1598,288 +1612,6 @@ fn is_valid_api_version(s: &str) -> bool {
         Some((group, version)) => {
             !group.is_empty() && !version.is_empty() && !version.contains('/')
         }
-    }
-}
-
-/// Validates RFC 4648 standard base64 (matching OpenAPI `format: byte` / Go `base64.StdEncoding`).
-fn is_valid_base64(s: &str) -> bool {
-    let mut non_ws = 0usize;
-    let mut pad_count = 0usize;
-    let mut saw_pad = false;
-    for b in s.bytes() {
-        if b == b'\r' || b == b'\n' {
-            continue;
-        }
-        non_ws += 1;
-        if b == b'=' {
-            saw_pad = true;
-            pad_count += 1;
-            if pad_count > 2 {
-                return false;
-            }
-            continue;
-        }
-        if saw_pad {
-            return false;
-        }
-        let valid_char = b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
-        if !valid_char {
-            return false;
-        }
-    }
-    non_ws % 4 == 0
-}
-
-/// Validates RFC 3339 full-date `YYYY-MM-DD`.
-fn is_valid_rfc3339_date(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() != 10 {
-        return false;
-    }
-    let Some(year) = parse_digits(bytes.get(0..4)) else {
-        return false;
-    };
-    if bytes.get(4) != Some(&b'-') {
-        return false;
-    }
-    let Some(month) = parse_digits(bytes.get(5..7)) else {
-        return false;
-    };
-    if bytes.get(7) != Some(&b'-') {
-        return false;
-    }
-    let Some(day) = parse_digits(bytes.get(8..10)) else {
-        return false;
-    };
-    (1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month)
-}
-
-/// Validates Go RFC 3339 date-time `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)` (uppercase `T` / `Z`).
-fn is_valid_rfc3339_datetime(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() < 20 {
-        return false;
-    }
-    let Some(date_str) = s.get(0..10) else {
-        return false;
-    };
-    if !is_valid_rfc3339_date(date_str) {
-        return false;
-    }
-    if bytes.get(10) != Some(&b'T') {
-        return false;
-    }
-    let Some(hour) = parse_digits(bytes.get(11..13)) else {
-        return false;
-    };
-    if bytes.get(13) != Some(&b':') {
-        return false;
-    }
-    let Some(min) = parse_digits(bytes.get(14..16)) else {
-        return false;
-    };
-    if bytes.get(16) != Some(&b':') {
-        return false;
-    }
-    let Some(sec) = parse_digits(bytes.get(17..19)) else {
-        return false;
-    };
-    if hour > 23 || min > 59 || sec > 59 {
-        return false;
-    }
-
-    let mut pos = 19usize;
-    if bytes.get(pos) == Some(&b'.') {
-        pos += 1;
-        let frac_start = pos;
-        while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
-            pos += 1;
-        }
-        if pos == frac_start {
-            return false;
-        }
-    }
-
-    match bytes.get(pos..) {
-        Some([b'Z']) => true,
-        Some([b'+' | b'-', h1, h2, b':', m1, m2]) => {
-            let Some(oh) = parse_digits(Some(&[*h1, *h2])) else {
-                return false;
-            };
-            let Some(om) = parse_digits(Some(&[*m1, *m2])) else {
-                return false;
-            };
-            oh <= 23 && om <= 59
-        }
-        _ => false,
-    }
-}
-
-/// Validates RFC 4122 UUID (`8-4-4-4-12` hex digits).
-fn is_valid_uuid(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    for (i, &b) in bytes.iter().enumerate() {
-        if matches!(i, 8 | 13 | 18 | 23) {
-            if b != b'-' {
-                return false;
-            }
-        } else if !b.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
-}
-
-/// Validates Go (`time.ParseDuration`, e.g. `"30s"`, `"1h30m"`, `"500ms"`, `"0"`) or
-/// ISO-8601 (`"PT30S"`, `"P1DT2H"`) duration strings (matching `go-openapi/strfmt`).
-fn is_valid_duration(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    if s.starts_with('P') || s.starts_with("-P") || s.starts_with("+P") {
-        return is_valid_iso8601_duration(s);
-    }
-    is_valid_go_duration(s)
-}
-
-fn is_valid_go_duration(s: &str) -> bool {
-    let rest = s
-        .strip_prefix('+')
-        .or_else(|| s.strip_prefix('-'))
-        .unwrap_or(s);
-    if rest == "0" {
-        return true;
-    }
-    if rest.is_empty() {
-        return false;
-    }
-    let bytes = rest.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let num_start = pos;
-        let mut saw_digit = false;
-        while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
-            saw_digit = true;
-            pos += 1;
-        }
-        if bytes.get(pos) == Some(&b'.') {
-            pos += 1;
-            while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
-                saw_digit = true;
-                pos += 1;
-            }
-        }
-        if !saw_digit || pos == num_start {
-            return false;
-        }
-        let Some(tail) = rest.get(pos..) else {
-            return false;
-        };
-        let unit_len = if tail.starts_with("ns") || tail.starts_with("us") || tail.starts_with("ms")
-        {
-            2
-        } else if let Some(after_mu) = tail.strip_prefix("µs").or_else(|| tail.strip_prefix("μs"))
-        {
-            tail.len() - after_mu.len()
-        } else if tail.starts_with('s') || tail.starts_with('m') || tail.starts_with('h') {
-            1
-        } else {
-            return false;
-        };
-        pos += unit_len;
-    }
-    true
-}
-
-fn is_valid_iso8601_duration(s: &str) -> bool {
-    let rest = s
-        .strip_prefix('+')
-        .or_else(|| s.strip_prefix('-'))
-        .unwrap_or(s);
-    let Some(body) = rest.strip_prefix('P') else {
-        return false;
-    };
-    if body.is_empty() {
-        return false;
-    }
-    let bytes = body.as_bytes();
-    let mut pos = 0usize;
-    let mut in_time = false;
-    let mut saw_part = false;
-    while pos < bytes.len() {
-        if bytes.get(pos) == Some(&b'T') {
-            if in_time {
-                return false;
-            }
-            in_time = true;
-            pos += 1;
-            if pos >= bytes.len() {
-                return false;
-            }
-            continue;
-        }
-        let mut saw_digit = false;
-        while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
-            saw_digit = true;
-            pos += 1;
-        }
-        if matches!(bytes.get(pos), Some(b'.' | b',')) {
-            pos += 1;
-            let mut frac_digit = false;
-            while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
-                frac_digit = true;
-                pos += 1;
-            }
-            if !frac_digit {
-                return false;
-            }
-        }
-        if !saw_digit {
-            return false;
-        }
-        let valid_unit = if in_time {
-            matches!(bytes.get(pos), Some(b'H' | b'M' | b'S'))
-        } else {
-            matches!(bytes.get(pos), Some(b'Y' | b'M' | b'W' | b'D'))
-        };
-        if !valid_unit {
-            return false;
-        }
-        pos += 1;
-        saw_part = true;
-    }
-    saw_part
-}
-
-fn parse_digits(slice: Option<&[u8]>) -> Option<u32> {
-    let bytes = slice?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut val = 0u32;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val * 10 + u32::from(b - b'0');
-    }
-    Some(val)
-}
-
-fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
     }
 }
 
