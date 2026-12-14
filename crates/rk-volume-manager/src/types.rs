@@ -486,6 +486,23 @@ impl PodVolume {
     }
 }
 
+/// Whether the pod's containers may be using its volumes right now, as the
+/// kubelet observed the runtime (rc17 audit2 RC16FC-05-I): decides an
+/// ambiguous `pending` publication found live at startup that predates
+/// `rkOwnershipOwed` (an rc16 republish interrupted mid-way, or an rc16
+/// first bind).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RuntimeUse {
+    /// Not known (no runtime answer): an ambiguous publication holds.
+    #[default]
+    Unknown,
+    /// The pod's sandbox runs: its existing ownership is kept (no walk).
+    InUse,
+    /// No sandbox of the pod exists: nothing can use the volume yet, so a
+    /// first bind's owed ownership is applied.
+    NotInUse,
+}
+
 /// A pod's volume requirements (the DSW populator's input).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PodVolumes {
@@ -500,6 +517,9 @@ pub struct PodVolumes {
     /// `securityContext.fsGroupChangePolicy` for the ownership change the
     /// kubelet applies itself (upstream `SetVolumeOwnership`).
     pub fs_group_change_policy: FsGroupChangePolicy,
+    /// Whether the pod's containers may be using its volumes
+    /// ([`RuntimeUse`]).
+    pub runtime_use: RuntimeUse,
     /// Volumes.
     pub volumes: Vec<PodVolume>,
 }
@@ -514,6 +534,7 @@ impl PodVolumes {
             name: name.to_owned(),
             fs_group: None,
             fs_group_change_policy: FsGroupChangePolicy::Always,
+            runtime_use: RuntimeUse::Unknown,
             volumes: Vec::new(),
         }
     }
