@@ -1788,14 +1788,13 @@ fn check_container_state_transition(
 /// everything else but the foreign conditions and the claim statuses
 /// (owned by other writers) exactly ([`status_differs`]).
 fn status_by_kubelet_equal(api: &v1::PodStatus, local: &v1::PodStatus, owns_dt: bool) -> bool {
-    let owned = |c: &&v1::PodCondition| {
-        kubelet_owned_condition(&c.type_) || (owns_dt && c.type_ == "DisruptionTarget")
-    };
-    let key = |s: &v1::PodStatus| {
+    fn key(s: &v1::PodStatus, owns_dt: bool) -> Vec<(&str, &str, &str, &str)> {
         let mut v: Vec<(&str, &str, &str, &str)> = s
             .conditions
             .iter()
-            .filter(owned)
+            .filter(|c| {
+                kubelet_owned_condition(&c.type_) || (owns_dt && c.type_ == "DisruptionTarget")
+            })
             .map(|c| {
                 (
                     c.type_.as_str(),
@@ -1807,8 +1806,8 @@ fn status_by_kubelet_equal(api: &v1::PodStatus, local: &v1::PodStatus, owns_dt: 
             .collect();
         v.sort_unstable();
         v
-    };
-    if key(api) != key(local) {
+    }
+    if key(api, owns_dt) != key(local, owns_dt) {
         return false;
     }
     let mut a = api.clone();
@@ -4140,5 +4139,171 @@ mod tests {
             cond(&live.status, "Ready").map(|c| c.status.as_str()),
             Some("True")
         );
+    }
+
+    /// F-330 r4 (R3-7): a readiness gate seeded `True` in the local
+    /// conditions but absent from the live object (a controller removed
+    /// it) is unsatisfied: the live merge's foreign snapshot, removals
+    /// included, decides local `Ready` (`status/generate.go:135-160`).
+    #[tokio::test]
+    async fn removed_readiness_gate_never_satisfies_local_ready() {
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::ManualClock::new(
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        ));
+        let api = crate::fake::FakeApiServer::new(Arc::clone(&clock));
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "gated".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.spec.node_name = "n1".to_owned();
+        pod.spec.containers = Some(vec![ctr("app")]);
+        pod.spec.readiness_gates = vec![v1::PodReadinessGate {
+            condition_type: "example.com/gate".to_owned(),
+        }];
+        let created = api.create(&pod).expect("create");
+        let uid = created.metadata.uid.clone();
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").expect("identity"));
+        let sm = StatusManager::new(Arc::new(api.clone()), ctx).with_clock(clock);
+        let status = v1::PodStatus {
+            phase: "Running".to_owned(),
+            conditions: vec![
+                condition("Initialized", true, "", ""),
+                condition("ContainersReady", false, "ContainersNotReady", "x"),
+                condition("Ready", false, "ContainersNotReady", "x"),
+                v1::PodCondition {
+                    type_: "example.com/gate".to_owned(),
+                    status: "True".to_owned(),
+                    ..v1::PodCondition::default()
+                },
+            ],
+            container_statuses: vec![v1::ContainerStatus {
+                name: "app".to_owned(),
+                container_id: "rustkube://k1-0".to_owned(),
+                started: Some(true),
+                ..v1::ContainerStatus::default()
+            }],
+            ..v1::PodStatus::default()
+        };
+        let obj = Arc::new(crate::api::Typed(created));
+        assert!(sm.set_pod_status(&obj, &status, false));
+        Box::pin(sm.publish(&uid)).await.expect("publish");
+        assert!(sm.set_container_readiness(&uid, "k1-0", true));
+        let (_, local) = sm.local_status(&uid).expect("local");
+        assert_eq!(
+            cond(&local, "ContainersReady").map(|c| c.status.as_str()),
+            Some("True")
+        );
+        let ready = cond(&local, "Ready").expect("Ready");
+        assert_eq!(
+            (ready.status.as_str(), ready.reason.as_str()),
+            ("False", "ReadinessGatesNotReady"),
+            "{local:?}"
+        );
+        assert!(
+            cond(&local, "example.com/gate").is_none(),
+            "the removal is the local view too: {local:?}"
+        );
+    }
+
+    fn never_spec(apps: &[&str], inits: &[&str]) -> v1::PodSpec {
+        v1::PodSpec {
+            restart_policy: "Never".to_owned(),
+            containers: Some(apps.iter().map(|n| ctr(n)).collect()),
+            init_containers: inits.iter().map(|n| ctr(n)).collect(),
+            ..v1::PodSpec::default()
+        }
+    }
+
+    fn cs(name: &str, state: &str, code: i32) -> v1::ContainerStatus {
+        let mut s = v1::ContainerStatus {
+            name: name.to_owned(),
+            ..v1::ContainerStatus::default()
+        };
+        match state {
+            "terminated" => {
+                s.state.terminated = Some(Box::new(v1::ContainerStateTerminated {
+                    exit_code: code,
+                    ..v1::ContainerStateTerminated::default()
+                }));
+            }
+            "running" => s.state.running = Some(Box::default()),
+            _ => s.state.waiting = Some(Box::default()),
+        }
+        s
+    }
+
+    /// F-330 r4 (R3-6): the port of upstream `checkContainerStateTransition`
+    /// (`status/status_manager.go:850-927`) and its restart exceptions.
+    #[test]
+    fn container_state_transition_matches_upstream() {
+        let st = |apps: Vec<v1::ContainerStatus>, inits: Vec<v1::ContainerStatus>| v1::PodStatus {
+            container_statuses: apps,
+            init_container_statuses: inits,
+            ..v1::PodStatus::default()
+        };
+        let spec = never_spec(&["a", "b"], &[]);
+        let old = st(
+            vec![cs("a", "terminated", 0), cs("b", "running", 0)],
+            vec![],
+        );
+        for next in ["waiting", "running"] {
+            let new = st(vec![cs("a", next, 0), cs("b", "running", 0)], vec![]);
+            assert!(
+                check_container_state_transition(&old, &new, &spec).is_err(),
+                "{next}"
+            );
+        }
+        let fine = st(
+            vec![cs("a", "terminated", 0), cs("b", "terminated", 1)],
+            vec![],
+        );
+        assert!(check_container_state_transition(&old, &fine, &spec).is_ok());
+        // Exceptions: Always (also the defaulted ""), OnFailure after a
+        // failure, a container-level policy or rule that restarts.
+        for policy in ["Always", ""] {
+            let mut sp = spec.clone();
+            policy.clone_into(&mut sp.restart_policy);
+            let new = st(vec![cs("a", "running", 0)], vec![]);
+            assert!(check_container_state_transition(&old, &new, &sp).is_ok());
+        }
+        let mut on_failure = spec.clone();
+        "OnFailure".clone_into(&mut on_failure.restart_policy);
+        let failed = st(vec![cs("a", "terminated", 2)], vec![]);
+        let again = st(vec![cs("a", "running", 0)], vec![]);
+        assert!(check_container_state_transition(&failed, &again, &on_failure).is_ok());
+        assert!(check_container_state_transition(&old, &again, &on_failure).is_err());
+        let mut own = spec.clone();
+        if let Some(c) = own.containers.as_mut().and_then(|c| c.first_mut()) {
+            c.restart_policy = Some("Never".to_owned());
+            c.restart_policy_rules = vec![v1::ContainerRestartRule {
+                action: "Restart".to_owned(),
+                exit_codes: Some(Box::new(v1::ContainerRestartRuleOnExitCodes {
+                    operator: "In".to_owned(),
+                    values: vec![0],
+                })),
+            }];
+        }
+        assert!(check_container_state_transition(&old, &again, &own).is_ok());
+        // Init containers: a regular one may not run again; a sidecar may;
+        // a status out of spec order is refused.
+        let mut sidecar = never_spec(&["a"], &["i", "s"]);
+        if let Some(s) = sidecar.init_containers.get_mut(1) {
+            s.restart_policy = Some("Always".to_owned());
+        }
+        let old = st(
+            vec![],
+            vec![cs("i", "terminated", 0), cs("s", "terminated", 0)],
+        );
+        let side = st(
+            vec![],
+            vec![cs("i", "terminated", 0), cs("s", "running", 0)],
+        );
+        assert!(check_container_state_transition(&old, &side, &sidecar).is_ok());
+        let init = st(vec![], vec![cs("i", "running", 0), cs("s", "running", 0)]);
+        assert!(check_container_state_transition(&old, &init, &sidecar).is_err());
+        let swapped = st(
+            vec![],
+            vec![cs("s", "terminated", 0), cs("i", "terminated", 0)],
+        );
+        assert!(check_container_state_transition(&swapped, &swapped, &sidecar).is_err());
     }
 }
