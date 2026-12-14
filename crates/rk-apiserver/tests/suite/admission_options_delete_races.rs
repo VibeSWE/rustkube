@@ -53,14 +53,36 @@ pub(super) fn rv_of(v: &Value) -> Value {
     v["metadata"]["resourceVersion"].clone()
 }
 
-/// After [`race_nth`] arms it with `n`, the `n`-th `/m` review waits for
-/// `release`.
+/// Once armed ([`race_nth`], [`race_twice`]), the chosen `/m` reviews
+/// (counted from 1 since arming) wait for `release`.
 #[derive(Clone, Default)]
 pub(super) struct Gate {
-    countdown: Arc<Mutex<usize>>,
+    plan: Arc<Mutex<GatePlan>>,
     arrived: Arc<Notify>,
     release: Arc<Notify>,
 }
+
+#[derive(Default)]
+struct GatePlan {
+    seen: usize,
+    pauses: Vec<usize>,
+}
+
+impl Gate {
+    fn arm(&self, pauses: Vec<usize>) {
+        *self.plan.lock().expect("gate lock") = GatePlan { seen: 0, pauses };
+    }
+
+    /// Counts a `/m` review: whether it pauses.
+    fn hit(&self) -> bool {
+        let mut plan = self.plan.lock().expect("gate lock");
+        plan.seen += 1;
+        plan.pauses.contains(&plan.seen)
+    }
+}
+
+/// A `/v` refusal on top of [`guarded`]'s.
+pub(super) type Refuse = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
 
 /// `/v` refuses an object labelled `guard: terminating` once it has a
 /// `deletionTimestamp`, and one labelled `guard: bound` once it has a
@@ -82,24 +104,25 @@ fn guarded(review: &Value) -> Reply {
 }
 
 pub(super) async fn gated_mock(p: &Pki, gate: &Gate) -> Mock {
+    gated_mock_refusing(p, gate, Arc::new(|_: &Value| false)).await
+}
+
+/// [`gated_mock`] whose `/v` also refuses every review `refuse` picks.
+pub(super) async fn gated_mock_refusing(p: &Pki, gate: &Gate, refuse: Refuse) -> Mock {
     let g = gate.clone();
     let handler: AsyncHandler = Arc::new(move |path, review| {
-        let g = g.clone();
+        let (g, refuse) = (g.clone(), Arc::clone(&refuse));
         Box::pin(async move {
-            let paused = path == "/m" && {
-                let mut left = g.countdown.lock().expect("gate lock");
-                let hit = *left == 1;
-                *left = left.saturating_sub(1);
-                hit
-            };
-            if paused {
+            if path == "/m" && g.hit() {
                 g.arrived.notify_one();
                 g.release.notified().await;
             }
-            if path == "/v" {
-                guarded(&review)
-            } else {
+            if path != "/v" {
                 ok(allow(&review))
+            } else if refuse(&review) {
+                ok(deny(&review, 403, "refused"))
+            } else {
+                guarded(&review)
             }
         })
     });
@@ -123,7 +146,7 @@ pub(super) async fn race_nth<A, B>(
     a: impl Future<Output = A>,
     b: impl Future<Output = B>,
 ) -> (A, B) {
-    *gate.countdown.lock().expect("gate lock") = nth;
+    gate.arm(vec![nth]);
     let b = async {
         gate.arrived.notified().await;
         let rb = b.await;
@@ -133,6 +156,32 @@ pub(super) async fn race_nth<A, B>(
     tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(a, b) })
         .await
         .expect("the race finishes")
+}
+
+/// Runs `a` until its first mutating review is in, then `b` to
+/// completion; lets `a` go on until its second one is in, then `c` to
+/// completion; then lets `a` finish.
+pub(super) async fn race_twice<A, B, C>(
+    gate: &Gate,
+    a: impl Future<Output = A>,
+    b: impl Future<Output = B>,
+    c: impl Future<Output = C>,
+) -> (A, B, C) {
+    gate.arm(vec![1, 2]);
+    let bc = async {
+        gate.arrived.notified().await;
+        let rb = b.await;
+        gate.release.notify_one();
+        gate.arrived.notified().await;
+        let rc = c.await;
+        gate.release.notify_one();
+        (rb, rc)
+    };
+    let (ra, (rb, rc)) =
+        tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(a, bc) })
+            .await
+            .expect("the race finishes");
+    (ra, rb, rc)
 }
 
 /// `(request.options, oldObject has a deletionTimestamp, oldObject's
