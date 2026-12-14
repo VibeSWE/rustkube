@@ -213,9 +213,9 @@ EOF
   pod rk-topo rk-topo "" 'echo RESULT MOUNTED'
   if until_true 180 bound rk-topo && until_true 180 running rk-topo; then
     aff=$(kc get pv "$(kc get pvc rk-topo -o 'jsonpath={.spec.volumeName}')" -o 'jsonpath={.spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[*].key}' 2>/dev/null || true)
-    case "$aff" in *"$TK"*) case_line topo_pvc_binds PASS "PVC bound, PV nodeAffinity keys [$aff], pod Running";;
-      *) case_line topo_pvc_binds FAIL "PVC bound + pod Running but PV nodeAffinity keys [$aff] lack $TK";; esac
-  else case_line topo_pvc_binds FAIL "PVC $(kc get pvc rk-topo -o 'jsonpath={.status.phase}' 2>/dev/null), pod $(phase rk-topo); provisioner: $(kc logs -n default csi-hostpathplugin-0 -c csi-provisioner 2>/dev/null | grep -i 'topolog\|rk-topo' | tail -1 | cut -c1-200)"; fi
+    case "$aff" in *"$TK"*) case_line topo_pvc_binds_posonly PASS "PVC bound, PV nodeAffinity keys [$aff], pod Running";;
+      *) case_line topo_pvc_binds_posonly FAIL "PVC bound + pod Running but PV nodeAffinity keys [$aff] lack $TK";; esac
+  else case_line topo_pvc_binds_posonly FAIL "PVC $(kc get pvc rk-topo -o 'jsonpath={.status.phase}' 2>/dev/null), pod $(phase rk-topo); provisioner: $(kc logs -n default csi-hostpathplugin-0 -c csi-provisioner 2>/dev/null | grep -i 'topolog\|rk-topo' | tail -1 | cut -c1-200)"; fi
   kc logs -n default csi-hostpathplugin-0 -c csi-provisioner >"$O/pre-unregister-provisioner.log" 2>&1 || true
   kc delete pod rk-topo --wait=true --timeout=120s >/dev/null 2>&1 || true
   kc delete pvc rk-topo --wait=true --timeout=120s >/dev/null 2>&1 || true

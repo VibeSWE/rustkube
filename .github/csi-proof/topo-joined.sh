@@ -167,6 +167,6 @@ spec:
 EOT
   until_true 120 sh -c "[ \"\$(kubectl --kubeconfig $KCL get pod rk-topo -o jsonpath='{.status.phase}')\" = Running ]" || true
   why="PVC bound; PV nodeAffinity $aff; pod on $WK (reported only): $(kc get pod rk-topo -o 'jsonpath={.status.phase}' 2>/dev/null)"
-  case "$aff" in *"$TK"*"$WK"*|*"$WK"*"$TK"*) case_line topo_joined_pvc_binds PASS "$why";; *) case_line topo_joined_pvc_binds FAIL "$why (want $TK in [$WK])";; esac
-else case_line topo_joined_pvc_binds FAIL "PVC $(kc get pvc rk-topo -o 'jsonpath={.status.phase}' 2>/dev/null); provisioner: $(kc logs -n default csi-hostpathplugin-0 -c csi-provisioner 2>/dev/null | grep -i 'topolog\|rk-topo' | tail -1 | cut -c1-220)"; fi
+  case "$aff" in *"$TK"*"$WK"*|*"$WK"*"$TK"*) case_line topo_joined_pvc_binds_posonly PASS "$why";; *) case_line topo_joined_pvc_binds_posonly FAIL "$why (want $TK in [$WK])";; esac
+else case_line topo_joined_pvc_binds_posonly FAIL "PVC $(kc get pvc rk-topo -o 'jsonpath={.status.phase}' 2>/dev/null); provisioner: $(kc logs -n default csi-hostpathplugin-0 -c csi-provisioner 2>/dev/null | grep -i 'topolog\|rk-topo' | tail -1 | cut -c1-220)"; fi
 log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE, joined)"

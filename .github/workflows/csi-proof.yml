@@ -195,7 +195,10 @@ jobs:
           bad = 0
           for c in sorted(set(neg) | set(pos)):
               n, p = neg.get(c, "-"), pos.get(c, "-")
-              v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
+              if c.endswith("_posonly"):   # positive-only regression check (coordinator): never discriminating evidence
+                  v = "POSITIVE-ONLY (non-discriminating)" if p == "PASS" else "POS FAIL"
+              else:
+                  v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
               bad += p != "PASS"
               print(f"| {c} | {n} | {p} | {v} |")
           sys.exit(1 if bad or not pos else 0)
