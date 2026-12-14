@@ -103,9 +103,11 @@ pub mod storage;
 pub mod storageversionmigrator;
 pub mod template_hash;
 pub mod util;
+pub mod vapstatus;
 pub mod workloads;
 
 pub use clusterroleaggregation::ClusterRoleAggregationController;
+pub use vapstatus::ValidatingAdmissionPolicyStatusController;
 pub use deployment::DeploymentController;
 pub use devicetainteviction::{
     DeviceTaintEvictionController, DeviceTaintEvictionInformers, DeviceTaintEvictionKey,
