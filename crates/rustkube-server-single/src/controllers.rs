@@ -4261,6 +4261,7 @@ mod imported_pod_cidr_tests {
         assert_eq!(spec_of(&api, "a"), (String::new(), Vec::new()));
         api.create(&node("b", 2, "", &["10.244.0.0/24"])).unwrap();
         assert!(reconcile(&api, &ipam, "a", true).await);
+        assert_eq!(spec_of(&api, "a"), block("10.244.1.0/24"));
         let a = api.get::<Node>("", "a").unwrap();
         assert_ne!(a.metadata.resource_version, rv, "fenced");
         assert_eq!(
@@ -4272,7 +4273,6 @@ mod imported_pod_cidr_tests {
             Some(rv.as_str()),
             "the fence names the write it settles"
         );
-        assert_eq!(spec_of(&api, "a"), block("10.244.1.0/24"));
         assert_eq!(
             spec_of(&api, "b"),
             (String::new(), vec!["10.244.0.0/24".to_owned()])
