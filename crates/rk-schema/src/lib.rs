@@ -1343,16 +1343,8 @@ mod tests {
         // Upstream nested restrictions: Strict refuses, Stored keeps rc16's acceptance.
         let nested = [
             (
-                "CEL rule on the allOf[0] wrapper",
-                format!(
-                    r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"x-kubernetes-validations":[{{"rule":"false"}}]}}]}}"#
-                ),
-            ),
-            (
-                "title on the allOf[0] wrapper",
-                format!(
-                    r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"maxLength":5,"title":"t"}}]}}"#
-                ),
+                "title on a pure allOf[0] wrapper (an rc16 shape)",
+                format!(r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"title":"t"}}]}}"#),
             ),
             (
                 "description in a oneOf branch",
@@ -1376,6 +1368,47 @@ mod tests {
                 "{label}: {err}"
             );
             compile(p, SchemaAdmission::Stored).unwrap_or_else(|e| panic!("stored {label:?}: {e}"));
+        }
+        // R2-2: `properties.metadata` at any nested value-validation node
+        // (upstream `schema/validation.go:366-369`); Stored keeps rc16's acceptance.
+        for p in [
+            r#"{"type":"object","properties":{"metadata":{"type":"string"}},"anyOf":[{"properties":{"metadata":{"maxLength":1}}}]}"#,
+            r#"{"type":"object","properties":{"a":{"type":"object","properties":{"metadata":{"type":"string"}}}},"allOf":[{"properties":{"a":{"properties":{"metadata":{}}}}}]}"#,
+            r#"{"type":"object","properties":{"metadata":{"type":"string"}},"not":{"oneOf":[{"properties":{"metadata":{}}}]}}"#,
+        ] {
+            let err = compile(p, SchemaAdmission::Strict).expect_err(p);
+            assert!(err.to_string().contains("nested context"), "{p}: {err}");
+            compile(p, SchemaAdmission::Stored).unwrap_or_else(|e| panic!("stored {p}: {e}"));
+        }
+        // R2-2 / R2-3: the canonical allOf[0] pair wrapper with a rule, docs
+        // beside other validations, or properties.metadata is neither an rc16
+        // shape nor a current one: refused in both modes.
+        for (label, p) in [
+            (
+                "CEL rule on the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"x-kubernetes-validations":[{{"rule":"false"}}]}}]}}"#
+                ),
+            ),
+            (
+                "title beside maxLength on the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"maxLength":5,"title":"t"}}]}}"#
+                ),
+            ),
+            (
+                "properties.metadata in the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"properties":{{"metadata":{{"type":"string"}}}},"allOf":[{{"anyOf":[{INT},{STR}],"properties":{{"metadata":{{"maxLength":1}}}}}}]}}"#
+                ),
+            ),
+        ] {
+            for admission in [SchemaAdmission::Strict, SchemaAdmission::Stored] {
+                let err = compile(&p, admission).expect_err(label);
+                assert_eq!(err.kind(), SchemaErrorKind::StructuralViolation, "{label}");
+            }
+            let err = compile(&p, SchemaAdmission::Stored).expect_err(label);
+            assert!(err.to_string().contains("pair wrapper"), "{label}: {err}");
         }
         // Sibling value validations on the wrapper stay legal in both modes.
         let legal = format!(

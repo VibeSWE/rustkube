@@ -322,11 +322,22 @@ pub struct CompileOptions {
 ///    node, as rc16 required);
 /// 4. untyped int-or-string with `x-kubernetes-preserve-unknown-fields: true`.
 ///
-/// [`Self::Stored`] also keeps rc16's acceptance of `title`, `description` and
-/// `x-kubernetes-validations` inside `allOf` / `anyOf` / `oneOf` / `not`, which
-/// upstream (`validateNestedValueValidation`, `AllowNestedXValidations=false`
-/// for CRDs) and [`Self::Strict`] refuse. Value validation is identical in both
-/// modes, and the schema itself is never rewritten.
+/// [`Self::Stored`] also keeps rc16's acceptance of `title`, `description`,
+/// `x-kubernetes-validations` and `properties.metadata` inside ordinary
+/// `allOf` / `anyOf` / `oneOf` / `not` branches, which upstream
+/// (`validateNestedValueValidation`, `AllowNestedXValidations=false` for CRDs)
+/// and [`Self::Strict`] refuse. Value validation is identical in both modes,
+/// and the schema itself is never rewritten.
+///
+/// The exceptions cover only shapes rc16 or upstream could persist. The
+/// canonical `allOf[0]` pair wrapper is an rc16 shape only when pure (docs
+/// allowed) and a current shape only without docs, rules or
+/// `properties.metadata`. A wrapper with `x-kubernetes-validations` (or docs
+/// beside other validations) is neither, so it is refused in both modes, and
+/// such a CRD is not served. Operator note: a CEL rule inside any junctor
+/// branch is never evaluated. Move it to the field's own
+/// `x-kubernetes-validations` (where `self` is the field's value, an integer
+/// or a string for int-or-string) and remove it from the branch.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum SchemaAdmission {
     /// A CRD create, or an update that changes this version's schema.
@@ -1064,6 +1075,24 @@ impl Compiler {
         let base = format_child_path(path, "allOf");
         for (i, sub) in subs.iter().enumerate() {
             let p = format!("{base}[{i}]");
+            if self.stored
+                && skip_first_any_of
+                && i == 0
+                && !is_rc16_pair_wrapper(sub)
+                && (sub.title.is_some()
+                    || sub.description.is_some()
+                    || !sub.x_kubernetes_validations.is_empty()
+                    || sub.properties.contains_key("metadata"))
+            {
+                // Neither an rc16 shape nor a current one (see [`SchemaAdmission`]).
+                return Err(schema_err(
+                    SchemaErrorKind::StructuralViolation,
+                    &p,
+                    "the int-or-string allOf[0] pair wrapper must not carry x-kubernetes-validations, \
+                     title, description or properties.metadata (a rule there is never evaluated; \
+                     move it to the field's own x-kubernetes-validations)",
+                ));
+            }
             let allow_ios_any_of =
                 (skip_first_any_of && i == 0) || (legacy_parent && is_rc16_pair_wrapper(sub));
             ids.push(self.compile_node(
@@ -1477,10 +1506,19 @@ fn validate_value_validation_branch(
     path: &str,
     stored: bool,
 ) -> Result<(), SchemaError> {
-    // Upstream `validateNestedValueValidation`: no docs and (CRDs:
-    // `AllowNestedXValidations=false`) no CEL rules under a junctor; a nested
-    // rule would never be evaluated. Stored schemas keep rc16's acceptance.
+    // Upstream `validateNestedValueValidation` (`schema/validation.go:362-369`):
+    // no docs and (CRDs: `AllowNestedXValidations=false`) no CEL rules under a
+    // junctor, since a nested rule would never be evaluated, and no
+    // `properties.metadata` at any nested node. Stored schemas keep rc16's
+    // acceptance.
     if !stored {
+        if props.properties.contains_key("metadata") {
+            return Err(schema_err(
+                SchemaErrorKind::StructuralViolation,
+                format_child_path(&format_child_path(path, "properties"), "metadata"),
+                "properties.metadata must not be specified in a nested context (allOf/anyOf/oneOf/not)",
+            ));
+        }
         for (set, key) in [
             (props.title.is_some(), "title"),
             (props.description.is_some(), "description"),
