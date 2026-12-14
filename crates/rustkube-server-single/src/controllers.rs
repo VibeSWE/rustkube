@@ -44,7 +44,7 @@
 //!   exponential backoff.
 
 use core::future::Future;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -90,7 +90,7 @@ pub use crate::authz::{
 use crate::bootstrap::{NamespaceObj, ServiceAccountObj, default_service_account};
 use crate::error::ServerError;
 use crate::log;
-use crate::node_ipam::SharedIpam;
+use crate::node_ipam::{Assignment, SharedIpam};
 use crate::store::{HaStoreHandle, ServerStore};
 
 /// Upstream node-lifecycle `TaintNodesByCondition`: pressure condition →
@@ -1297,11 +1297,15 @@ async fn reconcile_node_spec<C: RkClient>(
         };
         // F-326 D3/D4/D8: a member Node naming no range gets a block
         // computed, under the allocator's exclusive turn, from ONE fresh
-        // snapshot of every Node (plus the outstanding assignments), and is
-        // written from that same snapshot under its resourceVersion; the
-        // turn is held until the write's outcome is recorded. A conflict
-        // frees the block and recomputes from a new snapshot (D9: an
-        // ambiguous outcome keeps it).
+        // snapshot of every Node (plus the outstanding writes and the
+        // pinned block of the server's own kubelet), and is written from
+        // that same snapshot under its resourceVersion; the turn is held
+        // until the write's outcome is recorded. A conflict frees the block
+        // and recomputes from a new snapshot. D9/D13/D14: an ambiguous
+        // outcome keeps the block and the Node is never written again
+        // until the old write is settled: by a snapshot, or by a fence
+        // (an update naming no range, preconditioned on the old write's
+        // resourceVersion), after which it is recomputed afresh.
         let needs_block =
             |n: &Node| is_member && n.spec.pod_cidr.is_empty() && n.spec.pod_cidrs.is_empty();
         let mut turn = None;
@@ -1335,17 +1339,40 @@ async fn reconcile_node_spec<C: RkClient>(
         // its fields disagree: the snapshot reports that); its other spec
         // passes still apply.
         let target_rv = node.0.metadata.resource_version.clone();
-        let assign = match turn.as_mut() {
-            Some(guard) if needs_block(&node.0) => guard.allocate(node_name, Some(&target_rv)),
+        let decision = match turn.as_mut() {
+            Some(guard) if needs_block(&node.0) => Some(guard.allocate(node_name, &target_rv)),
             _ => None,
         };
-        if !apply_node_spec_pass(&mut node.0, assign.as_deref(), is_member, pass) {
+        if let Some(Assignment::Fence(fenced_rv)) = &decision {
+            let fence = crate::node_ipam::fence_node(node.0.clone(), fenced_rv);
+            let fenced = client
+                .update_typed(ctx, &Typed(fence), &UpdateOptions::default())
+                .await;
+            match fenced {
+                Ok(_) => {
+                    if let Some(guard) = turn.as_mut() {
+                        guard.fenced(node_name, fenced_rv);
+                    }
+                    continue;
+                }
+                // Changed since: the old write committed (the Node names a
+                // range) or never will; the next snapshot settles it.
+                Err(e) if e.is_conflict() => continue,
+                // Refused or ambiguous: the block stays held for this Node.
+                Err(_) => return false,
+            }
+        }
+        let assign = match &decision {
+            Some(Assignment::Write(cidr)) => Some(cidr.as_str()),
+            _ => None,
+        };
+        if !apply_node_spec_pass(&mut node.0, assign, is_member, pass) {
             return true;
         }
         let written = client
             .update_typed(ctx, &Typed(node.0), &UpdateOptions::default())
             .await;
-        if let (Some(guard), Some(_)) = (turn.as_mut(), assign.as_ref()) {
+        if let (Some(guard), Some(_)) = (turn.as_mut(), assign) {
             guard.record_outcome(node_name, crate::node_ipam::WriteOutcome::of(&written));
         }
         drop(turn);
@@ -1357,6 +1384,10 @@ async fn reconcile_node_spec<C: RkClient>(
     }
     false
 }
+
+/// First and longest wait before a failed Node reconcile is retried.
+const RECONCILE_RETRY_INITIAL: Duration = Duration::from_secs(1);
+const RECONCILE_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Node names one Node informer event queues for reconciliation. A deletion
 /// queues nothing and forgets ONLY the deleted incarnation's
@@ -1670,8 +1701,14 @@ pub async fn run_node_controller_with_join<C>(
     });
     let mut monitor = tokio::time::interval(monitor_period);
     monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // F-326 D13/D18: a failed reconcile (an unsettled write to fence, a
+    // refused or ambiguous write) is retried with a bounded backoff, and a
+    // block freed outside a snapshot (a released pin, a fenced or refused
+    // write) requeues every Node still naming no range.
+    let mut retry: BTreeSet<String> = BTreeSet::new();
+    let mut retry_delay = RECONCILE_RETRY_INITIAL;
     loop {
-        let names = tokio::select! {
+        let names: Vec<String> = tokio::select! {
             () = shutdown.cancelled() => break,
             Some(ev) = node_sub.recv() => node_event_names(&tracker, &ev),
             _ = monitor.tick(), if lease_grace.is_some() && health == NodeHealthOwner::Server => node_inf
@@ -1682,10 +1719,22 @@ pub async fn run_node_controller_with_join<C>(
                 .map(|n| n.0.metadata.name.clone())
                 .filter(|n| *n != local_node_name)
                 .collect(),
+            () = ipam.released() => node_inf
+                .lister()
+                .snapshot()
+                .list_all()
+                .into_iter()
+                .filter(|n| n.0.spec.pod_cidr.is_empty() && n.0.spec.pod_cidrs.is_empty())
+                .map(|n| n.0.metadata.name.clone())
+                .collect(),
+            () = tokio::time::sleep(retry_delay), if !retry.is_empty() => {
+                retry_delay = (retry_delay * 2).min(RECONCILE_RETRY_MAX);
+                core::mem::take(&mut retry).into_iter().collect()
+            }
             else => break,
         };
         for name in names {
-            if !reconcile_node(
+            if reconcile_node(
                 &client,
                 &ctx,
                 &tracker,
@@ -1698,12 +1747,18 @@ pub async fn run_node_controller_with_join<C>(
             )
             .await
             {
+                retry.remove(&name);
+            } else {
                 log::warn(
                     "node-controller",
                     "reconcile_failed",
                     format!("node={}", log::quote_value(&name)),
                 );
+                retry.insert(name);
             }
+        }
+        if retry.is_empty() {
+            retry_delay = RECONCILE_RETRY_INITIAL;
         }
         report_ipam(&ipam, &node_inf.lister().snapshot().list_all());
         post_ipam_reports(&client, &ctx, &ipam).await;
@@ -4156,6 +4211,73 @@ mod imported_pod_cidr_tests {
         assert!(reconcile(&api, &one, "b", true).await);
         assert_eq!(spec_of(&api, "b"), block("10.244.0.0/24"));
         assert_eq!(spec_of(&api, "a"), (String::new(), Vec::new()));
+    }
+
+    /// F-326 D13: once a's write was answered `504` (it may still
+    /// commit), a later definite refusal on a retry of a frees nothing: a
+    /// is never written again while the old write is unsettled, b gets a
+    /// disjoint block, and the late commit leaves both lists disjoint.
+    #[tokio::test]
+    async fn d13_a_refused_retry_never_frees_an_earlier_ambiguous_write() {
+        use crate::node_ipam::gate_client::GateClient;
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("a", 1, "", &[])).unwrap();
+        api.create(&node("b", 2, "", &[])).unwrap();
+        let client = GateClient::new(api.clone());
+        let ipam = SharedIpam::new(policy());
+        client.lose_next_update();
+        assert!(!reconcile(&client, &ipam, "a", true).await, "504");
+        api.inject_fault(
+            FakeVerb::Update,
+            "nodes",
+            ClientError::from(Status::failure(422, reason::INVALID, "refused")),
+        );
+        assert!(!reconcile(&client, &ipam, "a", true).await, "422");
+        assert!(reconcile(&client, &ipam, "b", true).await);
+        let late = client.apply_lost().await;
+        assert!(late.iter().all(Result::is_ok), "{late:?}");
+        assert_eq!(spec_of(&api, "a"), block("10.244.0.0/24"));
+        assert_eq!(spec_of(&api, "b"), block("10.244.1.0/24"));
+        assert!(report(&api, &ipam).is_empty(), "disjoint");
+    }
+
+    /// F-326 D14: a write answered `503` that never applied is not
+    /// retried with its old block once a fresh LIST shows that block held
+    /// by another Node: a is fenced (an update preconditioned on the old
+    /// write's resourceVersion), then recomputed afresh to a disjoint
+    /// block. A's spec never names b's block.
+    #[tokio::test]
+    async fn d14_a_retry_never_writes_a_block_a_fresh_list_shows_held_elsewhere() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("a", 1, "", &[])).unwrap();
+        let ipam = SharedIpam::new(policy());
+        api.inject_fault(
+            FakeVerb::Update,
+            "nodes",
+            ClientError::from(Status::failure(503, "ServiceUnavailable", "unavailable")),
+        );
+        assert!(!reconcile(&api, &ipam, "a", true).await, "503");
+        let rv = api.get::<Node>("", "a").unwrap().metadata.resource_version;
+        assert_eq!(spec_of(&api, "a"), (String::new(), Vec::new()));
+        api.create(&node("b", 2, "", &["10.244.0.0/24"])).unwrap();
+        assert!(reconcile(&api, &ipam, "a", true).await);
+        assert_eq!(spec_of(&api, "a"), block("10.244.1.0/24"));
+        let a = api.get::<Node>("", "a").unwrap();
+        assert_ne!(a.metadata.resource_version, rv, "fenced");
+        assert_eq!(
+            a.metadata
+                .annotations
+                .as_ref()
+                .and_then(|m| m.get(crate::node_ipam::FENCE_ANNOTATION))
+                .map(String::as_str),
+            Some(rv.as_str()),
+            "the fence names the write it settles"
+        );
+        assert_eq!(
+            spec_of(&api, "b"),
+            (String::new(), vec!["10.244.0.0/24".to_owned()])
+        );
+        assert!(report(&api, &ipam).is_empty(), "disjoint");
     }
 
     /// F-326 D10: a withheld local kubelet leaves its Node as upstream
