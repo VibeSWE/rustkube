@@ -55,7 +55,7 @@ mod state;
 mod types;
 
 pub use backend::{CsiRegistryBackend, VolumeBackend};
-pub use error::{Error, ErrorKind, Result};
+pub use error::{Error, ErrorKind, Result, redacted_status};
 pub use fsops::MemoryBacking;
 pub use journal::{DurableDirs, JournalState, SyncRecord, SyncTrace, VolData};
 pub use manager::{VolumeManager, VolumeManagerConfig};
