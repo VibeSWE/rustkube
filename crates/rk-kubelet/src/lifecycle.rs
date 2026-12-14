@@ -171,7 +171,51 @@ pub fn image_volume_pull_policy(src: &v1::ImageVolumeSource) -> Option<&'static 
     }
 }
 
-/// Termination grace for deleting `pod`.
+/// Longest kill grace the kubelet honours (~30 years, tokio's own
+/// "far future"): a longer one is waited out as this one.
+///
+/// F-332: `gracePeriodSeconds` / `terminationGracePeriodSeconds` are
+/// user-set `int64`s with no upper bound in upstream validation
+/// (`pkg/apis/core/validation/validation.go:4663` only rejects negatives;
+/// `apiserver/pkg/registry/rest/delete.go:163` and
+/// `pkg/registry/core/pod/strategy.go:175-206` accept any non-negative
+/// value), and `Instant + Duration` panics on overflow — a single pod
+/// `DELETE` with `gracePeriodSeconds=9223372036854775807` used to bring the
+/// whole server down.
+///
+/// Deliberate deviation: upstream computes
+/// `time.Duration(gracePeriod) * time.Second` (e.g.
+/// `pkg/kubelet/kuberuntime/kuberuntime_container.go:802`,
+/// `cri-client/pkg/remote_runtime.go:537`), which wraps — `MaxInt64`
+/// seconds become `-1s`, an immediate `SIGKILL` without `SIGTERM`. A huge
+/// grace is instead treated as "very long" (saturated here, then by the
+/// runtime wire format), which is what the user asked for and never panics.
+pub const MAX_GRACE: Duration = Duration::from_secs(30 * 365 * 86_400);
+
+/// Grace of a user-set `int64` seconds value: negative is `0` (callers
+/// apply the upstream minimum shutdown window), anything above
+/// [`MAX_GRACE`] is [`MAX_GRACE`].
+#[must_use]
+pub fn grace_from_secs(s: i64) -> Duration {
+    Duration::from_secs(u64::try_from(s).unwrap_or(0)).min(MAX_GRACE)
+}
+
+/// `now + grace` that never panics: `grace` is capped at [`MAX_GRACE`]
+/// first. The `now` fallback (an immediate deadline: the stop proceeds
+/// with the runtime's minimum window) is unreachable on supported
+/// platforms, where a monotonic instant is 64-bit seconds since boot.
+#[must_use]
+pub fn deadline_after(now: Instant, grace: Duration) -> Instant {
+    now.checked_add(grace.min(MAX_GRACE)).unwrap_or(now)
+}
+
+/// [`deadline_after`] from now.
+#[must_use]
+pub fn deadline_in(grace: Duration) -> Instant {
+    deadline_after(Instant::now(), grace)
+}
+
+/// Termination grace for deleting `pod` (saturated at [`MAX_GRACE`]).
 #[must_use]
 pub fn pod_grace(pod: &v1::Pod) -> Duration {
     let s = pod
@@ -179,18 +223,16 @@ pub fn pod_grace(pod: &v1::Pod) -> Duration {
         .deletion_grace_period_seconds
         .or(pod.spec.termination_grace_period_seconds)
         .unwrap_or(defaults::TERMINATION_GRACE_SECONDS);
-    Duration::from_secs(u64::try_from(s).unwrap_or(0))
+    grace_from_secs(s)
 }
 
-/// Grace for a liveness / startup probe kill (probe-level override first).
+/// Grace for a liveness / startup probe kill (probe-level override first;
+/// saturated at [`MAX_GRACE`]).
 #[must_use]
 pub fn probe_kill_grace(pod: &v1::Pod, probe: Option<&v1::Probe>) -> Duration {
     probe
         .and_then(|p| p.termination_grace_period_seconds)
-        .map_or_else(
-            || pod_grace(pod),
-            |s| Duration::from_secs(u64::try_from(s).unwrap_or(0)),
-        )
+        .map_or_else(|| pod_grace(pod), grace_from_secs)
 }
 
 fn valid_env_name(name: &str) -> bool {
@@ -1106,6 +1148,49 @@ pub fn log_rel_path(pod: &v1::Pod, container: &str, attempt: u32) -> String {
 mod tests {
     use super::*;
     use rk_projected::ConfigMapData;
+
+    /// F-332: every user-set grace (`deletionGracePeriodSeconds`,
+    /// `terminationGracePeriodSeconds`, probe-level override) at `i64::MAX`
+    /// or negative yields a grace whose deadline never panics.
+    #[tokio::test]
+    async fn huge_or_negative_grace_never_panics() {
+        let mut pod = v1::Pod::default();
+        pod.spec.termination_grace_period_seconds = Some(i64::MAX);
+        assert_eq!(pod_grace(&pod), MAX_GRACE);
+        assert!(deadline_in(pod_grace(&pod)) > Instant::now());
+        pod.metadata.deletion_grace_period_seconds = Some(i64::MAX);
+        assert_eq!(pod_grace(&pod), MAX_GRACE);
+        pod.metadata.deletion_grace_period_seconds = Some(-5);
+        assert_eq!(pod_grace(&pod), Duration::ZERO);
+        pod.metadata.deletion_grace_period_seconds = Some(i64::MIN);
+        assert_eq!(pod_grace(&pod), Duration::ZERO);
+        pod.metadata.deletion_grace_period_seconds = None;
+        let probe = v1::Probe {
+            termination_grace_period_seconds: Some(i64::MAX),
+            ..Default::default()
+        };
+        assert_eq!(probe_kill_grace(&pod, Some(&probe)), MAX_GRACE);
+        let probe = v1::Probe {
+            termination_grace_period_seconds: Some(-1),
+            ..Default::default()
+        };
+        assert_eq!(probe_kill_grace(&pod, Some(&probe)), Duration::ZERO);
+        pod.spec.termination_grace_period_seconds = Some(45);
+        assert_eq!(pod_grace(&pod), Duration::from_secs(45));
+        // The kill deadline is exactly `now + grace` below the cap and
+        // saturates (never panics) above it, including `Duration::MAX`.
+        let now = Instant::now();
+        assert_eq!(
+            deadline_after(now, Duration::from_secs(45)),
+            now + Duration::from_secs(45)
+        );
+        assert_eq!(deadline_after(now, Duration::MAX), now + MAX_GRACE);
+        assert_eq!(
+            deadline_after(now, Duration::from_secs(u64::MAX)),
+            now + MAX_GRACE
+        );
+        assert!(deadline_in(grace_from_secs(i64::MAX)) > now);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn backoff_doubles_caps_and_resets() {
