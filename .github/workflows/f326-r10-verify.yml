@@ -30,7 +30,7 @@ jobs:
           - 118b23d3dd238ce21480001b6899118b7d967cf0
           - 82ab64dfecef02dc67e76ea468c24dbf833ff844
           - 3b65098314c6a653a1ef8d1643b66295b4f97cc6
-          - f893b329fb85297f107e816464f1920d980b2568
+          - 2a52909eac0b36df42d6018abae07c9a7e27a950
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f893b329fb85297f107e816464f1920d980b2568
+          ref: 2a52909eac0b36df42d6018abae07c9a7e27a950
       - uses: dtolnay/rust-toolchain@1.85.0
       - name: HEAD
         run: git log --oneline -1
@@ -71,17 +71,17 @@ jobs:
       matrix:
         include:
           - name: r10-head
-            sha: f893b329fb85297f107e816464f1920d980b2568
+            sha: 2a52909eac0b36df42d6018abae07c9a7e27a950
             server: ""
             sched: "d2"
             suite: "d26"
           - name: nc-r9r-literal
-            sha: c3a41a429119384bc653699a911f13408bdbc49e
+            sha: 78e749c21e75c7285c7d2f8fba82f43dbc32f59f
             server: "node_queue"
             sched: ""
             suite: "d26"
           - name: nc-d26-mutation
-            sha: f976aa5e0302ecd63df282f3a2cf4267effeba1a
+            sha: c0b4b12a0ed533f9a416239b64ab4adb7d7f495e
             server: "d26"
             sched: "d26"
             suite: "d26"
