@@ -234,6 +234,10 @@ pub struct Report {
     pub bootstrap_marker: String,
     /// Server-private markers carried over verbatim from a RustKube source.
     pub preserved_markers: Vec<String>,
+    /// RC16FA-07: legacy ServiceAccount token Secrets (`<ns>/<name>`) whose
+    /// source-signed `token` was cleared for RustKube to reissue
+    /// (`--reissue-legacy-sa-tokens`; sorted).
+    pub reissued_legacy_sa_tokens: Vec<String>,
 }
 
 /// The planned keyspace.
@@ -870,6 +874,9 @@ struct Planner {
     report: Report,
     /// F-077: the node this import runs on (`--node-name`).
     local_node: Option<String>,
+    /// RC16FA-07: clear source-signed legacy ServiceAccount tokens for
+    /// reissue instead of refusing them.
+    reissue_legacy_sa_tokens: bool,
 }
 
 impl Planner {
@@ -1020,6 +1027,31 @@ impl Planner {
                             path: marker.path,
                         });
                 }
+            }
+            d
+        } else if def.id == ResourceId::Secrets {
+            let (mut sec, mut d) = decode_typed::<Secret>(&kv.value)?;
+            check_meta(&d.meta, ns, name)?;
+            // RC16FA-07-A: stored in the API server's canonical form, so no
+            // `stringData` can bring a cleared token back on read.
+            let mut rewrite = normalize_secret(&mut sec);
+            if self.reissue_legacy_sa_tokens && legacy_sa_token(&sec) {
+                if let Some(data) = sec.data.as_mut() {
+                    data.remove(LEGACY_TOKEN_KEY);
+                }
+                rewrite = true;
+                self.report
+                    .reissued_legacy_sa_tokens
+                    .push(format!("{ns}/{name}"));
+            }
+            if rewrite {
+                sec.metadata.resource_version.clear();
+                sec.stamp_type_meta();
+                let mut buf = Vec::with_capacity(d.value.len());
+                sec.encode_for_storage(&mut buf)
+                    .map_err(|e| format!("protobuf encode: {e}"))?;
+                d.value = buf;
+                d.transcoded = true;
             }
             d
         } else {
@@ -1225,6 +1257,30 @@ impl Planner {
 
     fn other(&mut self, kv: &SourceKv, key: &str) {
         if let Some(def) = builtin_def(key) {
+            // RC16FA-07-A: classified as the API server would serve it
+            // (`stringData` merged over `data`).
+            let legacy = (def.id == ResourceId::Secrets)
+                .then(|| decode_typed::<Secret>(&kv.value).ok())
+                .flatten()
+                .map(|(mut sec, _)| {
+                    normalize_secret(&mut sec);
+                    sec
+                })
+                .filter(legacy_sa_token)
+                .map(|sec| sec.immutable == Some(true));
+            if let Some(immutable) = legacy {
+                // RC16FA-07: never dropped by --skip-rejects either.
+                if !self.reissue_legacy_sa_tokens {
+                    self.reject_mandatory(key, LEGACY_TOKEN_REASON);
+                    return;
+                }
+                // RC16FA-07-A: the token controller can never refill an
+                // immutable Secret, so clearing it would import an unusable one.
+                if immutable {
+                    self.reject_mandatory(key, IMMUTABLE_LEGACY_TOKEN_REASON);
+                    return;
+                }
+            }
             if let Err(e) = self.builtin(kv, key, def) {
                 self.reject(key, e);
             }
@@ -1245,6 +1301,50 @@ impl Planner {
             },
         }
     }
+}
+
+/// `type` of a legacy ServiceAccount token Secret.
+const LEGACY_TOKEN_TYPE: &str = "kubernetes.io/service-account-token";
+/// Its `data` key holding the source-signed JWT.
+const LEGACY_TOKEN_KEY: &str = "token";
+/// RC16FA-07: why a populated legacy token Secret is refused by default.
+const LEGACY_TOKEN_REASON: &str = "legacy ServiceAccount token Secret with a populated `token`: it \
+is signed by the source cluster's ServiceAccount key, which RustKube does not trust, so every \
+consumer of these bytes would get 401 Unauthorized after cutover. Pass \
+--reissue-legacy-sa-tokens to clear the token so RustKube's token controller signs a new one \
+(then roll every consumer: re-read the Secret or restart pods using it as an env var)";
+
+/// RC16FA-07-A: why an immutable populated legacy token Secret is refused
+/// even with `--reissue-legacy-sa-tokens`.
+const IMMUTABLE_LEGACY_TOKEN_REASON: &str = "immutable legacy ServiceAccount token Secret with a \
+populated `token`: --reissue-legacy-sa-tokens cannot clear it, because RustKube's token controller \
+can never write a new token into an immutable Secret. On the source cluster, replace it with a \
+mutable Secret (delete and recreate it without `immutable: true`, or under a new name), roll every \
+consumer to the replacement, then take the snapshot again";
+
+/// RC16FA-07-A: folds `stringData` into `data` with the API server's
+/// precedence (a `stringData` key wins, as on every write and read: upstream
+/// `core/v1` conversion) and drops it. Returns whether `sec` changed.
+fn normalize_secret(sec: &mut Secret) -> bool {
+    let Some(strings) = sec.string_data.take() else {
+        return false;
+    };
+    let data = sec.data.get_or_insert_with(BTreeMap::new);
+    for (k, v) in strings {
+        data.insert(k, Some(v.into_bytes()));
+    }
+    true
+}
+
+/// A `kubernetes.io/service-account-token` Secret carrying a token.
+fn legacy_sa_token(sec: &Secret) -> bool {
+    sec.type_ == LEGACY_TOKEN_TYPE
+        && sec
+            .data
+            .as_ref()
+            .and_then(|d| d.get(LEGACY_TOKEN_KEY))
+            .and_then(Option::as_ref)
+            .is_some_and(|t| !t.is_empty())
 }
 
 /// Why an encrypted (`k8s:enc:<provider>:v1:<key>:`) source value is a
@@ -1296,6 +1396,15 @@ pub fn plan(src: &Source) -> Plan {
 /// one pinned elsewhere is restored pending its node's check (F-077).
 #[must_use]
 pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
+    plan_with(src, local_node, false)
+}
+
+/// [`plan_on_node`]; with `reissue_legacy_sa_tokens` a populated legacy
+/// ServiceAccount token Secret is imported with its `token` cleared (for
+/// RustKube's token controller to reissue) instead of being a mandatory
+/// reject (RC16FA-07).
+#[must_use]
+pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_tokens: bool) -> Plan {
     let offset = if !src.kvs.is_empty() && src.kvs.iter().all(|kv| kv.create_rev > INITIAL_REVISION)
     {
         0
@@ -1309,6 +1418,7 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
         markers: BTreeMap::new(),
         entries: Vec::with_capacity(src.kvs.len() + 1),
         local_node: local_node.map(str::to_owned),
+        reissue_legacy_sa_tokens,
         report: Report {
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),
             revision_offset: offset,
@@ -1456,6 +1566,7 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
         .pv_adoption_issues
         .sort_by(|a, b| a.name.cmp(&b.name));
     p.report.restored_exported_pvs.sort();
+    p.report.reissued_legacy_sa_tokens.sort();
     p.report
         .exported_pvs_pending_node_verification
         .sort_by(|a, b| a.name.cmp(&b.name));
