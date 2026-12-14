@@ -55,6 +55,10 @@ pub struct UnitState {
     /// `ActiveState` is `active`, `activating`, `reloading` or
     /// `deactivating` (processes may run).
     pub active: bool,
+    /// F-324 R7-3 (U2): the raw `ActiveState`.
+    pub active_state: String,
+    /// F-324 R7-3 (U2): the raw `SubState`.
+    pub sub_state: String,
     /// `FragmentPath` (`None`: empty).
     pub fragment: Option<PathBuf>,
     /// `DropInPaths`, in order.
@@ -155,7 +159,7 @@ pub fn role_evidence(
 
 /// The `systemctl show` properties [`parse_show`] reads.
 pub const SHOW_PROPERTIES: &str =
-    "Id,LoadState,ActiveState,FragmentPath,DropInPaths,ControlGroup,MainPID";
+    "Id,LoadState,ActiveState,SubState,FragmentPath,DropInPaths,ControlGroup,MainPID";
 
 /// Parses `systemctl show -p` [`SHOW_PROPERTIES`] output for `names` (one
 /// block per unit, blank-line separated, in the order asked).
@@ -180,7 +184,9 @@ pub fn parse_show(text: &str, names: &[&str]) -> Vec<UnitState> {
                 }
                 "ActiveState" => {
                     u.active = matches!(v, "active" | "activating" | "reloading" | "deactivating");
+                    v.clone_into(&mut u.active_state);
                 }
+                "SubState" => v.clone_into(&mut u.sub_state),
                 "FragmentPath" if !v.is_empty() => u.fragment = Some(PathBuf::from(v)),
                 "DropInPaths" => u.dropins = v.split_whitespace().map(PathBuf::from).collect(),
                 "ControlGroup" if v.starts_with('/') => {
