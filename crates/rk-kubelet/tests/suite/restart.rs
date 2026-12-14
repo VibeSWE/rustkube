@@ -14,6 +14,7 @@ use rk_kubelet::router::RuntimeRouter;
 use rk_kubelet::runtime::{
     ContainerConfig, IdMapping, PodRuntime, SandboxConfig, UserNamespaceMapping, container_id,
 };
+use rk_kubelet::status::MESSAGE_MISSING_WAS_RUNNING;
 use rk_kubelet::{Deps, Kubelet, KubeletEnv, SharedClock, TokioClock};
 
 use crate::harness::{
@@ -1187,10 +1188,14 @@ async fn a_deferred_pod_gets_its_final_decision_when_the_reconcile_window_closes
 /// F-340: an UNGRACEFUL node reboot on the default layout (runtime run dir
 /// on tmpfs, no graceful node shutdown): the kubelet comes back over an
 /// EMPTY runtime while the API still says the pod is Running. Like upstream
-/// (`calcRestartCountByLogDir`), it promptly creates a new sandbox and
-/// restarts the container with `restartCount` continuing from the CRI logs
-/// the previous attempts left (`0.log` → attempt 1), never reusing the old
-/// attempt's container id or log file.
+/// `convertToAPIContainerStatuses` (`kubelet_pods.go:2642-2677`) the
+/// vanished container is first reported `waiting` with `lastState` 137 /
+/// `ContainerStatusUnknown` / [`MESSAGE_MISSING_WAS_RUNNING`] and
+/// `restartCount + 1`; like `calcRestartCountByLogDir` it promptly creates
+/// a new sandbox and restarts the container as that attempt (`0.log` →
+/// attempt 1, counted once), never reusing the old attempt's container id
+/// or log file. The new container has no older incarnation in the runtime,
+/// so (as upstream) its `lastState` is empty.
 #[tokio::test(start_paused = true)]
 async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
     let mut cfg = config();
@@ -1230,9 +1235,12 @@ async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
     std::fs::write(logs.join("0.log.20261214-120000.000000001"), b"older\n").expect("rotated");
 
     // Power cut: the kubelet and the runtime vanish; the new boot's
-    // runtime (fresh run dir) knows nothing.
+    // runtime (fresh run dir) knows nothing. Its first sandbox creation
+    // fails, so the status of the vanished container is published before
+    // anything replaces it.
     h.kubelet.shutdown().await;
     h.rt = Arc::new(FakeRuntime::new(Arc::clone(&h.clock)));
+    h.rt.fail_sandbox_creates(1);
     h.restart_kubelet().await;
     wait_until(
         "restarted with restartCount 1",
@@ -1244,22 +1252,33 @@ async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
         },
     )
     .await;
+    let lost = h
+        .api
+        .history::<v1::Pod>(NS, "web")
+        .into_iter()
+        .find_map(|p| {
+            status_of(&p, "app")
+                .filter(|s| s.state.waiting.is_some())
+                .and_then(|s| Some((s.restart_count, s.last_state.terminated.clone()?)))
+        });
+    let (lost_rc, lost) = lost.expect("the vanished container was reported waiting");
+    assert_eq!(lost_rc, 1, "restartCount + 1 for the lost attempt");
+    assert_eq!(
+        (lost.exit_code, lost.reason.as_str(), lost.message.as_str()),
+        (137, "ContainerStatusUnknown", MESSAGE_MISSING_WAS_RUNNING)
+    );
+    assert!(lost.finished_at.is_zero(), "no time is invented");
     let p = h.pod("web").expect("pod");
     let st = status_of(&p, "app").expect("app");
-    assert_eq!(st.restart_count, 1);
+    assert_eq!(st.restart_count, 1, "the lost attempt is counted once");
     assert_eq!(
         st.container_id,
         format!("rustkube://{}", container_id(&uid, "app", 1)),
         "a new container id, never attempt 0 again"
     );
-    let last = st
-        .last_state
-        .terminated
-        .clone()
-        .expect("lastState.terminated");
-    assert_eq!((last.exit_code, last.reason.as_str()), (255, "Unknown"));
-    assert!(!last.finished_at.is_zero(), "finishedAt = recovery time");
-    assert_eq!(last.started_at, app_started, "startedAt as published");
+    let last = st.last_state.terminated.clone();
+    assert_eq!(last, None, "no older incarnation: lastState is empty");
+    assert!(!app_started.is_zero(), "app was running before the cut");
     let ids: Vec<u32> = h
         .containers_named(&uid, "app")
         .iter()
@@ -1303,9 +1322,8 @@ async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
     );
     assert_eq!(again.restart_count, 1);
     assert_eq!(
-        again.last_state.terminated.as_ref(),
-        Some(&last),
-        "kubelet restart erased the reconstructed lastState"
+        again.last_state.terminated, last,
+        "kubelet restart changed lastState"
     );
     h.kubelet.shutdown().await;
     drop(std::fs::remove_dir_all(&h.config.log_root));
@@ -1508,12 +1526,15 @@ async fn f340_ephemeral_container_is_not_rerun_after_a_power_cut() {
     drop(std::fs::remove_dir_all(&h.config.log_root));
 }
 
-/// F340-3 (audit2): after a power cut over the default layout the logs
-/// give only the attempt count. A completed init container keeps its
-/// published `Completed`/0 as `lastState` when it runs again in the new
-/// sandbox; a real prior failure keeps its exit 1; a silent long-runner
-/// (last log line long ago) is lost at recovery time (255 / `Unknown`,
-/// `startedAt` as published), never at its log's modification time.
+/// F340-3 (audit2), F-340 r4 rule 1: after a power cut over the default
+/// layout the logs give only the attempt count and the published status is
+/// only a hint. A completed init container runs again in the new sandbox
+/// (attempt 1, nothing older in the runtime, so no `lastState`) and is
+/// never reported as a failure; a real prior failure keeps its published
+/// exit 1; a silent long-runner (last log line long ago) is reported as
+/// upstream reports a vanished running container (137 /
+/// `ContainerStatusUnknown` / [`MESSAGE_MISSING_WAS_RUNNING`], no times),
+/// never with an exit or a time taken from its log.
 #[tokio::test(start_paused = true)]
 async fn f340_power_cut_history_comes_from_the_published_status_not_logs() {
     let mut cfg = config();
@@ -1560,10 +1581,16 @@ async fn f340_power_cut_history_comes_from_the_published_status_not_logs() {
     let cut = h.clock.now();
     f340_power_cut(
         &mut h,
-        &[(
-            "init",
-            ContainerScript::exits_after(Duration::from_secs(1), 0),
-        )],
+        &[
+            (
+                "init",
+                ContainerScript::exits_after(Duration::from_secs(1), 0),
+            ),
+            (
+                "crash",
+                ContainerScript::exits_after(Duration::from_secs(1), 1),
+            ),
+        ],
     )
     .await;
     wait_until(
@@ -1577,32 +1604,58 @@ async fn f340_power_cut_history_comes_from_the_published_status_not_logs() {
         },
     )
     .await;
+    let history = h.api.history::<v1::Pod>(NS, "web");
+    let lost = history.iter().find_map(|p| {
+        status_of(p, "app")
+            .filter(|s| s.state.waiting.is_some())
+            .and_then(|s| Some((s.restart_count, s.last_state.terminated.clone()?)))
+    });
+    let (lost_rc, lost) = lost.expect("the vanished app was reported waiting");
+    assert_eq!(lost_rc, 1);
+    assert_eq!(
+        (lost.exit_code, lost.reason.as_str(), lost.message.as_str()),
+        (137, "ContainerStatusUnknown", MESSAGE_MISSING_WAS_RUNNING),
+        "never an exit taken from the log"
+    );
+    assert!(
+        lost.finished_at.is_zero() && lost.started_at.is_zero(),
+        "no time taken from the log (cut at {cut:?}, app started {app_started:?})"
+    );
+    let init_failed = history.iter().any(|p| {
+        status_of(p, "init").is_some_and(|s| {
+            [&s.state, &s.last_state]
+                .iter()
+                .any(|st| st.terminated.as_ref().is_some_and(|t| t.exit_code != 0))
+        })
+    });
+    assert!(!init_failed, "completed init reported as a failure");
     let p = h.pod("web").expect("pod");
     let init = status_of(&p, "init").expect("init");
     assert_eq!(init.restart_count, 1, "init ran again in the new sandbox");
-    let last = init.last_state.terminated.as_ref().expect("init lastState");
     assert_eq!(
-        (last.exit_code, last.reason.as_str()),
-        (0, "Completed"),
-        "completed init reported as a failure"
+        init.state.terminated.as_ref().map(|t| t.exit_code),
+        Some(0),
+        "init completed again"
     );
-    let app = status_of(&p, "app").expect("app");
-    let last = app.last_state.terminated.as_ref().expect("app lastState");
-    assert_eq!((last.exit_code, last.reason.as_str()), (255, "Unknown"));
-    let finished = rk_kubelet::api::time_to_system(&last.finished_at).expect("finishedAt");
-    assert!(
-        finished + Duration::from_secs(5) >= cut,
-        "finishedAt {finished:?} is not the recovery time ({cut:?}): taken from the log"
-    );
-    assert_eq!(last.started_at, app_started, "startedAt as published");
-    let crash = status_of(&p, "crash").expect("crash");
-    let last = crash
-        .last_state
-        .terminated
-        .as_ref()
-        .expect("crash lastState");
-    assert_eq!(last.exit_code, 1, "the real prior failure");
-    assert!(crash.restart_count > crash_rc, "never an old attempt again");
+    // The crashing container runs again as a new attempt (never an old
+    // one) and reports that attempt's exit.
+    wait_until(
+        "crash failed again as a new attempt",
+        Duration::from_secs(120),
+        || {
+            h.pod("web").is_some_and(|p| {
+                status_of(&p, "crash").is_some_and(|s| {
+                    s.restart_count > crash_rc
+                        && s.last_state
+                            .terminated
+                            .as_ref()
+                            .or(s.state.terminated.as_ref())
+                            .is_some_and(|t| t.exit_code == 1)
+                })
+            })
+        },
+    )
+    .await;
     h.kubelet.shutdown().await;
     drop(std::fs::remove_dir_all(&h.config.log_root));
 }
