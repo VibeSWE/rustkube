@@ -12,6 +12,12 @@
 //! dual stack, an IPv6-first list, and one with disagreeing fields) survive
 //! a durable control-plane restart untouched, new Nodes get only blocks no
 //! imported Node names, and a worker adopts a list-only dual-stack Node.
+//!
+//! F-326 D7: so do ranges written with host bits (a primary, an IPv4
+//! secondary behind an IPv6 primary, a disagreeing scalar): each occupies
+//! its masked block and is stored exactly as written. F-326 D5: an
+//! inconsistent LOCAL Node withholds only the local kubelet and pod network
+//! across a durable restart.
 
 use rk_api_core::{Event, Taint};
 use rk_authn::EXTRA_BOOTSTRAP_NODE_NAME;
@@ -335,6 +341,10 @@ async fn list_only_imported_nodes_survive_a_restart_and_a_worker_adopts_one() {
         ),
         list_node("node-v6first", "", &["fd00:4::/64", "10.244.4.0/24"]),
         list_node("node-bad", "10.244.5.0/24", &["10.244.6.0/24"]),
+        // D7: host bits set (never rewritten; each occupies its block).
+        list_node("node-hostbits", "", &["10.244.7.9/24"]),
+        list_node("node-v6-hostbits", "", &["fd00:5::/64", "10.244.8.1/24"]),
+        list_node("node-bad-hostbits", "10.244.10.5/24", &["10.244.11.0/24"]),
     ];
     for n in &imported {
         admin
@@ -346,21 +356,24 @@ async fn list_only_imported_nodes_survive_a_restart_and_a_worker_adopts_one() {
 
     // A durable restart: the node controller's initial pass seeds from the
     // imported Nodes (it used to rewrite the lists and abort startup).
-    let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+    let server = Box::pin(SingleNodeServer::start(config.clone()))
+        .await
+        .unwrap();
     let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
     let url = server.server_url().to_owned();
     let ca = dir.join("ca.crt");
     std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
     assert_eq!(Box::pin(pod_cidrs(&admin, "cp")).await, cp);
     // New Nodes skip every block an imported Node names (its primary, a
-    // secondary IPv4 entry, both ranges of the inconsistent one), one each.
+    // secondary IPv4 entry, both ranges of an inconsistent one, each
+    // masked), one each.
     assert_eq!(
         Box::pin(assigned_block(&admin, "node-fresh-1")).await,
-        "10.244.7.0/24"
+        "10.244.9.0/24"
     );
     assert_eq!(
         Box::pin(assigned_block(&admin, "node-fresh-2")).await,
-        "10.244.8.0/24"
+        "10.244.12.0/24"
     );
     for n in &imported {
         assert_eq!(
@@ -409,9 +422,272 @@ async fn list_only_imported_nodes_survive_a_restart_and_a_worker_adopts_one() {
     );
     assert_eq!(
         Box::pin(assigned_block(&admin, "node-fresh-3")).await,
-        "10.244.9.0/24"
+        "10.244.13.0/24"
+    );
+    // A second durable restart keeps every list and the next block free.
+    assert!(agent.shutdown().await.is_none(), "agent must exit cleanly");
+    server.shutdown().await.unwrap();
+    let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    for n in imported.iter().filter(|n| n.0.metadata.name != DUAL) {
+        assert_eq!(
+            Box::pin(pod_cidrs(&admin, &n.0.metadata.name)).await,
+            (n.0.spec.pod_cidr.clone(), n.0.spec.pod_cidrs.clone()),
+            "{}",
+            n.0.metadata.name
+        );
+    }
+    assert_eq!(
+        Box::pin(pod_cidrs(&admin, "node-fresh-1")).await,
+        ("10.244.9.0/24".to_owned(), vec!["10.244.9.0/24".to_owned()])
+    );
+    assert_eq!(
+        Box::pin(assigned_block(&admin, "node-fresh-4")).await,
+        "10.244.14.0/24"
+    );
+    server.shutdown().await.unwrap();
+}
+
+/// A Pod bound straight to `node` (no scheduler involved).
+fn bound_pod(name: &str, node: &str) -> Kube<Pod> {
+    Kube::new(Pod {
+        metadata: meta(name, NS),
+        spec: PodSpec {
+            node_name: node.to_owned(),
+            automount_service_account_token: Some(false),
+            containers: Some(vec![Container {
+                name: "c".to_owned(),
+                image: "registry.k8s.io/pause:3.10".to_owned(),
+                ..Container::default()
+            }]),
+            ..PodSpec::default()
+        },
+        ..Pod::default()
+    })
+}
+
+/// Sets the stored local Node's scalar `spec.podCIDR` (its list is set-once).
+async fn set_scalar(admin: &RemoteClient, node: &str, scalar: &str) {
+    let mut n: Kube<Node> = get(admin, None, node).await.unwrap();
+    n.0.spec.pod_cidr = scalar.to_owned();
+    admin
+        .update_typed(&ctx(), &n, &UpdateOptions::default())
+        .await
+        .unwrap();
+}
+
+/// F-326 D5: a durable restart with the server's OWN Node inconsistent
+/// (`spec.podCIDR` disagreeing with `spec.podCIDRs[0]`) starts the API,
+/// store, add-ons and controllers but no local kubelet: the local Lease is
+/// never renewed and a Pod bound to the server's Node is never attached,
+/// while the Node carries a `PodCIDRInconsistent` Event. A worker joins and
+/// gets Ready, and a later allocation still gets a block clear of BOTH of
+/// the local Node's ranges. After the repair (the scalar set to the list's
+/// first entry) and a restart, the local kubelet is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn an_inconsistent_local_node_withholds_only_the_local_kubelet() {
+    let dir = test_dir("adopt-local-inconsistent");
+    let mut config = join_config(&dir, vec![TOKEN.to_owned()]);
+    config.storage = rustkube_server_single::StorageMode::Durable;
+    let server = Box::pin(SingleNodeServer::start(config.clone()))
+        .await
+        .unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let cp = eventually("cp Ready", WAIT, || node_ready(&admin, "cp")).await;
+    assert_eq!(cp.spec.pod_cidrs, vec!["10.244.0.0/24".to_owned()]);
+    Box::pin(set_scalar(&admin, "cp", "10.244.1.0/24")).await;
+    server.shutdown().await.unwrap();
+
+    let server = Box::pin(SingleNodeServer::start(config.clone()))
+        .await
+        .expect("an inconsistent local Node must not abort startup");
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let url = server.server_url().to_owned();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    assert!(server.kubelet_addr().is_none(), "no local kubelet endpoint");
+    let lease_before = Box::pin(lease_renew(&admin, "cp")).await;
+    admin
+        .create_typed(&ctx(), &bound_pod("on-cp", "cp"), &CreateOptions::default())
+        .await
+        .unwrap();
+    eventually("PodCIDRInconsistent event on cp", WAIT, || async {
+        let evs = admin
+            .list_typed::<Kube<Event>>(
+                &ctx(),
+                NamespaceScope::Namespaced(NS.to_owned()),
+                &ListOptions::default(),
+            )
+            .await
+            .ok()?;
+        evs.items
+            .iter()
+            .any(|e| {
+                e.0.reason == "PodCIDRInconsistent"
+                    && e.0.involved_object.name == "cp"
+                    && e.0.message.contains("10.244.0.0/24")
+                    && e.0.message.contains("10.244.1.0/24")
+            })
+            .then_some(())
+    })
+    .await;
+
+    // A healthy worker joins; it and a later Node get blocks clear of both
+    // of the local Node's ranges.
+    let agent = Box::pin(start_agent(agent_config(
+        &url,
+        &ca,
+        "w1",
+        &dir,
+        "10.244.2.0/24",
+        0.7,
+    )))
+    .await
+    .unwrap();
+    let w1 = eventually("w1 Ready", WAIT, || node_ready(&admin, "w1")).await;
+    assert_eq!(w1.spec.pod_cidrs, vec!["10.244.2.0/24".to_owned()]);
+    assert_eq!(
+        Box::pin(assigned_block(&admin, "node-later")).await,
+        "10.244.3.0/24"
+    );
+    // Still no local Lease renewal and no attachment of the bound Pod.
+    tokio::time::sleep(LEASE_GRACE).await;
+    assert_eq!(Box::pin(lease_renew(&admin, "cp")).await, lease_before);
+    let p: Kube<Pod> = get(&admin, Some(NS), "on-cp").await.unwrap();
+    assert_eq!(p.0.status.pod_ip, "", "{:?}", p.0.status);
+    assert_ne!(p.0.status.phase, "Running");
+    // The stored local Node is untouched.
+    assert_eq!(
+        Box::pin(pod_cidrs(&admin, "cp")).await,
+        ("10.244.1.0/24".to_owned(), vec!["10.244.0.0/24".to_owned()])
     );
 
+    // The repair the log line names, then a restart: the kubelet is back.
+    Box::pin(set_scalar(&admin, "cp", "10.244.0.0/24")).await;
+    assert!(agent.shutdown().await.is_none(), "agent must exit cleanly");
+    server.shutdown().await.unwrap();
+    let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    eventually("cp Ready after the repair", WAIT, || {
+        node_ready(&admin, "cp")
+    })
+    .await;
+    eventually("cp Lease renewed after the repair", WAIT, || async {
+        let now = lease_renew(&admin, "cp").await;
+        (now.is_some() && now != lease_before).then_some(())
+    })
+    .await;
+    eventually("on-cp Running after the repair", WAIT, || {
+        running_on(&admin, "on-cp")
+    })
+    .await;
+    server.shutdown().await.unwrap();
+}
+
+/// Whether the embedded default network would serve `node`'s block (F-158
+/// [`pinned_block_problem`] over every stored Node, as the watcher runs it).
+///
+/// [`pinned_block_problem`]: rustkube_server_single::node_network::pinned_block_problem
+async fn pinned_problem(admin: &RemoteClient, node: &str, block: &str) -> Option<String> {
+    use rustkube_server_single::node_ipam::{NodeCidrPolicy, parse_pod_cidr};
+    use rustkube_server_single::node_network::{PeerNode, pinned_block_problem};
+    let nodes = admin
+        .list_typed::<Kube<Node>>(&ctx(), NamespaceScope::Cluster, &ListOptions::default())
+        .await
+        .unwrap();
+    let peers: Vec<PeerNode> = nodes
+        .items
+        .iter()
+        .map(|n| PeerNode::from_node(&n.0))
+        .collect();
+    let policy = NodeCidrPolicy::new(parse_pod_cidr("10.244.0.0/16").unwrap(), 24).unwrap();
+    pinned_block_problem(node, block, Some(block), Some(policy), &peers)
+}
+
+/// F-326 D4: occupancy counts EVERY persisted Node, member or not. A
+/// server renamed (and a Node imported) while agent join is off, then
+/// restarted with agent join on, gives its new local Node, a joining worker
+/// and a later Node blocks disjoint from the old local Node's and the
+/// imported one's, and the embedded default network would serve each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn a_rename_and_import_without_join_then_join_keep_blocks_disjoint() {
+    let dir = test_dir("adopt-rename-then-join");
+    let mut joined = join_config(&dir, vec![TOKEN.to_owned()]);
+    joined.storage = rustkube_server_single::StorageMode::Durable;
+    let mut plain = joined.clone();
+    plain.agent_join = None;
+    plain.node_name = "old-cp".to_owned();
+    let server = Box::pin(SingleNodeServer::start(plain.clone()))
+        .await
+        .unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let old = eventually("old-cp Ready", WAIT, || node_ready(&admin, "old-cp")).await;
+    assert_eq!(old.spec.pod_cidrs, vec!["10.244.0.0/24".to_owned()]);
+    admin
+        .create_typed(
+            &ctx(),
+            &list_node("node-imported", "", &["10.244.1.0/24"]),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+
+    // Renamed, still without agent join: neither old Node is a member, both
+    // still occupy their blocks.
+    plain.node_name = "cp".to_owned();
+    let server = Box::pin(SingleNodeServer::start(plain)).await.unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let cp = eventually("cp Ready", WAIT, || node_ready(&admin, "cp")).await;
+    assert_eq!(cp.spec.pod_cidrs, vec!["10.244.2.0/24".to_owned()]);
+    assert_eq!(cp.spec.pod_cidr, "10.244.2.0/24");
+    server.shutdown().await.unwrap();
+
+    // Agent join on: a worker and a later Node get the next free blocks.
+    let server = Box::pin(SingleNodeServer::start(joined)).await.unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let url = server.server_url().to_owned();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    assert_eq!(
+        Box::pin(pod_cidrs(&admin, "cp")).await,
+        ("10.244.2.0/24".to_owned(), vec!["10.244.2.0/24".to_owned()])
+    );
+    let agent = Box::pin(start_agent(agent_config(
+        &url,
+        &ca,
+        "w1",
+        &dir,
+        "10.244.3.0/24",
+        0.7,
+    )))
+    .await
+    .unwrap();
+    let w1 = eventually("w1 Ready", WAIT, || node_ready(&admin, "w1")).await;
+    assert_eq!(w1.spec.pod_cidrs, vec!["10.244.3.0/24".to_owned()]);
+    assert_eq!(
+        Box::pin(assigned_block(&admin, "node-later")).await,
+        "10.244.4.0/24"
+    );
+    for (node, block) in [
+        ("old-cp", "10.244.0.0/24"),
+        ("node-imported", "10.244.1.0/24"),
+        ("cp", "10.244.2.0/24"),
+        ("w1", "10.244.3.0/24"),
+        ("node-later", "10.244.4.0/24"),
+    ] {
+        assert_eq!(
+            Box::pin(pinned_problem(&admin, node, block)).await,
+            None,
+            "{node} {block}"
+        );
+        assert_eq!(
+            Box::pin(pod_cidrs(&admin, node)).await.1,
+            vec![block.to_owned()]
+        );
+    }
     assert!(agent.shutdown().await.is_none(), "agent must exit cleanly");
     server.shutdown().await.unwrap();
 }
