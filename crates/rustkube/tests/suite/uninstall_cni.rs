@@ -1002,3 +1002,27 @@ fn f322_rc16_join_unit_is_the_server_role_everywhere() {
     let e = fx.resolve(Role::All, true).unwrap_err();
     assert!(e.contains("nothing was changed"), "{e}");
 }
+
+#[test]
+fn f342_the_logind_dropin_follows_the_staying_role() {
+    let host = |agent_env: &str| {
+        let mut fx = Fixture::new();
+        fx.server("data-dir: /var/lib/rustkube\ndisable-agent: true\n");
+        fx.agent(Path::new(service::AGENT_DATA_DIR), agent_env);
+        fx
+    };
+    let kept = |fx: &Fixture, role| fx.resolve(role, false).unwrap().0.keep_logind_dropin;
+    let fx = host("");
+    // The agent stays and arms graceful node shutdown (the default): kept.
+    assert!(kept(&fx, Role::Server));
+    // The staying voter runs no node, so nothing arms it: removed.
+    assert!(!kept(&fx, Role::Agent));
+    assert!(!kept(&fx, Role::All));
+    // A staying agent with graceful node shutdown off: removed.
+    let fx = host("RUSTKUBE_AGENT_ARGS=--shutdown-grace-period 0\n");
+    assert!(!kept(&fx, Role::Server));
+    // A server alone: no role stays.
+    let mut fx = Fixture::new();
+    fx.server("data-dir: /var/lib/rustkube\n");
+    assert!(!kept(&fx, Role::Server));
+}
