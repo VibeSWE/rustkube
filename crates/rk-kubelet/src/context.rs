@@ -77,6 +77,11 @@ pub enum WorkerStage {
     Syncing,
     /// Running `preStop` hooks / stopping containers.
     Terminating,
+    /// F-330 r4 (R3-3): containers stopped and network released, but the
+    /// sandbox, log and volume removal is deferred until the pod's final
+    /// outcome is durable: a same-name successor stays gated and
+    /// [`PodRegistry::wait_cleaned_up`] keeps waiting.
+    Stopped,
     /// Containers stopped, sandbox / volumes / network cleaned up.
     Terminated,
 }
