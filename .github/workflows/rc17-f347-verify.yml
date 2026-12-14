@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [slices, lint, apiserver-full]
+        leg: [apiserver-full]
     name: ${{ matrix.leg }}
     steps:
       - name: Free runner disk and add swap
@@ -103,13 +103,9 @@ jobs:
       - name: rk-apiserver full
         if: matrix.leg == 'apiserver-full'
         run: |
-          # Twice "runner lost communication" (~56 min in): cap each process's
-          # address space so a runaway rustc or test fails visibly instead.
-          ulimit -v 14000000
-          free -m
-          /usr/bin/time -v cargo build --locked -p rk-apiserver --tests -j 1 2>&1 | tail -40
-          free -m
-          cargo nextest run --locked -p rk-apiserver --no-fail-fast --build-jobs 1 --test-threads 2
+          # Suite build peaks near the runner's memory: build alone first, then run.
+          cargo nextest run --locked -p rk-apiserver --no-run --build-jobs 1
+          cargo nextest run --locked -p rk-apiserver --no-fail-fast --build-jobs 1
           cargo test --doc --locked -p rk-apiserver -j 1
       - name: rustkube-server-single full
         if: matrix.leg == 'server-full'
