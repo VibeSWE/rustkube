@@ -1709,14 +1709,14 @@ async fn f340_history_survives_a_kubelet_crash_between_release_and_start() {
     h.kubelet.shutdown().await;
 }
 
-/// F-340 fail-safe: the history checkpoint is corrupt when the kubelet
-/// comes back after a power cut and the API status lags. A container whose
-/// history then rests only on the published status is not run again under
-/// `OnFailure` (its last attempt may have completed); it is reported, and
-/// held for good — also after another kubelet restart, which reads a valid
-/// checkpoint again.
+/// F-340 / F340-R3-7: the history checkpoint is corrupt when the kubelet
+/// comes back after a power cut and the API status lags. An `OnFailure`
+/// container whose last attempt then rests only on the published status may
+/// run more than once (upstream at-least-once): its lost attempt restarts,
+/// with a Warning naming the set-aside file; nothing is held, so the pod
+/// reports no `rustkube.io/ContainerHistoryUncertain` condition.
 #[tokio::test(start_paused = true)]
-async fn f340_corrupt_history_fails_safe_and_reports() {
+async fn f340_corrupt_history_restarts_onfailure_work_and_reports() {
     let store = Arc::new(rk_kubelet::checkpoint::CheckpointDir::in_memory());
     let mut cfg = config();
     cfg.checkpoints = Some(Arc::clone(&store));
@@ -1730,18 +1730,29 @@ async fn f340_corrupt_history_fails_safe_and_reports() {
     f340_publish_running(&h, "mixed", "done");
     f340_start_kubelet(&mut h).await;
     wait_until("reported", Duration::from_secs(60), || {
-        h.has_event("ContainerHistoryUnknown", "container done is not run again")
+        h.has_event(
+            "ContainerHistoryUnknown",
+            "restart under their restart policy",
+        ) && h.has_event("ContainerHistoryUnknown", "damaged-")
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    assert!(f340_starts(&h, "done").is_empty(), "{:?}", h.rt.op_names());
-    h.restart_kubelet().await;
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    assert!(f340_starts(&h, "done").is_empty(), "held after a restart");
+    wait_until("done restarted", Duration::from_secs(120), || {
+        !f340_starts(&h, "done").is_empty()
+    })
+    .await;
+    let p = h.pod("mixed").expect("pod");
+    assert!(
+        !p.status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == rk_kubelet::status::HISTORY_CONDITION),
+        "nothing is held: {:?}",
+        p.status.conditions
+    );
     let body = store
         .load(rk_kubelet::prior_checkpoint::PRIOR_FILE)
         .expect("valid again")
-        .expect("held recorded");
+        .expect("history recorded");
     assert!(String::from_utf8_lossy(&body).contains(&uid));
     h.kubelet.shutdown().await;
 }

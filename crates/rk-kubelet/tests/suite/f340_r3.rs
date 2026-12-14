@@ -218,14 +218,15 @@ async fn f340_r2_3_a_newer_completed_attempt_wins_over_an_older_one() {
 }
 
 /// F340-R2-4: the history checkpoint is damaged at kubelet start and the
-/// kubelet crashes after the first recovery write. Neither container of the
-/// uncertain pod (both published running, either may have completed) runs
-/// again after the next start.
+/// kubelet crashes after the first recovery write. Neither one-shot
+/// container of the uncertain `Never` pod (both published running, either
+/// may have completed) runs again after the next start. (Since r4 an
+/// uncertain `OnFailure` container restarts, as upstream: F340-R3-7.)
 #[tokio::test(start_paused = true)]
 async fn f340_r2_4_a_crash_during_recovery_keeps_the_pod_uncertain() {
     let (mut h, store) = durable().await;
     let mut p = pod("pair", vec![container("a"), container("b")]);
-    p.spec.restart_policy = "OnFailure".to_owned();
+    p.spec.restart_policy = "Never".to_owned();
     h.create_pod(&p);
     wait_until("a and b running", Duration::from_secs(30), || {
         running(&h, "pair", "a") && running(&h, "pair", "b")
