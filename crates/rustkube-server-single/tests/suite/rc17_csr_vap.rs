@@ -1211,10 +1211,15 @@ pub(super) const LARGE_MESSAGE_BYTES: usize = 1_560_000;
 /// longest message the server stores, to within 16 bytes: no status write
 /// fits on top of it. Returns the message length.
 pub(super) async fn create_largest_policy(api: &Api, name: &str) -> usize {
+    create_largest_policy_with(api, name, "true").await
+}
+
+/// [`create_largest_policy`] validating `expression`.
+pub(super) async fn create_largest_policy_with(api: &Api, name: &str, expression: &str) -> usize {
     let mut bytes = rk_controller_manager::vapstatus::MAX_OBJECT_BYTES;
     loop {
         let (code, v) =
-            try_create_policy(api, name, DEPLOYMENTS, large_message("true", bytes)).await;
+            try_create_policy(api, name, DEPLOYMENTS, large_message(expression, bytes)).await;
         match code {
             201 => return bytes,
             413 => bytes -= 16,
@@ -1314,4 +1319,225 @@ async fn rc17_fb03f_vap_status_write_decision_is_exact() {
     let v = observed(&api, "rc17-full", generation).await;
     assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
     h.shutdown().await.unwrap();
+}
+
+/// Policy `name`'s `(uid, generation)`.
+pub(super) async fn policy_identity(api: &Api, name: &str) -> (String, i64) {
+    let (code, v) = api.get(&format!("{VAPS}/{name}")).await;
+    assert_eq!(code, 200, "{v}");
+    (
+        v["metadata"]["uid"].as_str().unwrap().to_owned(),
+        v["metadata"]["generation"].as_i64().unwrap(),
+    )
+}
+
+/// Whether the `StatusTooLarge` Event of generation `generation` of the
+/// policy `name` with UID `uid` exists (by its deterministic name).
+pub(super) async fn too_large_event_exists(
+    api: &Api,
+    name: &str,
+    uid: &str,
+    generation: i64,
+) -> bool {
+    let event = rk_controller_manager::vapstatus::too_large_event_name(name, uid, generation);
+    let (code, v) = api
+        .get(&format!("/api/v1/namespaces/default/events/{event}"))
+        .await;
+    assert!(code == 200 || code == 404, "{code} {v}");
+    code == 200
+}
+
+/// Waits for the `StatusTooLarge` Event of policy `name`'s current
+/// generation.
+pub(super) async fn wait_too_large_event(api: &Api, name: &str) {
+    let (uid, generation) = policy_identity(api, name).await;
+    eventually(
+        "the StatusTooLarge Event is recorded",
+        Duration::from_secs(20),
+        || async {
+            too_large_event_exists(api, name, &uid, generation)
+                .await
+                .then_some(())
+        },
+    )
+    .await;
+}
+
+/// Shrinks policy `name` (made by [`create_largest_policy_with`] with an
+/// ill-typed expression; each generation either observed or reported) by 32
+/// message bytes per edit until a generation is observed, and checks that
+/// it was observed by `observedGeneration` alone: the incomplete warning
+/// (over 150 bytes) did not fit. Returns that generation and the policy.
+pub(super) async fn shrink_to_generation_only(
+    api: &Api,
+    name: &str,
+    expression: &str,
+    mut bytes: usize,
+) -> (i64, Value) {
+    loop {
+        let (uid, generation) = policy_identity(api, name).await;
+        let observed_now = eventually(
+            "the generation is observed or reported",
+            Duration::from_secs(20),
+            || async {
+                let (_, v) = api.get(&format!("{VAPS}/{name}")).await;
+                if v["status"]["observedGeneration"] == generation {
+                    return Some(Some(v));
+                }
+                too_large_event_exists(api, name, &uid, generation)
+                    .await
+                    .then_some(None)
+            },
+        )
+        .await;
+        if let Some(v) = observed_now {
+            assert!(
+                v["status"]["typeChecking"].is_null(),
+                "observedGeneration alone: {v}"
+            );
+            return (generation, v);
+        }
+        bytes -= 32;
+        set_validations(api, name, large_message(expression, bytes)).await;
+    }
+}
+
+/// RC16FB-03-H/I on the shipped server, durable storage:
+///
+/// * a policy stored at the object limit gets one `StatusTooLarge` Event
+///   for its generation, still one after a server restart (the restarted
+///   controller retries and finds it delivered); a new generation and a
+///   recreation under the same name (new UID) each get their own;
+/// * a policy whose generation fits only as `observedGeneration` alone is
+///   observed with `typeChecking` absent, and the revisit its own write
+///   triggers (whose result is refused again) records no Event and writes
+///   nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc17_fb03i_too_large_events_are_one_per_policy_instance_and_generation() {
+    let dir = TempDir::new().unwrap();
+    let start = || {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg.enable_controllers = true;
+        SingleNodeServer::start(cfg)
+    };
+    let h = start().await.unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+    let bytes = create_largest_policy(&api, "rc17-ev").await;
+    wait_too_large_event(&api, "rc17-ev").await;
+    let (uid, _) = policy_identity(&api, "rc17-ev").await;
+    assert_eq!(too_large_events(&api, "rc17-ev").await, 1);
+
+    // FB-03-H: observedGeneration alone fits; its own update's revisit is silent.
+    let gen_only_bytes =
+        create_largest_policy_with(&api, "rc17-gen-only", "object.spec.replicas > '1'").await;
+    let (generation, v) = shrink_to_generation_only(
+        &api,
+        "rc17-gen-only",
+        "object.spec.replicas > '1'",
+        gen_only_bytes,
+    )
+    .await;
+    let (gen_uid, _) = policy_identity(&api, "rc17-gen-only").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (_, after) = api.get(&format!("{VAPS}/rc17-gen-only")).await;
+    assert_eq!(
+        after["metadata"]["resourceVersion"], v["metadata"]["resourceVersion"],
+        "{after}"
+    );
+    assert!(after["status"]["typeChecking"].is_null(), "{after}");
+    assert!(!too_large_event_exists(&api, "rc17-gen-only", &gen_uid, generation).await);
+    assert_eq!(status_writes(h.audit(), "rc17-gen-only"), 1);
+    h.shutdown().await.unwrap();
+
+    // Restart: the controller retries both policies; no second Event.
+    let h = start().await.unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+    eventually(
+        "the restarted controller retries",
+        Duration::from_secs(30),
+        || async {
+            (refused_status_writes(h.audit(), "rc17-ev") >= 1
+                && refused_status_writes(h.audit(), "rc17-gen-only") >= 1)
+                .then_some(())
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(too_large_events(&api, "rc17-ev").await, 1);
+    assert!(!too_large_event_exists(&api, "rc17-gen-only", &gen_uid, generation).await);
+    let (_, after) = api.get(&format!("{VAPS}/rc17-gen-only")).await;
+    assert_eq!(
+        after["metadata"]["resourceVersion"], v["metadata"]["resourceVersion"],
+        "{after}"
+    );
+
+    // A new generation (same size) gets its own Event.
+    let body = json!([{"expression": "true", "message": "n".repeat(bytes)}]);
+    assert_eq!(set_validations(&api, "rc17-ev", body).await, 2);
+    wait_too_large_event(&api, "rc17-ev").await;
+    assert!(too_large_event_exists(&api, "rc17-ev", &uid, 1).await);
+    assert_eq!(too_large_events(&api, "rc17-ev").await, 2);
+
+    // Same name, new UID: a fresh Event.
+    let (code, v) = api
+        .write("DELETE", &format!("{VAPS}/rc17-ev"), "application/json", "")
+        .await;
+    assert_eq!(code, 200, "{v}");
+    create_largest_policy(&api, "rc17-ev").await;
+    let (new_uid, new_generation) = policy_identity(&api, "rc17-ev").await;
+    assert_ne!(new_uid, uid);
+    wait_too_large_event(&api, "rc17-ev").await;
+    assert!(too_large_event_exists(&api, "rc17-ev", &new_uid, new_generation).await);
+    assert_eq!(too_large_events(&api, "rc17-ev").await, 3);
+    h.shutdown().await.unwrap();
+}
+
+/// RC16FB-03-H/I in the HA control plane, across two controller takeovers:
+/// the full policy's one Event (recorded before the first transfer) stays
+/// the only one for its UID and generation although every new term
+/// retries the policy; the generation-only policy keeps its
+/// `resourceVersion`, `observedGeneration` and absent `typeChecking`, and
+/// no term reports it.
+pub(super) async fn ha_too_large_events_across_takeovers(
+    apis: &[Api],
+    audits: &[&AuditSink],
+    mut hand_over: impl AsyncFnMut(usize),
+    first: usize,
+) {
+    let api = &apis[first];
+    create_largest_policy(api, "rc17-ha-ev").await;
+    wait_too_large_event(api, "rc17-ha-ev").await;
+    let expr = "object.spec.replicas > '1'";
+    let bytes = create_largest_policy_with(api, "rc17-ha-gen-only", expr).await;
+    let (generation, v) = shrink_to_generation_only(api, "rc17-ha-gen-only", expr, bytes).await;
+    let (uid, _) = policy_identity(api, "rc17-ha-gen-only").await;
+    let rv = v["metadata"]["resourceVersion"].clone();
+    for step in 1..=2 {
+        let holder = (first + step) % apis.len();
+        hand_over(holder).await;
+        eventually(
+            "the new term retries both policies",
+            Duration::from_secs(30),
+            || async {
+                (refused_status_writes(audits[holder], "rc17-ha-ev") >= 1
+                    && refused_status_writes(audits[holder], "rc17-ha-gen-only") >= 1)
+                    .then_some(())
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let api = &apis[holder];
+        assert_eq!(
+            too_large_events(api, "rc17-ha-ev").await,
+            1,
+            "after takeover {step}"
+        );
+        let (_, after) = api.get(&format!("{VAPS}/rc17-ha-gen-only")).await;
+        assert_eq!(after["metadata"]["resourceVersion"], rv, "{after}");
+        assert_eq!(after["status"]["observedGeneration"], generation, "{after}");
+        assert!(after["status"]["typeChecking"].is_null(), "{after}");
+        assert!(!too_large_event_exists(api, "rc17-ha-gen-only", &uid, generation).await);
+        assert_eq!(status_writes(audits[holder], "rc17-ha-gen-only"), 0);
+    }
 }
