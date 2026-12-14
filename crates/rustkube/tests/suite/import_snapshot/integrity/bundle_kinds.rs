@@ -243,3 +243,52 @@ fn sharded_lists_are_refused() {
     ]);
     assert_eq!(code, 0, "{v} {err}");
 }
+
+/// An `apiregistration.k8s.io/v1` APIService.
+fn api_service(name: &str, group: &str, rv: &str) -> Value {
+    json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService",
+        "metadata": {"name": name, "uid": format!("c2000000-0000-4000-8000-0000000000{rv}"),
+            "resourceVersion": rv, "creationTimestamp": "2026-01-02T03:04:05Z"},
+        "spec": {"group": group, "version": "v1beta1", "groupPriorityMinimum": 100,
+            "versionPriority": 100, "insecureSkipTLSVerify": true,
+            "service": {"namespace": "kube-system", "name": "metrics-server", "port": 443}}})
+}
+
+/// RC16FA-06-A: bundle keying and List classification share one resource set, which
+/// includes the opt-in APIService (outside `registry::ALL`): a single APIService and
+/// an `APIServiceList` are keyed (never rejected as unknown, never read as an object),
+/// and whatever the planner then does with them, nothing is rejected.
+#[test]
+fn api_services_and_their_list_are_resources_of_the_bundle() {
+    let root = test_dir("integrity-bundle-apiservice");
+    let list = json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIServiceList",
+        "metadata": {"resourceVersion": "40"},
+        "items": [api_service("v1beta1.custom.metrics.k8s.io", "custom.metrics.k8s.io", "31")]});
+    let docs = [
+        ns_doc(),
+        api_service("v1beta1.metrics.k8s.io", "metrics.k8s.io", "30"),
+        list,
+    ];
+    let p = bundle(&root, "apiservices", &docs);
+    let (code, v, err) = import(&[
+        s(&p),
+        "--data-dir",
+        s(&root.join("dd")),
+        "--format",
+        "bundle",
+        "--dry-run",
+    ]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["rejected"], 0, "{v}");
+    let skipped: Vec<&str> = v["skipped_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|k| k["key"].as_str())
+        .collect();
+    for name in ["v1beta1.metrics.k8s.io", "v1beta1.custom.metrics.k8s.io"] {
+        let key = format!("/registry/apiregistration.k8s.io/apiservices/{name}");
+        let imported = v["resources"]["apiservices.apiregistration.k8s.io"] == 2;
+        assert!(skipped.contains(&key.as_str()) || imported, "{key}: {v}");
+    }
+}

@@ -173,7 +173,8 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
 }
 
-fn items(data: &[u8]) -> Result<Items, Error> {
+/// The flattened items and the bundle's [`Kinds`] (which also key its custom resources).
+fn items(data: &[u8]) -> Result<(Items, Kinds), Error> {
     let mut out = Items {
         items: Vec::new(),
         collection_rv: 0,
@@ -200,7 +201,7 @@ fn items(data: &[u8]) -> Result<Items, Error> {
             "no objects in any document (an empty or truncated export): nothing to import",
         ));
     }
-    Ok(out)
+    Ok((out, kinds))
 }
 
 /// Checks one `List`'s metadata; returns its collection revision. Fail-closed
@@ -259,12 +260,16 @@ fn check_list(o: &serde_json::Map<String, Value>) -> Result<Option<u64>, Error> 
 /// `(group, kind)` pairs.
 type GroupKinds = BTreeSet<(String, String)>;
 
-/// The served built-in resources (plus CustomResourceDefinitions themselves).
-fn builtin_defs() -> impl Iterator<Item = &'static ResourceDef> {
+/// RC16FA-06-A / RC16FA-04-C: the built-in resources a migration carries — one set for
+/// bundle keying, `List` classification and the planner's fidelity checks: every
+/// served resource (`registry::ALL`), CustomResourceDefinitions and the opt-in
+/// aggregation `APIService` (both outside `ALL`). A bundle's own CRDs add to it
+/// ([`Kinds`]).
+pub fn migration_resources() -> impl Iterator<Item = &'static ResourceDef> + Clone {
     registry::ALL
         .iter()
         .copied()
-        .chain([&registry::CUSTOMRESOURCEDEFINITIONS])
+        .chain([&registry::CUSTOMRESOURCEDEFINITIONS, &registry::APISERVICES])
 }
 
 /// The `(group, kind)` of `o`.
@@ -281,10 +286,12 @@ fn group_kind(o: &Map<String, Value>) -> (&str, &str) {
 /// custom resource is never read as a `List` envelope because of its kind's name or an
 /// `items` field. Lists are `List`, the built-in registry's list kinds and the
 /// `listKind` of every CustomResourceDefinition in the bundle (collected first, from
-/// any document order); objects are the built-in kinds and the bundled CRDs' kinds.
+/// any document order); objects are the built-in kinds and the bundled CRDs' kinds
+/// ([`migration_resources`] plus the bundle's CRDs, which also key its custom
+/// resources).
 #[derive(Default)]
 struct Kinds {
-    crd_objects: GroupKinds,
+    crds: CrdKinds,
     crd_lists: GroupKinds,
 }
 
@@ -315,12 +322,14 @@ impl Kinds {
                         "" => format!("{kind}List"),
                         l => l.to_owned(),
                     };
+                    let plural = str_at(v, &["spec", "names", "plural"]).to_owned();
+                    let namespaced = str_at(v, &["spec", "scope"]) == "Namespaced";
                     self.crd_lists.insert((group.clone(), list));
-                    self.crd_objects.insert((group, kind));
+                    self.crds.insert((group, kind), (plural, namespaced));
                 }
                 let (g, k) = group_kind(o);
                 let builtin_list =
-                    k == "List" || builtin_defs().any(|d| d.group == g && d.list_kind == k);
+                    k == "List" || migration_resources().any(|d| d.group == g && d.list_kind == k);
                 if let (true, Some(Value::Array(a))) = (builtin_list, o.get("items")) {
                     a.iter().for_each(|d| self.scan(d, depth + 1));
                 }
@@ -335,10 +344,10 @@ impl Kinds {
         let (g, k) = group_kind(o);
         let key = (g.to_owned(), k.to_owned());
         let list = k == "List"
-            || builtin_defs().any(|d| d.group == g && d.list_kind == k)
+            || migration_resources().any(|d| d.group == g && d.list_kind == k)
             || self.crd_lists.contains(&key);
-        let object =
-            builtin_defs().any(|d| d.group == g && d.kind == k) || self.crd_objects.contains(&key);
+        let object = migration_resources().any(|d| d.group == g && d.kind == k)
+            || self.crds.contains_key(&key);
         if list && object {
             return Err(incomplete(format!(
                 "kind `{k}` of group `{g}` names both a list and an object kind (built-in or \
@@ -408,23 +417,6 @@ fn flatten(doc: Value, kinds: &Kinds, out: &mut Items, depth: usize) -> Result<(
     Ok(())
 }
 
-fn crd_kinds(items: &[Value]) -> CrdKinds {
-    let mut m = CrdKinds::new();
-    for it in items {
-        if str_at(it, &["kind"]) != "CustomResourceDefinition"
-            || str_at(it, &["apiVersion"]) != "apiextensions.k8s.io/v1"
-        {
-            continue;
-        }
-        let group = str_at(it, &["spec", "group"]).to_owned();
-        let kind = str_at(it, &["spec", "names", "kind"]).to_owned();
-        let plural = str_at(it, &["spec", "names", "plural"]).to_owned();
-        let namespaced = str_at(it, &["spec", "scope"]) == "Namespaced";
-        m.insert((group, kind), (plural, namespaced));
-    }
-    m
-}
-
 fn builtin(api_version: &str, kind: &str) -> Option<&'static ResourceDef> {
     // `kubectl get hpa -o json` prints upstream's `autoscaling/v2` (its storage and
     // preferred version); the planner converts it to the served `autoscaling/v1`.
@@ -439,15 +431,11 @@ fn builtin(api_version: &str, kind: &str) -> Option<&'static ResourceDef> {
     {
         return Some(&registry::CLUSTERTRUSTBUNDLES);
     }
-    registry::ALL
-        .iter()
-        .copied()
-        .chain([&registry::CUSTOMRESOURCEDEFINITIONS])
-        .find(|d| d.kind == kind && d.api_version() == api_version)
+    migration_resources().find(|d| d.kind == kind && d.api_version() == api_version)
 }
 
 /// The upstream storage key of `item`.
-fn key_of(item: &Value, crds: &CrdKinds) -> Result<String, String> {
+fn key_of(item: &Value, kinds: &Kinds) -> Result<String, String> {
     let av = str_at(item, &["apiVersion"]);
     let kind = str_at(item, &["kind"]);
     let name = str_at(item, &["metadata", "name"]);
@@ -464,7 +452,7 @@ fn key_of(item: &Value, crds: &CrdKinds) -> Result<String, String> {
         return Ok(def.key(ns, name));
     }
     let (group, _) = split_api_version(av);
-    let Some((plural, namespaced)) = crds.get(&(group.to_owned(), kind.to_owned())) else {
+    let Some((plural, namespaced)) = kinds.crds.get(&(group.to_owned(), kind.to_owned())) else {
         return Err(format!(
             "no served built-in resource or bundled CustomResourceDefinition for {av} {kind}"
         ));
@@ -483,17 +471,19 @@ fn key_of(item: &Value, crds: &CrdKinds) -> Result<String, String> {
 
 /// Reads a JSON bundle into upstream-keyed source entries.
 pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
-    let Items {
-        items,
-        collection_rv,
-    } = items(data)?;
-    let crds = crd_kinds(&items);
+    let (
+        Items {
+            items,
+            collection_rv,
+        },
+        kinds,
+    ) = items(data)?;
     let mut kvs: BTreeMap<String, SourceKv> = BTreeMap::new();
     let mut rejects = Vec::new();
     let mut unversioned = Vec::new();
     let mut head: u64 = 0;
     for mut item in items {
-        let key = match key_of(&item, &crds) {
+        let key = match key_of(&item, &kinds) {
             Ok(k) => k,
             Err(reason) => {
                 rejects.push(SourceReject {
