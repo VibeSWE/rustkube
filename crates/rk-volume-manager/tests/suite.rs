@@ -2125,9 +2125,12 @@ async fn reconstructed_alias_publication_is_never_overwritten() {
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Timeout);
     let key = UniqueVolumeName::csi("al.csi", "h");
+    // Round 4: a recovered publication is not re-verified (republished)
+    // at a directory the pod no longer wants, so it never reads as
+    // `Published`.
     assert_eq!(
         mgr.volume_status(&key).unwrap().pods.get(&p),
-        Some(&PodMountState::Published)
+        Some(&PodMountState::Publishing)
     );
     assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 1, "no publish yet");
     assert!(mounts.0.mount_points().contains(&alias_target));
@@ -4205,7 +4208,9 @@ fn local_policy_pod(name: &str, gid: u32) -> PodVolumes {
 /// (`GetMountRefs`), not records. After a reboot (journals left, mounts
 /// gone) the first re-publication applies ownership again and the second
 /// one, seeing the first mounted, does not. A restart without a reboot
-/// re-publishes nothing, so a running pod's files are never re-owned.
+/// re-publishes each live publication (round 4: upstream re-runs `SetUp`
+/// after reconstruction) without any ownership change, so a running pod's
+/// files are never re-owned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_volume_ownership_counts_live_mounts_across_restart_and_reboot() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -4229,7 +4234,7 @@ async fn local_volume_ownership_counts_live_mounts_across_restart_and_reboot() {
     assert_eq!(child_mode(&tb), 0o600, "shared");
     drop(mgr1);
 
-    // Restart (mounts stay): nothing is re-published or re-owned.
+    // Restart (mounts stay): re-published, never re-owned.
     let private = ta.join("private");
     std::fs::write(&private, b"x").unwrap();
     std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -4239,7 +4244,7 @@ async fn local_volume_ownership_counts_live_mounts_across_restart_and_reboot() {
     mgr2.add_pod(&local_policy_pod("b", gid)).unwrap();
     mgr2.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
     mgr2.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
-    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 2, "no re-publish");
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 4, "one republish each");
     assert_eq!(
         std::fs::metadata(&private).unwrap().permissions().mode() & 0o777,
         0o600
@@ -4262,4 +4267,160 @@ async fn local_volume_ownership_counts_live_mounts_across_restart_and_reboot() {
         "after a reboot exactly the first re-publication applies ownership \
          (stale journals are not mount references)"
     );
+}
+
+// ------------------------------------------------------------------ rc17 audit2 round 4
+
+/// A `local`-policy pod (fsGroup `gid`) of volume `own.csi` / `handle`.
+fn local_policy_pod_of(name: &str, handle: &str, gid: u32) -> PodVolumes {
+    let mut c = csi_spec("own.csi", handle, &format!("pv-{handle}"));
+    c.fs_group_policy = FsGroupPolicy::LocalVolume;
+    let mut p = pod(name).with_volume("data", VolumeSpec::Csi(c));
+    p.fs_group = Some(gid);
+    p
+}
+
+/// Rewrites the publication journal in `dir` as an interrupted first bind:
+/// `pending`, ownership still owed (as written before `NodePublishVolume`).
+fn interrupt_publication(dir: &Path) {
+    let file = dir.join("vol_data.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("\"rkState\":\"complete\""), "{text}");
+    let text = text.replace(
+        "\"rkState\":\"complete\"",
+        "\"rkState\":\"pending\",\"rkOwnershipOwed\":true",
+    );
+    std::fs::write(&file, text).unwrap();
+}
+
+fn set_mode(p: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn mode_of(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+/// rc17 audit2 RC16FC-05-H: a crash after an adopted `local` volume's
+/// first bind is live but before (`during == false`) or during its owed
+/// fsGroup walk leaves a `pending` journal with ownership owed and an
+/// unresolved mount. The retry finishes the walk over every file (private
+/// children included) before the pod is released: its own pending bind is
+/// never mistaken for another user. A second pod that only arrives once
+/// the first is mounted is a verified live user: it never walks again.
+async fn interrupted_local_walk_is_finished_on_retry(during: bool) {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let gid = std::fs::metadata(tmp.path()).unwrap().gid();
+    let mounts = FakeMounts::default();
+    let d = owning_driver("own.csi", &mounts);
+    let backend = in_process(&[&d]);
+    let (a, b) = (uid("a"), uid("b"));
+    let mgr1 = manager(&root, backend.clone(), &mounts);
+    mgr1.add_pod(&local_policy_pod_of("a", "h-int", gid))
+        .unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let ta = mgr1.paths().csi_publish_target(&a, "pv-h-int");
+    drop(mgr1);
+
+    // The crash: the bind is live, the walk owed (not started, or only
+    // part done: `child` owned, `private` not yet).
+    interrupt_publication(ta.parent().unwrap());
+    let private = ta.join("private");
+    std::fs::write(&private, b"x").unwrap();
+    set_mode(&private, 0o600);
+    set_mode(&ta.join("child"), if during { 0o660 } else { 0o600 });
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    mgr2.reconstruct().await.unwrap();
+    mgr2.add_pod(&local_policy_pod_of("a", "h-int", gid))
+        .unwrap();
+    mgr2.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    assert_eq!(
+        (mode_of(&ta.join("child")), mode_of(&private)),
+        (0o660, 0o660),
+        "the owed walk was skipped (its own pending bind counted as sharing)"
+    );
+    let journal = std::fs::read_to_string(ta.parent().unwrap().join("vol_data.json")).unwrap();
+    assert!(journal.contains("\"rkState\":\"complete\""), "{journal}");
+    assert!(!journal.contains("rkOwnershipOwed"), "{journal}");
+
+    mgr2.add_pod(&local_policy_pod_of("b", "h-int", gid))
+        .unwrap();
+    mgr2.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
+    let tb = mgr2.paths().csi_publish_target(&b, "pv-h-int");
+    assert_eq!(mode_of(&tb.join("child")), 0o600, "b walked a live volume");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_walk_interrupted_before_it_started_is_finished_on_retry() {
+    interrupted_local_walk_is_finished_on_retry(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_walk_interrupted_midway_is_finished_on_retry() {
+    interrupted_local_walk_is_finished_on_retry(true).await;
+}
+
+/// rc17 audit2 RC16FC-05-H: while an unattributed mount that may be
+/// another use of the volume (a live mount in another pod's CSI volume
+/// directory, no journal) is present, an owed walk is never finalized:
+/// the publication is held (`pending`, still owed, the pod not released)
+/// and nothing is re-owned. Once that mount is gone the retry finishes the
+/// walk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owed_local_walk_is_held_while_an_unattributed_mount_may_share_the_volume() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let gid = std::fs::metadata(tmp.path()).unwrap().gid();
+    let mounts = FakeMounts::default();
+    let d = owning_driver("own.csi", &mounts);
+    let backend = in_process(&[&d]);
+    let a = uid("a");
+    let mgr1 = manager(&root, backend.clone(), &mounts);
+    mgr1.add_pod(&local_policy_pod_of("a", "h-unc", gid))
+        .unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let ta = mgr1.paths().csi_publish_target(&a, "pv-h-unc");
+    let stray = mgr1.paths().csi_publish_target(&uid("x"), "pv-stray");
+    drop(mgr1);
+    interrupt_publication(ta.parent().unwrap());
+    set_mode(&ta.join("child"), 0o600);
+    std::fs::create_dir_all(&stray).unwrap();
+    mounts.0.insert(&stray);
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    mgr2.reconstruct().await.unwrap();
+    mgr2.add_pod(&local_policy_pod_of("a", "h-unc", gid))
+        .unwrap();
+    let key = UniqueVolumeName::csi("own.csi", "h-unc");
+    wait_until("the owed walk held", || {
+        last_error_contains(&mgr2, &key, "owed but held")
+    })
+    .await;
+    assert_ne!(mgr2.mount_state(&a, "data"), MountState::Published);
+    assert_eq!(
+        mode_of(&ta.join("child")),
+        0o600,
+        "walked under uncertainty"
+    );
+    let journal = std::fs::read_to_string(ta.parent().unwrap().join("vol_data.json")).unwrap();
+    assert!(
+        journal.contains("\"rkState\":\"pending\""),
+        "finalized: {journal}"
+    );
+
+    // The stray mount goes away: the retry finishes the walk.
+    mounts.0.apply(&MountEvent::Unpublished {
+        volume_id: String::new(),
+        path: stray.to_string_lossy().into_owned(),
+    });
+    mgr2.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    assert_eq!(mode_of(&ta.join("child")), 0o660);
+    let journal = std::fs::read_to_string(ta.parent().unwrap().join("vol_data.json")).unwrap();
+    assert!(journal.contains("\"rkState\":\"complete\""), "{journal}");
 }
