@@ -2338,7 +2338,12 @@ struct ExecOutput {
 /// most [`OUTPUT_GRACE`]) or `timeout` elapses. Nothing outlives the call.
 fn collect_exec(pidfd: &OwnedFd, mut pipes: [Option<OwnedFd>; 2], timeout: Duration) -> ExecOutput {
     use rustix::event::{PollFd, PollFlags};
-    let mut deadline = Instant::now() + timeout;
+    // F-332: `timeout` derives from user-set grace / probe seconds; an
+    // unrepresentable deadline is "no deadline" (poll waits ≤ i32::MAX ms).
+    let start = Instant::now();
+    let mut deadline = start
+        .checked_add(timeout)
+        .unwrap_or_else(|| start + Duration::from_secs(30 * 365 * 86_400));
     let mut out = ExecOutput {
         exited: false,
         streams: [Vec::new(), Vec::new()],

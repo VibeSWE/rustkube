@@ -1278,8 +1278,11 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             .create_token(ctx, ns, sa, &req, &CreateOptions::default())
             .await
             .map_err(|e| Error::api("create serviceaccount token", e))?;
-        let expires = time_to_system(&resp.0.status.expiration_timestamp)
-            .unwrap_or_else(|| now + Duration::from_secs(u64::try_from(exp).unwrap_or(0)));
+        let expires = time_to_system(&resp.0.status.expiration_timestamp).unwrap_or_else(|| {
+            // F-332: never `SystemTime + Duration` on a user-set value.
+            now.checked_add(Duration::from_secs(u64::try_from(exp).unwrap_or(0)))
+                .unwrap_or(now)
+        });
         out.token_lifetimes.insert(
             key.clone(),
             TokenLifetime {

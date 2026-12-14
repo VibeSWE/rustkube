@@ -2021,8 +2021,12 @@ async fn bootstrap_identity_verdict<C: RkClient>(
                 .to_owned(),
         ));
     }
-    let validity =
-        i64::try_from((issued_validity(csr, cfg) + CLAIM_SLACK).as_secs()).unwrap_or(i64::MAX);
+    let validity = i64::try_from(
+        issued_validity(csr, cfg)
+            .saturating_add(CLAIM_SLACK)
+            .as_secs(),
+    )
+    .unwrap_or(i64::MAX);
     let expires_at = now.saturating_add(validity);
     let key_hex = request_public_key_hex(csr);
     match acquire_claim_with_key(
