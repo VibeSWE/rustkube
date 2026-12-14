@@ -2869,3 +2869,127 @@ async fn ha_follower_watch_from_rv_survives_large_overwrites() {
     let modified = events.iter().filter(|e| e["type"] == "MODIFIED").count();
     assert_eq!(modified, 5, "follower watch from rv {rv}");
 }
+
+/// F-320 r6 (audit2 R5-4, R5-5): HA voters install the operational WARN sink
+/// in the startup they share with a single node. Voters 2 and 3 run the
+/// shipped binary in their own processes; voter 1 runs in this process only
+/// to seed, through its store, a stored CRD whose CEL rule does not compile
+/// (an rc16 shape the server refuses to serve). A `count/events: 0` quota
+/// makes the refusal's Event write fail. Each separate voter's stderr then
+/// carries the `crd_not_served` and `crd_not_served_event_failed` WARN
+/// lines, and neither contains the sentinel in the rule, default and enum.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn f320_r6_ha_voters_warn_on_refused_crds_and_failed_events() {
+    use rk_store_api::{KvStore as _, TxnRequest};
+    use rustkube_server_single::cli::{Command as Cli, parse_args};
+
+    use crate::f320_int_or_string_crd::{LEGACY_GROUP, storage_bytes, stored_crd, valid_schema};
+
+    let sentinel = "rk-sentinel-5f3c9";
+    let mut cluster = HaCluster::prepare(|_root, key| vec!["--kms-key-file".into(), key.into()]);
+    for id in [2u64, 3] {
+        let child =
+            cluster.spawn_voter_logged(id, &cluster.kms_args, &[], &format!("f320-voter-{id}"));
+        cluster.procs.insert(id, child);
+    }
+    let args: Vec<String> = cluster
+        .voter_command(1, &cluster.kms_args)
+        .get_args()
+        .map(|a| a.to_str().unwrap().to_owned())
+        .collect();
+    let Ok(Cli::RunSingleNode(cfg)) = parse_args(&args) else {
+        panic!("voter 1 arguments: {args:?}");
+    };
+    let h1 = Box::pin(ControlPlaneServer::start(*cfg)).await.unwrap();
+    let (kc, _leader) = ready_cluster(&cluster).await;
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let quota = json!({"apiVersion": "v1", "kind": "ResourceQuota",
+        "metadata": {"name": "f320-no-events"}, "spec": {"hard": {"count/events": "0"}}});
+    let (code, _, body) = https_call(
+        cluster.api_addrs[&1],
+        "POST",
+        "/api/v1/namespaces/default/resourcequotas",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(quota.to_string().as_bytes()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "{body}");
+
+    let schema = json!({"type": "object", "properties": {"spec": {"type": "object",
+        "x-kubernetes-validations": [{"rule": format!("self.p == '{sentinel}' &&"),
+            "message": sentinel}],
+        "properties": {"p": {"type": "string", "default": sentinel, "enum": [sentinel]}}}}});
+    let crd = stored_crd("hasentinels", "HaSentinel", &schema, &valid_schema());
+    let name = format!("hasentinels.{LEGACY_GROUP}");
+    let key = format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{name}");
+    let bytes = storage_bytes(&crd);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match h1
+            .store()
+            .txn(TxnRequest::put(key.clone(), bytes.clone()))
+            .await
+        {
+            Ok(rk_store_api::TxnOutcome::Committed { .. }) => break,
+            other => {
+                assert!(Instant::now() < deadline, "seed: {other:?}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    let lines = |id: u64| cluster.log(&format!("f320-voter-{id}"), "err");
+    let has = |text: &str, event: &str| {
+        text.lines().any(|l| {
+            l.contains("component=crd-controller")
+                && l.contains(&format!("event={event} "))
+                && l.contains(&format!("crd={name}"))
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for id in [2u64, 3] {
+        loop {
+            let text = lines(id);
+            if has(&text, "crd_not_served") && has(&text, "crd_not_served_event_failed") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "voter {id}: no refusal WARN lines:\n{text}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    for id in [2u64, 3] {
+        let text = lines(id);
+        let refusal = text
+            .lines()
+            .find(|l| l.contains("event=crd_not_served ") && l.contains(&format!("crd={name}")))
+            .unwrap_or_default();
+        assert!(
+            refusal.contains("x-kubernetes-validations[0].rule: Invalid value"),
+            "voter {id}: {refusal}"
+        );
+        assert!(!text.contains(sentinel), "voter {id} stderr:\n{text}");
+    }
+    let (code, _, body) = https_call(
+        cluster.api_addrs[&2],
+        "GET",
+        &format!("/apis/{LEGACY_GROUP}/v1/namespaces/default/hasentinels"),
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 404, "refused CRD is not served: {body}");
+    for id in [2u64, 3] {
+        cluster.kill_node(id);
+    }
+    Box::pin(h1.shutdown()).await.unwrap();
+}
