@@ -12,7 +12,11 @@
 //! * A2-04: every repeated `dryRun=All` stays in the decoded list.
 //!
 //! Each is checked through mutating + validating webhook bodies and a
-//! `ValidatingAdmissionPolicy` decision. A child of [`super`].
+//! `ValidatingAdmissionPolicy` decision. A child of [`super`]; [`r3`] holds
+//! the round-2 regressions.
+
+#[path = "admission_options_r3.rs"]
+mod r3;
 
 use super::*;
 
