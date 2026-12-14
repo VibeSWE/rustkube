@@ -3598,11 +3598,14 @@ impl<S: KvStore> ApiPipeline<S> {
         // F-308: lost delete races retry until the request deadline.
         let mut budget = PatchRetry::new();
         while budget.next_round().await {
-            let Some((key, entry)) = self
-                .fetch_entry::<K>(ns, name)
-                .await
-                .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
-            else {
+            let read = match st.flow.take_read() {
+                Some(read) => read,
+                None => self
+                    .fetch_entry::<K>(ns, name)
+                    .await
+                    .map_err(|e| ApiError::store(qr::<K>(), name, &e))?,
+            };
+            let Some((key, entry)) = read else {
                 return st.gone(name);
             };
             let obj = match self.decode_stored_for_read::<K>(&entry) {
@@ -3721,13 +3724,7 @@ impl<S: KvStore> ApiPipeline<S> {
                         return Ok(None);
                     }
                 }
-                let out = self
-                    .start_terminating(r.name, key, entry, obj, r.opts, r.w)
-                    .await?;
-                if out.is_none() {
-                    st.flow.write_conflict();
-                }
-                Ok(out)
+                self.start_terminating(r, key, entry, obj, st).await
             }
         }
     }
@@ -3790,11 +3787,18 @@ impl<S: KvStore> ApiPipeline<S> {
         } else {
             let rewrite =
                 self.write_deletion_rewrite(r.ns, r.name, key, entry, &mut obj, stored.as_ref());
-            let Some(done) = Box::pin(rewrite).await? else {
+            let Some((rev, recount)) = Box::pin(rewrite).await? else {
                 st.flow.write_conflict();
                 return Ok(None);
             };
-            done
+            if rev != entry.mod_rev {
+                (rev, recount)
+            } else if let Some(rev) = self.confirm_unchanged(r, entry, st).await? {
+                // Nothing written (the stored bytes already hold it).
+                (rev, recount)
+            } else {
+                return Ok(None);
+            }
         };
         obj.meta_mut().resource_version = rv_string(rev);
         if pending_finalizers || plan.grace > 0 {
@@ -3932,33 +3936,31 @@ impl<S: KvStore> ApiPipeline<S> {
     /// `obj`: an existing `deletionTimestamp` and finalizers are kept
     /// ([`ApiKind::start_terminating`]), never removed from storage here. A
     /// byte-identical result (a retry finding nothing left to change) is not
-    /// written and keeps the fetched revision (`etcd3/store.go:555-585`).
-    /// `Ok(None)` = CAS race (the same callback runs on the fresh object).
+    /// written (`etcd3/store.go:555-585`, [`Self::confirm_unchanged`]).
+    /// `Ok(None)` = read again (a CAS race: the same callback runs on the
+    /// fresh object).
     async fn start_terminating<K: ApiKind>(
         &self,
-        name: &str,
+        r: DeleteReq<'_, '_>,
         key: &str,
         entry: &KvEntry,
         mut obj: K,
-        opts: &DeleteOptions,
-        w: &WriteOpts<'_>,
+        st: &mut NamedDelete<K>,
     ) -> ApiResult<Option<DeleteOutcome<K>>> {
         obj.start_terminating(self.now());
-        apply_gc_finalizers(obj.meta_mut(), opts, K::GC_POLICY);
-        if !w.dry_run {
+        apply_gc_finalizers(obj.meta_mut(), r.opts, K::GC_POLICY);
+        if !r.w.dry_run {
             let value = encode_stored(&mut obj)?;
             let rev = if self.cfg.elide_noop_updates && value == entry.value {
-                entry.mod_rev
+                let Some(rev) = self.confirm_unchanged(r, entry, st).await? else {
+                    return Ok(None);
+                };
+                rev
             } else {
-                let Some(rev) = self
-                    .write::<K>(
-                        name,
-                        key,
-                        ExpectRev::Exact(entry.mod_rev),
-                        self.put_op::<K>(value),
-                    )
-                    .await?
-                else {
+                let put = self.put_op::<K>(value);
+                let expect = ExpectRev::Exact(entry.mod_rev);
+                let Some(rev) = self.write::<K>(r.name, key, expect, put).await? else {
+                    st.flow.write_conflict();
                     return Ok(None);
                 };
                 rev
@@ -3967,6 +3969,34 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         obj.stamp_type_meta();
         Ok(Some(DeleteOutcome::Pending(obj)))
+    }
+
+    /// A named DELETE's update that wrote nothing on `entry`, its result
+    /// equal to the stored bytes (`etcd3/store.go:562-585`): the revision
+    /// that result stands at, or `None` to read again. On a suggested state
+    /// storage is read again ([`DeleteFlow::confirm_unchanged`]): the same
+    /// bytes, the result stands at the revision read; changed or gone, the
+    /// update runs again on that read ([`DeleteFlow::restart_on`]).
+    async fn confirm_unchanged<K: ApiKind>(
+        &self,
+        r: DeleteReq<'_, '_>,
+        entry: &KvEntry,
+        st: &mut NamedDelete<K>,
+    ) -> ApiResult<Option<Revision>> {
+        if !st.flow.confirm_unchanged() {
+            return Ok(Some(entry.mod_rev));
+        }
+        let read = self
+            .fetch_entry::<K>(r.ns, r.name)
+            .await
+            .map_err(|e| ApiError::store(qr::<K>(), r.name, &e))?;
+        match read {
+            Some((_, fresh)) if fresh.value == entry.value => Ok(Some(fresh.mod_rev)),
+            read => {
+                st.flow.restart_on(read);
+                Ok(None)
+            }
+        }
     }
 
     /// `Storage.Delete` (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:371-470`
@@ -5717,8 +5747,8 @@ pub(crate) fn before_delete<K: ApiKind>(
 
 /// The per-request state of a named DELETE across rounds.
 struct NamedDelete<K> {
-    /// The storage state machine.
-    flow: DeleteFlow<K>,
+    /// The storage state machine (a read: storage key and entry).
+    flow: DeleteFlow<K, (String, KvEntry)>,
     /// The shared options' `gracePeriodSeconds` as `rest.BeforeDelete` left
     /// them (the client's own until then).
     grace: Option<i64>,
@@ -5753,7 +5783,6 @@ impl<K: ApiKind> NamedDelete<K> {
             Begin::Run => {}
             Begin::Fail(e) => return Err(e),
             Begin::AlreadyDeleting(first) => return Ok(Round::Done(pending_outcome(first))),
-            Begin::Unfilled => return Ok(Round::Done(unfilled_outcome())),
         }
         if let Err(e) = self.check(obj, opts, key) {
             self.flow.failed(rev, e)?;
