@@ -502,6 +502,7 @@ mod tests {
         assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
         assert!(on_disk().contains(r#""rkState":"tearingDown""#));
         // A mount requirement, once proven, survives a mountless completion.
+        VolData::set_stage_complete(tmp.path(), true, None).unwrap();
         VolData::set_stage_complete(tmp.path(), false, None).unwrap();
         let back = VolData::load(tmp.path()).unwrap().unwrap();
         assert!(back.stage_mount_required && !back.stage_mounted);

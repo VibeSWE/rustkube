@@ -310,6 +310,13 @@ pub struct ActualVolume {
     /// and its publications are never torn down while the stage may
     /// still be there.
     pub(crate) unrecorded: Option<String>,
+    /// Pods removed while they were this stage's last user, held "not yet
+    /// unmounted" until the stage is unstaged and cleaned up, so the
+    /// kubelet's pod teardown still covers the device unmount (historic
+    /// P1-1b). In memory only: never journaled, never an owner (it never
+    /// holds or delays the unstage, rc17 audit2 r8 S1), and dropped as soon
+    /// as any pod wants the volume again.
+    pub(crate) releasing: BTreeSet<PodUid>,
     /// Last operation error.
     pub last_error: Option<String>,
     /// Consecutive failed operations.
@@ -334,6 +341,7 @@ impl ActualVolume {
             stage_mounted: None,
             stage_root: None,
             unrecorded: None,
+            releasing: BTreeSet::new(),
             last_error: None,
             failures: 0,
         }
@@ -459,10 +467,14 @@ impl ActualStateOfWorld {
 
     /// Whether any actual state still pins `pod`: a publication of it in
     /// any state (each backed by its pod journal, which is what attributes
-    /// a stage to the pod: rc17 audit2 r8 S1).
+    /// a stage to the pod: rc17 audit2 r8 S1), or a stage it was the last
+    /// user of that is not unstaged yet ([`ActualVolume::releasing`]).
     #[must_use]
     pub fn pod_has_volumes(&self, pod: &PodUid) -> bool {
-        self.volumes.values().any(|v| v.holds_pod(pod))
+        self.volumes.values().any(|v| {
+            v.holds_pod(pod)
+                || (v.global != GlobalMountState::NotStaged && v.releasing.contains(pod))
+        })
     }
 
     /// Mount state of `pod`'s volume `key`.
@@ -483,6 +495,12 @@ impl ActualStateOfWorld {
             };
         }
         if !desired {
+            if v.global != GlobalMountState::NotStaged && v.releasing.contains(pod) {
+                return match v.global {
+                    GlobalMountState::Staging => MountState::Staging,
+                    _ => MountState::Unstaging,
+                };
+            }
             return MountState::TornDown;
         }
         match v.global {

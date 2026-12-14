@@ -931,6 +931,7 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
             v.stage_mounted = None;
             v.stage_root = None;
             v.unrecorded = None;
+            v.releasing.clear();
         }
         (Op::Restore { .. }, Ok(Outcome::StageLost)) => {
             // Nothing left to attribute: the record stays absent (cleanup
@@ -3663,6 +3664,13 @@ impl<B: VolumeBackend> VolumeManager<B> {
         }
         let touched = st.dsw.add_pod(pod)?;
         st.released.remove(&pod.uid);
+        // The stage is wanted again: whoever waited for its unstage is
+        // released ([`ActualVolume::releasing`]).
+        for key in &touched {
+            if let Some(v) = st.asw.volume_mut(key) {
+                v.releasing.clear();
+            }
+        }
         desires_changed(&self.shared, &mut st, &touched);
         mark_remount_required(&mut st, &pod.uid, &touched);
         // A kubelet sync makes the pod's held publish targets eligible at
@@ -3840,7 +3848,24 @@ impl<B: VolumeBackend> VolumeManager<B> {
             .map(|(k, _)| k.clone())
             .collect();
         desires_changed(&self.shared, &mut st, &keys);
-        let State { released, asw, .. } = &mut *st;
+        let State {
+            released, asw, dsw, ..
+        } = &mut *st;
+        // The last user of a stage stays "not yet unmounted" until the
+        // stage's unstage and cleanup succeed ([`ActualVolume::releasing`]):
+        // never an owner, so nothing here holds the unstage.
+        for key in keys.iter().chain(&extra) {
+            let Some(v) = asw.volume_mut(key) else {
+                continue;
+            };
+            let staged = v.csi.as_ref().is_some_and(|c| !c.ephemeral)
+                && v.global != GlobalMountState::NotStaged;
+            let others = dsw.volume(key).is_some_and(|d| !d.pods.is_empty())
+                || v.publications().any(|(p, _)| p != pod);
+            if staged && !others {
+                v.releasing.insert(pod.clone());
+            }
+        }
         released.retain(|p| asw.pod_has_volumes(p));
         if !extra.is_empty() {
             released.insert(pod.clone());
@@ -3853,9 +3878,11 @@ impl<B: VolumeBackend> VolumeManager<B> {
     }
 
     /// `true` once every volume of `pod` is fully torn down: no publication
-    /// in any state (including uncertain), no association with a global
-    /// stage that is still in flight or awaiting / retrying its last-consumer
-    /// unstage (persisted, so this survives restarts), and no volume
+    /// in any state (including uncertain), no stage it was removed as the
+    /// last user of that is still in flight or awaiting / retrying its
+    /// unstage ([`crate::ActualVolume`]'s in-memory release pin: never an
+    /// owner, not persisted; after a restart the global record and the
+    /// synced desired state carry the unstage, rc17 audit2 r8 S1), and no volume
     /// directory left under `pods/<uid>/volumes` (an unreadable tree counts
     /// as "left"). The kubelet must not delete the pod (or its directory)
     /// before this is `true`.
