@@ -13,6 +13,8 @@ use rustix::process::{Pid, Signal};
 use rk_cni::overlay::RuleOp;
 use rustkube_server_single::pod_overlay::{REPLY_TABLE, is_owned_device};
 
+use rk_proxy::rk_proxy_nft::UdpStaleFilter;
+
 use super::{CNI_NETWORK, CniAttachment, HostportRules, Layout, OWNED_ROUTE_PROTOCOL, Step, scan};
 
 /// `SIGTERM` → `SIGKILL` grace for stray `rustkube` processes (a server
@@ -31,18 +33,74 @@ pub fn execute(
     err: &mut dyn Write,
     quiet: bool,
 ) -> Vec<Result<(), String>> {
+    execute_with(layout, steps, err, quiet, &mut HostNftCleanup)
+}
+
+/// [`execute`] with the nf_tables / conntrack side of the
+/// [`Step::DeleteNftTable`] steps done by `nft` (R5-5: injectable).
+pub fn execute_with(
+    layout: &Layout,
+    steps: &[Step],
+    err: &mut dyn Write,
+    quiet: bool,
+    nft: &mut dyn NftCleanup,
+) -> Vec<Result<(), String>> {
     steps
         .iter()
         .map(|st| {
             if !quiet {
                 drop(writeln!(err, "{} {}", st.action(), st.target()));
             }
-            run_step(layout, st)
+            run_step(layout, st, nft)
         })
         .collect()
 }
 
-fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
+/// What the [`Step::DeleteNftTable`] steps do to nf_tables and conntrack.
+pub trait NftCleanup {
+    /// Deletes the table `family name`; an absent one is success.
+    fn delete_table(&mut self, family: &str, name: &str) -> Result<(), String>;
+    /// The UDP frontends the Service proxy table `inet name` translates
+    /// ([`kept_table_udp_frontends`](rk_proxy::rk_proxy_nft::kept_table_udp_frontends)
+    /// with the host's local prefixes); an absent table has none.
+    fn read_proxy_frontends(&mut self, name: &str) -> Result<UdpStaleFilter, String>;
+    /// Deletes every UDP conntrack entry `frontends` finds stale.
+    fn flush_udp(&mut self, frontends: &UdpStaleFilter) -> Result<(), String>;
+}
+
+/// [`NftCleanup`] on this host's nf_tables and conntrack.
+pub struct HostNftCleanup;
+
+impl NftCleanup for HostNftCleanup {
+    fn delete_table(&mut self, family: &str, name: &str) -> Result<(), String> {
+        delete_nft_table(family, name)
+    }
+
+    fn read_proxy_frontends(&mut self, name: &str) -> Result<UdpStaleFilter, String> {
+        use rk_proxy::rk_proxy_nft::{
+            NetlinkNftBackend, discover_local_route_prefixes, kept_table_udp_frontends,
+        };
+        let local =
+            discover_local_route_prefixes().map_err(|e| format!("read the local routes: {e}"))?;
+        let backend = NetlinkNftBackend::open().map_err(|e| format!("nf_tables netlink: {e}"))?;
+        kept_table_udp_frontends(&backend, name, &local)
+            .map_err(|e| format!("read the UDP frontends of inet {name}: {e}"))
+    }
+
+    fn flush_udp(&mut self, frontends: &UdpStaleFilter) -> Result<(), String> {
+        use rk_proxy::rk_proxy_nft::{ConntrackCleaner, NetlinkNftBackend, NftBackend as _};
+        let backend = NetlinkNftBackend::open().map_err(|e| format!("nf_tables netlink: {e}"))?;
+        let mut cleaner = backend
+            .default_conntrack_cleaner()
+            .map_err(|e| format!("conntrack netlink: {e}"))?
+            .ok_or_else(|| "conntrack netlink: unavailable".to_owned())?;
+        ConntrackCleaner::reconcile_udp(&mut *cleaner, frontends)
+            .map(drop)
+            .map_err(|e| format!("flush the UDP conntrack entries: {e}"))
+    }
+}
+
+fn run_step(layout: &Layout, st: &Step, nft: &mut dyn NftCleanup) -> Result<(), String> {
     match st {
         Step::StopUnit(u) => systemctl(&["stop", u]),
         Step::DisableUnit(u) => systemctl(&["disable", "--quiet", u]),
@@ -72,9 +130,9 @@ fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
         Step::DeleteOverlayDevice { name, .. } => delete_overlay_device(name),
         Step::DeleteNftTable { family, name } => {
             if family == "inet" && name == rk_proxy::rk_proxy_nft::RUSTKUBE_TABLE {
-                retire_proxy_table(name)
+                retire_proxy_table(nft, name)
             } else {
-                delete_nft_table(family, name)
+                nft.delete_table(family, name)
             }
         }
         Step::RemoveTree(t) => remove_tree(t),
@@ -333,30 +391,16 @@ fn delete_hostport(h: &HostportRules) -> Result<(), String> {
 /// ([`kept_table_udp_frontends`](rk_proxy::rk_proxy_nft::kept_table_udp_frontends)),
 /// the table is deleted (no new translation), then every UDP entry to those
 /// frontends is deleted. The table is deleted even when the read fails; the
-/// step then fails.
-fn retire_proxy_table(name: &str) -> Result<(), String> {
-    use rk_proxy::rk_proxy_nft::{
-        ConntrackCleaner, NetlinkNftBackend, NftBackend as _, kept_table_udp_frontends,
-    };
-    let read = NetlinkNftBackend::open()
-        .map_err(|e| format!("nf_tables netlink: {e}"))
-        .and_then(|backend| {
-            kept_table_udp_frontends(&backend, name)
-                .map(|frontends| (backend, frontends))
-                .map_err(|e| format!("read the UDP frontends of inet {name}: {e}"))
-        });
-    let deleted = delete_nft_table("inet", name);
-    let flushed = read.and_then(|(backend, frontends)| {
+/// step then fails (and the report requires a reboot, R5-4).
+pub fn retire_proxy_table(nft: &mut dyn NftCleanup, name: &str) -> Result<(), String> {
+    let read = nft.read_proxy_frontends(name);
+    let deleted = nft.delete_table("inet", name);
+    let flushed = read.and_then(|frontends| {
         if frontends.is_empty() {
             return Ok(());
         }
-        let mut cleaner = backend
-            .default_conntrack_cleaner()
-            .map_err(|e| format!("conntrack netlink: {e}"))?
-            .ok_or_else(|| "conntrack netlink: unavailable".to_owned())?;
-        ConntrackCleaner::reconcile_udp(&mut *cleaner, &frontends)
-            .map(drop)
-            .map_err(|e| format!("flush the UDP conntrack entries of inet {name}: {e}"))
+        nft.flush_udp(&frontends)
+            .map_err(|e| format!("inet {name}: {e}"))
     });
     match (deleted, flushed) {
         (Ok(()), flushed) => flushed,

@@ -510,6 +510,40 @@ pub struct Plan {
     pub steps: Vec<Step>,
     /// Things left on purpose.
     pub kept: Vec<Kept>,
+    /// RC16FC-07-R5-4: why the host must be rebooted before K3s or an older
+    /// release starts ([`proxy_reboot_reason`]); a failed proxy table step
+    /// adds one at report time ([`REBOOT_PROXY_CLEANUP_FAILED`]).
+    pub reboot: Option<&'static str>,
+}
+
+/// The Service proxy table `(family, name)`.
+pub const PROXY_TABLE: (&str, &str) = ("inet", rk_proxy::rk_proxy_nft::RUSTKUBE_TABLE);
+/// [`Plan::reboot`]: the proxy table could not be probed.
+pub const REBOOT_PROXY_UNPROBED: &str = "the Service proxy table could not be probed";
+/// [`Plan::reboot`]: no proxy table to retire.
+pub const REBOOT_PROXY_NOT_FOUND: &str = "no Service proxy table was found: a proxy retired \
+     earlier (a restart with the proxy disabled) may have left UDP translations live";
+/// [`Plan::reboot`]: the proxy table step failed.
+pub const REBOOT_PROXY_CLEANUP_FAILED: &str = "the Service proxy table cleanup failed";
+
+/// RC16FC-07-R5-4: retiring the kept Service proxy table also flushes the UDP
+/// conntrack entries it translated, which only its inventory (the table
+/// itself) names. Without it nothing can find them: when the table could not
+/// be probed, or is absent on an installed host (a proxy retired earlier, for
+/// instance by a restart with the proxy disabled, deletes the table but not
+/// the translations), only a host reboot (clearing all conntrack and
+/// nf_tables state) makes it safe to start K3s or an older release.
+/// Rerunning uninstall cannot recover a lost inventory.
+#[must_use]
+pub fn proxy_reboot_reason(scan: &Scan, p: &Plan) -> Option<&'static str> {
+    let is_proxy = |t: &(String, String)| t.0 == PROXY_TABLE.0 && t.1 == PROXY_TABLE.1;
+    if scan.nft_unprobed.iter().any(is_proxy) {
+        return Some(REBOOT_PROXY_UNPROBED);
+    }
+    if p.steps.is_empty() || scan.nft_tables.iter().any(is_proxy) {
+        return None;
+    }
+    Some(REBOOT_PROXY_NOT_FOUND)
 }
 
 /// `true` when `p` is absolute and has no `.` / `..` components.
@@ -572,6 +606,7 @@ pub fn plan(layout: &Layout, scan: &Scan, opts: Options) -> Plan {
     plan_units_and_processes(layout, scan, &mut p);
     plan_runtime(layout, scan, &mut p);
     plan_files(layout, scan, opts, &mut p);
+    p.reboot = proxy_reboot_reason(scan, &p);
     p
 }
 

@@ -76,12 +76,14 @@ pub(crate) enum ProxyTableOnStop {
     /// must keep its DNAT until the next start re-adopts and reconciles
     /// the table without a flush window.
     ///
-    /// RC16FC-07-R4-5: starting an **older release** over a kept table is
-    /// unsupported: it may neither adopt the table (with the proxy disabled
-    /// it keeps translating) nor reconcile the UDP flows this release
-    /// translated. The supported rollback runs this release's `rustkube
-    /// uninstall --keep-data` first, which deletes the table and the UDP
-    /// conntrack entries it translated (`rustkube::uninstall`).
+    /// RC16FC-07-R4-5, R5-4: starting an **older release** (or K3s) over a
+    /// kept table is unsupported: it may neither adopt the table (with the
+    /// proxy disabled it keeps translating) nor reconcile the UDP flows this
+    /// release translated. The supported rollback is this release's
+    /// `rustkube uninstall --keep-data`, which deletes the table and the UDP
+    /// conntrack entries it translated (`rustkube::uninstall`), **then a host
+    /// reboot**, which clears whatever no table names any more (a proxy
+    /// retired earlier, a failed cleanup), then the older release.
     Keep,
     /// Delete it (ownership-gated, through the programming applier): every
     /// pod is being torn down with this stop.
