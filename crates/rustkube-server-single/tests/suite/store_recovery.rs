@@ -1980,6 +1980,13 @@ enum R2Damage {
     /// frame copied into a value would be; cm-6's frame is then torn right after that image. A torn final append:
     /// must truncate and start (audit2 R2-1).
     TornEmbeddedFrame,
+    /// wal-proof r3, audit R2-1 cut shapes of that same torn cm-6 write (nested image at block `q` of the frame):
+    /// 2 = outer frame through the nested copy's first sector, 3 = outer header block absent (rest up to the nested
+    /// copy landed), 4 = only the nested copy landed, 5 = only the nested copy's first sector. All must truncate.
+    TornEmbeddedShape(u8),
+    /// wal-proof r3, audit R2-2: cm-5's CRC field damaged and bit 0 of cm-6's `seq` flipped (no later frame is
+    /// CRC-valid at its expected seq). Both frames were fully written: must refuse, store untouched.
+    CrcThenSeqFlip,
 }
 
 async fn rc16fa_01_r2_case(damage: R2Damage) {
@@ -1992,7 +1999,7 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
     let data_dir = dir.path();
     let store_dir = data_dir.join("store");
     let wal_dir = store_dir.join("wal");
-    let embedded = matches!(damage, R2Damage::TornEmbeddedFrame);
+    let embedded = matches!(damage, R2Damage::TornEmbeddedFrame | R2Damage::TornEmbeddedShape(_));
     let boot1 = SpawnedSingleNode::start(&bin, data_dir, "walr2-node").await;
     assert!(boot1.banner.contains("ready in"), "{}", boot1.banner);
     let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
@@ -2056,12 +2063,20 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
         R2Damage::LastTwoCrc => (vec![5, 6], true),
         R2Damage::TwoCrcThenValid => (vec![4, 5], true),
         R2Damage::TrailingRunCrc => (vec![3, 4, 5, 6], true),
-        R2Damage::TornPartialSector | R2Damage::TornEmbeddedFrame => (vec![6], false),
+        R2Damage::CrcThenSeqFlip => (vec![5, 6], true),
+        R2Damage::TornPartialSector | R2Damage::TornEmbeddedFrame | R2Damage::TornEmbeddedShape(_) => (vec![6], false),
     };
     for w in damaged.windows(2) {
         assert_eq!(pos[w[1] - 1], pos[w[0] - 1] + 1, "damaged cms are adjacent frames: {pos:?}");
     }
-    if refuse {
+    if matches!(damage, R2Damage::CrcThenSeqFlip) {
+        crc(&mut img, 5);
+        let (o6, _) = frames[pos[5]];
+        let seq_before = u64::from_le_bytes(img[o6 + 16..o6 + 24].try_into().unwrap());
+        img[o6 + 16] ^= 0x01; // bit 0 of cm-6's seq
+        let seq_after = u64::from_le_bytes(img[o6 + 16..o6 + 24].try_into().unwrap());
+        println!("R2-2: cm-5 CRC damaged; cm-6 seq {seq_before} -> {seq_after}");
+    } else if refuse {
         for &i in &damaged {
             crc(&mut img, i);
         }
@@ -2085,6 +2100,19 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
         assert_eq!(n, BLOCK, "one-block frame image");
         img[q..q + BLOCK].copy_from_slice(&image);
         img[q + BLOCK..o + l].fill(0);
+        if let R2Damage::TornEmbeddedShape(shape) = damage {
+            match shape {
+                2 => img[q + 512..o + l].fill(0),
+                3 => img[o..o + BLOCK].fill(0),
+                4 => img[o..q].fill(0),
+                5 => {
+                    img[o..q].fill(0);
+                    img[q + 512..o + l].fill(0);
+                }
+                other => panic!("unknown R2-1 shape {other}"),
+            }
+            println!("R2-1 shape {shape}: frame {o}..{} nested image at {q}", o + l);
+        }
         println!(
             "R2 embedded: cm-6 frame {o} len {l} (epoch {epoch} seq {seq6} index {idx6}); CRC-valid image seq {} index {} at {q}; zeroed {}..{}",
             seq6 + 1,
@@ -2326,4 +2354,270 @@ async fn rc16fa_01_r3_torn_write_into_recycled_slot_truncates() {
     println!("R3 recycled: codes big-1/final-1/final-2 after restart: {got:?}");
     assert_eq!(got, vec![200, 200, 404], "truncation at the torn final frame drops only final-2");
     boot2.stop_gracefully().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r3_r2_1_shape2_outer_through_nested_first_sector_truncates() {
+    rc16fa_01_r2_case(R2Damage::TornEmbeddedShape(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r3_r2_1_shape3_outer_header_block_absent_truncates() {
+    rc16fa_01_r2_case(R2Damage::TornEmbeddedShape(3)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r3_r2_1_shape4_only_nested_copy_truncates() {
+    rc16fa_01_r2_case(R2Damage::TornEmbeddedShape(4)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r3_r2_1_shape5_only_nested_first_sector_truncates() {
+    rc16fa_01_r2_case(R2Damage::TornEmbeddedShape(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r3_r2_2_crc_then_seq_flip_refuses() {
+    rc16fa_01_r2_case(R2Damage::CrcThenSeqFlip).await;
+}
+
+/// wal-proof r3 helpers: `(path, epoch, slot, header byte 5 = FORMAT_MINOR)` of every WAL segment with a header.
+fn walr3_headers(wal_dir: &std::path::Path) -> Vec<(PathBuf, u64, u32, u8)> {
+    use rk_wal::frame::{BLOCK, decode_segment_header};
+    let mut v = Vec::new();
+    for entry in std::fs::read_dir(wal_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.extension().is_some_and(|e| e == "wal") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        if let Some(h) = bytes.get(..BLOCK).and_then(decode_segment_header) {
+            v.push((path, h.epoch, h.slot, bytes[5]));
+        }
+    }
+    v.sort_by_key(|h| h.2);
+    v
+}
+
+fn walr3_bins() -> (PathBuf, PathBuf) {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let old = std::env::var_os("RK_WAL_RC16_BIN").map_or_else(|| bin.clone(), PathBuf::from);
+    (bin, old)
+}
+
+fn walr3_cm(name: &str, b64: &str) -> String {
+    format!(r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"{name}","namespace":"default"}},"binaryData":{{"b":"{b64}"}}}}"#)
+}
+
+/// Verification only (wal-proof r3, never lands): rc16 data dir -> the r3 binary writes until a WAL slot recycles
+/// under it (FORMAT_MINOR 1 headers) -> back to the rc16 binary (`RK_WAL_RC16_BIN`), which must open the dir and
+/// serve every object, then accept a write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r3_upgrade_rc16_r3_rc16_serves() {
+    let (bin, old) = walr3_bins();
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let wal_dir = data_dir.join("store").join("wal");
+    let b = SpawnedSingleNode::start(&old, data_dir, "walup-node").await;
+    assert!(b.banner.contains("ready in"), "rc16 first boot: {}", b.banner);
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let ca = kc.ca_cert_pem.as_str();
+    const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    for i in 1..=10 {
+        let (code, body) = raw_https_post_json(b.api_addr, CMS, ca, admin, &walr3_cm(&format!("walup-small-{i}"), "c21hbGw=")).await;
+        assert_eq!(code, 201, "rc16 create walup-small-{i}: {body}");
+    }
+    b.stop_gracefully().await;
+    let h0 = walr3_headers(&wal_dir);
+    let b = SpawnedSingleNode::start(&bin, data_dir, "walup-node").await;
+    assert!(b.banner.contains("ready in"), "the binary under test must open the rc16 data dir: {}", b.banner);
+    for i in 1..=10 {
+        let (code, _) = raw_https_get(b.api_addr, &format!("{CMS}/walup-small-{i}"), ca, admin).await;
+        assert_eq!(code, 200, "walup-small-{i} after the upgrade");
+    }
+    let big = "QUFB".repeat(204_800);
+    let mut seen: std::collections::HashMap<u32, u64> = h0.iter().map(|h| (h.2, h.1)).collect();
+    let (mut reused, mut nbig) = (None, 0);
+    for i in 1..=120 {
+        let (code, body) = raw_https_post_json(b.api_addr, CMS, ca, admin, &walr3_cm(&format!("walup-big-{i}"), &big)).await;
+        assert_eq!(code, 201, "create walup-big-{i}: {}", body.chars().take(200).collect::<String>());
+        nbig = i;
+        for (_, epoch, slot, _) in walr3_headers(&wal_dir) {
+            if let Some(prev) = seen.insert(slot, epoch) {
+                if prev != epoch && reused.is_none() {
+                    reused = Some((slot, prev, epoch, i));
+                }
+            }
+        }
+        if let Some((_, _, _, at)) = reused {
+            if i >= at + 3 {
+                break;
+            }
+        }
+    }
+    let h1 = walr3_headers(&wal_dir);
+    b.stop_gracefully().await;
+    let reused = reused.expect("a WAL slot recycled under the binary under test within 120 large writes");
+    let b = SpawnedSingleNode::start(&old, data_dir, "walup-node").await;
+    println!(
+        "UPGRADE: rc16 headers (slot epoch minor) {:?}; after the binary under test {:?}; first recycle {reused:?}; {nbig} big writes; downgrade banner: {}",
+        h0.iter().map(|h| (h.2, h.1, h.3)).collect::<Vec<_>>(),
+        h1.iter().map(|h| (h.2, h.1, h.3)).collect::<Vec<_>>(),
+        b.banner.lines().next().unwrap_or("")
+    );
+    assert!(b.banner.contains("ready in"), "rc16 must open the data dir written by the binary under test: {}", b.banner);
+    let mut bad = Vec::new();
+    for i in 1..=10 {
+        let (code, _) = raw_https_get(b.api_addr, &format!("{CMS}/walup-small-{i}"), ca, admin).await;
+        if code != 200 {
+            bad.push(format!("small-{i}:{code}"));
+        }
+    }
+    for i in 1..=nbig {
+        let (code, _) = raw_https_get(b.api_addr, &format!("{CMS}/walup-big-{i}"), ca, admin).await;
+        if code != 200 {
+            bad.push(format!("big-{i}:{code}"));
+        }
+    }
+    let (code, body) = raw_https_post_json(b.api_addr, CMS, ca, admin, &walr3_cm("walup-after-downgrade", "eA==")).await;
+    println!("UPGRADE: rc16 after downgrade: {} objects missing {bad:?}; new write -> {code}", bad.len());
+    assert!(bad.is_empty(), "rc16 after the downgrade lost objects: {bad:?}");
+    assert_eq!(code, 201, "rc16 after the downgrade accepts writes: {body}");
+    b.stop_gracefully().await;
+}
+
+/// Verification only (wal-proof r3, never lands): an rc16-written ring (every slot used, minor-0 headers, never
+/// zeroed) is taken over by the binary under test, which is SIGKILLed again and again: half the kills land while
+/// writes are in flight (the first recycle of the rc16 ring included), half 0..600 ms after the writes stop (the
+/// idle next-slot preparation window). Every restart must reach ready and every acknowledged write must survive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r3_kills_during_prepare_and_rc16_ring_recycle_keep_acked_writes() {
+    let (bin, old) = walr3_bins();
+    let cycles: u32 = std::env::var("RK_WAL_KILL_CYCLES").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    let mut seed: u64 = std::env::var("RK_WAL_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 | 1
+    });
+    println!("KILLS: seed {seed} cycles {cycles}");
+    let mut rnd = move |lo: u64, hi: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        lo + seed % (hi - lo)
+    };
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let wal_dir = data_dir.join("store").join("wal");
+    const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    let val = "QUFB".repeat(8192); // 24 KiB per ConfigMap
+    let b = SpawnedSingleNode::start(&old, &data_dir, "walk-node").await;
+    assert!(b.banner.contains("ready in"), "rc16 first boot: {}", b.banner);
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let (ca, cert, key) = (kc.ca_cert_pem.clone(), kc.client_cert_pem.clone(), kc.client_key_pem.clone());
+    let mut acked: Vec<String> = Vec::new();
+    let mut n = 0u64;
+    // rc16 fills the ring (~14 MiB of 16): every slot used, so the next activations are recycles
+    let mut rc16_seen: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut rc16_recycles = 0u32;
+    loop {
+        n += 1;
+        let name = format!("walk-{n}");
+        let (code, body) = raw_https_post_json(b.api_addr, CMS, &ca, Some((cert.as_str(), key.as_str())), &walr3_cm(&name, &val)).await;
+        assert_eq!(code, 201, "rc16 create {name}: {}", body.chars().take(200).collect::<String>());
+        acked.push(name);
+        let h = walr3_headers(&wal_dir);
+        for (_, epoch, slot, _) in &h {
+            if rc16_seen.insert(*slot, *epoch).is_some_and(|prev| prev != *epoch) {
+                rc16_recycles += 1;
+            }
+        }
+        if (n >= 560 && h.len() >= 4) || n > 4000 {
+            break;
+        }
+    }
+    let h0 = walr3_headers(&wal_dir);
+    let rc16_acked = acked.len();
+    println!(
+        "KILLS: rc16 ring after {rc16_acked} writes (slot epoch minor) {:?}, {rc16_recycles} recycles under rc16",
+        h0.iter().map(|h| (h.2, h.1, h.3)).collect::<Vec<_>>()
+    );
+    drop(b); // SIGKILL: the binary under test takes over a crashed rc16 ring
+    let mut seen: std::collections::HashMap<u32, u64> = h0.iter().map(|h| (h.2, h.1)).collect();
+    let (mut recycles, mut kills_write, mut kills_idle, mut last_new) = (0u32, 0u32, 0u32, Vec::<String>::new());
+    let mut minors = std::collections::BTreeSet::new();
+    for c in 0..cycles {
+        let b = SpawnedSingleNode::start(&bin, &data_dir, "walk-node").await;
+        assert!(
+            b.banner.contains("ready in"),
+            "cycle {c}: restart after SIGKILL must reach ready (recycles so far {recycles}): {}",
+            b.banner
+        );
+        let mut lost = Vec::new();
+        let sample: Vec<String> = (0..8).map(|_| acked[rnd(0, acked.len() as u64) as usize].clone()).collect();
+        for name in last_new.iter().chain(sample.iter()) {
+            let (code, _) = raw_https_get(b.api_addr, &format!("{CMS}/{name}"), &ca, Some((cert.as_str(), key.as_str()))).await;
+            if code != 200 {
+                lost.push(format!("{name}:{code}"));
+            }
+        }
+        assert!(lost.is_empty(), "cycle {c}: acknowledged writes lost after SIGKILL: {lost:?}");
+        let fresh = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (addr, f2, ca2, cert2, key2, val2) = (b.api_addr, fresh.clone(), ca.clone(), cert.clone(), key.clone(), val.clone());
+        let base = n;
+        let writer = tokio::spawn(async move {
+            let mut k = base;
+            loop {
+                k += 1;
+                let name = format!("walk-{k}");
+                let (code, _) = raw_https_post_json(addr, CMS, &ca2, Some((cert2.as_str(), key2.as_str())), &walr3_cm(&name, &val2)).await;
+                if code == 201 {
+                    f2.lock().unwrap().push(name);
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(rnd(100, 1500))).await;
+        if c % 2 == 0 {
+            drop(b); // SIGKILL with writes in flight
+            writer.abort();
+            kills_write += 1;
+        } else {
+            writer.abort();
+            let _ignored = writer.await;
+            tokio::time::sleep(Duration::from_millis(rnd(0, 600))).await;
+            drop(b); // SIGKILL in the idle (next-slot preparation) window
+            kills_idle += 1;
+        }
+        last_new = std::mem::take(&mut *fresh.lock().unwrap());
+        n = base + 1_000_000; // names a cut request may have used are never reused
+        acked.extend(last_new.iter().cloned());
+        for (_, epoch, slot, minor) in walr3_headers(&wal_dir) {
+            minors.insert(minor);
+            if seen.insert(slot, epoch).is_some_and(|prev| prev != epoch) {
+                recycles += 1;
+            }
+        }
+    }
+    let b = SpawnedSingleNode::start(&bin, &data_dir, "walk-node").await;
+    assert!(b.banner.contains("ready in"), "final restart: {}", b.banner);
+    let mut lost = Vec::new();
+    for name in &acked {
+        let (code, _) = raw_https_get(b.api_addr, &format!("{CMS}/{name}"), &ca, Some((cert.as_str(), key.as_str()))).await;
+        if code != 200 {
+            lost.push(format!("{name}:{code}"));
+        }
+    }
+    println!(
+        "KILLS: {} acked writes ({} by rc16 before the takeover), {kills_write} kills with writes in flight, {kills_idle} idle kills, {recycles} slot recycles under the binary under test, header minors seen {minors:?}, lost {}",
+        acked.len(),
+        rc16_acked,
+        lost.len()
+    );
+    b.stop_gracefully().await;
+    assert!(lost.is_empty(), "acknowledged writes lost: {lost:?}");
+    assert!(recycles >= 1, "no WAL slot recycled during the kill cycles: inconclusive");
 }
