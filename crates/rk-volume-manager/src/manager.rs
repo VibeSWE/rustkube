@@ -1662,9 +1662,8 @@ async fn observe_stage<B: VolumeBackend>(shared: &Arc<Shared<B>>, key: &UniqueVo
         if v.stage_required == Some(false) || v.global != GlobalMountState::Staged {
             return Seen::NotApplicable;
         }
-        match v.stage_mounted {
-            Some(false) => return Seen::NotApplicable,
-            Some(true) | None => {}
+        if v.stage_mounted == Some(false) {
+            return Seen::NotApplicable;
         }
         (
             shared
@@ -3028,7 +3027,7 @@ async fn prepare_target<B: VolumeBackend>(
     blocking(move || {
         if let Some(global) = global {
             // Associate the pod with the stage before it can depend on it.
-            credit_owners(&s, &global, &[pod.clone()], &[], proof.as_ref())?;
+            credit_owners(&s, &global, std::slice::from_ref(&pod), &[], proof.as_ref())?;
         }
         match journal {
             Some(journal) => {
@@ -4236,7 +4235,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
                     &format!("is no longer the recorded publication ({why}): set up again first"),
                 ))
             }
-            Err(Observed::Unknown(why) | Observed::Lost(why)) => Err(unverified_root(
+            Err(Observed::Unknown(why)) => Err(unverified_root(
                 spec_name,
                 pod,
                 &path,
@@ -4477,6 +4476,33 @@ mod expansion_tests {
 #[cfg(test)]
 mod sharing_tests {
     use super::*;
+
+    /// rc17 audit2 RC16FC-05-rate-fairness: the retry budget keeps
+    /// fractional refill time. Asked every 0.4 ms at 1000/s without burst,
+    /// each retry is scheduled exactly one millisecond after the previous
+    /// one (none is lost to rounding, none races ahead), and an idle budget
+    /// refills to its burst.
+    #[test]
+    fn retry_budget_keeps_fractional_refill_time() {
+        let t0 = Instant::now();
+        let mut b = RetryBudget::default();
+        assert_eq!(b.reserve(t0, 1000, 1), Ok(()));
+        for k in 1..=25_u32 {
+            let asked = t0 + Duration::from_micros(400) * k;
+            assert_eq!(
+                b.reserve(asked, 1000, 1),
+                Err(t0 + Duration::from_millis(1) * k),
+                "retry {k}"
+            );
+        }
+        let idle = t0 + Duration::from_secs(1);
+        let mut b = RetryBudget::default();
+        assert_eq!(b.reserve(t0, 1000, 3), Ok(()));
+        for _ in 0..3 {
+            assert_eq!(b.reserve(idle, 1000, 3), Ok(()));
+        }
+        assert!(b.reserve(idle, 1000, 3).is_err());
+    }
 
     /// rc17 audit2 RC16FC-05-H: a live mount beneath an unresolved hold
     /// only stops counting as a possible other use of the volume when the
