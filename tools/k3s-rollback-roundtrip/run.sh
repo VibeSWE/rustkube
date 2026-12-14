@@ -10,9 +10,15 @@
 #     -> k3s server --cluster-reset --cluster-reset-restore-path
 #     -> client verification: identical UIDs, values, ownerRefs, claimRefs, Secrets, SA token on K3s.
 #     -> F-036 re-cutover: the RustKube-provisioned local.csi PV went to K3s as a
-#        marked `local` PV; a K3s snapshot re-imported into RustKube restores it to
-#        local.csi.rustkube.io (same uid/claimRef, data untouched); a tampered
-#        marker is refused.
+#        marked `Retain` `hostPath` PV of type `Directory`; a K3s snapshot
+#        re-imported into RustKube restores it to local.csi.rustkube.io (same
+#        uid/claimRef, data untouched); a tampered marker is refused (exit 6).
+#   Every import gets the target server's KMS key (--kms-key-file), so the
+#   server started with it accepts the data dir; encrypted K3s modes are
+#   decrypted in K3s (secrets-encrypt disable, every Secret rewritten) before
+#   each snapshot RustKube imports, since import refuses k8s:enc: values, and
+#   re-enabled before the bootstrap snapshot and the export, so the rollback
+#   target stays encrypted.
 #     -> F-077/F-084 node-side verification with the real runtime
 #        (`--spawn-runtime`, node f036-node, fresh driver state):
 #        a re-cutover into a NEW data-dir path is refused at mount; on the SAME
@@ -57,7 +63,7 @@ for bin in "$RK_BIN" "$RK_SERVER_BIN" "$K3S_BIN"; do
 done
 
 run_mode() {
-  local mode="$1"
+  mode="$1" # global: the EXIT trap of a failed mode reads it
   local -a K3S_ENC_ARGS=()
   case "$mode" in
     identity)
@@ -78,7 +84,9 @@ run_mode() {
   echo "F-023 live K3s round-trip proof: mode=$mode"
   echo "=================================================================="
 
-  local WORK K3S_PID="" RK_PID=""
+  # Globals, not locals: the EXIT trap runs after run_mode's frame is gone
+  # and must still see them to print diagnostics and clean up.
+  K3S_PID="" RK_PID=""
   WORK="$(mktemp -d "/tmp/rk-f023-k3s-${mode}-XXXXXX")"
   cleanup_mode() {
     local rc=$?
@@ -99,6 +107,14 @@ run_mode() {
     RK_PID=""
     K3S_PID=""
     if [[ -n "${WORK:-}" ]]; then
+      # A stopped node keeps its Pods' memory-backed emptyDirs mounted by
+      # design (same Pod UID across a restart); only those under this
+      # disposable WORK are lazily unmounted so it can be removed.
+      local m
+      while read -r m; do
+        echo "($mode) cleanup: unmounting $m" >&2
+        umount -l "$m" 2>/dev/null || true
+      done < <(findmnt -rn -o TARGET | awk -v w="$WORK/" 'index($0, w) == 1' | sort -r)
       if [[ "${KEEP_WORK:-0}" != "1" ]]; then
         rm -rf "$WORK"
       else
@@ -177,6 +193,58 @@ run_mode() {
     fi
   }
 
+  # K3s's secrets-encrypt annotates the server's own Node; with
+  # --disable-agent there is none, so the harness registers it by hand
+  # (control-plane labels, as an agent would) before switching providers.
+  ensure_k3s_server_node() {
+    local name
+    name="$(hostname | tr '[:upper:]' '[:lower:]')"
+    kctl_k3s get node "$name" >/dev/null 2>&1 && return 0
+    kctl_k3s apply -f - <<EOF
+apiVersion: v1
+kind: Node
+metadata:
+  name: $name
+  labels:
+    node-role.kubernetes.io/control-plane: "true"
+    node-role.kubernetes.io/master: "true"
+    node-role.kubernetes.io/etcd: "true"
+EOF
+  }
+  k3s_secrets() {
+    "$K3S_BIN" secrets-encrypt "$@" --data-dir "$K3S_DATA" \
+      --server "https://127.0.0.1:$K3S_PORT" --token "$(cat "$K3S_DATA/server/token")"
+  }
+  # Import refuses encrypted source values, so an encrypted K3s is
+  # decrypted in place before every snapshot RustKube imports: Secrets
+  # encryption off (identity becomes the write provider), K3s restarted,
+  # then every Secret rewritten through the API (K3s's `reencrypt` does not
+  # support secretbox keys).
+  k3s_decrypt_secrets() {
+    ensure_k3s_server_node
+    k3s_secrets disable || die "($mode) K3s secrets-encrypt disable failed: $(grep -i encrypt "$WORK/k3s.log" | tail -n 5)"
+    stop_k3s
+    start_k3s resume
+    local i
+    for i in 1 2 3 4 5; do
+      kctl_k3s get secrets -A -o json | kctl_k3s replace -f - >/dev/null && return 0
+      sleep 2
+    done
+    die "($mode) could not rewrite K3s Secrets in plaintext"
+  }
+  # Encryption back on with the mode's provider first, for the bootstrap
+  # snapshot and the rollback target (a restore replaces every value).
+  k3s_encrypt_secrets() {
+    ensure_k3s_server_node
+    k3s_secrets enable || die "($mode) K3s secrets-encrypt enable failed: $(grep -i encrypt "$WORK/k3s.log" | tail -n 5)"
+    stop_k3s
+    start_k3s resume
+  }
+
+  local KMS_KEY="$WORK/rk-kms.key"
+  printf '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n' >"$KMS_KEY"
+  chmod 0600 "$KMS_KEY"
+
   echo "[1/8] ($mode) Starting disposable K3s..."
   start_k3s init
   kctl_k3s create configmap pre-cutover-cm --from-literal=origin=k3s
@@ -190,26 +258,39 @@ run_mode() {
   [[ "$NC_SUBJ" == "ServiceAccount/kube-system/node-controller" ]] ||
     die "unexpected K3s stock node-controller binding subject: $NC_SUBJ"
 
-  echo "[2/8] ($mode) Saving pre-cutover K3s etcd snapshot..."
+  echo "[2/8] ($mode) Saving pre-cutover K3s etcd snapshot (Secrets decrypted)..."
+  # Import refuses encrypted source values: an encrypted K3s is decrypted in
+  # place first, then re-encrypted for the bootstrap snapshot and the
+  # rollback target.
+  if [[ "$mode" != "identity" ]]; then
+    k3s_decrypt_secrets
+  fi
   "$K3S_BIN" etcd-snapshot save \
     --data-dir "$K3S_DATA" \
     --etcd-server "https://127.0.0.1:$K3S_PORT" \
     --name pre-cutover \
     --etcd-snapshot-compress=false
-  local PRE_SNAP
+  local PRE_SNAP BOOT_SNAP
   PRE_SNAP="$(ls -1 "$K3S_DATA"/server/db/snapshots/pre-cutover* | head -n 1)"
+  BOOT_SNAP="$PRE_SNAP"
+  if [[ "$mode" != "identity" ]]; then
+    k3s_encrypt_secrets
+    "$K3S_BIN" etcd-snapshot save \
+      --data-dir "$K3S_DATA" \
+      --etcd-server "https://127.0.0.1:$K3S_PORT" \
+      --name bootstrap \
+      --etcd-snapshot-compress=false
+    BOOT_SNAP="$(ls -1 "$K3S_DATA"/server/db/snapshots/bootstrap* | head -n 1)"
+  fi
   stop_k3s
 
-  echo "[3/8] ($mode) Importing K3s snapshot into RustKube data dir..."
+  echo "[3/8] ($mode) Importing K3s snapshot into RustKube data dir (target KMS)..."
   "$RK_BIN" migrate import-snapshot "$PRE_SNAP" \
     --data-dir "$RK_DATA" \
+    --kms-key-file "$KMS_KEY" \
     --unsafe-allow-volatile \
     --skip-rejects \
     -o json >"$WORK/import.json"
-
-  local KMS_KEY="$WORK/rk-kms.key"
-  printf '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n' >"$KMS_KEY"
-  chmod 0600 "$KMS_KEY"
 
   local RK_KUBECONFIG="$WORK/rk.yaml"
 
@@ -468,28 +549,26 @@ EOF
   FENCE_REV="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["header"]["head_rev"])' "$WORK/save.json")"
 
   # Negative check 0 (F-046): a fence revision past the snapshot head must fail closed, nothing written.
-  local STALE_OUT
-  if STALE_OUT="$("$RK_BIN" migrate export-snapshot "$RKSNAP" --fence-rev "$((FENCE_REV + 1))" \
-    --out "$WORK/stale.db" --kms-key-file "$KMS_KEY" --target-provider identity 2>&1)"; then
-    echo "FAIL ($mode): export-snapshot accepted a snapshot older than the fenced revision" >&2
-    exit 1
-  fi
+  local STALE_OUT rc_neg=0
+  STALE_OUT="$("$RK_BIN" migrate export-snapshot "$RKSNAP" --fence-rev "$((FENCE_REV + 1))" \
+    --out "$WORK/stale.db" --kms-key-file "$KMS_KEY" --target-provider identity 2>&1)" || rc_neg=$?
+  [[ $rc_neg -eq 4 ]] || die "($mode) F-046: stale snapshot export exit $rc_neg, expected 4: $STALE_OUT"
   grep -q "does not cover the fenced revision $((FENCE_REV + 1))" <<<"$STALE_OUT"
   test ! -e "$WORK/stale.db"
   echo "PASS [$mode]: F-046 stale snapshot refused (head_rev=$FENCE_REV < fence $((FENCE_REV + 1)))"
 
   # Negative check 1a: export without KMS key must fail closed (exit 6), nothing written.
-  if "$RK_BIN" migrate export-snapshot "$RKSNAP" --fence-rev "$FENCE_REV" --out "$WORK/no-kms.db" --target-provider identity --skip-rejects >/dev/null 2>&1; then
-    echo "FAIL ($mode): export-snapshot accepted encrypted Secret without KMS key" >&2
-    exit 1
-  fi
+  rc_neg=0
+  "$RK_BIN" migrate export-snapshot "$RKSNAP" --fence-rev "$FENCE_REV" --out "$WORK/no-kms.db" \
+    --target-provider identity --skip-rejects >/dev/null 2>&1 || rc_neg=$?
+  [[ $rc_neg -eq 6 ]] || die "($mode) export without the KMS key: exit $rc_neg, expected 6"
   test ! -e "$WORK/no-kms.db"
 
   # Negative check 1b: export without explicit target must fail closed (exit 6), nothing written.
-  if "$RK_BIN" migrate export-snapshot "$RKSNAP" --fence-rev "$FENCE_REV" --out "$WORK/no-target.db" --kms-key-file "$KMS_KEY" --skip-rejects >/dev/null 2>&1; then
-    echo "FAIL ($mode): export-snapshot exported Secrets without explicit K3s target" >&2
-    exit 1
-  fi
+  rc_neg=0
+  "$RK_BIN" migrate export-snapshot "$RKSNAP" --fence-rev "$FENCE_REV" --out "$WORK/no-target.db" \
+    --kms-key-file "$KMS_KEY" --skip-rejects >/dev/null 2>&1 || rc_neg=$?
+  [[ $rc_neg -eq 6 ]] || die "($mode) export without a K3s target: exit $rc_neg, expected 6"
   test ! -e "$WORK/no-target.db"
 
   local -a TARGET_ARGS=()
@@ -506,7 +585,7 @@ EOF
     --out "$EXPORT_DB" \
     --kms-key-file "$KMS_KEY" \
     "${TARGET_ARGS[@]}" \
-    --k3s-bootstrap-from "$PRE_SNAP" \
+    --k3s-bootstrap-from "$BOOT_SNAP" \
     -o json >"$WORK/export.json"
 
   # Confirm exported secrets_encryption_mode matches the requested K3s provider.
@@ -533,7 +612,16 @@ PY
   [[ -L "$EXPORT_DB" && -L "$EXPORT_MANIFEST" && -f "$EXPORT_DB.d/current/snapshot.db" ]] ||
     die "($mode) F-051: export pair is not published through the generation layout"
 
+  # Only a positively verified generation is restored (set -e: exit 0 only).
   "$RK_BIN" migrate verify-export "$EXPORT_DB" -o json >"$WORK/verify.json"
+  python3 - "$WORK/export.json" "$CSI_VOL" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+vols = [v for v in d["rollback_volumes"] if v["name"] == "rk-csi-pv"]
+assert len(vols) == 1 and vols[0]["kind"] == "hostPath" and vols[0]["path"] == sys.argv[2] \
+    and vols[0]["node"] == "f036-node", d["rollback_volumes"]
+print("rollback volume:", vols[0])
+PY
 
   # Negative check 2: tampered trailer, truncated snapshot, missing exported_keys manifest must exit 3.
   cp "$EXPORT_DB" "$WORK/tampered.db"
@@ -617,9 +705,11 @@ PY
   echo "PASS [$mode]: F-023 disposable K3s round-trip verified (RPO=0, RTO=${RTO_SECS}s <= 900s)"
 
   echo "[9/9] ($mode) F-036 re-cutover: K3s -> RustKube restores the exported local.csi PV..."
-  # On K3s the PV is a classless Retain `local` PV with a truthful RustKube
-  # marker, never local-path's provisioned-by.
-  check_eq "rk-csi-pv.k3s.local.path" "$(kctl_k3s get pv rk-csi-pv -o jsonpath='{.spec.local.path}')" "$CSI_VOL"
+  # On K3s the PV is a Retain `hostPath` PV of type `Directory` (a missing
+  # directory fails the mount instead of being created) with a truthful
+  # RustKube marker, never local-path's provisioned-by.
+  check_eq "rk-csi-pv.k3s.hostPath.path" "$(kctl_k3s get pv rk-csi-pv -o jsonpath='{.spec.hostPath.path}')" "$CSI_VOL"
+  check_eq "rk-csi-pv.k3s.hostPath.type" "$(kctl_k3s get pv rk-csi-pv -o jsonpath='{.spec.hostPath.type}')" "Directory"
   check_eq "rk-csi-pv.k3s.reclaim" "$(kctl_k3s get pv rk-csi-pv -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')" "Retain"
   check_eq "rk-csi-pv.k3s.marker" \
     "$(kctl_k3s get pv rk-csi-pv -o jsonpath='{.metadata.annotations.rustkube\.io/exported-local-pv}')" \
@@ -631,6 +721,15 @@ PY
     "$(kctl_k3s get pv rk-csi-pv -o jsonpath='{.metadata.annotations.pv\.kubernetes\.io/provisioned-by}')" \
     "local.csi.rustkube.io"
 
+  # rk-post-pv (a plain hostPath PV, verified above) is a fixture import
+  # refuses by design (RC16FA-10): it leaves K3s before the re-cutover
+  # snapshot, so the re-import below proves the positive path alone.
+  kctl_k3s delete pvc rk-post-pvc --timeout=120s
+  kctl_k3s delete pv rk-post-pv --timeout=120s
+  # The restored K3s encrypts Secrets again: decrypted for the re-import.
+  if [[ "$mode" != "identity" ]]; then
+    k3s_decrypt_secrets
+  fi
   "$K3S_BIN" etcd-snapshot save \
     --data-dir "$K3S_DATA" \
     --etcd-server "https://127.0.0.1:$K3S_PORT" \
@@ -649,8 +748,10 @@ PY
   BAD_SNAP="$(ls -1 "$K3S_DATA"/server/db/snapshots/tampered* | head -n 1)"
   stop_k3s
 
-  "$RK_BIN" migrate import-snapshot "$BAD_SNAP" --data-dir "$WORK/rk-bad" \
-    --unsafe-allow-volatile --skip-rejects --dry-run -o json >"$WORK/reimport-bad.json"
+  local rc_bad=0
+  "$RK_BIN" migrate import-snapshot "$BAD_SNAP" --data-dir "$WORK/rk-bad" --kms-key-file "$KMS_KEY" \
+    --unsafe-allow-volatile --skip-rejects --dry-run -o json >"$WORK/reimport-bad.json" || rc_bad=$?
+  [[ $rc_bad -eq 6 ]] || die "($mode) tampered marker: import exit $rc_bad, expected 6"
   python3 - "$WORK/reimport-bad.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -663,7 +764,7 @@ PY
 
   local RK2_DATA="$WORK/rk2" RK2_KUBECONFIG="$WORK/rk2.yaml"
   # F-077: without --node-name the directory is another node's to verify.
-  "$RK_BIN" migrate import-snapshot "$RE_SNAP" --data-dir "$WORK/rk-pending" \
+  "$RK_BIN" migrate import-snapshot "$RE_SNAP" --data-dir "$WORK/rk-pending" --kms-key-file "$KMS_KEY" \
     --unsafe-allow-volatile --skip-rejects --dry-run -o json >"$WORK/reimport-pending.json"
   python3 - "$WORK/reimport-pending.json" "$CSI_VOL" <<'PY'
 import json, sys
@@ -673,7 +774,7 @@ assert d["exported_pvs_pending_node_verification"] == want, d
 print("pending node verification:", want)
 PY
   # On its own node (this host plays f036-node) the directory is verified here.
-  "$RK_BIN" migrate import-snapshot "$RE_SNAP" --data-dir "$RK2_DATA" \
+  "$RK_BIN" migrate import-snapshot "$RE_SNAP" --data-dir "$RK2_DATA" --kms-key-file "$KMS_KEY" \
     --unsafe-allow-volatile --skip-rejects --node-name f036-node -o json >"$WORK/reimport.json"
   python3 - "$WORK/reimport.json" <<'PY'
 import json, sys
@@ -858,9 +959,13 @@ for e in json.load(sys.stdin)["items"]:
   no_record "$RK2_DATA"
   stop_node
 
-  # (b) The SAME data-dir path with a fresh store (--force) and fresh driver
-  # state, the directory gone: pending, FailedMount, nothing created.
-  "$RK_BIN" migrate import-snapshot "$RE_SNAP" --data-dir "$RK_DATA" --force \
+  # (b) The SAME data-dir path with a fresh store and fresh driver state
+  # (the old data dir moved aside, the import into an absent directory), the
+  # volume directory gone: pending, FailedMount, nothing created.
+  local CSI_AWAY="$WORK/rk-csi-vol.away"
+  mv "$CSI_VOL" "$CSI_AWAY"
+  mv "$RK_DATA" "$WORK/rk-old"
+  "$RK_BIN" migrate import-snapshot "$RE_SNAP" --data-dir "$RK_DATA" --kms-key-file "$KMS_KEY" \
     --unsafe-allow-volatile --skip-rejects -o json >"$WORK/reimport-rk3.json"
   python3 - "$WORK/reimport-rk3.json" "$CSI_VOL" <<'PY'
 import json, sys
@@ -868,9 +973,7 @@ d = json.load(open(sys.argv[1]))
 want = [{"name": "rk-csi-pv", "node": "f036-node", "path": sys.argv[2]}]
 assert d["exported_pvs_pending_node_verification"] == want, d
 PY
-  rm -rf "$RK_DATA/csi-local/state"
-  local CSI_AWAY="$WORK/rk-csi-vol.away"
-  mv "$CSI_VOL" "$CSI_AWAY"
+  test ! -e "$RK_DATA/csi-local/state" || die "($mode) a fresh import created driver state"
   start_node "$RK_DATA" "$WORK/rk3.log"
   reader_pod
   MSG="$(failed_mount)"
@@ -884,6 +987,7 @@ PY
   # and writes no record. c1: the directory is back but unstamped (as the
   # harness created it: like a pre-F-084 volume or one whose xattrs a copy
   # lost) -> pending until an operator verifies and stamps it.
+  mkdir -p "$(dirname "$CSI_VOL")"
   mv "$CSI_AWAY" "$CSI_VOL"
   failed_mount_with "has no user.rustkube.csi-volume stamp"
   # c2: stamped for another volume.
