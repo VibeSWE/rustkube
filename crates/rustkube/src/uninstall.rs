@@ -513,17 +513,7 @@ pub fn resolve_roles(
     }
     // F-342: the logind drop-in stays while a role that stays arms graceful
     // node shutdown (an agent whose settings cannot be read is assumed to).
-    layout.keep_logind_dropin = match role {
-        Role::Agent => roles.server.is_some() && server_arms_shutdown,
-        Role::Server => {
-            picked.has_agent()
-                && picked
-                    .agent
-                    .as_ref()
-                    .is_none_or(|a| agent_arms_shutdown(a, read))
-        }
-        Role::All => false,
-    };
+    layout.keep_logind_dropin = false;
     if legacy {
         let unit = crate::service::AGENT_UNIT;
         match role {
