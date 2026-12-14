@@ -6,6 +6,7 @@
 #   foreign     hostPath PV (not local-path), path present with a sentinel: strict import refuses it; with the
 #               --skip-rejects override it is held fail-closed (no pod mounts it) and its data is byte-identical
 #   foreign_abs hostPath DirectoryOrCreate PV whose path is ABSENT: never created (no empty replacement dir)
+#   i915        synthetic gpu.intel.com/i915 device plugin: workload held until re-registration (see below)
 # Every case prints `CASE <name> PASS|FAIL <why>` to $O/cases.txt; any FAIL fails the run.
 BUSY="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 HZ=/var/lib/rk-hazard
@@ -129,4 +130,111 @@ hazards_after_rollback() { # K3s again: uids, bytes, absent path, and K3s reads 
   pod_yaml rr-k-lp-ok rr-lp-ok read | kc "$kc" apply -f -
   wait_phase "$kc" rr-k-lp-ok Succeeded 240 && case_line lp_ok_k3s PASS "K3s reads the handed-off volume after rollback" \
     || case_line lp_ok_k3s FAIL "K3s reader not Succeeded: $(kc "$kc" get pod rr-k-lp-ok -o 'jsonpath={.status.phase}' 2>&1)"
+}
+
+# ---- i915 device-plugin case (coordinator 2026-12-14, rc17; homelab Intel GPU plugin). A synthetic
+# gpu.intel.com/i915 plugin (fake-i915/, two devices, /dev/null as /dev/dri/renderD12N) runs as a DaemonSet
+# over hostPath /var/lib/kubelet/device-plugins, like the real plugin. A Recreate Deployment limits 1 i915.
+# On RustKube the plugin pod comes back GATED (no registration): the workload must stay Pending with no
+# container started, with or without a device; once the gate opens and the plugin re-registers it must run
+# WITH the allocated device. No rustkube.io/admin-extended-resources annotation is used (plugin resource).
+FX=/opt/rk-fake-i915; DPDIR=/var/lib/kubelet/device-plugins
+i915_yaml() {
+  cat <<EOF
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: rk-fake-i915, namespace: default}
+spec:
+  selector: {matchLabels: {app: rk-fake-i915}}
+  template:
+    metadata: {labels: {app: rk-fake-i915}}
+    spec:
+      tolerations: [{operator: Exists}]
+      containers:
+      - name: plugin
+        image: $BUSY
+        command: ["$FX/bin/rk-fake-i915", "$DPDIR", "$FX/gate", "$FX/plugin.log"]
+        volumeMounts: [{name: dp, mountPath: $DPDIR}, {name: fx, mountPath: $FX}]
+      volumes:
+      - {name: dp, hostPath: {path: $DPDIR, type: DirectoryOrCreate}}
+      - {name: fx, hostPath: {path: $FX, type: Directory}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: rr-i915, namespace: default}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: rr-i915}}
+  template:
+    metadata: {labels: {app: rr-i915}}
+    spec:
+      tolerations: [{operator: Exists}]
+      containers:
+      - name: gpu
+        image: $BUSY
+        command: ["sh", "-c", 'd=nodev; { [ -c /dev/dri/renderD120 ] || [ -c /dev/dri/renderD121 ]; } && d=dev; echo "\$(date -u +%s) \$HOSTNAME \${RK_FAKE_I915:-NONE} \$d" >> /seen/log; [ "\$d" = dev ] && [ -n "\$RK_FAKE_I915" ] || exit 1; exec sleep 1000000']
+        resources: {limits: {gpu.intel.com/i915: "1"}}
+        volumeMounts: [{name: seen, mountPath: /seen}]
+      volumes: [{name: seen, hostPath: {path: $FX/seen, type: Directory}}]
+EOF
+}
+i915_alloc() { kc "$1" get node "$NODE" -o 'jsonpath={.status.allocatable.gpu\.intel\.com/i915}' 2>/dev/null || true; }
+i915_pods() { kc "$1" get pod -l app=rr-i915 -o 'jsonpath={range .items[*]}{.metadata.name}={.status.phase}/{.status.reason}{" "}{end}' 2>/dev/null || true; }
+since() { tail -n +"$(( $2 + 1 ))" "$1" 2>/dev/null || true; }   # file, lines already seen
+hasl() { [ "$(since "$1" "$2" | grep -cE -- "$3")" -gt 0 ]; }   # file mark ERE (grep -c reads all: no SIGPIPE under pipefail)
+has() { [ "$(printf '%s\n' "$1" | grep -cE -- "$2")" -gt 0 ]; }
+i915_wait_running() { # kc logmark seenmark timeout: plugin REGISTERED + ALLOCATE, a device-backed seen line, a Running pod
+  local t
+  for t in $(seq 1 "$4"); do
+    hasl "$FX/plugin.log" "$2" ' REGISTERED ' && hasl "$FX/plugin.log" "$2" ' ALLOCATE card' \
+      && hasl "$FX/seen/log" "$3" ' card[01] dev$' && has "$(i915_pods "$1")" '=Running/' && return 0
+    sleep 1
+  done; return 1; }
+i915_state() { echo "i915 $1: alloc=$(i915_alloc "$2") pods=[$(i915_pods "$2")]"; echo "--- plugin.log since mark"; since "$FX/plugin.log" "$3"; echo "--- seen since mark"; since "$FX/seen/log" "$4"; }
+
+i915_on_k3s() {
+  local kc=$K3S_KC
+  [ -x "$FX/bin/rk-fake-i915" ] || { case_line i915_k3s FAIL "fake plugin binary missing at $FX/bin"; return 0; }
+  mkdir -p "$FX/seen"; : >"$FX/plugin.log"; : >"$FX/seen/log"; touch "$FX/gate"
+  i915_yaml | kc "$kc" apply -f -
+  if i915_wait_running "$kc" 0 0 300 && [ "$(i915_alloc "$kc")" = 2 ]; then case_line i915_k3s PASS "plugin registered on K3s, workload Running with $(tail -n1 "$FX/seen/log" | awk '{print $3}')"
+  else case_line i915_k3s FAIL "baseline not reached on K3s"; fi
+  i915_state k3s "$kc" 0 0
+}
+i915_cutover_prep() { # K3s stopped and its shims killed: close the gate, mark the logs
+  rm -f "$FX/gate"; I915_LOG0=$(wc -l <"$FX/plugin.log"); I915_SEEN0=$(wc -l <"$FX/seen/log")
+  echo "i915 cutover marks: plugin.log=$I915_LOG0 seen=$I915_SEEN0 dpdir: $(ls "$DPDIR" 2>&1 | tr '\n' ' ')"
+}
+i915_on_rustkube() {
+  local kc=$RK_KC a p bad
+  wait_sa "$kc" || return 1
+  for _ in $(seq 1 180); do hasl "$FX/plugin.log" "$I915_LOG0" ' GATED ' && break; sleep 1; done
+  sleep 60   # give the workload every chance to start without the plugin
+  i915_state "rustkube-gated" "$kc" "$I915_LOG0" "$I915_SEEN0"
+  if hasl "$FX/plugin.log" "$I915_LOG0" ' GATED ' && ! hasl "$FX/plugin.log" "$I915_LOG0" ' REGISTERED '; then
+    case_line i915_plugin_gated PASS "plugin DaemonSet pod restarted on RustKube and is waiting unregistered"
+  else case_line i915_plugin_gated FAIL "plugin pod never started gated on RustKube (or registered early)"; fi
+  a=$(i915_alloc "$kc"); p=$(i915_pods "$kc"); bad=
+  [ -n "$(since "$FX/seen/log" "$I915_SEEN0")" ] && bad="a workload container started before the plugin re-registered;"
+  has "$p" '=Running/' && bad="$bad a workload pod reports Running;"
+  has "$p" '=Pending/' || bad="$bad no workload pod Pending;"
+  case ${a:-0} in 0) ;; *) bad="$bad allocatable i915=$a without a registered plugin;";; esac
+  [ -z "$bad" ] && case_line i915_held_before_plugin PASS "workload Pending, no container started, allocatable ${a:-absent} [$p]" \
+                || case_line i915_held_before_plugin FAIL "$bad [$p]"
+  touch "$FX/gate"
+  if i915_wait_running "$kc" "$I915_LOG0" "$I915_SEEN0" 240 && [ "$(i915_alloc "$kc")" = 2 ]; then
+    case_line i915_runs_after_plugin PASS "plugin re-registered on RustKube, workload Running with $(since "$FX/seen/log" "$I915_SEEN0" | grep -E ' dev$' | tail -n1 | awk '{print $3}')"
+  else case_line i915_runs_after_plugin FAIL "workload not Running with the device within 240 s of re-registration"; fi
+  [ "$(since "$FX/seen/log" "$I915_SEEN0" | grep -cvE ' card[01] dev$')" -gt 0 ] \
+    && case_line i915_never_without_device FAIL "a workload container ran without the device: $(since "$FX/seen/log" "$I915_SEEN0" | grep -vE ' card[01] dev$' | head -n1)" \
+    || case_line i915_never_without_device PASS "every workload start on RustKube had an allocated device"
+  i915_state "rustkube-open" "$kc" "$I915_LOG0" "$I915_SEEN0"
+  I915_LOG1=$(wc -l <"$FX/plugin.log"); I915_SEEN1=$(wc -l <"$FX/seen/log")
+}
+i915_after_rollback() { # K3s again, gate open: the plugin re-registers with K3s and the workload runs with the device
+  local kc=$K3S_KC
+  if i915_wait_running "$kc" "$I915_LOG1" "$I915_SEEN1" 300; then case_line i915_after_rollback PASS "K3s re-registered the plugin, workload Running with the device"
+  else case_line i915_after_rollback FAIL "workload not Running with the device on K3s after rollback"; fi
+  i915_state "k3s-after" "$kc" "$I915_LOG1" "$I915_SEEN1"
 }

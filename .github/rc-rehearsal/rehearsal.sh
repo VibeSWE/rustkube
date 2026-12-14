@@ -9,6 +9,7 @@
 #   5. k3s --cluster-reset --cluster-reset-restore-path <export> -> K3s again (agent on, same node name,
 #      SA key bundle so RustKube-minted tokens still validate, as in the production runbook)
 #   6. rollback_rehearsal.py verify --rc (RPO 0: uids + digests + PVC bytes + TokenReview; RTO <= 15 min)
+# Volume + i915 device-plugin hazard cases: hazards.sh (fake plugin binary pre-built at /opt/rk-fake-i915/bin).
 set -euo pipefail
 RC=$1; B=$2; M=$3; O=$4
 . "$(dirname "$0")/params.env"
@@ -23,7 +24,7 @@ K3S_COMMON=(--data-dir "$K3S_DATA" --disable traefik,servicelb,metrics-server --
 RR=(python3 -B "$RC/tools/rollback-rehearsal/rollback_rehearsal.py")
 K3S_PID=; RK_PID=
 diag() { for f in "$O"/k3s*.log "$O"/rk.log; do [ -s "$f" ] && { echo "=== tail $f"; tail -n 60 "$f"; }; done; }
-cleanup() { rc=$?; [ $rc -ne 0 ] && diag; [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; [ -n "$K3S_PID" ] && kill "$K3S_PID" 2>/dev/null; wait 2>/dev/null; exit $rc; }
+cleanup() { rc=$?; cp /opt/rk-fake-i915/plugin.log "$O/i915-plugin.log" 2>/dev/null; cp /opt/rk-fake-i915/seen/log "$O/i915-seen.log" 2>/dev/null; [ $rc -ne 0 ] && diag; [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; [ -n "$K3S_PID" ] && kill "$K3S_PID" 2>/dev/null; wait 2>/dev/null; exit $rc; }
 trap cleanup EXIT
 kc() { "$K3S" kubectl --kubeconfig "$1" --request-timeout=20s "${@:2}"; }
 wait_api() { # kubeconfig label pid
@@ -50,6 +51,8 @@ wait_api "$K3S_KC" "K3s (pre-cutover)" "$K3S_PID"; wait_node "$K3S_KC"
 kc "$K3S_KC" create configmap pre-cutover-cm --from-literal=origin=k3s
 log "[1b] volume hazards on K3s (lp_ok Retain, lp_delete Delete, foreign hostPath present/absent)"
 hazards_on_k3s >>"$O/rehearsal.log" 2>&1
+log "[1d] synthetic gpu.intel.com/i915 device plugin + GPU-limited workload on K3s"
+i915_on_k3s >>"$O/rehearsal.log" 2>&1
 "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name pre-cutover --etcd-snapshot-compress=false >>"$O/k3s-1.log" 2>&1
 PRE_SNAP=$(ls -1 "$K3S_DATA"/server/db/snapshots/pre-cutover* | head -1)
 kill "$K3S_PID"; wait "$K3S_PID" 2>/dev/null || true; K3S_PID=
@@ -57,6 +60,7 @@ log "[1c] strict import (no --skip-rejects) must refuse the non-local-path PV"
 hazards_strict_import
 pkill -f containerd-shim 2>/dev/null || true; sleep 3   # K3s leaves its pod shims running after the server stops
 ip link del cni0 2>/dev/null || true; ip link del flannel.1 2>/dev/null || true
+i915_cutover_prep >>"$O/rehearsal.log" 2>&1
 
 log "[2] cutover: import into RustKube, start rustkube-server-single (RC bytes)"
 "$B/rustkube" migrate import-snapshot "$PRE_SNAP" --data-dir "$RK_DATA" --skip-rejects -o json >"$O/import.json"
@@ -78,6 +82,8 @@ wait_api "$RK_KC" "RustKube" "$RK_PID"; wait_node "$RK_KC"
 kc "$RK_KC" get cm pre-cutover-cm -o jsonpath='{.data.origin}' | grep -qx k3s
 log "[2b] volume hazards on RustKube (hand off lp_ok only)"
 hazards_on_rustkube >>"$O/rehearsal.log" 2>&1
+log "[2c] i915: workload held while the plugin is gated, runs with the device after re-registration"
+i915_on_rustkube >>"$O/rehearsal.log" 2>&1
 openssl pkey -in "$K3S_DATA/server/tls/service.key" -pubout >"$W/sa-keys.pem"
 openssl pkey -in "$RK_DATA/pki/sa.key" -pubout >>"$W/sa-keys.pem"
 
@@ -109,6 +115,7 @@ rc=${PIPESTATUS[0]}; set -e
 cp "$W/rc/results.jsonl" "$O/results.jsonl" 2>/dev/null || true
 log "[6b] volume hazards after the rollback"
 hazards_after_rollback >>"$O/rehearsal.log" 2>&1
+i915_after_rollback >>"$O/rehearsal.log" 2>&1
 fails=$(grep -c ' FAIL ' "$O/cases.txt" || true); log "hazard cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $fails FAIL"
 [ "$fails" -eq 0 ] || { [ "$rc" -eq 0 ] && rc=4; }
 python3 -I - "$W/run.json" "$O/run.redacted.json" <<'PY'
