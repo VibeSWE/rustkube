@@ -30,6 +30,12 @@ use rk_proxy_nft::{
 /// owner marker of the live table it resumes — any other pre-existing table
 /// is refused as foreign.
 #[allow(clippy::panic)]
+#[path = "suite/udp_r8.rs"]
+mod udp_r8;
+
+#[path = "suite/udp_r8_shim.rs"]
+mod udp_r8_shim;
+
 fn adopt_live_marker<B: rk_proxy_nft::NftBackend>(
     applier: ProxyNftApplier<B>,
     live: &FakeNftBackend,

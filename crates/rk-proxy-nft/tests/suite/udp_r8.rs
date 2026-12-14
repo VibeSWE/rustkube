@@ -1,0 +1,546 @@
+//! RC16FC-07-R8: the UDP conntrack reconcile scenarios of audit2 r7 (R7-1 ..
+//! R7-7), the restored r13 local/remote pairs, and the r8 scope rules (route
+//! history, absent table, NULL-NAT), each with live flows that must survive.
+//!
+//! Node addresses are `192.0.2.10`, `192.0.2.20`; `198.51.100.50` is a remote destination
+//! another system translates on the same port numbers, `10.0.0.5` a backend
+//! RustKube never had.
+
+#![allow(clippy::panic, clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use super::udp_r8_shim as shim;
+use super::*;
+
+const REMOTE: &str = "198.51.100.50";
+const CLIENT: (&str, u16) = ("203.0.113.9", 4000);
+
+fn flow(dst: (&str, u16), be: (&str, u16)) -> CtEntry {
+    rc16fc07_flow(17, CLIENT, dst, be)
+}
+
+fn flow_from(src: (&str, u16), dst: (&str, u16), be: (&str, u16)) -> CtEntry {
+    rc16fc07_flow(17, src, dst, be)
+}
+
+fn fresh(cleaner: &rk_proxy_nft::FakeConntrackCleaner) -> ProxyNftApplier<FakeNftBackend> {
+    ProxyNftApplier::new(FakeNftBackend::new())
+        .unwrap()
+        .with_conntrack_cleaner(cleaner.clone())
+}
+
+fn shared(
+    b: &Arc<FakeNftBackend>,
+    cleaner: &rk_proxy_nft::FakeConntrackCleaner,
+) -> ProxyNftApplier<Arc<FakeNftBackend>> {
+    ProxyNftApplier::new(Arc::clone(b))
+        .unwrap()
+        .with_conntrack_cleaner(cleaner.clone())
+}
+
+fn left(cleaner: &rk_proxy_nft::FakeConntrackCleaner, all: &[CtEntry]) -> Vec<CtEntry> {
+    rc16fc07_order(all, &cleaner.entries())
+}
+
+/// RC16FC-07-R7-1: deleting a populated UDP Service (its EndpointSlice
+/// unchanged) and creating it again over that slice each owe one scoped
+/// IPv4 reconcile, never a port-only sweep: the old frontend's flow goes,
+/// another system's same-port DNATs (remote destination, and a local one to
+/// a backend RustKube never had) on the live NodePort number survive, and so
+/// does the NodePort's own flow.
+#[test]
+fn r8_r7_1_service_delete_and_recreate_spare_same_port_dnats() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let np = r7_svc("np", "10.96.97.6", 30_553, None);
+    let other = r7_svc("other", "10.96.97.7", 0, None);
+    let eps: &[(&str, R7Eps<'_>)] = &[
+        ("np", &[("10.244.75.1", R7_READY)]),
+        ("other", &[("10.244.75.4", R7_READY)]),
+    ];
+    let both = r7_state(&cfg, &[np.clone(), other], eps);
+    let np_only = r7_state(&cfg, &[np], eps);
+    let unrelated = flow((REMOTE, 30_553), ("10.0.0.5", 30_553));
+    let unrelated_local = flow(("192.0.2.10", 30_553), ("10.0.0.5", 30_553));
+    let own = flow(("192.0.2.10", 30_553), ("10.244.75.1", 5353));
+    let old = flow(("10.96.97.7", 53), ("10.244.75.4", 5353));
+    let all = [unrelated, unrelated_local, own, old];
+
+    let cleaner = shim::cleaner(&[]);
+    let mut applier = fresh(&cleaner);
+    applier.sync_full(&both).unwrap();
+    for f in all {
+        cleaner.insert_entry(f);
+    }
+    let before = shim::dumps(&cleaner);
+    applier
+        .apply_diff(&diff(&both, &np_only), &np_only)
+        .unwrap();
+    assert_eq!(
+        left(&cleaner, &all),
+        vec![unrelated, unrelated_local, own],
+        "only the deleted Service's flow goes"
+    );
+    assert_eq!(shim::dumps(&cleaner), before + 1, "one scoped dump");
+    applier.apply_diff(&diff(&np_only, &both), &both).unwrap();
+    assert_eq!(
+        left(&cleaner, &all),
+        vec![unrelated, unrelated_local, own],
+        "recreating the Service over its slice deletes nothing"
+    );
+    assert!(!applier.has_pending_udp_evictions());
+}
+
+/// RC16FC-07-R7-2 (restores r13 P2-2): a NONLOCAL external IP X and a
+/// `ClusterIP` on port 30053, and NodePort 30053, all serve A. Removing X
+/// and the `ClusterIP` Service deletes their flows to A: a new packet to
+/// either cannot reach the NodePort (X is not a node address, the guard is
+/// `fib daddr type local`). The paired NodePort flow to the same backend at
+/// a local address survives.
+#[test]
+fn r8_r7_2_removed_nonlocal_vip_is_not_kept_by_a_same_number_node_port() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let x = "198.51.100.60";
+    let a = ("10.244.98.1", 5353);
+    let np = r6_make_svc("np", "10.96.98.1", "UDP", 53, 5353, 30_053, "None");
+    let mut ext = r6_make_svc("ext", "10.96.98.2", "UDP", 30_053, 5353, 0, "None");
+    ext.spec.external_ips = vec![x.to_owned()];
+    let cip = r6_make_svc("cip", "10.96.98.3", "UDP", 30_053, 5353, 0, "None");
+    let mut ext_gone = ext.clone();
+    ext_gone.spec.external_ips.clear();
+    let eps = [
+        r6_make_eps("np", "UDP", 5353, &[a.0]),
+        r6_make_eps("ext", "UDP", 5353, &[a.0]),
+        r6_make_eps("cip", "UDP", 5353, &[a.0]),
+    ];
+    let before = ProxyState::from_snapshots(&cfg, &[np.clone(), ext, cip], &eps);
+    let after = ProxyState::from_snapshots(&cfg, &[np, ext_gone], &eps);
+    let via_x = flow((x, 30_053), a);
+    let via_cip = flow(("10.96.98.3", 30_053), a);
+    let via_np = flow(("192.0.2.20", 30_053), a);
+    let all = [via_x, via_cip, via_np];
+
+    let cleaner = shim::cleaner(&[]);
+    let mut applier = fresh(&cleaner);
+    applier.sync_full(&before).unwrap();
+    for f in all {
+        cleaner.insert_entry(f);
+    }
+    applier.apply_diff(&diff(&before, &after), &after).unwrap();
+    assert_eq!(left(&cleaner, &all), vec![via_np]);
+}
+
+/// RC16FC-07-R7-3 (restores r13 P2-1): NodePort 30053 serves A, and another
+/// system translates remote `198.51.100.50:30053` to the same A. Turning the
+/// Service into a `ClusterIP` (slice unchanged), or removing its last
+/// endpoint, deletes the NodePort flow at the node address and leaves the
+/// remote translation alone (a NodePort never served that destination). An
+/// untranslated flow to a host listener on the NodePort number survives too.
+#[test]
+fn r8_r7_3_node_port_retirement_spares_remote_translations_to_the_same_backend() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let a = ("10.244.99.1", 5353);
+    let np = r6_make_svc("np", "10.96.99.1", "UDP", 53, 5353, 30_053, "None");
+    let cip = r6_make_svc("np", "10.96.99.1", "UDP", 53, 5353, 0, "None");
+    let with_a = |svc: &Service, ips: &[&str]| {
+        ProxyState::from_snapshots(
+            &cfg,
+            std::slice::from_ref(svc),
+            &[r6_make_eps("np", "UDP", 5353, ips)],
+        )
+    };
+    let start = with_a(&np, &[a.0]);
+    let local = flow(("192.0.2.10", 30_053), a);
+    let remote = flow((REMOTE, 30_053), a);
+    let listener = flow(("192.0.2.10", 30_053), ("192.0.2.10", 30_053));
+    let cluster = flow(("10.96.99.1", 53), a);
+    let all = [local, remote, listener, cluster];
+
+    for (end, kept) in [
+        (with_a(&cip, &[a.0]), vec![remote, listener, cluster]),
+        (with_a(&np, &[]), vec![remote, listener]),
+    ] {
+        let cleaner = shim::cleaner(&[]);
+        let mut applier = fresh(&cleaner);
+        applier.sync_full(&start).unwrap();
+        for f in all {
+            cleaner.insert_entry(f);
+        }
+        applier.apply_diff(&diff(&start, &end), &end).unwrap();
+        assert_eq!(left(&cleaner, &all), kept);
+    }
+}
+
+/// RC16FC-07-R7-4: local external IP X:30553 has only a serving-but-not-ready
+/// A (a reject-only frontend, filtered after NAT); NodePort 30553 of another
+/// Service serves A, so X:30553 reaches A through it. Removing that
+/// NodePort's last endpoint, or the NodePort itself, deletes the flow: new
+/// packets are rejected now. A real draining `ClusterIP` session to A (its
+/// Service still translates, with B ready) survives.
+#[test]
+fn r8_r7_4_reject_only_external_ip_does_not_protect_a_retired_node_port_flow() {
+    let (t, f) = (true, false);
+    let cfg = ProxyConfig::for_node("node-a");
+    let x = "192.0.2.10";
+    let a = ("10.244.31.1", 5353);
+    let mut ext = r6_make_svc("ext", "10.96.96.1", "UDP", 30_553, 5353, 0, "None");
+    ext.spec.external_ips = vec![x.to_owned()];
+    let np = r6_make_svc("np", "10.96.96.2", "UDP", 53, 5353, 30_553, "None");
+    let np_cip = r6_make_svc("np", "10.96.96.2", "UDP", 53, 5353, 0, "None");
+    let drain = r6_make_svc("drain", "10.96.96.5", "UDP", 53, 5353, 0, "None");
+    let st = |np: &Service, np_eps: &[(&str, bool, bool, bool)]| {
+        ProxyState::from_snapshots(
+            &cfg,
+            &[ext.clone(), np.clone(), drain.clone()],
+            &[
+                rc16fc07_eps("ext", "UDP", 5353, &[(a.0, f, t, f)]),
+                rc16fc07_eps("np", "UDP", 5353, np_eps),
+                rc16fc07_eps(
+                    "drain",
+                    "UDP",
+                    5353,
+                    &[(a.0, f, t, t), ("10.244.31.2", t, t, f)],
+                ),
+            ],
+        )
+    };
+    let start = st(&np, &[(a.0, t, t, f)]);
+    let via_x = flow((x, 30_553), a);
+    let draining = flow(("10.96.96.5", 53), a);
+    let all = [via_x, draining];
+
+    for end in [st(&np, &[]), st(&np_cip, &[(a.0, t, t, f)])] {
+        let cleaner = shim::cleaner(&[]);
+        let mut applier = fresh(&cleaner);
+        applier.sync_full(&start).unwrap();
+        for e in all {
+            cleaner.insert_entry(e);
+        }
+        applier.apply_diff(&diff(&start, &end), &end).unwrap();
+        assert_eq!(left(&cleaner, &all), vec![draining]);
+    }
+}
+
+/// RC16FC-07-R7-5: an older reconcile is owed (A -> B committed, its dump
+/// failed). Adding external IP X fails at the ownership probe, before any
+/// write, and the edit is reverted. The retry runs the owed reconcile (the
+/// flow to A goes) and never judges X, which no committed model owned: an
+/// independent flow to X:53 survives.
+#[test]
+fn r8_r7_5_failed_probe_for_a_speculative_vip_add_cleans_nothing() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let x = "198.51.100.70";
+    let svc = r6_make_svc("dns", "10.96.99.11", "UDP", 53, 5353, 0, "None");
+    let mut with_x = svc.clone();
+    with_x.spec.external_ips = vec![x.to_owned()];
+    let st = |svc: &Service, ip: &str| {
+        ProxyState::from_snapshots(
+            &cfg,
+            std::slice::from_ref(svc),
+            &[r6_make_eps("dns", "UDP", 5353, &[ip])],
+        )
+    };
+    let (on_a, on_b, b_with_x) = (
+        st(&svc, "10.244.99.21"),
+        st(&svc, "10.244.99.22"),
+        st(&with_x, "10.244.99.22"),
+    );
+    let to_a = flow(("10.96.99.11", 53), ("10.244.99.21", 5353));
+    let independent = flow((x, 53), ("10.244.99.22", 5353));
+    let all = [to_a, independent];
+
+    let cleaner = shim::cleaner(&[]);
+    let mut applier = fresh(&cleaner);
+    applier.sync_full(&on_a).unwrap();
+    cleaner.insert_entry(to_a);
+    shim::fail_next_dump(&cleaner);
+    let err = applier
+        .apply_diff(&diff(&on_a, &on_b), &on_b)
+        .expect_err("the dump failure is reported");
+    assert!(err.nft_committed());
+    assert!(applier.has_pending_udp_evictions());
+    cleaner.insert_entry(independent);
+
+    applier.backend().inject_probe_error(NftError::new(
+        NftErrorKind::Io,
+        "nft probe",
+        "transient probe failure",
+    ));
+    let err = applier
+        .apply_diff(&diff(&on_b, &b_with_x), &b_with_x)
+        .expect_err("the probe failure is reported");
+    assert!(!err.nft_committed(), "nothing was written");
+    applier.apply_diff(&diff(&on_b, &on_b), &on_b).unwrap();
+    assert_eq!(left(&cleaner, &all), vec![independent]);
+    assert!(!applier.has_pending_udp_evictions());
+}
+
+/// RC16FC-07-R7-6: the first cutover that adds NodePort 30553 to A loses its
+/// ACK (on a fresh applier, and on the first sync of an adopting one), a
+/// session starts through the possibly live NodePort, and the Service goes
+/// back to `ClusterIP` only before the retry: the retry deletes the NodePort
+/// session and keeps the `ClusterIP` one and another system's remote
+/// same-port translation.
+#[test]
+fn r8_r7_6_ambiguous_first_cutover_keeps_its_node_port_exposure_owed() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let a = ("10.244.99.31", 5353);
+    let eps = [r6_make_eps("tmp", "UDP", 5353, &[a.0])];
+    let st = |node_port: i32| {
+        let svc = r6_make_svc("tmp", "10.96.99.31", "UDP", 53, 5353, node_port, "None");
+        ProxyState::from_snapshots(&cfg, &[svc], &eps)
+    };
+    let (cluster, with_np) = (st(0), st(30_553));
+    let np_flow = flow(("192.0.2.10", 30_553), a);
+    let cluster_flow = flow(("10.96.99.31", 53), a);
+    // Another system's remote same-port translation to a backend RustKube
+    // never had. (The retry adopts a table whose committed prepare batches
+    // hold the NodePort map, so one to A would be judged: the adoption cost.)
+    let remote = flow((REMOTE, 30_553), ("10.0.0.6", 30_553));
+    let all = [np_flow, cluster_flow, remote];
+    let lost_ack = || NftError::new(NftErrorKind::AmbiguousCommit, "nft batch recv", "lost ACK");
+
+    // The applier on `b`, after a first applier synced `cluster` if `adopt`,
+    // and the number of batches written so far.
+    let start =
+        |b: &Arc<FakeNftBackend>, cleaner: &rk_proxy_nft::FakeConntrackCleaner, adopt: bool| {
+            let applier = if adopt {
+                let mut first = shared(b, cleaner);
+                first.sync_full(&cluster).unwrap();
+                drop(first);
+                adopt_live_marker(shared(b, cleaner), b)
+            } else {
+                shared(b, cleaner)
+            };
+            (applier, b.history().len())
+        };
+    for adopt in [false, true] {
+        // A dry run finds the cutover batch (the base chains' jump swap).
+        let dry = Arc::new(FakeNftBackend::new());
+        let (mut probe, from) = start(&dry, &shim::cleaner(&[]), adopt);
+        probe.sync_full(&with_np).unwrap();
+        let cutover = dry
+            .history()
+            .iter()
+            .skip(from)
+            .position(|r| {
+                r.transaction.ops.iter().any(
+                    |op| matches!(op, NftOp::FlushChain { chain, .. } if chain == "prerouting"),
+                )
+            })
+            .unwrap();
+
+        let b = Arc::new(FakeNftBackend::new());
+        let cleaner = shim::cleaner(&[]);
+        let (mut applier, _) = start(&b, &cleaner, adopt);
+        b.inject_error_after(cutover, lost_ack());
+        let err = applier
+            .sync_full(&with_np)
+            .expect_err("the lost ACK is reported");
+        assert!(err.is_ambiguous_commit(), "adopt={adopt}: {err}");
+        for f in all {
+            cleaner.insert_entry(f);
+        }
+        applier.sync_full(&cluster).unwrap();
+        assert_eq!(
+            left(&cleaner, &all),
+            vec![cluster_flow, remote],
+            "adopt={adopt}"
+        );
+        assert!(!applier.has_pending_udp_evictions());
+    }
+}
+
+/// RC16FC-07-R7-7: a NodePort flow to A outlives the stop; the adopting
+/// applier commits B but its first dump fails; before the retry the NodePort
+/// loses B (no endpoints) or the Service loses the NodePort. The retry still
+/// judges the kept table's NodePort: the flow to A goes; other systems'
+/// same-port translations (remote and local destinations) to backends
+/// RustKube never had survive.
+#[test]
+fn r8_r7_7_failed_adoption_dump_keeps_the_old_node_port_scope() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let a = ("10.244.99.41", 5353);
+    let st = |node_port: i32, ips: &[&str]| {
+        let svc = r6_make_svc("np", "10.96.99.41", "UDP", 53, 5353, node_port, "None");
+        ProxyState::from_snapshots(&cfg, &[svc], &[r6_make_eps("np", "UDP", 5353, ips)])
+    };
+    let on_a = st(30_553, &[a.0]);
+    let on_b = st(30_553, &["10.244.99.42"]);
+    let np_a = flow(("192.0.2.10", 30_553), a);
+    // Another system's translations to backends RustKube never had, at a
+    // remote and at a local destination on the NodePort number. (One at a
+    // remote destination to the kept backend A would be judged at adoption,
+    // where the kept table's guard is unknown: a documented cost.)
+    let remote = flow((REMOTE, 30_553), ("10.0.0.6", 30_553));
+    let foreign_local = flow(("192.0.2.20", 30_553), ("10.0.0.5", 30_553));
+    let all = [np_a, remote, foreign_local];
+
+    for end in [st(30_553, &[]), st(0, &["10.244.99.42"])] {
+        let b = Arc::new(FakeNftBackend::new());
+        let cleaner = shim::cleaner(&[]);
+        let mut first = shared(&b, &cleaner);
+        first.sync_full(&on_a).unwrap();
+        drop(first);
+        for f in all {
+            cleaner.insert_entry(f);
+        }
+        let mut next = adopt_live_marker(shared(&b, &cleaner), &b);
+        shim::fail_next_dump(&cleaner);
+        let err = next
+            .sync_full(&on_b)
+            .expect_err("the failed dump is reported");
+        assert!(err.nft_committed());
+        assert!(next.has_pending_udp_evictions());
+        assert_eq!(left(&cleaner, &all), all.to_vec(), "nothing judged yet");
+        next.apply_diff(&diff(&on_b, &end), &end).unwrap();
+        assert_eq!(left(&cleaner, &all), vec![remote, foreign_local]);
+        assert!(!next.has_pending_udp_evictions());
+    }
+}
+
+/// RC16FC-07-R8 (R4-3, on a running applier): secondary node address X
+/// answers NodePort 30553 when the first reconcile reads the routes, then is
+/// withdrawn; A -> B commits later. The flow X:30553 -> A is still judged
+/// (X was local in a route table read since the last successful reconcile)
+/// and deleted; a remote same-port translation to A survives.
+#[test]
+fn r8_r4_3_flow_through_an_address_withdrawn_before_the_change_is_judged() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let x = "192.0.2.30";
+    let a = ("10.244.99.51", 5353);
+    let st = |ip: &str| {
+        let svc = r6_make_svc("np", "10.96.99.51", "UDP", 53, 5353, 30_553, "None");
+        ProxyState::from_snapshots(&cfg, &[svc], &[r6_make_eps("np", "UDP", 5353, &[ip])])
+    };
+    let (on_a, on_b) = (st(a.0), st("10.244.99.52"));
+    let via_x = flow((x, 30_553), a);
+    let remote = flow((REMOTE, 30_553), a);
+    let all = [via_x, remote];
+
+    let cleaner = shim::cleaner(&[x]);
+    let mut applier = fresh(&cleaner);
+    applier.sync_full(&on_a).unwrap();
+    for f in all {
+        cleaner.insert_entry(f);
+    }
+    shim::set_local(&cleaner, &[]);
+    applier.apply_diff(&diff(&on_a, &on_b), &on_b).unwrap();
+    assert_eq!(left(&cleaner, &all), vec![remote]);
+}
+
+/// RC16FC-07-R8 (R4-4): the first commit over a table that is conclusively
+/// absent (here a fresh one, as after a retired table) judges the target's
+/// frontends with ANY backend: the flows to A through the `ClusterIP` and the
+/// local NodePort go, B's stay. A remote same-port translation to A and a
+/// flow to a VIP that is not ours survive. A failed owner probe is no
+/// "absent": it fails the attempt, deletes nothing, and the retry judges.
+#[test]
+fn r8_r4_4_absent_table_scopes_any_backend_behind_the_guard() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let svc = r6_make_svc("np", "10.96.99.61", "UDP", 53, 5353, 30_553, "None");
+    let on_b = ProxyState::from_snapshots(
+        &cfg,
+        &[svc],
+        &[r6_make_eps("np", "UDP", 5353, &["10.244.99.62"])],
+    );
+    let a = ("10.244.99.61", 5353);
+    let b = ("10.244.99.62", 5353);
+    let cip_a = flow(("10.96.99.61", 53), a);
+    let np_a = flow(("192.0.2.10", 30_553), a);
+    let cip_b = flow(("10.96.99.61", 53), b);
+    let remote = flow((REMOTE, 30_553), a);
+    let not_ours = flow(("10.96.200.1", 53), a);
+    let all = [cip_a, np_a, cip_b, remote, not_ours];
+
+    let cleaner = shim::cleaner(&[]);
+    for f in all {
+        cleaner.insert_entry(f);
+    }
+    let mut applier = fresh(&cleaner);
+    applier.backend().inject_probe_error(NftError::new(
+        NftErrorKind::Io,
+        "nft probe",
+        "transient probe failure",
+    ));
+    applier
+        .sync_full(&on_b)
+        .expect_err("the probe failure fails it");
+    assert_eq!(left(&cleaner, &all), all.to_vec(), "nothing judged");
+    applier.sync_full(&on_b).unwrap();
+    assert_eq!(left(&cleaner, &all), vec![cip_b, remote, not_ours]);
+}
+
+/// RC16FC-07-R8 (NULL-NAT): an untranslated UDP entry to a VIP `ip:port` of
+/// ours (made while no rule translated it) is deleted when the committed
+/// rules would translate a new packet; once the VIP has no frontend in the
+/// committed model, such an entry survives (the rules leave it alone).
+#[test]
+fn r8_null_nat_entry_is_judged_only_where_the_rules_act() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let svc = r6_make_svc("nn", "10.96.99.71", "UDP", 53, 5353, 0, "None");
+    let up = ProxyState::from_snapshots(
+        &cfg,
+        std::slice::from_ref(&svc),
+        &[r6_make_eps("nn", "UDP", 5353, &["10.244.99.71"])],
+    );
+    let moved = ProxyState::from_snapshots(
+        &cfg,
+        std::slice::from_ref(&svc),
+        &[r6_make_eps("nn", "UDP", 5353, &["10.244.99.72"])],
+    );
+    let gone = ProxyState::from_snapshots(&cfg, &[], &[]);
+    let vip = ("10.96.99.71", 53);
+    let null_nat = flow_from(("10.244.40.71", 9), vip, vip);
+    let to_b = flow_from(("10.244.40.72", 9), vip, ("10.244.99.72", 5353));
+
+    let cleaner = shim::cleaner(&[]);
+    let mut applier = fresh(&cleaner);
+    applier.sync_full(&up).unwrap();
+    cleaner.insert_entry(null_nat);
+    applier.apply_diff(&diff(&up, &moved), &moved).unwrap();
+    assert!(cleaner.entries().is_empty(), "the rules translate it now");
+
+    cleaner.insert_entry(null_nat);
+    cleaner.insert_entry(to_b);
+    applier.apply_diff(&diff(&moved, &gone), &gone).unwrap();
+    assert_eq!(
+        cleaner.entries(),
+        vec![null_nat],
+        "no frontend: the untranslated entry survives, the DNATed one goes"
+    );
+}
+
+/// RC16FC-07-R8: a failed local route read fails the reconcile before any
+/// dump; the obligation stays and the next apply deletes the stale flow.
+#[test]
+fn r8_failed_route_read_keeps_the_obligation() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let svc = r6_make_svc("rt", "10.96.99.81", "UDP", 53, 5353, 0, "None");
+    let st = |ip: &str| {
+        ProxyState::from_snapshots(
+            &cfg,
+            std::slice::from_ref(&svc),
+            &[r6_make_eps("rt", "UDP", 5353, &[ip])],
+        )
+    };
+    let (on_a, on_b) = (st("10.244.99.81"), st("10.244.99.82"));
+    let to_a = flow(("10.96.99.81", 53), ("10.244.99.81", 5353));
+
+    let cleaner = shim::cleaner(&[]);
+    let mut applier = fresh(&cleaner);
+    applier.sync_full(&on_a).unwrap();
+    cleaner.insert_entry(to_a);
+    let dumps = shim::dumps(&cleaner);
+    shim::fail_next_route_read(&cleaner);
+    let err = applier
+        .apply_diff(&diff(&on_a, &on_b), &on_b)
+        .expect_err("the route read failure is reported");
+    assert!(err.nft_committed());
+    assert!(applier.has_pending_udp_evictions());
+    assert_eq!(shim::dumps(&cleaner), dumps, "no dump without routes");
+    assert_eq!(cleaner.entries(), vec![to_a]);
+    applier.apply_diff(&diff(&on_b, &on_b), &on_b).unwrap();
+    assert!(cleaner.entries().is_empty());
+    assert!(!applier.has_pending_udp_evictions());
+}
