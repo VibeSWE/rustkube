@@ -2925,7 +2925,9 @@ async fn ephemeral_container_propagates_seccomp_and_fails_unsupported_profile() 
 #[tokio::test(start_paused = true)]
 async fn initial_pod_cgroup_failure_gates_container_startup() {
     let h = Harness::start().await;
-    h.rt.fail_pod_resource_updates(2);
+    // Held until checked (never a count of syncs: how often a pod's own
+    // status echo resyncs it is not what this test is about).
+    h.rt.fail_pod_resource_updates(u32::MAX);
 
     let mut p = pod("pod-cg-gate", vec![sized("app", "500m", "128Mi")]);
     p.spec.resources = Some(Box::new(v1::ResourceRequirements {
@@ -2946,6 +2948,7 @@ async fn initial_pod_cgroup_failure_gates_container_startup() {
         h.rt.op_names()
     );
     assert!(h.rt.pod_resources(&uid).is_none());
+    h.rt.fail_pod_resource_updates(0);
 
     // Once retries clear the injected failures, pod cgroup limits are applied
     // first and only then does the container start.
