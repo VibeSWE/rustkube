@@ -1222,6 +1222,15 @@ pub fn pin_error_is_dead(e: &io::Error) -> bool {
     )
 }
 
+/// F-340: whether a failed [`verify_pod_pid_ns`] proves the shared PID
+/// namespace broken (a missing pin or reaper, a proven mismatch) rather
+/// than having failed to look (`EMFILE`, `EACCES`, `ELOOP`, …: retried,
+/// never a `NotReady`).
+#[must_use]
+pub fn pid_ns_error_is_dead(e: &io::Error) -> bool {
+    pin_error_is_dead(e) || e.kind() == io::ErrorKind::InvalidInput
+}
+
 /// Waits up to `ms` for `fd` to become readable (`None`: plain sleep via `poll`).
 fn wait_readable(fd: Option<BorrowedFd<'_>>, ms: i64) -> bool {
     let ts = rustix::event::Timespec {

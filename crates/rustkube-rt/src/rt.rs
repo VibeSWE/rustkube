@@ -354,6 +354,12 @@ pub struct Rt {
     /// by the stopped-sandbox teardown ([`Rt::unpin_sandbox_pinned`]).
     /// Dropped once the directory is removed.
     pub(crate) sandbox_dirs: BTreeMap<PodUid, OwnedFd>,
+    /// F-340: journaled sandboxes whose directory could not be opened at
+    /// recovery for a reason other than its absence (`EMFILE`, `EACCES`,
+    /// …), with that reason: their state is unknown (never `NotReady`), no
+    /// container is launched into them, and the open is retried
+    /// ([`Rt::retry_sandbox_dirs`]).
+    pub(crate) sandbox_dirs_pending: BTreeMap<PodUid, String>,
     pub(crate) last_busy_retry: Instant,
     /// Outbound anchor records waiting for `EPOLLOUT` (see module docs).
     pub(crate) anchor_out: VecDeque<(Msg, Option<OwnedFd>)>,
@@ -659,6 +665,7 @@ impl Rt {
             stop_retry_pods: BTreeSet::new(),
             run_dir_fd: None,
             sandbox_dirs: BTreeMap::new(),
+            sandbox_dirs_pending: BTreeMap::new(),
             last_busy_retry: Instant::now(),
             anchor_out: VecDeque::new(),
             anchor_want_out: false,
@@ -1889,6 +1896,7 @@ impl Rt {
                 }
             }
             self.sandbox_dirs.remove(pod);
+            self.sandbox_dirs_pending.remove(pod);
         }
         Ok(n)
     }
@@ -1920,6 +1928,9 @@ impl Rt {
             return PinCheck::Live;
         }
         let Some(dir) = self.sandbox_dirs.get(&spec.pod_uid) else {
+            if let Some(why) = self.sandbox_dirs_pending.get(&spec.pod_uid) {
+                return PinCheck::Inconclusive(format!("sandbox directory not opened yet: {why}"));
+            }
             return PinCheck::Dead("sandbox directory not retained".to_owned());
         };
         match crate::launch::verify_sandbox_pins_at(dir.as_fd(), spec.host_network, spec.host_ipc) {
@@ -1990,23 +2001,54 @@ impl Rt {
     /// opened beneath the pinned run dir (`openat(.., O_DIRECTORY |
     /// O_NOFOLLOW)`) and retained in [`Self::sandbox_dirs`]. Returns how many
     /// could not be opened (those report not-ready / refuse launches).
+    ///
+    /// F-340: only a directory proven absent (`ENOENT` / `ENOTDIR`) is
+    /// lost; any other failure leaves the sandbox pending
+    /// ([`Self::sandbox_dirs_pending`]: unknown, retried), never `NotReady`.
     fn retain_sandbox_dirs(&mut self, run_dir_fd: BorrowedFd<'_>) -> u32 {
+        let pods: Vec<PodUid> = self.journal.state().sandboxes.keys().cloned().collect();
+        self.open_sandbox_dirs(run_dir_fd, pods)
+    }
+
+    /// F-340: retries opening the directory of every pending sandbox
+    /// ([`Self::sandbox_dirs_pending`]) still journaled.
+    pub(crate) fn retry_sandbox_dirs(&mut self) {
+        if self.sandbox_dirs_pending.is_empty() {
+            return;
+        }
+        let Some(run_dir_fd) = self.run_dir_fd.as_ref().and_then(|fd| fd.try_clone().ok()) else {
+            return;
+        };
+        let sandboxes = &self.journal.state().sandboxes;
+        self.sandbox_dirs_pending
+            .retain(|pod, _| sandboxes.contains_key(pod));
+        let pods: Vec<PodUid> = self.sandbox_dirs_pending.keys().cloned().collect();
+        let _missing = self.open_sandbox_dirs(run_dir_fd.as_fd(), pods);
+    }
+
+    fn open_sandbox_dirs(&mut self, run_dir_fd: BorrowedFd<'_>, pods: Vec<PodUid>) -> u32 {
         use rustix::fs::{Mode, OFlags};
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let pods: Vec<PodUid> = self.journal.state().sandboxes.keys().cloned().collect();
-        let sandboxes = rustix::fs::openat(run_dir_fd, SANDBOXES_DIR, flags, Mode::empty()).ok();
+        let sandboxes = rustix::fs::openat(run_dir_fd, SANDBOXES_DIR, flags, Mode::empty());
         let mut missing = 0u32;
         for pod in pods {
-            let fd = sandboxes
-                .as_ref()
-                .and_then(|sb| rustix::fs::openat(sb, pod.as_str(), flags, Mode::empty()).ok());
+            let fd = match &sandboxes {
+                Ok(sb) => rustix::fs::openat(sb, pod.as_str(), flags, Mode::empty()),
+                Err(e) => Err(*e),
+            };
             match fd {
-                Some(fd) => {
+                Ok(fd) => {
+                    self.sandbox_dirs_pending.remove(&pod);
                     self.sandbox_dirs.insert(pod, fd);
                 }
-                None => {
+                Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
                     missing += 1;
+                    self.sandbox_dirs_pending.remove(&pod);
                     emit!("RK rt sandbox_dir_unretained pod={pod}");
+                }
+                Err(e) => {
+                    emit!("RK rt sandbox_dir_unverified pod={pod} why=\"{e}\" action=retry");
+                    self.sandbox_dirs_pending.insert(pod, e.to_string());
                 }
             }
         }

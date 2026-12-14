@@ -3559,6 +3559,30 @@ impl Inner {
 }
 
 impl Inner {
+    /// Learns the rt's version capabilities once per process (best effort).
+    fn probe_capabilities_once(&self) {
+        if !self.capabilities_probed.load(Ordering::Acquire) {
+            self.call(REQUEST_TIMEOUT, |c| {
+                let v = c.version()?;
+                self.record_version_capabilities(&v);
+                Ok(())
+            })
+            .ok();
+        }
+    }
+
+    /// A listed sandbox with its relist metadata: one whose pod sysctls are
+    /// not (yet) all written is never Ready (never adopted).
+    fn sandbox_info_relisted(&self, s: SandboxStatus) -> SandboxInfo {
+        let ready = s.state == SandboxState::Ready;
+        let (h, pending) = self.sandbox_relist_meta(&s.spec.pod_uid, ready);
+        let mut info = sandbox_info_owned(s, h);
+        if pending {
+            info.ready = false;
+        }
+        info
+    }
+
     fn record_version_capabilities(&self, v: &rustkube_rt::client::VersionInfo) {
         self.resource_update
             .store(v.resource_update, Ordering::Release);
@@ -3919,31 +3943,41 @@ impl PodRuntime for RtPodRuntime {
 
     async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
         self.blocking(|i| {
-            if !i.capabilities_probed.load(Ordering::Acquire) {
-                i.call(REQUEST_TIMEOUT, |c| {
-                    let v = c.version()?;
-                    i.record_version_capabilities(&v);
-                    Ok(())
-                })
-                .ok();
-            }
+            i.probe_capabilities_once();
             i.call(REQUEST_TIMEOUT, Client::list_sandboxes)
-                .map(|v| {
-                    v.into_iter()
-                        .map(|s| {
-                            let ready = s.state == SandboxState::Ready;
-                            let (h, pending) = i.sandbox_relist_meta(&s.spec.pod_uid, ready);
-                            let mut info = sandbox_info_owned(s, h);
-                            // A sandbox whose pod sysctls are not (yet) all
-                            // written is never Ready (never adopted).
-                            if pending {
-                                info.ready = false;
-                            }
-                            info
-                        })
-                        .collect()
-                })
+                .map(|v| v.into_iter().map(|s| i.sandbox_info_relisted(s)).collect())
                 .map_err(|e| rt_err("list sandboxes", &e))
+        })
+        .await
+    }
+
+    /// F-340: scoped to `pod_uid` ([`Client::list_sandboxes_scoped`]): a
+    /// sandbox of another pod whose state could not be established never
+    /// fails this pod's observation; this pod's own such sandbox is an error
+    /// (retried: neither adopted nor torn down, nothing launched into it),
+    /// never absent or `NotReady`.
+    async fn pod_sandbox(
+        &self,
+        pod_uid: &str,
+        _runtime_handler: &str,
+    ) -> Result<Option<SandboxInfo>> {
+        let uid = pod_uid.to_owned();
+        self.blocking(move |i| {
+            i.probe_capabilities_once();
+            let list = i
+                .call(REQUEST_TIMEOUT, Client::list_sandboxes_scoped)
+                .map_err(|e| rt_err("list sandboxes", &e))?;
+            let Some(s) = list.into_iter().find(|s| s.spec.pod_uid.as_str() == uid) else {
+                return Ok(None);
+            };
+            if s.state == SandboxState::Unknown {
+                return Err(err(
+                    ErrorKind::Runtime,
+                    "rustkube-rt sandbox",
+                    &format!("pod {uid}: the sandbox state could not be verified; retry"),
+                ));
+            }
+            Ok(Some(i.sandbox_info_relisted(s)))
         })
         .await
     }
