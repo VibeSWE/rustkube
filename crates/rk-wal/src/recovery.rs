@@ -15,11 +15,30 @@
 //!    `index += record_count` per frame. The segment ends at the **first** frame that fails
 //!    any check — a bad frame is never skipped. A CRC-valid frame with an unknown record kind
 //!    ([`crate::frame::FrameError::UnknownRecordKind`]) is refused like an unsupported header.
+//! 3a. **Interior damage** (newest live segment only, still read-only): when its scan stops on
+//!    anything but [`StopReason::SegmentFull`], every later 4 KiB block of that segment is
+//!    probed for a CRC-valid frame of the **same epoch** with `seq >= next_seq`
+//!    ([`crate::frame::decode_successor`]). Frames are appended in order and each is durable
+//!    before the next starts, and an epoch names one activation of one slot, so such a frame
+//!    proves the stopping frame was once durable: the stop is media damage hiding acknowledged
+//!    records, not a torn tail (etcd likewise treats a CRC mismatch before the last record as
+//!    corruption). It is recorded as [`RecoveryReport::interior_damage`]. Under
+//!    [`ChainBreakPolicy::Refuse`] (single voter) open refuses with
+//!    [`crate::WalErrorKind::Corrupt`] naming the slot and offset, before any byte is written,
+//!    whenever a hidden record lies above the compaction floor (always, for
+//!    [`crate::WalEngine::open_read_only`]). Hidden records all at or below the floor are
+//!    covered by the checkpoint, which is what a cut in the middle of a reset scrub leaves
+//!    behind, so that case keeps converging. [`ChainBreakPolicy::TruncateToPrefix`] (HA voter)
+//!    keeps the valid prefix exactly as for a chain break: its durable vote watermark
+//!    (`rk-raft-store` `ha::durability`) already covers post-ack loss of durable frames and
+//!    the leader re-replicates the suffix. A damaged *last* frame has no successor and stays
+//!    indistinguishable from a torn append: it is truncated as before.
 //! 4. Every later segment must start exactly at the previous segment's `(next_seq,
 //!    next_index)`; otherwise it and everything after it is an [`SlotState::Orphan`] and
 //!    [`RecoveryReport::chain_break`] is set.
-//! 5. [`ChainBreakPolicy::Refuse`] (single voter, default): a chain break or corrupt header
-//!    refuses start-up with [`crate::WalErrorKind::Corrupt`] **before any byte is written**.
+//! 5. [`ChainBreakPolicy::Refuse`] (single voter, default): a chain break, a corrupt header or
+//!    interior damage (step 3a) refuses start-up with [`crate::WalErrorKind::Corrupt`]
+//!    **before any byte is written**.
 //! 6. Compaction floor (still read-only): a log starting above `compacted_index + 1` is
 //!    refused with [`crate::WalErrorKind::MissingPrefix`] under every policy; a floor above the
 //!    durable index of an intact, non-empty chain with
@@ -79,6 +98,19 @@ pub struct SegmentInfo {
 const _: () = assert!(core::mem::size_of::<SegmentInfo>() <= 64);
 const _: () = assert!(core::mem::size_of::<SlotState>() <= 64);
 const _: () = assert!(core::mem::size_of::<RecoveryReport>() <= 96);
+const _: () = assert!(core::mem::size_of::<InteriorDamage>() <= 24);
+
+/// Interior damage in the newest live segment (module docs, step 3a): the frame at `offset`
+/// failed validation, yet CRC-valid frames of the same epoch follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InteriorDamage {
+    /// Byte offset of the first invalid frame (where the chain scan stopped).
+    pub offset: u64,
+    /// Highest record index carried by a frame after the damage.
+    pub last_hidden_index: u64,
+    /// Ring slot of the damaged segment.
+    pub slot: u32,
+}
 
 impl SegmentInfo {
     /// Empty segment right after activation with `h`.
@@ -155,6 +187,9 @@ pub struct RecoveryReport {
     pub orphan_segments: u32,
     /// How the newest segment ended (`None` for an empty log).
     pub tail_stop: Option<StopReason>,
+    /// Valid frames found after the newest segment's stop (step 3a); `None` for a clean or
+    /// genuinely torn tail.
+    pub interior_damage: Option<InteriorDamage>,
 }
 
 impl RecoveryReport {
@@ -184,6 +219,7 @@ impl Default for RecoveryReport {
             corrupt_headers: 0,
             orphan_segments: 0,
             tail_stop: None,
+            interior_damage: None,
         }
     }
 }
