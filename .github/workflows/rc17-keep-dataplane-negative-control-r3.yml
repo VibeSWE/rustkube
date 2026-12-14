@@ -1,0 +1,45 @@
+# DO-NOT-LAND: RC16FC-07 r3 negative control. HEAD reverts the A2-1/A2-2/A2-3
+# behaviour behind the same signatures; the new tests must fail.
+name: rc17-keep-dataplane-negative-control-r3
+on:
+  push:
+    branches: [t3/rc17-restart-keep-dataplane-negative-control-r3]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: rk-proxy-nft
+            filter: test(rc16fc07_a2_2)
+          - pkg: rustkube-server-single
+            filter: test(retire_deletes_only_the_table_of_this_data_dirs_marker) | test(failed_start_retires_the_proxy_table_only_with_the_runtime) | test(default_stop_keeps_the_programmed_table) | test(only_a_pod_tearing_stop_removes_the_table)
+          - pkg: rustkube
+            filter: test(disabling_the_proxy_retires_the_kept_table) | test(clean_stop_keeps_service_forwarding_and_restart_readopts_without_a_flush) | test(proxy_restart)
+    name: ${{ matrix.pkg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: targeted tests (expected to fail)
+        run: cargo nextest run --locked -p ${{ matrix.pkg }} --no-fail-fast -j 2 --build-jobs 2 --success-output final --failure-output final -E '${{ matrix.filter }}'

@@ -1851,7 +1851,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         let create = self.plan_table_creation()?;
         // RC16FC-07-A2-2: the first sync of this applier over a table a
         // predecessor left (a default stop, restart or crash) adopts it.
-        let adopting = matches!(create, TableCreate::Existing) && !self.tracker.bootstrapped;
+        let adopting = false; // DO-NOT-LAND control: r2 head never reconciles on adopt
+        let _ = matches!(create, TableCreate::Existing);
 
         // Inspect existing kernel table objects on first startup, full-resync recovery, or
         // when a prior cleanup ENOENT left active-generation verification pending so we allocate

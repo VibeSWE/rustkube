@@ -215,7 +215,9 @@ fn runtime_exit(stop_on_exit: bool, runtime_failed: bool) -> RuntimeExit {
 /// its pods and their Service forwarding.
 #[cfg(target_os = "linux")]
 fn failed_start_retires_proxy_table(exit: RuntimeExit) -> bool {
-    exit == RuntimeExit::Stop
+    // DO-NOT-LAND control: r2 head never retires after a failed start.
+    let _ = exit;
+    false
 }
 
 /// [`crate::addons::retire_kept_proxy_table`] after a failed start whose

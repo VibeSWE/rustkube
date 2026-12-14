@@ -183,16 +183,9 @@ pub fn retire_persisted_owner_table<B: NftBackend>(
     };
     let fail = |e: NftError| err_io(format!("retire rk-proxy nftables table inet {table}: {e}"));
     let (backend, ownership) = open().map_err(fail)?;
-    let mut applier =
-        ProxyNftApplier::with_proxy_config(backend, table, &ProxyConfig::for_node("retire"))
-            .and_then(|a| a.with_owner_marker(marker))
-            .map_err(fail)?;
-    Ok(
-        match applier.teardown_owned_outcome(&ownership).map_err(fail)? {
-            OwnedTeardown::Deleted(_) => Retired::Deleted,
-            OwnedTeardown::NotOwned | OwnedTeardown::AlreadyAbsent => Retired::NotOwned,
-        },
-    )
+    // DO-NOT-LAND control: r2 head never retires the kept table.
+    let _ = (backend, ownership, marker, ProxyConfig::for_node("retire"));
+    Ok(Retired::NotOwned)
 }
 
 fn is_valid_marker(m: &[u8]) -> bool {
