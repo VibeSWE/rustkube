@@ -44,10 +44,17 @@ k get --raw=/readyz >/dev/null || die "server never ready"
 # unspecified, broadcast or multicast webhook destinations (webhook/client.rs check_destination; both sides).
 WH_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<NF;i++) if ($i=="src") print $(i+1)}' | head -n 1)
 [[ "$WH_IP" =~ ^[0-9.]+$ ]] && [[ "$WH_IP" != 127.* ]] || die "no non-loopback IPv4 for the webhook ($WH_IP)"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=rk-echo -addext subjectAltName=IP:$WH_IP \
-  -keyout "$R/wh.key" -out "$R/wh.crt" >/dev/null 2>&1
+# A CA plus a CA:FALSE serverAuth leaf: rustls/webpki refuses a CA certificate used as the end entity (r4 run 49246879220:
+# CaUsedAsEndEntity on both sides).
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=rk-echo-ca -addext basicConstraints=critical,CA:TRUE \
+  -addext keyUsage=critical,keyCertSign,cRLSign -keyout "$R/ca.key" -out "$R/ca.crt" >/dev/null 2>&1 || die "webhook CA"
+openssl req -newkey rsa:2048 -nodes -subj /CN=rk-echo -keyout "$R/wh.key" -out "$R/wh.csr" >/dev/null 2>&1 || die "webhook CSR"
+printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:%s\n' "$WH_IP" >"$R/wh.ext"
+openssl x509 -req -in "$R/wh.csr" -CA "$R/ca.crt" -CAkey "$R/ca.key" -CAcreateserial -days 1 -extfile "$R/wh.ext" \
+  -out "$R/wh.crt" >/dev/null 2>&1 || die "webhook leaf"
+openssl verify -CAfile "$R/ca.crt" "$R/wh.crt" >/dev/null || die "webhook leaf does not verify against the CA"
 : >"$WL"; RK_WH_BIND=$WH_IP python3 -I "$HERE/echo_webhook.py" "$PORT" "$R/wh.crt" "$R/wh.key" "$WL" "$R/slow.txt" >"$O/webhook.out" 2>&1 & WH_PID=$!
-CA=$(base64 -w0 "$R/wh.crt")
+CA=$(base64 -w0 "$R/ca.crt")
 k create namespace "$NS" >/dev/null; k label namespace "$NS" rk-adm=1 >/dev/null
 for kind in Validating Mutating; do lk=$(echo "$kind" | tr 'A-Z' 'a-z'); k apply -f - >/dev/null <<EOF
 apiVersion: admissionregistration.k8s.io/v1
