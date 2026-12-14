@@ -9,6 +9,24 @@ use rk_csi_node::csi::{
 };
 use rk_csi_node::{Code, CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver, Status};
 
+use crate::types::{CsiVolumeSpec, PodUid};
+
+/// The CSI operation [`VolumeBackend::refresh_spec`] is asked about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CsiOperation {
+    /// `NodeStageVolume` on behalf of these desired pods (the stage's
+    /// consumers).
+    Stage {
+        /// Pods the stage is for.
+        consumers: Vec<PodUid>,
+    },
+    /// `NodePublishVolume` into this pod.
+    Publish {
+        /// Pod the publication is for.
+        pod: PodUid,
+    },
+}
+
 /// CSI node operations used by the volume manager.
 ///
 /// Implementations must be idempotent per the CSI spec (the reconciler
@@ -54,6 +72,23 @@ pub trait VolumeBackend: Send + Sync + 'static {
     /// `capacity_bytes` (`0`: not reported). Only called for drivers that
     /// advertise `EXPAND_VOLUME`. The default answers `UNIMPLEMENTED`
     /// without contacting any driver (backends that never expand).
+    /// Re-derives `spec` from current state immediately before `op` runs
+    /// (upstream re-reads the PV, its node affinity, the `CSIDriver`
+    /// `fsGroupPolicy` and the node secrets inside every mount operation,
+    /// never from the plan that queued it): `Ok(Some(spec))` replaces the
+    /// planned spec for this attempt only, `Ok(None)` keeps it. An error
+    /// holds the operation before anything is written or sent; it is
+    /// retried with the usual back-off, so it must be `UNAVAILABLE`-like
+    /// and carry no secret. The default keeps every spec.
+    fn refresh_spec(
+        &self,
+        op: CsiOperation,
+        spec: &CsiVolumeSpec,
+    ) -> impl Future<Output = Result<Option<CsiVolumeSpec>, Status>> + Send {
+        let _ = (op, spec);
+        core::future::ready(Ok(None))
+    }
+
     fn node_expand_volume(
         &self,
         driver: &str,
