@@ -30,8 +30,9 @@ use rustkube::uninstall::{
 const PODS: u32 = 5;
 const PLUGINS: [&str; 2] = ["ptp", "portmap"];
 
-/// A plugin that records each `DEL` and removes its per-attachment lease.
-fn fake_plugin(name: &str, root: &Path) -> String {
+/// A plugin (of plugin dir `tag`) that records each `DEL` and removes its
+/// per-attachment lease.
+fn fake_plugin(name: &str, root: &Path, tag: &str) -> String {
     format!(
         r#"#!/bin/sh
 if [ "$CNI_COMMAND" = "VERSION" ]; then
@@ -39,7 +40,7 @@ if [ "$CNI_COMMAND" = "VERSION" ]; then
   exit 0
 fi
 cat >/dev/null
-echo "{name}:$CNI_COMMAND:$CNI_CONTAINERID" >> "{root}/trace.log"
+echo "{tag}:{name}:$CNI_COMMAND:$CNI_CONTAINERID" >> "{root}/trace.log"
 if [ "$CNI_COMMAND" = "DEL" ]; then rm -f "{root}/lease-{name}-$CNI_CONTAINERID"; fi
 exit 0
 "#,
@@ -69,7 +70,7 @@ impl Fixture {
         fs::create_dir_all(&bin).unwrap();
         for p in PLUGINS {
             let path = bin.join(p);
-            fs::write(&path, fake_plugin(p, &self.root)).unwrap();
+            fs::write(&path, fake_plugin(p, &self.root, rel)).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         bin
@@ -168,9 +169,10 @@ impl Fixture {
         fs::read_to_string(self.path("trace.log")).unwrap_or_default()
     }
 
-    /// Every attachment was deleted by its own plugins in reverse chain
-    /// order, its leases are gone, and nothing is journaled any more.
-    fn assert_all_deleted(&self, layout: &Layout, data: &Path, cids: &[String]) {
+    /// Every attachment was deleted by the plugins of dir `tag` (only) in
+    /// reverse chain order, its leases are gone, and nothing is journaled
+    /// any more.
+    fn assert_all_deleted(&self, layout: &Layout, data: &Path, cids: &[String], tag: &str) {
         let trace = self.trace();
         for cid in cids {
             let lines: Vec<&str> = trace
@@ -179,7 +181,10 @@ impl Fixture {
                 .collect();
             assert_eq!(
                 lines,
-                [format!("portmap:DEL:{cid}"), format!("ptp:DEL:{cid}")],
+                [
+                    format!("{tag}:portmap:DEL:{cid}"),
+                    format!("{tag}:ptp:DEL:{cid}")
+                ],
                 "{trace}"
             );
             for p in PLUGINS {
@@ -190,7 +195,11 @@ impl Fixture {
             }
         }
         let mut warnings = Vec::new();
-        assert!(scan::cni_attachments(layout, &mut warnings).is_empty());
+        let left = scan::cni_attachments(layout, &mut warnings);
+        assert!(
+            left.iter().all(|a| !cids.contains(&a.container_id)),
+            "{left:?}"
+        );
         if !data.join("cni").is_dir() {
             return; // removed with its data dir
         }
@@ -281,7 +290,7 @@ fn f322_rc16_server_config_selected_by_the_unit_env_file() {
         .filter_map(Result::err)
         .collect();
     assert!(failed.is_empty(), "{failed:?}");
-    fx.assert_all_deleted(&layout, &data, &cids);
+    fx.assert_all_deleted(&layout, &data, &cids, "rk cni bin");
     assert!(
         !data.exists(),
         "the data dir is removed once its DELs succeeded"
@@ -313,7 +322,7 @@ fn f322_rc16_worker_custom_data_dir_and_quoted_bin_dir() {
         .filter_map(Result::err)
         .collect();
     assert!(failed.is_empty(), "{failed:?}");
-    fx.assert_all_deleted(&layout, &agent, &cids);
+    fx.assert_all_deleted(&layout, &agent, &cids, "opt/rk cni");
     // Without --cni-bin-dir the custom data dir is still discovered (its
     // DEL then searches the default dirs: not executed here).
     let other = fx.path("w2");
@@ -354,5 +363,53 @@ fn f322_persisted_search_path_wins_and_keeps_earlier_dirs() {
         .filter_map(Result::err)
         .collect();
     assert!(failed.is_empty(), "{failed:?}");
-    fx.assert_all_deleted(&layout, &data, &cids);
+    fx.assert_all_deleted(&layout, &data, &cids, "old-cni");
+}
+
+#[test]
+fn f322_voter_and_joined_agent_on_one_host_each_use_their_own_plugins() {
+    let fx = Fixture::new();
+    let server = fx.path("server");
+    let agent = fx.path("agent");
+    // The server (persisted at startup) and the agent (started by an older
+    // binary: configured only) use different plugin dirs; the server's
+    // config names yet another one, which must lose to its record.
+    let server_bin = fx.plugin_dir("server-cni");
+    let agent_bin = fx.plugin_dir("agent-cni");
+    let server_cids = fx.journal_pods(&server, "voter");
+    let agent_cids = fx.journal_pods(&agent, "agent");
+    rustkube_server_single::node_cni_settings::record(
+        &server,
+        Path::new("/etc/cni/net.d"),
+        core::slice::from_ref(&server_bin),
+    )
+    .unwrap();
+    let yaml = format!(
+        "single-node: true\ndata-dir: {}\ncni-bin-dir: /nonexistent/cni\n",
+        server.display()
+    );
+    let env = format!(
+        "RUSTKUBE_AGENT_ARGS=\"--data-dir {} --cni-bin-dir {}\"\n",
+        agent.display(),
+        agent_bin.display()
+    );
+    let layout = fx.layout(&yaml, Some(&env));
+    assert_eq!(layout.data_dirs, [server.clone(), agent.clone()]);
+    assert_eq!(layout.cni_search_path(&server.join("cni")), [server_bin]);
+    assert_eq!(layout.cni_search_path(&agent.join("cni")), [agent_bin]);
+
+    let all: Vec<String> = server_cids.iter().chain(&agent_cids).cloned().collect();
+    let steps = fx.plan(&layout, &all);
+    let dels = steps
+        .iter()
+        .filter(|s| matches!(s, Step::CniDel(_)))
+        .count();
+    assert_eq!(dels, all.len(), "{steps:?}");
+    let failed: Vec<String> = run(&layout, &steps)
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    fx.assert_all_deleted(&layout, &server, &server_cids, "server-cni");
+    fx.assert_all_deleted(&layout, &agent, &agent_cids, "agent-cni");
 }

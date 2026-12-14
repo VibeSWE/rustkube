@@ -10,10 +10,11 @@
 //!   unquoted trailing whitespace dropped, assignments with an invalid
 //!   name ignored; the last assignment of a name wins ([`lookup`]).
 //! * [`split_exec_words`]: how an unbraced `$VAR` word on `ExecStart=`
-//!   expands: the value split at whitespace into words, quotes removed
-//!   (`'...'` literal, `"..."` with backslash escapes, a backslash outside
-//!   quotes escaping the next character; an unterminated quote ends at the
-//!   end of the value).
+//!   expands (`extract_first_word` with `EXTRACT_UNQUOTE | EXTRACT_RELAX`):
+//!   the value split at whitespace into words, `'...'` / `"..."` quotes
+//!   removed, a backslash escaping the next character inside or outside
+//!   quotes (a trailing one dropped), an unterminated quote ending at the
+//!   end of the value.
 
 /// Every valid `(name, value)` assignment of `text`, in file order.
 #[must_use]
@@ -173,28 +174,16 @@ pub fn split_exec_words(value: &str) -> Vec<String> {
             return words;
         }
         let mut w = String::new();
+        let mut quote: Option<char> = None;
         while let Some(c) = chars.next() {
-            match c {
-                c if c.is_whitespace() => break,
-                '\\' => w.push(chars.next().unwrap_or('\\')),
-                '\'' => {
-                    for q in chars.by_ref() {
-                        if q == '\'' {
-                            break;
-                        }
-                        w.push(q);
-                    }
-                }
-                '"' => {
-                    while let Some(q) = chars.next() {
-                        match q {
-                            '"' => break,
-                            '\\' => w.push(chars.next().unwrap_or('\\')),
-                            q => w.push(q),
-                        }
-                    }
-                }
-                c => w.push(c),
+            match (quote, c) {
+                // A trailing backslash is dropped; otherwise it escapes the
+                // next character, inside quotes too.
+                (_, '\\') => w.extend(chars.next()),
+                (Some(q), c) if c == q => quote = None,
+                (None, '\'' | '"') => quote = Some(c),
+                (None, c) if c.is_whitespace() => break,
+                (_, c) => w.push(c),
             }
         }
         words.push(w);
@@ -269,6 +258,9 @@ LAST=two
         assert_eq!(w("'' x"), ["", "x"]);
         // An unterminated quote runs to the end.
         assert_eq!(w("--d '/x y"), ["--d", "/x y"]);
+        // A backslash escapes inside single quotes too; a trailing one is
+        // dropped.
+        assert_eq!(w(r"'a\'b' c\"), [r"a'b", "c"]);
     }
 
     #[test]
