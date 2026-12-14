@@ -56,8 +56,8 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
   SOURCE is one of (detected from its contents, or --format):
     etcd     etcd v3 snapshot (etcdctl snapshot save, k3s etcd-snapshot save);
              an appended SHA-256 trailer is verified
-    sqlite   K3s / kine state.db; refused while state.db-wal holds uncheckpointed
-             frames (cleanly stop K3s, or checkpoint a COPY of the db first)
+    sqlite   K3s / kine state.db; refused while state.db-wal may contain frames
+             (stop K3s, copy state.db with state.db-wal, checkpoint the COPY)
     bundle   JSON: objects, arrays or Lists (kubectl get <types> -A -o json)
 
   CustomResourceDefinitions are imported before custom resources; every object is
