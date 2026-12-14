@@ -1410,6 +1410,40 @@ mod tests {
             let err = compile(&p, SchemaAdmission::Stored).expect_err(label);
             assert!(err.to_string().contains("pair wrapper"), "{label}: {err}");
         }
+        // R3-3: a non-pure canonical wrapper is a current shape only, so its
+        // whole subtree follows the current restrictions under Stored too.
+        for (label, p) in [
+            (
+                "CEL rule one allOf below the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"allOf":[{{"x-kubernetes-validations":[{{"rule":"false"}}]}}]}}]}}"#
+                ),
+            ),
+            (
+                "description in a not below the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"not":{{"description":"d"}}}}]}}"#
+                ),
+            ),
+            (
+                "properties.metadata two levels below the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"properties":{{"metadata":{{"type":"string"}}}},"allOf":[{{"anyOf":[{INT},{STR}],"oneOf":[{{"allOf":[{{"properties":{{"metadata":{{}}}}}}]}}]}}]}}"#
+                ),
+            ),
+        ] {
+            for admission in [SchemaAdmission::Strict, SchemaAdmission::Stored] {
+                let err = compile(&p, admission).expect_err(label);
+                assert_eq!(err.kind(), SchemaErrorKind::StructuralViolation, "{label}");
+            }
+        }
+        // ...while an ordinary rc16 branch beside the pure wrapper keeps rc16's
+        // acceptance.
+        let rc16 = format!(
+            r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"title":"t"}},{{"x-kubernetes-validations":[{{"rule":"true"}}]}}]}}"#
+        );
+        compile(&rc16, SchemaAdmission::Stored).expect("rc16 branches stay Stored");
+        assert!(compile(&rc16, SchemaAdmission::Strict).is_err());
         // Sibling value validations on the wrapper stay legal in both modes.
         let legal = format!(
             r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"maxLength":5}},{{"minimum":1}}]}}"#
