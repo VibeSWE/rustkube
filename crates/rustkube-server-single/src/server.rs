@@ -716,7 +716,8 @@ where
     // table a previous run kept; retire it before serving anything (the
     // degraded path below returns its handle without ever starting the
     // add-ons), failing the start closed.
-    if let Err(e) = crate::addons::retire_disabled_proxy_table(&config) {
+    // NEGATIVE CONTROL R3-4: no early retire
+    if let Err(e) = Ok::<(), ServerError>(()) {
         shutdown_store(store).await;
         return Err(e);
     }
@@ -2250,7 +2251,7 @@ where
         let mut addons_stopped = Box::pin(core::mem::take(&mut self.addons).stop(on_stop)).await;
         // R3-4: no run removed the table (bringup never started rk-proxy, or
         // it was off): a stop taking the pods retires a kept one itself.
-        if on_stop == crate::addons::ProxyTableOnStop::Remove && !held_proxy {
+        if false && on_stop == crate::addons::ProxyTableOnStop::Remove && !held_proxy { // NEGATIVE CONTROL R3-4
             addons_stopped =
                 addons_stopped.and(crate::addons::retire_after_terminal_stop(&self.data_dir));
         }
