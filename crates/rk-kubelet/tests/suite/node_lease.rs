@@ -7,6 +7,7 @@ use rk_api_coordination::Lease;
 use rk_api_core::core_v1 as v1;
 use rk_client_api::{ClientError, Identity, RequestContext};
 use rk_kubelet::config::TaintSpec;
+use rk_kubelet::error::ErrorKind;
 use rk_kubelet::fake::{FakeApiServer, FakeVerb};
 use rk_kubelet::lease::{LeaseController, LeaseOutcome};
 use rk_kubelet::node::{HealthSnapshot, NodeStatusOutcome, NodeStatusReporter, register_node};
@@ -544,7 +545,9 @@ async fn adoption_compares_the_configured_pod_cidr_with_the_stored_primary() {
                 assert_eq!(api.count(FakeVerb::Update, "nodes"), 1, "{what}");
             }
             Some(fragment) => {
-                let e = got.expect_err(&what).to_string();
+                let e = got.expect_err(&what);
+                assert_eq!(e.kind(), ErrorKind::PodCidrRefused, "{what}");
+                let e = e.to_string();
                 assert!(e.contains(fragment), "{what}: {e}");
                 assert_eq!(api.count(FakeVerb::Update, "nodes"), 0, "{what}: no write");
                 let n = api.get::<v1::Node>("", NODE).expect("node");
