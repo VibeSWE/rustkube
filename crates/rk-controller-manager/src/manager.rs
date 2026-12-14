@@ -162,15 +162,16 @@ use crate::workloads::{
 /// * `certificatesigningrequest-approving`, `-signing` and `-cleaner` —
 ///   [`crate::csr`], started by the embedding server with its CA (not a
 ///   variant: the signer needs key material the manager config never
-///   carries). Signers: `kubernetes.io/kube-apiserver-client-kubelet` and
-///   `kubernetes.io/kubelet-serving`.
+///   carries). Signers: `kubernetes.io/kube-apiserver-client-kubelet`,
+///   `kubernetes.io/kubelet-serving` and `kubernetes.io/kube-apiserver-client`
+///   (all with the cluster signing CA, upstream's shared
+///   `--cluster-signing-cert-file`).
 ///
 /// **Not implemented (owned by this node, `rk-controllers-rest`; still to
 /// do):** `ttl` (node TTL annotation),
 /// `legacy-serviceaccount-token-cleaner` (legacy Secret-based tokens),
-/// `validatingadmissionpolicy-status`,
-/// `service-cidr`, and the `kubernetes.io/kube-apiserver-client` CSR
-/// signer. (`kubernetes.io/legacy-unknown` is intentionally excluded for new
+/// `validatingadmissionpolicy-status`, and
+/// `service-cidr`. (`kubernetes.io/legacy-unknown` is intentionally excluded for new
 /// CSRs: upstream v1 validation rejects new `legacy-unknown` requests and
 /// retains the name only for compatibility with pre-v1 stored data.)
 ///
