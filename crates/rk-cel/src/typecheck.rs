@@ -7,6 +7,7 @@ use crate::ast::{
     BinaryOp, CompKind, CompKind2, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY,
     TwoVarComp, UnaryOp,
 };
+use crate::diag::{msg_no_overload, msg_undeclared, msg_undefined_field, msg_unselectable};
 use crate::error::{CelError, CelErrorKind, err_cold, err_depth_limit, err_msg1, err_msg2};
 use crate::regex_nfa::NfaRegex;
 use crate::schema::{CelListType, CelType, ObjectSchema};
@@ -194,6 +195,7 @@ pub(crate) fn typecheck(
         uses_old_self: false,
         depth: 0,
         max_depth,
+        diag: None,
     };
     let root_type = tc.check(arena.root)?;
     Ok(TypeCheckResult {
@@ -202,6 +204,52 @@ pub(crate) fn typecheck(
         uses_old_self: tc.uses_old_self,
         root_type,
     })
+}
+
+/// Collecting type check behind [`crate::diag::check_diagnostics`]: every
+/// node-local type error is recorded, in cel-go's wording, at the source byte
+/// offset cel-go reports it at (`offsets`, one per arena node), and the failing
+/// node is typed `dyn` so that one mistake does not cascade, as cel-go types
+/// it `error`. [`typecheck`] itself is unchanged. Only resource limits
+/// (`DepthLimitExceeded`) stay hard errors.
+pub(crate) fn typecheck_collect(
+    arena: &ExprArena,
+    env: &CompileEnv,
+    max_depth: usize,
+    offsets: Vec<usize>,
+) -> Result<(Vec<(usize, String)>, CelType), CelError> {
+    let mut tc = TypeChecker {
+        arena,
+        env,
+        node_types: vec![CelType::Dyn; arena.nodes.len()],
+        compiled_regexes: Vec::new(),
+        scopes: Vec::new(),
+        uses_old_self: false,
+        depth: 0,
+        max_depth,
+        diag: Some(Box::new(DiagState {
+            offsets,
+            issues: Vec::new(),
+        })),
+    };
+    let root_type = tc.check(arena.root)?;
+    let issues = tc.diag.take().map(|d| d.issues).unwrap_or_default();
+    Ok((issues, root_type))
+}
+
+/// Collecting-mode state of [`typecheck_collect`].
+struct DiagState {
+    /// Source byte offset of every arena node.
+    offsets: Vec<usize>,
+    /// Recorded `(byte offset, cel-go message)` issues, in check order.
+    issues: Vec<(usize, String)>,
+}
+
+impl DiagState {
+    fn record(&mut self, at: ExprId, message: String) {
+        let offset = self.offsets.get(at.as_usize()).copied().unwrap_or(0);
+        self.issues.push((offset, message));
+    }
 }
 
 /// Built-in type identifier names recognized in CEL (e.g., `type(x) == int`).
@@ -238,6 +286,8 @@ struct TypeChecker<'a> {
     uses_old_self: bool,
     depth: usize,
     max_depth: usize,
+    /// `Some` only in the collecting diagnostic mode ([`typecheck_collect`]).
+    diag: Option<Box<DiagState>>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -249,7 +299,122 @@ impl<'a> TypeChecker<'a> {
         }
         let res = self.check_inner(id);
         self.depth -= 1;
-        res
+        match res {
+            Err(err) if self.diag.is_some() && err.kind() != CelErrorKind::DepthLimitExceeded => {
+                Ok(self.collect_failure(id, &err))
+            }
+            other => other,
+        }
+    }
+
+    /// Type of an already checked node (`dyn` when unknown).
+    fn ty(&self, id: ExprId) -> CelType {
+        self.node_types
+            .get(id.as_usize())
+            .cloned()
+            .unwrap_or(CelType::Dyn)
+    }
+
+    /// Records a collecting-mode issue at `at`.
+    fn record(&mut self, at: ExprId, message: String) {
+        if let Some(diag) = self.diag.as_mut() {
+            diag.record(at, message);
+        }
+    }
+
+    /// Records the cel-go diagnostic for a node whose check failed and types it `dyn`.
+    #[cold]
+    #[inline(never)]
+    fn collect_failure(&mut self, id: ExprId, err: &CelError) -> CelType {
+        let message = self.celgo_message(id, err);
+        self.record(id, message);
+        if let Some(slot) = self.node_types.get_mut(id.as_usize()) {
+            *slot = CelType::Dyn;
+        }
+        CelType::Dyn
+    }
+
+    /// cel-go's wording of the error `err` raised while checking node `id`;
+    /// children were checked first, so their types are recorded.
+    fn celgo_message(&self, id: ExprId, err: &CelError) -> String {
+        let Some(expr) = self.arena.node(id) else {
+            return err.message().to_owned();
+        };
+        match expr {
+            Expr::Ident(idx) => msg_undeclared(self.arena.str_at(idx)),
+            Expr::Select { operand, field, .. } => {
+                let target = self.ty(operand);
+                let base = match &target {
+                    CelType::Optional(inner) => inner.as_ref(),
+                    other => other,
+                };
+                if matches!(base, CelType::Object(_) | CelType::Map(_)) {
+                    msg_undefined_field(self.arena.str_at(field))
+                } else {
+                    msg_unselectable(base)
+                }
+            }
+            Expr::Unary { op, operand } => {
+                let name = match op {
+                    UnaryOp::Not => "!_",
+                    UnaryOp::Neg => "-_",
+                };
+                msg_no_overload(name, None, &[self.ty(operand)])
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                msg_no_overload(binary_op_name(op), None, &[self.ty(lhs), self.ty(rhs)])
+            }
+            Expr::Ternary {
+                cond,
+                then_br,
+                else_br,
+            } => msg_no_overload(
+                "_?_:_",
+                None,
+                &[self.ty(cond), self.ty(then_br), self.ty(else_br)],
+            ),
+            Expr::Index {
+                operand,
+                index,
+                optional,
+            } => msg_no_overload(
+                if optional { "_[?_]" } else { "_[_]" },
+                None,
+                &[self.ty(operand), self.ty(index)],
+            ),
+            Expr::Call {
+                target,
+                func,
+                args_start,
+                args_len,
+            } => {
+                let func = self.arena.str_at(func);
+                if err.kind() == CelErrorKind::UnknownIdentifier {
+                    return msg_undeclared(func);
+                }
+                let args: Vec<CelType> = self
+                    .arena
+                    .arg_slice(args_start, args_len)
+                    .iter()
+                    .map(|&a| self.ty(a))
+                    .collect();
+                if !target.is_present() {
+                    return msg_no_overload(func, None, &args);
+                }
+                if let Some(Expr::Ident(ns_idx)) = self.arena.node(target) {
+                    let ns = self.arena.str_at(ns_idx);
+                    if is_builtin_namespace(ns) && !self.is_local_or_env_var(ns_idx, ns) {
+                        let mut qualified = String::with_capacity(ns.len() + func.len() + 1);
+                        qualified.push_str(ns);
+                        qualified.push('.');
+                        qualified.push_str(func);
+                        return msg_no_overload(&qualified, None, &args);
+                    }
+                }
+                msg_no_overload(func, Some(&self.ty(target)), &args)
+            }
+            _ => err.message().to_owned(),
+        }
     }
 
     fn check_inner(&mut self, id: ExprId) -> Result<CelType, CelError> {
@@ -800,7 +965,16 @@ impl<'a> TypeChecker<'a> {
                 let ns = self.arena.str_at(ns_idx);
                 if is_builtin_namespace(ns) && !self.is_local_or_env_var(ns_idx, ns) {
                     let arg_types = self.check_arg_types(arg_ids)?;
-                    return self.check_namespaced_call(call_id, ns, func, arg_ids, &arg_types);
+                    let r = self.check_namespaced_call(call_id, ns, func, arg_ids, &arg_types);
+                    if self.diag.is_some()
+                        && matches!(&r, Err(e) if e.kind() == CelErrorKind::UnknownIdentifier)
+                    {
+                        // cel-go: no `ns.func` overload, so `ns` is resolved
+                        // as an identifier (undeclared) and `func` as a
+                        // member function (reported at the call).
+                        self.record(target, msg_undeclared(ns));
+                    }
+                    return r;
                 }
             }
             let recv_ty = self.check(target)?;
@@ -1792,6 +1966,26 @@ fn resolve_object_field_type(obj: &ObjectSchema, field: &str) -> Result<CelType,
         "undefined field on closed object schema",
         field,
     ))
+}
+
+/// cel-go operator function name of a binary operator.
+const fn binary_op_name(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Or => "_||_",
+        BinaryOp::And => "_&&_",
+        BinaryOp::Eq => "_==_",
+        BinaryOp::Ne => "_!=_",
+        BinaryOp::Lt => "_<_",
+        BinaryOp::Le => "_<=_",
+        BinaryOp::Gt => "_>_",
+        BinaryOp::Ge => "_>=_",
+        BinaryOp::In => "@in",
+        BinaryOp::Add => "_+_",
+        BinaryOp::Sub => "_-_",
+        BinaryOp::Mul => "_*_",
+        BinaryOp::Div => "_/_",
+        BinaryOp::Rem => "_%_",
+    }
 }
 
 fn require_arity(func: &str, got: usize, expected: usize) -> Result<(), CelError> {

@@ -37,6 +37,7 @@ mod ast;
 mod authz;
 mod celgo_cost;
 pub mod cost;
+pub mod diag;
 pub mod error;
 pub mod eval;
 mod lexer;
@@ -54,6 +55,7 @@ pub use cost::{
     CostEstimate, DEFAULT_PER_CRD_COST_BUDGET, DEFAULT_PER_RULE_COST_BUDGET,
     DEFAULT_RUNTIME_COST_BUDGET, MAX_K8S_OBJECT_BYTES,
 };
+pub use diag::{CelDiagnostic, CelDiagnostics, check_diagnostics};
 pub use error::{CelError, CelErrorKind};
 pub use eval::{EvalContext, EvalOutcome, EvalScratch, ExtraVar};
 pub use program::{
