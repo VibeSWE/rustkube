@@ -1331,6 +1331,9 @@ impl<E: KubeletEnv> Worker<E> {
             let wait = match Box::pin(self.sync_pod()).await {
                 Ok(Outcome::Terminate) => break,
                 Ok(Outcome::Continue) => self.st.next_wake.take().unwrap_or(resync).min(resync),
+                // F-336: a sync cut short by a stopping kubelet (e.g. an
+                // abandoned kill) is not reported as a failure.
+                Err(_) if self.shutting_down() => return,
                 Err(e) => {
                     self.st.next_wake = None;
                     self.record(
@@ -6109,7 +6112,43 @@ struct Kill<'a> {
 /// remaining grace (≥ 2 s), or ([`Stop::Forced`]) an immediate `SIGKILL`
 /// (zero grace, no hook). `true` once the runtime confirmed the stop (only
 /// then is `ordering` told the container terminated).
+///
+/// F-336: a stopping kubelet never waits a grace period out. Once
+/// [`Shared::shutdown`] is set the kill is abandoned at once — `false`
+/// ("not stopped"), no event or other API write, counted in
+/// [`Shared::abandoned_kills`] — like upstream, whose kubelet returns from
+/// `run()` on its signal context (`cmd/kubelet/app/server.go:304,1004-1009`)
+/// and exits with pod workers mid-`StopContainer`. The runtime keeps the
+/// stop it was already sent (the managed runtime outlives a detaching
+/// server), the pod stays terminating in the API, and the next kubelet
+/// kills it again. `--stop-runtime-on-exit` is unaffected: its full stop
+/// (`Kubelet::teardown_all_pods_for_shutdown`) stops containers through the
+/// runtime directly, after the workers are joined.
 async fn kill_container<E: KubeletEnv>(
+    sh: &Shared<E>,
+    pod: &v1::Pod,
+    info: &ContainerInfo,
+    message: &str,
+    host: &str,
+    how: Kill<'_>,
+) -> bool {
+    let mut shutdown = sh.shutdown.clone();
+    if *shutdown.borrow_and_update() {
+        sh.abandoned_kills.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    tokio::select! {
+        biased;
+        stopped = Box::pin(kill_container_until_stopped(sh, pod, info, message, host, how)) => stopped,
+        _ = shutdown.wait_for(|stopping| *stopping) => {
+            sh.abandoned_kills.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+/// [`kill_container`] without the shutdown guard.
+async fn kill_container_until_stopped<E: KubeletEnv>(
     sh: &Shared<E>,
     pod: &v1::Pod,
     info: &ContainerInfo,
