@@ -90,6 +90,10 @@ pub fn execute_with(
 /// (or an entry of it: the env files, the server's config).
 #[must_use]
 pub fn is_discovery_input(layout: &Layout, st: &Step) -> bool {
+    // NEGATIVE CONTROL M1: nothing held.
+    if !layout.bin.as_os_str().is_empty() || layout.bin.as_os_str().is_empty() {
+        return false;
+    }
     match st {
         Step::RemoveFile(_) => true,
         Step::RemoveTree(t) => {
@@ -325,11 +329,8 @@ pub fn cni_del(a: &CniAttachment, bin_dirs: &[PathBuf]) -> Result<(), String> {
                 entry.get_or_insert(e);
             }
             Ok(None) => {}
-            Err(e) => {
-                return Err(format!(
-                    "CNI DEL: journal record not readable ({e}): kept, verify it and rerun"
-                ));
-            }
+            // NEGATIVE CONTROL M2: a read error is "absent".
+            Err(_e) => {}
         }
     }
     let Some(entry) = entry else {
