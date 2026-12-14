@@ -6465,10 +6465,13 @@ mod tests {
             "{e}"
         );
 
-        // --no-local-csi: the bare manager.
+        // --no-local-csi: the built-in driver is off (its volumes fail
+        // with the reason), the external-driver stack still runs (F-321
+        // A2-1).
         let (has_csi, _, res) = setup(cfg_for("off", true, false)).await;
-        assert!(!has_csi);
-        assert!(res.is_err());
+        assert!(has_csi, "external CSI drivers keep a host");
+        let e = res.expect_err("built-in volume without the built-in driver");
+        assert!(e.to_string().contains("disabled (--no-local-csi)"), "{e}");
         assert_eq!(
             std::fs::read(vol.join("payload")).expect("kept"),
             b"rc16fa09"
