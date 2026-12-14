@@ -122,10 +122,19 @@
 //! # Signing ([`sign_request`])
 //!
 //! Every approved, un-failed, not-yet-issued request for
-//! `kube-apiserver-client-kubelet` or `kubelet-serving` is re-validated and
-//! signed by the cluster CA for `min(spec.expirationSeconds, max)` with a
-//! time-ordered serial ([`rk_authn::ClusterCa::sign_public_key`]); an
-//! invalid approved request gets a `Failed` condition instead.
+//! `kube-apiserver-client-kubelet`, `kubelet-serving` or
+//! `kube-apiserver-client` is re-validated and signed by the cluster CA for
+//! `min(spec.expirationSeconds, max)` with a time-ordered serial
+//! ([`rk_authn::ClusterCa::sign_public_key`]); an invalid approved request
+//! gets a `Failed` condition (`SignerValidationFailure`) instead.
+//!
+//! `kubernetes.io/kube-apiserver-client` follows upstream v1.37.3
+//! `pkg/controller/certificates/signer` (`isKubeAPIServerClient`,
+//! `validAPIServerClientUsages`, `PermissiveSigningPolicy`); see
+//! [`kube_apiserver_client_spec`]. It is never auto-approved: an operator
+//! with `approve` on `signers/kubernetes.io/kube-apiserver-client` approves
+//! it, and `CertificateSubjectRestriction` admission has already refused
+//! `system:masters` subjects at create.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -137,8 +146,8 @@ use rk_api_core::{ConfigMap, Node};
 use rk_api_meta::Time;
 use rk_authn::csr::{NODE_CN_PREFIX, NODES_GROUP};
 use rk_authn::{
-    ClusterCa, LeafCertSpec, LeafKeyUsage, SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
-    SIGNER_KUBELET_SERVING, SystemClock,
+    ClusterCa, LeafCertSpec, LeafKeyUsage, ParsedCsr, SIGNER_KUBE_APISERVER_CLIENT,
+    SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SIGNER_KUBELET_SERVING, SystemClock,
 };
 use rk_client_api::{
     CreateOptions, DeleteOptions, GetOptions, Identity, ListOptions, NamespaceScope, ObjectRef,
@@ -1914,6 +1923,87 @@ pub fn issued_validity(csr: &CertificateSigningRequest, cfg: &CsrControllerConfi
     requested.clamp(MIN_DURATION, cfg.max_duration.max(MIN_DURATION))
 }
 
+/// Upstream `PermissiveSigningPolicy.Short`: a certificate living at least
+/// this long has its `notAfter` backdated by the `notBefore` skew.
+pub const SHORT_LIVED: Duration = Duration::from_secs(8 * 3600);
+
+/// Upstream `validAPIServerClientUsages`: every usage is `digital
+/// signature`, `key encipherment` or `client auth`, and `client auth` is
+/// present.
+///
+/// # Errors
+/// Upstream's message for the first offending usage, or for the missing
+/// `client auth`.
+pub fn validate_kube_apiserver_client_usages(usages: &[String]) -> Result<(), String> {
+    use rk_authn::csr::usages::{CLIENT_AUTH, DIGITAL_SIGNATURE, KEY_ENCIPHERMENT};
+    let mut has_client_auth = false;
+    for u in usages {
+        match u.as_str() {
+            DIGITAL_SIGNATURE | KEY_ENCIPHERMENT => {}
+            CLIENT_AUTH => has_client_auth = true,
+            other => return Err(format!("invalid usage for client certificate: {other}")),
+        }
+    }
+    if has_client_auth {
+        Ok(())
+    } else {
+        Err(format!(
+            "missing required usage for client certificate: {CLIENT_AUTH}"
+        ))
+    }
+}
+
+/// The certificate the `kubernetes.io/kube-apiserver-client` signer issues
+/// for an approved, signature-verified `parsed` request (upstream v1.37.3
+/// `isKubeAPIServerClient` + `authority.Sign` with
+/// `PermissiveSigningPolicy{Backdate: 5m, Short: 8h}`):
+///
+/// * the usages must pass [`validate_kube_apiserver_client_usages`];
+/// * the subject is the request's: `CN` (the username, required by the
+///   CA) and every `O` (the groups);
+/// * the request's DNS / IP SANs are carried over;
+/// * the certificate is never a CA (`BasicConstraints cA = FALSE`, also when
+///   the request asks for `cA = TRUE`: upstream discards every requested
+///   extension), with extended key usage `clientAuth` and the `KeyUsage`
+///   bits of the requested usages;
+/// * lifetime `validity` ([`issued_validity`]: `spec.expirationSeconds`
+///   clamped to `[10 min, max]`, `max` when unset), `notBefore` backdated
+///   5 min, and `notAfter = now + validity - 5 min` when `validity` is at
+///   least [`SHORT_LIVED`], otherwise `now + validity`; never past the CA's
+///   own `notAfter`.
+///
+/// Known gaps against upstream (no effect on Kubernetes authentication,
+/// which reads only `CN` and `O`): other subject attributes (`OU`, `C`,
+/// the Kubernetes user-UID attribute, ...) and e-mail / URI SANs of the
+/// request are not copied into the certificate.
+///
+/// # Errors
+/// The `Failed` condition message.
+pub fn kube_apiserver_client_spec(
+    parsed: &ParsedCsr,
+    usages: &[String],
+    validity: Duration,
+) -> Result<LeafCertSpec, String> {
+    validate_kube_apiserver_client_usages(usages)?;
+    let cn = parsed
+        .subject_cn
+        .clone()
+        .filter(|cn| !cn.is_empty())
+        .ok_or_else(|| "subject common name is required for a client certificate".to_owned())?;
+    let skew = rk_authn::DEFAULT_NOT_BEFORE_SKEW_SECS;
+    let secs = if validity >= SHORT_LIVED {
+        validity.as_secs().saturating_sub(skew)
+    } else {
+        validity.as_secs()
+    };
+    let mut spec = LeafCertSpec::client(cn, parsed.subject_orgs.clone())
+        .with_validity_secs(secs)
+        .with_not_before_skew_secs(skew);
+    spec.dns_names.clone_from(&parsed.dns_names);
+    spec.ip_addresses.clone_from(&parsed.ip_addresses);
+    Ok(spec)
+}
+
 /// Signs `csr` with `ca` (see the module docs).
 #[must_use]
 pub fn sign_request(
@@ -1922,7 +2012,10 @@ pub fn sign_request(
     cfg: &CsrControllerConfig,
 ) -> SignOutcome {
     let signer = csr.spec.signer_name.as_str();
-    if signer != SIGNER_KUBE_APISERVER_CLIENT_KUBELET && signer != SIGNER_KUBELET_SERVING {
+    if signer != SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+        && signer != SIGNER_KUBELET_SERVING
+        && signer != SIGNER_KUBE_APISERVER_CLIENT
+    {
         return SignOutcome::NotOurs;
     }
     let Some(request) = csr.spec.request.as_deref() else {
@@ -1933,12 +2026,18 @@ pub fn sign_request(
         Err(e) => return SignOutcome::Failed(format!("invalid certificate request: {e}")),
     };
     let validity = issued_validity(csr, cfg);
-    let spec = if signer == SIGNER_KUBE_APISERVER_CLIENT_KUBELET {
+    let spec = if signer == SIGNER_KUBE_APISERVER_CLIENT {
+        match kube_apiserver_client_spec(&parsed, &csr.spec.usages, validity) {
+            Ok(spec) => spec,
+            Err(e) => return SignOutcome::Failed(e),
+        }
+    } else if signer == SIGNER_KUBE_APISERVER_CLIENT_KUBELET {
         match rk_authn::validate_kubelet_client_csr(&parsed, &csr.spec.usages) {
             Ok(node) => LeafCertSpec::client(
                 format!("{NODE_CN_PREFIX}{node}"),
                 vec![NODES_GROUP.to_owned()],
-            ),
+            )
+            .with_validity_secs(validity.as_secs()),
             Err(e) => return SignOutcome::Failed(e),
         }
     } else {
@@ -1951,11 +2050,11 @@ pub fn sign_request(
                 );
                 spec.organizations = vec![NODES_GROUP.to_owned()];
                 spec.with_usages(LeafKeyUsage::ServerAuth)
+                    .with_validity_secs(validity.as_secs())
             }
             Err(e) => return SignOutcome::Failed(e),
         }
     }
-    .with_validity_secs(validity.as_secs())
     .with_csr_usages(&csr.spec.usages);
     match ca.sign_spki(&spec, &parsed.spki_der, &SystemClock) {
         Ok(issued) => SignOutcome::Issued {
@@ -3136,6 +3235,89 @@ mod tests {
         let mut other = c;
         other.spec.signer_name = "example.com/x".to_owned();
         assert_eq!(sign_request(&ca, &other, &cfg), SignOutcome::NotOurs);
+    }
+
+    /// RC16FB-01: an approved `kubernetes.io/kube-apiserver-client` request
+    /// is signed with the request's subject (upstream `isKubeAPIServerClient`
+    /// + `PermissiveSigningPolicy`), never as a CA; invalid usages get
+    /// `Failed`; the lifetime follows `expirationSeconds` within `[10 min,
+    /// max]` with upstream's `notAfter` backdate for long-lived certificates.
+    #[test]
+    fn rc16fb_01_kube_apiserver_client_signer_follows_upstream() {
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let cfg = CsrControllerConfig::default();
+        let g = rk_authn::generate_csr_with_extensions(
+            "alice",
+            &["dev".to_owned(), "ops".to_owned()],
+            &[rk_authn::csr::basic_constraints_extension(true)],
+        )
+        .unwrap();
+        let mut c = csr("a", "admin", &[], SIGNER_KUBE_APISERVER_CLIENT);
+        c.spec.request = Some(g.csr_pem.into_bytes());
+        c.spec.usages = vec![
+            usages::DIGITAL_SIGNATURE.to_owned(),
+            usages::KEY_ENCIPHERMENT.to_owned(),
+            usages::CLIENT_AUTH.to_owned(),
+        ];
+        let issued = |c: &CertificateSigningRequest| {
+            let pem = match sign_request(&ca, c, &cfg) {
+                SignOutcome::Issued { pem, .. } => Some(pem),
+                _ => None,
+            }
+            .unwrap();
+            let der = rk_authn::decode_pem_all(&pem, "CERTIFICATE")
+                .unwrap()
+                .remove(0);
+            rk_authn::parse_certificate(&der).unwrap()
+        };
+        // Short-lived (3600 s < 8 h): no notAfter backdate.
+        let cert = issued(&c);
+        assert_eq!(cert.subject_cn.as_deref(), Some("alice"));
+        assert_eq!(cert.subject_orgs, vec!["dev".to_owned(), "ops".to_owned()]);
+        assert!(!cert.is_ca(), "a requested cA=TRUE is never granted");
+        assert!(cert.has_client_auth_eku() && !cert.has_server_auth_eku());
+        assert!(cert.key_usage().contains(
+            rk_authn::KeyUsageBits::DIGITAL_SIGNATURE | rk_authn::KeyUsageBits::KEY_ENCIPHERMENT
+        ));
+        assert_eq!(cert.not_after_unix - cert.not_before_unix, 3600 + 300);
+        // Unset: the signer maximum, notAfter backdated by 5 min.
+        c.spec.expiration_seconds = None;
+        let cert = issued(&c);
+        assert_eq!(
+            cert.not_after_unix - cert.not_before_unix,
+            i64::try_from(DEFAULT_MAX_DURATION.as_secs()).unwrap()
+        );
+        // Above the maximum: capped (and backdated).
+        c.spec.expiration_seconds = Some(i32::MAX);
+        let cert = issued(&c);
+        assert_eq!(
+            cert.not_after_unix - cert.not_before_unix,
+            i64::try_from(DEFAULT_MAX_DURATION.as_secs()).unwrap()
+        );
+        // Only `client auth` is required; the optional usages may be absent.
+        c.spec.usages = vec![usages::CLIENT_AUTH.to_owned()];
+        assert!(issued(&c).has_client_auth_eku());
+        // Upstream `validAPIServerClientUsages` failures.
+        for (bad, want) in [
+            (
+                vec![usages::DIGITAL_SIGNATURE, usages::SERVER_AUTH],
+                "invalid usage for client certificate: server auth",
+            ),
+            (
+                vec![usages::CLIENT_AUTH, "signing"],
+                "invalid usage for client certificate: signing",
+            ),
+            (
+                vec![usages::DIGITAL_SIGNATURE, usages::KEY_ENCIPHERMENT],
+                "missing required usage for client certificate: client auth",
+            ),
+        ] {
+            c.spec.usages = bad.iter().map(|u| (*u).to_owned()).collect();
+            assert_eq!(
+                sign_request(&ca, &c, &cfg),
+                SignOutcome::Failed(want.to_owned())
+            );
+        }
     }
 
     #[test]
