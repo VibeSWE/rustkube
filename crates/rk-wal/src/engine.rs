@@ -572,8 +572,10 @@ impl<S: BlockStore> WalEngine<S> {
     /// Step 3a of [`crate::recovery`]: decides whether the newest segment's stop at
     /// `at.end_offset` (frame error `stop`) is a torn final write (`None`: the valid prefix is
     /// the log) or damage that may hide acknowledged records (`Some`). Read-only and open-time
-    /// only: it reads the rest of the segment once in window-sized chunks; nothing on the
-    /// commit path.
+    /// only, nothing on the commit path: it reads the rest of the segment in window-sized
+    /// chunks, and frame CRC checks, the provenance check of a legacy successor candidate
+    /// ([`Self::enclosed_by_older`]) and resuming the probe after either may reread
+    /// overlapping windows (audit RC16FA-01-R5-B1).
     ///
     /// Only one write is ever in flight (frames are written one durable write at a time), and
     /// it is at most one frame cap long ([`Self::frame_cap`]: 1 MiB in a v2 segment,
@@ -804,8 +806,11 @@ impl<S: BlockStore> WalEngine<S> {
     /// past `x`, so the apparent successor at `x` is bytes of that frame's payload (old user
     /// data a recycled rc16 slot never cleared), not a later write. Frames before the stop lie
     /// inside the recovered chain's own frames, so they are never taken as the enclosing one.
-    /// Legacy open only, and only for a CRC-valid successor candidate: at most one frame cap of
-    /// blocks is read, forward.
+    /// Legacy open only, and only for a CRC-valid successor candidate. Per candidate it scans
+    /// the range of possible enclosing frame starts (at most one frame cap of block headers,
+    /// forward); checking an enclosing frame's CRC can reread up to one buffer, and the caller
+    /// then resumes its probe with a fresh window, so windows may be reread (audit
+    /// RC16FA-01-R5-B1).
     fn enclosed_by_older(&mut self, h: &SegmentHeader, at: &SegmentInfo, x: u64) -> Result<bool> {
         let seg_len = self.geo.segment_len;
         let reach = max_frame_len(seg_len);
