@@ -1,7 +1,8 @@
 //! F-332 through the REST layer: graceful-deletion timestamps follow Go's
 //! wrapping arithmetic on the full-precision clock (`rest/delete.go:93-174`)
-//! and rc16's saturating-seconds records recover their start, so every
-//! stored `deletionTimestamp` stays a four-digit-year RFC 3339 time.
+//! literally, and rc16's saturating-seconds records are read Go-shaped from
+//! storage, so every served `deletionTimestamp` is a four-digit-year RFC 3339
+//! time.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -15,7 +16,7 @@ use rk_store_api::{ExpectRev, KvStore, TxnRequest, TxnReturnFlags, WriteOp};
 use rk_wire::Method;
 use serde_json::{Value, json};
 
-use crate::common::{call, call_raw, json_of};
+use crate::common::{call, call_raw, drain, json_of};
 
 type Api = ApiPipeline<MvccCacher>;
 
@@ -114,11 +115,51 @@ fn fractional_clock_deletion_timestamps_match_go() {
     assert_eq!(stamp(&a, "exact"), ("2027-01-15T08:00:05Z".to_owned(), 5));
 }
 
-/// R4-3: an rc16 record (saturating seconds: `start + grace`) held by a
-/// finalizer, put straight into storage as protobuf. DELETE 5 recovers the
-/// start (as rc16 did): `(T+5, 5)`; force: `(now, 0)`; every GET decodes;
-/// a merge patch removing the finalizer deletes it. A saturated rc16 value
-/// (`i64::MAX`) shortens relative to now.
+/// F-332-R5-1 (audit proof): a fresh record is read with Go's literal
+/// arithmetic, through storage. Created and deleted (grace `300e9` s, which
+/// wraps to `+4852094820.647 s`) at `T.1`: undoing the wrap gives `T -
+/// 0.647`, before creation, and Go still uses it. DELETE 5 at `T+10` is
+/// `(T+10, 1)`; at `T.2` it is `(T+4, 5)`. Grace `2^54` s wraps to the
+/// `Duration` minimum both ways: stored `1734-10-06T08:12:43Z`, then DELETE 5
+/// at `T+10` is `(T+10, 1)`.
+#[test]
+fn fresh_records_shorten_with_go_arithmetic_through_storage() {
+    const G: i64 = 300_000_000_000;
+    const MIN_GRACE: i64 = 1 << 54;
+    let (a, now) = clocked(T, 100_000_000);
+    for (name, grace) in [("late", G), ("imm", G), ("min", MIN_GRACE)] {
+        let (c, b) = req(&a, Method::Post, PODS, &bound_pod(name));
+        assert_eq!(c, 201, "{b}");
+        let (c, b) = delete(&a, name, grace);
+        assert_eq!(c, 200, "{b}");
+    }
+    assert_eq!(stamp(&a, "late"), ("2180-10-17T20:07:00Z".to_owned(), G));
+    assert_eq!(
+        stamp(&a, "min"),
+        ("1734-10-06T08:12:43Z".to_owned(), MIN_GRACE)
+    );
+    set(&now, T, 200_000_000);
+    delete(&a, "imm", 5);
+    assert_eq!(stamp(&a, "imm"), ("2027-01-15T08:00:04Z".to_owned(), 5));
+    set(&now, T + 10, 0);
+    for name in ["late", "min"] {
+        let (c, b) = delete(&a, name, 5);
+        assert_eq!(c, 200, "{name}: {b}");
+        assert_eq!(
+            stamp(&a, name),
+            ("2027-01-15T08:00:10Z".to_owned(), 1),
+            "{name}"
+        );
+    }
+}
+
+/// F-332-R5-3: rc16 records (saturating seconds: `start + grace`) held by a
+/// finalizer, put straight into storage as protobuf, read Go-shaped before
+/// any write: GET, LIST and WATCH all decode (`(T + 4852094820, 300e9)` for
+/// `start = T`; `creationTimestamp` stands in for the saturated value's
+/// start). DELETE 5 then shortens like Go's record (`(T+4, 5)`; saturated:
+/// `(now, 1)`), a force is `(now, 0)`, a merge patch removing the
+/// finalizer deletes them.
 #[test]
 fn rc16_pending_deletions_stay_readable_through_redelete_force_and_patch() {
     const G: i64 = 300_000_000_000;
@@ -158,14 +199,66 @@ fn rc16_pending_deletions_stay_readable_through_redelete_force_and_patch() {
         .unwrap();
     }
 
+    // Before any write: GET, LIST and WATCH see Go-shaped, decodable pods.
+    let want = [
+        ("legacy", "2180-10-17T20:07:00Z"),
+        ("saturated", "2180-10-17T20:05:20Z"),
+    ];
+    for (name, ts) in want {
+        assert_eq!(stamp(&a, name), (ts.to_owned(), G), "GET {name}");
+    }
+    let (c, list) = req(&a, Method::Get, PODS, &Value::Null);
+    assert_eq!(c, 200, "{list}");
+    let listed: Vec<(String, String)> = list["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|p| {
+            let ts = p["metadata"]["deletionTimestamp"].as_str().unwrap();
+            Time::parse(ts).unwrap_or_else(|e| panic!("LIST {ts:?} must decode: {e:?}"));
+            (
+                p["metadata"]["name"].as_str().unwrap().to_owned(),
+                ts.to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        want.map(|(n, t)| (n.to_owned(), t.to_owned())),
+        "LIST"
+    );
+    let events = drain(call(
+        &a,
+        Method::Get,
+        &format!("{PODS}?watch=true&resourceVersion=0"),
+        &Value::Null,
+    ))
+    .unwrap_or_else(|e| panic!("WATCH: {e:?}"));
+    let mut watched: Vec<(String, String)> = events
+        .iter()
+        .filter(|e| e.kind == "ADDED")
+        .map(|e| {
+            let m = &e.object["metadata"];
+            let ts = m["deletionTimestamp"].as_str().unwrap();
+            Time::parse(ts).unwrap_or_else(|e| panic!("WATCH {ts:?} must decode: {e:?}"));
+            (m["name"].as_str().unwrap().to_owned(), ts.to_owned())
+        })
+        .collect();
+    watched.sort();
+    assert_eq!(
+        watched,
+        want.map(|(n, t)| (n.to_owned(), t.to_owned())),
+        "WATCH"
+    );
+
     let (c, b) = delete(&a, "legacy", 5);
     assert_eq!(c, 200, "{b}");
-    assert_eq!(stamp(&a, "legacy"), ("2027-01-15T08:00:05Z".to_owned(), 5));
+    assert_eq!(stamp(&a, "legacy"), ("2027-01-15T08:00:04Z".to_owned(), 5));
     let (c, b) = delete(&a, "saturated", 5);
     assert_eq!(c, 200, "{b}");
     assert_eq!(
         stamp(&a, "saturated"),
-        ("2027-01-15T08:00:06Z".to_owned(), 5)
+        ("2027-01-15T08:00:01Z".to_owned(), 1)
     );
 
     set(&now, T + 2, 0);
