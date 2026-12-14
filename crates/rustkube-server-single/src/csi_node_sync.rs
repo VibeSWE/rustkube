@@ -57,7 +57,11 @@
 //!   completion. An operation owns every write it issued until that write
 //!   settled: the hook's operation runs as its own task, so the watcher's
 //!   hook deadline answers the plugin while the operation keeps awaiting
-//!   its writes, then undoes the attempt.
+//!   its writes, then undoes the attempt. A write whose outcome is unknown
+//!   (`504`, transport failure: it may still commit) counts as settled only
+//!   once its object moved past the `resourceVersion` it was guarded by
+//!   (or, a creation, once the object exists); until then the undo is
+//!   retried and owns everything.
 //! * **Failed registrations are unpublished.** Like upstream
 //!   `RegisterPlugin`, which calls `UninstallCSIDriver` when installing
 //!   fails, a registration attempt that failed, whose hook was gone when it
@@ -699,6 +703,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether a failed write may have applied, or may still apply: anything
+/// but an API status the apiserver answers without writing (`4xx`; `503`,
+/// a store failure that definitely did not mutate). An uncertain `504`, a
+/// transport failure or an undecodable answer may still commit (a queued
+/// Raft write is not cancelled with its request).
+fn may_have_applied(e: &ClientError) -> bool {
+    !e.status_code()
+        .is_some_and(|c| (400..500).contains(&c) || c == 503)
+}
+
 struct SyncInner<C> {
     client: C,
     ctx: RequestContext,
@@ -737,6 +751,41 @@ struct Written {
     node_id: String,
 }
 
+/// The object a write targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Object {
+    Node,
+    CsiNode,
+}
+
+/// A write whose outcome is unknown ([`may_have_applied`]): it can still
+/// commit, at its precondition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unsettled {
+    object: Object,
+    /// The `resourceVersion` it is guarded by; `None`: a `CSINode`
+    /// creation (guarded by the object's absence).
+    precondition: Option<String>,
+}
+
+impl Unsettled {
+    /// Settled once its object moved past the precondition (a guarded
+    /// write then applied already or can never apply): another
+    /// `resourceVersion`, the object gone, or (a creation) the object
+    /// present. One read of the object as it was can never establish it.
+    fn settled(&self, node_rv: Option<&str>, csi_rv: Option<&str>) -> bool {
+        let live = match self.object {
+            Object::Node => node_rv,
+            Object::CsiNode => csi_rv,
+        };
+        match (&self.precondition, live) {
+            (None, live) => live.is_some(),
+            (Some(_), None) => true,
+            (Some(want), Some(live)) => want != live,
+        }
+    }
+}
+
 /// One driver's operation queue (see [`SyncInner::slots`]).
 #[derive(Debug, Default)]
 struct Slot {
@@ -744,11 +793,13 @@ struct Slot {
     /// registration) and no undo removed yet, each with the generation of
     /// the operation that last wrote it (`0`: the start-up snapshot).
     owned: BTreeMap<Written, u64>,
+    /// Writes of these operations whose outcome is still unknown.
+    unsettled: Vec<Unsettled>,
 }
 
 impl Slot {
     fn is_empty(&self) -> bool {
-        self.owned.is_empty()
+        self.owned.is_empty() && self.unsettled.is_empty()
     }
 }
 
@@ -788,16 +839,18 @@ impl<C> SyncInner<C> {
 pub enum UninstallOutcome {
     /// Converged: nothing this sync's operations published for the driver
     /// is listed any more, in `CSINode` or the `Node`'s
-    /// [`NODE_ID_ANNOTATION`] (`wrote`: this call removed an entry);
-    /// another writer's replacement stays. Built-in drivers are never
-    /// removed and report `Done { wrote: false }`.
+    /// [`NODE_ID_ANNOTATION`], and none of their writes is unsettled
+    /// (`wrote`: this call removed an entry); another writer's replacement
+    /// stays. Built-in drivers are never removed and report
+    /// `Done { wrote: false }`.
     Done {
         /// Whether this call removed an entry.
         wrote: bool,
     },
     /// The driver is registered (again): nothing to remove.
     Registered,
-    /// Retry later: another operation of the driver is running.
+    /// Retry later: another operation of the driver is running, or one of
+    /// their writes is still unsettled (it may commit yet).
     Deferred,
 }
 
@@ -929,7 +982,8 @@ where
     }
 
     /// Whether this sync still owns something of `name` (a publication not
-    /// undone yet); `true` while an operation of `name` runs.
+    /// undone yet, or an unsettled write); `true` while an operation of
+    /// `name` runs.
     #[cfg(test)]
     pub(crate) fn is_known(&self, name: &str) -> bool {
         lock(&self.inner.slots)
@@ -990,16 +1044,20 @@ where
     /// Converges `CSINode.spec.drivers` through `merge` (creating the object
     /// when absent), which also sees this node's `Node` as read in the same
     /// attempt: each attempt is one `GET` of each and at most one write,
-    /// retried on conflicts and transient failures. `Ok(true)` when a write
-    /// happened.
-    async fn update_csi_node<F>(&self, merge: F) -> Result<bool, SyncError>
+    /// retried on conflicts and transient failures. A write that may still
+    /// commit is recorded in `unsettled`. `Ok(true)` when a write happened.
+    async fn update_csi_node<F>(
+        &self,
+        merge: F,
+        unsettled: &mut Vec<Unsettled>,
+    ) -> Result<bool, SyncError>
     where
         F: Fn(Option<&Node>, &[CSINodeDriver]) -> Result<Option<Vec<CSINodeDriver>>, SyncError>
             + Sync,
     {
         let mut attempt = 0;
         loop {
-            match Box::pin(self.csi_node_step(&merge)).await {
+            match Box::pin(self.csi_node_step(&merge, unsettled)).await {
                 Err(e) if e.is_transient() => {
                     if !write_backoff(&mut attempt).await {
                         return Err(e);
@@ -1012,7 +1070,11 @@ where
 
     /// One `GET` of each + `merge` (+ `Node` owner reference) + `PUT` (or
     /// `POST`).
-    async fn csi_node_step<F>(&self, merge: &F) -> Result<bool, SyncError>
+    async fn csi_node_step<F>(
+        &self,
+        merge: &F,
+        unsettled: &mut Vec<Unsettled>,
+    ) -> Result<bool, SyncError>
     where
         F: Fn(Option<&Node>, &[CSINodeDriver]) -> Result<Option<Vec<CSINodeDriver>>, SyncError>
             + Sync,
@@ -1030,13 +1092,21 @@ where
                 )
             })?;
             let obj = Kube::new(new_csi_node(&node, drivers));
-            Box::pin(self.inner.client.create_typed(
+            if let Err(e) = Box::pin(self.inner.client.create_typed(
                 &self.inner.ctx,
                 &obj,
                 &CreateOptions::default(),
             ))
             .await
-            .map_err(|e| api_err("create CSINode", &e))?;
+            {
+                if may_have_applied(&e) {
+                    unsettled.push(Unsettled {
+                        object: Object::CsiNode,
+                        precondition: None,
+                    });
+                }
+                return Err(api_err("create CSINode", &e));
+            }
             return Ok(true);
         };
         let next = merge(
@@ -1052,14 +1122,23 @@ where
         if let Some(next) = next {
             existing.spec.drivers = Some(next);
         }
+        let precondition = existing.metadata.resource_version.clone();
         let obj = Kube::new(existing);
-        Box::pin(
-            self.inner
-                .client
-                .update_typed(&self.inner.ctx, &obj, &UpdateOptions::default()),
-        )
+        if let Err(e) = Box::pin(self.inner.client.update_typed(
+            &self.inner.ctx,
+            &obj,
+            &UpdateOptions::default(),
+        ))
         .await
-        .map_err(|e| api_err("update CSINode", &e))?;
+        {
+            if may_have_applied(&e) {
+                unsettled.push(Unsettled {
+                    object: Object::CsiNode,
+                    precondition: Some(precondition),
+                });
+            }
+            return Err(api_err("update CSINode", &e));
+        }
         Ok(true)
     }
 
@@ -1067,14 +1146,20 @@ where
     /// module docs): each attempt is one `GET` and at most one guarded
     /// `nodes/status` merge patch, retried on conflicts and transient
     /// failures. A missing `Node` is transient unless `missing_ok` (nothing
-    /// to remove from it). `Ok(true)` when a write happened.
-    async fn update_node<F>(&self, missing_ok: bool, change: F) -> Result<bool, SyncError>
+    /// to remove from it). A write that may still commit is recorded in
+    /// `unsettled`. `Ok(true)` when a write happened.
+    async fn update_node<F>(
+        &self,
+        missing_ok: bool,
+        change: F,
+        unsettled: &mut Vec<Unsettled>,
+    ) -> Result<bool, SyncError>
     where
         F: Fn(&ObjectMeta) -> Result<NodeInfoChange, SyncError> + Sync,
     {
         let mut attempt = 0;
         loop {
-            match Box::pin(self.node_step(missing_ok, &change)).await {
+            match Box::pin(self.node_step(missing_ok, &change, unsettled)).await {
                 Err(e) if e.is_transient() => {
                     if !write_backoff(&mut attempt).await {
                         return Err(e);
@@ -1086,7 +1171,12 @@ where
     }
 
     /// One `GET` + `change` + `PATCH nodes/status` (`metadata` only).
-    async fn node_step<F>(&self, missing_ok: bool, change: &F) -> Result<bool, SyncError>
+    async fn node_step<F>(
+        &self,
+        missing_ok: bool,
+        change: &F,
+        unsettled: &mut Vec<Unsettled>,
+    ) -> Result<bool, SyncError>
     where
         F: Fn(&ObjectMeta) -> Result<NodeInfoChange, SyncError> + Sync,
     {
@@ -1103,8 +1193,9 @@ where
         if c.is_empty() {
             return Ok(false);
         }
-        let patch = PatchBody::merge_patch(c.merge_patch(&node.metadata.resource_version));
-        Box::pin(self.inner.client.patch_status::<Kube<Node>>(
+        let precondition = node.metadata.resource_version;
+        let patch = PatchBody::merge_patch(c.merge_patch(&precondition));
+        if let Err(e) = Box::pin(self.inner.client.patch_status::<Kube<Node>>(
             &self.inner.ctx,
             NamespaceScope::Cluster,
             &self.inner.node,
@@ -1112,7 +1203,15 @@ where
             &PatchOptions::default(),
         ))
         .await
-        .map_err(|e| api_err("patch Node", &e))?;
+        {
+            if may_have_applied(&e) {
+                unsettled.push(Unsettled {
+                    object: Object::Node,
+                    precondition: Some(precondition),
+                });
+            }
+            return Err(api_err("patch Node", &e));
+        }
         Ok(true)
     }
 
@@ -1120,7 +1219,7 @@ where
     /// its topology labels for an actual registration (`labels`), then the
     /// `CSINode` entry) as operation `generation` holding `slot`. Each
     /// write's identity (the `Node` UID it read, the `nodeID`) is recorded
-    /// in `slot` before the write is sent. An
+    /// in `slot` before the write is sent, an unsettled write as such. An
     /// immutable `CSINode` conflict is refused before the `Node` is touched,
     /// a topology collision before anything is written.
     async fn install_locked(
@@ -1132,7 +1231,8 @@ where
     ) -> Result<bool, SyncError> {
         let name = driver.name.as_str();
         let want = driver.to_csi_node_driver();
-        let owned = Mutex::new(&mut slot.owned);
+        let Slot { owned, unsettled } = slot;
+        let owned = Mutex::new(owned);
         let record = |node_uid: &str| {
             if !node_uid.is_empty() {
                 let w = Written {
@@ -1154,7 +1254,7 @@ where
             record(&meta.uid);
             Ok(c)
         };
-        let node_wrote = Box::pin(self.update_node(false, change)).await?;
+        let node_wrote = Box::pin(self.update_node(false, change, unsettled)).await?;
         let merge = |node: Option<&Node>,
                      existing: &[CSINodeDriver]|
          -> Result<Option<Vec<CSINodeDriver>>, SyncError> {
@@ -1168,7 +1268,7 @@ where
             record(&node.metadata.uid);
             Ok(next)
         };
-        let csi_wrote = Box::pin(self.update_csi_node(merge)).await?;
+        let csi_wrote = Box::pin(self.update_csi_node(merge, unsettled)).await?;
         Ok(node_wrote || csi_wrote)
     }
 
@@ -1177,8 +1277,11 @@ where
     /// a `CSINode` entry, then a nodeid entry (upstream order; labels
     /// stay), each only if it carries exactly an identity `slot` owns on
     /// the `Node` (UID) read in the same `resourceVersion`-guarded write
-    /// (compare-and-delete), so another writer's replacement stays. Done,
-    /// `slot` is emptied.
+    /// (compare-and-delete), so another writer's replacement stays. Writes
+    /// whose outcome was unknown are settled first ([`Unsettled::settled`]);
+    /// while one is not, the undo is [`UninstallOutcome::Deferred`] (it
+    /// may commit yet) and `slot` keeps everything. Done, `slot` is
+    /// emptied.
     async fn undo_locked(
         &self,
         slot: &mut Slot,
@@ -1191,6 +1294,15 @@ where
         if slot.is_empty() {
             return Ok(UninstallOutcome::Done { wrote: false });
         }
+        if !slot.unsettled.is_empty() {
+            let node_rv = self.get_node().await?.map(|n| n.metadata.resource_version);
+            let csi_rv = self
+                .get_csi_node()
+                .await?
+                .map(|c| c.metadata.resource_version);
+            slot.unsettled
+                .retain(|u| !u.settled(node_rv.as_deref(), csi_rv.as_deref()));
+        }
         let owned = &slot.owned;
         let ids = |uid: &str| -> BTreeSet<String> {
             owned
@@ -1199,22 +1311,35 @@ where
                 .map(|w| w.node_id.clone())
                 .collect()
         };
-        let csi_wrote = Box::pin(self.update_csi_node(|node, existing| {
-            if !unregistered() {
-                return Ok(None);
-            }
-            Ok(node.and_then(|n| remove_driver(existing, name, &ids(&n.metadata.uid))))
-        }))
+        // A removal is guarded by the `resourceVersion` its check read:
+        // applied late, it still removes only what was this sync's then.
+        let mut removals_unsettled = Vec::new();
+        let csi_wrote = Box::pin(self.update_csi_node(
+            |node, existing| {
+                if !unregistered() {
+                    return Ok(None);
+                }
+                Ok(node.and_then(|n| remove_driver(existing, name, &ids(&n.metadata.uid))))
+            },
+            &mut removals_unsettled,
+        ))
         .await?;
-        let node_wrote = Box::pin(self.update_node(true, |meta| {
-            if !unregistered() {
-                return Ok(NodeInfoChange::default());
-            }
-            uninstall_node_info(meta, name, &ids(&meta.uid)).map_err(|m| sync_err(false, m))
-        }))
+        let node_wrote = Box::pin(self.update_node(
+            true,
+            |meta| {
+                if !unregistered() {
+                    return Ok(NodeInfoChange::default());
+                }
+                uninstall_node_info(meta, name, &ids(&meta.uid)).map_err(|m| sync_err(false, m))
+            },
+            &mut removals_unsettled,
+        ))
         .await?;
         if !unregistered() {
             return Ok(UninstallOutcome::Registered);
+        }
+        if !slot.unsettled.is_empty() {
+            return Ok(UninstallOutcome::Deferred);
         }
         slot.owned.clear();
         Ok(UninstallOutcome::Done {
@@ -1335,7 +1460,8 @@ where
     /// `RegisterPlugin` → `UninstallCSIDriver`) by the operation holding
     /// `slot`, including what the start-up snapshot found published for
     /// the driver; a registration of `name` in place keeps everything (the
-    /// loop converges it). What is left (an API failure) the loop retries.
+    /// loop converges it). What is left (an API failure, an unsettled
+    /// write) the loop retries.
     async fn compensate(&self, slot: &mut Slot, name: &str) {
         if is_builtin_driver(name) {
             return;
@@ -1357,11 +1483,16 @@ where
         let slot = self.inner.slot(rk_csi_local::DRIVER_NAME);
         let _op = slot.lock().await;
         let node = self.inner.node.as_str();
+        // Convergence on every pass: nothing to undo, nothing to track.
+        let mut untracked = Vec::new();
         match state {
             BuiltinDriverState::Unmanaged => Ok(false),
             BuiltinDriverState::Unavailable => {
-                Box::pin(self.update_csi_node(|_, existing| Ok(remove_builtin_driver(existing))))
-                    .await
+                Box::pin(self.update_csi_node(
+                    |_, existing| Ok(remove_builtin_driver(existing)),
+                    &mut untracked,
+                ))
+                .await
             }
             BuiltinDriverState::Ready => {
                 // At most two writes: removing an entry with immutable
@@ -1369,10 +1500,10 @@ where
                 // one.
                 let mut wrote = false;
                 for _ in 0..2 {
-                    let step =
-                        Box::pin(self.update_csi_node(|_, existing| {
-                            Ok(builtin_driver_step(existing, node))
-                        }));
+                    let step = Box::pin(self.update_csi_node(
+                        |_, existing| Ok(builtin_driver_step(existing, node)),
+                        &mut untracked,
+                    ));
                     if !step.await? {
                         break;
                     }
