@@ -90,6 +90,10 @@ pub enum Op<'a> {
     RemoveTree,
     /// Unlink a file or symlink.
     Unlink,
+    /// Unlink a regular file only while `check`, run on its verified
+    /// parent directory and its name right before, passes (F-342: still
+    /// exactly RustKube's logind drop-in).
+    UnlinkIf(&'a dyn Fn(BorrowedFd<'_>, &Path) -> Result<(), String>),
     /// `rmdir` an empty directory (a cgroup), retrying `EBUSY` this long.
     Rmdir(Duration),
     /// Run this on the verified directory (a cgroup kill).
@@ -244,6 +248,7 @@ impl Handles {
                     Some(self.pin_entry(p, false))
                 }
                 Step::RemoveFile(p) => Some(self.pin_entry(p, *p == script)),
+                Step::RemoveLogindDropin(p) => Some(self.pin_entry(p, false)),
                 Step::Unmount(m) => Some(
                     mounts
                         .next()
@@ -440,6 +445,14 @@ impl Handles {
             (EntryKind::File | EntryKind::Symlink(_), Op::RemoveTree | Op::Unlink) => {
                 super::unlink(pfd.as_fd(), name.as_os_str(), &pin.path)
             }
+            (EntryKind::File, Op::UnlinkIf(check)) => {
+                check(pfd.as_fd(), name)?;
+                super::unlink(pfd.as_fd(), name.as_os_str(), &pin.path)
+            }
+            (_, Op::UnlinkIf(_)) => Err(format!(
+                "{} is not a regular file: left alone",
+                pin.path.display()
+            )),
             (EntryKind::Dir, Op::Unlink) => Err(format!(
                 "{} is a directory: not removed as a file",
                 pin.path.display()
