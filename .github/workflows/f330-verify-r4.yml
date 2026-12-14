@@ -1,12 +1,10 @@
-# DO NOT LAND: F-330 r4 branch-only verify (Colab starved). nextest rk-kubelet
-# on the negative controls (NC-A: r3 restack + r4 tests; NC-B: NC-A without the
-# R2-7 slice) and on slices s1..s3 alone. Failures are listed, not fatal.
-name: F-330 verify r4
+# DO NOT LAND: F-330 r4 head lint: fmt, xtask ci-fast, clippy -D warnings.
+name: F-330 verify r4 lint
 
 on:
   push:
     branches:
-      - t3/rc17-f330-verify-r4*
+      - t3/rc17-f330-verify-r4c*
 
 permissions:
   contents: read
@@ -17,15 +15,9 @@ env:
   CARGO_BUILD_JOBS: "2"
 
 jobs:
-  nextest:
+  lint:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: head, rev: 9d85dc4144249cd5040b1fd045e1d0411acce070 }
-          - { name: nca3, rev: d7d9fc43f6f7e4b5f4073b3f456e026be60aa998 }
+    timeout-minutes: 120
     steps:
       - name: swap
         run: |
@@ -33,21 +25,11 @@ jobs:
           sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
           sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
       - uses: actions/checkout@v4
-        with: { ref: "${{ matrix.rev }}", fetch-depth: 1 }
+        with: { ref: 9d85dc4144249cd5040b1fd045e1d0411acce070, fetch-depth: 0 }
       - uses: dtolnay/rust-toolchain@1.100.1
-        with: { components: "clippy" }
-      - uses: taiki-e/install-action@nextest
+        with: { components: "clippy, rustfmt" }
       - run: git log --oneline -1
-      - name: clippy rk-kubelet (slice compiles alone)
-        if: startsWith(matrix.name, 's')
-        run: cargo clippy --locked -p rk-kubelet --no-deps --all-targets -- -D warnings
-      - name: nextest rk-kubelet
-        run: |
-          set -o pipefail
-          cargo nextest run --locked --no-fail-fast -p rk-kubelet 2>&1 | tee nt.log || echo "NEXTEST_RC=$?" >> nt.log
-      - name: failures
-        if: always()
-        run: |
-          grep -E '^\s+FAIL' nt.log | sort -u || true
-          grep -E 'Summary|NEXTEST_RC' nt.log || true
-          grep -A4 'panicked at' nt.log | grep -v '^--$' | cut -c1-400 || true
+      - run: cargo fmt --all -- --check
+      - run: cargo xtask ci-fast
+      - run: cargo clippy --locked -p rk-kubelet --no-deps --all-targets -- -D warnings
+      - run: cargo clippy --locked -p rk-kubelet --no-deps --lib --bins -- -D warnings
