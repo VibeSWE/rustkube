@@ -3,7 +3,7 @@
 //! restarted, and orphaned runtime pods are cleaned up.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rk_api_core::core_v1 as v1;
 use rk_api_node::RuntimeClass;
@@ -1182,4 +1182,91 @@ async fn a_deferred_pod_gets_its_final_decision_when_the_reconcile_window_closes
     assert!(h.kubelet.allocation().allocated(&next_uid).is_none());
     assert!(h.kubelet.allocation().allocated(&uid).is_some());
     h.kubelet.shutdown().await;
+}
+
+/// F-340: an UNGRACEFUL node reboot on the default layout (runtime run dir
+/// on tmpfs, no graceful node shutdown): the kubelet comes back over an
+/// EMPTY runtime while the API still says the pod is Running. Like upstream
+/// (`calcRestartCountByLogDir`), it promptly creates a new sandbox and
+/// restarts the container with `restartCount` continuing from the CRI logs
+/// the previous attempts left (`0.log` → attempt 1), never reusing the old
+/// attempt's container id or log file.
+#[tokio::test(start_paused = true)]
+async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
+    let mut cfg = config();
+    cfg.log_root = std::env::temp_dir().join(format!(
+        "rk-kubelet-f340-logs-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let mut h = Harness::start_with(cfg).await;
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("running", Duration::from_secs(10), || {
+        h.pod("web")
+            .and_then(|p| status_of(&p, "app").map(|s| s.state.running.is_some()))
+            == Some(true)
+    })
+    .await;
+    // What attempt 0 left on the persistent log root.
+    let logs = h
+        .config
+        .log_root
+        .join(format!("{NS}_web_{uid}"))
+        .join("app");
+    std::fs::create_dir_all(&logs).expect("log dir");
+    std::fs::write(logs.join("0.log"), b"attempt 0\n").expect("0.log");
+    // A rotated generation (rustkube-rt's `<live>.<YYYYMMDD-HHMMSS.nnnnnnnnn>`).
+    std::fs::write(logs.join("0.log.20261214-120000.000000001"), b"older\n").expect("rotated");
+
+    // Power cut: the kubelet and the runtime vanish; the new boot's
+    // runtime (fresh run dir) knows nothing.
+    h.kubelet.shutdown().await;
+    h.rt = Arc::new(FakeRuntime::new(Arc::clone(&h.clock)));
+    h.restart_kubelet().await;
+    wait_until(
+        "restarted with restartCount 1",
+        Duration::from_secs(30),
+        || {
+            h.pod("web").and_then(|p| {
+                status_of(&p, "app").map(|s| (s.restart_count, s.state.running.is_some()))
+            }) == Some((1, true))
+        },
+    )
+    .await;
+    let p = h.pod("web").expect("pod");
+    let st = status_of(&p, "app").expect("app");
+    assert_eq!(st.restart_count, 1);
+    assert_eq!(
+        st.container_id,
+        format!("rustkube://{}", container_id(&uid, "app", 1)),
+        "a new container id, never attempt 0 again"
+    );
+    let last = st
+        .last_state
+        .terminated
+        .clone()
+        .expect("lastState.terminated");
+    assert_eq!((last.exit_code, last.reason.as_str()), (255, "Unknown"));
+    assert!(
+        !last.finished_at.is_zero(),
+        "finishedAt from the lost attempt's log"
+    );
+    assert!(last.started_at.is_zero(), "startedAt unknown: left unset");
+    let ids: Vec<u32> = h
+        .containers_named(&uid, "app")
+        .iter()
+        .map(|c| c.attempt)
+        .collect();
+    assert_eq!(ids, [1], "one new container, attempt 1");
+    assert!(h.rt.sandbox_uids().contains(&uid), "new sandbox");
+    assert_eq!(
+        std::fs::read(logs.join("0.log")).expect("0.log kept"),
+        b"attempt 0\n",
+        "the old attempt's log is never reused or truncated"
+    );
+    h.kubelet.shutdown().await;
+    drop(std::fs::remove_dir_all(&h.config.log_root));
 }
