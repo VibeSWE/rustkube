@@ -1846,3 +1846,114 @@ async fn rc16fa_01_damaged_interior_wal_frame_refuses_startup_without_writing() 
         "a refused start modifies nothing in store/"
     );
 }
+
+/// Verification only (wal-proof workflow, never lands): the RC16FA-01 known residual. The newest
+/// segment's LAST frame (the third acknowledged ConfigMap, no valid successor) is damaged after a
+/// `SIGKILL`; recovery still treats it as a torn tail and truncates there, so the restart reaches
+/// ready with cm-1 and cm-2 and without cm-3. `torn` zeroes the second half of the frame (a torn
+/// write inside the preallocated segment); otherwise one payload byte is flipped.
+async fn rc16fa_01_residual_last_frame(torn: bool) {
+    use rk_wal::frame::{BLOCK, FRAME_HEADER_LEN, decode_segment_header, peek_frame_len};
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let wal_dir = data_dir.join("store").join("wal");
+    let boot1 = SpawnedSingleNode::start(&bin, data_dir, "walres-node").await;
+    assert!(boot1.banner.contains("ready in"), "{}", boot1.banner);
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    for i in 1..=3 {
+        let (code, body) = raw_https_post_json(
+            boot1.api_addr,
+            "/api/v1/namespaces/default/configmaps",
+            &kc.ca_cert_pem,
+            admin,
+            &format!(
+                r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"walres-cm-{i}","namespace":"default"}},"data":{{"k":"walres-acked-{i}"}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(code, 201, "create walres-cm-{i}: {body}");
+    }
+    drop(boot1); // SIGKILL
+    let mut newest: Option<(u64, PathBuf)> = None;
+    for entry in std::fs::read_dir(&wal_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.extension().is_some_and(|e| e == "wal") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        if let Some(h) = bytes.get(..BLOCK).and_then(decode_segment_header) {
+            if newest.as_ref().is_none_or(|n| h.epoch > n.0) {
+                newest = Some((h.epoch, path));
+            }
+        }
+    }
+    let (_, seg_path) = newest.expect("an active WAL segment");
+    let mut img = std::fs::read(&seg_path).unwrap();
+    let mut frames = Vec::new();
+    let mut off = BLOCK;
+    while let Some(flen) = img.get(off..).and_then(peek_frame_len) {
+        if img.get(off..off + flen).is_none() {
+            break;
+        }
+        frames.push((off, flen));
+        off += flen;
+    }
+    let needle = b"walres-acked-3";
+    let (last, flen) = *frames
+        .iter()
+        .find(|(o, l)| img[*o..*o + *l].windows(needle.len()).any(|w| w == needle))
+        .expect("cm-3 frame in the newest segment");
+    assert_eq!(
+        frames.last().map(|f| f.0),
+        Some(last),
+        "cm-3 is the newest segment's last frame (no successor)"
+    );
+    if torn {
+        let from = last + FRAME_HEADER_LEN.max(flen / 2);
+        img[from..last + flen].fill(0);
+    } else {
+        img[last + FRAME_HEADER_LEN + 8] ^= 0x01;
+    }
+    std::fs::write(&seg_path, &img).unwrap();
+    let boot2 = SpawnedSingleNode::start(&bin, data_dir, "walres-node").await;
+    assert!(
+        boot2.banner.contains("ready in"),
+        "restart over a damaged LAST frame must still truncate and start: {}",
+        boot2.banner
+    );
+    let ca = kc.ca_cert_pem.as_str();
+    let mut got = Vec::new();
+    for i in 1..=3 {
+        let (code, _) = raw_https_get(
+            boot2.api_addr,
+            &format!("/api/v1/namespaces/default/configmaps/walres-cm-{i}"),
+            ca,
+            admin,
+        )
+        .await;
+        got.push(code);
+    }
+    println!("RESIDUAL torn={torn} cm codes after restart: {got:?} (frame at {last}, len {flen})");
+    assert_eq!(
+        got,
+        vec![200, 200, 404],
+        "truncation at the damaged last frame keeps cm-1/cm-2 and drops cm-3"
+    );
+    boot2.stop_gracefully().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_residual_torn_last_frame_truncates() {
+    rc16fa_01_residual_last_frame(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_residual_flipped_last_frame_truncates() {
+    rc16fa_01_residual_last_frame(false).await;
+}
