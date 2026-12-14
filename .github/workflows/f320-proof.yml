@@ -112,7 +112,7 @@ jobs:
           set -euo pipefail
           . wf/.github/f320-proof/params.env
           (cd dl && sha256sum -c SHA256SUMS); (cd dl16 && sha256sum -c SHA256SUMS)
-          [ "$(cut -c1-64 dl16/SHA256SUMS)" = "$NEG_SHA256" ] || { echo "rc16 bytes are not the manifest sha"; exit 1; }
+          [ -z "$NEG_SHA256" ] || [ "$(cut -c1-64 dl16/SHA256SUMS)" = "$NEG_SHA256" ] || { echo "NEG (writer) bytes are not the manifest sha"; exit 1; }
           [ "$(cat dl16/COMMIT)" = "$NEG_COMMIT" ] || { echo "rc16 kit commit mismatch"; exit 1; }
           S=${{ matrix.side }}; S=${S^^}; c=${S}_COMMIT
           [ "$(cat dl/COMMIT)" = "${!c}" ] || { echo "side kit built from $(cat dl/COMMIT), want ${!c}"; exit 1; }

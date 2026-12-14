@@ -24,6 +24,11 @@
 #                         [9007199254740992]; a PUT to [9007199254740993] (equal as f64, distinct int64) is 422 and
 #                         the stored default stays ...992 (K3s view: k3s_upstream_bigint_default_distinct_info)
 #   legacy_relabel_keeps_generation_info (r4, audit R3-2, nonblocking) the r3 relabel-only PUT keeps generation
+#   legacy_format_only_edit_keeps_generation (r4 pair, coordinator 2026-12-14) the rc16-stored legacy CRD re-PUT with every
+#                         schema object's keys in reverse order (semantically identical): 200, generation unchanged,
+#                         stored spec deep-equal (K3s view on a valid CRD: k3s_upstream_format_only_keeps_generation_info)
+#   newcrd_celallof_deep_refused (r4 pair) x-kubernetes-validations three allOf levels deep: 422 at create
+#                         (K3s view: k3s_upstream_celallof_deep_info)
 #   *_info                reported only
 # Redirects stay the runner user's files on purpose (results are uploaded without sudo):
 # shellcheck disable=SC2024
@@ -259,6 +264,33 @@ EOF
     if [ "$g1" != - ] && [ "$g1" = "$g2" ]; then case_line legacy_relabel_keeps_generation_info PASS "generation $g1 -> $g2 across the relabel-only PUT"
     else case_line legacy_relabel_keeps_generation_info FAIL "generation $g1 -> $g2 across the relabel-only PUT (upstream keeps it)"; fi
   fi
+  # r4 pair: a format-only edit (every schema object's keys reversed, same meaning) keeps generation and the spec
+  if [ "${LEG:-0}" = 1 ] && [ $booted = 1 ]; then
+    k get crd f320legs.f320.example.com -o json >"$O/c2-leg-get3.json" 2>&1
+    python3 -I -c 'import json, sys
+def rev(x):
+    if isinstance(x, dict): return {k: rev(x[k]) for k in reversed(list(x))}
+    if isinstance(x, list): return [rev(v) for v in x]
+    return x
+d = json.load(open(sys.argv[1]))
+for v in d["spec"]["versions"]:
+    if "schema" in v: v["schema"] = rev(v["schema"])
+json.dump(d, open(sys.argv[2], "w"), indent=3)' "$O/c2-leg-get3.json" "$O/c2-leg-format.json" 2>>"$O/c2-leg-format.err"
+    r3=0; o3=$(k replace -f "$O/c2-leg-format.json" 2>&1) || r3=$?
+    k get crd f320legs.f320.example.com -o json >"$O/c2-leg-get4.json" 2>&1
+    g3=$(jq -r '.metadata.generation // "-"' "$O/c2-leg-get3.json" 2>/dev/null); g4=$(jq -r '.metadata.generation // "-"' "$O/c2-leg-get4.json" 2>/dev/null)
+    se=$([ "$(jq -S -c .spec "$O/c2-leg-get3.json" 2>/dev/null)" = "$(jq -S -c .spec "$O/c2-leg-get4.json" 2>/dev/null)" ] && echo yes || echo no)
+    why="format-only PUT (schema keys reversed) rc=$r3 ($(tr '\n' ' ' <<<"$o3" | cut -c1-120)); generation $g3 -> $g4; stored spec deep-equal: $se"
+    if [ $r3 = 0 ] && [ "$g3" != - ] && [ "$g3" = "$g4" ] && [ "$se" = yes ]; then case_line legacy_format_only_edit_keeps_generation PASS "$why"
+    else case_line legacy_format_only_edit_keeps_generation FAIL "$why (want 200, generation unchanged, spec unchanged)"; fi
+  else case_line legacy_format_only_edit_keeps_generation FAIL "setup: rc16 legacy CRD missing (LEG=${LEG:-0}) or server did not boot"; fi
+  # r4 pair: CEL three allOf levels deep is refused at create
+  CELDEEP='{"type":"integer","allOf":[{"allOf":[{"allOf":[{"x-kubernetes-validations":[{"rule":"self > 0","message":"positive"}]}]}]}]}'
+  if [ $booted = 1 ]; then
+    out=$(crd_json f320celdeeps F320Celdeep "$CELDEEP" | k create -f - 2>&1); rc=$?
+    if [ $rc -ne 0 ] && echo "$out" | grep -qiE 'invalid|unprocessable|422'; then case_line newcrd_celallof_deep_refused PASS "CEL three allOf levels deep refused: $(echo "$out" | tr '\n' ' ' | cut -c1-200)"
+    else case_line newcrd_celallof_deep_refused FAIL "CEL three allOf levels deep not refused (rc=$rc): $(echo "$out" | tr '\n' ' ' | cut -c1-160)"; k delete crd f320celdeeps.f320.example.com >/dev/null 2>&1; fi
+  else case_line newcrd_celallof_deep_refused FAIL "server did not boot"; fi
   # r4 (audit R3-1): legacy CRD default [9007199254740992] -> [9007199254740993]: the same f64, different int64. The
   # numbers are edited and read with python (exact ints), never jq.
   bigq() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["q"].get("default"), separators=(",", ":")))'; }
@@ -330,6 +362,27 @@ done
 if out=$(crd_json f320celallofs F320Celallof '{"type":"integer","allOf":[{"x-kubernetes-validations":[{"rule":"self > 0","message":"positive"}]}]}' | kk create -f - 2>&1); then
   case_line k3s_upstream_celallof_info FAIL "K3s v1.37.3 ACCEPTED CEL inside allOf"; kk delete crd f320celallofs.f320.example.com >/dev/null 2>&1
 else case_line k3s_upstream_celallof_info PASS "K3s v1.37.3 refuses CEL inside allOf too: $(echo "$out" | tr '\n' ' ' | cut -c1-140)"; fi
+if out=$(crd_json f320celdeeps F320Celdeep '{"type":"integer","allOf":[{"allOf":[{"allOf":[{"x-kubernetes-validations":[{"rule":"self > 0","message":"positive"}]}]}]}]}' | kk create -f - 2>&1); then
+  case_line k3s_upstream_celallof_deep_info FAIL "K3s v1.37.3 ACCEPTED CEL three allOf levels deep"; kk delete crd f320celdeeps.f320.example.com >/dev/null 2>&1
+else case_line k3s_upstream_celallof_deep_info PASS "K3s v1.37.3 refuses CEL three allOf levels deep too: $(echo "$out" | tr '\n' ' ' | cut -c1-140)"; fi
+# K3s view of the format-only edit: a valid int-or-string CRD re-PUT with reversed schema keys keeps generation
+if crd_json f320fmts F320Fmt "${SHAPE[plainios]}" | kk create -f - >/dev/null 2>&1; then
+  for _ in $(seq 1 30); do [ "$(kk get crd f320fmts.f320.example.com -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ] && break; sleep 1; done
+  kk get crd f320fmts.f320.example.com -o json >"$O/k3s-fmt-get.json" 2>&1
+  python3 -I -c 'import json, sys
+def rev(x):
+    if isinstance(x, dict): return {k: rev(x[k]) for k in reversed(list(x))}
+    if isinstance(x, list): return [rev(v) for v in x]
+    return x
+d = json.load(open(sys.argv[1]))
+for v in d["spec"]["versions"]:
+    if "schema" in v: v["schema"] = rev(v["schema"])
+json.dump(d, open(sys.argv[2], "w"), indent=3)' "$O/k3s-fmt-get.json" "$O/k3s-fmt-put.json" 2>/dev/null
+  kr=0; ko=$(kk replace -f "$O/k3s-fmt-put.json" 2>&1) || kr=$?
+  kg0=$(jq -r '.metadata.generation' "$O/k3s-fmt-get.json" 2>/dev/null); kg1=$(kk get crd f320fmts.f320.example.com -o 'jsonpath={.metadata.generation}' 2>/dev/null)
+  case_line k3s_upstream_format_only_keeps_generation_info "$([ $kr = 0 ] && [ "$kg0" = "$kg1" ] && echo PASS || echo FAIL)" "K3s v1.37.3: reversed-key PUT rc=$kr, generation $kg0 -> $kg1 ($(tr '\n' ' ' <<<"$ko" | cut -c1-100))"
+  kk delete crd f320fmts.f320.example.com >/dev/null 2>&1
+else case_line k3s_upstream_format_only_keeps_generation_info FAIL "K3s: valid int-or-string CRD not created"; fi
 # r4 (K3s view of audit R3-1): upstream keeps 2^53 and 2^53+1 distinct in a (valid) CRD default: a PUT ...992 -> ...993
 # is a real change (200) and reads back exactly ...993. The legacy (invalid) shape cannot be created upstream.
 kbigq() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["q"].get("default"), separators=(",", ":")))'; }
