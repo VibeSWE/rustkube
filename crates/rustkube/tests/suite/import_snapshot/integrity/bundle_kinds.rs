@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use super::super::{cr, crd, entries, open_imported};
 use super::{assert_refused, cm_doc, import, ns_doc, s, test_dir, write_fixture};
 
+mod typed_items;
+
 const SHOP_UID: &str = "c0000000-0000-4000-8000-000000000001";
 const BASKET_UID: &str = "c0000000-0000-4000-8000-000000000002";
 
