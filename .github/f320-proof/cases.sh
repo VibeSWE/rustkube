@@ -29,6 +29,11 @@
 #                         stored spec deep-equal (K3s view on a valid CRD: k3s_upstream_format_only_keeps_generation_info)
 #   newcrd_celallof_deep_refused (r4 pair) x-kubernetes-validations three allOf levels deep: 422 at create
 #                         (K3s view: k3s_upstream_celallof_deep_info)
+#   int64_overflow_default_cr_matches_upstream (r5 pair, coordinator 2026-12-14) a NEW CRD (side bytes, fresh data dir)
+#                         with spec.n integer default 9223372036854775808 (2^63); a PUT changing only the default to
+#                         ...809; CR c1 with spec:{} -> its stored spec.n; clean restart; c1 again + CR c2 with spec:{}.
+#                         Every outcome (create/PUT accepted or refused, the CR values read from the raw bytes) must equal
+#                         K3s v1.37.3 doing the same (K3s restarted too). The stored CRD defaults are reported, not compared
 #   *_info                reported only
 # Redirects stay the runner user's files on purpose (results are uploaded without sudo):
 # shellcheck disable=SC2024
@@ -327,19 +332,73 @@ else
   case_line upgrade_boot_compat FAIL "rc16 server did not boot on a fresh data dir (setup)"
 fi
 
+# ---------------------------------------------------------------- r5: integer default beyond int64 (side bytes)
+# Values come from raw response bytes (get --raw; numbers kept as their literal text), never kubectl's decoding.
+OVF=f320ovfs.f320.example.com; OVF_CR=/apis/f320.example.com/v1/namespaces/default/f320ovfs
+OVF_JSON='{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"f320ovfs.f320.example.com"},
+ "spec":{"group":"f320.example.com","scope":"Namespaced","names":{"plural":"f320ovfs","singular":"f320ovf","kind":"F320Ovf","listKind":"F320OvfList"},
+  "versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","properties":{
+   "spec":{"type":"object","properties":{"n":{"type":"integer","default":9223372036854775808}}}}}}}]}}'
+rawv() { # <path a.b.0.c> < json -> num:<literal> | "<string>" | absent | unparsable
+  python3 -I -c 'import json, sys
+try: d = json.loads(sys.stdin.read(), parse_int=lambda x: "num:" + x, parse_float=lambda x: "num:" + x)
+except ValueError: print("unparsable"); sys.exit()
+for p in sys.argv[1].split("."):
+    if isinstance(d, list) and p.isdigit() and int(p) < len(d): d = d[int(p)]
+    elif isinstance(d, dict) and p in d: d = d[p]
+    else: print("absent"); sys.exit()
+print(d if isinstance(d, str) and d.startswith("num:") else json.dumps(d, separators=(",", ":")))' "$1"; }
+OVF_DEF=spec.versions.0.schema.openAPIV3Schema.properties.spec.properties.n.default
+oc() { [ "$1" = 0 ] && echo accepted || echo refused; }   # outcome class of an exit code
+ovf_cr() { # <kctl-fn> <name> -> "accepted|refused n=<raw spec.n>"
+  local rc=0
+  printf '{"apiVersion":"f320.example.com/v1","kind":"F320Ovf","metadata":{"name":"%s","namespace":"default"},"spec":{}}' "$2" \
+    | "$1" create -f - >>"$O/ovf-$1.txt" 2>&1 || rc=$?
+  echo "$(oc $rc) n=$("$1" get --raw "$OVF_CR/$2" 2>/dev/null | rawv spec.n)"; }
+ovf_before() { # <kctl-fn> -> sets OVB (compared) and OVD (stored defaults, reported)
+  local rc=0 d0 d1 pr=0
+  echo "$OVF_JSON" | "$1" create -f - >"$O/ovf-$1.txt" 2>&1 || rc=$?
+  if [ $rc != 0 ]; then OVB="create=refused"; OVD="create: $(tr '\n' ' ' <"$O/ovf-$1.txt" | cut -c1-160)"; return 0; fi
+  for _ in $(seq 1 30); do "$1" get --raw "$OVF_CR" >/dev/null 2>&1 && break; sleep 1; done
+  d0=$("$1" get --raw "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/$OVF" 2>/dev/null | rawv "$OVF_DEF")
+  "$1" get crd "$OVF" -o json 2>/dev/null | python3 -I -c 'import json, sys
+d = json.load(sys.stdin); d["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["n"]["default"] = 9223372036854775809
+json.dump(d, open(sys.argv[1], "w"))' "$O/ovf-$1-put.json" 2>>"$O/ovf-$1.txt"
+  grep -q 9223372036854775809 "$O/ovf-$1-put.json" 2>/dev/null || log "r5 setup ($1): the PUT body lost the ...809 literal"
+  "$1" replace -f "$O/ovf-$1-put.json" >>"$O/ovf-$1.txt" 2>&1 || pr=$?
+  sleep 2
+  d1=$("$1" get --raw "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/$OVF" 2>/dev/null | rawv "$OVF_DEF")
+  OVB="create=accepted put=$(oc $pr) c1=[$(ovf_cr "$1" c1)]"; OVD="stored default $d0 -> after PUT $d1"; }
+ovf_after() { echo "c1_after_restart=[$("$1" get --raw "$OVF_CR/c1" 2>/dev/null | rawv spec.n)] c2=[$(ovf_cr "$1" c2)]"; }
+log "[r5] integer default 9223372036854775808 -> PUT ...809, CR spec:{} before/after a restart ($SIDE bytes)"
+OVS=; OVSD=
+if start_srv "$BIN" "$W/c5" c5-side; then
+  ovf_before k; OVS=$OVB; OVSD=$OVD
+  if [ "${OVS#create=refused}" = "$OVS" ]; then
+    stop_srv || true
+    if start_srv "$BIN" "$W/c5" c5-side-restart; then OVS="$OVS $(ovf_after k)"; stop_srv || true; else OVS="$OVS restart=did-not-boot"; fi
+  else stop_srv || true; fi
+else OVS="side server did not boot"; fi
+log "r5 side: $OVS ($OVSD)"
+
 # ---------------------------------------------------------------- case 3: K3s sqlite import
 if [ -z "$K3S" ]; then
+  case_line int64_overflow_default_cr_matches_upstream FAIL "no K3s binary: nothing to compare (side: $OVS; $OVSD)"
   echo "NOTE case 3 (K3s import) skipped: no k3s binary" | tee -a "$O/cases.txt"
   exit 0
 fi
 log "[case 3] K3s v1.37.3 sqlite -> migrate import-snapshot ($SIDE bytes)"
 KD=$W/k3s; KKC=$W/k3s.kubeconfig
-sudo bash -c 'echo $$ >"$1"; shift; exec "$@"' _ "$W/k3s.pid" "$K3S" server --disable-agent \
-  --disable traefik,servicelb,metrics-server,coredns,local-storage --data-dir "$KD" --https-listen-port 6444 \
-  --write-kubeconfig "$KKC" --write-kubeconfig-mode 600 >"$O/k3s.log" 2>&1 &
+k3s_start() { # -> up=1 when /readyz is ok within 180 s
+  sudo bash -c 'echo $$ >"$1"; shift; exec "$@"' _ "$W/k3s.pid" "$K3S" server --disable-agent \
+    --disable traefik,servicelb,metrics-server,coredns,local-storage --data-dir "$KD" --https-listen-port 6444 \
+    --write-kubeconfig "$KKC" --write-kubeconfig-mode 600 >>"$O/k3s.log" 2>&1 &
+  up=0; for _ in $(seq 1 180); do sudo test -s "$KKC" && [ "$(kk get --raw=/readyz 2>/dev/null)" = ok ] && { up=1; break; }; sleep 1; done; }
+k3s_stop() { sudo kill -TERM "$(cat "$W/k3s.pid")" 2>/dev/null; for _ in $(seq 1 60); do sudo kill -0 "$(cat "$W/k3s.pid")" 2>/dev/null || break; sleep 1; done; }
 kk() { sudo "$K" --kubeconfig "$KKC" --request-timeout=20s "$@"; }
-up=0; for _ in $(seq 1 180); do sudo test -s "$KKC" && [ "$(kk get --raw=/readyz 2>/dev/null)" = ok ] && { up=1; break; }; sleep 1; done
+k3s_start
 if [ $up = 0 ]; then
+  case_line int64_overflow_default_cr_matches_upstream FAIL "K3s not ready: nothing to compare (side: $OVS; $OVSD)"
   echo "NOTE case 3 (K3s import) skipped: K3s not ready in 180s (see k3s.log)" | tee -a "$O/cases.txt"
   sudo kill -TERM "$(cat "$W/k3s.pid")" 2>/dev/null; exit 0
 fi
@@ -400,8 +459,19 @@ if kk create -f "$O/k3s-big.json" >"$O/k3s-big.txt" 2>&1; then
   else case_line k3s_upstream_bigint_default_distinct_info FAIL "K3s v1.37.3: default $kq0 -> PUT rc=$kr ($(tr '\n' ' ' <<<"$ko" | cut -c1-120)) -> stored $kq1"; fi
   kk delete crd f320bigs.f320.example.com >/dev/null 2>&1
 else case_line k3s_upstream_bigint_default_distinct_info FAIL "K3s refused the valid 2^53 CRD: $(tr '\n' ' ' <"$O/k3s-big.txt" | cut -c1-140)"; fi
+# r5: the same integer-default flow on K3s (restarted over its own data dir), compared with the side's outcome
+ovf_before kk; OVK=$OVB; OVKD=$OVD
+if [ "${OVK#create=refused}" = "$OVK" ]; then
+  sleep 3; k3s_stop; k3s_start
+  if [ $up = 1 ]; then OVK="$OVK $(ovf_after kk)"; else OVK="$OVK restart=did-not-boot"; fi
+fi
+why="side: $OVS ($OVSD) | K3s v1.37.3: $OVK ($OVKD)"
+if [ -n "$OVS" ] && [ "$OVS" = "$OVK" ]; then case_line int64_overflow_default_cr_matches_upstream PASS "$why"
+else case_line int64_overflow_default_cr_matches_upstream FAIL "$why (want identical outcomes and CR values)"; fi
+if [ $up = 0 ]; then echo "NOTE case 3 (K3s import) skipped: K3s did not come back after the r5 restart" | tee -a "$O/cases.txt"; exit 0; fi
+kk delete crd "$OVF" >/dev/null 2>&1 || true   # keep the strict import below about the r1-r4 objects only
 sleep 3   # let kine flush
-sudo kill -TERM "$(cat "$W/k3s.pid")"; for _ in $(seq 1 60); do sudo kill -0 "$(cat "$W/k3s.pid")" 2>/dev/null || break; sleep 1; done
+k3s_stop
 DB=$KD/server/db/state.db
 if [ $k3s_ok = 0 ] || ! sudo test -s "$DB"; then
   echo "NOTE case 3 (K3s import) skipped: K3s setup failed (see k3s-setup.txt)" | tee -a "$O/cases.txt"; exit 0
