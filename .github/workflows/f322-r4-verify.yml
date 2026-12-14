@@ -1,0 +1,125 @@
+# DO NOT LAND: F-322 r4 (on install-service r4) branch-only verify. Each new slice: fmt + clippy -D warnings (all targets). Head:
+# xtask ci-fast, the touched crates' tests, the uninstall suite, MSRV.
+# Negative control: every new guarantee reverted; each new test must fail.
+name: F-322 r4 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-uninstall-cni-bin-dir-r4-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  slice-clippy:
+    name: clippy ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        sha:
+          - 562c461198fd04e6c1010e3b0d47ae29139d3cf0
+          - 5123a396e2960fb2b54bb7a87d0cde5002c0e6f7
+          - 60805a258401ee7729c53c64f144922767e02637
+          - 3aaa213feaed9451a3f3d7c78c54d1e18599f926
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: HEAD
+        run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rustkube-server-single -p rustkube
+          --no-deps --all-targets -- -D warnings
+
+  head-tests:
+    name: tests head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 3aaa213feaed9451a3f3d7c78c54d1e18599f926
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: HEAD
+        run: git log --oneline -1
+      - name: xtask ci-fast
+        run: cargo --locked xtask ci-fast
+      - name: rustkube-server-single node_cni_settings tests
+        run: cargo test --locked -p rustkube-server-single --lib node_cni_settings
+      - name: rustkube lib tests
+        run: cargo test --locked -p rustkube --lib
+      - name: rustkube suite uninstall tests
+        run: cargo test --locked -p rustkube --test suite -- uninstall
+
+  negative-control:
+    name: negative control
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a620ee8896c84f4a961f7194ead9ef91ba9846e8
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: HEAD
+        run: git log --oneline -1
+      - name: every new test must fail
+        run: |
+          set +e
+          cargo test --locked -p rustkube-server-single --lib node_cni_settings 2>&1 | tee a.txt
+          cargo test --locked -p rustkube --lib f322 2>&1 | tee b.txt
+          cargo test --locked -p rustkube --test suite -- uninstall_cni 2>&1 | tee c.txt
+          set -e
+          cat a.txt b.txt c.txt > all.txt
+          grep -E "^test .* \.\.\. (ok|FAILED)$" all.txt
+          bad=0
+          for t in \
+            node_cni_settings::tests::a_failed_replacement_yields_no_runtime_and_keeps_the_old_record \
+            node_cni_settings::tests::an_unreadable_earlier_record_refuses_the_write \
+            uninstall::tests::f322_unit_inputs_must_be_plain \
+            uninstall::tests::f322_a_failed_del_keeps_what_a_rerun_needs \
+            uninstall::tests::f322_unreadable_journal_records_keep_their_root \
+            uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_without_persistence \
+            uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_with_persistence \
+            uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_keep_data \
+            uninstall_cni::f322_r3_3_unresolvable_worker_settings_refuse_every_role \\
+            uninstall_cni::f322_r3_5_unreadable_record_rk_cni_tolerates_keeps_the_root; do
+            if grep -qx "test $t ... FAILED" all.txt; then echo "FAILED as intended: $t"; else echo "NOT FAILED: $t"; bad=1; fi
+          done
+          grep -A4 "panicked at" all.txt || true
+          grep -A2 "f322_r3_5_unreadable_record_rk_cni_tolerates_keeps_the_root' .*panicked" all.txt | grep -q "the root with the unreadable records was removed" || { echo "R3-5 negative control did not fail on the kept root"; bad=1; }
+          test "$bad" -eq 0
+
+  msrv:
+    name: MSRV 1.85.0 head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 3aaa213feaed9451a3f3d7c78c54d1e18599f926
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Check on MSRV 1.85.0
+        run: cargo check --locked -p rustkube-server-single -p rustkube --all-targets
