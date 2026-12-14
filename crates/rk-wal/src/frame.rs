@@ -40,9 +40,11 @@
 //!   before any byte is written (it is never scrubbed as "corrupt", so a rollback can never
 //!   destroy a newer binary's log). Any change an older reader cannot decode (frame layout,
 //!   frame flags, a new [`WalRecordKind`]) MUST bump [`FORMAT_VERSION`].
-//! * **Minor = compatible:** byte 5 ([`FORMAT_MINOR`]) is covered by the header CRC but
-//!   ignored by readers of the same major, so a newer binary may record an additive revision
-//!   there and an older one still opens the ring.
+//! * **Minor = compatible:** byte 5 ([`FORMAT_MINOR`]) is covered by the header CRC and never
+//!   changes how a header or frame decodes, so a newer binary may record an additive revision
+//!   there and an older one still opens the ring. Recovery reads it for one promise only: a
+//!   minor `>=` [`MINOR_ZEROED`] segment was zero before its header was written (every later
+//!   minor must keep that promise), which lets the tail rule treat leftover bytes as damage.
 //! * **Defense in depth:** a CRC-valid frame carrying a record kind this build does not know is
 //!   [`FrameError::UnknownRecordKind`] (a newer writer, never bit rot), which recovery also
 //!   refuses instead of treating it as a torn tail.
@@ -84,7 +86,16 @@ pub const FORMAT_VERSION: u8 = 2;
 pub const FORMAT_VERSION_LARGE: u8 = 3;
 /// Compatible ("minor") format revision written into byte 5 of every segment header. Readers
 /// of the same [`FORMAT_VERSION`] accept any value (module docs: version contract).
-pub const FORMAT_MINOR: u8 = 0;
+///
+/// * `0` (rc16 and earlier): the slot's data region was **not** cleared before activation, so
+///   bytes after the last frame may be leftovers of a previous life.
+/// * `1` ([`MINOR_ZEROED`]): the whole data region (`block 1 ..`) was durably zero before this
+///   header was written, so every non-zero byte after the last frame was written in this
+///   epoch. Recovery applies the stricter tail rule of [`crate::recovery`] (step 3a) only to
+///   such segments.
+pub const FORMAT_MINOR: u8 = MINOR_ZEROED;
+/// [`FORMAT_MINOR`] revision promising a zero-initialised data region.
+pub const MINOR_ZEROED: u8 = 1;
 /// Bytes of frame header before the payload.
 pub const FRAME_HEADER_LEN: usize = 48;
 /// Bytes of block 0 that carry the segment header (the rest of the block is zero).
@@ -767,6 +778,12 @@ pub fn encode_segment_header(block: &mut [u8], h: &SegmentHeader) {
 /// Like [`encode_segment_header`]; `large` writes a [`FORMAT_VERSION_LARGE`] header (the
 /// segment may hold frames up to [`MAX_FRAME_BYTES`]; pre-v3 binaries refuse it).
 pub fn encode_segment_header_versioned(block: &mut [u8], h: &SegmentHeader, large: bool) {
+    encode_segment_header_minor(block, h, large, FORMAT_MINOR);
+}
+
+/// Like [`encode_segment_header_versioned`] with an explicit [`FORMAT_MINOR`] byte (tests and
+/// tools that build a legacy minor-0 image; the engine always writes [`FORMAT_MINOR`]).
+pub fn encode_segment_header_minor(block: &mut [u8], h: &SegmentHeader, large: bool, minor: u8) {
     let version = if large {
         FORMAT_VERSION_LARGE
     } else {
@@ -778,7 +795,7 @@ pub fn encode_segment_header_versioned(block: &mut [u8], h: &SegmentHeader, larg
     };
     let mut p = Put { buf: hdr, at: 0 };
     p.bytes(&SEGMENT_MAGIC.to_le_bytes());
-    p.bytes(&[version, FORMAT_MINOR]);
+    p.bytes(&[version, minor]);
     p.bytes(&SEGMENT_HEADER_LEN_U16.to_le_bytes());
     p.bytes(&h.epoch.to_le_bytes());
     p.bytes(&h.slot.to_le_bytes());
@@ -822,6 +839,14 @@ pub fn decode_segment_header(block: &[u8]) -> Option<SegmentHeader> {
         segment_len: le_u64(b, 40),
     };
     (h.epoch >= 1 && h.base_seq >= 1 && h.base_index >= 1).then_some(h)
+}
+
+/// The [`FORMAT_MINOR`] byte of a segment header block (meaningful only for a header that
+/// [`decode_segment_header`] accepts).
+#[must_use]
+#[inline]
+pub fn segment_header_minor(block: &[u8]) -> u8 {
+    block.get(5).copied().unwrap_or(0)
 }
 
 /// What block 0 of a segment holds.
