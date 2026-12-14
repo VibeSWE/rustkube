@@ -17,9 +17,11 @@
 //! secondary behind an IPv6 primary, a disagreeing scalar): each occupies
 //! its masked block and is stored exactly as written. F-326 D5: an
 //! inconsistent LOCAL Node withholds only the local kubelet and pod network
-//! across a durable restart.
+//! across a durable restart. F-326 D10: while withheld, the local Node is
+//! unschedulable as upstream leaves a non-reporting kubelet's Node, under
+//! both health owners, and taint-based eviction of its Pods stays graceful.
 
-use rk_api_core::{Event, Taint};
+use rk_api_core::{Event, Taint, Toleration};
 use rk_authn::EXTRA_BOOTSTRAP_NODE_NAME;
 use rk_controller_manager::csr::{EVENT_REASON_NODE_ADOPTED, REASON_NODE_BOUND_ADOPTION};
 
@@ -580,6 +582,208 @@ async fn an_inconsistent_local_node_withholds_only_the_local_kubelet() {
     .await;
     eventually("on-cp Running after the repair", WAIT, || {
         running_on(&admin, "on-cp")
+    })
+    .await;
+    server.shutdown().await.unwrap();
+}
+
+/// An unbound Pod for the Node whose `kubernetes.io/hostname` is `node`.
+fn pod_for(name: &str, node: &str) -> Kube<Pod> {
+    let mut p = bound_pod(name, "");
+    p.0.spec.node_selector = Some(BTreeMap::from([(
+        "kubernetes.io/hostname".to_owned(),
+        node.to_owned(),
+    )]));
+    p
+}
+
+async fn node_of(admin: &RemoteClient, pod: &str) -> String {
+    let p: Kube<Pod> = get(admin, Some(NS), pod).await.unwrap();
+    p.0.spec.node_name
+}
+
+/// The withheld local Node's state: `Ready` (status, reason), whether it
+/// carries `unreachable:NoSchedule`, and `spec.unschedulable`.
+async fn withheld_state(admin: &RemoteClient) -> Option<(String, String, bool, bool)> {
+    let n: Kube<Node> = get(admin, None, "cp").await.ok()?;
+    let ready = n.0.status.conditions.iter().find(|c| c.type_ == "Ready")?;
+    let tainted =
+        n.0.spec
+            .taints
+            .iter()
+            .any(|t| t.key == TAINT_UNREACHABLE && t.effect == "NoSchedule");
+    Some((
+        ready.status.clone(),
+        ready.reason.clone(),
+        tainted,
+        n.0.spec.unschedulable,
+    ))
+}
+
+async fn expect_withheld(admin: &RemoteClient, phase: &str) {
+    eventually(&format!("{phase}: cp marked withheld"), WAIT, || async {
+        let s = withheld_state(admin).await?;
+        (s.0 == "Unknown" && s.1 == "KubeletWithheld" && s.2).then_some(s)
+    })
+    .await;
+    let s = withheld_state(admin).await.unwrap();
+    assert!(!s.3, "{phase}: spec.unschedulable is never touched");
+}
+
+/// F-326 D10: while the local kubelet is withheld (an inconsistent local
+/// Node) the local Node is unschedulable as upstream leaves a non-reporting
+/// kubelet's Node: `Ready=Unknown` (`KubeletWithheld`) plus
+/// `unreachable:NoSchedule`, decided before the scheduler starts and never
+/// via `spec.unschedulable`. An unbound Pod only `cp` could run stays
+/// Pending; one for a healthy worker binds there; under NodeLifecycle and
+/// under `--no-controllers`, across restarts. NodeLifecycle's
+/// `unreachable:NoExecute` eviction of a Pod bound to `cp` is a GRACEFUL
+/// delete: it stays `Terminating` until a kubelet confirms it (after the
+/// repair), so no replacement can run beside a container that may still be
+/// running there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn a_withheld_local_kubelet_keeps_its_node_unschedulable_under_both_health_owners() {
+    let dir = test_dir("adopt-local-withheld-unschedulable");
+    let mut config = join_config(&dir, vec![TOKEN.to_owned()]);
+    config.storage = rustkube_server_single::StorageMode::Durable;
+    config.enable_controllers = true;
+    // NodeLifecycle's node-monitor-grace-period floor (config validation).
+    if let Some(join) = config.agent_join.as_mut() {
+        join.node_lease_grace = Duration::from_secs(20);
+    }
+    let server = Box::pin(SingleNodeServer::start(config.clone()))
+        .await
+        .unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    eventually("cp Ready", WAIT, || node_ready(&admin, "cp")).await;
+    Box::pin(set_scalar(&admin, "cp", "10.244.1.0/24")).await;
+    server.shutdown().await.unwrap();
+
+    // NodeLifecycle owns node health.
+    let server = Box::pin(SingleNodeServer::start(config.clone()))
+        .await
+        .unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    assert!(server.kubelet_addr().is_none(), "no local kubelet");
+    expect_withheld(&admin, "NodeLifecycle").await;
+    let url = server.server_url().to_owned();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let agent = Box::pin(start_agent(agent_config(
+        &url,
+        &ca,
+        "w1",
+        &dir,
+        "10.244.2.0/24",
+        0.7,
+    )))
+    .await
+    .unwrap();
+    eventually("w1 Ready", WAIT, || node_ready(&admin, "w1")).await;
+    for p in [pod_for("want-cp", "cp"), pod_for("want-w1", "w1")] {
+        admin
+            .create_typed(&ctx(), &p, &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+    let mut evict = bound_pod("evict-me", "cp");
+    evict.0.spec.tolerations = vec![Toleration {
+        key: TAINT_UNREACHABLE.to_owned(),
+        operator: "Exists".to_owned(),
+        effect: "NoExecute".to_owned(),
+        toleration_seconds: Some(1),
+        ..Toleration::default()
+    }];
+    evict.0.spec.termination_grace_period_seconds = Some(30);
+    admin
+        .create_typed(&ctx(), &evict, &CreateOptions::default())
+        .await
+        .unwrap();
+    eventually("want-w1 bound to w1", WAIT, || async {
+        (node_of(&admin, "want-w1").await == "w1").then_some(())
+    })
+    .await;
+    eventually("evict-me Terminating", WAIT, || async {
+        let p: Kube<Pod> = get(&admin, Some(NS), "evict-me").await.ok()?;
+        p.0.metadata.deletion_timestamp.map(|_| ())
+    })
+    .await;
+    tokio::time::sleep(LEASE_GRACE * 2).await;
+    assert_eq!(node_of(&admin, "want-cp").await, "", "nothing binds to cp");
+    let p: Kube<Pod> = get(&admin, Some(NS), "evict-me")
+        .await
+        .expect("a graceful eviction keeps the Pod until a kubelet confirms");
+    assert!(p.0.metadata.deletion_timestamp.is_some());
+    expect_withheld(&admin, "NodeLifecycle, later").await;
+    assert!(agent.shutdown().await.is_none(), "agent must exit cleanly");
+    server.shutdown().await.unwrap();
+
+    // The server's own node controller owns node health (--no-controllers).
+    let mut no_controllers = config.clone();
+    no_controllers.enable_controllers = false;
+    let server = Box::pin(SingleNodeServer::start(no_controllers))
+        .await
+        .unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    assert!(server.kubelet_addr().is_none(), "still no local kubelet");
+    expect_withheld(&admin, "--no-controllers").await;
+    let url = server.server_url().to_owned();
+    let agent = Box::pin(start_agent(agent_config(
+        &url,
+        &ca,
+        "w1",
+        &dir,
+        "10.244.2.0/24",
+        0.7,
+    )))
+    .await
+    .unwrap();
+    eventually("w1 Ready again", WAIT, || node_ready(&admin, "w1")).await;
+    admin
+        .create_typed(
+            &ctx(),
+            &pod_for("want-w1-b", "w1"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    eventually("want-w1-b bound to w1", WAIT, || async {
+        (node_of(&admin, "want-w1-b").await == "w1").then_some(())
+    })
+    .await;
+    tokio::time::sleep(LEASE_GRACE * 2).await;
+    assert_eq!(node_of(&admin, "want-cp").await, "", "nothing binds to cp");
+    let p: Kube<Pod> = get(&admin, Some(NS), "evict-me")
+        .await
+        .expect("still Terminating: no kubelet confirmed it");
+    assert!(p.0.metadata.deletion_timestamp.is_some());
+    expect_withheld(&admin, "--no-controllers, later").await;
+
+    // The repair, then a restart: the kubelet runs, its Ready=True clears
+    // the condition and the taints, the pending Pod binds to cp, and the
+    // kubelet confirms the graceful eviction.
+    Box::pin(set_scalar(&admin, "cp", "10.244.0.0/24")).await;
+    assert!(agent.shutdown().await.is_none(), "agent must exit cleanly");
+    server.shutdown().await.unwrap();
+    let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    eventually("cp Ready and untainted after the repair", WAIT, || async {
+        let n = node_ready(&admin, "cp").await?;
+        let unreachable = n.spec.taints.iter().any(|t| t.key == TAINT_UNREACHABLE);
+        (!unreachable && !n.spec.unschedulable).then_some(())
+    })
+    .await;
+    eventually("want-cp Running on cp", WAIT, || async {
+        let p = running_on(&admin, "want-cp").await?;
+        (p.spec.node_name == "cp").then_some(())
+    })
+    .await;
+    eventually("evict-me confirmed by the kubelet", WAIT, || async {
+        get::<Kube<Pod>>(&admin, Some(NS), "evict-me")
+            .await
+            .is_err()
+            .then_some(())
     })
     .await;
     server.shutdown().await.unwrap();
