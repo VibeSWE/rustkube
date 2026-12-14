@@ -1,0 +1,105 @@
+# DO-NOT-LAND: branch-only verify of the rc17 migrate-fidelity slices
+# (RC16FA-05/06/07/09/10/11, RC16FC-01/04).
+name: rc17-fidelity-verify
+on:
+  push:
+    branches: [t3/rc17-fidelity-verify-*]
+permissions:
+  contents: read
+env:
+  REV: 09f338f686944adab09e785eeea975583487c72f
+  S1: ea6acf4f6263df501651db7b7b81090c03a3dea4
+  S2: ebcf31dafa5df41b7c0576522cf99733cdf90613
+  S3: 3530a10fcb52d568fe480cf36bd57e5d3f2e9d6b
+  S4: 42c0c5e5f5a49e734d49d4798e879ae6cd412224
+  NEG: cb33eb2b1cc943591170826067556555dc204746
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, targeted, s1, s2, s3, s4, negctl, rustkube-full, server-full, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in
+            s1) git checkout -q "$S1" ;;
+            s2) git checkout -q "$S2" ;;
+            s3) git checkout -q "$S3" ;;
+            s4) git checkout -q "$S4" ;;
+            negctl) git fetch -q origin t3/rc17-fidelity-negctl-DO-NOT-LAND && git checkout -q "$NEG" ;;
+            *) git checkout -q "$REV" ;;
+          esac
+          git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy (verify-crate steps 1-3)
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast
+          cargo clippy --locked -p rustkube -p rustkube-server-single --no-deps --all-targets -j 2 -- -D warnings
+          cargo clippy --locked -p rustkube -p rustkube-server-single --no-deps --lib --bins -j 2 -- -D warnings
+      - name: Slice compiles alone (check + clippy all targets)
+        if: startsWith(matrix.leg, 's') && matrix.leg != 'server-full'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked -p rustkube -p rustkube-server-single --no-deps --all-targets -j 2 -- -D warnings
+      - name: targeted lib + suite tests
+        if: matrix.leg == 'targeted'
+        run: |
+          cargo nextest run --locked -p rustkube --lib --no-fail-fast --build-jobs 2 -E 'test(/migrate::/) | test(/agent::/)'
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast --build-jobs 2 -E 'test(/csi/) | test(/store::/)'
+          cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 \
+            --no-tests=fail -E 'test(/^import_snapshot::/) | test(/^export_snapshot::/) | test(/^agent_join::/)'
+      - name: Negative control (expected to FAIL on the rc16 base)
+        if: matrix.leg == 'negctl'
+        run: |
+          cargo nextest run --locked -p rustkube --lib --no-fail-fast --build-jobs 2 \
+            --no-tests=fail -E 'test(=agent::tests::joined_worker_volume_manager_publishes_adopted_local_path_volumes)' || true
+          cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E '
+            test(=import_snapshot::skip_rejects_never_installs_a_pv_that_failed_adoption)
+            | test(=import_snapshot::remote_api_service_survives_import_and_is_served)
+            | test(=import_snapshot::kms_import_seals_secrets_and_binds_the_marker)
+            | test(=import_snapshot::legacy_sa_tokens_are_refused_or_reissued_and_authenticate)
+            | test(=export_snapshot::cli_export_adopted_csi_pv_as_existing_directory_with_retain)
+            | test(=export_snapshot::cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv)'
+      - name: rustkube full (verify-crate step 4)
+        if: matrix.leg == 'rustkube-full'
+        run: |
+          cargo nextest run --locked -p rustkube --no-fail-fast --build-jobs 2
+          cargo test --doc --locked -p rustkube -j 2
+      - name: rustkube-server-single full (verify-crate step 4)
+        if: matrix.leg == 'server-full'
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --no-fail-fast --build-jobs 2
+          cargo test --doc --locked -p rustkube-server-single -j 2
+      - name: MSRV 1.85.0 check (verify-crate step 5)
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rustkube -p rustkube-server-single --all-targets -j 2
