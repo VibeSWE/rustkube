@@ -2490,7 +2490,7 @@ fn in_use(host: &NodeCsi, driver: &str, handle: &str) -> bool {
     host.volumes_in_use().contains(&unique)
 }
 
-/// `true` once `mock` received a `method` call on `volume_id`.
+/// `method` calls `mock` received on `volume_id`.
 fn called(mock: &MockCsiDriver, method: &str, volume_id: &str) -> usize {
     mock.calls()
         .iter()
@@ -2717,10 +2717,6 @@ async fn csi_bridge_releases_only_the_reservation_a_partial_teardown_finished() 
 
     let csi2 = b.restart_node_csi(REC).await;
     let failed = called(mock, "NodeUnstageVolume", "hx");
-    eventually("x's unstage retried", || async {
-        (called(mock, "NodeUnstageVolume", "hx") > failed).then_some(())
-    })
-    .await;
     for (uid, csi, what) in [
         (&pby.metadata.uid, &cby, "Y while A still holds it"),
         (&pbx.metadata.uid, &cbx, "X while its stage is left"),
@@ -2730,6 +2726,11 @@ async fn csi_bridge_releases_only_the_reservation_a_partial_teardown_finished() 
             .expect_err(what);
         assert!(err.contains("in use"), "{what}: {err}");
     }
+    eventually("x's unstage retried", || async {
+        (called(mock, "NodeUnstageVolume", "hx") > failed).then_some(())
+    })
+    .await;
+    assert_eq!(applied(mock, "hx"), (1, 0), "x's stage left");
     mock.clear_faults();
     until_ok("X's other PV once X is unstaged", || {
         let (csi2, u, c) = (Arc::clone(&csi2), pbx.metadata.uid.clone(), cbx.clone());
