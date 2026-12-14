@@ -480,3 +480,93 @@ async fn adopts_an_imported_node_keeping_provider_id_taints_pod_cidr_and_foreign
         Some("True".to_owned())
     );
 }
+
+/// A seeded Node for the F-326-D1 pod CIDR matrix (no kubelet default
+/// labels, so a successful adoption must UPDATE it).
+fn cidr_node(scalar: &str, list: &[&str]) -> v1::Node {
+    let mut n = v1::Node::default();
+    n.metadata.name = NODE.to_owned();
+    n.spec.provider_id = format!("k3s://{NODE}");
+    n.spec.pod_cidr = scalar.to_owned();
+    n.spec.pod_cidrs = list.iter().map(|c| (*c).to_owned()).collect();
+    n
+}
+
+/// F-326-D1: the stored PRIMARY pod CIDR is `spec.podCIDRs[0]` (a
+/// list-only single- or dual-stack Node included), else `spec.podCIDR`;
+/// a configured pod CIDR must match it or be omitted, and a Node whose
+/// populated fields disagree is refused. Every refusal happens before any
+/// write to the Node.
+#[tokio::test]
+async fn adoption_compares_the_configured_pod_cidr_with_the_stored_primary() {
+    const V4: &str = "10.42.3.0/24";
+    const V6: &str = "fd00:42:0:3::/64";
+    const OTHER: &str = "10.244.9.0/24";
+    let ready = HealthSnapshot {
+        runtime_ready: true,
+        network_ready: true,
+        ..HealthSnapshot::default()
+    };
+    // (scalar, list, configured, expected error fragment)
+    let cases: [(&str, &[&str], Option<&str>, Option<&str>); 11] = [
+        ("", &[V4], None, None),
+        ("", &[V4], Some(V4), None),
+        ("", &[V4], Some(OTHER), Some(V4)),
+        ("", &[V4, V6], None, None),
+        ("", &[V4, V6], Some(V4), None),
+        ("", &[V4, V6], Some(V6), Some(V4)),
+        ("", &[V4, V6], Some(OTHER), Some(V4)),
+        (V4, &[V4, V6], Some(V4), None),
+        (V4, &[], Some(OTHER), Some(V4)),
+        (V4, &[OTHER], None, Some("inconsistent pod CIDRs")),
+        (V4, &[OTHER], Some(V4), Some("inconsistent pod CIDRs")),
+    ];
+    for (scalar, list, configured, want_err) in cases {
+        let clock = ManualClock::new(base_wall());
+        let shared: SharedClock = Arc::new(clock.clone());
+        let api = FakeApiServer::new(Arc::clone(&shared));
+        api.create(&cidr_node(scalar, list)).expect("seed");
+        let mut cfg = config();
+        cfg.pod_cidr = configured.map(str::to_owned);
+        let what = format!("{scalar:?} {list:?} configured {configured:?}");
+        let got = register_node(&api, &ctx(), &cfg, ready, base_wall()).await;
+        match want_err {
+            None => {
+                let n = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(n.spec.pod_cidr, scalar, "{what}");
+                assert_eq!(n.spec.pod_cidrs, list, "{what}");
+                assert_eq!(api.count(FakeVerb::Update, "nodes"), 1, "{what}");
+            }
+            Some(fragment) => {
+                let e = got.expect_err(&what).to_string();
+                assert!(e.contains(fragment), "{what}: {e}");
+                assert_eq!(api.count(FakeVerb::Update, "nodes"), 0, "{what}: no write");
+                let n = api.get::<v1::Node>("", NODE).expect("node");
+                assert_eq!(n.spec, cidr_node(scalar, list).spec, "{what}");
+                assert!(n.metadata.labels.is_none(), "{what}: labels untouched");
+            }
+        }
+    }
+}
+
+/// F-326-D1: a pod CIDR conflict fails kubelet startup at registration,
+/// before the Node is written and before the Lease heartbeat starts.
+#[tokio::test(start_paused = true)]
+async fn kubelet_start_fails_on_a_pod_cidr_conflict_before_labels_and_lease() {
+    let mut cfg = config();
+    cfg.pod_cidr = Some("10.244.9.0/24".to_owned());
+    let h = Harness::build(cfg);
+    h.api
+        .create(&cidr_node("", &["10.42.3.0/24", "fd00:42:0:3::/64"]))
+        .expect("seed");
+    let e = h.kubelet.start().await.expect_err("conflict").to_string();
+    assert!(e.contains("10.42.3.0/24"), "{e}");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(h.api.count(FakeVerb::Update, "nodes"), 0);
+    assert!(
+        h.api.get::<Lease>("kube-node-lease", NODE).is_none(),
+        "no Lease"
+    );
+    assert!(h.api.list::<Lease>().is_empty());
+    h.kubelet.shutdown().await;
+}
