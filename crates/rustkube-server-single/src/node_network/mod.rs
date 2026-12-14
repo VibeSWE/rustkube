@@ -210,15 +210,15 @@ fn peer_target(
         ));
         return None;
     }
-    if let Some((other, _)) = claimed
+    if let Some((other, range)) = claimed
         .iter()
         .find(|(n, o)| *n != p.name && (o.contains_cidr(cidr) || cidr.contains_cidr(*o)))
     {
         problems.push((
             p.name.clone(),
             format!(
-                "peer node {} spec.podCIDR {cidr} overlaps peer node {other}'s: ambiguous \
-                 owner, not routed",
+                "peer node {} spec.podCIDR {cidr} overlaps peer node {other}'s range {range}: \
+                 ambiguous owner, not routed",
                 p.name
             ),
         ));
