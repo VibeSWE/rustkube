@@ -1,0 +1,54 @@
+# DO NOT LAND: F-326 r9r series verify (policy 22): EVERY one of the 25
+# commits rebased on wave5 2d5bd3536, alone: fmt + clippy -D warnings over the
+# crates the series touches. Five jobs of five consecutive commits each
+# (incremental within a job).
+name: F-326 series verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-adopt-imported-node-r9r-series-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  series-clippy:
+    name: clippy group ${{ strategy.job-index }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shas:
+          - "e1465165cb5ee972bb946f341d9d943560c76672 719bc5b004540abcf79b1b83df7394add26b38ae 0bd374d612f4308db03c519628c708395e7c0bf3 243dd78a0519d9e0eadd662f28cb9eb122409bc8 f2492e05ece2c36e230e5a8e3dc1c56067ec4c2f"
+          - "89c2cd151685784f5dd53c7dcdabe37065cac50c e5307ddb380b34e767646c19dbb29b304f283acd 1170819f8f5838735b5866a7a831f2de0ad5f6ea 765a6d90a29dfa71a1b4be69954222ffb91f8c1a 4ba73d422f92bf3d31ea3c3f57bcc86ce6cf72ee"
+          - "fc174efd21b881f13b882124700304423b90761f c83341eee973ddbafeddb188dfde2e9ba98843c9 fd05a7efc445e9bd641887f56217926b1782bd5f 6a04d87bd6f1f7864a0915af552767a2e4c0f371 c22e2e6b18d8b1dfa9f8644ff9461d58087619a5"
+          - "19d6a9c98a1fcd321a5b1aa2a85954eedfeccc3c 5a60a64cd873668e3f93cce821745e96b9557257 b7bde8261f7a3f7248b062655e98f48fe6748337 ec92dd29b8c3b12e8e4b94668415eeb36953cb36 5084484b6a25749d59ecaaa5069bfed6123c7a80"
+          - "bb1e48531d7ab5597edcb8ac844a42dfbe580658 f1f47fe9f4201838aa6c56638e2eb70515647db4 91f6842966908f68c457c2ffd6d2c8153c8fc843 75b7364b3533edd0a4eca4160d1ce95219011d52 c02f97868507d2909185c4c27cb61d375842baa7"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: fmt + clippy each commit alone
+        env:
+          SHAS: ${{ matrix.shas }}
+        run: |
+          set -euo pipefail
+          for sha in $SHAS; do
+            git checkout -q "$sha"
+            echo "::group::$(git log --oneline -1)"
+            cargo fmt --all -- --check
+            cargo clippy --locked -p rk-authn -p rk-apiserver -p rk-controller-manager \
+              -p rk-kubelet -p rk-scheduler -p rustkube-server-single -p rustkube \
+              --no-deps --all-targets -- -D warnings
+            echo "::endgroup::"
+            echo "OK $sha"
+          done
