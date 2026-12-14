@@ -26,7 +26,7 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - 8d0facacaac80b7c9efa37648bb3bcffaef242eb
+          - 23830cd66e632bb22f49f062efa0f92510f142c7
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 8d0facacaac80b7c9efa37648bb3bcffaef242eb
+          ref: 23830cd66e632bb22f49f062efa0f92510f142c7
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b2f64fd3786589140a3d7738abb592a57824f507
+          ref: 7acef1ac913791db7bef2fa3f4869df0883a49e7
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -100,10 +100,12 @@ jobs:
             uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_without_persistence \
             uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_with_persistence \
             uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_keep_data \
-            uninstall_cni::f322_r3_3_unresolvable_worker_settings_refuse_every_role; do
+            uninstall_cni::f322_r3_3_unresolvable_worker_settings_refuse_every_role \\
+            uninstall_cni::f322_r3_5_unreadable_record_rk_cni_tolerates_keeps_the_root; do
             if grep -qx "test $t ... FAILED" all.txt; then echo "FAILED as intended: $t"; else echo "NOT FAILED: $t"; bad=1; fi
           done
           grep -A4 "panicked at" all.txt || true
+          grep -A2 "f322_r3_5_unreadable_record_rk_cni_tolerates_keeps_the_root' .*panicked" all.txt | grep -q "the root with the unreadable records was removed" || { echo "R3-5 negative control did not fail on the kept root"; bad=1; }
           test "$bad" -eq 0
 
   msrv:
@@ -113,7 +115,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 8d0facacaac80b7c9efa37648bb3bcffaef242eb
+          ref: 23830cd66e632bb22f49f062efa0f92510f142c7
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.85.0
