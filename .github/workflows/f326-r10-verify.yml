@@ -74,7 +74,7 @@ jobs:
             server: ""
             sched: "d2"
           - name: nc-r9r-literal
-            sha: 2a7b7dbb6
+            sha: 2a7b7dbb69337fc96f4d352b03ba1c5648204b4c
             server: "node_queue"
             sched: ""
           - name: nc-d26-mutation
