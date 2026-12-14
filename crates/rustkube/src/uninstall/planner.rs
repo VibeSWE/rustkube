@@ -238,6 +238,55 @@ pub struct Layout {
     /// Overlay device names (`--vxlan-device`): only a device of one of
     /// these names that passes [`pod_overlay::is_owned_device`] is removed.
     pub vxlan_devices: Vec<String>,
+    /// The RustKube units to stop, disable and remove (default: all of
+    /// [`service::ALL_UNITS`]; one role's after [`Layout::scope`]).
+    pub units: Vec<String>,
+    /// Processes running in these cgroups (the role that stays: its
+    /// units' and runtime's) are never stopped.
+    pub keep_cgroups: Vec<PathBuf>,
+    /// Keep the node network (CNI attachments, hostport / FORWARD rules,
+    /// pod routes, overlay, `rustkube_*` tables, socket-LB pins): it
+    /// belongs to the role that stays.
+    pub keep_node_network: bool,
+    /// Keep the binary and its aliases: the role that stays runs them.
+    pub keep_bin: bool,
+    /// Remove [`Self::etc_dir`]'s entries except this one (the staying
+    /// agent's `agent/`) instead of the whole directory.
+    pub etc_keep: Option<String>,
+    /// A custom agent `--data-dir` read from the installed agent unit.
+    pub agent_data_dir: Option<PathBuf>,
+}
+
+/// Which installed role(s) `rustkube uninstall` removes (`--role`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role {
+    /// Everything RustKube put on the host (the default with one role).
+    All,
+    /// The server (`rustkube.service`, its config, data and run dirs).
+    Server,
+    /// The agent (`rustkube-agent*.service`, `/etc/rustkube/agent`, its
+    /// data and run dirs, its runtime cgroup).
+    Agent,
+}
+
+impl Role {
+    /// Parses `server`, `agent` or `all`.
+    ///
+    /// # Errors
+    /// Anything else.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "all" => Ok(Self::All),
+            "server" => Ok(Self::Server),
+            "agent" => Ok(Self::Agent),
+            other => Err(format!("--role {other:?}: expected server, agent or all")),
+        }
+    }
+}
+
+/// The systemd unit cgroup of `unit` (its processes).
+fn unit_cgroup(unit: &str) -> PathBuf {
+    Path::new(CGROUP_ROOT).join("system.slice").join(unit)
 }
 
 impl Layout {
@@ -267,6 +316,83 @@ impl Layout {
                 rk_proxy::rk_proxy_ebpf::desired::DEFAULT_PIN_ROOT,
             )],
             vxlan_devices: vec![pod_overlay::DEFAULT_DEVICE.to_owned()],
+            units: service::ALL_UNITS.iter().map(|u| (*u).to_owned()).collect(),
+            keep_cgroups: Vec::new(),
+            keep_node_network: false,
+            keep_bin: false,
+            etc_keep: None,
+            agent_data_dir: None,
+        }
+    }
+
+    /// Cgroups whose processes the "stop every process still running the
+    /// binary" step never signals: the runtime cgroups (the cgroup kill
+    /// takes those) and [`Self::keep_cgroups`] (the role that stays).
+    #[must_use]
+    pub fn spared_cgroups(&self) -> Vec<PathBuf> {
+        self.cgroup_parents
+            .iter()
+            .chain(&self.keep_cgroups)
+            .cloned()
+            .collect()
+    }
+
+    /// Narrows this full layout ([`Self::add_server_config`] and
+    /// [`Self::add_agent_unit`] applied) to `role`. With `other_installed`
+    /// (the other role's units stay), nothing of that role is touched: its
+    /// units, processes and runtime cgroup, its data / run / `/etc` paths,
+    /// the shared binary, and the node network unless the removed role owns
+    /// it. On a voter + agent host the node is the agent's (`disable-agent:
+    /// true` servers run none); `server_runs_node` says when the server does.
+    pub fn scope(&mut self, role: Role, other_installed: bool, server_runs_node: bool) {
+        let agent_dirs: Vec<PathBuf> = core::iter::once(PathBuf::from(service::AGENT_DATA_DIR))
+            .chain(self.agent_data_dir.clone())
+            .collect();
+        let agent_run = PathBuf::from(service::AGENT_RUN_DIR);
+        let agent_cg = PathBuf::from(service::AGENT_CGROUP_PARENT);
+        match role {
+            Role::All => {}
+            Role::Agent => {
+                let server_cgroups: Vec<PathBuf> = self
+                    .cgroup_parents
+                    .iter()
+                    .filter(|c| **c != agent_cg)
+                    .cloned()
+                    .chain([unit_cgroup(service::SERVER_UNIT)])
+                    .collect();
+                self.units = vec![
+                    service::AGENT_UNIT.to_owned(),
+                    service::AGENT_RT_UNIT.to_owned(),
+                ];
+                self.data_dirs = agent_dirs;
+                self.run_dirs = vec![agent_run];
+                self.cgroup_parents = vec![agent_cg];
+                self.etc_dir = PathBuf::from(service::AGENT_ETC_DIR);
+                if other_installed {
+                    self.keep_bin = true;
+                    self.keep_cgroups = server_cgroups;
+                    self.keep_node_network = server_runs_node;
+                }
+            }
+            Role::Server => {
+                self.units = vec![service::SERVER_UNIT.to_owned()];
+                self.data_dirs.retain(|d| !agent_dirs.contains(d));
+                self.run_dirs.retain(|d| *d != agent_run);
+                self.cgroup_parents.retain(|c| *c != agent_cg);
+                if other_installed {
+                    self.keep_bin = true;
+                    self.keep_node_network = true;
+                    self.etc_keep = Path::new(service::AGENT_ETC_DIR)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned);
+                    self.keep_cgroups = vec![
+                        agent_cg,
+                        unit_cgroup(service::AGENT_UNIT),
+                        unit_cgroup(service::AGENT_RT_UNIT),
+                    ];
+                }
+            }
         }
     }
 
@@ -278,20 +404,22 @@ impl Layout {
             .ok()
             .and_then(|t| service::installed_agent_data_dir(&t))
         {
-            push_unique(&mut self.data_dirs, d);
+            push_unique(&mut self.data_dirs, d.clone());
+            self.agent_data_dir = Some(d);
         }
     }
 
     /// Adds the paths of the server configuration this host would run with
-    /// (`/etc/rustkube/config.yaml` / `RUSTKUBE_CONFIG`), if it parses.
+    /// (`/etc/rustkube/config.yaml` / `RUSTKUBE_CONFIG`), if it parses;
+    /// `true` when that server runs a node of its own (no `disable-agent`).
     ///
     /// # Errors
     /// The parse error text (the defaults still apply).
-    pub fn add_server_config(&mut self) -> Result<(), String> {
+    pub fn add_server_config(&mut self) -> Result<bool, String> {
         use rustkube_server_single::cli::{Command, parse_args};
         let cfg = match parse_args(["server"]) {
             Ok(Command::RunSingleNode(cfg) | Command::ResealEncryptionMarker(cfg)) => cfg,
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(true),
             Err(e) => return Err(e.message().to_owned()),
         };
         push_unique(&mut self.data_dirs, cfg.data_dir.clone());
@@ -311,7 +439,7 @@ impl Layout {
         if !self.vxlan_devices.contains(device) {
             self.vxlan_devices.push(device.clone());
         }
-        Ok(())
+        Ok(!cfg.disable_agent)
     }
 
     /// The directory of [`Self::bin`].
@@ -630,6 +758,32 @@ fn depth(p: &Path) -> usize {
 #[must_use]
 pub fn plan(layout: &Layout, scan: &Scan, opts: Options) -> Plan {
     let mut p = Plan::default();
+    if layout.keep_node_network {
+        // The node network is the staying role's: plan as if none existed.
+        let mut l = layout.clone();
+        l.bpf_pin_roots.clear();
+        l.vxlan_devices.clear();
+        let mut s = scan.clone();
+        s.cni.clear();
+        s.hostport.clear();
+        s.forward_accept.clear();
+        s.owned_routes.clear();
+        s.vxlan_links.clear();
+        s.vxlan_fdb.clear();
+        s.overlay_rules.clear();
+        s.reply_table_routes.clear();
+        s.nft_tables.clear();
+        s.nft_unprobed.clear();
+        p.kept.push(Kept {
+            what: "node network (CNI, pod routes, overlay, rustkube_* tables, socket-LB pins)"
+                .to_owned(),
+            why: "owned by the role that stays installed".to_owned(),
+        });
+        plan_units_and_processes(&l, &s, &mut p);
+        plan_runtime(&l, &s, &mut p);
+        plan_files(&l, &s, opts, &mut p);
+        return p;
+    }
     plan_units_and_processes(layout, scan, &mut p);
     plan_runtime(layout, scan, &mut p);
     plan_files(layout, scan, opts, &mut p);
@@ -639,14 +793,17 @@ pub fn plan(layout: &Layout, scan: &Scan, opts: Options) -> Plan {
 
 fn plan_units_and_processes(layout: &Layout, scan: &Scan, p: &mut Plan) {
     // Agent before its runtime; the server alone.
-    for unit in service::ALL_UNITS {
+    for unit in service::ALL_UNITS
+        .iter()
+        .filter(|u| layout.units.iter().any(|l| l == *u))
+    {
         let installed = scan.unit_files.iter().any(|u| u == unit);
         let active = scan.active_units.iter().any(|u| u == unit);
         if active || installed {
-            p.steps.push(Step::StopUnit(unit.to_owned()));
+            p.steps.push(Step::StopUnit((*unit).to_owned()));
         }
         if installed {
-            p.steps.push(Step::DisableUnit(unit.to_owned()));
+            p.steps.push(Step::DisableUnit((*unit).to_owned()));
         }
     }
     // The full stop (`--stop-runtime-on-exit` semantics): a unit stop of a
@@ -796,7 +953,24 @@ fn plan_files(layout: &Layout, scan: &Scan, opts: Options, p: &mut Plan) {
                 });
             }
         }
-        trees.push(&layout.etc_dir);
+        if layout.etc_keep.is_none() {
+            trees.push(&layout.etc_dir);
+        }
+    }
+    // The staying role's `/etc/rustkube/<keep>` survives: remove the other
+    // entries one by one.
+    if let (Some(keep), false) = (&layout.etc_keep, opts.keep_data) {
+        for c in &scan.etc_children {
+            if c.file_name().and_then(|n| n.to_str()) != Some(keep.as_str()) {
+                match protected(c) {
+                    Some(why) => p.kept.push(Kept {
+                        what: c.display().to_string(),
+                        why: why.to_owned(),
+                    }),
+                    None => p.steps.push(Step::RemoveTree(c.clone())),
+                }
+            }
+        }
     }
     for t in trees {
         if !exists(t) {
@@ -811,7 +985,10 @@ fn plan_files(layout: &Layout, scan: &Scan, opts: Options, p: &mut Plan) {
         }
     }
     let mut units_removed = false;
-    for unit in service::ALL_UNITS {
+    for unit in service::ALL_UNITS
+        .iter()
+        .filter(|u| layout.units.iter().any(|l| l == *u))
+    {
         if scan.unit_files.iter().any(|u| u == unit) {
             p.steps.push(Step::RemoveFile(layout.unit_dir.join(unit)));
             units_removed = true;
@@ -819,6 +996,15 @@ fn plan_files(layout: &Layout, scan: &Scan, opts: Options, p: &mut Plan) {
     }
     if units_removed {
         p.steps.push(Step::DaemonReload);
+    }
+    if layout.keep_bin {
+        if exists(&layout.bin) {
+            p.kept.push(Kept {
+                what: layout.bin.display().to_string(),
+                why: "the role that stays installed runs it".to_owned(),
+            });
+        }
+        return;
     }
     for a in &scan.aliases {
         p.steps.push(Step::RemoveFile(a.clone()));
@@ -897,4 +1083,7 @@ pub struct Scan {
     pub aliases: Vec<PathBuf>,
     /// Data dirs that hold RustKube state (a `pki/` or `store/` subdir).
     pub data_dirs_with_state: Vec<PathBuf>,
+    /// The entries of [`Layout::etc_dir`] (scanned only with
+    /// [`Layout::etc_keep`]).
+    pub etc_children: Vec<PathBuf>,
 }

@@ -585,9 +585,14 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
 /// Whether `mode` may be installed next to the other mode's unit `other`
 /// (already installed): only when the server runs no node of its own
 /// (`disable_agent`: `Some(true)` from `config.yaml`, e.g. an HA voter), so
-/// the host has ONE kubelet. The units, env files, `/etc` files, data dirs,
-/// run dirs, runtime sockets and cgroup parents of the two modes are
-/// disjoint (see the tests).
+/// the host has ONE kubelet. Such a server has no runtime (a managed
+/// runtime with `disable-agent` is a config error), no kubelet port, no
+/// CNI, Service proxy, network policy or pod network: every nf_tables
+/// table, CNI attachment, pod route and overlay device on the host is the
+/// agent's, whose kubelet port is ephemeral (`--kubelet-port 0`). The
+/// units, env files, `/etc` files, data dirs, run dirs, runtime sockets,
+/// anchors and cgroup parents of the two modes are disjoint (see the
+/// tests); `rustkube uninstall --role server|agent` removes one of them.
 ///
 /// # Errors
 /// Why not, with what to do.
@@ -896,9 +901,15 @@ fn summary(
             ));
         }
     }
+    let both = unit_dir.join(SERVER_UNIT).exists() && unit_dir.join(AGENT_UNIT).exists();
+    let role = match (both, mode) {
+        (false, _) => "",
+        (true, Mode::Server) => " --role server",
+        (true, Mode::Agent(_)) => " --role agent",
+    };
     drop(writeln!(
         out,
-        "uninstall: sudo {} uninstall [--keep-data]",
+        "uninstall: sudo {} uninstall{role} [--keep-data]",
         uninstall_hint(bin)
     ));
 }

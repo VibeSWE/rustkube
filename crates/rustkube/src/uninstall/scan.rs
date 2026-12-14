@@ -24,7 +24,11 @@ use crate::service;
 pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
     let mut warnings = Vec::new();
     let mut s = Scan::default();
-    for unit in service::ALL_UNITS {
+    for unit in service::ALL_UNITS
+        .iter()
+        .copied()
+        .filter(|u| layout.units.iter().any(|l| l == u))
+    {
         if layout.unit_dir.join(unit).symlink_metadata().is_ok() {
             s.unit_files.push(unit.to_owned());
         }
@@ -32,7 +36,7 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
             s.active_units.push(unit.to_owned());
         }
     }
-    s.stray_pids = stray_pids(&layout.bin, &layout.cgroup_parents);
+    s.stray_pids = stray_pids(&layout.bin, &layout.spared_cgroups());
     match std::fs::read_to_string("/proc/self/mountinfo") {
         Ok(text) => s.mounts = parse_mountinfo(&text),
         Err(e) => warnings.push(format!("read /proc/self/mountinfo: {e}")),
@@ -83,6 +87,12 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
         }
     }
     s.aliases = our_aliases(&layout.bin);
+    if layout.etc_keep.is_some() {
+        if let Ok(rd) = std::fs::read_dir(&layout.etc_dir) {
+            s.etc_children = rd.filter_map(Result::ok).map(|e| e.path()).collect();
+            s.etc_children.sort();
+        }
+    }
     s.data_dirs_with_state = layout
         .data_dirs
         .iter()
@@ -574,6 +584,22 @@ mod tests {
         assert!(in_cgroups("0::/rustkube/rk-managed-1-a/pod/c\n", &rt));
         assert!(!in_cgroups("0::/rustkube-other/x\n", &rt));
         assert!(!in_cgroups("0::/user.slice\n", &rt));
+        // F-324: removing the agent spares the voter's unit (and the
+        // reverse): its processes are never signalled.
+        let mut agent_only = Layout::defaults();
+        agent_only.scope(super::super::Role::Agent, true, false);
+        let spared = agent_only.spared_cgroups();
+        assert!(in_cgroups("0::/system.slice/rustkube.service\n", &spared));
+        assert!(in_cgroups("0::/rustkube/rk-managed-1-a/pod/c\n", &spared));
+        let mut server_only = Layout::defaults();
+        server_only.scope(super::super::Role::Server, true, false);
+        let spared = server_only.spared_cgroups();
+        assert!(in_cgroups(
+            "0::/system.slice/rustkube-agent.service\n",
+            &spared
+        ));
+        assert!(in_cgroups("0::/rustkube-agent/pod-u1/c\n", &spared));
+        assert!(!in_cgroups("0::/system.slice/rustkube.service\n", &spared));
     }
 
     #[test]
