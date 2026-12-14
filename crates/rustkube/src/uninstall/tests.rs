@@ -81,6 +81,7 @@ fn busy_host() -> (Layout, Scan) {
         aliases: vec![pb("/usr/local/bin/rustkube-uninstall.sh")],
         data_dirs_with_state: vec![pb("/var/lib/rustkube")],
         etc_children: vec![],
+        unverified_journals: vec![],
     };
     (layout, scan)
 }
@@ -607,6 +608,7 @@ fn args_and_json_shapes() {
         &[],
         &[],
         &[],
+        &Retry::default(),
     );
     assert_eq!(code, 0);
     let s = String::from_utf8(out).unwrap();
@@ -629,7 +631,8 @@ fn args_and_json_shapes() {
             Some(&results),
             &[],
             &[],
-            &[]
+            &[],
+            &Retry::default(),
         ),
         1
     );
@@ -645,7 +648,8 @@ fn args_and_json_shapes() {
             None,
             &[Step::RemoveFile(pb("/x"))],
             &[],
-            &[]
+            &[],
+            &Retry::default(),
         ),
         1
     );
@@ -895,7 +899,8 @@ fn overlay_residue_is_reported_in_text_and_json() {
             None,
             &[],
             &residue,
-            &[]
+            &[],
+            &Retry::default(),
         ),
         0
     );
@@ -916,6 +921,7 @@ fn overlay_residue_is_reported_in_text_and_json() {
         &[],
         &residue,
         &[],
+        &Retry::default(),
     );
     let json = String::from_utf8(out).unwrap();
     assert!(
@@ -937,7 +943,8 @@ fn overlay_residue_is_reported_in_text_and_json() {
             Some(&results),
             &[],
             &residue,
-            &[]
+            &[],
+            &Retry::default(),
         ),
         0
     );
@@ -991,6 +998,7 @@ fn voter_and_agent_host(unit_dir: &Path) -> (Layout, Scan) {
             pb("/etc/rustkube/config.yaml"),
             pb("/etc/rustkube/rustkube.env"),
         ],
+        unverified_journals: vec![],
         ..Scan::default()
     };
     (layout, scan)
