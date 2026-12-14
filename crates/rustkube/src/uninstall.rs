@@ -468,29 +468,15 @@ pub fn resolve_roles(
 }
 
 /// F-324 R6-1: whether each role `(server, agent)` shows any sign of being
-/// installed, from `units` (systemd's raw states, `None` when the query
-/// failed) and the fixed paths, before any configuration is read: its unit
-/// in any load or active state ([`crate::hostroles::UnitState::evidenced`]:
-/// `bad-setting`, inactive with a fragment, running without one …), its
-/// unit file in [`crate::service::DEFAULT_UNIT_DIR`], or its fixed data
-/// root.
+/// installed, before any configuration is read: units and fixed data roots
+/// ([`crate::hostroles::role_evidence`], shared with install).
 #[must_use]
 pub fn role_evidence(
     units: Option<&[crate::hostroles::UnitState]>,
     probe: &dyn crate::colocation::Probe,
 ) -> (bool, bool) {
-    use crate::service::{AGENT_RT_UNIT, AGENT_UNIT, DEFAULT_UNIT_DIR, SERVER_UNIT};
-    let unit = |name: &str| {
-        units.is_some_and(|us| us.iter().any(|u| u.name == name && u.evidenced()))
-            || probe
-                .meta(&Path::new(DEFAULT_UNIT_DIR).join(name))
-                .is_some()
-    };
-    let root = |dir: &str| probe.meta(Path::new(dir)).is_some();
-    (
-        unit(SERVER_UNIT) || root(crate::colocation::VOTER_DATA_DIR),
-        unit(AGENT_UNIT) || unit(AGENT_RT_UNIT) || root(crate::service::AGENT_DATA_DIR),
-    )
+    let e = crate::hostroles::role_evidence(units, probe);
+    (e.server(), e.agent())
 }
 
 /// S1: a role scope on a host with both roles.
