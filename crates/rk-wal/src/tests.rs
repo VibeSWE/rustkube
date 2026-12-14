@@ -749,15 +749,16 @@ fn interior_damage_before_valid_frames_refuses_and_writes_nothing() {
         WalEngine::open_read_only(&mut store, ChainBreakPolicy::Refuse).unwrap_err(),
         "open_read_only",
     );
-    // A floor does not excuse it: a damaged frame proves no index, so nothing shows that
-    // every hidden record is covered by the checkpoint (the legacy-segment floor exception is
-    // `tests_tail::legacy_damage_*`).
-    for floor in [2, 3] {
-        check(
-            reopen_at(&mut store, ChainBreakPolicy::Refuse, floor).unwrap_err(),
-            "open with a floor",
-        );
-    }
+    // A floor below the proven index does not excuse it. Frame 3 proves every hidden record
+    // is `<= 3`, so under floor 3 the damage is covered by the checkpoint like the legacy
+    // floor exception (`tests_tail::legacy_damage_*`): the open then stops at the floor
+    // check, still writing nothing.
+    check(
+        reopen_at(&mut store, ChainBreakPolicy::Refuse, 2).unwrap_err(),
+        "open with a floor",
+    );
+    let e = reopen_at(&mut store, ChainBreakPolicy::Refuse, 3).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::IndexRegression, "{e}");
     assert_eq!(store.images(), &snapshot[..], "nothing modified");
     assert_eq!(store.writes(), writes, "nothing written");
 
@@ -767,22 +768,25 @@ fn interior_damage_before_valid_frames_refuses_and_writes_nothing() {
     let d = eng.recovery().interior_damage.unwrap();
     assert_eq!(
         (d.slot, d.offset, d.last_hidden_index),
-        (seg.slot, 2 * BLOCK as u64, u64::MAX)
+        (seg.slot, 2 * BLOCK as u64, 3)
     );
     assert_eq!(eng.durable_index(), 1);
 }
 
-/// The last acknowledged frame damaged with every sector written (a bit flip, not a cut): a
-/// torn write cannot explain it, so it is refused too (etcd: a CRC mismatch without a zero
-/// sector is corruption, not a torn entry).
+/// Known limit (`InteriorDamage` docs, audit RC16FA-01-R5 ruling): the last acknowledged
+/// frame damaged with every sector written (a bit flip, not a cut) is indistinguishable
+/// from an interrupted append of it, so it is truncated. Pinned so a durable commit mark
+/// flips it deliberately.
 #[test]
-fn damaged_last_frame_with_every_sector_written_refuses() {
+fn damaged_last_frame_with_every_sector_written_is_a_known_limit() {
     let mut eng = reopen(mem(64 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
     commit_n(&mut eng, 1, 6, 500);
     let slot = eng.segments().last().unwrap().slot;
     let mut store = eng.into_store();
     store.image_mut(slot).unwrap()[BLOCK * 6 + FRAME_HEADER_LEN + 10] ^= 0x10;
-    assert_refused_interior(&mut store, slot, 6 * BLOCK, u64::MAX);
+    let eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
+    assert_eq!(eng.durable_index(), 5);
+    assert_eq!(eng.recovery().interior_damage, None);
 }
 
 /// A zeroed (lost or discarded) block of an acknowledged frame reads as a clean end, whose
