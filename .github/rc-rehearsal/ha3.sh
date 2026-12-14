@@ -15,7 +15,7 @@
 #      bound mode, F-326 r6: adopt_r6_relist_empty_node_before_holder_disjoint, adopt_r6_rename_or_import_no_join_then_enable_disjoint,
 #      adopt_r6_inconsistent_local_node_refused, adopt_r6_collision_each_field, adopt_r6_host_bit_cidr_blocks_network
 #      bound mode, F-326 r7: adopt_r7_withheld_local_node_scheduling_status, adopt_r7_withheld_evicted_pod_stays_terminating,
-#      adopt_r7_degraded_boot_failed_cni_cleanup_ready, adopt_r7_foreign_slash25_no_peer_route
+#      adopt_r7_failed_local_cni_cleanup_ready_withheld, adopt_r7_foreign_slash25_no_peer_route
 #   6. rollback: post-cutover write -> `rustkube uninstall --keep-data` on all 3 -> HA cold save of the 3 stopped voters
 #      -> migrate export-snapshot -> K3s --cluster-reset restore on rkn1, wipe + rejoin rkn2/rkn3 -> workloads back
 # SHAKE-OUT workarounds while the F-323/F-324 head does not exist (NOTE lines in cases.txt; a COUNTING run needs the
@@ -1021,9 +1021,11 @@ fi
 #     adopt_r7_withheld_evicted_pod_stays_terminating: a Pod already bound there (unreachable/not-ready NoExecute
 #     tolerated for 5 s) is evicted and stays Terminating, not force-deleted, for 60 s (INFO NOT_COVERED when no eviction
 #     happens within 120 s).
-# (b) adopt_r7_degraded_boot_failed_cni_cleanup_ready: the same withheld claim on a DEGRADED boot (an undecodable RBAC
-#     entry planted offline by rk_offline_put) whose owned default CNI config cannot be removed (chattr +i): the server
-#     keeps running, logs pod_cidr_claim_failed (retried), the file is still there and /readyz answers 200 (ruling).
+# (b) adopt_r7_failed_local_cni_cleanup_ready_withheld: the withheld claim on a HEALTHY boot whose owned default CNI
+#     config cannot be removed (chattr +i), the cleanup failure ALONE: the server keeps running, /readyz answers 200 and
+#     the local Node reads Ready=Unknown/KubeletWithheld (ruling: a failed local cleanup must not take the API down).
+#     INFO leg ..._degraded_info: the same state on a corrupt-RBAC DEGRADED boot (rk_offline_put); /readyz 503 there is by
+#     design and out of F-326 scope.
 # (c) adopt_r7_foreign_slash25_no_peer_route: an imported Node rkx-r7c with podCIDRs [IPv6 primary, the low /25 of
 #     rkn2's /24] and InternalIP 10.77.0.99: on rkn1 and rkn3 no proto-82 route covering rkn2's /24 may point anywhere
 #     but 10.77.0.12 (positive control: the rkn2 route via 10.77.0.12 is present before and after).
@@ -1119,37 +1121,47 @@ EOF
   }
 
   r7_b() {
-    local cn=adopt_r7_degraded_boot_failed_cni_cleanup_ready d=/var/tmp/rk-r7b n=rkx-r7b why="" put f deg="" fl="" rz lz alive
-    local badkey=/registry/clusterroles/rkr7-corrupt-rbac badhex
+    local cn=adopt_r7_failed_local_cni_cleanup_ready_withheld d=/var/tmp/rk-r7b n=rkx-r7b why="" put f fl="" rz lz alive fp rd tn
+    local badkey=/registry/clusterroles/rkr7-corrupt-rbac badhex deg="" rz2=""
     badhex=ffffffff00$(printf 'corrupt-protobuf' | od -An -tx1 | tr -d ' \n')
-    if [ ! -x "$B/rk_offline_put" ]; then case_line "${cn}_info" INFO "NOT_COVERED: harness tool rk_offline_put not built for this side"; return; fi
     rm -rf "${d:?}"; mkdir -m 0700 "$d"
     if ! r6_ts_start "$d" 16448 --disable-agent; then
       case_line "$cn" FAIL "setup: boot 1 not ready: $(tail -c 300 "$d/out" | tr '\n' ' ')"; r6_ts_stop "$d"; cp "$d/out" "$O/r7b-server.log"; rm -rf "${d:?}"; return; fi
     [ "$(r7_mknode "$d" "$n" 10.244.210.0/24 10.244.211.0/24)" = ok ] || why+=" setup: the API refused the inconsistent Node $n;"
     r6_ts_stop "$d"
-    put=$("$B/rk_offline_put" "$d/data" "$badkey" "$badhex" 2>&1 | tail -1 | cut -c1-200)
+    # the owned default CNI config the withheld claim must remove, made immutable so the removal fails (cleanup failure ALONE)
     f="$d/data/cni/net.d/10-rustkube.conflist"; mkdir -p "${f%/*}"
     printf '{"cniVersion": "1.0.0", "name": "rustkube", "rustkubeManagedBy": "rustkube-server-single/default-cni", "plugins": [{"type": "ptp", "ipam": {"type": "host-local", "ranges": [[{"subnet": "10.244.210.0/24"}]]}}]}\n' >"$f"
     chattr +i "$f" 2>/dev/null || why+=" venue: chattr +i failed on $f;"
-    : >"$d/out"
-    "$B/rustkube" server --data-dir "$d/data" --bind-addr 127.0.0.1:16448 --fake-runtime --no-proxy --no-local-csi --kubelet-port 10448 \
-      --pod-network-backend host-gw --node-name "$n" >>"$d/out" 2>&1 & echo $! >"$d/pid"
-    for _ in $(seq 1 120); do grep -q DEGRADED "$d/out" && deg=yes && break; kill -0 "$(cat "$d/pid")" 2>/dev/null || break; sleep 1; done
-    for _ in $(seq 1 60); do fl=$(grep -m1 -E 'pod_cidr_claim_failed|local_pod_cidr_inconsistent' "$d/out" | cut -c1-300); [[ "$fl" == *pod_cidr_claim_failed* ]] && break; sleep 1; done
-    sleep 20
+    r7_bstart() { : >>"$d/out"; "$B/rustkube" server --data-dir "$d/data" --bind-addr 127.0.0.1:16448 --fake-runtime --no-proxy --no-local-csi \
+      --kubelet-port 10448 --pod-network-backend host-gw --node-name "$n" >>"$d/out" 2>&1 & echo $! >"$d/pid"; }
+    r7_bstart
+    for _ in $(seq 1 90); do rz=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 https://127.0.0.1:16448/readyz || true); [ "$rz" = 200 ] && break
+      kill -0 "$(cat "$d/pid")" 2>/dev/null || break; sleep 1; done
+    sleep 30
     kill -0 "$(cat "$d/pid")" 2>/dev/null && alive=yes || alive=no
     rz=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 https://127.0.0.1:16448/readyz || true)
     lz=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 https://127.0.0.1:16448/livez || true)
+    fl=$(grep -E 'local_pod_cidr_inconsistent|pod_cidr_claim_failed|default_cni|10-rustkube.conflist' "$d/out" | tail -2 | tr '\n' ' ' | cut -c1-400)
     [ -f "$f" ] && fp=present || fp=absent
-    [ "$deg" = yes ] || why+=" no DEGRADED banner;"
+    rd=$(r7_ready "$d" "$n"); tn=$(r7_taints "$d" "$n")
     [ "$alive" = yes ] || why+=" server exited ($(tail -c 300 "$d/out" | tr '\n' ' '));"
-    [[ "$fl" == *pod_cidr_claim_failed* ]] || why+=" no pod_cidr_claim_failed line (first claim line: ${fl:-none});"
-    [ "$fp" = present ] || why+=" the immutable conflist is gone;"
     [ "$rz" = 200 ] || why+=" /readyz $rz, want 200;"
-    local ev="planted: $put; DEGRADED=${deg:-no}; alive=$alive; /readyz $rz /livez $lz; conflist $fp; log: ${fl:-none}"
+    [ "$fp" = present ] || why+=" venue: the immutable conflist is gone (cleanup did not fail);"
+    [ "$rd" = Unknown/KubeletWithheld ] || why+=" $n Ready/reason = ${rd:-none}, want Unknown/KubeletWithheld;"
+    local ev="alive=$alive; /readyz $rz /livez $lz; conflist $fp (immutable); $n Ready=$rd taints=[${tn% }]; log: ${fl:-none}"
     [ -z "$why" ] && case_line "$cn" PASS "$ev (r7b-server.log)" || case_line "$cn" FAIL "$why :: $ev (r7b-server.log)"
-    chattr -i "$f" 2>/dev/null; r6_ts_stop "$d"; cp "$d/out" "$O/r7b-server.log" 2>/dev/null; rm -rf "${d:?}"
+    # INFO leg (out of F-326 scope): the same state on a corrupt-RBAC DEGRADED boot; /readyz 503 is by design there
+    r6_ts_stop "$d"
+    if [ -x "$B/rk_offline_put" ]; then
+      put=$("$B/rk_offline_put" "$d/data" "$badkey" "$badhex" 2>&1 | tail -1 | cut -c1-160); echo "=== degraded INFO leg" >>"$d/out"; r7_bstart
+      for _ in $(seq 1 120); do grep -q DEGRADED "$d/out" && deg=yes && break; kill -0 "$(cat "$d/pid")" 2>/dev/null || break; sleep 1; done
+      sleep 20; rz2=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 https://127.0.0.1:16448/readyz || true)
+      kill -0 "$(cat "$d/pid")" 2>/dev/null && alive=yes || alive=no
+      case_line "${cn}_degraded_info" INFO "planted: $put; DEGRADED=${deg:-no}; alive=$alive; /readyz ${rz2:-none} (want 503 by design); conflist $([ -f "$f" ] && echo present || echo absent)"
+      r6_ts_stop "$d"
+    else case_line "${cn}_degraded_info" INFO "NOT_COVERED: harness tool rk_offline_put not built for this side"; fi
+    chattr -i "$f" 2>/dev/null; cp "$d/out" "$O/r7b-server.log" 2>/dev/null; rm -rf "${d:?}"
   }
 
   r7_c() {
