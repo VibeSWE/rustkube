@@ -3996,6 +3996,6 @@ mod tests {
     }
 
     // DO NOT LAND: r8 negative controls.
-    #[path = "../../r8_nc_service.rs"]
+    #[path = "r8_nc_service.rs"]
     mod r8_nc_service;
 }
