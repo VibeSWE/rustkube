@@ -9,26 +9,30 @@
 //! catch up with an edit completes. Policies already observed are left
 //! alone; deleted ones are ignored. `status.conditions` is never touched.
 //!
+//! # Type checking
+//!
+//! With a [`PolicySchemaSource`] (the served API catalog, injected by the
+//! server), every generation advance also publishes upstream's
+//! `status.typeChecking`: [`crate::vaptypecheck::check_policy`] type checks
+//! each `spec.validations[i].expression` / `messageExpression` against the
+//! served schema of every kind the policy matches, and the warnings (none =
+//! `typeChecking: {}`, "completed, no warnings") are written with the new
+//! `observedGeneration`. A policy whose generation is already observed but
+//! whose result is missing (written by a build without type checking) is
+//! checked and published too; a stored empty result is re-verified and
+//! replaced only when the check finds warnings (a kind whose schema was not
+//! yet served when it was written). A stored non-empty result is kept until
+//! the next generation.
+//!
+//! Without a source the controller cannot type check, so it never claims it
+//! completed: `typeChecking` stays absent on every write and a stored empty
+//! one is cleared.
+//!
 //! # Differences from upstream
 //!
-//! * **Type checking is not performed, so `status.typeChecking` is never
-//!   written.** Upstream compiles every `spec.validations[*].expression` /
-//!   `messageExpression` and `spec.auditAnnotations[*].valueExpression`
-//!   against the OpenAPI schema of each kind the policy's
-//!   `matchConstraints` resolve to, and stores the type errors as
-//!   `typeChecking.expressionWarnings` (e.g. `object.spec.replicas > '1'`
-//!   on `apps/v1` `deployments`: no `_>_` overload for `(int, string)`).
-//!   RustKube has no OpenAPI-derived CEL types for built-in kinds
-//!   (admission evaluates policies with dynamically typed variables), so it
-//!   cannot produce those warnings. The v1 API defines the PRESENCE of
-//!   `typeChecking` as "type checking completed", and an empty one as "no
-//!   warnings", so writing `{}` would report a wrong result for a policy
-//!   with a type error. The field therefore stays ABSENT ("not completed"):
-//!   `observedGeneration` still advances, and a type error still surfaces
-//!   when the expression is evaluated. A stored empty `typeChecking` (the
-//!   completion claim an earlier build of this controller wrote without
-//!   checking) is cleared; a non-empty one, which only another writer can
-//!   have stored, is left to that writer until the next generation.
+//! * Upstream checks only at a generation advance; the equal-generation
+//!   revisit above repairs results an earlier RustKube build left missing
+//!   or unverified.
 //! * **Write**: upstream server-side applies the two fields (field manager
 //!   [`FIELD_MANAGER`], forced). This port `PUT`s `/status` from the cached
 //!   object with its `resourceVersion` and the same field manager; a
@@ -47,6 +51,7 @@ use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
 use crate::resource::Kube;
 use crate::util::ControllerContext;
+use crate::vaptypecheck::{PolicySchemaResolver, PolicySchemaSource, check_policy};
 
 type PolicyObj = Kube<ValidatingAdmissionPolicy>;
 
@@ -56,41 +61,57 @@ pub const CONTROLLER_NAME: &str = "validatingadmissionpolicy-status-controller";
 /// Upstream field manager of the status write.
 pub const FIELD_MANAGER: &str = "validatingadmissionpolicy-status";
 
-/// The status to write for `policy` (upstream `reconcile`, without its
-/// type check: see the module docs), `conditions` always kept:
+/// The status to write for `policy` (upstream `reconcile`), `conditions`
+/// always kept. With a `resolver`:
 ///
 /// * a generation ahead of `status.observedGeneration`: `observedGeneration`
-///   advanced to it and `typeChecking` removed (a result of an earlier
-///   generation does not describe this one);
-/// * an observed generation whose status claims completed type checking
-///   with no warnings (`typeChecking: {}`, never computed here): that claim
-///   removed;
+///   advanced to it and `typeChecking` set to the check result;
+/// * an observed generation without `typeChecking`: the check result;
+/// * an observed generation with `typeChecking: {}`: the check result when
+///   it has warnings, else nothing;
 /// * otherwise `None` (nothing to write).
+///
+/// Without one, a new generation is written with `typeChecking` removed (a
+/// result of an earlier generation does not describe this one) and a stored
+/// `typeChecking: {}` (a completion claim nothing here verified) is cleared.
 #[must_use]
 pub fn status_to_write(
     policy: &ValidatingAdmissionPolicy,
+    resolver: Option<&dyn PolicySchemaResolver>,
 ) -> Option<ValidatingAdmissionPolicyStatus> {
     let new_generation = policy.metadata.generation > policy.status.observed_generation;
-    let unchecked_claim = policy
-        .status
-        .type_checking
-        .as_deref()
-        .is_some_and(|t| *t == TypeChecking::default());
-    if !new_generation && !unchecked_claim {
-        return None;
-    }
+    let stored = policy.status.type_checking.as_deref();
+    let stored_empty = stored.is_some_and(|t| *t == TypeChecking::default());
+    let type_checking = match resolver {
+        None if new_generation || stored_empty => None,
+        None => return None,
+        Some(r) if new_generation || stored.is_none() => Some(Box::new(TypeChecking {
+            expression_warnings: check_policy(r, policy),
+        })),
+        Some(r) if stored_empty => {
+            let expression_warnings = check_policy(r, policy);
+            if expression_warnings.is_empty() {
+                return None;
+            }
+            Some(Box::new(TypeChecking {
+                expression_warnings,
+            }))
+        }
+        Some(_) => return None,
+    };
     let mut status = policy.status.clone();
     status.observed_generation = status.observed_generation.max(policy.metadata.generation);
-    status.type_checking = None;
+    status.type_checking = type_checking;
     Some(status)
 }
 
-/// Keeps every policy's `status.observedGeneration` current.
+/// Keeps every policy's `status.observedGeneration` (and, with a schema
+/// source, `status.typeChecking`) current.
 pub struct ValidatingAdmissionPolicyStatusController<C, S> {
     ctx: ControllerContext<C, S>,
     policies: Lister<PolicyObj>,
+    schema: Option<PolicySchemaSource>,
 }
-
 impl<C, S> core::fmt::Debug for ValidatingAdmissionPolicyStatusController<C, S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ValidatingAdmissionPolicyStatusController")
@@ -103,12 +124,18 @@ where
     C: RkClient + Clone + 'static,
     S: WriteSink + Clone + 'static,
 {
-    /// Creates the controller over a `ValidatingAdmissionPolicy` informer.
+    /// Creates the controller over a `ValidatingAdmissionPolicy` informer;
+    /// `schema` enables type checking (module docs).
     #[must_use]
-    pub fn new(ctx: ControllerContext<C, S>, policies: &SharedIndexInformer<PolicyObj>) -> Self {
+    pub fn new(
+        ctx: ControllerContext<C, S>,
+        policies: &SharedIndexInformer<PolicyObj>,
+        schema: Option<PolicySchemaSource>,
+    ) -> Self {
         Self {
             ctx,
             policies: policies.lister(),
+            schema,
         }
     }
 
@@ -134,7 +161,8 @@ where
         let Some(cached) = self.policies.get_cluster(name) else {
             return Ok(ReconcileAction::Done);
         };
-        let Some(status) = status_to_write(&cached.0) else {
+        let resolver = self.schema.as_ref().map(|s| &*s.0);
+        let Some(status) = status_to_write(&cached.0, resolver) else {
             return Ok(ReconcileAction::Done);
         };
         let mut policy = cached.0.clone();
@@ -173,9 +201,137 @@ where
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use rk_api_admissionregistration::{
+        ExpressionWarning, MatchResources, NamedRuleWithOperations, Rule, RuleWithOperations,
+        Validation,
+    };
     use rk_api_meta::Condition;
+    use rk_cel::{CelType, ObjectSchema};
 
     use super::*;
+    use crate::vaptypecheck::Gvk;
+
+    /// `apps/v1` `deployments` with an integer `spec.replicas`.
+    struct Deployments;
+
+    impl PolicySchemaResolver for Deployments {
+        fn kinds_for(&self, group: &str, version: &str, resource: &str) -> Vec<Gvk> {
+            match (group, version, resource) {
+                ("apps", "v1", "deployments") => vec![Gvk::new("apps", "v1", "Deployment")],
+                _ => Vec::new(),
+            }
+        }
+
+        fn decl_type(&self, gvk: &Gvk) -> Option<CelType> {
+            let spec = ObjectSchema::new().with_field("replicas", CelType::Int);
+            (gvk.kind == "Deployment").then(|| {
+                CelType::object(ObjectSchema::new().with_field("spec", CelType::object(spec)))
+            })
+        }
+    }
+
+    /// A policy on `apps/v1` `deployments` validating `expr`.
+    fn checked(generation: i64, observed: i64, expr: &str) -> ValidatingAdmissionPolicy {
+        let mut p = policy(generation, observed);
+        p.spec.match_constraints = Some(Box::new(MatchResources {
+            resource_rules: vec![NamedRuleWithOperations {
+                rule_with_operations: RuleWithOperations {
+                    operations: vec!["CREATE".to_owned()],
+                    rule: Rule {
+                        api_groups: vec!["apps".to_owned()],
+                        api_versions: vec!["v1".to_owned()],
+                        resources: vec!["deployments".to_owned()],
+                        ..Rule::default()
+                    },
+                },
+                ..NamedRuleWithOperations::default()
+            }],
+            ..MatchResources::default()
+        }));
+        p.spec.validations = vec![Validation {
+            expression: expr.to_owned(),
+            ..Validation::default()
+        }];
+        p
+    }
+
+    const CONFUSED: &str = "object.spec.replicas > '1'";
+    const CONFUSED_WARNING: &str = "apps/v1, Kind=Deployment: ERROR: <input>:1:22: found no matching overload for '_>_' applied to '(int, string)'\n | object.spec.replicas > '1'\n | .....................^\n";
+
+    fn result(s: &ValidatingAdmissionPolicyStatus) -> Option<Vec<(String, String)>> {
+        s.type_checking.as_deref().map(|t| {
+            t.expression_warnings
+                .iter()
+                .map(|w| (w.field_ref.clone(), w.warning.clone()))
+                .collect()
+        })
+    }
+
+    /// RC16FB-03-A, upstream `reconcile` with a schema source: a generation
+    /// advance publishes the check result with the new `observedGeneration`
+    /// (`{}` for a clean policy, the cel-go warning for a confused one) and
+    /// keeps `conditions`; an observed generation is left alone.
+    #[test]
+    fn rc17_fb03a_publishes_the_type_check_on_a_generation_advance() {
+        let r: &dyn PolicySchemaResolver = &Deployments;
+        let mut valid = checked(2, 1, "object.spec.replicas > 1");
+        valid.status.conditions.push(Condition {
+            type_: "Ready".to_owned(),
+            ..Condition::default()
+        });
+        let s = status_to_write(&valid, Some(r)).unwrap();
+        assert_eq!((s.observed_generation, result(&s)), (2, Some(vec![])));
+        assert_eq!(s.conditions, valid.status.conditions);
+
+        let s = status_to_write(&checked(1, 0, CONFUSED), Some(r)).unwrap();
+        assert_eq!(
+            result(&s),
+            Some(vec![(
+                "spec.validations[0].expression".to_owned(),
+                CONFUSED_WARNING.to_owned()
+            )])
+        );
+
+        // A corrective edit replaces the previous generation's warning.
+        let mut fixed = checked(2, 1, "object.spec.replicas > 1");
+        fixed.status.type_checking = s.type_checking.clone();
+        let s = status_to_write(&fixed, Some(r)).unwrap();
+        assert_eq!((s.observed_generation, result(&s)), (2, Some(vec![])));
+
+        let mut done = checked(2, 2, CONFUSED);
+        done.status.type_checking = s.type_checking;
+        assert_eq!(status_to_write(&done, Some(r)), None);
+    }
+
+    /// RC16FB-03-A revisit: at an observed generation, a missing result is
+    /// computed and published; a stored empty result is replaced only when
+    /// the check finds warnings; a stored non-empty result is kept.
+    #[test]
+    fn rc17_fb03a_revisits_missing_and_unverified_results() {
+        let r: &dyn PolicySchemaResolver = &Deployments;
+        let s = status_to_write(&checked(3, 3, CONFUSED), Some(r)).unwrap();
+        assert_eq!(s.observed_generation, 3);
+        assert_eq!(result(&s).map(|w| w.len()), Some(1));
+        let s = status_to_write(&checked(3, 3, "true"), Some(r)).unwrap();
+        assert_eq!(result(&s), Some(vec![]));
+
+        let mut unverified = checked(3, 3, CONFUSED);
+        unverified.status.type_checking = Some(Box::new(TypeChecking::default()));
+        let s = status_to_write(&unverified, Some(r)).unwrap();
+        assert_eq!(result(&s).map(|w| w.len()), Some(1));
+        let mut verified = checked(3, 3, "true");
+        verified.status.type_checking = Some(Box::new(TypeChecking::default()));
+        assert_eq!(status_to_write(&verified, Some(r)), None);
+
+        let mut kept = checked(3, 3, "true");
+        kept.status.type_checking = Some(Box::new(TypeChecking {
+            expression_warnings: vec![ExpressionWarning {
+                field_ref: "spec.validations[0].expression".to_owned(),
+                warning: "w".to_owned(),
+            }],
+        }));
+        assert_eq!(status_to_write(&kept, Some(r)), None);
+    }
 
     fn policy(generation: i64, observed: i64) -> ValidatingAdmissionPolicy {
         let mut p = ValidatingAdmissionPolicy::default();
@@ -190,30 +346,32 @@ mod tests {
     /// `conditions`.
     #[test]
     fn writes_only_new_generations_and_keeps_conditions() {
-        assert_eq!(status_to_write(&policy(3, 3)), None);
-        assert_eq!(status_to_write(&policy(2, 3)), None);
+        assert_eq!(status_to_write(&policy(3, 3), None), None);
+        assert_eq!(status_to_write(&policy(2, 3), None), None);
         let mut p = policy(4, 3);
         p.status.conditions.push(Condition {
             type_: "Ready".to_owned(),
             ..Condition::default()
         });
-        let s = status_to_write(&p).unwrap();
+        let s = status_to_write(&p, None).unwrap();
         assert_eq!(s.observed_generation, 4);
         assert_eq!(s.conditions, p.status.conditions);
         assert_eq!(
-            status_to_write(&policy(1, 0)).unwrap().observed_generation,
+            status_to_write(&policy(1, 0), None)
+                .unwrap()
+                .observed_generation,
             1
         );
     }
 
-    /// RC16FB-03-A: no type checking is performed, so the status never
-    /// claims it completed: `typeChecking` stays absent on every write, a
-    /// stale result of an earlier generation is dropped, and a stored empty
-    /// result (a completion claim nothing computed) is cleared even when the
-    /// generation is already observed.
+    /// RC16FB-03-A, no schema source: no type checking is performed, so the
+    /// status never claims it completed: `typeChecking` stays absent on
+    /// every write, a stale result of an earlier generation is dropped, and
+    /// a stored empty result (a completion claim nothing computed) is
+    /// cleared even when the generation is already observed.
     #[test]
-    fn rc17_fb03a_never_claims_type_checking_completed() {
-        let fresh = status_to_write(&policy(1, 0)).unwrap();
+    fn rc17_fb03a_without_a_schema_never_claims_type_checking_completed() {
+        let fresh = status_to_write(&policy(1, 0), None).unwrap();
         assert_eq!(fresh.type_checking, None);
 
         let mut stale = policy(2, 1);
@@ -223,7 +381,7 @@ mod tests {
                 warning: "an earlier generation's warning".to_owned(),
             }],
         }));
-        let s = status_to_write(&stale).unwrap();
+        let s = status_to_write(&stale, None).unwrap();
         assert_eq!((s.observed_generation, s.type_checking), (2, None));
 
         let mut claimed = policy(3, 3);
@@ -232,12 +390,12 @@ mod tests {
             ..Condition::default()
         });
         claimed.status.type_checking = Some(Box::new(TypeChecking::default()));
-        let s = status_to_write(&claimed).unwrap();
+        let s = status_to_write(&claimed, None).unwrap();
         assert_eq!(s.observed_generation, 3);
         assert_eq!(s.type_checking, None);
         assert_eq!(s.conditions, claimed.status.conditions);
         assert_eq!(
-            status_to_write(&policy(3, 3)),
+            status_to_write(&policy(3, 3), None),
             None,
             "nothing left to clear"
         );

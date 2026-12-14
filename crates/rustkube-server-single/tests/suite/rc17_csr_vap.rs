@@ -12,11 +12,15 @@
 //!   request stays unsigned.
 //! * RC16FB-03: the `validatingadmissionpolicy-status` controller advances
 //!   `status.observedGeneration` on the policy's first and every later
-//!   generation, as its own upstream identity, and writes nothing once the
-//!   generation is observed. It performs no type checking, so it never
-//!   claims completed type checking (`typeChecking` stays absent, also for
-//!   upstream's ill-typed deployment example), and it clears such a claim
-//!   left by an earlier build while keeping `conditions` (RC16FB-03-A).
+//!   generation, as its own upstream identity, once per generation, and
+//!   publishes upstream's `status.typeChecking` with it (RC16FB-03-A):
+//!   upstream's `controller_test` and e2e policies on `apps/v1`
+//!   `deployments` get the exact cel-go warnings upstream stores, a policy
+//!   on a custom resource is checked against the CRD's served schema, an
+//!   unresolvable kind is skipped (`{}`), and a corrective edit clears the
+//!   warnings. A result missing or empty at an observed generation (as an
+//!   earlier build left it) is recomputed and published, keeping
+//!   `conditions`.
 
 use serde_json::{Value, json};
 
@@ -231,18 +235,24 @@ pub(super) async fn check_authenticates(
     }
 }
 
-/// Creates policy `name` validating ConfigMap creates with `expression`.
-pub(super) async fn create_policy(api: &Api, name: &str, expression: &str) {
-    create_policy_for(api, name, ("", "v1", "configmaps"), expression).await;
+/// Creates policy `name` validating creates of `(group, version, resource)`
+/// with `expression`.
+pub(super) async fn create_policy_for(
+    api: &Api,
+    name: &str,
+    resource: (&str, &str, &str),
+    expression: &str,
+) {
+    create_policy_with(api, name, resource, json!([{"expression": expression}])).await;
 }
 
 /// Creates policy `name` validating creates of `(group, version, resource)`
-/// with `expression`.
-async fn create_policy_for(
+/// with `validations`.
+async fn create_policy_with(
     api: &Api,
     name: &str,
     (group, version, resource): (&str, &str, &str),
-    expression: &str,
+    validations: Value,
 ) {
     let body = json!({
         "apiVersion": "admissionregistration.k8s.io/v1",
@@ -256,7 +266,7 @@ async fn create_policy_for(
                 "operations": ["CREATE"],
                 "resources": [resource],
             }]},
-            "validations": [{"expression": expression}],
+            "validations": validations,
         },
     });
     let (code, v) = api
@@ -488,56 +498,248 @@ async fn rc17_fb01_client_signer_keeps_subject_sans_lifetime_and_skips_denied() 
     h.shutdown().await.unwrap();
 }
 
+/// `apps/v1` `deployments`.
+const DEPLOYMENTS: (&str, &str, &str) = ("apps", "v1", "deployments");
+
+/// Upstream's warning for `object.spec.replicas > '1'` on Deployments.
+pub(super) const CONFUSED_WARNING: &str = "apps/v1, Kind=Deployment: ERROR: <input>:1:22: found \
+    no matching overload for '_>_' applied to '(int, string)'\n | object.spec.replicas > '1'\n | \
+    .....................^\n";
+
+/// A `typeChecking` value with `(fieldRef, warning)` expression warnings.
+pub(super) fn type_checking(warnings: &[(&str, &str)]) -> Value {
+    if warnings.is_empty() {
+        return json!({});
+    }
+    let ws: Vec<Value> = warnings
+        .iter()
+        .map(|(f, w)| json!({"fieldRef": f, "warning": w}))
+        .collect();
+    json!({"expressionWarnings": ws})
+}
+
+/// Creates the `widgets.rc17.example.com` CRD (an integer `spec.size`) and
+/// waits until its schema is served.
+async fn create_widget_crd(api: &Api) {
+    let body = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.rc17.example.com"},
+        "spec": {
+            "group": "rc17.example.com",
+            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {"openAPIV3Schema": {
+                    "type": "object",
+                    "properties": {"spec": {
+                        "type": "object",
+                        "properties": {"size": {"type": "integer"}},
+                    }},
+                }},
+            }],
+        },
+    });
+    let (code, v) = api
+        .write(
+            "POST",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            "application/json",
+            &body.to_string(),
+        )
+        .await;
+    assert_eq!(code, 201, "create CRD: {v}");
+    eventually(
+        "the CRD's schema is served",
+        Duration::from_secs(20),
+        || async {
+            let (code, v) = api.get("/openapi/v3/apis/rc17.example.com/v1").await;
+            let served = v["components"]["schemas"]
+                .as_object()
+                .is_some_and(|m| m.keys().any(|k| k.ends_with(".Widget")));
+            (code == 200 && served).then_some(())
+        },
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rc16fb_03_vap_status_observes_every_generation() {
+async fn rc17_fb03a_vap_status_publishes_type_checking_per_generation() {
     let dir = TempDir::new().unwrap();
     let mut cfg = ServerConfig::for_tests(dir.path());
     cfg.storage = StorageMode::Ephemeral;
     cfg.enable_controllers = true;
     let h = SingleNodeServer::start(cfg).await.unwrap();
     let api = Api::new(h.local_addr(), h.kubeconfig_path());
+    create_widget_crd(&api).await;
 
-    // Upstream's `controller_test` deployment example: `int > string` is a
-    // type error upstream reports as an expression warning. No type check
-    // runs here, so generation 1 is observed WITHOUT a `typeChecking`
-    // (absent = not completed), never with an empty ("no warnings") one.
-    create_policy_for(
-        &api,
-        "rc17-policy",
-        ("apps", "v1", "deployments"),
-        "object.spec.replicas > '1'",
-    )
-    .await;
-    let v = observed(&api, "rc17-policy", 1).await;
-    assert!(v["status"].get("typeChecking").is_none(), "{v}");
-
-    // Each edit (to valid expressions) is a new generation, observed in turn.
-    for (i, expr) in [
-        "object.spec.replicas > 1",
-        "object.metadata.name.size() < 64",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let generation = set_expression(&api, "rc17-policy", expr).await;
-        assert_eq!(generation, i64::try_from(i).unwrap() + 2);
-        let v = observed(&api, "rc17-policy", generation).await;
-        assert!(v["status"].get("typeChecking").is_none(), "{v}");
+    // Upstream `controller_test` / e2e policies and their stored warnings
+    // (upstream v1.37.3 `TypeChecker.Check` output), a custom resource
+    // checked against its CRD schema, and an unresolvable kind (skipped).
+    let undefined_first = "apps/v1, Kind=Deployment: ERROR: <input>:1:12: undefined field \
+        'nonExistingFirst'\n | object.spec.nonExistingFirst > 1\n | ...........^\n";
+    let onetwo = "apps/v1, Kind=Deployment: ERROR: <input>:1:22: found no matching overload \
+        for '_>_' applied to '(int, string)'\n | object.spec.replicas > '1' && \
+        object.spec.nonExisting == 1\n | .....................^\nERROR: <input>:1:42: undefined \
+        field 'nonExisting'\n | object.spec.replicas > '1' && object.spec.nonExisting == 1\n | \
+        .........................................^\n";
+    let message = "apps/v1, Kind=Deployment: ERROR: <input>:1:28: found no matching overload \
+        for '_+_' applied to '(string, int)'\n | 'wants replicas > 1, got ' + \
+        object.spec.replicas\n | ...........................^\n";
+    let widget = "rc17.example.com/v1, Kind=Widget: ERROR: <input>:1:18: found no matching \
+        overload for '_>_' applied to '(int, string)'\n | object.spec.size > 'x'\n | \
+        .................^\n";
+    let cases: Vec<(&str, (&str, &str, &str), Value, Value)> = vec![
+        (
+            "rc17-valid",
+            DEPLOYMENTS,
+            json!([{"expression": "object.spec.replicas > 1"}]),
+            type_checking(&[]),
+        ),
+        (
+            "rc17-confused",
+            DEPLOYMENTS,
+            json!([
+                {"expression": "object.spec.replicas < 100"},
+                {"expression": "object.spec.replicas > '1'"},
+            ]),
+            type_checking(&[("spec.validations[1].expression", CONFUSED_WARNING)]),
+        ),
+        (
+            "rc17-two",
+            DEPLOYMENTS,
+            json!([
+                {"expression": "object.spec.nonExistingFirst > 1"},
+                {"expression": "object.spec.replicas > '1'"},
+            ]),
+            type_checking(&[
+                ("spec.validations[0].expression", undefined_first),
+                ("spec.validations[1].expression", CONFUSED_WARNING),
+            ]),
+        ),
+        (
+            "rc17-onetwo",
+            DEPLOYMENTS,
+            json!([
+                {"expression": "object.spec.replicas < 100"},
+                {"expression": "object.spec.replicas > '1' && object.spec.nonExisting == 1"},
+            ]),
+            type_checking(&[("spec.validations[1].expression", onetwo)]),
+        ),
+        (
+            "rc17-e2e",
+            DEPLOYMENTS,
+            json!([{
+                "expression": "object.spec.replicas > '1'",
+                "messageExpression": "'wants replicas > 1, got ' + object.spec.replicas",
+            }]),
+            type_checking(&[
+                ("spec.validations[0].expression", CONFUSED_WARNING),
+                ("spec.validations[0].messageExpression", message),
+            ]),
+        ),
+        (
+            "rc17-crd",
+            ("rc17.example.com", "v1", "widgets"),
+            json!([
+                {"expression": "object.spec.size > 'x'"},
+                {"expression": "object.spec.size > 1"},
+            ]),
+            type_checking(&[("spec.validations[0].expression", widget)]),
+        ),
+        (
+            "rc17-unresolved",
+            ("apps", "v1", "nopes"),
+            json!([{"expression": "object.spec.replicas > '1'"}]),
+            type_checking(&[]),
+        ),
+    ];
+    for (name, resource, validations, _) in &cases {
+        create_policy_with(&api, name, *resource, validations.clone()).await;
+    }
+    for (name, _, _, want) in &cases {
+        let v = observed(&api, name, 1).await;
+        assert_eq!(&v["status"]["typeChecking"], want, "{name}: {v}");
+        assert_eq!(status_writes(h.audit(), name), 1, "{name}: one write");
     }
 
-    // Written by the upstream controller identity, once per generation, and
-    // never again while the generation stays observed.
-    let writes = status_writes(h.audit(), "rc17-policy");
-    assert_eq!(writes, 3, "one status write per generation");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(status_writes(h.audit(), "rc17-policy"), writes);
+    // A corrective edit is a new generation whose result has no warnings;
+    // a further edit back brings the warning back.
+    let generation = set_expression(&api, "rc17-confused", "object.spec.replicas > 1").await;
+    assert_eq!(generation, 2);
+    let v = observed(&api, "rc17-confused", 2).await;
+    assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
+    let generation = set_expression(&api, "rc17-confused", "object.spec.replicas > '1'").await;
+    let v = observed(&api, "rc17-confused", generation).await;
+    assert_eq!(
+        v["status"]["typeChecking"],
+        type_checking(&[("spec.validations[0].expression", CONFUSED_WARNING)]),
+        "{v}"
+    );
 
-    // A completion claim nothing computed (`typeChecking: {}`, as an earlier
-    // build stamped) is cleared; `conditions` and the observed generation
-    // are kept.
-    let (code, mut v) = api.get(&format!("{VAPS}/rc17-policy")).await;
+    // Once per generation, never again while the generation stays observed.
+    assert_eq!(status_writes(h.audit(), "rc17-confused"), 3);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for (name, _, _, _) in &cases {
+        let want = if *name == "rc17-confused" { 3 } else { 1 };
+        assert_eq!(status_writes(h.audit(), name), want, "{name}");
+    }
+
+    // At an observed generation, a missing result (an earlier build wrote
+    // none) and then an empty, unverified one are each recomputed and
+    // published; `conditions` and the observed generation are kept.
+    let two_want = cases
+        .iter()
+        .find(|c| c.0 == "rc17-two")
+        .map(|c| c.3.clone())
+        .unwrap();
+    for (n, stored) in [(2, None), (3, Some(json!({})))] {
+        let (code, mut v) = api.get(&format!("{VAPS}/rc17-two")).await;
+        assert_eq!(code, 200, "{v}");
+        match &stored {
+            None => drop(v["status"].as_object_mut().unwrap().remove("typeChecking")),
+            Some(t) => v["status"]["typeChecking"] = t.clone(),
+        }
+        v["status"]["conditions"] = json!([{
+            "type": "Ready",
+            "status": "True",
+            "reason": "KeptByTheController",
+            "message": "conditions are not the controller's",
+            "lastTransitionTime": "2026-12-14T00:00:00Z",
+        }]);
+        let (code, put) = api
+            .write(
+                "PUT",
+                &format!("{VAPS}/rc17-two/status"),
+                "application/json",
+                &v.to_string(),
+            )
+            .await;
+        assert_eq!(code, 200, "{put}");
+        let fixed = eventually(
+            "the type check result is republished",
+            Duration::from_secs(20),
+            || async {
+                let (_, v) = api.get(&format!("{VAPS}/rc17-two")).await;
+                (v["status"]["typeChecking"] == two_want).then_some(v)
+            },
+        )
+        .await;
+        assert_eq!(fixed["status"]["observedGeneration"], 1, "{fixed}");
+        assert_eq!(
+            fixed["status"]["conditions"][0]["reason"], "KeptByTheController",
+            "{fixed}"
+        );
+        assert_eq!(status_writes(h.audit(), "rc17-two"), n, "{stored:?}");
+    }
+
+    // A stored empty result the check confirms is left alone, also when
+    // another writer's status change makes the controller revisit it.
+    let (code, mut v) = api.get(&format!("{VAPS}/rc17-valid")).await;
     assert_eq!(code, 200, "{v}");
-    v["status"]["typeChecking"] = json!({});
     v["status"]["conditions"] = json!([{
         "type": "Ready",
         "status": "True",
@@ -548,26 +750,15 @@ async fn rc16fb_03_vap_status_observes_every_generation() {
     let (code, put) = api
         .write(
             "PUT",
-            &format!("{VAPS}/rc17-policy/status"),
+            &format!("{VAPS}/rc17-valid/status"),
             "application/json",
             &v.to_string(),
         )
         .await;
     assert_eq!(code, 200, "{put}");
-    let cleared = eventually(
-        "stale typeChecking claim cleared",
-        Duration::from_secs(20),
-        || async {
-            let (_, v) = api.get(&format!("{VAPS}/rc17-policy")).await;
-            v["status"].get("typeChecking").is_none().then_some(v)
-        },
-    )
-    .await;
-    assert_eq!(cleared["status"]["observedGeneration"], 3, "{cleared}");
-    assert_eq!(
-        cleared["status"]["conditions"][0]["reason"], "KeptByTheController",
-        "{cleared}"
-    );
-    assert_eq!(status_writes(h.audit(), "rc17-policy"), writes + 1);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(status_writes(h.audit(), "rc17-valid"), 1);
+    let (_, v) = api.get(&format!("{VAPS}/rc17-valid")).await;
+    assert_eq!(v["status"]["typeChecking"], json!({}), "{v}");
     h.shutdown().await.unwrap();
 }

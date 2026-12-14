@@ -1252,7 +1252,16 @@ impl<'a> TypeChecker<'a> {
                 let ns = self.arena.str_at(ns_idx);
                 if is_builtin_namespace(ns) && !self.is_local_or_env_var(ns_idx, ns) {
                     let arg_types = self.check_arg_types(arg_ids)?;
-                    return self.check_namespaced_call(call_id, ns, func, arg_ids, &arg_types);
+                    let r = self.check_namespaced_call(call_id, ns, func, arg_ids, &arg_types);
+                    if self.diag.is_some()
+                        && matches!(&r, Err(e) if e.kind() == CelErrorKind::UnknownIdentifier)
+                    {
+                        // cel-go: no `ns.func` overload, so `ns` is resolved
+                        // as an identifier (undeclared) and `func` as a
+                        // member function (reported at the call).
+                        self.record(target, msg_undeclared(ns));
+                    }
+                    return r;
                 }
             }
             let recv_ty = self.check(target)?;

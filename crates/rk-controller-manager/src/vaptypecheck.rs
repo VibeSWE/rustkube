@@ -21,7 +21,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use rk_api_admissionregistration::{ExpressionWarning, ValidatingAdmissionPolicy};
-use rk_cel::{CelType, CompileConfig, CompileEnv, ObjectSchema, check_diagnostics};
+use rk_cel::{CompileConfig, CompileEnv, ObjectSchema, check_diagnostics};
+
+/// The CEL declaration type a [`PolicySchemaResolver`] returns.
+pub use rk_cel::CelType;
 
 /// Upstream `maxTypesToCheck`: kinds resolved per resource rule.
 pub const MAX_TYPES_TO_CHECK: usize = 10;
