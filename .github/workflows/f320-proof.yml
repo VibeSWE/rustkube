@@ -9,11 +9,26 @@ on:
     branches: ["t3/f320-crd-proof-gha"]
 permissions:
   contents: read
+  actions: read   # download-artifact from FROM_RUN (params.env): reuse sha-verified bytes instead of rebuilding
 concurrency:
   group: f320-proof-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  params:
+    runs-on: ubuntu-24.04
+    outputs:
+      from_run: ${{ steps.p.outputs.from_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: |
+          set -euo pipefail
+          . .github/f320-proof/params.env
+          [ -z "${FROM_RUN:-}" ] || [[ "$FROM_RUN" =~ ^[0-9]{5,15}$ ]] || { echo "bad FROM_RUN"; exit 1; }
+          echo "from_run=${FROM_RUN:-}" >> "$GITHUB_OUTPUT"
   build:
+    needs: params
+    if: needs.params.outputs.from_run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -65,7 +80,8 @@ jobs:
           path: kit
           retention-days: 7
   proof:
-    needs: build
+    needs: [params, build]
+    if: always() && needs.params.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -82,16 +98,24 @@ jobs:
         with:
           name: rk-f320-${{ matrix.side }}
           path: dl
+          run-id: ${{ needs.params.outputs.from_run || github.run_id }}
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@v4
         with:
           name: rk-f320-neg
           path: dl16
+          run-id: ${{ needs.params.outputs.from_run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Kit (side bytes, rc16 bytes, pinned kubectl / K3s / VolumeSnapshot CRD)
         run: |
           set -euo pipefail
           . wf/.github/f320-proof/params.env
           (cd dl && sha256sum -c SHA256SUMS); (cd dl16 && sha256sum -c SHA256SUMS)
           [ "$(cut -c1-64 dl16/SHA256SUMS)" = "$NEG_SHA256" ] || { echo "rc16 bytes are not the manifest sha"; exit 1; }
+          [ "$(cat dl16/COMMIT)" = "$NEG_COMMIT" ] || { echo "rc16 kit commit mismatch"; exit 1; }
+          S=${{ matrix.side }}; S=${S^^}; c=${S}_COMMIT
+          [ "$(cat dl/COMMIT)" = "${!c}" ] || { echo "side kit built from $(cat dl/COMMIT), want ${!c}"; exit 1; }
+          echo "kit from run ${{ needs.params.outputs.from_run || github.run_id }}: $(cat dl/COMMIT) $(cut -c1-64 dl/SHA256SUMS)" | tee -a "$GITHUB_STEP_SUMMARY"
           KIT=$RUNNER_TEMP/kit; mkdir -p "$KIT/side" "$KIT/rc16"; echo "KIT=$KIT" >> "$GITHUB_ENV"
           install -m 0755 dl/rustkube "$KIT/side/rustkube"; install -m 0755 dl16/rustkube "$KIT/rc16/rustkube"
           f() { curl -fsSL --retry 3 -o "$3" "$1" && echo "$2  $3" | sha256sum -c --quiet -; }

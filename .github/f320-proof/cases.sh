@@ -131,40 +131,44 @@ if start_srv "$B16" "$W/c2" c2-rc16; then
   else
     booted=0; case_line upgrade_boot_compat FAIL "$SIDE bytes did not boot over the rc16 data dir: $(tail -3 "$O/c2-side.log" | tr '\n' ' ' | cut -c1-300)"
   fi
-  [ $booted = 1 ] && { k get crd -o name >"$O/c2-crds-after.txt" 2>&1; k api-resources --api-group=f320.example.com --no-headers >"$O/c2-discovery.txt" 2>&1; }
+  if [ $booted = 1 ]; then
+    k get crd -o name >"$O/c2-crds-after.txt" 2>&1
+    # discovery: retry up to 30 s (rules out a load race; the guard CRD shows when discovery is up)
+    for _ in $(seq 1 30); do
+      k api-resources --api-group=f320.example.com --no-headers >"$O/c2-discovery.txt" 2>&1
+      [ "$(grep -c . "$O/c2-discovery.txt")" -ge "${#CREATED[@]}" ] && break; sleep 1
+    done
+  fi
+  # Every check runs on its own (REST paths are hit directly, so a discovery miss does not hide the rest).
   for s in "${SHAPES[@]}"; do
     id=upgrade_${s}_compat; pl="f320${s}s"; crd=$pl.f320.example.com
     if [ -z "${CREATED[$s]:-}" ]; then case_line "$id" FAIL "rc16 refused to create this shape (setup; see c2-crd-$s.txt)"; continue; fi
     if [ $booted = 0 ]; then case_line "$id" FAIL "server did not boot"; continue; fi
-    why=""
-    k get crd "$crd" >/dev/null 2>&1 || why="CRD not listed"
-    [ -n "$why" ] || established "$crd" || why="CRD not Established: $(k get crd "$crd" -o 'jsonpath={.status.conditions}' 2>&1 | cut -c1-200)"
-    [ -n "$why" ] || grep -qw "$pl" "$O/c2-discovery.txt" || why="not in discovery"
-    [ -n "$why" ] || k get "$pl" x -n default -o json >"$O/c2-get-$s.json" 2>&1 || why="CR get: $(tr '\n' ' ' <"$O/c2-get-$s.json" | cut -c1-160)"
-    [ -n "$why" ] || [ "$(jq -c .spec.p "$O/c2-get-$s.json")" = 5 ] || why="CR spec.p changed: $(jq -c .spec.p "$O/c2-get-$s.json")"
-    [ -n "$why" ] || [ "$(k get "$pl" -n default -o json 2>/dev/null | jq '.items | length')" = 1 ] || why="CR list did not return 1 item"
-    if [ -z "$why" ]; then
-      wf=$O/c2-watch-$s.txt; : >"$wf"
-      sudo timeout 60 "$K" --kubeconfig "$DIR/admin.kubeconfig" get "$pl" x -n default -w --watch-only --output-watch-events -o json >"$wf" 2>&1 &
-      wp=$!; sleep 3
-      if jq '.spec.p = 7' "$O/c2-get-$s.json" | k replace -f - >"$O/c2-update-$s.txt" 2>&1; then
-        for _ in $(seq 1 20); do grep -qE '"type": *"MODIFIED"' "$wf" && break; sleep 1; done
-        grep -qE '"type": *"MODIFIED"' "$wf" || why="watch saw no MODIFIED event within 20s of the update"
-        [ -n "$why" ] || [ "$(k get "$pl" x -n default -o 'jsonpath={.spec.p}' 2>/dev/null)" = 7 ] || why="update not visible on get"
-      else
-        why="CR update (replace) refused: $(tr '\n' ' ' <"$O/c2-update-$s.txt" | cut -c1-200)"
-      fi
-      sudo kill "$wp" 2>/dev/null; kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
-    fi
-    if [ -z "$why" ]; then
-      case_line "$id" PASS "rc16 CRD+CR kept on $SIDE: listed, Established, discovered, get/list/watch(MODIFIED)/update ok"
-      # A new CR of the kept CRD (reported only).
-      if printf '{"apiVersion":"f320.example.com/v1","kind":"%s","metadata":{"name":"y","namespace":"default"},"spec":{"p":"abc"}}' "$(kind_of "$s")" \
-        | k create -f - >"$O/c2-newcr-$s.txt" 2>&1; then case_line "upgrade_${s}_newcr_info" PASS "new CR (p=\"abc\") created"
-      else case_line "upgrade_${s}_newcr_info" FAIL "new CR refused: $(tr '\n' ' ' <"$O/c2-newcr-$s.txt" | cut -c1-160)"; fi
-    else
-      case_line "$id" FAIL "$why"
-    fi
+    R=/apis/f320.example.com/v1/namespaces/default/$pl
+    k get crd "$crd" -o json >"$O/c2-crdobj-$s.json" 2>&1 && listed=ok || listed=no
+    established "$crd" && est=ok || est=no
+    grep -qw "$pl" "$O/c2-discovery.txt" && disc=ok || disc=no
+    if k get --raw "$R/x" >"$O/c2-get-$s.json" 2>&1 && [ "$(jq -c .spec.p "$O/c2-get-$s.json" 2>/dev/null)" = 5 ]; then get=ok
+    else get="no($(tr '\n' ' ' <"$O/c2-get-$s.json" | cut -c1-90))"; fi
+    n=$(k get --raw "$R" 2>"$O/c2-list-$s.err" | jq '.items | length' 2>/dev/null)
+    if [ "$n" = 1 ]; then list=ok; else list="no(items=${n:-?} $(tr '\n' ' ' <"$O/c2-list-$s.err" | cut -c1-80))"; fi
+    wf=$O/c2-watch-$s.txt; : >"$wf"
+    sudo timeout 40 "$K" --kubeconfig "$DIR/admin.kubeconfig" get --raw "$R?watch=1&fieldSelector=metadata.name%3Dx" >"$wf" 2>&1 &
+    wp=$!; sleep 3
+    if [ "$get" = ok ] && jq '.spec.p = 7' "$O/c2-get-$s.json" >"$O/c2-put-$s.json" \
+      && k replace --raw "$R/x" -f "$O/c2-put-$s.json" >"$O/c2-update-$s.txt" 2>&1 \
+      && [ "$(k get --raw "$R/x" 2>/dev/null | jq -c .spec.p)" = 7 ]; then upd=ok
+    else upd="no($(tr '\n' ' ' <"$O/c2-update-$s.txt" 2>/dev/null | cut -c1-90))"; fi
+    for _ in $(seq 1 15); do grep -q '"MODIFIED"' "$wf" && break; sleep 1; done
+    grep -q '"MODIFIED"' "$wf" && watch=ok || watch="no($(head -c 80 "$wf" | tr '\n' ' '))"
+    sudo kill "$wp" 2>/dev/null; kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+    d="listed=$listed established=$est discovery=$disc get=$get list=$list update=$upd watch=$watch"
+    if [ "$listed$est$disc$get$list$upd$watch" = okokokokokokok ]; then case_line "$id" PASS "rc16 CRD+CR kept on $SIDE: $d"
+    else case_line "$id" FAIL "$d"; fi
+    # A new CR of the kept CRD (reported only).
+    printf '{"apiVersion":"f320.example.com/v1","kind":"%s","metadata":{"name":"y","namespace":"default"},"spec":{"p":"abc"}}' "$(kind_of "$s")" >"$O/c2-newcr-$s.json"
+    if k create --raw "$R" -f "$O/c2-newcr-$s.json" >"$O/c2-newcr-$s.txt" 2>&1; then case_line "upgrade_${s}_newcr_info" PASS "new CR (p=\"abc\") created via $R"
+    else case_line "upgrade_${s}_newcr_info" FAIL "new CR refused: $(tr '\n' ' ' <"$O/c2-newcr-$s.txt" | cut -c1-160)"; fi
   done
   # A fresh CRD of each refused shape on the side bytes (plainios is accepted by both: skipped).
   for s in "${SHAPES[@]}"; do
@@ -225,7 +229,6 @@ sudo "$BIN" migrate import-snapshot "$DB" --precheck -o json >"$O/k3s-precheck.j
 pre=$?
 sudo "$BIN" migrate import-snapshot "$DB" --data-dir "$W/c3" --skip-rejects -o json >"$O/k3s-import.json" 2>"$O/k3s-import.err"
 imp=$?
-vsrej=$(cat "$O/k3s-precheck.err" "$O/k3s-precheck.json" 2>/dev/null | grep -ci volumesnapshot)
 if [ $imp -ne 0 ]; then
   case_line k3s_import_vs FAIL "import exit $imp: $(tail -3 "$O/k3s-import.err" | tr '\n' ' ' | cut -c1-240)"
   case_line k3s_import_serves FAIL "nothing imported"
@@ -238,7 +241,8 @@ if start_srv "$BIN" "$W/c3" c3-side; then
     case_line k3s_import_vs PASS "import exit 0 (precheck exit $pre); CRD Established after start"
     case_line k3s_import_serves PASS "both snapshots served with restoreSize int and string: $got"
   else
-    case_line k3s_import_vs FAIL "import exit 0 (precheck exit $pre, volumesnapshot mentions in precheck $vsrej) but CRD Established=$(established "$VSCRD" && echo yes || echo no)"
+    why=$(jq -r --arg k "/registry/apiextensions.k8s.io/customresourcedefinitions/$VSCRD" '[.rejects[]? | select(.key == $k) | .reason][0] // "not rejected"' "$O/k3s-import.json" 2>/dev/null | cut -c1-200)
+    case_line k3s_import_vs FAIL "import exit 0 with --skip-rejects (precheck exit $pre); CRD Established=$(established "$VSCRD" && echo yes || echo no); import reject of the CRD: $why"
     case_line k3s_import_serves FAIL "served snapshots: ${got:-none} (want $want)"
   fi
   stop_srv || true
