@@ -59,10 +59,10 @@ use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventTarget, EventType, reason};
 use crate::eviction::EvictionRequest;
 use crate::lifecycle::{
-    backoff_key, container_argv, has_privileged_container, kubernetes_service_env, log_path,
-    log_rel_path, pod_grace, pod_resource_limits, pod_service_env, probe_kill_grace,
-    pull_backoff_key, pull_policy, resolve_env_with_service, resource_limits, security_config,
-    should_restart,
+    backoff_key, completes_on_success, container_argv, container_should_restart,
+    has_privileged_container, kubernetes_service_env, log_path, log_rel_path, pod_grace,
+    pod_resource_limits, pod_service_env, probe_kill_grace, pull_backoff_key, pull_policy,
+    resolve_env_with_service, resource_limits, restarts_on_failure, security_config,
 };
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
@@ -71,7 +71,7 @@ use crate::runtime::{
     SandboxInfo, SandboxNetworkMode, TeardownHold, VolumeHandle, container_id, redact_credentials,
 };
 use crate::status::{
-    ContainerView, PodStatusInput, PodStatusMemo, is_sidecar, is_terminal_phase,
+    ContainerView, HISTORY_CONDITION, PodStatusInput, PodStatusMemo, is_sidecar, is_terminal_phase,
     regular_containers_done, rejected_pod_status, restart_policy,
 };
 use crate::termination_order::TerminationOrdering;
@@ -1900,6 +1900,7 @@ impl<E: KubeletEnv> Worker<E> {
         // F-340: the journal is seeded (and durable) before any status is
         // published, any sandbox created, anything started or stopped.
         Box::pin(self.ensure_journal()).await?;
+        self.release_holds_from_status()?;
         if let Some(since) = self.st.sandbox_ready_since {
             Box::pin(self.reconcile_sandbox(since)).await?;
         }
@@ -1990,13 +1991,15 @@ impl<E: KubeletEnv> Worker<E> {
     /// restarts) is still owed to one of the reported containers: the pod is
     /// not done even if every container is currently terminated.
     fn restart_in_flight(&self, status: &v1::PodStatus) -> bool {
-        let never = restart_policy(&self.pod) == "Never";
+        let policy = restart_policy(&self.pod);
         status.container_statuses.iter().any(|s| {
+            let one_shot =
+                find_spec(&self.pod, &s.name).is_none_or(|(c, _)| !restarts_on_failure(c, policy));
             s.container_id
                 .strip_prefix(crate::status::CONTAINER_ID_PREFIX)
                 .is_some_and(|id| {
                     self.st.spec_changed.contains(id)
-                        || (!never
+                        || (!one_shot
                             && (self.st.probe_killed.contains(id) || self.journal_replace(id)))
                 })
         })
@@ -4493,11 +4496,15 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// `true` if an exited container must be restarted: `restartPolicy`, or
     /// a kubelet-initiated kill (probe failure unless `Never`; spec change always).
-    fn wants_restart(&self, policy: &str, x: &ContainerInfo) -> bool {
+    /// Exited attempt `x` of `c` is run again: its effective restart policy
+    /// (F340-R3-11, [`container_should_restart`]) wants it, or the kubelet
+    /// stopped it for a change or a probe and `c` is not one-shot.
+    fn wants_restart(&self, c: &v1::Container, x: &ContainerInfo) -> bool {
         let code = x.exit.as_ref().map_or(0, |e| e.code);
-        should_restart(policy, code)
+        let policy = restart_policy(&self.pod);
+        container_should_restart(c, policy, code)
             || self.st.spec_changed.contains(&x.id)
-            || (policy != "Never"
+            || (restarts_on_failure(c, policy)
                 && (self.st.probe_killed.contains(&x.id) || self.journal_replace(&x.id)))
     }
 
@@ -4521,21 +4528,17 @@ impl<E: KubeletEnv> Worker<E> {
         if apps.is_empty() {
             return false;
         }
-        let policy = restart_policy(&self.pod);
-        if policy == "Always" {
-            return false;
-        }
         apps.iter().all(|c| {
-            self.current_or_journal(groups, &c.name).is_some_and(|x| {
-                x.state == ContainerRunState::Exited && !self.wants_restart(policy, &x)
-            })
+            self.current_or_journal(groups, &c.name)
+                .is_some_and(|x| x.state == ContainerRunState::Exited && !self.wants_restart(c, &x))
         })
     }
 
     fn init_failed_terminal(&self, groups: &HashMap<String, Incarnations>) -> bool {
-        if self.st.initialized || restart_policy(&self.pod) != "Never" {
+        if self.st.initialized {
             return false;
         }
+        let policy = restart_policy(&self.pod);
         let progress = self
             .st
             .init_progress
@@ -4547,6 +4550,7 @@ impl<E: KubeletEnv> Worker<E> {
             if let Some(x) = self.current_or_journal(groups, &c.name) {
                 if x.state == ContainerRunState::Exited
                     && !x.succeeded()
+                    && !container_should_restart(c, policy, x.exit.as_ref().map_or(0, |e| e.code))
                     && !self.st.spec_changed.contains(&x.id)
                     && self
                         .st
@@ -4604,30 +4608,42 @@ impl<E: KubeletEnv> Worker<E> {
     /// replacement sandbox) runs again (upstream `computePodActions`), as
     /// `previous + 1` with the lost attempt as `lastState`; a failed one
     /// stays failed under `Never` ([`Self::init_failed_terminal`]).
+    /// `Ok(true)`: initialization goes on past `c` — a held regular init
+    /// container never blocks a `restartPolicy: Always` pod, and a held
+    /// completed one never blocks any pod (F340-R3-7; reported, not run).
     async fn start_lost_init(
         &mut self,
         c: &v1::Container,
         groups: &HashMap<String, Incarnations>,
-        never: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let pod = Arc::clone(&self.pod);
+        let policy = restart_policy(&pod);
         match self.journal_info(groups, &c.name) {
-            Some(p) if never && !p.succeeded() => {}
+            Some(p)
+                if !p.succeeded()
+                    && !container_should_restart(
+                        c,
+                        policy,
+                        p.exit.as_ref().map_or(0, |e| e.code),
+                    ) => {}
             Some(p) => {
-                if !self.held(&c.name).await {
-                    Box::pin(self.restart(c, &p, true)).await?;
+                if self.held(&c.name).await {
+                    // A held completed one is done.
+                    return Ok(policy == "Always" || p.succeeded());
                 }
+                Box::pin(self.restart(c, &p, true)).await?;
             }
             None => {
                 let first = self.first_attempt(&c.name).await;
                 Box::pin(self.start(c, first, true)).await?;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn sync_init(&mut self, groups: &HashMap<String, Incarnations>) -> Result<bool> {
         let pod = Arc::clone(&self.pod);
-        let never = restart_policy(&pod) == "Never";
+        let policy = restart_policy(&pod).to_owned();
         let init_len = pod.spec.init_containers.len();
         if self.st.initialized {
             self.st.init_progress = init_len;
@@ -4685,7 +4701,10 @@ impl<E: KubeletEnv> Worker<E> {
                     return Ok(false);
                 }
                 Some(x) if x.state == ContainerRunState::Exited => {
-                    if !never || self.st.spec_changed.contains(&x.id) {
+                    let code = x.exit.as_ref().map_or(0, |e| e.code);
+                    if container_should_restart(c, &policy, code)
+                        || self.st.spec_changed.contains(&x.id)
+                    {
                         Box::pin(self.restart(c, x, true)).await?;
                     }
                     return Ok(false);
@@ -4701,7 +4720,10 @@ impl<E: KubeletEnv> Worker<E> {
                 // with the lost attempt as `lastState`; a failed one stays
                 // failed under `Never` ([`Self::init_failed_terminal`]).
                 None => {
-                    Box::pin(self.start_lost_init(c, groups, never)).await?;
+                    if Box::pin(self.start_lost_init(c, groups)).await? {
+                        self.st.init_progress = self.st.init_progress.max(i + 1);
+                        continue;
+                    }
                     return Ok(false);
                 }
             }
@@ -4714,7 +4736,6 @@ impl<E: KubeletEnv> Worker<E> {
     /// App containers (`restartPolicy`, CrashLoopBackOff).
     async fn sync_app(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
         let pod = Arc::clone(&self.pod);
-        let policy = restart_policy(&pod).to_owned();
         for c in app_containers(&pod) {
             // F-340: the journal's attempt when the runtime lost it (or holds
             // only an older one): decided like an exited container
@@ -4724,7 +4745,7 @@ impl<E: KubeletEnv> Worker<E> {
                 Some(x) if x.is_running() => {}
                 Some(x) if x.state == ContainerRunState::Unknown => self.stop_unknown(&x).await,
                 Some(x) if x.state == ContainerRunState::Exited => {
-                    if self.wants_restart(&policy, &x) && !self.held(&c.name).await {
+                    if self.wants_restart(c, &x) && !self.held(&c.name).await {
                         Box::pin(self.restart(c, &x, false)).await?;
                     }
                 }
@@ -4757,13 +4778,14 @@ impl<E: KubeletEnv> Worker<E> {
             return !j.is_empty();
         }
         let apps = app_containers(&self.pod);
-        let held = |e: &Entry| e.held && policy != "Always";
+        // Upstream `runOnce`: the effective (container or pod) policy does
+        // not restart a success (F340-R3-11).
         let to_start = apps.iter().any(|c| {
             j.get(&c.name).is_none_or(|e| {
                 let succeeded = e.current.phase == Phase::Exited
                     && e.current.exit.as_ref().is_some_and(|x| x.code == 0)
                     && !e.replace;
-                !(held(e) || (policy == "OnFailure" && succeeded))
+                !(e.held || (completes_on_success(c, policy) && succeeded))
             })
         });
         !to_start && apps.iter().any(|c| j.contains_key(&c.name))
@@ -4863,7 +4885,7 @@ impl<E: KubeletEnv> Worker<E> {
     fn always_restarts(&self, name: &str) -> bool {
         match find_spec(&self.pod, name) {
             Some((c, true)) => is_sidecar(c),
-            Some((_, false)) => restart_policy(&self.pod) == "Always",
+            Some((c, false)) => container_should_restart(c, restart_policy(&self.pod), 0),
             None => false,
         }
     }
@@ -4943,9 +4965,11 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         let uncertain = self.sh.prior_ckpt.uncertain(&self.uid);
-        if uncertain {
-            self.hold_uncertain(&mut journal).await;
-        }
+        let restarting = if uncertain {
+            self.hold_uncertain(&mut journal).await
+        } else {
+            Vec::new()
+        };
         self.st.journal = journal;
         self.st.journal_ready = true;
         if let Err(e) = self.persist_journal() {
@@ -4958,14 +4982,35 @@ impl<E: KubeletEnv> Worker<E> {
             // (the holds are re-applied after a restart).
             let _kept = self.sh.prior_ckpt.resolve_uncertain(&self.uid).is_err();
         }
+        self.report_uncertain_restarts(&restarting).await;
         Ok(())
     }
 
-    /// F-340: in a pod whose history is uncertain, every container that does
-    /// not always restart and whose last attempt rests on the published
-    /// status alone — or that left CRI logs with no status at all — is held:
-    /// it may have completed, so it is not run again.
-    async fn hold_uncertain(&self, journal: &mut BTreeMap<String, Entry>) {
+    /// F340-R3-7 / approved (e): container `name` is one-shot work, held
+    /// while its history is uncertain: an ephemeral container, an effective
+    /// `Never` container (init or app, [`restarts_on_failure`]), or a
+    /// regular init container whose published attempt completed. Anything
+    /// else may run more than once (upstream at-least-once `OnFailure` /
+    /// `Always`): its lost attempt is recovered and restarted by policy.
+    fn one_shot(&self, name: &str, published_success: bool) -> bool {
+        let policy = restart_policy(&self.pod);
+        match find_spec(&self.pod, name) {
+            Some((c, true)) => {
+                !is_sidecar(c) && (!restarts_on_failure(c, policy) || published_success)
+            }
+            Some((c, false)) => !restarts_on_failure(c, policy),
+            None => true,
+        }
+    }
+
+    /// F-340 fail-safe for an uncertain pod (a damaged journal,
+    /// [`crate::prior_checkpoint`]): one-shot work ([`Self::one_shot`])
+    /// whose history rests on the published status (or on a log count) is
+    /// held — never run again until runtime evidence or a same-attempt
+    /// published exit decides it. Returns the restartable names whose
+    /// published attempt was not a final success: they restart under their
+    /// policy (reported once, [`Self::report_uncertain_restarts`]).
+    async fn hold_uncertain(&self, journal: &mut BTreeMap<String, Entry>) -> Vec<String> {
         let now = system_time_ns(self.sh.deps.clock.now());
         let pod = Arc::clone(&self.pod);
         let names = pod
@@ -4980,8 +5025,20 @@ impl<E: KubeletEnv> Worker<E> {
                     .iter()
                     .map(|e| e.ephemeral_container_common.name.clone()),
             );
+        let mut restarting = Vec::new();
         for name in names {
             if self.always_restarts(&name) {
+                continue;
+            }
+            let published_success = journal.get(&name).is_some_and(|e| {
+                e.from_status
+                    && e.current.phase == Phase::Exited
+                    && e.current.exit.as_ref().is_some_and(|x| x.code == 0)
+            });
+            if !self.one_shot(&name, published_success) {
+                if journal.get(&name).is_some_and(|e| e.from_status) && !published_success {
+                    restarting.push(name);
+                }
                 continue;
             }
             if let Some(e) = journal.get_mut(&name) {
@@ -5005,6 +5062,104 @@ impl<E: KubeletEnv> Worker<E> {
             e.held = true;
             journal.insert(name, e);
         }
+        restarting
+    }
+
+    /// F340-R3-7: one Warning for the restartable containers of an uncertain
+    /// pod whose last exits are unknown (they restart, as upstream would).
+    async fn report_uncertain_restarts(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let file = self
+            .sh
+            .prior_ckpt
+            .damaged_file()
+            .unwrap_or_else(|| crate::prior_checkpoint::PRIOR_FILE.to_owned());
+        let msg = format!(
+            "container history checkpoint was damaged (set aside as {file}): containers {} \
+             restart under their restart policy (their last exits are unknown)",
+            names.join(", ")
+        );
+        self.record("", EventType::Warning, "ContainerHistoryUnknown", &msg)
+            .await;
+    }
+
+    /// F340-R3-7: a held attempt whose exit the API status now publishes
+    /// (same attempt and container) is decided by it: the hold is released.
+    fn release_holds_from_status(&mut self) -> Result<()> {
+        let pod = Arc::clone(&self.pod);
+        let s = &pod.status;
+        let mut changed = false;
+        for ps in s
+            .init_container_statuses
+            .iter()
+            .chain(&s.container_statuses)
+            .chain(&s.ephemeral_container_statuses)
+        {
+            let Some(e) = self.st.journal.get_mut(&ps.name).filter(|e| e.held) else {
+                continue;
+            };
+            let (Some(cur), _) = status_observation(&self.uid, ps) else {
+                continue;
+            };
+            if cur.phase == Phase::Exited
+                && cur.attempt == e.current.attempt
+                && cur.id == e.current.id
+            {
+                e.observe(&cur, true);
+                e.held = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_journal()?;
+        }
+        Ok(())
+    }
+
+    /// F340-R3-7: `rustkube.io/ContainerHistoryUncertain` while any
+    /// container is held ([`Self::held`]); `False` once the last hold is
+    /// released (only for a pod that reported it). [parity] upstream has no
+    /// such condition: it is informational, never part of `Ready` /
+    /// `ContainersReady` and never a readiness gate unless a pod names it.
+    fn history_condition(&self) -> Option<v1::PodCondition> {
+        let held: Vec<&str> = self
+            .st
+            .journal
+            .iter()
+            .filter(|(n, e)| e.held && !self.always_restarts(n))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let reported = self
+            .pod
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == HISTORY_CONDITION && c.status == "True");
+        if held.is_empty() && !reported {
+            return None;
+        }
+        let (status, reason, message) = if held.is_empty() {
+            ("False", "HistoryResolved", String::new())
+        } else {
+            (
+                "True",
+                "HeldAfterDamagedHistory",
+                format!(
+                    "containers {} are not run again: their history was damaged and their last \
+                     attempts may have completed",
+                    held.join(", ")
+                ),
+            )
+        };
+        Some(v1::PodCondition {
+            type_: HISTORY_CONDITION.to_owned(),
+            status: status.to_owned(),
+            reason: reason.to_owned(),
+            message,
+            ..v1::PodCondition::default()
+        })
     }
 
     /// F-340: merges runtime records into the journal (advance only).
@@ -6209,7 +6364,7 @@ impl<E: KubeletEnv> Worker<E> {
         };
         // A stale waiting reason never masks a running container.
         let waiting = waiting.filter(|_| running.is_none());
-        let never = restart_policy(&self.pod) == "Never";
+        let never = !restarts_on_failure(c, restart_policy(&self.pod));
         let restart_pending = !terminating
             && inc.current.as_ref().is_some_and(|x| {
                 x.state == ContainerRunState::Exited
@@ -6502,6 +6657,7 @@ impl<E: KubeletEnv> Worker<E> {
         input
             .owned_conditions
             .extend(self.st.resize_in_progress.iter().cloned());
+        input.owned_conditions.extend(self.history_condition());
         if let Some((message, _)) = self.kubelet_disruption() {
             // Upstream `evictPod` / node shutdown: `DisruptionTarget` /
             // `TerminationByKubelet`.

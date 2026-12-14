@@ -129,14 +129,17 @@ fn reference(policy: &str, prior: &str, cs: &[C], terminating: bool, failed: boo
         "Pending"
     } else if terminating {
         if all_zero { "Succeeded" } else { "Failed" }
-    } else if policy == "Always" {
+    } else if cs.iter().any(|c| match c {
+        // `ContainerRestartRules` (Beta, on in v1.37): the pod is Running
+        // while any stopped container is restartable after its exit.
+        C::Exited { code, .. } => policy == "Always" || (policy == "OnFailure" && *code != 0),
+        _ => false,
+    }) {
         "Running"
     } else if all_zero {
         "Succeeded"
-    } else if policy == "Never" {
-        "Failed"
     } else {
-        "Running"
+        "Failed"
     };
     if terminating && phase != "Succeeded" && phase != "Failed" {
         return "Failed";

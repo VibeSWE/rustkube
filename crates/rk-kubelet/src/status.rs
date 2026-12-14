@@ -153,6 +153,13 @@ pub struct PodStatusInput {
     pub owned_conditions: Vec<v1::PodCondition>,
 }
 
+/// F340-R3-7: pod condition type reporting containers held because their
+/// history was damaged ([`crate::prior_checkpoint`]). RustKube-specific
+/// ([parity]: upstream has no such condition); informational only — never
+/// part of `Ready` / `ContainersReady`, never a readiness gate unless a pod
+/// names it, never read by the scheduler.
+pub const HISTORY_CONDITION: &str = "rustkube.io/ContainerHistoryUncertain";
+
 /// Effective pod `restartPolicy` (`""` → `Always`).
 #[must_use]
 pub fn restart_policy(pod: &v1::Pod) -> &str {
@@ -234,7 +241,7 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
         .map(|v| restarting(v, container_status(v, app_default)))
         .collect();
     let phase = get_phase(
-        restart_policy(pod),
+        pod,
         &init,
         &app,
         input.terminating,
@@ -247,33 +254,62 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
     phase
 }
 
-/// Literal port of upstream `getPhase` over API container statuses.
+/// F340-R3-11: upstream `podutil.ContainerShouldRestart` for the spec
+/// container named `name` (init or app) after exit `code`; the pod's policy
+/// for a name the spec does not hold.
+fn restartable(pod: &v1::Pod, name: &str, code: i32) -> bool {
+    let policy = restart_policy(pod);
+    pod.spec
+        .init_containers
+        .iter()
+        .chain(pod.spec.containers.iter().flatten())
+        .find(|c| c.name == name)
+        .map_or_else(
+            || crate::lifecycle::should_restart(policy, code),
+            |c| crate::lifecycle::container_should_restart(c, policy, code),
+        )
+}
+
+/// The regular init container half of [`get_phase`] (upstream
+/// `pendingRegularInitContainers`, `failedInitializationNotRestartable`).
+fn regular_init_counts(pod: &v1::Pod, init: &[(bool, v1::ContainerStatus)]) -> (u32, u32) {
+    let (mut pending, mut failed_not_restartable) = (0u32, 0u32);
+    for (_, s) in init.iter().filter(|(sidecar, _)| !*sidecar) {
+        let failed = if s.state.running.is_some() {
+            pending += 1;
+            None
+        } else if let Some(t) = &s.state.terminated {
+            (t.exit_code != 0).then_some(t.exit_code)
+        } else if s.state.waiting.is_some() {
+            match &s.last_state.terminated {
+                Some(t) => (t.exit_code != 0).then_some(t.exit_code),
+                None => {
+                    pending += 1;
+                    None
+                }
+            }
+        } else {
+            pending += 1;
+            None
+        };
+        if failed.is_some_and(|code| !restartable(pod, &s.name, code)) {
+            failed_not_restartable += 1;
+        }
+    }
+    (pending, failed_not_restartable)
+}
+
+/// Literal port of upstream `getPhase` over API container statuses
+/// (v1.37.3, `ContainerRestartRules` on: per-container restart policies
+/// decide which stopped containers are restartable).
 fn get_phase(
-    policy: &str,
+    pod: &v1::Pod,
     init: &[(bool, v1::ContainerStatus)],
     app: &[v1::ContainerStatus],
     pod_is_terminal: bool,
     regular_started: bool,
 ) -> &'static str {
-    let mut pending_initialization = 0u32;
-    let mut failed_initialization = 0u32;
-    for (_, s) in init.iter().filter(|(sidecar, _)| !*sidecar) {
-        if s.state.running.is_some() {
-            pending_initialization += 1;
-        } else if let Some(t) = &s.state.terminated {
-            if t.exit_code != 0 {
-                failed_initialization += 1;
-            }
-        } else if s.state.waiting.is_some() {
-            match &s.last_state.terminated {
-                Some(t) if t.exit_code != 0 => failed_initialization += 1,
-                Some(_) => {}
-                None => pending_initialization += 1,
-            }
-        } else {
-            pending_initialization += 1;
-        }
-    }
+    let (mut pending_initialization, failed_not_restartable) = regular_init_counts(pod, init);
     let (mut unknown, mut running, mut waiting, mut stopped, mut succeeded) =
         (0u32, 0u32, 0u32, 0u32, 0u32);
     for (_, s) in init.iter().filter(|(sidecar, _)| *sidecar) {
@@ -294,17 +330,24 @@ fn get_phase(
             unknown += 1;
         }
     }
+    let mut stopped_not_restartable = 0u32;
     for s in app {
         if s.state.running.is_some() {
             running += 1;
         } else if let Some(t) = &s.state.terminated {
             stopped += 1;
+            if !restartable(pod, &s.name, t.exit_code) {
+                stopped_not_restartable += 1;
+            }
             if t.exit_code == 0 {
                 succeeded += 1;
             }
         } else if s.state.waiting.is_some() {
-            if s.last_state.terminated.is_some() {
+            if let Some(t) = &s.last_state.terminated {
                 stopped += 1;
+                if !restartable(pod, &s.name, t.exit_code) {
+                    stopped_not_restartable += 1;
+                }
             } else {
                 waiting += 1;
             }
@@ -312,7 +355,7 @@ fn get_phase(
             unknown += 1;
         }
     }
-    if failed_initialization > 0 && policy == "Never" {
+    if failed_not_restartable > 0 {
         return "Failed";
     }
     if (pending_initialization > 0 && !regular_started) || waiting > 0 {
@@ -329,16 +372,14 @@ fn get_phase(
                 "Failed"
             };
         }
-        if policy == "Always" {
+        if stopped != stopped_not_restartable {
             return "Running";
         }
-        if stopped == succeeded {
-            return "Succeeded";
-        }
-        if policy == "Never" {
-            return "Failed";
-        }
-        return "Running";
+        return if stopped == succeeded {
+            "Succeeded"
+        } else {
+            "Failed"
+        };
     }
     "Pending"
 }
@@ -349,16 +390,14 @@ fn get_phase(
 /// must never keep a finished Job pod alive.
 #[must_use]
 pub fn regular_containers_done(pod: &v1::Pod, status: &v1::PodStatus) -> bool {
-    let policy = restart_policy(pod);
     let spec_len = pod.spec.containers.as_ref().map_or(0, Vec::len);
-    policy != "Always"
-        && spec_len > 0
+    spec_len > 0
         && status.container_statuses.len() == spec_len
         && status.container_statuses.iter().all(|s| {
             s.state
                 .terminated
                 .as_ref()
-                .is_some_and(|t| policy == "Never" || t.exit_code == 0)
+                .is_some_and(|t| !restartable(pod, &s.name, t.exit_code))
         })
 }
 
