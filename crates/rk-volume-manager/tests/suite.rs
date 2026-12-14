@@ -42,9 +42,9 @@ use rk_projected::{EmptyDirMedium, FileProjection, HostPathType};
 use rk_volume_manager::{
     CsiOperation, CsiRegistryBackend, CsiVolumeSpec, ErrorKind, FsGroupPolicy, GlobalMountState,
     JournalState, KubeletPaths, MemoryBacking, MountInfoSource, MountState, MountTable,
-    NodeExpansion, PayloadSpec, PodMountState, PodUid, PodVolumes, SyncRecord, SyncTrace,
-    UniqueVolumeName, VolData, VolumeBackend, VolumeManager, VolumeManagerConfig, VolumePlugin,
-    VolumeSpec,
+    NodeExpansion, PayloadSpec, PodMountState, PodUid, PodVolumes, RuntimeUse, SyncRecord,
+    SyncTrace, UniqueVolumeName, VolData, VolumeBackend, VolumeManager, VolumeManagerConfig,
+    VolumePlugin, VolumeSpec,
 };
 
 const T: Duration = Duration::from_secs(15);
@@ -4862,7 +4862,6 @@ async fn interrupted_publications(
 /// teardown); with no sandbox it is a first bind that walks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_rc16_interrupted_republish_keeps_a_running_pods_ownership() {
-    use rk_volume_manager::RuntimeUse;
     use std::os::unix::fs::MetadataExt;
     let tmp = tempfile::tempdir().unwrap();
     let gid = std::fs::metadata(tmp.path()).unwrap().gid();
