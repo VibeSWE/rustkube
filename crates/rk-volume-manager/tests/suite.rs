@@ -4246,15 +4246,17 @@ async fn local_volume_ownership_counts_live_mounts_across_restart_and_reboot() {
     );
     drop(mgr2);
 
-    // Reboot: both journals remain, no mount does.
+    // Reboot: both journals remain; no mount and no driver state does.
     reboot(&mounts);
-    let mgr3 = manager(&root, backend.clone(), &mounts);
+    let d3 = owning_driver("own.csi", &mounts);
+    let mgr3 = manager(&root, in_process(&[&d3]), &mounts);
     mgr3.reconstruct().await.unwrap();
     mgr3.add_pod(&local_policy_pod("a", gid)).unwrap();
     mgr3.add_pod(&local_policy_pod("b", gid)).unwrap();
     mgr3.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
     mgr3.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
     let owned = [&ta, &tb].iter().filter(|t| child_mode(t) == 0o660).count();
+    assert_eq!(d3.call_count(NODE_PUBLISH_VOLUME), 2, "both re-published");
     assert_eq!(
         owned, 1,
         "after a reboot exactly the first re-publication applies ownership \

@@ -622,6 +622,23 @@ impl Bridge {
             .unwrap()
             .expect("unpublish + unstage");
     }
+
+    /// [`Self::teardown`] retried like the kubelet's pod worker does: a pod
+    /// whose operations were held tears down once its volumes' back-off
+    /// (doubling from 0.5 s) lets the actor run the teardown.
+    async fn teardown_eventually(&self, uid: &str) {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let (m, u) = (Arc::clone(&self.mgr), uid.to_owned());
+            match tokio::task::spawn_blocking(move || m.teardown(&u))
+                .await
+                .unwrap()
+            {
+                Ok(()) => return,
+                Err(e) => assert!(Instant::now() < deadline, "never torn down: {e}"),
+            }
+        }
+    }
 }
 
 /// A pod already bound to `node` (explicit `nodeName`: never scheduled)
@@ -715,7 +732,7 @@ async fn csi_bridge_holds_a_pv_whose_node_affinity_rejects_this_node() {
         .expect_err("a PV pinned to another node must not be mounted");
     assert!(refused.contains("node affinity check failed"), "{refused}");
     assert_eq!(node_rpcs(&b.rec.mock, "h-far"), 0, "no node RPC");
-    b.teardown(&far.metadata.uid).await;
+    b.teardown_eventually(&far.metadata.uid).await;
 
     // An adopted local-path directory pinned to another node: a matching
     // directory on this host is never published.
@@ -751,7 +768,7 @@ async fn csi_bridge_holds_a_pv_whose_node_affinity_rejects_this_node() {
         .expect_err("adopted local-path PV pinned elsewhere must not be mounted");
     assert!(refused.contains("node affinity check failed"), "{refused}");
     assert!(b.node_csi.driver().publications().is_empty());
-    b.teardown(&lp.metadata.uid).await;
+    b.teardown_eventually(&lp.metadata.uid).await;
     assert_eq!(
         std::fs::read(lp_dir.join("sentinel")).unwrap(),
         b"other node's data"
@@ -1650,7 +1667,7 @@ async fn csi_bridge_affinity_drift_never_fails_a_mounted_claims_refresh() {
     let q = b.create_pod(pod("drift-new", NODE, "drift", false)).await;
     let err = b.mount(&q).await.expect_err("a new mount is gated");
     assert!(err.contains("node affinity check failed"), "{err}");
-    b.teardown(&q.metadata.uid).await;
+    b.teardown_eventually(&q.metadata.uid).await;
     b.teardown(&p.metadata.uid).await;
     b.stop().await;
 }
@@ -1799,9 +1816,9 @@ async fn csi_bridge_delayed_publish_uses_the_current_fs_group_policy() {
     b.stop().await;
 }
 
-/// An adopted `rancher.io/local-path` `local` PV over `dir` (not created
-/// yet: the source is unavailable), with the ownership handoff.
-fn adopted_pending(dir: &Path) -> impl FnOnce(&mut PersistentVolume) + '_ {
+/// An adopted `rancher.io/local-path` `local` PV over `dir` (this node),
+/// with the ownership handoff.
+fn adopted_with_handoff(dir: &Path) -> impl FnOnce(&mut PersistentVolume) + '_ {
     move |pv| {
         let ann = pv.metadata.annotations.get_or_insert_with(BTreeMap::new);
         ann.insert(
@@ -1843,31 +1860,79 @@ async fn update_pv(b: &Bridge, name: &str, f: impl FnOnce(&mut PersistentVolume)
         .expect("update pv");
 }
 
-/// rc17 audit2 RC16FC-05-F: an adoption waiting on an unavailable source
-/// is re-derived from the PV before every attempt: once the operator
-/// withdraws the ownership handoff, or the PV leaves `Retain`, the
-/// restored directory is never published (nor walked) by the stale plan.
+/// [`Bridge::unpublish_direct`] retried until the held volumes' back-off
+/// lets the teardown run.
+async fn unpublish_eventually(host: &Arc<NodeCsi>, uid: &str) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let (h, u) = (Arc::clone(host), uid.to_owned());
+        match tokio::task::spawn_blocking(move || h.unpublish(&u))
+            .await
+            .unwrap()
+        {
+            Ok(()) => return,
+            Err(e) => assert!(Instant::now() < deadline, "never torn down: {e}"),
+        }
+    }
+}
+
+/// rc17 audit2 RC16FC-05-F: an adoption delayed by a driver outage is
+/// re-derived from the PV before every attempt: once the operator
+/// withdraws the ownership handoff, no stage / publish carries the stale
+/// handoff context (the built-in driver then refuses unless it recorded a
+/// durable handoff itself); once the PV leaves `Retain`, nothing is staged
+/// or published at all. (The kubelet's own plan of each adopted PV is
+/// retargeted to a recording driver so every request is observable.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csi_bridge_pending_adoption_never_runs_after_consent_is_withdrawn() {
+    const KEY: &str = rk_csi_local::local_path::OWNERSHIP_HANDOFF_ANNOTATION;
     let b = Box::pin(Bridge::start()).await;
     let base = b.data.join("local-path-provisioner");
     let (wd_dir, rt_dir) = (base.join("pvc-wd"), base.join("pvc-rt"));
-    b.bind("wd", "pvc-wd", REC, "unused", adopted_pending(&wd_dir))
-        .await;
-    b.bind("rt", "pvc-rt", REC, "unused", adopted_pending(&rt_dir))
-        .await;
+    for dir in [&wd_dir, &rt_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    b.bind(
+        "wd",
+        "pvc-wd",
+        LATE,
+        "unused",
+        adopted_with_handoff(&wd_dir),
+    )
+    .await;
+    b.bind(
+        "rt",
+        "pvc-rt",
+        LATE,
+        "unused",
+        adopted_with_handoff(&rt_dir),
+    )
+    .await;
     let wd = b.create_pod(pod("wd-app", NODE, "wd", false)).await;
     let rt = b.create_pod(pod("rt-app", NODE, "rt", false)).await;
-    let wd_plans = plan_volumes(&wd, &b.sources(&wd).await, &PodRuntimeFacts::default())
-        .expect("planned with the handoff");
-    let rt_plans = plan_volumes(&rt, &b.sources(&rt).await, &PodRuntimeFacts::default())
-        .expect("planned while Retain");
-    let wd_bg = mount_in_background(&b, &wd, wd_plans);
-    let rt_bg = mount_in_background(&b, &rt, rt_plans);
+    let mut planned = Vec::new();
+    for p in [&wd, &rt] {
+        let v = b.planned_csi(p).await;
+        assert_eq!(
+            v.volume_attributes.get(KEY).map(String::as_str),
+            Some("true")
+        );
+        planned.push(CsiVolume {
+            driver: LATE.to_owned(),
+            ..v
+        });
+    }
+    let mut pending = Vec::new();
+    for (p, v) in [&wd, &rt].into_iter().zip(&planned) {
+        let (host, uid, v) = (Arc::clone(&b.node_csi), p.metadata.uid.clone(), v.clone());
+        pending.push(tokio::task::spawn_blocking(move || {
+            host.publish(&uid, &[("data", &v)]).map(drop)
+        }));
+    }
     tokio::time::sleep(Duration::from_secs(1)).await;
     update_pv(&b, "pvc-wd", |pv| {
         if let Some(a) = pv.metadata.annotations.as_mut() {
-            a.remove(rk_csi_local::local_path::OWNERSHIP_HANDOFF_ANNOTATION);
+            a.remove(KEY);
         }
     })
     .await;
@@ -1875,30 +1940,42 @@ async fn csi_bridge_pending_adoption_never_runs_after_consent_is_withdrawn() {
         pv.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
     })
     .await;
-    for dir in [&wd_dir, &rt_dir] {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("sentinel"), b"operator data").unwrap();
-        std::fs::set_permissions(dir.join("sentinel"), std::fs::Permissions::from_mode(0o600))
-            .unwrap();
+    let late = b.install(LATE, &[]).await;
+    for t in pending {
+        drop(t.await);
     }
-    drop((wd_bg.await, rt_bg.await));
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    let published: Vec<_> = b
-        .node_csi
-        .driver()
-        .publication_records()
+    let mock = &late.mock;
+    eventually("pvc-wd attempted with the current PV", move || async move {
+        mock.stage_requests()
+            .iter()
+            .any(|r| r.volume_id == "pvc-wd")
+            .then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let contexts: Vec<_> = mock
+        .stage_requests()
         .into_iter()
-        .filter(|p| p.volume_id == "pvc-wd" || p.volume_id == "pvc-rt")
-        .map(|p| p.target)
+        .filter(|r| r.volume_id == "pvc-wd")
+        .map(|r| r.volume_context)
+        .chain(
+            mock.publish_requests()
+                .into_iter()
+                .filter(|r| r.volume_id == "pvc-wd")
+                .map(|r| r.volume_context),
+        )
         .collect();
     assert!(
-        published.is_empty(),
-        "a stale adoption plan published after consent was withdrawn: {published:?}"
+        contexts.iter().all(|c| !c.contains_key(KEY)),
+        "a stale plan carried the withdrawn ownership handoff: {contexts:?}"
     );
-    for dir in [&wd_dir, &rt_dir] {
-        assert_eq!(mode(&dir.join("sentinel")), 0o600);
-    }
-    b.teardown(&wd.metadata.uid).await;
-    b.teardown(&rt.metadata.uid).await;
+    assert_eq!(
+        node_rpcs(mock, "pvc-rt"),
+        0,
+        "a PV that left Retain was staged or published by its stale plan"
+    );
+    unpublish_eventually(&b.node_csi, &wd.metadata.uid).await;
+    unpublish_eventually(&b.node_csi, &rt.metadata.uid).await;
+    drop(late);
     b.stop().await;
 }
