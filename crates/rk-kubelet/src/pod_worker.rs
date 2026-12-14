@@ -349,6 +349,49 @@ fn status_hint(uid: &str, ps: &v1::ContainerStatus) -> Option<Observed> {
     })
 }
 
+/// F-340 r4 (clarification (c)): the lowest attempt number container `name`
+/// may start as, from its published status: a hint that only ever raises
+/// the number (an attempt id is never reused), never evidence of a run.
+/// The attempt a published `running` / `terminated` state names, or a
+/// back-off's `lastState` names, is taken: `restartCount + 1`. A status
+/// that already counted a lost attempt (upstream's 137
+/// `ContainerStatusUnknown`, `restartCount + 1`: [`MESSAGE_MISSING_WAS_RUNNING`]
+/// in `lastState`, [`MESSAGE_UNKNOWN_WAS_RUNNING`] in `state`) names
+/// attempt `restartCount - 1`: `restartCount`, never counted twice.
+///
+/// [`MESSAGE_MISSING_WAS_RUNNING`]: crate::status::MESSAGE_MISSING_WAS_RUNNING
+/// [`MESSAGE_UNKNOWN_WAS_RUNNING`]: crate::status::MESSAGE_UNKNOWN_WAS_RUNNING
+fn published_attempt_floor(pod: &v1::Pod, name: &str) -> u32 {
+    let s = &pod.status;
+    let Some(ps) = s
+        .init_container_statuses
+        .iter()
+        .chain(&s.container_statuses)
+        .chain(&s.ephemeral_container_statuses)
+        .find(|ps| ps.name == name)
+    else {
+        return 0;
+    };
+    let rc = u32::try_from(ps.restart_count).unwrap_or(0);
+    let counted = |t: Option<&v1::ContainerStateTerminated>, msg: &str| {
+        t.is_some_and(|t| {
+            t.exit_code == 137
+                && t.reason == crate::status::REASON_STATUS_UNKNOWN
+                && t.message == msg
+        })
+    };
+    let state = ps.state.terminated.as_deref();
+    let last = ps.last_state.terminated.as_deref();
+    if counted(state, crate::status::MESSAGE_UNKNOWN_WAS_RUNNING)
+        || (ps.state.terminated.is_none()
+            && counted(last, crate::status::MESSAGE_MISSING_WAS_RUNNING))
+    {
+        return rc;
+    }
+    let ran = ps.state.running.is_some() || state.is_some() || last.is_some();
+    if ran { rc.saturating_add(1) } else { rc }
+}
+
 /// F-340: the `lastState.terminated` published for container `name` while
 /// it ran as `id` (none when the published status names another container).
 fn published_last_state(
@@ -374,37 +417,6 @@ fn published_last_state(
 /// back (rebuilt from the published status, or lost with its record).
 fn quiet_attempt(a: &crate::container_journal::Attempt) -> bool {
     a.synthetic || a.id.is_empty()
-}
-
-/// F-340: the termination published as container `name`'s current state
-/// (terminated, or waiting after it) while it ran as `id`.
-fn published_terminated(
-    pod: &v1::Pod,
-    name: &str,
-    id: &str,
-) -> Option<v1::ContainerStateTerminated> {
-    let s = &pod.status;
-    let ps = s
-        .init_container_statuses
-        .iter()
-        .chain(&s.container_statuses)
-        .chain(&s.ephemeral_container_statuses)
-        .find(|ps| ps.name == name)
-        .filter(|ps| {
-            ps.container_id
-                .strip_prefix(crate::status::CONTAINER_ID_PREFIX)
-                .is_some_and(|p| p == id)
-        })?;
-    ps.state
-        .terminated
-        .as_deref()
-        .or_else(|| {
-            ps.state
-                .waiting
-                .as_ref()
-                .and(ps.last_state.terminated.as_deref())
-        })
-        .cloned()
 }
 
 /// Groups runtime containers by name (newest attempt first); returns the
@@ -4678,12 +4690,14 @@ impl<E: KubeletEnv> Worker<E> {
     async fn first_attempt(&self, name: &str) -> u32 {
         let log_root = self.sh.config.log_root.clone();
         let pod = Arc::clone(&self.pod);
+        let floor = published_attempt_floor(&self.api_pod, name);
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
             crate::lifecycle::restart_count_from_log_dir(&log_root, &pod, &name)
         })
         .await
         .unwrap_or(0)
+        .max(floor)
     }
 
     /// F-340: the journal's record of `name` when the runtime holds no
@@ -4802,6 +4816,13 @@ impl<E: KubeletEnv> Worker<E> {
                 }
             }
         }
+        // Rule 1 (a): the seeded journal is reconciled against the runtime
+        // before any status is published; a failed listing publishes
+        // nothing (retried).
+        let groups = self.list_groups().await?;
+        self.st.journal = journal;
+        self.reconcile_entries(&groups);
+        let mut journal = core::mem::take(&mut self.st.journal);
         let uncertain = self.sh.prior_ckpt.uncertain(&self.uid);
         let restarting = if uncertain {
             self.hold_uncertain(&mut journal).await
@@ -5024,12 +5045,59 @@ impl<E: KubeletEnv> Worker<E> {
     /// (exited `255` / `Unknown`); durably written. Err: nothing is decided
     /// this sync (retried).
     fn reconcile_journal(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
+        self.reconcile_entries(groups);
+        self.persist_journal()
+    }
+
+    /// F-340 rule 1: merges a reliable runtime listing into the journal
+    /// (advance only) and recovers every attempt it no longer holds
+    /// (exited `255` / `Unknown`). Upstream `kubelet_pods.go:2763-2775`:
+    /// once any app container was created, a regular init container the
+    /// runtime no longer holds exited normally — positive evidence
+    /// (`0` / `Completed`), never a recovery guess.
+    fn reconcile_entries(&mut self, groups: &HashMap<String, Incarnations>) {
         let listed: Vec<ContainerInfo> = groups
             .values()
             .flat_map(|g| g.previous.iter().chain(g.current.iter()))
             .cloned()
             .collect();
         self.journal_merge(&listed);
+        let pod = Arc::clone(&self.pod);
+        if app_containers(&pod)
+            .iter()
+            .any(|c| groups.contains_key(&c.name))
+        {
+            for c in pod.spec.init_containers.iter().filter(|c| !is_sidecar(c)) {
+                if groups.contains_key(&c.name) {
+                    continue;
+                }
+                let (attempt, id) = self.st.journal.get(&c.name).map_or_else(
+                    || (0, container_id(&self.uid, &c.name, 0)),
+                    |e| (e.current.attempt, e.current.id.clone()),
+                );
+                let done = Observed {
+                    attempt,
+                    id,
+                    phase: Phase::Exited,
+                    started_ns: 0,
+                    exit: Some(crate::runtime::ContainerExit {
+                        code: 0,
+                        signal: 0,
+                        reason: "Completed".to_owned(),
+                        finished_ns: 0,
+                    }),
+                };
+                match self.st.journal.get_mut(&c.name) {
+                    Some(e) => {
+                        e.observe(&done, false);
+                    }
+                    None => {
+                        let e = Entry::first(&c.name, Kind::Init, &done, false);
+                        self.st.journal.insert(c.name.clone(), e);
+                    }
+                }
+            }
+        }
         let now = system_time_ns(self.sh.deps.clock.now());
         for e in self.st.journal.values_mut() {
             let kept = listed
@@ -5039,7 +5107,17 @@ impl<E: KubeletEnv> Worker<E> {
                 e.recover_lost(now);
             }
         }
-        self.persist_journal()
+    }
+
+    /// The pod's runtime records, grouped; read-only (nothing is collected).
+    async fn list_groups(&self) -> Result<HashMap<String, Incarnations>> {
+        let list = self
+            .sh
+            .deps
+            .runtime
+            .list_containers(Some(&self.uid))
+            .await?;
+        Ok(group_containers(list).0)
     }
 
     /// F-340: before the kubelet stops the containers of a stale sandbox,
@@ -6154,35 +6232,22 @@ impl<E: KubeletEnv> Worker<E> {
         terminating: bool,
     ) -> ContainerView {
         let mut inc = groups.get(&c.name).cloned().unwrap_or_default();
-        // F-340: the journal's attempt is the current state while the
-        // runtime holds no record of it (or only older ones); its `last` is
-        // the previous one while the runtime holds no older incarnation
-        // (upstream `kubelet_pods.go` keeps the old `lastTerminationState`).
-        // A termination the runtime no longer holds has no message to read
-        // back: a published one is carried verbatim.
-        let (mut current_carried, mut last_state_carried) = (None, None);
-        let (mut quiet_current, mut quiet_previous) = (false, false);
+        // F-340 rule 1: rendering is keyed on runtime evidence. A container
+        // the runtime does not list is reported from its previous API status
+        // (upstream `convertToAPIContainerStatuses`, status.rs
+        // `missing_container_status`), never from the journal (whatever the
+        // entry's source, a recovery guess included). The journal only
+        // supplies `lastState` — a real (not recovered) termination of the
+        // previous attempt — while the runtime holds the journal's current
+        // attempt but no older incarnation.
+        let (current_carried, mut last_state_carried) = (None, None);
+        let (quiet_current, mut quiet_previous) = (false, false);
         if let Some(e) = self.st.journal.get(&c.name) {
             let rt_attempt = inc.current.as_ref().map(|x| x.attempt);
-            if rt_attempt.is_none_or(|a| a < e.current.attempt) {
-                let older = inc
-                    .current
-                    .take()
-                    .filter(|x| x.state == ContainerRunState::Exited);
-                inc.current = Some(e.info(&self.uid));
-                quiet_current = e.from_status || e.current.synthetic;
-                if e.from_status {
-                    current_carried = published_terminated(&self.pod, &c.name, &e.current.id);
-                }
-                match e.last_info(&self.uid) {
-                    Some(l) => {
-                        inc.previous = Some(l);
-                        quiet_previous = e.last.as_ref().is_some_and(quiet_attempt);
-                    }
-                    None => inc.previous = older,
-                }
-                last_state_carried = published_last_state(&self.pod, &c.name, &e.current.id);
-            } else if inc.previous.is_none() && rt_attempt == Some(e.current.attempt) {
+            if inc.previous.is_none()
+                && rt_attempt == Some(e.current.attempt)
+                && e.last.as_ref().is_some_and(|l| !l.synthetic)
+            {
                 inc.previous = e.last_info(&self.uid);
                 quiet_previous = e.last.as_ref().is_some_and(quiet_attempt);
                 last_state_carried = published_last_state(&self.pod, &c.name, &e.current.id);
@@ -6257,6 +6322,7 @@ impl<E: KubeletEnv> Worker<E> {
             image_id: self.image_id(c).await,
             restart_pending,
             supports_recursive_read_only: self.supports_recursive_read_only(),
+            unobserved: false,
         }
     }
 
@@ -6433,11 +6499,29 @@ impl<E: KubeletEnv> Worker<E> {
 
     async fn write_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
         self.st.term_pending = false;
-        let groups = if self.st.sandbox_attempted || self.kubelet_disruption().is_some() {
+        let observed = self.st.sandbox_attempted || self.kubelet_disruption().is_some();
+        let groups = if observed {
             self.containers().await?
         } else {
             HashMap::new()
         };
+        // F-340 rule 1: the listing behind this status is merged into the
+        // journal (and fsynced) before the status is built; a failed write
+        // stays pending (the next one retries). F-330: before any sandbox
+        // was attempted the runtime is still listed read-only, so a
+        // container it no longer has is reported as gone; one it lists
+        // stays unobserved until adoption; a failed listing leaves every
+        // container unobserved.
+        let listing = if observed {
+            Some(groups.clone())
+        } else {
+            self.list_groups().await.ok()
+        };
+        if let Some(l) = listing.as_ref().filter(|_| self.st.journal_ready) {
+            let _pending = self.reconcile_journal(l).is_err();
+        }
+        let unobserved =
+            |name: &str| !observed && listing.as_ref().is_none_or(|l| l.contains_key(name));
         let pod = Arc::clone(&self.pod);
         let mut input = PodStatusInput {
             sandbox_ready: self.st.sandbox_ready_since.is_some() && !terminating,
@@ -6449,16 +6533,19 @@ impl<E: KubeletEnv> Worker<E> {
             ..PodStatusInput::default()
         };
         for c in &pod.spec.init_containers {
-            let v = self.view(c, &groups, terminating).await;
+            let mut v = self.view(c, &groups, terminating).await;
+            v.unobserved = unobserved(&c.name);
             input.init.push(v);
         }
         for c in app_containers(&pod) {
-            let v = self.view(c, &groups, terminating).await;
+            let mut v = self.view(c, &groups, terminating).await;
+            v.unobserved = unobserved(&c.name);
             input.app.push(v);
         }
         for ec in &pod.spec.ephemeral_containers {
             let c = rk_api_core::validation::ephemeral_as_container(&ec.ephemeral_container_common);
             let mut v = self.view(&c, &groups, terminating).await;
+            v.unobserved = unobserved(&c.name);
             // Ephemeral containers have no probes and are never `ready`.
             v.ready = false;
             v.resources = None;
@@ -6512,7 +6599,7 @@ impl<E: KubeletEnv> Worker<E> {
             && !self.st.sandbox_attempted
             && !self.st.sandbox_withheld
         {
-            preserve_unobserved_container_statuses(&pod.status, &mut status);
+            preserve_unobserved_container_statuses(&pod.status, &mut status, &unobserved);
         }
         if self.st.term_pending && (terminating || is_terminal_phase(&status.phase)) {
             // Never publish a terminal phase — nor the final status of a
@@ -7084,20 +7171,40 @@ async fn kill_container<E: KubeletEnv>(
 /// actually observed. F-340: nor does a phase derived from the journal
 /// alone (seeded from those very statuses) end the pod before then: a
 /// terminal phase is final, and the statuses kept here do not back it.
-fn preserve_unobserved_container_statuses(saved: &v1::PodStatus, next: &mut v1::PodStatus) {
-    let observed_before = saved
-        .container_statuses
-        .iter()
-        .chain(&saved.init_container_statuses)
-        .any(|s| !s.container_id.is_empty());
-    if !observed_before {
-        return;
+fn preserve_unobserved_container_statuses(
+    saved: &v1::PodStatus,
+    next: &mut v1::PodStatus,
+    unobserved: &dyn Fn(&str) -> bool,
+) {
+    // F-340 rule 1 (F340-R3-2): only a container not reliably observed (the
+    // runtime lists it but it is not adopted yet, or the listing failed)
+    // keeps its saved status; one the runtime provably no longer lists is
+    // reported as gone.
+    let mut kept = false;
+    for (list, from) in [
+        (&mut next.container_statuses, &saved.container_statuses),
+        (
+            &mut next.init_container_statuses,
+            &saved.init_container_statuses,
+        ),
+    ] {
+        for st in list.iter_mut() {
+            if !unobserved(&st.name) {
+                continue;
+            }
+            if let Some(old) = from
+                .iter()
+                .find(|o| o.name == st.name && !o.container_id.is_empty())
+            {
+                st.clone_from(old);
+                kept = true;
+            }
+        }
     }
-    next.container_statuses
-        .clone_from(&saved.container_statuses);
-    next.init_container_statuses
-        .clone_from(&saved.init_container_statuses);
-    if (next.phase == "Pending" || is_terminal_phase(&next.phase)) && saved.phase == "Running" {
+    if kept
+        && (next.phase == "Pending" || is_terminal_phase(&next.phase))
+        && saved.phase == "Running"
+    {
         next.phase.clone_from(&saved.phase);
     }
 }
