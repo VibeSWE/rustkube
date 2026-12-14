@@ -85,6 +85,7 @@ use std::path::{Path, PathBuf};
 use crate::json;
 
 pub mod exec;
+pub mod handles;
 pub mod overlay;
 pub mod planner;
 pub mod scan;
@@ -255,7 +256,21 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             &warnings,
         );
     }
-    let results = exec::execute(&layout, &pl.steps, err, as_json);
+    // U5: the fixed roots, opened once; every step acts through them.
+    let handles = match std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| format!("read /proc/self/mountinfo: {e}"))
+        .and_then(|t| handles::Handles::open(&handles::roots(&layout), &t))
+    {
+        Ok(h) => h,
+        Err(msg) => return refuse(out, err, as_json, &format!("{msg}: nothing was changed")),
+    };
+    warnings.extend(
+        handles
+            .refused()
+            .iter()
+            .map(|(p, why)| format!("{}: not removed or read, unsafe: {why}", p.display())),
+    );
+    let results = exec::execute(&handles, &layout, &pl.steps, err, as_json);
     let (mut after, _) = scan::scan(&layout);
     // Tables nothing can list were deleted unconditionally above; a failed
     // delete is already a failed step, so they are never "left behind".

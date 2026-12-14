@@ -1,18 +1,20 @@
 //! Executes an uninstall plan, best effort: every step runs (a failure is
 //! recorded and the next step still runs), and the caller rescans after.
+//! F-324 U5: every path is acted on through [`Handles`] (removals, cgroup
+//! control files and walks, unmounts, CNI journals), never by name.
 
 use std::io::Write;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 
 use rk_cni::overlay::RuleOp;
 use rustkube_server_single::pod_overlay::{REPLY_TABLE, is_owned_device};
 
+use super::handles::{self, Handles};
 use super::{CNI_NETWORK, CniAttachment, HostportRules, Layout, OWNED_ROUTE_PROTOCOL, Step, scan};
 
 /// `SIGTERM` → `SIGKILL` grace for stray `rustkube` processes (a server
@@ -23,39 +25,42 @@ const CGROUP_DRAIN: Duration = Duration::from_secs(15);
 /// CNI plugin dirs searched for the `DEL` (the server's defaults).
 const CNI_BIN_DIRS: [&str; 3] = ["/opt/cni/bin", "/usr/libexec/cni", "/usr/lib/cni"];
 
-/// Runs `steps` in order; one result per step. Progress goes to `err`
-/// unless `quiet`.
+/// Runs `steps` in order through `handles`; one result per step. Progress
+/// goes to `err` unless `quiet`. [`crate::testhook`] point `u5-plan-act`
+/// comes first: the plan is complete, nothing has acted yet.
 pub fn execute(
+    handles: &Handles,
     layout: &Layout,
     steps: &[Step],
     err: &mut dyn Write,
     quiet: bool,
 ) -> Vec<Result<(), String>> {
+    crate::testhook::point("u5-plan-act");
     steps
         .iter()
         .map(|st| {
             if !quiet {
                 drop(writeln!(err, "{} {}", st.action(), st.target()));
             }
-            run_step(layout, st)
+            run_step(handles, layout, st)
         })
         .collect()
 }
 
-fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
+fn run_step(handles: &Handles, layout: &Layout, st: &Step) -> Result<(), String> {
     match st {
         Step::StopUnit(u) => systemctl(&["stop", u]),
         Step::DisableUnit(u) => systemctl(&["disable", "--quiet", u]),
         Step::DaemonReload => systemctl(&["daemon-reload"]),
         Step::StopProcesses { exe, .. } => stop_processes(exe, &layout.spared_cgroups()),
-        Step::KillCgroup(cg) => kill_cgroup(cg),
-        Step::CniDel(a) => cni_del(a),
+        Step::KillCgroup(cg) => kill_cgroup(handles, cg),
+        Step::CniDel(a) => cni_del(handles, a),
         Step::DeleteHostportRules(h) => delete_hostport(h),
         Step::DeleteForwardAccept(tool) => {
             rustkube_server_single::forward_accept::remove(tool).map(|_| ())
         }
-        Step::Unmount(m) => unmount(m),
-        Step::RemoveCgroup(c) => remove_cgroup(c),
+        Step::Unmount(m) => handles.unmount(m),
+        Step::RemoveCgroup(c) => handles.rmdir(c, Duration::from_secs(5)),
         Step::DeleteLink(l) => delete_link(l),
         Step::DeleteRoute { dst, prefix } => {
             rk_cni::host_routes::delete_ipv4_owned_route(*dst, *prefix, OWNED_ROUTE_PROTOCOL)
@@ -71,8 +76,8 @@ fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
         }
         Step::DeleteOverlayDevice { name, .. } => delete_overlay_device(name),
         Step::DeleteNftTable { family, name } => delete_nft_table(family, name),
-        Step::RemoveTree(t) => remove_tree(t),
-        Step::RemoveFile(f) => remove_file(f),
+        Step::RemoveTree(t) => handles.remove_tree(t),
+        Step::RemoveFile(f) => handles.remove_file(f),
     }
 }
 
@@ -157,44 +162,37 @@ fn stop_processes(exe: &Path, runtime_cgroups: &[PathBuf]) -> Result<(), String>
     }
 }
 
-fn populated(cg: &Path) -> Option<bool> {
-    let ev = std::fs::read_to_string(cg.join("cgroup.events")).ok()?;
-    ev.lines()
+fn populated(cg: BorrowedFd<'_>) -> Option<bool> {
+    handles::read_in(cg, "cgroup.events")?
+        .lines()
         .find_map(|l| l.strip_prefix("populated "))
         .map(|v| v.trim() == "1")
 }
 
-/// Every PID in `cg`'s subtree (fallback without `cgroup.kill`).
-fn subtree_pids(cg: &Path, out: &mut Vec<u32>) {
-    if let Ok(procs) = std::fs::read_to_string(cg.join("cgroup.procs")) {
+/// Every PID in `cg`'s subtree (fallback without `cgroup.kill`), through
+/// the handles: a mount below it is never traversed (R7-6).
+fn subtree_pids(cg: BorrowedFd<'_>, at: &Path, out: &mut Vec<u32>) {
+    if let Some(procs) = handles::read_in(cg, "cgroup.procs") {
         out.extend(procs.lines().filter_map(|l| l.trim().parse::<u32>().ok()));
     }
-    if let Ok(rd) = std::fs::read_dir(cg) {
-        for e in rd.filter_map(Result::ok) {
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                subtree_pids(&e.path(), out);
-            }
-        }
+    for (p, fd) in handles::subdirs(cg, at) {
+        subtree_pids(fd.as_fd(), &p, out);
     }
 }
 
-fn kill_cgroup(cg: &Path) -> Result<(), String> {
-    if !cg.is_dir() {
+fn kill_cgroup(handles: &Handles, cg: &Path) -> Result<(), String> {
+    let Some(fd) = handles.dir(cg)? else {
         return Ok(());
-    }
-    let kill_file = cg.join("cgroup.kill");
+    };
     let deadline = Instant::now() + CGROUP_DRAIN;
     loop {
-        if populated(cg) == Some(false) {
+        if populated(fd.as_fd()) == Some(false) {
             return Ok(());
         }
-        if kill_file.exists() {
-            std::fs::write(&kill_file, b"1")
-                .map_err(|e| format!("write {}: {e}", kill_file.display()))?;
-        } else {
+        if !handles::write_in(fd.as_fd(), "cgroup.kill", b"1", cg)? {
             // Kernels before 5.14: SIGKILL every member, repeatedly (forks).
             let mut pids = Vec::new();
-            subtree_pids(cg, &mut pids);
+            subtree_pids(fd.as_fd(), cg, &mut pids);
             signal_all(&pids, Signal::KILL);
         }
         if Instant::now() >= deadline {
@@ -204,8 +202,14 @@ fn kill_cgroup(cg: &Path) -> Result<(), String> {
     }
 }
 
-fn cni_del(a: &CniAttachment) -> Result<(), String> {
-    let journal = rk_cni::ResultJournal::new(&a.state_dir);
+fn cni_del(handles: &Handles, a: &CniAttachment) -> Result<(), String> {
+    // The journal through its handle (`/proc/self/fd/<n>`), held until the
+    // DEL is done.
+    let Some(dir) = handles.dir(&a.state_dir)? else {
+        return Ok(());
+    };
+    let through = handles::fd_path(dir.as_fd());
+    let journal = rk_cni::ResultJournal::new(&through);
     let key = (
         a.network.as_str(),
         a.container_id.as_str(),
@@ -235,7 +239,7 @@ fn cni_del(a: &CniAttachment) -> Result<(), String> {
             .map(PathBuf::from)
             .filter(|d| d.is_dir())
             .collect(),
-        state_dir: a.state_dir.clone(),
+        state_dir: through.clone(),
         netns_dir: cni_dir.join("netns"),
         ..rk_cni::CniRuntimeConfig::default()
     });
@@ -248,30 +252,6 @@ fn cni_del(a: &CniAttachment) -> Result<(), String> {
     };
     rt.del(&entry.config_list, &att)
         .map_err(|e| format!("CNI DEL: {e}"))
-}
-
-fn unmount(m: &Path) -> Result<(), String> {
-    use rustix::mount::{UnmountFlags, unmount as umount2};
-    match umount2(m, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW) {
-        // EINVAL: no longer a mount point; ENOENT: gone with its parent.
-        Ok(()) | Err(Errno::INVAL | Errno::NOENT) => Ok(()),
-        Err(e) => Err(format!("umount {}: {e}", m.display())),
-    }
-}
-
-fn remove_cgroup(c: &Path) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match std::fs::remove_dir(c) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) if Instant::now() >= deadline => {
-                return Err(format!("rmdir {}: {e}", c.display()));
-            }
-            // EBUSY while the last members are exiting.
-            Err(_) => std::thread::sleep(Duration::from_millis(200)),
-        }
-    }
 }
 
 fn delete_link(l: &str) -> Result<(), String> {
@@ -354,121 +334,32 @@ fn delete_nft_table(family: &str, name: &str) -> Result<(), String> {
         .map_err(|e| format!("delete table {family} {name}: {e}"))
 }
 
-/// Removes `root`'s tree without crossing into another filesystem and
-/// only when nothing is mounted strictly below it; a mount point `root`
-/// itself (a user's filesystem) is emptied, not removed.
-fn remove_tree(root: &Path) -> Result<(), String> {
-    let Ok(meta) = root.symlink_metadata() else {
-        return Ok(());
-    };
-    if !meta.is_dir() {
-        return std::fs::remove_file(root).map_err(|e| format!("rm {}: {e}", root.display()));
-    }
-    let mounts = std::fs::read_to_string("/proc/self/mountinfo")
-        .map(|t| scan::parse_mountinfo(&t))
-        .map_err(|e| format!("read mountinfo: {e}"))?;
-    if let Some(m) = mounts
-        .iter()
-        .find(|m| m.starts_with(root) && m.as_path() != root)
-    {
-        return Err(format!(
-            "refusing to remove {}: {} is still mounted",
-            root.display(),
-            m.display()
-        ));
-    }
-    let mut skipped = Vec::new();
-    remove_contents(root, meta.dev(), &mut skipped)?;
-    if !skipped.is_empty() {
-        let names: Vec<String> = skipped.iter().map(|p| p.display().to_string()).collect();
-        return Err(format!("kept (other filesystem): {}", names.join(", ")));
-    }
-    if mounts.iter().any(|m| m.as_path() == root) {
-        return Ok(());
-    }
-    std::fs::remove_dir(root).map_err(|e| format!("rmdir {}: {e}", root.display()))
-}
-
-fn remove_contents(dir: &Path, dev: u64, skipped: &mut Vec<PathBuf>) -> Result<(), String> {
-    let rd = std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
-    for e in rd {
-        let e = e.map_err(|e| format!("read {}: {e}", dir.display()))?;
-        let p = e.path();
-        let m = match p.symlink_metadata() {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("stat {}: {e}", p.display())),
-        };
-        if m.is_dir() {
-            if m.dev() != dev {
-                skipped.push(p);
-                continue;
-            }
-            let before = skipped.len();
-            remove_contents(&p, dev, skipped)?;
-            if skipped.len() == before {
-                std::fs::remove_dir(&p).map_err(|e| format!("rmdir {}: {e}", p.display()))?;
-            }
-        } else {
-            match std::fs::remove_file(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("rm {}: {e}", p.display())),
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Removes one file or symlink (the running binary can be unlinked: its
-/// inode lives until this process exits).
-fn remove_file(f: &Path) -> Result<(), String> {
-    match std::fs::remove_file(f) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("rm {}: {e}", f.display())),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn remove_tree_removes_files_dirs_and_dangling_symlinks_without_following() {
-        let tmp = tempfile::tempdir().unwrap();
-        let outside = tmp.path().join("outside");
-        std::fs::create_dir(&outside).unwrap();
-        std::fs::write(outside.join("keep"), b"x").unwrap();
-        let root = tmp.path().join("data");
-        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
-        std::fs::write(root.join("a/b/c/f"), b"x").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("a/link")).unwrap();
-        std::os::unix::fs::symlink("/nonexistent", root.join("dangling")).unwrap();
-        remove_tree(&root).unwrap();
-        assert!(!root.exists());
-        // The symlinked directory's contents were never touched.
-        assert!(outside.join("keep").exists());
-        // Missing tree: nothing to do.
-        remove_tree(&root).unwrap();
-    }
-
-    #[test]
     fn removing_missing_things_is_not_an_error() {
         let tmp = tempfile::tempdir().unwrap();
-        remove_file(&tmp.path().join("nope")).unwrap();
-        remove_cgroup(&tmp.path().join("nope")).unwrap();
-        kill_cgroup(&tmp.path().join("nope")).unwrap();
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let h = Handles::open(&[tmp.path().to_path_buf()], &mountinfo).unwrap();
+        h.remove_file(&tmp.path().join("nope")).unwrap();
+        h.rmdir(&tmp.path().join("nope"), Duration::ZERO).unwrap();
+        kill_cgroup(&h, &tmp.path().join("nope")).unwrap();
         delete_link("rk-no-such-link0").unwrap();
         // An attachment whose journal is already gone was torn down already.
-        cni_del(&CniAttachment {
-            state_dir: tmp.path().join("cni/results"),
-            network: "rustkube".to_owned(),
-            container_id: "ab".repeat(32),
-            ifname: "eth0".to_owned(),
-            host_ifaces: vec![],
-        })
+        cni_del(
+            &h,
+            &CniAttachment {
+                state_dir: tmp.path().join("cni/results"),
+                network: "rustkube".to_owned(),
+                container_id: "ab".repeat(32),
+                ifname: "eth0".to_owned(),
+                host_ifaces: vec![],
+            },
+        )
         .unwrap();
-        assert_eq!(populated(tmp.path()), None);
+        let fd = h.dir(tmp.path()).unwrap().unwrap();
+        assert_eq!(populated(fd.as_fd()), None);
     }
 }
