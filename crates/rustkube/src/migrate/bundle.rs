@@ -13,8 +13,11 @@
 //! RC16FA-04-A: documents are parsed with [`Strict`], which refuses a duplicate key
 //! anywhere (a second `continue` or `resourceVersion` must not silently replace the
 //! first), and a `List` envelope is validated before its `items` are looked at.
+//! RC16FA-04-C/D: a document is a `List` envelope only when its group and kind name a
+//! list ([`Kinds`]: `List`, a built-in list kind or a bundled CRD's `listKind`), and a
+//! sharded list (`metadata.shardInfo`) is refused like an unfinished page.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rk_apiserver::registry::{self, ResourceDef};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -175,17 +178,22 @@ fn items(data: &[u8]) -> Result<Items, Error> {
         items: Vec::new(),
         collection_rv: 0,
     };
-    let mut docs = 0usize;
+    let mut docs = Vec::new();
     for doc in serde_json::Deserializer::from_slice(data).into_iter::<Strict>() {
         let Strict(doc) =
             doc.map_err(|e| Error::new(ErrorKind::Corrupt, format!("JSON bundle: {e}")))?;
-        docs += 1;
-        flatten(doc, &mut out, 0)?;
+        docs.push(doc);
     }
-    if docs == 0 {
+    if docs.is_empty() {
         return Err(incomplete(
             "no JSON document (an empty or truncated export): nothing to import",
         ));
+    }
+    // Two passes (RC16FA-04-C): every bundled CRD's kinds are known before any
+    // document is classified.
+    let kinds = Kinds::collect(&docs);
+    for doc in docs {
+        flatten(doc, &kinds, &mut out, 0)?;
     }
     if out.items.is_empty() {
         return Err(incomplete(
@@ -197,9 +205,10 @@ fn items(data: &[u8]) -> Result<Items, Error> {
 
 /// Checks one `List`'s metadata; returns its collection revision. Fail-closed
 /// (RC16FA-04-A): `metadata` must be an object (or absent), `continue` absent, null or
-/// the empty string, and `remainingItemCount` absent, null or the integer 0. Any other
-/// value, of any type, may mark one page of a paginated list and is refused rather
-/// than read as a complete collection.
+/// the empty string, `remainingItemCount` absent, null or the integer 0, and
+/// `shardInfo` absent or null (RC16FA-04-D). Any other value, of any type, may mark one
+/// page or one shard of the list and is refused rather than read as a complete
+/// collection.
 fn check_list(o: &serde_json::Map<String, Value>) -> Result<Option<u64>, Error> {
     let kind = o.get("kind").and_then(Value::as_str).unwrap_or_default();
     let meta = match o.get("metadata") {
@@ -232,28 +241,119 @@ fn check_list(o: &serde_json::Map<String, Value>) -> Result<Option<u64>, Error> 
             )));
         }
     }
+    // RC16FA-04-D: a sharded list (`ShardedListAndWatch`) marks an explicit subset of
+    // the collection, whatever its pagination says.
+    match meta.and_then(|m| m.get("shardInfo")) {
+        None | Some(Value::Null) => {}
+        Some(other) => {
+            return Err(incomplete(format!(
+                "a {kind} has metadata.shardInfo {other}: it holds one shard of the \
+                 collection, not the whole collection (export without sharding)"
+            )));
+        }
+    }
     let wrapped = Value::Object(o.clone());
     parse_rv(&wrapped, &|| format!("{kind} metadata"))
 }
 
-/// Whether `o` is a `List` envelope rather than an object: its kind ends in `List` and
-/// it has an `items` field (of any value) or no `metadata.name` (every stored object
-/// has one; a list never does).
-fn is_list_envelope(o: &Map<String, Value>) -> bool {
-    let kind_list = o
-        .get("kind")
-        .and_then(Value::as_str)
-        .is_some_and(|k| k.ends_with("List"));
-    let named = o
-        .get("metadata")
-        .and_then(|m| m.get("name"))
-        .and_then(Value::as_str)
-        .is_some_and(|n| !n.is_empty());
-    kind_list && (o.contains_key("items") || !named)
+/// `(group, kind)` pairs.
+type GroupKinds = BTreeSet<(String, String)>;
+
+/// The served built-in resources (plus CustomResourceDefinitions themselves).
+fn builtin_defs() -> impl Iterator<Item = &'static ResourceDef> {
+    registry::ALL
+        .iter()
+        .copied()
+        .chain([&registry::CUSTOMRESOURCEDEFINITIONS])
 }
 
-fn flatten(doc: Value, out: &mut Items, depth: usize) -> Result<(), Error> {
-    if depth > 4 {
+/// The `(group, kind)` of `o`.
+fn group_kind(o: &Map<String, Value>) -> (&str, &str) {
+    let av = o
+        .get("apiVersion")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let kind = o.get("kind").and_then(Value::as_str).unwrap_or_default();
+    (split_api_version(av).0, kind)
+}
+
+/// RC16FA-04-C: which `(group, kind)`s name a list and which an object, so a named
+/// custom resource is never read as a `List` envelope because of its kind's name or an
+/// `items` field. Lists are `List`, the built-in registry's list kinds and the
+/// `listKind` of every CustomResourceDefinition in the bundle (collected first, from
+/// any document order); objects are the built-in kinds and the bundled CRDs' kinds.
+#[derive(Default)]
+struct Kinds {
+    crd_objects: GroupKinds,
+    crd_lists: GroupKinds,
+}
+
+impl Kinds {
+    fn collect(docs: &[Value]) -> Self {
+        let mut k = Self::default();
+        for d in docs {
+            k.scan(d, 0);
+        }
+        k
+    }
+
+    /// Records the CRDs in `v`, descending into arrays and built-in `List`s (the only
+    /// envelopes a CRD can be listed in).
+    fn scan(&mut self, v: &Value, depth: usize) {
+        if depth > MAX_NESTING {
+            return;
+        }
+        match v {
+            Value::Array(a) => a.iter().for_each(|d| self.scan(d, depth + 1)),
+            Value::Object(o) => {
+                if str_at(v, &["kind"]) == "CustomResourceDefinition"
+                    && str_at(v, &["apiVersion"]) == "apiextensions.k8s.io/v1"
+                {
+                    let group = str_at(v, &["spec", "group"]).to_owned();
+                    let kind = str_at(v, &["spec", "names", "kind"]).to_owned();
+                    let list = match str_at(v, &["spec", "names", "listKind"]) {
+                        "" => format!("{kind}List"),
+                        l => l.to_owned(),
+                    };
+                    self.crd_lists.insert((group.clone(), list));
+                    self.crd_objects.insert((group, kind));
+                }
+                let (g, k) = group_kind(o);
+                let builtin_list =
+                    k == "List" || builtin_defs().any(|d| d.group == g && d.list_kind == k);
+                if let (true, Some(Value::Array(a))) = (builtin_list, o.get("items")) {
+                    a.iter().for_each(|d| self.scan(d, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `o` is a list envelope; a `(group, kind)` that names both a list and an
+    /// object is refused (no guess).
+    fn is_list(&self, o: &Map<String, Value>) -> Result<bool, Error> {
+        let (g, k) = group_kind(o);
+        let key = (g.to_owned(), k.to_owned());
+        let list = k == "List"
+            || builtin_defs().any(|d| d.group == g && d.list_kind == k)
+            || self.crd_lists.contains(&key);
+        let object =
+            builtin_defs().any(|d| d.group == g && d.kind == k) || self.crd_objects.contains(&key);
+        if list && object {
+            return Err(incomplete(format!(
+                "kind `{k}` of group `{g}` names both a list and an object kind (built-in or \
+                 bundled CustomResourceDefinitions): refusing to guess which this document is"
+            )));
+        }
+        Ok(list)
+    }
+}
+
+/// The deepest nesting of arrays and Lists a bundle may use.
+const MAX_NESTING: usize = 4;
+
+fn flatten(doc: Value, kinds: &Kinds, out: &mut Items, depth: usize) -> Result<(), Error> {
+    if depth > MAX_NESTING {
         return Err(Error::new(
             ErrorKind::Corrupt,
             "JSON bundle: lists nested too deeply",
@@ -262,10 +362,11 @@ fn flatten(doc: Value, out: &mut Items, depth: usize) -> Result<(), Error> {
     match doc {
         Value::Array(a) => {
             for d in a {
-                flatten(d, out, depth + 1)?;
+                flatten(d, kinds, out, depth + 1)?;
             }
         }
-        Value::Object(mut o) if is_list_envelope(&o) => {
+        Value::Object(o) if !kinds.is_list(&o)? => out.items.push(Value::Object(o)),
+        Value::Object(mut o) => {
             // The envelope's metadata first, whatever `items` holds (RC16FA-04-A).
             let list_rv = check_list(&o)?;
             let a = match o.remove("items") {
@@ -294,10 +395,9 @@ fn flatten(doc: Value, out: &mut Items, depth: usize) -> Result<(), Error> {
                         )));
                     }
                 }
-                flatten(d, out, depth + 1)?;
+                flatten(d, kinds, out, depth + 1)?;
             }
         }
-        Value::Object(o) => out.items.push(Value::Object(o)),
         _ => {
             return Err(Error::new(
                 ErrorKind::Corrupt,
