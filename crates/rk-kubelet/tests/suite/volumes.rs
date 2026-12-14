@@ -2767,6 +2767,18 @@ fn no_attach_driver(h: &Harness, driver: &str) {
 /// Creates the PVC `name` (controlled by `owner_uid` when given), binds it
 /// and creates its CSI PV `pv-<name>` with volume handle `handle`.
 fn bound_csi_claim(h: &Harness, name: &str, owner_uid: Option<&str>, driver: &str, handle: &str) {
+    bound_csi_claim_with(h, name, owner_uid, driver, handle, |_| {});
+}
+
+/// [`bound_csi_claim`] whose PV is adjusted by `f` before it is created.
+fn bound_csi_claim_with(
+    h: &Harness,
+    name: &str,
+    owner_uid: Option<&str>,
+    driver: &str,
+    handle: &str,
+    f: impl FnOnce(&mut v1::PersistentVolume),
+) {
     let pv_name = format!("pv-{name}");
     let mut pvc = v1::PersistentVolumeClaim::default();
     pvc.metadata.namespace = NS.to_owned();
@@ -2799,6 +2811,7 @@ fn bound_csi_claim(h: &Harness, name: &str, owner_uid: Option<&str>, driver: &st
         volume_handle: handle.to_owned(),
         ..v1::CSIPersistentVolumeSource::default()
     }));
+    f(&mut pv);
     h.api.create(&pv).expect("create pv");
 }
 
@@ -3170,4 +3183,205 @@ fn recursive_read_only_resolves_like_upstream() {
         let got = resolve(&m, supported).map_err(|e| e.detail().to_owned());
         assert_eq!(got, want, "{m:?} supported={supported}");
     }
+}
+
+/// A pod whose container uses claim `claim` as volume `data` (through
+/// `volumeDevices` when `device`).
+fn claim_pod(name: &str, claim: &str, device: bool) -> v1::Pod {
+    let mut c = container("app");
+    if device {
+        c.volume_devices = vec![v1::VolumeDevice {
+            name: "data".to_owned(),
+            device_path: "/dev/xvda".to_owned(),
+        }];
+    } else {
+        c.volume_mounts = vec![v1::VolumeMount {
+            name: "data".to_owned(),
+            mount_path: "/data".to_owned(),
+            ..v1::VolumeMount::default()
+        }];
+    }
+    let mut p = pod(name, vec![c]);
+    p.spec.volumes = vec![vol(
+        "data",
+        v1::VolumeSource {
+            persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                claim_name: claim.to_owned(),
+                read_only: false,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )];
+    p
+}
+
+fn required_hostname(host: &str) -> Option<Box<v1::VolumeNodeAffinity>> {
+    Some(Box::new(v1::VolumeNodeAffinity {
+        required: Some(Box::new(v1::NodeSelector {
+            node_selector_terms: Some(vec![v1::NodeSelectorTerm {
+                match_expressions: vec![v1::NodeSelectorRequirement {
+                    key: "kubernetes.io/hostname".to_owned(),
+                    operator: "In".to_owned(),
+                    values: vec![host.to_owned()],
+                }],
+                match_fields: Vec::new(),
+            }]),
+        })),
+    }))
+}
+
+/// Asserts that pod `name` never set up volumes or started a sandbox.
+fn assert_held(h: &Harness, name: &str, uid: &str) {
+    assert_eq!(h.vols.setup_count(uid), 0, "{name}: volume setup ran");
+    assert!(
+        !h.rt.sandbox_uids().iter().any(|u| u == uid),
+        "{name}: sandbox started"
+    );
+    let p = h.pod(name).expect("pod");
+    assert_ne!(p.status.phase, "Running", "{name}");
+}
+
+/// rc16 RC16FC-02 through the kubelet's pod worker: a PV whose required
+/// nodeAffinity does not admit this node (the pod was bound by `nodeName`,
+/// never scheduled) is never set up; a matching PV runs.
+#[tokio::test(start_paused = true)]
+async fn pv_node_affinity_is_checked_against_this_node_at_mount_time() {
+    let h = Harness::start().await;
+    let driver = "aff.csi.example.com";
+    no_attach_driver(&h, driver);
+    bound_csi_claim_with(&h, "far", None, driver, "far-handle", |pv| {
+        pv.spec.node_affinity = required_hostname("some-other-node");
+    });
+    bound_csi_claim_with(&h, "near", None, driver, "near-handle", |pv| {
+        pv.spec.node_affinity = required_hostname(crate::harness::NODE);
+    });
+    let far = h.create_pod(&claim_pod("far", "far", false)).metadata.uid;
+    let near = h.create_pod(&claim_pod("near", "near", false)).metadata.uid;
+    wait_until(
+        "near running, far FailedMount",
+        Duration::from_secs(60),
+        || {
+            h.pod("near").is_some_and(|p| p.status.phase == "Running")
+                && h.has_event("FailedMount", "volume node affinity check failed")
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_held(&h, "far", &far);
+    assert!(h.vols.setup_count(&near) > 0);
+    h.kubelet.shutdown().await;
+}
+
+/// rc16 RC16FC-03 through the pod worker: a raw block claim is refused
+/// before any volume setup, so no device is ever published as a filesystem.
+#[tokio::test(start_paused = true)]
+async fn raw_block_claims_are_refused_before_volume_setup() {
+    let h = Harness::start().await;
+    let driver = "blk.csi.example.com";
+    no_attach_driver(&h, driver);
+    bound_csi_claim_with(&h, "raw", None, driver, "raw-handle", |pv| {
+        pv.spec.volume_mode = Some("Block".to_owned());
+    });
+    let uid = h.create_pod(&claim_pod("raw", "raw", true)).metadata.uid;
+    wait_until("FailedMount (Block)", Duration::from_secs(60), || {
+        h.has_event("FailedMount", "has volumeMode Block")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_held(&h, "raw", &uid);
+    h.kubelet.shutdown().await;
+}
+
+/// rc16 RC16FC-05 / -06 through the pod worker: the node stage / publish
+/// secrets are resolved (a missing one holds the pod) and the CSIDriver
+/// fsGroupPolicy plus the pod's fsGroup / fsGroupChangePolicy reach the
+/// planned CSI volume handed to the CSI host.
+#[tokio::test(start_paused = true)]
+async fn csi_node_secrets_and_fs_group_reach_the_csi_volume_plan() {
+    use rk_api_storage::{CSIDriver, CSIDriverSpec};
+    let h = Harness::start().await;
+    let driver = "sec.csi.example.com";
+    h.api
+        .create(&CSIDriver {
+            metadata: rk_api_meta::ObjectMeta {
+                name: driver.to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSIDriverSpec {
+                attach_required: Some(false),
+                fs_group_policy: Some("File".to_owned()),
+                ..CSIDriverSpec::default()
+            },
+            ..CSIDriver::default()
+        })
+        .expect("create csidriver");
+    let sref = |name: &str| {
+        Some(Box::new(v1::SecretReference {
+            name: name.to_owned(),
+            namespace: NS.to_owned(),
+        }))
+    };
+    bound_csi_claim_with(&h, "sec", None, driver, "sec-handle", |pv| {
+        let csi = pv.spec.persistent_volume_source.csi.as_mut().expect("csi");
+        csi.node_stage_secret_ref = sref("stage-creds");
+        csi.node_publish_secret_ref = sref("publish-creds");
+    });
+    let mut p = claim_pod("sec", "sec", false);
+    p.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+        fs_group: Some(2345),
+        fs_group_change_policy: Some("OnRootMismatch".to_owned()),
+        ..v1::PodSecurityContext::default()
+    }));
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until(
+        "FailedMount (secret missing)",
+        Duration::from_secs(60),
+        || h.has_event("FailedMount", "nodeStageSecretRef default/stage-creds"),
+    )
+    .await;
+    assert_held(&h, "sec", &uid);
+    let secret = |name: &str, key: &str, value: &str| {
+        let mut s = v1::Secret::default();
+        s.metadata.namespace = NS.to_owned();
+        s.metadata.name = name.to_owned();
+        s.data = Some(BTreeMap::from([(
+            key.to_owned(),
+            Some(value.as_bytes().to_vec()),
+        )]));
+        s
+    };
+    h.api
+        .create(&secret("stage-creds", "password", "stage-value"))
+        .expect("stage secret");
+    h.api
+        .create(&secret("publish-creds", "token", "publish-value"))
+        .expect("publish secret");
+    wait_until("running", Duration::from_secs(120), || {
+        h.pod("sec").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let csi = h
+        .vols
+        .plans(&uid)
+        .expect("volumes set up")
+        .iter()
+        .find_map(|p| match &p.kind {
+            rk_kubelet::volumes::VolumeKind::Csi(v) if p.name == "data" => Some(v.clone()),
+            _ => None,
+        })
+        .expect("CSI plan");
+    assert_eq!(
+        csi.node_stage_secrets.0,
+        BTreeMap::from([("password".to_owned(), "stage-value".to_owned())])
+    );
+    assert_eq!(
+        csi.node_publish_secrets.0,
+        BTreeMap::from([("token".to_owned(), "publish-value".to_owned())])
+    );
+    assert_eq!(csi.fs_group_policy, "File");
+    assert_eq!(csi.fs_group, Some(2345));
+    assert_eq!(csi.fs_group_change_policy, "OnRootMismatch");
+    let shown = format!("{csi:?}");
+    assert!(!shown.contains("stage-value") && !shown.contains("publish-value"));
+    h.kubelet.shutdown().await;
 }
