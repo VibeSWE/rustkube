@@ -46,7 +46,7 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/ha3.log"; }
 # audit2 ledger ids (coordinator 2026-12-14); counted cases without one are [parity]; INFO / *_info lines carry no tag
 declare -A TAG=([adopt_r7_failed_local_cni_cleanup_ready_withheld]="[F-326-D11]" [adopt_r7_degraded_rbac_repaired_ready_withheld]="[F-326-D11]"
   [adopt_r7_withheld_local_node_scheduling_status]="[F-326-D10]" [adopt_r6_relist_empty_node_before_holder_disjoint]="[F-326-D8]"
-  [adopt_r7_foreign_slash25_no_peer_route]="[F-326-D12]")
+  [adopt_r7_foreign_slash25_no_peer_route]="[F-326-D12]" [adopt_r8_noctl_scalar_drift_pod_never_binds_cp]="[F-326-D16]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -1233,7 +1233,73 @@ PY
     [ -z "$why" ] && case_line "$cn" PASS "$ev; only $c24 via 10.77.0.12 covers rkn2's block" || case_line "$cn" FAIL "$why :: $ev"
   }
 
-  r7_a; r7_b; r7_c
+  # ----------------------------------------------------------------------------------------------- F-326 r8 (D16)
+  # adopt_r8_noctl_scalar_drift_pod_never_binds_cp [F-326-D16] (coordinator 2026-12-14): ONE throwaway server with
+  # --no-controllers (the server owns node health; no NodeLifecycle taints). Boot 1 (agent on): cp registers and reads
+  # Ready=True, and a cp-selecting Pod binds there (positive control). Agent-down boot (--disable-agent): cp's scalar
+  # spec.podCIDR is changed so it no longer equals podCIDRs[0], keeping the stored Ready=True (the venue has no offline
+  # Node writer: an in-place patch if the API takes it, else a delete + recreate of the same Node with its old status,
+  # recorded as how=). Boot 2 (agent on): a Pod selecting cp is submitted as soon as the API takes a write (before
+  # /readyz) and must never bind to cp (sampled every second for 60 s after /readyz); /readyz must reach 200 in 120 s.
+  r8_d16() {
+    local cn=adopt_r8_noctl_scalar_drift_pod_never_binds_cp d=/var/tmp/rk-r8d cp=rkx-r8-cp why="" how="" rd0="" rd1="" p1="" sh0="" sh1=""
+    local pid t0 tc="" tr="" nb="" bound="" rz="" nw now j
+    local args=(--fake-runtime --no-proxy --no-local-csi --no-controllers --kubelet-port 10449 --cni-conf-dir "$d/net.d" --cni-bin-dir "$d/cni-bin" --pod-network-backend host-gw)
+    rm -rf "${d:?}"; mkdir -m 0700 "$d"
+    r8_pod() { printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, namespace: default}\nspec:\n  nodeSelector: {kubernetes.io/hostname: %s}\n  containers: [{name: c, image: "%s", command: ["sleep", "3600"]}]\n' "$2" "$cp" "$BUSY" | r7_tkc "$1" create -f - 2>&1 | grep -q created; }
+    r8_fail() { case_line "$cn" FAIL "$1"; r6_ts_stop "$d"; cp "$d/out" "$O/r8d-server.log" 2>/dev/null; rm -rf "${d:?}"; }
+    if ! r6_ts_start "$d" 16449 "${args[@]}" --node-name "$cp"; then r8_fail "setup: boot 1 (agent on) not ready: $(tail -c 300 "$d/out" | tr '\n' ' ')"; return; fi
+    for _ in $(seq 1 120); do rd0=$(r7_ready "$d" "$cp"); [[ "$rd0" == True/* ]] && break; sleep 1; done
+    r8_pod "$d" r8d-ctl || why+=" setup: could not create r8d-ctl;"
+    for _ in $(seq 1 60); do p1=$(r7_tkc "$d" get pod -n default r8d-ctl -o jsonpath='{.spec.nodeName}' 2>/dev/null); [ -n "$p1" ] && break; sleep 1; done
+    sh0=$(r7_tkc "$d" get node "$cp" -o jsonpath='{.spec.podCIDR}|{.spec.podCIDRs[0]}' 2>/dev/null)
+    [[ "$rd0" == True/* ]] || why+=" setup: $cp never Ready=True on boot 1 ($rd0);"
+    [ "$p1" = "$cp" ] || why+=" positive control: r8d-ctl bound to '${p1:-nothing}' on boot 1, want $cp;"
+    [ -n "${sh0%%|*}" ] && [ "${sh0%%|*}" = "${sh0#*|}" ] || why+=" setup: boot-1 podCIDR|podCIDRs[0] = $sh0;"
+    r6_ts_stop "$d"
+    [ -z "$why" ] || { r8_fail "$why (boot 1: Ready $rd0, $sh0)"; return; }
+    # agent-down boot: drift the scalar
+    if ! r6_ts_start "$d" 16449 --disable-agent --no-controllers; then r8_fail "setup: agent-down boot not ready: $(tail -c 300 "$d/out" | tr '\n' ' ')"; return; fi
+    nw=10.244.$(( $(echo "${sh0%%|*}" | cut -d. -f3) ^ 1 )).0/24
+    if r7_tkc "$d" patch node "$cp" --type=merge -p "{\"spec\":{\"podCIDR\":\"$nw\"}}" >/dev/null 2>&1; then how="patch"
+    else
+      j=$(r7_tkc "$d" get node "$cp" -o json 2>/dev/null)
+      if [ -n "$j" ] && r7_tkc "$d" delete node "$cp" --wait=true >/dev/null 2>&1 && printf '%s' "$j" | python3 -I -c 'import json, sys
+n = json.load(sys.stdin); m = n["metadata"]
+for k in ("uid", "resourceVersion", "creationTimestamp", "managedFields", "generation"): m.pop(k, None)
+n["spec"]["podCIDR"] = sys.argv[1]; n.pop("status", None); print(json.dumps(n))' "$nw" | r7_tkc "$d" create -f - >/dev/null 2>&1; then
+        now=$(date -u +%FT%TZ)
+        r7_tkc "$d" patch node "$cp" --subresource=status --type=merge -p "{\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\",\"reason\":\"KubeletReady\",\"message\":\"r8 stored Ready (pre-drift)\",\"lastHeartbeatTime\":\"$now\",\"lastTransitionTime\":\"$now\"}]}}" >/dev/null 2>&1 && how=recreate || how="recreate-no-status"
+      else how=refused; fi
+    fi
+    sh1=$(r7_tkc "$d" get node "$cp" -o jsonpath='{.spec.podCIDR}|{.spec.podCIDRs[0]}' 2>/dev/null); rd1=$(r7_ready "$d" "$cp")
+    r6_ts_stop "$d"
+    if [ "${sh1%%|*}" = "${sh1#*|}" ] || [ -z "${sh1%%|*}" ] || [[ "$rd1" != True/* ]]; then
+      case_line "${cn}_info" INFO "NOT_COVERED: the venue could not store the drifted scalar with Ready=True (how=$how; podCIDR|podCIDRs[0] $sh0 -> $sh1; Ready $rd1)"
+      cp "$d/out" "$O/r8d-server.log" 2>/dev/null; rm -rf "${d:?}"; return; fi
+    # boot 2: agent on; submit the cp-selecting Pod at the first accepted write
+    t0=$(date +%s)
+    "$B/rustkube" server --data-dir "$d/data" --bind-addr "127.0.0.1:16449" "${args[@]}" --node-name "$cp" >>"$d/out" 2>&1 &
+    pid=$!; echo "$pid" >"$d/pid"
+    for _ in $(seq 1 600); do
+      [ -z "$tc" ] && [ -s "$d/data/admin.kubeconfig" ] && r8_pod "$d" r8d-imm && tc=$(( $(date +%s) - t0 ))
+      [ -z "$tr" ] && r7_tkc "$d" get --raw /readyz >/dev/null 2>&1 && tr=$(( $(date +%s) - t0 ))
+      [ -n "$tc" ] && [ -n "$tr" ] && break; sleep 0.2; done
+    if [ -z "$tc" ]; then r8_fail "setup: boot 2 never accepted the Pod in 120 s (readyz ${tr:-never})"; return; fi
+    for _ in $(seq 1 60); do nb=$(r7_tkc "$d" get pod -n default r8d-imm -o jsonpath='{.spec.nodeName}' 2>/dev/null); [ "$nb" = "$cp" ] && bound="bound to $cp at +$(( $(date +%s) - t0 ))s"; [ -n "$bound" ] && break; sleep 1; done
+    [ -z "$tr" ] && for _ in $(seq 1 60); do r7_tkc "$d" get --raw /readyz >/dev/null 2>&1 && { tr=$(( $(date +%s) - t0 )); break; }; sleep 1; done
+    rz=$(r7_tkc "$d" get --raw /readyz 2>&1 | tail -c 120 | tr '\n' ' ')
+    rd1=$(r7_ready "$d" "$cp"); sh1=$(r7_tkc "$d" get node "$cp" -o jsonpath='{.spec.podCIDR}|{.spec.podCIDRs[0]}' 2>/dev/null)
+    nb=$(r7_tkc "$d" get pod -n default r8d-imm -o jsonpath='{.spec.nodeName}|{.status.phase}' 2>/dev/null)
+    { echo "VAL r8d_how $how"; echo "VAL r8d_pod_created_s ${tc}"; echo "VAL r8d_readyz_s ${tr:-never}"; } >>"$O/values.txt"
+    [ -z "$bound" ] || why+=" r8d-imm $bound;"
+    [ -n "$tr" ] || why+=" /readyz never 200 within 120 s ($rz);"
+    local ev="boot 1: Ready $rd0, $sh0, r8d-ctl -> $p1; drift how=$how -> $sh1; boot 2: Pod accepted +${tc}s, /readyz 200 at +${tr:-never}s; r8d-imm nodeName|phase=$nb; $cp Ready=$rd1"
+    [ -z "$why" ] && case_line "$cn" PASS "$ev (r8d-server.log)" || case_line "$cn" FAIL "$why :: $ev (r8d-server.log)"
+    r6_ts_stop "$d"; cp "$d/out" "$O/r8d-server.log" 2>/dev/null; rm -rf "${d:?}"
+  }
+
+  r7_a; r7_b; r7_c; r8_d16
   until_true 120 all_running "$RK_KC" || true
 fi
 

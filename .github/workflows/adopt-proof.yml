@@ -5,7 +5,7 @@
 name: adopt-proof
 on:
   push:
-    branches: ["t3/adopt-proof-gha", "t3/adopt-proof-gha-r7", "t3/adopt-proof-gha-r7b"]
+    branches: ["t3/adopt-proof-gha", "t3/adopt-proof-gha-r7", "t3/adopt-proof-gha-r7b", "t3/adopt-proof-gha-r8"]
 permissions:
   contents: read
 concurrency:
