@@ -293,6 +293,20 @@ fn time_ns(t: &Time) -> u64 {
     time_to_system(t).map_or(0, system_time_ns)
 }
 
+/// F-340 (R2-8): a container's state as observed after its
+/// `StartContainer` failed.
+#[derive(Debug, PartialEq)]
+enum StartSeen {
+    /// Never started: safe to remove.
+    Created,
+    /// Started after all (the reply was lost).
+    Running,
+    /// It ran and exited: its record is kept.
+    Exited(Box<ContainerInfo>),
+    /// Listing failed, state unknown, or no record: nothing is removed.
+    Inconclusive,
+}
+
 /// F-340: which list of the pod spec container `name` is in.
 fn container_kind(pod: &v1::Pod, name: &str) -> Option<Kind> {
     if pod.spec.init_containers.iter().any(|c| c.name == name) {
@@ -3764,6 +3778,20 @@ impl<E: KubeletEnv> Worker<E> {
             } else {
                 continue;
             };
+            // F-340: the obligation to replace it is durable before the stop
+            // (a kubelet crash after it never reads a clean exit on SIGTERM
+            // as completion); without that write it is not stopped (retried).
+            if let Some(e) = self
+                .st
+                .journal
+                .get_mut(&cur.name)
+                .filter(|e| e.current.id == cur.id)
+            {
+                e.mark_replace();
+            }
+            if self.persist_journal().is_err() {
+                continue;
+            }
             self.sh.probes.stop(&cur.id);
             let host = self.probe_host();
             let _stopped = kill_container(
@@ -5776,7 +5804,8 @@ impl<E: KubeletEnv> Worker<E> {
         let Err(e) = rt.start_container(&cfg.id).await else {
             return Some(true);
         };
-        if self.runtime_reports_running(&cfg.id).await {
+        let seen = self.observe_start(&cfg.id).await;
+        if seen == StartSeen::Running {
             return Some(false);
         }
         let msg = e.detail().to_owned();
@@ -5795,8 +5824,25 @@ impl<E: KubeletEnv> Worker<E> {
         // marker: the required restart is retried. A runtime that started it
         // after all refuses the removal; the next sync then confirms the
         // start (`confirm_lost_starts`).
-        if rt.remove_container(&cfg.id).await.is_ok() {
-            self.journal_rollback(&c.name, before);
+        //
+        // F-340 (R2-8): only an incarnation confirmed never started is
+        // removed (and its intent rolled back). One that exited ran: its
+        // record and exit are kept (the journal advanced) and the restart
+        // policy decides. An inconclusive observation (listing failed, state
+        // unknown, record gone) removes nothing: the intent stays, recovered
+        // as a lost attempt unless the runtime later reports it.
+        match seen {
+            StartSeen::Created => {
+                if rt.remove_container(&cfg.id).await.is_ok() {
+                    self.journal_rollback(&c.name, before);
+                }
+            }
+            StartSeen::Exited(x) => {
+                self.journal_merge(core::slice::from_ref(&*x));
+                let _retried = self.persist_journal().is_err();
+                return None;
+            }
+            StartSeen::Running | StartSeen::Inconclusive => {}
         }
         self.st.unconfirmed_starts.insert(
             cfg.id.clone(),
@@ -5812,15 +5858,18 @@ impl<E: KubeletEnv> Worker<E> {
         None
     }
 
-    /// `true` only if the runtime lists container `id` as running (a failed
-    /// listing counts as not running).
-    async fn runtime_reports_running(&self, id: &str) -> bool {
-        self.sh
-            .deps
-            .runtime
-            .list_containers(Some(&self.uid))
-            .await
-            .is_ok_and(|list| list.iter().any(|x| x.id == id && x.is_running()))
+    /// F-340 (R2-8): what the runtime reports for container `id` after its
+    /// `StartContainer` failed.
+    async fn observe_start(&self, id: &str) -> StartSeen {
+        let Ok(list) = self.sh.deps.runtime.list_containers(Some(&self.uid)).await else {
+            return StartSeen::Inconclusive;
+        };
+        match list.into_iter().find(|x| x.id == id) {
+            Some(x) if x.is_running() => StartSeen::Running,
+            Some(x) if x.state == ContainerRunState::Created => StartSeen::Created,
+            Some(x) if x.state == ContainerRunState::Exited => StartSeen::Exited(Box::new(x)),
+            Some(_) | None => StartSeen::Inconclusive,
+        }
     }
 
     /// F-119: an incarnation whose `StartContainer` reply was lost and that
