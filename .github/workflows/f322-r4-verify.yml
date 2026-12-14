@@ -1,5 +1,5 @@
-# DO NOT LAND: F-322 + F-342 restacked on install-service r8 ca6fcdc7: compile check (clippy per slice, head tests).
-# No negative control in this run.
+# DO NOT LAND: F-322 + F-342 r5 (6 slices) on install-service r8 ca6fcdc7 branch-only verify (+ A2-2/A2-3/M11 single-revert NC legs). Each slice: fmt + clippy -D warnings (all targets). Head:
+# xtask ci-fast, the touched crates' tests, the uninstall suite, MSRV.
 # Negative control: every new guarantee reverted; each new test must fail.
 name: F-322 r4 verify
 
@@ -25,12 +25,12 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - 6920fee176d67315b08172f5a22d7137b4210707
-          - a43e677943edfb296aabb8b105d7ac6f7d5c753d
-          - e04f2287ad68bd343040e502e9b51cb82a73aa01
-          - 48727848050f80b1c2fd45dfa28b0ba4710b68a8
-          - 5d46ea37ca874f09dee411ae458315f5f0e09a59
-          - ee35eedbf8c138a4c94cdd2fb8afc2a2aaf885cd
+          - 9e7e3ad90d3e4c61b13acfdb9ec3c4c528806e38
+          - fb118276f6060f4a7cb266a8f20569c8af61ae4d
+          - 0bfbb30426d2d61da2d38c0b495e6756c1971e6e
+          - 708aff00e7b8d3f4ac7bac791ada614332a69e6e
+          - fe5079840c0894e0ad614c966713c1cc5c7205b3
+          - 03017996935d82a05121a6e0c3e274d4e2b281d9
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ee35eedbf8c138a4c94cdd2fb8afc2a2aaf885cd
+          ref: 03017996935d82a05121a6e0c3e274d4e2b281d9
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -66,14 +66,122 @@ jobs:
       - name: xtask ci-fast
         run: cargo --locked xtask ci-fast
       - name: rustkube-server-single node_cni_settings tests
-        if: ${{ !cancelled() }}
         run: cargo test --locked -p rustkube-server-single --lib node_cni_settings
       - name: rk-kubelet logind tests
-        if: ${{ !cancelled() }}
         run: cargo test --locked -p rk-kubelet --lib logind
       - name: rustkube lib tests
-        if: ${{ !cancelled() }}
         run: cargo test --locked -p rustkube --lib
       - name: rustkube suite uninstall tests
-        if: ${{ !cancelled() }}
         run: cargo test --locked -p rustkube --test suite -- uninstall
+
+  negative-control:
+    name: negative control
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e8e6f6019a444d6da2f031a477edffe2364e8765
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: HEAD
+        run: git log --oneline -1
+      - name: every new test must fail
+        run: |
+          set +e
+          cargo test --locked -p rustkube-server-single --lib node_cni_settings 2>&1 | tee a.txt
+          cargo test --locked -p rustkube --lib uninstall::tests::f3 2>&1 | tee b.txt
+          cargo test --locked -p rustkube --test suite -- uninstall_cni 2>&1 | tee c.txt
+          set -e
+          cat a.txt b.txt c.txt > all.txt
+          grep -E "^test .* \.\.\. (ok|FAILED)$" all.txt
+          bad=0
+          for t in \
+            node_cni_settings::tests::a_failed_replacement_yields_no_runtime_and_keeps_the_old_record \
+            node_cni_settings::tests::an_unreadable_earlier_record_refuses_the_write \
+            uninstall::tests::f322_unit_inputs_must_be_plain \
+            uninstall::tests::f322_a_failed_del_keeps_what_a_rerun_needs \
+            uninstall::tests::f322_unreadable_journal_records_keep_their_root \
+            uninstall::tests::f322_an_unsafe_cni_plugin_dir_gets_no_del \
+            uninstall::tests::f322_plugin_dirs_are_placed_by_the_mount_of_their_handle \
+            uninstall::tests::f322_the_del_opens_plugin_dirs_through_its_handles \
+            uninstall::tests::f322_persisted_settings_come_before_the_configuration \
+            uninstall_cni::f322_del_runs_plugins_through_the_plugin_dir_handles \
+            uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_without_persistence \
+            uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_with_persistence \
+            uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_keep_data \
+            uninstall_cni::f322_r3_3_unresolvable_worker_settings_refuse_every_role \
+            uninstall_cni::f322_r3_5_unreadable_record_rk_cni_tolerates_keeps_the_root \
+            uninstall_cni::f322_rc16_join_unit_is_the_server_role_everywhere \
+            uninstall::tests::f342_our_logind_dropin_is_removed_and_logind_reloaded \
+            uninstall::tests::f342_logind_dropin_stays_for_the_staying_role \
+            uninstall::tests::f342_a_foreign_logind_dropin_is_never_touched \
+            uninstall_cni::f342_the_logind_dropin_goes_when_no_role_stays; do
+            if grep -qx "test $t ... FAILED" all.txt; then echo "FAILED as intended: $t"; else echo "NOT FAILED: $t"; bad=1; fi
+          done
+          grep -A4 "panicked at" all.txt || true
+          grep -A2 "f322_r3_5_unreadable_record_rk_cni_tolerates_keeps_the_root' .*panicked" all.txt | grep -q "the root with the unreadable records was removed" || { echo "R3-5 negative control did not fail on the kept root"; bad=1; }
+          grep -A60 "f322_r3_3_unresolvable_worker_settings_refuse_every_role' .*panicked" all.txt | grep -q "dual host" || { echo "R3-3 negative control did not fail on the dual host"; bad=1; }
+          grep -A2 "f322_an_unsafe_cni_plugin_dir_gets_no_del' .*panicked" all.txt | grep -q "a listed plugin dir is not a problem" || { echo "plugin-dir negative control did not fail on the table check"; bad=1; }
+          grep -A2 "f322_plugin_dirs_are_placed_by_the_mount_of_their_handle' .*panicked" all.txt | grep -q "a plugin dir placed elsewhere by its mount is not refused" || { echo "M9 negative control did not fail on the mount placement"; bad=1; }
+          grep -A2 "f322_the_del_opens_plugin_dirs_through_its_handles' .*panicked" all.txt | grep -q "the DEL ran plugins from an unsafe dir" || { echo "M12 negative control did not fail on the DEL recheck"; bad=1; }
+          grep -A2 "f322_persisted_settings_come_before_the_configuration' .*panicked" all.txt | grep -q "a record behind a symlink was read" || { echo "M13 negative control did not fail on the symlinked record"; bad=1; }
+          grep -A2 "f322_del_runs_plugins_through_the_plugin_dir_handles' .*panicked" all.txt | grep -q "the plugins did not run through the plugin dir handles" || { echo "M10 negative control did not fail on the handle paths"; bad=1; }
+          test "$bad" -eq 0
+
+  msrv:
+    name: MSRV 1.85.0 head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 03017996935d82a05121a6e0c3e274d4e2b281d9
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Check on MSRV 1.85.0
+        run: cargo check --locked -p rk-kubelet -p rustkube-server-single -p rustkube --all-targets
+
+  negative-control-a2:
+    name: negative control ${{ matrix.leg }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: A2-2 custom worker data dir not scanned
+            ref: f9da7a18da4528e766a6117ae9039992be1a67d3
+            test: uninstall_cni::f322_new_units_without_persistence_use_each_roles_own_unit_config
+            expect: "failed: agent"
+          - leg: A2-3 env-file config selector ignored
+            ref: c784371671265b4f8cdcaa9b436b793465776a87
+            test: uninstall_cni::f322_new_units_without_persistence_use_each_roles_own_unit_config
+            expect: "failed: server"
+          - leg: M11 plugin dir handles not inherited
+            ref: 0155de788e14736134a5af81ab568c648ff0597c
+            test: uninstall_cni::f322_del_runs_plugins_through_the_plugin_dir_handles
+            expect: "CNI DEL"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: HEAD
+        run: git log --oneline -1
+      - name: the test must fail on its own leg
+        env:
+          EXPECT: ${{ matrix.expect }}
+          TEST: ${{ matrix.test }}
+        run: |
+          set +e
+          cargo test --locked -p rustkube --test suite -- --exact "$TEST" 2>&1 | tee c.txt
+          set -e
+          grep -E "^test .* \.\.\. (ok|FAILED)$" c.txt
+          grep -A4 "panicked at" c.txt || true
+          grep -qx "test $TEST ... FAILED" c.txt
+          grep -A2 "panicked at" c.txt | grep -qF "$EXPECT"
