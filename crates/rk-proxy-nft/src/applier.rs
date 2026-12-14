@@ -2283,7 +2283,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 &mut np_intents,
             );
             self.tracker.active_udp_routes = next_tracker.active_udp_routes;
-            self.refresh_adopt_udp_filter(target_state);
+            // NEGATIVE CONTROL R3-3: no refresh after a diff
             let mut commit = CommitStats::default();
             self.enqueue_udp_evictions(&concrete_udp, &np_intents);
             if let Err(cleanup_err) = self.flush_pending_cleanup(&mut commit) {
@@ -2377,7 +2377,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
         // IMMEDIATELY adopt the committed new tracker right after cutover!
         self.tracker = next_tracker;
-        self.refresh_adopt_udp_filter(target_state);
+        // NEGATIVE CONTROL R3-3: no refresh after a diff
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
         }
