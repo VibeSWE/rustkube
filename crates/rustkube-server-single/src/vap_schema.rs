@@ -51,6 +51,11 @@ where
     }
 }
 
+// The policy status controller bounds its writes by the storage object
+// limit, which it mirrors (it may not depend on storage crates).
+const _: () =
+    assert!(rk_controller_manager::vapstatus::MAX_OBJECT_BYTES == rk_store_api::MAX_OBJECT_BYTES);
+
 /// The manager configuration's handle on `pipeline`'s served schemas.
 pub(crate) fn policy_schema_source<S>(pipeline: &Arc<ApiPipeline<S>>) -> PolicySchemaSource
 where
