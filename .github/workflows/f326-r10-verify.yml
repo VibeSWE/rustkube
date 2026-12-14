@@ -1,0 +1,121 @@
+# DO NOT LAND: F-326 r10 branch-only verify. Each r10 slice alone: fmt +
+# clippy -D warnings (all targets); the r10 head on MSRV 1.85.0; the r10
+# tests on the head, on the literal r9r negative control and on the three
+# mutation negative controls (every test command runs; results are listed).
+name: F-326 r10 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-adopt-imported-node-r10-gha-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  slice-clippy:
+    name: clippy ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sha:
+          - 25ce5b19f1f09bce3cab6c557ad2b92ff94514c1
+          - 118b23d3dd238ce21480001b6899118b7d967cf0
+          - 2f28558997989da22319bf06364a64116b08dff5
+          - c19f0f5d567d5a7e8fff210b334a8e900d76037f
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: HEAD
+        run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rk-authn -p rk-apiserver -p rk-controller-manager
+          -p rk-kubelet -p rk-scheduler -p rustkube-server-single -p rustkube
+          --no-deps --all-targets -- -D warnings
+
+  msrv:
+    name: MSRV 1.85.0 head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c19f0f5d567d5a7e8fff210b334a8e900d76037f
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: HEAD
+        run: git log --oneline -1
+      - name: Check workspace on MSRV 1.85.0
+        run: cargo check --locked --workspace --exclude rk-raft-spike --all-targets
+
+  tests:
+    name: tests ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: r10-head
+            sha: c19f0f5d567d5a7e8fff210b334a8e900d76037f
+            server: ""
+            sched: "d2"
+          - name: nc-r9r-literal
+            sha: 2a7b7dbb6
+            server: "node_queue"
+            sched: ""
+          - name: nc-d26-mutation
+            sha: b489434a300ad0d43c2ba9c628a6b117cf4e6e4b
+            server: "d26"
+            sched: "d26"
+          - name: nc-b5-mutation
+            sha: 9c72a2de19b119d358835ddd9934602c369ad57d
+            server: "d23_deleting_an_unsettled_holder"
+            sched: ""
+          - name: nc-d28r-mutation
+            sha: 665a45c261b88a025f68630d71638094162689d0
+            server: "a_refused_delayed_insertion"
+            sched: ""
+    steps:
+      - name: Free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: HEAD
+        run: git log --oneline -1
+      - name: rustkube-server-single lib tests
+        run: |
+          set +e
+          cargo test --locked -p rustkube-server-single --lib -- ${{ matrix.server }} 2>&1 | tee server.log
+          echo "exit=${PIPESTATUS[0]}"
+      - name: rk-scheduler suite
+        if: matrix.sched != ''
+        run: |
+          set +e
+          cargo test --locked -p rk-scheduler --test suite -- ${{ matrix.sched }} 2>&1 | tee sched.log
+          echo "exit=${PIPESTATUS[0]}"
+      - name: Results
+        if: always()
+        run: |
+          for f in server.log sched.log; do
+            [ -f "$f" ] || continue
+            echo "== $f"
+            grep -E "^test .* (ok|FAILED|ignored)$|^test result:|panicked at|^failures:" "$f" | grep -v " ok$" || true
+            grep -A6 "panicked at" "$f" | head -150 || true
+          done
