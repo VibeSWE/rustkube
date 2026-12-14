@@ -296,3 +296,55 @@ async fn f333_r3_status_causes_use_upstream_paths_for_array_and_map_roots() {
     }
     handle.shutdown().await.unwrap();
 }
+
+/// F-333-R3-NUMRANGE: upstream keeps `int32`/`int64` on integers and
+/// `float`/`double` on numbers (`formats.go:110-114`), and kube-openapi's
+/// numeric validator range-checks them (`validator.go:139-204`,
+/// `values.go:329-386`). The plain error lands at the validator's nil root:
+/// `field.Invalid(nil, "", msg)`, so the cause field is `<nil>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f333_r3_numeric_formats_are_range_checked() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f333-r3-numrange"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let props = json!({
+        "i": {"type": "integer", "format": "int32"},
+        "f": {"type": "number", "format": "float"},
+        "d": {"type": "number", "format": "double"},
+        "m": {"type": "integer", "format": "int32", "maximum": 5_000_000_000_u64}});
+    let base = established(&admin, "numbers", "Number", &spec_schema(&props)).await;
+    let range = |msg: &str| {
+        vec![(
+            "FieldValueInvalid".to_owned(),
+            "<nil>".to_owned(),
+            format!(r#"Invalid value: "": {msg}"#),
+        )]
+    };
+    let cases = [
+        (
+            "big",
+            json!({"i": 3_000_000_000_u64}),
+            "Checked value must be of type integer with format int32 in spec.i",
+        ),
+        (
+            "wide",
+            json!({"f": 1e39}),
+            "Checked value must be of type number with format float in spec.f",
+        ),
+        (
+            "bound",
+            json!({"m": 1}),
+            "Maximum boundary value must be of type integer with format int32 in spec.m",
+        ),
+    ];
+    for (name, spec, msg) in cases {
+        let reply = admin.post(&base, &cr("Number", name, &spec)).await;
+        assert_eq!(causes(&reply), range(msg), "{name}");
+    }
+    let fine = json!({"i": 2_147_483_647, "f": 3.4e38, "d": 1e300});
+    let got = admin.post(&base, &cr("Number", "fine", &fine)).await;
+    assert_eq!(got.code, 201, "{}", got.text);
+    handle.shutdown().await.unwrap();
+}
