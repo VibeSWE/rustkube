@@ -30,6 +30,25 @@ thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static COUNT: Cell<usize> = const { Cell::new(0) };
     static LARGEST: Cell<usize> = const { Cell::new(0) };
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Tracks this thread's live bytes (`delta` allocated, negative = freed)
+/// and their peak while armed.
+fn track(delta: isize) {
+    if ARMED.try_with(Cell::get) != Ok(true) {
+        return;
+    }
+    if let Ok(live) = LIVE.try_with(Cell::get) {
+        let live = live.saturating_add(delta);
+        LIVE.set(live);
+        PEAK.set(PEAK.get().max(live));
+    }
+}
+
+fn bytes(n: usize) -> isize {
+    isize::try_from(n).unwrap_or(isize::MAX)
 }
 
 fn record(size: usize) {
@@ -50,17 +69,20 @@ fn record(size: usize) {
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         record(l.size());
+        track(bytes(l.size()));
         // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
         unsafe { System.alloc(l) }
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        track(-bytes(l.size()));
         // SAFETY: `p` was allocated by `System` with layout `l`.
         unsafe { System.dealloc(p, l) }
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         record(new);
+        track(bytes(new) - bytes(l.size()));
         // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
         unsafe { System.realloc(p, l, new) }
     }
@@ -77,6 +99,17 @@ fn profile(f: impl FnOnce()) -> (usize, usize) {
     f();
     ARMED.with(|a| a.set(false));
     (COUNT.with(Cell::get), LARGEST.with(Cell::get))
+}
+
+/// Peak bytes live on this thread while running `f`, above the bytes live
+/// when it started, and its result.
+fn peak_live<T>(f: impl FnOnce() -> T) -> (usize, T) {
+    LIVE.with(|l| l.set(0));
+    PEAK.with(|p| p.set(0));
+    ARMED.with(|a| a.set(true));
+    let out = f();
+    ARMED.with(|a| a.set(false));
+    (usize::try_from(PEAK.with(Cell::get)).unwrap_or(0), out)
 }
 
 fn request(
@@ -623,5 +656,121 @@ fn node_filtered_watchlist_handles_unassigned_large_and_invalid_pods() {
     for watcher in [&mut empty, &mut bound] {
         assert!(matches!(watcher.try_next(), Some(WatchItem::Error(_))));
         assert!(watcher.try_next().is_none());
+    }
+}
+
+/// `rk_controller_manager::vaptypecheck::TYPE_CHECK_BUDGET`: the work one
+/// policy's type check may spend.
+const TYPE_CHECK_BUDGET: u64 = 500_000;
+
+/// Peak memory a type check may hold for one kind's declaration at the
+/// whole budget.
+const DECLARATION_PEAK_LIMIT: usize = 64 << 20;
+
+/// A served document whose `l0` (`example.com/v1` `Kind`) references
+/// `l1` `fanout` times, and so on `depth` levels: `fanout^depth` nodes once
+/// inlined.
+fn repeated_refs(depth: usize, fanout: usize) -> serde_json::Value {
+    let mut schemas = serde_json::Map::new();
+    for level in 0..depth {
+        let props: serde_json::Map<String, serde_json::Value> = (0..fanout)
+            .map(|i| {
+                let next = if level + 1 == depth {
+                    serde_json::json!({ "type": "string" })
+                } else {
+                    serde_json::json!({ "$ref": format!("#/components/schemas/l{}", level + 1) })
+                };
+                (format!("f{i}"), next)
+            })
+            .collect();
+        let mut s = serde_json::json!({ "type": "object", "properties": props });
+        if level == 0 {
+            s["x-kubernetes-group-version-kind"] =
+                serde_json::json!([{ "group": "example.com", "version": "v1", "kind": "Kind" }]);
+        }
+        schemas.insert(format!("l{level}"), s);
+    }
+    serde_json::json!({ "components": { "schemas": schemas } })
+}
+
+/// A served document of one inline `root` schema (a CRD's shape).
+fn crd_doc(root: serde_json::Value) -> serde_json::Value {
+    let mut root = root;
+    root["x-kubernetes-group-version-kind"] =
+        serde_json::json!([{ "group": "example.com", "version": "v1", "kind": "Kind" }]);
+    serde_json::json!({ "components": { "schemas": { "com.example.v1.Kind": root } } })
+}
+
+/// A large valid CRD: `spec` with `width` objects of `width` integers.
+fn large_crd(width: usize) -> serde_json::Value {
+    let leaf: serde_json::Map<String, serde_json::Value> = (0..width)
+        .map(|i| {
+            (
+                format!("field{i}"),
+                serde_json::json!({ "type": "integer" }),
+            )
+        })
+        .collect();
+    let groups: serde_json::Map<String, serde_json::Value> = (0..width)
+        .map(|i| {
+            let o = serde_json::json!({ "type": "object", "properties": leaf.clone() });
+            (format!("group{i}"), o)
+        })
+        .collect();
+    crd_doc(serde_json::json!({
+        "type": "object",
+        "properties": { "spec": { "type": "object", "properties": groups } },
+    }))
+}
+
+/// A CRD nested `depth` objects deep under long property names, ending in
+/// `width` objects: every object's type name is `O(depth)` long.
+fn deep_crd(depth: usize, width: usize) -> serde_json::Value {
+    let leaf = serde_json::json!({
+        "type": "object",
+        "properties": { "x": { "type": "string" } },
+    });
+    let wide: serde_json::Map<String, serde_json::Value> = (0..width)
+        .map(|i| (format!("w{i}"), leaf.clone()))
+        .collect();
+    let mut inner = serde_json::json!({ "type": "object", "properties": wide });
+    let long = "n".repeat(200);
+    for _ in 0..depth {
+        inner = serde_json::json!({ "type": "object", "properties": { long.clone(): inner } });
+    }
+    crd_doc(inner)
+}
+
+/// RC16FB-03-E: the memory a type check holds for one kind's declaration
+/// (resolution, then upstream's per-object type names) is bounded by the
+/// work budget whatever the schema: repeated references that inline to
+/// `4^16` nodes and a deep schema whose type names would total tens of
+/// MiB both stop at the budget, a large valid CRD resolves in full, and
+/// none peaks above [`DECLARATION_PEAK_LIMIT`].
+#[test]
+fn rc17_fb03e_declaration_memory_is_bounded_by_the_budget() {
+    use rk_apiserver::openapi::decltype::{self, Gvk};
+
+    let gvk = Gvk::new("example.com", "v1", "Kind");
+    let cases = [
+        ("repeated references", repeated_refs(16, 4), false),
+        ("deep long names", deep_crd(100, 2000), false),
+        ("large valid CRD", large_crd(300), true),
+    ];
+    for (name, doc, completes) in cases {
+        let (peak, resolved) = peak_live(|| {
+            let mut budget = TYPE_CHECK_BUDGET;
+            decltype::decl_type_from_document(&doc, &gvk, &mut budget)
+                .ok()
+                .flatten()
+                .and_then(|t| t.assign_type_identity("Kind", 1, &mut budget))
+                .is_some()
+        });
+        eprintln!("{name}: peak {peak} bytes, completes {resolved}");
+        assert_eq!(resolved, completes, "{name}");
+        assert!(
+            peak <= DECLARATION_PEAK_LIMIT,
+            "{name}: peak {peak} bytes above {DECLARATION_PEAK_LIMIT}"
+        );
     }
 }
