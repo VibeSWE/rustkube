@@ -47,6 +47,7 @@ mod regressions_r9;
 mod restart;
 mod runtime_class;
 mod stale_sandbox;
+mod stale_status;
 mod start_backoff;
 mod termination;
 mod volume_expansion;
