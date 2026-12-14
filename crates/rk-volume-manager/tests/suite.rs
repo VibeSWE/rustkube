@@ -4781,8 +4781,9 @@ async fn a_persistently_refused_recovered_target_never_starves_another() {
 /// whose target is lost between reconstruction and its delayed republish
 /// is a first setup again, in memory as durably: the driver binding the
 /// target and then failing the call leaves it `pending` with ownership
-/// owed, and the retry runs the whole setup (walk included) before the pod
-/// counts as mounted; it never completes through the live shortcut.
+/// owed, and the retry runs the whole setup (walk included: no sandbox of
+/// the pod runs, rc17 r7 I5) before the pod counts as mounted; it never
+/// completes through the live shortcut.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recovered_target_lost_before_its_republish_is_set_up_with_its_walk() {
     use std::os::unix::fs::MetadataExt;
@@ -4802,7 +4803,11 @@ async fn a_recovered_target_lost_before_its_republish_is_set_up_with_its_walk() 
     backend.refuse(&ta, true);
     let mgr2 = manager(&root, backend.clone(), &mounts);
     mgr2.reconstruct().await.unwrap();
-    mgr2.add_pod(&local_policy_pod_of("a", "h-j", gid)).unwrap();
+    // No sandbox of the pod runs: a lost target's re-setup owes its walk
+    // (rc17 r7 I5; an unknown runtime use would hold it).
+    let mut spec = local_policy_pod_of("a", "h-j", gid);
+    spec.runtime_use = RuntimeUse::NotInUse;
+    mgr2.add_pod(&spec).unwrap();
     wait_until("the recovered republish delayed", || {
         backend.refusals() >= 1
     })
@@ -6159,8 +6164,12 @@ async fn r7_an_unrecorded_mounted_stage_is_held_until_its_volume_adopts_it() {
 
     let mgr = manager(&root, in_process(&[&d]), &mounts);
     let report = mgr.reconstruct().await.unwrap();
-    assert_eq!(report.unrecorded_stages, [global.clone()], "{report:?}");
-    assert_eq!(mgr.unrecorded_stages(), [global.clone()]);
+    assert_eq!(
+        report.unrecorded_stages,
+        std::slice::from_ref(&global),
+        "{report:?}"
+    );
+    assert_eq!(mgr.unrecorded_stages(), std::slice::from_ref(&global));
     mgr.mark_desired_state_populated();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
