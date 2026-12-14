@@ -30,8 +30,9 @@
 use super::*;
 
 use core::sync::atomic::AtomicI64;
-use rk_api_meta::Time;
-use rk_apiserver::Clock;
+use rk_api_apiextensions::CustomResourceDefinition;
+use rk_api_meta::{DeleteOptions, Time};
+use rk_apiserver::{ClientOptions, Clock, DeleteOutcome};
 use std::sync::Mutex;
 use tokio::sync::Notify;
 
@@ -48,14 +49,14 @@ impl Clock for TestClock {
 /// 2027-01-15T08:00:00Z.
 const T0: i64 = 1_800_000_000;
 
-fn rv_of(v: &Value) -> Value {
+pub(super) fn rv_of(v: &Value) -> Value {
     v["metadata"]["resourceVersion"].clone()
 }
 
 /// After [`race_nth`] arms it with `n`, the `n`-th `/m` review waits for
 /// `release`.
 #[derive(Clone, Default)]
-struct Gate {
+pub(super) struct Gate {
     countdown: Arc<Mutex<usize>>,
     arrived: Arc<Notify>,
     release: Arc<Notify>,
@@ -80,7 +81,7 @@ fn guarded(review: &Value) -> Reply {
     }
 }
 
-async fn gated_mock(p: &Pki, gate: &Gate) -> Mock {
+pub(super) async fn gated_mock(p: &Pki, gate: &Gate) -> Mock {
     let g = gate.clone();
     let handler: AsyncHandler = Arc::new(move |path, review| {
         let g = g.clone();
@@ -107,21 +108,21 @@ async fn gated_mock(p: &Pki, gate: &Gate) -> Mock {
 
 /// Runs `a` until its first mutating review is in, then `b` to completion,
 /// then lets `a` finish.
-async fn race(
+pub(super) async fn race<A, B>(
     gate: &Gate,
-    a: impl Future<Output = Resp>,
-    b: impl Future<Output = Resp>,
-) -> (Resp, Resp) {
+    a: impl Future<Output = A>,
+    b: impl Future<Output = B>,
+) -> (A, B) {
     race_nth(gate, 1, a, b).await
 }
 
 /// [`race`], with `a` paused in its `nth` mutating review.
-async fn race_nth(
+pub(super) async fn race_nth<A, B>(
     gate: &Gate,
     nth: usize,
-    a: impl Future<Output = Resp>,
-    b: impl Future<Output = Resp>,
-) -> (Resp, Resp) {
+    a: impl Future<Output = A>,
+    b: impl Future<Output = B>,
+) -> (A, B) {
     *gate.countdown.lock().expect("gate lock") = nth;
     let b = async {
         gate.arrived.notified().await;
@@ -158,6 +159,33 @@ fn reviews(
             )
         })
         .collect()
+}
+
+/// The cleanup finalizer of a terminating CRD.
+const CLEANUP: &str = "customresourcecleanup.apiextensions.k8s.io";
+
+/// `[status, reason]` of a CRD's `Terminating` condition.
+fn terminating(crd: &Value) -> Value {
+    let c = crd["status"]["conditions"]
+        .as_array()
+        .and_then(|cs| cs.iter().find(|c| c["type"] == "Terminating"))
+        .cloned()
+        .unwrap_or_default();
+    json!([c["status"], c["reason"]])
+}
+
+/// `oldObject.metadata.resourceVersion` of the second `/m` review since
+/// `before` whose options `mine` selects.
+fn second_old_rv(mock: &Mock, before: usize, mine: impl Fn(&Value) -> bool) -> Value {
+    let calls = mock.calls();
+    calls
+        .get(before..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|(p, r)| p == "/m" && mine(&r["request"]["options"]))
+        .nth(1)
+        .map(|(_, r)| rv_of(&r["request"]["oldObject"]))
+        .unwrap_or_default()
 }
 
 fn get_ok(r: &Resp) -> &Value {
@@ -246,11 +274,27 @@ async fn first_namespace_and_crd_delete_retry_reruns_the_first_delete() {
             assert_eq!(rv_of(&a.body), rv_of(&b.body), "{target}: A keeps B's RV");
             assert_eq!(rv_of(held), rv_of(&b.body), "{target}: no new revision");
         } else {
-            // The CRD finalizer runs inside B's request (`after_crd_write`)
-            // and settles the instance-free CRD before A retries, so A's
-            // retry really changes it: it re-applies the cleanup finalizer
-            // and condition, as upstream's callback does (`etcd.go:137-151`).
+            // In this gated fixture the CRD finalizer runs inside B's request
+            // (`after_crd_write`) and settles the instance-free CRD before A
+            // is released, so A's retry really changes it: it re-applies the
+            // cleanup finalizer and the pending condition, as upstream's
+            // callback does (`etcd.go:137-151`). A wrote: its reply is newer
+            // than the object its retry admitted. (The unchanged retry is
+            // `crd_first_delete_retry_with_nothing_to_change_writes_nothing`.)
+            let second = second_old_rv(&mock, n, neg);
+            assert_ne!(rv_of(&a.body), second, "{target}: A wrote");
             assert_ne!(rv_of(&a.body), rv_of(&b.body), "{target}: A wrote");
+            assert!(
+                a.body["metadata"]["finalizers"]
+                    .as_array()
+                    .is_some_and(|f| f.contains(&json!(CLEANUP))),
+                "{target}: {}",
+                a.body
+            );
+            assert_eq!(
+                terminating(&a.body),
+                json!(["True", "InstanceDeletionPending"])
+            );
         }
         let fins = held["metadata"]["finalizers"].as_array().cloned();
         if target.starts_with(NSS) {
@@ -693,6 +737,11 @@ async fn removal_retry_keeps_an_object_that_gained_a_finalizer() {
 /// paused in the removal's review. If B removes the Pod meanwhile, A's
 /// removal finds nothing and returns the object its update wrote as deleted
 /// (`ignoreNotFound`, `generic/registry/store.go:1180-1186,1281-1287`).
+/// R5-03: that is `lastExisting`, whose `resourceVersion` storage cleared
+/// before writing (`etcd3/store.go:1268-1281`,
+/// `storage/api_object_versioner.go:63-70`), so the reply has none, while
+/// the removal still admitted the rewritten revision. An ordinary removal
+/// (the control) replies with the delete revision (`etcd3/store.go:462`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zero_grace_removal_after_the_pod_disappeared() {
     let p = pki();
@@ -739,8 +788,32 @@ async fn zero_grace_removal_after_the_pod_disappeared() {
         a.body
     );
     assert_eq!(a.body["metadata"]["deletionGracePeriodSeconds"], 0);
+    assert!(rv_of(&a.body).is_null(), "no resourceVersion: {}", a.body);
+    assert!(revision(&second_old_rv(&mock, n, |o| *o == zero)) > 0);
     let r = req(&api, Method::Get, &target, &Value::Null).await;
     assert_eq!(r.code, 404, "{}", r.body);
+
+    create(&api, PODS, &pod_on("stamped", "node-a")).await;
+    let n = mock.calls().len();
+    let r = req(
+        &api,
+        Method::Delete,
+        &format!("{PODS}/stamped?gracePeriodSeconds=0"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    let rewritten = revision(&second_old_rv(&mock, n, |o| *o == zero));
+    assert!(
+        rewritten > 0 && revision(&rv_of(&r.body)) > rewritten,
+        "the delete revision, after the rewrite at {rewritten}: {}",
+        r.body
+    );
+}
+
+/// A decimal `resourceVersion` (`0`: none).
+fn revision(rv: &Value) -> u64 {
+    rv.as_str().and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
 /// R4-04: A (`gracePeriodSeconds=0`) writes its update and is paused in the
@@ -751,7 +824,9 @@ async fn zero_grace_removal_after_the_pod_disappeared() {
 /// its own update wrote (`ignoreNotFound`, `store.go:1180-1186,1281-1287`):
 /// storage reports NotFound before it checks A's `resourceVersion`
 /// precondition (`etcd3/store.go:371-470`), so pinned and unpinned end the
-/// same way. Admission reads the request's own options both times.
+/// same way, with no `resourceVersion` in the reply (R5-03). Admission reads
+/// the request's own options both times, the client's original
+/// `resourceVersion` included, and the removal the rewritten revision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zero_grace_removal_after_a_competing_update() {
     let p = pki();
@@ -792,7 +867,93 @@ async fn zero_grace_removal_after_a_competing_update() {
         assert!(!meta["deletionTimestamp"].is_null(), "{name}: {}", a.body);
         assert_eq!(meta["deletionGracePeriodSeconds"], 0, "{name}");
         assert!(meta["labels"]["raced"].is_null(), "{name}: {}", a.body);
+        assert!(meta["resourceVersion"].is_null(), "{name}: {}", a.body);
+        let rewritten = revision(&second_old_rv(&mock, n, |_| true));
+        assert!(rewritten > revision(&rv_of(&created)), "{name}");
         let r = req(&api, Method::Get, &target, &Value::Null).await;
         assert_eq!(r.code, 404, "{name}: {}", r.body);
+    }
+}
+
+/// R5-04: a first CRD DELETE retried with nothing left to change, at the
+/// typed pipeline boundary (no REST request, so no CRD finalizer runs between
+/// B and A): A is paused in its first review while B makes the CRD
+/// terminating, then A's retry admits that object and writes nothing
+/// (`etcd3/store.go:555-585`). A's reply, the object its retry admitted and
+/// GET carry B's revision, with the cleanup finalizer and pending condition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crd_first_delete_retry_with_nothing_to_change_writes_nothing() {
+    let p = pki();
+    let gate = Gate::default();
+    let mock = gated_mock(&p, &gate).await;
+    let api = pipeline(&p, mock.port, true);
+    let rules = rule(
+        &["apiextensions.k8s.io"],
+        &["customresourcedefinitions"],
+        &["DELETE"],
+    );
+    hooks(&api, &mock, &p, &rules);
+    let mut crd = crd_two_versions(("example.com", "idlers"), "Idler", &json!({}));
+    crd["metadata"]["finalizers"] = json!(["example.com/hold"]);
+    create(&api, CRDS, &crd).await;
+    let name = "idlers.example.com";
+    let admin = Identity::new("system:admin").with_group("system:masters");
+    let (neg, plain) = (
+        DeleteOptions {
+            grace_period_seconds: Some(-1),
+            ..DeleteOptions::default()
+        },
+        DeleteOptions::default(),
+    );
+    let wa = WriteOpts {
+        options: ClientOptions::Delete(&neg),
+        ..WriteOpts::new(&admin, false)
+    };
+    let wb = WriteOpts {
+        options: ClientOptions::Delete(&plain),
+        ..WriteOpts::new(&admin, false)
+    };
+    let n = mock.calls().len();
+    let (a, b) = race(
+        &gate,
+        api.delete::<CustomResourceDefinition>("", name, &neg, &wa),
+        api.delete::<CustomResourceDefinition>("", name, &plain, &wb),
+    )
+    .await;
+    let pending = |o: Result<DeleteOutcome<CustomResourceDefinition>, _>| match o {
+        Ok(DeleteOutcome::Pending(c)) => {
+            let mut raw = Vec::new();
+            rk_wire::encode_json(&c, &mut raw).unwrap();
+            serde_json::from_slice::<Value>(&raw).unwrap()
+        }
+        other => panic!("not pending: {other:?}"),
+    };
+    let (a, b) = (pending(a), pending(b));
+    let neg_opts = |o: &Value| o["gracePeriodSeconds"] == -1;
+    assert_eq!(rv_of(&a), rv_of(&b), "A keeps B's revision: {a}");
+    assert_eq!(
+        second_old_rv(&mock, n, neg_opts),
+        rv_of(&b),
+        "A's retry admitted B's object"
+    );
+    let held = req(&api, Method::Get, &format!("{CRDS}/{name}"), &Value::Null).await;
+    let held = get_ok(&held);
+    assert_eq!(rv_of(held), rv_of(&b), "no new revision");
+    for (what, c) in [("reply", &a), ("stored", held)] {
+        assert_eq!(
+            c["metadata"]["deletionTimestamp"], b["metadata"]["deletionTimestamp"],
+            "{what}"
+        );
+        assert!(
+            c["metadata"]["finalizers"].as_array().is_some_and(
+                |f| f.contains(&json!(CLEANUP)) && f.contains(&json!("example.com/hold"))
+            ),
+            "{what}: {c}"
+        );
+        assert_eq!(
+            terminating(c),
+            json!(["True", "InstanceDeletionPending"]),
+            "{what}"
+        );
     }
 }
