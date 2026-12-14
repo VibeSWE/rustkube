@@ -44,8 +44,10 @@
 //!      --token-file /etc/rustkube/agent/join-token
 //! ```
 //!
-//! Every unit: `Type=simple` (the server has no `sd_notify`, see
-//! `rustkube features`), `Restart=always`, `Delegate=yes` (cgroup v2),
+//! Every unit: `Type=exec` (R6-5: a binary that cannot be executed fails
+//! the start job, so a failed restart is reported; systemd 240 or later,
+//! checked before install; the server has no `sd_notify`, see `rustkube
+//! features`), `Restart=always`, `Delegate=yes` (cgroup v2),
 //! `TasksMax=infinity`, `LimitNOFILE=1048576`, and a `KillMode` per unit
 //! (the summary prints each one):
 //!
@@ -467,7 +469,7 @@ pub fn render(
                  After=network-online.target\n\
                  \n\
                  [Service]\n\
-                 Type=simple\n\
+                 Type=exec\n\
                  EnvironmentFile=-{ENV_FILE}\n\
                  # Flags: {CONFIG_FILE} (YAML, keys are `rustkube server` flags).\n\
                  ExecStart={b} server\n\
@@ -495,7 +497,7 @@ pub fn render(
                  Before={AGENT_UNIT}\n\
                  \n\
                  [Service]\n\
-                 Type=simple\n\
+                 Type=exec\n\
                  EnvironmentFile=-{AGENT_ENV_FILE}\n\
                  ExecStartPre=/bin/mkdir -p -m 0700 {AGENT_RUN_DIR}\n\
                  ExecStartPre=/bin/mkdir -p {AGENT_CGROUP_PARENT} {data}/logs {data}/kubelet/pods\n\
@@ -512,7 +514,7 @@ pub fn render(
                  After=network-online.target {AGENT_RT_UNIT}\n\
                  \n\
                  [Service]\n\
-                 Type=simple\n\
+                 Type=exec\n\
                  EnvironmentFile=-{AGENT_ENV_FILE}\n\
                  # Extra `rustkube agent` flags: RUSTKUBE_AGENT_ARGS in {AGENT_ENV_FILE}\n\
                  # (not --data-dir/--runtime-socket/--cgroup-parent: the runtime unit uses\n\
@@ -704,6 +706,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             "systemd is not running on this host: `rustkube install-service --print` shows \
              the unit to adapt to your init system",
         );
+    }
+    if let Err(msg) = type_exec_supported(systemd_version().as_deref()) {
+        drop(writeln!(err, "rustkube: {msg}"));
+        return EXIT_REFUSED;
     }
     let unit_dir = a
         .unit_dir
@@ -1167,6 +1173,7 @@ fn check_host(
     colocation::check_agent(&agent_layout, true)?;
     colocation::check_units(&roles.units, host.probe)?;
     colocation::check_rendered_paths(host.probe, Some(inputs.bin))?;
+    peers_can_start(mode, roles, (&server, &agent), inputs.bin, host.probe)?;
     colocation::no_node_on_voter_paths(
         roles.unit(SERVER_UNIT),
         roles.unit(AGENT_RT_UNIT),
@@ -1196,6 +1203,73 @@ fn check_host(
         ));
     }
     Ok(None)
+}
+
+/// F-324 R6-5: on a dual-role host this install restarts the other role
+/// (and an agent restart starts a stopped runtime), so each executable it
+/// would start must be able to start again, checked before any write: the
+/// installed peer's `ExecStart` executable (the server's for an agent
+/// install; the agent's, and the runtime unit's executable and `--launch`
+/// binary for a server install) must be an executable regular file
+/// outside the roles' trees. One that is the incoming `bin` is replaced by
+/// this install (`bin` is checked by the caller). `units` are the
+/// installed or rendered `(server, agent)` settings.
+///
+/// # Errors
+/// The first unusable executable, naming its unit, which keeps running.
+fn peers_can_start(
+    mode: &Mode,
+    roles: &hostroles::Roles,
+    units: (&hostroles::UnitSettings, &hostroles::UnitSettings),
+    bin: &Path,
+    probe: &dyn colocation::Probe,
+) -> Result<(), String> {
+    let exe = |s: &hostroles::UnitSettings| {
+        s.exec_start
+            .as_deref()
+            .and_then(|e| e.split_whitespace().next())
+            .map(PathBuf::from)
+    };
+    let mut peers: Vec<(&str, PathBuf)> = Vec::new();
+    match mode {
+        Mode::Agent(_) => peers.extend(exe(units.0).map(|p| (SERVER_UNIT, p))),
+        Mode::Server => {
+            peers.extend(exe(units.1).map(|p| (AGENT_UNIT, p)));
+            let rt = roles
+                .unit(AGENT_RT_UNIT)
+                .and_then(|u| u.fragment.as_deref())
+                .and_then(|f| probe.read(f).ok())
+                .map(|t| hostroles::unit_settings(core::slice::from_ref(&t)));
+            if let Some(command) = rt.and_then(|s| s.exec_start) {
+                let words: Vec<&str> = command.split_whitespace().collect();
+                let launch = words.iter().skip_while(|w| **w != "--launch").nth(1);
+                for w in words.first().into_iter().chain(launch) {
+                    peers.push((AGENT_RT_UNIT, PathBuf::from(*w)));
+                }
+            }
+        }
+    }
+    for (unit, path) in peers.into_iter().filter(|(_, p)| p != bin) {
+        let why = if probe.executable(&path) {
+            colocation::check_outside(&path, probe).err()
+        } else {
+            Some(format!(
+                "{} is not an executable regular file",
+                path.display()
+            ))
+        };
+        if let Some(why) = why {
+            return Err(format!(
+                "{unit} runs {}, and this install would (re)start {unit}, which could then not \
+                 start again: {why}. Nothing was changed and {unit} keeps running. Make it an \
+                 executable file outside the roles' trees again (`chmod 0755 {}`, or reinstall \
+                 that role with `--bin PATH`), then re-run",
+                path.display(),
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// F-324 R6-2: on a dual-role host a running agent runtime is never
@@ -1309,6 +1383,44 @@ pub fn may_coexist(
         ));
     }
     hostroles::check_disjoint(core::slice::from_ref(&agent.data_dir), &server.state_roots)
+}
+
+/// The first line of `systemctl --version` (`None`: it did not run).
+fn systemd_version() -> Option<String> {
+    let o = Command::new("systemctl")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    text.lines().next().map(str::to_owned)
+}
+
+/// The oldest systemd with `Type=exec` (R6-5).
+const TYPE_EXEC_SYSTEMD: u32 = 240;
+
+/// R6-5: the units use `Type=exec`, so systemd must be at least
+/// [`TYPE_EXEC_SYSTEMD`]; `first_line` is `systemctl --version`'s
+/// (`systemd 255 (255.4-1ubuntu8)`).
+///
+/// # Errors
+/// An older or unknown systemd, before anything is written.
+fn type_exec_supported(first_line: Option<&str>) -> Result<(), String> {
+    let version = first_line
+        .and_then(|l| l.strip_prefix("systemd "))
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|v| v.parse::<u32>().ok());
+    let why = match version {
+        Some(v) if v >= TYPE_EXEC_SYSTEMD => return Ok(()),
+        Some(v) => format!("systemd {v} is older than {TYPE_EXEC_SYSTEMD}"),
+        None => "the systemd version is unknown (`systemctl --version`)".to_owned(),
+    };
+    Err(format!(
+        "{why}: install-service renders Type=exec units (a binary that cannot start fails \
+         its unit's start job, so a failed restart is reported) and needs systemd \
+         {TYPE_EXEC_SYSTEMD} or later: nothing was changed. Upgrade systemd, or adapt the \
+         units `rustkube install-service --print` shows"
+    ))
 }
 
 /// What [`install`] did with the agent's runtime unit.
@@ -1973,7 +2085,7 @@ mod tests {
             "[Unit]",
             "After=network-online.target",
             "[Service]",
-            "Type=simple",
+            "Type=exec",
             "EnvironmentFile=-/etc/rustkube/rustkube.env",
             "ExecStart=/usr/local/bin/rustkube server",
             "Restart=always",
@@ -2679,6 +2791,8 @@ mod tests {
     /// A host for [`colocation::Probe`]: files and processes' argv by pid.
     #[derive(Default)]
     struct TestProbe {
+        /// Paths that are not executable files (any other is).
+        noexec: Vec<PathBuf>,
         files: std::collections::BTreeMap<PathBuf, String>,
         cmdlines: std::collections::BTreeMap<u32, Vec<String>>,
     }
@@ -2698,6 +2812,9 @@ mod tests {
         }
         fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
             self.cmdlines.get(&pid).cloned()
+        }
+        fn executable(&self, p: &Path) -> bool {
+            !self.noexec.iter().any(|n| n == p)
         }
     }
 
@@ -3316,6 +3433,112 @@ mod tests {
             dual_check(&roles, &agent_mode, &silent, bin),
             Ok(Some(SERVER_UNIT))
         );
+    }
+
+    /// F-324 R6-5, both orders: the peer the install restarts must be able
+    /// to start again. A voter running /opt/old/rustkube that lost its
+    /// execute bit, or one inside a role's tree, refuses an agent install
+    /// from /opt/new/rustkube before any write; so does an agent (or its
+    /// runtime's executable or `--launch` binary) for a server install.
+    /// The incoming binary replacing the peer's path is not refused.
+    #[test]
+    fn a_peer_that_could_not_start_again_is_refused() {
+        let old = Path::new("/opt/old/rustkube");
+        let new = Path::new("/opt/new/rustkube");
+        let agent_mode = Mode::Agent(join("https://10.0.0.5:6443"));
+        let mut roles = running_dual(&render(&agent_mode, new, true).unwrap()[1].1);
+        roles.server = Some(hostroles::unit_settings(&[format!(
+            "[Service]\nEnvironmentFile=-{ENV_FILE}\nExecStart={} server\n",
+            old.display()
+        )]));
+        let noexec = TestProbe {
+            noexec: vec![old.to_path_buf()],
+            ..TestProbe::default()
+        };
+        let e = dual_check(&roles, &agent_mode, &noexec, new).unwrap_err();
+        assert!(
+            e.contains("rustkube.service runs /opt/old/rustkube")
+                && e.contains("not an executable regular file")
+                && e.contains("keeps running"),
+            "{e}"
+        );
+        let fine = TestProbe::default();
+        assert_eq!(
+            dual_check(&roles, &agent_mode, &fine, new),
+            Ok(Some(SERVER_UNIT))
+        );
+        // The staged install replaces the voter's own path: not refused.
+        assert_eq!(
+            dual_check(&roles, &agent_mode, &noexec, old),
+            Ok(Some(SERVER_UNIT))
+        );
+        let mut inside = roles.clone();
+        inside.server = Some(hostroles::unit_settings(&[format!(
+            "[Service]\nEnvironmentFile=-{ENV_FILE}\nExecStart={VOTER_DATA}/rustkube server\n",
+            VOTER_DATA = colocation::VOTER_DATA_DIR
+        )]));
+        let e = dual_check(&inside, &agent_mode, &fine, new).unwrap_err();
+        assert!(e.contains("is, holds or lies in /var/lib/rustkube"), "{e}");
+        // Reversed: the agent from /opt/old, the incoming server /opt/new.
+        let mut reversed = running_dual(&render(&agent_mode, old, true).unwrap()[1].1);
+        let e = dual_check(&reversed, &Mode::Server, &noexec, new).unwrap_err();
+        assert!(
+            e.contains("rustkube-agent.service runs /opt/old/rustkube"),
+            "{e}"
+        );
+        // The runtime unit (stopped: an agent restart starts it) too.
+        let rt_fragment = Path::new(DEFAULT_UNIT_DIR).join(AGENT_RT_UNIT);
+        reversed = running_dual(&render(&agent_mode, new, true).unwrap()[1].1);
+        reversed.units.push(hostroles::UnitState {
+            name: AGENT_RT_UNIT.to_owned(),
+            loaded: true,
+            fragment: Some(rt_fragment.clone()),
+            ..hostroles::UnitState::default()
+        });
+        reversed.agent_rt = true;
+        let mut probe = TestProbe {
+            noexec: vec![old.to_path_buf()],
+            ..TestProbe::default()
+        };
+        probe.files.insert(
+            rt_fragment,
+            render(&agent_mode, old, true).unwrap()[0].1.clone(),
+        );
+        let e = dual_check(&reversed, &Mode::Server, &probe, new).unwrap_err();
+        assert!(
+            e.contains("rustkube-agent-rt.service runs /opt/old/rustkube"),
+            "{e}"
+        );
+    }
+
+    /// R6-5: `Type=exec` needs systemd 240; older or unknown is refused.
+    #[test]
+    fn type_exec_needs_systemd_240() {
+        type_exec_supported(Some("systemd 255 (255.4-1ubuntu8)")).unwrap();
+        type_exec_supported(Some("systemd 240")).unwrap();
+        for line in [
+            Some("systemd 239 (239-78.el8)"),
+            Some("something else"),
+            None,
+        ] {
+            let e = type_exec_supported(line).unwrap_err();
+            assert!(
+                e.contains("240") && e.contains("nothing was changed"),
+                "{e}"
+            );
+        }
+        for (_, unit) in render(
+            &Mode::Agent(join("https://cp:6443")),
+            Path::new(DEFAULT_BIN),
+            true,
+        )
+        .unwrap()
+        .into_iter()
+        .chain(render(&Mode::Server, Path::new(DEFAULT_BIN), true).unwrap())
+        {
+            assert!(unit.lines().any(|l| l == "Type=exec"), "{unit}");
+            assert!(!unit.contains("Type=simple"), "{unit}");
+        }
     }
 
     /// F-324 R6-6: adding the server beside the actual rc16 worker pair
