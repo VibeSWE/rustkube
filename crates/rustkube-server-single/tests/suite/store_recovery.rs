@@ -1847,6 +1847,29 @@ async fn rc16fa_01_damaged_interior_wal_frame_refuses_startup_without_writing() 
     );
 }
 
+/// Makes the captured image exactly "SIGKILL right after the frame at `target` became
+/// durable": frames a background server writer (leases, status) appended after it, between
+/// the target create's 201 and the kill, are zeroed, so every run damages the same layout
+/// instead of racing that writer. A reachable state: the kill could have landed before
+/// those writes; nothing they wrote outside the WAL is read back by these fixtures, and a
+/// checkpoint past the target would surface as a floor refusal, not a silent pass.
+fn drop_frames_after(img: &mut [u8], frames: &mut Vec<(usize, usize)>, target: usize, what: &str) {
+    let at = frames
+        .iter()
+        .position(|f| f.0 == target)
+        .expect("target frame");
+    let Some(&(start, _)) = frames.get(at + 1) else {
+        return;
+    };
+    let end = frames.last().map_or(start, |&(o, l)| o + l);
+    println!(
+        "HARNESS: zeroed {} background frame(s) written after {what} ({start}..{end})",
+        frames.len() - at - 1
+    );
+    img[start..end].fill(0);
+    frames.truncate(at + 1);
+}
+
 /// Verification only (wal-proof workflow, never lands): the RC16FA-01 known residual. The newest
 /// segment's LAST frame (the third acknowledged ConfigMap, no valid successor) is damaged after a
 /// `SIGKILL`; recovery still treats it as a torn tail and truncates there, so the restart reaches
@@ -1909,6 +1932,7 @@ async fn rc16fa_01_residual_last_frame(torn: bool) {
         .iter()
         .find(|(o, l)| img[*o..*o + *l].windows(needle.len()).any(|w| w == needle))
         .expect("cm-3 frame in the newest segment");
+    drop_frames_after(&mut img, &mut frames, last, "cm-3");
     assert_eq!(
         frames.last().map(|f| f.0),
         Some(last),
@@ -2054,6 +2078,8 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
             .unwrap_or_else(|| panic!("cm-{i} frame in the newest segment"))
     };
     let pos: Vec<usize> = (1..=6).map(idx).collect();
+    let cm6 = frames[pos[5]].0;
+    drop_frames_after(&mut img, &mut frames, cm6, "cm-6");
     assert_eq!(pos[5], frames.len() - 1, "cm-6 is the newest segment's last frame (frames {})", frames.len());
     let crc = |img: &mut Vec<u8>, i: usize| {
         let (o, _) = frames[pos[i - 1]];
@@ -2319,6 +2345,12 @@ async fn rc16fa_01_r3_torn_write_into_recycled_slot_truncates() {
         off += flen;
     }
     let needle = b"walr3-acked-final-2";
+    let target = frames
+        .iter()
+        .find(|(o, l)| img[*o..*o + *l].windows(needle.len()).any(|w| w == needle))
+        .map(|f| f.0)
+        .expect("final-2 frame in the active segment");
+    drop_frames_after(&mut img, &mut frames, target, "final-2");
     let (o, l) = *frames.last().expect("frames in the active segment");
     let at_n = img[o..o + l].windows(needle.len()).position(|w| w == needle).expect("final-2 is the last frame");
     let mut from = o + at_n + 5;
