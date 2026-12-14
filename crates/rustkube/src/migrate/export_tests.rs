@@ -965,10 +965,10 @@ fn every_resource_uses_its_first_matching_target_encryption_rule() {
         serde_json::from_slice::<Value>(&cr_plain).unwrap()["spec"]["color"],
         "teal"
     );
-    // No rule selects CRDs: plaintext.
+    // No rule selects CRDs: plaintext, in upstream's v1beta1 JSON storage form.
     assert!(
         get("/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com")
-            .starts_with(b"k8s\0")
+            .starts_with(b"{")
     );
 
     // verify-export enforces the recorded prefixes: a manifest claiming
