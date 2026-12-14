@@ -64,7 +64,7 @@ fn imported(root: &Path, name: &str, p: &Path) -> Result<Vec<(String, Value)>, S
     }
     let (_, m) = entries(&open_imported(&dd));
     Ok(m.into_iter()
-        .filter(|(k, _)| k.starts_with("/registry/example.com/"))
+        .filter(|(k, _)| k.starts_with("/registry/crds/example.com/"))
         .map(|(k, e)| (k, serde_json::from_slice(&e.value).unwrap()))
         .collect())
 }
