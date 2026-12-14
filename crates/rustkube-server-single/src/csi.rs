@@ -508,19 +508,28 @@ impl LocalCsi {
 
 type Backend = GatedBackend<HybridBackend<CsiRegistryBackend>>;
 
+/// Extra mount points merged into the volume manager's mount table:
+/// test drivers that cannot mount unprivileged report what they "mounted"
+/// here, so restart / reboot semantics are exercised through the shipped
+/// stack. Never set in production.
+#[doc(hidden)]
+pub type ExtraMountPoints = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
+
 /// Mount table of the volume manager: the kernel's (external drivers'
 /// real mounts and the built-in driver's binds), plus the built-in
 /// driver's symlink publications (which are not kernel mounts).
-struct NodeMounts(LocalDriver);
+struct NodeMounts(LocalDriver, Option<ExtraMountPoints>);
 
 impl MountInfoSource for NodeMounts {
     fn snapshot(&self) -> io::Result<MountTable> {
-        let kernel = ProcSelfMountInfo.snapshot()?;
+        let mut table = ProcSelfMountInfo.snapshot()?;
         if self.0.publish_mode() == PublishMode::Symlink {
-            Ok(kernel.with_mount_points(self.0.publications()))
-        } else {
-            Ok(kernel)
+            table = table.with_mount_points(self.0.publications());
         }
+        if let Some(extra) = &self.1 {
+            table = table.with_mount_points(extra());
+        }
+        Ok(table)
     }
 }
 
@@ -532,6 +541,17 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// Optional parts of a node CSI stack (`NodeCsi::start_inner`).
+#[derive(Default)]
+struct Wiring {
+    /// `CSINode` publication of registered drivers.
+    hook: Option<Arc<dyn RegistrationHook>>,
+    /// Operation-time re-derivation through the API ([`crate::csi_gate`]).
+    resolver: Option<Arc<dyn OpResolver>>,
+    /// Test-only extra mount points ([`ExtraMountPoints`]).
+    extra: Option<ExtraMountPoints>,
 }
 
 /// The node's CSI stack (see the module docs).
@@ -550,6 +570,10 @@ pub struct NodeCsi {
     root: PathBuf,
     /// Pods published through `manager` by this process.
     known: Mutex<BTreeSet<String>>,
+    /// Whether the volume manager's actual state was rebuilt from the
+    /// journals and the mount table (done before the first publish or
+    /// teardown).
+    reconstructed: Mutex<bool>,
     /// Operation-time re-validation of PV publications
     /// ([`crate::csi_gate`]).
     gate: Arc<Gate>,
@@ -625,7 +649,7 @@ pub fn expand_outcome(
 /// `CSIDriver.spec.fsGroupPolicy` (upstream default
 /// `ReadWriteOnceWithFSType` when empty or unknown), or the adopted
 /// `local` PV's [`LOCAL_VOLUME_FS_GROUP_POLICY`].
-fn fs_group_policy(policy: &str) -> FsGroupPolicy {
+pub(crate) fn fs_group_policy(policy: &str) -> FsGroupPolicy {
     match policy {
         "None" => FsGroupPolicy::None,
         "File" => FsGroupPolicy::File,
@@ -635,7 +659,7 @@ fn fs_group_policy(policy: &str) -> FsGroupPolicy {
 }
 
 /// Upstream `hasReadWriteOnce` over the PV's whole `accessModes` list.
-fn has_read_write_once(modes: &[String]) -> bool {
+pub(crate) fn has_read_write_once(modes: &[String]) -> bool {
     modes
         .iter()
         .any(|m| m == "ReadWriteOnce" || m == "ReadWriteOncePod")
@@ -739,8 +763,7 @@ impl NodeCsi {
             plugins_dir,
             node_name,
             CsiPluginRegistry::new(),
-            None,
-            None,
+            Wiring::default(),
         )
     }
 
@@ -764,6 +787,34 @@ impl NodeCsi {
         S: KvStore + 'static,
         S::Watch: 'static,
     {
+        Self::start_with_driver_synced_mounts(
+            driver,
+            csi_root,
+            plugins_dir,
+            node_name,
+            loopback,
+            None,
+        )
+    }
+
+    /// [`Self::start_with_driver_synced`] whose mount table also lists
+    /// `extra` (tests only, see [`ExtraMountPoints`]).
+    ///
+    /// # Errors
+    /// As [`Self::start_with_driver_synced`].
+    #[doc(hidden)]
+    pub fn start_with_driver_synced_mounts<S>(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        loopback: AuditingLoopback<S>,
+        extra: Option<ExtraMountPoints>,
+    ) -> Result<Self, String>
+    where
+        S: KvStore + 'static,
+        S::Watch: 'static,
+    {
         let registry = CsiPluginRegistry::new();
         let resolver: Arc<dyn OpResolver> =
             Arc::new(ApiResolver::new(loopback.clone(), node_name)?);
@@ -774,8 +825,11 @@ impl NodeCsi {
             plugins_dir,
             node_name,
             registry,
-            Some(sync.hook()),
-            Some(resolver),
+            Wiring {
+                hook: Some(sync.hook()),
+                resolver: Some(resolver),
+                extra,
+            },
         )?;
         let task = csi.runtime.spawn(sync.run());
         *csi.csi_node_sync
@@ -790,9 +844,13 @@ impl NodeCsi {
         plugins_dir: &Path,
         node_name: &str,
         registry: CsiPluginRegistry,
-        hook: Option<Arc<dyn RegistrationHook>>,
-        resolver: Option<Arc<dyn OpResolver>>,
+        wiring: Wiring,
     ) -> Result<Self, String> {
+        let Wiring {
+            hook,
+            resolver,
+            extra,
+        } = wiring;
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|e| format!("the CSI volume manager needs a Tokio runtime: {e}"))?;
         for dir in [csi_root, plugins_dir] {
@@ -806,7 +864,7 @@ impl NodeCsi {
         let manager = VolumeManager::new(
             VolumeManagerConfig::new(csi_root, node_name),
             backend,
-            Arc::new(NodeMounts(driver.clone())),
+            Arc::new(NodeMounts(driver.clone(), extra)),
         )
         .map_err(|e| format!("start the CSI volume manager: {e}"))?;
         let watcher = {
@@ -828,6 +886,7 @@ impl NodeCsi {
             plugins_dir: plugins_dir.to_path_buf(),
             runtime,
             known: Mutex::new(BTreeSet::new()),
+            reconstructed: Mutex::new(false),
             gate,
             fs_group_warned: Mutex::new(BTreeSet::new()),
             timeout: CSI_OPERATION_TIMEOUT,
@@ -900,6 +959,49 @@ impl NodeCsi {
 
     fn known(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Rebuilds the volume manager's actual state from the pod / global
+    /// journals and the live mount table once, before the first publish or
+    /// teardown (upstream kubelet volume reconstruction): a publication
+    /// still mounted after a server restart is known as published (never
+    /// set up or re-owned again), one lost to a reboot is re-published, and
+    /// every pre-restart consumer of a stage, re-added by the kubelet or
+    /// not, counts as a holder. Reconstructed publications are only torn
+    /// down once the kubelet removes their pod
+    /// ([`VolumeManager::remove_pod`]), never because a pod was not
+    /// re-added (yet).
+    ///
+    /// # Errors
+    /// The mount table could not be read (retried by the next call).
+    fn ensure_reconstructed(&self) -> Result<(), Error> {
+        let mut done = self
+            .reconstructed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *done {
+            return Ok(());
+        }
+        let report = self
+            .runtime
+            .block_on(self.manager.reconstruct())
+            .map_err(|e| vol_err("CSI volume reconstruction", e))?;
+        crate::log::info(
+            "csi",
+            "volumes_reconstructed",
+            format!(
+                "staged={} uncertain_stages={} published={} uncertain_publications={} \
+                 leaked_mounts={} unresolved_mounts={}",
+                report.staged,
+                report.uncertain_stages,
+                report.published,
+                report.uncertain_publications,
+                report.leaked_mounts.len(),
+                report.unresolved_mounts.len(),
+            ),
+        );
+        *done = true;
+        Ok(())
     }
 
     /// Unpublishes what the built-in driver still has published for the
@@ -982,13 +1084,16 @@ impl CsiVolumeHost for NodeCsi {
         volumes: &[(&str, &CsiVolume)],
     ) -> Result<BTreeMap<String, PathBuf>, Error> {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
+        self.ensure_reconstructed()?;
         let pod = pod_volumes(&uid, pod_uid, volumes);
-        for (_, v) in volumes {
-            self.gate.register(v);
-        }
-        self.manager
-            .add_pod(&pod)
+        let previous = self
+            .gate
+            .register(pod_uid, volumes)
             .map_err(|e| vol_err("CSI volumes", e))?;
+        if let Err(e) = self.manager.add_pod(&pod) {
+            self.gate.restore(pod_uid, previous);
+            return Err(vol_err("CSI volumes", e));
+        }
         self.known().insert(pod_uid.to_owned());
         self.runtime
             .block_on(
@@ -1012,7 +1117,10 @@ impl CsiVolumeHost for NodeCsi {
 
     fn unpublish(&self, pod_uid: &str) -> Result<(), Error> {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
-        if self.known().contains(pod_uid) {
+        self.ensure_reconstructed()?;
+        // Also a pod known only from reconstruction (published before a
+        // restart, never re-added): the manager releases it now.
+        if self.known().contains(pod_uid) || self.manager.pod_has_actual_volumes(&uid) {
             self.manager.remove_pod(&uid);
             let torn = self.runtime.block_on(
                 self.manager
@@ -1026,6 +1134,7 @@ impl CsiVolumeHost for NodeCsi {
             }
             self.known().remove(pod_uid);
         }
+        self.gate.retire(pod_uid);
         let prefix = format!("{pod_uid}/");
         self.fs_group_warned
             .lock()
