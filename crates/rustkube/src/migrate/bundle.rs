@@ -95,7 +95,7 @@ struct Items {
 /// list or item `resourceVersion`, and on an item newer than its `List`'s snapshot.
 /// A JSON value parsed like [`Value`], except that an object with a repeated key is an
 /// error instead of keeping the last occurrence.
-struct Strict(Value);
+pub(super) struct Strict(pub(super) Value);
 
 impl<'de> Deserialize<'de> for Strict {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
