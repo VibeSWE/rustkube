@@ -922,8 +922,8 @@ async fn owner_reference_is_reconciled_and_413_is_permanent() {
 /// into the `csi.volume.kubernetes.io/nodeid` annotation, as
 /// `system:node:<node>` through the real Node authorizer and
 /// `NodeRestriction`; a label collision or a restricted label is refused
-/// with nothing of it written; a pass re-adds a registered driver's removed
-/// label; a deregistration drops the annotation entry (the annotation with
+/// with nothing of it written; a label an admin removed stays removed
+/// until the driver registers again (F-321-A2-2); a deregistration drops the annotation entry (the annotation with
 /// its last entry) and keeps the topology labels, as upstream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn topology_labels_and_node_id_annotation_follow_registration() {
@@ -1014,14 +1014,19 @@ async fn topology_labels_and_node_id_annotation_follow_registration() {
     assert!(!node_ids(&n).contains_key("restricted.csi.example.com"));
     assert!(!names(&csi_node(r).await.unwrap()).contains("restricted.csi.example.com"));
 
-    // 5. F-321 r6: a registered driver's labels follow the registry: one an
-    //    admin removed is added again by the next pass.
+    // 5. F-321-A2-2: a label an admin removed is never re-added by a pass
+    //    (upstream writes labels at registration only); the driver's next
+    //    registration (as after a restart) adds it again.
     admin_patch_node(
         r,
         serde_json::json!({"metadata": {"labels": {HP_KEY: null}}}),
     )
     .await;
     pass_ok(&sync).await;
+    assert_eq!(label(&node(r).await.unwrap(), HP_KEY), None, "not re-added");
+    sync.before_commit(Arc::new(hp.clone()))
+        .await
+        .expect("re-registration");
     assert_eq!(
         label(&node(r).await.unwrap(), HP_KEY).as_deref(),
         Some(NODE)
