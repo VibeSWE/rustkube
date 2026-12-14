@@ -656,10 +656,16 @@ fn export_conversion_failure_is_mandatory() {
         }
         assert_eq!(r.len(), 1, "{levels}: {r:#?}");
         assert_eq!(r[0].key, key);
-        if r[0].reason.contains("cannot convert to upstream storage") {
-            assert!(r[0].mandatory, "{levels}: {r:#?}");
-            conversion_failures += 1;
+        if r[0].reason.starts_with("invalid CustomResourceDefinition") {
+            continue; // too deep for validation: not this test's case
         }
+        // Valid and compiled, so the conversion failed: mandatory, labelled.
+        assert!(r[0].mandatory, "{levels}: {r:#?}");
+        assert!(
+            r[0].reason.contains("cannot convert to upstream storage"),
+            "{levels}: {r:#?}"
+        );
+        conversion_failures += 1;
     }
     assert!(conversion_failures > 0, "no depth reached the conversion");
 }
