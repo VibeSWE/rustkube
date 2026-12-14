@@ -10,10 +10,6 @@
 //! pick a backend in the active-endpoint set, which numgen already covers.
 
 #![allow(clippy::panic, clippy::unwrap_used)]
-#![expect(
-    dead_code,
-    reason = "RC16FC-07-R8: the dispatch oracle agreement test (next slice) drives it"
-)]
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;

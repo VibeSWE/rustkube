@@ -29,6 +29,9 @@ use rk_proxy_nft::{
 #[path = "suite/nft_eval.rs"]
 mod nft_eval;
 
+#[path = "suite/dispatch_oracle.rs"]
+mod dispatch_oracle;
+
 /// R5 P1-2: a restarted (or same-owner restoring) applier must adopt the
 /// owner marker of the live table it resumes — any other pre-existing table
 /// is refused as foreign.
