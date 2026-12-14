@@ -57,7 +57,9 @@ fn config_map_volume() -> v1::Volume {
         name: "cfg".to_owned(),
         volume_source: v1::VolumeSource {
             config_map: Some(Box::new(v1::ConfigMapVolumeSource {
-                name: "app-config".to_owned(),
+                local_object_reference: v1::LocalObjectReference {
+                    name: "app-config".to_owned(),
+                },
                 ..v1::ConfigMapVolumeSource::default()
             })),
             ..v1::VolumeSource::default()

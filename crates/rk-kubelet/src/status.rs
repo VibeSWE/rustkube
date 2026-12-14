@@ -1540,6 +1540,9 @@ pub struct StatusManager<C> {
     writes: std::sync::atomic::AtomicU64,
     local: Mutex<HashMap<String, LocalStatus>>,
     publish_wake: tokio::sync::Notify,
+    /// Serializes deliveries (upstream: one status-manager goroutine
+    /// syncs), so an older version can never land after a newer one.
+    deliver: tokio::sync::Mutex<()>,
 }
 
 impl<C: RkClient> StatusManager<C> {
@@ -1554,6 +1557,7 @@ impl<C: RkClient> StatusManager<C> {
             writes: std::sync::atomic::AtomicU64::new(0),
             local: Mutex::new(HashMap::new()),
             publish_wake: tokio::sync::Notify::new(),
+            deliver: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1663,6 +1667,10 @@ impl<C: RkClient> StatusManager<C> {
     /// # Errors
     /// The delivery failed; it stays queued and is retried with back-off.
     pub async fn publish(&self, uid: &str) -> Result<StatusWrite> {
+        // Held across the read of the latest version and its write: a
+        // concurrent delivery finishes first, then this one sends what is
+        // latest by then.
+        let _serial = self.deliver.lock().await;
         let (pod, status, version, owns) = {
             let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(e) = local.get(uid) else {
