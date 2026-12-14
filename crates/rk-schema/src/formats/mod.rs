@@ -52,9 +52,8 @@
 //! `k8s.io/utils/net.ParseIPSloppy`/`ParseCIDRSloppy`, `net.ParseMAC` and
 //! `url.ParseRequestURI` are in `net`; `net/mail.ParseAddress` is in `mail`.
 //! `src/formats/tests.rs` checks them against a corpus labelled by upstream's
-//! own validator. The one source of drift is the Unicode tables behind
-//! `\p{L}`/`\p{S}` in `hostname` (Go 1.26 ships Unicode 15, the `regex`
-//! crate a later version): characters assigned after Unicode 15 can differ.
+//! own validator. `hostname`'s `\p{L}`/`\p{S}` are Go 1.26's Unicode 15
+//! tables (`unicode15`), not the `regex` crate's later ones.
 //!
 //! # Type decisions follow the kept format
 //!
@@ -83,6 +82,7 @@
 mod mail;
 mod net;
 mod text;
+mod unicode15;
 
 /// Recognized OpenAPI v3 `format` values (upstream `supportedVersionedFormats`
 /// plus the numeric hints).
