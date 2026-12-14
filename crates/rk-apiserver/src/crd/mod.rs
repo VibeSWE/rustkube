@@ -912,7 +912,9 @@ where
         crd.metadata
             .finalizers
             .retain(|f| f != rk_crd::CLEANUP_FINALIZER);
-        let _ = self.crd_write(crd, UpdateMode::Main).await?;
+        // Upstream `crd_finalizer.go:172-173`: `UpdateStatus`, so the
+        // spec (and its defaults) is never re-validated on the way out.
+        let _ = self.crd_write(crd, UpdateMode::Status).await?;
         Ok(true)
     }
 

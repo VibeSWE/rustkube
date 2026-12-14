@@ -428,14 +428,28 @@ pub fn compile_version(
 }
 
 /// Validates and compiles one version under `admission`: Strict for a create
-/// or a changed schema, Stored for a persisted one (F-320 ratcheting; the
-/// upgrade/rollback boundary is on [`SchemaAdmission`]).
-#[allow(clippy::too_many_lines)]
+/// or a changed schema, Unchanged for an update leaving it as it was, Stored
+/// for a persisted one (F-320 ratcheting; the upgrade/rollback boundary is
+/// on [`SchemaAdmission`]).
 pub fn compile_version_as(
     v: &CustomResourceDefinitionVersion,
     path: &FieldPath,
     errs: &mut ErrorList,
     admission: SchemaAdmission,
+) -> Option<CompiledVersion> {
+    compile_version_with(v, path, errs, admission, true)
+}
+
+/// [`compile_version_as`] with upstream's `requirePrunedDefaults` given
+/// (an update lifts it when the old object already has an unpruned
+/// default, [`old_has_unpruned_defaults`]).
+#[allow(clippy::too_many_lines)]
+pub fn compile_version_with(
+    v: &CustomResourceDefinitionVersion,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+    admission: SchemaAdmission,
+    require_pruned_defaults: bool,
 ) -> Option<CompiledVersion> {
     let before = errs.len();
     let schema_path = path.child("schema").child("openAPIV3Schema");
@@ -553,6 +567,7 @@ pub fn compile_version_as(
                     label_selector_path: s.label_selector_path.clone(),
                 }),
                 printer_columns: column_specs,
+                require_pruned_defaults,
             };
             // Upstream serves a pruned deep copy of every default
             // (`customresource_handler.go:667-684`, `PruneDefaults`, F-320
@@ -627,6 +642,43 @@ fn condition_true(crd: &CustomResourceDefinition, t: &str) -> bool {
         .unwrap_or_default()
         .iter()
         .any(|c| c.type_ == t && c.status == "True")
+}
+
+/// Upstream `requirePrunedDefaults(old)` inverted: whether any version of
+/// the stored `old` object has a default [`CompiledSchema::prune_defaults`]
+/// would change (`schemaHasUnprunedDefaults`; a version that does not
+/// compile counts as none, as upstream ignores its error).
+#[must_use]
+pub fn old_has_unpruned_defaults(old: &CustomResourceDefinition) -> bool {
+    old.spec
+        .versions
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|v| {
+            let Some(props) = v
+                .schema
+                .as_ref()
+                .and_then(|s| s.open_api_v3_schema.as_deref())
+            else {
+                return false;
+            };
+            let mut decoded = props.clone();
+            crate::semantic::decode_values_like_go(&mut decoded);
+            let mut raw = Vec::with_capacity(1024);
+            if rk_wire::encode_json(&decoded, &mut raw).is_err() {
+                return false;
+            }
+            let Ok(p) = JsonSchemaProps::from_json(&raw) else {
+                return false;
+            };
+            let opts = CompileOptions {
+                admission: SchemaAdmission::Stored,
+                ..CompileOptions::default()
+            };
+            CompiledSchema::compile_with_options(&p, &opts)
+                .is_ok_and(|s| s.has_unpruned_defaults(&mut crate::meta_coerce::coerce_object_meta))
+        })
 }
 
 /// Compiles a (previously validated or persisted) CRD with

@@ -210,6 +210,7 @@ mod tests {
                 json_path: r#".status.conditions[?(@.type=="Ready")].status"#.to_owned(),
                 priority: 0,
             }],
+            require_pruned_defaults: true,
         };
         let schema = CompiledSchema::compile_with_options(
             &JsonSchemaProps::from_json_str(
