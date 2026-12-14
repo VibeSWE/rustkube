@@ -229,6 +229,9 @@ struct Faults {
     barrier: AtomicBool,
     /// Likewise the next `csinodes` creation (once past the script).
     create_barrier: AtomicBool,
+    /// What the held `csinodes` creation answered (its object: the garbage
+    /// collector may delete it right after).
+    held_created: Mutex<Option<RawObject>>,
     /// Likewise the next `nodes/status` patch.
     node_barrier: AtomicBool,
     barrier_arrived: tokio::sync::Notify,
@@ -245,6 +248,8 @@ struct Faults {
     late_landed: tokio::sync::Notify,
     /// HTTP status codes failing the next `csinodes` `GET`s.
     get_script: Mutex<VecDeque<i32>>,
+    /// Likewise the next `nodes` `GET`s.
+    node_get_script: Mutex<VecDeque<i32>>,
 }
 
 fn status_error(code: i32, reason: &str) -> ClientError {
@@ -283,6 +288,22 @@ impl Faults {
     fn next_get_scripted(&self) -> Option<ClientError> {
         let code = self
             .get_script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()?;
+        Some(status_error(code, "InternalError"))
+    }
+
+    fn fail_next_node_get_with(&self, code: i32) {
+        self.node_get_script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(code);
+    }
+
+    fn next_node_get_scripted(&self) -> Option<ClientError> {
+        let code = self
+            .node_get_script
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front()?;
@@ -414,10 +435,10 @@ impl<C: RkClient + Clone + Send + Sync + 'static> RkClient for Racing<C> {
         target: &ObjectRef,
         opts: &GetOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        let scripted = if target.gvr.resource == "csinodes" {
-            self.faults.next_get_scripted()
-        } else {
-            None
+        let scripted = match target.gvr.resource.as_str() {
+            "csinodes" => self.faults.next_get_scripted(),
+            "nodes" => self.faults.next_node_get_scripted(),
+            _ => None,
         };
         let get = self.inner.get(ctx, target, opts);
         async move {
@@ -455,14 +476,26 @@ impl<C: RkClient + Clone + Send + Sync + 'static> RkClient for Racing<C> {
                     return Err(e);
                 }
                 if self.faults.create_barrier.swap(false, Ordering::SeqCst) {
-                    let (inner, ctx, collection, opts) = (
+                    let (inner, ctx, collection, opts, faults) = (
                         self.inner.clone(),
                         ctx.clone(),
                         collection.clone(),
                         opts.clone(),
+                        Arc::clone(&self.faults),
                     );
+                    // Recorded by the held task itself: its caller may be
+                    // gone by the time it lands.
                     return self
-                        .held(async move { inner.create(&ctx, &collection, body, &opts).await })
+                        .held(async move {
+                            let created = inner.create(&ctx, &collection, body, &opts).await;
+                            if let Ok(obj) = &created {
+                                *faults
+                                    .held_created
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner) = Some(obj.clone());
+                            }
+                            created
+                        })
                         .await;
                 }
             }
@@ -805,10 +838,12 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
     assert!(!st.is_transient(), "{st:?}");
     assert_eq!(faults.writes(), writes, "no write");
 
-    // 6. Before the start-up fence a pass removes nothing: the failed
-    //    attempt's nodeid entry and the racing writers' entries stay.
+    // 6. Before the start-up fence a pass prunes only what this process
+    //    knows is absent (F-321 r7, R6-1): the failed attempt's nodeid
+    //    entry goes, the racing writers' entries (never registered here)
+    //    stay.
     pass_ok(&sync).await;
-    assert!(node_ids(&node(r).await.unwrap()).contains_key(B));
+    assert!(!node_ids(&node(r).await.unwrap()).contains_key(B));
     assert_eq!(csi_node(r).await.unwrap().spec, before.spec);
 
     // 7. Past the fence the pass converges to the registry: entries of
@@ -1570,9 +1605,12 @@ async fn r5_2_a_failed_first_pass_never_adopts_a_replacement() {
     handle.shutdown().await.unwrap();
 }
 
-/// F-321-A2-4-R5-3: a removal answered with an uncertain `504` that commits
-/// only after the same driver registered again (its hook found nothing to
-/// write) unpublishes it; the next pass publishes it again.
+/// F-321-A2-4-R5-3 / R6-4: a removal answered with an uncertain `504`,
+/// then the same driver registered again (its hook finds nothing else to
+/// write): the hook fences the removal before acknowledging (a guarded
+/// write moves the `CSINode` past the removal's revision), so once the
+/// delayed request reaches the apiserver it is refused and the
+/// acknowledged driver stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r5_3_a_stale_removal_is_repaired_by_the_next_pass() {
     const X: &str = "x.csi.example.com";
@@ -1594,10 +1632,13 @@ async fn r5_3_a_stale_removal_is_repaired_by_the_next_pass() {
     tokio::time::timeout(Duration::from_secs(30), faults.late_landed.notified())
         .await
         .expect("the late removal completed");
-    assert!(faults.landed_ok.load(Ordering::SeqCst), "it landed");
     assert!(
-        !names(&csi_node(r).await.unwrap()).contains(X),
-        "unpublished"
+        !faults.landed_ok.load(Ordering::SeqCst),
+        "the late removal is refused"
+    );
+    assert!(
+        names(&csi_node(r).await.unwrap()).contains(X),
+        "the acknowledged driver stays"
     );
     let _errors = Box::pin(sync.pass()).await;
     Box::pin(assert_converged(r, NODE, &registry, &[BUILTIN])).await;
@@ -1643,9 +1684,10 @@ async fn r5_4_a_creation_landing_late_is_reconciled() {
     handle.shutdown().await.unwrap();
 }
 
-/// F-321-A2-4-R5-5: a `CSINode` write of a previous process (answered `504`,
-/// committed only after the restart, the new process's first pass done)
-/// is removed by the new process's next pass; the re-registered `y` stays.
+/// F-321-A2-4-R5-5 / R6-5: a `CSINode` write of a previous process
+/// (answered `504`, reaching the apiserver only after the restart and the
+/// new process's first passes) is refused: the new process fenced both
+/// objects before acknowledging; the re-registered `y` stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r5_5_a_late_write_of_a_previous_process_is_reconciled() {
     const X: &str = "x.csi.example.com";
@@ -1672,8 +1714,11 @@ async fn r5_5_a_late_write_of_a_previous_process_is_reconciled() {
     tokio::time::timeout(Duration::from_secs(30), old_faults.late_landed.notified())
         .await
         .expect("the late write completed");
-    assert!(old_faults.landed_ok.load(Ordering::SeqCst), "it landed");
-    assert!(names(&csi_node(r).await.unwrap()).contains(X));
+    assert!(
+        !old_faults.landed_ok.load(Ordering::SeqCst),
+        "the previous process's write is refused"
+    );
+    assert!(!names(&csi_node(r).await.unwrap()).contains(X));
     let _errors = Box::pin(sync.pass()).await;
     Box::pin(assert_converged(r, NODE, &registry, &[BUILTIN])).await;
 
@@ -1833,42 +1878,37 @@ async fn r5_9_a_csinode_of_an_earlier_node_is_never_adopted() {
     faults.create_barrier.store(true, Ordering::SeqCst);
     let hook = sync.before_commit(Arc::new(registered(X, "x-1", None, &[])));
     cancel_at_barrier(&faults, hook).await;
-    let old_uid = node_named(r, OTHER).await.unwrap().metadata.uid;
-    r.delete_typed::<Kube<Node>>(
-        &admin(),
-        NamespaceScope::Cluster,
-        OTHER,
-        &DeleteOptions::default(),
-    )
-    .await
-    .expect("delete the Node");
-    r.create_typed(
-        &admin(),
-        &Kube::new(Node {
-            metadata: rk_api_meta::ObjectMeta {
-                name: OTHER.to_owned(),
-                ..rk_api_meta::ObjectMeta::default()
-            },
-            ..Node::default()
-        }),
-        &CreateOptions::default(),
-    )
-    .await
-    .expect("recreate the Node");
-    let new_uid = node_named(r, OTHER).await.unwrap().metadata.uid;
-    assert_ne!(old_uid, new_uid);
-    let _landed = release_held(&faults).await;
+    let (old_uid, new_uid) = Box::pin(recreate_node(r, OTHER)).await;
+    assert!(release_held(&faults).await, "the held creation landed");
+    let held = faults
+        .held_created
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .expect("the held creation answered its object");
+    let stale = Kube::<CSINode>::decode(&held.body)
+        .expect("decode the late CSINode")
+        .0;
+    assert!(
+        stale
+            .metadata
+            .owner_references
+            .iter()
+            .any(|o| o.kind == "Node" && o.uid == old_uid),
+        "created for the earlier Node: {:?}",
+        stale.metadata.owner_references
+    );
     registry.register(registered("y.csi.example.com", "y-1", None, &[]));
     let _errors = Box::pin(sync.pass()).await;
     Box::pin(assert_converged(r, OTHER, &registry, &[])).await;
     let c = csi_node_named(r, OTHER).await.expect("CSINode");
+    assert_ne!(c.metadata.uid, stale.metadata.uid, "replaced, not adopted");
+    let refs = &c.metadata.owner_references;
+    assert!(!refs.is_empty(), "owned");
     assert!(
-        c.metadata
-            .owner_references
-            .iter()
-            .all(|o| o.kind != "Node" || o.uid == new_uid),
-        "owned by the current Node only: {:?}",
-        c.metadata.owner_references
+        refs.iter().all(|o| o.kind != "Node" || o.uid == new_uid)
+            && refs.iter().any(|o| o.kind == "Node" && o.uid == new_uid),
+        "owned by the current Node only: {refs:?}"
     );
 
     handle.shutdown().await.unwrap();
@@ -1896,4 +1936,98 @@ async fn held_writes_landing_after_cancellation_converge_to_the_registry() {
     }
 
     handle.shutdown().await.unwrap();
+}
+
+/// F-321-A2-4-R4-1: a registration of a deregistered driver that fails at
+/// its first read, with no registration after it, never strands the older
+/// registration: one pass later neither object lists the driver. Two
+/// first reads: the `Node` `GET` (the attempt's first read of all), and
+/// the first `CSINode` `GET` (after its `Node` step) of an attempt queued
+/// behind the older removal's held `CSINode` write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_1_a_failed_first_read_never_strands_an_older_removal() {
+    for node_read in [true, false] {
+        Box::pin(failed_first_read_after_a_removal(node_read)).await;
+    }
+}
+
+async fn failed_first_read_after_a_removal(node_read: bool) {
+    const X: &str = "x.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, faults, registry, sync) = Box::pin(converged_with_y(dir.path())).await;
+    let r = &remote;
+    let x1 = registered(X, "x-1", None, &[]);
+    Box::pin(register(&sync, &registry, &x1))
+        .await
+        .expect("register x-1");
+    assert!(registry.deregister(X, None));
+    let attempt = Arc::new(registered(X, "x-3", None, &[]));
+    let st = if node_read {
+        faults.fail_next_node_get_with(500);
+        sync.before_commit(attempt).await
+    } else {
+        faults.barrier.store(true, Ordering::SeqCst);
+        let older = tokio::spawn({
+            let sync = sync.clone();
+            async move { Box::pin(sync.pass()).await.len() }
+        });
+        tokio::time::timeout(Duration::from_secs(5), faults.barrier_arrived.notified())
+            .await
+            .expect("the older removal is held");
+        let hook = tokio::spawn({
+            let sync = sync.clone();
+            async move { sync.before_commit(attempt).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        faults.fail_next_csinode_get_with(500);
+        assert!(release_held(&faults).await, "the older removal landed");
+        let _older = older.await.unwrap();
+        hook.await.unwrap()
+    }
+    .expect_err("the attempt fails at its first read");
+    assert!(st.is_transient(), "{st:?}");
+    let _errors = Box::pin(sync.pass()).await;
+    let n = node(r).await.unwrap();
+    assert!(
+        !node_ids(&n).contains_key(X),
+        "no nodeid entry of the driver (node_read={node_read})"
+    );
+    let c = csi_node(r).await.unwrap();
+    assert!(
+        !names(&c).contains(X),
+        "no CSINode entry of the driver (node_read={node_read})"
+    );
+    Box::pin(assert_converged(r, NODE, &registry, &[BUILTIN])).await;
+
+    handle.shutdown().await.unwrap();
+}
+
+/// Deletes `Node/<name>` and creates it again (a new UID); returns the old
+/// and the new UID.
+async fn recreate_node(r: &RemoteClient, name: &str) -> (String, String) {
+    let old_uid = node_named(r, name).await.expect("Node").metadata.uid;
+    r.delete_typed::<Kube<Node>>(
+        &admin(),
+        NamespaceScope::Cluster,
+        name,
+        &DeleteOptions::default(),
+    )
+    .await
+    .expect("delete the Node");
+    r.create_typed(
+        &admin(),
+        &Kube::new(Node {
+            metadata: rk_api_meta::ObjectMeta {
+                name: name.to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            ..Node::default()
+        }),
+        &CreateOptions::default(),
+    )
+    .await
+    .expect("recreate the Node");
+    let new_uid = node_named(r, name).await.expect("Node").metadata.uid;
+    assert_ne!(old_uid, new_uid);
+    (old_uid, new_uid)
 }
