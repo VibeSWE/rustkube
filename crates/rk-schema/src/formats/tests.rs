@@ -2,12 +2,13 @@
 //!
 //! `f333_formats_golden_{a,b}.tsv` is the differential corpus (`a`: chosen
 //! edge cases and the int-or-string arm, `b`: seeded mutations of them).
-//! Every line is
-//! `<ok>\t<int-or-string>\t<format JSON>\t<value JSON>`, where `ok` is what
-//! upstream's own `validation.NewSchemaValidator` + `ValidateCustomResource`
-//! (apiextensions-apiserver v0.37.3 built with Go 1.26, the toolchain of
-//! v1.37.3) returned for `{"type":"string","format":F}` (or
-//! `{"x-kubernetes-int-or-string":true,"format":F}`) and that value.
+//! Every line is `<ok>\t<schema>\t<format JSON>\t<value JSON>`, where `ok`
+//! is what upstream's own `validation.NewSchemaValidator` +
+//! `ValidateCustomResource` (apiextensions-apiserver v0.37.3 built with Go
+//! 1.26, the toolchain of v1.37.3) returned for that value under
+//! `{"type":"string","format":F}` (schema `0` or `s`),
+//! `{"x-kubernetes-int-or-string":true,"format":F}` (`1` or `u`) or
+//! `{"x-kubernetes-preserve-unknown-fields":true,"format":F}` (`p`).
 
 use std::collections::HashMap;
 
@@ -15,17 +16,19 @@ use rk_dyndoc::DynDoc;
 
 use super::{FormatKind, is_unrecognized_format};
 use crate::compile::CompiledSchema;
+use crate::error::ValidationErrorKind;
 
 const GOLDEN: [&str; 2] = [
     include_str!("../../tests/fixtures/f333_formats_golden_a.tsv"),
     include_str!("../../tests/fixtures/f333_formats_golden_b.tsv"),
 ];
 
-fn schema(union: bool, fmt_json: &str) -> CompiledSchema {
-    let node = if union {
-        format!(r#"{{"x-kubernetes-int-or-string":true,"format":{fmt_json}}}"#)
-    } else {
-        format!(r#"{{"type":"string","format":{fmt_json}}}"#)
+/// The golden corpus' schema column.
+fn schema(kind: &str, fmt_json: &str) -> CompiledSchema {
+    let node = match kind {
+        "1" | "u" => format!(r#"{{"x-kubernetes-int-or-string":true,"format":{fmt_json}}}"#),
+        "p" => format!(r#"{{"x-kubernetes-preserve-unknown-fields":true,"format":{fmt_json}}}"#),
+        _ => format!(r#"{{"type":"string","format":{fmt_json}}}"#),
     };
     CompiledSchema::from_json_str(&format!(
         r#"{{"type":"object","properties":{{"v":{node}}}}}"#
@@ -35,7 +38,7 @@ fn schema(union: bool, fmt_json: &str) -> CompiledSchema {
 
 #[test]
 fn f333_formats_match_upstream_golden_corpus() {
-    let mut schemas: HashMap<(bool, String), CompiledSchema> = HashMap::new();
+    let mut schemas: HashMap<(String, String), CompiledSchema> = HashMap::new();
     let mut mismatches = Vec::new();
     let mut cases = 0usize;
     for line in GOLDEN
@@ -44,22 +47,21 @@ fn f333_formats_match_upstream_golden_corpus() {
         .filter(|l| !l.is_empty())
     {
         let mut cols = line.splitn(4, '\t');
-        let (Some(ok), Some(union), Some(fmt), Some(value)) =
+        let (Some(ok), Some(kind), Some(fmt), Some(value)) =
             (cols.next(), cols.next(), cols.next(), cols.next())
         else {
             mismatches.push(format!("malformed golden line {line:?}"));
             continue;
         };
-        let union = union == "1";
         let schema = schemas
-            .entry((union, fmt.to_owned()))
-            .or_insert_with(|| schema(union, fmt));
+            .entry((kind.to_owned(), fmt.to_owned()))
+            .or_insert_with(|| schema(kind, fmt));
         let doc = DynDoc::parse_str(&format!(r#"{{"v":{value}}}"#)).expect("golden value parses");
         let errs = schema.validate(&doc);
         cases += 1;
         if errs.is_empty() != (ok == "1") {
             mismatches.push(format!(
-                "format {fmt} union={union} value {value}: upstream ok={ok}, rk errors {errs:?}"
+                "format {fmt} schema={kind} value {value}: upstream ok={ok}, rk errors {errs:?}"
             ));
         }
     }
@@ -105,7 +107,7 @@ fn f333_format_names_normalize_like_upstream() {
 
 #[test]
 fn f333_error_quotes_the_format_as_written() {
-    let s = schema(false, r#""d-a-t-e""#);
+    let s = schema("s", r#""d-a-t-e""#);
     let errs = s.validate(&DynDoc::parse_str(r#"{"v":"2026-13-01"}"#).expect("p"));
     let msg = errs.iter().map(ToString::to_string).collect::<Vec<_>>();
     assert_eq!(
@@ -116,7 +118,7 @@ fn f333_error_quotes_the_format_as_written() {
 
 #[test]
 fn f333_union_integer_arm_skips_string_formats() {
-    let s = schema(true, r#""date""#);
+    let s = schema("u", r#""date""#);
     assert!(
         s.validate(&DynDoc::parse_str(r#"{"v":5}"#).expect("p"))
             .is_empty()
@@ -147,4 +149,207 @@ fn f333_unchanged_invalid_values_ratchet_on_update() {
     assert_eq!(s.validate_update(&changed, &old).len(), 1);
     let fixed = DynDoc::parse_str(r#"{"host":"example.com","n":2}"#).expect("p");
     assert!(s.validate_update(&fixed, &old).is_empty());
+}
+
+/// F-333 audit2 A2-06/A2-07: a format error is `FieldValueTypeInvalid` and
+/// quotes like Go `%q` (`\a`, not Rust's `\u{7}`).
+#[test]
+fn f333_r2_format_errors_are_type_invalid_and_go_quoted() {
+    let s = schema("s", r#""hostname""#);
+    let errs = s.validate(&DynDoc::parse_str(r#"{"v":"a\u0007b"}"#).expect("p"));
+    let got: Vec<_> = errs
+        .iter()
+        .map(|e| (e.kind, e.field.as_str(), e.detail.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [(
+            ValidationErrorKind::TypeInvalid,
+            "v",
+            r#"Invalid value: "a\ab": v in body must be of type hostname: "a\ab""#
+        )]
+    );
+    assert_eq!(
+        errs.iter()
+            .map(|e| e.to_status_cause().reason)
+            .collect::<Vec<_>>(),
+        ["FieldValueTypeInvalid"]
+    );
+}
+
+/// F-333 audit2 A2-04: the kept format drives the type check
+/// (`validate/type.go:157-167`); messages are upstream's (oracle output).
+#[test]
+fn f333_r2_kept_format_type_decisions() {
+    let string_node = schema("s", r#""hostname""#);
+    assert!(
+        string_node
+            .validate(&DynDoc::parse_str(r#"{"v":[1]}"#).expect("p"))
+            .is_empty()
+    );
+    let stripped = schema("s", r#""custom-x""#);
+    assert_eq!(
+        stripped
+            .validate(&DynDoc::parse_str(r#"{"v":[1]}"#).expect("p"))
+            .len(),
+        1
+    );
+    let untyped = schema("p", r#""hostname""#);
+    for (value, data_format) in [
+        ("true", ""),
+        ("{}", ""),
+        ("5", "int64"),
+        ("2.5", "float64"),
+        ("9223372036854775808", "float64"),
+    ] {
+        let errs = untyped.validate(&DynDoc::parse_str(&format!(r#"{{"v":{value}}}"#)).expect("p"));
+        let got: Vec<_> = errs.iter().map(|e| (e.kind, e.detail.clone())).collect();
+        assert_eq!(
+            got,
+            [(
+                ValidationErrorKind::TypeInvalid,
+                format!(
+                    r#"Invalid value: "{data_format}": v in body must be of type hostname: "{data_format}""#
+                )
+            )],
+            "{value}"
+        );
+    }
+    for ok in [r#""example.com""#, "[1]", "null"] {
+        assert!(
+            untyped
+                .validate(&DynDoc::parse_str(&format!(r#"{{"v":{ok}}}"#)).expect("p"))
+                .is_empty(),
+            "{ok}"
+        );
+    }
+}
+
+/// F-333 audit2 A2-02: persisted values skip format checks only.
+#[test]
+fn f333_r2_persisted_values_skip_only_format_checks() {
+    let s = CompiledSchema::from_json_str(
+        r#"{"type":"object","properties":{"host":{"type":"string","format":"hostname"},
+            "free":{"x-kubernetes-preserve-unknown-fields":true,"format":"date"},
+            "n":{"type":"integer","maximum":3}}}"#,
+    )
+    .expect("schema");
+    let doc = DynDoc::parse_str(r#"{"host":"a b","free":true,"n":1}"#).expect("p");
+    assert_eq!(s.validate(&doc).len(), 2);
+    assert!(s.validate_persisted(&doc).is_empty());
+    let other = DynDoc::parse_str(r#"{"host":5,"n":4}"#).expect("p");
+    assert_eq!(
+        s.validate_persisted(&other).len(),
+        2,
+        "types and bounds stay"
+    );
+}
+
+/// F-333 audit2 A2-03/A2-06: a `/status` write validates only `status`,
+/// from the status node: the cause field is `status.<path>` and the message
+/// names the path below `status` (`customresource/validator.go:111-113`).
+#[test]
+fn f333_r2_status_property_validation_starts_at_status() {
+    let s = CompiledSchema::from_json_str(
+        r#"{"type":"object","properties":{
+            "metadata":{"type":"object","properties":{"name":{"type":"string","format":"k8s-short-name"}}},
+            "spec":{"type":"object","properties":{"host":{"type":"string","format":"hostname"}}},
+            "status":{"type":"object","properties":{"host":{"type":"string","format":"hostname"},
+                "inner":{"type":"object","properties":{"host":{"type":"string","format":"hostname"}}}}}}}"#,
+    )
+    .expect("schema");
+    let old = DynDoc::parse_str(r#"{"metadata":{"name":"a.b"},"spec":{"host":"x y"}}"#).expect("p");
+    let new = DynDoc::parse_str(
+        r#"{"metadata":{"name":"a.b"},"spec":{"host":"x y"},"status":{"host":"a b","inner":{"host":"c d"}}}"#,
+    )
+    .expect("p");
+    let errs = s.validate_update_property("status", &new, Some(&old));
+    let got: Vec<_> = errs
+        .iter()
+        .map(|e| (e.kind, e.field.as_str(), e.detail.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                ValidationErrorKind::TypeInvalid,
+                "status.host",
+                r#"Invalid value: "a b": host in body must be of type hostname: "a b""#
+            ),
+            (
+                ValidationErrorKind::TypeInvalid,
+                "status.inner.host",
+                r#"Invalid value: "c d": inner.host in body must be of type hostname: "c d""#
+            ),
+        ]
+    );
+    // Unchanged status values ratchet; no status, no errors.
+    assert!(
+        s.validate_update_property("status", &new, Some(&new))
+            .is_empty()
+    );
+    assert!(
+        s.validate_update_property("status", &old, Some(&old))
+            .is_empty()
+    );
+    // The whole-object update keeps the old dotted name (ratcheted) ...
+    let relabeled = DynDoc::parse_str(
+        r#"{"metadata":{"name":"a.b","labels":{"x":"y"}},"spec":{"host":"x y"}}"#,
+    )
+    .expect("p");
+    assert!(s.validate_update(&relabeled, &old).is_empty());
+    // ... and rejects a new invalid one.
+    let renamed =
+        DynDoc::parse_str(r#"{"metadata":{"name":"c.d"},"spec":{"host":"x y"}}"#).expect("p");
+    let errs = s.validate_update(&renamed, &old);
+    assert!(errs.iter().any(|e| e.field == "metadata.name"), "{errs:?}");
+}
+
+/// F-333 audit2 A2-01: a default is format-checked when it is admitted
+/// (Strict, and Unchanged: an API update validates the defaults of its
+/// unchanged versions too, F-320 audit2 R5-3), never when a persisted CRD
+/// is compiled (Stored).
+#[test]
+fn f333_r2_defaults_are_format_checked_only_on_admission() {
+    use rk_api_meta::validation::{FieldErrorType, FieldPath};
+
+    use crate::compile::{CompileOptions, SchemaAdmission};
+    use crate::props::JsonSchemaProps;
+    let props = JsonSchemaProps::from_json_str(
+        r#"{"type":"object","properties":{"spec":{"type":"object","properties":{
+            "host":{"type":"string","format":"hostname","default":"a b"}}}}}"#,
+    )
+    .expect("props");
+    // Compilation never validates defaults (F-320 r7); create and update
+    // admission run `validate_defaults`, whose raw kube-openapi formats
+    // refuse the default with `FieldValueTypeInvalid`.
+    for admission in [
+        SchemaAdmission::Strict,
+        SchemaAdmission::Unchanged,
+        SchemaAdmission::Stored,
+    ] {
+        let opts = CompileOptions {
+            admission,
+            ..CompileOptions::default()
+        };
+        let s = CompiledSchema::compile_with_options(&props, &opts).expect("compiles");
+        let errs = s.validate_defaults(
+            &FieldPath::new("s"),
+            true,
+            &mut crate::SchemaOnly,
+            1_000_000,
+        );
+        assert!(
+            errs.iter().any(|e| e.type_ == FieldErrorType::TypeInvalid
+                && e.field == "s.properties[spec].properties[host].default"
+                && e.detail.contains("must be of type hostname")),
+            "{errs:?}"
+        );
+    }
+    assert!(SchemaAdmission::Strict.validates_defaults());
+    assert!(SchemaAdmission::Unchanged.validates_defaults());
+    assert!(
+        !SchemaAdmission::Stored.validates_defaults(),
+        "a stored default is kept"
+    );
 }
