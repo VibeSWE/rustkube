@@ -1,0 +1,41 @@
+# DO-NOT-LAND: early check of the reworked UDP slice (RC16FC-07 r4).
+name: rc17-keep-dataplane-r4-wip
+on:
+  push:
+    branches: [t3/rc17-restart-keep-dataplane-r4-wip]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, rk-proxy-nft, rk-proxy-model, rk-proxy, rk-proxy-ebpf]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci && sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: fmt + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked -p rk-proxy-model -p rk-proxy-nft -p rk-proxy -p rk-proxy-ebpf -p rk-netpol-nft --no-deps --all-targets -j 2 -- -D warnings
+      - name: tests
+        if: matrix.leg != 'lint'
+        run: cargo nextest run --locked -p ${{ matrix.leg }} --no-fail-fast -j 2 --build-jobs 2
