@@ -50,6 +50,20 @@
 //! keeps its stricter anti-hijack default and only relaxes it per node,
 //! by explicit operator binding.
 //!
+//! **Restart vs. replacement.** The adoption is not repeatable with a NEW
+//! key: once its request is issued, another request's certificate (until
+//! CSR garbage collection, [`CsrControllerConfig::completed_ttl`], 1 h) and
+//! then the adoption's durable claim (until the issued certificate's
+//! `notAfter`: the server's `--kubelet-cert-ttl-secs`, default 24 h, plus
+//! [`CLAIM_SLACK`] while unsigned) deny every other key — bound token or
+//! not. A RESTARTED agent keeps its key: its enrollment (request + key) is
+//! persisted under its `--data-dir` before submission, so an interrupted
+//! join resumes the same request and gets that exact certificate back
+//! ([`recoverable_certificate`]). A REPLACED agent (data dir wiped, e.g.
+//! `rustkube uninstall` without `--keep-data`) waits out that window.
+//! Every HA voter must carry the same token lines (the voter that serves
+//! the agent's CSR `create` stamps the binding), each re-read at restart.
+//!
 //! # Node-identity claims ([`acquire_claim`])
 //!
 //! BEFORE a bootstrap request is approved, the controller atomically
