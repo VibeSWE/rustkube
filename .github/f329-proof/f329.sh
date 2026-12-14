@@ -63,6 +63,10 @@
 #   f329_r9_native_v1_crd_exports_as_upstream_stores  (r9, [F-329-A2-2]) a v1 CRD created on RustKube after the import (+ a
 #                                         CR) is exported: K3s serves it Established with exact values, and etcd holds it
 #                                         with the apiVersion and key layout K3s uses for its own CRDs
+#   f329_r11_crd_value_v1beta1_webhook_port_float_exit6  ([F-329-A2-R6-3]) a v1beta1 webhook-conversion CRD in etcd whose service
+#                                         port is the raw token 9443.0: mandatory reject, --skip-rejects and plain refused (exit 6);
+#                                         control f329_r11_crd_value_v1beta1_webhook_port_integer_control (port 9443) not rejected
+#   f329_r11_bundle_crd_undotted_group_name_exit6[_skip_rejects]  ([F-329-A2-R6-1]) bundle CRD things.example (group example): exit 6
 #   r15_k3s_established_crd_imports_and_serves  (r11, [F-329], carried from the integrity pair) a fresh K3s (etcd) with an
 #                                         Established CRD crates.r15.example.com + Crate c1: import --skip-rejects exits 0,
 #                                         no reject names crates, a reopened server serves c1 with the K3s uid
@@ -91,8 +95,10 @@ declare -A TAG=([f329_bigint_exact_import_export]="[F-329-A2-1]" [f329_r9_decima
   [f329_undecodable_crd_mandatory_reject]="[F-329-A2-R4-2]" [f329_empty_crd_value_mandatory_reject]="[F-329-A2-R4-2]"
   [f329_crd_value_missing_brace_mandatory_reject]="[F-329-A2-R4-2]" [f329_r6_crd_key_invalid_utf8_exit6]="[F-329-A2-R4-2]"
   [f329_r6_leased_crd_key_exit6]="[F-329-A2-R4-2]"
-  [f329_r11_crd_value_duplicate_json_member_exit6]="[F-329-R11-TBD]" [f329_r11_bundle_crd_duplicate_json_member_exit6]="[F-329-R11-TBD]"
-  [f329_r11_bundle_crd_duplicate_json_member_exit6_skip_rejects]="[F-329-R11-TBD]"
+  [f329_r11_crd_value_duplicate_json_member_exit6]="[F-329-A2-R6-4]" [f329_r11_bundle_crd_duplicate_json_member_exit6]="[F-329-A2-R6-4]"
+  [f329_r11_bundle_crd_duplicate_json_member_exit6_skip_rejects]="[F-329-A2-R6-4]"
+  [f329_r11_crd_value_v1beta1_webhook_port_float_exit6]="[F-329-A2-R6-3]" [f329_r11_bundle_crd_undotted_group_name_exit6]="[F-329-A2-R6-1]"
+  [f329_r11_bundle_crd_undotted_group_name_exit6_skip_rejects]="[F-329-A2-R6-1]"
   [r15_k3s_established_crd_imports_and_serves]="[F-329]" [r15_03b_checkpointed_copy_control_imported]="[F-329]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
@@ -238,8 +244,16 @@ line = json.dumps(v1crd("gadgets.f329b.example.com", False, "25"))
 assert line.count('"scope": "Namespaced"') == 1
 with open(os.path.join(d, "dup-member.json"), "w") as f:
     f.write("\n".join([json.dumps(ns), line.replace('"scope": "Namespaced"', '"scope": "Namespaced", "scope": "Cluster"'), json.dumps(cr), json.dumps(cm)]))
+# r11 (A2-R6-1): a v1 CRD named things.example (group "example": not a dotted DNS-1123 group) + its CR + unrelated ConfigMap
+tn = {"plural": "things", "singular": "thing", "kind": "Thing", "listKind": "ThingList"}
+tcrd = v1crd("things.example", False, "26"); tcrd["spec"]["group"] = "example"; tcrd["spec"]["names"] = tn
+tcrd["status"] = dict(est, acceptedNames=tn)
+tcr = {"apiVersion": "example/v1", "kind": "Thing", "metadata": {"name": "t1", "namespace": "f329b", "uid": "e2000000-0000-4000-8000-000000000002",
+       "resourceVersion": "42", "creationTimestamp": "2026-01-02T03:04:05Z", "generation": 1}, "spec": {"size": 1}}
+with open(os.path.join(d, "undotted-group.json"), "w") as f:
+    f.write("\n".join(json.dumps(x) for x in [ns, tcrd, tcr, cm]))
 PY
-for v in malformed beta-item duplicate list-untyped dup-member; do
+for v in malformed beta-item duplicate list-untyped dup-member undotted-group; do
   for m in plain skip-rejects; do
     extra=(); sfx=; [ "$m" = skip-rejects ] && { extra=(--skip-rejects); sfx=_skip_rejects; }
     src=$W/r5/$v.json; dd=$W/r5-dd-$v-$m; before=$(sha256sum "$src" | cut -c1-64)
@@ -262,6 +276,8 @@ print("rejects: " + ("; ".join("{}[{}]".format(x.get("key", "?"), "mandatory" if
                  what="the same CRD twice with different content (pruning, then preserveUnknownFields=true) + a CR + unrelated ConfigMap ($m): want exit 3 \"corrupt\" (coordinator r9 ruling: the integrity corruption class, not a source reject)" ;;
       dup-member) cn=f329_r11_bundle_crd_duplicate_json_member_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
                  what="one v1 CRD object carrying a duplicate JSON member (spec.scope twice) + its CR + unrelated ConfigMap ($m): want exit 6 (r11: any duplicate member inside a CRD object is a mandatory reject)" ;;
+      undotted-group) cn=f329_r11_bundle_crd_undotted_group_name_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
+                 what="v1 CRD metadata.name things.example (spec.group example: not a dotted DNS-1123 group) + its Thing CR + unrelated ConfigMap ($m): want exit 6 (r11 A2-R6-1: rk-crd identity rules are mandatory)" ;;
       list-untyped) cn=f329_r6_bundle_untyped_list_nonpruning_crd_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
                  what="apiextensions.k8s.io/v1 CustomResourceDefinitionList whose item omits apiVersion/kind, holding a preserveUnknownFields=true CRD + its CR + unrelated ConfigMap ($m): want exit 6" ;;
     esac
@@ -511,7 +527,15 @@ if kind == "dupmem":   # r11: an otherwise valid v1 CRD whose spec carries "scop
                    "versions": [{"name": "v1", "served": True, "storage": True,
                                  "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}]}}
     body = json.dumps(v1, separators=(",", ":")).replace('"scope":"Namespaced"', '"scope":"Namespaced","scope":"Cluster"', 1)
-value = {"undec": body[: len(body) // 2], "empty": "", "noopen": body[1:], "badutf": body, "leased": body, "dupmem": body}[kind]
+if kind in ("fport", "iport"):   # r11 (A2-R6-3): v1beta1 webhook conversion, service port 9443.0 (raw float token) / 9443 (control)
+    b = json.loads(body); b["spec"]["preserveUnknownFields"] = False
+    b["spec"]["conversion"] = {"strategy": "Webhook", "conversionReviewVersions": ["v1"],
+                               "webhookClientConfig": {"service": {"namespace": ns, "name": "f329-conv", "path": "/convert", "port": 9443}}}
+    body = json.dumps(b, separators=(",", ":"))
+    assert body.count('"port":9443}') == 1
+    if kind == "fport": body = body.replace('"port":9443}', '"port":9443.0}')
+value = {"undec": body[: len(body) // 2], "empty": "", "noopen": body[1:], "badutf": body, "leased": body, "dupmem": body,
+         "fport": body, "iport": body}[kind]
 open(crdf, "w").write(value)
 cr = {"apiVersion": "f329.example.com/v1", "kind": Kind,
       "metadata": {"name": kind + "-1", "namespace": ns, "uid": "f329-" + kind + "-cr", "creationTimestamp": "2026-12-14T00:00:00Z"},
@@ -533,7 +557,7 @@ PY
   [ -n "$lid" ] && { ec lease revoke "$lid" >>"$O/etcdctl.err" 2>&1 || true; }
   [ -z "$(ec get "$ck" --keys-only 2>/dev/null)" ] && [ -z "$(ec get "$rk" --keys-only 2>/dev/null)" ] || die "bad $kind keys could not be removed from the clean source"
 }
-for kind in undec empty noopen badutf leased dupmem; do bad_inject "$kind"; done
+for kind in undec empty noopen badutf leased dupmem fport iport; do bad_inject "$kind"; done
 BIG_SRC=$(bigvals "$K3S_KC"); note "bigints source (K3s API): $BIG_SRC"
 DEC_SRC=$(decvals "$K3S_KC"); note "decimals source (K3s API, raw): $DEC_SRC"
 STORED_SRC=$(stored bigints.f329big.example.com); note "K3s stores its own CRD (bigints) as: $STORED_SRC"
@@ -583,8 +607,9 @@ fi
 
 log "[5b] bad CRD value snapshots: mandatory reject, --skip-rejects refused, nothing written"
 declare -A BAD_CASE=([undec]=f329_undecodable_crd_mandatory_reject [empty]=f329_empty_crd_value_mandatory_reject [noopen]=f329_crd_value_missing_brace_mandatory_reject
-  [badutf]=f329_r6_crd_key_invalid_utf8_exit6 [leased]=f329_r6_leased_crd_key_exit6 [dupmem]=f329_r11_crd_value_duplicate_json_member_exit6)
-for kind in undec empty noopen badutf leased dupmem; do
+  [badutf]=f329_r6_crd_key_invalid_utf8_exit6 [leased]=f329_r6_leased_crd_key_exit6 [dupmem]=f329_r11_crd_value_duplicate_json_member_exit6
+  [fport]=f329_r11_crd_value_v1beta1_webhook_port_float_exit6)
+for kind in undec empty noopen badutf leased dupmem fport; do
   cn=${BAD_CASE[$kind]}; snap=${BAD_SNAP[$kind]:-}
   if [ -z "$snap" ]; then case_line "$cn" FAIL "setup: ${BAD_WHY[$kind]:-no snapshot}"; continue; fi
   urc=0; "$B/rustkube" migrate import-snapshot "$snap" --precheck -o json >"$O/bad-$kind-precheck.json" 2>"$O/bad-$kind-precheck.err" || urc=$?
@@ -598,7 +623,7 @@ ok = len(c) == 1 and c[0].get("mandatory") is True
 print("ok" if ok else "bad", len(r), "; ".join(x.get("key", "?").rsplit("/", 2)[-2] + "/" + x.get("key", "?").rsplit("/", 1)[-1] + " mandatory=" + str(x.get("mandatory")) + ": " + x.get("reason", "")[:140] for x in r)[:600] or "no reject")' "$UJ" "$kind")
   read -r uok un udesc <<<"$uv"
   why="--precheck rc=$urc, rejects $un: $udesc; --skip-rejects import rc=$usr, written: ${uwritten:-nothing}; stderr: $(tail -c 160 "$O/bad-$kind-precheck.err" | tr '\n' ' ')"
-  if [ "$kind" = badutf ] || [ "$kind" = leased ] || [ "$kind" = dupmem ]; then
+  if [ "$kind" = badutf ] || [ "$kind" = leased ] || [ "$kind" = dupmem ] || [ "$kind" = fport ]; then
     upl=0; "$B/rustkube" migrate import-snapshot "$snap" --data-dir "$W/bad-$kind-plain" -o json >"$O/bad-$kind-plain.json" 2>&1 || upl=$?
     uwritten+=$(find "$W/bad-$kind-plain" -mindepth 1 2>/dev/null | head -n 3 | tr '\n' ' ' || true)
     why+="; plain import rc=$upl"
@@ -607,6 +632,17 @@ print("ok" if ok else "bad", len(r), "; ".join(x.get("key", "?").rsplit("/", 2)[
   if [ "$uok" = ok ] && [ "$urc" != 0 ] && [ "$usr" != 0 ] && [ -z "$uwritten" ]; then case_line "$cn" PASS "$why"
   else case_line "$cn" FAIL "$why (want ${kind}s.f329.example.com as a mandatory reject; --skip-rejects refused, nothing written)"; fi
 done
+# r11 control for A2-R6-3: the same v1beta1 webhook CRD with an integer port 9443 is not rejected
+if [ -n "${BAD_SNAP[iport]:-}" ]; then
+  irc=0; "$B/rustkube" migrate import-snapshot "${BAD_SNAP[iport]}" --precheck -o json >"$O/bad-iport-precheck.json" 2>"$O/bad-iport-precheck.err" || irc=$?
+  IPJ=$(lastjson "$O/bad-iport-precheck.json"); [ "$IPJ" != "{}" ] || IPJ=$(lastjson "$O/bad-iport-precheck.err")
+  ipr=$(python3 -I -c 'import json, sys
+r = json.loads(sys.argv[1]).get("rejects") or []
+c = [x.get("reason", "")[:160] for x in r if "/iports.f329.example.com" in x.get("key", "")]
+print(len(c), "; ".join(c) or "none")' "$IPJ" 2>/dev/null || echo "? unreadable")
+  why="v1beta1 webhook-conversion CRD, service port 9443 (integer): --precheck rc=$irc, rejects naming iports: $ipr"
+  if [ "${ipr%% *}" = 0 ]; then case_line f329_r11_crd_value_v1beta1_webhook_port_integer_control PASS "$why"; else case_line f329_r11_crd_value_v1beta1_webhook_port_integer_control FAIL "$why"; fi
+else case_line f329_r11_crd_value_v1beta1_webhook_port_integer_control FAIL "setup: ${BAD_WHY[iport]:-no snapshot}"; fi
 
 log "[6] serve on RustKube (server, no agent) and kubectl get"
 # K3s defaults: the imported Service ClusterIPs live in 10.43.0.0/16 (RustKube refuses to serve them outside --service-cidr)
