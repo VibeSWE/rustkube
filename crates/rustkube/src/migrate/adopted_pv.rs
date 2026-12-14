@@ -1,5 +1,6 @@
 //! RC16FA-11 (r11): the import-time record of every adopted
-//! `rancher.io/local-path` PersistentVolume.
+//! `rancher.io/local-path` PersistentVolume, and the rollback export built
+//! from it.
 //!
 //! Import keeps an adopted local-path PV in its K3s source form (the kubelet
 //! adopts it in memory), and writes next to it, in the same import
@@ -7,19 +8,33 @@
 //! value plus the PV's name, uid, claimRef uid and pinned node. The record
 //! lives in RustKube's server-private key space: no API resource owns it (it
 //! is never served or listed), import skips it from foreign sources and
-//! carries it from RustKube ones, and export never writes it to K3s. It is
-//! the only trustworthy source of the PV's rollback form: the live PV may
-//! have been recreated or changed since.
+//! carries it from RustKube ones, and export never writes it to K3s.
 //!
-//! A store imported before this record existed has none. That is
-//! deliberate: no production store predates it (the first cutover imports
-//! fresh with this build).
+//! Rollback derives every exported local PV from API state alone. An adopted
+//! PV goes back to K3s as the ORIGINAL object its record holds, only while
+//! the live PV still is that object ([`check_live`]: everything but status,
+//! the ownership-handoff annotation and server bookkeeping must be equal);
+//! anything else refuses the export. The exported form is a `Retain`
+//! `hostPath` of type `Directory` ([`export_original`]), so K3s's kubelet
+//! refuses to mount it when the directory is missing on its node instead of
+//! creating an empty one.
+//!
+//! A store imported before this record existed has none, so its adopted PVs
+//! refuse the export with a hint naming the cause. That is deliberate: no
+//! production store predates it (the first cutover imports fresh with this
+//! build), and a PV without its recorded original has no trustworthy rollback
+//! form.
 
+use std::collections::BTreeMap;
+
+use rk_apiserver::ApiKind;
 use rk_apiserver::kind::types::PersistentVolume;
+use rk_csi_local::local_path::OWNERSHIP_HANDOFF_ANNOTATION;
 use serde_json::{Map, Value};
 
 use super::export_convert::{
-    LOCAL_PATH_PROVISIONER, PROVISIONED_BY_ANNOTATION, single_hostname_node,
+    ConvertedLocalPv, LOCAL_PATH_PROVISIONER, PROVISIONED_BY_ANNOTATION, check_local_path_identity,
+    single_hostname_node, storage_opts,
 };
 use super::plan::decode_typed;
 
@@ -153,6 +168,190 @@ fn claim_uid(pv: &PersistentVolume) -> &str {
     pv.spec.claim_ref.as_ref().map_or("", |c| c.uid.as_str())
 }
 
+/// Checks that the live adopted PV `live` still is the object `rec` recorded
+/// at import: same name, uid, claimRef uid and node pin, and every other
+/// field equal except `status`, the [`OWNERSHIP_HANDOFF_ANNOTATION`] and the
+/// server's bookkeeping (`resourceVersion`, `managedFields`).
+///
+/// # Errors
+/// The first difference, naming the PV and the field.
+pub(crate) fn check_live(rec: &AdoptedPvRecord, live: &PersistentVolume) -> Result<(), String> {
+    let name = &rec.name;
+    let pinned = single_hostname_node(live).unwrap_or_default();
+    for (field, now, then) in [
+        ("metadata.name", live.metadata.name.as_str(), name.as_str()),
+        ("metadata.uid", live.metadata.uid.as_str(), rec.uid.as_str()),
+        ("spec.claimRef.uid", claim_uid(live), rec.claim_uid.as_str()),
+        ("node pin", pinned.as_str(), rec.node.as_str()),
+    ] {
+        if now != then {
+            return Err(changed(name, field, &Value::from(then), &Value::from(now)));
+        }
+    }
+    let (original, _) = decode_typed::<PersistentVolume>(&rec.value)
+        .map_err(|e| format!("adoption record of PV `{name}`: {e}"))?;
+    let (then, now) = (comparable(&original)?, comparable(live)?);
+    match first_difference(&then, &now, String::new()) {
+        None => Ok(()),
+        Some((path, a, b)) => Err(changed(name, &path, &a, &b)),
+    }
+}
+
+fn changed(name: &str, field: &str, then: &Value, now: &Value) -> String {
+    format!(
+        "adopted PV `{name}`: {field} is {now}, but the import recorded {then}: the live PV is no \
+         longer the K3s object adopted at import (recreated or changed), so it has no \
+         trustworthy rollback form"
+    )
+}
+
+/// `pv` as JSON with the fields [`check_live`] ignores removed.
+fn comparable(pv: &PersistentVolume) -> Result<Value, String> {
+    let mut pv = pv.clone();
+    pv.status = rk_api_core::PersistentVolumeStatus::default();
+    pv.metadata.resource_version.clear();
+    pv.metadata.managed_fields.clear();
+    if let Some(a) = pv.metadata.annotations.as_mut() {
+        a.remove(OWNERSHIP_HANDOFF_ANNOTATION);
+        if a.is_empty() {
+            pv.metadata.annotations = None;
+        }
+    }
+    pv.stamp_type_meta();
+    let mut buf = Vec::new();
+    rk_wire::encode_json(&pv, &mut buf).map_err(|e| format!("PV JSON encode: {e}"))?;
+    serde_json::from_slice(&buf).map_err(|e| format!("PV JSON parse: {e}"))
+}
+
+/// The first JSON path where `a` and `b` differ, with both values.
+fn first_difference(a: &Value, b: &Value, path: String) -> Option<(String, Value, Value)> {
+    let join = |k: &str| {
+        if path.is_empty() {
+            k.to_owned()
+        } else {
+            format!("{path}.{k}")
+        }
+    };
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            let keys: std::collections::BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            keys.into_iter().find_map(|k| {
+                let (va, vb) = (
+                    x.get(k).unwrap_or(&Value::Null),
+                    y.get(k).unwrap_or(&Value::Null),
+                );
+                first_difference(va, vb, join(k))
+            })
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => x
+            .iter()
+            .zip(y)
+            .enumerate()
+            .find_map(|(i, (va, vb))| first_difference(va, vb, format!("{path}[{i}]"))),
+        _ => (a != b).then(|| (path, a.clone(), b.clone())),
+    }
+}
+
+/// The rollback form of an adopted PV: its recorded ORIGINAL K3s object,
+/// changed only where K3s needs it to fail closed: a `hostPath` of type
+/// `Directory` (`DirectoryOrCreate` / unset rewritten, a `spec.local` source
+/// re-expressed as one), which K3s's kubelet refuses to mount when the
+/// directory is missing on its node. Data identity at mount after rollback is
+/// then K3s's responsibility, exactly as upstream's hostPath plugin checks the
+/// path type before mounting (`pkg/volume/hostpath/host_path.go:481-489`);
+/// the RustKube driver's inode / subvolume checks protect RustKube's own
+/// mounts. The record bytes go out verbatim when nothing needs changing.
+///
+/// # Errors
+/// Why the original cannot be rolled back (no `Retain`, no single-node pin,
+/// a non-directory `hostPath`, or a directory named for another volume).
+pub(crate) fn export_original(
+    rec: &AdoptedPvRecord,
+) -> Result<(Vec<u8>, ConvertedLocalPv), String> {
+    let name = &rec.name;
+    let (mut pv, _) = decode_typed::<PersistentVolume>(&rec.value)
+        .map_err(|e| format!("adoption record of PV `{name}`: {e}"))?;
+    if pv.spec.persistent_volume_reclaim_policy != "Retain" {
+        return Err(format!(
+            "adopted PV `{name}` was recorded with reclaimPolicy {:?}: K3s's \
+             local-path-provisioner could delete its directory",
+            pv.spec.persistent_volume_reclaim_policy
+        ));
+    }
+    let node = single_hostname_node(&pv)
+        .map_err(|why| format!("adopted PV `{name}` {why}: refusing to export it"))?;
+    let src = &mut pv.spec.persistent_volume_source;
+    let (path, rewrite) = if let Some(hp) = src.host_path.as_mut() {
+        let rewrite = match hp.type_.as_deref().unwrap_or_default() {
+            "Directory" => false,
+            "" | "DirectoryOrCreate" => true,
+            other => {
+                return Err(format!(
+                    "adopted PV `{name}` has hostPath type {other:?} (only a directory volume \
+                     can be rolled back)"
+                ));
+            }
+        };
+        hp.type_ = Some("Directory".to_owned());
+        (hp.path.clone(), rewrite)
+    } else if let Some(local) = src.local.take() {
+        src.host_path = Some(Box::new(rk_api_core::HostPathVolumeSource {
+            path: local.path.clone(),
+            type_: Some("Directory".to_owned()),
+        }));
+        (local.path, true)
+    } else {
+        return Err(format!(
+            "adopted PV `{name}` was recorded with neither spec.hostPath nor spec.local"
+        ));
+    };
+    if !path.starts_with('/') || path.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "adopted PV `{name}` has no clean absolute path ({path:?})"
+        ));
+    }
+    check_local_path_identity(&pv, &path)?;
+    let out = if rewrite {
+        pv.metadata.resource_version.clear();
+        pv.stamp_type_meta();
+        let mut out = Vec::with_capacity(rec.value.len());
+        pv.encode_for_storage(&mut out)
+            .map_err(|e| format!("adopted PV `{name}` encode: {e}"))?;
+        PersistentVolume::decode_from_storage(&out, &storage_opts())
+            .map_err(|e| format!("adopted PV `{name}` self-check decode: {e}"))?;
+        out
+    } else {
+        rec.value.clone()
+    };
+    Ok((
+        out,
+        ConvertedLocalPv {
+            name: name.clone(),
+            uid: rec.uid.clone(),
+            target_kind: "hostPath".to_owned(),
+            path,
+            node,
+            rancher: true,
+        },
+    ))
+}
+
+/// The adoption records of a source keyspace by PV name (a malformed one is
+/// kept as its error, so the PV it covers refuses the export).
+pub(crate) fn collect<'a>(
+    kvs: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+) -> BTreeMap<String, Result<AdoptedPvRecord, String>> {
+    let mut out = BTreeMap::new();
+    for (key, value) in kvs {
+        let Some(name) = key.strip_prefix(ADOPTED_PV_PREFIX.as_bytes()) else {
+            continue;
+        };
+        let name = String::from_utf8_lossy(name).into_owned();
+        out.insert(name, AdoptedPvRecord::parse(key, value));
+    }
+    out
+}
+
 fn unhex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
         return None;
@@ -191,5 +390,15 @@ mod tests {
             assert!(!overlaps(def.prefix), "{}", def.prefix);
         }
         assert!(!overlaps(rk_crd::CR_STORAGE_ROOT));
+    }
+
+    #[test]
+    fn first_difference_names_the_path() {
+        let a = serde_json::json!({"spec": {"x": [1, {"y": "a"}]}, "z": 1});
+        let b = serde_json::json!({"spec": {"x": [1, {"y": "b"}]}, "z": 1});
+        let (p, va, vb) = first_difference(&a, &b, String::new()).unwrap();
+        assert_eq!(p, "spec.x[1].y");
+        assert_eq!((va, vb), (Value::from("a"), Value::from("b")));
+        assert!(first_difference(&a, &a, String::new()).is_none());
     }
 }
