@@ -413,18 +413,38 @@ impl LocalCsi {
         if !config.local_csi || config.disable_agent {
             return Self::Disabled;
         }
-        if !config.adopt_k3s_local_path {
+        Self::open_node(
+            &config.data_dir,
+            &config.node_name,
+            config.adopt_k3s_local_path,
+            k3s_root,
+        )
+    }
+
+    /// RC16FA-09 / RC16FC-01: the node-level part of [`Self::open`], shared
+    /// with a joined worker (`rustkube agent`): the same K3s storage-root
+    /// guard (refused unless `adopt_k3s_local_path`), the same Retain-only
+    /// adoption policy, driver state under `<data_dir>/csi-local` and targets
+    /// confined to `<data_dir>/kubelet/csi`.
+    #[must_use]
+    pub fn open_node(
+        data_dir: &Path,
+        node_name: &str,
+        adopt_k3s_local_path: bool,
+        k3s_root: &Path,
+    ) -> Self {
+        if !adopt_k3s_local_path {
             match check_k3s_storage_root_absent(k3s_root) {
                 Ok(()) => {}
                 Err(why) => return Self::Failed(why),
             }
         }
-        let abs_data_dir = match resolve_abs_data_dir(&config.data_dir) {
+        let abs_data_dir = match resolve_abs_data_dir(data_dir) {
             Ok(d) => d,
             Err(e) => {
                 return Self::Failed(Arc::from(format!(
                     "resolve --data-dir {}: {e}",
-                    config.data_dir.display()
+                    data_dir.display()
                 )));
             }
         };
@@ -432,9 +452,9 @@ impl LocalCsi {
         let root = csi_root(&kubelet_root);
         let cfg = local_driver_config_with_options(
             &abs_data_dir,
-            &config.node_name,
+            node_name,
             &root,
-            config.adopt_k3s_local_path,
+            adopt_k3s_local_path,
             k3s_root,
         );
         let configured_roots: Vec<String> = cfg
@@ -452,13 +472,13 @@ impl LocalCsi {
                         "local_path_roots_adopted",
                         format!(
                             "adopt_k3s_local_path={} roots={} adopted_count={} adopted={} delete_policy={delete_policy:?}",
-                            config.adopt_k3s_local_path,
+                            adopt_k3s_local_path,
                             crate::log::quote_value(&configured_roots.join(",")),
                             adopted.len(),
                             crate::log::quote_value(&adopted.join(",")),
                         ),
                     );
-                } else if config.adopt_k3s_local_path {
+                } else if adopt_k3s_local_path {
                     crate::log::warn(
                         "csi-local",
                         "local_path_roots_adopted",
@@ -693,6 +713,43 @@ impl NodeCsi {
     {
         let registry = CsiPluginRegistry::new();
         let sync = CsiNodeSync::for_loopback(loopback, node_name, registry.clone())?;
+        Self::start_synced(driver, csi_root, plugins_dir, node_name, registry, sync)
+    }
+
+    /// RC16FA-09 / RC16FC-01: [`Self::start_with_driver_synced`] for a joined
+    /// worker, publishing external drivers into `CSINode/<node_name>`
+    /// through the agent's own API client (see
+    /// [`CsiNodeSync::for_node_client`]).
+    ///
+    /// # Errors
+    /// Registration-directory or volume-manager start-up failures, or an
+    /// invalid node name.
+    pub fn start_with_driver_node_client<C>(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        client: C,
+    ) -> Result<Self, String>
+    where
+        C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
+    {
+        let registry = CsiPluginRegistry::new();
+        let sync = CsiNodeSync::for_node_client(client, node_name, registry.clone())?;
+        Self::start_synced(driver, csi_root, plugins_dir, node_name, registry, sync)
+    }
+
+    fn start_synced<C>(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        registry: CsiPluginRegistry,
+        sync: CsiNodeSync<C>,
+    ) -> Result<Self, String>
+    where
+        C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
+    {
         let csi = Self::start_inner(
             driver,
             csi_root,
@@ -1099,6 +1156,43 @@ where
             &plugins_registry_dir(kubelet_root),
             node_name,
             loopback,
+        ),
+        LocalCsi::Failed(why) => Err(why.to_string()),
+        LocalCsi::Disabled => Err(format!("{} is disabled", rk_csi_local::DRIVER_NAME)),
+    };
+    match started {
+        Ok(csi) => {
+            let csi = Arc::new(csi);
+            (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))
+        }
+        Err(why) => (Arc::new(UnavailableCsi(why)), None),
+    }
+}
+
+/// RC16FA-09 / RC16FC-01: the CSI volume host of a joined worker
+/// (`rustkube agent`), the same stack the server's own kubelet gets
+/// ([`node_csi_host_synced`]): the node's built-in driver opened by
+/// [`LocalCsi::open_node`], external drivers through the plugin registry,
+/// and `CSINode` publication through the agent's own API client. A driver
+/// that could not open yields [`UnavailableCsi`] (CSI volumes are held with
+/// that reason, never set up some other way).
+#[must_use]
+pub fn node_csi_host_node_client<C>(
+    local: &LocalCsi,
+    kubelet_root: &Path,
+    node_name: &str,
+    client: C,
+) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>)
+where
+    C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
+{
+    let started = match local {
+        LocalCsi::Ready(driver) => NodeCsi::start_with_driver_node_client(
+            driver.clone(),
+            &csi_root(kubelet_root),
+            &plugins_registry_dir(kubelet_root),
+            node_name,
+            client,
         ),
         LocalCsi::Failed(why) => Err(why.to_string()),
         LocalCsi::Disabled => Err(format!("{} is disabled", rk_csi_local::DRIVER_NAME)),
