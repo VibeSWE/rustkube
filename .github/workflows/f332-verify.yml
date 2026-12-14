@@ -1,0 +1,79 @@
+# DO NOT LAND: F-332 historic R3 mutation NC. NEG_SHA = r6 (HEAD_SHA) with only
+# the R3 fix hunks reverted; each named test must FAIL for its intended reason
+# there and PASS on HEAD_SHA.
+name: F-332 R3 mutation NC
+
+on:
+  push:
+    branches:
+      - t3/rc17-f332-grace-overflow-gha-verify*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_SHA: 804cfc41264f20c5812a49f8c05487387234c5a5
+  NEG_SHA: 416a87c505e16b88d6a1f14ba2901dd964d413af
+  FILTER: >-
+    test(huge_priority_graces_saturate_and_are_refused) | test(for_budget_saturates_on_huge_budgets)
+    | test(out_of_range_base_time_schedules_nothing) | test(f332_extreme_last_schedule_times_are_bounded)
+    | test(max_grace_period_follows_go_wrapping_arithmetic)
+
+jobs:
+  head:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: R3 tests on r6
+        run: |
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet -p rk-api-batch -p rk-controller-manager -p rk-apiserver --lib -E "$FILTER" 2>&1 | tee head.log
+          test "$(grep -cE '^\s+PASS ' head.log)" -eq 5 || { echo "expected 5 passes"; exit 1; }
+
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NEG_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3 && git diff --stat ${{ env.HEAD_SHA }} ${{ env.NEG_SHA }}
+      - name: build
+        run: cargo nextest run --locked -p rk-kubelet -p rk-api-batch -p rk-controller-manager -p rk-apiserver --lib --no-run
+      - name: R3-1 / R3-2 / R3-3 mutation
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet -p rk-api-batch -p rk-controller-manager -p rk-apiserver --lib -E "$FILTER" > nc.log 2>&1
+          rc=$?
+          set -e
+          echo "nextest rc=$rc"
+          grep -nE "^\s+(PASS|FAIL) |panicked|overflow|assertion|left:|right:|unwrap|thread '" nc.log | head -120
+          test "$rc" -ne 0 || { echo "NEGATIVE CONTROL PASSED: tests do not catch it"; exit 1; }
+          expect_fail() { # <test-name> <intended-reason regex>
+            grep -E "^\s+FAIL .*$1" nc.log || { echo "NC: $1 did not fail"; exit 1; }
+            awk -v t="$1" '$0 ~ "---- .*"t" " {p=1} p && /^$/ {n++} p && n<4 {print} n>=4 {exit}' nc.log | grep -nE "$2" | head -5 || true
+            grep -qE "$2" nc.log || { echo "NC: $1 failed for another reason"; exit 1; }
+          }
+          expect_fail 'huge_priority_graces_saturate_and_are_refused' 'unwrap_err\(\)` on an `Ok` value'
+          expect_fail 'for_budget_saturates_on_huge_budgets' 'overflow when adding durations'
+          expect_fail 'out_of_range_base_time_schedules_nothing' 'left: Some\('
+          expect_fail 'f332_extreme_last_schedule_times_are_bounded' 'attempt to add with overflow'
+          expect_fail 'max_grace_period_follows_go_wrapping_arithmetic' 'left: \(Some\(253402300799\), Some\(9223372036854775807\)\)'
