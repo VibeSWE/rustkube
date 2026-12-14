@@ -653,6 +653,16 @@ fn test_pod_evaluator_usage() {
     assert_eq!(pod_usage(&terminating, NOW).len(), 1);
     terminating.metadata.deletion_timestamp = Some(Time::from_unix_seconds(NOW - 30));
     assert!(quota_v1_pod(&terminating, NOW));
+    // F-332: Go wrapping (`MaxInt64` s is `-1s`, pods.go:502); never panics.
+    let mut wrapped = terminating.clone();
+    wrapped.metadata.deletion_timestamp = Some(Time::from_unix_seconds(NOW - 1));
+    wrapped.metadata.deletion_grace_period_seconds = Some(i64::MAX);
+    assert!(!quota_v1_pod(&wrapped, NOW));
+    wrapped.metadata.deletion_timestamp = Some(Time::from_unix_seconds(NOW + 1));
+    assert!(quota_v1_pod(&wrapped, NOW));
+    wrapped.metadata.deletion_timestamp = Some(Time::from_unix_seconds(i64::MIN));
+    wrapped.metadata.deletion_grace_period_seconds = Some(i64::MIN);
+    assert!(!quota_v1_pod(&wrapped, NOW));
     assert_eq!(strings(&pod_usage(&terminating, NOW)), strings(&maximums));
 
     // "count pod overhead as usage": added to requests, and to a limit
