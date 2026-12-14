@@ -99,74 +99,145 @@ pub(super) struct Strict(pub(super) Value);
 
 impl<'de> Deserialize<'de> for Strict {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_any(StrictVisitor)
+        Node::<false>::deserialize(d).map(|Node(v)| Self(v))
     }
 }
 
-struct StrictVisitor;
+/// F-329-A2-R7-2: a bundle document parsed like [`Strict`], except that a repeated
+/// key keeps the first member and marks its object with [`DUP_MARKER`] (the repeated
+/// names), so the item holding it can be classified: an identifiable
+/// CustomResourceDefinition becomes its own mandatory reject, any other object is
+/// corrupt input. A marked object is never imported.
+struct Marked(Value);
 
-impl<'de> Visitor<'de> for StrictVisitor {
-    type Value = Strict;
+impl<'de> Deserialize<'de> for Marked {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Node::<true>::deserialize(d).map(|Node(v)| Self(v))
+    }
+}
+
+/// The member a [`Marked`] object with a repeated key carries (a literal member of
+/// that name in the input marks the object too: refused, never imported).
+const DUP_MARKER: &str = "\u{0}rk-migrate:repeated-members";
+
+/// The first repeated member name in `v` (anywhere inside it), if any.
+fn repeated(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(m) => m.get(DUP_MARKER).map_or_else(
+            || m.values().find_map(repeated),
+            |names| {
+                Some(
+                    names
+                        .get(0)
+                        .and_then(Value::as_str)
+                        .unwrap_or(DUP_MARKER)
+                        .to_owned(),
+                )
+            },
+        ),
+        Value::Array(a) => a.iter().find_map(repeated),
+        _ => None,
+    }
+}
+
+/// Whether `name` is repeated in `o` itself (not inside its members).
+fn repeats_own(o: &Map<String, Value>, name: &str) -> bool {
+    o.get(DUP_MARKER)
+        .and_then(Value::as_array)
+        .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(name)))
+}
+
+#[cold]
+#[inline(never)]
+fn repeated_corrupt(name: &str) -> Error {
+    incomplete(format!(
+        "duplicate key `{name}` in one object (refused: one of the values would be \
+         silently dropped)"
+    ))
+}
+
+/// A JSON value; with `MARK`, as [`Marked`] parses it, otherwise as [`Strict`].
+struct Node<const MARK: bool>(Value);
+
+impl<'de, const MARK: bool> Deserialize<'de> for Node<MARK> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(NodeVisitor::<MARK>)
+    }
+}
+
+struct NodeVisitor<const MARK: bool>;
+
+impl<'de, const MARK: bool> Visitor<'de> for NodeVisitor<MARK> {
+    type Value = Node<MARK>;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a JSON value")
     }
 
-    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Strict, E> {
-        Ok(Strict(Value::Bool(v)))
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Node(Value::Bool(v)))
     }
 
-    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Strict, E> {
-        Ok(Strict(Value::Number(v.into())))
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Node(Value::Number(v.into())))
     }
 
-    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Strict, E> {
-        Ok(Strict(Value::Number(v.into())))
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Node(Value::Number(v.into())))
     }
 
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Strict, E> {
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
         Number::from_f64(v)
-            .map(|n| Strict(Value::Number(n)))
+            .map(|n| Node(Value::Number(n)))
             .ok_or_else(|| E::custom("a non-finite number"))
     }
 
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Strict, E> {
-        Ok(Strict(Value::String(v.to_owned())))
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Node(Value::String(v.to_owned())))
     }
 
-    fn visit_string<E: de::Error>(self, v: String) -> Result<Strict, E> {
-        Ok(Strict(Value::String(v)))
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Node(Value::String(v)))
     }
 
-    fn visit_unit<E: de::Error>(self) -> Result<Strict, E> {
-        Ok(Strict(Value::Null))
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Node(Value::Null))
     }
 
-    fn visit_none<E: de::Error>(self) -> Result<Strict, E> {
-        Ok(Strict(Value::Null))
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Node(Value::Null))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Strict, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut v = Vec::new();
-        while let Some(Strict(x)) = seq.next_element()? {
+        while let Some(Node::<MARK>(x)) = seq.next_element()? {
             v.push(x);
         }
-        Ok(Strict(Value::Array(v)))
+        Ok(Node(Value::Array(v)))
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Strict, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut m = Map::new();
+        let mut repeated = Vec::new();
         while let Some(k) = map.next_key::<String>()? {
             if m.contains_key(&k) {
-                return Err(de::Error::custom(format!(
-                    "duplicate key `{k}` in one object (refused: one of the values would \
-                     be silently dropped)"
-                )));
+                if !MARK {
+                    return Err(de::Error::custom(format!(
+                        "duplicate key `{k}` in one object (refused: one of the values would \
+                         be silently dropped)"
+                    )));
+                }
+                map.next_value::<Node<MARK>>()?;
+                repeated.push(Value::String(k));
+                continue;
             }
-            let Strict(v) = map.next_value()?;
+            let Node::<MARK>(v) = map.next_value()?;
             m.insert(k, v);
         }
-        Ok(Strict(Value::Object(m)))
+        if !repeated.is_empty() {
+            m.insert(DUP_MARKER.to_owned(), Value::Array(repeated));
+        }
+        Ok(Node(Value::Object(m)))
     }
 }
 
@@ -177,8 +248,8 @@ fn items(data: &[u8]) -> Result<(Items, Kinds), Error> {
         collection_rv: 0,
     };
     let mut docs = Vec::new();
-    for doc in serde_json::Deserializer::from_slice(data).into_iter::<Strict>() {
-        let Strict(doc) =
+    for doc in serde_json::Deserializer::from_slice(data).into_iter::<Marked>() {
+        let Marked(doc) =
             doc.map_err(|e| Error::new(ErrorKind::Corrupt, format!("JSON bundle: {e}")))?;
         docs.push(doc);
     }
@@ -829,7 +900,11 @@ impl Kinds {
                     ("", Some((_, k))) => k,
                     (got, _) => got,
                 };
-                if kind == "CustomResourceDefinition" && av == "apiextensions.k8s.io/v1" {
+                // F-329-A2-R7-2: a definition with a repeated member never registers.
+                if kind == "CustomResourceDefinition"
+                    && av == "apiextensions.k8s.io/v1"
+                    && repeated(v).is_none()
+                {
                     found.push(v);
                 }
                 let Some(Value::Array(items)) = o.get("items") else {
@@ -924,6 +999,20 @@ fn flatten(doc: Value, kinds: &Kinds, out: &mut Items, depth: usize) -> Result<(
             out.items.push(Value::Object(o));
         }
         Value::Object(mut o) => {
+            // F-329-A2-R7-2: a repeated member in the envelope itself (not in its
+            // items) is corrupt input.
+            let own = o
+                .get(DUP_MARKER)
+                .and_then(|names| names.get(0))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(name) = own.or_else(|| {
+                o.iter()
+                    .filter(|(k, _)| k.as_str() != "items" && k.as_str() != DUP_MARKER)
+                    .find_map(|(_, v)| repeated(v))
+            }) {
+                return Err(repeated_corrupt(&name));
+            }
             // The envelope's metadata first, whatever `items` holds (RC16FA-04-A).
             let list_rv = check_list(&o)?;
             let typed = match kinds.classify(&o)? {
@@ -1061,10 +1150,36 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
     // RC16FA-04-S: the first parsed copy of each definition, for coalescing.
     let mut first_crds: BTreeMap<String, Value> = BTreeMap::new();
     let mut conflicting: BTreeSet<String> = BTreeSet::new();
+    // F-329-A2-R7-2: definitions refused for a repeated member, by key.
+    let mut repeated_crds: BTreeSet<String> = BTreeSet::new();
     let mut rejects = Vec::new();
     let mut unversioned = Vec::new();
     let mut head: u64 = 0;
     for mut item in items {
+        // F-329-A2-R7-2: a repeated member inside an identifiable definition (its own
+        // apiVersion and kind not repeated; TypeMeta inherited from a typed list) is
+        // that definition's mandatory reject; anywhere else it is corrupt input.
+        if let Some(name) = repeated(&item) {
+            let (group, _) = split_api_version(str_at(&item, &["apiVersion"]));
+            let own = item
+                .as_object()
+                .is_some_and(|o| repeats_own(o, "apiVersion") || repeats_own(o, "kind"));
+            if own || !kinds.is_crd(group, str_at(&item, &["kind"])) {
+                return Err(repeated_corrupt(&name));
+            }
+            let key = key_of(&item, &kinds).unwrap_or_else(|_| describe(&item));
+            repeated_crds.insert(key.clone());
+            rejects.push(SourceReject {
+                key,
+                reason: format!(
+                    "duplicate member `{name}` in a CustomResourceDefinition (no API server \
+                     writes one; it could hide a type error or change a value): the \
+                     definition and all of its objects cannot be imported"
+                ),
+                mandatory: true,
+            });
+            continue;
+        }
         let key = match key_of(&item, &kinds) {
             Ok(k) => k,
             Err(reason) => {
@@ -1149,6 +1264,14 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
                 lease: 0,
             },
         );
+    }
+    // F-329-A2-R7-2: a refused definition and another document for its name are two
+    // conflicting definitions (never a reject `--skip-rejects` could drop).
+    if let Some(key) = repeated_crds.iter().find(|k| first_crds.contains_key(*k)) {
+        return Err(incomplete(format!(
+            "CustomResourceDefinition `{key}` appears twice with different content (one \
+             with a repeated member): refusing to guess which one its objects follow"
+        )));
     }
     // The collection revision of a complete List is its snapshot's head, which can be
     // above every surviving item (deletions after the newest write).

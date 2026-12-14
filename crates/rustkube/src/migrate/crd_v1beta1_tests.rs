@@ -901,46 +901,48 @@ fn oldies_with(from: &str, to: &str) -> Vec<u8> {
 }
 
 /// A2-R5-2: a v1beta1 field of the wrong JSON type fails the conversion (upstream
-/// decodes the typed object before defaulting), whatever default could repair it:
-/// `scope: []` and a non-string `version` next to populated `versions`. The CRD is
-/// a mandatory reject and nothing of it is planned.
-#[test]
-fn beta_field_of_the_wrong_type_is_a_mandatory_conversion_failure() {
-    let cases = [
-        ("scope", oldies_with(r#""scope":"""#, r#""scope":[]"#)),
-        (
-            "version",
-            oldies_with(
-                r#""version":"v1""#,
-                r#""version":7,"versions":[{"name":"v1","served":true,"storage":true}]"#,
-            ),
+/// decodes the typed object before defaulting), whatever default could repair it.
+/// The CRD is a mandatory reject and nothing of it is planned.
+fn assert_wrong_type_refused(field: &str, raw: &[u8]) {
+    match v1beta1_to_v1(raw) {
+        Ok(c) => panic!(
+            "{field}: converted, and would be installed as {}",
+            String::from_utf8_lossy(&c.unwrap().json)
         ),
-    ];
-    for (field, raw) in cases {
-        match v1beta1_to_v1(&raw) {
-            Ok(c) => panic!(
-                "{field}: converted, and would be installed as {}",
-                String::from_utf8_lossy(&c.unwrap().json)
-            ),
-            Err(e) => assert!(
-                e.contains("cannot unmarshal") && e.contains(field),
-                "{field}: {e}"
-            ),
-        }
-        let p = plan::plan(&k3s_source(&[("oldies.example.com", &raw)], true));
-        let crd = p
-            .report
-            .rejects
-            .iter()
-            .find(|r| r.key == format!("{CRD_PREFIX}oldies.example.com"))
-            .unwrap_or_else(|| panic!("{field}: no reject: {:#?}", p.report.rejects));
-        assert!(crd.mandatory, "{field}: {crd:#?}");
-        let key = format!("{CRD_PREFIX}oldies.example.com");
-        assert!(
-            p.entries.iter().all(|e| e.key.as_ref() != key.as_bytes()),
-            "{field}: the CRD was planned"
-        );
+        Err(e) => assert!(
+            e.contains("cannot unmarshal") && e.contains(field),
+            "{field}: {e}"
+        ),
     }
+    let p = plan::plan(&k3s_source(&[("oldies.example.com", raw)], true));
+    let key = format!("{CRD_PREFIX}oldies.example.com");
+    let crd = p
+        .report
+        .rejects
+        .iter()
+        .find(|r| r.key == key)
+        .unwrap_or_else(|| panic!("{field}: no reject: {:#?}", p.report.rejects));
+    assert!(crd.mandatory, "{field}: {crd:#?}");
+    assert!(
+        p.entries.iter().all(|e| e.key.as_ref() != key.as_bytes()),
+        "{field}: the CRD was planned"
+    );
+}
+
+/// A2-R5-2: `scope: []`.
+#[test]
+fn beta_scope_of_the_wrong_type_is_a_mandatory_conversion_failure() {
+    assert_wrong_type_refused("scope", &oldies_with(r#""scope":"""#, r#""scope":[]"#));
+}
+
+/// A2-R5-2: a non-string `version` next to populated `versions`.
+#[test]
+fn beta_version_of_the_wrong_type_is_a_mandatory_conversion_failure() {
+    let raw = oldies_with(
+        r#""version":"v1""#,
+        r#""version":7,"versions":[{"name":"v1","served":true,"storage":true}]"#,
+    );
+    assert_wrong_type_refused("version", &raw);
 }
 
 /// A2-R5-2 control: `null` and missing fields still take upstream's defaults
@@ -1001,57 +1003,114 @@ fn assert_mandatory_conversion_failure(label: &str, name: &str, raw: &[u8], want
     );
 }
 
+/// `OLDIES` with a `versions` list whose one entry has `extra` members.
+fn oldies_version(extra: &str) -> Vec<u8> {
+    oldies_with(
+        r#""version":"v1""#,
+        &format!(
+            r#""version":"v1","versions":[{{"name":"v1","served":true,"storage":true,{extra}}}]"#
+        ),
+    )
+}
+
 /// A2-R6-2: each `versions[i]` member is decoded as upstream's typed version
 /// before the top-level fields are distributed over it: a mistyped
-/// `subresources`, `schema` or nested printer column is not hidden by the valid
-/// top-level `subresources`, `validation` and `additionalPrinterColumns`.
+/// `subresources` is not hidden by the valid top-level `subresources`.
 #[test]
-fn beta_version_fields_are_typed_before_top_level_fields_replace_them() {
-    let version = |extra: &str| {
-        oldies_with(
-            r#""version":"v1""#,
-            &format!(
-                r#""version":"v1","versions":[{{"name":"v1","served":true,"storage":true,{extra}}}]"#
-            ),
-        )
-    };
-    for (label, raw) in [
-        ("subresources", version(r#""subresources":[]"#)),
-        ("schema", version(r#""schema":false"#)),
-        (
-            "column",
-            version(
-                r#""additionalPrinterColumns":[{"name":"Mode","type":"string","JSONPath":".spec.mode","priority":"1"}]"#,
-            ),
-        ),
-    ] {
-        assert_mandatory_conversion_failure(label, "oldies.example.com", &raw, "cannot unmarshal");
-    }
+fn beta_version_subresources_are_typed_before_top_level_ones_replace_them() {
+    let raw = oldies_version(r#""subresources":[]"#);
+    assert_mandatory_conversion_failure(
+        "subresources",
+        "oldies.example.com",
+        &raw,
+        "cannot unmarshal",
+    );
+}
+
+/// A2-R6-2: a mistyped `versions[0].schema` is not hidden by `validation`.
+#[test]
+fn beta_version_schema_is_typed_before_validation_replaces_it() {
+    let raw = oldies_version(r#""schema":false"#);
+    assert_mandatory_conversion_failure("schema", "oldies.example.com", &raw, "cannot unmarshal");
+}
+
+/// A2-R6-2: a mistyped nested printer column is not hidden by the top-level
+/// `additionalPrinterColumns`.
+#[test]
+fn beta_version_columns_are_typed_before_top_level_ones_replace_them() {
+    let raw = oldies_version(
+        r#""additionalPrinterColumns":[{"name":"Mode","type":"string","JSONPath":".spec.mode","priority":"1"}]"#,
+    );
+    assert_mandatory_conversion_failure("column", "oldies.example.com", &raw, "cannot unmarshal");
 }
 
 /// A2-R6-3: an integer field takes an integer token, as Go's `ParseInt` on the
-/// original token does: the webhook port as `9443.0` or `9443e0` and
-/// `metadata.generation` as `1.0` fail, never normalized to an integer first.
+/// original token does: the webhook port as `9443.0` fails, never normalized to an
+/// integer first.
 #[test]
-fn beta_integer_fields_take_integer_tokens() {
-    for (label, name, raw) in [
+fn beta_webhook_port_with_a_fraction_is_a_mandatory_conversion_failure() {
+    let raw = widgets_with(r#""port":9443"#, r#""port":9443.0"#);
+    let want = "cannot unmarshal number";
+    assert_mandatory_conversion_failure("port-fraction", "widgets.example.com", &raw, want);
+}
+
+/// A2-R6-3: the webhook port as `9443e0` fails.
+#[test]
+fn beta_webhook_port_with_an_exponent_is_a_mandatory_conversion_failure() {
+    let raw = widgets_with(r#""port":9443"#, r#""port":9443e0"#);
+    let want = "cannot unmarshal number";
+    assert_mandatory_conversion_failure("port-exponent", "widgets.example.com", &raw, want);
+}
+
+/// A2-R6-3: `metadata.generation` as `1.0` fails.
+#[test]
+fn beta_generation_with_a_fraction_is_a_mandatory_conversion_failure() {
+    let raw = oldies_with(r#""generation":1"#, r#""generation":1.0"#);
+    let want = "cannot unmarshal number";
+    assert_mandatory_conversion_failure("generation", "oldies.example.com", &raw, want);
+}
+
+/// A2-R7-4 control: `-0` is an integer token (Go's `ParseInt("-0")` is 0), so
+/// `metadata.generation: -0` converts; `-0.0` does not.
+#[test]
+fn beta_generation_negative_zero_is_an_integer_token() {
+    let raw = oldies_with(r#""generation":1"#, r#""generation":-0"#);
+    let got = v1beta1_to_v1(&raw).map(|c| c.map(|c| c.json));
+    let got = got.unwrap_or_else(|e| panic!("-0 (an integer token) was refused: {e}"));
+    assert_eq!(strict(&got.unwrap()).metadata.generation, 0);
+    let raw = oldies_with(r#""generation":1"#, r#""generation":-0.0"#);
+    let want = "cannot unmarshal number";
+    assert_mandatory_conversion_failure("generation-neg-zero", "oldies.example.com", &raw, want);
+}
+
+/// A2-R7-4 control: a `null` element of a struct list is a zero-valued struct,
+/// as in Go: a `null` printer column (top-level or in a version) and a `null`
+/// version convert.
+#[test]
+fn beta_null_struct_elements_decode_as_zero_values() {
+    for (label, raw) in [
         (
-            "port-fraction",
-            "widgets.example.com",
-            widgets_with(r#""port":9443"#, r#""port":9443.0"#),
+            "column",
+            oldies_with(
+                r#""additionalPrinterColumns":[{"#,
+                r#""additionalPrinterColumns":[null,{"#,
+            ),
         ),
         (
-            "port-exponent",
-            "widgets.example.com",
-            widgets_with(r#""port":9443"#, r#""port":9443e0"#),
+            "version-column",
+            oldies_version(r#""additionalPrinterColumns":[null]"#),
         ),
         (
-            "generation",
-            "oldies.example.com",
-            oldies_with(r#""generation":1"#, r#""generation":1.0"#),
+            "version",
+            oldies_with(
+                r#""version":"v1""#,
+                r#""versions":[{"name":"v1","served":true,"storage":true},null]"#,
+            ),
         ),
     ] {
-        assert_mandatory_conversion_failure(label, name, &raw, "cannot unmarshal number");
+        if let Err(e) = v1beta1_to_v1(&raw) {
+            panic!("{label}: a null struct element was refused: {e}");
+        }
     }
 }
 
@@ -1068,26 +1127,19 @@ fn beta_webhook_port_controls() {
 }
 
 /// A2-R6-4: a repeated member anywhere in a stored CRD is a mandatory
-/// conversion failure: a mistyped `scope` hidden by a valid one after it, and a
-/// valid `scope` followed by `null` (Go keeps `Cluster`, a last-wins parse would
-/// default it to `Namespaced`).
+/// conversion failure: a mistyped `scope` hidden by a valid one after it.
 #[test]
-fn duplicate_members_are_a_mandatory_conversion_failure() {
-    for (label, raw) in [
-        (
-            "mistyped-first",
-            oldies_with(r#""scope":"""#, r#""scope":[],"scope":"""#),
-        ),
-        (
-            "null-second",
-            oldies_with(r#""scope":"""#, r#""scope":"Cluster","scope":null"#),
-        ),
-    ] {
-        assert_mandatory_conversion_failure(
-            label,
-            "oldies.example.com",
-            &raw,
-            "duplicate key `scope`",
-        );
-    }
+fn duplicate_member_hiding_a_type_error_is_a_mandatory_conversion_failure() {
+    let raw = oldies_with(r#""scope":"""#, r#""scope":[],"scope":"""#);
+    let want = "duplicate key `scope`";
+    assert_mandatory_conversion_failure("mistyped-first", "oldies.example.com", &raw, want);
+}
+
+/// A2-R6-4: a valid `scope` followed by `null` (Go keeps `Cluster`, a last-wins
+/// parse would default it to `Namespaced`).
+#[test]
+fn duplicate_member_ending_in_null_is_a_mandatory_conversion_failure() {
+    let raw = oldies_with(r#""scope":"""#, r#""scope":"Cluster","scope":null"#);
+    let want = "duplicate key `scope`";
+    assert_mandatory_conversion_failure("null-second", "oldies.example.com", &raw, want);
 }
