@@ -500,6 +500,7 @@ impl SpecSchedule {
                     t = date(loc, c.year, c.month, c.day, 0, 0, 0);
                     c = civil(loc, t);
                 }
+                let (before, from) = (t, c);
                 // `t.AddDate(0, 0, 1)`.
                 t = date(loc, c.year, c.month, c.day + 1, c.hour, c.minute, c.second);
                 c = civil(loc, t);
@@ -512,7 +513,21 @@ impl SpecSchedule {
                     };
                     c = civil(loc, t);
                 }
-                if c.day == 1 {
+                if t <= before {
+                    // F-332-R7-5 (deliberate divergence from robfig): the
+                    // whole next local date does not exist (Pacific/Apia
+                    // skipped 2011-12-30), so Go's `AddDate` lands on the
+                    // same instant again and robfig loops forever. Step to
+                    // the first later date that exists instead.
+                    t = (2..=7)
+                        .map(|k| date(loc, from.year, from.month, from.day + k, 0, 0, 0))
+                        .find(|&n| n > before)
+                        .unwrap_or(before + SECS_PER_DAY);
+                    c = civil(loc, t);
+                }
+                debug_assert!(t > before, "cron Next: the day step made no progress");
+                // A skip can also cross a month end; re-check the month then.
+                if c.day == 1 || c.month != from.month {
                     continue 'wrap;
                 }
             }
@@ -787,6 +802,38 @@ mod tests {
                 .unwrap()
                 .next(est(11, 0, 0), 0, &local),
             Some(edt(3, 11, 3, 30))
+        );
+    }
+
+    /// F-332-R7-5: Pacific/Apia skipped the whole local date 2011-12-30
+    /// (UTC-10 to UTC+14). From local Thursday 2011-12-29 00:00
+    /// (1325152800), a Saturday schedule's day step used to land on the same
+    /// instant again forever (robfig does too); it now skips to Saturday
+    /// 2011-12-31 00:00 local (1325239200). Run on its own thread so the old
+    /// endless loop fails the test instead of hanging it.
+    #[test]
+    fn next_steps_over_a_skipped_local_date() {
+        if Location::load("Pacific/Apia").is_err() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let s = parse_standard("TZ=Pacific/Apia * * * * 6").unwrap();
+            let utc = Location::utc();
+            let next = s.next(1_325_152_800, 0, &utc);
+            let after = next.and_then(|t| s.next(t, 0, &utc));
+            let _sent = tx.send((next, after));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("Next made no progress across Pacific/Apia 2011-12-30");
+        assert_eq!(got, (Some(1_325_239_200), Some(1_325_239_260)));
+        // The day before the skip is untouched: Thursday 2011-12-29 local
+        // is found from Wednesday.
+        let thu = parse_standard("TZ=Pacific/Apia 0 0 * * 4").unwrap();
+        assert_eq!(
+            thu.next(1_325_152_800 - 86_400, 0, &Location::utc()),
+            Some(1_325_152_800)
         );
     }
 
