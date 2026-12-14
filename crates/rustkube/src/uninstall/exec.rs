@@ -454,13 +454,16 @@ mod tests {
         kill_cgroup(&tmp.path().join("nope")).unwrap();
         delete_link("rk-no-such-link0").unwrap();
         // An attachment whose journal is already gone was torn down already.
-        cni_del(&CniAttachment {
-            state_dir: tmp.path().join("cni/results"),
-            network: "rustkube".to_owned(),
-            container_id: "ab".repeat(32),
-            ifname: "eth0".to_owned(),
-            host_ifaces: vec![],
-        })
+        cni_del(
+            &CniAttachment {
+                state_dir: tmp.path().join("cni/results"),
+                network: "rustkube".to_owned(),
+                container_id: "ab".repeat(32),
+                ifname: "eth0".to_owned(),
+                host_ifaces: vec![],
+            },
+            &[],
+        )
         .unwrap();
         assert_eq!(populated(tmp.path()), None);
     }
