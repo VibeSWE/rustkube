@@ -26,6 +26,16 @@
 #                                      containerID and restartCount, stays Running+ready, and f340-a/b/d keep beating on
 #                                      the same boot (critical for the rollout: an in-place upgrade never recreates
 #                                      live sandboxes)
+# r3 (audit2 on adaae4fdf; blocker ids in [..] on every counted CASE line, [parity] = general evidence):
+#   f340_a_onfailure_only_running_restarts [F340-1]  pod f340-of (restartPolicy OnFailure): container a appends one line to
+#                                      a-runs and exits 0 before the reboot, b beats; after reboot 1: b runs on the new boot
+#                                      with restartCount +1, a stays terminated 0/Completed with its restartCount unchanged,
+#                                      and a-runs still has exactly one line (a never re-run)
+#   f340_a_completed_init_keeps_completed [F340-3]  pod f340-init: its init container completed before the reboot; after
+#                                      reboot 1 the init status (state or lastState) is terminated 0/Completed, never 255/Unknown
+#   f340_a_server_restart_keeps_laststate [F340-4]  after the reboot-1 recovery, restart ONLY the server unit (no reboot):
+#                                      f340-a/f340-b keep containerID, restartCount and lastState.terminated (exit, reason,
+#                                      finishedAt) byte-identical
 #   f340_a_default_run_layout_starts   reboot 3 (ungraceful, after reboot 2): the unit without --runtime-socket (default
 #                                      /run layout): every f340 pod Running+ready with >= 2 new-boot beats within 120 s of
 #                                      /readyz, no launcher failure line on that boot
@@ -49,9 +59,11 @@ W=/var/tmp/rk-f340; rm -rf "${W:?}"; mkdir -p "$W"; chmod 0700 "$W"
 KC=$W/admin.kubeconfig
 BUSY="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 RUN=/var/lib/rkf340/rt; HB=/var/lib/rkf340-hb; CG=/sys/fs/cgroup/rkf340
-CASES_A="f340_a_every_container_starts f340_a_bare_pods_restart_in_place f340_a_no_stale_running f340_a_restart_evidence f340_a_binary_swap_no_reboot_keeps_sandboxes f340_a_default_run_layout_starts"
+CASES_A="f340_a_every_container_starts f340_a_bare_pods_restart_in_place f340_a_no_stale_running f340_a_restart_evidence f340_a_binary_swap_no_reboot_keeps_sandboxes f340_a_default_run_layout_starts f340_a_onfailure_only_running_restarts f340_a_completed_init_keeps_completed f340_a_server_restart_keeps_laststate"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/reboot.log"; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+declare -A TAG=([f340_a_every_container_starts]="[F-340]" [f340_a_onfailure_only_running_restarts]="[F340-1]"
+  [f340_a_completed_init_keeps_completed]="[F340-3]" [f340_a_server_restart_keeps_laststate]="[F340-4]")
+case_line() { local t=""; [ "$2" = INFO ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; local c; for c in $CASES_A; do grep -q "^CASE $c " "$O/cases.txt" || case_line "$c" FAIL "setup: $*"; done; exit 4; }
 on() { echo "[$N] $1" >>"$O/commands.txt"; ssh -o BatchMode=yes -o ConnectTimeout=10 "$N" 'sudo -n bash -uo pipefail -s' <<<"$1"; }
 until_true() { local n=$1; shift; for _ in $(seq 1 "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
@@ -132,9 +144,43 @@ spec:
       containers: [{name: beat, image: "$BUSY", command: $(beat f340-d), volumeMounts: [{name: hb, mountPath: /hb}, {name: mark, mountPath: /mark, readOnly: true}]}]
       volumes: [{name: hb, hostPath: {path: $HB/f340-d, type: DirectoryOrCreate}}, {name: mark, hostPath: {path: /run/rkf340-mark, type: Directory}}]
 EOF
-allrun() { [ "$(kc get pods -A -o jsonpath='{range .items[*]}{.status.containerStatuses[0].ready}{"\n"}{end}' | grep -vc '^true$' || true)" = 0 ] \
+run_once() { printf '["sh", "-c", "echo \\"$(date +%%s) $(cat /mark/boot)\\" >> /hb/%s; exit 0"]' "$1"; }
+kc apply -f - >/dev/null <<EOF || die "r3 extra pods"
+apiVersion: v1
+kind: Pod
+metadata: {name: f340-of, namespace: default, labels: {f340x: onfailure}}
+spec:
+  restartPolicy: OnFailure
+  terminationGracePeriodSeconds: 2
+  containers:
+  - {name: a, image: "$BUSY", command: $(run_once a-runs), volumeMounts: [{name: hb, mountPath: /hb}, {name: mark, mountPath: /mark, readOnly: true}]}
+  - {name: b, image: "$BUSY", command: $(beat f340-of), volumeMounts: [{name: hb, mountPath: /hb}, {name: mark, mountPath: /mark, readOnly: true}]}
+  volumes: [{name: hb, hostPath: {path: $HB/f340-of, type: DirectoryOrCreate}}, {name: mark, hostPath: {path: /run/rkf340-mark, type: Directory}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: f340-init, namespace: default, labels: {f340x: init}}
+spec:
+  terminationGracePeriodSeconds: 2
+  initContainers:
+  - {name: i, image: "$BUSY", command: $(run_once init-runs), volumeMounts: [{name: hb, mountPath: /hb}, {name: mark, mountPath: /mark, readOnly: true}]}
+  containers:
+  - {name: c, image: "$BUSY", command: $(beat f340-init), volumeMounts: [{name: hb, mountPath: /hb}, {name: mark, mountPath: /mark, readOnly: true}]}
+  volumes: [{name: hb, hostPath: {path: $HB/f340-init, type: DirectoryOrCreate}}, {name: mark, hostPath: {path: /run/rkf340-mark, type: Directory}}]
+EOF
+# cst <pod>: one line per container status: "<init:|>name|state|exit|reason|restarts|containerID|startedAt|lastExit|lastReason|lastFinished"
+cst() { kc get pod "$1" -o json 2>/dev/null | python3 -I -c 'import json, sys
+p = json.load(sys.stdin); st = p.get("status") or {}
+for pre, key in (("init:", "initContainerStatuses"), ("", "containerStatuses")):
+    for c in st.get(key) or []:
+        s = c.get("state") or {}; k = next(iter(s), ""); v = s.get(k) or {}; lt = (c.get("lastState") or {}).get("terminated") or {}
+        print("|".join(str(x) for x in [pre + c.get("name", ""), k, v.get("exitCode", ""), v.get("reason", ""), c.get("restartCount"), c.get("containerID", ""),
+              v.get("startedAt", ""), lt.get("exitCode", ""), lt.get("reason", ""), lt.get("finishedAt", "")]))' 2>/dev/null; }
+extras_ok() { cst f340-of | grep -q '^a|terminated|0|' && cst f340-of | grep -q '^b|running|' && cst f340-init | grep -q '^c|running|'; }
+allrun() { [ "$(kc get pods -A -l '!f340x' -o jsonpath='{range .items[*]}{.status.containerStatuses[0].ready}{"\n"}{end}' | grep -vc '^true$' || true)" = 0 ] \
   && [ "$(kc get pods -l f340 --no-headers 2>/dev/null | wc -l)" = 3 ]; }
 until_true 240 allrun || { kc get pods -A -o wide >&2; die "workload not Ready"; }
+until_true 120 extras_ok || { cst f340-of >&2; cst f340-init >&2; die "r3 extra pods (f340-of a done + b running, f340-init running) not reached"; }
 sleep 6
 
 bootid() { on 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null | tr -d '\n'; }
@@ -238,7 +284,7 @@ for uid, f in a.items():
     if not g: bad.append(f"{f[0]} gone (uid {uid[:8]})"); continue
     if g[5] != f[5]: bad.append(f"{f[0]} containerID {f[5][-12:]} -> {g[5][-12:]}")
     if g[4] != f[4]: bad.append(f"{f[0]} restartCount {f[4]} -> {g[4]}")
-    if g[2] != "Running" or g[3] != "True": bad.append(f"{f[0]} {g[2]}/{g[3]}")
+    if g[2] != "Running" or (g[3] != "True" and f[0] != "f340-of"): bad.append(f"{f[0]} {g[2]}/{g[3]}")
 print(f"{seen} {len(bad)} " + ("; ".join(bad) or "-"))' "$O/podview-swap0.txt" "$O/podview-swap1.txt" 2>&1 || echo "0 1 parse error")
 read -r sw_n sw_bad sw_why <<<"$sw"
 beat_ok=yes; for p in f340-a f340-b f340-d; do c0=$(grep -o "$p=[0-9]*" <<<"$nbs0" | cut -d= -f2); c1=$(grep -o "$p=[0-9]*" <<<"$nbs1" | cut -d= -f2)
@@ -250,6 +296,7 @@ if [ "$srv" = ok ] && [ -n "$mp1" ] && [ "$mp1" != "$mp0" ] && [ "$BS1" = "$BS" 
 else case_line f340_a_binary_swap_no_reboot_keeps_sandboxes FAIL "$why (want the server restarted on the same boot and no pod recreated)"; fi
 
 B0=$(bootid); podview >"$O/podview-0.txt"; evidence 0
+cst f340-of >"$O/cst-of-0.txt"; cst f340-init >"$O/cst-init-0.txt"
 log "[2] reboot 1: ungraceful machinectl terminate + start (boot $B0)"
 T_CUT=$(date -u +%FT%TZ); T_CUT_E=$(now); machinectl terminate "$N" >/dev/null 2>&1 || true
 start_samplers 1 "$B0"
@@ -328,6 +375,33 @@ for p in f340-a f340-b; do c0=$(grep "^$p|" "$O/podview-0.txt" | cut -d'|' -f6);
 done
 bev="pre-reboot restartCount f340-a=$(grep '^f340-a|' "$O/podview-0.txt" | cut -d'|' -f5) f340-b=$(grep '^f340-b|' "$O/podview-0.txt" | cut -d'|' -f5); $bev"
 [ -z "$why" ] && case_line f340_a_restart_evidence PASS "$bev" || case_line f340_a_restart_evidence FAIL "$why :: $bev"
+
+# ---- r3 [F340-1] OnFailure: only the running container restarts
+for _ in $(seq 1 60); do cst f340-of | grep -q '^b|running|' && [ "$(nb_count f340-of "$B1")" -ge 2 ] && break; sleep 2; done
+cst f340-of >"$O/cst-of-1.txt"; ar=$(on "grep -c . $HB/f340-of/a-runs 2>/dev/null || echo 0" 2>/dev/null | tail -1)
+IFS='|' read -r _ _ _ _ a_rc0 _ <<<"$(grep '^a|' "$O/cst-of-0.txt")"; IFS='|' read -r _ _ _ _ b_rc0 _ <<<"$(grep '^b|' "$O/cst-of-0.txt")"
+IFS='|' read -r _ a_st a_ex a_re a_rc1 _ <<<"$(grep '^a|' "$O/cst-of-1.txt")"; IFS='|' read -r _ b_st _ _ b_rc1 _ <<<"$(grep '^b|' "$O/cst-of-1.txt")"
+why="a: ${a_st:-?} ${a_ex:-}/${a_re:-} restarts ${a_rc0:-?} -> ${a_rc1:-?}; b: ${b_st:-?} restarts ${b_rc0:-?} -> ${b_rc1:-?}, new-boot beats $(nb_count f340-of "$B1"); a-runs lines ${ar:-?} (want 1)"
+if [ "$a_st" = terminated ] && [ "$a_ex" = 0 ] && [ "$a_re" = Completed ] && [ "$a_rc1" = "$a_rc0" ] && [ "$b_st" = running ] && [ "$b_rc1" = "$(( ${b_rc0:-0} + 1 ))" ] && [ "$ar" = 1 ] && [ "$(nb_count f340-of "$B1")" -ge 2 ]; then
+  case_line f340_a_onfailure_only_running_restarts PASS "$why"
+else case_line f340_a_onfailure_only_running_restarts FAIL "$why (want b back on the new boot with +1, a untouched 0/Completed, a-runs 1)"; fi
+# ---- r3 [F340-3] completed init keeps Completed/0
+for _ in $(seq 1 30); do cst f340-init | grep -q '^c|running|' && break; sleep 2; done
+cst f340-init >"$O/cst-init-1.txt"; ir=$(on "grep -c . $HB/f340-init/init-runs 2>/dev/null || echo 0" 2>/dev/null | tail -1)
+IFS='|' read -r _ i_st i_ex i_re i_rc _ _ i_lex i_lre _ <<<"$(grep '^init:i|' "$O/cst-init-1.txt")"
+why="init i after the reboot: state ${i_st:-?} ${i_ex:-}/${i_re:-}, lastState ${i_lex:-none}/${i_lre:-none}, restarts ${i_rc:-?}; init-runs lines ${ir:-?} (INFO); before: $(grep '^init:i|' "$O/cst-init-0.txt" | cut -d'|' -f2-5)"
+ok3=no; { [ "$i_st" = terminated ] && [ "$i_ex" = 0 ] && [ "$i_re" = Completed ]; } && ok3=yes
+{ [ "$i_lex" = 255 ] || [ "$i_lre" = Unknown ] || [ "$i_ex" = 255 ] || [ "$i_re" = Unknown ]; } && ok3=no
+[ $ok3 = yes ] && case_line f340_a_completed_init_keeps_completed PASS "$why" || case_line f340_a_completed_init_keeps_completed FAIL "$why (want terminated 0/Completed, never 255/Unknown)"
+# ---- r3 [F340-4] server-only restart keeps lastState
+for p in f340-a f340-b; do cst "$p" >"$O/cst-$p-4a.txt"; done
+srv4=ok; on "systemctl restart rkf340.service" >"$O/restart4.log" 2>&1 || srv4="restart failed"
+sleep 3; until_true 300 srv_ready || srv4="readyz not back"; sleep 45
+diff4=""; for p in f340-a f340-b; do cst "$p" >"$O/cst-$p-4b.txt"
+  a4=$(cut -d'|' -f1,5,6,8,9,10 "$O/cst-$p-4a.txt"); b4=$(cut -d'|' -f1,5,6,8,9,10 "$O/cst-$p-4b.txt")
+  [ -n "$a4" ] && [ "$a4" = "$b4" ] || diff4+=" $p [$a4] -> [$b4];"; done
+why="server-only restart ($srv4) on boot $B1: name|restarts|containerID|lastExit|lastReason|lastFinished f340-a [$(cut -d'|' -f1,5,6,8,9,10 "$O/cst-f340-a-4b.txt" | tr '\n' ' ')] f340-b [$(cut -d'|' -f1,5,6,8,9,10 "$O/cst-f340-b-4b.txt" | tr '\n' ' ')]${diff4:+; CHANGED:$diff4}"
+[ "$srv4" = ok ] && [ -z "$diff4" ] && case_line f340_a_server_restart_keeps_laststate PASS "$why" || case_line f340_a_server_restart_keeps_laststate FAIL "$why"
 
 log "[4] reboot 2 (INFO): graceful machinectl poweroff + start"
 T_CUT2_E=$(now); machinectl poweroff "$N" >/dev/null 2>&1 || true

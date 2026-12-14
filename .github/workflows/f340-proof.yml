@@ -6,7 +6,7 @@
 name: f340-proof
 on:
   push:
-    branches: ["t3/f340-proof-gha", "t3/f340-proof-gha-r2"]
+    branches: ["t3/f340-proof-gha", "t3/f340-proof-gha-r2", "t3/f340-proof-gha-r3"]
 permissions:
   contents: read
 concurrency:
