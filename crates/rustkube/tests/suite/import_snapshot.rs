@@ -654,7 +654,7 @@ fn import(args: &[&str]) -> (u8, Value, String) {
 }
 
 /// Opens `<data_dir>/store` exactly like `rustkube-server-single` (durable mode).
-fn open_imported(data_dir: &Path) -> RaftStore {
+pub(super) fn open_imported(data_dir: &Path) -> RaftStore {
     let store = data_dir.join("store");
     let cfg = LinuxStoreConfig {
         dir: store.join("wal"),
