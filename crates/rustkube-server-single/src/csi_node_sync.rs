@@ -23,7 +23,12 @@
 //!   `PatchNodeStatus` sends), a `CSINode` `PUT`, `POST` or `DELETE`. A
 //!   conflict re-reads and recomputes; a delayed write can only land if
 //!   nothing changed since its read, and whatever it leaves behind that
-//!   the registry does not want is repaired by the next pass.
+//!   the registry does not want, from this process or any earlier one, is
+//!   repaired by the next pass after it is observed (F-321 r8: no write is
+//!   prevented, every stale one is repaired). A pass removes first
+//!   (`CSINode` entries, then `nodeID`s) and adds second (`nodeID`s and
+//!   labels, then `CSINode` entries), upstream's uninstall and install
+//!   orders.
 //! * **Upstream semantics.** A topology label the `Node` carries with
 //!   another value is a collision: nothing of that driver is written (a
 //!   registration fails, as upstream's), never an overwrite. Labels are
@@ -37,11 +42,12 @@
 //!   removal, then an addition (two writes).
 //! * **Start-up fence.** Until the watcher's initial socket scan completed
 //!   ([`CsiPluginRegistry::initial_scan_complete`](rk_csi_node::CsiPluginRegistry::initial_scan_complete),
-//!   an event, not a timer), a pass never prunes a name the registry does
-//!   not list (live plugins re-register first), except one this process
-//!   positively knows is absent; registrations in hand, the built-in entry
-//!   and a confirmed earlier `CSINode` are written as usual (F-321 r7,
-//!   R6-1: [`Desired::prune`]).
+//!   an event, not a timer; a failed enumeration is retried until it
+//!   succeeds), a pass never prunes a name this process never resolved
+//!   (live plugins re-register first); whatever it resolved and the
+//!   registry no longer lists, registrations in hand, the built-in entry
+//!   and a confirmed earlier `CSINode` are written as usual (F-321 r8, D4:
+//!   [`Desired::prune`]).
 //! * **`CSINode` owner.** Only a `CSINode` owned by the current `Node`
 //!   (owner reference UID = the `Node`'s UID) is reconciled; one owned by
 //!   an earlier incarnation of the `Node` is deleted (UID + RV
@@ -167,19 +173,23 @@ pub struct Desired {
     /// Whether entries of drivers the registry does not list are removed:
     /// the watcher's initial scan completed (the start-up fence).
     ///
-    /// F-321 r7 (R6-1), the scan fence gates ONLY that pruning of names
-    /// absent from the registry. Before the scan completed, writes a
+    /// F-321 r8 (D4), the scan fence gates ONLY the pruning of names this
+    /// process never resolved (a previous process's drivers whose sockets
+    /// were not scanned yet). Before the scan completed, writes a
     /// registration in hand drives (its additions and updates, and the
     /// removal of that same driver's immutable predecessor), the built-in
     /// entry's publication or removal from the known built-in driver state,
-    /// and the deletion of a `CSINode` confirmed to belong to an earlier
-    /// `Node` (re-read: [`csi_node_owner`]) all run, as on the upstream
-    /// kubelet; a name this process positively knows is absent
-    /// ([`Desired::absent`]) is pruned too.
+    /// the deletion of a `CSINode` confirmed to belong to an earlier `Node`
+    /// (re-read: [`csi_node_owner`]), and the removal of every name this
+    /// process resolved that the registry no longer lists
+    /// ([`Desired::absent`]: refused, rolled back after a failed
+    /// `NotifyRegistrationStatus`, deregistered) all run, as on the
+    /// upstream kubelet.
     pub prune: bool,
-    /// Names this process positively knows are absent, prunable before the
-    /// start-up fence: a candidate it rejected, or whose registration
-    /// failed partway or expired (never one the registry lists).
+    /// Before the start-up fence: the names this process resolved (a
+    /// registration it handled, whatever its outcome, or a name the registry
+    /// listed) that the desired state does not list; prunable. Empty once
+    /// the fence opened (the set is dropped with it).
     pub absent: BTreeSet<String>,
     /// The registry generation this state was computed from (F-321 r7,
     /// R6-6: work planned from an older generation is dropped).
@@ -217,13 +227,36 @@ pub struct NodePlan {
 /// # Errors
 /// An unparsable annotation (upstream refuses to rewrite it).
 pub fn plan_node(meta: &ObjectMeta, want: &Desired, removals: bool) -> Result<NodePlan, String> {
+    node_write(meta, want, true, removals)
+}
+
+/// The removals of [`plan_node`] alone (no `nodeID` or label added): the
+/// first `Node` write of a pass (F-321 r8, D2: removals before additions,
+/// so a `Node` at its annotation budget still sheds stale entries).
+///
+/// # Errors
+/// An unparsable annotation.
+pub fn plan_node_removals(meta: &ObjectMeta, want: &Desired) -> Result<NodePlan, String> {
+    node_write(meta, want, false, true)
+}
+
+fn node_write(
+    meta: &ObjectMeta,
+    want: &Desired,
+    additions: bool,
+    removals: bool,
+) -> Result<NodePlan, String> {
     let current = node_id_map(meta)?;
-    let (labels, blocked) = topology_plan(meta, want);
+    let (mut labels, blocked) = topology_plan(meta, want);
     let mut ids = current.clone();
-    for (name, d) in &want.drivers {
-        if !blocked.contains_key(name) {
-            ids.insert(name.clone(), d.node_id.clone());
+    if additions {
+        for (name, d) in &want.drivers {
+            if !blocked.contains_key(name) {
+                ids.insert(name.clone(), d.node_id.clone());
+            }
         }
+    } else {
+        labels.clear();
     }
     if removals {
         ids.retain(|name, _| {
@@ -302,6 +335,30 @@ pub fn plan_csi_drivers(
     blocked: &BTreeMap<String, String>,
     node: &str,
 ) -> Option<Vec<CSINodeDriver>> {
+    csi_write(existing, want, blocked, node, true)
+}
+
+/// The removals of [`plan_csi_drivers`] alone: entries it drops (no longer
+/// desired, an immutable change's old entry, an unavailable built-in
+/// entry) leave, every other entry stays verbatim and nothing is added
+/// (F-321 r8, D2: the first `CSINode` write of a pass).
+#[must_use]
+pub fn plan_csi_removals(
+    existing: &[CSINodeDriver],
+    want: &Desired,
+    blocked: &BTreeMap<String, String>,
+    node: &str,
+) -> Option<Vec<CSINodeDriver>> {
+    csi_write(existing, want, blocked, node, false)
+}
+
+fn csi_write(
+    existing: &[CSINodeDriver],
+    want: &Desired,
+    blocked: &BTreeMap<String, String>,
+    node: &str,
+    additions: bool,
+) -> Option<Vec<CSINodeDriver>> {
     let mut out = Vec::with_capacity(existing.len() + want.drivers.len() + 1);
     // Names listed after this write (kept or converged in place), and
     // names whose entry this write removes for an immutable change.
@@ -331,13 +388,16 @@ pub fn plan_csi_drivers(
             continue;
         }
         listed.insert(name);
-        if allocatable_count(e) == allocatable_count(&target) {
+        if !additions || allocatable_count(e) == allocatable_count(&target) {
             out.push(e.clone());
         } else {
             let mut kept = e.clone();
             kept.allocatable = target.allocatable;
             out.push(kept);
         }
+    }
+    if !additions {
+        return (out != existing).then_some(out);
     }
     for (name, d) in &want.drivers {
         let name = name.as_str();
@@ -753,7 +813,6 @@ fn new_csi_node(node: &Node, drivers: Vec<CSINodeDriver>) -> CSINode {
     }
 }
 
-mod fence;
 pub mod reconcile;
 
 #[cfg(test)]
@@ -936,6 +995,41 @@ mod tests {
         kv.iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    /// F-321-R7-ABSENT: names resolved before the start-up fence are
+    /// dropped by the first pass after it opened, and none is recorded
+    /// later (no candidate here reaches the API: each is refused first).
+    #[tokio::test]
+    async fn r7_absent_resolved_names_end_with_the_start_up_fence() {
+        use rk_csi_node::RegistrationHook as _;
+        let config = rk_client_remote::RemoteClientConfig::new("http://127.0.0.1:9").unwrap();
+        let client = rk_client_remote::RemoteClient::from_config(config).unwrap();
+        let registry = rk_csi_node::CsiPluginRegistry::new();
+        let sync = reconcile::CsiNodeSync::new(client, "n1", registry.clone())
+            .unwrap()
+            .with_timing(
+                Duration::from_millis(500),
+                reconcile::RESYNC,
+                Duration::from_secs(1),
+            );
+        let invalid = |name: &str| {
+            let keys: Vec<(String, String)> = (0..=MAX_TOPOLOGY_SEGMENTS)
+                .map(|i| (format!("example.com/k{i}"), "v".to_owned()))
+                .collect();
+            let refs: Vec<(&str, &str)> =
+                keys.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            Arc::new(candidate(name, "id", &refs))
+        };
+        for name in ["a.csi", "b.csi"] {
+            assert!(sync.before_commit(invalid(name)).await.is_err());
+        }
+        assert_eq!(sync.resolved_len(), 2, "resolved before the fence");
+        registry.mark_initial_scan_complete();
+        let _errors = Box::pin(sync.pass()).await;
+        assert_eq!(sync.resolved_len(), 0, "dropped with the fence");
+        assert!(sync.before_commit(invalid("c.csi")).await.is_err());
+        assert_eq!(sync.resolved_len(), 0, "nothing recorded past the fence");
     }
 
     #[test]

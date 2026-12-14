@@ -180,10 +180,15 @@ impl CsiPluginRegistry {
         }
     }
 
-    fn bump(&self, event: RegistryEvent) {
+    /// Bumps the generation; called with the drivers' write lock held, so
+    /// [`Self::snapshot`] never pairs a map with another generation.
+    fn bump_locked(&self) {
         self.inner
             .generation
             .send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    fn emit(&self, event: RegistryEvent) {
         // No subscribers is fine.
         let _receivers = self.inner.events.send(event);
     }
@@ -200,13 +205,17 @@ impl CsiPluginRegistry {
         driver: Arc<RegisteredCsiDriver>,
     ) -> Option<Arc<RegisteredCsiDriver>> {
         let name = driver.name.clone();
-        let old = self
-            .inner
-            .drivers
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.clone(), driver);
-        self.bump(RegistryEvent::Registered(name));
+        let old = {
+            let mut map = self
+                .inner
+                .drivers
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let old = map.insert(name.clone(), driver);
+            self.bump_locked();
+            old
+        };
+        self.emit(RegistryEvent::Registered(name));
         old
     }
 
@@ -230,7 +239,7 @@ impl CsiPluginRegistry {
             if !map.get(&name).is_some_and(|d| Arc::ptr_eq(d, committed)) {
                 return false;
             }
-            match prev {
+            let event = match prev {
                 Some(prev) => {
                     map.insert(name.clone(), prev);
                     RegistryEvent::Registered(name)
@@ -239,9 +248,11 @@ impl CsiPluginRegistry {
                     map.remove(&name);
                     RegistryEvent::Deregistered(name)
                 }
-            }
+            };
+            self.bump_locked();
+            event
         };
-        self.bump(event);
+        self.emit(event);
         true
     }
 
@@ -258,10 +269,14 @@ impl CsiPluginRegistry {
             let matches = map
                 .get(name)
                 .is_some_and(|d| socket.is_none_or(|s| d.registration_socket == s));
-            matches && map.remove(name).is_some()
+            let removed = matches && map.remove(name).is_some();
+            if removed {
+                self.bump_locked();
+            }
+            removed
         };
         if removed {
-            self.bump(RegistryEvent::Deregistered(name.to_owned()));
+            self.emit(RegistryEvent::Deregistered(name.to_owned()));
         }
         removed
     }
@@ -275,6 +290,19 @@ impl CsiPluginRegistry {
             .unwrap_or_else(PoisonError::into_inner)
             .get(name)
             .cloned()
+    }
+
+    /// The registered drivers with the [`Self::generation`] they belong to,
+    /// read under one lock (a consumer planning from the map can tell
+    /// whether it is still current).
+    #[must_use]
+    pub fn snapshot(&self) -> (u64, BTreeMap<String, Arc<RegisteredCsiDriver>>) {
+        let map = self
+            .inner
+            .drivers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        (*self.inner.generation.borrow(), map.clone())
     }
 
     /// Registered driver names (sorted).
@@ -326,12 +354,9 @@ impl CsiPluginRegistry {
     /// what it no longer lists). Idempotent; never reset.
     ///
     /// This fence gates only that pruning of names the registry does not
-    /// list (F-321 r7, R6-1): writes a registration in hand drives (and
-    /// the removal of its own immutable predecessor), a built-in driver's
-    /// publication from its known state, and removals of names a consumer
-    /// positively knows are absent (a candidate it refused, or whose
-    /// registration failed partway or expired) need not wait for it, as
-    /// on the upstream kubelet.
+    /// list (F-321 r8, D4): a consumer still removes what this process
+    /// itself resolved and no longer lists (a refused, rolled-back or
+    /// deregistered driver) before it, as on the upstream kubelet.
     pub fn mark_initial_scan_complete(&self) {
         self.inner.initial_scan.send_replace(true);
     }
