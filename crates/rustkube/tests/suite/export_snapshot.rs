@@ -2185,6 +2185,39 @@ fn export_pvs_recorded(
     (exp, out)
 }
 
+/// RC16FA-11 (r11): a `local.csi.rustkube.io` PV with origin `local-path`
+/// was adopted outside import, so no K3s original was recorded for it: the
+/// real binary refuses to export it (exit 6, nothing written), with or
+/// without `--skip-rejects`, pinned or not. Before (r10): it was rewritten
+/// into a `hostPath` from its own attributes.
+#[test]
+fn cli_export_refuses_csi_pvs_adopted_outside_import() {
+    let path = "/var/lib/rancher/k3s/storage/pvc-a_default_data";
+    for (tag, node) in [("pinned", Some("node-1")), ("unpinned", None)] {
+        for (i, extra) in [&["-o", "json"][..], &["--skip-rejects", "-o", "json"][..]]
+            .into_iter()
+            .enumerate()
+        {
+            let (refused, out) = export_pvs(
+                &format!("csi-adopted-{tag}-{i}"),
+                &[adopted_csi_pv("pvc-a", path, "Retain", node)],
+                extra,
+            );
+            assert_eq!(
+                refused.code, 6,
+                "{tag} {extra:?}: stdout={}",
+                refused.stdout
+            );
+            assert!(
+                refused.stdout.contains("pvc-a") && refused.stdout.contains("origin local-path"),
+                "{tag} {extra:?}: stdout={}",
+                refused.stdout
+            );
+            assert!(!out.exists(), "{tag}: a refused export writes nothing");
+        }
+    }
+}
+
 /// A `NodeSelectorTerm` requiring `key In values`.
 fn term(key: &str, values: &[&str]) -> NodeSelectorTerm {
     NodeSelectorTerm {
@@ -2523,6 +2556,385 @@ fn cli_export_rancher_local_path_pv_only_as_a_pinned_existing_directory() {
             assert!(!out.exists(), "{tag}: a refused export writes nothing");
         }
     }
+}
+
+/// RC16FA-11 (r11): rollback derives an adopted local-path PV from API state
+/// alone: the real binary exports the ORIGINAL object recorded at import
+/// while the live PV still is it. A live PV that differs only in status, the
+/// ownership-handoff annotation and resourceVersion exports the recorded
+/// original byte for byte (a `Directory` hostPath), and no RustKube-internal
+/// key reaches K3s. Before (r10): the live PV's own fields were exported.
+#[test]
+fn cli_export_adopted_pv_as_its_recorded_original() {
+    let original = recorded_original();
+    let mut handed_off = original.clone();
+    handed_off.metadata.annotations.as_mut().unwrap().insert(
+        "local.csi.rustkube.io/ownership-handoff".to_owned(),
+        "true".to_owned(),
+    );
+    handed_off.status.phase = "Released".to_owned();
+    handed_off.metadata.resource_version = "123".to_owned();
+    let (ok, out) = export_pvs_recorded(
+        "recorded-ok",
+        std::slice::from_ref(&handed_off),
+        std::slice::from_ref(&original),
+        &["--target-provider", "identity"],
+        &["-o", "json"],
+    );
+    assert_eq!(ok.code, 0, "stdout={} stderr={}", ok.stdout, ok.stderr);
+    let db = bolt::read_etcd(&fs::read(&out).unwrap()).unwrap();
+    let kv = db
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/persistentvolumes/pvc-o")
+        .unwrap();
+    assert_eq!(
+        kv.value,
+        pb(original.clone()),
+        "the recorded original, verbatim"
+    );
+    let back = PersistentVolume::decode_from_storage(&kv.value, &storage_opts()).unwrap();
+    let hp = back.spec.persistent_volume_source.host_path.unwrap();
+    assert_eq!(hp.type_.as_deref(), Some("Directory"));
+    assert!(
+        db.kvs
+            .iter()
+            .all(|k| !k.key.starts_with(b"/registry/rustkube.internal/")),
+        "no RustKube-internal key reaches K3s"
+    );
+}
+
+/// The unchanged adopted PV every refusal case of
+/// [`cli_export_refuses_a_recreated_or_changed_adopted_pv`] starts from.
+fn recorded_original() -> PersistentVolume {
+    rancher_pv(
+        "pvc-o",
+        "/var/lib/rancher/k3s/storage/pvc-o_default_data",
+        "Retain",
+        Some("Directory"),
+        vec![term("kubernetes.io/hostname", &["node-1"])],
+    )
+}
+
+/// RC16FA-11 (r11): a live adopted PV that is no longer the object recorded
+/// at import refuses the export (exit 6, nothing written), `--skip-rejects`
+/// or not, naming the PV and the field: a same-name PV recreated with a new
+/// uid, one bound to a new claim, a changed reclaim policy, and a PV with no
+/// record. Before (r10): any live PV of that shape was exported from its own
+/// fields, a recreated one included.
+#[test]
+fn cli_export_refuses_a_recreated_or_changed_adopted_pv() {
+    let original = recorded_original();
+    let mut recreated = original.clone();
+    recreated.metadata.uid = "uid-pvc-o-new".to_owned();
+    let mut reclaimed = original.clone();
+    reclaimed.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
+    let mut reclaimed_record = reclaimed.clone();
+    reclaimed_record.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+    let mut rebound = original.clone();
+    rebound.spec.claim_ref.as_mut().unwrap().uid = "uid-claim-other".to_owned();
+    let cases: Vec<(&str, PersistentVolume, Vec<PersistentVolume>, &str)> = vec![
+        (
+            "recreated",
+            recreated,
+            vec![original.clone()],
+            "metadata.uid",
+        ),
+        (
+            "rebound",
+            rebound,
+            vec![original.clone()],
+            "spec.claimRef.uid",
+        ),
+        (
+            "reclaim",
+            reclaimed,
+            vec![reclaimed_record],
+            "spec.persistentVolumeReclaimPolicy",
+        ),
+        (
+            "no-record",
+            original.clone(),
+            Vec::new(),
+            "has no adoption record",
+        ),
+    ];
+    for (tag, live, records, why) in cases {
+        for (i, extra) in [&["-o", "json"][..], &["--skip-rejects", "-o", "json"][..]]
+            .into_iter()
+            .enumerate()
+        {
+            let (refused, out) = export_pvs_recorded(
+                &format!("recorded-{tag}-{i}"),
+                std::slice::from_ref(&live),
+                &records,
+                &["--target-provider", "identity"],
+                extra,
+            );
+            assert_eq!(
+                refused.code, 6,
+                "{tag} {extra:?}: stdout={}",
+                refused.stdout
+            );
+            assert!(
+                refused.stdout.contains("pvc-o") && refused.stdout.contains(why),
+                "{tag} {extra:?}: want `pvc-o` and `{why}`: stdout={}",
+                refused.stdout
+            );
+            assert!(!out.exists(), "{tag}: a refused export writes nothing");
+        }
+    }
+}
+
+/// Every file, directory and link under `dir` whose name starts with `stem`
+/// (recursively), with its bytes or link target: the published state of one
+/// export destination.
+fn published_state(dir: &std::path::Path, stem: &str) -> BTreeMap<String, Vec<u8>> {
+    fn walk(p: &std::path::Path, rel: String, out: &mut BTreeMap<String, Vec<u8>>) {
+        let md = fs::symlink_metadata(p).unwrap();
+        if md.file_type().is_symlink() {
+            let t = fs::read_link(p).unwrap();
+            out.insert(rel, format!("-> {}", t.display()).into_bytes());
+        } else if md.is_dir() {
+            out.insert(format!("{rel}/"), Vec::new());
+            for e in fs::read_dir(p).unwrap() {
+                let e = e.unwrap();
+                let name = e.file_name().into_string().unwrap();
+                walk(&e.path(), format!("{rel}/{name}"), out);
+            }
+        } else {
+            out.insert(rel, fs::read(p).unwrap());
+        }
+    }
+    let mut out = BTreeMap::new();
+    for e in fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name().into_string().unwrap();
+        if name.starts_with(stem) {
+            walk(&e.path(), name, &mut out);
+        }
+    }
+    out
+}
+
+/// RC16FA-11-F (r11): the rollback export is one all-or-nothing pass. After
+/// a good pair is published, an export of a store whose adopted PV was
+/// recreated (new uid) is refused (exit 6) and leaves the published pair
+/// byte-identical (every generation, link and manifest), with `--force`,
+/// `--skip-rejects` or both; and in the recovery state (a database link
+/// without its manifest) the refused export touches nothing, so
+/// `verify-export --finish-publication` still completes the good pair.
+#[test]
+fn cli_refused_export_leaves_the_published_pair_byte_identical() {
+    let root = test_dir("export-rc16fa11-f");
+    let (src_dir, kek) = seed_store_with_kms(&root);
+    let lp = "/var/lib/rancher/k3s/storage";
+    let original = rancher_pv(
+        "pvc-f",
+        &format!("{lp}/pvc-f_default_data"),
+        "Retain",
+        Some("DirectoryOrCreate"),
+        vec![term("kubernetes.io/hostname", &["node-1"])],
+    );
+    let pv_key = "/registry/persistentvolumes/pvc-f";
+    let rec = rustkube::migrate::adopted_pv::AdoptedPvRecord::new(&original, &pb(original.clone()));
+    let store = open(&src_dir);
+    put(&store, pv_key, pb(original.clone()));
+    put(
+        &store,
+        core::str::from_utf8(&rec.key()).unwrap(),
+        rec.to_json(),
+    );
+    store.shutdown();
+    let save = |tag: &str| {
+        let rksnap = root.join(format!("{tag}.rksnap"));
+        let o = cli(&[
+            "ctl",
+            "snapshot",
+            "save",
+            s(&rksnap),
+            "--data-dir",
+            s(&src_dir),
+            SAVE_FLAGS[0],
+            SAVE_FLAGS[1],
+            SAVE_FLAGS[2],
+        ]);
+        assert_eq!(o.code, 0, "save {tag}: {o:?}");
+        rksnap
+    };
+    let pair = root.join("pair.db");
+    let export = |rksnap: &std::path::Path, extra: &[&str]| {
+        let mut args = vec![
+            "migrate",
+            "export-snapshot",
+            "--fence-rev",
+            "1",
+            s(rksnap),
+            "--out",
+            s(&pair),
+            "--kms-key-file",
+            s(&kek),
+            "--target-provider",
+            "identity",
+            "-o",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        bin(&args, None)
+    };
+    let verify = || {
+        let v = bin(&["migrate", "verify-export", s(&pair), "-o", "json"], None);
+        assert_eq!(v.code, 0, "verify: {} {}", v.stdout, v.stderr);
+    };
+
+    let good = save("good");
+    let r = export(&good, &[]);
+    assert_eq!(r.code, 0, "good: {} {}", r.stdout, r.stderr);
+    verify();
+    let published = published_state(&root, "pair.db");
+    assert!(published.len() >= 4, "{:?}", published.keys());
+
+    // The PV recreated under the same name with a new uid.
+    let mut recreated = original.clone();
+    recreated.metadata.uid = "uid-pvc-f-new".to_owned();
+    let store = open(&src_dir);
+    put(&store, pv_key, pb(recreated));
+    store.shutdown();
+    let bad = save("bad");
+    for extra in [
+        &["--force"][..],
+        &["--force", "--skip-rejects"][..],
+        &[][..],
+        &["--skip-rejects"][..],
+    ] {
+        let r = export(&bad, extra);
+        assert_eq!(r.code, 6, "{extra:?}: {}", r.stdout);
+        assert!(
+            r.stdout.contains("pvc-f") && r.stdout.contains("metadata.uid"),
+            "{extra:?}: {}",
+            r.stdout
+        );
+        assert_eq!(
+            published_state(&root, "pair.db"),
+            published,
+            "{extra:?}: the published pair is byte-identical"
+        );
+        verify();
+    }
+
+    // Recovery state: the database link without its manifest link.
+    let man = root.join("pair.db.manifest.json");
+    fs::remove_file(&man).unwrap();
+    let interrupted = published_state(&root, "pair.db");
+    let r = export(&bad, &["--force"]);
+    assert_eq!(r.code, 6, "recovery: {}", r.stdout);
+    assert_eq!(
+        published_state(&root, "pair.db"),
+        interrupted,
+        "the refused export touches nothing in recovery"
+    );
+    let fin = bin(
+        &["migrate", "verify-export", s(&pair), "--finish-publication"],
+        None,
+    );
+    assert_eq!(fin.code, 0, "finish: {} {}", fin.stdout, fin.stderr);
+    assert_eq!(
+        published_state(&root, "pair.db"),
+        published,
+        "finishing restores exactly the good pair"
+    );
+    verify();
+}
+
+/// RC16FA-11-E (r11): the PV set a rollback checks is the verified snapshot's
+/// own, whatever the target encryption covers. With a wildcard (`*.*`)
+/// aescbc target the real binary still refuses an adopted PV without its
+/// record (exit 6, nothing written, `--skip-rejects` or not), and with its
+/// record exports the original as a `Directory` hostPath, encrypted under the
+/// configured key (decrypted here independently).
+#[test]
+fn cli_export_wildcard_encryption_never_hides_a_local_pv() {
+    let root = test_dir("export-rc16fa11-wildcard-cfg");
+    let cfg = root.join("encryption-config.json");
+    let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    fs::write(
+        &cfg,
+        serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{
+                "resources": ["*.*"],
+                "providers": [
+                    { "aescbc": { "keys": [{ "name": "k1", "secret": b64_32 }] } },
+                    { "identity": {} }
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+    let target = ["--k3s-encryption-config", s(&cfg)];
+    let lp = "/var/lib/rancher/k3s/storage";
+    let pv = rancher_pv(
+        "pvc-w",
+        &format!("{lp}/pvc-w_default_data"),
+        "Retain",
+        Some("DirectoryOrCreate"),
+        vec![term("kubernetes.io/hostname", &["node-1"])],
+    );
+    for (i, extra) in [&["-o", "json"][..], &["--skip-rejects", "-o", "json"][..]]
+        .into_iter()
+        .enumerate()
+    {
+        let (refused, out) = export_pvs_recorded(
+            &format!("wildcard-missing-{i}"),
+            std::slice::from_ref(&pv),
+            &[],
+            &target,
+            extra,
+        );
+        assert_eq!(refused.code, 6, "{extra:?}: stdout={}", refused.stdout);
+        assert!(
+            refused.stdout.contains("pvc-w") && refused.stdout.contains("has no adoption record"),
+            "{extra:?}: stdout={}",
+            refused.stdout
+        );
+        assert!(!out.exists(), "a refused export writes nothing");
+    }
+    let (ok, out) = export_pvs_recorded(
+        "wildcard-ok",
+        std::slice::from_ref(&pv),
+        std::slice::from_ref(&pv),
+        &target,
+        &["-o", "json"],
+    );
+    assert_eq!(ok.code, 0, "stdout={} stderr={}", ok.stdout, ok.stderr);
+    let db = bolt::read_etcd(&fs::read(&out).unwrap()).unwrap();
+    let stored = &db
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/persistentvolumes/pvc-w")
+        .unwrap()
+        .value;
+    let body = stored
+        .strip_prefix(b"k8s:enc:aescbc:v1:k1:")
+        .expect("the PV is encrypted under the wildcard rule");
+    let plain = independent_cbc_decrypt(
+        b"0123456789abcdef0123456789abcdef",
+        &body[..16],
+        &body[16..],
+        &root,
+    );
+    let got = PersistentVolume::decode_from_storage(&plain, &storage_opts()).unwrap();
+    let hp = got
+        .spec
+        .persistent_volume_source
+        .host_path
+        .as_ref()
+        .unwrap();
+    assert_eq!(hp.type_.as_deref(), Some("Directory"));
+    assert_eq!(got.metadata.uid, "uid-pvc-w");
 }
 
 /// RC16FA-11-C: every built-in `local.csi.rustkube.io` volume the real binary
