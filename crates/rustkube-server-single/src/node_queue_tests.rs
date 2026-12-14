@@ -1,0 +1,346 @@
+//! F-326 r9 (D19, D21-D24): the node controller's per-Node rate-limited
+//! queue and its evidence-only fence settlement, driven through ONE spec
+//! reconcile or the running controller ([`run_node_controller_with_join`],
+//! `NodeLifecycle` health, agent join) with Tokio time paused.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rk_informer::ShutdownController;
+use rk_kubelet::clock::SystemClock;
+use rk_kubelet::fake::FakeApiServer;
+
+use super::imported_pod_cidr_tests::{
+    assigned, block, node, policy, reconcile, report, spec_of, within,
+};
+use super::*;
+use crate::node_ipam::gate_client::GateClient;
+use crate::node_ipam::{FENCE_ANNOTATION, NodeCidrPolicy, WriteOutcome};
+
+/// F-326 D19: a fence answered with the unchanged Node at its old
+/// resourceVersion (an elided update) proves nothing: the ambiguous write
+/// it fences keeps its block, so a refused write of a frees nothing, b
+/// gets a disjoint block, and the late commit leaves both disjoint.
+#[tokio::test]
+async fn d19_an_elided_fence_never_frees_the_write_it_fences() {
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    api.create(&node("a", 1, "", &[])).unwrap();
+    api.create(&node("b", 2, "", &[])).unwrap();
+    let client = GateClient::new(api.clone());
+    let ipam = SharedIpam::new(policy());
+    client.lose_next_update();
+    assert!(!reconcile(&client, &ipam, "a", true).await, "504");
+    // a's fence comes back unchanged; a's next write is refused.
+    client.elide_next_update();
+    client.refuse_next_update_of("a");
+    let _fenced = reconcile(&client, &ipam, "a", true).await;
+    assert!(reconcile(&client, &ipam, "b", true).await);
+    let late = client.apply_lost().await;
+    assert!(late.iter().all(Result::is_ok), "{late:?}");
+    assert_eq!(spec_of(&api, "a"), block("10.244.0.0/24"));
+    assert_eq!(
+        spec_of(&api, "b"),
+        block("10.244.1.0/24"),
+        "b got the block a's late write commits"
+    );
+    assert!(report(&api, &ipam).is_empty(), "disjoint");
+}
+
+/// An API pipeline over an in-memory Raft store with identical updates
+/// elided, as the server runs it.
+fn pipeline_client() -> rk_apiserver::LoopbackClient<RaftStore> {
+    let geo = rk_wal::Geometry {
+        segment_len: 4 << 20,
+        slots: 4,
+    };
+    let (store, _) = RaftStore::open(
+        rk_wal::MemStore::new(geo).expect("open mem wal"),
+        rk_raft_store::MemCheckpointStore::default(),
+        rk_raft_store::RaftConfig::default(),
+    )
+    .expect("open in-memory RaftStore");
+    let pipeline = Arc::new(rk_apiserver::ApiPipeline::new(store).with_config(
+        rk_apiserver::PipelineConfig {
+            elide_noop_updates: true,
+            admission: None,
+        },
+    ));
+    rk_apiserver::LoopbackClient::new(pipeline)
+}
+
+/// F-326 D19 through the real pipeline (identical updates elided): an
+/// imported Node already carries, as its fence annotation, the
+/// resourceVersion its write produced, so a fence naming only that
+/// resourceVersion is identical and comes back at the SAME
+/// resourceVersion. The controller's fence names a value the Node does
+/// not carry, commits (a newer resourceVersion) and only then is a
+/// recomputed.
+#[tokio::test]
+async fn d19_a_fence_is_never_an_identical_update_through_the_pipeline() {
+    let client = pipeline_client();
+    let ctx = RequestContext::new(node_controller_identity());
+    let a0 = client
+        .create_typed(
+            &ctx,
+            &Typed(node("a", 1, "", &[])),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let r0: u64 = a0.0.metadata.resource_version.parse().unwrap();
+    let mut seeded = a0.0.clone();
+    seeded
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(FENCE_ANNOTATION.to_owned(), (r0 + 1).to_string());
+    let a1 = client
+        .update_typed(&ctx, &Typed(seeded), &UpdateOptions::default())
+        .await
+        .unwrap();
+    let r1 = a1.0.metadata.resource_version.clone();
+    assert_eq!(r1, (r0 + 1).to_string(), "an idle store");
+    let same = client
+        .update_typed(&ctx, &a1, &UpdateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        same.0.metadata.resource_version, r1,
+        "the pipeline elides an identical update"
+    );
+
+    // a's write at r1 had an ambiguous outcome: a is fenced next.
+    let ipam = SharedIpam::new(policy());
+    {
+        let mut turn = ipam.begin_allocation().await;
+        turn.refresh(&client, &ctx).await.unwrap();
+        assert_eq!(
+            turn.allocate("a", &r1),
+            Assignment::Write("10.244.0.0/24".to_owned())
+        );
+        turn.record_outcome("a", WriteOutcome::Uncertain);
+    }
+    assert!(reconcile(&client, &ipam, "a", true).await);
+    let a = client
+        .get_typed::<NodeObj>(&ctx, NamespaceScope::Cluster, "a", &GetOptions::default())
+        .await
+        .unwrap();
+    let fence =
+        a.0.metadata
+            .annotations
+            .as_ref()
+            .and_then(|m| m.get(FENCE_ANNOTATION))
+            .cloned();
+    assert_ne!(
+        fence.as_deref(),
+        Some(r1.as_str()),
+        "the fence was identical to the stored Node (elided)"
+    );
+    assert_eq!(a.0.spec.pod_cidr, "10.244.0.0/24");
+    let rv: u64 = a.0.metadata.resource_version.parse().unwrap();
+    assert!(rv >= r0 + 3, "fence and write both committed: {rv}");
+}
+
+/// A fake with one unrelated object (an empty fake lists at
+/// resourceVersion "0", which no informer accepts as a sync point).
+fn seeded() -> FakeApiServer {
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let mut cm = rk_api_core::ConfigMap::default();
+    cm.metadata.name = "rv-seed".to_owned();
+    cm.metadata.namespace = "default".to_owned();
+    api.create(&cm).unwrap();
+    api
+}
+
+fn one_block() -> NodeCidrPolicy {
+    NodeCidrPolicy::new("10.244.0.0/24".parse().unwrap(), 24).unwrap()
+}
+
+fn run(
+    client: &GateClient,
+    ipam: &SharedIpam,
+    initial: Option<oneshot::Sender<bool>>,
+) -> (ShutdownController, tokio::task::JoinHandle<()>) {
+    let ctl = ShutdownController::new();
+    let task = tokio::spawn(run_node_controller_with_join(
+        client.clone(),
+        String::new(),
+        ipam.clone(),
+        Some(Duration::from_secs(40)),
+        NodeHealthOwner::NodeLifecycle,
+        initial,
+        ctl.signal(),
+    ));
+    (ctl, task)
+}
+
+/// Lets every runnable task run WITHOUT advancing paused time (a
+/// self-waking loop never lets the clock auto-advance, so a test that
+/// slept here would hang instead of failing).
+async fn spin_until(cond: impl Fn() -> bool) -> bool {
+    for _ in 0..20_000 {
+        if cond() {
+            return true;
+        }
+        tokio::task::yield_now().await;
+    }
+    cond()
+}
+
+fn fence_of(api: &FakeApiServer, name: &str) -> Option<String> {
+    api.get::<Node>("", name)
+        .and_then(|n| n.metadata.annotations)
+        .and_then(|m| m.get(FENCE_ANNOTATION).cloned())
+}
+
+/// F-326 D21: a Node whose every write is refused is retried with
+/// backoff, never woken by the block its own refusal released; another
+/// Node gets that block meanwhile. Real time on two workers: a
+/// self-waking loop would starve a paused clock instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d21_a_refused_writer_never_wakes_itself() {
+    let api = seeded();
+    let client = GateClient::new(api.clone());
+    let ipam = SharedIpam::new(one_block());
+    let (tx, rx) = oneshot::channel();
+    let (ctl, task) = run(&client, &ipam, Some(tx));
+    assert_eq!(within("initial pass", rx).await.ok(), Some(true));
+    client.fail_updates_of("a", u32::MAX, 422);
+    api.create(&node("a", 1, "", &[])).unwrap();
+    within("a's first write", async {
+        while client.updates_of("a") == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        client.updates_of("a"),
+        1,
+        "a's writes within 500 ms of its first refusal"
+    );
+    api.create(&node("b", 2, "", &[])).unwrap();
+    assert_eq!(assigned(&api, "b").await, block("10.244.0.0/24"));
+    ctl.shutdown();
+    within("controller stop", task).await.unwrap();
+}
+
+/// F-326 D22: events of other Nodes never postpone a Node's retry: its
+/// deadline is absolute. a's first write fails `503`; an unrelated Node
+/// changes every 500 ms; a is fenced and assigned at its deadline.
+#[tokio::test(start_paused = true)]
+async fn d22_other_nodes_events_never_postpone_a_retry() {
+    let api = seeded();
+    api.create(&node("pre", 1, "10.244.9.0/24", &["10.244.9.0/24"]))
+        .unwrap();
+    let client = GateClient::new(api.clone());
+    let ipam = SharedIpam::new(policy());
+    let (tx, rx) = oneshot::channel();
+    let (ctl, task) = run(&client, &ipam, Some(tx));
+    assert_eq!(within("initial pass", rx).await.ok(), Some(true));
+    client.fail_updates_of("a", 1, 503);
+    api.create(&node("a", 2, "", &[])).unwrap();
+    let start = tokio::time::Instant::now();
+    let mut tick = 0u32;
+    while spec_of(&api, "a").0.is_empty() && start.elapsed() < Duration::from_secs(35) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tick += 1;
+        let mut pre = api.get::<Node>("", "pre").unwrap();
+        pre.metadata
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .insert("tick".to_owned(), tick.to_string());
+        api.force_update(&pre).unwrap();
+    }
+    assert_eq!(
+        spec_of(&api, "a"),
+        block("10.244.0.0/24"),
+        "a unassigned after {:?} of unrelated Node updates",
+        start.elapsed()
+    );
+    assert!(fence_of(&api, "a").is_some(), "a was fenced first");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    ctl.shutdown();
+    within("controller stop", task).await.unwrap();
+}
+
+/// F-326 D23: deleting a Node whose write is unsettled wakes the Node
+/// waiting for a block (it gets the only one), and the deleted Node's
+/// retries stop.
+#[tokio::test(start_paused = true)]
+async fn d23_deleting_an_unsettled_holder_wakes_the_waiter() {
+    let api = seeded();
+    let client = GateClient::new(api.clone());
+    let ipam = SharedIpam::new(one_block());
+    let (tx, rx) = oneshot::channel();
+    let (ctl, task) = run(&client, &ipam, Some(tx));
+    assert_eq!(within("initial pass", rx).await.ok(), Some(true));
+    client.lose_next_update();
+    api.create(&node("a", 1, "", &[])).unwrap();
+    assert!(
+        spin_until(|| client.updates_of("a") > 0).await,
+        "a attempted"
+    );
+    api.create(&node("b", 2, "", &[])).unwrap();
+    spin_until(|| false).await;
+    assert_eq!(spec_of(&api, "b"), (String::new(), Vec::new()), "no block");
+    api.delete::<Node>("", "a", None).unwrap();
+    assert_eq!(assigned(&api, "b").await, block("10.244.0.0/24"));
+    let tried = client.updates_of("a");
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(client.updates_of("a"), tried, "a's retries stopped");
+    ctl.shutdown();
+    within("controller stop", task).await.unwrap();
+}
+
+/// F-326 D23: an ordinary deletion of the sole committed holder wakes the
+/// Node waiting for a block.
+#[tokio::test(start_paused = true)]
+async fn d23_deleting_the_committed_holder_wakes_the_waiter() {
+    let api = seeded();
+    let client = GateClient::new(api.clone());
+    let ipam = SharedIpam::new(one_block());
+    let (tx, rx) = oneshot::channel();
+    let (ctl, task) = run(&client, &ipam, Some(tx));
+    assert_eq!(within("initial pass", rx).await.ok(), Some(true));
+    api.create(&node("a", 1, "", &[])).unwrap();
+    assert_eq!(assigned(&api, "a").await, block("10.244.0.0/24"));
+    api.create(&node("b", 2, "", &[])).unwrap();
+    spin_until(|| false).await;
+    assert_eq!(spec_of(&api, "b"), (String::new(), Vec::new()), "no block");
+    api.delete::<Node>("", "a", None).unwrap();
+    assert_eq!(assigned(&api, "b").await, block("10.244.0.0/24"));
+    ctl.shutdown();
+    within("controller stop", task).await.unwrap();
+}
+
+/// F-326 D24: a failed write in the controller's FIRST pass is retried
+/// like any other (no all-must-succeed gate): a Node present at start
+/// whose first write fails `503` and a Node added later both get disjoint
+/// blocks.
+#[tokio::test(start_paused = true)]
+async fn d24_a_failed_initial_write_is_retried_through_the_queue() {
+    let api = seeded();
+    api.create(&node("a", 1, "", &[])).unwrap();
+    let client = GateClient::new(api.clone());
+    client.fail_updates_of("a", 1, 503);
+    let ipam = SharedIpam::new(policy());
+    let (ctl, task) = run(&client, &ipam, None);
+    within("a's first write", async {
+        while client.updates_of("a") == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    api.create(&node("b", 2, "", &[])).unwrap();
+    let b = assigned(&api, "b").await;
+    let a = assigned(&api, "a").await;
+    assert_ne!(a, b);
+    assert!(report(&api, &ipam).is_empty(), "disjoint");
+    ctl.shutdown();
+    within("controller stop", task).await.unwrap();
+}
