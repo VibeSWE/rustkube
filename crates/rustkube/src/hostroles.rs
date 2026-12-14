@@ -49,6 +49,9 @@ pub struct UnitState {
     pub name: String,
     /// `LoadState=loaded`.
     pub loaded: bool,
+    /// The raw `LoadState` (`loaded`, `not-found`, `bad-setting`, `error`,
+    /// `masked`, …; empty when unknown).
+    pub load_state: String,
     /// `ActiveState` is `active`, `activating`, `reloading` or
     /// `deactivating` (processes may run).
     pub active: bool,
@@ -68,6 +71,16 @@ impl UnitState {
     #[must_use]
     pub fn present(&self) -> bool {
         self.active || (self.loaded && self.fragment.is_some())
+    }
+
+    /// F-324 R6-1: any sign that this unit is installed or was installed
+    /// here, whatever its state: it has processes, a unit file, or a load
+    /// state other than `not-found` (`bad-setting`, `error`, `masked` …).
+    #[must_use]
+    pub fn evidenced(&self) -> bool {
+        self.active
+            || self.fragment.is_some()
+            || !matches!(self.load_state.as_str(), "" | "not-found")
     }
 }
 
@@ -92,7 +105,10 @@ pub fn parse_show(text: &str, names: &[&str]) -> Vec<UnitState> {
             let v = v.trim();
             match k {
                 "Id" if !v.is_empty() => u.name = v.to_owned(),
-                "LoadState" => u.loaded = v == "loaded",
+                "LoadState" => {
+                    u.loaded = v == "loaded";
+                    v.clone_into(&mut u.load_state);
+                }
                 "ActiveState" => {
                     u.active = matches!(v, "active" | "activating" | "reloading" | "deactivating");
                 }
@@ -142,6 +158,7 @@ pub fn file_units(unit_dir: &Path) -> Vec<UnitState> {
             UnitState {
                 name: (*n).to_owned(),
                 loaded: exists,
+                load_state: if exists { "loaded" } else { "not-found" }.to_owned(),
                 fragment: exists.then_some(f),
                 ..UnitState::default()
             }

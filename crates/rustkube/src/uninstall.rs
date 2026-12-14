@@ -319,8 +319,9 @@ pub fn resolve_host(
 /// overlap the staying role's state (A2-2, A2-5, A2-6). Only plain
 /// `--role all` (the default) keeps warn-and-continue with the defaults.
 ///
-/// F-324 r6, a host with both roles (from systemd, or from the unit files
-/// when discovery fails): S1, only [`Role::All`]; S2, the plan's trees are
+/// F-324 r6/r7, a host with both roles ([`role_evidence`] for both, or any
+/// discovery error: when in doubt, it's dual): S1, only [`Role::All`]; S2,
+/// the plan's trees are
 /// the fixed defaults of [`Layout::defaults`] ([`Layout::fixed_layout`]),
 /// never paths read from configuration; a deviation from the fixed layout
 /// ([`colocated_layout`]) is a warning.
@@ -336,17 +337,17 @@ pub fn resolve_roles(
     probe: &dyn crate::colocation::Probe,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
-    use crate::service::{AGENT_RT_UNIT, AGENT_UNIT, SERVER_UNIT};
+    use crate::service::AGENT_UNIT;
     let strict = role != Role::All || keep_data;
+    // R6-1: each role's evidence comes from the raw unit states and the
+    // fixed paths, before anything is parsed.
+    let (server_seen, agent_seen) = role_evidence(units.as_deref().ok(), probe);
     let (roles, failed) = match units.and_then(|u| crate::hostroles::discover(u, read)) {
         Ok(r) => (r, None),
         Err(e) => (crate::hostroles::Roles::default(), Some(e)),
     };
-    let on_disk = |n: &str| probe.meta(&layout.unit_dir.join(n)).is_some();
-    let dual = match failed {
-        None => roles.server.is_some() && roles.has_agent(),
-        Some(_) => on_disk(SERVER_UNIT) && (on_disk(AGENT_UNIT) || on_disk(AGENT_RT_UNIT)),
-    };
+    // When in doubt, it's dual: both roles evidenced, or discovery failed.
+    let dual = (server_seen && agent_seen) || failed.is_some();
     if dual && role != Role::All {
         return Err(DUAL_ROLE_SCOPE.to_owned());
     }
@@ -427,6 +428,32 @@ pub fn resolve_roles(
         ));
     }
     Ok(())
+}
+
+/// F-324 R6-1: whether each role `(server, agent)` shows any sign of being
+/// installed, from `units` (systemd's raw states, `None` when the query
+/// failed) and the fixed paths, before any configuration is read: its unit
+/// in any load or active state ([`crate::hostroles::UnitState::evidenced`]:
+/// `bad-setting`, inactive with a fragment, running without one …), its
+/// unit file in [`crate::service::DEFAULT_UNIT_DIR`], or its fixed data
+/// root.
+#[must_use]
+pub fn role_evidence(
+    units: Option<&[crate::hostroles::UnitState]>,
+    probe: &dyn crate::colocation::Probe,
+) -> (bool, bool) {
+    use crate::service::{AGENT_RT_UNIT, AGENT_UNIT, DEFAULT_UNIT_DIR, SERVER_UNIT};
+    let unit = |name: &str| {
+        units.is_some_and(|us| us.iter().any(|u| u.name == name && u.evidenced()))
+            || probe
+                .meta(&Path::new(DEFAULT_UNIT_DIR).join(name))
+                .is_some()
+    };
+    let root = |dir: &str| probe.meta(Path::new(dir)).is_some();
+    (
+        unit(SERVER_UNIT) || root(crate::colocation::VOTER_DATA_DIR),
+        unit(AGENT_UNIT) || unit(AGENT_RT_UNIT) || root(crate::service::AGENT_DATA_DIR),
+    )
 }
 
 /// S1: a role scope on a host with both roles.

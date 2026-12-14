@@ -53,6 +53,17 @@ fn systemctl_show_is_parsed_per_unit() {
     assert!(!u[1].present() && u[1].fragment.is_none() && u[1].cgroup.is_none());
     // Running with its unit file gone: present, and unresolvable.
     assert!(u[2].active && !u[2].loaded && u[2].present());
+    // R6-1: the raw load state is kept; evidence is any state but an
+    // inactive not-found unit without a file.
+    assert_eq!(u[0].load_state, "loaded");
+    assert!(u[0].evidenced() && !u[1].evidenced() && u[2].evidenced());
+    let bad = parse_show(
+        "Id=rustkube.service\nLoadState=bad-setting\nActiveState=inactive\n\
+         FragmentPath=/etc/systemd/system/rustkube.service\n",
+        &service::ALL_UNITS[..1],
+    );
+    assert!(!bad[0].loaded && !bad[0].present() && bad[0].evidenced());
+    assert_eq!(bad[0].load_state, "bad-setting");
 }
 
 fn reader(files: &[(&str, &str)]) -> impl Fn(&Path) -> io::Result<String> {

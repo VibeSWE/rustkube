@@ -1640,6 +1640,86 @@ fn a_role_scope_is_refused_on_a_dual_role_host() {
     assert!(!l.unwrap().fixed_layout);
 }
 
+/// F-324 R6-1: partial discovery is still a dual host ("when in doubt,
+/// it's dual"): a voter inactive with LoadState=bad-setting and its
+/// fragment on disk, a voter running with no fragment (discovery fails),
+/// or a voter's data root beside the worker's units. Scoped removal is
+/// refused, and plain `--role all` resolves to the fixed plan, nothing
+/// read from configuration.
+#[test]
+fn partial_discovery_is_still_a_dual_host() {
+    let units = dual_units(&format!("{VOTER_WORDS} --proxy-bpf-pin-root /srv/shared"));
+    let server_ix = units
+        .0
+        .iter()
+        .position(|u| u.name == service::SERVER_UNIT)
+        .unwrap();
+    let mut bad_setting = units.clone();
+    let u = &mut bad_setting.0[server_ix];
+    u.loaded = false;
+    u.active = false;
+    "bad-setting".clone_into(&mut u.load_state);
+    let mut no_fragment = units.clone();
+    let u = &mut no_fragment.0[server_ix];
+    u.loaded = false;
+    u.active = true;
+    u.fragment = None;
+    "not-found".clone_into(&mut u.load_state);
+    for (name, case) in [("bad-setting", bad_setting), ("no fragment", no_fragment)] {
+        for role in [Role::Agent, Role::Server] {
+            let (r, _) = resolved(role, false, Ok(case.clone()));
+            assert_eq!(r, Err(DUAL_ROLE_SCOPE.to_owned()), "{name} {role:?}");
+        }
+        let (l, _) = resolved(Role::All, false, Ok(case));
+        let l = l.unwrap_or_else(|e| panic!("{name}: plain all: {e}"));
+        assert!(l.fixed_layout, "{name}: plain all must use the fixed plan");
+        let mut existing = l.recursive_roots();
+        existing.push(pb("/srv/shared"));
+        let sc = Scan {
+            existing,
+            ..Scan::default()
+        };
+        let pl = plan(&l, &sc, Options { keep_data: false });
+        for st in &pl.steps {
+            if let Step::RemoveTree(t) = st {
+                assert!(
+                    crate::colocation::REMOVED_ROOTS
+                        .iter()
+                        .any(|r| t == Path::new(r)),
+                    "{name}: {}",
+                    t.display()
+                );
+            }
+        }
+    }
+    // A voter's data root beside the worker's units is evidence too.
+    let mut worker = units;
+    worker.0.retain(|u| u.name != service::SERVER_UNIT);
+    let files = worker.1.clone();
+    let read = move |p: &Path| match files.get(p) {
+        Some(t) => Ok(t.clone()),
+        None => crate::hostroles::read_file(p),
+    };
+    let voter_data = OnDisk(vec![pb(crate::colocation::VOTER_DATA_DIR)]);
+    let r = resolve_roles(
+        &mut Layout::defaults(),
+        Role::Agent,
+        false,
+        Ok(worker.0),
+        &read,
+        &voter_data,
+        &mut Vec::new(),
+    );
+    assert_eq!(r, Err(DUAL_ROLE_SCOPE.to_owned()));
+    // An inactive, not-found unit with no file is no evidence.
+    let gone = crate::hostroles::UnitState {
+        name: service::SERVER_UNIT.to_owned(),
+        load_state: "not-found".to_owned(),
+        ..crate::hostroles::UnitState::default()
+    };
+    assert!(!gone.evidenced());
+}
+
 /// [`NoHost`] with these paths present (plain files).
 struct OnDisk(Vec<PathBuf>);
 
