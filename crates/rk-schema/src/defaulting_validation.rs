@@ -79,6 +79,34 @@ pub trait DefaultChecks {
     ) -> Option<(ErrorList, i64)>;
 }
 
+/// [`DefaultChecks`] for a schema used without CRD machinery: `metadata`
+/// is kept as written and no CEL rule is evaluated. CRD admission uses
+/// `rk-crd`'s checks instead.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SchemaOnly;
+
+impl DefaultChecks for SchemaOnly {
+    fn coerce_metadata(&mut self, metadata: &DynDoc) -> Result<DynDoc, String> {
+        Ok(metadata.clone())
+    }
+
+    fn validate_metadata(&mut self, _: &DynDoc, _: &FieldPath) -> ErrorList {
+        ErrorList::new()
+    }
+
+    fn validate_cel(
+        &mut self,
+        _: &[SchemaStep<'_>],
+        _: bool,
+        _: &FieldPath,
+        _: &DynDoc,
+        _: Option<&DynDoc>,
+        _: i64,
+    ) -> Option<(ErrorList, i64)> {
+        None
+    }
+}
+
 /// A step of a `SurroundingObjectFunc`.
 #[derive(Clone, Debug)]
 enum Around {
@@ -677,31 +705,6 @@ mod tests {
     use super::*;
     use crate::compile::{CompileOptions, SchemaAdmission};
 
-    /// No ObjectMeta typing beyond the schema, no CEL.
-    struct Plain;
-
-    impl DefaultChecks for Plain {
-        fn coerce_metadata(&mut self, metadata: &DynDoc) -> Result<DynDoc, String> {
-            Ok(metadata.clone())
-        }
-
-        fn validate_metadata(&mut self, _: &DynDoc, _: &FieldPath) -> ErrorList {
-            ErrorList::new()
-        }
-
-        fn validate_cel(
-            &mut self,
-            _: &[SchemaStep<'_>],
-            _: bool,
-            _: &FieldPath,
-            _: &DynDoc,
-            _: Option<&DynDoc>,
-            _: i64,
-        ) -> Option<(ErrorList, i64)> {
-            None
-        }
-    }
-
     /// `(reason, field)` of every default error of `spec.properties = props`.
     fn errors(props: &str, require_pruned: bool) -> Vec<(&'static str, String)> {
         let json = format!(
@@ -714,7 +717,12 @@ mod tests {
         let props = crate::props::JsonSchemaProps::from_json(json.as_bytes()).expect("props");
         let schema = CompiledSchema::compile_with_options(&props, &opts).expect("compile");
         schema
-            .validate_defaults(&FieldPath::new("s"), require_pruned, &mut Plain, 1_000_000)
+            .validate_defaults(
+                &FieldPath::new("s"),
+                require_pruned,
+                &mut SchemaOnly,
+                1_000_000,
+            )
             .iter()
             .map(|e| (e.type_.reason(), e.field.clone()))
             .collect()

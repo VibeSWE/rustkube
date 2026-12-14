@@ -567,16 +567,8 @@ pub fn compile_version_with(
                     label_selector_path: s.label_selector_path.clone(),
                 }),
                 printer_columns: column_specs,
-                require_pruned_defaults,
             };
-            // Upstream serves a pruned deep copy of every default
-            // (`customresource_handler.go:667-684`, `PruneDefaults`, F-320
-            // audit2 R5-2); the CRD's own bytes are never rewritten.
-            let compiled = CompiledSchema::compile_with_options(&p, &opts).and_then(|mut s| {
-                s.prune_defaults(&mut crate::meta_coerce::coerce_object_meta)
-                    .map(|_changed| s)
-            });
-            match compiled {
+            match CompiledSchema::compile_with_options(&p, &opts) {
                 Ok(s) => Some(s),
                 Err(e) => {
                     errs.push(schema_field_error(&schema_path, &e));
@@ -607,6 +599,33 @@ pub fn compile_version_with(
             None
         }
     };
+    // Upstream `ValidateDefaults` on the defaults as written
+    // (`validation.go:965-970`, F-320 audit2 R6-2..R6-5): on a create and on
+    // every version of an API update, never on a stored definition.
+    if admission.validates_defaults() {
+        if let Some(s) = &schema {
+            let mut checks = crate::meta_coerce::CrdDefaultChecks { cel: cel.as_ref() };
+            let budget = i64::try_from(crate::cel::RUNTIME_COST_BUDGET).unwrap_or(i64::MAX);
+            errs.append(s.validate_defaults(
+                &schema_path,
+                require_pruned_defaults,
+                &mut checks,
+                budget,
+            ));
+        }
+    }
+    // Upstream serves a pruned deep copy of every default
+    // (`customresource_handler.go:667-684`, `PruneDefaults`, F-320 audit2
+    // R5-2); the CRD's own bytes are never rewritten.
+    let schema = schema.and_then(|mut s| {
+        match s.prune_defaults(&mut crate::meta_coerce::coerce_object_meta) {
+            Ok(_changed) => Some(s),
+            Err(e) => {
+                errs.push(schema_field_error(&schema_path, &e));
+                None
+            }
+        }
+    });
     let dynschema = match rk_ssa::smd::DynSchema::for_custom_resource(&raw) {
         Ok(d) => Some(d),
         Err(e) => {
