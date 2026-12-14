@@ -140,7 +140,7 @@ impl NodeQueue {
             .filter(|(_, deadline)| **deadline <= now)
             .map(|(k, _)| k.clone())
             .collect();
-        self.enqueue_all(overdue);
+        drop(overdue);
     }
 
     /// The next queued key (`None` once shut down), whatever queued it: a
