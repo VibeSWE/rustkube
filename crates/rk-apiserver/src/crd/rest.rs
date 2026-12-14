@@ -42,7 +42,7 @@ use serde_json::{Map, Value};
 
 use super::convert_ctx::with_conversions;
 use super::object::{
-    CrRetype, Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, decode_write,
+    CrRetype, Scope, Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, decode_write,
     encode_storage, field_of, get_path, meta_of, put_status, ratchet_candidate, set_meta, set_path,
     set_rv, spec_view, splice_storage, status_replays, stored_meta, validate,
 };
@@ -344,7 +344,14 @@ fn revalidate(
     let fresh = convert(obj.clone(), crd, ver)?;
     let fresh = ratchet_candidate(fresh, ver, old.as_ref().map(|(o, _)| o))?;
     let meta = stored_meta(&fresh)?;
-    validate(crd, ver, &fresh, &meta, old.as_ref().map(|(o, m)| (o, m)))?;
+    validate(
+        crd,
+        ver,
+        &fresh,
+        &meta,
+        old.as_ref().map(|(o, m)| (o, m)),
+        Scope::Object,
+    )?;
     Ok(fresh)
 }
 
@@ -417,7 +424,12 @@ fn revalidate_splice(
         }
     }
     let (meta, ometa) = (stored_meta(&candidate)?, stored_meta(&old)?);
-    validate(crd, ver, &candidate, &meta, Some((&old, &ometa)))?;
+    let scope = if part == Splice::Status {
+        Scope::Status
+    } else {
+        Scope::Object
+    };
+    validate(crd, ver, &candidate, &meta, Some((&old, &ometa)), scope)?;
     Ok(Redone {
         obj: candidate,
         bytes: Some(bytes),
@@ -2266,7 +2278,7 @@ where
                 set_meta(&mut obj, &meta)?;
             }
         }
-        validate(&r.crd, &r.ver, &obj, &meta, None)?;
+        validate(&r.crd, &r.ver, &obj, &meta, None, Scope::Object)?;
         self.cr_admit_validate(r, &a, &obj, &meta, None, w).await?;
         Box::pin(self.cr_store_create(r, obj, meta, generated, w.dry_run, ns_fence)).await
     }
@@ -2532,7 +2544,12 @@ where
         let (mut obj, meta) =
             cr_merge_update_fields(r, sub, new, nmeta, &old, &ometa, w.tracking, self.now())?;
         set_meta(&mut obj, &meta)?;
-        validate(&r.crd, &r.ver, &obj, &meta, Some((&old, &ometa)))?;
+        let scope = if sub == "status" {
+            Scope::Status
+        } else {
+            Scope::Object
+        };
+        validate(&r.crd, &r.ver, &obj, &meta, Some((&old, &ometa)), scope)?;
         if sub == "scale" {
             // Upstream `store.go:825` (parent CRD schema validation) ->
             // `store.go:849` (`toScaleUpdateValidation`,
