@@ -166,3 +166,284 @@ async fn f320_upstream_volume_snapshot_crd_applies_and_restore_size_is_int_or_st
     }
     handle.shutdown().await.unwrap();
 }
+
+const LEGACY_GROUP: &str = "f320legacy.example.com";
+
+/// A CRD as an rc16 server admitted and stored it (established). `v1` is
+/// served and is the storage version; `v1beta1` is not served.
+fn stored_crd(plural: &str, kind: &str, v1: &Value, v1beta1: &Value) -> Value {
+    let names = json!({"plural": plural, "singular": plural.trim_end_matches('s'),
+        "kind": kind, "listKind": format!("{kind}List")});
+    let condition = |t: &str, reason: &str| {
+        json!({"type": t, "status": "True", "reason": reason, "message": "",
+            "lastTransitionTime": "2026-12-01T00:00:00Z"})
+    };
+    json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": format!("{plural}.{LEGACY_GROUP}"), "generation": 1,
+            "uid": format!("f3200000-0000-4000-8000-{:012}", plural.len()),
+            "creationTimestamp": "2026-12-01T00:00:00Z"},
+        "spec": {"group": LEGACY_GROUP, "scope": "Namespaced", "names": names,
+            "conversion": {"strategy": "None"},
+            "versions": [
+                {"name": "v1", "served": true, "storage": true,
+                 "schema": {"openAPIV3Schema": v1}, "subresources": {"status": {}}},
+                {"name": "v1beta1", "served": false, "storage": false,
+                 "schema": {"openAPIV3Schema": v1beta1}}]},
+        "status": {"acceptedNames": names, "storedVersions": ["v1"], "conditions": [
+            condition("NamesAccepted", "NoConflicts"),
+            condition("Established", "InitialNamesAccepted")]},
+    })
+}
+
+/// rc16 admitted all four int-or-string forms; upstream and a strict compile
+/// refuse them (audit2 A2-1).
+fn legacy_schema() -> Value {
+    let ios = |extra: Value| {
+        let mut p = json!({"x-kubernetes-int-or-string": true});
+        if let (Some(p), Value::Object(e)) = (p.as_object_mut(), extra) {
+            p.extend(e);
+        }
+        p
+    };
+    let fields = json!({
+        "reversed": ios(json!({"anyOf": [{"type": "string"}, {"type": "integer"}]})),
+        "documented": ios(json!({"anyOf": [
+            {"type": "integer", "description": "a count"}, {"type": "string", "title": "pct"}]})),
+        "wrapped": ios(json!({"allOf": [
+            {"minimum": 1}, {"anyOf": [{"type": "integer"}, {"type": "string"}]}]})),
+        "free": ios(json!({"x-kubernetes-preserve-unknown-fields": true})),
+    });
+    json!({"type": "object", "properties": {
+        "spec": {"type": "object", "properties": fields},
+        "status": {"type": "object", "properties": fields},
+    }})
+}
+
+fn valid_schema() -> Value {
+    json!({"type": "object", "properties": {"spec": {"type": "object", "properties": {
+        "port": {"x-kubernetes-int-or-string": true}}}}})
+}
+
+/// Storage bytes of a CRD, as the server writes them.
+fn storage_bytes(crd: &Value) -> Vec<u8> {
+    use rk_apiserver::ApiKind as _;
+    let mut warnings = Vec::new();
+    let mut typed: rk_apiserver::kind::types::CustomResourceDefinition = rk_wire::decode_json(
+        crd.to_string().as_bytes(),
+        &rk_wire::DecodeOptions {
+            validation: rk_wire::FieldValidation::Ignore,
+            max_len: usize::MAX,
+            ..rk_wire::DecodeOptions::default()
+        },
+        &mut warnings,
+    )
+    .unwrap();
+    typed.stamp_type_meta();
+    let mut out = Vec::new();
+    typed.encode_for_storage(&mut out).unwrap();
+    out
+}
+
+fn legacy_cr(name: &str, a: &Value, b: &Value) -> Value {
+    json!({"apiVersion": format!("{LEGACY_GROUP}/v1"), "kind": "Legacy",
+        "metadata": {"name": name},
+        "spec": {"reversed": a, "documented": b, "wrapped": a, "free": b}})
+}
+
+async fn wait_listable(admin: &Https, path: &str) {
+    let path = path.to_owned();
+    wait_until(&format!("{path} served"), move || {
+        let path = path.clone();
+        async move { admin.get(&path).await.code == 200 }
+    })
+    .await;
+}
+
+/// F-320 r2 (audit2 A2-1): CRDs an rc16 server stored with the four legacy
+/// int-or-string forms keep serving on the shipped server. That holds through
+/// a live refresh, a restart, CR writes, `/status`, watch, a metadata-only CRD
+/// update and the finalizer-driven delete. A create, or an update that changes
+/// the legacy version's schema, gets the strict rules (`422`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r2_rc16_legacy_crds_keep_serving_across_restart_update_and_delete() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-legacy"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let legacy = stored_crd("legacies", "Legacy", &legacy_schema(), &valid_schema());
+    // A legacy form only in the unserved version, beside a valid served one.
+    let mixed = stored_crd("mixeds", "Mixed", &valid_schema(), &legacy_schema());
+    for crd in [&legacy, &mixed] {
+        let name = crd["metadata"]["name"].as_str().unwrap();
+        let mut create = crd.clone();
+        create.as_object_mut().unwrap().remove("status");
+        let reply = admin.post(CRDS, &create).await;
+        assert_eq!(reply.code, 422, "{name}: create is strict: {}", reply.text);
+        admin.get(&format!("{CRDS}/{name}")).await.expect(404);
+        // As rc16 left it in the store; the live watch refresh picks it up.
+        let key = format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{name}");
+        let put = TxnRequest::put(key, storage_bytes(crd));
+        handle.store().txn(put).await.unwrap();
+    }
+    let crs = format!("/apis/{LEGACY_GROUP}/v1/namespaces/default/legacies");
+    let mixed_crs = format!("/apis/{LEGACY_GROUP}/v1/namespaces/default/mixeds");
+    wait_listable(&admin, &crs).await;
+    wait_listable(&admin, &mixed_crs).await;
+    admin
+        .post(&crs, &legacy_cr("before-restart", &json!(8), &json!("8%")))
+        .await
+        .expect(201);
+
+    // Cold load after a restart.
+    handle.shutdown().await.unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-legacy"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    wait_listable(&admin, &crs).await;
+    wait_listable(&admin, &mixed_crs).await;
+    let got = admin
+        .get(&format!("{crs}/before-restart"))
+        .await
+        .expect(200);
+    assert_eq!(got.json["spec"]["documented"], "8%");
+    let port = json!({"apiVersion": format!("{LEGACY_GROUP}/v1"), "kind": "Mixed",
+        "metadata": {"name": "m1"}, "spec": {"port": "http"}});
+    admin.post(&mixed_crs, &port).await.expect(201);
+    admin
+        .get(&format!(
+            "/apis/{LEGACY_GROUP}/v1beta1/namespaces/default/mixeds"
+        ))
+        .await
+        .expect(404);
+
+    // Value validation still runs on the legacy schemas.
+    let list = admin.get(&crs).await.expect(200);
+    let rv = list.json["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut obj = admin
+        .post(&crs, &legacy_cr("w1", &json!(3), &json!("50%")))
+        .await
+        .expect(201)
+        .json;
+    for (field, bad) in [
+        ("reversed", json!(true)),
+        ("wrapped", json!(0)),
+        ("free", json!([1])),
+    ] {
+        let mut cr = legacy_cr("bad", &json!(1), &json!(1));
+        cr["spec"][field] = bad.clone();
+        let reply = admin.post(&crs, &cr).await;
+        assert_eq!(reply.code, 422, "{field}={bad}: {}", reply.text);
+    }
+    obj["spec"]["reversed"] = json!("4");
+    obj = admin.put(&format!("{crs}/w1"), &obj).await.expect(200).json;
+    obj["status"] = json!({"reversed": 5, "documented": "5%"});
+    let status = admin
+        .put(&format!("{crs}/w1/status"), &obj)
+        .await
+        .expect(200);
+    assert_eq!(status.json["status"]["reversed"], 5);
+    assert_eq!(status.json["spec"]["reversed"], "4");
+    obj = status.json;
+    obj["status"]["wrapped"] = json!(0);
+    admin
+        .put(&format!("{crs}/w1/status"), &obj)
+        .await
+        .expect(422);
+    // A watch from before the writes sees them.
+    let watch = format!("{crs}?watch=1&resourceVersion={rv}&timeoutSeconds=1");
+    let events = admin.get(&watch).await.expect(200);
+    assert!(events.text.contains(r#""type":"ADDED""#), "{}", events.text);
+    assert!(events.text.contains(r#""name":"w1""#), "{}", events.text);
+
+    // Metadata-only CRD update: the unchanged schema is ratcheted.
+    let crd_path = format!("{CRDS}/legacies.{LEGACY_GROUP}");
+    let mut crd = admin.get(&crd_path).await.expect(200).json;
+    crd["metadata"]["labels"] = json!({"f320": "relabeled"});
+    let mut crd = admin.put(&crd_path, &crd).await.expect(200).json;
+    // Changing the legacy version's schema gets the strict rules.
+    crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["description"] = json!("edited");
+    let reply = admin.put(&crd_path, &crd).await;
+    assert_eq!(reply.code, 422, "{}", reply.text);
+    assert!(reply.text.contains("spec.versions[0]"), "{}", reply.text);
+
+    // Delete: finalizer cleanup removes the CRs, then the definition.
+    admin.delete(&crd_path).await;
+    let (a, path) = (&admin, crd_path.as_str());
+    wait_until("legacy CRD deleted", move || async move {
+        a.get(path).await.code == 404
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+}
+
+/// F-320 r2 (audit2 A2-3): upstream's nested restrictions on admission. A CEL
+/// rule, `title` or `description` inside the `allOf[0]` pair wrapper is `422`
+/// and nothing is stored. A field-level CEL rule on an int-or-string field
+/// runs for both union arms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r2_nested_wrapper_rules_are_422_and_field_cel_covers_both_arms() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-cel"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let pair = json!([{"type": "integer"}, {"type": "string"}]);
+    for (plural, extra) in [
+        (
+            "nestedcels",
+            json!({"x-kubernetes-validations": [{"rule": "false"}]}),
+        ),
+        ("nestedtitles", json!({"maxLength": 5, "title": "t"})),
+        ("nesteddescs", json!({"description": "d"})),
+    ] {
+        let mut wrapper = json!({"anyOf": pair});
+        if let (Some(w), Value::Object(e)) = (wrapper.as_object_mut(), extra) {
+            w.extend(e);
+        }
+        let prop = json!({"x-kubernetes-int-or-string": true, "allOf": [wrapper]});
+        let reply = admin.post(CRDS, &crd_with(plural, &prop)).await;
+        assert_eq!(reply.code, 422, "{plural}: {}", reply.text);
+        assert!(
+            reply.text.contains("forbidden inside"),
+            "{plural}: {}",
+            reply.text
+        );
+        let gone = format!("{CRDS}/{plural}.f320.example.com");
+        admin.get(&gone).await.expect(404);
+    }
+
+    let rule = "type(self) == int ? self > 0 : self != 'blocked'";
+    let prop = json!({"x-kubernetes-int-or-string": true,
+        "x-kubernetes-validations": [{"rule": rule, "message": "bad port"}]});
+    admin
+        .post(CRDS, &crd_with("celports", &prop))
+        .await
+        .expect(201);
+    let crs = "/apis/f320.example.com/v1/namespaces/default/celports";
+    wait_listable(&admin, crs).await;
+    for (i, (p, code)) in [
+        (json!(5), 201),
+        (json!(0), 422),
+        (json!("http"), 201),
+        (json!("blocked"), 422),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cr = json!({"apiVersion": "f320.example.com/v1", "kind": "F320",
+            "metadata": {"name": format!("p{i}")}, "spec": {"p": p}});
+        let reply = admin.post(crs, &cr).await;
+        assert_eq!(reply.code, code, "p={p}: {}", reply.text);
+        if code == 422 {
+            assert!(reply.text.contains("bad port"), "p={p}: {}", reply.text);
+        }
+    }
+    handle.shutdown().await.unwrap();
+}
