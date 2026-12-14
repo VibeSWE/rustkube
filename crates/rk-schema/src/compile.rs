@@ -112,6 +112,11 @@ pub(crate) const FLAG_EMBEDDED_RESOURCE: u16 = 1 << 2;
 pub(crate) const FLAG_INT_OR_STRING: u16 = 1 << 3;
 pub(crate) const FLAG_UNIQUE_ITEMS: u16 = 1 << 4;
 pub(crate) const FLAG_VALUE_VALIDATION_ONLY: u16 = 1 << 5;
+/// The node or a schema below it (properties, items, additional
+/// properties, combinator arms) declares a string `format`
+/// ([`FormatKind::is_string_format`]): persisted validation omits a
+/// combinator whose outcome depends on it (F-333 audit2 R2-01).
+pub(crate) const FLAG_FORMAT_DEPENDENT: u16 = 1 << 6;
 
 /// Cold side-table record for numeric range/divisibility constraints.
 #[derive(Copy, Clone, Debug)]
@@ -522,6 +527,13 @@ impl CompiledSchema {
         self.enum_values.get(start..end).unwrap_or(&[])
     }
 
+    /// Whether the subtree at `id` declares a string format
+    /// ([`FLAG_FORMAT_DEPENDENT`]).
+    pub(crate) fn is_format_dependent(&self, id: SchemaNodeId) -> bool {
+        self.node(id)
+            .is_some_and(|n| n.flags & FLAG_FORMAT_DEPENDENT != 0)
+    }
+
     pub(crate) fn child_slice(&self, span: SchemaSpan) -> &[SchemaNodeId] {
         let start = span.start as usize;
         let end = start.saturating_add(span.len as usize);
@@ -620,6 +632,24 @@ impl Compiler {
         let (all_of, any_of, one_of, not) = self.compile_node_combinators(props, path, ctx)?;
 
         let validations = self.compile_validations(&props.x_kubernetes_validations, path)?;
+
+        let mut flags = flags;
+        let sc = &self.schema;
+        let dependent = |id: SchemaNodeId| sc.is_format_dependent(id);
+        if format.is_some_and(FormatKind::is_string_format)
+            || sc
+                .prop_slice(compiled_props)
+                .iter()
+                .any(|p| dependent(p.node))
+            || items.is_some_and(dependent)
+            || matches!(additional_props, AdditionalPropsCompiled::Schema(id) if dependent(id))
+            || [all_of, any_of, one_of]
+                .into_iter()
+                .any(|span| sc.child_slice(span).iter().any(|&id| dependent(id)))
+            || not.is_some_and(dependent)
+        {
+            flags |= FLAG_FORMAT_DEPENDENT;
+        }
 
         if let Some(slot) = self.schema.nodes.get_mut(node_id.as_usize()) {
             *slot = SchemaNode {
