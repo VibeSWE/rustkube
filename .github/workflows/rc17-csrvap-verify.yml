@@ -1,0 +1,143 @@
+# DO-NOT-LAND: branch-only verify of the rc17 r9 RC16FB-01 / RC16FB-03 slices.
+name: rc17-csrvap-verify
+on:
+  push:
+    branches: [t3/rc17-csrvap-verify-*]
+permissions:
+  contents: read
+env:
+  # Slice tip under test (fix) or the negative-control commit (negctl).
+  REV: 898fc9c592dc9f8d81bd0a67994c147d1d0eb483
+  # Every intermediate slice (each must compile alone).
+  SLICES: "306033172832ef41798a35de139ef2bb8bff24f4 0ea23d4ebeea818a7661d6dee4ca9864249c4666 372df058f758b1f6fca438491d8717307282471c 3442e5e9e1a62b42a670faee9013fdb837486c6f fd548a09f9135cd44de7acf184d743872f0339b9 898fc9c592dc9f8d81bd0a67994c147d1d0eb483"
+  MODE: fix
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  TARGETED: >-
+    test(/rc16fb_0[13]_/) | test(/rc17_/) | test(/ha_leader_term_signs_client_csrs/)
+    | test(/^rbac_migration::/) | test(=rest_controllers::rest_kubelet_serving_csr_is_signed_once_approved)
+    | test(/ha_elected_controller_manager_reconciles_coredns/)
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, apiserver, cel, cm, targeted, slices, server-full, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          git checkout -q "$REV"
+          git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy (verify-crate steps 1-3)
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast
+          cargo clippy --locked -p rk-cel -p rk-authn -p rk-controller-manager -p rustkube-server-single --no-deps --all-targets -j 2 -- -D warnings
+          cargo clippy --locked -p rk-cel -p rk-authn -p rk-apiserver -p rk-controller-manager -p rustkube-server-single --no-deps --lib --bins -j 2 -- -D warnings
+      - name: rk-apiserver decltype tests + clippy on every target
+        if: matrix.leg == 'apiserver'
+        run: |
+          cargo nextest run --locked -p rk-apiserver --lib --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/decltype/)'
+          cargo nextest run --locked -p rk-apiserver --test alloc --no-fail-fast --build-jobs 2 --no-capture
+          cargo clippy --locked -p rk-apiserver --no-deps --all-targets -j 2 -- -D warnings
+      - name: rk-cel tests (corpus, alloc, eval unchanged) + doc tests
+        if: matrix.leg == 'cel'
+        run: |
+          cargo nextest run --locked -p rk-cel --no-fail-fast -j 2 --build-jobs 2
+          cargo test --doc --locked -p rk-cel -j 2
+      - name: rk-controller-manager tests (verify-crate step 4)
+        if: matrix.leg == 'cm'
+        run: |
+          cargo nextest run --locked -p rk-authn -p rk-controller-manager --no-fail-fast -j 2 --build-jobs 2
+          cargo test --doc --locked -p rk-authn -p rk-controller-manager -j 2
+      - name: rustkube-server-single lib + targeted suite tests
+        if: matrix.leg == 'targeted'
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast --build-jobs 2 \
+            -E 'not test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --build-jobs 2 \
+            --no-tests=fail -E "$TARGETED"
+      - name: Every intermediate slice compiles alone
+        if: matrix.leg == 'slices'
+        run: |
+          for rev in $SLICES; do
+            git checkout -q "$rev"; git log --oneline -1
+            RUSTFLAGS="-D warnings" cargo check --locked -p rk-cel -p rk-authn -p rk-apiserver -p rk-controller-manager -p rustkube-server-single --all-targets -j 2
+          done
+      - name: rustkube-server-single full suite (verify-crate step 4)
+        if: matrix.leg == 'server-full'
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --no-fail-fast --build-jobs 2 \
+            -E 'not test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
+          cargo test --doc --locked -p rustkube-server-single -j 2
+      - name: Negative controls (each test must FAIL with its fix reverted)
+        if: matrix.leg == 'negctl'
+        run: |
+          bad=0
+          check() { # <package> <target-args> <exact test name>
+            if cargo nextest run --locked -p "$1" $2 --no-fail-fast --build-jobs 2 --no-tests=fail -E "test(=$3)"; then
+              echo "NEGCTL BAD (passed): $3"; bad=1
+            else
+              echo "NEGCTL OK (failed): $3"
+            fi
+          }
+          # An unbounded resolution must fail by exhausting memory, not the
+          # runner: run under a 6 GiB address-space limit and 10 minutes.
+          checkmem() {
+            cargo nextest run --locked -p "$1" $2 --no-run --build-jobs 2
+            if (ulimit -v 6291456; timeout 600 cargo nextest run --locked -p "$1" $2 --no-fail-fast --no-tests=fail -E "test(=$3)"); then
+              echo "NEGCTL BAD (passed): $3"; bad=1
+            else
+              echo "NEGCTL OK (failed): $3"
+            fi
+          }
+          if [ "$MODE" = negctl ]; then
+            check rk-authn --lib ca::tests::rc17_fb01i_request_values_match_go_parse
+            check rk-authn --lib ca::tests::rc17_fb01i_request_attributes_decode_like_go
+            check rustkube-server-single "--test suite" rc17_csr_vap::rc17_fb01i_create_refuses_request_subjects_go_refuses
+            check rk-cel "--test suite" celgo_diag::diagnostics_match_upstream_type_checker
+            check rk-controller-manager --lib vaptypecheck::tests::rc17_fb03c_params_of_the_matched_kind_are_a_distinct_type
+            checkmem rk-apiserver --lib openapi::decltype::tests::rc17_fb03e_resolution_is_bounded_by_the_budget
+            check rk-apiserver --lib openapi::decltype::tests::rc17_fb03e_document_parse_is_charged_up_front
+            checkmem rk-apiserver "--test alloc" rc17_fb03e_declaration_memory_is_bounded_by_the_budget
+            check rk-controller-manager --lib vaptypecheck::tests::rc17_fb03e_budget_exhaustion_is_deterministic
+            check rustkube-server-single "--test suite" rc17_csr_vap::rc17_fb03e_vap_status_bounds_type_checking_work
+            check rk-controller-manager --lib vapstatus::tests::rc17_fb03d_repairs_only_missing_results
+            check rustkube-server-single "--test suite" rc17_csr_vap::rc17_fb03a_vap_status_publishes_type_checking_per_generation
+            check rustkube-server-single "--test suite" ha_server::ha_csr_vap::ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_takeover
+          else
+            check rk-controller-manager "--test suite" csr_pin::rc17_client_signer_never_signs_stored_requests_go_refuses
+            check rk-controller-manager --lib vaptypecheck::tests::rc17_fb03e_type_names_are_charged
+            check rk-apiserver "--test alloc" rc17_fb03e_declaration_memory_is_bounded_by_the_budget
+          fi
+          exit $bad
+      - name: MSRV 1.85.0 check (verify-crate step 5)
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rk-cel -p rk-authn -p rk-apiserver -p rk-controller-manager -p rustkube-server-single --all-targets -j 2
