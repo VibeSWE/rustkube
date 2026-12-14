@@ -5,7 +5,11 @@
 //!   request is signed by the cluster signing CA, and the issued
 //!   certificate authenticates as the requested user and groups; an
 //!   approved request with usages upstream's signer refuses gets `Failed`
-//!   (`SignerValidationFailure`) and no certificate.
+//!   (`SignerValidationFailure`) and no certificate. With agent join on
+//!   (a short kubelet TTL), an approved request without a `CN` but with
+//!   other subject attributes and DNS / e-mail / IP / URI SANs gets the
+//!   requested 48 h, its subject and every SAN, while an operator-denied
+//!   request stays unsigned.
 //! * RC16FB-03: the `validatingadmissionpolicy-status` controller advances
 //!   `status.observedGeneration` (with a `typeChecking` result) on the
 //!   policy's first and every later generation, as its own upstream
@@ -85,15 +89,21 @@ impl Api {
 }
 
 /// Approves `csr` through `/approval`, as `kubectl certificate approve` does.
-pub(super) async fn approve(remote: &RemoteClient, mut csr: CsrObj) {
+pub(super) async fn approve(remote: &RemoteClient, csr: CsrObj) {
+    Box::pin(decide(remote, csr, "Approved", "KubectlApprove")).await;
+}
+
+/// Adds a `decision` (`Approved` / `Denied`) condition through
+/// `/approval`, as `kubectl certificate approve|deny` does.
+async fn decide(remote: &RemoteClient, mut csr: CsrObj, decision: &str, reason: &str) {
     csr.0
         .status
         .conditions
         .push(rk_api_certificates::CertificateSigningRequestCondition {
-            type_: "Approved".to_owned(),
+            type_: decision.to_owned(),
             status: "True".to_owned(),
-            reason: "KubectlApprove".to_owned(),
-            message: "This CSR was approved by kubectl certificate approve.".to_owned(),
+            reason: reason.to_owned(),
+            message: format!("This CSR was {decision} by kubectl certificate approve|deny."),
             ..rk_api_certificates::CertificateSigningRequestCondition::default()
         });
     let target = ObjectRef::cluster(CsrObj::gvr(), csr.0.metadata.name.clone());
@@ -348,6 +358,119 @@ async fn rc16fb_01_approved_kube_apiserver_client_csr_is_signed_and_authenticate
         "invalid usage for client certificate: server auth"
     );
     assert!(failed.1.0.status.certificate.is_none());
+    h.shutdown().await.unwrap();
+}
+
+/// RC16FB-01-A/B/C/E on the shipped server: agent join with a 2 h kubelet
+/// TTL does not cap an ordinary client certificate; an approved request
+/// without a `CN` is signed with its full subject and every SAN; an
+/// operator-denied request is never signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc17_fb01_client_signer_keeps_subject_sans_lifetime_and_skips_denied() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    cfg.agent_join = Some(rustkube_server_single::AgentJoin {
+        kubelet_cert_ttl: Duration::from_secs(7200),
+        ..rustkube_server_single::AgentJoin::default()
+    });
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+    let remote = api.remote();
+    let ctx = RequestContext::new(Identity::default());
+
+    // An operator-denied request.
+    let g = rk_authn::generate_csr("rc17-mallory", &[]).unwrap();
+    let created = remote
+        .create_typed(
+            &ctx,
+            &csr_object(
+                "rc17-denied",
+                CLIENT_SIGNER,
+                CLIENT_USAGES,
+                g.csr_pem.into_bytes(),
+            ),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    Box::pin(decide(&remote, created, "Denied", "KubectlDeny")).await;
+
+    // No CN; O, OU, C, serialNumber; every SAN kind; 48 h requested.
+    let attrs = rk_authn::SubjectAttributes {
+        country: vec!["US".to_owned()],
+        organizational_unit: vec!["rc17-ops".to_owned()],
+        serial_number: Some("7".to_owned()),
+        ..rk_authn::SubjectAttributes::default()
+    };
+    let subject = rk_authn::encode_subject_name("", &["rc17-team".to_owned()], &attrs);
+    let dns = vec!["rc17.example.com".to_owned()];
+    let emails = vec!["rc17@example.com".to_owned()];
+    let ips: Vec<std::net::IpAddr> = vec!["10.17.0.1".parse().unwrap()];
+    let uris = vec!["spiffe://cluster.local/ns/default/sa/rc17".to_owned()];
+    let g = rk_authn::generate_csr_with_subject_der(
+        &subject,
+        &[rk_authn::subject_alt_name_extension_all(
+            &dns, &emails, &ips, &uris,
+        )],
+    )
+    .unwrap();
+    let mut obj = csr_object(
+        "rc17-mixed",
+        CLIENT_SIGNER,
+        CLIENT_USAGES,
+        g.csr_pem.into_bytes(),
+    );
+    obj.0.spec.expiration_seconds = Some(172_800);
+    let created = remote
+        .create_typed(&ctx, &obj, &CreateOptions::default())
+        .await
+        .unwrap();
+    Box::pin(approve(&remote, created)).await;
+    let pem = eventually(
+        "CN-less kube-apiserver-client certificate issued",
+        Duration::from_secs(20),
+        || async { get_csr(&remote, "rc17-mixed").await.0.status.certificate },
+    )
+    .await;
+    let der = rk_authn::decode_pem_all(&String::from_utf8(pem).unwrap(), "CERTIFICATE")
+        .unwrap()
+        .remove(0);
+    let cert = rk_authn::parse_certificate(&der).unwrap();
+    assert_eq!(cert.subject_cn, None);
+    assert_eq!(cert.subject_orgs, vec!["rc17-team".to_owned()]);
+    assert_eq!(
+        rk_authn::parse_name_attributes(&cert.subject_der).unwrap(),
+        attrs
+    );
+    assert_eq!(cert.dns_names, dns);
+    assert_eq!(cert.email_addresses, emails);
+    assert_eq!(cert.ip_addresses, ips);
+    assert_eq!(cert.uris, uris);
+    assert_eq!(
+        cert.not_after_unix - cert.not_before_unix,
+        172_800,
+        "48 h (notAfter backdated 5 min), not the 2 h kubelet TTL"
+    );
+
+    // The signer has reconciled since the denial; still never signed.
+    let denied = get_csr(&remote, "rc17-denied").await;
+    assert!(
+        denied.0.status.certificate.is_none(),
+        "{:?}",
+        denied.0.status
+    );
+    assert_eq!(
+        denied
+            .0
+            .status
+            .conditions
+            .iter()
+            .map(|c| c.type_.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Denied"]
+    );
     h.shutdown().await.unwrap();
 }
 

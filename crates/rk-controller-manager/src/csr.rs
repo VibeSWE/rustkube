@@ -131,7 +131,12 @@
 //! `kubernetes.io/kube-apiserver-client` follows upstream v1.37.3
 //! `pkg/controller/certificates/signer` (`isKubeAPIServerClient`,
 //! `validAPIServerClientUsages`, `PermissiveSigningPolicy`); see
-//! [`kube_apiserver_client_spec`]. It is never auto-approved: an operator
+//! [`kube_apiserver_client_spec`]. Its lifetime cap is
+//! [`CsrControllerConfig::client_max_duration`] (upstream
+//! `--cluster-signing-duration`), never the agent-kubelet cap. A signing
+//! error (e.g. the CA not valid at the controller's clock) is retried
+//! ([`SignOutcome::Retry`], upstream's requeue); only a request the signer
+//! refuses gets `Failed`. It is never auto-approved: an operator
 //! with `approve` on `signers/kubernetes.io/kube-apiserver-client` approves
 //! it, and `CertificateSubjectRestriction` admission has already refused
 //! `system:masters` subjects at create.
@@ -264,8 +269,14 @@ pub const CLAIM_SLACK: Duration = Duration::from_secs(300);
 /// Approver / signer configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CsrControllerConfig {
-    /// Upper bound of every issued certificate's lifetime.
+    /// Upper bound of the lifetime of certificates issued by the kubelet
+    /// signers (`kube-apiserver-client-kubelet`, `kubelet-serving`).
     pub max_duration: Duration,
+    /// Upper bound of the lifetime of `kubernetes.io/kube-apiserver-client`
+    /// certificates (upstream `--cluster-signing-duration`, default
+    /// [`DEFAULT_MAX_DURATION`]); independent of [`Self::max_duration`],
+    /// which agent join lowers for kubelets only.
+    pub client_max_duration: Duration,
     /// Auto-approve `system:bootstrappers` node client requests.
     pub approve_bootstrap: bool,
     /// Delete approved / issued / denied / failed requests this long after
@@ -284,6 +295,7 @@ impl Default for CsrControllerConfig {
     fn default() -> Self {
         Self {
             max_duration: DEFAULT_MAX_DURATION,
+            client_max_duration: DEFAULT_MAX_DURATION,
             approve_bootstrap: true,
             completed_ttl: DEFAULT_COMPLETED_TTL,
             pending_ttl: DEFAULT_PENDING_TTL,
@@ -1907,20 +1919,33 @@ pub enum SignOutcome {
     },
     /// The approved request is invalid for its signer.
     Failed(String),
+    /// Signing failed for a reason other than the request (e.g. the CA is
+    /// not valid at the controller's clock): leave the request untouched
+    /// and retry it later (upstream returns the error to its work queue).
+    Retry(String),
     /// Not a signer this controller serves.
     NotOurs,
 }
 
 /// The lifetime a certificate issued for `csr` gets:
-/// `min(spec.expirationSeconds, max)` clamped to at least [`MIN_DURATION`].
+/// `min(spec.expirationSeconds, max)` clamped to at least [`MIN_DURATION`],
+/// where `max` is [`CsrControllerConfig::client_max_duration`] for
+/// `kubernetes.io/kube-apiserver-client` and
+/// [`CsrControllerConfig::max_duration`] for the kubelet signers (`max`
+/// also when `expirationSeconds` is unset).
 #[must_use]
 pub fn issued_validity(csr: &CertificateSigningRequest, cfg: &CsrControllerConfig) -> Duration {
+    let max = if csr.spec.signer_name == SIGNER_KUBE_APISERVER_CLIENT {
+        cfg.client_max_duration
+    } else {
+        cfg.max_duration
+    };
     let requested = csr
         .spec
         .expiration_seconds
         .and_then(|s| u64::try_from(s).ok())
-        .map_or(cfg.max_duration, Duration::from_secs);
-    requested.clamp(MIN_DURATION, cfg.max_duration.max(MIN_DURATION))
+        .map_or(max, Duration::from_secs);
+    requested.clamp(MIN_DURATION, max.max(MIN_DURATION))
 }
 
 /// Upstream `PermissiveSigningPolicy.Short`: a certificate living at least
@@ -1958,24 +1983,26 @@ pub fn validate_kube_apiserver_client_usages(usages: &[String]) -> Result<(), St
 /// `isKubeAPIServerClient` + `authority.Sign` with
 /// `PermissiveSigningPolicy{Backdate: 5m, Short: 8h}`):
 ///
-/// * the usages must pass [`validate_kube_apiserver_client_usages`];
-/// * the subject is the request's: `CN` (the username, required by the
-///   CA) and every `O` (the groups);
-/// * the request's DNS / IP SANs are carried over;
+/// * the usages must pass [`validate_kube_apiserver_client_usages`] (the
+///   only check: like upstream, the subject is not validated, so a request
+///   without a `CN` is signed too);
+/// * the subject is the request's as Go `pkix.Name` re-encodes it
+///   ([`LeafCertSpec::from_request`]): `CN`, every `O`, `OU`, `C`, `ST`,
+///   `L`, `street`, `postalCode` and `serialNumber`;
+/// * the request's DNS, e-mail, IP and URI SANs are carried over;
 /// * the certificate is never a CA (`BasicConstraints cA = FALSE`, also when
 ///   the request asks for `cA = TRUE`: upstream discards every requested
 ///   extension), with extended key usage `clientAuth` and the `KeyUsage`
 ///   bits of the requested usages;
 /// * lifetime `validity` ([`issued_validity`]: `spec.expirationSeconds`
-///   clamped to `[10 min, max]`, `max` when unset), `notBefore` backdated
-///   5 min, and `notAfter = now + validity - 5 min` when `validity` is at
-///   least [`SHORT_LIVED`], otherwise `now + validity`; never past the CA's
-///   own `notAfter`.
+///   clamped to `[10 min, client_max_duration]`, the maximum when unset),
+///   `notBefore` backdated 5 min, and `notAfter = now + validity - 5 min`
+///   when `validity` is at least [`SHORT_LIVED`], otherwise
+///   `now + validity`; never past the CA's own `notAfter`.
 ///
-/// Known gaps against upstream (no effect on Kubernetes authentication,
-/// which reads only `CN` and `O`): other subject attributes (`OU`, `C`,
-/// the Kubernetes user-UID attribute, ...) and e-mail / URI SANs of the
-/// request are not copied into the certificate.
+/// Like upstream, subject attributes outside `pkix.Name`'s standard set
+/// (e.g. the Kubernetes user `UID`, an `emailAddress` attribute) are not
+/// carried.
 ///
 /// # Errors
 /// The `Failed` condition message.
@@ -1985,23 +2012,16 @@ pub fn kube_apiserver_client_spec(
     validity: Duration,
 ) -> Result<LeafCertSpec, String> {
     validate_kube_apiserver_client_usages(usages)?;
-    let cn = parsed
-        .subject_cn
-        .clone()
-        .filter(|cn| !cn.is_empty())
-        .ok_or_else(|| "subject common name is required for a client certificate".to_owned())?;
     let skew = rk_authn::DEFAULT_NOT_BEFORE_SKEW_SECS;
     let secs = if validity >= SHORT_LIVED {
         validity.as_secs().saturating_sub(skew)
     } else {
         validity.as_secs()
     };
-    let mut spec = LeafCertSpec::client(cn, parsed.subject_orgs.clone())
+    Ok(LeafCertSpec::from_request(parsed)
+        .with_usages(LeafKeyUsage::ClientAuth)
         .with_validity_secs(secs)
-        .with_not_before_skew_secs(skew);
-    spec.dns_names.clone_from(&parsed.dns_names);
-    spec.ip_addresses.clone_from(&parsed.ip_addresses);
-    Ok(spec)
+        .with_not_before_skew_secs(skew))
 }
 
 /// Signs `csr` with `ca` (see the module docs).
@@ -2010,6 +2030,17 @@ pub fn sign_request(
     ca: &ClusterCa,
     csr: &CertificateSigningRequest,
     cfg: &CsrControllerConfig,
+) -> SignOutcome {
+    sign_request_at(ca, csr, cfg, &SystemClock)
+}
+
+/// [`sign_request`] at `clock`'s time.
+#[must_use]
+pub fn sign_request_at(
+    ca: &ClusterCa,
+    csr: &CertificateSigningRequest,
+    cfg: &CsrControllerConfig,
+    clock: &dyn rk_authn::Clock,
 ) -> SignOutcome {
     let signer = csr.spec.signer_name.as_str();
     if signer != SIGNER_KUBE_APISERVER_CLIENT_KUBELET
@@ -2056,11 +2087,16 @@ pub fn sign_request(
         }
     }
     .with_csr_usages(&csr.spec.usages);
-    match ca.sign_spki(&spec, &parsed.spki_der, &SystemClock) {
+    match ca.sign_spki(&spec, &parsed.spki_der, clock) {
         Ok(issued) => SignOutcome::Issued {
             pem: issued.cert_pem,
             not_after_unix: issued.not_after_unix,
         },
+        // Upstream `signer.handle` returns a signing error for a retry
+        // (`Failed` is only for `isRequestForSignerFn` refusals).
+        Err(e) if signer == SIGNER_KUBE_APISERVER_CLIENT => {
+            SignOutcome::Retry(format!("signing failed: {e}"))
+        }
         Err(e) => SignOutcome::Failed(format!("signing failed: {e}")),
     }
 }
@@ -2669,6 +2705,8 @@ pub async fn reconcile_csr_at<C: RkClient>(
         }
         match sign_request(ca, &csr.0, cfg) {
             SignOutcome::NotOurs => return true,
+            // Nothing is written; the pending queue retries the request.
+            SignOutcome::Retry(_) => return false,
             SignOutcome::Issued { pem, .. } => {
                 // EVERY kubelet client certificate (bootstrap, self-renewal
                 // or operator-approved) is covered by the claim of the node
@@ -3235,6 +3273,223 @@ mod tests {
         let mut other = c;
         other.spec.signer_name = "example.com/x".to_owned();
         assert_eq!(sign_request(&ca, &other, &cfg), SignOutcome::NotOurs);
+    }
+
+    /// Lifetime (`notAfter - notBefore`, seconds) of an issued certificate.
+    fn issued_lifetime(out: &SignOutcome) -> Option<i64> {
+        let SignOutcome::Issued { pem, .. } = out else {
+            return None;
+        };
+        let der = rk_authn::decode_pem_all(pem, "CERTIFICATE")
+            .ok()?
+            .into_iter()
+            .next()?;
+        let cert = rk_authn::parse_certificate(&der).ok()?;
+        Some(cert.not_after_unix - cert.not_before_unix)
+    }
+
+    fn client_request(subject_der: &[u8], extensions: &[Vec<u8>]) -> CertificateSigningRequest {
+        let g = rk_authn::generate_csr_with_subject_der(subject_der, extensions).unwrap();
+        let mut c = csr("a", "admin", &[], SIGNER_KUBE_APISERVER_CLIENT);
+        c.spec.request = Some(g.csr_pem.into_bytes());
+        c
+    }
+
+    /// RC16FB-01-A: the client signer's cap is the cluster signing duration
+    /// (upstream `--cluster-signing-duration`, 1 y), whatever cap agent join
+    /// gives kubelets (24 h by default, or `--kubelet-cert-ttl-secs`); the
+    /// kubelet signer keeps its own cap.
+    #[test]
+    fn rc17_fb01a_client_lifetime_ignores_the_kubelet_cap() {
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let subject = rk_authn::encode_subject_name(
+            "alice",
+            &["dev".to_owned()],
+            &rk_authn::SubjectAttributes::default(),
+        );
+        let mut c = client_request(&subject, &[]);
+        let year = i64::try_from(DEFAULT_MAX_DURATION.as_secs()).unwrap();
+        for kubelet_cap in [
+            DEFAULT_MAX_DURATION,
+            Duration::from_secs(24 * 3600),
+            Duration::from_secs(7200),
+        ] {
+            let cfg = CsrControllerConfig {
+                max_duration: kubelet_cap,
+                ..CsrControllerConfig::default()
+            };
+            // (expirationSeconds, lifetime): unset = the maximum; >= 8 h
+            // has notAfter backdated by the 5 min notBefore skew.
+            for (requested, want) in [
+                (None, year),
+                (Some(172_800), 172_800),
+                (Some(28_800), 28_800),
+                (Some(28_799), 28_799 + 300),
+                (Some(600), 600 + 300),
+            ] {
+                c.spec.expiration_seconds = requested;
+                assert_eq!(
+                    issued_lifetime(&sign_request(&ca, &c, &cfg)),
+                    Some(want),
+                    "kubelet cap {kubelet_cap:?}, expirationSeconds {requested:?}"
+                );
+            }
+            let mut k = csr(
+                "w1",
+                "system:node:w1",
+                &[NODES_GROUP],
+                SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+            );
+            k.spec.expiration_seconds = None;
+            assert_eq!(
+                issued_lifetime(&sign_request(&ca, &k, &cfg)),
+                Some(i64::try_from(kubelet_cap.as_secs()).unwrap() + 300),
+                "the kubelet signer keeps its cap"
+            );
+        }
+    }
+
+    /// RC16FB-01-B: like upstream (which checks only the signer and the
+    /// usages), an approved organization-only request is signed.
+    #[test]
+    fn rc17_fb01b_client_signer_signs_a_request_without_common_name() {
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let cfg = CsrControllerConfig::default();
+        let subject = rk_authn::encode_subject_name(
+            "",
+            &["team".to_owned()],
+            &rk_authn::SubjectAttributes::default(),
+        );
+        let c = client_request(&subject, &[]);
+        let out = sign_request(&ca, &c, &cfg);
+        assert!(
+            matches!(out, SignOutcome::Issued { .. }),
+            "an organization-only client request is signed: {out:?}"
+        );
+        let pem = match out {
+            SignOutcome::Issued { pem, .. } => Some(pem),
+            _ => None,
+        }
+        .unwrap();
+        let der = rk_authn::decode_pem_all(&pem, "CERTIFICATE")
+            .unwrap()
+            .remove(0);
+        let cert = rk_authn::parse_certificate(&der).unwrap();
+        assert_eq!(cert.subject_cn, None);
+        assert_eq!(cert.subject_orgs, vec!["team".to_owned()]);
+        assert_eq!(cert.subject_der, subject);
+        assert!(cert.has_client_auth_eku() && !cert.is_ca());
+    }
+
+    /// RC16FB-01-C: upstream `authority.Sign` carries the request's
+    /// `pkix.Name` subject and its DNS, e-mail, IP and URI SANs.
+    #[test]
+    fn rc17_fb01c_client_signer_keeps_the_subject_and_every_san() {
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let cfg = CsrControllerConfig::default();
+        let attrs = rk_authn::SubjectAttributes {
+            country: vec!["US".to_owned()],
+            province: vec!["Texas".to_owned()],
+            locality: vec!["Austin".to_owned()],
+            street_address: vec!["1 Main St".to_owned()],
+            postal_code: vec!["78701".to_owned()],
+            organizational_unit: vec!["ops".to_owned(), "sre & on-call".to_owned()],
+            serial_number: Some("42".to_owned()),
+        };
+        let subject = rk_authn::encode_subject_name("alice", &["dev".to_owned()], &attrs);
+        let dns = vec!["alice.example.com".to_owned()];
+        let emails = vec!["alice@example.com".to_owned()];
+        let ips: Vec<std::net::IpAddr> =
+            vec!["10.0.0.7".parse().unwrap(), "fd00::7".parse().unwrap()];
+        let uris = vec!["spiffe://cluster.local/ns/default/sa/alice".to_owned()];
+        let c = client_request(
+            &subject,
+            &[rk_authn::subject_alt_name_extension_all(
+                &dns, &emails, &ips, &uris,
+            )],
+        );
+        let out = sign_request(&ca, &c, &cfg);
+        assert!(
+            matches!(out, SignOutcome::Issued { .. }),
+            "a valid client request is signed: {out:?}"
+        );
+        let pem = match out {
+            SignOutcome::Issued { pem, .. } => Some(pem),
+            _ => None,
+        }
+        .unwrap();
+        let der = rk_authn::decode_pem_all(&pem, "CERTIFICATE")
+            .unwrap()
+            .remove(0);
+        let cert = rk_authn::parse_certificate(&der).unwrap();
+        assert_eq!(cert.subject_cn.as_deref(), Some("alice"));
+        assert_eq!(cert.subject_orgs, vec!["dev".to_owned()]);
+        assert_eq!(
+            rk_authn::parse_name_attributes(&cert.subject_der).unwrap(),
+            attrs
+        );
+        assert_eq!(cert.subject_der, subject, "same Name encoding as requested");
+        assert_eq!(cert.dns_names, dns);
+        assert_eq!(cert.email_addresses, emails);
+        assert_eq!(cert.ip_addresses, ips);
+        assert_eq!(cert.uris, uris);
+        assert!(cert.has_client_auth_eku() && !cert.is_ca());
+    }
+
+    /// RC16FB-01-D: a signing error that is not the request's fault (here
+    /// the CA is not yet valid at the controller's clock) never stores a
+    /// terminal `Failed`; an invalid request still does.
+    #[test]
+    fn rc17_fb01d_transient_signing_error_is_not_terminal() {
+        let cfg = CsrControllerConfig::default();
+        let future = rk_authn::FixedClock::new(unix_now() + 7200);
+        let not_yet_valid = ClusterCa::generate(&CaBootstrapConfig::default(), &future).unwrap();
+        let subject =
+            rk_authn::encode_subject_name("alice", &[], &rk_authn::SubjectAttributes::default());
+        let mut c = client_request(&subject, &[]);
+        let out = sign_request(&not_yet_valid, &c, &cfg);
+        assert!(
+            !matches!(
+                out,
+                SignOutcome::Failed(_) | SignOutcome::Issued { .. } | SignOutcome::NotOurs
+            ),
+            "a transient signing error must be retried, not Failed: {out:?}"
+        );
+        c.spec.usages = vec![usages::SERVER_AUTH.to_owned()];
+        assert_eq!(
+            sign_request(&not_yet_valid, &c, &cfg),
+            SignOutcome::Failed("invalid usage for client certificate: server auth".to_owned())
+        );
+    }
+
+    /// RC16FB-01-D: the retried request is issued, unchanged, once signing
+    /// works.
+    #[test]
+    fn rc17_fb01d_retried_request_is_issued_once_the_ca_is_valid() {
+        let cfg = CsrControllerConfig::default();
+        let t0 = unix_now();
+        let ca = ClusterCa::generate(
+            &CaBootstrapConfig::default(),
+            &rk_authn::FixedClock::new(t0),
+        )
+        .unwrap();
+        let subject =
+            rk_authn::encode_subject_name("alice", &[], &rk_authn::SubjectAttributes::default());
+        let c = client_request(&subject, &[]);
+        let early = rk_authn::FixedClock::new(t0 - 3600);
+        assert!(
+            matches!(
+                sign_request_at(&ca, &c, &cfg, &early),
+                SignOutcome::Retry(ref m) if m.contains("not yet valid")
+            ),
+            "{:?}",
+            sign_request_at(&ca, &c, &cfg, &early)
+        );
+        let later = rk_authn::FixedClock::new(t0 + 60);
+        assert!(matches!(
+            sign_request_at(&ca, &c, &cfg, &later),
+            SignOutcome::Issued { .. }
+        ));
     }
 
     /// RC16FB-01: an approved `kubernetes.io/kube-apiserver-client` request
