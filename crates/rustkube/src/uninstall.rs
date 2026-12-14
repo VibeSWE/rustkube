@@ -55,6 +55,12 @@
 //! otherwise). A directory is removed without crossing into another
 //! filesystem, and never while anything is still mounted below it.
 //!
+//! The CNI `DEL` searches the plugin dirs the node's `ADD` did: the
+//! configured `--cni-bin-dir`s (server `config.yaml`, agent
+//! `RUSTKUBE_AGENT_ARGS`), keyed by the data dir of each journal
+//! ([`Layout::cni_search_path`]); a plugin it cannot find fails that step,
+//! and the attachment is reported as left behind.
+//!
 //! **`--keep-data`** keeps the data dirs and `/etc/rustkube` (config, join
 //! token), so a reinstall resumes the same cluster; mounts below the data
 //! dirs are still unmounted and pods still stopped.
@@ -186,6 +192,14 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         warnings.push(format!(
             "server config not readable ({e}); using the default paths"
         ));
+    }
+    match std::fs::read_to_string(crate::service::ENV_FILE) {
+        Ok(text) => layout.add_agent_env(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warnings.push(format!(
+            "{} not readable ({e}); the agent's CNI DEL searches the default plugin dirs",
+            crate::service::ENV_FILE
+        )),
     }
     let opts = Options {
         keep_data: a.keep_data,

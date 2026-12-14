@@ -875,3 +875,113 @@ fn overlay_residue_is_reported_in_text_and_json() {
         "{e}"
     );
 }
+
+/// The default search path: `/opt/cni/bin`, then the distro dirs.
+fn default_cni_search_path() -> Vec<PathBuf> {
+    vec![
+        pb("/opt/cni/bin"),
+        pb("/usr/libexec/cni"),
+        pb("/usr/lib/cni"),
+    ]
+}
+
+#[test]
+fn f322_cni_del_searches_the_configured_bin_dir_of_the_journals_node() {
+    let mut layout = Layout::defaults();
+    layout.data_dirs.push(pb("/srv/rk"));
+    layout.set_cni_bin_dirs(
+        Path::new("/srv/rk"),
+        vec![pb("/opt/rk-rehearsal-cni"), pb("/opt/other")],
+    );
+    // Both journal layouts of that data dir, in the configured order.
+    for state_dir in ["/srv/rk/cni", "/srv/rk/cni/results"] {
+        assert_eq!(
+            layout.cni_search_path(Path::new(state_dir)),
+            [pb("/opt/rk-rehearsal-cni"), pb("/opt/other")],
+            "{state_dir}"
+        );
+    }
+    // Another node's journals keep their own (here: unconfigured) path.
+    assert_eq!(
+        layout.cni_search_path(Path::new("/var/lib/rustkube-agent/cni")),
+        default_cni_search_path()
+    );
+    // The default dir alone searches the distro dirs too, as the default
+    // pod network's ADD did.
+    layout.set_cni_bin_dirs(Path::new("/srv/rk"), vec![pb("/opt/cni/bin")]);
+    assert_eq!(
+        layout.cni_search_path(Path::new("/srv/rk/cni")),
+        default_cni_search_path()
+    );
+    assert_eq!(
+        cni_data_dir(Path::new("/srv/rk/cni/results")),
+        Path::new("/srv/rk")
+    );
+    assert_eq!(cni_data_dir(Path::new("/srv/rk/cni")), Path::new("/srv/rk"));
+}
+
+#[test]
+fn f322_server_config_file_cni_bin_dir_reaches_the_cni_del() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let cfg = dir.path().join("config.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "single-node: true\ndata-dir: {}\ncni-bin-dir: /opt/rk-rehearsal-cni\n",
+            data.display()
+        ),
+    )
+    .unwrap();
+    let mut layout = Layout::defaults();
+    layout
+        .add_server_config_from(&["server", "--config", cfg.to_str().unwrap()])
+        .unwrap();
+    assert!(layout.data_dirs.contains(&data), "{:?}", layout.data_dirs);
+    assert_eq!(
+        layout.cni_search_path(&data.join("cni")),
+        [pb("/opt/rk-rehearsal-cni")]
+    );
+    // A list repeats the flag: every dir, in order.
+    std::fs::write(
+        &cfg,
+        format!(
+            "single-node: true\ndata-dir: {}\ncni-bin-dir:\n  - /a/cni\n  - /b/cni\n",
+            data.display()
+        ),
+    )
+    .unwrap();
+    layout
+        .add_server_config_from(&["server", "--config", cfg.to_str().unwrap()])
+        .unwrap();
+    assert_eq!(
+        layout.cni_search_path(&data.join("cni")),
+        [pb("/a/cni"), pb("/b/cni")]
+    );
+}
+
+#[test]
+fn f322_agent_env_file_cni_bin_dir_reaches_the_cni_del() {
+    let agent_cni = Path::new("/var/lib/rustkube-agent/cni");
+    let mut layout = Layout::defaults();
+    layout
+        .add_agent_env("HTTPS_PROXY=http://proxy:3128\n# RUSTKUBE_AGENT_ARGS=--cni-bin-dir /no\n");
+    assert_eq!(layout.cni_search_path(agent_cni), default_cni_search_path());
+    assert!(layout.cni_bin_dirs.is_empty());
+
+    let mut layout = Layout::defaults();
+    layout.add_agent_env(
+        "RUSTKUBE_AGENT_ARGS=\"--node-name w1 --cni-bin-dir=/opt/a --no-default-cni --cni-bin-dir /opt/k3s-cni\"\n",
+    );
+    assert_eq!(layout.cni_search_path(agent_cni), [pb("/opt/k3s-cni")]);
+
+    // A later `--data-dir` (after the unit's own) keys the agent's journals.
+    let mut layout = Layout::defaults();
+    layout.add_agent_env("RUSTKUBE_AGENT_ARGS='--data-dir /srv/agent --cni-bin-dir /opt/c'\n");
+    assert_eq!(
+        layout.cni_search_path(Path::new("/srv/agent/cni/results")),
+        [pb("/opt/c")]
+    );
+    assert_eq!(layout.cni_search_path(agent_cni), default_cni_search_path());
+}

@@ -238,6 +238,10 @@ pub struct Layout {
     /// Overlay device names (`--vxlan-device`): only a device of one of
     /// these names that passes [`pod_overlay::is_owned_device`] is removed.
     pub vxlan_devices: Vec<String>,
+    /// The configured `--cni-bin-dir` search path of each node, keyed by
+    /// its data dir (whose `cni` journals that node's CNI `ADD`s wrote):
+    /// the CNI `DEL` searches exactly these ([`Self::cni_search_path`]).
+    pub cni_bin_dirs: Vec<(PathBuf, Vec<PathBuf>)>,
 }
 
 impl Layout {
@@ -262,6 +266,7 @@ impl Layout {
                 rk_proxy::rk_proxy_ebpf::desired::DEFAULT_PIN_ROOT,
             )],
             vxlan_devices: vec![pod_overlay::DEFAULT_DEVICE.to_owned()],
+            cni_bin_dirs: Vec::new(),
         }
     }
 
@@ -271,8 +276,17 @@ impl Layout {
     /// # Errors
     /// The parse error text (the defaults still apply).
     pub fn add_server_config(&mut self) -> Result<(), String> {
+        self.add_server_config_from(&["server"])
+    }
+
+    /// [`Self::add_server_config`] for the server command line `argv`
+    /// (`["server", "--config", PATH]` names another config file).
+    ///
+    /// # Errors
+    /// The parse error text (the defaults still apply).
+    pub fn add_server_config_from(&mut self, argv: &[&str]) -> Result<(), String> {
         use rustkube_server_single::cli::{Command, parse_args};
-        let cfg = match parse_args(["server"]) {
+        let cfg = match parse_args(argv.iter().copied()) {
             Ok(Command::RunSingleNode(cfg) | Command::ResealEncryptionMarker(cfg)) => cfg,
             Ok(_) => return Ok(()),
             Err(e) => return Err(e.message().to_owned()),
@@ -294,7 +308,79 @@ impl Layout {
         if !self.vxlan_devices.contains(device) {
             self.vxlan_devices.push(device.clone());
         }
+        self.set_cni_bin_dirs(&cfg.data_dir, cfg.cni.bin_dirs.clone());
         Ok(())
+    }
+
+    /// Adds the agent's `--cni-bin-dir` (and `--data-dir`) from
+    /// `RUSTKUBE_AGENT_ARGS` in `env_text`, the [`service::ENV_FILE`] the
+    /// agent unit expands after its own `--data-dir` (so the last one wins,
+    /// as in `rustkube agent`). Without a `--cni-bin-dir` nothing is added:
+    /// the agent then ran with the default search path.
+    pub fn add_agent_env(&mut self, env_text: &str) {
+        let args = agent_args(env_text);
+        let mut data_dir = PathBuf::from(service::AGENT_DATA_DIR);
+        let mut bin_dir = None;
+        let mut i = 0;
+        while let Some(arg) = args.get(i) {
+            i += 1;
+            let (flag, value) = match arg.split_once('=') {
+                Some((f, v)) => (f, Some(v.to_owned())),
+                None => match args.get(i).filter(|v| !v.starts_with("--")) {
+                    Some(v) => {
+                        i += 1;
+                        (arg.as_str(), Some(v.clone()))
+                    }
+                    None => (arg.as_str(), None),
+                },
+            };
+            match (flag, value) {
+                ("--cni-bin-dir", Some(v)) => bin_dir = Some(PathBuf::from(v)),
+                ("--data-dir", Some(v)) => data_dir = PathBuf::from(v),
+                _ => {}
+            }
+        }
+        if let Some(b) = bin_dir {
+            self.set_cni_bin_dirs(&data_dir, vec![b]);
+        }
+    }
+
+    /// Sets the `--cni-bin-dir` search path of the node with `data_dir`.
+    pub fn set_cni_bin_dirs(&mut self, data_dir: &Path, bin_dirs: Vec<PathBuf>) {
+        match self.cni_bin_dirs.iter_mut().find(|(d, _)| d == data_dir) {
+            Some((_, b)) => *b = bin_dirs,
+            None => self.cni_bin_dirs.push((data_dir.to_path_buf(), bin_dirs)),
+        }
+    }
+
+    /// The plugin search path for the CNI `DEL` of an attachment journaled
+    /// in `state_dir` (`<data-dir>/cni` or `<data-dir>/cni/results`): the
+    /// node's configured `--cni-bin-dir`s in order, as its `ADD` searched
+    /// them (upstream libcni's `DEL` uses the runtime's configured path
+    /// too, not a cached one). The default `/opt/cni/bin` alone (or no
+    /// configuration found) also searches the distro dirs, as the default
+    /// pod network's `ADD` did ([`default_cni::plan_dirs`]). Never filtered:
+    /// a missing configured dir fails the `DEL` naming it.
+    ///
+    /// [`default_cni::plan_dirs`]: rustkube_server_single::default_cni::plan_dirs
+    #[must_use]
+    pub fn cni_search_path(&self, state_dir: &Path) -> Vec<PathBuf> {
+        use rustkube_server_single::config::DEFAULT_CNI_BIN_DIR;
+        use rustkube_server_single::default_cni::DISTRO_BIN_DIRS;
+        let data_dir = cni_data_dir(state_dir);
+        let configured = self
+            .cni_bin_dirs
+            .iter()
+            .find(|(d, _)| d == data_dir)
+            .map(|(_, b)| b.as_slice())
+            .filter(|b| !b.is_empty());
+        match configured {
+            Some(b) if b != [PathBuf::from(DEFAULT_CNI_BIN_DIR)] => b.to_vec(),
+            _ => core::iter::once(DEFAULT_CNI_BIN_DIR)
+                .chain(DISTRO_BIN_DIRS)
+                .map(PathBuf::from)
+                .collect(),
+        }
     }
 
     /// The directory of [`Self::bin`].
@@ -302,6 +388,44 @@ impl Layout {
     pub fn bin_dir(&self) -> &Path {
         self.bin.parent().unwrap_or_else(|| Path::new("/"))
     }
+}
+
+/// The data dir of CNI journal dir `state_dir` (`<data>/cni` or
+/// `<data>/cni/results`).
+#[must_use]
+pub fn cni_data_dir(state_dir: &Path) -> &Path {
+    let cni = if state_dir.ends_with("results") {
+        state_dir.parent().unwrap_or(state_dir)
+    } else {
+        state_dir
+    };
+    cni.parent().unwrap_or(cni)
+}
+
+/// The words of `RUSTKUBE_AGENT_ARGS` in a systemd `EnvironmentFile`
+/// (`KEY=VALUE` lines, `#` / `;` comments, the value optionally quoted),
+/// split at whitespace as systemd splits an unquoted `$VAR` on `ExecStart=`.
+fn agent_args(env_text: &str) -> Vec<String> {
+    let mut value = None;
+    for line in env_text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == "RUSTKUBE_AGENT_ARGS" {
+                value = Some(v.trim());
+            }
+        }
+    }
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let v = ['"', '\'']
+        .into_iter()
+        .find_map(|q| v.strip_prefix(q).and_then(|r| r.strip_suffix(q)))
+        .unwrap_or(v);
+    v.split_whitespace().map(str::to_owned).collect()
 }
 
 fn push_unique(v: &mut Vec<PathBuf>, p: PathBuf) {
