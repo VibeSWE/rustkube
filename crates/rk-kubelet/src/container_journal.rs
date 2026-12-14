@@ -195,6 +195,9 @@ impl Entry {
         if o.attempt < cur.attempt || o.id != cur.id {
             return false;
         }
+        // The runtime's own record of the attempt is positive evidence: a
+        // hold that rested on the published status alone ends.
+        let unheld = !from_status && core::mem::take(&mut self.held);
         let advance = match (cur.phase, o.phase) {
             (Phase::Exited, Phase::Exited | Phase::Running) => cur.synthetic,
             (Phase::Exited, _) | (Phase::Running, Phase::Unknown) => false,
@@ -202,7 +205,7 @@ impl Entry {
             (c, n) => n > c,
         };
         if !advance {
-            return false;
+            return unheld;
         }
         let mut next = attempt_of(o);
         if next.started_ns == 0 {
