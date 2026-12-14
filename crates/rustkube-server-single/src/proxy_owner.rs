@@ -35,7 +35,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rk_proxy::ProxyController;
-use rk_proxy::rk_proxy_nft::{NFT_USERDATA_MAXLEN, NftBackend, OWNER_MARKER_PREFIX};
+use rk_proxy::rk_proxy_model::ProxyConfig;
+use rk_proxy::rk_proxy_nft::{
+    NFT_USERDATA_MAXLEN, NftBackend, NftError, OWNER_MARKER_PREFIX, OwnedTeardown, ProxyNftApplier,
+    TableOwnership,
+};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
@@ -121,6 +125,74 @@ fn load_or_persist_with(
     // our unpublished one.
     read_marker(dir.as_fd(), data_dir)?
         .ok_or_else(|| err_io("rk-proxy owner marker vanished after a concurrent create"))
+}
+
+/// The owner marker persisted in `data_dir`, if any (never creates one;
+/// a missing `data_dir` has none).
+///
+/// # Errors
+/// [`ServerError`] for an untrusted or malformed marker or an I/O failure.
+pub fn persisted_owner_marker(data_dir: &Path) -> Result<Option<Vec<u8>>, ServerError> {
+    let dir = match rustix::fs::open(
+        data_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(dir) => dir,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(io_err("open data dir", data_dir, e)),
+    };
+    read_marker(dir.as_fd(), data_dir)
+}
+
+/// What [`retire_persisted_owner_table`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Retired {
+    /// No marker persisted in the data dir: this node's proxy never ran
+    /// from it, so nothing was opened or probed.
+    NoMarker,
+    /// The table carrying this data dir's marker was deleted.
+    Deleted,
+    /// No table carries this data dir's marker: it is absent, or a foreign
+    /// or unmarked same-named table, which is left untouched.
+    NotOwned,
+}
+
+/// RC16FC-07-A2-1 / A2-3: retires the Service proxy table a previous run
+/// from `data_dir` kept (a default stop keeps it for the pods it serves)
+/// when this run will not reconcile it: the proxy is disabled now, or the
+/// pods it served are being torn down after a failed start.
+///
+/// Only with a persisted marker: `open` then yields the backend and the
+/// exclusive `(netns, table)` lock (a concurrently running proxy makes it
+/// fail), and the table is deleted only while it carries exactly that
+/// marker, generation-pinned
+/// ([`ProxyNftApplier::teardown_owned_outcome`] in `PendingVerification`);
+/// foreign and unmarked tables are preserved.
+///
+/// # Errors
+/// [`ServerError`] when the marker cannot be read, `open` fails, or the
+/// owner probe or delete fails (the table is then left in place).
+pub fn retire_persisted_owner_table<B: NftBackend>(
+    data_dir: &Path,
+    table: &str,
+    open: impl FnOnce() -> Result<(B, TableOwnership), NftError>,
+) -> Result<Retired, ServerError> {
+    let Some(marker) = persisted_owner_marker(data_dir)? else {
+        return Ok(Retired::NoMarker);
+    };
+    let fail = |e: NftError| err_io(format!("retire rk-proxy nftables table inet {table}: {e}"));
+    let (backend, ownership) = open().map_err(fail)?;
+    let mut applier =
+        ProxyNftApplier::with_proxy_config(backend, table, &ProxyConfig::for_node("retire"))
+            .and_then(|a| a.with_owner_marker(marker))
+            .map_err(fail)?;
+    Ok(
+        match applier.teardown_owned_outcome(&ownership).map_err(fail)? {
+            OwnedTeardown::Deleted(_) => Retired::Deleted,
+            OwnedTeardown::NotOwned | OwnedTeardown::AlreadyAbsent => Retired::NotOwned,
+        },
+    )
 }
 
 fn is_valid_marker(m: &[u8]) -> bool {
@@ -230,8 +302,8 @@ mod tests {
     use rk_proxy::{ProxyController, ProxyControllerConfig};
 
     use super::{
-        OWNER_MARKER_FILE, OWNER_MARKER_TMP_PREFIX, adopt_persisted_owner_marker,
-        load_or_persist_owner_marker, load_or_persist_with,
+        OWNER_MARKER_FILE, OWNER_MARKER_TMP_PREFIX, Retired, adopt_persisted_owner_marker,
+        load_or_persist_owner_marker, load_or_persist_with, retire_persisted_owner_table,
     };
 
     const NFPROTO_INET: u8 = 1;
@@ -478,5 +550,77 @@ mod tests {
             std::os::unix::fs::FileTypeExt::is_fifo(&meta.file_type()),
             "never replaced"
         );
+    }
+
+    /// RC16FC-07-A2-1: retiring a kept table (the proxy is disabled now)
+    /// deletes only a table carrying this data dir's persisted marker;
+    /// without a marker nothing is even opened, foreign and unmarked tables
+    /// survive, and a concurrently running proxy (lock held) refuses it.
+    #[test]
+    fn retire_deletes_only_the_table_of_this_data_dirs_marker() {
+        let table = format!("rk_retire_{}", std::process::id());
+        let has = |b: &Arc<FakeNftBackend>| {
+            b.state_snapshot()
+                .tables
+                .contains_key(&(NFPROTO_INET, table.clone()))
+        };
+        let open = |b: &Arc<FakeNftBackend>| {
+            let b = Arc::clone(b);
+            let table = table.clone();
+            move || {
+                let own = b.acquire_table_ownership(&table)?;
+                Ok((b, own))
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        // No marker: the proxy never ran from this data dir.
+        let opened = std::cell::Cell::new(false);
+        let r = retire_persisted_owner_table::<Arc<FakeNftBackend>>(dir.path(), &table, || {
+            opened.set(true);
+            Err(rk_proxy::rk_proxy_nft::NftError::new(
+                NftErrorKind::Io,
+                "open",
+                "opened without a marker",
+            ))
+        });
+        assert_eq!(r.unwrap(), Retired::NoMarker);
+        assert!(!opened.get());
+
+        // The kept table of this data dir's proxy: deleted.
+        let b = Arc::new(FakeNftBackend::new());
+        let mut kept = applier(&b, &table);
+        let marker = load_or_persist_owner_marker(dir.path(), kept.owner_marker()).unwrap();
+        kept.bootstrap().unwrap();
+        drop(kept);
+        assert!(has(&b));
+        let r = retire_persisted_owner_table(dir.path(), &table, open(&b)).unwrap();
+        assert_eq!(r, Retired::Deleted);
+        assert!(!has(&b), "kept table retired");
+        let r = retire_persisted_owner_table(dir.path(), &table, open(&b)).unwrap();
+        assert_eq!(r, Retired::NotOwned, "idempotent");
+
+        // Foreign or unmarked same-named tables: untouched.
+        for userdata in [Some(b"rustkube-proxy/owner/v1/other".to_vec()), None] {
+            let b = Arc::new(FakeNftBackend::new());
+            b.seed_foreign_table(NFPROTO_INET, &table, userdata);
+            let before = b.state_snapshot();
+            let r = retire_persisted_owner_table(dir.path(), &table, open(&b)).unwrap();
+            assert_eq!(r, Retired::NotOwned);
+            assert_eq!(b.state_snapshot(), before);
+        }
+
+        // A live owner holds the lock: refused, table left in place.
+        let b = Arc::new(FakeNftBackend::new());
+        let mut live = applier(&b, &table).with_owner_marker(marker).unwrap();
+        live.bootstrap().unwrap();
+        let held = b.acquire_table_ownership(&table).unwrap();
+        let r = retire_persisted_owner_table(dir.path(), &table, || {
+            let own = b.acquire_table_ownership(&table)?;
+            Ok((Arc::clone(&b), own))
+        });
+        assert!(r.is_err(), "a concurrent owner refuses retirement");
+        assert!(has(&b));
+        drop(held);
     }
 }
