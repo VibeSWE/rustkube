@@ -11,27 +11,19 @@
 //! empty-Local `DROP`, stable refreshing `sessionAffinity: ClientIP` timeout maps,
 //! and UDP conntrack eviction on stale backend transitions.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
 
 use rk_proxy_model::{
-    BackendEndpoint, DispatchChange, DispatchKey, DispatchTarget, IpCidr, IpFamily, Ipv4Cidr,
-    Ipv6Cidr, Protocol, ProxyConfig, ProxyDiff, ProxyState, ServicePortId, ServicePortRule,
-    SessionAffinity, TailscaleConfig, TrafficClass, TrafficPolicy,
+    BackendEndpoint, DispatchChange, DispatchKey, DispatchTarget, IpCidr, IpFamily, Protocol,
+    ProxyConfig, ProxyDiff, ProxyState, ServicePortId, ServicePortRule, SessionAffinity,
+    TailscaleConfig, TrafficClass, TrafficPolicy,
 };
 
 use crate::backend::{
-    CommitStats, DEFAULT_MAX_GENID_RETRIES, NetlinkNftBackend, NftBackend, RouteSocketOpener,
-    TableInventory,
+    CommitStats, DEFAULT_MAX_GENID_RETRIES, NetlinkNftBackend, NftBackend, TableInventory,
 };
-use crate::conntrack::{
-    ConntrackCleaner, LocalRouteTable, UdpAllowedSourceRanges, UdpConntrackEviction,
-    UdpConntrackTuple, UdpExposureOrigins, UdpExposurePolicy, UdpRevalidation, UdpStaleFilter,
-    discover_local_node_port_addrs, discover_local_node_port_addrs_via, discover_local_route_table,
-    discover_local_route_table_via,
-};
+use crate::conntrack::{ConntrackCleaner, UdpRevalidation, UdpStaleFilter};
 pub use crate::error::{ApplyKind, ApplyReport};
 use crate::error::{ERRNO_ENOENT, NftError, NftErrorKind};
 use crate::fwmark::{nft_bitwise_and_params, nft_bitwise_or_params};
@@ -405,509 +397,6 @@ struct InstalledAffinityMap {
     timeout_seconds: u32,
 }
 
-/// Concrete UDP dataplane frontend identity without address-scope metadata, used to match
-/// retained/previous routes against the currently committed active dispatch table.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum UdpFrontendKey {
-    /// Concrete IPv4 or IPv6 VIP (`ClusterIP`, `ExternalIP`, or `LoadBalancer` ingress IP) + port.
-    IpPort { vip: IpAddr, port: u16 },
-    /// NodePort on `(family, port)`.
-    NodePort { family: IpFamily, port: u16 },
-}
-
-/// Snapshotted NodePort address serving policy captured when a UDP route is exposed or retired,
-/// so delayed conntrack eviction retries still evict across every address that was serving
-/// the NodePort even if a subsequent `sync_full` narrows `node_port_addresses`.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum NodePortAddrScope {
-    /// Served on all local host addresses (`node_port_addresses` was empty), with the
-    /// Tailscale CGNAT exclusion policy snapshotted at exposure/retirement time.
-    #[expect(dead_code, reason = "removed in the next slice")]
-    AllLocal {
-        exclude_cgnat: bool,
-        cgnat_v4: Ipv4Cidr,
-        cgnat_v6: Ipv6Cidr,
-    },
-    /// Served on an explicit filtered list of concrete local host addresses.
-    #[expect(dead_code, reason = "removed in the next slice")]
-    Explicit(Vec<IpAddr>),
-}
-
-/// Concrete UDP dataplane frontend exposed by a committed or ambiguously committed
-/// nftables dispatch map entry.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum ExposedUdpFrontend {
-    IpPort {
-        vip: IpAddr,
-        port: u16,
-    },
-    /// NodePort traffic temporarily unshadowed at a concrete `(vip, port)` because a shadowing
-    /// UDP NAT VIP was deleted in a committed or ambiguous incremental cutover datagram.
-    #[expect(dead_code, reason = "removed in the next slice")]
-    UnshadowedNodePortIp {
-        vip: IpAddr,
-        port: u16,
-        require_dst_local: bool,
-    },
-    NodePort {
-        family: IpFamily,
-        port: u16,
-        scope: NodePortAddrScope,
-    },
-}
-
-impl ExposedUdpFrontend {
-    #[inline]
-    #[expect(dead_code, reason = "removed in the next slice")]
-    const fn key(&self) -> UdpFrontendKey {
-        match *self {
-            Self::IpPort { vip, port } | Self::UnshadowedNodePortIp { vip, port, .. } => {
-                UdpFrontendKey::IpPort { vip, port }
-            }
-            Self::NodePort { family, port, .. } => UdpFrontendKey::NodePort { family, port },
-        }
-    }
-}
-
-/// Set of source IPs allowed to reach one traffic-origin half (`in_cluster` or `external`)
-/// of an exposed UDP route, matching nftables `loadBalancerSourceRanges` (`fw_*` chain).
-#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum AllowedSourceRanges {
-    /// Unrestricted (`loadBalancerSourceRanges` is empty).
-    #[default]
-    All,
-    /// Sorted, deduplicated non-empty allowlist of source CIDRs.
-    Cidrs(Vec<IpCidr>),
-}
-
-impl AllowedSourceRanges {
-    fn from_source_ranges(ranges: &[IpCidr]) -> Self {
-        if ranges.is_empty() {
-            Self::All
-        } else {
-            let mut cidrs = ranges.to_vec();
-            cidrs.sort_unstable();
-            cidrs.dedup();
-            Self::Cidrs(cidrs)
-        }
-    }
-
-    fn union(&self, other: &Self) -> Self {
-        match (self, other) {
-            (Self::All, _) | (_, Self::All) => Self::All,
-            (Self::Cidrs(a), Self::Cidrs(b)) => {
-                let mut merged = Vec::with_capacity(a.len() + b.len());
-                merged.extend_from_slice(a);
-                merged.extend_from_slice(b);
-                merged.sort_unstable();
-                merged.dedup();
-                Self::Cidrs(merged)
-            }
-        }
-    }
-
-    fn covers_all_for_family(&self, family: IpFamily) -> bool {
-        match self {
-            Self::All => true,
-            Self::Cidrs(cidrs) => cidrs.iter().any(|c| match (family, c) {
-                (IpFamily::V4, IpCidr::V4(v4)) => v4.prefix_len() == 0,
-                (IpFamily::V6, IpCidr::V6(v6)) => v6.prefix_len() == 0,
-                _ => false,
-            }),
-        }
-    }
-
-    fn is_superset_of(&self, old: &Self, family: IpFamily) -> bool {
-        match (self, old) {
-            (Self::All, _) => true,
-            (Self::Cidrs(_), Self::All) => self.covers_all_for_family(family),
-            (Self::Cidrs(new_cidrs), Self::Cidrs(old_cidrs)) => old_cidrs
-                .iter()
-                .all(|oc| new_cidrs.iter().any(|nc| cidr_covers(*nc, *oc))),
-        }
-    }
-
-    fn to_conntrack_ranges(&self) -> UdpAllowedSourceRanges {
-        match self {
-            Self::All => UdpAllowedSourceRanges::All,
-            Self::Cidrs(cidrs) => UdpAllowedSourceRanges::Cidrs(cidrs.clone()),
-        }
-    }
-}
-
-fn cidr_matches_family(cidr: IpCidr, family: IpFamily) -> bool {
-    matches!(
-        (family, cidr),
-        (IpFamily::V4, IpCidr::V4(_)) | (IpFamily::V6, IpCidr::V6(_))
-    )
-}
-
-fn cluster_cidrs_equal_for_family(a: &[IpCidr], b: &[IpCidr], family: IpFamily) -> bool {
-    let mut ia = a
-        .iter()
-        .copied()
-        .filter(|c| cidr_matches_family(*c, family));
-    let mut ib = b
-        .iter()
-        .copied()
-        .filter(|c| cidr_matches_family(*c, family));
-    loop {
-        match (ia.next(), ib.next()) {
-            (None, None) => return true,
-            (Some(x), Some(y)) if x == y => {}
-            _ => return false,
-        }
-    }
-}
-
-fn cluster_cidrs_cover_all_for_family(sup: &[IpCidr], sub: &[IpCidr], family: IpFamily) -> bool {
-    sub.iter()
-        .copied()
-        .filter(|c| cidr_matches_family(*c, family))
-        .all(|sc| sup.iter().any(|pc| cidr_covers(*pc, sc)))
-}
-
-fn active_half_covers(
-    active_half: Option<&AllowedSourceRanges>,
-    old: &AllowedSourceRanges,
-    family: IpFamily,
-) -> bool {
-    active_half.is_some_and(|act| act.is_superset_of(old, family))
-}
-
-fn cidr_covers(sup: IpCidr, sub: IpCidr) -> bool {
-    match (sup, sub) {
-        (IpCidr::V4(a), IpCidr::V4(b)) => {
-            a.prefix_len() <= b.prefix_len() && a.contains(b.network())
-        }
-        (IpCidr::V6(a), IpCidr::V6(b)) => {
-            a.prefix_len() <= b.prefix_len() && a.contains(b.network())
-        }
-        _ => false,
-    }
-}
-
-fn union_allowed_opt(
-    a: Option<&AllowedSourceRanges>,
-    b: Option<&AllowedSourceRanges>,
-) -> Option<AllowedSourceRanges> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.union(y)),
-        (Some(x), None) => Some(x.clone()),
-        (None, Some(y)) => Some(y.clone()),
-        (None, None) => None,
-    }
-}
-
-fn retired_half_preserved_ranges(
-    old_half: Option<&AllowedSourceRanges>,
-    active_half: Option<&AllowedSourceRanges>,
-    family: IpFamily,
-) -> Option<Vec<IpCidr>> {
-    let old_sr = old_half?;
-    match active_half {
-        None => Some(Vec::new()),
-        Some(active_sr) => {
-            if active_sr.is_superset_of(old_sr, family) {
-                None
-            } else {
-                match active_sr {
-                    AllowedSourceRanges::All => None,
-                    AllowedSourceRanges::Cidrs(cidrs) => Some(cidrs.clone()),
-                }
-            }
-        }
-    }
-}
-
-/// Independent in-cluster/host-local and external exposure policy (including optional
-/// `loadBalancerSourceRanges` allowlist) for one UDP `(frontend, backend)` route.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-struct UdpRouteExposure {
-    in_cluster: Option<AllowedSourceRanges>,
-    external: Option<AllowedSourceRanges>,
-}
-
-impl UdpRouteExposure {
-    fn both(ranges: AllowedSourceRanges) -> Self {
-        Self {
-            in_cluster: Some(ranges.clone()),
-            external: Some(ranges),
-        }
-    }
-
-    fn in_cluster_only(ranges: AllowedSourceRanges) -> Self {
-        Self {
-            in_cluster: Some(ranges),
-            external: None,
-        }
-    }
-
-    fn external_only(ranges: AllowedSourceRanges) -> Self {
-        Self {
-            in_cluster: None,
-            external: Some(ranges),
-        }
-    }
-
-    fn union_in_place(&mut self, other: &Self) {
-        self.in_cluster = union_allowed_opt(self.in_cluster.as_ref(), other.in_cluster.as_ref());
-        self.external = union_allowed_opt(self.external.as_ref(), other.external.as_ref());
-    }
-
-    fn is_origin_sensitive(&self) -> bool {
-        self.in_cluster != self.external
-    }
-
-    fn has_bounded_source_ranges(&self, family: IpFamily) -> bool {
-        self.in_cluster
-            .as_ref()
-            .is_some_and(|r| !r.covers_all_for_family(family))
-            || self
-                .external
-                .as_ref()
-                .is_some_and(|r| !r.covers_all_for_family(family))
-    }
-
-    fn to_eviction_policy(
-        &self,
-        cluster_cidrs: Option<Vec<IpCidr>>,
-        local_routes: Option<LocalRouteTable>,
-        local_addrs: Option<Arc<[IpAddr]>>,
-    ) -> UdpExposurePolicy {
-        UdpExposurePolicy {
-            in_cluster: self
-                .in_cluster
-                .as_ref()
-                .map(AllowedSourceRanges::to_conntrack_ranges),
-            external: self
-                .external
-                .as_ref()
-                .map(AllowedSourceRanges::to_conntrack_ranges),
-            cluster_cidrs,
-            local_routes,
-            local_addrs,
-        }
-    }
-
-    fn has_retired_relative_to(&self, active: Option<&Self>, family: IpFamily) -> bool {
-        retired_half_preserved_ranges(
-            self.in_cluster.as_ref(),
-            active.and_then(|a| a.in_cluster.as_ref()),
-            family,
-        )
-        .is_some()
-            || retired_half_preserved_ranges(
-                self.external.as_ref(),
-                active.and_then(|a| a.external.as_ref()),
-                family,
-            )
-            .is_some()
-    }
-
-    fn may_have_retired_relative_to(
-        &self,
-        active: Option<&Self>,
-        family: IpFamily,
-        old_cluster_cidrs: &[IpCidr],
-        next_cluster_cidrs: &[IpCidr],
-        local_identity_changed: bool,
-    ) -> bool {
-        let cluster_cidrs_same =
-            cluster_cidrs_equal_for_family(old_cluster_cidrs, next_cluster_cidrs, family);
-        if (cluster_cidrs_same && !local_identity_changed)
-            || (!self.is_origin_sensitive() && active.is_none_or(|a| !a.is_origin_sensitive()))
-        {
-            return self.has_retired_relative_to(active, family);
-        }
-        let can_leave_in_cluster = local_identity_changed
-            || !cluster_cidrs_cover_all_for_family(next_cluster_cidrs, old_cluster_cidrs, family);
-        let can_enter_in_cluster = local_identity_changed
-            || !cluster_cidrs_cover_all_for_family(old_cluster_cidrs, next_cluster_cidrs, family);
-        let act_in = active.and_then(|a| a.in_cluster.as_ref());
-        let act_ext = active.and_then(|a| a.external.as_ref());
-        let in_retired = self.in_cluster.as_ref().is_some_and(|old_in| {
-            !active_half_covers(act_in, old_in, family)
-                || (can_leave_in_cluster && !active_half_covers(act_ext, old_in, family))
-        });
-        let ext_retired = self.external.as_ref().is_some_and(|old_ext| {
-            !active_half_covers(act_ext, old_ext, family)
-                || (can_enter_in_cluster && !active_half_covers(act_in, old_ext, family))
-        });
-        in_retired || ext_retired
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[expect(dead_code, reason = "removed in the next slice")]
-    fn retired_evictions_relative_to(
-        &self,
-        active: Option<&Self>,
-        tuple: UdpConntrackTuple,
-        old_cluster_cidrs: &[IpCidr],
-        current_cluster_cidrs: &[IpCidr],
-        old_local_snapshot: &RetiredLocalSourceSnapshot,
-        current_local_routes: Option<&LocalRouteTable>,
-        current_local_addrs: Option<&[IpAddr]>,
-    ) -> Vec<UdpConntrackEviction> {
-        let family = IpFamily::of_ip(tuple.service_ip);
-        let cluster_cidrs_changed =
-            !cluster_cidrs_equal_for_family(old_cluster_cidrs, current_cluster_cidrs, family);
-        let local_routes_changed = self.is_origin_sensitive()
-            && old_local_snapshot
-                .local_routes
-                .as_ref()
-                .is_some_and(|old_r| current_local_routes != Some(old_r));
-        let local_addrs_changed = self.is_origin_sensitive()
-            && old_local_snapshot
-                .local_addrs
-                .as_deref()
-                .is_some_and(|old_a| current_local_addrs != Some(old_a));
-        let local_identity_changed = local_routes_changed || local_addrs_changed;
-        let origin_sensitive =
-            self.is_origin_sensitive() || active.is_some_and(Self::is_origin_sensitive);
-        if ((cluster_cidrs_changed || local_identity_changed) && origin_sensitive)
-            || self.has_bounded_source_ranges(family)
-        {
-            if !self.may_have_retired_relative_to(
-                active,
-                family,
-                old_cluster_cidrs,
-                current_cluster_cidrs,
-                local_identity_changed,
-            ) {
-                return Vec::new();
-            }
-            let retired_cidrs = if cluster_cidrs_changed && self.is_origin_sensitive() {
-                Some(old_cluster_cidrs.to_vec())
-            } else {
-                None
-            };
-            let retired_routes = if local_routes_changed {
-                old_local_snapshot.local_routes.clone()
-            } else {
-                None
-            };
-            let retired_addrs = if local_addrs_changed {
-                old_local_snapshot.local_addrs.clone()
-            } else {
-                None
-            };
-            let retired = self.to_eviction_policy(retired_cidrs, retired_routes, retired_addrs);
-            let surviving = active.map(|a| a.to_eviction_policy(None, None, None));
-            return vec![UdpConntrackEviction::policy_diff(tuple, retired, surviving)];
-        }
-        let in_retired = retired_half_preserved_ranges(
-            self.in_cluster.as_ref(),
-            active.and_then(|a| a.in_cluster.as_ref()),
-            family,
-        );
-        let ext_retired = retired_half_preserved_ranges(
-            self.external.as_ref(),
-            active.and_then(|a| a.external.as_ref()),
-            family,
-        );
-        match (in_retired, ext_retired) {
-            (None, None) => Vec::new(),
-            (Some(in_pres), None) => vec![UdpConntrackEviction::outside_source_ranges(
-                tuple,
-                UdpExposureOrigins::InClusterOnly,
-                in_pres,
-            )],
-            (None, Some(ext_pres)) => vec![UdpConntrackEviction::outside_source_ranges(
-                tuple,
-                UdpExposureOrigins::ExternalOnly,
-                ext_pres,
-            )],
-            (Some(in_pres), Some(ext_pres)) if in_pres == ext_pres => {
-                vec![UdpConntrackEviction::outside_source_ranges(
-                    tuple,
-                    UdpExposureOrigins::Both,
-                    in_pres,
-                )]
-            }
-            (Some(in_pres), Some(ext_pres)) => vec![
-                UdpConntrackEviction::outside_source_ranges(
-                    tuple,
-                    UdpExposureOrigins::InClusterOnly,
-                    in_pres,
-                ),
-                UdpConntrackEviction::outside_source_ranges(
-                    tuple,
-                    UdpExposureOrigins::ExternalOnly,
-                    ext_pres,
-                ),
-            ],
-        }
-    }
-}
-
-/// Deduplicated `(frontend, backend)` UDP route key mapped to its independent
-/// [`UdpRouteExposure`] (`in_cluster` / `external` + `loadBalancerSourceRanges`).
-///
-/// Retained in a [`BTreeMap`] across failed partial/ambiguous cutovers so repeated ambiguous
-/// cutovers with identical desired state deduplicate in `O(unique routes)` memory, untouched
-/// frontends of the same Service are never marked exposed, and removed/temporary frontends
-/// (such as a temporary NodePort added then reverted) are accurately evicted on recovery.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-struct ExposedUdpRouteKey {
-    frontend: ExposedUdpFrontend,
-    backend: BackendEndpoint,
-}
-
-/// Deduplicated key for UDP routes retained across failed partial/ambiguous cutovers,
-/// preserving both the snapshotted `cluster_cidrs` and (for `NodePort` frontends) the
-/// sorted, deduplicated UDP NAT VIPs that atomically shadowed the NodePort in the same
-/// full-sync or single-datagram cutover snapshot.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-struct RetainedExposedUdpRouteKey {
-    route: ExposedUdpRouteKey,
-    cluster_cidrs: Vec<IpCidr>,
-    excluded_vips: Vec<IpAddr>,
-}
-
-type ExposedUdpRouteMap = BTreeMap<ExposedUdpRouteKey, UdpRouteExposure>;
-type RetainedExposedUdpRouteMap = BTreeMap<RetainedExposedUdpRouteKey, UdpRouteExposure>;
-/// Optional retirement-time snapshots of kernel host-local identity (`RT_TABLE_LOCAL` routes
-/// and canonicalized `RTM_GETADDR` interface addresses with `exclude_cgnat = false`) captured
-/// for origin-scoped (`externalTrafficPolicy: Local`) evictions so retries after route
-/// withdrawals or interface-IP removals preserve historical host-origin source classification.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-struct RetiredLocalSourceSnapshot {
-    local_routes: Option<LocalRouteTable>,
-    local_addrs: Option<Arc<[IpAddr]>>,
-}
-
-type DiscoveredLocalAddrsCache = BTreeMap<(bool, Ipv4Cidr, Ipv6Cidr), Result<Arc<[IpAddr]>, ()>>;
-
-type NodePortAddrDiscoverer =
-    Box<dyn FnMut(&TailscaleConfig) -> Result<Vec<IpAddr>, NftError> + Send>;
-type LocalRouteDiscoverer = Box<dyn FnMut() -> Result<LocalRouteTable, NftError> + Send>;
-
-/// R6 P1-2: the default `RTM_GETADDR` discoverer — on sockets from the
-/// backend's `opener` (its pinned namespace; a namespace mismatch fails the
-/// discovery before any request) when it has one, else the calling thread's.
-fn default_node_port_addr_discoverer(opener: Option<RouteSocketOpener>) -> NodePortAddrDiscoverer {
-    match opener {
-        None => Box::new(discover_local_node_port_addrs),
-        Some(open) => Box::new(move |tailscale: &TailscaleConfig| {
-            discover_local_node_port_addrs_via(tailscale, open.as_ref())
-        }),
-    }
-}
-
-enum LocalRouteSource {
-    /// Live `NETLINK_ROUTE` `RTM_GETROUTE` (`RT_TABLE_LOCAL`) dump, on a socket
-    /// from the backend's [`NftBackend::route_socket_opener`] when it has one
-    /// (R6 P1-2: the backend's pinned namespace), else the calling thread's.
-    KernelDefault(Option<RouteSocketOpener>),
-    /// Isolated empty route table when a test replaces `node_port_addr_discoverer` without
-    /// configuring a custom route discoverer.
-    Empty,
-    /// Custom `RT_TABLE_LOCAL` route-table discoverer injected via
-    /// `with_local_route_table_discoverer` or `with_local_route_discoverer`.
-    Custom(LocalRouteDiscoverer),
-}
-
 /// Post-cutover retired chains and sets awaiting deletion, retained across transient
 /// cleanup failures so the live new generation is adopted immediately after cutover
 /// and cleanup retries cleanly on the next reconcile (even on an empty diff).
@@ -1125,8 +614,6 @@ pub struct ProxyNftApplier<B> {
     cluster_cidrs: Vec<IpCidr>,
     node_port_addresses: Vec<IpAddr>,
     conntrack_cleaner: Option<Box<dyn ConntrackCleaner>>,
-    node_port_addr_discoverer: NodePortAddrDiscoverer,
-    local_route_source: LocalRouteSource,
     /// RC16FC-07: the [`UdpReconcileTarget`] of the last committed state,
     /// `None` before this applier's first commit. R5-1: an apply that fails
     /// keeps it (a definite failure leaves the old generation live; an
@@ -1153,7 +640,6 @@ pub struct ProxyNftApplier<B> {
     /// uncertain or failed attempt leaves its obligation; cleared only by a
     /// successful revalidation against the committed model.
     udp_revalidate: BTreeMap<UdpFrontend, BTreeSet<(IpAddr, u16)>>,
-    exposed_udp_routes: RetainedExposedUdpRouteMap,
     pending_cleanup: PendingCleanup,
     tracker: InstalledTracker,
     /// R5 P1-3: whether this applier itself created `inet <table>` (see
@@ -1289,9 +775,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         validate_nft_name("table", &table)?;
         validate_ifname(&tailscale.interface)?;
         let conntrack_cleaner = backend.default_conntrack_cleaner()?;
-        // R6 P1-2: default route/address discovery follows the backend's
-        // (pinned) network namespace, never the calling thread's.
-        let route_opener = backend.route_socket_opener();
         Ok(Self {
             backend,
             table,
@@ -1299,13 +782,10 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             cluster_cidrs: Vec::new(),
             node_port_addresses: Vec::new(),
             conntrack_cleaner,
-            node_port_addr_discoverer: default_node_port_addr_discoverer(route_opener.clone()),
-            local_route_source: LocalRouteSource::KernelDefault(route_opener),
             udp_committed: None,
             udp_swept_endpoints: [None, None],
             udp_reconcile_due: [false, false],
             udp_revalidate: BTreeMap::new(),
-            exposed_udp_routes: BTreeMap::new(),
             pending_cleanup: PendingCleanup::default(),
             tracker: InstalledTracker::default(),
             table_ownership: TableOwnershipState::NotOwned,
@@ -1388,73 +868,6 @@ impl<B> ProxyNftApplier<B> {
         self.conntrack_cleaner.is_some()
     }
 
-    /// Overrides the local NodePort IP address discoverer (default:
-    /// [`discover_local_node_port_addrs`] via `NETLINK_ROUTE` `RTM_GETADDR`).
-    ///
-    /// When no custom local-route discoverer has been configured via
-    /// [`Self::with_local_route_discoverer`] or [`Self::set_local_route_discoverer`],
-    /// this also isolates the applier from live host `RTM_GETROUTE` dumps.
-    #[must_use]
-    pub fn with_node_port_addr_discoverer(
-        mut self,
-        discoverer: impl FnMut(&TailscaleConfig) -> Result<Vec<IpAddr>, NftError> + Send + 'static,
-    ) -> Self {
-        self.set_node_port_addr_discoverer(discoverer);
-        self
-    }
-
-    /// Replaces the local NodePort IP address discoverer on an existing applier.
-    pub fn set_node_port_addr_discoverer(
-        &mut self,
-        discoverer: impl FnMut(&TailscaleConfig) -> Result<Vec<IpAddr>, NftError> + Send + 'static,
-    ) {
-        self.node_port_addr_discoverer = Box::new(discoverer);
-        if matches!(self.local_route_source, LocalRouteSource::KernelDefault(_)) {
-            self.local_route_source = LocalRouteSource::Empty;
-        }
-    }
-
-    /// Overrides the kernel `RT_TABLE_LOCAL` route-table discoverer (default:
-    /// [`discover_local_route_table`] via `NETLINK_ROUTE` `RTM_GETROUTE`), preserving both
-    /// `RTN_LOCAL` prefixes and non-`RTN_LOCAL` overrides (e.g. `broadcast 127.255.255.255/32`).
-    #[must_use]
-    pub fn with_local_route_table_discoverer(
-        mut self,
-        discoverer: impl FnMut() -> Result<LocalRouteTable, NftError> + Send + 'static,
-    ) -> Self {
-        self.set_local_route_table_discoverer(discoverer);
-        self
-    }
-
-    /// Replaces the kernel `RT_TABLE_LOCAL` route-table discoverer on an existing applier.
-    pub fn set_local_route_table_discoverer(
-        &mut self,
-        discoverer: impl FnMut() -> Result<LocalRouteTable, NftError> + Send + 'static,
-    ) {
-        self.local_route_source = LocalRouteSource::Custom(Box::new(discoverer));
-    }
-
-    /// Overrides the kernel `RTN_LOCAL` route-prefix discoverer (convenience wrapper over
-    /// [`Self::with_local_route_table_discoverer`] with no non-local overrides).
-    #[must_use]
-    pub fn with_local_route_discoverer(
-        mut self,
-        discoverer: impl FnMut() -> Result<Vec<IpCidr>, NftError> + Send + 'static,
-    ) -> Self {
-        self.set_local_route_discoverer(discoverer);
-        self
-    }
-
-    /// Replaces the kernel `RTN_LOCAL` route-prefix discoverer on an existing applier.
-    pub fn set_local_route_discoverer(
-        &mut self,
-        mut discoverer: impl FnMut() -> Result<Vec<IpCidr>, NftError> + Send + 'static,
-    ) {
-        self.set_local_route_table_discoverer(move || {
-            discoverer().map(LocalRouteTable::from_local_prefixes)
-        });
-    }
-
     /// Returns `true` when retired nftables chains or sets from a prior committed cutover
     /// remain queued for post-cutover cleanup retry.
     #[inline]
@@ -1484,14 +897,6 @@ impl<B> ProxyNftApplier<B> {
     #[must_use]
     pub fn pending_udp_eviction_count(&self) -> usize {
         self.udp_revalidate.len()
-    }
-
-    /// Number of deduplicated UDP `(frontend, backend)` routes retained from earlier
-    /// partially committed or ambiguous cutovers awaiting recovery reconciliation.
-    #[inline]
-    #[must_use]
-    pub fn retained_exposed_udp_route_count(&self) -> usize {
-        self.exposed_udp_routes.len()
     }
 
     /// Active full-sync generation index (`0, 1, 2, ...`), or `None` before bootstrap.
@@ -2475,83 +1880,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         Ok((total, false))
     }
 
-    #[expect(dead_code, reason = "removed in the next slice")]
-    fn discover_local_addrs_cached<'a>(
-        discoverer: &mut NodePortAddrDiscoverer,
-        tailscale_template: &TailscaleConfig,
-        cache: &'a mut DiscoveredLocalAddrsCache,
-        discovery_err: &mut Option<NftError>,
-        exclude_cgnat: bool,
-        cgnat_v4: Ipv4Cidr,
-        cgnat_v6: Ipv6Cidr,
-    ) -> Option<&'a Arc<[IpAddr]>> {
-        let key = if exclude_cgnat {
-            (true, cgnat_v4, cgnat_v6)
-        } else {
-            (
-                false,
-                tailscale_template.cgnat_v4,
-                tailscale_template.cgnat_v6,
-            )
-        };
-        if let Entry::Vacant(entry) = cache.entry(key) {
-            let ts_snap = TailscaleConfig {
-                exclude_cgnat_from_nodeport: exclude_cgnat,
-                cgnat_v4,
-                cgnat_v6,
-                ..tailscale_template.clone()
-            };
-            match discoverer(&ts_snap) {
-                Ok(addrs) => {
-                    entry.insert(Ok(canonical_local_addrs(&addrs)));
-                }
-                Err(err) => {
-                    if discovery_err.is_none() {
-                        *discovery_err = Some(err);
-                    }
-                    entry.insert(Err(()));
-                }
-            }
-        }
-        match cache.get(&key) {
-            Some(Ok(addrs)) => Some(addrs),
-            _ => None,
-        }
-    }
-
-    #[expect(dead_code, reason = "removed in the next slice")]
-    fn discover_local_routes_cached<'a>(
-        source: &mut LocalRouteSource,
-        cache: &'a mut Option<Result<LocalRouteTable, ()>>,
-        discovery_err: &mut Option<NftError>,
-    ) -> Option<&'a LocalRouteTable> {
-        if cache.is_none() {
-            let res = match source {
-                LocalRouteSource::KernelDefault(None) => discover_local_route_table(),
-                LocalRouteSource::KernelDefault(Some(open)) => {
-                    discover_local_route_table_via(open.as_ref())
-                }
-                LocalRouteSource::Empty => Ok(LocalRouteTable::default()),
-                LocalRouteSource::Custom(discoverer) => discoverer(),
-            };
-            match res {
-                Ok(table) => {
-                    *cache = Some(Ok(table));
-                }
-                Err(err) => {
-                    if discovery_err.is_none() {
-                        *discovery_err = Some(err);
-                    }
-                    *cache = Some(Err(()));
-                }
-            }
-        }
-        match cache.as_ref() {
-            Some(Ok(table)) => Some(table),
-            _ => None,
-        }
-    }
-
     /// Runs the UDP conntrack reconcile ([`Self::flush_udp_reconcile`]) and
     /// the state-based revalidation ([`Self::flush_udp_revalidation`]); each
     /// is attempted, and stays owed for retry on failure.
@@ -2829,7 +2157,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         self.tracker.affinity_maps.clear();
         self.tracker.hairpin_v4.clear();
         self.tracker.hairpin_v6.clear();
-        self.exposed_udp_routes.clear();
         self.pending_cleanup.clear();
         self.udp_committed = None;
         self.udp_swept_endpoints = [None, None];
@@ -2853,70 +2180,6 @@ fn err_foreign_table(table: &str, userdata: Option<&[u8]>) -> NftError {
              refusing to program it — remove it (`nft delete table inet {table}`) if it is stale"
         ),
     )
-}
-
-fn canonical_cluster_cidrs(cidrs: &[IpCidr]) -> Vec<IpCidr> {
-    let mut out = cidrs.to_vec();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-fn canonical_local_addrs(addrs: &[IpAddr]) -> Arc<[IpAddr]> {
-    let mut out = addrs.to_vec();
-    out.sort_unstable();
-    out.dedup();
-    Arc::from(out)
-}
-
-fn insert_udp_route(
-    out: &mut ExposedUdpRouteMap,
-    frontend: ExposedUdpFrontend,
-    backend: BackendEndpoint,
-    exposure: UdpRouteExposure,
-) {
-    out.entry(ExposedUdpRouteKey { frontend, backend })
-        .and_modify(|cur| cur.union_in_place(&exposure))
-        .or_insert(exposure);
-}
-
-#[expect(dead_code, reason = "removed in the next slice")]
-fn extend_udp_routes(dst: &mut ExposedUdpRouteMap, src: &ExposedUdpRouteMap) {
-    for (k, exposure) in src {
-        dst.entry(k.clone())
-            .and_modify(|cur| cur.union_in_place(exposure))
-            .or_insert_with(|| exposure.clone());
-    }
-}
-
-#[expect(dead_code, reason = "removed in the next slice")]
-fn extend_retained_udp_routes(
-    dst: &mut RetainedExposedUdpRouteMap,
-    src: &ExposedUdpRouteMap,
-    cluster_cidrs: &[IpCidr],
-    active_nat_vips: &BTreeSet<(IpAddr, u16)>,
-) {
-    let snap_cidrs = canonical_cluster_cidrs(cluster_cidrs);
-    for (k, exposure) in src {
-        let excluded_vips: Vec<IpAddr> = match &k.frontend {
-            ExposedUdpFrontend::NodePort { family, port, .. } => active_nat_vips
-                .iter()
-                .filter_map(|&(vip_ip, vip_port)| {
-                    (vip_port == *port && IpFamily::of_ip(vip_ip) == *family).then_some(vip_ip)
-                })
-                .collect(),
-            ExposedUdpFrontend::IpPort { .. } | ExposedUdpFrontend::UnshadowedNodePortIp { .. } => {
-                Vec::new()
-            }
-        };
-        dst.entry(RetainedExposedUdpRouteKey {
-            route: k.clone(),
-            cluster_cidrs: snap_cidrs.clone(),
-            excluded_vips,
-        })
-        .and_modify(|cur| cur.union_in_place(exposure))
-        .or_insert_with(|| exposure.clone());
-    }
 }
 
 fn parse_sync_gen_from_name(name: &str) -> Option<u64> {
@@ -3022,133 +2285,6 @@ fn enqueue_orphaned_prepare_objects(
             }
         }
     }
-}
-
-fn collect_dispatch_key_udp_routes(
-    key: DispatchKey,
-    target: &DispatchTarget,
-    rule: &ServicePortRule,
-    np_scope: &NodePortAddrScope,
-    out: &mut ExposedUdpRouteMap,
-) {
-    if key.protocol() != Protocol::Udp {
-        return;
-    }
-    let frontend = udp_route_frontend(key, np_scope);
-    let source_ranges = AllowedSourceRanges::from_source_ranges(&target.source_ranges);
-    match target.traffic_class {
-        TrafficClass::Internal => {
-            for &ep in &rule.internal_endpoints {
-                insert_udp_route(
-                    out,
-                    frontend.clone(),
-                    ep,
-                    UdpRouteExposure::both(source_ranges.clone()),
-                );
-            }
-        }
-        TrafficClass::External => {
-            if rule.external_traffic_policy == TrafficPolicy::Local {
-                // Track external and in-cluster/host UDP membership independently along with
-                // `loadBalancerSourceRanges`: `external_endpoints` serves external
-                // NodePort/ExternalIP/LB traffic while `cluster_endpoints` serves in-cluster pod
-                // & host-local traffic. When a sole local backend enters terminating fallback
-                // while a remote ready backend stays in `cluster_endpoints`, it transitions
-                // `Both -> ExternalOnly`, retiring its `InClusterOnly` exposure and evicting
-                // in-cluster/host UDP flows. Narrowing `loadBalancerSourceRanges` also retires
-                // flows from newly excluded source CIDRs.
-                for &ep in &rule.external_endpoints {
-                    insert_udp_route(
-                        out,
-                        frontend.clone(),
-                        ep,
-                        UdpRouteExposure::external_only(source_ranges.clone()),
-                    );
-                }
-                for &ep in &rule.cluster_endpoints {
-                    insert_udp_route(
-                        out,
-                        frontend.clone(),
-                        ep,
-                        UdpRouteExposure::in_cluster_only(source_ranges.clone()),
-                    );
-                }
-            } else {
-                for &ep in &rule.external_endpoints {
-                    insert_udp_route(
-                        out,
-                        frontend.clone(),
-                        ep,
-                        UdpRouteExposure::both(source_ranges.clone()),
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// RC16FC-07-R5-2: every UDP `(frontend, serving endpoint)` pair of `state`,
-/// exposed to every origin under the frontend's current
-/// `loadBalancerSourceRanges`. Upstream `CleanStaleEntries` keeps every flow
-/// to a serving endpoint (`IsServing()`; v1.37.3 cleanup.go:74-86 ignores
-/// traffic policy, topology and termination), so a scoped eviction never
-/// retires a pair on endpoint selection alone (a ready endpoint starting to
-/// drain, a local endpoint falling back, a traffic policy change); it still
-/// does for a removed frontend or address, a narrowed source range, and an
-/// endpoint that stopped serving.
-#[expect(dead_code, reason = "removed in the next slice")]
-fn collect_state_serving_udp_routes(
-    state: &ProxyState,
-    np_scope: &NodePortAddrScope,
-) -> ExposedUdpRouteMap {
-    let mut routes = BTreeMap::new();
-    for (&key, target) in state.dispatch_v4.iter().chain(state.dispatch_v6.iter()) {
-        if key.protocol() != Protocol::Udp {
-            continue;
-        }
-        let Some(rule) = state.services.get(&target.service) else {
-            continue;
-        };
-        let frontend = udp_route_frontend(key, np_scope);
-        let ranges = AllowedSourceRanges::from_source_ranges(&target.source_ranges);
-        for &ep in &rule.serving_endpoints {
-            insert_udp_route(
-                &mut routes,
-                frontend.clone(),
-                ep,
-                UdpRouteExposure::both(ranges.clone()),
-            );
-        }
-    }
-    routes
-}
-
-fn udp_route_frontend(key: DispatchKey, np_scope: &NodePortAddrScope) -> ExposedUdpFrontend {
-    match key {
-        DispatchKey::Vip { ip, port, .. } => ExposedUdpFrontend::IpPort { vip: ip, port },
-        DispatchKey::NodePort { family, port, .. } => ExposedUdpFrontend::NodePort {
-            family,
-            port,
-            scope: np_scope.clone(),
-        },
-    }
-}
-
-#[expect(dead_code, reason = "removed in the next slice")]
-fn collect_state_udp_routes(
-    state: &ProxyState,
-    np_scope: &NodePortAddrScope,
-) -> ExposedUdpRouteMap {
-    let mut routes = BTreeMap::new();
-    for (&key, target) in state.dispatch_v4.iter().chain(state.dispatch_v6.iter()) {
-        if key.protocol() != Protocol::Udp {
-            continue;
-        }
-        if let Some(rule) = state.services.get(&target.service) {
-            collect_dispatch_key_udp_routes(key, target, rule, np_scope, &mut routes);
-        }
-    }
-    routes
 }
 
 fn queue_old_generation_cleanup(staged: &mut StagedPlan, table: &str, prev: &InstalledTracker) {
