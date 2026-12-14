@@ -2965,6 +2965,31 @@ mod tests {
         }
     }
 
+    /// F340-R3-4: a launcher that cannot even be spawned ran nothing: the
+    /// container stays `Created` with no exit (the definite never-launched
+    /// result), so a later start is accepted (a retryable start failure,
+    /// never a consumed attempt).
+    #[test]
+    fn f340_r3_4_a_launcher_never_spawned_leaves_the_container_created() {
+        let spec = plain_spec();
+        let id = spec.id.unwrap();
+        let (mut rt, dirs) = reopen_under_none("never-spawned", &spec, Some(Isolation::None));
+        rt.cfg.launch_bin = dirs[0].join("no-such-launcher");
+        for round in 0..2 {
+            let (code, msg) = rt.start_container(id).unwrap_err();
+            assert_eq!(code, ErrorCode::Internal, "round {round}: {msg}");
+            assert!(msg.contains("launch failed"), "round {round}: {msg}");
+            let rec = rt.journal.state().containers.get(&id).unwrap();
+            assert_eq!(rec.state, ContainerState::Created, "round {round}");
+            assert!(rec.exit.is_none(), "round {round}: an exit was synthesized");
+            assert!(rt.live(&id).is_none(), "nothing launched");
+        }
+        drop(rt);
+        for d in dirs {
+            drop(std::fs::remove_dir_all(d));
+        }
+    }
+
     /// R4 P1-1 (a): a plain container (empty rootfs, uid/gid 0, no groups,
     /// `capabilities = 0`) created under `--isolation full` passes every
     /// spec-field check, yet start AND exec are refused once the runtime is

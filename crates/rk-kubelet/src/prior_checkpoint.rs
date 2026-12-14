@@ -1038,4 +1038,26 @@ mod tests {
         let reason = &kept.first().unwrap().reason;
         assert!(reason.len() <= MAX_REASON && reason.chars().all(|ch| ch == 'é'));
     }
+
+    /// F340-R3-13: no record cap: 1000 names of one pod (each a constant-size
+    /// record) are written and read back whole.
+    #[test]
+    fn f340_r3_13_a_large_pod_history_always_fits() {
+        use crate::container_journal::{Entry, Kind, Observed};
+        let store = Arc::new(CheckpointDir::in_memory());
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        let many: Vec<Entry> = (0..1000)
+            .map(|i| {
+                let o = Observed {
+                    attempt: 0,
+                    id: format!("k{i}-0"),
+                    ..Observed::default()
+                };
+                Entry::first(&format!("init-{i}"), Kind::Init, &o, false)
+            })
+            .collect();
+        c.record_journal("u", &many)
+            .expect("a large pod's history was refused");
+        assert_eq!(PriorCheckpoint::new(store).journal("u").len(), 1000);
+    }
 }

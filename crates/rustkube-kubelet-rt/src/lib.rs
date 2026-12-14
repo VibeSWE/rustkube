@@ -4248,6 +4248,172 @@ mod tests {
 
     use super::*;
 
+    /// F340-R3-10: a scripted rt on a unix socket holding two sandboxes:
+    /// `rb-a` whose state could not be established (`Unknown` in the scoped
+    /// list, and every unscoped list fails, as rustkube-rt answers it) and
+    /// a `Ready` `rb-b`.
+    fn f340_scripted_rt(dir: &Path) -> PathBuf {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        use rustkube_rt::api::{self as rapi, ErrorCode, Frame, Request, Response};
+        let sock = dir.join("rt.sock");
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socket");
+        rustix::net::bind(&listener, &SocketAddrUnix::new(&sock).expect("addr")).expect("bind");
+        rustix::net::listen(&listener, 8).expect("listen");
+        let sandbox = |pod: &str, state| SandboxStatus {
+            spec: SandboxSpec {
+                pod_uid: PodUid::new(pod).expect("uid"),
+                name: pod.into(),
+                namespace: "ns".into(),
+                hostname: pod.into(),
+                share_pid: false,
+                host_network: false,
+                host_pid: false,
+                host_ipc: false,
+                user_ns: None,
+            },
+            state,
+            created_ns: 1,
+        };
+        let list = vec![
+            sandbox("rb-a", SandboxState::Unknown),
+            sandbox("rb-b", SandboxState::Ready),
+        ];
+        std::thread::spawn(move || {
+            while let Ok(conn) = rustix::net::accept(&listener) {
+                let list = list.clone();
+                std::thread::spawn(move || {
+                    let (mut rbuf, mut wbuf) = (Vec::new(), Vec::new());
+                    while let Ok(Some((n, _))) =
+                        rustkube_rt::transport::recv_frame(&conn, &mut rbuf)
+                    {
+                        let Ok((ver, Frame::Request { req_id, req })) =
+                            rapi::decode_frame_version(rbuf.get(..n).unwrap_or(&[]))
+                        else {
+                            return;
+                        };
+                        let (ver, resp) = match req {
+                            Request::Version => (
+                                rapi::API_VERSION_V1,
+                                Response::Version {
+                                    api: rapi::API_VERSION_V3,
+                                    anchor_proto: 1,
+                                    generation: 1,
+                                    pid: 1,
+                                    exit_info: String::new(),
+                                    resource_update: false,
+                                },
+                            ),
+                            Request::Capabilities => (
+                                ver,
+                                Response::Capabilities {
+                                    bits: rapi::CAP_SANDBOX_UNKNOWN,
+                                },
+                            ),
+                            Request::ListSandboxesV3 => (
+                                ver,
+                                Response::SandboxesV2 {
+                                    list: list.clone(),
+                                    more: false,
+                                },
+                            ),
+                            Request::ListSandboxes | Request::ListSandboxesV2 => (
+                                ver,
+                                Response::Error {
+                                    code: ErrorCode::Unavailable,
+                                    message: "sandbox rb-a state could not be verified: \
+                                              EACCES; retry"
+                                        .into(),
+                                },
+                            ),
+                            _ => (
+                                ver,
+                                Response::Error {
+                                    code: ErrorCode::Unsupported,
+                                    message: "scripted".into(),
+                                },
+                            ),
+                        };
+                        assert!(rapi::encode_frame_version(
+                            &mut wbuf,
+                            ver,
+                            &Frame::Response { req_id, resp }
+                        ));
+                        if rustkube_rt::transport::send_frame(&conn, &wbuf, &[]).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        sock
+    }
+
+    /// F340-R3-10: one sandbox whose state cannot be established (`rb-a`)
+    /// never reports the runtime down and never blocks another pod's mount
+    /// decision: the healthy `rb-b` gets its propagating mount authorized
+    /// from a lookup scoped to it; `rb-a`'s own decision is a retryable
+    /// error, never made from a guess.
+    #[tokio::test]
+    async fn f340_r3_10_one_unknown_sandbox_never_blocks_the_others() {
+        use rk_mount::MountPropagation as P;
+        let dir = std::env::temp_dir().join(format!(
+            "rk-kubelet-rt-f340-r310-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: f340_scripted_rt(&dir),
+            state_dir: dir.clone(),
+            ..RtRuntimeConfig::default()
+        });
+        assert!(
+            rt.runtime_ready().await,
+            "one unknown sandbox: runtime down"
+        );
+        let mounts = vec![Mount {
+            host_path: dir.clone(),
+            root: Some(pin_dir(&dir)),
+            sub_path: String::new(),
+            container_path: "/data".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: false,
+            create_missing_sub_path: false,
+            is_host_path: true,
+            propagation: P::HostToContainer,
+        }];
+        let inner = Arc::clone(&rt.inner);
+        let (b, a) = tokio::task::spawn_blocking(move || {
+            let b =
+                inner.check_sandbox_mount_policy(&PodUid::new("rb-b").expect("uid"), true, &mounts);
+            let a = inner.sandbox_user_namespaced(
+                &PodUid::new("rb-a").expect("uid"),
+                "mountPropagation",
+                "a propagating mount",
+            );
+            (b, a)
+        })
+        .await
+        .expect("join");
+        assert!(!b.expect("rb-b's mount decision"), "no user namespace");
+        let e = a.expect_err("rb-a's own unknown sandbox is never used");
+        assert!(
+            e.detail().contains("could not be verified; retry"),
+            "{}",
+            e.detail()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// F-301: the rt's device-bind refusal (an API error whose text carries
     /// `DEVCG_REFUSED`) becomes `DeviceCgroupUnavailable`; any other start
     /// error keeps its kind.
