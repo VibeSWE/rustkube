@@ -4,7 +4,7 @@
 name: dualrole-proof
 on:
   push:
-    branches: ["t3/dualrole-proof-gha"]
+    branches: ["t3/dualrole-proof-gha", "t3/dualrole-proof-gha-r4", "t3/dualrole-proof-gha-r5"]
 permissions:
   contents: read
 concurrency:
