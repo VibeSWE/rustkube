@@ -1058,6 +1058,18 @@ impl FakeConntrackCleaner {
     }
 
     /// Queues an error for the next [`ConntrackCleaner::reconcile_udp`] call.
+    /// DO-NOT-LAND negative-control shim: r6b has no revalidation, so the
+    /// r7 tests' "revalidation fails" maps to its scoped eviction failing.
+    pub fn inject_revalidate_error(&self, err: NftError) {
+        self.inject_error(err);
+    }
+
+    /// DO-NOT-LAND negative-control shim: r6b's scoped cleanup requests
+    /// (its eviction batches) stand in for the r7 revalidation requests.
+    pub fn revalidations(&self) -> Vec<(Vec<UdpConntrackEviction>, UdpSourceClassifier)> {
+        self.recorded_batches()
+    }
+
     pub fn inject_reconcile_error(&self, err: NftError) {
         self.inner
             .lock()
