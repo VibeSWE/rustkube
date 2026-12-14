@@ -119,6 +119,14 @@ pub struct VolData {
     /// retry instead of completing without it.
     #[serde(rename = "rkOwnershipOwed", default, skip_serializing_if = "is_false")]
     pub ownership_owed: bool,
+    /// Pod journals: this publication completed at least once (rc17 audit2
+    /// r8 S2). Sticky: set by the `complete` record and carried into the
+    /// `pending` journal of every later re-setup (repair of a lost target,
+    /// rebind, republish), none of which ever walks ownership again. A
+    /// `complete` journal implies it (an rc16 or r7 journal without the
+    /// field), so only a publication's first-ever completion walks.
+    #[serde(rename = "rkEverCompleted", default, skip_serializing_if = "is_false")]
+    pub ever_completed: bool,
     /// Global journals: the completed stage was a mount point at the
     /// staging path. Only then is a missing mount there a *confirmed* loss
     /// of the stage (a driver may stage without a mount, e.g. a symlink);
@@ -262,20 +270,28 @@ impl VolData {
         Ok(())
     }
 
-    /// Records a completed publication: `complete`, and no ownership owed
-    /// any more.
+    /// Records a completed publication: `complete`, no ownership owed any
+    /// more, and completed at least once ([`Self::ever_completed`]).
     ///
     /// # Errors
     /// I/O failures.
     pub fn set_complete(dir: &Path) -> Result<()> {
         if let Some(mut d) = Self::load(dir)? {
-            if d.state != JournalState::Complete || d.ownership_owed {
+            if d.state != JournalState::Complete || d.ownership_owed || !d.ever_completed {
                 d.state = JournalState::Complete;
                 d.ownership_owed = false;
+                d.ever_completed = true;
                 d.store(dir)?;
             }
         }
         Ok(())
+    }
+
+    /// Whether this pod journal shows a completed publication (rc17 audit2
+    /// r8 S2): `complete` now, or [`Self::ever_completed`].
+    #[must_use]
+    pub fn completed_once(&self) -> bool {
+        self.state == JournalState::Complete || self.ever_completed
     }
 
     /// Records a completed stage (`complete`), whether it is a mount point

@@ -4611,6 +4611,10 @@ impl VolumeBackend for TargetFaults {
         self.inner.node_capabilities(driver).await
     }
 
+    fn publication_link(&self, driver: &str, volume_id: &str, target: &Path) -> Option<PathBuf> {
+        self.inner.publication_link(driver, volume_id, target)
+    }
+
     async fn node_stage_volume(
         &self,
         driver: &str,

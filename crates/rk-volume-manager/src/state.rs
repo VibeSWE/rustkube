@@ -252,6 +252,10 @@ pub struct ActualPodMount {
     /// A live republish of the target is in flight: its root may change
     /// under it, so a handoff is withheld (never treated as a loss).
     pub(crate) refreshing: bool,
+    /// The publication completed at least once (rc17 audit2 r8 S2: its pod
+    /// journal is or was `complete`, [`crate::VolData::completed_once`]):
+    /// no later setup of it walks ownership again.
+    pub(crate) completed_once: bool,
 }
 
 /// An actual volume.

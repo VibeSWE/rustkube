@@ -805,6 +805,15 @@ impl<B: VolumeBackend> VolumeBackend for GatedBackend<B> {
         Box::pin(self.inner.node_capabilities(driver)).await
     }
 
+    fn publication_link(
+        &self,
+        driver: &str,
+        volume_id: &str,
+        target: &std::path::Path,
+    ) -> Option<std::path::PathBuf> {
+        self.inner.publication_link(driver, volume_id, target)
+    }
+
     async fn refresh_spec(
         &self,
         op: CsiOperation,
