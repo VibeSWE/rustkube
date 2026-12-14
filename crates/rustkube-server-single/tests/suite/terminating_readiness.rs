@@ -25,6 +25,9 @@ const POD: &str = "f334-pod";
 /// Readiness probe timing: a failure is decided after `PERIOD x FAILURES`.
 const PERIOD: i32 = 1;
 const FAILURES: i32 = 3;
+/// The `preStop` hook sleeps this long: the pod stays terminating (and
+/// running) well past the readiness bound below, then exits on `SIGTERM`.
+const PRE_STOP: Duration = Duration::from_secs(30);
 
 fn exec(argv: &[&str]) -> ExecAction {
     ExecAction {
@@ -35,9 +38,9 @@ fn exec(argv: &[&str]) -> ExecAction {
 fn pod() -> PodObj {
     let mut p = sample_pod(NS, POD);
     p.0.metadata.labels = Some(BTreeMap::from([("app".to_owned(), "f334".to_owned())]));
-    // Long grace + a `preStop` that sleeps through most of it, as in the
+    // Long grace + a `preStop` that sleeps through half of it, as in the
     // finding: the pod stays terminating long after its probe fails.
-    p.0.spec.termination_grace_period_seconds = Some(120);
+    p.0.spec.termination_grace_period_seconds = Some(60);
     let c = p.0.spec.containers.as_mut().unwrap().first_mut().unwrap();
     c.ports = vec![ContainerPort {
         name: "http".to_owned(),
@@ -56,7 +59,7 @@ fn pod() -> PodObj {
     }));
     c.lifecycle = Some(Box::new(Lifecycle {
         pre_stop: Some(Box::new(LifecycleHandler {
-            exec: Some(Box::new(exec(&["sleep", "100"]))),
+            exec: Some(Box::new(exec(&["sleep", "30"]))),
             ..LifecycleHandler::default()
         })),
         ..Lifecycle::default()
@@ -133,17 +136,15 @@ async fn a_terminating_pod_that_fails_readiness_stops_serving() {
     let probe_ok = Arc::clone(&healthy);
     handle.fake_kubelet().unwrap().runtime.script(
         "app",
-        ContainerScript::default()
-            .ignoring_sigterm()
-            .with_exec(move |argv| match argv.first().map(String::as_str) {
-                Some("ready") => (
-                    Duration::ZERO,
-                    i32::from(!probe_ok.load(Ordering::SeqCst)),
-                    String::new(),
-                ),
-                // The `preStop` hook.
-                _ => (Duration::from_secs(100), 0, String::new()),
-            }),
+        ContainerScript::default().with_exec(move |argv| match argv.first().map(String::as_str) {
+            Some("ready") => (
+                Duration::ZERO,
+                i32::from(!probe_ok.load(Ordering::SeqCst)),
+                String::new(),
+            ),
+            // The `preStop` hook.
+            _ => (PRE_STOP, 0, String::new()),
+        }),
     );
     remote
         .create_typed(&ctx, &service(), &CreateOptions::default())
@@ -176,6 +177,7 @@ async fn a_terminating_pod_that_fails_readiness_stops_serving() {
     )
     .await;
     let p = get_pod(&remote, &ctx).await.expect("pod terminating");
+    eprintln!("F-334: pod terminating, endpoint serving + terminating");
     assert!(p.metadata.deletion_timestamp.is_some());
     assert!(pod_is_ready(&p), "{:?}", p.status.conditions);
 
@@ -196,6 +198,10 @@ async fn a_terminating_pod_that_fails_readiness_stops_serving() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
+    eprintln!(
+        "F-334: Ready=False {:?} after the probe failed",
+        failed_at.elapsed()
+    );
     let ready = p
         .status
         .conditions
@@ -223,5 +229,18 @@ async fn a_terminating_pod_that_fails_readiness_stops_serving() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    handle.shutdown().await.unwrap();
+    eprintln!(
+        "F-334: endpoint serving=false {:?} after the probe failed",
+        failed_at.elapsed()
+    );
+    // The termination still completes: `preStop` ends, the container stops,
+    // the pod is removed.
+    eventually("terminated pod removed", PRE_STOP * 2, || async {
+        get_pod(&remote, &ctx).await.is_none().then_some(())
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(30), handle.shutdown())
+        .await
+        .expect("server shutdown")
+        .unwrap();
 }
