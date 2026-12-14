@@ -2682,6 +2682,210 @@ fn helm_chart_objects_warn_without_failing() {
     );
 }
 
+/// RC16FA-11-A end to end: a Retain `rancher.io/local-path` `hostPath` PV
+/// (`DirectoryOrCreate`, with its ownership handoff) survives a real import
+/// in source form, is adopted and published in place through the shipped
+/// kubelet path (`claim_source` -> `HostVolumeManager` -> the built-in
+/// driver over the K3s root) and written through. The rollback export of
+/// that store then hands K3s the same directory as `hostPath` type
+/// `Directory` with `Retain` (so a missing directory fails the mount instead
+/// of being created empty), also when the directory is absent; after the
+/// policy was flipped to `Delete` the export is refused, `--skip-rejects`
+/// included. Before the fix the stored bytes (`DirectoryOrCreate`, any
+/// policy) passed through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::unreachable, clippy::too_many_lines)]
+async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
+    use std::sync::Arc;
+
+    use rk_apiserver::kind::types::PersistentVolume;
+    use rk_kubelet::volumes::{
+        ClaimSource, HostVolumeManager, VolumeKind, VolumeManager, VolumePlan, claim_source,
+    };
+    use rustkube_server_single::csi::{LocalCsi, node_csi_host_with};
+
+    use super::export_snapshot::put as store_put;
+
+    const KEY: &str = "/registry/persistentvolumes/pvc-rb1";
+    let root = test_dir("import-rc16fa11-rollback");
+    let k3s = root.join("k3s-storage");
+    let vol = k3s.join("pvc-rb1_default_data");
+    fs::create_dir_all(&vol).unwrap();
+    fs::write(vol.join("before"), b"k3s data").unwrap();
+    let pv = serde_json::to_vec(&json!({
+        "apiVersion": "v1", "kind": "PersistentVolume",
+        "metadata": {"name": "pvc-rb1", "uid": "73000000-0000-4000-8000-000000000001",
+            "annotations": {"pv.kubernetes.io/provisioned-by": "rancher.io/local-path",
+                "local.csi.rustkube.io/ownership-handoff": "true"}},
+        "spec": {
+            "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
+            "persistentVolumeReclaimPolicy": "Retain",
+            "storageClassName": "local-path",
+            "hostPath": {"path": s(&vol), "type": "DirectoryOrCreate"},
+            "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "kubernetes.io/hostname", "operator": "In", "values": ["node-1"]}]}]}},
+            "claimRef": {"kind": "PersistentVolumeClaim", "namespace": "default",
+                "name": "data", "uid": "73000000-0000-4000-8000-000000000002"}},
+        "status": {"phase": "Bound"}}))
+    .unwrap();
+    let snap = write_fixture(&root, "rancher-pv.db", &etcd_snapshot(&[put(5, KEY, pv)]));
+    let dd = root.join("data");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{v} {err}");
+
+    // The imported (source-form) PV, adopted and published in place.
+    let store = open_imported(&dd);
+    let stored = entries(&store).1[KEY].value.clone();
+    store.shutdown();
+    let opts = rk_wire::DecodeOptions::default();
+    let pv = <PersistentVolume as ApiKind>::decode_from_storage(&stored, &opts).unwrap();
+    let hp = pv.spec.persistent_volume_source.host_path.as_ref().unwrap();
+    assert_eq!(
+        hp.type_.as_deref(),
+        Some("DirectoryOrCreate"),
+        "stored as imported"
+    );
+    let mut cfg = rustkube_server_single::ServerConfig::for_tests(&dd);
+    cfg.node_name = "node-1".to_owned();
+    cfg.local_csi = true;
+    cfg.disable_agent = false;
+    cfg.adopt_k3s_local_path = true;
+    cfg.k3s_storage_root.clone_from(&k3s);
+    let local = LocalCsi::open(&cfg);
+    let kubelet_root = dd.join("kubelet");
+    let (host, node_csi) = node_csi_host_with(&local, &kubelet_root, "node-1");
+    let node_csi = node_csi.expect("built-in driver over the adopted K3s root");
+    let mgr = Arc::new(HostVolumeManager::new(&kubelet_root, false).with_csi(host));
+    let csi = match claim_source("pvc-rb1", &pv) {
+        ClaimSource::Csi(c) => c,
+        other => unreachable!("not adopted through CSI: {other:?}"),
+    };
+    let plan = vec![VolumePlan {
+        name: "data".to_owned(),
+        kind: VolumeKind::Csi(csi),
+    }];
+    let m = Arc::clone(&mgr);
+    let vols = tokio::task::spawn_blocking(move || m.setup("pod-rb1", &plan))
+        .await
+        .unwrap()
+        .expect("publish the adopted directory");
+    let published = vols.paths.get("data").cloned().expect("published path");
+    fs::write(published.join("sentinel"), b"written on rustkube").unwrap();
+    let m = Arc::clone(&mgr);
+    tokio::task::spawn_blocking(move || m.teardown("pod-rb1"))
+        .await
+        .unwrap()
+        .expect("teardown");
+    node_csi.shutdown();
+    drop(local);
+    assert_eq!(
+        fs::read(vol.join("sentinel")).unwrap(),
+        b"written on rustkube"
+    );
+
+    let export = |tag: &str, extra: &[&str]| {
+        let rksnap = root.join(format!("{tag}.rksnap"));
+        let o = cli(&[
+            "ctl",
+            "snapshot",
+            "save",
+            s(&rksnap),
+            "--data-dir",
+            s(&dd),
+            super::SAVE_FLAGS[0],
+            super::SAVE_FLAGS[1],
+            super::SAVE_FLAGS[2],
+        ]);
+        assert_eq!(o.code, 0, "{o:?}");
+        let out = root.join(format!("{tag}.db"));
+        let mut args = vec![
+            "migrate",
+            "export-snapshot",
+            "--fence-rev",
+            "1",
+            s(&rksnap),
+            "--out",
+            s(&out),
+            "--target-provider",
+            "identity",
+        ];
+        args.extend_from_slice(extra);
+        args.extend(["-o", "json"]);
+        (cli(&args), out)
+    };
+    let exported = |out: &Path| {
+        let src = rustkube::migrate::bolt::read_etcd(&fs::read(out).unwrap()).unwrap();
+        let kv = src.kvs.iter().find(|k| k.key == KEY.as_bytes()).unwrap();
+        <PersistentVolume as ApiKind>::decode_from_storage(&kv.value, &opts).unwrap()
+    };
+    let (ok, out) = export("rollback", &[]);
+    assert_eq!(ok.code, 0, "{ok:?}");
+    let back = exported(&out);
+    let hp = back
+        .spec
+        .persistent_volume_source
+        .host_path
+        .as_ref()
+        .unwrap();
+    assert_eq!(hp.path, s(&vol), "the same directory");
+    assert_eq!(
+        hp.type_.as_deref(),
+        Some("Directory"),
+        "never DirectoryOrCreate"
+    );
+    assert_eq!(back.spec.persistent_volume_reclaim_policy, "Retain");
+    assert_eq!(back.metadata.uid, pv.metadata.uid);
+    let j: Value = serde_json::from_str(ok.stdout.trim()).unwrap();
+    assert_eq!(j["rollback_volumes"][0]["name"], "pvc-rb1", "{j}");
+    assert_eq!(j["rollback_volumes"][0]["node"], "node-1", "{j}");
+    assert_eq!(
+        fs::read(vol.join("sentinel")).unwrap(),
+        b"written on rustkube"
+    );
+
+    // Absent directory: still `Directory` (K3s fails the mount), never created.
+    let moved = root.join("moved-away");
+    fs::rename(&vol, &moved).unwrap();
+    let (absent, out) = export("absent", &[]);
+    assert_eq!(absent.code, 0, "{absent:?}");
+    let hp = exported(&out)
+        .spec
+        .persistent_volume_source
+        .host_path
+        .unwrap();
+    assert_eq!(hp.type_.as_deref(), Some("Directory"));
+    assert!(!vol.exists(), "export never creates the directory");
+    fs::rename(&moved, &vol).unwrap();
+
+    // The policy flipped to Delete after import: refused, override or not.
+    let mut del = pv.clone();
+    del.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
+    del.metadata.resource_version.clear();
+    del.stamp_type_meta();
+    let mut bytes = Vec::new();
+    del.encode_for_storage(&mut bytes).unwrap();
+    let store = open_imported(&dd);
+    store_put(&store, KEY, bytes);
+    store.shutdown();
+    for (tag, extra) in [
+        ("delete", &[][..]),
+        ("delete-skip", &["--skip-rejects"][..]),
+    ] {
+        let (refused, out) = export(tag, extra);
+        assert_ne!(refused.code, 0, "{tag}: {refused:?}");
+        assert!(
+            refused.stdout.contains("pvc-rb1") && refused.stdout.contains("patch it to Retain"),
+            "{tag}: {}",
+            refused.stdout
+        );
+        assert!(!out.exists(), "{tag}: nothing written");
+    }
+    assert_eq!(
+        fs::read(vol.join("sentinel")).unwrap(),
+        b"written on rustkube"
+    );
+}
+
 /// RC16FA-10 / RC16FC-04: a bound non-local-path `hostPath` PV
 /// (`DirectoryOrCreate`, its directory absent here) is refused by a real
 /// import even with `--skip-rejects`: it is never served as stored, so no
@@ -3178,8 +3382,10 @@ fn b64url(bytes: &[u8]) -> String {
 /// by default, `--skip-rejects` included; with `--reissue-legacy-sa-tokens`
 /// its token is cleared, the shipped server's token controller signs a new
 /// one, and that token authenticates a real request as the ServiceAccount
-/// while the source token is `401`. Before the fix the stale bytes were
-/// imported silently and never authenticated.
+/// while the source token is `401`. An immutable token Secret (which the
+/// controller could never refill) is refused even in reissue mode. Before
+/// the fix the stale bytes were imported silently and never authenticated,
+/// and an immutable one was reported reissued and stayed empty.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_sa_tokens_are_refused_or_reissued_and_authenticate() {
     use rk_apiserver::kind::types::Secret;
@@ -3236,8 +3442,8 @@ async fn legacy_sa_tokens_are_refused_or_reissued_and_authenticate() {
         &root,
         "legacy.db",
         &etcd_snapshot(&[
-            put(4, "/registry/namespaces/default", ns),
-            put(5, "/registry/serviceaccounts/default/runner", sa),
+            put(4, "/registry/namespaces/default", ns.clone()),
+            put(5, "/registry/serviceaccounts/default/runner", sa.clone()),
             put(6, "/registry/secrets/default/runner-token", sec_json),
         ]),
     );
@@ -3254,6 +3460,47 @@ async fn legacy_sa_tokens_are_refused_or_reissued_and_authenticate() {
         assert_eq!(v["rejects"][0]["mandatory"], true, "{v}");
         let why = v["rejects"][0]["reason"].as_str().unwrap();
         assert!(why.contains("--reissue-legacy-sa-tokens"), "{why}");
+        assert!(!dd.join("store").exists());
+    }
+
+    // RC16FA-07-A: an immutable token Secret could never be refilled by the
+    // token controller: refused even in reissue mode, never "reissued".
+    let mut frozen = sec.clone();
+    frozen.immutable = Some(true);
+    let mut frozen_json = Vec::new();
+    rk_wire::encode_json(&frozen, &mut frozen_json).unwrap();
+    let frozen_snap = write_fixture(
+        &root,
+        "legacy-immutable.db",
+        &etcd_snapshot(&[
+            put(4, "/registry/namespaces/default", ns),
+            put(5, "/registry/serviceaccounts/default/runner", sa),
+            put(6, "/registry/secrets/default/runner-token", frozen_json),
+        ]),
+    );
+    for extra in [&[][..], &["--skip-rejects"][..]] {
+        let dd = root.join(format!("immutable-{}", extra.len()));
+        let mut args = vec![
+            s(&frozen_snap),
+            "--data-dir",
+            s(&dd),
+            "--reissue-legacy-sa-tokens",
+        ];
+        args.extend_from_slice(extra);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 6, "{extra:?}: {v}");
+        assert_eq!(v["rejects"][0]["mandatory"], true, "{v}");
+        let why = v["rejects"][0]["reason"].as_str().unwrap();
+        assert!(
+            why.contains("immutable") && why.contains("roll every consumer"),
+            "{why}"
+        );
+        assert!(
+            v["reissued_legacy_sa_tokens"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "{v}"
+        );
         assert!(!dd.join("store").exists());
     }
 
