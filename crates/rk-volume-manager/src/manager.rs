@@ -461,16 +461,19 @@ fn live_kind(have: Option<&ActualPodMount>, dm: &DesiredMount) -> Live {
 /// RC16FC-05-J-repair) is a first setup whose walk follows the same rule.
 ///
 /// # Errors
-/// A legacy or lost publication whose pod's runtime use is unknown (held).
+/// A legacy publication whose pod's runtime use is unknown, or a lost one
+/// that would owe a walk (held).
 fn publish_decision(how: Live, walk: bool, target: &Path) -> Result<(bool, bool)> {
     match how {
         Live::Yes | Live::Legacy(RuntimeUse::InUse) => Ok((true, false)),
         Live::Legacy(RuntimeUse::Unknown) => Err(legacy_held(target)),
-        Live::Lost(RuntimeUse::Unknown) => Err(lost_held(target)),
+        // Only the walk needs the pod's runtime use: with nothing to walk
+        // the lost target is set up again at once.
+        Live::Lost(RuntimeUse::Unknown) if walk => Err(lost_held(target)),
         Live::Lost(RuntimeUse::InUse) => Ok((false, false)),
-        Live::No | Live::Legacy(RuntimeUse::NotInUse) | Live::Lost(RuntimeUse::NotInUse) => {
-            Ok((false, walk))
-        }
+        Live::No
+        | Live::Legacy(RuntimeUse::NotInUse)
+        | Live::Lost(RuntimeUse::NotInUse | RuntimeUse::Unknown) => Ok((false, walk)),
     }
 }
 
@@ -3864,9 +3867,12 @@ impl<B: VolumeBackend> VolumeManager<B> {
                     let want = st.dsw.volume(key).and_then(|d| d.pods.get(pod));
                     let have = st.asw.volume(key);
                     match (want, have) {
+                        // A `requiresRepublish` refresh in flight is waited
+                        // for: its root may change under the handoff.
                         (Some(w), Some(v)) => v.publications().any(|(p, m)| {
                             p == pod
                                 && m.state == PodMountState::Published
+                                && !m.refreshing
                                 && m.dir_name == w.dir_name
                         }),
                         _ => false,
