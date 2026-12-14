@@ -814,6 +814,97 @@ fn f332_extreme_last_schedule_times_are_bounded() {
     );
 }
 
+/// F-332 (R4-1): a dense, valid seasonal schedule resumed after a long gap
+/// is never treated as invalid. Suspended `* * * 1-4 *` (UTC) created
+/// 2025-04-30T23:58:00Z, resumed 2026-04-01T00:00:00Z: `t1` = 04-30 23:59,
+/// `t2` = 01-01 00:00, 129,601 matching minutes up to now. Upstream
+/// (utils.go:135-180) returns `now` and Few (estimated count 2); the sync
+/// creates the Job for `now` and requeues for the next minute (+100 ms).
+#[test]
+fn f332_seasonal_schedule_resumed_after_a_year_creates_the_job() {
+    const CREATED: i64 = 1_746_057_480; // 2025-04-30T23:58:00Z
+    const NOW: i64 = 1_775_001_600; // 2026-04-01T00:00:00Z
+    let mut cj = cron_job();
+    cj.metadata.creation_timestamp = Time::from_unix_seconds(CREATED);
+    cj.spec.schedule = "* * * 1-4 *".to_owned();
+    cj.spec.suspend = Some(false);
+    let utc = Location::utc();
+    let schedule = cron::parse_standard(&cj.spec.schedule).unwrap();
+    assert_eq!(
+        most_recent_schedule_time(&cj, Wall::secs(NOW), &schedule, &utc, true),
+        Ok((Wall::secs(CREATED), Some(NOW), Missed::Few))
+    );
+    let control = Fake::new(cj.clone());
+    let (got, outcome) = sync_once(&control, &cj, &[], NOW);
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let created = control.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 1, "exactly the latest Job");
+    let annotations = created[0].metadata.annotations.as_ref().unwrap();
+    assert_eq!(
+        annotations[SCHEDULED_TIMESTAMP_ANNOTATION],
+        "2026-04-01T00:00:00Z"
+    );
+    assert_eq!(
+        got.status.last_schedule_time,
+        Some(Time::from_unix_seconds(NOW))
+    );
+    assert_eq!(
+        outcome.requeue_after,
+        Some(Duration::from_millis(60_100)),
+        "next minute + NEXT_SCHEDULE_DELTA"
+    );
+    // A minute into a long dense run the search stays exact (and bounded).
+    assert_eq!(
+        most_recent_schedule_time(&cj, Wall::secs(NOW + 59), &schedule, &utc, true)
+            .map(|(_, t, _)| t),
+        Ok(Some(NOW))
+    );
+    assert_eq!(
+        most_recent_schedule_time(&cj, Wall::secs(NOW + 60), &schedule, &utc, true)
+            .map(|(_, t, _)| t),
+        Ok(Some(NOW + 60))
+    );
+}
+
+/// F-332 (R4-1): the bounded search returns exactly Go's walk result
+/// (`for t := Next(pe); !t.After(now); t = Next(t)`, utils.go:148-150),
+/// checked against a literal walk on assorted schedules and gaps, `@every`
+/// included.
+#[test]
+fn f332_latest_activation_matches_the_go_walk() {
+    let utc = Location::utc();
+    let base = 1_767_225_600; // 2026-01-01T00:00:00Z
+    for spec in [
+        "* * * * *",
+        "*/7 * * * *",
+        "30 6-16/4 * * 1-5",
+        "0 0 29 2 *",
+        "59 23 * * 0",
+        "* * * 1-4 *",
+        "0,1 0 1 1 *",
+        "@every 1s",
+        "@every 97s",
+        "@every 26h",
+    ] {
+        let schedule = cron::parse_standard(spec).unwrap();
+        for (after, span) in [(0, 3_600), (-17, 86_400 * 9), (1_234, 86_400 * 40)] {
+            let after = base + after;
+            let now = after + span;
+            let mut walked = None;
+            let mut t = schedule.next(after, 0, &utc);
+            while let Some(v) = t.filter(|v| *v <= now) {
+                walked = Some(v);
+                t = schedule.next(v, 0, &utc);
+            }
+            assert_eq!(
+                latest_activation(&schedule, &utc, after, now),
+                walked,
+                "{spec} after={after} now={now}"
+            );
+        }
+    }
+}
+
 #[test]
 fn test_next_schedule_time_duration() {
     const T: i64 = TOP_OF_THE_HOUR;
