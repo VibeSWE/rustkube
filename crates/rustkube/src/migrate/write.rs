@@ -3,11 +3,27 @@
 //! ```text
 //! <data-dir>/store/checkpoints/checkpoint-00000000000000000001.chk   RKCK v2, term 1, index 1
 //! <data-dir>/store/wal/                                              empty, 0700
+//! <data-dir>/rk-cluster.manifest                                     sealed, 0600
 //! ```
 //!
-//! exactly the layout the server's durable `RaftStore::open_linux` recovers from: it
-//! loads the checkpoint (every key with its revisions, the head revision and the
-//! compaction floor) and starts the empty WAL after index 1.
+//! exactly the layout `rustkube ctl snapshot restore` leaves for one voter, so the
+//! server opens it only through the restore guard
+//! (`rk_raft_store_snapshot::open_restored_single_voter`, RC16FA-02): the manifest
+//! binds the import checkpoint's exact SHA-256, index, head revision and compaction
+//! floor, and a removed, truncated or replaced checkpoint — or one the store skipped —
+//! fails startup instead of opening an empty store on an empty WAL.
+//!
+//! * **Target layout (RC16FA-08).** Import writes only a single-node `store/`. A data
+//!   dir holding an HA replica (`ha/`), an HA seed record, the legacy shim layout or
+//!   the manifest of `ctl snapshot restore` is refused even with `--force`, before
+//!   anything is written; a previous import's manifest is replaced (and kept) together
+//!   with its store. The manifest also makes the HA and ephemeral servers refuse the
+//!   imported dir, so they never serve an empty cluster beside it.
+//! * **Interrupted publication.** Before the store is moved in, an
+//!   [`IMPORT_PENDING_FILE`] marker is made durable; it is removed only once the store
+//!   and its manifest are both in place and synced. Every server mode refuses a data
+//!   dir carrying it, so a crash between the two renames never starts a store without
+//!   its guard (re-run the import with `--force`).
 //!
 //! * **Size bound.** The checkpoint must fit the server's own
 //!   `RaftConfig::default().max_checkpoint_bytes` ([`server_max_checkpoint_bytes`]):
@@ -35,15 +51,20 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use rk_raft_store::{
     CheckpointMeta, CheckpointStore, DirCheckpointOptions, DirCheckpointStore, RaftConfig,
     decode_checkpoint, encode_checkpoint,
 };
+use rk_raft_store_snapshot::{
+    ClusterManifest, HA_SUBDIR, LEGACY_CHECKPOINT_SUBDIR, LEGACY_WAL_SUBDIR, MANIFEST_FILE,
+    SEED_CONSUMED_FILE, SEED_FILE, Voter, derive_cluster_id, hex,
+};
 use rk_store_api::Revision;
 use rustix::fs::{FlockOperation, RenameFlags};
+pub use rustkube_server_single::IMPORT_PENDING_FILE;
 
 use super::plan::Plan;
 use super::{Error, ErrorKind};
@@ -58,6 +79,17 @@ pub const CHECKPOINT_SUBDIR: &str = "checkpoints";
 pub const IMPORT_TERM: u64 = 1;
 /// Raft index of the import checkpoint (the empty WAL starts after it).
 pub const IMPORT_INDEX: u64 = 1;
+/// The single voter of an imported data dir's manifest (the default of
+/// `ctl snapshot restore`).
+pub const IMPORT_NODE: &str = "default";
+/// That voter's peer URL (the default of `ctl snapshot restore`).
+pub const IMPORT_PEER_URL: &str = "http://localhost:2380";
+/// Mixed into the derived cluster ID of an imported data dir, so an import manifest
+/// is recognisable (and never mistaken for a restored archive's).
+pub const IMPORT_CLUSTER_TOKEN: &str = "rustkube-migrate-import";
+// The import checkpoint stands where a one-voter restore puts its own.
+const _: () = assert!(IMPORT_INDEX == rk_raft_store_snapshot::RESTORE_INDEX);
+const _: () = assert!(IMPORT_TERM == rk_raft_store_snapshot::RESTORE_TERM);
 
 /// The largest checkpoint `rustkube-server-single` loads at open: it opens its store
 /// with `RaftConfig::default()`, whose `max_checkpoint_bytes` this returns (one source
@@ -74,6 +106,10 @@ pub struct Encoded {
     pub bytes: Vec<u8>,
     /// SHA-256 of [`Self::bytes`] (identical for identical imports).
     pub sha256: [u8; 32],
+    /// Head revision recorded in the checkpoint.
+    pub head_rev: u64,
+    /// Compaction floor recorded in the checkpoint.
+    pub compacted_rev: u64,
 }
 
 /// Where the import went.
@@ -83,6 +119,8 @@ pub struct Written {
     pub replaced: Option<PathBuf>,
     /// The replaced store held a byte-identical checkpoint.
     pub previous_identical: bool,
+    /// Where a previous import's manifest was kept, when one was replaced.
+    pub replaced_manifest: Option<PathBuf>,
 }
 
 fn io_err(what: &str, path: &Path, e: &io::Error) -> Error {
@@ -136,7 +174,199 @@ fn encode_with_limit(plan: &Plan, max: u64) -> Result<Encoded, Error> {
     {
         *o = *b;
     }
-    Ok(Encoded { bytes, sha256 })
+    Ok(Encoded {
+        bytes,
+        sha256,
+        head_rev: plan.head_rev,
+        compacted_rev: plan.compacted_rev,
+    })
+}
+
+fn import_voters() -> Vec<Voter> {
+    vec![Voter {
+        name: IMPORT_NODE.to_owned(),
+        peer_url: IMPORT_PEER_URL.to_owned(),
+    }]
+}
+
+/// The sealed one-voter manifest binding `enc` (what `ctl snapshot restore` writes for
+/// a single voter, with the import checkpoint's digest standing in for the archive's).
+#[must_use]
+pub fn import_manifest(enc: &Encoded) -> ClusterManifest {
+    let voters = import_voters();
+    ClusterManifest {
+        cluster_id: derive_cluster_id(&enc.sha256, IMPORT_CLUSTER_TOKEN, &voters),
+        node_id: IMPORT_NODE.to_owned(),
+        voters,
+        restored_from_sha256: hex(&enc.sha256),
+        restored_head_rev: Revision(enc.head_rev),
+        restored_compacted_rev: Revision(enc.compacted_rev),
+        restore_term: IMPORT_TERM,
+        restore_index: IMPORT_INDEX,
+        bootstrap_checkpoint_sha256: enc.sha256,
+    }
+}
+
+/// Whether `m` is a manifest [`import_manifest`] wrote (not a restored archive's).
+fn is_import_manifest(m: &ClusterManifest) -> bool {
+    let voters = import_voters();
+    m.voters == voters
+        && m.node_id == IMPORT_NODE
+        && m.restored_from_sha256 == hex(&m.bootstrap_checkpoint_sha256)
+        && m.cluster_id
+            == derive_cluster_id(
+                &m.bootstrap_checkpoint_sha256,
+                IMPORT_CLUSTER_TOKEN,
+                &voters,
+            )
+}
+
+fn present(p: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_err("stat", p, &e)),
+    }
+}
+
+/// RC16FA-08: refuses a target the single-node server would not open as this import's
+/// store — an HA replica or seed, the legacy shim layout, or a restored archive's
+/// manifest — even with `--force`, before anything is written.
+fn check_target_layout(data_dir: &Path) -> Result<(), Error> {
+    let refuse = |why: String| {
+        Error::new(
+            ErrorKind::Refused,
+            format!(
+                "data dir `{}` {why}: import writes only a single-node store/ and never mixes \
+                 layouts, even with --force (import into a fresh data dir; for HA, save the \
+                 imported dir and restore it with `ctl snapshot restore --ha-seed` into fresh \
+                 voter dirs); nothing was written",
+                data_dir.display()
+            ),
+        )
+    };
+    for (name, what) in [
+        (HA_SUBDIR, "holds an HA replica (ha/)"),
+        (SEED_FILE, "is a seeded HA voter dir"),
+        (SEED_CONSUMED_FILE, "is a seeded HA voter dir"),
+        (LEGACY_WAL_SUBDIR, "holds the legacy rk-wal/ layout"),
+        (
+            LEGACY_CHECKPOINT_SUBDIR,
+            "holds the legacy rk-checkpoints/ layout",
+        ),
+    ] {
+        if present(&data_dir.join(name))? {
+            return Err(refuse(what.to_owned()));
+        }
+    }
+    if present(&data_dir.join(MANIFEST_FILE))? {
+        let m = ClusterManifest::load(data_dir)
+            .map_err(|e| refuse(format!("has an unreadable {MANIFEST_FILE} ({e})")))?;
+        if !is_import_manifest(&m) {
+            return Err(refuse(format!(
+                "was restored by `ctl snapshot restore` (its {MANIFEST_FILE} binds cluster \
+                 `{}`)",
+                m.cluster_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Makes the [`IMPORT_PENDING_FILE`] marker durable (an existing one, from an
+/// interrupted import, is kept).
+fn mark_pending(data_dir: &Path) -> Result<(), Error> {
+    let p = data_dir.join(IMPORT_PENDING_FILE);
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&p)
+        .and_then(|mut f| {
+            io::Write::write_all(
+                &mut f,
+                b"rustkube migrate import-snapshot in progress: re-run it with --force\n",
+            )?;
+            f.sync_all()
+        })
+        .map_err(|e| io_err("write", &p, &e))?;
+    sync_dir(data_dir)
+}
+
+/// Removes the [`IMPORT_PENDING_FILE`] marker durably.
+fn clear_pending(data_dir: &Path) -> Result<(), Error> {
+    let p = data_dir.join(IMPORT_PENDING_FILE);
+    match fs::remove_file(&p) {
+        Ok(()) => sync_dir(data_dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err("remove", &p, &e)),
+    }
+}
+
+/// Writes the sealed manifest of `enc` as `staging/rk-cluster.manifest` (`0600`).
+fn stage_manifest(staging: &Path, enc: &Encoded) -> Result<(), Error> {
+    let text = import_manifest(enc)
+        .encode()
+        .map_err(|e| Error::new(ErrorKind::Io, format!("encode {MANIFEST_FILE}: {e}")))?;
+    let p = staging.join(MANIFEST_FILE);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&p)
+        .and_then(|mut f| {
+            io::Write::write_all(&mut f, text.as_bytes())?;
+            f.sync_all()
+        })
+        .map_err(|e| io_err("write", &p, &e))?;
+    // What reads back is exactly what the server's guard will load.
+    let back = ClusterManifest::load(staging)
+        .map_err(|e| Error::new(ErrorKind::Io, format!("read back {MANIFEST_FILE}: {e}")))?;
+    if back != import_manifest(enc) {
+        return Err(Error::new(
+            ErrorKind::Io,
+            format!("{MANIFEST_FILE} does not read back identically"),
+        ));
+    }
+    Ok(())
+}
+
+/// Moves `staging/rk-cluster.manifest` into place, keeping a previous import's manifest
+/// as `rk-cluster.manifest.pre-import-<n>`.
+fn place_manifest(data_dir: &Path, staging: &Path, n: &str) -> Result<Option<PathBuf>, Error> {
+    let target = data_dir.join(MANIFEST_FILE);
+    let fail = |what: String| {
+        Error::new(
+            ErrorKind::Io,
+            format!(
+                "the imported store is in place, but {what}; `{}` keeps every server from \
+                 starting on it: re-run the import with --force",
+                data_dir.join(IMPORT_PENDING_FILE).display()
+            ),
+        )
+    };
+    let kept = if present(&target)? {
+        let b = data_dir.join(format!("{MANIFEST_FILE}.pre-import-{n}"));
+        fs::rename(&target, &b).map_err(|e| {
+            fail(format!(
+                "keeping the previous {MANIFEST_FILE} as `{}` failed: {e}",
+                b.display()
+            ))
+        })?;
+        Some(b)
+    } else {
+        None
+    };
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        staging.join(MANIFEST_FILE),
+        rustix::fs::CWD,
+        &target,
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(|e| fail(format!("installing {MANIFEST_FILE} failed: {e}")))?;
+    Ok(kept)
 }
 
 fn mkdir_private(p: &Path) -> Result<(), Error> {
@@ -314,6 +544,7 @@ fn stage(staging: &Path, enc: &Encoded, allow_volatile: bool) -> Result<PathBuf,
             "published checkpoint does not read back identically",
         ));
     }
+    stage_manifest(staging, enc)?;
     sync_dir(&store)?;
     sync_dir(staging)?;
     Ok(store)
@@ -337,7 +568,11 @@ pub fn install(
     allow_volatile: bool,
 ) -> Result<Written, Error> {
     check_size(enc.bytes.len(), server_max_checkpoint_bytes())?;
-    if inspect(data_dir)? && !force {
+    let non_empty = inspect(data_dir)?;
+    if non_empty {
+        check_target_layout(data_dir)?;
+    }
+    if non_empty && !force {
         return Err(Error::new(
             ErrorKind::Refused,
             format!(
@@ -349,20 +584,34 @@ pub fn install(
     let created = create_dir_chain(data_dir)?;
     // Held until publication: the only licence to exchange an existing store.
     let wal_lock = lock_existing_wal(data_dir)?;
+    // Again under the lock: a server may have created another layout meanwhile.
+    check_target_layout(data_dir)?;
+    // A marker left by an interrupted import keeps guarding until this one finishes.
+    let inherited_pending = present(&data_dir.join(IMPORT_PENDING_FILE))?;
     let n = nonce();
     let staging = data_dir.join(format!(".rk-import-{n}"));
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&staging)
         .map_err(|e| io_err("create directory", &staging, &e))?;
-    if let Err(e) = stage(&staging, enc, allow_volatile) {
+    if let Err(e) = stage(&staging, enc, allow_volatile).and_then(|_| mark_pending(data_dir)) {
         // Nothing was published: staging holds only the new store.
         drop(fs::remove_dir_all(&staging));
         return Err(e);
     }
-    let written = publish(data_dir, &staging, &n, enc, force, wal_lock.as_ref())?;
+    let written = publish(
+        data_dir,
+        &staging,
+        &n,
+        enc,
+        force,
+        wal_lock.as_ref(),
+        !inherited_pending,
+    )?;
     drop(wal_lock);
+    // The store and its manifest are durable before the marker goes.
     sync_dir(data_dir)?;
+    clear_pending(data_dir)?;
     for d in dirs_to_sync(&created) {
         sync_dir(&d)?;
     }
@@ -380,6 +629,8 @@ enum SwapError {
 /// Moves `staging/store` into place and cleans up `staging` — except when the swap
 /// left the previous store in it, which is then preserved and reported. `lock` is
 /// the WAL lock [`install`] took before staging (`None` when there was no store).
+/// `own_pending`: the [`IMPORT_PENDING_FILE`] marker is this import's own, so it is
+/// removed again when nothing moved (an inherited one stays).
 fn publish(
     data_dir: &Path,
     staging: &Path,
@@ -387,15 +638,22 @@ fn publish(
     enc: &Encoded,
     force: bool,
     lock: Option<&WalLock>,
+    own_pending: bool,
 ) -> Result<Written, Error> {
     match swap(data_dir, &staging.join(STORE_SUBDIR), n, enc, force, lock) {
-        Ok(w) => {
+        Ok(mut w) => {
+            // On failure the pending marker stays: no server starts unguarded.
+            w.replaced_manifest = place_manifest(data_dir, staging, n)?;
             // Both paths moved `staging/store` out: only an empty directory remains.
             drop(fs::remove_dir(staging));
             Ok(w)
         }
         Err(SwapError::Untouched(e)) => {
             drop(fs::remove_dir_all(staging));
+            // Nothing moved: the data dir is as it was before this import.
+            if own_pending {
+                drop(clear_pending(data_dir));
+            }
             Err(e)
         }
         Err(SwapError::PreviousInStaging(e)) => {
@@ -461,6 +719,7 @@ fn swap(
         return Ok(Written {
             replaced: None,
             previous_identical: false,
+            replaced_manifest: None,
         });
     }
     // `staged` now names the previous store.
@@ -481,6 +740,7 @@ fn swap(
     Ok(Written {
         replaced: Some(backup),
         previous_identical,
+        replaced_manifest: None,
     })
 }
 
@@ -522,6 +782,13 @@ mod tests {
         s
     }
 
+    /// A staged import (`<dir>/store` plus its manifest), as `<dir>/store`.
+    fn fake_staging(dir: &Path, marker: &str) -> PathBuf {
+        let s = fake_store(dir, marker);
+        fs::write(dir.join(MANIFEST_FILE), marker).unwrap();
+        s
+    }
+
     #[test]
     fn checkpoint_size_bound_is_the_servers() {
         assert_eq!(
@@ -546,7 +813,7 @@ mod tests {
         let dd = tmp("backup-fail");
         fake_store(&dd, "previous");
         let staging = dd.join(".rk-import-t");
-        fake_store(&staging, "imported");
+        fake_staging(&staging, "imported");
         // A non-empty directory already at the backup name makes rename(2) fail.
         let n = "fixed";
         let backup = dd.join(format!("{STORE_SUBDIR}.pre-import-{n}"));
@@ -554,7 +821,7 @@ mod tests {
         let enc = encode(&empty_plan()).unwrap();
 
         let lock = lock_existing_wal(&dd).unwrap().unwrap();
-        let e = publish(&dd, &staging, n, &enc, true, Some(&lock)).unwrap_err();
+        let e = publish(&dd, &staging, n, &enc, true, Some(&lock), false).unwrap_err();
         let kept = staging.join(STORE_SUBDIR);
         assert_eq!(e.kind(), ErrorKind::Io);
         assert!(
@@ -576,10 +843,10 @@ mod tests {
         let dd = tmp("exchange");
         fake_store(&dd, "previous");
         let staging = dd.join(".rk-import-t");
-        fake_store(&staging, "imported");
+        fake_staging(&staging, "imported");
         let enc = encode(&empty_plan()).unwrap();
         let lock = lock_existing_wal(&dd).unwrap().unwrap();
-        let w = publish(&dd, &staging, "n1", &enc, true, Some(&lock)).unwrap();
+        let w = publish(&dd, &staging, "n1", &enc, true, Some(&lock), false).unwrap();
         let backup = w.replaced.unwrap();
         assert_eq!(
             fs::read_to_string(backup.join("marker")).unwrap(),
@@ -599,9 +866,9 @@ mod tests {
         // Another import published `store/` after this one's emptiness check.
         fake_store(&dd, "concurrent");
         let staging = dd.join(".rk-import-t");
-        fake_store(&staging, "imported");
+        fake_staging(&staging, "imported");
         let enc = encode(&empty_plan()).unwrap();
-        let e = publish(&dd, &staging, "n2", &enc, false, None).unwrap_err();
+        let e = publish(&dd, &staging, "n2", &enc, false, None, false).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
         assert_eq!(
             fs::read_to_string(dd.join(STORE_SUBDIR).join("marker")).unwrap(),
@@ -620,8 +887,8 @@ mod tests {
         // Into an absent `store/` the same call publishes.
         let dd2 = tmp("noreplace-fresh");
         let staging2 = dd2.join(".rk-import-t");
-        fake_store(&staging2, "imported");
-        let w = publish(&dd2, &staging2, "n3", &enc, false, None).unwrap();
+        fake_staging(&staging2, "imported");
+        let w = publish(&dd2, &staging2, "n3", &enc, false, None, false).unwrap();
         assert!(w.replaced.is_none());
         assert_eq!(
             fs::read_to_string(dd2.join(STORE_SUBDIR).join("marker")).unwrap(),
@@ -650,13 +917,13 @@ mod tests {
         let lock = lock_existing_wal(&dd).unwrap();
         assert!(lock.is_none());
         let staging = dd.join(".rk-import-t");
-        fake_store(&staging, "imported");
+        fake_staging(&staging, "imported");
         // Meanwhile a server starts: creates `store/` and holds its WAL lock.
         let live = fake_store(&dd, "server");
         let server_lock = File::open(live.join(WAL_SUBDIR)).unwrap();
         rustix::fs::flock(&server_lock, FlockOperation::NonBlockingLockExclusive).unwrap();
 
-        let e = publish(&dd, &staging, "n4", &enc, true, lock.as_ref()).unwrap_err();
+        let e = publish(&dd, &staging, "n4", &enc, true, lock.as_ref(), false).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
         assert!(e.to_string().contains("refusing to exchange"), "{e}");
         // The running server's store is untouched and still in place.
@@ -700,9 +967,9 @@ mod tests {
         fake_store(&dd, "other");
         assert!(!lock.guards(&dd.join(STORE_SUBDIR)));
         let staging = dd.join(".rk-import-t");
-        fake_store(&staging, "imported");
+        fake_staging(&staging, "imported");
 
-        let e = publish(&dd, &staging, "n5", &enc, true, Some(&lock)).unwrap_err();
+        let e = publish(&dd, &staging, "n5", &enc, true, Some(&lock), false).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
         assert_eq!(
             fs::read_to_string(dd.join(STORE_SUBDIR).join("marker")).unwrap(),
@@ -743,8 +1010,20 @@ mod tests {
         let w = install(&dd2, &enc, false, true).unwrap();
         assert!(w.replaced.is_none());
         assert!(dd2.join(STORE_SUBDIR).join(WAL_SUBDIR).is_dir());
-        let only: Vec<_> = fs::read_dir(&dd2).unwrap().flatten().collect();
-        assert_eq!(only.len(), 1, "staging removed: {only:?}");
+        let mut only: Vec<String> = fs::read_dir(&dd2)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        only.sort();
+        assert_eq!(
+            only,
+            [MANIFEST_FILE, STORE_SUBDIR],
+            "staging and the pending marker removed"
+        );
+        let m = ClusterManifest::load(&dd2).unwrap();
+        assert_eq!(m, import_manifest(&enc));
+        assert!(is_import_manifest(&m));
         drop(fs::remove_dir_all(&root));
     }
 }
