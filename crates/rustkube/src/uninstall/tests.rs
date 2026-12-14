@@ -1636,62 +1636,86 @@ impl crate::colocation::Probe for NoHost {
     }
 }
 
-/// F-324 r4 (S1, R3-1, R3-3): uninstall on a host with both roles reads
-/// each role from its unit and accepts only the fixed default layout; a
-/// custom voter data root or runtime socket, or a custom worker data root,
-/// is refused before anything is planned. R3-11: the plan keeps what was
-/// resolved about the agent.
+/// The default voter's unit words (no configuration file needed).
+const VOTER_WORDS: &str = "--data-dir /var/lib/rustkube --disable-agent";
+
+/// A dual-role host's roles: the server unit running `server <words>`,
+/// the agent installed with data root `agent_data`.
+fn dual_roles(words: &str, agent_data: &str) -> crate::hostroles::Roles {
+    crate::hostroles::Roles {
+        server: Some(crate::hostroles::unit_settings(&[format!(
+            "[Service]\nExecStart={} server {words}\n",
+            service::DEFAULT_BIN
+        )])),
+        agent: Some(crate::hostroles::unit_settings(&[agent_unit(agent_data)])),
+        agent_rt: true,
+        ..crate::hostroles::Roles::default()
+    }
+}
+
+/// The rendered agent unit for data root `data`.
+fn agent_unit(data: &str) -> String {
+    let join = service::AgentJoin {
+        server: "https://10.0.0.5:6443".to_owned(),
+        ca_cert: pb("/root/ca.crt"),
+        token_file: None,
+        node_name: "worker-1".to_owned(),
+        data_dir: pb(data),
+    };
+    let units = service::render(
+        &service::Mode::Agent(join),
+        Path::new(service::DEFAULT_BIN),
+        true,
+    )
+    .unwrap();
+    units[1].1.clone()
+}
+
+/// F-324 r4/r5 (S1, R3-1, R3-3, D1): uninstall on a host with both roles
+/// reads each role from its unit and accepts only the fixed default
+/// layout: a custom voter data root, runtime socket, pin root (the PKI or
+/// the store), configuration file, or a custom worker data root is refused
+/// before anything is planned. R3-11: the plan keeps what was resolved
+/// about the agent.
 #[test]
 fn a_colocated_host_must_be_in_the_default_layout() {
-    let tmp = tempfile::tempdir().unwrap();
-    let roles = |yaml: &str, agent_data: &str| {
-        let config = tmp.path().join("config.yaml");
-        std::fs::write(&config, yaml).unwrap();
-        let join = service::AgentJoin {
-            server: "https://10.0.0.5:6443".to_owned(),
-            ca_cert: pb("/root/ca.crt"),
-            token_file: None,
-            node_name: "worker-1".to_owned(),
-            data_dir: pb(agent_data),
-        };
-        let agent = service::render(
-            &service::Mode::Agent(join),
-            Path::new(service::DEFAULT_BIN),
-            true,
-        )
-        .unwrap();
-        crate::hostroles::Roles {
-            server: Some(crate::hostroles::unit_settings(&[format!(
-                "[Service]\nExecStart={} server --config {}\n",
-                service::DEFAULT_BIN,
-                config.display()
-            )])),
-            agent: Some(crate::hostroles::unit_settings(&[agent[1].1.clone()])),
-            agent_rt: true,
-            ..crate::hostroles::Roles::default()
-        }
-    };
     let read = crate::hostroles::read_file;
-    let voter = "data-dir: /var/lib/rustkube\ndisable-agent: true\n";
-    colocated_layout(&roles(voter, service::AGENT_DATA_DIR), &read, &NoHost).unwrap();
-    for (yaml, agent_data, want) in [
+    let default = service::AGENT_DATA_DIR;
+    colocated_layout(&dual_roles(VOTER_WORDS, default), &read, &NoHost).unwrap();
+    for (words, agent_data, want) in [
         (
-            "data-dir: /srv/voter\ndisable-agent: true\n",
-            service::AGENT_DATA_DIR,
+            "--data-dir /srv/voter --disable-agent",
+            default,
             "/srv/voter",
         ),
         (
-            "data-dir: /var/lib/rustkube\ndisable-agent: true\nruntime-socket: /srv/rk/rt.sock\n",
-            service::AGENT_DATA_DIR,
+            "--data-dir /var/lib/rustkube --disable-agent --runtime-socket /srv/rk/rt.sock",
+            default,
             "/srv/rk/rt.sock",
         ),
-        (voter, "/srv/rk/worker", "/srv/rk/worker"),
+        (
+            "--disable-agent --proxy-bpf-pin-root /var/lib/rustkube/pki",
+            default,
+            "--proxy-bpf-pin-root /var/lib/rustkube/pki",
+        ),
+        (
+            "--disable-agent --proxy-bpf-pin-root /var/lib/rustkube/store",
+            default,
+            "/var/lib/rustkube/store",
+        ),
+        (VOTER_WORDS, "/srv/rk/worker", "/srv/rk/worker"),
     ] {
-        let e = colocated_layout(&roles(yaml, agent_data), &read, &NoHost).unwrap_err();
+        let e = colocated_layout(&dual_roles(words, agent_data), &read, &NoHost).unwrap_err();
         assert!(e.contains(want), "{want}: {e}");
     }
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("voter.yaml");
+    std::fs::write(&config, "disable-agent: true\n").unwrap();
+    let words = format!("{VOTER_WORDS} --config {}", config.display());
+    let e = colocated_layout(&dual_roles(&words, default), &read, &NoHost).unwrap_err();
+    assert!(e.contains("voter.yaml"), "{e}");
     // One role alone keeps today's behaviour.
-    let mut alone = roles("data-dir: /srv/voter\n", service::AGENT_DATA_DIR);
+    let mut alone = dual_roles("--data-dir /srv/voter", default);
     alone.agent = None;
     colocated_layout(&alone, &read, &NoHost).unwrap();
     // R3-11: the agent's resolved facts stay in the layout.
@@ -1704,4 +1728,201 @@ fn a_colocated_host_must_be_in_the_default_layout() {
     let mut layout = Layout::defaults();
     layout.add_agent(&facts);
     assert_eq!(layout.agent, Some(facts));
+}
+
+/// The unit files of a dual-role host (server `server <words>`, the
+/// default agent and its runtime) in /etc/systemd/system, as systemd lists
+/// them, with their texts.
+type Units = (
+    Vec<crate::hostroles::UnitState>,
+    std::collections::BTreeMap<PathBuf, String>,
+);
+
+fn dual_units(words: &str) -> Units {
+    let rt = format!(
+        "[Service]\nExecStart={} __anchor --socket rustkube-agent-rt\n",
+        service::DEFAULT_BIN
+    );
+    let server = format!(
+        "[Service]\nExecStart={} server {words}\n",
+        service::DEFAULT_BIN
+    );
+    let mut out = (Vec::new(), std::collections::BTreeMap::new());
+    for (name, text) in [
+        (service::SERVER_UNIT, server),
+        (service::AGENT_UNIT, agent_unit(service::AGENT_DATA_DIR)),
+        (service::AGENT_RT_UNIT, rt),
+    ] {
+        let f = Path::new(service::DEFAULT_UNIT_DIR).join(name);
+        out.1.insert(f.clone(), text);
+        out.0.push(crate::hostroles::UnitState {
+            name: name.to_owned(),
+            loaded: true,
+            fragment: Some(f),
+            ..crate::hostroles::UnitState::default()
+        });
+    }
+    out
+}
+
+/// [`resolve_roles`] on `units` (`Err`: a failed discovery), unit files
+/// read from `files` (anything else from disk), on an empty host: the
+/// layout or the refusal, and the warnings.
+fn resolved(
+    role: Role,
+    keep_data: bool,
+    units: Result<Units, String>,
+) -> (Result<Layout, String>, Vec<String>) {
+    let files = units.as_ref().map(|u| u.1.clone()).unwrap_or_default();
+    let read = move |p: &Path| match files.get(p) {
+        Some(t) => Ok(t.clone()),
+        None => crate::hostroles::read_file(p),
+    };
+    let mut layout = Layout::defaults();
+    let mut warnings = Vec::new();
+    let r = resolve_roles(
+        &mut layout,
+        role,
+        keep_data,
+        units.map(|u| u.0),
+        &read,
+        &NoHost,
+        &mut warnings,
+    );
+    (r.map(|()| layout), warnings)
+}
+
+/// D3: on a dual-role host the plan's trees are the removed role's FIXED
+/// defaults, never paths from configuration, and the staying role's fixed
+/// paths are protected; a deviation refuses a role uninstall and only
+/// warns for plain `--role all`.
+#[test]
+fn a_dual_role_plan_uses_fixed_paths_only() {
+    let units = dual_units(&format!("{VOTER_WORDS} --pod-network-backend host-gw"));
+    let (l, _) = resolved(Role::Agent, false, Ok(units.clone()));
+    let l = l.unwrap();
+    assert_eq!(l.data_dirs, [pb(service::AGENT_DATA_DIR)]);
+    assert_eq!(l.run_dirs, [pb(service::AGENT_RUN_DIR)]);
+    assert_eq!(l.etc_dir, pb(service::AGENT_ETC_DIR));
+    assert!(l.agent.is_some());
+    for k in crate::colocation::VOTER_KEEPS {
+        assert!(l.protect_roots.contains(&pb(k)), "{k}");
+    }
+    let (l, _) = resolved(Role::Server, false, Ok(units));
+    let l = l.unwrap();
+    assert_eq!(l.data_dirs, [pb(crate::colocation::VOTER_DATA_DIR)]);
+    for k in crate::colocation::AGENT_KEEPS {
+        assert!(l.protect_roots.contains(&pb(k)), "{k}");
+    }
+    // A pin root in the voter's PKI: refused for a scoped removal and for
+    // --keep-data; plain `--role all` warns and goes on.
+    let pki_pin = format!("{VOTER_WORDS} --proxy-bpf-pin-root /var/lib/rustkube/pki");
+    for (role, keep) in [
+        (Role::Agent, false),
+        (Role::All, true),
+        (Role::Server, true),
+    ] {
+        let (r, _) = resolved(role, keep, Ok(dual_units(&pki_pin)));
+        let e = r.err().unwrap();
+        assert!(e.contains("nothing was changed"), "{role:?} {keep}: {e}");
+    }
+    let (r, warnings) = resolved(Role::All, false, Ok(dual_units(&pki_pin)));
+    assert!(r.is_ok() && !warnings.is_empty());
+}
+
+/// D4 / R4-3: with --keep-data or a role uninstall, a failed discovery,
+/// an unreadable unit file or a runtime unit without its agent unit is a
+/// refusal; only plain `--role all` warns and goes on.
+#[test]
+fn unresolved_roles_refuse_when_anything_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let unreadable: Units = (
+        vec![crate::hostroles::UnitState {
+            name: service::SERVER_UNIT.to_owned(),
+            loaded: true,
+            fragment: Some(tmp.path().join("missing.service")),
+            ..crate::hostroles::UnitState::default()
+        }],
+        std::collections::BTreeMap::new(),
+    );
+    let mut rt_only = dual_units(VOTER_WORDS);
+    rt_only.0.retain(|u| u.name == service::AGENT_RT_UNIT);
+    for (name, units) in [
+        ("failed", Err("no systemd".to_owned())),
+        ("unreadable", Ok(unreadable)),
+        ("runtime only", Ok(rt_only)),
+    ] {
+        for (role, keep) in [
+            (Role::All, true),
+            (Role::Agent, false),
+            (Role::Server, true),
+        ] {
+            let (r, _) = resolved(role, keep, units.clone());
+            assert!(r.is_err(), "{name} {role:?} keep={keep}");
+        }
+        let (r, _) = resolved(Role::All, false, units);
+        assert!(r.is_ok(), "{name}: plain --role all goes on: {:?}", r.err());
+    }
+}
+
+/// D3 / R4-1 / R4-3: no removal may equal, hold or lie in a kept path,
+/// also through a bind mount of a subdirectory.
+#[test]
+fn removals_never_reach_what_stays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for d in ["var/lib/rustkube/store", "run/rustkube-agent", "other"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let voter = root.join("var/lib/rustkube");
+    let kept = [&voter];
+    let rm = |p: PathBuf| vec![Step::RemoveTree(p)];
+    guard_with(&kept, &rm(root.join("other")), &[]).unwrap();
+    for t in [voter.join("pki"), voter.clone(), root.join("var/lib")] {
+        let e = guard_with(&kept, &rm(t.clone()), &[]).unwrap_err();
+        assert!(e.contains("is, holds or lies in"), "{}: {e}", t.display());
+    }
+    let alias = root.join("run/rustkube-agent");
+    guard_with(&kept, &rm(alias.clone()), &[]).unwrap();
+    let mounts = crate::colocation::mount_table(&format!(
+        "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+         2 1 8:1 {}/store {} rw - ext4 /dev/sda1 rw\n",
+        voter.display(),
+        alias.display()
+    ));
+    assert!(guard_with(&kept, &rm(alias), &mounts).is_err());
+    let file = vec![Step::RemoveFile(voter.join("store/wal"))];
+    assert!(guard_with(&kept, &file, &[]).is_err());
+}
+
+/// The documented rollback, `rustkube uninstall --role all --keep-data`
+/// then a reboot, runs unattended on the default dual-role layout: it
+/// resolves strictly without a refusal or warning, keeps both data roots
+/// and /etc/rustkube, removes the run dirs, and passes the guard.
+#[test]
+fn the_rollback_runs_unattended_on_the_default_dual_role_layout() {
+    let units = dual_units(&format!("{VOTER_WORDS} --pod-network-backend host-gw"));
+    let (l, warnings) = resolved(Role::All, true, Ok(units));
+    let l = l.unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(l.protect_roots.is_empty());
+    let sc = Scan {
+        existing: l.recursive_roots(),
+        ..Scan::default()
+    };
+    let pl = plan(&l, &sc, Options { keep_data: true });
+    let kept: Vec<&str> = pl.kept.iter().map(|k| k.what.as_str()).collect();
+    for d in [
+        crate::colocation::VOTER_DATA_DIR,
+        service::AGENT_DATA_DIR,
+        service::ETC_DIR,
+    ] {
+        assert!(kept.contains(&d), "{d}: {kept:?}");
+        assert!(!pl.steps.contains(&Step::RemoveTree(pb(d))), "{d}");
+    }
+    for d in [service::RUN_DIR, service::AGENT_RUN_DIR] {
+        assert!(pl.steps.contains(&Step::RemoveTree(pb(d))), "{d}");
+    }
+    let keep: Vec<&PathBuf> = l.data_dirs.iter().chain([&l.etc_dir]).collect();
+    guard_with(&keep, &pl.steps, &[]).unwrap();
 }
