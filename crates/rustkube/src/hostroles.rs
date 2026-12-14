@@ -352,38 +352,48 @@ pub struct ServerFacts {
     pub backend: PodNetworkBackend,
 }
 
-/// [`ServerFacts`] of a server unit with `settings` and environment `env`.
+/// The server command a server unit with `settings` and environment `env`
+/// runs (its argv plus `RUSTKUBE_CONFIG` from `env`).
 ///
 /// # Errors
 /// The unit's argv cannot be followed, or the configuration it names does
 /// not parse (A2-5: refused, never defaulted).
-pub fn server_facts(
+pub fn server_command(
     settings: &UnitSettings,
     env: &BTreeMap<String, String>,
-) -> Result<ServerFacts, String> {
-    use rustkube_server_single::cli::{Command as Cli, parse_args_with_config_env};
+) -> Result<rustkube_server_single::cli::Command, String> {
+    use rustkube_server_single::cli::parse_args_with_config_env;
     let exec = settings
         .exec_start
         .as_deref()
         .ok_or_else(|| format!("{SERVER_UNIT} has no ExecStart="))?;
     let args = exec_args(exec, "server", env).map_err(|e| format!("{SERVER_UNIT}: {e}"))?;
     let config = env.get("RUSTKUBE_CONFIG").map(String::as_str);
-    let cmd = parse_args_with_config_env(core::iter::once("server".to_owned()).chain(args), config)
-        .map_err(|e| {
+    parse_args_with_config_env(core::iter::once("server".to_owned()).chain(args), config).map_err(
+        |e| {
             format!(
                 "{SERVER_UNIT}: its configuration (RUSTKUBE_CONFIG={}) does not parse: {e}",
                 config.unwrap_or(rustkube_server_single::config_file::DEFAULT_CONFIG_PATH)
             )
-        })?;
+        },
+    )
+}
+
+/// [`ServerFacts`] of a parsed server command.
+///
+/// # Errors
+/// `cmd` runs no server.
+pub fn facts_of(cmd: &rustkube_server_single::cli::Command) -> Result<ServerFacts, String> {
+    use rustkube_server_single::cli::Command as Cli;
     match cmd {
-        Cli::RunSingleNode(cfg) => {
+        Cli::RunSingleNode(cfg) | Cli::ResealEncryptionMarker(cfg) => {
             let mut state_roots = vec![cfg.data_dir.clone()];
             state_roots.extend(cfg.pki_dir.clone());
             Ok(ServerFacts {
                 data_dir: cfg.data_dir.clone(),
                 state_roots,
                 runs_node: !cfg.disable_agent,
-                route_only: rustkube_server_single::node_network::route_only_peer(&cfg),
+                route_only: rustkube_server_single::node_network::route_only_peer(cfg),
                 backend: cfg.pod_overlay.backend,
             })
         }
@@ -402,6 +412,18 @@ pub fn server_facts(
             "{SERVER_UNIT}: its ExecStart= does not run a server"
         )),
     }
+}
+
+/// [`ServerFacts`] of a server unit with `settings` and environment `env`
+/// ([`server_command`] then [`facts_of`]).
+///
+/// # Errors
+/// As [`server_command`].
+pub fn server_facts(
+    settings: &UnitSettings,
+    env: &BTreeMap<String, String>,
+) -> Result<ServerFacts, String> {
+    facts_of(&server_command(settings, env)?)
 }
 
 /// What the installed agent runs with.

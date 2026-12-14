@@ -29,7 +29,7 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
         .copied()
         .filter(|u| layout.units.iter().any(|l| l == u))
     {
-        if layout.unit_dir.join(unit).symlink_metadata().is_ok() {
+        if layout.unit_file(unit).symlink_metadata().is_ok() {
             s.unit_files.push(unit.to_owned());
         }
         if systemd_booted() && unit_active(unit) {
@@ -586,13 +586,28 @@ mod tests {
         assert!(!in_cgroups("0::/user.slice\n", &rt));
         // F-324: removing the agent spares the voter's unit (and the
         // reverse): its processes are never signalled.
+        let voter = super::super::Staying {
+            cgroups: vec![
+                PathBuf::from("/sys/fs/cgroup/rustkube"),
+                PathBuf::from("/sys/fs/cgroup/system.slice/rustkube.service"),
+            ],
+            ..super::super::Staying::default()
+        };
         let mut agent_only = Layout::defaults();
-        agent_only.scope(super::super::Role::Agent, true, false);
+        agent_only.scope(super::super::Role::Agent, Some(&voter));
         let spared = agent_only.spared_cgroups();
         assert!(in_cgroups("0::/system.slice/rustkube.service\n", &spared));
         assert!(in_cgroups("0::/rustkube/rk-managed-1-a/pod/c\n", &spared));
+        let agent = super::super::Staying {
+            cgroups: vec![
+                PathBuf::from("/sys/fs/cgroup/rustkube-agent"),
+                PathBuf::from("/sys/fs/cgroup/system.slice/rustkube-agent.service"),
+                PathBuf::from("/sys/fs/cgroup/system.slice/rustkube-agent-rt.service"),
+            ],
+            ..super::super::Staying::default()
+        };
         let mut server_only = Layout::defaults();
-        server_only.scope(super::super::Role::Server, true, false);
+        server_only.scope(super::super::Role::Server, Some(&agent));
         let spared = server_only.spared_cgroups();
         assert!(in_cgroups(
             "0::/system.slice/rustkube-agent.service\n",

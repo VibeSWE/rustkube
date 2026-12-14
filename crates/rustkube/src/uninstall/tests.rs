@@ -195,15 +195,8 @@ fn configured_paths_into_k3s_or_system_dirs_are_kept_not_removed() {
 /// along with the server's.
 #[test]
 fn voter_plus_agent_host_removes_the_agent_paths_too() {
-    let tmp = tempfile::tempdir().unwrap();
     let mut layout = Layout::defaults();
-    layout.unit_dir = tmp.path().to_path_buf();
-    std::fs::write(
-        tmp.path().join(service::AGENT_UNIT),
-        "ExecStart=/usr/local/bin/rustkube agent --data-dir /srv/rk-agent $RUSTKUBE_AGENT_ARGS\n",
-    )
-    .unwrap();
-    layout.add_agent_unit();
+    layout.add_agent(&worker_facts("/srv/rk-agent"));
     assert!(
         layout.data_dirs.contains(&pb("/srv/rk-agent")),
         "{layout:?}"
@@ -1218,7 +1211,7 @@ fn an_omitted_role_removes_both_roles_like_role_all() {
         let (mut layout, scan) = voter_and_agent_host(Path::new("/etc/systemd/system"));
         let role = choose_role(a.role);
         assert_eq!(role, Role::All);
-        layout.scope(role, false, false);
+        layout.scope(role, None);
         plan(
             &layout,
             &scan,
@@ -1275,7 +1268,7 @@ fn an_omitted_role_removes_both_roles_like_role_all() {
 #[test]
 fn removing_the_agent_keeps_everything_of_the_voter() {
     let (mut layout, scan) = voter_and_agent_host(Path::new("/etc/systemd/system"));
-    layout.scope(Role::Agent, true, false);
+    layout.scope(Role::Agent, Some(&voter_staying(StayingNetwork::None)));
     assert!(
         layout
             .keep_cgroups
@@ -1313,7 +1306,7 @@ fn removing_the_agent_keeps_everything_of_the_voter() {
 #[test]
 fn removing_the_voter_keeps_everything_of_the_agent() {
     let (mut layout, scan) = voter_and_agent_host(Path::new("/etc/systemd/system"));
-    layout.scope(Role::Server, true, false);
+    layout.scope(Role::Server, Some(&agent_staying(service::AGENT_DATA_DIR)));
     let p = plan(&layout, &scan, Options::default());
     let r = rendered(&p);
     for want in [
@@ -1352,6 +1345,156 @@ fn removing_the_voter_keeps_everything_of_the_agent() {
     ] {
         assert!(spared.contains(&pb(cg)), "{spared:?}");
     }
+}
+
+fn worker_facts(data: &str) -> crate::hostroles::AgentFacts {
+    crate::hostroles::AgentFacts {
+        data_dir: pb(data),
+        env_files: vec![pb(service::AGENT_ENV_FILE)],
+        args: Vec::new(),
+        backend: None,
+    }
+}
+
+/// The staying voter of [`voter_and_agent_host`] (default paths).
+fn voter_staying(network: StayingNetwork) -> Staying {
+    Staying {
+        cgroups: vec![
+            pb("/sys/fs/cgroup/rustkube"),
+            pb("/sys/fs/cgroup/system.slice/rustkube.service"),
+        ],
+        state_roots: vec![pb("/var/lib/rustkube")],
+        network,
+    }
+}
+
+/// The staying agent of [`voter_and_agent_host`].
+fn agent_staying(data: &str) -> Staying {
+    Staying {
+        cgroups: vec![
+            pb("/sys/fs/cgroup/rustkube-agent"),
+            pb("/sys/fs/cgroup/system.slice/rustkube-agent.service"),
+            pb("/sys/fs/cgroup/system.slice/rustkube-agent-rt.service"),
+        ],
+        state_roots: vec![pb(data)],
+        network: StayingNetwork::Node,
+    }
+}
+
+/// A2-4: removing the worker next to a staying route-only voter keeps the
+/// `proto 82` pod routes (and, on an overlay backend, the device) the voter
+/// reaches webhook / aggregated-API pods through; the worker's CNI, tables
+/// and reply path still go. Host-gw and vxlan.
+#[test]
+fn removing_the_worker_keeps_the_staying_voters_routes() {
+    for overlay_device in [false, true] {
+        let (mut layout, mut scan) = voter_and_agent_host(Path::new("/etc/systemd/system"));
+        let o = overlay_host();
+        scan.owned_routes = o.owned_routes;
+        scan.vxlan_links = o.vxlan_links;
+        scan.vxlan_fdb = o.vxlan_fdb;
+        scan.overlay_rules = o.overlay_rules;
+        scan.reply_table_routes = o.reply_table_routes;
+        layout.scope(
+            Role::Agent,
+            Some(&voter_staying(StayingNetwork::Routes { overlay_device })),
+        );
+        let p = plan(&layout, &scan, Options::default());
+        let r = rendered(&p);
+        assert!(
+            !has_line(&r, "delete-route 10.42.2.0/24 proto 82"),
+            "{r:#?}"
+        );
+        // The worker-only reply path, CNI and proxy table go.
+        for want in [
+            "delete-rule from 10.42.1.0/24 lookup 82 pref 82",
+            "delete-route 10.0.0.2/32 table 82 proto 82",
+            "delete-nft-table inet rustkube_proxy",
+            "delete-link veth0000aaaa",
+        ] {
+            assert!(has_line(&r, want), "missing {want:?} in {r:#?}");
+        }
+        assert!(r.iter().any(|l| l.starts_with("cni-del ")), "{r:#?}");
+        let device_deleted = r.iter().any(|l| l.starts_with("delete-vxlan rk.vxlan"));
+        assert_eq!(device_deleted, !overlay_device, "{r:#?}");
+        let kept: Vec<&str> = p.kept.iter().map(|k| k.what.as_str()).collect();
+        assert!(kept.iter().any(|k| k.starts_with("pod routes")), "{kept:?}");
+        // After the removal, the voter's route is no residue either.
+        let mut after = Scan {
+            owned_routes: vec![("10.42.2.0".parse().unwrap(), 24)],
+            ..Scan::default()
+        };
+        if overlay_device {
+            after.vxlan_links = overlay_host().vxlan_links;
+        }
+        assert!(plan(&layout, &after, Options::default()).steps.is_empty());
+    }
+}
+
+/// A2-2: a role uninstall whose dirs overlap the staying role's state
+/// refuses before anything happens (nested, equal and default-swapped).
+#[test]
+fn overlapping_state_roots_refuse_a_role_uninstall() {
+    for (agent_data, voter_root) in [
+        ("/srv/rk/worker", "/srv/rk"),
+        ("/srv/rk", "/srv/rk/voter"),
+        ("/srv/rk", "/srv/rk"),
+        (service::AGENT_DATA_DIR, service::AGENT_DATA_DIR),
+    ] {
+        let mut layout = Layout::defaults();
+        layout.add_agent(&worker_facts(agent_data));
+        let mut st = voter_staying(StayingNetwork::None);
+        st.state_roots = vec![pb(voter_root)];
+        layout.scope(Role::Agent, Some(&st));
+        let o = layout.overlapping_roots();
+        assert!(!o.is_empty(), "{agent_data} vs {voter_root}: {layout:?}");
+        // The agent's scope holds only its own data dir, never the default
+        // next to a custom one.
+        assert_eq!(layout.data_dirs, [pb(agent_data)]);
+    }
+    for (agent_data, voter_root) in [("/srv/rk/worker", "/srv/rk"), ("/srv/rk", "/srv/rk")] {
+        let mut layout = Layout::defaults();
+        layout.add_server(&rustkube_server_single::ServerConfig::for_tests(voter_root));
+        layout.add_agent(&worker_facts(agent_data));
+        layout.scope(Role::Server, Some(&agent_staying(agent_data)));
+        assert!(
+            !layout.overlapping_roots().is_empty(),
+            "{agent_data} vs {voter_root}"
+        );
+    }
+    // Disjoint roots plan normally.
+    let mut layout = Layout::defaults();
+    layout.add_agent(&worker_facts("/srv/worker"));
+    layout.scope(Role::Agent, Some(&voter_staying(StayingNetwork::None)));
+    assert!(layout.overlapping_roots().is_empty(), "{layout:?}");
+}
+
+/// A2-6: unit files live where systemd loaded them from, not only in
+/// `/etc/systemd/system`.
+#[test]
+fn unit_files_come_from_systemd() {
+    let mut layout = Layout::defaults();
+    layout.unit_files.push((
+        service::SERVER_UNIT.to_owned(),
+        pb("/run/systemd/system/rustkube.service"),
+    ));
+    assert_eq!(
+        layout.unit_file(service::SERVER_UNIT),
+        pb("/run/systemd/system/rustkube.service")
+    );
+    assert_eq!(
+        layout.unit_file(service::AGENT_UNIT),
+        pb("/etc/systemd/system/rustkube-agent.service")
+    );
+    let scan = Scan {
+        unit_files: vec![service::SERVER_UNIT.to_owned()],
+        ..Scan::default()
+    };
+    let r = rendered(&plan(&layout, &scan, Options::default()));
+    assert!(
+        has_line(&r, "remove-file /run/systemd/system/rustkube.service"),
+        "{r:#?}"
+    );
 }
 
 /// Install, uninstall one role, reinstall it, in both orders: the other
@@ -1400,11 +1543,18 @@ fn install_uninstall_reinstall_in_both_orders() {
         }
     };
     let uninstall = |role: Role| {
-        let installed = InstalledRoles::of(units);
-        assert!(installed.server && installed.agent);
+        let installed = installed_roles(units);
+        assert_eq!(installed, (true, true));
         let mut layout = Layout::defaults();
         layout.unit_dir = units.to_path_buf();
-        layout.scope(role, installed.other_than(role), false);
+        let staying = match role {
+            Role::Agent => voter_staying(StayingNetwork::Routes {
+                overlay_device: false,
+            }),
+            _ => agent_staying(service::AGENT_DATA_DIR),
+        };
+        layout.scope(role, Some(&staying));
+        assert!(layout.overlapping_roots().is_empty(), "{layout:?}");
         let scan = Scan {
             unit_files: service::ALL_UNITS
                 .iter()
@@ -1428,31 +1578,13 @@ fn install_uninstall_reinstall_in_both_orders() {
         install(first);
         install(second);
         uninstall(role);
-        let left = InstalledRoles::of(units);
+        let left = installed_roles(units);
         match role {
-            Role::Agent => assert_eq!(
-                left,
-                InstalledRoles {
-                    server: true,
-                    agent: false
-                }
-            ),
-            _ => assert_eq!(
-                left,
-                InstalledRoles {
-                    server: false,
-                    agent: true
-                }
-            ),
+            Role::Agent => assert_eq!(left, (true, false)),
+            _ => assert_eq!(left, (false, true)),
         }
         install(second);
-        assert_eq!(
-            InstalledRoles::of(units),
-            InstalledRoles {
-                server: true,
-                agent: true
-            }
-        );
+        assert_eq!(installed_roles(units), (true, true));
         uninstall(if role == Role::Agent {
             Role::Server
         } else {
@@ -1462,11 +1594,22 @@ fn install_uninstall_reinstall_in_both_orders() {
     }
 }
 
+/// `(server, agent)` installed in `units`, as uninstall discovers them
+/// without systemd.
+fn installed_roles(units: &Path) -> (bool, bool) {
+    let roles = crate::hostroles::discover(
+        crate::hostroles::file_units(units),
+        &crate::hostroles::read_file,
+    )
+    .unwrap();
+    (roles.server.is_some(), roles.has_agent())
+}
+
 /// Removes whatever is left (a plain `rustkube uninstall` on one role).
 fn uninstall_all(units: &Path) {
     assert_eq!(choose_role(None), Role::All);
     for u in service::ALL_UNITS {
         drop(std::fs::remove_file(units.join(u)));
     }
-    assert_eq!(InstalledRoles::of(units), InstalledRoles::default());
+    assert_eq!(installed_roles(units), (false, false));
 }
