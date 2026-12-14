@@ -674,6 +674,10 @@ bulk_case || true
 log "[4j] r7: drain then remove-all / Service delete / LB source-range narrowing; port-only edit and IPv6-only change keep unrelated same-port IPv4 DNATs; new flows during a worker stop + narrowed ranges (RC16FC-07 r6 audit2)"
 # shellcheck source=.github/dp-proof/r7_cases.sh
 . "$HERE/r7_cases.sh"
+
+log "[4k] R5-6: large-table first sync, readyz, RSS and stop latency on a table-keeping server restart (INFO; readyz/stop > 15 s = availability FAIL)"
+# shellcheck source=.github/dp-proof/r56_scale.sh
+. "$HERE/r56_scale.sh"
 agent_ready || { helper stop agent >/dev/null 2>&1; helper start agent >>"$O/dp.log"; agent_ready || log "agent not Ready after the r5 cases"; }
 
 log "[4f] upgrade to a NEW binary path (reported only)"
