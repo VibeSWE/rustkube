@@ -21,9 +21,17 @@
 #   dual_plain_uninstall_removes_both  plain `uninstall --keep-data` on the dual-role host = --role all (rc17: an omitted
 #                                --role means all, coordinator 2026-12-14): both roles gone, data dirs + /etc kept
 #   dual_role_all_keep_data      both roles reinstalled from the kept data, then `uninstall --role all --keep-data`
-#   r3 rules (coordinator 2026-12-14):
+#   r4 SCOPE (coordinator 2026-12-14): a dual-role host only in the FIXED DEFAULT LAYOUT (default voter/agent roots,
+#   socket and TLS, no drop-ins, no symlinked / bind-mounted roots, explicit host-gw in the voter config AND the agent
+#   env); everything else refused BEFORE ANY WRITE:
 #   dual_datadir_overlap_refused     equal / nested (both ways) / aliased (symlink, ./.., bind) agent roots refused
-#   dual_datadir_custom_allowed      a custom, non-overlapping agent --data-dir is accepted
+#   dual_custom_root_refused         a custom, non-overlapping agent --data-dir is refused (r3 allowed it)
+#   dual_custom_runtime_socket_refused / dual_custom_raft_tls_dir_refused / dual_unit_dropin_refused /
+#   dual_symlinked_root_refused / dual_symlinked_parent_refused / dual_bind_mounted_root_refused
+#   dual_token_file_under_etc_rustkube_refused / dual_token_file_missing_refused
+#   dual_old_layout_rt_refused       an active rc16-layout agent rt unit: refused with the stop instruction
+#   dual_install_sh_voter_first_identical / dual_install_sh_agent_first_identical  install.sh refused in both orders:
+#                                    binary, wrapper, config and units byte-identical
 #   dual_datadir_default_taken_refused  voter on /var/lib/rustkube-agent: the agent default is refused
 #   dual_datadir_agent_first_refused agent installed first: an overlapping voter data-dir is refused at install
 #   dual_vxlan_colocation_refused    vxlan/auto voter config: co-location refused in both orders, hint names host-gw
@@ -37,7 +45,7 @@
 # NEG (rc16 bytes) is expected to fail from the first case (no --server/--ca-cert/--node-name; F-324 refusal).
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
 set -euo pipefail
-B=$1; O=$2
+B=$1; O=$2; B16=${3:-}   # B16: the rc16 bytes (old-layout rt case); install.sh comes from <bin dir>/install.sh
 mkdir -p "$O"; : >"$O/cases.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 . "$HERE/params.env"
@@ -108,7 +116,8 @@ voter_paths >"$W/voter-paths.before"; voter_state >"$W/voter-state.before"
 cp "$W/voter-paths.before" "$O/voter-paths.before.txt"
 
 set +e   # every check below records its own CASE line
-agent_env() { install -d -m 0755 "$R/etc/rustkube/agent" && printf 'RUSTKUBE_AGENT_ARGS="--node-ip %s"\n' "$IP" >"$R/etc/rustkube/agent/agent.env"; }
+AGENV="RUSTKUBE_AGENT_ARGS=\"--node-ip $IP --pod-network-backend host-gw\""   # r4: explicit host-gw in the agent env
+agent_env() { install -d -m 0755 "$R/etc/rustkube/agent" && printf '%s\n' "$AGENV" >"$R/etc/rustkube/agent/agent.env"; }
 install_agent() { # <log> : the real install path; --no-start only to put --node-ip in agent.env first
   on "rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --no-start" >"$1" 2>&1 \
     && agent_env && on "systemctl start rustkube-agent-rt.service rustkube-agent.service" >>"$1" 2>&1; }
@@ -129,39 +138,99 @@ set_cfg() { restore_cfg; sed -i "s#^$1: .*#$1: $2#" "$R/etc/rustkube/config.yaml
 # rc16 has no --server/--data-dir at all, which is not the overlap check the case is about).
 why_of() { echo 'if grep -Eqi "unexpected argument|unrecognized|usage:" /tmp/rk-try.out; then w=usage
     elif grep -qi "host-gw" /tmp/rk-try.out; then w=hostgw
+    elif grep -Eqi "default layout|fixed layout|layout|drop-in|symlink|bind|mount|runtime.socket|raft-tls|token.file|systemctl stop|stop " /tmp/rk-try.out; then w=layout
     elif grep -Eqi "data.dir|overlap|nested|inside|alias|same (dir|root|path)|already (used|in use)" /tmp/rk-try.out; then w=overlap
     elif [ "$rc" = 0 ]; then w=none; else w=other; fi'; }
-ag_try() { # <data-dir|-> [extra]: agent install into a scratch unit dir, never started
+ag_try() { # <data-dir|-> [extra flags] [prep shell] [token flag]: agent install into a scratch unit dir, never started.
+  # The agent env (explicit host-gw) is pre-created; "etc=no" = nothing but that unchanged agent.env under /etc/rustkube/agent.
   local dd=""; [ "$1" = - ] || dd="--data-dir $1"
-  on "rm -rf /etc/rustkube/agent; T=\$(mktemp -d); rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN $dd --unit-dir \$T --no-start ${2:-} >/tmp/rk-try.out 2>&1; rc=\$?
-    $(why_of); echo \"rc=\$rc units=\$(ls \$T | wc -l) etc=\$(test -e /etc/rustkube/agent && echo yes || echo no) why=\$w\"; rm -rf \"\${T:?}\"; cat /tmp/rk-try.out >&2" 2>>"$O/datadir-tries.txt"; }
+  local tf=${4---token-file /root/rk-join-token}
+  on "rm -rf /etc/rustkube/agent; ${3:-true}; install -d -m 0755 /etc/rustkube/agent; printf '%s\n' '$AGENV' >/etc/rustkube/agent/agent.env; E0=\$(sha256sum /etc/rustkube/agent/agent.env)
+    T=\$(mktemp -d); rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt $tf --node-name $WN $dd --unit-dir \$T --no-start ${2:-} >/tmp/rk-try.out 2>&1; rc=\$?
+    $(why_of); other=\$(find -L /etc/rustkube/agent -mindepth 1 ! -name agent.env 2>/dev/null | wc -l); [ \"\$(sha256sum /etc/rustkube/agent/agent.env 2>/dev/null)\" = \"\$E0\" ] || other=\$((other + 1))
+    echo \"rc=\$rc units=\$(ls \$T | wc -l) etc=\$([ \"\$other\" = 0 ] && echo no || echo yes) why=\$w\"; rm -rf \"\${T:?}\"; cat /tmp/rk-try.out >&2" 2>>"$O/datadir-tries.txt"; }
 srv_try() { # <unit dir>: server install next to the scratch agent, never started
   on "rustkube install-service --unit-dir $1 --no-start >/tmp/rk-try.out 2>&1; rc=\$?
     $(why_of); echo \"rc=\$rc unit=\$(test -e $1/rustkube.service && echo yes || echo no) why=\$w\"; cat /tmp/rk-try.out >&2" 2>>"$O/agent-first.log"; }
 refused_ok() { [[ "$1" == "rc="[1-9]*" units=0 etc=no why=$2" ]]; }
+refused_any() { [[ "$1" == "rc="[1-9]*" units=0 etc=no why="* ]] && [[ "$1" != *"why=usage"* ]]; }   # r4: any named reason
 on 'mkdir -p /srv; ln -sfn /var/lib/rustkube /srv/rk-alias; mkdir -p /srv/rk-bind && mount --bind /var/lib/rustkube /srv/rk-bind' >/dev/null 2>&1
 ov=""; bad=0; for d in /var/lib/rustkube /var/lib/rustkube/agent /var/lib /srv/rk-alias /srv/rk-alias/agent /var/lib/rustkube-agent/../rustkube /var/lib/./rustkube /srv/rk-bind; do
-  echo "== $d" >>"$O/datadir-tries.txt"; r=$(ag_try "$d"); ov+="$d:$r; "; refused_ok "$r" overlap || bad=$((bad + 1)); done
+  echo "== $d" >>"$O/datadir-tries.txt"; r=$(ag_try "$d"); ov+="$d:$r; "; refused_any "$r" || bad=$((bad + 1)); done
 on 'umount /srv/rk-bind; rm -rf /etc/rustkube/agent' >/dev/null 2>&1
 [ "$bad" = 0 ] && case_line dual_datadir_overlap_refused PASS "voter first: every overlapping agent root refused before any write, naming the overlap: $ov" \
   || case_line dual_datadir_overlap_refused FAIL "$bad/8 not refused-before-write-for-overlap: $ov"
 echo "== custom" >>"$O/datadir-tries.txt"; cu=$(ag_try /srv/rk-agent-custom); on 'rm -rf /etc/rustkube/agent /srv/rk-agent-custom' >/dev/null 2>&1
-[[ "$cu" == "rc=0 units=2 "* ]] && case_line dual_datadir_custom_allowed PASS "/srv/rk-agent-custom: $cu" || case_line dual_datadir_custom_allowed FAIL "/srv/rk-agent-custom: $cu"
+refused_any "$cu" && case_line dual_custom_root_refused PASS "/srv/rk-agent-custom refused before any write (r4 default layout only): $cu" || case_line dual_custom_root_refused FAIL "/srv/rk-agent-custom: $cu"
 set_cfg data-dir /var/lib/rustkube-agent; echo "== default taken" >>"$O/datadir-tries.txt"; dt=$(ag_try -); restore_cfg; on 'rm -rf /etc/rustkube/agent' >/dev/null 2>&1
-refused_ok "$dt" overlap && case_line dual_datadir_default_taken_refused PASS "voter data-dir /var/lib/rustkube-agent: agent default refused before any write ($dt)" \
+refused_any "$dt" && case_line dual_datadir_default_taken_refused PASS "voter data-dir /var/lib/rustkube-agent: agent default refused before any write ($dt)" \
   || case_line dual_datadir_default_taken_refused FAIL "voter data-dir /var/lib/rustkube-agent, agent default: $dt"
 # Agent-first order: an agent in a scratch unit dir, then `install-service` (server, --no-start) with an overlapping data-dir.
 AF=$(on 'T=$(mktemp -d /var/tmp/rk-af.XXXXXX); echo $T'); AF=${AF//[[:space:]]/}
-on "rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --data-dir /srv/rk-af --unit-dir $AF --no-start" >"$O/agent-first.log" 2>&1; afrc=$?
-af=""; abad=0; for d in /srv/rk-af /srv/rk-af/voter /srv; do set_cfg data-dir "$d"; r=$(srv_try "$AF"); af+="$d:$r; "
-  [[ "$r" == "rc="[1-9]*" unit=no why=overlap" ]] || abad=$((abad + 1)); done; restore_cfg
-[ "$afrc" = 0 ] && [ "$abad" = 0 ] && case_line dual_datadir_agent_first_refused PASS "agent first (/srv/rk-af): overlapping voter data-dir refused before any write: $af" \
-  || case_line dual_datadir_agent_first_refused FAIL "agent install rc=$afrc; voter: $af"
+agent_env; on "rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --unit-dir $AF --no-start" >"$O/agent-first.log" 2>&1; afrc=$?
+af=""; abad=0; for d in /var/lib/rustkube-agent /var/lib/rustkube-agent/voter /var/lib; do set_cfg data-dir "$d"; r=$(srv_try "$AF"); af+="$d:$r; "
+  [[ "$r" == "rc="[1-9]*" unit=no why="* && "$r" != *why=usage* ]] || abad=$((abad + 1)); done; restore_cfg
+[ "$afrc" = 0 ] && [ "$abad" = 0 ] && case_line dual_datadir_agent_first_refused PASS "agent first (default layout): overlapping voter data-dir refused before any write: $af" \
+  || case_line dual_datadir_agent_first_refused FAIL "agent install (default layout) rc=$afrc; voter: $af"
 log "[2b] r3: co-location needs host-gw: a vxlan/auto voter config refuses the agent, and the server next to an agent"
 vx=""; vbad=0; for be in vxlan auto; do set_cfg pod-network-backend "$be"; echo "== $be" >>"$O/datadir-tries.txt"
   r=$(ag_try /srv/rk-vx); vx+="agent-after-$be:$r; "; refused_ok "$r" hostgw || vbad=$((vbad + 1))
   r=$(srv_try "$AF"); vx+="server-after-agent-$be:$r; "; [[ "$r" == "rc="[1-9]*" unit=no why=hostgw" ]] || vbad=$((vbad + 1)); done; restore_cfg
 on "rm -rf /etc/rustkube/agent /srv/rk-af /srv/rk-vx; rm -rf ${AF:?}" >/dev/null 2>&1
+log "[2c] r4 scope: everything outside the fixed default layout is refused before any write"
+lay() { # <case> <why text> <ag_try args...>
+  local id=$1 what=$2 r; shift 2; echo "== $id" >>"$O/datadir-tries.txt"; r=$(ag_try "$@")
+  refused_any "$r" && case_line "$id" PASS "$what: refused before any write ($r; $(grep -v '^==' "$O/datadir-tries.txt" | tail -n 3 | tr '\n' ' ' | cut -c1-160))" \
+    || case_line "$id" FAIL "$what: $r"; }
+# the custom socket goes in the pre-created agent env (ag_try would write the default env)
+r=$(on "rm -rf /etc/rustkube/agent; install -d -m 0755 /etc/rustkube/agent; printf '%s\n' 'RUSTKUBE_AGENT_ARGS=\"--node-ip $IP --pod-network-backend host-gw --runtime-socket /run/rk-custom/rt.sock\"' >/etc/rustkube/agent/agent.env; E0=\$(sha256sum /etc/rustkube/agent/agent.env)
+  T=\$(mktemp -d); rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --unit-dir \$T --no-start >/tmp/rk-try.out 2>&1; rc=\$?
+  $(why_of); other=\$(find /etc/rustkube/agent -mindepth 1 ! -name agent.env | wc -l); [ \"\$(sha256sum /etc/rustkube/agent/agent.env)\" = \"\$E0\" ] || other=\$((other + 1))
+  echo \"rc=\$rc units=\$(ls \$T | wc -l) etc=\$([ \"\$other\" = 0 ] && echo no || echo yes) why=\$w\"; rm -rf \"\${T:?}\"; cat /tmp/rk-try.out >&2" 2>>"$O/datadir-tries.txt")
+refused_any "$r" && case_line dual_custom_runtime_socket_refused PASS "agent env --runtime-socket /run/rk-custom/rt.sock: refused before any write ($r)" \
+  || case_line dual_custom_runtime_socket_refused FAIL "agent env --runtime-socket /run/rk-custom/rt.sock: $r"
+echo "raft-tls-dir: /etc/rk-custom-tls" >>"$R/etc/rustkube/config.yaml"
+lay dual_custom_raft_tls_dir_refused "voter config raft-tls-dir: /etc/rk-custom-tls" -; restore_cfg
+on 'install -d /etc/systemd/system/rustkube.service.d; printf "[Service]\nEnvironment=RK_REH_DROPIN=1\n" >/etc/systemd/system/rustkube.service.d/10-reh.conf; systemctl daemon-reload' >/dev/null 2>&1
+lay dual_unit_dropin_refused "a drop-in on rustkube.service (not restarted)" -
+on 'rm -rf /etc/systemd/system/rustkube.service.d; systemctl daemon-reload' >/dev/null 2>&1
+lay dual_symlinked_root_refused "/var/lib/rustkube-agent a symlink to /srv/rk-agent-real" - "" "rm -rf /var/lib/rustkube-agent; mkdir -p /srv/rk-agent-real; ln -sfn /srv/rk-agent-real /var/lib/rustkube-agent"
+on 'rm -f /var/lib/rustkube-agent; rm -rf /srv/rk-agent-real' >/dev/null 2>&1
+lay dual_symlinked_parent_refused "/etc/rustkube/agent a symlink to /srv/rk-etc-agent" - "" "mkdir -p /srv/rk-etc-agent; ln -sfn /srv/rk-etc-agent /etc/rustkube/agent"
+on 'rm -f /etc/rustkube/agent; rm -rf /srv/rk-etc-agent /etc/rustkube/agent' >/dev/null 2>&1
+lay dual_bind_mounted_root_refused "/var/lib/rustkube-agent bind-mounted from /srv/rk-agent-bind" - "" "mkdir -p /srv/rk-agent-bind /var/lib/rustkube-agent; mount --bind /srv/rk-agent-bind /var/lib/rustkube-agent"
+on 'umount /var/lib/rustkube-agent; rm -rf /srv/rk-agent-bind /var/lib/rustkube-agent' >/dev/null 2>&1
+on 'install -m 0600 /root/rk-join-token /etc/rustkube/reh-join-token' >/dev/null 2>&1
+lay dual_token_file_under_etc_rustkube_refused "--token-file /etc/rustkube/reh-join-token" - "" "true" "--token-file /etc/rustkube/reh-join-token"
+on 'rm -f /etc/rustkube/reh-join-token' >/dev/null 2>&1
+lay dual_token_file_missing_refused "no --token-file" - "" "true" " "
+if [ -n "$B16" ] && [ -x "$B16/rustkube" ]; then
+  install -D -m 0755 "$B16/rustkube" "$R/root/rk16/rustkube"
+  on "echo unused | install -m 0600 /dev/stdin /etc/rustkube/join-token; T=\$(mktemp -d); /root/rk16/rustkube install-service --agent --join $URL --unit-dir \$T --no-start >/dev/null 2>&1 || true
+    test -s \$T/rustkube-agent-rt.service && sed 's#/usr/local/bin/rustkube#/root/rk16/rustkube#g' \$T/rustkube-agent-rt.service >/etc/systemd/system/rustkube-agent-rt.service
+    systemctl daemon-reload; systemctl start rustkube-agent-rt.service; sleep 3; systemctl is-active rustkube-agent-rt.service; rm -rf \"\${T:?}\"" >"$O/old-rt.log" 2>&1
+  oa=$(tail -n 1 "$O/old-rt.log")
+  r=$(ag_try -)
+  st=$(on 'grep -c -iE "systemctl stop|stop rustkube-agent-rt|stop the" /tmp/rk-try.out' 2>/dev/null)
+  if [ "$oa" != active ]; then case_line dual_old_layout_rt_refused INFO "the rc16-layout rt unit did not stay active ($oa): not exercised"
+  elif refused_any "$r" && [ "${st:-0}" -ge 1 ]; then case_line dual_old_layout_rt_refused PASS "active rc16-layout rt: refused before any write with a stop instruction ($r)"
+  else case_line dual_old_layout_rt_refused FAIL "active rc16-layout rt: $r; stop instruction lines: ${st:-0}; $(on 'head -c 300 /tmp/rk-try.out' | tr '\n' ' ')"; fi
+  on 'systemctl stop rustkube-agent-rt.service; rm -f /etc/systemd/system/rustkube-agent-rt.service /etc/rustkube/join-token; systemctl daemon-reload; rm -rf /root/rk16 /etc/rustkube/agent' >/dev/null 2>&1
+else case_line dual_old_layout_rt_refused INFO "no rc16 bytes given: not exercised"; fi
+# install.sh refused in both orders: binary, wrapper, config and units byte-identical
+snap_files() { on 'set +e; for f in $(ls -d /usr/local/bin/rustkube* /etc/rustkube /etc/systemd/system/rustkube* 2>/dev/null); do find "$f" \( -type f -o -type l \) 2>/dev/null; done | LC_ALL=C sort -u | while read -r f; do
+    if [ -L "$f" ]; then echo "$f -> $(readlink "$f")"; else echo "$f $(sha256sum <"$f" | cut -c1-16) $(stat -c %a "$f")"; fi; done'; }
+ISH="$B/install.sh"
+if [ -s "$ISH" ]; then
+  install -D -m 0644 "$ISH" "$R/root/rk-install.sh"; cp "$B/rustkube" "$R/root/rk-new-rustkube"; printf 'x' >>"$R/root/rk-new-rustkube"; chmod 0755 "$R/root/rk-new-rustkube"
+  sed -i '/^pod-network-backend:/d' "$R/etc/rustkube/config.yaml"   # refusal trigger: the voter config lacks explicit host-gw
+  s0=$(snap_files)
+  on "sh /root/rk-install.sh --binary /root/rk-new-rustkube --join $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --no-start" >"$O/install-sh-voter-first.log" 2>&1; irc=$?
+  s1=$(snap_files); restore_cfg
+  [ "$irc" != 0 ] && [ "$s0" = "$s1" ] && case_line dual_install_sh_voter_first_identical PASS "install.sh agent next to a voter without explicit host-gw: rc=$irc, binary/wrapper/config/units identical ($(wc -l <<<"$s0") files)" \
+    || case_line dual_install_sh_voter_first_identical FAIL "rc=$irc; changed: $(diff <(echo "$s0") <(echo "$s1") | grep '^[<>]' | head -6 | tr '\n' ' '); $(tail -c 200 "$O/install-sh-voter-first.log" | tr '\n' ' ')"
+  on 'rm -rf /etc/rustkube/agent' >/dev/null 2>&1
+else case_line dual_install_sh_voter_first_identical INFO "no install.sh in the kit: not exercised"; fi
 [ "$vbad" = 0 ] && case_line dual_vxlan_colocation_refused PASS "refused before any write with a host-gw hint, both orders: $vx" \
   || case_line dual_vxlan_colocation_refused FAIL "$vbad/4 not refused-with-host-gw-hint: $vx"
 on 'systemctl is-active rustkube.service' >/dev/null 2>&1 && kc get --raw /readyz >/dev/null 2>&1 || die "the live server was disturbed by the refusal probes"
@@ -337,6 +406,18 @@ on "rustkube uninstall --role all --keep-data -o json" >"$O/uninstall-role-all.j
 left=$(left_state)
 if [ "$arc" = 0 ] && [[ "$left" == "$CLEAN"* ]]; then case_line dual_role_all_keep_data PASS "rc=0; $left"
 else case_line dual_role_all_keep_data FAIL "rc=$arc; $left; $(tail -c 300 "$O/uninstall-role-all.json" | tr '\n' ' ')"; fi
+if [ -s "$ISH" ]; then
+  log "[6b] install.sh agent first, then install.sh server refused (agent env lacks explicit host-gw): nothing changes"
+  install -d -m 0755 "$R/etc/rustkube/agent"; printf 'RUSTKUBE_AGENT_ARGS="--node-ip %s"\n' "$IP" >"$R/etc/rustkube/agent/agent.env"
+  on "sh /root/rk-install.sh --binary /usr/local/bin/rustkube --join $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --no-start" >"$O/install-sh-agent.log" 2>&1; airc=$?
+  s0=$(snap_files)
+  on "sh /root/rk-install.sh --binary /root/rk-new-rustkube --no-start" >"$O/install-sh-agent-first.log" 2>&1; irc=$?
+  s1=$(snap_files)
+  if [ "$airc" != 0 ]; then case_line dual_install_sh_agent_first_identical INFO "install.sh agent install itself failed (rc=$airc): $(tail -c 200 "$O/install-sh-agent.log" | tr '\n' ' ')"
+  elif [ "$irc" != 0 ] && [ "$s0" = "$s1" ]; then case_line dual_install_sh_agent_first_identical PASS "install.sh server next to an install.sh agent: rc=$irc, binary/wrapper/config/units identical ($(wc -l <<<"$s0") files)"
+  else case_line dual_install_sh_agent_first_identical FAIL "rc=$irc; changed: $(diff <(echo "$s0") <(echo "$s1") | grep '^[<>]' | head -6 | tr '\n' ' '); $(tail -c 200 "$O/install-sh-agent-first.log" | tr '\n' ' ')"; fi
+  on "rustkube uninstall --role all --keep-data -o json" >"$O/uninstall-after-install-sh.json" 2>&1 || true
+else case_line dual_install_sh_agent_first_identical INFO "no install.sh in the kit: not exercised"; fi
 reboot_node() {
   machinectl poweroff "$N" >/dev/null 2>&1 || true
   for _ in $(seq 1 90); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done

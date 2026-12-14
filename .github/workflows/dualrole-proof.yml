@@ -56,6 +56,7 @@ jobs:
           echo "### ${{ matrix.side }}: ${{ steps.p.outputs.commit }} -> $got" >> "$GITHUB_STEP_SUMMARY"
           if [ -n "$want" ] && [ "$got" != "$want" ]; then echo "NOT REPRODUCIBLE: built $got, want $want"; exit 1; fi
           echo "$got  rustkube" > ../kit/SHA256SUMS
+          cp install/install.sh ../kit/install.sh 2>/dev/null || echo "no install/install.sh at this commit"
       - uses: actions/upload-artifact@v4
         with:
           name: rk-dual-${{ matrix.side }}
@@ -81,17 +82,22 @@ jobs:
         with:
           name: rk-dual-${{ matrix.side }}
           path: dl
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-dual-neg
+          path: dl16
       - name: Bytes
         run: |
           set -euo pipefail
-          (cd dl && sha256sum -c SHA256SUMS)
-          mkdir -p "$RUNNER_TEMP/b1"; install -m 0755 dl/rustkube "$RUNNER_TEMP/b1/"
+          (cd dl && sha256sum -c SHA256SUMS); (cd dl16 && sha256sum -c SHA256SUMS)
+          mkdir -p "$RUNNER_TEMP/b1" "$RUNNER_TEMP/b16"; install -m 0755 dl/rustkube "$RUNNER_TEMP/b1/"; install -m 0755 dl16/rustkube "$RUNNER_TEMP/b16/"
+          [ -s dl/install.sh ] && install -m 0644 dl/install.sh "$RUNNER_TEMP/b1/install.sh" || true
       - name: CPU_PREFLIGHT (runner root)
         run: grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo tee /sys/fs/cgroup/cgroup.subtree_control
       - name: Dual-role host cases (root)
         run: |
           set +e -uo pipefail
-          sudo bash wf/.github/dualrole-proof/dualrole.sh "$RUNNER_TEMP/b1" "$PWD/out"
+          sudo bash wf/.github/dualrole-proof/dualrole.sh "$RUNNER_TEMP/b1" "$PWD/out" "$RUNNER_TEMP/b16"
           rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
           { echo "### dualrole ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
