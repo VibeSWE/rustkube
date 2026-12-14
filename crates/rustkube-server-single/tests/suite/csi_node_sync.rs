@@ -712,14 +712,11 @@ async fn worker_reconciles_its_builtin_entry_across_restarts() {
     assert!(ready.driver().is_some(), "{ready:?}");
     let failed = LocalCsi::Failed(Arc::from("K3s local-path storage exists"));
     let node_client = Box::pin(join_worker(&handle, &remote, WORKER)).await;
-    let _plugin = install_plugin(
-        &data.join("plugins"),
-        &plugins_registry_dir(&kubelet_root),
-        DRV,
-        WORKER,
-        0,
-        &[],
-    );
+    // Installed before the first boot (its socket is found by every boot's
+    // initial scan).
+    let reg_dir = plugins_registry_dir(&kubelet_root);
+    std::fs::create_dir_all(&reg_dir).unwrap();
+    let _plugin = install_plugin(&data.join("plugins"), &reg_dir, DRV, WORKER, 0, &[]);
     let boots = [
         ready.clone(),
         LocalCsi::Disabled,
