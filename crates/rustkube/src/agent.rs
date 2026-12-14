@@ -109,7 +109,6 @@ use rk_client_api::{
 use rk_client_remote::{
     CaTrust, ClientAuth, ClientCertSource, ClientCertValidator, RemoteClient, RemoteClientConfig,
 };
-use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::csr::CsrObj;
 use rk_controller_manager::resource::Kube;
 use rk_informer::{SharedInformerFactory, ShutdownController, ShutdownSignal};
@@ -2478,12 +2477,16 @@ impl AgentKubelet {
                     || (cni_conf_dir.clone(), vec![cni_bin_dir.clone()]),
                     |p| (p.conf_dir.clone(), p.bin_dirs.clone()),
                 );
-                let mut network = CniNetwork::new(CniRuntime::new(CniRuntimeConfig {
+                // The runtime exists only once the search path `rustkube
+                // uninstall`'s DELs use is durable: a failure fails startup,
+                // before any ADD (F-322).
+                let cni_rt = rustkube_server_single::node_cni_settings::recorded_runtime(
+                    &cfg.data_dir,
                     conf_dir,
                     bin_dirs,
-                    state_dir: cfg.data_dir.join("cni"),
-                    ..CniRuntimeConfig::default()
-                }));
+                )
+                .map_err(agent_err)?;
+                let mut network = CniNetwork::new(cni_rt);
                 // F-158: no CNI ADD before the default network's first
                 // ownership pass ([`default_network::add_gate`]).
                 let add_gate = default_network::add_gate(cfg, net);
