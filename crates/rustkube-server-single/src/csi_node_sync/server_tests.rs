@@ -765,15 +765,19 @@ impl<C: RkClient + Clone + Send + Sync + 'static> RkClient for Racing<C> {
     }
 }
 
-/// What the plugin watcher does with a candidate: the hook, then (on
-/// success) the commit into the registry.
+/// What the plugin watcher does with a candidate: the hook, then on
+/// success the commit into the registry, on failure the unregistration of
+/// the name (F-321 r9, upstream `unregisterDriver`).
 async fn register(
     sync: &TestSync,
     registry: &CsiPluginRegistry,
     d: &RegisteredCsiDriver,
 ) -> Result<(), Status> {
     let d = Arc::new(d.clone());
-    sync.before_commit(Arc::clone(&d)).await?;
+    if let Err(e) = sync.before_commit(Arc::clone(&d)).await {
+        let _removed = registry.deregister(&d.name, None);
+        return Err(e);
+    }
     registry.register_arc(d);
     Ok(())
 }
@@ -1780,11 +1784,13 @@ async fn r5_5_a_late_write_of_a_previous_process_is_reconciled() {
     handle.shutdown().await.unwrap();
 }
 
-/// F-321-A2-4-R5-6: a replacement published by the hook whose registration
-/// the watcher rolls back (notification failure) is replaced again by the
-/// restored registration on both objects by the next pass.
+/// F-321-A2-4-R5-6, end state changed by the r9 ruling (upstream
+/// `DeRegisterPlugin(name)` on a failed notification drops the earlier
+/// registration too): a replacement published by the hook whose
+/// notification fails is unregistered with its predecessor, and the next
+/// pass removes the driver from both objects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r5_6_a_rolled_back_replacement_converges_to_the_restored_driver() {
+async fn r5_6_a_failed_notification_unregisters_the_replaced_driver() {
     const X: &str = "x.csi.example.com";
     let dir = TempDir::new().unwrap();
     let (handle, remote, _faults, registry, sync) = Box::pin(converged_with_y(dir.path())).await;
@@ -1807,14 +1813,13 @@ async fn r5_6_a_rolled_back_replacement_converges_to_the_restored_driver() {
     sync.before_commit(Arc::clone(&two))
         .await
         .expect("x-2 published");
-    let prev = registry.register_arc(Arc::clone(&two));
-    assert!(registry.rollback(&two, prev), "notification failed");
+    let _prev = registry.register_arc(Arc::clone(&two));
+    assert!(registry.deregister(X, None), "notification failed");
     let _errors = Box::pin(sync.pass()).await;
     Box::pin(assert_converged(r, NODE, &registry, &[BUILTIN])).await;
-    assert_eq!(
-        registry.get(X).map(|d| d.node_id.clone()).as_deref(),
-        Some("x-1")
-    );
+    assert!(registry.get(X).is_none());
+    assert!(!names(&csi_node(r).await.unwrap()).contains(X));
+    assert!(!node_ids(&node(r).await.unwrap()).contains_key(X));
 
     handle.shutdown().await.unwrap();
 }
@@ -2107,6 +2112,8 @@ async fn r6_1_a_partial_registration_before_the_scan_leaves_no_nodeid() {
         .await
         .expect_err("the CSINode write fails");
     assert!(st.is_transient(), "{st:?}");
+    // What the watcher does with a failed registration (F-321 r9).
+    assert!(!registry.deregister(X, None));
     assert!(
         node_ids(&node(r).await.unwrap()).contains_key(X),
         "the Node step wrote the nodeID"
@@ -2176,6 +2183,8 @@ async fn a2_3_a_refused_re_registration_after_restart_is_unpublished() {
     let refused = Arc::new(registered(X, &"x".repeat(300), None, &[]));
     let st = sync.before_commit(refused).await.expect_err("refused");
     assert!(!st.is_transient(), "{st:?}");
+    // What the watcher does with a failed registration (F-321 r9).
+    assert!(!registry.deregister(X, None));
     let _errors = Box::pin(sync.pass()).await;
     assert!(!registry.initial_scan_complete());
     assert!(!node_ids(&node(r).await.unwrap()).contains_key(X));
@@ -2625,8 +2634,8 @@ async fn r7_3_a_a_rollback_before_the_first_write_discards_the_stale_pass() {
 }
 
 /// F-321-A2-4-R7-4: before the initial scan, a registration the hook
-/// published whose `NotifyRegistrationStatus` then fails (the watcher rolls
-/// it back; upstream deregisters) is unpublished from both objects by the
+/// published whose `NotifyRegistrationStatus` then fails (the watcher
+/// unregisters the name, as upstream) is unpublished from both objects by the
 /// next passes; a driver not scanned yet stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r7_4_a_a_failed_notification_unpublishes_before_the_scan() {
@@ -2652,11 +2661,13 @@ async fn pre_scan_withdrawal_unpublishes(deregister: bool) {
     sync.before_commit(Arc::clone(&x))
         .await
         .expect("x published");
-    let replaced = registry.register_arc(Arc::clone(&x));
+    let _replaced = registry.register_arc(Arc::clone(&x));
     if deregister {
-        assert!(registry.deregister(X, None));
+        // Its socket removed.
+        assert!(registry.deregister(X, Some(&x.registration_socket)));
     } else {
-        assert!(registry.rollback(&x, replaced));
+        // F-321 r9: a failed notification unregisters the name.
+        assert!(registry.deregister(X, None));
     }
     pass_ok(&sync).await;
     pass_ok(&sync).await;
