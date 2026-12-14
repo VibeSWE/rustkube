@@ -27,22 +27,38 @@ case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 R=/var/lib/rkadm; KC=$R/admin.kubeconfig; WL=$O/webhook.jsonl; NS=rk-adm; PORT=18443
 RK_PID=; WH_PID=
-cleanup() { rc=$?; [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; [ -n "$WH_PID" ] && kill "$WH_PID" 2>/dev/null; wait 2>/dev/null; exit $rc; }
+cleanup() { rc=$?; [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; [ -n "$WH_PID" ] && kill "$WH_PID" 2>/dev/null; wait 2>/dev/null
+  [ "$SIDE" = kind ] && kind delete cluster --name rkadm >/dev/null 2>&1; exit $rc; }
 trap cleanup EXIT
 trap 'echo "$(date -u +%FT%TZ) ERR rc=$? line $LINENO: $BASH_COMMAND" | tee -a "$O/proof.log" >&2' ERR
 k() { kubectl --kubeconfig "$KC" --request-timeout=20s "$@"; }
-log "[0] $SIDE rustkube $(sha256sum "$B/rustkube" | cut -c1-64)"
+if [ "$SIDE" = kind ]; then log "[0] kind oracle: upstream v1.37.3 kube-apiserver (kind node image built from the release artifacts)"
+else log "[0] $SIDE rustkube $(sha256sum "$B/rustkube" | cut -c1-64)"; fi
 rm -rf "$R"; mkdir -p "$R"
 KV=v1.37.3; curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/$KV/bin/linux/amd64/kubectl"
 echo "$(curl -fsSL "https://dl.k8s.io/release/$KV/bin/linux/amd64/kubectl.sha256")  /usr/local/bin/kubectl" | sha256sum -c --quiet - || die "kubectl sha"
 chmod 0755 /usr/local/bin/kubectl; kubectl version --client -o json | python3 -c 'import json,sys; print("kubectl", json.load(sys.stdin)["clientVersion"]["gitVersion"])' | tee -a "$O/proof.log"
+if [ "$SIDE" = kind ]; then
+  # Oracle leg: the same cases against upstream v1.37.3 (single-node kind). Pinned kind binary; node image built from the
+  # official release artifacts (no prebuilt kindest/node exists for the exact patch), as tools/e2e-extended does.
+  KIND_VER=v0.33.0; KIND_SHA256=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  curl -fsSLo /usr/local/bin/kind "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VER/kind-linux-amd64"
+  echo "$KIND_SHA256  /usr/local/bin/kind" | sha256sum -c --quiet - || die "kind sha"; chmod 0755 /usr/local/bin/kind
+  kind build node-image --type release "$KV" --image "rk-adm/kind-node:$KV" >"$O/kind-node-image.log" 2>&1 || { tail -30 "$O/kind-node-image.log"; die "kind node image"; }
+  kind create cluster --name rkadm --image "rk-adm/kind-node:$KV" --kubeconfig "$KC" --wait 5m >"$O/kind-create.log" 2>&1 || { tail -30 "$O/kind-create.log"; die "kind create"; }
+  k get --raw=/readyz >/dev/null || die "kind apiserver never ready"
+  k version -o json >"$O/kind-version.json" 2>&1 || true
+else
 "$B/rustkube-server-single" server --single-node --fake-runtime --no-metrics --no-proxy --bind-addr 127.0.0.1:6443 \
   --advertise-host 127.0.0.1 --node-name rkadm-node --data-dir "$R/data" --kubeconfig "$KC" >"$O/rk.log" 2>&1 & RK_PID=$!
 for _ in $(seq 1 180); do kill -0 "$RK_PID" 2>/dev/null || die "server exited"; [ -s "$KC" ] && k get --raw=/readyz >/dev/null 2>&1 && break; sleep 1; done
 k get --raw=/readyz >/dev/null || die "server never ready"
+fi
 # The webhook listens on the runner's primary non-loopback address: the apiserver never dials loopback, link-local,
 # unspecified, broadcast or multicast webhook destinations (webhook/client.rs check_destination; both sides).
 WH_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<NF;i++) if ($i=="src") print $(i+1)}' | head -n 1)
+# kind's apiserver runs in a container on the "kind" docker network: the webhook binds the host's address on that bridge
+if [ "$SIDE" = kind ]; then WH_IP=$(docker network inspect kind -f '{{range .IPAM.Config}}{{if .Gateway}}{{.Gateway}} {{end}}{{end}}' | tr ' ' '\n' | grep -E '^[0-9.]+$' | head -n 1); fi
 [[ "$WH_IP" =~ ^[0-9.]+$ ]] && [[ "$WH_IP" != 127.* ]] || die "no non-loopback IPv4 for the webhook ($WH_IP)"
 # A CA plus a CA:FALSE serverAuth leaf: rustls/webpki refuses a CA certificate used as the end entity (r4 run 49246879220:
 # CaUsedAsEndEntity on both sides).
@@ -356,7 +372,8 @@ log "[r5] admission-options r5: orphan-last-finalizer delete (dry / RV-pinned / 
 # Upstream reference (k8s.io/apiserver registry/generic/registry/store.go Delete, as read for this harness): an object whose
 # only finalizer is "orphan" deleted with Background takes the errDeleteNow path: deleteValidation (= mutating + validating
 # admission on DELETE) runs once inside the update attempt; a dry run returns right there (ONE review per hook); a live
-# delete runs it again inside Storage.Delete (two per hook). A pending-graceful retry returns before any deleteValidation.
+# unpinned delete runs it again inside Storage.Delete (two per hook); an RV-pinned one conflicts first (one review, 409).
+# A pending-graceful retry returns before any deleteValidation. The kind leg (SIDE=kind) is the upstream oracle.
 revs() { # mark name -> "<validating> <mutating> dry=[...] held=<n>" DELETE reviews after mark
   python3 -I - "$WL" "$1" "$2" <<'PY'
 import json, sys
@@ -395,16 +412,16 @@ why="before: $g0; dryRun=All Background -> rc=$rc body $(bsum "$out"); reviews v
 m=$(mark); rc=0; out=$(drc "$CMP/rk-orph" "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"propagationPolicy\":\"Background\",\"preconditions\":{\"resourceVersion\":\"$rv0\"}}") || rc=$?
 sleep 1; r=$(revs "$m" rk-orph); g2=$(getm "$CMP/rk-orph"); echo "orphan pinned: rc=$rc $out" >>"$O/evidence.txt"
 why="preconditions.resourceVersion=$rv0 Background -> rc=$rc body $(bsum "$out"); reviews v/m: $r; GET after: $g2"
-[ "$rc" = 0 ] && [ "$g2" = gone ] && case_line orphan_last_rv_pinned_live_deletes PASS "$why" \
-  || case_line orphan_last_rv_pinned_live_deletes FAIL "$why (want 200 and the object gone: the errDeleteNow path writes nothing before the pinned delete)"
-rp=$r
+# coordinator ruling (audit2 R4-01 reading of upstream): the precondition is replaced by the unfilled output's empty RV, so the
+# request conflicts before the removal admission: exactly 1 review per hook, 409, the object still present
+[ "$rc" != 0 ] && grep -qiE 'conflict|409' <<<"$out" && [[ "$r" == "1 1 "* ]] && [ "$g2" != gone ] && case_line orphan_last_rv_pinned_live_conflicts PASS "$why" \
+  || case_line orphan_last_rv_pinned_live_conflicts FAIL "$why (want 409 Conflict after exactly 1 review per hook, the object still present)"
 orph_cm rk-orph2 | k apply -f - >/dev/null 2>>"$O/ops.err" || true
 m=$(mark); rc=0; out=$(drc "$CMP/rk-orph2" '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}') || rc=$?
 sleep 1; r=$(revs "$m" rk-orph2); g3=$(getm "$CMP/rk-orph2"); echo "orphan unpinned: rc=$rc $out" >>"$O/evidence.txt"
 why="unpinned Background -> rc=$rc body $(bsum "$out"); reviews v/m: $r; GET after: $g3"
-[ "$rc" = 0 ] && [ "$g3" = gone ] && case_line orphan_last_unpinned_live_deletes PASS "$why" \
-  || case_line orphan_last_unpinned_live_deletes FAIL "$why (want 200 and the object gone)"
-echo "CASE orphan_last_live_review_counts_info INFO live reviews v/m: pinned ${rp%% dry*}, unpinned ${r%% dry*} (upstream as read: 2 2 = update attempt + Storage.Delete; live body upstream: Status Success with details, ConfigMap ReturnDeletedObject=false)" | tee -a "$O/cases.txt"
+[ "$rc" = 0 ] && [[ "$r" == "2 2 "* ]] && [ "$g3" = gone ] && case_line orphan_last_unpinned_live_deletes PASS "$why" \
+  || case_line orphan_last_unpinned_live_deletes FAIL "$why (want 200, exactly 2 reviews per hook = update attempt + Storage.Delete, the object gone)"
 
 # (b) Namespace first-delete retry that changes nothing: B commits the first delete while A is held; A, B and GET agree
 k apply -f - >/dev/null 2>>"$O/ops.err" <<'EOF' || log "r5 ns apply failed"
