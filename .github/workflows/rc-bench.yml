@@ -114,6 +114,12 @@ jobs:
           . wf/.github/rc-bench/params.env
           ST=/tmp/rkvenue; sudo rm -rf "$ST"; mkdir -p "$ST"
           git -C rc archive "$RC_COMMIT" tools | tar -x -C "$ST"
+          # Venue-only adaptation (no product or measurement change): the RC tree's 3-node nspawn venue hardcodes the
+          # gboat metadata resolver 169.254.169.254 for the nodes, which does not exist on GHA (setup failed with
+          # "egress 000"). Point the staged copy at public resolvers, as conformance does with RK_NSPAWN_DNS.
+          NS=$ST/tools/bench-vs-k3s-baseline/venue/nspawn-setup.sh
+          grep -q 'DNS=169.254.169.254' "$NS" && sed -i 's/DNS=169\.254\.169\.254/DNS=1.1.1.1\\nDNS=8.8.8.8/' "$NS"
+          grep -n 'DNS=' "$NS"
           V=$ST/tools/bench-vs-k3s-baseline/venue
           [ -f "$V/run-venue.sh" ] || { echo "RC tree lacks the venue driver"; exit 1; }
           TOOLS_COMMIT=$RC_COMMIT; VM_TYPE=gha-ubuntu-24-04; SERVER_ENV=
