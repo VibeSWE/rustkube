@@ -3,7 +3,9 @@
 options) as one JSON line and always allows. Usage: echo_webhook.py <port> <cert> <key> <log.jsonl> [<slow-file>]
 The apiserver appends ?timeout=<n>s to the URL: the hook name is the path without the query (r4 run 49253939669 logged
 "mutating?timeout=10s", so no case matched). r4 races: the FIRST validating review of a name listed in <slow-file> (re-read per request) is held for 6 s; an entry
-"<name>@<n>" holds the n-th validating review of that name instead (r5: pause a DELETE in its removal review)."""
+"<name>@<n>" holds the n-th validating review of that name instead (r5: pause a DELETE in its removal review).
+r7: an entry "<name>!<n>" DENIES (403) the n-th validating review of that name; every record also logs the
+oldObject's metadata.finalizers ("oldFinalizers") so a case can see which stored object an admission review got."""
 import json, os, ssl, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -18,11 +20,17 @@ class H(BaseHTTPRequestHandler):
         req = rev.get("request", {})
         rec = {"hook": self.path.split("?", 1)[0].strip("/"), "operation": req.get("operation"), "name": req.get("name"),
                "namespace": req.get("namespace"), "dryRun": req.get("dryRun"), "options": req.get("options"),
-               "oldUid": ((req.get("oldObject") or {}).get("metadata") or {}).get("uid"), "t": time.time()}
-        hold = False
+               "oldUid": ((req.get("oldObject") or {}).get("metadata") or {}).get("uid"), "t": time.time(),
+               "oldFinalizers": ((req.get("oldObject") or {}).get("metadata") or {}).get("finalizers")}
+        hold = deny = False
         if slowp and self.path.split("?", 1)[0].strip("/") == "validating" and os.path.exists(slowp):
-            want = {}   # name -> None (the first review while listed, as in r4) | n (the n-th review of that name)
+            want, denyn = {}, {}   # want: name -> None (the first review while listed, as in r4) | n (the n-th review)
             for e in open(slowp).read().split():
+                if "!" in e:
+                    n, _, k = e.partition("!")
+                    if k.isdigit():
+                        denyn[n] = int(k)
+                    continue
                 n, _, k = e.partition("@")
                 want[n] = int(k) if k.isdigit() else None
             with lock:
@@ -30,13 +38,16 @@ class H(BaseHTTPRequestHandler):
                 seen[nm] = seen.get(nm, 0) + 1
                 if nm in want and nm not in held and (want[nm] is None or seen[nm] == want[nm]):
                     held.add(nm); hold = True
+                deny = denyn.get(nm) == seen[nm]
         rec["held"] = hold
+        rec["denied"] = deny
         if hold:
             time.sleep(6)
         with open(logp, "a") as f:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
         out = json.dumps({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
-                          "response": {"uid": req.get("uid"), "allowed": True}}).encode()
+                          "response": {"uid": req.get("uid"), "allowed": not deny} | ({} if not deny else
+                                       {"status": {"code": 403, "reason": "Forbidden", "message": "rk-adm r7 deny review %d" % seen.get(req.get("name"), 0)}})}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))

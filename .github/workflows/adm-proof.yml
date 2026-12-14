@@ -5,7 +5,7 @@
 name: adm-proof
 on:
   push:
-    branches: ["t3/adm-proof-gha", "t3/adm-proof-gha-r3", "t3/adm-proof-gha-r4", "t3/adm-proof-gha-r5", "t3/adm-proof-gha-r6"]
+    branches: ["t3/adm-proof-gha", "t3/adm-proof-gha-r3", "t3/adm-proof-gha-r4", "t3/adm-proof-gha-r5", "t3/adm-proof-gha-r6", "t3/admission-proof-gha-r7"]
 permissions:
   contents: read
 concurrency:
@@ -119,7 +119,7 @@ jobs:
           path: out
           retention-days: 14
   verdict:
-    needs: proof
+    needs: [proof, oracle]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -130,19 +130,20 @@ jobs:
       - name: Pair verdict
         run: |
           set -uo pipefail
-          python3 -I - res/adm-proof-neg/cases.txt res/adm-proof-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/adm-proof-neg/cases.txt res/adm-proof-pos/cases.txt res/adm-proof-kind/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
-          def load(p):
+          def load(p, info=False):
+              # counted lines are PASS|FAIL only: INFO / NOT_COVERED lines never enter the pair verdict (r7)
               d = {}
               try:
                   for l in open(p):
-                      f = l.split(None, 3)
-                      if len(f) >= 3 and f[0] == "CASE":
-                          d[f[1]] = f[2]
+                      f = l.rstrip("\n").split(None, 3)
+                      if len(f) >= 3 and f[0] == "CASE" and ((f[2] == "INFO") if info else (f[2] in ("PASS", "FAIL"))):
+                          d[f[1]] = f[3] if info and len(f) > 3 else f[2]
               except OSError:
                   pass
               return d
-          neg, pos = load(sys.argv[1]), load(sys.argv[2])
+          neg, pos, kind = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
           print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):
@@ -150,5 +151,12 @@ jobs:
               v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
               bad += p != "PASS"
               print(f"| {c} | {n} | {p} | {v} |")
+          # upstream reference (reported only): kind's result per counted case, then every INFO line on pos vs kind
+          print("\n| case | kind (upstream v1.37.3) | pos |\n|---|---|---|")
+          for c in sorted(set(kind) | set(pos)):
+              print(f"| {c} | {kind.get(c, '-')} | {pos.get(c, '-')} |")
+          ik, ip = load(sys.argv[3], True), load(sys.argv[2], True)
+          for c in sorted(set(ik) | set(ip)):
+              print(f"\n{c}\n- kind: {ik.get(c, '-')[:400]}\n- pos:  {ip.get(c, '-')[:400]}")
           sys.exit(1 if bad or not pos else 0)
           PY

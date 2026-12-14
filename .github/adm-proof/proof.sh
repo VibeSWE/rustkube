@@ -628,6 +628,145 @@ why="Widget unpinned Background -> rc=$rc body $(bsum "$out"); reviews v/m: $r; 
   || case_line cr_orphan_last_unpinned_live_deletes FAIL "$why (want 200, exactly 2 reviews per hook, the object gone)"
 k patch widget rk-w-orph -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
 
+# ---- r7 held cases (coordinator 2026-12-14: r7 rewrites the delete path as ONE driver for typed and CR deletes,
+# mirroring upstream GuaranteedUpdate; audit2 on r6). The kind leg is the reference for every status code and review count.
+rawreq() { # METHOD path body outfile -> prints the HTTP status (000 on a client error); the full body goes to outfile
+  k config view --raw --minify -o json >"$R/kc.json" 2>/dev/null || true
+  python3 -I - "$R/kc.json" "$1" "$2" "$3" "$4" "$R" <<'PY' || echo 000
+import base64, http.client, json, os, ssl, sys, urllib.parse
+kc, meth, path, body, outp, tmp = sys.argv[1:7]
+c = json.load(open(kc)); cl = c["clusters"][0]["cluster"]; u = c["users"][0]["user"]
+ctx = ssl.create_default_context()
+if cl.get("insecure-skip-tls-verify"):
+    ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+elif cl.get("certificate-authority-data"):
+    ca = os.path.join(tmp, "rr-ca.crt"); open(ca, "wb").write(base64.b64decode(cl["certificate-authority-data"])); ctx.load_verify_locations(ca)
+elif cl.get("certificate-authority"):
+    ctx.load_verify_locations(cl["certificate-authority"])
+if cl.get("tls-server-name"):
+    ctx.check_hostname = False
+hdr = {"Content-Type": "application/json", "Accept": "application/json"}
+if u.get("client-certificate-data"):
+    cf, kf = os.path.join(tmp, "rr-c.crt"), os.path.join(tmp, "rr-c.key")
+    open(cf, "wb").write(base64.b64decode(u["client-certificate-data"])); open(kf, "wb").write(base64.b64decode(u["client-key-data"]))
+    os.chmod(kf, 0o600); ctx.load_cert_chain(cf, kf)
+elif u.get("client-certificate"):
+    ctx.load_cert_chain(u["client-certificate"], u["client-key"])
+if u.get("token"):
+    hdr["Authorization"] = "Bearer " + u["token"]
+p = urllib.parse.urlparse(cl["server"])
+conn = http.client.HTTPSConnection(p.hostname, p.port or 443, context=ctx, timeout=30)
+conn.request(meth, path, body=body.encode() if body else None, headers=hdr)
+r = conn.getresponse(); data = r.read()
+open(outp, "wb").write(data); print(r.status)
+PY
+}
+sbody() { # Status/object JSON file -> one line (code reason details message | kind + keys)
+  python3 -I -c 'import json,sys
+try: d = json.load(open(sys.argv[1]))
+except (ValueError, OSError) as e: print("unreadable:", e); sys.exit()
+if d.get("kind") == "Status":
+    print("Status code=%s reason=%s details=%s message=%s" % (d.get("code"), d.get("reason"), json.dumps(d.get("details"), sort_keys=True), d.get("message")))
+else:
+    print("kind=%s keys=%s" % (d.get("kind"), ",".join(sorted(d))))' "$1"; }
+rv_of() { fld rv "$(getm "$1")"; }
+plain_w() { printf 'apiVersion: rkadm.example.com/v1\nkind: Widget\nmetadata: {name: %s, namespace: %s%s}\nspec: {k: v}\n' "$1" "$NS" "${2:+, finalizers: [$2]}"; }
+log "[r7] typed+CR delete driver: pinned vs concurrent delete, removal-review object, dry-run body, cleared orphan + 3rd-review denial, pinned 409 Status"
+
+# (r6-ask 1) an RV-pinned delete held in its first review while B deletes the object: A -> 404 (not 409), typed and CR
+r7_pin404() { # id path name create-cmd...
+  local id=$1 path=$2 name=$3; shift 3
+  "$@" | k apply -f - >/dev/null 2>>"$O/ops.err" || log "$name apply failed"
+  local rv0 m acode bout brc after
+  rv0=$(rv_of "$path"); m=$(mark); echo "$name" >>"$R/slow.txt"
+  ( rawreq DELETE "$path" "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"preconditions\":{\"resourceVersion\":\"$rv0\"}}" "$O/$id-A.json" >"$R/$id-A.code" ) &
+  local apid=$!; sleep 1.5
+  brc=0; bout=$(drc "$path" '{"kind":"DeleteOptions","apiVersion":"v1"}') || brc=$?
+  wait "$apid" || true; acode=$(cat "$R/$id-A.code" 2>/dev/null || echo "?"); sleep 1; after=$(getm "$path")
+  local why; why="A (pinned rv=$rv0, held) -> $acode $(sbody "$O/$id-A.json"); B -> $(cls "$brc" "$bout"); after: $after; reviews v/m $(revs "$m" "$name")"
+  if [ "$acode" = 404 ] && [ "$brc" = 0 ] && [ "$after" = gone ]; then case_line "$id" PASS "$why"
+  else case_line "$id" FAIL "$why (want A 404 NotFound, not 409; B 200; gone)"; fi
+  echo "$id: $why" >>"$O/evidence.txt"; }
+r7_pin404 r7_pinned_concurrent_delete_404_cm "$CMP/rk-r7-pin-cm" rk-r7-pin-cm cm rk-r7-pin-cm v1
+r7_pin404 r7_pinned_concurrent_delete_404_cr "$WDP/rk-r7-pin-w" rk-r7-pin-w plain_w rk-r7-pin-w
+
+# (r6-ask 2) a Widget whose only finalizer is orphan, unpinned Background delete: the update attempt strips orphan in
+# memory only, so the REMOVAL review (the last DELETE review per hook) must see the STORED object, still [orphan]
+# (upstream: etcd3 Delete hands the current stored object to deleteValidation)
+plain_w rk-r7-orphfin orphan | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r7-orphfin apply failed"
+m=$(mark); rc=0; out=$(drc "$WDP/rk-r7-orphfin" '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}') || rc=$?
+sleep 1; after=$(getm "$WDP/rk-r7-orphfin")
+seq7=$(python3 -I - "$WL" "$m" rk-r7-orphfin <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]).read().splitlines()[int(sys.argv[2]):] if l.strip()]
+recs = [r for r in recs if r["name"] == sys.argv[3] and r["operation"] == "DELETE"]
+last = {}
+for r in recs:
+    last[r["hook"]] = r.get("oldFinalizers")
+ok = all(last.get(h) == ["orphan"] for h in ("validating", "mutating"))
+print("ok" if ok else "bad", "seq=" + ";".join("%s:%s" % (r["hook"][0], ",".join(r.get("oldFinalizers") or []) or "-") for r in recs))
+PY
+)
+why="unpinned Background -> rc=$rc $(bsum "$out"); oldObject finalizers per DELETE review (v/m in order): ${seq7#* }; after: $after"
+[ "$rc" = 0 ] && [ "${seq7%% *}" = ok ] && [ "$after" = gone ] && case_line r7_cr_orphan_removal_review_sees_stored_finalizers PASS "$why" \
+  || case_line r7_cr_orphan_removal_review_sees_stored_finalizers FAIL "$why (want 200, the last review per hook with oldObject finalizers [orphan], gone)"
+echo "CASE r7_cr_orphan_removal_reviews_info INFO reviews v/m $(revs "$m" rk-r7-orphfin)" | tee -a "$O/cases.txt"
+
+# (r6-ask 3) dryRun=All DELETE of a finalizer-free Widget: the body is the empty {apiVersion, kind} object, nothing changes
+plain_w rk-r7-dry | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r7-dry apply failed"
+g0=$(getm "$WDP/rk-r7-dry"); m=$(mark)
+dcode=$(rawreq DELETE "$WDP/rk-r7-dry" '{"kind":"DeleteOptions","apiVersion":"v1","dryRun":["All"]}' "$O/r7-dry.json")
+sleep 1; g1=$(getm "$WDP/rk-r7-dry")
+dshape=$(python3 -I -c 'import json,sys
+try: d = json.load(open(sys.argv[1]))
+except (ValueError, OSError): print("bad unreadable"); sys.exit()
+keys = sorted(x for x in d if d[x] not in ({}, None, ""))
+print(("ok" if keys == ["apiVersion", "kind"] and d.get("kind") != "Status" else "bad"), json.dumps(d, sort_keys=True)[:240])' "$O/r7-dry.json")
+why="before $g0; dryRun=All DELETE -> $dcode body ${dshape#* }; reviews v/m $(revs "$m" rk-r7-dry); after $g1"
+[ "$dcode" = 200 ] && [ "${dshape%% *}" = ok ] && [ "$g0" != gone ] && [ "$g1" = "$g0" ] && case_line r7_cr_dryrun_delete_finalizer_free_empty_object PASS "$why" \
+  || case_line r7_cr_dryrun_delete_finalizer_free_empty_object FAIL "$why (want 200 with only {apiVersion, kind}, the Widget unchanged)"
+
+# (r7-ask 1) orphan-held Widget: A = unpinned Background DELETE held in its FIRST validating review; meanwhile a PATCH
+# clears the finalizers; the THIRD validating review is denied (upstream: update attempt, retried update attempt on the
+# cleared object, then Storage.Delete's removal review) -> the delete fails and the Widget is KEPT
+plain_w rk-r7-deny orphan | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r7-deny apply failed"
+m=$(mark); printf 'rk-r7-deny\nrk-r7-deny!3\n' >>"$R/slow.txt"
+( rawreq DELETE "$WDP/rk-r7-deny" '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}' "$O/r7-deny-A.json" >"$R/r7-deny-A.code" ) &
+apid=$!; sleep 1.5
+prc=0; k patch widget rk-r7-deny -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >"$O/r7-deny-patch.out" 2>&1 || prc=$?
+wait "$apid" || true; acode=$(cat "$R/r7-deny-A.code" 2>/dev/null || echo "?"); sleep 1; after=$(getm "$WDP/rk-r7-deny")
+nden=$(python3 -I -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]).read().splitlines()[int(sys.argv[2]):] if l.strip() and (lambda r: r["name"]=="rk-r7-deny" and r.get("denied"))(json.loads(l))))' "$WL" "$m")
+why="A held in review 1 -> $acode $(sbody "$O/r7-deny-A.json"); finalizer-clearing PATCH rc=$prc; denied reviews $nden; reviews v/m $(revs "$m" rk-r7-deny); after: $after"
+if [ "$prc" = 0 ] && [ "$after" != gone ] && [[ "$acode" != 2* ]]; then case_line r7_cr_orphan_cleared_third_review_denied_kept PASS "$why"
+else case_line r7_cr_orphan_cleared_third_review_denied_kept FAIL "$why (want the 3rd validating review denied, A non-2xx, the Widget kept)"; fi
+echo "CASE r7_cr_orphan_cleared_denied_info INFO A=$acode denied=$nden reviews v/m $(revs "$m" rk-r7-deny)" | tee -a "$O/cases.txt"
+k delete widget rk-r7-deny -n "$NS" --wait=false >/dev/null 2>&1 || true
+
+# (r7-ask 2) a Widget held by a NON-GC finalizer: A = DELETE pinned to the current rv, held in its first review; B
+# relabels it meanwhile; A's guaranteed update re-reads, the precondition fails -> 409 whose message carries the storage
+# key /registry/<group>/<plural>/<ns>/<name> (upstream StorageError invalid object); the Widget is kept, not terminating
+plain_w rk-r7-hold example.com/hold | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r7-hold apply failed"
+rv0=$(rv_of "$WDP/rk-r7-hold"); m=$(mark); echo rk-r7-hold >>"$R/slow.txt"
+( rawreq DELETE "$WDP/rk-r7-hold" "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"preconditions\":{\"resourceVersion\":\"$rv0\"}}" "$O/r7-409.json" >"$R/r7-409.code" ) &
+apid=$!; sleep 1.5
+brc=0; k patch widget rk-r7-hold -n "$NS" --type=merge -p '{"metadata":{"labels":{"raced":"yes"}}}' >"$O/r7-409-patch.out" 2>&1 || brc=$?
+wait "$apid" || true; acode=$(cat "$R/r7-409.code" 2>/dev/null || echo "?"); sleep 1; after=$(getm "$WDP/rk-r7-hold")
+s409=$(python3 -I - "$O/r7-409.json" "/registry/rkadm.example.com/widgets/$NS/rk-r7-hold" <<'PY'
+import json, sys
+try: d = json.load(open(sys.argv[1]))
+except (ValueError, OSError): print("bad unreadable"); sys.exit()
+det = d.get("details") or {}
+ok = (d.get("kind") == "Status" and d.get("code") == 409 and d.get("reason") == "Conflict" and det.get("name") == "rk-r7-hold"
+      and det.get("group") == "rkadm.example.com" and det.get("kind") == "widgets" and sys.argv[2] in (d.get("message") or ""))
+print("ok" if ok else "bad", json.dumps(d, sort_keys=True, separators=(",", ":"))[:700])
+PY
+)
+why="A (pinned rv=$rv0, held) -> $acode; relabel rc=$brc; after: $after; reviews v/m $(revs "$m" rk-r7-hold); Status: ${s409#* }"
+[ "$acode" = 409 ] && [ "${s409%% *}" = ok ] && [ "$brc" = 0 ] && [ "$(fld dt "$after")" = - ] && case_line r7_cr_hold_finalizer_pinned_409_status_json PASS "$why" \
+  || case_line r7_cr_hold_finalizer_pinned_409_status_json FAIL "$why (want 409 Conflict, details {name, group rkadm.example.com, kind widgets}, message with the /registry key; the Widget kept, not terminating)"
+cp "$O/r7-409.json" "$O/r7-409-status.json" 2>/dev/null || true
+k patch widget rk-r7-hold -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+
 log "[last] Pod DELETE gracePeriodSeconds=int64 max (killed the server on rc16 and r4b: run last, then check the server survived)"
 pgcase pod_delete_grace_max rk-pgmax "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"gracePeriodSeconds\":$I64MAX}" "o.get('gracePeriodSeconds') == $I64MAX" "$I64MAX"
 sleep 5
