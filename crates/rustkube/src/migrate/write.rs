@@ -425,6 +425,8 @@ fn mkdir_private(p: &Path) -> Result<(), Error> {
 }
 
 fn sync_dir(p: &Path) -> Result<(), Error> {
+    #[cfg(test)]
+    tests::on_sync(p)?;
     File::open(p)
         .and_then(|f| f.sync_all())
         .map_err(|e| io_err("fsync directory", p, &e))
@@ -673,6 +675,61 @@ mod tests {
 
     thread_local! {
         pub(super) static BOUNDARY: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        /// Every directory [`sync_dir`] was asked to `fsync`, in order.
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        /// A directory whose `fsync` fails (injected).
+        static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// [`sync_dir`]'s test hook: records `p` and fails an injected directory.
+    pub(super) fn on_sync(p: &Path) -> Result<(), Error> {
+        SYNCED.with(|s| s.borrow_mut().push(p.to_path_buf()));
+        if FAIL_SYNC.with(|f| f.borrow().as_deref() == Some(p)) {
+            return Err(io_err("fsync directory", p, &io::Error::other("injected")));
+        }
+        Ok(())
+    }
+
+    /// Every entry under `d` but `.init.lock` (not following links): path, and file
+    /// bytes or link target.
+    fn tree(d: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        let mut todo = vec![d.to_path_buf()];
+        while let Some(dir) = todo.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                let m = fs::symlink_metadata(&p).unwrap();
+                let body = if m.file_type().is_symlink() {
+                    Some(
+                        fs::read_link(&p)
+                            .unwrap()
+                            .into_os_string()
+                            .into_encoded_bytes(),
+                    )
+                } else if m.is_dir() {
+                    todo.push(p.clone());
+                    None
+                } else {
+                    Some(fs::read(&p).unwrap())
+                };
+                if p.file_name().is_some_and(|n| n != lock::INIT_LOCK_FILE) {
+                    out.push((p, body));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The negative control's copy of r8's `path_barriers`.
+    fn path_barriers(data_dir: &Path) -> Result<Vec<PathBuf>, Error> {
+        let abs = std::path::absolute(data_dir).map_err(|e| io_err("resolve", data_dir, &e))?;
+        Ok(abs
+            .ancestors()
+            .filter_map(Path::parent)
+            .map(Path::to_path_buf)
+            .collect())
     }
 
     /// A fresh directory inside its own unique parent: an import locks its data dir's
@@ -827,6 +884,52 @@ mod tests {
             assert!(!dd.join(".rk-import-stale").exists());
             assert_eq!(ClusterManifest::load(&dd).unwrap(), import_manifest(&enc));
         }
+    }
+
+    /// RC16FA-02-F: before anything is published every path component is durable in its
+    /// parent — for a fresh nested target and for a retry whose directories an
+    /// interrupted attempt created (and never synced) — and a failing parent `fsync`
+    /// fails the import with nothing published.
+    #[test]
+    fn every_path_component_is_durable_before_publication() {
+        let enc = encode(&empty_plan()).unwrap();
+        let root = tmp("barriers");
+        let fresh = root.join("x").join("y").join("data");
+        let retry = root.join("r").join("s").join("data");
+        fs::create_dir_all(&retry).unwrap();
+        fs::write(retry.join(IMPORT_PENDING_FILE), marker::TEXT).unwrap();
+        for (dd, force) in [(&fresh, false), (&retry, true)] {
+            SYNCED.with(|s| s.borrow_mut().clear());
+            let at_staged = std::rc::Rc::new(RefCell::new(Vec::new()));
+            let seen = std::rc::Rc::clone(&at_staged);
+            BOUNDARY.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |at: &str, _d: &Path| {
+                    if at == "staged" {
+                        *seen.borrow_mut() = SYNCED.with(|s| s.borrow().clone());
+                    }
+                }));
+            });
+            let r = install(dd, &enc, force, true);
+            BOUNDARY.with(|h| h.borrow_mut().take());
+            r.unwrap();
+            let synced = at_staged.borrow();
+            for b in path_barriers(dd).unwrap() {
+                assert!(
+                    synced.contains(&b),
+                    "{}: {} synced before publication",
+                    dd.display(),
+                    b.display()
+                );
+            }
+        }
+        let dd = root.join("f").join("data");
+        FAIL_SYNC.with(|f| *f.borrow_mut() = Some(root.join("f")));
+        let r = install(&dd, &enc, false, true);
+        FAIL_SYNC.with(|f| f.borrow_mut().take());
+        let e = r.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Io, "{e}");
+        assert!(tree(&dd).is_empty(), "nothing published: {:?}", tree(&dd));
+        drop(fs::remove_dir_all(&root));
     }
 
     /// RC16FA-02-A: a store that cannot be placed after the manifest was (here a
