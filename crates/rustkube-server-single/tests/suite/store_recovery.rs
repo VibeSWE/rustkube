@@ -2207,3 +2207,123 @@ async fn rc16fa_01_r2_torn_partial_sector_truncates() {
 async fn rc16fa_01_r2_torn_append_embedding_frame_image_truncates() {
     rc16fa_01_r2_case(R2Damage::TornEmbeddedFrame).await;
 }
+
+/// Verification only (wal-proof r3, never lands): a torn write into a RECYCLED slot must truncate. Large ConfigMaps
+/// cycle the 4-slot ring until a slot is reused (its header epoch advances); then two small creates land in the
+/// active (recycled) segment. The second one's frame is torn mid-sector, and the torn tail holds what the slot held
+/// before that write (captured from the live file between the two creates): old-epoch frames, or zeros if recycling
+/// zeroes the slot. The restart must reach ready with the first small create and without the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r3_torn_write_into_recycled_slot_truncates() {
+    use rk_wal::frame::{BLOCK, decode_segment_header, peek_frame_len};
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let wal_dir = data_dir.join("store").join("wal");
+    let headers = || -> Vec<(PathBuf, u64, u32)> {
+        let mut v = Vec::new();
+        for entry in std::fs::read_dir(&wal_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.extension().is_some_and(|e| e == "wal") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            if let Some(h) = bytes.get(..BLOCK).and_then(decode_segment_header) {
+                v.push((path, h.epoch, h.slot));
+            }
+        }
+        v
+    };
+    let boot1 = SpawnedSingleNode::start(&bin, data_dir, "walr3-node").await;
+    assert!(boot1.banner.contains("ready in"), "{}", boot1.banner);
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let post = |body: String| {
+        let ca = kc.ca_cert_pem.clone();
+        let addr = boot1.api_addr;
+        async move { raw_https_post_json(addr, "/api/v1/namespaces/default/configmaps", &ca, admin, &body).await }
+    };
+    let mut seen: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut reused = None;
+    let big = "QUFB".repeat(204_800); // 614400 bytes of 'A' per ConfigMap
+    for i in 1..=80 {
+        let (code, body) = post(format!(
+            r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"walr3-big-{i}","namespace":"default"}},"binaryData":{{"b":"{big}"}}}}"#
+        ))
+        .await;
+        assert_eq!(code, 201, "create walr3-big-{i}: {}", body.chars().take(300).collect::<String>());
+        for (_, epoch, slot) in headers() {
+            match seen.insert(slot, epoch) {
+                Some(prev) if prev != epoch && reused.is_none() => reused = Some((slot, prev, epoch, i)),
+                _ => {}
+            }
+        }
+        if let Some((slot, ..)) = reused {
+            // keep going until the newest segment is the reused slot
+            let newest = headers().into_iter().max_by_key(|h| h.1).unwrap();
+            if newest.2 == slot {
+                break;
+            }
+        }
+    }
+    let (rslot, e_old, e_new, at) = reused.expect("a WAL slot was recycled within 80 large writes");
+    let (code, b) = post(r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"walr3-final-1","namespace":"default"},"data":{"k":"walr3-acked-final-1"}}"#.to_owned()).await;
+    assert_eq!(code, 201, "{b}");
+    let (seg_path, _, slot) = headers().into_iter().max_by_key(|h| h.1).unwrap();
+    let pre = std::fs::read(&seg_path).unwrap(); // the slot's bytes before the torn write
+    let (code, b) = post(r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"walr3-final-2","namespace":"default"},"data":{"k":"walr3-acked-final-2"}}"#.to_owned()).await;
+    assert_eq!(code, 201, "{b}");
+    drop(boot1); // SIGKILL
+    let (seg2, _, slot2) = headers().into_iter().max_by_key(|h| h.1).unwrap();
+    assert_eq!((seg2.clone(), slot2), (seg_path.clone(), slot), "both small creates in the same active segment");
+    let mut img = std::fs::read(&seg_path).unwrap();
+    let mut frames = Vec::new();
+    let mut off = BLOCK;
+    while let Some(flen) = img.get(off..).and_then(peek_frame_len) {
+        if img.get(off..off + flen).is_none() {
+            break;
+        }
+        frames.push((off, flen));
+        off += flen;
+    }
+    let needle = b"walr3-acked-final-2";
+    let (o, l) = *frames.last().expect("frames in the active segment");
+    let at_n = img[o..o + l].windows(needle.len()).position(|w| w == needle).expect("final-2 is the last frame");
+    let mut from = o + at_n + 5;
+    if from % 512 == 0 {
+        from += 1;
+    }
+    let old_nonzero = pre[from..o + l].iter().filter(|&&b| b != 0).count();
+    let after_nonzero = img.get(o + l..).map_or(0, |t| t.iter().filter(|&&b| b != 0).count());
+    img[from..o + l].copy_from_slice(&pre[from..o + l]);
+    std::fs::write(&seg_path, &img).unwrap();
+    println!(
+        "R3 recycled: slot {rslot} epoch {e_old} -> {e_new} after big write {at}; active slot {slot}; final-2 frame {o} len {l} torn from {from} (sector offset {}); restored {} old bytes ({old_nonzero} non-zero); non-zero bytes after the frame: {after_nonzero}",
+        from % 512,
+        o + l - from
+    );
+    let boot2 = SpawnedSingleNode::start(&bin, data_dir, "walr3-node").await;
+    assert!(
+        boot2.banner.contains("ready in"),
+        "restart over a torn write into a recycled slot must truncate and start: {}",
+        boot2.banner
+    );
+    let mut got = Vec::new();
+    for name in ["walr3-big-1", "walr3-final-1", "walr3-final-2"] {
+        let (code, _) = raw_https_get(
+            boot2.api_addr,
+            &format!("/api/v1/namespaces/default/configmaps/{name}"),
+            kc.ca_cert_pem.as_str(),
+            admin,
+        )
+        .await;
+        got.push(code);
+    }
+    println!("R3 recycled: codes big-1/final-1/final-2 after restart: {got:?}");
+    assert_eq!(got, vec![200, 200, 404], "truncation at the torn final frame drops only final-2");
+    boot2.stop_gracefully().await;
+}
