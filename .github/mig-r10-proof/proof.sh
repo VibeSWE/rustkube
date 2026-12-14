@@ -467,8 +467,10 @@ serve_uid() { local dd=$1 port=$2 kcf=$1/admin.kubeconfig st="no readyz" u=""
   "$B/rustkube" server --data-dir "$dd" --bind-addr "127.0.0.1:$port" --disable-agent >"$O/serve-$port.log" 2>&1 & N_PID=$!
   for _ in $(seq 1 120); do [ -s "$kcf" ] && "$K3S" kubectl --kubeconfig "$kcf" --request-timeout=5s get --raw /readyz >/dev/null 2>&1 && { st=ready; break; }; sleep 1; done
   for _ in $(seq 1 60); do u=$("$K3S" kubectl --kubeconfig "$kcf" --request-timeout=5s get "$3" "$5" -n "$4" -o 'jsonpath={.metadata.uid}' 2>/dev/null) && [ -n "$u" ] && break; sleep 1; done
-  kill "$N_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$N_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$N_PID" 2>/dev/null; wait "$N_PID" 2>/dev/null; N_PID=
+  kill "$N_PID" 2>/dev/null || true; for _ in $(seq 1 30); do kill -0 "$N_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$N_PID" 2>/dev/null || true; wait "$N_PID" 2>/dev/null || true; N_PID=
   echo "$st ${u:-none}"; }
+# rescount <resource>: the import report's resources[<resource>] (written object count), "?" when unreadable
+rescount() { python3 -I -c 'import json, sys; print(json.loads(sys.argv[1]).get("resources", {}).get(sys.argv[2], 0))' "$IJ" "$1" 2>/dev/null || echo "?"; }
 haskey() { python3 -I -c 'import json, sys; print("yes" if sys.argv[2] in json.dumps(json.loads(sys.argv[1])) else "no")' "$IJ" "$1" 2>/dev/null || echo "?"; }
 log "[r15] bundles"
 python3 -I - "$W/b" <<'PY'
@@ -540,18 +542,18 @@ for n, docs in bundles.items():
         f.write("\n".join(json.dumps(x) for x in docs))
 PY
 grep -q '"minimum": 3.7e-22' "$W/b/r15s-two-docs.json" || die "r15 (S) fixture lost the literal 3.7e-22 token"
-# want0 <case> <what> <key-substring>: exit 0, written, no reject, the report names the key
-want0() { local c=$1 what=$2 k; k=$(haskey "$3")
-  local why; why="$what: rc=$IRC (want 0), data dir created $ICREATED, report names $3: $k, rejects ${IREJ:0:200}, error $(emsg)${4:+; $4}"
-  if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ] && [ "$k" = yes ] && [ "$IREJ" = none ] && [ "${5:-ok}" = ok ]; then case_line "$c" PASS "$why"; else case_line "$c" FAIL "$why"; fi; }
+# want0 <case> <what> <resource>: exit 0, written, no reject, the report counts exactly one object of <resource>
+want0() { local c=$1 what=$2 k; k=$(rescount "$3")
+  local why; why="$what: rc=$IRC (want 0), data dir created $ICREATED, report resources[$3]=$k (want 1), rejects ${IREJ:0:200}, error $(emsg)${4:+; $4}"
+  if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ] && [ "$k" = 1 ] && [ "$IREJ" = none ] && [ "${5:-ok}" = ok ]; then case_line "$c" PASS "$why"; else case_line "$c" FAIL "$why"; fi; }
 imp r15s-single "$W/b/r15s-single.json" - --format bundle
-want0 r15s_single_copy_decimal_bound_control_imported "one CRD baskets.example.com (size.minimum 3.7e-22) + Basket demo/c" /example.com/baskets/demo/c
+want0 r15s_single_copy_decimal_bound_control_imported "one CRD baskets.example.com (size.minimum 3.7e-22) + Basket demo/c" baskets.example.com
 imp r15s-two-docs "$W/b/r15s-two-docs.json" - --format bundle
 read -r sst suid < <(if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ]; then serve_uid "$W/dd-r15s-two-docs" 16451 baskets.example.com demo c; else echo "not-started none"; fi)
-want0 r15s_identical_copies_decimal_bound_imported "two IDENTICAL CRD documents baskets.example.com (size.minimum literal 3.7e-22) + Basket demo/c" /example.com/baskets/demo/c \
+want0 r15s_identical_copies_decimal_bound_imported "two IDENTICAL CRD documents baskets.example.com (size.minimum literal 3.7e-22) + Basket demo/c" baskets.example.com \
   "reopened: server $sst, Basket demo/c uid $suid (want cd150000-0000-4000-8000-0000000000c1)" "$([ "$suid" = cd150000-0000-4000-8000-0000000000c1 ] && echo ok || echo bad)"
 imp r15s-typed-list "$W/b/r15s-typed-list.json" - --format bundle
-want0 r15s_identical_copy_in_typed_list_decimal_bound_imported "CRD document + an identical copy inside a CustomResourceDefinitionList (size.minimum 3.7e-22) + Basket demo/c" /example.com/baskets/demo/c
+want0 r15s_identical_copy_in_typed_list_decimal_bound_imported "CRD document + an identical copy inside a CustomResourceDefinitionList (size.minimum 3.7e-22) + Basket demo/c" baskets.example.com
 for m in plain skip-rejects dry-run skip-rejects-dry-run; do
   extra=(); case $m in skip-rejects) extra=(--skip-rejects) ;; dry-run) extra=(--dry-run) ;; skip-rejects-dry-run) extra=(--skip-rejects --dry-run) ;; esac
   imp "r15t-a-$m" "$W/b/r15t-int-crd-first.json" - --format bundle "${extra[@]}"; T1=$(sub3 "acceptedNames 7, CRD before the empty BasketList ($m)")
@@ -637,16 +639,24 @@ key = (sys.argv[3] + "/" + name).encode()
 print(json.dumps({"key": base64.b64encode(key).decode(), "value": base64.b64encode(json.dumps(v, separators=(",", ":")).encode()).decode()}))
 PY
   ) || die "r11 gateway body for $1"
-  curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -H "Content-Type: application/json" -X POST https://127.0.0.1:2379/v3/kv/put -d "$body" >>"$O/etcdctl.err" 2>&1 || die "etcd gateway put of $1"
+  local via=gw nm=""
+  if ! curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -H "Content-Type: application/json" -X POST https://127.0.0.1:2379/v3/kv/put -d "$body" >>"$O/etcdctl.err" 2>&1; then
+    # K3s's embedded etcd serves no JSON gateway (415): etcdctl for a name argv can carry; a NUL name cannot be staged
+    via=ec; nm=$(python3 -I -c 'import json, sys; n = json.loads(sys.argv[1]); print(n if "\0" not in n else "")' "$1")
+    [ -n "$nm" ] || { note "r11 (c) $1: gateway put refused and etcdctl cannot carry a NUL key: not staged" >&2; return 0; }
+    python3 -I -c 'import base64, json, sys; sys.stdout.buffer.write(base64.b64decode(json.loads(sys.argv[1])["value"]))' "$body" >"$W/gw-$2.val"
+    ec put "$AS/$nm" <"$W/gw-$2.val" >>"$O/etcdctl.err" 2>&1 || { note "r11 (c) $1: etcdctl put failed too: not staged" >&2; return 0; }
+  fi
   local k; k=$(python3 -I -c 'import json, sys; print(json.loads(sys.argv[1])["key"])' "$body")
   curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -H "Content-Type: application/json" -X POST https://127.0.0.1:2379/v3/kv/range -d "{\"key\":\"$k\"}" >"$O/gw-range-$2.json" 2>>"$O/etcdctl.err" || true
   local sn; sn=$(snap "$2")
+  [ "$via" = ec ] && { ec del "$AS/$nm" >>"$O/etcdctl.err" 2>&1 || true; }
   curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -H "Content-Type: application/json" -X POST https://127.0.0.1:2379/v3/kv/deleterange -d "{\"key\":\"$k\"}" >>"$O/etcdctl.err" 2>&1 || true
   echo "$sn"; }
 SN_PCT=$(gw_put '"v1.apps%2Fextra"' r11pct)
 SN_NUL=$(gw_put '"v1.apps\u0000extra"' r11nul)
-[ -n "$SN_PCT" ] && [ -n "$SN_NUL" ] || die "r11 (c) snapshots missing (see proof.log / etcdctl.err)"
-note "r11 premise: gateway range after the puts: pct $(head -c 160 "$O/gw-range-r11pct.json"), nul $(head -c 160 "$O/gw-range-r11nul.json")"
+[ -n "$SN_PCT" ] && [ -n "$SN_NUL" ] || note "r11 (c) snapshots: pct '${SN_PCT:-none}' nul '${SN_NUL:-none}' (a missing one is reported NOT_COVERED)"
+note "r11 premise: gateway range after the puts: pct $(head -c 160 "$O/gw-range-r11pct.json" 2>/dev/null), nul $(head -c 160 "$O/gw-range-r11nul.json" 2>/dev/null)"
 # r15 availability point: an established real-cluster CRD (acceptedNames = spec names, with shortNames/categories and a decimal
 # schema bound) plus one CR, snapshotted from this K3s
 kc apply -f - >>"$O/k3s.log" 2>&1 <<'YAML' || die "r15 CRD apply"
@@ -744,9 +754,9 @@ c = sqlite3.connect(sys.argv[1]); print(c.execute("PRAGMA wal_checkpoint(TRUNCAT
 fi
 # r15 availability: the established K3s CRD + Crate imports (--skip-rejects: the stock K3s snapshot's unrelated rejects) and is served
 imp r15-crd "$SN_R15" - --skip-rejects
-crej=$(tr ';' '\n' <<<"$IREJ" | grep -c 'crates' || true); ck=$(haskey /crates/default/c1)
+crej=$(tr ';' '\n' <<<"$IREJ" | grep -c 'crates' || true); ck=$(rescount crates.r15.example.com)
 read -r cst cuid < <(if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ]; then serve_uid "$W/dd-r15-crd" 16452 crates.r15.example.com default c1; else echo "not-started none"; fi)
-why="K3s snapshot with Established CRD crates.r15.example.com ($R15_NAMES) + Crate default/c1, --skip-rejects: rc=$IRC (want 0), rejects naming crates: $crej, report names .../crates/default/c1: $ck, reopened server $cst, served uid $cuid (want $CRATE_UID); error $(emsg)"
+why="K3s snapshot with Established CRD crates.r15.example.com ($R15_NAMES) + Crate default/c1, --skip-rejects: rc=$IRC (want 0), rejects naming crates: $crej, report resources[crates.r15.example.com]=$ck, reopened server $cst, served uid $cuid (want $CRATE_UID); error $(emsg)"
 if [ "$IRC" = 0 ] && [ "$crej" = 0 ] && [ "$cuid" = "$CRATE_UID" ]; then case_line r15_k3s_established_crd_imports_and_serves PASS "$why"; else case_line r15_k3s_established_crd_imports_and_serves FAIL "$why"; fi
 
 imp r10c-control "$SN_CLEAN" - --skip-rejects --dry-run
@@ -772,8 +782,10 @@ elif [ "$IRC" = 0 ] && [[ "$v1skip" == yes:* ]] && [ "$v1rej" = 0 ] && [ "$ICREA
 else case_line r10c_v1apps_leased_skipped_control FAIL "$why (want exit 0, skipped with the managed-local reason, not written)"; fi
 imp r10c-garbage "$SN_GARB" - --skip-rejects
 want6 r10c_apiservice_unreadable_value "$AS/v1.garbage.example.com" "unreadable APIService value (--skip-rejects)"
-imp r11c-pct "$SN_PCT" - --skip-rejects
-want6 r11c_apiservice_key_percent_slash "$AS/v1.apps%2Fextra" "APIService key+value named v1.apps%2Fextra (--skip-rejects)"
+if [ -n "$SN_PCT" ]; then imp r11c-pct "$SN_PCT" - --skip-rejects
+  want6 r11c_apiservice_key_percent_slash "$AS/v1.apps%2Fextra" "APIService key+value named v1.apps%2Fextra (--skip-rejects)"
+else echo "CASE r11c_apiservice_key_percent_slash INFO NOT_COVERED key could not be staged in K3s (see proof.log)" | tee -a "$O/cases.txt"; fi
+if [ -z "$SN_NUL" ]; then echo "CASE r11c_apiservice_key_nul INFO NOT_COVERED a NUL key cannot be staged in K3s (no JSON gateway, etcdctl takes argv)" | tee -a "$O/cases.txt"; else
 imp r11c-nul "$SN_NUL" - --skip-rejects
 # the NUL key cannot be matched textually by want6: accept a mandatory reject of any key starting with .../v1.apps and containing "extra"
 nulrej=$(python3 -I -c 'import json, sys
@@ -781,6 +793,7 @@ d = json.loads(sys.argv[1]); r = d.get("rejects") or (d.get("error") or {}).get(
 print("yes" if any(x.get("mandatory") is True and x.get("key", "").startswith(sys.argv[2] + "/v1.apps") and "extra" in x.get("key", "") for x in r) else "no")' "$IJ" "$AS" 2>/dev/null || echo "?")
 why="APIService key+value named v1.apps<NUL>extra (--skip-rejects): rc=$IRC, mandatory reject of that key: $nulrej, source unchanged: $ISAME, data dir created: $ICREATED; rejects: ${IREJ:0:400}; error: $(emsg)"
 if [ "$IRC" = 6 ] && [ "$nulrej" = yes ] && [ "$ISAME" = yes ] && [ "$ICREATED" = no ]; then case_line r11c_apiservice_key_nul PASS "$why"; else case_line r11c_apiservice_key_nul FAIL "$why"; fi
+fi
 # r13 (N), counted positive: raw example.com/v1 List of a typed Basket, CRD acceptedNames.listKind "List": imported at the right
 # key with the same uid (read back from a throwaway server on the imported data dir; K3s's kubectl)
 imp r13n "$W/b/r13n.json" - --format bundle
@@ -791,7 +804,7 @@ if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ]; then
   NKC=$W/dd-r13n/admin.kubeconfig; nsrv="no readyz"
   for _ in $(seq 1 120); do [ -s "$NKC" ] && "$K3S" kubectl --kubeconfig "$NKC" --request-timeout=5s get --raw /readyz >/dev/null 2>&1 && { nsrv=ready; break; }; sleep 1; done
   for _ in $(seq 1 60); do nuid=$("$K3S" kubectl --kubeconfig "$NKC" --request-timeout=5s get baskets.example.com c -n demo -o 'jsonpath={.metadata.uid}' 2>/dev/null) && [ -n "$nuid" ] && break; sleep 1; done
-  kill "$N_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$N_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$N_PID" 2>/dev/null; wait "$N_PID" 2>/dev/null; N_PID=
+  kill "$N_PID" 2>/dev/null || true; for _ in $(seq 1 30); do kill -0 "$N_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$N_PID" 2>/dev/null || true; wait "$N_PID" 2>/dev/null || true; N_PID=
 fi
 why="CRD baskets.example.com (spec listKind BasketCollection, acceptedNames.listKind List) + raw example.com/v1 List holding Basket demo/c: rc=$IRC (want 0), data dir created $ICREATED, report names .../example.com/baskets/demo/c: $nk, rejects ${IREJ:0:200}; throwaway server: $nsrv, served uid '${nuid:-none}' (want cd000000-0000-4000-8000-0000000000c1); error $(emsg)"
 # r15 ruling (coordinator 2026-12-14): an accepted listKind differing from the spec's is now corrupt (exit 3), so this former
