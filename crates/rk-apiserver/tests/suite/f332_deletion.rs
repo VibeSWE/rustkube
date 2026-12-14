@@ -411,27 +411,35 @@ fn rc16_saturated_then_shortened_deletion_never_extends() {
         "after rc16's DELETE MaxInt64"
     );
     put_rc16_expecting(&a, "twice", G, G, ExpectRev::Any);
-    let (before, g) = stamp(&a, "twice");
-    assert_eq!(
-        (before.as_str(), g),
-        ("1765-06-20T02:21:08Z", G),
-        "after rc16's DELETE 250e9"
-    );
+    // Collected, so a failure shows both the read and the DELETE 5 reply.
+    let mut wrong = Vec::new();
+    let read = stamp(&a, "twice");
+    if read != ("1765-06-20T02:21:08Z".to_owned(), G) {
+        wrong.push(format!("after rc16's DELETE 250e9 the GET is {read:?}"));
+    }
     let (c, b) = delete(&a, "twice", 5);
     assert_eq!(c, 200, "{b}");
-    let ts = b["metadata"]["deletionTimestamp"].as_str().expect("ts");
-    Time::parse(ts).unwrap_or_else(|e| panic!("DELETE {ts:?} must decode: {e:?}"));
+    let ts = b["metadata"]["deletionTimestamp"]
+        .as_str()
+        .expect("ts")
+        .to_owned();
     let rv = b["metadata"]["resourceVersion"]
         .as_str()
         .expect("rv")
         .to_owned();
     let replied = (
-        ts.to_owned(),
+        ts.clone(),
         b["metadata"]["deletionGracePeriodSeconds"]
             .as_i64()
             .expect("grace"),
     );
-    assert_eq!(replied, ("2027-01-15T08:00:01Z".to_owned(), 1), "DELETE 5");
+    if replied != ("2027-01-15T08:00:01Z".to_owned(), 1) {
+        wrong.push(format!("DELETE 5 replied {replied:?}"));
+    }
+    if let Err(e) = Time::parse(&ts) {
+        wrong.push(format!("DELETE 5's {ts:?} does not decode: {e:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
     let (sts, sg, srev) = stored(&a, "twice");
     assert_eq!(
         (sts, sg, Some(srev)),

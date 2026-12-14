@@ -6010,14 +6010,15 @@ mod tests {
             twice.metadata.deletion_timestamp = Some(Time::from_unix_seconds(g));
             twice.metadata.deletion_grace_period_seconds = Some(g);
             round_trip(&mut twice);
-            assert_eq!(stamp(&twice), (Some(from_creation), Some(g)), "{g}");
-            assert_readable(&twice);
+            // Collected, so a failure shows both the decode and DELETE 5.
+            let decoded = stamp(&twice);
             let plan = delete(&mut twice, Some(5), Time::from_unix_seconds(T + 1));
             assert_eq!(
-                (plan.grace, stamp(&twice)),
-                (1, (Some(T + 1), Some(1))),
-                "never extended {g}"
+                (decoded, (plan.grace, stamp(&twice))),
+                ((Some(from_creation), Some(g)), (1, (Some(T + 1), Some(1)))),
+                "decoded, then DELETE 5 (never extended) {g}"
             );
+            assert_readable(&twice);
             round_trip(&mut twice);
             assert_eq!(stamp(&twice), (Some(T + 1), Some(1)), "re-read {g}");
 
