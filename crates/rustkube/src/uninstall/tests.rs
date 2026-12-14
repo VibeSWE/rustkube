@@ -1374,9 +1374,26 @@ fn install_uninstall_reinstall_in_both_orders() {
             service::Mode::Agent(_) => service::SERVER_UNIT,
         };
         if units.join(other).exists() {
-            // A voter: config.yaml says `disable-agent: true`.
-            service::may_coexist(mode, other, Some(true)).unwrap();
-            assert!(service::may_coexist(mode, other, Some(false)).is_err());
+            // A host-gw voter (`disable-agent: true`) next to the worker.
+            let voter = crate::hostroles::ServerFacts {
+                data_dir: pb("/var/lib/rustkube"),
+                state_roots: vec![pb("/var/lib/rustkube")],
+                runs_node: false,
+                route_only: true,
+                backend: pod_overlay::PodNetworkBackend::HostGw,
+            };
+            let worker = crate::hostroles::AgentFacts {
+                data_dir: pb(service::AGENT_DATA_DIR),
+                env_files: vec![pb(service::AGENT_ENV_FILE)],
+                args: Vec::new(),
+                backend: None,
+            };
+            service::may_coexist(&voter, &worker).unwrap();
+            let node = crate::hostroles::ServerFacts {
+                runs_node: true,
+                ..voter
+            };
+            assert!(service::may_coexist(&node, &worker).is_err());
         }
         for (name, text) in service::render(mode, bin, false).unwrap() {
             std::fs::write(units.join(name), text).unwrap();
