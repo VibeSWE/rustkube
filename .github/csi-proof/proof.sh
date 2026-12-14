@@ -26,6 +26,14 @@
 #                        (no hold) and the adopted directory is neither chowned nor mounted
 #   fc05_restart_terminating  two pods share the adopted volume; after a server (node) restart, deleting one of them
 #                        lets it finish Terminating (gone <= 120 s) while the other keeps reading the volume
+# PROOF_MODE=topo (F-321, params.env) runs ONLY these, with NO manual topology label (the F-320 CRD form stays: it is
+# needed to deploy the driver and is not under test):
+#   topo_label           after registration the Node carries topology.hostpath.csi/node=<node> (NodeGetInfo segment)
+#   topo_nodeid          the Node's csi.volume.kubernetes.io/nodeid annotation maps hostpath.csi.k8s.io to its node id
+#   topo_pvc_binds       an Immediate PVC of a StorageClass with allowedTopologies on that key binds via the external
+#                        provisioner, its PV carries the topology nodeAffinity, and a pod using it runs
+#   topo_unregister      after the driver unregisters (plugin StatefulSet deleted, registration socket gone) CSINode no
+#                        longer lists it and the nodeid annotation has no entry for it, while the label stays (upstream)
 # Exit 0 after the cases are written (the pair verdict is computed by the workflow), 4 on a setup failure.
 set -euo pipefail
 B=$1; SIDE=$2; O=$3
@@ -143,6 +151,52 @@ done <<< "$SNAP_CRDS"
 KUBELET_DATA_DIR=$KR "$H/deploy/kubernetes-latest/deploy.sh" >"$O/deploy.log" 2>&1 || { tail -40 "$O/deploy.log"; die "deploy.sh"; }
 until_true 180 sh -c "kubectl --kubeconfig $KC get csinode $NODE -o jsonpath='{.spec.drivers[*].name}' | grep -qw hostpath.csi.k8s.io" || die "CSINode never listed hostpath.csi.k8s.io"
 log "[2] driver registered"
+if [ "${PROOF_MODE:-csi}" = topo ]; then
+  TK=topology.hostpath.csi/node; DRV=hostpath.csi.k8s.io
+  lbl() { kc get node "$NODE" -o jsonpath='{.metadata.labels.topology\.hostpath\.csi/node}' 2>/dev/null || true; }
+  nid() { kc get node "$NODE" -o jsonpath='{.metadata.annotations.csi\.volume\.kubernetes\.io/nodeid}' 2>/dev/null || true; }
+  nid_entry() { nid | python3 -I -c 'import json,sys
+s=sys.stdin.read().strip()
+try: print(json.loads(s).get(sys.argv[1], "") if s else "")
+except ValueError: print("UNPARSABLE:" + s[:80])' "$DRV"; }
+  until_true 60 sh -c "[ -n \"\$(kubectl --kubeconfig $KC get node $NODE -o jsonpath='{.metadata.labels.topology\.hostpath\.csi/node}')\" ]" || true
+  L=$(lbl); N=$(nid); E=$(nid_entry)
+  [ "$L" = "$NODE" ] && case_line topo_label PASS "Node label $TK=$L" || case_line topo_label FAIL "Node label $TK='$L' (want $NODE)"
+  [ "$E" = "$NODE" ] && case_line topo_nodeid PASS "csi.volume.kubernetes.io/nodeid=$N" || case_line topo_nodeid FAIL "csi.volume.kubernetes.io/nodeid='$N' (want $DRV -> $NODE)"
+  kc apply -f - >/dev/null <<EOF
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: rk-hp-topo}
+provisioner: $DRV
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+allowedTopologies: [{matchLabelExpressions: [{key: $TK, values: [$NODE]}]}]
+EOF
+  pvc rk-topo rk-hp-topo Filesystem
+  pod rk-topo rk-topo "" 'echo RESULT MOUNTED'
+  if until_true 180 bound rk-topo && until_true 180 running rk-topo; then
+    aff=$(kc get pv "$(kc get pvc rk-topo -o 'jsonpath={.spec.volumeName}')" -o 'jsonpath={.spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[*].key}' 2>/dev/null || true)
+    case "$aff" in *"$TK"*) case_line topo_pvc_binds PASS "PVC bound, PV nodeAffinity keys [$aff], pod Running";;
+      *) case_line topo_pvc_binds FAIL "PVC bound + pod Running but PV nodeAffinity keys [$aff] lack $TK";; esac
+  else case_line topo_pvc_binds FAIL "PVC $(kc get pvc rk-topo -o 'jsonpath={.status.phase}' 2>/dev/null), pod $(phase rk-topo); provisioner: $(kc logs -n default csi-hostpathplugin-0 -c csi-provisioner 2>/dev/null | grep -i 'topolog\|rk-topo' | tail -1 | cut -c1-200)"; fi
+  kc logs -n default csi-hostpathplugin-0 -c csi-provisioner >"$O/pre-unregister-provisioner.log" 2>&1 || true
+  kc delete pod rk-topo --wait=true --timeout=120s >/dev/null 2>&1 || true
+  kc delete pvc rk-topo --wait=true --timeout=120s >/dev/null 2>&1 || true
+  log "[3] unregister: delete the plugin StatefulSet (node-driver-registrar removes its registration socket)"
+  # the EXIT trap re-collects driver-*.log after the plugin is gone: keep these under their own names
+  kc logs -n default csi-hostpathplugin-0 -c hostpath >"$O/pre-unregister-hostpath.log" 2>&1 || true
+  kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar >"$O/pre-unregister-registrar.log" 2>&1 || true
+  kc delete statefulset -n default csi-hostpathplugin --wait=false >/dev/null 2>&1 || true
+  until_true 120 sh -c "! kubectl --kubeconfig $KC get pod -n default csi-hostpathplugin-0" || true
+  listed() { kc get csinode "$NODE" -o jsonpath='{.spec.drivers[*].name}' 2>/dev/null | grep -cw "$DRV" || true; }
+  for _ in $(seq 1 120); do [ "$(listed)" -eq 0 ] && [ -z "$(nid_entry)" ] && break; sleep 1; done
+  sock=$(ls "$KR/plugins_registry" 2>/dev/null | tr '\n' ' ' || true); L2=$(lbl); E2=$(nid_entry); C2=$(listed)
+  why="plugin pod gone: $(kc get pod -n default csi-hostpathplugin-0 >/dev/null 2>&1 && echo no || echo yes); registry dir [$sock]; CSINode lists $DRV: $C2; nodeid entry '$E2' (annotation '$(nid)'); label $TK='$L2'"
+  if [ "$C2" -eq 0 ] && [ -z "$E2" ] && [ "$L2" = "$NODE" ]; then case_line topo_unregister PASS "$why"
+  else case_line topo_unregister FAIL "$why"; fi
+  log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE, topo)"
+  exit 0
+fi
 # F-321 (open): upstream kubelet's InstallCSIDriver also labels the Node with the driver's NodeGetInfo topology
 # segments; RustKube's CSINode sync leaves Node labels untouched, so external-provisioner fails "topologyKeys
 # [[topology.hostpath.csi/node]] were not found on any nodes". Not under test here: apply the label the kubelet

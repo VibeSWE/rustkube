@@ -5,7 +5,7 @@
 name: csi-proof
 on:
   push:
-    branches: ["t3/csi-proof-gha"]
+    branches: ["t3/csi-proof-gha", "t3/csi-topo-proof-gha"]
 permissions:
   contents: read
 concurrency:
@@ -86,7 +86,8 @@ jobs:
       - name: CSI proof (root)
         run: |
           set +e -uo pipefail
-          sudo bash wf/.github/csi-proof/proof.sh /opt/rkcsi/bin ${{ matrix.side }} "$PWD/out"
+          . wf/.github/csi-proof/params.env
+          sudo PROOF_MODE="${PROOF_MODE:-csi}" bash wf/.github/csi-proof/proof.sh /opt/rkcsi/bin ${{ matrix.side }} "$PWD/out"
           rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
           { echo "### ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
