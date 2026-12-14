@@ -154,7 +154,7 @@ fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> JoinHandl
 /// and deletes the stale entry on the unchanged target, leaving the live one.
 #[test]
 fn r10_r9_4_dump_intr_exhaustion_cleans_best_effort_then_recovers() {
-    let (cleaner, peer) = pair(PEER_WAIT);
+    let (mut cleaner, peer) = pair(PEER_WAIT);
     let (stale, stale2, live) = (udp(9, 1), udp(8, 2), udp(1, 3));
     let peer_thread = spawn(move || {
         for _ in 0..4 {
@@ -184,7 +184,7 @@ fn r10_r9_4_dump_intr_exhaustion_cleans_best_effort_then_recovers() {
 /// still sent and succeeds, and the pass reports the refusal.
 #[test]
 fn r10_r9_6_kernel_refusal_does_not_stop_the_next_delete() {
-    let (cleaner, peer) = pair(PEER_WAIT);
+    let (mut cleaner, peer) = pair(PEER_WAIT);
     let (a, b) = (udp(8, 1), udp(9, 2));
     let peer_thread = spawn(move || {
         assert!(answer_dump(&peer, &[a, b], false));
@@ -205,7 +205,7 @@ fn r10_r9_6_kernel_refusal_does_not_stop_the_next_delete() {
 /// into a dead socket.
 #[test]
 fn r10_r9_6_silent_peer_aborts_the_pass() {
-    let (cleaner, peer) = pair(Duration::from_millis(300));
+    let (mut cleaner, peer) = pair(Duration::from_millis(300));
     let (a, b) = (udp(8, 1), udp(9, 2));
     let peer_thread = spawn(move || {
         assert!(answer_dump(&peer, &[a, b], false));
@@ -230,7 +230,7 @@ fn r10_r9_6_silent_peer_aborts_the_pass() {
 #[test]
 fn r10_r9_6_pass_deadline_stops_with_incomplete() {
     let (cleaner, peer) = pair(PEER_WAIT);
-    let cleaner = shim::with_deadline(cleaner, Duration::ZERO);
+    let mut cleaner = shim::with_deadline(cleaner, Duration::ZERO);
     let a = udp(8, 1);
     let peer_thread = spawn(move || {
         assert!(answer_dump(&peer, &[a], false));
@@ -242,3 +242,4 @@ fn r10_r9_6_pass_deadline_stops_with_incomplete() {
     assert!(shim::is_incomplete(&err), "incomplete pass: {err}");
     assert_eq!(peer_thread.join().expect("peer"), vec![], "no delete");
 }
+

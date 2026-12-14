@@ -344,6 +344,10 @@ pub struct UdpStaleFilter {
     /// no NAT rule) where a translating NodePort of the same port takes the
     /// packet first: an entry to one is judged by that NodePort only.
     node_port_frontends: BTreeSet<(IpAddr, u16)>,
+    /// RC16FC-07-R11 (R10-1): like `node_port_frontends`, under the default
+    /// `node_port_addresses` (any LOCAL address), until
+    /// [`Self::resolve_local`] keeps the local ones; judged as VIPs before.
+    local_candidates: BTreeSet<(IpAddr, u16)>,
     /// Keyed `(is_ipv6, node_port)`.
     node_ports: BTreeMap<(bool, u16), BTreeSet<(IpAddr, u16)>>,
     /// Keyed `(is_ipv6, node_port)`: retired NodePorts (see [`UdpStaleFilter`]).
@@ -453,9 +457,10 @@ impl UdpStaleFilter {
     ///   NodePort, whatever the port number;
     /// * a filter-only VIP (reject or drop set) on a port where the NodePort
     ///   of its family translates, on an address the NodePort accepts
-    ///   (`node_port_addresses` when set; otherwise any address, as the
-    ///   filter cannot see the local ones), is judged by that NodePort only,
-    ///   so its live NodePort backends survive and a withdrawn one goes;
+    ///   (one of `node_port_addresses` when set; otherwise a local address,
+    ///   R11 R10-1, see [`Self::resolve_local`]), whose owner has a serving
+    ///   set (R11 R10-2), is judged by that NodePort only, so its live
+    ///   NodePort backends survive and a withdrawn one goes;
     /// * anything else follows cleanup.go:139-156 unchanged.
     ///
     /// This narrows upstream (which matches the VIP first and falls through
@@ -492,20 +497,59 @@ impl UdpStaleFilter {
                         IpFamily::V4 => &state.dispatch_v4,
                         IpFamily::V6 => &state.dispatch_v6,
                     };
+                    // R11 (R10-2): the NodePort's owner must translate AND
+                    // have a serving set the cleanup judges by; otherwise the
+                    // VIP is judged as a VIP (cleanup.go:112-122,143-146).
                     let np_translates = map.get(&np_key).is_some_and(|np_target| {
                         state
                             .services
                             .get(&np_target.service)
                             .is_some_and(|np_rule| {
-                                dispatch_kind(&state.config, np_key, np_target, np_rule)
-                                    == DispatchKind::Translates
+                                !np_rule.serving_endpoints.is_empty()
+                                    && dispatch_kind(&state.config, np_key, np_target, np_rule)
+                                        == DispatchKind::Translates
                             })
                     });
-                    let accepts = explicit_np.is_empty() || explicit_np.contains(&ip);
-                    if np_translates && accepts && !self.final_frontends.contains(&(ip, port)) {
+                    let v6 = family == IpFamily::V6;
+                    if !np_translates
+                        || !self.node_ports.contains_key(&(v6, port))
+                        || self.final_frontends.contains(&(ip, port))
+                    {
+                        continue;
+                    }
+                    if explicit_np.is_empty() {
+                        // R11 (R10-1): the default NodePort rule takes only
+                        // local destinations (`fib daddr type local`);
+                        // decided per pass by [`Self::resolve_local`].
+                        self.local_candidates.insert((ip, port));
+                    } else if explicit_np.contains(&ip) {
                         self.node_port_frontends.insert((ip, port));
                     }
                 }
+            }
+        }
+    }
+
+    /// RC16FC-07-R11 (R10-1): whether [`Self::resolve_local`] must run
+    /// before [`Self::is_stale`]: some filter-only VIP would be judged by a
+    /// NodePort that, under the default `node_port_addresses`, takes it
+    /// only if its address is local.
+    #[must_use]
+    pub fn needs_local_routes(&self) -> bool {
+        !self.local_candidates.is_empty()
+    }
+
+    /// RC16FC-07-R11 (R10-1): resolves the candidates of
+    /// [`Self::needs_local_routes`] against `routes`, this pass's snapshot
+    /// of the pinned namespace's `RT_TABLE_LOCAL` (what the installed
+    /// `fib daddr type local` NodePort rule consults). A local VIP is judged
+    /// by the NodePort; a nonlocal one (routed to this node, never taken by
+    /// the NodePort) is judged as a VIP, as upstream. Nothing is stored
+    /// across passes.
+    pub fn resolve_local(&mut self, routes: &LocalRouteTable) {
+        for (ip, port) in std::mem::take(&mut self.local_candidates) {
+            if routes.is_local(ip) {
+                self.node_port_frontends.insert((ip, port));
             }
         }
     }
@@ -562,6 +606,12 @@ impl UdpStaleFilter {
                 .collect(),
             node_port_frontends: self
                 .node_port_frontends
+                .iter()
+                .filter(|(ip, _)| ip.is_ipv6() == is_ipv6)
+                .copied()
+                .collect(),
+            local_candidates: self
+                .local_candidates
                 .iter()
                 .filter(|(ip, _)| ip.is_ipv6() == is_ipv6)
                 .copied()
@@ -698,6 +748,17 @@ pub trait ConntrackCleaner: Send {
     /// Returns the number of conntrack entries evicted.
     fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError>;
 
+    /// RC16FC-07-R11 (R10-1): this pass's snapshot of `RT_TABLE_LOCAL` in
+    /// the network namespace the cleaner acts on (the pinned one for a
+    /// cleaner from [`crate::NftBackend::default_conntrack_cleaner`]), for
+    /// [`UdpStaleFilter::resolve_local`]. Taken only by a pass that needs
+    /// it; never stored.
+    ///
+    /// # Errors
+    /// The route dump failed: the caller judges nothing and keeps the work
+    /// due.
+    fn local_routes(&mut self) -> Result<LocalRouteTable, NftError>;
+
     /// RC16FC-07-R9: the least time between two cleanups
     /// ([`UDP_RECONCILE_MIN_INTERVAL`] by default).
     fn min_reconcile_interval(&self) -> Duration {
@@ -724,6 +785,12 @@ struct FakeConntrackInner {
     clock_offset: Duration,
     /// Families (`[IPv4, IPv6]`) whose every cleanup fails.
     failing_families: [bool; 2],
+    /// The local addresses [`ConntrackCleaner::local_routes`] reports.
+    local_addrs: Vec<IpAddr>,
+    /// Errors the next [`ConntrackCleaner::local_routes`] calls return.
+    local_routes_errors: VecDeque<NftError>,
+    /// How many times [`ConntrackCleaner::local_routes`] was called.
+    local_route_reads: usize,
 }
 
 /// Recording in-memory [`ConntrackCleaner`] for unit & integration tests.
@@ -813,6 +880,34 @@ impl FakeConntrackCleaner {
         }
     }
 
+    /// RC16FC-07-R11: the host addresses [`ConntrackCleaner::local_routes`]
+    /// reports as local (none unless set).
+    pub fn set_local_addrs(&self, addrs: Vec<IpAddr>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .local_addrs = addrs;
+    }
+
+    /// RC16FC-07-R11: queues an error for the next
+    /// [`ConntrackCleaner::local_routes`] call.
+    pub fn inject_local_routes_error(&self, err: NftError) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .local_routes_errors
+            .push_back(err);
+    }
+
+    /// RC16FC-07-R11: how many local route snapshots were taken.
+    #[must_use]
+    pub fn local_route_reads(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .local_route_reads
+    }
+
     /// Moves [`ConntrackCleaner::now`] forward by `by`.
     pub fn advance_clock(&self, by: Duration) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -843,6 +938,23 @@ impl ConntrackCleaner for FakeConntrackCleaner {
         Ok(n)
     }
 
+    fn local_routes(&mut self) -> Result<LocalRouteTable, NftError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.local_route_reads += 1;
+        if let Some(err) = guard.local_routes_errors.pop_front() {
+            return Err(err);
+        }
+        let prefixes = guard
+            .local_addrs
+            .iter()
+            .filter_map(|ip| match *ip {
+                IpAddr::V4(v4) => Ipv4Cidr::new(v4, 32).ok().map(IpCidr::V4),
+                IpAddr::V6(v6) => Ipv6Cidr::new(v6, 128).ok().map(IpCidr::V6),
+            })
+            .collect();
+        Ok(LocalRouteTable::from_local_prefixes(prefixes))
+    }
+
     fn min_reconcile_interval(&self) -> Duration {
         self.inner
             .lock()
@@ -860,12 +972,33 @@ impl ConntrackCleaner for FakeConntrackCleaner {
     }
 }
 
+/// Creates a socket for [`NetlinkConntrackCleaner`] in the right network
+/// namespace: raw for [`NetlinkConntrackCleaner::open_via`], which binds it;
+/// bound and ready in `NetlinkConntrackCleaner::opener`, called again for a
+/// fresh socket after a pass stopped mid-reply (RC16FC-07-R11, R10-3).
+pub(crate) type CtSocketOpener = Arc<dyn Fn() -> Result<OwnedFd, NftError> + Send + Sync>;
+
 /// Pure-Rust Linux `AF_NETLINK` `NETLINK_NETFILTER` (`NFNL_SUBSYS_CTNETLINK`)
 /// UDP conntrack cleaner (zero `unsafe`, zero `conntrack` CLI subprocesses).
 pub struct NetlinkConntrackCleaner {
     sock: OwnedFd,
     /// [`CT_PASS_DEADLINE`], shorter in tests.
     pass_deadline: Duration,
+    /// The receive timeout of one reply datagram when the pass deadline is
+    /// further away.
+    recv_timeout: Duration,
+    /// The `SO_RCVTIMEO` currently set on `sock`.
+    sock_timeout: Duration,
+    /// RC16FC-07-R11 (R10-3): `sock` may still hold part of an abandoned
+    /// reply; the next request first replaces it via `opener`.
+    sock_dirty: bool,
+    /// Creates a bound replacement socket (`None`: none can be made, a
+    /// dirty socket fails the next request).
+    opener: Option<CtSocketOpener>,
+    /// RC16FC-07-R11 (R10-1): opens the `NETLINK_ROUTE` socket of
+    /// [`ConntrackCleaner::local_routes`] in the same namespace (`None`: the
+    /// calling thread's).
+    route_opener: Option<crate::backend::RouteSocketOpener>,
 }
 
 impl NetlinkConntrackCleaner {
@@ -875,7 +1008,7 @@ impl NetlinkConntrackCleaner {
     /// follow a [`crate::NetlinkNftBackend`] should come from
     /// [`crate::NftBackend::default_conntrack_cleaner`], which verifies that.
     pub fn open() -> Result<Self, NftError> {
-        Self::open_via(Self::new_socket)
+        Self::open_via(Arc::new(Self::new_socket), None)
     }
 
     /// Creates the raw (unbound) `NETLINK_NETFILTER` socket [`Self::open`] uses.
@@ -889,36 +1022,77 @@ impl NetlinkConntrackCleaner {
         .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "open ctnetlink socket"))
     }
 
-    /// R5 P1-1: like [`Self::open`], but the socket comes from `create`
-    /// (e.g. a `socket()` call bracketed by network-namespace checks).
+    /// R5 P1-1: like [`Self::open`], but sockets come from `opener` (e.g. a
+    /// `socket()` call bracketed by network-namespace checks), and the route
+    /// snapshot from `route_opener` (R11, R10-1).
     pub(crate) fn open_via(
-        create: impl FnOnce() -> Result<OwnedFd, NftError>,
+        create: CtSocketOpener,
+        route_opener: Option<crate::backend::RouteSocketOpener>,
     ) -> Result<Self, NftError> {
-        let sock = create()?;
-
-        sockopt::set_socket_timeout(&sock, Timeout::Recv, Some(NFNETLINK_RECV_TIMEOUT)).map_err(
-            |e| NftError::from_os_errno(e, NftErrorKind::Io, "set ctnetlink SO_RCVTIMEO"),
-        )?;
-
-        let addr = SocketAddrNetlink::new(0, 0);
-        rustix::net::bind(&sock, &addr)
-            .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "bind ctnetlink socket"))?;
-
+        let opener: CtSocketOpener = Arc::new(move || Self::bind_new(create()?));
+        let sock = opener()?;
         Ok(Self {
             sock,
             pass_deadline: CT_PASS_DEADLINE,
+            recv_timeout: NFNETLINK_RECV_TIMEOUT,
+            sock_timeout: NFNETLINK_RECV_TIMEOUT,
+            sock_dirty: false,
+            opener: Some(opener),
+            route_opener,
         })
     }
 
+    /// Sets the receive timeout of the raw `sock` and binds it.
+    fn bind_new(sock: OwnedFd) -> Result<OwnedFd, NftError> {
+        sockopt::set_socket_timeout(&sock, Timeout::Recv, Some(NFNETLINK_RECV_TIMEOUT)).map_err(
+            |e| NftError::from_os_errno(e, NftErrorKind::Io, "set ctnetlink SO_RCVTIMEO"),
+        )?;
+        let addr = SocketAddrNetlink::new(0, 0);
+        rustix::net::bind(&sock, &addr)
+            .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "bind ctnetlink socket"))?;
+        Ok(sock)
+    }
+
+    /// A cleaner on `sock` as is (its receive timeout is the per-datagram
+    /// one), with no way to replace it unless a test hook gives one.
     #[cfg(test)]
     pub(crate) fn from_fd(sock: OwnedFd) -> Self {
+        let recv_timeout = sockopt::socket_timeout(&sock, Timeout::Recv)
+            .ok()
+            .flatten()
+            .unwrap_or(NFNETLINK_RECV_TIMEOUT);
         Self {
             sock,
             pass_deadline: CT_PASS_DEADLINE,
+            recv_timeout,
+            sock_timeout: recv_timeout,
+            sock_dirty: false,
+            opener: None,
+            route_opener: None,
         }
     }
 
-    fn send_all(&self, bytes: &[u8], ctx: &str) -> Result<(), NftError> {
+    /// Before a request: replaces a socket an aborted pass left mid-reply.
+    fn ensure_clean_socket(&mut self) -> Result<(), NftError> {
+        if !self.sock_dirty {
+            return Ok(());
+        }
+        let Some(opener) = self.opener.clone() else {
+            return Err(NftError::new(
+                NftErrorKind::Io,
+                "ctnetlink socket",
+                "a previous pass stopped mid-reply and no new socket can be opened",
+            ));
+        };
+        self.sock = opener()?;
+        // Unknown: the next receive sets it.
+        self.sock_timeout = Duration::MAX;
+        self.sock_dirty = false;
+        Ok(())
+    }
+
+    fn send_all(&mut self, bytes: &[u8], ctx: &str) -> Result<(), NftError> {
+        self.ensure_clean_socket()?;
         let sent = rustix::net::send(&self.sock, bytes, SendFlags::empty())
             .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, ctx))?;
         if sent != bytes.len() {
@@ -931,28 +1105,84 @@ impl NetlinkConntrackCleaner {
         Ok(())
     }
 
+    /// RC16FC-07-R11 (R10-3): receives one reply datagram, waiting no longer
+    /// than the per-datagram timeout or what is left until `deadline`. Any
+    /// failure leaves the socket mid-reply (`sock_dirty`): the next request
+    /// gets a fresh one.
+    fn recv_by(&mut self, buf: &mut [u8], deadline: Instant, ctx: &str) -> Result<usize, NftError> {
+        let res = self.recv_by_inner(buf, deadline, ctx);
+        if res.is_err() {
+            self.sock_dirty = true;
+        }
+        res
+    }
+
+    fn recv_by_inner(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Instant,
+        ctx: &str,
+    ) -> Result<usize, NftError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(incomplete_pass(format!(
+                "{ctx}: pass deadline {:?} reached mid-reply",
+                self.pass_deadline
+            )));
+        }
+        let wait = left.min(self.recv_timeout);
+        if wait != self.sock_timeout {
+            sockopt::set_socket_timeout(&self.sock, Timeout::Recv, Some(wait))
+                .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, ctx))?;
+            self.sock_timeout = wait;
+        }
+        let (n, _) = rustix::net::recv(&self.sock, buf, RecvFlags::empty()).map_err(|e| {
+            if wait < self.recv_timeout && Instant::now() >= deadline {
+                incomplete_pass(format!(
+                    "{ctx}: pass deadline {:?} reached",
+                    self.pass_deadline
+                ))
+            } else {
+                NftError::new(NftErrorKind::Io, ctx, e.to_string())
+            }
+        })?;
+        if n == 0 {
+            return Err(NftError::new(NftErrorKind::Protocol, ctx, "unexpected EOF"));
+        }
+        Ok(n)
+    }
+
     /// One dump of `family`, and whether it is complete. RC16FC-07-R9: an
     /// interrupted dump (`NLM_F_DUMP_INTR`) is read to its end and retried;
     /// the rows of the [`CT_DUMP_MAX_ATTEMPTS`]th (or of the last attempt
-    /// before the pass deadline from `start`) are returned even if
-    /// interrupted, as upstream cleans with a partial result after its EINTR
-    /// retries (cleanup.go:51-59), marked incomplete (R10, R9-4:
-    /// conntrack.go:59-65 reports it).
-    fn dump_family(&self, family: u8, start: Instant) -> Result<(Vec<CtEntry>, bool), NftError> {
+    /// before `deadline`) are returned even if interrupted, as upstream
+    /// cleans with a partial result after its EINTR retries
+    /// (cleanup.go:51-59), marked incomplete (R10, R9-4: conntrack.go:59-65
+    /// reports it).
+    fn dump_family(
+        &mut self,
+        family: u8,
+        deadline: Instant,
+    ) -> Result<(Vec<CtEntry>, bool), NftError> {
         let mut attempt = 1;
         loop {
-            let (entries, interrupted) = self.dump_family_once(family)?;
+            let (entries, interrupted) = self.dump_family_once(family, deadline)?;
             if !interrupted {
                 return Ok((entries, true));
             }
-            if attempt >= CT_DUMP_MAX_ATTEMPTS || start.elapsed() >= self.pass_deadline {
+            if attempt >= CT_DUMP_MAX_ATTEMPTS || Instant::now() >= deadline {
                 return Ok((entries, false));
             }
             attempt += 1;
         }
     }
 
-    fn dump_family_once(&self, family: u8) -> Result<(Vec<CtEntry>, bool), NftError> {
+    fn dump_family_once(
+        &mut self,
+        family: u8,
+        deadline: Instant,
+    ) -> Result<(Vec<CtEntry>, bool), NftError> {
+        const CTX: &str = "IPCTNL_MSG_CT_GET dump recv";
         let (req, seq) = encode_ct_dump_request(family)?;
         self.send_all(&req, "IPCTNL_MSG_CT_GET dump send")?;
 
@@ -960,48 +1190,30 @@ impl NetlinkConntrackCleaner {
         let mut interrupted = false;
         let mut recv_buf = vec![0u8; 65_536];
         loop {
-            let (n, _) =
-                rustix::net::recv(&self.sock, &mut recv_buf, RecvFlags::empty()).map_err(|e| {
-                    NftError::new(
-                        NftErrorKind::Io,
-                        "IPCTNL_MSG_CT_GET dump recv",
-                        e.to_string(),
-                    )
-                })?;
-            if n == 0 {
-                return Err(NftError::new(
-                    NftErrorKind::Protocol,
-                    "IPCTNL_MSG_CT_GET dump recv",
-                    "unexpected EOF",
-                ));
-            }
+            let n = self.recv_by(&mut recv_buf, deadline, CTX)?;
             let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-            let done = parse_ct_dump_datagram_into(slice, seq, &mut entries, &mut interrupted)?;
-            if done {
-                return Ok((entries, interrupted));
+            match parse_ct_dump_datagram_into(slice, seq, &mut entries, &mut interrupted) {
+                Ok(true) => return Ok((entries, interrupted)),
+                Ok(false) => {}
+                Err(err) => {
+                    self.sock_dirty = true;
+                    return Err(err);
+                }
             }
         }
     }
 
-    fn delete_entry(&self, entry: &CtEntry) -> Result<bool, NftError> {
+    fn delete_entry(&mut self, entry: &CtEntry, deadline: Instant) -> Result<bool, NftError> {
+        const CTX: &str = "IPCTNL_MSG_CT_DELETE recv";
         let (req, seq) = encode_ct_delete_request(entry)?;
         self.send_all(&req, "IPCTNL_MSG_CT_DELETE send")?;
 
         let mut recv_buf = vec![0u8; 4096];
         loop {
-            let (n, _) =
-                rustix::net::recv(&self.sock, &mut recv_buf, RecvFlags::empty()).map_err(|e| {
-                    NftError::new(NftErrorKind::Io, "IPCTNL_MSG_CT_DELETE recv", e.to_string())
-                })?;
-            if n == 0 {
-                return Err(NftError::new(
-                    NftErrorKind::Protocol,
-                    "IPCTNL_MSG_CT_DELETE recv",
-                    "unexpected EOF",
-                ));
-            }
+            let n = self.recv_by(&mut recv_buf, deadline, CTX)?;
             let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-            if let Some(errno) = parse_ct_delete_ack(slice, seq)? {
+            let ack = parse_ct_delete_ack(slice, seq).inspect_err(|_| self.sock_dirty = true)?;
+            if let Some(errno) = ack {
                 if errno == 0 {
                     return Ok(true);
                 }
@@ -1036,19 +1248,22 @@ impl NetlinkConntrackCleaner {
     /// * The kernel refused a delete: every other match was still deleted.
     /// * R9-6: a transport failure on a delete (no reply within the socket's
     ///   receive timeout, a broken socket) stops the pass at once with that
-    ///   error; reaching [`CT_PASS_DEADLINE`] stops it with
-    ///   [`NftErrorKind::Incomplete`].
+    ///   error. R11 (R10-3): [`CT_PASS_DEADLINE`] is one absolute deadline
+    ///   for the whole pass, enforced inside every receive (a slow multipart
+    ///   dump, a late ACK) and before every delete; reaching it stops the
+    ///   pass with [`NftErrorKind::Incomplete`]. A pass stopped mid-reply
+    ///   leaves its socket to be replaced before the next request.
     pub fn evict_matching(
-        &self,
+        &mut self,
         family: u8,
         pred: impl Fn(&CtEntry) -> bool,
     ) -> Result<usize, NftError> {
-        let start = Instant::now();
-        let (entries, complete) = self.dump_family(family, start)?;
+        let deadline = Instant::now() + self.pass_deadline;
+        let (entries, complete) = self.dump_family(family, deadline)?;
         let mut evicted = 0;
         let mut first_err = None;
         for entry in entries.iter().filter(|e| pred(e)) {
-            if start.elapsed() >= self.pass_deadline {
+            if Instant::now() >= deadline {
                 return Err(incomplete_pass(format!(
                     "pass deadline {:?} reached after {evicted} deletes",
                     self.pass_deadline
@@ -1056,7 +1271,7 @@ impl NetlinkConntrackCleaner {
             }
             // RC16FC-07-R9: as upstream's `ConntrackDeleteFilters`, a delete
             // the kernel refuses does not stop the others (conntrack.go:67-87).
-            match self.delete_entry(entry) {
+            match self.delete_entry(entry, deadline) {
                 Ok(true) => evicted += 1,
                 Ok(false) => {}
                 Err(err) if matches!(err.kind(), NftErrorKind::Kernel { .. }) => {
@@ -1100,6 +1315,13 @@ impl ConntrackCleaner for NetlinkConntrackCleaner {
             }
         }
         first_err.map_or(Ok(evicted), Err)
+    }
+
+    fn local_routes(&mut self) -> Result<LocalRouteTable, NftError> {
+        match &self.route_opener {
+            Some(opener) => discover_local_route_table_via(|| opener()),
+            None => discover_local_route_table(),
+        }
     }
 }
 
@@ -1913,7 +2135,7 @@ mod tests {
             rustix::net::send(&server, &build_nlmsg_error(seq, 0), SendFlags::empty())
                 .expect("ack");
         });
-        let cleaner = NetlinkConntrackCleaner::from_fd(client);
+        let mut cleaner = NetlinkConntrackCleaner::from_fd(client);
         let evicted = cleaner
             .evict_matching(NFPROTO_IPV4, |e| e.reply.src_ip == voter)
             .expect("evict_matching");

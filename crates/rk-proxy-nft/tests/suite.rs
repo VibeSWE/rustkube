@@ -7219,6 +7219,8 @@ fn rc16fc07_udp_reconcile_follows_dispatch_ownership_and_falls_through() {
 
     let backend = Arc::new(FakeNftBackend::new());
     let cleaner = FakeConntrackCleaner::new();
+    // R11 (R10-1): X is a node address.
+    udp_r9_shim::set_local(&cleaner, &["192.0.2.10"]);
     for e in all {
         cleaner.insert_entry(e);
     }

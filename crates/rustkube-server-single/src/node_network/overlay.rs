@@ -329,7 +329,7 @@ fn evict_moved_flows(own: Ipv4Cidr, moved: &[Ipv4Addr]) {
         .collect::<Vec<_>>()
         .join(",");
     let res = NetlinkConntrackCleaner::open()
-        .and_then(|ct| ct.evict_matching(NFPROTO_IPV4, |e| moved_flow(e, own, moved)));
+        .and_then(|mut ct| ct.evict_matching(NFPROTO_IPV4, |e| moved_flow(e, own, moved)));
     match res {
         Ok(0) => {}
         Ok(n) => log::info(
