@@ -307,13 +307,20 @@ i915_after_rollback() { # K3s again, gate open: the plugin re-registers with K3s
   i915_state "k3s-after" "$kc" "$I915_LOG1" "$I915_SEEN1"
 }
 
-# --- pod network continuity (coordinator 2026-12-14): every node keeps its exact pre-cutover .spec.podCIDR(s) after
-# the cutover and after the rollback (no reallocation), and a pod IP from before the cutover is still reachable.
-#   podcidr_rustkube / podcidr_rollback   .spec.podCIDR + .spec.podCIDRs of every node equal the K3s pre-cutover values
-#   pod_ip_rustkube / pod_ip_rollback     the pre-cutover IP of pod rr-ipkeep (busybox httpd :8080) answers from the host
+# --- pod network continuity (coordinator 2026-12-14, ruling 2026-12-14: a pod IP is NOT kept across the cutover, the
+# sandboxes are recreated on another runtime). Every node keeps its exact pre-cutover .spec.podCIDR(s), and the
+# recreated pods are reachable the Kubernetes way, after the cutover and after the rollback:
+#   podcidr_<s>       .spec.podCIDR + .spec.podCIDRs of every node equal the K3s pre-cutover values (hard)
+#   pod_in_cidr_<s>   pod rr-ipkeep (busybox httpd :8080) is Running with an IP inside its node's preserved podCIDR
+#   svc_endpoints_<s> Service rr-ipkeep-svc's EndpointSlice names exactly that IP within 30 s of the pod Running
+#   svc_clusterip_<s> the Service ClusterIP (unchanged from K3s) answers from the host
+#   svc_dns_<s>       from pod rr-dnsclient, rr-ipkeep-svc.default.svc.cluster.local answers through cluster DNS
+# (<s> = rustkube | rollback)
 podcidrs() { kc "$1" get nodes -o 'jsonpath={range .items[*]}{.metadata.name} {.spec.podCIDR} {.spec.podCIDRs}{"\n"}{end}' 2>/dev/null | LC_ALL=C sort || true; }
-ipkeep_ip() { kc "$1" get pod rr-ipkeep -o 'jsonpath={.status.phase} {.status.podIP}' 2>/dev/null || true; }
+ipkeep_ip() { kc "$1" get pod rr-ipkeep -o 'jsonpath={.status.phase} {.status.podIP} {.spec.nodeName}' 2>/dev/null || true; }
 http_ok() { curl -s -o /dev/null -m 3 -w '%{http_code}' "http://$1:8080/" 2>/dev/null | grep -qx 200; }
+slice_ips() { kc "$1" get endpointslices -n default -l kubernetes.io/service-name=rr-ipkeep-svc -o 'jsonpath={range .items[*].endpoints[*]}{.addresses[0]}{" "}{end}' 2>/dev/null | xargs || true; }
+DNS_NAME=rr-ipkeep-svc.default.svc.cluster.local
 net_on_k3s() {
   podcidrs "$K3S_KC" >"$O/podcidr.k3s0"; echo "--- podCIDRs on K3s"; cat "$O/podcidr.k3s0"
   [ -s "$O/podcidr.k3s0" ] && awk '$2 == "" {bad=1} END {exit bad}' "$O/podcidr.k3s0" || echo "WARN: a K3s node has no podCIDR"
@@ -323,12 +330,26 @@ kind: Pod
 metadata: {name: rr-ipkeep, namespace: default, labels: {app: rr-ipkeep}}
 spec:
   containers: [{name: c, image: $BUSY, command: ["sh", "-c", "mkdir -p /www && echo ipkeep > /www/index.html && exec httpd -f -p 8080 -h /www"]}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rr-ipkeep-svc, namespace: default}
+spec: {selector: {app: rr-ipkeep}, ports: [{port: 8080, targetPort: 8080}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: rr-dnsclient, namespace: default}
+spec:
+  containers: [{name: c, image: $BUSY, command: ["sleep", "1000000"]}]
 EOF
-  wait_phase "$K3S_KC" rr-ipkeep Running 180 || true
-  local s; s=$(ipkeep_ip "$K3S_KC"); IPKEEP=${s#* }; echo "$IPKEEP" >"$O/ipkeep.ip"; echo "rr-ipkeep on K3s: $s"
-  if [ "${s%% *}" = Running ] && http_ok "$IPKEEP"; then echo "baseline: $IPKEEP:8080 answers from the host"
-  else echo "WARN: baseline unreachable ($s): the pod_ip cases will fail as unproven"; fi
+  wait_phase "$K3S_KC" rr-ipkeep Running 180 || true; wait_phase "$K3S_KC" rr-dnsclient Running 180 || true
+  SVC_IP=$(kc "$K3S_KC" get svc rr-ipkeep-svc -o 'jsonpath={.spec.clusterIP}' 2>/dev/null || true); echo "$SVC_IP" >"$O/ipkeep-svc.ip"
+  local s; s=$(ipkeep_ip "$K3S_KC"); echo "rr-ipkeep on K3s: $s; Service $SVC_IP; slice [$(slice_ips "$K3S_KC")]"
+  http_ok "$SVC_IP" && echo "baseline: ClusterIP $SVC_IP:8080 answers from the host" || echo "WARN: baseline ClusterIP unreachable"
+  [ "$(kc "$K3S_KC" exec rr-dnsclient -- wget -q -T 3 -O - "http://$DNS_NAME:8080/" 2>/dev/null)" = ipkeep ] \
+    && echo "baseline: $DNS_NAME answers from rr-dnsclient" || echo "WARN: baseline DNS path failed"
 }
+in_cidr() { python3 -I -c 'import ipaddress, sys; ip = ipaddress.ip_address(sys.argv[1]); sys.exit(0 if any(ip in ipaddress.ip_network(c) for c in sys.argv[2:]) else 1)' "$@" 2>/dev/null; }
 net_check() { # kc tag case-suffix
   podcidrs "$1" >"$O/podcidr.$2"; echo "--- podCIDRs ($2)"; cat "$O/podcidr.$2"
   if [ -s "$O/podcidr.k3s0" ] && cmp -s "$O/podcidr.k3s0" "$O/podcidr.$2"; then
@@ -336,9 +357,23 @@ net_check() { # kc tag case-suffix
   else
     case_line "podcidr_$3" FAIL "pre-cutover [$(tr '\n' ';' <"$O/podcidr.k3s0")] now [$(tr '\n' ';' <"$O/podcidr.$2")]"
   fi
-  local ip s; ip=$(cat "$O/ipkeep.ip" 2>/dev/null); wait_phase "$1" rr-ipkeep Running 180 || true; s=$(ipkeep_ip "$1")
-  if [ -n "$ip" ] && http_ok "$ip"; then case_line "pod_ip_$3" PASS "pre-cutover pod IP $ip:8080 answers (rr-ipkeep now: $s)"
-  else case_line "pod_ip_$3" FAIL "pre-cutover pod IP ${ip:-unknown}:8080 does not answer (rr-ipkeep now: ${s:-absent})"; fi
+  local s phase ip node cidrs t0 dt=-1 sl svc out
+  wait_phase "$1" rr-ipkeep Running 180 || true; t0=$SECONDS; s=$(ipkeep_ip "$1"); read -r phase ip node <<<"$s"
+  cidrs=$(awk -v n="$node" '$1 == n {print $2; gsub(/[][",]/, " ", $3); print $3}' "$O/podcidr.k3s0" | xargs)
+  if [ "$phase" = Running ] && [ -n "$ip" ] && [ -n "$cidrs" ] && in_cidr "$ip" $cidrs; then
+    case_line "pod_in_cidr_$3" PASS "rr-ipkeep Running at $ip on $node, inside its preserved podCIDR(s) $cidrs"
+  else case_line "pod_in_cidr_$3" FAIL "rr-ipkeep: ${s:-absent}; node podCIDR(s) before the cutover: ${cidrs:-unknown}"; fi
+  while [ $((SECONDS - t0)) -le 30 ]; do sl=$(slice_ips "$1"); [ -n "$ip" ] && [ "$sl" = "$ip" ] && { dt=$((SECONDS - t0)); break; }; sleep 1; done
+  if [ "$dt" -ge 0 ]; then case_line "svc_endpoints_$3" PASS "EndpointSlice names exactly $ip, ${dt}s after the pod was seen Running"
+  else case_line "svc_endpoints_$3" FAIL "EndpointSlice [${sl:-none}] did not name exactly ${ip:-?} within 30 s"; fi
+  svc=$(cat "$O/ipkeep-svc.ip" 2>/dev/null); local now; now=$(kc "$1" get svc rr-ipkeep-svc -o 'jsonpath={.spec.clusterIP}' 2>/dev/null || true)
+  local ok=no; for _ in $(seq 1 30); do [ -n "$svc" ] && http_ok "$svc" && { ok=yes; break; }; sleep 1; done
+  if [ "$ok" = yes ] && [ "$now" = "$svc" ]; then case_line "svc_clusterip_$3" PASS "ClusterIP $svc:8080 (unchanged) answers from the host"
+  else case_line "svc_clusterip_$3" FAIL "ClusterIP before ${svc:-?} now ${now:-absent}, answers from the host: $ok"; fi
+  wait_phase "$1" rr-dnsclient Running 180 || true; out=""
+  for _ in $(seq 1 30); do out=$(kc "$1" exec rr-dnsclient -- wget -q -T 3 -O - "http://$DNS_NAME:8080/" 2>&1 | tail -1); [ "$out" = ipkeep ] && break; sleep 1; done
+  if [ "$out" = ipkeep ]; then case_line "svc_dns_$3" PASS "$DNS_NAME:8080 answers from rr-dnsclient through cluster DNS"
+  else case_line "svc_dns_$3" FAIL "$DNS_NAME:8080 from rr-dnsclient: ${out:-no output}"; fi
 }
 net_on_rustkube() { net_check "$RK_KC" rk rustkube; }
 net_after_rollback() { net_check "$K3S_KC" k3s1 rollback; }

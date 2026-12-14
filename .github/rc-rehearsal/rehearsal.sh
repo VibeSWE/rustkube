@@ -54,7 +54,7 @@ log "[1b] volume hazards on K3s (lp_ok Retain, lp_delete Delete, foreign hostPat
 hazards_on_k3s >>"$O/rehearsal.log" 2>&1
 log "[1d] synthetic gpu.intel.com/i915 device plugin + GPU-limited workload on K3s"
 i915_on_k3s >>"$O/rehearsal.log" 2>&1
-log "[1e] pod network: node podCIDRs + a pod IP to keep"
+log "[1e] pod network: node podCIDRs + pod rr-ipkeep, Service rr-ipkeep-svc, DNS client rr-dnsclient"
 net_on_k3s >>"$O/rehearsal.log" 2>&1
 "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name pre-cutover --etcd-snapshot-compress=false >>"$O/k3s-1.log" 2>&1
 PRE_SNAP=$(ls -1 "$K3S_DATA"/server/db/snapshots/pre-cutover* | head -1)
@@ -117,7 +117,7 @@ log "[2b] volume hazards on RustKube (hand off lp_ok only)"
 hazards_on_rustkube >>"$O/rehearsal.log" 2>&1
 log "[2c] i915: workload held while the plugin is gated, runs with the device after re-registration"
 i915_on_rustkube >>"$O/rehearsal.log" 2>&1
-log "[2d] pod network: podCIDRs unchanged, pre-cutover pod IP reachable"
+log "[2d] pod network: podCIDRs unchanged; recreated pod in its podCIDR, endpoints, ClusterIP and DNS answer"
 net_on_rustkube >>"$O/rehearsal.log" 2>&1
 openssl pkey -in "$K3S_DATA/server/tls/service.key" -pubout >"$W/sa-keys.pem"
 openssl pkey -in "$RK_DATA/pki/sa.key" -pubout >>"$W/sa-keys.pem"
