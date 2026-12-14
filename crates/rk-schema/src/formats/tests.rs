@@ -522,3 +522,122 @@ fn f320_a2_4_typed_union_enforces_string_formats() {
         );
     }
 }
+
+/// F-333-R3-NUMRANGE: the numeric validator's range checks
+/// (kube-openapi `validate/validator.go:139-204`, `values.go:329-386`).
+fn numrange_schema() -> CompiledSchema {
+    CompiledSchema::from_json_str(
+        r#"{"type":"object","properties":{
+            "i":{"type":"integer","format":"int32"},
+            "f":{"type":"number","format":"float"},
+            "d":{"type":"number","format":"double"},
+            "m":{"type":"integer","format":"int32","maximum":5000000000},
+            "u":{"type":"integer","format":"int32","x-kubernetes-int-or-string":true},
+            "status":{"type":"object","properties":{"i":{"type":"integer","format":"int32"}}}}}"#,
+    )
+    .expect("schema")
+}
+
+/// `(kind, field, detail)` of every error.
+fn numrange_errors(errs: &crate::ErrorList) -> Vec<(ValidationErrorKind, String, String)> {
+    errs.iter()
+        .map(|e| (e.kind, e.field.clone(), e.detail.clone()))
+        .collect()
+}
+
+/// The error upstream reports at a custom resource validator's root
+/// (`field.Invalid(nil, "", msg)`, rendered `<nil>`).
+fn numrange_cause(msg: &str) -> Vec<(ValidationErrorKind, String, String)> {
+    vec![(
+        ValidationErrorKind::Invalid,
+        "<nil>".to_owned(),
+        format!(r#"Invalid value: "": {msg}"#),
+    )]
+}
+
+/// `int32` refuses a value past `i32` (upstream rejects 3000000000) and
+/// accepts `i32::MAX`; persisted validation skips the check like formats
+/// (F-333 audit2 R2-01), and a custom resource's int-or-string node has two
+/// types, so nothing is checked there.
+#[test]
+fn f333_r3_numrange_int32_values_must_fit_i32() {
+    let s = numrange_schema();
+    let doc = |j: &str| DynDoc::parse_str(j).expect("p");
+    assert_eq!(
+        numrange_errors(&s.validate(&doc(r#"{"i":3000000000}"#))),
+        numrange_cause("Checked value must be of type integer with format int32 in i")
+    );
+    assert!(s.validate(&doc(r#"{"i":2147483647}"#)).is_empty());
+    assert!(s.validate(&doc(r#"{"i":-2147483648}"#)).is_empty());
+    assert!(s.validate_persisted(&doc(r#"{"i":3000000000}"#)).is_empty());
+    assert!(s.validate(&doc(r#"{"u":3000000000}"#)).is_empty());
+    // A `/status` validator reports at its own root, `status`.
+    let st = doc(r#"{"status":{"i":3000000000}}"#);
+    let errs = s.validate_update_property("status", &st, None);
+    assert_eq!(
+        numrange_errors(&errs),
+        [(
+            ValidationErrorKind::Invalid,
+            "status".to_owned(),
+            r#"Invalid value: "": Checked value must be of type integer with format int32 in i"#
+                .to_owned()
+        )]
+    );
+}
+
+/// `float` refuses a number that overflows `f32` (`ConvertFloat32`);
+/// `double` checks nothing.
+#[test]
+fn f333_r3_numrange_float_values_must_fit_f32() {
+    let s = numrange_schema();
+    let doc = |j: &str| DynDoc::parse_str(j).expect("p");
+    assert_eq!(
+        numrange_errors(&s.validate(&doc(r#"{"f":1e39}"#))),
+        numrange_cause("Checked value must be of type number with format float in f")
+    );
+    assert!(s.validate(&doc(r#"{"f":3.4e38}"#)).is_empty());
+    assert!(s.validate(&doc(r#"{"d":1e300}"#)).is_empty());
+}
+
+/// A bound outside the format's range is reported for every value, before
+/// the bound is compared (`validator.go:170-185`).
+#[test]
+fn f333_r3_numrange_bounds_are_range_checked() {
+    let s = numrange_schema();
+    let doc = |j: &str| DynDoc::parse_str(j).expect("p");
+    assert_eq!(
+        numrange_errors(&s.validate(&doc(r#"{"m":1}"#))),
+        numrange_cause("Maximum boundary value must be of type integer with format int32 in m")
+    );
+}
+
+/// Defaults are range-checked too, with `ToKubeOpenAPI`'s declared type: the
+/// int-or-string node keeps `type: integer` there.
+#[test]
+fn f333_r3_numrange_defaults_use_the_declared_type() {
+    use rk_api_meta::validation::{FieldErrorType, FieldPath};
+
+    let s = CompiledSchema::from_json_str(
+        r#"{"type":"object","properties":{
+            "u":{"type":"integer","format":"int32","x-kubernetes-int-or-string":true,"default":3000000000}}}"#,
+    )
+    .expect("schema");
+    let errs = s.validate_defaults(
+        &FieldPath::new("s"),
+        true,
+        &mut crate::SchemaOnly,
+        1_000_000,
+    );
+    let got: Vec<_> = errs
+        .iter()
+        .map(|e| (e.type_, e.field.as_str(), e.detail.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [(
+            FieldErrorType::Invalid,
+            "s.properties[u].default",
+            "Checked value must be of type integer with format int32 in "
+        )]
+    );
+}
