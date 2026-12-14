@@ -832,23 +832,6 @@ pub(crate) fn check_meta(meta: &ObjectMeta, ns: &str, name: &str) -> Result<(), 
     Ok(())
 }
 
-/// F-329-A2-R5-1: why a CRD storage-key suffix is not exactly one valid definition
-/// name — one path segment, a DNS-1123 subdomain of the form `<plural>.<group>` —
-/// if it is not.
-fn invalid_crd_key_name(name: &str) -> Option<String> {
-    if name.is_empty() {
-        return Some("is empty".to_owned());
-    }
-    if name.contains('/') {
-        return Some("has more than one path segment".to_owned());
-    }
-    let errs = rk_api_meta::validation::is_dns1123_subdomain(name);
-    if !errs.is_empty() {
-        return Some(format!("is not a DNS-1123 subdomain: {}", errs.join("; ")));
-    }
-    (!name.contains('.')).then(|| "is not of the form <plural>.<group>".to_owned())
-}
-
 /// Maps source revisions into RustKube's fixed-width revision space.
 fn map_revs(kv: &SourceKv, offset: u64) -> Result<(Revision, Revision, u64), String> {
     let (Some(c), Some(m)) = (
@@ -924,18 +907,6 @@ impl Planner {
     /// silently drop the CRD and every object of it.
     fn crd(&mut self, kv: &SourceKv, key: &str) {
         let name = key.strip_prefix(rk_crd::CRD_PREFIX).unwrap_or_default();
-        // F-329-A2-R5-1: a key that does not name one definition is refused before
-        // the value is read, so no other group's objects are judged by it.
-        if let Some(why) = invalid_crd_key_name(name) {
-            self.reject_mandatory(
-                key,
-                format!(
-                    "CustomResourceDefinition key name `{name}` {why}: the definition and all \
-                     of its objects cannot be imported"
-                ),
-            );
-            return;
-        }
         let (plural, group) = name.split_once('.').unwrap_or((name, ""));
         let gp = (group.to_owned(), plural.to_owned());
         let mut mandatory = true;
@@ -959,7 +930,8 @@ impl Planner {
         mandatory: &mut bool,
     ) -> Result<CompiledCrd, String> {
         // `*mandatory` is set by the caller and stays set until the value has
-        // decoded (and transcoded) as a CRD RustKube can serve.
+        // decoded (and transcoded) as a CRD RustKube can serve and its name rules
+        // and key pass.
         let (c, m, v) = map_revs(kv, self.offset)?;
         let converted = super::crd_v1beta1::v1beta1_to_v1(&kv.value)
             .map_err(|e| format!("cannot convert from upstream storage: {e}"))?;
@@ -969,7 +941,13 @@ impl Planner {
         if crd.spec.preserve_unknown_fields {
             return Err(super::crd_v1beta1::PRESERVE_UNKNOWN_FIELDS_REASON.to_owned());
         }
-        // F-329-A2-R5-1: the definition the key names, still mandatory.
+        // F-329-A2-R5-1/R6-1: still mandatory, the definition's identity by
+        // rk-crd's own rules (`metadata.name` = `<plural>.<group>`, a DNS-1035
+        // plural, a dotted DNS-1123 group) and the key naming exactly it.
+        let errs = rk_crd::validation::validate_identity(&crd);
+        if !errs.is_empty() {
+            return Err(format!("invalid CustomResourceDefinition name: {errs}"));
+        }
         if crd.metadata.name != name {
             return Err(format!(
                 "metadata.name `{}` does not match its key name `{name}`",

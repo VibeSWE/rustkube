@@ -100,7 +100,10 @@ pub fn v1beta1_to_v1(raw: &[u8]) -> Result<Option<Converted>, String> {
     }
     // A CRD value that is not valid JSON (or nests deeper than the parser
     // allows) cannot be identified, so it cannot be imported faithfully.
-    let mut obj: Value = serde_json::from_slice(raw)
+    // F-329-A2-R6-4: parsed duplicate-aware ([`super::bundle::Strict`]), whatever
+    // its version: a repeated member anywhere could hide a type error upstream's
+    // decoder reports (or change a value), and no API server writes one.
+    let super::bundle::Strict(mut obj) = serde_json::from_slice(raw)
         .map_err(|e| format!("{KIND} value is not decodable JSON: {e}"))?;
     if obj.get("apiVersion").and_then(Value::as_str) != Some(API_VERSION_V1BETA1) {
         return Ok(None);
@@ -114,7 +117,7 @@ pub fn v1beta1_to_v1(raw: &[u8]) -> Result<Option<Converted>, String> {
     let root = obj
         .as_object_mut()
         .ok_or_else(|| "not a JSON object".to_owned())?;
-    check_v1beta1_types(root)?;
+    typed_decode(root)?;
     apply_v1beta1_defaults(root)?;
     let spec = object_at(root, "spec")?;
     spec_to_v1(spec)?;
@@ -334,7 +337,7 @@ fn default_stored_versions(root: &mut Map<String, Value>) -> Result<(), String> 
 // ---------------------------------------------------------------- v1beta1 -> v1
 
 /// A string field Go decodes as `""`: missing, `null` or empty (its type is checked
-/// first, [`check_v1beta1_types`]).
+/// first, [`typed_decode`]).
 fn unset_str(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => true,
@@ -352,98 +355,64 @@ fn unset_slice(v: Option<&Value>) -> bool {
     }
 }
 
-/// The JSON type a v1beta1 Go field decodes from.
-#[derive(Clone, Copy)]
-enum Ty {
-    Str,
-    Bool,
-    Slice,
-    Obj,
-}
-
-/// `m[k]` (`None` when missing or `null`, which decode as the zero value) when it
-/// has type `ty`; otherwise the decode error upstream reports.
-fn typed_field<'a>(
-    m: &'a Map<String, Value>,
-    path: &str,
-    k: &str,
-    ty: Ty,
-) -> Result<Option<&'a Value>, String> {
-    let ok = match (m.get(k), ty) {
-        (None | Some(Value::Null), _) => return Ok(None),
-        (Some(Value::String(_)), Ty::Str)
-        | (Some(Value::Bool(_)), Ty::Bool)
-        | (Some(Value::Array(_)), Ty::Slice)
-        | (Some(Value::Object(_)), Ty::Obj) => true,
-        _ => false,
-    };
-    let want = match ty {
-        Ty::Str => "a string",
-        Ty::Bool => "a boolean",
-        Ty::Slice => "an array",
-        Ty::Obj => "an object",
-    };
-    match m.get(k) {
-        Some(v) if !ok => Err(format!("`{path}{k}` is not {want}: {v}")),
-        v => Ok(v),
-    }
-}
-
-/// F-329-A2-R5-2: upstream decodes the typed v1beta1 object
-/// (`apiextensions/v1beta1/types.go`) before it defaults, drops or overwrites
-/// anything, so a field of the wrong JSON type fails the decode and is never
-/// repaired by a default. Checked for every field the conversion defaults,
-/// removes, overwrites or reads to choose a default; every other field is
-/// checked by the strict `v1` decode of the result.
-fn check_v1beta1_types(root: &Map<String, Value>) -> Result<(), String> {
-    use Ty::{Bool, Obj, Slice, Str};
-    fn obj(v: Option<&Value>) -> Option<&Map<String, Value>> {
-        v.and_then(Value::as_object)
-    }
-    if let Some(spec) = obj(typed_field(root, "", "spec", Obj)?) {
-        for (k, ty) in [
-            ("scope", Str),
-            ("version", Str),
-            ("versions", Slice),
-            ("preserveUnknownFields", Bool),
-            ("validation", Obj),
-            ("subresources", Obj),
-            ("additionalPrinterColumns", Slice),
-            ("selectableFields", Slice),
+/// F-329-A2-R6-2/R6-3: upstream decodes the stored bytes into its typed v1beta1
+/// object (`apiextensions/v1beta1/types.go`, `sigs.k8s.io/json`: an integer field
+/// takes an integer token in range, a string field a string, `null` the zero
+/// value) before it defaults or converts anything, and fails on the first type
+/// error. The v1beta1 and v1 types differ only in where they hold a few fields, so
+/// the original object is re-shaped WITHOUT defaulting or distributing — the
+/// top-level per-version fields (`validation` as `schema`, `subresources`,
+/// `additionalPrinterColumns`, `selectableFields`, and `version` as `name`) in one
+/// extra version entry of their own, every printer column's `JSONPath` as
+/// `jsonPath`, the conversion webhook fields under `webhook` — and decoded
+/// strictly as `v1`, every `versions[i]` member and nested field included. Its
+/// number tokens are the original ones: the duplicate-aware parse keeps an integer
+/// token an integer and makes any token with a fraction or an exponent a float,
+/// which the typed decoder refuses for an integer field (`9443.0`, `9443e0`).
+/// Free-form JSON (`default`, `example`, `enum`, preserved payloads) is
+/// normalized only afterwards, by the Go encoding of the converted object.
+fn typed_decode(root: &Map<String, Value>) -> Result<(), String> {
+    let mut probe = root.clone();
+    probe.insert("apiVersion".to_owned(), Value::from(API_VERSION_V1));
+    if let Some(Value::Object(spec)) = probe.get_mut("spec") {
+        let mut top = Map::new();
+        for (from, to) in [
+            ("version", "name"),
+            ("validation", "schema"),
+            ("subresources", "subresources"),
+            ("additionalPrinterColumns", "additionalPrinterColumns"),
+            ("selectableFields", "selectableFields"),
         ] {
-            typed_field(spec, "spec.", k, ty)?;
-        }
-        if let Some(names) = obj(typed_field(spec, "spec.", "names", Obj)?) {
-            for k in ["kind", "singular", "listKind"] {
-                typed_field(names, "spec.names.", k, Str)?;
+            if let Some(v) = spec.remove(from) {
+                top.insert(to.to_owned(), v);
             }
         }
-        if let Some(conv) = obj(typed_field(spec, "spec.", "conversion", Obj)?) {
-            let path = "spec.conversion.";
-            typed_field(conv, path, "strategy", Str)?;
-            typed_field(conv, path, "conversionReviewVersions", Slice)?;
-            if let Some(cc) = obj(typed_field(conv, path, "webhookClientConfig", Obj)?) {
-                typed_field(cc, "spec.conversion.webhookClientConfig.", "service", Obj)?;
+        match spec.get_mut("versions") {
+            None | Some(Value::Null) => {
+                spec.insert("versions".to_owned(), Value::from(vec![Value::Object(top)]));
+            }
+            Some(Value::Array(versions)) => versions.push(Value::Object(top)),
+            // Not an array: the typed decode reports it.
+            Some(_) => {}
+        }
+        if let Some(Value::Array(versions)) = spec.get_mut("versions") {
+            for v in versions.iter_mut().filter_map(Value::as_object_mut) {
+                if let Some(cols) = v.get_mut("additionalPrinterColumns") {
+                    columns_to_v1(cols)?;
+                }
             }
         }
-        for v in spec
-            .get("versions")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-        {
-            let v = v
-                .as_object()
-                .ok_or_else(|| "`spec.versions` item is not an object".to_owned())?;
-            typed_field(v, "spec.versions[].", "name", Str)?;
-            typed_field(v, "spec.versions[].", "storage", Bool)?;
-            typed_field(v, "spec.versions[].", "additionalPrinterColumns", Slice)?;
+        if let Some(Value::Object(conv)) = spec.get_mut("conversion") {
+            webhook_to_v1(conv)?;
         }
     }
-    if let Some(status) = obj(typed_field(root, "", "status", Obj)?) {
-        typed_field(status, "status.", "storedVersions", Slice)?;
-    }
-    Ok(())
+    let json = serde_json::to_vec(&Value::Object(probe))
+        .map_err(|e| format!("{KIND} JSON encode: {e}"))?;
+    rk_wire::decode_json::<CustomResourceDefinition>(&json, &strict_opts(), &mut Vec::new())
+        .map(|_| ())
+        .map_err(|e| {
+            format!("{API_VERSION_V1BETA1} {KIND} does not decode as upstream's typed object: {e}")
+        })
 }
 
 fn str_of<'a>(m: &'a Map<String, Value>, k: &str) -> &'a str {
@@ -589,30 +558,37 @@ fn spec_to_v1(spec: &mut Map<String, Value>) -> Result<(), String> {
         }
     }
     if let Some(conv) = opt_object(spec, "conversion")? {
-        if conv.contains_key("webhook") {
-            return Err(format!(
-                "`conversion.webhook` is not a field of {API_VERSION_V1BETA1}"
-            ));
-        }
-        let client = conv.remove("webhookClientConfig").filter(|v| !v.is_null());
-        let review = conv
-            .remove("conversionReviewVersions")
-            .filter(|v| !v.is_null());
-        if client.is_some() || review.is_some() {
-            let mut webhook = Map::new();
-            if let Some(r) = review {
-                webhook.insert("conversionReviewVersions".to_owned(), r);
-            }
-            if let Some(c) = client {
-                webhook.insert("clientConfig".to_owned(), c);
-            }
-            conv.insert("webhook".to_owned(), Value::Object(webhook));
-        }
+        webhook_to_v1(conv)?;
     }
     match spec.get("preserveUnknownFields") {
         None | Some(Value::Bool(_)) => Ok(()),
         Some(v) => Err(format!("`preserveUnknownFields` is not a boolean: {v}")),
     }
+}
+
+/// v1beta1 `conversion.{webhookClientConfig,conversionReviewVersions}` ->
+/// v1 `conversion.webhook.{clientConfig,conversionReviewVersions}`.
+fn webhook_to_v1(conv: &mut Map<String, Value>) -> Result<(), String> {
+    if conv.contains_key("webhook") {
+        return Err(format!(
+            "`conversion.webhook` is not a field of {API_VERSION_V1BETA1}"
+        ));
+    }
+    let client = conv.remove("webhookClientConfig").filter(|v| !v.is_null());
+    let review = conv
+        .remove("conversionReviewVersions")
+        .filter(|v| !v.is_null());
+    if client.is_some() || review.is_some() {
+        let mut webhook = Map::new();
+        if let Some(r) = review {
+            webhook.insert("conversionReviewVersions".to_owned(), r);
+        }
+        if let Some(c) = client {
+            webhook.insert("clientConfig".to_owned(), c);
+        }
+        conv.insert("webhook".to_owned(), Value::Object(webhook));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- v1 -> v1beta1
