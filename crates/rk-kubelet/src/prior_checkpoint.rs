@@ -285,10 +285,10 @@ fn decode(raw: &[u8]) -> core::result::Result<BTreeMap<String, Sections>, bool> 
             .push(line.to_owned());
     }
     // Known sections are validated whole; unknown ones are kept as read.
-    let valid = out
-        .values()
-        .filter_map(|s| s.get(&HISTORY))
-        .all(|h| decode_history(h).is_some() && section_bytes(h) <= MAX_SECTION);
+    let valid = out.values().filter_map(|s| s.get(&HISTORY)).all(|h| {
+        crate::container_journal::decode_all(h).is_some_and(|v| v.len() <= MAX_RECORDS_PER_POD)
+            && section_bytes(h) <= MAX_SECTION
+    });
     if !valid {
         return Err(false);
     }
@@ -550,6 +550,37 @@ impl PriorCheckpoint {
                     ..r.clone()
                 })
             })
+            .collect();
+        self.record_section(uid, HISTORY, &lines)
+    }
+
+    /// Pod `uid`'s container journal ([`crate::container_journal`]).
+    #[must_use]
+    pub fn journal(&self, uid: &str) -> Vec<crate::container_journal::Entry> {
+        crate::container_journal::decode_all(&self.section(uid, HISTORY)).unwrap_or_default()
+    }
+
+    /// Durably replaces pod `uid`'s container journal with `entries` (none:
+    /// removes it). Unchanged entries write nothing.
+    ///
+    /// # Errors
+    /// As [`Self::record_section`], or too many entries.
+    pub fn record_journal(
+        &self,
+        uid: &str,
+        entries: &[crate::container_journal::Entry],
+    ) -> Result<()> {
+        if entries.len() > MAX_RECORDS_PER_POD {
+            return Err(err(
+                ErrorKind::Invalid,
+                format!("container journal of pod {uid}: {} entries", entries.len()),
+            ));
+        }
+        let mut sorted: Vec<&crate::container_journal::Entry> = entries.iter().collect();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        let lines: Vec<String> = sorted
+            .into_iter()
+            .map(crate::container_journal::encode)
             .collect();
         self.record_section(uid, HISTORY, &lines)
     }
@@ -963,6 +994,29 @@ mod tests {
         c.complete_recovery(["u1".to_owned()]).unwrap();
         assert!(c.uncertain("u1"));
         assert_eq!(c.get("u1"), [rec("a", 0)]);
+    }
+
+    #[test]
+    fn the_journal_is_the_history_section() {
+        use crate::container_journal::{Entry, Kind, Observed, Phase};
+        let store = Arc::new(CheckpointDir::in_memory());
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        let o = Observed {
+            attempt: 2,
+            id: "k1-b-2".to_owned(),
+            phase: Phase::Running,
+            started_ns: 4,
+            exit: None,
+        };
+        let b = Entry::first("b", Kind::Init, &o, true);
+        let a = Entry::first("a", Kind::App, &o, false);
+        c.record_journal("u1", &[b.clone(), a.clone()]).unwrap();
+        c.record_section("u1", 'o', &lines(&["theirs"])).unwrap();
+        let again = PriorCheckpoint::new(store);
+        assert_eq!(again.journal("u1"), [a, b], "sorted by name");
+        assert_eq!(again.section("u1", 'o'), ["theirs"]);
+        again.record_journal("u1", &[]).unwrap();
+        assert!(again.journal("u1").is_empty() && again.uids() == ["u1"]);
     }
 
     #[test]
