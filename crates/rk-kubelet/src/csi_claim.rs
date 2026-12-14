@@ -1,0 +1,290 @@
+//! Checks and inputs of a PVC-backed CSI publication that the kubelet
+//! resolves before any node RPC (upstream `operationGenerator`,
+//! `csiAttacher.MountDevice` and `csiMountMgr.SetUpAt`):
+//!
+//! * [`node_affinity_hold`]: the bound PV's required `nodeAffinity` is
+//!   checked against the **current** labels of this kubelet's Node at
+//!   mount time (`checkNodeAffinity` → `CheckNodeAffinity`). A pod
+//!   restored already bound, created with an explicit `nodeName`, or whose
+//!   node labels changed never had that checked by the scheduler. A
+//!   mismatch, a missing Node or an unknown `nodeName` holds the pod
+//!   (retried) instead of publishing.
+//! * [`node_secrets`]: `spec.csi.nodeStageSecretRef` /
+//!   `nodePublishSecretRef` are resolved through the API at operation time
+//!   (`getCredentialsFromSecret`). An unresolvable reference holds the pod;
+//!   no RPC is made without its secrets. The values live only in memory
+//!   ([`CsiSecrets`] never prints them) and never reach a journal.
+//! * [`driver_fs_group_policy`]: `CSIDriver.spec.fsGroupPolicy` (empty: the
+//!   upstream default `ReadWriteOnceWithFSType`, also for a missing
+//!   `CSIDriver`).
+//! * [`check_claim_volume_mode`]: a claim used through `volumeMounts` must
+//!   be `Filesystem`, one used through `volumeDevices` must be `Block`
+//!   (upstream `desiredStateOfWorldPopulator`). Raw block volumes are
+//!   refused before any node RPC: this kubelet does not map
+//!   `volumeDevices` into containers, so a `Block` PV is never staged or
+//!   published (in particular never as a filesystem).
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use rk_api_core::core_v1 as v1;
+use rk_api_storage::CSIDriver;
+use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
+
+use crate::api::{NodeObj, SecretObj};
+use crate::error::{Error, ErrorKind, Result, err};
+
+/// Resolved CSI node secret data (`key → value`). `Debug` prints the keys
+/// only: the values are credentials and never reach a log line, an event
+/// or an error message.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CsiSecrets(pub BTreeMap<String, String>);
+
+impl fmt::Debug for CsiSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|k| (k, "<redacted>")))
+            .finish()
+    }
+}
+
+/// Why the PV's required `nodeAffinity` does not admit `node_name` right
+/// now (`Ok(None)`: no required affinity, or it matches the Node's current
+/// labels and name).
+///
+/// # Errors
+/// [`ErrorKind::Api`] for non-404 failures reading the Node.
+pub(crate) async fn node_affinity_hold<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    pv_name: &str,
+    pv: &v1::PersistentVolume,
+    node_name: &str,
+) -> Result<Option<String>> {
+    let required = pv
+        .spec
+        .node_affinity
+        .as_deref()
+        .and_then(|a| a.required.as_deref());
+    if required.is_none() {
+        return Ok(None);
+    }
+    if node_name.is_empty() {
+        return Ok(Some(format!(
+            "persistentvolume {pv_name} has a required nodeAffinity and the pod has no \
+             nodeName yet"
+        )));
+    }
+    let node = match client
+        .get_typed::<NodeObj>(
+            ctx,
+            NamespaceScope::Cluster,
+            node_name,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(n) => n.0,
+        Err(e) if e.is_not_found() => {
+            return Ok(Some(format!(
+                "node {node_name} not found: cannot check the nodeAffinity of \
+                 persistentvolume {pv_name}"
+            )));
+        }
+        Err(e) => return Err(Error::api("get node", e)),
+    };
+    let empty = BTreeMap::new();
+    let labels = node.metadata.labels.as_ref().unwrap_or(&empty);
+    if rk_volume_binding::pv_node_affinity_matches(pv, labels, node_name) {
+        Ok(None)
+    } else {
+        Ok(Some(format!(
+            "volume node affinity check failed: persistentvolume {pv_name} nodeAffinity \
+             does not match node {node_name} (current labels)"
+        )))
+    }
+}
+
+/// The Secret data of `reference` (`field` is `nodeStageSecretRef` or
+/// `nodePublishSecretRef`); empty without a reference. `Ok(Err(why))`:
+/// the reference cannot be resolved yet (the pod is held and retried).
+/// No message ever carries a value.
+///
+/// # Errors
+/// [`ErrorKind::Api`] for non-404 failures reading the Secret.
+pub(crate) async fn node_secrets<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    pv_name: &str,
+    field: &str,
+    reference: Option<&v1::SecretReference>,
+) -> Result<std::result::Result<CsiSecrets, String>> {
+    let Some(r) = reference else {
+        return Ok(Ok(CsiSecrets::default()));
+    };
+    let what = format!(
+        "{field} {}/{} of persistentvolume {pv_name}",
+        r.namespace, r.name
+    );
+    if r.name.is_empty() || r.namespace.is_empty() {
+        return Ok(Err(format!("{what}: name and namespace are required")));
+    }
+    let secret = match client
+        .get_typed::<SecretObj>(
+            ctx,
+            NamespaceScope::namespaced(&r.namespace),
+            &r.name,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(s) => s.0,
+        Err(e) if e.is_not_found() => return Ok(Err(format!("{what}: secret not found"))),
+        Err(e) => return Err(Error::api(&format!("get {what}"), e)),
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in secret.data.unwrap_or_default() {
+        match String::from_utf8(v.unwrap_or_default()) {
+            Ok(s) => {
+                out.insert(k, s);
+            }
+            Err(_) => return Ok(Err(format!("{what}: value of key {k:?} is not UTF-8"))),
+        }
+    }
+    for (k, v) in secret.string_data.unwrap_or_default() {
+        out.insert(k, v);
+    }
+    Ok(Ok(CsiSecrets(out)))
+}
+
+/// `CSIDriver.spec.fsGroupPolicy` (empty when the driver object or the
+/// field is missing: upstream defaults both to `ReadWriteOnceWithFSType`).
+#[must_use]
+pub(crate) fn driver_fs_group_policy(driver: Option<&CSIDriver>) -> String {
+    driver
+        .and_then(|d| d.spec.fs_group_policy.clone())
+        .unwrap_or_default()
+}
+
+/// Whether some container of `pod` lists volume `name` in
+/// `volumeMounts` (`.0`) / `volumeDevices` (`.1`).
+fn volume_uses(pod: &v1::Pod, name: &str) -> (bool, bool) {
+    let mut mounts = false;
+    let mut devices = false;
+    let mut add = |m: &[v1::VolumeMount], d: &[v1::VolumeDevice]| {
+        mounts |= m.iter().any(|x| x.name == name);
+        devices |= d.iter().any(|x| x.name == name);
+    };
+    for c in &pod.spec.init_containers {
+        add(&c.volume_mounts, &c.volume_devices);
+    }
+    for c in pod.spec.containers.iter().flatten() {
+        add(&c.volume_mounts, &c.volume_devices);
+    }
+    for ec in &pod.spec.ephemeral_containers {
+        let c = &ec.ephemeral_container_common;
+        add(&c.volume_mounts, &c.volume_devices);
+    }
+    (mounts, devices)
+}
+
+/// Upstream `desiredStateOfWorldPopulator` volume-mode check for the claim
+/// volume `name` resolved (through `source`: the bound PV, or the claim for
+/// a host-path PV) to `volumeMode: Block` (`block`) or `Filesystem`, plus
+/// this kubelet's refusal of raw block publication.
+///
+/// # Errors
+/// [`ErrorKind::Unsupported`] for any `Block` claim (raw block mapping is
+/// not available; nothing is staged or published) and for a `Filesystem`
+/// claim listed in `volumeDevices`.
+pub(crate) fn check_claim_volume_mode(
+    pod: &v1::Pod,
+    name: &str,
+    source: &str,
+    block: bool,
+) -> Result<()> {
+    let (mounts, devices) = volume_uses(pod, name);
+    if block {
+        let usage = if mounts {
+            ", but is specified in volumeMounts"
+        } else {
+            ""
+        };
+        return Err(err(
+            ErrorKind::Unsupported,
+            format!(
+                "volume {name:?} ({source}) has volumeMode Block{usage}: \
+                 raw block CSI volumes are not supported (volumeDevices are not mapped), \
+                 nothing was staged or published"
+            ),
+        ));
+    }
+    if devices {
+        return Err(err(
+            ErrorKind::Unsupported,
+            format!(
+                "volume {name:?} ({source}) has volumeMode Filesystem, but is specified \
+                 in volumeDevices"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csi_secrets_debug_never_prints_values() {
+        let s = CsiSecrets(BTreeMap::from([(
+            "password".to_owned(),
+            "hunter2-value".to_owned(),
+        )]));
+        let shown = format!("{s:?}");
+        assert!(shown.contains("password"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    fn pod_using(mounts: &[&str], devices: &[&str]) -> v1::Pod {
+        let mut pod = v1::Pod::default();
+        pod.spec.containers = Some(vec![v1::Container {
+            name: "c".to_owned(),
+            volume_mounts: mounts
+                .iter()
+                .map(|n| v1::VolumeMount {
+                    name: (*n).to_owned(),
+                    mount_path: format!("/{n}"),
+                    ..v1::VolumeMount::default()
+                })
+                .collect(),
+            volume_devices: devices
+                .iter()
+                .map(|n| v1::VolumeDevice {
+                    name: (*n).to_owned(),
+                    device_path: format!("/dev/{n}"),
+                })
+                .collect(),
+            ..v1::Container::default()
+        }]);
+        pod
+    }
+
+    #[test]
+    fn volume_mode_matches_usage_and_block_is_refused() {
+        let fs = pod_using(&["data"], &[]);
+        check_claim_volume_mode(&fs, "data", "persistentvolume pv", false)
+            .expect("filesystem mount");
+        let e = check_claim_volume_mode(&fs, "data", "persistentvolume pv", true)
+            .expect_err("block mount");
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert!(e.detail().contains("specified in volumeMounts"), "{e}");
+        let dev = pod_using(&[], &["data"]);
+        let e = check_claim_volume_mode(&dev, "data", "persistentvolume pv", true)
+            .expect_err("block device");
+        assert!(e.detail().contains("volumeMode Block"), "{e}");
+        let e = check_claim_volume_mode(&dev, "data", "persistentvolume pv", false)
+            .expect_err("fs device");
+        assert!(e.detail().contains("specified in volumeDevices"), "{e}");
+    }
+}
