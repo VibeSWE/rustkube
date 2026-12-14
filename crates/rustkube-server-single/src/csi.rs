@@ -44,9 +44,9 @@ use rk_kubelet::error::{Error, ErrorKind};
 use rk_kubelet::volumes::{CsiExpandOutcome, CsiVolume, CsiVolumeHost, FinalExpandError};
 use rk_store_api::KvStore;
 use rk_volume_manager::{
-    CsiRegistryBackend, CsiVolumeSpec, MountInfoSource, MountTable, NodeExpansion, PodUid,
-    PodVolumes, ProcSelfMountInfo, UniqueVolumeName, VolumeManager, VolumeManagerConfig,
-    VolumeSpec,
+    CsiRegistryBackend, CsiVolumeSpec, FsGroupChangePolicy, FsGroupPolicy, MountInfoSource,
+    MountTable, NodeExpansion, PodUid, PodVolumes, ProcSelfMountInfo, UniqueVolumeName,
+    VolumeManager, VolumeManagerConfig, VolumeSpec,
 };
 use tokio::task::JoinHandle;
 
@@ -612,7 +612,29 @@ pub fn expand_outcome(
     })
 }
 
-/// The `rk-volume-manager` spec of a kubelet [`CsiVolume`].
+/// `CSIDriver.spec.fsGroupPolicy` (upstream default
+/// `ReadWriteOnceWithFSType` when empty or unknown).
+fn fs_group_policy(policy: &str) -> FsGroupPolicy {
+    match policy {
+        "None" => FsGroupPolicy::None,
+        "File" => FsGroupPolicy::File,
+        _ => FsGroupPolicy::ReadWriteOnceWithFsType,
+    }
+}
+
+/// `securityContext.fsGroupChangePolicy` (`Always` when empty or unknown).
+fn fs_group_change_policy(policy: &str) -> FsGroupChangePolicy {
+    if policy == "OnRootMismatch" {
+        FsGroupChangePolicy::OnRootMismatch
+    } else {
+        FsGroupChangePolicy::Always
+    }
+}
+
+/// The `rk-volume-manager` spec of a kubelet [`CsiVolume`]: raw block mode
+/// (a `Block` capability, never a filesystem `Mount`), the resolved node
+/// stage / publish secrets and the driver's `fsGroupPolicy` carry through
+/// to `NodeStageVolume` / `NodePublishVolume`.
 #[must_use]
 pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
     VolumeSpec::Csi(CsiVolumeSpec {
@@ -622,11 +644,30 @@ pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
         read_only: v.read_only,
         fs_type: v.fs_type.clone(),
         mount_flags: v.mount_options.clone(),
+        block: v.block,
         access_mode: Some(access_mode(&v.access_modes, v.read_only)),
         volume_attributes: v.volume_attributes.clone(),
         publish_context: v.publish_context.clone(),
+        stage_secrets: v.node_stage_secrets.0.clone(),
+        publish_secrets: v.node_publish_secrets.0.clone(),
+        fs_group_policy: fs_group_policy(&v.fs_group_policy),
         ..CsiVolumeSpec::default()
     })
+}
+
+/// The `rk-volume-manager` pod of `volumes` (all of pod `uid`): the pod's
+/// `fsGroup` / `fsGroupChangePolicy` the kubelet planned into every volume.
+fn pod_volumes(uid: &PodUid, pod_uid: &str, volumes: &[(&str, &CsiVolume)]) -> PodVolumes {
+    let mut pod = volumes
+        .iter()
+        .fold(PodVolumes::new(uid.clone(), "", pod_uid), |p, (name, v)| {
+            p.with_volume(name, volume_spec(v))
+        });
+    if let Some((_, v)) = volumes.first() {
+        pod.fs_group = v.fs_group;
+        pod.fs_group_change_policy = fs_group_change_policy(&v.fs_group_change_policy);
+    }
+    pod
 }
 
 impl NodeCsi {
@@ -899,11 +940,7 @@ impl CsiVolumeHost for NodeCsi {
         volumes: &[(&str, &CsiVolume)],
     ) -> Result<BTreeMap<String, PathBuf>, Error> {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
-        let pod = volumes
-            .iter()
-            .fold(PodVolumes::new(uid.clone(), "", pod_uid), |p, (name, v)| {
-                p.with_volume(name, volume_spec(v))
-            });
+        let pod = pod_volumes(&uid, pod_uid, volumes);
         self.manager
             .add_pod(&pod)
             .map_err(|e| vol_err("CSI volumes", e))?;
