@@ -5380,9 +5380,11 @@ pub(crate) struct DeletePlan {
 /// (saturating, never panicking). The kubelet's kill deadline is made safe
 /// on its own (`rk_kubelet::lifecycle`).
 ///
-/// A shortening recovers the deletion's start first ([`deletion_start`]):
-/// rc16 stored `start + grace` in saturating seconds, which differs from
-/// Go's wrapped deadline exactly when `grace * 1e9` overflows `i64`.
+/// Every stored record is taken as Go wrote it, with no plausibility
+/// heuristic (same-second creation, protobuf truncation and the
+/// `time.Duration` minimum all follow Go literally, F-332-R5-1). rc16's
+/// legacy records are made Go-shaped once, where a Pod is decoded from
+/// storage ([`normalize_rc16_deletion`]).
 pub(crate) fn before_delete<K: ApiKind>(
     obj: &mut K,
     opts: &DeleteOptions,
@@ -5402,10 +5404,12 @@ pub(crate) fn before_delete<K: ApiKind>(
         };
         return match requested {
             Some(mut p) if p < cur => {
-                let created = obj.meta().creation_timestamp;
-                // An unknown start shortens (or forces) relative to `now`.
-                let start = deletion_start(ts, cur, created, now).unwrap_or(now);
-                let mut shortened = start.add_go_duration(Time::go_duration_secs(p));
+                // delete.go:132-133, literally: back by `-time.Second *
+                // time.Duration(cur)`, forward by `time.Second *
+                // time.Duration(p)`, both wrapping.
+                let mut shortened = ts
+                    .add_go_duration(Time::go_duration_secs(cur).wrapping_neg())
+                    .add_go_duration(Time::go_duration_secs(p));
                 if shortened < now {
                     shortened = now;
                     if p != 0 {
@@ -5447,32 +5451,56 @@ pub(crate) fn before_delete<K: ApiKind>(
     }
 }
 
-/// When a graceful deletion with `deletionTimestamp = ts` and grace `cur`
-/// started, or `None` when that cannot be told (F-332).
+/// Last second `metav1.Time` can put on the wire: Go's `MarshalJSON`
+/// refuses any year after 9999 (`apimachinery/pkg/apis/meta/v1/time.go`).
+const GO_MAX_WIRE_SECS: i64 = 253_402_300_799;
+
+/// F-332-R5-1/R5-3: makes an rc16 legacy pending deletion Go-shaped. Applied
+/// where a Pod is decoded from storage ([`ApiKind::normalize_stored`]), so
+/// every reader — GET / LIST / WATCH, the watch cache, admission's
+/// `oldObject`, the PATCH base and `DELETE` — sees a decodable Pod, and the
+/// next ordinary write persists it (no migration pass, no read-time write;
+/// also covers an rc16 server writing one during a rolling upgrade).
 ///
-/// Go's records hold `start + time.Second * time.Duration(cur)` (wrapping,
-/// delete.go:163); rc16's held `start + cur` in saturating seconds. The two
-/// agree unless `cur * 1e9` overflows `i64`. Then both candidate starts are
-/// computed — Go's `ts - wrap(cur)` and the legacy `ts - cur` (checked
-/// seconds; a saturated `i64::MAX` legacy value carries no start) — and the
-/// one inside `[creationTimestamp, now]` is the start. (The two candidates
-/// lie at least ~584 years apart.) Neither plausible: `None`.
-fn deletion_start(ts: Time, cur: i64, created: Time, now: Time) -> Option<Time> {
-    let go = ts.add_go_duration((-1_000_000_000_i64).wrapping_mul(cur));
-    if (-1_000_000_000_i64).checked_mul(cur).is_some() {
-        return Some(go);
+/// rc16 stored `deletionTimestamp = start + grace` in saturating integer
+/// seconds. A record is classified legacy only on positive evidence: a
+/// timestamp Go could never have written (after year 9999; rc16's
+/// saturation value `i64::MAX` is one). Every other record is left as is,
+/// to be read with Go's literal arithmetic. A legacy record becomes the
+/// record Go would have written for the same start: `start = stored -
+/// grace` (exact seconds), `deletionTimestamp = start + time.Second *
+/// time.Duration(grace)` (wrapping), whole seconds like the wire. When that
+/// start is not a representable time (saturation), `creationTimestamp`
+/// stands in for it. Grace, UID, finalizers and everything else are kept.
+/// Idempotent: the result is never after year 9999.
+pub(crate) fn normalize_rc16_deletion(m: &mut rk_api_meta::ObjectMeta) {
+    let Some(ts) = m.deletion_timestamp else {
+        return;
+    };
+    if ts.unix_seconds() <= GO_MAX_WIRE_SECS {
+        return;
     }
-    let plausible = |t: &Time| *t >= created && *t <= now;
-    if plausible(&go) {
-        return Some(go);
-    }
-    if ts.unix_seconds() == i64::MAX {
-        return None;
-    }
-    ts.unix_seconds()
-        .checked_sub(cur)
-        .map(|s| Time::from_unix(s, i64::from(ts.nanos())))
-        .filter(plausible)
+    let grace = m.deletion_grace_period_seconds.unwrap_or(0);
+    let wire = |t: Time| {
+        (rk_api_meta::wellknown::GO_ZERO_TIME_SECS..=GO_MAX_WIRE_SECS)
+            .contains(&t.unix_seconds())
+            .then_some(t)
+    };
+    let go_record = |start: Time| {
+        wire(start)
+            .and_then(|s| wire(s.add_go_duration(Time::go_duration_secs(grace))))
+            .map(|t| t.truncate_to_seconds())
+    };
+    let legacy_start = (ts.unix_seconds() != i64::MAX)
+        .then(|| ts.unix_seconds().checked_sub(grace))
+        .flatten()
+        .map(Time::from_unix_seconds);
+    m.deletion_timestamp = Some(
+        legacy_start
+            .and_then(go_record)
+            .or_else(|| go_record(m.creation_timestamp))
+            .unwrap_or_else(|| m.creation_timestamp.truncate_to_seconds()),
+    );
 }
 
 /// `markAsDeleting`.
@@ -5615,12 +5643,14 @@ mod tests {
     }
 
     /// The stored object between requests: a real protobuf round trip
-    /// (the wire keeps whole seconds).
+    /// (the wire keeps whole seconds) and the stored-object normalization
+    /// every read applies ([`ApiKind::normalize_stored`]).
     fn round_trip(pod: &mut rk_api_core::Pod) {
         let mut raw = Vec::new();
         pod.encode_for_storage(&mut raw).expect("encode");
         *pod = rk_api_core::Pod::decode_from_storage(&raw, &rk_wire::DecodeOptions::default())
             .expect("decode");
+        pod.normalize_stored();
     }
 
     fn stamp(pod: &rk_api_core::Pod) -> (Option<i64>, Option<i64>) {
@@ -5742,86 +5772,116 @@ mod tests {
         assert_eq!((plan.grace, stamp(&pod)), (5, (Some(T + 5), Some(5))));
     }
 
-    /// F-332 (R4-3): rc16 stored `start + grace` in saturating seconds. A
-    /// pending rc16 pair `(T + 300e9, 300e9)` shortened to 5 s at `T+1`
-    /// recovers the start `T` (as rc16 did): `(T+5, 5)`; forced directly it
-    /// is `(T+1, 0)`. A saturated rc16 value (`i64::MAX`) has no start:
-    /// relative to `now`. Every result decodes as RFC 3339 (4-digit year).
+    /// RFC 3339 of the stored `deletionTimestamp` decodes back (four-digit
+    /// year), as Go's JSON decoder requires.
+    fn assert_readable(pod: &rk_api_core::Pod) {
+        let ts = pod.metadata.deletion_timestamp.expect("ts");
+        let mut out = Vec::new();
+        ts.write_rfc3339(&mut out);
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(Time::parse(&s).expect(&s), ts);
+    }
+
+    /// F-332-R5-1: a Go-writable record is read with Go's literal
+    /// arithmetic, with no plausibility heuristic. Created at `T` and
+    /// deleted at `T.1` with grace `300e9` s (wraps to `+4852094820.647 s`),
+    /// the stored deadline is `T + 4852094820`; undoing the wrap gives `T -
+    /// 0.647`, before creation, yet Go uses it: DELETE 5 at `T+10` is `(T+10,
+    /// 1)` (not `(T+15, 5)`), at `T.2` it is `(T+4, 5)`. At grace `2^54` s
+    /// both `time.Second * d` and `-time.Second * d` wrap to the `Duration`
+    /// minimum: Go stores `floor(T - 9223372036.854775808)` and a DELETE 5
+    /// moves ~584 years back, before now: `(T+1, 1)`.
     #[test]
-    fn rc16_saturating_seconds_records_recover_their_start() {
+    fn go_records_follow_go_literally() {
         const T: i64 = 1_800_000_000;
         const G: i64 = 300_000_000_000;
-        let legacy = |ts: i64, created: i64| {
+        let fresh = |grace: i64, at: Time| {
+            let mut pod = rk_api_core::Pod::default();
+            pod.spec.node_name = "n1".to_owned();
+            pod.metadata.creation_timestamp = Time::from_unix_seconds(T);
+            delete(&mut pod, Some(grace), at);
+            round_trip(&mut pod);
+            assert_readable(&pod);
+            pod
+        };
+        let mut pod = fresh(G, Time::from_unix(T, 100_000_000));
+        assert_eq!(stamp(&pod), (Some(T + 4_852_094_820), Some(G)));
+        let plan = delete(&mut pod, Some(5), Time::from_unix_seconds(T + 10));
+        round_trip(&mut pod);
+        assert_eq!((plan.grace, stamp(&pod)), (1, (Some(T + 10), Some(1))));
+        let mut pod = fresh(G, Time::from_unix(T, 100_000_000));
+        let plan = delete(&mut pod, Some(5), Time::from_unix(T, 200_000_000));
+        round_trip(&mut pod);
+        assert_eq!((plan.grace, stamp(&pod)), (5, (Some(T + 4), Some(5))));
+
+        const MIN_GRACE: i64 = 1 << 54;
+        assert_eq!(Time::go_duration_secs(MIN_GRACE), i64::MIN);
+        assert_eq!(Time::go_duration_secs(MIN_GRACE).wrapping_neg(), i64::MIN);
+        let mut pod = fresh(MIN_GRACE, Time::from_unix_seconds(T));
+        assert_eq!(stamp(&pod), (Some(T - 9_223_372_037), Some(MIN_GRACE)));
+        let plan = delete(&mut pod, Some(5), Time::from_unix_seconds(T + 1));
+        round_trip(&mut pod);
+        assert_eq!((plan.grace, stamp(&pod)), (1, (Some(T + 1), Some(1))));
+        assert_readable(&pod);
+    }
+
+    /// F-332-R5-3: rc16 stored `start + grace` in saturating seconds. A
+    /// legacy record (after year 9999: positive evidence) is decoded as the
+    /// record Go would have written for the same start: `(T + 300e9, 300e9)`
+    /// reads as `(T + 4852094820, 300e9)`, decodable, with grace, UID and
+    /// finalizers kept, idempotently; it then shortens like Go's record:
+    /// DELETE 5 at `T+1` is `(T+4, 5)`, a force `(now, 0)`. A saturated
+    /// value (`i64::MAX`) has no start: `creationTimestamp` stands in. A
+    /// record Go can write is never touched.
+    #[test]
+    fn rc16_legacy_records_are_go_shaped_when_decoded() {
+        const T: i64 = 1_800_000_000;
+        const G: i64 = 300_000_000_000;
+        let legacy = |ts: i64| {
             let mut pod = rk_api_core::Pod::default();
             pod.spec.node_name = "offline".to_owned();
+            pod.metadata.uid = "u-1".to_owned();
             pod.metadata.finalizers = vec!["example.com/hold".to_owned()];
-            pod.metadata.creation_timestamp = Time::from_unix_seconds(created);
+            pod.metadata.creation_timestamp = Time::from_unix_seconds(T - 100);
             pod.metadata.deletion_timestamp = Some(Time::from_unix_seconds(ts));
             pod.metadata.deletion_grace_period_seconds = Some(G);
             round_trip(&mut pod);
+            assert_readable(&pod);
+            assert_eq!(pod.metadata.uid, "u-1");
+            assert_eq!(pod.metadata.finalizers, ["example.com/hold"]);
             pod
-        };
-        let readable = |pod: &rk_api_core::Pod| {
-            let mut out = Vec::new();
-            pod.metadata
-                .deletion_timestamp
-                .expect("ts")
-                .write_rfc3339(&mut out);
-            let s = String::from_utf8(out).unwrap();
-            assert_eq!(
-                Time::parse(&s).expect(&s),
-                pod.metadata.deletion_timestamp.unwrap()
-            );
         };
         let now = Time::from_unix_seconds(T + 1);
 
-        let mut pod = legacy(T + G, T - 100);
+        let mut pod = legacy(T + G);
+        assert_eq!(stamp(&pod), (Some(T + 4_852_094_820), Some(G)));
+        let again = pod.clone();
+        round_trip(&mut pod);
+        assert_eq!(pod, again, "idempotent");
         let plan = delete(&mut pod, Some(5), now);
         round_trip(&mut pod);
-        assert_eq!((plan.grace, stamp(&pod)), (5, (Some(T + 5), Some(5))));
-        readable(&pod);
+        assert_eq!((plan.grace, stamp(&pod)), (5, (Some(T + 4), Some(5))));
+        assert_readable(&pod);
         let plan = delete(&mut pod, Some(0), Time::from_unix_seconds(T + 2));
         assert_eq!((plan.grace, stamp(&pod)), (0, (Some(T + 2), Some(0))));
-        readable(&pod);
-
-        let mut pod = legacy(T + G, T - 100);
+        let mut pod = legacy(T + G);
         let plan = delete(&mut pod, Some(0), now);
         assert_eq!((plan.grace, stamp(&pod)), (0, (Some(T + 1), Some(0))));
-        readable(&pod);
 
-        // Saturated legacy value, or a start outside [created, now]:
-        // shortened / forced relative to now.
-        for (ts, created) in [(i64::MAX, T - 100), (T + G, T + 50)] {
-            let mut pod = legacy(ts, created);
-            let plan = delete(&mut pod, Some(5), now);
-            assert_eq!(
-                (plan.grace, stamp(&pod)),
-                (5, (Some(T + 6), Some(5))),
-                "{ts}"
-            );
-            readable(&pod);
-            let mut pod = legacy(ts, created);
-            let plan = delete(&mut pod, Some(0), now);
-            assert_eq!(
-                (plan.grace, stamp(&pod)),
-                (0, (Some(T + 1), Some(0))),
-                "{ts}"
-            );
-            readable(&pod);
-        }
-
-        // A Go-format record with the same huge grace keeps Go's start:
-        // `300e9 s` wraps to `+4852094820.647174144 s`, stored
-        // `floor(T + 4852094820.647174144)`; the start recovered from it is
-        // `T - 0.647174144`, plus 5 s: `T + 4.352825856` (as Go computes it).
-        let mut pod = rk_api_core::Pod::default();
-        pod.spec.node_name = "n1".to_owned();
-        pod.metadata.creation_timestamp = Time::from_unix_seconds(T - 100);
-        delete(&mut pod, Some(G), Time::from_unix_seconds(T));
-        round_trip(&mut pod);
-        assert_eq!(stamp(&pod), (Some(T + 4_852_094_820), Some(G)));
+        let mut pod = legacy(i64::MAX);
+        assert_eq!(stamp(&pod), (Some(T - 100 + 4_852_094_820), Some(G)));
         let plan = delete(&mut pod, Some(5), now);
-        assert_eq!((plan.grace, stamp(&pod)), (5, (Some(T + 4), Some(5))));
+        round_trip(&mut pod);
+        assert_eq!((plan.grace, stamp(&pod)), (1, (Some(T + 1), Some(1))));
+        let mut pod = legacy(i64::MAX);
+        let plan = delete(&mut pod, Some(0), now);
+        assert_eq!((plan.grace, stamp(&pod)), (0, (Some(T + 1), Some(0))));
+
+        // Go-writable values (up to 9999-12-31T23:59:59Z) stay as stored.
+        for ts in [T + 9_000_000_000, 253_402_300_799] {
+            let pod = legacy(ts);
+            assert_eq!(stamp(&pod), (Some(ts), Some(G)));
+        }
     }
 
     /// F-332: the spec's `terminationGracePeriodSeconds` takes the same
