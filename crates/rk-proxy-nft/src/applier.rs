@@ -1638,15 +1638,13 @@ impl<B> ProxyNftApplier<B> {
         !self.pending_cleanup.is_empty()
     }
 
-    /// Returns `true` when stale UDP conntrack tuples or deferred NodePort eviction
-    /// intents remain queued for retry after a prior eviction or address-discovery failure.
+    /// Returns `true` when a UDP conntrack cleanup obligation remains queued
+    /// for retry: a frontend revalidation ([`Self::pending_udp_eviction_count`])
+    /// or the global reconcile.
     #[inline]
     #[must_use]
     pub fn has_pending_udp_evictions(&self) -> bool {
-        !self.pending_udp_evictions.is_empty()
-            || !self.pending_nodeport_udp_evictions.is_empty()
-            || !self.udp_revalidate.is_empty()
-            || self.udp_reconcile_owed()
+        !self.udp_revalidate.is_empty() || self.udp_reconcile_owed()
     }
 
     /// Whether a UDP conntrack reconcile of the committed state is owed.
@@ -1655,15 +1653,12 @@ impl<B> ProxyNftApplier<B> {
     }
 
     /// Number of scoped UDP conntrack obligations queued for retry: the
-    /// frontends owed a revalidation (RC16FC-07-R6-1) and any stale tuples or
-    /// deferred NodePort eviction intents; never the global reconcile.
+    /// frontends owed a revalidation (RC16FC-07-R6-1); never the global
+    /// reconcile.
     #[inline]
     #[must_use]
     pub fn pending_udp_eviction_count(&self) -> usize {
-        self.pending_udp_evictions
-            .len()
-            .saturating_add(self.pending_nodeport_udp_evictions.len())
-            .saturating_add(self.udp_revalidate.len())
+        self.udp_revalidate.len()
     }
 
     /// Number of deduplicated UDP `(frontend, backend)` routes retained from earlier
@@ -2001,7 +1996,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             create,
         )?;
 
-        let next_np_scope = snapshot_nodeport_addr_scope(&state.config);
         let mut next_tracker = InstalledTracker {
             bootstrapped: true,
             needs_full_resync: false,
@@ -2010,8 +2004,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             gen_counter: base_gen_counter,
             dispatch: BTreeMap::new(),
             affinity_maps: BTreeMap::new(),
-            active_udp_routes: collect_state_udp_routes(state, &next_np_scope),
-            serving_udp_routes: collect_state_serving_udp_routes(state, &next_np_scope),
+            active_udp_routes: ExposedUdpRouteMap::new(),
+            serving_udp_routes: ExposedUdpRouteMap::new(),
             hairpin_v4: state.hairpin_v4.clone(),
             hairpin_v6: state.hairpin_v6.clone(),
         };
@@ -2109,40 +2103,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             self.backend.max_datagram_bytes(),
             allow_merge_single,
         )?;
-        let next_cluster_cidrs = canonical_cluster_cidrs(&state.config.cluster_cidrs);
-        let next_active_nat_vips = active_nat_udp_vips(&next_tracker.dispatch);
-        let (mut total, used_merged_single) = self.commit_full_sync_cutover(
-            &compiled,
-            target_sync_gen,
-            next_tracker.gen_counter,
-            &next_tracker.active_udp_routes,
-            &next_cluster_cidrs,
-            &next_active_nat_vips,
-        )?;
-
-        // Compute stale UDP evictions against each retired/exposed route's snapshotted
-        // `NodePortAddrScope`, `loadBalancerSourceRanges`, and pre-sync `cluster_cidrs` BEFORE
-        // adopting `state.config`, so narrowing `node_port_addresses` or `cluster_cidrs` during
-        // or after retirement never shrinks the eviction scope or misclassifies retired pod CIDRs,
-        // and any route exposed by earlier partially committed or ambiguous cutovers (including
-        // removed/temporary frontends) that is absent from the newly committed dispatch state is
-        // accurately evicted!
-        let prev_cluster_cidrs = canonical_cluster_cidrs(&self.cluster_cidrs);
-        let retained_exposed = core::mem::take(&mut self.exposed_udp_routes);
-        let mut concrete_udp = BTreeMap::new();
-        let mut np_intents = BTreeMap::new();
-        collect_stale_udp_route_evictions(
-            &self.tracker.active_udp_routes,
-            &prev_cluster_cidrs,
-            &retained_exposed,
-            &self.tracker.dispatch,
-            &next_tracker.dispatch,
-            &next_tracker.active_udp_routes,
-            &next_tracker.serving_udp_routes,
-            &next_cluster_cidrs,
-            &mut concrete_udp,
-            &mut np_intents,
-        );
+        let (mut total, used_merged_single) =
+            self.commit_full_sync_cutover(&compiled, target_sync_gen, next_tracker.gen_counter)?;
 
         // IMMEDIATELY adopt the committed new generation/tracker/config right after cutover!
         self.adopt_state_config(&state.config);
@@ -2152,7 +2114,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
         }
-        self.enqueue_udp_evictions(&concrete_udp, &np_intents);
 
         // Stage 3 (Post-cutover cleanup): any failure retains remaining cleanup objects in
         // `self.pending_cleanup` and returns `Err(err.with_committed_report(report))` so the
@@ -2250,18 +2211,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             &mut next_tracker,
         );
 
-        let active_config = self.current_config();
-        let active_np_scope = snapshot_nodeport_addr_scope(&active_config);
-
         // Pair each affected DispatchKey's `DeleteSetElems(old)` + `AddSetElems(new)` inside
         // ONE indivisible `CutoverGroup` so `pack_op_groups_into_batches` NEVER splits a live
         // VIP's delete and replacement insert across two datagrams!
-        let mut udp_cutover_routes: BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap> =
-            BTreeMap::new();
-        let mut udp_cutover_added_nat_vips: BTreeMap<(String, Vec<u8>), (IpAddr, u16)> =
-            BTreeMap::new();
-        let mut udp_cutover_deleted_nat_vips: BTreeMap<(String, Vec<u8>), (IpAddr, u16)> =
-            BTreeMap::new();
         for &key in &affected_keys {
             let mut key_cutover_ops: Vec<NftOp> = Vec::new();
             let prev_installed = next_tracker.dispatch.remove(&key);
@@ -2282,13 +2234,11 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             };
             let new_rule = new_target.and_then(|t| target_state.services.get(&t.service));
 
-            let mut new_is_nat = false;
             if let (Some(target), Some(rule)) = (new_target, new_rule) {
                 let aff_name = next_tracker
                     .affinity_maps
                     .get(&rule.id)
                     .map(|m| m.set_name.as_str());
-                let insert_start = key_cutover_ops.len();
                 let installed = queue_install_dispatch_for_config(
                     &mut staged.prepare,
                     &mut key_cutover_ops,
@@ -2301,51 +2251,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     aff_name,
                     &mut next_tracker.gen_counter,
                 )?;
-                new_is_nat = matches!(
-                    installed,
-                    InstalledDispatch::SingleDnat(_) | InstalledDispatch::Vmap { .. }
-                );
-                if key.protocol() == Protocol::Udp {
-                    record_udp_cutover_insert_routes(
-                        key,
-                        target,
-                        rule,
-                        &active_np_scope,
-                        new_is_nat,
-                        key_cutover_ops.get(insert_start..).unwrap_or(&[]),
-                        &mut udp_cutover_routes,
-                        &mut udp_cutover_added_nat_vips,
-                    );
-                }
                 next_tracker.dispatch.insert(key, installed);
-            }
-
-            // If this cutover removes a UDP NAT VIP without atomically replacing it with another
-            // NAT VIP in the same `CutoverGroup`, record the deleted `(nat_set, encoded_vip_key)`
-            // so `extract_exposed_udp_routes_from_cutover_batches` can check whether a NodePort
-            // on the same `(family, port)` is ACTUALLY still live AFTER that atomic datagram!
-            if !new_is_nat {
-                if let (
-                    DispatchKey::Vip {
-                        ip,
-                        protocol: Protocol::Udp,
-                        port,
-                    },
-                    Some(prev),
-                ) = (key, &prev_installed)
-                {
-                    let deleted_nat_set = match prev {
-                        InstalledDispatch::SingleDnat(_) => {
-                            Some(active_gen.single_dnat_set_for(key.family()))
-                        }
-                        InstalledDispatch::Vmap { .. } => Some(active_gen.vmap_set_for(key)),
-                        InstalledDispatch::Reject | InstalledDispatch::Drop => None,
-                    };
-                    if let Some(nat_set) = deleted_nat_set {
-                        udp_cutover_deleted_nat_vips
-                            .insert((nat_set.to_owned(), encode_dispatch_key(key)), (ip, port));
-                    }
-                }
             }
 
             if !key_cutover_ops.is_empty() {
@@ -2373,33 +2279,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             staged.cutover_groups.push(CutoverGroup::new(vec![op]));
         }
 
-        // Compute the new active UDP `(frontend, backend)` route set under the active config policy.
-        next_tracker.active_udp_routes = collect_state_udp_routes(target_state, &active_np_scope);
-        next_tracker.serving_udp_routes =
-            collect_state_serving_udp_routes(target_state, &active_np_scope);
-        let prev_cluster_cidrs = canonical_cluster_cidrs(&self.cluster_cidrs);
-
         if staged.is_empty() {
-            let retained_exposed = core::mem::take(&mut self.exposed_udp_routes);
-            let mut concrete_udp = BTreeMap::new();
-            let mut np_intents = BTreeMap::new();
-            collect_stale_udp_route_evictions(
-                &self.tracker.active_udp_routes,
-                &prev_cluster_cidrs,
-                &retained_exposed,
-                &self.tracker.dispatch,
-                &next_tracker.dispatch,
-                &next_tracker.active_udp_routes,
-                &next_tracker.serving_udp_routes,
-                &prev_cluster_cidrs,
-                &mut concrete_udp,
-                &mut np_intents,
-            );
-            self.tracker.active_udp_routes = next_tracker.active_udp_routes;
-            self.tracker.serving_udp_routes = next_tracker.serving_udp_routes;
             self.udp_committed = Some(udp_target);
             let mut commit = CommitStats::default();
-            self.enqueue_udp_evictions(&concrete_udp, &np_intents);
             if let Err(cleanup_err) = self.flush_pending_cleanup(&mut commit) {
                 if self.tracker.needs_full_resync {
                     return self.sync_full_as_fallback(target_state);
@@ -2422,73 +2304,12 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         }
 
         let compiled = staged.compile(&self.table, self.backend.max_datagram_bytes(), true)?;
-        let (mut total, used_merged_single) = match self.commit_incremental_cutover(
-            &compiled,
-            &active_gen,
-            next_tracker.gen_counter,
-            &udp_cutover_routes,
-            &udp_cutover_added_nat_vips,
-            &udp_cutover_deleted_nat_vips,
-            &prev_cluster_cidrs,
-        ) {
-            Ok(res) => res,
-            Err(err) if err.is_desync() => return self.sync_full_as_fallback(target_state),
-            Err(err) => return Err(err),
-        };
-
-        let mut retained_exposed = core::mem::take(&mut self.exposed_udp_routes);
-        if !used_merged_single && compiled.cutover.len() > 1 {
-            // If a multi-datagram incremental cutover split a VIP delete into an earlier
-            // datagram before deleting the same-port NodePort in a later datagram, record ONLY
-            // the briefly unshadowed `UnshadowedNodePortIp` exposure so it is still evicted.
-            let intermediate_cutovers = compiled
-                .cutover
-                .get(..compiled.cutover.len().saturating_sub(1))
-                .unwrap_or(&[]);
-            let initial_live_np = collect_live_nodeport_routes_by_set_key(
-                &self.tracker.active_udp_routes,
-                &active_gen,
-            );
-            let initial_live_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
-            let mut intermediate_exposed = BTreeMap::new();
-            extract_exposed_udp_routes_from_cutover_batches(
-                intermediate_cutovers,
-                &udp_cutover_routes,
-                &udp_cutover_added_nat_vips,
-                &udp_cutover_deleted_nat_vips,
-                &initial_live_nat_vips,
-                &initial_live_np,
-                &active_gen.nodeport_vmap_v4,
-                &active_gen.nodeport_vmap_v6,
-                &prev_cluster_cidrs,
-                &mut intermediate_exposed,
-            );
-            for (rk, exp) in intermediate_exposed {
-                if matches!(
-                    rk.route.frontend,
-                    ExposedUdpFrontend::UnshadowedNodePortIp { .. }
-                ) {
-                    retained_exposed
-                        .entry(rk)
-                        .and_modify(|cur| cur.union_in_place(&exp))
-                        .or_insert(exp);
-                }
-            }
-        }
-        let mut concrete_udp = BTreeMap::new();
-        let mut np_intents = BTreeMap::new();
-        collect_stale_udp_route_evictions(
-            &self.tracker.active_udp_routes,
-            &prev_cluster_cidrs,
-            &retained_exposed,
-            &self.tracker.dispatch,
-            &next_tracker.dispatch,
-            &next_tracker.active_udp_routes,
-            &next_tracker.serving_udp_routes,
-            &prev_cluster_cidrs,
-            &mut concrete_udp,
-            &mut np_intents,
-        );
+        let (mut total, used_merged_single) =
+            match self.commit_incremental_cutover(&compiled, next_tracker.gen_counter) {
+                Ok(res) => res,
+                Err(err) if err.is_desync() => return self.sync_full_as_fallback(target_state),
+                Err(err) => return Err(err),
+            };
 
         // IMMEDIATELY adopt the committed new tracker right after cutover!
         self.tracker = next_tracker;
@@ -2496,7 +2317,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
         }
-        self.enqueue_udp_evictions(&concrete_udp, &np_intents);
 
         if let Err(cleanup_err) = self.flush_pending_cleanup(&mut total) {
             let _ = self.flush_pending_udp_evictions().ok();
@@ -2545,9 +2365,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         compiled: &CompiledStages,
         target_sync_gen: u64,
         next_gen_counter: u64,
-        next_udp_routes: &ExposedUdpRouteMap,
-        next_cluster_cidrs: &[IpCidr],
-        next_active_nat_vips: &BTreeSet<(IpAddr, u16)>,
     ) -> Result<(CommitStats, bool), NftError> {
         if let Some(single) = &compiled.merged_single {
             let res = self.apply_owned_batch(single);
@@ -2562,12 +2379,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                         self.tracker.needs_full_resync = true;
                         self.tracker.next_sync_gen = target_sync_gen.wrapping_add(1);
                         self.tracker.gen_counter = next_gen_counter;
-                        extend_retained_udp_routes(
-                            &mut self.exposed_udp_routes,
-                            next_udp_routes,
-                            next_cluster_cidrs,
-                            next_active_nat_vips,
-                        );
                     }
                     return Err(err);
                 }
@@ -2620,14 +2431,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     self.tracker.gen_counter = next_gen_counter;
                     if err.is_desync() || idx > 0 || err.is_ambiguous_commit() {
                         self.tracker.needs_full_resync = true;
-                    }
-                    if idx > 0 || err.is_ambiguous_commit() {
-                        extend_retained_udp_routes(
-                            &mut self.exposed_udp_routes,
-                            next_udp_routes,
-                            next_cluster_cidrs,
-                            next_active_nat_vips,
-                        );
                     }
                     return Err(err);
                 }
@@ -2791,12 +2594,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     fn commit_incremental_cutover(
         &mut self,
         compiled: &CompiledStages,
-        active_gen: &GenerationNames,
         next_gen_counter: u64,
-        udp_cutover_routes: &BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap>,
-        udp_cutover_added_nat_vips: &BTreeMap<(String, Vec<u8>), (IpAddr, u16)>,
-        udp_cutover_deleted_nat_vips: &BTreeMap<(String, Vec<u8>), (IpAddr, u16)>,
-        cluster_cidrs: &[IpCidr],
     ) -> Result<(CommitStats, bool), NftError> {
         if let Some(single) = &compiled.merged_single {
             return match self.apply_owned_batch(single) {
@@ -2805,23 +2603,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     if err.is_ambiguous_commit() {
                         self.tracker.needs_full_resync = true;
                         self.tracker.gen_counter = next_gen_counter;
-                        let initial_live_np = collect_live_nodeport_routes_by_set_key(
-                            &self.tracker.active_udp_routes,
-                            active_gen,
-                        );
-                        let initial_live_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
-                        extract_exposed_udp_routes_from_cutover_batches(
-                            core::slice::from_ref(single),
-                            udp_cutover_routes,
-                            udp_cutover_added_nat_vips,
-                            udp_cutover_deleted_nat_vips,
-                            &initial_live_nat_vips,
-                            &initial_live_np,
-                            &active_gen.nodeport_vmap_v4,
-                            &active_gen.nodeport_vmap_v6,
-                            cluster_cidrs,
-                            &mut self.exposed_udp_routes,
-                        );
                     }
                     Err(err)
                 }
@@ -2862,28 +2643,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     self.tracker.gen_counter = next_gen_counter;
                     if idx > 0 || err.is_ambiguous_commit() {
                         self.tracker.needs_full_resync = true;
-                        let exposed_batches = if err.is_ambiguous_commit() {
-                            compiled.cutover.get(..=idx).unwrap_or(&compiled.cutover)
-                        } else {
-                            compiled.cutover.get(..idx).unwrap_or(&[])
-                        };
-                        let initial_live_np = collect_live_nodeport_routes_by_set_key(
-                            &self.tracker.active_udp_routes,
-                            active_gen,
-                        );
-                        let initial_live_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
-                        extract_exposed_udp_routes_from_cutover_batches(
-                            exposed_batches,
-                            udp_cutover_routes,
-                            udp_cutover_added_nat_vips,
-                            udp_cutover_deleted_nat_vips,
-                            &initial_live_nat_vips,
-                            &initial_live_np,
-                            &active_gen.nodeport_vmap_v4,
-                            &active_gen.nodeport_vmap_v6,
-                            cluster_cidrs,
-                            &mut self.exposed_udp_routes,
-                        );
                     }
                     return Err(err);
                 }
@@ -2893,6 +2652,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         Ok((total, false))
     }
 
+    #[expect(dead_code, reason = "removed in the next slice")]
     fn enqueue_udp_evictions(
         &mut self,
         removed_udp: &BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
@@ -3402,13 +3162,12 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     }
 
     /// Runs the UDP conntrack reconcile ([`Self::flush_udp_reconcile`]) and
-    /// the scoped evictions ([`Self::flush_scoped_udp_evictions`]); both stay
-    /// queued for retry on failure.
+    /// the state-based revalidation ([`Self::flush_udp_revalidation`]); each
+    /// is attempted, and stays owed for retry on failure.
     fn flush_pending_udp_evictions(&mut self) -> Result<(), NftError> {
         let reconciled = self.flush_udp_reconcile();
         let revalidated = self.flush_udp_revalidation();
-        let evicted = self.flush_scoped_udp_evictions();
-        reconciled.and(revalidated).and(evicted)
+        reconciled.and(revalidated)
     }
 
     /// RC16FC-07-R5-3, R6-2: an apply towards `target` begins. For each
@@ -3519,6 +3278,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         Ok(())
     }
 
+    #[expect(dead_code, reason = "removed in the next slice")]
     fn flush_scoped_udp_evictions(&mut self) -> Result<(), NftError> {
         if self.pending_udp_evictions.is_empty() && self.pending_nodeport_udp_evictions.is_empty() {
             return Ok(());
@@ -4248,8 +4008,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         self.tracker.active_gen = None;
         self.tracker.dispatch.clear();
         self.tracker.affinity_maps.clear();
-        self.tracker.active_udp_routes.clear();
-        self.tracker.serving_udp_routes.clear();
         self.tracker.hairpin_v4.clear();
         self.tracker.hairpin_v6.clear();
         self.exposed_udp_routes.clear();
@@ -5087,6 +4845,7 @@ fn collect_dispatch_key_udp_routes(
 /// drain, a local endpoint falling back, a traffic policy change); it still
 /// does for a removed frontend or address, a narrowed source range, and an
 /// endpoint that stopped serving.
+#[expect(dead_code, reason = "removed in the next slice")]
 fn collect_state_serving_udp_routes(
     state: &ProxyState,
     np_scope: &NodePortAddrScope,
@@ -5124,6 +4883,7 @@ fn udp_route_frontend(key: DispatchKey, np_scope: &NodePortAddrScope) -> Exposed
     }
 }
 
+#[expect(dead_code, reason = "removed in the next slice")]
 fn collect_state_udp_routes(
     state: &ProxyState,
     np_scope: &NodePortAddrScope,
@@ -5148,6 +4908,7 @@ fn single_host_cidr_ip(cidr: IpCidr) -> Option<IpAddr> {
     }
 }
 
+#[expect(dead_code, reason = "removed in the next slice")]
 fn collect_live_nodeport_routes_by_set_key(
     active_udp_routes: &ExposedUdpRouteMap,
     active_gen: &GenerationNames,
@@ -5175,6 +4936,7 @@ fn collect_live_nodeport_routes_by_set_key(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(dead_code, reason = "removed in the next slice")]
 fn record_udp_cutover_insert_routes(
     key: DispatchKey,
     target: &DispatchTarget,
@@ -5351,6 +5113,7 @@ fn collect_unshadowed_nodeport_ips_for_batch(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(dead_code, reason = "removed in the next slice")]
 fn extract_exposed_udp_routes_from_cutover_batches(
     batches: &[NftTransaction],
     udp_cutover_routes: &BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap>,
@@ -6950,6 +6713,7 @@ fn nodeport_scope_could_include_ip(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(dead_code, reason = "removed in the next slice")]
 fn collect_stale_udp_route_evictions(
     active_prev_routes: &ExposedUdpRouteMap,
     prev_cluster_cidrs: &[IpCidr],
@@ -7158,6 +6922,7 @@ fn collect_stale_udp_route_evictions(
     }
 }
 
+#[expect(dead_code, reason = "removed in the next slice")]
 fn snapshot_nodeport_addr_scope(config: &ProxyConfig) -> NodePortAddrScope {
     if config.node_port_addresses.is_empty() {
         NodePortAddrScope::AllLocal {

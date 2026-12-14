@@ -2438,6 +2438,7 @@ fn r4_p1_9b_large_incremental_update_pairs_delete_and_insert_atomically_per_vip(
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r4_p1_8_nodeport_addr_discovery_error_retains_pending_udp_evictions_and_marks_nft_committed() {
     use rk_proxy_nft::{FakeConntrackCleaner, UdpConntrackTuple};
     use std::sync::{Arc, Mutex};
@@ -3144,6 +3145,7 @@ fn r5_p1_9a_p1_9b_oversized_indivisible_cutover_group_rejected_before_any_send()
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r5_p1_8_rtm_getaddr_dump_inconsistencies_retain_pending_nodeport_udp_evictions() {
     use rk_proxy_nft::{
         ERRNO_EAGAIN, FakeConntrackCleaner, NLM_F_DUMP_INTR, NLMSG_ERROR, UdpConntrackTuple,
@@ -3343,6 +3345,7 @@ fn r5_p1_8_rtm_getaddr_dump_inconsistencies_retain_pending_nodeport_udp_eviction
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r5_p1_8_narrowing_node_port_addresses_preserves_snapshotted_eviction_scope() {
     use rk_proxy_nft::{FakeConntrackCleaner, UdpConntrackTuple};
     use std::sync::{Arc, Mutex};
@@ -5371,6 +5374,7 @@ fn r7_p2_4_committed_clusterip_datagram_does_not_evict_untouched_nodeport_on_oth
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r7_p2_5_repeated_ambiguous_full_cutovers_deduplicate_retained_udp_routes() {
     use rk_proxy_nft::{
         CommitStats, FakeConntrackCleaner, NftBackend, NftTransaction, TableInventory,
@@ -5852,6 +5856,7 @@ fn r8_p2_2_terminating_local_backend_keeps_its_udp_flows_until_it_stops_serving(
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r8_p2_3_narrowing_all_local_node_port_scope_to_explicit_evicts_removed_node_addr() {
     use rk_proxy_nft::{FakeConntrackCleaner, UdpConntrackTuple};
 
@@ -6028,6 +6033,7 @@ fn r8_p2_4_removing_node_port_does_not_evict_live_external_ip_tuple() {
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r8_p2_5_delayed_queued_eviction_revalidates_against_restored_node_port_route() {
     use rk_proxy_nft::{ERRNO_EAGAIN, FakeConntrackCleaner};
     use std::sync::Arc;
@@ -6353,6 +6359,7 @@ fn r9_p1_1_first_verification_read_eagain_after_cleanup_batch_enoent_forces_inve
 /// flow; once it stops serving, the eviction of its external exposure carries
 /// the `ExternalOnly` origin filter.
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r9_p2_2_origin_scoped_conntrack_eviction_preserves_external_flow_on_in_cluster_retirement() {
     use rk_proxy_nft::{
         CtEntry, CtTuple, FakeConntrackCleaner, NFPROTO_IPV4, UdpConntrackEviction,
@@ -6536,15 +6543,14 @@ fn r9_p2_2_origin_scoped_conntrack_eviction_preserves_external_flow_on_in_cluste
 
 #[test]
 fn r9_p2_3_vip_precedence_prevents_shadowed_node_port_from_suppressing_eviction() {
-    use rk_proxy_nft::{FakeConntrackCleaner, UdpConntrackTuple};
+    use rk_proxy_nft::FakeConntrackCleaner;
 
-    let node_ip_1 = IpAddr::V4(Ipv4Addr::new(192, 168, 103, 10));
-    let node_ip_2 = IpAddr::V4(Ipv4Addr::new(192, 168, 103, 20));
-    let backend_a = IpAddr::V4(Ipv4Addr::new(10, 244, 42, 1));
-    let backend_b = IpAddr::V4(Ipv4Addr::new(10, 244, 42, 2));
+    // Node addresses: X = 198.51.100.103 (also Service 1's external IP) and 192.0.2.20.
+    let x = "198.51.100.103";
+    let a = ("10.244.42.1", 5353);
     let cfg = ProxyConfig::for_node("node-a");
 
-    // Service 1 claims `(node_ip_1, 30053)` via ExternalIP (higher priority in `disp_nat` than
+    // Service 1 claims `(X, 30053)` via ExternalIP (higher priority in `disp_nat` than
     // NodePort!) and transitions its UDP backend from A -> B.
     let svc_ext = Service {
         metadata: ObjectMeta {
@@ -6555,7 +6561,7 @@ fn r9_p2_3_vip_precedence_prevents_shadowed_node_port_from_suppressing_eviction(
         spec: ServiceSpec {
             type_: "ClusterIP".to_owned(),
             cluster_ip: "10.96.103.1".to_owned(),
-            external_ips: vec!["192.168.103.10".to_owned()],
+            external_ips: vec![x.to_owned()],
             ports: vec![ServicePort {
                 name: "p0".to_owned(),
                 protocol: "UDP".to_owned(),
@@ -6604,7 +6610,7 @@ fn r9_p2_3_vip_precedence_prevents_shadowed_node_port_from_suppressing_eviction(
         ],
     );
     // st2: revert svc-vip-extip back to backend A, then st3 removes external_ips so NodePort A
-    // actually becomes unshadowed and takes over `(node_ip_1, 30053) -> A`!
+    // actually becomes unshadowed and takes over `(X, 30053) -> A`!
     let st3 = ProxyState::from_snapshots(
         &cfg,
         &[svc_ext_removed_vip, svc_np],
@@ -6617,52 +6623,40 @@ fn r9_p2_3_vip_precedence_prevents_shadowed_node_port_from_suppressing_eviction(
     let cleaner = FakeConntrackCleaner::new();
     let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
         .expect("applier")
-        .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(move |_| Ok(vec![node_ip_1, node_ip_2]));
+        .with_conntrack_cleaner(cleaner.clone());
 
     applier.sync_full(&st0).expect("initial sync");
-    assert!(cleaner.evicted().is_empty());
+    let x_flow = rc16fc07_flow(17, ("203.0.113.1", 4000), (x, 30_053), a);
+    let np_flow = rc16fc07_flow(17, ("203.0.113.2", 4000), ("192.0.2.20", 30_053), a);
+    cleaner.insert_entry(x_flow);
+    cleaner.insert_entry(np_flow);
 
-    // Part 1: ExternalIP `(node_ip_1, 30053)` moves from backend A -> B while NodePort 30053
-    // still targets A. Because the active ExternalIP shadows NodePort at `(node_ip_1, 30053)`,
-    // revalidation MUST NOT suppress eviction of `(node_ip_1, 30053) -> A`!
+    // Part 1: ExternalIP `(X, 30053)` moves from backend A -> B while NodePort 30053
+    // still targets A. Because the active ExternalIP shadows NodePort at `(X, 30053)`,
+    // the NodePort MUST NOT keep `(X, 30053) -> A`!
     applier
         .apply_diff(&diff(&st0, &st1), &st1)
         .expect("ExternalIP A -> B transition succeeds");
-    let evicted1 = cleaner.evicted();
-    assert!(
-        evicted1.contains(&UdpConntrackTuple {
-            service_ip: node_ip_1,
-            service_port: 30_053,
-            backend_ip: backend_a,
-            backend_port: 5353,
-        }),
-        "active VIP precedence MUST NOT allow shadowed NodePort to suppress eviction of (node_ip_1, 30053) -> A; evicted1={evicted1:?}"
-    );
-    assert!(
-        !evicted1.iter().any(|t| t.service_ip == node_ip_2),
-        "unshadowed NodePort on node_ip_2 must remain untouched"
-    );
-    assert!(
-        !evicted1.iter().any(|t| t.backend_ip == backend_b),
-        "new active backend B must not be evicted"
+    assert_eq!(
+        cleaner.entries(),
+        vec![np_flow],
+        "the shadowed NodePort must not keep (X, 30053) -> A; its own flow stays"
     );
 
-    // Part 2: Once ExternalIP `(node_ip_1, 30053)` is back on A and then removed completely
-    // while NodePort 30053 -> A remains active, the VIP is no longer active so NodePort now
-    // serves `(node_ip_1, 30053) -> A` and eviction IS skipped!
-    cleaner.clear();
+    // Part 2: Once ExternalIP `(X, 30053)` is back on A and then removed completely
+    // while NodePort 30053 -> A remains active, the NodePort serves `(X, 30053) -> A`:
+    // that flow survives.
     applier
         .apply_diff(&diff(&st1, &st0), &st0)
         .expect("revert ExternalIP B -> A succeeds");
-    cleaner.clear();
+    cleaner.insert_entry(x_flow);
     applier
         .apply_diff(&diff(&st0, &st3), &st3)
         .expect("removing ExternalIP while NodePort A survives succeeds");
-    assert!(
-        cleaner.evicted().is_empty(),
-        "when ExternalIP is removed and NodePort 30053 -> A becomes unshadowed, (node_ip_1, 30053) -> A survives and must not be evicted; evicted={:?}",
-        cleaner.evicted()
+    assert_eq!(
+        cleaner.entries(),
+        vec![np_flow, x_flow],
+        "the unshadowed NodePort 30053 -> A keeps (X, 30053) -> A"
     );
 }
 
@@ -6775,6 +6769,7 @@ fn r10_p2_1_newly_installed_udp_vip_shadowing_node_port_evicts_stale_node_port_f
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r10_p2_2_pending_origin_scoped_eviction_snapshots_cluster_cidrs_across_narrowing() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{FakeConntrackCleaner, NftError, NftErrorKind};
@@ -6910,6 +6905,7 @@ fn r10_p2_2_pending_origin_scoped_eviction_snapshots_cluster_cidrs_across_narrow
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r10_p2_3_source_classifier_uses_only_kernel_local_addrs_not_configured_node_port_addrs() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -7084,6 +7080,7 @@ fn r10_p2_3_source_classifier_uses_only_kernel_local_addrs_not_configured_node_p
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r10_p2_4_load_balancer_source_ranges_narrowing_evicts_excluded_udp_flows() {
     use rk_api_core::{LoadBalancerIngress, LoadBalancerStatus, ServiceStatus};
     use rk_proxy_model::IpCidr;
@@ -7320,6 +7317,7 @@ fn r10_p2_4_load_balancer_source_ranges_narrowing_evicts_excluded_udp_flows() {
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r11_p2_1_and_2_cluster_cidrs_narrowing_widening_exact_policy_revalidation() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -7546,6 +7544,7 @@ fn r11_p2_1_and_2_cluster_cidrs_narrowing_widening_exact_policy_revalidation() {
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r11_p2_3_incremental_vip_delete_ambiguous_records_unshadowed_nodeport_exposure() {
     use rk_proxy_nft::{FakeConntrackCleaner, NftError, NftErrorKind, UdpConntrackTuple};
 
@@ -7743,6 +7742,7 @@ fn r11_p2_3_incremental_vip_delete_ambiguous_records_unshadowed_nodeport_exposur
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r11_p2_4_all_local_vip_shadowing_requires_kernel_discovered_local_node_ip() {
     use rk_proxy_nft::{FakeConntrackCleaner, NftError, NftErrorKind, UdpConntrackTuple};
     use std::sync::Arc;
@@ -7908,6 +7908,7 @@ fn r11_p2_4_all_local_vip_shadowing_requires_kernel_discovered_local_node_ip() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r12_p2_1_all_local_vip_shadowing_honors_rtn_local_routes_and_cgnat_exclusion() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -8130,6 +8131,7 @@ fn r12_p2_1_all_local_vip_shadowing_honors_rtn_local_routes_and_cgnat_exclusion(
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r12_p2_2_narrowing_lb_source_ranges_preserves_sources_outside_retired_policy() {
     use rk_api_core::{LoadBalancerIngress, LoadBalancerStatus, ServiceStatus};
     use rk_proxy_model::IpCidr;
@@ -8299,6 +8301,7 @@ fn r12_p2_2_narrowing_lb_source_ranges_preserves_sources_outside_retired_policy(
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r12_p2_3_atomic_vip_and_nodeport_delete_ambiguous_emits_zero_unshadowed_eviction() {
     use rk_proxy_nft::{
         FakeConntrackCleaner, NftBackend, NftError, NftErrorKind, UdpConntrackTuple,
@@ -8539,6 +8542,7 @@ fn r12_p2_3_atomic_vip_and_nodeport_delete_ambiguous_emits_zero_unshadowed_evict
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r13_p2_1_retiring_all_local_nodeport_evicts_non_host_rtn_local_prefix_and_respects_cgnat() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -8660,6 +8664,7 @@ fn r13_p2_1_retiring_all_local_nodeport_evicts_non_host_rtn_local_prefix_and_res
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r13_p2_2_non_local_table_rtn_local_route_does_not_suppress_vip_eviction() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -8844,6 +8849,7 @@ fn r13_p2_2_non_local_table_rtn_local_route_does_not_suppress_vip_eviction() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r13_p2_3_atomic_delete_shadowing_source_restricted_vip_and_nodeport_preserves_outside_allowlist()
 {
     use rk_api_core::{LoadBalancerIngress, LoadBalancerStatus, ServiceStatus};
@@ -9059,6 +9065,7 @@ fn r13_p2_3_atomic_delete_shadowing_source_restricted_vip_and_nodeport_preserves
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r14_p2_1_all_local_nodeport_retirement_excludes_broadcast_and_more_specific_non_local_routes() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -9216,6 +9223,7 @@ fn r14_p2_1_all_local_nodeport_retirement_excludes_broadcast_and_more_specific_n
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r14_p2_2_pending_local_prefix_eviction_revalidates_against_current_local_routes() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -9444,6 +9452,7 @@ fn r14_p2_2_pending_local_prefix_eviction_revalidates_against_current_local_rout
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r14_p2_3_ambiguous_full_sync_and_diff_preserve_vip_shadowing_on_recovery() {
     use rk_api_core::{LoadBalancerIngress, LoadBalancerStatus, ServiceStatus};
     use rk_proxy_nft::{
@@ -9680,6 +9689,7 @@ fn r14_p2_3_ambiguous_full_sync_and_diff_preserve_vip_shadowing_on_recovery() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r15_p2_1_equal_length_local_table_routes_break_ties_by_metric() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -9852,6 +9862,7 @@ fn r15_p2_1_equal_length_local_table_routes_break_ties_by_metric() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r15_p2_2_ignore_ipv4_tos_specific_routes_in_rt_table_local() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -9996,6 +10007,7 @@ fn r15_p2_2_ignore_ipv4_tos_specific_routes_in_rt_table_local() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r15_p2_3_rtm_getaddr_does_not_override_explicit_non_local_route_in_rt_table_local() {
     use rk_api_core::{LoadBalancerIngress, LoadBalancerStatus, ServiceStatus};
     use rk_proxy_model::IpCidr;
@@ -10173,6 +10185,7 @@ fn r15_p2_3_rtm_getaddr_does_not_override_explicit_non_local_route_in_rt_table_l
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r15_p2_4_cleaner_retry_preserves_confirmed_historical_locality_after_route_withdrawal() {
     use rk_api_core::{LoadBalancerIngress, LoadBalancerStatus, ServiceStatus};
     use rk_proxy_model::IpCidr;
@@ -10314,6 +10327,7 @@ fn r15_p2_4_cleaner_retry_preserves_confirmed_historical_locality_after_route_wi
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r15_p2_5_partial_netlink_discovery_failure_preserves_discovered_routes_and_addrs() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -10523,6 +10537,7 @@ fn r15_p2_5_partial_netlink_discovery_failure_preserves_discovered_routes_and_ad
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r16_p2_1_equal_prefix_equal_metric_local_table_selects_first_in_dump_order() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -10676,6 +10691,7 @@ fn r16_p2_1_equal_prefix_equal_metric_local_table_selects_first_in_dump_order() 
 }
 
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r16_p2_2_retained_local_route_snapshot_filters_delayed_rtm_getaddr_recovery() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -10778,6 +10794,7 @@ fn r16_p2_2_retained_local_route_snapshot_filters_delayed_rtm_getaddr_recovery()
 
 #[test]
 #[allow(clippy::too_many_lines)]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r16_p2_3_origin_scoped_retired_policy_preserves_historical_local_routes_and_addrs() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -11039,6 +11056,7 @@ fn r16_p2_3_origin_scoped_retired_policy_preserves_historical_local_routes_and_a
 /// AND retain `10.0.0.5` for both destination and host-origin source classification across any
 /// deferred `RTM_GETROUTE` retry even if `10.0.0.5` is removed before retry.
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r17_p2_1_deferred_nodeport_intent_preserves_unfiltered_local_addrs_when_cgnat_filtered_fails() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -11263,6 +11281,7 @@ fn r17_p2_1_deferred_nodeport_intent_preserves_unfiltered_local_addrs_when_cgnat
 /// evaluate ONLY `RTM_GETADDR` — so a newly added post-retirement non-local `/32` route cannot
 /// cancel eviction of the stale `.50:30053 -> A` flow!
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r17_p2_2_require_local_exact_target_preserves_route_decision_when_only_getaddr_retries() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -11420,6 +11439,7 @@ fn r17_p2_2_require_local_exact_target_preserves_route_decision_when_only_getadd
 /// target, zero deep copies of route/address vectors) while keeping
 /// `size_of::<UdpConntrackEviction>() <= 64`.
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r17_p2_3_retirement_route_and_addr_snapshots_are_arc_shared_across_targets() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -11552,6 +11572,7 @@ fn r17_p2_3_retirement_route_and_addr_snapshots_are_arc_shared_across_targets() 
 /// dropping the candidate on empty/non-local routes WITHOUT consulting a newer `RTM_GETADDR` dump
 /// that subsequently gained `192.0.2.50`.
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r18_p2_2_require_local_exact_target_preserves_negative_getaddr_when_only_route_retries() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -11714,6 +11735,7 @@ fn r18_p2_2_require_local_exact_target_preserves_negative_getaddr_when_only_rout
 /// CGNAT-filtered dump recovers. Also verifies cross-step sharing when a concrete origin-sensitive
 /// target (not a NodePort intent) populates the unfiltered cache during Step 2.
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r19_p2_1_mixed_cluster_and_local_nodeport_retirement_shares_unfiltered_dump() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
@@ -12090,6 +12112,7 @@ fn r19_p2_1_mixed_cluster_and_local_nodeport_retirement_shares_unfiltered_dump()
 /// MUST backfill `[10.0.0.5]` into the already-deferred concrete target so retrying after
 /// `10.0.0.5` is removed still evicts host-origin `10.0.0.5 -> 203.0.113.20:30054`.
 #[test]
+#[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
 fn r20_p2_1_cleaner_error_backfills_unfiltered_addrs_into_deferred_concrete_target() {
     use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
