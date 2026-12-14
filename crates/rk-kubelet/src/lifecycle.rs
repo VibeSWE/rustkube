@@ -1102,10 +1102,111 @@ pub fn log_rel_path(pod: &v1::Pod, container: &str, attempt: u32) -> String {
     )
 }
 
+/// F-340, upstream `calcRestartCountByLogDir` (`kuberuntime_container.go`):
+/// the attempt of a container the runtime has no record of — after a node
+/// reboot with a fresh runtime, or a runtime whose sandbox was re-created —
+/// is one past the highest `<n>.log` (also rotated `<n>.log.<suffix>`)
+/// already in `<log_root>/<ns>_<name>_<uid>/<container>/`, so `restartCount`
+/// keeps counting and an old attempt's log (and container id) is never
+/// reused. `0` when the directory is missing or unreadable.
+#[must_use]
+pub fn restart_count_from_log_dir(
+    log_root: &std::path::Path,
+    pod: &v1::Pod,
+    container: &str,
+) -> u32 {
+    last_logged_attempt(log_root, pod, container).map_or(0, |(n, _)| n.saturating_add(1))
+}
+
+/// F-340: the highest attempt with a CRI log in the container's log
+/// directory (see [`restart_count_from_log_dir`]) and the newest
+/// modification time (ns since the epoch, `0` if unreadable) of that
+/// attempt's log files — when that lost attempt last wrote output.
+#[must_use]
+pub fn last_logged_attempt(
+    log_root: &std::path::Path,
+    pod: &v1::Pod,
+    container: &str,
+) -> Option<(u32, u64)> {
+    let m = &pod.metadata;
+    let dir = log_root
+        .join(format!("{}_{}_{}", m.namespace, m.name, m.uid))
+        .join(container);
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(u32, u64)> = None;
+    for e in entries.flatten() {
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.is_dir() {
+            continue;
+        }
+        let name = e.file_name();
+        let Some(n) = name.to_str().and_then(log_attempt) else {
+            continue;
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        best = match best {
+            Some((b, t)) if b > n || (b == n && t >= mtime) => Some((b, t)),
+            _ => Some((n, mtime)),
+        };
+    }
+    best
+}
+
+/// The attempt of a CRI log file name: `<n>.log` or a rotated
+/// `<n>.log.<suffix>` (upstream `^(\d+)\.log(\..*)?`).
+fn log_attempt(name: &str) -> Option<u32> {
+    let (n, rest) = name.split_once('.')?;
+    let ok = !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && (rest == "log" || rest.starts_with("log."));
+    ok.then(|| n.parse().ok())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rk_projected::ConfigMapData;
+
+    /// F-340: upstream `calcRestartCountByLogDir` — one past the highest
+    /// `<n>.log` (rotated files count), `0` without logs.
+    #[test]
+    fn restart_count_from_log_dir_matches_upstream() {
+        let root = std::env::temp_dir().join(format!(
+            "rk-f340-logs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut pod = v1::Pod::default();
+        pod.metadata.namespace = "ns".into();
+        pod.metadata.name = "p".into();
+        pod.metadata.uid = "u1".into();
+        assert_eq!(restart_count_from_log_dir(&root, &pod, "c"), 0, "no dir");
+        let dir = root.join("ns_p_u1").join("c");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(restart_count_from_log_dir(&root, &pod, "c"), 0, "empty");
+        for f in [
+            "0.log",
+            "2.log.20261214-120000.000000001",
+            "x.log",
+            "7.txt",
+            "-1.log",
+            "1.logx",
+        ] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        std::fs::create_dir(dir.join("9.log")).unwrap();
+        assert_eq!(restart_count_from_log_dir(&root, &pod, "c"), 3);
+        std::fs::write(dir.join("5.log"), b"").unwrap();
+        assert_eq!(restart_count_from_log_dir(&root, &pod, "c"), 6);
+        assert_eq!(restart_count_from_log_dir(&root, &pod, "other"), 0);
+        drop(std::fs::remove_dir_all(&root));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn backoff_doubles_caps_and_resets() {
