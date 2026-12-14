@@ -184,7 +184,7 @@ until_true 60 kc get --raw /readyz || die "admin kubeconfig from the runner"
 voter_state() { on 'set +e; echo "pid $(systemctl show -p MainPID --value rustkube.service)"
   echo "cfg $(sha256sum /etc/rustkube/config.yaml | cut -c1-16)"; echo "bin $(sha256sum /usr/local/bin/rustkube | cut -c1-16)"
   echo "unit $(test -f /etc/systemd/system/rustkube.service && sha256sum /etc/systemd/system/rustkube.service | cut -c1-16)"' 2>/dev/null; }
-voter_paths() { on 'set +e; find /run/rustkube -printf "%p %y\n" 2>/dev/null | LC_ALL=C sort; find /sys/fs/cgroup/rustkube -type d 2>/dev/null | LC_ALL=C sort' 2>/dev/null; }   # r6: names/types only (S3 restarts the voter)
+voter_paths() { on 'set +e; find /run/rustkube -printf "%p %y\n" 2>/dev/null | LC_ALL=C sort; find /sys/fs/cgroup/rustkube -type d 2>/dev/null | LC_ALL=C sort; true' 2>/dev/null; }   # r8: "; true" (no voter cgroup without an agent: pipefail made the snapshot fail under set -e, run 49360482991)   # r6: names/types only (S3 restarts the voter)
 voter_paths >"$W/voter-paths.before"; voter_state >"$W/voter-state.before"
 cp "$W/voter-paths.before" "$O/voter-paths.before.txt"
 
