@@ -566,6 +566,72 @@ fn a_source_in_a_staging_named_directory_is_never_removed() {
     }
 }
 
+/// RC16FA-02-E: a forced retry never removes anything. The staging directory an
+/// interrupted import's marker names, holding the retry's own SOURCE at
+/// `store/wal/source.json`, a backup under `store/checkpoints/` and substituted
+/// manifest bytes, stays byte for byte: a successful retry stages anew, finishes and
+/// lists the leftover; a failing one (a rejected key: exit 6) changes nothing.
+#[test]
+fn a_forced_retry_keeps_the_interrupted_staging_dir_and_its_source() {
+    let root = test_dir("integrity-staging-retry");
+    let staging = ".rk-import-0123456789abcdef0123456789abcdef";
+    let marker = format!(
+        "rustkube migrate import-snapshot in progress (staging {staging}): re-run it with \
+         --force to finish it; once store/ is in place --force refuses: move the directory \
+         aside and import into a fresh --data-dir\n"
+    );
+    let good = list(vec![ns_doc(), cm_doc("11", "v"), secret_doc()], json!({}));
+    let widget = json!({"apiVersion": "example.org/v1", "kind": "Widget",
+        "metadata": {"name": "w", "namespace": "demo"}});
+    let bad = list(vec![ns_doc(), widget], json!({}));
+    let mut fails = Vec::new();
+    for (label, bytes, want) in [("success", &good, 0), ("failure", &bad, 6)] {
+        let dd = root.join(label);
+        let store = dd.join(staging).join("store");
+        fs::create_dir_all(store.join("checkpoints")).unwrap();
+        fs::create_dir_all(store.join("wal")).unwrap();
+        let src = write_fixture(&store.join("wal"), "source.json", bytes);
+        fs::write(store.join("checkpoints").join("backup.chk"), b"backup").unwrap();
+        fs::write(dd.join(staging).join(MANIFEST_FILE), b"substituted").unwrap();
+        fs::write(dd.join(IMPORT_PENDING_FILE), &marker).unwrap();
+        let kept = tree(&dd.join(staging));
+        let before = tree(&dd);
+        let args = [
+            s(&src),
+            "--data-dir",
+            s(&dd),
+            "--format",
+            "bundle",
+            "--force",
+        ];
+        let (code, v, err) = import(&args);
+        if code != want {
+            fails.push(format!("{label}: exit {want}: {code} {v} {err}"));
+        }
+        if tree(&dd.join(staging)) != kept || fs::read(&src).unwrap() != *bytes {
+            fails.push(format!(
+                "{label}: the staging dir and its source are untouched"
+            ));
+        }
+        if want == 0 {
+            let listed = v["leftover_staging"] == json!([dd.join(staging).display().to_string()]);
+            let mut names: Vec<String> = fs::read_dir(&dd)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != ".init.lock")
+                .collect();
+            names.sort();
+            if !listed || names != [staging, MANIFEST_FILE, "store"] {
+                fails.push(format!("{label}: finished, leftover listed: {names:?} {v}"));
+            }
+        } else if tree(&dd) != before {
+            fails.push(format!("{label}: nothing changed"));
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
 /// RC16FA-08-A: an import while a server initializing the data dir holds
 /// `.init.lock` is refused with nothing published (the server, once it has the lock,
 /// would re-check the restore gate; the import must not slip in under it).
