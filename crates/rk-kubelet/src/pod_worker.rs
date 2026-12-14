@@ -98,6 +98,10 @@ const REASON_DEVICE_PLUGIN: &str = "DevicePluginWarning";
 const TERM_LOG_DRAIN_WAIT: Duration = Duration::from_secs(10);
 /// Re-read interval of a termination message that is not final yet.
 const TERM_LOG_DRAIN_POLL: Duration = Duration::from_millis(200);
+/// F-330 r3: re-check interval of a terminated pod's status delivery before
+/// its logs, sandbox and API object are removed (the delivery itself is
+/// retried by the status publisher, never awaited by the worker).
+const STATUS_DELIVERY_POLL: Duration = Duration::from_millis(200);
 
 /// The volume mount an incarnation writes its termination message to, as
 /// recorded (durably: [`crate::termination::SourceRecord`]) when its config
@@ -5820,8 +5824,10 @@ impl<E: KubeletEnv> Worker<E> {
     /// The pod as status generation sees it (upstream `generateAPIPodStatus`
     /// `oldPodStatus`, `kubelet_pods.go:1926-1933`): [`Self::pod`] with the
     /// local status from the status manager when there is one — never an
-    /// API snapshot or echo that may lag behind it. Cached per (pod, local
-    /// version), so an unchanged pod keeps hitting the status memo.
+    /// API snapshot or echo that may lag behind it — except the foreign
+    /// conditions (scheduler, readiness gates, controllers), which upstream
+    /// copies from the API pod (`pod.Status.Conditions`). Cached per (pod,
+    /// local version), so an unchanged pod keeps hitting the status memo.
     fn status_pod(&mut self) -> Arc<PodObj> {
         let version = self.sh.status.local_version(&self.uid);
         if version == 0 {
@@ -5836,7 +5842,19 @@ impl<E: KubeletEnv> Worker<E> {
             return Arc::clone(&self.pod);
         };
         let mut pod = (*self.pod).clone();
+        let owned = |c: &v1::PodCondition| {
+            crate::status::KUBELET_CONDITIONS.contains(&c.type_.as_str())
+                || crate::status::RESIZE_CONDITIONS.contains(&c.type_.as_str())
+        };
+        let mut conditions: Vec<v1::PodCondition> = status
+            .conditions
+            .iter()
+            .filter(|c| owned(c))
+            .cloned()
+            .collect();
+        conditions.extend(pod.0.status.conditions.drain(..).filter(|c| !owned(c)));
         pod.0.status = status;
+        pod.0.status.conditions = conditions;
         let derived = Arc::new(pod);
         self.st.status_pod = Some((Arc::clone(&self.pod), v, Arc::clone(&derived)));
         derived
@@ -5895,9 +5913,10 @@ impl<E: KubeletEnv> Worker<E> {
     /// ([`Self::status_pod`]) and records it locally
     /// ([`StatusManager::set_pod_status`](crate::status::StatusManager::set_pod_status));
     /// the API delivery is asynchronous, so a `pods/status` outage never
-    /// stops reconciliation. Only a terminating pod's status is delivered
-    /// before returning (its logs and the pod are removed after it). A
-    /// terminal phase blocks every later start ([`PodState::starts_blocked`]).
+    /// stops reconciliation — nor a kill: no status I/O is ever awaited here,
+    /// also for a terminating pod (its logs, sandbox and API object are only
+    /// removed once the status is delivered, [`Self::finish`]). A terminal
+    /// phase blocks every later start ([`PodState::starts_blocked`]).
     async fn set_status(
         &mut self,
         groups: &HashMap<String, Incarnations>,
@@ -5988,13 +6007,7 @@ impl<E: KubeletEnv> Worker<E> {
         self.sh
             .status
             .set_pod_status(&self.pod, &status, owns_disruption);
-        let gone = if terminating {
-            let written = Box::pin(self.sh.status.publish(&self.uid)).await?;
-            written == crate::status::StatusWrite::Gone
-        } else {
-            self.sh.status.is_gone(&self.uid)
-        };
-        if gone {
+        if self.sh.status.is_gone(&self.uid) {
             self.removed = true;
         }
         Ok(status)
@@ -6129,7 +6142,7 @@ impl<E: KubeletEnv> Worker<E> {
         // so completed Jobs kept for history hold no mounts or layer disk.
         if !net_released {
             ok = false;
-        } else if self.is_deleting() && messages_final {
+        } else if self.is_deleting() && messages_final && self.status_delivered() {
             if !Box::pin(self.remove_sandbox_and_logs()).await {
                 ok = false;
             }
@@ -6341,6 +6354,12 @@ impl<E: KubeletEnv> Worker<E> {
         ok
     }
 
+    /// `true` once nothing of this pod's status is left to deliver: the
+    /// latest local status is in the API, or the API no longer has the pod.
+    fn status_delivered(&self) -> bool {
+        self.removed || self.sh.status.delivered(&self.uid)
+    }
+
     /// After termination: retain stopped sandbox/container records and logs
     /// while a completed pod remains in the API; once deleted (`removed` or
     /// `deletionTimestamp` set), remove the retained sandbox and log files,
@@ -6350,6 +6369,18 @@ impl<E: KubeletEnv> Worker<E> {
         let mut cleanup_delay = defaults::CLEANUP_RETRY_INITIAL;
         loop {
             self.refresh();
+            if self.sh.status.is_gone(&self.uid) {
+                self.removed = true;
+            }
+            if !self.status_delivered() {
+                // F-330 r3: the final status first (upstream `canBeDeleted` /
+                // `PodResourcesAreReclaimed`): the asynchronous publisher
+                // retries it on its own schedule; this only re-checks.
+                if !self.wait(STATUS_DELIVERY_POLL).await {
+                    return;
+                }
+                continue;
+            }
             if self.is_deleting() && (!self.st.sandbox_removed || !self.st.logs_removed) {
                 if !Box::pin(self.remove_sandbox_and_logs()).await {
                     if !self.wait(cleanup_delay).await {

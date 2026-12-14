@@ -3,16 +3,19 @@
 //! status (upstream `SetPodStatus` / `GetPodStatus`, `kubelet_pods.go:1926-1933`)
 //! and delivers it asynchronously (upstream status manager), so neither a
 //! lagging API snapshot nor a `pods/status` outage decides reconciliation.
-//! One test (or pair) per audit finding R2-1 … R2-7.
+//! One test (or pair) per audit finding R2-1 … R2-7, then the status-manager
+//! contract later pod-worker changes build on (ambiguous writes, no status
+//! I/O on the kill path, deletion only after delivery).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
-use rk_client_api::ClientError;
+use rk_client_api::{ClientError, Identity, RequestContext};
 use rk_kubelet::Kubelet;
 use rk_kubelet::fake::{ContainerScript, FakeVerb};
 use rk_kubelet::runtime::{PodRuntime as _, container_id};
+use rk_kubelet::status::StatusManager;
 
 use crate::harness::{Harness, NS, condition, config, container, pod, status_of, wait_until};
 use crate::regressions_r5::{reported_old_image, set_image};
@@ -540,4 +543,120 @@ async fn replacement_after_lost_records_continues_the_attempts_from_the_logs() {
     assert_eq!(creates(&h, "app"), 1, "{:?}", h.rt.op_names());
     h.kubelet.shutdown().await;
     std::fs::remove_dir_all(&logs).ok();
+}
+
+// ------------------------------------------------- status-manager contract
+
+/// A status write whose response is lost after the server committed it,
+/// then the previous value again: the reversed value is written — the live
+/// object is read and reconciled — never skipped as "unchanged" against the
+/// last write known to succeed (upstream `status_manager.go:1212-1228,
+/// 1276-1300`).
+#[tokio::test(start_paused = true)]
+async fn lost_status_response_then_reversed_value_is_reconciled_live() {
+    let h = Harness::build(config());
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let ctx = RequestContext::new(Identity::node(&h.config.node_name).expect("identity"));
+    let sm = StatusManager::new(std::sync::Arc::new(h.api.clone()), ctx);
+    let with_phase = |p: &str| v1::PodStatus {
+        phase: p.to_owned(),
+        ..v1::PodStatus::default()
+    };
+    Box::pin(sm.sync(&created, &with_phase("Pending")))
+        .await
+        .expect("first write");
+    h.api
+        .lose_next_response(FakeVerb::UpdateStatus, "pods", internal_error());
+    assert!(
+        Box::pin(sm.sync(&created, &with_phase("Running")))
+            .await
+            .is_err(),
+        "the response was lost"
+    );
+    assert_eq!(
+        phase(&h).as_deref(),
+        Some("Running"),
+        "but it was committed"
+    );
+    Box::pin(sm.sync(&created, &with_phase("Pending")))
+        .await
+        .expect("reversed write");
+    assert_eq!(
+        phase(&h).as_deref(),
+        Some("Pending"),
+        "the reversed value reached the API"
+    );
+}
+
+/// Status I/O that hangs (every `pods` GET of a status write delayed) never
+/// delays the kill of a deleted pod: the worker only sets its status
+/// locally, the publisher waits on the API.
+#[tokio::test(start_paused = true)]
+async fn hanging_status_io_never_delays_the_kill() {
+    let h = Harness::start().await;
+    let uid = h
+        .create_pod(&pod("web", vec![container("app")]))
+        .metadata
+        .uid;
+    wait_until("Ready", Duration::from_secs(30), || ready(&h)).await;
+    h.api.delay_gets("pods", Duration::from_secs(600));
+    // A status change the worker reports while status I/O hangs.
+    h.rt.crash(&container_id(&uid, "app", 0), 1);
+    wait_until("restarted", Duration::from_secs(60), || {
+        h.containers_named(&uid, "app")
+            .iter()
+            .any(|c| c.attempt == 1 && c.is_running())
+    })
+    .await;
+    h.api
+        .delete::<v1::Pod>(NS, "web", Some(30))
+        .expect("delete");
+    wait_until("kill started", Duration::from_secs(5), || {
+        !h.ops_matching("stop app#1").is_empty()
+    })
+    .await;
+    h.api.delay_gets("pods", Duration::ZERO);
+    h.kubelet.shutdown().await;
+}
+
+/// A deleted pod whose final status cannot be written yet keeps its API
+/// object, sandbox and logs until the status is delivered (upstream
+/// `canBeDeleted` / `PodResourcesAreReclaimed`); the kill itself is not
+/// held back. Once writes recover, the terminal status is published first,
+/// then everything is removed.
+#[tokio::test(start_paused = true)]
+async fn deleted_pod_waits_for_its_final_status_before_removal() {
+    let h = Harness::start().await;
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.termination_grace_period_seconds = Some(1);
+    h.create_pod(&p);
+    wait_until("Ready", Duration::from_secs(30), || ready(&h)).await;
+    fail_status_writes(&h);
+    h.api.delete::<v1::Pod>(NS, "web", Some(1)).expect("delete");
+    wait_until("killed", Duration::from_secs(30), || {
+        !h.ops_matching("stop app#0").is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(h.pod("web").is_some(), "deleted before its final status");
+    assert!(
+        h.ops_matching("remove_sandbox").is_empty(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    h.api.clear_faults();
+    wait_until("deleted", Duration::from_secs(120), || {
+        h.pod("web").is_none()
+    })
+    .await;
+    let delivered = web_history(&h).iter().any(|p| {
+        p.metadata.deletion_timestamp.is_some()
+            && status_of(p, "app").is_some_and(|s| s.state.terminated.is_some())
+    });
+    assert!(
+        delivered,
+        "the final status was published before the delete"
+    );
+    assert!(!h.ops_matching("remove_sandbox").is_empty());
+    h.kubelet.shutdown().await;
 }
