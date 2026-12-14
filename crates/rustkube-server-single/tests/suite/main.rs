@@ -257,6 +257,7 @@ mod audit_batch1;
 // Uses `test_obj!` (above) and the helpers below.
 mod controllers_storage;
 // Uses `test_obj!` (above) and the helpers below.
+mod csi_bridge;
 mod csi_local;
 mod csi_node_sync;
 mod deferred_bootstrap;
