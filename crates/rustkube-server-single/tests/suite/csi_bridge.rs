@@ -3250,3 +3250,208 @@ async fn csi_bridge_keeps_the_reservation_of_an_ownerless_recovered_stage() {
     csi2.shutdown();
     b.stop().await;
 }
+
+// ------------------------------------------------------------------ rc17 audit2 round 7
+
+/// `(dev, ino)` of what `p` resolves to now.
+fn dev_ino(p: &Path) -> (u64, u64) {
+    let m = std::fs::metadata(p).unwrap();
+    (m.dev(), m.ino())
+}
+
+/// `(dev, ino)` of an open descriptor.
+fn fd_dev_ino(fd: std::os::fd::BorrowedFd<'_>) -> (u64, u64) {
+    let m = std::fs::File::from(fd.try_clone_to_owned().unwrap())
+        .metadata()
+        .unwrap();
+    (m.dev(), m.ino())
+}
+
+/// A host that loses `target`'s mount right after the node CSI stack
+/// answered: on the old handoff, between the host's check of the path and
+/// the kubelet opening it.
+struct LosingHost {
+    inner: Arc<NodeCsi>,
+    mock: MockCsiDriver,
+    volume_id: String,
+    target: PathBuf,
+    rt: tokio::runtime::Handle,
+}
+
+impl LosingHost {
+    fn lose(&self) {
+        self.rt
+            .block_on(lose_target_mount(&self.mock, &self.volume_id, &self.target));
+    }
+}
+
+impl CsiVolumeHost for LosingHost {
+    fn publish(
+        &self,
+        pod_uid: &str,
+        volumes: &[(&str, &CsiVolume)],
+    ) -> Result<BTreeMap<String, PathBuf>, rk_kubelet::error::Error> {
+        let out = self.inner.publish(pod_uid, volumes)?;
+        self.lose();
+        Ok(out)
+    }
+
+    fn publish_pinned(
+        &self,
+        pod_uid: &str,
+        volumes: &[(&str, &CsiVolume)],
+    ) -> Result<BTreeMap<String, (PathBuf, std::os::fd::OwnedFd)>, rk_kubelet::error::Error> {
+        let out = self.inner.publish_pinned(pod_uid, volumes)?;
+        self.lose();
+        Ok(out)
+    }
+
+    fn unpublish(&self, pod_uid: &str) -> Result<(), rk_kubelet::error::Error> {
+        self.inner.unpublish(pod_uid)
+    }
+}
+
+/// rc17 audit2 RC16FC-05-J (r7 R2), through the server and the kubelet's
+/// volume manager: a running `requiresRepublish` pod's target is replaced
+/// by a symlink to another directory, or removed while the mount table
+/// still lists it, its republish held (publish Secret deleted). Neither is
+/// handed over. And the kubelet pins the descriptor the node CSI stack
+/// verified: a loss right after the stack answered never makes it pin the
+/// bare directory left behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_hands_over_only_the_verified_publication_root() {
+    let b = Box::pin(Bridge::start()).await;
+    create_csi_driver(&b, RPB, false, true).await;
+    let rpb = b.install(RPB, &[]).await;
+    b.bind("rv", "pv-rv", RPB, "h-rv", |pv| {
+        let csi = pv.spec.persistent_volume_source.csi.as_mut().unwrap();
+        csi.node_publish_secret_ref = secret_ref("rv-pub");
+    })
+    .await;
+    b.put_secret("rv-pub", &[("token", "v1")]).await;
+    let p = b.create_pod(pod("rv-a", NODE, "rv", false)).await;
+    let uid = p.metadata.uid.clone();
+    let c = b.planned_csi(&p).await;
+    let target = Bridge::publish_direct(&b.node_csi, &uid, &c).await.unwrap();
+    let elsewhere = b.data.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("decoy"), b"not the volume").unwrap();
+    let br = &b;
+    let repaired = |token: &'static str| {
+        let (csi, uid, c, want) = (
+            Arc::clone(&b.node_csi),
+            uid.clone(),
+            c.clone(),
+            target.clone(),
+        );
+        async move {
+            br.put_secret("rv-pub", &[("token", token)]).await;
+            until_ok("the repaired target", || {
+                let (csi, uid, c, want) = (Arc::clone(&csi), uid.clone(), c.clone(), want.clone());
+                async move {
+                    let path = Bridge::publish_direct(&csi, &uid, &c).await?;
+                    (path == want)
+                        .then_some(())
+                        .ok_or_else(|| format!("{}", path.display()))
+                }
+            })
+            .await;
+        }
+    };
+
+    // A symlink to another directory where the target was.
+    lose_target_mount(&rpb.mock, "h-rv", &target).await;
+    b.delete_secret("rv-pub").await;
+    std::fs::remove_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
+    let err = Bridge::publish_direct(&b.node_csi, &uid, &c)
+        .await
+        .expect_err("a target replaced by a symlink was handed over");
+    assert!(!err.is_empty());
+    std::fs::remove_file(&target).unwrap();
+    repaired("v2").await;
+
+    // Gone while the mount table still lists it.
+    b.delete_secret("rv-pub").await;
+    assert!(b.mounts.mount_points().contains(&target));
+    std::fs::remove_dir_all(&target).unwrap();
+    let err = Bridge::publish_direct(&b.node_csi, &uid, &c)
+        .await
+        .expect_err("a vanished target was handed over");
+    assert!(!err.is_empty());
+    repaired("v3").await;
+
+    // Lost right after the node CSI stack answered (its republish held).
+    b.delete_secret("rv-pub").await;
+    let before = dev_ino(&target);
+    let host = Arc::new(LosingHost {
+        inner: Arc::clone(&b.node_csi),
+        mock: rpb.mock.clone(),
+        volume_id: "h-rv".to_owned(),
+        target: target.clone(),
+        rt: tokio::runtime::Handle::current(),
+    });
+    let mgr = Arc::new(
+        HostVolumeManager::new(&b.data.join("kubelet"), false)
+            .with_csi(host as Arc<dyn CsiVolumeHost>),
+    );
+    let plans = vec![VolumePlan {
+        name: "data".to_owned(),
+        kind: rk_kubelet::volumes::VolumeKind::Csi(Box::new(c.clone())),
+    }];
+    let (m, u) = (Arc::clone(&mgr), uid.clone());
+    let vols = tokio::task::spawn_blocking(move || m.setup(&u, &plans))
+        .await
+        .unwrap()
+        .expect("setup");
+    let handle = vols.handles.get("data").expect("a pinned root");
+    assert_eq!(
+        fd_dev_ino(std::os::fd::AsFd::as_fd(handle)),
+        before,
+        "the kubelet pinned a root that was never verified"
+    );
+    assert_ne!(dev_ino(&target), before, "the target was not lost");
+    drop(vols);
+    repaired("v4").await;
+    Bridge::unpublish_direct(&b.node_csi, &uid).await;
+    drop(rpb);
+    b.stop().await;
+}
+
+/// rc17 audit2 RC16FC-05-J-repair (r7 R1), through the server: a target
+/// whose mount is lost (its bare directory left behind) with
+/// `requiresRepublish` off and the driver healthy. The identical retry of
+/// the publish gets another `NodePublishVolume` and the verified target:
+/// the confirmed loss is set up again rather than refused until a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_sets_up_a_lost_target_again_without_requires_republish() {
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("rr", "pv-rr", REC, "h-rr", |_| {}).await;
+    let p = b.create_pod(pod("rr-a", NODE, "rr", false)).await;
+    let uid = p.metadata.uid.clone();
+    let c = b.planned_csi(&p).await;
+    let mock = &b.rec.mock;
+    let target = Bridge::publish_direct(&b.node_csi, &uid, &c).await.unwrap();
+    assert_eq!(publishes(mock, "h-rr"), 1);
+    lose_target_mount(mock, "h-rr", &target).await;
+    until_ok("another NodePublishVolume and the verified target", || {
+        let (csi, uid, c, want) = (
+            Arc::clone(&b.node_csi),
+            uid.clone(),
+            c.clone(),
+            target.clone(),
+        );
+        async move {
+            let path = Bridge::publish_direct(&csi, &uid, &c).await?;
+            (path == want)
+                .then_some(())
+                .ok_or_else(|| format!("{}", path.display()))
+        }
+    })
+    .await;
+    assert!(publishes(mock, "h-rr") >= 2);
+    assert!(b.mounts.mount_points().contains(&target));
+    assert!(target.join("child").exists());
+    Bridge::unpublish_direct(&b.node_csi, &uid).await;
+    b.stop().await;
+}
