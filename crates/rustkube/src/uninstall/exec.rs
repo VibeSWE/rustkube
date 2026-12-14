@@ -19,7 +19,10 @@ use rustkube_server_single::pod_overlay::{REPLY_TABLE, is_owned_device};
 use rk_proxy::rk_proxy_nft::UdpStaleFilter;
 
 use super::handles::{self, Handles, Op, Pinned, Pins};
-use super::{CNI_NETWORK, CniAttachment, HostportRules, Layout, OWNED_ROUTE_PROTOCOL, Step, scan};
+use super::{
+    CNI_NETWORK, CniAttachment, HostportRules, Layout, LogindDropin, OWNED_ROUTE_PROTOCOL, Step,
+    scan,
+};
 
 /// `SIGTERM` → `SIGKILL` grace for stray `rustkube` processes (a server
 /// drains its pods first).
@@ -263,6 +266,9 @@ fn act(
             handles.act_pinned(pin, Op::CniDel(&|dir| cni_del(dir, a, &bin_dirs)))
         }
         Step::DeleteLink(_) => handles.act_pinned(pin, Op::DeleteLink),
+        Step::RemoveLogindDropin(f) => {
+            remove_logind_dropin(handles, pin, f, &rk_kubelet::logind::system_bus())
+        }
         other => run_step(layout, other, nft),
     }
 }
@@ -302,9 +308,58 @@ fn run_step(layout: &Layout, st: &Step, nft: &mut dyn NftCleanup) -> Result<(), 
         | Step::Unmount(p)
         | Step::RemoveCgroup(p)
         | Step::RemoveTree(p)
-        | Step::RemoveFile(p) => Err(format!("skipped: {} was not pinned", p.display())),
+        | Step::RemoveFile(p)
+        | Step::RemoveLogindDropin(p) => Err(format!("skipped: {} was not pinned", p.display())),
         Step::CniDel(a) => Err(format!("skipped: {} was not pinned", a.state_dir.display())),
         Step::DeleteLink(l) => Err(format!("skipped: {l} was not pinned")),
+    }
+}
+
+/// F-342: removes the drop-in `f` (pinned at plan as `pin`, its directory
+/// a fixed root, [`handles::roots`]) through [`Handles::act_pinned`], only
+/// while it is still the pinned file and still exactly RustKube's drop-in
+/// (read through its verified directory right before the unlink; a file
+/// replaced or rewritten since the scan is left alone), then makes logind
+/// reload its configuration over the system bus `bus`, as the kubelet does
+/// after writing it. Already gone is success; no bus means no logind to
+/// reload.
+///
+/// # Errors
+/// The file is not RustKube's any more, not the pinned one, cannot be read
+/// or removed, or logind cannot be told to reload (the old
+/// `InhibitDelayMaxSec` then stays in force until logind restarts).
+pub fn remove_logind_dropin(
+    handles: &Handles,
+    pin: &Pinned,
+    f: &Path,
+    bus: &Path,
+) -> Result<(), String> {
+    handles.act_pinned(pin, Op::UnlinkIf(&|dir, name| still_ours(dir, name, f)))?;
+    if !bus.exists() {
+        return Ok(());
+    }
+    rk_kubelet::logind::reload_logind_conf(bus).map_err(|e| {
+        format!(
+            "removed {} but logind did not reload ({e}): its InhibitDelayMaxSec stays until \
+             logind restarts (`systemctl restart systemd-logind`)",
+            f.display()
+        )
+    })
+}
+
+/// F-342: the drop-in `name` of `dir` (`f`) is still exactly RustKube's.
+fn still_ours(dir: BorrowedFd<'_>, name: &Path, f: &Path) -> Result<(), String> {
+    let Some(name) = name.to_str() else {
+        return Err(format!("{}: not a UTF-8 name: left alone", f.display()));
+    };
+    match scan::dropin_in(dir, name) {
+        LogindDropin::Ours => Ok(()),
+        LogindDropin::Absent => Err(format!("{} is gone since the plan", f.display())),
+        LogindDropin::Foreign => Err(format!(
+            "{} is no longer RustKube's logind drop-in: left alone",
+            f.display()
+        )),
+        LogindDropin::Unreadable(e) => Err(format!("read {}: {e}: left alone", f.display())),
     }
 }
 

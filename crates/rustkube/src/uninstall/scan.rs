@@ -1,6 +1,6 @@
 //! Read-only host scan for [`super::plan`]: never changes anything.
 
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,11 +14,52 @@ use rustkube_server_single::pod_overlay::REPLY_TABLE;
 use super::handles::Handles;
 use super::overlay::is_overlay_rule;
 use super::{
-    BIN_ALIASES, CNI_NETWORK, CniAttachment, HostportRules, KNOWN_NFT_TABLES, Layout,
+    BIN_ALIASES, CNI_NETWORK, CniAttachment, HostportRules, KNOWN_NFT_TABLES, Layout, LogindDropin,
     OWNED_ROUTE_PROTOCOL, Scan, UNINSTALL_SCRIPT, UNINSTALL_SCRIPT_MARKER, has_forward_accept,
     parse_hostport,
 };
 use crate::service;
+
+/// F-342: what `f` (empty: not looked at) is, read through `handles` (its
+/// directory is a fixed root, [`super::handles::roots`]); a directory that
+/// is unsafe ([`Handles::dir`]) leaves it unreadable (kept).
+#[must_use]
+pub fn logind_dropin(handles: &Handles, f: &Path) -> LogindDropin {
+    match dropin_dir(handles, f) {
+        Ok(Some((dir, name))) => dropin_in(dir.as_fd(), name),
+        Ok(None) => LogindDropin::Absent,
+        Err(e) => LogindDropin::Unreadable(e),
+    }
+}
+
+/// `f`'s directory opened through `handles`, and `f`'s name; `None`: `f`
+/// is empty or its directory is absent.
+///
+/// # Errors
+/// As [`Handles::dir`].
+pub(super) fn dropin_dir<'a>(
+    handles: &Handles,
+    f: &'a Path,
+) -> Result<Option<(OwnedFd, &'a str)>, String> {
+    let (Some(dir), Some(name)) = (f.parent(), f.file_name().and_then(|n| n.to_str())) else {
+        return Ok(None);
+    };
+    Ok(handles.dir(dir)?.map(|fd| (fd, name)))
+}
+
+/// What the drop-in `name` of the directory handle `dir` is (never
+/// following a symlink: one is unreadable, so kept).
+pub(super) fn dropin_in(dir: BorrowedFd<'_>, name: &str) -> LogindDropin {
+    match super::handles::read_in(dir, name) {
+        Some(c) if rk_kubelet::logind::is_own_dropin(&c) => LogindDropin::Ours,
+        Some(_) => LogindDropin::Foreign,
+        None => match rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => LogindDropin::Absent,
+            Ok(_) => LogindDropin::Unreadable("not a regular UTF-8 file".to_owned()),
+            Err(e) => LogindDropin::Unreadable(e.to_string()),
+        },
+    }
+}
 
 /// Scans the host for `layout`; the second value lists what could not be
 /// read (the plan is then possibly incomplete). F-324 U5: cgroup walks,
@@ -78,6 +119,7 @@ pub fn scan(layout: &Layout, handles: &Handles) -> (Scan, Vec<String>) {
         &mut s.unverified_journals,
         &mut warnings,
     );
+    s.logind_dropin = logind_dropin(handles, &layout.logind_dropin);
     s.hostport = hostport_rules();
     s.forward_accept = forward_accept_tools();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
