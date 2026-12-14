@@ -170,7 +170,7 @@ mod tests {
         // The next failure doubles; success forgets.
         q.add_rate_limited("a".to_owned());
         let start = Instant::now();
-        let _again = q.next().await;
+        let _again = q.next().await.map(|g| g.clone());
         assert!(
             start.elapsed() >= RETRY_INITIAL * 2,
             "{:?}",
@@ -179,7 +179,7 @@ mod tests {
         q.forget("a");
         q.add_rate_limited("a".to_owned());
         let start = Instant::now();
-        let _again = q.next().await;
+        let _again = q.next().await.map(|g| g.clone());
         assert!(start.elapsed() < RETRY_INITIAL * 2, "{:?}", start.elapsed());
     }
 

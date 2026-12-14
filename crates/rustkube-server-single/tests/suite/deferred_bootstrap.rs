@@ -1314,10 +1314,15 @@ async fn get_node<C: RkClient>(c: &C, name: &str) -> Option<rk_api_core::Node> {
     .map(|n| n.0)
 }
 
+/// The D25 admission policy: denies creating Node `d25-cp` unless the
+/// object carries the `d25-replacement` label (the kubelet's registration
+/// is refused; the test's replacement is not).
+const D25_POLICY: &str = "d25-hold-registration";
+
 /// F-326 D25: the degraded bring-up claims the local block, then (here)
-/// the kubelet's registration is denied while `ClusterRole/system:node` is
-/// missing. Meanwhile the local Node is replaced by one naming the OTHER
-/// block, consistently. The degraded kubelet was configured with the
+/// the kubelet's registration is refused by an admission policy, which
+/// holds it between the claim and its start. Meanwhile the local Node is
+/// replaced by one naming the OTHER block, consistently. The degraded kubelet was configured with the
 /// validated claim, so its registration refuses the replaced Node exactly
 /// as on healthy startup and the kubelet is withheld, releasing the pin:
 /// the claimed block goes to an empty joined worker (a /23 pool of /24s).
@@ -1342,6 +1347,47 @@ async fn d25_a_degraded_claim_is_enforced_by_its_kubelet_or_released() {
         assert!(Instant::now() < deadline, "cp registered with .0");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let kc_yaml = std::fs::read_to_string(first.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let policy = serde_json::json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": {"name": D25_POLICY},
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {"resourceRules": [{
+                "apiGroups": [""], "apiVersions": ["v1"],
+                "operations": ["CREATE"], "resources": ["nodes"]
+            }]},
+            "validations": [{
+                "expression": "object.metadata.name != 'd25-cp' || \
+                    (has(object.metadata.labels) && 'd25-replacement' in object.metadata.labels)",
+                "message": "d25: registration held"
+            }]
+        }
+    });
+    let binding = serde_json::json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": {"name": D25_POLICY},
+        "spec": {"policyName": D25_POLICY, "validationActions": ["Deny"]}
+    });
+    for (path, body) in [
+        ("validatingadmissionpolicies", &policy),
+        ("validatingadmissionpolicybindings", &binding),
+    ] {
+        let path = format!("/apis/admissionregistration.k8s.io/v1/{path}");
+        let (code, text) = raw_https_post_json(
+            first.local_addr(),
+            &path,
+            &kc.ca_cert_pem,
+            creds,
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(code, 201, "create {path}: {text}");
+    }
     first.shutdown().await.unwrap();
 
     let key: &[u8] = b"/registry/clusterroles/system:node";
@@ -1363,14 +1409,20 @@ async fn d25_a_degraded_claim_is_enforced_by_its_kubelet_or_released() {
         .await
         .unwrap();
     // The claim is decided before the kubelet registers: wait for the
-    // denied registration.
+    // refused registration.
     let node_user = format!("system:node:{node}");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !handle
-        .audit()
-        .any(|r| r.username == node_user && r.resource == "nodes" && r.status_code == 403)
-    {
-        assert!(Instant::now() < deadline, "registration hits 403");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !handle.audit().any(|r| {
+        r.username == node_user
+            && r.resource == "nodes"
+            && r.verb == "create"
+            && r.status_code >= 400
+            && r.status_code != 409
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "the kubelet's registration is refused by the policy"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
@@ -1385,6 +1437,11 @@ async fn d25_a_degraded_claim_is_enforced_by_its_kubelet_or_released() {
         .unwrap();
     let mut cp = rk_api_core::Node::default();
     cp.metadata.name = node.to_owned();
+    cp.metadata.labels = Some(
+        [("d25-replacement".to_owned(), "true".to_owned())]
+            .into_iter()
+            .collect(),
+    );
     cp.spec.pod_cidr = "10.244.1.0/24".to_owned();
     cp.spec.pod_cidrs = vec!["10.244.1.0/24".to_owned()];
     remote
@@ -1399,6 +1456,23 @@ async fn d25_a_degraded_claim_is_enforced_by_its_kubelet_or_released() {
         .create_typed(&admin, &CrObj(cr), &CreateOptions::default())
         .await
         .unwrap();
+    for path in [
+        "validatingadmissionpolicybindings",
+        "validatingadmissionpolicies",
+    ] {
+        let path = format!("/apis/admissionregistration.k8s.io/v1/{path}/{D25_POLICY}");
+        let res = raw_https_request(
+            handle.local_addr(),
+            "DELETE",
+            &path,
+            &kc.ca_cert_pem,
+            creds,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.0, 200, "delete {path}: {}", res.1);
+    }
     let mut w = rk_api_core::Node::default();
     w.metadata.name = "d25-w".to_owned();
     remote
