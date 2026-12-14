@@ -433,7 +433,6 @@ fn test_controller_v2_sync_cron_job() {
             wall(tc.now),
             &utc,
             &mut events,
-            &mut Walker::unbounded(),
         ));
 
         if tc.expect_err {
@@ -518,17 +517,16 @@ fn sync_once(
     jobs: &[Arc<JobObj>],
     now: i64,
 ) -> (CronJob, SyncOutcome) {
-    let (copy, outcome, _) = sync_with(control, cj, jobs, now, &mut Walker::unbounded());
+    let (copy, outcome, _) = sync_with(control, cj, jobs, now);
     (copy, outcome)
 }
 
-/// [`sync_once`] within `walker`'s budget, with the recorded events.
+/// [`sync_once`] with the recorded events.
 fn sync_with(
     control: &Fake,
     cj: &CronJob,
     jobs: &[Arc<JobObj>],
     now: i64,
-    walker: &mut Walker,
 ) -> (CronJob, SyncOutcome, Vec<CronEvent>) {
     let mut copy = cj.clone();
     let mut events = Vec::new();
@@ -542,7 +540,6 @@ fn sync_with(
             Wall::secs(now),
             &utc,
             &mut events,
-            walker,
         ))
         .await;
         (copy, outcome, events)
@@ -793,271 +790,140 @@ fn test_most_recent_schedule_time() {
     }
 }
 
-/// F-332 (R3-2, R6-2, R6-3): with a fixed clock, a `lastScheduleTime` at
-/// either `i64` extreme (protobuf carries any) is an error for `@every` and
-/// specs alike, never an overflow. A year-0001 one is caught up: `@every 1s`
-/// is computed directly (Go walks ~31 million `Next` calls from
-/// `potentialEarliest`, ~292 years back) and `0 0 29 2 *` walks every leap
-/// day from year 292, resuming after each of robfig's zero times at the
-/// non-leap centuries (where Go's walk restarts from year 1 forever); both
-/// return the latest activation, with Go's missed label.
+/// F-332 (R3-2, R5-2): with a fixed clock, a `lastScheduleTime` at either
+/// `i64` extreme (protobuf carries any) is an error for `@every` and specs
+/// alike, never an overflow, on the requeue path too.
 #[test]
 fn f332_extreme_last_schedule_times_are_bounded() {
     const NOW: i64 = 1_767_225_600; // 2026-01-01T00:00:00Z
-    const YEAR_0001: i64 = -62_135_596_800;
     let utc = Location::utc();
-    let run = |spec: &str, last: i64| {
-        let cj = scheduled_cj(spec, NOW - 3600, Some(last), None);
-        let schedule = cron::parse_standard(spec).unwrap();
-        let got = most_recent_schedule_time(&cj, Wall::secs(NOW), &schedule, &utc, true);
-        // The requeue path never overflows either.
-        let _requeue = next_schedule_time_duration(&cj, Wall::secs(NOW), &schedule, &utc);
-        got
-    };
     for spec in ["@every 1s", "*/5 * * * *"] {
+        let schedule = cron::parse_standard(spec).unwrap();
         for last in [i64::MIN, i64::MIN + 1, i64::MAX, i64::MAX - 1] {
-            assert_eq!(run(spec, last), Err(TOO_CLOSE), "{spec} {last}");
+            let cj = scheduled_cj(spec, NOW - 3600, Some(last), None);
+            assert_eq!(
+                most_recent_schedule_time(&cj, Wall::secs(NOW), &schedule, &utc, true),
+                Err(TOO_CLOSE),
+                "{spec} {last}"
+            );
+            let _requeue = next_schedule_time_duration(&cj, Wall::secs(NOW), &schedule, &utc);
         }
-    }
-    for (spec, latest, missed) in [
-        ("@every 1s", NOW, Missed::Many),
-        // Estimated from `t1`/`t2` four years apart: 74 missed.
-        ("0 0 29 2 *", 1_709_164_800, Missed::Few),
-    ] {
-        assert_eq!(
-            run(spec, YEAR_0001),
-            Ok((Wall::secs(YEAR_0001), Some(latest), missed)),
-            "{spec}"
-        );
     }
 }
 
-/// F-332-R6-2 (a): `@every 1s` with `lastScheduleTime` -7457146437 at
-/// 2026-01-01T00:00:00Z: `t1` = -7457146436, the elapsed time saturates at
-/// 9223372036 s, `potentialEarliest` is 1766225599, exactly 1000001 s
-/// before now. Upstream walks 1000001 activations to `now` (Many); this is
-/// the same result with no walk. The sync creates the Job for now (with the
-/// TooManyMissedTimes warning) and requeues for now + 1 s (+100 ms).
+/// 2026-01-01T00:00:00Z.
+const R6_NOW: i64 = 1_767_225_600;
+/// 0001-01-02T00:00:00Z.
+const R6_LAST: i64 = -62_135_596_800 + 86_400;
+
+/// F-332-R6-2 re-proof on the literal port: `@every 1s` with
+/// `lastScheduleTime` in year 1. Go's saturated elapsed time gives Many;
+/// `potentialEarliest` from the exact elapsed time is now − 1 s, so the
+/// result is now (r6 gave up at its step bound).
 #[test]
-fn f332_constant_delay_catch_up_is_exact() {
-    const NOW: i64 = 1_767_225_600;
-    const LAST: i64 = -7_457_146_437;
+fn f332_r6_2_constant_delay_catch_up_from_year_one() {
     let utc = Location::utc();
     let schedule = cron::parse_standard("@every 1s").unwrap();
-    let cj = scheduled_cj("@every 1s", 1_767_222_000, Some(LAST), None);
-    let walker = &mut Walker::batch(Vec::new());
+    let cj = scheduled_cj("@every 1s", R6_NOW - 3600, Some(R6_LAST), None);
     assert_eq!(
-        most_recent_schedule_time_in(&cj, Wall::secs(NOW), &schedule, &utc, true, walker),
-        Ok(Some((Wall::secs(LAST), Some(NOW), Missed::Many)))
+        most_recent_schedule_time(&cj, Wall::secs(R6_NOW), &schedule, &utc, true),
+        Ok((Wall::secs(R6_LAST), Some(R6_NOW), Missed::Many))
     );
-    assert_eq!(walker.calls, 2, "t1 and t2 only");
-    assert_eq!(
-        go_most_recent(&schedule, LAST, NOW),
-        (Some(NOW), 9_223_372_037)
-    );
-
-    let mut cj = cron_job();
-    cj.spec.schedule = "@every 1s".to_owned();
-    cj.status.last_schedule_time = Some(Time::from_unix_seconds(LAST));
-    let control = Fake::new(cj.clone());
-    let (got, outcome, events) = sync_with(&control, &cj, &[], NOW, &mut Walker::batch(Vec::new()));
-    assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    let created = control.created.lock().unwrap().clone();
-    assert_eq!(created.len(), 1);
-    assert_eq!(created[0].metadata.name, "mycronjob-29453760");
-    assert!(events.iter().any(|e| e.reason == "TooManyMissedTimes"));
-    assert_eq!(
-        got.status.last_schedule_time,
-        Some(Time::from_unix_seconds(NOW))
-    );
-    assert_eq!(outcome.requeue_after, Some(Duration::from_millis(1_100)));
 }
 
-/// F-332-R6-2 (b) / R6-3: a calendar catch-up upstream finishes is never
-/// abandoned, and runs in bounded batches. `* * * * *` with
-/// `lastScheduleTime` -7516146480 at 2026-01-01T00:00:00Z: 1000001 due
-/// minutes after upstream's jump. Each reconcile makes at most
-/// [`WALK_BATCH`] `Next` calls (plus `t1`/`t2`), keeps its cursor and
-/// requeues at once; an unrelated due CronJob synced between two batches
-/// gets its Job at once. The last batch creates the Job for now with the
-/// TooManyMissedTimes warning, as upstream. The worst batch time is
-/// printed (and bounded in a release build).
+/// F-332-R6-3 re-proof on the literal port: `0 0 29 2 *` with
+/// `lastScheduleTime` 0001-01-02. `t1`/`t2` are four years apart (Few: 74
+/// by Go's saturated elapsed time); the walk from `potentialEarliest` (one
+/// or two periods back) returns 2024-02-29 (r6 gave up at its step bound;
+/// Go cycles through robfig's zero times forever).
 #[test]
-#[allow(clippy::print_stderr)]
-fn f332_calendar_catch_up_runs_in_batches() {
-    const NOW: i64 = 1_767_225_600;
-    const LAST: i64 = -7_516_146_480;
+fn f332_r6_3_leap_day_catch_up_from_year_one() {
     let utc = Location::utc();
-    let schedule = cron::parse_standard("* * * * *").unwrap();
-    let probe = scheduled_cj("* * * * *", 0, Some(LAST), None);
-    let unbounded = &mut Walker::unbounded();
+    let schedule = cron::parse_standard("0 0 29 2 *").unwrap();
+    let cj = scheduled_cj("0 0 29 2 *", R6_NOW - 3600, Some(R6_LAST), None);
     assert_eq!(
-        most_recent_schedule_time_in(&probe, Wall::secs(NOW), &schedule, &utc, true, unbounded),
-        Ok(Some((Wall::secs(LAST), Some(NOW), Missed::Many)))
+        most_recent_schedule_time(&cj, Wall::secs(R6_NOW), &schedule, &utc, true),
+        Ok((Wall::secs(R6_LAST), Some(1_709_164_800), Missed::Few))
     );
-    assert_eq!(
-        unbounded.calls,
-        2 + 1_000_001 + 1,
-        "t1, t2, every due minute, the first after now"
-    );
-
-    let mut cj = cron_job();
-    cj.spec.schedule = "* * * * *".to_owned();
-    cj.status.last_schedule_time = Some(Time::from_unix_seconds(LAST));
-    let control = Fake::new(cj.clone());
-    let mut other = cron_job();
-    other.metadata.name = "other".to_owned();
-    other.metadata.uid = "other-uid".to_owned();
-    other.spec.schedule = "* * * * *".to_owned();
-    other.status.last_schedule_time = Some(Time::from_unix_seconds(NOW - 60));
-    let other_control = Fake::new(other.clone());
-
-    let (mut cursors, mut batches, mut worst) = (Vec::new(), 0_u32, Duration::ZERO);
-    let (got, outcome, events) = loop {
-        let mut walker = Walker::batch(cursors);
-        let started = std::time::Instant::now();
-        let (got, outcome, events) = sync_with(&control, &cj, &[], NOW, &mut walker);
-        worst = worst.max(started.elapsed());
-        assert!(
-            walker.calls <= u64::from(WALK_BATCH) + 4,
-            "batch {batches}: {}",
-            walker.calls
-        );
-        cursors = walker.into_kept();
-        batches += 1;
-        if outcome.requeue_after != Some(Duration::ZERO) {
-            break (got, outcome, events);
-        }
-        assert!(
-            control.created.lock().unwrap().is_empty(),
-            "no Job mid-walk"
-        );
-        assert!(outcome.error.is_none() && events.is_empty());
-        if batches == 1 {
-            let (_, o, _) = sync_with(
-                &other_control,
-                &other,
-                &[],
-                NOW,
-                &mut Walker::batch(Vec::new()),
-            );
-            assert!(o.error.is_none());
-            assert_eq!(
-                other_control.created.lock().unwrap().len(),
-                1,
-                "unrelated Job at once"
-            );
-        }
-    };
-    eprintln!("f332 batches={batches} worst batch={worst:?} (WALK_BATCH={WALK_BATCH})");
-    assert!(batches >= 1_000_001 / WALK_BATCH, "{batches}");
-    assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    let created = control.created.lock().unwrap().clone();
-    assert_eq!(created.len(), 1);
-    assert_eq!(created[0].metadata.name, "mycronjob-29453760");
-    assert!(events.iter().any(|e| e.reason == "TooManyMissedTimes"));
-    assert_eq!(
-        got.status.last_schedule_time,
-        Some(Time::from_unix_seconds(NOW))
-    );
-    if !cfg!(debug_assertions) {
-        assert!(worst < Duration::from_millis(20), "release batch {worst:?}");
-    }
 }
 
-/// F-332-R6-3 (c): `0 0 29 2 *` from 0001-01-02 at 2026-01-01: robfig gives
-/// up (zero time) at each of the 13 non-leap centuries between year 292
-/// and 2024; the walk resumes after the searched span at the first zero.
-/// About 436 `Next` calls in all (r6 made 1000001; Go never ends), every
-/// input larger than the last, so no cycle. Also a yearly schedule from
-/// year 1 (~1734 calls, two batches); worst batch times are printed.
-#[test]
-#[allow(clippy::print_stderr)]
-fn f332_leap_day_walk_resumes_at_the_first_zero() {
-    const NOW: i64 = 1_767_225_600;
-    const LAST: i64 = -62_135_596_800 + 86_400; // 0001-01-02T00:00:00Z
+/// `(result, Next calls)` of [`most_recent_schedule_time_with`].
+fn counted(
+    cj: &CronJob,
+    now: i64,
+    schedule: &Schedule,
+) -> (Result<(Wall, Option<i64>, Missed), &'static str>, u32) {
     let utc = Location::utc();
-    for (spec, latest, missed, max_calls) in [
-        ("0 0 29 2 *", 1_709_164_800, Missed::Few, 460_u64),
-        ("0 0 1 1 *", NOW, Missed::Many, 1_800),
+    let mut calls = 0_u32;
+    let got = most_recent_schedule_time_with(cj, Wall::secs(now), true, |t, nanos| {
+        calls += 1;
+        schedule.next(t, nanos, &utc)
+    });
+    (got, calls)
+}
+
+/// F-332-R6-2 / R6-3: catch-ups from far in the past take O(10) `Next`
+/// calls: `t1`, `t2`, then upstream's walk from `potentialEarliest`, which
+/// (from the exact elapsed time) lies one or two periods before now.
+/// `@every 1s` and `* * * * *` from ~1733 (Go: a million-step walk from its
+/// saturated jump), `0 0 29 2 *` and `0 0 1 1 *` from year 1.
+#[test]
+fn f332_catch_up_takes_o10_next_calls() {
+    for (spec, last, latest, missed, max_calls) in [
+        ("@every 1s", -7_457_146_437, R6_NOW, Missed::Many, 4),
+        ("* * * * *", -7_516_146_480, R6_NOW, Missed::Many, 4),
+        ("0 0 29 2 *", R6_LAST, 1_709_164_800, Missed::Few, 10),
+        ("0 0 1 1 *", R6_LAST, R6_NOW, Missed::Many, 10),
     ] {
         let schedule = cron::parse_standard(spec).unwrap();
-        let cj = scheduled_cj(spec, 0, Some(LAST), None);
-        let walker = &mut Walker::unbounded();
-        assert_eq!(
-            most_recent_schedule_time_in(&cj, Wall::secs(NOW), &schedule, &utc, true, walker),
-            Ok(Some((Wall::secs(LAST), Some(latest), missed))),
-            "{spec}"
-        );
-        assert!(
-            walker.calls <= max_calls,
-            "{spec}: {} Next calls",
-            walker.calls
-        );
-        let (mut cursors, mut worst, mut calls) = (Vec::new(), Duration::ZERO, 0);
-        let got = loop {
-            let mut walker = Walker::batch(cursors);
-            let started = std::time::Instant::now();
-            let got = most_recent_schedule_time_in(
-                &cj,
-                Wall::secs(NOW),
-                &schedule,
-                &utc,
-                true,
-                &mut walker,
-            );
-            worst = worst.max(started.elapsed());
-            calls += walker.calls;
-            cursors = walker.into_kept();
-            if got != Ok(None) {
-                break got;
-            }
-        };
-        eprintln!("f332 {spec}: {calls} Next calls, worst batch={worst:?}");
-        assert_eq!(
-            got,
-            Ok(Some((Wall::secs(LAST), Some(latest), missed))),
-            "{spec}"
-        );
+        let cj = scheduled_cj(spec, 0, Some(last), None);
+        let (got, calls) = counted(&cj, R6_NOW, &schedule);
+        assert_eq!(got, Ok((Wall::secs(last), Some(latest), missed)), "{spec}");
+        assert!(calls <= max_calls, "{spec}: {calls} Next calls");
     }
 }
 
-/// F-332-R6-3: the informer handler does constant work: a schedule change
-/// of a CronJob whose catch-up is long only marks and enqueues it, and the
-/// next event of another CronJob is handled at once. A later ordinary
-/// event clears the mark.
+/// F-332-R6-2: `@every 1s` with `lastScheduleTime` -7457146437 at
+/// 2026-01-01T00:00:00Z: `t1` = -7457146436 and Go's elapsed time
+/// saturates at 9223372036 s, so upstream walks 1000001 activations from
+/// its `potentialEarliest` to now (Many). The port gets the same result in
+/// four `Next` calls; the sync creates the Job for now (with the
+/// TooManyMissedTimes warning) and requeues for now + 1 s (+100 ms). The
+/// same for `* * * * *` from -7516146480 (requeue now + 60 s).
 #[test]
-fn f332_schedule_change_never_walks_in_the_informer_handler() {
-    let rescheduled = Mutex::new(HashSet::new());
-    let mut old = cron_job();
-    old.status.last_schedule_time = Some(Time::from_unix_seconds(-7_516_146_480));
-    let mut new = old.clone();
-    new.spec.schedule = "0 0 29 2 *".to_owned();
-    let ev = InformerEvent::Modified {
-        old: Arc::new(Kube::new(old)),
-        new: Arc::new(Kube::new(new.clone())),
-    };
-    let started = std::time::Instant::now();
-    let key = on_cron_job_event(&ev, &rescheduled);
-    let mut other = cron_job();
-    other.metadata.name = "other".to_owned();
-    let other_key = on_cron_job_event(
-        &InformerEvent::Added(Arc::new(Kube::new(other))),
-        &rescheduled,
+fn f332_constant_delay_and_calendar_catch_up_sync() {
+    assert_eq!(
+        go_most_recent(
+            &cron::parse_standard("@every 1s").unwrap(),
+            -7_457_146_437,
+            R6_NOW
+        ),
+        (Some(R6_NOW), 9_223_372_037)
     );
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!(key, ObjectKey::namespaced("snazzycats", "mycronjob"));
-    assert_eq!(other_key, ObjectKey::namespaced("snazzycats", "other"));
-    assert!(rescheduled.lock().unwrap().contains(&key));
-    assert!(!rescheduled.lock().unwrap().contains(&other_key));
-    let mut touched = new.clone();
-    touched.metadata.labels = Some([("l".to_owned(), "v".to_owned())].into());
-    let ev = InformerEvent::Modified {
-        old: Arc::new(Kube::new(new)),
-        new: Arc::new(Kube::new(touched)),
-    };
-    assert_eq!(on_cron_job_event(&ev, &rescheduled), key);
-    assert!(rescheduled.lock().unwrap().is_empty());
+    for (spec, last, requeue) in [
+        ("@every 1s", -7_457_146_437, 1_100),
+        ("* * * * *", -7_516_146_480, 60_100),
+    ] {
+        let mut cj = cron_job();
+        cj.spec.schedule = spec.to_owned();
+        cj.status.last_schedule_time = Some(Time::from_unix_seconds(last));
+        let control = Fake::new(cj.clone());
+        let (got, outcome, events) = sync_with(&control, &cj, &[], R6_NOW);
+        assert!(outcome.error.is_none(), "{spec}: {:?}", outcome.error);
+        let created = control.created.lock().unwrap().clone();
+        assert_eq!(created.len(), 1, "{spec}");
+        assert_eq!(created[0].metadata.name, "mycronjob-29453760");
+        assert!(events.iter().any(|e| e.reason == "TooManyMissedTimes"));
+        assert_eq!(
+            got.status.last_schedule_time,
+            Some(Time::from_unix_seconds(R6_NOW))
+        );
+        assert_eq!(
+            outcome.requeue_after,
+            Some(Duration::from_millis(requeue)),
+            "{spec}"
+        );
+    }
 }
 
 /// F-332-R6-4: `startingDeadlineSeconds` is applied with Go's signed
