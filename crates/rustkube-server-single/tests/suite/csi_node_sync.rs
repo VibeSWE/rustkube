@@ -32,7 +32,10 @@ use std::path::Path;
 use rk_api_storage::{CSINode, CSINodeDriver};
 use rk_controller_manager::Kube;
 use rk_csi_node::mock::{GrpcServerHandle, MockCsiConfig, MockCsiDriver, MockRegistrar};
-use rustkube_server_single::csi::{NodeCsi, csi_root, plugins_registry_dir};
+use rustkube_server_single::csi::{
+    LocalCsi, NodeCsi, csi_root, node_csi_host_node_client, node_csi_host_synced,
+    plugins_registry_dir,
+};
 
 const NODE: &str = "csi-sync-node";
 const BUILTIN: &str = "local.csi.rustkube.io";
@@ -346,5 +349,143 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
 
     csi.shutdown();
     drop(other);
+    handle.shutdown().await.unwrap();
+}
+
+const AGENT_NODE: &str = "csi-agent-node";
+
+async fn node_named(r: &RemoteClient, name: &str) -> Option<Node> {
+    r.get_typed::<Kube<Node>>(
+        &admin(),
+        NamespaceScope::Cluster,
+        name,
+        &GetOptions::default(),
+    )
+    .await
+    .ok()
+    .map(|n| n.0)
+}
+
+async fn csi_node_named(r: &RemoteClient, name: &str) -> Option<CSINode> {
+    r.get_typed::<Kube<CSINode>>(
+        &admin(),
+        NamespaceScope::Cluster,
+        name,
+        &GetOptions::default(),
+    )
+    .await
+    .ok()
+    .map(|c| c.0)
+}
+
+/// F-321 A2-1: external CSI drivers publish their topology whatever the
+/// built-in driver's state, through the hosts the shipped entry points
+/// install: the server kubelet's [`node_csi_host_synced`] with
+/// `--no-local-csi` (over the loopback as `system:node:<node>`), and a
+/// joined worker's [`node_csi_host_node_client`] with a built-in driver that
+/// failed to open, over a real mTLS `system:node:<worker>` client (Node
+/// authorizer + `NodeRestriction` over the wire). A stock registrar
+/// registers, the Node gains the topology label and nodeid entry and
+/// `CSINode` the entry; unregistration removes the nodeid entry (labels
+/// stay, as upstream).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_csi_drivers_publish_without_the_builtin_driver() {
+    const DRV: &str = "hostpath.csi.k8s.io";
+    const KEY: &str = "topology.hostpath.csi/node";
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().to_path_buf();
+    let (handle, remote, _) = Box::pin(start_server(&data)).await;
+    let r = &remote;
+    let plugins = data.join("plugins");
+
+    // 1. The server's kubelet with --no-local-csi.
+    let kubelet_root = data.join("server-kubelet");
+    let (_host, csi) =
+        node_csi_host_synced(&LocalCsi::Disabled, &kubelet_root, NODE, handle.loopback());
+    let csi = csi.expect("the node CSI stack runs without the built-in driver");
+    assert!(csi.syncs_csi_node());
+    let reg_dir = plugins_registry_dir(&kubelet_root);
+    let mut p = install_plugin(&plugins.join("srv"), &reg_dir, DRV, NODE, 0, &[(KEY, NODE)]);
+    let st = p.status().await;
+    assert!(st.plugin_registered, "{st:?}");
+    let n = node(r).await.unwrap();
+    assert_eq!(label(&n, KEY).as_deref(), Some(NODE), "topology label");
+    assert_eq!(node_ids(&n).get(DRV).map(String::as_str), Some(NODE));
+    assert_eq!(
+        find(&csi_node(r).await.unwrap(), DRV).map(|d| d.topology_keys),
+        Some(Some(vec![KEY.to_owned()]))
+    );
+    drop(p.reg.take());
+    let n = eventually("the server's nodeid entry goes", move || async move {
+        node(r).await.filter(|n| !node_ids(n).contains_key(DRV))
+    })
+    .await;
+    assert_eq!(label(&n, KEY).as_deref(), Some(NODE), "labels stay");
+    assert!(find(&csi_node(r).await.unwrap(), DRV).is_none());
+    csi.shutdown();
+
+    // 2. A joined worker whose built-in driver failed to open, publishing
+    //    through its own mTLS node client.
+    remote
+        .create_typed(
+            &admin(),
+            &Kube::new(Node {
+                metadata: ObjectMeta {
+                    name: AGENT_NODE.to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Node::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .expect("create the worker's Node");
+    let cert = handle
+        .pki()
+        .issue_client_cert(
+            &format!("system:node:{AGENT_NODE}"),
+            vec!["system:nodes".to_owned()],
+        )
+        .unwrap();
+    let node_client = RemoteClient::from_config(
+        rk_client_remote::RemoteClientConfig::new(handle.server_url().to_owned())
+            .unwrap()
+            .with_ca_pem(handle.pki().ca_cert_pem().as_bytes().to_vec())
+            .with_client_cert_pem(cert.cert_pem.clone(), cert.key_pem.as_bytes().to_vec()),
+    )
+    .unwrap();
+    let agent_root = data.join("agent-kubelet");
+    let failed = LocalCsi::Failed(Arc::from("K3s local-path storage exists"));
+    let (_host, csi) = node_csi_host_node_client(&failed, &agent_root, AGENT_NODE, node_client);
+    let csi = csi.expect("the worker's node CSI stack runs without the built-in driver");
+    let reg_dir = plugins_registry_dir(&agent_root);
+    let mut p = install_plugin(
+        &plugins.join("agent"),
+        &reg_dir,
+        DRV,
+        AGENT_NODE,
+        0,
+        &[(KEY, AGENT_NODE)],
+    );
+    let st = p.status().await;
+    assert!(st.plugin_registered, "{st:?}");
+    let n = node_named(r, AGENT_NODE).await.unwrap();
+    assert_eq!(label(&n, KEY).as_deref(), Some(AGENT_NODE), "worker label");
+    assert_eq!(node_ids(&n).get(DRV).map(String::as_str), Some(AGENT_NODE));
+    let c = csi_node_named(r, AGENT_NODE).await.expect("worker CSINode");
+    assert_eq!(
+        find(&c, DRV).map(|d| d.topology_keys),
+        Some(Some(vec![KEY.to_owned()]))
+    );
+    drop(p.reg.take());
+    let n = eventually("the worker's nodeid entry goes", move || async move {
+        node_named(r, AGENT_NODE)
+            .await
+            .filter(|n| !node_ids(n).contains_key(DRV))
+    })
+    .await;
+    assert_eq!(label(&n, KEY).as_deref(), Some(AGENT_NODE), "labels stay");
+    csi.shutdown();
+
     handle.shutdown().await.unwrap();
 }
