@@ -343,12 +343,21 @@ pub const MIGRATION_V16_CLUSTERROLE_AGGREGATION: &[u8] = b"v16-clusterrole-aggre
 /// ([`local_csi_resizer_cluster_role`]); the provisioner's own one-time role
 /// is never patched.
 pub const MIGRATION_V17_LOCAL_CSI_RESIZER: &[u8] = b"v17-local-csi-resizer";
-/// Migration marker (current): on top of [`MIGRATION_V17_LOCAL_CSI_RESIZER`],
+/// Migration marker: on top of [`MIGRATION_V17_LOCAL_CSI_RESIZER`],
 /// the Service load-balancer controller
 /// ([`rk_controller_manager::servicelb`]) is granted
 /// [`service_lb_controller_cluster_role`] and its `kube-system`
 /// ServiceAccount binding; every earlier role stays as it was.
 pub const MIGRATION_V18_SERVICE_LB_CONTROLLER: &[u8] = b"v18-service-lb-controller";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V18_SERVICE_LB_CONTROLLER`], the ValidatingAdmissionPolicy
+/// status controller ([`rk_controller_manager::vapstatus`]) is granted
+/// upstream's `system:controller:validatingadmissionpolicy-status-controller`
+/// role and its `kube-system` ServiceAccount binding
+/// ([`vap_status_controller_cluster_role`]) via upstream additive
+/// reconciliation; every earlier role stays as it was.
+pub const MIGRATION_V19_VAP_STATUS_CONTROLLER: &[u8] =
+    b"v19-validatingadmissionpolicy-status-controller";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -653,6 +662,18 @@ pub const USER_CLUSTERROLE_AGGREGATION_CONTROLLER: &str =
 pub const ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER: &str =
     "system:controller:clusterrole-aggregation-controller";
 
+/// ServiceAccount name of the in-process ValidatingAdmissionPolicy status
+/// controller ([`rk_controller_manager::vapstatus`]).
+pub const SA_VAP_STATUS_CONTROLLER: &str = "validatingadmissionpolicy-status-controller";
+/// Username of the in-process ValidatingAdmissionPolicy status controller
+/// (upstream `kube-system/validatingadmissionpolicy-status-controller`).
+pub const USER_VAP_STATUS_CONTROLLER: &str =
+    "system:serviceaccount:kube-system:validatingadmissionpolicy-status-controller";
+/// ClusterRole / ClusterRoleBinding name for the ValidatingAdmissionPolicy
+/// status controller.
+pub const ROLE_VAP_STATUS_CONTROLLER: &str =
+    "system:controller:validatingadmissionpolicy-status-controller";
+
 /// ServiceAccount name of the in-process Service load-balancer controller
 /// ([`rk_controller_manager::servicelb`]).
 pub const SA_SERVICE_LB_CONTROLLER: &str = "service-lb-controller";
@@ -809,6 +830,13 @@ pub fn ephemeral_volume_controller_identity() -> Identity {
 #[must_use]
 pub fn service_lb_controller_identity() -> Identity {
     controller_sa_identity(USER_SERVICE_LB_CONTROLLER)
+}
+
+/// Least-privilege identity for the in-process ValidatingAdmissionPolicy
+/// status controller ([`vap_status_controller_cluster_role`]).
+#[must_use]
+pub fn vap_status_controller_identity() -> Identity {
+    controller_sa_identity(USER_VAP_STATUS_CONTROLLER)
 }
 
 /// Least-privilege identity for the in-process ClusterRole aggregation
@@ -1343,7 +1371,11 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
 /// * `ServiceLb`: gives `type: LoadBalancer` Services their addresses
 ///   (`--lb-mode`; in `off` it only releases what it served), as its own
 ///   identity ([`service_lb_controller_identity`], V18 grant).
-pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 12] = [
+/// * `ValidatingAdmissionPolicyStatus`: writes
+///   `validatingadmissionpolicies/status` (`observedGeneration`,
+///   `typeChecking`), as its own upstream identity
+///   ([`vap_status_controller_identity`], V19 grant).
+pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 13] = [
     rk_controller_manager::ControllerName::CronJob,
     rk_controller_manager::ControllerName::HorizontalPodAutoscaler,
     rk_controller_manager::ControllerName::ResourceQuota,
@@ -1356,6 +1388,7 @@ pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 12] = [
     rk_controller_manager::ControllerName::PersistentVolumeExpander,
     rk_controller_manager::ControllerName::ServiceAccountToken,
     rk_controller_manager::ControllerName::ServiceLb,
+    rk_controller_manager::ControllerName::ValidatingAdmissionPolicyStatus,
 ];
 
 /// Returns the additive `ClusterRole` of [`REST_CONTROLLERS`] (bound to the
@@ -2164,6 +2197,48 @@ pub fn service_lb_controller_cluster_role() -> ClusterRole {
 #[must_use]
 pub fn service_lb_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_sa_binding(ROLE_SERVICE_LB_CONTROLLER, SA_SERVICE_LB_CONTROLLER)
+}
+
+/// Upstream `system:controller:validatingadmissionpolicy-status-controller`
+/// (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go`):
+///
+/// ```text
+/// NewRule("get", "list", "watch").Groups(admissionRegistrationGroup).Resources("validatingadmissionpolicies")
+/// NewRule("get", "patch", "update").Groups(admissionRegistrationGroup).Resources("validatingadmissionpolicies/status")
+/// eventsRule()
+/// ```
+#[must_use]
+pub fn vap_status_controller_cluster_role() -> ClusterRole {
+    const GROUP: &str = "admissionregistration.k8s.io";
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_VAP_STATUS_CONTROLLER),
+        rules: Some(vec![
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &[GROUP],
+                &["validatingadmissionpolicies"],
+            ),
+            wildcard_rule(
+                &["get", "patch", "update"],
+                &[GROUP],
+                &["validatingadmissionpolicies/status"],
+            ),
+            wildcard_rule(
+                &["create", "update", "patch"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`vap_status_controller_cluster_role`] to
+/// `ServiceAccount("kube-system/validatingadmissionpolicy-status-controller")`.
+#[must_use]
+pub fn vap_status_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_sa_binding(ROLE_VAP_STATUS_CONTROLLER, SA_VAP_STATUS_CONTROLLER)
 }
 
 /// Upstream `system:controller:clusterrole-aggregation-controller`

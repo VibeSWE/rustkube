@@ -6,13 +6,21 @@
 //!   certificate authenticates as the requested user and groups; an
 //!   approved request with usages upstream's signer refuses gets `Failed`
 //!   (`SignerValidationFailure`) and no certificate.
+//! * RC16FB-03: the `validatingadmissionpolicy-status` controller advances
+//!   `status.observedGeneration` (with a `typeChecking` result) on the
+//!   policy's first and every later generation, as its own upstream
+//!   identity, and writes nothing once the generation is observed.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::*;
 
 /// `kubernetes.io/kube-apiserver-client`.
 pub(super) const CLIENT_SIGNER: &str = "kubernetes.io/kube-apiserver-client";
+/// Upstream identity of the policy status controller.
+pub(super) const VAP_STATUS_USER: &str =
+    "system:serviceaccount:kube-system:validatingadmissionpolicy-status-controller";
+const VAPS: &str = "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies";
 const CLIENT_USAGES: &[&str] = &["digital signature", "key encipherment", "client auth"];
 
 /// Raw JSON access to one API server as the admin of `kubeconfig`.
@@ -27,6 +35,32 @@ impl Api {
             rk_authn::AdminKubeconfig::parse_yaml(&std::fs::read_to_string(kubeconfig).unwrap())
                 .unwrap();
         Self { addr, kc }
+    }
+
+    fn admin(&self) -> Option<(&str, &str)> {
+        Some((
+            self.kc.client_cert_pem.as_str(),
+            self.kc.client_key_pem.as_str(),
+        ))
+    }
+
+    async fn write(&self, method: &str, path: &str, ct: &str, body: &str) -> (u16, Value) {
+        let (code, text) = raw_https_http1_write(
+            self.addr,
+            method,
+            path,
+            ct,
+            &self.kc.ca_cert_pem,
+            self.admin(),
+            body,
+        )
+        .await;
+        (code, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    pub(super) async fn get(&self, path: &str) -> (u16, Value) {
+        let (code, text) = raw_https_get(self.addr, path, &self.kc.ca_cert_pem, self.admin()).await;
+        (code, serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
     /// Typed client of the same server and identity.
@@ -184,6 +218,76 @@ pub(super) async fn check_authenticates(
     }
 }
 
+/// Creates policy `name` validating ConfigMap creates with `expression`.
+pub(super) async fn create_policy(api: &Api, name: &str, expression: &str) {
+    let body = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": {"name": name},
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {"resourceRules": [{
+                "apiGroups": [""],
+                "apiVersions": ["v1"],
+                "operations": ["CREATE"],
+                "resources": ["configmaps"],
+            }]},
+            "validations": [{"expression": expression}],
+        },
+    });
+    let (code, v) = api
+        .write("POST", VAPS, "application/json", &body.to_string())
+        .await;
+    assert_eq!(code, 201, "create policy: {v}");
+}
+
+/// Replaces policy `name`'s validation expression (a new generation).
+pub(super) async fn set_expression(api: &Api, name: &str, expression: &str) -> i64 {
+    let body = json!({"spec": {"validations": [{"expression": expression}]}});
+    let (code, v) = api
+        .write(
+            "PATCH",
+            &format!("{VAPS}/{name}"),
+            "application/merge-patch+json",
+            &body.to_string(),
+        )
+        .await;
+    assert_eq!(code, 200, "patch policy: {v}");
+    v["metadata"]["generation"].as_i64().unwrap()
+}
+
+/// Waits until policy `name` reports `status.observedGeneration == generation`
+/// (`generation` itself is read from the policy) and returns the policy.
+pub(super) async fn observed(api: &Api, name: &str, generation: i64) -> Value {
+    eventually(
+        "status.observedGeneration reaches metadata.generation",
+        Duration::from_secs(20),
+        || async {
+            let (code, v) = api.get(&format!("{VAPS}/{name}")).await;
+            assert_eq!(code, 200, "{v}");
+            assert_eq!(v["metadata"]["generation"], generation, "{v}");
+            (v["status"]["observedGeneration"] == generation).then_some(v)
+        },
+    )
+    .await
+}
+
+/// Successful policy `/status` writes of the upstream controller identity.
+pub(super) fn status_writes(audit: &AuditSink, name: &str) -> usize {
+    audit
+        .snapshot()
+        .iter()
+        .filter(|r| {
+            r.resource == "validatingadmissionpolicies"
+                && r.subresource == "status"
+                && r.name == name
+                && matches!(r.verb.as_str(), "update" | "patch")
+                && r.status_code == 200
+                && r.username == VAP_STATUS_USER
+        })
+        .count()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rc16fb_01_approved_kube_apiserver_client_csr_is_signed_and_authenticates() {
     let dir = TempDir::new().unwrap();
@@ -238,5 +342,42 @@ async fn rc16fb_01_approved_kube_apiserver_client_csr_is_signed_and_authenticate
         "invalid usage for client certificate: server auth"
     );
     assert!(failed.1.0.status.certificate.is_none());
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fb_03_vap_status_observes_every_generation() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+
+    // Initial creation: generation 1 observed, with a typeChecking result.
+    create_policy(&api, "rc17-policy", "object.metadata.name != 'forbidden'").await;
+    let v = observed(&api, "rc17-policy", 1).await;
+    assert!(v["status"]["typeChecking"].is_object(), "{v}");
+
+    // Each edit is a new generation, observed in turn.
+    for (i, expr) in [
+        "object.metadata.name != 'denied'",
+        "object.metadata.name.size() < 64",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let generation = set_expression(&api, "rc17-policy", expr).await;
+        assert_eq!(generation, i64::try_from(i).unwrap() + 2);
+        let v = observed(&api, "rc17-policy", generation).await;
+        assert!(v["status"]["typeChecking"].is_object(), "{v}");
+    }
+
+    // Written by the upstream controller identity, once per generation, and
+    // never again while the generation stays observed.
+    let writes = status_writes(h.audit(), "rc17-policy");
+    assert_eq!(writes, 3, "one status write per generation");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(status_writes(h.audit(), "rc17-policy"), writes);
     h.shutdown().await.unwrap();
 }

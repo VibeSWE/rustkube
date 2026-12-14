@@ -1,15 +1,25 @@
-//! RC16FB-01 in a 3-voter HA control plane, where the CSR signer runs only
-//! in the elected controller term: an operator-approved
-//! `kubernetes.io/kube-apiserver-client` request, created and approved
-//! through a follower voter, is signed by the leader term with the cluster
-//! signing CA and authenticates as its subject on every voter.
+//! RC16FB-01 / RC16FB-03 in a 3-voter HA control plane, where the CSR
+//! signer and the ValidatingAdmissionPolicy status controller run only in
+//! the elected controller term:
+//!
+//! 1. an operator-approved `kubernetes.io/kube-apiserver-client` request,
+//!    created and approved through a follower voter, is signed by the
+//!    leader term with the cluster signing CA and authenticates as its
+//!    subject on every voter;
+//! 2. a policy's first generation is observed by the first term; after the
+//!    controller Lease moves to another voter, an edit's new generation is
+//!    observed by the NEW term (its status write is in the new holder's
+//!    audit ring, made by the upstream controller identity).
 
-use super::ha_coredns::{boot, leading};
+use super::ha_coredns::{boot, hand_over, leading};
 use super::*;
-use crate::rc17_csr_vap::{Api, check_authenticates, check_client_cert, issue_client_cert};
+use crate::rc17_csr_vap::{
+    Api, check_authenticates, check_client_cert, create_policy, issue_client_cert, observed,
+    set_expression, status_writes,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ha_leader_term_signs_client_csrs() {
+async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_takeover() {
     let root = TempDir::new().unwrap();
     let hs = Box::pin(boot(root.path(), false)).await;
     let first = leading(&hs).unwrap();
@@ -24,6 +34,32 @@ async fn ha_leader_term_signs_client_csrs() {
     for i in 0..3 {
         check_authenticates(&api(i), &cert, &key, "rc17-carol", &["rc17-ha"]).await;
     }
+
+    // 2. Generation 1 observed by the first term.
+    create_policy(
+        &api(follower),
+        "rc17-ha-policy",
+        "object.metadata.name != 'x'",
+    )
+    .await;
+    let v = observed(&api(first), "rc17-ha-policy", 1).await;
+    assert!(v["status"]["typeChecking"].is_object(), "{v}");
+    assert_eq!(status_writes(hs[first].audit(), "rc17-ha-policy"), 1);
+
+    // Controller Lease moves; the new term observes the next generation.
+    hand_over(&hs, follower).await;
+    assert!(hs[follower].controllers_leading());
+    let before = status_writes(hs[follower].audit(), "rc17-ha-policy");
+    let generation =
+        set_expression(&api(first), "rc17-ha-policy", "object.metadata.name != 'y'").await;
+    assert_eq!(generation, 2);
+    let v = observed(&api(first), "rc17-ha-policy", 2).await;
+    assert!(v["status"]["typeChecking"].is_object(), "{v}");
+    assert_eq!(
+        status_writes(hs[follower].audit(), "rc17-ha-policy"),
+        before + 1,
+        "generation 2 is observed by the new controller term"
+    );
 
     for h in hs {
         h.shutdown().await.unwrap();
