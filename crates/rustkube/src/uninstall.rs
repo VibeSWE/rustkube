@@ -100,7 +100,7 @@
 //! scoping to one role is opt-in.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::json;
 
@@ -245,7 +245,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     }
     let mut warnings: Vec<String> = Vec::new();
     let role = choose_role(a.role);
-    if let Err(msg) = resolve_host(&mut layout, role, &mut warnings) {
+    if let Err(msg) = resolve_host(&mut layout, role, a.keep_data, &mut warnings) {
         return refuse(out, err, as_json, &msg);
     }
     let opts = Options {
@@ -304,11 +304,17 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
 /// single step runs (A2-2, A2-5, A2-6). For `--role all` (the default) an
 /// unresolved fact is a warning and the defaults apply, as before.
 ///
+/// F-324 r4: a host with both roles must be in the fixed default layout
+/// ([`colocated_layout`]) for a role uninstall, or for `--role all
+/// --keep-data` (R3-3: something is kept, so nothing may alias it);
+/// `--role all` without `--keep-data` removes both roles and only warns.
+///
 /// # Errors
 /// Why a role uninstall cannot be planned safely.
 pub fn resolve_host(
     layout: &mut Layout,
     role: Role,
+    keep_data: bool,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     use crate::hostroles::{
@@ -332,6 +338,13 @@ pub fn resolve_host(
         if let Some(f) = &u.fragment {
             layout.unit_files.push((u.name.clone(), f.clone()));
         }
+    }
+    if let Err(e) = colocated_layout(&roles, &read_file, &crate::colocation::Host) {
+        let e = format!("{e}: nothing was changed");
+        if strict || keep_data {
+            return Err(e);
+        }
+        warnings.push(e);
     }
     // The server: its unit's config, else (no unit) the default config file.
     let server_cmd = match &roles.server {
@@ -386,6 +399,34 @@ pub fn resolve_host(
         ));
     }
     Ok(())
+}
+
+/// On a host with both roles: the fixed default layout of
+/// [`crate::colocation`] (paths, unit files, roots), each role read from
+/// its unit and that unit's environment. The pod network backend is not
+/// checked here (an uninstall changes no routes of the staying role).
+///
+/// # Errors
+/// The first deviation, or a role whose settings cannot be read.
+pub fn colocated_layout(
+    roles: &crate::hostroles::Roles,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+    probe: &dyn crate::colocation::Probe,
+) -> Result<(), String> {
+    use crate::colocation::{
+        AgentLayout, ServerLayout, check_agent, check_roots, check_server, check_units,
+    };
+    use crate::hostroles::{agent_config, server_argv, server_command, unit_env};
+    let (Some(server), Some(agent)) = (&roles.server, &roles.agent) else {
+        return Ok(());
+    };
+    let env = unit_env(server, read)?;
+    let cmd = server_command(server, &env)?;
+    check_server(&ServerLayout::of(&cmd, server_argv(server, &env)?)?, false)?;
+    let (cfg, args) = agent_config(agent, &unit_env(agent, read)?)?;
+    check_agent(&AgentLayout::of(&cfg, args), false)?;
+    check_units(&roles.units, probe)?;
+    check_roots(probe)
 }
 
 /// The cgroup systemd reports for `name`, else its default.
