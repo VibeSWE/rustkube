@@ -1,0 +1,124 @@
+# migrate-integrity-proof: release-binary negative/positive pair for the RC16FA-02/03/04/08 migrate fix. Landing
+# evidence only, never qualifying. The suite (this branch: the fix + verification-only test overrides) runs every
+# import through RUSTKUBE_BIN and every first start through RUSTKUBE_SERVER_SINGLE_BIN = the release `rustkube`
+# multicall binary of each side: NEG = rc16 (must reproduce 291bea89), POS = t3/rc17-migrate-integrity-r9c (d20718d8).
+name: migrate-integrity-proof
+on:
+  push:
+    branches: ["t3/migrate-integrity-proof-gha-r9c*"]
+permissions:
+  contents: read
+concurrency:
+  group: migrate-integrity-proof-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [neg, pos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - name: Free runner disk + 8 GiB swap (suite build memory)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true; sudo fallocate -l 8G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 >/dev/null && sudo swapon /swapfile2; free -g
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: Params
+        id: p
+        run: |
+          set -euo pipefail
+          . wf/.github/migrate-integrity-proof/params.env
+          S=${{ matrix.side }}; S=${S^^}; c=${S}_COMMIT; h=${S}_SHA256
+          { echo "commit=${!c}"; echo "sha=${!h}"; echo "rustc=$RC_RUSTC"; echo "gcc=$RC_GCC"; echo "tests=$TESTS"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.p.outputs.commit }}
+          path: src
+      - name: RC toolchain (as root, CARGO_HOME=/root/.cargo, pinned GCC 13 revision)
+        run: |
+          set -euo pipefail
+          G='${{ steps.p.outputs.gcc }}'
+          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler gcc-13=$G gcc-13-x86-64-linux-gnu=$G libgcc-13-dev=$G >/dev/null && dpkg-query -W gcc-13 libgcc-13-dev
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain '${{ steps.p.outputs.rustc }}'
+      - name: Release build of the binary under test (full release profile, --locked, clean env)
+        run: |
+          set -euo pipefail
+          cd src; [ "$(git rev-parse HEAD)" = "${{ steps.p.outputs.commit }}" ]
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          sudo install -d -m 0755 /opt/rkmip/bin; sudo install -m 0755 target/release/rustkube /opt/rkmip/bin/rustkube
+          sudo ln -sfn rustkube /opt/rkmip/bin/rustkube-server-single
+          got=$(sha256sum /opt/rkmip/bin/rustkube | cut -c1-64); want='${{ steps.p.outputs.sha }}'
+          echo "### ${{ matrix.side }}: ${{ steps.p.outputs.commit }} -> rustkube sha256 $got" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$want" ] && [ "$got" != "$want" ]; then echo "NOT REPRODUCIBLE: built $got, want $want"; exit 1; fi
+          sudo rm -rf target
+      - name: Build the suite (this branch, test profile)
+        run: |
+          set -euo pipefail
+          cd wf
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p rustkube --test suite --no-run
+      - name: Run the cases against the release binary
+        run: |
+          set +e -uo pipefail
+          cd wf; mkdir -p ../out; : > ../out/cases.txt
+          for t in ${{ steps.p.outputs.tests }}; do
+            n=${t##*::}
+            sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+              RUSTKUBE_BIN=/opt/rkmip/bin/rustkube RUSTKUBE_SERVER_SINGLE_BIN=/opt/rkmip/bin/rustkube-server-single CARGO_INCREMENTAL=0 \
+              timeout 900 cargo test --locked -p rustkube --test suite -- --exact "$t" --nocapture --test-threads=1 > "../out/$n.log" 2>&1
+            rc=$?
+            # --nocapture interleaves test output with the libtest lines: count from the summary line.
+            ran=$(grep -oE "^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed" "../out/$n.log" | awk '{s+=$4+$6} END {print s+0}')
+            via=$(grep -o "IMPORT_VIA_BIN /opt/rkmip/bin/rustkube exit=" "../out/$n.log" | wc -l)
+            why=$(grep -m1 -A2 "panicked at" "../out/$n.log" | tr '\n' ' ' | cut -c1-260)
+            if [ "$ran" -ne 1 ]; then v=NOT_RUN; elif [ "$via" -eq 0 ]; then v=NOT_VIA_BIN; elif [ $rc -eq 0 ]; then v=PASS; else v=FAIL; fi
+            echo "CASE $n $v rc=$rc imports_via_bin=$via ${why}" | tee -a ../out/cases.txt
+          done
+          sudo chown -R "$(id -u)" ../out
+          { echo "### ${{ matrix.side }} rustkube $(sha256sum /opt/rkmip/bin/rustkube | cut -c1-64)"; echo '```'; cat ../out/cases.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "${{ steps.p.outputs.commit }}"; sha256sum /opt/rkmip/bin/rustkube; } > ../out/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: migrate-integrity-proof-${{ matrix.side }}
+          path: out
+          retention-days: 14
+  verdict:
+    needs: proof
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: migrate-integrity-proof-*
+          path: res
+      - name: Pair verdict
+        run: |
+          set -uo pipefail
+          python3 -I - res/migrate-integrity-proof-neg/cases.txt res/migrate-integrity-proof-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import sys
+          def load(p):
+              d = {}
+              try:
+                  for l in open(p):
+                      f = l.split(None, 3)
+                      if len(f) >= 3 and f[0] == "CASE":
+                          d[f[1]] = f[2]
+              except OSError:
+                  pass
+              return d
+          neg, pos = load(sys.argv[1]), load(sys.argv[2])
+          print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
+          bad = 0
+          for c in sorted(set(neg) | set(pos)):
+              n, p = neg.get(c, "-"), pos.get(c, "-")
+              v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
+              bad += p != "PASS"
+              print(f"| {c} | {n} | {p} | {v} |")
+          sys.exit(1 if bad or not pos else 0)
+          PY

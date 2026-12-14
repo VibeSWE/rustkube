@@ -649,7 +649,29 @@ fn import(args: &[&str]) -> (u8, Value, String) {
     let mut a = vec!["migrate", "import-snapshot"];
     a.extend_from_slice(args);
     a.extend_from_slice(&["--unsafe-allow-volatile", "-o", "json"]);
-    let o = cli(&a);
+    // Verification only (migrate-integrity-proof workflow, never lands): with
+    // `RUSTKUBE_BIN` set, every import runs the shipped release binary of the side
+    // under test instead of the in-process library.
+    let o = match std::env::var_os("RUSTKUBE_BIN") {
+        Some(bin) => {
+            let bin = PathBuf::from(bin);
+            let st = std::process::Command::new(&bin)
+                .args(&a)
+                .output()
+                .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
+            let code = st
+                .status
+                .code()
+                .unwrap_or_else(|| panic!("import killed by a signal: {st:?}"));
+            eprintln!("IMPORT_VIA_BIN {} exit={code}", bin.display());
+            super::Out {
+                code: u8::try_from(code).unwrap(),
+                stdout: String::from_utf8(st.stdout).unwrap(),
+                stderr: String::from_utf8(st.stderr).unwrap(),
+            }
+        }
+        None => cli(&a),
+    };
     let v: Value =
         serde_json::from_str(o.stdout.trim()).unwrap_or_else(|e| panic!("{e}: {}", o.stdout));
     (o.code, v, o.stderr)
