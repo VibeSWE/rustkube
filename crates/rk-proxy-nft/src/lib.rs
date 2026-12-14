@@ -53,12 +53,13 @@ pub use backend::{
     NftBackend, RouteSocketOpener, TableInventory,
 };
 pub use conntrack::{
-    ConntrackCleaner, CtEntry, CtTuple, FakeConntrackCleaner, IPCTNL_MSG_CT_DELETE,
-    IPCTNL_MSG_CT_GET, IPCTNL_MSG_CT_NEW, LocalRouteEntry, LocalRouteTable, NFNL_SUBSYS_CTNETLINK,
-    NetlinkConntrackCleaner, UdpRevalidation, UdpStaleFilter, ct_msg_type,
-    discover_local_route_prefixes, discover_local_route_table, encode_ct_delete_request,
-    encode_ct_dump_request, parse_ct_dump_datagram, parse_rtm_getroute_datagram,
-    parse_rtm_getroute_entries_datagram, parse_rtm_getroute_table_datagram,
+    CT_DUMP_MAX_ATTEMPTS, ConntrackCleaner, CtEntry, CtTuple, FakeConntrackCleaner,
+    IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_GET, IPCTNL_MSG_CT_NEW, LocalRouteEntry, LocalRouteTable,
+    NFNL_SUBSYS_CTNETLINK, NetlinkConntrackCleaner, UDP_RECONCILE_MIN_INTERVAL, UdpRevalidation,
+    UdpStaleFilter, ct_msg_type, discover_local_route_prefixes, discover_local_route_table,
+    encode_ct_delete_request, encode_ct_dump_request, parse_ct_dump_datagram,
+    parse_ct_dump_datagram_into, parse_rtm_getroute_datagram, parse_rtm_getroute_entries_datagram,
+    parse_rtm_getroute_table_datagram,
 };
 pub use error::{
     ERRNO_EACCES, ERRNO_EAFNOSUPPORT, ERRNO_EAGAIN, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_EINVAL,

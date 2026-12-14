@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use rk_proxy_model::{IpCidr, Ipv4Cidr, Ipv6Cidr, Protocol};
+use rk_proxy_model::{DispatchKey, IpCidr, IpFamily, Ipv4Cidr, Ipv6Cidr, Protocol, ProxyState};
 use rustix::fd::OwnedFd;
 use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::sockopt::{self, Timeout};
@@ -350,6 +351,67 @@ impl UdpStaleFilter {
         self.add_ip_frontend(ip, port, serving);
     }
 
+    /// RC16FC-07-R9: the filter of the committed `state`, as upstream builds
+    /// it (cleanup.go:61-123). For each UDP Service port of the state (both
+    /// families), `serving` holds its `IsServing()` endpoints
+    /// (`ServicePortRule::serving_endpoints`, cleanup.go:73-87). Its
+    /// `ClusterIP`, LoadBalancer VIPs and external IPs at the Service port
+    /// map to that set, even when it is empty (cleanup.go:89-111). Its
+    /// NodePort maps to it only when it is not empty (cleanup.go:112-122). A
+    /// key claimed by several Services goes to the dispatch owner (see
+    /// [`UdpStaleFilter`]).
+    #[must_use]
+    pub fn for_state(state: &ProxyState) -> Self {
+        let mut filter = Self::default();
+        let owner = |key: &DispatchKey| {
+            let map = match key.family() {
+                IpFamily::V4 => &state.dispatch_v4,
+                IpFamily::V6 => &state.dispatch_v6,
+            };
+            map.get(key).map(|target| &target.service)
+        };
+        for rule in state.services.values() {
+            // cleanup.go:68-71: only UDP Services.
+            if rule.id.protocol != Protocol::Udp {
+                continue;
+            }
+            let serving: BTreeSet<(IpAddr, u16)> = rule
+                .serving_endpoints
+                .iter()
+                .map(|e| (e.ip, e.port))
+                .collect();
+            let port = rule.id.port;
+            let ips = std::iter::once(rule.cluster_ip)
+                .chain(rule.load_balancer_ips.iter().copied())
+                .chain(rule.external_ips.iter().copied());
+            for ip in ips {
+                let key = DispatchKey::Vip {
+                    ip,
+                    protocol: Protocol::Udp,
+                    port,
+                };
+                let is_owner = owner(&key) == Some(&rule.id);
+                if is_owner || owner(&key).is_none() {
+                    claim(&mut filter.ip_frontends, (ip, port), &serving, is_owner);
+                }
+            }
+            filter.cluster_ip_frontends.insert((rule.cluster_ip, port));
+            if let Some(node_port) = rule.node_port {
+                if !serving.is_empty() {
+                    let key = DispatchKey::NodePort {
+                        family: rule.id.family,
+                        protocol: Protocol::Udp,
+                        port: node_port,
+                    };
+                    let is_owner = owner(&key) == Some(&rule.id);
+                    let v6 = rule.id.family == IpFamily::V6;
+                    claim(&mut filter.node_ports, (v6, node_port), &serving, is_owner);
+                }
+            }
+        }
+        filter
+    }
+
     /// Maps the UDP NodePort of family `is_ipv6` to `serving`, unless `serving`
     /// is empty (upstream cleanup.go:119) or an earlier call claimed it.
     pub fn add_node_port(
@@ -627,10 +689,46 @@ impl UdpRevalidation {
     }
 }
 
+/// Maps `key` to `serving`: the dispatch owner (`is_owner`) always, anyone
+/// else only if no earlier Service claimed it.
+fn claim<K: Ord>(
+    map: &mut BTreeMap<K, BTreeSet<(IpAddr, u16)>>,
+    key: K,
+    serving: &BTreeSet<(IpAddr, u16)>,
+    is_owner: bool,
+) {
+    match map.entry(key) {
+        btree_map::Entry::Vacant(v) => {
+            v.insert(serving.clone());
+        }
+        btree_map::Entry::Occupied(mut o) if is_owner => {
+            o.insert(serving.clone());
+        }
+        btree_map::Entry::Occupied(_) => {}
+    }
+}
+
+/// RC16FC-07-R9: the least time between two UDP conntrack cleanups of one
+/// applier (upstream's nftables `minSyncPeriod` default, 1 s, bounds its
+/// syncs and so its cleanups: `nftables/proxier.go:302`).
+pub const UDP_RECONCILE_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// RC16FC-07-R9: how often a dump interrupted by a concurrent table change
+/// (`NLM_F_DUMP_INTR`) is retried before its last result is used (upstream
+/// `MaxAttemptsEINTR`, `pkg/proxy/util/utils_linux.go:29`, around
+/// `ListEntries`, conntrack.go:59-65).
+pub const CT_DUMP_MAX_ATTEMPTS: usize = 5;
+
 /// Abstraction for evicting stale UDP conntrack entries after nftables updates.
 pub trait ConntrackCleaner: Send {
     /// RC16FC-07: deletes every live UDP entry `filter` finds stale
-    /// ([`UdpStaleFilter::is_stale`], upstream `CleanStaleEntries`).
+    /// ([`UdpStaleFilter::is_stale`], upstream `CleanStaleEntries`): one dump
+    /// per family the filter has frontends of.
+    ///
+    /// As upstream: a dump interrupted by a concurrent change is retried, and
+    /// after [`CT_DUMP_MAX_ATTEMPTS`] its last (possibly inconsistent) result
+    /// is cleaned (cleanup.go:51-59). A failed delete does not stop the
+    /// others; the call then fails (conntrack.go:67-87).
     ///
     /// Returns the number of conntrack entries evicted.
     fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError>;
@@ -640,6 +738,17 @@ pub trait ConntrackCleaner: Send {
     ///
     /// Returns the number of conntrack entries evicted.
     fn revalidate_udp(&mut self, scope: &UdpRevalidation) -> Result<usize, NftError>;
+
+    /// RC16FC-07-R9: the least time between two cleanups
+    /// ([`UDP_RECONCILE_MIN_INTERVAL`] by default).
+    fn min_reconcile_interval(&self) -> Duration {
+        UDP_RECONCILE_MIN_INTERVAL
+    }
+
+    /// RC16FC-07-R9: the clock [`Self::min_reconcile_interval`] is measured on.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -655,6 +764,10 @@ struct FakeConntrackInner {
     revalidations: Vec<UdpRevalidation>,
     /// Errors the next revalidations return.
     revalidate_errors: VecDeque<NftError>,
+    /// [`ConntrackCleaner::min_reconcile_interval`] (zero unless set).
+    min_interval: Duration,
+    /// How far [`ConntrackCleaner::now`] runs ahead of the creation time.
+    clock_offset: Duration,
 }
 
 /// Recording in-memory [`ConntrackCleaner`] for unit & integration tests.
@@ -662,9 +775,23 @@ struct FakeConntrackInner {
 /// Cheaply cloneable so tests can pass one handle to [`crate::ProxyNftApplier`]
 /// while seeding live entries, inspecting what is left and the recorded requests, and
 /// injecting transient failures from the test harness.
-#[derive(Clone, Debug, Default)]
+///
+/// It does not rate-limit cleanups unless
+/// [`Self::set_min_reconcile_interval`] says so, and its clock only moves on
+/// [`Self::advance_clock`].
+#[derive(Clone, Debug)]
 pub struct FakeConntrackCleaner {
     inner: Arc<Mutex<FakeConntrackInner>>,
+    epoch: Instant,
+}
+
+impl Default for FakeConntrackCleaner {
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+            epoch: Instant::now(),
+        }
+    }
 }
 
 impl FakeConntrackCleaner {
@@ -731,6 +858,20 @@ impl FakeConntrackCleaner {
             .revalidations
             .clone()
     }
+
+    /// Sets [`ConntrackCleaner::min_reconcile_interval`].
+    pub fn set_min_reconcile_interval(&self, interval: Duration) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .min_interval = interval;
+    }
+
+    /// Moves [`ConntrackCleaner::now`] forward by `by`.
+    pub fn advance_clock(&self, by: Duration) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.clock_offset = guard.clock_offset.saturating_add(by);
+    }
 }
 
 impl ConntrackCleaner for FakeConntrackCleaner {
@@ -756,6 +897,22 @@ impl ConntrackCleaner for FakeConntrackCleaner {
         let n = before - guard.entries.len();
         guard.revalidations.push(scope.clone());
         Ok(n)
+    }
+
+    fn min_reconcile_interval(&self) -> Duration {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .min_interval
+    }
+
+    fn now(&self) -> Instant {
+        let offset = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clock_offset;
+        self.epoch + offset
     }
 }
 
@@ -822,11 +979,28 @@ impl NetlinkConntrackCleaner {
         Ok(())
     }
 
+    /// One dump of `family`. RC16FC-07-R9: an interrupted dump
+    /// (`NLM_F_DUMP_INTR`) is read to its end and retried; the result of the
+    /// [`CT_DUMP_MAX_ATTEMPTS`]th is used even if interrupted, as upstream
+    /// cleans with a partial result after its EINTR retries
+    /// (cleanup.go:51-59, conntrack.go:59-65).
     fn dump_family(&self, family: u8) -> Result<Vec<CtEntry>, NftError> {
+        let mut attempt = 1;
+        loop {
+            let (entries, interrupted) = self.dump_family_once(family)?;
+            if !interrupted || attempt >= CT_DUMP_MAX_ATTEMPTS {
+                return Ok(entries);
+            }
+            attempt += 1;
+        }
+    }
+
+    fn dump_family_once(&self, family: u8) -> Result<(Vec<CtEntry>, bool), NftError> {
         let (req, seq) = encode_ct_dump_request(family)?;
         self.send_all(&req, "IPCTNL_MSG_CT_GET dump send")?;
 
         let mut entries = Vec::new();
+        let mut interrupted = false;
         let mut recv_buf = vec![0u8; 65_536];
         loop {
             let (n, _) =
@@ -845,9 +1019,9 @@ impl NetlinkConntrackCleaner {
                 ));
             }
             let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-            let done = parse_ct_dump_datagram(slice, seq, &mut entries)?;
+            let done = parse_ct_dump_datagram_into(slice, seq, &mut entries, &mut interrupted)?;
             if done {
-                return Ok(entries);
+                return Ok((entries, interrupted));
             }
         }
     }
@@ -897,19 +1071,30 @@ impl NetlinkConntrackCleaner {
     /// one that expired meanwhile is not counted.
     ///
     /// # Errors
-    /// The dump or a delete failed (the deletes before it stand).
+    /// The dump failed (nothing deleted), or a delete failed (every other
+    /// match was still deleted).
     pub fn evict_matching(
         &self,
         family: u8,
         pred: impl Fn(&CtEntry) -> bool,
     ) -> Result<usize, NftError> {
         let mut evicted = 0;
+        let mut first_err = None;
         for entry in self.dump_family(family)?.iter().filter(|e| pred(e)) {
-            if self.delete_entry(entry)? {
-                evicted += 1;
+            // RC16FC-07-R9: as upstream's `ConntrackDeleteFilters`, a failed
+            // delete does not stop the others (conntrack.go:67-87).
+            match self.delete_entry(entry) {
+                Ok(true) => evicted += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
             }
         }
-        Ok(evicted)
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(evicted),
+        }
     }
 }
 
@@ -1368,11 +1553,33 @@ fn parse_rtmsg_local_table_route(payload: &[u8]) -> Option<LocalRouteEntry> {
 }
 
 /// Parses one `IPCTNL_MSG_CT_GET` dump datagram, appending decoded [`CtEntry`] rows to
-/// `out` and returning `Ok(true)` once `NLMSG_DONE` is observed.
+/// `out` and returning `Ok(true)` once `NLMSG_DONE` is observed. An
+/// interrupted dump (`NLM_F_DUMP_INTR`) is an error.
 pub fn parse_ct_dump_datagram(
     buf: &[u8],
     seq: u32,
     out: &mut Vec<CtEntry>,
+) -> Result<bool, NftError> {
+    let mut interrupted = false;
+    let done = parse_ct_dump_datagram_into(buf, seq, out, &mut interrupted)?;
+    if interrupted {
+        return Err(NftError::kernel(
+            ERRNO_EAGAIN,
+            "ct dump reply",
+            "netlink dump interrupted (NLM_F_DUMP_INTR)",
+        ));
+    }
+    Ok(done)
+}
+
+/// RC16FC-07-R9: [`parse_ct_dump_datagram`] that records `NLM_F_DUMP_INTR`
+/// in `interrupted` and keeps parsing (the cleaner reads the dump to its end
+/// and retries it).
+pub fn parse_ct_dump_datagram_into(
+    buf: &[u8],
+    seq: u32,
+    out: &mut Vec<CtEntry>,
+    interrupted: &mut bool,
 ) -> Result<bool, NftError> {
     let mut offset = 0usize;
     while offset < buf.len() {
@@ -1401,11 +1608,7 @@ pub fn parse_ct_dump_datagram(
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
         if msg_seq == seq {
             if msg_flags & NLM_F_DUMP_INTR != 0 {
-                return Err(NftError::kernel(
-                    ERRNO_EAGAIN,
-                    "ct dump reply",
-                    "netlink dump interrupted (NLM_F_DUMP_INTR)",
-                ));
+                *interrupted = true;
             }
             let payload = rest.get(NLMSG_HDRLEN..nl_len).unwrap_or(&[]);
             if msg_type == NLMSG_DONE {
