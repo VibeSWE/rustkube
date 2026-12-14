@@ -75,6 +75,7 @@ pub fn scan(layout: &Layout, handles: &Handles) -> (Scan, Vec<String>) {
         table.as_deref(),
         handles,
         &mut s.cni,
+        &mut s.unverified_journals,
         &mut warnings,
     );
     s.hostport = hostport_rules();
@@ -245,41 +246,39 @@ pub fn host_ifaces(e: &rk_cni::JournalEntry) -> Vec<String> {
 }
 
 /// The attachments journaled in `state_dir`, read through `through` (its
-/// handle's `/proc/self/fd` path).
+/// handle's `/proc/self/fd` path). The scans are strict: a record kind
+/// that cannot be listed, or a record that cannot be read or decoded, is
+/// pushed to `unverified` as `(path below state_dir, why)`, never skipped
+/// as absent (F-322 R3-5).
 fn scan_cni(
     state_dir: &Path,
     through: &Path,
     out: &mut Vec<CniAttachment>,
-    warnings: &mut Vec<String>,
+    unverified: &mut Vec<(PathBuf, String)>,
 ) {
     let journal = rk_cni::ResultJournal::new(through);
     // R8-4: the strict scans, so a record that is not used (a symlink, a
-    // record on another mount, undecodable) is reported, never silent.
+    // record on another mount, undecodable) is unverified, never silent
+    // (F-322 R3-5: its data dir is kept and the run fails).
     let scans = [
         journal.scan_committed(),
         journal.scan_pending(),
         journal.scan_deleting(),
     ];
-    for scanned in scans {
-        let entries = match scanned {
-            Ok(sc) => {
-                for (path, why) in &sc.malformed {
-                    warnings.push(format!(
-                        "CNI journal {}: record {} not used (no CNI DEL, no link deletion): \
-                         {why}",
-                        state_dir.display(),
-                        path.file_name()
-                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-                    ));
-                }
-                sc.entries
-            }
+    let named = |p: PathBuf| match p.strip_prefix(through) {
+        Ok(rel) => state_dir.join(rel),
+        Err(_) => p,
+    };
+    for scan in scans {
+        let scan = match scan {
+            Ok(s) => s,
             Err(e) => {
-                warnings.push(format!("read CNI journal {}: {e}", state_dir.display()));
+                unverified.push((state_dir.to_path_buf(), e.to_string()));
                 continue;
             }
         };
-        for e in entries {
+        unverified.extend(scan.malformed.into_iter().map(|(p, why)| (named(p), why)));
+        for e in scan.entries {
             let dup = out.iter().any(|a| {
                 a.state_dir == state_dir
                     && a.network == e.network_name
@@ -337,6 +336,11 @@ pub fn source_problem(
 /// U5: it is read through `handles` only (a mount or symlink at or above
 /// it below its data dir: not read), and the directory read is recorded
 /// for the act's provenance check ([`Handles::journal_now`]).
+/// The scans are strict: a journal dir or record that cannot be read or
+/// decoded is pushed to `unverified` as `(path, why)` (its data dir is then
+/// kept and the uninstall reports failure, F-322 R3-5), never skipped as
+/// absent.
+#[allow(clippy::too_many_arguments)]
 pub fn cni_sources(
     data_dirs: &[PathBuf],
     unsafe_paths: &[(PathBuf, String)],
@@ -344,6 +348,7 @@ pub fn cni_sources(
     mounts: Option<&[crate::colocation::Mount]>,
     handles: &Handles,
     out: &mut Vec<CniAttachment>,
+    unverified: &mut Vec<(PathBuf, String)>,
     warnings: &mut Vec<String>,
 ) {
     for d in data_dirs {
@@ -352,7 +357,7 @@ pub fn cni_sources(
                 Some(why) => why,
                 None => match handles.journal_for_scan(&dir) {
                     Ok(Some(fd)) => {
-                        scan_cni(&dir, &super::handles::fd_path(fd.as_fd()), out, warnings);
+                        scan_cni(&dir, &super::handles::fd_path(fd.as_fd()), out, unverified);
                         continue;
                     }
                     Ok(None) => continue,

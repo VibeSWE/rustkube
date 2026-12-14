@@ -81,6 +81,7 @@ fn busy_host() -> (Layout, Scan) {
         aliases: vec![pb("/usr/local/bin/rustkube-uninstall.sh")],
         data_dirs_with_state: vec![pb("/var/lib/rustkube")],
         etc_children: vec![],
+        unverified_journals: vec![],
     };
     (layout, scan)
 }
@@ -609,6 +610,7 @@ fn args_and_json_shapes() {
         &[],
         &[],
         &[],
+        &Retry::default(),
     );
     assert_eq!(code, 0);
     let s = String::from_utf8(out).unwrap();
@@ -631,7 +633,8 @@ fn args_and_json_shapes() {
             Some(&results),
             &[],
             &[],
-            &[]
+            &[],
+            &Retry::default(),
         ),
         1
     );
@@ -647,7 +650,8 @@ fn args_and_json_shapes() {
             None,
             &[Step::RemoveFile(pb("/x"))],
             &[],
-            &[]
+            &[],
+            &Retry::default(),
         ),
         1
     );
@@ -897,7 +901,8 @@ fn overlay_residue_is_reported_in_text_and_json() {
             None,
             &[],
             &residue,
-            &[]
+            &[],
+            &Retry::default(),
         ),
         0
     );
@@ -918,6 +923,7 @@ fn overlay_residue_is_reported_in_text_and_json() {
         &[],
         &residue,
         &[],
+        &Retry::default(),
     );
     let json = String::from_utf8(out).unwrap();
     assert!(
@@ -939,7 +945,8 @@ fn overlay_residue_is_reported_in_text_and_json() {
             Some(&results),
             &[],
             &residue,
-            &[]
+            &[],
+            &Retry::default(),
         ),
         0
     );
@@ -1190,6 +1197,7 @@ fn voter_and_agent_host(unit_dir: &Path) -> (Layout, Scan) {
             pb("/etc/rustkube/config.yaml"),
             pb("/etc/rustkube/rustkube.env"),
         ],
+        unverified_journals: vec![],
         ..Scan::default()
     };
     (layout, scan)
@@ -2232,6 +2240,7 @@ fn journals_behind_an_alias_are_not_read() {
             Some(&[][..]),
             &h,
             &mut out,
+            &mut Vec::new(),
             &mut warnings,
         );
         (out, warnings)
@@ -2258,6 +2267,7 @@ fn journals_behind_an_alias_are_not_read() {
         None,
         &handles::Handles::open(core::slice::from_ref(&real), &mountinfo()).unwrap(),
         &mut out,
+        &mut Vec::new(),
         &mut warnings,
     );
     assert!(out.is_empty());
@@ -2312,6 +2322,7 @@ fn a_journal_swapped_between_plan_and_act_drops_its_del_and_links() {
             Some(&[][..]),
             &h,
             &mut found,
+            &mut Vec::new(),
             &mut warnings,
         );
         assert_eq!(found.len(), 1, "{warnings:?}");
@@ -2615,7 +2626,9 @@ impl crate::colocation::Probe for EnvLink {
 
 /// F-324 R7-7 proof hint: plain `--role all` on the dual fixture, the
 /// agent environment file a symlink: it is never read (a reader records
-/// every access) and the uninstall warns, keeping the fixed paths.
+/// every access). F-322 R3-3: the agent's settings then do not resolve (its
+/// data root and plugin dirs are unknown), so the uninstall refuses before
+/// any plan, naming the unsafe file.
 #[test]
 fn an_unsafe_agent_env_is_never_read_in_a_fixed_uninstall() {
     let units = dual_units(&format!("{VOTER_WORDS} --pod-network-backend host-gw"));
@@ -2630,7 +2643,7 @@ fn an_unsafe_agent_env_is_never_read_in_a_fixed_uninstall() {
     };
     let mut layout = Layout::defaults();
     let mut warnings = Vec::new();
-    resolve_roles(
+    let e = resolve_roles(
         &mut layout,
         Role::All,
         false,
@@ -2639,15 +2652,17 @@ fn an_unsafe_agent_env_is_never_read_in_a_fixed_uninstall() {
         &EnvLink,
         &mut warnings,
     )
-    .unwrap();
+    .unwrap_err();
     assert!(layout.fixed_layout);
     let env = pb(service::AGENT_ENV_FILE);
     assert!(!reads.borrow().contains(&env), "read: {:?}", reads.borrow());
     assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("not read, unsafe") && w.contains(service::AGENT_ENV_FILE)),
-        "{warnings:?}"
+        e.contains("not read, unsafe")
+            && e.contains(&format!("{} is a symlink", service::AGENT_ENV_FILE))
+            && e.contains("replace it with the real file")
+            && e.contains("nothing was changed")
+            && e.contains("systemctl disable --now"),
+        "{e}"
     );
 }
 
@@ -2813,8 +2828,8 @@ fn f322_cni_del_searches_the_journals_nodes_persisted_then_configured_path() {
         layout.cni_search_path(Path::new("/srv/rk/cni")),
         default_cni_search_path()
     );
-    // A persisted path is used verbatim and a configured one never
-    // replaces it.
+    // A persisted path comes first, the configured one after it (what a
+    // rollback to a binary that persists nothing ADDs with).
     layout.set_cni_path(
         Path::new("/srv/rk"),
         vec![pb("/opt/cni/bin")],
@@ -2823,7 +2838,18 @@ fn f322_cni_del_searches_the_journals_nodes_persisted_then_configured_path() {
     conf(&mut layout, &["/opt/elsewhere"]);
     assert_eq!(
         layout.cni_search_path(Path::new("/srv/rk/cni")),
-        [pb("/opt/cni/bin")]
+        [pb("/opt/cni/bin"), pb("/opt/elsewhere")]
+    );
+    // Persisted with nothing configured: the record alone.
+    let mut alone = Layout::default();
+    alone.set_cni_path(
+        Path::new("/srv/rk"),
+        vec![pb("/opt/rk")],
+        CniPathSource::Persisted,
+    );
+    assert_eq!(
+        alone.cni_search_path(Path::new("/srv/rk/cni")),
+        [pb("/opt/rk")]
     );
     assert_eq!(
         cni_data_dir(Path::new("/srv/rk/cni/results")),
@@ -2908,7 +2934,7 @@ fn f322_each_role_carries_the_cni_bin_dir_of_its_own_unit() {
 }
 
 #[test]
-fn f322_persisted_settings_win_over_the_configuration() {
+fn f322_persisted_settings_come_before_the_configuration() {
     let tmp = tempfile::TempDir::new().unwrap();
     let data = tmp.path().join("data");
     let record = rustkube_server_single::node_cni_settings::record;
@@ -2926,7 +2952,7 @@ fn f322_persisted_settings_win_over_the_configuration() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(
         layout.cni_search_path(&data.join("cni")),
-        [pb("/opt/new"), pb("/opt/old")]
+        [pb("/opt/new"), pb("/opt/old"), pb("/opt/configured")]
     );
     // A malformed record: a warning, and the configured dirs apply.
     std::fs::write(rustkube_server_single::node_cni_settings::path(&data), "{").unwrap();

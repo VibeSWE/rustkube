@@ -907,9 +907,16 @@ fn inside_problem(
         .ancestors()
         .find(|a| probe.meta(a).is_some_and(|m| m.symlink))
     {
+        // F-322: the symlink is the input file itself, or a directory on
+        // the way to it.
+        let real = if a == path && !want_dir {
+            "file"
+        } else {
+            "directory"
+        };
         return Some(format!(
             "{} is a symlink (on the way to {}): a dual-role host uses real directories, and \
-             uninstall removes the fixed paths; replace it with the real directory",
+             uninstall removes the fixed paths; replace it with the real {real}",
             a.display(),
             path.display()
         ));
