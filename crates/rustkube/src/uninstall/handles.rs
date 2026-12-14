@@ -82,6 +82,38 @@ pub struct Handles {
     nested: Vec<PathBuf>,
     /// CNI journal dirs the scan read, with the directory it read.
     journals: std::cell::RefCell<Vec<(PathBuf, Ident)>>,
+    /// The mount table the roots were checked against (F-322: CNI plugin
+    /// dirs are checked against it too, [`Handles::plugin_dir`]).
+    mounts: Vec<MountRow>,
+}
+
+/// One `/proc/self/mountinfo` line: mount ID, filesystem (`major:minor`),
+/// the directory of that filesystem mounted (not `/` for a bind mount of a
+/// subdirectory) and where.
+#[derive(Clone, Debug)]
+struct MountRow {
+    id: u64,
+    dev: String,
+    root: PathBuf,
+    point: PathBuf,
+}
+
+fn mount_rows(text: &str) -> Vec<MountRow> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split(' ');
+            let id = f.next()?.parse().ok()?;
+            let dev = f.nth(1)?.to_owned();
+            let root = PathBuf::from(super::scan::unescape_octal(f.next()?));
+            let point = PathBuf::from(super::scan::unescape_octal(f.next()?));
+            Some(MountRow {
+                id,
+                dev,
+                root,
+                point,
+            })
+        })
+        .collect()
 }
 
 /// The prefix of a step result whose CNI journal changed provenance
@@ -208,7 +240,10 @@ impl Handles {
             e => format!("open /: {e}"),
         })?;
         let table = mount_ids(mountinfo);
-        let mut h = Self::default();
+        let mut h = Self {
+            mounts: mount_rows(mountinfo),
+            ..Self::default()
+        };
         let mut sorted: Vec<&PathBuf> = roots.iter().collect();
         sorted.sort();
         sorted.dedup();
@@ -352,6 +387,115 @@ impl Handles {
             Ok(Some(fd)) => walk_fd(fd.as_fd(), root, out, skipped),
             Ok(None) => {}
             Err(e) => skipped.push((root.to_path_buf(), e)),
+        }
+    }
+
+    /// F-322 (U5/U6): opens the CNI plugin dir `path`, which a CNI `DEL`
+    /// runs plugins from, if it is safe to: from `/` with
+    /// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` (a symlink at or above it
+    /// refuses it; it may be on another mount), and never in, at or holding
+    /// a root of this uninstall, neither by name (refused roots included)
+    /// nor by where it really is: its mount ID (from the opened handle)
+    /// must be the mount `/proc/self/mountinfo` lists for it, and that
+    /// mount's filesystem and directory place it ([`Self::location`]); a
+    /// bind mount of a root, of a directory in one, or of one holding a
+    /// root, is that root's tree. `None`: absent.
+    ///
+    /// # Errors
+    /// Why it is not safe (the `DEL` must not run plugins from it).
+    pub fn plugin_dir(&self, path: &Path) -> Result<Option<OwnedFd>, String> {
+        if !super::is_normalized_absolute(path) {
+            return Err("not a plain absolute path".to_owned());
+        }
+        let named = self
+            .roots
+            .iter()
+            .map(|r| &r.path)
+            .chain(self.refused.iter().map(|(p, _)| p));
+        for r in named {
+            if path.starts_with(r) || r.starts_with(path) {
+                return Err(format!(
+                    "it lies in or holds {}, a tree this uninstall removes",
+                    r.display()
+                ));
+            }
+        }
+        let slash = rustix::fs::openat2(
+            rustix::fs::CWD,
+            "/",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::empty(),
+        )
+        .map_err(|e| format!("open /: {e}"))?;
+        let rel = path.strip_prefix("/").unwrap_or(path);
+        let fd = match open_dir(
+            slash.as_fd(),
+            rel,
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP) => return Err("a symlink at or above it (never followed)".to_owned()),
+            // `O_NOFOLLOW | O_DIRECTORY` on a final symlink is `ENOTDIR`.
+            Err(Errno::NOTDIR) => {
+                return Err(
+                    match rustix::fs::statat(&slash, dot(rel), AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+                            "a symlink at or above it (never followed)".to_owned()
+                        }
+                        _ => "not a directory".to_owned(),
+                    },
+                );
+            }
+            Err(e) => return Err(format!("it cannot be opened ({e})")),
+        };
+        let id = ident(fd.as_fd()).ok_or("its identity cannot be read")?;
+        let (dev, at) = self.location(path, id.mnt)?;
+        for r in &self.roots {
+            let Kind::Dir(_, rid) = &r.kind else {
+                continue;
+            };
+            let Ok((rdev, rat)) = self.location(&r.path, rid.mnt) else {
+                continue;
+            };
+            if rdev == dev && (at.starts_with(&rat) || rat.starts_with(&at)) {
+                return Err(format!(
+                    "it is {} of filesystem {dev}, which lies in or holds {} ({}): a bind mount \
+                     of a tree this uninstall removes",
+                    at.display(),
+                    r.path.display(),
+                    rat.display()
+                ));
+            }
+        }
+        Ok(Some(fd))
+    }
+
+    /// Where `path`, opened on mount `mnt`, really is: the filesystem and
+    /// the directory in it, by the mount table the roots were checked
+    /// against.
+    ///
+    /// # Errors
+    /// `mnt` is not the mount that table lists for `path` (the deepest
+    /// mount point holding it; the last listed wins).
+    fn location(&self, path: &Path, mnt: u64) -> Result<(String, PathBuf), String> {
+        let holder = self
+            .mounts
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| path.starts_with(&m.point))
+            .max_by_key(|(i, m)| (m.point.components().count(), *i))
+            .map(|(_, m)| m);
+        match holder {
+            Some(m) if m.id == mnt => {
+                let rel = path.strip_prefix(&m.point).unwrap_or(Path::new(""));
+                Ok((m.dev.clone(), m.root.join(rel)))
+            }
+            other => Err(format!(
+                "its mount ({mnt}) is not the one /proc/self/mountinfo lists for it ({:?})",
+                other.map(|m| m.id)
+            )),
         }
     }
 

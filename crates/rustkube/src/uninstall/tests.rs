@@ -3004,6 +3004,23 @@ fn f322_persisted_settings_come_before_the_configuration() {
         layout.cni_search_path(&data.join("cni")),
         [pb("/opt/configured")]
     );
+    // U6: a record behind a symlink (here: the data dir's) is not read.
+    let real = tmp.path().join("real");
+    record(&real, Path::new("/etc/cni/net.d"), &[pb("/opt/elsewhere")]).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut layout = Layout::default();
+    layout.data_dirs.push(link.clone());
+    let mut warnings = Vec::new();
+    layout.add_persisted_cni(&mut warnings);
+    assert!(
+        warnings.len() == 1 && warnings[0].contains("a symlink at or above it"),
+        "a record behind a symlink was read: {warnings:?}"
+    );
+    assert_eq!(
+        layout.cni_search_path(&link.join("cni")),
+        default_cni_search_path()
+    );
 }
 
 /// R3-3: inputs systemd could read differently than uninstall's line
@@ -3247,14 +3264,9 @@ fn f322_unreadable_journal_records_keep_their_root() {
     );
 }
 
-/// F-322 / R6-3: each node's CNI plugin dirs go through the path table's
-/// rule (outside the roles' trees, also through an alias). A node whose
-/// search path has an unsafe dir: its journals are not read, so no CNI
-/// `DEL` runs (it would run plugins from a tree uninstall removes); the
-/// journal is unverified, so its data dir is kept and the uninstall fails,
-/// naming the dir. A plugin dir outside the trees changes nothing.
-#[test]
-fn f322_an_unsafe_cni_plugin_dir_gets_no_del() {
+/// A data dir with one committed CNI attachment (network [`CNI_NETWORK`],
+/// plugin `ptp`), in a temp dir.
+fn f322_node_with_one_attachment() -> (tempfile::TempDir, PathBuf) {
     use rk_cni::{Attachment, CniResult, JournalEntry, NetworkConfigList, ResultJournal};
     let tmp = tempfile::TempDir::new().unwrap();
     let data = tmp.path().join("data");
@@ -3272,37 +3284,65 @@ fn f322_an_unsafe_cni_plugin_dir_gets_no_del() {
         ..CniResult::default()
     };
     journal.commit(&entry, result).unwrap();
+    (tmp, data)
+}
+
+/// F-322 / R6-3 (U5/U6): each node's CNI plugin dirs are opened through
+/// the uninstall's handles ([`handles::Handles::plugin_dir`]). A node whose
+/// search path has an unsafe dir (one the path table found unsafe, a
+/// symlink on the way, a dir in a root): its journals are not read, so no
+/// CNI `DEL` runs (it would run plugins from a tree uninstall removes); the
+/// journal is unverified, so its data dir is kept and the uninstall fails,
+/// naming the dir. A plugin dir outside the trees changes nothing.
+#[test]
+fn f322_an_unsafe_cni_plugin_dir_gets_no_del() {
+    let (tmp, data) = f322_node_with_one_attachment();
+    // Another root of this uninstall (the agent's data root, say).
+    let root = tmp.path().join("agent-root");
+    let in_root = root.join("cni-bin");
+    std::fs::create_dir_all(&in_root).unwrap();
+    let open = || handles::Handles::open(&[data.clone(), root.clone()], &mountinfo()).unwrap();
     let probe = crate::colocation::Host;
     let mut layout = Layout::default();
     layout.data_dirs.push(data.clone());
     // Outside every tree: no problem, the journal is read.
     let outside = tmp.path().join("plugins");
+    let other = tmp.path().join("other-plugins");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
     layout.set_cni_path(&data, vec![outside.clone()], CniPathSource::Configured);
-    assert_eq!(cni_bin_problems(&layout, &[], &probe), vec![]);
+    assert_eq!(cni_bin_problems(&layout, &[], &open()), vec![]);
     // One the table found unsafe (a symlink, say): its why.
     let listed = [(outside.clone(), "a symlink".to_owned())];
-    let bins = cni_bin_problems(&layout, &listed, &probe);
+    let bins = cni_bin_problems(&layout, &listed, &open());
     let why = format!("CNI plugin dir {}: a symlink", outside.display());
     assert_eq!(
         bins,
         [(data.join("cni"), why)],
         "a listed plugin dir is not a problem"
     );
-    // In the agent's data root (lexically, and the check is by alias too).
-    let unsafe_dir = PathBuf::from(crate::service::AGENT_DATA_DIR).join("cni-bin");
-    for source in [CniPathSource::Configured, CniPathSource::Persisted] {
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let cases = [
+        (link, "a symlink at or above it"),
+        (in_root, "a tree this uninstall removes"),
+    ];
+    for (source, (dir, want)) in [CniPathSource::Configured, CniPathSource::Persisted]
+        .into_iter()
+        .flat_map(|s| cases.iter().map(move |c| (s, c)))
+    {
         let mut layout = Layout::default();
         layout.data_dirs.push(data.clone());
-        let dirs = vec![PathBuf::from("/opt/cni/bin"), unsafe_dir.clone()];
-        layout.set_cni_path(&data, dirs, source);
-        let bins = cni_bin_problems(&layout, &[], &probe);
-        let why = format!("CNI plugin dir {}", unsafe_dir.display());
+        layout.set_cni_path(&data, vec![other.clone(), dir.clone()], source);
+        let h = open();
+        let bins = cni_bin_problems(&layout, &[], &h);
+        let why = format!("CNI plugin dir {}: ", dir.display());
         assert!(
             bins.len() == 1
-                && bins
-                    .iter()
-                    .all(|(j, w)| *j == data.join("cni") && w.contains(&why)),
-            "{source:?}: the unsafe plugin dir is not a problem: {bins:?}"
+                && bins.iter().all(|(j, w)| {
+                    *j == data.join("cni") && w.starts_with(&why) && w.contains(want)
+                }),
+            "{source:?} {want}: the unsafe plugin dir is not a problem: {bins:?}"
         );
         layout.unsafe_paths.clone_from(&bins);
         let (mut cni, mut unverified, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
@@ -3312,7 +3352,7 @@ fn f322_an_unsafe_cni_plugin_dir_gets_no_del() {
             unsafe_paths,
             &probe,
             Some(&[]),
-            &handles::Handles::open(dirs, &mountinfo()).unwrap(),
+            &h,
             &mut cni,
             &mut unverified,
             &mut warnings,
@@ -3342,6 +3382,99 @@ fn f322_an_unsafe_cni_plugin_dir_gets_no_del() {
         assert!(kept.is_some_and(|k| k.why.contains(&why)), "{:?}", pl.kept);
         assert_eq!(sc.unverified_journals, bins, "the run must fail");
     }
+}
+
+/// F-322 (U5/U6): a plugin dir is placed by the mount its handle is on: a
+/// bind mount of a root's directory (a mount table line placing it there,
+/// on the mount it really is on) is that root's tree, and a handle on a
+/// mount the table does not list for it is refused. The same dir without
+/// those lines is fine.
+#[test]
+fn f322_plugin_dirs_are_placed_by_the_mount_of_their_handle() {
+    use std::os::fd::AsFd as _;
+    let (tmp, data) = f322_node_with_one_attachment();
+    let root = tmp.path().join("agent-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let plugins = tmp.path().join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let mnt = handles::ident(std::fs::File::open(&plugins).unwrap().as_fd())
+        .unwrap()
+        .mnt;
+    let table = mountinfo();
+    let row: Vec<&str> = table
+        .lines()
+        .map(|l| l.split(' ').collect::<Vec<_>>())
+        .find(|f| f.first() == Some(&mnt.to_string().as_str()))
+        .unwrap();
+    let (dev, fs_root, point) = (row[2], Path::new(row[3]), Path::new(row[4]));
+    let root_at = fs_root.join(root.strip_prefix(point).unwrap());
+    let place = |id: u64, at: &Path| {
+        format!(
+            "{id} 1 {dev} {} {} rw - fake fake rw\n",
+            at.display(),
+            plugins.display()
+        )
+    };
+    let open = |extra: &str| {
+        let table = format!("{table}{extra}");
+        handles::Handles::open(&[data.clone(), root.clone()], &table).unwrap()
+    };
+    assert!(open("").plugin_dir(&plugins).unwrap().is_some());
+    for (extra, want) in [
+        (
+            place(mnt, &root_at),
+            "a bind mount of a tree this uninstall removes",
+        ),
+        (
+            place(u64::from(u32::MAX), fs_root),
+            "is not the one /proc/self/mountinfo lists for it",
+        ),
+    ] {
+        let e = open(&extra).plugin_dir(&plugins);
+        assert!(
+            e.as_ref().is_err_and(|e| e.contains(want)),
+            "{want}: a plugin dir placed elsewhere by its mount is not refused: {:?}",
+            e.map(|fd| fd.is_some())
+        );
+    }
+}
+
+/// F-322 (U5/U6): the `DEL` opens the plugin dirs through its own handles
+/// again: with the scan's check skipped, an unsafe plugin dir still runs no
+/// plugin (the step fails, so its journal is kept).
+#[test]
+fn f322_the_del_opens_plugin_dirs_through_its_handles() {
+    let (tmp, data) = f322_node_with_one_attachment();
+    let outside = tmp.path().join("plugins");
+    std::fs::create_dir_all(&outside).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let mut layout = Layout::default();
+    layout.data_dirs.push(data.clone());
+    layout.set_cni_path(&data, vec![link], CniPathSource::Configured);
+    let h = handles::Handles::open(core::slice::from_ref(&data), &mountinfo()).unwrap();
+    let (mut cni, mut unverified, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
+    scan::cni_sources(
+        &layout.data_dirs,
+        &[],
+        &crate::colocation::Host,
+        Some(&[]),
+        &h,
+        &mut cni,
+        &mut unverified,
+        &mut warnings,
+    );
+    assert_eq!(cni.len(), 1, "{warnings:?} {unverified:?}");
+    let steps: Vec<Step> = cni.into_iter().map(Step::CniDel).collect();
+    let pins = h.pin_plan(&layout, &steps, &mountinfo());
+    let res = exec::execute(&h, &pins, &layout, &steps, &mut Vec::<u8>::new(), true);
+    assert!(
+        res.len() == 1
+            && res[0].as_ref().is_err_and(|e| {
+                e.contains("a symlink at or above it") && e.contains("no plugin was run")
+            }),
+        "the DEL ran plugins from an unsafe dir: {res:?}"
+    );
 }
 
 #[test]
