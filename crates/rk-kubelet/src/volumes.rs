@@ -1361,8 +1361,17 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
     }
     for (claim, ephemeral) in claim_names(pod) {
         let owner = ephemeral.then_some(pod);
+        // A claim-specific read failure fails only that claim (it waits):
+        // the tokens and every other source below are still fetched (rc17
+        // audit2 RC16FC-02-B; upstream's populator skips just that volume).
         let mut resolved =
-            resolve_claim(client, ctx, ns, &claim, &pod.spec.node_name, owner).await?;
+            match resolve_claim(client, ctx, ns, &claim, &pod.spec.node_name, owner).await {
+                Ok(resolved) => resolved,
+                Err(e) => ClaimSource::Pending(format!(
+                    "persistentvolumeclaim {claim} could not be read: {}",
+                    e.detail()
+                )),
+            };
         // Like upstream's populator, a CSI claim already set up for this pod
         // (in the sources committed by its last successful setup) keeps its
         // handle when re-resolution now fails: the CSI host keeps its
