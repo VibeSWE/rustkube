@@ -478,6 +478,22 @@ pub fn server_command(
         .ok_or_else(|| format!("{SERVER_UNIT} has no ExecStart="))?;
     let args = exec_args(exec, "server", env).map_err(|e| format!("{SERVER_UNIT}: {e}"))?;
     let config = env.get("RUSTKUBE_CONFIG").map(String::as_str);
+    // U6: every configuration file the parser would read is opened safely
+    // first (a symlink, FIFO or mount refuses before any read).
+    let flagged = args
+        .iter()
+        .zip(args.iter().skip(1))
+        .filter(|(f, _)| *f == "--config")
+        .map(|(_, v)| v.as_str());
+    let inline = args.iter().filter_map(|a| a.strip_prefix("--config="));
+    let default = config.unwrap_or(rustkube_server_single::config_file::DEFAULT_CONFIG_PATH);
+    for c in core::iter::once(default).chain(flagged).chain(inline) {
+        match open_input(Path::new(c)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{SERVER_UNIT}: its configuration {e}")),
+        }
+    }
     parse_args_with_config_env(core::iter::once("server".to_owned()).chain(args), config).map_err(
         |e| {
             format!(
@@ -709,7 +725,77 @@ pub fn check_disjoint(agent: &[PathBuf], server: &[PathBuf]) -> Result<(), Strin
 /// # Errors
 /// As [`std::fs::read_to_string`].
 pub fn read_file(p: &Path) -> std::io::Result<String> {
-    std::fs::read_to_string(p)
+    use std::io::Read as _;
+    let mut s = String::new();
+    open_input(p)?.take(INPUT_CAP).read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// The largest unit, environment or configuration file read (U6).
+pub const INPUT_CAP: u64 = 1 << 20;
+
+/// F-324 R7-7 (U6): opens the input file `p` (a unit, environment or
+/// configuration file) before anything reads it: its parent resolved from
+/// `/` without symlinks (`openat2` `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`),
+/// the file as one component with `RESOLVE_NO_XDEV` too (a bind-mounted
+/// file is refused), `O_NOFOLLOW | O_NONBLOCK` (a FIFO never blocks), and
+/// `fstat` must show a regular file of at most [`INPUT_CAP`] bytes.
+///
+/// # Errors
+/// `NotFound` when absent; otherwise why it is not read (a symlink, a
+/// mount, not a regular file, too large, or a kernel without `openat2`).
+pub fn open_input(p: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, openat2};
+    let not = |why: &str| std::io::Error::other(format!("{}: {why} (not read)", p.display()));
+    let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
+        return Err(not("not a file path"));
+    };
+    let Ok(rel) = parent.strip_prefix("/") else {
+        return Err(not("not an absolute path"));
+    };
+    let rel = if rel.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        rel
+    };
+    let errno = |e: rustix::io::Errno| match e {
+        rustix::io::Errno::NOENT => std::io::Error::from(std::io::ErrorKind::NotFound),
+        rustix::io::Errno::LOOP => not("a symlink at or above it"),
+        rustix::io::Errno::XDEV => not("a mount point"),
+        e => not(&e.to_string()),
+    };
+    let slash = openat2(
+        rustix::fs::CWD,
+        "/",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::empty(),
+    )
+    .map_err(errno)?;
+    let dir = openat2(
+        &slash,
+        rel,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(errno)?;
+    let fd = openat2(
+        &dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )
+    .map_err(errno)?;
+    let st = rustix::fs::fstat(&fd).map_err(errno)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(not("not a regular file"));
+    }
+    if u64::try_from(st.st_size).unwrap_or(u64::MAX) > INPUT_CAP {
+        return Err(not(&format!("larger than {INPUT_CAP} bytes")));
+    }
+    Ok(std::fs::File::from(fd))
 }
 
 #[cfg(test)]
