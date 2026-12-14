@@ -1375,6 +1375,14 @@ async fn run_actor<B: VolumeBackend>(
         {
             let mut st = shared.lock();
             complete(&mut st, &key, &op, &result);
+            if result.is_ok()
+                && matches!(op, Op::Unpublish { .. })
+                && awaits_confirmation(&st, &key)
+            {
+                // The last publication of an undesired reconstructed stage
+                // went: the caller confirms it again (level-triggered).
+                shared.reconcile.send_modify(|n| *n = n.wrapping_add(1));
+            }
             st.exclusive.remove(&key);
             if result.is_ok() && matches!(op, Op::Unstage { .. }) {
                 st.expanded.remove(&key);
@@ -1662,17 +1670,26 @@ fn desires_changed<B: VolumeBackend>(
         };
         if desired {
             v.unowned_confirmed = false;
-        } else if v.reconstructed
-            && v.global != GlobalMountState::NotStaged
-            && !v.has_publications()
-            && !v.unowned_confirmed
-        {
-            ask = true;
         }
+        ask |= awaits_confirmation(st, key);
     }
     if ask {
         shared.reconcile.send_modify(|n| *n = n.wrapping_add(1));
     }
+}
+
+/// Whether the reconstructed stage of `key` waits for the caller's synced
+/// desired state ([`VolumeManager::confirm_unowned_stages`]): undesired,
+/// with no publication left, not yet confirmed.
+fn awaits_confirmation(st: &State, key: &UniqueVolumeName) -> bool {
+    let desired = st.dsw.volume(key).is_some_and(|d| !d.pods.is_empty());
+    st.asw.volume(key).is_some_and(|v| {
+        !desired
+            && v.reconstructed
+            && v.global != GlobalMountState::NotStaged
+            && !v.has_publications()
+            && !v.unowned_confirmed
+    })
 }
 
 /// rc17 r7 I3: an unrecorded mounted stage of the desired volume `key`
