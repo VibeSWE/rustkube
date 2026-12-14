@@ -4696,7 +4696,11 @@ where
 {
     let ctx = RequestContext::new(node_controller_identity())
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
-    let node_key = format!("/registry/nodes/{node_name}");
+    // The Node's real storage key (`/registry/minions/<name>`, upstream
+    // parity): a wrong key subscribes to nothing, and a Ready-but-tainted
+    // Node then sleeps out the whole fallback instead of waking on the
+    // NodeLifecycle taint removal.
+    let node_key = rk_apiserver::registry::NODES.key("", node_name);
     let store = client.inner().pipeline().store();
     let deadline = Instant::now() + timeout;
     let mut ready_since: Option<Instant> = None;
