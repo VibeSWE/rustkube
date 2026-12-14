@@ -28,7 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use rk_csi_local::{
@@ -43,8 +43,10 @@ use rk_csi_node::{
 use rk_kubelet::error::{Error, ErrorKind};
 use rk_kubelet::volumes::{
     CsiExpandOutcome, CsiVolume, CsiVolumeHost, FinalExpandError, LOCAL_VOLUME_FS_GROUP_POLICY,
+    RuntimeUse,
 };
 use rk_store_api::KvStore;
+use rk_volume_manager::RuntimeUse as VmRuntimeUse;
 use rk_volume_manager::{
     CsiRegistryBackend, CsiVolumeSpec, FsGroupChangePolicy, FsGroupPolicy, MountInfoSource,
     MountTable, NodeExpansion, PodUid, PodVolumes, ProcSelfMountInfo, UniqueVolumeName,
@@ -58,6 +60,15 @@ use crate::csi_node_sync::CsiNodeSync;
 
 /// How long one publish / unpublish waits before the kubelet retries.
 pub const CSI_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Pace of the background recovery pass once startup recovery is done
+/// (reservations follow the volume manager, [`NodeCsi::start_inner`]).
+const RECOVERY_SYNC: Duration = Duration::from_secs(1);
+/// First retry delay of a failed startup recovery (doubling to
+/// [`RECOVERY_RETRY_MAX`]).
+const RECOVERY_RETRY_MIN: Duration = Duration::from_secs(1);
+/// Longest retry delay of a failed startup recovery.
+const RECOVERY_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Default K3s `local-path-provisioner` storage root guarded by [`LocalCsi::open`].
 ///
@@ -568,7 +579,7 @@ struct Recovery {
 /// The node's CSI stack (see the module docs).
 pub struct NodeCsi {
     driver: LocalDriver,
-    manager: VolumeManager<Backend>,
+    manager: Arc<VolumeManager<Backend>>,
     /// External drivers' registrations (fed by `watcher`).
     registry: CsiPluginRegistry,
     /// The running plugin watcher (taken by [`Self::shutdown`]).
@@ -582,8 +593,12 @@ pub struct NodeCsi {
     /// Pods published through `manager` by this process.
     known: Mutex<BTreeSet<String>>,
     /// Startup recovery progress (done before the first publish or
-    /// teardown, see [`Self::ensure_reconstructed`]).
-    recovery: Mutex<Recovery>,
+    /// teardown, see [`Self::ensure_reconstructed`], and by the background
+    /// recovery task).
+    recovery: Arc<tokio::sync::Mutex<Recovery>>,
+    /// The background recovery task (with an API client only; taken by
+    /// [`Self::shutdown`]).
+    recovery_task: Mutex<Option<AbortOnDrop>>,
     /// Operation-time re-validation of PV publications
     /// ([`crate::csi_gate`]).
     gate: Arc<Gate>,
@@ -731,8 +746,123 @@ fn pod_volumes(uid: &PodUid, pod_uid: &str, volumes: &[(&str, &CsiVolume)]) -> P
     if let Some((_, v)) = volumes.first() {
         pod.fs_group = v.fs_group;
         pod.fs_group_change_policy = fs_group_change_policy(&v.fs_group_change_policy);
+        pod.runtime_use = match v.runtime_use {
+            RuntimeUse::Unknown => VmRuntimeUse::Unknown,
+            RuntimeUse::InUse => VmRuntimeUse::InUse,
+            RuntimeUse::NotInUse => VmRuntimeUse::NotInUse,
+        };
     }
     pod
+}
+
+/// One recovery pass of the node CSI stack (see
+/// [`NodeCsi::ensure_reconstructed`]): reconstruction and reservation once,
+/// the departed-consumer reconciliation until the API answers, then the
+/// reservations follow the volume manager.
+///
+/// # Errors
+/// The mount table could not be read (retried by the next pass).
+async fn recover(
+    manager: &VolumeManager<Backend>,
+    gate: &Gate,
+    rec: &mut Recovery,
+) -> Result<(), Error> {
+    if !rec.reconstructed {
+        let report = manager
+            .reconstruct()
+            .await
+            .map_err(|e| vol_err("CSI volume reconstruction", e))?;
+        gate.reserve(&report.volumes).await;
+        crate::log::info(
+            "csi",
+            "volumes_reconstructed",
+            format!(
+                "staged={} uncertain_stages={} recovered={} uncertain_publications={} \
+                 leaked_mounts={} unresolved_mounts={} reserved={}",
+                report.staged,
+                report.uncertain_stages,
+                report.published,
+                report.uncertain_publications,
+                report.leaked_mounts.len(),
+                report.unresolved_mounts.len(),
+                report.volumes.len(),
+            ),
+        );
+        rec.reconstructed = true;
+    }
+    if !rec.reconciled {
+        rec.reconciled = reconcile_departed(manager, gate).await;
+    }
+    gate.sync_reservations(&manager.csi_holders());
+    Ok(())
+}
+
+/// Marks journal-only stage consumers no longer assigned to this node as
+/// departed (see [`NodeCsi::ensure_reconstructed`]); `false` while the API
+/// cannot be read (retried). Without an API client nothing is marked (the
+/// kubelet's orphan sweep still releases each pod).
+async fn reconcile_departed(manager: &VolumeManager<Backend>, gate: &Gate) -> bool {
+    let Some(resolver) = gate.resolver() else {
+        return true;
+    };
+    let assigned = match resolver.assigned_pods().await {
+        Ok(assigned) => assigned,
+        Err(why) => {
+            crate::log::warn("csi", "consumer_reconcile_deferred", why);
+            return false;
+        }
+    };
+    let departed = manager.retire_departed_consumers(&|p: &PodUid| assigned.contains(p.as_str()));
+    if !departed.is_empty() {
+        crate::log::info(
+            "csi",
+            "departed_consumers",
+            departed
+                .iter()
+                .map(|(driver, handle, pod)| format!("{driver}^{handle}/{pod}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    true
+}
+
+/// The background recovery task (started with an API client): recovers
+/// right away (no publish or teardown needs to come first), retries a
+/// failed pass with back-off, and keeps the reservations following the
+/// volume manager, so a stage only departed pods pinned is unstaged and
+/// its reservation released without any caller (rc17 audit2 RC16FC-05-D).
+async fn run_recovery(
+    manager: Weak<VolumeManager<Backend>>,
+    gate: Arc<Gate>,
+    recovery: Arc<tokio::sync::Mutex<Recovery>>,
+) {
+    let mut retry = RECOVERY_RETRY_MIN;
+    loop {
+        let Some(m) = manager.upgrade() else {
+            return;
+        };
+        let done = {
+            let mut rec = recovery.lock().await;
+            match Box::pin(recover(&m, &gate, &mut rec)).await {
+                Ok(()) => rec.reconciled,
+                Err(e) => {
+                    crate::log::warn("csi", "recovery_deferred", e.to_string());
+                    false
+                }
+            }
+        };
+        drop(m);
+        let pause = if done {
+            retry = RECOVERY_RETRY_MIN;
+            RECOVERY_SYNC
+        } else {
+            let p = retry;
+            retry = retry.saturating_mul(2).min(RECOVERY_RETRY_MAX);
+            p
+        };
+        tokio::time::sleep(pause).await;
+    }
 }
 
 impl NodeCsi {
@@ -871,12 +1001,22 @@ impl NodeCsi {
             HybridBackend::new(driver.clone(), CsiRegistryBackend::new(registry.clone())),
             Arc::clone(&gate),
         );
-        let manager = VolumeManager::new(
-            VolumeManagerConfig::new(csi_root, node_name),
-            backend,
-            Arc::new(NodeMounts(driver.clone(), extra)),
-        )
-        .map_err(|e| format!("start the CSI volume manager: {e}"))?;
+        let manager = Arc::new(
+            VolumeManager::new(
+                VolumeManagerConfig::new(csi_root, node_name),
+                backend,
+                Arc::new(NodeMounts(driver.clone(), extra)),
+            )
+            .map_err(|e| format!("start the CSI volume manager: {e}"))?,
+        );
+        let recovery = Arc::new(tokio::sync::Mutex::new(Recovery::default()));
+        let recovery_task = gate.resolver().is_some().then(|| {
+            AbortOnDrop(runtime.spawn(Box::pin(run_recovery(
+                Arc::downgrade(&manager),
+                Arc::clone(&gate),
+                Arc::clone(&recovery),
+            ))))
+        });
         let watcher = {
             let _entered = runtime.enter();
             let w = PluginWatcher::new(PluginWatcherConfig::new(plugins_dir), registry.clone());
@@ -896,7 +1036,8 @@ impl NodeCsi {
             plugins_dir: plugins_dir.to_path_buf(),
             runtime,
             known: Mutex::new(BTreeSet::new()),
-            recovery: Mutex::new(Recovery::default()),
+            recovery,
+            recovery_task: Mutex::new(recovery_task),
             gate,
             fs_group_warned: Mutex::new(BTreeSet::new()),
             timeout: CSI_OPERATION_TIMEOUT,
@@ -954,6 +1095,12 @@ impl NodeCsi {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take(),
         );
+        drop(
+            self.recovery_task
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
         let watcher = self
             .watcher
             .lock()
@@ -973,7 +1120,8 @@ impl NodeCsi {
 
     /// Rebuilds the volume manager's actual state from the pod / global
     /// journals and the live mount table once, before the first publish or
-    /// teardown (upstream kubelet volume reconstruction):
+    /// teardown, or right at start-up by the background recovery task with
+    /// an API client (upstream kubelet volume reconstruction):
     ///
     /// * a publication still mounted after a server restart is *recovered*:
     ///   published again (idempotent; the driver verifies the target is its
@@ -982,16 +1130,21 @@ impl NodeCsi {
     ///   lost to a reboot is re-published;
     /// * every recovered PV-backed identity is reserved for the pods holding
     ///   it before any new registration is accepted
-    ///   ([`crate::csi_gate::Gate::reserve`]);
+    ///   ([`crate::csi_gate::Gate::reserve`]); a reservation then follows
+    ///   the volume manager: a pod leaves it once its own teardown of that
+    ///   volume succeeded, and it goes once the volume is unstaged and
+    ///   cleaned up ([`crate::csi_gate::Gate::sync_reservations`]);
     /// * stage consumers only the journals still list are reconciled
     ///   against a fresh list of this node's pods from the API: one that is
-    ///   no longer assigned here (and holds no publication: no container
-    ///   can use the stage through it) is durably retired
-    ///   ([`VolumeManager::retire_departed_consumers`]); assigned ones,
+    ///   no longer assigned here (and holds no publication of that volume:
+    ///   no container can use the stage through it) is marked departed
+    ///   ([`VolumeManager::retire_departed_consumers`]): released beside
+    ///   another holder, or, as the stage's last holder, kept pinned until
+    ///   the stage's own unstage and cleanup succeed. Assigned ones,
     ///   plannable or not, are kept. Departed pods that still hold a
     ///   publication are torn down by the kubelet's orphan sweep (API and
-    ///   runtime inventory). An API failure retries the reconciliation on
-    ///   the next call.
+    ///   runtime inventory). An API failure retries the reconciliation
+    ///   (the background task on its own, with back-off).
     ///
     /// Reconstructed publications are only torn down once the kubelet
     /// removes their pod ([`VolumeManager::remove_pod`]), never because a
@@ -1000,67 +1153,9 @@ impl NodeCsi {
     /// # Errors
     /// The mount table could not be read (retried by the next call).
     fn ensure_reconstructed(&self) -> Result<(), Error> {
-        let mut rec = self.recovery.lock().unwrap_or_else(PoisonError::into_inner);
-        if !rec.reconstructed {
-            let report = self
-                .runtime
-                .block_on(self.manager.reconstruct())
-                .map_err(|e| vol_err("CSI volume reconstruction", e))?;
-            self.runtime.block_on(self.gate.reserve(&report.volumes));
-            crate::log::info(
-                "csi",
-                "volumes_reconstructed",
-                format!(
-                    "staged={} uncertain_stages={} recovered={} uncertain_publications={} \
-                     leaked_mounts={} unresolved_mounts={} reserved={}",
-                    report.staged,
-                    report.uncertain_stages,
-                    report.published,
-                    report.uncertain_publications,
-                    report.leaked_mounts.len(),
-                    report.unresolved_mounts.len(),
-                    report.volumes.len(),
-                ),
-            );
-            rec.reconstructed = true;
-        }
-        if !rec.reconciled {
-            rec.reconciled = self.reconcile_departed();
-        }
-        Ok(())
-    }
-
-    /// Durably retires journal-only stage consumers no longer assigned to
-    /// this node (see [`Self::ensure_reconstructed`]); `false` while the
-    /// API cannot be read (retried). Without an API client nothing is
-    /// retired (the kubelet's orphan sweep still releases each pod).
-    fn reconcile_departed(&self) -> bool {
-        let Some(resolver) = self.gate.resolver() else {
-            return true;
-        };
-        let assigned = match self.runtime.block_on(resolver.assigned_pods()) {
-            Ok(assigned) => assigned,
-            Err(why) => {
-                crate::log::warn("csi", "consumer_reconcile_deferred", why);
-                return false;
-            }
-        };
-        let retired = self
-            .manager
-            .retire_departed_consumers(&|p: &PodUid| assigned.contains(p.as_str()));
-        if !retired.is_empty() {
-            self.gate.release(&retired);
-            crate::log::info(
-                "csi",
-                "departed_consumers_retired",
-                retired
-                    .iter()
-                    .map(PodUid::as_str)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-        }
-        true
+        let mut rec = self.recovery.blocking_lock();
+        self.runtime
+            .block_on(Box::pin(recover(&self.manager, &self.gate, &mut rec)))
     }
 
     /// Unpublishes what the built-in driver still has published for the
@@ -1194,6 +1289,7 @@ impl CsiVolumeHost for NodeCsi {
             self.known().remove(pod_uid);
         }
         self.gate.retire(pod_uid);
+        self.gate.sync_reservations(&self.manager.csi_holders());
         let prefix = format!("{pod_uid}/");
         self.fs_group_warned
             .lock()
@@ -1242,6 +1338,50 @@ impl CsiVolumeHost for NodeCsi {
                 format!("driver of volume {volume_name:?} of pod {pod_uid} did not answer"),
             )),
         }
+    }
+
+    fn has_publication(&self, pod_uid: &str, volume_name: &str, volume: &CsiVolume) -> bool {
+        let Ok(uid) = PodUid::new(pod_uid) else {
+            return false;
+        };
+        if self.ensure_reconstructed().is_err() {
+            return false;
+        }
+        // The publication's directory (a PV-backed one: the PV's name).
+        let spec = volume_spec(volume);
+        self.manager.has_csi_publication(
+            &uid,
+            &volume.driver,
+            &volume.volume_handle,
+            spec.dir_name(volume_name),
+        )
+    }
+
+    fn refresh(&self, pod_uid: &str, volumes: &[(&str, &CsiVolume)]) -> Result<(), Error> {
+        let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
+        self.ensure_reconstructed()?;
+        // Existing publications only: nothing new is published here.
+        let existing: Vec<(&str, &CsiVolume)> = volumes
+            .iter()
+            .filter(|(name, v)| self.has_publication(pod_uid, name, v))
+            .copied()
+            .collect();
+        if existing.is_empty() {
+            return Ok(());
+        }
+        let pod = pod_volumes(&uid, pod_uid, &existing);
+        let previous = self
+            .gate
+            .register_more(pod_uid, &existing)
+            .map_err(|e| vol_err("CSI volumes", e))?;
+        if let Err(e) = self.manager.update_pod_volumes(&pod) {
+            self.gate.restore(pod_uid, previous);
+            return Err(vol_err("CSI volumes", e));
+        }
+        self.known().insert(pod_uid.to_owned());
+        // The republishes run in the background (a failure keeps the
+        // mount and is retried per target); nothing else of the pod moved.
+        Ok(())
     }
 
     fn volumes_in_use(&self) -> Vec<String> {
