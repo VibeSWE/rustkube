@@ -38,7 +38,10 @@ where
         let pipeline = self.0.upgrade()?;
         let snap = pipeline.catalog().snapshot();
         let gvk = decltype::Gvk::new(&gvk.group, &gvk.version, &gvk.kind);
-        decltype::resolve_decl_type(&snap, &gvk)
+        let mut unbounded = u64::MAX;
+        decltype::resolve_decl_type(&snap, &gvk, &mut unbounded)
+            .ok()
+            .flatten()
     }
 }
 
