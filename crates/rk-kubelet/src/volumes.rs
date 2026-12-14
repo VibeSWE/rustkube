@@ -48,6 +48,10 @@ use crate::api::{
     PvcObj, SecretObj, ServiceAccountObj, TokenRequestObj, Typed, VolumeAttachmentObj,
     time_to_system,
 };
+pub use crate::csi_claim::CsiSecrets;
+use crate::csi_claim::{
+    check_claim_volume_mode, driver_fs_group_policy, node_affinity_hold, node_secrets,
+};
 use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
 use crate::error::{Error, ErrorKind, Result, err};
 pub use crate::image_volume::ImageVolume;
@@ -128,6 +132,22 @@ pub struct CsiVolume {
     /// UID of the PV this publication was resolved from (empty when
     /// unknown): node expansion only acts on this exact PV.
     pub pv_uid: String,
+    /// Resolved `spec.csi.nodeStageSecretRef` (`NodeStageVolume` secrets).
+    pub node_stage_secrets: CsiSecrets,
+    /// Resolved `spec.csi.nodePublishSecretRef` (`NodePublishVolume`
+    /// secrets).
+    pub node_publish_secrets: CsiSecrets,
+    /// `CSIDriver.spec.fsGroupPolicy` (`None`, `File`, or empty /
+    /// `ReadWriteOnceWithFSType`, the upstream default). An adopted
+    /// `rancher.io/local-path` PV keeps its original plugin's semantics:
+    /// `None` for `hostPath` (never chowned), `File` for `local`.
+    pub fs_group_policy: String,
+    /// The consuming pod's `securityContext.fsGroup` (set by
+    /// [`plan_volumes`]).
+    pub fs_group: Option<u32>,
+    /// The consuming pod's `securityContext.fsGroupChangePolicy` (set by
+    /// [`plan_volumes`]; empty: `Always`).
+    pub fs_group_change_policy: String,
 }
 
 /// How a pod's `persistentVolumeClaim` resolved.
@@ -700,6 +720,9 @@ async fn resolve_claim<C: RkClient>(
     if let Some(why) = binding_mismatch(&pvc, &pv_name, &pv) {
         return Ok(ClaimSource::Pending(why));
     }
+    if let Some(why) = node_affinity_hold(client, ctx, &pv_name, &pv, node_name).await? {
+        return Ok(ClaimSource::Pending(why));
+    }
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
     let mut csi = match claim_source(&pv_name, &pv) {
         ClaimSource::Csi(c) => *c,
@@ -714,7 +737,35 @@ async fn resolve_claim<C: RkClient>(
         // is deleted while the node plugin stays registered.
         return Ok(ClaimSource::Csi(Box::new(csi)));
     }
-    resolve_csi_attachment(client, ctx, csi, node_name).await
+    let csi = match resolve_csi_attachment(client, ctx, csi, node_name).await? {
+        ClaimSource::Csi(c) => c,
+        other => return Ok(other),
+    };
+    with_node_secrets(client, ctx, *csi, &pv).await
+}
+
+/// Resolves the PV's `nodeStageSecretRef` / `nodePublishSecretRef` into
+/// `csi` (upstream resolves both before each stage / publish; an
+/// unresolvable reference holds the pod and no RPC is made).
+async fn with_node_secrets<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    mut csi: CsiVolume,
+    pv: &v1::PersistentVolume,
+) -> Result<ClaimSource> {
+    let src = pv.spec.persistent_volume_source.csi.as_deref();
+    let stage = src.and_then(|c| c.node_stage_secret_ref.as_deref());
+    let publish = src.and_then(|c| c.node_publish_secret_ref.as_deref());
+    let pv_name = csi.pv_name.clone();
+    match node_secrets(client, ctx, &pv_name, "nodeStageSecretRef", stage).await? {
+        Ok(s) => csi.node_stage_secrets = s,
+        Err(why) => return Ok(ClaimSource::Pending(why)),
+    }
+    match node_secrets(client, ctx, &pv_name, "nodePublishSecretRef", publish).await? {
+        Ok(s) => csi.node_publish_secrets = s,
+        Err(why) => return Ok(ClaimSource::Pending(why)),
+    }
+    Ok(ClaimSource::Csi(Box::new(csi)))
 }
 
 /// Checks `CSIDriver.spec.attachRequired` (default `true` when unset or
@@ -740,6 +791,7 @@ async fn resolve_csi_attachment<C: RkClient>(
         Err(e) if e.is_not_found() => None,
         Err(e) => return Err(Error::api("get csidriver", e)),
     };
+    csi.fs_group_policy = driver_fs_group_policy(driver.as_ref());
     if !rk_volume_binding::attach_required(driver.as_ref()) {
         return Ok(ClaimSource::Csi(Box::new(csi)));
     }
@@ -980,9 +1032,18 @@ fn local_path_csi_volume(
         access_modes: pv.spec.access_modes.clone(),
         mount_options: pv.spec.mount_options.clone(),
         publish_context: BTreeMap::new(),
-        block: false,
+        block: pv.spec.volume_mode.as_deref() == Some("Block"),
         pvc_uid: String::new(),
         pv_uid: pv.metadata.uid.clone(),
+        // The original plugin's fsGroup semantics: upstream `hostPath` never
+        // changes ownership, `local` applies `SetVolumeOwnership`.
+        fs_group_policy: if src.host_path.is_some() {
+            "None"
+        } else {
+            "File"
+        }
+        .to_owned(),
+        ..CsiVolume::default()
     }))
 }
 
@@ -1030,6 +1091,7 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
             block: pv.spec.volume_mode.as_deref() == Some("Block"),
             pvc_uid: String::new(),
             pv_uid: pv.metadata.uid.clone(),
+            ..CsiVolume::default()
         }));
     }
     match local_path_csi_volume(pv_name, pv) {
@@ -1776,6 +1838,14 @@ fn fs_user(pod: &v1::Pod) -> Option<u32> {
         .and_then(|u| u32::try_from(u).ok())
 }
 
+fn fs_group_change_policy(pod: &v1::Pod) -> String {
+    pod.spec
+        .security_context
+        .as_ref()
+        .and_then(|s| s.fs_group_change_policy.clone())
+        .unwrap_or_default()
+}
+
 fn fs_group(pod: &v1::Pod) -> Option<u32> {
     pod.spec
         .security_context
@@ -2070,15 +2140,23 @@ pub fn plan_volumes(
         } else if let Some((claim_name, read_only)) = volume_claim(pod, vol) {
             match sources.claims.get(&claim_name) {
                 Some(ClaimSource::Csi(v)) => {
+                    let source = format!("persistentvolume {}", v.pv_name);
+                    check_claim_volume_mode(pod, name, &source, v.block)?;
                     let mut v = v.clone();
                     v.read_only |= read_only;
+                    v.fs_group = fsg;
+                    v.fs_group_change_policy = fs_group_change_policy(pod);
                     VolumeKind::Csi(v)
                 }
-                Some(ClaimSource::HostPath { path, type_ }) => VolumeKind::HostPath {
-                    path: path.clone(),
-                    type_: type_.clone(),
-                    read_only,
-                },
+                Some(ClaimSource::HostPath { path, type_ }) => {
+                    let source = format!("persistentvolumeclaim {claim_name}");
+                    check_claim_volume_mode(pod, name, &source, false)?;
+                    VolumeKind::HostPath {
+                        path: path.clone(),
+                        type_: type_.clone(),
+                        read_only,
+                    }
+                }
                 Some(ClaimSource::Unsupported(why)) => {
                     return Err(err(
                         ErrorKind::Unsupported,
