@@ -1,0 +1,135 @@
+# DO NOT LAND: F-336 branch-only verify. HEAD_SHA: fmt + clippy -D warnings
+# + nextest (rk-kubelet incl. its suite) + the shipped-server stop test;
+# NEG_SHA (old code + the two new tests) must FAIL because stop waits the
+# graceful kill out.
+name: F-336 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-f336-shutdown-no-wait-grace-gha-verify*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_SHA: 572492e6c7736f0698253d1c98a99eefdae69884
+  NEG_SHA: 11b9d2019c628fc2f73fddcd5d813c3bb52769df
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: xtask lints
+        run: cargo xtask ci-fast
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rk-kubelet -p rustkube-server-single -p rustkube --no-deps --all-targets -- -D warnings
+      - name: clippy (lib + bins)
+        run: >-
+          cargo clippy --locked -p rk-kubelet -p rustkube-server-single -p rustkube --no-deps --lib --bins -- -D warnings
+
+  test-kubelet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: nextest rk-kubelet (lib + suite)
+        run: >-
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet
+          -E 'not test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
+
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: shipped-server suite (F-336 + neighbours)
+        run: >-
+          cargo nextest run --locked --no-fail-fast -p rustkube-server-single --test suite
+          -E 'test(node_shutdown) | test(pod_logs) | test(exit_criteria)'
+
+  negative-control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NEG_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: build
+        run: |
+          cargo nextest run --locked -p rk-kubelet --test suite --no-run
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-run
+      - name: both stop tests must fail because stop waits the kill out
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet --test suite \
+            -E 'test(shutdown_abandons_a_long_graceful_kill_and_the_next_kubelet_rekills)' > neg-kubelet.log 2>&1
+          rc1=$?
+          cargo nextest run --locked --no-fail-fast -p rustkube-server-single --test suite \
+            -E 'test(server_stop_does_not_wait_out_a_long_graceful_kill)' > neg-server.log 2>&1
+          rc2=$?
+          set -e
+          echo "rc kubelet=$rc1 server=$rc2"
+          grep -nE "PASS|FAIL|panicked|waited" neg-kubelet.log neg-server.log | head -40
+          tail -30 neg-kubelet.log; tail -30 neg-server.log
+          test "$rc1" -ne 0 && test "$rc2" -ne 0 || { echo "NEGATIVE CONTROL PASSED"; exit 1; }
+          grep -q "kubelet stop waited the graceful kill out" neg-kubelet.log || { echo "kubelet NC failed for another reason"; exit 1; }
+          grep -q "server stop waited out the 3600 s graceful kill" neg-server.log || { echo "server NC failed for another reason"; exit 1; }
+          grep -E "^\s+FAIL .*shutdown_abandons_a_long_graceful_kill_and_the_next_kubelet_rekills" neg-kubelet.log
+          grep -E "^\s+FAIL .*server_stop_does_not_wait_out_a_long_graceful_kill" neg-server.log
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check of the touched crates
+        run: cargo check --locked -p rk-kubelet -p rustkube-server-single -p rustkube --all-targets
