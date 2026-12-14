@@ -119,7 +119,8 @@ fn r10_r9_1_translating_external_or_lb_vip_is_never_judged_by_a_node_port() {
 /// and B is live. Each entry is judged by the NodePort alone: the flows to
 /// B and B2 survive, the flow to A (no NodePort backend) and to a backend
 /// nobody serves are deleted. With `node_port_addresses` excluding X the
-/// NodePort cannot translate there and cleanup.go's VIP check applies.
+/// NodePort cannot translate there, nothing is live on X:30553 and
+/// cleanup.go's rules apply unchanged: the flow to B goes too.
 #[test]
 fn r10_r9_2_filter_only_vip_is_judged_by_the_node_port_that_translates() {
     let (t, f_) = (true, false);
@@ -165,10 +166,10 @@ fn r10_r9_2_filter_only_vip_is_judged_by_the_node_port_that_translates() {
                         w.push(via_b2);
                     }
                     w
-                } else if ext_slice {
-                    // cleanup.go:143-146: X's own set (serving A) decides.
-                    vec![via_a]
                 } else {
+                    // X's own set (A, or none) judges first (cleanup.go:143-146),
+                    // then NodePort 30553 by port alone (cleanup.go:149-155):
+                    // nothing reaches X:30553 here, and nothing survives.
                     vec![]
                 };
                 assert_eq!(

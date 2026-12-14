@@ -121,8 +121,9 @@ fn answer_dump(peer: &OwnedFd, rows: &[CtEntry], interrupted: bool) -> bool {
 }
 
 /// Answers delete requests with `errnos` in turn (`None`: stay silent) and
-/// returns the orig tuple of every delete received.
-fn answer_deletes(peer: &OwnedFd, errnos: &[Option<i32>]) -> Vec<CtTuple> {
+/// returns the orig tuple of every delete received; then, with `last`,
+/// collects any further delete (none may follow).
+fn answer_deletes(peer: &OwnedFd, errnos: &[Option<i32>], last: bool) -> Vec<CtTuple> {
     let mut seen = Vec::new();
     for errno in errnos {
         let Some((msg_type, seq, orig)) = next_request(peer) else {
@@ -134,9 +135,10 @@ fn answer_deletes(peer: &OwnedFd, errnos: &[Option<i32>]) -> Vec<CtTuple> {
             send(peer, &ack(seq, *errno));
         }
     }
-    // Nothing else may follow.
-    if let Some((_, _, orig)) = next_request(peer) {
-        seen.extend(orig);
+    if last {
+        if let Some((_, _, orig)) = next_request(peer) {
+            seen.extend(orig);
+        }
     }
     seen
 }
@@ -162,9 +164,9 @@ fn r10_r9_4_dump_intr_exhaustion_cleans_best_effort_then_recovers() {
             );
         }
         assert!(answer_dump(&peer, &[stale, live], true), "5th attempt");
-        let first = answer_deletes(&peer, &[Some(0)]);
+        let first = answer_deletes(&peer, &[Some(0)], false);
         assert!(answer_dump(&peer, &[stale2, live], false), "the next pass");
-        let second = answer_deletes(&peer, &[Some(0)]);
+        let second = answer_deletes(&peer, &[Some(0)], true);
         (first, second)
     });
     let is_stale = |e: &CtEntry| e.reply.src_ip != live.reply.src_ip;
@@ -186,7 +188,7 @@ fn r10_r9_6_kernel_refusal_does_not_stop_the_next_delete() {
     let (a, b) = (udp(8, 1), udp(9, 2));
     let peer_thread = spawn(move || {
         assert!(answer_dump(&peer, &[a, b], false));
-        answer_deletes(&peer, &[Some(-16), Some(0)])
+        answer_deletes(&peer, &[Some(-16), Some(0)], true)
     });
     let err = cleaner
         .evict_matching(NFPROTO_IPV4, |_| true)
@@ -207,7 +209,7 @@ fn r10_r9_6_silent_peer_aborts_the_pass() {
     let (a, b) = (udp(8, 1), udp(9, 2));
     let peer_thread = spawn(move || {
         assert!(answer_dump(&peer, &[a, b], false));
-        answer_deletes(&peer, &[None])
+        answer_deletes(&peer, &[None], true)
     });
     let err = cleaner
         .evict_matching(NFPROTO_IPV4, |_| true)
@@ -232,7 +234,7 @@ fn r10_r9_6_pass_deadline_stops_with_incomplete() {
     let a = udp(8, 1);
     let peer_thread = spawn(move || {
         assert!(answer_dump(&peer, &[a], false));
-        answer_deletes(&peer, &[])
+        answer_deletes(&peer, &[], true)
     });
     let err = cleaner
         .evict_matching(NFPROTO_IPV4, |_| true)
