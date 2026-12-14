@@ -51,6 +51,8 @@ pub struct UnitState {
     pub dropins: Vec<PathBuf>,
     /// `ControlGroup` as a `/sys/fs/cgroup/…` path (`None`: empty).
     pub cgroup: Option<PathBuf>,
+    /// `MainPID` (`None`: 0, no main process).
+    pub main_pid: Option<u32>,
 }
 
 impl UnitState {
@@ -63,7 +65,8 @@ impl UnitState {
 }
 
 /// The `systemctl show` properties [`parse_show`] reads.
-pub const SHOW_PROPERTIES: &str = "Id,LoadState,ActiveState,FragmentPath,DropInPaths,ControlGroup";
+pub const SHOW_PROPERTIES: &str =
+    "Id,LoadState,ActiveState,FragmentPath,DropInPaths,ControlGroup,MainPID";
 
 /// Parses `systemctl show -p` [`SHOW_PROPERTIES`] output for `names` (one
 /// block per unit, blank-line separated, in the order asked).
@@ -91,6 +94,7 @@ pub fn parse_show(text: &str, names: &[&str]) -> Vec<UnitState> {
                 "ControlGroup" if v.starts_with('/') => {
                     u.cgroup = Some(PathBuf::from(format!("/sys/fs/cgroup{v}")));
                 }
+                "MainPID" => u.main_pid = v.parse().ok().filter(|p| *p != 0),
                 _ => {}
             }
         }
@@ -379,6 +383,31 @@ pub fn server_command(
     )
 }
 
+/// The effective argv (after `server`) of a server unit with `settings`
+/// and environment `env`: its configuration file's flags (`RUSTKUBE_CONFIG`
+/// from `env`, else the default path) first, then the unit's own words.
+///
+/// # Errors
+/// As [`server_command`].
+pub fn server_argv(
+    settings: &UnitSettings,
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<String>, String> {
+    use rustkube_server_single::config_file::{DEFAULT_CONFIG_PATH, with_config_args};
+    let exec = settings
+        .exec_start
+        .as_deref()
+        .ok_or_else(|| format!("{SERVER_UNIT} has no ExecStart="))?;
+    let args = exec_args(exec, "server", env).map_err(|e| format!("{SERVER_UNIT}: {e}"))?;
+    let config = env.get("RUSTKUBE_CONFIG").map(String::as_str);
+    with_config_args(args, config, Path::new(DEFAULT_CONFIG_PATH)).map_err(|e| {
+        format!(
+            "{SERVER_UNIT}: its configuration (RUSTKUBE_CONFIG={}) does not parse: {e}",
+            config.unwrap_or(DEFAULT_CONFIG_PATH)
+        )
+    })
+}
+
 /// [`ServerFacts`] of a parsed server command.
 ///
 /// # Errors
@@ -449,6 +478,27 @@ pub fn agent_facts(
     settings: &UnitSettings,
     env: &BTreeMap<String, String>,
 ) -> Result<AgentFacts, String> {
+    let (cfg, args) = agent_config(settings, env)?;
+    Ok(AgentFacts {
+        data_dir: cfg.data_dir.clone(),
+        env_files: settings.env_files.iter().map(|(p, _)| p.clone()).collect(),
+        backend: cfg
+            .pod_overlay_given
+            .backend
+            .then_some(cfg.pod_overlay.backend),
+        args,
+    })
+}
+
+/// The agent configuration (and argv after `agent`) an agent unit with
+/// `settings` and environment `env` runs, from the real agent parser.
+///
+/// # Errors
+/// As [`agent_facts`].
+pub fn agent_config(
+    settings: &UnitSettings,
+    env: &BTreeMap<String, String>,
+) -> Result<(crate::agent::AgentConfig, Vec<String>), String> {
     let exec = settings
         .exec_start
         .as_deref()
@@ -467,15 +517,7 @@ pub fn agent_facts(
             ));
         }
     };
-    Ok(AgentFacts {
-        data_dir: cfg.data_dir.clone(),
-        env_files: settings.env_files.iter().map(|(p, _)| p.clone()).collect(),
-        backend: cfg
-            .pod_overlay_given
-            .backend
-            .then_some(cfg.pod_overlay.backend),
-        args,
-    })
+    Ok((*cfg, args))
 }
 
 /// `p` with every existing prefix resolved through symlinks (the rest
