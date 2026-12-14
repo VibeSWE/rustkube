@@ -624,6 +624,24 @@ pub fn decode_frame(buf: &[u8], expect: Expect) -> Result<(FrameHeader, &[u8]), 
     Ok((h, payload))
 }
 
+/// Fields of a structurally valid v2 frame header at the start of `hdr` (magic, version,
+/// flags, header length and a `frame_len` consistent with `payload_len`, as
+/// [`peek_frame_len`]), **without** any CRC check: the header of a frame whose payload or CRC
+/// field is damaged still parses.
+#[must_use]
+pub fn peek_frame_header(hdr: &[u8]) -> Option<FrameHeader> {
+    peek_frame_len(hdr)?;
+    let hdr = hdr.get(..FRAME_HEADER_LEN)?;
+    Some(FrameHeader {
+        epoch: le_u64(hdr, 8),
+        seq: le_u64(hdr, 16),
+        first_index: le_u64(hdr, 24),
+        payload_len: le_u32(hdr, 32),
+        record_count: le_u32(hdr, 36),
+        frame_len: le_u32(hdr, 40),
+    })
+}
+
 /// Header of the frame at the start of `buf` when it is a **CRC-valid frame of segment epoch
 /// `epoch` with `seq >= min_seq`**, else `None` (structure, length and CRC are checked; record
 /// framing is not).
@@ -636,20 +654,12 @@ pub fn decode_frame(buf: &[u8], expect: Expect) -> Result<(FrameHeader, &[u8]), 
 /// matches.
 #[must_use]
 pub fn decode_successor(buf: &[u8], epoch: u64, min_seq: u64) -> Option<FrameHeader> {
-    let flen = peek_frame_len(buf)?;
-    let frame = buf.get(..flen)?;
-    let hdr = frame.get(..FRAME_HEADER_LEN)?;
-    let h = FrameHeader {
-        epoch: le_u64(hdr, 8),
-        seq: le_u64(hdr, 16),
-        first_index: le_u64(hdr, 24),
-        payload_len: le_u32(hdr, 32),
-        record_count: le_u32(hdr, 36),
-        frame_len: le_u32(hdr, 40),
-    };
+    let h = peek_frame_header(buf)?;
     if h.epoch != epoch || h.seq < min_seq {
         return None;
     }
+    let frame = buf.get(..usize::try_from(h.frame_len).ok()?)?;
+    let hdr = frame.get(..FRAME_HEADER_LEN)?;
     let plen = usize::try_from(h.payload_len).ok()?;
     let payload = frame.get(FRAME_HEADER_LEN..FRAME_HEADER_LEN.checked_add(plen)?)?;
     let computed = crc32c_append(crc32c(hdr.get(..44)?), payload);
