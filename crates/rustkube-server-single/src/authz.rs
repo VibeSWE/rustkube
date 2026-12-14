@@ -2861,7 +2861,8 @@ pub use rk_controller_manager::endpointslice::ENDPOINTSLICE_CONTROLLER_USER;
 ///   subresources, `approve`/`sign` the kubelet signers, `get` Nodes
 ///   (to refuse bootstrap requests for an existing node's identity), and
 ///   `create` / `get` / `update` its durable node-identity claim
-///   `ConfigMap`s (`kube-system/rk-node-claim-*`, never any other);
+///   `ConfigMap`s (`kube-system/rk-node-claim-*`, never any other), and
+///   `create` Events (a node-bound token's `NodeIdentityAdopted`, F-326);
 /// * `system:serviceaccount:kube-system:node-controller` may read the `kube-node-lease`
 ///   Leases (Lease-age readiness of joined workers);
 /// * `system:controller:endpointslice-controller` holds upstream's
@@ -2905,8 +2906,12 @@ impl AgentJoinAuthorizer {
                     )
             }
             ("" | "events.k8s.io", "events", "") => {
-                user.name == ENDPOINTSLICE_CONTROLLER_USER
-                    && matches!(verb, "create" | "update" | "patch")
+                (user.name == ENDPOINTSLICE_CONTROLLER_USER
+                    && matches!(verb, "create" | "update" | "patch"))
+                    // F-326: the `NodeIdentityAdopted` Event of a node-bound
+                    // adoption (upstream's certificate-controller role also
+                    // records Events).
+                    || (user.name == CSR_CONTROLLER_USER && verb == "create")
             }
             ("", "nodes", "") => user.name == CSR_CONTROLLER_USER && verb == "get",
             // Every joined node reads the published worker settings
