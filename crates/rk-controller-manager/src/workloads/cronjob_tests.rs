@@ -813,6 +813,42 @@ fn f332_extreme_last_schedule_times_are_bounded() {
     }
 }
 
+/// 2026-01-01T00:00:00Z.
+const R6_NOW: i64 = 1_767_225_600;
+/// 0001-01-02T00:00:00Z.
+const R6_LAST: i64 = -62_135_596_800 + 86_400;
+
+/// F-332-R6-2 re-proof on the literal port: `@every 1s` with
+/// `lastScheduleTime` in year 1. Go's saturated elapsed time gives Many;
+/// `potentialEarliest` from the exact elapsed time is now − 1 s, so the
+/// result is now (r6 gave up at its step bound).
+#[test]
+fn f332_r6_2_constant_delay_catch_up_from_year_one() {
+    let utc = Location::utc();
+    let schedule = cron::parse_standard("@every 1s").unwrap();
+    let cj = scheduled_cj("@every 1s", R6_NOW - 3600, Some(R6_LAST), None);
+    assert_eq!(
+        most_recent_schedule_time(&cj, Wall::secs(R6_NOW), &schedule, &utc, true),
+        Ok((Wall::secs(R6_LAST), Some(R6_NOW), Missed::Many))
+    );
+}
+
+/// F-332-R6-3 re-proof on the literal port: `0 0 29 2 *` with
+/// `lastScheduleTime` 0001-01-02. `t1`/`t2` are four years apart (Few: 74
+/// by Go's saturated elapsed time); the walk from `potentialEarliest` (one
+/// or two periods back) returns 2024-02-29 (r6 gave up at its step bound;
+/// Go cycles through robfig's zero times forever).
+#[test]
+fn f332_r6_3_leap_day_catch_up_from_year_one() {
+    let utc = Location::utc();
+    let schedule = cron::parse_standard("0 0 29 2 *").unwrap();
+    let cj = scheduled_cj("0 0 29 2 *", R6_NOW - 3600, Some(R6_LAST), None);
+    assert_eq!(
+        most_recent_schedule_time(&cj, Wall::secs(R6_NOW), &schedule, &utc, true),
+        Ok((Wall::secs(R6_LAST), Some(1_709_164_800), Missed::Few))
+    );
+}
+
 /// F-332 (R4-1): a dense, valid seasonal schedule resumed after a long gap
 /// is never treated as invalid. Suspended `* * * 1-4 *` (UTC) created
 /// 2025-04-30T23:58:00Z, resumed 2026-04-01T00:00:00Z: `t1` = 04-30 23:59,
