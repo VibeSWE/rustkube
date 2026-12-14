@@ -2678,8 +2678,15 @@ fn helm_chart_objects_warn_without_failing() {
 const CRD_KEY: &str = "/registry/apiextensions.k8s.io/customresourcedefinitions/";
 
 /// Every mode refuses the source with exit 6 and leaves the target absent:
-/// each `(key, reason)` is a mandatory reject `--skip-rejects` cannot pass.
-fn assert_mandatory_crd_rejects(root: &Path, label: &str, src: &Path, want: &[(String, &str)]) {
+/// each `(key, reason)` is a mandatory reject `--skip-rejects` cannot pass,
+/// and each of `deps` (a dependent custom resource) is rejected too.
+fn assert_mandatory_crd_rejects(
+    root: &Path,
+    label: &str,
+    src: &Path,
+    want: &[(String, &str)],
+    deps: &[&str],
+) {
     for (mode, flags) in [
         ("precheck", &["--precheck"][..]),
         ("precheck-skip", &["--precheck", "--skip-rejects"][..]),
@@ -2702,6 +2709,16 @@ fn assert_mandatory_crd_rejects(root: &Path, label: &str, src: &Path, want: &[(S
             assert!(
                 r["reason"].as_str().unwrap().contains(reason),
                 "{label}/{mode}: {v}"
+            );
+        }
+        for dep in deps {
+            assert!(
+                v["rejects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["key"] == *dep),
+                "{label}/{mode}: {dep} must be rejected: {v}"
             );
         }
         assert!(!dd.exists(), "{label}/{mode}: nothing may be installed");
@@ -2728,13 +2745,15 @@ fn non_pruning_crd_in_a_bundle_is_a_mandatory_reject() {
         format!("{CRD_KEY}relics.example.com"),
         rustkube::migrate::crd_v1beta1::PRESERVE_UNKNOWN_FIELDS_REASON,
     )];
-    assert_mandatory_crd_rejects(&root, "bundle", &file, &want);
+    assert_mandatory_crd_rejects(&root, "bundle", &file, &want, &[]);
 }
 
-/// `apiextensions.k8s.io/v1beta1` CRD values that are not decodable JSON: one
-/// truncated, one nested deeper than the parser allows.
+/// CRD values that do not decode as a CRD (A2-3, A2-R2-2): `v1beta1` JSON
+/// truncated or nested deeper than the parser allows, an empty live value,
+/// and `v1` JSON that fails to decode, the last two with a dependent custom
+/// resource.
 #[test]
-fn undecodable_v1beta1_crd_values_are_mandatory_rejects() {
+fn unreadable_crd_values_are_mandatory_rejects() {
     let root = test_dir("import-crd-undecodable");
     let mut schema = String::from(r#"{"type":"string"}"#);
     for _ in 0..70 {
@@ -2746,6 +2765,12 @@ fn undecodable_v1beta1_crd_values_are_mandatory_rejects() {
         "spec":{{"group":"example.com","version":"v1","scope":"Cluster",
          "names":{{"plural":"deeps","kind":"Deep"}},"preserveUnknownFields":false,
          "validation":{{"openAPIV3Schema":{schema}}}}}}}"#
+    );
+    let bad_v1 = br#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+        "metadata":{"name":"badv1s.example.com","uid":"u-badv1"},"spec":{"group":5}}"#;
+    let (empty_cr, bad_v1_cr) = (
+        "/registry/example.com/empties/e1",
+        "/registry/example.com/badv1s/demo/b1",
     );
     let h = [
         put(5, &format!("{CRD_KEY}deeps.example.com"), deep.into_bytes()),
@@ -2759,11 +2784,44 @@ fn undecodable_v1beta1_crd_values_are_mandatory_rejects() {
             "/registry/configmaps/demo/cm1",
             configmap_pb("demo", "cm1", "a0000000-0000-4000-8000-0000000000a7"),
         ),
+        put(8, &format!("{CRD_KEY}empties.example.com"), Vec::new()),
+        put(9, &format!("{CRD_KEY}badv1s.example.com"), bad_v1.to_vec()),
+        put(
+            10,
+            empty_cr,
+            cr(
+                "example.com/v1",
+                "Empty",
+                None,
+                "e1",
+                "b0000000-0000-4000-8000-0000000000e1",
+                json!({}),
+                None,
+            ),
+        ),
+        put(
+            11,
+            bad_v1_cr,
+            cr(
+                "example.com/v1",
+                "Badv1",
+                Some("demo"),
+                "b1",
+                "b0000000-0000-4000-8000-0000000000b1",
+                json!({}),
+                None,
+            ),
+        ),
     ];
     let snap = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
     let want = [
         (format!("{CRD_KEY}deeps.example.com"), "not decodable JSON"),
         (format!("{CRD_KEY}broken.example.com"), "not decodable JSON"),
+        (
+            format!("{CRD_KEY}empties.example.com"),
+            "neither a Kubernetes protobuf envelope nor JSON",
+        ),
+        (format!("{CRD_KEY}badv1s.example.com"), "JSON decode"),
     ];
-    assert_mandatory_crd_rejects(&root, "etcd", &snap, &want);
+    assert_mandatory_crd_rejects(&root, "etcd", &snap, &want, &[empty_cr, bad_v1_cr]);
 }
