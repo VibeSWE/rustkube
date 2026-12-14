@@ -16,7 +16,7 @@ use crate::emit;
 use crate::ids::{self, ContainerId, PodUid};
 use crate::journal::ContainerRec;
 use crate::launch::{self, Isolation, LaunchSpec};
-use crate::rt::Rt;
+use crate::rt::{PinCheck, Rt};
 use crate::supervise::{ApiErr, WaitFor, Waiter, api_err};
 
 /// Items per list frame before size-based splitting.
@@ -763,7 +763,10 @@ impl Rt {
                 self.reply_result(i, req_id, r);
             }
             Request::ListSandboxes => {
-                let list = self.sandbox_statuses();
+                let list = match self.sandbox_statuses() {
+                    Ok(list) => list,
+                    Err(e) => return self.reply_result(i, req_id, Err(e)),
+                };
                 let ver = self.conn_proto(i);
                 let mut frames = Vec::new();
                 chunk_frames_version(
@@ -776,7 +779,10 @@ impl Rt {
                 self.reply_raw(i, frames);
             }
             Request::ListSandboxesV2 => {
-                let list = self.sandbox_statuses();
+                let list = match self.sandbox_statuses() {
+                    Ok(list) => list,
+                    Err(e) => return self.reply_result(i, req_id, Err(e)),
+                };
                 let mut frames = Vec::new();
                 chunk_frames(
                     req_id,
@@ -1010,7 +1016,10 @@ impl Rt {
     }
 
     fn snapshot(&mut self, i: usize, req_id: u32, v2: bool) {
-        let sb = self.sandbox_statuses();
+        let sb = match self.sandbox_statuses() {
+            Ok(sb) => sb,
+            Err(e) => return self.reply_result(i, req_id, Err(e)),
+        };
         let cs = self.container_statuses(None);
         let ver = self.conn_proto(i);
         let mut frames = Vec::new();
@@ -1093,7 +1102,13 @@ impl Rt {
             .is_some_and(|dir| launch::verify_pod_pid_ns(&dir, Some(&leaf)).is_ok())
     }
 
-    fn sandbox_statuses(&self) -> Vec<SandboxStatus> {
+    /// Every journaled sandbox with its state.
+    ///
+    /// # Errors
+    /// F-340: `Unavailable` (retryable) when a sandbox's namespace pins
+    /// could not be checked ([`crate::rt::PinCheck::Inconclusive`]): no
+    /// answer rather than a `NotReady` that would get it torn down.
+    fn sandbox_statuses(&self) -> Result<Vec<SandboxStatus>, ApiErr> {
         self.journal
             .state()
             .sandboxes
@@ -1126,20 +1141,38 @@ impl Rt {
                         .sandbox_unreadable(&s.spec.pod_uid)
                         .is_none()
                     && retained
-                    && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid))
-                    // F-340: every namespace pin live (a pin whose bind
-                    // mount is gone — reboot, unmount — makes it `NotReady`
-                    // so the kubelet re-creates the sandbox).
-                    && self.sandbox_pins_dead(&s.spec).is_none();
-                SandboxStatus {
+                    && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid));
+                // F-340: every namespace pin live (a pin whose bind mount is
+                // gone — reboot, unmount — makes it `NotReady` so the kubelet
+                // re-creates the sandbox); a check that could not be made is
+                // a retryable error for the whole list.
+                let pins_live = !ready
+                    || match self.sandbox_pin_check(&s.spec) {
+                        PinCheck::Live => true,
+                        PinCheck::Dead(_) => false,
+                        PinCheck::Inconclusive(why) => {
+                            emit!(
+                                "RK rt sandbox_pins_unverified pod={} why=\"{why}\" action=retry",
+                                s.spec.pod_uid
+                            );
+                            return Err(api_err(
+                                ErrorCode::Unavailable,
+                                format!(
+                                    "sandbox {} namespace pins could not be verified: {why}; retry",
+                                    s.spec.pod_uid
+                                ),
+                            ));
+                        }
+                    };
+                Ok(SandboxStatus {
                     spec,
-                    state: if ready {
+                    state: if ready && pins_live {
                         SandboxState::Ready
                     } else {
                         SandboxState::NotReady
                     },
                     created_ns: s.created_ns,
-                }
+                })
             })
             .collect()
     }
@@ -2560,6 +2593,7 @@ mod tests {
         assert!(rt.journal.state().sandboxes[&pod].spec.host_network);
         assert!(
             rt.sandbox_statuses()
+                .expect("statuses")
                 .iter()
                 .any(|s| s.spec == spec(&pod) && s.state == SandboxState::Ready)
         );
@@ -2578,6 +2612,7 @@ mod tests {
         rt.finish_stop_sandbox(&pod).unwrap();
         assert!(
             rt.sandbox_statuses()
+                .expect("statuses")
                 .iter()
                 .any(|s| s.spec == spec(&pod) && s.state == SandboxState::NotReady)
         );
@@ -2638,6 +2673,7 @@ mod tests {
         // `--sandbox` into the host network / IPC namespaces.
         let ready_of = |rt: &Rt, p: &PodUid| {
             rt.sandbox_statuses()
+                .expect("statuses")
                 .iter()
                 .find(|s| &s.spec.pod_uid == p)
                 .map(|s| s.state)
@@ -2668,7 +2704,7 @@ mod tests {
         )
         .unwrap();
         rt.sandbox_dirs.insert(plain.clone(), fd);
-        let st = rt.sandbox_statuses();
+        let st = rt.sandbox_statuses().expect("statuses");
         let state = |p: &PodUid| {
             st.iter()
                 .find(|s| &s.spec.pod_uid == p)
@@ -3669,6 +3705,7 @@ mod tests {
 
         let state = |rt: &Rt, p: &PodUid| {
             rt.sandbox_statuses()
+                .expect("statuses")
                 .iter()
                 .find(|s| &s.spec.pod_uid == p)
                 .map(|s| s.state)
@@ -3745,6 +3782,7 @@ mod tests {
 
     fn f340_state(rt: &Rt, pod: &PodUid) -> SandboxState {
         rt.sandbox_statuses()
+            .expect("statuses")
             .iter()
             .find(|s| &s.spec.pod_uid == pod)
             .map(|s| s.state)
@@ -3863,6 +3901,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// F340-5 (audit2): a pin check that fails for another reason than a
+    /// dead pin (here `EACCES`; in the field `EMFILE`, `ENOMEM`, …) proves
+    /// nothing about the sandbox: the list is a retryable `Unavailable`
+    /// error — never a `NotReady` that would get a possibly healthy sandbox
+    /// torn down — the sandbox stays journaled live, and a start in it fails
+    /// closed (retryable). Once the check can be made again the definite
+    /// verdict returns (plain-file pins: dead, `NotReady`).
+    #[test]
+    fn f340_inconclusive_pin_check_is_retryable_never_not_ready() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (mut rt, peer, dir, pod, _id) = f340_rebooted_rt("f340-eacces");
+        crate::bootmark::record(rt.journal.dir_fd(), F340_NEW_BOOT).unwrap();
+        crate::wire::send(&peer, &crate::wire::Msg::bare(crate::wire::Op::End), &[]).unwrap();
+        let run_fd = f340_run_fd(&dir);
+        rt.recover_in_boot(run_fd.as_fd(), Ok(F340_NEW_BOOT))
+            .unwrap();
+        let sb = rt.sandbox_path(&pod).unwrap();
+        let chmod = |mode: u32| {
+            for (ns, _) in launch::SANDBOX_NAMESPACES {
+                std::fs::set_permissions(sb.join(ns), std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+            }
+        };
+        chmod(0);
+        if std::fs::File::open(sb.join("net")).is_ok() {
+            eprintln!("skipped: this user reads mode-000 files (root): no EACCES to inject");
+            chmod(0o644);
+            return;
+        }
+        let (code, msg) = rt.sandbox_statuses().unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        assert!(msg.contains("could not be verified"), "{msg}");
+        assert!(!rt.journal.state().sandboxes[&pod].stopped, "not retired");
+        let fresh = ContainerId::new("rb-c3").unwrap();
+        rt.create_container(
+            ContainerSpec {
+                id: Some(fresh),
+                pod_uid: Some(pod.clone()),
+                argv: vec!["/bin/true".into()],
+                ..ContainerSpec::default()
+            },
+            Vec::new(),
+            api::API_VERSION_V3,
+        )
+        .unwrap();
+        std::fs::create_dir_all(&rt.cfg.cgroup_parent).unwrap();
+        let (code, msg) = rt.start_container(fresh).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        assert!(msg.contains("could not be verified"), "{msg}");
+        assert!(rt.live(&fresh).is_none(), "nothing launched");
+        chmod(0o644);
+        assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// F-340, default layout (run dir on tmpfs): after a reboot the run dir
     /// is fresh — an empty journal, no sandboxes, no mark. Recovery records
     /// this boot's mark and reports nothing; the kubelet sees no sandbox for
@@ -3879,7 +3973,7 @@ mod tests {
         let run_fd = f340_run_fd(&dir);
         rt.recover_in_boot(run_fd.as_fd(), Ok(F340_NEW_BOOT))
             .unwrap();
-        assert!(rt.sandbox_statuses().is_empty());
+        assert!(rt.sandbox_statuses().expect("statuses").is_empty());
         assert_eq!(
             crate::bootmark::check(rt.journal.dir_fd(), Ok(F340_NEW_BOOT)),
             crate::bootmark::BootCheck::Same
