@@ -1,0 +1,200 @@
+# DO NOT LAND: F-332 r8 branch-only verify. Slices: fmt + xtask + clippy -D warnings
+# (all targets) each; HEAD: nextest of the touched crates + the apiserver suite F-332
+# tests + MSRV; NC_A (r8 tests on r7b 8ed9c453) and NC_B (R6-2/R6-3 re-proofs on r6
+# 804cfc41) must FAIL each test for its intended reason.
+name: F-332 r8 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-f332-grace-overflow-r8-gha-verify*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_SHA: 59faf660bf8469df9100e49087e83d7332216720
+  NC_A: 2fa749d1b5ad9c76430bbf98cfad4de0448a81c6
+  NC_B: 376950265126e07e0184a9dc7357a5fb5d925eee
+  CRATES: -p rk-apiserver -p rk-controller-manager -p rk-api-batch
+
+jobs:
+  lint:
+    name: lint ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        sha:
+          - 5cfb5fd72ff7bf7b5691fdc0365db3c2bb475632
+          - 27c2272629d8aca9c87c3f631f46bac22d38e4f8
+          - afefa92b647f68bf0dd0b58e42cf19d84c7d47b3
+          - 59faf660bf8469df9100e49087e83d7332216720
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.sha }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: xtask lints
+        run: cargo xtask ci-fast
+      - name: clippy
+        run: cargo clippy --locked $CRATES --no-deps --all-targets -- -D warnings
+      - name: clippy (lib + bins)
+        run: cargo clippy --locked $CRATES --no-deps --lib --bins -- -D warnings
+
+  test-crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1 && ls /usr/share/zoneinfo/Pacific/Apia
+      - name: lib tests of the touched crates
+        run: cargo nextest run --locked --no-fail-fast $CRATES --lib
+      - name: the F-332 r8 tests by name
+        run: >-
+          cargo nextest run --locked --no-fail-fast $CRATES --lib
+          -E 'test(f332_) | test(next_steps_over_a_skipped_local_date) | test(rc16_saturated_then_shortened) | test(next_follows_go_dst_arithmetic) | test(lord_howe)'
+
+  apiserver-suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - name: build
+        run: cargo nextest run --locked -p rk-apiserver --test suite --no-run
+      - name: F-332 suite tests
+        run: cargo nextest run --locked --no-fail-fast -p rk-apiserver --test suite -E 'test(f332)'
+
+  nc-a-crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NC_A }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: build
+        run: cargo nextest run --locked $CRATES --lib --no-run
+      - name: R7-1, R7-2..5 tests on r7b behaviour
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast $CRATES --lib -E 'test(next_steps_over_a_skipped_local_date) | test(rc16_saturated_then_shortened_records_use_the_creation_fallback) | test(f332_r7_)' > nc.log 2>&1
+          rc=$?
+          set -e
+          echo "nextest rc=$rc"
+          grep -nE "^\s+(PASS|FAIL|TIMEOUT|SIGKILL) |panicked|assertion|left:|right:|thread '|not reconciled|no Job|made no progress" nc.log | head -150
+          test "$rc" -ne 0 || { echo "NEGATIVE CONTROL PASSED: tests do not catch it"; exit 1; }
+          expect_fail() { # <log> <test-name> <intended-reason regex>
+            grep -E "^\s+FAIL .*$2" "$1" || { echo "NC: $2 did not fail"; exit 1; }
+            grep -nE "$3" "$1" | head -5 || true
+            grep -qE "$3" "$1" || { echo "NC: $2 failed for another reason"; exit 1; }
+          }
+          expect_fail nc.log 'next_steps_over_a_skipped_local_date' 'Next made no progress across Pacific/Apia 2011-12-30'
+          expect_fail nc.log 'rc16_saturated_then_shortened_records_use_the_creation_fallback' 'assertion `left == right` failed'
+          expect_fail nc.log 'f332_r7_2_advancing_clock_with_a_binding_deadline_creates_the_job' 'no Job for 2026-04-01T00:00:00Z after 300 reconciles'
+          expect_fail nc.log 'f332_r7_3_schedule_edit_due_before_the_worker_runs_creates_the_job' 'no 13:00 Job: the schedule edit skipped the first activation'
+          expect_fail nc.log 'f332_r7_4_job_completion_coalesced_with_a_schedule_edit_updates_status' 'job_first=false: after [0-9]+ reconcile\(s\) the written status is None.*job_first=true: after [0-9]+ reconcile\(s\) the written status is None'
+
+  nc-a-suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NC_A }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - name: build
+        run: cargo nextest run --locked -p rk-apiserver --test suite --no-run
+      - name: R7-1 suite test on r7b behaviour
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rk-apiserver --test suite -E 'test(rc16_saturated_then_shortened_deletion_never_extends)' > nc.log 2>&1
+          rc=$?
+          set -e
+          echo "nextest rc=$rc"
+          grep -nE "^\s+(PASS|FAIL|TIMEOUT|SIGKILL) |panicked|assertion|left:|right:|thread '" nc.log | head -60
+          test "$rc" -ne 0 || { echo "NEGATIVE CONTROL PASSED"; exit 1; }
+          grep -E "^\s+FAIL .*rc16_saturated_then_shortened_deletion_never_extends" nc.log
+          grep -nE "DELETE 5" nc.log | head -5
+          grep -qE "DELETE 5" nc.log || { echo "NC: failed for another reason"; exit 1; }
+
+  nc-b:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NC_B }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: R6-2/R6-3 re-proofs on r6 behaviour
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rk-controller-manager --lib -E 'test(f332_r6_2_) | test(f332_r6_3_)' > nc.log 2>&1
+          rc=$?
+          set -e
+          echo "nextest rc=$rc"
+          grep -nE "^\s+(PASS|FAIL|TIMEOUT|SIGKILL) |panicked|assertion|left:|right:|thread '" nc.log | head -60
+          test "$rc" -ne 0 || { echo "NEGATIVE CONTROL PASSED"; exit 1; }
+          for t in f332_r6_2_constant_delay_catch_up_from_year_one f332_r6_3_leap_day_catch_up_from_year_one; do
+            grep -E "^\s+FAIL .*$t" nc.log || { echo "NC: $t did not fail"; exit 1; }
+          done
+          test "$(grep -cE 'too many schedule times to walk to the most recent one' nc.log)" -ge 2 || { echo "NC: not r6's walk error"; exit 1; }
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check of the touched crates
+        run: cargo check --locked $CRATES --all-targets
