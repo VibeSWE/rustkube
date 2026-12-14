@@ -102,7 +102,7 @@ jobs:
             uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_without_persistence \
             uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_with_persistence \
             uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_keep_data \
-            uninstall_cni::f322_r3_3_unresolvable_worker_settings_refuse_every_role \\
+            uninstall_cni::f322_r3_3_unresolvable_worker_settings_refuse_every_role \
             uninstall_cni::f322_r3_5_unreadable_record_rk_cni_tolerates_keeps_the_root; do
             if grep -qx "test $t ... FAILED" all.txt; then echo "FAILED as intended: $t"; else echo "NOT FAILED: $t"; bad=1; fi
           done
