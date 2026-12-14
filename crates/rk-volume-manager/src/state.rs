@@ -29,6 +29,9 @@ pub struct DesiredMount {
     pub pod_name: String,
     /// Pod namespace.
     pub pod_namespace: String,
+    /// Whether the pod's containers may be using the volume
+    /// ([`crate::RuntimeUse`]).
+    pub runtime_use: crate::types::RuntimeUse,
 }
 
 /// A volume some pod wants.
@@ -121,6 +124,7 @@ impl DesiredStateOfWorld {
                     fs_group_change_policy: pod.fs_group_change_policy,
                     pod_name: pod.name.clone(),
                     pod_namespace: pod.namespace.clone(),
+                    runtime_use: pod.runtime_use,
                 },
             );
             touched.push(key.clone());
@@ -230,6 +234,14 @@ pub struct ActualPodMount {
     /// re-processed is published again while it keeps counting as mounted
     /// (a failure keeps the mount and is retried).
     pub remount: bool,
+    /// A `pending` journal without `rkOwnershipOwed` found on a live target
+    /// at startup (rc17 audit2 RC16FC-05-I): an rc16 republish interrupted
+    /// mid-way (rc16 rewrote a live `complete` journal to `pending` before
+    /// every publish) or an rc16 first bind. Ambiguous: published again
+    /// without an ownership walk while the runtime shows the pod in use,
+    /// set up as a first bind (walk included) only when it shows no
+    /// sandbox, and held otherwise ([`crate::RuntimeUse`]).
+    pub legacy: bool,
 }
 
 /// An actual volume.
@@ -266,6 +278,12 @@ pub struct ActualVolume {
     /// is not durable yet (written by the volume's actor): the pod still
     /// counts as holding the volume until it is.
     pub retiring: BTreeSet<PodUid>,
+    /// Consumers proven departed (no longer assigned to this node, holding
+    /// no publication of this volume): still pinned while they are the
+    /// stage's last holders, so the stage (and every reservation of it) is
+    /// released only by its own successful unstage and cleanup, which
+    /// these pins no longer block (rc17 audit2 RC16FC-05-D).
+    pub departed: BTreeSet<PodUid>,
     /// Global state discovered at startup.
     pub reconstructed: bool,
     /// Last operation error.
@@ -288,6 +306,7 @@ impl ActualVolume {
             duplicates: BTreeMap::new(),
             consumers: BTreeSet::new(),
             retiring: BTreeSet::new(),
+            departed: BTreeSet::new(),
             reconstructed: false,
             last_error: None,
             failures: 0,

@@ -5,7 +5,7 @@
 //! | :--- | :--- | :--- | :--- |
 //! | `complete` | yes | `Staged` | `Publishing`, *recovered*: `NodePublishVolume` runs again (idempotent; the driver verifies the target is still its publication of this volume) with current secrets / publish context before `Published`; never an ownership walk, the journal stays `complete`, a failure keeps the mount |
 //! | `complete` | no | `Staging` (reboot: re-stage) | `Publishing` (reboot: re-publish) |
-//! | `pending` | yes | `Staged` (mountinfo proves it) | `Publishing` (local `fsGroup` + journal finalization still due) **and an unresolved hold** until it is `Published` or unmounted |
+//! | `pending` | yes | `Staged` (mountinfo proves it) | `Publishing` (local `fsGroup` + journal finalization still due) **and an unresolved hold** until it is `Published` or unmounted; without `rkOwnershipOwed` it is *legacy* (ambiguous: an interrupted rc16 republish or first bind), decided by the pod's runtime use and held while that is unknown |
 //! | `pending` | no | `Staging` | `Publishing` |
 //! | `tearingDown` | any | `Unstaging` | `Unpublishing` (a live mount is **also an unresolved hold**) |
 //! | missing / corrupt | yes (pod: at the target, the volume dir itself, or beneath it) | leaked, untouched | leaked, untouched, **and an unresolved hold** |
@@ -363,6 +363,10 @@ impl Ctx<'_> {
                 // re-published (and re-verified by its driver) before it
                 // counts as `Published`, without any ownership change.
                 let recovered = pod_state(j.state, mounted) == PodMountState::Published;
+                // rc17 audit2 RC16FC-05-I: a live `pending` journal that
+                // predates `rkOwnershipOwed` is ambiguous (see
+                // [`ActualPodMount::legacy`]).
+                let legacy = j.state == JournalState::Pending && mounted && !j.ownership_owed;
                 let state = if recovered {
                     self.report.published += 1;
                     PodMountState::Publishing
@@ -411,6 +415,7 @@ impl Ctx<'_> {
                         reconstructed: true,
                         recovered,
                         remount: false,
+                        legacy,
                     },
                 );
                 // Only a driver-confirmed publication attributes the live
@@ -468,6 +473,7 @@ impl Ctx<'_> {
                 reconstructed: true,
                 recovered: false,
                 remount: false,
+                legacy: false,
             },
         );
         self.report.builtin += 1;
