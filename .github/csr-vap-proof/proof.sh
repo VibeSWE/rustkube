@@ -457,7 +457,7 @@ YAML
     local rel=n/a; [ -n "${APP_MS[$i]:-}" ] && rel=$(( ${APP_MS[$i]} - CA_END * 1000 ))
     local sw; sw=$(echo "$ctl" | python3 -Ic 'import json,sys; v=json.load(sys.stdin)["status_ms"].get(sys.argv[1]); print(v[0] if v else "")' "rk-ce-$i")
     [ -n "$sw" ] && [ "$sw" -ge $(( CA_END * 1000 )) ] && viol+=("rk-ce-$i status write (issue/Failed) at CA+$(( sw - CA_END * 1000 )) ms")
-    if [ -s "$d/watched/rk-ce-$i.crt" ] && openssl x509 -inform DER -in "$d/watched/rk-ce-$i.crt" -out "$d/rk-ce-$i.crt" 2>/dev/null && j=$(py inspect "$d/rk-ce-$i.crt" 2>/dev/null); then
+    if [ -s "$d/watched/rk-ce-$i.crt" ] && { openssl x509 -in "$d/watched/rk-ce-$i.crt" -out "$d/rk-ce-$i.crt" 2>/dev/null || openssl x509 -inform DER -in "$d/watched/rk-ce-$i.crt" -out "$d/rk-ce-$i.crt" 2>/dev/null; } && j=$(py inspect "$d/rk-ce-$i.crt" 2>/dev/null); then
       local nb na; nb=$(echo "$j" | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["not_before"])'); na=$(echo "$j" | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["not_after"])')
       local at=$(( nb + 300 ))  # the signer backdates notBefore by 300 s
       issued+=("$i(approve${rel}ms,status-write${sw:+@$(( sw - CA_END * 1000 ))ms},notBefore+300@$(( at - CA_END ))s,notAfter$(( na - CA_END ))s)")
@@ -781,7 +781,9 @@ print("HOT" if hot else ("BACKOFF" if grows else ("FEW" if len(g) < 3 else "FLAT
   local cl=${post#*cert=}; cl=${cl%% conds=*}
   if [ -n "$cl" ] || [[ "$post" == *Failed* ]] || [ "${an%% *}" = HOT ] || [ "${an%% *}" = FLAT ]; then
     case_line st_csr_r9_malformed_stored_approved_never_signed_no_hotloop FAIL "$ws (want no certificate, no Failed, retries backing off from 200 ms, never a hot loop)"
-  elif [ "${an%% *}" = BACKOFF ] || { [ "${an%% *}" = FEW ] && python3 -Ic 'import sys; sys.exit(0 if float(sys.argv[1]) < 10 else 1)' "$cpus"; }; then
+  elif [ "$(echo "$an" | cut -d' ' -f2)" -lt 3 ]; then
+    case_line st_csr_r9_malformed_stored_approved_never_signed_no_hotloop FAIL "$ws (signer inactive: < 3 controller re-reads in 75 s, so 'never signed' is not shown; r9 run 49260287762 rc16 had 0)"
+  elif [ "${an%% *}" = BACKOFF ]; then
     case_line st_csr_r9_malformed_stored_approved_never_signed_no_hotloop PASS "$ws"
   else case_line st_csr_r9_malformed_stored_approved_never_signed_no_hotloop FAIL "$ws"; fi
   kill -TERM "$ps" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$ps" 2>/dev/null || break; sleep 1; done; kill -9 "$ps" 2>/dev/null; wait "$ps" 2>/dev/null
