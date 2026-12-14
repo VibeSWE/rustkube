@@ -2621,3 +2621,226 @@ async fn rc16fa_01_r3_kills_during_prepare_and_rc16_ring_recycle_keep_acked_writ
     assert!(lost.is_empty(), "acknowledged writes lost: {lost:?}");
     assert!(recycles >= 1, "no WAL slot recycled during the kill cycles: inconclusive");
 }
+
+// ---- Verification only (wal-proof r4, never lands): RC16FA-01 R3-3 on the first open of an rc16 (minor-0) ring. ----
+
+/// `(offset, len, epoch, seq, first_index, record_count)` of the chain frames of segment image `img` (segment epoch
+/// `epoch`): from block 1 while each frame is structurally valid, of that epoch, with a consecutive `seq`.
+fn walr4_chain(img: &[u8], epoch: u64) -> Vec<(usize, usize, u64, u64, u64, u32)> {
+    use rk_wal::frame::{BLOCK, peek_frame_len};
+    let le64 = |at: usize| u64::from_le_bytes(img[at..at + 8].try_into().unwrap());
+    let mut v: Vec<(usize, usize, u64, u64, u64, u32)> = Vec::new();
+    let mut off = BLOCK;
+    while let Some(flen) = img.get(off..).and_then(peek_frame_len) {
+        if img.get(off..off + flen).is_none() {
+            break;
+        }
+        let (e, seq, idx) = (le64(off + 8), le64(off + 16), le64(off + 24));
+        let rc = u32::from_le_bytes(img[off + 36..off + 40].try_into().unwrap());
+        if e != epoch || v.last().is_some_and(|f| f.3 + 1 != seq) {
+            break;
+        }
+        v.push((off, flen, e, seq, idx, rc));
+        off += flen;
+    }
+    v
+}
+
+/// Starts `bin` on `data_dir` (the suite's WAL flags) and waits up to 60 s for it to exit by itself. `None` when it was
+/// still running (then killed). Returns the exit status, stdout and stderr.
+async fn walr4_start_expect_exit(
+    bin: &std::path::Path,
+    data_dir: &std::path::Path,
+    node: &str,
+) -> (Option<std::process::ExitStatus>, String, String) {
+    let mut child = std::process::Command::new(bin)
+        .args([
+            "server",
+            "--single-node",
+            "--fake-runtime",
+            "--no-metrics",
+            "--no-proxy",
+            "--bind-addr=127.0.0.1:0",
+            "--advertise-host=127.0.0.1",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+            "--wal-segment-mib=4",
+            "--wal-slots=4",
+        ])
+        .arg(format!("--node-name={node}"))
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break Some(st);
+        }
+        if Instant::now() >= deadline {
+            let _ignored = child.kill();
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let out = child.wait_with_output().unwrap();
+    (
+        status,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// rc16 (`RK_WAL_RC16_BIN`) writes six ConfigMaps into a fresh dir (minor-0 headers) and is SIGKILLed. At the live tail
+/// of the newest segment the harness plants what a torn rc16 write over a recycled, never-zeroed slot leaves when the
+/// write's header sector never landed: a previous life's CRC-valid frame (older epoch). It also plants a CRC-valid
+/// frame image of the CURRENT epoch with `seq` = the next expected seq: 16 blocks after the tail (inside one frame cap,
+/// 1 MiB for 4 MiB v2 segments: a frame copy inside the torn write's own payload, not evidence) or one block past one
+/// frame cap (`beyond_cap`: a later durable write, so the stop is damage). Then the binary under test opens the dir
+/// (the upgrade).
+async fn rc16fa_01_r4_minor0_case(beyond_cap: bool) {
+    use rk_wal::frame::{BLOCK, FRAME_HEADER_LEN, LEGACY_MAX_FRAME_BYTES, encode_frame};
+    const CAP: usize = LEGACY_MAX_FRAME_BYTES; // frame cap of a v2 segment (min(max_frame_len(4 MiB), 1 MiB))
+    const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    let (bin, old) = walr3_bins();
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let wal_dir = store_dir.join("wal");
+    let b = SpawnedSingleNode::start(&old, data_dir, "walm0-node").await;
+    assert!(b.banner.contains("ready in"), "rc16 first boot: {}", b.banner);
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let ca = kc.ca_cert_pem.as_str();
+    for i in 1..=6 {
+        let (code, body) = raw_https_post_json(b.api_addr, CMS, ca, admin, &walr3_cm(&format!("walm0-cm-{i}"), "bTA=")).await;
+        assert_eq!(code, 201, "rc16 create walm0-cm-{i}: {body}");
+    }
+    drop(b); // SIGKILL: the rc16 ring as a crash leaves it
+    let (seg_path, epoch, slot, minor) = walr3_headers(&wal_dir)
+        .into_iter()
+        .max_by_key(|h| h.1)
+        .expect("an active WAL segment");
+    assert_eq!(minor, 0, "rc16 writes minor-0 segment headers (slot {slot} epoch {epoch})");
+    let mut img = std::fs::read(&seg_path).unwrap();
+    let seg_len = img.len();
+    let chain = walr4_chain(&img, epoch);
+    let &(lo, ll, _, lseq, lidx, lrc) = chain.last().expect("frames in the newest segment");
+    let needle = b"walm0-cm-6";
+    assert!(
+        chain.iter().any(|f| img[f.0..f.0 + f.1].windows(needle.len()).any(|w| w == needle)),
+        "cm-6 is durable in the newest segment"
+    );
+    let s = lo + ll; // the live tail: where the in-flight write would have started
+    let (next_seq, next_index) = (lseq + 1, lidx + u64::from(lrc));
+    let src = *chain.iter().min_by_key(|f| f.1).unwrap();
+    let plen = u32::from_le_bytes(img[src.0 + 32..src.0 + 36].try_into().unwrap()) as usize;
+    let payload = img[src.0 + FRAME_HEADER_LEN..src.0 + FRAME_HEADER_LEN + plen].to_vec();
+    let frame_of = |e: u64, seq: u64, idx: u64| -> Vec<u8> {
+        let mut out = vec![0u8; payload.len() + FRAME_HEADER_LEN + BLOCK];
+        let n = encode_frame(&mut out, e, seq, idx, src.5, &payload).expect("frame image");
+        out.truncate(n);
+        out
+    };
+    let prev_epoch = epoch.saturating_sub(1);
+    let stale = frame_of(prev_epoch, lseq.saturating_sub(3), lidx.saturating_sub(3));
+    let succ = frame_of(epoch, next_seq, next_index);
+    let succ_at = if beyond_cap { s + CAP + BLOCK } else { s + 16 * BLOCK };
+    // within-cap case: another previous-life frame one block past one frame cap, to show recovery leaves bytes beyond
+    // one cap alone (a previous life's frame is never evidence)
+    let far_at = s + CAP + BLOCK;
+    let far = frame_of(prev_epoch, lseq.saturating_sub(2), lidx.saturating_sub(2));
+    let need = if beyond_cap { succ_at + succ.len() } else { far_at + far.len() };
+    assert!(need <= seg_len, "setup: segment of {seg_len} bytes has no room for the plant up to {need} (tail {s})");
+    assert!(stale.len() <= 16 * BLOCK, "setup: the stale frame ({} bytes) overlaps the image", stale.len());
+    img[s..s + stale.len()].copy_from_slice(&stale);
+    img[succ_at..succ_at + succ.len()].copy_from_slice(&succ);
+    if !beyond_cap {
+        img[far_at..far_at + far.len()].copy_from_slice(&far);
+    }
+    std::fs::write(&seg_path, &img).unwrap();
+    let planted = format!(
+        "slot {slot} epoch {epoch} minor 0, tail {s} (last frame seq {lseq} index {lidx}+{lrc}); previous-life frame epoch {prev_epoch} len {} at the tail; current-epoch seq {next_seq} index {next_index} image len {} at tail+{} ({}); segment {seg_len} bytes",
+        stale.len(),
+        succ.len(),
+        succ_at - s,
+        if beyond_cap { "one block past one frame cap" } else { "inside one frame cap" }
+    );
+    if beyond_cap {
+        let tree_before = snapshot_tree_sha256(&store_dir);
+        let (status, stdout, stderr) = walr4_start_expect_exit(&bin, data_dir, "walm0-node").await;
+        let refused = status.is_some_and(|st| !st.success());
+        println!(
+            "R4 MINOR0 BEYOND: refused={refused} exit {status:?}; {planted}; corrupt line: {}",
+            stderr.lines().find(|l| l.contains("rk-wal corrupt")).unwrap_or("none")
+        );
+        assert!(status.is_some(), "server kept running over a current-epoch successor beyond one frame cap\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(refused, "startup must fail\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(!stdout.contains(" api=https://"), "a refused start never reaches ready: {stdout}");
+        let seg_name = format!("seg-{slot:04}.wal");
+        assert!(
+            stderr.contains("rk-wal corrupt") && stderr.contains(&seg_name),
+            "expected a damage refusal naming {seg_name}:\n{stderr}"
+        );
+        assert_eq!(snapshot_tree_sha256(&store_dir), tree_before, "a refused start modifies nothing in store/");
+        return;
+    }
+    let b = SpawnedSingleNode::start(&bin, data_dir, "walm0-node").await;
+    assert!(b.banner.contains("ready in"), "the upgrade must open the rc16 dir: {}", b.banner);
+    let mut bad = Vec::new();
+    for i in 1..=6 {
+        let (code, _) = raw_https_get(b.api_addr, &format!("{CMS}/walm0-cm-{i}"), ca, admin).await;
+        if code != 200 {
+            bad.push(format!("cm-{i}:{code}"));
+        }
+    }
+    let (code_new, body_new) = raw_https_post_json(b.api_addr, CMS, ca, admin, &walr3_cm("walm0-after-upgrade", "eA==")).await;
+    b.stop_gracefully().await;
+    // where the first post-upgrade frame (seq next_seq) landed: (slot, offset, epoch)
+    let mut landed = Vec::new();
+    for (path, e, sl, _) in walr3_headers(&wal_dir) {
+        let im = std::fs::read(&path).unwrap();
+        if let Some(f) = walr4_chain(&im, e).into_iter().find(|f| f.3 == next_seq) {
+            landed.push((sl, f.0, f.2));
+        }
+    }
+    let at_tail = landed.len() == 1
+        && landed.iter().all(|&(sl, off, e)| (sl == slot && off == s) || (sl != slot && off == BLOCK && e > epoch));
+    let after = std::fs::read(&seg_path).unwrap();
+    let wend = walr4_chain(&after, epoch).last().map_or(s, |f| f.0 + f.1).max(s);
+    let from = wend.max(s + CAP);
+    let changed = |a: usize, z: usize| (a..z.min(after.len())).filter(|&i| after[i] != img[i]).count();
+    let (win_changed, beyond_changed) = (changed(s, s + CAP), changed(from, seg_len));
+    println!(
+        "R4 MINOR0 STALE: result first open: missing {bad:?}; new write -> {code_new}; first post-upgrade frame (slot, offset, epoch) {landed:?}, at the tail: {at_tail}; post-upgrade frames end {wend}; bytes changed in [tail, tail+cap) {win_changed}, in [{from}, end) {beyond_changed}; {planted}"
+    );
+    assert!(bad.is_empty(), "acknowledged objects missing after the upgrade: {bad:?}");
+    assert_eq!(code_new, 201, "the upgraded store accepts writes: {body_new}");
+    assert!(at_tail, "truncation must be at the live tail {s}: first post-upgrade frame {landed:?}");
+    assert_eq!(beyond_changed, 0, "recovery must not touch bytes beyond one frame cap of the tail (from {from})");
+    let b = SpawnedSingleNode::start(&bin, data_dir, "walm0-node").await;
+    assert!(b.banner.contains("ready in"), "restart after the upgrade must replay: {}", b.banner);
+    let mut bad2 = Vec::new();
+    for name in (1..=6).map(|i| format!("walm0-cm-{i}")).chain(std::iter::once("walm0-after-upgrade".to_owned())) {
+        let (code, _) = raw_https_get(b.api_addr, &format!("{CMS}/{name}"), ca, admin).await;
+        if code != 200 {
+            bad2.push(format!("{name}:{code}"));
+        }
+    }
+    println!("R4 MINOR0 STALE: replay after a second restart: missing {bad2:?}");
+    b.stop_gracefully().await;
+    assert!(bad2.is_empty(), "objects missing after the post-upgrade restart: {bad2:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r4_upgrade_minor0_stale_prev_life_header_truncates_within_cap() {
+    rc16fa_01_r4_minor0_case(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r4_upgrade_minor0_successor_beyond_cap_refuses() {
+    rc16fa_01_r4_minor0_case(true).await;
+}

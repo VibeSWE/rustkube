@@ -5,7 +5,7 @@
 name: wal-proof
 on:
   push:
-    branches: ["t3/wal-proof-gha", "t3/wal-proof-gha-r2", "t3/wal-proof-gha-r3"]
+    branches: ["t3/wal-proof-gha", "t3/wal-proof-gha-r2", "t3/wal-proof-gha-r3", "t3/wal-proof-gha-r4"]
 permissions:
   contents: read
 concurrency:
@@ -121,7 +121,7 @@ jobs:
               cargo test --locked -p rustkube-server-single --test suite -- --exact "$t" --nocapture --test-threads=1 > "../out/${t##*::}.log" 2>&1
             rc=$?
             ran=$(grep -E '^test result:' "../out/${t##*::}.log" | grep -cE '(1 passed; 0 failed|0 passed; 1 failed)')   # --nocapture splits the "test X ... ok" line
-            why=$(grep -m1 -E "UPGRADE: rc16 after|KILLS: [0-9]|R2-2:|R2-1 shape|panicked at|RESIDUAL|R2 |startup must fail|kept running|expected an interior|modifies nothing" "../out/${t##*::}.log" | cut -c1-260)
+            why=$(grep -m1 -E "R4 MINOR0 [A-Z]+: (result|refused)|UPGRADE: rc16 after|KILLS: [0-9]|R2-2:|R2-1 shape|panicked at|RESIDUAL|R2 |startup must fail|kept running|expected an interior|modifies nothing" "../out/${t##*::}.log" | cut -c1-260)
             if [ "$ran" -ne 1 ]; then v=NOT_RUN; elif [ $rc -eq 0 ]; then v=PASS; else v=FAIL; fi
             echo "CASE ${t##*::} $v rc=$rc ${why}" | tee -a ../out/cases.txt
           done
@@ -228,11 +228,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out; lscpu | grep -E 'Model name|^CPU\(s\)' | tee out/runner.txt; df -h /var/tmp | tee -a out/runner.txt
-          sudo python3 -I wf/.github/wal-proof/bench.py "$PWD/out/bench.json" tip=/opt/rkb-tip/rustkube-server-single pos=/opt/rkb-pos/rustkube-server-single 2>&1 | tee out/bench.log
+          sudo ROUNDS=5 python3 -I wf/.github/wal-proof/bench.py "$PWD/out/bench.json" tip=/opt/rkb-tip/rustkube-server-single pos=/opt/rkb-pos/rustkube-server-single 2>&1 | tee out/bench.log
           sudo chown -R "$(id -u)" out
-          python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]))
-          print("| scenario | tip p50/p99 ms | r3 p50/p99 ms | p99 delta (all requests) | median-round p99 delta |"); print("|---|---|---|---|---|")
-          [print(f"| {k} | {v[\"tip\"][\"p50_ms\"]}/{v[\"tip\"][\"p99_ms\"]} | {v[\"pos\"][\"p50_ms\"]}/{v[\"pos\"][\"p99_ms\"]} | {v[\"p99_delta_pct\"]}% | {v[\"median_round_p99_delta_pct\"]}% |") for k, v in d["scenarios"].items()]' out/bench.json >> "$GITHUB_STEP_SUMMARY"
+          python3 -I - out/bench.json >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          print("| scenario | tip p50/p99 ms | pos p50/p99 ms | p99 delta (all requests) | median-round p99 delta | round p99s tip / pos |")
+          print("|---|---|---|---|---|---|")
+          for k, v in d["scenarios"].items():
+              t, p = v["tip"], v["pos"]
+              print("| %s | %s/%s | %s/%s | %s%% | %s%% | %s / %s |" % (k, t["p50_ms"], t["p99_ms"], p["p50_ms"], p["p99_ms"], v["p99_delta_pct"], v["median_round_p99_delta_pct"], t["round_p99_ms"], p["round_p99_ms"]))
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
