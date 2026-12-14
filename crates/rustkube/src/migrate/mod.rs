@@ -80,7 +80,9 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 its rk-import.pending marker (and the manifest it placed);
                                 never replaces a store or any other content (move DIR
                                 aside or pass a fresh --data-dir); refused while busy
-      --skip-rejects            import even when some keys are rejected (default: refuse)
+      --skip-rejects            import even when some keys are rejected (default: refuse);
+                                never overrides mandatory rejects or PersistentVolume
+                                adoption failures
       --node-name NODE          the node this import runs on: an exported RustKube volume
                                 (rustkube.io/exported-local-pv) pinned to NODE must exist
                                 here as a directory; one pinned to another node (every
@@ -346,13 +348,19 @@ pub fn import(
         );
         return Err((e, Some(Box::new(outcome))));
     }
-    if !outcome.plan.report.pv_adoption_issues.is_empty() && (opts.precheck || !opts.skip_rejects) {
+    // RC16FA-10: never overridable. A PV that failed the guard (a
+    // non-local-path hostPath, a Delete reclaim, a missing or unverifiable
+    // exported directory) would be served as stored: a `DirectoryOrCreate`
+    // source missing on its node becomes an empty directory under a bound
+    // workload. `--skip-rejects` does not apply.
+    if !outcome.plan.report.pv_adoption_issues.is_empty() {
         let n = outcome.plan.report.pv_adoption_issues.len();
         let e = Error::new(
             ErrorKind::Rejected,
             format!(
                 "{n} PersistentVolume(s) failed local-path adoption precheck (must be Retain and \
-                 adoptable before cutover); nothing was written"
+                 adoptable before cutover; --skip-rejects cannot override this: fix or remove \
+                 them in the source); nothing was written"
             ),
         );
         return Err((e, Some(Box::new(outcome))));
