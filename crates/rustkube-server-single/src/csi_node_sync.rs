@@ -516,6 +516,23 @@ impl<C> CsiNodeSync<C>
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
+    /// RC16FA-09 / RC16FC-01: sync for a joined worker (`rustkube agent`)
+    /// through its OWN API client, which authenticates as
+    /// `system:node:<node>` (the agent's kubelet credential): the Node
+    /// authorizer and `NodeRestriction` confine every write to this node's
+    /// `CSINode`, exactly as for the loopback's request-context identity.
+    /// Never pass a client holding broader credentials.
+    ///
+    /// # Errors
+    /// `node` is not a valid identity component.
+    pub fn for_node_client(
+        client: C,
+        node: &str,
+        registry: CsiPluginRegistry,
+    ) -> Result<Self, String> {
+        Self::new(client, node, registry)
+    }
+
     /// Sync through `client`, which must take the caller identity from the
     /// request context (see [`CsiNodeSync::for_loopback`]); crate-internal
     /// so tests can wrap the loopback.
