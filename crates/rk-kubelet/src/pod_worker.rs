@@ -327,6 +327,11 @@ struct Prior {
     /// corrupt: its last attempt may have completed, so it is not run again
     /// unless `restartPolicy: Always` ([`crate::prior_checkpoint`]).
     held: bool,
+    /// F-330: rebuilt from this kubelet's report of a missing running
+    /// container, whose `restartCount` already counted the restart (upstream
+    /// `kubelet_pods.go:2660-2676`): reported as `attempt + 1` until the
+    /// replacement starts. Never persisted (nor are `from_status` priors).
+    counted: bool,
 }
 
 /// F-340: the `lastState.terminated` published for container `name` while
@@ -4676,6 +4681,7 @@ impl<E: KubeletEnv> Worker<E> {
                         published: None,
                         from_status: false,
                         held: false,
+                        counted: false,
                     },
                 );
             }
@@ -4747,6 +4753,7 @@ impl<E: KubeletEnv> Worker<E> {
                     published: None,
                     from_status: r.held,
                     held: r.held,
+                    counted: false,
                 },
             );
         }
@@ -4802,9 +4809,25 @@ impl<E: KubeletEnv> Worker<E> {
             .iter()
             .chain(&pod.status.container_statuses)
             .chain(&pod.status.ephemeral_container_statuses);
+        // F-330 (upstream `kubelet_pods.go:2763-2775`): once a regular
+        // container was created, a regular init container the runtime lost
+        // is inferred completed by the status builder, never a lost
+        // (`255` / `Unknown`) failed initialization.
+        let app_created = app_containers(&pod)
+            .iter()
+            .any(|c| groups.get(&c.name).is_some_and(|g| g.current.is_some()));
+        let inferred_complete = |name: &str| {
+            app_created
+                && pod
+                    .spec
+                    .init_containers
+                    .iter()
+                    .any(|c| c.name == name && !crate::status::is_sidecar(c))
+        };
         for ps in published {
             let name = &ps.name;
             if groups.get(name).is_some_and(|g| g.current.is_some())
+                || inferred_complete(name)
                 || self.st.prior.contains_key(name)
                 || !self.st.prior_checked.insert(name.clone())
                 || (find_spec(&pod, name).is_none() && ephemeral_field_path(&pod, name).is_none())
@@ -4836,7 +4859,19 @@ impl<E: KubeletEnv> Worker<E> {
             } else {
                 continue;
             };
-            let rc = u32::try_from(ps.restart_count).unwrap_or(0);
+            // F-330: a running container reported missing (upstream
+            // `kubelet_pods.go:2660-2676`, this kubelet's own corrected
+            // status) already had its restart counted (`restartCount += 1`
+            // unless deleting): the lost attempt is `restartCount - 1`.
+            let counted = ps.state.terminated.is_none()
+                && pod.metadata.deletion_timestamp.is_none()
+                && ps.last_state.terminated.as_deref().is_some_and(|t| {
+                    t.reason == crate::status::REASON_STATUS_UNKNOWN
+                        && t.message == crate::status::MESSAGE_MISSING_WAS_RUNNING
+                });
+            let rc = u32::try_from(ps.restart_count)
+                .unwrap_or(0)
+                .saturating_sub(u32::from(counted));
             let next = self.first_attempt(name).await.max(rc.saturating_add(1));
             let id = ps
                 .container_id
@@ -4860,6 +4895,7 @@ impl<E: KubeletEnv> Worker<E> {
                     published: verbatim,
                     from_status: true,
                     held: false,
+                    counted,
                 },
             );
         }
@@ -5870,12 +5906,14 @@ impl<E: KubeletEnv> Worker<E> {
         // A termination rebuilt from the published status has no message to
         // read back (the published one is carried verbatim).
         let (mut quiet_current, mut quiet_previous) = (false, false);
+        let mut restart_counted = false;
         let cur = inc.current.as_ref().map(|x| (x.attempt, x.id.clone()));
         match (cur, self.st.prior.get(&c.name)) {
             (None, Some(p)) => {
                 inc.current = Some(p.info.clone());
                 current_carried.clone_from(&p.published);
                 quiet_current = p.from_status;
+                restart_counted = p.counted;
             }
             (Some((attempt, _)), Some(p)) if inc.previous.is_none() && p.info.attempt < attempt => {
                 inc.previous = Some(p.info.clone());
@@ -5978,6 +6016,7 @@ impl<E: KubeletEnv> Worker<E> {
             ready,
             image_id: self.image_id(c).await,
             restart_pending,
+            restart_counted,
             supports_recursive_read_only: self.supports_recursive_read_only(),
         }
     }
