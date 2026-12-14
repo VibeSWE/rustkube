@@ -43,7 +43,7 @@
 #                                        adopted rustkube-anchor is SIGKILLed after "runtime ready", before readiness:
 #                                        the start aborts and the table is gone
 set -euo pipefail
-B=$1; O=$2; B2=${3:-$1}
+B=$1; O=$2; B2=${3:-$1}; B16=${4:-$1}   # <rc16-bin-dir>: the rollback target bytes (R4-5)
 mkdir -p "$O"; : >"$O/cases.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd); H=$REPO/tools/two-node-cluster
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/dp.log"; }
@@ -51,16 +51,16 @@ case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 SSHO=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15)
 on() { local n=$1; shift; ssh "${SSHO[@]}" "$n" "$@"; }
-P=/opt/rk-dp/bin; P2=/opt/rk-dp/bin2; C=/opt/rk-dp/cni; K=/opt/rk-dp/kubectl; T=/var/tmp/rkdp
+P=/opt/rk-dp/bin; P2=/opt/rk-dp/bin2; P16=/opt/rk-dp/bin16; C=/opt/rk-dp/cni; K=/opt/rk-dp/kubectl; T=/var/tmp/rkdp
 BUSY="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 
 log "[0] stage $(sha256sum "$B/rustkube" | cut -c1-16) (upgrade bytes $(sha256sum "$B2/rustkube" | cut -c1-16)) on rkA, rkB"
-tar -C "$B" -czf "$O/.b1.tgz" . ; tar -C "$B2" -czf "$O/.b2.tgz" .
+tar -C "$B" -czf "$O/.b1.tgz" . ; tar -C "$B2" -czf "$O/.b2.tgz" . ; tar -C "$B16" -czf "$O/.b16.tgz" .
 for n in rkA rkB; do
-  scp -q "${SSHO[@]}" "$O/.b1.tgz" "$O/.b2.tgz" "$H/two_node_cluster.py" "$HERE/node_helper.py" "$HERE/udp_flow.py" "$n:/var/tmp/" || die "scp $n"
-  on "$n" "set -e; sudo -n rm -rf /opt/rk-dp $T; sudo -n mkdir -p $P $P2 $C $T
-    sudo -n tar -xzf /var/tmp/.b1.tgz -C $P; sudo -n tar -xzf /var/tmp/.b2.tgz -C $P2; sudo -n chown -R root:root /opt/rk-dp
-    (cd $P && sha256sum -c --quiet SHA256SUMS); (cd $P2 && sha256sum -c --quiet SHA256SUMS)
+  scp -q "${SSHO[@]}" "$O/.b1.tgz" "$O/.b2.tgz" "$O/.b16.tgz" "$H/two_node_cluster.py" "$HERE/node_helper.py" "$HERE/udp_flow.py" "$n:/var/tmp/" || die "scp $n"
+  on "$n" "set -e; sudo -n rm -rf /opt/rk-dp $T; sudo -n mkdir -p $P $P2 $P16 $C $T
+    sudo -n tar -xzf /var/tmp/.b1.tgz -C $P; sudo -n tar -xzf /var/tmp/.b2.tgz -C $P2; sudo -n tar -xzf /var/tmp/.b16.tgz -C $P16; sudo -n chown -R root:root /opt/rk-dp
+    (cd $P && sha256sum -c --quiet SHA256SUMS); (cd $P2 && sha256sum -c --quiet SHA256SUMS); (cd $P16 && sha256sum -c --quiet SHA256SUMS)
     sudo -n cp /var/tmp/two_node_cluster.py /var/tmp/node_helper.py /var/tmp/udp_flow.py $T/
     f() { curl -fsSL --retry 3 -o \"\$3\" \"\$1\" && echo \"\$2  \$3\" | sha256sum -c --quiet -; }
     f https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl 9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c /var/tmp/kubectl
@@ -433,6 +433,216 @@ helper stop server >/dev/null 2>&1 || true; unplant || true
 helper start server "${DROP[@]}" >>"$O/dp.log"; ready_all || log "server not ready after the degraded cases"
 for _ in $(seq 1 150); do n=$(date +%s); read -r oa fa < <(counts a $((n-10)) "$n"); [ "$oa" -ge 20 ] && [ "$fa" -eq 0 ] && break; sleep 2; done
 
+log "[4i] r5: UDP conntrack reconciled like upstream CleanStaleEntries, on the real kernel (RC16FC-07-R4-1..5)"
+on rkB "command -v conntrack >/dev/null || sudo -n apt-get install -y -q conntrack >/dev/null" || true
+BIP=$WKIP
+ctlog_start() { on rkB "sudo -n rm -f /var/tmp/rkdp-ct-$1.log; sudo -n setsid stdbuf -oL conntrack -E -e DESTROY -o timestamp ${2:-} >/var/tmp/rkdp-ct-$1.log 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkdp-ct-$1.pid >/dev/null"; }
+ctlog_stop() { on rkB "sudo -n kill \$(cat /var/tmp/rkdp-ct-$1.pid) 2>/dev/null; sleep 1; cat /var/tmp/rkdp-ct-$1.log" >"$O/conntrack-$1.log" 2>&1 || true; }
+flow_start() { on rkB "sudo -n rm -f /var/tmp/rkdp-f$1.log; sudo -n setsid python3 $T/udp_flow.py $2 $1 loop ${3:-5353} >/var/tmp/rkdp-f$1.log 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkdp-f$1.pid >/dev/null"; }
+flow_stop() { on rkB "sudo -n kill \$(cat /var/tmp/rkdp-f$1.pid) 2>/dev/null; cat /var/tmp/rkdp-f$1.log" >"$O/udp-flow-$1.log" 2>&1 || true; }
+destroys() { # log sport [from to] -> DESTROY lines for that source port inside [from, to] (conntrack -o timestamp: [epoch.usec])
+  awk -v sp="sport=$2 " -v a="${3:-0}" -v b="${4:-9999999999}" 'index($0, sp) {t=$1; gsub(/[][]/, "", t); if (t + 0 >= a && t + 0 <= b) n++} END {print n + 0}' "$O/conntrack-$1.log"; }
+answers() { # sport want from to -> "want other noanswer"
+  awk -v w="$2" -v a="$3" -v b="$4" '$1>=a && $1<=b {if ($2==w) x++; else if ($2=="T") t++; else o++} END {print x + 0, o + 0, t + 0}' "$O/udp-flow-$1.log"; }
+translated() { # sport -> conntrack entries of that UDP source port whose reply source differs from the original destination
+  on rkB "sudo -n conntrack -L -p udp --orig-port-src $1 2>/dev/null" | awk '{n=0; for (i=1;i<=NF;i++) if ($i ~ /^dst=/ && !d) d=substr($i,5); else if ($i ~ /^src=/) {n++; if (n==2) r=substr($i,5)}; if (d && r && d!=r) c++; d=""; r=""} END {print c + 0}'; }
+podip() { k get pod "$1" -n rkdp -o 'jsonpath={.status.podIP}' 2>/dev/null; }
+ka <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-dn, namespace: rkdp}
+spec: {selector: {app: rkdp-dn}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-wd, namespace: rkdp}
+spec: {selector: {app: rkdp-wd}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: dn-x, namespace: rkdp, labels: {app: rkdp-dn}}
+spec:
+  nodeName: $CP
+  terminationGracePeriodSeconds: 400
+  containers: [{name: c, image: $BUSY, command: ["sh", "-c", "touch /tmp/ready; exec udpsvd 0 5353 echo dn-x"], readinessProbe: {exec: {command: ["test", "-f", "/tmp/ready"]}, periodSeconds: 1, failureThreshold: 1}, lifecycle: {preStop: {exec: {command: ["sleep", "300"]}}}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: wd-x, namespace: rkdp, labels: {app: rkdp-wd}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "wd-x"]}]}
+EOF
+for _ in $(seq 1 90); do [ "$(eps rkdp-dn)" = dn-x ] && [ "$(eps rkdp-wd)" = wd-x ] && break; sleep 2; done
+DNIP=$(k get svc rkdp-dn -n rkdp -o 'jsonpath={.spec.clusterIP}'); WDIP=$(k get svc rkdp-wd -n rkdp -o 'jsonpath={.spec.clusterIP}')
+dn_cond() { k get endpointslices -n rkdp -l kubernetes.io/service-name=rkdp-dn -o 'jsonpath={.items[*].endpoints[*].conditions.serving}/{.items[*].endpoints[*].conditions.terminating}' 2>/dev/null; }
+
+draining_nonserving_case() { # R4-1: a draining (serving) endpoint keeps its flow; once it stops serving, without any restart, the flow goes
+  local p tdel tns tend c=""
+  p=$(on rkB "python3 $T/udp_flow.py $DNIP 40050 once" 2>&1 | tail -1)
+  [ "$p" = dn-x ] || { case_line udp_draining_nonserving_evicted FAIL "setup: probe to $DNIP answered '$p'"; return; }
+  ctlog_start dn "-p udp"; flow_start 40050 "$DNIP"; sleep 6
+  k delete pod -n rkdp dn-x --wait=false >/dev/null
+  for _ in $(seq 1 40); do c=$(dn_cond); [ "$c" = "true/true" ] && break; sleep 1; done; tdel=$(date +%s); sleep 15
+  k exec -n rkdp dn-x -- rm -f /tmp/ready >/dev/null 2>&1 || true
+  for _ in $(seq 1 40); do c=$(dn_cond); [ "${c%%/*}" = false ] && break; sleep 1; done; tns=$(date +%s); sleep 20; tend=$(date +%s)
+  ctlog_stop dn; flow_stop 40050
+  local db da x o t; db=$(destroys dn 40050 "$tdel" "$tns"); da=$(destroys dn 40050 "$tns" "$tend"); read -r x o t < <(answers 40050 dn-x $((tdel + 1)) "$tns")
+  local why="flow 40050 -> $DNIP:5353: draining (serving/terminating true/true) $((tns - tdel)) s: DESTROY $db, answers dn-x=$x other=$o none=$t; then non-serving (conditions now $c): DESTROY within $((tend - tns)) s: $da"
+  if [ "$db" -eq 0 ] && [ "$x" -ge 10 ] && [ "$t" -eq 0 ] && [ "${c%%/*}" = false ] && [ "$da" -ge 1 ]; then case_line udp_draining_nonserving_evicted PASS "$why"
+  else case_line udp_draining_nonserving_evicted FAIL "$why"; fi
+  k delete pod -n rkdp dn-x --grace-period=0 --force >/dev/null 2>&1 || true
+}
+draining_nonserving_case || true
+
+withdrawn_case() { # R4: an endpoint address withdrawn (no restart) loses its flow; restored, the flow answers from it again
+  local p twd trs tend
+  p=$(on rkB "python3 $T/udp_flow.py $WDIP 40060 once" 2>&1 | tail -1)
+  [ "$p" = wd-x ] || { case_line udp_withdrawn_restored FAIL "setup: probe to $WDIP answered '$p'"; return; }
+  ctlog_start wd "-p udp"; flow_start 40060 "$WDIP"; sleep 6
+  k label pod -n rkdp wd-x app=rkdp-wd-off --overwrite >/dev/null
+  for _ in $(seq 1 30); do [ -z "$(eps rkdp-wd)" ] && break; sleep 1; done; twd=$(date +%s); sleep 15
+  k label pod -n rkdp wd-x app=rkdp-wd --overwrite >/dev/null
+  for _ in $(seq 1 30); do [ "$(eps rkdp-wd)" = wd-x ] && break; sleep 1; done; trs=$(date +%s); sleep 20; tend=$(date +%s)
+  ctlog_stop wd; flow_stop 40060
+  local dw x o t lx lo lt; dw=$(destroys wd 40060 $((twd - 2)) "$trs"); read -r x o t < <(answers 40060 wd-x $((twd + 5)) "$trs"); read -r lx lo lt < <(answers 40060 wd-x $((tend - 10)) "$tend")
+  local why="flow 40060 -> $WDIP:5353: address withdrawn: DESTROY $dw, answers wd-x while withdrawn (from +5 s) $x; restored: last 10 s wd-x=$lx other=$lo none=$lt"
+  if [ "$dw" -ge 1 ] && [ "$x" -eq 0 ] && [ "$lx" -ge 5 ] && [ "$lo" -eq 0 ]; then case_line udp_withdrawn_restored PASS "$why"; else case_line udp_withdrawn_restored FAIL "$why"; fi
+}
+withdrawn_case || true
+
+E2=10.77.0.203
+dup_owner_case() { # R4-2: two Services claim one external IP:port: the dataplane owner's flow survives a reconcile, the other's entry goes
+  ka <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: dupa, namespace: rkdp, labels: {app: rkdp-dupa}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "dupa"]}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: dupb, namespace: rkdp, labels: {app: rkdp-dupb}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "dupb"]}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-dupa, namespace: rkdp}
+spec: {selector: {app: rkdp-dupa}, externalIPs: [$E2], ports: [{name: u, protocol: UDP, port: 5400, targetPort: 5353}]}
+EOF
+  sleep 3
+  ka <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-dupb, namespace: rkdp}
+spec: {selector: {app: rkdp-dupb}, externalIPs: [$E2], ports: [{name: u, protocol: UDP, port: 5400, targetPort: 5353}]}
+EOF
+  for _ in $(seq 1 60); do [ "$(eps rkdp-dupa)" = dupa ] && [ "$(eps rkdp-dupb)" = dupb ] && break; sleep 2; done
+  local own other oip p tstart tend
+  sleep 5; own=$(on rkB "python3 $T/udp_flow.py $E2 40065 once 5400" 2>&1 | tail -1)
+  case "$own" in dupa) other=dupb ;; dupb) other=dupa ;; *) case_line udp_dup_vip_owner FAIL "setup: $E2:5400 answered '$own' (want dupa or dupb)"; return ;; esac
+  oip=$(podip "$other")
+  ctlog_start dup "-p udp"; flow_start 40066 "$E2" 5400; sleep 5
+  # the non-owner's translation, as a flow the other Service's backend would have had
+  on rkB "sudo -n conntrack -I -p udp -s $BIP -d $E2 --sport 40067 --dport 5400 -r $oip -q $BIP --reply-port-src 5353 --reply-port-dst 40067 -t 600" >>"$O/dp.log" 2>&1 || true
+  p=$(on rkB "sudo -n conntrack -L -p udp --orig-port-src 40067 2>/dev/null | grep -c . || true")
+  helper stop agent >>"$O/dp.log"; sleep 3; tstart=$(date +%s); helper start agent >>"$O/dp.log"; agent_ready; sleep 20; tend=$(date +%s)
+  ctlog_stop dup; flow_stop 40066
+  local d66 d67 x o t; d66=$(destroys dup 40066 "$tstart" "$tend"); d67=$(destroys dup 40067 "$tstart" "$tend"); read -r x o t < <(answers 40066 "$own" $((tend - 10)) "$tend")
+  local why="$E2:5400 claimed by rkdp-dupa then rkdp-dupb: dataplane owner answers '$own'; after the agent restart (first-commit reconcile): owner flow 40066 DESTROY $d66, last 10 s $own=$x other=$o none=$t; injected non-owner ($other $oip) entry 40067 (present: $p) DESTROY $d67"
+  if [ "$p" -ge 1 ] && [ "$d66" -eq 0 ] && [ "$x" -ge 5 ] && [ "$o" -eq 0 ] && [ "$d67" -ge 1 ]; then case_line udp_dup_vip_owner PASS "$why"; else case_line udp_dup_vip_owner FAIL "$why"; fi
+  k delete svc -n rkdp rkdp-dupa rkdp-dupb --wait=false >/dev/null 2>&1 || true
+}
+dup_owner_case || true
+
+NP2=31544
+reject_collision_case() { # R4-2: a reject-only external IP on a node address colliding with another Service's NodePort: a flow the
+  # NodePort translated to A, after the NodePort moved A -> B, is deleted (upstream fall-through to the NodePort check)
+  ka <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: np2-a, namespace: rkdp, labels: {app: rkdp-np2}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "np2-a"]}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: np2-b, namespace: rkdp, labels: {app: rkdp-np2-standby}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "np2-b"]}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-np2, namespace: rkdp}
+spec: {type: NodePort, selector: {app: rkdp-np2}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353, nodePort: $NP2}]}
+EOF
+  for _ in $(seq 1 60); do [ "$(eps rkdp-np2)" = np2-a ] && [ "$(k get pod np2-b -n rkdp -o 'jsonpath={.status.phase}')" = Running ] && break; sleep 2; done
+  local p aip tmv tend
+  p=$(on rkB "python3 $T/udp_flow.py $WKIP 40070 once $NP2" 2>&1 | tail -1)
+  [ "$p" = np2-a ] || { case_line udp_reject_vip_nodeport_collision FAIL "setup: $WKIP:$NP2 answered '$p'"; return; }
+  aip=$(podip np2-a)
+  ctlog_start rj "-p udp"; flow_start 40071 "$WKIP" $NP2; sleep 6
+  # selectorless Service: external IP = the worker's address, port = the NodePort, only a serving-but-not-ready A (reject-only)
+  ka <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-rj, namespace: rkdp}
+spec: {externalIPs: [$WKIP], ports: [{name: u, protocol: UDP, port: $NP2, targetPort: 5353}]}
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata: {name: rkdp-rj-1, namespace: rkdp, labels: {kubernetes.io/service-name: rkdp-rj}}
+addressType: IPv4
+ports: [{name: u, protocol: UDP, port: 5353}]
+endpoints: [{addresses: ["$aip"], conditions: {ready: false, serving: true, terminating: false}}]
+EOF
+  sleep 5
+  k label pod -n rkdp np2-a app=rkdp-np2-retired --overwrite >/dev/null; k label pod -n rkdp np2-b app=rkdp-np2 --overwrite >/dev/null
+  for _ in $(seq 1 30); do [ "$(eps rkdp-np2)" = np2-b ] && break; sleep 1; done; tmv=$(date +%s); sleep 20; tend=$(date +%s)
+  ctlog_stop rj; flow_stop 40071
+  local d x o t; d=$(destroys rj 40071 $((tmv - 2)) "$tend"); read -r x o t < <(answers 40071 np2-a $((tend - 10)) "$tend")
+  local why="flow 40071 -> $WKIP:$NP2 translated by NodePort to np2-a ($aip); reject-only rkdp-rj on $WKIP:$NP2 (A not ready, serving); NodePort moved to np2-b: DESTROY within $((tend - tmv)) s: $d; last 10 s np2-a=$x other=$o none=$t"
+  if [ "$d" -ge 1 ] && [ "$x" -eq 0 ]; then case_line udp_reject_vip_nodeport_collision PASS "$why"; else case_line udp_reject_vip_nodeport_collision FAIL "$why"; fi
+  k delete svc -n rkdp rkdp-rj --wait=false >/dev/null 2>&1 || true; k delete endpointslice -n rkdp rkdp-rj-1 >/dev/null 2>&1 || true
+}
+reject_collision_case || true
+
+reenable_case() { # R4: proxy disabled (table retired, the flow untranslated), then re-enabled: its first commit reconciles the flow
+  local tre tend have
+  ctlog_start re "-p udp"; flow_start 40080 "$USVC"; sleep 5
+  helper stop agent >>"$O/dp.log"; helper start agent --drop=--enable-proxy --add=--disable-proxy >>"$O/dp.log"; agent_ready; sleep 12
+  local off; off=$(handle rkB)
+  helper stop agent >>"$O/dp.log"; tre=$(date +%s); helper start agent >>"$O/dp.log"; agent_ready; sleep 25; tend=$(date +%s); have=$(handle rkB)
+  ctlog_stop re; flow_stop 40080
+  local x o t dx do_ dt; read -r dx do_ dt < <(answers 40080 udp-y $((tre - 12)) "$tre"); read -r x o t < <(answers 40080 udp-y $((tend - 10)) "$tend")
+  local why; why="flow 40080 -> $USVC:5353; proxy disabled: table ${off:-none}, answers udp-y=$dx other=$do_ none=$dt; re-enabled: table ${have:-none}, last 10 s udp-y=$x other=$o none=$t, DESTROY after re-enable $(destroys re 40080 "$tre" "$tend")"
+  if [ -z "$off" ] && [ -n "$have" ] && [ "$x" -ge 5 ] && [ "$o" -eq 0 ] && [ "$t" -eq 0 ]; then case_line udp_disable_reenable_reconciles PASS "$why"; else case_line udp_disable_reenable_reconciles FAIL "$why"; fi
+}
+reenable_case || true
+
+bulk_case() { # R4-1..4 at scale: a few thousand entries, the first commit's dump+reconcile; TCP/SCTP with the same stale tuple untouched
+  local N=3000 STALE=192.0.2.77 KEEP=192.0.2.99 ts tf tl inj nst nkp ntcp nsctp
+  helper stop agent >>"$O/dp.log"; sleep 2
+  inj=$(on rkB "sudo -n bash -c 'ok=0; for p in \$(seq 20000 $((20000 + N - 1))); do conntrack -I -p udp -s $BIP -d $USVC --sport \$p --dport 5353 -r $STALE -q $BIP --reply-port-src 5353 --reply-port-dst \$p -t 900 >/dev/null 2>&1 && ok=\$((ok+1)); done
+    for p in \$(seq 30000 $((30000 + N - 1))); do conntrack -I -p udp -s $BIP -d $KEEP --sport \$p --dport 6000 -r $KEEP -q $BIP --reply-port-src 6000 --reply-port-dst \$p -t 900 >/dev/null 2>&1 && ok=\$((ok+1)); done
+    t=0; conntrack -I -p tcp -s $BIP -d $USVC --sport 41000 --dport 5353 -r $STALE -q $BIP --reply-port-src 5353 --reply-port-dst 41000 --state ESTABLISHED -t 900 >/dev/null 2>&1 && t=1
+    s=0; conntrack -I -p sctp -s $BIP -d $USVC --sport 41001 --dport 5353 -r $STALE -q $BIP --reply-port-src 5353 --reply-port-dst 41001 --state ESTABLISHED -t 900 >/dev/null 2>&1 && s=1
+    echo \$ok \$t \$s'")
+  ctlog_start bulk ""
+  sleep 2; ts=$(date +%s.%N); helper start agent >>"$O/dp.log"; agent_ready; sleep 25
+  ctlog_stop bulk
+  nst=$(on rkB "sudo -n conntrack -L -p udp -d $USVC --reply-src $STALE 2>/dev/null | grep -c . || true")
+  nkp=$(on rkB "sudo -n conntrack -L -p udp -d $KEEP 2>/dev/null | grep -c . || true")
+  ntcp=$(on rkB "sudo -n conntrack -L -p tcp --orig-port-src 41000 2>/dev/null | grep -c . || true")
+  nsctp=$(on rkB "sudo -n conntrack -L -p sctp --orig-port-src 41001 2>/dev/null | grep -c . || true")
+  read -r tf tl nd < <(awk -v d="dst=$USVC" -v ts="$ts" '$0 ~ /[[:space:]]udp[[:space:]]/ && index($0, d) && index($0, "src=192.0.2.77") {t=$1; gsub(/[][]/, "", t); t+=0; if (!f || t<f) f=t; if (t>l) l=t; n++} END {printf "%.2f %.2f %d", (f ? f - ts : -1), (l ? l - ts : -1), n}' "$O/conntrack-bulk.log")
+  read -r iu it is_ <<<"$inj"
+  echo "CASE ct_first_commit_dump_info INFO $((iu + 0)) injected UDP entries (half stale to $USVC:5353 via $STALE, half unrelated): agent start -> first stale DESTROY ${tf}s, last ${tl}s (the dump + reconcile on the first commit, agent startup included)" | tee -a "$O/cases.txt"
+  local why="injected udp=$iu tcp=$it sctp=$is_ while the agent was down; after its start: stale UDP left $nst (DESTROY $nd), unrelated UDP left $nkp/$N, TCP same tuple $ntcp, SCTP same tuple $nsctp"
+  if [ "$iu" -eq $((2 * N)) ] && [ "$nst" -eq 0 ] && [ "$nd" -ge "$N" ] && [ "$nkp" -eq "$N" ] && [ "$it" = 1 ] && [ "$ntcp" -eq 1 ]; then case_line ct_bulk_reconcile_tcp_untouched PASS "$why"
+  else case_line ct_bulk_reconcile_tcp_untouched FAIL "$why"; fi
+  if [ "$is_" = 1 ]; then { [ "$nsctp" -eq 1 ] && [ "$nst" -eq 0 ]; } && case_line ct_sctp_untouched PASS "SCTP entry with the stale UDP tuple kept ($nsctp) while the UDP ones went" || case_line ct_sctp_untouched FAIL "SCTP entry left $nsctp (stale UDP left $nst)"
+  else echo "NOTE ct_sctp_untouched NOT RUN: conntrack -I -p sctp refused in the venue (no SCTP conntrack)" | tee -a "$O/cases.txt"; fi
+  on rkB "sudo -n conntrack -D -p udp -d $KEEP >/dev/null 2>&1; sudo -n conntrack -D -p tcp --orig-port-src 41000 >/dev/null 2>&1; sudo -n conntrack -D -p sctp --orig-port-src 41001 >/dev/null 2>&1; true"
+}
+bulk_case || true
+agent_ready || { helper stop agent >/dev/null 2>&1; helper start agent >>"$O/dp.log"; agent_ready || log "agent not Ready after the r5 cases"; }
+
 log "[4f] upgrade to a NEW binary path (reported only)"
 cycle server_upgrade_newpath_info server "${DROP[@]}" --bin-dir $P2 || true
 
@@ -477,8 +687,55 @@ uninst() { # node role bin-dir
   else case_line "$2_uninstall_removes" FAIL "table still present after uninstall ($(handle "$1"))"; fi
 }
 helper start server "${DROP[@]}" --bin-dir $P2 >>"$O/dp.log"; ready_all || true
+uninst_flush_case() { # R4-5: agent `uninstall --keep-data` deletes the kept table AND its UDP translations (NFT_MSG_GETSETELEM dump of
+  # its dispatch sets), then the rc16 rollback: rc16 bytes with the proxy enabled, then disabled
+  local before after tun step dc dn tc tn
+  ctlog_start un "-p udp"; flow_start 40090 "$USVC"; flow_start 40091 "$WKIP" $NP; sleep 6
+  helper stop agent >>"$O/dp.log"; before=$(handle rkB); sleep 4
+  tc=$(translated 40090); tn=$(translated 40091)
+  on rkB "sudo -n rm -rf /var/tmp/rk-un && sudo -n mkdir -p /var/tmp/rk-un && sudo -n cp $P/rustkube /var/tmp/rk-un/rustkube"
+  tun=$(date +%s)
+  on rkB "sudo -n /var/tmp/rk-un/rustkube uninstall --keep-data --bin /var/tmp/rk-un/rustkube -o json" >"$O/uninstall-agent-keepdata.json" 2>&1 || true
+  sleep 6; after=$(handle rkB)
+  step=$(python3 -I -c 'import json,sys
+try: d = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])
+except (OSError, ValueError, IndexError): print("no-json"); sys.exit()
+s = [x for x in d.get("steps", []) if x.get("action", "").startswith("delete-nft") or "rustkube_proxy" in json.dumps(x)]
+print(";".join("%s:%s:%s" % (x.get("action"), x.get("status"), (x.get("error") or "")[:120]) for x in s) or "no-step", "ok=%s" % d.get("ok"))' "$O/uninstall-agent-keepdata.json")
+  dc=$(on rkB "sudo -n cat /var/tmp/rkdp-ct-un.log" | awk -v a="$tun" 'index($0, "sport=40090 ") {t=$1; gsub(/[][]/, "", t); if (t + 0 >= a) n++} END {print n + 0}')
+  dn=$(on rkB "sudo -n cat /var/tmp/rkdp-ct-un.log" | awk -v a="$tun" 'index($0, "sport=40091 ") {t=$1; gsub(/[][]/, "", t); if (t + 0 >= a) n++} END {print n + 0}')
+  local tc2 tn2; tc2=$(translated 40090); tn2=$(translated 40091)
+  local why="kept table ${before:-none} with translated flows ClusterIP 40090: $tc, NodePort 40091: $tn; uninstall --keep-data: $step; table after ${after:-none}; DESTROY since the uninstall 40090=$dc 40091=$dn; translated entries left 40090=$tc2 40091=$tn2"
+  if [ -n "$before" ] && [ -z "$after" ] && [ "$tc" -ge 1 ] && [ "$tn" -ge 1 ] && [ "$dc" -ge 1 ] && [ "$dn" -ge 1 ] && [ "$tc2" -eq 0 ] && [ "$tn2" -eq 0 ]; then
+    case_line uninstall_flushes_udp_conntrack PASS "$why"
+  else case_line uninstall_flushes_udp_conntrack FAIL "$why"; fi
+  if grep -q ':done:' <<<"$step" && [ "$dc" -ge 1 ] && [ "$dn" -ge 1 ]; then case_line nft_getsetelem_dump_real PASS "uninstall read the kept table's UDP frontends (ClusterIP and NodePort sets) by NFT_MSG_GETSETELEM and flushed both flows ($step)"
+  else case_line nft_getsetelem_dump_real FAIL "$step; DESTROY 40090=$dc 40091=$dn"; fi
+  if [ -n "$before" ] && [ -z "$after" ]; then case_line agent_uninstall_removes PASS "default stop kept $before, uninstall --keep-data deleted it"
+  else case_line agent_uninstall_removes FAIL "kept ${before:-none}, after uninstall ${after:-none}"; fi
+  # rollback to rc16 bytes (fake runtime: uninstall stopped this node's runtime), proxy enabled, then disabled
+  local FR=(--drop-opt=--runtime-socket --drop-opt=--cgroup-parent --add=--fake-runtime) t1 t2 x o t x2 o2 hon hoff tr1
+  if helper start agent --bin-dir "$P16" "${FR[@]}" >>"$O/dp.log" && agent_ready; then
+    sleep 20; t1=$(date +%s); hon=$(handle rkB)
+    flow_stop 40090; flow_stop 40091
+    read -r x o t < <(answers 40090 udp-y $((t1 - 10)) "$t1"); read -r x2 o2 _ < <(answers 40091 np-y $((t1 - 10)) "$t1")
+    local why2="rc16 agent (proxy on) after uninstall --keep-data: table ${hon:-none}; last 10 s ClusterIP flow udp-y=$x other=$o none=$t, NodePort flow np-y=$x2 other=$o2"
+    if [ -n "$hon" ] && [ "$x" -ge 5 ] && [ "$o" -eq 0 ] && [ "$x2" -ge 5 ] && [ "$o2" -eq 0 ]; then case_line rollback_rc16_proxy_on PASS "$why2"; else case_line rollback_rc16_proxy_on FAIL "$why2"; fi
+  else case_line rollback_rc16_proxy_on FAIL "rc16 agent did not start/ready: $(on rkB "sudo -n tail -c 500 /var/lib/rk-two-node/rk2n-$RID-agent/agent.log" | tr '\n' ' ')"; flow_stop 40090; flow_stop 40091; fi
+  helper stop agent >>"$O/dp.log" 2>&1 || true
+  on rkB "sudo -n nft delete table inet rustkube_proxy 2>/dev/null; true"   # rc16's own table (rc16 is the rollback target, not under test)
+  on rkB "sudo -n /var/tmp/rk-un/rustkube uninstall --keep-data --bin /var/tmp/rk-un/rustkube -o json" >"$O/uninstall-agent-keepdata-2.json" 2>&1 || true
+  flow_start 40092 "$USVC"; sleep 4
+  if helper start agent --bin-dir "$P16" "${FR[@]}" --drop=--enable-proxy --add=--disable-proxy >>"$O/dp.log" && agent_ready; then
+    sleep 15; hoff=$(handle rkB); tr1=$(translated 40092)
+    flow_stop 40092; t2=$(date +%s); read -r x o t < <(answers 40092 udp-y $((t2 - 10)) "$t2")
+    local why3="rc16 agent --disable-proxy after uninstall --keep-data: table ${hoff:-none}; flow 40092 translated entries $tr1, last 10 s udp-y=$x none=$t (no proxy: unanswered is expected; never a retired backend)"
+    if [ -z "$hoff" ] && [ "$tr1" -eq 0 ] && [ "$x" -eq 0 ]; then case_line rollback_rc16_proxy_off PASS "$why3"; else case_line rollback_rc16_proxy_off FAIL "$why3"; fi
+  else case_line rollback_rc16_proxy_off FAIL "rc16 agent --disable-proxy did not start/ready"; flow_stop 40092; fi
+  ctlog_stop un
+}
+uninst_flush_case || true
 uninst rkA server $P2
-uninst rkB agent $P2
 on rkA "sudo -n tail -c 200000 /var/lib/rk-two-node/rk2n-$RID-server/server.log" >"$O/server.log" 2>&1 || true
 on rkB "sudo -n tail -c 200000 /var/lib/rk-two-node/rk2n-$RID-agent/agent.log" >"$O/agent.log" 2>&1 || true
 for c in a b; do k logs -n rkdp "client-$c" >"$O/client-$c.log" 2>&1 || true; done

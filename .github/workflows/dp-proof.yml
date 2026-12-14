@@ -5,7 +5,7 @@
 name: dp-proof
 on:
   push:
-    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4"]
+    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5"]
 permissions:
   contents: read
 concurrency:
@@ -76,7 +76,7 @@ jobs:
       matrix:
         side: [neg, pos]
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 220
     steps:
       - name: Free runner disk and stop Docker
         run: |
@@ -90,6 +90,10 @@ jobs:
         with:
           name: rk-dp-${{ matrix.side }}
           path: dl
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-dp-neg
+          path: dl16
       - name: Bytes + multicall aliases (two dirs, same bytes, for the upgrade cycles)
         run: |
           set -euo pipefail
@@ -99,6 +103,9 @@ jobs:
             for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$RUNNER_TEMP/$d/$a"; done
             install -m 0755 dl/rk_offline_put "$RUNNER_TEMP/$d/"
           done
+          # rc16 bytes (the NEG build) for the R4-5 rollback cases
+          (cd dl16 && sha256sum -c SHA256SUMS); mkdir -p "$RUNNER_TEMP/b16"; install -m 0755 dl16/rustkube "$RUNNER_TEMP/b16/"; cp dl16/SHA256SUMS "$RUNNER_TEMP/b16/"
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$RUNNER_TEMP/b16/$a"; done
       - name: CPU_PREFLIGHT (runner root)
         run: grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo tee /sys/fs/cgroup/cgroup.subtree_control
       - name: Boot the two nspawn nodes (rkA server, rkB agent)
@@ -117,7 +124,7 @@ jobs:
       - name: Keep-dataplane cases
         run: |
           set +e -uo pipefail
-          bash wf/.github/dp-proof/dataplane-keep.sh "$RUNNER_TEMP/b1" "$PWD/out" "$RUNNER_TEMP/b2"
+          bash wf/.github/dp-proof/dataplane-keep.sh "$RUNNER_TEMP/b1" "$PWD/out" "$RUNNER_TEMP/b2" "$RUNNER_TEMP/b16"
           rc=$?
           { echo "### ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
           if grep -q ' FAIL ' out/cases.txt 2>/dev/null && [ "$rc" = 0 ]; then rc=1; fi
