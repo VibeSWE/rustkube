@@ -554,7 +554,14 @@ pub fn compile_version_as(
                 }),
                 printer_columns: column_specs,
             };
-            match CompiledSchema::compile_with_options(&p, &opts) {
+            // Upstream serves a pruned deep copy of every default
+            // (`customresource_handler.go:667-684`, `PruneDefaults`, F-320
+            // audit2 R5-2); the CRD's own bytes are never rewritten.
+            let compiled = CompiledSchema::compile_with_options(&p, &opts).and_then(|mut s| {
+                s.prune_defaults(&mut crate::meta_coerce::coerce_object_meta)
+                    .map(|_changed| s)
+            });
+            match compiled {
                 Ok(s) => Some(s),
                 Err(e) => {
                     errs.push(schema_field_error(&schema_path, &e));
@@ -840,5 +847,62 @@ mod tests {
                 assert_eq!(defaulted.to_bits(), bits, "default {raw} {admission:?}");
             }
         }
+    }
+
+    /// F-320 audit2 R5-2: stored defaults are served pruned in their own
+    /// surrounding object (upstream `PruneDefaults`), embedded-resource
+    /// metadata coerced, without touching the version's own JSON.
+    #[test]
+    fn f320_r6_stored_defaults_are_pruned_like_upstream() {
+        let props = r#"{
+            "p": {"type": "object", "properties": {"kept": {"type": "string"}},
+                  "default": {"kept": "yes", "extra": "unexpected"}},
+            "l": {"type": "array", "items": {"type": "object", "properties": {"a": {"type": "string"}}},
+                  "default": [{"a": "1", "b": "2"}]},
+            "m": {"type": "object", "additionalProperties": {"type": "object",
+                  "properties": {"x": {"type": "integer", "default": 7}}},
+                  "default": {"k": {"y": 1}}},
+            "e": {"type": "object", "x-kubernetes-embedded-resource": true,
+                  "properties": {"s": {"type": "string"}},
+                  "default": {"apiVersion": "v1", "kind": "K", "s": "v", "z": 1,
+                              "metadata": {"name": "n", "bogus": 1, "labels": {"a": 1}}}}
+        }"#;
+        let json = format!(
+            r#"{{"name":"v1","served":true,"storage":true,"schema":{{"openAPIV3Schema":{{"type":"object","properties":{{"spec":{{"type":"object","properties":{props}}}}}}}}}}}"#
+        );
+        let mut w = Vec::new();
+        let v: CustomResourceDefinitionVersion =
+            rk_wire::decode_json(json.as_bytes(), &rk_wire::DecodeOptions::default(), &mut w)
+                .unwrap();
+        let mut errs = ErrorList::new();
+        let cv = compile_version_as(&v, &FieldPath::new("v"), &mut errs, SchemaAdmission::Stored)
+            .unwrap_or_else(|| panic!("{errs:?}"));
+        let mut doc = rk_dyndoc::DynDoc::parse_str(r#"{"spec":{}}"#).unwrap();
+        cv.schema.apply_defaults(&mut doc).unwrap();
+        assert_eq!(
+            doc.get_path("spec").map(|s| {
+                let mut d = rk_dyndoc::DynDoc::null();
+                let id = d.clone_subtree_from(&doc, s.node_id()).unwrap();
+                d.set_at_path("", id).unwrap();
+                d.to_canonical_json()
+            }),
+            Some(
+                r#"{"e":{"apiVersion":"v1","kind":"K","metadata":{"name":"n"},"s":"v"},"l":[{"a":"1"}],"m":{"k":{"x":7}},"p":{"kept":"yes"}}"#
+                    .to_owned()
+            )
+        );
+        // The published schema keeps the stored default as written.
+        assert_eq!(
+            cv.openapi
+                .pointer("/properties/spec/properties/p/default/extra")
+                .and_then(Value::as_str),
+            Some("unexpected")
+        );
+        // Admission still refuses an unpruned default.
+        let mut errs = ErrorList::new();
+        assert!(
+            compile_version_as(&v, &FieldPath::new("v"), &mut errs, SchemaAdmission::Strict)
+                .is_none()
+        );
     }
 }
