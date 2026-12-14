@@ -1,0 +1,125 @@
+name: Device recovery candidate
+on:
+  push:
+    branches: ['t3/check-rc16-device-recovery-*']
+permissions:
+  contents: read
+env:
+  CANDIDATE: 55b01db48e2fd67da0f0212a71fefb0eb4157e7a
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '2'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Build release candidate for testing
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test -z "$(git status --porcelain)"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+          cargo build --release --locked -p rustkube --bin rustkube
+          mkdir kit
+          cp target/release/rustkube kit/
+          cd kit
+          sha256sum rustkube | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: device-recovery-kit
+          path: kit/
+          retention-days: 2
+  restart:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        outcome: [persisted, failed, corrupt, legacy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: device-recovery-kit
+          path: kit
+      - name: Check binary
+        working-directory: kit
+        run: |
+          sha256sum -c SHA256SUMS
+          chmod +x rustkube
+      - name: Venue
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq containernetworking-plugins busybox-static >/dev/null
+          sudo swapoff -a
+          br=$(dpkg -L containernetworking-plugins | grep -E '/bridge$' | head -1); [ -n "$br" ]
+          echo "CNI_BIN_DIR=$(dirname "$br")" >> "$GITHUB_ENV"
+          python3 -m venv "$RUNNER_TEMP/dpvenv"
+          "$RUNNER_TEMP/dpvenv/bin/pip" install -q --only-binary=:all: \
+            grpcio==1.76.0 grpcio-tools==1.76.0 protobuf==6.33.6
+          "$RUNNER_TEMP/dpvenv/bin/pip" freeze
+      - name: Test restart with a late plugin
+        env:
+          CASE: ${{ matrix.outcome }}
+        run: |
+          sudo env GITHUB_ACTIONS=true python3 -I tools/f300-device-plugin-e2e/restart_check.py \
+            --bin "$PWD/kit/rustkube" --cni-bin-dir "$CNI_BIN_DIR" --plugin-python "$RUNNER_TEMP/dpvenv/bin/python" --case "$CASE"
+  tier1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lint]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Prepare runner
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+      - name: Tier 1
+        env:
+          CI_CHECK_FMT: '1'
+          CI_TIER1_PART: ${{ matrix.part }}
+        run: ./scripts/ci-tier1.sh
+
+  workspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Check every target
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+          cargo check --locked --workspace --all-targets
