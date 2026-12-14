@@ -1016,7 +1016,7 @@ fn p1_chunked_4096_elements_and_staged_complete_batch_splitting() {
 fn p1_ambiguous_commit_forces_full_resync_and_p1_udp_conntrack_eviction_and_p2_stable_affinity() {
     use rk_proxy_nft::{
         CtEntry, CtTuple, FakeConntrackCleaner, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_GET, NftExpr,
-        UdpRevalidation, ct_msg_type, encode_ct_delete_request, encode_ct_dump_request,
+        UdpStaleFilter, ct_msg_type, encode_ct_delete_request, encode_ct_dump_request,
     };
 
     let cleaner = FakeConntrackCleaner::new();
@@ -1237,10 +1237,10 @@ fn p1_ambiguous_commit_forces_full_resync_and_p1_udp_conntrack_eviction_and_p2_s
         },
         id: Some(42),
     };
-    let mut scope = UdpRevalidation::default();
+    let mut filter = UdpStaleFilter::default();
     let a = (IpAddr::V4(Ipv4Addr::new(10, 244, 1, 53)), 5353);
-    scope.revalidate_ip_frontend(IpAddr::V4(Ipv4Addr::new(10, 96, 53, 1)), 53, [a], &[]);
-    assert!(scope.is_stale(&ct_entry), "its backend no longer serves");
+    filter.add_ip_frontend(IpAddr::V4(Ipv4Addr::new(10, 96, 53, 1)), 53, [a]);
+    assert!(filter.is_stale(&ct_entry), "its backend no longer serves");
     let (del_wire, del_seq) = encode_ct_delete_request(&ct_entry).expect("ct delete");
     let del_hdrs = decode_batch_headers(&del_wire).expect("del hdrs");
     assert_eq!(del_hdrs.len(), 1);
@@ -1901,7 +1901,6 @@ fn r3_p1_8_default_netlink_cleaner_retry_eviction_and_narrow_scope() {
     );
     let ct_error = || NftError::new(NftErrorKind::Io, "ctnetlink", "transient ct error");
     cleaner.inject_reconcile_error(ct_error());
-    cleaner.inject_revalidate_error(ct_error());
     let err = applier
         .apply_diff(&diff(&st1, &st2), &st2)
         .expect_err("conntrack error must propagate");
@@ -7139,7 +7138,6 @@ fn rc16fc07_udp_cleanup_keeps_a_draining_endpoint_until_it_stops_serving() {
 
     let fail = || NftError::new(NftErrorKind::Io, "conntrack", "injected");
     cleaner.inject_reconcile_error(fail());
-    cleaner.inject_revalidate_error(fail());
     let err = next
         .apply_diff(&diff(&draining, &b_only), &b_only)
         .expect_err("every cleaner method fails");
@@ -7314,13 +7312,11 @@ fn rc16fc07_failed_udp_reconcile_retries_against_the_latest_state() {
 
     let mut next = adopt_live_marker(applier(), &backend);
     cleaner.inject_reconcile_error(dump_failed());
-    cleaner.inject_revalidate_error(dump_failed());
     let err = next.sync_full(&b_only).unwrap_err();
     assert!(err.nft_committed(), "the cutover itself committed: {err}");
     assert!(next.has_pending_udp_evictions(), "the reconcile stays owed");
 
     cleaner.inject_reconcile_error(dump_failed());
-    cleaner.inject_revalidate_error(dump_failed());
     let err = next.apply_diff(&diff(&b_only, &b_c), &b_c).unwrap_err();
     assert!(err.nft_committed(), "C is live: {err}");
     assert!(next.has_pending_udp_evictions());
@@ -7377,7 +7373,6 @@ fn rc16fc07_definite_apply_failure_keeps_the_owed_udp_reconcile() {
 
     let mut next = adopt_live_marker(applier(), &backend);
     cleaner.inject_reconcile_error(io("ct dump"));
-    cleaner.inject_revalidate_error(io("ct dump"));
     let err = next.sync_full(&b_only).unwrap_err();
     assert!(err.nft_committed(), "B is live: {err}");
 
@@ -7601,6 +7596,7 @@ fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
         vec![np_host, remote, tcp, other]
     );
 }
+
 #[path = "suite/udp_r9.rs"]
 mod udp_r9;
 #[path = "suite/udp_r9_impl.rs"]
