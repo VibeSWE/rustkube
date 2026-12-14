@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use rk_api_core::{Namespace, Node};
 use rk_api_meta::OwnerReference;
-use rk_api_storage::{CSINode, CSINodeDriver};
+use rk_api_storage::{CSINode, CSINodeDriver, CSINodeSpec};
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
     DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody, GetOptions, Identity,
@@ -248,8 +248,19 @@ struct Faults {
     late_landed: tokio::sync::Notify,
     /// HTTP status codes failing the next `csinodes` `GET`s.
     get_script: Mutex<VecDeque<i32>>,
-    /// Likewise the next `nodes` `GET`s.
-    node_get_script: Mutex<VecDeque<i32>>,
+    /// Likewise the next `nodes` `GET`s (`None`: that one passes).
+    node_get_script: Mutex<VecDeque<Option<i32>>>,
+    /// The next `csinodes` `GET` waits for [`Self::barrier_release`]
+    /// (signalling [`Self::barrier_arrived`]), then reads.
+    get_barrier: AtomicBool,
+    /// Every `Node` watch open hangs (never answers).
+    watch_stall: AtomicBool,
+    /// `Node` watch opens that reached the wrapper.
+    watch_opens: AtomicUsize,
+    /// A competing writer changes the `Node` right before every
+    /// `nodes/status` patch (each one a genuine `409`).
+    compete: AtomicBool,
+    competed: AtomicUsize,
 }
 
 fn status_error(code: i32, reason: &str) -> ClientError {
@@ -295,10 +306,17 @@ impl Faults {
     }
 
     fn fail_next_node_get_with(&self, code: i32) {
-        self.node_get_script
+        self.fail_node_get_after(0, code);
+    }
+
+    /// The next `skip` `nodes` `GET`s pass, the one after fails with `code`.
+    fn fail_node_get_after(&self, skip: usize, code: i32) {
+        let mut script = self
+            .node_get_script
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(code);
+            .unwrap_or_else(PoisonError::into_inner);
+        script.extend(std::iter::repeat_n(None, skip));
+        script.push_back(Some(code));
     }
 
     fn next_node_get_scripted(&self) -> Option<ClientError> {
@@ -306,7 +324,7 @@ impl Faults {
             .node_get_script
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .pop_front()?;
+            .pop_front()??;
         Some(status_error(code, "InternalError"))
     }
 
@@ -435,17 +453,21 @@ impl<C: RkClient + Clone + Send + Sync + 'static> RkClient for Racing<C> {
         target: &ObjectRef,
         opts: &GetOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        let csinodes = target.gvr.resource == "csinodes";
         let scripted = match target.gvr.resource.as_str() {
             "csinodes" => self.faults.next_get_scripted(),
             "nodes" => self.faults.next_node_get_scripted(),
             _ => None,
         };
-        let get = self.inner.get(ctx, target, opts);
         async move {
             if let Some(e) = scripted {
                 return Err(e);
             }
-            get.await
+            if csinodes && self.faults.get_barrier.swap(false, Ordering::SeqCst) {
+                self.faults.barrier_arrived.notify_one();
+                self.faults.barrier_release.notified().await;
+            }
+            self.inner.get(ctx, target, opts).await
         }
     }
 
@@ -675,6 +697,21 @@ impl<C: RkClient + Clone + Send + Sync + 'static> RkClient for Racing<C> {
                         })
                         .await;
                 }
+                if self.faults.compete.load(Ordering::SeqCst) {
+                    let n = self.faults.competed.fetch_add(1, Ordering::SeqCst);
+                    let race = serde_json::json!({"metadata": {"annotations": {
+                        "test.rustkube.io/competing-writer": n.to_string(),
+                    }}});
+                    self.inner
+                        .patch_typed::<Kube<Node>>(
+                            ctx,
+                            NamespaceScope::Cluster,
+                            &target.name,
+                            PatchBody::merge_patch(race.to_string().into_bytes()),
+                            &PatchOptions::default(),
+                        )
+                        .await?;
+                }
                 if let Some(race) = self.faults.next_node_race() {
                     // As the node itself (the loopback authorizes the
                     // context identity): allowed labels / annotations.
@@ -718,7 +755,13 @@ impl<C: RkClient + Clone + Send + Sync + 'static> RkClient for Racing<C> {
         namespace: NamespaceScope,
         opts: &WatchOptions,
     ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
-        self.inner.watch_typed(ctx, namespace, opts)
+        self.faults.watch_opens.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if self.faults.watch_stall.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.watch_typed(ctx, namespace, opts).await
+        }
     }
 }
 
@@ -2002,6 +2045,8 @@ async fn failed_first_read_after_a_removal(node_read: bool) {
     handle.shutdown().await.unwrap();
 }
 
+// ------------------------------------------------------------------ r7
+
 /// Deletes `Node/<name>` and creates it again (a new UID); returns the old
 /// and the new UID.
 async fn recreate_node(r: &RemoteClient, name: &str) -> (String, String) {
@@ -2030,4 +2075,401 @@ async fn recreate_node(r: &RemoteClient, name: &str) -> (String, String) {
     let new_uid = node_named(r, name).await.expect("Node").metadata.uid;
     assert_ne!(old_uid, new_uid);
     (old_uid, new_uid)
+}
+
+/// F-321-A2-4-R6-1: with the initial scan not complete (a failed
+/// enumeration), a registration that fails partway (its `Node` step wrote
+/// the `nodeID`, its `CSINode` read failed) leaves no `nodeID`: the driver
+/// is positively known absent and the next pass prunes it before the scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6_1_a_partial_registration_before_the_scan_leaves_no_nodeid() {
+    const X: &str = "x.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    let (faults, registry, sync) = racing_sync(&handle);
+    faults.fail_next_csinode_get_with(500);
+    let st = sync
+        .before_commit(Arc::new(registered(X, "x-1", None, &[])))
+        .await
+        .expect_err("the CSINode read fails");
+    assert!(st.is_transient(), "{st:?}");
+    assert!(
+        node_ids(&node(r).await.unwrap()).contains_key(X),
+        "the Node step wrote the nodeID"
+    );
+    assert!(!registry.initial_scan_complete());
+    let _errors = Box::pin(sync.pass()).await;
+    assert!(
+        !node_ids(&node(r).await.unwrap()).contains_key(X),
+        "pruned before the scan: known absent"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-A2-4-R6-1: before the initial scan, a registration adds its
+/// entries (replacing its own immutable predecessor) and never removes a
+/// driver not scanned yet; neither does a pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6_1_b_pre_scan_additions_keep_unscanned_entries() {
+    const X: &str = "x.csi.example.com";
+    const Z: &str = "z.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    Box::pin(replace_with(r, Z, "z-1")).await;
+    Box::pin(replace_with(r, X, "x-0")).await;
+    let (_faults, registry, sync) = racing_sync(&handle);
+    let x = registered(X, "x-1", None, &[]);
+    Box::pin(register(&sync, &registry, &x))
+        .await
+        .expect("register x before the scan");
+    for when in ["after the registration", "after a pass"] {
+        let c = csi_node(r).await.unwrap();
+        assert_eq!(find(&c, X), Some(x.to_csi_node_driver()), "{when}");
+        assert_eq!(
+            find(&c, Z).map(|d| d.node_id),
+            Some("z-1".to_owned()),
+            "{when}"
+        );
+        let ids = node_ids(&node(r).await.unwrap());
+        assert_eq!(ids.get(Z).map(String::as_str), Some("z-1"), "{when}");
+        assert_eq!(ids.get(X).map(String::as_str), Some("x-1"), "{when}");
+        let _errors = Box::pin(sync.pass()).await;
+    }
+    assert!(!registry.initial_scan_complete());
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-A2-3: after a restart, a refused re-registration of a driver an
+/// earlier process published unpublishes it (both objects) without
+/// waiting for the initial scan: this process knows it is absent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a2_3_a_refused_re_registration_after_restart_is_unpublished() {
+    const X: &str = "x.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    {
+        let (_faults, registry, old) = racing_sync(&handle);
+        let x = registered(X, "x-1", None, &[]);
+        Box::pin(register(&old, &registry, &x))
+            .await
+            .expect("the earlier process publishes x");
+    }
+    let (_faults, registry, sync) = racing_sync(&handle);
+    let refused = Arc::new(registered(X, &"x".repeat(300), None, &[]));
+    let st = sync.before_commit(refused).await.expect_err("refused");
+    assert!(!st.is_transient(), "{st:?}");
+    let _errors = Box::pin(sync.pass()).await;
+    assert!(!registry.initial_scan_complete());
+    assert!(!node_ids(&node(r).await.unwrap()).contains_key(X));
+    assert!(!names(&csi_node(r).await.unwrap()).contains(X));
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-A2-4-R6-2: the `Node` is recreated between a pass's `Node` read
+/// and its `CSINode` read, and the new `Node`'s own `CSINode` exists by
+/// then: the pass re-reads the `Node` before deleting anything (upstream
+/// `nodeinfomanager.go`), so that `CSINode` survives (same UID, sentinel
+/// annotation kept).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6_2_a_stale_node_read_never_deletes_the_current_csinode() {
+    const X: &str = "x.csi.example.com";
+    const OTHER: &str = "csi-reread-node";
+    const SENTINEL: &str = "test.rustkube.io/sentinel";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server_with(dir.path(), true)).await;
+    let r = &remote;
+    let (faults, registry, sync) = Box::pin(other_node_sync(&handle, r, OTHER)).await;
+    registry.mark_initial_scan_complete();
+    let x = registered(X, "x-1", None, &[]);
+    Box::pin(register(&sync, &registry, &x))
+        .await
+        .expect("register x");
+
+    faults.get_barrier.store(true, Ordering::SeqCst);
+    let pass = tokio::spawn({
+        let sync = sync.clone();
+        async move { Box::pin(sync.pass()).await.len() }
+    });
+    tokio::time::timeout(Duration::from_secs(5), faults.barrier_arrived.notified())
+        .await
+        .expect("the CSINode read is paused");
+    let (_old, new_uid) = Box::pin(recreate_node(r, OTHER)).await;
+    let gone = r
+        .delete_typed::<Kube<CSINode>>(
+            &admin(),
+            NamespaceScope::Cluster,
+            OTHER,
+            &DeleteOptions::default(),
+        )
+        .await;
+    assert!(gone.is_ok() || gone.is_err_and(|e| e.is_not_found()));
+    let current = r
+        .create_typed(
+            &admin(),
+            &Kube::new(CSINode {
+                metadata: rk_api_meta::ObjectMeta {
+                    name: OTHER.to_owned(),
+                    annotations: Some([(SENTINEL.to_owned(), "keep".to_owned())].into()),
+                    owner_references: vec![OwnerReference {
+                        api_version: "v1".to_owned(),
+                        kind: "Node".to_owned(),
+                        name: OTHER.to_owned(),
+                        uid: new_uid,
+                        ..OwnerReference::default()
+                    }],
+                    ..rk_api_meta::ObjectMeta::default()
+                },
+                spec: CSINodeSpec {
+                    drivers: Some(vec![x.to_csi_node_driver()]),
+                },
+                ..CSINode::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .expect("the new Node's CSINode");
+    faults.barrier_release.notify_one();
+    let _failures = pass.await.unwrap();
+    let c = csi_node_named(r, OTHER).await.expect("CSINode");
+    assert_eq!(c.metadata.uid, current.0.metadata.uid, "never deleted");
+    assert_eq!(
+        c.metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(SENTINEL))
+            .map(String::as_str),
+        Some("keep")
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-A2-4-R6-3: the `Node` is recreated while a registration's
+/// `CSINode` creation is held (it lands owned by the earlier `Node`; the
+/// garbage collector may delete it at any time): the hook either fails
+/// transiently or acknowledges with a live `CSINode` owned by the new
+/// `Node`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6_3_a_a_registration_never_acks_across_node_incarnations() {
+    const X: &str = "x.csi.example.com";
+    const OTHER: &str = "csi-incarnation-node";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server_with(dir.path(), true)).await;
+    let r = &remote;
+    let (faults, registry, sync) = Box::pin(other_node_sync(&handle, r, OTHER)).await;
+    registry.mark_initial_scan_complete();
+    faults.create_barrier.store(true, Ordering::SeqCst);
+    let hook = tokio::spawn({
+        let sync = sync.clone();
+        async move {
+            sync.before_commit(Arc::new(registered(X, "x-1", None, &[])))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), faults.barrier_arrived.notified())
+        .await
+        .expect("the creation is held");
+    let (_old, new_uid) = Box::pin(recreate_node(r, OTHER)).await;
+    assert!(release_held(&faults).await, "the held creation landed");
+    match hook.await.unwrap() {
+        Ok(()) => {
+            let c = csi_node_named(r, OTHER)
+                .await
+                .expect("acknowledged with a live CSINode");
+            assert!(
+                c.metadata
+                    .owner_references
+                    .iter()
+                    .any(|o| o.kind == "Node" && o.uid == new_uid),
+                "acknowledged with the new Node's CSINode: {:?}",
+                c.metadata.owner_references
+            );
+            assert!(node_ids(&node_named(r, OTHER).await.unwrap()).contains_key(X));
+        }
+        Err(st) => assert!(st.is_transient(), "{st:?}"),
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-A2-4-R6-3: a registration whose final `Node` read fails never
+/// acknowledges (a transient failure), however much it published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6_3_b_a_failed_final_node_read_never_acks() {
+    const X: &str = "x.csi.example.com";
+    const OTHER: &str = "csi-final-read-node";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server_with(dir.path(), true)).await;
+    let r = &remote;
+    let (faults, registry, sync) = Box::pin(other_node_sync(&handle, r, OTHER)).await;
+    registry.mark_initial_scan_complete();
+    faults.fail_node_get_after(1, 500);
+    let st = sync
+        .before_commit(Arc::new(registered(X, "x-1", None, &[])))
+        .await
+        .expect_err("no acknowledgement without the final observation");
+    assert!(st.is_transient(), "{st:?}");
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-A2-4-R6-5: a previous process's `nodes/status` patch adding a
+/// topology label, delayed past the restart: the new process fences the
+/// `Node` on its first pass, so the patch is refused once it arrives, and
+/// another value of that label registers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6_5_a_delayed_topology_patch_of_a_previous_process_is_refused() {
+    const X: &str = "x.csi.example.com";
+    const ZONE: &str = "topology.example.com/zone";
+    const OTHER: &str = "csi-late-label-node";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server_with(dir.path(), true)).await;
+    let r = &remote;
+    let (faults, old_registry, old) = Box::pin(other_node_sync(&handle, r, OTHER)).await;
+    old_registry.mark_initial_scan_complete();
+    faults.node_barrier.store(true, Ordering::SeqCst);
+    let hook = old.before_commit(Arc::new(registered(X, "x-1", None, &[(ZONE, "z2")])));
+    cancel_at_barrier(&faults, hook).await;
+    drop(old);
+
+    let (_faults, registry, sync) = racing_sync_for(&handle, OTHER);
+    registry.mark_initial_scan_complete();
+    pass_ok(&sync).await;
+    assert!(
+        !release_held(&faults).await,
+        "the previous process's patch is refused"
+    );
+    assert_eq!(label(&node_named(r, OTHER).await.unwrap(), ZONE), None);
+    let x = registered(X, "x-3", None, &[(ZONE, "z3")]);
+    Box::pin(register(&sync, &registry, &x))
+        .await
+        .expect("z3 registers");
+    assert_eq!(
+        label(&node_named(r, OTHER).await.unwrap(), ZONE).as_deref(),
+        Some("z3")
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-A2-4-R6-6: a pass planned while `x-2` was registered has its
+/// repair write held; meanwhile `x-2` is rolled back to `x-1` and `x-1`
+/// republished on both objects. The held write conflicts and the pass
+/// drops its stale plan: when it returns both objects still carry `x-1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6_6_a_rollback_during_a_conflict_retry_keeps_the_restored_driver() {
+    const X: &str = "x.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, faults, registry, sync) = Box::pin(converged_with_y(dir.path())).await;
+    let r = &remote;
+    let one = registered(X, "x-1", None, &[]);
+    Box::pin(register(&sync, &registry, &one))
+        .await
+        .expect("register x-1");
+    let one = registry.get(X).expect("x-1 registered");
+    let two = Arc::new(registered(X, "x-2", None, &[]));
+    let _prev = registry.register_arc(Arc::clone(&two));
+    let mut c = csi_node(r).await.unwrap();
+    c.spec
+        .drivers
+        .get_or_insert_with(Vec::new)
+        .retain(|d| d.name != X);
+    r.update_typed(&admin(), &Kube::new(c), &UpdateOptions::default())
+        .await
+        .expect("strip x");
+    faults.barrier.store(true, Ordering::SeqCst);
+    let pass = tokio::spawn({
+        let sync = sync.clone();
+        async move { Box::pin(sync.pass()).await.len() }
+    });
+    tokio::time::timeout(Duration::from_secs(5), faults.barrier_arrived.notified())
+        .await
+        .expect("the repair write is held");
+    assert!(registry.rollback(&two, Some(one)));
+    Box::pin(replace_with(r, X, "x-1")).await;
+    assert!(!release_held(&faults).await, "the held write conflicts");
+    let _failures = pass.await.unwrap();
+    assert_eq!(
+        node_ids(&node(r).await.unwrap()).get(X).map(String::as_str),
+        Some("x-1")
+    );
+    assert_eq!(
+        find(&csi_node(r).await.unwrap(), X).map(|d| d.node_id),
+        Some("x-1".to_owned())
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-R6-WATCH: every `Node` watch open hangs: the loop's watch gives up
+/// on each open at the call deadline and reconnects, and periodic passes
+/// keep repairing drift meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_a_stuck_open_reconnects_and_passes_continue() {
+    const Y: &str = "y.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, faults, registry, sync) = Box::pin(converged_with_y(dir.path())).await;
+    let r = &remote;
+    faults.watch_stall.store(true, Ordering::SeqCst);
+    let run = tokio::spawn(sync.clone().run());
+    let mut c = csi_node(r).await.unwrap();
+    c.spec
+        .drivers
+        .get_or_insert_with(Vec::new)
+        .retain(|d| d.name != Y);
+    r.update_typed(&admin(), &Kube::new(c), &UpdateOptions::default())
+        .await
+        .expect("drift");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let healed = names(&csi_node(r).await.unwrap()).contains(Y);
+        if healed && faults.watch_opens.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "healed={healed} opens={}",
+            faults.watch_opens.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    run.abort();
+    assert_eq!(registry.names().len(), 1);
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-R6-BACKOFF: a competing writer changes the `Node` before every
+/// one of the loop's patches (each a genuine `409`, each also a watch
+/// event waking the loop): exhausted passes are throttled regardless of
+/// those wakes. Over 6 s: at most 30 patches (6 per pass, passes 1 s, 2 s,
+/// 4 s apart); without the throttle the wakes drive passes back to back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backoff_conflicts_are_throttled_against_a_competing_node_writer() {
+    const OTHER: &str = "csi-contended-node";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server_with(dir.path(), true)).await;
+    let r = &remote;
+    let (faults, registry, sync) = Box::pin(other_node_sync(&handle, r, OTHER)).await;
+    registry.mark_initial_scan_complete();
+    registry.register(registered("x.csi.example.com", "x-1", None, &[]));
+    faults.compete.store(true, Ordering::SeqCst);
+    let run = tokio::spawn(sync.clone().run());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    run.abort();
+    let patches = faults.node_patches();
+    println!(
+        "F-321-R6-BACKOFF: {patches} Node patches in 6 s against a competing writer \
+         ({} competing writes)",
+        faults.competed.load(Ordering::SeqCst)
+    );
+    assert!(patches <= 30, "throttled: {patches} patches in 6 s");
+
+    handle.shutdown().await.unwrap();
 }
