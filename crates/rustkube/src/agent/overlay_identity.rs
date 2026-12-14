@@ -400,4 +400,27 @@ mod tests {
         assert_eq!(reused.pod_overlay.vxlan.vni, 9);
         assert_eq!(reused.pod_overlay.backend, PodNetworkBackend::Vxlan);
     }
+
+    /// F-324 r4 R3-5: a worker beside a voter names host-gw in its env
+    /// file; that explicit backend is kept over a vxlan identity the
+    /// control plane publishes, a fresh one or the one cached from an
+    /// earlier start (a warning, never an overlay on the shared host).
+    #[test]
+    fn an_explicit_host_gw_wins_over_a_published_or_cached_overlay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for (what, remembered) in [("published", fresh(P, None)), ("cached", r(Some(P), true))] {
+            let mut cfg = agent_cfg(&["--pod-network-backend", "host-gw"], dir);
+            let w = apply(&mut cfg, remembered)
+                .unwrap_or_else(|e| panic!("{what}: {e}"))
+                .unwrap_or_else(|| panic!("{what}: no warning"));
+            assert!(w.contains("host-gw") && w.contains("vxlan"), "{what}: {w}");
+            assert_eq!(cfg.pod_overlay.backend, PodNetworkBackend::HostGw, "{what}");
+        }
+        // Without the flag the published overlay is taken: why colocation
+        // requires it.
+        let mut cfg = agent_cfg(&[], dir);
+        apply(&mut cfg, r(Some(P), true)).unwrap();
+        assert_eq!(cfg.pod_overlay.backend, PodNetworkBackend::Vxlan);
+    }
 }

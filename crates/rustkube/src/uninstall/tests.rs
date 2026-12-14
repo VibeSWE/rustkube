@@ -1416,3 +1416,95 @@ fn uninstall_all(units: &Path) {
     }
     assert_eq!(installed_roles(units), (false, false));
 }
+
+/// A host with nothing on it beyond what a test names: no roots, no
+/// mounts, no processes.
+struct NoHost;
+
+impl crate::colocation::Probe for NoHost {
+    fn meta(&self, _: &Path) -> Option<crate::colocation::Meta> {
+        None
+    }
+    fn list(&self, _: &Path) -> Vec<String> {
+        Vec::new()
+    }
+    fn read(&self, _: &Path) -> std::io::Result<String> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+    fn started(&self, _: u32) -> Option<i64> {
+        None
+    }
+    fn cmdline(&self, _: u32) -> Option<Vec<String>> {
+        None
+    }
+}
+
+/// F-324 r4 (S1, R3-1, R3-3): uninstall on a host with both roles reads
+/// each role from its unit and accepts only the fixed default layout; a
+/// custom voter data root or runtime socket, or a custom worker data root,
+/// is refused before anything is planned. R3-11: the plan keeps what was
+/// resolved about the agent.
+#[test]
+fn a_colocated_host_must_be_in_the_default_layout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let roles = |yaml: &str, agent_data: &str| {
+        let config = tmp.path().join("config.yaml");
+        std::fs::write(&config, yaml).unwrap();
+        let join = service::AgentJoin {
+            server: "https://10.0.0.5:6443".to_owned(),
+            ca_cert: pb("/root/ca.crt"),
+            token_file: None,
+            node_name: "worker-1".to_owned(),
+            data_dir: pb(agent_data),
+        };
+        let agent = service::render(
+            &service::Mode::Agent(join),
+            Path::new(service::DEFAULT_BIN),
+            true,
+        )
+        .unwrap();
+        crate::hostroles::Roles {
+            server: Some(crate::hostroles::unit_settings(&[format!(
+                "[Service]\nExecStart={} server --config {}\n",
+                service::DEFAULT_BIN,
+                config.display()
+            )])),
+            agent: Some(crate::hostroles::unit_settings(&[agent[1].1.clone()])),
+            agent_rt: true,
+            ..crate::hostroles::Roles::default()
+        }
+    };
+    let read = crate::hostroles::read_file;
+    let voter = "data-dir: /var/lib/rustkube\ndisable-agent: true\n";
+    colocated_layout(&roles(voter, service::AGENT_DATA_DIR), &read, &NoHost).unwrap();
+    for (yaml, agent_data, want) in [
+        (
+            "data-dir: /srv/voter\ndisable-agent: true\n",
+            service::AGENT_DATA_DIR,
+            "/srv/voter",
+        ),
+        (
+            "data-dir: /var/lib/rustkube\ndisable-agent: true\nruntime-socket: /srv/rk/rt.sock\n",
+            service::AGENT_DATA_DIR,
+            "/srv/rk/rt.sock",
+        ),
+        (voter, "/srv/rk/worker", "/srv/rk/worker"),
+    ] {
+        let e = colocated_layout(&roles(yaml, agent_data), &read, &NoHost).unwrap_err();
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    // One role alone keeps today's behaviour.
+    let mut alone = roles("data-dir: /srv/voter\n", service::AGENT_DATA_DIR);
+    alone.agent = None;
+    colocated_layout(&alone, &read, &NoHost).unwrap();
+    // R3-11: the agent's resolved facts stay in the layout.
+    let facts = crate::hostroles::AgentFacts {
+        data_dir: pb(service::AGENT_DATA_DIR),
+        env_files: vec![pb(service::AGENT_ENV_FILE)],
+        args: vec!["--pod-network-backend".to_owned(), "host-gw".to_owned()],
+        backend: Some(pod_overlay::PodNetworkBackend::HostGw),
+    };
+    let mut layout = Layout::defaults();
+    layout.add_agent(&facts);
+    assert_eq!(layout.agent, Some(facts));
+}
