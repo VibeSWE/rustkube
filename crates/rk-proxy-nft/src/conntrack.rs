@@ -788,17 +788,35 @@ pub struct CtEntry {
 /// * An entry is stale when its original destination is an `ip:port` frontend
 ///   whose set lacks the entry's reply source, **or else** when its original
 ///   destination port is a NodePort whose set lacks it (cleanup.go:139-156,
-///   including the fall-through from a frontend that does contain it). Like
-///   upstream, the NodePort match deletes such a flow to any destination on that
-///   port.
+///   including the fall-through from a frontend that does contain it).
+///   Deliberately narrower than upstream (which matches the port alone, to any
+///   destination): once [`Self::set_node_port_destinations`] is given the
+///   addresses the NodePorts accept on, only a flow to one of them is judged
+///   by the NodePort, so a flow to another Service's `ClusterIP` on a port that
+///   equals a NodePort number keeps its serving backend (verifier
+///   `udp_overlap_clusterip_kept`; upstream's own note at cleanup.go:113-117
+///   wants this restriction).
 ///
 /// One `ip:port` (or NodePort) claimed by several Services keeps the set of the
 /// Service the dataplane dispatches it to (`ProxyState` `dispatch_v4/v6`, built
 /// first-claimant-wins by `rk-proxy-model`); upstream overwrites in Go map order
 /// (cleanup.go:103-121), so the owner is unspecified there.
 ///
+/// R5-7, the upstream limit kept: only CURRENT frontends are judged. A Service
+/// deleted while no proxy ran, or a NodePort whose Service has no serving
+/// endpoints, has no entry, so a sustained flow to it survives a restart, as
+/// with upstream (cleanup.go:67-123); a host reboot clears it.
+///
 /// [`Self::retire_node_port`] adds a NodePort with no serving set that matches
-/// only translated flows (`rustkube uninstall`: nothing serves it afterwards).
+/// only translated flows to a NodePort destination (`rustkube uninstall`:
+/// nothing serves it afterwards).
+///
+/// RC16FC-07 rollback note: an entry with a NULL NAT binding (`orig` dst = a
+/// frontend, `reply` src = that frontend: made by a packet sent while no proxy
+/// table translated it, e.g. right after `rustkube uninstall`) is stale for
+/// every frontend that has the frontend as no backend, so this reconcile (and
+/// upstream kube-proxy's) deletes it on the next sweep; an older release that
+/// only evicts removed backends never does (see `rustkube uninstall`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UdpStaleFilter {
     ip_frontends: BTreeMap<(IpAddr, u16), BTreeSet<(IpAddr, u16)>>,
@@ -806,6 +824,11 @@ pub struct UdpStaleFilter {
     node_ports: BTreeMap<(bool, u16), BTreeSet<(IpAddr, u16)>>,
     /// Keyed `(is_ipv6, node_port)`: retired NodePorts (see [`UdpStaleFilter`]).
     retired_node_ports: BTreeSet<(bool, u16)>,
+    /// RC16FC-07-R5-3: the destinations a NodePort accepts on (the host's
+    /// local addresses, or the configured `node_port_addresses`); a flow to
+    /// any other one is not judged by a NodePort. `None`: unrestricted, as
+    /// upstream (only filters built without an address view).
+    node_port_dsts: Option<Vec<IpCidr>>,
 }
 
 impl UdpStaleFilter {
@@ -846,6 +869,22 @@ impl UdpStaleFilter {
         self.retired_node_ports.insert((is_ipv6, port));
     }
 
+    /// RC16FC-07-R5-3: a NodePort (live or retired) matches only flows whose
+    /// original destination is in `dsts` (where the NodePorts accept traffic:
+    /// the host's `RT_TABLE_LOCAL` `RTN_LOCAL` prefixes, or the configured
+    /// `node_port_addresses`), so another system's DNAT to a remote address,
+    /// or another Service's `ClusterIP`, on the same port is never judged by
+    /// it. The live reconcile and `rustkube uninstall` always set it.
+    pub fn set_node_port_destinations(&mut self, dsts: Vec<IpCidr>) {
+        self.node_port_dsts = Some(dsts);
+    }
+
+    /// Whether any live or retired NodePort is present.
+    #[must_use]
+    pub fn has_node_ports(&self) -> bool {
+        !self.node_ports.is_empty() || !self.retired_node_ports.is_empty()
+    }
+
     /// Whether no frontend is present (a reconcile would delete nothing).
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -880,14 +919,21 @@ impl UdpStaleFilter {
             return true;
         }
         let node_port = (dst.is_ipv6(), entry.orig.dst_port);
-        if self
-            .node_ports
-            .get(&node_port)
-            .is_some_and(|serving| !serving.contains(&backend))
+        let np_dst = self
+            .node_port_dsts
+            .as_ref()
+            .map(|dsts| dsts.iter().any(|c| c.contains(dst)));
+        if np_dst != Some(false)
+            && self
+                .node_ports
+                .get(&node_port)
+                .is_some_and(|serving| !serving.contains(&backend))
         {
             return true;
         }
-        self.retired_node_ports.contains(&node_port) && backend != (dst, entry.orig.dst_port)
+        np_dst != Some(false)
+            && self.retired_node_ports.contains(&node_port)
+            && backend != (dst, entry.orig.dst_port)
     }
 }
 
