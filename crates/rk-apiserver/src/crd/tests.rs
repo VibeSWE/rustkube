@@ -2021,3 +2021,57 @@ fn cr_watch_progress_bookmark_at_waits_for_snapshot_and_stops_when_closed() {
     assert!(wl_closed.progress_bookmark_at(future_p).is_none());
     assert!(wl_closed.progress_bookmark().is_none());
 }
+
+/// F-320 audit2 R4-1(b): a compiled CRD is reused for a newer revision only
+/// when the stored `spec` bytes are the ones it was compiled from, even when
+/// uid, generation and names did not move.
+#[test]
+fn f320_r4_refresh_reuses_a_compilation_only_for_the_same_spec_bytes() {
+    let at = |default: &str, rv: &str| -> CustomResourceDefinition {
+        let mut v = version("v1", true);
+        v["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["size"]["default"] =
+            json!("__D__");
+        let mut c = crd(&[v]);
+        c["metadata"]["uid"] = json!("f320-r4");
+        c["metadata"]["generation"] = json!(1);
+        c["metadata"]["resourceVersion"] = json!(rv);
+        let text = c.to_string().replace(r#""__D__""#, default);
+        let mut w = Vec::new();
+        rk_wire::decode_json(text.as_bytes(), &rk_wire::DecodeOptions::default(), &mut w).unwrap()
+    };
+    let first = at("9223372036854775808", "10");
+    let compiled = rk_crd::compile_crd(&first).unwrap();
+    assert!(compiled.input_digest.is_some());
+    // Same spec bytes at a newer revision (a status write): reused.
+    let status_only = super::refresh_compiled(&compiled, &at("9223372036854775808", "11"), &[])
+        .expect("same spec bytes are reused");
+    assert_eq!(status_only.mod_rev, 11);
+    // Other spec bytes at the same generation: recompiled.
+    for other in [
+        "9223372036854775809",
+        "9223372036854775808.0",
+        " 9223372036854775808",
+    ] {
+        assert!(
+            super::refresh_compiled(&compiled, &at(other, "12"), &[]).is_none(),
+            "{other} must be recompiled"
+        );
+    }
+    // The two spellings upstream decodes alike compile to the same default.
+    let a = rk_crd::compile_crd(&first).unwrap();
+    let b = rk_crd::compile_crd(&at("9223372036854775809", "12")).unwrap();
+    let default_of = |c: &rk_crd::CompiledCrd| {
+        let v = c.version("v1").unwrap();
+        let mut doc = rk_dyndoc::DynDoc::parse(br#"{"spec":{}}"#).unwrap();
+        v.schema.apply_defaults(&mut doc).unwrap();
+        let mut out = Vec::new();
+        doc.encode_canonical(&mut out);
+        String::from_utf8(out).unwrap()
+    };
+    assert_eq!(default_of(&a), default_of(&b));
+    assert!(
+        default_of(&a).contains("9223372036854776000"),
+        "{}",
+        default_of(&a)
+    );
+}
