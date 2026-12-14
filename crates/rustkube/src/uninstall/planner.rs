@@ -273,6 +273,10 @@ pub struct Layout {
     /// The staying role's state roots: no data / run dir of this plan may
     /// overlap one ([`Layout::overlapping_roots`], A2-2).
     pub protect_roots: Vec<PathBuf>,
+    /// F-324 r6 S2: a host with both roles: the trees are the fixed
+    /// defaults (nothing from configuration), and an unsafe one is skipped
+    /// ([`crate::uninstall::skip_unsafe_targets`]).
+    pub fixed_layout: bool,
 }
 
 /// The role that stays installed when `--role` removes the other one, as
@@ -379,6 +383,7 @@ impl Layout {
             keep_pod_routes: false,
             keep_overlay_device: false,
             protect_roots: Vec::new(),
+            fixed_layout: false,
         }
     }
 

@@ -1594,42 +1594,215 @@ fn resolved(
     (r.map(|()| layout), warnings)
 }
 
-/// D3: on a dual-role host the plan's trees are the removed role's FIXED
-/// defaults, never paths from configuration, and the staying role's fixed
-/// paths are protected; a deviation refuses a role uninstall and only
-/// warns for plain `--role all`.
+/// S1: on a host with both roles a role uninstall is refused before any
+/// step, whichever role is named, with or without --keep-data, and
+/// whatever order systemd lists the units in; the refusal names the
+/// sequence that works. A single-role host keeps its role scope.
+#[test]
+fn a_role_scope_is_refused_on_a_dual_role_host() {
+    let units = dual_units(&format!("{VOTER_WORDS} --pod-network-backend host-gw"));
+    let mut reversed = units.clone();
+    reversed.0.reverse();
+    for u in [&units, &reversed] {
+        for role in [Role::Agent, Role::Server] {
+            for keep in [false, true] {
+                let (r, _) = resolved(role, keep, Ok(u.clone()));
+                let e = r.err().unwrap();
+                assert_eq!(e, DUAL_ROLE_SCOPE, "{role:?} {keep}");
+                assert!(e.contains(
+                    "dual-role host: run `rustkube uninstall --role all --keep-data`, then \
+                     reinstall the role you want to keep"
+                ));
+            }
+        }
+    }
+    // A failed discovery with both roles' unit files on disk is a dual
+    // host too.
+    let both_on_disk = OnDisk(vec![
+        Path::new(service::DEFAULT_UNIT_DIR).join(service::SERVER_UNIT),
+        Path::new(service::DEFAULT_UNIT_DIR).join(service::AGENT_UNIT),
+    ]);
+    let mut layout = Layout::defaults();
+    let r = resolve_roles(
+        &mut layout,
+        Role::Agent,
+        false,
+        Err("no systemd".to_owned()),
+        &crate::hostroles::read_file,
+        &both_on_disk,
+        &mut Vec::new(),
+    );
+    assert_eq!(r, Err(DUAL_ROLE_SCOPE.to_owned()));
+    // One role: its scope still works.
+    let mut agent_only = units;
+    agent_only.0.retain(|u| u.name != service::SERVER_UNIT);
+    let (l, _) = resolved(Role::Agent, false, Ok(agent_only));
+    assert!(!l.unwrap().fixed_layout);
+}
+
+/// [`NoHost`] with these paths present (plain files).
+struct OnDisk(Vec<PathBuf>);
+
+impl crate::colocation::Probe for OnDisk {
+    fn meta(&self, p: &Path) -> Option<crate::colocation::Meta> {
+        self.0
+            .iter()
+            .any(|q| q == p)
+            .then(crate::colocation::Meta::default)
+    }
+    fn list(&self, _: &Path) -> Vec<String> {
+        Vec::new()
+    }
+    fn read(&self, _: &Path) -> std::io::Result<String> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+    fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
+        panic!("process {pid} read")
+    }
+}
+
+/// S2 / R5-1: on a host with both roles the plan's trees are ALWAYS the
+/// fixed defaults, never paths read from configuration: a voter whose
+/// configuration names an unrelated, populated pin root or socket dir
+/// warns, and the plan (omitted or explicit `--role all`, with or without
+/// --keep-data) never removes that dir.
 #[test]
 fn a_dual_role_plan_uses_fixed_paths_only() {
-    let units = dual_units(&format!("{VOTER_WORDS} --pod-network-backend host-gw"));
-    let (l, _) = resolved(Role::Agent, false, Ok(units.clone()));
-    let l = l.unwrap();
-    assert_eq!(l.data_dirs, [pb(service::AGENT_DATA_DIR)]);
-    assert_eq!(l.run_dirs, [pb(service::AGENT_RUN_DIR)]);
-    assert_eq!(l.etc_dir, pb(service::AGENT_ETC_DIR));
-    assert!(l.agent.is_some());
-    for k in crate::colocation::VOTER_KEEPS {
-        assert!(l.protect_roots.contains(&pb(k)), "{k}");
-    }
-    let (l, _) = resolved(Role::Server, false, Ok(units));
-    let l = l.unwrap();
-    assert_eq!(l.data_dirs, [pb(crate::colocation::VOTER_DATA_DIR)]);
-    for k in crate::colocation::AGENT_KEEPS {
-        assert!(l.protect_roots.contains(&pb(k)), "{k}");
-    }
-    // A pin root in the voter's PKI: refused for a scoped removal and for
-    // --keep-data; plain `--role all` warns and goes on.
-    let pki_pin = format!("{VOTER_WORDS} --proxy-bpf-pin-root /var/lib/rustkube/pki");
-    for (role, keep) in [
-        (Role::Agent, false),
-        (Role::All, true),
-        (Role::Server, true),
+    assert_eq!(choose_role(None), Role::All);
+    let defaults = Layout::defaults();
+    for words in [
+        format!("{VOTER_WORDS} --proxy-bpf-pin-root /srv/shared"),
+        format!("{VOTER_WORDS} --proxy-bpf-pin-root /var/lib/rustkube/pki"),
+        format!("{VOTER_WORDS} --runtime-socket /srv/sock/rt.sock"),
+        "--data-dir /srv/voter --disable-agent".to_owned(),
     ] {
-        let (r, _) = resolved(role, keep, Ok(dual_units(&pki_pin)));
-        let e = r.err().unwrap();
-        assert!(e.contains("nothing was changed"), "{role:?} {keep}: {e}");
+        for keep in [false, true] {
+            let (l, warnings) = resolved(choose_role(None), keep, Ok(dual_units(&words)));
+            let l = l.unwrap();
+            assert!(l.fixed_layout, "{words}");
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("only the fixed default paths")),
+                "{words}: {warnings:?}"
+            );
+            assert_eq!(l.data_dirs, defaults.data_dirs, "{words}");
+            assert_eq!(l.run_dirs, defaults.run_dirs, "{words}");
+            assert_eq!(l.bpf_pin_roots, defaults.bpf_pin_roots, "{words}");
+            assert_eq!(l.cgroup_parents, defaults.cgroup_parents, "{words}");
+            assert!(l.protect_roots.is_empty() && l.agent.is_some());
+            let mut existing = l.recursive_roots();
+            existing.extend(["/srv/shared", "/srv/sock", "/srv/voter"].map(pb));
+            let sc = Scan {
+                existing,
+                ..Scan::default()
+            };
+            let pl = plan(&l, &sc, Options { keep_data: keep });
+            for st in &pl.steps {
+                if let Step::RemoveTree(t) = st {
+                    assert!(
+                        crate::colocation::REMOVED_ROOTS
+                            .iter()
+                            .any(|r| t == Path::new(r)),
+                        "{words}: {}",
+                        t.display()
+                    );
+                }
+            }
+        }
     }
-    let (r, warnings) = resolved(Role::All, false, Ok(dual_units(&pki_pin)));
-    assert!(r.is_ok() && !warnings.is_empty());
+}
+
+/// S2 / R5-4: a fixed tree that fails the rendered-path checks on a dual
+/// host is skipped and reported, never removed: the worker's log root
+/// symlinked (into the voter's tree), a file where a directory belongs, a
+/// bind-mounted run dir, or the tree an outside path aliases.
+#[test]
+fn unsafe_fixed_trees_are_skipped_and_reported() {
+    let units = dual_units(&format!("{VOTER_WORDS} --pod-network-backend host-gw"));
+    let (l, _) = resolved(Role::All, false, Ok(units));
+    let l = l.unwrap();
+    let sc = Scan {
+        existing: l.recursive_roots(),
+        ..Scan::default()
+    };
+    let agent = pb(service::AGENT_DATA_DIR);
+    let voter = pb(crate::colocation::VOTER_DATA_DIR);
+    let logs = crate::colocation::AGENT_LOGS_DIR;
+    let pods = crate::colocation::AGENT_PODS_DIR;
+    let run = service::AGENT_RUN_DIR;
+    for (problem, skipped, removed) in [
+        (logs, vec![agent.clone()], vec![voter.clone(), pb(run)]),
+        (pods, vec![agent.clone()], vec![voter.clone()]),
+        (run, vec![pb(run)], vec![agent.clone(), voter.clone()]),
+        (
+            crate::colocation::VOTER_DATA_DIR,
+            vec![voter.clone()],
+            vec![agent.clone()],
+        ),
+        (
+            "/var/lib",
+            vec![voter.clone(), agent.clone()],
+            vec![pb(run)],
+        ),
+    ] {
+        let mut pl = plan(&l, &sc, Options { keep_data: false });
+        for t in skipped.iter().chain(&removed) {
+            assert!(
+                pl.steps.contains(&Step::RemoveTree(t.clone())),
+                "{}",
+                t.display()
+            );
+        }
+        skip_unsafe_targets(&mut pl, &[(pb(problem), "it is a symlink".to_owned())]);
+        for t in &skipped {
+            assert!(
+                !pl.steps.contains(&Step::RemoveTree(t.clone())),
+                "{problem}"
+            );
+            assert!(
+                pl.kept.iter().any(|k| Path::new(&k.what) == t
+                    && k.why.contains("not removed, unsafe: it is a symlink")),
+                "{problem}: {:?}",
+                pl.kept
+            );
+        }
+        for t in &removed {
+            assert!(pl.steps.contains(&Step::RemoveTree(t.clone())), "{problem}");
+        }
+    }
+    // From the real checks: the log root a symlink.
+    let logs_link = LogsLink;
+    let problems = crate::colocation::rendered_path_problems(&logs_link, None).unwrap();
+    let mut pl = plan(&l, &sc, Options { keep_data: false });
+    skip_unsafe_targets(&mut pl, &problems);
+    assert!(!pl.steps.contains(&Step::RemoveTree(agent)));
+    assert!(
+        pl.steps
+            .contains(&Step::RemoveTree(pb(service::AGENT_RUN_DIR)))
+    );
+}
+
+/// A host whose worker log root is a symlink (and nothing else exists).
+struct LogsLink;
+
+impl crate::colocation::Probe for LogsLink {
+    fn meta(&self, p: &Path) -> Option<crate::colocation::Meta> {
+        (p == Path::new(crate::colocation::AGENT_LOGS_DIR)).then_some(crate::colocation::Meta {
+            symlink: true,
+            dir: false,
+            dev: 1,
+        })
+    }
+    fn list(&self, _: &Path) -> Vec<String> {
+        Vec::new()
+    }
+    fn read(&self, _: &Path) -> std::io::Result<String> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+    fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
+        panic!("process {pid} read")
+    }
 }
 
 /// D4 / R4-3: with --keep-data or a role uninstall, a failed discovery,
@@ -1660,7 +1833,11 @@ fn unresolved_roles_refuse_when_anything_is_kept() {
             (Role::Server, true),
         ] {
             let (r, _) = resolved(role, keep, units.clone());
-            assert!(r.is_err(), "{name} {role:?} keep={keep}");
+            let e = r
+                .err()
+                .unwrap_or_else(|| panic!("{name} {role:?} keep={keep}"));
+            // S6: never a command the strict rules refuse.
+            assert!(!e.contains("--role agent`"), "{name}: {e}");
         }
         let (r, _) = resolved(Role::All, false, units);
         assert!(r.is_ok(), "{name}: plain --role all goes on: {:?}", r.err());
@@ -1707,12 +1884,15 @@ fn the_rollback_runs_unattended_on_the_default_dual_role_layout() {
     let (l, warnings) = resolved(Role::All, true, Ok(units));
     let l = l.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert!(l.protect_roots.is_empty());
+    assert!(l.protect_roots.is_empty() && l.fixed_layout);
     let sc = Scan {
         existing: l.recursive_roots(),
         ..Scan::default()
     };
-    let pl = plan(&l, &sc, Options { keep_data: true });
+    let mut pl = plan(&l, &sc, Options { keep_data: true });
+    let before = pl.clone();
+    skip_unsafe_targets(&mut pl, &[]);
+    assert_eq!(pl, before);
     let kept: Vec<&str> = pl.kept.iter().map(|k| k.what.as_str()).collect();
     for d in [
         crate::colocation::VOTER_DATA_DIR,
@@ -1727,4 +1907,115 @@ fn the_rollback_runs_unattended_on_the_default_dual_role_layout() {
     }
     let keep: Vec<&PathBuf> = l.data_dirs.iter().chain([&l.etc_dir]).collect();
     guard_with(&keep, &pl.steps, &[]).unwrap();
+}
+
+/// The rc16 worker's unit files (f46f3178c): `agent --join … --token-file
+/// …` (this binary's agent parser cannot read it) and its runtime on
+/// /run/rustkube.
+fn rc16_worker_units() -> Units {
+    let b = service::DEFAULT_BIN;
+    let agent = format!(
+        "[Service]\nEnvironmentFile=-/etc/rustkube/rustkube.env\nExecStart={b} agent --join \
+         https://10.0.0.5:6443 --token-file /etc/rustkube/join-token --data-dir \
+         /var/lib/rustkube-agent $RUSTKUBE_AGENT_ARGS\n"
+    );
+    let rt = format!(
+        "[Service]\nEnvironmentFile=-/etc/rustkube/rustkube.env\nExecStart={b} __anchor \
+         --socket rustkube-agent-rt -- {b} __rt --anchor rustkube-agent-rt --run-dir \
+         /run/rustkube --launch {b} --log-root /var/lib/rustkube-agent/logs --volume-root \
+         /var/lib/rustkube-agent/kubelet/pods --cgroup-parent /sys/fs/cgroup/rustkube-agent\n"
+    );
+    let mut out = (Vec::new(), std::collections::BTreeMap::new());
+    for (name, text) in [(service::AGENT_UNIT, agent), (service::AGENT_RT_UNIT, rt)] {
+        let f = Path::new(service::DEFAULT_UNIT_DIR).join(name);
+        out.1.insert(f.clone(), text);
+        out.0.push(crate::hostroles::UnitState {
+            name: name.to_owned(),
+            loaded: true,
+            fragment: Some(f),
+            ..crate::hostroles::UnitState::default()
+        });
+    }
+    out
+}
+
+/// Applies the S6 sequence a refusal names (`systemctl disable --now
+/// UNITS`, `rm -f FILES`, `systemctl daemon-reload`) to `units`: the named
+/// units and files are gone afterwards.
+fn apply_sequence(refusal: &str, units: &Units) -> Units {
+    let between = |a: &str, b: &str| {
+        let rest = refusal.split_once(a).map(|x| x.1).unwrap_or_default();
+        rest.split_once(b)
+            .map(|x| x.0.to_owned())
+            .unwrap_or_default()
+    };
+    let disabled = between("`systemctl disable --now ", "`");
+    let removed = between("`rm -f ", "`");
+    assert!(refusal.contains("`systemctl daemon-reload`"), "{refusal}");
+    let mut out = units.clone();
+    out.0.retain(|u| !disabled.split(' ').any(|n| n == u.name));
+    out.1
+        .retain(|f, _| !removed.split(' ').any(|r| Path::new(r) == f.as_path()));
+    for u in &out.0 {
+        let f = u.fragment.as_ref().unwrap();
+        assert!(
+            out.1.contains_key(f),
+            "{} still named but its file is gone",
+            u.name
+        );
+    }
+    out
+}
+
+/// S6 / R5-9: a single-role `--keep-data` uninstall of the rc16 worker and
+/// of a runtime-only host refuses with a sequence that works: applied to
+/// the same fragments, the next `uninstall --keep-data` resolves strictly
+/// and keeps the worker's data. On a dual host the rc16 worker only warns
+/// (fixed trees).
+#[test]
+fn refusals_name_a_sequence_that_works() {
+    let rc16 = rc16_worker_units();
+    let mut rt_only = rc16.clone();
+    rt_only.0.retain(|u| u.name == service::AGENT_RT_UNIT);
+    for (name, units, want) in [
+        ("rc16 worker", rc16.clone(), 2),
+        ("runtime only", rt_only, 1),
+    ] {
+        let (r, _) = resolved(Role::All, true, Ok(units.clone()));
+        let e = r.err().unwrap_or_else(|| panic!("{name}: not refused"));
+        assert!(
+            e.contains("keep its data") && e.contains("then re-run"),
+            "{name}: {e}"
+        );
+        let after = apply_sequence(&e, &units);
+        assert_eq!(units.0.len() - after.0.len(), want, "{name}: {e}");
+        let (l, warnings) = resolved(Role::All, true, Ok(after));
+        let l = l.unwrap_or_else(|e| panic!("{name}: the sequence did not work: {e}"));
+        assert!(warnings.is_empty(), "{name}: {warnings:?}");
+        let sc = Scan {
+            existing: l.recursive_roots(),
+            ..Scan::default()
+        };
+        let pl = plan(&l, &sc, Options { keep_data: true });
+        assert!(
+            pl.kept.iter().any(|k| k.what == service::AGENT_DATA_DIR),
+            "{name}: {:?}",
+            pl.kept
+        );
+    }
+    // The rc16 worker beside a voter: plain and --keep-data go on with a
+    // warning, on the fixed trees.
+    let mut dual = dual_units(&format!("{VOTER_WORDS} --pod-network-backend host-gw"));
+    dual.0.retain(|u| u.name == service::SERVER_UNIT);
+    dual.0.extend(rc16.0);
+    dual.1.extend(rc16.1);
+    for keep in [false, true] {
+        let (l, warnings) = resolved(Role::All, keep, Ok(dual.clone()));
+        let l = l.unwrap();
+        assert!(l.fixed_layout && l.agent.is_none());
+        assert!(
+            warnings.iter().any(|w| w.contains("--join")),
+            "{warnings:?}"
+        );
+    }
 }
