@@ -875,3 +875,173 @@ fn overlay_residue_is_reported_in_text_and_json() {
         "{e}"
     );
 }
+
+/// RC16FC-07-R5-5: records the nf_tables / conntrack calls of the table steps
+/// and fails the ones asked to.
+#[derive(Default)]
+struct FakeNftCleanup {
+    calls: Vec<String>,
+    fail: &'static str,
+}
+
+impl exec::NftCleanup for FakeNftCleanup {
+    fn delete_table(&mut self, family: &str, name: &str) -> Result<(), String> {
+        self.calls.push(format!("delete {family} {name}"));
+        if self.fail == "delete" && name == PROXY_TABLE.1 {
+            return Err("injected delete failure".to_owned());
+        }
+        Ok(())
+    }
+
+    fn read_proxy_frontends(
+        &mut self,
+        name: &str,
+    ) -> Result<rk_proxy::rk_proxy_nft::UdpStaleFilter, String> {
+        self.calls.push(format!("read {name}"));
+        if self.fail == "read" {
+            return Err("injected read failure".to_owned());
+        }
+        let mut f = rk_proxy::rk_proxy_nft::UdpStaleFilter::default();
+        f.add_ip_frontend(std::net::IpAddr::from([10, 96, 0, 10]), 53, []);
+        Ok(f)
+    }
+
+    fn flush_udp(&mut self, _: &rk_proxy::rk_proxy_nft::UdpStaleFilter) -> Result<(), String> {
+        self.calls.push("flush".to_owned());
+        if self.fail == "flush" {
+            return Err("injected flush failure".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// RC16FC-07-R5-5, R5-4: an inconclusive proxy table discovery (netlink cannot
+/// be opened, or the owner probe fails) still plans the idempotent retirement;
+/// the executor attempts the deletion whatever fails (frontend read, delete,
+/// conntrack flush), a failure is exit 1, and the report requires a reboot.
+#[test]
+fn rc16fc07_inconclusive_proxy_discovery_still_retires_the_table() {
+    use rk_proxy::rk_proxy_nft::{FakeNftBackend, NftError, NftErrorKind};
+
+    let layout = Layout::defaults();
+    let proxy = (PROXY_TABLE.0.to_owned(), PROXY_TABLE.1.to_owned());
+    let mut warnings = Vec::new();
+    let mut sc = Scan::default();
+    sc.nft_tables = scan::nft_tables_via_netlink(
+        || Err::<FakeNftBackend, _>("injected open failure".to_owned()),
+        &mut sc.nft_unprobed,
+        &mut warnings,
+    );
+    assert!(sc.nft_tables.is_empty());
+    assert!(sc.nft_unprobed.contains(&proxy), "{:?}", sc.nft_unprobed);
+
+    let probed = FakeNftBackend::new();
+    probed.inject_probe_error(NftError::new(NftErrorKind::Io, "probe", "injected"));
+    let mut unprobed = Vec::new();
+    let found = scan::nft_tables_via_netlink(|| Ok(probed), &mut unprobed, &mut warnings);
+    assert!(found.is_empty(), "absent or unknown");
+    assert!(unprobed.contains(&proxy), "a failed probe is not absent");
+    assert!(
+        !unprobed.contains(&("inet".to_owned(), "rustkube_netpol".to_owned())),
+        "the next probe found it absent"
+    );
+
+    let p = plan(&layout, &sc, Options { keep_data: true });
+    let proxy_step = Step::DeleteNftTable {
+        family: proxy.0.clone(),
+        name: proxy.1.clone(),
+    };
+    assert!(p.steps.contains(&proxy_step), "{:?}", rendered(&p));
+    assert_eq!(p.reboot, Some(REBOOT_PROXY_UNPROBED));
+
+    for fail in ["", "read", "delete", "flush"] {
+        let mut nft = FakeNftCleanup {
+            fail,
+            ..FakeNftCleanup::default()
+        };
+        let results = exec::execute_with(&layout, &p.steps, &mut Vec::new(), true, &mut nft);
+        assert!(
+            nft.calls.contains(&format!("delete inet {}", proxy.1)),
+            "{fail}: {:?}",
+            nft.calls
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = report(
+            &mut out,
+            &mut err,
+            false,
+            false,
+            &p,
+            Some(&results),
+            &[],
+            &[],
+            &warnings,
+        );
+        assert_eq!(code, u8::from(!fail.is_empty()), "{fail}");
+        let err = String::from_utf8_lossy(&err);
+        assert!(err.contains("reboot required"), "{fail}: {err}");
+    }
+
+    // Found and retired: no reboot is required; a failed retirement needs one.
+    let found = Scan {
+        nft_tables: vec![proxy.clone()],
+        ..Scan::default()
+    };
+    let p = plan(&layout, &found, Options { keep_data: true });
+    assert_eq!(p.reboot, None);
+    let mut nft = FakeNftCleanup::default();
+    let results = exec::execute_with(&layout, &p.steps, &mut Vec::new(), true, &mut nft);
+    assert_eq!(
+        nft.calls,
+        vec![
+            format!("read {}", proxy.1),
+            format!("delete inet {}", proxy.1),
+            "flush".to_owned(),
+        ]
+    );
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = report(
+        &mut out,
+        &mut err,
+        true,
+        false,
+        &p,
+        Some(&results),
+        &[],
+        &[],
+        &[],
+    );
+    assert_eq!(code, 0);
+    assert!(
+        String::from_utf8_lossy(&out).contains("\"reboot_required\":false"),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    let mut nft = FakeNftCleanup {
+        fail: "flush",
+        ..FakeNftCleanup::default()
+    };
+    let results = exec::execute_with(&layout, &p.steps, &mut Vec::new(), true, &mut nft);
+    let mut out = Vec::new();
+    let code = report(
+        &mut out,
+        &mut err,
+        true,
+        false,
+        &p,
+        Some(&results),
+        &[],
+        &[],
+        &[],
+    );
+    assert_eq!(code, 1);
+    assert!(String::from_utf8_lossy(&out).contains(REBOOT_PROXY_CLEANUP_FAILED));
+
+    // Installed without a proxy table (retired earlier): a reboot is required.
+    let (layout, mut busy) = busy_host();
+    busy.nft_tables.retain(|t| *t != proxy);
+    assert_eq!(
+        plan(&layout, &busy, Options::default()).reboot,
+        Some(REBOOT_PROXY_NOT_FOUND)
+    );
+}

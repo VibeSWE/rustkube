@@ -378,9 +378,8 @@ pub fn owned_route(
     }
 }
 
-/// nf_tables tables: from `nft list tables` when the CLI works, else the
-/// `inet` [`KNOWN_NFT_TABLES`] probed over netlink; the other known tables
-/// then go to `unprobed`.
+/// nf_tables tables: from `nft list tables` when the CLI works, else
+/// [`nft_tables_via_netlink`].
 fn nft_tables(
     unprobed: &mut Vec<(String, String)>,
     warnings: &mut Vec<String>,
@@ -395,11 +394,38 @@ fn nft_tables(
             return parse_nft_tables(&String::from_utf8_lossy(&o.stdout));
         }
     }
-    use rk_proxy::rk_proxy_nft::{NetlinkNftBackend, NftBackend as _, TableOwnerProbe};
-    let backend = match NetlinkNftBackend::open() {
+    nft_tables_via_netlink(
+        || rk_proxy::rk_proxy_nft::NetlinkNftBackend::open().map_err(|e| e.to_string()),
+        unprobed,
+        warnings,
+    )
+}
+
+/// Without a working `nft` CLI: the `inet` [`KNOWN_NFT_TABLES`] probed over
+/// netlink (`open`); the other known tables go to `unprobed`. RC16FC-07-R5-5:
+/// an inconclusive probe is never "absent": when netlink cannot be opened
+/// every known table, and when one `inet` probe fails that table, goes to
+/// `unprobed` too, so its idempotent deletion (for the Service proxy table,
+/// its retirement with the UDP conntrack flush) is still planned, and a
+/// cleanup that cannot run fails its step.
+pub fn nft_tables_via_netlink<B: rk_proxy::rk_proxy_nft::NftBackend>(
+    open: impl FnOnce() -> Result<B, String>,
+    unprobed: &mut Vec<(String, String)>,
+    warnings: &mut Vec<String>,
+) -> Vec<(String, String)> {
+    use rk_proxy::rk_proxy_nft::TableOwnerProbe;
+    let backend = match open() {
         Ok(b) => b,
         Err(e) => {
-            warnings.push(format!("nf_tables not readable (no `nft`, netlink: {e})"));
+            warnings.push(format!(
+                "nf_tables not readable (no `nft`, netlink: {e}): \
+                 deleting every RustKube table unconditionally"
+            ));
+            unprobed.extend(
+                KNOWN_NFT_TABLES
+                    .iter()
+                    .map(|&(f, n)| (f.to_owned(), n.to_owned())),
+            );
             return Vec::new();
         }
     };
@@ -411,11 +437,17 @@ fn nft_tables(
                 "no `nft` CLI: table {family} {name} cannot be listed, deleting it unconditionally"
             ));
             unprobed.push(t);
-        } else if matches!(
-            backend.probe_table_owner(name),
-            Ok(TableOwnerProbe::Present { .. })
-        ) {
-            found.push(t);
+            continue;
+        }
+        match backend.probe_table_owner(name) {
+            Ok(TableOwnerProbe::Present { .. }) => found.push(t),
+            Ok(TableOwnerProbe::Absent) => {}
+            Err(e) => {
+                warnings.push(format!(
+                    "table {family} {name} cannot be probed ({e}): deleting it unconditionally"
+                ));
+                unprobed.push(t);
+            }
         }
     }
     found
