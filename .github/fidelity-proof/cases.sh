@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # cases.sh <side> <side-bin> <out-dir> <kubectl> <k3s-bin> [<pod-image>]
 # migrate fidelity r11 (rollback of adopted K3s local-path PVs) on release bytes. Writes
-#   CASE <id> PASS|FAIL [fidelity-r11] <detail>
+#   CASE <id> PASS|FAIL <ledger tag> <detail>   (tags: RC16FA-11-B recreated PV, RC16FA-11-F refused export, else [parity])
 # to <out>/cases.txt (the verdict job reads the id suffix: *_info lines are reported only).
 #
 # Flow (one lineage, as root on the runner):
@@ -46,10 +46,12 @@
 # shellcheck disable=SC2024
 set -uo pipefail
 SIDE=$1; BIN=$2; O=$3; K=$4; K3S=$5; POD_IMAGE=${6:-registry.k8s.io/e2e-test-images/busybox:1.36.1-1}
-TAG='[fidelity-r11]'
+# audit2 ledger ids (coordinator 2026-12-14); [parity] = general evidence; INFO / *_info lines carry no tag
+declare -A TAG=([fid_same_name_recreated_pv_refused]="[RC16FA-11-B]" [fid_refused_export_keeps_previous_restore_pair]="[RC16FA-11-F]"
+  [fid_unchanged_adopted_pv_exports_directory]="[parity]" [fid_k3s_restore_missing_dir_fails_mount]="[parity]")
 mkdir -p "$O"; : >"$O/cases.txt"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/fid.log"; }
-case_line() { echo "CASE $1 $2 $TAG ${*:3}" | tee -a "$O/cases.txt"; }
+case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 oneline() { tr '\n' ' ' | cut -c1-"${1:-240}"; }
 PORT=6543; K3S_PORT=6444
 W=${RUNNER_TEMP:?}/fid; sudo rm -rf "${W:?}"; mkdir -p "$W"

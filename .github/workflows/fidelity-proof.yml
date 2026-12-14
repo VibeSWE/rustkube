@@ -4,7 +4,7 @@
 # INFORMATION ONLY: never qualifying, never recorded against an RC manifest. HELD until POS_COMMIT is pinned in
 # .github/fidelity-proof/params.env (the build job refuses a non-40-hex commit). NEG = wave5 tip, POS = r11 head.
 # Cases: .github/fidelity-proof/cases.sh (K3s v1.37.3 source + restore with its agent, `rustkube server --no-agent`,
-# pinned kubectl, as root on the runner). Every CASE line carries the [fidelity-r11] tag.
+# pinned kubectl, as root on the runner). Counted CASE lines carry audit2 ledger ids ([RC16FA-11-B], [RC16FA-11-F]) or [parity].
 name: fidelity-proof
 on:
   push:
