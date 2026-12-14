@@ -1306,7 +1306,8 @@ async fn r7_p1_4_shutdown_readiness_is_terminal_against_concurrent_bringup() {
 /// proxy table a previous run from its data dir kept BEFORE serving anything,
 /// the degraded (corrupt RBAC) boot included, which returns its handle without
 /// ever starting the add-ons; it fails closed when the table cannot be retired
-/// (a live owner holds the table lock here). A stop that takes the pods
+/// (a live owner holds the table lock here); so does a degraded boot that
+/// would run `rk-proxy`. A stop that takes the pods
 /// retires a kept table even though no `rk-proxy` run was held; a default stop
 /// (pods detached, kept) does not touch it.
 #[cfg(target_os = "linux")]
@@ -1334,6 +1335,19 @@ async fn rc16fc07_r3_4_degraded_boot_and_terminal_stop_retire_the_kept_proxy_tab
         .await
         .map(drop)
         .expect_err("a degraded start without rk-proxy retires the kept table first");
+    assert!(err.to_string().contains(retire_err), "{err}");
+    // Verifier `degraded_boot_retires`: a start that WOULD run rk-proxy (proxy
+    // enabled, a real runtime) but boots degraded retires it too, immediately
+    // (no rk-proxy runs until the repair), before touching the runtime.
+    let mut proxy_cfg = cfg();
+    proxy_cfg.enable_proxy = true;
+    proxy_cfg.runtime = RuntimeMode::Rt {
+        socket: dir.path().join("missing-runtime.sock"),
+    };
+    let err = SingleNodeServer::start(proxy_cfg)
+        .await
+        .map(drop)
+        .expect_err("a degraded start with rk-proxy configured retires the kept table first");
     assert!(err.to_string().contains(retire_err), "{err}");
     drop(held);
 

@@ -1433,6 +1433,12 @@ where
             (false, false) => "",
         };
         log::warn("server", "degraded", reason);
+        // RC16FC-07: no rk-proxy runs until the repair; retire a kept table
+        // now (fail closed), see `retire_for_degraded_boot`.
+        if let Err(e) = crate::addons::retire_for_degraded_boot(&config) {
+            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+            return Err(e);
+        }
         // F-158: no new pod is attached until `degraded_bringup` checked the
         // claim and the embedded network watcher confirmed it.
         let add_gate = embedded_add_gate(&config);
