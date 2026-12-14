@@ -95,6 +95,13 @@
 #   csi_r5_attach_required_metadata_change_or_detach_during_recovery  VA attachmentMetadata changed (em-1) and
 #                        attached=false (ed-1) with the real csi-attacher SIGSTOPped, then a server restart: both held,
 #                        mounts kept; recovered after the metadata is restored and the attacher resumes (reattach)
+# r6 cases ([16]; r4 + r5 cases kept):
+#   csi_r6_slow_failing_publish_does_not_block_healthy_pod  sl-1 + sl-2 share a volume whose NodePublishVolume fails
+#                        after 6 s (strace: delayed EIO on the driver's bind mount); hc-3 (adopted local) runs <= 30 s,
+#                        hc-4 (other hostpath volume) <= 60 s; times recorded
+#   csi_r6_target_failed_precondition_sibling_mounts_and_refreshes  a gRPC proxy answers FAILED_PRECONDITION to fp-2's
+#                        NodePublishVolume only; sib-3 on the same staged volume mounts, ConfigMap/label updates reach
+#                        sib-3 and fp-1, no unstage
 # A setup failure writes FAIL for every case of the script not yet written (expected.txt), so nothing goes uncounted.
 # The upstream driver's container output is filtered (its raw `gRPCCall` JSON, which carries Secret values, is dropped
 # from what RustKube stores as its container log) and the full raw output goes to a harness-only side file
@@ -123,7 +130,7 @@ SECRET_VALUE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 SECRET_VALUE2=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 LPR=/var/lib/rancher/k3s/storage
 uu() { python3 -I -c 'import uuid; print(uuid.uuid4())'; }
-U1=$(uu); U2=$(uu); U3=$(uu); U5=$(uu); U6=$(uu); U7=$(uu); U8=$(uu); U9=$(uu)
+U1=$(uu); U2=$(uu); U3=$(uu); U5=$(uu); U6=$(uu); U7=$(uu); U8=$(uu); U9=$(uu); U10=$(uu)
 LP1=$LPR/pvc-${U1}_default_rk-lp; LP2=$LPR/pvc-${U2}_default_rk-lp2; LP3=$LPR/pvc-${U3}_default_rk-lp3
 LP5=$LPR/pvc-${U5}_default_rk-lp5   # case 5: must NOT exist when the server starts (lazy adoption)
 LP6=$LPR/pvc-${U6}_default_rk-lp6; LP7=$LPR/pvc-${U7}_default_rk-lp7
@@ -131,6 +138,7 @@ SECRET_VALUE3=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'); SECRET_VAL
 SECRET_VALUE5=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'); SECRET_VALUE6=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 LP8=$LPR/pvc-${U8}_default_rk-lp8   # r5 (c): never created (the local claim waits)
 LP9=$LPR/pvc-${U9}_default_rk-lp9   # r5 (d): RWO local volume shared by sh-1 + sh-2
+LP10=$LPR/pvc-${U10}_default_rk-lp10   # r6 (a): the healthy pod's adopted local volume
 RK_PID=
 DRVRAW=$R/drvraw/raw.log
 drv_raw() { cat "$DRVRAW" 2>/dev/null || true; }
@@ -138,7 +146,8 @@ cleanup() { rc=$?; set +e   # never let a dead server change the exit code here
   kc logs -n default csi-hostpathplugin-0 -c hostpath >"$O/driver-hostpath.log" 2>&1 || true
   drv_raw >"$O/driver-hostpath-raw.log"   # scrubbed below with every other collected file
   umount "${FM_T:-/nonexistent}" 2>/dev/null || true; umount "${SH1_T:-/nonexistent}" 2>/dev/null || true
-  [ -n "${TKW_PID:-}" ] && kill "$TKW_PID" 2>/dev/null; [ -n "${STP:-}" ] && kill "$STP" 2>/dev/null; for p in ${APIDS:-}; do kill -CONT "$p" 2>/dev/null; done
+  [ -n "${TKW_PID:-}" ] && kill "$TKW_PID" 2>/dev/null; [ -n "${STP:-}" ] && kill "$STP" 2>/dev/null; [ -n "${STP6:-}" ] && kill "$STP6" 2>/dev/null
+  [ -n "${PXP:-}" ] && { kill "$PXP" 2>/dev/null; rm -f "${SOCK:?}"; mv "$SOCK.real" "$SOCK"; }; for p in ${APIDS:-}; do kill -CONT "$p" 2>/dev/null; done
   for c in node-driver-registrar csi-provisioner csi-attacher; do kc logs -n default csi-hostpathplugin-0 -c "$c" >"$O/driver-$c.log" 2>&1 || true; done
   kc get pods,pvc,pv,volumeattachments,csinode -A -o wide >"$O/objects.txt" 2>&1 || true
   kc get events -A --sort-by=.lastTimestamp >"$O/events.txt" 2>&1 || true
@@ -1144,6 +1153,134 @@ PY
 why="tk-1 [$tk_state]: ${tkv#* }"
 if [[ "$tkv" == OK* ]] && [[ "$tk_state" == *restarts=[2-9]* || "$tk_state" == *restarts=[1-9][0-9]* ]]; then case_line csi_r5_token_600s_rotations_across_restart_backoff PASS "$why"
 else case_line csi_r5_token_600s_rotations_across_restart_backoff FAIL "$why"; fi
+
+log "[16] r6 cases (slow failing NodePublish vs a healthy pod; target-specific FailedPrecondition vs a sibling)"
+# (a) sl-1 + sl-2 share rk-sl, whose NodePublishVolume fails SLOWLY: strace on the driver makes the bind mount of rk-sl's
+# data dir (/csi-data-dir/<handle>, the mount(2) of the driver's `mount` child) wait 6 s and then fail EIO, so every
+# publish attempt for rk-sl is a > 5 s failure (Internal). Healthy pods then start: hc-3 on an adopted local volume
+# (built-in driver) must run within 30 s; hc-4 on another hostpath volume within 60 s (the upstream driver serializes
+# its node calls under one mutex, so hc-4 can queue behind up to two 6 s attempts inside the driver itself).
+command -v strace >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq strace >/dev/null 2>&1 || true
+mkdir -p "$LP10"; echo sentinel >"$LP10/sentinel"; chown -R 0:0 "$LP10"; chmod 0755 "$LP10"
+lp_pv "pvc-$U10" "$LP10"; pvc rk-lp10 local-path Filesystem "pvc-$U10"
+pvc rk-sl rk-hp Filesystem; pvc rk-hc rk-hp Filesystem
+until_true 120 bound rk-sl || true; until_true 120 bound rk-hc || true; until_true 60 bound rk-lp10 || true
+H_SL=$(handle_of rk-sl)
+DPID=$(for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = hostpathplugin ] && echo "${p#/proc/}"; done | head -n 1)
+STP6=; if [ -n "$DPID" ] && [ -n "$H_SL" ] && command -v strace >/dev/null 2>&1; then
+  strace -f -qq -o "$O/r6-strace.txt" -p "$DPID" -P "/csi-data-dir/$H_SL" -e trace=mount \
+    -e inject=mount:error=EIO:delay_enter=6000000 & STP6=$!
+  sleep 3
+fi
+RAW6=$(drv_raw | wc -l)
+pod sl-1 rk-sl "" 'echo RESULT UP'; pod sl-2 rk-sl "" 'echo RESULT UP'
+sl_slow=no; for _ in $(seq 1 90); do grep -q DELAYED "$O/r6-strace.txt" 2>/dev/null && { sl_slow=yes; break; }; sleep 1; done
+T6=$(date +%s.%N)
+pod hc-3 rk-lp10 "" 'echo RESULT UP'; pod hc-4 rk-hc "" 'echo RESULT UP'
+t_hc3=; t_hc4=; sl_ran=no
+for _ in $(seq 1 120); do
+  [ -z "$t_hc3" ] && running hc-3 && t_hc3=$(python3 -I -c 'import sys, time; print(f"{time.time() - float(sys.argv[1]):.1f}")' "$T6")
+  [ -z "$t_hc4" ] && running hc-4 && t_hc4=$(python3 -I -c 'import sys, time; print(f"{time.time() - float(sys.argv[1]):.1f}")' "$T6")
+  { running sl-1 || running sl-2; } && sl_ran=yes
+  [ -n "$t_hc3" ] && [ -n "$t_hc4" ] && break; sleep 1
+done
+n6_del=$(grep -c DELAYED "$O/r6-strace.txt" 2>/dev/null || echo 0)
+n6_err=$(drv_raw | tail -n +"$((RAW6 + 1))" | grep -F gRPCCall | grep -F NodePublishVolume | grep -F -- "$H_SL" | grep -c -F '"Error":"rpc error' || true)
+[ -n "$STP6" ] && { kill "$STP6" 2>/dev/null || true; wait "$STP6" 2>/dev/null || true; }
+why="sl-1 + sl-2 on $H_SL: slow failing publishes (6 s then EIO) seen: $sl_slow, delayed mounts $n6_del, failed NodePublishVolume answers $n6_err, either sl pod ran meanwhile: $sl_ran; healthy pods from $T6: hc-3 (adopted local volume) Running after ${t_hc3:-never (>120)} s (want <= 30), hc-4 (other hostpath volume) after ${t_hc4:-never (>120)} s (want <= 60); last sl-1 event: $(events_of sl-1 | tail -n 1 | cut -c1-140)"
+if [ "$sl_slow" = yes ] && [ "${n6_err:-0}" -ge 1 ] && [ "$sl_ran" = no ] && [ -n "$t_hc3" ] && [ -n "$t_hc4" ] \
+   && python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= 30 and float(sys.argv[2]) <= 60 else 1)' "$t_hc3" "$t_hc4"; then
+  case_line csi_r6_slow_failing_publish_does_not_block_healthy_pod PASS "$why"
+else case_line csi_r6_slow_failing_publish_does_not_block_healthy_pod FAIL "$why"; fi
+kc delete pod sl-1 sl-2 hc-3 hc-4 --wait=false >/dev/null 2>&1 || true
+
+# (b) a target-specific FailedPrecondition: the upstream driver has no way to fail one target with FailedPrecondition,
+# so a gRPC proxy (python grpcio, raw bytes, every call forwarded unchanged) is put in front of the driver socket
+# (the real socket renamed, the proxy listening on the registered path, the server restarted so it dials the proxy).
+# The proxy answers FAILED_PRECONDITION to NodePublishVolume for rk-fp's handle when the request names fp-2's pod uid
+# (or, before fp-2 exists, any uid not in the allow list). fp-1 (stage + publish done first) and sib-3 (created after
+# fp-2 is failing) share the staged volume and mount ConfigMap rk-cm-fp + a downwardAPI label: sib-3 must mount, and
+# a ConfigMap/label update must reach sib-3 and fp-1 while fp-2 keeps failing; no NodeUnstageVolume for the handle.
+python3 -m venv "$R/gv" >/dev/null 2>&1 && "$R/gv/bin/pip" install -q 'grpcio==1.68.1' >"$O/r6-pip.txt" 2>&1 || true
+kc create configmap rk-cm-fp --from-literal=v=1 >/dev/null 2>&1 || true
+pvc rk-fp rk-hp Filesystem; until_true 120 bound rk-fp || true
+fp_pod() { kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $1, namespace: default, labels: {rk.proof/fp: before}}
+spec:
+  nodeName: $NODE
+  containers:
+  - {name: c, image: $BUSY, command: ["sh", "-c", "exec sleep 3600"], volumeMounts: [{name: v, mountPath: /data}, {name: pj, mountPath: /pj}]}
+  volumes:
+  - {name: v, persistentVolumeClaim: {claimName: rk-fp}}
+  - {name: pj, projected: {sources: [{configMap: {name: rk-cm-fp, items: [{key: v, path: v}]}}, {downwardAPI: {items: [{path: labels, fieldRef: {fieldPath: metadata.labels}}]}}]}}
+EOF
+}
+fp_pod fp-1; until_true 180 running fp-1 || true
+H_FP=$(handle_of rk-fp); U_FP1=$(uid_of fp-1); r_fp1=$(restarts fp-1)
+SOCK=$(find "$KR/plugins" -maxdepth 2 -path '*csi-hostpath*' -name csi.sock -type s 2>/dev/null | head -n 1)
+cat >"$R/rkfp-proxy.py" <<'PY'
+import grpc, os, re, sys, time
+from concurrent import futures
+real, listen, handle, allow_f, deny_f, log_f = sys.argv[1:7]
+ch = grpc.insecure_channel("unix://" + real)
+def ids(f):
+    try: return {l.strip().encode() for l in open(f) if l.strip()}
+    except OSError: return set()
+def note(s):
+    with open(log_f, "a") as f: f.write(f"{time.time():.3f} {s}\n")
+class H(grpc.GenericRpcHandler):
+    def service(self, hcd):
+        m = hcd.method
+        def fn(req, ctx):
+            if m.endswith("/NodePublishVolume") and handle.encode() in req:
+                u = re.search(rb"/pods/([0-9a-f-]{36})/", req); u = u.group(1) if u else b"?"
+                deny, allow = ids(deny_f), ids(allow_f)
+                if u in deny or (not deny and u not in allow):
+                    note(f"FAILED_PRECONDITION NodePublishVolume pod {u.decode()}")
+                    ctx.abort(grpc.StatusCode.FAILED_PRECONDITION, "rk-proof: target-specific precondition not met")
+                note(f"forward NodePublishVolume pod {u.decode()}")
+            try:
+                return ch.unary_unary(m)(req, timeout=170)
+            except grpc.RpcError as e:
+                ctx.abort(e.code(), e.details() or "")
+        return grpc.unary_unary_rpc_method_handler(fn)
+s = grpc.server(futures.ThreadPoolExecutor(16)); s.add_generic_rpc_handlers((H(),))
+s.add_insecure_port("unix://" + listen); s.start(); note("proxy up"); s.wait_for_termination()
+PY
+echo "$U_FP1" >"$R/fp-allow.txt"; : >"$R/fp-deny.txt"; : >"$O/r6-proxy.txt"; PXP=
+if [ -n "$SOCK" ] && [ -x "$R/gv/bin/python3" ] && [ -n "$H_FP" ]; then
+  mv "$SOCK" "$SOCK.real"
+  "$R/gv/bin/python3" -I "$R/rkfp-proxy.py" "$SOCK.real" "$SOCK" "$H_FP" "$R/fp-allow.txt" "$R/fp-deny.txt" "$O/r6-proxy.txt" >>"$O/r6-proxy.txt" 2>&1 & PXP=$!
+  for _ in $(seq 1 30); do [ -S "$SOCK" ] && break; sleep 1; done
+  stop_server; start_server || log "r6 (b) restart: not ready"
+fi
+RAWFP=$(drv_raw | wc -l)
+fp_pod fp-2; U_FP2=$(uid_of fp-2)
+fp_den=no; for _ in $(seq 1 90); do grep -q "FAILED_PRECONDITION NodePublishVolume pod $U_FP2" "$O/r6-proxy.txt" 2>/dev/null && { fp_den=yes; break; }; sleep 1; done
+echo "$U_FP2" >"$R/fp-deny.txt"
+T_SIB=$(date +%s); fp_pod sib-3; t_sib=
+for _ in $(seq 1 90); do running sib-3 && { t_sib=$(( $(date +%s) - T_SIB )); break; }; sleep 1; done
+kc create configmap rk-cm-fp --from-literal=v=2 --dry-run=client -o yaml | kc apply -f - >/dev/null
+kc label pod sib-3 fp-1 rk.proof/fp=after --overwrite >/dev/null 2>&1 || true; T_FPR=$(date +%s)
+sv=; sl=; f1v=
+for _ in $(seq 1 24); do
+  sv=$(kc exec sib-3 -- cat /pj/v 2>/dev/null || true); sl=$(kc exec sib-3 -- cat /pj/labels 2>/dev/null | grep -c 'rk.proof/fp="after"' || true)
+  f1v=$(kc exec fp-1 -- cat /pj/v 2>/dev/null || true)
+  [ "$sv" = 2 ] && [ "${sl:-0}" -ge 1 ] && [ "$f1v" = 2 ] && break; sleep 5
+done
+t_ref=$(( $(date +%s) - T_FPR ))
+n_fpden=$(grep -c "FAILED_PRECONDITION NodePublishVolume pod $U_FP2" "$O/r6-proxy.txt" 2>/dev/null || echo 0)
+fp_unst=$(drv_raw | tail -n +"$((RAWFP + 1))" | grep -F gRPCCall | grep -F NodeUnstageVolume | grep -c -F -- "$H_FP" || true)
+fp2_state="$(phase fp-2), started: $(started fp-2 && echo yes || echo no), last event: $(events_of fp-2 | tail -n 1 | cut -c1-140)"
+why="fp-1 on $H_FP staged + published first; proxy on ${SOCK:-no socket} (pid ${PXP:-none}); fp-2 refused FAILED_PRECONDITION: $fp_den ($n_fpden answers), fp-2 $fp2_state; sib-3 on the same staged volume Running after ${t_sib:-never (>90)} s; ConfigMap v=2 + label after: sib-3 /pj/v=${sv:-none} label seen $sl, fp-1 /pj/v=${f1v:-none} (${t_ref} s); fp-1 restarts $r_fp1 -> $(restarts fp-1); NodeUnstageVolume for the handle meanwhile: $fp_unst"
+if [ "$fp_den" = yes ] && ! started fp-2 && [ -n "$t_sib" ] && [ "$sv" = 2 ] && [ "${sl:-0}" -ge 1 ] && [ "$f1v" = 2 ] \
+   && running fp-1 && [ "$(restarts fp-1)" = "$r_fp1" ] && [ "${fp_unst:-0}" = 0 ]; then
+  case_line csi_r6_target_failed_precondition_sibling_mounts_and_refreshes PASS "$why"
+else case_line csi_r6_target_failed_precondition_sibling_mounts_and_refreshes FAIL "$why"; fi
+kc delete pod fp-2 --wait=false >/dev/null 2>&1 || true
+if [ -n "$PXP" ]; then kill "$PXP" 2>/dev/null || true; wait "$PXP" 2>/dev/null || true; rm -f "${SOCK:?}"; mv "$SOCK.real" "$SOCK"; PXP=; fi
 
 log "[11] fc06 secret values nowhere RustKube writes (checked last, after every case handled them)"
 kc get events -A -o yaml >"$R/scan-events.yaml" 2>&1 || true
