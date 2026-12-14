@@ -100,6 +100,67 @@ pub(crate) struct Refusal {
     message: String,
 }
 
+/// The diagnostic a [`Refusal`] reports (F-320 audit2 R5-5): each error's
+/// field path and fixed reason (`Invalid value`, `Forbidden`, ...), at
+/// most [`MAX_REPORTED_ERRORS`], never a bad value or detail text (those can
+/// quote schema literals or CEL source, and the Event lands in `default`).
+fn bounded_diagnostic(errs: &rk_api_meta::validation::ErrorList) -> String {
+    const MAX_FIELD: usize = 256;
+    let mut out = String::new();
+    for e in errs.iter().take(MAX_REPORTED_ERRORS) {
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        let mut cut = e.field.len().min(MAX_FIELD);
+        while !e.field.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.push_str(e.field.get(..cut).unwrap_or_default());
+        if cut < e.field.len() {
+            out.push_str("...");
+        }
+        out.push_str(": ");
+        out.push_str(e.type_.as_str());
+        // A fixed schema-compiler category is safe to name; any other
+        // detail is dropped.
+        if let Some(kind) = SAFE_REASONS.iter().find(|k| {
+            e.detail
+                .strip_prefix(**k)
+                .is_some_and(|r| r.starts_with(':'))
+        }) {
+            out.push_str(" (");
+            out.push_str(kind);
+            out.push(')');
+        }
+    }
+    let more = errs.len().saturating_sub(MAX_REPORTED_ERRORS);
+    if more > 0 {
+        out.push_str("; and ");
+        out.push_str(&more.to_string());
+        out.push_str(" more");
+    }
+    out
+}
+
+/// The fixed `rk_schema::SchemaErrorKind` texts a compile error detail
+/// starts with (`kind: message`); only these are reported.
+const SAFE_REASONS: &[&str] = &[
+    "invalid schema JSON",
+    "structural schema violation",
+    "invalid regex pattern",
+    "invalid schema default",
+    "invalid JSONPath",
+    "schema arena overflow",
+    "nesting depth limit exceeded",
+];
+
+/// Attempts at a refusal's Event write when it is refused transiently
+/// (about 3 s of backoff in all).
+const REFUSAL_EVENT_ATTEMPTS: u32 = 5;
+
+/// At most this many errors per [`Refusal`] report.
+const MAX_REPORTED_ERRORS: usize = 5;
+
 /// The Event reason for [`Refusal`]s.
 pub const REASON_NOT_SERVED: &str = "CustomResourceDefinitionNotServed";
 
@@ -662,7 +723,7 @@ where
                         name: crd.metadata.name.clone(),
                         uid: crd.metadata.uid.clone(),
                         mod_rev: crd_mod_rev(crd),
-                        message: e.to_string(),
+                        message: bounded_diagnostic(&e),
                     });
                 }
             }
@@ -725,13 +786,35 @@ where
             "Warning".clone_into(&mut ev.type_);
             let id = controller_identity();
             let w = WriteOpts::new(&id, false);
-            match Box::pin(self.create::<rk_api_core::Event>("default", ev, &w)).await {
-                Ok(_) => {}
-                Err(e) if e.code() == 409 => {}
-                Err(e) => warn(
-                    "crd_not_served_event_failed",
-                    format!("crd={} error={:?}", r.name, e.message()),
-                ),
+            // `AlreadyExists`: another server (or this one before a
+            // restart) reported this revision. A transient refusal (a
+            // conflict such as a namespace that kept changing, `429`, a
+            // `5xx`) is retried briefly; anything else is only logged.
+            let mut attempt = 0_u32;
+            loop {
+                let res =
+                    Box::pin(self.create::<rk_api_core::Event>("default", ev.clone(), &w)).await;
+                let e = match res {
+                    Ok(_) => break,
+                    Err(e) if e.reason() == "AlreadyExists" => break,
+                    Err(e) => e,
+                };
+                let transient = matches!(e.code(), 409 | 429 | 500..=599);
+                attempt += 1;
+                if !transient || attempt >= REFUSAL_EVENT_ATTEMPTS {
+                    warn(
+                        "crd_not_served_event_failed",
+                        format!(
+                            "crd={} code={} reason={} error={:?}",
+                            r.name,
+                            e.code(),
+                            e.reason(),
+                            e.message()
+                        ),
+                    );
+                    break;
+                }
+                tokio::time::sleep(core::time::Duration::from_millis(100 << attempt)).await;
             }
         }
     }
