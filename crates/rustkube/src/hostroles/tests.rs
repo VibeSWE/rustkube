@@ -1,0 +1,299 @@
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::service;
+
+fn pb(s: &str) -> PathBuf {
+    PathBuf::from(s)
+}
+
+const SHOW: &str = "\
+Id=rustkube.service
+LoadState=loaded
+ActiveState=active
+FragmentPath=/run/systemd/system/rustkube.service
+DropInPaths=/etc/systemd/system/rustkube.service.d/proxy.conf
+ControlGroup=/system.slice/rustkube.service
+
+Id=rustkube-agent.service
+LoadState=not-found
+ActiveState=inactive
+FragmentPath=
+DropInPaths=
+ControlGroup=
+
+Id=rustkube-agent-rt.service
+LoadState=not-found
+ActiveState=active
+FragmentPath=
+DropInPaths=
+ControlGroup=/system.slice/rustkube-agent-rt.service
+";
+
+#[test]
+fn systemctl_show_is_parsed_per_unit() {
+    let u = parse_show(SHOW, &service::ALL_UNITS);
+    assert_eq!(u.len(), 3);
+    assert_eq!(u[0].name, service::SERVER_UNIT);
+    assert!(u[0].loaded && u[0].active && u[0].present());
+    assert_eq!(
+        u[0].fragment.as_deref(),
+        Some(Path::new("/run/systemd/system/rustkube.service"))
+    );
+    assert_eq!(
+        u[0].dropins,
+        [pb("/etc/systemd/system/rustkube.service.d/proxy.conf")]
+    );
+    assert_eq!(
+        u[0].cgroup.as_deref(),
+        Some(Path::new("/sys/fs/cgroup/system.slice/rustkube.service"))
+    );
+    assert!(!u[1].present() && u[1].fragment.is_none() && u[1].cgroup.is_none());
+    // Running with its unit file gone: present, and unresolvable.
+    assert!(u[2].active && !u[2].loaded && u[2].present());
+}
+
+fn reader(files: &[(&str, &str)]) -> impl Fn(&Path) -> io::Result<String> {
+    let files: BTreeMap<PathBuf, String> = files
+        .iter()
+        .map(|(p, t)| (pb(p), (*t).to_owned()))
+        .collect();
+    move |p: &Path| {
+        files
+            .get(p)
+            .cloned()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    }
+}
+
+const SERVER_UNIT_TEXT: &str = "\
+[Unit]
+Description=x
+[Service]
+Type=simple
+EnvironmentFile=-/etc/rustkube/rustkube.env
+ExecStart=/usr/local/bin/rustkube server
+";
+
+#[test]
+fn units_in_any_search_dir_are_found_and_unresolved_ones_fail_closed() {
+    let read = reader(&[
+        ("/run/systemd/system/rustkube.service", SERVER_UNIT_TEXT),
+        (
+            "/etc/systemd/system/rustkube.service.d/proxy.conf",
+            "[Service]\nEnvironment=HTTPS_PROXY=http://p:3128\n",
+        ),
+    ]);
+    let mut units = parse_show(SHOW, &service::ALL_UNITS);
+    // The active agent-rt without a unit file is refused, never "absent".
+    let e = discover(units.clone(), &read).unwrap_err();
+    assert!(e.contains("rustkube-agent-rt.service is running"), "{e}");
+    units[2].active = false;
+    let roles = discover(units.clone(), &read).unwrap();
+    let server = roles.server.as_ref().unwrap();
+    assert_eq!(
+        server.exec_start.as_deref(),
+        Some("/usr/local/bin/rustkube server")
+    );
+    assert_eq!(
+        server.environment,
+        [("HTTPS_PROXY".to_owned(), "http://p:3128".to_owned())]
+    );
+    assert!(!roles.has_agent());
+    assert!(roles.unit(service::SERVER_UNIT).is_some());
+    // A loaded unit whose file cannot be read is refused too.
+    units[0].fragment = Some(pb("/run/systemd/system/gone.service"));
+    let e = discover(units, &read).unwrap_err();
+    assert!(e.contains("cannot read its unit file"), "{e}");
+}
+
+#[test]
+fn file_units_without_systemd() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join(service::AGENT_UNIT), "x").unwrap();
+    let u = file_units(tmp.path());
+    assert!(!u[0].present());
+    assert!(u[1].present() && !u[1].active);
+    assert_eq!(u[1].fragment, Some(tmp.path().join(service::AGENT_UNIT)));
+}
+
+#[test]
+fn unit_environment_follows_systemd_precedence() {
+    let s = unit_settings(&[
+        "[Service]\nEnvironment=A=1 \"B=two\"\nEnvironmentFile=-/e/opt.env\n\
+         EnvironmentFile=/e/req.env\nExecStart=/bin/rustkube server --x\n"
+            .to_owned(),
+        "[Service]\nExecStart=\nExecStart=/bin/rustkube server --y\n".to_owned(),
+    ]);
+    assert_eq!(s.exec_start.as_deref(), Some("/bin/rustkube server --y"));
+    let read = reader(&[("/e/req.env", "# c\nA=from-file\nC='3'\n")]);
+    let env = unit_env(&s, &read).unwrap();
+    assert_eq!(env.get("A").map(String::as_str), Some("from-file"));
+    assert_eq!(env.get("B").map(String::as_str), Some("two"));
+    assert_eq!(env.get("C").map(String::as_str), Some("3"));
+    // A missing required file, or one that cannot be read, is an error.
+    assert!(unit_env(&s, &reader(&[])).is_err());
+    let denied = |_: &Path| -> io::Result<String> { Err(io::ErrorKind::PermissionDenied.into()) };
+    let opt_only = unit_settings(&["[Service]\nEnvironmentFile=-/e/opt.env\n".to_owned()]);
+    assert!(unit_env(&opt_only, &denied).is_err());
+    assert!(unit_env(&opt_only, &reader(&[])).unwrap().is_empty());
+}
+
+#[test]
+fn exec_args_expand_only_what_systemd_would() {
+    let env: BTreeMap<String, String> = [(
+        "RUSTKUBE_AGENT_ARGS".to_owned(),
+        "--node-ip 10.0.0.9".to_owned(),
+    )]
+    .into();
+    assert_eq!(
+        exec_args(
+            "/b/rustkube agent --data-dir /d $RUSTKUBE_AGENT_ARGS",
+            "agent",
+            &env
+        )
+        .unwrap(),
+        ["--data-dir", "/d", "--node-ip", "10.0.0.9"]
+    );
+    assert_eq!(
+        exec_args("-/b/rustkube agent $UNSET", "agent", &env).unwrap(),
+        Vec::<String>::new()
+    );
+    for bad in [
+        "/b/rustkube server",
+        "/b/rustkube agent ${RUSTKUBE_AGENT_ARGS}",
+        "/b/rustkube agent --data-dir=%h/x",
+        "/b/rustkube agent --data-dir \"/a b\"",
+    ] {
+        assert!(exec_args(bad, "agent", &env).is_err(), "{bad}");
+    }
+}
+
+fn server_settings(env_file: &Path) -> UnitSettings {
+    unit_settings(&[format!(
+        "[Service]\nEnvironmentFile=-{}\nExecStart=/usr/local/bin/rustkube server\n",
+        env_file.display()
+    )])
+}
+
+/// A2-5: the server config is the one the UNIT runs with (its env file's
+/// RUSTKUBE_CONFIG), in both directions, and one that does not parse is
+/// refused.
+#[test]
+fn server_config_comes_from_the_units_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let voter = tmp.path().join("voter.yaml");
+    std::fs::write(
+        &voter,
+        format!(
+            "disable-agent: true\nenable-agent-join: true\ndata-dir: {}\n",
+            tmp.path().join("voter-data").display()
+        ),
+    )
+    .unwrap();
+    let node = tmp.path().join("node.yaml");
+    std::fs::write(
+        &node,
+        format!(
+            "single-node: true\ndata-dir: {}\n",
+            tmp.path().join("node-data").display()
+        ),
+    )
+    .unwrap();
+    let env_file = tmp.path().join("rustkube.env");
+    let facts = |config: &Path| {
+        std::fs::write(&env_file, format!("RUSTKUBE_CONFIG={}\n", config.display())).unwrap();
+        let s = server_settings(&env_file);
+        let env = unit_env(&s, &read_file).unwrap();
+        server_facts(&s, &env)
+    };
+    let v = facts(&voter).unwrap();
+    assert!(!v.runs_node && v.route_only, "{v:?}");
+    assert_eq!(v.data_dir, tmp.path().join("voter-data"));
+    assert_eq!(v.backend, PodNetworkBackend::HostGw);
+    let n = facts(&node).unwrap();
+    assert!(n.runs_node && !n.route_only, "{n:?}");
+    assert_eq!(n.state_roots, [tmp.path().join("node-data")]);
+    // The installer's own RUSTKUBE_CONFIG never leaks in: only the unit's.
+    std::fs::write(&voter, "disable-agent: true\nno-such-setting: 1\n").unwrap();
+    let e = facts(&voter).unwrap_err();
+    assert!(e.contains("does not parse"), "{e}");
+    std::fs::write(&env_file, "RUSTKUBE_CONFIG=/nonexistent/config.yaml\n").unwrap();
+    let s = server_settings(&env_file);
+    assert!(server_facts(&s, &unit_env(&s, &read_file).unwrap()).is_err());
+    std::fs::write(
+        &voter,
+        "disable-agent: true\nenable-agent-join: true\npod-network-backend: vxlan\n",
+    )
+    .unwrap();
+    assert_eq!(facts(&voter).unwrap().backend, PodNetworkBackend::Vxlan);
+}
+
+#[test]
+fn agent_facts_use_the_real_agent_parser() {
+    let unit = service::render(
+        &service::Mode::Agent(service::AgentJoin {
+            server: "https://10.0.0.5:6443".to_owned(),
+            ca_cert: pb("/root/ca.crt"),
+            token_file: pb(service::JOIN_TOKEN_FILE),
+            node_name: "w1".to_owned(),
+            data_dir: pb("/srv/worker"),
+        }),
+        Path::new(service::DEFAULT_BIN),
+        false,
+    )
+    .unwrap();
+    let s = unit_settings(&[unit[1].1.clone()]);
+    let none = reader(&[]);
+    let a = agent_facts(&s, &unit_env(&s, &none).unwrap()).unwrap();
+    assert_eq!(a.data_dir, pb("/srv/worker"));
+    assert_eq!(a.env_files, [pb(service::AGENT_ENV_FILE)]);
+    assert_eq!(a.backend, None);
+    let with_args = reader(&[(
+        service::AGENT_ENV_FILE,
+        "RUSTKUBE_AGENT_ARGS=--pod-network-backend vxlan\n",
+    )]);
+    let a = agent_facts(&s, &unit_env(&s, &with_args).unwrap()).unwrap();
+    assert_eq!(a.backend, Some(PodNetworkBackend::Vxlan));
+    assert_eq!(a.args.last().map(String::as_str), Some("vxlan"));
+    let bad = reader(&[(
+        service::AGENT_ENV_FILE,
+        "RUSTKUBE_AGENT_ARGS=--no-such-flag\n",
+    )]);
+    assert!(agent_facts(&s, &unit_env(&s, &bad).unwrap()).is_err());
+}
+
+/// A2-2: equal, nested and aliased roots overlap, in both directions.
+#[test]
+fn equal_nested_and_aliased_roots_overlap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    std::fs::create_dir_all(t.join("srv/rk/worker")).unwrap();
+    std::fs::create_dir_all(t.join("other")).unwrap();
+    std::os::unix::fs::symlink(t.join("srv/rk"), t.join("alias")).unwrap();
+    let p = |s: &str| t.join(s);
+    for (a, b) in [
+        ("srv/rk", "srv/rk"),
+        ("srv/rk", "srv/rk/worker"),
+        ("srv/rk/worker", "srv/rk"),
+        ("alias", "srv/rk"),
+        ("alias/worker", "srv/rk"),
+        ("srv/rk", "alias/new-not-yet-created"),
+        ("srv/rk/missing/deeper", "srv/rk"),
+    ] {
+        assert!(roots_overlap(&p(a), &p(b)), "{a} vs {b}");
+        assert!(roots_overlap(&p(b), &p(a)), "{b} vs {a}");
+    }
+    for (a, b) in [
+        ("srv/rk", "other"),
+        ("srv/rk-agent", "srv/rk"),
+        ("x/y", "x/z"),
+    ] {
+        assert!(!roots_overlap(&p(a), &p(b)), "{a} vs {b}");
+    }
+    let e = check_disjoint(&[p("srv/rk/worker")], &[p("other"), p("srv/rk")]).unwrap_err();
+    assert!(e.contains("one holds the other"), "{e}");
+    assert!(check_disjoint(&[p("other")], &[p("srv/rk")]).is_ok());
+}
