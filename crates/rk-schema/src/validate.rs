@@ -1578,7 +1578,7 @@ fn string_format_ok(fmt: FormatKind, s: &str) -> (bool, &'static str) {
         FormatKind::Cidr => (formats::sloppy_parse_cidr(s.as_bytes()), "cidr"),
         FormatKind::Mac => (formats::is_mac(s.as_bytes()), "mac"),
         FormatKind::Uri => (formats::is_request_uri(s), "uri"),
-        FormatKind::Email => (is_valid_email(s), "email"),
+        FormatKind::Email => (formats::is_email(s), "email"),
         FormatKind::Duration => (is_valid_duration(s), "duration"),
         FormatKind::Password
         | FormatKind::Other
@@ -1731,62 +1731,6 @@ fn is_valid_uuid(s: &str) -> bool {
         }
     }
     true
-}
-
-/// Lightweight email validator (`local@domain`).
-fn is_valid_email(s: &str) -> bool {
-    let Some((local, domain)) = s.split_once('@') else {
-        return false;
-    };
-    if local.is_empty() || local.len() > 64 || domain.is_empty() || domain.len() > 253 {
-        return false;
-    }
-    if domain.contains('@')
-        || local.starts_with('.')
-        || local.ends_with('.')
-        || local.contains("..")
-    {
-        return false;
-    }
-    if !local.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'.' | b'!'
-                    | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'-'
-                    | b'/'
-                    | b'='
-                    | b'?'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'{'
-                    | b'|'
-                    | b'}'
-                    | b'~'
-            )
-    }) {
-        return false;
-    }
-    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
-        return false;
-    }
-    domain.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
 }
 
 /// Validates Go (`time.ParseDuration`, e.g. `"30s"`, `"1h30m"`, `"500ms"`, `"0"`) or
