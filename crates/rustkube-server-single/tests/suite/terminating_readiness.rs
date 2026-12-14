@@ -138,9 +138,11 @@ async fn delete_pod(r: &RemoteClient, ctx: &RequestContext) {
 }
 
 /// Waits for the pod's removal: only an explicit `NotFound` counts; any
-/// other error is reported and retried.
+/// other error is retried, and reported if the pod never goes away.
 async fn wait_removed(r: &RemoteClient, ctx: &RequestContext) {
-    eventually("terminated pod removed", PRE_STOP * 2, || async {
+    let deadline = Instant::now() + PRE_STOP * 2;
+    let mut last = String::from("never answered");
+    loop {
         match r
             .get_typed::<PodObj>(
                 ctx,
@@ -150,15 +152,16 @@ async fn wait_removed(r: &RemoteClient, ctx: &RequestContext) {
             )
             .await
         {
-            Err(e) if e.is_not_found() => Some(()),
-            Err(e) => {
-                eprintln!("F-334: GET pod while waiting for removal: {e:?}");
-                None
-            }
-            Ok(_) => None,
+            Err(e) if e.is_not_found() => return,
+            Err(e) => last = format!("GET failed: {e:?}"),
+            Ok(p) => last = format!("still present: phase {}", p.0.status.phase),
         }
-    })
-    .await;
+        assert!(
+            Instant::now() < deadline,
+            "terminated pod not removed (NotFound) in time: {last}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn stop(handle: ServerHandle) {
@@ -252,7 +255,6 @@ async fn a_terminating_pod_that_fails_readiness_stops_serving() {
     )
     .await;
     let p = get_pod(&remote, &ctx).await.expect("pod terminating");
-    eprintln!("F-334: pod terminating, endpoint serving + terminating");
     assert!(p.metadata.deletion_timestamp.is_some());
     assert!(pod_is_ready(&p), "{:?}", p.status.conditions);
 
@@ -273,10 +275,6 @@ async fn a_terminating_pod_that_fails_readiness_stops_serving() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    eprintln!(
-        "F-334: Ready=False {:?} after the probe failed",
-        failed_at.elapsed()
-    );
     let ready = p
         .status
         .conditions
@@ -304,10 +302,6 @@ async fn a_terminating_pod_that_fails_readiness_stops_serving() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    eprintln!(
-        "F-334: endpoint serving=false {:?} after the probe failed",
-        failed_at.elapsed()
-    );
     // The termination still completes: `preStop` ends, the container stops,
     // the pod is removed.
     wait_removed(&remote, &ctx).await;
@@ -409,10 +403,6 @@ async fn a_stopped_container_stops_serving_while_its_sibling_drains() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    eprintln!(
-        "F-334: serving=false {:?} after deletion",
-        deleted.elapsed()
-    );
     let p = get_pod(&remote, &ctx).await.expect("pod still terminating");
     assert!(!pod_is_ready(&p), "{:?}", p.status.conditions);
     let side = p
