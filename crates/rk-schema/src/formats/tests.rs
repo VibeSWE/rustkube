@@ -1,7 +1,10 @@
 //! F-333: `format` validation against upstream v1.37.3.
 //!
-//! `f333_formats_golden_{a,b}.tsv` is the differential corpus (`a`: chosen
-//! edge cases and the int-or-string arm, `b`: seeded mutations of them).
+//! `f333_formats_golden_{a,b,c}.tsv` is the differential corpus (`a`: chosen
+//! edge cases and the int-or-string arm, `b`: seeded mutations of them, `c`:
+//! arrays on a string node, untyped `x-kubernetes-preserve-unknown-fields`
+//! nodes, and `hostname` characters whose Unicode 15 and 16 categories
+//! differ, U+1FAE8/U+1FAE9 among them; F-333 audit2 A2-04/A2-05).
 //! Every line is `<ok>\t<schema>\t<format JSON>\t<value JSON>`, where `ok`
 //! is what upstream's own `validation.NewSchemaValidator` +
 //! `ValidateCustomResource` (apiextensions-apiserver v0.37.3 built with Go
@@ -18,9 +21,10 @@ use super::{FormatKind, is_unrecognized_format};
 use crate::compile::CompiledSchema;
 use crate::error::ValidationErrorKind;
 
-const GOLDEN: [&str; 2] = [
+const GOLDEN: [&str; 3] = [
     include_str!("../../tests/fixtures/f333_formats_golden_a.tsv"),
     include_str!("../../tests/fixtures/f333_formats_golden_b.tsv"),
+    include_str!("../../tests/fixtures/f333_formats_golden_c.tsv"),
 ];
 
 /// The golden corpus' schema column.
@@ -65,7 +69,7 @@ fn f333_formats_match_upstream_golden_corpus() {
             ));
         }
     }
-    assert!(cases > 1500, "golden corpus too small: {cases}");
+    assert!(cases > 1850, "golden corpus too small: {cases}");
     assert!(
         mismatches.is_empty(),
         "{} of {cases} cases differ from upstream:\n{}",
@@ -303,6 +307,21 @@ fn f333_r2_status_property_validation_starts_at_status() {
         DynDoc::parse_str(r#"{"metadata":{"name":"c.d"},"spec":{"host":"x y"}}"#).expect("p");
     let errs = s.validate_update(&renamed, &old);
     assert!(errs.iter().any(|e| e.field == "metadata.name"), "{errs:?}");
+}
+
+/// Go 1.26's Unicode 15 tables, at the edges the audit named.
+#[test]
+fn f333_r2_unicode15_tables() {
+    use super::unicode15::{LETTER, SYMBOL, contains};
+    assert!(contains(&SYMBOL, '\u{1fae8}'));
+    assert!(!contains(&SYMBOL, '\u{1fae9}'));
+    assert!(!contains(&LETTER, '\u{1fae9}'));
+    assert!(contains(&LETTER, '\u{aa}') && contains(&LETTER, '\u{e9}'));
+    assert!(contains(&SYMBOL, '\u{d7}') && !contains(&LETTER, '\u{d7}'));
+    assert!(!contains(&LETTER, '\u{a0}') && !contains(&SYMBOL, '\u{a0}'));
+    for t in [&LETTER[..], &SYMBOL[..]] {
+        assert!(t.len() % 2 == 0 && t.windows(2).all(|w| w.first() <= w.get(1)));
+    }
 }
 
 /// F-333 audit2 A2-01: a default is format-checked when it is admitted
