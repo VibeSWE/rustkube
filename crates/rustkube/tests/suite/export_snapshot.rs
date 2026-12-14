@@ -644,6 +644,21 @@ fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv() {
         "export stdout={} stderr={}",
         exp.stdout, exp.stderr
     );
+    // RC16FA-11-B: the marked `local` PV is node-local, so it is listed for
+    // node verification (pinned by its affinity); the unmarked classless one
+    // is an unrelated PV and passes through unlisted.
+    let ej: Value = serde_json::from_str(exp.stdout.trim()).unwrap();
+    let listed: Vec<(&str, &str)> = ej["rollback_volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| (v["name"].as_str().unwrap(), v["node"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        listed,
+        [("pv-tampered", "node-1"), ("pvc-rk-0", "node-1")],
+        "{ej}"
+    );
 
     let reimport_dir = root.join("reimport");
     let reimport = |extra: &[&str]| {
