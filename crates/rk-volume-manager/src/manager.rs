@@ -631,7 +631,7 @@ fn publication_target(
         ));
     };
     let desired = match &*mount.spec {
-        VolumeSpec::Csi(c) if !c.ephemeral && c.pv_name.is_some() => c,
+        VolumeSpec::Csi(c) if !c.ephemeral && c.pv_name.is_some() => &**c,
         _ => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -716,7 +716,7 @@ fn live_publication(
         )));
     }
     let applied = match m.applied.as_deref() {
-        Some(VolumeSpec::Csi(c)) => c,
+        Some(VolumeSpec::Csi(c)) => &**c,
         Some(other) => {
             return Err(not_published(format!(
                 "publication is a {:?} volume",
@@ -951,7 +951,12 @@ async fn stage<B: VolumeBackend>(
         .backend
         .node_stage_volume(&spec.driver, req)
         .await
-        .map_err(|s| Error::csi("NodeStageVolume", scrub_csi_status(s, &spec.stage_secrets, None)))?;
+        .map_err(|s| {
+            Error::csi(
+                "NodeStageVolume",
+                scrub_csi_status(s, &spec.stage_secrets, None),
+            )
+        })?;
     let dir = shared
         .paths
         .csi_global_dir(&spec.driver, &spec.volume_handle);
@@ -1535,6 +1540,26 @@ async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -
     .await
 }
 
+/// The projected service-account tokens key (`CSIDriver.spec.tokenRequests`).
+const TOKENS_ATTR: &str = "csi.storage.k8s.io/serviceAccount.tokens";
+
+/// The journal's `volumeLifecycleMode` (upstream `vol_data.json`).
+fn lifecycle_mode(ephemeral: bool) -> &'static str {
+    if ephemeral { "Ephemeral" } else { "Persistent" }
+}
+
+/// The `NodePublishVolume` volume context of `spec`: its PV attributes
+/// overlaid with the per-pod publish attributes (podInfoOnMount,
+/// tokenRequests, the inline ephemeral flag), which reach
+/// `NodePublishVolume` only, never the global `NodeStageVolume`.
+fn publish_volume_context(spec: &CsiVolumeSpec) -> BTreeMap<String, String> {
+    let mut context = spec.volume_attributes.clone();
+    for (k, v) in &spec.publish_attributes {
+        context.insert(k.clone(), v.clone());
+    }
+    context
+}
+
 async fn publish_csi<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     pod: &PodUid,
@@ -1559,12 +1584,7 @@ async fn publish_csi<B: VolumeBackend>(
         spec_vol_id: mount.dir_name.clone(),
         pod_uid: pod.as_str().to_owned(),
         node_name: shared.config.node_name.clone(),
-        volume_lifecycle_mode: if spec.ephemeral {
-            "Ephemeral"
-        } else {
-            "Persistent"
-        }
-        .to_owned(),
+        volume_lifecycle_mode: lifecycle_mode(spec.ephemeral).to_owned(),
         pv_name: spec.pv_name.clone().unwrap_or_default(),
         state: JournalState::Pending,
         staging_path: staging.clone(),
@@ -1589,12 +1609,7 @@ async fn publish_csi<B: VolumeBackend>(
         .await?;
     }
     let group = if mount_group { mount.fs_group } else { None };
-    let mut volume_context = spec.volume_attributes.clone();
-    if !spec.publish_attributes.is_empty() {
-        for (k, v) in &spec.publish_attributes {
-            volume_context.insert(k.clone(), v.clone());
-        }
-    }
+    let volume_context = publish_volume_context(spec);
     let req = NodePublishVolumeRequest {
         volume_id: spec.volume_handle.clone(),
         publish_context: spec.publish_context.clone(),
@@ -1605,10 +1620,7 @@ async fn publish_csi<B: VolumeBackend>(
         secrets: spec.publish_secrets.clone(),
         volume_context,
     };
-    let token_val = spec
-        .publish_attributes
-        .get("csi.storage.k8s.io/serviceAccount.tokens")
-        .map(String::as_str);
+    let token_val = spec.publish_attributes.get(TOKENS_ATTR).map(String::as_str);
     shared
         .backend
         .node_publish_volume(&spec.driver, req)
@@ -1627,9 +1639,10 @@ async fn publish_csi<B: VolumeBackend>(
         .pod_volume_dir(pod, VolumePlugin::Csi, &mount.dir_name);
     let fs_group = spec.local_fs_group(mount.fs_group, mount_group);
     let read_only = spec.read_only;
+    let policy = mount.fs_group_change_policy;
     blocking(move || {
         if let Some(gid) = fs_group {
-            fsops::apply_fs_group_to_target(&s.root, &s.paths, &target, gid, read_only)?;
+            fsops::apply_fs_group_to_target(&s.root, &s.paths, &target, gid, read_only, policy)?;
         }
         fsops::set_journal_state(&dir, JournalState::Complete)
     })
@@ -2313,6 +2326,7 @@ mod expansion_tests {
             dir_name: "pv".to_owned(),
             spec: Arc::new(VolumeSpec::Csi(Box::new(spec.clone()))),
             fs_group: None,
+            fs_group_change_policy: crate::types::FsGroupChangePolicy::Always,
             pod_name: String::new(),
             pod_namespace: String::new(),
         };
@@ -2385,6 +2399,7 @@ mod expansion_tests {
             dir_name: "pv".to_owned(),
             spec: Arc::new(VolumeSpec::Csi(Box::default())),
             fs_group: None,
+            fs_group_change_policy: crate::types::FsGroupChangePolicy::Always,
             pod_name: String::new(),
             pod_namespace: String::new(),
         };
