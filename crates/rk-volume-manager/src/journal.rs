@@ -36,7 +36,9 @@ pub enum JournalState {
 /// records stage state only: its identity (driver + volume handle, which
 /// names its directory), progress ([`JournalState`]; `tearingDown` is the
 /// durable unstage intent written before `NodeUnstageVolume`), whether the
-/// stage is a mount point. It never records stage owners (rc17
+/// stage is a mount point, whether it ever proved to need one
+/// ([`Self::stage_mount_required`]) and the root it opened to
+/// ([`Self::stage_generation`]). It never records stage owners (rc17
 /// audit2 r8 S1): the owners of a stage are derived, as upstream does, from
 /// the pod journals that reference it and the synced desired state.
 ///
@@ -124,6 +126,40 @@ pub struct VolData {
     /// (rc17 audit2 RC16FC-05-L).
     #[serde(rename = "rkStageMounted", default, skip_serializing_if = "is_false")]
     pub stage_mounted: bool,
+    /// Global journals: the stage was once proven a mount point. Sticky
+    /// (never cleared by a later stage): a re-stage of such a volume
+    /// completes only once a verifiable mount is observed again, so an
+    /// idempotent `NodeStageVolume` that left the staging path bare never
+    /// erases the proof (rc17 audit2 RC16FC-05-L-restage).
+    #[serde(
+        rename = "rkStageMountRequired",
+        default,
+        skip_serializing_if = "is_false"
+    )]
+    pub stage_mount_required: bool,
+    /// Global journals: the root the staging path opened to when the stage
+    /// last completed as a mount point.
+    #[serde(
+        rename = "rkStageGeneration",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stage_generation: Option<StageGeneration>,
+}
+
+/// The identity of a completed stage's root (`statx` of the staging path
+/// right after the stage): device, inode and mount id.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageGeneration {
+    /// Device major.
+    pub major: u32,
+    /// Device minor.
+    pub minor: u32,
+    /// Inode.
+    pub ino: u64,
+    /// Mount id.
+    #[serde(rename = "mntId")]
+    pub mnt_id: u64,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` signature
@@ -211,43 +247,6 @@ impl VolData {
         dirs.sync_chain(dir, durable_root)
     }
 
-    /// Adds `pods` to the consumers of the global journal in `dir`. An
-    /// absent journal is an error: the global journal is the only truth for
-    /// stage ownership, so a credit never silently succeeds without it
-    /// (rc17 audit2 RC16FC-05-D-journal). Whenever the journal exists, its
-    /// directory chain up to `durable_root` is `fsync`ed through `dirs` —
-    /// *also* when it already lists every pod: an earlier attempt may have
-    /// renamed the updated journal into place and then failed its
-    /// directory `fsync`, so a retry must never return before the rename
-    /// is durable (the caller deletes the pod journal right after).
-    ///
-    /// # Errors
-    /// I/O failures, or an absent journal.
-    pub fn add_consumers(
-        dir: &Path,
-        pods: &[String],
-        durable_root: &Path,
-        dirs: &DurableDirs,
-    ) -> Result<()> {
-        let Some(mut d) = Self::load(dir)? else {
-            return Err(absent_owner_record(dir));
-        };
-        if d.merge_consumers(pods) {
-            d.write_renamed(dir)?;
-        }
-        dirs.sync_chain(dir, durable_root)
-    }
-
-    /// Merges `pods` into [`Self::consumers`] (sorted, deduplicated);
-    /// returns whether anything was added.
-    pub fn merge_consumers(&mut self, pods: &[String]) -> bool {
-        let before = self.consumers.len();
-        self.consumers.extend(pods.iter().cloned());
-        self.consumers.sort();
-        self.consumers.dedup();
-        self.consumers.len() != before
-    }
-
     /// Updates only the state (pod journals: an absent journal is left
     /// absent).
     ///
@@ -279,19 +278,27 @@ impl VolData {
         Ok(())
     }
 
-    /// Records a completed stage (`complete`) and whether it is a mount
-    /// point ([`Self::stage_mounted`]). The global journal must exist: a completion never succeeds without the record
+    /// Records a completed stage (`complete`), whether it is a mount point
+    /// ([`Self::stage_mounted`]; a mount also sets the sticky
+    /// [`Self::stage_mount_required`]) and its root generation. The global
+    /// journal must exist: a completion never succeeds without the record
     /// (rc17 audit2 RC16FC-05-D-unstage).
     ///
     /// # Errors
     /// I/O failures, or an absent journal.
-    pub fn set_stage_complete(dir: &Path, mounted: bool) -> Result<()> {
+    pub fn set_stage_complete(
+        dir: &Path,
+        mounted: bool,
+        generation: Option<StageGeneration>,
+    ) -> Result<()> {
         let Some(mut d) = Self::load(dir)? else {
             return Err(absent_record(dir));
         };
         let mut next = d.clone();
         next.state = JournalState::Complete;
         next.stage_mounted = mounted;
+        next.stage_mount_required |= mounted;
+        next.stage_generation = if mounted { generation } else { None };
         if next != d || !d.consumers.is_empty() {
             d = next;
             d.store(dir)?;
@@ -316,77 +323,6 @@ impl VolData {
         }
         Ok(())
     }
-
-    /// Rewrites the stage owners of the global journal in `dir` as one
-    /// atomic step: `(on disk ∪ keep) \ retire`, never written empty (an
-    /// owner set that would be is left as it is). Growing and shrinking in
-    /// one `rename(2)` leaves a crash with the old or the new set, so the
-    /// durable owners are always a superset of the pods still holding the
-    /// stage (rc17 audit2 RC16FC-05-D). The directory chain is `fsync`ed
-    /// on every call. An absent journal is an error, never a silent
-    /// success (rc17 audit2 RC16FC-05-D-journal): the caller holds.
-    ///
-    /// # Errors
-    /// I/O failures, or an absent journal.
-    pub fn record_owners(
-        dir: &Path,
-        keep: &[String],
-        retire: &[String],
-        durable_root: &Path,
-        dirs: &DurableDirs,
-    ) -> Result<()> {
-        let Some(mut d) = Self::load(dir)? else {
-            return Err(absent_owner_record(dir));
-        };
-        let before = d.consumers.clone();
-        d.merge_consumers(keep);
-        d.consumers.retain(|c| !retire.contains(c));
-        if d.consumers.is_empty() {
-            d.consumers = before.clone();
-            d.merge_consumers(keep);
-        }
-        if d.consumers != before {
-            d.write_renamed(dir)?;
-        }
-        dirs.sync_chain(dir, durable_root)
-    }
-
-    /// Removes `pods` from the consumers of the global journal in `dir`
-    /// (no-op when the journal is absent or lists none of them), durably:
-    /// a stage consumer that departed (deleted pod, released by the
-    /// kubelet) never pins the stage again after a restart.
-    ///
-    /// # Errors
-    /// I/O failures.
-    pub fn remove_consumers(
-        dir: &Path,
-        pods: &[String],
-        durable_root: &Path,
-        dirs: &DurableDirs,
-    ) -> Result<()> {
-        if let Some(mut d) = Self::load(dir)? {
-            let before = d.consumers.len();
-            d.consumers.retain(|c| !pods.contains(c));
-            if d.consumers.len() != before {
-                d.write_renamed(dir)?;
-            }
-            dirs.sync_chain(dir, durable_root)?;
-        }
-        Ok(())
-    }
-}
-
-/// An owner credit or retirement whose global journal is absent.
-#[cold]
-#[inline(never)]
-fn absent_owner_record(dir: &Path) -> Error {
-    Error::new(
-        ErrorKind::NotPublished,
-        format!(
-            "the global stage record in {} is absent: stage owners not recorded (held)",
-            dir.display()
-        ),
-    )
 }
 
 /// A global stage record that is absent where it must exist.
@@ -542,12 +478,18 @@ mod tests {
         read.store(tmp.path()).unwrap();
         assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
         std::fs::write(tmp.path().join(VOL_DATA_FILE), old).unwrap();
-        VolData::set_stage_complete(tmp.path(), true).unwrap();
+        VolData::set_stage_complete(tmp.path(), true, None).unwrap();
         assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
+        assert!(on_disk().contains(r#""rkStageMountRequired":true"#));
         std::fs::write(tmp.path().join(VOL_DATA_FILE), old).unwrap();
         VolData::set_unstaging(tmp.path()).unwrap();
         assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
         assert!(on_disk().contains(r#""rkState":"tearingDown""#));
+        // A mount requirement, once proven, survives a mountless completion.
+        VolData::set_stage_complete(tmp.path(), true, None).unwrap();
+        VolData::set_stage_complete(tmp.path(), false, None).unwrap();
+        let back = VolData::load(tmp.path()).unwrap().unwrap();
+        assert!(back.stage_mount_required && !back.stage_mounted);
     }
 
     #[test]
@@ -591,7 +533,7 @@ mod tests {
         // Absent global record: completion and unstage intent are errors
         // (held), never create one.
         let empty = tempfile::tempdir().unwrap();
-        assert!(VolData::set_stage_complete(empty.path(), true).is_err());
+        assert!(VolData::set_stage_complete(empty.path(), true, None).is_err());
         assert!(VolData::set_unstaging(empty.path()).is_err());
         assert!(VolData::load(empty.path()).unwrap().is_none());
     }
