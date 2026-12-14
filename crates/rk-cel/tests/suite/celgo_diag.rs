@@ -177,6 +177,26 @@ fn diagnostics_match_upstream_type_checker() {
     );
 }
 
+/// RC16FB-03-F: bounded rendering is the full rendering when it fits and
+/// `None` once it passes the bound, never a cut-off string.
+#[test]
+fn rendering_within_a_bound_is_whole_or_none() {
+    let config = CompileConfig::default();
+    let d = check_diagnostics(
+        "object.spec.replicas > 'a' || object.spec.paused == 1",
+        &env(),
+        &config,
+    )
+    .unwrap();
+    let full = d.to_celgo_string();
+    assert!(full.matches("ERROR").count() == 2, "{full}");
+    assert_eq!(d.to_celgo_string_within(full.len()), Some(full.clone()));
+    assert_eq!(d.to_celgo_string_within(usize::MAX), Some(full.clone()));
+    assert_eq!(d.to_celgo_string_within(full.len() - 1), None);
+    assert_eq!(d.to_celgo_string_within(full.len() / 2), None);
+    assert_eq!(d.to_celgo_string_within(0), None);
+}
+
 #[test]
 fn clean_check_has_no_issues_and_an_output_type() {
     let config = CompileConfig::default();
