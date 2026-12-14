@@ -34,6 +34,12 @@
 #                        provisioner, its PV carries the topology nodeAffinity, and a pod using it runs
 #   topo_unregister      after the driver unregisters (plugin StatefulSet deleted, registration socket gone) CSINode no
 #                        longer lists it and the nodeid annotation has no entry for it, while the label stays (upstream)
+#   topo_admin_removed   (before topo_unregister) an admin removes the label: it stays removed for 90 s (no convergence
+#                        re-add), and comes back only when the driver re-registers (plugin pod deleted, recreated)
+#   topo_conflict_restart  (last) the plugin is re-created and registered, the label is set to a conflicting value, the
+#                        server restarts: the re-registration is rejected (registrar sees PluginRegistered:false) and the
+#                        driver has no CSINode entry and no nodeid entry; the conflicting label is left as it was
+#   topo_joined_*        the same on a joined agent node: .github/csi-proof/topo-joined.sh (nspawn two-node job)
 # Exit 0 after the cases are written (the pair verdict is computed by the workflow), 4 on a setup failure.
 set -euo pipefail
 B=$1; SIDE=$2; O=$3
@@ -182,7 +188,19 @@ EOF
   kc logs -n default csi-hostpathplugin-0 -c csi-provisioner >"$O/pre-unregister-provisioner.log" 2>&1 || true
   kc delete pod rk-topo --wait=true --timeout=120s >/dev/null 2>&1 || true
   kc delete pvc rk-topo --wait=true --timeout=120s >/dev/null 2>&1 || true
+  log "[3a] admin removes the label; it must stay removed until the driver re-registers"
+  kc label node "$NODE" "$TK-" >/dev/null 2>&1 || true; sleep 90; La=$(lbl)
+  kc delete pod -n default csi-hostpathplugin-0 --wait=false >/dev/null 2>&1 || true
+  until_true 180 sh -c "[ \"\$(kubectl --kubeconfig $KC get pod -n default csi-hostpathplugin-0 -o jsonpath='{.status.phase}')\" = Running ]" || true
+  for _ in $(seq 1 180); do [ "$(lbl)" = "$NODE" ] && break; sleep 1; done; Lb=$(lbl)
+  why="label 90 s after the admin removed it: '${La}'; after re-registration (plugin pod $(kc get pod -n default csi-hostpathplugin-0 -o 'jsonpath={.status.phase}' 2>/dev/null)): '${Lb}'"
+  if [ -z "$La" ] && [ "$Lb" = "$NODE" ]; then case_line topo_admin_removed PASS "$why"; else case_line topo_admin_removed FAIL "$why"; fi
   log "[3] unregister: delete the plugin StatefulSet (node-driver-registrar removes its registration socket)"
+  kc get statefulset -n default csi-hostpathplugin -o json | python3 -I -c 'import json,sys
+d=json.load(sys.stdin); m=d["metadata"]
+for k in ("resourceVersion","uid","creationTimestamp","generation","managedFields"): m.pop(k,None)
+(m.get("annotations") or {}).pop("kubectl.kubernetes.io/last-applied-configuration",None); d.pop("status",None)
+print(json.dumps(d))' >"$R/plugin-sts.json" || true
   # the EXIT trap re-collects driver-*.log after the plugin is gone: keep these under their own names
   kc logs -n default csi-hostpathplugin-0 -c hostpath >"$O/pre-unregister-hostpath.log" 2>&1 || true
   kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar >"$O/pre-unregister-registrar.log" 2>&1 || true
@@ -194,6 +212,23 @@ EOF
   why="plugin pod gone: $(kc get pod -n default csi-hostpathplugin-0 >/dev/null 2>&1 && echo no || echo yes); registry dir [$sock]; CSINode lists $DRV: $C2; nodeid entry '$E2' (annotation '$(nid)'); label $TK='$L2'"
   if [ "$C2" -eq 0 ] && [ -z "$E2" ] && [ "$L2" = "$NODE" ]; then case_line topo_unregister PASS "$why"
   else case_line topo_unregister FAIL "$why"; fi
+  log "[4] re-create the plugin, set a conflicting label, restart the server"
+  pre=""; kc create -f "$R/plugin-sts.json" >/dev/null 2>&1 || pre="plugin StatefulSet not re-created; "
+  until_true 240 sh -c "kubectl --kubeconfig $KC get csinode $NODE -o jsonpath='{.spec.drivers[*].name}' | grep -qw $DRV" || pre="${pre}driver did not re-register before the conflict ($(listed)); "
+  kc label node "$NODE" --overwrite "$TK=rk-conflict" >/dev/null || pre="${pre}conflicting label not set; "
+  stop_server; start_server || pre="${pre}server not ready after restart; "
+  until_true 240 kc get pod -n default csi-hostpathplugin-0 || true
+  rej=0
+  for _ in $(seq 1 180); do
+    rej=$( { kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar 2>/dev/null; kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar --previous 2>/dev/null; } | grep -c 'PluginRegistered:false' || true)
+    [ "${rej:-0}" -ge 1 ] && break; sleep 1; done
+  sleep 15
+  C3=$(listed); E3=$(nid_entry); L3=$(lbl)
+  { kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar 2>/dev/null; kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar --previous 2>/dev/null; } >"$O/registrar-after-conflict.log" || true
+  col=$(grep -ci 'collision' "$O/rk.log" || true)
+  why="${pre}registrar PluginRegistered:false lines: ${rej:-0}; CSINode lists $DRV: $C3; nodeid entry '$E3' (annotation '$(nid)'); label '$L3'; 'collision' lines in the RustKube log: $col"
+  if [ -z "$pre" ] && [ "${rej:-0}" -ge 1 ] && [ "$C3" -eq 0 ] && [ -z "$E3" ] && [ "$L3" = rk-conflict ]; then case_line topo_conflict_restart PASS "$why"
+  else case_line topo_conflict_restart FAIL "$why"; fi
   log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE, topo)"
   exit 0
 fi

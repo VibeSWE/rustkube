@@ -97,19 +97,87 @@ jobs:
           name: csi-proof-${{ matrix.side }}
           path: out
           retention-days: 14
+  joined:
+    # F-321 joined-worker cases (PROOF_MODE=topo only): two booted nspawn nodes, the driver on the agent
+    needs: build
+    if: ${{ always() && needs.build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [neg, pos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Free runner disk and stop Docker
+        run: |
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: Mode
+        id: m
+        run: |
+          set -euo pipefail
+          . wf/.github/csi-proof/params.env
+          echo "mode=${PROOF_MODE:-csi}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        if: steps.m.outputs.mode == 'topo'
+        with:
+          name: rk-csi-${{ matrix.side }}
+          path: dl
+      - name: Bytes + multicall aliases
+        if: steps.m.outputs.mode == 'topo'
+        run: |
+          set -euo pipefail
+          (cd dl && sha256sum -c SHA256SUMS)
+          mkdir -p "$RUNNER_TEMP/b1"; install -m 0755 dl/rustkube "$RUNNER_TEMP/b1/"; cp dl/SHA256SUMS "$RUNNER_TEMP/b1/"
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$RUNNER_TEMP/b1/$a"; done
+      - name: CPU_PREFLIGHT (runner root)
+        if: steps.m.outputs.mode == 'topo'
+        run: grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo tee /sys/fs/cgroup/cgroup.subtree_control
+      - name: Boot the two nspawn nodes (rkA server, rkB agent)
+        if: steps.m.outputs.mode == 'topo'
+        working-directory: wf
+        run: sudo env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
+      - name: CPU preflight (each node root)
+        if: steps.m.outputs.mode == 'topo'
+        run: |
+          set +e -uo pipefail
+          bad=0
+          for n in rkA rkB; do
+            s="ssh -o BatchMode=yes -o ConnectTimeout=10 $n"
+            $s "grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo -n tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null"
+            $s "grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control" && echo "$n cpu ok" || { echo "$n cpu MISSING"; bad=1; }
+          done
+          [ "$bad" = 0 ] && echo VENUE_OK || { echo VENUE_BROKEN; exit 1; }
+      - name: Joined-worker topology cases
+        if: steps.m.outputs.mode == 'topo'
+        run: |
+          set +e -uo pipefail
+          bash wf/.github/csi-proof/topo-joined.sh "$RUNNER_TEMP/b1" ${{ matrix.side }} "$PWD/out"
+          rc=$?
+          { echo "### joined ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.m.outputs.mode == 'topo'
+        with:
+          name: csi-joined-${{ matrix.side }}
+          path: out
+          retention-days: 14
   verdict:
-    needs: proof
+    needs: [proof, joined]
     if: always()
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: csi-proof-*
+          pattern: csi-*
           path: res
       - name: Pair verdict
         run: |
           set -uo pipefail
-          python3 -I - res/csi-proof-neg/cases.txt res/csi-proof-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/csi-proof-neg/cases.txt res/csi-proof-pos/cases.txt res/csi-joined-neg/cases.txt res/csi-joined-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           def load(p):
               d = {}
@@ -122,6 +190,7 @@ jobs:
                   pass
               return d
           neg, pos = load(sys.argv[1]), load(sys.argv[2])
+          neg.update(load(sys.argv[3])); pos.update(load(sys.argv[4]))   # joined-worker cases (topo mode), if any
           print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):
