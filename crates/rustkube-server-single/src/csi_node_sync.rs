@@ -745,11 +745,7 @@ struct Claim {
 }
 
 impl Claim {
-    /// Whether a live entry carrying `node_id` is this claim's to remove.
-    fn covers(&self, node_id: &str) -> bool {
-        self.published.contains(node_id) || self.observed.contains(node_id)
-    }
-
+    /// The `nodeID`s whose live entries this claim may remove.
     fn node_ids(&self) -> BTreeSet<String> {
         self.published.union(&self.observed).cloned().collect()
     }
