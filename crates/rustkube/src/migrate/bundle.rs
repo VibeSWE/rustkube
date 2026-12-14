@@ -83,6 +83,25 @@ fn flatten(doc: Value, out: &mut Vec<Value>, depth: usize) -> Result<(), Error> 
     Ok(())
 }
 
+/// Whether `item` claims to be a CustomResourceDefinition (any
+/// `apiextensions.k8s.io` version), judged before anything else about it is.
+fn is_crd_item(item: &Value) -> bool {
+    item.get("kind").and_then(Value::as_str) == Some("CustomResourceDefinition")
+        && item
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .is_some_and(|av| av.starts_with("apiextensions.k8s.io/"))
+}
+
+/// Why a CRD bundle item in another version than `apiextensions.k8s.io/v1` is
+/// refused. Upstream v1.37 serves CRDs only as `v1`
+/// (`apiextensions-apiserver/pkg/apiserver/apiserver.go:150-159`), so
+/// `kubectl get -o json` never prints another version and `kubectl apply`
+/// cannot create one.
+const CRD_VERSION_REASON: &str = "CustomResourceDefinition bundle items must be \
+    apiextensions.k8s.io/v1, as upstream serves them; re-export the bundle with \
+    `kubectl get customresourcedefinitions -o json`";
+
 fn crd_kinds(items: &[Value]) -> CrdKinds {
     let mut m = CrdKinds::new();
     for it in items {
@@ -165,7 +184,16 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
     let mut unversioned = Vec::new();
     let mut head: u64 = 0;
     for mut item in items {
-        let key = match key_of(&item, &crds) {
+        // F-329: a CRD item that cannot be keyed, is in another version or is
+        // a duplicate is a mandatory reject: skipping it would drop the CRD
+        // (and all of its objects) without ever reading it.
+        let crd = is_crd_item(&item);
+        let keyed = if crd && str_at(&item, &["apiVersion"]) != rk_crd::API_VERSION {
+            Err(CRD_VERSION_REASON.to_owned())
+        } else {
+            key_of(&item, &crds)
+        };
+        let key = match keyed {
             Ok(k) => k,
             Err(reason) => {
                 rejects.push(SourceReject {
@@ -177,6 +205,7 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
                         str_at(&item, &["metadata", "name"])
                     ),
                     reason,
+                    mandatory: crd,
                 });
                 continue;
             }
@@ -194,6 +223,7 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
             rejects.push(SourceReject {
                 key,
                 reason: "duplicate object in the bundle".to_owned(),
+                mandatory: crd,
             });
             continue;
         }

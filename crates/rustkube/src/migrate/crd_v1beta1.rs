@@ -199,7 +199,8 @@ fn semantic_prune(v: &Value) -> Value {
     match v {
         Value::Object(m) => Value::Object(
             m.iter()
-                .filter(|(_, v)| !is_empty_typed(v))
+                // `fieldsV1` is raw JSON: `[]` and `null` are its values.
+                .filter(|(k, v)| *k == "fieldsV1" || !is_empty_typed(v))
                 .map(|(k, v)| {
                     let v = match k.as_str() {
                         "openAPIV3Schema" => prune_schema(v),

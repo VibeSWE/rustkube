@@ -63,6 +63,9 @@ pub struct SourceReject {
     pub key: String,
     /// Why it was refused.
     pub reason: String,
+    /// Whether `--skip-rejects` must not drop it (F-329: an unreadable
+    /// CustomResourceDefinition would silently drop all of its objects).
+    pub mandatory: bool,
 }
 
 /// The live keyspace of one snapshot.

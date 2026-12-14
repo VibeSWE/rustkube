@@ -640,6 +640,23 @@ fn export_self_check_compares_values_not_spelling() {
     let nested_null = base.replacen(r#""a": 2.50}}"#, r#""a": 2.50, "c": null}}"#, 1);
     assert_ne!(nested_null, base);
     assert_ne!(view(&nested_null), view(base));
+    // `fieldsV1` is raw too: a present `[]` is not an absent field (A2-R3-2).
+    let managed = |fields: &str| {
+        base.replacen(
+            r#""generation":2,"#,
+            &format!(
+                r#""generation":2,"managedFields":[{{"manager":"m","operation":"Update",
+                "apiVersion":"apiextensions.k8s.io/v1","fieldsType":"FieldsV1"{fields}}}],"#
+            ),
+            1,
+        )
+    };
+    assert_ne!(managed(r#","fieldsV1":[]"#), managed(""));
+    assert_ne!(view(&managed(r#","fieldsV1":[]"#)), view(&managed("")));
+    assert_ne!(
+        view(&managed(r#","fieldsV1":[]"#)),
+        view(&managed(r#","fieldsV1":{}"#))
+    );
     // ... while a typed empty list still equals an absent one.
     let typed_empty = base.replacen(
         r#""type":"object","#,
