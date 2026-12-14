@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use rk_api_admissionregistration::ValidatingAdmissionPolicy;
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use rk_api_batch::{CronJob, Job};
 use rk_api_certificates::CertificateSigningRequest;
@@ -175,6 +176,7 @@ obj_impl!(ResourceClaim, status);
 obj_impl!(ResourceClaimTemplate, spec);
 obj_impl!(StorageVersionMigration, status);
 obj_impl!(ClusterRole,);
+obj_impl!(ValidatingAdmissionPolicy, status);
 
 /// Metadata-only object of a kind without a typed model (e.g. `batch/v1`
 /// `Job`), served so the garbage collector's metadata monitors have
@@ -731,6 +733,12 @@ impl FakeServer {
             "rbac.authorization.k8s.io",
             "clusterroles",
             decode_box::<ClusterRole>,
+            false,
+        );
+        reg(
+            "admissionregistration.k8s.io",
+            "validatingadmissionpolicies",
+            decode_box::<ValidatingAdmissionPolicy>,
             false,
         );
         reg("", "events", decode_box::<Event>, true);

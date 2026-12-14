@@ -1931,6 +1931,7 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "rk-admission",
+ "rk-api-admissionregistration",
  "rk-api-apps",
  "rk-api-authorization",
  "rk-api-autoscaling",
