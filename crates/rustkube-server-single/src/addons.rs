@@ -275,9 +275,29 @@ where
             }
         }
         #[cfg(target_os = "linux")]
-        // A real node runtime (`rustkube-rt`, or an opt-in CRI runtime) when
-        // the local agent is enabled.
-        if !config.disable_agent && config.enable_proxy && config.runtime != RuntimeMode::Fake {
+        // RC16FC-07-A2-1: a proxy that will not run this time cannot
+        // reconcile the table a previous run kept: retire it before any
+        // node workload starts (fail closed on a cleanup failure).
+        if !runs_proxy(config) {
+            match retire_kept_proxy_table(&config.data_dir) {
+                Ok(crate::proxy_owner::Retired::Deleted) => {
+                    log::info("rk-proxy", "retired_kept_table", "reason=proxy_disabled");
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log::error(
+                        "rk-proxy",
+                        "retire_failed",
+                        format!("error={}", log::quote_value(&e.to_string())),
+                    );
+                    let _teardown =
+                        Box::pin(addons.stop_failed_start(config.tears_down_pods_on_stop())).await;
+                    return Err(e);
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if runs_proxy(config) {
             if let Err(e) = addons.start_proxy(config, loopback, cancel, deadline).await {
                 log::error(
                     "rk-proxy",
@@ -510,6 +530,35 @@ pub(crate) fn finish_proxy_run<B: NftBackend>(
             "remove rk-proxy nftables table on shutdown: {e}{run_err}"
         ))),
     }
+}
+
+/// `true` when this server runs `rk-proxy`: the local agent is enabled
+/// with a real node runtime (`rustkube-rt`, or an opt-in CRI runtime) and
+/// the proxy is not disabled (`--no-proxy`, `--disable=proxy`).
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) fn runs_proxy(config: &ServerConfig) -> bool {
+    !config.disable_agent && config.enable_proxy && config.runtime != RuntimeMode::Fake
+}
+
+/// RC16FC-07-A2-1 / A2-3: retires the host's `inet rustkube_proxy` table
+/// a previous run from `data_dir` kept, when nothing will reconcile it
+/// ([`crate::proxy_owner::retire_persisted_owner_table`]: only with a
+/// persisted marker, under the table lock, only a table carrying exactly
+/// that marker).
+///
+/// # Errors
+/// [`ServerError`] when the lock is held by a running proxy, netlink
+/// cannot be opened, or the probe or delete fails.
+#[cfg(target_os = "linux")]
+pub(crate) fn retire_kept_proxy_table(
+    data_dir: &std::path::Path,
+) -> Result<crate::proxy_owner::Retired, ServerError> {
+    use rk_proxy::rk_proxy_nft::RUSTKUBE_TABLE;
+    crate::proxy_owner::retire_persisted_owner_table(data_dir, RUSTKUBE_TABLE, || {
+        let ownership = TableOwnership::acquire(RUSTKUBE_TABLE)?;
+        Ok((NetlinkNftBackend::open()?, ownership))
+    })
 }
 
 /// What [`teardown_owned_table`] did.
