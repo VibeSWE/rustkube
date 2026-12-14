@@ -1921,7 +1921,15 @@ async fn rc16fa_01_residual_last_frame(torn: bool) {
         let from = last + FRAME_HEADER_LEN.max(at);
         img[from..last + flen].fill(0);
     } else {
-        img[last + FRAME_HEADER_LEN + 8] ^= 0x01;
+        // wal-proof r6 (coordinator refinement 2026-12-14): the flip must land in PAYLOAD bytes (a header identity or
+        // length field or a record prefix flip is refused by design). Flip a byte of cm-3's value text itself: past the
+        // 48-byte frame header and the first 4-byte record prefix, inside the CRC-covered payload.
+        let at = img[last..last + flen].windows(needle.len()).position(|w| w == needle).unwrap();
+        assert!(at >= FRAME_HEADER_LEN + 4, "setup: cm-3's value sits in the payload (frame offset {at})");
+        let plen = u32::from_le_bytes(img[last + 32..last + 36].try_into().unwrap()) as usize;
+        assert!(at + needle.len() <= FRAME_HEADER_LEN + plen, "setup: cm-3's value inside payload_len {plen}");
+        img[last + at + needle.len() - 1] ^= 0x01; // '3' -> '2' in "walres-acked-3"
+        println!("RESIDUAL torn=false: flipped payload byte {} of the frame (cm-3 value text; payload_len {plen})", at + needle.len() - 1);
     }
     std::fs::write(&seg_path, &img).unwrap();
     // wal-proof r6 (coordinator 2026-12-14 ruling): damage after durability to the final frame is an accepted,
