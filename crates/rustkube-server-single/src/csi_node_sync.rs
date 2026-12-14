@@ -2086,6 +2086,8 @@ fn new_csi_node(node: &Node, drivers: Vec<CSINodeDriver>) -> CSINode {
     }
 }
 
+pub mod reconcile;
+
 #[cfg(test)]
 mod server_tests;
 

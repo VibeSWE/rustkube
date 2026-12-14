@@ -66,7 +66,8 @@ use tokio::task::JoinHandle;
 
 use crate::audit::AuditingLoopback;
 use crate::csi_gate::{ApiResolver, Gate, GatedBackend, OpResolver};
-use crate::csi_node_sync::{BuiltinDriverState, CsiNodeSync};
+use crate::csi_node_sync::BuiltinDriverState;
+use crate::csi_node_sync::reconcile::CsiNodeSync;
 
 /// How long one publish / unpublish waits before the kubelet retries.
 pub const CSI_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
