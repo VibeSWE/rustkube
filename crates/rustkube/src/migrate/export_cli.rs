@@ -10,22 +10,30 @@ use crate::json::Obj;
 use crate::snapshot::{Parsed, Spec, parse};
 use crate::{help, usage_or_json, wants_json};
 
-use super::Error;
 use super::export::{
     ExportedSnapshot, SecretPolicy, check_fence, encode_and_verify, plan_export,
     read_k3s_bootstrap_keys, read_rksnap,
 };
+use super::export_convert::ConvertedLocalPv;
 use super::export_manifest::{
     VerifiedExport, default_manifest_path, finish_publication, verify_export_files,
     write_export_files,
 };
 use super::export_secrets::{K3sEncryptionConfig, K3sSecretTarget, KeyEncoding, SecretPipeline};
+use super::rollback_nodes::{
+    NodeGate, VerifiedVolume, check_evidence, evidence_json, node_command, read_evidence,
+    verify_node, write_evidence,
+};
+use super::{Error, ErrorKind};
 
 /// `rustkube migrate export-snapshot --help` / `verify-export --help`.
 pub const EXPORT_USAGE: &str = "\
 usage:
   rustkube migrate export-snapshot <RKSNAP> [--out FILE] [flags]
-  rustkube migrate verify-export   <SNAPSHOT> [--manifest FILE] [--finish-publication] [-o text|json]
+  rustkube migrate verify-export   <SNAPSHOT> [--manifest FILE] [--finish-publication]
+                                   [--node-evidence FILE|DIR] [-o text|json]
+  rustkube migrate verify-rollback-node <MANIFEST> --node-name NODE --data-dir DIR
+                                   --evidence-out FILE [-o text|json]
 
   export-snapshot converts a verified RustKube RKSNAP archive into a K3s-restorable
   etcd v3 bbolt snapshot (with 32-byte SHA-256 trailer) plus a sidecar integrity
@@ -81,6 +89,18 @@ usage:
       --finish-publication          finish an interrupted publication as is: verify the generation
                                     <SNAPSHOT> links to, then add the missing manifest link (under the
                                     publisher lock; never replaces a file, never re-exports)
+      --node-evidence FILE|DIR      evidence written by verify-rollback-node (a file, or a directory
+                                    of *.json files); required while the export lists node-local
+                                    volumes
+
+  Node-local volumes (RC16FA-11-B): every hostPath/local PV the export hands K3s names a
+  directory only its node holds. The manifest lists them and verify-export exits 4
+  (\"pending node verification\") until evidence covers each one: run the printed
+  verify-rollback-node command on each owning node (it reads <DIR>/csi-local/state and
+  compares each live directory's st_dev, inode, fsid and subvolume UUID with the volume's
+  durable identity record), copy each evidence file back, and pass them with
+  --node-evidence. A missing, replaced or unverifiable directory is refused on the node,
+  writes no evidence, and cannot be overridden.
 
 exit codes: 0 ok, 1 I/O, 2 usage, 3 corrupt, 4 refused, 5 unsupported, 6 rejected
 ";
@@ -106,6 +126,13 @@ const EXPORT_SPEC: Spec = &[
 const VERIFY_SPEC: Spec = &[
     ("--manifest", &[], true),
     ("--finish-publication", &[], false),
+    ("--node-evidence", &[], true),
+];
+
+const NODE_SPEC: Spec = &[
+    ("--node-name", &[], true),
+    ("--data-dir", &[], true),
+    ("--evidence-out", &[], true),
 ];
 
 struct ExportCliOpts {
@@ -390,6 +417,11 @@ fn print_export_ok(
                         .finish()
                 })),
             )
+            .str("node_verification", node_state(&r.converted_local_pvs))
+            .raw(
+                "node_commands",
+                &node_commands_json(&opts.manifest_path, &r.converted_local_pvs),
+            )
             .finish();
         return writeln!(out, "{o}");
     }
@@ -433,20 +465,58 @@ fn print_export_ok(
         "  revisions: head {}, compacted {}; {} bytes, sha256 {}",
         m.head_rev, m.compacted_rev, m.snapshot_bytes, m.snapshot_sha256
     )?;
-    // RC16FA-11-B: the export cannot see the nodes; before K3s restarts the
-    // workloads, each directory must be checked on the one node it names.
-    for v in &r.converted_local_pvs {
-        let node = if v.node.is_empty() {
-            "<unpinned>"
-        } else {
-            v.node.as_str()
-        };
+    // RC16FA-11-B: the export cannot see the nodes; each directory is
+    // checked on the one node it names before verify-export passes.
+    write_pending(out, &opts.manifest_path, &r.converted_local_pvs)
+}
+
+fn node_state(vols: &[ConvertedLocalPv]) -> &'static str {
+    if vols.is_empty() { "none" } else { "pending" }
+}
+
+/// Owning nodes, each once, in order.
+fn nodes_of(vols: &[ConvertedLocalPv]) -> Vec<&str> {
+    let set: std::collections::BTreeSet<&str> = vols.iter().map(|v| v.node.as_str()).collect();
+    set.into_iter().collect()
+}
+
+fn node_commands_json(manifest: &Path, vols: &[ConvertedLocalPv]) -> String {
+    crate::json::array(nodes_of(vols).into_iter().map(|n| {
+        Obj::new()
+            .str("node", n)
+            .str("command", &node_command(manifest, n))
+            .finish()
+    }))
+}
+
+/// The "pending node verification" runbook lines for `vols`.
+fn write_pending(
+    out: &mut dyn Write,
+    manifest: &Path,
+    vols: &[ConvertedLocalPv],
+) -> std::io::Result<()> {
+    if vols.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "  PENDING NODE VERIFICATION: {} node-local volume(s); K3s must not use them until \
+         verify-export --node-evidence passes:",
+        vols.len()
+    )?;
+    for v in vols {
         writeln!(
             out,
-            "  PV {} (uid {}): {} {} on node {node}: verify on that node that this directory \
-             holds the volume's data before starting K3s workloads that use it",
-            v.name, v.uid, v.target_kind, v.path
+            "    PV {} (uid {}): {} {} on node {}",
+            v.name, v.uid, v.target_kind, v.path, v.node
         )?;
+    }
+    writeln!(
+        out,
+        "  run on each node (with that node's --data-dir), then copy the evidence back:"
+    )?;
+    for n in nodes_of(vols) {
+        writeln!(out, "    {}", node_command(manifest, n))?;
     }
     Ok(())
 }
@@ -455,12 +525,33 @@ fn print_verify_ok(
     out: &mut dyn Write,
     snap: &Path,
     manifest: &Path,
-    v: &VerifiedExport,
+    (v, gate): (&VerifiedExport, &NodeGate),
     as_json: bool,
 ) -> std::io::Result<()> {
+    let ok = gate.pending.is_empty();
+    let state = if v.manifest.node_volumes.is_empty() {
+        "none"
+    } else if ok {
+        "verified"
+    } else {
+        "pending"
+    };
     if as_json {
-        let o = Obj::new()
-            .bool("ok", true)
+        let verified = crate::json::array(gate.verified.iter().map(|g| {
+            Obj::new()
+                .str("name", &g.volume.name)
+                .str("uid", &g.volume.uid)
+                .str("node", &g.volume.node)
+                .str("path", &g.volume.path)
+                .num("dev", g.identity.dev)
+                .num("ino", g.identity.ino)
+                .num("fsid", g.fsid)
+                .finish()
+        }));
+        let pending =
+            crate::json::array(gate.pending.iter().map(super::rollback_nodes::volume_json));
+        let mut o = Obj::new()
+            .bool("ok", ok)
             .str("command", "verify-export")
             .str("snapshot", &snap.display().to_string())
             .str("manifest", &manifest.display().to_string())
@@ -478,8 +569,17 @@ fn print_verify_ok(
                 "secret_count",
                 u64::try_from(v.secret_count).unwrap_or(u64::MAX),
             )
-            .finish();
-        return writeln!(out, "{o}");
+            .str("node_verification", state)
+            .raw("verified_volumes", &verified)
+            .raw("pending_volumes", &pending)
+            .raw(
+                "node_commands",
+                &node_commands_json(manifest, &gate.pending),
+            );
+        if !ok {
+            o = o.num("exit_code", u64::from(ErrorKind::Refused.exit_code()));
+        }
+        return writeln!(out, "{}", o.finish());
     }
     writeln!(
         out,
@@ -497,7 +597,21 @@ fn print_verify_ok(
         v.compacted_rev,
         v.manifest.snapshot_bytes,
         v.manifest.snapshot_sha256
-    )
+    )?;
+    for g in &gate.verified {
+        writeln!(
+            out,
+            "  PV {} (uid {}): {} verified on node {} (dev {}, inode {}, fsid {:#x})",
+            g.volume.name,
+            g.volume.uid,
+            g.volume.path,
+            g.volume.node,
+            g.identity.dev,
+            g.identity.ino,
+            g.fsid
+        )?;
+    }
+    write_pending(out, manifest, &gate.pending)
 }
 
 /// Runs `rustkube migrate export-snapshot <args>`.
@@ -587,8 +701,90 @@ pub fn run_verify_export(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
     } else {
         verify_export_files(&snap, &manifest)
     };
+    let res = res.and_then(|v| {
+        let files = match parsed.get("--node-evidence") {
+            Some(p) => read_evidence(Path::new(p))?,
+            None => Vec::new(),
+        };
+        let gate = check_evidence(&v.manifest, &files)?;
+        Ok((v, gate))
+    });
     match res {
-        Ok(v) => print_verify_ok(out, &snap, &manifest, &v, parsed.json).map_or(1, |()| 0),
+        Ok((v, gate)) => {
+            let code = if gate.pending.is_empty() {
+                0
+            } else {
+                ErrorKind::Refused.exit_code()
+            };
+            print_verify_ok(out, &snap, &manifest, (&v, &gate), parsed.json).map_or(1, |()| code)
+        }
         Err(e) => print_cli_error(out, err, "verify-export", &e, parsed.json),
     }
+}
+
+/// Runs `rustkube migrate verify-rollback-node <args>` (RC16FA-11-B).
+pub fn run_verify_rollback_node(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    const CMD: &str = "verify-rollback-node";
+    let as_json = wants_json(args);
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return help(out, EXPORT_USAGE);
+    }
+    let parsed = match parse(args, NODE_SPEC) {
+        Ok(p) => p,
+        Err(msg) => {
+            let msg = format!("migrate {CMD}: {msg}");
+            return usage_or_json(out, err, as_json, CMD, &msg, EXPORT_USAGE);
+        }
+    };
+    let flag = |k: &str| parsed.get(k).filter(|v| !v.is_empty());
+    let (Some(manifest), Some(node), Some(data_dir), Some(evidence)) = (
+        parsed.file.clone(),
+        flag("--node-name"),
+        flag("--data-dir"),
+        flag("--evidence-out"),
+    ) else {
+        let msg = format!(
+            "migrate {CMD}: <MANIFEST>, --node-name, --data-dir and --evidence-out are required"
+        );
+        return usage_or_json(out, err, as_json, CMD, &msg, EXPORT_USAGE);
+    };
+    let res = super::export_manifest::read_manifest(&manifest).and_then(|m| {
+        let vols = verify_node(&m, node, Path::new(data_dir))?;
+        write_evidence(Path::new(evidence), &evidence_json(&m, node, &vols))?;
+        Ok(vols)
+    });
+    match res {
+        Ok(vols) => print_node_ok(out, node, evidence, &vols, parsed.json).map_or(1, |()| 0),
+        Err(e) => print_cli_error(out, err, CMD, &e, parsed.json),
+    }
+}
+
+fn print_node_ok(
+    out: &mut dyn Write,
+    node: &str,
+    evidence: &str,
+    vols: &[VerifiedVolume],
+    as_json: bool,
+) -> std::io::Result<()> {
+    if as_json {
+        let o = Obj::new()
+            .bool("ok", true)
+            .str("command", "verify-rollback-node")
+            .str("node", node)
+            .str("evidence", evidence)
+            .num("verified", u64::try_from(vols.len()).unwrap_or(u64::MAX))
+            .finish();
+        return writeln!(out, "{o}");
+    }
+    for g in vols {
+        writeln!(
+            out,
+            "verified PV {} (uid {}): {} (dev {}, inode {}, fsid {:#x})",
+            g.volume.name, g.volume.uid, g.volume.path, g.identity.dev, g.identity.ino, g.fsid
+        )?;
+    }
+    writeln!(
+        out,
+        "evidence written: {evidence} (pass it to verify-export --node-evidence)"
+    )
 }

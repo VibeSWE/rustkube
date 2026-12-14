@@ -26,6 +26,8 @@ use serde_json::{Map, Value};
 use crate::json::{self, Obj};
 
 use super::export_bolt::SHA_TRAILER_LEN;
+use super::export_convert::ConvertedLocalPv;
+use super::rollback_nodes;
 use super::source::SourceKv;
 use super::{Error, ErrorKind, bolt};
 
@@ -61,6 +63,11 @@ pub struct ExportManifest {
     pub encrypted_prefixes: BTreeMap<String, String>,
     /// Per-resource object counts.
     pub resources: BTreeMap<String, u64>,
+    /// RC16FA-11-B: every node-local volume the export hands K3s (mandatory
+    /// field; cross-checked against the snapshot). Non-empty: the export is
+    /// pending node verification until evidence from each owning node
+    /// covers each one ([`super::rollback_nodes`]).
+    pub node_volumes: Vec<ConvertedLocalPv>,
 }
 
 impl ExportManifest {
@@ -92,6 +99,18 @@ impl ExportManifest {
             .raw("secrets_expected_prefix", &prefix_raw)
             .raw("encrypted_prefixes", &enc.finish())
             .raw("resources", &res.finish())
+            .str(
+                "node_verification",
+                if self.node_volumes.is_empty() {
+                    "none"
+                } else {
+                    "pending"
+                },
+            )
+            .raw(
+                "node_volumes",
+                &json::array(self.node_volumes.iter().map(rollback_nodes::volume_json)),
+            )
             .finish()
     }
 
@@ -162,6 +181,7 @@ impl ExportManifest {
                 resources.insert(k.clone(), n);
             }
         }
+        let node_volumes = rollback_nodes::parse_volumes(obj)?;
         Ok(Self {
             format_version,
             source_rksnap_sha256,
@@ -175,6 +195,7 @@ impl ExportManifest {
             secrets_expected_prefix,
             encrypted_prefixes,
             resources,
+            node_volumes,
         })
     }
 }
@@ -345,6 +366,7 @@ pub fn verify_export_bytes(
     }
 
     check_leases_and_prefixes(snapshot_bytes, &src.kvs, &manifest)?;
+    rollback_nodes::check_listed(&src.kvs, &manifest.node_volumes)?;
 
     let mut secret_count = 0usize;
     for kv in &src.kvs {
@@ -563,6 +585,18 @@ pub fn verify_export_files(
     let manifest_bytes = read_regular_not_symlink(&man, "export manifest")?;
     let snapshot_bytes = read_regular_not_symlink(&snap, "exported snapshot")?;
     verify_export_bytes(&snapshot_bytes, &manifest_bytes)
+}
+
+/// Reads and strictly parses the manifest at `path` alone (a file, or a
+/// publication link), for the node-local check of RC16FA-11-B: the node needs
+/// only the manifest; `verify-export` binds the evidence to the snapshot.
+///
+/// # Errors
+/// I/O, symlink or manifest schema failures.
+pub fn read_manifest(path: &Path) -> Result<ExportManifest, Error> {
+    let mut gens = Vec::new();
+    let man = resolve_export_link(path, "export manifest", &mut gens)?;
+    ExportManifest::parse_strict(&read_regular_not_symlink(&man, "export manifest")?)
 }
 
 /// A point between two publication steps (fault injection: the publication

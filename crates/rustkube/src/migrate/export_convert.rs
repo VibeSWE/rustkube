@@ -65,6 +65,11 @@ pub struct ConvertedLocalPv {
     pub path: String,
     /// The single node the PV's affinity pins it to.
     pub node: String,
+    /// The rk-csi-local volume id whose durable identity record the node
+    /// check compares the directory with (RC16FA-11-B): the CSI
+    /// `volumeHandle`, or the PV name for a stored local-path PV (the id
+    /// adoption gives it).
+    pub volume_id: String,
     /// `true` for a stored `rancher.io/local-path` `hostPath`/`local` PV
     /// (served by adoption, never rewritten to CSI in storage); `false` for a
     /// `local.csi.rustkube.io` PV converted back.
@@ -179,6 +184,7 @@ pub(crate) fn export_pv(
         .csi
         .as_ref()
         .ok_or_else(|| "missing spec.csi".to_owned())?;
+    let volume_id = csi.volume_handle.clone();
     let attrs = csi.volume_attributes.as_ref();
     let path = attrs
         .and_then(|m| m.get(LOCAL_CSI_PATH_ATTR))
@@ -277,6 +283,7 @@ pub(crate) fn export_pv(
         target_kind: target_kind.to_owned(),
         path: path.to_owned(),
         node: pinned,
+        volume_id,
         rancher: false,
     };
     self_checked(out, info)
@@ -392,7 +399,10 @@ type LocalPathExport = (Option<Vec<u8>>, ConvertedLocalPv);
 /// `Retain` is required, a `hostPath` of type `DirectoryOrCreate` (or no
 /// type) becomes `Directory` (a missing directory fails the mount on K3s),
 /// any other `hostPath` type is refused, and the affinity must pin one node.
-/// Any other PV is `None` (unrelated `hostPath`s pass through untouched).
+/// RC16FA-11-B: a `hostPath` / `local` PV still carrying an F-036 export
+/// marker (an import on another node left it in that form, F-077) is
+/// node-local too and goes through the same guard. Any other PV is `None`
+/// (unrelated `hostPath`s pass through untouched).
 fn export_local_path_pv(pv: &PersistentVolume) -> Result<Option<LocalPathExport>, String> {
     let provisioned_by = pv
         .metadata
@@ -400,10 +410,23 @@ fn export_local_path_pv(pv: &PersistentVolume) -> Result<Option<LocalPathExport>
         .as_ref()
         .and_then(|a| a.get(PROVISIONED_BY_ANNOTATION))
         .map(String::as_str);
-    if provisioned_by != Some(LOCAL_PATH_PROVISIONER) && pv.spec.storage_class_name != "local-path"
-    {
+    let rancher = provisioned_by == Some(LOCAL_PATH_PROVISIONER)
+        || pv.spec.storage_class_name == "local-path";
+    // RC16FA-11-B: a PV still carrying an F-036 export marker (left in its
+    // `local` form by an import on another node, F-077) is node-local too.
+    let marked = pv
+        .metadata
+        .annotations
+        .as_ref()
+        .is_some_and(|a| a.contains_key(EXPORTED_LOCAL_PV_ANNOTATION));
+    if !rancher && !marked {
         return Ok(None);
     }
+    let label = if rancher {
+        "rancher.io/local-path"
+    } else {
+        "exported local"
+    };
     let src = &pv.spec.persistent_volume_source;
     let (kind, path, hp_type) = if let Some(hp) = src.host_path.as_deref() {
         (
@@ -419,19 +442,19 @@ fn export_local_path_pv(pv: &PersistentVolume) -> Result<Option<LocalPathExport>
     let name = &pv.metadata.name;
     if !path.starts_with('/') || path.split('/').any(|seg| seg == "..") {
         return Err(format!(
-            "rancher.io/local-path PV `{name}` has no clean absolute spec.{kind}.path ({path:?})"
+            "{label} PV `{name}` has no clean absolute spec.{kind}.path ({path:?})"
         ));
     }
     if pv.spec.persistent_volume_reclaim_policy != "Retain" {
         return Err(format!(
-            "rancher.io/local-path PV `{name}` has reclaimPolicy {:?}: K3s's \
+            "{label} PV `{name}` has reclaimPolicy {:?}: K3s's \
              local-path-provisioner would delete {path} once its claim is released; patch it \
              to Retain before exporting",
             pv.spec.persistent_volume_reclaim_policy
         ));
     }
     let node = single_hostname_node(pv)
-        .map_err(|why| format!("rancher.io/local-path PV `{name}` {why}: refusing to export it"))?;
+        .map_err(|why| format!("{label} PV `{name}` {why}: refusing to export it"))?;
     check_local_path_identity(pv, path)?;
     let rewritten = match hp_type {
         None | Some("Directory") => None,
@@ -445,12 +468,12 @@ fn export_local_path_pv(pv: &PersistentVolume) -> Result<Option<LocalPathExport>
             let mut out = Vec::new();
             out_pv
                 .encode_for_storage(&mut out)
-                .map_err(|e| format!("rancher.io/local-path PV `{name}` encode: {e}"))?;
+                .map_err(|e| format!("{label} PV `{name}` encode: {e}"))?;
             Some(out)
         }
         Some(other) => {
             return Err(format!(
-                "rancher.io/local-path PV `{name}` has hostPath type {other:?} (only a \
+                "{label} PV `{name}` has hostPath type {other:?} (only a \
                  directory volume can be rolled back)"
             ));
         }
@@ -463,7 +486,8 @@ fn export_local_path_pv(pv: &PersistentVolume) -> Result<Option<LocalPathExport>
             target_kind: kind.to_owned(),
             path: path.to_owned(),
             node,
-            rancher: true,
+            volume_id: name.clone(),
+            rancher,
         },
     )))
 }
