@@ -45,5 +45,5 @@ pub use error::{ModelError, ModelErrorKind};
 pub use types::{
     BackendEndpoint, DEFAULT_CLIENT_IP_TIMEOUT_SECONDS, DispatchKey, DispatchTarget, IpFamily,
     MAX_CLIENT_IP_TIMEOUT_SECONDS, Protocol, ProxyState, ServicePortId, ServicePortRule,
-    SessionAffinity, TrafficClass, TrafficPolicy,
+    SessionAffinity, TrafficClass, TrafficPolicy, UdpSliceDigest,
 };

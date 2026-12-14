@@ -2,6 +2,8 @@
 //! `discovery.k8s.io/v1/EndpointSlice` snapshots into [`ProxyState`].
 
 use std::collections::{BTreeMap, BTreeSet, btree_map};
+use std::fmt::{self, Write as _};
+use std::hash::{DefaultHasher, Hasher};
 use std::net::IpAddr;
 
 use rk_api_core::{Service, ServicePort};
@@ -11,7 +13,7 @@ use crate::config::{IpCidr, ProxyConfig, validate_port};
 use crate::types::{
     BackendEndpoint, DEFAULT_CLIENT_IP_TIMEOUT_SECONDS, DispatchKey, DispatchTarget, IpFamily,
     MAX_CLIENT_IP_TIMEOUT_SECONDS, Protocol, ProxyState, ServicePortId, ServicePortRule,
-    SessionAffinity, TrafficClass, TrafficPolicy,
+    SessionAffinity, TrafficClass, TrafficPolicy, UdpSliceDigest,
 };
 
 /// Standard Kubernetes label linking an `EndpointSlice` to its owning `Service`.
@@ -69,6 +71,7 @@ impl ProxyState {
         slices: impl IntoIterator<Item = &'e EndpointSlice>,
     ) -> Self {
         let slice_index = build_slice_index(slices);
+        let udp_slices = udp_slice_digest(&slice_index);
 
         // Sort services by `(namespace, name)` so any VIP/NodePort conflict resolves
         // deterministically independent of input order.
@@ -79,6 +82,7 @@ impl ProxyState {
         });
 
         let mut state = Self::empty(config.clone());
+        state.udp_slices = udp_slices;
 
         for svc in sorted_svcs {
             compile_service(config, svc, &slice_index, &mut state);
@@ -113,6 +117,58 @@ fn build_slice_index<'a>(slices: impl IntoIterator<Item = &'a EndpointSlice>) ->
             .push(slice);
     }
     index
+}
+
+/// RC16FC-07-R9: the [`UdpSliceDigest`] of the indexed slices (the index
+/// holds exactly upstream's keys: an IPv4 or IPv6 slice with a non-empty
+/// service-name label, `endpointslicecache.go:311-320`).
+fn udp_slice_digest(index: &SliceIndex<'_>) -> UdpSliceDigest {
+    let mut digest = UdpSliceDigest::default();
+    for (&(_, _, family), slices) in index {
+        if !slices.iter().any(|s| slice_has_udp_endpoints(s)) {
+            continue;
+        }
+        let sum = digest.family_mut(family);
+        for slice in slices {
+            // `Debug` of the whole object, streamed into the hasher (which
+            // never fails).
+            let mut hasher = DefaultHasher::new();
+            let _ = write!(HashWriter(&mut hasher), "{slice:?}").ok();
+            *sum = sum.wrapping_add(hasher.finish());
+        }
+    }
+    digest
+}
+
+/// Whether `slice` gives a UDP `ServicePortName` at least one endpoint
+/// (upstream `endpointInfoByServicePort` and `addEndpoints`,
+/// `endpointslicecache.go:168-253`: a port with a non-zero number, any
+/// endpoint with an address; `endpointsMapFromEndpointInfo` drops a port
+/// without endpoints, :291-306). A port without a name counts as the unnamed
+/// port `""`, as this compiler resolves it ([`find_ep_port_by_name`]), and
+/// a missing protocol as the API default `TCP`.
+fn slice_has_udp_endpoints(slice: &EndpointSlice) -> bool {
+    let udp_port = slice.ports.as_deref().unwrap_or_default().iter().any(|p| {
+        ep_port_protocol_matches(p, Protocol::Udp)
+            && p.port.is_some_and(|n| validate_port(n).is_ok())
+    });
+    udp_port
+        && slice
+            .endpoints
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|e| e.addresses.as_deref().is_some_and(|a| !a.is_empty()))
+}
+
+/// Feeds formatted text into a [`Hasher`] without allocating.
+struct HashWriter<'a>(&'a mut DefaultHasher);
+
+impl fmt::Write for HashWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
 }
 
 fn extract_cluster_ips(svc: &Service) -> Vec<IpAddr> {

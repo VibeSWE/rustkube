@@ -3225,7 +3225,9 @@ fn probe_reconcile_lister_compile_allocations() {
     });
     assert!(state.service_count() >= 45);
     // RC16FC-07-R3-2: +2 per UDP rule (7 here) for its serving set.
-    const LISTER_COMPILE_ALLOCS_BUDGET: usize = 2_143;
+    // RC16FC-07-R9: +1 per UDP slice (7 here) formatting it into the UDP
+    // cleanup-trigger digest.
+    const LISTER_COMPILE_ALLOCS_BUDGET: usize = 2_150;
     assert!(
         n <= LISTER_COMPILE_ALLOCS_BUDGET,
         "LISTER_COMPILE_ALLOCS measured {n}"
@@ -3250,7 +3252,9 @@ fn probe_reconcile_lister_refs_compile_allocations() {
     let (services, slices) = build_43_service_homelab_corpus();
     assert_eq!(state, ProxyState::from_snapshots(&cfg, &services, &slices));
     // RC16FC-07-R3-2: +2 per UDP rule (7 here) for its serving set.
-    const LISTER_REFS_COMPILE_ALLOCS_BUDGET: usize = 1_023;
+    // RC16FC-07-R9: +1 per UDP slice (7 here) formatting it into the UDP
+    // cleanup-trigger digest.
+    const LISTER_REFS_COMPILE_ALLOCS_BUDGET: usize = 1_030;
     assert!(
         n <= LISTER_REFS_COMPILE_ALLOCS_BUDGET,
         "LISTER_REFS_COMPILE_ALLOCS measured {n}"
@@ -3265,7 +3269,9 @@ fn probe_model_compile_allocations() {
     let (n, state) = count_allocs(|| ProxyState::from_snapshots(&cfg, &services, &slices));
     assert!(state.service_count() >= 45);
     // RC16FC-07-R3-2: +2 per UDP rule (7 here) for its serving set.
-    const MODEL_COMPILE_ALLOCS_BUDGET: usize = 1_021;
+    // RC16FC-07-R9: +1 per UDP slice (7 here) formatting it into the UDP
+    // cleanup-trigger digest.
+    const MODEL_COMPILE_ALLOCS_BUDGET: usize = 1_028;
     assert!(
         n <= MODEL_COMPILE_ALLOCS_BUDGET,
         "MODEL_COMPILE_ALLOCS measured {n}"

@@ -452,6 +452,60 @@ pub struct ProxyState {
     pub hairpin_v4: BTreeSet<Ipv4Addr>,
     /// Deduplicated set of all IPv6 backend pod IPs requiring hairpin SNAT.
     pub hairpin_v6: BTreeSet<Ipv6Addr>,
+    /// RC16FC-07-R9: the UDP EndpointSlice fingerprints that decide WHETHER a
+    /// UDP conntrack cleanup is due (never what it deletes). Not a dataplane
+    /// input: [`crate::diff()`] ignores it.
+    pub udp_slices: UdpSliceDigest,
+}
+
+/// RC16FC-07-R9: per IP family, one fingerprint over the EndpointSlices of
+/// every Service (keyed `(namespace, kubernetes.io/service-name)`, whether or
+/// not that Service exists) whose slices carry a UDP port with at least one
+/// endpoint.
+///
+/// It mirrors upstream kube-proxy v1.37.3's UDP conntrack cleanup trigger.
+/// Each family's proxier sees only slices of its address type
+/// (`pkg/proxy/endpointschangetracker.go:80-83`), keyed by the namespace and
+/// service-name label (`endpointslicecache.go:311-320`); any change of such a
+/// slice object is a change for that Service (`endpointslicecache.go:261-283`,
+/// `reflect.DeepEqual`). The sync cleans up when a changed Service had or has
+/// a UDP `ServicePortName` with endpoints (`endpointschangetracker.go:211-229`,
+/// `endpointslicecache.go:291-306` keeps only ports with endpoints;
+/// `nftables/proxier.go:1916-1919`). Two digests differ for a family exactly
+/// when such a change happened between them: a Service enters or leaves the
+/// map, or one of its slices changes. A Service-only change never does.
+///
+/// The fingerprint is the wrapping sum of a 64-bit hash of the `Debug` form
+/// of each such slice (all fields: namespace, name, labels and the
+/// `resourceVersion` included, so any update the API server stores changes
+/// it), so it is independent of input order and costs no allocation; `0`
+/// means no such slice. An equal sum for different slice sets would miss one
+/// trigger; the next change of that family runs the cleanup.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UdpSliceDigest {
+    /// IPv4 slices.
+    pub v4: u64,
+    /// IPv6 slices.
+    pub v6: u64,
+}
+
+impl UdpSliceDigest {
+    /// The fingerprint of `family`.
+    #[must_use]
+    pub fn family(&self, family: IpFamily) -> u64 {
+        match family {
+            IpFamily::V4 => self.v4,
+            IpFamily::V6 => self.v6,
+        }
+    }
+
+    /// Mutable [`Self::family`].
+    pub fn family_mut(&mut self, family: IpFamily) -> &mut u64 {
+        match family {
+            IpFamily::V4 => &mut self.v4,
+            IpFamily::V6 => &mut self.v6,
+        }
+    }
 }
 
 impl ProxyState {
@@ -465,6 +519,7 @@ impl ProxyState {
             dispatch_v6: BTreeMap::new(),
             hairpin_v4: BTreeSet::new(),
             hairpin_v6: BTreeSet::new(),
+            udp_slices: UdpSliceDigest::default(),
         }
     }
 
