@@ -329,6 +329,38 @@ impl Time {
         self.secs == GO_ZERO_TIME_SECS && self.nanos == 0
     }
 
+    /// Go `time.Second * time.Duration(secs)`: `secs` seconds as `int64`
+    /// nanoseconds, wrapping like Go (`MaxInt64` seconds is `-1s`). F-332:
+    /// upstream applies user-set grace periods this way
+    /// (`apiserver/pkg/registry/rest/delete.go:132-133,163`).
+    #[must_use]
+    pub const fn go_duration_secs(secs: i64) -> i64 {
+        secs.wrapping_mul(NANOS_PER_SEC)
+    }
+
+    /// Go `time.Time.Add(d)` for a `time.Duration` of `d` nanoseconds.
+    /// Go saturates its internal (year-1-based) seconds on overflow; this
+    /// saturates the Unix seconds at the `i64` range (F-332).
+    #[must_use]
+    pub fn add_go_duration(&self, d: i64) -> Self {
+        let n = i128::from(NANOS_PER_SEC);
+        let total = i128::from(self.secs) * n + i128::from(self.nanos) + i128::from(d);
+        match i64::try_from(total.div_euclid(n)) {
+            Ok(secs) => Self {
+                secs,
+                nanos: i32::try_from(total.rem_euclid(n)).unwrap_or(0),
+            },
+            Err(_) if total > 0 => Self {
+                secs: i64::MAX,
+                nanos: 999_999_999,
+            },
+            Err(_) => Self {
+                secs: i64::MIN,
+                nanos: 0,
+            },
+        }
+    }
+
     /// `metav1.Time.Rfc3339Copy()`: drops sub-second precision.
     #[must_use]
     pub const fn truncate_to_seconds(&self) -> Self {
@@ -475,6 +507,46 @@ impl From<SystemTime> for Time {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-332: Go's wrapping `time.Second * time.Duration(n)` and `Time.Add`.
+    #[test]
+    fn go_duration_wraps_and_add_saturates() {
+        assert_eq!(Time::go_duration_secs(5), 5_000_000_000);
+        assert_eq!(Time::go_duration_secs(i64::MAX), -1_000_000_000);
+        assert_eq!(Time::go_duration_secs(-i64::MAX), 1_000_000_000);
+        assert_eq!(Time::go_duration_secs(i64::MIN), 0);
+        assert_eq!(
+            Time::go_duration_secs(9_223_372_037),
+            -9_223_372_036_709_551_616
+        );
+        let t = Time::from_unix_seconds(1_800_000_000);
+        assert_eq!(
+            t.add_go_duration(Time::go_duration_secs(i64::MAX)),
+            Time::from_unix_seconds(1_799_999_999)
+        );
+        assert_eq!(
+            t.add_go_duration(-1),
+            Time::from_unix(1_799_999_999, 999_999_999)
+        );
+        assert_eq!(
+            t.add_go_duration(i64::MAX).unix_seconds(),
+            1_800_000_000 + 9_223_372_036
+        );
+        assert_eq!(
+            Time::from_unix_seconds(i64::MAX).add_go_duration(i64::MAX),
+            Time::from_unix(i64::MAX, 999_999_999)
+        );
+        assert_eq!(
+            Time::from_unix_seconds(i64::MIN).add_go_duration(i64::MIN),
+            Time::from_unix_seconds(i64::MIN)
+        );
+        assert_eq!(
+            Time::from_unix_seconds(i64::MIN)
+                .add_go_duration(i64::MAX)
+                .unix_seconds(),
+            i64::MIN + 9_223_372_036
+        );
+    }
 
     fn fmt(t: Time) -> String {
         let mut v = Vec::new();
