@@ -89,8 +89,10 @@
 //! units, processes, runtime cgroup, data / run dirs and `/etc` files (the
 //! server keeps `/etc/rustkube/agent` out of its removal), the shared
 //! binary and its aliases, and the node network (the agent's) unless the
-//! role being removed owns it. `--role all` removes both. With both
-//! installed and no `--role`, uninstall refuses (exit 4) rather than guess.
+//! role being removed owns it. `--role all` removes both, and so does an
+//! omitted `--role` (A2-1: the rollback `uninstall [--keep-data]` and the
+//! `install.sh --uninstall` wrapper keep their meaning on a two-role host):
+//! scoping to one role is opt-in.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -118,8 +120,8 @@ touched.
 options:
   --role ROLE     server, agent or all: on a host with both installed (an HA voter
                   plus a worker) remove only that role and keep everything of the
-                  other (units, processes, data, /etc files, binary, node network);
-                  required when both are installed (default with one: all)
+                  other (units, processes, data, /etc files, binary, node network)
+                  (default: all, both roles)
   --dry-run       print what would be removed, change nothing
   --keep-data     keep the data dirs and /etc/rustkube (reinstall resumes the cluster)
   --bin PATH      the installed binary (default: /usr/local/bin/rustkube)
@@ -137,10 +139,10 @@ proxy table reports `reboot required`. Starting an older release over a
 kept table, or without the reboot, is unsupported.
 
 exit codes: 0 removed (or dry run), 1 something was left behind, 2 usage,
-4 refused (not root, or both roles installed without --role).
+4 refused (not root, or a role scope that cannot be kept apart safely).
 ";
 
-/// Exit code: refused (not root, or two roles without `--role`).
+/// Exit code: refused (not root, or an unsafe role scope).
 pub const EXIT_REFUSED: u8 = 4;
 
 /// The JSON array of `steps` with a per-step `status` (and `error`).
@@ -248,10 +250,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         }
     };
     let installed = InstalledRoles::of(&layout.unit_dir);
-    let role = match choose_role(a.role, installed) {
-        Ok(r) => r,
-        Err(msg) => return refuse(out, err, as_json, &msg),
-    };
+    let role = choose_role(a.role);
     layout.scope(role, installed.other_than(role), server_runs_node);
     let opts = Options {
         keep_data: a.keep_data,
@@ -330,22 +329,11 @@ impl InstalledRoles {
     }
 }
 
-/// The role to remove: `--role`, else `all` unless both roles are
-/// installed (then the operator must say which).
-///
-/// # Errors
-/// Both roles installed and no `--role`.
-pub fn choose_role(given: Option<Role>, installed: InstalledRoles) -> Result<Role, String> {
-    match given {
-        Some(r) => Ok(r),
-        None if installed.server && installed.agent => Err(
-            "both the server (rustkube.service) and an agent (rustkube-agent.service) are \
-             installed: pass --role server or --role agent to remove one and keep the other, \
-             or --role all to remove both"
-                .to_owned(),
-        ),
-        None => Ok(Role::All),
-    }
+/// The role to remove: `--role`, else [`Role::All`] (both roles on a
+/// two-role host, A2-1: omitting `--role` keeps its pre-F-324 meaning).
+#[must_use]
+pub fn choose_role(given: Option<Role>) -> Role {
+    given.unwrap_or(Role::All)
 }
 
 #[allow(clippy::too_many_arguments)]
