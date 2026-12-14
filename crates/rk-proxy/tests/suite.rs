@@ -2922,30 +2922,14 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
     use rk_proxy_ebpf::{
         BackendVal, BpfPod, EbpfConfig, HybridDataplane, InMemoryBpfMaps, MapKind, NetnsScope,
     };
-    use rk_proxy_nft::{
-        ConntrackCleaner, NftError, NftErrorKind, UdpConntrackEviction, UdpRevalidation,
-        UdpSourceClassifier, UdpStaleFilter,
-    };
+    use rk_proxy_nft::{ConntrackCleaner, NftError, NftErrorKind, UdpRevalidation, UdpStaleFilter};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Fails every scoped cleanup after the initial sync's revalidation.
     struct AlwaysFailCleaner(Arc<AtomicUsize>, usize);
     impl ConntrackCleaner for AlwaysFailCleaner {
-        fn evict_udp_endpoints(
-            &mut self,
-            _removed: &[UdpConntrackEviction],
-            _classifier: &UdpSourceClassifier,
-        ) -> Result<usize, NftError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Err(NftError::new(
-                NftErrorKind::Io,
-                "conntrack",
-                "injected persistent post-commit cleanup failure",
-            ))
-        }
-
         fn reconcile_udp(&mut self, _filter: &UdpStaleFilter) -> Result<usize, NftError> {
-            // The UDP reconcile succeeds; only the scoped evictions fail.
+            // The UDP reconcile succeeds; only the scoped revalidations fail.
             Ok(0)
         }
 

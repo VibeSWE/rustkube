@@ -56,435 +56,11 @@ pub const fn ct_msg_type(op: u16) -> u16 {
     (NFNL_SUBSYS_CTNETLINK << 8) | op
 }
 
-/// Stale UDP Service/backend tuple whose conntrack entries must be evicted after
-/// backend removal, IP/port change, or `externalTrafficPolicy: Cluster -> Local` transition.
-///
-/// Always carries an exact concrete `service_ip` (never a wildcard destination IP)
-/// so eviction can NEVER kill unrelated UDP flows!
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct UdpConntrackTuple {
-    /// Concrete Service VIP (`ClusterIP`, `ExternalIP`, `LoadBalancer` ingress IP, or
-    /// known local NodePort destination IP).
-    pub service_ip: IpAddr,
-    /// Service port (or NodePort).
-    pub service_port: u16,
-    /// Removed/stale backend pod IP.
-    pub backend_ip: IpAddr,
-    /// Removed/stale backend pod port.
-    pub backend_port: u16,
-}
-
-const _: () = assert!(core::mem::size_of::<UdpConntrackTuple>() <= 64);
-
-/// Non-empty set of independent traffic origins that can reach or be evicted for a UDP
-/// `(frontend, backend)` route, matching nftables `externalTrafficPolicy: Local` source
-/// classification:
-///
-/// * [`Self::InClusterOnly`]: matches ONLY in-cluster pod sources (`saddr` in `cluster_cidrs`)
-///   or host-originated sources (loopback or a local node IP, mirroring `fib saddr type local`).
-/// * [`Self::ExternalOnly`]: matches ONLY external sources (neither in `cluster_cidrs` nor a
-///   local/loopback node IP).
-/// * [`Self::Both`]: matches BOTH in-cluster/host-local and external sources (unrestricted).
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum UdpExposureOrigins {
-    /// In-cluster pod and host-local sources only.
-    InClusterOnly,
-    /// External non-cluster, non-local-host sources only.
-    ExternalOnly,
-    /// Both in-cluster/host-local and external sources (unrestricted).
-    #[default]
-    Both,
-}
-
-impl UdpExposureOrigins {
-    /// Returns `true` when in-cluster pod / host-local sources are included.
-    #[inline]
-    #[must_use]
-    pub const fn has_in_cluster(self) -> bool {
-        matches!(self, Self::InClusterOnly | Self::Both)
-    }
-
-    /// Returns `true` when external non-cluster, non-local sources are included.
-    #[inline]
-    #[must_use]
-    pub const fn has_external(self) -> bool {
-        matches!(self, Self::ExternalOnly | Self::Both)
-    }
-
-    /// Combines two origin sets.
-    #[inline]
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        match (
-            self.has_in_cluster() || other.has_in_cluster(),
-            self.has_external() || other.has_external(),
-        ) {
-            (true, true) | (false, false) => Self::Both,
-            (true, false) => Self::InClusterOnly,
-            (false, true) => Self::ExternalOnly,
-        }
-    }
-
-    /// Returns the subset of origins in `self` that are NOT covered by `active`.
-    #[inline]
-    #[must_use]
-    pub const fn retired_relative_to(self, active: Option<Self>) -> Option<Self> {
-        let (act_in, act_ext) = match active {
-            Some(a) => (a.has_in_cluster(), a.has_external()),
-            None => (false, false),
-        };
-        match (
-            self.has_in_cluster() && !act_in,
-            self.has_external() && !act_ext,
-        ) {
-            (true, true) => Some(Self::Both),
-            (true, false) => Some(Self::InClusterOnly),
-            (false, true) => Some(Self::ExternalOnly),
-            (false, false) => None,
-        }
-    }
-}
-
-/// Set of source IPs allowed to reach one traffic-origin half (`in_cluster` or `external`)
-/// of a UDP route, mirroring nftables `loadBalancerSourceRanges`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum UdpAllowedSourceRanges {
-    /// Unrestricted (`loadBalancerSourceRanges` is empty).
-    #[default]
-    All,
-    /// Sorted, deduplicated non-empty allowlist of source CIDRs.
-    Cidrs(Vec<IpCidr>),
-}
-
-impl UdpAllowedSourceRanges {
-    /// Returns `true` if `src_ip` is allowed by these source ranges.
-    #[inline]
-    #[must_use]
-    pub fn contains(&self, src_ip: IpAddr) -> bool {
-        match self {
-            Self::All => true,
-            Self::Cidrs(cidrs) => cidrs.iter().any(|cidr| cidr.contains(src_ip)),
-        }
-    }
-}
-
-/// Exposure policy for one UDP `(frontend, backend)` route under a specific `cluster_cidrs`
-/// and optional kernel host-local (`RT_TABLE_LOCAL` / `RTM_GETADDR`) classification snapshot.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct UdpExposurePolicy {
-    /// Allowed source ranges for in-cluster pod / host-local sources (`None` = denied).
-    pub in_cluster: Option<UdpAllowedSourceRanges>,
-    /// Allowed source ranges for external sources (`None` = denied).
-    pub external: Option<UdpAllowedSourceRanges>,
-    /// Optional snapshotted `cluster_cidrs` override for evaluating this policy.
-    /// When `None`, uses `classifier.cluster_cidrs` from [`UdpSourceClassifier`].
-    pub cluster_cidrs: Option<Vec<IpCidr>>,
-    /// Optional snapshotted `RT_TABLE_LOCAL` routes captured at retirement / route-expansion time
-    /// for evaluating host-origin locality (`fib saddr type local`) on this policy.
-    /// When `None`, uses `classifier.local_routes` from [`UdpSourceClassifier`].
-    pub local_routes: Option<LocalRouteTable>,
-    /// Optional snapshotted `RTM_GETADDR` interface addresses captured at retirement / discovery
-    /// time for evaluating host-origin locality on this policy (shared via `Arc` across
-    /// eviction targets expanded from the same dump).
-    /// When `None`, uses `classifier.local_node_ips` from [`UdpSourceClassifier`].
-    pub local_addrs: Option<Arc<[IpAddr]>>,
-}
-
-impl UdpExposurePolicy {
-    /// Returns `true` when in-cluster and external sources have different policies and
-    /// therefore require `cluster_cidrs` + host-local (`RTM_GETADDR`) source classification.
-    #[inline]
-    #[must_use]
-    pub fn is_origin_sensitive(&self) -> bool {
-        self.in_cluster != self.external
-    }
-
-    /// Returns `true` if `src_ip` is matched by this exposure policy under `classifier`
-    /// (using `self.cluster_cidrs`, `self.local_routes`, and `self.local_addrs` when present,
-    /// falling back to `classifier`'s current committed values for any `None` field).
-    #[must_use]
-    pub fn matches(&self, src_ip: IpAddr, classifier: &UdpSourceClassifier) -> bool {
-        let cluster_cidrs = self
-            .cluster_cidrs
-            .as_deref()
-            .unwrap_or(&classifier.cluster_cidrs);
-        let local_addrs = self
-            .local_addrs
-            .as_deref()
-            .unwrap_or(&classifier.local_node_ips);
-        let local_routes = self
-            .local_routes
-            .as_ref()
-            .unwrap_or(&classifier.local_routes);
-        let in_cluster =
-            is_in_cluster_or_local_with(src_ip, cluster_cidrs, local_addrs, local_routes);
-        let ranges = if in_cluster {
-            self.in_cluster.as_ref()
-        } else {
-            self.external.as_ref()
-        };
-        ranges.is_some_and(|r| r.contains(src_ip))
-    }
-}
-
-/// Optional per-target source-IP eviction policy refining [`UdpConntrackEviction::origins`].
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum UdpSourceEvictionPolicy {
-    /// Preserve flows whose `orig.src_ip` is contained in any CIDR in this sorted/deduplicated
-    /// `loadBalancerSourceRanges` allowlist (used when `cluster_cidrs` did not change).
-    PreserveSourceRanges(Box<[IpCidr]>),
-    /// Exact retired-vs-surviving policy revalidation across `cluster_cidrs` changes:
-    /// evicts `orig.src_ip` if and only if it matched `retired` under its snapshotted
-    /// `cluster_cidrs` AND does NOT match `surviving` under `classifier.cluster_cidrs`.
-    PolicyDiff {
-        /// Pre-change / retired exposure policy (evaluated with its snapshotted `cluster_cidrs`,
-        /// `local_routes`, and `local_addrs`).
-        retired: Box<UdpExposurePolicy>,
-        /// Current committed surviving exposure policy (evaluated with `classifier`).
-        /// `None` means the tuple is absent from the committed active state.
-        surviving: Option<Box<UdpExposurePolicy>>,
-    },
-}
-
-/// Optional destination-prefix matcher for `AllLocal` NodePort eviction targets covering
-/// non-host `RT_TABLE_LOCAL` `RTN_LOCAL` route prefixes (such as `127.0.0.0/8` or AnyIP
-/// local subnets), with exact CIDR exclusions (e.g. Tailscale CGNAT `100.64.0.0/10`) and
-/// exact IP exclusions (e.g. continuously shadowed local NAT VIPs or separately revalidated
-/// concrete destinations).
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct UdpDstPrefixMatcher {
-    /// Local route prefix (`RTN_LOCAL` in `RT_TABLE_LOCAL`) whose member destination IPs match.
-    pub prefix: IpCidr,
-    /// Sorted, deduplicated CIDRs excluded from `prefix` (e.g. Tailscale CGNAT `100.64.0.0/10`
-    /// or `fd7a:115c:a1e0::/48` when `exclude_cgnat_from_nodeport` is enabled).
-    pub excluded_cidrs: Box<[IpCidr]>,
-    /// Sorted, deduplicated concrete destination IPs excluded from `prefix` (e.g. shadowed
-    /// local NAT VIPs or separately revalidated concrete destinations).
-    pub excluded_ips: Box<[IpAddr]>,
-}
-
-impl UdpDstPrefixMatcher {
-    /// Constructs a canonicalized destination-prefix matcher with sorted, deduplicated
-    /// exclusion lists.
-    #[must_use]
-    pub fn new(
-        prefix: IpCidr,
-        mut excluded_cidrs: Vec<IpCidr>,
-        mut excluded_ips: Vec<IpAddr>,
-    ) -> Self {
-        excluded_cidrs.sort_unstable();
-        excluded_cidrs.dedup();
-        excluded_ips.sort_unstable();
-        excluded_ips.dedup();
-        Self {
-            prefix,
-            excluded_cidrs: excluded_cidrs.into_boxed_slice(),
-            excluded_ips: excluded_ips.into_boxed_slice(),
-        }
-    }
-
-    /// Returns `true` if `dst_ip` is a routable member of `self.prefix` that is not
-    /// unspecified, multicast, in `self.excluded_cidrs`, or in `self.excluded_ips`.
-    #[inline]
-    #[must_use]
-    pub fn matches_dst_ip(&self, dst_ip: IpAddr) -> bool {
-        if dst_ip.is_unspecified() || dst_ip.is_multicast() {
-            return false;
-        }
-        if !self.prefix.contains(dst_ip) {
-            return false;
-        }
-        if self.excluded_cidrs.iter().any(|cidr| cidr.contains(dst_ip)) {
-            return false;
-        }
-        self.excluded_ips.binary_search(&dst_ip).is_err()
-    }
-}
-
-/// Concrete UDP conntrack eviction target pairing a [`UdpConntrackTuple`] with the
-/// [`UdpExposureOrigins`] traffic-origin filter that was retired, an optional boxed
-/// [`UdpSourceEvictionPolicy`] (`loadBalancerSourceRanges` preservation or exact
-/// retired-vs-surviving policy diff across `cluster_cidrs` changes), and an optional boxed
-/// [`UdpDstPrefixMatcher`] for non-host `RT_TABLE_LOCAL` `RTN_LOCAL` NodePort prefixes.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct UdpConntrackEviction {
-    /// Concrete Service/backend tuple (for prefix targets, `service_ip` holds the canonical
-    /// network IP of `dst_prefix.prefix`).
-    pub tuple: UdpConntrackTuple,
-    /// Retired traffic-origin filter restricting which `CTA_TUPLE_ORIG` source IPs match
-    /// when `source_policy` is `None` or [`UdpSourceEvictionPolicy::PreserveSourceRanges`].
-    pub origins: UdpExposureOrigins,
-    /// Optional boxed source-IP eviction policy (8 B pointer, keeping
-    /// `size_of::<UdpConntrackEviction>() <= 64`).
-    pub source_policy: Option<Box<UdpSourceEvictionPolicy>>,
-    /// Optional boxed destination-prefix matcher for non-host `RT_TABLE_LOCAL` `RTN_LOCAL`
-    /// NodePort routes (`None` = exact `orig.dst_ip == tuple.service_ip` match; 8 B pointer,
-    /// keeping `size_of::<UdpConntrackEviction>() <= 64`).
-    pub dst_prefix: Option<Box<UdpDstPrefixMatcher>>,
-}
-
-impl UdpConntrackEviction {
-    /// Creates an origin-scoped UDP conntrack eviction target with no extra source policy.
-    #[inline]
-    #[must_use]
-    pub const fn new(tuple: UdpConntrackTuple, origins: UdpExposureOrigins) -> Self {
-        Self {
-            tuple,
-            origins,
-            source_policy: None,
-            dst_prefix: None,
-        }
-    }
-
-    /// Creates an origin-scoped UDP conntrack eviction target that preserves flows whose
-    /// `orig.src_ip` matches any CIDR in `preserved_source_ranges` (used when
-    /// `loadBalancerSourceRanges` narrows on an active LoadBalancer VIP).
-    #[must_use]
-    pub fn outside_source_ranges(
-        tuple: UdpConntrackTuple,
-        origins: UdpExposureOrigins,
-        preserved_source_ranges: impl Into<Vec<IpCidr>>,
-    ) -> Self {
-        let mut cidrs = preserved_source_ranges.into();
-        cidrs.sort_unstable();
-        cidrs.dedup();
-        let source_policy = if cidrs.is_empty() {
-            None
-        } else {
-            Some(Box::new(UdpSourceEvictionPolicy::PreserveSourceRanges(
-                cidrs.into_boxed_slice(),
-            )))
-        };
-        Self {
-            tuple,
-            origins,
-            source_policy,
-            dst_prefix: None,
-        }
-    }
-
-    /// Creates an exact retired-vs-surviving policy eviction target for revalidating
-    /// `orig.src_ip` across `cluster_cidrs` changes (`matches(retired) && !matches(surviving)`).
-    #[must_use]
-    pub fn policy_diff(
-        tuple: UdpConntrackTuple,
-        retired: UdpExposurePolicy,
-        surviving: Option<UdpExposurePolicy>,
-    ) -> Self {
-        Self {
-            tuple,
-            origins: UdpExposureOrigins::Both,
-            source_policy: Some(Box::new(UdpSourceEvictionPolicy::PolicyDiff {
-                retired: Box::new(retired),
-                surviving: surviving.map(Box::new),
-            })),
-            dst_prefix: None,
-        }
-    }
-
-    /// Creates an unrestricted (`Both`) UDP conntrack eviction target.
-    #[inline]
-    #[must_use]
-    pub const fn all_origins(tuple: UdpConntrackTuple) -> Self {
-        Self {
-            tuple,
-            origins: UdpExposureOrigins::Both,
-            source_policy: None,
-            dst_prefix: None,
-        }
-    }
-
-    /// Attaches a destination-prefix matcher for a non-host `RT_TABLE_LOCAL` `RTN_LOCAL`
-    /// NodePort route, canonicalizing `tuple.service_ip` to `matcher.prefix`'s network address.
-    #[must_use]
-    pub fn with_dst_prefix(mut self, matcher: UdpDstPrefixMatcher) -> Self {
-        self.tuple.service_ip = match matcher.prefix {
-            IpCidr::V4(v4) => IpAddr::V4(v4.network()),
-            IpCidr::V6(v6) => IpAddr::V6(v6.network()),
-        };
-        self.dst_prefix = Some(Box::new(matcher));
-        self
-    }
-
-    /// Returns `true` if `dst_ip` matches this target's exact `tuple.service_ip` or its
-    /// bounded `dst_prefix` matcher.
-    #[inline]
-    #[must_use]
-    pub fn matches_dst_ip(&self, dst_ip: IpAddr) -> bool {
-        match self.dst_prefix.as_deref() {
-            None => dst_ip == self.tuple.service_ip,
-            Some(matcher) => matcher.matches_dst_ip(dst_ip),
-        }
-    }
-
-    /// Returns the `loadBalancerSourceRanges` CIDRs preserved by this target (empty if none).
-    #[inline]
-    #[must_use]
-    pub fn preserved_ranges(&self) -> &[IpCidr] {
-        match self.source_policy.as_deref() {
-            Some(UdpSourceEvictionPolicy::PreserveSourceRanges(ranges)) => ranges,
-            _ => &[],
-        }
-    }
-
-    /// Returns `true` when evaluating this eviction target depends on in-cluster vs external
-    /// source classification (`cluster_cidrs` + kernel `RTM_GETADDR` `local_node_ips`).
-    #[inline]
-    #[must_use]
-    pub fn requires_origin_classification(&self) -> bool {
-        match self.source_policy.as_deref() {
-            None | Some(UdpSourceEvictionPolicy::PreserveSourceRanges(_)) => {
-                self.origins != UdpExposureOrigins::Both
-            }
-            Some(UdpSourceEvictionPolicy::PolicyDiff { retired, surviving }) => {
-                retired.is_origin_sensitive()
-                    || surviving
-                        .as_deref()
-                        .is_some_and(UdpExposurePolicy::is_origin_sensitive)
-            }
-        }
-    }
-
-    /// Returns `true` if `src_ip` satisfies this target's origin and source-policy filter under
-    /// `classifier`.
-    #[must_use]
-    pub fn matches_source_ip(&self, src_ip: IpAddr, classifier: &UdpSourceClassifier) -> bool {
-        match self.source_policy.as_deref() {
-            None => classifier.matches_origin(src_ip, self.origins),
-            Some(UdpSourceEvictionPolicy::PreserveSourceRanges(ranges)) => {
-                classifier.matches_origin(src_ip, self.origins)
-                    && !ranges.iter().any(|cidr| cidr.contains(src_ip))
-            }
-            Some(UdpSourceEvictionPolicy::PolicyDiff { retired, surviving }) => {
-                retired.matches(src_ip, classifier)
-                    && !surviving
-                        .as_deref()
-                        .is_some_and(|s| s.matches(src_ip, classifier))
-            }
-        }
-    }
-}
-
-const _: () = assert!(core::mem::size_of::<UdpConntrackEviction>() <= 64);
-
 #[inline]
 fn cidr_prefix_len(cidr: IpCidr) -> u8 {
     match cidr {
         IpCidr::V4(v4) => v4.prefix_len(),
         IpCidr::V6(v6) => v6.prefix_len(),
-    }
-}
-
-#[inline]
-fn cidr_strictly_covers(sup: IpCidr, sub: IpCidr) -> bool {
-    match (sup, sub) {
-        (IpCidr::V4(a), IpCidr::V4(b)) => {
-            a.prefix_len() < b.prefix_len() && a.contains(b.network())
-        }
-        (IpCidr::V6(a), IpCidr::V6(b)) => {
-            a.prefix_len() < b.prefix_len() && a.contains(b.network())
-        }
-        _ => false,
     }
 }
 
@@ -648,98 +224,6 @@ impl LocalRouteTable {
         match self.lookup(ip) {
             Some(is_local) => is_local,
             None => local_node_ips.contains(&ip),
-        }
-    }
-
-    /// Returns every non-`RTN_LOCAL` prefix in `RT_TABLE_LOCAL` that overrides
-    /// `(local_prefix, local_metric)` under Linux FIB lookup: either a strictly more-specific
-    /// non-local prefix contained within `local_prefix` (e.g. `127.255.255.255/32` inside
-    /// `127.0.0.0/8` or `192.0.2.50/32` inside `192.0.2.0/24`), an equal-prefix-length non-local
-    /// route for `local_prefix` with strictly lower `metric < local_metric`, OR an
-    /// equal-prefix-length equal-metric non-local route appearing earlier in kernel dump order.
-    #[must_use]
-    pub fn non_local_overrides_for(&self, local_prefix: IpCidr, local_metric: u32) -> Vec<IpCidr> {
-        let local_idx = self
-            .entries
-            .iter()
-            .position(|e| e.is_local && e.prefix == local_prefix && e.metric == local_metric)
-            .unwrap_or(usize::MAX);
-        let mut out: Vec<IpCidr> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|&(idx, e)| {
-                !e.is_local
-                    && (cidr_strictly_covers(local_prefix, e.prefix)
-                        || (e.prefix == local_prefix
-                            && (e.metric < local_metric
-                                || (e.metric == local_metric && idx < local_idx))))
-            })
-            .map(|(_, e)| e.prefix)
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
-    }
-}
-
-fn is_in_cluster_or_local_with(
-    src_ip: IpAddr,
-    cluster_cidrs: &[IpCidr],
-    local_node_ips: &[IpAddr],
-    local_routes: &LocalRouteTable,
-) -> bool {
-    if cluster_cidrs.iter().any(|cidr| cidr.contains(src_ip)) {
-        return true;
-    }
-    if let Some(is_local) = local_routes.lookup(src_ip) {
-        return is_local;
-    }
-    if local_node_ips.contains(&src_ip) {
-        return true;
-    }
-    src_ip.is_loopback()
-}
-
-/// Node-level source-classification context matching nftables `externalTrafficPolicy: Local`
-/// in-cluster vs external classification (`cluster_cidrs` + host-local `RTN_LOCAL` addresses
-/// and `RT_TABLE_LOCAL` longest-prefix, lowest-metric route resolution).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct UdpSourceClassifier {
-    /// Configured pod CIDRs (`ProxyConfig::cluster_cidrs`).
-    pub cluster_cidrs: Vec<IpCidr>,
-    /// Local host IP addresses on this node (from `RTM_GETADDR`, used when no matching route in
-    /// `local_routes` overrides them). Loopback addresses (`127.0.0.0/8`, `::1`) are treated
-    /// as host-local unless overridden by a non-`RTN_LOCAL` route in `local_routes`.
-    pub local_node_ips: Vec<IpAddr>,
-    /// Snapshot of Linux `RT_TABLE_LOCAL` routes (from `RTM_GETROUTE`), capturing both
-    /// `RTN_LOCAL` prefixes and non-`RTN_LOCAL` overrides with their `RTA_PRIORITY` metrics.
-    /// Any explicit match in `local_routes` (including a non-local override for an interface IP)
-    /// takes precedence over `local_node_ips` and loopback fallback.
-    pub local_routes: LocalRouteTable,
-}
-
-impl UdpSourceClassifier {
-    /// Returns `true` if `src_ip` is classified as in-cluster/host-local (`cluster_cidrs`,
-    /// `RT_TABLE_LOCAL` winning `RTN_LOCAL` route, or `RTM_GETADDR` interface IP / loopback
-    /// fallback when no `RT_TABLE_LOCAL` route matched).
-    #[must_use]
-    pub fn is_in_cluster_or_local(&self, src_ip: IpAddr) -> bool {
-        is_in_cluster_or_local_with(
-            src_ip,
-            &self.cluster_cidrs,
-            &self.local_node_ips,
-            &self.local_routes,
-        )
-    }
-
-    /// Returns `true` if `src_ip` satisfies the requested [`UdpExposureOrigins`] filter.
-    #[must_use]
-    pub fn matches_origin(&self, src_ip: IpAddr, origins: UdpExposureOrigins) -> bool {
-        match origins {
-            UdpExposureOrigins::Both => true,
-            UdpExposureOrigins::InClusterOnly => self.is_in_cluster_or_local(src_ip),
-            UdpExposureOrigins::ExternalOnly => !self.is_in_cluster_or_local(src_ip),
         }
     }
 }
@@ -1145,16 +629,6 @@ impl UdpRevalidation {
 
 /// Abstraction for evicting stale UDP conntrack entries after nftables updates.
 pub trait ConntrackCleaner: Send {
-    /// Evicts stale UDP conntrack entries matching any `(tuple, origins)` target in `removed`,
-    /// classifying `CTA_TUPLE_ORIG` source IPs via `classifier`.
-    ///
-    /// Returns the number of conntrack entries evicted.
-    fn evict_udp_endpoints(
-        &mut self,
-        removed: &[UdpConntrackEviction],
-        classifier: &UdpSourceClassifier,
-    ) -> Result<usize, NftError>;
-
     /// RC16FC-07: deletes every live UDP entry `filter` finds stale
     /// ([`UdpStaleFilter::is_stale`], upstream `CleanStaleEntries`).
     ///
@@ -1170,15 +644,12 @@ pub trait ConntrackCleaner: Send {
 
 #[derive(Debug, Default)]
 struct FakeConntrackInner {
-    evicted: Vec<UdpConntrackEviction>,
-    last_classifier: UdpSourceClassifier,
-    batches: Vec<(Vec<UdpConntrackEviction>, UdpSourceClassifier)>,
-    injected_errors: VecDeque<NftError>,
-    /// Live entries [`ConntrackCleaner::reconcile_udp`] scans.
+    /// Live entries [`ConntrackCleaner::reconcile_udp`] and
+    /// [`ConntrackCleaner::revalidate_udp`] scan.
     entries: Vec<CtEntry>,
     /// Every successful reconcile request, in order.
     reconciles: Vec<UdpStaleFilter>,
-    /// Errors the next reconciles return (separate from eviction errors).
+    /// Errors the next reconciles return.
     reconcile_errors: VecDeque<NftError>,
     /// Every successful revalidation request, in order.
     revalidations: Vec<UdpRevalidation>,
@@ -1189,7 +660,8 @@ struct FakeConntrackInner {
 /// Recording in-memory [`ConntrackCleaner`] for unit & integration tests.
 ///
 /// Cheaply cloneable so tests can pass one handle to [`crate::ProxyNftApplier`]
-/// while inspecting recorded evictions and injecting transient failures from the test harness.
+/// while seeding live entries, inspecting what is left and the recorded requests, and
+/// injecting transient failures from the test harness.
 #[derive(Clone, Debug, Default)]
 pub struct FakeConntrackCleaner {
     inner: Arc<Mutex<FakeConntrackInner>>,
@@ -1200,58 +672,6 @@ impl FakeConntrackCleaner {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Queues an error to be returned by the next [`Self::evict_udp_endpoints`] call.
-    pub fn inject_error(&self, err: NftError) {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .injected_errors
-            .push_back(err);
-    }
-
-    /// Returns all UDP tuples evicted so far in chronological order.
-    #[must_use]
-    pub fn evicted(&self) -> Vec<UdpConntrackTuple> {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .evicted
-            .iter()
-            .map(|e| e.tuple)
-            .collect()
-    }
-
-    /// Returns all origin-scoped UDP eviction targets recorded so far in chronological order.
-    #[must_use]
-    pub fn evicted_targets(&self) -> Vec<UdpConntrackEviction> {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .evicted
-            .clone()
-    }
-
-    /// Returns the [`UdpSourceClassifier`] supplied to the most recent successful eviction call.
-    #[must_use]
-    pub fn last_classifier(&self) -> UdpSourceClassifier {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .last_classifier
-            .clone()
-    }
-
-    /// Returns all `(batch, classifier)` pairs delivered to successful eviction calls in
-    /// chronological order.
-    #[must_use]
-    pub fn recorded_batches(&self) -> Vec<(Vec<UdpConntrackEviction>, UdpSourceClassifier)> {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .batches
-            .clone()
     }
 
     /// Queues an error for the next [`ConntrackCleaner::reconcile_udp`] call.
@@ -1311,36 +731,9 @@ impl FakeConntrackCleaner {
             .revalidations
             .clone()
     }
-
-    /// Clears recorded evictions and resets the recorded classifier.
-    pub fn clear(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.evicted.clear();
-        guard.last_classifier = UdpSourceClassifier::default();
-        guard.batches.clear();
-    }
 }
 
 impl ConntrackCleaner for FakeConntrackCleaner {
-    fn evict_udp_endpoints(
-        &mut self,
-        removed: &[UdpConntrackEviction],
-        classifier: &UdpSourceClassifier,
-    ) -> Result<usize, NftError> {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(err) = guard.injected_errors.pop_front() {
-            return Err(err);
-        }
-        guard.evicted.extend_from_slice(removed);
-        // RC16FC-07-R5-2: both cleaner methods act on the same live entries.
-        guard
-            .entries
-            .retain(|e| !ct_entry_matches_targets(e, removed, classifier));
-        guard.last_classifier = classifier.clone();
-        guard.batches.push((removed.to_vec(), classifier.clone()));
-        Ok(removed.len())
-    }
-
     fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError> {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(err) = guard.reconcile_errors.pop_front() {
@@ -1521,42 +914,6 @@ impl NetlinkConntrackCleaner {
 }
 
 impl ConntrackCleaner for NetlinkConntrackCleaner {
-    fn evict_udp_endpoints(
-        &mut self,
-        removed: &[UdpConntrackEviction],
-        classifier: &UdpSourceClassifier,
-    ) -> Result<usize, NftError> {
-        if removed.is_empty() {
-            return Ok(0);
-        }
-        let v4: Vec<UdpConntrackEviction> = removed
-            .iter()
-            .filter(|t| matches!(t.tuple.backend_ip, IpAddr::V4(_)))
-            .cloned()
-            .collect();
-        let v6: Vec<UdpConntrackEviction> = removed
-            .iter()
-            .filter(|t| matches!(t.tuple.backend_ip, IpAddr::V6(_)))
-            .cloned()
-            .collect();
-
-        let mut evicted = 0usize;
-        for (family, subset) in [(NFPROTO_IPV4, &v4), (NFPROTO_IPV6, &v6)] {
-            if subset.is_empty() {
-                continue;
-            }
-            let entries = self.dump_family(family)?;
-            for entry in &entries {
-                if ct_entry_matches_targets(entry, subset, classifier)
-                    && self.delete_entry(entry)?
-                {
-                    evicted += 1;
-                }
-            }
-        }
-        Ok(evicted)
-    }
-
     fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError> {
         let mut evicted = 0usize;
         for (family, v6) in [(NFPROTO_IPV4, false), (NFPROTO_IPV6, true)] {
@@ -1652,51 +1009,6 @@ fn encode_ct_tuple(tuple: &CtTuple) -> Result<Vec<u8>, NftError> {
     push_nla(&mut out, CTA_TUPLE_IP | NLA_F_NESTED, &ip_attrs)?;
     push_nla(&mut out, CTA_TUPLE_PROTO | NLA_F_NESTED, &proto_attrs)?;
     Ok(out)
-}
-
-/// Returns `true` if `entry` is a UDP conntrack flow matching any origin-scoped stale target in
-/// `removed` under source `classifier`.
-///
-/// Matches `orig.dst_ip` strictly via [`UdpConntrackEviction::matches_dst_ip`] (exact
-/// `tuple.service_ip` or bounded `RT_TABLE_LOCAL` `RTN_LOCAL` prefix with CGNAT/VIP exclusions,
-/// never an unbounded wildcard) and evaluates `orig.src_ip` against `t.origins` and
-/// `t.source_policy` (preserving `loadBalancerSourceRanges` allowlists or computing exact
-/// `matches(retired) && !matches(surviving)` policy revalidation across `cluster_cidrs` changes).
-#[must_use]
-pub fn ct_entry_matches_targets(
-    entry: &CtEntry,
-    removed: &[UdpConntrackEviction],
-    classifier: &UdpSourceClassifier,
-) -> bool {
-    let udp = Protocol::Udp.number();
-    if entry.orig.proto != udp || entry.reply.proto != udp {
-        return false;
-    }
-    removed.iter().any(|t| {
-        t.matches_dst_ip(entry.orig.dst_ip)
-            && entry.orig.dst_port == t.tuple.service_port
-            && entry.reply.src_ip == t.tuple.backend_ip
-            && entry.reply.src_port == t.tuple.backend_port
-            && t.matches_source_ip(entry.orig.src_ip, classifier)
-    })
-}
-
-/// Returns `true` if `entry` is a UDP conntrack flow matching any stale tuple in `removed`
-/// regardless of traffic origin (`Both`).
-///
-/// Requires an exact match on `orig.dst_ip == t.service_ip` (never wildcards destination IP).
-#[must_use]
-pub fn ct_entry_matches_removed(entry: &CtEntry, removed: &[UdpConntrackTuple]) -> bool {
-    let udp = Protocol::Udp.number();
-    if entry.orig.proto != udp || entry.reply.proto != udp {
-        return false;
-    }
-    removed.iter().any(|t| {
-        entry.orig.dst_ip == t.service_ip
-            && entry.orig.dst_port == t.service_port
-            && entry.reply.src_ip == t.backend_ip
-            && entry.reply.src_port == t.backend_port
-    })
 }
 
 // `NETLINK_ROUTE` `RTM_GETADDR` / `RTM_GETROUTE` constants
