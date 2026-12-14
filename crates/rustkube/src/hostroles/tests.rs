@@ -447,3 +447,65 @@ fn alternating_voter_and_worker_passes_agree_on_host_gw_only() {
     let v = diff_overlay(peers, Some(7), None, &k, RTPROT_RUSTKUBE);
     assert_eq!(v.reply_del, [(ip("10.0.0.6"), 32)], "{v:?}");
 }
+
+/// `f()` on another thread, or `None` if it has not returned within 5 s
+/// (a read that blocks, e.g. on a FIFO without a writer).
+fn within_5s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || drop(tx.send(f())));
+    rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+}
+
+/// F-324 R7-7 (U6): the input reader opens without following links or
+/// crossing a mount and reads only a regular file within the cap: a
+/// symlink (or one above it), a FIFO without a writer (returns at once,
+/// never blocks), a directory or an oversized file is refused unread.
+#[test]
+fn inputs_are_opened_safely_before_they_are_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().canonicalize().unwrap();
+    std::fs::write(d.join("agent.env"), "A=1\n").unwrap();
+    assert_eq!(read_file(&d.join("agent.env")).unwrap(), "A=1\n");
+    std::os::unix::fs::symlink(d.join("agent.env"), d.join("link.env")).unwrap();
+    std::fs::create_dir(d.join("real")).unwrap();
+    std::fs::write(d.join("real/x.env"), "B=2\n").unwrap();
+    std::os::unix::fs::symlink(d.join("real"), d.join("via")).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        d.join("fifo.env"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    std::fs::write(d.join("big.env"), vec![b'#'; 2 << 20]).unwrap();
+    for (name, want) in [
+        ("link.env", "a symlink"),
+        ("via/x.env", "a symlink"),
+        ("fifo.env", "not a regular file"),
+        ("real", "not a regular file"),
+        ("big.env", "larger than"),
+    ] {
+        let p = d.join(name);
+        let got = within_5s(move || read_file(&p).map_err(|e| e.to_string()));
+        let e = got
+            .unwrap_or_else(|| panic!("{name}: the read blocked"))
+            .unwrap_err();
+        assert!(e.contains(want) && e.contains("not read"), "{name}: {e}");
+    }
+    let e = read_file(&d.join("missing.env")).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    // A server configuration that is a FIFO refuses before the parser
+    // reads it.
+    let settings = unit_settings(&[format!(
+        "[Service]\nExecStart={} server\n",
+        service::DEFAULT_BIN
+    )]);
+    let env = BTreeMap::from([(
+        "RUSTKUBE_CONFIG".to_owned(),
+        d.join("fifo.env").display().to_string(),
+    )]);
+    let got = within_5s(move || server_command(&settings, &env).map(drop));
+    let e = got.expect("the configuration read blocked").unwrap_err();
+    assert!(e.contains("not a regular file"), "{e}");
+}

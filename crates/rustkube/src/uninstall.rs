@@ -533,6 +533,9 @@ fn fixed_layout(
     layout.fixed_layout = true;
     layout.server_data_dir = Some(PathBuf::from(crate::colocation::VOTER_DATA_DIR));
     layout.agent_data_dir = Some(PathBuf::from(crate::service::AGENT_DATA_DIR));
+    // R7-7 (U6): an unsafe environment or configuration file is not read
+    // (a warning; only the fixed paths are removed).
+    let read = &|p: &Path| crate::colocation::read_input(p, probe, read);
     if let Some(settings) = &roles.agent {
         match crate::hostroles::unit_env(settings, read)
             .and_then(|env| crate::hostroles::agent_facts(settings, &env))
