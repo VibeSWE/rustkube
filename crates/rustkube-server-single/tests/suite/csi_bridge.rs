@@ -1563,11 +1563,11 @@ fn publishes(mock: &MockCsiDriver, volume_id: &str) -> usize {
         .count()
 }
 
-/// rc17 audit2 RC16FC-05-A: a server restart never sets up or re-owns a
-/// running pod's own adopted `local` publication again: still mounted, it
-/// is reconstructed as published (upstream `local` `SetUpAt` returns at
-/// once for a mounted target), so a private file created since the first
-/// mount keeps its mode and no `NodePublishVolume` is repeated.
+/// rc17 audit2 RC16FC-05-A: a server restart never re-owns a running
+/// pod's own adopted `local` publication: still mounted, it is published
+/// again (round 4: upstream re-runs `SetUp`, idempotent per the CSI spec)
+/// without any ownership change, so a private file created since the
+/// first mount keeps its mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csi_bridge_restart_never_reowns_a_running_pods_own_volume() {
     let b = Box::pin(Bridge::start()).await;
@@ -1590,7 +1590,11 @@ async fn csi_bridge_restart_never_reowns_a_running_pods_own_volume() {
         0o600,
         "the restart re-owned the running pod's live files"
     );
-    assert_eq!(publishes(&b.rec.mock, "pvc-own"), 1, "no repeated publish");
+    assert_eq!(
+        publishes(&b.rec.mock, "pvc-own"),
+        2,
+        "one idempotent republish"
+    );
     Bridge::unpublish_direct(&csi2, &uid).await;
     assert_eq!(applied(&b.rec.mock, "pvc-own"), (0, 0));
     csi2.shutdown();
