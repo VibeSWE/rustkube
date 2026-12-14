@@ -536,6 +536,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             deps,
             health: Arc::clone(&health),
             config,
+            late_pod_cidr: std::sync::OnceLock::new(),
             ctx,
         });
         Ok(Self {
@@ -661,6 +662,16 @@ impl<E: KubeletEnv> Kubelet<E> {
         &self.health
     }
 
+    /// F-326 D25: sets the pod CIDR this kubelet registers with, for a
+    /// kubelet built without one ([`KubeletConfig::pod_cidr`] `None`)
+    /// whose embedder decides its claim later. Registration then enforces
+    /// it exactly as a configured one: a stored Node whose primary pod CIDR
+    /// differs is refused ([`crate::ErrorKind::PodCidrRefused`]). `false`
+    /// (nothing changes) when a pod CIDR is already configured or set.
+    pub fn configure_pod_cidr(&self, cidr: String) -> bool {
+        self.shared.config.pod_cidr.is_none() && self.shared.late_pod_cidr.set(cidr).is_ok()
+    }
+
     /// Lease controller.
     #[must_use]
     pub fn lease(&self) -> &Arc<LeaseController> {
@@ -760,10 +771,11 @@ impl<E: KubeletEnv> Kubelet<E> {
         let sh = &self.shared;
         let client = Arc::clone(&sh.deps.client);
         check_health(sh, &self.health).await;
+        let cfg = registration_config(sh);
         let node = register_node(
             &*client,
             &sh.ctx,
-            &sh.config,
+            &cfg,
             self.health.snapshot(),
             sh.deps.clock.now(),
         )
@@ -1877,7 +1889,7 @@ async fn node_status_loop<E: KubeletEnv>(
                 if let Ok(node) = register_node(
                     &*sh.deps.client,
                     &sh.ctx,
-                    &sh.config,
+                    &registration_config(&sh),
                     health.snapshot(),
                     sh.deps.clock.now(),
                 )
@@ -1898,6 +1910,19 @@ async fn node_status_loop<E: KubeletEnv>(
             () = sh.volumes_changed.notified() => {}
             _ = stop.changed() => return,
         }
+    }
+}
+
+/// The configuration Node registration uses: [`KubeletConfig`] with a pod
+/// CIDR set later ([`Kubelet::configure_pod_cidr`]), if any.
+fn registration_config<E: KubeletEnv>(sh: &Shared<E>) -> std::borrow::Cow<'_, KubeletConfig> {
+    match sh.late_pod_cidr.get() {
+        Some(cidr) if sh.config.pod_cidr.is_none() => {
+            let mut cfg = sh.config.clone();
+            cfg.pod_cidr = Some(cidr.clone());
+            std::borrow::Cow::Owned(cfg)
+        }
+        _ => std::borrow::Cow::Borrowed(&sh.config),
     }
 }
 
