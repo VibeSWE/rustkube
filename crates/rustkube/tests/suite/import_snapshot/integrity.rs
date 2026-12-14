@@ -266,7 +266,9 @@ fn a_symlinked_database_uses_the_real_wal_and_ambiguous_names_are_refused() {
 /// `current/`, exactly when the input is open and identified (`opened`) or when its
 /// directory and sidecar are pinned (`pinned`) — is refused (exit 4) in every mode
 /// (autodetected, `--format sqlite`, `--precheck`), with nothing created and both
-/// offline pairs unchanged.
+/// offline pairs unchanged. So is the first rename alone at `opened` (RC16FA-03-H: the
+/// directory disappears after the input was opened), while a source missing from the
+/// outset stays an I/O error (exit 1).
 #[test]
 fn rotating_the_database_directory_during_the_read_is_refused() {
     use rustkube::migrate::source::{Observer, observe_sqlite_read};
@@ -280,10 +282,11 @@ fn rotating_the_database_directory_during_the_read_is_refused() {
     let committed = super::sqlite_wal(&base, &full);
     let header = wal_header();
     let mut fails = Vec::new();
-    for (stage, wal_label, wal) in [
-        ("opened", "committed", &committed),
-        ("opened", "header-only", &header),
-        ("pinned", "header-only", &header),
+    for (stage, wal_label, wal, replaced) in [
+        ("opened", "committed", &committed, true),
+        ("opened", "header-only", &header, true),
+        ("pinned", "header-only", &header, true),
+        ("opened", "gone", &header, false),
     ] {
         for (mode, args) in [
             ("autodetect", &[][..]),
@@ -311,7 +314,9 @@ fn rotating_the_database_directory_during_the_read_is_refused() {
                     if at == stage && !fired.get() {
                         fired.set(true);
                         fs::rename(&current, &previous).unwrap();
-                        fs::rename(&next, &current).unwrap();
+                        if replaced {
+                            fs::rename(&next, &current).unwrap();
+                        }
                     }
                 })
             };
@@ -323,10 +328,16 @@ fn rotating_the_database_directory_during_the_read_is_refused() {
             let (code, v, err) = import(&a);
             drop(observe_sqlite_read(None));
             let bytes = |p: std::path::PathBuf| fs::read(p).unwrap_or_default();
+            let (now, later) = if replaced {
+                (&current, &next)
+            } else {
+                (&next, &current)
+            };
             let kept = bytes(previous.join("state.db")) == base
                 && bytes(previous.join("state.db-wal")) == *wal
-                && bytes(current.join("state.db")) == full
-                && !current.join("state.db-wal").exists();
+                && bytes(now.join("state.db")) == full
+                && !now.join("state.db-wal").exists()
+                && !later.exists();
             if !fired.get() {
                 fails.push(format!("{name}: the rotation happened"));
             }
@@ -336,6 +347,12 @@ fn rotating_the_database_directory_during_the_read_is_refused() {
                 ));
             }
         }
+    }
+    let missing = root.join("missing").join("state.db");
+    let dd = root.join("missing-dd");
+    let (code, v, err) = import(&[s(&missing), "--data-dir", s(&dd), "--format", "sqlite"]);
+    if code != 1 || v["error"]["kind"] != "io" || dd.exists() {
+        fails.push(format!("missing from the outset: io (1): {code} {v} {err}"));
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }

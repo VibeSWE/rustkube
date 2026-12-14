@@ -210,6 +210,23 @@ fn changed(path: &Path, what: &str) -> Error {
     )
 }
 
+/// RC16FA-03-H: an error resolving or opening the input's directories after the input
+/// itself was opened. A path component that is gone (or no longer a directory) means
+/// the source moved under the import: refused like any other change, not an I/O error
+/// (a source missing from the outset fails before this, at the first open).
+fn vanished(path: &Path, what: &Path, e: Errno) -> Error {
+    if e == Errno::NOENT || e == Errno::NOTDIR {
+        changed(path, "a directory on its path disappeared")
+    } else {
+        os_err(what, e)
+    }
+}
+
+/// [`vanished`] for a `std::io::Error`.
+fn vanished_io(path: &Path, what: &Path, e: &std::io::Error) -> Error {
+    Errno::from_io_error(e).map_or_else(|| io_err(what, e), |n| vanished(path, what, n))
+}
+
 /// `name` with `-wal` appended.
 fn wal_name(name: &OsStr) -> OsString {
     let mut w = name.to_owned();
@@ -240,14 +257,15 @@ fn split(path: &Path) -> Result<(&Path, &OsStr), Error> {
     }
 }
 
-/// Opens directory `dir` (its last component must not be a symlink).
-fn open_dir(dir: &Path) -> Result<OwnedFd, Error> {
+/// Opens directory `dir` (its last component must not be a symlink) of the input
+/// `path`.
+fn open_dir(path: &Path, dir: &Path) -> Result<OwnedFd, Error> {
     rustix::fs::open(
         dir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| os_err(dir, e))
+    .map_err(|e| vanished(path, dir, e))
 }
 
 /// Opens `name` relative to the pinned `dir` without following a symlink or blocking,
@@ -401,9 +419,9 @@ fn read_sqlite(path: &Path, mut f: File, mut data: Vec<u8>) -> Result<Source, Er
 /// Pins the directory of `path`'s resolved database, the database (which must be the
 /// file `input` describes) and its sidecar; see [`read_sqlite`].
 fn pin(path: &Path, input: &Stat) -> Result<Pinned, Error> {
-    let real = std::fs::canonicalize(path).map_err(|e| io_err(path, &e))?;
+    let real = std::fs::canonicalize(path).map_err(|e| vanished_io(path, path, &e))?;
     let (dir_path, name) = split(&real)?;
-    let dir = open_dir(dir_path)?;
+    let dir = open_dir(path, dir_path)?;
     let dir_st = rustix::fs::fstat(&dir).map_err(|e| os_err(dir_path, e))?;
     let db = match open_regular(&dir, name, &real) {
         Ok(Some((_, st))) if ident(&st) == ident(input) => st,
@@ -418,7 +436,7 @@ fn pin(path: &Path, input: &Stat) -> Result<Pinned, Error> {
     }
     let wal_path = real.with_file_name(wal_name(name));
     let (wal_file, wal) = open_regular(&dir, &wal_name(name), &wal_path)?.unzip();
-    let abs = std::path::absolute(path).map_err(|e| io_err(path, &e))?;
+    let abs = std::path::absolute(path).map_err(|e| vanished_io(path, path, &e))?;
     let alias = if abs == real {
         None
     } else {
@@ -428,7 +446,7 @@ fn pin(path: &Path, input: &Stat) -> Result<Pinned, Error> {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|e| os_err(alias_dir, e))?;
+        .map_err(|e| vanished(path, alias_dir, e))?;
         Some((d, wal_name(alias_name)))
     };
     let p = Pinned {
