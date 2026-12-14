@@ -2523,10 +2523,18 @@ impl AgentKubelet {
         .map_err(|e| agent_err(format!("start kubelet: {e}")))
     }
 
+    /// Stops the kubelet, then logs its abandoned stop attempts and unsent
+    /// stops like the server does (F-336, F336-5).
     async fn shutdown(&self) {
         match self {
-            Self::Fake(k) => k.shutdown().await,
-            Self::Rt(k) => k.shutdown().await,
+            Self::Fake(k) => {
+                k.shutdown().await;
+                rustkube_server_single::log::kubelet_stopped_report(k);
+            }
+            Self::Rt(k) => {
+                k.shutdown().await;
+                rustkube_server_single::log::kubelet_stopped_report(k);
+            }
         }
     }
 
