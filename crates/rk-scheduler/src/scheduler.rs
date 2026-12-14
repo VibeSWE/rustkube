@@ -4424,6 +4424,18 @@ struct LiveSubs {
 /// Most claim recovery tasks (start-up fences included) running at once.
 const MAX_RECOVERY_TASKS: usize = 64;
 
+/// Applies one PDB / PriorityClass informer event ([`event_loop`]).
+fn on_preemption_event(core: &mut SchedulerCore<TokioClock>, e: &PreemptionEvent) {
+    match e {
+        PreemptionEvent::Pdb(ev) => {
+            core.on_pdb_event(ev);
+        }
+        PreemptionEvent::PriorityClass(ev) => {
+            core.on_priority_class_event(ev);
+        }
+    }
+}
+
 /// The run loop proper: multiplexes informer events, bounded bind / report
 /// task completions, the timer and scheduling cycles until `shutdown`, then
 /// settles the outstanding DRA attempts ([`settle_on_stop`]) and cancels and
@@ -4481,14 +4493,7 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
             }
             Some(e) = recv_preemption(&mut subs.preemption) => {
                 stats.informer_events += 1;
-                match e {
-                    PreemptionEvent::Pdb(ev) => {
-                        core.on_pdb_event(&ev);
-                    }
-                    PreemptionEvent::PriorityClass(ev) => {
-                        core.on_priority_class_event(&ev);
-                    }
-                }
+                on_preemption_event(core, &e);
             }
             Some(e) = recv_dra(&mut subs.dra) => {
                 stats.informer_events += 1;
