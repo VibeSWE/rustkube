@@ -187,6 +187,10 @@ for i in 1 2 3; do pv=$(k3 get pvc lp-$i -n rkha -o jsonpath='{.spec.volumeName}
   k3 patch pv "$pv" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' >/dev/null; done
 dns_ok_since() { kc "$1" logs -n rkha "$2" --tail=40 2>/dev/null | awk -v t="$3" '$1=="DNSOK" && $2>=t {n++} END {exit !(n>=2)}'; }
 for i in 1 2 3; do until_true 120 dns_ok_since "$K3S_KC" dns-$i 0 || die "K3s DNS client dns-$i"; done
+if [ "$NODE_CERT" = bound ]; then   # F-326 proof: adoption must keep foreign labels + taints byte-for-byte
+  k3 label node rkn3 rk-reh/adopt=keep >/dev/null && k3 taint node rkn3 rk-reh/adopt=keep:PreferNoSchedule >/dev/null || die "label/taint rkn3"
+fi
+k3 get nodes -o json >"$O/nodes.k3s.json"
 k3 get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.spec.podCIDR}{"\n"}{end}' | sort >"$O/podcidr.k3s"
 k3 get pods -n rkha -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.uid} {.spec.nodeName}{"\n"}{end}' | sort >"$O/pods.k3s"
 k3 get secrets -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' | sort >"$O/secrets.k3s"
@@ -230,8 +234,14 @@ in_node rkn1 "rustkube ctl snapshot save /var/lib/rk-cutover.rksnap --data-dir /
 in_node rkn1 "rustkube ctl snapshot verify /var/lib/rk-cutover.rksnap -o json" >"$O/cutover-verify.json" 2>&1 || die "snapshot verify"
 cp "$(root rkn1)/var/lib/rk-cutover.rksnap" "$W/cutover.rksnap"
 "$B/rustkube" ha-pki --out "$W/pki" --voters 1,2,3 --san "${IPS[0]}" --san "${IPS[1]}" --san "${IPS[2]}" --san rkn1 --san rkn2 --san rkn3 >"$O/ha-pki.log" 2>&1 || die "ha-pki"
-BT=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'); BT="${BT:0:6}.${BT:6:16}"
+gen_tok() { local t; t=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'); echo "${t:0:6}.${t:6:16}"; }
+BT=$(gen_tok)
 (umask 077; printf '# rk-reh\n%s\n' "$BT" >"$W/bootstrap-tokens"; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$W/kms.key"; echo >>"$W/kms.key")
+declare -A NBT=()
+if [ "$NODE_CERT" = bound ]; then   # F-326 product path: `<id>.<secret> node=<name>` lines, read at startup
+  for m in "${NODES[@]}"; do NBT[$m]=$(gen_tok); echo "${NBT[$m]} node=$m" >>"$W/bootstrap-tokens"; done
+  BTX=$(gen_tok); echo "$BTX node=rkx-a" >>"$W/bootstrap-tokens"   # bound to a name that is not a Node
+fi
 for i in 0 1 2; do m=${NODES[$i]}; R=$(root "$m")
   install -m 0600 "$W/cutover.rksnap" "$R/var/lib/rk-cutover.rksnap"
   install -d -m 0700 "$R/etc/rustkube"; rm -rf "$R/etc/rustkube/pki"; cp -a "$W/pki" "$R/etc/rustkube/pki"; chmod 0700 "$R/etc/rustkube/pki"
@@ -283,6 +293,16 @@ if [ "$KMS" = 1 ]; then
   exit 0
 fi
 voter_ready() { in_node "$1" "test -s /var/lib/rustkube/admin.kubeconfig && kubectl --kubeconfig /var/lib/rustkube/admin.kubeconfig --server https://$2:6443 --request-timeout=5s get --raw /readyz" >/dev/null 2>&1; }
+if [ "$NODE_CERT" = bound ]; then
+  if until_true 180 voter_ready rkn1 "${IPS[0]}"; then
+    case_line adopt_bound_token_file_accepted PASS "voters started with $((${#NODES[@]} + 1)) node-bound lines (<id>.<secret> node=<name>) + 1 unbound in bootstrap-token-file"
+  else
+    j=$(in_node rkn1 "journalctl -u rustkube.service --no-pager | grep -i -m2 'token' | cut -c1-300" 2>/dev/null | tr '\n' ' ' || true)
+    case_line adopt_bound_token_file_accepted FAIL "rkn1 voter not ready in 180 s with node-bound lines: ${j:-no token line in the journal}"
+    note "bound token lines refused: the node= suffixes were stripped on every voter (all tokens unbound) so the remaining cases still run"
+    for m in "${NODES[@]}"; do in_node "$m" "sed -i 's/ node=.*//' /etc/rustkube/bootstrap-tokens; systemctl restart rustkube.service" || true; done
+  fi
+fi
 for i in 0 1 2; do until_true 300 voter_ready "${NODES[$i]}" "${IPS[$i]}" || die "voter ${NODES[$i]} /readyz"; done
 cp "$(root rkn1)/var/lib/rustkube/admin.kubeconfig" "$RK_KC"; chmod 0600 "$RK_KC"
 # From here on every check records a CASE line itself: no errexit (setup steps still call die).
@@ -335,9 +355,44 @@ EOF
   local P; P="$(root "$m")/var/lib/rustkube-agent/pki"; install -d -m 0700 "$P"
   (umask 077; cat "$d/crt.pem" "$d/key.pem" >"$P/kubelet-client-current.pem"); chmod 0600 "$P/kubelet-client-current.pem"
   rm -rf "${d:?}"; }
+csr_try() { # <token> <node> <csr name>: a bootstrap-token client posts a kubelet client CSR for system:node:<node>
+  local tok=$1 n=$2 name=$3 d st cert; d=$(mktemp -d "$W/csr.XXXXXX")
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$d/k" 2>/dev/null
+  openssl req -new -key "$d/k" -subj "/O=system:nodes/CN=system:node:$n" -out "$d/r" 2>/dev/null
+  (umask 077; cat >"$d/kc" <<EOF
+apiVersion: v1
+kind: Config
+clusters: [{name: rk, cluster: {server: "https://${IPS[0]}:6443", certificate-authority: "$W/pki/ca.crt"}}]
+users: [{name: t, user: {token: "$tok"}}]
+contexts: [{name: rk, context: {cluster: rk, user: t}}]
+current-context: rk
+EOF
+)
+  cat >"$d/csr.yaml" <<EOF
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata: {name: $name}
+spec:
+  request: $(base64 -w0 <"$d/r")
+  signerName: kubernetes.io/kube-apiserver-client-kubelet
+  usages: [digital signature, client auth]
+EOF
+  if ! "$W/k3s" kubectl --kubeconfig "$d/kc" --request-timeout=20s create -f "$d/csr.yaml" >"$d/out" 2>&1; then
+    echo "refused-at-create: $(tr '\n' ' ' <"$d/out" | cut -c1-300)"; rm -rf "${d:?}"; return 0; fi
+  st=""; for _ in $(seq 1 60); do st=$(rk get csr "$name" -o jsonpath='{range .status.conditions[*]}{.type}:{.reason}:{.message} {end}' 2>/dev/null); [ -n "$st" ] && break; sleep 1; done
+  cert=$(rk get csr "$name" -o jsonpath='{.status.certificate}' 2>/dev/null)
+  echo "condition=[${st:-none after 60 s}] cert=$([ -n "$cert" ] && echo ISSUED || echo none)"; rm -rf "${d:?}"; }
+denied_ok() { [[ "$1" == refused-at-create:* ]] || { [[ "$1" == *"condition=[Denied"* ]] && [[ "$1" == *"cert=none"* ]]; }; }
+if [ "$NODE_CERT" = bound ]; then
+  log "[4a] F-326 denials before any worker starts"
+  r=$(csr_try "$BT" rkn2 rk-reh-unbound-rkn2); denied_ok "$r" && case_line adopt_unbound_existing_denied PASS "unbound token -> system:node:rkn2 (an imported Node): $r" \
+    || case_line adopt_unbound_existing_denied FAIL "unbound token -> system:node:rkn2: $r"
+  r=$(csr_try "${BTX:-$BT}" rkn2 rk-reh-wrongname-rkn2); denied_ok "$r" && case_line adopt_bound_wrong_name_denied PASS "token bound to rkx-a -> system:node:rkn2: $r" \
+    || case_line adopt_bound_wrong_name_denied FAIL "token bound to rkx-a -> system:node:rkn2: $r"
+fi
 log "[4b] workers: install-service --agent on every host (same host as its voter)"
 for i in 0 1 2; do m=${NODES[$i]}; R=$(root "$m")
-  python3 -I - "${IPS[$i]}" "$W/pki/ca.crt" "$BT" >"$R/etc/rustkube/bootstrap.kubeconfig" <<'PY'
+  python3 -I - "${IPS[$i]}" "$W/pki/ca.crt" "${NBT[$m]:-$BT}" >"$R/etc/rustkube/bootstrap.kubeconfig" <<'PY'
 import base64, json, sys
 ip, ca, tok = sys.argv[1], open(sys.argv[2], "rb").read(), sys.argv[3]
 print("\n".join([
@@ -348,8 +403,9 @@ print("\n".join([
     "contexts:", "- name: rk", "  context: {cluster: rk, user: bootstrap}", "current-context: rk"]))
 PY
   chmod 0600 "$R/etc/rustkube/bootstrap.kubeconfig"
-  printf 'RUSTKUBE_AGENT_ARGS="--bootstrap-kubeconfig /etc/rustkube/bootstrap.kubeconfig --node-name %s --node-ip %s --kubelet-port 10250 --client-ca-file /etc/rustkube/pki/ca.crt --cni-bin-dir /opt/rk-cni/bin"\n' \
-    "$m" "${IPS[$i]}" >"$R/etc/rustkube/rustkube.env"; chmod 0600 "$R/etc/rustkube/rustkube.env"
+  XCIDR=""; [ "$NODE_CERT" = bound ] && [ "$m" = rkn3 ] && XCIDR=" --pod-cidr 10.42.250.0/24"   # F-326: must refuse
+  printf 'RUSTKUBE_AGENT_ARGS="--bootstrap-kubeconfig /etc/rustkube/bootstrap.kubeconfig --node-name %s --node-ip %s --kubelet-port 10250 --client-ca-file /etc/rustkube/pki/ca.crt --cni-bin-dir /opt/rk-cni/bin%s"\n' \
+    "$m" "${IPS[$i]}" "$XCIDR" >"$R/etc/rustkube/rustkube.env"; chmod 0600 "$R/etc/rustkube/rustkube.env"
   if [ "$WORKAROUNDS" = 1 ]; then
     in_node "$m" "echo unused-f323 | install -m 0600 /dev/stdin /etc/rustkube/join-token; T=\$(mktemp -d)
       rustkube install-service --agent --join https://${IPS[$i]}:6443 --unit-dir \$T --no-start >/dev/null 2>&1 || true
@@ -375,6 +431,56 @@ PY
 done
 [ "$WORKAROUNDS" = 1 ] && note "SHAKE-OUT (not counting): agent units via install-service --agent --unit-dir <tmp> --no-start + copy (F-324) and an ExecStart drop-in (F-323)"
 [ "$WORKAROUNDS" = 0 ] && [ "$NODE_CERT" = mint ] && note "SHAKE-OUT (not counting, coordinator 2026-12-14): F-326 workaround: each worker's system:node:<name> client credential was minted by an admin CSR (kube-apiserver-client-kubelet) + kubectl certificate approve and placed in /var/lib/rustkube-agent/pki before the first start; the counting run uses the F-326 product path"
+if [ "$NODE_CERT" = bound ]; then
+  log "[4c] F-326: rkn3 started with a mismatching --pod-cidr"
+  sleep 90
+  pj=$(in_node rkn3 "journalctl -u rustkube-agent.service --no-pager | grep -m1 'already has spec.podCIDR' | cut -c1-400" 2>/dev/null)
+  pst=$(in_node rkn3 'set +e; echo active=$(systemctl is-active rustkube-agent.service) restarts=$(systemctl show -p NRestarts --value rustkube-agent.service) pki=$(ls /var/lib/rustkube-agent/pki 2>/dev/null | tr "\n" ,)' 2>/dev/null)
+  pc=$(rk get node rkn3 -o jsonpath='{.spec.podCIDR}' 2>/dev/null); pk=$(awk '$1=="rkn3"{print $2}' "$O/podcidr.k3s")
+  rr=$(rk get node rkn3 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+  [ -n "$pj" ] && [ "$pc" = "$pk" ] && [ "$rr" != True ] \
+    && case_line adopt_pod_cidr_mismatch_refused PASS "rkn3 --pod-cidr 10.42.250.0/24 vs stored $pk: refused ($pst; Ready=${rr:-unset}); stored podCIDR kept; journal: $pj" \
+    || case_line adopt_pod_cidr_mismatch_refused FAIL "rkn3 --pod-cidr 10.42.250.0/24 vs stored $pk: journal=[${pj:-no refusal line}] node podCIDR=$pc Ready=${rr:-unset} $pst"
+  in_node rkn3 "systemctl stop rustkube-agent.service; sed -i 's# --pod-cidr 10.42.250.0/24##' /etc/rustkube/rustkube.env; systemctl reset-failed rustkube-agent.service; systemctl start rustkube-agent.service" >>"$O/rkn3-install-agent.log" 2>&1 || true
+  nr=""; for m in "${NODES[@]}"; do until_true 300 node_ready "$RK_KC" "$m" || nr+=" $m"; done
+  rk get nodes -o json >"$O/nodes.rk.json" 2>/dev/null; rk get events -A -o json >"$O/events.rk.json" 2>/dev/null
+  av=$(python3 -I - "$O/nodes.k3s.json" "$O/nodes.rk.json" "$O/events.rk.json" <<'PY'
+import json, sys
+def items(p):
+    try: return json.load(open(p))["items"]
+    except (OSError, ValueError, KeyError): return []
+k = {n["metadata"]["name"]: n for n in items(sys.argv[1])}
+r = {n["metadata"]["name"]: n for n in items(sys.argv[2])}
+ev = [e for e in items(sys.argv[3]) if e.get("reason") == "NodeIdentityAdopted"]
+adopted = {e.get("involvedObject", {}).get("name"): (e.get("message") or "")[:120] for e in ev}
+def taints(n): return sorted((t.get("key"), t.get("value"), t.get("effect")) for t in n["spec"].get("taints") or [])
+bad, good = [], []
+for name in ("rkn1", "rkn2", "rkn3"):
+    a, b = k.get(name), r.get(name)
+    if not a or not b:
+        bad.append(f"{name}:missing(k3s={bool(a)},rk={bool(b)})"); continue
+    d = []
+    if not any(c.get("type") == "Ready" and c.get("status") == "True" for c in b.get("status", {}).get("conditions", [])): d.append("notReady")
+    if a["metadata"].get("uid") != b["metadata"].get("uid"): d.append("uid changed")
+    for f in ("podCIDR", "podCIDRs", "providerID"):
+        if a["spec"].get(f) != b["spec"].get(f): d.append(f"{f}:{a['spec'].get(f)}->{b['spec'].get(f)}")
+    if taints(a) != taints(b): d.append(f"taints:{taints(a)}->{taints(b)}")
+    la, lb = a["metadata"].get("labels") or {}, b["metadata"].get("labels") or {}
+    chg = [x for x in la if lb.get(x) != la[x]]; add = sorted(x for x in lb if x not in la)
+    if chg: d.append("labels changed/dropped:" + ",".join(f"{x}={la[x]}->{lb.get(x)}" for x in chg))
+    if name not in adopted: d.append("no NodeIdentityAdopted event")
+    if d: bad.append(f"{name}:" + ";".join(d))
+    else: good.append(f"{name}:Ready,uid+podCIDR={b['spec'].get('podCIDR')}+providerID={b['spec'].get('providerID')}+{len(taints(b))} taints+{len(la)} labels kept(+{len(add)}{':' + ','.join(add) if add else ''}),event")
+print(("PASS" if not bad else "FAIL") + " " + " ".join(bad + good))
+PY
+)
+  case_line adopt_join_ready_fields_kept "${av%% *}" "agents joined with --node-name = the K3s name, node-bound token, no --pod-cidr; not Ready:${nr:- none}; ${av#* }"
+  if [ -z "$nr" ] || [[ "$nr" != *rkn1* ]]; then
+    r=$(csr_try "${NBT[rkn1]:-$BT}" rkn1 rk-reh-retry-rkn1)
+    case_line adopt_retry_fresh_key_info INFO "after rkn1 adopted, its bound token + a FRESH key -> system:node:rkn1: $r (worker: denied for 24h; audit2 judging)"
+  fi
+  [ -z "$nr" ] || die "workers not Ready on RustKube:$nr"
+fi
 for m in "${NODES[@]}"; do until_true 300 node_ready "$RK_KC" "$m" || die "worker $m not Ready on RustKube"; done
 rk get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.spec.podCIDR}{"\n"}{end}' | sort >"$O/podcidr.rk"
 cmp -s "$O/podcidr.k3s" "$O/podcidr.rk" && case_line ha_podcidr_preserved PASS "$(tr '\n' ' ' <"$O/podcidr.rk")" \
