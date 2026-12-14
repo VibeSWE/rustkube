@@ -2019,3 +2019,6 @@ fn refusals_name_a_sequence_that_works() {
         );
     }
 }
+
+#[path = "../r7_nc_uninstall.rs"]
+mod r7_nc_uninstall;

@@ -1892,6 +1892,8 @@ mod tests {
 
     use super::*;
 
+    mod r7_nc;
+
     fn server_unit(detach_adopt: bool) -> String {
         let u = render(&Mode::Server, Path::new(DEFAULT_BIN), detach_adopt).unwrap();
         assert_eq!(u.len(), 1);
