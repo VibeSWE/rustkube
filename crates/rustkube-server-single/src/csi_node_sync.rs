@@ -29,7 +29,8 @@
 //!   registration fails, as upstream's), never an overwrite. Labels are
 //!   added by a driver's registration only (upstream `InstallCSIDriver`):
 //!   a background pass never adds one (a label an admin removed stays
-//!   removed, F-321-A2-2) and never removes one (they may be shared). The
+//!   removed, F-321-A2-2) and never removes one (they may be shared), but
+//!   restores the value of a key a registered driver claims (F-321 r8). The
 //!   nodeid entry and the `CSINode` entry of a driver that is no longer
 //!   registered are removed; unrelated drivers' entries and unrelated
 //!   annotation keys are always preserved. A changed `nodeID` /
@@ -208,22 +209,48 @@ pub struct NodePlan {
 /// desired driver's `nodeID` set in [`NODE_ID_ANNOTATION`], and the
 /// registering driver's topology segments the `Node` lacks added as
 /// labels, unless one of them collides (that driver is then
-/// [`NodePlan::blocked`]). With `removals`, entries of drivers that are
-/// neither desired, kept, blocked nor built-in leave the map (removed once
-/// empty): past the start-up fence ([`Desired::prune`]) all of them,
-/// before it those of [`Desired::absent`] only. Labels
-/// are never removed; other drivers' entries are kept.
+/// [`NodePlan::blocked`]); a label a registered driver claims that the
+/// `Node` carries with another value is restored (`restored_labels`).
+/// With `removals`, entries of drivers that are neither desired, kept,
+/// blocked nor built-in leave the map (removed once empty): past the
+/// start-up fence ([`Desired::prune`]) all of them, before it those of
+/// [`Desired::absent`] only. Labels are never removed; other drivers'
+/// entries are kept.
 ///
 /// # Errors
 /// An unparsable annotation (upstream refuses to rewrite it).
 pub fn plan_node(meta: &ObjectMeta, want: &Desired, removals: bool) -> Result<NodePlan, String> {
+    node_write(meta, want, true, removals)
+}
+
+/// The removals of [`plan_node`] alone (no `nodeID` or label added): the
+/// first `Node` write of a pass (F-321 r8, D2: removals before additions,
+/// so a `Node` at its annotation budget still sheds stale entries).
+///
+/// # Errors
+/// An unparsable annotation.
+pub fn plan_node_removals(meta: &ObjectMeta, want: &Desired) -> Result<NodePlan, String> {
+    node_write(meta, want, false, true)
+}
+
+fn node_write(
+    meta: &ObjectMeta,
+    want: &Desired,
+    additions: bool,
+    removals: bool,
+) -> Result<NodePlan, String> {
     let current = node_id_map(meta)?;
-    let (labels, blocked) = topology_plan(meta, want);
+    let (mut labels, blocked) = topology_plan(meta, want);
     let mut ids = current.clone();
-    for (name, d) in &want.drivers {
-        if !blocked.contains_key(name) {
-            ids.insert(name.clone(), d.node_id.clone());
+    if additions {
+        for (name, d) in &want.drivers {
+            if !blocked.contains_key(name) {
+                ids.insert(name.clone(), d.node_id.clone());
+            }
         }
+        labels.extend(restored_labels(meta, want, &blocked));
+    } else {
+        labels.clear();
     }
     if removals {
         ids.retain(|name, _| {
@@ -243,6 +270,44 @@ pub fn plan_node(meta: &ObjectMeta, want: &Desired, removals: bool) -> Result<No
         },
         blocked,
     })
+}
+
+/// F-321 r8: the labels of topology keys a registered driver claims that
+/// `meta` carries with another value (a stale write), set back to that
+/// driver's value by any pass. A key no registered driver claims, one two
+/// of them claim with different values, and an absent label (an admin may
+/// remove labels, F-321-A2-2; upstream never re-adds them) are left alone.
+/// The registering driver ([`Desired::labels_for`]) and blocked drivers
+/// are left to [`topology_plan`].
+fn restored_labels(
+    meta: &ObjectMeta,
+    want: &Desired,
+    blocked: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut claims: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for (name, d) in &want.drivers {
+        if want.labels_for.as_ref() == Some(name) || blocked.contains_key(name) {
+            continue;
+        }
+        for (k, v) in &d.topology {
+            claims
+                .entry(k.as_str())
+                .and_modify(|c| {
+                    if *c != Some(v.as_str()) {
+                        *c = None;
+                    }
+                })
+                .or_insert(Some(v.as_str()));
+        }
+    }
+    let current = meta.labels.as_ref();
+    claims
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let (v, cur) = (v?, current.and_then(|l| l.get(k))?);
+            (cur != v).then(|| (k.to_owned(), v.to_owned()))
+        })
+        .collect()
 }
 
 /// The topology labels [`Desired::labels_for`] needs that `meta` lacks,
@@ -302,6 +367,30 @@ pub fn plan_csi_drivers(
     blocked: &BTreeMap<String, String>,
     node: &str,
 ) -> Option<Vec<CSINodeDriver>> {
+    csi_write(existing, want, blocked, node, true)
+}
+
+/// The removals of [`plan_csi_drivers`] alone: entries it drops (no longer
+/// desired, an immutable change's old entry, an unavailable built-in
+/// entry) leave, every other entry stays verbatim and nothing is added
+/// (F-321 r8, D2: the first `CSINode` write of a pass).
+#[must_use]
+pub fn plan_csi_removals(
+    existing: &[CSINodeDriver],
+    want: &Desired,
+    blocked: &BTreeMap<String, String>,
+    node: &str,
+) -> Option<Vec<CSINodeDriver>> {
+    csi_write(existing, want, blocked, node, false)
+}
+
+fn csi_write(
+    existing: &[CSINodeDriver],
+    want: &Desired,
+    blocked: &BTreeMap<String, String>,
+    node: &str,
+    additions: bool,
+) -> Option<Vec<CSINodeDriver>> {
     let mut out = Vec::with_capacity(existing.len() + want.drivers.len() + 1);
     // Names listed after this write (kept or converged in place), and
     // names whose entry this write removes for an immutable change.
@@ -331,13 +420,16 @@ pub fn plan_csi_drivers(
             continue;
         }
         listed.insert(name);
-        if allocatable_count(e) == allocatable_count(&target) {
+        if !additions || allocatable_count(e) == allocatable_count(&target) {
             out.push(e.clone());
         } else {
             let mut kept = e.clone();
             kept.allocatable = target.allocatable;
             out.push(kept);
         }
+    }
+    if !additions {
+        return (out != existing).then_some(out);
     }
     for (name, d) in &want.drivers {
         let name = name.as_str();
@@ -1267,11 +1359,38 @@ mod tests {
         assert!(plan_node(&m, &kept, true).unwrap().change.is_empty());
     }
 
+    /// F-321 r8: a changed value of a topology key a registered driver
+    /// claims is restored by any pass; an absent label, an unclaimed key and
+    /// a key claimed with two values are left alone.
+    #[test]
+    fn plan_node_restores_changed_values_of_registered_topology_keys() {
+        let zone = "topology.example.com/zone";
+        let x = candidate(
+            "x.csi",
+            "x",
+            &[(zone, "z1"), ("topology.example.com/rack", "r1")],
+        );
+        let w = want(&[x], true, BuiltinDriverState::Unmanaged);
+        let ids = Some(r#"{"x.csi":"x"}"#);
+        let m = meta(&[(zone, "z2"), ("example.com/other", "o2")], ids);
+        let p = plan_node(&m, &w, false).unwrap();
+        assert_eq!(p.change.labels, topo(&[(zone, "z1")]), "rack stays absent");
+        assert!(plan_node_removals(&m, &w).unwrap().change.is_empty());
+        let y = candidate("y.csi", "y", &[(zone, "z3")]);
+        let both = want(
+            &[candidate("x.csi", "x", &[(zone, "z1")]), y],
+            true,
+            BuiltinDriverState::Unmanaged,
+        );
+        let m = meta(&[(zone, "z2")], Some(r#"{"x.csi":"x","y.csi":"y"}"#));
+        assert!(plan_node(&m, &both, false).unwrap().change.is_empty());
+    }
+
     /// F-321: an existing label with another value is a collision: the
     /// registering driver is blocked (nothing of it written, its published
     /// entries kept), never an overwrite; other drivers proceed. A
     /// registered driver whose label changed later is never blocked by a
-    /// background pass (F-321-A2-2: labels are registration-time).
+    /// background pass; its value is restored (F-321 r8).
     #[test]
     fn topology_label_collision_blocks_only_that_driver() {
         let m = meta(
@@ -1291,13 +1410,17 @@ mod tests {
             p.change.node_id_annotation,
             Some(Some(r#"{"a.csi":"a-old","b.csi":"b"}"#.to_owned()))
         );
-        // Registering b: its label is added, a (registered) is not blocked.
+        // Registering b: its label is added, a (registered) is not blocked;
+        // a's changed zone value is restored (F-321 r8).
         w.labels_for = Some("b.csi".to_owned());
         let p = plan_node(&m, &w, true).unwrap();
         assert!(p.blocked.is_empty());
         assert_eq!(
             p.change.labels,
-            topo(&[("topology.example.com/rack", "r1")])
+            topo(&[
+                ("topology.example.com/rack", "r1"),
+                ("topology.example.com/zone", "z2")
+            ])
         );
         assert_eq!(
             p.change.node_id_annotation,
