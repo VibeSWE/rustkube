@@ -1054,6 +1054,14 @@ async fn cri_staging_gate_refuses_before_create_container_through_the_server() {
     };
     let handle = Box::pin(SingleNodeServer::start(cfg)).await.unwrap();
     assert!(handle.fake_kubelet().is_none(), "the CRI kubelet is real");
+    // F-340 (R2-11): the CRI kubelet keeps its container history in the
+    // durable checkpoint directory, never in memory.
+    let checkpoints = base.join("data").join("kubelet").join("checkpoints");
+    assert!(
+        checkpoints.is_dir(),
+        "the CRI kubelet opened no durable checkpoint directory at {}",
+        checkpoints.display()
+    );
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
     let ctx = RequestContext::new(Identity::default());
 
