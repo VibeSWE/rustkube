@@ -2482,7 +2482,7 @@ impl AgentKubelet {
                     OciImageService::new(cfg.data_dir.join("images"), RegistryConfig::default())
                         .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
                 );
-                let volumes = Arc::new(agent_volume_manager(cfg, &kcfg.root_dir, &client));
+                let volumes = Arc::new(agent_volume_manager(cfg, &kcfg.root_dir, &client)?);
                 let (conf_dir, bin_dirs) = net.map_or_else(
                     || (cni_conf_dir.clone(), vec![cni_bin_dir.clone()]),
                     |p| (p.conf_dir.clone(), p.bin_dirs.clone()),
@@ -4535,12 +4535,13 @@ async fn wait_for_signal() {
 }
 
 /// DO-NOT-LAND negctl: the base agent's volume manager, extracted unchanged.
+#[allow(clippy::unnecessary_wraps)]
 fn agent_volume_manager(
     _cfg: &AgentConfig,
     kubelet_root: &Path,
     _client: &RemoteClient,
-) -> HostVolumeManager {
-    HostVolumeManager::new(kubelet_root, true)
+) -> Result<HostVolumeManager, AgentError> {
+    Ok(HostVolumeManager::new(kubelet_root, true))
 }
 
 /// DO-NOT-LAND negctl: the base agent runs no CSI preflight.
@@ -6301,10 +6302,14 @@ mod tests {
     /// CSI volumes held with the reason, never set up as a host path;
     /// `--no-local-csi` is the bare manager. A restart on the same data dir
     /// that would abandon a live writable publication is refused before
-    /// start (RC16FA-09-B). Before, every CSI plan on a worker failed "none
-    /// is configured".
+    /// start (RC16FA-09-B), by both routes on which no driver would serve
+    /// it: `--no-local-csi` (the preflight), and a CSI host that cannot
+    /// start (its plugin registry is a regular file: the volume manager
+    /// fails instead of holding volumes as `UnavailableCsi`); after teardown
+    /// both start. Before, every CSI plan on a worker failed "none is
+    /// configured", and a driverless restart forgot the publication.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::unreachable)]
+    #[allow(clippy::unreachable, clippy::too_many_lines)]
     async fn joined_worker_volume_manager_publishes_adopted_local_path_volumes() {
         use std::os::unix::fs::MetadataExt as _;
 
@@ -6362,11 +6367,10 @@ mod tests {
             kind: VolumeKind::Csi(csi),
         }];
         let setup = |cfg: AgentConfig| {
-            let mgr = Arc::new(agent_volume_manager(
-                &cfg,
-                &cfg.data_dir.join("kubelet"),
-                &client,
-            ));
+            let mgr = Arc::new(
+                agent_volume_manager(&cfg, &cfg.data_dir.join("kubelet"), &client)
+                    .expect("no recorded publication blocks this volume manager"),
+            );
             let plan = plan.clone();
             async move {
                 let has_csi = mgr.has_csi();
@@ -6423,12 +6427,58 @@ mod tests {
         }
         restart(true, true).expect("the adopted root stays enabled");
         restart(false, false).expect("a fake runtime opens no driver");
+        // Route 1, `--no-local-csi`: no driver at all, so every local root
+        // counts as disabled.
+        let no_csi = || {
+            let mut cfg = cfg_for("adopt", true, false);
+            cfg.runtime = AgentRuntime::Rt {
+                socket: PathBuf::from("/nonexistent/rt.sock"),
+                cni_conf_dir: PathBuf::from("/nonexistent/cni"),
+                cni_bin_dir: PathBuf::from("/nonexistent/bin"),
+                cgroup_parent: PathBuf::from("/nonexistent/cg"),
+            };
+            agent_csi_preflight(&cfg)
+        };
+        let blocked = no_csi()
+            .expect_err("--no-local-csi would abandon the publication")
+            .to_string();
+        for needle in [
+            "startup blocked",
+            "--no-local-csi",
+            "pvc-0a1b",
+            "drain",
+            "csi-clear-stale-publication",
+        ] {
+            assert!(blocked.contains(needle), "missing {needle:?}: {blocked}");
+        }
+        // Route 2, the CSI host cannot start (plugins_registry is a regular
+        // file): the volume manager refuses instead of `UnavailableCsi`.
+        let broken = tmp.path().join("broken-kubelet");
+        std::fs::create_dir_all(&broken).expect("kubelet root");
+        std::fs::write(broken.join("plugins_registry"), b"not a dir").expect("file");
+        let unavailable = || agent_volume_manager(&cfg_for("adopt", true, true), &broken, &client);
+        let blocked = unavailable()
+            .map(drop)
+            .expect_err("an unavailable CSI host would abandon the publication")
+            .to_string();
+        for needle in [
+            "startup blocked",
+            "the node CSI host failed to start",
+            "plugins_registry",
+            "pvc-0a1b",
+            "csi-clear-stale-publication",
+        ] {
+            assert!(blocked.contains(needle), "missing {needle:?}: {blocked}");
+        }
         let m = Arc::clone(&mgr);
         tokio::task::spawn_blocking(move || m.teardown("uid-1"))
             .await
             .expect("join")
             .expect("teardown");
         restart(false, true).expect("nothing left to abandon after teardown");
+        no_csi().expect("--no-local-csi starts after teardown");
+        let held = unavailable().expect("CSI volumes held once nothing is recorded");
+        assert!(held.has_csi(), "an UnavailableCsi host holds CSI volumes");
         assert_eq!(
             std::fs::read(vol.join("payload")).expect("kept"),
             b"rc16fa09"
