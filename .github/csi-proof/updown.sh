@@ -33,7 +33,7 @@ kc() { kubectl --kubeconfig "$KC" --request-timeout=20s "$@"; }
 until_true() { local n=$1; shift; for _ in $(seq 1 "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 
 log "[0] $SIDE: rc16 $(sha256sum "$B16/rustkube" | cut -c1-16) head $(sha256sum "$BH/rustkube" | cut -c1-16) on $NODE ($IP)"
-rm -rf "$R"; mkdir -p "$R" "$R/cni/bin" "$R/cni/net.d" "$R/cni/ipam"
+rm -rf "${R:?}"; mkdir -p "$R" "$R/cni/bin" "$R/cni/net.d" "$R/cni/ipam"
 KV=v1.37.3; curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/$KV/bin/linux/amd64/kubectl"
 echo "$(curl -fsSL "https://dl.k8s.io/release/$KV/bin/linux/amd64/kubectl.sha256")  /usr/local/bin/kubectl" | sha256sum -c --quiet - || die "kubectl sha"
 chmod 0755 /usr/local/bin/kubectl
@@ -57,18 +57,23 @@ for i in range(200):
 PY
 chown -R 0:0 "$LPR"; chmod 0755 "$LA" "$LB"
 
+# ONE live binary dir, swapped in place by rename like a package upgrade (the managed runtime records its binary
+# path; staging the two versions in different dirs made every swap a runtime restart, not an upgrade): r4 run 1.
+LIVE=$R/bin
+swap_to() { mkdir -p "$LIVE"; cp "$1/rustkube" "$LIVE/.rustkube.new"; chmod 0755 "$LIVE/.rustkube.new"; mv -f "$LIVE/.rustkube.new" "$LIVE/rustkube"
+  for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$LIVE/$a"; done
+  log "live binary now $(sha256sum "$LIVE/rustkube" | cut -c1-16) (from $1)"; }
 start_server() { # bin-dir label
-  "$1/rustkube-server-single" server --single-node --spawn-runtime --adopt-k3s-local-path \
+  swap_to "$1"
+  "$LIVE/rustkube-server-single" server --single-node --spawn-runtime --adopt-k3s-local-path \
     --data-dir "$D" --kubeconfig "$KC" --bind-addr 0.0.0.0:6443 --advertise-host "$IP" --metrics-bind-addr 127.0.0.1:10259 \
-    --node-name "$NODE" --node-ip "$IP" --pod-cidr 10.244.0.0/16 --runtime-socket "$R/rt/rt.sock" --runtime-bin-dir "$1" \
+    --node-name "$NODE" --node-ip "$IP" --pod-cidr 10.244.0.0/16 --runtime-socket "$R/rt/rt.sock" --runtime-bin-dir "$LIVE" \
     --rt-cgroup-parent /sys/fs/cgroup/rkcsiud --cni-conf-dir "$R/cni/net.d" --cni-bin-dir "$R/cni/bin" >>"$O/server-$2.log" 2>&1 & RK_PID=$!
   for _ in $(seq 1 240); do kill -0 "$RK_PID" 2>/dev/null || return 1; [ -s "$KC" ] && kc get --raw=/readyz >/dev/null 2>&1 && break; sleep 1; done
   until_true 300 sh -c "[ \"\$(kubectl --kubeconfig $KC get node $NODE -o 'jsonpath={.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
 }
 stop_server() { kill -TERM "$RK_PID" 2>/dev/null || true; for _ in $(seq 1 180); do kill -0 "$RK_PID" 2>/dev/null || break; sleep 1; done
   if kill -0 "$RK_PID" 2>/dev/null; then kill -KILL "$RK_PID"; sleep 2; fi; wait "$RK_PID" 2>/dev/null || true; RK_PID=; }
-# Every staged binary set needs the multicall aliases next to it (the managed runtime is spawned from --runtime-bin-dir).
-for b in "$B16" "$BH"; do for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$b/$a"; done; done
 
 lp_pv() { # pv-name path
   kc apply -f - >/dev/null <<EOF

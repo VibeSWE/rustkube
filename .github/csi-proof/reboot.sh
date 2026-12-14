@@ -67,7 +67,8 @@ Description=RustKube single-node server (csi-proof reboot leg)
 After=network-online.target
 [Service]
 ExecStartPre=/bin/mount --make-rshared /
-ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/rkcsi /var/lib/rkcsi/rt
+ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/rkcsi /var/lib/rkcsi
+ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/rkcsi/rt
 ExecStart=/usr/local/bin/rustkube-server-single server --single-node --spawn-runtime --adopt-k3s-local-path --data-dir /var/lib/rkcsi/data --kubeconfig /var/lib/rkcsi/admin.kubeconfig --bind-addr 0.0.0.0:6443 --advertise-host $IP --metrics-bind-addr 127.0.0.1:10259 --node-name $N --node-ip $IP --pod-cidr 10.244.0.0/16 --runtime-socket /var/lib/rkcsi/rt/rt.sock --runtime-bin-dir /usr/local/bin --rt-cgroup-parent /sys/fs/cgroup/rkcsi --cni-conf-dir /etc/rkcsi/net.d --cni-bin-dir /opt/rkcsi/cni/bin
 KillMode=process
 Restart=on-failure
