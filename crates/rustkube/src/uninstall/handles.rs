@@ -720,3 +720,6 @@ pub fn subdirs(dir: BorrowedFd<'_>, at: &Path) -> Vec<(PathBuf, OwnedFd)> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests;
