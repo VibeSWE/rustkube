@@ -131,7 +131,7 @@ jobs:
           fi
       - name: run-venue.sh ${{ matrix.mode }} (root, foreground)
         run: |
-          set -uo pipefail
+          set +e -uo pipefail   # the default shell is bash -e: keep going to print + upload the venue log
           sudo rm -f /var/tmp/rkvenue.rc /var/tmp/rkvenue.log /var/tmp/rkvenue-result.tgz
           sudo bash -c 'exec bash /tmp/rkvenue/tools/bench-vs-k3s-baseline/venue/run-venue.sh /tmp/rkvenue >/var/tmp/rkvenue.log 2>&1'
           rc=$?; echo "run-venue rc=$rc"; sudo tail -n 40 /var/tmp/rkvenue.log || true
@@ -161,7 +161,7 @@ jobs:
           path: v
       - name: compare_baseline (three-k3s vs three-rustkube, same venue)
         run: |
-          set -uo pipefail
+          set +e -uo pipefail   # the default shell is bash -e: keep going to print + upload the venue log
           K=v/rkvenue-three-k3s/rkvenue-out; R=v/rkvenue-three-rustkube/rkvenue-out
           ls "$K/reports" "$R/reports" || { echo "missing three-node reports"; exit 1; }
           bash rc/tools/bench-vs-k3s-baseline/run.sh \
