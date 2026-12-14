@@ -1,4 +1,4 @@
-# DO NOT LAND: F-326 r4 branch-only verify (slices 6 and 7 alone; r4 head on MSRV). Each slice commit alone: fmt +
+# DO NOT LAND: F-326 r5 branch-only verify (slices 6 and 7 alone; r4 head on MSRV). Each slice commit alone: fmt +
 # clippy -D warnings (all targets) over the crates the series touches and
 # their in-series dependents; the head on MSRV 1.85.0 (workspace check, as ci.yml).
 name: F-326 slice verify
@@ -6,7 +6,7 @@ name: F-326 slice verify
 on:
   push:
     branches:
-      - t3/rc17-adopt-imported-node-r4-gha-verify
+      - t3/rc17-adopt-imported-node-r5-gha-verify
 
 permissions:
   contents: read
@@ -24,8 +24,8 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - d78844bd7f928b0566ef3f123262b18a3799f7db
-          - 2349789ee68637774ae125e6f9b7e6504a88c64d
+          - 429a8401ccffa59328fa63013a1a398778c7c8c9
+          - 5825947b5100eaafaf214ca0bd10882009e577aa
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,7 +51,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 953595f1cd9d1075daf7c0ba16a173e4499e2b65
+          ref: ea25ede7473c02a41f7349aee3dbd61b8c21cf6d
       - uses: dtolnay/rust-toolchain@1.85.0
       - name: HEAD
         run: git log --oneline -1
