@@ -169,6 +169,19 @@ fn exec_args_expand_only_what_systemd_would() {
     ] {
         assert!(exec_args(bad, "agent", &env).is_err(), "{bad}");
     }
+    // F-322 ruling: an expanded value is split on whitespace only, so a
+    // quoted, escaped or `$` word in it is refused, never mis-split.
+    for value in [
+        "--cni-bin-dir \"/opt/my cni\"",
+        "--cni-bin-dir '/opt/my cni'",
+        "--cni-bin-dir /opt/my\\ cni",
+        "--cni-bin-dir $HOME/cni",
+    ] {
+        let env: BTreeMap<String, String> =
+            [("RUSTKUBE_AGENT_ARGS".to_owned(), value.to_owned())].into();
+        let e = exec_args("/b/rustkube agent $RUSTKUBE_AGENT_ARGS", "agent", &env).unwrap_err();
+        assert!(e.contains("plain words"), "{value}: {e}");
+    }
 }
 
 fn server_settings(env_file: &Path) -> UnitSettings {
