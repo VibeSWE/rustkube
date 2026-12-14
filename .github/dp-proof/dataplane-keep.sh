@@ -900,7 +900,7 @@ EOF
     ka <<EOF
 apiVersion: discovery.k8s.io/v1
 kind: EndpointSlice
-metadata: {name: $s-1, namespace: rkdp, labels: {kubernetes.io/service-name: $s, endpointslice.kubernetes.io/managed-by: rkdp.example/manual}}
+metadata: {name: $s-1, namespace: rkdp, labels: {kubernetes.io/service-name: $s, endpointslice.kubernetes.io/managed-by: rkdp-manual}}
 addressType: IPv4
 ports: [{name: u, protocol: UDP, port: 5353}, {name: t, protocol: TCP, port: 5353}]
 endpoints: [$e1]
@@ -909,12 +909,17 @@ EOF
     ka <<EOF
 apiVersion: discovery.k8s.io/v1
 kind: EndpointSlice
-metadata: {name: $s-2, namespace: rkdp, labels: {kubernetes.io/service-name: $s, endpointslice.kubernetes.io/managed-by: rkdp.example/manual}}
+metadata: {name: $s-2, namespace: rkdp, labels: {kubernetes.io/service-name: $s, endpointslice.kubernetes.io/managed-by: rkdp-manual}}
 addressType: IPv4
 ports: [{name: u, protocol: UDP, port: 5353}, {name: t, protocol: TCP, port: 5353}]
 endpoints: [$e2]
 EOF
     cip=$(k get svc "$s" -n rkdp -o 'jsonpath={.spec.clusterIP}')
+    local nsl pr; nsl=$(k get endpointslices -n rkdp -l "kubernetes.io/service-name=$s" -o name 2>/dev/null | grep -c . || true)
+    if [ "$nsl" != 2 ]; then   # r12b: r12's slices were refused (label value with '/'): never measure an unstaged case
+      for pr in udp tcp; do case_line "r12_r11_1_pna_${sv}_${pr}" FAIL "setup: $nsl of 2 manual EndpointSlices of $s exist"; done
+      k delete svc -n rkdp "$s" --wait=false >/dev/null 2>&1 || true; continue
+    fi
     local au=T at=T i sp=40301; [ "$sv" = rep_first ] && sp=40311
     for i in $(seq 1 12); do
       sleep 2
