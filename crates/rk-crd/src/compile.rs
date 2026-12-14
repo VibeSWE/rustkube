@@ -797,4 +797,45 @@ mod tests {
             Some(".spec.color")
         );
     }
+
+    /// F-320 audit2 R5-1: a `number` default above `2^63` reaches the
+    /// compiled defaults and the published OpenAPI as the binary64 Go
+    /// decodes (`strconv.ParseFloat`, round half to even), bit for bit, in
+    /// both admission modes. The oracle is `str::parse::<f64>`, which is
+    /// correctly rounded, never `serde_json`.
+    #[test]
+    fn f320_r6_number_defaults_keep_their_exact_binary64() {
+        for (raw, bits) in [
+            ("9223372036854806528", 0x43e0_0000_0000_000f_u64),
+            ("9223372036854804480", 0x43e0_0000_0000_000e),
+            ("9223372036854808576", 0x43e0_0000_0000_0010),
+            ("9223372036854807552", 0x43e0_0000_0000_0010),
+            ("9223372036854805504", 0x43e0_0000_0000_000e),
+            ("9.223372036854807e18", 0x43e0_0000_0000_000f),
+        ] {
+            assert_eq!(raw.parse::<f64>().unwrap().to_bits(), bits, "oracle {raw}");
+            let json = format!(
+                r#"{{"name":"v1","served":true,"storage":true,"schema":{{"openAPIV3Schema":{{"type":"object","properties":{{"spec":{{"type":"object","properties":{{"p":{{"type":"number","default":{raw}}}}}}}}}}}}}}}"#
+            );
+            let mut w = Vec::new();
+            let v: CustomResourceDefinitionVersion =
+                rk_wire::decode_json(json.as_bytes(), &rk_wire::DecodeOptions::default(), &mut w)
+                    .unwrap();
+            for admission in [SchemaAdmission::Strict, SchemaAdmission::Stored] {
+                let mut errs = ErrorList::new();
+                let cv = compile_version_as(&v, &FieldPath::new("v"), &mut errs, admission)
+                    .unwrap_or_else(|| panic!("{raw}: {errs:?}"));
+                let published = cv
+                    .openapi
+                    .pointer("/properties/spec/properties/p/default")
+                    .and_then(Value::as_f64)
+                    .unwrap();
+                assert_eq!(published.to_bits(), bits, "openapi {raw} {admission:?}");
+                let mut doc = rk_dyndoc::DynDoc::parse_str(r#"{"spec":{}}"#).unwrap();
+                cv.schema.apply_defaults(&mut doc).unwrap();
+                let defaulted = doc.get_path("spec.p").and_then(|v| v.as_f64()).unwrap();
+                assert_eq!(defaulted.to_bits(), bits, "default {raw} {admission:?}");
+            }
+        }
+    }
 }
