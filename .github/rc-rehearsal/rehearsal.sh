@@ -186,6 +186,7 @@ PY3
 read -r t0 ct0 pr0 le0 dn0 <<<"$EV0"; read -r t1 ct1 pr1 le1 dn1 <<<"$EV1"; read -r cdone cfail cok <<<"$CNI"
 EVW="before -> after uninstall: proxy table $t0 -> $t1; UDP conntrack DNAT to pod IPs $ct0 -> $ct1; pod veth routes $pr0 -> $pr1; host-local leases $le0 -> $le1; CNI-DN-* rules $dn0 -> $dn1; cni-del done=$cdone failed=$cfail ok=$cok; K3s storage $ST0 -> $ST1; RustKube data dir after uninstall $RD1, after a 2nd uninstall (rc=$URC2) $RD2"
 echo "$EVW" | tee "$O/rollback-evidence.txt"
+echo "NOTE rollback_uninstall: pre-reboot evidence only (bare runner: no host reboot); the reboot-verified, counting rollback comes from ha3 (coordinator 2026-12-14)" | tee -a "$O/cases.txt"
 if [ "$URC" = 0 ] && [ "$cok" = true ] && [ "$cfail" = 0 ] && [ "${cdone:-0}" -ge 1 ] 2>/dev/null && [ "$t1" = gone ] && [ "$ct1" = 0 ] && [ "$pr1" = 0 ] \
    && [ "$le1" = 0 ] && [ "$dn1" = 0 ] && [ "$ST0" = "$ST1" ] && [ "$RD1" = "$RD2" ]; then
   case_line rollback_uninstall PASS "rustkube uninstall --keep-data: ok, nothing left ($EVW)"
