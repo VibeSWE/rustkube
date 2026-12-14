@@ -1501,3 +1501,253 @@ async fn d25_a_degraded_claim_is_enforced_by_its_kubelet_or_released() {
     handle.shutdown().await.unwrap();
     drop(open_durable_store_direct(dir.path()));
 }
+
+/// The D26 admission policy: denies every update of Node `d26-w` itself
+/// that leaves it tainted (its `/status` is not matched), so the health
+/// barrier's taint write fails.
+const D26_POLICY: &str = "d26-hold-barrier";
+
+/// F-326 D26, through the shipped server under both health owners: a
+/// joined worker imported from before a restart (untainted, `Ready=True`
+/// and Lease ten minutes old) has its barrier taint write refused by an
+/// admission policy at startup, while its `Ready=Unknown` lands through
+/// `/status`. A Pod pinned to it, created once the scheduler runs, never
+/// binds there; once the policy is gone the barrier lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d26_no_pod_binds_to_an_imported_worker_whose_barrier_failed() {
+    for controllers in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let cfg = || {
+            let mut c = durable_cfg(dir.path(), "d26-cp");
+            c.agent_join = Some(rustkube_server_single::AgentJoin::default());
+            c.enable_controllers = controllers;
+            c.coredns = false;
+            c
+        };
+        let admin = RequestContext::new(Identity::default());
+        let first = SingleNodeServer::start(cfg()).await.unwrap();
+        let kc_yaml = std::fs::read_to_string(first.kubeconfig_path()).unwrap();
+        let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+        let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+        let policy = serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": {"name": D26_POLICY},
+            "spec": {
+                "failurePolicy": "Fail",
+                "matchConstraints": {"resourceRules": [{
+                    "apiGroups": [""], "apiVersions": ["v1"],
+                    "operations": ["UPDATE"], "resources": ["nodes"]
+                }]},
+                "validations": [{
+                    "expression": "object.metadata.name != 'd26-w' || !has(object.spec.taints) || size(object.spec.taints) == 0",
+                    "message": "d26: barrier held"
+                }]
+            }
+        });
+        let binding = serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": {"name": D26_POLICY},
+            "spec": {"policyName": D26_POLICY, "validationActions": ["Deny"]}
+        });
+        let remote = RemoteClient::from_kubeconfig_file(first.kubeconfig_path()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let old = i64::try_from(now).unwrap() - 600;
+        let mut w = Node::default();
+        w.metadata.name = "d26-w".to_owned();
+        w.metadata.labels = Some(BTreeMap::from([(
+            "kubernetes.io/hostname".to_owned(),
+            "d26-w".to_owned(),
+        )]));
+        remote
+            .create_typed(&admin, &Typed(w), &CreateOptions::default())
+            .await
+            .unwrap();
+        // `TaintNodesByCondition` taints a new Node `not-ready`, and the
+        // health owner keeps it so while it has no Ready condition: install
+        // the policy, wait until it refuses a taint on d26-w, then clear the
+        // taints (an imported worker from before the restart is untainted),
+        // which the policy allows.
+        for (path, body) in [
+            ("validatingadmissionpolicies", &policy),
+            ("validatingadmissionpolicybindings", &binding),
+        ] {
+            let path = format!("/apis/admissionregistration.k8s.io/v1/{path}");
+            let (code, text) = raw_https_post_json(
+                first.local_addr(),
+                &path,
+                &kc.ca_cert_pem,
+                creds,
+                &body.to_string(),
+            )
+            .await;
+            assert_eq!(code, 201, "create {path}: {text}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for i in 0.. {
+            let mut probe = get_node(&first.loopback(), "d26-w").await.unwrap();
+            probe.spec.taints = vec![rk_api_core::Taint {
+                key: "d26.example/probe".to_owned(),
+                value: format!("{i}"),
+                effect: "NoSchedule".to_owned(),
+                time_added: None,
+            }];
+            match remote
+                .update_typed(&admin, &Typed(probe), &UpdateOptions::default())
+                .await
+            {
+                Err(e) if format!("{e:?}").contains("d26: barrier held") => break,
+                res => assert!(
+                    Instant::now() < deadline,
+                    "the policy never refused a taint on d26-w: {res:?}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        for _ in 0..20 {
+            let mut w = get_node(&first.loopback(), "d26-w").await.unwrap();
+            w.spec.taints.clear();
+            match remote
+                .update_typed(&admin, &Typed(w), &UpdateOptions::default())
+                .await
+            {
+                Ok(_) => break,
+                Err(e) if e.is_conflict() => {}
+                Err(e) => panic!("untaint d26-w: {e:?}"),
+            }
+        }
+        let mut w = get_node(&first.loopback(), "d26-w").await.unwrap();
+        assert!(w.spec.taints.is_empty(), "d26-w untainted: {w:?}");
+        w.status.conditions = vec![rk_api_core::NodeCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            last_heartbeat_time: rk_api_meta::Time::from_unix_seconds(old),
+            last_transition_time: rk_api_meta::Time::from_unix_seconds(old),
+            reason: "KubeletReady".to_owned(),
+            message: "kubelet is posting ready status".to_owned(),
+        }];
+        w.status.allocatable = Some(BTreeMap::from([
+            ("cpu".to_owned(), Quantity::parse("4").unwrap()),
+            ("memory".to_owned(), Quantity::parse("8Gi").unwrap()),
+            ("pods".to_owned(), Quantity::parse("110").unwrap()),
+        ]));
+        w.status.capacity = w.status.allocatable.clone();
+        remote
+            .update_status(&admin, &Typed(w), &UpdateOptions::default())
+            .await
+            .unwrap();
+        let mut lease = Lease::default();
+        lease.metadata.name = "d26-w".to_owned();
+        lease.metadata.namespace = "kube-node-lease".to_owned();
+        lease.spec.holder_identity = Some("d26-w".to_owned());
+        lease.spec.lease_duration_seconds = Some(40);
+        lease.spec.renew_time = Some(rk_api_meta::MicroTime::from_unix(old, 0));
+        remote
+            .create_typed(&admin, &Typed(lease), &CreateOptions::default())
+            .await
+            .unwrap();
+        first.shutdown().await.unwrap();
+
+        let handle = SingleNodeServer::start(cfg()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+        let mut pod = Pod::default();
+        pod.metadata.name = "to-d26-w".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.spec.node_selector = Some(BTreeMap::from([(
+            "kubernetes.io/hostname".to_owned(),
+            "d26-w".to_owned(),
+        )]));
+        pod.spec.automount_service_account_token = Some(false);
+        pod.spec.containers = Some(vec![Container {
+            name: "app".to_owned(),
+            image: "registry.k8s.io/pause:3.10".to_owned(),
+            ..Container::default()
+        }]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Err(e) = remote
+            .create_typed(&admin, &Typed(pod.clone()), &CreateOptions::default())
+            .await
+        {
+            assert!(Instant::now() < deadline, "create the Pod: {e}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let bound_to = || async {
+            remote
+                .get_typed::<PodObj>(
+                    &admin,
+                    NamespaceScope::namespaced("default"),
+                    "to-d26-w",
+                    &GetOptions::default(),
+                )
+                .await
+                .map(|p| p.0.spec.node_name)
+                .unwrap_or_default()
+        };
+        let watch_until = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < watch_until {
+            let node = bound_to().await;
+            assert!(
+                node.is_empty(),
+                "controllers={controllers}: the Pod bound to {node} while its barrier failed"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let w = get_node(&handle.loopback(), "d26-w").await.unwrap();
+        let has_barrier = |n: &Node| {
+            n.spec.taints.iter().any(|t| {
+                t.effect == "NoSchedule"
+                    && (t.key == "node.kubernetes.io/unreachable"
+                        || t.key == "node.kubernetes.io/not-ready")
+            })
+        };
+        assert!(
+            !has_barrier(&w),
+            "controllers={controllers}: refused: {w:?}"
+        );
+        assert_eq!(
+            w.status
+                .conditions
+                .iter()
+                .find(|c| c.type_ == "Ready")
+                .map(|c| c.status.as_str()),
+            Some("Unknown"),
+            "controllers={controllers}: Ready=Unknown landed through /status"
+        );
+        for path in [
+            "validatingadmissionpolicybindings",
+            "validatingadmissionpolicies",
+        ] {
+            let path = format!("/apis/admissionregistration.k8s.io/v1/{path}/{D26_POLICY}");
+            let res = raw_https_request(
+                handle.local_addr(),
+                "DELETE",
+                &path,
+                &kc.ca_cert_pem,
+                creds,
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.0, 200, "delete {path}: {}", res.1);
+        }
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while !get_node(&handle.loopback(), "d26-w")
+            .await
+            .is_some_and(|n| has_barrier(&n))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "controllers={controllers}: the barrier never landed once the policy was gone"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(bound_to().await, "", "controllers={controllers}: tainted");
+        handle.shutdown().await.unwrap();
+        drop(open_durable_store_direct(dir.path()));
+    }
+}
