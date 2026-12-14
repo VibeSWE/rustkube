@@ -80,11 +80,34 @@ use crate::volume_expansion::{
 };
 use crate::volumes::{
     ImageVolume, PodVolumes, VolumeManager, VolumeSources, container_mounts,
-    fetch_volume_sources_with, forced_read_only, plan_volumes,
+    fetch_volume_sources_with, forced_read_only, plan_independent_volumes, plan_volumes,
+    waiting_claims,
 };
 
 /// Finished pod UIDs remembered to ignore late informer events.
 pub(crate) const FINISHED_TOMBSTONES: usize = 1024;
+
+/// Puts the freshly materialised volumes of `fresh` (independent
+/// projections) over `cur`, keeping every other entry (and its pinned
+/// handle) of `cur` untouched.
+fn overlay_volumes(cur: &mut PodVolumes, fresh: PodVolumes) {
+    let PodVolumes {
+        paths,
+        handles,
+        managed,
+        kubelet_managed,
+        host_paths,
+        images,
+        read_only,
+    } = fresh;
+    cur.paths.extend(paths);
+    cur.handles.extend(handles);
+    cur.managed.extend(managed);
+    cur.kubelet_managed.extend(kubelet_managed);
+    cur.host_paths.extend(host_paths);
+    cur.images.extend(images);
+    cur.read_only.extend(read_only);
+}
 
 /// Event reason of a device-plugin warning (F-300).
 const REASON_DEVICE_PLUGIN: &str = "DevicePluginWarning";
@@ -2116,6 +2139,10 @@ impl<E: KubeletEnv> Worker<E> {
             None
         };
         let pending = self.fetch_sources(true).await?;
+        let waiting = waiting_claims(&self.pod, &pending);
+        if !waiting.is_empty() {
+            return Box::pin(self.refresh_independent(pending, &waiting, false)).await;
+        }
         let plans = plan_volumes(&self.pod, &pending, &self.facts())?;
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
@@ -2126,6 +2153,60 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.sources = Some(pending);
         self.st.sources_stale = false;
         Ok(())
+    }
+
+    /// rc17 audit2 RC16FC-02-B: a claim of this running pod must wait (e.g.
+    /// its PV's node affinity no longer admits the node): its pinned root,
+    /// if this worker set it up, stays exactly as it is (never re-opened or
+    /// created from a path), new mounts of it stay gated (a container that
+    /// needs it cannot start), and only the independent projections
+    /// (tokens, ConfigMaps, Secrets, downwardAPI) are refreshed and
+    /// committed, so a running container never outlives its credentials.
+    /// `report`: the wait is reported as `FailedMount` (a fresh worker,
+    /// whose claim this process never set up; a claim this worker already
+    /// mounted is not re-checked, as upstream never re-runs the mount
+    /// operation of a mounted volume).
+    async fn refresh_independent(
+        &mut self,
+        pending: Arc<VolumeSources>,
+        waiting: &[(String, String)],
+        report: bool,
+    ) -> Result<()> {
+        let plans = plan_independent_volumes(&self.pod, &pending, &self.facts())?;
+        if !plans.is_empty() {
+            let vols = Arc::clone(&self.sh.deps.volumes);
+            let uid = self.uid.clone();
+            let v = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans)).await;
+            self.sh.volumes_changed.notify_one();
+            let fresh =
+                v.map_err(|e| err(ErrorKind::Volume, format!("volume refresh task: {e}")))??;
+            if let Some(cur) = self.st.volumes.as_mut() {
+                overlay_volumes(cur, fresh);
+            }
+        }
+        self.st.sources = Some(pending);
+        self.st.sources_stale = false;
+        if !report {
+            return Ok(());
+        }
+        let why: Vec<String> = waiting
+            .iter()
+            .map(|(name, why)| format!("volume {name:?}: {why}"))
+            .collect();
+        let msg = mount_failed_message("MountVolume.SetUp failed", &why.join("; "));
+        self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+            .await;
+        Ok(())
+    }
+
+    /// Whether this pod's sandbox is running on the node (a verified
+    /// running UID, e.g. one that survived a kubelet restart).
+    async fn sandbox_running(&self) -> bool {
+        self.observe_sandbox()
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.ready && s.pod_uid == self.uid)
     }
 
     /// Delay of the next consecutive "not ready yet" retry
@@ -2262,6 +2343,21 @@ impl<E: KubeletEnv> Worker<E> {
             p.images = images;
             Arc::new(p)
         };
+        let waiting = waiting_claims(&self.pod, &pending);
+        if !waiting.is_empty() && self.sandbox_running().await {
+            // A fresh worker of a pod still running on the node (e.g. after a
+            // restart): refresh its independent projections while the claim
+            // waits; its sandbox and containers are left alone and nothing
+            // new is mounted or started until the claim resolves.
+            let refreshed = Box::pin(self.refresh_independent(pending, &waiting, true)).await;
+            if let Err(e) = refreshed {
+                let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
+                self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                    .await;
+            }
+            self.retry_sandbox();
+            return Ok(false);
+        }
         let planned = plan_volumes(&self.pod, &pending, &self.facts());
         let plans = match planned {
             Ok(p) => p,
