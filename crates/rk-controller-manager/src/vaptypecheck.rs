@@ -24,7 +24,9 @@
 //! # Work bound
 //!
 //! One policy's check spends at most [`TYPE_CHECK_BUDGET`] work units:
-//! the resolver charges schema documents by size and declarations per node
+//! kind discovery charges every lookup, misses included
+//! ([`DISCOVERY_ATTEMPT_UNITS`]), the resolver charges schema documents by
+//! size and declarations per node
 //! it builds, naming the declaration charges its type names' length, and
 //! every expression (and variable) checked against a kind charges its
 //! source length. Declarations are shared, not copied: a
@@ -35,6 +37,17 @@
 //! deterministic, visible result that never claims an unchecked expression
 //! clean (`typeChecking: {}` would), and the controller moves on to the
 //! next policy.
+//!
+//! # Output bound
+//!
+//! The warnings must fit the policy's stored object: the caller passes an
+//! allowance of encoded bytes ([`check_policy_within`], computed by
+//! [`crate::vapstatus::status_to_write`] from the policy's own encoded
+//! size). Each expression's rendering stops as soon as it would pass what
+//! is left ([`rk_cel::CelDiagnostics::to_celgo_string_within`]), and the
+//! result ends with [`output_warning`] at the first expression not
+//! reported, within [`OUTPUT_RESERVE_BYTES`] kept back for it. The same
+//! policy always yields the same truncated result.
 
 use std::fmt;
 use std::sync::Arc;
@@ -136,22 +149,40 @@ impl fmt::Debug for PolicySchemaSource {
     }
 }
 
+/// Work units one discovery lookup ([`PolicySchemaResolver::kinds_for`])
+/// costs, charged before it runs, whether it resolves a kind or not: a
+/// lookup scans the served discovery view, a few hundred resources.
+pub const DISCOVERY_ATTEMPT_UNITS: u64 = 256;
+
 /// Upstream `typesToCheck`: per resource rule (skipped when a group or
 /// version is a wildcard; wildcard and subresource names dropped), every
 /// sorted group x version x resource is resolved, at most
 /// [`MAX_TYPES_TO_CHECK`] kinds per rule (reaching the cap ends the scan);
 /// the result is sorted by group, version, kind.
-#[must_use]
+///
+/// The scan is charged to `budget` (module docs): one unit per rule and per
+/// listed group, version and resource, and [`DISCOVERY_ATTEMPT_UNITS`] per
+/// lookup, misses included, so a rule whose group x version x resource
+/// product resolves nothing still stops at the budget.
+///
+/// # Errors
+/// [`BudgetExceeded`] when `budget` runs out.
 pub fn types_to_check(
     resolver: &dyn PolicySchemaResolver,
     policy: &ValidatingAdmissionPolicy,
-) -> Vec<Gvk> {
+    budget: &mut u64,
+) -> Result<Vec<Gvk>, BudgetExceeded> {
     let mut gvks: Vec<Gvk> = Vec::new();
     let Some(mc) = policy.spec.match_constraints.as_deref() else {
-        return gvks;
+        return Ok(gvks);
     };
     for named in &mc.resource_rules {
         let rule = &named.rule_with_operations.rule;
+        let listed = rule.api_groups.len() + rule.api_versions.len() + rule.resources.len();
+        charge(
+            budget,
+            u64::try_from(listed).unwrap_or(u64::MAX).saturating_add(1),
+        )?;
         if rule.api_groups.iter().any(|g| g.contains('*'))
             || rule.api_versions.iter().any(|v| v.contains('*'))
         {
@@ -175,6 +206,7 @@ pub fn types_to_check(
         for group in &groups {
             for version in &versions {
                 for resource in &resources {
+                    charge(budget, DISCOVERY_ATTEMPT_UNITS)?;
                     for gvk in resolver.kinds_for(group, version, resource) {
                         if gvk.is_empty() {
                             continue;
@@ -185,7 +217,7 @@ pub fn types_to_check(
                         count += 1;
                         if count == MAX_TYPES_TO_CHECK {
                             gvks.sort();
-                            return gvks;
+                            return Ok(gvks);
                         }
                     }
                 }
@@ -193,7 +225,7 @@ pub fn types_to_check(
         }
     }
     gvks.sort();
-    gvks
+    Ok(gvks)
 }
 
 /// Upstream `paramsGVK`: the `paramKind` group-version-kind, empty without
@@ -440,31 +472,83 @@ pub fn check_policy(
     resolver: &dyn PolicySchemaResolver,
     policy: &ValidatingAdmissionPolicy,
 ) -> Vec<ExpressionWarning> {
-    check_policy_within(resolver, policy, TYPE_CHECK_BUDGET)
+    check_policy_within(resolver, policy, TYPE_CHECK_BUDGET, usize::MAX)
 }
 
-/// [`check_policy`] with a budget of `budget` work units.
+/// Bytes kept back from a check's output allowance for the one warning that
+/// ends an incomplete result ([`budget_warning`] or [`output_warning`] and
+/// its `fieldRef`, under 400 bytes).
+pub const OUTPUT_RESERVE_BYTES: usize = 1024;
+
+/// Encoded bytes one expression warning adds to the stored policy: its two
+/// strings plus at most 16 bytes of protobuf field tags and length prefixes.
+#[must_use]
+pub fn warning_bytes(w: &ExpressionWarning) -> usize {
+    w.field_ref
+        .len()
+        .saturating_add(w.warning.len())
+        .saturating_add(16)
+}
+
+/// [`check_policy`] with a budget of `budget` work units, its warnings
+/// limited to `output_bytes` encoded bytes ([`warning_bytes`]): rendering
+/// stops before the warnings would pass `output_bytes` less
+/// [`OUTPUT_RESERVE_BYTES`], and the result ends with [`output_warning`] at
+/// the first expression not reported.
 #[must_use]
 pub fn check_policy_within(
     resolver: &dyn PolicySchemaResolver,
     policy: &ValidatingAdmissionPolicy,
     budget: u64,
+    output_bytes: usize,
 ) -> Vec<ExpressionWarning> {
     let mut budget = budget;
+    let mut out_left = output_bytes.saturating_sub(OUTPUT_RESERVE_BYTES);
     let mut warnings = Vec::new();
-    // The expression being checked when the budget ran out (during
+    // The expression being checked when the check stopped (during
     // resolution: the first one).
     let mut at = 0;
-    let checked = check_into(resolver, policy, &mut budget, &mut warnings, &mut at);
-    if checked.is_err() {
+    let checked = check_into(
+        resolver,
+        policy,
+        &mut budget,
+        &mut out_left,
+        &mut warnings,
+        &mut at,
+    );
+    if let Err(stop) = checked {
         if let Some(field_ref) = expression_fields(policy).nth(at).map(|(f, _)| f) {
-            warnings.push(ExpressionWarning {
-                field_ref,
-                warning: budget_warning(),
-            });
+            let warning = match stop {
+                Stop::Work => budget_warning(),
+                Stop::Output => output_warning(),
+            };
+            warnings.push(ExpressionWarning { field_ref, warning });
         }
     }
     warnings
+}
+
+/// Why a check stopped early.
+enum Stop {
+    /// The work budget ran out.
+    Work,
+    /// The warnings would pass the output allowance.
+    Output,
+}
+
+impl From<BudgetExceeded> for Stop {
+    fn from(_: BudgetExceeded) -> Self {
+        Self::Work
+    }
+}
+
+/// The warning that ends a result whose warnings would not fit the stored
+/// policy.
+#[must_use]
+pub fn output_warning() -> String {
+    "type checking incomplete: the warnings exceed the size the policy's status can store; \
+     this and later expressions are not reported\n"
+        .to_owned()
 }
 
 /// The warning that ends a check whose budget ran out.
@@ -504,9 +588,10 @@ fn check_into(
     resolver: &dyn PolicySchemaResolver,
     policy: &ValidatingAdmissionPolicy,
     budget: &mut u64,
+    out_left: &mut usize,
     warnings: &mut Vec<ExpressionWarning>,
     at: &mut usize,
-) -> Result<(), BudgetExceeded> {
+) -> Result<(), Stop> {
     let config = CompileConfig::default();
     let pgvk = params_gvk(policy);
     let params = if pgvk.is_empty() {
@@ -515,7 +600,7 @@ fn check_into(
         Some(decl_type(resolver, &pgvk, PARAMS_IDENTITY, budget)?.unwrap_or(CelType::Dyn))
     };
     let mut envs: Vec<(Gvk, CompileEnv)> = Vec::new();
-    for gvk in types_to_check(resolver, policy) {
+    for gvk in types_to_check(resolver, policy, budget)? {
         let Some(object) = decl_type(resolver, &gvk, OBJECT_IDENTITY, budget)? else {
             continue;
         };
@@ -524,31 +609,49 @@ fn check_into(
     }
     for (i, (field_ref, expr)) in expression_fields(policy).enumerate() {
         *at = i;
-        let warning = check_expression(&envs, expr, &config, budget)?;
+        let warning = check_expression(&envs, expr, &config, budget, *out_left)?;
         if !warning.is_empty() {
-            warnings.push(ExpressionWarning { field_ref, warning });
+            let w = ExpressionWarning { field_ref, warning };
+            *out_left = out_left
+                .checked_sub(warning_bytes(&w))
+                .ok_or(Stop::Output)?;
+            warnings.push(w);
         }
     }
     Ok(())
 }
 
-/// Upstream `CheckExpression` + `TypeCheckingResults.String()`.
+/// Upstream `CheckExpression` + `TypeCheckingResults.String()`, rendered
+/// only while it stays within `out_left` bytes.
 fn check_expression(
     envs: &[(Gvk, CompileEnv)],
     expr: &str,
     config: &CompileConfig,
     budget: &mut u64,
-) -> Result<String, BudgetExceeded> {
+    out_left: usize,
+) -> Result<String, Stop> {
     let mut results: Vec<String> = Vec::new();
+    // Bytes of `results` once joined.
+    let mut used = 0usize;
     for (gvk, env) in envs {
         charge(budget, source_units(expr))?;
-        match check_diagnostics(expr, env, config) {
-            Ok(d) if d.is_empty() => {}
-            Ok(d) => results.push(format!("{gvk}: {}\n", d.to_celgo_string())),
+        let rendered = match check_diagnostics(expr, env, config) {
+            Ok(d) if d.is_empty() => continue,
+            Ok(d) => {
+                let prefix = format!("{gvk}: ");
+                let room = out_left.saturating_sub(used.saturating_add(prefix.len() + 2));
+                let issues = d.to_celgo_string_within(room).ok_or(Stop::Output)?;
+                format!("{prefix}{issues}\n")
+            }
             // A policy whose expression does not parse fails API validation;
             // should one be stored anyway, report the parse error.
-            Err(e) => results.push(format!("{gvk}: ERROR: <input>:1:1: {}\n", e.message())),
+            Err(e) => format!("{gvk}: ERROR: <input>:1:1: {}\n", e.message()),
+        };
+        used = used.saturating_add(rendered.len() + 1);
+        if used > out_left {
+            return Err(Stop::Output);
         }
+        results.push(rendered);
     }
     Ok(results.join("\n"))
 }
@@ -598,6 +701,12 @@ mod tests {
                 _ => None,
             })
         }
+    }
+
+    /// [`types_to_check`] of `p` on [`Fake`] with an unlimited budget.
+    fn kinds(p: &ValidatingAdmissionPolicy) -> Vec<Gvk> {
+        let mut unbounded = u64::MAX;
+        types_to_check(&Fake, p, &mut unbounded).unwrap()
     }
 
     /// A served kind whose declaration costs `cost` units to build.
@@ -654,6 +763,9 @@ mod tests {
     }
 
     const DEPLOYMENTS: (&str, &str, &str) = ("apps", "v1", "deployments");
+
+    /// Discovery work of one rule naming one group, version and resource.
+    const DISCOVERY: u64 = DISCOVERY_ATTEMPT_UNITS + 4;
 
     #[test]
     fn upstream_controller_cases() {
@@ -725,15 +837,15 @@ mod tests {
             &[("*", "v1", "deployments")],
             &[("object.spec.replicas > '1'", "")],
         );
-        assert!(types_to_check(&Fake, &p).is_empty());
+        assert!(kinds(&p).is_empty());
         let p = policy(&[("apps", "v1", "deployments/status")], &[]);
-        assert!(types_to_check(&Fake, &p).is_empty());
+        assert!(kinds(&p).is_empty());
     }
 
     #[test]
     fn at_most_ten_kinds_per_rule() {
         let p = policy(&[("example.com", "v1", "w")], &[]);
-        let kinds = types_to_check(&Fake, &p);
+        let kinds = kinds(&p);
         assert_eq!(kinds.len(), MAX_TYPES_TO_CHECK);
         assert!(kinds.windows(2).all(|w| w[0] < w[1]));
     }
@@ -857,14 +969,14 @@ mod tests {
         );
         // Resolution alone exceeds the budget: the first expression.
         for _ in 0..2 {
-            let w = check_policy_within(&Costly(1_000), &p, 999);
+            let w = check_policy_within(&Costly(1_000), &p, DISCOVERY + 999, usize::MAX);
             assert_eq!(w.len(), 1);
             assert_eq!(w[0].field_ref, "spec.validations[0].expression");
             assert_eq!(w[0].warning, budget_warning());
         }
         // Resolution fits; the budget runs out at the second expression
         // (27 and 25 units): the first one's warning is kept.
-        let w = check_policy_within(&Costly(1_000), &p, 1_000 + 27 + 10);
+        let w = check_policy_within(&Costly(1_000), &p, DISCOVERY + 1_000 + 27 + 10, usize::MAX);
         let got: Vec<&str> = w.iter().map(|w| w.field_ref.as_str()).collect();
         assert_eq!(
             got,
@@ -920,7 +1032,7 @@ mod tests {
         let p = policy(&[DEPLOYMENTS], &[("object.metadata == null", "")]);
         // 64 levels of 64-byte names: the names alone total over 8000 units.
         for _ in 0..2 {
-            let w = check_policy_within(&Deep(64, 64), &p, 5_000);
+            let w = check_policy_within(&Deep(64, 64), &p, 5_000, usize::MAX);
             assert_eq!(w.len(), 1);
             assert_eq!(w[0].field_ref, "spec.validations[0].expression");
             assert_eq!(w[0].warning, budget_warning());
@@ -930,5 +1042,89 @@ mod tests {
         let w = check_policy(&Deep(64, 64), &p);
         assert_eq!(w.len(), 1);
         assert!(w[0].warning.contains("undefined field 'metadata'"), "{w:?}");
+    }
+
+    /// A served API where no lookup resolves; counts the lookups.
+    struct CountingMisses(std::sync::atomic::AtomicUsize);
+
+    impl PolicySchemaResolver for CountingMisses {
+        fn kinds_for(&self, _group: &str, _version: &str, _resource: &str) -> Vec<Gvk> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Vec::new()
+        }
+
+        fn decl_type(
+            &self,
+            _gvk: &Gvk,
+            _budget: &mut u64,
+        ) -> Result<Option<CelType>, BudgetExceeded> {
+            Ok(None)
+        }
+    }
+
+    /// RC16FB-03-E: kind discovery is charged before every lookup, misses
+    /// included, so a rule whose 100 x 100 x 100 group x version x resource
+    /// product resolves nothing stops at the budget (deterministically, with
+    /// the limit warning) instead of a million lookups; a policy with a
+    /// served kind is checked in full as before.
+    #[test]
+    fn rc17_fb03e_discovery_is_charged_misses_included() {
+        let names = |prefix: &str| (0..100).map(|i| format!("{prefix}{i:03}")).collect();
+        let mut p = policy(&[DEPLOYMENTS], &[("object.spec.replicas > '1'", "")]);
+        if let Some(mc) = p.spec.match_constraints.as_deref_mut() {
+            let rule = &mut mc.resource_rules[0].rule_with_operations.rule;
+            rule.api_groups = names("g");
+            rule.api_versions = names("v");
+            rule.resources = names("r");
+        }
+        let max_lookups = usize::try_from(TYPE_CHECK_BUDGET / DISCOVERY_ATTEMPT_UNITS).unwrap();
+        for _ in 0..2 {
+            let resolver = CountingMisses(std::sync::atomic::AtomicUsize::new(0));
+            let w = check_policy(&resolver, &p);
+            let lookups = resolver.0.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(lookups <= max_lookups, "{lookups} lookups");
+            assert!(lookups + 2 >= max_lookups, "{lookups} lookups");
+            assert_eq!(w.len(), 1);
+            assert_eq!(w[0].field_ref, "spec.validations[0].expression");
+            assert_eq!(w[0].warning, budget_warning());
+        }
+        let served = policy(&[DEPLOYMENTS], &[("object.spec.replicas > '1'", "")]);
+        let w = check_policy(&Fake, &served);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].warning.contains("'_>_' applied to '(int, string)'"));
+    }
+
+    /// RC16FB-03-F: a policy whose typed diagnostics would render far past
+    /// its output allowance is reported within it: whole warnings for the
+    /// expressions that fit, then [`output_warning`] at the first one that
+    /// does not; the same every time, and every reported warning is the one
+    /// an unbounded check renders.
+    #[test]
+    fn rc17_fb03f_output_is_bounded() {
+        let literal = "x".repeat(500);
+        let expr = (0..8)
+            .map(|_| format!("object.spec.replicas > '{literal}'"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        let exprs: Vec<(&str, &str)> = (0..20).map(|_| (expr.as_str(), "")).collect();
+        let p = policy(&[DEPLOYMENTS], &exprs);
+        let full = check_policy(&Fake, &p);
+        assert_eq!(full.len(), 20);
+        let one = warning_bytes(&full[0]);
+        assert!(one > 20_000, "{one}");
+        let allowance = OUTPUT_RESERVE_BYTES + 3 * one + one / 2;
+        for _ in 0..2 {
+            let w = check_policy_within(&Fake, &p, TYPE_CHECK_BUDGET, allowance);
+            assert_eq!(w.len(), 4, "three whole warnings and the output warning");
+            assert_eq!(w[..3], full[..3]);
+            assert_eq!(w[3].field_ref, "spec.validations[3].expression");
+            assert_eq!(w[3].warning, output_warning());
+            assert!(w.iter().map(warning_bytes).sum::<usize>() <= allowance);
+        }
+        // Nothing fits: the output warning alone, at the first expression.
+        let w = check_policy_within(&Fake, &p, TYPE_CHECK_BUDGET, 0);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].field_ref, "spec.validations[0].expression");
+        assert_eq!(w[0].warning, output_warning());
     }
 }

@@ -16,13 +16,18 @@
 //!    at `{}`; once the CRD's schema is served, the takeover's re-list does
 //!    not rewrite it at the same generation (RC16FB-03-D, upstream
 //!    `controller.go:147-154`): its `resourceVersion` and the new holder's
-//!    status writes for it, captured before the handover, are unchanged.
+//!    status writes for it, captured before the handover, are unchanged;
+//! 4. a storable policy whose warnings would render to megabytes is
+//!    observed by the new term with a visibly incomplete result (one fenced
+//!    status write, no retried oversized write), and a later edit
+//!    reconciles (RC16FB-03-F).
 
 use super::ha_coredns::{boot, hand_over, leading};
 use super::*;
 use crate::rc17_csr_vap::{
-    Api, CONFUSED_WARNING, check_authenticates, check_client_cert, create_policy_for,
-    create_widget_crd, issue_client_cert, observed, set_expression, status_writes, type_checking,
+    Api, CONFUSED_WARNING, check_authenticates, check_client_cert, check_incomplete,
+    create_policy_for, create_policy_with, create_widget_crd, heavy_validations, issue_client_cert,
+    observed, set_expression, status_writes, type_checking,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -110,6 +115,25 @@ async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_ta
         before + 1,
         "generation 2 is observed by the new controller term"
     );
+
+    // 4. Warnings past the object size limit: stored incomplete, then an
+    // edit reconciles.
+    create_policy_with(
+        &api(first),
+        "rc17-ha-heavy",
+        ("apps", "v1", "deployments"),
+        heavy_validations(),
+    )
+    .await;
+    let v = observed(&api(first), "rc17-ha-heavy", 1).await;
+    check_incomplete(&v);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(status_writes(hs[follower].audit(), "rc17-ha-heavy"), 1);
+    let generation = set_expression(&api(first), "rc17-ha-heavy", "object.spec.replicas > 1").await;
+    assert_eq!(generation, 2);
+    let v = observed(&api(follower), "rc17-ha-heavy", 2).await;
+    assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
+    assert_eq!(status_writes(hs[follower].audit(), "rc17-ha-heavy"), 2);
 
     for h in hs {
         h.shutdown().await.unwrap();
