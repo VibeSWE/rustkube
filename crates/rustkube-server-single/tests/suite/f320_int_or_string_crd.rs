@@ -856,8 +856,17 @@ async fn f320_r3_persisted_field_rule_with_allof_rule() {
     let deep = stored_crd("deeperrules", "DeeperRule", &deeper, &valid_schema());
     let log_mark = rustkube_server_single::log::cursor();
     let refused = [
-        ("deeperrules", storage_bytes(&deep), "forbidden inside"),
-        ("wrapperrules", storage_bytes(&never), "pair wrapper"),
+        // R5-5: the report names the field and a fixed reason only.
+        (
+            "deeperrules",
+            storage_bytes(&deep),
+            "properties.p.allOf[0].allOf[0]",
+        ),
+        (
+            "wrapperrules",
+            storage_bytes(&never),
+            "properties.p.allOf[0]",
+        ),
     ];
     for (plural, bytes, _) in &refused {
         seed(&handle, &format!("{plural}.{LEGACY_GROUP}"), bytes.clone()).await;
