@@ -8,8 +8,9 @@
 //!   RustKube), both with `Retain`, preserving `uid`, `claimRef`, `nodeAffinity`,
 //!   `capacity`, `accessModes` and `status`. RC16FA-11: an adopted volume is
 //!   never exported as `DirectoryOrCreate` (K3s's kubelet would create an empty
-//!   directory in place of missing data) nor with `Delete`, and only with a
-//!   hostname node affinity naming the node that holds it.
+//!   directory in place of missing data) nor with `Delete`; either form only
+//!   with a hostname node affinity naming the one node that holds it
+//!   (RC16FA-11-C: a missing or ambiguous pin refuses the export).
 //! * `PersistentVolume`: stored `rancher.io/local-path` `hostPath` / `local`
 //!   PVs (RC16FA-11-A, identified exactly as adoption identifies them: the
 //!   `rancher.io/local-path` provisioner annotation or the `local-path`
@@ -62,8 +63,7 @@ pub struct ConvertedLocalPv {
     pub target_kind: String,
     /// Host directory path preserved on the node.
     pub path: String,
-    /// The single node the PV's affinity pins it to (empty: an unpinned
-    /// RustKube-provisioned volume).
+    /// The single node the PV's affinity pins it to.
     pub node: String,
     /// `true` for a stored `rancher.io/local-path` `hostPath`/`local` PV
     /// (served by adoption, never rewritten to CSI in storage); `false` for a
@@ -142,14 +142,16 @@ pub(crate) fn export_hpa(raw: &[u8]) -> Result<(Vec<u8>, ObjectMeta, bool), Stri
 
 /// Converts a `local.csi.rustkube.io` PV back to upstream K3s volume identity:
 /// - `origin == "local-path"` -> `hostPath` of type `Directory`
-///   (`rancher.io/local-path`, `reclaimPolicy: Retain`; refused without a
-///   hostname node affinity): a missing directory fails the mount on K3s
-///   instead of being created empty (RC16FA-11)
+///   (`rancher.io/local-path`, `reclaimPolicy: Retain`): a missing directory
+///   fails the mount on K3s instead of being created empty (RC16FA-11)
 /// - provisioned on RustKube -> `local` PV (`reclaimPolicy: Retain`), preserving
 ///   `nodeAffinity`, `claimRef`, `uid`, `capacity`, `accessModes`, `status`,
 ///   and (F-036) stamped with `rustkube.io/exported-local-pv: "<node>:<path>"`
-///   plus `rustkube.io/exported-local-pv-uid` when it has a hostname node
-///   affinity and a uid, so a re-cutover can restore it.
+///   plus `rustkube.io/exported-local-pv-uid` when it has a uid, so a
+///   re-cutover can restore it.
+///
+/// Both forms are refused unless the affinity pins exactly one node
+/// (RC16FA-11-B / 11-C).
 ///
 /// Stored `rancher.io/local-path` PVs go through the RC16FA-11-A guard (see
 /// the module docs); all other PVs (incl. SeaweedFS CSI and unrelated
@@ -193,12 +195,9 @@ pub(crate) fn export_pv(
         .is_some_and(|v| v == "local-path");
     let pinned = pinned_node(&pv, is_adopted, path)?;
 
-    // F-036: only a PV pinned to one node with a uid can carry a verifiable
-    // marker; any other RustKube-provisioned PV exports unmarked.
-    let export_node = pinned
-        .as_ref()
-        .filter(|_| !pv.metadata.uid.is_empty())
-        .cloned();
+    // F-036: only a PV with a uid can carry a verifiable marker (every one
+    // exported is pinned to one node); one without exports unmarked.
+    let export_node = Some(pinned.clone()).filter(|_| !pv.metadata.uid.is_empty());
 
     let mut json_buf = Vec::new();
     rk_wire::encode_json(&pv, &mut json_buf).map_err(|e| format!("PV JSON encode: {e}"))?;
@@ -277,7 +276,7 @@ pub(crate) fn export_pv(
         uid: pv.metadata.uid.clone(),
         target_kind: target_kind.to_owned(),
         path: path.to_owned(),
-        node: pinned.unwrap_or_default(),
+        node: pinned,
         rancher: false,
     };
     self_checked(out, info)
@@ -293,33 +292,34 @@ fn self_checked(
     Ok((out, back.metadata, Some(info)))
 }
 
-/// The single node a `local.csi.rustkube.io` PV is pinned to, if any.
+/// The single node a `local.csi.rustkube.io` PV is pinned to.
 ///
-/// RC16FA-11: an adopted directory lives on exactly one node; without a
+/// RC16FA-11: a node-local directory lives on exactly one node; without a
 /// hostname affinity K3s could mount the PV on any node, where the data is
 /// not. RC16FA-11-B: the affinity must pin exactly one node, and a
-/// local-path directory name must name this PV and its claim.
+/// local-path directory name must name this PV and its claim. RC16FA-11-C:
+/// this holds for every built-in CSI volume converted to a node-local path
+/// (adopted or provisioned, whatever its origin), never only adopted ones.
 ///
 /// # Errors
-/// Why an adopted PV cannot be rolled back.
-fn pinned_node(
-    pv: &PersistentVolume,
-    is_adopted: bool,
-    path: &str,
-) -> Result<Option<String>, String> {
-    let pinned = single_hostname_node(pv);
-    if !is_adopted {
-        return Ok(pinned.ok());
-    }
-    let node = pinned.map_err(|why| {
+/// Why the PV cannot be rolled back.
+fn pinned_node(pv: &PersistentVolume, is_adopted: bool, path: &str) -> Result<String, String> {
+    let node = single_hostname_node(pv).map_err(|why| {
+        let target = if is_adopted {
+            "a hostPath"
+        } else {
+            "a local volume"
+        };
         format!(
-            "adopted local.csi.rustkube.io PV `{}` {why}: refusing to export it as a hostPath \
-             K3s could mount on a node without its data",
+            "local.csi.rustkube.io PV `{}` {why}: refusing to export it as {target} K3s could \
+             mount on a node without its data",
             pv.metadata.name
         )
     })?;
-    check_local_path_identity(pv, path)?;
-    Ok(Some(node))
+    if is_adopted {
+        check_local_path_identity(pv, path)?;
+    }
+    Ok(node)
 }
 
 /// The one node `pv`'s required node affinity pins it to (RC16FA-11-B).
