@@ -94,72 +94,7 @@ impl SchemaType {
     }
 }
 
-/// Recognized OpenAPI v3 `format` values in `rk-schema`.
-///
-/// Aligns with upstream Kubernetes `apiextensions-apiserver` `supportedFormats`:
-/// string formats (`byte`, `date`, `date-time`, `uuid`, `ipv4`, `ipv6`, `cidr`, `uri`,
-/// `email`, `duration`, `password`) are validated when applicable, while numeric formats
-/// (`int32`, `int64`, `float`, `double`) are stripped/informational per upstream CRD admission.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub enum FormatKind {
-    /// 32-bit signed integer hint (`int32`; informational per upstream CRD validation).
-    Int32,
-    /// 64-bit signed integer hint (`int64`; informational per upstream CRD validation).
-    Int64,
-    /// 32-bit IEEE-754 float hint (`float`; informational per upstream CRD validation).
-    Float,
-    /// 64-bit IEEE-754 float hint (`double`; informational per upstream CRD validation).
-    Double,
-    /// Standard RFC 4648 base64-encoded bytes (`byte`).
-    Byte,
-    /// RFC 3339 full-date `YYYY-MM-DD` (`date`).
-    Date,
-    /// RFC 3339 date-time with uppercase `T`/`Z` (`date-time`).
-    DateTime,
-    /// Informational password hint (`password`).
-    Password,
-    /// RFC 4122 UUID (`uuid`).
-    Uuid,
-    /// IPv4 address (`ipv4`).
-    Ipv4,
-    /// IPv6 address (`ipv6`).
-    Ipv6,
-    /// IPv4 or IPv6 CIDR block (`cidr`).
-    Cidr,
-    /// RFC 3986 URI (`uri`).
-    Uri,
-    /// Email address (`email`).
-    Email,
-    /// Go / ISO-8601 duration (`duration`).
-    Duration,
-    /// Unknown/custom format (accepted per OpenAPI v3 spec).
-    Other,
-}
-
-impl FormatKind {
-    /// Parses an OpenAPI v3 `format` string.
-    #[must_use]
-    pub fn parse(s: &str) -> Self {
-        match s {
-            "int32" => Self::Int32,
-            "int64" => Self::Int64,
-            "float" => Self::Float,
-            "double" => Self::Double,
-            "byte" => Self::Byte,
-            "date" => Self::Date,
-            "date-time" => Self::DateTime,
-            "password" => Self::Password,
-            "uuid" => Self::Uuid,
-            "ipv4" => Self::Ipv4,
-            "ipv6" => Self::Ipv6,
-            "cidr" => Self::Cidr,
-            "uri" => Self::Uri,
-            "email" => Self::Email,
-            "duration" => Self::Duration,
-            _ => Self::Other,
-        }
-    }
-}
+pub use crate::formats::FormatKind;
 
 /// Compiled `additionalProperties` mode.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -211,6 +146,9 @@ pub(crate) struct SchemaProp {
 pub struct SchemaNode {
     pub(crate) schema_type: Option<SchemaType>,
     pub(crate) format: Option<FormatKind>,
+    /// [`CompiledSchema::strings`] index of the `format` as written, kept for
+    /// string formats upstream validates (its error quotes that spelling).
+    pub(crate) format_name_idx: Option<u32>,
     pub(crate) flags: u16,
     pub(crate) list_type: Option<ListType>,
     pub(crate) map_type: Option<MapType>,
@@ -598,6 +536,12 @@ impl Compiler {
         let node_id = self.push_placeholder_node(path)?;
 
         let format = props.format.as_deref().map(FormatKind::parse);
+        let format_name_idx = match (props.format.as_deref(), format) {
+            (Some(name), Some(kind)) if kind.is_string_format() => {
+                Some(self.intern_string(name, path)?)
+            }
+            _ => None,
+        };
         let flags = build_flags(props, ctx);
 
         let compiled_props = self.compile_properties(props, path, ctx)?;
@@ -636,6 +580,7 @@ impl Compiler {
             *slot = SchemaNode {
                 schema_type,
                 format,
+                format_name_idx,
                 flags,
                 list_type: props.x_kubernetes_list_type,
                 map_type: props.x_kubernetes_map_type,
@@ -667,6 +612,7 @@ impl Compiler {
         self.schema.nodes.push(SchemaNode {
             schema_type: None,
             format: None,
+            format_name_idx: None,
             flags: 0,
             list_type: None,
             map_type: None,
