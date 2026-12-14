@@ -78,7 +78,8 @@ pub(crate) fn cleanup_dir(
 /// Creates the global dir + staging path and records the stage intent
 /// *before* `NodeStageVolume` (stage state only: no owners, rc17 audit2 r8
 /// S1). A `complete` record of the same volume is kept as it is; any other
-/// is replaced by the intent. Every path (fresh journal *or* a retry reusing an
+/// is replaced by the intent, keeping its sticky mount requirement. A
+/// record naming another volume is refused (held). Every path (fresh journal *or* a retry reusing an
 /// existing one, rewritten or not) `fsync`s the global dir and its whole
 /// ancestor chain through `dirs` before returning (zero cache, see
 /// [`DurableDirs`]), so neither a failed `fsync` of an earlier attempt nor
@@ -97,11 +98,14 @@ pub(crate) fn prepare_stage(
     let dir = paths.root().join(&rel);
     let update = match VolData::load(&dir)? {
         Some(existing) => {
+            check_record_identity(&dir, &existing, journal)?;
             if existing.state == JournalState::Complete {
                 // Rewritten only to drop an inherited owner list.
                 (!existing.consumers.is_empty()).then_some(existing)
             } else {
-                Some(journal.clone())
+                let mut j = journal.clone();
+                j.stage_mount_required |= existing.stage_mount_required;
+                Some(j)
             }
         }
         None => Some(journal.clone()),
@@ -110,6 +114,33 @@ pub(crate) fn prepare_stage(
         Some(j) => j.store_durable(&dir, paths.root(), dirs),
         None => dirs.sync_chain(&dir, paths.root()),
     }
+}
+
+/// Refuses a global record whose identity (driver, volume handle, and the
+/// PV when both name one) is not `want`'s (rc17 audit2 r8 S1): the stage
+/// is held and reported, never adopted for another PV.
+pub(crate) fn check_record_identity(dir: &Path, have: &VolData, want: &VolData) -> Result<()> {
+    let pv_differs =
+        !have.pv_name.is_empty() && !want.pv_name.is_empty() && have.pv_name != want.pv_name;
+    if have.driver_name != want.driver_name
+        || have.volume_handle != want.volume_handle
+        || pv_differs
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidSpec,
+            format!(
+                "the global stage record in {} names {}^{} (PV {:?}), not {}^{} (PV {:?}): held",
+                dir.display(),
+                have.driver_name,
+                have.volume_handle,
+                have.pv_name,
+                want.driver_name,
+                want.volume_handle,
+                want.pv_name
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Records completion (or teardown intent) in a journal directory.
@@ -122,10 +153,15 @@ pub(crate) fn set_journal_complete(dir: &Path) -> Result<()> {
     VolData::set_complete(dir)
 }
 
-/// Records a completed stage and whether its staging path is a mount
-/// point ([`VolData::set_stage_complete`]; the record must exist).
-pub(crate) fn set_stage_complete(dir: &Path, mounted: bool) -> Result<()> {
-    VolData::set_stage_complete(dir, mounted)
+/// Records a completed stage, whether its staging path is a mount point
+/// and its root generation ([`VolData::set_stage_complete`]; the record
+/// must exist).
+pub(crate) fn set_stage_complete(
+    dir: &Path,
+    mounted: bool,
+    generation: Option<crate::journal::StageGeneration>,
+) -> Result<()> {
+    VolData::set_stage_complete(dir, mounted, generation)
 }
 
 /// Removes the global dir after a successful unstage.
