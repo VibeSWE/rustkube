@@ -254,23 +254,29 @@ impl<'a> Db<'a> {
 /// SQLite WAL checksum over `data` (8-byte chunks) continuing from `s`.
 fn wal_cksum(data: &[u8], big_endian: bool, mut s: (u32, u32)) -> (u32, u32) {
     for c in data.chunks_exact(8) {
-        let w = |o: usize| {
-            let b = [
-                c.get(o).copied().unwrap_or(0),
-                c.get(o + 1).copied().unwrap_or(0),
-                c.get(o + 2).copied().unwrap_or(0),
-                c.get(o + 3).copied().unwrap_or(0),
-            ];
-            if big_endian {
-                u32::from_be_bytes(b)
-            } else {
-                u32::from_le_bytes(b)
-            }
-        };
-        s.0 = s.0.wrapping_add(w(0)).wrapping_add(s.1);
-        s.1 = s.1.wrapping_add(w(4)).wrapping_add(s.0);
+        let (x0, x1) = cksum_words(c, big_endian);
+        s.0 = s.0.wrapping_add(x0).wrapping_add(s.1);
+        s.1 = s.1.wrapping_add(x1).wrapping_add(s.0);
     }
     s
+}
+
+/// The two 32-bit words of one 8-byte checksum step, in the WAL's checksum byte order.
+fn cksum_words(c: &[u8], big_endian: bool) -> (u32, u32) {
+    let w = |o: usize| {
+        let b = [
+            c.get(o).copied().unwrap_or(0),
+            c.get(o + 1).copied().unwrap_or(0),
+            c.get(o + 2).copied().unwrap_or(0),
+            c.get(o + 3).copied().unwrap_or(0),
+        ];
+        if big_endian {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        }
+    };
+    (w(0), w(4))
 }
 
 /// The committed state a WAL sidecar adds to its database.
@@ -313,6 +319,21 @@ impl Frame<'_> {
             big,
             wal_cksum(self.header.get(..8).unwrap_or_default(), big, prev),
         )
+    }
+
+    /// The `(page number, commit size)` header words (checksum byte order) that would
+    /// make this frame's page and stored checksum verify after `prev`: the checksum
+    /// recurrence is run backwards over the page from the stored value (each step is
+    /// invertible), which leaves the state right after the two header words.
+    fn implied_header(&self, big: bool, prev: (u32, u32)) -> (u32, u32) {
+        let mut s = self.stored;
+        for c in self.data.chunks_exact(8).rev() {
+            let (x0, x1) = cksum_words(c, big);
+            let s1 = s.1.wrapping_sub(x1).wrapping_sub(s.0);
+            s = (s.0.wrapping_sub(x0).wrapping_sub(s1), s1);
+        }
+        let pgno = s.0.wrapping_sub(prev.0).wrapping_sub(prev.1);
+        (pgno, s.1.wrapping_sub(prev.1).wrapping_sub(s.0))
     }
 
     /// Whether this frame belongs to the generation `salts` and verifies after `prev`.
@@ -380,16 +401,28 @@ fn wal_header(wal: &[u8], page_size: usize) -> Result<WalHeader, Error> {
 }
 
 /// After the checksum chain broke at byte offset `bad` (frame number `frame_no`, `sum`
-/// the running checksum before it): accepts only what SQLite's own recovery discards
-/// and nothing else could have produced (RC16FA-03-A). The breaking frame may be an
-/// unfinished write of a non-commit frame of the current generation, or a leftover
-/// from an older generation (an earlier `salt-1`, as a WAL restart writes) that does
-/// not continue the current chain. Refused, as ambiguous damage that may hide
-/// committed writes: a complete commit frame of the current generation that fails its
-/// checksum; a frame whose salts are damaged (it still verifies against the current
-/// chain, or keeps `salt-1` with another `salt-2`); and any complete frame after the
-/// break that carries the current salts (so a damaged checksum of a penultimate frame
-/// cannot hide the commit after it) or continues the recomputed current chain.
+/// the running checksum before it), RC16FA-03-A.
+///
+/// SQLite's own recovery (`walIndexRecover`, src/wal.c:1496-1497 in 3.46.1) stops at
+/// the first frame that fails `walDecodeFrame` (salts, page number, checksum:
+/// wal.c:1007-1030) and keeps the last commit before it (wal.c:1502-1504), so K3s
+/// restarted on these files would serve exactly that older state. Import refuses
+/// wherever the WAL itself shows that a committed transaction would vanish:
+///
+/// * any complete frame after the break that carries the current salts or continues
+///   the recomputed chain (interior damage, e.g. a damaged penultimate checksum);
+/// * a complete current-generation commit frame that fails its checksum;
+/// * a current-generation frame with commit size 0 whose page and stored checksum,
+///   run backwards ([`Frame::implied_header`]), imply its own page number with a
+///   nonzero commit size: only the commit word was damaged;
+/// * other salts that do not prove an earlier generation: a restart increments salt-1
+///   and draws a new salt-2 (wal.c:2143-2146), so both must differ, salt-1 must be
+///   lower, the header must have restarted (checkpoint sequence > 0; a fresh header
+///   draws random salts, wal.c:4049), and the frame must not continue this chain.
+///
+/// What remains accepted is what SQLite discards and nothing in the WAL contradicts:
+/// a partial trailing frame, an unfinished non-commit frame, and leftovers of an
+/// earlier generation.
 fn check_tail(
     wal: &[u8],
     page_size: usize,
@@ -420,15 +453,41 @@ fn check_tail(
         chain = next;
         j += frame_len;
     }
-    if b.salts == salts && b.commit != 0 {
-        return Err(wal_corrupt(format!(
-            "frame {frame_no} is a complete commit frame of the current WAL generation that \
-             fails its checksum (damage after commit cannot be told from a torn write)"
-        )));
+    if b.salts == salts {
+        if b.commit != 0 {
+            return Err(wal_corrupt(format!(
+                "frame {frame_no} is a complete commit frame of the current WAL generation that \
+                 fails its checksum (damage after commit cannot be told from a torn write)"
+            )));
+        }
+        // RC16FA-03-A: a zero commit size is only the frame's own, unchecked word. If the
+        // page and stored checksum imply exactly this page number with a nonzero commit
+        // size, only the commit word was damaged: a committed transaction would vanish.
+        let (pgno, commit) = b.implied_header(big, sum);
+        let own_pgno = cksum_words(b.header, big).0;
+        if pgno == own_pgno && commit != 0 {
+            return Err(wal_corrupt(format!(
+                "frame {frame_no} fails its checksum only through its commit-size word: its \
+                 page and checksum are those of a commit frame (damage after commit)"
+            )));
+        }
+        return Ok(());
     }
-    if b.salts != salts && (recomputed == b.stored || b.salts.0 == salts.0) {
+    // An earlier generation: a WAL restart increments salt-1 and draws a new salt-2
+    // (SQLite `walRestartHdr`), so a leftover frame has both salts different, salt-1
+    // lower (by the number of restarts since), and only a header that has restarted
+    // (checkpoint sequence above 0) can have leftovers of another generation.
+    let restarts = salts.0.wrapping_sub(b.salts.0);
+    let checkpoint_seq = be32(wal, 12).unwrap_or(0);
+    if b.salts.1 == salts.1
+        || restarts == 0
+        || restarts >= 1 << 31
+        || checkpoint_seq == 0
+        || recomputed == b.stored
+    {
         return Err(wal_corrupt(format!(
-            "frame {frame_no} has damaged salts (it belongs to the current WAL generation)"
+            "frame {frame_no} has other salts that do not prove an earlier WAL generation \
+             (damaged salts, or a header that never restarted)"
         )));
     }
     Ok(())

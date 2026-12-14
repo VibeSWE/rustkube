@@ -9,11 +9,16 @@
 //! revisions above the bundle's head (the highest item or `List` collection
 //! revision), in input order. A malformed revision, an unfinished `List` page or an
 //! empty stream is refused, never imported as a complete keyspace.
+//!
+//! RC16FA-04-A: documents are parsed with [`Strict`], which refuses a duplicate key
+//! anywhere (a second `continue` or `resourceVersion` must not silently replace the
+//! first), and a `List` envelope is validated before its `items` are looked at.
 
 use std::collections::BTreeMap;
 
 use rk_apiserver::registry::{self, ResourceDef};
-use serde_json::Value;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
 
 use super::source::{Format, Source, SourceKv, SourceReject};
 use super::{Error, ErrorKind};
@@ -88,14 +93,92 @@ struct Items {
 /// without any document or object, on an unfinished `List` page (non-empty
 /// `metadata.continue` or a positive `metadata.remainingItemCount`), on a malformed
 /// list or item `resourceVersion`, and on an item newer than its `List`'s snapshot.
+/// A JSON value parsed like [`Value`], except that an object with a repeated key is an
+/// error instead of keeping the last occurrence.
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(StrictVisitor)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = Strict;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Strict, E> {
+        Ok(Strict(Value::Bool(v)))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Strict, E> {
+        Ok(Strict(Value::Number(v.into())))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Strict, E> {
+        Ok(Strict(Value::Number(v.into())))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Strict, E> {
+        Number::from_f64(v)
+            .map(|n| Strict(Value::Number(n)))
+            .ok_or_else(|| E::custom("a non-finite number"))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Strict, E> {
+        Ok(Strict(Value::String(v.to_owned())))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Strict, E> {
+        Ok(Strict(Value::String(v)))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Strict, E> {
+        Ok(Strict(Value::Null))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Strict, E> {
+        Ok(Strict(Value::Null))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Strict, A::Error> {
+        let mut v = Vec::new();
+        while let Some(Strict(x)) = seq.next_element()? {
+            v.push(x);
+        }
+        Ok(Strict(Value::Array(v)))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Strict, A::Error> {
+        let mut m = Map::new();
+        while let Some(k) = map.next_key::<String>()? {
+            if m.contains_key(&k) {
+                return Err(de::Error::custom(format!(
+                    "duplicate key `{k}` in one object (refused: one of the values would \
+                     be silently dropped)"
+                )));
+            }
+            let Strict(v) = map.next_value()?;
+            m.insert(k, v);
+        }
+        Ok(Strict(Value::Object(m)))
+    }
+}
+
 fn items(data: &[u8]) -> Result<Items, Error> {
     let mut out = Items {
         items: Vec::new(),
         collection_rv: 0,
     };
     let mut docs = 0usize;
-    for doc in serde_json::Deserializer::from_slice(data).into_iter::<Value>() {
-        let doc = doc.map_err(|e| Error::new(ErrorKind::Corrupt, format!("JSON bundle: {e}")))?;
+    for doc in serde_json::Deserializer::from_slice(data).into_iter::<Strict>() {
+        let Strict(doc) =
+            doc.map_err(|e| Error::new(ErrorKind::Corrupt, format!("JSON bundle: {e}")))?;
         docs += 1;
         flatten(doc, &mut out, 0)?;
     }
@@ -153,6 +236,22 @@ fn check_list(o: &serde_json::Map<String, Value>) -> Result<Option<u64>, Error> 
     parse_rv(&wrapped, &|| format!("{kind} metadata"))
 }
 
+/// Whether `o` is a `List` envelope rather than an object: its kind ends in `List` and
+/// it has an `items` field (of any value) or no `metadata.name` (every stored object
+/// has one; a list never does).
+fn is_list_envelope(o: &Map<String, Value>) -> bool {
+    let kind_list = o
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.ends_with("List"));
+    let named = o
+        .get("metadata")
+        .and_then(|m| m.get("name"))
+        .and_then(Value::as_str)
+        .is_some_and(|n| !n.is_empty());
+    kind_list && (o.contains_key("items") || !named)
+}
+
 fn flatten(doc: Value, out: &mut Items, depth: usize) -> Result<(), Error> {
     if depth > 4 {
         return Err(Error::new(
@@ -166,36 +265,39 @@ fn flatten(doc: Value, out: &mut Items, depth: usize) -> Result<(), Error> {
                 flatten(d, out, depth + 1)?;
             }
         }
-        Value::Object(mut o) => match o.remove("items") {
-            Some(Value::Array(a))
-                if o.get("kind")
-                    .and_then(Value::as_str)
-                    .is_some_and(|k| k.ends_with("List")) =>
-            {
-                let list_rv = check_list(&o)?;
+        Value::Object(mut o) if is_list_envelope(&o) => {
+            // The envelope's metadata first, whatever `items` holds (RC16FA-04-A).
+            let list_rv = check_list(&o)?;
+            let a = match o.remove("items") {
+                Some(Value::Array(a)) => a,
+                // A nullable field (ListMeta's `items`): an empty, complete page.
+                Some(Value::Null) => Vec::new(),
+                other => {
+                    return Err(incomplete(format!(
+                        "a {} envelope has {} instead of an `items` array",
+                        o.get("kind").and_then(Value::as_str).unwrap_or_default(),
+                        other.map_or_else(|| "no items".to_owned(), |v| format!("items {v}"))
+                    )));
+                }
+            };
+            if let Some(l) = list_rv {
+                out.collection_rv = out.collection_rv.max(l);
+            }
+            for d in a {
                 if let Some(l) = list_rv {
-                    out.collection_rv = out.collection_rv.max(l);
-                }
-                for d in a {
-                    if let Some(l) = list_rv {
-                        let item_rv = parse_rv(&d, &|| describe(&d))?;
-                        if item_rv.is_some_and(|r| r > l) {
-                            return Err(incomplete(format!(
-                                "{}: resourceVersion is above its list's collection \
-                                 resourceVersion {l} (inconsistent export)",
-                                describe(&d)
-                            )));
-                        }
+                    let item_rv = parse_rv(&d, &|| describe(&d))?;
+                    if item_rv.is_some_and(|r| r > l) {
+                        return Err(incomplete(format!(
+                            "{}: resourceVersion is above its list's collection \
+                             resourceVersion {l} (inconsistent export)",
+                            describe(&d)
+                        )));
                     }
-                    flatten(d, out, depth + 1)?;
                 }
+                flatten(d, out, depth + 1)?;
             }
-            Some(other) => {
-                o.insert("items".to_owned(), other);
-                out.items.push(Value::Object(o));
-            }
-            None => out.items.push(Value::Object(o)),
-        },
+        }
+        Value::Object(o) => out.items.push(Value::Object(o)),
         _ => {
             return Err(Error::new(
                 ErrorKind::Corrupt,
