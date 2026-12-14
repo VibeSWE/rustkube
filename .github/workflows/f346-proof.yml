@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -66,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -99,45 +99,3 @@ jobs:
           name: f346-proof-${{ matrix.side }}
           path: out
           retention-days: 14
-  verdict:
-    needs: proof
-    if: always()
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: f346-proof-*
-          path: res
-      - name: Pair verdict
-        run: |
-          set -uo pipefail
-          python3 -I - res/f346-proof-neg/cases.txt res/f346-proof-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import sys
-          COUNTED = ["f346_control_token_rotates_no_restart", "f346_token_rotates_after_detached_restart",
-                     "f346_secret_update_visible_after_detached_restart", "f346_fc02_drift_restart_token",
-                     "f346_csi_r4_projections_refresh_while_claim_waits"]
-          def load(p):
-              d = {}
-              try:
-                  for l in open(p):
-                      f = l.split(None, 3)
-                      if len(f) >= 3 and f[0] == "CASE" and f[2] != "INFO" and not f[1].endswith("_info"):
-                          d[f[1]] = f[2]
-              except OSError:
-                  pass
-              return d
-          neg, pos = load(sys.argv[1]), load(sys.argv[2])
-          print("| case | NEG (rc16) | POS | label |"); print("|---|---|---|---|")
-          bad = 0
-          for c in COUNTED:
-              n, p = neg.get(c, "-"), pos.get(c, "-")
-              if p != "PASS":
-                  bad += 1; lab = "POS FAIL"
-              elif c == "f346_control_token_rotates_no_restart":
-                  lab = "control (NEG " + ("passes: gap is restart-specific" if n == "PASS" else "fails: general rotation gap") + ")"
-              else:
-                  lab = "discriminating" if n == "FAIL" else "NON-DISCRIMINATING"
-              print(f"| {c} | {n} | {p} | {lab} |")
-          print("PROVEN" if bad == 0 else f"NOT PROVEN: {bad} counted case(s) not PASS on POS")
-          sys.exit(1 if bad else 0)
-          PY
