@@ -48,6 +48,7 @@ pub mod compile;
 pub mod conversion;
 pub mod registry;
 pub mod reserved;
+pub mod semantic;
 pub mod status;
 pub mod table;
 pub mod validation;

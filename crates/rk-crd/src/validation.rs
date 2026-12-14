@@ -109,8 +109,11 @@ fn validate_names(names: &CustomResourceDefinitionNames, path: &FieldPath, errs:
 enum Ratchet<'a> {
     /// A create: every schema is new, [`SchemaAdmission::Strict`].
     Create,
-    /// An update: a version whose schema equals the same-named version of
-    /// the old object is [`SchemaAdmission::Stored`], any other Strict.
+    /// An update: a version whose schema is semantically equal to the
+    /// same-named version of the old object
+    /// ([`crate::semantic::schemas_semantically_equal`]: decoded JSON values,
+    /// as upstream's `findVersionsWithUnchangedSchemas` compares them) is
+    /// [`SchemaAdmission::Stored`], any other Strict.
     Update(&'a CustomResourceDefinition),
     /// A persisted object (migration import / export): all Stored.
     Stored,
@@ -124,7 +127,13 @@ impl Ratchet<'_> {
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .any(|o| o.name == v.name && o.schema == v.schema)
+                .any(|o| {
+                    o.name == v.name
+                        && crate::semantic::schemas_semantically_equal(
+                            o.schema.as_deref(),
+                            v.schema.as_deref(),
+                        )
+                })
         };
         let ratcheted = match self {
             Self::Create => false,
