@@ -97,6 +97,49 @@ const _: () =
 
 // ------------------------------------------------------------------ executor
 
+#[cfg(test)]
+use test_clock::sleep;
+#[cfg(not(test))]
+use tokio::time::sleep;
+
+/// F-321 r9 (R8-4, R9-EVIDENCE): a controlled clock for the loop's own
+/// sleeps (the conflict throttle, the wait between passes). Inside
+/// [`test_clock::scope`] each sleep is announced with its duration and
+/// lasts until the test releases it; elsewhere it is a plain sleep.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    use std::future::Future;
+    use std::time::Duration;
+
+    use tokio::sync::{mpsc, oneshot};
+
+    /// One sleep of the loop, lasting until `release` fires (or is dropped).
+    pub(crate) struct Nap {
+        pub(crate) dur: Duration,
+        pub(crate) release: oneshot::Sender<()>,
+    }
+
+    tokio::task_local! {
+        static CLOCK: mpsc::UnboundedSender<Nap>;
+    }
+
+    /// Runs `f` (the loop) with its sleeps announced on `clock`.
+    pub(crate) async fn scope<F: Future>(clock: mpsc::UnboundedSender<Nap>, f: F) -> F::Output {
+        CLOCK.scope(clock, f).await
+    }
+
+    pub(super) async fn sleep(dur: Duration) {
+        if let Ok(clock) = CLOCK.try_with(Clone::clone) {
+            let (release, released) = oneshot::channel();
+            if clock.send(Nap { dur, release }).is_ok() {
+                let _released = released.await;
+                return;
+            }
+        }
+        tokio::time::sleep(dur).await;
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -920,7 +963,7 @@ where
                 // events must not drive the retries); what arrived meanwhile
                 // is coalesced into that one pass.
                 throttle = (throttle * 2).clamp(PASS_RETRY_INITIAL, CONFLICT_THROTTLE_MAX);
-                tokio::time::sleep(throttle).await;
+                sleep(throttle).await;
                 let _coalesced =
                     tokio::time::timeout(Duration::ZERO, self.inner.wake.notified()).await;
                 while events.try_recv().is_ok() {}
@@ -937,7 +980,7 @@ where
             };
             let fenced = self.inner.registry.initial_scan_complete();
             tokio::select! {
-                () = tokio::time::sleep(wait) => {}
+                () = sleep(wait) => {}
                 () = self.inner.wake.notified() => {}
                 () = self.inner.registry.wait_initial_scan(), if !fenced => {}
                 ev = events.recv() => {
