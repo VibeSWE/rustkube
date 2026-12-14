@@ -880,7 +880,9 @@ pub fn plan_export(
     let mut rest: Vec<(&ExportKv, &str)> = Vec::with_capacity(src.kvs.len());
     for kv in &src.kvs {
         let Ok(key) = core::str::from_utf8(&kv.key) else {
-            p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8", false);
+            // F-329: a CRD key with a malformed name is mandatory, as on import.
+            let crd = kv.key.starts_with(rk_crd::CRD_PREFIX.as_bytes());
+            p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8", crd);
             continue;
         };
         if let Some(reason) = export_static_skip(key) {
