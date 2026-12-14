@@ -2724,7 +2724,9 @@ fn skip_rejects_never_installs_a_pv_that_failed_adoption() {
 
 /// RC16FA-06: a remote `APIService` (its `spec.service` backend, `caBundle`
 /// and `uid`) survives a real import and is served by the shipped server;
-/// only the automanaged local registration is skipped. Before the fix the
+/// only the automanaged local registration is skipped. Its imported
+/// `Available` verdict is recomputed (False: no backend here) and a dead
+/// backend never breaks discovery of the other groups. Before the fix the
 /// whole `/registry/apiregistration.k8s.io/` prefix was skipped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_api_service_survives_import_and_is_served() {
@@ -2750,7 +2752,11 @@ async fn remote_api_service_survives_import_and_is_served() {
             "metadata": meta,
             "spec": {"group": group, "version": version,
                 "service": {"namespace": "kube-system", "name": "metrics-server", "port": 443},
-                "caBundle": CA_B64, "groupPriorityMinimum": 100, "versionPriority": 100}}))
+                "caBundle": CA_B64, "groupPriorityMinimum": 100, "versionPriority": 100},
+            // The source cluster's last verdict: stale here (no such Service).
+            "status": {"conditions": [{"type": "Available", "status": "True",
+                "lastTransitionTime": "2026-01-02T03:04:05Z", "reason": "Passed",
+                "message": "all checks passed"}]}}))
         .unwrap()
     };
     let local = serde_json::to_vec(&json!({
@@ -2848,6 +2854,56 @@ async fn remote_api_service_survives_import_and_is_served() {
             "{got}"
         );
         assert_eq!(got["spec"]["caBundle"], CA_B64, "{got}");
+    }
+
+    // Availability is recomputed on the target, never trusted from the
+    // source: the imported `Available=True` flips to False (its backend
+    // Service does not exist here), the dead group answers an error, and
+    // built-in discovery for every other group keeps serving.
+    let path = "/apis/apiregistration.k8s.io/v1/apiservices/v1beta1.metrics.k8s.io";
+    let mut available = Value::Null;
+    for _ in 0..60 {
+        let (_, body) = admin.get_path(&ctx, path).await.unwrap();
+        let got: Value = serde_json::from_slice(&body).unwrap();
+        available = got["status"]["conditions"]
+            .as_array()
+            .and_then(|c| c.iter().find(|c| c["type"] == "Available"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if available["status"] == "False" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    assert_eq!(available["status"], "False", "{available}");
+    assert_eq!(available["reason"], "ServiceNotFound", "{available}");
+    assert!(
+        admin
+            .get_path(&ctx, "/apis/metrics.k8s.io/v1beta1")
+            .await
+            .is_err(),
+        "a dead backend's group was served"
+    );
+    let (_, apis) = admin.get_path(&ctx, "/apis").await.unwrap();
+    let apis: Value = serde_json::from_slice(&apis).unwrap();
+    assert!(
+        apis["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == "apps"),
+        "{apis}"
+    );
+    for local in ["/api/v1", "/apis/apps/v1"] {
+        let (_, body) = admin
+            .get_path(&ctx, local)
+            .await
+            .unwrap_or_else(|e| panic!("GET {local} with a dead extension: {e}"));
+        let d: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            !d["resources"].as_array().unwrap().is_empty(),
+            "{local}: {d}"
+        );
     }
     Box::pin(server.shutdown()).await.unwrap();
 }
@@ -3271,8 +3327,8 @@ async fn legacy_sa_tokens_are_refused_or_reissued_and_authenticate() {
     );
     let old = review(&old_token)
         .await
-        .err()
-        .expect("the source token authenticated");
+        .map(drop)
+        .expect_err("the source token authenticated");
     assert!(old.is_unauthorized(), "{old}");
     Box::pin(server.shutdown()).await.unwrap();
 }
