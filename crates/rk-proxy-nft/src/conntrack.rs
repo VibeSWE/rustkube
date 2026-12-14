@@ -1,7 +1,7 @@
 //! Pure-Rust UDP conntrack eviction (`NFNL_SUBSYS_CTNETLINK` / `IPCTNL_MSG_CT_DELETE`)
 //! for stale Kubernetes UDP Service backends (zero `unsafe`, zero `conntrack` CLI subprocesses).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -772,6 +772,104 @@ pub struct CtEntry {
     pub id: Option<u32>,
 }
 
+/// Which UDP conntrack entries are stale: upstream
+/// `pkg/proxy/conntrack/cleanup.go` `CleanStaleEntries` (Kubernetes v1.37.3),
+/// rebuilt from the current Services and their serving endpoints at every
+/// reconcile (nothing is carried over from earlier states).
+///
+/// * Every UDP `ip:port` frontend (`ClusterIP`, LoadBalancer VIP, external IP;
+///   upstream cleanup.go:101-111) maps to the serving endpoints of the Service
+///   that owns it (upstream `IsServing()`, cleanup.go:83-86: traffic policy,
+///   topology and termination are ignored, so a Service change never breaks an
+///   existing flow). A Service without serving endpoints maps to the empty set:
+///   every flow to its frontends is stale (cleanup.go:89-97).
+/// * Its NodePort maps to the same set, only when that set is not empty
+///   (cleanup.go:112-122), matched on the destination port alone.
+/// * An entry is stale when its original destination is an `ip:port` frontend
+///   whose set lacks the entry's reply source, **or else** when its original
+///   destination port is a NodePort whose set lacks it (cleanup.go:139-156,
+///   including the fall-through from a frontend that does contain it). Like
+///   upstream, the NodePort match deletes such a flow to any destination on that
+///   port.
+///
+/// One `ip:port` (or NodePort) claimed by several Services keeps the set of the
+/// Service the dataplane dispatches it to (`ProxyState` `dispatch_v4/v6`, built
+/// first-claimant-wins by `rk-proxy-model`); upstream overwrites in Go map order
+/// (cleanup.go:103-121), so the owner is unspecified there.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UdpStaleFilter {
+    ip_frontends: BTreeMap<(IpAddr, u16), BTreeSet<(IpAddr, u16)>>,
+    /// Keyed `(is_ipv6, node_port)`.
+    node_ports: BTreeMap<(bool, u16), BTreeSet<(IpAddr, u16)>>,
+}
+
+impl UdpStaleFilter {
+    /// Maps the UDP frontend `ip:port` to `serving` unless an earlier call
+    /// claimed it (first claimant wins, as the dataplane dispatch does).
+    pub fn add_ip_frontend(
+        &mut self,
+        ip: IpAddr,
+        port: u16,
+        serving: impl IntoIterator<Item = (IpAddr, u16)>,
+    ) {
+        if let btree_map::Entry::Vacant(v) = self.ip_frontends.entry((ip, port)) {
+            v.insert(serving.into_iter().collect());
+        }
+    }
+
+    /// Maps the UDP NodePort of family `is_ipv6` to `serving`, unless `serving`
+    /// is empty (upstream cleanup.go:119) or an earlier call claimed it.
+    pub fn add_node_port(
+        &mut self,
+        is_ipv6: bool,
+        port: u16,
+        serving: impl IntoIterator<Item = (IpAddr, u16)>,
+    ) {
+        let serving: BTreeSet<(IpAddr, u16)> = serving.into_iter().collect();
+        if serving.is_empty() {
+            return;
+        }
+        if let btree_map::Entry::Vacant(v) = self.node_ports.entry((is_ipv6, port)) {
+            v.insert(serving);
+        }
+    }
+
+    /// Whether no frontend is present (a reconcile would delete nothing).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ip_frontends.is_empty() && self.node_ports.is_empty()
+    }
+
+    /// Whether any frontend of the family (`is_ipv6`) is present.
+    #[must_use]
+    pub fn has_family(&self, is_ipv6: bool) -> bool {
+        self.ip_frontends
+            .keys()
+            .any(|(ip, _)| ip.is_ipv6() == is_ipv6)
+            || self.node_ports.keys().any(|&(v6, _)| v6 == is_ipv6)
+    }
+
+    /// Whether `entry` is a stale UDP flow (see [`UdpStaleFilter`]).
+    #[must_use]
+    pub fn is_stale(&self, entry: &CtEntry) -> bool {
+        if entry.orig.proto != Protocol::Udp.number() {
+            return false;
+        }
+        let backend = (entry.reply.src_ip, entry.reply.src_port);
+        let dst = entry.orig.dst_ip;
+        if self
+            .ip_frontends
+            .get(&(dst, entry.orig.dst_port))
+            .is_some_and(|serving| !serving.contains(&backend))
+        {
+            return true;
+        }
+        self.node_ports
+            .get(&(dst.is_ipv6(), entry.orig.dst_port))
+            .is_some_and(|serving| !serving.contains(&backend))
+    }
+}
+
 /// Abstraction for evicting stale UDP conntrack entries after nftables updates.
 pub trait ConntrackCleaner: Send {
     /// Evicts stale UDP conntrack entries matching any `(tuple, origins)` target in `removed`,
@@ -783,6 +881,12 @@ pub trait ConntrackCleaner: Send {
         removed: &[UdpConntrackEviction],
         classifier: &UdpSourceClassifier,
     ) -> Result<usize, NftError>;
+
+    /// RC16FC-07: deletes every live UDP entry `filter` finds stale
+    /// ([`UdpStaleFilter::is_stale`], upstream `CleanStaleEntries`).
+    ///
+    /// Returns the number of conntrack entries evicted.
+    fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError>;
 }
 
 #[derive(Debug, Default)]
@@ -791,6 +895,12 @@ struct FakeConntrackInner {
     last_classifier: UdpSourceClassifier,
     batches: Vec<(Vec<UdpConntrackEviction>, UdpSourceClassifier)>,
     injected_errors: VecDeque<NftError>,
+    /// Live entries [`ConntrackCleaner::reconcile_udp`] scans.
+    entries: Vec<CtEntry>,
+    /// Every successful reconcile request, in order.
+    reconciles: Vec<UdpStaleFilter>,
+    /// Errors the next reconciles return (separate from eviction errors).
+    reconcile_errors: VecDeque<NftError>,
 }
 
 /// Recording in-memory [`ConntrackCleaner`] for unit & integration tests.
@@ -861,6 +971,45 @@ impl FakeConntrackCleaner {
             .clone()
     }
 
+    /// Queues an error for the next [`ConntrackCleaner::reconcile_udp`] call.
+    pub fn inject_reconcile_error(&self, err: NftError) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reconcile_errors
+            .push_back(err);
+    }
+
+    /// Seeds a live conntrack entry for [`ConntrackCleaner::reconcile_udp`] to
+    /// scan.
+    pub fn insert_entry(&self, entry: CtEntry) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .push(entry);
+    }
+
+    /// The live entries left (seeded and not reconciled away).
+    #[must_use]
+    pub fn entries(&self) -> Vec<CtEntry> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .clone()
+    }
+
+    /// Every successful reconcile request, in order.
+    #[must_use]
+    pub fn reconciles(&self) -> Vec<UdpStaleFilter> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reconciles
+            .clone()
+    }
+
     /// Clears recorded evictions and resets the recorded classifier.
     pub fn clear(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -884,6 +1033,18 @@ impl ConntrackCleaner for FakeConntrackCleaner {
         guard.last_classifier = classifier.clone();
         guard.batches.push((removed.to_vec(), classifier.clone()));
         Ok(removed.len())
+    }
+
+    fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(err) = guard.reconcile_errors.pop_front() {
+            return Err(err);
+        }
+        let before = guard.entries.len();
+        guard.entries.retain(|e| !filter.is_stale(e));
+        let n = before - guard.entries.len();
+        guard.reconciles.push(filter.clone());
+        Ok(n)
     }
 }
 
@@ -1071,6 +1232,21 @@ impl ConntrackCleaner for NetlinkConntrackCleaner {
                 if ct_entry_matches_targets(entry, subset, classifier)
                     && self.delete_entry(entry)?
                 {
+                    evicted += 1;
+                }
+            }
+        }
+        Ok(evicted)
+    }
+
+    fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError> {
+        let mut evicted = 0usize;
+        for (family, v6) in [(NFPROTO_IPV4, false), (NFPROTO_IPV6, true)] {
+            if !filter.has_family(v6) {
+                continue;
+            }
+            for entry in &self.dump_family(family)? {
+                if filter.is_stale(entry) && self.delete_entry(entry)? {
                     evicted += 1;
                 }
             }
