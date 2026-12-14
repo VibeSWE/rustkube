@@ -55,7 +55,7 @@ pub mod validation;
 
 pub use compile::{
     CompiledCrd, CompiledVersion, PrinterColumn, ScalePaths, SchemaAdmission, compile_crd,
-    compile_version_as,
+    compile_version_as, spec_digest,
 };
 pub use conversion::{ConversionFuture, ConversionTransport, WebhookConverter};
 pub use registry::{CrdRegistry, TypeRegistry};
