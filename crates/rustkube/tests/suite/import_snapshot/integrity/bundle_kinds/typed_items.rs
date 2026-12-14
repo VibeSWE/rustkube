@@ -9,6 +9,8 @@ use super::{
     ns_doc, run, test_dir, uid, untyped,
 };
 
+mod accepted_names;
+
 /// A bundled collection `kind` of `example.com/v1` holding `items`.
 fn list_of(kind: &str, items: &[Value]) -> Value {
     json!({"apiVersion": "example.com/v1", "kind": kind,
@@ -497,10 +499,10 @@ fn rc16fa_04_m_unresolved_definitions_keep_the_list_object_guard() {
     assert!(fails.is_empty(), "{fails:#?}");
 }
 
-/// RC16FA-04-N: a collection still served under its accepted list kind (`List` in
-/// `example.com/v1`, a pending rename to BasketCollection) is the definition's typed
-/// collection: its fully typed and untyped Baskets import in both orders under the
-/// exact keys and UIDs; a non-core `List` no definition claims stays refused.
+/// RC16FA-04-N, as ruled for RC16FA-04-T/U/V: an accepted list kind other than the
+/// spec's (`List` in `example.com/v1`, a pending rename to BasketCollection) is
+/// refused (exit 3) with its collection in both orders and every mode; a non-core
+/// `List` no definition claims stays refused.
 #[test]
 fn rc16fa_04_n_a_collection_under_its_accepted_list_kind_is_typed() {
     let root = test_dir("integrity-bundle-04n");
@@ -514,28 +516,15 @@ fn rc16fa_04_n_a_collection_under_its_accepted_list_kind_is_typed() {
             &["apiVersion", "kind"],
         ),
     ];
-    let want = [
-        ("/registry/crds/example.com/baskets/demo/c", uid(4)),
-        ("/registry/crds/example.com/baskets/demo/f", uid(9)),
-    ];
     for reversed in [false, true] {
         let docs = ordered(
             vec![ns_doc(), basket.clone()],
             vec![list_of("List", &items)],
             reversed,
         );
-        let name = format!("renamed-{reversed}");
-        let got = imported(&root, &name, &bundle(&root, &name, &docs));
-        let exact = got.as_ref().is_ok_and(|objs| {
-            objs.len() == want.len()
-                && objs.iter().zip(&want).all(|((k, o), (wk, wu))| {
-                    k == wk && o["kind"] == "Basket" && o["metadata"]["uid"] == wu.as_str()
-                })
-        });
-        if !exact {
-            fails.push(format!("{name}: the two Baskets: {got:?}"));
-        }
+        expect_corrupt(&root, &format!("renamed-{reversed}"), &docs, &mut fails);
     }
+    let basket = crd_with_items("baskets", "Basket", "BasketCollection", BASKET_UID);
     let unrelated = json!({"apiVersion": "example.org/v1", "kind": "List", "metadata": {},
         "items": [cm_doc("11", "v")]});
     let docs = vec![ns_doc(), basket, unrelated];
@@ -700,18 +689,17 @@ fn rc16fa_04_q_a_malformed_list_kind_refuses_its_collection() {
     assert!(fails.is_empty(), "{fails:#?}");
 }
 
-/// RC16FA-04-R: objects carry ONE kind — the accepted kind (`Hamper`) when populated —
-/// and a served or stored version. An accepted-kind object, an untyped collection
-/// item (defaulted to the accepted kind), a served-only (v2) and a stored-only (v3,
+/// RC16FA-04-R: objects carry ONE kind — the spec's, which a populated acceptedNames
+/// must repeat (RC16FA-04-U/V) — and a served or stored version. A Basket, an untyped
+/// collection item (defaulted to Basket), a served-only (v2) and a stored-only (v3,
 /// unserved but in storedVersions) object import under the definition's prefix with
-/// their kind and UID; the spec-only spelling (`Basket`) and an unserved, unstored
-/// version (v4) are ordinary rejects (exit 6; dropped with --skip-rejects).
+/// their kind and UID; another kind (`Hamper`) and an unserved, unstored version (v4)
+/// are ordinary rejects (exit 6; dropped with --skip-rejects).
 #[test]
 fn rc16fa_04_r_objects_carry_the_served_kind_and_version() {
     let root = test_dir("integrity-bundle-04r");
     let mut fails = Vec::new();
     let mut crd = crd_with_items("baskets", "Basket", "BasketCollection", BASKET_UID);
-    crd["status"]["acceptedNames"]["kind"] = json!("Hamper");
     let v1 = crd["spec"]["versions"][0].clone();
     for (name, served) in [("v2", true), ("v3", false), ("v4", false)] {
         let mut v = v1.clone();
@@ -726,27 +714,27 @@ fn rc16fa_04_r_objects_carry_the_served_kind_and_version() {
         o["apiVersion"] = json!(format!("example.com/{version}"));
         o
     };
-    let untyped_item = untyped(object("Hamper", "v1", "b", 11), &["kind"]);
+    let untyped_item = untyped(object("Basket", "v1", "b", 11), &["kind"]);
     for (label, doc, want) in [
         (
-            "accepted",
-            object("Hamper", "v1", "a", 10),
-            at("a", "Hamper", 10),
+            "spec-kind",
+            object("Basket", "v1", "a", 10),
+            at("a", "Basket", 10),
         ),
         (
             "omitted",
             list_of("BasketCollection", &[untyped_item]),
-            at("b", "Hamper", 11),
+            at("b", "Basket", 11),
         ),
         (
             "served-only",
-            object("Hamper", "v2", "s", 12),
-            at("s", "Hamper", 12),
+            object("Basket", "v2", "s", 12),
+            at("s", "Basket", 12),
         ),
         (
             "stored-only",
-            object("Hamper", "v3", "t", 13),
-            at("t", "Hamper", 13),
+            object("Basket", "v3", "t", 13),
+            at("t", "Basket", 13),
         ),
     ] {
         match stored(&root, label, &[ns_doc(), crd.clone(), doc]) {
@@ -756,13 +744,13 @@ fn rc16fa_04_r_objects_carry_the_served_kind_and_version() {
     }
     for (label, doc, why) in [
         (
-            "spec-kind",
-            object("Basket", "v1", "k", 14),
-            "serves its objects as kind `Hamper`",
+            "other-kind",
+            object("Hamper", "v1", "k", 14),
+            "no served built-in resource or bundled CustomResourceDefinition",
         ),
         (
             "neither",
-            object("Hamper", "v4", "n", 15),
+            object("Basket", "v4", "n", 15),
             "neither served nor stored",
         ),
     ] {
