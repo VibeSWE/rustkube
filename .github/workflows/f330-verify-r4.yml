@@ -1,10 +1,10 @@
-# DO NOT LAND: F-330 r4 head lint: fmt, xtask ci-fast, clippy -D warnings.
-name: F-330 verify r4 lint
+# DO NOT LAND: F-330 r5 restack shake-out on F-340 r3: clippy + nextest.
+name: F-330 verify r5a
 
 on:
   push:
     branches:
-      - t3/rc17-f330-verify-r4c*
+      - t3/rc17-f330-verify-r5a*
 
 permissions:
   contents: read
@@ -15,9 +15,9 @@ env:
   CARGO_BUILD_JOBS: "2"
 
 jobs:
-  lint:
+  check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - name: swap
         run: |
@@ -25,11 +25,22 @@ jobs:
           sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
           sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
       - uses: actions/checkout@v4
-        with: { ref: 9d85dc4144249cd5040b1fd045e1d0411acce070, fetch-depth: 0 }
+        with: { ref: beb836cd9380db99913a634b7d8c086f93497ea2, fetch-depth: 1 }
       - uses: dtolnay/rust-toolchain@1.100.1
         with: { components: "clippy, rustfmt" }
+      - uses: taiki-e/install-action@nextest
       - run: git log --oneline -1
-      - run: cargo fmt --all -- --check
-      - run: cargo xtask ci-fast
-      - run: cargo clippy --locked -p rk-kubelet --no-deps --all-targets -- -D warnings
-      - run: cargo clippy --locked -p rk-kubelet --no-deps --lib --bins -- -D warnings
+      - name: clippy
+        continue-on-error: true
+        run: cargo clippy --locked -p rk-kubelet --no-deps --all-targets -- -D warnings 2>&1 | tail -150
+      - name: nextest rk-kubelet
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet 2>&1 | tee nt.log || echo "NEXTEST_RC=$?" >> nt.log
+      - name: failures
+        if: always()
+        run: |
+          grep -E '^\s+FAIL' nt.log | sort -u || true
+          grep -E 'Summary|NEXTEST_RC|^error' nt.log || true
+          grep -A4 'panicked at' nt.log | grep -v '^--$' | cut -c1-400 || true
+          grep -B2 -A12 '^error' nt.log | head -200 || true
