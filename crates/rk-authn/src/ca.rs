@@ -2051,6 +2051,69 @@ mod tests {
         ]
     };
 
+    /// `(attribute type OID contents, whole value element, Go accepts)` in a
+    /// subject that also carries `CN=alice`, each recorded from Go 1.27
+    /// `x509.ParseCertificateRequest`: `parseName` refuses an invalid
+    /// attribute type OID (known or not), and cryptobyte refuses a
+    /// high-tag-number value identifier of any class.
+    const GO_TYPE_AND_IDENTIFIER_CASES: &[(&[u8], &[u8], bool)] = &[
+        (&[0x80, 0x01], &[0x0c, 0x01, 0x61], false),
+        (&[], &[0x0c, 0x01, 0x61], false),
+        (&[0x55, 0x84], &[0x0c, 0x01, 0x61], false),
+        (&[0x8f, 0xff, 0xff, 0xff, 0x7f], &[0x0c, 0x01, 0x61], false),
+        (
+            &[0x2a, 0x88, 0x80, 0x80, 0x80, 0x00],
+            &[0x0c, 0x01, 0x61],
+            false,
+        ),
+        (
+            &[0x2a, 0x87, 0xff, 0xff, 0xff, 0x7f],
+            &[0x0c, 0x01, 0x61],
+            true,
+        ),
+        (&[0x55, 0x04, 0x0b], &[0x5f, 0x21, 0x01, 0x41], false),
+        (&[0x55, 0x04, 0x0b], &[0x1f, 0x21, 0x01, 0x41], false),
+        (&[0x55, 0x04, 0x0b], &[0x9f, 0x21, 0x01, 0x41], false),
+        (&[0x55, 0x04, 0x0b], &[0x3f, 0x21, 0x00], false),
+        (&[0x55, 0x04, 0x0b], &[0x1f, 0x81, 0x00, 0x01, 0x41], false),
+        (&[0x55, 0x04, 0x0b], &[0x5e, 0x01, 0x41], true),
+    ];
+
+    /// RC16FB-01-I: a request subject keeping an ordinary `CN=alice` but
+    /// carrying an invalid attribute type OID or a high-tag-number value
+    /// identifier is refused at create and never parsed for signing, as Go
+    /// refuses it ([`GO_TYPE_AND_IDENTIFIER_CASES`]); the valid controls sign
+    /// with `CN=alice`.
+    #[test]
+    fn rc17_fb01i_attribute_types_and_identifiers_match_go_parse() {
+        for (oid, element, accepted) in GO_TYPE_AND_IDENTIFIER_CASES {
+            let case = format!("type {oid:02x?} value {element:02x?}");
+            let mut cn = der::encode_oid(der::OID_COMMON_NAME);
+            cn.extend_from_slice(&der::encode_utf8_string("alice"));
+            let mut atv = der::encode_tlv(der::TAG_OID, oid);
+            atv.extend_from_slice(element);
+            let mut rdns = der::encode_set(&der::encode_sequence(&cn));
+            rdns.extend_from_slice(&der::encode_set(&der::encode_sequence(&atv)));
+            let subject = der::encode_sequence(&rdns);
+            let g = crate::csr::generate_csr_with_subject_der(&subject, &[]).unwrap();
+            let pem = g.csr_pem.as_bytes();
+            let created = crate::csr::verify_pkcs10_pem(pem);
+            let parsed = crate::csr::parse_csr_pem_first(pem);
+            if !accepted {
+                assert!(created.is_err(), "{case}: create must refuse");
+                assert!(parsed.is_err(), "{case}: never parsed for signing");
+                continue;
+            }
+            created.unwrap_or_else(|e| panic!("{case}: create refused: {e}"));
+            let parsed = parsed.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(parsed.subject_cn.as_deref(), Some("alice"), "{case}");
+            assert_eq!(
+                sign_request(&subject, &[]).subject_cn.as_deref(),
+                Some("alice")
+            );
+        }
+    }
+
     /// RC16FB-01-I: every attribute value of a request subject (`CN` and `O`
     /// included) is read as Go 1.27 reads it, case by case as recorded from
     /// `x509.ParseCertificateRequest` of a request carrying that one

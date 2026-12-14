@@ -248,7 +248,7 @@ pub(super) async fn create_policy_for(
 
 /// Creates policy `name` validating creates of `(group, version, resource)`
 /// with `validations`.
-async fn create_policy_with(
+pub(super) async fn create_policy_with(
     api: &Api,
     name: &str,
     (group, version, resource): (&str, &str, &str),
@@ -498,27 +498,44 @@ async fn rc17_fb01_client_signer_keeps_subject_sans_lifetime_and_skips_denied() 
     h.shutdown().await.unwrap();
 }
 
+/// Attribute type OID contents Go refuses (a non-minimal first component).
+const NON_MINIMAL_OID: &[u8] = &[0x80, 0x01];
+
+/// Raw DER `tag length body` (short lengths only).
+fn raw_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag, u8::try_from(body.len()).unwrap()];
+    out.extend_from_slice(body);
+    out
+}
+
 /// A request subject of single-valued RDNs `(oid, tag, value)`, raw DER
 /// (short lengths only).
 fn raw_subject(atvs: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
-    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag, u8::try_from(body.len()).unwrap()];
-        out.extend_from_slice(body);
-        out
-    }
+    let elements: Vec<(&[u8], Vec<u8>)> = atvs
+        .iter()
+        .map(|(oid, tag, value)| (*oid, raw_tlv(*tag, value)))
+        .collect();
+    raw_subject_elements(&elements)
+}
+
+/// A request subject of single-valued RDNs `(attribute type OID contents,
+/// whole value element)`, raw DER: the element may use any identifier
+/// form (a high-tag-number one included).
+fn raw_subject_elements(atvs: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
     let mut rdns = Vec::new();
-    for (oid, tag, value) in atvs {
-        let mut atv = tlv(0x06, oid);
-        atv.extend_from_slice(&tlv(*tag, value));
-        rdns.extend_from_slice(&tlv(0x31, &tlv(0x30, &atv)));
+    for (oid, element) in atvs {
+        let mut atv = raw_tlv(0x06, oid);
+        atv.extend_from_slice(element);
+        rdns.extend_from_slice(&raw_tlv(0x31, &raw_tlv(0x30, &atv)));
     }
-    tlv(0x30, &rdns)
+    raw_tlv(0x30, &rdns)
 }
 
 /// RC16FB-01-I on the shipped server: create validation refuses a request
 /// whose subject carries a value Go's `x509.ParseCertificateRequest`
-/// refuses (`CN` and the other attributes alike: upstream
-/// `validation.go:96-102`), and accepts and signs valid `NumericString`
+/// refuses (`CN` and the other attributes alike, an invalid attribute type
+/// OID and a high-tag-number value identifier beside an ordinary `CN`
+/// too: upstream `validation.go:96-102`), and accepts and signs valid `NumericString`
 /// `CN` / `O` values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rc17_fb01i_create_refuses_request_subjects_go_refuses() {
@@ -545,6 +562,20 @@ async fn rc17_fb01i_create_refuses_request_subjects_go_refuses() {
             raw_subject(&[(CN, 0x0c, b"alice"), (OU, 0x13, b"a@b")]),
         ),
         ("rc17-bad-cn", raw_subject(&[(CN, 0x13, b"a@b")])),
+        (
+            "rc17-bad-type",
+            raw_subject_elements(&[
+                (CN, raw_tlv(0x0c, b"alice")),
+                (NON_MINIMAL_OID, raw_tlv(0x0c, b"a")),
+            ]),
+        ),
+        (
+            "rc17-high-tag",
+            raw_subject_elements(&[
+                (CN, raw_tlv(0x0c, b"alice")),
+                (OU, vec![0x5f, 0x21, 0x01, 0x41]),
+            ]),
+        ),
     ];
     for (name, subject) in refused {
         let g = rk_authn::generate_csr_with_subject_der(&subject, &[]).unwrap();
@@ -842,7 +873,10 @@ async fn rc17_fb03a_vap_status_publishes_type_checking_per_generation() {
 /// RC16FB-03-E on the shipped server: a large valid CRD is type checked in
 /// full; a policy whose expressions exceed the per-policy work limit gets
 /// one deterministic limit warning (and no claim that the rest is clean);
-/// a policy created after it is still observed and checked.
+/// so does one whose rule names a 200 x 200 x 200 product of groups,
+/// versions and resources that resolve nothing (every lookup is charged,
+/// misses included); a policy created after them is still observed and
+/// checked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rc17_fb03e_vap_status_bounds_type_checking_work() {
     let dir = TempDir::new().unwrap();
@@ -930,6 +964,27 @@ async fn rc17_fb03e_vap_status_bounds_type_checking_work() {
         .map(|_| json!({"expression": format!("'{long}' != ''")}))
         .collect();
     create_policy_with(&api, "rc17-over-limit", DEPLOYMENTS, json!(validations)).await;
+    let names =
+        |prefix: &str| -> Vec<String> { (0..200).map(|i| format!("{prefix}{i:03}")).collect() };
+    let body = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": {"name": "rc17-product"},
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {"resourceRules": [{
+                "apiGroups": names("g"),
+                "apiVersions": names("v"),
+                "operations": ["CREATE"],
+                "resources": names("r"),
+            }]},
+            "validations": [{"expression": "object.spec.replicas > '1'"}],
+        },
+    });
+    let (code, v) = api
+        .write("POST", VAPS, "application/json", &body.to_string())
+        .await;
+    assert_eq!(code, 201, "create policy: {v}");
     create_policy_for(
         &api,
         "rc17-after",
@@ -950,11 +1005,11 @@ async fn rc17_fb03e_vap_status_bounds_type_checking_work() {
         .and_then(|i| i.parse().ok())
         .unwrap_or_else(|| panic!("{at}"));
     assert!((80..100).contains(&index), "{at}");
+    assert_eq!(warnings[0]["warning"], LIMIT_WARNING, "{v}");
+    let v = observed(&api, "rc17-product", 1).await;
     assert_eq!(
-        warnings[0]["warning"],
-        "type checking incomplete: the policy exceeds the type-checking work limit \
-         (500000 units: schemas and expressions too large); this and later expressions were \
-         not checked\n",
+        v["status"]["typeChecking"],
+        type_checking(&[("spec.validations[0].expression", LIMIT_WARNING)]),
         "{v}"
     );
     let v = observed(&api, "rc17-after", 1).await;
@@ -964,8 +1019,86 @@ async fn rc17_fb03e_vap_status_bounds_type_checking_work() {
         "{v}"
     );
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    for name in ["rc17-big", "rc17-over-limit", "rc17-after"] {
+    for name in ["rc17-big", "rc17-over-limit", "rc17-product", "rc17-after"] {
         assert_eq!(status_writes(h.audit(), name), 1, "{name}");
     }
+    h.shutdown().await.unwrap();
+}
+
+/// The warning that ends a check whose work limit ran out.
+const LIMIT_WARNING: &str = "type checking incomplete: the policy exceeds the type-checking work \
+                             limit (500000 units: schemas and expressions too large); this and \
+                             later expressions were not checked\n";
+
+/// The warning that ends a result whose warnings would not fit the stored
+/// policy.
+pub(super) const OUTPUT_WARNING: &str = "type checking incomplete: the warnings exceed the size \
+                                         the policy's status can store; this and later \
+                                         expressions are not reported\n";
+
+/// 50 validations of ~5 KB against Deployments, each comparing
+/// `spec.replicas` with a string eight times: every expression's warning
+/// quotes its 5 KB source line eight times, megabytes in all, while the
+/// policy itself stores in ~260 KB.
+pub(super) fn heavy_validations() -> Value {
+    let literal = "x".repeat(600);
+    let expr = (0..8)
+        .map(|_| format!("object.spec.replicas > '{literal}'"))
+        .collect::<Vec<_>>()
+        .join(" || ");
+    json!(vec![json!({"expression": expr}); 50])
+}
+
+/// Checks that observed policy `v`, made with [`heavy_validations`],
+/// carries a visibly incomplete result: whole warnings for the leading
+/// expressions, then [`OUTPUT_WARNING`] at the next one.
+pub(super) fn check_incomplete(v: &Value) {
+    let warnings = v["status"]["typeChecking"]["expressionWarnings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let n = warnings.len();
+    assert!((5..50).contains(&n), "{n} warnings");
+    for (i, w) in warnings.iter().enumerate() {
+        assert_eq!(
+            w["fieldRef"],
+            format!("spec.validations[{i}].expression"),
+            "warning {i}"
+        );
+        let text = w["warning"].as_str().unwrap();
+        if i + 1 < n {
+            assert!(
+                text.starts_with("apps/v1, Kind=Deployment: ERROR: <input>:1:"),
+                "warning {i}"
+            );
+        } else {
+            assert_eq!(text, OUTPUT_WARNING);
+        }
+    }
+}
+
+/// RC16FB-03-F on the shipped server: a storable policy whose warnings
+/// would render to megabytes still has its generation observed, with a
+/// visibly incomplete result that the server stored (one status write, no
+/// retried oversized write); a later edit is observed and reconciles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc17_fb03f_vap_status_stays_storable() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+
+    create_policy_with(&api, "rc17-heavy", DEPLOYMENTS, heavy_validations()).await;
+    let v = observed(&api, "rc17-heavy", 1).await;
+    check_incomplete(&v);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(status_writes(h.audit(), "rc17-heavy"), 1);
+    let generation = set_expression(&api, "rc17-heavy", "object.spec.replicas > 1").await;
+    assert_eq!(generation, 2);
+    let v = observed(&api, "rc17-heavy", 2).await;
+    assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
+    assert_eq!(status_writes(h.audit(), "rc17-heavy"), 2);
     h.shutdown().await.unwrap();
 }

@@ -1957,6 +1957,7 @@ dependencies = [
  "rk-meta-soa",
  "rk-scheduler",
  "rk-ssa",
+ "rk-store-api",
  "rk-volume-binding",
  "rk-wire",
  "serde",

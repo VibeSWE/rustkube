@@ -1880,21 +1880,37 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Attribute type OID contents Go refuses (a non-minimal first component).
+const NON_MINIMAL_OID: &[u8] = &[0x80, 0x01];
+
+/// Raw DER `tag length body` (short lengths only).
+fn raw_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag, u8::try_from(body.len()).unwrap()];
+    out.extend_from_slice(body);
+    out
+}
+
 /// A request subject of single-valued RDNs `(oid, tag, value)`, raw DER
 /// (short lengths only).
 fn raw_subject(atvs: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
-    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag, u8::try_from(body.len()).unwrap()];
-        out.extend_from_slice(body);
-        out
-    }
+    let elements: Vec<(&[u8], Vec<u8>)> = atvs
+        .iter()
+        .map(|(oid, tag, value)| (*oid, raw_tlv(*tag, value)))
+        .collect();
+    raw_subject_elements(&elements)
+}
+
+/// A request subject of single-valued RDNs `(attribute type OID contents,
+/// whole value element)`, raw DER: the element may use any identifier
+/// form (a high-tag-number one included).
+fn raw_subject_elements(atvs: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
     let mut rdns = Vec::new();
-    for (oid, tag, value) in atvs {
-        let mut atv = tlv(0x06, oid);
-        atv.extend_from_slice(&tlv(*tag, value));
-        rdns.extend_from_slice(&tlv(0x31, &tlv(0x30, &atv)));
+    for (oid, element) in atvs {
+        let mut atv = raw_tlv(0x06, oid);
+        atv.extend_from_slice(element);
+        rdns.extend_from_slice(&raw_tlv(0x31, &raw_tlv(0x30, &atv)));
     }
-    tlv(0x30, &rdns)
+    raw_tlv(0x30, &rdns)
 }
 
 const CN: &[u8] = &[0x55, 0x04, 0x03];
@@ -1904,7 +1920,9 @@ const POSTAL_CODE: &[u8] = &[0x55, 0x04, 0x11];
 
 /// RC16FB-01-I, approved replay: stored, approved requests an earlier
 /// release accepted whose subject carries a value Go refuses (a
-/// `NumericString` postal code `78a01`, a `PrintableString` OU `a@b`) are
+/// `NumericString` postal code `78a01`, a `PrintableString` OU `a@b`, an
+/// invalid attribute type OID, a high-tag-number value; each beside an
+/// ordinary `CN`, as recorded from Go 1.27) are
 /// never signed: each attempt is a retryable parse error (upstream
 /// `signer.go:168-171` requeues it) that writes nothing, so the request
 /// stays readable, approved, without a certificate or a `Failed`
@@ -1925,6 +1943,22 @@ async fn rc17_client_signer_never_signs_stored_requests_go_refuses() {
         (
             "c-bad-ou",
             raw_subject(&[(CN, 0x0c, b"alice"), (OU, 0x13, b"a@b")]),
+        ),
+        // Go `parseName` refuses an invalid attribute type OID ...
+        (
+            "c-bad-type",
+            raw_subject_elements(&[
+                (CN, raw_tlv(0x0c, b"alice")),
+                (NON_MINIMAL_OID, raw_tlv(0x0c, b"a")),
+            ]),
+        ),
+        // ... and cryptobyte a high-tag-number value identifier.
+        (
+            "c-high-tag",
+            raw_subject_elements(&[
+                (CN, raw_tlv(0x0c, b"alice")),
+                (OU, vec![0x5f, 0x21, 0x01, 0x41]),
+            ]),
         ),
     ];
     for (name, subject) in &malformed {

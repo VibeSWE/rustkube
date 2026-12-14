@@ -68,6 +68,15 @@ impl CelDiagnostics {
     /// line, sorted by location, joined by `\n`, at most 100 of them.
     #[must_use]
     pub fn to_celgo_string(&self) -> String {
+        self.to_celgo_string_within(usize::MAX).unwrap_or_default()
+    }
+
+    /// [`Self::to_celgo_string`], or `None` as soon as the rendering grows
+    /// past `max_bytes` (checked after each issue, so at most one issue's
+    /// rendering is built beyond the bound: its message plus a source line
+    /// and caret line, each limited by cel-go's 16384-byte snippet cap).
+    #[must_use]
+    pub fn to_celgo_string_within(&self, max_bytes: usize) -> Option<String> {
         let mut shown: Vec<(usize, usize, &str)> = self
             .issues
             .iter()
@@ -84,13 +93,16 @@ impl CelDiagnostics {
                 out.push('\n');
             }
             write_issue(&mut out, &self.source, line, col, message);
+            if out.len() > max_bytes {
+                return None;
+            }
         }
         if self.issues.len() > MAX_ERRORS_TO_REPORT {
             out.push('\n');
             out.push_str(&(self.issues.len() - MAX_ERRORS_TO_REPORT).to_string());
             out.push_str(" more errors were truncated");
         }
-        out
+        (out.len() <= max_bytes).then_some(out)
     }
 }
 

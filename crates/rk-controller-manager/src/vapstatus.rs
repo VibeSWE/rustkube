@@ -28,6 +28,29 @@
 //! completed: `typeChecking` stays absent on every write and a stored empty
 //! one is cleared.
 //!
+//! # Stored size
+//!
+//! A status write must stay storable: the server refuses an object whose
+//! storage encoding passes [`MAX_OBJECT_BYTES`] (1,572,864 bytes), and a
+//! controller that keeps retrying a refused write never advances. The
+//! warnings are therefore rendered within the room the policy leaves under
+//! [`STATUS_LIMIT`] ([`MAX_OBJECT_BYTES`] less [`STATUS_SIZE_MARGIN`]):
+//! rendering stops before that room is used up, and the result ends with
+//! [`crate::vaptypecheck::output_warning`], so it is visibly incomplete
+//! (still a result, kept until the next generation like any other). The
+//! candidate is measured once more before the write; one that would still
+//! pass the limit is reduced to that single warning, and one that cannot
+//! carry even that is not written at all ([`status_to_write`] returns
+//! `None`, deterministically, so the same write is never retried). A later
+//! edit that shrinks the policy reconciles as usual.
+//!
+//! # Worker use
+//!
+//! A check is bounded (see [`crate::vaptypecheck`]: work budget and output
+//! allowance), and it runs on tokio's blocking pool (`spawn_blocking`), so
+//! a long one occupies this controller's single reconcile slot, never an
+//! async worker thread that other controllers' reconciles run on.
+//!
 //! # Differences from upstream
 //!
 //! * Upstream checks only at a generation advance; the equal-generation
@@ -40,7 +63,7 @@
 //!   same.
 
 use rk_api_admissionregistration::{
-    TypeChecking, ValidatingAdmissionPolicy, ValidatingAdmissionPolicyStatus,
+    ExpressionWarning, TypeChecking, ValidatingAdmissionPolicy, ValidatingAdmissionPolicyStatus,
 };
 use rk_client_api::{RkClient, UpdateOptions};
 use rk_controller_runtime::{
@@ -51,7 +74,10 @@ use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
 use crate::resource::Kube;
 use crate::util::ControllerContext;
-use crate::vaptypecheck::{PolicySchemaResolver, PolicySchemaSource, check_policy};
+use crate::vaptypecheck::{
+    PolicySchemaResolver, PolicySchemaSource, TYPE_CHECK_BUDGET, check_policy_within,
+    output_warning,
+};
 
 type PolicyObj = Kube<ValidatingAdmissionPolicy>;
 
@@ -60,6 +86,35 @@ pub const CONTROLLER_NAME: &str = "validatingadmissionpolicy-status-controller";
 
 /// Upstream field manager of the status write.
 pub const FIELD_MANAGER: &str = "validatingadmissionpolicy-status";
+
+/// The server's object size limit (key plus storage encoding).
+pub use rk_store_api::MAX_OBJECT_BYTES;
+
+/// Bytes kept free below [`MAX_OBJECT_BYTES`] for what the measured
+/// encoding of the candidate does not include: the storage key (at most a
+/// few hundred bytes for a policy name), the `managedFields` entry the
+/// server records for [`FIELD_MANAGER`] (a few hundred bytes), the
+/// `apiVersion`/`kind` stamp and growth of varint fields such as
+/// `resourceVersion` and `generation`. Together they stay under 2 KiB; the
+/// margin is eight times that.
+pub const STATUS_SIZE_MARGIN: usize = 16 * 1024;
+
+/// The largest storage encoding a status write produces
+/// ([module docs](self#stored-size)).
+pub const STATUS_LIMIT: usize = MAX_OBJECT_BYTES - STATUS_SIZE_MARGIN;
+
+const _: () = assert!(STATUS_SIZE_MARGIN >= 8 * 1024 && STATUS_LIMIT > 1_500_000);
+
+/// The storage encoding size of `policy` (what the server stores and
+/// measures), `usize::MAX` if it cannot be encoded.
+#[must_use]
+pub fn encoded_len(policy: &ValidatingAdmissionPolicy) -> usize {
+    let mut out = Vec::new();
+    match rk_wire::encode_protobuf(policy, &mut out) {
+        Ok(()) => out.len(),
+        Err(_) => usize::MAX,
+    }
+}
 
 /// The status to write for `policy` (upstream `reconcile`), `conditions`
 /// always kept. With a `resolver`:
@@ -74,6 +129,9 @@ pub const FIELD_MANAGER: &str = "validatingadmissionpolicy-status";
 /// Without one, a new generation is written with `typeChecking` removed (a
 /// result of an earlier generation does not describe this one) and a stored
 /// `typeChecking: {}` (a completion claim nothing here verified) is cleared.
+///
+/// The written policy's storage encoding stays within [`STATUS_LIMIT`]
+/// ([module docs](self#stored-size)); a status that cannot is `None`.
 #[must_use]
 pub fn status_to_write(
     policy: &ValidatingAdmissionPolicy,
@@ -87,15 +145,49 @@ pub fn status_to_write(
         // Upstream controller.go:147-154: an observed generation with a
         // result present (`{}` included) is complete; only a missing one
         // is repaired.
-        Some(r) if new_generation || stored.is_none() => Some(Box::new(TypeChecking {
-            expression_warnings: check_policy(r, policy),
-        })),
+        Some(r) if new_generation || stored.is_none() => {
+            return checked_status(policy, r);
+        }
         _ => return None,
     };
     let mut status = policy.status.clone();
     status.observed_generation = status.observed_generation.max(policy.metadata.generation);
     status.type_checking = type_checking;
     Some(status)
+}
+
+/// The advanced status of `policy` carrying its type-check result, rendered
+/// within the room the policy leaves under [`STATUS_LIMIT`].
+fn checked_status(
+    policy: &ValidatingAdmissionPolicy,
+    resolver: &dyn PolicySchemaResolver,
+) -> Option<ValidatingAdmissionPolicyStatus> {
+    let mut candidate = policy.clone();
+    candidate.status.observed_generation = candidate
+        .status
+        .observed_generation
+        .max(policy.metadata.generation);
+    candidate.status.type_checking = Some(Box::default());
+    let room = STATUS_LIMIT.saturating_sub(encoded_len(&candidate));
+    let warnings = check_policy_within(resolver, policy, TYPE_CHECK_BUDGET, room);
+    candidate.status.type_checking = Some(Box::new(TypeChecking {
+        expression_warnings: warnings,
+    }));
+    if encoded_len(&candidate) > STATUS_LIMIT {
+        // Not expected (the allowance over-counts each warning); keep the
+        // result storable and visibly incomplete.
+        let first = policy.spec.validations.first().map(|_| ExpressionWarning {
+            field_ref: "spec.validations[0].expression".to_owned(),
+            warning: output_warning(),
+        });
+        candidate.status.type_checking = Some(Box::new(TypeChecking {
+            expression_warnings: first.into_iter().collect(),
+        }));
+        if encoded_len(&candidate) > STATUS_LIMIT {
+            return None;
+        }
+    }
+    Some(candidate.status)
 }
 
 /// Keeps every policy's `status.observedGeneration` (and, with a schema
@@ -154,8 +246,22 @@ where
         let Some(cached) = self.policies.get_cluster(name) else {
             return Ok(ReconcileAction::Done);
         };
-        let resolver = self.schema.as_ref().map(|s| &*s.0);
-        let Some(status) = status_to_write(&cached.0, resolver) else {
+        let status = match self.schema.clone() {
+            // Type checking: bounded, but CPU work, so off the async workers
+            // ([module docs](self#worker-use)).
+            Some(schema) => {
+                let policy = std::sync::Arc::clone(&cached);
+                tokio::task::spawn_blocking(move || status_to_write(&policy.0, Some(&*schema.0)))
+                    .await
+                    .map_err(|e| {
+                        ControllerError::reconcile(format!(
+                            "type check validatingadmissionpolicy {name}: {e}"
+                        ))
+                    })?
+            }
+            None => status_to_write(&cached.0, None),
+        };
+        let Some(status) = status else {
             return Ok(ReconcileAction::Done);
         };
         let mut policy = cached.0.clone();
@@ -337,6 +443,81 @@ mod tests {
             }],
         }));
         assert_eq!(status_to_write(&kept, Some(r)), None);
+    }
+
+    /// RC16FB-03-F: a storable policy whose warnings would render to
+    /// megabytes (50 validations of ~5 KB, eight typed errors each, every
+    /// one quoting its 5 KB source line) gets a status that encodes within
+    /// [`STATUS_LIMIT`]: whole warnings for the leading expressions, then
+    /// the output warning; the same result every time, and a later edit
+    /// that fixes the expressions reconciles to `{}`.
+    #[test]
+    fn rc17_fb03f_status_stays_within_the_object_limit() {
+        let r: &dyn PolicySchemaResolver = &Deployments;
+        let literal = "x".repeat(600);
+        let expr = (0..8)
+            .map(|_| format!("object.spec.replicas > '{literal}'"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        let mut p = checked(1, 0, &expr);
+        p.spec.validations = (0..50)
+            .map(|_| Validation {
+                expression: expr.clone(),
+                ..Validation::default()
+            })
+            .collect();
+        assert!(encoded_len(&p) < 300_000, "the policy itself is storable");
+        let s = status_to_write(&p, Some(r)).unwrap();
+        let warnings = &s.type_checking.as_deref().unwrap().expression_warnings;
+        let last = warnings.last().unwrap();
+        assert_eq!(last.warning, crate::vaptypecheck::output_warning());
+        assert!(
+            warnings.len() > 5 && warnings.len() < 50,
+            "{}",
+            warnings.len()
+        );
+        assert_eq!(
+            last.field_ref,
+            format!("spec.validations[{}].expression", warnings.len() - 1)
+        );
+        let mut written = p.clone();
+        written.status = s.clone();
+        let size = encoded_len(&written);
+        assert!(size <= STATUS_LIMIT, "{size}");
+        assert!(size > STATUS_LIMIT - 200_000, "the room is used: {size}");
+        assert_eq!(status_to_write(&p, Some(r)), Some(s));
+
+        written.metadata.generation = 2;
+        for v in &mut written.spec.validations {
+            v.expression = "object.spec.replicas > 1".to_owned();
+        }
+        let s = status_to_write(&written, Some(r)).unwrap();
+        assert_eq!((s.observed_generation, result(&s)), (2, Some(vec![])));
+    }
+
+    /// RC16FB-03-F fallback: a policy that leaves no room for any warning
+    /// gets only the output warning; one that cannot carry even that
+    /// (already at the limit) is not written.
+    #[test]
+    fn rc17_fb03f_no_room_reduces_or_skips_the_write() {
+        let r: &dyn PolicySchemaResolver = &Deployments;
+        let mut p = checked(1, 0, CONFUSED);
+        p.metadata.annotations =
+            Some([("pad".to_owned(), "p".repeat(STATUS_LIMIT - 1_000))].into());
+        let s = status_to_write(&p, Some(r)).unwrap();
+        assert_eq!(
+            result(&s),
+            Some(vec![(
+                "spec.validations[0].expression".to_owned(),
+                crate::vaptypecheck::output_warning()
+            )])
+        );
+        let mut written = p.clone();
+        written.status = s;
+        assert!(encoded_len(&written) <= STATUS_LIMIT);
+
+        p.metadata.annotations = Some([("pad".to_owned(), "p".repeat(STATUS_LIMIT))].into());
+        assert_eq!(status_to_write(&p, Some(r)), None);
     }
 
     fn policy(generation: i64, observed: i64) -> ValidatingAdmissionPolicy {

@@ -1319,7 +1319,9 @@ pub(crate) fn collect_subject_attribute(
 ///   `UTCTime`, `GeneralizedTime` and `BOOLEAN` are validated as cryptobyte
 ///   does, then `Ok(None)`: a valid non-string value, which
 ///   `pkix.Name.FillFromRDNSequence` skips; `OCTET STRING`, `NULL` and every
-///   other tag are carried raw: `Ok(None)` too;
+///   other low-tag-number identifier is carried raw: `Ok(None)` too;
+/// * a high-tag-number identifier (low five bits `0x1f`) is refused, as
+///   cryptobyte refuses it;
 /// * a value Go refuses is an error: Go then rejects the whole request
 ///   (create validation refuses it, and the signer never signs it).
 ///
@@ -1328,6 +1330,11 @@ pub(crate) fn collect_subject_attribute(
 /// # Errors
 /// [`AuthError`] for a value Go's parser refuses.
 pub(crate) fn decode_request_value(tag: u8, value: &[u8]) -> AuthResult<Option<String>> {
+    // cryptobyte `ReadAnyASN1Element` (`asn1.go:755-768`) refuses a
+    // high-tag-number identifier before any raw-value fallback.
+    if tag & 0x1F == 0x1F {
+        return Err(invalid_request_value("high-tag-number identifier"));
+    }
     let valid = match tag {
         TAG_UTF8_STRING | TAG_TELETEX_STRING | TAG_PRINTABLE_STRING | TAG_IA5_STRING
         | TAG_BMP_STRING => return decode_directory_string(tag, value).map(Some),
