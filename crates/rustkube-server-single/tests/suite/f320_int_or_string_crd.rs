@@ -467,8 +467,10 @@ async fn seed(handle: &ServerHandle, name: &str, bytes: Vec<u8>) {
 /// upstream (`v1/conversion.go:58-70` decodes raw JSON,
 /// `validation.go:203-218` compares). An rc16 CRD stored with a spaced array
 /// default and reordered object-default keys keeps its legacy forms through a
-/// GET, relabel, PUT round trip. A real default change, or a new version with
-/// a legacy form, is still 422.
+/// GET, relabel, PUT round trip, and the relabel keeps the generation (r4,
+/// audit2 R3-2: `strategy.go:91-107` compares the decoded spec). A real
+/// default change, or a new version with a legacy form, is still 422; an
+/// allowed spec change bumps the generation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn f320_r3_rc16_raw_json_defaults_compare_semantically_on_update() {
     let dir = TempDir::new().unwrap();
@@ -476,11 +478,7 @@ async fn f320_r3_rc16_raw_json_defaults_compare_semantically_on_update() {
         .await
         .unwrap();
     let admin = Https::admin(&handle);
-    let mut schema = legacy_schema();
-    let spec = &mut schema["properties"]["spec"]["properties"];
-    spec["list"] = json!({"type": "array", "items": {"type": "integer"}, "default": "__ARR__"});
-    spec["obj"] = json!({"type": "object", "default": "__OBJ__", "properties": {
-        "a": {"type": "integer"}, "b": {"type": "integer"}}});
+    let schema = raw_defaults_schema();
     let crd = stored_crd("rawdefaults", "RawDefault", &schema, &valid_schema())
         .to_string()
         .replace(r#""__ARR__""#, "[1, 2]")
@@ -501,8 +499,17 @@ async fn f320_r3_rc16_raw_json_defaults_compare_semantically_on_update() {
     let list = &got["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
         ["list"];
     assert_eq!(list["default"], json!([1, 2]));
+    let generation = got["metadata"]["generation"].clone();
+    assert!(generation.as_i64().is_some(), "{got}");
     got["metadata"]["labels"] = json!({"f320": "relabeled"});
     let relabeled = admin.put(&path, &got).await.expect(200).json;
+    assert_eq!(
+        relabeled["metadata"]["generation"], generation,
+        "a relabel with reformatted JSON values keeps the generation"
+    );
+    let reread = admin.get(&path).await.expect(200).json;
+    assert_eq!(reread["metadata"]["generation"], generation);
+    assert_eq!(reread["metadata"]["labels"]["f320"], "relabeled");
 
     let mut changed = relabeled.clone();
     changed["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
@@ -525,6 +532,80 @@ async fn f320_r3_rc16_raw_json_defaults_compare_semantically_on_update() {
     let now = admin.get(&path).await.expect(200).json;
     assert_eq!(now["spec"]["versions"].as_array().map(Vec::len), Some(2));
     assert_eq!(now["spec"], relabeled["spec"], "nothing persisted");
+
+    // An allowed spec change (the valid version's schema) bumps the generation.
+    let mut allowed = now.clone();
+    allowed["spec"]["versions"][1]["schema"]["openAPIV3Schema"]["description"] = json!("r4 edit");
+    let bumped = admin.put(&path, &allowed).await.expect(200).json;
+    let next = generation.as_i64().map(|g| g + 1);
+    assert_eq!(bumped["metadata"]["generation"].as_i64(), next, "{bumped}");
+    let reread = admin.get(&path).await.expect(200).json;
+    assert_eq!(reread["metadata"]["generation"].as_i64(), next);
+
+    handle.shutdown().await.unwrap();
+}
+
+/// The rc16 legacy schema plus an integer-array `list` and an object `obj`,
+/// both with a placeholder raw default (`"__ARR__"`, `"__OBJ__"`).
+fn raw_defaults_schema() -> Value {
+    let mut schema = legacy_schema();
+    let spec = &mut schema["properties"]["spec"]["properties"];
+    spec["list"] = json!({"type": "array", "items": {"type": "integer"}, "default": "__ARR__"});
+    spec["obj"] = json!({"type": "object", "default": "__OBJ__", "properties": {
+        "a": {"type": "integer"}, "b": {"type": "integer"}}});
+    schema
+}
+
+/// F-320 r4 (audit2 R3-1): numbers keep Go's
+/// `UnmarshalCaseSensitivePreserveInts` types (`int64` exact). Editing a
+/// stored rc16 CRD's int64 default above 2^53 to its float64-equal neighbour
+/// is a schema change, so it is Strict: 422, and storage (bytes and mod
+/// revision) is untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r4_int64_default_edit_is_422_with_storage_unchanged() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-int64"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let schema = raw_defaults_schema();
+    let crd = stored_crd("bigintdefaults", "BigIntDefault", &schema, &valid_schema())
+        .to_string()
+        .replace(r#""__ARR__""#, "[9007199254740992, 2]")
+        .replace(r#""__OBJ__""#, r#"{"b": 1, "a": 2}"#);
+    let bytes = storage_bytes_raw(&crd);
+    let name = format!("bigintdefaults.{LEGACY_GROUP}");
+    seed(&handle, &name, bytes).await;
+    let crs = format!("/apis/{LEGACY_GROUP}/v1/namespaces/default/bigintdefaults");
+    wait_listable(&admin, &crs).await;
+    let key = format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{name}");
+    let path = format!("{CRDS}/{name}");
+    let before = admin.get(&path).await.expect(200).json;
+    let list = &before["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["list"];
+    assert_eq!(list["default"], json!([9_007_199_254_740_992_i64, 2]));
+    let changed = before
+        .to_string()
+        .replace("9007199254740992", "9007199254740993");
+    assert_ne!(changed, before.to_string());
+    let changed: Value = serde_json::from_str(&changed).unwrap();
+    let h = &handle;
+    let entry = |key: String| async move {
+        let e = h.store().get(key.as_bytes(), None).await.unwrap().0;
+        e.map(|e| (e.mod_rev, e.value))
+    };
+    let stored = entry(key.clone()).await;
+    assert!(stored.is_some());
+    let reply = admin.put(&path, &changed).await;
+    assert_eq!(
+        reply.code, 422,
+        "2^53 + 1 is a different int64 default: {}",
+        reply.text
+    );
+    assert!(reply.text.contains("spec.versions[0]"), "{}", reply.text);
+    let after = admin.get(&path).await.expect(200).json;
+    assert_eq!(after, before, "nothing persisted");
+    assert_eq!(entry(key).await, stored, "storage unchanged");
     handle.shutdown().await.unwrap();
 }
 
@@ -589,7 +670,10 @@ async fn f320_r3_nested_metadata_is_422_on_create_and_schema_edit() {
 /// in an `allOf` branch. An ordinary branch is an rc16 shape: the CRD keeps
 /// serving and its field rule is enforced. The canonical `allOf[0]` pair
 /// wrapper with a rule was never admissible (not rc16, not upstream), so even
-/// the stored compile refuses it and that CRD is not served.
+/// the stored compile refuses it and that CRD is not served. The same holds
+/// for a rule one `allOf` below a non-pure wrapper (r4, audit2 R3-3): such a
+/// wrapper is a current shape only, so its whole subtree gets the current
+/// restrictions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn f320_r3_persisted_field_rule_with_allof_rule() {
     let dir = TempDir::new().unwrap();
@@ -610,8 +694,19 @@ async fn f320_r3_persisted_field_rule_with_allof_rule() {
     let wrapper = with_p(json!({"x-kubernetes-int-or-string": true,
         "x-kubernetes-validations": field_rule,
         "allOf": [{"anyOf": pair, "x-kubernetes-validations": [{"rule": "true"}]}]}));
+    let deeper = with_p(json!({"x-kubernetes-int-or-string": true,
+        "x-kubernetes-validations": field_rule,
+        "allOf": [{"anyOf": pair,
+            "allOf": [{"x-kubernetes-validations": [{"rule": "false"}]}]}]}));
     let rc16 = stored_crd("ordinaryrules", "OrdinaryRule", &ordinary, &valid_schema());
     let never = stored_crd("wrapperrules", "WrapperRule", &wrapper, &valid_schema());
+    let deep = stored_crd("deeperrules", "DeeperRule", &deeper, &valid_schema());
+    seed(
+        &handle,
+        &format!("deeperrules.{LEGACY_GROUP}"),
+        storage_bytes(&deep),
+    )
+    .await;
     seed(
         &handle,
         &format!("wrapperrules.{LEGACY_GROUP}"),
@@ -659,5 +754,22 @@ async fn f320_r3_persisted_field_rule_with_allof_rule() {
     let p = &stored["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
         ["p"];
     assert_eq!(p["allOf"][0]["x-kubernetes-validations"][0]["rule"], "true");
+    admin
+        .get(&format!(
+            "/apis/{LEGACY_GROUP}/v1/namespaces/default/deeperrules"
+        ))
+        .await
+        .expect(404);
+    let stored = admin
+        .get(&format!("{CRDS}/deeperrules.{LEGACY_GROUP}"))
+        .await
+        .expect(200)
+        .json;
+    let p = &stored["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["p"];
+    assert_eq!(
+        p["allOf"][0]["allOf"][0]["x-kubernetes-validations"][0]["rule"],
+        "false"
+    );
     handle.shutdown().await.unwrap();
 }
