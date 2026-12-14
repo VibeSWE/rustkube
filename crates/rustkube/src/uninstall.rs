@@ -596,7 +596,8 @@ fn fixed_layout(
                 layout.agent = Some(f);
             }
             Err(e) if legacy => warnings.push(rc16_unit_warning(&e)),
-            Err(e) => return Err(unresolved_agent(&e, roles)),
+            // NEGATIVE CONTROL M8: on a dual-role host only a warning.
+            Err(e) => warnings.push(unresolved_agent(&e, roles)),
         }
     }
     if let Err(e) = colocated_layout(roles, read, probe) {
