@@ -743,6 +743,9 @@ struct PodState {
     /// container is started any more (upstream `syncPod` returns before
     /// `SyncPod` on a terminal phase, `kubelet.go:2121-2123`).
     starts_blocked: bool,
+    /// F-330 r3: a deleting pod's record, log and volume removal waits for
+    /// the delivery of its final status ([`Worker::finish`]).
+    removal_deferred: bool,
     /// [`Worker::status_pod`] cache: (pod it was derived from, local status
     /// version, derived pod).
     status_pod: Option<(Arc<PodObj>, u64, Arc<PodObj>)>,
@@ -6140,9 +6143,17 @@ impl<E: KubeletEnv> Worker<E> {
         // Their writable container filesystems (overlay mounts + upper
         // layers) are released right away, independently of that retention,
         // so completed Jobs kept for history hold no mounts or layer disk.
+        //
+        // F-330 r3: a deleting pod whose final status is not delivered yet
+        // keeps its records, logs and volumes; [`Self::finish`] removes them
+        // in this same order once it is (never awaited here).
+        let defer =
+            net_released && self.is_deleting() && messages_final && !self.status_delivered();
         if !net_released {
             ok = false;
-        } else if self.is_deleting() && messages_final && self.status_delivered() {
+        } else if defer {
+            self.st.removal_deferred = true;
+        } else if self.is_deleting() && messages_final {
             if !Box::pin(self.remove_sandbox_and_logs()).await {
                 ok = false;
             }
@@ -6155,6 +6166,18 @@ impl<E: KubeletEnv> Worker<E> {
             // termination message (`write_terminating_status`).
             return false;
         }
+        if defer {
+            return ok;
+        }
+        ok &= Box::pin(self.teardown_volumes()).await;
+        ok
+    }
+
+    /// Tears down the pod's volumes (once its containers are stopped and,
+    /// for a deleting pod, their records and logs removed). `false` (retried)
+    /// on failure.
+    async fn teardown_volumes(&mut self) -> bool {
+        let mut ok = true;
         // Release every cached `O_PATH` `VolumeHandle` this worker holds on
         // the pod's volume / CSI mounts BEFORE `vols.teardown(&uid)`, so CSI
         // `NodeUnpublishVolume` (`umount`) is never blocked with `EBUSY` by
@@ -6389,6 +6412,17 @@ impl<E: KubeletEnv> Worker<E> {
                     cleanup_delay = (cleanup_delay * 2).min(defaults::CLEANUP_RETRY_MAX);
                     continue;
                 }
+                cleanup_delay = defaults::CLEANUP_RETRY_INITIAL;
+            }
+            if self.st.removal_deferred {
+                if !Box::pin(self.teardown_volumes()).await {
+                    if !self.wait(cleanup_delay).await {
+                        return;
+                    }
+                    cleanup_delay = (cleanup_delay * 2).min(defaults::CLEANUP_RETRY_MAX);
+                    continue;
+                }
+                self.st.removal_deferred = false;
                 cleanup_delay = defaults::CLEANUP_RETRY_INITIAL;
             }
             if self.removed {

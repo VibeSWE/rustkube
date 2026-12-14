@@ -594,25 +594,20 @@ async fn lost_status_response_then_reversed_value_is_reconciled_live() {
 #[tokio::test(start_paused = true)]
 async fn hanging_status_io_never_delays_the_kill() {
     let h = Harness::start().await;
-    let uid = h
-        .create_pod(&pod("web", vec![container("app")]))
-        .metadata
-        .uid;
+    let mut p = pod("web", vec![container("app"), container("side")]);
+    p.spec.restart_policy = "Never".to_owned();
+    let uid = h.create_pod(&p).metadata.uid;
     wait_until("Ready", Duration::from_secs(30), || ready(&h)).await;
     h.api.delay_gets("pods", Duration::from_secs(600));
-    // A status change the worker reports while status I/O hangs.
-    h.rt.crash(&container_id(&uid, "app", 0), 1);
-    wait_until("restarted", Duration::from_secs(60), || {
-        h.containers_named(&uid, "app")
-            .iter()
-            .any(|c| c.attempt == 1 && c.is_running())
-    })
-    .await;
+    // A status change (the side container exits) is reported while status
+    // I/O hangs; `app` keeps running.
+    h.rt.crash(&container_id(&uid, "side", 0), 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
     h.api
         .delete::<v1::Pod>(NS, "web", Some(30))
         .expect("delete");
     wait_until("kill started", Duration::from_secs(5), || {
-        !h.ops_matching("stop app#1").is_empty()
+        !h.ops_matching("stop app#0").is_empty()
     })
     .await;
     h.api.delay_gets("pods", Duration::ZERO);
