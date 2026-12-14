@@ -21,8 +21,9 @@ B=$1; SIDE=$2; O=$3
 mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/values.txt"
 exec 7>"$O/xtrace.log"; BASH_XTRACEFD=7; PS4='+ $(date -u +%T) ${LINENO}: '; set -x
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
-declare -A TAG=([f349_prestop_runs_after_inventory_error]="[F-349]" [f349_2_shorter_delete_grace_during_backoff]="[F349-2]")
-case_line() { local t=""; [ "$2" = INFO ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
+declare -A TAG=([r3_1_replacement_kill_each_prestop_once_plain]="[F349-R2-1]" [r3_1_replacement_kill_each_prestop_once_inv_fail]="[F349-R2-1]"
+  [r3_2_delete_5s_during_slow_inventory]="[F349-R2-2]" [r3_5_grace_1s_prestop_after_one_inventory_failure]="[F349-R2-5]")
+case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 val() { local k=$1; shift; printf 'VAL %s %s\n' "$k" "$*" >>"$O/values.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 R=/var/lib/rkf349; KC=$R/admin.kubeconfig; NS=f349; RK_PID=; REG_PID=; ANCHOR=
@@ -235,6 +236,140 @@ why2="relative to the DELETE --grace-period=5 (eviction $(python3 -I -c 'import 
 if [ "$SIDE" != kind ] && [ "$alive2" != yes ]; then case_line f349_2_shorter_delete_grace_during_backoff INFO "venue: the container died with the runtime :: $why2"
 elif [ "$pr2" = yes ] && [ "$sa2" = yes ] && [ "$sg2" != never ] && [ "$sg2" -ge 2 ] && [ "$sg2" -le 7 ]; then case_line f349_2_shorter_delete_grace_during_backoff PASS "$why2"
 else case_line f349_2_shorter_delete_grace_during_backoff FAIL "$why2 (want the preStop, SIGTERM after it, and the kill 2..7 s after the hook)"; fi
+# ------------------------------------------------------------------------------------------------ r3 (coordinator 2026-12-14)
+# Runtime helpers. down/up: the r1 outage (anchor SIGSTOPped + rt SIGKILLed | containerd stopped): every list fails at once.
+# freeze/thaw: rt (| containerd) SIGSTOPped, so an inventory list HANGS and then succeeds (a slow, successful list).
+RTF=
+rt_down() { if [ "$SIDE" = kind ]; then docker exec rkf349-control-plane systemctl stop containerd || die "stop containerd ($1)"
+  else local a r; a=$(procs rustkube-anchor | head -1); r=$(rt_pid "$a" || true); [ -n "$a" ] && [ -n "$r" ] || die "$1: no anchor/rt"
+    ANCHOR=$a; kill -STOP "$a"; kill -KILL "$r"; sleep 0.5; rt_gone "$r" || die "$1: rt $r survived SIGKILL"; fi; }
+rt_up() { if [ "$SIDE" = kind ]; then docker exec rkf349-control-plane systemctl start containerd || die "start containerd ($1)"
+  else local a=$ANCHOR; kill -CONT "$a"; ANCHOR=; for _ in $(seq 1 20); do rt_pid "$a" >/dev/null && break; sleep 0.5; done; fi; }
+rt_freeze() { if [ "$SIDE" = kind ]; then docker exec rkf349-control-plane sh -c 'kill -STOP $(pidof containerd)' || die "freeze containerd ($1)"
+  else RTF=$(rt_pid "$(procs rustkube-anchor | head -1)" || true); [ -n "$RTF" ] || die "$1: no rt to freeze"; kill -STOP "$RTF"; fi; }
+rt_thaw() { if [ "$SIDE" = kind ]; then docker exec rkf349-control-plane sh -c 'kill -CONT $(pidof containerd)' || die "thaw containerd ($1)"
+  else kill -CONT "$RTF"; RTF=; fi; }
+# shellcheck disable=SC2154
+trap 'rc0=$?; set +e; [ -n "$RTF" ] && kill -CONT "$RTF" 2>/dev/null; [ "$SIDE" = kind ] && docker exec rkf349-control-plane sh -c "kill -CONT \$(pidof containerd)" >/dev/null 2>&1; (exit $rc0); cleanup' EXIT
+running() { for _ in $(seq 1 180); do [ "$(k -n "$NS" get pod "$1" -o 'jsonpath={.status.containerStatuses[*].state.running.startedAt}' 2>/dev/null | wc -w)" -ge "${2:-1}" ] && return 0; sleep 1; done
+  die "$1 never running: $(k -n "$NS" describe pod "$1" 2>&1 | tail -n 12 | tr '\n' ' ' | cut -c1-400)"; }
+wait_gone() { local g=; for _ in $(seq 1 "${2:-240}"); do k -n "$NS" get pod "$1" >/dev/null 2>&1 || { g=$(date +%s.%N); break; }; sleep 0.5; done; echo "$g"; }
+cnt() { nodesh "cat $HP/$1 2>/dev/null | wc -l" 2>/dev/null | tr -d ' \n' || echo 0; }
+
+# [F349-R2-1] r3_1_replacement_kill_each_prestop_once_{plain,inv_fail}: pod with apps a and b (grace 300; each app exits on
+# SIGTERM); a's preStop appends a line then sleeps 15 s, b's appends a line then sleeps 1 s. DELETE (grace 300), then at +4 s,
+# while a's hook runs, a replacement kill: DELETE --grace-period=20 (inv_fail: the runtime goes down just before it and
+# comes back 2 s later, so the replacement's first inventory fails). Each container's preStop must have run exactly once
+# (line counts; kind reported beside).
+r31() { # <variant plain|inv_fail>
+  local v=$1 pn=f349r31${1//_/} why
+  nodesh "rm -f $HP/r31-$v-*" || true
+  k apply -f - >"$O/apply-r31-$v.out" 2>&1 <<EOF || die "apply $pn: $(tail -c 300 "$O/apply-r31-$v.out")"
+apiVersion: v1
+kind: Pod
+metadata: {name: $pn, namespace: $NS}
+spec:
+  terminationGracePeriodSeconds: 300
+  containers:
+  - name: a
+    image: $IMAGE
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]
+    lifecycle: {preStop: {exec: {command: ["sh", "-c", "echo x >>/r/r31-$v-a; sleep 15"]}}}
+    volumeMounts: [{name: r, mountPath: /r}]
+  - name: b
+    image: $IMAGE
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]
+    lifecycle: {preStop: {exec: {command: ["sh", "-c", "echo x >>/r/r31-$v-b; sleep 1"]}}}
+    volumeMounts: [{name: r, mountPath: /r}]
+  volumes:
+  - {name: r, hostPath: {path: $HP, type: Directory}}
+EOF
+  running "$pn" 2; sleep 3
+  k -n "$NS" delete pod "$pn" --wait=false >/dev/null 2>&1 || die "delete $pn"
+  sleep 4; local a4; a4=$(cnt "r31-$v-a")
+  [ "$v" = inv_fail ] && rt_down "r31"
+  k -n "$NS" delete pod "$pn" --grace-period=20 --wait=false >/dev/null 2>&1 || die "replacement delete $pn"
+  [ "$v" = inv_fail ] && { sleep 2; rt_up "r31"; }
+  local g; g=$(wait_gone "$pn" 240); local ca cb; ca=$(cnt "r31-$v-a"); cb=$(cnt "r31-$v-b")
+  val "r31_${v}_prestop_counts" "a=$ca b=$cb"
+  why="a's hook running at the replacement: $([ "${a4:-0}" -ge 1 ] && echo yes || echo no); preStop runs a=$ca b=$cb; pod gone: $([ -n "$g" ] && echo yes || echo no)"
+  if [ "${a4:-0}" -lt 1 ]; then case_line "r3_1_replacement_kill_each_prestop_once_${v}_info" INFO "[F349-R2-1] NOT_COVERED: a's preStop had not started at the replacement :: $why"
+  elif [ "$ca" = 1 ] && [ "$cb" = 1 ] && [ -n "$g" ]; then case_line "r3_1_replacement_kill_each_prestop_once_$v" PASS "$why"
+  else case_line "r3_1_replacement_kill_each_prestop_once_$v" FAIL "$why (want exactly one preStop per container, pod gone)"; fi; }
+log "[5] r3 R2-1: replacement kill during a's preStop (plain, then with the replacement's first inventory failing)"
+r31 plain; r31 inv_fail
+
+# [F349-R2-2] r3_2_delete_5s_during_slow_inventory: a drain-style eviction (grace 60) of a pod whose app IGNORES SIGTERM, 1 s
+# preStop; the runtime is FROZEN before the eviction so the first kill's inventory hangs; 2 s later DELETE --grace-period=5;
+# 2 s later the runtime thaws and the list succeeds. Expect the hook once and the kill at most ~4 s (5 s less the hook) after
+# it, not ~59 s. Stop grace after the hook = last heartbeat - preStop done (class short <= 7 s, kind beside).
+log "[6] r3 R2-2: DELETE --grace-period=5 while the first kill's inventory hangs (runtime frozen)"
+nodesh "rm -f $HP/c-*" || true
+k apply -f - >"$O/apply-r32.out" 2>&1 <<EOF || die "apply f349r32: $(tail -c 300 "$O/apply-r32.out")"
+apiVersion: v1
+kind: Pod
+metadata: {name: f349r32, namespace: $NS}
+spec:
+  terminationGracePeriodSeconds: 60
+  containers:
+  - name: main
+    image: $IMAGE
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "trap 'date +%s >>/r/c-sigterm' TERM; while true; do date +%s >/r/c-hb; sleep 0.2; done"]
+    lifecycle: {preStop: {exec: {command: ["sh", "-c", "echo x >>/r/c-prestop-n; date +%s >/r/c-prestop-start; sleep 1; date +%s >/r/c-prestop-done"]}}}
+    volumeMounts: [{name: r, mountPath: /r}]
+  volumes:
+  - {name: r, hostPath: {path: $HP, type: Directory}}
+EOF
+running f349r32; sleep 3
+rt_freeze r32
+k create --raw "/api/v1/namespaces/$NS/pods/f349r32/eviction" -f - >"$O/evict-r32.out" 2>&1 <<EOF || { rt_thaw r32; die "eviction r32: $(tail -c 300 "$O/evict-r32.out")"; }
+{"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": "f349r32", "namespace": "$NS"}}
+EOF
+sleep 2; k -n "$NS" delete pod f349r32 --grace-period=5 --wait=false >/dev/null 2>&1 || { rt_thaw r32; die "delete r32"; }
+T3_DEL=$(date +%s.%N); sleep 2; rt_thaw r32
+g32=$(wait_gone f349r32 240)
+cpd=$(rd c-prestop-done); chb=$(rd c-hb); cpn=$(cnt c-prestop-n)
+sg3=never; [ -n "$g32" ] && [ -n "$chb" ] && [ -n "$cpd" ] && sg3=$(( chb - cpd ))
+cls3=never; [ "$sg3" != never ] && { [ "$sg3" -le 7 ] && cls3=short || cls3=long; }
+val c_prestop_runs "$cpn"; val c_stop_grace_after_hook_class "$cls3"; val c_stop_grace_after_hook_s "$sg3"
+why3="DELETE --grace-period=5 during the hanging list (runtime thawed 2 s later): preStop runs $cpn, stop grace after the hook ${sg3} s ($cls3), pod gone $([ -n "$g32" ] && python3 -I -c 'import sys; print(round(float(sys.argv[1]) - float(sys.argv[2]), 1))' "$g32" "$T3_DEL" || echo never) s after the DELETE"
+if [ "$cpn" = 1 ] && [ "$sg3" != never ] && [ "$sg3" -le 7 ]; then case_line r3_2_delete_5s_during_slow_inventory PASS "$why3"
+else case_line r3_2_delete_5s_during_slow_inventory FAIL "$why3 (want one preStop and the kill <= 7 s after it)"; fi
+
+# [F349-R2-5] r3_5_grace_1s_prestop_after_one_inventory_failure: DELETE --grace-period=1 of a pod with a quick preStop while the
+# runtime is down (the first kill's inventory fails), runtime back 1.5 s later: the preStop must still run once before the stop.
+log "[7] r3 R2-5: grace 1 s DELETE across one inventory failure"
+nodesh "rm -f $HP/d-*" || true
+k apply -f - >"$O/apply-r35.out" 2>&1 <<EOF || die "apply f349r35: $(tail -c 300 "$O/apply-r35.out")"
+apiVersion: v1
+kind: Pod
+metadata: {name: f349r35, namespace: $NS}
+spec:
+  terminationGracePeriodSeconds: 30
+  containers:
+  - name: main
+    image: $IMAGE
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "trap 'date +%s >>/r/d-sigterm; exit 0' TERM; while true; do sleep 0.2; done"]
+    lifecycle: {preStop: {exec: {command: ["sh", "-c", "echo x >>/r/d-prestop-n"]}}}
+    volumeMounts: [{name: r, mountPath: /r}]
+  volumes:
+  - {name: r, hostPath: {path: $HP, type: Directory}}
+EOF
+running f349r35; sleep 3
+rt_down r35
+k -n "$NS" delete pod f349r35 --grace-period=1 --wait=false >/dev/null 2>&1 || die "delete r35"
+sleep 1.5; rt_up r35
+g35=$(wait_gone f349r35 120); dpn=$(cnt d-prestop-n)
+val d_prestop_runs "$dpn"
+why5="grace 1 s DELETE, runtime down 1.5 s: preStop runs $dpn, SIGTERM lines $(cnt d-sigterm), pod gone: $([ -n "$g35" ] && echo yes || echo no)"
+if [ "$dpn" = 1 ] && [ -n "$g35" ]; then case_line r3_5_grace_1s_prestop_after_one_inventory_failure PASS "$why5"
+else case_line r3_5_grace_1s_prestop_after_one_inventory_failure FAIL "$why5 (want exactly one preStop, pod gone)"; fi
+# [F349-R2-4] needs a node-shutdown announcement (logind PrepareForShutdown) during a soft eviction's inventory retry
+case_line r3_4_shutdown_caps_eviction_grace_info INFO "[F349-R2-4] NOT_COVERED: a graceful node-shutdown announcement (and soft memory pressure) cannot be raised against release bytes on a hosted runner (unit-level)"
 # [F349-1] (shutdown replacing the kill while the first inventory is still pending) needs a gated runtime that holds one
 # inventory list pending across a node-shutdown announcement: not stageable from outside the release binary (coordinator: INFO)
 case_line f349_1_shutdown_replacing_kill_pending_inventory INFO "[F349-1] NOT_COVERED: needs a runtime that holds a pending inventory list across a graceful-shutdown group; not stageable against release bytes (unit-level)"

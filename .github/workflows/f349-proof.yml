@@ -143,7 +143,7 @@ jobs:
               d = {}
               try:
                   for l in open(p):
-                      f = l.rstrip("\n").split(None, 2 if tag == "VAL" else 3)
+                      f = l.rstrip("\n").split(None, 2 if tag == "VAL" else 4)
                       if len(f) >= 3 and f[0] == tag:
                           d[f[1]] = f[2]
               except OSError:
@@ -161,11 +161,16 @@ jobs:
               v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
               bad += p != "PASS"
               print(f"| {c} | {n} | {p} | {v} |")
-          print("\n| value (counted: [F-349] plain, [F349-2] b_*) | pos | kind (upstream v1.37.3) | match |\n|---|---|---|---|")
-          for k in ("prestop_ran", "sigterm_after_prestop", "b_prestop_ran", "b_sigterm_after_prestop", "b_stop_grace_after_hook_class"):
+          VK = [("prestop_ran", "[parity]"), ("sigterm_after_prestop", "[parity]"), ("b_prestop_ran", "[parity]"),
+                ("b_sigterm_after_prestop", "[parity]"), ("b_stop_grace_after_hook_class", "[parity]"),
+                ("r31_plain_prestop_counts", "[F349-R2-1]"), ("r31_inv_fail_prestop_counts", "[F349-R2-1]"),
+                ("c_prestop_runs", "[F349-R2-2]"), ("c_stop_grace_after_hook_class", "[F349-R2-2]"), ("d_prestop_runs", "[F349-R2-5]")]
+          print("\n| value (counted) | ledger id | pos | kind (upstream v1.37.3) | match |\n|---|---|---|---|---|")
+          for k, t in VK:
               a, b = vpos.get(k, "<missing>"), vkind.get(k, "<missing>")
               ok = a == b and a != "<missing>"; bad += not ok
-              print(f"| pos_eq_kind_{k} | {a} | {b} | {'PASS' if ok else 'FAIL'} |")
+              print(f"| pos_eq_kind_{k} | {t} | {a} | {b} | {'PASS' if ok else 'FAIL'} |")
+          print(f"\nr3 R2-2 stop grace after the hook (s): pos {vpos.get('c_stop_grace_after_hook_s', '-')}, kind {vkind.get('c_stop_grace_after_hook_s', '-')}")
           print(f"\nstop grace after the hook (s): pos {vpos.get('b_stop_grace_after_hook_s', '-')}, kind {vkind.get('b_stop_grace_after_hook_s', '-')}")
           sys.exit(1 if bad or not pos else 0)
           PY
