@@ -636,6 +636,27 @@ impl Client {
         self.call_ok(Request::StopContainer { id, grace_ms })
     }
 
+    /// [`Self::stop_container`] that calls `sent` once the request frame has
+    /// been fully written to the runtime socket — the runtime then owns the
+    /// stop and its deadline — before waiting for the (deferred) reply.
+    /// `sent` is not called when the request could not be written.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn stop_container_then(
+        &mut self,
+        id: ContainerId,
+        grace_ms: u32,
+        sent: impl FnOnce(),
+    ) -> io::Result<()> {
+        let req_id = self.send(Request::StopContainer { id, grace_ms })?;
+        sent();
+        match self.response(req_id)?.0 {
+            Response::Ok => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     /// `RemoveContainer`.
     ///
     /// # Errors
