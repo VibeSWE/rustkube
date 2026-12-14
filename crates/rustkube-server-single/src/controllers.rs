@@ -1198,15 +1198,19 @@ async fn reconcile_node_spec<C: RkClient>(
         else {
             return false;
         };
-        // F-326 D3/D4: a member Node naming no range gets a block computed
-        // from ONE fresh snapshot of every Node (occupancy rebuilt from
-        // scratch, plus this instance's assignments in flight), and is
-        // written from that same snapshot under its resourceVersion: a
-        // conflict releases the block and recomputes from a new snapshot.
+        // F-326 D3/D4/D8: a member Node naming no range gets a block
+        // computed, under the allocator's exclusive turn, from ONE fresh
+        // snapshot of every Node (plus the outstanding assignments), and is
+        // written from that same snapshot under its resourceVersion; the
+        // turn is held until the write's outcome is recorded. A conflict
+        // frees the block and recomputes from a new snapshot (D9: an
+        // ambiguous outcome keeps it).
         let needs_block =
             |n: &Node| is_member && n.spec.pod_cidr.is_empty() && n.spec.pod_cidrs.is_empty();
+        let mut turn = None;
         if needs_block(&node.0) {
-            let Ok(snapshot) = ipam.refresh(client, ctx).await else {
+            let mut guard = ipam.begin_allocation().await;
+            let Ok(snapshot) = guard.refresh(client, ctx).await else {
                 return false;
             };
             let Some(current) = snapshot.into_iter().find(|n| n.metadata.name == node_name) else {
@@ -1214,6 +1218,7 @@ async fn reconcile_node_spec<C: RkClient>(
                 return true;
             };
             node.0 = current;
+            turn = Some(guard);
         }
 
         let reachable = match check_grace {
@@ -1232,10 +1237,10 @@ async fn reconcile_node_spec<C: RkClient>(
         // A Node that names any range keeps it (never rewritten, even when
         // its fields disagree: the snapshot reports that); its other spec
         // passes still apply.
-        let assign = if needs_block(&node.0) {
-            ipam.allocate(node_name)
-        } else {
-            None
+        let target_rv = node.0.metadata.resource_version.clone();
+        let assign = match turn.as_mut() {
+            Some(guard) if needs_block(&node.0) => guard.allocate(node_name, Some(&target_rv)),
+            _ => None,
         };
         if !apply_node_spec_pass(&mut node.0, assign.as_deref(), is_member, pass) {
             return true;
@@ -1243,9 +1248,10 @@ async fn reconcile_node_spec<C: RkClient>(
         let written = client
             .update_typed(ctx, &Typed(node.0), &UpdateOptions::default())
             .await;
-        if written.is_err() && assign.is_some() {
-            ipam.with(|a| a.release_pending(node_name));
+        if let (Some(guard), Some(_)) = (turn.as_mut(), assign.as_ref()) {
+            guard.record_outcome(node_name, crate::node_ipam::WriteOutcome::of(&written));
         }
+        drop(turn);
         match written {
             Err(e) if e.is_conflict() => {}
             Ok(_) => return true,
@@ -1294,21 +1300,15 @@ pub(crate) async fn reconcile_spec_for_test<C: RkClient>(
     .await
 }
 
-/// F-326 (d): re-derives the occupancy (and its overlap and inconsistency
-/// reports) from the synced informer store after a batch, so a range a
-/// third party wrote after an allocation's snapshot is reported on the
-/// Nodes involved. The controller's own allocations never rely on it: each
-/// LISTs afresh ([`SharedIpam::refresh`]).
-fn resync_ipam(ipam: &SharedIpam, nodes: &[Arc<NodeObj>]) {
-    ipam.with(|a| a.resync(nodes.iter().map(|n| &n.0)));
-}
-
-/// Frees a deleted Node's pod CIDR block unless a Node of that name
-/// (a re-registration) is already back in `nodes`.
-fn release_deleted_node(nodes: &[Arc<NodeObj>], ipam: &SharedIpam, name: &str) {
-    if !nodes.iter().any(|n| n.0.metadata.name == name) {
-        ipam.with(|a| a.release(name));
-    }
+/// F-326 (d) + D8 + B2: REPORTS the overlap and inconsistency problems of
+/// the synced informer store after a batch, so a range a third party wrote
+/// after an allocation's snapshot is reported on the Nodes involved.
+/// Informer delivery never changes the allocator (no occupancy, no
+/// release): every allocation LISTs afresh under its exclusive turn
+/// ([`crate::node_ipam::AllocationGuard::refresh`]).
+fn report_ipam(ipam: &SharedIpam, nodes: &[Arc<NodeObj>]) {
+    let nodes: Vec<&Node> = nodes.iter().map(|n| &n.0).collect();
+    ipam.with(|a| a.report_snapshot(&nodes));
 }
 
 /// Logs and posts (best effort) the queued Node IPAM problems as Warning
@@ -1512,7 +1512,11 @@ pub async fn run_node_controller_with_join<C>(
     let mut init_ok = true;
     // F-326 D3/D4: seed from and iterate ONE fresh snapshot of every Node
     // (members or not: every named range is occupied).
-    let names: Vec<String> = match ipam.refresh(&client, &ctx).await {
+    let listed = {
+        let mut turn = ipam.begin_allocation().await;
+        turn.refresh(&client, &ctx).await
+    };
+    let names: Vec<String> = match listed {
         Ok(nodes) => nodes.into_iter().map(|n| n.metadata.name).collect(),
         Err(e) => {
             log::error(
@@ -1556,7 +1560,7 @@ pub async fn run_node_controller_with_join<C>(
         handle.shutdown_and_join().await;
         return;
     }
-    resync_ipam(&ipam, &node_inf.lister().snapshot().list_all());
+    report_ipam(&ipam, &node_inf.lister().snapshot().list_all());
     post_ipam_reports(&client, &ctx, &ipam).await;
     log::info(
         "node-controller",
@@ -1572,12 +1576,7 @@ pub async fn run_node_controller_with_join<C>(
     loop {
         let names = tokio::select! {
             () = shutdown.cancelled() => break,
-            Some(ev) = node_sub.recv() => {
-                if let InformerEvent::Deleted(n) = &ev {
-                    release_deleted_node(&node_inf.lister().snapshot().list_all(), &ipam, &n.0.metadata.name);
-                }
-                node_event_names(&tracker, &ev)
-            }
+            Some(ev) = node_sub.recv() => node_event_names(&tracker, &ev),
             _ = monitor.tick(), if lease_grace.is_some() && health == NodeHealthOwner::Server => node_inf
                 .lister()
                 .snapshot()
@@ -1609,7 +1608,7 @@ pub async fn run_node_controller_with_join<C>(
                 );
             }
         }
-        resync_ipam(&ipam, &node_inf.lister().snapshot().list_all());
+        report_ipam(&ipam, &node_inf.lister().snapshot().list_all());
         post_ipam_reports(&client, &ctx, &ipam).await;
     }
     handle.shutdown_and_join().await;
@@ -2575,6 +2574,9 @@ mod tests {
 
         // The kubelet renews its Lease AND posts `Ready=True` before the spec
         // update: the 409 retry rechecks BOTH and leaves the worker untainted.
+        // A new store gets its own allocator (F-326 D8: snapshot RVs only
+        // move forward within one store).
+        let cidr = &test_ipam();
         let api = FakeApiServer::new(Arc::new(SystemClock));
         seed_stale_worker(&api, "w-spec-ready", unknown()).await;
         let race = RaceClient::new(
@@ -3802,7 +3804,16 @@ mod imported_pod_cidr_tests {
         (c.to_owned(), vec![c.to_owned()])
     }
 
-    async fn reconcile(api: &FakeApiServer, ipam: &SharedIpam, name: &str, join: bool) -> bool {
+    /// The informer's report pass over the fake's current Nodes.
+    fn report(api: &FakeApiServer, ipam: &SharedIpam) -> Vec<crate::node_ipam::IpamReport> {
+        let nodes = api.list::<Node>();
+        ipam.with(|a| {
+            a.report_snapshot(&nodes.iter().collect::<Vec<_>>());
+            a.take_reports()
+        })
+    }
+
+    async fn reconcile<C: RkClient>(api: &C, ipam: &SharedIpam, name: &str, join: bool) -> bool {
         let ctx = RequestContext::new(node_controller_identity());
         Box::pin(reconcile_node_spec(
             api,
@@ -3853,7 +3864,7 @@ mod imported_pod_cidr_tests {
         }
         assert_eq!(spec_of(&api, "g-new"), block("10.244.6.0/24"));
         assert_eq!(spec_of(&api, "f-new"), block("10.244.7.0/24"));
-        let reports = ipam.with(crate::node_ipam::NodeCidrAllocator::take_reports);
+        let reports = report(&api, &ipam);
         let bad: Vec<_> = reports
             .iter()
             .filter(|r| r.reason == REASON_POD_CIDR_INCONSISTENT)
@@ -3874,10 +3885,7 @@ mod imported_pod_cidr_tests {
         }
         assert_eq!(spec_of(&api, "f-new"), block("10.244.7.0/24"));
         assert_eq!(spec_of(&api, "h-new"), block("10.244.8.0/24"));
-        assert!(
-            ipam.with(crate::node_ipam::NodeCidrAllocator::take_reports)
-                .is_empty()
-        );
+        assert!(report(&api, &ipam).is_empty());
     }
 
     /// F-326 D4: without agent join only the local Node is a member, but
