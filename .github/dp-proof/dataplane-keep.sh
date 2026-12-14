@@ -464,7 +464,7 @@ metadata: {name: dn-x, namespace: rkdp, labels: {app: rkdp-dn}}
 spec:
   nodeName: $CP
   terminationGracePeriodSeconds: 400
-  containers: [{name: c, image: $BUSY, command: ["sh", "-c", "touch /tmp/ready; exec udpsvd 0 5353 echo dn-x"], readinessProbe: {exec: {command: ["test", "-f", "/tmp/ready"]}, periodSeconds: 1, failureThreshold: 1}, lifecycle: {preStop: {exec: {command: ["sleep", "300"]}}}}]
+  containers: [{name: c, image: $BUSY, command: ["sh", "-c", "touch /tmp/ready; exec udpsvd 0 5353 echo dn-x"], readinessProbe: {exec: {command: ["test", "-f", "/tmp/ready"]}, periodSeconds: 1, failureThreshold: 1}, lifecycle: {preStop: {exec: {command: ["sh", "-c", "sleep 15; rm -f /tmp/ready; exec sleep 300"]}}}}]
 ---
 apiVersion: v1
 kind: Pod
@@ -481,12 +481,13 @@ draining_nonserving_case() { # R4-1: a draining (serving) endpoint keeps its flo
   [ "$p" = dn-x ] || { case_line udp_draining_nonserving_evicted FAIL "setup: probe to $DNIP answered '$p'"; return; }
   ctlog_start dn "-p udp"; flow_start 40050 "$DNIP"; sleep 6
   k delete pod -n rkdp dn-x --wait=false >/dev/null
-  for _ in $(seq 1 40); do c=$(dn_cond); [ "$c" = "true/true" ] && break; sleep 1; done; tdel=$(date +%s); sleep 15
-  k exec -n rkdp dn-x -- rm -f /tmp/ready >/dev/null 2>&1 || true
-  for _ in $(seq 1 40); do c=$(dn_cond); [ "${c%%/*}" = false ] && break; sleep 1; done; tns=$(date +%s); sleep 20; tend=$(date +%s)
+  # Deleted with a 400 s grace: terminating=true, still serving while its readiness passes; the preStop hook itself removes
+  # the readiness file after 15 s (no exec into a terminating pod), so the endpoint goes serving=false, terminating=true.
+  for _ in $(seq 1 40); do c=$(dn_cond); [ "$c" = "true/true" ] && break; sleep 1; done; tdel=$(date +%s)
+  for _ in $(seq 1 75); do c=$(dn_cond); [ "${c%%/*}" = false ] && break; sleep 1; done; tns=$(date +%s); sleep 20; tend=$(date +%s)
   ctlog_stop dn; flow_stop 40050
   local db da x o t; db=$(destroys dn 40050 "$tdel" "$tns"); da=$(destroys dn 40050 "$tns" "$tend"); read -r x o t < <(answers 40050 dn-x $((tdel + 1)) "$tns")
-  local why="flow 40050 -> $DNIP:5353: draining (serving/terminating true/true) $((tns - tdel)) s: DESTROY $db, answers dn-x=$x other=$o none=$t; then non-serving (conditions now $c): DESTROY within $((tend - tns)) s: $da"
+  local why="flow 40050 -> $DNIP:5353: draining (serving/terminating true/true) $((tns - tdel)) s (preStop drops readiness at +15 s): DESTROY $db, answers dn-x=$x other=$o none=$t; then non-serving (conditions now $c): DESTROY within $((tend - tns)) s: $da"
   if [ "$db" -eq 0 ] && [ "$x" -ge 10 ] && [ "$t" -eq 0 ] && [ "${c%%/*}" = false ] && [ "$da" -ge 1 ]; then case_line udp_draining_nonserving_evicted PASS "$why"
   else case_line udp_draining_nonserving_evicted FAIL "$why"; fi
   k delete pod -n rkdp dn-x --grace-period=0 --force >/dev/null 2>&1 || true
@@ -689,6 +690,21 @@ uninst() { # node role bin-dir
   else case_line "$2_uninstall_removes" FAIL "table still present after uninstall ($(handle "$1"))"; fi
 }
 helper start server "${DROP[@]}" --bin-dir $P2 >>"$O/dp.log"; ready_all || true
+rb_evidence() { # <tag>: what the rollback node holds (routes, RustKube nft tables, the probe flows' conntrack entries)
+  on rkB "set +e; echo '## ip route'; ip route; echo '## nft tables'; sudo -n nft list tables; echo '## nft rustkube_proxy (head)'; sudo -n nft list table inet rustkube_proxy 2>&1 | head -80
+    echo '## conntrack udp 4009x'; for sp in 40090 40091 40093 40094; do sudo -n conntrack -L -p udp --orig-port-src \$sp 2>/dev/null; done
+    echo '## sysctl'; sysctl net.ipv4.ip_forward net.ipv4.conf.all.route_localnet 2>/dev/null" >"$O/rollback-$1.txt" 2>&1 || true; }
+reboot_rkB() { # nspawn reboot (coordinator 2026-12-14: poweroff + start), then the venue's own plumbing (not RustKube state)
+  local routes; routes=$(on rkB "ip route show | grep -E ' via 10\.77\.0\.11 ' | grep -v ' proto 82'")
+  echo "$routes" >"$O/rkB-venue-routes.txt"
+  sudo machinectl poweroff rkB >/dev/null 2>&1 || true
+  for _ in $(seq 1 90); do sudo machinectl show rkB >/dev/null 2>&1 || break; sleep 1; done
+  sudo machinectl show rkB >/dev/null 2>&1 && return 1
+  sudo machinectl start rkB || return 1
+  for _ in $(seq 1 90); do on rkB true 2>/dev/null && break; sleep 2; done
+  on rkB "grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo -n tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null; sudo -n mount --make-rshared / || true" || return 1
+  while read -r r; do [ -n "$r" ] && on rkB "sudo -n ip route replace $r"; done <<<"$routes"
+  on rkB "echo up=\$(cut -d. -f1 /proc/uptime)s"; }
 uninst_flush_case() { # R4-5: agent `uninstall --keep-data` deletes the kept table AND its UDP translations (NFT_MSG_GETSETELEM dump of
   # its dispatch sets), then the rc16 rollback: rc16 bytes with the proxy enabled, then disabled
   local before after tun step dc dn tc tn
@@ -721,6 +737,7 @@ print(";".join("%s:%s:%s" % (x.get("action"), x.get("status"), (x.get("error") o
     sleep 20; t1=$(date +%s); hon=$(handle rkB)
     flow_stop 40090; flow_stop 40091
     read -r x o t < <(answers 40090 udp-y $((t1 - 10)) "$t1"); read -r x2 o2 _ < <(answers 40091 np-y $((t1 - 10)) "$t1")
+    rb_evidence proxy-on
     local why2="rc16 agent (proxy on) after uninstall --keep-data: table ${hon:-none}; last 10 s ClusterIP flow udp-y=$x other=$o none=$t, NodePort flow np-y=$x2 other=$o2"
     if [ -n "$hon" ] && [ "$x" -ge 5 ] && [ "$o" -eq 0 ] && [ "$x2" -ge 5 ] && [ "$o2" -eq 0 ]; then case_line rollback_rc16_proxy_on PASS "$why2"; else case_line rollback_rc16_proxy_on FAIL "$why2"; fi
   else case_line rollback_rc16_proxy_on FAIL "rc16 agent did not start/ready: $(on rkB "sudo -n tail -c 500 /var/lib/rk-two-node/rk2n-$RID-agent/agent.log" | tr '\n' ' ')"; flow_stop 40090; flow_stop 40091; fi
@@ -734,6 +751,24 @@ print(";".join("%s:%s:%s" % (x.get("action"), x.get("status"), (x.get("error") o
     local why3="rc16 agent --disable-proxy after uninstall --keep-data: table ${hoff:-none}; flow 40092 translated entries $tr1, last 10 s udp-y=$x none=$t (no proxy: unanswered is expected; never a retired backend)"
     if [ -z "$hoff" ] && [ "$tr1" -eq 0 ] && [ "$x" -eq 0 ]; then case_line rollback_rc16_proxy_off PASS "$why3"; else case_line rollback_rc16_proxy_off FAIL "$why3"; fi
   else case_line rollback_rc16_proxy_off FAIL "rc16 agent --disable-proxy did not start/ready"; flow_stop 40092; fi
+  # Variant (coordinator 2026-12-14): uninstall --keep-data -> REBOOT -> rc16 proxy on. Passing here while the no-reboot case
+  # fails = the leftover is kernel state (covered by the reboot-based rollback); failing here = persisted on disk (blocker).
+  helper stop agent >>"$O/dp.log" 2>&1 || true
+  on rkB "sudo -n nft delete table inet rustkube_proxy 2>/dev/null; true"
+  on rkB "sudo -n /var/tmp/rk-un/rustkube uninstall --keep-data --bin /var/tmp/rk-un/rustkube -o json" >"$O/uninstall-agent-keepdata-3.json" 2>&1 || true
+  local up t3 x3 o3 n3 x4 o4 h3
+  if up=$(reboot_rkB); then
+    rb_evidence after-reboot-before-rc16
+    flow_start 40093 "$USVC"; flow_start 40094 "$WKIP" $NP; sleep 4
+    if helper start agent --bin-dir "$P16" "${FR[@]}" >>"$O/dp.log" && agent_ready; then
+      sleep 20; t3=$(date +%s); h3=$(handle rkB); rb_evidence proxy-on-after-reboot
+      flow_stop 40093; flow_stop 40094
+      read -r x3 o3 n3 < <(answers 40093 udp-y $((t3 - 10)) "$t3"); read -r x4 o4 _ < <(answers 40094 np-y $((t3 - 10)) "$t3")
+      local why4="uninstall --keep-data -> reboot ($up) -> rc16 agent (proxy on): table ${h3:-none}; last 10 s ClusterIP flow udp-y=$x3 other=$o3 none=$n3, NodePort flow np-y=$x4 other=$o4"
+      if [ -n "$h3" ] && [ "$x3" -ge 5 ] && [ "$o3" -eq 0 ] && [ "$x4" -ge 5 ] && [ "$o4" -eq 0 ]; then case_line rollback_rc16_proxy_on_after_reboot PASS "$why4"; else case_line rollback_rc16_proxy_on_after_reboot FAIL "$why4"; fi
+    else case_line rollback_rc16_proxy_on_after_reboot FAIL "rc16 agent did not start/ready after the reboot: $(on rkB "sudo -n tail -c 500 /var/lib/rk-two-node/rk2n-$RID-agent/agent.log" | tr '\n' ' ')"; flow_stop 40093; flow_stop 40094; fi
+    helper stop agent >>"$O/dp.log" 2>&1 || true
+  else case_line rollback_rc16_proxy_on_after_reboot FAIL "reboot of rkB failed"; fi
   ctlog_stop un
 }
 uninst_flush_case || true
