@@ -278,6 +278,28 @@ pub struct Layout {
     /// (whose `cni` journals that node's `ADD`s wrote): the CNI `DEL`
     /// searches these ([`Self::cni_search_path`], F-322).
     pub cni_paths: Vec<CniSearchPath>,
+    /// The kubelet's logind `InhibitDelayMaxSec` drop-in
+    /// ([`rk_kubelet::logind::DROPIN_NAME`]): removed when it is RustKube's
+    /// own and no role that stays arms graceful node shutdown (F-342).
+    /// Empty: not looked at.
+    pub logind_dropin: PathBuf,
+    /// A role that stays installed arms graceful node shutdown: the drop-in
+    /// stays ([`super::resolve_roles`]).
+    pub keep_logind_dropin: bool,
+}
+
+/// What the scan found at [`Layout::logind_dropin`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum LogindDropin {
+    /// No such file (or not looked at).
+    #[default]
+    Absent,
+    /// Exactly what the kubelet writes ([`rk_kubelet::logind::is_own_dropin`]).
+    Ours,
+    /// Another file of that name: never touched.
+    Foreign,
+    /// It could not be read: kept.
+    Unreadable(String),
 }
 
 /// Where a [`CniSearchPath`]'s dirs come from.
@@ -406,6 +428,9 @@ impl Layout {
             keep_overlay_device: false,
             protect_roots: Vec::new(),
             cni_paths: Vec::new(),
+            logind_dropin: Path::new(rk_kubelet::logind::DROPIN_DIR)
+                .join(rk_kubelet::logind::DROPIN_NAME),
+            keep_logind_dropin: false,
         }
     }
 
@@ -769,6 +794,9 @@ pub enum Step {
     RemoveTree(PathBuf),
     /// Remove one file or symlink.
     RemoveFile(PathBuf),
+    /// Remove RustKube's logind drop-in (ownership re-verified right
+    /// before), then make logind reload its configuration (F-342).
+    RemoveLogindDropin(PathBuf),
     /// `systemctl daemon-reload`.
     DaemonReload,
 }
@@ -794,6 +822,7 @@ impl Step {
             Self::DeleteNftTable { .. } => "delete-nft-table",
             Self::RemoveTree(_) => "remove-tree",
             Self::RemoveFile(_) => "remove-file",
+            Self::RemoveLogindDropin(_) => "remove-logind-dropin",
             Self::DaemonReload => "daemon-reload",
         }
     }
@@ -814,7 +843,8 @@ impl Step {
             | Self::Unmount(p)
             | Self::RemoveCgroup(p)
             | Self::RemoveTree(p)
-            | Self::RemoveFile(p) => p.display().to_string(),
+            | Self::RemoveFile(p)
+            | Self::RemoveLogindDropin(p) => p.display().to_string(),
             Self::DeleteForwardAccept(tool) => {
                 format!("{tool} filter: FORWARD jumps + {FORWARD_ACCEPT_CHAIN}")
             }
@@ -1211,6 +1241,7 @@ fn plan_files(layout: &Layout, scan: &Scan, opts: Options, p: &mut Plan) {
     if units_removed {
         p.steps.push(Step::DaemonReload);
     }
+    plan_logind_dropin(layout, scan, p);
     if layout.keep_bin {
         if exists(&layout.bin) {
             p.kept.push(Kept {
@@ -1232,6 +1263,26 @@ fn plan_files(layout: &Layout, scan: &Scan, opts: Options, p: &mut Plan) {
             None => p.steps.push(Step::RemoveFile(layout.bin.clone())),
         }
     }
+}
+
+/// F-342: the logind drop-in goes when it is ours and no staying role arms
+/// graceful node shutdown; a foreign or unreadable file of that name stays.
+fn plan_logind_dropin(layout: &Layout, scan: &Scan, p: &mut Plan) {
+    let what = layout.logind_dropin.display().to_string();
+    let why = match &scan.logind_dropin {
+        LogindDropin::Absent => return,
+        LogindDropin::Ours if layout.keep_logind_dropin => {
+            "the role that stays installed arms graceful node shutdown with it".to_owned()
+        }
+        LogindDropin::Ours => {
+            p.steps
+                .push(Step::RemoveLogindDropin(layout.logind_dropin.clone()));
+            return;
+        }
+        LogindDropin::Foreign => "not written by RustKube (its content differs)".to_owned(),
+        LogindDropin::Unreadable(e) => format!("cannot be read ({e}): verify it"),
+    };
+    p.kept.push(Kept { what, why });
 }
 
 /// Human-readable plan (the `--dry-run` text).
@@ -1256,6 +1307,8 @@ pub fn render_plan(plan: &Plan) -> String {
 pub struct Scan {
     /// RustKube unit names whose unit file ([`Layout::unit_file`]) exists.
     pub unit_files: Vec<String>,
+    /// [`Layout::logind_dropin`]'s state (F-342).
+    pub logind_dropin: LogindDropin,
     /// RustKube unit names systemd reports active / activating.
     pub active_units: Vec<String>,
     /// Processes running the installed binary outside RustKube's units.
