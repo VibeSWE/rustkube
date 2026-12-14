@@ -87,7 +87,7 @@ FM='o.get("fieldManager") == "rc17-check" and o.get("fieldValidation") == "Stric
 APPLY=(apply --server-side --field-manager=rc17-check --validate=strict -f -)
 
 log "[2] server-side apply create/update (+ dry runs)"
-m=$(mark); cm rk-ssa v1 | k "${APPLY[@]}" >/dev/null; check_m=$m
+m=$(mark); cm rk-ssa v1 | k "${APPLY[@]}" >/dev/null 2>>"$O/ops.err" || true
 run_case ssa_create "$m" rk-ssa CREATE false "$FM"
 m=$(mark); cm rk-ssa v2 | k "${APPLY[@]}" >/dev/null 2>>"$O/ops.err" || true
 run_case ssa_update "$m" rk-ssa UPDATE false "$FM"
