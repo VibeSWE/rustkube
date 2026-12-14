@@ -235,5 +235,8 @@ why2="relative to the DELETE --grace-period=5 (eviction $(python3 -I -c 'import 
 if [ "$SIDE" != kind ] && [ "$alive2" != yes ]; then case_line f349_2_shorter_delete_grace_during_backoff INFO "venue: the container died with the runtime :: $why2"
 elif [ "$pr2" = yes ] && [ "$sa2" = yes ] && [ "$sg2" != never ] && [ "$sg2" -ge 2 ] && [ "$sg2" -le 7 ]; then case_line f349_2_shorter_delete_grace_during_backoff PASS "$why2"
 else case_line f349_2_shorter_delete_grace_during_backoff FAIL "$why2 (want the preStop, SIGTERM after it, and the kill 2..7 s after the hook)"; fi
+# [F349-1] (shutdown replacing the kill while the first inventory is still pending) needs a gated runtime that holds one
+# inventory list pending across a node-shutdown announcement: not stageable from outside the release binary (coordinator: INFO)
+case_line f349_1_shutdown_replacing_kill_pending_inventory INFO "[F349-1] NOT_COVERED: needs a runtime that holds a pending inventory list across a graceful-shutdown group; not stageable against release bytes (unit-level)"
 log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE)"
 exit 0
