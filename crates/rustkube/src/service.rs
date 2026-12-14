@@ -715,6 +715,31 @@ mod tests {
         assert!(String::from_utf8_lossy(&out).contains("ExecStart=/usr/local/bin/rustkube server"));
     }
 
+    /// DO NOT LAND: F-323 negative control. The base agent unit's
+    /// ExecStart must be rejected by the real `rustkube agent` parser.
+    #[test]
+    fn agent_execstart_parses_with_the_real_agent_parser() {
+        let mode = Mode::Agent {
+            join: "https://10.0.0.5:6443".to_owned(),
+            token_file: PathBuf::from(JOIN_TOKEN_FILE),
+        };
+        let u = render(&mode, Path::new(DEFAULT_BIN), false).unwrap();
+        let exec = lines(&u[1].1)
+            .into_iter()
+            .find_map(|l| l.strip_prefix("ExecStart="))
+            .expect("ExecStart");
+        let mut words: Vec<&str> = exec.split_whitespace().collect();
+        assert_eq!(words.first(), Some(&DEFAULT_BIN), "{exec}");
+        assert_eq!(words.get(1), Some(&"agent"), "{exec}");
+        assert_eq!(words.pop(), Some("$RUSTKUBE_AGENT_ARGS"), "{exec}");
+        let argv: Vec<String> = words.iter().skip(2).map(|w| (*w).to_owned()).collect();
+        let cfg = match crate::agent::parse_args(&argv) {
+            Ok(crate::agent::AgentCommand::Run(cfg)) => cfg,
+            other => panic!("`rustkube agent` rejects the unit's argv {argv:?}: {other:?}"),
+        };
+        cfg.validate().unwrap();
+    }
+
     #[test]
     fn atomic_write_sets_the_mode() {
         let tmp = tempfile::tempdir().unwrap();
