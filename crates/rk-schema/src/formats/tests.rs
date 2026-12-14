@@ -330,6 +330,8 @@ fn f333_r2_unicode15_tables() {
 /// is compiled (Stored).
 #[test]
 fn f333_r2_defaults_are_format_checked_only_on_admission() {
+    use rk_api_meta::validation::{FieldErrorType, FieldPath};
+
     use crate::compile::{CompileOptions, SchemaAdmission};
     use crate::props::JsonSchemaProps;
     let props = JsonSchemaProps::from_json_str(
@@ -337,24 +339,38 @@ fn f333_r2_defaults_are_format_checked_only_on_admission() {
             "host":{"type":"string","format":"hostname","default":"a b"}}}}}"#,
     )
     .expect("props");
-    let compile = |admission| {
+    // Compilation never validates defaults (F-320 r7); create and update
+    // admission run `validate_defaults`, whose raw kube-openapi formats
+    // refuse the default with `FieldValueTypeInvalid`.
+    for admission in [
+        SchemaAdmission::Strict,
+        SchemaAdmission::Unchanged,
+        SchemaAdmission::Stored,
+    ] {
         let opts = CompileOptions {
             admission,
             ..CompileOptions::default()
         };
-        CompiledSchema::compile_with_options(&props, &opts)
-    };
-    let err = compile(SchemaAdmission::Strict).expect_err("strict checks the default");
+        let s = CompiledSchema::compile_with_options(&props, &opts).expect("compiles");
+        let errs = s.validate_defaults(
+            &FieldPath::new("s"),
+            true,
+            &mut crate::SchemaOnly,
+            1_000_000,
+        );
+        assert!(
+            errs.iter().any(|e| e.type_ == FieldErrorType::TypeInvalid
+                && e.field == "s.properties[spec].properties[host].default"
+                && e.detail.contains("must be of type hostname")),
+            "{errs:?}"
+        );
+    }
+    assert!(SchemaAdmission::Strict.validates_defaults());
+    assert!(SchemaAdmission::Unchanged.validates_defaults());
     assert!(
-        err.to_string().contains("must be of type hostname"),
-        "{err}"
+        !SchemaAdmission::Stored.validates_defaults(),
+        "a stored default is kept"
     );
-    let err = compile(SchemaAdmission::Unchanged).expect_err("an update checks it too");
-    assert!(
-        err.to_string().contains("must be of type hostname"),
-        "{err}"
-    );
-    compile(SchemaAdmission::Stored).expect("a stored default is kept");
 }
 
 /// F-320 audit2 A2-4: a typed int-or-string union enforces a supported
