@@ -46,7 +46,8 @@ pub use applier::{
     SET_NODEPORT_DROP_V6, SET_NODEPORT_REJECT_V4, SET_NODEPORT_REJECT_V6, SET_NODEPORT_VMAP_V4,
     SET_NODEPORT_VMAP_V6, SET_SVC_DNAT_SINGLE_V4, SET_SVC_DNAT_SINGLE_V6, SET_SVC_DROP_V4,
     SET_SVC_DROP_V6, SET_SVC_REJECT_V4, SET_SVC_REJECT_V6, SET_SVC_VMAP_V4, SET_SVC_VMAP_V6,
-    TableOwnershipState, generation_object_name, kept_table_udp_frontends,
+    TableOwnershipState, UDP_ROUTE_HISTORY_CAP, generation_object_name, kept_table_udp_frontends,
+    kept_table_udp_scope,
 };
 pub use backend::{
     CommitStats, DEFAULT_MAX_GENID_RETRIES, FakeBatchRecord, FakeChainState, FakeNftBackend,

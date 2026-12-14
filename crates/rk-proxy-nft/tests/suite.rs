@@ -7692,7 +7692,7 @@ fn r7_drained_then_removed_endpoints_lose_every_flow() {
         .apply_diff(&diff(&drained, &removed), &removed)
         .unwrap();
     assert!(cleaner.entries().is_empty(), "{:?}", cleaner.entries());
-    assert_eq!(applier.pending_udp_eviction_count(), 0);
+    assert!(!applier.has_pending_udp_evictions());
 }
 
 /// RC16FC-07-R6-1: deleting the Service after A drained removes A's flows on
@@ -7850,10 +7850,7 @@ fn r7_failed_revalidation_stays_owed_and_its_retry_deletes_the_stale_flows() {
         .apply_diff(&diff(&drained, &removed), &removed)
         .expect_err("the failed revalidation is reported");
     assert!(err.nft_committed());
-    assert!(
-        applier.pending_udp_eviction_count() > 0,
-        "the obligation stays"
-    );
+    assert!(applier.has_pending_udp_evictions(), "the obligation stays");
     assert_eq!(
         cleaner.entries(),
         vec![np_a, np_b, survivor],
@@ -7870,7 +7867,7 @@ fn r7_failed_revalidation_stays_owed_and_its_retry_deletes_the_stale_flows() {
         vec![survivor],
         "stale gone, survivor kept"
     );
-    assert_eq!(applier.pending_udp_eviction_count(), 0);
+    assert!(!applier.has_pending_udp_evictions());
     assert!(!applier.has_pending_udp_evictions());
 }
 
@@ -8042,10 +8039,7 @@ fn r7_adoption_validates_source_ranges_narrowed_during_downtime() {
                 .sync_full(&narrow)
                 .expect_err("the failed dump is reported");
             assert!(err.nft_committed());
-            assert!(
-                next.pending_udp_eviction_count() > 0,
-                "the obligation stays"
-            );
+            assert!(next.has_pending_udp_evictions(), "the obligation stays");
             assert!(cleaner.entries().contains(&excluded), "not judged yet");
             next.apply_diff(&diff(&narrow, &narrow), &narrow).unwrap();
         } else {
@@ -8056,7 +8050,7 @@ fn r7_adoption_validates_source_ranges_narrowed_during_downtime() {
             vec![admitted, cluster],
             "fail={fail_first_dump}"
         );
-        assert_eq!(next.pending_udp_eviction_count(), 0);
+        assert!(!next.has_pending_udp_evictions());
     }
 }
 
@@ -8108,13 +8102,13 @@ fn r7_uncertain_shadowing_change_is_judged_against_the_recovered_state() {
             .expect_err("lost ACK");
         assert!(err.is_ambiguous_commit());
         cleaner.insert_entry(x_to_a);
-        assert!(applier.pending_udp_eviction_count() > 0, "owed");
+        assert!(applier.has_pending_udp_evictions(), "owed");
 
         let rep = applier
             .apply_diff(&diff(recovered, recovered), recovered)
             .unwrap();
         assert_eq!(rep.kind, ApplyKind::FullResyncFallback);
         assert_eq!(cleaner.entries(), kept);
-        assert_eq!(applier.pending_udp_eviction_count(), 0);
+        assert!(!applier.has_pending_udp_evictions());
     }
 }
