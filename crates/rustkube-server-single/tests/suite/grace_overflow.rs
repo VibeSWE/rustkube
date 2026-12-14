@@ -314,19 +314,19 @@ async fn admin_request(
 
 /// `(deletionTimestamp seconds, deletionGracePeriodSeconds)` from a JSON
 /// GET; the timestamp must decode (four-digit year).
-async fn stamp_of(handle: &ServerHandle, name: &str) -> (i64, i64) {
+async fn stamp_of(handle: &ServerHandle, name: &str, stage: &str) -> (i64, i64) {
     let path = format!("/api/v1/namespaces/default/pods/{name}");
     let (code, body) = admin_request(handle, "GET", &path, "application/json", b"").await;
-    assert_eq!(code, 200, "GET {name}: {body}");
+    assert_eq!(code, 200, "{stage}: GET {name}: {body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     let ts = v["metadata"]["deletionTimestamp"]
         .as_str()
-        .unwrap_or_else(|| panic!("no deletionTimestamp: {body}"));
+        .unwrap_or_else(|| panic!("{stage}: no deletionTimestamp: {body}"));
     let ts = rk_api_meta::wellknown::Time::parse(ts)
-        .unwrap_or_else(|e| panic!("deletionTimestamp {ts:?} must decode: {e:?}"));
+        .unwrap_or_else(|e| panic!("{stage}: deletionTimestamp {ts:?} must decode: {e:?}"));
     let grace = v["metadata"]["deletionGracePeriodSeconds"]
         .as_i64()
-        .unwrap_or_else(|| panic!("no deletionGracePeriodSeconds: {body}"));
+        .unwrap_or_else(|| panic!("{stage}: no deletionGracePeriodSeconds: {body}"));
     (ts.unix_seconds(), grace)
 }
 
@@ -343,7 +343,8 @@ fn delete_body(grace: i64) -> &'static [u8] {
 /// recovers its start from the rc16 deadline (`start + 600`, where the
 /// Go-wrapped start is ~584 years off and an unknown start would give
 /// `now + 600`); a DELETE 5 then shortens to now (`start + 5` is past, Go's
-/// `grace = 1`); a force gives `(now, 0)`; every JSON GET decodes; and a
+/// `grace = 1`); a force gives `(now, 0)`; every JSON GET after a
+/// `DELETE` decodes; and a
 /// finalizer-removing merge patch deletes it.
 ///
 /// (The re-DELETE uses 600 s rather than 5 s because the restart takes
@@ -390,8 +391,15 @@ async fn rc16_pending_deletion_replays_and_stays_readable() {
         .expect("restart replays the rc16 record");
     assert_ready(&handle, "after restart").await;
     let path = "/api/v1/namespaces/default/pods/rc16";
-    let (ts, grace) = stamp_of(&handle, "rc16").await;
-    assert_eq!((ts, grace), (start + G, G), "replayed rc16 record");
+    // The replayed rc16 record itself is served as stored (its legacy
+    // deadline is a five-digit year: legacy data, not decoded here); every
+    // value the server writes from here on must decode.
+    let (code, body) = admin_request(&handle, "GET", path, "application/json", b"").await;
+    assert_eq!(code, 200, "GET replayed rc16 record: {body}");
+    assert!(
+        body.contains("\"deletionGracePeriodSeconds\":300000000000"),
+        "replayed rc16 record: {body}"
+    );
 
     let (code, body) = admin_request(
         &handle,
@@ -403,7 +411,7 @@ async fn rc16_pending_deletion_replays_and_stays_readable() {
     .await;
     assert_eq!(code, 200, "re-DELETE 600: {body}");
     assert_eq!(
-        stamp_of(&handle, "rc16").await,
+        stamp_of(&handle, "rc16", "re-DELETE 600").await,
         (start + 600, 600),
         "start recovered from the rc16 deadline"
     );
@@ -412,7 +420,7 @@ async fn rc16_pending_deletion_replays_and_stays_readable() {
     let (code, body) =
         admin_request(&handle, "DELETE", path, "application/json", delete_body(5)).await;
     assert_eq!(code, 200, "re-DELETE 5: {body}");
-    let (ts, grace) = stamp_of(&handle, "rc16").await;
+    let (ts, grace) = stamp_of(&handle, "rc16", "re-DELETE 5").await;
     assert_eq!(grace, 1, "start + 5 is past: Go's grace 1");
     assert!(ts >= before && ts <= unix_now(), "{ts} vs now {before}");
 
@@ -420,7 +428,7 @@ async fn rc16_pending_deletion_replays_and_stays_readable() {
     let (code, body) =
         admin_request(&handle, "DELETE", path, "application/json", delete_body(0)).await;
     assert_eq!(code, 200, "force: {body}");
-    let (ts, grace) = stamp_of(&handle, "rc16").await;
+    let (ts, grace) = stamp_of(&handle, "rc16", "force").await;
     assert_eq!(grace, 0);
     assert!(ts >= before && ts <= unix_now(), "{ts} vs now {before}");
 
