@@ -224,15 +224,46 @@ pub fn with_config_args(
         None => return Ok(items),
     };
     let text = read_limited(&path)?;
+    config_flags(items, &path, &text)
+}
+
+/// [`with_config_args`] with the configuration's bytes given (`config`:
+/// its path, for messages, and the text the caller read through its own
+/// checked handle; `None`: no configuration file), never read by name
+/// here. A `--config` flag in `items` is dropped: the caller resolved it.
+///
+/// # Errors
+/// [`ServerError`] when the text is larger than the cap, malformed or
+/// names an unknown flag.
+pub fn with_config_text(
+    mut items: Vec<String>,
+    config: Option<(&Path, &str)>,
+) -> Result<Vec<String>, ServerError> {
+    take_config_flag(&mut items)?;
+    let Some((path, text)) = config else {
+        return Ok(items);
+    };
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_CONFIG_BYTES {
+        return Err(err_config(format!(
+            "config {} is larger than {MAX_CONFIG_BYTES} bytes",
+            path.display()
+        )));
+    }
+    config_flags(items, path, text)
+}
+
+/// The configuration `text` (from `path`) as `--flag=value` words, then
+/// `items`.
+fn config_flags(items: Vec<String>, path: &Path, text: &str) -> Result<Vec<String>, ServerError> {
     let mut args = Vec::new();
-    for e in parse(&text, &path)? {
+    for e in parse(text, path)? {
         let flag = format!("--{}", e.key);
         if e.key == "config" || !is_known_flag(&flag) {
             let hint = suggest_flag(&flag).map_or_else(String::new, |s| {
                 format!("; did you mean {}?", s.strip_prefix("--").unwrap_or(s))
             });
             return Err(err_at(
-                &path,
+                path,
                 e.line,
                 &format!(
                     "unknown setting {:?}{hint} (keys are `server` flag names)",
@@ -267,6 +298,27 @@ fn read_limited(path: &Path) -> Result<String, ServerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-324 R8-3: the caller's checked bytes are parsed; a `--config`
+    /// word is dropped and nothing is read by name.
+    #[test]
+    fn config_text_is_parsed_without_reading_by_name() {
+        let got = with_config_text(
+            vec![
+                "--config".to_owned(),
+                "/nonexistent/config.yaml".to_owned(),
+                "--data-dir=/x".to_owned(),
+            ],
+            Some((Path::new("/etc/c.yaml"), "disable-agent: true\n")),
+        )
+        .unwrap();
+        assert_eq!(got, ["--disable-agent=true", "--data-dir=/x"]);
+        assert!(with_config_text(Vec::new(), Some((Path::new("/c"), "bogus-key: 1\n"))).is_err());
+        assert_eq!(
+            with_config_text(vec!["--data-dir=/x".to_owned()], None).unwrap(),
+            ["--data-dir=/x"]
+        );
+    }
 
     fn p() -> &'static Path {
         Path::new("c.yaml")

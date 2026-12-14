@@ -2445,3 +2445,124 @@ fn an_unsafe_agent_env_is_never_read_in_a_fixed_uninstall() {
         "{warnings:?}"
     );
 }
+
+/// F-324 R8-3: without a server unit the default configuration goes
+/// through the one checked reader: a symlink there (naming a separate
+/// `proxy-bpf-pin-root`) is refused with a warning, never parsed, so its
+/// pin root never enters the plan.
+#[test]
+fn a_symlinked_default_config_without_a_unit_never_enters_the_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().canonicalize().unwrap();
+    std::fs::write(
+        d.join("real.yaml"),
+        "proxy-bpf-pin-root: /srv/rk-r83-pins\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(d.join("real.yaml"), d.join("config.yaml")).unwrap();
+    let link = d.join("config.yaml");
+    let read = |p: &Path| {
+        if p == Path::new(rustkube_server_single::config_file::DEFAULT_CONFIG_PATH) {
+            crate::hostroles::read_file(&link)
+        } else {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+    };
+    let mut layout = Layout::defaults();
+    let mut warnings = Vec::new();
+    resolve_roles(
+        &mut layout,
+        Role::All,
+        false,
+        Ok(Vec::new()),
+        &read,
+        &NoHost,
+        &mut warnings,
+    )
+    .unwrap();
+    let pins = pb("/srv/rk-r83-pins");
+    assert!(
+        !layout.bpf_pin_roots.contains(&pins) && !handles::roots(&layout).contains(&pins),
+        "R8-3 DEFECT: a symlinked default config (no server unit) put {} in the plan: {:?}",
+        pins.display(),
+        layout.bpf_pin_roots
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("a symlink") && w.contains("(not read)")),
+        "{warnings:?}"
+    );
+}
+
+/// Root-gated: `true` as root; otherwise skipped, or a failure under
+/// `RK_REQUIRE_PRIVILEGED` (the root CI job). `#[cfg(test)]` marks it a
+/// gate helper for `scripts/root-gated-tests.py`.
+#[cfg(test)]
+fn as_root(test: &str) -> bool {
+    if rustix::process::geteuid().is_root() {
+        return true;
+    }
+    assert!(
+        std::env::var_os("RK_REQUIRE_PRIVILEGED").is_none(),
+        "{test}: RK_REQUIRE_PRIVILEGED is set but this is not root"
+    );
+    eprintln!("{test}: skipped (set RK_REQUIRE_PRIVILEGED=1 and run as root)");
+    false
+}
+
+/// F-324 R8-3, root-gated (private mount namespace): the REAL default
+/// configuration path, a symlink (`/etc/rustkube/config.yaml` ->
+/// `real.yaml`, bound over `/etc/rustkube`) naming a separate
+/// `proxy-bpf-pin-root`, with no server unit and the production reader:
+/// refused with a warning, never parsed, so the pin root never enters the
+/// plan.
+#[test]
+fn r8_3_a_symlinked_default_config_without_a_unit_never_enters_the_plan() {
+    if !as_root("r8_3_a_symlinked_default_config_without_a_unit_never_enters_the_plan") {
+        return;
+    }
+    let etc = Path::new(service::ETC_DIR);
+    let made = !etc.exists();
+    if made {
+        std::fs::create_dir(etc).unwrap();
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("real.yaml"),
+        "proxy-bpf-pin-root: /srv/rk-r83-pins\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("real.yaml", tmp.path().join("config.yaml")).unwrap();
+    rustix::mount::mount_bind(tmp.path(), etc).unwrap();
+    let mut layout = Layout::defaults();
+    let mut warnings = Vec::new();
+    let r = resolve_roles(
+        &mut layout,
+        Role::All,
+        false,
+        Ok(Vec::new()),
+        &crate::hostroles::read_file,
+        &NoHost,
+        &mut warnings,
+    );
+    let unmounted = rustix::mount::unmount(etc, rustix::mount::UnmountFlags::DETACH);
+    if made {
+        drop(std::fs::remove_dir(etc));
+    }
+    unmounted.unwrap();
+    let pins = pb("/srv/rk-r83-pins");
+    assert!(
+        r.is_ok() && !layout.bpf_pin_roots.contains(&pins),
+        "R8-3 DEFECT: a symlinked default config (no server unit) put {} in the plan: {:?} \
+         ({r:?})",
+        pins.display(),
+        layout.bpf_pin_roots
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("a symlink") && w.contains("(not read)")),
+        "{warnings:?}"
+    );
+}
