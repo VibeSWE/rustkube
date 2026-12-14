@@ -30,7 +30,7 @@ use rk_raft_store::ha::{HaConfig, Request};
 use rk_store_api::TxnRequest;
 use rk_wal::frame::{BLOCK, FRAME_HEADER_LEN, decode_segment_header, peek_frame_len};
 
-use crate::sim::{Cluster, ClusterSpec, call};
+use crate::sim::{Cluster, ClusterSpec, TICK_MS, call};
 
 const VOTERS: [u64; 3] = [1, 2, 3];
 
@@ -290,6 +290,8 @@ struct Window {
     wid: ReqId,
     rid: ReqId,
     start: u64,
+    /// `v1`'s failed read barriers just before the read was submitted.
+    barriers_failed: u64,
     /// The read's first response, when it arrived (ms after submission) and `v1`'s values of
     /// the lost key and the last acknowledged key at that step.
     read: Option<FirstRead>,
@@ -344,6 +346,7 @@ fn open_repair_window(seed: u64, marks: bool, isolate_reader: bool) -> Window {
     assert!(c.submit(leader, wid, put("/r23/4", "rc17-r23-4-window")));
     ids += 1;
     let rid = ids;
+    let barriers_failed = c.replica(victims[0]).unwrap().read_barriers_failed();
     assert!(c.submit(victims[0], rid, Request::Read));
     let start = c.now;
     Window {
@@ -356,6 +359,7 @@ fn open_repair_window(seed: u64, marks: bool, isolate_reader: bool) -> Window {
         wid,
         rid,
         start,
+        barriers_failed,
         read: None,
     }
 }
@@ -425,8 +429,10 @@ impl Window {
         );
     }
 
-    /// Heals, releases both victims, converges, crashes and reopens both victims, writes
-    /// once more and checks every voter serves `expect` and a fresh linearizable read.
+    /// Heals, releases both victims, converges, checks the read was answered exactly once
+    /// (its first response, never a second one after the heal), crashes and reopens both
+    /// victims, writes once more and checks every voter serves `expect` and a fresh
+    /// linearizable read.
     fn finish(mut self, marks: bool, expect: &[(&str, &str)]) {
         self.c.heal();
         self.c.nodes.get_mut(&self.victims[1]).unwrap().stall_until = 0;
@@ -435,6 +441,18 @@ impl Window {
             self.c.run_until(10_000, Cluster::converged),
             "{}",
             self.c.describe()
+        );
+        let answers: Vec<&Response> = self
+            .c
+            .responses
+            .iter()
+            .filter(|(_, r, _)| *r == self.rid)
+            .map(|(_, _, resp)| resp)
+            .collect();
+        assert_eq!(
+            answers.len(),
+            1,
+            "marks={marks}: read answered {answers:?} through the heal"
         );
         drop_stale_match_findings(&mut self.c, &self.victims);
         for &v in &self.victims {
@@ -476,7 +494,8 @@ impl Window {
 /// Success schedule: both victims held for 100 ms (inside the 1 s proposal timeout), then
 /// `v1` released. While held the commit index never moves and the write is never
 /// acknowledged; from the release to the acknowledgement every step checks that commit is
-/// durably backed by a victim. The read may complete before or after the release (a
+/// durably backed by a victim, and at the acknowledgement commit is past the pre-crash
+/// index (audit RC16FA-01-R4-B1). The read may complete before or after the release (a
 /// follower may apply entries the cluster committed before it re-persists them), but its
 /// **first** response must be `Read(Ok(rev))` with `rev` covering the last write
 /// acknowledged before it was submitted, and at that very step `v1` already serves the lost
@@ -493,7 +512,16 @@ fn r2_3_repair_window_holds_a_new_write_and_a_victim_read_until_a_victim_persist
             w.c.run_until(1, |_| false);
             w.check_commit_backed(marks);
             w.observe_read();
-            acked = acked || matches!(response(&w.c, w.wid), Some(Response::Proposal(Ok(_))));
+            if !acked && matches!(response(&w.c, w.wid), Some(Response::Proposal(Ok(_)))) {
+                acked = true;
+                let commit = w.c.replica(w.leader).unwrap().node().commit();
+                assert!(
+                    commit > w.commit_before,
+                    "marks={marks}: write acknowledged at commit {commit} <= {}: {}",
+                    w.commit_before,
+                    w.c.describe()
+                );
+            }
             if acked && w.read.is_some() {
                 break;
             }
@@ -529,18 +557,28 @@ fn r2_3_repair_window_holds_a_new_write_and_a_victim_read_until_a_victim_persist
 
 /// Timeout schedule: as above, but `v1` is cut off from the leader and `v2` just before its
 /// read, and both victims stay held for 1.5 s, past the read barrier (300 ms) and proposal
-/// (1 s) timeouts. The read's first response is a barrier failure no earlier than the
-/// timeout, never `Ok`; commit never moves and the write is never acknowledged. After the
-/// heal and release every voter agrees on whether the timed-out write committed.
+/// (1 s) timeouts. The read's first response is a failure of `v1`'s own read barrier
+/// (its failed-barrier count rises), from the 30-tick read expiry (300 ms, one tick of
+/// phase plus delivery allowed) rather than the 100-tick request fallback (1 s); it is
+/// never `Ok`, and no second response follows through the heal (audit RC16FA-01-R4-B2).
+/// Commit never moves and the write is never acknowledged. After the heal and release
+/// every voter agrees on whether the timed-out write committed.
 #[test]
 fn r2_3_repair_window_times_out_a_held_read_without_serving_it() {
     for marks in [false, true] {
         let mut w = open_repair_window(0xA22_0004, marks, true);
         w.hold(1_500, marks);
         let read = w.read.take();
+        let window = 30 * TICK_MS - TICK_MS..=30 * TICK_MS + 5 * TICK_MS;
         assert!(
-            matches!(&read, Some(FirstRead { resp: Response::Read(Err(_)), ms, .. }) if *ms >= 250),
-            "marks={marks}: held read {read:?}, want a barrier timeout (~300 ms)"
+            matches!(&read, Some(FirstRead { resp: Response::Read(Err(_)), ms, .. }) if window.contains(ms)),
+            "marks={marks}: held read {read:?}, want the barrier expiry in {window:?} ms"
+        );
+        let failed = w.c.replica(w.victims[0]).unwrap().read_barriers_failed();
+        assert!(
+            failed > w.barriers_failed,
+            "marks={marks}: read barrier failures {} -> {failed}: not a barrier expiry",
+            w.barriers_failed
         );
         w.finish(marks, &R23_WRITES);
     }
