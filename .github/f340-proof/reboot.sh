@@ -4,7 +4,9 @@
 # A RELEASE rustkube single-node server runs as a systemd unit inside ONE booted systemd-nspawn node (rkn1 of
 # tools/bench-vs-k3s-baseline/venue/nspawn-setup.sh; KillMode=process, enabled at boot, no --stop-runtime-on-exit).
 # Workload: two bare restartPolicy=Always pods (f340-a, f340-b) and a 1-replica Deployment (f340-d), each appending
-# "<epoch> <boot_id> <pod>" to a hostPath file every 2 s, plus the server's own coredns.
+# "<epoch> <node boot id> <pod>" to a hostPath file every 2 s, plus the server's own coredns. The boot id comes from a
+# per-boot marker (/run/rkf340-mark/boot, written by the unit's ExecStartPre from the NODE's boot_id on the node's /run
+# tmpfs, mounted read-only into the pods): a pod's own /proc shows the host kernel's boot_id, not nspawn's per-boot one.
 #   reboot.sh <bin-dir> <side> <out-dir>
 # Reboot 1 (COUNTED) is UNGRACEFUL: `machinectl terminate` (SIGKILL of the whole node, no logind inhibitor = power cut),
 # then `machinectl start`. Cases (`CASE <id> PASS|FAIL <why>` in <out>/cases.txt), clocks start when /readyz is back:
@@ -74,6 +76,7 @@ After=network-online.target
 ExecStartPre=/bin/mount --make-rshared /
 ExecStartPre=/bin/mkdir -p $CG /var/lib/rkf340
 ExecStartPre=/usr/bin/install -d -m 0700 $RUN
+ExecStartPre=/bin/sh -c 'install -d -m 0755 /run/rkf340-mark && cat /proc/sys/kernel/random/boot_id >/run/rkf340-mark/boot'
 ExecStart=/usr/local/bin/rustkube-server-single server --single-node --spawn-runtime --data-dir /var/lib/rkf340/data --kubeconfig /var/lib/rkf340/admin.kubeconfig --bind-addr 0.0.0.0:6443 --advertise-host $IP --metrics-bind-addr 127.0.0.1:10259 --node-name $N --node-ip $IP --pod-cidr 10.244.0.0/16 --runtime-socket $RUN/rt.sock --runtime-bin-dir /usr/local/bin --rt-cgroup-parent $CG --cni-conf-dir /etc/rkf340/net.d --cni-bin-dir /opt/rkf340/cni/bin
 KillMode=process
 Restart=on-failure
@@ -92,15 +95,15 @@ until_true 300 node_ready || die "node Ready"
 until_true 120 kc get serviceaccount default -n default || die "no default ServiceAccount"
 log "[1] server ready in $N"
 
-beat() { printf '["sh", "-c", "while true; do echo \\"$(date +%%s) $(cat /proc/sys/kernel/random/boot_id) %s\\" >> /hb/beats; sleep 2; done"]' "$1"; }
+beat() { printf '["sh", "-c", "while true; do echo \\"$(date +%%s) $(cat /mark/boot) %s\\" >> /hb/beats; sleep 2; done"]' "$1"; }
 for p in f340-a f340-b; do kc apply -f - >/dev/null <<EOF || die "pod $p"
 apiVersion: v1
 kind: Pod
 metadata: {name: $p, namespace: default, labels: {f340: bare}}
 spec:
   terminationGracePeriodSeconds: 2
-  containers: [{name: beat, image: "$BUSY", command: $(beat "$p"), volumeMounts: [{name: hb, mountPath: /hb}]}]
-  volumes: [{name: hb, hostPath: {path: $HB/$p, type: DirectoryOrCreate}}]
+  containers: [{name: beat, image: "$BUSY", command: $(beat "$p"), volumeMounts: [{name: hb, mountPath: /hb}, {name: mark, mountPath: /mark, readOnly: true}]}]
+  volumes: [{name: hb, hostPath: {path: $HB/$p, type: DirectoryOrCreate}}, {name: mark, hostPath: {path: /run/rkf340-mark, type: Directory}}]
 EOF
 done
 kc apply -f - >/dev/null <<EOF || die "deployment"
@@ -114,8 +117,8 @@ spec:
     metadata: {labels: {app: f340-d, f340: deploy}}
     spec:
       terminationGracePeriodSeconds: 2
-      containers: [{name: beat, image: "$BUSY", command: $(beat f340-d), volumeMounts: [{name: hb, mountPath: /hb}]}]
-      volumes: [{name: hb, hostPath: {path: $HB/f340-d, type: DirectoryOrCreate}}]
+      containers: [{name: beat, image: "$BUSY", command: $(beat f340-d), volumeMounts: [{name: hb, mountPath: /hb}, {name: mark, mountPath: /mark, readOnly: true}]}]
+      volumes: [{name: hb, hostPath: {path: $HB/f340-d, type: DirectoryOrCreate}}, {name: mark, hostPath: {path: /run/rkf340-mark, type: Directory}}]
 EOF
 allrun() { [ "$(kc get pods -A -o jsonpath='{range .items[*]}{.status.containerStatuses[0].ready}{"\n"}{end}' | grep -vc '^true$' || true)" = 0 ] \
   && [ "$(kc get pods -l f340 --no-headers 2>/dev/null | wc -l)" = 3 ]; }
@@ -147,42 +150,57 @@ rz_sampler() { local f="$O/readyz-samples-$1.txt" end=$(( $(date +%s) + 480 )) t
   while [ "$(date +%s)" -lt "$end" ] && [ ! -e "$W/stop-$1" ]; do t0=$(now)
     if timeout 4 kubectl --kubeconfig "$KC" --request-timeout=3s get --raw=/readyz >/dev/null 2>&1; then echo "$t0 $(now) ok"; else echo "$t0 $(now) fail"; fi >>"$f"
     sleep 0.5; done; }
-# in-pod DNS probe through the cluster DNS service, until the first success: "<start> <end> ok|fail <pod> <detail>"
-dns_sampler() { local f="$O/dns-samples-$1.txt" end=$(( $(date +%s) + 480 )) t0 p r; : >"$f"
-  while [ "$(date +%s)" -lt "$end" ] && [ ! -e "$W/stop-$1" ]; do t0=$(now)
+# in-pod DNS probe through the cluster DNS service. The exec reports the pod's boot marker IN-BAND with the lookup; a success
+# from the outgoing boot (graceful shutdown window) is logged "ok-oldboot" and sampling goes on until a success from another
+# boot. Times are "<start> <end>", end = response completion. "<start> <end> ok|ok-oldboot|fail <pod> boot=<id> <detail>"
+dns_sampler() { local f="$O/dns-samples-$1.txt" old=$2 end=$(( $(date +%s) + 480 )) t0 p r bt; : >"$f"
+  while [ "$(date +%s)" -lt "$end" ] && [ ! -e "$W/stop-$1" ]; do t0=$(now); r=""
     p=$(timeout 6 kubectl --kubeconfig "$KC" --request-timeout=5s get pods -l f340 --field-selector=status.phase=Running -o name 2>/dev/null | head -1) || p=""
-    if [ -n "$p" ] && r=$(timeout 12 kubectl --kubeconfig "$KC" --request-timeout=10s exec "${p#pod/}" -- nslookup kubernetes.default.svc.cluster.local 2>&1) && grep -q '^Name:' <<<"$r"; then
-      echo "$t0 $(now) ok ${p#pod/}" >>"$f"; break; fi
-    echo "$t0 $(now) fail ${p:-no-running-pod} $(tr '\n' ' ' <<<"${r:-}" | cut -c1-120)" >>"$f"; r=""; sleep 1; done; }
-start_samplers() { rm -f "$W/stop-$1"; rz_sampler "$1" & SAMPLER_PIDS+=" $!"; dns_sampler "$1" & SAMPLER_PIDS+=" $!"; }
+    [ -n "$p" ] && r=$(timeout 12 kubectl --kubeconfig "$KC" --request-timeout=10s exec "${p#pod/}" -- sh -c 'echo "boot=$(cat /mark/boot)"; nslookup kubernetes.default.svc.cluster.local' 2>&1)
+    bt=$(sed -n 's/^boot=//p' <<<"$r" | head -1)
+    if grep -q '^Name:' <<<"$r" && [ -n "$bt" ] && [ "$bt" != "$old" ]; then echo "$t0 $(now) ok ${p#pod/} boot=$bt" >>"$f"; break
+    elif grep -q '^Name:' <<<"$r" && [ -n "$bt" ]; then echo "$t0 $(now) ok-oldboot ${p#pod/} boot=$bt" >>"$f"
+    elif grep -q '^Name:' <<<"$r"; then echo "$t0 $(now) ok-noboot ${p#pod/} boot=none" >>"$f"
+    else echo "$t0 $(now) fail ${p:-no-running-pod} boot=${bt:-none} $(sed '/^boot=/d' <<<"$r" | tr '\n' ' ' | cut -c1-120)" >>"$f"; fi
+    sleep 1; done; }
+start_samplers() { rm -f "$W/stop-$1"; rz_sampler "$1" & SAMPLER_PIDS+=" $!"; dns_sampler "$1" "$2" & SAMPLER_PIDS+=" $!"; }   # <n> <outgoing boot>
 stop_samplers() { touch "$W/stop-$1"; local sp; for sp in $SAMPLER_PIDS; do kill "$sp" 2>/dev/null || true; done; SAMPLER_PIDS=""; }
 # node state: "True|<taint keys>" ; ok when Ready=True and no unreachable/not-ready taint
 node_state() { kc get node "$N" -o json 2>/dev/null | python3 -I -c 'import json, sys
 n = json.load(sys.stdin); r = [c["status"] for c in n["status"].get("conditions", []) if c["type"] == "Ready"]
 print((r[0] if r else "none") + "|" + ",".join(t["key"] + ":" + t["effect"] for t in n["spec"].get("taints") or []))'; }
 node_ok_state() { case "$1" in True\|*node.kubernetes.io/unreachable*|True\|*node.kubernetes.io/not-ready*) return 1;; True\|*) return 0;; *) return 1;; esac; }
-# coredns: epoch of the running container's startedAt (empty if none) and its ready flag, from a podview
-coredns_start() { local l st; l=$(grep '^coredns' <<<"$1" | head -1); st=$(cut -d'|' -f7 <<<"$l")
-  [ -n "$st" ] && echo "$(date -u -d "$st" +%s) $(cut -d'|' -f4 <<<"$l")"; }
-timeline() { # <n> <boot> <cut-epoch> <ssh-epoch> <node-ok-epoch> <coredns-ready-epoch>
-  local n=$1 b=$2 cut=$3 gb ss sr starts rz hb dns cds f out p
+# coredns_new <podview> <cut epoch>: EVERY coredns row is evaluated (an old Completed/Failed pod may sort first); eligible =
+# phase Running, ready True, state.running.startedAt at/after the cut second. Prints "<earliest eligible startedAt> <eligible>/<rows>"
+# or nothing. The same qualified row gives the CoreDNS timing and gates the 120 s every-container check.
+coredns_new() { python3 -I -c 'import sys
+from datetime import datetime, timezone
+cut = int(float(sys.argv[1])); rows = ok = 0; best = None
+for l in sys.stdin:
+    f = l.rstrip("\n").split("|")
+    if len(f) < 7 or not f[0].startswith("coredns"): continue
+    rows += 1
+    if f[2] != "Running" or f[3] != "True" or not f[6]: continue
+    t = int(datetime.strptime(f[6], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+    if t < cut: continue
+    ok += 1; best = t if best is None else min(best, t)
+if best is not None: print(f"{best} {ok}/{rows}")' "$2" <<<"$1" 2>/dev/null; }
+timeline() { # <n> <boot> <cut-epoch> <ssh-epoch> <node-ok-epoch> <coredns-seen-epoch> <coredns-startedAt-epoch> <harness-readyz-epoch>
+  local n=$1 b=$2 cut=$3 gb ss sr starts rz hb dns f out p
   gb=$(on 'date -d "$(ps -o lstart= -p 1)" +%s' 2>/dev/null | tail -1)
   f=$(on "journalctl -b 0 -u rkf340.service -o short-unix --no-pager 2>/dev/null" 2>/dev/null || true)
   ss=$(grep -m1 -E 'Start(ing|ed) ' <<<"$f" | awk '{print $1}'); sr=$(grep -m1 'ready in' <<<"$f" | awk '{print $1}')
   starts=$(grep -c 'Started ' <<<"$f" || true)
   rz=$(awk '$3=="fail"{seen=1} seen && $3=="ok"{print $2; exit}' "$O/readyz-samples-$n.txt" 2>/dev/null)
-  dns=$(awk '$3=="ok"{print $2; exit}' "$O/dns-samples-$n.txt" 2>/dev/null)
-  cds=$(coredns_start "$(cat "$O/podview-$n.txt" 2>/dev/null)" | awk '{print $1}'); [ -n "$cds" ] && [ "${cds%.*}" -lt "${cut%.*}" ] && cds="pre-cut:$cds"
-  out="cut $cut boot $b; guest_boot $(off "$gb" "$cut"); ssh_up $(off "$4" "$cut"); service_start $(off "$ss" "$cut") (starts this boot: ${starts:-0}); service_ready_log $(off "$sr" "$cut"); first_readyz_outside $(off "$rz" "$cut") ($(grep -c ' ok$' "$O/readyz-samples-$n.txt" 2>/dev/null || true) ok / $(grep -c ' fail$' "$O/readyz-samples-$n.txt" 2>/dev/null || true) fail samples); node_ready_untainted $(off "$5" "$cut")"
+  dns=$(awk -v b="boot=$b" '$3=="ok" && $5==b {print $2; exit}' "$O/dns-samples-$n.txt" 2>/dev/null)
+  out="cut $cut boot $b; guest_boot $(off "$gb" "$cut"); ssh_up $(off "$4" "$cut"); service_start $(off "$ss" "$cut") (starts this boot: ${starts:-0}); service_ready_log $(off "$sr" "$cut"); first_readyz_outside $(off "$rz" "$cut") ($(grep -c ' ok$' "$O/readyz-samples-$n.txt" 2>/dev/null || true) ok / $(grep -c ' fail$' "$O/readyz-samples-$n.txt" 2>/dev/null || true) fail samples; outside clock); harness_readyz_after_ssh $(off "$8" "$cut") (threshold clock T_RZ); node_ready_untainted $(off "$5" "$cut")"
   for p in f340-a f340-b f340-d; do hb=$(on "awk -v b='$b' '\$2==b{print \$1; exit}' $HB/$p/beats 2>/dev/null" 2>/dev/null | tail -1); out+="; first_beat_$p $(off "$hb" "$cut")"; done
-  case "$cds" in pre-cut:*) out+="; coredns_start pre-cut (stale)";; *) out+="; coredns_start $(off "$cds" "$cut")";; esac
-  out+="; coredns_ready $(off "$6" "$cut"); first_dns_ok $(off "$dns" "$cut") ($(grep -c ' fail ' "$O/dns-samples-$n.txt" 2>/dev/null || true) failed probes)"
+  out+="; coredns_new_start $(off "$7" "$cut"); coredns_new_ready_seen $(off "$6" "$cut"); first_dns_ok_new_boot $(off "$dns" "$cut") ($(grep -c ' fail ' "$O/dns-samples-$n.txt" 2>/dev/null || true) failed, $(grep -c ' ok-oldboot ' "$O/dns-samples-$n.txt" 2>/dev/null || true) outgoing-boot and $(grep -c ' ok-noboot ' "$O/dns-samples-$n.txt" 2>/dev/null || true) unmarked successes)"
   echo "$out" | tr ';' '\n' | sed 's/^ //' >"$O/timeline-$n.txt"; echo "$out"; }
-
 B0=$(bootid); podview >"$O/podview-0.txt"; evidence 0
 log "[2] reboot 1: ungraceful machinectl terminate + start (boot $B0)"
 T_CUT=$(date -u +%FT%TZ); T_CUT_E=$(now); machinectl terminate "$N" >/dev/null 2>&1 || true
-start_samplers 1
+start_samplers 1 "$B0"
 for _ in $(seq 1 60); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
 machinectl start "$N" || die "machinectl start after terminate"
 for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$N" true 2>/dev/null && break; sleep 2; done
@@ -190,14 +208,16 @@ T_SSH1=$(now)
 on 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu > /sys/fs/cgroup/cgroup.subtree_control; true' >/dev/null 2>&1 || true
 B1=$(bootid); [ -n "$B1" ] && [ "$B1" != "$B0" ] || die "no new boot id after terminate ($B0 -> ${B1:-none})"
 until_true 300 srv_ready || die "server readyz after reboot 1"
-T_RZ=$(date +%s); log "[3] /readyz back on boot $B1"
+T_RZ=$(date +%s); T_RZ_E=$(now); log "[3] /readyz back on boot $B1"
 # sample every 2 s for up to 180 s. A sample is VALID only when the pod list came back and holds f340-a; anything else is
 # logged as MISSING and never counts as fresh (8a9023545 counted a failed sample as "no stale").
-stale_last=-1; fresh_at=""; gap_miss=0; miss=0; valid=0; all_at=""; node_ok_e=""; node_first=""; cd_ready_e=""; : >"$O/samples-1.txt"
+# Every observation is timestamped at response completion (el / *_e after the call returned).
+stale_last=-1; fresh_at=""; gap_miss=0; miss=0; valid=0; all_at=""; node_ok_e=""; node_first=""; cd_ready_e=""; cd_start=""; cd_n=""; : >"$O/samples-1.txt"
 while [ $(( $(date +%s) - T_RZ )) -le 180 ]; do
-  el=$(( $(date +%s) - T_RZ )); pv=$(podview 2>/dev/null) || pv=""
-  ns=$(node_state || true); [ -z "$node_first" ] && [ -n "$ns" ] && node_first="+${el}s $ns"
-  [ -z "$node_ok_e" ] && node_ok_state "$ns" && node_ok_e=$(now)
+  pv=$(podview 2>/dev/null) || pv=""; tpv=$(now); el=$(( ${tpv%.*} - T_RZ ))
+  if [ -z "$cd_ready_e" ] && [ -n "$pv" ]; then read -r cde cdn <<<"$(coredns_new "$pv" "$T_CUT_E")"; [ -n "${cde:-}" ] && { cd_ready_e=$tpv; cd_start=$cde; cd_n=$cdn; }; fi
+  ns=$(node_state || true); tns=$(now); [ -z "$node_first" ] && [ -n "$ns" ] && node_first="+$(( ${tns%.*} - T_RZ ))s $ns"
+  [ -z "$node_ok_e" ] && node_ok_state "$ns" && node_ok_e=$tns
   stale=ERR; grep -q '^f340-a|' <<<"$pv" && stale=$(python3 -I -c 'import sys
 from datetime import datetime, timezone
 cut = datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
@@ -211,22 +231,22 @@ print(n)' "$T_CUT" <<<"$pv" 2>/dev/null || echo ERR)
     echo "+${el}s MISSING (no valid pod list) node=$ns" >>"$O/samples-1.txt"
   else valid=$((valid + 1)); echo "+${el}s stale=$stale node=$ns $(tr '\n' ' ' <<<"$pv")" >>"$O/samples-1.txt"
     if [ "$stale" -gt 0 ]; then stale_last=$el; fresh_at=""; gap_miss=0; elif [ -z "$fresh_at" ]; then fresh_at=$el; fi
-    if [ -z "$cd_ready_e" ]; then read -r cde cdr <<<"$(coredns_start "$pv")"; [ -n "${cde:-}" ] && [ "${cdr:-}" = True ] && [ "$cde" -ge "${T_CUT_E%.*}" ] && cd_ready_e=$(now); fi
   fi
-  if [ -z "$all_at" ]; then ok=1; for p in f340-a f340-b f340-d; do [ "$(nb_count "$p" "$B1")" -ge 2 ] || ok=0; done
-    [ $ok = 1 ] && grep -q '^coredns.*|True|' <<<"$pv" && all_at=$el; fi
+  # every container on the new boot: >= 2 new-boot beats per f340 pod AND a qualified post-cut CoreDNS (coredns_new)
+  if [ -z "$all_at" ] && [ -n "$cd_ready_e" ]; then ok=1; for p in f340-a f340-b f340-d; do [ "$(nb_count "$p" "$B1")" -ge 2 ] || ok=0; done
+    [ $ok = 1 ] && all_at=$(( $(date +%s) - T_RZ )); fi
   [ -n "$all_at" ] && [ -n "$fresh_at" ] && [ "$stale_last" -lt "$el" ] && [ -n "$node_ok_e" ] && [ $(( el - all_at )) -ge 10 ] && break
   sleep 2
 done
 podview >"$O/podview-1.txt"; evidence 1
-for _ in $(seq 1 30); do grep -q ' ok ' "$O/dns-samples-1.txt" 2>/dev/null && break; sleep 2; done   # bounded: first DNS success
+for _ in $(seq 1 30); do grep -q " ok .* boot=$B1\$" "$O/dns-samples-1.txt" 2>/dev/null && break; sleep 2; done   # bounded: first new-boot DNS success
 stop_samplers 1
-case_line f340_a_timeline_info INFO "$(timeline 1 "$B1" "$T_CUT_E" "$T_SSH1" "$node_ok_e" "$cd_ready_e"); node first seen ${node_first:-never}; samples valid $valid missing $miss"
+case_line f340_a_timeline_info INFO "$(timeline 1 "$B1" "$T_CUT_E" "$T_SSH1" "$node_ok_e" "$cd_ready_e" "$cd_start" "$T_RZ_E"); node first seen ${node_first:-never}; samples valid $valid missing $miss"
 lf=$(grep -cE 'launcher setup failed|launch failed' "$O/evidence-1.txt" || true)
 why=""; [ -n "$all_at" ] && [ "$all_at" -le 120 ] || why+=" not every container running on boot $B1 within 120 s (all_at=${all_at:-never});"
 [ "$lf" = 0 ] || why+=" $lf launcher failure line(s): $(grep -m1 -E 'launcher setup failed|launch failed' "$O/evidence-1.txt" | cut -c1-200);"
 nbs=""; for p in f340-a f340-b f340-d; do nbs+="$p=$(nb_count "$p" "$B1") "; done
-ev="boot $B0 -> $B1; /readyz back; all running at +${all_at:-never}s; new-boot beats: $nbs; launcher failures: $lf (evidence-1.txt)"
+ev="boot $B0 -> $B1; /readyz back; all running at +${all_at:-never}s (post-cut CoreDNS ${cd_n:-none} eligible, started $(off "$cd_start" "$T_CUT_E")); new-boot beats: $nbs; launcher failures: $lf (evidence-1.txt)"
 [ -z "$why" ] && case_line f340_a_every_container_starts PASS "$ev" || case_line f340_a_every_container_starts FAIL "$why :: $ev"
 # bare pods: same uid, Running, not Failed
 why=""; bev=""
@@ -256,7 +276,7 @@ done
 
 log "[4] reboot 2 (INFO): graceful machinectl poweroff + start"
 T_CUT2_E=$(now); machinectl poweroff "$N" >/dev/null 2>&1 || true
-start_samplers 2
+start_samplers 2 "$B1"
 for _ in $(seq 1 90); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
 if machinectl show "$N" >/dev/null 2>&1 || ! machinectl start "$N"; then
   case_line f340_b_graceful_info INFO "NOT_COVERED: poweroff/start failed"
@@ -264,13 +284,14 @@ else
   for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$N" true 2>/dev/null && break; sleep 2; done
   T_SSH2=$(now)
   on 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu > /sys/fs/cgroup/cgroup.subtree_control; true' >/dev/null 2>&1 || true
-  B2=$(bootid); until_true 300 srv_ready || true
-  n2_ok=""; cd2=""; for _ in $(seq 1 30); do
-    [ -z "$n2_ok" ] && node_ok_state "$(node_state || true)" && n2_ok=$(now)
-    if [ -z "$cd2" ]; then read -r cde cdr <<<"$(coredns_start "$(podview 2>/dev/null || true)")"; [ -n "${cde:-}" ] && [ "${cdr:-}" = True ] && [ "$cde" -ge "${T_CUT2_E%.*}" ] && cd2=$(now); fi
+  B2=$(bootid); until_true 300 srv_ready || true; T_RZ2_E=$(now)
+  n2_ok=""; cd2=""; cd2s=""; for _ in $(seq 1 30); do
+    ns=$(node_state || true); tns=$(now); [ -z "$n2_ok" ] && node_ok_state "$ns" && n2_ok=$tns
+    if [ -z "$cd2" ]; then pv=$(podview 2>/dev/null) || pv=""; tpv=$(now); read -r cde cdn <<<"$(coredns_new "$pv" "$T_CUT2_E")"; [ -n "${cde:-}" ] && { cd2=$tpv; cd2s=$cde; }; fi
     sleep 2; done
+  for _ in $(seq 1 30); do grep -q " ok .* boot=${B2:-x}\$" "$O/dns-samples-2.txt" 2>/dev/null && break; sleep 2; done
   podview >"$O/podview-2.txt"; evidence 2; stop_samplers 2
-  case_line f340_b_timeline_info INFO "$(timeline 2 "${B2:-x}" "$T_CUT2_E" "$T_SSH2" "$n2_ok" "$cd2")"
+  case_line f340_b_timeline_info INFO "$(timeline 2 "${B2:-x}" "$T_CUT2_E" "$T_SSH2" "$n2_ok" "$cd2" "$cd2s" "$T_RZ2_E")"
   nbs=""; for p in f340-a f340-b f340-d; do nbs+="$p=$(nb_count "$p" "${B2:-x}") "; done
   case_line f340_b_graceful_info INFO "boot ${B2:-?}; 60 s after /readyz: $(cut -d'|' -f1,3,4,5,10 "$O/podview-2.txt" | tr '\n' ' '); new-boot beats: $nbs; launcher failures: $(grep -cE 'launcher setup failed|launch failed' "$O/evidence-2.txt" || true)"
 fi
