@@ -298,12 +298,9 @@ impl Ctx<'_> {
                 if j.driver_name == driver && sha256_hex(j.volume_handle.as_bytes()) == hash =>
             {
                 let key = UniqueVolumeName::csi(&j.driver_name, &j.volume_handle);
-                let consumers: Vec<PodUid> = j
-                    .consumers
-                    .iter()
-                    .filter_map(|c| PodUid::new(c.clone()).ok())
-                    .collect();
-                self.record_volume(&j, consumers.iter().cloned());
+                // Stage owners are never read from the record (rc17 audit2
+                // r8 S1): the pod journals scanned next attribute it.
+                self.record_volume(&j, []);
                 let global = global_state(j.state, mounted);
                 if global == GlobalMountState::Staged {
                     self.report.staged += 1;
@@ -328,7 +325,6 @@ impl Ctx<'_> {
                     v.stage_mounted = Some(true);
                     v.stage_root = crate::observe::capture(&staging).ok();
                 }
-                v.consumers.extend(consumers);
                 self.accounted.insert(staging);
             }
             Ok(Some(_)) => self.report.errors.push(format!(
@@ -410,14 +406,11 @@ impl Ctx<'_> {
                 if v.stage_required.is_none() {
                     v.stage_required = Some(!j.staging_path.is_empty());
                 }
-                // A publication through a global stage pins that stage even
-                // when the global journal predates `rkConsumers` (or lost the
-                // entry): the pod is a consumer until the unstage succeeds.
-                if !ephemeral
-                    && !j.staging_path.is_empty()
-                    && (self.rescan || v.global != GlobalMountState::NotStaged)
-                {
-                    v.consumers.insert(pod.clone());
+                if !ephemeral && !j.staging_path.is_empty() {
+                    // The pod journal attributes the stage (rc17 audit2 r8
+                    // S1): its volume releases the stage only behind a
+                    // synced desired state.
+                    v.reconstructed = true;
                 }
                 // Never overwrites another publication of this pod (e.g. an
                 // alias-named and a PV-named directory of the same volume):

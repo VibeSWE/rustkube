@@ -5006,7 +5006,7 @@ async fn a_departed_last_consumer_is_released_only_by_the_unstage() {
         mgr.reconstruct().await.unwrap();
         assert!(mgr.pod_has_actual_volumes(&a), "round {round}: pin lost");
         assert!(
-            !mgr.retire_departed_consumers(&|_| false).is_empty(),
+            !mgr.confirm_unowned_stages().is_empty(),
             "round {round}: the departed consumer was not found"
         );
         let unstages = d.call_count(NODE_UNSTAGE_VOLUME);
@@ -5028,7 +5028,7 @@ async fn a_departed_last_consumer_is_released_only_by_the_unstage() {
     d.clear_faults();
     let mgr = manager(&root, backend.clone(), &mounts);
     mgr.reconstruct().await.unwrap();
-    assert!(!mgr.retire_departed_consumers(&|_| false).is_empty());
+    assert!(!mgr.confirm_unowned_stages().is_empty());
     assert!(mgr.wait_for_pod_volumes_torn_down(&a, T).await);
     assert!(d.staged().is_empty(), "never unstaged");
     assert!(!in_use(&mgr));
@@ -5299,7 +5299,7 @@ async fn a_held_successor_is_an_owner_before_the_last_consumer_retires() {
                 "round {round}: the restarted stage lost its owner"
             );
             assert!(mgr3.csi_volumes_in_use().contains(&key.as_str().to_owned()));
-            assert!(!mgr3.retire_departed_consumers(&|_| false).is_empty());
+            assert!(!mgr3.confirm_unowned_stages().is_empty());
             mgr3
         } else {
             mgr2.remove_pod(&b);
@@ -5359,7 +5359,7 @@ async fn an_ownerless_recovered_stage_is_unstaged_only_behind_every_gate() {
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0, "unstaged unconfirmed");
     assert!(reserved(&mgr2), "the ownerless stage lost its reservation");
     // Confirmed unowned, but a live mount of unknown owner holds it.
-    mgr2.retire_departed_consumers(&|_| false);
+    mgr2.confirm_unowned_stages();
     wait_until("the unstage held by the live mount", || {
         last_error_contains(&mgr2, &key, "NodeUnstageVolume held")
     })
@@ -5616,7 +5616,7 @@ async fn seeded_owner_record_invariant() {
                             mgr.add_pod(&on(i)).unwrap();
                         }
                     }
-                    _ => drop(mgr.retire_departed_consumers(&|p| live.contains(p))),
+                    _ => drop(mgr.confirm_unowned_stages()),
                 }
                 tokio::time::sleep(Duration::from_millis(rng.below(40))).await;
             }
@@ -5624,7 +5624,7 @@ async fn seeded_owner_record_invariant() {
             for i in 0..4 {
                 mgr.remove_pod(&uid(&format!("p{i}")));
             }
-            drop(mgr.retire_departed_consumers(&|_| false));
+            drop(mgr.confirm_unowned_stages());
             wait_until("every pod gone, the stage unstaged", || {
                 !d.staged().contains_key("vol-s1")
             })
@@ -5984,7 +5984,7 @@ async fn r7_a_successor_removed_during_its_owner_write_never_strands_the_stage()
     mgr.reconstruct().await.unwrap();
     mgr.add_pod(&on("a")).unwrap();
     mgr.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
-    mgr.retire_departed_consumers(&|p| *p == a);
+    mgr.confirm_unowned_stages();
 
     let trace: SyncTrace = Arc::default();
     mgr.durable_dirs().trace_into(Arc::clone(&trace));
@@ -6062,7 +6062,7 @@ async fn r7_an_ownerless_stage_is_reconciled_again_when_its_last_desire_goes() {
     drop(signal.borrow_and_update());
     mgr.add_pod(&on("b")).unwrap();
     wait_until("b's stage held", || faults.stage_holds() >= 1).await;
-    assert!(mgr.retire_departed_consumers(&|p| *p == b).is_empty());
+    assert!(mgr.confirm_unowned_stages().is_empty());
     let unstages = d.call_count(NODE_UNSTAGE_VOLUME);
     mgr.remove_pod(&b);
     faults.hold_stage(false);
@@ -6070,7 +6070,7 @@ async fn r7_an_ownerless_stage_is_reconciled_again_when_its_last_desire_goes() {
         .await
         .expect("no reconcile signal once the stage's last desire went")
         .unwrap();
-    mgr.retire_departed_consumers(&|_| false);
+    mgr.confirm_unowned_stages();
     wait_until("the ownerless stage unstaged and released", || {
         d.call_count(NODE_UNSTAGE_VOLUME) > unstages
             && !d.staged().contains_key("h-rc")

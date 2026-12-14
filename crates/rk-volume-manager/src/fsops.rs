@@ -75,9 +75,10 @@ pub(crate) fn cleanup_dir(
 
 // ------------------------------------------------------------------ CSI
 
-/// Creates the global dir + staging path and records the stage intent and
-/// its consumers (merged with any already journaled) *before*
-/// `NodeStageVolume`. Every path (fresh journal *or* a retry reusing an
+/// Creates the global dir + staging path and records the stage intent
+/// *before* `NodeStageVolume` (stage state only: no owners, rc17 audit2 r8
+/// S1). A `complete` record of the same volume is kept as it is; any other
+/// is replaced by the intent. Every path (fresh journal *or* a retry reusing an
 /// existing one, rewritten or not) `fsync`s the global dir and its whole
 /// ancestor chain through `dirs` before returning (zero cache, see
 /// [`DurableDirs`]), so neither a failed `fsync` of an earlier attempt nor
@@ -95,13 +96,13 @@ pub(crate) fn prepare_stage(
     )?;
     let dir = paths.root().join(&rel);
     let update = match VolData::load(&dir)? {
-        Some(mut existing) if existing.state == JournalState::Complete => existing
-            .merge_consumers(&journal.consumers)
-            .then_some(existing),
         Some(existing) => {
-            let mut j = journal.clone();
-            j.merge_consumers(&existing.consumers);
-            Some(j)
+            if existing.state == JournalState::Complete {
+                // Rewritten only to drop an inherited owner list.
+                (!existing.consumers.is_empty()).then_some(existing)
+            } else {
+                Some(journal.clone())
+            }
         }
         None => Some(journal.clone()),
     };
@@ -121,22 +122,8 @@ pub(crate) fn set_journal_complete(dir: &Path) -> Result<()> {
     VolData::set_complete(dir)
 }
 
-/// Durably rewrites the stage owners of the global journal in
-/// `global_dir`: `keep` added and `retire` removed in one atomic step
-/// ([`VolData::record_owners`]).
-pub(crate) fn record_stage_owners(
-    paths: &KubeletPaths,
-    dirs: &DurableDirs,
-    global_dir: &Path,
-    keep: &[PodUid],
-    retire: &[PodUid],
-) -> Result<()> {
-    let names = |p: &[PodUid]| -> Vec<String> { p.iter().map(|p| p.as_str().to_owned()).collect() };
-    VolData::record_owners(global_dir, &names(keep), &names(retire), paths.root(), dirs)
-}
-
 /// Records a completed stage and whether its staging path is a mount
-/// point ([`VolData::set_stage_complete`]).
+/// point ([`VolData::set_stage_complete`]; the record must exist).
 pub(crate) fn set_stage_complete(dir: &Path, mounted: bool) -> Result<()> {
     VolData::set_stage_complete(dir, mounted)
 }
