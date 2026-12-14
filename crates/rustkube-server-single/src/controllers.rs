@@ -91,6 +91,7 @@ use crate::bootstrap::{NamespaceObj, ServiceAccountObj, default_service_account}
 use crate::error::ServerError;
 use crate::log;
 use crate::node_ipam::{Assignment, SharedIpam};
+use crate::node_queue::NodeQueue;
 use crate::store::{HaStoreHandle, ServerStore};
 
 /// Upstream node-lifecycle `TaintNodesByCondition`: pressure condition →
@@ -1086,6 +1087,47 @@ async fn reconcile_node<C: RkClient>(
     health: NodeHealthOwner,
     initial: bool,
 ) -> bool {
+    Box::pin(reconcile_node_outcome(
+        client,
+        ctx,
+        tracker,
+        node_name,
+        local_node_name,
+        ipam,
+        lease_grace,
+        health,
+        initial,
+    ))
+    .await
+        != Reconciled::Retry
+}
+
+/// What one reconcile of a Node left to do ([`NodeQueue`] keys on it).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reconciled {
+    /// Nothing for now.
+    Done,
+    /// It needs a block and none is free: requeued when one may be.
+    Waiting,
+    /// Failed: retried after the Node's own backoff.
+    Retry,
+    /// The Node is gone: its retry state is dropped (a pin is untouched).
+    Gone,
+}
+
+/// [`reconcile_node`] reporting what is left to do.
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_node_outcome<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    tracker: &HeartbeatTracker,
+    node_name: &str,
+    local_node_name: &str,
+    ipam: &SharedIpam,
+    lease_grace: LeaseGrace,
+    health: NodeHealthOwner,
+    initial: bool,
+) -> Reconciled {
     // A joined worker whose newest valid Lease AND Ready heartbeat expired
     // (powered off, partitioned) is `unreachable`. With NodeLifecycle owning
     // node health only the startup barrier checks it here: a worker that died
@@ -1112,7 +1154,7 @@ async fn reconcile_node<C: RkClient>(
     // freshness and the CURRENT `Ready` condition (the startup barrier never
     // trusts a fresh heartbeat alone: a Lease renewed after this pass marked
     // the worker `Ready=Unknown` keeps it tainted until `Ready=True`).
-    let spec_ok = Box::pin(reconcile_node_spec(
+    let spec = Box::pin(reconcile_node_spec_outcome(
         client,
         ctx,
         tracker,
@@ -1124,7 +1166,11 @@ async fn reconcile_node<C: RkClient>(
         check_grace,
     ))
     .await;
-    status_ok && spec_ok
+    match spec {
+        Reconciled::Gone => Reconciled::Gone,
+        _ if !status_ok => Reconciled::Retry,
+        other => other,
+    }
 }
 
 /// Upstream `NodeLifecycleController.tryUpdateNodeHealth`: once a worker's
@@ -1279,12 +1325,40 @@ async fn reconcile_node_spec<C: RkClient>(
     health: NodeHealthOwner,
     check_grace: Option<Duration>,
 ) -> bool {
+    Box::pin(reconcile_node_spec_outcome(
+        client,
+        ctx,
+        tracker,
+        node_name,
+        local_node_name,
+        ipam,
+        agent_join,
+        health,
+        check_grace,
+    ))
+    .await
+        != Reconciled::Retry
+}
+
+/// [`reconcile_node_spec`] reporting what is left to do.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn reconcile_node_spec_outcome<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    tracker: &HeartbeatTracker,
+    node_name: &str,
+    local_node_name: &str,
+    ipam: &SharedIpam,
+    agent_join: bool,
+    health: NodeHealthOwner,
+    check_grace: Option<Duration>,
+) -> Reconciled {
     let is_local = node_name == local_node_name;
     // Agent-join mode: every Node is a live cluster member (a joined
     // `rustkube agent` reports its own Ready condition and podCIDR).
     let is_member = is_local || agent_join;
     for _ in 0..5 {
-        let Ok(mut node) = client
+        let mut node = match client
             .get_typed::<NodeObj>(
                 ctx,
                 NamespaceScope::Cluster,
@@ -1292,8 +1366,11 @@ async fn reconcile_node_spec<C: RkClient>(
                 &GetOptions::default(),
             )
             .await
-        else {
-            return false;
+        {
+            Ok(node) => node,
+            // D23: a confirmed deletion ends this key (a pin is untouched).
+            Err(e) if e.is_not_found() => return Reconciled::Gone,
+            Err(_) => return Reconciled::Retry,
         };
         // F-326 D3/D4/D8: a member Node naming no range gets a block
         // computed, under the allocator's exclusive turn, from ONE fresh
@@ -1312,11 +1389,11 @@ async fn reconcile_node_spec<C: RkClient>(
         if needs_block(&node.0) {
             let mut guard = ipam.begin_allocation().await;
             let Ok(snapshot) = guard.refresh(client, ctx).await else {
-                return false;
+                return Reconciled::Retry;
             };
             let Some(current) = snapshot.into_iter().find(|n| n.metadata.name == node_name) else {
                 // Deleted since the GET.
-                return true;
+                return Reconciled::Gone;
             };
             node.0 = current;
             turn = Some(guard);
@@ -1325,7 +1402,7 @@ async fn reconcile_node_spec<C: RkClient>(
         let reachable = match check_grace {
             Some(grace) => match heartbeat_fresh(client, ctx, tracker, &node.0, grace).await {
                 Some(fresh) => fresh,
-                None => return false,
+                None => return Reconciled::Retry,
             },
             None => true,
         };
@@ -1343,31 +1420,49 @@ async fn reconcile_node_spec<C: RkClient>(
             Some(guard) if needs_block(&node.0) => Some(guard.allocate(node_name, &target_rv)),
             _ => None,
         };
-        if let Some(Assignment::Fence(fenced_rv)) = &decision {
-            let fence = crate::node_ipam::fence_node(node.0.clone(), fenced_rv);
+        if let (Some(Assignment::Fence(fenced_rv)), Some(guard)) = (&decision, turn.as_mut()) {
+            let current = node
+                .0
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|m| m.get(crate::node_ipam::FENCE_ANNOTATION))
+                .map(String::as_str);
+            let value = guard.fence_value(fenced_rv, current);
+            let fence = crate::node_ipam::fence_node(node.0.clone(), fenced_rv, value);
             let fenced = client
                 .update_typed(ctx, &Typed(fence), &UpdateOptions::default())
                 .await;
             match fenced {
-                Ok(_) => {
-                    if let Some(guard) = turn.as_mut() {
-                        guard.fenced(node_name, fenced_rv);
+                // D19: settled only on evidence (a newer resourceVersion);
+                // an elided or reverted update keeps the write pending (a
+                // snapshot settles it) and the Node backs off.
+                Ok(n) => {
+                    if guard.fenced(node_name, fenced_rv, &n.0.metadata.resource_version) {
+                        continue;
                     }
-                    continue;
+                    return Reconciled::Retry;
                 }
                 // Changed since: the old write committed (the Node names a
                 // range) or never will; the next snapshot settles it.
                 Err(e) if e.is_conflict() => continue,
                 // Refused or ambiguous: the block stays held for this Node.
-                Err(_) => return false,
+                Err(_) => return Reconciled::Retry,
             }
         }
         let assign = match &decision {
             Some(Assignment::Write(cidr)) => Some(cidr.as_str()),
             _ => None,
         };
+        // D23: a Node with no free block waits for one (requeued when a
+        // block may have been freed); its other spec passes still apply.
+        let done = if matches!(decision, Some(Assignment::Unavailable)) {
+            Reconciled::Waiting
+        } else {
+            Reconciled::Done
+        };
         if !apply_node_spec_pass(&mut node.0, assign, is_member, pass) {
-            return true;
+            return done;
         }
         let written = client
             .update_typed(ctx, &Typed(node.0), &UpdateOptions::default())
@@ -1378,16 +1473,18 @@ async fn reconcile_node_spec<C: RkClient>(
         drop(turn);
         match written {
             Err(e) if e.is_conflict() => {}
-            Ok(_) => return true,
-            Err(_) => return false,
+            Ok(_) => return done,
+            Err(e) if e.is_not_found() => return Reconciled::Gone,
+            Err(_) => return Reconciled::Retry,
         }
     }
-    false
+    Reconciled::Retry
 }
 
-/// First and longest wait before a failed Node reconcile is retried.
-const RECONCILE_RETRY_INITIAL: Duration = Duration::from_secs(1);
-const RECONCILE_RETRY_MAX: Duration = Duration::from_secs(30);
+/// The node controller's periodic pass: every Node naming no range is
+/// queued again ([`NodeQueue::wake_waiters`]; one in backoff keeps its
+/// deadline).
+const NODE_RESYNC_PERIOD: Duration = Duration::from_secs(30);
 
 /// Node names one Node informer event queues for reconciliation. A deletion
 /// queues nothing and forgets ONLY the deleted incarnation's
@@ -1637,9 +1734,8 @@ pub async fn run_node_controller_with_join<C>(
     }
 
     let tracker = HeartbeatTracker::default();
-    let mut init_ok = true;
-    // F-326 D3/D4: seed from and iterate ONE fresh snapshot of every Node
-    // (members or not: every named range is occupied).
+    // F-326 D3/D4: the first pass starts from ONE fresh snapshot of every
+    // Node (members or not: every named range is occupied).
     let listed = {
         let mut turn = ipam.begin_allocation().await;
         turn.refresh(&client, &ctx).await
@@ -1659,37 +1755,21 @@ pub async fn run_node_controller_with_join<C>(
             return;
         }
     };
-    for name in names {
-        if !reconcile_node(
-            &client,
-            &ctx,
-            &tracker,
-            &name,
-            &local_node_name,
-            &ipam,
-            lease_grace,
-            health,
-            true,
-        )
-        .await
-        {
-            log::error(
-                "node-controller",
-                "reconcile_failed",
-                format!("phase=initial node={}", log::quote_value(&name)),
-            );
-            init_ok = false;
+    // F-326 D21-D24: every Node is reconciled through ONE per-Node queue
+    // ([`NodeQueue`]), the first pass included: a failure is retried after
+    // that Node's own backoff and never stops the controller. The startup
+    // barrier (`initial_reconcile_tx`) is released once the first pass
+    // processed every listed Node (done, waiting for a block, or queued
+    // for a retry). A residual of that: a worker whose barrier taint write
+    // failed is retried with backoff while the scheduler already runs.
+    let mut queue = NodeQueue::new();
+    let mut first_pass: BTreeSet<String> = names.iter().cloned().collect();
+    queue.enqueue_all(names);
+    if first_pass.is_empty() {
+        if let Some(tx) = initial_reconcile_tx.take() {
+            let _sent = tx.send(true);
         }
     }
-    if let Some(tx) = initial_reconcile_tx.take() {
-        let _sent = tx.send(init_ok);
-    }
-    if !init_ok {
-        handle.shutdown_and_join().await;
-        return;
-    }
-    report_ipam(&ipam, &node_inf.lister().snapshot().list_all());
-    post_ipam_reports(&client, &ctx, &ipam).await;
     log::info(
         "node-controller",
         "started",
@@ -1701,68 +1781,94 @@ pub async fn run_node_controller_with_join<C>(
     });
     let mut monitor = tokio::time::interval(monitor_period);
     monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // F-326 D13/D18: a failed reconcile (an unsettled write to fence, a
-    // refused or ambiguous write) is retried with a bounded backoff, and a
-    // block freed outside a snapshot (a released pin, a fenced or refused
-    // write) requeues every Node still naming no range.
-    let mut retry: BTreeSet<String> = BTreeSet::new();
-    let mut retry_delay = RECONCILE_RETRY_INITIAL;
+    let mut resync = tokio::time::interval(NODE_RESYNC_PERIOD);
+    resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let lacking = |inf: &rk_informer::SharedIndexInformer<NodeObj>| -> Vec<String> {
+        inf.lister()
+            .snapshot()
+            .list_all()
+            .into_iter()
+            .filter(|n| n.0.spec.pod_cidr.is_empty() && n.0.spec.pod_cidrs.is_empty())
+            .map(|n| n.0.metadata.name.clone())
+            .collect()
+    };
     loop {
-        let names: Vec<String> = tokio::select! {
+        tokio::select! {
             () = shutdown.cancelled() => break,
-            Some(ev) = node_sub.recv() => node_event_names(&tracker, &ev),
-            _ = monitor.tick(), if lease_grace.is_some() && health == NodeHealthOwner::Server => node_inf
-                .lister()
-                .snapshot()
-                .list_all()
-                .into_iter()
-                .map(|n| n.0.metadata.name.clone())
-                .filter(|n| *n != local_node_name)
-                .collect(),
-            () = ipam.released() => node_inf
-                .lister()
-                .snapshot()
-                .list_all()
-                .into_iter()
-                .filter(|n| n.0.spec.pod_cidr.is_empty() && n.0.spec.pod_cidrs.is_empty())
-                .map(|n| n.0.metadata.name.clone())
-                .collect(),
-            () = tokio::time::sleep(retry_delay), if !retry.is_empty() => {
-                retry_delay = (retry_delay * 2).min(RECONCILE_RETRY_MAX);
-                core::mem::take(&mut retry).into_iter().collect()
+            Some(ev) = node_sub.recv() => {
+                let deleted = matches!(ev, InformerEvent::Deleted(_));
+                queue.enqueue_all(node_event_names(&tracker, &ev));
+                if deleted {
+                    // D23: a deletion may free a block.
+                    queue.wake_waiters(lacking(&node_inf));
+                }
+                continue;
+            }
+            _ = monitor.tick(), if lease_grace.is_some() && health == NodeHealthOwner::Server => {
+                queue.enqueue_all(
+                    node_inf
+                        .lister()
+                        .snapshot()
+                        .list_all()
+                        .into_iter()
+                        .map(|n| n.0.metadata.name.clone())
+                        .filter(|n| *n != local_node_name),
+                );
+                continue;
+            }
+            _ = resync.tick() => {
+                queue.wake_waiters(lacking(&node_inf));
+                continue;
+            }
+            // A block freed outside a Node event (a refused or fenced
+            // write, a released pin, a settled snapshot).
+            () = ipam.released() => {
+                queue.wake_waiters(lacking(&node_inf));
+                continue;
+            }
+            Some(item) = queue.next() => {
+                let name: String = item.clone();
+                let first = first_pass.remove(&name);
+                let outcome = Box::pin(reconcile_node_outcome(
+                    &client,
+                    &ctx,
+                    &tracker,
+                    &name,
+                    &local_node_name,
+                    &ipam,
+                    lease_grace,
+                    health,
+                    first,
+                ))
+                .await;
+                match outcome {
+                    Reconciled::Done | Reconciled::Gone => queue.forget(&name),
+                    Reconciled::Waiting => queue.wait_for_block(&name),
+                    Reconciled::Retry => {
+                        log::warn(
+                            "node-controller",
+                            "reconcile_failed",
+                            format!(
+                                "node={} first_pass={first}",
+                                log::quote_value(&name)
+                            ),
+                        );
+                        queue.add_rate_limited(name);
+                    }
+                }
+                drop(item);
+                if first && first_pass.is_empty() {
+                    if let Some(tx) = initial_reconcile_tx.take() {
+                        let _sent = tx.send(true);
+                    }
+                }
             }
             else => break,
-        };
-        for name in names {
-            if reconcile_node(
-                &client,
-                &ctx,
-                &tracker,
-                &name,
-                &local_node_name,
-                &ipam,
-                lease_grace,
-                health,
-                false,
-            )
-            .await
-            {
-                retry.remove(&name);
-            } else {
-                log::warn(
-                    "node-controller",
-                    "reconcile_failed",
-                    format!("node={}", log::quote_value(&name)),
-                );
-                retry.insert(name);
-            }
-        }
-        if retry.is_empty() {
-            retry_delay = RECONCILE_RETRY_INITIAL;
         }
         report_ipam(&ipam, &node_inf.lister().snapshot().list_all());
         post_ipam_reports(&client, &ctx, &ipam).await;
     }
+    queue.shut_down();
     handle.shutdown_and_join().await;
     log::info("node-controller", "stopped", "");
 }

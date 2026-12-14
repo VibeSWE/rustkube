@@ -923,6 +923,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     // Node lifecycle controller (only when managing a local node or joined agents;
     // skipped in `--disable-agent` control-plane-only mode without agent join so
     // externally mirrored Nodes are never cordoned as abandoned single-node).
+    let mut node_task = None;
     if !args.config.disable_agent || args.config.agent_join.is_some() {
         let local_name = if args.config.disable_agent {
             String::new()
@@ -934,7 +935,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
         } else {
             NodeHealthOwner::Server
         };
-        term_tasks.spawn(run_node_controller_with_join(
+        node_task = Some(tokio::spawn(run_node_controller_with_join(
             fenced.clone(),
             local_name,
             crate::node_ipam::SharedIpam::for_config(&args.config),
@@ -942,7 +943,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
             health,
             None,
             term_sig.clone(),
-        ));
+        )));
     }
 
     if let (Some(ca), Some(csr_cfg)) = (args.csr_ca.clone(), args.config.csr_controller_config()) {
@@ -969,11 +970,54 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
 
     let controllers = TermControllers::start(&args, &fenced, &term).await;
 
-    // Wait until this Lease term is revoked, expires, or server shutdown fires.
-    term.wait_until_lost().await;
+    // Wait until this Lease term is revoked, expires, or server shutdown
+    // fires. F-326 D24: the term supervises its node controller (Node IPAM):
+    // if that task ends for any reason while the term is live, the term is
+    // revoked (renewals stop and every term task drains) instead of renewing
+    // with no IPAM. The elector then campaigns again, and the next term
+    // (here or on another voter) starts a fresh controller and allocator
+    // from a fresh LIST, under its own Lease fence.
+    let node_task = Box::pin(supervise_term(&term, node_task)).await;
     term_ctl.shutdown();
     controllers.shutdown().await;
+    if let Some(task) = node_task {
+        let _joined = task.await;
+    }
     while term_tasks.join_next().await.is_some() {}
+}
+
+/// Waits until `term` is lost; revokes it first if `node_task` (the term's
+/// node controller) ends while the term is live (F-326 D24). Returns the
+/// still-running task (joined by the caller after the term's tasks are
+/// signalled to stop).
+async fn supervise_term(
+    term: &LeaseTerm,
+    node_task: Option<tokio::task::JoinHandle<()>>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let Some(mut node_task) = node_task else {
+        term.wait_until_lost().await;
+        return None;
+    };
+    tokio::select! {
+        () = term.wait_until_lost() => Some(node_task),
+        ended = &mut node_task => {
+            if term.is_valid() {
+                crate::log::error(
+                    "node-controller",
+                    "term_revoked",
+                    format!(
+                        "reason={}",
+                        crate::log::quote_value(&match ended {
+                            Ok(()) => "the node controller stopped".to_owned(),
+                            Err(e) => format!("the node controller failed: {e}"),
+                        })
+                    ),
+                );
+                term.revoke();
+            }
+            None
+        }
+    }
 }
 
 type HaFencedClient = LeaseFencedClient<AuditingLoopback<ServerStore>>;
