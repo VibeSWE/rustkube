@@ -98,8 +98,10 @@ fn storage_bytes(crd: &Value) -> Vec<u8> {
 /// whose default `"a b"` is not a hostname. Stored CRDs are compiled without
 /// default checks (upstream checks defaults only when the CRD strategy
 /// admits them), so it stays served across a refresh and a cold restart and
-/// its instances can be read and written. Admitting such a default (create,
-/// or an update changing it) is still `422`.
+/// its instances can be read and written. Admitting such a default is still
+/// `422`: a create, an update changing it, and (F-320 audit2 R5-3, as
+/// upstream's `ValidateDefaults` on every version of an update) a relabel
+/// that leaves it unchanged; the stored CRD keeps serving.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn f333_r2_rc16_crd_with_now_invalid_default_stays_served_across_restart() {
     let dir = TempDir::new().unwrap();
@@ -181,12 +183,19 @@ async fn f333_r2_rc16_crd_with_now_invalid_default_stays_served_across_restart()
         .await
         .expect(201);
 
-    // An unchanged schema on a CRD update is not re-admitted ...
+    // A CRD update validates the defaults of the unchanged version too ...
     let crd_path = format!("{CRDS}/{name}");
     let mut obj = admin.get(&crd_path).await.expect(200).json;
     obj["metadata"]["labels"] = json!({"touched": "yes"});
-    let mut obj = admin.put(&crd_path, &obj).await.expect(200).json;
-    // ... a changed default is.
+    let reply = admin.put(&crd_path, &obj).await;
+    assert_eq!(reply.code, 422, "{}", reply.text);
+    assert!(
+        reply.text.contains("must be of type hostname"),
+        "{}",
+        reply.text
+    );
+    admin.get(&base).await.expect(200);
+    // ... and of a changed default.
     obj["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["host"]
         ["default"] = json!("c d");
     let reply = admin.put(&crd_path, &obj).await;
