@@ -409,3 +409,170 @@ fn built_in_list_collisions_and_scalar_items_are_corrupt() {
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }
+
+/// RC16FA-04-L: a pending definition in a built-in group whose kind is a built-in kind
+/// (`rbac.authorization.k8s.io` `Role` via `GrantCollection`) is refused (exit 3) in
+/// both orders, so its untyped collection item is never stored as a built-in Role;
+/// the same definition in another group types and keys its item under its own
+/// prefix.
+#[test]
+fn rc16fa_04_l_built_in_kinds_of_bundled_definitions_are_corrupt() {
+    let root = test_dir("integrity-bundle-04l");
+    let mut fails = Vec::new();
+    let mut grants = crd_with_items("grants", "Role", "GrantCollection", &uid(5));
+    grants["spec"]["group"] = json!("rbac.authorization.k8s.io");
+    grants["metadata"]["name"] = json!("grants.rbac.authorization.k8s.io");
+    grants["status"] = json!({"storedVersions": ["v1"]});
+    let role = json!({"metadata": {"name": "r", "namespace": "demo", "uid": uid(6)}, "rules": []});
+    let list = json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "GrantCollection",
+        "metadata": {"resourceVersion": "40"}, "items": [role]});
+    for reversed in [false, true] {
+        let docs = ordered(vec![ns_doc(), grants.clone()], vec![list.clone()], reversed);
+        expect_corrupt(&root, &format!("rbac-{reversed}"), &docs, &mut fails);
+    }
+    let other = crd_with_items("grants", "Role", "GrantCollection", &uid(5));
+    let item = untyped(
+        cr_with_items("Role", "r", &uid(6), json!([])),
+        &["apiVersion", "kind"],
+    );
+    let docs = vec![ns_doc(), other, list_of("GrantCollection", &[item])];
+    match imported(&root, "other-group", &bundle(&root, "other-group", &docs)) {
+        Ok(objs)
+            if objs.len() == 1
+                && objs[0].0 == "/registry/crds/example.com/grants/demo/r"
+                && objs[0].1["kind"] == "Role"
+                && objs[0].1["metadata"]["uid"] == uid(6).as_str() => {}
+        other => fails.push(format!("other-group: one example.com Role: {other:?}")),
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// RC16FA-04-M: a second definition whose kind is the first one's list kind stays a
+/// name collision when it resolves no resource (no spec.scope, or no plural): a
+/// named or unnamed `ShoppingListList` holding a ShoppingList is refused (exit 3) in
+/// both orders, also with --skip-rejects, and its child is never published.
+#[test]
+fn rc16fa_04_m_unresolved_definitions_keep_the_list_object_guard() {
+    let root = test_dir("integrity-bundle-04m");
+    let mut fails = Vec::new();
+    let shop = crd_with_items(
+        "shoppinglists",
+        "ShoppingList",
+        "ShoppingListList",
+        SHOP_UID,
+    );
+    let clash = crd_with_items(
+        "shoppinglistlists",
+        "ShoppingListList",
+        "ShoppingListListList",
+        &uid(5),
+    );
+    let mut no_scope = clash.clone();
+    no_scope["spec"].as_object_mut().unwrap().remove("scope");
+    let mut no_plural = clash;
+    no_plural["spec"]["names"]
+        .as_object_mut()
+        .unwrap()
+        .remove("plural");
+    no_plural["status"]["acceptedNames"]
+        .as_object_mut()
+        .unwrap()
+        .remove("plural");
+    let child = cr_with_items("ShoppingList", "d", &uid(6), Value::Null);
+    let unnamed = list_of("ShoppingListList", std::slice::from_ref(&child));
+    let named = cr_with_items("ShoppingListList", "outer", &uid(7), json!([child]));
+    for (label, def) in [("no-scope", &no_scope), ("no-plural", &no_plural)] {
+        for (doc_label, doc) in [("unnamed", &unnamed), ("named", &named)] {
+            for reversed in [false, true] {
+                let docs = ordered(
+                    vec![ns_doc(), shop.clone(), def.clone()],
+                    vec![doc.clone()],
+                    reversed,
+                );
+                let name = format!("{label}-{doc_label}-{reversed}");
+                expect_corrupt(&root, &name, &docs, &mut fails);
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// RC16FA-04-N: a collection still served under its accepted list kind (`List` in
+/// `example.com/v1`, a pending rename to BasketCollection) is the definition's typed
+/// collection: its fully typed and untyped Baskets import in both orders under the
+/// exact keys and UIDs; a non-core `List` no definition claims stays refused.
+#[test]
+fn rc16fa_04_n_a_collection_under_its_accepted_list_kind_is_typed() {
+    let root = test_dir("integrity-bundle-04n");
+    let mut fails = Vec::new();
+    let mut basket = crd_with_items("baskets", "Basket", "BasketCollection", BASKET_UID);
+    basket["status"]["acceptedNames"]["listKind"] = json!("List");
+    let items = [
+        cr_with_items("Basket", "c", &uid(4), json!([])),
+        untyped(
+            cr_with_items("Basket", "f", &uid(9), Value::Null),
+            &["apiVersion", "kind"],
+        ),
+    ];
+    let want = [
+        ("/registry/crds/example.com/baskets/demo/c", uid(4)),
+        ("/registry/crds/example.com/baskets/demo/f", uid(9)),
+    ];
+    for reversed in [false, true] {
+        let docs = ordered(
+            vec![ns_doc(), basket.clone()],
+            vec![list_of("List", &items)],
+            reversed,
+        );
+        let name = format!("renamed-{reversed}");
+        let got = imported(&root, &name, &bundle(&root, &name, &docs));
+        let exact = got.as_ref().is_ok_and(|objs| {
+            objs.len() == want.len()
+                && objs.iter().zip(&want).all(|((k, o), (wk, wu))| {
+                    k == wk && o["kind"] == "Basket" && o["metadata"]["uid"] == wu.as_str()
+                })
+        });
+        if !exact {
+            fails.push(format!("{name}: the two Baskets: {got:?}"));
+        }
+    }
+    let unrelated = json!({"apiVersion": "example.org/v1", "kind": "List", "metadata": {},
+        "items": [cm_doc("11", "v")]});
+    let docs = vec![ns_doc(), basket, unrelated];
+    expect_corrupt(&root, "unrelated", &docs, &mut fails);
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// RC16FA-04-O: only the exact JSON string apiVersion `v1` makes a `List` generic: `v2`,
+/// `/v1`, an absent, null, empty, numeric or array apiVersion with nested items is
+/// refused (exit 3) with nothing published; the `v1` control imports.
+#[test]
+fn rc16fa_04_o_generic_lists_need_the_exact_v1_api_version() {
+    let root = test_dir("integrity-bundle-04o");
+    let mut fails = Vec::new();
+    let generic = |av: Option<Value>| {
+        let mut l = json!({"kind": "List", "metadata": {},
+            "items": [[ns_doc()], [[cm_doc("11", "v")]]]});
+        if let Some(av) = av {
+            l["apiVersion"] = av;
+        }
+        l
+    };
+    for (label, av) in [
+        ("v2", Some(json!("v2"))),
+        ("slash-v1", Some(json!("/v1"))),
+        ("absent", None),
+        ("null", Some(Value::Null)),
+        ("empty", Some(json!(""))),
+        ("number", Some(json!(7))),
+        ("array", Some(json!(["v1"]))),
+    ] {
+        expect_corrupt(&root, label, &[generic(av)], &mut fails);
+    }
+    let p = bundle(&root, "v1", &[generic(Some(json!("v1")))]);
+    let (code, v, err, _, _) = run(&root, "v1", &p, &["--dry-run"]);
+    if code != 0 || v["resources"]["configmaps"] != 1 {
+        fails.push(format!("v1: the generic List imports: {code} {v} {err}"));
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
