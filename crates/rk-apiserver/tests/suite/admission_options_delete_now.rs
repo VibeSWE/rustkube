@@ -32,20 +32,20 @@
 use super::races::{Gate, gated_mock, race, rv_of};
 use super::*;
 
-fn held_cm(name: &str) -> Value {
+pub(super) fn held_cm(name: &str) -> Value {
     json!({"apiVersion": "v1", "kind": "ConfigMap",
            "metadata": {"name": name, "finalizers": ["orphan"]}, "data": {"a": "1"}})
 }
 
 /// `(mutating, validating)` review counts since `before`.
-fn counts(mock: &Mock, before: usize) -> (usize, usize) {
+pub(super) fn counts(mock: &Mock, before: usize) -> (usize, usize) {
     let calls = mock.calls();
     let new = calls.get(before..).unwrap_or_default();
     let of = |path: &str| new.iter().filter(|(p, _)| p == path).count();
     (of("/m"), of("/v"))
 }
 
-fn background(extra: &Value) -> Value {
+pub(super) fn background(extra: &Value) -> Value {
     let mut o = del_opts(&json!({"propagationPolicy": "Background"}));
     for (k, v) in extra.as_object().unwrap() {
         o[k] = v.clone();
@@ -293,7 +293,7 @@ async fn delete_now_is_decided_on_the_current_object() {
     assert_eq!(r.code, 404, "{}", r.body);
 }
 
-fn held_widget(name: &str) -> Value {
+pub(super) fn held_widget(name: &str) -> Value {
     json!({"apiVersion": "example.com/v1", "kind": "Widget",
            "metadata": {"name": name, "namespace": "default", "finalizers": ["orphan"],
                         "labels": {"set": name.trim_end_matches(char::is_numeric)}},
