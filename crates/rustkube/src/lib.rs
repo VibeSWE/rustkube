@@ -111,6 +111,7 @@ commands:
   migrate import-snapshot <SOURCE>          import an etcd / K3s state.db / JSON snapshot
   migrate export-snapshot <RKSNAP>          export a verified RKSNAP to a K3s etcd v3 snapshot
   migrate verify-export   <SNAPSHOT>        verify an exported K3s etcd snapshot + manifest
+  migrate verify-rollback-node <MANIFEST>   on a node: check its rollback volumes' identity
   server [OPTIONS]                          run single-node or 3-voter HA control plane; with
                                             --spawn-runtime this binary is the node runtime too
   ha-pki --out DIR [--voters 1,2,3]         mint shared cluster PKI + Raft peer mTLS identities
