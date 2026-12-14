@@ -960,9 +960,12 @@ fn parse_subject(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>)> {
     parse_subject_fields(body, false, &mut SubjectAttributes::default())
 }
 
-/// `(CN, O values)` of a subject `Name` body; the other standard attributes
-/// land in `attrs` as Go reads them (`der::collect_request_attribute`:
-/// `NumericString` accepted, non-string values skipped, never an error).
+/// `(CN, O values)` of a request subject `Name` body; the other standard
+/// attributes land in `attrs`. Every attribute value, `CN` and `O`
+/// included, is read as Go reads a request's
+/// ([`der::decode_request_value`]): string values decoded (`NumericString`
+/// too), valid non-string values skipped (a non-string `CN` is no `CN`),
+/// and a value Go refuses fails the whole request.
 fn parse_subject_fields(
     body: &[u8],
     allow_multiple_cn: bool,
@@ -981,7 +984,9 @@ fn parse_subject_fields(
             let (tag, value) = ar.read_tlv()?;
             ar.ensure_empty()?;
             if oid == OID_COMMON_NAME || oid == OID_ORGANIZATION {
-                let text = der::decode_directory_string_pub(tag, value)?;
+                let Some(text) = der::decode_request_value(tag, value)? else {
+                    continue;
+                };
                 if oid == OID_COMMON_NAME {
                     if !allow_multiple_cn && cn.is_some() {
                         return Err(AuthError::invalid_certificate(
@@ -993,7 +998,7 @@ fn parse_subject_fields(
                     orgs.push(text);
                 }
             } else {
-                der::collect_request_attribute(oid, tag, value, attrs);
+                der::collect_request_attribute(oid, tag, value, attrs)?;
             }
         }
     }
