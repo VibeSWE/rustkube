@@ -62,6 +62,7 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
         &probe,
         table.as_deref(),
         &mut s.cni,
+        &mut s.unverified_journals,
         &mut warnings,
     );
     s.hostport = hostport_rules();
@@ -233,25 +234,36 @@ fn walk_dirs(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn scan_cni(state_dir: &Path, out: &mut Vec<CniAttachment>, warnings: &mut Vec<String>) {
-    if !state_dir.is_dir() {
-        return;
+fn scan_cni(
+    state_dir: &Path,
+    out: &mut Vec<CniAttachment>,
+    unverified: &mut Vec<(PathBuf, String)>,
+) {
+    match std::fs::metadata(state_dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            unverified.push((state_dir.to_path_buf(), e.to_string()));
+            return;
+        }
     }
     let journal = rk_cni::ResultJournal::new(state_dir);
-    let lists = [
-        journal.list_committed(),
-        journal.list_pending(),
-        journal.list_deleting(),
+    let scans = [
+        journal.scan_committed(),
+        journal.scan_pending(),
+        journal.scan_deleting(),
     ];
-    for list in lists {
-        let entries = match list {
-            Ok(e) => e,
+    for scan in scans {
+        let scan = match scan {
+            Ok(s) => s,
             Err(e) => {
-                warnings.push(format!("read CNI journal {}: {e}", state_dir.display()));
+                unverified.push((state_dir.to_path_buf(), e.to_string()));
                 continue;
             }
         };
-        for e in entries {
+        unverified.extend(scan.malformed);
+        for e in scan.entries {
             let dup = out.iter().any(|a| {
                 a.state_dir == state_dir
                     && a.network == e.network_name
@@ -312,12 +324,17 @@ pub fn source_problem(
 /// is the kubelet adapter layout), into `out`. R6-3: a journal dir with a
 /// [`source_problem`] is not read, so it contributes no CNI `DEL` and no
 /// link deletion (reported in `warnings`), with or without --keep-data.
+/// The scans are strict: a journal dir or record that cannot be read or
+/// decoded is pushed to `unverified` as `(path, why)` (its data dir is then
+/// kept and the uninstall reports failure, F-322 R3-5), never skipped as
+/// absent.
 pub fn cni_sources(
     data_dirs: &[PathBuf],
     unsafe_paths: &[(PathBuf, String)],
     probe: &dyn crate::colocation::Probe,
     mounts: Option<&[crate::colocation::Mount]>,
     out: &mut Vec<CniAttachment>,
+    unverified: &mut Vec<(PathBuf, String)>,
     warnings: &mut Vec<String>,
 ) {
     for d in data_dirs {
@@ -327,7 +344,7 @@ pub fn cni_sources(
                     "CNI journal {}: not read, unsafe: {why}",
                     dir.display()
                 )),
-                None => scan_cni(&dir, out, warnings),
+                None => scan_cni(&dir, out, unverified),
             }
         }
     }
