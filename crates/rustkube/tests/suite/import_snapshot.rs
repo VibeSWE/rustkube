@@ -3150,3 +3150,121 @@ fn leased_crd_key_is_a_mandatory_reject() {
         assert_mandatory_crd_rejects(&root, label, &file, &want, &deps);
     }
 }
+
+/// F-329 A2-R5-1/R5-2: `--skip-rejects` refuses `src` too (exit 6) and publishes
+/// nothing: no unrelated key (the ConfigMap) is installed without the definition.
+fn assert_skip_publishes_nothing(root: &Path, label: &str, src: &Path) {
+    let dd = root.join(format!("dd-{label}-skip-first"));
+    let (code, v, _) = import(&[s(src), "--data-dir", s(&dd), "--skip-rejects"]);
+    assert!(
+        code == 6 && !dd.exists(),
+        "{label}: --skip-rejects exited {code} and published {}: {v}",
+        if dd.exists() { "the target" } else { "nothing" }
+    );
+}
+
+/// F-329 A2-R5-1: in etcd and kine snapshots, a CRD key whose suffix is not
+/// exactly the name of its (pruning) definition — empty, with an extra path
+/// segment, or another name — is a mandatory reject next to the definition's
+/// custom resource and an unrelated ConfigMap: exit 6 in every mode, nothing
+/// installed.
+#[test]
+fn crd_key_naming_no_single_definition_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-key-name");
+    for (case, key, reason) in [
+        ("empty", CRD_KEY.to_owned(), "is empty"),
+        (
+            "extra",
+            format!("{CRD_KEY}things.example.com/extra"),
+            "more than one path segment",
+        ),
+        (
+            "mismatch",
+            format!("{CRD_KEY}gizmos.example.com"),
+            "does not match its key name",
+        ),
+    ] {
+        let h = [
+            plain_configmap(),
+            put(6, &key, things_crd()),
+            put(7, "/registry/example.com/things/t1", thing_cr()),
+        ];
+        let want = [(key.clone(), reason)];
+        let deps = ["/registry/example.com/things/t1"];
+        for (form, snap) in [
+            ("etcd", etcd_snapshot(&h)),
+            ("kine", sqlite_db(&kine_rows(&h))),
+        ] {
+            let label = format!("{case}-{form}");
+            let file = write_fixture(&root, &format!("{label}.db"), &snap);
+            assert_skip_publishes_nothing(&root, &label, &file);
+            assert_mandatory_crd_rejects(&root, &label, &file, &want, &deps);
+        }
+    }
+}
+
+/// F-329 A2-R5-1: a bundle's (pruning) v1 CRD whose name has a `/` keys under an
+/// extra path segment and is a mandatory reject, next to its custom resource and
+/// a ConfigMap.
+#[test]
+fn bundle_crd_name_with_a_slash_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-slash-name");
+    let mut things: Value = serde_json::from_slice(&things_crd()).unwrap();
+    things["metadata"]["name"] = json!("things.example.com/extra");
+    let thing: Value = serde_json::from_slice(&thing_cr()).unwrap();
+    let configmap = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "keep", "namespace": "default",
+            "uid": "d0000000-0000-4000-8000-0000000000f6"},
+        "data": {"a": "b"}});
+    let file = bundle_docs(&root, "slash.json", &[things, thing, configmap]);
+    let want = [(
+        format!("{CRD_KEY}things.example.com/extra"),
+        "more than one path segment",
+    )];
+    let deps = ["/registry/example.com/things/t1"];
+    assert_skip_publishes_nothing(&root, "slash", &file);
+    assert_mandatory_crd_rejects(&root, "slash", &file, &want, &deps);
+}
+
+/// F-329 A2-R5-2: in etcd and kine snapshots, upstream's stored v1beta1 CRD with
+/// `scope: []` (a type error upstream's decode reports; never defaulted to
+/// `Namespaced`) is a mandatory reject next to its custom resource and a
+/// ConfigMap: exit 6 in every mode, nothing installed.
+#[test]
+fn beta_crd_with_a_mistyped_scope_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-beta-scope-type");
+    let text = serde_json::to_string(&crd_fixture("oldies.stored.json")).unwrap();
+    assert!(text.contains(r#""scope":"""#));
+    let oldies = text.replacen(r#""scope":"""#, r#""scope":[]"#, 1);
+    let oldie = cr(
+        "example.com/v1",
+        "Oldie",
+        Some("ns1"),
+        "o1",
+        "b0000000-0000-4000-8000-0000000000f7",
+        json!({"mode": "manual"}),
+        None,
+    );
+    let h = [
+        plain_configmap(),
+        put(
+            6,
+            &format!("{CRD_KEY}oldies.example.com"),
+            oldies.into_bytes(),
+        ),
+        put(7, "/registry/example.com/oldies/ns1/o1", oldie),
+    ];
+    let want = [(
+        format!("{CRD_KEY}oldies.example.com"),
+        "`spec.scope` is not a string",
+    )];
+    let deps = ["/registry/example.com/oldies/ns1/o1"];
+    for (label, snap) in [
+        ("scope-etcd", etcd_snapshot(&h)),
+        ("scope-kine", sqlite_db(&kine_rows(&h))),
+    ] {
+        let file = write_fixture(&root, &format!("{label}.db"), &snap);
+        assert_skip_publishes_nothing(&root, label, &file);
+        assert_mandatory_crd_rejects(&root, label, &file, &want, &deps);
+    }
+}
