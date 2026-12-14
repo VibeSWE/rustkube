@@ -365,6 +365,44 @@ done
 [ "$WORKAROUNDS" = 1 ] && note "SHAKE-OUT (not counting): agent units via install-service --agent --unit-dir <tmp> --no-start + copy (F-324) and an ExecStart drop-in (F-323)"
 [ "$WORKAROUNDS" = 0 ] && [ "$NODE_CERT" = mint ] && note "SHAKE-OUT (not counting, coordinator 2026-12-14): F-326 workaround: each worker's system:node:<name> client credential was minted by an admin CSR (kube-apiserver-client-kubelet) + kubectl certificate approve and placed in /var/lib/rustkube-agent/pki before the first start; the counting run uses the F-326 product path"
 for m in "${NODES[@]}"; do until_true 300 node_ready "$RK_KC" "$m" || die "worker $m not Ready on RustKube"; done
+# Operator step (cutover runbook): each worker's kubelet-serving CSR (requester system:node:<node>) waits for an admin;
+# until it is approved, kubectl logs/exec/port-forward to that node fail (agent log: serving_csr_pending).
+srv_ap=""
+for k in 0 1 2; do m=${NODES[$k]}; c=""
+  for _ in $(seq 1 60); do
+    c=$(rk get csr -o jsonpath='{range .items[*]}{.metadata.name}|{.spec.signerName}|{.spec.username}|{.status.certificate}{"\n"}{end}' 2>/dev/null \
+      | awk -F'|' -v u="system:node:$m" '$2=="kubernetes.io/kubelet-serving" && $3==u && $4=="" {print $1}' | tail -n 1 || true)
+    [ -n "$c" ] && break; sleep 2; done
+  if [ -n "$c" ]; then
+    san=$(rk get csr "$c" -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -text 2>/dev/null | grep -A1 'Subject Alternative Name' | tail -n 1 | tr -d ' ' || true)
+    subj=$(rk get csr "$c" -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -subject 2>/dev/null || true)
+    bad=$(tr ',' '\n' <<<"$san" | grep -v -x -e "DNS:$m" -e "IPAddress:${IPS[$k]}" || true)
+    if [[ "$subj" == *"CN"*"system:node:$m"* ]] && [[ ",$san," == *",IPAddress:${IPS[$k]},"* ]] && [ -z "$bad" ]; then
+      rk certificate approve "$c" >/dev/null 2>&1 && srv_ap+=" $m:approved[$san]" || srv_ap+=" $m:approve-failed"
+    else srv_ap+=" $m:NOT-approved(subject/SAN mismatch: $subj [$san])"; fi
+  else srv_ap+=" $m:none-pending-120s"; fi
+done
+rk get csr -o wide >"$O/csr-after-join.txt" 2>&1 || true
+note "OPERATOR STEP (cutover runbook item): each worker's kubelet-serving CSR (signer kubernetes.io/kubelet-serving, requester system:node:<node>) approved after checking CN system:node:<node> and SANs = {DNS:<node>, IP:<node ip>} only:$srv_ap"
+dns_probe() { # <kubeconfig>: resolv.conf + nslookup via the kube-dns VIP vs a CoreDNS pod IP + wget to the Service ClusterIP (no DNS)
+  local kcf=$1 cdip svcip
+  cdip=$(kc "$kcf" get pods -n kube-system -l k8s-app=kube-dns -o jsonpath='{.items[0].status.podIP}' 2>/dev/null)
+  svcip=$(kc "$kcf" get svc -n rkha web -o jsonpath='{.spec.clusterIP}' 2>/dev/null)
+  echo "## coredns pods"; kc "$kcf" get pods -n kube-system -l k8s-app=kube-dns -o wide
+  echo "## kube-dns endpointslices"; kc "$kcf" get endpointslices -n kube-system -l kubernetes.io/service-name=kube-dns -o yaml | grep -E 'addresses|- 10\.|ready|serving|terminating|port:|nodeName' 
+  echo "## coredns logs"; kc "$kcf" logs -n kube-system -l k8s-app=kube-dns --tail=30
+  for i in 1 2 3; do echo "## dns-$i resolv.conf"; kc "$kcf" exec -n rkha "dns-$i" -- cat /etc/resolv.conf
+    echo "## dns-$i nslookup via 10.43.0.10"; kc "$kcf" exec -n rkha "dns-$i" -- nslookup -timeout=3 web.rkha.svc.cluster.local 10.43.0.10
+    echo "## dns-$i nslookup via coredns pod $cdip"; kc "$kcf" exec -n rkha "dns-$i" -- nslookup -timeout=3 web.rkha.svc.cluster.local "$cdip"
+    echo "## dns-$i wget ClusterIP $svcip (no DNS)"; kc "$kcf" exec -n rkha "dns-$i" -- wget -q -T 3 -O- "http://$svcip/"; echo "rc=$?"; done
+  for m in "${NODES[@]}"; do echo "## $m nft tables / iptables chains / ruleset size"
+    in_node "$m" "set +e; nft list tables; iptables-save 2>/dev/null | grep -c . ; iptables-save 2>/dev/null | grep -E '^:(KUBE|CNI|FLANNEL|RUSTKUBE)' | cut -d' ' -f1 | sort | uniq -c | head -n 30; nft list ruleset 2>/dev/null | grep -ci rustkube"; done; }
+rk_diag() { # <tag>: RustKube-side evidence while RustKube serves (the exit-time dump runs after K3s is back on 6443)
+  { echo "## nodes,pods"; rk get nodes,pods -A -o wide; echo "## events rkha"; rk get events -n rkha --sort-by=.lastTimestamp
+    echo "## endpointslices rkha"; rk get endpointslices -n rkha -o wide; echo "## svc"; rk get svc -A
+    for i in 1 2 3; do echo "## describe lp-$i"; rk describe pod -n rkha lp-$i | tail -n 25; done
+    for p in lp-1 lp-2 lp-3 dns-1 dns-2 dns-3; do echo "## logs $p"; rk logs -n rkha "$p" --tail=8; done
+    echo "## kube-system"; rk get pods -n kube-system -o wide; dns_probe "$RK_KC"; } >"$O/rk-diag-$1.txt" 2>&1 || true; }
 rk get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.spec.podCIDR}{"\n"}{end}' | sort >"$O/podcidr.rk"
 cmp -s "$O/podcidr.k3s" "$O/podcidr.rk" && case_line ha_podcidr_preserved PASS "$(tr '\n' ' ' <"$O/podcidr.rk")" \
   || case_line ha_podcidr_preserved FAIL "K3s: $(tr '\n' ' ' <"$O/podcidr.k3s") RK: $(tr '\n' ' ' <"$O/podcidr.rk")"
@@ -375,20 +413,41 @@ if until_true 400 all_running "$RK_KC"; then
   [ "$bare_same" = 12 ] && case_line ha_pods_all_agents PASS "15/15 rkha pods Running; per node: $per; 12 controller-less pods kept uid+node" \
     || case_line ha_pods_all_agents FAIL "Running, but only $bare_same/12 controller-less pods kept uid+node; per node: $per"
 else case_line ha_pods_all_agents FAIL "not all rkha pods Running: $(rk get pods -n rkha --no-headers -o wide 2>&1 | awk '{print $1":"$3":"$7}' | tr '\n' ' ')"; fi
-pv_ok=0; while read -r m p; do i=${m#rkn}; rk logs -n rkha lp-$i 2>/dev/null | grep -qx "PROOF $p" && pv_ok=$((pv_ok + 1)); done <"$W/proofs"
+lp_has() { kc "$1" logs -n rkha "lp-$2" 2>/dev/null | grep -qx "PROOF $3"; }
+pv_ok=0; pv_ev=""; while read -r m p; do i=${m#rkn}; if until_true 60 lp_has "$RK_KC" "$i" "$p"; then pv_ok=$((pv_ok + 1)); else pv_ev+=" lp-$i($m):$(rk logs -n rkha lp-$i --tail=2 2>&1 | tr '\n' ' ' | cut -c1-160 || true)"; fi; done <"$W/proofs"
 [ "$pv_ok" = 3 ] && case_line ha_localpath_bytes PASS "3/3 local-path PVs: the writer pods read the pre-cutover bytes on their worker" \
-  || case_line ha_localpath_bytes FAIL "$pv_ok/3 local-path PVs read back the pre-cutover bytes"
-hp_ok=0; for i in 1 2 3; do [ "$(curl -s -m 5 "http://${IPS[$((i - 1))]}:$((31080 + i))/" 2>/dev/null)" = "hp-$i" ] && hp_ok=$((hp_ok + 1)); done
-[ "$hp_ok" = 3 ] && case_line ha_hostport PASS "3/3 hostPorts answer on their worker IP" || case_line ha_hostport FAIL "$hp_ok/3 hostPorts answer"
+  || case_line ha_localpath_bytes FAIL "$pv_ok/3 local-path PVs read back the pre-cutover bytes:$pv_ev (rk-diag-cutover.txt)"
+hp_ok=0; hp_ev=""; for i in 1 2 3; do m=rkn$i; r=$(curl -sS -m 5 "http://${IPS[$((i - 1))]}:$((31080 + i))/" 2>&1 || true)
+  if [ "$r" = "hp-$i" ]; then hp_ok=$((hp_ok + 1)); else hp_ev+=" $m:$(tr '\n' ' ' <<<"$r" | cut -c1-140 || true)"
+    in_node "$m" "set +e; echo '## ss'; ss -Hltnp | grep ':$((31080 + i)) '; echo '## nft'; nft list ruleset | grep -n -B2 -A2 '$((31080 + i))'; echo '## iptables'; iptables-save 2>/dev/null | grep '$((31080 + i))'; echo '## hp pod'; true" >"$O/$m-hostport-diag.txt" 2>&1 || true
+    rk get pod -n rkha "hp-$i" -o wide >>"$O/$m-hostport-diag.txt" 2>&1 || true; fi; done
+[ "$hp_ok" = 3 ] && case_line ha_hostport PASS "3/3 hostPorts answer on their worker IP" || case_line ha_hostport FAIL "$hp_ok/3 hostPorts answer:$hp_ev (<node>-hostport-diag.txt)"
 dns_ok=0; for i in 1 2 3; do until_true 120 dns_ok_since "$RK_KC" dns-$i "$T_CUT" && dns_ok=$((dns_ok + 1)); done
-[ "$dns_ok" = 3 ] && case_line ha_svc_dns PASS "3/3 DNS clients resolve + reach Service web after cutover" || case_line ha_svc_dns FAIL "$dns_ok/3 DNS clients OK after cutover"
+[ "$dns_ok" = 3 ] && case_line ha_svc_dns PASS "3/3 DNS clients resolve + reach Service web after cutover" || case_line ha_svc_dns FAIL "$dns_ok/3 DNS clients OK after cutover (rk-diag-cutover.txt: their logs, endpointslices, kube-system)"
+rk_diag cutover
+# Coordinator (2026-12-14): an adopted pod with NO sandbox on its node must not keep the imported "Running" status: watch up
+# to 300 s whether the adopting kubelet reports it truthfully (not Running / not ready, with an event).
+nosb=""; for i in 1 2 3; do u=$(rk get pod -n rkha "lp-$i" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+  in_node "rkn$i" "test -d /run/rustkube-agent/sandboxes/$u" >/dev/null 2>&1 || nosb+=" lp-$i:$u"; done
+if [ -n "$nosb" ]; then
+  st_sig() { rk get pod -n rkha "$1" -o jsonpath='{.status.phase}/{range .status.conditions[?(@.type=="Ready")]}{.status}{end}/{range .status.containerStatuses[*]}{.state}{end}' 2>/dev/null | tr -d ' ' | cut -c1-160; }
+  t0=$(date -u +%s); stale=""
+  for _ in $(seq 1 20); do stale=""
+    for e in $nosb; do n=${e%%:*}; sg=$(st_sig "$n" || true); echo "$(( $(date -u +%s) - t0 ))s $n $sg" >>"$O/lp-status-watch.txt"
+      [[ "$sg" == Running/True/* ]] && stale+=" ${n}[$sg]"; done
+    [ -z "$stale" ] && break; sleep 15; done
+  rk get events -n rkha --field-selector involvedObject.kind=Pod -o custom-columns=T:.lastTimestamp,OBJ:.involvedObject.name,R:.reason,M:.message 2>&1 | grep -E 'lp-[123]' >>"$O/lp-status-watch.txt" || true
+  [ -z "$stale" ] && case_line ha_adopted_status_truthful PASS "pods without a sandbox ($nosb) left Running/Ready within $(( $(date -u +%s) - t0 ))s (lp-status-watch.txt)" \
+    || case_line ha_adopted_status_truthful FAIL "after $(( $(date -u +%s) - t0 ))s still Running/Ready with NO sandbox on the node:$stale (lp-status-watch.txt)"
+else note "ha_adopted_status_truthful: every lp pod has a sandbox on its node (nothing to watch)"; fi
 
 # ------------------------------------------------------------------------------------------------- co-location
 log "[5] voter + worker co-location on each host"
-snap_node() { in_node "$1" 'set +e; v=$(systemctl show -p MainPID --value rustkube.service); a=$(systemctl show -p MainPID --value rustkube-agent.service); r=$(systemctl show -p MainPID --value rustkube-agent-rt.service)
+snap_node() { in_node "$1" 'set +e; nft -s list ruleset >/var/tmp/rk-nft-'"${2:-x}"' 2>/dev/null; v=$(systemctl show -p MainPID --value rustkube.service); a=$(systemctl show -p MainPID --value rustkube-agent.service); r=$(systemctl show -p MainPID --value rustkube-agent-rt.service)
   echo "PIDS $v $a $r"
   echo "CG $(systemctl show -p ControlGroup --value rustkube.service) $(systemctl show -p ControlGroup --value rustkube-agent.service) $(systemctl show -p ControlGroup --value rustkube-agent-rt.service)"
   echo "NFT $(nft -s list ruleset 2>/dev/null | grep -v "^#" | sha256sum | cut -c1-12) $(nft list tables 2>/dev/null | tr "\n" ",")"
+  echo "NFTT $(nft list tables 2>/dev/null | while read -r _ f t; do echo "$f/$t=$(nft -s list table "$f" "$t" 2>/dev/null | sha256sum | cut -c1-8)"; done | tr "\n" ",")"
   echo "CNI $(cat /var/lib/rustkube-agent/cni/net.d/* /etc/cni/net.d/* 2>/dev/null | sha256sum | cut -c1-12)"
   echo "RT $(ip route show proto 82 | LC_ALL=C sort | sha256sum | cut -c1-12) $(ip route show proto 82 | wc -l)"'; }
 pods_sig() { rk get pods -n rkha -o jsonpath='{range .items[*]}{.metadata.name}:{.metadata.uid}:{.status.containerStatuses[0].restartCount}{"\n"}{end}' | sort | sha256sum | cut -c1-16; }
@@ -406,7 +465,7 @@ for l in open(sys.argv[1]):
 print(" ".join(f"{p}={','.join(sorted(v))}" for p, v in sorted(own.items(), key=lambda x: int(x[0]) if x[0].isdigit() else 0)))
 PY
 )
-  s0=$(snap_node "$m"); read -r _ vp ap rp < <(grep '^PIDS' <<<"$s0")
+  s0=$(snap_node "$m" s0); read -r _ vp ap rp < <(grep '^PIDS' <<<"$s0")
   port_of() { tr ' ' '\n' <<<"$owners" | awk -F= -v p="$1" '$1==p {print $2}'; }
   [ "$(port_of 6443)" = "$vp" ] && [ "$(port_of 2380)" = "$vp" ] || co_fail+=" $m:6443/2380 not the voter's ($owners; voter $vp)"
   aports=$(tr ' ' '\n' <<<"$owners" | awk -F= -v a="$ap" '{n=split($2,x,","); for (k=1;k<=n;k++) if (x[k]==a) print $1}' | tr '\n' ,)
@@ -422,15 +481,19 @@ PY
   p0=$(pods_sig)
   in_node "$m" "systemctl restart rustkube.service" || co_fail+=" $m:voter restart"
   until_true 180 voter_ready "$m" "${IPS[$i]}" || co_fail+=" $m:voter not ready after restart"
-  s1=$(snap_node "$m"); read -r _ vp1 ap1 rp1 < <(grep '^PIDS' <<<"$s1")
+  s1=$(snap_node "$m" s1); read -r _ vp1 ap1 rp1 < <(grep '^PIDS' <<<"$s1")
   [ "$vp1" != "$vp" ] && [ "$ap1" = "$ap" ] && [ "$rp1" = "$rp" ] || co_fail+=" $m:voter restart touched the worker ($vp/$ap/$rp -> $vp1/$ap1/$rp1)"
-  [ "$(grep '^NFT' <<<"$s0")" = "$(grep '^NFT' <<<"$s1")" ] || co_fail+=" $m:voter restart changed nft ($(grep '^NFT' <<<"$s0" | cut -c1-40) -> $(grep '^NFT' <<<"$s1" | cut -c1-40))"
+  if [ "$(grep '^NFT ' <<<"$s0")" != "$(grep '^NFT ' <<<"$s1")" ]; then
+    ch=$(comm -3 <(grep '^NFTT' <<<"$s0" | cut -d' ' -f2 | tr ',' '\n' | sort) <(grep '^NFTT' <<<"$s1" | cut -d' ' -f2 | tr ',' '\n' | sort) | tr -d '\t' | cut -d= -f1 | sort -u | tr '\n' ' ' || true)
+    in_node "$m" "diff -U2 /var/tmp/rk-nft-s0 /var/tmp/rk-nft-s1 || true" >"$O/$m-nft-voter-restart.diff" 2>&1 || true
+    co_fail+=" $m:voter restart changed nft tables [${ch% }] ($m-nft-voter-restart.diff)"
+  fi
   [ "$(grep '^CNI' <<<"$s0")" = "$(grep '^CNI' <<<"$s1")" ] || co_fail+=" $m:voter restart changed CNI config"
   [ "$(grep '^RT' <<<"$s0")" = "$(grep '^RT' <<<"$s1")" ] || co_fail+=" $m:voter restart changed the proto-82 routes ($(grep '^RT' <<<"$s0") -> $(grep '^RT' <<<"$s1"))"
   [ "$(grep '^RT' <<<"$s0" | awk '{print $3}')" -ge 2 ] || co_fail+=" $m:host-gw: fewer than 2 proto-82 routes ($(grep '^RT' <<<"$s0"))"
   in_node "$m" "systemctl restart rustkube-agent.service" || co_fail+=" $m:agent restart"
   until_true 120 node_ready "$RK_KC" "$m"; sleep 10
-  s2=$(snap_node "$m"); read -r _ vp2 ap2 rp2 < <(grep '^PIDS' <<<"$s2")
+  s2=$(snap_node "$m" s2); read -r _ vp2 ap2 rp2 < <(grep '^PIDS' <<<"$s2")
   [ "$vp2" = "$vp1" ] && [ "$ap2" != "$ap1" ] && [ "$rp2" = "$rp1" ] || co_fail+=" $m:agent restart touched the voter/rt ($vp1/$ap1/$rp1 -> $vp2/$ap2/$rp2)"
   [ "$(grep '^RT' <<<"$s1")" = "$(grep '^RT' <<<"$s2")" ] || co_fail+=" $m:agent restart changed the proto-82 routes"
   until_true 60 voter_ready "$m" "${IPS[$i]}" || co_fail+=" $m:voter not ready after agent restart"
@@ -554,9 +617,14 @@ rb_fail=""
 for m in "${NODES[@]}"; do until_true 300 node_ready "$K3S_KC" "$m" || rb_fail+=" node:$m"; done
 [ "$(k3 get configmap post-cutover-cm -n rkha -o jsonpath='{.data.origin}' 2>/dev/null)" = rustkube ] || rb_fail+=" post-cutover-cm"
 until_true 400 all_running "$K3S_KC" || rb_fail+=" pods:$(k3 get pods -n rkha --no-headers 2>&1 | awk '$3!="Running"{print $1":"$3}' | tr '\n' ',')"
-pv_ok=0; while read -r m p; do i=${m#rkn}; k3 logs -n rkha lp-$i 2>/dev/null | grep -qx "PROOF $p" && pv_ok=$((pv_ok + 1)); done <"$W/proofs"; [ "$pv_ok" = 3 ] || rb_fail+=" pv-bytes:$pv_ok/3"
+pv_ok=0; pv_ev=""; while read -r m p; do i=${m#rkn}; if until_true 60 lp_has "$K3S_KC" "$i" "$p"; then pv_ok=$((pv_ok + 1)); else pv_ev+=",lp-$i($m)"; fi; done <"$W/proofs"; [ "$pv_ok" = 3 ] || rb_fail+=" pv-bytes:$pv_ok/3$pv_ev"
 hp_ok=0; for i in 1 2 3; do until_true 60 sh -c "[ \"\$(curl -s -m 5 http://${IPS[$((i - 1))]}:$((31080 + i))/)\" = hp-$i ]" && hp_ok=$((hp_ok + 1)); done; [ "$hp_ok" = 3 ] || rb_fail+=" hostport:$hp_ok/3"
 dns_ok=0; for i in 1 2 3; do until_true 180 dns_ok_since "$K3S_KC" dns-$i "$T_RB" && dns_ok=$((dns_ok + 1)); done; [ "$dns_ok" = 3 ] || rb_fail+=" dns:$dns_ok/3"
+{ echo "## nodes,pods"; k3 get nodes,pods -A -o wide; echo "## events rkha"; k3 get events -n rkha --sort-by=.lastTimestamp | tail -n 40
+  echo "## endpointslices rkha"; k3 get endpointslices -n rkha -o wide; echo "## svc"; k3 get svc -A
+  for p in lp-1 lp-2 lp-3 dns-1 dns-2 dns-3; do echo "## logs $p"; k3 logs -n rkha "$p" --tail=8; done
+  dns_probe "$K3S_KC"
+  for m in "${NODES[@]}"; do echo "## $m routes/flannel"; in_node "$m" "set +e; ip route; ip -d link show flannel.1 | head -n 3; ls /run/flannel; nft list tables" ; done; } >"$O/k3s-after-rollback-diag.txt" 2>&1 || true
 k3 get secrets -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' | sort >"$O/secrets.k3s-after"
 comm -23 "$O/secrets.k3s" "$O/secrets.k3s-after" >"$O/secrets-lost.txt"; [ -s "$O/secrets-lost.txt" ] && rb_fail+=" secrets-lost:$(wc -l <"$O/secrets-lost.txt")"
 k3 get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.spec.podCIDR}{"\n"}{end}' | sort >"$O/podcidr.k3s-after"

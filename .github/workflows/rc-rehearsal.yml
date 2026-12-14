@@ -9,7 +9,7 @@ name: rc-rehearsal
 
 on:
   push:
-    branches: ["t3/rc-rehearsal-gha", "t3/rc-rehearsal-f322-gha"]
+    branches: ["t3/rc-rehearsal-gha", "t3/rc-rehearsal-f322-gha", "t3/rc-rehearsal-diag"]
 
 permissions:
   contents: read
