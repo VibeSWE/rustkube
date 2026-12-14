@@ -24,7 +24,7 @@ use rk_kubelet::runtime::{
     AppArmorConfinement, AppArmorProfile, ContainerConfig, ExecResult, ImageRef, ImageService,
     LeakedRootfsInventory, LocalhostAppArmorSupport, NetworkAttachment, PodIps, PodNetwork,
     PodRuntime, RegistryAuth, ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo,
-    SandboxNetworkMode, SeccompProfile, TeardownHold, VolumeHandle,
+    SandboxNetworkMode, SeccompProfile, StopSent, TeardownHold, VolumeHandle,
 };
 use rk_kubelet::volumes::{
     CsiExpandOutcome, HostVolumeManager, ImageVolume, PodVolumes, VolumeManager, VolumePlan,
@@ -171,6 +171,12 @@ impl PodRuntime for NodePodRuntime {
 
     async fn stop_container(&self, id: &str, grace: Duration) -> Result<()> {
         dispatch_rt_async!(self, r => r.stop_container(id, grace))
+    }
+
+    /// F-336 (F336-2): each backend's own notification — `rustkube-rt`
+    /// reports the actual socket write; never the trait's first-poll default.
+    async fn stop_container_notify(&self, id: &str, grace: Duration, sent: StopSent) -> Result<()> {
+        dispatch_rt_async!(self, r => r.stop_container_notify(id, grace, sent))
     }
 
     async fn remove_container(&self, id: &str) -> Result<()> {
