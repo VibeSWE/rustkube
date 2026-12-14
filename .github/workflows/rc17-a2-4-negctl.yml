@@ -1,0 +1,30 @@
+# DO-NOT-LAND: F-320 audit2 A2-4 negative control on the r1 code (04c8d86c6).
+name: rc17-a2-4-negctl
+on:
+  push:
+    branches: [t3/rc17-crd-ios-a2-4-negctl-DO-NOT-LAND]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+jobs:
+  negctl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: A2-4 test on the r1 code (expected to FAIL)
+        run: |
+          set +e
+          git log --oneline -2
+          cargo nextest run --locked -p rk-schema --lib --no-tests=fail -E 'test(/f320_a2_4_typed_union_enforces_string_formats/)'
+          a=$?
+          echo "NEGCTL exit=$a (non-zero expected)"
+          [ $a -ne 0 ]

@@ -70,6 +70,21 @@ mod tests {
     use super::*;
     use rk_dyndoc::DynDoc;
 
+    /// F-320 audit2 A2-4 (NEGCTL on the r1 code): a typed int-or-string
+    /// union enforces a supported string format like `type: string`
+    /// (upstream keeps the format, `validation.go:261-269`).
+    #[test]
+    fn f320_a2_4_typed_union_enforces_string_formats() {
+        let s = CompiledSchema::from_json_str(
+            r#"{"type":"object","properties":{"v":{"type":"string","format":"hostname","x-kubernetes-int-or-string":true}}}"#,
+        )
+        .expect("schema");
+        let v = |x: &str| s.validate(&DynDoc::parse_str(&format!(r#"{{"v":{x}}}"#)).expect("p"));
+        assert!(v(r#""example.com""#).is_empty());
+        assert!(v("7").is_empty());
+        assert_eq!(v(r#""bad host""#).len(), 1, "{:?}", v(r#""bad host""#));
+    }
+
     #[test]
     fn structural_schema_rejects_non_structural_violations() {
         // Missing `type` without preserve-unknown-fields or int-or-string.
