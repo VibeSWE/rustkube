@@ -95,8 +95,8 @@ declare -A TAG=([f329_bigint_exact_import_export]="[F-329-A2-1]" [f329_r9_decima
   [f329_undecodable_crd_mandatory_reject]="[F-329-A2-R4-2]" [f329_empty_crd_value_mandatory_reject]="[F-329-A2-R4-2]"
   [f329_crd_value_missing_brace_mandatory_reject]="[F-329-A2-R4-2]" [f329_r6_crd_key_invalid_utf8_exit6]="[F-329-A2-R4-2]"
   [f329_r6_leased_crd_key_exit6]="[F-329-A2-R4-2]"
-  [f329_r11_crd_value_duplicate_json_member_exit6]="[F-329-A2-R6-4]" [f329_r11_bundle_crd_duplicate_json_member_exit6]="[F-329-A2-R6-4]"
-  [f329_r11_bundle_crd_duplicate_json_member_exit6_skip_rejects]="[F-329-A2-R6-4]"
+  [f329_r11_crd_value_duplicate_json_member_exit6]="[F-329-A2-R6-4]" [f329_r11_bundle_crd_duplicate_json_member_exit6]="[F-329-A2-R7-2]"
+  [f329_r11_bundle_crd_duplicate_json_member_exit6_skip_rejects]="[F-329-A2-R7-2]"
   [f329_r11_crd_value_v1beta1_webhook_port_float_exit6]="[F-329-A2-R6-3]" [f329_r11_bundle_crd_undotted_group_name_exit6]="[F-329-A2-R6-1]"
   [f329_r11_bundle_crd_undotted_group_name_exit6_skip_rejects]="[F-329-A2-R6-1]"
   [r15_k3s_established_crd_imports_and_serves]="[F-329]" [r15_03b_checkpointed_copy_control_imported]="[F-329]")
