@@ -3722,21 +3722,6 @@ where
         }
         _ => kubelet,
     };
-    // F-326 D25: the degraded kubelet was built before the claim: it is
-    // configured with the validated claim now, so its registration enforces
-    // adoption consistency as on healthy startup (a stored local Node with
-    // another primary is refused and the kubelet withheld, releasing the
-    // pin). The pin is then held for this kubelet's lifetime.
-    // A claim no consumer takes is released under the allocation turn
-    // (waiting Nodes are requeued).
-    if let (Some(LocalClaim::Start(Some(claim))), Some(ipam)) = (&local_claim, &node_ipam) {
-        let taken = kubelet
-            .as_ref()
-            .is_some_and(|k| k.configure_pod_cidr(claim.clone()));
-        if !taken {
-            ipam.begin_allocation().await.unpin(&config.node_name);
-        }
-    }
     let sched_sig = bg_signal.clone();
     let sched_alive = component_health.start_scheduler();
     let sched_node = config.node_name.clone();
