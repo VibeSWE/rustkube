@@ -50,6 +50,7 @@ use rk_wire::{DecodeOptions, FieldValidation, ResourceVersionMatch};
 use crate::admission::{Admit, NamespacePin};
 use crate::alloc::{ALLOC_ATTEMPTS, Reserve, SvcPlan, alloc_exhausted};
 use crate::auth::{AlwaysAllow, Authorizer, AuthzAttributes, check};
+use crate::delete_flow::{Begin, DeleteFlow, Next, Phase};
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{AdmissionParamObject, ApiKind, GarbageCollectionPolicy, LifecycleDelete};
 use crate::quota::ChargeReq;
@@ -3577,12 +3578,15 @@ impl<S: KvStore> ApiPipeline<S> {
             .as_deref()
             .and_then(|p| p.uid.as_deref())
             .is_none();
+        let pinned_rv = opts
+            .preconditions
+            .as_deref()
+            .is_some_and(|p| p.resource_version.is_some());
         let mut st = NamedDelete::<K> {
-            step: DeleteStep::First,
+            flow: DeleteFlow::new(pinned_rv, w.dry_run),
             grace: opts.grace_period_seconds,
             pinned_uid: None,
             pin_first_uid,
-            delete_now_at: None,
         };
         let r = DeleteReq {
             ns,
@@ -3626,8 +3630,11 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 Err(e) => return Err(e),
             };
-            st.settle_delete_now(entry.mod_rev, opts);
-            st.check(&obj, opts, &key)?;
+            match st.open_round(&obj, opts, &key, entry.mod_rev)? {
+                Round::Run => {}
+                Round::Again => continue,
+                Round::Done(out) => return Ok(out),
+            }
             if let Some(why) = obj.delete_forbidden() {
                 return Err(ApiError::forbidden(qr::<K>(), name, &why));
             }
@@ -3639,17 +3646,17 @@ impl<S: KvStore> ApiPipeline<S> {
         Err(ApiError::patch_retry_timeout())
     }
 
-    /// One round of a named DELETE on the current stored `obj`. The storage
-    /// path is chosen ONCE, from the first read, and every write conflict
-    /// re-reads the object and re-runs that same step on it (upstream
+    /// One round of a named DELETE on the stored `obj`, driven by
+    /// [`DeleteFlow`]. The storage path is chosen ONCE, from the first read,
+    /// and every round re-runs that same step on the object read (upstream
     /// `GuaranteedUpdate` / `conditionalDelete` retry their callback on the
-    /// fresh object, `staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:371-470,509-527,617-625`):
+    /// fresh object, `staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:371-470,495-552,617-625`):
     ///
     /// * a Namespace still finalizing returns before admission
     ///   (`pkg/registry/core/namespace/storage/storage.go:250-253`), only
     ///   when THIS request first observes it so;
     /// * a first Namespace / CRD DELETE keeps its conditional update
-    ///   ([`DeleteStep::Terminate`], namespace `storage.go:174-237`, CRD
+    ///   ([`Phase::Terminate`], namespace `storage.go:174-237`, CRD
     ///   `customresourcedefinition/etcd.go:119-159`);
     /// * anything else is `Store.Delete`
     ///   (`pkg/registry/generic/registry/store.go:1203-1301`): the initial
@@ -3668,10 +3675,10 @@ impl<S: KvStore> ApiPipeline<S> {
         obj: K,
         st: &mut NamedDelete<K>,
     ) -> ApiResult<Option<DeleteOutcome<K>>> {
-        if matches!(st.step, DeleteStep::First) {
+        if st.flow.is_first() {
             match obj.lifecycle_delete() {
                 LifecycleDelete::Finalizing => return Ok(Some(pending_outcome(obj))),
-                LifecycleDelete::StartTerminating => st.step = DeleteStep::Terminate,
+                LifecycleDelete::StartTerminating => st.flow.enter(Phase::Terminate),
                 LifecycleDelete::Generic => {
                     let mut initial = obj.clone();
                     let plan = before_delete(&mut initial, &mut st.grace, self.now());
@@ -3684,33 +3691,43 @@ impl<S: KvStore> ApiPipeline<S> {
                     let update = plan.graceful
                         || !probe.finalizers.is_empty()
                         || apply_gc_finalizers(&mut probe, r.opts, K::GC_POLICY);
-                    st.step = if update {
-                        DeleteStep::Graceful { initial }
+                    st.flow.enter(if update {
+                        Phase::Update { initial }
                     } else {
-                        DeleteStep::Remove {
+                        Phase::Remove {
                             last: None,
                             rv: None,
                             recount: false,
                         }
-                    };
+                    });
                 }
             }
         }
-        match st.step {
-            DeleteStep::Graceful { .. } => self.graceful_update(r, key, entry, obj, st).await,
-            DeleteStep::Remove { .. } => self.remove_now(r, key, entry.mod_rev, obj, st).await,
+        match st.flow.phase {
+            Phase::Update { .. } => self.graceful_update(r, key, entry, obj, st).await,
+            Phase::Remove { .. } => self.remove_now(r, key, entry.mod_rev, obj, st).await,
             // (`First` was resolved above.)
-            DeleteStep::First | DeleteStep::Terminate => {
+            Phase::First | Phase::Terminate => {
                 if r.admit {
                     // The client's own period with the pinned UID: no
                     // `rest.BeforeDelete` on this path.
                     let pinned = st.pinned_uid.as_deref();
                     let grace = r.opts.grace_period_seconds;
-                    self.admit_named_delete(r.ns, r.name, &obj, r.w, pinned, grace)
-                        .await?;
+                    let admitted = self
+                        .admit_named_delete(r.ns, r.name, &obj, r.w, pinned, grace)
+                        .await;
+                    if let Err(e) = admitted {
+                        st.flow.failed(entry.mod_rev, e)?;
+                        return Ok(None);
+                    }
                 }
-                self.start_terminating(r.name, key, entry, obj, r.opts, r.w)
-                    .await
+                let out = self
+                    .start_terminating(r.name, key, entry, obj, r.opts, r.w)
+                    .await?;
+                if out.is_none() {
+                    st.flow.write_conflict();
+                }
+                Ok(out)
             }
         }
     }
@@ -3724,7 +3741,8 @@ impl<S: KvStore> ApiPipeline<S> {
     /// the GC finalizers and the deletion-metadata write. Not graceful and
     /// nothing to finalize is `errDeleteNow` (`store.go:1157-1158,1188-1190`);
     /// a zero period written continues as the removal of the written object
-    /// (`store.go:1180-1186,1257-1265`). `Ok(None)` = write conflict.
+    /// (`store.go:1180-1186,1257-1265`). A failure, `errAlreadyDeleting` and
+    /// `errDeleteNow` go through [`DeleteFlow`]. `Ok(None)` = read again.
     async fn graceful_update<K: ApiKind>(
         &self,
         r: DeleteReq<'_, '_>,
@@ -3735,11 +3753,15 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<Option<DeleteOutcome<K>>> {
         if r.admit {
             let pinned = st.pinned_uid.as_deref();
-            self.admit_named_delete(r.ns, r.name, &obj, r.w, pinned, st.grace)
-                .await?;
+            let admitted = self
+                .admit_named_delete(r.ns, r.name, &obj, r.w, pinned, st.grace)
+                .await;
+            if let Err(e) = admitted {
+                st.flow.failed(entry.mod_rev, e)?;
+                return Ok(None);
+            }
         }
         let now = self.now();
-        let current = obj.clone();
         // The stored Pod, before its deletion metadata is rewritten: its
         // compute usage depends on `deletionTimestamp +
         // deletionGracePeriodSeconds`, so the rewrite is a quota transition
@@ -3747,17 +3769,19 @@ impl<S: KvStore> ApiPipeline<S> {
         let stored = (K::DEF.id == ResourceId::Pods && !r.w.dry_run).then(|| obj.clone());
         let plan = before_delete(&mut obj, &mut st.grace, now);
         if plan.pending {
-            let first = match &st.step {
-                DeleteStep::Graceful { initial } => initial.clone(),
-                _ => current,
-            };
-            return Ok(Some(pending_outcome(first)));
+            return Ok(match st.flow.already_deleting(entry.mod_rev) {
+                Next::Done(first) => Some(pending_outcome(first)),
+                Next::Retry => None,
+            });
         }
         apply_gc_finalizers(obj.meta_mut(), r.opts, K::GC_POLICY);
         let pending_finalizers = !obj.meta().finalizers.is_empty();
         if !plan.graceful {
             if !pending_finalizers {
-                return Ok(Self::delete_now_after_update(r, entry.mod_rev, st));
+                return Ok(match st.flow.delete_now(entry.mod_rev) {
+                    Next::Done(()) => Some(unfilled_outcome()),
+                    Next::Retry => None,
+                });
             }
             mark_as_deleting(obj.meta_mut(), now);
         }
@@ -3767,6 +3791,7 @@ impl<S: KvStore> ApiPipeline<S> {
             let rewrite =
                 self.write_deletion_rewrite(r.ns, r.name, key, entry, &mut obj, stored.as_ref());
             let Some(done) = Box::pin(rewrite).await? else {
+                st.flow.write_conflict();
                 return Ok(None);
             };
             done
@@ -3786,46 +3811,12 @@ impl<S: KvStore> ApiPipeline<S> {
             .as_deref()
             .and_then(|p| p.resource_version.as_ref())
             .map(|_| rv_string(rev));
-        st.step = DeleteStep::Remove {
+        st.flow.enter(Phase::Remove {
             last: Some(obj.clone()),
             rv,
             recount,
-        };
+        });
         Box::pin(self.remove_now(r, key, rev, obj, st)).await
-    }
-
-    /// `errDeleteNow` (`generic/registry/store.go:1157-1158,1188-1190`) on
-    /// the object read at `at`: the update fails without writing, so its
-    /// output stays the allocated empty object. A dry run returns that
-    /// object after the one review (`store.go:1272-1277`). A live request
-    /// re-enters the read loop ([`NamedDelete::settle_delete_now`]) so that
-    /// the CURRENT state decides, before any other review. Storage reads it
-    /// again, since the update ran on the watch cache's copy
-    /// (`staging/src/k8s.io/apiserver/pkg/storage/cacher/delegator.go:193-206`,
-    /// `etcd3/store.go:527-560`):
-    ///
-    /// * a missing object is `404` (`ignoreNotFound` is false,
-    ///   `store.go:1120-1124,1189-1192`);
-    /// * an object moved since `at` faces the request's preconditions and
-    ///   the update again (a UID or `resourceVersion` conflict, or a new
-    ///   review);
-    /// * an unchanged one goes to `Storage.Delete` (`store.go:1278-1288`,
-    ///   `etcd3/store.go:382-414`), whose `resourceVersion` precondition is
-    ///   the empty output's `""` (`store.go:1257-1265`, conflicting with any
-    ///   stored object, `storage/interfaces.go:164-169`), and only then is
-    ///   removal admitted ([`Self::remove_now`]).
-    fn delete_now_after_update<K: ApiKind>(
-        r: DeleteReq<'_, '_>,
-        at: Revision,
-        st: &mut NamedDelete<K>,
-    ) -> Option<DeleteOutcome<K>> {
-        if r.w.dry_run {
-            let mut out = K::default();
-            out.stamp_type_meta();
-            return Some(DeleteOutcome::Unfilled(out));
-        }
-        st.delete_now_at = Some(at);
-        None
     }
 
     /// DELETE admission of one stored object. A named DELETE's options
@@ -4001,22 +3992,25 @@ impl<S: KvStore> ApiPipeline<S> {
         let (ns, name, w) = (r.ns, r.name, r.w);
         // A committed deletion-metadata rewrite owes its recount once, here
         // before admission may refuse (recounting is valid at any time).
-        if let DeleteStep::Remove { recount, .. } = &mut st.step {
+        if let Phase::Remove { recount, .. } = &mut st.flow.phase {
             let owed = core::mem::take(recount);
             Box::pin(self.recount_quota_usage(ns, owed)).await;
         }
         let mut probe = obj.meta().clone();
         apply_gc_finalizers(&mut probe, r.opts, K::GC_POLICY);
         if !probe.finalizers.is_empty() {
-            st.step = DeleteStep::Graceful {
-                initial: obj.clone(),
-            };
+            st.flow.back_to_update(obj.clone());
             return Ok(None);
         }
         if r.admit {
             let pinned = st.pinned_uid.as_deref();
-            self.admit_named_delete(ns, name, &obj, w, pinned, st.grace)
-                .await?;
+            let admitted = self
+                .admit_named_delete(ns, name, &obj, w, pinned, st.grace)
+                .await;
+            if let Err(e) = admitted {
+                st.flow.failed(expect, e)?;
+                return Ok(None);
+            }
         }
         if !w.dry_run {
             // A removed Service releases every value it still owns in the
@@ -4050,7 +4044,10 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 // CAS race (the object or a reservation moved): re-read;
                 // caller preconditions are re-checked on the fresh object.
-                Ok(None) => return Ok(None),
+                Ok(None) => {
+                    st.flow.write_conflict();
+                    return Ok(None);
+                }
                 Err(e) if e.code() == 404 => return st.gone(name).map(Some),
                 Err(e) => return Err(e),
             }
@@ -5718,31 +5715,10 @@ pub(crate) fn before_delete<K: ApiKind>(
     }
 }
 
-/// The storage path of one named DELETE ([`ApiPipeline::delete_step`]),
-/// chosen from the first read and kept across write conflicts.
-enum DeleteStep<K> {
-    /// Nothing read yet.
-    First,
-    /// A first Namespace / CRD DELETE's conditional update.
-    Terminate,
-    /// `Store.updateForGracefulDeletionAndFinalizers`; `initial` is the
-    /// first read after the initial `rest.BeforeDelete` (`in`, returned when
-    /// a retry finds the deletion pending).
-    Graceful { initial: K },
-    /// `Storage.Delete`: `last` is the object a zero-period graceful update
-    /// wrote (`ignoreNotFound`), `rv` the revision it wrote when the request
-    /// carried a `resourceVersion` precondition, and `recount` a quota
-    /// recount that update still owes.
-    Remove {
-        last: Option<K>,
-        rv: Option<String>,
-        recount: bool,
-    },
-}
-
-/// The per-request state of a named DELETE across write conflicts.
+/// The per-request state of a named DELETE across rounds.
 struct NamedDelete<K> {
-    step: DeleteStep<K>,
+    /// The storage state machine.
+    flow: DeleteFlow<K>,
     /// The shared options' `gracePeriodSeconds` as `rest.BeforeDelete` left
     /// them (the client's own until then).
     grace: Option<i64>,
@@ -5750,30 +5726,40 @@ struct NamedDelete<K> {
     /// precondition).
     pinned_uid: Option<String>,
     pin_first_uid: bool,
-    /// The revision the last update callback read when it ended in
-    /// `errDeleteNow` ([`ApiPipeline::delete_now_after_update`]).
-    delete_now_at: Option<Revision>,
+}
+
+/// How a round of a named DELETE starts ([`NamedDelete::open_round`]).
+enum Round<K> {
+    /// Run the chosen step.
+    Run,
+    /// Read again.
+    Again,
+    /// The request's result.
+    Done(DeleteOutcome<K>),
 }
 
 impl<K: ApiKind> NamedDelete<K> {
-    /// After `errDeleteNow`, the read at revision `rev`: unchanged, the
-    /// update's outcome stands and `Storage.Delete` follows, with a
-    /// `resourceVersion` precondition rewritten to the empty output's `""`;
-    /// moved, the graceful / finalizer update runs again on the fresh object
-    /// (`etcd3/store.go:527-560`).
-    fn settle_delete_now(&mut self, rev: Revision, opts: &DeleteOptions) {
-        if self.delete_now_at.take() != Some(rev) {
-            return;
+    /// A round's read at `rev`: a refreshed failure decided
+    /// ([`DeleteFlow::begin`]), then the preconditions ([`Self::check`]),
+    /// whose failure on a suggested state is refreshed too.
+    fn open_round(
+        &mut self,
+        obj: &K,
+        opts: &DeleteOptions,
+        key: &str,
+        rev: Revision,
+    ) -> ApiResult<Round<K>> {
+        match self.flow.begin(rev) {
+            Begin::Run => {}
+            Begin::Fail(e) => return Err(e),
+            Begin::AlreadyDeleting(first) => return Ok(Round::Done(pending_outcome(first))),
+            Begin::Unfilled => return Ok(Round::Done(unfilled_outcome())),
         }
-        let pinned_rv = opts
-            .preconditions
-            .as_deref()
-            .is_some_and(|p| p.resource_version.is_some());
-        self.step = DeleteStep::Remove {
-            last: None,
-            rv: pinned_rv.then(String::new),
-            recount: false,
-        };
+        if let Err(e) = self.check(obj, opts, key) {
+            self.flow.failed(rev, e)?;
+            return Ok(Round::Again);
+        }
+        Ok(Round::Run)
     }
 
     /// The round's preconditions on the current object. The first read is
@@ -5787,7 +5773,7 @@ impl<K: ApiKind> NamedDelete<K> {
     fn check(&mut self, obj: &K, opts: &DeleteOptions, key: &str) -> ApiResult<()> {
         let m = obj.meta();
         let p = opts.preconditions.as_deref();
-        if matches!(self.step, DeleteStep::First) {
+        if self.flow.is_first() {
             check_preconditions(obj, opts)?;
             if self.pin_first_uid {
                 self.pinned_uid = Some(m.uid.clone());
@@ -5797,10 +5783,9 @@ impl<K: ApiKind> NamedDelete<K> {
         let uid = p
             .and_then(|p| p.uid.as_deref())
             .or(self.pinned_uid.as_deref());
-        let rv = match &self.step {
-            DeleteStep::Remove { rv: Some(rv), .. } => Some(rv.as_str()),
-            _ => p.and_then(|p| p.resource_version.as_deref()),
-        };
+        let rv = self
+            .flow
+            .storage_rv(p.and_then(|p| p.resource_version.as_deref()));
         match storage_precondition_failure(uid, rv, m) {
             None => Ok(()),
             Some(failed) => Err(ApiError::storage_invalid_obj_conflict(
@@ -5822,15 +5807,13 @@ impl<K: ApiKind> NamedDelete<K> {
     /// The revision stays in `last` itself, for the storage check and the
     /// removal's `oldObject`.
     fn gone(&self, name: &str) -> ApiResult<DeleteOutcome<K>> {
-        match &self.step {
-            DeleteStep::Remove {
-                last: Some(last), ..
-            } => {
+        match self.flow.last_existing() {
+            Some(last) => {
                 let mut reply = last.clone();
                 reply.meta_mut().resource_version.clear();
                 Ok(deleted_outcome(reply))
             }
-            _ => Err(ApiError::not_found(qr::<K>(), name)),
+            None => Err(ApiError::not_found(qr::<K>(), name)),
         }
     }
 }
@@ -5870,6 +5853,13 @@ struct DeleteReq<'a, 'w> {
 fn pending_outcome<K: ApiKind>(mut obj: K) -> DeleteOutcome<K> {
     obj.stamp_type_meta();
     DeleteOutcome::Pending(obj)
+}
+
+/// The never filled output object of a dry-run `errDeleteNow`.
+fn unfilled_outcome<K: ApiKind>() -> DeleteOutcome<K> {
+    let mut out = K::default();
+    out.stamp_type_meta();
+    DeleteOutcome::Unfilled(out)
 }
 
 fn deleted_outcome<K: ApiKind>(mut obj: K) -> DeleteOutcome<K> {
