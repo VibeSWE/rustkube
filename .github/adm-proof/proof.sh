@@ -42,7 +42,7 @@ for _ in $(seq 1 180); do kill -0 "$RK_PID" 2>/dev/null || die "server exited"; 
 k get --raw=/readyz >/dev/null || die "server never ready"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=rk-echo -addext subjectAltName=IP:127.0.0.1 \
   -keyout "$R/wh.key" -out "$R/wh.crt" >/dev/null 2>&1
-: >"$WL"; python3 -I "$HERE/echo_webhook.py" "$PORT" "$R/wh.crt" "$R/wh.key" "$WL" >"$O/webhook.out" 2>&1 & WH_PID=$!
+: >"$WL"; python3 -I "$HERE/echo_webhook.py" "$PORT" "$R/wh.crt" "$R/wh.key" "$WL" "$R/slow.txt" >"$O/webhook.out" 2>&1 & WH_PID=$!
 CA=$(base64 -w0 "$R/wh.crt")
 k create namespace "$NS" >/dev/null; k label namespace "$NS" rk-adm=1 >/dev/null
 for kind in Validating Mutating; do lk=$(echo "$kind" | tr 'A-Z' 'a-z'); k apply -f - >/dev/null <<EOF
@@ -305,4 +305,40 @@ sleep 5; v2=$(nrev rk-adm-ns2 validating); u2=$(nrev rk-adm-ns2 mutating)
   && case_line ns_finalizing_retry_no_review PASS "rk-adm-ns2 $ph (finalizer held): reviews validating/mutating $v1/$u1 -> after the retry (kubectl rc=$rc2: $(tr '\n' ' ' <"$O/ns2-delete2.out" | cut -c1-120)) $v2/$u2" \
   || case_line ns_finalizing_retry_no_review FAIL "rk-adm-ns2 phase=$ph reviews v/m $v1/$u1 -> $v2/$u2 after the retry (rc=$rc2: $(tr '\n' ' ' <"$O/ns2-delete2.out" | cut -c1-160))"
 k patch namespace rk-adm-ns2 --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+log "[r4] concurrent deletes: the first is held in the validating webhook, the second commits meanwhile"
+cls() { # rc + client text -> HTTP class
+  if [ "$1" = 0 ]; then echo 200; elif grep -q NotFound <<<"$2"; then echo 404; elif grep -q Conflict <<<"$2"; then echo 409
+  elif grep -qiE 'InternalError|\(500\)|500 Internal' <<<"$2"; then echo 5xx; else echo "other:$(tr '\n' ' ' <<<"$2" | cut -c1-120)"; fi; }
+race() { # id path name recreate(0|1) manifest-fn
+  local id=$1 path=$2 name=$3 rec=$4 mk=$5 u1 u2 arc brc atext btext ca cb after
+  u1=$(k get --raw "$path" 2>/dev/null | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["metadata"]["uid"])' 2>/dev/null || true)
+  echo "$name" >>"$R/slow.txt"
+  printf '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":0}' >"$R/race-$id.json"
+  ( arc=0; k delete --raw "$path" -f "$R/race-$id.json" >"$R/race-$id-A.out" 2>&1 || arc=$?; echo "$arc" >"$R/race-$id-A.rc" ) &
+  local apid=$!
+  sleep 1.5
+  brc=0; btext=$(k delete --raw "$path" -f "$R/race-$id.json" 2>&1) || brc=$?
+  u2=""
+  if [ "$rec" = 1 ]; then
+    for _ in $(seq 1 20); do k get --raw "$path" >/dev/null 2>&1 || break; sleep 0.2; done
+    "$mk" | k apply -f - >/dev/null 2>>"$O/ops.err" || true
+    u2=$(k get --raw "$path" 2>/dev/null | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["metadata"]["uid"])' 2>/dev/null || true)
+  fi
+  wait "$apid" || true; arc=$(cat "$R/race-$id-A.rc" 2>/dev/null || echo "?"); atext=$(cat "$R/race-$id-A.out" 2>/dev/null)
+  ca=$(cls "$arc" "$atext"); cb=$(cls "$brc" "$btext"); sleep 2
+  after=$(k get --raw "$path" 2>/dev/null | python3 -Ic 'import json,sys; m=json.load(sys.stdin)["metadata"]; print(m["uid"], "terminating" if m.get("deletionTimestamp") else "live")' 2>/dev/null || echo gone)
+  local held; held=$(python3 -I -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if l.strip() and (lambda r: r["name"]==sys.argv[2] and r.get("held"))(json.loads(l))))' "$WL" "$name")
+  local why; why="$name uid1=$u1: held A -> $ca, B -> $cb, recreated uid2=${u2:--}; after: $after; held reviews $held; A: $(tr '\n' ' ' <<<"$atext" | cut -c1-140)"
+  local ok=1
+  [ "$held" = 1 ] || ok=0
+  [ "$cb" = 200 ] || ok=0
+  [[ "$ca" == 5xx || "$ca" == other:* ]] && ok=0
+  if [ "$rec" = 1 ]; then [ -n "$u2" ] && [[ "$after" == "$u2 live" ]] || ok=0; else [[ "$after" == gone || "$after" == *terminating ]] || ok=0; fi
+  [ "$ok" = 1 ] && case_line "$id" PASS "$why" || case_line "$id" FAIL "$why"
+  echo "$id: $why" >>"$O/evidence.txt"; }
+k create namespace rk-race-ns >/dev/null 2>>"$O/ops.err" || true; k label namespace rk-race-ns rk-adm=1 >/dev/null 2>>"$O/ops.err" || true
+race race_delete_namespace /api/v1/namespaces/rk-race-ns rk-race-ns 0 true
+racepod() { pod rk-race-pod; }
+racepod | k apply -f - >/dev/null 2>>"$O/ops.err" || true
+race race_delete_pod_recreated "/api/v1/namespaces/$NS/pods/rk-race-pod" rk-race-pod 1 racepod
 log "r3 cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE)"

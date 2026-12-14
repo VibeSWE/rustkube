@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Echo admission webhook for adm-proof: logs every AdmissionReview's request (operation, kind, name, dryRun,
-options) as one JSON line and always allows. Usage: echo_webhook.py <port> <cert> <key> <log.jsonl>"""
-import json, ssl, sys
+options) as one JSON line and always allows. Usage: echo_webhook.py <port> <cert> <key> <log.jsonl> [<slow-file>]
+r4 races: the FIRST validating review of a name listed in <slow-file> (re-read per request) is held for 6 s."""
+import json, os, ssl, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 port, cert, key, logp = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+slowp = sys.argv[5] if len(sys.argv) > 5 else None
+held, lock = set(), threading.Lock()
 
 class H(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -13,7 +16,16 @@ class H(BaseHTTPRequestHandler):
         req = rev.get("request", {})
         rec = {"hook": self.path.strip("/"), "operation": req.get("operation"), "name": req.get("name"),
                "namespace": req.get("namespace"), "dryRun": req.get("dryRun"), "options": req.get("options"),
-               "oldUid": ((req.get("oldObject") or {}).get("metadata") or {}).get("uid")}
+               "oldUid": ((req.get("oldObject") or {}).get("metadata") or {}).get("uid"), "t": time.time()}
+        hold = False
+        if slowp and self.path.strip("/") == "validating" and os.path.exists(slowp):
+            names = set(open(slowp).read().split())
+            with lock:
+                if req.get("name") in names and req.get("name") not in held:
+                    held.add(req.get("name")); hold = True
+        rec["held"] = hold
+        if hold:
+            time.sleep(6)
         with open(logp, "a") as f:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
         out = json.dumps({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
