@@ -1,4 +1,4 @@
-# DO NOT LAND: F-322 + F-342 SCRATCH on install-service r7 66aa8ba7 branch-only verify (+ A2-2/A2-3 single-revert NC legs). Each new slice: fmt + clippy -D warnings (all targets). Head:
+# DO NOT LAND: F-322 + F-342 on install-service r7b 5395a020 branch-only verify (+ A2-2/A2-3 single-revert NC legs). Each new slice: fmt + clippy -D warnings (all targets). Head:
 # xtask ci-fast, the touched crates' tests, the uninstall suite, MSRV.
 # Negative control: every new guarantee reverted; each new test must fail.
 name: F-322 r4 verify
@@ -25,11 +25,11 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - 7dfadaddac3fd029e4ab9eecc1a7d76de2bf3d6d
-          - eaeee492c813d25edf9d5dacda2e81cc01bbcce3
-          - 5ec7df951a1fc08d02b9f3e31d0900a5a54bb027
-          - 6be84206bf08358c7b70daac2345a93fd977aeb7
-          - 34d5f0ecbb73dc1f76ac145cb14c5fd0722e523f
+          - b957c4cb5ca5f0f05902c7fdcf953a8007542545
+          - fcd78a1c45d9d6f09aed8da4454bc7c0add44d41
+          - 0c52bfa3dca17d23b31c314f46c0f136831efa50
+          - 9106bb685e747c275e3ec16ad85f40323d723688
+          - 8dbcba3680b13c536bac4d5ac6c00768530e7c50
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 34d5f0ecbb73dc1f76ac145cb14c5fd0722e523f
+          ref: 8dbcba3680b13c536bac4d5ac6c00768530e7c50
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -80,7 +80,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7bb59bf76e018022821df701ee8dbcff3f217a2f
+          ref: 6ef91dfa23bca1701607d781a207f485bdcdbdc9
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -128,7 +128,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 34d5f0ecbb73dc1f76ac145cb14c5fd0722e523f
+          ref: 8dbcba3680b13c536bac4d5ac6c00768530e7c50
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.85.0
@@ -144,10 +144,10 @@ jobs:
       matrix:
         include:
           - leg: A2-2 custom worker data dir not scanned
-            ref: 8c77fa0a161bebd6645ea73bf2b84525a4a02746
+            ref: e5810719799811fe919377ad4822644eb2e5ad59
             expect: "failed: agent"
           - leg: A2-3 env-file config selector ignored
-            ref: 8b81b722c83fed469914e8ca5e880548ce7b3f6b
+            ref: 70d13817758f27e40056493b242798ad3ecd07fe
             expect: "failed: server"
     steps:
       - uses: actions/checkout@v4
