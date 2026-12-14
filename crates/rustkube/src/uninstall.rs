@@ -1,5 +1,6 @@
-//! `rustkube uninstall [--dry-run] [--keep-data] [--bin PATH] [-o json]`:
-//! removes everything a RustKube install put on this Linux host.
+//! `rustkube uninstall [--role server|agent|all] [--dry-run] [--keep-data]
+//! [--bin PATH] [-o json]`: removes everything a RustKube install put on
+//! this Linux host, or one role of it.
 //!
 //! The same command on every platform (the thin `rustkube-uninstall.sh`
 //! only calls it). It works in three phases:
@@ -81,6 +82,15 @@
 //! serving endpoint, [`rk_proxy::rk_proxy_nft::UdpStaleFilter`]). It lives in
 //! kernel memory only: nothing on disk or in `/etc` carries it, and the reboot
 //! clears it.
+//!
+//! **Two roles on one host** (an HA voter with `disable-agent: true` plus an
+//! `install-service --agent` worker, F-324): `--role server|agent` removes
+//! one role and nothing of the other ([`Layout::scope`]): the other role's
+//! units, processes, runtime cgroup, data / run dirs and `/etc` files (the
+//! server keeps `/etc/rustkube/agent` out of its removal), the shared
+//! binary and its aliases, and the node network (the agent's) unless the
+//! role being removed owns it. `--role all` removes both. With both
+//! installed and no `--role`, uninstall refuses (exit 4) rather than guess.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -96,7 +106,8 @@ pub use planner::*;
 
 /// Usage of `rustkube uninstall`.
 pub const USAGE: &str = "\
-usage: rustkube uninstall [--dry-run] [--keep-data] [--bin PATH] [-o json]
+usage: rustkube uninstall [--role server|agent|all] [--dry-run] [--keep-data]
+                          [--bin PATH] [-o json]
 
 Stops and removes RustKube from this host (run as root): the systemd units,
 every pod and container (cgroups, mounts, CNI interfaces and IPAM leases),
@@ -105,6 +116,10 @@ and the binary with its aliases. K3s files, units and interfaces are never
 touched.
 
 options:
+  --role ROLE     server, agent or all: on a host with both installed (an HA voter
+                  plus a worker) remove only that role and keep everything of the
+                  other (units, processes, data, /etc files, binary, node network);
+                  required when both are installed (default with one: all)
   --dry-run       print what would be removed, change nothing
   --keep-data     keep the data dirs and /etc/rustkube (reinstall resumes the cluster)
   --bin PATH      the installed binary (default: /usr/local/bin/rustkube)
@@ -122,10 +137,10 @@ proxy table reports `reboot required`. Starting an older release over a
 kept table, or without the reboot, is unsupported.
 
 exit codes: 0 removed (or dry run), 1 something was left behind, 2 usage,
-4 refused (not root).
+4 refused (not root, or both roles installed without --role).
 ";
 
-/// Exit code: refused (not root).
+/// Exit code: refused (not root, or two roles without `--role`).
 pub const EXIT_REFUSED: u8 = 4;
 
 /// The JSON array of `steps` with a per-step `status` (and `error`).
@@ -157,6 +172,7 @@ struct Args {
     dry_run: bool,
     keep_data: bool,
     bin: Option<PathBuf>,
+    role: Option<Role>,
 }
 
 fn parse(args: &[String]) -> Result<Option<Args>, String> {
@@ -167,6 +183,10 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
             "-h" | "--help" => return Ok(None),
             "--dry-run" => a.dry_run = true,
             "--keep-data" => a.keep_data = true,
+            "--role" => {
+                let v = it.next().ok_or("--role needs server, agent or all")?;
+                a.role = Some(Role::parse(v)?);
+            }
             "--bin" => {
                 let v = it
                     .next()
@@ -180,9 +200,10 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
                 }
             }
             "-o=json" | "--output=json" | "-o=text" | "--output=text" => {}
-            other => match other.strip_prefix("--bin=") {
-                Some(v) => a.bin = Some(PathBuf::from(v)),
-                None => return Err(format!("unexpected argument {other:?}")),
+            other => match (other.strip_prefix("--bin="), other.strip_prefix("--role=")) {
+                (Some(v), _) => a.bin = Some(PathBuf::from(v)),
+                (_, Some(v)) => a.role = Some(Role::parse(v)?),
+                _ => return Err(format!("unexpected argument {other:?}")),
             },
         }
     }
@@ -217,11 +238,21 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     }
     let mut warnings: Vec<String> = Vec::new();
     layout.add_agent_unit();
-    if let Err(e) = layout.add_server_config() {
-        warnings.push(format!(
-            "server config not readable ({e}); using the default paths"
-        ));
-    }
+    let server_runs_node = match layout.add_server_config() {
+        Ok(runs_node) => runs_node,
+        Err(e) => {
+            warnings.push(format!(
+                "server config not readable ({e}); using the default paths"
+            ));
+            true
+        }
+    };
+    let installed = InstalledRoles::of(&layout.unit_dir);
+    let role = match choose_role(a.role, installed) {
+        Ok(r) => r,
+        Err(msg) => return refuse(out, err, as_json, &msg),
+    };
+    layout.scope(role, installed.other_than(role), server_runs_node);
     let opts = Options {
         keep_data: a.keep_data,
     };
@@ -230,7 +261,18 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let pl = plan(&layout, &sc, opts);
     if a.dry_run {
         let residue = overlay::overlay_residue(&layout, &sc);
-        return report(out, err, as_json, true, &pl, None, &[], &residue, &warnings);
+        return report_role(
+            out,
+            err,
+            as_json,
+            true,
+            role,
+            &pl,
+            None,
+            &[],
+            &residue,
+            &warnings,
+        );
     }
     let results = exec::execute(&layout, &pl.steps, err, as_json);
     let (mut after, _) = scan::scan(&layout);
@@ -243,11 +285,12 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         .filter(|s| !s.is_housekeeping())
         .collect();
     let residue = overlay::overlay_residue(&layout, &after);
-    report(
+    report_role(
         out,
         err,
         as_json,
         false,
+        role,
         &pl,
         Some(&results),
         &left,
@@ -256,12 +299,62 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     )
 }
 
+/// Which roles' units are installed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct InstalledRoles {
+    /// `rustkube.service`.
+    pub server: bool,
+    /// `rustkube-agent.service` or `rustkube-agent-rt.service`.
+    pub agent: bool,
+}
+
+impl InstalledRoles {
+    /// The roles whose unit files exist in `unit_dir`.
+    #[must_use]
+    pub fn of(unit_dir: &std::path::Path) -> Self {
+        let has = |u: &str| unit_dir.join(u).symlink_metadata().is_ok();
+        Self {
+            server: has(crate::service::SERVER_UNIT),
+            agent: has(crate::service::AGENT_UNIT) || has(crate::service::AGENT_RT_UNIT),
+        }
+    }
+
+    /// `true` when the role `role` does not remove stays installed.
+    #[must_use]
+    pub const fn other_than(self, role: Role) -> bool {
+        match role {
+            Role::All => false,
+            Role::Server => self.agent,
+            Role::Agent => self.server,
+        }
+    }
+}
+
+/// The role to remove: `--role`, else `all` unless both roles are
+/// installed (then the operator must say which).
+///
+/// # Errors
+/// Both roles installed and no `--role`.
+pub fn choose_role(given: Option<Role>, installed: InstalledRoles) -> Result<Role, String> {
+    match given {
+        Some(r) => Ok(r),
+        None if installed.server && installed.agent => Err(
+            "both the server (rustkube.service) and an agent (rustkube-agent.service) are \
+             installed: pass --role server or --role agent to remove one and keep the other, \
+             or --role all to remove both"
+                .to_owned(),
+        ),
+        None => Ok(Role::All),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn report(
+fn report_role(
     out: &mut dyn Write,
     err: &mut dyn Write,
     as_json: bool,
     dry_run: bool,
+    role: Role,
     pl: &Plan,
     results: Option<&[Result<(), String>]>,
     left: &[Step],
@@ -287,6 +380,14 @@ fn report(
             .bool("ok", ok)
             .str("command", "uninstall")
             .bool("dry_run", dry_run)
+            .str(
+                "role",
+                match role {
+                    Role::All => "all",
+                    Role::Server => "server",
+                    Role::Agent => "agent",
+                },
+            )
             .raw("steps", &steps_json(&pl.steps, results))
             .raw("kept", &kept_json(&pl.kept))
             .raw("left", &steps_json(left, None))
@@ -337,7 +438,12 @@ fn report(
                 drop(writeln!(err, "not removed (not proven RustKube's): {r}"));
             }
             if ok {
-                drop(writeln!(out, "RustKube removed from this host."));
+                let what = match role {
+                    Role::All => "RustKube",
+                    Role::Server => "The RustKube server",
+                    Role::Agent => "The RustKube agent",
+                };
+                drop(writeln!(out, "{what} removed from this host."));
             }
             for k in &pl.kept {
                 drop(writeln!(out, "kept: {} ({})", k.what, k.why));
@@ -351,6 +457,35 @@ fn report(
         }
     }
     u8::from(!ok)
+}
+
+/// [`report_role`] for `--role all`, with RC16FC-07's signature (its
+/// tests).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn report(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    as_json: bool,
+    dry_run: bool,
+    pl: &Plan,
+    results: Option<&[Result<(), String>]>,
+    left: &[Step],
+    residue: &[String],
+    warnings: &[String],
+) -> u8 {
+    report_role(
+        out,
+        err,
+        as_json,
+        dry_run,
+        Role::All,
+        pl,
+        results,
+        left,
+        residue,
+        warnings,
+    )
 }
 
 fn refuse(out: &mut dyn Write, err: &mut dyn Write, as_json: bool, msg: &str) -> u8 {
