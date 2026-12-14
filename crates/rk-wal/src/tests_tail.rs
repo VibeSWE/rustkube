@@ -21,7 +21,7 @@ const REFUSE: ChainBreakPolicy = ChainBreakPolicy::Refuse;
 
 /// Remembers what the last durable write overwrote, so a test can undo part of it: a power
 /// cut that landed only some of that write's sectors, leaving the rest as they were on media.
-struct TearStore {
+pub(crate) struct TearStore {
     inner: MemStore,
     last: Option<(u32, u64, Vec<u8>)>,
 }
@@ -33,7 +33,7 @@ impl TearStore {
 
     /// Restores every byte of the last write outside `landed` (offsets relative to the start
     /// of that write) and returns the inner store.
-    fn tear_last(mut self, landed: Range<usize>) -> MemStore {
+    pub(crate) fn tear_last(mut self, landed: Range<usize>) -> MemStore {
         let (slot, off, old) = self.last.take().expect("a write to tear");
         let img = self.inner.image_mut(slot).unwrap();
         let off = usize::try_from(off).unwrap();
@@ -61,12 +61,12 @@ impl BlockStore for TearStore {
     }
 }
 
-fn open_tear(store: MemStore) -> WalEngine<TearStore> {
+pub(crate) fn open_tear(store: MemStore) -> WalEngine<TearStore> {
     reopen_at(TearStore::new(store), REFUSE, 0).unwrap()
 }
 
 /// Commits one record of `data` as a single frame.
-fn commit_one<S: BlockStore>(eng: &mut WalEngine<S>, data: &[u8]) -> u64 {
+pub(crate) fn commit_one<S: BlockStore>(eng: &mut WalEngine<S>, data: &[u8]) -> u64 {
     let mut b = BatchBuf::new();
     assert!(b.push(WalRecordKind::Entry, data));
     let info = eng.commit(&b).unwrap();
@@ -110,7 +110,7 @@ fn torn_final_write_carrying(nested: &[u8], store: MemStore) -> (TearStore, u32)
 
 /// Opens a torn image: the log must end at `durable` with no damage reported, accept the
 /// next append, and replay `1..=durable + 1` after another open.
-fn assert_truncates_and_continues(mut store: MemStore, durable: u64, what: &str) {
+pub(crate) fn assert_truncates_and_continues(mut store: MemStore, durable: u64, what: &str) {
     let mut eng =
         reopen_at(&mut store, REFUSE, 0).unwrap_or_else(|e| panic!("{what}: refused: {e}"));
     assert_eq!(eng.durable_index(), durable, "{what}");

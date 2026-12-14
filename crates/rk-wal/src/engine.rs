@@ -65,7 +65,7 @@ use crate::frame::{
     classify_segment_header, decode_frame, decode_successor, encode_frame,
     encode_segment_header_versioned, frame_len_for, frame_payload_cap, max_frame_len,
     max_single_record_len, needs_large_segment, peek_frame_header, peek_frame_len,
-    segment_header_minor, split_frame_payload, torn_frame_consistent,
+    plausible_frame_prefix, segment_header_minor, split_frame_payload, torn_frame_consistent,
 };
 use crate::io::{AlignedBuf, BlockStore, Geometry};
 use crate::recovery::{
@@ -524,9 +524,11 @@ impl<S: BlockStore> WalEngine<S> {
     ///   zero frame header over a sector that still holds data is damage, audit
     ///   RC16FA-01-R3-1), or it is credible and at least one 512-byte sector of its header +
     ///   payload is all zero, i.e. was never written (etcd's torn-entry rule); **and** (b)
-    ///   every byte after the in-flight extent is zero. Anything else (a garbled or
-    ///   inconsistent header, a damaged frame with every sector written, any written byte
-    ///   after it) is damage.
+    ///   every byte after the in-flight extent is zero; or (c) the **zero-suffix rule**
+    ///   ([`Self::interrupted_write`], audit RC16FA-01-R4-A1) holds: everything from the stop
+    ///   to the end of the slot is a byte prefix of the expected frame followed by zeros.
+    ///   Anything else (a garbled or contradicting header or record prefix, a complete frame
+    ///   that fails its CRC, written bytes after the in-flight write) is damage.
     /// * **Legacy segment** (minor 0, activated by rc16 or earlier over a recycled slot that
     ///   was not cleared): damage only when a CRC-valid frame of the same epoch with
     ///   `seq >= next_seq` ([`decode_successor`]) follows the in-flight extent: the credible
@@ -576,9 +578,54 @@ impl<S: BlockStore> WalEngine<S> {
         let from = match credible {
             _ if stop == FrameError::CleanEnd && first_sector_zero => off.saturating_add(cap),
             Some((fh, true)) => off.saturating_add(u64::from(fh.frame_len)),
+            _ if self.interrupted_write(at, cap.min(avail))? => return Ok(None),
             _ => return Ok(damage(u64::MAX)),
         };
         Ok(self.evidence_after(h, at, from, true)?.and_then(damage))
+    }
+
+    /// The zero-suffix rule of a zero-initialised newest segment (audit RC16FA-01-R4-A1):
+    /// `true` when everything from the stop at `at.end_offset` to the end of the slot is a
+    /// prefix an interrupted write of the next frame could leave, cut at **any** byte, with
+    /// only zeros after it ([`plausible_frame_prefix`]; at most `max_len` bytes). Open-time
+    /// only: one read of the rest of the segment.
+    fn interrupted_write(&mut self, at: &SegmentInfo, max_len: u64) -> Result<bool> {
+        let off = at.end_offset;
+        let Some(last) = self.last_written(at.slot, off)? else {
+            return Ok(true);
+        };
+        let n = last.saturating_sub(off).saturating_add(1);
+        let (Ok(n), Ok(max)) = (usize::try_from(n), usize::try_from(max_len)) else {
+            return Ok(false);
+        };
+        if n > max {
+            return Ok(false);
+        }
+        if n > self.buf.len() {
+            self.buf.ensure(n)?;
+        }
+        let mut win = Window::default();
+        self.fill(&mut win, at.slot, off, n)?;
+        let landed = win.view(self.buf.as_slice(), off, n);
+        Ok(plausible_frame_prefix(landed, at.expect(), max))
+    }
+
+    /// Offset of the last non-zero byte of `slot` at or after `from` (block-aligned), or
+    /// `None` when that whole range is zero.
+    fn last_written(&mut self, slot: u32, from: u64) -> Result<Option<u64>> {
+        let seg_len = self.geo.segment_len;
+        let mut win = Window::default();
+        let mut off = from;
+        let mut last = None;
+        while seg_len.saturating_sub(off) >= BLOCK_U64 {
+            self.fill(&mut win, slot, off, BLOCK)?;
+            let block = win.view(self.buf.as_slice(), off, BLOCK);
+            if let Some(i) = block.iter().rposition(|&b| b != 0) {
+                last = Some(off.saturating_add(i as u64));
+            }
+            off = off.saturating_add(BLOCK_U64);
+        }
+        Ok(last)
     }
 
     /// The longest single write this segment can hold: [`max_frame_len`], limited to

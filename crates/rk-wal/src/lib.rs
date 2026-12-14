@@ -123,6 +123,8 @@ pub mod wal;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_cut;
+#[cfg(test)]
 mod tests_tail;
 
 pub use crc32c::{crc32c, crc32c_append, crc32c_append_soft};
