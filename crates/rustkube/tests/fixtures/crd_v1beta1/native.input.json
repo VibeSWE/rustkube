@@ -1,0 +1,20 @@
+{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+ "metadata":{"name":"natives.example.com","uid":"0b6f2a54-1d1e-4c37-9a0e-5f8a7c1d2e05","generation":2,
+  "creationTimestamp":"2026-03-01T12:00:00Z"},
+ "spec":{"group":"example.com","scope":"Namespaced",
+  "names":{"plural":"natives","singular":"native","kind":"Native","listKind":"NativeList"},
+  "versions":[
+   {"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object",
+    "example":{"spec": {"b": 1, "a": 2.50}},
+    "properties":{"spec":{"type":"object","properties":{
+     "b":{"type":"number","default":1.0},
+     "a":{"type":"number","default":2.50,"enum":[2.50, 3]}}}}}}},
+   {"name":"v2","served":true,"storage":false,"schema":{"openAPIV3Schema":{"type":"object",
+    "example":{"spec": {"b": 1, "a": 2.50}},
+    "properties":{"spec":{"type":"object","properties":{
+     "b":{"type":"number","default":1.0},
+     "a":{"type":"number","default":2.50,"enum":[2.50, 3]}}}}}}}],
+  "conversion":{"strategy":"Webhook","webhook":{"conversionReviewVersions":["v1"],
+   "clientConfig":{"service":{"namespace":"native-system","name":"native-webhook"}}}}},
+ "status":{"acceptedNames":{"plural":"natives","singular":"native","kind":"Native","listKind":"NativeList"},
+  "storedVersions":["v1"]}}
