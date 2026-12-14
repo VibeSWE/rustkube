@@ -3172,11 +3172,11 @@ fn assert_skip_publishes_nothing(root: &Path, label: &str, src: &Path) {
 fn crd_key_naming_no_single_definition_is_a_mandatory_reject() {
     let root = test_dir("import-crd-key-name");
     for (case, key, reason) in [
-        ("empty", CRD_KEY.to_owned(), "is empty"),
+        ("empty", CRD_KEY.to_owned(), "does not match its key name"),
         (
             "extra",
             format!("{CRD_KEY}things.example.com/extra"),
-            "more than one path segment",
+            "does not match its key name",
         ),
         (
             "mismatch",
@@ -3219,7 +3219,7 @@ fn bundle_crd_name_with_a_slash_is_a_mandatory_reject() {
     let file = bundle_docs(&root, "slash.json", &[things, thing, configmap]);
     let want = [(
         format!("{CRD_KEY}things.example.com/extra"),
-        "more than one path segment",
+        "must be spec.names.plural",
     )];
     let deps = ["/registry/example.com/things/t1"];
     assert_skip_publishes_nothing(&root, "slash", &file);
@@ -3256,7 +3256,7 @@ fn beta_crd_with_a_mistyped_scope_is_a_mandatory_reject() {
     ];
     let want = [(
         format!("{CRD_KEY}oldies.example.com"),
-        "`spec.scope` is not a string",
+        "cannot unmarshal array into Go struct field",
     )];
     let deps = ["/registry/example.com/oldies/ns1/o1"];
     for (label, snap) in [
@@ -3266,5 +3266,227 @@ fn beta_crd_with_a_mistyped_scope_is_a_mandatory_reject() {
         let file = write_fixture(&root, &format!("{label}.db"), &snap);
         assert_skip_publishes_nothing(&root, label, &file);
         assert_mandatory_crd_rejects(&root, label, &file, &want, &deps);
+    }
+}
+
+/// F-329 A2-R6: `src` is refused in every mode (exit 6, each of `want` a
+/// mandatory reject, each of `deps` rejected), `--skip-rejects` publishes
+/// nothing, and the source file is left byte-identical.
+fn assert_refused_unchanged(
+    root: &Path,
+    label: &str,
+    src: &Path,
+    want: &[(String, &str)],
+    deps: &[&str],
+) {
+    let before = fs::read(src).unwrap();
+    assert_skip_publishes_nothing(root, label, src);
+    assert_mandatory_crd_rejects(root, label, src, want, deps);
+    assert_eq!(
+        fs::read(src).unwrap(),
+        before,
+        "{label}: the source changed"
+    );
+}
+
+/// A stored F-329 fixture's exact text (never re-encoded) with `from` replaced
+/// by `to`.
+fn fixture_text_with(name: &str, from: &str, to: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/tests/fixtures/crd_v1beta1/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains(from), "{name}: {from}");
+    text.replacen(from, to, 1).into_bytes()
+}
+
+/// `crd` (a stored CRD value under `CRD_KEY` + `name`) next to its custom
+/// resource `cr` at `cr_key` and an unrelated ConfigMap is refused in etcd and
+/// kine snapshots.
+fn assert_snapshot_crd_refused(
+    root: &Path,
+    label: &str,
+    name: &str,
+    crd: Vec<u8>,
+    (cr_key, cr): (&str, Vec<u8>),
+    reason: &str,
+) {
+    let key = format!("{CRD_KEY}{name}");
+    let h = [plain_configmap(), put(6, &key, crd), put(7, cr_key, cr)];
+    for (form, snap) in [
+        ("etcd", etcd_snapshot(&h)),
+        ("kine", sqlite_db(&kine_rows(&h))),
+    ] {
+        let label = format!("{label}-{form}");
+        let file = write_fixture(root, &format!("{label}.db"), &snap);
+        assert_refused_unchanged(root, &label, &file, &[(key.clone(), reason)], &[cr_key]);
+    }
+}
+
+/// F-329 A2-R6-1: a pruning CRD whose key and `metadata.name` agree but break
+/// rk-crd's name rules — a group without a dot (`things.example`), a plural that
+/// is not a DNS-1035 label (`1things.example.com`), a name that is not
+/// `<plural>.<group>` (`gizmos.example.com` with plural `things`) — is a mandatory
+/// reject in etcd, kine and v1 bundle sources, next to its custom resource and a
+/// ConfigMap.
+#[test]
+fn crd_names_breaking_rk_crd_rules_are_mandatory_rejects() {
+    let root = test_dir("import-crd-name-rules");
+    let uid = "c0000000-0000-4000-8000-0000000000f8";
+    let mut gizmos: Value = serde_json::from_slice(&things_crd()).unwrap();
+    gizmos["metadata"]["name"] = json!("gizmos.example.com");
+    let thing = |av: &str| {
+        cr(
+            av,
+            "Thing",
+            None,
+            "t1",
+            "b0000000-0000-4000-8000-0000000000f8",
+            json!({"size": 1}),
+            None,
+        )
+    };
+    let cases = [
+        (
+            "no-dot",
+            "things.example",
+            crd("example", "things", "Thing", false, &[("v1", true)], uid),
+            ("/registry/example/things/t1", thing("example/v1")),
+            "should be a domain with at least one dot",
+        ),
+        (
+            "plural",
+            "1things.example.com",
+            crd(
+                "example.com",
+                "1things",
+                "Thing",
+                false,
+                &[("v1", true)],
+                uid,
+            ),
+            ("/registry/example.com/1things/t1", thing("example.com/v1")),
+            "DNS-1035",
+        ),
+        (
+            "not-plural-group",
+            "gizmos.example.com",
+            serde_json::to_vec(&gizmos).unwrap(),
+            ("/registry/example.com/things/t1", thing("example.com/v1")),
+            "must be spec.names.plural",
+        ),
+    ];
+    for (label, name, crd, (cr_key, cr), reason) in cases {
+        let docs = [
+            serde_json::from_slice::<Value>(&crd).unwrap(),
+            serde_json::from_slice::<Value>(&cr).unwrap(),
+            json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "keep", "namespace": "default",
+                    "uid": "d0000000-0000-4000-8000-0000000000f8"},
+                "data": {"a": "b"}}),
+        ];
+        let bundle = bundle_docs(&root, &format!("{label}.json"), &docs);
+        let want = [(format!("{CRD_KEY}{name}"), reason)];
+        assert_refused_unchanged(&root, &format!("{label}-bundle"), &bundle, &want, &[cr_key]);
+        assert_snapshot_crd_refused(&root, label, name, crd, (cr_key, cr), reason);
+    }
+}
+
+/// The Oldie custom resource of `oldies.example.com`.
+fn oldie_cr() -> (&'static str, Vec<u8>) {
+    (
+        "/registry/example.com/oldies/ns1/o1",
+        cr(
+            "example.com/v1",
+            "Oldie",
+            Some("ns1"),
+            "o1",
+            "b0000000-0000-4000-8000-0000000000f9",
+            json!({"mode": "manual"}),
+            None,
+        ),
+    )
+}
+
+/// F-329 A2-R6-2: in etcd and kine snapshots, a stored v1beta1 CRD whose
+/// `versions[0].subresources` is mistyped, behind a valid top-level
+/// `subresources`, is a mandatory reject.
+#[test]
+fn beta_crd_with_a_mistyped_version_member_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-beta-version-type");
+    let raw = fixture_text_with(
+        "oldies.stored.json",
+        r#""version":"v1""#,
+        r#""version":"v1","versions":[{"name":"v1","served":true,"storage":true,"subresources":[]}]"#,
+    );
+    let reason = "cannot unmarshal array into Go struct field";
+    assert_snapshot_crd_refused(
+        &root,
+        "version",
+        "oldies.example.com",
+        raw,
+        oldie_cr(),
+        reason,
+    );
+}
+
+/// F-329 A2-R6-3: in etcd and kine snapshots, a stored v1beta1 CRD with its
+/// conversion webhook port written `9443.0` or `9443e0`, or `metadata.generation`
+/// written `1.0`, is a mandatory reject; in a v1 bundle too. (The small oldies
+/// fixture: the test's SQLite writer keeps a source in one leaf page.)
+#[test]
+fn beta_crd_with_a_non_integer_token_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-beta-int-token");
+    let reason = "cannot unmarshal number";
+    for (label, port) in [("fraction", "9443.0"), ("exponent", "9443e0")] {
+        let raw = fixture_text_with(
+            "oldies.stored.json",
+            r#""preserveUnknownFields":false"#,
+            &format!(
+                r#""preserveUnknownFields":false,"conversion":{{"strategy":"Webhook","webhookClientConfig":{{"service":{{"namespace":"n","name":"w","port":{port}}}}},"conversionReviewVersions":["v1beta1"]}}"#
+            ),
+        );
+        assert_snapshot_crd_refused(&root, label, "oldies.example.com", raw, oldie_cr(), reason);
+    }
+    let raw = fixture_text_with(
+        "oldies.stored.json",
+        r#""generation":1"#,
+        r#""generation":1.0"#,
+    );
+    assert_snapshot_crd_refused(
+        &root,
+        "generation",
+        "oldies.example.com",
+        raw,
+        oldie_cr(),
+        reason,
+    );
+    let mut things: Value = serde_json::from_slice(&things_crd()).unwrap();
+    things["metadata"]["generation"] = json!(1.0);
+    let thing: Value = serde_json::from_slice(&thing_cr()).unwrap();
+    let bundle = bundle_docs(&root, "generation.json", &[things, thing]);
+    let want = [(format!("{CRD_KEY}things.example.com"), reason)];
+    assert_refused_unchanged(
+        &root,
+        "generation-bundle",
+        &bundle,
+        &want,
+        &["/registry/example.com/things/t1"],
+    );
+}
+
+/// F-329 A2-R6-4: in etcd and kine snapshots, a stored v1beta1 CRD with a
+/// repeated `scope` (mistyped then valid; valid then null) is a mandatory reject.
+#[test]
+fn beta_crd_with_a_duplicate_member_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-beta-duplicate");
+    for (label, to) in [
+        ("mistyped-first", r#""scope":[],"scope":"""#),
+        ("null-second", r#""scope":"Cluster","scope":null"#),
+    ] {
+        let raw = fixture_text_with("oldies.stored.json", r#""scope":"""#, to);
+        let reason = "duplicate key `scope`";
+        assert_snapshot_crd_refused(&root, label, "oldies.example.com", raw, oldie_cr(), reason);
     }
 }
