@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{Error, ErrorKind, Result};
 use crate::paths::{VOL_DATA_FILE, VOL_DATA_TMP_FILE};
 
 /// Progress of the operation the journal guards.
@@ -196,8 +196,10 @@ impl VolData {
         dirs.sync_chain(dir, durable_root)
     }
 
-    /// Adds `pods` to the consumers of the global journal in `dir` (no-op
-    /// when the journal is absent). Whenever the journal exists, its
+    /// Adds `pods` to the consumers of the global journal in `dir`. An
+    /// absent journal is an error: the global journal is the only truth for
+    /// stage ownership, so a credit never silently succeeds without it
+    /// (rc17 audit2 RC16FC-05-D-journal). Whenever the journal exists, its
     /// directory chain up to `durable_root` is `fsync`ed through `dirs` —
     /// *also* when it already lists every pod: an earlier attempt may have
     /// renamed the updated journal into place and then failed its
@@ -205,20 +207,20 @@ impl VolData {
     /// is durable (the caller deletes the pod journal right after).
     ///
     /// # Errors
-    /// I/O failures.
+    /// I/O failures, or an absent journal.
     pub fn add_consumers(
         dir: &Path,
         pods: &[String],
         durable_root: &Path,
         dirs: &DurableDirs,
     ) -> Result<()> {
-        if let Some(mut d) = Self::load(dir)? {
-            if d.merge_consumers(pods) {
-                d.write_renamed(dir)?;
-            }
-            dirs.sync_chain(dir, durable_root)?;
+        let Some(mut d) = Self::load(dir)? else {
+            return Err(absent_owner_record(dir));
+        };
+        if d.merge_consumers(pods) {
+            d.write_renamed(dir)?;
         }
-        Ok(())
+        dirs.sync_chain(dir, durable_root)
     }
 
     /// Merges `pods` into [`Self::consumers`] (sorted, deduplicated);
@@ -283,10 +285,11 @@ impl VolData {
     /// one `rename(2)` leaves a crash with the old or the new set, so the
     /// durable owners are always a superset of the pods still holding the
     /// stage (rc17 audit2 RC16FC-05-D). The directory chain is `fsync`ed
-    /// on every call. No-op when the journal is absent.
+    /// on every call. An absent journal is an error, never a silent
+    /// success (rc17 audit2 RC16FC-05-D-journal): the caller holds.
     ///
     /// # Errors
-    /// I/O failures.
+    /// I/O failures, or an absent journal.
     pub fn record_owners(
         dir: &Path,
         keep: &[String],
@@ -294,20 +297,20 @@ impl VolData {
         durable_root: &Path,
         dirs: &DurableDirs,
     ) -> Result<()> {
-        if let Some(mut d) = Self::load(dir)? {
-            let before = d.consumers.clone();
+        let Some(mut d) = Self::load(dir)? else {
+            return Err(absent_owner_record(dir));
+        };
+        let before = d.consumers.clone();
+        d.merge_consumers(keep);
+        d.consumers.retain(|c| !retire.contains(c));
+        if d.consumers.is_empty() {
+            d.consumers = before.clone();
             d.merge_consumers(keep);
-            d.consumers.retain(|c| !retire.contains(c));
-            if d.consumers.is_empty() {
-                d.consumers = before.clone();
-                d.merge_consumers(keep);
-            }
-            if d.consumers != before {
-                d.write_renamed(dir)?;
-            }
-            dirs.sync_chain(dir, durable_root)?;
         }
-        Ok(())
+        if d.consumers != before {
+            d.write_renamed(dir)?;
+        }
+        dirs.sync_chain(dir, durable_root)
     }
 
     /// Removes `pods` from the consumers of the global journal in `dir`
@@ -333,6 +336,19 @@ impl VolData {
         }
         Ok(())
     }
+}
+
+/// An owner credit or retirement whose global journal is absent.
+#[cold]
+#[inline(never)]
+fn absent_owner_record(dir: &Path) -> Error {
+    Error::new(
+        ErrorKind::NotPublished,
+        format!(
+            "the global stage record in {} is absent: stage owners not recorded (held)",
+            dir.display()
+        ),
+    )
 }
 
 /// Zero-cache durable directory-chain `fsync`er for journal directories.
@@ -508,9 +524,12 @@ mod tests {
             tmp.path().to_path_buf(),
         ];
         assert_eq!(synced, [chain.clone(), chain].concat());
-        // Absent journal: no-op, never creates one.
+        // Absent journal: an error (held), never creates one.
         let empty = tempfile::tempdir().unwrap();
-        VolData::add_consumers(empty.path(), &["a".into()], empty.path(), &dirs).unwrap();
+        assert!(VolData::add_consumers(empty.path(), &["a".into()], empty.path(), &dirs).is_err());
+        assert!(
+            VolData::record_owners(empty.path(), &["a".into()], &[], empty.path(), &dirs).is_err()
+        );
         assert!(VolData::load(empty.path()).unwrap().is_none());
     }
 }
