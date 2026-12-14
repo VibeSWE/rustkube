@@ -287,6 +287,13 @@ pub(crate) fn mount_failed_message(prefix: &str, detail: &str) -> String {
     }
 }
 
+/// F-340: `exitCode` of a container the runtime lost across a node reboot
+/// (containerd's `unknownExitCode`).
+const LOST_CONTAINER_EXIT_CODE: i32 = 255;
+/// F-340: reason of a container the runtime lost across a node reboot
+/// (containerd's `unknownExitReason`).
+const LOST_CONTAINER_REASON: &str = "Unknown";
+
 /// Groups runtime containers by name (newest attempt first); returns the
 /// groups and the ids of older incarnations to garbage-collect.
 pub(crate) fn group_containers(
@@ -677,6 +684,12 @@ impl KillMarks {
 
 #[derive(Debug, Default)]
 struct PodState {
+    /// F-340: per container name, the attempt the runtime lost (a node
+    /// reboot over a fresh runtime) as recovered from its CRI logs
+    /// ([`Worker::first_attempt`]): reported as `lastState.terminated`
+    /// (upstream's lost-container shape) of the next attempt until the
+    /// runtime itself reports a previous incarnation.
+    lost_previous: HashMap<String, ContainerInfo>,
     /// F-304: admission is deferred until the pods admitted before a kubelet
     /// restart are reconciled ([`AdmitError::Deferred`]); the event is
     /// recorded once per deferral.
@@ -4382,7 +4395,10 @@ impl<E: KubeletEnv> Worker<E> {
                     Some(x) => {
                         Box::pin(self.restart(c, x, true)).await? && c.startup_probe.is_none()
                     }
-                    None => Box::pin(self.start(c, 0, true)).await? && c.startup_probe.is_none(),
+                    None => {
+                        let first = self.first_attempt(c).await;
+                        Box::pin(self.start(c, first, true)).await? && c.startup_probe.is_none()
+                    }
                 };
                 if up {
                     self.st.init_progress = self.st.init_progress.max(i + 1);
@@ -4439,7 +4455,8 @@ impl<E: KubeletEnv> Worker<E> {
                 }
                 Some(_) => return Ok(false),
                 None => {
-                    Box::pin(self.start(c, 0, true)).await?;
+                    let first = self.first_attempt(c).await;
+                    Box::pin(self.start(c, first, true)).await?;
                     return Ok(false);
                 }
             }
@@ -4467,11 +4484,60 @@ impl<E: KubeletEnv> Worker<E> {
                     Box::pin(self.start(c, x.attempt, false)).await?;
                 }
                 None => {
-                    Box::pin(self.start(c, 0, false)).await?;
+                    let first = self.first_attempt(c).await;
+                    Box::pin(self.start(c, first, false)).await?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// F-340: the attempt (= `restartCount`) for a container the runtime
+    /// has no record of. Upstream `startContainer` falls back to
+    /// `calcRestartCountByLogDir` when the runtime lost its containers (a
+    /// node reboot with a fresh runtime, a re-created sandbox): one past the
+    /// highest attempt with a CRI log ([`crate::lifecycle::restart_count_from_log_dir`]),
+    /// `0` for a container that never ran. The directory is read off the
+    /// async workers.
+    ///
+    /// The lost attempt itself is remembered (`lost_previous`) as an exited
+    /// container: `exitCode` 255, reason `Unknown` (what containerd reports
+    /// for a container lost across a reboot), `finishedAt` = the newest
+    /// modification time of its logs, `startedAt` unknown (left unset).
+    async fn first_attempt(&mut self, c: &v1::Container) -> u32 {
+        let log_root = self.sh.config.log_root.clone();
+        let pod = Arc::clone(&self.pod);
+        let name = c.name.clone();
+        let last = tokio::task::spawn_blocking(move || {
+            crate::lifecycle::last_logged_attempt(&log_root, &pod, &name)
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((lost, finished_ns)) = last else {
+            self.st.lost_previous.remove(&c.name);
+            return 0;
+        };
+        self.st.lost_previous.insert(
+            c.name.clone(),
+            ContainerInfo {
+                id: container_id(&self.uid, &c.name, lost),
+                pod_uid: self.uid.clone(),
+                name: c.name.clone(),
+                attempt: lost,
+                state: ContainerRunState::Exited,
+                created_ns: 0,
+                started_ns: 0,
+                exit: Some(crate::runtime::ContainerExit {
+                    code: LOST_CONTAINER_EXIT_CODE,
+                    signal: 0,
+                    reason: LOST_CONTAINER_REASON.to_owned(),
+                    finished_ns,
+                }),
+                logs_drained: Some(true),
+            },
+        );
+        lost.saturating_add(1)
     }
 
     /// Stops a container in the indeterminate [`ContainerRunState::Unknown`]
@@ -5446,7 +5512,19 @@ impl<E: KubeletEnv> Worker<E> {
         groups: &HashMap<String, Incarnations>,
         terminating: bool,
     ) -> ContainerView {
-        let inc = groups.get(&c.name).cloned().unwrap_or_default();
+        let mut inc = groups.get(&c.name).cloned().unwrap_or_default();
+        // F-340: the attempt a fresh runtime lost is the previous
+        // incarnation of the one started in its place.
+        let lost_previous = inc.previous.is_none()
+            && inc.current.as_ref().is_some_and(|cur| {
+                self.st
+                    .lost_previous
+                    .get(&c.name)
+                    .is_some_and(|l| l.attempt.saturating_add(1) == cur.attempt)
+            });
+        if lost_previous {
+            inc.previous = self.st.lost_previous.get(&c.name).cloned();
+        }
         let running = inc.current.as_ref().filter(|x| x.is_running());
         let started = running.is_some_and(|x| self.started(x, c));
         let ready = started && running.is_some_and(|x| self.sh.probes.ready(&x.id, c));
@@ -5491,8 +5569,8 @@ impl<E: KubeletEnv> Worker<E> {
             None => String::new(),
         };
         let previous_message = match &inc.previous {
-            Some(x) => self.termination_message(c, x).await,
-            None => String::new(),
+            Some(x) if !lost_previous => self.termination_message(c, x).await,
+            _ => String::new(),
         };
         ContainerView {
             current_message,
