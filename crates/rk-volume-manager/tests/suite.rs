@@ -161,6 +161,7 @@ impl VolumeBackend for InProcess {
 
 fn driver(name: &str, staging: bool, mounts: &FakeMounts) -> MockCsiDriver {
     let mut cfg = MockCsiConfig::new(name);
+    cfg.real_targets = true;
     if !staging {
         cfg.capabilities = vec![NodeRpcType::GetVolumeStats];
     }
@@ -401,6 +402,7 @@ async fn node_expand_volume_targets_the_live_publication() {
     let staged = driver("grow.staged", true, &mounts);
     let direct = {
         let mut cfg = MockCsiConfig::new("grow.direct");
+        cfg.real_targets = true;
         cfg.capabilities = vec![NodeRpcType::ExpandVolume];
         let d = MockCsiDriver::new(cfg);
         let mirror = mounts.0.clone();
@@ -1446,7 +1448,9 @@ async fn crash_before_fs_group_completes_local_setup_before_published() {
     let gid = std::fs::metadata(tmp.path()).unwrap().gid();
     let mounts = FakeMounts::default();
     // The driver creates the target directory when it "mounts" it.
-    let d = MockCsiDriver::new(MockCsiConfig::new("fsg.csi"));
+    let mut cfg = MockCsiConfig::new("fsg.csi");
+    cfg.real_targets = true;
+    let d = MockCsiDriver::new(cfg);
     let mirror = mounts.0.clone();
     d.set_mount_hook(move |ev| {
         if let MountEvent::Published { path, .. } = ev {
@@ -1824,6 +1828,7 @@ async fn volume_mount_group_is_passed_and_reprobed_after_restart() {
     let root = tmp.path().join("kubelet");
     let mounts = FakeMounts::default();
     let mut cfg = MockCsiConfig::new("mg.csi");
+    cfg.real_targets = true;
     cfg.capabilities = vec![
         NodeRpcType::StageUnstageVolume,
         NodeRpcType::VolumeMountGroup,
@@ -4193,15 +4198,21 @@ async fn removed_pod_is_released_while_a_reconstructed_consumer_holds_the_stage(
 /// "mount" (re-created on every publish).
 fn owning_driver(name: &str, mounts: &FakeMounts) -> MockCsiDriver {
     use std::os::unix::fs::PermissionsExt;
-    let d = MockCsiDriver::new(MockCsiConfig::new(name));
+    let mut cfg = MockCsiConfig::new(name);
+    cfg.real_targets = true;
+    let d = MockCsiDriver::new(cfg);
     let mirror = mounts.0.clone();
     d.set_mount_hook(move |ev| {
         if let MountEvent::Published { path, .. } = ev {
             let p = Path::new(path);
             std::fs::create_dir_all(p).unwrap();
+            // The volume's content: only a fresh mount brings it (a
+            // re-mount of the same volume keeps what is there).
             let child = p.join("child");
-            std::fs::write(&child, b"data").unwrap();
-            std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o600)).unwrap();
+            if !child.exists() {
+                std::fs::write(&child, b"data").unwrap();
+                std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
         }
         mirror.apply(ev);
     });
@@ -4750,8 +4761,9 @@ async fn a_persistently_refused_recovered_target_never_starves_another() {
 /// whose target is lost between reconstruction and its delayed republish
 /// is a first setup again, in memory as durably: the driver binding the
 /// target and then failing the call leaves it `pending` with ownership
-/// owed, and the retry runs the whole setup (walk included) before the pod
-/// counts as mounted; it never completes through the live shortcut.
+/// owed, and the retry runs the whole setup (walk included: no sandbox of
+/// the pod runs, rc17 r7 I5) before the pod counts as mounted; it never
+/// completes through the live shortcut.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recovered_target_lost_before_its_republish_is_set_up_with_its_walk() {
     use std::os::unix::fs::MetadataExt;
@@ -4771,7 +4783,11 @@ async fn a_recovered_target_lost_before_its_republish_is_set_up_with_its_walk() 
     backend.refuse(&ta, true);
     let mgr2 = manager(&root, backend.clone(), &mounts);
     mgr2.reconstruct().await.unwrap();
-    mgr2.add_pod(&local_policy_pod_of("a", "h-j", gid)).unwrap();
+    // No sandbox of the pod runs: a lost target's re-setup owes its walk
+    // (rc17 r7 I5; an unknown runtime use would hold it).
+    let mut spec = local_policy_pod_of("a", "h-j", gid);
+    spec.runtime_use = RuntimeUse::NotInUse;
+    mgr2.add_pod(&spec).unwrap();
     wait_until("the recovered republish delayed", || {
         backend.refusals() >= 1
     })
