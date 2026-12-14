@@ -190,69 +190,6 @@ pub(crate) fn apply_fs_group_to_target(
     Ok(())
 }
 
-/// Whether some pod volume directory other than `me`'s `my_dir` holds a
-/// persistent CSI publication journal (`vol_data.json`, any state) of
-/// `driver` / `handle`: live publications and those recovered after a
-/// restart alike (the journal is written before `NodePublishVolume` and
-/// removed only after teardown). Global stage journals live elsewhere and
-/// never count. Fails closed: an unreadable directory or journal counts as
-/// another publication.
-pub(crate) fn other_csi_publications(
-    paths: &KubeletPaths,
-    driver: &str,
-    handle: &str,
-    me: &PodUid,
-    my_dir: &str,
-) -> bool {
-    let subdirs = |dir: &Path| -> Option<Vec<String>> {
-        let it = match std::fs::read_dir(dir) {
-            Ok(it) => it,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
-            Err(_) => return None,
-        };
-        let mut out = Vec::new();
-        for entry in it {
-            let entry = entry.ok()?;
-            if entry.file_type().ok()?.is_dir() {
-                out.push(entry.file_name().into_string().ok()?);
-            }
-        }
-        Some(out)
-    };
-    let Some(uids) = subdirs(&paths.pods_dir()) else {
-        return true;
-    };
-    for uid in uids {
-        let Ok(pod) = PodUid::new(uid) else {
-            continue;
-        };
-        let plugin_dir = paths
-            .root()
-            .join(paths.rel_pod_plugin_dir(&pod, VolumePlugin::Csi));
-        let Some(names) = subdirs(&plugin_dir) else {
-            return true;
-        };
-        for name in names {
-            if pod == *me && name == my_dir {
-                continue;
-            }
-            match VolData::load(&plugin_dir.join(&name)) {
-                Ok(Some(j)) => {
-                    if j.driver_name == driver
-                        && j.volume_handle == handle
-                        && j.volume_lifecycle_mode != "Ephemeral"
-                    {
-                        return true;
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => return true,
-            }
-        }
-    }
-    false
-}
-
 /// Removes a pod's volume dir (journal + leftover target) after teardown.
 pub(crate) fn cleanup_pod_volume(
     root: &File,
@@ -526,53 +463,6 @@ mod tests {
     use crate::mountinfo::{MountTable, probe};
     use crate::paths::KubeletPaths;
     use crate::types::{PodUid, VolumePlugin};
-
-    /// RC16FC-05-A: another pod's persistent publication journal (live or
-    /// left from before a restart) makes the volume shared; the caller's
-    /// own directory, other volumes and inline volumes do not.
-    #[test]
-    fn other_csi_publications_counts_other_pods_journals_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = KubeletPaths::new(dir.path());
-        let write = |pod: &str, name: &str, handle: &str, mode: &str| {
-            let pod = PodUid::new(pod).unwrap();
-            let d = paths.pod_volume_dir(&pod, VolumePlugin::Csi, name);
-            std::fs::create_dir_all(&d).unwrap();
-            let j = crate::journal::VolData {
-                driver_name: "local.csi.rustkube.io".into(),
-                volume_handle: handle.into(),
-                volume_lifecycle_mode: mode.into(),
-                ..crate::journal::VolData::default()
-            };
-            std::fs::write(
-                d.join(crate::paths::VOL_DATA_FILE),
-                serde_json::to_vec(&j).unwrap(),
-            )
-            .unwrap();
-        };
-        let me = PodUid::new("me").unwrap();
-        let others = |handle: &str| {
-            super::other_csi_publications(&paths, "local.csi.rustkube.io", handle, &me, "pv-a")
-        };
-        assert!(!others("pv-a"), "no pods directory yet");
-        write("me", "pv-a", "pv-a", "Persistent");
-        write("eph", "inline", "pv-a", "Ephemeral");
-        write("b", "pv-b", "pv-b", "Persistent");
-        assert!(
-            !others("pv-a"),
-            "own, inline and other volumes do not count"
-        );
-        write("a", "pv-a", "pv-a", "Persistent");
-        assert!(others("pv-a"), "another pod's publication journal");
-        std::fs::write(
-            paths
-                .pod_volume_dir(&PodUid::new("b").unwrap(), VolumePlugin::Csi, "pv-b")
-                .join(crate::paths::VOL_DATA_FILE),
-            b"{not json",
-        )
-        .unwrap();
-        assert!(others("pv-b"), "an unreadable journal fails closed");
-    }
 
     /// Probe: [`MountTable`] entries deep-copied by one built-in volume
     /// teardown (`emptyDir`, not a mount point) against a 256-entry table
