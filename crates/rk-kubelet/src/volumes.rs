@@ -479,6 +479,16 @@ pub struct TokenLifetime {
 /// Upstream `maxTTL`: tokens are refreshed at least daily.
 pub const TOKEN_MAX_TTL: Duration = Duration::from_secs(24 * 3600);
 
+/// Expiry of a token whose response carried no usable
+/// `expirationTimestamp`: `now + expirationSeconds`, never panicking
+/// (F-332: never `SystemTime + Duration` on a user-set value; negative is
+/// `now`, unrepresentable is `now`).
+#[must_use]
+pub fn token_fallback_expiry(now: SystemTime, exp: i64) -> SystemTime {
+    now.checked_add(Duration::from_secs(u64::try_from(exp).unwrap_or(0)))
+        .unwrap_or(now)
+}
+
 /// Refresh deadline of a token issued at `issued_at` that expires at
 /// `expires` (the server's `status.expirationTimestamp`).
 ///
@@ -1278,11 +1288,8 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             .create_token(ctx, ns, sa, &req, &CreateOptions::default())
             .await
             .map_err(|e| Error::api("create serviceaccount token", e))?;
-        let expires = time_to_system(&resp.0.status.expiration_timestamp).unwrap_or_else(|| {
-            // F-332: never `SystemTime + Duration` on a user-set value.
-            now.checked_add(Duration::from_secs(u64::try_from(exp).unwrap_or(0)))
-                .unwrap_or(now)
-        });
+        let expires = time_to_system(&resp.0.status.expiration_timestamp)
+            .unwrap_or_else(|| token_fallback_expiry(now, exp));
         out.token_lifetimes.insert(
             key.clone(),
             TokenLifetime {
@@ -5902,5 +5909,28 @@ mod shutdown_release_tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stdout}\n{stderr}");
         assert!(stdout.contains("1 passed"), "child ran the test: {stdout}");
+    }
+}
+
+#[cfg(test)]
+mod f332_tests {
+    use super::*;
+
+    /// F-332 (R3-4): the token expiry fallback at the signed extremes, and
+    /// the refresh time derived from it.
+    #[test]
+    fn token_fallback_expiry_never_panics() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert_eq!(
+            token_fallback_expiry(now, 3600),
+            now + Duration::from_secs(3600)
+        );
+        for exp in [0, -1, i64::MIN] {
+            assert_eq!(token_fallback_expiry(now, exp), now, "{exp}");
+        }
+        let far = token_fallback_expiry(now, i64::MAX);
+        assert!(far >= now);
+        assert!(token_refresh_at(now, far) <= now + TOKEN_MAX_TTL);
+        assert_eq!(token_refresh_at(now, now), now);
     }
 }
