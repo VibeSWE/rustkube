@@ -48,6 +48,9 @@ pub mod props;
 pub mod prune;
 pub mod validate;
 
+#[cfg(test)]
+mod f333_golden_negctl;
+
 pub use compile::{
     CompileOptions, CompiledSchema, FormatKind, SchemaNode, SchemaNodeId, SchemaType,
 };
