@@ -24,7 +24,7 @@ use rk_wal::device::{
     DurableFile, Prealloc, create_dir_durable, create_private_file, fs_kind, open_dir,
     preallocate_new, segment_path,
 };
-use rk_wal::probe::PROBE_FILE_PREFIX;
+use rk_wal::probe::{PROBE_CACHE_FILE, PROBE_FILE_PREFIX};
 use rk_wal::{
     AlignedBuf, BLOCK, BlockStore, EngineOptions, FsKind, Geometry, LatencyStats, LinuxDirectStore,
     LinuxStoreConfig, LinuxWal, O_DSYNC_ONLY, ProbeConfig, SyncChoice, SyncMode, Wal, WalErrorKind,
@@ -633,5 +633,121 @@ fn bench_probe_sparse_and_burst32_p95_within_budget() {
         burst.p95
     );
     drop(wal);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn probe_cache_reuses_and_revalidates_across_reopen_and_invalidates_on_drift() {
+    let dir = test_dir("probe-cache");
+    let mut cfg = small_cfg(&dir, 4);
+    cfg.sync = SyncChoice::Probe(ProbeConfig {
+        warmup: 1,
+        iterations: 2,
+        tie_tolerance_pct: 15,
+        allow_volatile: true,
+    });
+
+    // 1. First open: cache miss -> full 4-mode probe -> persists cache.
+    let wal = open_wal(cfg.clone()).unwrap();
+    let rep1 = wal.with_engine(|e| e.store().report().clone());
+    assert!(!rep1.probe_cached, "first open must run full probe");
+    let mode1 = rep1.mode.expect("selected mode");
+    assert_eq!(
+        rep1.probe.as_ref().unwrap().results.len(),
+        SyncMode::ALL.len()
+    );
+    assert!(dir.join(PROBE_CACHE_FILE).is_file());
+    drop(wal);
+
+    // 2. Reopen with identical config/storage: cache hit with live 1-block verification.
+    let wal = open_wal(cfg.clone()).unwrap();
+    let rep2 = wal.with_engine(|e| e.store().report().clone());
+    assert!(rep2.probe_cached, "second open should reuse verified cache");
+    assert_eq!(rep2.mode, Some(mode1));
+    assert_eq!(rep2.probe.as_ref().unwrap().results.len(), 1);
+    drop(wal);
+
+    // 3. Corrupt cache payload: CRC mismatch forces full re-probe and repairs cache.
+    let cache_path = dir.join(PROBE_CACHE_FILE);
+    let mut raw = fs::read(&cache_path).unwrap();
+    raw[10] ^= 0xFF;
+    fs::write(&cache_path, &raw).unwrap();
+    let wal = open_wal(cfg.clone()).unwrap();
+    let rep3 = wal.with_engine(|e| e.store().report().clone());
+    assert!(
+        !rep3.probe_cached,
+        "corrupt cache must trigger full re-probe"
+    );
+    assert_eq!(
+        rep3.probe.as_ref().unwrap().results.len(),
+        SyncMode::ALL.len()
+    );
+    drop(wal);
+
+    // 4. Policy change (tie_tolerance_pct): key mismatch forces full re-probe.
+    let mut cfg_changed = cfg.clone();
+    cfg_changed.sync = SyncChoice::Probe(ProbeConfig {
+        warmup: 1,
+        iterations: 2,
+        tie_tolerance_pct: 25,
+        allow_volatile: true,
+    });
+    let wal = open_wal(cfg_changed).unwrap();
+    let rep4 = wal.with_engine(|e| e.store().report().clone());
+    assert!(
+        !rep4.probe_cached,
+        "changed tie_tolerance_pct must invalidate cache"
+    );
+    drop(wal);
+
+    // 5. Symlink cache file is ignored (O_NOFOLLOW) and replaced on full re-probe.
+    let decoy = dir.join("decoy");
+    fs::write(&decoy, b"not-a-cache").unwrap();
+    fs::remove_file(&cache_path).unwrap();
+    std::os::unix::fs::symlink(&decoy, &cache_path).unwrap();
+    let wal = open_wal(cfg).unwrap();
+    let rep5 = wal.with_engine(|e| e.store().report().clone());
+    assert!(
+        !rep5.probe_cached,
+        "symlinked cache file must be ignored and re-probed"
+    );
+    assert!(
+        fs::symlink_metadata(&cache_path)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    drop(wal);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn probe_cache_never_bypasses_volatile_fs_refusal() {
+    let dir = test_dir("probe-cache-volatile");
+    let mut allow_cfg = small_cfg(&dir, 4);
+    allow_cfg.sync = SyncChoice::Probe(ProbeConfig {
+        warmup: 1,
+        iterations: 2,
+        tie_tolerance_pct: 15,
+        allow_volatile: true,
+    });
+    let wal = open_wal(allow_cfg).unwrap();
+    let fs_detected = wal.with_engine(|e| e.store().report().fs);
+    drop(wal);
+
+    if fs_detected.is_volatile() {
+        let mut strict_cfg = small_cfg(&dir, 4);
+        strict_cfg.allow_volatile = false;
+        strict_cfg.sync = SyncChoice::Probe(ProbeConfig {
+            warmup: 1,
+            iterations: 2,
+            tie_tolerance_pct: 15,
+            allow_volatile: false,
+        });
+        let err = LinuxDirectStore::open(strict_cfg).unwrap_err();
+        assert_eq!(err.kind(), WalErrorKind::VolatileFs);
+    }
+
     fs::remove_dir_all(&dir).unwrap();
 }

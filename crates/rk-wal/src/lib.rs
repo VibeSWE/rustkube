@@ -134,7 +134,9 @@ pub use frame::{
     max_frame_len, max_single_record_len,
 };
 pub use io::{AlignedBuf, BlockStore, Geometry, MemStore};
-pub use probe::{ProbeConfig, ProbeOutcome, ProbeReport, probe_sync_modes, select_mode};
+pub use probe::{
+    PROBE_CACHE_FILE, ProbeConfig, ProbeOutcome, ProbeReport, probe_sync_modes, select_mode,
+};
 pub use recovery::{ChainBreakPolicy, RecoveryReport, SegmentInfo, SlotState, StopReason};
 pub use stats::LatencyStats;
 pub use wal::{CommitStats, SCRATCH_IDLE_ROUNDS, Wal};

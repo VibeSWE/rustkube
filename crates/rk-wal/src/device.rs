@@ -63,7 +63,7 @@ use rustix::io::{Errno, ReadWriteFlags};
 use crate::error::{Result, WalErrorKind, err};
 use crate::frame::BLOCK;
 use crate::io::{BlockStore, Geometry};
-use crate::probe::{PROBE_FILE_PREFIX, ProbeConfig, ProbeReport, probe_in_dir};
+use crate::probe::{PROBE_FILE_PREFIX, ProbeConfig, ProbeReport, probe_in_dir_cached};
 
 // ---------------------------------------------------------------------------------------------
 // Filesystem detection & FS_NOCOW_FL.
@@ -104,6 +104,19 @@ impl FsKind {
     #[must_use]
     pub fn is_volatile(self) -> bool {
         matches!(self, Self::Tmpfs | Self::Ramfs)
+    }
+
+    /// Raw Linux `statfs(2)` filesystem magic (`f_type` low 32 bits).
+    #[must_use]
+    pub const fn to_magic(self) -> u32 {
+        match self {
+            Self::Btrfs => 0x9123_683E,
+            Self::Ext4 => 0xEF53,
+            Self::Xfs => 0x5846_5342,
+            Self::Tmpfs => 0x0102_1994,
+            Self::Ramfs => 0x8584_58F6,
+            Self::Other(m) => m,
+        }
     }
 }
 
@@ -791,6 +804,29 @@ impl SyncMode {
         !matches!(self, Self::BufferedFdatasync)
     }
 
+    /// Stable discriminant byte for the persisted probe cache.
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::DirectRwfDsync => 0,
+            Self::DirectODsync => 1,
+            Self::DirectFdatasync => 2,
+            Self::BufferedFdatasync => 3,
+        }
+    }
+
+    /// Reconstructs a [`SyncMode`] from its [`Self::to_u8`] discriminant.
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::DirectRwfDsync),
+            1 => Some(Self::DirectODsync),
+            2 => Some(Self::DirectFdatasync),
+            3 => Some(Self::BufferedFdatasync),
+            _ => None,
+        }
+    }
+
     /// `open(2)` flags of the mode.
     #[must_use]
     pub fn oflags(self) -> OFlags {
@@ -993,8 +1029,11 @@ pub struct StoreReport {
     pub segments_nocow: EffectiveNocow,
     /// Selected mode (`None` until prepared).
     pub mode: Option<SyncMode>,
-    /// Full probe report when the mode was probed.
+    /// Full probe report when the mode was probed (or 1-block re-verified from cache).
     pub probe: Option<ProbeReport>,
+    /// `true` when the sync mode was reused from `.rk-wal-sync-cache` and re-verified with a
+    /// live 1-block durable write + read-back decode instead of re-probing all four modes.
+    pub probe_cached: bool,
     /// Slots created by this open.
     pub created_slots: u32,
     /// Stale `.rk-wal-probe-*` files removed by this open.
@@ -1064,6 +1103,7 @@ impl LinuxDirectStore {
                 segments_nocow: EffectiveNocow::Unknown,
                 mode: None,
                 probe: None,
+                probe_cached: false,
                 created_slots: 0,
                 stale_probes_removed: 0,
             },
@@ -1138,19 +1178,26 @@ impl BlockStore for LinuxDirectStore {
         };
         self.report.dir_nocow = has_nocow(dir);
         self.report.stale_probes_removed = sweep_stale_probes(dir)?;
-        let mode = match self.cfg.sync {
-            SyncChoice::Fixed(m) => m,
+        let (mode, cached) = match self.cfg.sync {
+            SyncChoice::Fixed(m) => (m, false),
             SyncChoice::Probe(pcfg) => {
                 let pcfg = ProbeConfig {
                     allow_volatile: pcfg.allow_volatile || self.cfg.allow_volatile,
                     ..pcfg
                 };
-                let rep = probe_in_dir(dir, self.report.fs, self.cfg.nocow, &pcfg)?;
+                let (rep, from_cache) = probe_in_dir_cached(
+                    dir,
+                    self.report.fs,
+                    self.cfg.nocow,
+                    self.report.dir_nocow,
+                    &pcfg,
+                )?;
                 let m = rep.selected;
                 self.report.probe = Some(rep);
-                m
+                (m, from_cache)
             }
         };
+        self.report.probe_cached = cached;
         let missing: Vec<u32> = (0..geo.slots)
             .zip(&self.inodes)
             .filter_map(|(slot, id)| id.is_none().then_some(slot))

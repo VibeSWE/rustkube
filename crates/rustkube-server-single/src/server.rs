@@ -2768,7 +2768,13 @@ fn wal_open_detail(report: &OpenReport) -> String {
     let mut out = String::with_capacity(256);
     if let Some(ws) = &report.wal_store {
         let mode = ws.mode.map_or("none", SyncMode::label);
-        let source = if ws.probe.is_some() { "probe" } else { "fixed" };
+        let source = if ws.probe_cached {
+            "probe-cache"
+        } else if ws.probe.is_some() {
+            "probe"
+        } else {
+            "fixed"
+        };
         let _ignored = write!(
             out,
             "fs={} mode={mode} source={source} nocow={} segments_nocow={} created_slots={} ",
@@ -5014,6 +5020,7 @@ mod wal_open_log_tests {
             segments_nocow: EffectiveNocow::On,
             mode: Some(mode),
             probe,
+            probe_cached: false,
             created_slots: 4,
             stale_probes_removed: 0,
         }
@@ -5070,6 +5077,31 @@ mod wal_open_log_tests {
         );
         assert!(!line.contains("probe="), "{line}");
         assert!(line.ends_with(&format!("term={}", report.term)), "{line}");
+    }
+
+    #[test]
+    fn cached_probe_open_logs_source_probe_cache() {
+        let mut report = mem_open_report();
+        let probe = ProbeReport {
+            fs: FsKind::Ext4,
+            results: vec![(
+                SyncMode::DirectRwfDsync,
+                ProbeOutcome::Durable(lat(160, 160)),
+            )],
+            selected: SyncMode::DirectRwfDsync,
+        };
+        let mut ws = store_report(Some(probe), SyncMode::DirectRwfDsync);
+        ws.probe_cached = true;
+        ws.created_slots = 0;
+        report.wal_store = Some(ws);
+        let line = wal_open_detail(&report);
+        assert!(
+            line.starts_with(
+                "fs=btrfs mode=direct+rwf_dsync source=probe-cache nocow=set segments_nocow=on \
+                 created_slots=0 probe=direct+rwf_dsync:p50_us=160,p99_us=160 checkpoint=none"
+            ),
+            "{line}"
+        );
     }
 
     #[test]

@@ -25,18 +25,20 @@
 //!    to `RWF_DSYNC`: one syscall, per-write FUA).
 //! 4. Nothing durable → [`WalErrorKind::NoDurableMode`]: there is no non-durable fallback.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::File;
+use std::io::{Read as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{FileType, Mode, OFlags};
 
+use crate::crc32c::crc32c;
 use crate::device::{
-    DurableFile, FsKind, SyncMode, create_private_file_at, unlink_at, zero_fill_new,
+    DurableFile, FsKind, SyncMode, create_private_file_at, inode_id, unlink_at, zero_fill_new,
 };
 use crate::error::{Result, WalErrorKind, err};
 use crate::frame::{BLOCK, BatchBuf, Expect, WalRecordKind, decode_frame, encode_frame};
@@ -45,6 +47,13 @@ use crate::stats::LatencyStats;
 
 /// Name prefix of probe files.
 pub const PROBE_FILE_PREFIX: &str = ".rk-wal-probe-";
+/// Name of the CRC32C-authenticated sync-mode probe cache inside the WAL directory.
+pub const PROBE_CACHE_FILE: &str = ".rk-wal-sync-cache";
+const PROBE_CACHE_FILE_CSTR: &CStr = c".rk-wal-sync-cache";
+const PROBE_CACHE_TMP_CSTR: &CStr = c".rk-wal-sync-cache.tmp";
+const CACHE_MAGIC: [u8; 8] = *b"RKWSCAC1";
+const KERNEL_RELEASE_CAP: usize = 64;
+const CACHE_LEN: usize = 8 + 4 + 8 + 8 + 8 + 1 + 1 + 2 + 1 + KERNEL_RELEASE_CAP + 4;
 
 /// Probe knobs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,8 +76,8 @@ const _: () = assert!(core::mem::size_of::<ProbeOutcome>() <= 64);
 impl Default for ProbeConfig {
     fn default() -> Self {
         Self {
-            warmup: 8,
-            iterations: 64,
+            warmup: 2,
+            iterations: 16,
             tie_tolerance_pct: 15,
             allow_volatile: false,
         }
@@ -280,6 +289,239 @@ pub fn probe_in_dir(
         results,
         selected,
     })
+}
+
+/// Runs the probe in an existing, already prepared WAL directory (an fd whose `flock` the
+/// caller holds) on filesystem `fs`, using a persisted CRC32C-authenticated cache keyed on
+/// storage + filesystem + kernel + policy identity.
+///
+/// On a cache hit, the cached [`SyncMode`] is **not** trusted blindly: a fresh 1-block
+/// durable write and independent buffered read-back decode (`verify_cached_mode`) still runs
+/// before the mode is accepted. Any mismatch, corrupt cache, identity drift, or failed
+/// live verification falls back transparently to a full [`probe_in_dir`] and refreshes the
+/// cache file (caller `fsync`s `dir`).
+///
+/// Returns `(report, from_cache)`.
+pub fn probe_in_dir_cached(
+    dir: BorrowedFd<'_>,
+    fs: FsKind,
+    want_nocow: bool,
+    dir_nocow: Option<bool>,
+    cfg: &ProbeConfig,
+) -> Result<(ProbeReport, bool)> {
+    check_probe_preconditions(fs, cfg)?;
+    let key = ProbeCacheKey::from_dir(dir, fs, want_nocow, dir_nocow, cfg);
+    if let Some(ref k) = key {
+        if let Some(cached_mode) = read_probe_cache(dir, k) {
+            if let Some(stats) = verify_cached_mode(dir, cached_mode, want_nocow) {
+                let rep = ProbeReport {
+                    fs,
+                    results: vec![(cached_mode, ProbeOutcome::Durable(stats))],
+                    selected: cached_mode,
+                };
+                return Ok((rep, true));
+            }
+        }
+    }
+    let rep = probe_in_dir(dir, fs, want_nocow, cfg)?;
+    if let Some(ref k) = key {
+        let _ignored = write_probe_cache(dir, k, rep.selected);
+    }
+    Ok((rep, false))
+}
+
+/// Storage, filesystem, kernel, and policy identity that gates probe cache reuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProbeCacheKey {
+    fs_magic: u32,
+    fs_id: u64,
+    st_dev: u64,
+    tie_tolerance_pct: u64,
+    flags: u8,
+    kernel_len: u8,
+    kernel_release: [u8; KERNEL_RELEASE_CAP],
+}
+
+impl ProbeCacheKey {
+    fn from_dir(
+        dir: BorrowedFd<'_>,
+        fs: FsKind,
+        want_nocow: bool,
+        dir_nocow: Option<bool>,
+        cfg: &ProbeConfig,
+    ) -> Option<Self> {
+        let st = rustix::fs::fstat(dir).ok()?;
+        let st_dev = inode_id(&st).0;
+        let fs_id = rustix::fs::fstatvfs(dir).ok()?.f_fsid;
+        let (kernel_len, kernel_release) = read_kernel_release()?;
+        let flags = pack_cache_flags(want_nocow, cfg.allow_volatile, dir_nocow);
+        Some(Self {
+            fs_magic: fs.to_magic(),
+            fs_id,
+            st_dev,
+            tie_tolerance_pct: cfg.tie_tolerance_pct,
+            flags,
+            kernel_len,
+            kernel_release,
+        })
+    }
+
+    fn encode_with_mode(&self, selected: SyncMode) -> [u8; CACHE_LEN] {
+        let mut buf = [0u8; CACHE_LEN];
+        let mut pos = 0usize;
+        {
+            let mut push = |bytes: &[u8]| {
+                if let Some(dst) = buf.get_mut(pos..pos + bytes.len()) {
+                    dst.copy_from_slice(bytes);
+                }
+                pos += bytes.len();
+            };
+            push(&CACHE_MAGIC);
+            push(&self.fs_magic.to_le_bytes());
+            push(&self.fs_id.to_le_bytes());
+            push(&self.st_dev.to_le_bytes());
+            push(&self.tie_tolerance_pct.to_le_bytes());
+            push(&[self.flags, selected.to_u8(), 0, 0, self.kernel_len]);
+            push(&self.kernel_release);
+        }
+        let checksum = crc32c(buf.get(..pos).unwrap_or_default());
+        if let Some(dst) = buf.get_mut(pos..pos + 4) {
+            dst.copy_from_slice(&checksum.to_le_bytes());
+        }
+        buf
+    }
+
+    fn decode_matching(&self, raw: &[u8; CACHE_LEN]) -> Option<SyncMode> {
+        let payload = raw.get(..CACHE_LEN - 4)?;
+        let stored_crc = u32::from_le_bytes(raw.get(CACHE_LEN - 4..CACHE_LEN)?.try_into().ok()?);
+        if crc32c(payload) != stored_crc {
+            return None;
+        }
+        if raw.get(..8)? != CACHE_MAGIC {
+            return None;
+        }
+        let fs_magic = u32::from_le_bytes(raw.get(8..12)?.try_into().ok()?);
+        let fs_id = u64::from_le_bytes(raw.get(12..20)?.try_into().ok()?);
+        let st_dev = u64::from_le_bytes(raw.get(20..28)?.try_into().ok()?);
+        let tie_tolerance_pct = u64::from_le_bytes(raw.get(28..36)?.try_into().ok()?);
+        let flags = *raw.get(36)?;
+        let selected = SyncMode::from_u8(*raw.get(37)?)?;
+        let reserved = raw.get(38..40)?;
+        let kernel_len = *raw.get(40)?;
+        let kernel_release = raw.get(41..41 + KERNEL_RELEASE_CAP)?;
+        if reserved != [0, 0]
+            || fs_magic != self.fs_magic
+            || fs_id != self.fs_id
+            || st_dev != self.st_dev
+            || tie_tolerance_pct != self.tie_tolerance_pct
+            || flags != self.flags
+            || kernel_len != self.kernel_len
+            || kernel_release != self.kernel_release
+        {
+            return None;
+        }
+        Some(selected)
+    }
+}
+
+fn pack_cache_flags(want_nocow: bool, allow_volatile: bool, dir_nocow: Option<bool>) -> u8 {
+    let mut f = 0u8;
+    if want_nocow {
+        f |= 1 << 0;
+    }
+    if allow_volatile {
+        f |= 1 << 1;
+    }
+    let dn = match dir_nocow {
+        None => 0u8,
+        Some(false) => 1u8,
+        Some(true) => 2u8,
+    };
+    f | (dn << 2)
+}
+
+fn read_kernel_release() -> Option<(u8, [u8; KERNEL_RELEASE_CAP])> {
+    let raw = std::fs::read("/proc/sys/kernel/osrelease").ok()?;
+    let mut trimmed = raw.as_slice();
+    while let Some(rest) = trimmed
+        .strip_suffix(b"\n")
+        .or_else(|| trimmed.strip_suffix(b"\r"))
+    {
+        trimmed = rest;
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+    let n = trimmed.len().min(KERNEL_RELEASE_CAP);
+    let mut out = [0u8; KERNEL_RELEASE_CAP];
+    out.get_mut(..n)?.copy_from_slice(trimmed.get(..n)?);
+    let len = u8::try_from(n).ok()?;
+    Some((len, out))
+}
+
+fn read_probe_cache(dir: BorrowedFd<'_>, key: &ProbeCacheKey) -> Option<SyncMode> {
+    let fd = rustix::fs::openat(
+        dir,
+        PROBE_CACHE_FILE_CSTR,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let st = rustix::fs::fstat(&fd).ok()?;
+    if !FileType::from_raw_mode(st.st_mode).is_file() {
+        return None;
+    }
+    if u64::try_from(st.st_size).ok()? != CACHE_LEN as u64 {
+        return None;
+    }
+    let mut file = File::from(fd);
+    let mut raw = [0u8; CACHE_LEN];
+    file.read_exact(&mut raw).ok()?;
+    key.decode_matching(&raw)
+}
+
+fn write_probe_cache(dir: BorrowedFd<'_>, key: &ProbeCacheKey, selected: SyncMode) -> Result<()> {
+    let bytes = key.encode_with_mode(selected);
+    let _ignored = unlink_at(dir, PROBE_CACHE_TMP_CSTR);
+    let write_res = (|| -> Result<()> {
+        let mut f = create_private_file_at(dir, PROBE_CACHE_TMP_CSTR)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ignored = unlink_at(dir, PROBE_CACHE_TMP_CSTR);
+        return Err(e);
+    }
+    if let Err(e) = rustix::fs::renameat(dir, PROBE_CACHE_TMP_CSTR, dir, PROBE_CACHE_FILE_CSTR) {
+        let _ignored = unlink_at(dir, PROBE_CACHE_TMP_CSTR);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Live 1-block durable write + independent buffered read-back validation of a cached
+/// [`SyncMode`]. Returns `Some(stats)` only if open, durable write, and full frame decode
+/// (magic, CRC32C, epoch, seq) all succeed.
+fn verify_cached_mode(
+    dir: BorrowedFd<'_>,
+    mode: SyncMode,
+    want_nocow: bool,
+) -> Option<LatencyStats> {
+    let probe = ProbeFile::create(dir, BLOCK as u64, want_nocow).ok()?;
+    let mut buf = AlignedBuf::zeroed(BLOCK);
+    let cfg = ProbeConfig {
+        warmup: 0,
+        iterations: 1,
+        tie_tolerance_pct: 15,
+        allow_volatile: true,
+    };
+    match probe_one(&probe, mode, &cfg, &mut buf) {
+        ProbeOutcome::Durable(stats) => Some(stats),
+        ProbeOutcome::OpenRejected(_)
+        | ProbeOutcome::WriteRejected(_)
+        | ProbeOutcome::VerifyFailed => None,
+    }
 }
 
 /// Standalone probe: creates `dir` durably, takes the same non-blocking exclusive `flock` a
