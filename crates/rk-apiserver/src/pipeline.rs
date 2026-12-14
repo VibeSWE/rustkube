@@ -5984,6 +5984,52 @@ mod tests {
         assert_eq!(early.deletion_timestamp, pod.metadata.deletion_timestamp);
     }
 
+    /// F-332-R7-1: rc16 saturated `DELETE MaxInt64` to `(MAX, MAX)` and then
+    /// shortened it with `DELETE G` to `(G, G)` (year 9892 for G = 250e9;
+    /// 2554 for G = 10e9). The start is lost: both decode from
+    /// `creationTimestamp` (`T - 100 + wrap(G)`), and DELETE 5 at `T+1`
+    /// then never extends the deadline: `(T+1, 1)`, kept by the next decode.
+    /// Go-written records with the same graces keep literal Go handling.
+    #[test]
+    fn rc16_saturated_then_shortened_records_use_the_creation_fallback() {
+        const T: i64 = 1_800_000_000;
+        let mut pod = rk_api_core::Pod::default();
+        pod.spec.node_name = "offline".to_owned();
+        pod.metadata.creation_timestamp = Time::from_unix_seconds(T - 100);
+        pod.metadata.finalizers = vec!["example.com/hold".to_owned()];
+        let mut saturated = pod.clone();
+        saturated.metadata.deletion_timestamp = Some(Time::from_unix_seconds(i64::MAX));
+        saturated.metadata.deletion_grace_period_seconds = Some(i64::MAX);
+        round_trip(&mut saturated);
+        assert_readable(&saturated);
+        for (g, from_creation) in [
+            (250_000_000_000_i64, T - 100 - 8_254_417_032),
+            (10_000_000_000, T - 100 - 8_446_744_074),
+        ] {
+            let mut twice = pod.clone();
+            twice.metadata.deletion_timestamp = Some(Time::from_unix_seconds(g));
+            twice.metadata.deletion_grace_period_seconds = Some(g);
+            round_trip(&mut twice);
+            assert_eq!(stamp(&twice), (Some(from_creation), Some(g)), "{g}");
+            assert_readable(&twice);
+            let plan = delete(&mut twice, Some(5), Time::from_unix_seconds(T + 1));
+            assert_eq!(
+                (plan.grace, stamp(&twice)),
+                (1, (Some(T + 1), Some(1))),
+                "never extended {g}"
+            );
+            round_trip(&mut twice);
+            assert_eq!(stamp(&twice), (Some(T + 1), Some(1)), "re-read {g}");
+
+            // Go's own record with the same grace keeps literal Go handling.
+            let mut fresh = pod.clone();
+            delete(&mut fresh, Some(g), Time::from_unix_seconds(T));
+            let written = stamp(&fresh);
+            round_trip(&mut fresh);
+            assert_eq!(stamp(&fresh), written, "fresh {g}");
+        }
+    }
+
     /// F-332: the spec's `terminationGracePeriodSeconds` takes the same
     /// path; other wrapped values stay within ±292 years of `now`; negative
     /// requests and stored negative periods are upstream's `1`; stored

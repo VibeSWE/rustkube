@@ -790,6 +790,38 @@ mod tests {
         );
     }
 
+    /// F-332-R7-5: Pacific/Apia skipped the whole local date 2011-12-30
+    /// (UTC-10 to UTC+14). From local Thursday 2011-12-29 00:00
+    /// (1325152800), a Saturday schedule's day step used to land on the same
+    /// instant again forever (robfig does too); it now skips to Saturday
+    /// 2011-12-31 00:00 local (1325239200). Run on its own thread so the old
+    /// endless loop fails the test instead of hanging it.
+    #[test]
+    fn next_steps_over_a_skipped_local_date() {
+        if Location::load("Pacific/Apia").is_err() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let s = parse_standard("TZ=Pacific/Apia * * * * 6").unwrap();
+            let utc = Location::utc();
+            let next = s.next(1_325_152_800, 0, &utc);
+            let after = next.and_then(|t| s.next(t, 0, &utc));
+            let _sent = tx.send((next, after));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("Next made no progress across Pacific/Apia 2011-12-30");
+        assert_eq!(got, (Some(1_325_239_200), Some(1_325_239_260)));
+        // The day before the skip is untouched: Thursday 2011-12-29 local
+        // is found from Wednesday.
+        let thu = parse_standard("TZ=Pacific/Apia 0 0 * * 4").unwrap();
+        assert_eq!(
+            thu.next(1_325_152_800 - 86_400, 0, &Location::utc()),
+            Some(1_325_152_800)
+        );
+    }
+
     /// robfig `parser_test.go` `TestParseSchedule` / `TestRange` errors and
     /// the `ParseStandard` field-count rule.
     #[test]
