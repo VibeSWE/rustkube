@@ -1598,14 +1598,40 @@ where
         component_health.attach_controller_manager(addons.controller_liveness());
     }
 
+    // F-326 (a) + D5: occupancy for the local claim comes from a fresh
+    // LIST of every Node; an inconsistent local Node withholds the local
+    // kubelet and pod network (the API, store, add-ons, controllers and
+    // other Nodes' allocations stay up).
+    let kubelet_setup = match kubelet_setup {
+        None => None,
+        Some(setup) => {
+            match Box::pin(refresh_for_local_claim(&config, &loopback, &node_ipam)).await {
+                Ok(LocalNodeClaim::Proceed) => Some(setup),
+                Ok(LocalNodeClaim::Withheld) => None,
+                Err(e) => {
+                    let _teardown = Box::pin(addons.stop()).await;
+                    cleanup_bg_and_listeners(
+                        bg_shutdown,
+                        bg_tasks,
+                        api_https,
+                        metrics_https,
+                        store,
+                    )
+                    .await;
+                    return Err(e);
+                }
+            }
+        }
+    };
+
     // 9–10. Start in-process kubelet over authenticated Loopback and wait
     //       for Node Ready=True (skipped when `--disable-agent` is set).
     let (kubelet, kubelet_endpoint) = match kubelet_setup {
         None => (None, None),
         Some(setup) => {
-            // Node IPAM: the local Node's block, claimed after the node
-            // controller recorded every existing Node (its own podCIDR on
-            // a restart; the first free block on a fresh cluster).
+            // Node IPAM: the local Node's block, from the snapshot just
+            // listed (its own podCIDR on a restart; the first free block on
+            // a fresh cluster).
             let local_pod_cidr = node_ipam.allocate(&config.node_name);
             // F-131: a pre-IPAM install's Node holds the whole pod CIDR; it
             // keeps working, but no other node can join until it is
@@ -3571,7 +3597,26 @@ where
     // watcher's first authoritative pass); a withheld claim is retried.
     match (node_ipam, add_gate) {
         (Some(ipam), Some(gate)) => {
-            let claim = degraded_local_claim(&config, &ipam);
+            // F-326 (a): the first claim from a fresh LIST of every Node; a
+            // retry uses the node controller's latest occupancy, rebuilt
+            // from its fully synced store after every event batch.
+            let listed = Box::pin(refresh_for_local_claim(&config, &loopback, &ipam)).await;
+            let claim = match listed {
+                Ok(LocalNodeClaim::Proceed) => degraded_local_claim(&config, &ipam),
+                Ok(LocalNodeClaim::Withheld) => None,
+                Err(e) => {
+                    log::error(
+                        "node-ipam",
+                        "pod_cidr_claim_failed",
+                        format!(
+                            "node={} error={} (retried)",
+                            log::quote_value(&config.node_name),
+                            log::quote_value(&e.to_string())
+                        ),
+                    );
+                    None
+                }
+            };
             tasks.push(tokio::spawn(Box::pin(run_embedded_network_reclaiming(
                 config.clone(),
                 loopback.clone(),
@@ -4882,6 +4927,67 @@ where
     ))))
 }
 
+/// What [`refresh_for_local_claim`] decided for the local kubelet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalNodeClaim {
+    /// Claim a block and start the kubelet.
+    Proceed,
+    /// F-326 D5: the stored local Node is inconsistent: no kubelet, no
+    /// local pod network until it is repaired and the server restarted.
+    Withheld,
+}
+
+/// F-326 (a): rebuilds the IPAM occupancy from one fresh LIST of every Node
+/// right before the local claim ([`SharedIpam::refresh`]). F-326 D5: when
+/// the stored local Node's `spec.podCIDR` and `spec.podCIDRs[0]` disagree,
+/// the local kubelet stays refused and the local pod network withheld (our
+/// default CNI config removed, so no pod gets an address from either
+/// range); the node controller reports `PodCIDRInconsistent` on the Node,
+/// and the log line names the repair. Everything else keeps running.
+///
+/// # Errors
+/// The LIST failed, or removing the default CNI config failed (fail
+/// closed).
+async fn refresh_for_local_claim<C: RkClient>(
+    config: &ServerConfig,
+    client: &C,
+    ipam: &SharedIpam,
+) -> Result<LocalNodeClaim, ServerError> {
+    // The node controller's own least-privilege identity (it LISTs Nodes
+    // for every allocation): the controller-manager's RBAC may have been
+    // revoked by an admin, and startup must not depend on it.
+    let ctx = RequestContext::new(node_controller_identity())
+        .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
+    let nodes = Box::pin(ipam.refresh(client, &ctx))
+        .await
+        .map_err(|e| err_server(format!("list Nodes for the local pod CIDR claim: {e}")))?;
+    let inconsistent = nodes
+        .iter()
+        .find(|n| n.metadata.name == config.node_name)
+        .and_then(|n| crate::node_ipam::node_primary_pod_cidr(n).err());
+    let Some((scalar, first)) = inconsistent else {
+        return Ok(LocalNodeClaim::Proceed);
+    };
+    let repair = ipam
+        .with(|a| a.claim_problem(&config.node_name))
+        .unwrap_or_default();
+    let removed = crate::default_cni::remove_owned(&crate::default_cni::conf_dir(&config.data_dir));
+    log::error(
+        "node-ipam",
+        "local_pod_cidr_inconsistent",
+        format!(
+            "node={} pod_cidr={} pod_cidrs0={} kubelet=withheld pod_network=withheld \
+             default_cni_removed={} repair={}",
+            log::quote_value(&config.node_name),
+            log::quote_value(scalar),
+            log::quote_value(first),
+            log::quote_value(&format!("{removed:?}")),
+            log::quote_value(&repair),
+        ),
+    );
+    removed.map(|_removed| LocalNodeClaim::Withheld)
+}
+
 /// F-158: the degraded bring-up's local claim, through the same ownership
 /// check as healthy startup ([`quiesce_invalid_local_claim`]) but never
 /// fatal (startup already returned): no free block, an invalid claim or a
@@ -5812,6 +5918,7 @@ mod local_claim_quiesce_tests {
         let peer = |name: &str, cidr: &str| PeerNode {
             name: name.to_owned(),
             pod_cidr: cidr.to_owned(),
+            claims: crate::node_ipam::ipv4_network(cidr).into_iter().collect(),
             internal_ip: None,
             vtep_mac: None,
             backend: None,
