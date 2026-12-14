@@ -1217,17 +1217,14 @@ fn bind_route_socket(
 /// `NLMSG_ERROR` replies, malformed netlink frames, and premature EOF before `NLMSG_DONE`
 /// as `Err` (NEVER silently returning partial or empty routes!).
 ///
-/// Opens its `NETLINK_ROUTE` socket in the CALLING THREAD's network namespace
-/// (R6 P1-2: a namespace-pinned backend's
-/// [`crate::NftBackend::route_socket_opener`] yields sockets in its own).
+/// Opens its `NETLINK_ROUTE` socket in the CALLING THREAD's network namespace.
 pub fn discover_local_route_table() -> Result<LocalRouteTable, NftError> {
     discover_local_route_table_via(new_route_socket)
 }
 
-/// R6 P1-2: like [`discover_local_route_table`], but the raw `NETLINK_ROUTE`
-/// socket comes from `create` (e.g. a `socket()` call bracketed by the
-/// backend's pinned network-namespace checks). Any `create` error (such as a
-/// namespace mismatch) is returned before a request is sent.
+/// Like [`discover_local_route_table`], but the raw `NETLINK_ROUTE` socket
+/// comes from `create`. Any `create` error is returned before a request is
+/// sent.
 pub(crate) fn discover_local_route_table_via(
     create: impl FnOnce() -> Result<OwnedFd, NftError>,
 ) -> Result<LocalRouteTable, NftError> {

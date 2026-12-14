@@ -685,8 +685,11 @@ fn select_policy_endpoints(
 }
 
 fn collect_unique_local_ips(buckets: &EndpointBuckets) -> BTreeSet<IpAddr> {
-    // KEP-1669: `healthCheckNodePort` counts ONLY distinct ready (non-terminating) local
-    // endpoint target IPs so external load balancers drain traffic away from terminating pods.
+    // `healthCheckNodePort` counts the distinct local Ready endpoint IPs, as upstream
+    // (Kubernetes v1.37.3 `pkg/proxy/endpointschangetracker.go:270-298`
+    // `getLocalReadyEndpointIPs`: `IsReady() && IsLocal()`, squashed by IP). A Ready
+    // terminating endpoint counts (RC16FC-07-R12-2); a node with only not-Ready
+    // (serving terminating) local endpoints reports none, so load balancers drain it.
     buckets.primary_local.iter().map(|ep| ep.ip).collect()
 }
 

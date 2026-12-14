@@ -368,10 +368,12 @@ pub struct ServicePortRule {
     /// Never a new-connection target by itself. Only UDP rules carry it (only
     /// UDP flows are reconciled, as upstream); empty for TCP and SCTP.
     pub serving_endpoints: Vec<BackendEndpoint>,
-    /// Distinct ready (non-terminating) node-local endpoint IPs serving this ServicePort.
+    /// Distinct local Ready endpoint IPs of this ServicePort (`IsReady() && IsLocal()`,
+    /// upstream `endpointschangetracker.go:270-298`; a Ready terminating endpoint counts).
     pub local_ready_ips: BTreeSet<IpAddr>,
-    /// Service-wide count of distinct ready (non-terminating) node-local endpoint IPs for this
-    /// Service and IP family (used for `healthCheckNodePort` and diagnostics).
+    /// Service-wide count of distinct local Ready endpoint IPs for this Service and IP
+    /// family, as upstream `LocalReadyEndpoints` (used for `healthCheckNodePort` and
+    /// diagnostics).
     pub local_endpoint_count: usize,
 }
 
