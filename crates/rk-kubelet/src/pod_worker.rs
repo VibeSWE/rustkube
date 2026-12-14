@@ -4889,6 +4889,10 @@ impl<E: KubeletEnv> Worker<E> {
         let wiped = self.total_loss(&journal, &groups)
             && !is_terminal_phase(&pod.status.phase)
             && !is_terminal_phase(crate::status::phase_over_empty_runtime(&pod));
+        // DO NOT LAND (negative control): a wipe drops the retained history.
+        if wiped {
+            journal.clear();
+        }
         let s = &pod.status;
         let published = s
             .init_container_statuses
@@ -4982,7 +4986,9 @@ impl<E: KubeletEnv> Worker<E> {
         journal: &BTreeMap<String, Entry>,
         groups: &HashMap<String, Incarnations>,
     ) -> bool {
-        self.sh.prior_ckpt.empty_at_open() && journal.is_empty() && groups.is_empty()
+        // DO NOT LAND (negative control): every pod is classified wiped.
+        let _ = (journal, groups);
+        true
     }
 
     /// F-340 full wipe ([`Self::total_loss`]): one Warning naming the
