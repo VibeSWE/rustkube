@@ -13,7 +13,6 @@ use crate::compile::{
     SchemaType,
 };
 use crate::error::{ErrorList, ValidationErrorKind};
-use crate::formats;
 use crate::props::ListType;
 
 const MAX_VALIDATE_DEPTH: usize = 128;
@@ -528,31 +527,38 @@ impl ValidateCtx<'_> {
             if self.raw {
                 self.check_openapi_string_format(sn, fmt, s);
             } else {
-                self.check_string_format(fmt, s);
+                self.check_string_format(sn, fmt, s);
             }
         }
     }
 
-    /// kube-openapi `formatValidator` (`validate/formats.go:38-67`): a string
-    /// with a format of the registry that does not parse is
-    /// `errors.InvalidType(path, in, format, value)`.
+    /// kube-openapi `formatValidator` (`validate/formats.go:35-75`) over the
+    /// raw format: a string value with a format of the strfmt registry
+    /// ([`FormatKind::parse`], whatever the node's type) that does not parse
+    /// is `errors.InvalidType(path, in, format, value)`.
     fn check_openapi_string_format(&mut self, sn: &SchemaNode, fmt: FormatKind, s: &str) {
-        let (ok, _) = string_format_ok(fmt, s);
-        if !ok {
+        if !fmt.accepts(s) {
             let name = self.schema.format_name(sn).to_owned();
             self.push_invalid_type(&name, s);
         }
     }
 
-    fn check_string_format(&mut self, fmt: FormatKind, s: &str) {
-        let (ok, fmt_name) = string_format_ok(fmt, s);
-        if !ok {
-            self.errs.push_parts(
-                ValidationErrorKind::Invalid,
-                self.path.clone(),
-                format!("Invalid value: {s:?}: must match format {fmt_name:?}"),
-            );
+    /// kube-openapi `formatValidator` (`validate/formats.go:35-75`): a format
+    /// upstream keeps (see [`crate::formats`]) is checked on string values,
+    /// failing with `<path> in body must be of type <format>: "<value>"`.
+    fn check_string_format(&mut self, sn: &SchemaNode, fmt: FormatKind, s: &str) {
+        if fmt.accepts(s) {
+            return;
         }
+        let name = self.schema.format_name(sn);
+        self.errs.push_parts(
+            ValidationErrorKind::Invalid,
+            self.path.clone(),
+            format!(
+                "Invalid value: {s:?}: {} in body must be of type {name}: {s:?}",
+                self.path
+            ),
+        );
     }
 
     fn check_array(
@@ -1557,50 +1563,6 @@ fn hash_map_key_tuple(
         }
     }
     hasher.finish()
-}
-
-/// Whether `s` meets the string format `fmt` of the strfmt registry, and
-/// the format's name.
-fn string_format_ok(fmt: FormatKind, s: &str) -> (bool, &'static str) {
-    match fmt {
-        FormatKind::Byte => (formats::is_base64(s), "byte"),
-        FormatKind::Date => (formats::is_date(s), "date"),
-        FormatKind::DateTime => (formats::is_date_time(s), "date-time"),
-        FormatKind::Uuid => (formats::is_uuid(s), "uuid"),
-        FormatKind::Uuid3 => (formats::is_uuid3(s), "uuid3"),
-        FormatKind::Uuid4 => (formats::is_uuid4(s), "uuid4"),
-        FormatKind::Uuid5 => (formats::is_uuid5(s), "uuid5"),
-        FormatKind::Ipv4 => (
-            formats::sloppy_parse_ip(s.as_bytes()) && s.contains('.'),
-            "ipv4",
-        ),
-        FormatKind::Ipv6 => (
-            formats::std_parse_ip(s.as_bytes()) && s.contains(':'),
-            "ipv6",
-        ),
-        FormatKind::Cidr => (formats::sloppy_parse_cidr(s.as_bytes()), "cidr"),
-        FormatKind::Mac => (formats::is_mac(s.as_bytes()), "mac"),
-        FormatKind::Uri => (formats::is_request_uri(s), "uri"),
-        FormatKind::Email => (formats::is_email(s), "email"),
-        FormatKind::Duration => (formats::is_duration(s), "duration"),
-        FormatKind::BsonObjectId => (formats::is_bson_object_id(s), "bsonobjectid"),
-        FormatKind::Hostname => (formats::is_hostname(s), "hostname"),
-        FormatKind::Isbn => (formats::is_isbn10(s) || formats::is_isbn13(s), "isbn"),
-        FormatKind::Isbn10 => (formats::is_isbn10(s), "isbn10"),
-        FormatKind::Isbn13 => (formats::is_isbn13(s), "isbn13"),
-        FormatKind::CreditCard => (formats::is_credit_card(s), "creditcard"),
-        FormatKind::Ssn => (formats::is_ssn(s), "ssn"),
-        FormatKind::HexColor => (formats::is_hexcolor(s), "hexcolor"),
-        FormatKind::RgbColor => (formats::is_rgbcolor(s), "rgbcolor"),
-        FormatKind::K8sShortName => (formats::is_short_name(s), "k8s-short-name"),
-        FormatKind::K8sLongName => (formats::is_long_name(s), "k8s-long-name"),
-        FormatKind::Password
-        | FormatKind::Other
-        | FormatKind::Int32
-        | FormatKind::Int64
-        | FormatKind::Float
-        | FormatKind::Double => (true, ""),
-    }
 }
 
 fn is_valid_api_version(s: &str) -> bool {
