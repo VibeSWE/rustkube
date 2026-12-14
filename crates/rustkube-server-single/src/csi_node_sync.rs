@@ -23,7 +23,12 @@
 //!   `PatchNodeStatus` sends), a `CSINode` `PUT`, `POST` or `DELETE`. A
 //!   conflict re-reads and recomputes; a delayed write can only land if
 //!   nothing changed since its read, and whatever it leaves behind that
-//!   the registry does not want is repaired by the next pass.
+//!   the registry does not want, from this process or any earlier one, is
+//!   repaired by the next pass after it is observed (F-321 r8: no write is
+//!   prevented, every stale one is repaired). A pass removes first
+//!   (`CSINode` entries, then `nodeID`s) and adds second (`nodeID`s and
+//!   labels, then `CSINode` entries), upstream's uninstall and install
+//!   orders.
 //! * **Upstream semantics.** A topology label the `Node` carries with
 //!   another value is a collision: nothing of that driver is written (a
 //!   registration fails, as upstream's), never an overwrite. Labels are
@@ -38,11 +43,12 @@
 //!   removal, then an addition (two writes).
 //! * **Start-up fence.** Until the watcher's initial socket scan completed
 //!   ([`CsiPluginRegistry::initial_scan_complete`](rk_csi_node::CsiPluginRegistry::initial_scan_complete),
-//!   an event, not a timer), a pass never prunes a name the registry does
-//!   not list (live plugins re-register first), except one this process
-//!   positively knows is absent; registrations in hand, the built-in entry
-//!   and a confirmed earlier `CSINode` are written as usual (F-321 r7,
-//!   R6-1: [`Desired::prune`]).
+//!   an event, not a timer; a failed enumeration is retried until it
+//!   succeeds), a pass never prunes a name this process never resolved
+//!   (live plugins re-register first); whatever it resolved and the
+//!   registry no longer lists, registrations in hand, the built-in entry
+//!   and a confirmed earlier `CSINode` are written as usual (F-321 r8, D4:
+//!   [`Desired::prune`]).
 //! * **`CSINode` owner.** Only a `CSINode` owned by the current `Node`
 //!   (owner reference UID = the `Node`'s UID) is reconciled; one owned by
 //!   an earlier incarnation of the `Node` is deleted (UID + RV
@@ -168,19 +174,23 @@ pub struct Desired {
     /// Whether entries of drivers the registry does not list are removed:
     /// the watcher's initial scan completed (the start-up fence).
     ///
-    /// F-321 r7 (R6-1), the scan fence gates ONLY that pruning of names
-    /// absent from the registry. Before the scan completed, writes a
+    /// F-321 r8 (D4), the scan fence gates ONLY the pruning of names this
+    /// process never resolved (a previous process's drivers whose sockets
+    /// were not scanned yet). Before the scan completed, writes a
     /// registration in hand drives (its additions and updates, and the
     /// removal of that same driver's immutable predecessor), the built-in
     /// entry's publication or removal from the known built-in driver state,
-    /// and the deletion of a `CSINode` confirmed to belong to an earlier
-    /// `Node` (re-read: [`csi_node_owner`]) all run, as on the upstream
-    /// kubelet; a name this process positively knows is absent
-    /// ([`Desired::absent`]) is pruned too.
+    /// the deletion of a `CSINode` confirmed to belong to an earlier `Node`
+    /// (re-read: [`csi_node_owner`]), and the removal of every name this
+    /// process resolved that the registry no longer lists
+    /// ([`Desired::absent`]: refused, rolled back after a failed
+    /// `NotifyRegistrationStatus`, deregistered) all run, as on the
+    /// upstream kubelet.
     pub prune: bool,
-    /// Names this process positively knows are absent, prunable before the
-    /// start-up fence: a candidate it rejected, or whose registration
-    /// failed partway or expired (never one the registry lists).
+    /// Before the start-up fence: the names this process resolved (a
+    /// registration it handled, whatever its outcome, or a name the registry
+    /// listed) that the desired state does not list; prunable. Empty once
+    /// the fence opened (the set is dropped with it).
     pub absent: BTreeSet<String>,
     /// The registry generation this state was computed from (F-321 r7,
     /// R6-6: work planned from an older generation is dropped).
@@ -845,7 +855,6 @@ fn new_csi_node(node: &Node, drivers: Vec<CSINodeDriver>) -> CSINode {
     }
 }
 
-mod fence;
 pub mod reconcile;
 
 #[cfg(test)]
