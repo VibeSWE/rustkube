@@ -216,10 +216,12 @@ fn secret_doc() -> Value {
 }
 
 fn list(items: Vec<Value>, meta: Value) -> Vec<u8> {
-    serde_json::to_vec(
-        &json!({"apiVersion": "v1", "kind": "List", "metadata": meta, "items": items}),
-    )
-    .unwrap()
+    let mut o = serde_json::Map::new();
+    o.insert("apiVersion".to_owned(), json!("v1"));
+    o.insert("kind".to_owned(), json!("List"));
+    o.insert("metadata".to_owned(), meta);
+    o.insert("items".to_owned(), Value::Array(items));
+    serde_json::to_vec(&Value::Object(o)).unwrap()
 }
 
 /// RC16FA-04: an unfinished List page, a stream without any document or object and a

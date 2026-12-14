@@ -16,13 +16,20 @@ use serde_json::{Value, json};
 
 use super::{cm_doc, import, list, ns_doc, s, secret_doc, test_dir, write_fixture};
 
-/// Every file (with its bytes) and directory under `dir`, by relative path.
-fn tree(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
-    fn walk(base: &Path, d: &Path, out: &mut BTreeMap<String, Option<Vec<u8>>>) {
+/// Relative path → file bytes (`None` for a directory).
+type Tree = BTreeMap<String, Option<Vec<u8>>>;
+
+/// Every file (with its bytes) and directory under `dir`, by relative path — except
+/// the server's empty `.init.lock` (a lock file, taken before the restore gate).
+fn tree(dir: &Path) -> Tree {
+    fn walk(base: &Path, d: &Path, out: &mut Tree) {
         let Ok(rd) = fs::read_dir(d) else { return };
         for e in rd.flatten() {
             let p = e.path();
             let rel = p.strip_prefix(base).unwrap().display().to_string();
+            if rel == ".init.lock" {
+                continue;
+            }
             if p.is_dir() {
                 out.insert(rel, None);
                 walk(base, &p, out);
@@ -104,12 +111,7 @@ async fn first_boot_verifies_the_imported_checkpoint() {
         mutate(&dd);
         (dd.clone(), tree(&dd))
     };
-    let cases: Vec<(
-        &str,
-        std::path::PathBuf,
-        BTreeMap<String, Option<Vec<u8>>>,
-        &str,
-    )> = vec![
+    let cases: Vec<(&str, std::path::PathBuf, Tree, &str)> = vec![
         {
             let (d, t) = refused("removed", &|d| fs::remove_file(checkpoint(d)).unwrap());
             ("removed", d, t, "refusing restored data dir")
