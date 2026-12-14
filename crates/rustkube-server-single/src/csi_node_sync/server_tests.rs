@@ -2572,3 +2572,178 @@ async fn quiet_node(r: &RemoteClient, name: &str) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// F-321-A2-4-R7-3: the registry is rolled back while a pass planned from
+/// the replacement waits for its first `CSINode` read: the pass is
+/// discarded before any write (no `CSINode` `PUT`, no `Node` patch of the
+/// stale plan); both objects keep the restored `x-1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_3_a_a_rollback_before_the_first_write_discards_the_stale_pass() {
+    const X: &str = "x.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, faults, registry, sync) = Box::pin(converged_with_y(dir.path())).await;
+    let r = &remote;
+    let one = registered(X, "x-1", None, &[]);
+    Box::pin(register(&sync, &registry, &one))
+        .await
+        .expect("register x-1");
+    let one = registry.get(X).expect("x-1 registered");
+    let two = Arc::new(registered(X, "x-2", None, &[]));
+    let _prev = registry.register_arc(Arc::clone(&two));
+    let (updates, patches) = (faults.updates(), faults.node_patches());
+    faults.get_barrier.store(true, Ordering::SeqCst);
+    let pass = tokio::spawn({
+        let sync = sync.clone();
+        async move { Box::pin(sync.pass()).await.len() }
+    });
+    tokio::time::timeout(Duration::from_secs(5), faults.barrier_arrived.notified())
+        .await
+        .expect("the pass's first CSINode read is held");
+    assert!(registry.rollback(&two, Some(one)));
+    faults.barrier_release.notify_one();
+    let _failures = pass.await.unwrap();
+    assert_eq!(
+        faults.updates(),
+        updates,
+        "no CSINode write of the stale plan"
+    );
+    assert_eq!(
+        faults.node_patches(),
+        patches,
+        "no Node write of the stale plan"
+    );
+    assert_eq!(
+        node_ids(&node(r).await.unwrap()).get(X).map(String::as_str),
+        Some("x-1")
+    );
+    assert_eq!(
+        find(&csi_node(r).await.unwrap(), X).map(|d| d.node_id),
+        Some("x-1".to_owned())
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-A2-4-R7-4: before the initial scan, a registration the hook
+/// published whose `NotifyRegistrationStatus` then fails (the watcher rolls
+/// it back; upstream deregisters) is unpublished from both objects by the
+/// next passes; a driver not scanned yet stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_4_a_a_failed_notification_unpublishes_before_the_scan() {
+    Box::pin(pre_scan_withdrawal_unpublishes(false)).await;
+}
+
+/// F-321-A2-4-R7-4: likewise for a registration deregistered (its socket
+/// removed) before the initial scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_4_b_a_pre_scan_deregistration_unpublishes() {
+    Box::pin(pre_scan_withdrawal_unpublishes(true)).await;
+}
+
+async fn pre_scan_withdrawal_unpublishes(deregister: bool) {
+    const X: &str = "x.csi.example.com";
+    const Z: &str = "z.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    Box::pin(replace_with(r, Z, "z-1")).await;
+    let (_faults, registry, sync) = racing_sync(&handle);
+    let x = Arc::new(registered(X, "x-1", None, &[]));
+    sync.before_commit(Arc::clone(&x))
+        .await
+        .expect("x published");
+    let replaced = registry.register_arc(Arc::clone(&x));
+    if deregister {
+        assert!(registry.deregister(X, None));
+    } else {
+        assert!(registry.rollback(&x, replaced));
+    }
+    pass_ok(&sync).await;
+    pass_ok(&sync).await;
+    let c = csi_node(r).await.unwrap();
+    assert!(!names(&c).contains(X), "x unpublished from the CSINode");
+    assert!(names(&c).contains(Z), "the unscanned z stays");
+    let ids = node_ids(&node(r).await.unwrap());
+    assert!(!ids.contains_key(X), "x's nodeID removed");
+    assert_eq!(ids.get(Z).map(String::as_str), Some("z-1"));
+    assert!(!registry.initial_scan_complete());
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-A2-4-R7-5: a `Node` at the exact annotation budget (256 KiB of
+/// keys and values) holding only a stale `nodeID`: the pass's first `Node`
+/// write is the shrinking removal (no `422`); the padding stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_5_a_a_full_annotation_budget_still_prunes_a_stale_id() {
+    const OTHER: &str = "csi-full-budget-node";
+    const PAD: &str = "example.com/pad";
+    const IDS: &str = r#"{"x.csi.example.com":"x-1"}"#;
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server_with(dir.path(), true)).await;
+    let r = &remote;
+    let pad = "p".repeat(262_144 - NODE_ID_KEY.len() - IDS.len() - PAD.len());
+    r.create_typed(
+        &admin(),
+        &Kube::new(Node {
+            metadata: rk_api_meta::ObjectMeta {
+                name: OTHER.to_owned(),
+                annotations: Some(BTreeMap::from([
+                    (NODE_ID_KEY.to_owned(), IDS.to_owned()),
+                    (PAD.to_owned(), pad.clone()),
+                ])),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            ..Node::default()
+        }),
+        &CreateOptions::default(),
+    )
+    .await
+    .expect("create the full Node");
+    let (_faults, registry, sync) = racing_sync_for(&handle, OTHER);
+    registry.mark_initial_scan_complete();
+    pass_ok(&sync).await;
+    pass_ok(&sync).await;
+    let n = node_named(r, OTHER).await.unwrap();
+    assert!(node_ids(&n).is_empty(), "the stale nodeID is pruned");
+    assert_eq!(
+        n.metadata.annotations.as_ref().and_then(|a| a.get(PAD)),
+        Some(&pad),
+        "the padding stays"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321 r8: a stale write changing the value of a topology label a
+/// registered driver claims is restored by the next pass; a label removed
+/// meanwhile stays removed (F-321-A2-2) and a key no registered driver
+/// claims is left as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_a_changed_topology_value_of_a_registered_driver_is_restored() {
+    const X: &str = "x.csi.example.com";
+    const ZONE: &str = "topology.example.com/zone";
+    const RACK: &str = "topology.example.com/rack";
+    const UNCLAIMED: &str = "example.com/unclaimed";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, faults, registry, sync) = Box::pin(converged_with_y(dir.path())).await;
+    let r = &remote;
+    let x = registered(X, "x-1", None, &[(ZONE, "z1"), (RACK, "r1")]);
+    Box::pin(register(&sync, &registry, &x))
+        .await
+        .expect("register x");
+    admin_patch_node(
+        r,
+        serde_json::json!({"metadata": {"labels": {ZONE: "z2", RACK: null, UNCLAIMED: "u2"}}}),
+    )
+    .await;
+    let patches = faults.node_patches();
+    pass_ok(&sync).await;
+    let n = node(r).await.unwrap();
+    assert_eq!(label(&n, ZONE).as_deref(), Some("z1"), "restored");
+    assert_eq!(label(&n, RACK), None, "a removed label stays removed");
+    assert_eq!(label(&n, UNCLAIMED).as_deref(), Some("u2"), "left alone");
+    assert_eq!(faults.node_patches(), patches + 1, "one Node write");
+
+    handle.shutdown().await.unwrap();
+}
