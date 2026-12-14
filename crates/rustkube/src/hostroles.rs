@@ -52,8 +52,10 @@ pub struct UnitState {
     /// The raw `LoadState` (`loaded`, `not-found`, `bad-setting`, `error`,
     /// `masked`, …; empty when unknown).
     pub load_state: String,
-    /// `ActiveState` is `active`, `activating`, `reloading` or
-    /// `deactivating` (processes may run).
+    /// Processes may run: `ActiveState` is anything but `inactive` or
+    /// `failed` (`active`, `activating`, `reloading`, `deactivating`,
+    /// `refreshing`, `maintenance` …), or `MainPID` is not 0 (F-324 R8-1:
+    /// a main process is evidence whatever the load state).
     pub active: bool,
     /// F-324 R7-3 (U2): the raw `ActiveState`.
     pub active_state: String,
@@ -182,10 +184,7 @@ pub fn parse_show(text: &str, names: &[&str]) -> Vec<UnitState> {
                     u.loaded = v == "loaded";
                     v.clone_into(&mut u.load_state);
                 }
-                "ActiveState" => {
-                    u.active = matches!(v, "active" | "activating" | "reloading" | "deactivating");
-                    v.clone_into(&mut u.active_state);
-                }
+                "ActiveState" => v.clone_into(&mut u.active_state),
                 "SubState" => v.clone_into(&mut u.sub_state),
                 "FragmentPath" if !v.is_empty() => u.fragment = Some(PathBuf::from(v)),
                 "DropInPaths" => u.dropins = v.split_whitespace().map(PathBuf::from).collect(),
@@ -196,15 +195,76 @@ pub fn parse_show(text: &str, names: &[&str]) -> Vec<UnitState> {
                 _ => {}
             }
         }
+        u.active =
+            !matches!(u.active_state.as_str(), "" | "inactive" | "failed") || u.main_pid.is_some();
         out.push(u);
     }
     out
 }
 
-/// Every RustKube unit from systemd.
+/// The properties every unit's block must carry for [`check_show`].
+const SHOW_REQUIRED: [&str; 5] = ["Id", "LoadState", "ActiveState", "SubState", "MainPID"];
+
+/// F-324 R8-1: [`parse_show`] for `names` after checking the raw response
+/// for EVERY requested unit, before anything filters it: one block per
+/// name, in order, each with the unit's own `Id` and a value for each of
+/// `Id`, `LoadState`, `ActiveState`, `SubState` and a numeric `MainPID`.
+/// A main process or a transitional state then counts as evidence even
+/// without a loaded unit file ([`UnitState::active`]).
 ///
 /// # Errors
-/// `systemctl` failed.
+/// An incomplete or inconsistent response (what is missing, for which
+/// unit): a unit that cannot be read is never taken for absent.
+pub fn check_show(text: &str, names: &[&str]) -> Result<Vec<UnitState>, String> {
+    let blocks: Vec<&str> = text
+        .split("\n\n")
+        .filter(|b| !b.trim().is_empty())
+        .collect();
+    let incomplete = |why: String| {
+        format!(
+            "systemctl show gave an incomplete answer ({why}): the units' state is unknown, so \
+             nothing was changed; rerun once systemd answers (`systemctl show -p \
+             {SHOW_PROPERTIES} {}`)",
+            names.join(" ")
+        )
+    };
+    if blocks.len() != names.len() {
+        return Err(incomplete(format!(
+            "{} blocks for {} units",
+            blocks.len(),
+            names.len()
+        )));
+    }
+    for (block, name) in blocks.iter().zip(names) {
+        let get = |k: &str| {
+            block
+                .lines()
+                .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+                .map(str::trim)
+        };
+        for k in SHOW_REQUIRED {
+            if get(k).is_none_or(str::is_empty) {
+                return Err(incomplete(format!("{name}: no {k}")));
+            }
+        }
+        if get("Id") != Some(*name) {
+            return Err(incomplete(format!(
+                "Id={} where {name} was asked",
+                get("Id").unwrap_or_default()
+            )));
+        }
+        if get("MainPID").and_then(|p| p.parse::<u32>().ok()).is_none() {
+            return Err(incomplete(format!("{name}: MainPID is not a number")));
+        }
+    }
+    Ok(parse_show(&blocks.join("\n\n"), names))
+}
+
+/// Every RustKube unit from systemd ([`check_show`]: every unit's answer
+/// complete).
+///
+/// # Errors
+/// `systemctl` failed, or its answer is incomplete.
 pub fn query_units() -> Result<Vec<UnitState>, String> {
     let o = Command::new("systemctl")
         .args(["show", "--no-pager", "-p", SHOW_PROPERTIES])
@@ -219,7 +279,7 @@ pub fn query_units() -> Result<Vec<UnitState>, String> {
             String::from_utf8_lossy(&o.stderr).trim()
         ));
     }
-    Ok(parse_show(&String::from_utf8_lossy(&o.stdout), &ALL_UNITS))
+    check_show(&String::from_utf8_lossy(&o.stdout), &ALL_UNITS)
 }
 
 /// The RustKube units of `unit_dir` (no systemd: files only, never active).
@@ -285,7 +345,11 @@ pub fn discover(
                 "{} is {} but systemd knows no unit file for it: stop it (`systemctl stop {}`) \
                  or restore its unit file first",
                 u.name,
-                if u.active { "running" } else { "loaded" },
+                if u.active {
+                    "running (or has a main process)"
+                } else {
+                    "loaded"
+                },
                 u.name
             ));
         };
