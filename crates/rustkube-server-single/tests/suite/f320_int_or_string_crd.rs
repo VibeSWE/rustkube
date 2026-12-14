@@ -23,6 +23,16 @@ const CRDS: &str = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
 const VS: &str = "/apis/snapshot.storage.k8s.io/v1/namespaces/default/volumesnapshots";
 
 /// A one-version CRD whose `spec.p` is `prop`.
+/// A `f320.example.com` CRD with `spec` properties `props`.
+fn crd_with_props(plural: &str, kind: &str, props: &Value) -> Value {
+    let mut c = crd_with(plural, &json!({}));
+    c["spec"]["names"]["kind"] = json!(kind);
+    c["spec"]["names"]["listKind"] = json!(format!("{kind}List"));
+    c["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"] =
+        props.clone();
+    c
+}
+
 fn crd_with(plural: &str, prop: &Value) -> Value {
     json!({
         "apiVersion": "apiextensions.k8s.io/v1",
@@ -174,8 +184,9 @@ const LEGACY_GROUP: &str = "f320legacy.example.com";
 fn stored_crd(plural: &str, kind: &str, v1: &Value, v1beta1: &Value) -> Value {
     let names = json!({"plural": plural, "singular": plural.trim_end_matches('s'),
         "kind": kind, "listKind": format!("{kind}List")});
-    let condition = |t: &str, reason: &str| {
-        json!({"type": t, "status": "True", "reason": reason, "message": "",
+    // Converged as the naming controller leaves it, so loading writes nothing.
+    let condition = |t: &str, reason: &str, message: &str| {
+        json!({"type": t, "status": "True", "reason": reason, "message": message,
             "lastTransitionTime": "2026-12-01T00:00:00Z"})
     };
     json!({
@@ -192,8 +203,8 @@ fn stored_crd(plural: &str, kind: &str, v1: &Value, v1beta1: &Value) -> Value {
                 {"name": "v1beta1", "served": false, "storage": false,
                  "schema": {"openAPIV3Schema": v1beta1}}]},
         "status": {"acceptedNames": names, "storedVersions": ["v1"], "conditions": [
-            condition("NamesAccepted", "NoConflicts"),
-            condition("Established", "InitialNamesAccepted")]},
+            condition("NamesAccepted", "NoConflicts", "no conflicts found"),
+            condition("Established", "InitialNamesAccepted", "")]},
     })
 }
 
@@ -609,6 +620,148 @@ async fn f320_r4_int64_default_edit_is_422_with_storage_unchanged() {
     handle.shutdown().await.unwrap();
 }
 
+/// The raw JSON text of `"key":<value>` in `text` (first occurrence).
+fn raw_field(text: &str, key: &str) -> String {
+    let pat = format!("\"{key}\":");
+    let Some(at) = text.find(&pat) else {
+        return String::new();
+    };
+    let rest = &text[at + pat.len()..];
+    let end = rest.find([',', '}']).unwrap_or(rest.len());
+    rest[..end].to_owned()
+}
+
+/// F-320 r5 (audit2 R4-1): schema values compile to what upstream decodes
+/// (`UnmarshalCaseSensitivePreserveInts`: an integer token above `i64::MAX`
+/// is a `float64`), so a PUT editing a default from 9223372036854775808 to
+/// 9223372036854775809 (one `float64`, so the generation stays) and a
+/// singleton enum alike cannot leave a refreshed server and a cold load
+/// with different defaulting or enum results. A CRD created with an integer
+/// default above 2^53 is refused (upstream: not a JSON integer); one stored
+/// that way still serves, and its custom resources get the default then
+/// fail validation, as upstream's do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r5_u64_default_and_enum_edits_compile_alike_on_refresh_and_cold_load() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-u64"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let group = "f320.example.com";
+    let crs = format!("/apis/{group}/v1/namespaces/default/u64s");
+    let props = json!({"p": {"type": "number", "default": 9_223_372_036_854_775_808_u64},
+        "q": {"type": "number", "enum": [9_223_372_036_854_775_808_u64]}});
+    admin
+        .post(CRDS, &crd_with_props("u64s", "U64", &props))
+        .await
+        .expect(201);
+    wait_listable(&admin, &crs).await;
+    let path = format!("{CRDS}/u64s.{group}");
+
+    // What a custom resource gets: the defaulted `p` bytes, and the codes of
+    // `q` writes of both spellings.
+    let seq = std::sync::atomic::AtomicUsize::new(0);
+    let observe = |admin: Https| {
+        let crs = crs.clone();
+        let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        async move {
+            let cr = |name: String, spec: Value| {
+                json!({"apiVersion": format!("{group}/v1"), "kind": "U64",
+                    "metadata": {"name": name}, "spec": spec})
+            };
+            let created = admin
+                .post(&crs, &cr(format!("d{n}"), json!({})))
+                .await
+                .expect(201);
+            let mut codes = Vec::new();
+            for (i, q) in [9_223_372_036_854_775_808_u64, 9_223_372_036_854_775_809_u64]
+                .into_iter()
+                .enumerate()
+            {
+                let reply = admin
+                    .post(&crs, &cr(format!("q{n}-{i}"), json!({"q": q})))
+                    .await;
+                codes.push(reply.code);
+            }
+            (raw_field(&created.text, "p"), codes)
+        }
+    };
+    let before = observe(Https::admin(&handle)).await;
+
+    let mut obj = admin.get(&path).await.expect(200).json;
+    let generation = obj["metadata"]["generation"].clone();
+    let spec_props = &mut obj["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+        ["properties"];
+    spec_props["p"]["default"] = json!(9_223_372_036_854_775_809_u64);
+    spec_props["q"]["enum"] = json!([9_223_372_036_854_775_809_u64]);
+    let put = admin.put(&path, &obj).await.expect(200);
+    assert_eq!(
+        put.json["metadata"]["generation"], generation,
+        "one float64 for upstream: the spec is unchanged"
+    );
+    assert!(
+        put.text.contains("9223372036854775809"),
+        "raw bytes kept: {}",
+        put.text
+    );
+    // The live server: its next write refreshes onto the new revision (the
+    // watch refresh or the write-fence retry, both `refresh_compiled`).
+    let refreshed = observe(Https::admin(&handle)).await;
+
+    // A cold load of the same revision.
+    handle.shutdown().await.unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-u64"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    wait_listable(&admin, &crs).await;
+    let cold = observe(Https::admin(&handle)).await;
+    assert_eq!(
+        cold, refreshed,
+        "a cold load and a refreshed server compile the same revision alike"
+    );
+    assert_eq!(refreshed, before, "and like the original spelling");
+    // Go value: float64 2^63 (no longer the exact u64 9223372036854775808).
+    // Its bytes differ from Go's `9223372036854776000` only by the response
+    // encoder (F-347). The `q` codes follow F-348 (the write's own 2^63 + 1
+    // stays a u64 here).
+    assert_eq!(
+        before.0.parse::<f64>().ok(),
+        Some(9_223_372_036_854_775_808.0),
+        "{before:?}"
+    );
+    assert!(
+        before.0.contains(['.', 'e']) || before.0.ends_with("776000"),
+        "a float64 spelling: {before:?}"
+    );
+    assert_eq!(before.1, [201, 422], "{before:?}");
+
+    // Integer typed: a create is refused (2^63 is no JSON integer upstream);
+    // a stored one still serves and its resources fail value validation.
+    let int_props = json!({"p": {"type": "integer", "default": 9_223_372_036_854_775_808_u64}});
+    let reply = admin
+        .post(CRDS, &crd_with_props("u64ints", "U64Int", &int_props))
+        .await;
+    assert_eq!(reply.code, 422, "{}", reply.text);
+    let int_schema = json!({"type": "object", "properties": {"spec": {"type": "object",
+        "properties": int_props}}});
+    let stored = stored_crd("u64ints", "U64Int", &int_schema, &valid_schema());
+    seed(
+        &handle,
+        &format!("u64ints.{LEGACY_GROUP}"),
+        storage_bytes(&stored),
+    )
+    .await;
+    let int_crs = format!("/apis/{LEGACY_GROUP}/v1/namespaces/default/u64ints");
+    wait_listable(&admin, &int_crs).await;
+    let cr = json!({"apiVersion": format!("{LEGACY_GROUP}/v1"), "kind": "U64Int",
+        "metadata": {"name": "i0"}, "spec": {}});
+    let reply = admin.post(&int_crs, &cr).await;
+    assert_eq!(reply.code, 422, "{}", reply.text);
+    assert!(reply.text.contains("spec.p"), "{}", reply.text);
+    handle.shutdown().await.unwrap();
+}
+
 /// F-320 r3 (audit2 R2-2): `properties.metadata` at a nested value-validation
 /// node is 422 on create and on a schema edit, with nothing stored (upstream
 /// `schema/validation.go:285-290,366-369`). Legal sibling constraints on the
@@ -701,18 +854,14 @@ async fn f320_r3_persisted_field_rule_with_allof_rule() {
     let rc16 = stored_crd("ordinaryrules", "OrdinaryRule", &ordinary, &valid_schema());
     let never = stored_crd("wrapperrules", "WrapperRule", &wrapper, &valid_schema());
     let deep = stored_crd("deeperrules", "DeeperRule", &deeper, &valid_schema());
-    seed(
-        &handle,
-        &format!("deeperrules.{LEGACY_GROUP}"),
-        storage_bytes(&deep),
-    )
-    .await;
-    seed(
-        &handle,
-        &format!("wrapperrules.{LEGACY_GROUP}"),
-        storage_bytes(&never),
-    )
-    .await;
+    let log_mark = rustkube_server_single::log::cursor();
+    let refused = [
+        ("deeperrules", storage_bytes(&deep), "forbidden inside"),
+        ("wrapperrules", storage_bytes(&never), "pair wrapper"),
+    ];
+    for (plural, bytes, _) in &refused {
+        seed(&handle, &format!("{plural}.{LEGACY_GROUP}"), bytes.clone()).await;
+    }
     seed(
         &handle,
         &format!("ordinaryrules.{LEGACY_GROUP}"),
@@ -771,5 +920,63 @@ async fn f320_r3_persisted_field_rule_with_allof_rule() {
         p["allOf"][0]["allOf"][0]["x-kubernetes-validations"][0]["rule"],
         "false"
     );
+
+    // R4-3: each refusal is reported once, with the compile error, as a WARN
+    // log line and a Warning Event on the CRD; the stored CRD (seeded with
+    // converged status) is never written: same bytes, same mod revision.
+    for (plural, bytes, needle) in &refused {
+        let name = format!("{plural}.{LEGACY_GROUP}");
+        let key = format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{name}");
+        let entry = handle
+            .store()
+            .get(key.as_bytes(), None)
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(
+            entry.value.as_ref(),
+            bytes.as_slice(),
+            "{name}: stored bytes"
+        );
+        let event_path = format!(
+            "/api/v1/namespaces/default/events/{name}.rk-not-served-{}",
+            entry.mod_rev.0
+        );
+        let (a, ev_ref) = (&admin, event_path.as_str());
+        wait_until(&format!("{name} not-served event"), move || async move {
+            a.get(ev_ref).await.code == 200
+        })
+        .await;
+        let ev = admin.get(&event_path).await.expect(200).json;
+        assert_eq!(ev["type"], "Warning", "{ev}");
+        assert_eq!(ev["reason"], rk_apiserver::REASON_NOT_SERVED, "{ev}");
+        assert_eq!(ev["involvedObject"]["kind"], "CustomResourceDefinition");
+        assert_eq!(ev["involvedObject"]["name"], name.as_str());
+        let message = ev["message"].as_str().unwrap_or_default();
+        assert!(message.contains(needle), "{name}: {message}");
+        let logged = rustkube_server_single::log::entries_since(log_mark)
+            .into_iter()
+            .filter(|e| {
+                e.component == "crd-controller"
+                    && e.event == "crd_not_served"
+                    && e.detail.contains(name.as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(logged.len(), 1, "{name}: one WARN line: {logged:?}");
+        assert!(logged[0].detail.contains(needle), "{:?}", logged[0]);
+        let after = handle
+            .store()
+            .get(key.as_bytes(), None)
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(
+            (after.mod_rev, after.value.as_ref()),
+            (entry.mod_rev, bytes.as_slice()),
+            "{name}: the refused CRD is never written"
+        );
+    }
     handle.shutdown().await.unwrap();
 }
