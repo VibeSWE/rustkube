@@ -32,6 +32,7 @@
 pub mod applier;
 pub mod backend;
 pub mod conntrack;
+pub mod dispatch;
 pub mod error;
 pub mod fwmark;
 pub mod ownership;
@@ -60,6 +61,7 @@ pub use conntrack::{
     encode_ct_dump_request, parse_ct_dump_datagram, parse_rtm_getroute_datagram,
     parse_rtm_getroute_entries_datagram, parse_rtm_getroute_table_datagram,
 };
+pub use dispatch::{Dispatch, DropReason, LocalAddrs, NodePortGuard, Outcome, Packet, dispatch};
 pub use error::{
     ERRNO_EACCES, ERRNO_EAFNOSUPPORT, ERRNO_EAGAIN, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_EINVAL,
     ERRNO_ENOENT, ERRNO_EOPNOTSUPP, ERRNO_EPERM, ERRNO_EPROTONOSUPPORT, ERRNO_ERESTART, NftError,

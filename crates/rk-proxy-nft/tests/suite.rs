@@ -26,6 +26,9 @@ use rk_proxy_nft::{
     parse_batch_ack, parse_batch_commit_reply, parse_genid_reply, parse_genid_reply_for_pid,
 };
 
+#[path = "suite/nft_eval.rs"]
+mod nft_eval;
+
 /// R5 P1-2: a restarted (or same-owner restoring) applier must adopt the
 /// owner marker of the live table it resumes — any other pre-existing table
 /// is refused as foreign.
