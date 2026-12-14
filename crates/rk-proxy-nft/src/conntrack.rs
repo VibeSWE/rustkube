@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rk_proxy_model::{IpCidr, Ipv4Cidr, Ipv6Cidr, Protocol, TailscaleConfig};
+use rk_proxy_model::{IpCidr, Ipv4Cidr, Ipv6Cidr, Protocol};
 use rustix::fd::OwnedFd;
 use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::sockopt::{self, Timeout};
@@ -1011,14 +1011,8 @@ fn encode_ct_tuple(tuple: &CtTuple) -> Result<Vec<u8>, NftError> {
     Ok(out)
 }
 
-// `NETLINK_ROUTE` `RTM_GETADDR` / `RTM_GETROUTE` constants
-// (`uapi/linux/rtnetlink.h`, `uapi/linux/if_addr.h`).
-const RTM_NEWADDR: u16 = 20;
-const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_GETROUTE: u16 = 26;
-const IFA_ADDRESS: u16 = 1;
-const IFA_LOCAL: u16 = 2;
 const RTA_DST: u16 = 1;
 const RTA_PRIORITY: u16 = 6;
 const RTA_TABLE: u16 = 15;
@@ -1029,38 +1023,6 @@ const RTM_F_CLONED: u32 = 0x200;
 const RTMSG_LEN: usize = 12;
 const AF_INET_U8: u8 = 2;
 const AF_INET6_U8: u8 = 10;
-
-/// Discovers local host IPv4 and IPv6 addresses via pure-Rust `NETLINK_ROUTE`
-/// `RTM_GETADDR` (zero `unsafe`), excluding unspecified/multicast addresses and
-/// Tailscale CGNAT/ULA addresses when `tailscale.exclude_cgnat_from_nodeport` is enabled.
-///
-/// Propagates socket errors, `SO_RCVTIMEO` receive timeouts, non-zero `NLMSG_ERROR`
-/// replies, malformed netlink frames, and premature EOF before `NLMSG_DONE` as `Err`
-/// (NEVER silently returning partial or empty addresses!).
-///
-/// Used to scope NodePort UDP conntrack eviction strictly to concrete local host IPs
-/// when `node_port_addresses` is empty (never wildcarding `orig_dst_ip`).
-///
-/// Opens its `NETLINK_ROUTE` socket in the CALLING THREAD's network namespace;
-/// a [`crate::ProxyNftApplier`] over a namespace-pinned backend instead uses
-/// the backend's [`crate::NftBackend::route_socket_opener`] (R6 P1-2).
-pub fn discover_local_node_port_addrs(
-    tailscale: &TailscaleConfig,
-) -> Result<Vec<IpAddr>, NftError> {
-    discover_local_node_port_addrs_via(tailscale, new_route_socket)
-}
-
-/// R6 P1-2: like [`discover_local_node_port_addrs`], but the raw `NETLINK_ROUTE`
-/// socket comes from `create` (e.g. a `socket()` call bracketed by the
-/// backend's pinned network-namespace checks). Any `create` error (such as a
-/// namespace mismatch) is returned before a request is sent.
-pub(crate) fn discover_local_node_port_addrs_via(
-    tailscale: &TailscaleConfig,
-    create: impl FnOnce() -> Result<OwnedFd, NftError>,
-) -> Result<Vec<IpAddr>, NftError> {
-    let sock = bind_route_socket(create, "set RTM_GETADDR SO_RCVTIMEO")?;
-    discover_local_node_port_addrs_on_fd(&sock, tailscale)
-}
 
 /// R6 P1-2: creates one raw (unbound) `NETLINK_ROUTE` socket in the CALLING
 /// THREAD's network namespace.
@@ -1092,165 +1054,6 @@ fn bind_route_socket(
     Ok(sock)
 }
 
-/// Runs the `RTM_GETADDR` request/reply exchange on an already-connected/bound socket `sock`.
-pub(crate) fn discover_local_node_port_addrs_on_fd(
-    sock: &OwnedFd,
-    tailscale: &TailscaleConfig,
-) -> Result<Vec<IpAddr>, NftError> {
-    let seq = next_seq();
-    let mut req = Vec::with_capacity(24);
-    let start = push_nlmsghdr(&mut req, RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP, seq);
-    // `struct ifaddrmsg` (8 zero bytes: AF_UNSPEC).
-    req.extend_from_slice(&[0u8; 8]);
-    finalize_nlmsg_at(&mut req, start)?;
-
-    let sent = rustix::net::send(sock, &req, SendFlags::empty())
-        .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "RTM_GETADDR send"))?;
-    if sent != req.len() {
-        return Err(NftError::new(
-            NftErrorKind::Io,
-            "RTM_GETADDR send",
-            format!("short RTM_GETADDR send: sent {sent} of {} bytes", req.len()),
-        ));
-    }
-
-    let mut addrs = BTreeSet::new();
-    let mut recv_buf = vec![0u8; 32_768];
-    loop {
-        let (n, _) = rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty())
-            .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "RTM_GETADDR recv"))?;
-        if n == 0 {
-            return Err(NftError::new(
-                NftErrorKind::Protocol,
-                "RTM_GETADDR recv",
-                "unexpected EOF before NLMSG_DONE",
-            ));
-        }
-        let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-        if parse_rtm_getaddr_datagram(slice, seq, tailscale, &mut addrs)? {
-            return Ok(addrs.into_iter().collect());
-        }
-    }
-}
-
-/// Parses one `RTM_GETADDR` dump datagram, inserting matching concrete local IPs into `out`
-/// and returning `Ok(true)` once `NLMSG_DONE` is observed (or `Err` on malformed framing,
-/// `NLM_F_DUMP_INTR`, negative `NLMSG_DONE` status, or non-zero `NLMSG_ERROR`).
-///
-/// Zero-error `NLMSG_ERROR` ACKs are ignored (dump completion requires `NLMSG_DONE`).
-pub fn parse_rtm_getaddr_datagram(
-    buf: &[u8],
-    seq: u32,
-    tailscale: &TailscaleConfig,
-    out: &mut BTreeSet<IpAddr>,
-) -> Result<bool, NftError> {
-    let mut offset = 0usize;
-    while offset < buf.len() {
-        let Some(rest) = buf.get(offset..) else {
-            break;
-        };
-        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _]) =
-            rest.first_chunk::<NLMSG_HDRLEN>()
-        else {
-            return Err(NftError::new(
-                NftErrorKind::Protocol,
-                "RTM_GETADDR reply",
-                "truncated nlmsghdr",
-            ));
-        };
-        let nl_len = u32::from_ne_bytes([l0, l1, l2, l3]) as usize;
-        if nl_len < NLMSG_HDRLEN || nl_len > rest.len() {
-            return Err(NftError::new(
-                NftErrorKind::Protocol,
-                "RTM_GETADDR reply",
-                "malformed nlmsg_len",
-            ));
-        }
-        let msg_type = u16::from_ne_bytes([t0, t1]);
-        let msg_flags = u16::from_ne_bytes([f0, f1]);
-        let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
-            if msg_flags & NLM_F_DUMP_INTR != 0 {
-                return Err(NftError::kernel(
-                    ERRNO_EAGAIN,
-                    "RTM_GETADDR reply",
-                    "netlink dump interrupted (NLM_F_DUMP_INTR)",
-                ));
-            }
-            let payload = rest.get(NLMSG_HDRLEN..nl_len).unwrap_or(&[]);
-            if msg_type == NLMSG_DONE {
-                if let Some(&[e0, e1, e2, e3, ..]) = payload.first_chunk::<4>() {
-                    let status = i32::from_ne_bytes([e0, e1, e2, e3]);
-                    if status < 0 {
-                        let pos = status.saturating_abs();
-                        let io_err = std::io::Error::from_raw_os_error(pos);
-                        return Err(NftError::kernel(
-                            pos,
-                            "RTM_GETADDR reply",
-                            format!("NLMSG_DONE kernel error {status}: {io_err}"),
-                        ));
-                    }
-                }
-                return Ok(true);
-            }
-            if msg_type == NLMSG_ERROR {
-                let errno = parse_ct_errno(payload, "RTM_GETADDR reply")?;
-                if errno != 0 {
-                    let pos = errno.saturating_abs();
-                    let io_err = std::io::Error::from_raw_os_error(pos);
-                    return Err(NftError::kernel(
-                        pos,
-                        "RTM_GETADDR reply",
-                        format!("kernel error {errno}: {io_err}"),
-                    ));
-                }
-                // Zero-error NLMSG_ERROR ACK is NOT dump completion; keep reading until NLMSG_DONE.
-            } else if msg_type == RTM_NEWADDR {
-                if let Some(ip) = parse_ifaddrmsg_ip(payload) {
-                    let excluded = ip.is_unspecified()
-                        || ip.is_multicast()
-                        || (tailscale.exclude_cgnat_from_nodeport
-                            && tailscale.is_tailscale_cgnat(ip));
-                    if !excluded {
-                        out.insert(ip);
-                    }
-                }
-            }
-        }
-        offset = offset.saturating_add(align4(nl_len));
-    }
-    Ok(false)
-}
-
-fn parse_ifaddrmsg_ip(payload: &[u8]) -> Option<IpAddr> {
-    let family = *payload.first()?;
-    let attrs = payload.get(8..)?;
-    let mut local_ip: Option<IpAddr> = None;
-    let mut addr_ip: Option<IpAddr> = None;
-    for item in nla_iter(attrs) {
-        let Ok((kind, val)) = item else {
-            break;
-        };
-        let parsed = match family {
-            AF_INET_U8 => <[u8; 4]>::try_from(val)
-                .ok()
-                .map(|b| IpAddr::V4(Ipv4Addr::from(b))),
-            AF_INET6_U8 => <[u8; 16]>::try_from(val)
-                .ok()
-                .map(|b| IpAddr::V6(Ipv6Addr::from(b))),
-            _ => None,
-        };
-        if let Some(ip) = parsed {
-            match kind & NLA_TYPE_MASK {
-                IFA_LOCAL => local_ip = Some(ip),
-                IFA_ADDRESS => addr_ip = Some(ip),
-                _ => {}
-            }
-        }
-    }
-    local_ip.or(addr_ip)
-}
-
 /// Discovers kernel `RT_TABLE_LOCAL` (`255`) IPv4/IPv6 routes — BOTH `RTN_LOCAL` prefixes AND
 /// non-`RTN_LOCAL` overrides (e.g. `RTN_BROADCAST 127.255.255.255/32`, `RTN_UNICAST`,
 /// `RTN_BLACKHOLE`, `RTN_UNREACHABLE`, `RTN_PROHIBIT`) — via pure-Rust `NETLINK_ROUTE`
@@ -1263,9 +1066,9 @@ fn parse_ifaddrmsg_ip(payload: &[u8]) -> Option<IpAddr> {
 /// `NLMSG_ERROR` replies, malformed netlink frames, and premature EOF before `NLMSG_DONE`
 /// as `Err` (NEVER silently returning partial or empty routes!).
 ///
-/// Opens its `NETLINK_ROUTE` socket in the CALLING THREAD's network namespace;
-/// a [`crate::ProxyNftApplier`] over a namespace-pinned backend instead uses
-/// the backend's [`crate::NftBackend::route_socket_opener`] (R6 P1-2).
+/// Opens its `NETLINK_ROUTE` socket in the CALLING THREAD's network namespace
+/// (R6 P1-2: a namespace-pinned backend's
+/// [`crate::NftBackend::route_socket_opener`] yields sockets in its own).
 pub fn discover_local_route_table() -> Result<LocalRouteTable, NftError> {
     discover_local_route_table_via(new_route_socket)
 }
