@@ -999,10 +999,16 @@ pub struct SchedulerCore<K: Clock> {
     defaults: DefaultSpreadSources,
     default_spread: bool,
     allowed_node: Option<String>,
-    /// [`SchedulerOptions::held_node`], and the gated Node as last seen
-    /// while its gate is closed.
+    /// [`SchedulerOptions::held_node`]; the gated Node's latest ACCEPTED
+    /// object (past the resourceVersion filter) while this core still
+    /// holds it; and whether this core opened the gate
+    /// ([`Self::on_gate_opened`]). F-326 D20: the core's own view, not the
+    /// [`NodeGate`]'s, decides admission, so opening and Node events are
+    /// one serialized sequence: every event accepted before the opening
+    /// step updates `held_last`, and the opening admits exactly that.
     held_node: Option<Arc<NodeGate>>,
     held_last: Option<Arc<NodeObject>>,
+    gate_open: bool,
     invalid_objects: u64,
     last_invalid: Option<(String, String)>,
     /// `(attempt, uid)` of binds the Pod watch confirmed whose
@@ -1106,6 +1112,7 @@ impl<K: Clock> SchedulerCore<K> {
             allowed_node: options.allowed_node.clone(),
             held_node: options.held_node.clone(),
             held_last: None,
+            gate_open: false,
             invalid_objects: 0,
             last_invalid: None,
             confirmed_binds: Vec::new(),
@@ -2333,12 +2340,9 @@ impl<K: Clock> SchedulerCore<K> {
                     }
                     return true;
                 }
-                if self
-                    .held_node
-                    .as_ref()
-                    .is_some_and(|g| g.node() == m.name && !g.is_open())
-                {
-                    // Gated: kept as last seen, admitted when the gate opens.
+                if !self.gate_open && self.held_node.as_ref().is_some_and(|g| g.node() == m.name) {
+                    // Gated: the latest accepted object is kept and admitted
+                    // by the opening step ([`Self::on_gate_opened`]).
                     self.held_last = Some(Arc::clone(obj));
                     let had = self.nodes.remove(&m.name).is_some();
                     if self.snapshot.remove_node(&m.name) || had {
@@ -2351,9 +2355,18 @@ impl<K: Clock> SchedulerCore<K> {
         }
     }
 
-    /// F-326 D16/D17: the gate of [`SchedulerOptions::held_node`] opened:
-    /// admits the gated Node as last seen (`false`: none was seen).
+    /// F-326 D16/D17/D20: the opening step of
+    /// [`SchedulerOptions::held_node`], run in the same serialized sequence
+    /// as Node events: once the [`NodeGate`] is open, this core stops
+    /// holding the Node and admits its latest accepted object (a cordon or
+    /// taint accepted while held is kept; a deletion while held leaves
+    /// nothing to admit). Later events are admitted as usual. `false`: the
+    /// gate is still closed, already opened here, or nothing was accepted.
     pub fn on_gate_opened(&mut self) -> bool {
+        if self.gate_open || !self.held_node.as_ref().is_some_and(|g| g.is_open()) {
+            return false;
+        }
+        self.gate_open = true;
         match self.held_last.take() {
             Some(obj) => self.admit_node(&obj),
             None => false,

@@ -1301,3 +1301,203 @@ async fn r7_p1_4_shutdown_readiness_is_terminal_against_concurrent_bringup() {
         .expect("shutdown must not hang")
         .unwrap();
 }
+
+async fn get_node<C: RkClient>(c: &C, name: &str) -> Option<rk_api_core::Node> {
+    c.get_typed::<NodeObj>(
+        &RequestContext::new(Identity::apiserver()),
+        NamespaceScope::Cluster,
+        name,
+        &GetOptions::default(),
+    )
+    .await
+    .ok()
+    .map(|n| n.0)
+}
+
+/// The D25 admission policy: denies creating Node `d25-cp` unless the
+/// object carries the `d25-replacement` label (the kubelet's registration
+/// is refused; the test's replacement is not).
+const D25_POLICY: &str = "d25-hold-registration";
+
+/// F-326 D25: the degraded bring-up claims the local block, then (here)
+/// the kubelet's registration is refused by an admission policy, which
+/// holds it between the claim and its start. Meanwhile the local Node is
+/// replaced by one naming the OTHER block, consistently. The degraded kubelet was configured with the
+/// validated claim, so its registration refuses the replaced Node exactly
+/// as on healthy startup and the kubelet is withheld, releasing the pin:
+/// the claimed block goes to an empty joined worker (a /23 pool of /24s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d25_a_degraded_claim_is_enforced_by_its_kubelet_or_released() {
+    let node = "d25-cp";
+    let dir = TempDir::new().unwrap();
+    let cfg = || {
+        let mut c = durable_cfg(dir.path(), node);
+        c.pod_cidr = "10.244.0.0/23".parse().unwrap();
+        c.node_cidr_mask_size = Some(24);
+        c.agent_join = Some(rustkube_server_single::AgentJoin::default());
+        c
+    };
+    let admin = RequestContext::new(Identity::default());
+    let first = SingleNodeServer::start(cfg()).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while get_node(&first.loopback(), "d25-cp")
+        .await
+        .is_none_or(|n| n.spec.pod_cidr != "10.244.0.0/24")
+    {
+        assert!(Instant::now() < deadline, "cp registered with .0");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let kc_yaml = std::fs::read_to_string(first.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let policy = serde_json::json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": {"name": D25_POLICY},
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {"resourceRules": [{
+                "apiGroups": [""], "apiVersions": ["v1"],
+                "operations": ["CREATE"], "resources": ["nodes"]
+            }]},
+            "validations": [{
+                "expression": "object.metadata.name != 'd25-cp' || \
+                    (has(object.metadata.labels) && 'd25-replacement' in object.metadata.labels)",
+                "message": "d25: registration held"
+            }]
+        }
+    });
+    let binding = serde_json::json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": {"name": D25_POLICY},
+        "spec": {"policyName": D25_POLICY, "validationActions": ["Deny"]}
+    });
+    for (path, body) in [
+        ("validatingadmissionpolicies", &policy),
+        ("validatingadmissionpolicybindings", &binding),
+    ] {
+        let path = format!("/apis/admissionregistration.k8s.io/v1/{path}");
+        let (code, text) = raw_https_post_json(
+            first.local_addr(),
+            &path,
+            &kc.ca_cert_pem,
+            creds,
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(code, 201, "create {path}: {text}");
+    }
+    first.shutdown().await.unwrap();
+
+    let key: &[u8] = b"/registry/clusterroles/system:node";
+    let store = open_durable_store_direct(dir.path());
+    store
+        .txn(TxnRequest::put(
+            key,
+            b"\xff\xff\xff\xff\x00corrupt-protobuf".as_slice(),
+        ))
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .unwrap();
+    let handle = SingleNodeServer::start(cfg()).await.unwrap();
+    handle
+        .store()
+        .txn(TxnRequest::delete(key, None))
+        .await
+        .unwrap();
+    // The claim is decided before the kubelet registers: wait for the
+    // refused registration.
+    let node_user = format!("system:node:{node}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !handle.audit().any(|r| {
+        r.username == node_user
+            && r.resource == "nodes"
+            && r.verb == "create"
+            && r.status_code >= 400
+            && r.status_code != 409
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "the kubelet's registration is refused by the policy"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    remote
+        .delete_typed::<NodeObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            node,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut cp = rk_api_core::Node::default();
+    cp.metadata.name = node.to_owned();
+    cp.metadata.labels = Some(
+        [("d25-replacement".to_owned(), "true".to_owned())]
+            .into_iter()
+            .collect(),
+    );
+    cp.spec.pod_cidr = "10.244.1.0/24".to_owned();
+    cp.spec.pod_cidrs = vec!["10.244.1.0/24".to_owned()];
+    remote
+        .create_typed(&admin, &Typed(cp), &CreateOptions::default())
+        .await
+        .unwrap();
+    let cr = bootstrap_cluster_roles()
+        .into_iter()
+        .find(|r| r.metadata.name == "system:node")
+        .unwrap();
+    remote
+        .create_typed(&admin, &CrObj(cr), &CreateOptions::default())
+        .await
+        .unwrap();
+    for path in [
+        "validatingadmissionpolicybindings",
+        "validatingadmissionpolicies",
+    ] {
+        let path = format!("/apis/admissionregistration.k8s.io/v1/{path}/{D25_POLICY}");
+        let res = raw_https_request(
+            handle.local_addr(),
+            "DELETE",
+            &path,
+            &kc.ca_cert_pem,
+            creds,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.0, 200, "delete {path}: {}", res.1);
+    }
+    let mut w = rk_api_core::Node::default();
+    w.metadata.name = "d25-w".to_owned();
+    remote
+        .create_typed(&admin, &Typed(w), &CreateOptions::default())
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let w = get_node(&handle.loopback(), "d25-w").await;
+        if w.as_ref().is_some_and(|n| !n.spec.pod_cidr.is_empty()) {
+            assert_eq!(
+                w.map(|n| n.spec.pod_cidrs),
+                Some(vec!["10.244.0.0/24".to_owned()]),
+                "w gets the block the withheld kubelet's claim held"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "w has no block 15 s after the local kubelet met the replaced Node: {w:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let cp = get_node(&handle.loopback(), "d25-cp").await.unwrap();
+    assert_eq!(cp.spec.pod_cidrs, vec!["10.244.1.0/24".to_owned()]);
+    handle.shutdown().await.unwrap();
+    drop(open_durable_store_direct(dir.path()));
+}
