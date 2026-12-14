@@ -3098,6 +3098,13 @@ impl<B: VolumeBackend> VolumeManager<B> {
         self.shared.lock().actors.len()
     }
 
+    /// NC shim (inert): round 5's per-target retry entries.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn target_retry_entries(&self) -> usize {
+        self.shared.lock().target_backoff.len()
+    }
+
     /// Stops every actor immediately (in-flight operations are abandoned
     /// exactly like a crash; the journals make that safe).
     pub fn shutdown(&self) {
