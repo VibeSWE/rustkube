@@ -219,6 +219,7 @@ service-cidr: 10.43.0.0/16
 cluster-dns: 10.43.0.10
 pod-cidr: 10.42.0.0/16
 service-account-issuer: https://kubernetes.default.svc.cluster.local
+pod-network-backend: host-gw
 EOC
 done
 python3 -I - "$O/import.json" "$O/secrets.k3s" <<'PY' >"$O/import-secrets.txt"
@@ -339,7 +340,8 @@ snap_node() { in_node "$1" 'set +e; v=$(systemctl show -p MainPID --value rustku
   echo "PIDS $v $a $r"
   echo "CG $(systemctl show -p ControlGroup --value rustkube.service) $(systemctl show -p ControlGroup --value rustkube-agent.service) $(systemctl show -p ControlGroup --value rustkube-agent-rt.service)"
   echo "NFT $(nft -s list ruleset 2>/dev/null | grep -v "^#" | sha256sum | cut -c1-12) $(nft list tables 2>/dev/null | tr "\n" ",")"
-  echo "CNI $(cat /var/lib/rustkube-agent/cni/net.d/* /etc/cni/net.d/* 2>/dev/null | sha256sum | cut -c1-12)"'; }
+  echo "CNI $(cat /var/lib/rustkube-agent/cni/net.d/* /etc/cni/net.d/* 2>/dev/null | sha256sum | cut -c1-12)"
+  echo "RT $(ip route show proto 82 | LC_ALL=C sort | sha256sum | cut -c1-12) $(ip route show proto 82 | wc -l)"'; }
 pods_sig() { rk get pods -n rkha -o jsonpath='{range .items[*]}{.metadata.name}:{.metadata.uid}:{.status.containerStatuses[0].restartCount}{"\n"}{end}' | sort | sha256sum | cut -c1-16; }
 co_fail=""; co_ev=""
 for i in 0 1 2; do m=${NODES[$i]}
@@ -375,16 +377,19 @@ PY
   [ "$vp1" != "$vp" ] && [ "$ap1" = "$ap" ] && [ "$rp1" = "$rp" ] || co_fail+=" $m:voter restart touched the worker ($vp/$ap/$rp -> $vp1/$ap1/$rp1)"
   [ "$(grep '^NFT' <<<"$s0")" = "$(grep '^NFT' <<<"$s1")" ] || co_fail+=" $m:voter restart changed nft ($(grep '^NFT' <<<"$s0" | cut -c1-40) -> $(grep '^NFT' <<<"$s1" | cut -c1-40))"
   [ "$(grep '^CNI' <<<"$s0")" = "$(grep '^CNI' <<<"$s1")" ] || co_fail+=" $m:voter restart changed CNI config"
+  [ "$(grep '^RT' <<<"$s0")" = "$(grep '^RT' <<<"$s1")" ] || co_fail+=" $m:voter restart changed the proto-82 routes ($(grep '^RT' <<<"$s0") -> $(grep '^RT' <<<"$s1"))"
+  [ "$(grep '^RT' <<<"$s0" | awk '{print $3}')" -ge 2 ] || co_fail+=" $m:host-gw: fewer than 2 proto-82 routes ($(grep '^RT' <<<"$s0"))"
   in_node "$m" "systemctl restart rustkube-agent.service" || co_fail+=" $m:agent restart"
   until_true 120 node_ready "$RK_KC" "$m"; sleep 10
   s2=$(snap_node "$m"); read -r _ vp2 ap2 rp2 < <(grep '^PIDS' <<<"$s2")
   [ "$vp2" = "$vp1" ] && [ "$ap2" != "$ap1" ] && [ "$rp2" = "$rp1" ] || co_fail+=" $m:agent restart touched the voter/rt ($vp1/$ap1/$rp1 -> $vp2/$ap2/$rp2)"
+  [ "$(grep '^RT' <<<"$s1")" = "$(grep '^RT' <<<"$s2")" ] || co_fail+=" $m:agent restart changed the proto-82 routes"
   until_true 60 voter_ready "$m" "${IPS[$i]}" || co_fail+=" $m:voter not ready after agent restart"
   until_true 120 all_running "$RK_KC"; p2=$(pods_sig)
   [ "$p0" = "$p2" ] || co_fail+=" $m:pods changed across the restarts"
   co_ev+=" ${m}[ports $owners; $(grep '^NFT' <<<"$s0" | cut -d' ' -f3-)]"
 done
-[ -z "$co_fail" ] && case_line ha_colocation PASS "voter owns 6443/2380, worker its kubelet port; separate data dirs + cgroups; voter restart leaves worker pids/nft/CNI/pods, worker restart leaves voter + rt + pods:$co_ev" \
+[ -z "$co_fail" ] && case_line ha_colocation PASS "voter owns 6443/2380, worker its kubelet port; separate data dirs + cgroups; host-gw proto-82 routes stable across alternating voter/worker restarts; voter restart leaves worker pids/nft/CNI/pods, worker restart leaves voter + rt + pods:$co_ev" \
   || case_line ha_colocation FAIL "$co_fail ::$co_ev"
 
 # ------------------------------------------------------------------------------------------------- voter kill, agent restart
@@ -408,6 +413,30 @@ p0=$(pods_sig); in_node rkn2 "systemctl restart rustkube-agent.service"; sleep 5
 until_true 120 node_ready "$RK_KC" rkn2; until_true 120 all_running "$RK_KC"; p1=$(pods_sig)
 [ "$p0" = "$p1" ] && case_line ha_agent_restart PASS "rkn2 worker restarted: every pod kept uid and restartCount" \
   || case_line ha_agent_restart FAIL "pods changed across the rkn2 worker restart"
+
+# ------------------------------------------------------------------------------------------------- --role agent next to a live voter
+if [ "$WORKAROUNDS" = 0 ]; then
+  log "[5c] rkn2: uninstall --role agent --keep-data next to its live host-gw voter, then reinstall the agent"
+  RT0=$(in_node rkn2 'ip route show proto 82 | LC_ALL=C sort'); vp0=$(in_node rkn2 'systemctl show -p MainPID --value rustkube.service')
+  in_node rkn2 "rustkube uninstall --role agent --keep-data -o json" >"$O/rkn2-uninstall-role-agent.json" 2>&1; rarc=$?
+  sleep 10
+  RT1=$(in_node rkn2 'ip route show proto 82 | LC_ALL=C sort'); vp1=$(in_node rkn2 'systemctl show -p MainPID --value rustkube.service')
+  agone=$(in_node rkn2 'set +e; ls /etc/systemd/system/ | grep -c "^rustkube-agent"; systemctl is-active -q rustkube.service && echo voter-active' | tr '\n' ' ')
+  [ "$rarc" = 0 ] && [ "$RT0" = "$RT1" ] && [ -n "$RT0" ] && [ "$vp0" = "$vp1" ] && [ "$agone" = "0 voter-active " ] \
+    && case_line ha_role_agent_keeps_voter_routes PASS "rkn2 --role agent rc=0: agent units gone, voter pid $vp0 kept, $(wc -l <<<"$RT0") proto-82 routes unchanged" \
+    || case_line ha_role_agent_keeps_voter_routes FAIL "rc=$rarc units/voter=$agone voter $vp0 -> $vp1; routes before: $(tr '\n' ';' <<<"$RT0") after: $(tr '\n' ';' <<<"$RT1")"
+  reach=""; for i in 1 3; do pod=$(rk get pods -n rkha -l "app=web,slot=s$i" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    out=$(rk --server "https://${IPS[1]}:6443" get --raw "/api/v1/namespaces/rkha/pods/$pod:8080/proxy/" 2>&1 | head -c 80); reach+="$pod@rkn$i:${out//[$'\n']/} "; done
+  [ "$(grep -o ':web ' <<<"$reach " | wc -l)" = 2 ] && case_line ha_voter_reaches_remote_pods_after_role_agent PASS "rkn2 voter -> pod proxy (the webhook path): $reach" \
+    || case_line ha_voter_reaches_remote_pods_after_role_agent FAIL "rkn2 voter -> pod proxy: $reach"
+  in_node rkn2 "rustkube install-service --agent --server https://${IPS[1]}:6443 --ca-cert /etc/rustkube/pki/ca.crt --token-file /etc/rustkube/agent-join-token --node-name rkn2 --no-start" >"$O/rkn2-reinstall-agent.log" 2>&1
+  install -d -m 0755 "$(root rkn2)/etc/rustkube/agent"
+  printf 'RUSTKUBE_AGENT_ARGS="--node-ip %s --cni-bin-dir /opt/rk-cni/bin"\n' "${IPS[1]}" >"$(root rkn2)/etc/rustkube/agent/agent.env"
+  in_node rkn2 "systemctl start rustkube-agent-rt.service rustkube-agent.service" >>"$O/rkn2-reinstall-agent.log" 2>&1
+  until_true 240 node_ready "$RK_KC" rkn2 && until_true 300 all_running "$RK_KC" \
+    && case_line ha_agent_reinstall_after_role_agent PASS "rkn2 agent reinstalled from kept data: Node Ready, all rkha pods Running" \
+    || case_line ha_agent_reinstall_after_role_agent FAIL "rkn2: $(rk get node rkn2 --no-headers 2>&1 | head -1); $(tail -c 250 "$O/rkn2-reinstall-agent.log" | tr '\n' ' ')"
+fi
 
 # ------------------------------------------------------------------------------------------------- rollback
 log "[6] rollback: post-cutover write, uninstall --keep-data on all 3, HA cold save, export, K3s restore"
