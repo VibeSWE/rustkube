@@ -1831,7 +1831,10 @@ mod tests {
                 ..AgentJoin::default()
             });
             let on = c.csr_controller_config().unwrap();
-            assert_eq!(on.max_duration, ttl, "kubelet signers follow the kubelet TTL");
+            assert_eq!(
+                on.max_duration, ttl,
+                "kubelet signers follow the kubelet TTL"
+            );
             assert_eq!(on.client_max_duration, DEFAULT_MAX_DURATION);
         }
     }
