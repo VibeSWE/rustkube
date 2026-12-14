@@ -35,8 +35,9 @@
 //! Keys that are not portable are **skipped** with a reason (Events and other
 //! lease-bound keys, allocator state, server-owned `default/kubernetes`, the exact
 //! etcd health probe key, built-in resources this build does not serve, K3s
-//! bootstrap data); anything else that cannot be imported faithfully is a
-//! **reject**.
+//! bootstrap data, server-managed local `APIService`s); anything else that cannot
+//! be imported faithfully is a **reject**. A remote or user-owned `APIService` is a
+//! mandatory reject on this build (RC16FA-06-A), never a silent skip.
 
 use std::collections::BTreeMap;
 
@@ -261,7 +262,10 @@ fn storage_opts() -> DecodeOptions {
 
 /// Why `key` is not portable, if it is not.
 fn static_skip(key: &str) -> Option<&'static str> {
-    const RULES: [(&str, &str); 6] = [
+    // RC16FA-06: `/registry/apiregistration.k8s.io/` is NOT skipped wholesale:
+    // only server-managed local registrations are (see `Planner::other`); a
+    // remote APIService (spec.service, caBundle) is user data.
+    const RULES: [(&str, &str); 5] = [
         (
             "/registry/rustkube.internal/",
             "server-private RustKube state (re-seeded on import)",
@@ -278,10 +282,6 @@ fn static_skip(key: &str) -> Option<&'static str> {
         (
             "/registry/events.k8s.io/",
             "Events are TTL-bound and not migrated",
-        ),
-        (
-            "/registry/apiregistration.k8s.io/",
-            "APIService registrations are re-created by the server (re-register aggregated APIs)",
         ),
     ];
     if !key.starts_with("/registry/") {
@@ -1075,6 +1075,27 @@ impl Planner {
     }
 
     fn other(&mut self, kv: &SourceKv, key: &str) {
+        if key.starts_with(registry::APISERVICES.prefix) {
+            // RC16FA-06-A: the exporter's narrow predicate, inbound. Only an
+            // automanaged local registration is re-created by the server; a
+            // remote or user-owned one (its `spec.service` backend, `caBundle`)
+            // is not imported by this build and fails closed, and so does one
+            // that does not decode.
+            match decode_typed::<APIService>(&kv.value) {
+                Ok((a, _)) if super::export::is_server_managed_api_service(&a) => self.skip(
+                    key,
+                    "server-managed local APIService (automanaged; re-registered by the server)",
+                ),
+                Ok(_) => self.reject_mandatory(
+                    key,
+                    "remote or user-owned APIService (spec.service backend / caBundle) is not \
+                     imported by this build: drop it from the source and re-register it on \
+                     the target after the import",
+                ),
+                Err(e) => self.reject_mandatory(key, format!("APIService: {e}")),
+            }
+            return;
+        }
         if let Some(def) = builtin_def(key) {
             if let Err(e) = self.builtin(kv, key, def) {
                 self.reject(key, e);

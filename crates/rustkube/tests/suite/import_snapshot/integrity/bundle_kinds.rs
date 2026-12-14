@@ -1,6 +1,8 @@
-//! RC16FA-04-C/D: a bundle document is a `List` envelope only when its group and kind
-//! name a list (`List`, a built-in list kind or a bundled CRD's `listKind`), and a
-//! sharded list is never imported as the whole collection.
+//! RC16FA-04-C/D/E: a bundle document is a `List` envelope only when its group and
+//! kind name a list (`List`, a built-in or opt-in list kind or a bundled CRD's
+//! `listKind`), a sharded or paginated list is never imported as the whole collection
+//! (nor an unresolved unnamed envelope carrying those markers), and the opt-in
+//! APIService and DRA kinds keep their mandatory rejects (RC16FA-06-A).
 
 use std::path::Path;
 
@@ -244,7 +246,7 @@ fn sharded_lists_are_refused() {
     assert_eq!(code, 0, "{v} {err}");
 }
 
-/// An `apiregistration.k8s.io/v1` APIService.
+/// An `apiregistration.k8s.io/v1` APIService with a remote backend (`spec.service`).
 fn api_service(name: &str, group: &str, rv: &str) -> Value {
     json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService",
         "metadata": {"name": name, "uid": format!("c2000000-0000-4000-8000-0000000000{rv}"),
@@ -254,41 +256,103 @@ fn api_service(name: &str, group: &str, rv: &str) -> Value {
             "service": {"namespace": "kube-system", "name": "metrics-server", "port": 443}}})
 }
 
+/// The automanaged local registration of `apps/v1` (what the aggregator re-creates).
+fn local_api_service(rv: &str) -> Value {
+    json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService",
+        "metadata": {"name": "v1.apps", "uid": format!("c2000000-0000-4000-8000-0000000000{rv}"),
+            "resourceVersion": rv, "creationTimestamp": "2026-01-02T03:04:05Z",
+            "labels": {"kube-aggregator.kubernetes.io/automanaged": "onstart"}},
+        "spec": {"group": "apps", "version": "v1", "groupPriorityMinimum": 17800,
+            "versionPriority": 15}})
+}
+
+/// Imports bundle `p` into `root/dd-<name>` with `args`: exit code, report, stderr,
+/// whether `p` is unchanged and whether the data dir was created.
+fn run(root: &Path, name: &str, p: &Path, args: &[&str]) -> (u8, Value, String, bool, bool) {
+    let before = std::fs::read(p).unwrap();
+    let dd = root.join(format!("dd-{name}"));
+    let mut a = vec![s(p), "--data-dir", s(&dd), "--format", "bundle"];
+    a.extend_from_slice(args);
+    let (code, v, err) = import(&a);
+    (
+        code,
+        v,
+        err,
+        std::fs::read(p).unwrap() == before,
+        dd.exists(),
+    )
+}
+
+/// The keys of `v`'s rejects, each with its `mandatory` flag.
+fn rejects(v: &Value) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = v["rejects"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|r| {
+            (
+                r["key"].as_str().unwrap_or_default().to_owned(),
+                r["mandatory"] == true,
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// RC16FA-06-A: bundle keying and List classification share one resource set, which
 /// includes the opt-in APIService (outside `registry::ALL`): a single APIService and
-/// an `APIServiceList` are keyed (never rejected as unknown, never read as an object),
-/// and whatever the planner then does with them, nothing is rejected.
+/// an `APIServiceList` are keyed (never rejected as unknown, never read as an object).
+/// On this build a remote registration is a MANDATORY reject (exit 6, also with
+/// --skip-rejects: never a silent skip); only the automanaged local one is skipped.
 #[test]
 fn api_services_and_their_list_are_resources_of_the_bundle() {
     let root = test_dir("integrity-bundle-apiservice");
     let list = json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIServiceList",
         "metadata": {"resourceVersion": "40"},
-        "items": [api_service("v1beta1.custom.metrics.k8s.io", "custom.metrics.k8s.io", "31")]});
+        "items": [api_service("v1beta1.custom.metrics.k8s.io", "custom.metrics.k8s.io", "31"),
+            local_api_service("32")]});
     let docs = [
         ns_doc(),
         api_service("v1beta1.metrics.k8s.io", "metrics.k8s.io", "30"),
         list,
     ];
     let p = bundle(&root, "apiservices", &docs);
-    let (code, v, err) = import(&[
-        s(&p),
-        "--data-dir",
-        s(&root.join("dd")),
-        "--format",
-        "bundle",
-        "--dry-run",
-    ]);
-    assert_eq!(code, 0, "{v} {err}");
-    assert_eq!(v["rejected"], 0, "{v}");
-    let skipped: Vec<&str> = v["skipped_keys"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|k| k["key"].as_str())
-        .collect();
-    for name in ["v1beta1.metrics.k8s.io", "v1beta1.custom.metrics.k8s.io"] {
-        let key = format!("/registry/apiregistration.k8s.io/apiservices/{name}");
-        let imported = v["resources"]["apiservices.apiregistration.k8s.io"] == 2;
-        assert!(skipped.contains(&key.as_str()) || imported, "{key}: {v}");
+    let key = |n: &str| format!("/registry/apiregistration.k8s.io/apiservices/{n}");
+    let want = vec![
+        (key("v1beta1.custom.metrics.k8s.io"), true),
+        (key("v1beta1.metrics.k8s.io"), true),
+    ];
+    let mut fails = Vec::new();
+    for (label, args) in [
+        ("plain", &[][..]),
+        ("skip-rejects", &["--skip-rejects"][..]),
+        ("dry-run", &["--dry-run", "--skip-rejects"][..]),
+    ] {
+        let (code, v, err, same, created) = run(&root, label, &p, args);
+        if code != 6 || v["error"]["kind"] != "rejected" || !same || created {
+            fails.push(format!("{label}: mandatory reject (6): {code} {v} {err}"));
+        }
+        if rejects(&v) != want {
+            fails.push(format!("{label}: the two remote ones, mandatory: {v}"));
+        }
+        let skipped: Vec<&str> = v["skipped_keys"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|k| k["key"].as_str())
+            .collect();
+        if !skipped.contains(&key("v1.apps").as_str()) {
+            fails.push(format!("{label}: the local one skipped: {v}"));
+        }
     }
+    // Only the local registration: it is skipped and the import succeeds.
+    let p = bundle(&root, "local", &[ns_doc(), local_api_service("33")]);
+    let (code, v, err, _, _) = run(&root, "local", &p, &["--dry-run"]);
+    if code != 0 || v["rejected"] != 0 {
+        fails.push(format!("local: skipped, imported: {code} {v} {err}"));
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
 }
