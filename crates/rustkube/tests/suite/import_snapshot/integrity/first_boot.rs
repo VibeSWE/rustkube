@@ -87,7 +87,6 @@ async fn first_boot_verifies_the_imported_checkpoint() {
 
     let root = test_dir("integrity-first-boot");
     let golden = import_fixture(&root, "golden", "sentinel");
-    let other = import_fixture(&root, "other", "different");
     // The import binds its checkpoint in a one-voter manifest.
     let m = ClusterManifest::load(&golden).unwrap();
     assert!(m.is_single_voter(), "{m:?}");
@@ -205,8 +204,7 @@ async fn first_boot_verifies_the_imported_checkpoint() {
 }
 
 /// RC16FA-08: forced import refuses HA, seeded, legacy-layout and restored targets
-/// (nothing changes), and a forced re-import over a previous import replaces its store
-/// and manifest together, keeping both.
+/// (nothing changes), and a forced re-import over a finished import is refused too.
 #[test]
 fn forced_import_refuses_other_layouts() {
     let root = test_dir("integrity-layouts");
@@ -272,21 +270,61 @@ fn forced_import_refuses_other_layouts() {
         assert!(tree(&dd) == before, "{name}: nothing changed");
     }
 
-    // Re-import over an import: store and manifest replaced together, both kept.
+    // Re-import over a finished import (RC16FA-02-A/08-C): refused with or without
+    // --force, with the move-aside hint; nothing changes.
     let dd = root.join("reimport");
     let (code, first, _) = import(&[s(&p), "--data-dir", s(&dd), "--format", "bundle"]);
     assert_eq!(code, 0, "{first}");
-    let m1 = fs::read(dd.join(MANIFEST_FILE)).unwrap();
+    let before = tree(&dd);
     let (code, v, err) = force(&dd);
-    assert_eq!(code, 0, "{v} {err}");
-    let kept = v["replaced_manifest"].as_str().unwrap();
-    assert_eq!(fs::read(kept).unwrap(), m1);
-    assert!(Path::new(v["replaced_store"].as_str().unwrap()).is_dir());
-    assert_eq!(
-        fs::read(dd.join(MANIFEST_FILE)).unwrap(),
-        m1,
-        "deterministic"
+    assert_eq!(code, 4, "{v} {err}");
+    assert_eq!(v["error"]["kind"], "refused", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("fresh --data-dir"),
+        "{v}"
     );
+    assert!(tree(&dd) == before, "nothing changed");
+    assert!(!dd.join(IMPORT_PENDING_FILE).exists());
+}
+
+/// RC16FA-08-C: a server running on the data dir (here an ephemeral one on a durable
+/// dir whose `store/` holds a previous server's WAL, with no manifest) never has that
+/// store exchanged under it: a forced import is refused and nothing changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forced_import_never_exchanges_a_store_under_a_running_server() {
+    use rustkube_server_single::{ServerConfig, SingleNodeServer, StorageMode};
+
+    let root = test_dir("integrity-ephemeral");
+    let dd = root.join("dd");
+    let durable = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(&dd)))
+        .await
+        .unwrap_or_else(|e| panic!("durable start failed: {e}"));
+    durable.shutdown().await.unwrap();
+    assert!(dd.join("store").is_dir());
+    let mut cfg = ServerConfig::for_tests(&dd);
+    cfg.storage = StorageMode::Ephemeral;
+    let ephemeral = Box::pin(SingleNodeServer::start(cfg))
+        .await
+        .unwrap_or_else(|e| panic!("ephemeral start failed: {e}"));
+    let p = write_fixture(
+        &root,
+        "b.json",
+        &list(vec![ns_doc(), cm_doc("11", "v"), secret_doc()], json!({})),
+    );
+    let before = tree(&dd);
+    for extra in [&["--force"][..], &[][..]] {
+        let mut args = vec![s(&p), "--data-dir", s(&dd), "--format", "bundle"];
+        args.extend_from_slice(extra);
+        let (code, v, err) = import(&args);
+        assert_eq!(code, 4, "{extra:?}: {v} {err}");
+        assert_eq!(v["error"]["kind"], "refused", "{v}");
+        assert!(tree(&dd) == before, "{extra:?}: nothing changed");
+    }
+    ephemeral.shutdown().await.unwrap();
+    assert!(!dd.join(MANIFEST_FILE).exists());
     assert!(!dd.join(IMPORT_PENDING_FILE).exists());
 }
 
@@ -356,9 +394,10 @@ async fn the_highest_accepted_head_boots_and_writes() {
 const MARKER: &[u8] = b"rustkube migrate import-snapshot in progress: re-run it with --force\n";
 
 /// RC16FA-02-A: every state an interrupted publication can leave (the marker first,
-/// then the manifest, then the store; with --force, the previous import's store
-/// behind the new manifest) is refused by the server and by both snapshot save modes
-/// with nothing written, and a forced retry finishes it and serves the new data.
+/// then the manifest, then the store) is refused by the server and by both snapshot
+/// save modes with nothing written. A forced retry finishes an import that had not
+/// placed its store yet (and the result serves the data); once the store is placed,
+/// --force refuses too (move the directory aside), with nothing changed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupted_publication_is_never_opened_or_exported() {
     use rk_client_api::RequestContext;
@@ -367,7 +406,6 @@ async fn an_interrupted_publication_is_never_opened_or_exported() {
 
     let root = test_dir("integrity-interrupted");
     let golden = import_fixture(&root, "golden", "sentinel");
-    let other = import_fixture(&root, "other", "different");
     let source = root.join("golden.json");
     type Setup<'a> = Box<dyn Fn(&Path) + 'a>;
     let states: Vec<(&str, Setup<'_>)> = vec![
@@ -381,18 +419,6 @@ async fn an_interrupted_publication_is_never_opened_or_exported() {
             }),
         ),
         ("manifest-and-store", Box::new(|d| copy_tree(&golden, d))),
-        (
-            "forced-old-store",
-            Box::new(|d| {
-                copy_tree(&other, d);
-                fs::rename(
-                    d.join(MANIFEST_FILE),
-                    d.join(format!("{MANIFEST_FILE}.pre-import-x")),
-                )
-                .unwrap();
-                fs::copy(golden.join(MANIFEST_FILE), d.join(MANIFEST_FILE)).unwrap();
-            }),
-        ),
     ];
     for (name, setup) in &states {
         let dd = root.join(format!("state-{name}"));
@@ -419,8 +445,14 @@ async fn an_interrupted_publication_is_never_opened_or_exported() {
             assert!(!out.exists(), "{name}: no archive");
         }
         assert!(tree(&dd) == before, "{name}: nothing written");
-        // The forced retry finishes the import.
         let (code, v, err) = import(&[s(&source), "--data-dir", s(&dd), "--force"]);
+        if *name == "manifest-and-store" {
+            // The store is placed: --force never replaces a store.
+            assert_eq!(code, 4, "{name}: {v} {err}");
+            assert!(tree(&dd) == before, "{name}: nothing changed");
+            continue;
+        }
+        // The forced retry finishes the import.
         assert_eq!(code, 0, "{name}: {v} {err}");
         assert!(!dd.join(IMPORT_PENDING_FILE).exists(), "{name}");
         assert_eq!(
@@ -429,8 +461,8 @@ async fn an_interrupted_publication_is_never_opened_or_exported() {
             "{name}"
         );
     }
-    // The retried forced import over the previous store boots and serves the new data.
-    let dd = root.join("state-forced-old-store");
+    // A finished retry boots and serves the imported data.
+    let dd = root.join("state-manifest-no-store");
     let server = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(&dd)))
         .await
         .unwrap_or_else(|e| panic!("the finished import failed to start: {e}"));

@@ -913,4 +913,42 @@ mod tests {
         assert_eq!(ClusterManifest::load(&a).unwrap().cluster_id, "cluster-b");
         drop(fs::remove_dir_all(&dir));
     }
+
+    /// RC16FA-02-C: between opening the checkpoint dir and reading the manifest the
+    /// save holds the data-dir lock an import or restore publishes under: one taken at
+    /// that barrier is refused as busy, and the archive is the pinned dir's, coherent.
+    #[test]
+    fn checkpoint_only_save_holds_the_publication_lock() {
+        let dir = std::env::temp_dir().join(format!("rk-save-lock-{}", unique_suffix()));
+        let a = dir.join("data");
+        data_dir(&a, "cluster-a", b"from-a");
+        let a2 = a.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen2 = std::sync::Arc::clone(&seen);
+        fault::set_hook(move |point| {
+            if point == "save:after-identity" {
+                let kind = crate::fsx::DataDirLock::acquire(&a2)
+                    .map(drop)
+                    .err()
+                    .map(|e| e.kind());
+                *seen2.lock().unwrap() = Some(kind);
+            }
+        });
+        let out = dir.join("out.rksnap");
+        let rep = save_checkpoint_only(&a, &out, 1 << 20, &SaveOptions::default());
+        fault::clear_hook();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(Some(ErrorKind::Refused)),
+            "busy"
+        );
+        assert_eq!(rep.unwrap().header.identity.cluster_id, "cluster-a");
+        assert_eq!(
+            &load_verified(&out).unwrap().entries[0].value[..],
+            b"from-a"
+        );
+        // Released afterwards.
+        drop(crate::fsx::DataDirLock::acquire(&a).unwrap());
+        drop(fs::remove_dir_all(&dir));
+    }
 }

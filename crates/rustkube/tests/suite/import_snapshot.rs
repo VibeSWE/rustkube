@@ -784,40 +784,44 @@ fn etcd_snapshot_imports_crds_first_with_exact_revisions_and_server_layout() {
     store.shutdown();
 }
 
+/// RC16FA-02-A/08-C: a finished import is never replaced, with or without --force
+/// (move it aside or pass a fresh --data-dir), whether or not a store has it open;
+/// the same source into a fresh dir yields the identical checkpoint.
 #[test]
-fn reimport_refuses_without_force_and_is_idempotent_with_it() {
+fn reimport_is_refused_with_or_without_force() {
     let root = test_dir("import-force");
     let snap = write_fixture(&root, "etcd.db", &etcd_snapshot(&history(false)));
     let dd = root.join("data");
     let (code, first, _) = import(&[s(&snap), "--data-dir", s(&dd)]);
     assert_eq!(code, 0, "{first}");
 
-    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd)]);
-    assert_eq!(code, 4, "{v}");
-    assert_eq!(v["error"]["kind"], "refused");
-
-    // A running store holds the WAL lock: even --force is refused.
+    let refused = |extra: &[&str]| {
+        let mut args = vec![s(&snap), "--data-dir", s(&dd)];
+        args.extend_from_slice(extra);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 4, "{extra:?}: {v}");
+        assert_eq!(v["error"]["kind"], "refused", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("fresh --data-dir"),
+            "{v}"
+        );
+    };
+    refused(&[]);
     let store = open_imported(&dd);
-    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd), "--force"]);
-    assert_eq!(code, 4, "{v}");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("running server"),
-        "{v}"
-    );
+    refused(&["--force"]);
     store.shutdown();
     drop(store);
-
-    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd), "--force"]);
-    assert_eq!(code, 0, "{v}");
-    assert_eq!(v["checkpoint_sha256"], first["checkpoint_sha256"]);
-    assert_eq!(v["previous_identical"], true, "{v}");
-    let kept = PathBuf::from(v["replaced_store"].as_str().unwrap());
-    assert!(kept.join("checkpoints").is_dir());
+    refused(&["--force"]);
+    assert!(!dd.join("rk-import.pending").exists());
     let (head, m) = entries(&open_imported(&dd));
     assert_eq!((head, m.len()), (rv(16), 11));
+
+    let (code, again, _) = import(&[s(&snap), "--data-dir", s(&root.join("fresh"))]);
+    assert_eq!(code, 0, "{again}");
+    assert_eq!(again["checkpoint_sha256"], first["checkpoint_sha256"]);
 }
 
 #[test]
