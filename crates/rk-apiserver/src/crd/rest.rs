@@ -3533,9 +3533,10 @@ where
     /// The finalizer update (`store.go:1116-1199`) on `obj` for a strategy
     /// without graceful deletion: admission, the GC finalizers, then the
     /// object marked as deleting while finalizers remain
-    /// ([`DeleteOutcome::Pending`]) or `errDeleteNow` when none do. An
-    /// object already marked whose GC finalizers stay is not written
-    /// ([`Self::cr_confirm_unchanged`]). `Ok(None)` = read again.
+    /// ([`DeleteOutcome::Pending`]) or `errDeleteNow` when none do. A
+    /// candidate whose storage bytes equal the stored ones is not written
+    /// ([`Self::cr_confirm_unchanged`]); a preview never writes. `Ok(None)`
+    /// = read again.
     async fn cr_delete_update(
         &self,
         d: CrDel<'_>,
@@ -3548,7 +3549,7 @@ where
             flow.failed(entry.mod_rev, e)?;
             return Ok(None);
         }
-        let gc_changed = apply_gc_finalizers(
+        apply_gc_finalizers(
             &mut meta,
             d.opts,
             crate::kind::GarbageCollectionPolicy::DeleteDependents,
@@ -3559,20 +3560,27 @@ where
                 Next::Retry => None,
             });
         }
-        let was_deleting = meta.deletion_timestamp.is_some();
+        // `markAsDeleting` (`store.go:1094-1101`): a later (or missing)
+        // `deletionTimestamp` moves to now, the period to 0.
         mark_as_deleting(&mut meta, self.now());
         set_meta(&mut obj, &meta)?;
-        if !gc_changed && was_deleting {
+        if d.w.dry_run {
+            return Ok(Some(DeleteOutcome::Pending(obj)));
+        }
+        let enc = Encode::Splice {
+            raw: &entry.value,
+            obj: &obj,
+            part: Splice::Metadata,
+        };
+        // `etcd3/store.go:555-585`: only a candidate whose storage bytes
+        // equal the stored ones is not written.
+        let candidate = with_conversions(|| enc.bytes(&d.r.crd, &d.r.ver)).await?;
+        if candidate == entry.value {
             match self.cr_confirm_unchanged(d, entry, flow).await? {
                 Some(rev) => set_rv(&mut obj, &rv_string(rev)),
                 None => return Ok(None),
             }
-        } else if !d.w.dry_run {
-            let enc = Encode::Splice {
-                raw: &entry.value,
-                obj: &obj,
-                part: Splice::Metadata,
-            };
+        } else {
             let expect = ExpectRev::Exact(entry.mod_rev);
             match self
                 .cr_put(
