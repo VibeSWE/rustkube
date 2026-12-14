@@ -46,6 +46,7 @@ pub mod error;
 pub mod jsonpath;
 pub mod props;
 pub mod prune;
+pub mod prune_defaults;
 pub mod validate;
 
 pub use compile::{
@@ -62,6 +63,7 @@ pub use props::{
     ScaleSubresourceSpec, ValidationRule,
 };
 pub use prune::{DecodeResult, FieldValidation};
+pub use prune_defaults::MetaCoercer;
 
 #[cfg(test)]
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
