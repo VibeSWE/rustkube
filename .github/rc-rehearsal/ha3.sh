@@ -11,6 +11,7 @@
 #   4. install-service (voter) + install-service --agent (worker) on every host
 #   5. cases: quorum/leader, podCIDRs, Secrets, pods on all 3 workers, PV bytes, hostPort, Service+DNS, co-location
 #      (ports, data dirs, cgroups, nft, CNI, independent restarts), voter kill -9 + restart, agent restart
+#      bound mode: adopt_d2_list_only_restart_failover (F-326 r4 D2)
 #   6. rollback: post-cutover write -> `rustkube uninstall --keep-data` on all 3 -> HA cold save of the 3 stopped voters
 #      -> migrate export-snapshot -> K3s --cluster-reset restore on rkn1, wipe + rejoin rkn2/rkn3 -> workloads back
 # SHAKE-OUT workarounds while the F-323/F-324 head does not exist (NOTE lines in cases.txt; a COUNTING run needs the
@@ -637,6 +638,79 @@ p0=$(pods_sig); in_node rkn2 "systemctl restart rustkube-agent.service"; sleep 5
 until_true 120 node_ready "$RK_KC" rkn2; until_true 120 all_running "$RK_KC"; p1=$(pods_sig)
 [ "$p0" = "$p1" ] && case_line ha_agent_restart PASS "rkn2 worker restarted: every pod kept uid and restartCount" \
   || case_line ha_agent_restart FAIL "pods changed across the rkn2 worker restart"
+
+# ------------------------------------------------------------------------------------------------- F-326 D2
+# D2 (coordinator 2026-12-14, F-326 r4): a list-only Node (spec.podCIDRs only, no scalar podCIDR) survives a rolling
+# restart of every voter and a leader SIGKILL failover: its CIDR is never handed to a Node that joins afterwards, every
+# allocation stays disjoint, and no other Node's podCIDR(s) change. The list-only shape cannot come out of K3s (its v1
+# conversion always fills the scalar), so it is made through the RustKube API like rkx-p; joins are fake-runtime agents
+# on the runner with the unbound token (never a venue node), each stopped once its Node has a CIDR.
+if [ "$NODE_CERT" = bound ]; then
+  log "[5d] F-326 D2: list-only Node across a voter restart + leader failover; later joins get disjoint CIDRs"
+  rk_any() { local ip; for ip in "${IPS[@]}"; do rk --server "https://$ip:6443" "$@" 2>/dev/null && return 0; done; return 1; }
+  cidrs() { rk_any get nodes -o jsonpath='{range .items[*]}{.metadata.name}={.spec.podCIDR}|{.spec.podCIDRs}{"\n"}{end}' | LC_ALL=C sort; }
+  d2_join() { # <name>: fake-runtime agent until its Node has a CIDR (60 s) -> echoes the CIDR list or "none"
+    local n=$1 c="" pid; rm -rf "/var/tmp/rk-$n"
+    "$B/rustkube" agent --server "https://${IPS[0]}:6443" --ca-cert "$W/pki/ca.crt" --bootstrap-token "$BT" --node-name "$n" \
+      --fake-runtime --no-default-cni --data-dir "/var/tmp/rk-$n" >"$O/d2-$n.log" 2>&1 & pid=$!
+    for _ in $(seq 1 60); do c=$(rk_any get node "$n" -o jsonpath='{.spec.podCIDRs}' || true); [ -n "$c" ] && [ "$c" != "[]" ] && break; sleep 1; done
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rk_any taint node "$n" rk-reh/probe=1:NoSchedule --overwrite >/dev/null || true
+    echo "${c:-none}"; }
+  d2_check() { # <label> <before-file> <after-file> <new-node>: -> "" (ok) or a reason
+    python3 -I - "$2" "$3" "$4" <<'PY'
+import ipaddress, json, sys
+def load(p):
+    out = {}
+    for l in open(p):
+        l = l.strip()
+        if "=" not in l: continue
+        n, v = l.split("=", 1); scalar, lst = v.split("|", 1)
+        try: lst = json.loads(lst) if lst else []
+        except ValueError: lst = [x for x in lst.strip("[]").replace('"', "").split(",") if x]
+        out[n] = (scalar, tuple(lst))
+    return out
+b, a, new = load(sys.argv[1]), load(sys.argv[2]), sys.argv[3]
+why = [f"{n} changed {b[n]} -> {a.get(n)}" for n in b if a.get(n) != b[n]]
+if new not in a or not a[new][1]: why.append(f"{new} got no CIDR")
+nets = [(n, ipaddress.ip_network(c)) for n, (_, l) in a.items() for c in l]
+for i, (n1, c1) in enumerate(nets):
+    for n2, c2 in nets[i + 1:]:
+        if n1 != n2 and c1.overlaps(c2): why.append(f"{n1} {c1} overlaps {n2} {c2}")
+print("; ".join(why))
+PY
+  }
+  rk_any create -f - >/dev/null <<'EOF'
+apiVersion: v1
+kind: Node
+metadata: {name: rkx-d2, labels: {rk-reh/probe: list-only}}
+spec:
+  podCIDRs: ["10.42.240.0/24"]
+  taints: [{key: rk-reh/probe, value: "1", effect: NoSchedule}]
+EOF
+  shp="podCIDR='$(rk_any get node rkx-d2 -o jsonpath='{.spec.podCIDR}' || true)' podCIDRs=$(rk_any get node rkx-d2 -o jsonpath='{.spec.podCIDRs}' || true)"
+  d2_fail=""; d2_ev="rkx-d2 $shp"
+  if [[ "$shp" != "podCIDR='' "* ]]; then d2_fail="list-only shape not stored ($shp)"
+  else
+    cidrs >"$O/d2-cidrs-0.txt"
+    for i in 0 1 2; do in_node "${NODES[$i]}" "systemctl restart rustkube.service" >/dev/null 2>&1; until_true 180 voter_ready "${NODES[$i]}" "${IPS[$i]}" || d2_fail+=" ${NODES[$i]} not ready after restart;"; done
+    until_true 120 one_leader || d2_fail+=" no single leader after the rolling restart;"
+    c1=$(d2_join rkx-d2-n1); cidrs >"$O/d2-cidrs-1.txt"; r=$(d2_check restart "$O/d2-cidrs-0.txt" "$O/d2-cidrs-1.txt" rkx-d2-n1)
+    d2_ev+="; after rolling restart rkx-d2-n1=$c1"; [ -n "$r" ] && d2_fail+=" after restart: $r;"
+    LIP2=""; for ip in "${IPS[@]}"; do [ "$(raft "$ip" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("role",""))' 2>/dev/null)" = leader ] && LIP2=$ip; done
+    if [ -n "$LIP2" ]; then
+      for i in 0 1 2; do [ "${IPS[$i]}" = "$LIP2" ] && LI2=$i; done
+      in_node "${NODES[$LI2]}" 'kill -9 "$(systemctl show -p MainPID --value rustkube.service)"' >/dev/null 2>&1
+      sleep 3; until_true 120 one_leader || true
+      c2=$(d2_join rkx-d2-n2); until_true 180 voter_ready "${NODES[$LI2]}" "$LIP2" || d2_fail+=" killed leader ${NODES[$LI2]} not back;"
+      cidrs >"$O/d2-cidrs-2.txt"; r=$(d2_check failover "$O/d2-cidrs-1.txt" "$O/d2-cidrs-2.txt" rkx-d2-n2)
+      d2_ev+="; after leader ${NODES[$LI2]} SIGKILL rkx-d2-n2=$c2"; [ -n "$r" ] && d2_fail+=" after failover: $r;"
+    else d2_fail+=" no leader to kill;"; fi
+  fi
+  [ -z "$d2_fail" ] && case_line adopt_d2_list_only_restart_failover PASS "$d2_ev; rkx-d2 + every other Node unchanged, all CIDRs disjoint (d2-cidrs-*.txt)" \
+    || case_line adopt_d2_list_only_restart_failover FAIL "$d2_fail :: $d2_ev (d2-cidrs-*.txt, d2-*.log)"
+  rk_any delete node rkx-d2 rkx-d2-n1 rkx-d2-n2 --wait=false >/dev/null || true; rm -rf /var/tmp/rk-rkx-d2-n1 /var/tmp/rk-rkx-d2-n2
+  until_true 120 all_running "$RK_KC" || true
+fi
 
 # ------------------------------------------------------------------------------------------------- --role agent next to a live voter
 if [ "$WORKAROUNDS" = 0 ]; then
