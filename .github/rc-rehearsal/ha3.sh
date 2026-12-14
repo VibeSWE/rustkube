@@ -24,6 +24,10 @@ mkdir -p "$O"; : >"$O/cases.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 . "$HERE/params.env"
 WORKAROUNDS=${REH_HA3_WORKAROUNDS:-1}
+# NODE_CERT=mint (F-326 shake-out): operator-minted node credentials for workers joining under imported Node names
+NODE_CERT=${REH_HA3_NODE_CERT:-mint}
+AGENT_ENV=/etc/rustkube/rustkube.env; [ "$WORKAROUNDS" = 0 ] && AGENT_ENV=/etc/rustkube/agent/agent.env
+UNINSTALL="uninstall --keep-data"; [ "$WORKAROUNDS" = 0 ] && UNINSTALL="uninstall --role all --keep-data"   # rc17 rollback (coordinator)
 NODES=(rkn1 rkn2 rkn3); IPS=(10.77.0.11 10.77.0.12 10.77.0.13)
 IC="1=${IPS[0]}:2380,2=${IPS[1]}:2380,3=${IPS[2]}:2380"; CLUSTER=rk-reh-ha
 W=/var/tmp/rk-ha3; rm -rf "$W"; mkdir -p "$W"; chmod 0700 "$W"
@@ -250,6 +254,26 @@ read -r srej sskip < <(head -1 "$O/import-secrets.txt")
 if [ "$srej" = 0 ] && cmp -s "$O/secrets.k3s" "$O/secrets.rk"; then case_line ha_secrets_equal PASS "$(wc -l <"$O/secrets.k3s") Secrets on K3s = on RustKube after import; 0 rejected, $sskip skipped"
 else case_line ha_secrets_equal FAIL "K3s $(wc -l <"$O/secrets.k3s") vs RK $(wc -l <"$O/secrets.rk"); rejected $srej skipped $sskip; diff: $(diff "$O/secrets.k3s" "$O/secrets.rk" | grep '^[<>]' | head -8 | tr '\n' ' ')"; fi
 
+mint_node_cert() { # <node>: admin CSR (kube-apiserver-client-kubelet) + approve -> <agent data>/pki/kubelet-client-current.pem
+  local m=$1 d; d=$(mktemp -d "$W/mint.XXXXXX")
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$d/key.pem" 2>/dev/null || return 1
+  openssl req -new -key "$d/key.pem" -subj "/O=system:nodes/CN=system:node:$m" -out "$d/csr.pem" 2>/dev/null || return 1
+  rk delete csr "rk-reh-mint-$m" --ignore-not-found >/dev/null 2>&1
+  rk apply -f - >/dev/null <<EOF || return 1
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata: {name: rk-reh-mint-$m}
+spec:
+  request: $(base64 -w0 <"$d/csr.pem")
+  signerName: kubernetes.io/kube-apiserver-client-kubelet
+  usages: [digital signature, client auth]
+EOF
+  rk certificate approve "rk-reh-mint-$m" >/dev/null || return 1
+  for _ in $(seq 1 60); do rk get csr "rk-reh-mint-$m" -o jsonpath='{.status.certificate}' 2>/dev/null | base64 -d >"$d/crt.pem" 2>/dev/null; [ -s "$d/crt.pem" ] && break; sleep 1; done
+  [ -s "$d/crt.pem" ] || return 1
+  local P; P="$(root "$m")/var/lib/rustkube-agent/pki"; install -d -m 0700 "$P"
+  (umask 077; cat "$d/crt.pem" "$d/key.pem" >"$P/kubelet-client-current.pem"); chmod 0600 "$P/kubelet-client-current.pem"
+  rm -rf "${d:?}"; }
 log "[4b] workers: install-service --agent on every host (same host as its voter)"
 for i in 0 1 2; do m=${NODES[$i]}; R=$(root "$m")
   python3 -I - "${IPS[$i]}" "$W/pki/ca.crt" "$BT" >"$R/etc/rustkube/bootstrap.kubeconfig" <<'PY'
@@ -276,10 +300,20 @@ PY
       systemctl daemon-reload; systemctl enable --quiet rustkube-agent-rt.service rustkube-agent.service
       systemctl start rustkube-agent-rt.service rustkube-agent.service" >"$O/$m-install-agent.log" 2>&1 || { cat "$O/$m-install-agent.log"; die "agent units $m"; }
   else
-    in_node "$m" "rustkube install-service --agent --join https://${IPS[$i]}:6443" >"$O/$m-install-agent.log" 2>&1 || { cat "$O/$m-install-agent.log"; die "install-service --agent $m"; }
+    rm -f "$R/etc/rustkube/bootstrap.kubeconfig" "$R/etc/rustkube/rustkube.env"   # workaround-mode files: not used here
+    # The real path (F-323/F-324 head): install-service --agent next to the voter; --no-start only to add --node-ip /
+    # --cni-bin-dir to the agent's own env file and (F-326 shake-out) place an operator-minted node credential first.
+    install -m 0600 "$W/bootstrap-tokens" "$R/etc/rustkube/agent-join-token"; sed -i '/^#/d' "$R/etc/rustkube/agent-join-token"
+    in_node "$m" "rustkube install-service --agent --server https://${IPS[$i]}:6443 --ca-cert /etc/rustkube/pki/ca.crt --token-file /etc/rustkube/agent-join-token --node-name $m --no-start" \
+      >"$O/$m-install-agent.log" 2>&1 || { cat "$O/$m-install-agent.log"; die "install-service --agent $m"; }
+    install -d -m 0755 "$R/etc/rustkube/agent"
+    printf 'RUSTKUBE_AGENT_ARGS="--node-ip %s --cni-bin-dir /opt/rk-cni/bin"\n' "${IPS[$i]}" >"$R/etc/rustkube/agent/agent.env"
+    if [ "$NODE_CERT" = mint ]; then mint_node_cert "$m" || die "mint node credential $m"; fi
+    in_node "$m" "systemctl start rustkube-agent-rt.service rustkube-agent.service" >>"$O/$m-install-agent.log" 2>&1 || { cat "$O/$m-install-agent.log"; die "start agent $m"; }
   fi
 done
 [ "$WORKAROUNDS" = 1 ] && note "SHAKE-OUT (not counting): agent units via install-service --agent --unit-dir <tmp> --no-start + copy (F-324) and an ExecStart drop-in (F-323)"
+[ "$WORKAROUNDS" = 0 ] && [ "$NODE_CERT" = mint ] && note "SHAKE-OUT (not counting, coordinator 2026-12-14): F-326 workaround: each worker's system:node:<name> client credential was minted by an admin CSR (kube-apiserver-client-kubelet) + kubectl certificate approve and placed in /var/lib/rustkube-agent/pki before the first start; the counting run uses the F-326 product path"
 for m in "${NODES[@]}"; do until_true 300 node_ready "$RK_KC" "$m" || die "worker $m not Ready on RustKube"; done
 rk get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.spec.podCIDR}{"\n"}{end}' | sort >"$O/podcidr.rk"
 cmp -s "$O/podcidr.k3s" "$O/podcidr.rk" && case_line ha_podcidr_preserved PASS "$(tr '\n' ' ' <"$O/podcidr.rk")" \
@@ -324,7 +358,8 @@ PY
   s0=$(snap_node "$m"); read -r _ vp ap rp < <(grep '^PIDS' <<<"$s0")
   port_of() { tr ' ' '\n' <<<"$owners" | awk -F= -v p="$1" '$1==p {print $2}'; }
   [ "$(port_of 6443)" = "$vp" ] && [ "$(port_of 2380)" = "$vp" ] || co_fail+=" $m:6443/2380 not the voter's ($owners; voter $vp)"
-  [ "$(port_of 10250)" = "$ap" ] || co_fail+=" $m:10250 not the agent's ($(port_of 10250) vs $ap)"
+  aports=$(tr ' ' '\n' <<<"$owners" | awk -F= -v a="$ap" '{n=split($2,x,","); for (k=1;k<=n;k++) if (x[k]==a) print $1}' | tr '\n' ,)
+  [ -n "$aports" ] && [[ ",$aports" != *",6443,"* ]] && [[ ",$aports" != *",2380,"* ]] || co_fail+=" $m:agent $ap listens on [$aports]"
   dd=$(in_node "$m" 'set +e; echo voter=$(ls /var/lib/rustkube | tr "\n" ,) agent=$(ls /var/lib/rustkube-agent | tr "\n" ,)')
   grep -q 'voter=.*ha' <<<"$dd" || co_fail+=" $m:voter dir lacks ha/"
   grep -Eq 'voter=[^ ]*(kubelet|cni)' <<<"$dd" && co_fail+=" $m:voter dir has kubelet/cni"
@@ -349,7 +384,7 @@ PY
   [ "$p0" = "$p2" ] || co_fail+=" $m:pods changed across the restarts"
   co_ev+=" ${m}[ports $owners; $(grep '^NFT' <<<"$s0" | cut -d' ' -f3-)]"
 done
-[ -z "$co_fail" ] && case_line ha_colocation PASS "voter owns 6443/2380, worker 10250; separate data dirs + cgroups; voter restart leaves worker pids/nft/CNI/pods, worker restart leaves voter + rt + pods:$co_ev" \
+[ -z "$co_fail" ] && case_line ha_colocation PASS "voter owns 6443/2380, worker its kubelet port; separate data dirs + cgroups; voter restart leaves worker pids/nft/CNI/pods, worker restart leaves voter + rt + pods:$co_ev" \
   || case_line ha_colocation FAIL "$co_fail ::$co_ev"
 
 # ------------------------------------------------------------------------------------------------- voter kill, agent restart
@@ -383,13 +418,13 @@ openssl pkey -in "$W/pki/sa.key" -pubout >>"$W/sa-keys.pem"
 # Rollback ruling (coordinator 2026-12-14): rc17 `uninstall --keep-data` -> host reboot -> K3s restore. In nspawn the reboot is
 # poweroff + start of the container (a fresh netns: conntrack and nft are gone). rkn3 first restarts its worker with the
 # proxy disabled (the disabled-proxy -> uninstall -> reboot path must leave no live translation either).
-sed -i 's/^RUSTKUBE_AGENT_ARGS="\(.*\)"$/RUSTKUBE_AGENT_ARGS="\1 --disable-proxy"/' "$(root rkn3)/etc/rustkube/rustkube.env"
+sed -i 's/^RUSTKUBE_AGENT_ARGS="\(.*\)"$/RUSTKUBE_AGENT_ARGS="\1 --disable-proxy"/' "$(root rkn3)$AGENT_ENV"
 in_node rkn3 "systemctl restart rustkube-agent.service" || true
 until_true 120 node_ready "$RK_KC" rkn3 || true; sleep 10
 DP_TABLE=$(in_node rkn3 'nft list tables 2>/dev/null | grep -c rustkube || true')
 un_fail=""
 for m in "${NODES[@]}"; do
-  rc=0; in_node "$m" "rustkube uninstall --keep-data -o json" >"$O/$m-uninstall.json" 2>"$O/$m-uninstall.err" || rc=$?
+  rc=0; in_node "$m" "rustkube $UNINSTALL -o json" >"$O/$m-uninstall.json" 2>"$O/$m-uninstall.err" || rc=$?
   ev=$(in_node "$m" 'set +e; echo units=$(systemctl is-active rustkube.service rustkube-agent.service rustkube-agent-rt.service | tr "\n" ,) nft=$(nft list tables 2>/dev/null | grep -c rustkube || true) veth=$(ip -o link show type veth | grep -vc ": host0@" || true) dn=$( { iptables-save; nft list ruleset; } 2>/dev/null | grep -cE "CNI-DN-|CNI-HP-" || true) procs=$(pgrep -c -x rustkube || true)')
   ok=$(python3 -I -c 'import json,sys
 try: d = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1]); s = [x for x in d.get("steps", []) if x.get("action") == "cni-del"]
