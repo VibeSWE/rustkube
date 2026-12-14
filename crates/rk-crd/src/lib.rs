@@ -53,6 +53,7 @@ pub mod semantic;
 pub mod status;
 pub mod table;
 pub mod validation;
+pub mod warnings;
 
 pub use compile::{
     CompiledCrd, CompiledVersion, PrinterColumn, ScalePaths, SchemaAdmission, compile_crd,
