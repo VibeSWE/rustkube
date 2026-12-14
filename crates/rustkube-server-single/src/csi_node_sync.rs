@@ -1,108 +1,69 @@
 //! External CSI drivers → this node's `Node` and `storage.k8s.io/v1`
 //! `CSINode` (the kubelet's `nodeInfoManager.InstallCSIDriver` /
-//! `UninstallCSIDriver`).
+//! `UninstallCSIDriver`), level-triggered (F-321 r6).
 //!
 //! Every driver the `rk-csi-node` [`PluginWatcher`](rk_csi_node::PluginWatcher)
 //! registers (stock `node-driver-registrar`) is published as a
 //! `CSINode.spec.drivers[]` entry (`name`, `nodeID`, `topologyKeys`,
-//! `allocatable.count`) and removed again when it deregisters.
+//! `allocatable.count`), its `nodeID` in the `Node`'s [`NODE_ID_ANNOTATION`]
+//! JSON map and its `NodeGetInfo` topology segments as `Node` labels (what
+//! topology-aware external provisioners look up).
 //!
-//! * **`Node` (F-321).** Like upstream, installing a registration first
-//!   writes the `Node`: the driver's `nodeID` into the [`NODE_ID_ANNOTATION`]
-//!   JSON map and its `NodeGetInfo` topology segments as labels (what
-//!   topology-aware external provisioners look up). A label already present
-//!   with another value is a definite error ("topology value collision"),
-//!   never an overwrite, and nothing is written. Labels are written only by
-//!   an actual registration (upstream `InstallCSIDriver`), never by the
-//!   convergence loop: a label an admin removes stays removed until the
-//!   driver registers again. Uninstalling removes the driver's `CSINode` entry,
-//!   then its annotation entry (the annotation is dropped when empty);
-//!   topology labels stay, as upstream (they may be shared with other
-//!   drivers). The write is one JSON merge patch of `nodes/status` (what
-//!   upstream's `PatchNodeStatus` sends, `metadata` only) that additionally
-//!   carries the read `resourceVersion`, so the collision check and the
-//!   annotation map are never stale; retried like the `CSINode` writes.
-//!   Upstream's legacy `attachable-volumes-csi-<driver>` status cleanup has
-//!   nothing to remove here (never written).
-//! * **Ownership.** Built-in drivers ([`BUILTIN_DRIVERS`], written by
-//!   [`crate::csi_provisioner`]) are never added, changed or removed by a
-//!   registration; an external plugin claiming a built-in name is refused.
-//!   RC16FC-01-B: a node's CSI host reconciles the built-in entry to its
-//!   driver's state ([`CsiNodeSync::with_builtin_driver`]) on every pass:
-//!   ready, the canonical entry ([`builtin_driver_step`], the provisioner's
-//!   exact entry, drift cleared), so a joined worker of a `--disable-agent`
-//!   control plane, where no provisioner runs for the node, lists it too and
-//!   heals it; disabled or failed to open, the entry is removed, so a
-//!   restart never leaves a stale advertisement. Every write is a
-//!   `GET` + merge of only the entry being changed + one `PUT` carrying the
-//!   read `resourceVersion` (retried, bounded, on `409 Conflict` and
-//!   transient failures), so concurrent writers are never clobbered.
-//!   Unrelated `ownerReferences` are preserved; a
-//!   `CSINode` missing its `Node` owner reference gets it on the next write.
-//! * **Validate first.** A candidate is validated (`ValidateCSINode` of its
-//!   entry: driver name, `nodeID` length, topology keys, `allocatable`;
-//!   bounded topology) before anything is written. `nodeID` /
-//!   `topologyKeys` of a published entry are immutable
-//!   (`ValidateCSINodeUpdate`): a registration changing them is refused
-//!   (non-transient) and the published entry stays; the plugin has to
-//!   deregister (remove its registration socket) and register again.
-//! * **Accurate acknowledgement.** The [`RegistrationHook`] runs on the
-//!   *candidate* before the watcher commits it into the registry and answers
-//!   `NotifyRegistrationStatus`: a driver that cannot be published is never
-//!   committed (a working registration it would replace stays in place) and
-//!   the plugin is told `plugin_registered: false` with the error.
-//! * **One operation queue per driver (F-321 A2-4).** Like upstream's
-//!   operation executor, every operation of one driver (a registration
-//!   attempt, a re-application, an undo) runs strictly one at a time, to
-//!   completion. An operation owns every write it issued until that write
-//!   settled: the hook's operation runs as its own task, so the watcher's
-//!   hook deadline answers the plugin while the operation keeps awaiting
-//!   its writes, then undoes the attempt. A write whose outcome is unknown
-//!   (`504`, transport failure: it may still commit) counts as settled only
-//!   once its object moved past the `resourceVersion` it was guarded by
-//!   (or, a creation, once the object exists); until then the undo is
-//!   retried and owns everything.
-//! * **Failed registrations are unpublished.** Like upstream
-//!   `RegisterPlugin`, which calls `UninstallCSIDriver` when installing
-//!   fails, a registration attempt that failed, whose hook was gone when it
-//!   finished, or that was never committed is undone by its own operation
-//!   before it answers, unless a registration of that driver is in place
-//!   (the loop then converges what is registered); the loop retries an
-//!   undo left unfinished.
-//! * **Removal by identity, not by name.** An operation records, before
-//!   each write is sent, the identity it writes: the `Node` UID it read and
-//!   the `nodeID`. An undo removes a `CSINode` entry, then a nodeid entry
-//!   (labels stay) only if it carries exactly such an identity on the
-//!   `Node` read in the same `resourceVersion`-guarded write
-//!   (compare-and-delete). `nodeID`s merely observed (another writer's
-//!   replacement, a same-name `Node` recreated with a new UID) are never
-//!   removed.
-//! * **Convergence.** A background loop re-applies the registered drivers on
-//!   every registry change and every [`RESYNC`] (a deleted or edited
-//!   `CSINode` is healed), each read from the registry by an operation of
-//!   that driver, and undoes every driver that is not registered (any
-//!   more) and that this sync owns something of, `Deregistered` events
-//!   lost or not. A driver whose operation is running is skipped, never
-//!   waited for. The re-application converges the `CSINode` entry and the
-//!   nodeid entry, never labels.
-//! * **Start-up reconciliation.** State does not survive a restart, so the
-//!   first pass takes a start-up snapshot: every external driver's
-//!   `nodeID` published in `CSINode` or the nodeid annotation, bound to the
-//!   `Node` UID. Once [`STARTUP_RECONCILE_GRACE`] has passed (time for live
-//!   plugins to re-register through the watcher's initial scan), those
-//!   identities are undone like an operation's for drivers that are not
-//!   registered (an interrupted publication, or a driver gone while the
-//!   node was down); a failed registration attempt undoes its driver's at
-//!   once. The snapshot is never taken again: what appears later is never
-//!   reclaimed by it. Failures are logged (once per distinct error) and
-//!   retried with capped backoff.
+//! * **The registry is the only source of truth.** The desired state is a
+//!   pure function of the watcher's
+//!   [`CsiPluginRegistry`](rk_csi_node::CsiPluginRegistry), the current
+//!   `Node` and its UID ([`plan_node`], [`plan_csi_drivers`],
+//!   [`csi_node_owner`]). One reconcile pass ([`reconcile`]) compares it
+//!   with what the API holds and repairs the difference; nothing else is
+//!   remembered (no per-attempt claims, no compensation, no start-up
+//!   snapshot). See [`reconcile::CsiNodeSync`] for the convergence contract.
+//! * **Compare-and-swap writes.** Every write carries the
+//!   `resourceVersion` (and, deleting, the UID) read in the same pass: a
+//!   `nodes/status` JSON merge patch of `metadata` only (what upstream's
+//!   `PatchNodeStatus` sends), a `CSINode` `PUT`, `POST` or `DELETE`. A
+//!   conflict re-reads and recomputes; a delayed write can only land if
+//!   nothing changed since its read, and whatever it leaves behind that
+//!   the registry does not want is repaired by the next pass.
+//! * **Upstream semantics.** A topology label the `Node` carries with
+//!   another value is a collision: nothing of that driver is written (a
+//!   registration fails, as upstream's), never an overwrite. Labels are
+//!   added for registered drivers, never removed (they may be shared). The
+//!   nodeid entry and the `CSINode` entry of a driver that is no longer
+//!   registered are removed; unrelated drivers' entries and unrelated
+//!   annotation keys are always preserved. A changed `nodeID` /
+//!   `topologyKeys` (immutable in `ValidateCSINodeUpdate`) is applied as a
+//!   removal, then an addition (two writes).
+//! * **Start-up fence.** Until the watcher's initial socket scan completed
+//!   ([`CsiPluginRegistry::initial_scan_complete`](rk_csi_node::CsiPluginRegistry::initial_scan_complete),
+//!   an event, not a timer), a pass only adds and repairs, never removes:
+//!   live plugins re-register first. The built-in driver follows the same
+//!   rules.
+//! * **`CSINode` owner.** Only a `CSINode` owned by the current `Node`
+//!   (owner reference UID = the `Node`'s UID) is reconciled; one owned by
+//!   an earlier incarnation of the `Node` is deleted (UID + RV
+//!   precondition) and recreated from the registry, never adopted. One
+//!   without any `Node` owner reference gets it.
+//! * **Built-in drivers.** [`BUILTIN_DRIVERS`] (written by
+//!   [`crate::csi_provisioner`] too) are never published from the registry;
+//!   an external plugin claiming a built-in name is refused. RC16FC-01-B: a
+//!   node's CSI host reconciles the built-in entry to its driver's state
+//!   ([`reconcile::CsiNodeSync::with_builtin_driver`]): ready, the
+//!   canonical entry ([`builtin_driver_entry`], the provisioner's exact
+//!   entry); disabled or failed to open, removed.
+//! * **Accurate acknowledgement.** The registration hook runs one bounded
+//!   pass with the candidate added and answers `Ok` only once that pass
+//!   observed the candidate published in both objects ([`published`]); the
+//!   watcher then commits it. Past its deadline it issues no write.
 //! * **Least privilege.** Writes use the node's own `system:node:<node>`
 //!   identity through the in-process loopback (the only transport that takes
 //!   the caller identity from the request context, hence the only public
-//!   constructor, [`CsiNodeSync::for_loopback`]), so the Node authorizer and
-//!   `NodeRestriction` confine them to this node's `Node` / `CSINode` (a
-//!   topology label in a restricted `kubernetes.io` / `k8s.io` namespace is
-//!   refused there, as upstream: a definite failure).
+//!   loopback constructor, [`reconcile::CsiNodeSync::for_loopback`]), so
+//!   the Node authorizer and `NodeRestriction` confine them to this node's
+//!   `Node` / `CSINode` (a topology label in a restricted `kubernetes.io` /
+//!   `k8s.io` namespace is refused there, as upstream: a definite failure).
+//!   That identity may watch its `Node` (the loop wakes on its changes) but
+//!   not list or watch `CSINode`s, so `CSINode` drift is found by the
+//!   resync.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -117,12 +78,9 @@ use rk_client_api::{
     RequestContext, RkClient, UpdateOptions,
 };
 use rk_controller_manager::Kube;
-use rk_csi_node::{
-    Code, CsiPluginRegistry, HookFuture, RegisteredCsiDriver, RegistrationHook, RegistryEvent,
-    Status,
-};
+use rk_csi_node::{Code, CsiPluginRegistry, RegisteredCsiDriver, Status};
 use rk_store_api::KvStore;
-use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::audit::AuditingLoopback;
 use crate::log;
@@ -131,20 +89,10 @@ use crate::log;
 /// [`crate::csi_provisioner::csi_node_with_driver`]); never touched here.
 pub const BUILTIN_DRIVERS: [&str; 1] = [rk_csi_local::DRIVER_NAME];
 
-/// Periodic re-application of the registry (heals deleted / edited objects).
-pub const RESYNC: Duration = Duration::from_secs(15);
-
 /// After start-up, how long the external drivers of the start-up snapshot
 /// have to register again before [start-up reconciliation](self) removes
 /// them (the snapshot itself is read at start-up, never again).
 pub const STARTUP_RECONCILE_GRACE: Duration = Duration::from_secs(300);
-
-/// How long a registration operation whose candidate the hook took waits
-/// for the watcher to commit it (the watcher commits right after the hook
-/// returns) before undoing it as never committed. Meanwhile no other
-/// operation of the driver runs, so the registry's older entry is never
-/// re-applied over the newer publication.
-pub const COMMIT_WAIT: Duration = Duration::from_secs(30);
 
 /// Error key of a failed start-up snapshot read in [`CsiNodeSync::pass`]'s
 /// result.
@@ -158,14 +106,8 @@ pub const MAX_TOPOLOGY_SEGMENTS: usize = 32;
 const WRITE_ATTEMPTS: u32 = 6;
 const WRITE_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
 const WRITE_BACKOFF_MAX: Duration = Duration::from_millis(800);
-/// Backoff of the convergence loop after a failed pass.
-const PASS_RETRY_INITIAL: Duration = Duration::from_secs(1);
-const PASS_RETRY_MAX: Duration = Duration::from_secs(30);
 
 const _: () = assert!(WRITE_BACKOFF_INITIAL.as_millis() < WRITE_BACKOFF_MAX.as_millis());
-const _: () = assert!(PASS_RETRY_INITIAL.as_millis() < PASS_RETRY_MAX.as_millis());
-const _: () = assert!(PASS_RETRY_MAX.as_millis() > RESYNC.as_millis());
-const _: () = assert!(STARTUP_RECONCILE_GRACE.as_millis() > COMMIT_WAIT.as_millis());
 // The worst-case write backoff keeps a registration well inside the
 // watcher's default hook deadline.
 const _: () = assert!(
@@ -630,7 +572,7 @@ pub fn remove_builtin_driver(existing: &[CSINodeDriver]) -> Option<Vec<CSINodeDr
 }
 
 /// What a node's sync does with the built-in driver's `CSINode` entry
-/// ([`CsiNodeSync::with_builtin_driver`]).
+/// ([`reconcile::CsiNodeSync::with_builtin_driver`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BuiltinDriverState {
     /// Left alone (a sync not attached to a node's CSI host).
@@ -969,20 +911,15 @@ struct SyncInner<C> {
     slots: Mutex<BTreeMap<String, SlotRef>>,
     /// Source of operation generations.
     generations: std::sync::atomic::AtomicU64,
-    /// Wakes the loop for a prompt pass (a failed / cancelled registration
-    /// attempt to undo).
-    wake: tokio::sync::Notify,
     /// Start of this sync (the start-up grace counts from here).
     started: Instant,
     /// [`STARTUP_RECONCILE_GRACE`], shorter in tests.
     startup_grace: Duration,
-    /// [`COMMIT_WAIT`], shorter in tests.
-    commit_wait: Duration,
     /// The start-up snapshot (see the module docs): what external drivers
     /// `CSINode` and the nodeid annotation listed when this sync first read
     /// them, not yet handed to their queues; `None` until read.
     startup: Mutex<Option<BTreeMap<String, BTreeSet<Written>>>>,
-    /// [`BuiltinDriverState`] of this node ([`CsiNodeSync::with_builtin_driver`]).
+    /// [`BuiltinDriverState`] of this node ([`reconcile::CsiNodeSync::with_builtin_driver`]).
     builtin: std::sync::atomic::AtomicU8,
 }
 
@@ -1177,46 +1114,12 @@ where
                 registry,
                 slots: Mutex::new(BTreeMap::new()),
                 generations: std::sync::atomic::AtomicU64::new(0),
-                wake: tokio::sync::Notify::new(),
                 started: Instant::now(),
                 startup_grace: STARTUP_RECONCILE_GRACE,
-                commit_wait: COMMIT_WAIT,
                 startup: Mutex::new(None),
                 builtin: std::sync::atomic::AtomicU8::new(BuiltinDriverState::Unmanaged.to_u8()),
             }),
         })
-    }
-
-    /// RC16FC-01-B: every pass also reconciles the built-in driver's
-    /// `CSINode` entry to `state`, whether or not a provisioner runs for
-    /// this node (on a joined worker of a `--disable-agent` control plane
-    /// none does). [`BuiltinDriverState::Ready`]: the canonical entry
-    /// ([`builtin_driver_step`]: created with the `CSINode`, healed after a
-    /// deletion, drift cleared), exactly what the server's provisioner
-    /// writes for its own node, so both may run.
-    /// [`BuiltinDriverState::Unavailable`]: the entry is removed (a ready
-    /// earlier boot's advertisement does not survive a restart with the
-    /// driver disabled or failed); an absent `CSINode` is never created for
-    /// it. Every write is `resourceVersion`-guarded and keeps the external
-    /// entries.
-    #[must_use]
-    pub fn with_builtin_driver(self, state: BuiltinDriverState) -> Self {
-        self.inner
-            .builtin
-            .store(state.to_u8(), std::sync::atomic::Ordering::SeqCst);
-        self
-    }
-
-    /// The node name.
-    #[must_use]
-    pub fn node(&self) -> &str {
-        &self.inner.node
-    }
-
-    /// The registration hook to install on the plugin watcher.
-    #[must_use]
-    pub fn hook(&self) -> Arc<dyn RegistrationHook> {
-        Arc::new(self.clone())
     }
 
     /// This node's `Node` (`None` when not registered).
@@ -1556,138 +1459,8 @@ where
         })
     }
 
-    /// One publication operation of `driver`: validates, then publishes
-    /// its `Node` labels / annotation entry and its `CSINode` entry (at
-    /// most one write each), queued behind every other operation of that
-    /// driver. `Ok(true)` when something was written. A failure is left to
-    /// the loop's undo (the [hook](RegistrationHook) undoes its own
-    /// attempts at once).
-    ///
-    /// # Errors
-    /// Invalid candidates, immutable conflicts and topology label
-    /// collisions (nothing written), API failures.
-    pub async fn install(&self, driver: &RegisteredCsiDriver) -> Result<bool, SyncError> {
-        let slot = self.inner.slot(&driver.name);
-        let mut slot = slot.lock().await;
-        let generation = self.inner.next_generation();
-        validate_candidate(&self.inner.node, driver)?;
-        Box::pin(self.install_locked(&mut slot, generation, driver, true)).await
-    }
-
-    /// A registration attempt (the hook's operation, see the module docs):
-    /// validates and publishes `candidate`, then answers `reply`. Published
-    /// and taken by the hook (`ack`), it waits for the watcher to commit
-    /// exactly that candidate. Failed, answered to a hook that is gone, or
-    /// never committed, it undoes the attempt while no registration of the
-    /// driver exists, before answering. Runs to completion whether or not
-    /// the hook is still waiting: every write it issued has settled by then.
-    async fn register(
-        &self,
-        candidate: Arc<RegisteredCsiDriver>,
-        reply: oneshot::Sender<Result<(), Status>>,
-        ack: oneshot::Receiver<()>,
-    ) {
-        let name = candidate.name.as_str();
-        let slot_ref = self.inner.slot(name);
-        let mut slot = slot_ref.lock().await;
-        let generation = self.inner.next_generation();
-        let result = match validate_candidate(&self.inner.node, &candidate) {
-            Ok(()) => Box::pin(self.install_locked(&mut slot, generation, &candidate, true)).await,
-            Err(e) => Err(e),
-        };
-        match result {
-            Ok(_) => {
-                let mut events = self.inner.registry.subscribe();
-                let committed = reply.send(Ok(())).is_ok()
-                    && ack.await.is_ok()
-                    && self.await_commit(&candidate, &mut events).await;
-                if !committed {
-                    log::warn(
-                        "csi-node-sync",
-                        "register_uncommitted",
-                        format!(
-                            "node={} driver={} generation={generation}",
-                            log::quote_value(&self.inner.node),
-                            log::quote_value(name)
-                        ),
-                    );
-                    Box::pin(self.compensate(&mut slot, name)).await;
-                }
-            }
-            Err(e) => {
-                log::warn(
-                    "csi-node-sync",
-                    "register_failed",
-                    format!(
-                        "node={} driver={} generation={generation} transient={} error={}",
-                        log::quote_value(&self.inner.node),
-                        log::quote_value(name),
-                        e.is_transient(),
-                        log::quote_value(e.message())
-                    ),
-                );
-                Box::pin(self.compensate(&mut slot, name)).await;
-                let _answered = reply.send(Err(e.to_status()));
-            }
-        }
-        let leftover = !slot.is_empty() && self.inner.registry.get(name).is_none();
-        drop(slot);
-        if leftover {
-            self.inner.wake.notify_one();
-        }
-    }
-
-    /// Whether the watcher commits exactly `candidate` (it does so right
-    /// after the hook returns; bounded by [`COMMIT_WAIT`]).
-    async fn await_commit(
-        &self,
-        candidate: &Arc<RegisteredCsiDriver>,
-        events: &mut broadcast::Receiver<RegistryEvent>,
-    ) -> bool {
-        let committed = || {
-            self.inner
-                .registry
-                .get(&candidate.name)
-                .is_some_and(|d| Arc::ptr_eq(&d, candidate))
-        };
-        let deadline = tokio::time::Instant::now() + self.inner.commit_wait;
-        loop {
-            if committed() {
-                return true;
-            }
-            match tokio::time::timeout_at(deadline, events.recv()).await {
-                // Committed, even if rolled back since (the watcher's
-                // decision: the loop converges what is registered).
-                Ok(Ok(RegistryEvent::Registered(n))) if n == candidate.name => return true,
-                Ok(Ok(_) | Err(broadcast::error::RecvError::Lagged(_))) => {}
-                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return committed(),
-            }
-        }
-    }
-
-    /// Undo of a failed, cancelled or uncommitted attempt (upstream
-    /// `RegisterPlugin` → `UninstallCSIDriver`) by the operation holding
-    /// `slot`, including what the start-up snapshot found published for
-    /// the driver; a registration of `name` in place keeps everything (the
-    /// loop converges it). What is left (an API failure, an unsettled
-    /// write) the loop retries.
-    async fn compensate(&self, slot: &mut Slot, name: &str) {
-        if is_builtin_driver(name) {
-            return;
-        }
-        if let Err(e) = Box::pin(self.read_startup()).await {
-            self.warn_failed(STARTUP_RECONCILE_KEY, &e);
-        }
-        self.inner.adopt_startup(name, slot);
-        match Box::pin(self.undo_locked(slot, name)).await {
-            Ok(UninstallOutcome::Done { wrote: true }) => self.log_uninstalled(name),
-            Ok(_) => {}
-            Err(e) => self.warn_failed(name, &e),
-        }
-    }
-
     /// Reconciles the built-in driver's `CSINode` entry to `state`
-    /// ([`Self::with_builtin_driver`]). `Ok(true)` when written.
+    /// ([`reconcile::CsiNodeSync::with_builtin_driver`]). `Ok(true)` when written.
     async fn reconcile_builtin(&self, state: BuiltinDriverState) -> Result<bool, SyncError> {
         let slot = self.inner.slot(rk_csi_local::DRIVER_NAME);
         let _op = slot.lock().await;
@@ -1733,23 +1506,6 @@ where
         validate_candidate(&self.inner.node, &driver)?;
         // Convergence, not a registration: `CSINode` + nodeid entry only.
         Box::pin(self.install_locked(slot, generation, &driver, false)).await
-    }
-
-    /// Removes what this sync's operations published for the external
-    /// driver `name` if it is not registered (any more), queued behind the
-    /// driver's other operations: see [`Self::undo_locked`]. A driver that
-    /// is registered by the time the operation runs is left alone
-    /// ([`UninstallOutcome::Registered`]).
-    ///
-    /// # Errors
-    /// API failures.
-    pub async fn uninstall(&self, name: &str) -> Result<UninstallOutcome, SyncError> {
-        if is_builtin_driver(name) {
-            return Ok(UninstallOutcome::Done { wrote: false });
-        }
-        let slot = self.inner.slot(name);
-        let mut slot = slot.lock().await;
-        Box::pin(self.undo_locked(&mut slot, name)).await
     }
 
     /// One convergence pass: reconciles the built-in entry, re-applies every
@@ -1913,121 +1669,6 @@ where
             ),
         );
     }
-
-    fn warn_failed(&self, driver: &str, e: &SyncError) {
-        log::warn(
-            "csi-node-sync",
-            "sync_failed",
-            format!(
-                "node={} driver={} transient={} error={}",
-                log::quote_value(&self.inner.node),
-                log::quote_value(driver),
-                e.is_transient(),
-                log::quote_value(e.message())
-            ),
-        );
-    }
-
-    /// Convergence loop (see the module docs): runs until aborted.
-    pub async fn run(self) {
-        let mut events = self.inner.registry.subscribe();
-        let mut removals = BTreeSet::new();
-        let mut reported: BTreeMap<String, String> = BTreeMap::new();
-        let mut backoff = PASS_RETRY_INITIAL;
-        loop {
-            let errors = Box::pin(self.pass(&mut removals)).await;
-            self.report(&errors, &mut reported);
-            let wait = if errors.is_empty() {
-                backoff = PASS_RETRY_INITIAL;
-                RESYNC
-            } else {
-                let w = backoff;
-                backoff = (backoff * 2).min(PASS_RETRY_MAX);
-                w.min(RESYNC)
-            };
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = self.inner.wake.notified() => {}
-                ev = events.recv() => match ev {
-                    Ok(ev) => Self::observe(ev, &mut removals),
-                    // Lost events: the next pass undoes every unregistered
-                    // driver this sync owns something of anyway.
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return,
-                },
-            }
-            // Coalesce a burst of registry changes into the next pass.
-            while let Ok(ev) = events.try_recv() {
-                Self::observe(ev, &mut removals);
-            }
-        }
-    }
-
-    fn observe(ev: RegistryEvent, removals: &mut BTreeSet<String>) {
-        if let RegistryEvent::Deregistered(name) = ev {
-            removals.insert(name);
-        }
-    }
-
-    /// Logs each distinct failure once (and its recovery).
-    fn report(
-        &self,
-        errors: &BTreeMap<String, SyncError>,
-        reported: &mut BTreeMap<String, String>,
-    ) {
-        for (driver, e) in errors {
-            if reported.get(driver).map(String::as_str) != Some(e.message()) {
-                self.warn_failed(driver, e);
-                reported.insert(driver.clone(), e.message().to_owned());
-            }
-        }
-        reported.retain(|driver, _| {
-            let still = errors.contains_key(driver);
-            if !still {
-                log::info(
-                    "csi-node-sync",
-                    "sync_recovered",
-                    format!(
-                        "node={} driver={}",
-                        log::quote_value(&self.inner.node),
-                        log::quote_value(driver)
-                    ),
-                );
-            }
-            still
-        });
-    }
-}
-
-impl<C> RegistrationHook for CsiNodeSync<C>
-where
-    C: RkClient + Clone + Send + Sync + 'static,
-{
-    fn before_commit(&self, candidate: Arc<RegisteredCsiDriver>) -> HookFuture {
-        let (reply, answer) = oneshot::channel();
-        let (ack, acked) = oneshot::channel();
-        let sync = self.clone();
-        // The operation owns its writes: it runs to completion (undoing a
-        // failed, cancelled or uncommitted attempt) even if the watcher
-        // drops this hook at its deadline.
-        drop(tokio::spawn(async move {
-            Box::pin(sync.register(candidate, reply, acked)).await;
-        }));
-        Box::pin(async move {
-            match answer.await {
-                Ok(Ok(())) => {
-                    // Taken: the watcher commits right after this returns.
-                    let _taken = ack.send(());
-                    Ok(())
-                }
-                Ok(Err(status)) => Err(status),
-                Err(_ended) => Err(Status::new(
-                    Code::Unavailable,
-                    "CSI driver registration operation ended without an answer",
-                )),
-            }
-        })
-    }
 }
 
 /// A new `CSINode` for `node` (owned by it: garbage-collected with the
@@ -2066,10 +1707,6 @@ mod tests {
     use super::*;
 
     const BUILTIN: &str = rk_csi_local::DRIVER_NAME;
-
-    fn ids(v: &[&str]) -> BTreeSet<String> {
-        v.iter().map(|s| (*s).to_owned()).collect()
-    }
 
     fn drv(name: &str, id: &str, keys: &[&str], count: Option<i32>) -> CSINodeDriver {
         CSINodeDriver {
@@ -2151,98 +1788,6 @@ mod tests {
         assert_eq!(step.spec.drivers, Some(vec![ext.clone()]));
         let step = crate::csi_provisioner::csi_node_with_driver(Some(&step), "n1").unwrap();
         assert_eq!(step.spec.drivers, Some(vec![ext, want]));
-    }
-
-    #[test]
-    fn install_adds_the_exact_entry_and_keeps_builtin_and_others() {
-        let existing = [
-            drv(BUILTIN, "n1", &[], None),
-            drv("b.csi", "b-id", &[], None),
-        ];
-        let want = drv("seaweedfs-csi-driver", "n1", &["zone"], Some(7));
-        let next = install_driver(&existing, &want).unwrap().expect("changed");
-        assert_eq!(
-            next,
-            [existing[0].clone(), existing[1].clone(), want.clone()]
-        );
-        // Converged: no further write.
-        assert!(install_driver(&next, &want).unwrap().is_none());
-    }
-
-    #[test]
-    fn builtin_entries_are_never_installed_changed_or_removed() {
-        let existing = [drv(BUILTIN, "n1", &[], None)];
-        let forged = drv(BUILTIN, "evil", &["x"], Some(1));
-        assert!(install_driver(&existing, &forged).unwrap().is_none());
-        assert!(install_driver(&[], &forged).unwrap().is_none());
-        assert!(remove_driver(&existing, BUILTIN, &ids(&["n1"])).is_none());
-    }
-
-    #[test]
-    fn remove_drops_only_the_named_external_driver() {
-        let existing = [
-            drv("a.csi", "a", &[], None),
-            drv(BUILTIN, "n1", &[], None),
-            drv("b.csi", "b", &[], None),
-        ];
-        // Another writer's entry (a `nodeID` neither published nor observed
-        // by this sync) is never removed by name.
-        assert!(remove_driver(&existing, "a.csi", &ids(&["a-other"])).is_none());
-        let next = remove_driver(&existing, "a.csi", &ids(&["a-old", "a"])).expect("changed");
-        assert_eq!(next, [existing[1].clone(), existing[2].clone()]);
-        assert!(remove_driver(&next, "a.csi", &ids(&["a"])).is_none());
-        assert!(remove_driver(&next, "gone.csi", &ids(&["a"])).is_none());
-    }
-
-    #[test]
-    fn allocatable_changes_in_place_and_key_order_is_not_a_change() {
-        let existing = [drv("a.csi", "a", &["k2", "k1"], Some(3))];
-        // Same key set in another order, same allocatable: converged.
-        assert!(
-            install_driver(&existing, &drv("a.csi", "a", &["k1", "k2"], Some(3)))
-                .unwrap()
-                .is_none()
-        );
-        let next = install_driver(&existing, &drv("a.csi", "a", &["k1", "k2"], Some(9)))
-            .unwrap()
-            .expect("allocatable changed");
-        // Kept verbatim except allocatable (the stored key order survives,
-        // which `ValidateCSINodeUpdate` compares as a slice).
-        assert_eq!(next, [drv("a.csi", "a", &["k2", "k1"], Some(9))]);
-        let mk = |d: &[CSINodeDriver]| CSINode {
-            metadata: ObjectMeta {
-                name: "n1".to_owned(),
-                resource_version: "1".to_owned(),
-                ..ObjectMeta::default()
-            },
-            spec: CSINodeSpec {
-                drivers: Some(d.to_vec()),
-            },
-            ..CSINode::default()
-        };
-        assert!(
-            rk_api_storage::validation::validate_csi_node_update(&mk(&next), &mk(&existing))
-                .is_empty()
-        );
-    }
-
-    /// Astra R2 scope cut: a changed `nodeID` / topology key set is refused
-    /// (never a delete-then-re-add), naming the way out.
-    #[test]
-    fn immutable_changes_are_refused() {
-        let existing = [
-            drv(BUILTIN, "n1", &[], None),
-            drv("a.csi", "old-id", &["zone"], None),
-        ];
-        for want in [
-            drv("a.csi", "new-id", &["zone"], None),
-            drv("a.csi", "old-id", &["zone", "rack"], None),
-            drv("a.csi", "old-id", &[], None),
-        ] {
-            let err = install_driver(&existing, &want).unwrap_err();
-            assert!(err.contains("immutable"), "{err}");
-            assert!(err.contains("deregister"), "{err}");
-        }
     }
 
     /// Astra R1 P1-2: invalid candidates are refused before anything is
@@ -2330,91 +1875,6 @@ mod tests {
             .collect()
     }
 
-    /// F-321: installing writes the `NodeGetInfo` topology segments as
-    /// `Node` labels and the `nodeID` into the nodeid annotation (other
-    /// drivers' entries kept, keys sorted as Go's `encoding/json`).
-    #[test]
-    fn install_node_info_adds_topology_labels_and_node_id() {
-        let t = topo(&[("topology.hostpath.csi/node", "n1")]);
-        let m = meta(&[("kubernetes.io/hostname", "n1")], None);
-        let c = install_node_info(&m, "hostpath.csi.k8s.io", "n1", &t).unwrap();
-        assert_eq!(c.labels, t);
-        assert_eq!(
-            c.node_id_annotation,
-            Some(Some(r#"{"hostpath.csi.k8s.io":"n1"}"#.to_owned()))
-        );
-        // Converged: nothing to write.
-        let m = meta(
-            &[("topology.hostpath.csi/node", "n1")],
-            Some(r#"{"hostpath.csi.k8s.io":"n1"}"#),
-        );
-        let c = install_node_info(&m, "hostpath.csi.k8s.io", "n1", &t).unwrap();
-        assert!(c.is_empty(), "{c:?}");
-        // Another driver's entry is kept; a changed nodeID is updated.
-        let m = meta(&[], Some(r#"{"z.csi":"z-1","a.csi":"old"}"#));
-        let c = install_node_info(&m, "a.csi", "new", &BTreeMap::new()).unwrap();
-        assert!(c.labels.is_empty());
-        assert_eq!(
-            c.node_id_annotation,
-            Some(Some(r#"{"a.csi":"new","z.csi":"z-1"}"#.to_owned()))
-        );
-        // Only missing labels are written.
-        let t2 = topo(&[
-            ("topology.example.com/zone", "z1"),
-            ("topology.example.com/rack", "r1"),
-        ]);
-        let m = meta(
-            &[("topology.example.com/zone", "z1")],
-            Some(r#"{"a.csi":"a"}"#),
-        );
-        let c = install_node_info(&m, "a.csi", "a", &t2).unwrap();
-        assert_eq!(c.labels, topo(&[("topology.example.com/rack", "r1")]));
-        assert_eq!(c.node_id_annotation, None);
-    }
-
-    /// F-321: an existing label with another value is a collision (an
-    /// error, nothing to write), never an overwrite.
-    #[test]
-    fn topology_label_collision_is_refused() {
-        let m = meta(&[("topology.example.com/zone", "z1")], None);
-        let t = topo(&[("topology.example.com/zone", "z2")]);
-        let err = install_node_info(&m, "a.csi", "a", &t).unwrap_err();
-        assert!(err.contains("topology value collision"), "{err}");
-        assert!(err.contains(r#""topology.example.com/zone":"z1""#), "{err}");
-    }
-
-    /// F-321: uninstalling removes only that driver's nodeid entry (the
-    /// annotation when it was the last); topology labels stay (upstream).
-    #[test]
-    fn uninstall_node_info_removes_only_the_node_id_entry() {
-        let m = meta(
-            &[("topology.example.com/zone", "z1")],
-            Some(r#"{"a.csi":"a","b.csi":"b"}"#),
-        );
-        let a = ids(&["a"]);
-        assert!(
-            uninstall_node_info(&m, "a.csi", &ids(&["a-other"]))
-                .unwrap()
-                .is_empty(),
-            "another writer's nodeID stays"
-        );
-        let c = uninstall_node_info(&m, "a.csi", &a).unwrap();
-        assert!(c.labels.is_empty());
-        assert_eq!(
-            c.node_id_annotation,
-            Some(Some(r#"{"b.csi":"b"}"#.to_owned()))
-        );
-        let m = meta(&[], Some(r#"{"a.csi":"a"}"#));
-        let c = uninstall_node_info(&m, "a.csi", &a).unwrap();
-        assert_eq!(c.node_id_annotation, Some(None), "last entry: removed");
-        assert!(uninstall_node_info(&m, "gone.csi", &a).unwrap().is_empty());
-        assert!(
-            uninstall_node_info(&meta(&[], None), "a.csi", &a)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
     #[test]
     fn node_id_annotation_parsing_matches_upstream() {
         assert!(node_id_map(&meta(&[], Some(""))).unwrap().is_empty());
@@ -2423,8 +1883,8 @@ mod tests {
             let m = meta(&[], Some(bad));
             let err = node_id_map(&m).unwrap_err();
             assert!(err.contains("failed to parse node's"), "{err}");
-            assert!(install_node_info(&m, "a.csi", "a", &BTreeMap::new()).is_err());
-            assert!(uninstall_node_info(&m, "a.csi", &ids(&["a"])).is_err());
+            let w = want(&[], true, BuiltinDriverState::Unmanaged);
+            assert!(plan_node(&m, &w, true).is_err());
         }
         // Go's encoding/json HTML-escapes; the result still round-trips.
         let ids = topo(&[("a.csi", "<&>\u{2028}")]);
