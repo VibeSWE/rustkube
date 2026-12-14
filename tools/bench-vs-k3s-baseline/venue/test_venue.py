@@ -677,6 +677,111 @@ class RunVenueScript(unittest.TestCase):
                                               'BT_RC=0; bpftool_locate || BT_RC=$?')]
         self.assertEqual(order, sorted(order))
 
+    def test_disk_facts_on_idle_venue_before_bring_up(self) -> None:
+        df = self.text.index('run venue disk-facts --dir "$DISK_DIR"')
+        self.assertLess(self.text.index("run venue facts --mode"), df)
+        self.assertLess(df, self.text.index("# ------------------------------------------------------------------ bring-up"))
+        self.assertIn('if three; then DISK_DIR=/var/lib/machines; else DISK_DIR=/var/lib; fi', self.text)
+        self.assertIn('|| fail "disk facts / fsync baseline failed"', self.text)
+
+    def test_three_node_run_stops_its_nodes_after_collecting_logs(self) -> None:
+        fin = self.text[self.text.index("finish() {"):self.text.index("trap finish EXIT")]
+        self.assertLess(fin.index("collect_logs"), fin.index('machinectl terminate "$m"'))
+        self.assertLess(fin.index('machinectl terminate "$m"'), fin.index("tar -C /var/tmp"))
+
+
+class NspawnSetupRerun(unittest.TestCase):
+    def test_earlier_node_is_gone_before_its_root_is_replaced(self) -> None:
+        t = (HERE / "nspawn-setup.sh").read_text()
+        order = [t.index(s) for s in ('machinectl terminate "$M"', 'machinectl show "$M" >/dev/null 2>&1 || break',
+                                      'umount -l "$t"', 'rm -rf --one-file-system "$R"',
+                                      '[ ! -e "$R" ] || { echo "VENUE_BROKEN', 'cp -a "$B" "$R"')]
+        self.assertEqual(order, sorted(order))
+
+
+class DiskFacts(unittest.TestCase):
+    FIO_JSON = {"fio version": "fio-3.36", "jobs": [{
+        "sync": {"lat_ns": {"min": 500000, "max": 9000000, "mean": 1200000.0,
+                            "percentile": {"50.000000": 1100000, "99.000000": 4200000, "99.900000": 8000000}}},
+        "write": {"iops": 812.34}}]}
+
+    def fake_run(self, calls: list) -> object:
+        fio = self.FIO_JSON
+
+        def run(argv, capture_output=True, text=True, timeout=None):  # noqa: ARG001
+            calls.append(argv)
+            out, rc = "", 0
+            if argv[0] == "findmnt":
+                out = json.dumps({"filesystems": [{"source": "/dev/sda1", "fstype": "ext4",
+                                                   "options": "rw,relatime", "target": "/"}]})
+            elif argv[:2] == ["lsblk", "-nso"]:
+                out = "sda1 part\nsda  disk\n"
+            elif argv[0] == "lsblk":
+                out = json.dumps({"blockdevices": [{"name": "sda", "type": "disk", "rota": False}]})
+            elif argv[0].endswith("fio"):
+                out = json.dumps(fio)
+            return subprocess.CompletedProcess(argv, rc, out, "")
+        return run
+
+    def test_fsync_probe_percentiles_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = v.fsync_probe(Path(td), writes=50, bs=512)
+            self.assertEqual(list(Path(td).iterdir()), [])
+        self.assertEqual((r["writes"], r["bs"]), (50, 512))
+        self.assertTrue(0 <= r["p50_us"] <= r["p95_us"] <= r["p99_us"] <= r["max_us"])
+
+    def test_pct_nearest_rank(self) -> None:
+        vals = list(range(1, 101))
+        self.assertEqual((v._pct(vals, 0.5), v._pct(vals, 0.99), v._pct(vals, 1.0)), (50, 99, 100))
+        self.assertEqual(v._pct([7], 0.99), 7)
+
+    def test_disk_facts_with_fio(self) -> None:
+        calls: list = []
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as sysb:
+            q = Path(sysb, "sda", "queue"); q.mkdir(parents=True)
+            (q / "rotational").write_text("0\n"); (q / "scheduler").write_text("[mq-deadline] none\n")
+            Path(sysb, "sda", "device").mkdir(); Path(sysb, "sda", "device", "model").write_text("Virtual Disk \n")
+            d = v.disk_facts(Path(td), "/usr/bin/fio", run=self.fake_run(calls), sys_block=sysb)
+        self.assertEqual(d["backing_disk"], "sda")
+        self.assertEqual(d["mount"]["fstype"], "ext4")
+        self.assertEqual(d["queue"]["rotational"], "0")
+        self.assertEqual(d["queue"]["scheduler"], "[mq-deadline] none")
+        self.assertEqual(d["queue"]["model"], "Virtual Disk")
+        self.assertIsNone(d["queue"]["write_cache"])
+        self.assertEqual(d["lsblk"]["blockdevices"][0]["name"], "sda")
+        self.assertEqual(d["fio"]["fdatasync_p99_us"], 4200.0)
+        self.assertEqual(d["fio"]["fdatasync_max_us"], 9000.0)
+        self.assertEqual(d["fio"]["write_iops"], 812.3)
+        fio_call = [c for c in calls if c[0].endswith("fio")][0]
+        self.assertIn("--fdatasync=1", fio_call)
+        self.assertIn("--bs=2300", fio_call)
+        self.assertTrue(fio_call[1].startswith("--directory="))
+        self.assertEqual(d["fsync_probe"]["writes"], v.FSYNC_PROBE_WRITES)
+
+    def test_disk_facts_without_fio_and_tool_errors(self) -> None:
+        def broken(argv, **_kw):
+            return subprocess.CompletedProcess(argv, 1, "", "boom")
+        with tempfile.TemporaryDirectory() as td:
+            d = v.disk_facts(Path(td), None, run=broken)
+        self.assertEqual(d["fio"], {"error": "fio not installed"})
+        self.assertIn("error", d["lsblk"])
+        self.assertIsNone(d["backing_disk"])
+        self.assertIn("p99_us", d["fsync_probe"])  # the probe itself never depends on the tools
+
+    def test_backing_disk_of_btrfs_subvolume_on_crypt(self) -> None:
+        seen: list = []
+
+        def run(argv, **_kw):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "dm-0      crypt\nnvme0n1   disk\nnvme0n1p2 part\n", "")
+        self.assertEqual(v.backing_disk("/dev/mapper/root[/@]", run=run), "nvme0n1")
+        self.assertNotIn("[", seen[0][-1])
+        self.assertIsNone(v.backing_disk("tmpfs", run=lambda a, **k: subprocess.CompletedProcess(a, 32, "", "x")))
+
+    def test_disk_facts_refuses_missing_dir(self) -> None:
+        with self.assertRaises(v.VenueError):
+            v.disk_facts(Path("/nonexistent/rkvenue-dir"), None)
+
 
 class ShellSyntax(unittest.TestCase):
     def test_bash_n(self) -> None:

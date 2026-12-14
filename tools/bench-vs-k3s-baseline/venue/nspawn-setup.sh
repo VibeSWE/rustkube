@@ -71,8 +71,15 @@ n=10
 cfg=""
 for M in "${NODES[@]}"; do
   n=$((n + 1)); R=/var/lib/machines/$M; IP=10.77.0.$n
+  # A node left by an earlier run on this host (GitHub-runner pair job): wait until it is gone, lazily detach
+  # any mount still under its root, and never cross a filesystem boundary while removing it.
   machinectl terminate "$M" 2>/dev/null || true
-  rm -rf "$R"; cp -a "$B" "$R"
+  for _ in $(seq 1 60); do machinectl show "$M" >/dev/null 2>&1 || break; sleep 1; done
+  machinectl show "$M" >/dev/null 2>&1 && { echo "VENUE_BROKEN $M: earlier node still running after 60 s"; exit 1; }
+  { findmnt -rn -o TARGET | grep -E "^$R(/|\$)" || true; } | sort -r | while read -r t; do umount -l "$t" || true; done
+  rm -rf --one-file-system "$R"
+  [ ! -e "$R" ] || { echo "VENUE_BROKEN $M: $R could not be removed (a mount left under it?)"; exit 1; }
+  cp -a "$B" "$R"
   echo "$M" > "$R/etc/hostname"; printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$M" > "$R/etc/hosts"
   mkdir -p "$R/etc/systemd/network" "$R/etc/systemd/system/system.slice.d"
   printf '[Slice]\nCPUWeight=100\n' > "$R/etc/systemd/system/system.slice.d/10-rk-cpu.conf"
