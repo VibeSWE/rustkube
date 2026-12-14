@@ -1269,11 +1269,13 @@ impl ValidateCtx<'_> {
 }
 
 /// Whether upstream keeps `sn`'s string format (`formats.go:93-124`): a
-/// validated string format on a `string` or untyped node (an int-or-string
-/// union counts as untyped there).
+/// validated string format on a `string` or untyped node. An int-or-string
+/// union counts as untyped whatever `type` it declares: upstream gives it
+/// the effective type `[integer,string]` first (`validation.go:261-269`,
+/// F-333 audit2 R2-02); its integers never meet a string format.
 fn kept_string_format(sn: &SchemaNode) -> bool {
     sn.format.is_some_and(FormatKind::is_string_format)
-        && matches!(sn.schema_type, None | Some(SchemaType::String))
+        && (sn.is_int_or_string() || matches!(sn.schema_type, None | Some(SchemaType::String)))
 }
 
 fn push_field_path(path: &mut String, key: &str) {
