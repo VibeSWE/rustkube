@@ -48,10 +48,10 @@ use crate::api::{
     PvcObj, SecretObj, ServiceAccountObj, TokenRequestObj, Typed, VolumeAttachmentObj,
     time_to_system,
 };
-pub use crate::csi_claim::CsiSecrets;
-use crate::csi_claim::{
-    check_claim_volume_mode, driver_fs_group_policy, node_affinity_hold, node_secrets,
+pub use crate::csi_claim::{
+    CsiSecrets, LOCAL_VOLUME_FS_GROUP_POLICY, SecretRef, node_affinity_hold, node_secrets,
 };
+use crate::csi_claim::{check_claim_volume_mode, driver_fs_group_policy, volume_used};
 use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
 use crate::error::{Error, ErrorKind, Result, err};
 pub use crate::image_volume::ImageVolume;
@@ -132,15 +132,21 @@ pub struct CsiVolume {
     /// UID of the PV this publication was resolved from (empty when
     /// unknown): node expansion only acts on this exact PV.
     pub pv_uid: String,
-    /// Resolved `spec.csi.nodeStageSecretRef` (`NodeStageVolume` secrets).
-    pub node_stage_secrets: CsiSecrets,
-    /// Resolved `spec.csi.nodePublishSecretRef` (`NodePublishVolume`
-    /// secrets).
-    pub node_publish_secrets: CsiSecrets,
+    /// `spec.csi.nodeStageSecretRef`. Only the reference: the CSI host
+    /// resolves it right before each actual `NodeStageVolume` attempt
+    /// (upstream `getCredentialsFromSecret` at operation time), so a
+    /// rotated or deleted Secret is honoured on retries and an unneeded
+    /// stage Secret never holds a pod.
+    pub node_stage_secret_ref: Option<SecretRef>,
+    /// `spec.csi.nodePublishSecretRef`, resolved by the CSI host before
+    /// each `NodePublishVolume` attempt.
+    pub node_publish_secret_ref: Option<SecretRef>,
     /// `CSIDriver.spec.fsGroupPolicy` (`None`, `File`, or empty /
     /// `ReadWriteOnceWithFSType`, the upstream default). An adopted
     /// `rancher.io/local-path` PV keeps its original plugin's semantics:
-    /// `None` for `hostPath` (never chowned), `File` for `local`.
+    /// `None` for `hostPath` (never chowned) and
+    /// [`LOCAL_VOLUME_FS_GROUP_POLICY`] for `local` (upstream
+    /// `pkg/volume/local`: ownership on the first, unshared mount only).
     pub fs_group_policy: String,
     /// The consuming pod's `securityContext.fsGroup` (set by
     /// [`plan_volumes`]).
@@ -628,15 +634,27 @@ impl VolumeSources {
     }
 }
 
-/// Claims the pod's volumes reference: every `persistentVolumeClaim` name
-/// plus the derived `<pod>-<volume>` claim of every generic `ephemeral`
-/// volume (upstream `ephemeral.VolumeClaimName`). The value is `true` when
-/// some ephemeral volume derives that name, so the claim must be controlled
-/// by this pod ([`rk_volume_binding::claim_is_for_pod`]).
+/// Claims the pod's **used** volumes reference: the `persistentVolumeClaim`
+/// name, or the derived `<pod>-<volume>` claim of a generic `ephemeral`
+/// volume (upstream `ephemeral.VolumeClaimName`), of every volume some
+/// init, regular or ephemeral container lists in `volumeMounts` or
+/// `volumeDevices`. Like upstream `desiredStateOfWorldPopulator` (which
+/// skips volumes no container uses before resolving them), an unused
+/// claim is never resolved, planned or published: its data is never
+/// chowned and its PV, mode or Secrets never hold the pod. The value is
+/// `true` when some ephemeral volume derives that name, so the claim must
+/// be controlled by this pod ([`rk_volume_binding::claim_is_for_pod`]).
 fn claim_names(pod: &v1::Pod) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
-    for c in rk_volume_binding::pod_claim_names(pod) {
-        *out.entry(c.claim).or_insert(false) |= c.ephemeral;
+    for vol in pod
+        .spec
+        .volumes
+        .iter()
+        .filter(|v| volume_used(pod, &v.name))
+    {
+        if let Some((claim, _)) = volume_claim(pod, vol) {
+            *out.entry(claim).or_insert(false) |= vol.volume_source.ephemeral.is_some();
+        }
     }
     out
 }
@@ -737,35 +755,7 @@ async fn resolve_claim<C: RkClient>(
         // is deleted while the node plugin stays registered.
         return Ok(ClaimSource::Csi(Box::new(csi)));
     }
-    let csi = match resolve_csi_attachment(client, ctx, csi, node_name).await? {
-        ClaimSource::Csi(c) => c,
-        other => return Ok(other),
-    };
-    with_node_secrets(client, ctx, *csi, &pv).await
-}
-
-/// Resolves the PV's `nodeStageSecretRef` / `nodePublishSecretRef` into
-/// `csi` (upstream resolves both before each stage / publish; an
-/// unresolvable reference holds the pod and no RPC is made).
-async fn with_node_secrets<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-    mut csi: CsiVolume,
-    pv: &v1::PersistentVolume,
-) -> Result<ClaimSource> {
-    let src = pv.spec.persistent_volume_source.csi.as_deref();
-    let stage = src.and_then(|c| c.node_stage_secret_ref.as_deref());
-    let publish = src.and_then(|c| c.node_publish_secret_ref.as_deref());
-    let pv_name = csi.pv_name.clone();
-    match node_secrets(client, ctx, &pv_name, "nodeStageSecretRef", stage).await? {
-        Ok(s) => csi.node_stage_secrets = s,
-        Err(why) => return Ok(ClaimSource::Pending(why)),
-    }
-    match node_secrets(client, ctx, &pv_name, "nodePublishSecretRef", publish).await? {
-        Ok(s) => csi.node_publish_secrets = s,
-        Err(why) => return Ok(ClaimSource::Pending(why)),
-    }
-    Ok(ClaimSource::Csi(Box::new(csi)))
+    resolve_csi_attachment(client, ctx, csi, node_name).await
 }
 
 /// Checks `CSIDriver.spec.attachRequired` (default `true` when unset or
@@ -1036,11 +1026,12 @@ fn local_path_csi_volume(
         pvc_uid: String::new(),
         pv_uid: pv.metadata.uid.clone(),
         // The original plugin's fsGroup semantics: upstream `hostPath` never
-        // changes ownership, `local` applies `SetVolumeOwnership`.
+        // changes ownership, `local` applies `SetVolumeOwnership` on the
+        // first mount only (never while another pod uses the directory).
         fs_group_policy: if src.host_path.is_some() {
             "None"
         } else {
-            "File"
+            LOCAL_VOLUME_FS_GROUP_POLICY
         }
         .to_owned(),
         ..CsiVolume::default()
@@ -1091,6 +1082,8 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
             block: pv.spec.volume_mode.as_deref() == Some("Block"),
             pvc_uid: String::new(),
             pv_uid: pv.metadata.uid.clone(),
+            node_stage_secret_ref: csi.node_stage_secret_ref.as_deref().map(SecretRef::of),
+            node_publish_secret_ref: csi.node_publish_secret_ref.as_deref().map(SecretRef::of),
             ..CsiVolume::default()
         }));
     }
@@ -2138,6 +2131,10 @@ pub fn plan_volumes(
                 memory: true,
             }
         } else if let Some((claim_name, read_only)) = volume_claim(pod, vol) {
+            if !volume_used(pod, name) {
+                // Never resolved (see `claim_names`): nothing to set up.
+                continue;
+            }
             match sources.claims.get(&claim_name) {
                 Some(ClaimSource::Csi(v)) => {
                     let source = format!("persistentvolume {}", v.pv_name);
