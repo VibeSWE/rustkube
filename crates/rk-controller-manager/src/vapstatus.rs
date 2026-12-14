@@ -209,7 +209,7 @@ mod tests {
     use rk_cel::{CelType, ObjectSchema};
 
     use super::*;
-    use crate::vaptypecheck::Gvk;
+    use crate::vaptypecheck::{BudgetExceeded, Gvk};
 
     /// `apps/v1` `deployments` with an integer `spec.replicas`.
     struct Deployments;
@@ -222,11 +222,15 @@ mod tests {
             }
         }
 
-        fn decl_type(&self, gvk: &Gvk) -> Option<CelType> {
+        fn decl_type(
+            &self,
+            gvk: &Gvk,
+            _budget: &mut u64,
+        ) -> Result<Option<CelType>, BudgetExceeded> {
             let spec = ObjectSchema::new().with_field("replicas", CelType::Int);
-            (gvk.kind == "Deployment").then(|| {
+            Ok((gvk.kind == "Deployment").then(|| {
                 CelType::object(ObjectSchema::new().with_field("spec", CelType::object(spec)))
-            })
+            }))
         }
     }
 

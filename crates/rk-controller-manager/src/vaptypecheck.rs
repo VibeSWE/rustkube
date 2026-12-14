@@ -16,6 +16,25 @@
 //!
 //! Upstream names a schema's root type `<Kind><nanoseconds>`; here it is
 //! `<Kind>`, so object type names in warnings lack the (random) digits.
+//! Type identity still follows upstream: `object` and `oldObject` share one
+//! declaration, while `params` is an independent declaration even when
+//! `paramKind` is the matched kind, so `object == params` is an overload
+//! error as upstream reports it ([`rk_cel::CelType::assign_type_identity`]).
+//!
+//! # Work bound
+//!
+//! One policy's check spends at most [`TYPE_CHECK_BUDGET`] work units:
+//! the resolver charges schema documents by size and declarations per node
+//! it builds, naming the declaration charges its type names' length, and
+//! every expression (and variable) checked against a kind charges its
+//! source length. Declarations are shared, not copied: a
+//! declaration's object tree is built once per kind and every environment
+//! and checked node holds the same `Arc`. Once the budget runs out the
+//! check stops and the policy's result is the warnings found so far plus
+//! one warning at the expression it stopped at ([`budget_warning`]): a
+//! deterministic, visible result that never claims an unchecked expression
+//! clean (`typeChecking: {}` would), and the controller moves on to the
+//! next policy.
 
 use std::fmt;
 use std::sync::Arc;
@@ -28,6 +47,31 @@ pub use rk_cel::CelType;
 
 /// Upstream `maxTypesToCheck`: kinds resolved per resource rule.
 pub const MAX_TYPES_TO_CHECK: usize = 10;
+
+/// Work units one policy's type check may spend (module docs). A unit is
+/// one declaration node, 256 schema document bytes, 16 bytes of a
+/// declaration type name ([`rk_cel::TYPE_NAME_BYTES_PER_UNIT`]), or one
+/// expression source byte checked against one kind; a built-in Deployment
+/// costs a few thousand.
+pub const TYPE_CHECK_BUDGET: u64 = 500_000;
+
+/// The type check's work budget ran out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BudgetExceeded;
+
+/// Takes `units` from `budget`, or empties it and fails.
+fn charge(budget: &mut u64, units: u64) -> Result<(), BudgetExceeded> {
+    match budget.checked_sub(units) {
+        Some(rest) => {
+            *budget = rest;
+            Ok(())
+        }
+        None => {
+            *budget = 0;
+            Err(BudgetExceeded)
+        }
+    }
+}
 
 /// A group, version and kind; ordered like upstream `sortGVKList`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -73,8 +117,13 @@ pub trait PolicySchemaResolver: Send + Sync {
     fn kinds_for(&self, group: &str, version: &str, resource: &str) -> Vec<Gvk>;
 
     /// The kind's CEL declaration type (`common.SchemaDeclType` of its served
-    /// OpenAPI schema, unnamed), or `None` when it has none.
-    fn decl_type(&self, gvk: &Gvk) -> Option<CelType>;
+    /// OpenAPI schema, unnamed), or `None` when it has none. Charges
+    /// `budget` for its work (document bytes read, nodes built) and stops
+    /// with [`BudgetExceeded`] when it runs out.
+    ///
+    /// # Errors
+    /// [`BudgetExceeded`] when `budget` runs out.
+    fn decl_type(&self, gvk: &Gvk, budget: &mut u64) -> Result<Option<CelType>, BudgetExceeded>;
 }
 
 /// A shared [`PolicySchemaResolver`] (the manager configuration's handle).
@@ -163,14 +212,29 @@ fn params_gvk(policy: &ValidatingAdmissionPolicy) -> Gvk {
     Gvk::new(group, version, &pk.kind)
 }
 
-/// Upstream `declType`: the named declaration type of `gvk`.
-fn decl_type(resolver: &dyn PolicySchemaResolver, gvk: &Gvk) -> Option<CelType> {
+/// Declaration identity of the matched kinds' `object` / `oldObject`.
+const OBJECT_IDENTITY: u32 = 1;
+/// Declaration identity of `params` (independent of `object`'s).
+const PARAMS_IDENTITY: u32 = 2;
+
+/// Upstream `declType`: the named declaration type of `gvk`, one
+/// independent declaration per `identity`.
+fn decl_type(
+    resolver: &dyn PolicySchemaResolver,
+    gvk: &Gvk,
+    identity: u32,
+    budget: &mut u64,
+) -> Result<Option<CelType>, BudgetExceeded> {
     if gvk.is_empty() {
-        return None;
+        return Ok(None);
     }
-    resolver
-        .decl_type(gvk)
-        .map(|t| t.assign_type_names(&gvk.kind))
+    let Some(ty) = resolver.decl_type(gvk, budget)? else {
+        return Ok(None);
+    };
+    match ty.assign_type_identity(&gvk.kind, identity, budget) {
+        Some(ty) => Ok(Some(ty)),
+        None => Err(BudgetExceeded),
+    }
 }
 
 fn named(name: &str, fields: Vec<(&str, CelType)>) -> CelType {
@@ -321,7 +385,8 @@ fn kind_env(
     params: Option<&CelType>,
     policy: &ValidatingAdmissionPolicy,
     config: &CompileConfig,
-) -> CompileEnv {
+    budget: &mut u64,
+) -> Result<CompileEnv, BudgetExceeded> {
     let base = |variables: CelType| {
         let mut env = CompileEnv::new(CelType::Dyn)
             .without_self()
@@ -340,6 +405,7 @@ fn kind_env(
     // the ones before it; one that does not compile is typed `dyn`.
     let mut fields: Vec<(String, CelType)> = Vec::new();
     for v in &policy.spec.variables {
+        charge(budget, source_units(&v.expression))?;
         let env = base(variables_type(&fields));
         let ty = check_diagnostics(&v.expression, &env, config)
             .ok()
@@ -348,7 +414,14 @@ fn kind_env(
         fields.retain(|(name, _)| name != &v.name);
         fields.push((v.name.clone(), ty));
     }
-    base(variables_type(&fields))
+    Ok(base(variables_type(&fields)))
+}
+
+/// Work units of checking `expr` against one kind.
+fn source_units(expr: &str) -> u64 {
+    u64::try_from(expr.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1)
 }
 
 fn variables_type(fields: &[(String, CelType)]) -> CelType {
@@ -361,49 +434,114 @@ fn variables_type(fields: &[(String, CelType)]) -> CelType {
 
 /// Upstream `TypeChecker.Check`: the policy's expression warnings (empty when
 /// every expression type checks cleanly against every resolved kind, or no
-/// kind resolves).
+/// kind resolves), within [`TYPE_CHECK_BUDGET`] (module docs).
 #[must_use]
 pub fn check_policy(
     resolver: &dyn PolicySchemaResolver,
     policy: &ValidatingAdmissionPolicy,
 ) -> Vec<ExpressionWarning> {
-    let config = CompileConfig::default();
-    let pgvk = params_gvk(policy);
-    let params = (!pgvk.is_empty()).then(|| decl_type(resolver, &pgvk).unwrap_or(CelType::Dyn));
-    let envs: Vec<(Gvk, CompileEnv)> = types_to_check(resolver, policy)
-        .into_iter()
-        .filter_map(|gvk| {
-            let object = decl_type(resolver, &gvk)?;
-            let env = kind_env(&object, params.as_ref(), policy, &config);
-            Some((gvk, env))
-        })
-        .collect();
+    check_policy_within(resolver, policy, TYPE_CHECK_BUDGET)
+}
+
+/// [`check_policy`] with a budget of `budget` work units.
+#[must_use]
+pub fn check_policy_within(
+    resolver: &dyn PolicySchemaResolver,
+    policy: &ValidatingAdmissionPolicy,
+    budget: u64,
+) -> Vec<ExpressionWarning> {
+    let mut budget = budget;
     let mut warnings = Vec::new();
-    for (i, v) in policy.spec.validations.iter().enumerate() {
-        let exprs = [
-            ("expression", v.expression.as_str()),
-            ("messageExpression", v.message_expression.as_str()),
-        ];
-        for (field, expr) in exprs {
-            if field == "messageExpression" && expr.is_empty() {
-                continue;
-            }
-            let warning = check_expression(&envs, expr, &config);
-            if !warning.is_empty() {
-                warnings.push(ExpressionWarning {
-                    field_ref: format!("spec.validations[{i}].{field}"),
-                    warning,
-                });
-            }
+    // The expression being checked when the budget ran out (during
+    // resolution: the first one).
+    let mut at = 0;
+    let checked = check_into(resolver, policy, &mut budget, &mut warnings, &mut at);
+    if checked.is_err() {
+        if let Some(field_ref) = expression_fields(policy).nth(at).map(|(f, _)| f) {
+            warnings.push(ExpressionWarning {
+                field_ref,
+                warning: budget_warning(),
+            });
         }
     }
     warnings
 }
 
+/// The warning that ends a check whose budget ran out.
+#[must_use]
+pub fn budget_warning() -> String {
+    format!(
+        "type checking incomplete: the policy exceeds the type-checking work limit \
+         ({TYPE_CHECK_BUDGET} units: schemas and expressions too large); this and later \
+         expressions were not checked\n"
+    )
+}
+
+/// The checked expressions in order: `(fieldRef, source)` of every
+/// `spec.validations[i].expression` and non-empty `messageExpression`.
+fn expression_fields(policy: &ValidatingAdmissionPolicy) -> impl Iterator<Item = (String, &str)> {
+    policy
+        .spec
+        .validations
+        .iter()
+        .enumerate()
+        .flat_map(|(i, v)| {
+            let message = (!v.message_expression.is_empty()).then(|| {
+                (
+                    format!("spec.validations[{i}].messageExpression"),
+                    v.message_expression.as_str(),
+                )
+            });
+            core::iter::once((
+                format!("spec.validations[{i}].expression"),
+                v.expression.as_str(),
+            ))
+            .chain(message)
+        })
+}
+
+fn check_into(
+    resolver: &dyn PolicySchemaResolver,
+    policy: &ValidatingAdmissionPolicy,
+    budget: &mut u64,
+    warnings: &mut Vec<ExpressionWarning>,
+    at: &mut usize,
+) -> Result<(), BudgetExceeded> {
+    let config = CompileConfig::default();
+    let pgvk = params_gvk(policy);
+    let params = if pgvk.is_empty() {
+        None
+    } else {
+        Some(decl_type(resolver, &pgvk, PARAMS_IDENTITY, budget)?.unwrap_or(CelType::Dyn))
+    };
+    let mut envs: Vec<(Gvk, CompileEnv)> = Vec::new();
+    for gvk in types_to_check(resolver, policy) {
+        let Some(object) = decl_type(resolver, &gvk, OBJECT_IDENTITY, budget)? else {
+            continue;
+        };
+        let env = kind_env(&object, params.as_ref(), policy, &config, budget)?;
+        envs.push((gvk, env));
+    }
+    for (i, (field_ref, expr)) in expression_fields(policy).enumerate() {
+        *at = i;
+        let warning = check_expression(&envs, expr, &config, budget)?;
+        if !warning.is_empty() {
+            warnings.push(ExpressionWarning { field_ref, warning });
+        }
+    }
+    Ok(())
+}
+
 /// Upstream `CheckExpression` + `TypeCheckingResults.String()`.
-fn check_expression(envs: &[(Gvk, CompileEnv)], expr: &str, config: &CompileConfig) -> String {
+fn check_expression(
+    envs: &[(Gvk, CompileEnv)],
+    expr: &str,
+    config: &CompileConfig,
+    budget: &mut u64,
+) -> Result<String, BudgetExceeded> {
     let mut results: Vec<String> = Vec::new();
     for (gvk, env) in envs {
+        charge(budget, source_units(expr))?;
         match check_diagnostics(expr, env, config) {
             Ok(d) if d.is_empty() => {}
             Ok(d) => results.push(format!("{gvk}: {}\n", d.to_celgo_string())),
@@ -412,7 +550,7 @@ fn check_expression(envs: &[(Gvk, CompileEnv)], expr: &str, config: &CompileConf
             Err(e) => results.push(format!("{gvk}: ERROR: <input>:1:1: {}\n", e.message())),
         }
     }
-    results.join("\n")
+    Ok(results.join("\n"))
 }
 
 #[cfg(test)]
@@ -441,16 +579,43 @@ mod tests {
             }
         }
 
-        fn decl_type(&self, gvk: &Gvk) -> Option<CelType> {
+        fn decl_type(
+            &self,
+            gvk: &Gvk,
+            budget: &mut u64,
+        ) -> Result<Option<CelType>, BudgetExceeded> {
+            charge(budget, 10)?;
             let spec = ObjectSchema::new().with_field("replicas", CelType::Int);
-            let data = ObjectSchema::new().with_field("data", string_map());
-            match gvk.kind.as_str() {
+            let meta = ObjectSchema::new().with_field("name", CelType::string());
+            let data = ObjectSchema::new()
+                .with_field("data", string_map())
+                .with_field("metadata", CelType::object(meta));
+            Ok(match gvk.kind.as_str() {
                 "Deployment" => Some(CelType::object(
                     ObjectSchema::new().with_field("spec", CelType::object(spec)),
                 )),
                 "ConfigMap" => Some(CelType::object(data)),
                 _ => None,
-            }
+            })
+        }
+    }
+
+    /// A served kind whose declaration costs `cost` units to build.
+    struct Costly(u64);
+
+    impl PolicySchemaResolver for Costly {
+        fn kinds_for(&self, group: &str, version: &str, resource: &str) -> Vec<Gvk> {
+            Fake.kinds_for(group, version, resource)
+        }
+
+        fn decl_type(
+            &self,
+            gvk: &Gvk,
+            budget: &mut u64,
+        ) -> Result<Option<CelType>, BudgetExceeded> {
+            charge(budget, self.0)?;
+            let mut unbounded = u64::MAX;
+            Fake.decl_type(gvk, &mut unbounded)
         }
     }
 
@@ -625,5 +790,145 @@ mod tests {
             "{}",
             w[0].warning
         );
+    }
+
+    /// RC16FB-03-C: `params` is a declaration independent of `object` even
+    /// for the same kind (upstream names them `ConfigMap<n1>` and
+    /// `ConfigMap<n2>`), while `object` and `oldObject` share one: upstream
+    /// v1.37.3 `TypeChecker` output with the digits stripped.
+    #[test]
+    fn rc17_fb03c_params_of_the_matched_kind_are_a_distinct_type() {
+        let mut p = policy(
+            &[("", "v1", "configmaps")],
+            &[
+                ("object == params", ""),
+                ("object == oldObject", ""),
+                ("object.metadata == params.metadata", ""),
+                ("object.data == params.data", ""),
+                ("[object, params].size() > 0", ""),
+                ("object.metadata == oldObject.metadata", ""),
+            ],
+        );
+        p.spec.param_kind = Some(Box::new(ParamKind {
+            api_version: "v1".to_owned(),
+            kind: "ConfigMap".to_owned(),
+        }));
+        let w = check_policy(&Fake, &p);
+        let got: Vec<(&str, &str)> = w
+            .iter()
+            .map(|w| (w.field_ref.as_str(), w.warning.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "spec.validations[0].expression",
+                    "/v1, Kind=ConfigMap: ERROR: <input>:1:8: found no matching overload for \
+                     '_==_' applied to '(ConfigMap, ConfigMap)'\n | object == params\n | \
+                     .......^\n"
+                ),
+                (
+                    "spec.validations[2].expression",
+                    "/v1, Kind=ConfigMap: ERROR: <input>:1:17: found no matching overload for \
+                     '_==_' applied to '(ConfigMap.metadata, ConfigMap.metadata)'\n | \
+                     object.metadata == params.metadata\n | ................^\n"
+                ),
+                (
+                    "spec.validations[4].expression",
+                    "/v1, Kind=ConfigMap: ERROR: <input>:1:10: expected type 'ConfigMap' but \
+                     found 'ConfigMap'\n | [object, params].size() > 0\n | .........^\n"
+                ),
+            ]
+        );
+    }
+
+    /// RC16FB-03-E: a check whose work budget runs out stops: the warnings
+    /// found so far are kept and one limit warning marks the expression it
+    /// stopped at; the result is the same every time, and a policy that
+    /// fits is unaffected.
+    #[test]
+    fn rc17_fb03e_budget_exhaustion_is_deterministic() {
+        let p = policy(
+            &[DEPLOYMENTS],
+            &[
+                ("object.spec.replicas > '1'", ""),
+                ("object.spec.replicas > 1", "'n: ' + object.spec.replicas"),
+            ],
+        );
+        // Resolution alone exceeds the budget: the first expression.
+        for _ in 0..2 {
+            let w = check_policy_within(&Costly(1_000), &p, 999);
+            assert_eq!(w.len(), 1);
+            assert_eq!(w[0].field_ref, "spec.validations[0].expression");
+            assert_eq!(w[0].warning, budget_warning());
+        }
+        // Resolution fits; the budget runs out at the second expression
+        // (27 and 25 units): the first one's warning is kept.
+        let w = check_policy_within(&Costly(1_000), &p, 1_000 + 27 + 10);
+        let got: Vec<&str> = w.iter().map(|w| w.field_ref.as_str()).collect();
+        assert_eq!(
+            got,
+            [
+                "spec.validations[0].expression",
+                "spec.validations[1].expression"
+            ]
+        );
+        assert!(w[0].warning.contains("'_>_' applied to '(int, string)'"));
+        assert_eq!(w[1].warning, budget_warning());
+        // With the default budget the same policy is checked in full.
+        let w = check_policy(&Costly(1_000), &p);
+        let got: Vec<&str> = w.iter().map(|w| w.field_ref.as_str()).collect();
+        assert_eq!(
+            got,
+            [
+                "spec.validations[0].expression",
+                "spec.validations[1].messageExpression"
+            ]
+        );
+    }
+
+    /// A served Deployment nested `depth` objects deep under property names
+    /// of `len` bytes: each object's type name is `O(depth * len)` long.
+    struct Deep(usize, usize);
+
+    impl PolicySchemaResolver for Deep {
+        fn kinds_for(&self, group: &str, version: &str, resource: &str) -> Vec<Gvk> {
+            Fake.kinds_for(group, version, resource)
+        }
+
+        fn decl_type(
+            &self,
+            _gvk: &Gvk,
+            budget: &mut u64,
+        ) -> Result<Option<CelType>, BudgetExceeded> {
+            charge(budget, u64::try_from(self.0).unwrap_or(u64::MAX))?;
+            let field = "n".repeat(self.1);
+            let mut ty = CelType::object(ObjectSchema::new().with_field("replicas", CelType::Int));
+            for _ in 0..self.0 {
+                ty = CelType::object(ObjectSchema::new().with_field(&field, ty));
+            }
+            Ok(Some(ty))
+        }
+    }
+
+    /// RC16FB-03-E: upstream's per-object type names are charged by length
+    /// before they are built, so a deep schema with long property names
+    /// stops at the budget (deterministically) instead of building names
+    /// quadratic in its depth.
+    #[test]
+    fn rc17_fb03e_type_names_are_charged() {
+        let p = policy(&[DEPLOYMENTS], &[("object.metadata == null", "")]);
+        // 64 levels of 64-byte names: the names alone total over 8000 units.
+        for _ in 0..2 {
+            let w = check_policy_within(&Deep(64, 64), &p, 5_000);
+            assert_eq!(w.len(), 1);
+            assert_eq!(w[0].field_ref, "spec.validations[0].expression");
+            assert_eq!(w[0].warning, budget_warning());
+        }
+        // Within the default budget it is checked in full: `metadata` is
+        // not a field of this declaration.
+        let w = check_policy(&Deep(64, 64), &p);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].warning.contains("undefined field 'metadata'"), "{w:?}");
     }
 }
