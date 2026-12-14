@@ -8,13 +8,16 @@
 //!    acknowledged records would silently vanish). Segment magic with another format version →
 //!    [`crate::WalErrorKind::UnsupportedFormat`] at once, under every policy (a rollback never
 //!    scrubs a newer binary's segment; see the version contract in [`crate::frame`]).
-//!    * **Interrupted slot transition (step 1a)** (audit RC16FA-01-R4-A3): a header write or
-//!      header zeroing may persist any byte prefix of its block, so a corrupt block 0 is
-//!      [`SlotState::Unused`] instead when the slot's data region is all zero (an activation
-//!      or scrub cut: no frame, so no acknowledged record), or when it is a retirement cut:
-//!      the recovered chain starts at or below the caller's verified compaction floor + 1
-//!      (so it needs nothing from this slot) and every CRC-valid frame left in the slot holds
-//!      only records at or below that floor. Any other corrupt header stays corrupt.
+//!    * **Interrupted slot transition (step 1a)** (audits RC16FA-01-R4-A3, R5-A3): a header
+//!      write or header zeroing may persist any byte prefix of its block, so a corrupt block 0
+//!      is [`SlotState::Unused`] instead when the slot's data region is all zero (an
+//!      activation or scrub cut: no frame, so no acknowledged record), or when it is a
+//!      retirement cut, recognised by the chain alone: the recovered chain is non-empty and
+//!      starts at or below the caller's verified compaction floor + 1 (so the floor and the
+//!      chain hold every record without this slot, whatever old frames or frame images its
+//!      body keeps), unless the slot's block 1 holds a CRC-valid frame that continues the
+//!      chain (a newer epoch or index: the newest segment of a full ring whose header rotted).
+//!      Any other corrupt header stays corrupt, and a read-only open (no floor) never retires.
 //! 2. Order candidates by `epoch` (strictly increasing; a duplicate is a chain break).
 //! 3. Scan each candidate from offset 4096 with a **bounded** read window (1 MiB, grown to
 //!    one frame — at most 4 MiB — only when a large-frame segment holds a longer frame; never
