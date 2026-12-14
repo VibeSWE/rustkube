@@ -1,0 +1,43 @@
+# Verification only. Check out the four-workflow change without this job.
+name: MQ RC build toolchain
+on:
+  push:
+    branches: [t3/mq-rc17-gcc]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 506b1e7c3ec4a54fd33911d308ef17754cec227b
+          fetch-depth: 2
+      - name: Verify the candidate and install the RC toolchain packages
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "506b1e7c3ec4a54fd33911d308ef17754cec227b"
+          test "$(git rev-parse 'HEAD^{tree}')" = "d7827b36a68776052779df19fd4197f4a263f299"
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/'
+          # GCC startup objects affect the release digest even with the same rustc.
+          RC_GCC=13.3.0-6ubuntu2~24.04.2
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler "gcc-13=$RC_GCC" \
+            "gcc-13-x86-64-linux-gnu=$RC_GCC" "libgcc-13-dev=$RC_GCC"
+          dpkg-query -W gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev libc6-dev
+          for p in gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev; do
+            test "$(dpkg-query -W -f='${Version}' "$p")" = '13.3.0-6ubuntu2~24.04.2'
+          done
+          gcc --version
+          printf 'int main(void) { return 0; }\n' | gcc -x c - -o "$RUNNER_TEMP/test-link"
+          "$RUNNER_TEMP/test-link"
+          readelf -p .comment "$RUNNER_TEMP/test-link"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting and workspace rules
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          git diff --exit-code HEAD
