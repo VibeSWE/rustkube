@@ -124,8 +124,11 @@ where
         let slots = Arc::clone(&self.slots);
         let client = client.clone();
         Box::pin(async move {
-            let deadline =
-                tokio::time::Instant::now() + Duration::from_secs(CONVERSION_WEBHOOK_TIMEOUT_SECS);
+            // Bounded by the request deadline (read on the request's task,
+            // which awaits this call).
+            let deadline = crate::request_deadline::bound(
+                tokio::time::Instant::now() + Duration::from_secs(CONVERSION_WEBHOOK_TIMEOUT_SECS),
+            );
             let fut = call(pipeline, slots, client, body, deadline);
             match tokio::time::timeout_at(deadline, fut).await {
                 Ok(r) => r.map_err(|e| e.to_string()),

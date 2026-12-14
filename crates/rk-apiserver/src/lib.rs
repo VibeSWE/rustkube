@@ -81,6 +81,7 @@ pub mod pod_resize_admission;
 mod quota;
 pub mod rbac;
 pub mod registry;
+mod request_deadline;
 pub mod rest;
 pub mod selector;
 pub mod server;
