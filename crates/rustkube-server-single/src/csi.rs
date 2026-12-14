@@ -66,7 +66,7 @@ use tokio::task::JoinHandle;
 
 use crate::audit::AuditingLoopback;
 use crate::csi_gate::{ApiResolver, Gate, GatedBackend, OpResolver};
-use crate::csi_node_sync::CsiNodeSync;
+use crate::csi_node_sync::{BuiltinDriverState, CsiNodeSync};
 
 /// How long one publish / unpublish waits before the kubelet retries.
 pub const CSI_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1457,13 +1457,14 @@ impl NodeCsi {
     where
         C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
     {
-        // RC16FC-01-B: a ready built-in driver is published in `CSINode` by
-        // the node itself, independently of any provisioner.
-        let sync = if local.driver().is_some() {
-            sync.with_builtin_driver()
+        // RC16FC-01-B: the node itself reconciles the built-in driver's
+        // `CSINode` entry to its state, independently of any provisioner:
+        // published when ready, removed when disabled or failed to open.
+        let sync = sync.with_builtin_driver(if local.driver().is_some() {
+            BuiltinDriverState::Ready
         } else {
-            sync
-        };
+            BuiltinDriverState::Unavailable
+        });
         let csi = Self::start_inner(
             local,
             csi_root,
