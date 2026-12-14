@@ -6,13 +6,17 @@
 //!
 //! Every call reads one immutable catalog snapshot (the catalog's lock is
 //! held only to clone its `Arc`) and awaits nothing. The resolver holds the
-//! pipeline weakly: once the server is gone it resolves nothing.
+//! pipeline weakly: once the server is gone it resolves nothing. Resolution
+//! is charged against the caller's per-policy work budget
+//! ([`rk_controller_manager::vaptypecheck::TYPE_CHECK_BUDGET`]).
 
 use std::sync::{Arc, Weak};
 
 use rk_apiserver::ApiPipeline;
 use rk_apiserver::openapi::decltype;
-use rk_controller_manager::vaptypecheck::{CelType, Gvk, PolicySchemaResolver, PolicySchemaSource};
+use rk_controller_manager::vaptypecheck::{
+    BudgetExceeded, CelType, Gvk, PolicySchemaResolver, PolicySchemaSource,
+};
 use rk_store_api::KvStore;
 
 /// A [`PolicySchemaResolver`] over `pipeline`'s served catalog.
@@ -34,14 +38,16 @@ where
             .collect()
     }
 
-    fn decl_type(&self, gvk: &Gvk) -> Option<CelType> {
-        let pipeline = self.0.upgrade()?;
+    fn decl_type(&self, gvk: &Gvk, budget: &mut u64) -> Result<Option<CelType>, BudgetExceeded> {
+        let Some(pipeline) = self.0.upgrade() else {
+            return Ok(None);
+        };
         let snap = pipeline.catalog().snapshot();
         let gvk = decltype::Gvk::new(&gvk.group, &gvk.version, &gvk.kind);
-        let mut unbounded = u64::MAX;
-        decltype::resolve_decl_type(&snap, &gvk, &mut unbounded)
-            .ok()
-            .flatten()
+        match decltype::resolve_decl_type(&snap, &gvk, budget) {
+            Ok(ty) => Ok(ty),
+            Err(decltype::BudgetExceeded) => Err(BudgetExceeded),
+        }
     }
 }
 

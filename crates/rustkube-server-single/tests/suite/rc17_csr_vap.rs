@@ -852,3 +852,134 @@ async fn rc17_fb03a_vap_status_publishes_type_checking_per_generation() {
     assert_eq!(v["status"]["typeChecking"], json!({}), "{v}");
     h.shutdown().await.unwrap();
 }
+
+/// RC16FB-03-E on the shipped server: a large valid CRD is type checked in
+/// full; a policy whose expressions exceed the per-policy work limit gets
+/// one deterministic limit warning (and no claim that the rest is clean);
+/// a policy created after it is still observed and checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc17_fb03e_vap_status_bounds_type_checking_work() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+
+    // A CRD of 150 objects of 150 integers each.
+    let leaf: serde_json::Map<String, Value> = (0..150)
+        .map(|i| (format!("field{i}"), json!({"type": "integer"})))
+        .collect();
+    let groups: serde_json::Map<String, Value> = (0..150)
+        .map(|i| {
+            let o = json!({"type": "object", "properties": leaf.clone()});
+            (format!("group{i}"), o)
+        })
+        .collect();
+    let body = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "bigs.rc17.example.com"},
+        "spec": {
+            "group": "rc17.example.com",
+            "names": {"plural": "bigs", "singular": "big", "kind": "Big"},
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {"openAPIV3Schema": {
+                    "type": "object",
+                    "properties": {"spec": {"type": "object", "properties": groups}},
+                }},
+            }],
+        },
+    });
+    let (code, v) = api
+        .write(
+            "POST",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            "application/json",
+            &body.to_string(),
+        )
+        .await;
+    assert_eq!(code, 201, "create CRD: {v}");
+    eventually(
+        "the large CRD's schema is served",
+        Duration::from_secs(30),
+        || async {
+            let (code, v) = api.get("/openapi/v3/apis/rc17.example.com/v1").await;
+            let served = v["components"]["schemas"]
+                .as_object()
+                .is_some_and(|m| m.keys().any(|k| k.ends_with(".Big")));
+            (code == 200 && served).then_some(())
+        },
+    )
+    .await;
+    create_policy_for(
+        &api,
+        "rc17-big",
+        ("rc17.example.com", "v1", "bigs"),
+        "object.spec.group149.field149 > 'x'",
+    )
+    .await;
+    let v = observed(&api, "rc17-big", 1).await;
+    let warnings = &v["status"]["typeChecking"]["expressionWarnings"];
+    assert_eq!(warnings.as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(
+        warnings[0]["fieldRef"], "spec.validations[0].expression",
+        "{v}"
+    );
+    let warning = warnings[0]["warning"].as_str().unwrap();
+    assert!(
+        warning.starts_with("rc17.example.com/v1, Kind=Big: ERROR: <input>:1:")
+            && warning.contains("found no matching overload for '_>_' applied to '(int, string)'"),
+        "{v}"
+    );
+
+    // 100 valid expressions of ~5000 bytes each against Deployments: over
+    // the 500000-unit limit.
+    let long = "a".repeat(5_000);
+    let validations: Vec<Value> = (0..100)
+        .map(|_| json!({"expression": format!("'{long}' != ''")}))
+        .collect();
+    create_policy_with(&api, "rc17-over-limit", DEPLOYMENTS, json!(validations)).await;
+    create_policy_for(
+        &api,
+        "rc17-after",
+        DEPLOYMENTS,
+        "object.spec.replicas > '1'",
+    )
+    .await;
+    let v = observed(&api, "rc17-over-limit", 1).await;
+    let warnings = v["status"]["typeChecking"]["expressionWarnings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "one limit warning, nothing else: {v}");
+    let at = warnings[0]["fieldRef"].as_str().unwrap();
+    let index: usize = at
+        .strip_prefix("spec.validations[")
+        .and_then(|r| r.strip_suffix("].expression"))
+        .and_then(|i| i.parse().ok())
+        .unwrap_or_else(|| panic!("{at}"));
+    assert!((80..100).contains(&index), "{at}");
+    assert_eq!(
+        warnings[0]["warning"],
+        "type checking incomplete: the policy exceeds the type-checking work limit \
+         (500000 units: schemas and expressions too large); this and later expressions were \
+         not checked\n",
+        "{v}"
+    );
+    let v = observed(&api, "rc17-after", 1).await;
+    assert_eq!(
+        v["status"]["typeChecking"],
+        type_checking(&[("spec.validations[0].expression", CONFUSED_WARNING)]),
+        "{v}"
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for name in ["rc17-big", "rc17-over-limit", "rc17-after"] {
+        assert_eq!(status_writes(h.audit(), name), 1, "{name}");
+    }
+    h.shutdown().await.unwrap();
+}
