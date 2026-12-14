@@ -182,6 +182,16 @@ options:
   --unit-dir DIR      unit directory (default: /etc/systemd/system)
   --no-start          enable only; do not (re)start
   --print             print the unit(s) to stdout; change nothing (no root needed)
+  --check             run every check install-service runs before it writes,
+                      then stop: change nothing (install.sh runs it first)
+  --check-config PATH with --check: the server configuration as it will be (in
+                      place of /etc/rustkube/config.yaml)
+
+A voter and a worker share one host only in the default layout: default data,
+PKI, Raft TLS, run and runtime-socket paths for both roles, their units only
+in /etc/systemd/system with no drop-ins, no symlink or mount point at their
+roots, and `pod-network-backend: host-gw` named by both (the server's config
+and the agent's RUSTKUBE_AGENT_ARGS in /etc/rustkube/agent/agent.env).
 ";
 
 /// What to install.
@@ -515,6 +525,8 @@ struct Args {
     unit_dir: Option<PathBuf>,
     no_start: bool,
     print: bool,
+    check: bool,
+    check_config: Option<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Result<Option<Args>, String> {
@@ -555,8 +567,13 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
             "--unit-dir" => a.unit_dir = Some(PathBuf::from(value()?)),
             "--no-start" => a.no_start = true,
             "--print" => a.print = true,
+            "--check" => a.check = true,
+            "--check-config" => a.check_config = Some(PathBuf::from(value()?)),
             other => return Err(format!("unexpected argument {other:?}")),
         }
+    }
+    if a.check_config.is_some() && (!a.check || a.agent) {
+        return Err("--check-config goes with --check, for the server role".to_owned());
     }
     if a.agent {
         if a.server.is_none() {
@@ -649,18 +666,23 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         .unit_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_UNIT_DIR));
-    // A2-6: the roles systemd has loaded, wherever their unit files live.
-    let roles = match hostroles::query_units()
-        .and_then(|u| hostroles::discover(u, &hostroles::read_file))
-        .and_then(|roles| check_host(&mode, &units, &roles, &hostroles::read_file).map(|()| roles))
-    {
-        Ok(roles) => roles,
-        Err(msg) => {
+    let plan = match preflight(&a, &mode, &bin, &unit_dir, &units, &colocation::Host) {
+        Ok(p) => p,
+        Err(Stop::Refused(msg)) => {
             drop(writeln!(err, "rustkube: {msg}"));
             return EXIT_REFUSED;
         }
+        Err(Stop::Failed(msg)) => return fail(err, &msg),
     };
-    let rt = match install(&a, &mode, &bin, &unit_dir, &units, &roles, err) {
+    if a.check {
+        drop(writeln!(
+            out,
+            "install-service --check: every check passed; nothing was written"
+        ));
+        return 0;
+    }
+    let roles = &plan.roles;
+    let rt = match install(&a, &unit_dir, &units, &plan, err) {
         Ok(rt) => rt,
         Err(e) => return fail(err, &e),
     };
@@ -680,6 +702,147 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     0
 }
 
+/// Why [`preflight`] stopped an install.
+enum Stop {
+    /// The host's layout or state does not allow it ([`EXIT_REFUSED`]).
+    Refused(String),
+    /// A bad input (binary, CA, token).
+    Failed(String),
+}
+
+/// What [`preflight`] established: everything [`install`] writes from.
+struct Plan {
+    /// The roles this host runs.
+    roles: hostroles::Roles,
+    /// What becomes of a running agent runtime.
+    rt: RtUnit,
+    /// The agent files to write (agent installs).
+    files: Option<AgentFiles>,
+}
+
+/// Every check of an install, before anything is written (and all that
+/// `--check` does): the binary; the roles systemd has loaded, wherever
+/// their unit files live (A2-6); whether `mode` may join them
+/// ([`check_host`]: on a dual-role host, the fixed default layout of
+/// [`colocation`]); a running agent runtime matching the new agent
+/// ([`rt_plan`], R3-6); the agent's real data root and files (R3-7..R3-9).
+fn preflight(
+    a: &Args,
+    mode: &Mode,
+    bin: &Path,
+    unit_dir: &Path,
+    units: &[(&'static str, String)],
+    probe: &dyn colocation::Probe,
+) -> Result<Plan, Stop> {
+    if !bin.is_file() {
+        return Err(Stop::Failed(format!("{} does not exist", bin.display())));
+    }
+    let roles = hostroles::query_units()
+        .and_then(|u| hostroles::discover(u, &hostroles::read_file))
+        .map_err(Stop::Refused)?;
+    let host = HostView {
+        roles: &roles,
+        read: &hostroles::read_file,
+        probe,
+    };
+    check_host(mode, units, &host, unit_dir, a.check_config.as_deref()).map_err(Stop::Refused)?;
+    let rt = rt_plan(mode, units, &roles, probe).map_err(Stop::Refused)?;
+    let files = match mode {
+        Mode::Server => None,
+        Mode::Agent(join) => {
+            real_dirs("--data-dir", &join.data_dir).map_err(Stop::Failed)?;
+            let token = std::env::var(JOIN_TOKEN_ENV).ok();
+            Some(
+                prepare_agent_files(
+                    join,
+                    token.as_deref(),
+                    agent_dst(),
+                    &RemovedTrees::host(&join.data_dir),
+                )
+                .map_err(Stop::Failed)?,
+            )
+        }
+    };
+    Ok(Plan { roles, rt, files })
+}
+
+/// Where an agent install's files go: `(token, CA, kubeconfig)`.
+fn agent_dst() -> (&'static Path, &'static Path, &'static Path) {
+    (
+        Path::new(JOIN_TOKEN_FILE),
+        Path::new(AGENT_CA_FILE),
+        Path::new(BOOTSTRAP_KUBECONFIG),
+    )
+}
+
+/// The host as [`check_host`] sees it.
+struct HostView<'a> {
+    /// The roles systemd has loaded.
+    roles: &'a hostroles::Roles,
+    /// Reads unit, env and config files.
+    read: &'a dyn Fn(&Path) -> std::io::Result<String>,
+    /// Paths, units and processes ([`colocation::Probe`]).
+    probe: &'a dyn colocation::Probe,
+}
+
+/// R3-6 / A2-13: what becomes of a running agent runtime. Its settings
+/// (from its real argv) must match the new agent's
+/// ([`colocation::rt_compatible`]), else the install is refused before
+/// anything is written; a compatible one is never restarted here.
+///
+/// # Errors
+/// An incompatible or unreadable running runtime.
+fn rt_plan(
+    mode: &Mode,
+    units: &[(&'static str, String)],
+    roles: &hostroles::Roles,
+    probe: &dyn colocation::Probe,
+) -> Result<RtUnit, String> {
+    let Mode::Agent(_) = mode else {
+        return Ok(RtUnit::Started);
+    };
+    let Some(unit) = roles.unit(AGENT_RT_UNIT).filter(|u| u.active) else {
+        return Ok(RtUnit::Started);
+    };
+    let text = units
+        .iter()
+        .find(|(n, _)| *n == AGENT_RT_UNIT)
+        .map(|(_, t)| t.as_str())
+        .ok_or_else(|| format!("no {AGENT_RT_UNIT} rendered"))?;
+    let proposed = text
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStart="))
+        .and_then(|e| {
+            colocation::rt_args_of(&e.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+        })
+        .ok_or_else(|| format!("the rendered {AGENT_RT_UNIT} runs no `__rt`"))?;
+    let started = unit.main_pid.and_then(|p| probe.started(p));
+    let running = unit
+        .main_pid
+        .and_then(|p| probe.cmdline(p))
+        .and_then(|w| colocation::rt_args_of(&w))
+        .ok_or_else(|| {
+            format!(
+                "{AGENT_RT_UNIT} is running but its command line cannot be read: stop the agent \
+                 and its runtime first (`systemctl stop rustkube-agent rustkube-agent-rt`: this \
+                 node's pods stop and restart), then install again"
+            )
+        })?;
+    colocation::rt_compatible(&running, &proposed)?;
+    // Stale: its unit file differs from the new one, or changed after the
+    // running runtime started (a rerun after an earlier rewrite).
+    let fragment = unit.fragment.as_deref();
+    let old = fragment
+        .and_then(|f| probe.read(f).ok())
+        .unwrap_or_default();
+    let changed = fragment
+        .and_then(|f| probe.meta(f))
+        .zip(started)
+        .is_none_or(|(m, s)| m.mtime > s);
+    let stale = unit_body(&old) != unit_body(text) || changed;
+    Ok(rt_unit_state(Some(&running), stale, Some(&proposed)))
+}
+
 /// What the summary reports beyond the units.
 #[derive(Clone, Copy)]
 struct Outcome {
@@ -688,22 +851,27 @@ struct Outcome {
 }
 
 /// Whether `mode` (rendered as `units`) may be installed on a host that
-/// runs `roles`: when the other role is present, [`may_coexist`] with both
-/// roles' facts, each read from the unit that runs (or will run) it and that
-/// unit's own environment ([`hostroles`], A2-5): the installed server's unit
-/// and env file, or the server unit about to be written with
-/// [`ENV_FILE`]; the installed agent's unit and env file, or the agent unit
-/// about to be written with [`AGENT_ENV_FILE`].
+/// runs `host.roles`: when the other role is present, both roles' settings,
+/// each read from the unit that runs (or will run) it and that unit's own
+/// environment ([`hostroles`], A2-5): the installed server's unit and env
+/// file, or the server unit about to be written with [`ENV_FILE`] (and,
+/// with `--check`, `check_config` as its configuration); the installed
+/// agent's unit and env file, or the agent unit about to be written with
+/// [`AGENT_ENV_FILE`]. Then [`may_coexist`] and, F-324 r4, the fixed
+/// default layout ([`colocation`]): `unit_dir` must be the default one, and
+/// the role already running must run what its files say.
 ///
 /// # Errors
 /// Why not (an unreadable or ambiguous configuration included).
 fn check_host(
     mode: &Mode,
     units: &[(&'static str, String)],
-    roles: &hostroles::Roles,
-    read: &dyn Fn(&Path) -> std::io::Result<String>,
+    host: &HostView<'_>,
+    unit_dir: &Path,
+    check_config: Option<&Path>,
 ) -> Result<(), String> {
-    use hostroles::{agent_facts, server_facts, unit_env, unit_settings};
+    use hostroles::{agent_config, server_argv, server_command, unit_env, unit_settings};
+    let roles = host.roles;
     let rendered = |name: &str| {
         units
             .iter()
@@ -711,12 +879,12 @@ fn check_host(
             .map(|(_, t)| unit_settings(core::slice::from_ref(t)))
             .ok_or_else(|| format!("no {name} rendered"))
     };
-    let (server, agent) = match mode {
+    let (server, agent, running) = match mode {
         Mode::Agent(_) => {
             let Some(server) = &roles.server else {
                 return Ok(());
             };
-            (server.clone(), rendered(AGENT_UNIT)?)
+            (server.clone(), rendered(AGENT_UNIT)?, SERVER_UNIT)
         }
         Mode::Server => {
             if !roles.has_agent() {
@@ -724,15 +892,62 @@ fn check_host(
             }
             let Some(agent) = &roles.agent else {
                 return Err(format!(
-                    "{AGENT_RT_UNIT} is installed without {AGENT_UNIT}: remove it first                      (`rustkube uninstall --role agent`)"
+                    "{AGENT_RT_UNIT} is installed without {AGENT_UNIT}: remove it first \
+                     (`rustkube uninstall --role agent`)"
                 ));
             };
-            (rendered(SERVER_UNIT)?, agent.clone())
+            (rendered(SERVER_UNIT)?, agent.clone(), AGENT_UNIT)
         }
     };
-    let server = server_facts(&server, &unit_env(&server, read)?)?;
-    let agent = agent_facts(&agent, &unit_env(&agent, read)?)?;
-    may_coexist(&server, &agent)
+    if unit_dir != Path::new(DEFAULT_UNIT_DIR) {
+        return Err(format!(
+            "a voter and a worker share one host only with their units in {DEFAULT_UNIT_DIR}, \
+             not --unit-dir {}",
+            unit_dir.display()
+        ));
+    }
+    let mut server_env = unit_env(&server, host.read)?;
+    if let (Mode::Server, Some(c)) = (mode, check_config) {
+        server_env
+            .entry("RUSTKUBE_CONFIG".to_owned())
+            .or_insert_with(|| c.display().to_string());
+    }
+    let cmd = server_command(&server, &server_env)?;
+    let server_facts = hostroles::facts_of(&cmd)?;
+    let server_layout = colocation::ServerLayout::of(&cmd, server_argv(&server, &server_env)?)?;
+    let agent_env = unit_env(&agent, host.read)?;
+    let (cfg, args) = agent_config(&agent, &agent_env)?;
+    let agent_layout = colocation::AgentLayout::of(&cfg, args.clone());
+    let agent_facts = hostroles::AgentFacts {
+        data_dir: cfg.data_dir.clone(),
+        env_files: agent.env_files.iter().map(|(p, _)| p.clone()).collect(),
+        backend: agent_layout.backend,
+        args,
+    };
+    may_coexist(&server_facts, &agent_facts)?;
+    colocation::check_server(&server_layout, true)?;
+    colocation::check_agent(&agent_layout, true)?;
+    colocation::check_units(&roles.units, host.probe)?;
+    colocation::check_roots(host.probe)?;
+    // The role already installed must run what its files say (R3-4).
+    if let Some(unit) = roles.unit(running) {
+        let (settings, env) = if running == SERVER_UNIT {
+            (&server, &server_env)
+        } else {
+            (&agent, &agent_env)
+        };
+        let mut files: Vec<PathBuf> = unit.fragment.iter().cloned().collect();
+        files.extend(settings.env_files.iter().map(|(p, _)| p.clone()));
+        if running == SERVER_UNIT {
+            files.push(PathBuf::from(
+                env.get("RUSTKUBE_CONFIG")
+                    .map_or(CONFIG_FILE, String::as_str),
+            ));
+            colocation::voter_runs_no_node(unit, host.probe)?;
+        }
+        colocation::not_drifted(unit, &files, host.probe)?;
+    }
+    Ok(())
 }
 
 /// Whether a server and an agent with these facts can share a host
@@ -743,11 +958,12 @@ fn check_host(
 ///   managed runtime with `disable-agent` is a config error), no kubelet
 ///   port, no CNI, Service proxy or network policy; the agent's kubelet
 ///   port is ephemeral (`--kubelet-port 0`);
-/// * a voter that routes worker pod CIDRs ([`hostroles::ServerFacts::route_only`])
-///   and the agent both use the host-gw pod network (A2-3): with host-gw
-///   both reconcile the same proto-82 main-table routes (the voter skips the
-///   worker on its own host), while with vxlan/auto they would fight over
-///   the overlay device's neighbours and the reply-path routes and rule;
+/// * (F-324 r4) both name the host-gw pod network explicitly
+///   ([`colocation::check_server`] / [`colocation::check_agent`], A2-3,
+///   R3-5): with host-gw both reconcile the same proto-82 main-table routes
+///   (the voter skips the worker on its own host), while with vxlan/auto
+///   they would fight over the overlay device's neighbours and the
+///   reply-path routes and rule;
 /// * their state roots neither are equal nor hold one another, also through
 ///   aliases (A2-2).
 ///
@@ -770,24 +986,6 @@ pub fn may_coexist(
              two kubelets"
         ));
     }
-    let agent_overlay = agent
-        .backend
-        .is_some_and(rustkube_server_single::pod_overlay::PodNetworkBackend::uses_overlay);
-    if server.route_only && (server.backend.uses_overlay() || agent_overlay) {
-        let (who, b) = if server.backend.uses_overlay() {
-            ("the server", server.backend)
-        } else {
-            ("the agent", agent.backend.unwrap_or(server.backend))
-        };
-        return Err(format!(
-            "{who} uses pod-network-backend {}: a voter and a worker share a host only on the \
-             host-gw pod network (they would both program this host's VXLAN overlay). Set \
-             `pod-network-backend: host-gw` in the server's configuration and drop any \
-             --pod-network-backend from the agent's RUSTKUBE_AGENT_ARGS ({AGENT_ENV_FILE}); \
-             host-gw needs every node on one L2 segment (directly reachable, no router between)",
-            b.as_str()
-        ));
-    }
     hostroles::check_disjoint(core::slice::from_ref(&agent.data_dir), &server.state_roots)
 }
 
@@ -803,15 +1001,15 @@ enum RtUnit {
     RestartPending,
 }
 
-/// A2-13: what becomes of the agent's runtime unit. `running` is the unit
-/// file text of a running runtime (empty when it cannot be read: treated
-/// as changed), `rendered` the new text (`None`: not an agent install).
-/// A running runtime is never restarted by install-service: its stop
-/// stops every pod of the node, so a changed unit only waits for the
-/// operator's restart or the next boot.
-fn rt_unit_state(running: Option<&str>, rendered: Option<&str>) -> RtUnit {
-    match (running, rendered) {
-        (Some(old), Some(new)) if unit_body(old) == unit_body(new) => RtUnit::KeptRunning,
+/// A2-13: what becomes of the agent's runtime unit. `running` is a running
+/// runtime's `__rt` arguments, `stale` whether its unit file differs from
+/// the new one or changed after it started, `proposed` the new arguments
+/// (`None`: not an agent install). A running runtime is never restarted by
+/// install-service: its stop stops every pod of the node, so a change only
+/// waits for the operator's restart or the next boot.
+fn rt_unit_state(running: Option<&[String]>, stale: bool, proposed: Option<&[String]>) -> RtUnit {
+    match (running, proposed) {
+        (Some(r), Some(p)) if r == p && !stale => RtUnit::KeptRunning,
         (Some(_), Some(_)) => RtUnit::RestartPending,
         _ => RtUnit::Started,
     }
@@ -834,31 +1032,13 @@ fn unit_body(text: &str) -> Vec<&str> {
 
 fn install(
     a: &Args,
-    mode: &Mode,
-    bin: &Path,
     unit_dir: &Path,
     units: &[(&'static str, String)],
-    roles: &hostroles::Roles,
+    plan: &Plan,
     err: &mut dyn Write,
 ) -> Result<RtUnit, String> {
-    if !bin.is_file() {
-        return Err(format!("{} does not exist", bin.display()));
-    }
-    if let Mode::Agent(join) = mode {
-        real_dirs("--data-dir", &join.data_dir)?;
-        let token = std::env::var(JOIN_TOKEN_ENV).ok();
-        let (tok, ca, kc) = (
-            Path::new(JOIN_TOKEN_FILE),
-            Path::new(AGENT_CA_FILE),
-            Path::new(BOOTSTRAP_KUBECONFIG),
-        );
-        let files = prepare_agent_files(
-            join,
-            token.as_deref(),
-            (tok, ca, kc),
-            &RemovedTrees::host(&join.data_dir),
-        )?;
-        if !commit_agent_files(&files, (tok, ca, kc))? {
+    if let Some(files) = &plan.files {
+        if !commit_agent_files(files, agent_dst())? {
             drop(writeln!(
                 err,
                 "warning: no bootstrap token in {JOIN_TOKEN_FILE}: only a node that already \
@@ -866,20 +1046,7 @@ fn install(
             ));
         }
     }
-    // A2-13: a running agent runtime is never restarted here (its stop
-    // would stop every pod of the node); a changed unit waits for the
-    // operator's restart or the next boot.
-    let running = roles.unit(AGENT_RT_UNIT).filter(|u| u.active).map(|u| {
-        u.fragment
-            .as_deref()
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .unwrap_or_default()
-    });
-    let rendered = units
-        .iter()
-        .find(|(n, _)| *n == AGENT_RT_UNIT)
-        .map(|(_, t)| t.as_str());
-    let rt_state = rt_unit_state(running.as_deref(), rendered);
+    let rt_state = plan.rt;
     std::fs::create_dir_all(unit_dir).map_err(|e| format!("mkdir {}: {e}", unit_dir.display()))?;
     for (name, text) in units {
         write_atomic(&unit_dir.join(name), text.as_bytes(), 0o644)?;
@@ -1339,7 +1506,7 @@ fn summary(
             unit_dir.join(name).display()
         ));
     }
-    if outcome.rt == RtUnit::RestartPending && !a.no_start {
+    if outcome.rt == RtUnit::RestartPending {
         drop(writeln!(
             out,
             "runtime restart pending: pods on this node restart when {AGENT_RT_UNIT} is \
@@ -2070,21 +2237,23 @@ mod tests {
     /// change (the version header) is not a change.
     #[test]
     fn a_running_agent_runtime_is_never_restarted() {
-        let unit = "# rustkube 1\n[Service]\nExecStart=/usr/local/bin/rustkube __anchor\n";
-        let bumped = unit.replace("# rustkube 1", "# rustkube 2");
-        let changed = unit.replace("__anchor", "__anchor --socket x");
+        let p: Vec<String> = vec!["--anchor".into(), "a".into()];
+        let q: Vec<String> = vec!["--anchor".into(), "b".into()];
         assert_eq!(
-            rt_unit_state(Some(unit), Some(&bumped)),
+            rt_unit_state(Some(&p), false, Some(&p)),
             RtUnit::KeptRunning
         );
+        // A changed unit, or a rerun after an earlier rewrite, is pending.
         assert_eq!(
-            rt_unit_state(Some(unit), Some(&changed)),
+            rt_unit_state(Some(&p), true, Some(&p)),
             RtUnit::RestartPending
         );
-        // An unreadable running unit reads as empty: changed, not restarted.
-        assert_eq!(rt_unit_state(Some(""), Some(unit)), RtUnit::RestartPending);
-        assert_eq!(rt_unit_state(None, Some(unit)), RtUnit::Started);
-        assert_eq!(rt_unit_state(None, None), RtUnit::Started);
+        assert_eq!(
+            rt_unit_state(Some(&p), false, Some(&q)),
+            RtUnit::RestartPending
+        );
+        assert_eq!(rt_unit_state(None, false, Some(&p)), RtUnit::Started);
+        assert_eq!(rt_unit_state(None, false, None), RtUnit::Started);
         let names = [SERVER_UNIT, AGENT_RT_UNIT, AGENT_UNIT];
         for rt in [RtUnit::KeptRunning, RtUnit::RestartPending] {
             assert_eq!(restart_targets(&names, rt), [SERVER_UNIT, AGENT_UNIT]);
@@ -2092,10 +2261,136 @@ mod tests {
         assert_eq!(restart_targets(&names, RtUnit::Started), names);
     }
 
-    /// A2-3: a routing voter and a worker share a host only on host-gw;
-    /// the refusal names the fix and host-gw's L2 requirement.
+    /// A host for [`colocation::Probe`]: files with mtimes and one process.
+    #[derive(Default)]
+    struct TestProbe {
+        files: std::collections::BTreeMap<PathBuf, (String, i64)>,
+        started: Option<i64>,
+        cmdline: Option<Vec<String>>,
+    }
+
+    impl colocation::Probe for TestProbe {
+        fn meta(&self, p: &Path) -> Option<colocation::Meta> {
+            self.files.get(p).map(|(_, mtime)| colocation::Meta {
+                mtime: *mtime,
+                ..colocation::Meta::default()
+            })
+        }
+        fn list(&self, _: &Path) -> Vec<String> {
+            Vec::new()
+        }
+        fn read(&self, p: &Path) -> std::io::Result<String> {
+            self.files
+                .get(p)
+                .map(|(t, _)| t.clone())
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+        fn started(&self, _: u32) -> Option<i64> {
+            self.started
+        }
+        fn cmdline(&self, _: u32) -> Option<Vec<String>> {
+            self.cmdline.clone()
+        }
+    }
+
+    /// R3-6: a running runtime is checked against the new agent from its
+    /// real argv: the legacy layout and a moved data root are refused; a
+    /// matching one is kept, and stays "pending" on a rerun after its unit
+    /// was rewritten.
     #[test]
-    fn colocation_needs_the_host_gw_pod_network() {
+    fn the_running_runtime_must_match_the_new_agent() {
+        let mode = Mode::Agent(join("https://cp:6443"));
+        let units = render(&mode, Path::new(DEFAULT_BIN), false).unwrap();
+        let rt_text = units[0].1.clone();
+        let exec: Vec<String> = rt_text
+            .lines()
+            .find_map(|l| l.strip_prefix("ExecStart="))
+            .unwrap()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let fragment = PathBuf::from("/etc/systemd/system/rustkube-agent-rt.service");
+        let roles = hostroles::Roles {
+            units: vec![hostroles::UnitState {
+                name: AGENT_RT_UNIT.to_owned(),
+                loaded: true,
+                active: true,
+                fragment: Some(fragment.clone()),
+                main_pid: Some(7),
+                ..hostroles::UnitState::default()
+            }],
+            agent_rt: true,
+            ..hostroles::Roles::default()
+        };
+        let mut probe = TestProbe {
+            started: Some(1000),
+            cmdline: Some(exec.clone()),
+            ..TestProbe::default()
+        };
+        probe.files.insert(fragment.clone(), (rt_text.clone(), 900));
+        assert_eq!(
+            rt_plan(&mode, &units, &roles, &probe),
+            Ok(RtUnit::KeptRunning)
+        );
+        probe
+            .files
+            .insert(fragment.clone(), (rt_text.clone(), 1001));
+        assert_eq!(
+            rt_plan(&mode, &units, &roles, &probe),
+            Ok(RtUnit::RestartPending)
+        );
+        probe.cmdline = Some(
+            exec.iter()
+                .map(|w| w.replace(AGENT_RUN_DIR, "/run/rustkube"))
+                .collect(),
+        );
+        let e = rt_plan(&mode, &units, &roles, &probe).unwrap_err();
+        assert!(e.contains("/run/rustkube -> /run/rustkube-agent"), "{e}");
+        let mut moved = join("https://cp:6443");
+        moved.data_dir = PathBuf::from("/srv/worker");
+        let moved = Mode::Agent(moved);
+        let moved_units = render(&moved, Path::new(DEFAULT_BIN), false).unwrap();
+        probe.cmdline = Some(exec);
+        let e = rt_plan(&moved, &moved_units, &roles, &probe).unwrap_err();
+        assert!(e.contains("volume root"), "{e}");
+        probe.cmdline = None;
+        assert!(rt_plan(&mode, &units, &roles, &probe).is_err());
+        assert_eq!(
+            rt_plan(&Mode::Server, &units, &roles, &probe),
+            Ok(RtUnit::Started)
+        );
+    }
+
+    /// R3-6: the pending notice is printed with --no-start too.
+    #[test]
+    fn the_restart_pending_notice_survives_no_start() {
+        let a = Args {
+            no_start: true,
+            ..Args::default()
+        };
+        let mode = Mode::Agent(join("https://cp:6443"));
+        let units = render(&mode, Path::new(DEFAULT_BIN), false).unwrap();
+        let mut out = Vec::new();
+        summary(
+            &mut out,
+            &a,
+            &mode,
+            Path::new(DEFAULT_BIN),
+            Path::new(DEFAULT_UNIT_DIR),
+            &units,
+            Outcome {
+                rt: RtUnit::RestartPending,
+                both_roles: false,
+            },
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("runtime restart pending"), "{out}");
+    }
+
+    /// F-324: a voter (no node of its own) and disjoint roots; the backend
+    /// and layout rules are [`colocation`]'s.
+    #[test]
+    fn colocation_needs_a_voter_and_disjoint_roots() {
         let voter = hostroles::ServerFacts {
             data_dir: PathBuf::from("/var/lib/rustkube"),
             state_roots: vec![PathBuf::from("/var/lib/rustkube")],
@@ -2110,39 +2405,15 @@ mod tests {
             backend: None,
         };
         may_coexist(&voter, &worker).unwrap();
-        for (server, agent) in [
-            (PodNetworkBackend::Vxlan, None),
-            (PodNetworkBackend::Auto, None),
-            (PodNetworkBackend::HostGw, Some(PodNetworkBackend::Vxlan)),
-            (PodNetworkBackend::HostGw, Some(PodNetworkBackend::Auto)),
-        ] {
-            let s = hostroles::ServerFacts {
-                backend: server,
-                ..voter.clone()
-            };
-            let a = hostroles::AgentFacts {
-                backend: agent,
-                ..worker.clone()
-            };
-            let e = may_coexist(&s, &a).unwrap_err();
-            assert!(
-                e.contains("pod-network-backend: host-gw") && e.contains("one L2 segment"),
-                "{e}"
-            );
-        }
-        // An explicit host-gw agent is fine; so is a voter that routes no
-        // pods (its overlay setting is never programmed on this host).
-        let a = hostroles::AgentFacts {
-            backend: Some(PodNetworkBackend::HostGw),
-            ..worker.clone()
-        };
-        may_coexist(&voter, &a).unwrap();
-        let quiet = hostroles::ServerFacts {
-            route_only: false,
-            backend: PodNetworkBackend::Vxlan,
+        let node = hostroles::ServerFacts {
+            runs_node: true,
             ..voter.clone()
         };
-        may_coexist(&quiet, &worker).unwrap();
+        assert!(
+            may_coexist(&node, &worker)
+                .unwrap_err()
+                .contains("disable-agent: true")
+        );
         // A2-2: equal, nested and default-swapped roots are refused.
         for (srv, agt) in [
             ("/srv/rk", "/srv/rk"),
@@ -2169,6 +2440,8 @@ mod tests {
     /// its own environment (A2-5): an agent next to a node-running server
     /// is refused, and a server whose unit env selects a node-running config
     /// is refused next to an agent, whatever this process's environment.
+    /// F-324 r4: only the default layout on an explicit host-gw passes;
+    /// a drop-in, another unit dir and `--check-config` are honoured.
     #[test]
     fn both_install_orders_check_the_effective_configs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2178,55 +2451,127 @@ mod tests {
             std::fs::write(&p, text).unwrap();
             p
         };
+        let base = format!("data-dir: {}\n", server::DEFAULT_DATA_DIR);
         let voter = write(
             "voter.yaml",
             format!(
-                "disable-agent: true\nenable-agent-join: true\ndata-dir: {}\n",
-                t.join("voter").display()
+                "{base}disable-agent: true\nenable-agent-join: true\npod-network-backend: host-gw\n"
             ),
         );
-        let node = write(
-            "node.yaml",
-            format!(
-                "single-node: true\ndata-dir: {}\n",
-                t.join("node").display()
-            ),
-        );
+        let node = write("node.yaml", format!("{base}single-node: true\n"));
         let swapped = write(
             "swapped.yaml",
-            format!("disable-agent: true\ndata-dir: {AGENT_DATA_DIR}\n"),
+            format!(
+                "disable-agent: true\ndata-dir: {AGENT_DATA_DIR}\npod-network-backend: host-gw\n"
+            ),
         );
         let vxlan = write(
             "vxlan.yaml",
-            "disable-agent: true\nenable-agent-join: true\npod-network-backend: vxlan\n".to_owned(),
+            format!(
+                "{base}disable-agent: true\nenable-agent-join: true\npod-network-backend: vxlan\n"
+            ),
         );
+        let implicit = write("implicit.yaml", format!("{base}disable-agent: true\n"));
         let bin = Path::new(DEFAULT_BIN);
         let agent_mode = Mode::Agent(join("https://10.0.0.5:6443"));
         let agent_units = render(&agent_mode, bin, true).unwrap();
         let server_units = render(&Mode::Server, bin, true).unwrap();
+        let no_host = TestProbe::default();
+        let etc = Path::new(DEFAULT_UNIT_DIR);
+        let host_gw = "RUSTKUBE_AGENT_ARGS=--pod-network-backend host-gw\n";
+        let check = |mode: &Mode,
+                     units: &[(&'static str, String)],
+                     roles: &hostroles::Roles,
+                     server_env: Option<&str>,
+                     agent_env: Option<&str>,
+                     unit_dir: &Path,
+                     check_config: Option<&Path>| {
+            let read = |p: &Path| {
+                let pick = |v: Option<&str>| {
+                    v.map(str::to_owned)
+                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+                };
+                if p == Path::new(ENV_FILE) {
+                    pick(server_env)
+                } else if p == Path::new(AGENT_ENV_FILE) {
+                    pick(agent_env)
+                } else {
+                    std::fs::read_to_string(p)
+                }
+            };
+            let host = HostView {
+                roles,
+                read: &read,
+                probe: &no_host,
+            };
+            check_host(mode, units, &host, unit_dir, check_config)
+        };
+        let server_roles = |config: &Path| hostroles::Roles {
+            server: Some(hostroles::unit_settings(&[format!(
+                "[Service]\nExecStart={DEFAULT_BIN} server --config {}\n",
+                config.display()
+            )])),
+            ..hostroles::Roles::default()
+        };
         // Agent install next to an installed server (its unit names the config).
         for (config, ok) in [
             (&voter, true),
             (&node, false),
             (&swapped, false),
             (&vxlan, false),
+            (&implicit, false),
         ] {
-            let roles = hostroles::Roles {
-                server: Some(hostroles::unit_settings(&[format!(
-                    "[Service]\nExecStart={DEFAULT_BIN} server --config {}\n",
-                    config.display()
-                )])),
-                ..hostroles::Roles::default()
-            };
-            let r = check_host(&agent_mode, &agent_units, &roles, &|p: &Path| {
-                if p == Path::new(AGENT_ENV_FILE) {
-                    Err(std::io::ErrorKind::NotFound.into())
-                } else {
-                    std::fs::read_to_string(p)
-                }
-            });
+            let r = check(
+                &agent_mode,
+                &agent_units,
+                &server_roles(config),
+                None,
+                Some(host_gw),
+                etc,
+                None,
+            );
             assert_eq!(r.is_ok(), ok, "{}: {r:?}", config.display());
         }
+        // R3-5: the agent must name host-gw too.
+        let r = check(
+            &agent_mode,
+            &agent_units,
+            &server_roles(&voter),
+            None,
+            None,
+            etc,
+            None,
+        );
+        assert!(r.unwrap_err().contains("RUSTKUBE_AGENT_ARGS"));
+        // Another unit dir, or a drop-in on the installed server, is refused.
+        let r = check(
+            &agent_mode,
+            &agent_units,
+            &server_roles(&voter),
+            None,
+            Some(host_gw),
+            Path::new("/run/systemd/system"),
+            None,
+        );
+        assert!(r.unwrap_err().contains("--unit-dir"));
+        let mut with_dropin = server_roles(&voter);
+        with_dropin.units = vec![hostroles::UnitState {
+            name: SERVER_UNIT.to_owned(),
+            loaded: true,
+            fragment: Some(etc.join(SERVER_UNIT)),
+            dropins: vec![etc.join("rustkube.service.d/env.conf")],
+            ..hostroles::UnitState::default()
+        }];
+        let r = check(
+            &agent_mode,
+            &agent_units,
+            &with_dropin,
+            None,
+            Some(host_gw),
+            etc,
+            None,
+        );
+        assert!(r.unwrap_err().contains("drop-in"));
         // Server install next to an installed agent: the config comes from
         // the server unit's env file, not from this process.
         let installed_agent = hostroles::Roles {
@@ -2238,47 +2583,54 @@ mod tests {
         };
         for (config, ok) in [(&voter, true), (&node, false), (&vxlan, false)] {
             let env = format!("RUSTKUBE_CONFIG={}\n", config.display());
-            let r = check_host(
+            let r = check(
                 &Mode::Server,
                 &server_units,
                 &installed_agent,
-                &|p: &Path| {
-                    if p == Path::new(ENV_FILE) {
-                        Ok(env.clone())
-                    } else if p == Path::new(AGENT_ENV_FILE) {
-                        Err(std::io::ErrorKind::NotFound.into())
-                    } else {
-                        std::fs::read_to_string(p)
-                    }
-                },
+                Some(env.as_str()),
+                Some(host_gw),
+                etc,
+                None,
             );
             assert_eq!(r.is_ok(), ok, "{}: {r:?}", config.display());
+            // R3-10: --check-config stands for the config file to come.
+            let r = check(
+                &Mode::Server,
+                &server_units,
+                &installed_agent,
+                None,
+                Some(host_gw),
+                etc,
+                Some(config),
+            );
+            assert_eq!(r.is_ok(), ok, "--check-config {}: {r:?}", config.display());
         }
         // An unreadable server env file is refused, never defaulted.
-        let r = check_host(
-            &Mode::Server,
-            &server_units,
-            &installed_agent,
-            &|p: &Path| {
-                if p == Path::new(ENV_FILE) {
-                    Err(std::io::ErrorKind::PermissionDenied.into())
-                } else {
-                    Err(std::io::ErrorKind::NotFound.into())
-                }
-            },
-        );
+        let denied = |p: &Path| -> std::io::Result<String> {
+            if p == Path::new(ENV_FILE) {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+        };
+        let host = HostView {
+            roles: &installed_agent,
+            read: &denied,
+            probe: &no_host,
+        };
+        let r = check_host(&Mode::Server, &server_units, &host, etc, None);
         assert!(r.unwrap_err().contains(ENV_FILE));
         // A runtime unit without its agent unit is refused too.
         let rt_only = hostroles::Roles {
             agent_rt: true,
             ..hostroles::Roles::default()
         };
-        assert!(
-            check_host(&Mode::Server, &server_units, &rt_only, &|_: &Path| Err(
-                std::io::ErrorKind::NotFound.into()
-            ))
-            .is_err()
-        );
+        let host = HostView {
+            roles: &rt_only,
+            read: &denied,
+            probe: &no_host,
+        };
+        assert!(check_host(&Mode::Server, &server_units, &host, etc, None).is_err());
     }
 
     /// A custom agent `--data-dir` reaches the runtime unit too (its log
