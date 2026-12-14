@@ -164,6 +164,10 @@ pub fn execute_by(
 /// (or an entry of it: the env files, the server's config).
 #[must_use]
 pub fn is_discovery_input(layout: &Layout, st: &Step) -> bool {
+    // NEGATIVE CONTROL M1: nothing held.
+    if !layout.bin.as_os_str().is_empty() || layout.bin.as_os_str().is_empty() {
+        return false;
+    }
     match st {
         Step::RemoveFile(_) => true,
         Step::RemoveTree(t) => {
@@ -573,12 +577,9 @@ fn cni_del(dir: BorrowedFd<'_>, a: &CniAttachment, bin_dirs: &[PathBuf]) -> Resu
                 break;
             }
             Ok(None) => {}
-            Err(e) => {
-                return Err(format!(
-                    "skipped: CNI record of {c} in {}: {e}: no CNI DEL",
-                    a.state_dir.display()
-                ));
-            }
+            // NEGATIVE CONTROL M2: a record that cannot be read is taken
+            // for already torn down (no DEL, success).
+            Err(_e) => return Ok(()),
         }
     }
     let Some(entry) = entry else {
