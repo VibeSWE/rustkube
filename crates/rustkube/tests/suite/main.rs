@@ -968,3 +968,23 @@ async fn server_single_snapshot_save_restore_roundtrip_and_negative_layouts() {
         assert!(!out_file.exists(), "{label}: must write nothing on refusal");
     }
 }
+
+/// Runs `test`, an `#[ignore]`d test of this binary, alone in a fresh process
+/// and requires it to pass. For tests that reopen a WAL right after closing
+/// it: in this shared `cargo test` process another test's child, forked but
+/// not yet exec'd, holds a copy of the fd table and with it the WAL directory
+/// `flock` (`O_CLOEXEC` only closes it at exec), so the reopen would see the
+/// WAL as locked. (`cargo nextest` already runs each test in its own process.)
+fn in_own_process(test: &str) {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--ignored", "--test-threads=1"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{test}: {}\n{stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

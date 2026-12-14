@@ -787,8 +787,15 @@ fn etcd_snapshot_imports_crds_first_with_exact_revisions_and_server_layout() {
 /// RC16FA-02-A/08-C: a finished import is never replaced, with or without --force
 /// (move it aside or pass a fresh --data-dir), whether or not a store has it open;
 /// the same source into a fresh dir yields the identical checkpoint.
+/// It reopens a WAL right after closing it, so it runs in its own process.
 #[test]
 fn reimport_is_refused_with_or_without_force() {
+    super::in_own_process("import_snapshot::reimport_is_refused_with_or_without_force_alone");
+}
+
+#[test]
+#[ignore = "run in its own process by reimport_is_refused_with_or_without_force"]
+fn reimport_is_refused_with_or_without_force_alone() {
     let root = test_dir("import-force");
     let snap = write_fixture(&root, "etcd.db", &etcd_snapshot(&history(false)));
     let dd = root.join("data");
