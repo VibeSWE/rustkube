@@ -64,7 +64,7 @@ pub use paths::{
     CSI_GLOBAL_MOUNT_DIR, CSI_MOUNT_DIR, KubeletPaths, VOL_DATA_FILE, VOL_DATA_TMP_FILE,
     sha256_hex, validate_component,
 };
-pub use reconstruct::ReconstructionReport;
+pub use reconstruct::{ReconstructionReport, RecoveredVolume};
 pub use state::{
     ActualPodMount, ActualStateOfWorld, ActualVolume, CsiIdentity, DesiredMount,
     DesiredStateOfWorld, DesiredVolume, GlobalMountState, PodMountState, VolumeStatus,

@@ -218,6 +218,18 @@ pub struct ActualPodMount {
     pub applied: Option<Arc<VolumeSpec>>,
     /// Discovered at startup rather than set up by this process.
     pub reconstructed: bool,
+    /// A `complete`, still-mounted CSI publication found at startup
+    /// (upstream: reconstructed as *uncertain*): `NodePublishVolume` runs
+    /// again (idempotent; the driver verifies the target is its own
+    /// publication of this volume) with the current secrets and publish
+    /// context before it counts as `Published`. Its journal stays
+    /// `complete` and it never gets an ownership walk; a failure keeps the
+    /// mount.
+    pub recovered: bool,
+    /// `requiresRepublish`: a `Published` publication the kubelet
+    /// re-processed is published again while it keeps counting as mounted
+    /// (a failure keeps the mount and is retried).
+    pub remount: bool,
 }
 
 /// An actual volume.
@@ -250,6 +262,10 @@ pub struct ActualVolume {
     /// or when the global unstage and its cleanup succeed; until then
     /// [`ActualStateOfWorld::pod_has_volumes`] keeps it pinned.
     pub consumers: BTreeSet<PodUid>,
+    /// Consumers released in memory whose removal from the global journal
+    /// is not durable yet (written by the volume's actor): the pod still
+    /// counts as holding the volume until it is.
+    pub retiring: BTreeSet<PodUid>,
     /// Global state discovered at startup.
     pub reconstructed: bool,
     /// Last operation error.
@@ -271,6 +287,7 @@ impl ActualVolume {
             pods: BTreeMap::new(),
             duplicates: BTreeMap::new(),
             consumers: BTreeSet::new(),
+            retiring: BTreeSet::new(),
             reconstructed: false,
             last_error: None,
             failures: 0,
@@ -390,6 +407,11 @@ impl ActualStateOfWorld {
         self.volumes.iter()
     }
 
+    /// Every actual volume, mutably.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&UniqueVolumeName, &mut ActualVolume)> {
+        self.volumes.iter_mut()
+    }
+
     /// Whether any actual state still pins `pod` (publication in any state,
     /// or an association with a global stage that has not been released:
     /// in-flight stage, or pending / retrying last-consumer unstage).
@@ -397,7 +419,7 @@ impl ActualStateOfWorld {
     pub fn pod_has_volumes(&self, pod: &PodUid) -> bool {
         self.volumes
             .values()
-            .any(|v| v.holds_pod(pod) || v.consumers.contains(pod))
+            .any(|v| v.holds_pod(pod) || v.consumers.contains(pod) || v.retiring.contains(pod))
     }
 
     /// Mount state of `pod`'s volume `key`.
