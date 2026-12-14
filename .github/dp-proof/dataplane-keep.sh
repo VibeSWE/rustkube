@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# dataplane-keep.sh <bin-dir> <out-dir> [<upgrade-bin-dir>]: RC16FC-07 on release bytes, two booted nspawn nodes
+# dataplane-keep.sh <bin-dir> <out-dir> [<upgrade-bin-dir> [<rc16-bin-dir> [<kind-r9-sets.jsonl>]]]: RC16FC-07 on release bytes, two booted nspawn nodes
 # (rkA server, rkB joined agent; tools/nightly-conformance/setup-nspawn.sh) driven over ssh by the runner user.
 # A ClusterIP Service (backends on both nodes) is probed by a client pod on each node every 0.25 s (wget, 2 s
 # timeout) for the whole run. Cases (`CASE <id> PASS|FAIL <why>` in <out>/cases.txt):
@@ -42,12 +42,22 @@
 #   anchor_death_startup_removes         (A2-3) default stop kept the table; the server restarts CPU-throttled and its
 #                                        adopted rustkube-anchor is SIGKILLed after "runtime ready", before readiness:
 #                                        the start aborts and the table is gone
+#   r9_<scenario>_<live|down>            (r9: stateless UDP conntrack cleanup = upstream v1.37.3) the r9_oracle.sh
+#                                        scenarios on the agent node: PASS when the role set of the surviving injected
+#                                        UDP conntrack entries equals the kind (kube-proxy v1.37.3 iptables) role set of
+#                                        the same scenario in <kind-r9-sets.jsonl> (written by r9_kind.sh); no kind
+#                                        record = FAIL. udp_overlap_clusterip_kept stays RustKube-only (the deliberate
+#                                        deviation: a ClusterIP:port destination is never swept by the NodePort filter)
+# The r7/r8 cases (r7_cases.sh, r8_cases.sh: the old ownership / "reconcile owed" semantics) still run, but every line
+# they write is INFO (`<id>_info INFO would-be PASS|FAIL`), never counted.
 set -euo pipefail
 B=$1; O=$2; B2=${3:-$1}; B16=${4:-$1}   # <rc16-bin-dir>: the rollback target bytes (R4-5)
+R9K=${5:-}   # the kind oracle's r9 role sets (r9_kind.sh); missing = every r9 case FAILs "no kind oracle record"
 mkdir -p "$O"; : >"$O/cases.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd); H=$REPO/tools/two-node-cluster
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/dp.log"; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+case_line() { # id PASS|FAIL text; with CASE_INFO set (the superseded r7/r8 semantics) the line is INFO, never counted
+  if [ -n "${CASE_INFO:-}" ]; then echo "CASE ${1}_info INFO (would-be $2; $CASE_INFO): ${*:3}"; else echo "CASE $1 $2 ${*:3}"; fi | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 SSHO=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15)
 on() { local n=$1; shift; ssh "${SSHO[@]}" "$n" "$@"; }
@@ -193,6 +203,25 @@ PRESTART="sudo -n install -m 0755 $P2/rustkube $P/.rustkube.new && sudo -n mv -f
   cycle server_upgrade server "${DROP[@]}" || true
 cycle agent_restart agent || true
 cycle agent_upgrade agent --bin-dir $P2 || true
+
+log "[4r9] r9: surviving UDP conntrack entries vs the kind oracle (upstream kube-proxy v1.37.3 iptables), live + down/adoption"
+on rkB "command -v conntrack >/dev/null || sudo -n apt-get install -y -q conntrack >/dev/null" || true
+R9_OUT=$O/r9; R9_NODEIP=$(k get node "$WK" -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}'); R9_BNODE=$CP; R9_IMG=$BUSY
+R9_VERSION="rustkube $(sha256sum "$B/rustkube" | cut -c1-16)"
+r9k() { k "$@"; }
+r9ka() { ka; }
+r9n() { on rkB "sudo -n bash -s"; }
+r9_stop() { helper stop agent >>"$O/dp.log" 2>&1 || true; }
+r9_start() { helper start agent >>"$O/dp.log" 2>&1 || true; agent_ready || log "r9: agent not Ready after its start"; sleep 20; }
+r9_sync() { local w=$(($1 + 15 - $(date +%s))); [ "$w" -gt 0 ] && sleep "$w"; true; }   # >= 1 s run spacing + retry: 15 s
+r9_ev() { echo -; }
+r9_emit() { local v; v=$(python3 -I "$HERE/r9_roles.py" verdict "$R9_SETS" "${R9K:-/nonexistent}" "$1" --want-version v1.37.3 2>&1) || v="FAIL verdict tool: $v"
+  case_line "r9_$1" "${v%% *}" "${v#* }"; }
+# shellcheck source=.github/dp-proof/r9_oracle.sh
+. "$HERE/r9_oracle.sh"
+[ -s "${R9K:-/nonexistent}" ] || log "r9: no kind oracle sets (${R9K:-not given}): every r9 case will FAIL"
+r9_all || true
+agent_ready || { helper stop agent >/dev/null 2>&1; helper start agent >>"$O/dp.log"; agent_ready || log "agent not Ready after the r9 cases"; }
 
 log "[4b] UDP flow created while the agent is down moves to the new backend after adoption (A2-2)"
 ka <<EOF
@@ -672,12 +701,16 @@ bulk_case() { # R4-1..4 at scale: a few thousand entries, the first commit's dum
 bulk_case || true
 
 log "[4j] r7: drain then remove-all / Service delete / LB source-range narrowing; port-only edit and IPv6-only change keep unrelated same-port IPv4 DNATs; new flows during a worker stop + narrowed ranges (RC16FC-07 r6 audit2)"
+# r7/r8 encode the superseded ownership semantics: reported as INFO only (CASE_INFO), never counted
+CASE_INFO="r7 ownership semantics, superseded by r9"
 # shellcheck source=.github/dp-proof/r7_cases.sh
 . "$HERE/r7_cases.sh"
 
 log "[4j8] r8: exact dispatch oracle cases (RC16FC-07 r7 audit2): selectorless Service delete, non-local ExternalIP removal, foreign DNAT, reject-only ExternalIP + last NodePort backend withdrawn"
+CASE_INFO="r8 exact-dispatch / reconcile-owed semantics, superseded by r9"
 # shellcheck source=.github/dp-proof/r8_cases.sh
 . "$HERE/r8_cases.sh"
+CASE_INFO=""
 
 log "[4k] R5-6: large-table first sync, readyz, RSS and stop latency on a table-keeping server restart (INFO; readyz/stop > 15 s = availability FAIL)"
 # shellcheck source=.github/dp-proof/r56_scale.sh
@@ -824,4 +857,4 @@ on rkB "sudo -n tail -c 200000 /var/lib/rk-two-node/rk2n-$RID-agent/agent.log" >
 for c in a b; do k logs -n rkdp "client-$c" >"$O/client-$c.log" 2>&1 || true; done
 for n in rkA rkB; do on "$n" "cat /var/tmp/rkdp-probe.log" >"$O/host-probe-$n.log" 2>&1 || true; done
 for p in udp-x udp-y; do k logs -n rkdp "$p" >"$O/$p.log" 2>&1 || true; done
-log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL"
+log "cases: $(grep -cE '^CASE [^ ]+ PASS ' "$O/cases.txt" || true) PASS, $(grep -cE '^CASE [^ ]+ FAIL ' "$O/cases.txt" || true) FAIL, $(grep -cE '^CASE [^ ]+ INFO ' "$O/cases.txt" || true) INFO"

@@ -2,10 +2,13 @@
 # booted nspawn nodes (server + joined agent). Landing evidence only: never qualifying, never recorded against an RC
 # manifest (the rc17 gate runs the same driver from rc-gates). NEG builds the rc16 commit and must reproduce its manifest
 # sha256; POS builds the fix on the MQ integration head. Cases: .github/dp-proof/dataplane-keep.sh.
+# r9: the oracle job runs .github/dp-proof/r9_kind.sh (the r9_oracle.sh scenarios on upstream v1.37.3, two-node kind,
+# kube-proxy iptables); both proof legs compare their surviving UDP conntrack role sets with its r9-sets.jsonl
+# (counted r9_* cases); the kind leg's own lines are INFO.
 name: dp-proof
 on:
   push:
-    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5", "t3/dp-proof-gha-r6", "t3/dp-proof-gha-r7", "t3/dp-proof-gha-r8"]
+    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5", "t3/dp-proof-gha-r6", "t3/dp-proof-gha-r7", "t3/dp-proof-gha-r8", "t3/dp-proof-gha-r9"]
 permissions:
   contents: read
 concurrency:
@@ -70,8 +73,32 @@ jobs:
           name: rk-dp-${{ matrix.side }}
           path: kit
           retention-days: 7
+  oracle:
+    # r9 EMPIRICAL oracle: the same scenarios on upstream kube-proxy v1.37.3 (iptables, two-node kind). Its role sets
+    # (r9-sets.jsonl) feed both proof legs; its own CASE lines are r9kind_*_info INFO. Exits 0: a broken kind venue
+    # becomes setup records, and every r9 case then FAILs with that reason.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: r9 scenarios on upstream v1.37.3 (kind)
+        run: |
+          set +e -uo pipefail
+          bash wf/.github/dp-proof/r9_kind.sh "$PWD/out"
+          rc=$?
+          { echo "### kind oracle (upstream v1.37.3) rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dp-proof-kind
+          path: out
+          retention-days: 14
   proof:
-    needs: build
+    needs: [build, oracle]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -95,6 +122,11 @@ jobs:
         with:
           name: rk-dp-neg
           path: dl16
+      - uses: actions/download-artifact@v4
+        continue-on-error: true   # no oracle sets = every r9 case FAILs "no kind oracle record"
+        with:
+          name: dp-proof-kind
+          path: kind
       - name: Bytes + multicall aliases (two dirs, same bytes, for the upgrade cycles)
         run: |
           set -euo pipefail
@@ -125,10 +157,10 @@ jobs:
       - name: Keep-dataplane cases
         run: |
           set +e -uo pipefail
-          bash wf/.github/dp-proof/dataplane-keep.sh "$RUNNER_TEMP/b1" "$PWD/out" "$RUNNER_TEMP/b2" "$RUNNER_TEMP/b16"
+          bash wf/.github/dp-proof/dataplane-keep.sh "$RUNNER_TEMP/b1" "$PWD/out" "$RUNNER_TEMP/b2" "$RUNNER_TEMP/b16" "$PWD/kind/r9-sets.jsonl"
           rc=$?
           { echo "### ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
-          if grep -q ' FAIL ' out/cases.txt 2>/dev/null && [ "$rc" = 0 ]; then rc=1; fi
+          if grep -qE '^CASE [^ ]+ FAIL ' out/cases.txt 2>/dev/null && [ "$rc" = 0 ]; then rc=1; fi   # status column only (INFO text may say "would-be FAIL")
           [ -s out/cases.txt ] || rc=4
           exit $rc
       - name: Node logs on failure
@@ -155,7 +187,7 @@ jobs:
           sudo apt-get install -y -qq protobuf-compiler >/dev/null 2>&1 || true
           cargo +"$RC_RUSTC" clippy --locked -p rk-raft-store --example rk_offline_put -- -D warnings
   verdict:
-    needs: proof
+    needs: [proof, oracle]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -166,7 +198,7 @@ jobs:
       - name: Pair verdict
         run: |
           set -uo pipefail
-          python3 -I - res/dp-proof-neg/cases.txt res/dp-proof-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/dp-proof-neg/cases.txt res/dp-proof-pos/cases.txt res/dp-proof-kind/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           def load(p):
               d = {}
@@ -178,16 +210,27 @@ jobs:
               except OSError:
                   pass
               return d
-          neg, pos = load(sys.argv[1]), load(sys.argv[2])
+          neg, pos, kind = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
+          # r9 (counted): RustKube's surviving UDP conntrack role set == the kind v1.37.3 oracle's, per scenario and mode;
+          # expected in POS, a missing one counts as a POS failure
+          R9 = ["r9_" + x for x in ("restart_no_udp_slice_down restart_udp_slice_down service_only_change_live "
+                "endpoint_removed_live endpoint_removed_down service_emptied_live service_emptied_down "
+                "nodeport_backend_changed_live nodeport_backend_changed_down").split()]
           print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
           bad = 0
-          for c in sorted(set(neg) | set(pos)):
+          for c in sorted(set(neg) | set(pos) | set(R9)):
               n, p = neg.get(c, "-"), pos.get(c, "-")
               guard = c.endswith("_removes")  # removal paths: rc16 removes the table too, so NEG PASS is expected
-              if c.endswith("_info"):  # reported only (e.g. an upgrade to a new binary path, pod restarts accepted for rc17)
+              if c.endswith("_info") or "INFO" in (n, p):  # reported only (r7/r8 semantics, new binary path, kind leg, ...)
                   print(f"| {c} | {n} | {p} | INFO |"); continue
-              v = ("GUARD OK" if guard else "PROVEN" if n == "FAIL" else "NOT DISCRIMINATING") if p == "PASS" else "POS FAIL"
+              v = ("GUARD OK" if guard else "PROVEN" if n == "FAIL" else "NOT DISCRIMINATING") if p == "PASS" else \
+                  ("POS MISSING" if p == "-" else "POS FAIL")
               bad += p != "PASS"
               print(f"| {c} | {n} | {p} | {v} |")
+          print("\n| kind oracle (upstream v1.37.3) | status |\n|---|---|")
+          for c in sorted(kind):
+              print(f"| {c} | {kind[c]} (INFO) |")
+          if not kind:
+              print("| (no kind oracle cases: every r9 case compares against nothing and FAILs) | - |")
           sys.exit(1 if bad or not pos else 0)
           PY
