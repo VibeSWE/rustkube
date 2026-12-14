@@ -556,6 +556,10 @@ impl PluginWatcher {
         if !self.stale_reconciled {
             self.stale_reconciled = true;
             self.reconcile_stale_registrations();
+            // Every socket of this first successful enumeration had its
+            // handshake attempt (awaited above): the registry now lists
+            // exactly the live drivers.
+            self.registry.mark_initial_scan_complete();
         }
     }
 
