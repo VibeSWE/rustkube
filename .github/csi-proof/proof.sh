@@ -91,7 +91,27 @@ PY
 export KUBECONFIG=$KC
 while IFS=: read -r crd sum; do
   f=$R/$crd.yaml; curl -fsSL --retry 3 -o "$f" "https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/$SNAP_TAG/client/config/crd/snapshot.storage.k8s.io_$crd.yaml" || die "crd $crd"
-  echo "$sum  $f" | sha256sum -c --quiet - || die "crd $crd sha"; kc apply -f "$f" >/dev/null || die "crd $crd apply"
+  echo "$sum  $f" | sha256sum -c --quiet - || die "crd $crd sha"
+  kc apply -f "$f" >/dev/null 2>"$O/crd-$crd.err" && continue
+  # F-320 (open): RustKube rejects `type` next to x-kubernetes-int-or-string, which upstream v1.37 accepts (the same
+  # bytes apply on kind). The snapshot CRDs are not under test here (no case uses snapshots), so on exactly that
+  # rejection apply them with only that sibling `type` removed and say so in cases.txt; anything else stays fatal.
+  grep -q 'x-kubernetes-int-or-string must not also set' "$O/crd-$crd.err" || { cat "$O/crd-$crd.err"; die "crd $crd apply"; }
+  python3 -I - "$f" "$f.json" <<'PYX' || die "crd $crd rewrite"
+import json, sys, yaml
+def strip(n):
+    if isinstance(n, dict):
+        if n.get("x-kubernetes-int-or-string") is True:
+            n.pop("type", None)
+        for v in n.values():
+            strip(v)
+    elif isinstance(n, list):
+        for v in n:
+            strip(v)
+d = yaml.safe_load(open(sys.argv[1])); strip(d); json.dump(d, open(sys.argv[2], "w"))
+PYX
+  kc apply -f "$f.json" >/dev/null || die "crd $crd apply (F-320 form)"
+  echo "NOTE F-320 $crd: upstream CRD rejected by RustKube (int-or-string + type); applied without the sibling type" | tee -a "$O/cases.txt"
 done <<< "$SNAP_CRDS"
 KUBELET_DATA_DIR=$KR "$H/deploy/kubernetes-latest/deploy.sh" >"$O/deploy.log" 2>&1 || { tail -40 "$O/deploy.log"; die "deploy.sh"; }
 until_true 180 sh -c "kubectl --kubeconfig $KC get csinode $NODE -o jsonpath='{.spec.drivers[*].name}' | grep -qw hostpath.csi.k8s.io" || die "CSINode never listed hostpath.csi.k8s.io"
