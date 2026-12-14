@@ -10,8 +10,9 @@
 #                      first read (the kubelet refreshes at ~80% of the TTL)
 # Phase B, ONE detached restart. Each pod's container must survive it (same containerID and restartCount): otherwise the
 # case is a precondition FAIL, since a fresh container would see fresh mounts and prove nothing.
-#   f346_token_rotates_after_detached_restart  tk-1 (token 600 s, no claim): after the restart, within 660 s of the first
-#                      read, the running container reads a new token
+#   f346_token_rotates_after_detached_restart  tk-1 (token 600 s, no claim): a content change with mtime in [server start,
+#                      ready + 30 s] is the restart rewrite (recorded only); the running container must then read a LATER
+#                      new token (sha256 inside the container, mtime > ready + 30 s) by ready + 660 s
 #   f346_secret_update_visible_after_detached_restart  sec-1 (Secret volume): the Secret is updated AFTER the restart; the
 #                      running container reads the new value within 150 s of the update
 #   f346_fc02_drift_restart_token  (moved from csi-proof fc02_drift_restart_token) dr-1 also holds a claim on a static
@@ -170,22 +171,31 @@ ct0=$(cid tk-1); cs0=$(cid sec-1); cd0=$(cid dr-1); mounts B-before tk-1 sec-1 d
 kc label node "$NODE" rk.proof/drift=no --overwrite >/dev/null   # dr-1's PV nodeAffinity no longer matches
 log "[B1] server restart, runtime detached (SIGTERM; no --stop-runtime-on-exit)"
 stop_server; sleep 3
-start_server || log "server restart: not ready"
+T_SS=$(date +%s); start_server || log "server restart: not ready"
 T_RS=$(date +%s); mounts B-after-restart tk-1 sec-1 dr-1
 ct1=$(cid tk-1); cs1=$(cid sec-1); cd1=$(cid dr-1)
 kc patch secret rk-f346-sec --type=merge -p "{\"stringData\": {\"v\": \"$SECV2\"}}" >/dev/null && T_SEC=$(date +%s) || T_SEC=""
 kc patch configmap rk-f346-cm --type=merge -p '{"data": {"v": "3"}}' >/dev/null || true
 kc label pod dr-1 rk.proof/pj=after --overwrite >/dev/null 2>&1 || true; T_PJ=$(date +%s)
-log "[B2] watching tk-1/dr-1 tokens (to +660 s after $TT), sec-1 (150 s after the update), dr-1 projections"
+log "[B2] watching tk-1/dr-1 tokens in the container (rotation after the restart rewrite, to +660 s after $T_RS), sec-1 (150 s after the update), dr-1 projections"
+# r2 (coordinator, after repro 49315833751): a token CONTENT change (sha256 read inside the container) whose mtime falls in
+# [server start, restart + 30 s] is the restart rewrite (recorded, not counted); the case needs a LATER content change (a
+# rotation by the restarted server), seen in the running container by restart + 660 s.
+WRW=$(( T_RS + 30 ))
 st1=$st0 mt1=$mt0 sd1=$sd0 md1=$md0 t_tk="" t_dr="" t_sec="" t_cfg="" sv1="" cfg="" pjv="" pjl=""
+stb=$st0 sdb=$sd0 rw_tk="none" rw_dr="none" n_tk=0 n_dr=0
 while :; do now=$(date +%s)
-  if [ -z "$t_tk" ]; then read -r st1 mt1 <<<"$(tok tk-1)"; [ "$st1" != none ] && [ "$st1" != "$st0" ] && t_tk=$now; fi
-  if [ -z "$t_dr" ]; then read -r sd1 md1 <<<"$(tok dr-1)"; [ "$sd1" != none ] && [ "$sd1" != "$sd0" ] && t_dr=$now; fi
+  if [ -z "$t_tk" ]; then read -r st1 mt1 <<<"$(tok tk-1)"
+    if [ "$st1" != none ] && [ "$st1" != "$stb" ]; then n_tk=$(( n_tk + 1 ))
+      if [ "${mt1:-0}" -ge "$T_SS" ] && [ "${mt1:-0}" -le "$WRW" ] 2>/dev/null; then rw_tk="$stb->$st1@$mt1"; stb=$st1; else t_tk=$now; fi; fi; fi
+  if [ -z "$t_dr" ]; then read -r sd1 md1 <<<"$(tok dr-1)"
+    if [ "$sd1" != none ] && [ "$sd1" != "$sdb" ]; then n_dr=$(( n_dr + 1 ))
+      if [ "${md1:-0}" -ge "$T_SS" ] && [ "${md1:-0}" -le "$WRW" ] 2>/dev/null; then rw_dr="$sdb->$sd1@$md1"; sdb=$sd1; else t_dr=$now; fi; fi; fi
   if [ -z "$t_sec" ] && [ -n "$T_SEC" ]; then sv1=$(incat sec-1 /sec/v); [ "$sv1" = "$SECV2" ] && t_sec=$now; fi
   if [ -z "$t_cfg" ]; then cfg=$(incat dr-1 /cfg/v); pjv=$(incat dr-1 /pj/v); pjl=$(kc exec dr-1 -- cat /pj/labels 2>/dev/null | grep -F 'rk.proof/pj=' | tr -d '\n' || true)
     [ "$cfg" = 3 ] && [ "$pjv" = 3 ] && [ "$pjl" = 'rk.proof/pj="after"' ] && t_cfg=$now; fi
   [ -n "$t_tk" ] && [ -n "$t_dr" ] && [ -n "$t_sec" ] && [ -n "$t_cfg" ] && break
-  [ $(( now - TT )) -ge 660 ] && { [ -z "$T_SEC" ] || [ $(( now - T_SEC )) -ge 150 ]; } && break
+  [ $(( now - T_RS )) -ge 660 ] && { [ -z "$T_SEC" ] || [ $(( now - T_SEC )) -ge 150 ]; } && break
   sleep 10
 done
 mounts B-end tk-1 sec-1 dr-1; ct2=$(cid tk-1); cs2=$(cid sec-1); cd2=$(cid dr-1)
@@ -197,11 +207,12 @@ for e in json.load(sys.stdin)["items"]:
     if e.get("reason") == "FailedMount" and ts and datetime.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() >= t: n += 1
 print(n)' "$T_RS" 2>/dev/null || echo "?")
 survived() { [ -n "$1" ] && [ "$1" = "$2" ] && [ "$2" = "$3" ]; }
-pre="server restarted at $T_RS ($(grep -c start "$O/restarts.txt") starts)"
+pre="server start $T_SS, ready $T_RS ($(grep -c start "$O/restarts.txt") starts)"
 # tk-1
-why="$pre; tk-1 container $ct0 -> $ct1 -> $ct2; token sha $st0 -> $st1, mtime $mt0 -> $mt1, new token seen $([ -n "$t_tk" ] && echo "+$(( t_tk - TT ))s after the first read" || echo never) (limit 660 s)"
+why="$pre; tk-1 container $ct0 -> $ct1 -> $ct2; pre-restart token $st0 (mtime $mt0); restart rewrite $rw_tk; rotation after it: $([ -n "$t_tk" ] && echo "$stb -> $st1 mtime $mt1, seen in the container +$(( t_tk - T_RS ))s after ready" || echo "none (last $st1 mtime $mt1)") (limit 660 s); content changes $n_tk"
+echo "VAL tk_restart_rewrite $rw_tk" >>"$O/values.txt"; echo "VAL tk_rotation_after_restart ${t_tk:+$(( t_tk - T_RS ))s}" >>"$O/values.txt"
 if ! survived "$ct0" "$ct1" "$ct2"; then case_line f346_token_rotates_after_detached_restart FAIL "precondition: the container did not survive the restart (not a detached restart) :: $why"
-elif [ -n "$t_tk" ] && [ "$t_tk" -gt "$T_RS" ] && [ "${mt1:-0}" -gt "${mt0:-0}" ] 2>/dev/null; then case_line f346_token_rotates_after_detached_restart PASS "$why"
+elif [ -n "$t_tk" ] && [ "$t_tk" -gt "$T_RS" ] && [ "${mt1:-0}" -gt "$WRW" ] 2>/dev/null; then case_line f346_token_rotates_after_detached_restart PASS "$why"
 else case_line f346_token_rotates_after_detached_restart FAIL "$why"; fi
 # sec-1
 why="$pre; sec-1 container $cs0 -> $cs1 -> $cs2; Secret updated at ${T_SEC:-never}; new value seen in the container $([ -n "$t_sec" ] && echo "+$(( t_sec - T_SEC ))s after the update" || echo never) (limit 150 s); before the restart it read the v1 value: $([ "$sv0" = "$SECV1" ] && echo yes || echo no)"
@@ -210,11 +221,12 @@ elif [ -n "$t_sec" ] && [ $(( t_sec - T_SEC )) -le 150 ] && [ "$sv0" = "$SECV1" 
 else case_line f346_secret_update_visible_after_detached_restart FAIL "$why"; fi
 # dr-1
 dpre="$pre; dr-1 container $cd0 -> $cd1 -> $cd2; PV nodeAffinity drifted (node label rk.proof/drift=no) before the restart; FailedMount events since the restart: $fm (claim waiting: $([ "$fm" != 0 ] && [ "$fm" != "?" ] && echo yes || echo no)); dr-1 $(phase dr-1)"
-why="$dpre; token sha $sd0 -> $sd1, mtime $md0 -> $md1, new token seen $([ -n "$t_dr" ] && echo "+$(( t_dr - TT ))s after the first read" || echo never) (limit 660 s)"
+why="$dpre; pre-restart token $sd0 (mtime $md0); restart rewrite $rw_dr; rotation after it: $([ -n "$t_dr" ] && echo "$sdb -> $sd1 mtime $md1, seen in the container +$(( t_dr - T_RS ))s after ready" || echo "none (last $sd1 mtime $md1)") (limit 660 s); content changes $n_dr"
+echo "VAL dr_restart_rewrite $rw_dr" >>"$O/values.txt"; echo "VAL dr_rotation_after_restart ${t_dr:+$(( t_dr - T_RS ))s}" >>"$O/values.txt"
 if ! survived "$cd0" "$cd1" "$cd2"; then case_line f346_fc02_drift_restart_token FAIL "precondition: the container did not survive the restart :: $why"
-elif [ -n "$t_dr" ] && [ "$t_dr" -gt "$T_RS" ] && [ "${md1:-0}" -gt "${md0:-0}" ] 2>/dev/null; then case_line f346_fc02_drift_restart_token PASS "$why"
+elif [ -n "$t_dr" ] && [ "$t_dr" -gt "$T_RS" ] && [ "${md1:-0}" -gt "$WRW" ] 2>/dev/null; then case_line f346_fc02_drift_restart_token PASS "$why"
 else case_line f346_fc02_drift_restart_token FAIL "$why"; fi
-why="$dpre; ConfigMap v=3 + label rk.proof/pj=after at $T_PJ: /cfg/v=${cfg:-none} /pj/v=${pjv:-none} /pj/labels ${pjl:-none}, all seen $([ -n "$t_cfg" ] && echo "+$(( t_cfg - T_PJ ))s later" || echo never); token sha $sd0 -> $sd1"
+why="$dpre; ConfigMap v=3 + label rk.proof/pj=after at $T_PJ: /cfg/v=${cfg:-none} /pj/v=${pjv:-none} /pj/labels ${pjl:-none}, all seen $([ -n "$t_cfg" ] && echo "+$(( t_cfg - T_PJ ))s later" || echo never); token rotation after the restart rewrite: ${t_dr:+yes}"
 if ! survived "$cd0" "$cd1" "$cd2"; then case_line f346_csi_r4_projections_refresh_while_claim_waits FAIL "precondition: the container did not survive the restart :: $why"
 elif [ -n "$t_cfg" ] && [ -n "$t_dr" ] && [ "$t_dr" -gt "$T_RS" ]; then case_line f346_csi_r4_projections_refresh_while_claim_waits PASS "$why"
 else case_line f346_csi_r4_projections_refresh_while_claim_waits FAIL "$why"; fi
