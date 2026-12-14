@@ -503,6 +503,7 @@ impl<E: KubeletEnv> Kubelet<E> {
                 &config.node_name,
                 Arc::clone(&deps.clock),
             ),
+            detached_events: std::sync::atomic::AtomicUsize::new(0),
             status: StatusManager::new(Arc::clone(&deps.client), ctx.clone()),
             probes: ProbeManager::new(probe_tx),
             backoff: Backoff::new(

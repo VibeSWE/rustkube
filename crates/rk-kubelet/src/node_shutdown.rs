@@ -886,8 +886,16 @@ pub(crate) async fn drain<E: KubeletEnv>(
         let (Some(g), Some(bucket)) = (groups.get(i), buckets.get_mut(i)) else {
             continue;
         };
-        // Upstream: the group's grace caps the pod's own.
-        let grace = crate::lifecycle::pod_grace(&pod).min(g.grace);
+        // Upstream `nodeshutdown_manager.go:150-159`: the group's grace,
+        // capped by the pod's SPEC grace — never by a DELETE's, which the
+        // worker folds in on its own (F-349).
+        let grace = pod
+            .spec
+            .termination_grace_period_seconds
+            .map_or(g.grace, |s| {
+                g.grace
+                    .min(Duration::from_secs(u64::try_from(s).unwrap_or(0)))
+            });
         bucket.push((pod.metadata.uid.clone(), grace));
     }
     let (mut requested, mut done) = (0, 0);
