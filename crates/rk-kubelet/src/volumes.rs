@@ -155,6 +155,10 @@ pub struct CsiVolume {
     /// The consuming pod's `securityContext.fsGroupChangePolicy` (set by
     /// [`plan_volumes`]; empty: `Always`).
     pub fs_group_change_policy: String,
+    /// `CSIDriver.spec.requiresRepublish`: the CSI host publishes the live
+    /// volume again whenever the pod is re-processed (upstream
+    /// `RequiresRemount`), with the current secrets and publish context.
+    pub requires_republish: bool,
 }
 
 /// How a pod's `persistentVolumeClaim` resolved.
@@ -789,6 +793,10 @@ async fn resolve_csi_attachment<C: RkClient>(
         Err(e) => return Err(Error::api("get csidriver", e)),
     };
     csi.fs_group_policy = driver_fs_group_policy(driver.as_ref());
+    csi.requires_republish = driver
+        .as_ref()
+        .and_then(|d| d.spec.requires_republish)
+        .unwrap_or(false);
     if !rk_volume_binding::attach_required(driver.as_ref()) {
         return Ok(ClaimSource::Csi(Box::new(csi)));
     }
@@ -1305,17 +1313,21 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
         let owner = ephemeral.then_some(pod);
         let mut resolved =
             resolve_claim(client, ctx, ns, &claim, &pod.spec.node_name, owner).await?;
-        // Like upstream's populator, a claim already set up for this pod (in
-        // the sources committed by its last successful setup) keeps its
-        // handle when re-resolution now fails: its mount stays, and every
-        // other volume (projected tokens, ConfigMaps, Secrets) is refreshed.
+        // Like upstream's populator, a CSI claim already set up for this pod
+        // (in the sources committed by its last successful setup) keeps its
+        // handle when re-resolution now fails: the CSI host keeps its
+        // publication, and every other volume (projected tokens, ConfigMaps,
+        // Secrets) is refreshed. A hostPath / local claim is never re-planned
+        // from a stale path (that would re-open, or create, the path): it
+        // waits, and the pod worker keeps its pinned root while it refreshes
+        // the independent projections ([`plan_independent_volumes`]).
         let failed = matches!(
             resolved,
             ClaimSource::Pending(_) | ClaimSource::Unsupported(_)
         );
         let kept = prev
             .and_then(|p| p.claims.get(&claim))
-            .filter(|k| matches!(k, ClaimSource::Csi(_) | ClaimSource::HostPath { .. }));
+            .filter(|k| matches!(k, ClaimSource::Csi(_)));
         if let (true, Some(kept)) = (failed, kept) {
             resolved = kept.clone();
         }
@@ -2059,6 +2071,56 @@ fn plan_projected(
     rk_projected::projected_payload(&srcs, default_mode(p.default_mode), fsu, fsg)
         .map(|pp| pp.payload)
         .map_err(|e| vol_err(name, &e))
+}
+
+/// Claims of `pod` that must wait (resolution pending or unsupported), as
+/// `(volume name, why)`: [`plan_volumes`] refuses the pod while any is
+/// left.
+#[must_use]
+pub fn waiting_claims(pod: &v1::Pod, sources: &VolumeSources) -> Vec<(String, String)> {
+    pod.spec
+        .volumes
+        .iter()
+        .filter(|vol| volume_used(pod, &vol.name))
+        .filter_map(|vol| {
+            let (claim, _) = volume_claim(pod, vol)?;
+            match sources.claims.get(&claim) {
+                Some(ClaimSource::Pending(why) | ClaimSource::Unsupported(why)) => {
+                    Some((vol.name.clone(), why.clone()))
+                }
+                None => Some((
+                    vol.name.clone(),
+                    format!("persistentvolumeclaim {claim} not resolved yet"),
+                )),
+                Some(_) => None,
+            }
+        })
+        .collect()
+}
+
+/// The independent projections of `pod` alone (`configMap`, `secret`,
+/// `downwardAPI`, `projected`: service-account tokens and the rest), for a
+/// verified running pod whose claim must wait ([`waiting_claims`]):
+/// refreshing them never opens, creates or mounts a claim, `hostPath`,
+/// `emptyDir` or image volume (new mounts stay gated; existing pinned
+/// roots are kept by the caller).
+///
+/// # Errors
+/// As [`plan_volumes`].
+pub fn plan_independent_volumes(
+    pod: &v1::Pod,
+    sources: &VolumeSources,
+    facts: &PodRuntimeFacts,
+) -> Result<Vec<VolumePlan>> {
+    let mut only = pod.clone();
+    only.spec.volumes.retain(|v| {
+        let s = &v.volume_source;
+        s.config_map.is_some()
+            || s.secret.is_some()
+            || s.downward_api.is_some()
+            || s.projected.is_some()
+    });
+    plan_volumes(&only, sources, facts)
 }
 
 /// Builds the [`VolumePlan`]s of `pod` (pure).
