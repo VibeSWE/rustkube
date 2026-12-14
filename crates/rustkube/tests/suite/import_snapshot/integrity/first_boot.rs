@@ -289,3 +289,289 @@ fn forced_import_refuses_other_layouts() {
     );
     assert!(!dd.join(IMPORT_PENDING_FILE).exists());
 }
+
+// ------------------------------------------------------------------------------------
+// Verification only (migrate-integrity-proof workflow, never lands): cases 5-7 through
+// the shipped release binaries. The imports run `RUSTKUBE_BIN` (see `import`), the
+// first starts run `RUSTKUBE_SERVER_SINGLE_BIN server --single-node ...`.
+
+/// Case 5 alone: a forced import over an HA-only data dir is refused, nothing changes.
+#[test]
+fn proof_forced_import_refuses_ha_only_layout() {
+    let root = test_dir("proof-ha-only");
+    let p = write_fixture(
+        &root,
+        "b.json",
+        &list(vec![ns_doc(), cm_doc("11", "v"), secret_doc()], json!({})),
+    );
+    let dd = root.join("ha-only");
+    fs::create_dir_all(dd.join("ha/wal")).unwrap();
+    let before = tree(&dd);
+    let (code, v, err) = import(&[s(&p), "--data-dir", s(&dd), "--format", "bundle", "--force"]);
+    assert_eq!(code, 4, "ha-only: {v} {err}");
+    assert_eq!(v["error"]["kind"], "refused", "ha-only: {v}");
+    assert!(tree(&dd) == before, "ha-only: nothing changed");
+}
+
+/// The release binaries under test; both must be set (no in-process fallback).
+fn release_server_bin() -> std::path::PathBuf {
+    assert!(
+        std::env::var_os("RUSTKUBE_BIN").is_some(),
+        "RUSTKUBE_BIN (release rustkube for the import) must be set"
+    );
+    std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN")
+        .map(std::path::PathBuf::from)
+        .expect("RUSTKUBE_SERVER_SINGLE_BIN (release server binary) must be set")
+}
+
+#[derive(Debug)]
+enum BootOutcome {
+    Exited(std::process::ExitStatus),
+    Ready(String),
+    Timeout,
+}
+
+/// A spawned release server, killed on drop; stdout/stderr captured.
+struct ReleaseBoot {
+    child: std::process::Child,
+    out: std::sync::Arc<std::sync::Mutex<String>>,
+    err: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl ReleaseBoot {
+    fn spawn(bin: &Path, dd: &Path, node: &str) -> Self {
+        use std::io::{BufRead as _, BufReader, Read};
+        use std::process::{Command, Stdio};
+        use std::sync::{Arc, Mutex};
+        fn drain(r: impl Read + Send + 'static, buf: Arc<Mutex<String>>) {
+            drop(std::thread::spawn(move || {
+                let mut r = BufReader::new(r);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match r.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Ok(mut b) = buf.lock() {
+                                if b.len() < 256 * 1024 {
+                                    b.push_str(&line);
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        let mut child = Command::new(bin)
+            .args([
+                "server",
+                "--single-node",
+                "--fake-runtime",
+                "--no-metrics",
+                "--no-proxy",
+                "--bind-addr=127.0.0.1:0",
+                "--advertise-host=127.0.0.1",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+            ])
+            .arg(format!("--node-name={node}"))
+            .arg(format!("--data-dir={}", dd.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
+        let out = Arc::new(Mutex::new(String::new()));
+        let err = Arc::new(Mutex::new(String::new()));
+        drain(child.stdout.take().unwrap(), Arc::clone(&out));
+        drain(child.stderr.take().unwrap(), Arc::clone(&err));
+        Self { child, out, err }
+    }
+
+    fn banner(&self) -> Option<String> {
+        self.out
+            .lock()
+            .unwrap()
+            .lines()
+            .find(|l| l.contains(" api=https://"))
+            .map(str::to_owned)
+    }
+
+    /// Waits until the server prints its ready banner, exits, or `secs` pass.
+    fn wait(&mut self, secs: u64) -> BootOutcome {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            if let Some(b) = self.banner() {
+                return BootOutcome::Ready(b);
+            }
+            if let Some(st) = self.child.try_wait().unwrap() {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if let Some(b) = self.banner() {
+                    return BootOutcome::Ready(b);
+                }
+                return BootOutcome::Exited(st);
+            }
+            if std::time::Instant::now() >= deadline {
+                return BootOutcome::Timeout;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn logs(&self) -> String {
+        format!(
+            "stdout:\n{}\nstderr:\n{}",
+            self.out.lock().unwrap(),
+            self.err.lock().unwrap()
+        )
+    }
+}
+
+impl Drop for ReleaseBoot {
+    fn drop(&mut self) {
+        let _ignored = self.child.kill();
+        let _ignored = self.child.wait();
+    }
+}
+
+/// Cases 6: the first release-binary start of an import whose index-1 checkpoint was
+/// `removed`, `truncated` or `replaced` (another import's checkpoint) must exit
+/// non-zero without serving, and leave the data dir byte-identical.
+fn first_boot_release_binary_refuses(name: &str) {
+    let bin = release_server_bin();
+    let root = test_dir(&format!("proof-rb-{name}"));
+    let golden = import_fixture(&root, "golden", "sentinel");
+    let other = import_fixture(&root, "other", "different");
+    assert_ne!(
+        fs::read(checkpoint(&golden)).unwrap(),
+        fs::read(checkpoint(&other)).unwrap()
+    );
+    let dd = root.join(format!("boot-{name}"));
+    copy_tree(&golden, &dd);
+    match name {
+        "removed" => fs::remove_file(checkpoint(&dd)).unwrap(),
+        "truncated" => {
+            let b = fs::read(checkpoint(&dd)).unwrap();
+            fs::write(checkpoint(&dd), &b[..b.len() / 2]).unwrap();
+        }
+        "replaced" => {
+            fs::copy(checkpoint(&other), checkpoint(&dd)).unwrap();
+        }
+        other => panic!("unknown case {other}"),
+    }
+    let before = tree(&dd);
+    let mut boot = ReleaseBoot::spawn(&bin, &dd, &format!("mip-{name}"));
+    let outcome = boot.wait(90);
+    let logs = boot.logs();
+    println!("{name}: first start outcome {outcome:?}\n{logs}");
+    match outcome {
+        BootOutcome::Exited(st) => {
+            assert!(!st.success(), "{name}: the refused start exited 0\n{logs}");
+        }
+        BootOutcome::Ready(b) => {
+            panic!("{name}: the release server started on damaged import media: {b}")
+        }
+        BootOutcome::Timeout => panic!("{name}: neither refused nor ready in 90s\n{logs}"),
+    }
+    assert!(
+        !logs.contains(" api=https://"),
+        "{name}: a refused start never serves\n{logs}"
+    );
+    drop(boot);
+    let after = tree(&dd);
+    let changed: Vec<&String> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|k| before.get(*k) != after.get(*k))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "{name}: a refused start wrote nothing; changed paths: {changed:?}"
+    );
+}
+
+#[test]
+fn first_boot_release_binary_refuses_removed_checkpoint() {
+    first_boot_release_binary_refuses("removed");
+}
+
+#[test]
+fn first_boot_release_binary_refuses_truncated_checkpoint() {
+    first_boot_release_binary_refuses("truncated");
+}
+
+#[test]
+fn first_boot_release_binary_refuses_replaced_checkpoint() {
+    first_boot_release_binary_refuses("replaced");
+}
+
+/// Case 7 (control): the release server's first start on a pristine copy of the import
+/// serves the imported ConfigMap (sentinel data) and Secret to the admin kubeconfig.
+#[test]
+fn first_boot_release_binary_serves_intact_import() {
+    use rk_client_api::RequestContext;
+    use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
+
+    let bin = release_server_bin();
+    let root = test_dir("proof-rb-intact");
+    let golden = import_fixture(&root, "golden", "sentinel");
+    let dd = root.join("boot-intact");
+    copy_tree(&golden, &dd);
+    let mut boot = ReleaseBoot::spawn(&bin, &dd, "mip-intact");
+    let banner = match boot.wait(120) {
+        BootOutcome::Ready(b) => b,
+        o => panic!("intact import did not start ({o:?})\n{}", boot.logs()),
+    };
+    println!("intact banner: {banner}");
+    let api = banner
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("api=https://"))
+        .unwrap()
+        .to_owned();
+    // Point the admin kubeconfig at the address the banner reports.
+    let kc = fs::read_to_string(dd.join("admin.kubeconfig")).unwrap();
+    let kc: String = kc
+        .lines()
+        .map(|l| {
+            let t = l.trim_start();
+            if t.starts_with("server: ") {
+                format!("{}server: https://{api}\n", &l[..l.len() - t.len()])
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let kc_path = root.join("intact.kubeconfig");
+    fs::write(&kc_path, kc).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let admin = RemoteClient::from_config(
+            RemoteClientConfig::from_kubeconfig_file(&kc_path)
+                .unwrap()
+                .with_wire_format(WirePreference::JsonOnly),
+        )
+        .unwrap();
+        let ctx = RequestContext::default();
+        let (_f, cm) = admin
+            .get_path(&ctx, "/api/v1/namespaces/demo/configmaps/c1")
+            .await
+            .unwrap_or_else(|e| panic!("GET configmap c1: {e}\n{}", boot.logs()));
+        let cm: Value = serde_json::from_slice(&cm).unwrap();
+        assert_eq!(cm["data"]["k"], "sentinel", "{cm}");
+        assert_eq!(
+            cm["metadata"]["uid"],
+            "d0000000-0000-4000-8000-000000000002"
+        );
+        let (_f, sec) = admin
+            .get_path(&ctx, "/api/v1/namespaces/demo/secrets/s1")
+            .await
+            .unwrap_or_else(|e| panic!("GET secret s1: {e}\n{}", boot.logs()));
+        let sec: Value = serde_json::from_slice(&sec).unwrap();
+        assert_eq!(sec["data"]["pw"], "c2VudGluZWw=", "{sec}");
+        println!("INTACT served configmap c1 + secret s1");
+    });
+}
