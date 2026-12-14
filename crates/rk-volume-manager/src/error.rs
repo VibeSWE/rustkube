@@ -67,6 +67,18 @@ impl Error {
         }))
     }
 
+    /// A failed CSI RPC whose request carried node secrets: only `op` and
+    /// the gRPC code are kept. A driver may echo a rejected credential in
+    /// its status message, and this error reaches `last_error`, mount
+    /// timeouts and `FailedMount` events, so the message is withheld (the
+    /// code still drives retries, e.g. re-staging on `FAILED_PRECONDITION`).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn csi_redacted(op: &str, status: &Status) -> Self {
+        Self::csi(op, redacted_status(op, status))
+    }
+
     /// Category.
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
@@ -84,6 +96,22 @@ impl Error {
     pub fn grpc_status(&self) -> Option<&Status> {
         self.0.status.as_ref()
     }
+}
+
+/// `status` with its message replaced by a fixed, secret-free text (the
+/// gRPC code is kept).
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn redacted_status(op: &str, status: &Status) -> Status {
+    let code = status.code();
+    Status::new(
+        code,
+        format!(
+            "{op} failed with code {code:?}; the driver's message is withheld because the \
+             request carried node secrets"
+        ),
+    )
 }
 
 impl fmt::Display for Error {
@@ -119,5 +147,27 @@ impl From<std::io::Error> for Error {
     #[cold]
     fn from(e: std::io::Error) -> Self {
         Self::new(ErrorKind::Io, e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_csi_node::Code;
+
+    #[test]
+    fn redacted_csi_error_keeps_the_code_and_drops_the_message() {
+        let e = Error::csi_redacted(
+            "NodeStageVolume",
+            &Status::new(Code::PermissionDenied, "bad password hunter2"),
+        );
+        assert_eq!(e.kind(), ErrorKind::Csi);
+        assert_eq!(
+            e.grpc_status().map(Status::code),
+            Some(Code::PermissionDenied)
+        );
+        let shown = format!("{e} {e:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("NodeStageVolume"), "{shown}");
     }
 }
