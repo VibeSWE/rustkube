@@ -233,15 +233,58 @@ pub fn deadline_in(grace: Duration) -> Instant {
     deadline_after(Instant::now(), grace)
 }
 
-/// Termination grace for deleting `pod` ([`grace_from_secs`]).
+/// The pod's own grace in seconds, unconverted: `deletionGracePeriodSeconds`,
+/// else `terminationGracePeriodSeconds`, else the default 30.
 #[must_use]
-pub fn pod_grace(pod: &v1::Pod) -> Duration {
-    let s = pod
-        .metadata
+pub fn pod_grace_secs(pod: &v1::Pod) -> i64 {
+    pod.metadata
         .deletion_grace_period_seconds
         .or(pod.spec.termination_grace_period_seconds)
-        .unwrap_or(defaults::TERMINATION_GRACE_SECONDS);
-    grace_from_secs(s)
+        .unwrap_or(defaults::TERMINATION_GRACE_SECONDS)
+}
+
+/// Termination grace for deleting `pod` ([`grace_from_secs`]).
+///
+/// Deliberate deviation (F-332), kept on purpose: a grace that wraps to
+/// zero or below (`MaxInt64` on a direct `DELETE`) is upstream's immediate
+/// `SIGKILL`; the stop paths here still give the two-second minimum window
+/// (`SIGTERM`, then `SIGKILL`). It never applies when a real override
+/// exists (node shutdown groups: [`pod_grace_capped`]).
+#[must_use]
+pub fn pod_grace(pod: &v1::Pod) -> Duration {
+    grace_from_secs(pod_grace_secs(pod))
+}
+
+/// The pod's grace under an override that caps it (a node-shutdown group's
+/// grace): upstream compares the RAW seconds with the cap and converts only
+/// the bounded value (`pkg/kubelet/nodeshutdown/nodeshutdown_manager.go:
+/// 150-159`), so a huge pod grace takes the group's whole window — `preStop`
+/// included — instead of wrapping to a two-second stop first (F-332).
+#[must_use]
+pub fn pod_grace_capped(pod: &v1::Pod, cap: Duration) -> Duration {
+    match u64::try_from(pod_grace_secs(pod)) {
+        Ok(s) if Duration::from_secs(s) <= cap => Duration::from_secs(s),
+        Ok(_) => cap,
+        Err(_) => Duration::ZERO,
+    }
+}
+
+/// Timeout of a `postStart` hook: the pod's grace as plain seconds (never
+/// the Go-wrapped kill grace), capped at [`MAX_GRACE`], at least the
+/// two-second minimum.
+///
+/// Upstream runs `postStart` with no timeout of its own
+/// (`pkg/kubelet/kuberuntime/kuberuntime_container.go:319-326`;
+/// `pkg/kubelet/lifecycle/handlers.go:78-96` execs with timeout `0` and a
+/// `sleep` handler sleeps its seconds). The kubelet keeps its bounded
+/// budget (a hook may not hold a container start forever), which only
+/// differs from upstream past the pod's grace; the native and CRI deadlines
+/// derived from it stay checked (F-332).
+#[must_use]
+pub fn post_start_timeout(pod: &v1::Pod) -> Duration {
+    Duration::from_secs(u64::try_from(pod_grace_secs(pod)).unwrap_or(0))
+        .min(MAX_GRACE)
+        .max(defaults::MIN_SIDECAR_GRACE)
 }
 
 /// Grace for a liveness / startup probe kill (probe-level override first;
@@ -1223,6 +1266,41 @@ mod tests {
         );
         assert!(deadline_in(grace_from_secs(i64::MAX)) >= now);
         assert!(deadline_in(Duration::MAX) > now);
+    }
+
+    /// F-332 (R4-4, R4-5): a capping override compares raw seconds first;
+    /// the `postStart` budget never uses the wrapped kill grace.
+    #[test]
+    fn capped_and_post_start_graces_use_raw_seconds() {
+        let secs = Duration::from_secs;
+        let mut pod = v1::Pod::default();
+        for (raw, cap, want) in [
+            (i64::MAX, secs(20), secs(20)),
+            (10_000_000_000, secs(20), secs(20)),
+            (9_223_372_037, secs(20), secs(20)),
+            (5, secs(20), secs(5)),
+            (20, secs(20), secs(20)),
+            (0, secs(20), Duration::ZERO),
+            (-3, secs(20), Duration::ZERO),
+        ] {
+            pod.spec.termination_grace_period_seconds = Some(raw);
+            assert_eq!(pod_grace_capped(&pod, cap), want, "{raw}");
+        }
+        pod.metadata.deletion_grace_period_seconds = Some(i64::MAX);
+        assert_eq!(pod_grace_capped(&pod, secs(7)), secs(7));
+        pod.metadata.deletion_grace_period_seconds = None;
+        for (raw, want) in [
+            (10_000_000_000, MAX_GRACE),
+            (i64::MAX, MAX_GRACE),
+            (45, secs(45)),
+            (1, secs(2)),
+            (-1, secs(2)),
+        ] {
+            pod.spec.termination_grace_period_seconds = Some(raw);
+            assert_eq!(post_start_timeout(&pod), want, "{raw}");
+        }
+        pod.spec.termination_grace_period_seconds = None;
+        assert_eq!(post_start_timeout(&pod), secs(30));
     }
 
     #[tokio::test(start_paused = true)]
