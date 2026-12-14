@@ -108,6 +108,7 @@ jobs:
       fail-fast: false
       matrix:
         side: [neg, pos]
+        layout: [default, persistent]   # r8: counted = default /run layout; persistent = INFO [F-340] (artifact csi-rebootp-*)
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -132,9 +133,9 @@ jobs:
       - name: Reboot cases in a booted nspawn node (root)
         run: |
           set +e -uo pipefail
-          sudo bash wf/.github/csi-proof/reboot.sh "$RUNNER_TEMP/b1" ${{ matrix.side }} "$PWD/out"
+          sudo bash wf/.github/csi-proof/reboot.sh "$RUNNER_TEMP/b1" ${{ matrix.side }} "$PWD/out" ${{ matrix.layout }}
           rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
-          { echo "### reboot ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### reboot ${{ matrix.side }} (${{ matrix.layout }} layout) rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
       - name: Own the outputs
         if: always()
@@ -142,7 +143,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: csi-reboot-${{ matrix.side }}
+          name: ${{ matrix.layout == 'default' && 'csi-reboot' || 'csi-rebootp' }}-${{ matrix.side }}
           path: out
           retention-days: 14
   updown:
@@ -225,7 +226,7 @@ jobs:
       - name: Pair verdict
         run: |
           set -uo pipefail
-          python3 -I - res/csi-proof-neg/cases.txt,res/csi-reboot-neg/cases.txt,res/csi-updown-neg/cases.txt res/csi-proof-pos/cases.txt,res/csi-reboot-pos/cases.txt,res/csi-updown-pos/cases.txt wf/.github/csi-proof/expected.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/csi-proof-neg/cases.txt,res/csi-reboot-neg/cases.txt,res/csi-rebootp-neg/cases.txt,res/csi-updown-neg/cases.txt res/csi-proof-pos/cases.txt,res/csi-reboot-pos/cases.txt,res/csi-rebootp-pos/cases.txt,res/csi-updown-pos/cases.txt wf/.github/csi-proof/expected.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           TAGS = {}
           def load(ps):

@@ -4,7 +4,12 @@
 # tools/bench-vs-k3s-baseline/venue/nspawn-setup.sh), so a host reboot is real: `machinectl poweroff` + `start`.
 # The server runs as a systemd unit of the node (KillMode=process, enabled at boot, no --stop-runtime-on-exit).
 # The upstream hostpath CSI driver is NOT used here (only the built-in local CSI adoption path).
-#   reboot.sh <bin-dir> <side> <out-dir>
+#   reboot.sh <bin-dir> <side> <out-dir> [default|persistent]
+# r8 (coordinator 2026-12-14): the counted cases run on the DEFAULT /run runtime layout (no --runtime-socket), so they test
+#   CSI without F-340. `persistent` (--runtime-socket under /var/lib, the r7 shape) writes every line as
+#   <id>_f340_info INFO [F-340] (expected red until F-340 lands: after the reboot every container, coredns included, failed
+#   "launcher setup failed: Invalid argument (os error 22)" on both r7 heads). reboot_coredns_control_info records whether
+#   the volume-less coredns pod runs on the new boot (the control that separates a runtime failure from a CSI one).
 # Cases (`CASE <id> PASS|FAIL <why>` in <out>/cases.txt):
 #   fc05_reboot_one_walk     (r3 case 2) pod rb-own (fsGroup 4242) on adopted volume A: the first mount sets root gid 4242;
 #                            a gid-0 0600 file planted afterwards is NOT walked by a server restart (0 walks), IS walked
@@ -16,7 +21,8 @@
 # Exit 0 after the cases are written, 4 on a setup failure.
 # shellcheck disable=SC2329  # cleanup (trap) and srv_ready/node_ready (until_true) are invoked indirectly
 set -euo pipefail
-B=$1; SIDE=$2; O=$3
+B=$1; SIDE=$2; O=$3; LAYOUT=${4:-default}
+case "$LAYOUT" in default) RTSOCK="" ;; persistent) RTSOCK=" --runtime-socket /var/lib/rkcsi/rt/rt.sock" ;; *) echo "layout: default|persistent" >&2; exit 2 ;; esac
 mkdir -p "$O"; : >"$O/cases.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 N=rkn1; IP=10.77.0.11; NR=/var/lib/machines/$N
@@ -27,10 +33,11 @@ LPR=/var/lib/rancher/k3s/storage   # node path
 UA=$(python3 -I -c 'import uuid; print(uuid.uuid4())'); UB=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
 LA=$LPR/pvc-${UA}_default_rb-own; LB=$LPR/pvc-${UB}_default_rb-data   # node paths; host view = $NR$LA
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/reboot.log"; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+case_line() { if [ "$LAYOUT" = persistent ]; then echo "CASE ${1}_f340_info INFO [F-340] persistent run dir (expected red until F-340 lands): would-be $2 ${*:3}"
+  else echo "CASE $1 $2 ${*:3}"; fi | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"   # every reboot case not yet written counts as FAIL (r3: the venue failed, nothing counted)
   local c; for c in $(awk '$1 == "reboot" {print $2}' "$HERE/expected.txt" 2>/dev/null); do
-    grep -q "^CASE $c " "$O/cases.txt" || case_line "$c" FAIL "setup: $*"; done; exit 4; }
+    grep -q "^CASE ${c}[ _]" "$O/cases.txt" || case_line "$c" FAIL "setup: $*"; done; exit 4; }
 on() { echo "[$N] $1" >>"$O/commands.txt"; ssh -o BatchMode=yes -o ConnectTimeout=10 "$N" 'sudo -n bash -uo pipefail -s' <<<"$1"; }
 until_true() { local n=$1; shift; for _ in $(seq 1 "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 kc() { kubectl --kubeconfig "$KC" --request-timeout=20s "$@"; }
@@ -40,7 +47,7 @@ cleanup() { rc=$?; set +e   # never let a dead server change the exit code here
   rm -f "$KC"; exit "$rc"; }
 trap cleanup EXIT
 
-log "[0] $SIDE: $(sha256sum "$B/rustkube" | cut -c1-64), nspawn venue"
+log "[0] $SIDE: $(sha256sum "$B/rustkube" | cut -c1-64), nspawn venue, runtime layout $LAYOUT"
 env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" bash "$REPO/tools/bench-vs-k3s-baseline/venue/nspawn-setup.sh" >"$O/nspawn-setup.log" 2>&1 || true
 grep -q '^SETUP_NSPAWN_OK' "$O/nspawn-setup.log" || die "nspawn venue: $(grep -m1 VENUE_BROKEN "$O/nspawn-setup.log" || tail -n 1 "$O/nspawn-setup.log")"
 for m in rkn2 rkn3; do machinectl poweroff "$m" >/dev/null 2>&1 || true; done   # one node is the subject
@@ -69,7 +76,7 @@ After=network-online.target
 ExecStartPre=/bin/mount --make-rshared /
 ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/rkcsi /var/lib/rkcsi
 ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/rkcsi/rt
-ExecStart=/usr/local/bin/rustkube-server-single server --single-node --spawn-runtime --adopt-k3s-local-path --data-dir /var/lib/rkcsi/data --kubeconfig /var/lib/rkcsi/admin.kubeconfig --bind-addr 0.0.0.0:6443 --advertise-host $IP --metrics-bind-addr 127.0.0.1:10259 --node-name $N --node-ip $IP --pod-cidr 10.244.0.0/16 --runtime-socket /var/lib/rkcsi/rt/rt.sock --runtime-bin-dir /usr/local/bin --rt-cgroup-parent /sys/fs/cgroup/rkcsi --cni-conf-dir /etc/rkcsi/net.d --cni-bin-dir /opt/rkcsi/cni/bin
+ExecStart=/usr/local/bin/rustkube-server-single server --single-node --spawn-runtime --adopt-k3s-local-path --data-dir /var/lib/rkcsi/data --kubeconfig /var/lib/rkcsi/admin.kubeconfig --bind-addr 0.0.0.0:6443 --advertise-host $IP --metrics-bind-addr 127.0.0.1:10259 --node-name $N --node-ip $IP --pod-cidr 10.244.0.0/16$RTSOCK --runtime-bin-dir /usr/local/bin --rt-cgroup-parent /sys/fs/cgroup/rkcsi --cni-conf-dir /etc/rkcsi/net.d --cni-bin-dir /opt/rkcsi/cni/bin
 KillMode=process
 Restart=on-failure
 RestartSec=3
@@ -163,6 +170,9 @@ until_true 300 srv_ready || log "server not ready after reboot"; until_true 300 
 for _ in $(seq 1 300); do [ "$(starts)" -gt "$s1" ] && running rb-own && break; sleep 1; done
 until_true 240 running rb-data || true
 sleep 10
+cdl=$(kc get pods -n kube-system -l k8s-app=kube-dns -o 'jsonpath={range .items[*]}{.metadata.name} {.status.phase} ready={.status.containerStatuses[0].ready} restarts={.status.containerStatuses[0].restartCount} waiting={.status.containerStatuses[0].state.waiting.reason}{"; "}{end}' 2>/dev/null || true)
+lfl=$(kc get events -A -o 'jsonpath={range .items[*]}{.message}{"\n"}{end}' 2>/dev/null | grep -c 'launcher setup failed' || true)
+echo "CASE reboot_coredns_control_info INFO layout $LAYOUT, rebooted: $rebooted: coredns (no volume) after the reboot: ${cdl:-none}; 'launcher setup failed' events: $lfl" | tee -a "$O/cases.txt"
 g_post1_reboot=$(gid "$LA/post1"); g_root_reboot=$(gid "$LA"); s2=$(starts); st_reboot="rb-own $(phase rb-own) rb-data $(phase rb-data)"
 echo private >"$NR$LA/post2"; chown 0:0 "$NR$LA/post2"; chmod 0600 "$NR$LA/post2"; chgrp 0 "$NR$LA/post1"
 sleep 90
