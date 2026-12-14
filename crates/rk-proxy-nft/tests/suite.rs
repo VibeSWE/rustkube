@@ -7601,3 +7601,7 @@ fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
         vec![np_host, remote, tcp, other]
     );
 }
+#[path = "suite/udp_r9.rs"]
+mod udp_r9;
+#[path = "suite/udp_r9_shim.rs"]
+mod udp_r9_shim;
