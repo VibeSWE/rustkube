@@ -44,6 +44,7 @@ pub mod compile;
 pub mod defaulting;
 pub mod defaulting_validation;
 pub mod error;
+pub mod formats;
 pub mod jsonpath;
 pub mod props;
 pub mod prune;
