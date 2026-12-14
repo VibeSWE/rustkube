@@ -352,4 +352,138 @@ race race_delete_namespace /api/v1/namespaces/rk-race-ns rk-race-ns 0 true
 racepod() { pod rk-race-pod; }
 racepod | k apply -f - >/dev/null 2>>"$O/ops.err" || true
 race race_delete_pod_recreated "/api/v1/namespaces/$NS/pods/rk-race-pod" rk-race-pod 1 racepod
+log "[r5] admission-options r5: orphan-last-finalizer delete (dry / RV-pinned / unpinned), Namespace first-delete retry RV, delayed Pod delete past its deadline, a hold finalizer gained before removal"
+# Upstream reference (k8s.io/apiserver registry/generic/registry/store.go Delete, as read for this harness): an object whose
+# only finalizer is "orphan" deleted with Background takes the errDeleteNow path: deleteValidation (= mutating + validating
+# admission on DELETE) runs once inside the update attempt; a dry run returns right there (ONE review per hook); a live
+# delete runs it again inside Storage.Delete (two per hook). A pending-graceful retry returns before any deleteValidation.
+revs() { # mark name -> "<validating> <mutating> dry=[...] held=<n>" DELETE reviews after mark
+  python3 -I - "$WL" "$1" "$2" <<'PY'
+import json, sys
+wl, mark, name = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+recs = [json.loads(l) for l in open(wl).read().splitlines()[mark:] if l.strip()]
+recs = [r for r in recs if r["name"] == name and r["operation"] == "DELETE"]
+v = sum(1 for r in recs if r["hook"] == "validating"); m = sum(1 for r in recs if r["hook"] == "mutating")
+print(f"{v} {m} dry={sorted(set(str(r.get('dryRun')) for r in recs))} held={sum(1 for r in recs if r.get('held'))}")
+PY
+}
+getm() { # path -> "rv=<rv> dt=<deletionTimestamp|-> grace=<deletionGracePeriodSeconds|-> fin=<finalizers|->" or "gone"
+  local j; j=$(k get --raw "$1" 2>/dev/null) || { echo gone; return 0; }
+  python3 -I -c 'import json,sys
+m = json.loads(sys.argv[1])["metadata"]
+print("rv=%s dt=%s grace=%s fin=%s" % (m.get("resourceVersion"), m.get("deletionTimestamp", "-"), m.get("deletionGracePeriodSeconds", "-"), ",".join(m.get("finalizers") or []) or "-"))' "$j"; }
+fld() { sed -nE "s/.*\\b$1=([^ ]*).*/\\1/p" <<<"$2"; }
+bsum() { # client output -> short body summary
+  python3 -I -c 'import json,sys
+t = sys.argv[1]
+try: d = json.loads(t)
+except ValueError: print("text:" + " ".join(t.split())[:160]); sys.exit()
+m = d.get("metadata") or {}
+print("kind=%s status=%s details=%s meta=%s" % (d.get("kind"), d.get("status", "-"), json.dumps(d.get("details", "-"), sort_keys=True)[:120], json.dumps({x: m[x] for x in ("name", "uid", "resourceVersion", "finalizers", "deletionTimestamp") if x in m}, sort_keys=True)))' "$1"; }
+drc() { printf '%s' "$2" >"$R/del.json"; k delete --raw "$1" -f "$R/del.json" 2>&1; }
+CMP=/api/v1/namespaces/$NS/configmaps
+orph_cm() { printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: %s, namespace: %s, finalizers: [orphan]}\ndata: {k: v}\n' "$1" "$NS"; }
+
+# (a) orphan as the last finalizer, Background: dryRun=All, then RV-pinned live, then unpinned live
+orph_cm rk-orph | k apply -f - >/dev/null 2>>"$O/ops.err" || true
+g0=$(getm "$CMP/rk-orph"); rv0=$(fld rv "$g0")
+m=$(mark); rc=0; out=$(drc "$CMP/rk-orph" '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background","dryRun":["All"]}') || rc=$?
+sleep 1; r=$(revs "$m" rk-orph); g1=$(getm "$CMP/rk-orph"); echo "orphan dry: rc=$rc $out" >>"$O/evidence.txt"
+why="before: $g0; dryRun=All Background -> rc=$rc body $(bsum "$out"); reviews v/m: $r; GET after: $g1"
+[ "$rc" = 0 ] && [[ "$r" == "1 1 dry=['True']"* ]] && [ "$g1" = "$g0" ] && case_line orphan_last_dryrun_one_review PASS "$why" \
+  || case_line orphan_last_dryrun_one_review FAIL "$why (want rc 0, exactly 1 dry review per hook, object unchanged)"
+m=$(mark); rc=0; out=$(drc "$CMP/rk-orph" "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"propagationPolicy\":\"Background\",\"preconditions\":{\"resourceVersion\":\"$rv0\"}}") || rc=$?
+sleep 1; r=$(revs "$m" rk-orph); g2=$(getm "$CMP/rk-orph"); echo "orphan pinned: rc=$rc $out" >>"$O/evidence.txt"
+why="preconditions.resourceVersion=$rv0 Background -> rc=$rc body $(bsum "$out"); reviews v/m: $r; GET after: $g2"
+[ "$rc" = 0 ] && [ "$g2" = gone ] && case_line orphan_last_rv_pinned_live_deletes PASS "$why" \
+  || case_line orphan_last_rv_pinned_live_deletes FAIL "$why (want 200 and the object gone: the errDeleteNow path writes nothing before the pinned delete)"
+rp=$r
+orph_cm rk-orph2 | k apply -f - >/dev/null 2>>"$O/ops.err" || true
+m=$(mark); rc=0; out=$(drc "$CMP/rk-orph2" '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}') || rc=$?
+sleep 1; r=$(revs "$m" rk-orph2); g3=$(getm "$CMP/rk-orph2"); echo "orphan unpinned: rc=$rc $out" >>"$O/evidence.txt"
+why="unpinned Background -> rc=$rc body $(bsum "$out"); reviews v/m: $r; GET after: $g3"
+[ "$rc" = 0 ] && [ "$g3" = gone ] && case_line orphan_last_unpinned_live_deletes PASS "$why" \
+  || case_line orphan_last_unpinned_live_deletes FAIL "$why (want 200 and the object gone)"
+echo "CASE orphan_last_live_review_counts_info INFO live reviews v/m: pinned ${rp%% dry*}, unpinned ${r%% dry*} (upstream as read: 2 2 = update attempt + Storage.Delete; live body upstream: Status Success with details, ConfigMap ReturnDeletedObject=false)" | tee -a "$O/cases.txt"
+
+# (b) Namespace first-delete retry that changes nothing: B commits the first delete while A is held; A, B and GET agree
+k apply -f - >/dev/null 2>>"$O/ops.err" <<'EOF' || log "r5 ns apply failed"
+apiVersion: v1
+kind: Namespace
+metadata: {name: rk-r5-ns, labels: {rk-adm: "1"}, finalizers: [rk-adm.test/hold]}
+EOF
+echo rk-r5-ns >>"$R/slow.txt"; printf '{"kind":"DeleteOptions","apiVersion":"v1"}' >"$R/r5ns.json"
+( arc=0; k delete --raw /api/v1/namespaces/rk-r5-ns -f "$R/r5ns.json" >"$R/r5ns-A.out" 2>&1 || arc=$?; echo "$arc" >"$R/r5ns-A.rc" ) &
+apid=$!; sleep 1.5
+brc=0; k delete --raw /api/v1/namespaces/rk-r5-ns -f "$R/r5ns.json" >"$R/r5ns-B.out" 2>&1 || brc=$?
+wait "$apid" || true; arc=$(cat "$R/r5ns-A.rc" 2>/dev/null || echo "?")
+k get --raw /api/v1/namespaces/rk-r5-ns >"$R/r5ns-G.out" 2>&1 || true
+cp "$R"/r5ns-*.out "$O/" 2>/dev/null || true
+nsv=$(python3 -I - "$R/r5ns-B.out" "$R/r5ns-A.out" "$R/r5ns-G.out" <<'PY'
+import json, sys
+def load(p):
+    try: return json.load(open(p))
+    except (ValueError, OSError): return None
+b, a, g = (load(p) for p in sys.argv[1:4])
+rv = lambda d: (d or {}).get("metadata", {}).get("resourceVersion")
+def flat(d, p=""):
+    out = {}
+    if isinstance(d, dict):
+        for k, v in d.items():
+            if k in ("resourceVersion", "managedFields"): continue
+            out.update(flat(v, f"{p}.{k}"))
+    else: out[p] = json.dumps(d, sort_keys=True)
+    return out
+fb, fa = flat(b), flat(a)
+diff = sorted(k for k in set(fb) | set(fa) if fb.get(k) != fa.get(k))
+ctl = all(k.startswith(".spec.finalizers") or k.startswith(".status.conditions") for k in diff)
+print(rv(b), rv(a), rv(g), "ctl" if ctl else "other", ",".join(diff)[:200] or "-")
+PY
+)
+read -r rvb rva rvg kindd dpaths <<<"$nsv"
+why="B (committed while A held) rc=$brc rv=$rvb; A (held first delete) rc=$arc rv=$rva; GET rv=$rvg; B->A body diff: $dpaths; held reviews $(revs 0 rk-r5-ns | sed -E 's/.*held=//')"
+if [ "$brc" = 0 ] && [ "$arc" = 0 ] && [ -n "$rva" ] && [ "$rvb" = "$rva" ] && [ "$rva" = "$rvg" ]; then case_line ns_first_delete_retry_same_rv PASS "$why"
+elif [ "$brc" = 0 ] && [ "$arc" = 0 ] && [ -n "$rva" ] && [ "$rva" = "$rvg" ] && [ "$kindd" = ctl ] && [ "$dpaths" != - ]; then case_line ns_first_delete_retry_same_rv PASS "$why (B->A differs only in namespace-controller fields: a controller write between B and A, A itself wrote nothing)"
+else case_line ns_first_delete_retry_same_rv FAIL "$why (want B = A = GET resourceVersion: the retry changes nothing)"; fi
+k patch namespace rk-r5-ns --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+
+# (c) a delayed Pod delete past its grace deadline stores grace 1; a later 1-second retry sends no review
+k apply -f - >/dev/null 2>>"$O/ops.err" <<EOF || log "r5 pod apply failed"
+apiVersion: v1
+kind: Pod
+metadata: {name: rk-r5-pg, namespace: $NS, finalizers: [example.com/hold]}
+spec: {nodeName: rk-r5-ghost-node, terminationGracePeriodSeconds: 30, containers: [{name: c, image: registry.k8s.io/pause:3.10}]}
+EOF
+PGP=/api/v1/namespaces/$NS/pods/rk-r5-pg
+rc1=0; drc "$PGP" '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":2}' >"$O/r5pg-1.out" || rc1=$?; p1=$(getm "$PGP")
+echo rk-r5-pg >>"$R/slow.txt"
+m=$(mark); rc2=0; drc "$PGP" '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":1}' >"$O/r5pg-2.out" || rc2=$?
+sleep 1; r2=$(revs "$m" rk-r5-pg); p2=$(getm "$PGP")
+m=$(mark); rc3=0; out=$(drc "$PGP" '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":1}') || rc3=$?
+sleep 2; r3=$(revs "$m" rk-r5-pg); p3=$(getm "$PGP"); echo "r5pg retry: rc=$rc3 $out" >>"$O/evidence.txt"
+dts=$(python3 -I -c 'import sys
+from datetime import datetime
+f = lambda s: datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").timestamp() if s not in ("", "-") else None
+a, b = f(sys.argv[1]), f(sys.argv[2])
+print("?" if a is None or b is None else int(a - b))' "$(fld dt "$p1")" "$(fld dt "$p2")")
+why="first delete grace 2 (rc=$rc1): $p1; delayed delete grace 1 (held in the webhook, rc=$rc2, reviews v/m $r2): $p2 (deadline moved back ${dts} s; upstream: old deadline - 2 + 1 = 1 s back, already past)"
+[ "$rc2" = 0 ] && [ "$(fld grace "$p2")" = 1 ] && [ "$dts" = 1 ] && [[ "$r2" == *"held=1" ]] && case_line pod_delayed_delete_past_deadline_grace1 PASS "$why" \
+  || case_line pod_delayed_delete_past_deadline_grace1 FAIL "$why (want stored grace 1 with the deadline 1 s back, the delete held once)"
+why="1-second retry: rc=$rc3 body $(bsum "$out"); reviews v/m: $r3; after: $p3 (before: $p2)"
+[ "$rc3" = 0 ] && [[ "$r3" == "0 0 "* ]] && [ "$p3" = "$p2" ] && case_line pod_retry_one_second_no_review PASS "$why" \
+  || case_line pod_retry_one_second_no_review FAIL "$why (want 200, 0 reviews on both hooks, nothing stored)"
+k patch pod rk-r5-pg -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+k delete pod rk-r5-pg -n "$NS" --grace-period=0 --force >/dev/null 2>&1 || true
+
+# (d) an object that gains example.com/hold while its delete is held in the webhook is retained, not removed
+cm rk-r5-hold v1 | k apply -f - >/dev/null 2>>"$O/ops.err" || true
+echo rk-r5-hold >>"$R/slow.txt"; printf '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}' >"$R/r5hold.json"
+( arc=0; k delete --raw "$CMP/rk-r5-hold" -f "$R/r5hold.json" >"$R/r5hold-A.out" 2>&1 || arc=$?; echo "$arc" >"$R/r5hold-A.rc" ) &
+apid=$!; sleep 1.5
+prc=0; k patch configmap rk-r5-hold -n "$NS" --type=merge -p '{"metadata":{"finalizers":["example.com/hold"]}}' >"$O/r5hold-patch.out" 2>&1 || prc=$?
+wait "$apid" || true; arc=$(cat "$R/r5hold-A.rc" 2>/dev/null || echo "?"); sleep 1; gh=$(getm "$CMP/rk-r5-hold")
+why="delete held in the webhook (rc=$arc: $(bsum "$(cat "$R/r5hold-A.out" 2>/dev/null)")); finalizer added meanwhile (patch rc=$prc); reviews v/m $(revs 0 rk-r5-hold); after: $gh"
+[ "$prc" = 0 ] && [ "$gh" != gone ] && [[ "$(fld fin "$gh")" == *example.com/hold* ]] && case_line hold_finalizer_gained_before_removal_retained PASS "$why" \
+  || case_line hold_finalizer_gained_before_removal_retained FAIL "$why (want the object kept with example.com/hold)"
+k patch configmap rk-r5-hold -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
 log "r3 cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE)"
