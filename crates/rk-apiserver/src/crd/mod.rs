@@ -91,6 +91,17 @@ pub(crate) struct CrdState<W> {
     refused: Mutex<BTreeMap<String, u64>>,
 }
 
+/// The version names of `crd`, in order.
+fn version_names(crd: &CustomResourceDefinition) -> Vec<&str> {
+    crd.spec
+        .versions
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|v| v.name.as_str())
+        .collect()
+}
+
 /// A stored CRD [`ApiPipeline::publish_crds`] could not compile, so it is
 /// not served.
 pub(crate) struct Refusal {
@@ -100,25 +111,89 @@ pub(crate) struct Refusal {
     message: String,
 }
 
-/// The diagnostic a [`Refusal`] reports (F-320 audit2 R5-5): each error's
-/// field path and fixed reason (`Invalid value`, `Forbidden`, ...), at
-/// most [`MAX_REPORTED_ERRORS`], never a bad value or detail text (those can
-/// quote schema literals or CEL source, and the Event lands in `default`).
-fn bounded_diagnostic(errs: &rk_api_meta::validation::ErrorList) -> String {
+/// `s` cut to at most `max` bytes on a character boundary, from the start
+/// (`from_end`: the last bytes).
+fn cut_utf8(s: &str, max: usize, from_end: bool) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    if from_end {
+        let mut at = s.len() - max;
+        while !s.is_char_boundary(at) {
+            at += 1;
+        }
+        s.get(at..).unwrap_or_default()
+    } else {
+        let mut at = max;
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        s.get(..at).unwrap_or_default()
+    }
+}
+
+/// A field path of at most [`MAX_FIELD`] bytes that keeps its final segment
+/// (F-320 audit2 R6-7): the head, `...`, then the last `.x` / `[x]` step.
+fn bounded_field(field: &str) -> String {
     const MAX_FIELD: usize = 256;
+    const MAX_TAIL: usize = 96;
+    if field.len() <= MAX_FIELD {
+        return field.to_owned();
+    }
+    let tail_at = field.rfind(['.', '[']).unwrap_or(0);
+    let tail = cut_utf8(field.get(tail_at..).unwrap_or_default(), MAX_TAIL, true);
+    let head = cut_utf8(field, MAX_FIELD - 3 - tail.len(), false);
+    format!("{head}...{tail}")
+}
+
+/// `name` as a report may carry it: at most 63 bytes, and only DNS-label
+/// characters (anything else becomes `?`).
+fn bounded_version_name(name: &str) -> String {
+    let mut out: String = cut_utf8(name, 63, false)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if out.len() < name.len() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// `field` with the name of the version its `spec.versions[i]` prefix
+/// points at inserted after the index (`spec.versions[1](v1beta1).schema..`):
+/// an index alone does not say which version once they are reordered.
+fn with_version_name(field: &str, versions: &[&str]) -> String {
+    let named = field
+        .strip_prefix("spec.versions[")
+        .and_then(|rest| rest.split_once(']'))
+        .and_then(|(i, rest)| Some((i, rest, versions.get(i.parse::<usize>().ok()?)?)));
+    match named {
+        Some((i, rest, name)) => {
+            format!("spec.versions[{i}]({}){rest}", bounded_version_name(name))
+        }
+        None => field.to_owned(),
+    }
+}
+
+/// The diagnostic a [`Refusal`] reports (F-320 audit2 R5-5, R6-7): each
+/// error's field path (with the version's name beside its index, and its
+/// final segment kept when cut) and fixed reason (`Invalid value`,
+/// `Forbidden`, ...), at most [`MAX_REPORTED_ERRORS`], never a bad value or
+/// detail text (those can quote schema literals or CEL source, and the Event
+/// lands in `default`). `versions`: the CRD's version names, in order.
+fn bounded_diagnostic(errs: &rk_api_meta::validation::ErrorList, versions: &[&str]) -> String {
     let mut out = String::new();
     for e in errs.iter().take(MAX_REPORTED_ERRORS) {
         if !out.is_empty() {
             out.push_str("; ");
         }
-        let mut cut = e.field.len().min(MAX_FIELD);
-        while !e.field.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.push_str(e.field.get(..cut).unwrap_or_default());
-        if cut < e.field.len() {
-            out.push_str("...");
-        }
+        out.push_str(&with_version_name(&bounded_field(&e.field), versions));
         out.push_str(": ");
         out.push_str(e.type_.as_str());
         // A fixed schema-compiler category is safe to name; any other
@@ -723,7 +798,7 @@ where
                         name: crd.metadata.name.clone(),
                         uid: crd.metadata.uid.clone(),
                         mod_rev: crd_mod_rev(crd),
-                        message: bounded_diagnostic(&e),
+                        message: bounded_diagnostic(&e, &version_names(crd)),
                     });
                 }
             }

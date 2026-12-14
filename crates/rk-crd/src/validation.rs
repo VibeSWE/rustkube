@@ -792,4 +792,31 @@ mod tests {
         assert!(crate::compile_crd(&old).is_ok());
         assert!(relabel(&old).is_empty(), "{:?}", relabel(&old));
     }
+
+    /// F-320 audit2 R6-6: only a version that passes upstream's
+    /// `ValidateStructural` can lift `requirePrunedDefaults`; a legacy
+    /// nonstructural one never does, even when its defaults are unpruned.
+    #[test]
+    fn f320_r7_only_structural_versions_lift_required_pruning() {
+        let e = serde_json::json!({"type": "object", "x-kubernetes-embedded-resource": true,
+            "properties": {"s": {"type": "string"}},
+            "default": {"apiVersion": "v1", "kind": "K", "metadata": {"name": "n", "bogus": 1}}});
+        let replacement = crd(&serde_json::json!({"p": {"type": "object",
+            "properties": {"kept": {"type": "string"}}, "default": {"kept": "yes", "extra": "x"}}}));
+        let legacy = crd(
+            &serde_json::json!({"u": {"x-kubernetes-int-or-string": true,
+            "anyOf": [{"type": "string"}, {"type": "integer"}]}, "e": e}),
+        );
+        assert!(crate::compile_crd(&legacy).is_ok(), "the legacy CRD serves");
+        assert!(!crate::old_has_unpruned_defaults(&legacy));
+        assert_eq!(
+            causes(&validate_crd_update(&replacement, &legacy)),
+            vec![("FieldValueInvalid", format!("{SPEC}.properties[p].default"))]
+        );
+        // A structural old schema with an unpruned default does qualify.
+        let structural = crd(&serde_json::json!({"e": e}));
+        assert!(crate::old_has_unpruned_defaults(&structural));
+        let errs = validate_crd_update(&replacement, &structural);
+        assert!(errs.is_empty(), "{errs:?}");
+    }
 }
