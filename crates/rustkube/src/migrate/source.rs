@@ -63,6 +63,8 @@ pub struct SourceReject {
     pub key: String,
     /// Why it was refused.
     pub reason: String,
+    /// `--skip-rejects` cannot drop it (RC16FA-04-E: an unkeyable DRA item).
+    pub mandatory: bool,
 }
 
 /// The live keyspace of one snapshot.
