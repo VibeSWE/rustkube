@@ -277,3 +277,165 @@ async fn max_termination_grace_pod_survives_restart_and_delete() {
     assert_no_overflow_panic("end");
     handle.shutdown().await.unwrap();
 }
+
+/// Admin client cert + key of `handle`.
+fn admin_cert(handle: &ServerHandle) -> (String, String) {
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(
+        &std::fs::read_to_string(handle.kubeconfig_path()).unwrap(),
+    )
+    .unwrap();
+    (kc.client_cert_pem, kc.client_key_pem)
+}
+
+/// Admin request over HTTPS with a body of `content_type`.
+async fn admin_request(
+    handle: &ServerHandle,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &'static [u8],
+) -> (u16, String) {
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let (cert, key) = admin_cert(handle);
+    raw_https_request_body(
+        handle.local_addr(),
+        method,
+        path,
+        &ca,
+        Some((cert.as_str(), key.as_str())),
+        &[
+            ("content-type", content_type),
+            ("accept", "application/json"),
+        ],
+        Bytes::from_static(body),
+    )
+    .await
+    .unwrap()
+}
+
+/// `(deletionTimestamp seconds, deletionGracePeriodSeconds)` from a JSON
+/// GET; the timestamp must decode (four-digit year).
+async fn stamp_of(handle: &ServerHandle, name: &str) -> (i64, i64) {
+    let path = format!("/api/v1/namespaces/default/pods/{name}");
+    let (code, body) = admin_request(handle, "GET", &path, "application/json", b"").await;
+    assert_eq!(code, 200, "GET {name}: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let ts = v["metadata"]["deletionTimestamp"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no deletionTimestamp: {body}"));
+    let ts = rk_api_meta::wellknown::Time::parse(ts)
+        .unwrap_or_else(|e| panic!("deletionTimestamp {ts:?} must decode: {e:?}"));
+    let grace = v["metadata"]["deletionGracePeriodSeconds"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("no deletionGracePeriodSeconds: {body}"));
+    (ts.unix_seconds(), grace)
+}
+
+/// `DeleteOptions` body with `gracePeriodSeconds`.
+fn delete_body(grace: i64) -> &'static [u8] {
+    let s = format!(r#"{{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":{grace}}}"#);
+    Box::leak(s.into_bytes().into_boxed_slice())
+}
+
+/// F-332 (R4-3): an rc16 pending deletion — `deletionTimestamp = start +
+/// grace` in saturating seconds, with a grace whose nanoseconds overflow
+/// `i64`, held by a finalizer, bound to a node that never shows up — written
+/// raw to the durable store, survives a restart (WAL replay). A re-DELETE
+/// recovers its start from the rc16 deadline (`start + 600`, where the
+/// Go-wrapped start is ~584 years off and an unknown start would give
+/// `now + 600`); a DELETE 5 then shortens to now (`start + 5` is past, Go's
+/// `grace = 1`); a force gives `(now, 0)`; every JSON GET decodes; and a
+/// finalizer-removing merge patch deletes it.
+///
+/// (The re-DELETE uses 600 s rather than 5 s because the restart takes
+/// longer than 5 s: `start + 5` would already be in the past.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16_pending_deletion_replays_and_stays_readable() {
+    const G: i64 = 300_000_000_000;
+    record_panics();
+    let dir = TempDir::new().unwrap();
+    let node = "f332-rc16-node";
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .unwrap();
+    // rc16's start (the first DELETE's `now`): 300 s ago.
+    let start = unix_now() - 300;
+    let mut pod = rk_api_core::Pod::default();
+    pod.metadata.name = "rc16".to_owned();
+    pod.metadata.namespace = NS.to_owned();
+    pod.metadata.uid = "00000000-0000-0000-0000-0000000000a1".to_owned();
+    pod.metadata.creation_timestamp = rk_api_meta::wellknown::Time::from_unix_seconds(start - 100);
+    pod.metadata.finalizers = vec!["example.com/hold".to_owned()];
+    pod.metadata.deletion_timestamp =
+        Some(rk_api_meta::wellknown::Time::from_unix_seconds(start + G));
+    pod.metadata.deletion_grace_period_seconds = Some(G);
+    pod.spec.node_name = "f332-offline-node".to_owned();
+    pod.spec.containers = Some(vec![rk_api_core::core_v1::Container {
+        name: "c".to_owned(),
+        image: "busybox".to_owned(),
+        ..rk_api_core::core_v1::Container::default()
+    }]);
+    // As stored: defaulted on create.
+    rk_api_core::defaults::apply_defaults_pod(&mut pod);
+    let mut raw = Vec::new();
+    rk_wire::encode_protobuf(&pod, &mut raw).unwrap();
+    handle
+        .store()
+        .txn(TxnRequest::put("/registry/pods/default/rc16", raw))
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
+
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .expect("restart replays the rc16 record");
+    assert_ready(&handle, "after restart").await;
+    let path = "/api/v1/namespaces/default/pods/rc16";
+    let (ts, grace) = stamp_of(&handle, "rc16").await;
+    assert_eq!((ts, grace), (start + G, G), "replayed rc16 record");
+
+    let (code, body) = admin_request(
+        &handle,
+        "DELETE",
+        path,
+        "application/json",
+        delete_body(600),
+    )
+    .await;
+    assert_eq!(code, 200, "re-DELETE 600: {body}");
+    assert_eq!(
+        stamp_of(&handle, "rc16").await,
+        (start + 600, 600),
+        "start recovered from the rc16 deadline"
+    );
+
+    let before = unix_now();
+    let (code, body) =
+        admin_request(&handle, "DELETE", path, "application/json", delete_body(5)).await;
+    assert_eq!(code, 200, "re-DELETE 5: {body}");
+    let (ts, grace) = stamp_of(&handle, "rc16").await;
+    assert_eq!(grace, 1, "start + 5 is past: Go's grace 1");
+    assert!(ts >= before && ts <= unix_now(), "{ts} vs now {before}");
+
+    let before = unix_now();
+    let (code, body) =
+        admin_request(&handle, "DELETE", path, "application/json", delete_body(0)).await;
+    assert_eq!(code, 200, "force: {body}");
+    let (ts, grace) = stamp_of(&handle, "rc16").await;
+    assert_eq!(grace, 0);
+    assert!(ts >= before && ts <= unix_now(), "{ts} vs now {before}");
+
+    let (code, body) = admin_request(
+        &handle,
+        "PATCH",
+        path,
+        "application/merge-patch+json",
+        br#"{"metadata":{"finalizers":null}}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "finalizer-removing PATCH: {body}");
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    wait_gone(&handle, &remote, "rc16", Duration::from_secs(30)).await;
+    assert_no_overflow_panic("end");
+    handle.shutdown().await.unwrap();
+}
