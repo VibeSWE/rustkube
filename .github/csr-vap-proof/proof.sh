@@ -50,9 +50,10 @@
 #                       its resourceVersion and status (any rewrite fails)
 # r10 (audit2 r9 CHANGES REQUIRED):
 #   nv_csr_r10_malformed_oid_or_high_tag_next_to_valid_cn  upstream parity (K3s v1.37.3 oracle run 49282098698):
-#                       valid CN + a malformed attribute-type OID (non-minimal / truncated) -> 422 with upstream's
-#                       asn1 message, not stored; valid CN + a high-tag-number O value -> 201, stored byte-identical,
+#                       valid CN + a malformed attribute-type OID (non-minimal / truncated) -> 422 naming spec.request,
+#                       not stored; valid CN + a high-tag-number O value -> 201, stored byte-identical,
 #                       issued subject exactly CN=alice (the attribute dropped)
+#   nv_csr_r10_oid_<v>_message_info  INFO, never counted: our 422 text vs upstream's asn1 message (match|mismatch)
 #   st_csr_r10_malformed_oid_stored_approved_never_signed  the malformed-OID variants stored + approved by rc16: never signed,
 #                       no Failed, one resourceVersion over 5 samples 20 s apart, >= 3 signer re-reads (audit log)
 #   nv_csr_r10_vap_huge_gvr_product_incomplete_warning  40 x 10 x 40 unresolvable GVRs: an "incomplete" warning
@@ -824,7 +825,8 @@ go_verdict() { # csr-file -> "ACCEPT <hex>|REJECT <err>|n/a"
   [ -n "$GOPARSE" ] || { echo n/a; return; }; "$GOPARSE" "$1" 2>&1 | head -n 1 | cut -d' ' -f2- | cut -c1-200; }
 csr_r10_create() { # prefix: upstream parity (coordinator re-ruling on the K3s v1.37.3 oracle, run 49282098698):
   # value_hightag -> 201, stored spec.request byte-identical, approved -> issued subject exactly CN=alice
-  # (DER 3010310e300c06035504031305616c696365); oid_nonminimal / oid_truncated -> 422 with upstream's asn1 message, not stored.
+  # (DER 3010310e300c06035504031305616c696365); oid_nonminimal / oid_truncated -> 422 naming spec.request, not stored
+  # (coordinator ruling: the message text does not count; it is reported as nv_csr_r10_oid_<v>_message_info INFO).
   local P=$1 d=$R/$1/csr10 SRVU v code out=() res=PASS gv sub n; mkdir -p "$d"; SRVU=$(admin_creds "$KC" "$d")
   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$d/k.pem" 2>/dev/null
   for v in "${R10_VARIANTS[@]}"; do
@@ -832,8 +834,15 @@ csr_r10_create() { # prefix: upstream parity (coordinator re-ruling on the K3s v
     # shellcheck disable=SC2086  # the variant's parts are space-separated words by construction
     sub=$(py rawname ${R10_SUBJ[$v]}); py mkcsr "$d/k.pem" "$sub" "$d/$v.csr" 2>>"$O/proof.log"
     code=$(csr_post "$d" "$n" "$d/$v.csr"); gv=$(go_verdict "$d/$v.csr")
-    local msg stored verdict=ok detail
+    local msg stored verdict=ok detail field
+    # message tail (the asn1 reason follows the echoed base64 request) and whether the error names spec.request
+    # (Status.details.causes[].field, or the message's "spec.request:" prefix)
     msg=$(python3 -Ic 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("message") or "")[-200:] if d.get("kind") == "Status" else "created")' "$d/$n.resp" 2>/dev/null)
+    field=$(python3 -Ic '
+import json, sys
+d = json.load(open(sys.argv[1]))
+c = [x.get("field") for x in ((d.get("details") or {}).get("causes") or [])]
+print("yes" if "spec.request" in c or "spec.request:" in (d.get("message") or "") else "no:" + ",".join(map(str, c)))' "$d/$n.resp" 2>/dev/null || echo no)
     stored=$(k get csr "$n" -o name 2>/dev/null || echo none)
     if [ "$v" = value_hightag ]; then
       local same=no gc='' got='' t0
@@ -849,15 +858,17 @@ csr_r10_create() { # prefix: upstream parity (coordinator re-ruling on the K3s v
       detail="HTTP $code, stored==submitted $same, issued subject ${got:-none}${conds:+ (conditions $conds)}"
       { [ "$code" = 201 ] && [ "$same" = yes ] && [ "$got" = "$R10_HIGHTAG_ISSUED" ]; } || verdict=FAIL
     else
-      local want=${R10_MSG[$v]}
-      detail="HTTP $code, stored: $stored, message ...${msg: -90}"
-      { [ "$code" = 422 ] && [ "$stored" = none ] && [[ "$msg" == *"$want"* ]]; } || verdict=FAIL
+      local want=${R10_MSG[$v]} mm=mismatch
+      detail="HTTP $code, stored: $stored, names spec.request: $field"
+      { [ "$code" = 422 ] && [ "$stored" = none ] && [ "$field" = yes ]; } || verdict=FAIL
+      [[ "$msg" == *"$want"* ]] && mm=match
+      case_line "${P}_csr_r10_oid_${v}_message_info" INFO "$mm: upstream (K3s v1.37.3) '...asn1: syntax error: $want'; ours (HTTP $code) '...${msg: -140}'"
       [ "$stored" = none ] || { k certificate deny "$n" >/dev/null 2>&1; k delete csr "$n" >/dev/null 2>&1; }
     fi
     echo "subject $sub; $detail; full response: $(head -c 600 "$d/$n.resp"); go oracle: $gv" | ev "$P r10 create $v"
     out+=("${v}[${verdict}: $detail; go ${gv%% *} (expected ${R10_GOEXP[$v]})]"); [ "$verdict" = ok ] || res=FAIL
   done
-  case_line "${P}_csr_r10_malformed_oid_or_high_tag_next_to_valid_cn" "$res" "upstream parity (K3s v1.37.3): value_hightag 201 + byte-identical + issued CN=alice only; malformed OIDs 422 with asn1 message, not stored: ${out[*]}"
+  case_line "${P}_csr_r10_malformed_oid_or_high_tag_next_to_valid_cn" "$res" "upstream parity (K3s v1.37.3): value_hightag 201 + byte-identical + issued CN=alice only; malformed OIDs 422 naming spec.request, not stored (message: *_message_info): ${out[*]}"
 }
 st10_case() { # rc16 stores + approves the r10 malformed-OID variants (upstream refuses them); this side's server reads them: never signed, rv stable over >= 3 retries
   local d=$R/st10 KCS=$R/st10/admin.kubeconfig v code; mkdir -p "$d/c"
