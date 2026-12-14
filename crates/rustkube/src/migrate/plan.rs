@@ -876,15 +876,16 @@ impl Planner {
         *self.report.resources.entry(resource).or_insert(0) += 1;
     }
 
-    /// Imports a CRD (or records its reject). F-329: a CRD that cannot be
-    /// converted from upstream's `v1beta1` storage form, or that is a legacy
-    /// non-pruning CRD, is a mandatory reject: skipping it would silently drop
-    /// the CRD and every object of it.
+    /// Imports a CRD (or records its reject). F-329: a CRD value that cannot be
+    /// read as a CRD (whatever its form: upstream's `v1beta1` JSON, `v1` JSON
+    /// or protobuf, a bundle item; empty, damaged or undecodable), or that is
+    /// a legacy non-pruning CRD, is a mandatory reject: skipping it would
+    /// silently drop the CRD and every object of it.
     fn crd(&mut self, kv: &SourceKv, key: &str) {
         let name = key.strip_prefix(rk_crd::CRD_PREFIX).unwrap_or_default();
         let (plural, group) = name.split_once('.').unwrap_or((name, ""));
         let gp = (group.to_owned(), plural.to_owned());
-        let mut mandatory = false;
+        let mut mandatory = true;
         let r = self.crd_inner(kv, name, &mut mandatory);
         self.crds.insert(
             gp,
@@ -904,17 +905,15 @@ impl Planner {
         name: &str,
         mandatory: &mut bool,
     ) -> Result<CompiledCrd, String> {
+        // `*mandatory` is set by the caller and stays set until the value has
+        // decoded (and transcoded) as a CRD RustKube can serve.
         let (c, m, v) = map_revs(kv, self.offset)?;
-        *mandatory = true;
         let converted = super::crd_v1beta1::v1beta1_to_v1(&kv.value)
             .map_err(|e| format!("cannot convert from upstream storage: {e}"))?;
-        // A converted value stays mandatory through its storage transcode.
-        *mandatory = converted.is_some();
         let raw = converted.as_ref().map_or(kv.value.as_slice(), |c| &c.json);
         let (mut crd, d) = decode_typed::<CustomResourceDefinition>(raw)?;
         // Whatever the source form (v1beta1, v1 JSON or protobuf, bundle).
         if crd.spec.preserve_unknown_fields {
-            *mandatory = true;
             return Err(super::crd_v1beta1::PRESERVE_UNKNOWN_FIELDS_REASON.to_owned());
         }
         *mandatory = false;
