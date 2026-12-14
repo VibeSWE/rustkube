@@ -3436,6 +3436,60 @@ mod tests {
         assert!(!x509.extra.contains_key(rk_authn::EXTRA_BOOTSTRAP_NODE_NAME));
     }
 
+    /// F-326 T1: at the header-parser boundary, every wire spelling of the
+    /// reserved binding key (`%2F` or `%2f` for its `/`, any letter case)
+    /// decodes to that exact key through both entry points (the raw
+    /// `add_header` suffix and the `http::HeaderMap` hyper hands over,
+    /// whose names are already lowercase), and impersonating it is refused
+    /// in legacy and constrained mode.
+    #[test]
+    fn bootstrap_binding_extra_header_spellings_decode_to_the_reserved_key() {
+        let key = rk_authn::EXTRA_BOOTSTRAP_NODE_NAME;
+        let caller = Identity::new("root");
+        let list_pods =
+            request_target_from_http(rk_wire::Method::Get, "/api/v1/namespaces/cimp/pods");
+        let suffixes = [
+            "authentication.rustkube.io%2Fbootstrap-token-node-name",
+            "authentication.rustkube.io%2fbootstrap-token-node-name",
+            "Authentication.RustKube.IO%2Fbootstrap-token-node-name",
+        ];
+        assert_ne!(suffixes[0], suffixes[1], "distinct wire spellings");
+        for suffix in suffixes {
+            assert_eq!(
+                unescape_extra_key_bytes(suffix),
+                Ok(key.to_owned()),
+                "{suffix}"
+            );
+            let mut raw = ImpersonationRequest::default();
+            assert!(raw.add_header(IMPERSONATE_USER, "carol").unwrap());
+            let name = format!("{IMPERSONATE_EXTRA_PREFIX}{suffix}");
+            assert!(raw.add_header(&name, "node-a").unwrap(), "{name}");
+            assert_eq!(
+                raw.extra.get(key),
+                Some(&vec!["node-a".to_owned()]),
+                "{suffix}"
+            );
+
+            let mut h = http::HeaderMap::new();
+            h.insert(IMPERSONATE_USER, http::HeaderValue::from_static("carol"));
+            h.insert(
+                http::HeaderName::from_bytes(format!("Impersonate-Extra-{suffix}").as_bytes())
+                    .unwrap(),
+                http::HeaderValue::from_static("node-a"),
+            );
+            let parsed = ImpersonationRequest::from_http_headers(&h).unwrap();
+            assert_eq!(parsed.extra, raw.extra, "{suffix}");
+
+            for r in [&raw, &parsed] {
+                let e = impersonate(&AlwaysAllow, &caller, r).unwrap_err();
+                assert_eq!(e.code(), 403, "{suffix}: {}", e.message());
+                assert!(e.message().contains(key), "{}", e.message());
+                let e = impersonate_constrained(&AlwaysAllow, &caller, r, &list_pods).unwrap_err();
+                assert_eq!(e.code(), 403, "{suffix}: {}", e.message());
+            }
+        }
+    }
+
     struct FnAuthz<F>(F);
     impl<F: Fn(&AuthzAttributes<'_>) -> Decision + Send + Sync> Authorizer for FnAuthz<F> {
         fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision {

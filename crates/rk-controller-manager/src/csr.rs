@@ -53,16 +53,37 @@
 //! **Restart vs. replacement.** The adoption is not repeatable with a NEW
 //! key: once its request is issued, another request's certificate (until
 //! CSR garbage collection, [`CsrControllerConfig::completed_ttl`], 1 h) and
-//! then the adoption's durable claim (until the issued certificate's
-//! `notAfter`: the server's `--kubelet-cert-ttl-secs`, default 24 h, plus
-//! [`CLAIM_SLACK`] while unsigned) deny every other key — bound token or
+//! then the adoption's durable claim deny every other key — bound token or
 //! not. A RESTARTED agent keeps its key: its enrollment (request + key) is
 //! persisted under its `--data-dir` before submission, so an interrupted
 //! join resumes the same request and gets that exact certificate back
 //! ([`recoverable_certificate`]). A REPLACED agent (data dir wiped, e.g.
-//! `rustkube uninstall` without `--keep-data`) waits out that window.
+//! `rustkube uninstall` without `--keep-data`) waits out the claim.
+//!
+//! *Claim expiry vs. certificate validity.* The claim's `expiresAt` is set
+//! at approval to approval time + the issued validity (the server's
+//! `--kubelet-cert-ttl-secs`, default 24 h) + [`CLAIM_SLACK`] (5 min), and
+//! only ever raised (to the certificate's `notAfter` at issuance), so it
+//! ends about 5 min after the certificate does. While the issued CSR
+//! still exists a missing claim is backfilled from it (see
+//! [`ClaimIssuer::Backfill`]). The certificate itself is never revoked: it
+//! stays valid until its `notAfter`, whatever happens to the claim.
+//!
+//! *Manual lost-key recovery* (coordinated, operator only): first make
+//! sure the old key is destroyed (the old host's agent stopped and its
+//! data dir wiped, or the host retired), because the old certificate keeps
+//! authenticating as `system:node:<name>` until it expires; then delete
+//! the node's issued CSR (`kubectl delete csr <csr>`: the `Approved` one
+//! from `system:bootstrap:<token-id>` for that node, e.g. with reason
+//! [`REASON_NODE_BOUND_ADOPTION`]), THEN
+//! the claim `kubectl -n kube-system delete configmap
+//! rk-node-claim-<node>` (in that order: a live issued CSR backfills a
+//! deleted claim), and re-join with the bound token. No automatic
+//! replacement exists by design.
+//!
 //! Every HA voter must carry the same token lines (the voter that serves
-//! the agent's CSR `create` stamps the binding), each re-read at restart.
+//! the agent's CSR `create` stamps the binding). Token files are read only
+//! at start: restart EACH voter after editing its file.
 //!
 //! # Node-identity claims ([`acquire_claim`])
 //!
