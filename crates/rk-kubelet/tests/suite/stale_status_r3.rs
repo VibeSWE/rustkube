@@ -504,14 +504,14 @@ async fn replacement_after_lost_records_continues_the_attempts_from_the_logs() {
     wait_until("replacement running", Duration::from_secs(120), || {
         h.containers_named(&uid, "app")
             .iter()
-            .any(|c| c.is_running())
+            .any(rk_kubelet::runtime::ContainerInfo::is_running)
     })
     .await;
     let check = |h: &Harness, when: &str| {
         let running: Vec<_> = h
             .containers_named(&uid, "app")
             .into_iter()
-            .filter(|c| c.is_running())
+            .filter(rk_kubelet::runtime::ContainerInfo::is_running)
             .collect();
         assert_eq!(running.len(), 1, "{when}");
         assert_eq!(running.first().map(|c| c.attempt), Some(3), "{when}");
