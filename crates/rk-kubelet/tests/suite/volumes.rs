@@ -3668,9 +3668,10 @@ async fn a_waiting_claims_backoff_never_lets_a_token_expire_across_a_restart() {
     let sandboxes = h.ops_matching("create_sandbox").len();
 
     set_node_label(&h, ZONE, "b");
-    h.restart_kubelet().await;
     let issued = || h.api.count(FakeVerb::CreateSubresource, "serviceaccounts");
+    // Counted before the restart: the fresh worker may issue right away.
     let before = issued();
+    h.restart_kubelet().await;
     wait_until(
         "a token issued after the restart",
         Duration::from_secs(60),
