@@ -14,6 +14,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,10 +40,11 @@ use rk_csi_node::{
 };
 use rk_projected::{EmptyDirMedium, FileProjection, HostPathType};
 use rk_volume_manager::{
-    CsiRegistryBackend, CsiVolumeSpec, ErrorKind, FsGroupPolicy, GlobalMountState, JournalState,
-    KubeletPaths, MemoryBacking, MountInfoSource, MountState, MountTable, NodeExpansion,
-    PayloadSpec, PodMountState, PodUid, PodVolumes, SyncRecord, SyncTrace, UniqueVolumeName,
-    VolData, VolumeBackend, VolumeManager, VolumeManagerConfig, VolumePlugin, VolumeSpec,
+    CsiOperation, CsiRegistryBackend, CsiVolumeSpec, ErrorKind, FsGroupPolicy, GlobalMountState,
+    JournalState, KubeletPaths, MemoryBacking, MountInfoSource, MountState, MountTable,
+    NodeExpansion, PayloadSpec, PodMountState, PodUid, PodVolumes, SyncRecord, SyncTrace,
+    UniqueVolumeName, VolData, VolumeBackend, VolumeManager, VolumeManagerConfig, VolumePlugin,
+    VolumeSpec,
 };
 
 const T: Duration = Duration::from_secs(15);
@@ -4427,16 +4429,50 @@ async fn owed_local_walk_is_held_while_an_unattributed_mount_may_share_the_volum
 
 // ------------------------------------------------------------------ rc17 audit2 round 5
 
-/// [`InProcess`] with per-target `NodePublishVolume` faults: a refused
+/// [`InProcess`] with per-target faults. `NodePublishVolume`: a refused
 /// target fails without the driver applying anything (until allowed
 /// again), a `bind_then_fail` target is applied by the driver once and
-/// then reported failed.
+/// then reported failed, a `precondition` target answers
+/// `FAILED_PRECONDITION`, a `slow` target fails with its code after its
+/// delay. `NodeUnpublishVolume`: a `slow_unpublish` target fails after its
+/// delay. `refresh_spec` (the preflight): a held pod's publish is refused
+/// after its delay, and every stage is refused while `hold_stage` is set
+/// (its stage-only Secret is missing). Every publish attempt is logged.
 #[derive(Clone)]
 struct TargetFaults {
     inner: InProcess,
     refused: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     bind_then_fail: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    precondition: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    slow: Arc<std::sync::Mutex<BTreeMap<String, Duration>>>,
+    slow_unpublish: Arc<std::sync::Mutex<BTreeMap<String, Duration>>>,
+    held_pods: Arc<std::sync::Mutex<BTreeMap<String, Duration>>>,
+    hold_stage: Arc<std::sync::atomic::AtomicBool>,
     refusals: Arc<std::sync::atomic::AtomicUsize>,
+    holds: Arc<std::sync::atomic::AtomicUsize>,
+    stage_holds: Arc<std::sync::atomic::AtomicUsize>,
+    attempts: Arc<std::sync::Mutex<Vec<(Instant, String)>>>,
+}
+
+fn path_key(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+fn toggle<V>(m: &std::sync::Mutex<BTreeMap<String, V>>, k: String, v: Option<V>) {
+    let mut m = m.lock().unwrap();
+    match v {
+        Some(v) => drop(m.insert(k, v)),
+        None => drop(m.remove(&k)),
+    }
+}
+
+fn toggle_set(s: &std::sync::Mutex<std::collections::BTreeSet<String>>, k: String, on: bool) {
+    let mut s = s.lock().unwrap();
+    if on {
+        s.insert(k);
+    } else {
+        s.remove(&k);
+    }
 }
 
 impl TargetFaults {
@@ -4445,29 +4481,72 @@ impl TargetFaults {
             inner,
             refused: Arc::default(),
             bind_then_fail: Arc::default(),
+            precondition: Arc::default(),
+            slow: Arc::default(),
+            slow_unpublish: Arc::default(),
+            held_pods: Arc::default(),
+            hold_stage: Arc::default(),
             refusals: Arc::default(),
+            holds: Arc::default(),
+            stage_holds: Arc::default(),
+            attempts: Arc::default(),
         }
     }
 
     fn refuse(&self, target: &Path, on: bool) {
-        let t = target.to_string_lossy().into_owned();
-        let mut r = self.refused.lock().unwrap();
-        if on {
-            r.insert(t);
-        } else {
-            r.remove(&t);
-        }
+        toggle_set(&self.refused, path_key(target), on);
     }
 
     fn fail_after_bind(&self, target: &Path) {
-        self.bind_then_fail
-            .lock()
-            .unwrap()
-            .insert(target.to_string_lossy().into_owned());
+        toggle_set(&self.bind_then_fail, path_key(target), true);
+    }
+
+    fn precondition(&self, target: &Path, on: bool) {
+        toggle_set(&self.precondition, path_key(target), on);
+    }
+
+    fn slow_failure(&self, target: &Path, delay: Option<Duration>) {
+        toggle(&self.slow, path_key(target), delay);
+    }
+
+    fn slow_unpublish(&self, target: &Path, delay: Option<Duration>) {
+        toggle(&self.slow_unpublish, path_key(target), delay);
+    }
+
+    fn hold_pod(&self, pod: &PodUid, delay: Option<Duration>) {
+        toggle(&self.held_pods, pod.as_str().to_owned(), delay);
+    }
+
+    fn hold_stage(&self, on: bool) {
+        self.hold_stage
+            .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn refusals(&self) -> usize {
         self.refusals.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn holds(&self) -> usize {
+        self.holds.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn stage_holds(&self) -> usize {
+        self.stage_holds.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Publish attempts (any outcome) at `target`.
+    fn attempts_at(&self, target: &Path) -> usize {
+        let t = path_key(target);
+        self.attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| *p == t)
+            .count()
+    }
+
+    fn total_attempts(&self) -> usize {
+        self.attempts.lock().unwrap().len()
     }
 }
 
@@ -4497,10 +4576,25 @@ impl VolumeBackend for TargetFaults {
         driver: &str,
         req: NodePublishVolumeRequest,
     ) -> Result<(), Status> {
+        self.attempts
+            .lock()
+            .unwrap()
+            .push((Instant::now(), req.target_path.clone()));
         if self.refused.lock().unwrap().contains(&req.target_path) {
             self.refusals
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Err(Status::new(Code::PermissionDenied, "refused target"));
+        }
+        if self.precondition.lock().unwrap().contains(&req.target_path) {
+            return Err(Status::new(
+                Code::FailedPrecondition,
+                "this target is not usable",
+            ));
+        }
+        let slow = self.slow.lock().unwrap().get(&req.target_path).copied();
+        if let Some(delay) = slow {
+            tokio::time::sleep(delay).await;
+            return Err(Status::new(Code::Unavailable, "slow failure"));
         }
         let fail = self.bind_then_fail.lock().unwrap().remove(&req.target_path);
         self.inner.node_publish_volume(driver, req).await?;
@@ -4518,7 +4612,42 @@ impl VolumeBackend for TargetFaults {
         driver: &str,
         req: NodeUnpublishVolumeRequest,
     ) -> Result<(), Status> {
+        let slow = self
+            .slow_unpublish
+            .lock()
+            .unwrap()
+            .get(&req.target_path)
+            .copied();
+        if let Some(delay) = slow {
+            tokio::time::sleep(delay).await;
+            return Err(Status::new(Code::Unavailable, "slow unpublish failure"));
+        }
         self.inner.node_unpublish_volume(driver, req).await
+    }
+
+    async fn refresh_spec(
+        &self,
+        op: CsiOperation,
+        _spec: &CsiVolumeSpec,
+    ) -> Result<Option<CsiVolumeSpec>, Status> {
+        match op {
+            CsiOperation::Stage { .. } => {
+                if self.hold_stage.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.stage_holds
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Err(Status::new(Code::Unavailable, "stage secret missing"));
+                }
+            }
+            CsiOperation::Publish { pod } => {
+                let held = self.held_pods.lock().unwrap().get(pod.as_str()).copied();
+                if let Some(delay) = held {
+                    tokio::time::sleep(delay).await;
+                    self.holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Err(Status::new(Code::Unavailable, "publish secret missing"));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -4835,4 +4964,763 @@ async fn a_departed_last_consumer_is_released_only_by_the_unstage() {
     assert!(d.staged().is_empty(), "never unstaged");
     assert!(!in_use(&mgr));
     assert!(mounts.0.mount_points().is_empty());
+}
+
+// ------------------------------------------------------------------ rc17 audit2 round 6
+
+/// A `config()` whose per-target back-off caps at `cap`.
+fn target_capped(root: &Path, cap: Duration) -> VolumeManagerConfig {
+    let mut c = config(root);
+    c.max_target_backoff = cap;
+    c
+}
+
+/// rc17 audit2 RC16FC-05-K (upstream `reconciler_common.go` gives every
+/// `(volume, pod)` its own turn): on one volume, pods `a` and `b` each fail
+/// slower than the per-target back-off cap while `c` would succeed at
+/// once. `c` still mounts promptly, and the failing targets keep taking
+/// turns: when their publish fails slowly, when their preflight holds
+/// slowly, and when two slow-failing unpublishes are owed beside `c`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_slow_failures_never_starve_a_third_target() {
+    const SLOW: Duration = Duration::from_millis(400);
+    const PROMPT: Duration = Duration::from_secs(4);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("k.csi", false, &mounts);
+    let faults = TargetFaults::new(in_process(&[&d]));
+    let cfg = target_capped(&root, Duration::from_millis(100));
+    let mgr = manager_with(cfg, faults.clone(), &mounts);
+    let paths = mgr.paths().clone();
+    let on = |p: &str, h: &str| pod(p).with_volume("data", pv("k.csi", h));
+    let target = |p: &str, h: &str| paths.csi_publish_target(&uid(p), &format!("pv-{h}"));
+
+    // Slow publish failures.
+    for p in ["a1", "b1"] {
+        faults.slow_failure(&target(p, "k1"), Some(SLOW));
+    }
+    for p in ["a1", "b1", "c1"] {
+        mgr.add_pod(&on(p, "k1")).unwrap();
+    }
+    mgr.wait_for_pod_volumes_mounted(&uid("c1"), PROMPT)
+        .await
+        .expect("c1 starved by two slow publish failures");
+    wait_until("both slow targets retried", || {
+        faults.attempts_at(&target("a1", "k1")) >= 2 && faults.attempts_at(&target("b1", "k1")) >= 2
+    })
+    .await;
+
+    // Slow preflight holds.
+    for p in ["a2", "b2"] {
+        faults.hold_pod(&uid(p), Some(SLOW));
+    }
+    for p in ["a2", "b2", "c2"] {
+        mgr.add_pod(&on(p, "k2")).unwrap();
+    }
+    mgr.wait_for_pod_volumes_mounted(&uid("c2"), PROMPT)
+        .await
+        .expect("c2 starved by two slow preflight holds");
+    wait_until("both held targets retried", || faults.holds() >= 4).await;
+
+    // Slow unpublish failures.
+    for p in ["a3", "b3"] {
+        mgr.add_pod(&on(p, "k3")).unwrap();
+        mgr.wait_for_pod_volumes_mounted(&uid(p), T).await.unwrap();
+        faults.slow_unpublish(&target(p, "k3"), Some(SLOW));
+        mgr.remove_pod(&uid(p));
+    }
+    mgr.add_pod(&on("c3", "k3")).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&uid("c3"), PROMPT)
+        .await
+        .expect("c3 starved by two slow unpublish failures");
+    assert!(mgr.pod_has_actual_volumes(&uid("a3")));
+    assert!(mgr.pod_has_actual_volumes(&uid("b3")));
+    for p in ["a3", "b3"] {
+        faults.slow_unpublish(&target(p, "k3"), None);
+    }
+    assert!(mgr.wait_for_pod_volumes_torn_down(&uid("a3"), T).await);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&uid("b3"), T).await);
+    assert_eq!(
+        d.call_count(NODE_UNPUBLISH_VOLUME),
+        2,
+        "only the removed pods were torn down"
+    );
+}
+
+/// rc17 audit2 RC16FC-05-L (CSI spec: `FAILED_PRECONDITION` from
+/// `NodePublishVolume` does not say the stage is gone): two publications
+/// of an intact recovered stage whose stage-only Secret was since deleted.
+/// The driver refuses only `a`'s target with `FAILED_PRECONDITION`. `b`
+/// still republishes and verifies; the stage verify that `a`'s refusal
+/// queued is held by the missing Secret without demoting the stage, and
+/// nothing is unpublished or unstaged. Once the Secret is back the verify
+/// re-stages idempotently, and `a` publishes once its target is usable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_targets_failed_precondition_never_blocks_its_siblings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("fp.csi", true, &mounts);
+    let (a, b) = (uid("a"), uid("b"));
+    let on = |p: &str| pod(p).with_volume("data", pv("fp.csi", "vol-fp"));
+    let mgr1 = manager(&root, in_process(&[&d]), &mounts);
+    mgr1.add_pod(&on("a")).unwrap();
+    mgr1.add_pod(&on("b")).unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
+    let ta = mgr1.paths().csi_publish_target(&a, "pv-vol-fp");
+    let staging = mgr1.paths().csi_staging_path("fp.csi", "vol-fp");
+    drop(mgr1);
+    let stages = d.call_count(NODE_STAGE_VOLUME);
+
+    let faults = TargetFaults::new(in_process(&[&d]));
+    faults.precondition(&ta, true);
+    faults.hold_stage(true);
+    let mgr2 = manager(&root, faults.clone(), &mounts);
+    mgr2.reconstruct().await.unwrap();
+    mgr2.add_pod(&on("a")).unwrap();
+    mgr2.add_pod(&on("b")).unwrap();
+    mgr2.wait_for_pod_volumes_mounted(&b, T)
+        .await
+        .expect("b blocked by a's target-specific FAILED_PRECONDITION");
+    wait_until("the queued stage verify held by the missing Secret", || {
+        faults.stage_holds() >= 1
+    })
+    .await;
+    assert_ne!(mgr2.mount_state(&a, "data"), MountState::Published);
+    let key = UniqueVolumeName::csi("fp.csi", "vol-fp");
+    assert_eq!(
+        mgr2.volume_status(&key).unwrap().global,
+        GlobalMountState::Staged,
+        "the intact stage was demoted"
+    );
+    assert_eq!(d.call_count(NODE_STAGE_VOLUME), stages);
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert!(mounts.0.mount_points().contains(&staging));
+
+    // The Secret is back: the verify re-stages idempotently.
+    faults.hold_stage(false);
+    wait_until("the stage verified", || {
+        d.call_count(NODE_STAGE_VOLUME) > stages
+    })
+    .await;
+    faults.precondition(&ta, false);
+    mgr2.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert_eq!(d.staged().len(), 1);
+}
+
+/// The other side of RC16FC-05-L: a stage journaled as mounted whose mount
+/// is gone is a confirmed loss. A publish refused with
+/// `FAILED_PRECONDITION` then demotes it and re-stages it before the
+/// publication is retried; the publication is never torn down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_stage_loss_is_restaged_before_the_publish_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("sl.csi", true, &mounts);
+    let faults = TargetFaults::new(in_process(&[&d]));
+    let a = uid("a");
+    let mut c = csi_spec("sl.csi", "vol-sl", "pv-sl");
+    c.requires_republish = true;
+    let spec = pod("a").with_volume("data", VolumeSpec::Csi(c));
+    let mgr = manager(&root, faults.clone(), &mounts);
+    mgr.add_pod(&spec).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let ta = mgr.paths().csi_publish_target(&a, "pv-sl");
+    let staging = mgr.paths().csi_staging_path("sl.csi", "vol-sl");
+    let journal = VolData::load(&mgr.paths().csi_global_dir("sl.csi", "vol-sl"))
+        .unwrap()
+        .unwrap();
+    assert!(journal.stage_mounted, "the stage mount was not journaled");
+
+    // The stage mount is lost (the driver's own state with it); the
+    // periodic republish is refused.
+    let req = NodeUnstageVolumeRequest {
+        volume_id: "vol-sl".into(),
+        staging_target_path: staging.to_string_lossy().into_owned(),
+    };
+    d.call(NODE_UNSTAGE_VOLUME, Bytes::from(req.encode_to_vec()))
+        .await
+        .unwrap();
+    assert!(!mounts.0.mount_points().contains(&staging));
+    let (stages, publishes) = (
+        d.call_count(NODE_STAGE_VOLUME),
+        d.call_count(NODE_PUBLISH_VOLUME),
+    );
+    faults.precondition(&ta, true);
+    mgr.add_pod(&spec).unwrap();
+    wait_until("the lost stage re-staged", || {
+        d.call_count(NODE_STAGE_VOLUME) > stages
+    })
+    .await;
+    assert!(mounts.0.mount_points().contains(&staging));
+    faults.precondition(&ta, false);
+    wait_until("the publication retried after the re-stage", || {
+        d.call_count(NODE_PUBLISH_VOLUME) > publishes
+            && mgr.mount_state(&a, "data") == MountState::Published
+    })
+    .await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1, "only the loss itself");
+}
+
+/// Consumers listed by the global journal of `driver` / `handle`
+/// (`None`: no journal).
+fn owners(paths: &KubeletPaths, driver: &str, handle: &str) -> Option<Vec<String>> {
+    VolData::load(&paths.csi_global_dir(driver, handle))
+        .unwrap()
+        .map(|j| j.consumers)
+}
+
+/// rc17 audit2 RC16FC-05-D: `a` is recovered as the sole consumer of a live
+/// stage; `b` (same PV) is added while its publish preflight holds, so it
+/// is desired but has no publication. `b` is recorded as an owner before
+/// `a` is retired, so tearing `a` down never leaves the stage ownerless:
+/// across a restart the stage keeps its owner (`csi_holders`,
+/// `volumesInUse`), and once a complete pod list proves `b` departed the
+/// stage is unstaged. Without a restart, removing `b` before its first
+/// successful preflight unstages it as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_successor_is_an_owner_before_the_last_consumer_retires() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("dd.csi", true, &mounts);
+    let (a, b) = (uid("a"), uid("b"));
+    let on = |p: &str, h: &str| pod(p).with_volume("data", pv("dd.csi", h));
+    for (round, restart) in [(0, true), (1, false)] {
+        let root = tmp.path().join(format!("kubelet-{round}"));
+        let h = format!("vol-dd{round}");
+        let key = UniqueVolumeName::csi("dd.csi", &h);
+        let mgr1 = manager(&root, in_process(&[&d]), &mounts);
+        mgr1.add_pod(&on("a", &h)).unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+        let paths = mgr1.paths().clone();
+        drop(mgr1);
+
+        let faults = TargetFaults::new(in_process(&[&d]));
+        faults.hold_pod(&b, Some(Duration::ZERO));
+        let mgr2 = manager(&root, faults.clone(), &mounts);
+        mgr2.reconstruct().await.unwrap();
+        mgr2.add_pod(&on("a", &h)).unwrap();
+        mgr2.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+        let holds = faults.holds();
+        mgr2.add_pod(&on("b", &h)).unwrap();
+        wait_until("b's publish held", || faults.holds() > holds).await;
+        mgr2.remove_pod(&a);
+        assert!(mgr2.wait_for_pod_volumes_torn_down(&a, T).await);
+        wait_until("b recorded as the stage's only owner", || {
+            owners(&paths, "dd.csi", &h) == Some(vec!["b".to_owned()])
+        })
+        .await;
+        assert!(d.staged().contains_key(&h));
+        let mgr = if restart {
+            drop(mgr2);
+            let mgr3 = manager(&root, in_process(&[&d]), &mounts);
+            mgr3.reconstruct().await.unwrap();
+            assert_eq!(
+                mgr3.csi_holders().get(&("dd.csi".to_owned(), h.clone())),
+                Some(&std::collections::BTreeSet::from([b.clone()])),
+                "round {round}: the restarted stage lost its owner"
+            );
+            assert!(mgr3.csi_volumes_in_use().contains(&key.as_str().to_owned()));
+            assert!(!mgr3.retire_departed_consumers(&|_| false).is_empty());
+            mgr3
+        } else {
+            mgr2.remove_pod(&b);
+            mgr2
+        };
+        wait_until("the ownerless-to-be stage unstaged", || {
+            !d.staged().contains_key(&h)
+        })
+        .await;
+        wait_until("its record removed", || {
+            owners(&paths, "dd.csi", &h).is_none()
+                && !mgr.csi_volumes_in_use().contains(&key.as_str().to_owned())
+        })
+        .await;
+        assert!(mgr.wait_for_pod_volumes_torn_down(&b, T).await);
+    }
+}
+
+/// rc17 audit2 RC16FC-05-D, ownerless recovered stage (option (a)): a
+/// stage recovered with an empty owner record keeps its reservation
+/// (`csi_holders`, `volumesInUse`) and is unstaged only behind the gates of
+/// a departed consumer's unstage: not before a complete pod list confirmed
+/// it unowned, not while a live pod mount of unknown owner may use it, and
+/// only then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ownerless_recovered_stage_is_unstaged_only_behind_every_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("ol.csi", true, &mounts);
+    let p = uid("p");
+    let mgr1 = manager(&root, in_process(&[&d]), &mounts);
+    mgr1.add_pod(&pod("p").with_volume("v", pv("ol.csi", "h-ol")))
+        .unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    let paths = mgr1.paths().clone();
+    drop(mgr1);
+    // The owner record is empty (as round 5 could leave it) and the pod's
+    // own journal is lost: its live mount has no known owner.
+    let global = paths.csi_global_dir("ol.csi", "h-ol");
+    let mut j = VolData::load(&global).unwrap().unwrap();
+    j.consumers.clear();
+    j.store(&global).unwrap();
+    let target = paths.csi_publish_target(&p, "pv-h-ol");
+    std::fs::write(target.parent().unwrap().join("vol_data.json"), b"{corrupt").unwrap();
+
+    let key = UniqueVolumeName::csi("ol.csi", "h-ol");
+    let mgr2 = manager(&root, in_process(&[&d]), &mounts);
+    mgr2.reconstruct().await.unwrap();
+    let reserved = |m: &VolumeManager<InProcess>| {
+        m.csi_volumes_in_use().contains(&key.as_str().to_owned())
+            && m.csi_holders()
+                .contains_key(&("ol.csi".to_owned(), "h-ol".to_owned()))
+    };
+    // No complete pod list yet.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0, "unstaged unconfirmed");
+    assert!(reserved(&mgr2), "the ownerless stage lost its reservation");
+    // Confirmed unowned, but a live mount of unknown owner holds it.
+    mgr2.retire_departed_consumers(&|_| false);
+    wait_until("the unstage held by the live mount", || {
+        last_error_contains(&mgr2, &key, "NodeUnstageVolume held")
+    })
+    .await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert!(reserved(&mgr2));
+    // The stray mount goes: every gate is met.
+    d.call(NODE_UNPUBLISH_VOLUME, operator_unpublish(&target, "h-ol"))
+        .await
+        .unwrap();
+    wait_until("the ownerless stage unstaged", || {
+        d.call_count(NODE_UNSTAGE_VOLUME) == 1 && !reserved(&mgr2)
+    })
+    .await;
+    assert!(d.staged().is_empty());
+    assert!(owners(&paths, "ol.csi", "h-ol").is_none());
+}
+
+/// rc17 audit2 RC16FC-05-I (upstream keeps the ownership of a volume in
+/// use): an rc16 interrupted republish (live mount, `pending`, no
+/// `rkOwnershipOwed`) of a running pod, its CSIDriver at `fsGroupPolicy:
+/// None`. The republish is refused transiently and the policy then changes
+/// to `File`. The retry still knows the mount is the running pod's own: no
+/// file is re-owned (a private `0600` child included), nothing is torn
+/// down, and the journal completes without ownership owed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_legacy_republish_keeps_the_running_pods_ownership_across_a_policy_change() {
+    use rk_volume_manager::RuntimeUse;
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let gid = std::fs::metadata(tmp.path()).unwrap().gid();
+    let mounts = FakeMounts::default();
+    let d = owning_driver("own.csi", &mounts);
+    let root = tmp.path().join("kubelet");
+    let targets = interrupted_publications(
+        &root,
+        &in_process(&[&d]),
+        &mounts,
+        gid,
+        &[("a", "h-pc", true)],
+    )
+    .await;
+    let ta = &targets[0];
+    let with_policy = |policy: FsGroupPolicy| {
+        let mut c = csi_spec("own.csi", "h-pc", "pv-h-pc");
+        c.fs_group_policy = policy;
+        let mut p = pod("a").with_volume("data", VolumeSpec::Csi(c));
+        p.fs_group = Some(gid);
+        p.runtime_use = RuntimeUse::InUse;
+        p
+    };
+    let a = uid("a");
+    let faults = TargetFaults::new(in_process(&[&d]));
+    faults.refuse(ta, true);
+    let mgr = manager(&root, faults.clone(), &mounts);
+    mgr.reconstruct().await.unwrap();
+    mgr.add_pod(&with_policy(FsGroupPolicy::None)).unwrap();
+    wait_until("the legacy republish refused", || faults.refusals() >= 1).await;
+    mgr.add_pod(&with_policy(FsGroupPolicy::File)).unwrap();
+    faults.refuse(ta, false);
+    mgr.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    assert_eq!(
+        (mode_of(&ta.join("child")), mode_of(&ta.join("private"))),
+        (0o600, 0o600),
+        "the running pod's files were re-owned after the policy change"
+    );
+    let journal = std::fs::read_to_string(ta.parent().unwrap().join("vol_data.json")).unwrap();
+    assert!(journal.contains("\"rkState\":\"complete\""), "{journal}");
+    assert!(!journal.contains("rkOwnershipOwed"), "{journal}");
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert!(mounts.0.mount_points().contains(ta));
+}
+
+/// rc17 audit2 RC16FC-05-retry-state: on a volume a permanent sibling keeps
+/// alive, short-lived pods whose publish preflight holds are added and
+/// removed. Their retry state goes with them; the sibling stays published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn departed_held_targets_leave_no_retry_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("ch.csi", false, &mounts);
+    let faults = TargetFaults::new(in_process(&[&d]));
+    let mgr = manager(&root, faults.clone(), &mounts);
+    let on = |p: &str| pod(p).with_volume("data", pv("ch.csi", "vol-ch"));
+    mgr.add_pod(&on("keep")).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&uid("keep"), T)
+        .await
+        .unwrap();
+    for i in 0..12 {
+        let name = format!("churn-{i}");
+        let p = uid(&name);
+        faults.hold_pod(&p, Some(Duration::ZERO));
+        let holds = faults.holds();
+        mgr.add_pod(&on(&name)).unwrap();
+        wait_until("the churned pod's publish held", || faults.holds() > holds).await;
+        mgr.remove_pod(&p);
+        assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+        faults.hold_pod(&p, None);
+    }
+    wait_until("retry state of departed targets dropped", || {
+        mgr.target_retry_entries() <= 1
+    })
+    .await;
+    assert_eq!(mgr.mount_state(&uid("keep"), "data"), MountState::Published);
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+}
+
+/// rc17 audit2 RC16FC-05-rate: 40 volumes, each with one target its driver
+/// keeps refusing. Retries of every actor share one budget
+/// ([`VolumeManagerConfig::retry_rate`], burst
+/// [`VolumeManagerConfig::retry_burst`]), so the aggregate attempt count in
+/// a window stays within first attempts + burst + rate × window (instead
+/// of growing with each target's own back-off schedule), and every target
+/// mounts promptly once the driver accepts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retries_of_every_volume_share_one_budget() {
+    const N: usize = 40;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("rate.csi", false, &mounts);
+    let faults = TargetFaults::new(in_process(&[&d]));
+    let mgr = manager(&root, faults.clone(), &mounts);
+    let name = |i: usize| format!("r{i}");
+    let targets: Vec<PathBuf> = (0..N)
+        .map(|i| {
+            mgr.paths()
+                .csi_publish_target(&uid(&name(i)), &format!("pv-h{i}"))
+        })
+        .collect();
+    for t in &targets {
+        faults.refuse(t, true);
+    }
+    let start = Instant::now();
+    for i in 0..N {
+        mgr.add_pod(&pod(&name(i)).with_volume("data", pv("rate.csi", &format!("h{i}"))))
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let attempts = faults.total_attempts();
+    let window = start.elapsed().as_secs_f64();
+    // First attempts are free; 40 burst + 20/s.
+    let bound = N + 40 + (20.0 * window).ceil() as usize + 10;
+    assert!(
+        attempts <= bound,
+        "{attempts} publish attempts in {window:.1} s exceed the shared retry budget ({bound})"
+    );
+    assert!(attempts >= N, "{attempts}: a target was never tried");
+    for t in &targets {
+        faults.refuse(t, false);
+    }
+    for i in 0..N {
+        mgr.wait_for_pod_volumes_mounted(&uid(&name(i)), T)
+            .await
+            .unwrap();
+    }
+}
+
+/// Deterministic `xorshift64*` for the seeded invariant tests.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) % n
+    }
+}
+
+/// Watches S1 (durable owner record) while `f` runs: whenever the driver
+/// holds `handle` staged before and after a read of the global journal,
+/// with no stage or unstage call in between, the journal lists an owner.
+/// Returns the number of violations seen.
+async fn watch_owner_record<F: Future<Output = ()>>(
+    d: &MockCsiDriver,
+    paths: &KubeletPaths,
+    handle: &str,
+    f: F,
+) -> usize {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let (d, paths, handle, done) = (d.clone(), paths.clone(), handle.to_owned(), done.clone());
+        tokio::spawn(async move {
+            let mut violations = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let calls = |d: &MockCsiDriver| {
+                    (
+                        d.call_count(NODE_STAGE_VOLUME),
+                        d.call_count(NODE_UNSTAGE_VOLUME),
+                    )
+                };
+                let c1 = calls(&d);
+                let s1 = d.staged().contains_key(&handle);
+                let j = VolData::load(&paths.csi_global_dir(d.name(), &handle))
+                    .ok()
+                    .flatten()
+                    .map(|j| j.consumers);
+                let s2 = d.staged().contains_key(&handle);
+                if c1 == calls(&d) && s1 && s2 && j.is_none_or(|c| c.is_empty()) {
+                    violations += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            violations
+        })
+    };
+    f.await;
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    watcher.await.unwrap()
+}
+
+/// S1 invariant (rc17 audit2 RC16FC-05-D): a seeded sequence of pod adds
+/// (some with a held preflight), removals, restarts and complete-list
+/// retirements on one shared stage. The owner record grows before the
+/// stage is used and shrinks only after cleanup, so a mounted stage is
+/// never without a durable owner, at any point and across every restart;
+/// once every pod is gone the stage is unstaged and its record removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seeded_owner_record_invariant() {
+    for seed in [0x5EED_0001_u64, 0x5EED_0002, 0x5EED_0003] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("kubelet");
+        let mounts = FakeMounts::default();
+        let d = driver("s1.csi", true, &mounts);
+        let faults = TargetFaults::new(in_process(&[&d]));
+        let paths = manager(&root, faults.clone(), &mounts).paths().clone();
+        let on = |i: u64| pod(&format!("p{i}")).with_volume("data", pv("s1.csi", "vol-s1"));
+        let violations = watch_owner_record(&d, &paths, "vol-s1", async {
+            let mut rng = Rng(seed);
+            let mut mgr = manager(&root, faults.clone(), &mounts);
+            let mut live = std::collections::BTreeSet::new();
+            for _ in 0..40 {
+                let i = rng.below(4);
+                let p = uid(&format!("p{i}"));
+                match rng.below(5) {
+                    0 | 1 => {
+                        let held = rng.below(3) == 0;
+                        faults.hold_pod(&p, held.then_some(Duration::ZERO));
+                        mgr.add_pod(&on(i)).unwrap();
+                        live.insert(p);
+                    }
+                    2 => {
+                        mgr.remove_pod(&p);
+                        live.remove(&p);
+                    }
+                    3 => {
+                        drop(mgr);
+                        mgr = manager(&root, faults.clone(), &mounts);
+                        mgr.reconstruct().await.unwrap();
+                        for p in &live {
+                            let i = p.as_str()[1..].parse().unwrap();
+                            mgr.add_pod(&on(i)).unwrap();
+                        }
+                    }
+                    _ => drop(mgr.retire_departed_consumers(&|p| live.contains(p))),
+                }
+                tokio::time::sleep(Duration::from_millis(rng.below(40))).await;
+            }
+            // The kubelet's orphan sweep removes every pod not running.
+            for i in 0..4 {
+                mgr.remove_pod(&uid(&format!("p{i}")));
+            }
+            drop(mgr.retire_departed_consumers(&|_| false));
+            wait_until("every pod gone, the stage unstaged", || {
+                !d.staged().contains_key("vol-s1")
+            })
+            .await;
+            wait_until("the owner record removed", || {
+                owners(&paths, "s1.csi", "vol-s1").is_none()
+            })
+            .await;
+        })
+        .await;
+        assert_eq!(
+            violations, 0,
+            "seed {seed:#x}: a mounted stage had no durable owner"
+        );
+        assert!(d.published().is_empty(), "seed {seed:#x}");
+    }
+}
+
+/// What a target does in the seeded S2 / S3 runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Behaviour {
+    Ok,
+    Refused,
+    SlowFailure,
+    SlowHold,
+    Precondition,
+}
+
+/// Arms `faults` for `behaviour` of `pod` publishing at `target`.
+fn arm(faults: &TargetFaults, behaviour: Behaviour, pod: &PodUid, target: &Path, slow: Duration) {
+    match behaviour {
+        Behaviour::Ok => {}
+        Behaviour::Refused => faults.refuse(target, true),
+        Behaviour::SlowFailure => faults.slow_failure(target, Some(slow)),
+        Behaviour::SlowHold => faults.hold_pod(pod, Some(slow)),
+        Behaviour::Precondition => faults.precondition(target, true),
+    }
+}
+
+/// S2 invariant (rc17 audit2 RC16FC-05-K): six fresh targets of one volume
+/// with seeded behaviours (fast refusal, failure or preflight hold slower
+/// than the back-off cap, success). Every succeeding target mounts within
+/// a bound set by the number of targets, every failing one keeps being
+/// retried, and nothing is torn down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seeded_fair_turns_invariant() {
+    const SLOW: Duration = Duration::from_millis(300);
+    let choices = [
+        Behaviour::Ok,
+        Behaviour::Refused,
+        Behaviour::SlowFailure,
+        Behaviour::SlowHold,
+    ];
+    for seed in [0xFA1E_0001_u64, 0xFA1E_0002, 0xFA1E_0003] {
+        let mut rng = Rng(seed);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("kubelet");
+        let mounts = FakeMounts::default();
+        let d = driver("s2.csi", false, &mounts);
+        let faults = TargetFaults::new(in_process(&[&d]));
+        let mgr = manager_with(
+            target_capped(&root, Duration::from_millis(100)),
+            faults.clone(),
+            &mounts,
+        );
+        let mut plan: Vec<(PodUid, PathBuf, Behaviour)> = (0..6)
+            .map(|i| {
+                let p = uid(&format!("t{i}"));
+                let t = mgr.paths().csi_publish_target(&p, "pv-vol-s2");
+                (p, t, choices[rng.below(4) as usize])
+            })
+            .collect();
+        plan[rng.below(6) as usize].2 = Behaviour::Ok;
+        for (p, t, b) in &plan {
+            arm(&faults, *b, p, t, SLOW);
+        }
+        for (p, ..) in &plan {
+            mgr.add_pod(&pod(p.as_str()).with_volume("data", pv("s2.csi", "vol-s2")))
+                .unwrap();
+        }
+        // Each turn of a failing target costs at most SLOW + scheduling.
+        let bound = Duration::from_secs(4);
+        for (p, _, b) in &plan {
+            if *b == Behaviour::Ok {
+                mgr.wait_for_pod_volumes_mounted(p, bound)
+                    .await
+                    .unwrap_or_else(|e| panic!("seed {seed:#x} {plan:?}: {p} starved: {e}"));
+            }
+        }
+        wait_until("every failing target retried", || {
+            plan.iter().all(|(_, t, b)| match b {
+                Behaviour::Ok | Behaviour::SlowHold => true,
+                _ => faults.attempts_at(t) >= 2,
+            })
+        })
+        .await;
+        assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0, "seed {seed:#x}");
+        mgr.shutdown();
+    }
+}
+
+/// S3 invariant (rc17 audit2 RC16FC-05-L): six publications of an intact
+/// recovered stage whose stage-only Secret is gone, each target's
+/// republish failing with a seeded target-scoped error (`FAILED_PRECONDITION`,
+/// a refusal, a slow failure) or succeeding. Every succeeding target
+/// verifies; no error demotes, re-stages, unpublishes or unstages anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seeded_error_scope_invariant() {
+    let choices = [
+        Behaviour::Ok,
+        Behaviour::Precondition,
+        Behaviour::Refused,
+        Behaviour::SlowFailure,
+    ];
+    for seed in [0x5C0E_0001_u64, 0x5C0E_0002, 0x5C0E_0003] {
+        let mut rng = Rng(seed);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("kubelet");
+        let mounts = FakeMounts::default();
+        let d = driver("s3.csi", true, &mounts);
+        let on = |p: &PodUid| pod(p.as_str()).with_volume("data", pv("s3.csi", "vol-s3"));
+        let pods: Vec<PodUid> = (0..6).map(|i| uid(&format!("t{i}"))).collect();
+        let mgr1 = manager(&root, in_process(&[&d]), &mounts);
+        for p in &pods {
+            mgr1.add_pod(&on(p)).unwrap();
+        }
+        for p in &pods {
+            mgr1.wait_for_pod_volumes_mounted(p, T).await.unwrap();
+        }
+        let paths = mgr1.paths().clone();
+        drop(mgr1);
+        let stages = d.call_count(NODE_STAGE_VOLUME);
+
+        let faults = TargetFaults::new(in_process(&[&d]));
+        faults.hold_stage(true);
+        let mut plan: Vec<Behaviour> = (0..6).map(|_| choices[rng.below(4) as usize]).collect();
+        plan[rng.below(6) as usize] = Behaviour::Ok;
+        for (p, b) in pods.iter().zip(&plan) {
+            let t = paths.csi_publish_target(p, "pv-vol-s3");
+            arm(&faults, *b, p, &t, Duration::from_millis(300));
+        }
+        let mgr2 = manager_with(
+            target_capped(&root, Duration::from_millis(100)),
+            faults.clone(),
+            &mounts,
+        );
+        mgr2.reconstruct().await.unwrap();
+        for p in &pods {
+            mgr2.add_pod(&on(p)).unwrap();
+        }
+        for (p, b) in pods.iter().zip(&plan) {
+            if *b == Behaviour::Ok {
+                mgr2.wait_for_pod_volumes_mounted(p, Duration::from_secs(6))
+                    .await
+                    .unwrap_or_else(|e| panic!("seed {seed:#x} {plan:?}: {p} blocked: {e}"));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let key = UniqueVolumeName::csi("s3.csi", "vol-s3");
+        assert_eq!(
+            mgr2.volume_status(&key).unwrap().global,
+            GlobalMountState::Staged,
+            "seed {seed:#x} {plan:?}: demoted"
+        );
+        assert_eq!(d.call_count(NODE_STAGE_VOLUME), stages, "seed {seed:#x}");
+        assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0, "seed {seed:#x}");
+        assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0, "seed {seed:#x}");
+        assert_eq!(d.published().len(), 6, "seed {seed:#x}");
+        mgr2.shutdown();
+    }
 }

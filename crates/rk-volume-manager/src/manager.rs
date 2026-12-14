@@ -3581,6 +3581,18 @@ impl<B: VolumeBackend> VolumeManager<B> {
         self.shared.lock().actors.len()
     }
 
+    /// Number of per-target retry entries held (publish and unpublish back-offs).
+    /// For tests that bound retry state under consumer churn.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn target_retry_entries(&self) -> usize {
+        let st = self.shared.lock();
+        st.backoff
+            .keys()
+            .filter(|(_, s)| matches!(s, Slot::Target(..)))
+            .count()
+    }
+
     /// Stops every actor immediately (in-flight operations are abandoned
     /// exactly like a crash; the journals make that safe).
     pub fn shutdown(&self) {
