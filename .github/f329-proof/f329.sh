@@ -49,6 +49,14 @@
 #   f329_r5_bundle_duplicate_crd_refused[_skip_rejects]
 #                                         (r5) the CRD twice (pruning, then non-pruning): exit 6 exactly (r4 ruling: a
 #                                         mandatory SourceReject), nothing installed
+#   f329_r6_bundle_untyped_list_nonpruning_crd_exit6[_skip_rejects]
+#                                         (r6) an apiextensions.k8s.io/v1 CustomResourceDefinitionList whose item omits
+#                                         apiVersion/kind, holding a preserveUnknownFields=true CRD + its CR + a ConfigMap:
+#                                         exit 6, no data dir, bundle unchanged -- with --skip-rejects too
+#   f329_r6_crd_key_invalid_utf8_exit6    (r6) a valid CRD stored in etcd under a key with an invalid UTF-8 byte (0xff),
+#                                         snapshotted on its own: --precheck mandatory reject, plain import and --skip-rejects
+#                                         import both exit 6, nothing written
+#   f329_r6_leased_crd_key_exit6          (r6) the same with a valid CRD key attached to an etcd lease
 #   f329_rejects_reported_info            INFO: every reject the strict import reported (NEG: the rc16 CRD rejects)
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
 set -euo pipefail
@@ -195,11 +203,14 @@ bundles = {
                        "metadata": {"resourceVersion": "35"}, "items": [beta]}, cr, cm],
     "duplicate": [ns, v1crd("gadgets.f329b.example.com", False, "22"), v1crd("gadgets.f329b.example.com", True, "23"), cr, cm],
 }
+untyped = v1crd("gadgets.f329b.example.com", True, "24"); untyped.pop("apiVersion"); untyped.pop("kind")   # r6 (1)
+bundles["list-untyped"] = [ns, {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinitionList",
+                                "metadata": {"resourceVersion": "36"}, "items": [untyped]}, cr, cm]
 for n, docs in bundles.items():
     with open(os.path.join(d, n + ".json"), "w") as f:
         f.write("\n".join(json.dumps(x) for x in docs))
 PY
-for v in malformed beta-item duplicate; do
+for v in malformed beta-item duplicate list-untyped; do
   for m in plain skip-rejects; do
     extra=(); sfx=; [ "$m" = skip-rejects ] && { extra=(--skip-rejects); sfx=_skip_rejects; }
     src=$W/r5/$v.json; dd=$W/r5-dd-$v-$m; before=$(sha256sum "$src" | cut -c1-64)
@@ -220,6 +231,8 @@ print("rejects: " + ("; ".join("{}[{}]".format(x.get("key", "?"), "mandatory" if
                  what="CustomResourceDefinitionList (v1beta1) item, preserveUnknownFields defaulted true + its CR + unrelated ConfigMap ($m): want exit 6 (r4 refuses v1beta1 bundle items mandatorily)" ;;
       duplicate) cn=f329_r5_bundle_duplicate_crd_refused$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
                  what="the same CRD twice (pruning, then preserveUnknownFields=true) + a CR + unrelated ConfigMap ($m): want exit 6 (r4: a duplicate CRD is a mandatory SourceReject)" ;;
+      list-untyped) cn=f329_r6_bundle_untyped_list_nonpruning_crd_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
+                 what="apiextensions.k8s.io/v1 CustomResourceDefinitionList whose item omits apiVersion/kind, holding a preserveUnknownFields=true CRD + its CR + unrelated ConfigMap ($m): want exit 6" ;;
     esac
     why="$what; rc=$brc, data dir created: $created, source unchanged: $same; $bsum"
     if [ "$ok" = yes ] && [ "$created" = no ] && [ "$same" = yes ]; then case_line "$cn" PASS "$why"; else case_line "$cn" FAIL "$why"; fi
@@ -402,6 +415,10 @@ bad_inject() { # kind
   local kind=$1 plural=${1}s ck rk
   ck=/registry/apiextensions.k8s.io/customresourcedefinitions/$plural.f329.example.com
   rk=/registry/f329.example.com/$plural/$NS/${kind}-1
+  # r6 (2): badutf = an otherwise valid CRD under a key carrying an invalid UTF-8 byte (0xff); leased = a valid CRD key
+  # attached to an etcd lease (both: a mandatory reject, exit 6)
+  [ "$kind" = badutf ] && ck=$ck$'\xff'
+  local lid=""
   python3 -I - "$kind" "$NS" "$W/bad-$kind.crd" "$W/bad-$kind.cr" <<'PY' || { BAD_WHY[$kind]="value generation failed"; return; }
 import json, sys
 kind, ns, crdf, crf = sys.argv[1:5]
@@ -414,7 +431,7 @@ crd = {"apiVersion": "apiextensions.k8s.io/v1beta1", "kind": "CustomResourceDefi
                 "versions": [{"name": "v1", "served": True, "storage": True}],
                 "validation": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}}
 body = json.dumps(crd, separators=(",", ":"))
-value = {"undec": body[: len(body) // 2], "empty": "", "noopen": body[1:]}[kind]
+value = {"undec": body[: len(body) // 2], "empty": "", "noopen": body[1:], "badutf": body, "leased": body}[kind]
 open(crdf, "w").write(value)
 cr = {"apiVersion": "f329.example.com/v1", "kind": Kind,
       "metadata": {"name": kind + "-1", "namespace": ns, "uid": "f329-" + kind + "-cr", "creationTimestamp": "2026-12-14T00:00:00Z"},
@@ -422,6 +439,8 @@ cr = {"apiVersion": "f329.example.com/v1", "kind": Kind,
 open(crf, "w").write(json.dumps(cr, separators=(",", ":")))
 PY
   if [ "$kind" = empty ]; then ec put "$ck" "" >>"$O/etcdctl.err" 2>&1 || BAD_WHY[$kind]="etcdctl put (empty) failed"
+  elif [ "$kind" = leased ]; then lid=$(ec lease grant 7200 2>>"$O/etcdctl.err" | awk '{print $2}')
+    [ -n "$lid" ] && ec put --lease="$lid" "$ck" <"$W/bad-$kind.crd" >>"$O/etcdctl.err" 2>&1 || BAD_WHY[$kind]="etcdctl lease grant / leased put failed"
   else ec put "$ck" <"$W/bad-$kind.crd" >>"$O/etcdctl.err" 2>&1 || BAD_WHY[$kind]="etcdctl put of the CRD value failed"; fi
   ec put "$rk" <"$W/bad-$kind.cr" >>"$O/etcdctl.err" 2>&1 || BAD_WHY[$kind]="${BAD_WHY[$kind]:-etcdctl put of the dependent CR failed}"
   local got; got=$(ec get "$ck" --print-value-only 2>/dev/null | head -c 40)
@@ -431,9 +450,10 @@ PY
     BAD_SNAP[$kind]=$(ls -1 "$K3S_DATA"/server/db/snapshots/bad-"$kind"* 2>/dev/null | head -n 1 || true)
   fi
   ec del "$rk" >>"$O/etcdctl.err" 2>&1 || true; ec del "$ck" >>"$O/etcdctl.err" 2>&1 || true
+  [ -n "$lid" ] && { ec lease revoke "$lid" >>"$O/etcdctl.err" 2>&1 || true; }
   [ -z "$(ec get "$ck" --keys-only 2>/dev/null)" ] && [ -z "$(ec get "$rk" --keys-only 2>/dev/null)" ] || die "bad $kind keys could not be removed from the clean source"
 }
-for kind in undec empty noopen; do bad_inject "$kind"; done
+for kind in undec empty noopen badutf leased; do bad_inject "$kind"; done
 BIG_SRC=$(bigvals "$K3S_KC"); note "bigints source (K3s API): $BIG_SRC"
 
 log "[3] record the source (K3s API), pre-cutover snapshot, stop K3s"
@@ -480,8 +500,9 @@ print("ok" if ok else "bad", len(c), "; ".join(x["key"].rsplit("/", 1)[-1] + " m
 fi
 
 log "[5b] bad CRD value snapshots: mandatory reject, --skip-rejects refused, nothing written"
-declare -A BAD_CASE=([undec]=f329_undecodable_crd_mandatory_reject [empty]=f329_empty_crd_value_mandatory_reject [noopen]=f329_crd_value_missing_brace_mandatory_reject)
-for kind in undec empty noopen; do
+declare -A BAD_CASE=([undec]=f329_undecodable_crd_mandatory_reject [empty]=f329_empty_crd_value_mandatory_reject [noopen]=f329_crd_value_missing_brace_mandatory_reject
+  [badutf]=f329_r6_crd_key_invalid_utf8_exit6 [leased]=f329_r6_leased_crd_key_exit6)
+for kind in undec empty noopen badutf leased; do
   cn=${BAD_CASE[$kind]}; snap=${BAD_SNAP[$kind]:-}
   if [ -z "$snap" ]; then case_line "$cn" FAIL "setup: ${BAD_WHY[$kind]:-no snapshot}"; continue; fi
   urc=0; "$B/rustkube" migrate import-snapshot "$snap" --precheck -o json >"$O/bad-$kind-precheck.json" 2>"$O/bad-$kind-precheck.err" || urc=$?
@@ -490,11 +511,17 @@ for kind in undec empty noopen; do
   uwritten=$(find "$W/bad-$kind-data" -mindepth 1 2>/dev/null | head -n 3 | tr '\n' ' ' || true)
   uv=$(python3 -I -c 'import json, sys
 r = json.loads(sys.argv[1]).get("rejects") or []
-c = [x for x in r if x.get("key", "").endswith("/" + sys.argv[2] + "s.f329.example.com")]
+c = [x for x in r if ("/" + sys.argv[2] + "s.f329.example.com") in x.get("key", "")]
 ok = len(c) == 1 and c[0].get("mandatory") is True
 print("ok" if ok else "bad", len(r), "; ".join(x.get("key", "?").rsplit("/", 2)[-2] + "/" + x.get("key", "?").rsplit("/", 1)[-1] + " mandatory=" + str(x.get("mandatory")) + ": " + x.get("reason", "")[:140] for x in r)[:600] or "no reject")' "$UJ" "$kind")
   read -r uok un udesc <<<"$uv"
   why="--precheck rc=$urc, rejects $un: $udesc; --skip-rejects import rc=$usr, written: ${uwritten:-nothing}; stderr: $(tail -c 160 "$O/bad-$kind-precheck.err" | tr '\n' ' ')"
+  if [ "$kind" = badutf ] || [ "$kind" = leased ]; then
+    upl=0; "$B/rustkube" migrate import-snapshot "$snap" --data-dir "$W/bad-$kind-plain" -o json >"$O/bad-$kind-plain.json" 2>&1 || upl=$?
+    uwritten+=$(find "$W/bad-$kind-plain" -mindepth 1 2>/dev/null | head -n 3 | tr '\n' ' ' || true)
+    why+="; plain import rc=$upl"
+    [ "$upl" = 6 ] && [ "$usr" = 6 ] || uok=bad
+  fi
   if [ "$uok" = ok ] && [ "$urc" != 0 ] && [ "$usr" != 0 ] && [ -z "$uwritten" ]; then case_line "$cn" PASS "$why"
   else case_line "$cn" FAIL "$why (want ${kind}s.f329.example.com as a mandatory reject; --skip-rejects refused, nothing written)"; fi
 done
