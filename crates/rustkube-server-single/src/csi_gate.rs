@@ -140,7 +140,21 @@ pub(crate) struct Fresh {
     publish_context: Option<BTreeMap<String, String>>,
 }
 
-type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+#[cfg(test)]
+impl Fresh {
+    /// NC shim: test-only constructor.
+    pub(crate) fn for_tests(access_modes: &[&str]) -> Self {
+        Self {
+            volume_attributes: BTreeMap::new(),
+            fs_group_policy: String::new(),
+            access_modes: access_modes.iter().map(|m| (*m).to_owned()).collect(),
+            secrets: BTreeMap::new(),
+            publish_context: None,
+        }
+    }
+}
+
+pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Re-validates a PV publication and re-derives one operation's inputs.
 pub(crate) trait OpResolver: Send + Sync + 'static {

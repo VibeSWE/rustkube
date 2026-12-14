@@ -221,6 +221,35 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     /// [`ErrorKind::Volume`]: the pod's volume directory is kept and the
     /// teardown retried.
     fn unpublish(&self, pod_uid: &str) -> Result<()>;
+    /// NC shim: inert (never called by this revision's kubelet).
+    ///
+    /// # Errors
+    /// As [`Self::publish`], or an open failure.
+    fn publish_pinned(
+        &self,
+        pod_uid: &str,
+        volumes: &[(&str, &CsiVolume)],
+    ) -> Result<BTreeMap<String, (PathBuf, std::os::fd::OwnedFd)>> {
+        self.publish(pod_uid, volumes)?
+            .into_iter()
+            .map(|(name, path)| {
+                let fd = rk_mount::rustix::fs::open(
+                    &path,
+                    rk_mount::rustix::fs::OFlags::PATH
+                        | rk_mount::rustix::fs::OFlags::DIRECTORY
+                        | rk_mount::rustix::fs::OFlags::CLOEXEC,
+                    rk_mount::rustix::fs::Mode::empty(),
+                )
+                .map_err(|e| {
+                    err(
+                        ErrorKind::Volume,
+                        format!("volume {name:?}: open {}: {e}", path.display()),
+                    )
+                })?;
+                Ok((name, (path, fd)))
+            })
+            .collect()
+    }
     /// CSI unique volume names (`kubernetes.io/csi/<driver>^<handle>`)
     /// currently mounted, staged, or being torn down on this node, to publish
     /// in `Node.status.volumesInUse`.

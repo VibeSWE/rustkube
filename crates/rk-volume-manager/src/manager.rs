@@ -3551,6 +3551,42 @@ impl<B: VolumeBackend> VolumeManager<B> {
         }
     }
 
+    /// NC shim: this revision's handoff (its check, then the kubelet's
+    /// open of the path).
+    ///
+    /// # Errors
+    /// As [`Self::verified_pod_volume_path`], or the open failure.
+    pub fn pin_published(
+        &self,
+        pod: &PodUid,
+        spec_name: &str,
+    ) -> Result<(PathBuf, std::os::fd::OwnedFd)> {
+        let path = self.verified_pod_volume_path(pod, spec_name)?;
+        let fd = rk_mount::rustix::fs::open(
+            &path,
+            rk_mount::rustix::fs::OFlags::PATH
+                | rk_mount::rustix::fs::OFlags::DIRECTORY
+                | rk_mount::rustix::fs::OFlags::CLOEXEC,
+            rk_mount::rustix::fs::Mode::empty(),
+        )
+        .map_err(|e| Error::new(ErrorKind::Io, format!("{}: {e}", path.display())))?;
+        Ok((path, fd))
+    }
+
+    /// NC shim: this revision never signals a reconciliation.
+    #[must_use]
+    pub fn reconcile_signal(&self) -> watch::Receiver<u64> {
+        let (tx, rx) = watch::channel(0);
+        std::mem::forget(tx);
+        rx
+    }
+
+    /// NC shim: this revision reports no unrecorded stage.
+    #[must_use]
+    pub fn unrecorded_stages(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     /// Status of one actual volume.
     #[must_use]
     pub fn volume_status(&self, key: &UniqueVolumeName) -> Option<VolumeStatus> {

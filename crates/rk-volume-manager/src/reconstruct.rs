@@ -109,6 +109,8 @@ pub struct ReconstructionReport {
     /// PV names its journals record and the pods holding it, so a caller
     /// can reserve each recovered identity before accepting new work.
     pub volumes: Vec<RecoveredVolume>,
+    /// NC shim: never filled by this revision.
+    pub unrecorded_stages: Vec<PathBuf>,
 }
 
 /// A recovered, non-ephemeral CSI volume ([`ReconstructionReport::volumes`]).
