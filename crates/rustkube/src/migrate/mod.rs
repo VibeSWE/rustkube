@@ -112,6 +112,12 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 it with an identical KMS provider, key(s) and mode,
                                 verify Secret reads before cutover, and take a backup
                                 (ctl snapshot save) first
+      --reissue-legacy-sa-tokens
+                                import populated legacy ServiceAccount token Secrets
+                                with their token cleared, so RustKube signs new ones
+                                (consumers must re-read them); without it they are
+                                refused (6): the source-signed tokens cannot
+                                authenticate against RustKube
       --unsafe-allow-volatile   permit a tmpfs data dir (tests only)
   -o, --output text|json        output format (default text)
 
@@ -143,6 +149,7 @@ const IMPORT: Spec = &[
     ("--kms-socket", &[], true),
     ("--kms-provider-name", &[], true),
     ("--kms-key-id", &[], true),
+    ("--reissue-legacy-sa-tokens", &[], false),
 ];
 
 /// `--network-policy native|external|off`: who will enforce the source's
@@ -320,6 +327,9 @@ pub struct Options {
     /// RC16FA-05: the target server's Secrets KMS configuration; imported
     /// Secrets are sealed with it (see [`import_kms`]).
     pub kms: Option<rustkube_server_single::store::KmsConfig>,
+    /// RC16FA-07: clear source-signed legacy ServiceAccount tokens for
+    /// RustKube to reissue (`--reissue-legacy-sa-tokens`).
+    pub reissue_legacy_sa_tokens: bool,
 }
 
 /// Imported NetworkPolicy objects in a report.
@@ -342,7 +352,11 @@ pub fn import(
     opts: &Options,
 ) -> Result<Outcome, (Error, Option<Box<Outcome>>)> {
     let src = source::read(source_path, opts.format).map_err(|e| (e, None))?;
-    let mut plan = plan::plan_on_node(&src, opts.node_name.as_deref());
+    let mut plan = plan::plan_with(
+        &src,
+        opts.node_name.as_deref(),
+        opts.reissue_legacy_sa_tokens,
+    );
     // RC16FA-05: Secrets are sealed with the target's KMS (and the durable
     // encryption marker bound) before the checkpoint is encoded.
     let enc = import_kms::build(opts.kms.as_ref()).map_err(|e| (e, None))?;
@@ -514,6 +528,7 @@ fn options(p: &Parsed) -> Result<(Options, PathBuf), String> {
             .transpose()?
             .unwrap_or_default(),
         kms: import_kms::kms_config(p)?,
+        reissue_legacy_sa_tokens: p.has("--reissue-legacy-sa-tokens"),
     };
     Ok((opts, data_dir))
 }
@@ -709,6 +724,10 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         .raw(
             "restored_exported_pvs",
             &json::array(r.restored_exported_pvs.iter().map(|n| json::string(n))),
+        )
+        .raw(
+            "reissued_legacy_sa_tokens",
+            &json::array(r.reissued_legacy_sa_tokens.iter().map(|n| json::string(n))),
         )
         .raw(
             "exported_pvs_pending_node_verification",
@@ -911,14 +930,23 @@ fn print_outcome(
     Ok(())
 }
 
-/// How this import stored Secrets (RC16FA-05).
+/// How this import stored Secrets (RC16FA-05) and which legacy token Secrets
+/// it cleared for reissue (RC16FA-07).
 fn write_secrets(out: &mut dyn Write, o: &Outcome) -> std::io::Result<()> {
     writeln!(
         out,
         "  secrets at rest: {} ({} encrypted by this import)",
         o.sealed.mode(),
         o.sealed.secrets
-    )
+    )?;
+    for t in &o.plan.report.reissued_legacy_sa_tokens {
+        writeln!(
+            out,
+            "  legacy ServiceAccount token Secret {t}: source token cleared; RustKube reissues it \
+             (roll its consumers)"
+        )?;
+    }
+    Ok(())
 }
 
 fn error_obj(e: &Error) -> String {
