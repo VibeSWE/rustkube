@@ -1,0 +1,90 @@
+# Temporary verification branch. Only the 24 source-equivalent slices are candidates.
+name: MQ RC17 CSR and VAP status
+on:
+  push:
+    branches: [t3/mq-rc17-csr-r12]
+permissions:
+  contents: read
+env:
+  CANDIDATE: 2d5bd353666b6a76027a6b49f429f49b63cd1dd0
+  BASE: c48d546cc0ad6a70503ec605f667ef1915ab4768
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 155
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint, slices, controllers, server, api]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 8b77e86ddd0c7a313dfd685539a4926d8343eabb
+          test "$(git rev-list --count "$BASE..HEAD")" = 24
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - uses: taiki-e/install-action@v2
+        if: matrix.part == 'controllers' || matrix.part == 'server' || matrix.part == 'api'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Workspace all targets
+        if: matrix.part == 'workspace'
+        run: cargo check --workspace --all-targets --locked
+      - name: Tier-1 lint and offline harness
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+      - name: Verify controllers, CEL and authentication
+        if: matrix.part == 'controllers'
+        run: ./scripts/verify-crate.sh rk-controller-manager rk-cel rk-authn
+      - name: Verify server
+        if: matrix.part == 'server'
+        run: ./scripts/verify-crate.sh rustkube-server-single
+      - name: API checks on all targets and focused tests
+        if: matrix.part == 'api'
+        run: |
+          cargo clippy --locked -p rk-apiserver --no-deps --all-targets -- -D warnings
+          cargo nextest run --locked -p rk-apiserver --lib --no-fail-fast --no-tests=fail -E 'test(/decltype/)'
+          cargo nextest run --locked -p rk-apiserver --test alloc --no-fail-fast
+      - name: Verify each slice in order
+        if: matrix.part == 'slices'
+        run: |
+          set -euo pipefail
+          prev=$BASE
+          for rev in $(git rev-list --reverse "$BASE..$CANDIDATE"); do
+            git checkout --quiet --detach "$rev"
+            test "$(git rev-parse HEAD^)" = "$prev"
+            git log -1 --oneline
+            mapfile -t crates < <(git diff --name-only "$prev" "$rev" -- crates/ | cut -d/ -f2 | sort -u)
+            flags=()
+            for pkg in "${crates[@]}"; do flags+=(-p "$pkg"); done
+            cargo fmt --all -- --check
+            cargo xtask ci-fast > "$RUNNER_TEMP/fast.log" 2>&1 || { tail -70 "$RUNNER_TEMP/fast.log"; exit 1; }
+            if (( ${#flags[@]} )); then cargo check --locked --all-targets "${flags[@]}"; else cargo check --locked --all-targets -p rustkube-server-single; fi
+            git diff --exit-code HEAD
+            echo "PASS $rev"
+            prev=$rev
+          done
+          test "$prev" = "$CANDIDATE"
