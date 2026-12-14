@@ -1,0 +1,136 @@
+# install-service r4 verify (branch-only, never lands): verify-crate rustkube
+# on the tip, every r4 slice alone (clippy + service/uninstall/hostroles
+# tests), rustkube-server-single clippy + cli tests, MSRV, and the
+# per-blocker negative controls (base r3 be26a3f24 + DO-NOT-LAND tests, each
+# expected to FAIL with its "R3-n DEFECT" message), plus the install.sh
+# leg (both orders, files unchanged by a refusal) and a real bind mount. Toolchain 1.100.1.
+name: rc17 install-service r4 verify
+
+on:
+  push:
+    branches: ["t3/rc17-install-service-agent-flags-r4-verify*", "t3/rc17-install-service-agent-flags-r4-nc*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  NC: ${{ contains(github.ref_name, '-r4-nc') }}
+  R2: be26a3f24
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [verify, slices, server, msrv, nc, installsh]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: skip legs of the other branch kind
+        id: on
+        run: |
+          if [ "$NC" = true ]; then want=nc; else want=other; fi
+          leg=${{ matrix.leg }}
+          if [ "$leg" = installsh ] || { [ "$want" = nc ] && [ "$leg" = nc ]; } || { [ "$want" = other ] && [ "$leg" != nc ]; }; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Free runner disk and add swap
+        if: steps.on.outputs.run == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        if: steps.on.outputs.run == 'true'
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        if: steps.on.outputs.run == 'true'
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        if: steps.on.outputs.run == 'true'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        if: steps.on.outputs.run == 'true'
+        run: git log --oneline -12; rustup default 1.100.1; rustc --version
+      - name: verify-crate rustkube (tip)
+        if: steps.on.outputs.run == 'true' && matrix.leg == 'verify'
+        run: |
+          set +e
+          sudo mkdir -p /tmp/rk-bind/src /tmp/rk-bind/dst && sudo mount --bind /tmp/rk-bind/src /tmp/rk-bind/dst
+          export RK_R4_BIND_FIXTURE=/tmp/rk-bind/dst
+          ./scripts/verify-crate.sh rustkube 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE '^\s+PASS \[.*(service::|uninstall::|hostroles::|colocation::)' out.txt | sort -u
+          grep -h Summary out.txt
+          test "$rc" -eq 0
+      - name: every r4 slice alone compiles, clippy-clean, service + uninstall + hostroles tests
+        if: steps.on.outputs.run == 'true' && matrix.leg == 'slices'
+        run: |
+          set -e
+          tip=$(git rev-parse HEAD)
+          for c in $(git rev-list --reverse "$R2..$tip~2"); do
+            git checkout -q "$c"
+            echo "::group::$(git log -1 --format='%h %s')"
+            cargo clippy --locked -p rustkube --no-deps --all-targets -- -D warnings
+            cargo nextest run --locked -p rustkube --lib --no-fail-fast -E 'test(/service::|uninstall::|hostroles::|colocation::/)'
+            echo "::endgroup::"
+          done
+      - name: rustkube-server-single clippy + cli tests (tip)
+        if: steps.on.outputs.run == 'true' && matrix.leg == 'server'
+        run: |
+          set -e
+          cargo fmt --all -- --check
+          cargo clippy --locked -p rustkube-server-single --no-deps --lib -- -D warnings
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast -E 'test(/cli::/)'
+      - name: MSRV 1.85.0 check
+        if: steps.on.outputs.run == 'true' && matrix.leg == 'msrv'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 check --locked -p rustkube --all-targets
+      - name: negative controls (r3 base + the r4 defect tests)
+        if: steps.on.outputs.run == 'true' && matrix.leg == 'nc'
+        run: |
+          set +e
+          sudo mkdir -p /tmp/rk-nc/voter/store /tmp/rk-nc/agent
+          sudo mount --bind /tmp/rk-nc/voter/store /tmp/rk-nc/agent
+          export RK_NC_BIND=/tmp/rk-nc
+          cargo nextest run --locked -p rustkube --lib --no-fail-fast -E 'test(/r4_nc::/)' 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE -B2 -A8 'DEFECT' out.txt | head -200
+          grep -h Summary out.txt
+          test "$rc" -ne 0 || { echo "NC: every defect test passed on the base"; exit 1; }
+          bad=0
+          for id in $(grep -ho 'fn nc_r3_[0-9a-z_]*' crates/rustkube/src/r4_nc*.rs | sed 's/fn //'); do
+            n=$(echo "$id" | sed -E 's/nc_r3_([0-9]+)_.*/\1/')
+            if ! grep -qE "FAIL \[.*r4_nc::$id\$" out.txt; then echo "NC $id: did not FAIL"; bad=1; continue; fi
+            if ! grep -q "R3-$n DEFECT" out.txt; then echo "NC $id: failed without its R3-$n DEFECT message"; bad=1; continue; fi
+            echo "NC $id: FAILED on the base with R3-$n DEFECT"
+          done
+          test "$bad" -eq 0
+      - name: install.sh both orders (R3-10)
+        if: steps.on.outputs.run == 'true' && matrix.leg == 'installsh'
+        run: |
+          set +e
+          cargo build --locked -p rustkube --bin rustkube
+          sudo bash .github/rc17-r4-installsh.sh target/debug/rustkube 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          if [ "$NC" = true ]; then
+            grep -q 'R3-10 DEFECT' out.txt || { echo "NC R3-10: no DEFECT on the base"; exit 1; }
+            echo "NC R3-10: FAILED on the base with R3-10 DEFECT"
+          else
+            test "$rc" -eq 0
+          fi
