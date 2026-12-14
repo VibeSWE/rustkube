@@ -1799,3 +1799,113 @@ fn cli_export_publication_is_locked_prepared_and_recoverable() {
         assert_eq!(gens, vec![cur], "round {round}");
     }
 }
+
+/// F-329 A2-R2-1 through the shipped binary: a stored CRD the export cannot
+/// validate (an update may keep a `generateName` that create validation
+/// refuses) is a mandatory reject. With or without `--skip-rejects`, export
+/// exits 6 and writes no snapshot or manifest, though an unrelated key is valid.
+#[test]
+fn cli_export_refuses_a_crd_it_cannot_export_even_with_skip_rejects() {
+    let root = test_dir("export-crd-mandatory");
+    let dir = root.join("src-store");
+    let store = open(&dir);
+    let crd_json = serde_json::json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": { "name": "widgets.example.com", "generateName": "Widgets-", "uid": "uid-crd-gn" },
+        "spec": {
+            "group": "example.com",
+            "names": { "plural": "widgets", "singular": "widget", "kind": "Widget", "listKind": "WidgetList" },
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "schema": { "openAPIV3Schema": { "type": "object", "properties": {
+                    "spec": { "type": "object", "properties": { "color": { "type": "string" } } }
+                }}}
+            }]
+        },
+        "status": { "storedVersions": ["v1"] }
+    });
+    let mut warnings = Vec::new();
+    let crd: CustomResourceDefinition = rk_wire::decode_json(
+        &serde_json::to_vec(&crd_json).unwrap(),
+        &storage_opts(),
+        &mut warnings,
+    )
+    .unwrap();
+    put(
+        &store,
+        "/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com",
+        pb(crd),
+    );
+    let cr_json = serde_json::json!({
+        "apiVersion": "example.com/v1", "kind": "Widget",
+        "metadata": { "name": "w1", "namespace": "default", "uid": "uid-cr-gn" },
+        "spec": { "color": "blue" }
+    });
+    put(
+        &store,
+        "/registry/crds/example.com/widgets/default/w1",
+        serde_json::to_vec(&cr_json).unwrap(),
+    );
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "unrelated".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-cm-unrelated".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..ConfigMap::default()
+    };
+    put(&store, "/registry/configmaps/default/unrelated", pb(cm));
+    store.shutdown();
+
+    let rksnap = root.join("crd.rksnap");
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+    for (tag, extra) in [("strict", None), ("skip", Some("--skip-rejects"))] {
+        let out = root.join(format!("{tag}.db"));
+        let mut args = vec![
+            "migrate",
+            "export-snapshot",
+            "--fence-rev",
+            "1",
+            s(&rksnap),
+            "--out",
+            s(&out),
+            "--target-provider",
+            "identity",
+            "-o",
+            "json",
+        ];
+        args.extend(extra);
+        let exp = cli(&args);
+        assert_eq!(
+            exp.code, 6,
+            "{tag}: stdout={} stderr={}",
+            exp.stdout, exp.stderr
+        );
+        assert!(exp.stdout.contains("mandatory"), "{tag}: {}", exp.stdout);
+        assert!(fs::symlink_metadata(&out).is_err(), "{tag}: no snapshot");
+        assert!(
+            fs::symlink_metadata(out.with_extension("db.manifest.json")).is_err(),
+            "{tag}: no manifest"
+        );
+        let mut d = out.as_os_str().to_owned();
+        d.push(".d");
+        assert!(
+            !std::path::Path::new(&d).exists(),
+            "{tag}: no generation dir"
+        );
+    }
+}
