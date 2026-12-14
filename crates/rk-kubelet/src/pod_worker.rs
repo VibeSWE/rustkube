@@ -990,10 +990,12 @@ impl<E: KubeletEnv> Worker<E> {
     /// Upstream device-manager admit handler (F-300), after the fit: a pod
     /// whose plugin devices cannot be allocated never counts against other
     /// pods. The allocation is checkpointed before this returns `Ok`.
-    async fn admit_devices(&self) -> std::result::Result<(), AdmitError> {
+    async fn admit_resources(&self) -> std::result::Result<PodAlloc, AdmitError> {
         let Some(dm) = &self.sh.devices else {
-            return Ok(());
+            return self.admit_fit_and_apparmor();
         };
+        let admission = dm.begin_admission(&self.api_pod).await;
+        let alloc = self.admit_fit_and_apparmor()?;
         let unknown = dm.unknown_requests(&self.api_pod);
         if !unknown.is_empty() {
             let node = Box::pin(self.sh.deps.client.get_typed::<crate::api::NodeObj>(
@@ -1019,8 +1021,8 @@ impl<E: KubeletEnv> Worker<E> {
                 }));
             }
         }
-        match Box::pin(dm.allocate_pod(&self.api_pod)).await {
-            Ok(()) => Ok(()),
+        match Box::pin(admission.allocate()).await {
+            Ok(()) => Ok(alloc),
             Err(crate::devices::DeviceAdmitError::Rejected(reason, message)) => {
                 self.sh.alloc.deactivate(&self.uid);
                 Err(AdmitError::Rejected(crate::allocation::Rejection {
@@ -1048,13 +1050,9 @@ impl<E: KubeletEnv> Worker<E> {
                 .eviction
                 .admit_with_source(&self.api_pod, self.source)
             {
-                Ok(()) => self.admit_fit_and_apparmor(),
+                Ok(()) => Box::pin(self.admit_resources()).await,
                 Err(r) => Err(AdmitError::Rejected(r)),
             }
-        };
-        let verdict = match verdict {
-            Ok(alloc) => self.admit_devices().await.map(|()| alloc),
-            Err(e) => Err(e),
         };
         match verdict {
             Ok(alloc) => {
@@ -5668,11 +5666,11 @@ impl<E: KubeletEnv> Worker<E> {
                 // gone, so its requests no longer count against node allocatable
                 // and its ID range may be reused. Retry transient checkpoint write
                 // failures before marking `Terminated` so neither resource leaks.
-                let alloc_ok = self.sh.alloc.remove_pod(&self.uid).is_ok();
+                let alloc_ok = self.sh.release_devices(&self.uid)
+                    && self.sh.alloc.remove_pod(&self.uid).is_ok();
                 let userns_ok = self.sh.userns.release(&self.uid).is_ok();
                 let ev_ckpt_ok = self.sh.eviction_ckpt.release(&self.uid).is_ok();
-                let dev_ok = self.sh.release_devices(&self.uid);
-                if alloc_ok && userns_ok && ev_ckpt_ok && dev_ok {
+                if alloc_ok && userns_ok && ev_ckpt_ok {
                     break;
                 }
             }

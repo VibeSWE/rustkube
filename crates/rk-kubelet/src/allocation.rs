@@ -1168,15 +1168,18 @@ impl AllocationManager {
         let mut st = self.lock();
         // A slow initial LIST must not consume the window before any pod
         // can reconcile. Retries and later arrivals never extend it.
-        if !st.unreconciled.is_empty() {
+        let wait_for_device = devices.is_some_and(|dm| dm.waiting_for_devices(pod));
+        if !st.unreconciled.is_empty() || wait_for_device {
             st.reconcile_until
                 .get_or_insert_with(|| tokio::time::Instant::now() + RECONCILE_GRACE);
         }
         // RC15-01: use the same bounded restart window as CPU and ports.
         // Check before committing any fit reservation or calling Allocate.
         // A crash can also leave a fit checkpoint without device allocations.
-        if Self::reconciling(&st, uid)
-            && devices.is_some_and(|dm| dm.waiting_for_devices(pod, &st.unreconciled))
+        if wait_for_device
+            && st
+                .reconcile_until
+                .is_some_and(|end| tokio::time::Instant::now() < end)
         {
             self.deferred_admissions.fetch_add(1, Ordering::Relaxed);
             return Err(AdmitError::Deferred(Rejection {
