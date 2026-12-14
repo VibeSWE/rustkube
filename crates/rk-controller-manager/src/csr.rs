@@ -60,26 +60,35 @@
 //! ([`recoverable_certificate`]). A REPLACED agent (data dir wiped, e.g.
 //! `rustkube uninstall` without `--keep-data`) waits out the claim.
 //!
-//! *Claim expiry vs. certificate validity.* The claim's `expiresAt` is set
-//! at approval to approval time + the issued validity (the server's
-//! `--kubelet-cert-ttl-secs`, default 24 h) + [`CLAIM_SLACK`] (5 min), and
-//! only ever raised (to the certificate's `notAfter` at issuance), so it
-//! ends about 5 min after the certificate does. While the issued CSR
-//! still exists a missing claim is backfilled from it (see
-//! [`ClaimIssuer::Backfill`]). The certificate itself is never revoked: it
-//! stays valid until its `notAfter`, whatever happens to the claim.
+//! *Claim expiry vs. certificate validity.* For a DEFAULT FIRST
+//! enrollment the claim's `expiresAt` is set at approval to approval time
+//! plus the issued validity (the server's `--kubelet-cert-ttl-secs`,
+//! default 24 h, or a shorter `expirationSeconds` the request asked for)
+//! plus [`CLAIM_SLACK`] (5 min), so it ends about 5 min after that
+//! certificate does. It is only ever raised: every later issued kubelet client
+//! certificate for the Node (the agent renews as the Node at 70 % of the
+//! lifetime) raises it to max(previous expiry, that certificate's
+//! `notAfter`), without the 5 min again. While ANY issued kubelet client
+//! CSR for the Node still exists (the bootstrap request or a renewal) a
+//! missing claim is backfilled from it (see [`ClaimIssuer::Backfill`]).
+//! The certificate itself is never revoked: it stays valid until its
+//! `notAfter`, whatever happens to the claim. The current expiry is the
+//! claim's [`CLAIM_KEY_EXPIRES_AT`] value: `kubectl -n kube-system get
+//! configmap rk-node-claim-<node> -o jsonpath='{.data.expiresAt}'`.
 //!
 //! *Manual lost-key recovery* (coordinated, operator only): first make
 //! sure the old key is destroyed (the old host's agent stopped and its
 //! data dir wiped, or the host retired), because the old certificate keeps
 //! authenticating as `system:node:<name>` until it expires; then delete
-//! the node's issued CSR (`kubectl delete csr <csr>`: the `Approved` one
-//! from `system:bootstrap:<token-id>` for that node, e.g. with reason
-//! [`REASON_NODE_BOUND_ADOPTION`]), THEN
+//! EVERY remaining issued kubelet client CSR for that node: the `Approved`
+//! bootstrap request from `system:bootstrap:<token-id>` (e.g. with reason
+//! [`REASON_NODE_BOUND_ADOPTION`]) AND each renewal the node requested as
+//! `system:node:<name>` (`kubectl get csr` shows the requestor; cleanup
+//! may already have collected some, or all, of them, which is fine), THEN
 //! the claim `kubectl -n kube-system delete configmap
-//! rk-node-claim-<node>` (in that order: a live issued CSR backfills a
-//! deleted claim), and re-join with the bound token. No automatic
-//! replacement exists by design.
+//! rk-node-claim-<node>` (in that order: any live issued CSR backfills a
+//! deleted claim; if the claim comes back, a CSR was missed), and re-join
+//! with the bound token. No automatic replacement exists by design.
 //!
 //! Every HA voter must carry the same token lines (the voter that serves
 //! the agent's CSR `create` stamps the binding). Token files are read only
