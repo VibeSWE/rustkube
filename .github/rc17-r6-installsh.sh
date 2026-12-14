@@ -1,0 +1,396 @@
+#!/usr/bin/env bash
+# DO NOT LAND. install.sh and install-service end to end, as root:
+# - R4-9: a refused install.sh changes nothing, in both orders (kept from r5);
+# - R4-7, R4-5, R4-8 direct refusals (kept); R5-4: a symlinked logs root;
+# - S3: a role installed beside a RUNNING other role restarts that role from
+#   its checked files (a stub --bin records each start and the backend it
+#   read): both orders, live backend == disk; a failed restart is reported
+#   with the unit name and exits nonzero; --no-start beside a running role
+#   is refused;
+# - S4: a --bin inside a role's tree is refused on a dual-role host;
+# - S5 (R5-7): a 0644 destination is reinstalled 0755 (same path, kept
+#   binary, equal hash);
+# - S6 (R5-9): the refusal for an rc16 worker and for a runtime-only host
+#   names commands that, run as given, let `uninstall --keep-data` succeed
+#   and keep the worker's data;
+# - the documented rollback: `rustkube uninstall --role all --keep-data`.
+#   rc17-r6-installsh.sh BUILT_RUSTKUBE
+set -u
+B1=$(realpath "$1")
+W=/tmp/rk-r6
+rm -rf "$W"
+mkdir -p "$W"
+B2=$W/rustkube-next
+cp "$B1" "$B2"
+printf '\0' >>"$B2" # the same program, other bytes: an "upgrade"
+B3=$W/rustkube-noexec
+cp "$B2" "$B3"
+chmod 0644 "$B3"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$W/ca.key" -out "$W/ca.crt" -subj /CN=rk-r6-ca -days 2 2>/dev/null
+install -m 0600 /dev/null "$W/token"
+printf 'abcdef.0123456789abcdef\n' >"$W/token"
+NEWBIN=/opt/rk-r6-bin
+STUB=/opt/rk-stub/rustkube
+fail=0
+snap() {
+  for f in /usr/local/bin/rustkube /usr/local/bin/rustkube-uninstall.sh /etc/systemd/system/rustkube*.service "$B3" "$NEWBIN"; do
+    [ -e "$f" ] && stat -c '%n %a %u %s %Y' "$f" && { [ -d "$f" ] || sha256sum "$f"; }
+  done
+  find /etc/rustkube /var/lib/rustkube /var/lib/rustkube-agent 2>/dev/null | sort | while read -r f; do
+    stat -c '%n %a %u %F %s %Y' "$f"
+    [ -f "$f" ] && sha256sum "$f"
+  done
+  true
+}
+clean() {
+  systemctl disable --now rustkube.service rustkube-agent.service rustkube-agent-rt.service >/dev/null 2>&1
+  systemctl reset-failed rustkube.service rustkube-agent.service rustkube-agent-rt.service >/dev/null 2>&1
+  rm -f /etc/systemd/system/rustkube*.service /usr/local/bin/rustkube /usr/local/bin/rustkube-uninstall.sh
+  rm -rf /etc/rustkube /var/lib/rustkube /var/lib/rustkube-agent "$NEWBIN" /run/rk-stub
+  systemctl daemon-reload
+}
+first() {
+  name=$1
+  shift
+  if ! sh install/install.sh "$@" >"$W/$name.log" 2>&1; then
+    echo "$name: the install failed"
+    cat "$W/$name.log"
+    exit 1
+  fi
+  echo "$name: installed"
+}
+refused() {
+  name=$1
+  shift
+  before=$(snap)
+  sleep 1 # an mtime rewrite is visible
+  if sh install/install.sh "$@" >"$W/$name.log" 2>&1; then
+    echo "$name: NOT refused"
+    cat "$W/$name.log"
+    fail=1
+    return
+  fi
+  sed -n '1,12p' "$W/$name.log"
+  after=$(snap)
+  if [ "$before" = "$after" ]; then
+    echo "$name: refused, nothing changed"
+  else
+    echo "R4-9 DEFECT ($name): a refused install.sh changed the host:"
+    diff <(printf '%s\n' "$before") <(printf '%s\n' "$after")
+    fail=1
+  fi
+}
+# Each refused variant: a new candidate, the reused installed binary made
+# 0750, a non-executable --binary, a missing --bin-dir.
+variants() {
+  name=$1
+  shift
+  refused "$name-candidate" --binary "$B2" "$@"
+  chmod 0750 /usr/local/bin/rustkube
+  refused "$name-reused-0750" "$@"
+  refused "$name-noexec-source" --binary "$B3" "$@"
+  refused "$name-missing-bin-dir" --binary "$B2" --bin-dir "$NEWBIN" "$@"
+}
+JOIN=(--join https://10.0.0.5:6443 --ca-cert "$W/ca.crt" --token-file "$W/token" --no-start)
+clean
+# Order 1: a server that runs its own node, then a worker beside it.
+first order1-server --binary "$B1" --no-start
+variants order1-worker "${JOIN[@]}"
+clean
+# Order 2: a worker, then a node-running server with --enable-agent-join.
+first order2-worker --binary "$B1" "${JOIN[@]}"
+variants order2-server --enable-agent-join --no-start
+clean
+
+# Direct install-service refusals that must write nothing.
+AGENT=(install-service --agent --server https://10.0.0.5:6443 --ca-cert "$W/ca.crt" --no-start)
+expect_refused() {
+  id=$1
+  want=$2
+  shift 2
+  before=$(snap)
+  out=$("$@" 2>&1)
+  rc=$?
+  after=$(snap)
+  if [ "$rc" -eq 0 ]; then
+    echo "$id DEFECT: accepted: $*"
+    printf '%s\n' "$out" | tail -5
+    fail=1
+  elif ! printf '%s\n' "$out" | grep -q -- "$want"; then
+    echo "$id: refused for another reason (rc $rc): $out"
+    fail=1
+  elif [ "$before" != "$after" ]; then
+    echo "$id DEFECT: refused but changed the host"
+    fail=1
+  else
+    echo "$id: refused (rc $rc), nothing changed: $(printf '%s' "$out" | tail -1 | cut -c1-160)"
+  fi
+}
+for check in "" --check; do
+  # R4-7: an inherited token plus --token-file, missing or present.
+  for tf in "$W/absent" "$W/token"; do
+    expect_refused R4-7 "RUSTKUBE_JOIN_TOKEN" env RUSTKUBE_JOIN_TOKEN=abcdef.0123456789abcdef \
+      "$B1" "${AGENT[@]}" --token-file "$tf" $check
+  done
+  # R4-5: agent.env overrides --data-dir (one role only).
+  mkdir -p /etc/rustkube/agent
+  printf 'RUSTKUBE_AGENT_ARGS=--data-dir /srv/other\n' >/etc/rustkube/agent/agent.env
+  expect_refused R4-5 "overrides the agent's --data-dir" "$B1" "${AGENT[@]}" --token-file "$W/token" $check
+  clean
+  # R4-8: a symlinked runtime volume root.
+  mkdir -p /var/lib/rustkube-agent/kubelet "$W/elsewhere"
+  ln -s "$W/elsewhere" /var/lib/rustkube-agent/kubelet/pods
+  expect_refused R4-8 "pods is a symlink" "$B1" "${AGENT[@]}" --token-file "$W/token" $check
+  clean
+  # R5-4 / S4: a symlinked runtime log root.
+  mkdir -p /var/lib/rustkube-agent "$W/elsewhere"
+  ln -s "$W/elsewhere" /var/lib/rustkube-agent/logs
+  expect_refused R5-4 "logs is a symlink" "$B1" "${AGENT[@]}" --token-file "$W/token" $check
+  clean
+done
+
+# ---- S3: installing a role beside a RUNNING other role restarts that role
+# from the files this install checked. The stub --bin records each start
+# (pid, and the backend the role would run with: config.yaml for the
+# server, the expanded RUSTKUBE_AGENT_ARGS for the agent).
+mkdir -p /opt/rk-stub
+cat >"$STUB" <<'STUBEOF'
+#!/bin/sh
+mkdir -p /run/rk-stub
+case "$1" in
+server)
+  role=server
+  be=$(sed -n 's/^pod-network-backend:[[:space:]]*//p' /etc/rustkube/config.yaml 2>/dev/null | tail -1) ;;
+agent)
+  role=agent
+  be=$(printf '%s\n' "$@" | sed -n '/^--pod-network-backend$/{n;p}' | tail -1) ;;
+*)
+  role=rt
+  be=- ;;
+esac
+echo "$$ ${be:-none}" >>"/run/rk-stub/$role.log"
+exec sleep infinity
+STUBEOF
+chmod 0755 "$STUB"
+mainpid() { systemctl show -p MainPID --value "$1"; }
+last_field() { tail -1 "/run/rk-stub/$1.log" 2>/dev/null | cut -d' ' -f"$2"; }
+# Waits until unit $1 runs a process that recorded itself as role $2.
+started() {
+  for _ in $(seq 1 40); do
+    p=$(mainpid "$1")
+    [ "$p" != 0 ] && [ "$(last_field "$2" 1)" = "$p" ] && return 0
+    sleep 0.25
+  done
+  return 1
+}
+# Rewrites file $1 with sed expression $2, keeping its mtime.
+edit_keep_mtime() {
+  cp -p "$1" "$W/mtime-ref"
+  sed -i "$2" "$1"
+  touch -r "$W/mtime-ref" "$1"
+}
+STUB_AGENT=(install-service --agent --server https://10.0.0.5:6443 --ca-cert "$W/ca.crt" --token-file "$W/token" --bin "$STUB")
+STUB_VOTER=(install-service --bin "$STUB")
+# s3_check NAME OUT RC OTHER_UNIT OTHER_ROLE OLD_PID: the install of the
+# second role restarted the first one, which now runs host-gw from disk.
+s3_check() {
+  name=$1 out=$2 rc=$3 unit=$4 role=$5 old=$6
+  if [ "$rc" -ne 0 ]; then
+    echo "S3 DEFECT ($name): the install beside a running $unit failed (rc $rc):"
+    printf '%s\n' "$out" | tail -5
+    fail=1
+    return
+  fi
+  if ! printf '%s\n' "$out" | grep -q "restarting $unit too"; then
+    echo "S3 DEFECT ($name): no notice that $unit is restarted"
+    fail=1
+  fi
+  if ! started "$unit" "$role" || [ "$(mainpid "$unit")" = "$old" ]; then
+    echo "S3 DEFECT ($name): $unit was not restarted (pid $old -> $(mainpid "$unit"))"
+    fail=1
+  elif [ "$(last_field "$role" 2)" != host-gw ]; then
+    echo "S3 DEFECT ($name): $unit runs backend $(last_field "$role" 2), its files say host-gw"
+    fail=1
+  else
+    echo "S3 ($name): $unit restarted (pid $old -> $(mainpid "$unit")), live backend host-gw = disk"
+  fi
+}
+
+# Order A: a running voter (vxlan), its config edited to host-gw (mtime
+# kept), then the agent installed beside it.
+clean
+mkdir -p /etc/rustkube/agent
+printf 'disable-agent: true\npod-network-backend: vxlan\n' >/etc/rustkube/config.yaml
+if "$B1" "${STUB_VOTER[@]}" >"$W/s3a-voter.log" 2>&1 && started rustkube.service server; then
+  old=$(mainpid rustkube.service)
+  echo "S3 (voter first): voter running pid $old, backend $(last_field server 2)"
+  edit_keep_mtime /etc/rustkube/config.yaml 's/^pod-network-backend: vxlan$/pod-network-backend: host-gw/'
+  printf 'RUSTKUBE_AGENT_ARGS=--pod-network-backend host-gw\n' >/etc/rustkube/agent/agent.env
+  out=$("$B1" "${STUB_AGENT[@]}" 2>&1)
+  s3_check "voter first" "$out" $? rustkube.service server "$old"
+  if started rustkube-agent.service agent && [ "$(last_field agent 2)" = host-gw ]; then
+    echo "S3 (voter first): agent running host-gw"
+  else
+    echo "S3 DEFECT (voter first): the agent is not running host-gw"
+    fail=1
+  fi
+  # --no-start beside the running voter: refused, nothing changed.
+  expect_refused S3 "--no-start on a host with both roles" "$B1" "${STUB_AGENT[@]}" --no-start
+  # A restart of the voter that fails: reported with the unit, nonzero.
+  for _ in $(seq 1 12); do systemctl restart rustkube.service 2>/dev/null || break; done
+  if [ "$(systemctl show -p Result --value rustkube.service)" != start-limit-hit ]; then
+    echo "S3 setup: could not make rustkube.service refuse a start"
+    fail=1
+  else
+    out=$("$B1" "${STUB_AGENT[@]}" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q "rustkube.service (the role already on this host) did not restart"; then
+      echo "S3 (failed restart): rc $rc: $(printf '%s\n' "$out" | tail -1 | cut -c1-200)"
+    else
+      echo "S3 DEFECT (failed restart): rc $rc, not reported with the unit:"
+      printf '%s\n' "$out" | tail -5
+      fail=1
+    fi
+  fi
+  systemctl reset-failed rustkube.service
+else
+  echo "S3 setup: the voter did not install or start"
+  cat "$W/s3a-voter.log"
+  fail=1
+fi
+
+# Order B: a running agent (vxlan), agent.env edited to host-gw (mtime
+# kept), then the voter installed beside it.
+clean
+mkdir -p /etc/rustkube/agent
+printf 'RUSTKUBE_AGENT_ARGS=--pod-network-backend vxlan\n' >/etc/rustkube/agent/agent.env
+if "$B1" "${STUB_AGENT[@]}" >"$W/s3b-agent.log" 2>&1 && started rustkube-agent.service agent; then
+  old=$(mainpid rustkube-agent.service)
+  echo "S3 (agent first): agent running pid $old, backend $(last_field agent 2)"
+  edit_keep_mtime /etc/rustkube/agent/agent.env 's/--pod-network-backend vxlan$/--pod-network-backend host-gw/'
+  printf 'disable-agent: true\npod-network-backend: host-gw\n' >/etc/rustkube/config.yaml
+  out=$("$B1" "${STUB_VOTER[@]}" 2>&1)
+  s3_check "agent first" "$out" $? rustkube-agent.service agent "$old"
+  # S4: a --bin inside a role's tree, on the dual-role host.
+  mkdir -p /var/lib/rustkube
+  cp "$STUB" /var/lib/rustkube/rk-bin
+  expect_refused S4 "is, holds or lies in /var/lib/rustkube" "$B1" install-service --bin /var/lib/rustkube/rk-bin
+  rm -f /var/lib/rustkube/rk-bin
+else
+  echo "S3 setup: the agent did not install or start"
+  cat "$W/s3b-agent.log"
+  fail=1
+fi
+clean
+
+# ---- S5 (R5-7): after a passing preflight, a destination that is not
+# executable is installed again with mode 0755.
+s5_case() {
+  name=$1
+  shift
+  if ! sh install/install.sh "$@" --no-start >"$W/s5-$name.log" 2>&1; then
+    echo "S5 ($name): install.sh failed:"
+    tail -5 "$W/s5-$name.log"
+    fail=1
+  elif [ "$(stat -c %a /usr/local/bin/rustkube)" != 755 ] || ! /usr/local/bin/rustkube --version >/dev/null 2>&1; then
+    echo "R5-7 DEFECT ($name): install.sh succeeded but left /usr/local/bin/rustkube mode $(stat -c %a /usr/local/bin/rustkube)"
+    fail=1
+  else
+    echo "S5 ($name): /usr/local/bin/rustkube is 0755 and runs: $(grep -m1 'rustkube' "$W/s5-$name.log" | cut -c1-120)"
+  fi
+  clean
+}
+for name in same-path kept equal-hash; do
+  clean
+  mkdir -p /usr/local/bin
+  cp "$B1" /usr/local/bin/rustkube
+  chmod 0644 /usr/local/bin/rustkube
+  case "$name" in
+  same-path) s5_case "$name" --binary /usr/local/bin/rustkube ;;
+  kept) s5_case "$name" ;;
+  equal-hash) s5_case "$name" --binary "$B1" ;;
+  esac
+done
+
+# ---- S6 (R5-9): an rc16 worker and a runtime-only host. The refusal of
+# `uninstall --keep-data` names commands; run as given, they let the same
+# uninstall succeed, and the worker's data stays.
+RC16_AGENT="[Service]
+EnvironmentFile=-/etc/rustkube/rustkube.env
+ExecStart=/usr/local/bin/rustkube agent --join https://10.0.0.5:6443 --token-file /etc/rustkube/join-token --data-dir /var/lib/rustkube-agent \$RUSTKUBE_AGENT_ARGS
+[Install]
+WantedBy=multi-user.target"
+RC16_RT="[Service]
+ExecStart=/usr/local/bin/rustkube __anchor --socket rustkube-agent-rt -- /usr/local/bin/rustkube __rt --anchor rustkube-agent-rt --run-dir /run/rustkube --launch /usr/local/bin/rustkube --log-root /var/lib/rustkube-agent/logs --volume-root /var/lib/rustkube-agent/kubelet/pods --cgroup-parent /sys/fs/cgroup/rustkube-agent
+[Install]
+WantedBy=multi-user.target"
+s6_case() {
+  name=$1 with_agent=$2
+  clean
+  mkdir -p /var/lib/rustkube-agent/kubelet/pods
+  echo worker-state >/var/lib/rustkube-agent/kubelet/pods/marker
+  printf '%s\n' "$RC16_RT" >/etc/systemd/system/rustkube-agent-rt.service
+  [ "$with_agent" = 1 ] && printf '%s\n' "$RC16_AGENT" >/etc/systemd/system/rustkube-agent.service
+  systemctl daemon-reload
+  out=$("$B1" uninstall --keep-data </dev/null 2>&1)
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "S6 DEFECT ($name): uninstall --keep-data was not refused"
+    fail=1
+    return
+  fi
+  cmds=$(printf '%s\n' "$out" | grep -o '`[^`]*`' | tr -d '`' | grep -E '^(systemctl |rm -f )')
+  if [ -z "$cmds" ]; then
+    echo "S6 DEFECT ($name): the refusal names no commands to run: $(printf '%s' "$out" | tail -2)"
+    fail=1
+    return
+  fi
+  echo "S6 ($name): refused (rc $rc): $(printf '%s' "$out" | tail -1 | cut -c1-240)"
+  while IFS= read -r c; do
+    case "$c" in
+    "rm -f "*)
+      for f in ${c#rm -f }; do
+        case "$f" in /etc/systemd/system/rustkube*.service) ;; *) echo "S6 ($name): refusing to run '$c'"; fail=1; return ;; esac
+      done ;;
+    esac
+    echo "S6 ($name): + $c"
+    eval "$c" || { echo "S6 DEFECT ($name): '$c' failed"; fail=1; return; }
+  done <<<"$cmds"
+  if out=$("$B1" uninstall --keep-data </dev/null 2>&1) && [ -f /var/lib/rustkube-agent/kubelet/pods/marker ]; then
+    echo "S6 ($name): after the suggested commands uninstall --keep-data succeeded; the worker's data stayed"
+  else
+    echo "S6 DEFECT ($name): the suggested sequence did not work:"
+    printf '%s\n' "$out" | tail -5
+    fail=1
+  fi
+}
+s6_case "rc16 worker" 1
+s6_case "runtime only" 0
+clean
+
+# The documented rollback on the default dual-role layout.
+mkdir -p /etc/rustkube/agent /var/lib/rustkube/pki /var/lib/rustkube-agent/kubelet/pods
+printf 'disable-agent: true\npod-network-backend: host-gw\n' >/etc/rustkube/config.yaml
+printf 'RUSTKUBE_AGENT_ARGS=--pod-network-backend host-gw\n' >/etc/rustkube/agent/agent.env
+echo voter-state >/var/lib/rustkube/pki/marker
+echo worker-state >/var/lib/rustkube-agent/kubelet/pods/marker
+first rollback-voter --binary "$B1" --enable-agent-join --no-start
+first rollback-worker --binary "$B1" "${JOIN[@]}"
+if /usr/local/bin/rustkube uninstall --role all --keep-data </dev/null >"$W/rollback.log" 2>&1; then
+  ok=1
+  for f in /var/lib/rustkube/pki/marker /var/lib/rustkube-agent/kubelet/pods/marker /etc/rustkube/config.yaml /etc/rustkube/agent/agent.env; do
+    [ -f "$f" ] || { echo "rollback: $f is gone"; ok=0; }
+  done
+  for f in /etc/systemd/system/rustkube.service /etc/systemd/system/rustkube-agent.service /usr/local/bin/rustkube; do
+    [ -e "$f" ] && { echo "rollback: $f is still there"; ok=0; }
+  done
+  [ "$ok" = 1 ] && echo "rollback: uninstall --role all --keep-data ran unattended, kept both data roots and /etc/rustkube" || fail=1
+else
+  echo "rollback: uninstall --role all --keep-data FAILED:"
+  cat "$W/rollback.log"
+  fail=1
+fi
+clean
+echo "installsh: fail=$fail"
+exit "$fail"
