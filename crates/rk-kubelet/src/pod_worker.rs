@@ -99,6 +99,12 @@ const TERM_LOG_DRAIN_WAIT: Duration = Duration::from_secs(10);
 /// Re-read interval of a termination message that is not final yet.
 const TERM_LOG_DRAIN_POLL: Duration = Duration::from_millis(200);
 
+/// F-334: while a terminating pod's containers stop, readiness is
+/// re-published from the current probe state at least this often, so a
+/// dropped probe wake or a failed list / status write is retried (upstream
+/// `statusManager` re-syncs unsynced statuses, `status_manager.go:215`).
+const READINESS_RECHECK: Duration = Duration::from_secs(1);
+
 /// The volume mount an incarnation writes its termination message to, as
 /// recorded (durably: [`crate::termination::SourceRecord`]) when its config
 /// was built.
@@ -1211,13 +1217,15 @@ impl<E: KubeletEnv> Worker<E> {
             }
             tokio::select! {
                 ok = &mut kill => return ok,
-                () = notified => Box::pin(self.publish_readiness()).await,
+                () = notified => {}
+                () = tokio::time::sleep(READINESS_RECHECK) => {}
             }
+            Box::pin(self.publish_readiness()).await;
         }
     }
 
-    /// Awaits a pod kill while publishing readiness changes
-    /// ([`Self::publish_readiness`]) on every wake-up.
+    /// Awaits a pod kill while publishing readiness ([`Self::publish_readiness`])
+    /// on every wake-up and at least every [`READINESS_RECHECK`].
     async fn kill_publishing_readiness(&mut self, kill: impl Future<Output = bool>) -> bool {
         let wake = Arc::clone(&self.wake);
         let mut kill = std::pin::pin!(kill);
@@ -1225,23 +1233,33 @@ impl<E: KubeletEnv> Worker<E> {
             let notified = wake.notified();
             tokio::select! {
                 ok = &mut kill => return ok,
-                () = notified => Box::pin(self.publish_readiness()).await,
+                () = notified => {}
+                () = tokio::time::sleep(READINESS_RECHECK) => {}
             }
+            Box::pin(self.publish_readiness()).await;
         }
     }
 
     /// F-334: while the containers of a terminating pod are being stopped
     /// (`preStop` and the grace period, during which this worker does no
-    /// sync), readiness results still reach the API, as upstream: the
-    /// readiness prober keeps running until `killPod` returns
-    /// (`pkg/kubelet/kubelet.go:2374-2387`), and its results go to
+    /// sync), readiness still reaches the API, as upstream: the readiness
+    /// prober keeps running until `killPod` returns
+    /// (`pkg/kubelet/kubelet.go:2374-2387`) and its results go to
     /// `statusManager.SetContainerReadiness` straight from the sync loop
     /// (`kubelet.go:2813-2815`), so a terminating pod that fails readiness
-    /// turns `Ready=False` and its endpoints `serving=false`. Applied to the
-    /// last written status ([`crate::status::with_container_readiness`]);
-    /// only containers with a readiness probe are updated (upstream: no
-    /// prober, no update), a stopped one reads unready (upstream
-    /// `worker.doProbe`: "Non-running container probed" → `Failure`).
+    /// turns `Ready=False` and its endpoints `serving=false`.
+    ///
+    /// Regenerated from the CURRENT probe state on every call (on entering
+    /// termination, on every wake-up and every [`READINESS_RECHECK`]), never
+    /// from a single transition, and applied to the last written status
+    /// ([`crate::status::with_container_readiness`]); a failed list or
+    /// write is simply retried by the next call. Only containers with a
+    /// readiness probe are updated (upstream: no prober, no update). A
+    /// probed container the (conclusive) runtime inventory no longer lists
+    /// as running reads unready (upstream `worker.doProbe`: "Non-running
+    /// container probed" → `Failure`); an inconclusive inventory (the list
+    /// failed) writes nothing. Never ready before the container started.
+    /// Serialized with the final status: both are awaited by this worker.
     async fn publish_readiness(&mut self) {
         if self.removed {
             return;
@@ -1255,50 +1273,32 @@ impl<E: KubeletEnv> Worker<E> {
             return;
         };
         let pod = Arc::clone(&self.pod);
-        let ready: Vec<(String, bool)> = list
+        let ready: Vec<(String, bool)> = last
+            .container_statuses
             .iter()
-            .filter_map(|x| {
-                let (c, _) = find_spec(&pod, &x.name)?;
+            .chain(&last.init_container_statuses)
+            .filter_map(|st| {
+                let (c, _) = find_spec(&pod, &st.name)?;
                 c.readiness_probe.as_ref()?;
-                let ready = self.started(x, c) && self.sh.probes.ready(&x.id, c);
-                Some((
-                    format!("{}{}", crate::status::CONTAINER_ID_PREFIX, x.id),
-                    ready,
-                ))
+                let id = st
+                    .container_id
+                    .strip_prefix(crate::status::CONTAINER_ID_PREFIX)?;
+                let ready = list
+                    .iter()
+                    .find(|x| x.id == id)
+                    .is_some_and(|x| self.started(x, c) && self.sh.probes.ready(&x.id, c));
+                Some((st.container_id.clone(), ready))
             })
             .collect();
         let now = self.sh.deps.clock.now();
         let Some(next) = crate::status::with_container_readiness(&pod, &last, &ready, now) else {
             return;
         };
-        // Never claims `DisruptionTarget`: the live object's is kept.
-        match self.sh.status.sync(&pod, &next).await {
-            Ok(crate::status::StatusWrite::Gone) => self.removed = true,
-            Ok(crate::status::StatusWrite::Updated | crate::status::StatusWrite::Unchanged) => {}
-            Err(e) => {
-                // The next wake-up (or the final status) retries.
-                self.record("", EventType::Warning, reason::FAILED_SYNC, &e.to_string())
-                    .await;
-            }
-        }
-    }
-
-    /// Upstream `SyncTerminatingPod` → `probeManager.StopLivenessAndStartup`
-    /// before `killPod` (`pkg/kubelet/kubelet.go:2374`, regular containers
-    /// only: `prober_manager.go:249`): liveness and startup probes stop
-    /// quietly, readiness keeps probing until each container is stopped
-    /// ([`crate::probes::ProbeManager::stop_liveness_and_startup`]).
-    async fn stop_liveness_and_startup(&self) {
-        let rt = Arc::clone(&self.sh.deps.runtime);
-        let Ok(list) = rt.list_containers(Some(&self.uid)).await else {
-            return;
-        };
-        let apps = app_containers(&self.pod);
-        for x in list
-            .iter()
-            .filter(|x| apps.iter().any(|c| c.name == x.name))
-        {
-            self.sh.probes.stop_liveness_and_startup(&x.id);
+        // Never claims `DisruptionTarget`: the live object's is kept. A
+        // failed write leaves the last written status unchanged, so the next
+        // call recomputes and retries it.
+        if let Ok(crate::status::StatusWrite::Gone) = self.sh.status.sync(&pod, &next).await {
+            self.removed = true;
         }
     }
 
@@ -5805,9 +5805,15 @@ impl<E: KubeletEnv> Worker<E> {
             hooks: first,
         };
         let host = self.probe_host();
-        if first {
-            self.stop_liveness_and_startup().await;
-        }
+        // Upstream `SyncTerminatingPod` → `probeManager.StopLivenessAndStartup`
+        // before `killPod` (`kubelet.go:2374`, regular containers only:
+        // `prober_manager.go:249`), by pod identity; readiness keeps probing.
+        let apps = app_containers(&pod);
+        self.sh
+            .probes
+            .stop_liveness_and_startup(&self.uid, |n| apps.iter().any(|c| c.name == n));
+        // Reconcile readiness once on entering termination.
+        Box::pin(self.publish_readiness()).await;
         let killed = if first && self.kubelet_disruption().is_none() {
             Box::pin(self.kill_capped_by_node_shutdown(&pod, grace, &host)).await
         } else {
@@ -5828,15 +5834,10 @@ impl<E: KubeletEnv> Worker<E> {
         }
         // Only clear the restart deferral once stopped devices are free.
         self.sh.alloc.deactivate(&self.uid);
-        let rt = Arc::clone(&self.sh.deps.runtime);
-        match rt.list_containers(Some(&self.uid)).await {
-            Ok(list) => {
-                for c in &list {
-                    self.sh.probes.stop(&c.id);
-                }
-            }
-            Err(_) => ok = false,
-        }
+        // Upstream `probeManager.RemovePod` once the containers are stopped
+        // (`kubelet.go:2387`): by pod identity, so a container the runtime
+        // no longer lists never keeps a probe worker.
+        self.sh.probes.remove_pod(&self.uid);
         let net_released = self.stop_sandbox_and_network(&pod).await;
         ok &= net_released;
         // Termination messages final (their log fallback drained, bounded)
@@ -6258,6 +6259,14 @@ async fn kill_container<E: KubeletEnv>(
             if let Some(o) = ordering {
                 o.container_terminated(&info.name);
             }
+            // F-334: a confirmed stop is an explicit unready observation
+            // (upstream `worker.doProbe`: a non-running container reads
+            // `Failure`), published at once even on a runtime without an
+            // event stream while sibling containers are still stopping.
+            sh.probes.stop(&info.id);
+            if let Some(w) = sh.registry.waker(&pod.metadata.uid) {
+                w.notify_one();
+            }
             true
         }
         Err(e) => {
@@ -6265,10 +6274,11 @@ async fn kill_container<E: KubeletEnv>(
             sh.recorder
                 .record(&target, EventType::Warning, reason::FAILED_KILL_POD, &msg)
                 .await;
+            // Possibly still alive: its probes keep running (the
+            // termination's `remove_pod` stops them once it is gone).
             false
         }
     };
-    sh.probes.stop(&info.id);
     stopped
 }
 
