@@ -36,8 +36,8 @@
 //! lease-bound keys, allocator state, server-owned `default/kubernetes`, the exact
 //! etcd health probe key, built-in resources this build does not serve, K3s
 //! bootstrap data, server-managed local `APIService`s); anything else that cannot
-//! be imported faithfully is a **reject**. A remote or user-owned `APIService` is a
-//! mandatory reject on this build (RC16FA-06-A), never a silent skip.
+//! be imported faithfully is a **reject**. A remote or user-owned `APIService`
+//! (its `spec.service`, `caBundle` and `uid`) is imported (RC16FA-06).
 
 use std::collections::BTreeMap;
 
@@ -306,6 +306,18 @@ pub(crate) fn builtin_def(key: &str) -> Option<&'static ResourceDef> {
     registry::ALL
         .iter()
         .copied()
+        .filter(|d| key.starts_with(d.prefix))
+        .max_by_key(|d| d.prefix.len())
+}
+
+/// The built-in resource owning `key` in the shared migration resource set
+/// ([`super::bundle::migration_resources`]: [`builtin_def`]'s served
+/// resources plus the opt-in `apiregistration.k8s.io` APIServices the server
+/// serves, aggregation being on by default), so remote registrations are
+/// imported (RC16FA-06 / 06-A) from every source format instead of skipped as
+/// unserved. CRD keys never get here (planned first, by [`Planner::crd`]).
+fn import_builtin_def(key: &str) -> Option<&'static ResourceDef> {
+    super::bundle::migration_resources()
         .filter(|d| key.starts_with(d.prefix))
         .max_by_key(|d| d.prefix.len())
 }
@@ -1075,28 +1087,19 @@ impl Planner {
     }
 
     fn other(&mut self, kv: &SourceKv, key: &str) {
-        if key.starts_with(registry::APISERVICES.prefix) {
-            // RC16FA-06-A: the exporter's narrow predicate, inbound. Only an
-            // automanaged local registration is re-created by the server; a
-            // remote or user-owned one (its `spec.service` backend, `caBundle`)
-            // is not imported by this build and fails closed, and so does one
-            // that does not decode.
-            match decode_typed::<APIService>(&kv.value) {
-                Ok((a, _)) if super::export::is_server_managed_api_service(&a) => self.skip(
+        if let Some(def) = import_builtin_def(key) {
+            // RC16FA-06: the exporter's narrow predicate, inbound. A decode
+            // failure is left to `builtin` (a reject, never a silent skip).
+            if def.id == ResourceId::ApiServices
+                && decode_typed::<APIService>(&kv.value)
+                    .is_ok_and(|(a, _)| super::export::is_server_managed_api_service(&a))
+            {
+                self.skip(
                     key,
                     "server-managed local APIService (automanaged; re-registered by the server)",
-                ),
-                Ok(_) => self.reject_mandatory(
-                    key,
-                    "remote or user-owned APIService (spec.service backend / caBundle) is not \
-                     imported by this build: drop it from the source and re-register it on \
-                     the target after the import",
-                ),
-                Err(e) => self.reject_mandatory(key, format!("APIService: {e}")),
+                );
+                return;
             }
-            return;
-        }
-        if let Some(def) = builtin_def(key) {
             if let Err(e) = self.builtin(kv, key, def) {
                 self.reject(key, e);
             }

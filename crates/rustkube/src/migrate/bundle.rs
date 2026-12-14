@@ -190,6 +190,11 @@ fn items(data: &[u8]) -> Result<(Items, Kinds), Error> {
             "no JSON document (an empty or truncated export): nothing to import",
         ));
     }
+    // RC16FA-06-A: typed built-in lists first give their items the TypeMeta
+    // upstream omits there, so the passes below see every item's kind.
+    for d in &mut docs {
+        fill_list_items_type_meta(d, 0)?;
+    }
     // Two passes (RC16FA-04-C): every bundled CRD's kinds are known before any
     // document is classified.
     let kinds = Kinds::collect(&docs);
@@ -371,6 +376,68 @@ impl Kinds {
 
 /// The deepest nesting of arrays and Lists a bundle may use.
 const MAX_NESTING: usize = 4;
+
+/// RC16FA-06-A: upstream serializes a typed list (`APIServiceList`,
+/// `PodList`, ...) without `apiVersion` / `kind` on its items. When the
+/// envelope names exactly one built-in kind ([`migration_resources`]), each
+/// item without them takes the envelope's `apiVersion` and that kind; an
+/// item whose own `apiVersion` or `kind` contradicts its list is refused
+/// (never guessed). Generic `List`s and arrays are descended into; a list
+/// kind several built-ins share is left as is.
+fn fill_list_items_type_meta(doc: &mut Value, depth: usize) -> Result<(), Error> {
+    if depth > MAX_NESTING {
+        return Ok(()); // `flatten` refuses the nesting.
+    }
+    let o = match doc {
+        Value::Object(o) => o,
+        Value::Array(a) => {
+            for d in a {
+                fill_list_items_type_meta(d, depth + 1)?;
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    let av = o
+        .get("apiVersion")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let (g, k) = group_kind(o);
+    let (g, k) = (g.to_owned(), k.to_owned());
+    let Some(Value::Array(items)) = o.get_mut("items") else {
+        return Ok(());
+    };
+    if k == "List" {
+        for d in items {
+            fill_list_items_type_meta(d, depth + 1)?;
+        }
+        return Ok(());
+    }
+    let mut defs = migration_resources().filter(|d| d.group == g && d.list_kind == k);
+    let (Some(def), None) = (defs.next(), defs.next()) else {
+        return Ok(());
+    };
+    for item in items.iter_mut().filter_map(Value::as_object_mut) {
+        for (field, want) in [("apiVersion", av.as_str()), ("kind", def.kind)] {
+            let have = item.get(field);
+            if have.is_none_or(|h| h.as_str() == Some("")) {
+                item.insert(field.to_owned(), Value::String(want.to_owned()));
+            } else if let Some(have) = have.filter(|h| h.as_str() != Some(want)) {
+                let name = item
+                    .get("metadata")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                return Err(incomplete(format!(
+                    "item `{name}` of a {av} {k} has {field} {have}, not its list's {want:?}: \
+                     refusing to guess its type"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 fn flatten(doc: Value, kinds: &Kinds, out: &mut Items, depth: usize) -> Result<(), Error> {
     if depth > MAX_NESTING {
