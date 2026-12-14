@@ -1,0 +1,51 @@
+# F-324 R7-8 negative control (branch-only, never lands): the in-tree
+# install.sh tests (install_sh_tests.rs, r8) on a base before the fix,
+# each expected to FAIL with its "<id> DEFECT" message.
+name: rc17 install-service r8 R7-8 NC
+
+on:
+  push:
+    branches: ["t3/rc17-install-service-agent-flags-r8-nc-r78*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: install_sh_tests on the base
+        run: |
+          set +e
+          git log --oneline -3
+          cargo nextest run --locked -p rustkube --lib --no-fail-fast --no-capture -E 'test(/install_sh_tests::/)' > out.raw 2>&1
+          rc=$?
+          sed 's/\x1b\[[0-9;]*m//g' out.raw > out.txt
+          grep -E '^\s+(PASS|FAIL) \[' out.txt | sort -u
+          grep -E -A6 'panicked at' out.txt | head -150
+          grep -h Summary out.txt
+          echo "nextest_rc=$rc"
+          bad=0
+          for pair in $NC_EXPECT; do
+            t=${pair%%=*}; id=${pair#*=}
+            if ! grep -qE "FAIL \[.*install_sh_tests::$t\$" out.txt; then echo "NC $t: did not FAIL"; bad=1; continue; fi
+            if ! grep -q "$id DEFECT" out.txt; then echo "NC $t: failed without its $id DEFECT message"; bad=1; continue; fi
+            echo "NC $t: FAILED on the base with $id DEFECT"
+          done
+          test "$bad" -eq 0
+        env:
+          NC_EXPECT: ${{ contains(github.ref_name, 'r78a') && 'docs_and_install_sh_state_the_dual_role_rules=R6-7' || 'install_sh_a_refused_install_changes_nothing=R3-10 install_sh_refused_variants_change_nothing=R4-9' }}
