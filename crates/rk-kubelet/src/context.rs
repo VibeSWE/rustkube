@@ -318,6 +318,10 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// the allocation checkpoint nor the runtime's on-host marker recorded a
     /// pod network ([`crate::runtime::SandboxNetworkMode::Unknown`]).
     pub(crate) unknown_network_mode_skips: AtomicU64,
+    /// Container stops a worker gave up waiting for because the kubelet
+    /// stopped (F-336): the runtime keeps the stop it was sent, and the
+    /// next kubelet re-kills the still-terminating pod.
+    pub(crate) abandoned_kills: AtomicU64,
 }
 
 impl<E: KubeletEnv> Shared<E> {
