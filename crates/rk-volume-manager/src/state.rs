@@ -242,6 +242,16 @@ pub struct ActualPodMount {
     /// set up as a first bind (walk included) only when it shows no
     /// sandbox, and held otherwise ([`crate::RuntimeUse`]).
     pub legacy: bool,
+    /// What the target opened to when its last setup completed (rc17
+    /// audit2 r7 R1 / R2): the only root a verified handle may pin.
+    pub(crate) root: Option<crate::observe::Root>,
+    /// A confirmed loss of the target (rc17 audit2 RC16FC-05-J-repair): it
+    /// is set up again as a first setup (journal `pending` first), whatever
+    /// `requiresRepublish` says, and withheld until that succeeds.
+    pub(crate) lost: bool,
+    /// A live republish of the target is in flight: its root may change
+    /// under it, so a handoff is withheld (never treated as a loss).
+    pub(crate) refreshing: bool,
 }
 
 /// An actual volume.
@@ -296,6 +306,13 @@ pub struct ActualVolume {
     /// unowned ([`crate::VolumeManager::retire_departed_consumers`]): only
     /// then may its own unstage release it (rc17 audit2 RC16FC-05-D).
     pub unowned_confirmed: bool,
+    /// Whether the completed stage is a mount point, as recorded when it
+    /// was staged (or reconstructed as `Staged`, which implies one);
+    /// `None` while unknown. Only `Some(false)` lets a stage go unobserved
+    /// (rc17 audit2 r7 R1).
+    pub(crate) stage_mounted: Option<bool>,
+    /// What the staging path opened to when the stage completed.
+    pub(crate) stage_root: Option<crate::observe::Root>,
     /// Last operation error.
     pub last_error: Option<String>,
     /// Consecutive failed operations.
@@ -320,6 +337,8 @@ impl ActualVolume {
             reconstructed: false,
             stage_verify: false,
             unowned_confirmed: false,
+            stage_mounted: None,
+            stage_root: None,
             last_error: None,
             failures: 0,
         }
