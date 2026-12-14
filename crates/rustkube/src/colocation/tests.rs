@@ -13,7 +13,7 @@ fn sv(v: &[&str]) -> Vec<String> {
 }
 
 /// A host for [`Probe`]: `lstat` results, directory listings, files and
-/// one process.
+/// one process (read only by the r5 API, removed by the last r6 slice).
 #[derive(Default)]
 struct Fake {
     metas: BTreeMap<PathBuf, Meta>,
@@ -30,17 +30,22 @@ const DIR: Meta = Meta {
 };
 
 impl Fake {
-    /// Every fixed directory and its ancestors as plain directories on
-    /// device 1, every fixed file a plain file.
+    /// Every rendered directory and file at or below a role root
+    /// ([`RENDERED_PATHS`]) with its ancestors: plain directories on device
+    /// 1, the files plain files (no voter runtime socket: a voter beside a
+    /// worker runs no node).
     fn default_host() -> Self {
         let mut f = Self::default();
-        for d in VOTER_DIRS.iter().chain(&AGENT_DIRS).map(Path::new) {
-            for p in d.ancestors() {
-                f.metas.insert(p.to_path_buf(), DIR);
+        for (path, kind) in RENDERED_PATHS {
+            if kind == PathKind::Outside || path == VOTER_RUNTIME_SOCKET {
+                continue;
             }
-        }
-        for file in FIXED_FILES {
-            f.metas.insert(pb(file), Meta { dir: false, ..DIR });
+            for p in Path::new(path).ancestors() {
+                f.metas.entry(p.to_path_buf()).or_insert(DIR);
+            }
+            if kind == PathKind::File {
+                f.metas.insert(pb(path), Meta { dir: false, ..DIR });
+            }
         }
         f
     }
@@ -120,7 +125,10 @@ fn the_default_layout_passes() {
     let a = agent(&HOST_GW);
     assert_eq!(a.runtime_socket, Some(pb(AGENT_RUNTIME_SOCKET)));
     check_agent(&a, true).unwrap();
-    check_fixed_paths(&Fake::default_host()).unwrap();
+    assert_eq!(
+        rendered_path_problems(&Fake::default_host(), None),
+        Ok(Vec::new())
+    );
     check_units(&[], &Fake::default_host()).unwrap();
 }
 
@@ -417,12 +425,35 @@ fn every_fixed_component_must_be_real() {
             },
             "config.yaml is a symlink",
         ),
-        (CONFIG_FILE, DIR, "not a regular file"),
+        (CONFIG_FILE, DIR, "a directory, not a file"),
+        (JOIN_TOKEN_FILE, DIR, "a directory, not a file"),
+        // R5-4: the runtime's log root, a symlink (e.g. into the voter's
+        // tree) or a file.
+        (
+            AGENT_LOGS_DIR,
+            Meta {
+                symlink: true,
+                ..DIR
+            },
+            "logs is a symlink",
+        ),
+        (
+            AGENT_LOGS_DIR,
+            Meta { dir: false, ..DIR },
+            "not a directory",
+        ),
+        (AGENT_LOGS_DIR, Meta { dev: 2, ..DIR }, "mount point"),
+        (VOTER_PIN_ROOT, Meta { dev: 2, ..DIR }, "mount point"),
     ] {
         let mut h = Fake::default_host();
         h.metas.insert(pb(path), meta);
-        let e = check_fixed_paths(&h).unwrap_err();
+        let e = check_rendered_paths(&h, None).unwrap_err();
         assert!(e.contains(want), "{path}: {e}");
+        let problems = rendered_path_problems(&h, None).unwrap();
+        assert!(
+            problems.iter().any(|(p, _)| p.starts_with(path)),
+            "{path}: {problems:?}"
+        );
     }
     // Missing paths are fine (a fresh host); so is a mounted /var.
     let mut h = Fake::default_host();
@@ -433,17 +464,62 @@ fn every_fixed_component_must_be_real() {
     for d in [VOTER_DATA_DIR, VOTER_PKI_DIR, VOTER_STORE_DIR] {
         h.metas.insert(pb(d), Meta { dev: 3, ..DIR });
     }
-    for d in [AGENT_DATA_DIR, AGENT_KUBELET_DIR, AGENT_PODS_DIR] {
+    for d in [
+        AGENT_DATA_DIR,
+        AGENT_KUBELET_DIR,
+        AGENT_PODS_DIR,
+        AGENT_LOGS_DIR,
+    ] {
         h.metas.insert(pb(d), Meta { dev: 3, ..DIR });
     }
-    check_fixed_paths(&h).unwrap();
+    check_rendered_paths(&h, None).unwrap();
+}
+
+/// S4 / R5-3: a path a unit uses outside the roles' trees (the binary,
+/// the CNI dirs) may not be, hold or lie in a removed tree: by path, or
+/// through a bind mount (the problem names the tree a removal must not
+/// reach).
+#[test]
+fn outside_paths_stay_out_of_the_removed_trees() {
+    let h = Fake::default_host();
+    for (bin, root) in [
+        ("/var/lib/rustkube/bin/rustkube", VOTER_DATA_DIR),
+        ("/var/lib/rustkube-agent/bin/rustkube", AGENT_DATA_DIR),
+        ("/etc/rustkube/rustkube", ETC_DIR),
+        ("/run/rustkube-agent/rustkube", AGENT_RUN_DIR),
+    ] {
+        let problems = rendered_path_problems(&h, Some(Path::new(bin))).unwrap();
+        assert_eq!(problems.len(), 1, "{bin}: {problems:?}");
+        assert_eq!(problems[0].0, pb(root), "{bin}");
+        assert!(problems[0].1.contains(bin) && problems[0].1.contains("lies in"));
+        let e = check_rendered_paths(&h, Some(Path::new(bin))).unwrap_err();
+        assert!(e.contains(bin), "{e}");
+    }
+    check_rendered_paths(&h, Some(Path::new("/usr/local/bin/rustkube"))).unwrap();
+    // /opt/x is a bind mount of the voter's data root: a binary there is
+    // the voter's tree too.
+    let mut h = Fake::default_host();
+    h.files.insert(
+        pb(MOUNTINFO),
+        "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+         2 1 8:1 /var/lib/rustkube /opt/rk-x rw - ext4 /dev/sda1 rw\n"
+            .to_owned(),
+    );
+    let problems = rendered_path_problems(&h, Some(Path::new("/opt/rk-x/rustkube"))).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].0, pb(VOTER_DATA_DIR));
 }
 
 /// R3-2 / R4-2: a same-filesystem bind mount keeps the device; the mount
 /// table tells it, at a root or below one.
 #[test]
 fn a_bind_mount_from_the_mount_table_is_refused() {
-    for at in [AGENT_DATA_DIR, VOTER_PKI_DIR, AGENT_PODS_DIR] {
+    for at in [
+        AGENT_DATA_DIR,
+        VOTER_PKI_DIR,
+        AGENT_PODS_DIR,
+        AGENT_LOGS_DIR,
+    ] {
         let mut h = Fake::default_host();
         h.files.insert(
             pb(MOUNTINFO),
@@ -452,7 +528,7 @@ fn a_bind_mount_from_the_mount_table_is_refused() {
                  90 22 8:1 /srv/w {at} rw - ext4 /dev/sda1 rw\n"
             ),
         );
-        let e = check_fixed_paths(&h).unwrap_err();
+        let e = check_rendered_paths(&h, None).unwrap_err();
         assert!(e.contains("mount point") && e.contains(at), "{e}");
     }
     assert_eq!(
@@ -582,27 +658,38 @@ fn a_running_voter_must_run_its_files() {
     assert_eq!(argv_digest(&[]).len(), 64);
 }
 
+/// No node runtime on the voter's paths, from files only: a populated
+/// voter runtime cgroup or a voter runtime socket is refused, running
+/// voter or not, with a sequence that works under S1.
 #[test]
-fn a_running_voter_must_show_no_node() {
+fn no_node_runtime_on_the_voters_paths() {
     let u = UnitState {
         name: "rustkube.service".to_owned(),
         active: true,
         ..UnitState::default()
     };
     let mut h = Fake::default_host();
-    voter_runs_no_node(&u, None, &h).unwrap();
+    no_node_on_voter_paths(Some(&u), None, &h).unwrap();
     h.files.insert(
         pb("/sys/fs/cgroup/rustkube/cgroup.events"),
         "populated 1\nfrozen 0\n".to_owned(),
     );
+    let e = no_node_on_voter_paths(Some(&u), None, &h).unwrap_err();
     assert!(
-        voter_runs_no_node(&u, None, &h)
-            .unwrap_err()
-            .contains("node of its own")
+        e.contains("was left") && e.contains("rustkube.service is running"),
+        "{e}"
+    );
+    assert!(
+        e.contains("`rustkube uninstall --role all --keep-data`") && e.contains("reboot"),
+        "{e}"
     );
     h.files.clear();
     h.metas.insert(pb(VOTER_RUNTIME_SOCKET), Meta::default());
-    assert!(voter_runs_no_node(&u, None, &h).is_err());
+    let e = no_node_on_voter_paths(None, None, &h).unwrap_err();
+    assert!(
+        e.contains(VOTER_RUNTIME_SOCKET) && !e.contains(".service is running"),
+        "{e}"
+    );
 }
 
 /// An rc16-layout `rustkube-agent-rt` (its socket under /run/rustkube) is
@@ -634,7 +721,7 @@ fn an_rc16_layout_runtime_is_named_with_the_stop_command() {
     let mut h = Fake::default_host();
     h.metas.insert(pb(VOTER_RUNTIME_SOCKET), Meta::default());
     h.files.insert(unit_file.clone(), exec(VOTER_RUN_DIR));
-    let e = voter_runs_no_node(&u, Some(&rt), &h).unwrap_err();
+    let e = no_node_on_voter_paths(Some(&u), Some(&rt), &h).unwrap_err();
     assert!(
         e.contains("an rc16-layout runtime (rustkube-agent-rt) is running")
             && e.contains("stop it with `systemctl stop rustkube-agent-rt`")
@@ -643,14 +730,14 @@ fn an_rc16_layout_runtime_is_named_with_the_stop_command() {
         "{e}"
     );
     h.files.insert(unit_file, exec(AGENT_RUN_DIR));
-    let e = voter_runs_no_node(&u, Some(&rt), &h).unwrap_err();
-    assert!(e.contains("node of its own"), "{e}");
+    let e = no_node_on_voter_paths(Some(&u), Some(&rt), &h).unwrap_err();
+    assert!(e.contains("was left"), "{e}");
     let stopped = UnitState {
         active: false,
         ..rt
     };
-    let e = voter_runs_no_node(&u, Some(&stopped), &h).unwrap_err();
-    assert!(e.contains("node of its own"), "{e}");
+    let e = no_node_on_voter_paths(Some(&u), Some(&stopped), &h).unwrap_err();
+    assert!(e.contains("was left"), "{e}");
 }
 
 /// R3-6: the running runtime's settings, from its real argv, must match.
