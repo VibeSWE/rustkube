@@ -503,7 +503,8 @@ impl<E: KubeletEnv> Kubelet<E> {
                 &config.node_name,
                 Arc::clone(&deps.clock),
             ),
-            status: StatusManager::new(Arc::clone(&deps.client), ctx.clone()),
+            status: StatusManager::new(Arc::clone(&deps.client), ctx.clone())
+                .with_clock(Arc::clone(&deps.clock)),
             probes: ProbeManager::new(probe_tx),
             backoff: Backoff::new(
                 config.backoff_initial,
@@ -806,6 +807,11 @@ impl<E: KubeletEnv> Kubelet<E> {
         if let Some(rx) = lock(&self.probe_rx).take() {
             self.spawn(probe_pump(Arc::clone(sh), rx));
         }
+        // F-330 r3: pod statuses are set locally by the pod workers and
+        // delivered to the API by this publisher (upstream status manager),
+        // started before any worker can exist.
+        let publisher = Arc::clone(sh);
+        self.spawn(async move { publisher.status.run_publisher().await });
         self.start_informer();
         self.informer
             .wait_for_sync()
