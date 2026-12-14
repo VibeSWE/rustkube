@@ -1,0 +1,55 @@
+# rc-ready-rerun: rerun ONE rustkube-server-single suite test 3 times (separate nextest invocations, no retries) on a
+# pinned head, to classify a one-off timeout (coordinator 2026-12-14: RC readyReplicas test, csi-bridge r6 verify7
+# 49325941222 timed out once, verify11 passed in 0.6 s). Evidence only, never qualifying.
+name: rc-ready-rerun
+on:
+  push:
+    branches: ["t3/rc-ready-rerun-gha*"]
+permissions:
+  contents: read
+env:
+  HEAD_COMMIT: 3b30741f4d9cc3e536f336efedb9810d5e31cb25
+  TEST: conformance_controllers::rest_replication_controller_defaults_validates_scales_adopts_and_releases
+jobs:
+  rerun:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci; sudo chmod 600 /swapfile-ci; sudo mkswap /swapfile-ci >/dev/null; sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_COMMIT }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Build the suite (no run)
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$HEAD_COMMIT" ]; rustup default 1.100.1; rustc --version
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-run
+      - name: Run the test 3 times (no retries)
+        run: |
+          set +e -uo pipefail
+          fails=0
+          for i in 1 2 3; do
+            t0=$(date +%s.%N)
+            cargo nextest run --locked -p rustkube-server-single --test suite --retries 0 --no-fail-fast -E "test(=$TEST)" >"run$i.txt" 2>&1; rc=$?
+            t=$(python3 -c "import sys; print(round(float(sys.argv[1]) - float(sys.argv[2]), 1))" "$(date +%s.%N)" "$t0")
+            line=$(grep -hE '^\s+(PASS|FAIL|TIMEOUT|SIGABRT|SIGSEGV) \[' "run$i.txt" | head -1 | sed 's/^ *//')
+            echo "RUN $i rc=$rc wall=${t}s :: ${line:-no result line}" | tee -a summary.txt
+            [ "$rc" = 0 ] || { fails=$((fails + 1)); grep -hE -A12 'panicked at|timed out' "run$i.txt" | head -40; }
+          done
+          { echo "### $TEST @ $HEAD_COMMIT"; cat summary.txt; } >> "$GITHUB_STEP_SUMMARY"
+          exit $fails
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc-ready-rerun
+          path: run*.txt
+          retention-days: 14
