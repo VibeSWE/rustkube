@@ -404,3 +404,56 @@ fn r5_out_of_order_sectors_of_a_final_frame_truncate() {
     let idx: Vec<u64> = collect(&mut eng, 7).iter().map(|r| r.0).collect();
     assert_eq!(idx, (7..=10).collect::<Vec<_>>());
 }
+
+/// Applies a per-sector landing to the final frame at `frame` of `img`, written whole:
+/// `landed[s]` bytes of sector `s` persisted (`0` absent, `SECTOR` whole, else a byte prefix
+/// followed by the zeros the cut never overwrote).
+fn land_sectors(img: &mut [u8], frame: usize, landed: &[usize]) {
+    for (s, &n) in landed.iter().enumerate() {
+        let start = frame + s * SECTOR;
+        img[start + n..start + SECTOR].fill(0);
+    }
+}
+
+/// Sector shapes no single cut point explains: a sector lands as a byte prefix while a
+/// **later** sector of the same final frame lands whole. `(record length, per-sector
+/// landing)`: the header sector cut inside the header with sector 2 landed; a two-sector
+/// frame whose first sector is a prefix and whose last landed whole (no sector absent); a
+/// three-sector frame with its middle sector a prefix.
+const PREFIX_THEN_LATER: [(usize, [usize; 4]); 3] = [
+    (1500, [20, 0, SECTOR, 0]),
+    (900, [300, SECTOR, 0, 0]),
+    (1300, [SECTOR, 100, SECTOR, 0]),
+];
+
+/// Audit RC16FA-01 r5 follow-up: a power cut that persists a byte prefix of one sector and
+/// a later sector whole is an interrupted final append: it truncates, on a fresh and on a
+/// recycled slot, accepts the next append and replays after another open.
+#[test]
+fn r6_prefix_sector_then_a_later_whole_sector_truncates() {
+    for (len, landed) in PREFIX_THEN_LATER {
+        let what = format!("record {len}, sectors {landed:?}");
+        let (mut store, slot) = fresh_cut(len, None, BLOCK);
+        let sectors = content(len).div_ceil(SECTOR);
+        land_sectors(
+            store.image_mut(slot).unwrap(),
+            3 * BLOCK,
+            &landed[..sectors],
+        );
+        assert_truncates_and_continues(store, 2, &format!("fresh {what}"));
+
+        let mut eng = recycled_ring();
+        assert_eq!(commit_one(&mut eng, &rec(10, len)), 10);
+        let mut store = eng.into_store().tear_last(0..BLOCK);
+        land_sectors(store.image_mut(0).unwrap(), BLOCK, &landed[..sectors]);
+        let mut eng = reopen_at(&mut store, REFUSE, 6)
+            .unwrap_or_else(|e| panic!("recycled {what}: refused: {e}"));
+        assert_eq!(eng.durable_index(), 9, "recycled {what}");
+        assert_eq!(eng.recovery().interior_damage, None, "recycled {what}");
+        commit_n(&mut eng, 10, 1, 4040);
+        drop(eng);
+        let mut eng = reopen_at(store, REFUSE, 6).unwrap();
+        let idx: Vec<u64> = collect(&mut eng, 7).iter().map(|r| r.0).collect();
+        assert_eq!(idx, (7..=10).collect::<Vec<_>>(), "recycled {what}");
+    }
+}
