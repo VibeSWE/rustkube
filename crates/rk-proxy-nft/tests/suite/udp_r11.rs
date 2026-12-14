@@ -1,7 +1,8 @@
 //! RC16FC-07-R11: audit2 r10's R10-2(a) as a scenario, through the same
 //! shim as [`super::udp_r9`] so it also runs against r10: a superseded
 //! duplicate endpoint (pod IP reuse) never routes, and its Service's
-//! NodePort never judges a VIP. (R10-1 and R10-2(b) are superseded by R12.)
+//! NodePort never judges a VIP. (R10-1 and R10-2(b) are superseded by R12;
+//! see [`super::udp_r12`].)
 
 #![allow(clippy::panic, clippy::unwrap_used)]
 
