@@ -423,7 +423,7 @@ const GATE: &str = "example.com/drain-gate";
 /// Sets the pod's `GATE` condition to `status`, as its controller would
 /// (`pods/status` update, retried on conflicts with the kubelet's writes).
 async fn set_gate(r: &RemoteClient, ctx: &RequestContext, status: &str) {
-    for _ in 0..50 {
+    for attempt in 0..50 {
         let mut p = r
             .get_typed::<PodObj>(
                 ctx,
@@ -439,15 +439,15 @@ async fn set_gate(r: &RemoteClient, ctx: &RequestContext, status: &str) {
             status: status.to_owned(),
             ..PodCondition::default()
         });
-        if r.update_status(ctx, &p, &UpdateOptions::default())
-            .await
-            .is_ok()
-        {
+        let out = r.update_status(ctx, &p, &UpdateOptions::default()).await;
+        if out.is_ok() {
             return;
+        }
+        if attempt == 49 {
+            out.expect("set the readiness gate");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("could not set {GATE}={status}");
 }
 
 fn condition(p: &Pod, ty: &str) -> Option<String> {
@@ -481,8 +481,13 @@ async fn a_false_readiness_gate_keeps_a_recovered_terminating_pod_from_serving()
         .create_typed(&ctx, &p, &CreateOptions::default())
         .await
         .unwrap();
-    wait_for_pod_running(&remote, &ctx, NS, POD, Duration::from_secs(30)).await;
-    set_gate(&remote, &ctx, "True").await;
+    // `Ready` waits on the gate, so wait for the containers instead.
+    eventually("containers ready", Duration::from_secs(30), || async {
+        let p = get_pod(&remote, &ctx).await?;
+        (condition(&p, "ContainersReady").as_deref() == Some("True")).then_some(())
+    })
+    .await;
+    Box::pin(set_gate(&remote, &ctx, "True")).await;
     eventually("endpoint ready", Duration::from_secs(30), || async {
         (endpoint(&remote, &ctx).await? == conds(true, true, false)).then_some(())
     })
@@ -495,7 +500,7 @@ async fn a_false_readiness_gate_keeps_a_recovered_terminating_pod_from_serving()
     )
     .await;
 
-    set_gate(&remote, &ctx, "False").await;
+    Box::pin(set_gate(&remote, &ctx, "False")).await;
     healthy.store(false, Ordering::SeqCst);
     eventually("endpoint not serving", Duration::from_secs(15), || async {
         (endpoint(&remote, &ctx).await? == conds(false, false, true)).then_some(())

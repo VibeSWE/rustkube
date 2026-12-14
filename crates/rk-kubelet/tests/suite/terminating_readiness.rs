@@ -144,11 +144,11 @@ async fn readiness_survives_a_failed_write_without_events() {
 }
 
 /// Audit F334-R2-1: the write publishing the recovery commits but its
-/// response is lost, the retry fails too, and the probe fails again before
-/// the next attempt. The kubelet cannot tell what the API holds, so it
-/// reconciles against the live object instead of trusting its last
-/// acknowledged write (`Ready=False`, the same as the new local status):
-/// the API ends `Ready=False` and stays there.
+/// response is lost, the retry fails too (its live read), and the probe
+/// fails again before any retry succeeds. The kubelet cannot tell what the
+/// API holds, so it reconciles against the live object instead of trusting
+/// its last acknowledged write (`Ready=False`, the same as the new local
+/// status): the API ends `Ready=False` and stays there.
 #[tokio::test(start_paused = true)]
 async fn a_committed_write_whose_response_was_lost_is_reconciled() {
     let h = Harness::start().await;
@@ -164,9 +164,11 @@ async fn a_committed_write_whose_response_was_lost_is_reconciled() {
         .lose_next_response(FakeVerb::UpdateStatus, "pods", boom());
     healthy.store(true, Ordering::SeqCst);
     wait_ready(&h, "True", "recovery committed (response lost)").await;
-    // Same virtual instant: the retry fails before committing, and the
-    // probe reverses before any further attempt.
-    h.api.inject_fault(FakeVerb::UpdateStatus, "pods", boom());
+    // Within 50 ms of the commit: the next retries fail on their live read,
+    // and the probe reverses before any of them could succeed.
+    for _ in 0..3 {
+        h.api.inject_fault(FakeVerb::Get, "pods", boom());
+    }
     healthy.store(false, Ordering::SeqCst);
     wait_until(
         "Ready=False after a lost response",
@@ -224,11 +226,20 @@ async fn readiness_is_published_during_a_failed_stop_backoff() {
     h.kubelet.shutdown().await;
 }
 
+/// Waits until `/bin/ready` ran twice more (the probe saw the new result).
+async fn probe_observed(h: &Harness, what: &str) {
+    let probed = h.ops_matching("exec app /bin/ready").len();
+    wait_until(what, Duration::from_secs(10), || {
+        h.ops_matching("exec app /bin/ready").len() >= probed + 2
+    })
+    .await;
+}
+
 /// Audit F334-R2-3: status I/O never delays a kill. With every pod `GET`
 /// (the status publisher's live read) stalled for 60 s and a readiness
-/// change pending, deletion starts the `preStop` hook at once, and a node
-/// shutdown arriving mid-hook re-kills the pod with its 20 s group grace at
-/// once.
+/// change already pending, deletion starts the `preStop` hook at once; a
+/// second readiness change is pending when a node shutdown arrives mid-hook,
+/// and the pod is re-killed with its shorter 20 s group grace at once.
 #[tokio::test(start_paused = true)]
 async fn status_io_never_delays_the_kill_or_its_shutdown_cap() {
     let mut cfg = config();
@@ -250,11 +261,12 @@ async fn status_io_never_delays_the_kill_or_its_shutdown_cap() {
 
     h.api.delay_gets("pods", Duration::from_secs(60));
     healthy.store(false, Ordering::SeqCst);
+    probe_observed(&h, "readiness failure observed").await;
     let deleted = tokio::time::Instant::now();
     h.api
         .delete::<v1::Pod>("default", "web", None)
         .expect("delete");
-    wait_until("preStop running", Duration::from_secs(30), || {
+    wait_until("preStop running", Duration::from_secs(90), || {
         !h.ops_matching("exec app /bin/drain").is_empty()
     })
     .await;
@@ -266,10 +278,10 @@ async fn status_io_never_delays_the_kill_or_its_shutdown_cap() {
     );
 
     healthy.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    probe_observed(&h, "readiness recovery observed").await;
     let announced = tokio::time::Instant::now();
     tx.send(true).await.expect("announce");
-    wait_until("capped re-kill", Duration::from_secs(30), || {
+    wait_until("capped re-kill", Duration::from_secs(90), || {
         h.op_index("stop app#0 grace=20s").is_some()
     })
     .await;
@@ -342,19 +354,29 @@ async fn probe_recovery_never_overrides_a_false_readiness_gate() {
 }
 
 /// Starts `web` with a liveness probe and waits until it is being probed.
+/// Returns the id of `app`.
 async fn liveness_probed_pod(h: &Harness) -> String {
     let uid = h.create_pod(&draining_pod(true)).metadata.uid;
     wait_until("liveness probed", Duration::from_secs(30), || {
         h.ops_matching("exec app /bin/live").len() >= 2
     })
     .await;
-    uid
+    h.containers_named(&uid, "app")
+        .first()
+        .expect("app container")
+        .id
+        .clone()
 }
 
 /// Asserts no liveness exec runs for 10 s while `live` fails (no
-/// `Unhealthy` event either), readiness keeps its worker, and no worker of
-/// the pod survives its removal.
-async fn assert_liveness_quiet_until_removed(h: &Harness, live: &AtomicBool, uid: &str) {
+/// `Unhealthy` event either), readiness keeps its worker while `app` still
+/// runs (`readiness_kept`), and no worker of the pod survives its removal.
+async fn assert_liveness_quiet_until_removed(
+    h: &Harness,
+    live: &AtomicBool,
+    id: &str,
+    readiness_kept: bool,
+) {
     live.store(false, Ordering::SeqCst);
     let probed = h.ops_matching("exec app /bin/live").len();
     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -364,10 +386,11 @@ async fn assert_liveness_quiet_until_removed(h: &Harness, live: &AtomicBool, uid
         "liveness probed after deletion"
     );
     assert!(!h.has_event("Unhealthy", "Liveness"));
-    let id = h.containers_named(uid, "app")[0].id.clone();
-    assert!(h.kubelet.probes().is_probing(&id), "readiness worker gone");
+    if readiness_kept {
+        assert!(h.kubelet.probes().is_probing(id), "readiness worker gone");
+    }
     wait_removed(h).await;
-    assert!(!h.kubelet.probes().is_probing(&id));
+    assert!(!h.kubelet.probes().is_probing(id));
 }
 
 /// Upstream `SyncTerminatingPod` stops liveness / startup before `killPod`
@@ -379,21 +402,23 @@ async fn liveness_stops_when_termination_starts() {
     let h = Harness::start().await;
     let (healthy, live) = flags();
     script(&h, &healthy, &live);
-    let uid = liveness_probed_pod(&h).await;
+    let id = liveness_probed_pod(&h).await;
     delete_once_ready(&h).await;
-    assert_liveness_quiet_until_removed(&h, &live, &uid).await;
+    assert_liveness_quiet_until_removed(&h, &live, &id, true).await;
     h.kubelet.shutdown().await;
 }
 
 /// Audit F334-4: stopping liveness / startup needs no runtime listing (by
 /// pod identity), so a listing that fails right when termination starts
-/// leaves no liveness probing behind.
+/// leaves no liveness probing behind. (The failed listing may also be the
+/// kill's inventory, which then retries and stops `app` early, so readiness
+/// is not required to outlive it here.)
 #[tokio::test(start_paused = true)]
 async fn liveness_stops_without_a_runtime_listing() {
     let h = Harness::start().await;
     let (healthy, live) = flags();
     script(&h, &healthy, &live);
-    let uid = liveness_probed_pod(&h).await;
+    let id = liveness_probed_pod(&h).await;
     wait_ready(&h, "True", "ready").await;
     let failures = h.rt.list_containers_failures();
     h.api
@@ -405,6 +430,6 @@ async fn liveness_stops_without_a_runtime_listing() {
     })
     .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_liveness_quiet_until_removed(&h, &live, &uid).await;
+    assert_liveness_quiet_until_removed(&h, &live, &id, false).await;
     h.kubelet.shutdown().await;
 }
