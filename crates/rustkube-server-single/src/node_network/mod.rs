@@ -126,7 +126,8 @@ const RETRY: Duration = Duration::from_secs(5);
 pub struct PeerNode {
     /// Node name.
     pub name: String,
-    /// `spec.podCIDR` (empty: not assigned yet).
+    /// Primary pod CIDR ([`crate::node_ipam::node_primary_pod_cidr`]; empty:
+    /// not assigned yet, or inconsistent fields).
     pub pod_cidr: String,
     /// First IPv4 `InternalIP`.
     pub internal_ip: Option<Ipv4Addr>,
@@ -151,7 +152,15 @@ impl PeerNode {
         let annotation = |k: &str| n.metadata.annotations.as_ref()?.get(k).cloned();
         Self {
             name: n.metadata.name.clone(),
-            pod_cidr: n.spec.pod_cidr.clone(),
+            // F-326 D2: the one primary rule (`spec.podCIDRs[0]`, else
+            // `spec.podCIDR`: an imported Node may carry the list alone);
+            // disagreeing fields give no range (the node controller
+            // reports them).
+            pod_cidr: crate::node_ipam::node_primary_pod_cidr(n)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .to_owned(),
             internal_ip,
             vtep_mac: annotation(ANNOTATION_VTEP_MAC),
             backend: annotation(ANNOTATION_BACKEND),
