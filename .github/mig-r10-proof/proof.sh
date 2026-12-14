@@ -52,8 +52,10 @@
 #                                              holding an UNTYPED item: both variants exit 3
 #   r13m_clash_second_crd_no_scope_{widgets_then_gizmos,gizmos_then_widgets}_exit3_skip_rejects  the r12b clash
 #                                              fixture with spec.scope removed from the SECOND CRD, --skip-rejects
-#   r13o_generic_list_bad_apiversion_nested_exit3[_skip_rejects]  a generic List with apiVersion v2 (O1) and with no
-#                                              apiVersion (O2), items [[ConfigMap]]: both exit 3
+#   r13m_clash_second_crd_no_plural_{...}_exit3_skip_rejects  the same with names.plural removed instead (r13a)
+#   r13o_generic_list_bad_apiversion_nested_exit3[_skip_rejects]  a generic List with apiVersion v2 (O1), with no
+#                                              apiVersion (O2) and apiVersion null (O3), items [[ConfigMap]]: all exit 3
+# r13a ledger tags (coordinator 2026-12-14): L/M/N/O -> [RC16FA-04-L/M/N/O]; every earlier case is [parity]
 #   r13n_crd_acceptednames_listkind_list_raw_list_imported  (counted POSITIVE) CRD baskets.example.com, spec listKind
 #                                              BasketCollection, status.acceptedNames.listKind "List", plus a raw
 #                                              example.com/v1 List holding a typed Basket demo/c: exit 0, the report
@@ -73,6 +75,15 @@ K3S=/usr/local/bin/k3s; K3S_DATA=/var/lib/rancher/k3s; K3S_KC=$W/k3s.yaml; NODE=
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
 # audit2 ledger ids (user rule 2026-12-14): filled in when the coordinator confirms the r13 head; untagged counted cases read [parity]
 declare -A TAG=()
+for sfx in "" _skip_rejects; do
+  TAG[r13l_rbac_group_crd_kind_role_untyped_item_exit3$sfx]="[RC16FA-04-L]"
+  TAG[r13o_generic_list_bad_apiversion_nested_exit3$sfx]="[RC16FA-04-O]"
+done
+for o in widgets_then_gizmos gizmos_then_widgets; do
+  TAG[r13m_clash_second_crd_no_scope_${o}_exit3_skip_rejects]="[RC16FA-04-M]"
+  TAG[r13m_clash_second_crd_no_plural_${o}_exit3_skip_rejects]="[RC16FA-04-M]"
+done
+TAG[r13n_crd_acceptednames_listkind_list_raw_list_imported]="[RC16FA-04-N]"
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -311,14 +322,19 @@ cm = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "r13-stray",
 unrelated = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "r13-unrelated", "namespace": "demo", "uid": "cb100000-0000-4000-8000-000000000002",
              "resourceVersion": "91", "creationTimestamp": ts}, "data": {"k": "v"}}
 untyped = {"metadata": meta("r1", "84", "ca100000-0000-4000-8000-000000000084"), "rules": []}
+ABSENT = object()
 def coll(api, kind, items, rv="85"):
     o = {"kind": kind, "metadata": {"resourceVersion": rv}, "items": items}
-    if api is not None:
+    if api is not ABSENT:
         o = {"apiVersion": api, **o}
     return o
 widgets = crd("r13.example.com", "widgets", "Widget", "WidgetList", "81")
 gizmos = crd("r13.example.com", "gizmos", "Widget", "GizmoList", "82")
 noscope = lambda c: (lambda x: (x["spec"].pop("scope"), x)[1])(copy.deepcopy(c))
+def noplural(c):
+    x = copy.deepcopy(c)
+    x["spec"]["names"].pop("plural"); x["status"]["acceptedNames"].pop("plural")
+    return x
 gcr = {"apiVersion": "r13.example.com/v1", "kind": "Widget", "metadata": meta("w1", "86", "ca100000-0000-4000-8000-000000000086"), "spec": {"size": "w1"}}
 basket = {"apiVersion": "example.com/v1", "kind": "Basket", "metadata": meta("c", "88", "cd000000-0000-4000-8000-0000000000c1"), "spec": {"size": "c"}}
 bundles = {
@@ -326,8 +342,11 @@ bundles = {
     "r13l-2": [ns, crd("rbac.authorization.k8s.io", "rkroles", "Role", "RoleList", "72"), coll("rbac.authorization.k8s.io/v1", "RoleList", [untyped]), unrelated],
     "r13m-widgets-then-gizmos": [ns, widgets, noscope(gizmos), coll("r13.example.com/v1", "GizmoList", [gcr]), unrelated],
     "r13m-gizmos-then-widgets": [ns, gizmos, noscope(widgets), coll("r13.example.com/v1", "GizmoList", [gcr]), unrelated],
+    "r13m-noplural-widgets-then-gizmos": [ns, widgets, noplural(gizmos), coll("r13.example.com/v1", "GizmoList", [gcr]), unrelated],
+    "r13m-noplural-gizmos-then-widgets": [ns, gizmos, noplural(widgets), coll("r13.example.com/v1", "GizmoList", [gcr]), unrelated],
     "r13o-1": [ns, coll("v2", "List", [[cm]]), unrelated],
-    "r13o-2": [ns, coll(None, "List", [[cm]]), unrelated],
+    "r13o-2": [ns, coll(ABSENT, "List", [[cm]]), unrelated],
+    "r13o-3": [ns, coll(None, "List", [[cm]]), unrelated],
     "r13n": [ns, crd("example.com", "baskets", "Basket", "BasketCollection", "73", accepted_list_kind="List"), coll("example.com/v1", "List", [basket])],
 }
 for n, docs in bundles.items():
@@ -345,11 +364,14 @@ for m in plain skip-rejects; do
   verdict3 "r13l_rbac_group_crd_kind_role_untyped_item_exit3$sfx" "$L1" "$L2"
   imp "r13o-1-$m" "$W/b/r13o-1.json" - --format bundle "${extra[@]}"; O1=$(sub3 "O1 List apiVersion v2, items [[ConfigMap]] ($m)")
   imp "r13o-2-$m" "$W/b/r13o-2.json" - --format bundle "${extra[@]}"; O2=$(sub3 "O2 List without apiVersion, items [[ConfigMap]] ($m)")
-  verdict3 "r13o_generic_list_bad_apiversion_nested_exit3$sfx" "$O1" "$O2"
+  imp "r13o-3-$m" "$W/b/r13o-3.json" - --format bundle "${extra[@]}"; O3=$(sub3 "O3 List with apiVersion null, items [[ConfigMap]] ($m)")
+  verdict3 "r13o_generic_list_bad_apiversion_nested_exit3$sfx" "$O1" "$O2" "$O3"
 done
 for o in widgets-then-gizmos gizmos-then-widgets; do
   imp "r13m-$o" "$W/b/r13m-$o.json" - --format bundle --skip-rejects
   want3 "r13m_clash_second_crd_no_scope_${o//-/_}_exit3_skip_rejects" "r12b clash fixture ($o), spec.scope removed from the second CRD, + GizmoList CR + unrelated ConfigMap (--skip-rejects)"
+  imp "r13m-noplural-$o" "$W/b/r13m-noplural-$o.json" - --format bundle --skip-rejects
+  want3 "r13m_clash_second_crd_no_plural_${o//-/_}_exit3_skip_rejects" "r12b clash fixture ($o), names.plural removed (spec + acceptedNames) from the second CRD, + GizmoList CR + unrelated ConfigMap (--skip-rejects)"
 done
 
 log "[c] install K3s $K3S_VERSION and etcdctl $ETCD_VERSION (sha256-checked)"
