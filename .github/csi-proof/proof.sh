@@ -39,13 +39,25 @@
 #   topo_conflict_restart  (last) the plugin is re-created and registered, the label is set to a conflicting value, the
 #                        server restarts: the re-registration is rejected (registrar logs NotifyRegistrationStatus with an error: "Registration process failed with error") and the
 #                        driver has no CSINode entry and no nodeid entry; the conflicting label is left as it was
+#   r6 (F-321 r6, coordinator 2026-12-14; topo_admin_removed replaced):
+#   topo_r6_a2_2_admin_removed_periodic_then_reregistered  [F-321-A2-2] removed label absent after 90 s, absent 30 s after a
+#                        second removal following a server restart, back after the plugin pod re-registers; VAL lines
+#                        (periodic / after restart / after re-registration) are compared with the kind oracle
+#   topo_r6_a2_1_no_local_csi_external_labels  [F-321-A2-1] label removed, restart with --no-local-csi: the re-registration
+#                        labels the Node again, nodeid entry + CSINode entry present
+#   topo_r6_fc01a_{no_local_csi,failed_local_csi}_external_host_kept  [RC16FC-01-A] with the built-in driver disabled /
+#                        failed (<data-dir>/csi-local a symlink) a topology PVC binds and a pod mounts it via the external driver
 #   topo_joined_*        the same on a joined agent node: .github/csi-proof/topo-joined.sh (nspawn two-node job)
 # Exit 0 after the cases are written (the pair verdict is computed by the workflow), 4 on a setup failure.
 set -euo pipefail
 B=$1; SIDE=$2; O=$3
-mkdir -p "$O"; : >"$O/cases.txt"
+mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/values.txt"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+# audit2 ledger tags (user rule 2026-12-14; coordinator F-321 r6 READY): untagged counted cases read [parity]; INFO lines untagged
+declare -A TAG=([topo_r6_a2_2_admin_removed_periodic_then_reregistered]="[F-321-A2-2]" [topo_r6_a2_1_no_local_csi_external_labels]="[F-321-A2-1]"
+  [topo_r6_fc01a_no_local_csi_external_host_kept]="[RC16FC-01-A]" [topo_r6_fc01a_failed_local_csi_external_host_kept]="[RC16FC-01-A]")
+case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
+val() { echo "VAL $1 $2" | tee -a "$O/values.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 R=/var/lib/rkcsi; D=$R/data; KR=$D/kubelet; KC=$R/admin.kubeconfig; NODE=$(hostname)
 IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')
@@ -59,7 +71,7 @@ SECRET_VALUE2=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 LPR=/var/lib/rancher/k3s/storage
 U1=$(python3 -I -c 'import uuid; print(uuid.uuid4())'); U2=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
 LP1=$LPR/pvc-${U1}_default_rk-lp; LP2=$LPR/pvc-${U2}_default_rk-lp2
-RK_PID=
+RK_PID=; RK_EXTRA=()
 cleanup() { rc=$?
   kc logs -n default csi-hostpathplugin-0 -c hostpath >"$O/driver-hostpath.log" 2>&1 || true
   for c in node-driver-registrar csi-provisioner csi-attacher; do kc logs -n default csi-hostpathplugin-0 -c "$c" >"$O/driver-$c.log" 2>&1 || true; done
@@ -94,7 +106,7 @@ start_server() {
   "$B/rustkube-server-single" server --single-node --spawn-runtime --stop-runtime-on-exit --adopt-k3s-local-path \
     --data-dir "$D" --kubeconfig "$KC" --bind-addr 0.0.0.0:6443 --advertise-host "$IP" --metrics-bind-addr 127.0.0.1:10259 \
     --node-name "$NODE" --node-ip "$IP" --pod-cidr 10.244.0.0/16 --runtime-socket "$R/rt/rt.sock" --runtime-bin-dir "$B" \
-    --rt-cgroup-parent /sys/fs/cgroup/rkcsi --cni-conf-dir "$R/cni/net.d" --cni-bin-dir "$R/cni/bin" >>"$O/rk.log" 2>&1 & RK_PID=$!
+    --rt-cgroup-parent /sys/fs/cgroup/rkcsi --cni-conf-dir "$R/cni/net.d" --cni-bin-dir "$R/cni/bin" "${RK_EXTRA[@]}" >>"$O/rk.log" 2>&1 & RK_PID=$!
   for _ in $(seq 1 240); do kill -0 "$RK_PID" 2>/dev/null || return 1; [ -s "$KC" ] && kc get --raw=/readyz >/dev/null 2>&1 && break; sleep 1; done
   until_true 300 sh -c "[ \"\$(kubectl --kubeconfig $KC get node $NODE -o 'jsonpath={.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
 }
@@ -198,6 +210,7 @@ try: print(json.loads(s).get(sys.argv[1], "") if s else "")
 except ValueError: print("UNPARSABLE:" + s[:80])' "$DRV"; }
   until_true 60 sh -c "[ -n \"\$(kubectl --kubeconfig $KC get node $NODE -o jsonpath='{.metadata.labels.topology\.hostpath\.csi/node}')\" ]" || true
   L=$(lbl); N=$(nid); E=$(nid_entry)
+  val label_after_registration "$([ -n "$L" ] && echo present || echo absent)"
   [ "$L" = "$NODE" ] && case_line topo_label PASS "Node label $TK=$L" || case_line topo_label FAIL "Node label $TK='$L' (want $NODE)"
   [ "$E" = "$NODE" ] && case_line topo_nodeid PASS "csi.volume.kubernetes.io/nodeid=$N" || case_line topo_nodeid FAIL "csi.volume.kubernetes.io/nodeid='$N' (want $DRV -> $NODE)"
   kc apply -f - >/dev/null <<EOF
@@ -219,13 +232,21 @@ EOF
   kc logs -n default csi-hostpathplugin-0 -c csi-provisioner >"$O/pre-unregister-provisioner.log" 2>&1 || true
   kc delete pod rk-topo --wait=true --timeout=120s >/dev/null 2>&1 || true
   kc delete pvc rk-topo --wait=true --timeout=120s >/dev/null 2>&1 || true
-  log "[3a] admin removes the label; it must stay removed until the driver re-registers"
-  kc label node "$NODE" "$TK-" >/dev/null 2>&1 || true; sleep 90; La=$(lbl)
+  log "[3a] F-321-A2-2: admin removes the label: a periodic pass must not re-add it; a restart and a re-registration (kind = reference)"
+  pres() { [ -n "$1" ] && echo present || echo absent; }
+  plugin_up() { [ "$(kc get pod -n default csi-hostpathplugin-0 -o jsonpath='{.status.phase}' 2>/dev/null)" = Running ] && [ "$(listed)" -ge 1 ]; }
+  listed() { kc get csinode "$NODE" -o jsonpath='{.spec.drivers[*].name}' 2>/dev/null | grep -cw "$DRV" || true; }
+  kc label node "$NODE" "$TK-" >/dev/null 2>&1 || true; sleep 90; La=$(lbl); val a2_2_after_periodic_90s "$(pres "$La")"
+  stop_server; start_server || log "server not ready after the A2-2 restart"
+  until_true 240 plugin_up || true; sleep 90; Lr=$(lbl); val a2_2_after_restart_90s "$(pres "$Lr")"
+  # make the re-registration step discriminating: the label is removed again (if the restart brought it back) first
+  kc label node "$NODE" "$TK-" >/dev/null 2>&1 || true; sleep 30; Lp=$(lbl)
   kc delete pod -n default csi-hostpathplugin-0 --wait=false >/dev/null 2>&1 || true
-  until_true 180 sh -c "[ \"\$(kubectl --kubeconfig $KC get pod -n default csi-hostpathplugin-0 -o jsonpath='{.status.phase}')\" = Running ]" || true
-  for _ in $(seq 1 180); do [ "$(lbl)" = "$NODE" ] && break; sleep 1; done; Lb=$(lbl)
-  why="label 90 s after the admin removed it: '${La}'; after re-registration (plugin pod $(kc get pod -n default csi-hostpathplugin-0 -o 'jsonpath={.status.phase}' 2>/dev/null)): '${Lb}'"
-  if [ -z "$La" ] && [ "$Lb" = "$NODE" ]; then case_line topo_admin_removed PASS "$why"; else case_line topo_admin_removed FAIL "$why"; fi
+  sleep 5; until_true 240 plugin_up || true
+  for _ in $(seq 1 120); do [ "$(lbl)" = "$NODE" ] && break; sleep 1; done; Lb=$(lbl); val a2_2_after_reregistration "$(pres "$Lb")"
+  why="label 90 s after the admin removed it: '${La}'; after a server restart + 90 s: '${Lr}' (compared with kind); removed again, 30 s: '${Lp}'; after the plugin pod re-registered: '${Lb}'"
+  if [ -z "$La" ] && [ -z "$Lp" ] && [ "$Lb" = "$NODE" ]; then case_line topo_r6_a2_2_admin_removed_periodic_then_reregistered PASS "$why"
+  else case_line topo_r6_a2_2_admin_removed_periodic_then_reregistered FAIL "$why"; fi
   log "[3] unregister: delete the plugin StatefulSet (node-driver-registrar removes its registration socket)"
   kc get statefulset -n default csi-hostpathplugin -o json | python3 -I -c 'import json,sys
 d=json.load(sys.stdin); m=d["metadata"]
@@ -237,14 +258,48 @@ print(json.dumps(d))' >"$R/plugin-sts.json" || true
   kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar >"$O/pre-unregister-registrar.log" 2>&1 || true
   kc delete statefulset -n default csi-hostpathplugin --wait=false >/dev/null 2>&1 || true
   until_true 120 sh -c "! kubectl --kubeconfig $KC get pod -n default csi-hostpathplugin-0" || true
-  listed() { kc get csinode "$NODE" -o jsonpath='{.spec.drivers[*].name}' 2>/dev/null | grep -cw "$DRV" || true; }
   for _ in $(seq 1 120); do [ "$(listed)" -eq 0 ] && [ -z "$(nid_entry)" ] && break; sleep 1; done
   sock=$(ls "$KR/plugins_registry" 2>/dev/null | tr '\n' ' ' || true); L2=$(lbl); E2=$(nid_entry); C2=$(listed)
   why="plugin pod gone: $(kc get pod -n default csi-hostpathplugin-0 >/dev/null 2>&1 && echo no || echo yes); registry dir [$sock]; CSINode lists $DRV: $C2; nodeid entry '$E2' (annotation '$(nid)'); label $TK='$L2'"
   if [ "$C2" -eq 0 ] && [ -z "$E2" ] && [ "$L2" = "$NODE" ]; then case_line topo_unregister PASS "$why"
   else case_line topo_unregister FAIL "$why"; fi
-  log "[4] re-create the plugin, set a conflicting label, restart the server"
-  pre=""; kc create -f "$R/plugin-sts.json" >/dev/null 2>&1 || pre="plugin StatefulSet not re-created; "
+  log "[3b] re-create the plugin for the r6 legs"
+  kc create -f "$R/plugin-sts.json" >/dev/null 2>&1 || log "plugin StatefulSet not re-created"
+  until_true 240 plugin_up || log "plugin did not re-register after re-creation"
+  # rmount <tag>: an Immediate topology PVC + a pod mounting it through the external driver (the CSI host is kept)
+  rmount() { local n=rk-topo-$1 r; pvc "$n" rk-hp-topo Filesystem; pod "$n" "$n" "" 'echo RESULT MOUNTED'
+    if until_true 180 bound "$n" && until_true 180 running "$n"; then r="PVC $n Bound, pod Running"; else r="PVC $n $(kc get pvc "$n" -o 'jsonpath={.status.phase}' 2>/dev/null), pod $(phase "$n")"; fi
+    kc delete pod "$n" --wait=true --timeout=120s >/dev/null 2>&1 || true; kc delete pvc "$n" --wait=true --timeout=120s >/dev/null 2>&1 || true; echo "$r"; }
+  builtin() { kc get csinode "$NODE" -o jsonpath='{.spec.drivers[*].name}' 2>/dev/null | grep -cw local.csi.rustkube.io || true; }
+  log "[3c] F-321-A2-1 + RC16FC-01-A (disabled): label removed, restart with --no-local-csi; the registration must label again"
+  kc label node "$NODE" "$TK-" >/dev/null 2>&1 || true
+  stop_server; RK_EXTRA=(--no-local-csi); pre=""; start_server || pre="server not ready with --no-local-csi; "
+  until_true 240 plugin_up || pre="${pre}driver not re-registered; "
+  for _ in $(seq 1 120); do [ "$(lbl)" = "$NODE" ] && break; sleep 1; done
+  Ld=$(lbl); Ed=$(nid_entry); Cd=$(listed); Bd=$(builtin)
+  why="${pre}--no-local-csi: label '$Ld' (want $NODE), nodeid entry '$Ed', CSINode lists $DRV: $Cd, built-in local.csi.rustkube.io listed: $Bd"
+  if [ -z "$pre" ] && [ "$Ld" = "$NODE" ] && [ "$Ed" = "$NODE" ] && [ "$Cd" -ge 1 ]; then case_line topo_r6_a2_1_no_local_csi_external_labels PASS "$why"
+  else case_line topo_r6_a2_1_no_local_csi_external_labels FAIL "$why"; fi
+  m=$(rmount nolocal)
+  if [ -z "$pre" ] && [ "${m#*Bound, pod Running}" != "$m" ]; then case_line topo_r6_fc01a_no_local_csi_external_host_kept PASS "${pre}--no-local-csi: $m; CSINode lists $DRV: $Cd"
+  else case_line topo_r6_fc01a_no_local_csi_external_host_kept FAIL "${pre}--no-local-csi: $m; CSINode lists $DRV: $Cd"; fi
+  log "[3d] RC16FC-01-A (failed): <data-dir>/csi-local replaced by a symlink (LocalCsi::Failed), default flags"
+  stop_server; RK_EXTRA=(); pre=""; mkdir -p "$R/csi-local-outside"
+  if [ -e "$D/csi-local" ] || [ -L "$D/csi-local" ]; then mv "$D/csi-local" "$R/csi-local.saved"; fi
+  ln -s "$R/csi-local-outside" "$D/csi-local"; ln0=$(wc -l <"$O/rk.log")
+  start_server || pre="server not ready with the built-in driver failed; "
+  until_true 240 plugin_up || pre="${pre}driver not re-registered; "
+  fl=$(tail -n +"$((ln0 + 1))" "$O/rk.log" | grep -i 'csi-local\|local csi\|local_csi' | head -2 | cut -c1-220 | tr '\n' ' ')
+  Cf=$(listed); Ef=$(nid_entry); Bf=$(builtin); m=$(rmount failed); outside=$(ls -A "$R/csi-local-outside" | wc -l)
+  why="${pre}built-in failed (log: ${fl:-no csi-local line}); CSINode lists $DRV: $Cf, nodeid entry '$Ef', built-in listed: $Bf, symlink target entries: $outside; $m"
+  if [ -z "$pre" ] && [ "$Cf" -ge 1 ] && [ "$Ef" = "$NODE" ] && [ "${m#*Bound, pod Running}" != "$m" ]; then case_line topo_r6_fc01a_failed_local_csi_external_host_kept PASS "$why"
+  else case_line topo_r6_fc01a_failed_local_csi_external_host_kept FAIL "$why"; fi
+  stop_server; rm -f "$D/csi-local"; [ -e "$R/csi-local.saved" ] && mv "$R/csi-local.saved" "$D/csi-local"
+  start_server || log "server not ready after restoring csi-local"
+  until_true 240 plugin_up || true
+  case_line topo_r6_a2_4_r5_6_rollback_converges_info INFO "NOT_COVERED [F-321-A2-4-R5-6]: an immutable replacement that is published and then rolled back by the registry cannot be staged from outside with the unmodified driver (needs two sockets with one name and a registry rollback hook); covered by the worker's deterministic test"
+  log "[4] set a conflicting label, restart the server"
+  pre=""
   until_true 240 sh -c "kubectl --kubeconfig $KC get csinode $NODE -o jsonpath='{.spec.drivers[*].name}' | grep -qw $DRV" || pre="${pre}driver did not re-register before the conflict ($(listed)); "
   kc label node "$NODE" --overwrite "$TK=rk-conflict" >/dev/null || pre="${pre}conflicting label not set; "
   stop_server; start_server || pre="${pre}server not ready after restart; "

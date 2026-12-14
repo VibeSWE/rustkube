@@ -5,6 +5,8 @@
 #   topo_joined_label    after the driver registers on the agent's kubelet, the AGENT Node carries
 #                        topology.hostpath.csi/node=<agent node> and CSINode <agent node> lists the driver
 #   topo_joined_nodeid   the agent Node's csi.volume.kubernetes.io/nodeid maps hostpath.csi.k8s.io to its node id
+#   topo_joined_fc01b_*  [RC16FC-01-B] the agent's built-in local.csi.rustkube.io CSINode entry is published, and heals
+#                        after an admin removes the entry and after the CSINode object is deleted
 #   topo_joined_pvc_binds  an Immediate PVC of a StorageClass whose allowedTopologies name the agent's segment binds,
 #                        and its PV's nodeAffinity carries the topology key (a pod using it is reported, not gated:
 #                        Bidirectional mounts inside nspawn are not under test)
@@ -14,7 +16,9 @@ B=$1; SIDE=$2; O=$3
 mkdir -p "$O"; : >"$O/cases.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd); TN=$REPO/tools/two-node-cluster
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/joined.log"; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+declare -A TAG=([topo_joined_fc01b_builtin_published]="[RC16FC-01-B]" [topo_joined_fc01b_builtin_entry_healed]="[RC16FC-01-B]"
+  [topo_joined_fc01b_csinode_deleted_healed]="[RC16FC-01-B]")
+case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 SSHO=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15)
 on() { local n=$1; shift; ssh "${SSHO[@]}" "$n" "$@"; }
@@ -169,4 +173,33 @@ EOT
   why="PVC bound; PV nodeAffinity $aff; pod on $WK (reported only): $(kc get pod rk-topo -o 'jsonpath={.status.phase}' 2>/dev/null)"
   case "$aff" in *"$TK"*"$WK"*|*"$WK"*"$TK"*) case_line topo_joined_pvc_binds_posonly PASS "$why";; *) case_line topo_joined_pvc_binds_posonly FAIL "$why (want $TK in [$WK])";; esac
 else case_line topo_joined_pvc_binds_posonly FAIL "PVC $(kc get pvc rk-topo -o 'jsonpath={.status.phase}' 2>/dev/null); provisioner: $(kc logs -n default csi-hostpathplugin-0 -c csi-provisioner 2>/dev/null | grep -i 'topolog\|rk-topo' | tail -1 | cut -c1-220)"; fi
+# RC16FC-01-B (coordinator F-321 r6): the joined worker publishes its built-in local.csi.rustkube.io CSINode entry and heals it
+# after an admin removes that entry, and after the whole CSINode object is deleted (the external driver's entry must survive /
+# come back too)
+BI=local.csi.rustkube.io
+drivers() { kc get csinode "$WK" -o jsonpath='{.spec.drivers[*].name}' 2>/dev/null || true; }
+has() { drivers | tr ' ' '\n' | grep -cx "$1" || true; }
+for _ in $(seq 1 120); do [ "$(has $BI)" -ge 1 ] && break; sleep 1; done
+d0=$(drivers)
+if [ "$(has $BI)" -ge 1 ]; then case_line topo_joined_fc01b_builtin_published PASS "CSINode $WK drivers [$d0]"
+else case_line topo_joined_fc01b_builtin_published FAIL "CSINode $WK drivers [$d0] (want $BI)"; fi
+idx=$(kc get csinode "$WK" -o json 2>/dev/null | python3 -I -c 'import json, sys
+d = json.load(sys.stdin)["spec"]["drivers"]; print(next((i for i, x in enumerate(d) if x["name"] == sys.argv[1]), ""))' "$BI" 2>/dev/null || true)
+if [ -n "$idx" ]; then
+  kc patch csinode "$WK" --type=json -p "[{\"op\": \"remove\", \"path\": \"/spec/drivers/$idx\"}]" >/dev/null 2>"$O/fc01b-patch.err" || true
+  sleep 2; d1=$(drivers); t0=$(date +%s); healed=-
+  for _ in $(seq 1 240); do [ "$(has $BI)" -ge 1 ] && { healed=$(( $(date +%s) - t0 )); break; }; sleep 1; done
+  why="admin removed $BI from CSINode $WK (drivers right after: [$d1]); healed after ${healed} s (limit 240 s); drivers now [$(drivers)]; $DRV kept: $(has $DRV)"
+  if [ "$healed" != - ] && [ "${d1/$BI/}" = "$d1" ] && [ "$(has $DRV)" -ge 1 ]; then case_line topo_joined_fc01b_builtin_entry_healed PASS "$why"
+  else case_line topo_joined_fc01b_builtin_entry_healed FAIL "$why"; fi
+else case_line topo_joined_fc01b_builtin_entry_healed FAIL "setup: $BI not in CSINode $WK [$(drivers)], nothing to remove"; fi
+u0=$(kc get csinode "$WK" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+kc delete csinode "$WK" --wait=true --timeout=60s >/dev/null 2>"$O/fc01b-delete.err" || true
+t0=$(date +%s); healed=-
+for _ in $(seq 1 240); do [ "$(has $BI)" -ge 1 ] && [ "$(has $DRV)" -ge 1 ] && { healed=$(( $(date +%s) - t0 )); break; }; sleep 1; done
+u1=$(kc get csinode "$WK" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+own=$(kc get csinode "$WK" -o jsonpath='{.metadata.ownerReferences[*].uid}' 2>/dev/null || true); nuid=$(kc get node "$WK" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+why="CSINode $WK deleted (uid $u0); recreated uid '${u1}', both $BI and $DRV back after ${healed} s (limit 240 s): drivers [$(drivers)]; owner uid '$own' (Node uid $nuid; reported, not gated)"
+if [ "$healed" != - ] && [ -n "$u1" ] && [ "$u1" != "$u0" ]; then case_line topo_joined_fc01b_csinode_deleted_healed PASS "$why"
+else case_line topo_joined_fc01b_csinode_deleted_healed FAIL "$why"; fi
 log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE, joined)"

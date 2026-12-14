@@ -5,7 +5,7 @@
 name: csi-proof
 on:
   push:
-    branches: ["t3/csi-proof-gha", "t3/csi-topo-proof-gha"]
+    branches: ["t3/csi-proof-gha", "t3/csi-topo-proof-gha", "t3/csi-topo-proof-gha-r6"]
 permissions:
   contents: read
 concurrency:
@@ -165,8 +165,36 @@ jobs:
           name: csi-joined-${{ matrix.side }}
           path: out
           retention-days: 14
+  oracle:
+    # F-321 r6 (PROOF_MODE=topo): upstream v1.37.3 single-node kind with the same unmodified driver; reference values only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: Mode
+        id: m
+        run: |
+          set -euo pipefail
+          . wf/.github/csi-proof/params.env
+          echo "mode=${PROOF_MODE:-csi}" >> "$GITHUB_OUTPUT"
+      - name: kind reference (upstream v1.37.3)
+        if: steps.m.outputs.mode == 'topo'
+        run: |
+          set +e -uo pipefail
+          sudo bash wf/.github/csi-proof/topo-kind.sh "$PWD/out"
+          rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
+          { echo "### kind (upstream v1.37.3) rc=$rc"; cat out/values.txt out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.m.outputs.mode == 'topo'
+        with:
+          name: csi-kind
+          path: out
+          retention-days: 14
   verdict:
-    needs: [proof, joined]
+    needs: [proof, joined, oracle]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -174,32 +202,45 @@ jobs:
         with:
           pattern: csi-*
           path: res
-      - name: Pair verdict
+      - name: Pair verdict (ledger ids; POS == kind values)
         run: |
           set -uo pipefail
-          python3 -I - res/csi-proof-neg/cases.txt res/csi-proof-pos/cases.txt res/csi-joined-neg/cases.txt res/csi-joined-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
-          def load(p):
+          r = sys.argv[1]
+          def load(p, kw="CASE"):
               d = {}
               try:
                   for l in open(p):
-                      f = l.split(None, 3)
-                      if len(f) >= 3 and f[0] == "CASE":
+                      f = l.split(None, 4)
+                      if kw == "CASE" and len(f) >= 3 and f[0] == "CASE":
+                          d[f[1]] = (f[2], f[3] if len(f) > 3 and f[3].startswith("[") else "")
+                      elif kw == "VAL" and len(f) >= 3 and f[0] == "VAL":
                           d[f[1]] = f[2]
               except OSError:
                   pass
               return d
-          neg, pos = load(sys.argv[1]), load(sys.argv[2])
-          neg.update(load(sys.argv[3])); pos.update(load(sys.argv[4]))   # joined-worker cases (topo mode), if any
-          print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
+          neg, pos = load(f"{r}/csi-proof-neg/cases.txt"), load(f"{r}/csi-proof-pos/cases.txt")
+          neg.update(load(f"{r}/csi-joined-neg/cases.txt")); pos.update(load(f"{r}/csi-joined-pos/cases.txt"))
+          print("| case | ledger id | neg | pos | pair |\n|---|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):
-              n, p = neg.get(c, "-"), pos.get(c, "-")
-              if c.endswith("_posonly"):   # positive-only regression check (coordinator): never discriminating evidence
+              n, p = neg.get(c, ("-", ""))[0], pos.get(c, ("-", ""))[0]
+              t = pos.get(c, neg.get(c, ("", "")))[1]
+              if n == "INFO" or p == "INFO":
+                  v = "INFO (not counted)"
+              elif c.endswith("_posonly"):
                   v = "POSITIVE-ONLY (non-discriminating)" if p == "PASS" else "POS FAIL"
               else:
                   v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
-              bad += p != "PASS"
-              print(f"| {c} | {n} | {p} | {v} |")
+                  bad += p != "PASS"
+              print(f"| {c} | {t} | {n} | {p} | {v} |")
+          vn, vp, vk = load(f"{r}/csi-proof-neg/values.txt", "VAL"), load(f"{r}/csi-proof-pos/values.txt", "VAL"), load(f"{r}/csi-kind/values.txt", "VAL")
+          if vk:
+              print("\n| value | ledger id | neg | pos | kind (upstream v1.37.3) | pos == kind |\n|---|---|---|---|---|---|")
+              for k in sorted(vk):
+                  t = "[F-321-A2-2]" if k.startswith("a2_2_") else "[parity]"
+                  ok = vp.get(k) == vk[k]; bad += not ok
+                  print(f"| {k} | {t} | {vn.get(k, '-')} | {vp.get(k, '<missing>')} | {vk[k]} | {'PASS' if ok else 'FAIL'} |")
           sys.exit(1 if bad or not pos else 0)
           PY
