@@ -21,12 +21,14 @@
 //!      in order and each is durable before the next starts, so only one write is ever in
 //!      flight. In a **zero-initialised** segment (header minor
 //!      [`crate::frame::MINOR_ZEROED`]: its data region was durably zero before activation)
-//!      the stop is torn only if it is a clean end or an identity-intact frame with a bad CRC
-//!      and an all-zero 512-byte sector (etcd's torn-entry rule), **and** every byte after that
-//!      in-flight write is zero. A **legacy** minor-0 segment (activated by rc16 or earlier,
-//!      over a recycled slot whose leftovers were never cleared) keeps the weaker rule: damage
-//!      only when a CRC-valid frame of the same epoch with `seq >= next_seq`
-//!      ([`crate::frame::decode_successor`]) follows the stop frame's announced extent. The
+//!      the stop is torn only if it is a clean end whose whole first 512-byte sector is zero,
+//!      or an identity-intact frame with a bad CRC, lengths its readable record prefixes agree
+//!      with and an all-zero 512-byte sector (etcd's torn-entry rule), **and** every byte
+//!      after that in-flight write is zero. A **legacy** minor-0 segment (activated by rc16 or
+//!      earlier, over a recycled slot whose leftovers were never cleared) keeps the weaker
+//!      rule: damage only when a CRC-valid frame of the same epoch with `seq >= next_seq`
+//!      ([`crate::frame::decode_successor`]) follows the in-flight write (the stop frame's
+//!      extent when its header is credible, else one frame cap). The
 //!      exact rule is on `WalEngine::scan_tail`; what it still cannot see is listed on
 //!      [`InteriorDamage`]. Damage is recorded as [`RecoveryReport::interior_damage`]. Under
 //!      [`ChainBreakPolicy::Refuse`] (single voter) open refuses with
@@ -115,12 +117,16 @@ const _: () = assert!(core::mem::size_of::<InteriorDamage>() <= 24);
 ///   to zeros entirely, the media looks exactly like a log that ended earlier.
 /// * **Damaged last frame with a zero sector (hidden, truncated):** if the *last* written
 ///   frame is damaged so that a 512-byte sector of its header + payload reads as all zero
-///   (sector erasure, or a `payload_len` flip that stretches the claimed extent over zero
-///   padding), while its header keeps the expected epoch, `seq` and first index, it looks
-///   like a torn append. The same holds when its whole first sector reads as zero, and then
-///   for any later frames within one frame cap of it (1 MiB in a v2 segment, up to 4 MiB in a
-///   large-frame one), because the in-flight write's extent is then unknown: a payload may
-///   legitimately carry byte-exact frames of another WAL (audit RC16FA-01-R2-1). One group-commit frame may carry several separately answered proposals.
+///   (sector erasure, or length fields grown together over zero padding where no readable
+///   record prefix contradicts them), while its header keeps the expected epoch, `seq` and
+///   first index, it looks like a torn append. The same holds when its whole first 512-byte
+///   sector reads as zero, and then for any later frames within one frame cap of it (1 MiB
+///   in a v2 segment, up to 4 MiB in a large-frame one), because the in-flight write's
+///   extent is then unknown: a payload may legitimately carry byte-exact frames of another
+///   WAL (audit RC16FA-01-R2-1). One group-commit frame may carry several separately
+///   answered proposals. (A zero frame header over a first sector that still holds data,
+///   audit R3-1, and length fields contradicted by a readable record prefix, audit R3-2,
+///   are refused: no torn write leaves either.)
 /// * **Garbled in-flight sectors (refused, false alarm):** the torn rule assumes a cut write
 ///   leaves each sector either old (zero) or new. A device that persists a sector of the
 ///   in-flight write half-written or bit-flipped makes a genuine torn append look like
@@ -133,8 +139,12 @@ const _: () = assert!(core::mem::size_of::<InteriorDamage>() <= 24);
 /// A legacy (minor 0) newest segment, possible only on the first open over an rc16 ring and
 /// gone after that open's first activation, keeps the weaker rule: only a CRC-valid later
 /// frame of the same epoch proves damage, so a damaged run, a damaged `seq` or a garbled
-/// successor header can still be hidden there, and a corrupt `frame_len` on the stop frame
-/// can skip a real successor.
+/// successor header can still be hidden there. Its leftovers make "unwritten" unknowable,
+/// so when the stop has no credible current-epoch header (missing, a previous life's, or
+/// lengths its record prefixes contradict) the in-flight write is assumed to reach one
+/// frame cap (audit RC16FA-01-R3-3: a torn rc16 write whose header sector never landed must
+/// not be refused on the first upgrade), and any frame inside that window is not evidence:
+/// damage there with successors within one frame cap is hidden on that first open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InteriorDamage {
     /// Byte offset of the first invalid frame (where the chain scan stopped).
