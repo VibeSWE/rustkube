@@ -401,7 +401,7 @@ impl CompiledSchema {
             NodeContext {
                 is_root: options.crd_root,
                 in_value_validation: false,
-                parent_int_or_string: false,
+                int_or_string_pattern_branch: false,
                 allow_int_or_string_any_of: false,
                 depth: 0,
             },
@@ -561,7 +561,7 @@ const MAX_SCHEMA_DEPTH: usize = 128;
 struct NodeContext {
     is_root: bool,
     in_value_validation: bool,
-    parent_int_or_string: bool,
+    int_or_string_pattern_branch: bool,
     allow_int_or_string_any_of: bool,
     depth: usize,
 }
@@ -610,7 +610,7 @@ impl Compiler {
                 NodeContext {
                     is_root: false,
                     in_value_validation: ctx.in_value_validation,
-                    parent_int_or_string: false,
+                    int_or_string_pattern_branch: false,
                     allow_int_or_string_any_of: false,
                     depth: ctx.depth + 1,
                 },
@@ -719,7 +719,7 @@ impl Compiler {
                 NodeContext {
                     is_root: false,
                     in_value_validation: ctx.in_value_validation,
-                    parent_int_or_string: false,
+                    int_or_string_pattern_branch: false,
                     allow_int_or_string_any_of: false,
                     depth: ctx.depth + 1,
                 },
@@ -757,7 +757,7 @@ impl Compiler {
                     NodeContext {
                         is_root: false,
                         in_value_validation: ctx.in_value_validation,
-                        parent_int_or_string: false,
+                        int_or_string_pattern_branch: false,
                         allow_int_or_string_any_of: false,
                         depth: ctx.depth + 1,
                     },
@@ -960,17 +960,23 @@ impl Compiler {
         path: &str,
         ctx: NodeContext,
     ) -> Result<(SchemaSpan, SchemaSpan, SchemaSpan, Option<SchemaNodeId>), SchemaError> {
-        let all_of = self.compile_all_of(
-            &props.all_of,
-            path,
-            props.x_kubernetes_int_or_string && !ctx.in_value_validation,
-            ctx.depth,
-        )?;
-        let allow_ios_any_of = (props.x_kubernetes_int_or_string && !ctx.in_value_validation)
-            || ctx.allow_int_or_string_any_of;
-        let strict_ios_any_of = allow_ios_any_of && is_strict_int_or_string_any_of(&props.any_of);
+        // Upstream `validateStructuralInvariants` (`schema/validation.go`) skips
+        // the two int-or-string `anyOf` patterns on every structural node, with or
+        // without `x-kubernetes-int-or-string` and `type`: a direct `anyOf:
+        // [{type: integer}, {type: string}]`, and the same `anyOf` inside the
+        // FIRST `allOf` entry (which may carry further value validations).
+        let structural = !ctx.in_value_validation;
+        let skip_first_all_of_any_of = structural
+            && props
+                .all_of
+                .first()
+                .is_some_and(|first| is_int_or_string_any_of_pattern(&first.any_of));
+        let all_of =
+            self.compile_all_of(&props.all_of, path, skip_first_all_of_any_of, ctx.depth)?;
+        let skip_any_of = (structural || ctx.allow_int_or_string_any_of)
+            && is_int_or_string_any_of_pattern(&props.any_of);
         let any_of =
-            self.compile_combinator(&props.any_of, "anyOf", path, strict_ios_any_of, ctx.depth)?;
+            self.compile_combinator(&props.any_of, "anyOf", path, skip_any_of, ctx.depth)?;
         let one_of = self.compile_combinator(&props.one_of, "oneOf", path, false, ctx.depth)?;
         let not = match &props.not {
             Some(sub) => Some(self.compile_node(
@@ -979,7 +985,7 @@ impl Compiler {
                 NodeContext {
                     is_root: false,
                     in_value_validation: true,
-                    parent_int_or_string: false,
+                    int_or_string_pattern_branch: false,
                     allow_int_or_string_any_of: false,
                     depth: ctx.depth + 1,
                 },
@@ -993,7 +999,7 @@ impl Compiler {
         &mut self,
         subs: &[JsonSchemaProps],
         path: &str,
-        parent_int_or_string: bool,
+        skip_first_any_of: bool,
         depth: usize,
     ) -> Result<SchemaSpan, SchemaError> {
         if subs.is_empty() {
@@ -1003,14 +1009,14 @@ impl Compiler {
         let base = format_child_path(path, "allOf");
         for (i, sub) in subs.iter().enumerate() {
             let p = format!("{base}[{i}]");
-            let allow_ios_any_of = parent_int_or_string && is_int_or_string_allof_wrapper(sub);
+            let allow_ios_any_of = skip_first_any_of && i == 0;
             ids.push(self.compile_node(
                 sub,
                 &p,
                 NodeContext {
                     is_root: false,
                     in_value_validation: true,
-                    parent_int_or_string: false,
+                    int_or_string_pattern_branch: false,
                     allow_int_or_string_any_of: allow_ios_any_of,
                     depth: depth + 1,
                 },
@@ -1031,7 +1037,7 @@ impl Compiler {
         subs: &[JsonSchemaProps],
         name: &str,
         path: &str,
-        parent_int_or_string: bool,
+        int_or_string_pattern_branch: bool,
         depth: usize,
     ) -> Result<SchemaSpan, SchemaError> {
         if subs.is_empty() {
@@ -1047,7 +1053,7 @@ impl Compiler {
                 NodeContext {
                     is_root: false,
                     in_value_validation: true,
-                    parent_int_or_string,
+                    int_or_string_pattern_branch,
                     allow_int_or_string_any_of: false,
                     depth: depth + 1,
                 },
@@ -1113,8 +1119,13 @@ fn effective_default(default: &Option<DynDoc>) -> Option<&DynDoc> {
     default.as_ref().filter(|d| !d.root_ref().is_null())
 }
 
+/// `props` is exactly `{type: <expected>}`: upstream compares the branch with
+/// `reflect.DeepEqual` against `intOrStringAnyOf`, so any other keyword
+/// (including `title` / `description`) breaks the pattern.
 fn is_pure_type_only(props: &JsonSchemaProps, expected: &str) -> bool {
     props.schema_type.as_deref() == Some(expected)
+        && props.title.is_none()
+        && props.description.is_none()
         && props.format.is_none()
         && effective_default(&props.default).is_none()
         && !props.nullable
@@ -1149,48 +1160,13 @@ fn is_pure_type_only(props: &JsonSchemaProps, expected: &str) -> bool {
         && props.x_kubernetes_validations.is_empty()
 }
 
-fn is_strict_int_or_string_any_of(any_of: &[JsonSchemaProps]) -> bool {
+/// Upstream `intOrStringAnyOf`: exactly `[{type: integer}, {type: string}]`,
+/// in that order (`isIntOrStringAnyOfPattern` / `isIntOrStringAllOfPattern`).
+fn is_int_or_string_any_of_pattern(any_of: &[JsonSchemaProps]) -> bool {
     let [a, b] = any_of else {
         return false;
     };
-    (is_pure_type_only(a, "integer") && is_pure_type_only(b, "string"))
-        || (is_pure_type_only(a, "string") && is_pure_type_only(b, "integer"))
-}
-
-fn is_int_or_string_allof_wrapper(sub: &JsonSchemaProps) -> bool {
-    is_strict_int_or_string_any_of(&sub.any_of)
-        && sub.schema_type.is_none()
-        && sub.format.is_none()
-        && effective_default(&sub.default).is_none()
-        && !sub.nullable
-        && sub.required.is_empty()
-        && sub.properties.is_empty()
-        && sub.additional_properties.is_none()
-        && sub.items.is_none()
-        && sub.enum_values.is_empty()
-        && sub.minimum.is_none()
-        && sub.maximum.is_none()
-        && !sub.exclusive_minimum
-        && !sub.exclusive_maximum
-        && sub.multiple_of.is_none()
-        && sub.min_length.is_none()
-        && sub.max_length.is_none()
-        && sub.pattern.is_none()
-        && sub.min_items.is_none()
-        && sub.max_items.is_none()
-        && !sub.unique_items
-        && sub.min_properties.is_none()
-        && sub.max_properties.is_none()
-        && sub.all_of.is_empty()
-        && sub.one_of.is_empty()
-        && sub.not.is_none()
-        && sub.x_kubernetes_preserve_unknown_fields.is_none()
-        && !sub.x_kubernetes_embedded_resource
-        && !sub.x_kubernetes_int_or_string
-        && sub.x_kubernetes_list_type.is_none()
-        && sub.x_kubernetes_list_map_keys.is_empty()
-        && sub.x_kubernetes_map_type.is_none()
-        && sub.x_kubernetes_validations.is_empty()
+    is_pure_type_only(a, "integer") && is_pure_type_only(b, "string")
 }
 
 fn validate_node_combinators_complete(
@@ -1291,7 +1267,7 @@ fn parse_and_validate_type(
 
     if ctx.in_value_validation {
         if parsed.is_some()
-            && !(ctx.parent_int_or_string
+            && !(ctx.int_or_string_pattern_branch
                 && matches!(parsed, Some(SchemaType::Integer | SchemaType::String)))
         {
             return Err(schema_err(
@@ -1372,19 +1348,22 @@ fn validate_structural_rules(
         ));
     }
 
+    // Upstream `validateExtensions`: these are the only structural rules on
+    // `x-kubernetes-int-or-string` (a `type`, `properties` or `items` next to it
+    // is allowed; object writes then accept integer or string, F-320).
     if props.x_kubernetes_int_or_string {
-        if schema_type.is_some() {
+        if props.x_kubernetes_preserve_unknown_fields == Some(true) {
             return Err(schema_err(
                 SchemaErrorKind::StructuralViolation,
-                path,
-                "x-kubernetes-int-or-string must not also set `type`",
+                format_child_path(path, "x-kubernetes-preserve-unknown-fields"),
+                "x-kubernetes-preserve-unknown-fields must be false if x-kubernetes-int-or-string is true",
             ));
         }
-        if !props.properties.is_empty() || props.items.is_some() {
+        if props.x_kubernetes_embedded_resource {
             return Err(schema_err(
                 SchemaErrorKind::StructuralViolation,
-                path,
-                "x-kubernetes-int-or-string must not declare properties or items",
+                format_child_path(path, "x-kubernetes-embedded-resource"),
+                "x-kubernetes-embedded-resource must be false if x-kubernetes-int-or-string is true",
             ));
         }
     }
@@ -1622,9 +1601,10 @@ fn validate_list_map_keys(props: &JsonSchemaProps, path: &str) -> Result<(), Sch
                 format!("list-map-key {key:?} must not be nullable"),
             ));
         }
+        // A declared `type` decides (upstream rejects an `object` / `array`
+        // key even with int-or-string, F-320); an untyped key must be int-or-string.
         let key_type = key_prop.schema_type.as_deref().and_then(SchemaType::parse);
-        let scalar_ok =
-            key_prop.x_kubernetes_int_or_string || key_type.is_some_and(SchemaType::is_scalar);
+        let scalar_ok = key_type.map_or(key_prop.x_kubernetes_int_or_string, SchemaType::is_scalar);
         if !scalar_ok {
             return Err(schema_err(
                 SchemaErrorKind::StructuralViolation,

@@ -1173,4 +1173,110 @@ mod tests {
             r#"Unsupported value: "a\"b": supported values: "Great", "Down""#
         );
     }
+
+    /// F-320: `x-kubernetes-int-or-string` structural rules are exactly upstream
+    /// v1.37.3 `validateStructuralInvariants` / `validateExtensions`
+    /// (`pkg/apiserver/schema/validation.go`): `type`, `properties` and `items`
+    /// may sit next to it (external-snapshotter's VolumeSnapshot
+    /// `status.restoreSize` is `type: string` + int-or-string); the `anyOf`
+    /// pattern is `[{type: integer}, {type: string}]` in that order, directly or
+    /// in the first `allOf` entry only; writes accept integer or string.
+    #[test]
+    fn f320_int_or_string_structural_rules_match_upstream() {
+        fn wrap(p: &str) -> String {
+            format!(r#"{{"type":"object","properties":{{"p":{p}}}}}"#)
+        }
+        const INT: &str = r#"{"type":"integer"}"#;
+        const STR: &str = r#"{"type":"string"}"#;
+        let ios_pair = format!("[{INT},{STR}]");
+        let accept: Vec<(&str, String)> = vec![
+            (
+                "VolumeSnapshot restoreSize: type string + pattern",
+                r#"{"type":"string","pattern":"^[0-9]+([KMGTPE]i)?$","x-kubernetes-int-or-string":true}"#.to_owned(),
+            ),
+            ("type integer", r#"{"type":"integer","x-kubernetes-int-or-string":true}"#.to_owned()),
+            (
+                "type object with properties",
+                r#"{"type":"object","x-kubernetes-int-or-string":true,"properties":{"a":{"type":"string"}}}"#.to_owned(),
+            ),
+            (
+                "type array with items",
+                r#"{"type":"array","x-kubernetes-int-or-string":true,"items":{"type":"string"}}"#.to_owned(),
+            ),
+            ("nullable", r#"{"type":"string","nullable":true,"x-kubernetes-int-or-string":true}"#.to_owned()),
+            ("untyped anyOf pattern", format!(r#"{{"x-kubernetes-int-or-string":true,"anyOf":{ios_pair}}}"#)),
+            ("typed anyOf pattern", format!(r#"{{"type":"string","x-kubernetes-int-or-string":true,"anyOf":{ios_pair}}}"#)),
+            (
+                "allOf[0] pattern with more value validation",
+                format!(r#"{{"x-kubernetes-int-or-string":true,"allOf":[{{"anyOf":{ios_pair},"maxLength":5}},{{"minimum":1}}]}}"#),
+            ),
+            ("anyOf pattern without int-or-string", format!(r#"{{"type":"string","anyOf":{ios_pair}}}"#)),
+            (
+                "list-map key typed string with int-or-string",
+                r#"{"type":"array","x-kubernetes-list-type":"map","x-kubernetes-list-map-keys":["k"],"items":{"type":"object","required":["k"],"properties":{"k":{"type":"string","x-kubernetes-int-or-string":true}}}}"#.to_owned(),
+            ),
+        ];
+        for (label, p) in &accept {
+            if let Err(e) = CompiledSchema::from_json_str(&wrap(p)) {
+                panic!("upstream accepts {label:?}: {e}");
+            }
+        }
+        let reject: Vec<(&str, String)> = vec![
+            ("with preserve-unknown-fields", r#"{"x-kubernetes-int-or-string":true,"x-kubernetes-preserve-unknown-fields":true}"#.to_owned()),
+            ("typed, with preserve-unknown-fields", r#"{"type":"string","x-kubernetes-int-or-string":true,"x-kubernetes-preserve-unknown-fields":true}"#.to_owned()),
+            (
+                "with embedded-resource",
+                r#"{"type":"object","x-kubernetes-int-or-string":true,"x-kubernetes-embedded-resource":true,"x-kubernetes-preserve-unknown-fields":true}"#.to_owned(),
+            ),
+            ("anyOf string before integer", format!(r#"{{"x-kubernetes-int-or-string":true,"anyOf":[{STR},{INT}]}}"#)),
+            (
+                "anyOf branch with a description",
+                format!(r#"{{"x-kubernetes-int-or-string":true,"anyOf":[{{"type":"integer","description":"d"}},{STR}]}}"#),
+            ),
+            ("anyOf branch with a format", format!(r#"{{"x-kubernetes-int-or-string":true,"anyOf":[{{"type":"integer","format":"int32"}},{STR}]}}"#)),
+            ("pattern in allOf[1]", format!(r#"{{"x-kubernetes-int-or-string":true,"allOf":[{{"minimum":1}},{{"anyOf":{ios_pair}}}]}}"#)),
+            ("pattern nested in anyOf", format!(r#"{{"x-kubernetes-int-or-string":true,"anyOf":[{{"anyOf":{ios_pair}}}]}}"#)),
+            ("typed allOf branch", format!(r#"{{"x-kubernetes-int-or-string":true,"allOf":[{STR}]}}"#)),
+            ("int-or-string inside anyOf", r#"{"type":"string","anyOf":[{"x-kubernetes-int-or-string":true}]}"#.to_owned()),
+            ("type array without items", r#"{"type":"array","x-kubernetes-int-or-string":true}"#.to_owned()),
+            ("untyped, no int-or-string", r#"{"pattern":"^a"}"#.to_owned()),
+            (
+                "list-map key typed object with int-or-string",
+                r#"{"type":"array","x-kubernetes-list-type":"map","x-kubernetes-list-map-keys":["k"],"items":{"type":"object","required":["k"],"properties":{"k":{"type":"object","x-kubernetes-int-or-string":true}}}}"#.to_owned(),
+            ),
+        ];
+        for (label, p) in &reject {
+            let err = CompiledSchema::from_json_str(&wrap(p))
+                .expect_err(&format!("upstream rejects {label:?}"));
+            assert_eq!(
+                err.kind(),
+                SchemaErrorKind::StructuralViolation,
+                "{label}: {err}"
+            );
+        }
+
+        // Object writes: int-or-string wins over `type` (upstream
+        // `ConvertJSONSchemaPropsWithPostProcess` sets `type: [integer, string]`).
+        let restore = CompiledSchema::from_json_str(&wrap(&accept[0].1)).expect("compile");
+        let errs = |v: &str| {
+            restore.validate(&DynDoc::parse_str(&format!(r#"{{"p":{v}}}"#)).expect("doc"))
+        };
+        for ok in ["1073741824", r#""10Gi""#, r#""0""#] {
+            assert!(errs(ok).is_empty(), "{ok}: {:?}", errs(ok));
+        }
+        for bad in ["true", "1.5", "null", r#""10 GB""#, r#"{"a":"b"}"#, "[1]"] {
+            assert!(!errs(bad).is_empty(), "{bad} must be rejected");
+        }
+        let object = CompiledSchema::from_json_str(&wrap(&accept[2].1)).expect("compile");
+        let obj_errs = object.validate(&DynDoc::parse_str(r#"{"p":{"a":"x"}}"#).expect("doc"));
+        assert!(
+            !obj_errs.is_empty(),
+            "type object + int-or-string still rejects objects"
+        );
+        assert!(
+            object
+                .validate(&DynDoc::parse_str(r#"{"p":7}"#).expect("doc"))
+                .is_empty()
+        );
+    }
 }
