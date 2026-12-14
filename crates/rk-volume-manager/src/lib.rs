@@ -70,6 +70,7 @@ pub use state::{
     DesiredStateOfWorld, DesiredVolume, GlobalMountState, PodMountState, VolumeStatus,
 };
 pub use types::{
-    CoreVolume, CsiVolumeSpec, FsGroupPolicy, MountState, NodeExpansion, PayloadSpec, PodUid,
-    PodVolume, PodVolumes, UniqueVolumeName, VolumePlugin, VolumeSpec, classify_core_volume,
+    CoreVolume, CsiVolumeSpec, FsGroupChangePolicy, FsGroupPolicy, MountState, NodeExpansion,
+    PayloadSpec, PodUid, PodVolume, PodVolumes, UniqueVolumeName, VolumePlugin, VolumeSpec,
+    classify_core_volume,
 };

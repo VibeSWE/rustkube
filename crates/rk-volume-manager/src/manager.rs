@@ -1579,9 +1579,10 @@ async fn publish_csi<B: VolumeBackend>(
         .pod_volume_dir(pod, VolumePlugin::Csi, &mount.dir_name);
     let fs_group = spec.local_fs_group(mount.fs_group, mount_group);
     let read_only = spec.read_only;
+    let policy = mount.fs_group_change_policy;
     blocking(move || {
         if let Some(gid) = fs_group {
-            fsops::apply_fs_group_to_target(&s.root, &s.paths, &target, gid, read_only)?;
+            fsops::apply_fs_group_to_target(&s.root, &s.paths, &target, gid, read_only, policy)?;
         }
         fsops::set_journal_state(&dir, JournalState::Complete)
     })
@@ -2244,6 +2245,7 @@ mod expansion_tests {
             dir_name: "pv".to_owned(),
             spec: Arc::new(VolumeSpec::Csi(spec.clone())),
             fs_group: None,
+            fs_group_change_policy: crate::types::FsGroupChangePolicy::Always,
             pod_name: String::new(),
             pod_namespace: String::new(),
         };
@@ -2316,6 +2318,7 @@ mod expansion_tests {
             dir_name: "pv".to_owned(),
             spec: Arc::new(VolumeSpec::Csi(CsiVolumeSpec::default())),
             fs_group: None,
+            fs_group_change_policy: crate::types::FsGroupChangePolicy::Always,
             pod_name: String::new(),
             pod_namespace: String::new(),
         };
