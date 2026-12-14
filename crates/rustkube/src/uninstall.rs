@@ -341,7 +341,10 @@ fn stop_then_act(
     skip_unsafe_targets(&mut act, problems);
     guard_removals(layout, &act.steps, opts.keep_data).map_err(stopped)?;
     act.steps.retain(|s| !s.is_stop());
-    results.extend(exec::execute(&handles, layout, &act.steps, err, quiet));
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| stopped(format!("read /proc/self/mountinfo: {e}")))?;
+    let pins = handles.pin_plan(layout, &act.steps, &mountinfo);
+    results.extend(exec::execute(&handles, &pins, layout, &act.steps, err, quiet));
     let mut kept = pl.kept.clone();
     kept.extend(act.kept.into_iter().filter(|k| !pl.kept.contains(k)));
     let mut steps = stops;

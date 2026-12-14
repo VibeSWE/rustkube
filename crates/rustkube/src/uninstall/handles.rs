@@ -341,97 +341,6 @@ impl Handles {
         }
     }
 
-    /// `target`'s parent directory (through the handle) and its name; a
-    /// root's own parent is the one held since it was opened. `None`:
-    /// absent.
-    fn parent_of<'a>(
-        &'a self,
-        target: &'a Path,
-    ) -> Result<Option<(Parent<'a>, &'a OsStr)>, String> {
-        let (root, rel) = self.locate(target)?;
-        self.current(root)?;
-        let Some(name) = rel.file_name() else {
-            return Ok(match (&root.kind, &root.parent) {
-                (Kind::Missing, _) | (_, None) => None,
-                (_, Some(p)) => Some((Parent::Borrowed(p.as_fd()), root.name.as_os_str())),
-            });
-        };
-        let Kind::Dir(fd, _) = &root.kind else {
-            return Ok(None);
-        };
-        match open_dir(fd.as_fd(), rel.parent().unwrap_or(Path::new("")), strict()) {
-            Ok(d) => Ok(Some((Parent::Owned(d), name))),
-            Err(Errno::NOENT) => Ok(None),
-            Err(e) => Err(below(target, e)),
-        }
-    }
-
-    /// Removes `target` (a root or below one) and everything under it,
-    /// through the handles: a mount below it skips that subtree (reported,
-    /// never emptied); a symlink is removed, never followed.
-    ///
-    /// # Errors
-    /// A skipped subtree, a changed root, or a failed removal.
-    pub fn remove_tree(&self, target: &Path) -> Result<(), String> {
-        let mut skipped = Vec::new();
-        let (root, rel) = self.locate(target)?;
-        self.current(root)?;
-        if let (Kind::Dir(fd, _), true) = (&root.kind, rel.as_os_str().is_empty()) {
-            // The root: its contents through the held handle, then the
-            // root itself if it is still that directory.
-            remove_contents(fd.as_fd(), target, &mut skipped)?;
-            if skipped.is_empty() {
-                self.current(root)?;
-                if let Some(p) = &root.parent {
-                    rmdir(p.as_fd(), &root.name, target)?;
-                }
-            }
-        } else if let Some((parent, name)) = self.parent_of(target)? {
-            remove_entry(parent.fd(), name, target, &mut skipped)?;
-        }
-        if skipped.is_empty() {
-            return Ok(());
-        }
-        let names: Vec<String> = skipped.iter().map(|p| p.display().to_string()).collect();
-        Err(format!(
-            "kept (a mount point below {}, never emptied): {}",
-            target.display(),
-            names.join(", ")
-        ))
-    }
-
-    /// Removes the file (or symlink) `target` through its parent's handle.
-    ///
-    /// # Errors
-    /// As [`Self::remove_tree`], or `target` is a directory.
-    pub fn remove_file(&self, target: &Path) -> Result<(), String> {
-        let Some((parent, name)) = self.parent_of(target)? else {
-            return Ok(());
-        };
-        unlink(parent.fd(), name, target)
-    }
-
-    /// Removes the empty directory `target` (a cgroup) through its parent's
-    /// handle, retrying `EBUSY` for up to `within`.
-    ///
-    /// # Errors
-    /// As [`Self::remove_tree`], or still busy.
-    pub fn rmdir(&self, target: &Path, within: std::time::Duration) -> Result<(), String> {
-        let Some((parent, name)) = self.parent_of(target)? else {
-            return Ok(());
-        };
-        let deadline = std::time::Instant::now() + within;
-        loop {
-            match rustix::fs::unlinkat(parent.fd(), name, AtFlags::REMOVEDIR) {
-                Ok(()) | Err(Errno::NOENT) => return Ok(()),
-                Err(Errno::BUSY) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-                Err(e) => return Err(format!("rmdir {}: {e}", target.display())),
-            }
-        }
-    }
-
     /// Every directory at and below `root` (parents first, sorted), walked
     /// through the handle; a mount below it is not entered and goes to
     /// `skipped` with why.
@@ -440,37 +349,6 @@ impl Handles {
             Ok(Some(fd)) => walk_fd(fd.as_fd(), root, out, skipped),
             Ok(None) => {}
             Err(e) => skipped.push((root.to_path_buf(), e)),
-        }
-    }
-
-    /// Unmounts `target` (a mount point below a root, as planned): its
-    /// parent is resolved below the handle without symlinks (planned mounts
-    /// may stack), the mount point itself is not followed.
-    ///
-    /// # Errors
-    /// `target` is in no opened root, or the unmount failed.
-    pub fn unmount(&self, target: &Path) -> Result<(), String> {
-        use rustix::mount::{UnmountFlags, unmount};
-        let (root, rel) = self.locate_mounted(target)?;
-        self.current(root)?;
-        let (Kind::Dir(fd, _), Some(name)) = (&root.kind, rel.file_name()) else {
-            return Err(format!("{} is no mount below a root", target.display()));
-        };
-        let parent = rel.parent().unwrap_or(Path::new(""));
-        let pfd = match open_dir(
-            fd.as_fd(),
-            parent,
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-        ) {
-            Ok(p) => p,
-            Err(Errno::NOENT) => return Ok(()),
-            Err(e) => return Err(below(target, e)),
-        };
-        let through = fd_path(pfd.as_fd()).join(name);
-        match unmount(&through, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW) {
-            // EINVAL: no longer a mount point; ENOENT: gone.
-            Ok(()) | Err(Errno::INVAL | Errno::NOENT) => Ok(()),
-            Err(e) => Err(format!("umount {}: {e}", target.display())),
         }
     }
 
@@ -538,21 +416,6 @@ impl Handles {
             .max_by_key(|r| r.path.components().count())
             .and_then(|r| Some((r, target.strip_prefix(&r.path).ok()?)))
             .ok_or_else(|| format!("skipped: {} is below no opened root", target.display()))
-    }
-}
-
-/// A parent directory: a root's held parent, or one opened below a root.
-enum Parent<'a> {
-    Borrowed(BorrowedFd<'a>),
-    Owned(OwnedFd),
-}
-
-impl Parent<'_> {
-    fn fd(&self) -> BorrowedFd<'_> {
-        match self {
-            Self::Borrowed(fd) => *fd,
-            Self::Owned(fd) => fd.as_fd(),
-        }
     }
 }
 

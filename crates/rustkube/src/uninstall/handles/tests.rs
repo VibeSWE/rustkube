@@ -18,11 +18,12 @@ fn open(roots: &[&Path]) -> Handles {
     Handles::open(&roots, &mountinfo()).unwrap()
 }
 
-/// [`exec::execute`] (plan → [`crate::testhook`] `u5-plan-act` → act) of
-/// `steps` through `h`.
+/// [`exec::execute`] (plan → pins → [`crate::testhook`] `u5-plan-act` →
+/// act) of `steps` through `h`.
 fn act(h: &Handles, steps: &[Step]) -> Vec<Result<(), String>> {
     let mut sink = Vec::new();
-    exec::execute(h, &Layout::default(), steps, &mut sink, true)
+    let pins = h.pin_plan(&Layout::default(), steps, &mountinfo());
+    exec::execute(h, &pins, &Layout::default(), steps, &mut sink, true)
 }
 
 fn touch(p: &Path) {
@@ -70,7 +71,10 @@ fn a_tree_is_removed_through_its_handle_without_following_symlinks() {
     assert!(!root.exists());
     assert!(outside.join("keep").exists());
     // Missing tree: nothing to do.
-    assert_eq!(open(&[&root]).remove_tree(&root), Ok(()));
+    assert_eq!(
+        act(&open(&[&root]), &[Step::RemoveTree(root.clone())]),
+        [Ok(())]
+    );
 }
 
 /// A root that is a symlink, or lies under one, is never opened or acted
@@ -130,7 +134,8 @@ fn a_root_replaced_between_plan_and_act_is_skipped() {
 }
 
 /// A directory below a root swapped for a symlink after the plan: the
-/// link is removed, its target never followed.
+/// changed entry is skipped (R8, r9: never acted on), its target never
+/// followed; a path absent at plan has nothing to act on.
 #[test]
 fn a_symlink_swapped_in_below_a_root_is_never_followed() {
     let tmp = tempfile::tempdir().unwrap();
@@ -151,14 +156,15 @@ fn a_symlink_swapped_in_below_a_root_is_never_followed() {
         Step::RemoveTree(root.join("sub")),
     ];
     let r = act(&h, &steps);
-    let e = r.first().cloned().unwrap().unwrap_err();
-    assert!(
-        e.contains("a symlink (or a non-directory) at or above") && e.contains("never followed"),
-        "{e}"
-    );
-    assert_eq!(r.get(1), Some(&Ok(())));
+    assert_eq!(r.first(), Some(&Ok(())));
+    let e = r.get(1).cloned().unwrap().unwrap_err();
+    assert!(e.contains("skipped") && e.contains("since the plan"), "{e}");
     assert!(outside.join("keep").exists());
-    assert!(root.join("sub").symlink_metadata().is_err());
+    assert!(
+        root.join("sub")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_symlink())
+    );
 }
 
 #[test]
