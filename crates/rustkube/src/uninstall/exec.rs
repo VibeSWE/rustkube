@@ -155,13 +155,7 @@ pub fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
 /// force until logind restarts).
 pub fn remove_logind_dropin(f: &Path, bus: &Path) -> Result<(), String> {
     match std::fs::read_to_string(f) {
-        Ok(c) if rk_kubelet::logind::is_own_dropin(&c) => {}
-        Ok(_) => {
-            return Err(format!(
-                "{} is no longer RustKube's logind drop-in: left alone",
-                f.display()
-            ));
-        }
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("read {}: {e}: left alone", f.display())),
     }
