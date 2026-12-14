@@ -1055,8 +1055,9 @@ async fn lost_start_reply_still_probes_and_never_double_starts() {
 }
 
 /// The runtime is still unreachable right after the lost reply: the start
-/// error path cannot see the container running (and the runtime refuses to
-/// remove it), so the next sync confirms the start; liveness probes run.
+/// error path cannot see the container at all, so it removes nothing (F-340
+/// r3: only a confirmed never-started incarnation is removed) and the next
+/// sync confirms the start; liveness probes run.
 #[tokio::test(start_paused = true)]
 async fn lost_start_reply_during_runtime_outage_is_confirmed_by_the_next_sync() {
     let h = Harness::start().await;
@@ -1078,8 +1079,8 @@ async fn lost_start_reply_during_runtime_outage_is_confirmed_by_the_next_sync() 
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_single_start(&h, &uid, "app");
     assert!(
-        !h.ops_matching("remove_refused").is_empty(),
-        "{:?}",
+        h.ops_matching("remove").is_empty(),
+        "an unobserved start was cleaned up: {:?}",
         h.rt.op_names()
     );
     assert!(
