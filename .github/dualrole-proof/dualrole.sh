@@ -190,8 +190,11 @@ if [ "$AGENT_OK" = 1 ] || on "test -e /etc/systemd/system/rustkube-agent.service
     true")
   [ -z "$hits" ] && case_line dual_token_not_exposed PASS "token absent from units, systemctl show, every /proc/*/cmdline and the bootstrap kubeconfig body" \
     || case_line dual_token_not_exposed FAIL "token found: $(echo "$hits" | tr '\n' ' ')"
-  modes=$(on "stat -c '%n %a' /etc/rustkube/agent/join-token /etc/rustkube/agent/bootstrap-kubeconfig /etc/rustkube/agent/cluster-ca.crt 2>&1" | tr '\n' ' ')
-  [[ "$modes" == *"join-token 600 "*"bootstrap-kubeconfig 600 "*"cluster-ca.crt 644 "* ]] && case_line dual_agent_file_modes PASS "$modes" \
+  # the token file is whatever the bootstrap kubeconfig's tokenFile names (r2 references --token-file in place)
+  modes=$(on "TF=\$(sed -n 's/^ *tokenFile: *\"\\{0,1\\}\\([^\"]*\\)\"\\{0,1\\} *\$/\\1/p' /etc/rustkube/agent/bootstrap-kubeconfig | head -1); echo \"tokenFile=\$TF\"
+    stat -c '%n %a' \"\${TF:-/etc/rustkube/agent/join-token}\" /etc/rustkube/agent/bootstrap-kubeconfig /etc/rustkube/agent/cluster-ca.crt 2>&1" | tr '\n' ' ')
+  tfm=$(awk '{for (i=1;i<=NF;i++) if ($i ~ /^tokenFile=/) {t=substr($i,11); for (j=i+1;j<=NF;j++) if ($j==t) {print $(j+1); exit}}}' <<<"$modes")
+  [ "$tfm" = 600 ] && [[ "$modes" == *"bootstrap-kubeconfig 600 "*"cluster-ca.crt 644 "* ]] && case_line dual_agent_file_modes PASS "$modes" \
     || case_line dual_agent_file_modes FAIL "$modes"
 else case_line dual_token_not_exposed FAIL "no agent install to inspect"; case_line dual_agent_file_modes FAIL "no agent install to inspect"; fi
 voter_paths >"$W/voter-paths.after"; cp "$W/voter-paths.after" "$O/voter-paths.after.txt"
