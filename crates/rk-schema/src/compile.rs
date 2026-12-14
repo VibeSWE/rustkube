@@ -301,10 +301,6 @@ pub struct CompileOptions {
     pub scale: Option<ScaleSubresourceSpec>,
     /// Optional CRD `additionalPrinterColumns` to pre-compile.
     pub printer_columns: Vec<PrinterColumnSpec>,
-    /// Upstream `requirePrunedDefaults`: refuse a validated default that
-    /// pruning would change. An update lifts it when the old object already
-    /// carries such a default (`validation.go:1781-1797`).
-    pub require_pruned_defaults: bool,
 }
 
 /// Structural-rule ratcheting (F-320), like upstream's exemption of unchanged
@@ -356,7 +352,8 @@ pub enum SchemaAdmission {
     /// create (F-320 audit2 R5-3: upstream's CRD strategy runs
     /// `ValidateDefaults` on every structural version of an update,
     /// unchanged ones too; only the per-expression CEL cost is skipped for
-    /// them, `validation.go:221-249,958-969`).
+    /// them, `validation.go:221-249,958-969`), by
+    /// [`CompiledSchema::validate_defaults`].
     Unchanged,
     /// A persisted schema being served or migrated: load, refresh, watch and
     /// both migration directions. The legacy shapes are admitted and the
@@ -376,7 +373,10 @@ impl SchemaAdmission {
         !matches!(self, Self::Strict)
     }
 
-    /// Whether `default` values are validated against their schema.
+    /// Whether the caller must validate the `default` values
+    /// ([`CompiledSchema::validate_defaults`], upstream `ValidateDefaults`).
+    /// Compilation itself never does: it is upstream's `NewStructural` +
+    /// `ValidateStructural`.
     #[must_use]
     pub const fn validates_defaults(self) -> bool {
         !matches!(self, Self::Stored)
@@ -390,7 +390,6 @@ impl Default for CompileOptions {
             admission: SchemaAdmission::Strict,
             scale: None,
             printer_columns: Vec::new(),
-            require_pruned_defaults: true,
         }
     }
 }
@@ -479,7 +478,6 @@ impl CompiledSchema {
                 scale_paths,
                 printer_columns,
             },
-            default_checks: Vec::new(),
             stored: options.admission.legacy_shapes(),
         };
 
@@ -495,20 +493,6 @@ impl CompiledSchema {
             },
         )?;
         builder.schema.root = root;
-
-        // Validate every schema `default` against its own compiled subtree after arena assembly
-        // (on API admission only: see [`SchemaAdmission::Stored`]).
-        let checks = std::mem::take(&mut builder.default_checks);
-        let validate = options.admission.validates_defaults();
-        for (node_id, default_idx, path) in checks.into_iter().filter(|_| validate) {
-            builder.schema.validate_compiled_default(
-                node_id,
-                default_idx,
-                &path,
-                options.require_pruned_defaults,
-            )?;
-        }
-
         Ok(builder.schema)
     }
 
@@ -611,47 +595,6 @@ impl CompiledSchema {
     pub(crate) fn format_name(&self, sn: &SchemaNode) -> &str {
         sn.format_name.map_or("", |i| self.str_by_idx(i))
     }
-
-    fn validate_compiled_default(
-        &self,
-        node_id: SchemaNodeId,
-        default_idx: u32,
-        path: &str,
-        require_pruned: bool,
-    ) -> Result<(), SchemaError> {
-        let Some(default_doc) = self.defaults.get(default_idx as usize) else {
-            return Ok(());
-        };
-        // Enforce upstream `requirePrunedDefaults` (`defaulting/validation.go`):
-        // reject any schema default containing unknown fields that Pass 1 would prune.
-        let pruned = self.prune_doc_at(node_id, false, default_doc)?;
-        if require_pruned && !pruned.subtree_eq(pruned.root(), default_doc, default_doc.root()) {
-            return Err(schema_err(
-                SchemaErrorKind::InvalidDefault,
-                format_child_path(path, "default"),
-                "default value contains unknown fields that would be pruned",
-            ));
-        }
-        // Apply nested structural defaults (without pruning non-nullable nulls) to a
-        // working copy before validating against the compiled subtree.
-        let mut working = default_doc.clone();
-        let working_root = working.root();
-        crate::defaulting::apply_defaults_at(self, node_id, &mut working, working_root, false)?;
-        let errs = crate::validate::validate_at(self, node_id, &working, working.root());
-        if !errs.is_empty() {
-            let summary = errs
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(schema_err(
-                SchemaErrorKind::InvalidDefault,
-                format_child_path(path, "default"),
-                format!("default value does not satisfy schema: {summary}"),
-            ));
-        }
-        Ok(())
-    }
 }
 
 const MAX_SCHEMA_DEPTH: usize = 128;
@@ -667,7 +610,6 @@ struct NodeContext {
 
 struct Compiler {
     schema: CompiledSchema,
-    default_checks: Vec<(SchemaNodeId, u32, String)>,
     /// [`SchemaAdmission::Stored`]: keep rc16's legacy acceptance.
     stored: bool,
 }
@@ -724,7 +666,7 @@ impl Compiler {
             None => None,
         };
 
-        let default_idx = self.compile_default(props, node_id, path)?;
+        let default_idx = self.compile_default(props, path)?;
         let enum_span = self.compile_enums(&props.enum_values, path)?;
         let pattern_idx = self.compile_pattern(props.pattern.as_deref(), path)?;
         let numeric_idx = self.compile_numeric_bounds(props, path)?;
@@ -1048,7 +990,6 @@ impl Compiler {
     fn compile_default(
         &mut self,
         props: &JsonSchemaProps,
-        node_id: SchemaNodeId,
         path: &str,
     ) -> Result<Option<u32>, SchemaError> {
         let Some(def) = effective_default(&props.default) else {
@@ -1058,7 +999,6 @@ impl Compiler {
             schema_err(SchemaErrorKind::ArenaOverflow, path, "defaults table > u32")
         })?;
         self.schema.defaults.push(def.clone());
-        self.default_checks.push((node_id, idx, path.to_owned()));
         Ok(Some(idx))
     }
 

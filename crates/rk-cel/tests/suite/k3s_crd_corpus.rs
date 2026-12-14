@@ -1656,7 +1656,6 @@ fn run_offline_crd_corpus(corpus_dir: &Path) -> Result<CorpusValidationReport, S
                     admission: SchemaAdmission::Stored,
                     scale: scale_spec,
                     printer_columns: printer_cols,
-                    require_pruned_defaults: true,
                 };
                 let compiled_schema = match CompiledSchema::compile_with_options(&props, &opts) {
                     Ok(s) => s,

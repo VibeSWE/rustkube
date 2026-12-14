@@ -776,7 +776,7 @@ async fn f320_r5_u64_default_and_enum_edits_compile_alike_on_refresh_and_cold_lo
         reply
             .text
             .contains("spec.versions[0].schema.openAPIV3Schema")
-            && reply.text.contains("properties.p.default"),
+            && reply.text.contains("properties[p].default"),
         "{}",
         reply.text
     );

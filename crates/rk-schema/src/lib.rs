@@ -55,7 +55,7 @@ pub use compile::{
     CompileOptions, CompiledSchema, FormatKind, SchemaAdmission, SchemaNode, SchemaNodeId,
     SchemaType,
 };
-pub use defaulting_validation::{DefaultChecks, SchemaStep};
+pub use defaulting_validation::{DefaultChecks, SchemaOnly, SchemaStep};
 pub use error::{
     DecodeError, DiagnosticKind, ErrorList, FieldDiagnostic, SchemaError, SchemaErrorKind,
     ValidationError, ValidationErrorKind,
@@ -74,6 +74,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+    use rk_api_meta::validation::FieldPath;
     use rk_dyndoc::DynDoc;
 
     #[test]
@@ -111,14 +112,16 @@ mod tests {
             SchemaErrorKind::InvalidRegex
         );
 
-        // Non-conforming default rejected at compile time.
+        // A non-conforming default compiles (upstream `ValidateStructural`) and
+        // is refused by `validate_defaults` (upstream `ValidateDefaults`).
         let bad5 =
             r#"{"type":"object","properties":{"spec":{"type":"integer","minimum":5,"default":2}}}"#;
+        let errs = CompiledSchema::from_json_str(bad5)
+            .expect("defaults are not validated by compile")
+            .validate_defaults(&FieldPath::new("s"), true, &mut SchemaOnly, 1_000_000);
         assert_eq!(
-            CompiledSchema::from_json_str(bad5)
-                .expect_err("must reject invalid default")
-                .kind(),
-            SchemaErrorKind::InvalidDefault
+            errs.iter().map(|e| e.field.as_str()).collect::<Vec<_>>(),
+            ["s.properties[spec].default"]
         );
     }
 
@@ -213,7 +216,6 @@ mod tests {
                 json_path: r#".status.conditions[?(@.type=="Ready")].status"#.to_owned(),
                 priority: 0,
             }],
-            require_pruned_defaults: true,
         };
         let schema = CompiledSchema::compile_with_options(
             &JsonSchemaProps::from_json_str(
@@ -422,7 +424,7 @@ mod tests {
             DynDoc::parse_str(r#"{"keep":{"a":null},"m":{"b":{"x":null}},"spec":{}}"#).expect("p");
         assert_eq!(doc.to_canonical_json(), want.to_canonical_json());
 
-        // `requirePrunedDefaults`: default containing unknown fields MUST fail compile.
+        // `requirePrunedDefaults`: a default containing unknown fields is refused.
         let unpruned_default = r#"{
             "type": "object",
             "properties": {
@@ -433,11 +435,12 @@ mod tests {
                 }
             }
         }"#;
+        let errs = CompiledSchema::from_json_str(unpruned_default)
+            .expect("compile")
+            .validate_defaults(&FieldPath::new("s"), true, &mut SchemaOnly, 1_000_000);
         assert_eq!(
-            CompiledSchema::from_json_str(unpruned_default)
-                .expect_err("unpruned default must fail")
-                .kind(),
-            SchemaErrorKind::InvalidDefault
+            errs.iter().map(|e| e.detail.as_str()).collect::<Vec<_>>(),
+            ["must not have unknown fields"]
         );
     }
 
