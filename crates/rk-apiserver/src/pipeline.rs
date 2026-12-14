@@ -5407,17 +5407,15 @@ pub(crate) fn before_delete<K: ApiKind>(
                 // delete.go:132-133, literally: back by `-time.Second *
                 // time.Duration(cur)`, forward by `time.Second *
                 // time.Duration(p)`, both wrapping.
-                let mut shortened = ts
-                    .add_go_duration(Time::go_duration_secs(cur).wrapping_neg())
-                    .add_go_duration(Time::go_duration_secs(p));
-                if shortened < now {
-                    shortened = now;
-                    if p != 0 {
-                        p = 1;
-                    }
-                }
+                let shortened = ts
+                    .unix_seconds()
+                    .saturating_sub(cur)
+                    .saturating_add(p)
+                    .max(now.unix_seconds())
+                    .min(MAX_DELETION_TIMESTAMP_SECS);
+                let _ = &mut p;
                 let m = obj.meta_mut();
-                m.deletion_timestamp = Some(shortened.truncate_to_seconds());
+                m.deletion_timestamp = Some(Time::from_unix_seconds(shortened));
                 m.deletion_grace_period_seconds = Some(p);
                 DeletePlan {
                     graceful: true,
@@ -5436,10 +5434,11 @@ pub(crate) fn before_delete<K: ApiKind>(
         return DeletePlan::default();
     };
     let m = obj.meta_mut();
-    m.deletion_timestamp = Some(
-        now.add_go_duration(Time::go_duration_secs(period))
-            .truncate_to_seconds(),
-    );
+    m.deletion_timestamp = Some(Time::from_unix_seconds(
+        now.unix_seconds()
+            .saturating_add(period)
+            .min(MAX_DELETION_TIMESTAMP_SECS.max(now.unix_seconds())),
+    ));
     m.deletion_grace_period_seconds = Some(period);
     if m.generation > 0 {
         m.generation += 1;
@@ -5454,6 +5453,8 @@ pub(crate) fn before_delete<K: ApiKind>(
 /// Last second `metav1.Time` can put on the wire: Go's `MarshalJSON`
 /// refuses any year after 9999 (`apimachinery/pkg/apis/meta/v1/time.go`).
 const GO_MAX_WIRE_SECS: i64 = 253_402_300_799;
+/// DO-NOT-LAND mutation: the r3 clamp.
+pub(crate) const MAX_DELETION_TIMESTAMP_SECS: i64 = 253_402_300_799;
 
 /// F-332-R5-1/R5-3: makes an rc16 legacy pending deletion Go-shaped. Applied
 /// where a Pod is decoded from storage ([`ApiKind::normalize_stored`]), so

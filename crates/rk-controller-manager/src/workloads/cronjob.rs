@@ -67,6 +67,7 @@ pub const SCHEDULED_TIMESTAMP_ANNOTATION: &str = "batch.kubernetes.io/cronjob-sc
 const NEXT_SCHEDULE_DELTA_NANOS: i128 = 100_000_000;
 const TOO_CLOSE: &str = "time difference between two schedules is less than 1 second";
 /// Go `maxDuration` in whole seconds (`time.Duration` is `int64` nanoseconds).
+#[allow(dead_code)] // DO-NOT-LAND mutation
 const GO_MAX_DURATION_SECS: i64 = i64::MAX / 1_000_000_000;
 /// F-332: the most-recent-time walk gave up ([`MAX_WALK_STEPS`]).
 const TOO_MANY_STEPS: &str = "too many schedule times to walk to the most recent one";
@@ -229,7 +230,7 @@ pub(crate) fn most_recent_schedule_time(
     // `maxDuration` (~292 years); both the missed count (and so the
     // `Missed` label, utils.go:136,169-174) and `potentialEarliest`
     // (utils.go:147, whose `Duration` product then never wraps) are Go's.
-    let elapsed = now.secs.saturating_sub(t1).min(GO_MAX_DURATION_SECS);
+    let elapsed = now.secs.saturating_sub(t1);
     let missed = elapsed / between + 1;
     let potential_earliest = t1.saturating_add((missed - 2).saturating_mul(between));
     // utils.go:148-150, literally. robfig gives up five years ahead with

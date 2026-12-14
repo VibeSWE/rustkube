@@ -175,18 +175,6 @@ impl NodeShutdownConfig {
         // F-332: the budget (every group's grace, summed) is held as a logind
         // inhibitor delay and added to deadlines; an absurd one is refused
         // here instead of overflowing later.
-        let budget = if self.by_pod_priority.is_empty() {
-            self.grace_period
-        } else {
-            sum_graces(&self.by_pod_priority)
-        };
-        if budget > MAX_SHUTDOWN_BUDGET {
-            return Err(format!(
-                "shutdown grace budget {}s exceeds the {}s (365 days) maximum",
-                budget.as_secs(),
-                MAX_SHUTDOWN_BUDGET.as_secs()
-            ));
-        }
         if !self.by_pod_priority.is_empty() {
             if !self.grace_period.is_zero() || !self.grace_period_critical_pods.is_zero() {
                 return Err(

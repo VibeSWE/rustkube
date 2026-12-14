@@ -471,7 +471,9 @@ impl SpecSchedule {
     /// activation within five years).
     fn next(&self, secs: i64, local: &Location) -> Option<i64> {
         let loc = self.location.as_ref().unwrap_or(local);
-        debug_assert!((RFC3339_MIN_SECS..RFC3339_MAX_SECS).contains(&secs));
+        if !(RFC3339_MIN_SECS..RFC3339_MAX_SECS).contains(&secs) {
+            return None;
+        }
         // Start at the earliest possible time (the upcoming second).
         let mut t = secs + 1;
         let mut added = false;
@@ -564,9 +566,6 @@ impl Schedule {
     /// overflowing the civil calendar math or the `@every` addition.
     #[must_use]
     pub fn next(&self, secs: i64, nanos: u32, local: &Location) -> Option<i64> {
-        if !(RFC3339_MIN_SECS..RFC3339_MAX_SECS).contains(&secs) {
-            return None;
-        }
         match self {
             Self::Spec(s) => s.next(secs, local),
             // `t.Add(Delay - t.Nanosecond())`: the nanoseconds are dropped.

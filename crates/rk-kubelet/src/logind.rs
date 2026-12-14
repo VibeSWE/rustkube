@@ -365,7 +365,7 @@ impl LogindOptions {
     #[must_use]
     pub fn for_budget(total: Duration) -> Self {
         Self {
-            delay: total.saturating_add(STOP_RESERVE),
+            delay: total + STOP_RESERVE,
             who: "rustkube".to_owned(),
             why: "Terminating pods before the node shuts down".to_owned(),
             dropin_dir: PathBuf::from(DROPIN_DIR),
