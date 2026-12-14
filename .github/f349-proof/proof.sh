@@ -473,18 +473,23 @@ k -n "$NS" delete job f349r4j --wait=false >/dev/null 2>&1 || true
 # ------------------------------------------------------------------------------------------------ r5 (coordinator 2026-12-14)
 # [F349-R4-2] r5_r4_2_slow_failed_hook_event_{delete,shutdown}: a pod (grace 30) whose preStop writes a marker and exits 1
 #   at once, while every FailedPreStopHook Event CREATE is held 15 s by a validating admission webhook (python HTTPS on
-#   127.0.0.1, failurePolicy Ignore; other events pass at once). SIGTERM must come <= 3 s after the hook marker (upstream
+#   the runner's non-loopback IPv4, failurePolicy Ignore; other events pass at once). SIGTERM must come <= 3 s after the hook marker (upstream
 #   queues the warning, client-go record/event.go). Control: a hand-made FailedPreStopHook Event takes >= 12 s to create,
 #   and the webhook log shows a held request naming the pod; otherwise NOT_COVERED. delete = DELETE path; shutdown = the
 #   node-shutdown kill below.
 # [F349-R4-1] r5_r4_1_shutdown_retries_failed_kill_at_once: pod r41 (grace 5, preStop marker + exit 0) is DELETEd during a
 #   40 s runtime outage (its kill fails, the back-off grows); the runtime comes back and a graceful node shutdown is
-#   announced at once (root `busctl emit` of logind's PrepareForShutdown(true), which the kubelet accepts from a root
+#   announced at once (root dbus_emit.py of logind's PrepareForShutdown(true), which the kubelet accepts from a root
 #   sender; the server runs with --shutdown-grace-period 30s, critical 10s = a 20 s group): the hook (once) and SIGTERM
 #   come <= 3 s after the announcement and the pod is gone inside the 20 s group (NEG: the retry waits out the back-off).
 #   Node Ready=False "node is shutting down" within 10 s is the guard; otherwise NOT_COVERED (no logind / lock refused).
 # Runs last: after the drain the server stops its own runtime. PrepareForShutdown(false) cancels at the end.
-HOOK_PORT=18349; HOOK_LOG=$R/hook.log
+HOOK_PORT=18349; HOOK_LOG=$R/hook.log; DBUS_EMIT=$(cd "$(dirname "$0")" && pwd)/dbus_emit.py
+# r6: the apiserver never dials a loopback webhook (client.rs check_destination), so the hook listens on the runner's
+# primary non-loopback IPv4; PrepareForShutdown comes from dbus_emit.py, which stays connected so the kubelet's
+# GetConnectionUnixUser lookup of the sender succeeds (busctl emit disconnects at once and the signal is dropped)
+HOOK_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}')
+[ -n "$HOOK_IP" ] || HOOK_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 r5_pod() { # name grace hook-cmd
   k apply -f - >"$O/apply-$1.out" 2>&1 <<EOF || die "apply $1: $(tail -c 300 "$O/apply-$1.out")"
 apiVersion: v1
@@ -518,7 +523,7 @@ else
   log "[10] r5: slow FailedPreStopHook Event writes (webhook), then a graceful node shutdown during a failed-kill back-off"
   nodesh "rm -f $HP/r41-* $HP/r42d-* $HP/r42s-*" || true
   hok=yes
-  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=rkf349-hook" -addext "subjectAltName=IP:127.0.0.1" \
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=rkf349-hook" -addext "subjectAltName=IP:${HOOK_IP:-127.0.0.1}" \
     -keyout "$R/hook.key" -out "$R/hook.crt" >"$O/hook-cert.log" 2>&1 || hok=no
   cat >"$R/hook.py" <<'PYH'
 import json, ssl, sys, time
@@ -541,14 +546,14 @@ class H(BaseHTTPRequestHandler):
                            "response": {"uid": req.get("uid", ""), "allowed": True}}).encode()
         self.send_response(200); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
-srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+srv = ThreadingHTTPServer((sys.argv[5], port), H)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(crt, key)
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 srv.serve_forever()
 PYH
   : >"$HOOK_LOG"
   if [ "$hok" = yes ]; then
-    python3 -I "$R/hook.py" "$HOOK_PORT" "$R/hook.crt" "$R/hook.key" "$HOOK_LOG" >"$O/hook-server.log" 2>&1 & HOOK_PID=$!
+    python3 -I "$R/hook.py" "$HOOK_PORT" "$R/hook.crt" "$R/hook.key" "$HOOK_LOG" "$HOOK_IP" >"$O/hook-server.log" 2>&1 & HOOK_PID=$!
     sleep 1; CAB=$(base64 -w0 <"$R/hook.crt")
     k apply -f - >"$O/apply-hook.out" 2>&1 <<EOF || hok=no
 apiVersion: admissionregistration.k8s.io/v1
@@ -556,7 +561,7 @@ kind: ValidatingWebhookConfiguration
 metadata: {name: rkf349-slow-failed-hook-events}
 webhooks:
 - name: slow-events.rkf349.example.com
-  clientConfig: {url: "https://127.0.0.1:$HOOK_PORT/validate", caBundle: "$CAB"}
+  clientConfig: {url: "https://$HOOK_IP:$HOOK_PORT/validate", caBundle: "$CAB"}
   rules:
   - {operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [events]}
   - {operations: [CREATE], apiGroups: [events.k8s.io], apiVersions: [v1], resources: [events]}
@@ -565,19 +570,22 @@ webhooks:
   timeoutSeconds: 25
   admissionReviewVersions: [v1]
 EOF
-    sleep 3
-    t0=$(date +%s)
-    k create -f - >"$O/hook-control.out" 2>&1 <<EOF || true
+    sleep 3; hok=no
+    for try in 1 2 3; do   # r6: up to 3 controls 5 s apart (the configuration may take a moment to be picked up)
+      t0=$(date +%s)
+      k create -f - >>"$O/hook-control.out" 2>&1 <<EOF || true
 apiVersion: v1
 kind: Event
-metadata: {name: rkf349-control, namespace: $NS}
-involvedObject: {kind: Pod, namespace: $NS, name: rkf349-control}
+metadata: {name: rkf349-control-$try, namespace: $NS}
+involvedObject: {kind: Pod, namespace: $NS, name: rkf349-control-$try}
 reason: FailedPreStopHook
 message: control
 type: Warning
 EOF
-    HOOK_CTL=$(( $(date +%s) - t0 )); log "webhook control: a FailedPreStopHook Event create took ${HOOK_CTL} s; held lines $(held_for rkf349-control)"
-    [ "$HOOK_CTL" -ge 12 ] && [ "$(held_for rkf349-control)" -ge 1 ] || hok=no
+      HOOK_CTL=$(( $(date +%s) - t0 )); log "webhook control $try (hook at $HOOK_IP:$HOOK_PORT): a FailedPreStopHook Event create took ${HOOK_CTL} s; held lines $(held_for "rkf349-control-$try")"
+      [ "$HOOK_CTL" -ge 12 ] && [ "$(held_for "rkf349-control-$try")" -ge 1 ] && { hok=yes; break; }
+      sleep 5
+    done
   fi
   # R4-2, DELETE path
   r5_pod r42d 30 "date +%s >>/r/r42d-hook; exit 1"; running r42d; sleep 2
@@ -592,7 +600,7 @@ EOF
   sleep 40; a41=no; [ -n "$P41" ] && kill -0 "$P41" 2>/dev/null && a41=yes
   rt_up r41; sleep 1
   kf=$(grep -ciE 'kill.*(fail|error)|failed to kill|KillPod' "$O/rk.log" 2>/dev/null || true)
-  T_ANN=$(date +%s); busctl emit /org/freedesktop/login1 org.freedesktop.login1.Manager PrepareForShutdown b true >"$O/busctl.out" 2>&1 || log "busctl emit failed: $(cat "$O/busctl.out")"
+  T_ANN=$(date +%s); python3 -I "$DBUS_EMIT" /run/dbus/system_bus_socket true 15 >"$O/busctl.out" 2>&1 & EMIT_PID=$!
   sd=no; for _ in $(seq 1 20); do [ "$(k get node "$NODE" -o 'jsonpath={.status.conditions[?(@.type=="Ready")].message}' 2>/dev/null)" = "node is shutting down" ] && { sd=yes; break; }; sleep 0.5; done
   g41=$(wait_gone r41 60); sleep 15
   h41=$(cnt r41-hook); fh41=$(first r41-hook); s41=$(first r41-sigterm)
@@ -605,7 +613,8 @@ EOF
   if [ "$sd" != yes ]; then case_line r5_r4_2_slow_failed_hook_event_shutdown_info INFO "[F349-R4-2] NOT_COVERED: no node shutdown (see r5_r4_1)"
   elif [ "$hok" != yes ]; then case_line r5_r4_2_slow_failed_hook_event_shutdown_info INFO "[F349-R4-2] NOT_COVERED: the slow-event webhook could not be staged"
   else r42_judge r5_r4_2_slow_failed_hook_event_shutdown r42s; fi
-  busctl emit /org/freedesktop/login1 org.freedesktop.login1.Manager PrepareForShutdown b false >>"$O/busctl.out" 2>&1 || true
+  wait "$EMIT_PID" 2>/dev/null || log "dbus_emit (true) failed: $(cat "$O/busctl.out")"
+  python3 -I "$DBUS_EMIT" /run/dbus/system_bus_socket false 3 >>"$O/busctl.out" 2>&1 || true
   cp "$HOOK_LOG" "$O/hook.log" 2>/dev/null || true
   k delete validatingwebhookconfiguration rkf349-slow-failed-hook-events >/dev/null 2>&1 || true
   [ -n "${HOOK_PID:-}" ] && kill "$HOOK_PID" 2>/dev/null || true
