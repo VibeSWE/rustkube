@@ -196,8 +196,8 @@ struct Faults {
     updates: AtomicUsize,
     /// Create / update / patch attempts of any resource.
     writes: AtomicUsize,
-    /// Admin merge patches applied to the `Node` right before the next
-    /// `nodes/status` patches (after their `GET`: a genuine `409`).
+    /// Merge patches applied to the `Node` (as the node) right before the
+    /// next `nodes/status` patches (after their `GET`: a genuine `409`).
     node_races: Mutex<VecDeque<serde_json::Value>>,
     /// Fail every `nodes/status` patch with a transport error.
     node_outage: AtomicBool,
@@ -449,9 +449,11 @@ impl<C: RkClient> RkClient for Racing<C> {
                     return Err(ClientError::transport("simulated Node patch outage"));
                 }
                 if let Some(race) = self.faults.next_node_race() {
+                    // As the node itself (the loopback authorizes the
+                    // context identity): allowed labels / annotations.
                     self.inner
                         .patch_typed::<Kube<Node>>(
-                            &admin(),
+                            ctx,
                             NamespaceScope::Cluster,
                             &target.name,
                             PatchBody::merge_patch(race.to_string().into_bytes()),
