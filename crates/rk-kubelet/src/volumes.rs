@@ -1799,12 +1799,23 @@ pub async fn fetch_volume_sources<C: RkClient>(
 /// from a stale path (that would re-open, or create, the path): it
 /// waits, and the pod worker keeps its pinned root while it refreshes
 /// the independent projections ([`plan_independent_volumes`]).
+///
+/// A claim-specific read failure fails only that claim (it waits):
+/// the tokens and every other source are still fetched (rc17
+/// audit2 RC16FC-02-B; upstream's populator skips just that volume).
 fn commit_claim(
     out: &mut VolumeSources,
     prev: Option<&VolumeSources>,
     claim: String,
-    resolved: ClaimSource,
+    resolved: Result<ClaimSource>,
 ) {
+    let resolved = match resolved {
+        Ok(resolved) => resolved,
+        Err(e) => ClaimSource::Pending(format!(
+            "persistentvolumeclaim {claim} could not be read: {}",
+            e.detail()
+        )),
+    };
     let failed = matches!(
         resolved,
         ClaimSource::Pending(_) | ClaimSource::Unsupported(_)
@@ -1917,7 +1928,7 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             &mut driver_cache,
             &mut out,
         )
-        .await?;
+        .await;
         commit_claim(&mut out, prev, claim, resolved);
     }
     let used_vols = referenced_volume_names(pod);
