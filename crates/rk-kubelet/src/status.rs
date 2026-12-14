@@ -3734,4 +3734,67 @@ mod tests {
             Some("True")
         );
     }
+
+    /// F-330 r4 (R3-7): a readiness gate seeded `True` in the local
+    /// conditions but absent from the live object (a controller removed
+    /// it) is unsatisfied: the live merge's foreign snapshot, removals
+    /// included, decides local `Ready` (`status/generate.go:135-160`).
+    #[tokio::test]
+    async fn removed_readiness_gate_never_satisfies_local_ready() {
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::ManualClock::new(
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        ));
+        let api = crate::fake::FakeApiServer::new(Arc::clone(&clock));
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "gated".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.spec.node_name = "n1".to_owned();
+        pod.spec.containers = Some(vec![ctr("app")]);
+        pod.spec.readiness_gates = vec![v1::PodReadinessGate {
+            condition_type: "example.com/gate".to_owned(),
+        }];
+        let created = api.create(&pod).expect("create");
+        let uid = created.metadata.uid.clone();
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").expect("identity"));
+        let sm = StatusManager::new(Arc::new(api.clone()), ctx).with_clock(clock);
+        let status = v1::PodStatus {
+            phase: "Running".to_owned(),
+            conditions: vec![
+                condition("Initialized", true, "", ""),
+                condition("ContainersReady", false, "ContainersNotReady", "x"),
+                condition("Ready", false, "ContainersNotReady", "x"),
+                v1::PodCondition {
+                    type_: "example.com/gate".to_owned(),
+                    status: "True".to_owned(),
+                    ..v1::PodCondition::default()
+                },
+            ],
+            container_statuses: vec![v1::ContainerStatus {
+                name: "app".to_owned(),
+                container_id: "rustkube://k1-0".to_owned(),
+                started: Some(true),
+                ..v1::ContainerStatus::default()
+            }],
+            ..v1::PodStatus::default()
+        };
+        let obj = Arc::new(crate::api::Typed(created));
+        assert!(sm.set_pod_status(&obj, &status, false));
+        Box::pin(sm.publish(&uid)).await.expect("publish");
+        assert!(sm.set_container_readiness(&uid, "k1-0", true));
+        let (_, local) = sm.local_status(&uid).expect("local");
+        assert_eq!(
+            cond(&local, "ContainersReady").map(|c| c.status.as_str()),
+            Some("True")
+        );
+        let ready = cond(&local, "Ready").expect("Ready");
+        assert_eq!(
+            (ready.status.as_str(), ready.reason.as_str()),
+            ("False", "ReadinessGatesNotReady"),
+            "{local:?}"
+        );
+        assert!(
+            cond(&local, "example.com/gate").is_none(),
+            "the removal is the local view too: {local:?}"
+        );
+    }
 }
