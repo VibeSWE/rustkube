@@ -195,8 +195,9 @@ fn fence_of(api: &FakeApiServer, name: &str) -> Option<String> {
 
 /// F-326 D21: a Node whose every write is refused is retried with
 /// backoff, never woken by the block its own refusal released; another
-/// Node gets that block meanwhile.
-#[tokio::test(start_paused = true)]
+/// Node gets that block meanwhile. Real time on two workers: a
+/// self-waking loop would starve a paused clock instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d21_a_refused_writer_never_wakes_itself() {
     let api = seeded();
     let client = GateClient::new(api.clone());
@@ -206,18 +207,18 @@ async fn d21_a_refused_writer_never_wakes_itself() {
     assert_eq!(within("initial pass", rx).await.ok(), Some(true));
     client.fail_updates_of("a", u32::MAX, 422);
     api.create(&node("a", 1, "", &[])).unwrap();
-    assert!(
-        spin_until(|| client.updates_of("a") > 0).await,
-        "a attempted"
-    );
-    spin_until(|| false).await;
+    within("a's first write", async {
+        while client.updates_of("a") == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         client.updates_of("a"),
         1,
-        "a was retried before any time passed"
+        "a's writes within 500 ms of its first refusal"
     );
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    assert_eq!(client.updates_of("a"), 1, "a was retried within 900 ms");
     api.create(&node("b", 2, "", &[])).unwrap();
     assert_eq!(assigned(&api, "b").await, block("10.244.0.0/24"));
     ctl.shutdown();

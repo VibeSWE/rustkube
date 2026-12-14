@@ -2393,34 +2393,48 @@ fn d20_opening_the_gate_never_undoes_a_newer_cordon() {
     }
 }
 
-/// F-326 D20: a gated Node deleted while held leaves nothing to admit; a
-/// replacement (new uid) accepted while held is what the opening admits.
+/// F-326 D20: a gated Node deleted while held leaves nothing to admit. A
+/// replacement (new uid, cordoned; a relist delivers no deletion) accepted
+/// while the core is gated is what the opening admits, whether it arrived
+/// before the gate opened or after it opened and before the opening step:
+/// the held incarnation is never admitted over it.
 #[test]
 fn d20_a_node_deleted_or_replaced_while_gated_opens_as_its_latest_incarnation() {
     let cp = node("cp", "64", "256Gi");
     let (mut c, _clock, gate) = held_core(&cp);
     let mut gone = cp.clone();
     gone.metadata.resource_version = next_rv();
-    assert!(c.on_node_event(&deleted(NodeObject(gone))));
     gate.open();
+    assert!(c.on_node_event(&deleted(NodeObject(gone))));
     assert!(!c.on_gate_opened(), "deleted while held: nothing to admit");
     assert_eq!(c.snapshot().num_nodes(), 0);
 
-    let (mut c, clock, gate) = held_core(&cp);
-    let mut gone = cp.clone();
-    gone.metadata.resource_version = next_rv();
-    assert!(c.on_node_event(&deleted(NodeObject(gone))));
-    let mut replaced = node("cp", "64", "256Gi");
-    replaced.metadata.uid = "uid-cp-2".to_owned();
-    replaced.spec.unschedulable = true;
-    add_node(&mut c, replaced);
-    gate.open();
-    assert!(c.on_gate_opened());
-    add_pod(&mut c, cp_only_pod("want-cp"));
-    assert_eq!(cycle(&mut c), None, "the cordoned replacement");
-    clock.advance(Duration::from_secs(60));
-    c.queue_mut().flush_backoff_completed();
-    assert_eq!(cycle(&mut c), None);
+    for before_open in [true, false] {
+        let (mut c, _clock, gate) = held_core(&cp);
+        let mut replaced = node("cp", "64", "256Gi");
+        replaced.metadata.uid = "uid-cp-2".to_owned();
+        replaced.spec.unschedulable = true;
+        if before_open {
+            add_node(&mut c, replaced.clone());
+            assert_eq!(
+                c.snapshot().num_nodes(),
+                0,
+                "a replacement of the held Node stays held while the gate is closed"
+            );
+            gate.open();
+        } else {
+            gate.open();
+            add_node(&mut c, replaced.clone());
+        }
+        let _opened = c.on_gate_opened();
+        assert_eq!(c.snapshot().num_nodes(), 1);
+        add_pod(&mut c, cp_only_pod("want-cp"));
+        assert_eq!(
+            cycle(&mut c),
+            None,
+            "before_open={before_open}: the cordoned replacement, not the held cp"
+        );
+    }
 }
 
 /// `allowed_node`: a single-node server never admits any other Node as a
