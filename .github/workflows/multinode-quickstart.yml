@@ -153,8 +153,12 @@ jobs:
         if: env.RC_COMMIT != ''
         run: |
           set -euo pipefail
+          # GCC startup objects affect the release digest even with the same rustc.
+          RC_GCC=13.3.0-6ubuntu2~24.04.2
           sudo apt-get update -qq
-          sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          sudo apt-get install -y -qq protobuf-compiler "gcc-13=$RC_GCC" \
+            "gcc-13-x86-64-linux-gnu=$RC_GCC" "libgcc-13-dev=$RC_GCC"
+          dpkg-query -W gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev libc6-dev
           curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain "$RC_RUSTC"
           sudo -H /root/.cargo/bin/rustc -vV; gcc --version | head -1
 

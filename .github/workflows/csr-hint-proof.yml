@@ -64,7 +64,12 @@ jobs:
           set -euo pipefail
           git -c advice.detachedHead=false checkout -q --detach "$RC_COMMIT"
           [ "$(git rev-parse HEAD)" = "$RC_COMMIT" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]
-          sudo apt-get update -qq; sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          # GCC startup objects affect the release digest even with the same rustc.
+          RC_GCC=13.3.0-6ubuntu2~24.04.2
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler "gcc-13=$RC_GCC" \
+            "gcc-13-x86-64-linux-gnu=$RC_GCC" "libgcc-13-dev=$RC_GCC"
+          dpkg-query -W gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev libc6-dev
           curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain "$RC_RUSTC"
           sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
