@@ -268,6 +268,8 @@ mod deferred_bootstrap;
 mod dra_device_taints;
 mod dra_pdb;
 mod exit_criteria;
+// F-333: CRD `format` validation and `unrecognized format` warnings over HTTPS.
+mod f333_crd_formats;
 mod https_issuer_coredns;
 // F-029: impersonation denials over real HTTPS (policy 21).
 mod impersonation_negative;
