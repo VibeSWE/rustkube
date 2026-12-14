@@ -23,6 +23,8 @@ pub struct DesiredMount {
     pub spec: Arc<VolumeSpec>,
     /// `fsGroup`.
     pub fs_group: Option<u32>,
+    /// `fsGroupChangePolicy` of a kubelet-applied ownership change.
+    pub fs_group_change_policy: crate::types::FsGroupChangePolicy,
     /// Pod name (CSI `podInfoOnMount`).
     pub pod_name: String,
     /// Pod namespace.
@@ -116,6 +118,7 @@ impl DesiredStateOfWorld {
                     dir_name: v.spec.dir_name(&v.name).to_owned(),
                     spec: Arc::clone(&v.spec),
                     fs_group: pod.fs_group,
+                    fs_group_change_policy: pod.fs_group_change_policy,
                     pod_name: pod.name.clone(),
                     pod_namespace: pod.namespace.clone(),
                 },
