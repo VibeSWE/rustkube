@@ -189,11 +189,16 @@ Options:
                                (e.g. one kept by `migrate import`), once per agent key:
                                keep the agent's data dir across retries (`uninstall
                                --keep-data`). A lost key holds NAME until its claim
-                               expires (--kubelet-cert-ttl-secs + 5 min after approval,
-                               default ~24h). Sooner, once the old key is destroyed
-                               (its certificate stays valid until it expires): delete
-                               the issued CSR, then ConfigMap
-                               kube-system/rk-node-claim-<NAME>, and re-join
+                               expires: for a default first enrollment
+                               --kubelet-cert-ttl-secs + 5 min after approval (default
+                               ~24h); each renewal raises it to that cert's expiry.
+                               Check: kubectl -n kube-system get configmap
+                               rk-node-claim-<NAME> -o jsonpath='{.data.expiresAt}'.
+                               Sooner, once the old key is destroyed (its certificates
+                               stay valid until they expire): delete EVERY remaining
+                               issued kubelet client CSR for NAME (bootstrap and
+                               renewals; some may already be collected), then that
+                               ConfigMap, and re-join
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
