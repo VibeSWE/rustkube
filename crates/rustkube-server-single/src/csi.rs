@@ -944,7 +944,7 @@ impl NodeCsi {
         // RC16FC-01-B: a ready built-in driver is published in `CSINode` by
         // the node itself, independently of any provisioner.
         let sync = if local.driver().is_some() {
-            sync.with_builtin_driver()
+            sync.with_builtin_driver(crate::csi_node_sync::BuiltinDriverState::Ready)
         } else {
             sync
         };

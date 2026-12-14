@@ -304,6 +304,30 @@ pub fn ensure_builtin_driver(existing: &[CSINodeDriver], node: &str) -> Option<V
     Some(drivers)
 }
 
+/// DO NOT LAND (negative-control scaffold): the r4 names over the r3
+/// behaviour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuiltinDriverState {
+    /// Left alone.
+    #[default]
+    Unmanaged,
+    /// Ready.
+    Ready,
+    /// Disabled or failed to open.
+    Unavailable,
+}
+
+/// DO NOT LAND (negative-control scaffold).
+#[must_use]
+pub fn builtin_driver_entry(node: &str) -> CSINodeDriver {
+    CSINodeDriver {
+        name: rk_csi_local::DRIVER_NAME.to_owned(),
+        node_id: node.to_owned(),
+        topology_keys: None,
+        allocatable: None,
+    }
+}
+
 /// `Node` annotation mapping each registered CSI driver to its `nodeID`
 /// (a JSON object; upstream `annotationKeyNodeID`).
 pub const NODE_ID_ANNOTATION: &str = "csi.volume.kubernetes.io/nodeid";
@@ -823,12 +847,22 @@ where
     /// for this node: on a joined worker of a `--disable-agent` control
     /// plane none does. Converges to exactly the entry the server's
     /// provisioner writes for its own node, so both may run.
+    /// DO NOT LAND (negative-control scaffold): the r4 API over the r3
+    /// behaviour (`Unavailable` / `Unmanaged` leave the entry alone).
     #[must_use]
-    pub fn with_builtin_driver(self) -> Self {
-        self.inner
-            .builtin
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+    pub fn with_builtin_driver(self, state: BuiltinDriverState) -> Self {
+        if state == BuiltinDriverState::Ready {
+            self.inner
+                .builtin
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         self
+    }
+
+    /// DO NOT LAND (negative-control scaffold).
+    #[cfg(test)]
+    pub(crate) fn is_known(&self, name: &str) -> bool {
+        self.inner.known().contains(name)
     }
 
     /// The node name.
