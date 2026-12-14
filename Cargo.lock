@@ -1948,6 +1948,7 @@ dependencies = [
  "rk-api-storagemigration",
  "rk-authn",
  "rk-authz",
+ "rk-cel",
  "rk-client-api",
  "rk-controller-runtime",
  "rk-event-record",

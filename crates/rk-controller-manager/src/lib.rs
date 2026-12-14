@@ -104,6 +104,7 @@ pub mod storageversionmigrator;
 pub mod template_hash;
 pub mod util;
 pub mod vapstatus;
+pub mod vaptypecheck;
 pub mod workloads;
 
 pub use clusterroleaggregation::ClusterRoleAggregationController;
