@@ -234,16 +234,18 @@ pub fn generate_csr_with_extensions(
 }
 
 /// The DER X.509 `Name` of `common_name` (omitted when empty),
-/// `organizations` and the other standard `attributes`, in Go
-/// `pkix.Name.ToRDNSequence` order, e.g. for
-/// [`generate_csr_with_subject_der`].
+/// `organizations` and the other standard `attributes` exactly as Go
+/// `asn1.Marshal(pkix.Name.ToRDNSequence())` encodes it (one RDN per
+/// attribute grouping its values), e.g. for
+/// [`generate_csr_with_subject_der`]; a certificate signed from such a
+/// request with [`crate::LeafCertSpec::from_request`] carries these bytes.
 #[must_use]
 pub fn encode_subject_name(
     common_name: &str,
     organizations: &[String],
     attributes: &SubjectAttributes,
 ) -> Vec<u8> {
-    der::encode_name_full(common_name, organizations, attributes, None)
+    der::encode_name_go(common_name, organizations, attributes)
 }
 
 /// Generates an ECDSA P-256 key and a PKCS#10 request whose subject is the

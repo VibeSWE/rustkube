@@ -48,7 +48,7 @@ async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_ta
     )
     .await;
     let v = observed(&api(first), "rc17-ha-policy", 1).await;
-    assert!(v["status"]["typeChecking"].is_object(), "{v}");
+    assert!(v["status"].get("typeChecking").is_none(), "{v}");
     assert_eq!(status_writes(hs[first].audit(), "rc17-ha-policy"), 1);
 
     // Controller Lease moves; the new term observes the next generation.
@@ -59,7 +59,7 @@ async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_ta
         set_expression(&api(first), "rc17-ha-policy", "object.metadata.name != 'y'").await;
     assert_eq!(generation, 2);
     let v = observed(&api(first), "rc17-ha-policy", 2).await;
-    assert!(v["status"]["typeChecking"].is_object(), "{v}");
+    assert!(v["status"].get("typeChecking").is_none(), "{v}");
     assert_eq!(
         status_writes(hs[follower].audit(), "rc17-ha-policy"),
         before + 1,

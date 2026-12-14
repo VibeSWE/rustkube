@@ -245,10 +245,15 @@ pub(crate) fn encode_name_with_uid(
     )
 }
 
-/// One single-valued RDN whose value Go `encoding/asn1` would marshal for a
-/// `string`: `PrintableString` when every byte is printable, else
-/// `UTF8String`.
+/// One single-valued RDN holding [`encode_go_atv`].
 fn encode_go_string_rdn(oid: &[u8], value: &str) -> Vec<u8> {
+    encode_set(&encode_go_atv(oid, value))
+}
+
+/// One `AttributeTypeAndValue` whose value Go `encoding/asn1` would marshal
+/// for a `string`: `PrintableString` when every byte is printable, else
+/// `UTF8String`.
+fn encode_go_atv(oid: &[u8], value: &str) -> Vec<u8> {
     // Go `encoding/asn1.isPrintable` with asterisk and ampersand rejected
     // (`makeBody` for an untagged `string`).
     let printable = value.bytes().all(|b| {
@@ -268,8 +273,56 @@ fn encode_go_string_rdn(oid: &[u8], value: &str) -> Vec<u8> {
     let mut atv_body = Vec::with_capacity(oid_der.len() + val_der.len());
     atv_body.extend_from_slice(&oid_der);
     atv_body.extend_from_slice(&val_der);
-    encode_set(&encode_sequence(&atv_body))
+    encode_sequence(&atv_body)
 }
+
+/// Go `pkix.Name.appendRDNs` for one attribute: nothing for no values,
+/// else ONE multi-valued RDN holding every value, its `SET OF` elements in
+/// DER order (Go `encoding/asn1` `setEncoder`: sorted by encoded bytes).
+fn push_go_rdn(body: &mut Vec<u8>, oid: &[u8], values: &[String]) {
+    if values.is_empty() {
+        return;
+    }
+    let mut atvs: Vec<Vec<u8>> = values.iter().map(|v| encode_go_atv(oid, v)).collect();
+    atvs.sort_unstable();
+    body.extend_from_slice(&encode_set(&atvs.concat()));
+}
+
+/// Encodes an X.509 `Name` exactly as Go `asn1.Marshal(name.ToRDNSequence())`
+/// does for a `pkix.Name` decoded from a request (upstream `authority.Sign`
+/// copies `cr.Subject`): `C`, `ST`, `L`, `street`, `postalCode`, `O`, `OU`
+/// each as one RDN grouping all of that attribute's values (empty values
+/// included), then `CN` and `serialNumber` when non-empty; every value a
+/// Go `string` (`PrintableString` or `UTF8String`). Nothing else survives
+/// the `pkix.Name` round trip, so no `UID`.
+pub(crate) fn encode_name_go(
+    common_name: &str,
+    organizations: &[String],
+    attrs: &crate::csr::SubjectAttributes,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (oid, values) in [
+        (OID_COUNTRY, &attrs.country),
+        (OID_PROVINCE, &attrs.province),
+        (OID_LOCALITY, &attrs.locality),
+        (OID_STREET_ADDRESS, &attrs.street_address),
+        (OID_POSTAL_CODE, &attrs.postal_code),
+        (OID_ORGANIZATION, organizations),
+        (OID_ORGANIZATIONAL_UNIT, &attrs.organizational_unit),
+    ] {
+        push_go_rdn(&mut body, oid, values);
+    }
+    if !common_name.is_empty() {
+        body.extend_from_slice(&encode_go_string_rdn(OID_COMMON_NAME, common_name));
+    }
+    if let Some(serial) = attrs.serial_number.as_deref().filter(|s| !s.is_empty()) {
+        body.extend_from_slice(&encode_go_string_rdn(OID_SERIAL_NUMBER, serial));
+    }
+    encode_sequence(&body)
+}
+
+/// The DER of an empty X.509 `Name` (`SEQUENCE {}`): Go `emptyASN1Subject`.
+pub(crate) const EMPTY_NAME_DER: &[u8] = &[0x30, 0x00];
 
 /// Encodes an X.509 `Name` in Go `pkix.Name.ToRDNSequence` attribute order
 /// (`C`, `ST`, `L`, `street`, `postalCode`, `O`, `OU`, `CN`, `serialNumber`),
@@ -623,6 +676,7 @@ impl CertFlags {
     const HAS_CLIENT_AUTH_EKU: u8 = 1 << 3;
     const HAS_SERVER_AUTH_EKU: u8 = 1 << 4;
     const HAS_KEY_USAGE_EXTENSION: u8 = 1 << 5;
+    const SAN_CRITICAL: u8 = 1 << 6;
 
     pub(crate) const fn is_ca(self) -> bool {
         (self.0 & Self::IS_CA) != 0
@@ -641,6 +695,9 @@ impl CertFlags {
     }
     pub(crate) const fn has_server_auth_eku(self) -> bool {
         (self.0 & Self::HAS_SERVER_AUTH_EKU) != 0
+    }
+    pub(crate) const fn san_is_critical(self) -> bool {
+        (self.0 & Self::SAN_CRITICAL) != 0
     }
 }
 
@@ -737,6 +794,15 @@ impl ParsedCertificate {
     #[must_use]
     pub const fn has_server_auth_eku(&self) -> bool {
         self.flags.has_server_auth_eku()
+    }
+
+    /// `true` when the `subjectAltName` extension is marked critical (Go
+    /// `x509.CreateCertificate` does so exactly when the subject is empty,
+    /// RFC 5280 4.2.1.6).
+    #[inline]
+    #[must_use]
+    pub const fn san_is_critical(&self) -> bool {
+        self.flags.san_is_critical()
     }
 }
 
@@ -1123,8 +1189,9 @@ fn parse_extensions(
         let ext_seq = r.expect_tag(TAG_SEQUENCE)?;
         let mut er = DerReader::new(ext_seq);
         let oid = er.expect_tag(TAG_OID)?;
+        let mut critical = false;
         if er.peek_tag() == Some(TAG_BOOLEAN) {
-            let _crit = er.expect_tag(TAG_BOOLEAN)?;
+            critical = er.expect_tag(TAG_BOOLEAN)? != [0x00];
         }
         let val = er.expect_tag(TAG_OCTET_STRING)?;
         er.ensure_empty()?;
@@ -1134,6 +1201,9 @@ fn parse_extensions(
             OID_KEY_USAGE => parse_key_usage(val, flags, key_usage)?,
             OID_EXT_KEY_USAGE => parse_eku(val, flags)?,
             OID_SUBJECT_ALT_NAME => {
+                if critical {
+                    flags.0 |= CertFlags::SAN_CRITICAL;
+                }
                 parse_san(val, sans)?;
             }
             OID_SUBJECT_KEY_IDENTIFIER => {

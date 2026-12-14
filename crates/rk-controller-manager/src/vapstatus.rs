@@ -175,8 +175,8 @@ mod tests {
     }
 
     /// Upstream `reconcile`: only a generation ahead of the observed one is
-    /// written; the write advances `observedGeneration`, sets an (empty)
-    /// `typeChecking` and keeps `conditions`.
+    /// written; the write advances `observedGeneration` and keeps
+    /// `conditions`.
     #[test]
     fn writes_only_new_generations_and_keeps_conditions() {
         assert_eq!(status_to_write(&policy(3, 3)), None);
@@ -188,10 +188,47 @@ mod tests {
         });
         let s = status_to_write(&p).unwrap();
         assert_eq!(s.observed_generation, 4);
-        assert_eq!(s.type_checking.as_deref(), Some(&TypeChecking::default()));
         assert_eq!(s.conditions, p.status.conditions);
+        assert_eq!(
+            status_to_write(&policy(1, 0)).unwrap().observed_generation,
+            1
+        );
+    }
+
+    /// RC16FB-03-A: no type checking is performed, so the status never
+    /// claims it completed: `typeChecking` stays absent on every write, a
+    /// stale result of an earlier generation is dropped, and a stored empty
+    /// result (a completion claim nothing computed) is cleared even when the
+    /// generation is already observed.
+    #[test]
+    fn rc17_fb03a_never_claims_type_checking_completed() {
         let fresh = status_to_write(&policy(1, 0)).unwrap();
-        assert_eq!(fresh.observed_generation, 1);
-        assert!(fresh.type_checking.is_some());
+        assert_eq!(fresh.type_checking, None);
+
+        let mut stale = policy(2, 1);
+        stale.status.type_checking = Some(Box::new(TypeChecking {
+            expression_warnings: vec![rk_api_admissionregistration::ExpressionWarning {
+                field_ref: "spec.validations[0].expression".to_owned(),
+                warning: "an earlier generation's warning".to_owned(),
+            }],
+        }));
+        let s = status_to_write(&stale).unwrap();
+        assert_eq!((s.observed_generation, s.type_checking), (2, None));
+
+        let mut claimed = policy(3, 3);
+        claimed.status.conditions.push(Condition {
+            type_: "Ready".to_owned(),
+            ..Condition::default()
+        });
+        claimed.status.type_checking = Some(Box::new(TypeChecking::default()));
+        let s = status_to_write(&claimed).unwrap();
+        assert_eq!(s.observed_generation, 3);
+        assert_eq!(s.type_checking, None);
+        assert_eq!(s.conditions, claimed.status.conditions);
+        assert_eq!(
+            status_to_write(&policy(3, 3)),
+            None,
+            "nothing left to clear"
+        );
     }
 }

@@ -3396,7 +3396,8 @@ mod tests {
             organizational_unit: vec!["ops".to_owned(), "sre & on-call".to_owned()],
             serial_number: Some("42".to_owned()),
         };
-        let subject = rk_authn::encode_subject_name("alice", &["dev".to_owned()], &attrs);
+        let orgs = ["ops".to_owned(), "dev".to_owned()];
+        let subject = rk_authn::encode_subject_name("alice", &orgs, &attrs);
         let dns = vec!["alice.example.com".to_owned()];
         let emails = vec!["alice@example.com".to_owned()];
         let ips: Vec<std::net::IpAddr> =
@@ -3422,18 +3423,55 @@ mod tests {
             .unwrap()
             .remove(0);
         let cert = rk_authn::parse_certificate(&der).unwrap();
+        // Repeated values come back in Go's DER `SET OF` order, as upstream
+        // decodes them (`sre & on-call` is a `UTF8String`, sorting first).
         assert_eq!(cert.subject_cn.as_deref(), Some("alice"));
-        assert_eq!(cert.subject_orgs, vec!["dev".to_owned()]);
+        assert_eq!(cert.subject_orgs, ["dev", "ops"]);
         assert_eq!(
             rk_authn::parse_name_attributes(&cert.subject_der).unwrap(),
-            attrs
+            rk_authn::SubjectAttributes {
+                organizational_unit: vec!["sre & on-call".to_owned(), "ops".to_owned()],
+                ..attrs
+            }
         );
         assert_eq!(cert.subject_der, subject, "same Name encoding as requested");
+        assert!(!cert.san_is_critical(), "a subject names the holder");
         assert_eq!(cert.dns_names, dns);
         assert_eq!(cert.email_addresses, emails);
         assert_eq!(cert.ip_addresses, ips);
         assert_eq!(cert.uris, uris);
         assert!(cert.has_client_auth_eku() && !cert.is_ca());
+    }
+
+    /// RC16FB-01-F: a SAN-only request with an empty subject is signed with
+    /// an empty subject and a CRITICAL subjectAltName (Go
+    /// `buildCertExtensions`, RFC 5280 4.2.1.6).
+    #[test]
+    fn rc17_fb01f_san_only_request_gets_a_critical_san() {
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let uris = vec!["spiffe://cluster.local/ns/default/sa/bot".to_owned()];
+        let empty = rk_authn::encode_subject_name("", &[], &rk_authn::SubjectAttributes::default());
+        let c = client_request(
+            &empty,
+            &[rk_authn::subject_alt_name_extension_all(
+                &[],
+                &[],
+                &[],
+                &uris,
+            )],
+        );
+        let pem = match sign_request(&ca, &c, &CsrControllerConfig::default()) {
+            SignOutcome::Issued { pem, .. } => Some(pem),
+            _ => None,
+        }
+        .unwrap();
+        let der = rk_authn::decode_pem_all(&pem, "CERTIFICATE")
+            .unwrap()
+            .remove(0);
+        let cert = rk_authn::parse_certificate(&der).unwrap();
+        assert_eq!(cert.subject_der, [0x30, 0x00]);
+        assert_eq!(cert.uris, uris);
+        assert!(cert.san_is_critical());
     }
 
     /// RC16FB-01-D: a signing error that is not the request's fault (here

@@ -11,9 +11,12 @@
 //!   requested 48 h, its subject and every SAN, while an operator-denied
 //!   request stays unsigned.
 //! * RC16FB-03: the `validatingadmissionpolicy-status` controller advances
-//!   `status.observedGeneration` (with a `typeChecking` result) on the
-//!   policy's first and every later generation, as its own upstream
-//!   identity, and writes nothing once the generation is observed.
+//!   `status.observedGeneration` on the policy's first and every later
+//!   generation, as its own upstream identity, and writes nothing once the
+//!   generation is observed. It performs no type checking, so it never
+//!   claims completed type checking (`typeChecking` stays absent, also for
+//!   upstream's ill-typed deployment example), and it clears such a claim
+//!   left by an earlier build while keeping `conditions` (RC16FB-03-A).
 
 use serde_json::{Value, json};
 
@@ -230,6 +233,17 @@ pub(super) async fn check_authenticates(
 
 /// Creates policy `name` validating ConfigMap creates with `expression`.
 pub(super) async fn create_policy(api: &Api, name: &str, expression: &str) {
+    create_policy_for(api, name, ("", "v1", "configmaps"), expression).await;
+}
+
+/// Creates policy `name` validating creates of `(group, version, resource)`
+/// with `expression`.
+async fn create_policy_for(
+    api: &Api,
+    name: &str,
+    (group, version, resource): (&str, &str, &str),
+    expression: &str,
+) {
     let body = json!({
         "apiVersion": "admissionregistration.k8s.io/v1",
         "kind": "ValidatingAdmissionPolicy",
@@ -237,10 +251,10 @@ pub(super) async fn create_policy(api: &Api, name: &str, expression: &str) {
         "spec": {
             "failurePolicy": "Fail",
             "matchConstraints": {"resourceRules": [{
-                "apiGroups": [""],
-                "apiVersions": ["v1"],
+                "apiGroups": [group],
+                "apiVersions": [version],
                 "operations": ["CREATE"],
-                "resources": ["configmaps"],
+                "resources": [resource],
             }]},
             "validations": [{"expression": expression}],
         },
@@ -483,14 +497,23 @@ async fn rc16fb_03_vap_status_observes_every_generation() {
     let h = SingleNodeServer::start(cfg).await.unwrap();
     let api = Api::new(h.local_addr(), h.kubeconfig_path());
 
-    // Initial creation: generation 1 observed, with a typeChecking result.
-    create_policy(&api, "rc17-policy", "object.metadata.name != 'forbidden'").await;
+    // Upstream's `controller_test` deployment example: `int > string` is a
+    // type error upstream reports as an expression warning. No type check
+    // runs here, so generation 1 is observed WITHOUT a `typeChecking`
+    // (absent = not completed), never with an empty ("no warnings") one.
+    create_policy_for(
+        &api,
+        "rc17-policy",
+        ("apps", "v1", "deployments"),
+        "object.spec.replicas > '1'",
+    )
+    .await;
     let v = observed(&api, "rc17-policy", 1).await;
-    assert!(v["status"]["typeChecking"].is_object(), "{v}");
+    assert!(v["status"].get("typeChecking").is_none(), "{v}");
 
-    // Each edit is a new generation, observed in turn.
+    // Each edit (to valid expressions) is a new generation, observed in turn.
     for (i, expr) in [
-        "object.metadata.name != 'denied'",
+        "object.spec.replicas > 1",
         "object.metadata.name.size() < 64",
     ]
     .into_iter()
@@ -499,7 +522,7 @@ async fn rc16fb_03_vap_status_observes_every_generation() {
         let generation = set_expression(&api, "rc17-policy", expr).await;
         assert_eq!(generation, i64::try_from(i).unwrap() + 2);
         let v = observed(&api, "rc17-policy", generation).await;
-        assert!(v["status"]["typeChecking"].is_object(), "{v}");
+        assert!(v["status"].get("typeChecking").is_none(), "{v}");
     }
 
     // Written by the upstream controller identity, once per generation, and
@@ -508,5 +531,43 @@ async fn rc16fb_03_vap_status_observes_every_generation() {
     assert_eq!(writes, 3, "one status write per generation");
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(status_writes(h.audit(), "rc17-policy"), writes);
+
+    // A completion claim nothing computed (`typeChecking: {}`, as an earlier
+    // build stamped) is cleared; `conditions` and the observed generation
+    // are kept.
+    let (code, mut v) = api.get(&format!("{VAPS}/rc17-policy")).await;
+    assert_eq!(code, 200, "{v}");
+    v["status"]["typeChecking"] = json!({});
+    v["status"]["conditions"] = json!([{
+        "type": "Ready",
+        "status": "True",
+        "reason": "KeptByTheController",
+        "message": "conditions are not the controller's",
+        "lastTransitionTime": "2026-12-14T00:00:00Z",
+    }]);
+    let (code, put) = api
+        .write(
+            "PUT",
+            &format!("{VAPS}/rc17-policy/status"),
+            "application/json",
+            &v.to_string(),
+        )
+        .await;
+    assert_eq!(code, 200, "{put}");
+    let cleared = eventually(
+        "stale typeChecking claim cleared",
+        Duration::from_secs(20),
+        || async {
+            let (_, v) = api.get(&format!("{VAPS}/rc17-policy")).await;
+            v["status"].get("typeChecking").is_none().then_some(v)
+        },
+    )
+    .await;
+    assert_eq!(cleared["status"]["observedGeneration"], 3, "{cleared}");
+    assert_eq!(
+        cleared["status"]["conditions"][0]["reason"], "KeptByTheController",
+        "{cleared}"
+    );
+    assert_eq!(status_writes(h.audit(), "rc17-policy"), writes + 1);
     h.shutdown().await.unwrap();
 }

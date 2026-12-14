@@ -1626,4 +1626,104 @@ mod tests {
                 | KeyUsageBits::DECIPHER_ONLY
         );
     }
+
+    /// Go `asn1.Marshal(pkix.Name{C: [US], O: [ops dev ""], OU: [b-team
+    /// a&team], CN: alice, SerialNumber: 7}.ToRDNSequence())` (Go 1.27):
+    /// one RDN per attribute, its values sorted by encoded bytes
+    /// (`a&team` is a `UTF8String`, 0x0c, so it sorts first), the empty `O`
+    /// kept.
+    const GO_GROUPED_NAME_HEX: &str = "306c310b300906035504061302555331213007060355040a1300300a06\
+        0355040a1303646576300a060355040a13036f7073311e300d060355040b0c0661267465616d300d060355\
+        040b1306622d7465616d310e300c06035504031305616c696365310a30080603550405130137";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        let nibbles: Vec<u8> = s
+            .chars()
+            .map(|c| u8::try_from(c.to_digit(16).unwrap()).unwrap())
+            .collect();
+        nibbles
+            .chunks_exact(2)
+            .map(|p| (p[0] << 4) | p[1])
+            .collect()
+    }
+
+    /// Signs a request for `subject_der` (with `extensions`) the way the
+    /// `kube-apiserver-client` signer does and parses the certificate.
+    fn sign_request(subject_der: &[u8], extensions: &[Vec<u8>]) -> ParsedCertificate {
+        let clock = FixedClock::new(TEST_NOW);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("gen ca");
+        let g = crate::csr::generate_csr_with_subject_der(subject_der, extensions).unwrap();
+        let parsed = crate::csr::parse_csr_pem_first(g.csr_pem.as_bytes()).unwrap();
+        let spec = LeafCertSpec::from_request(&parsed);
+        let issued = ca.sign_spki(&spec, &parsed.spki_der, &clock).unwrap();
+        der::parse_certificate(&issued.cert_der).unwrap()
+    }
+
+    /// RC16FB-01-H: a request's repeated `O` / `OU` come out grouped as Go
+    /// `pkix.Name.ToRDNSequence` groups them, byte for byte, whether the
+    /// request already grouped them or put each value in its own RDN.
+    #[test]
+    fn rc17_fb01h_request_subject_is_reencoded_like_go() {
+        let go = unhex(GO_GROUPED_NAME_HEX);
+        let orgs = ["ops".to_owned(), "dev".to_owned(), String::new()];
+        let attrs = crate::csr::SubjectAttributes {
+            country: vec!["US".to_owned()],
+            organizational_unit: vec!["b-team".to_owned(), "a&team".to_owned()],
+            serial_number: Some("7".to_owned()),
+            ..crate::csr::SubjectAttributes::default()
+        };
+        assert_eq!(crate::csr::encode_subject_name("alice", &orgs, &attrs), go);
+
+        // The same values, one single-valued RDN each, in request order.
+        let mut ungrouped = Vec::new();
+        for (oid, value) in [
+            (der::OID_COUNTRY, "US"),
+            (der::OID_ORGANIZATION, "ops"),
+            (der::OID_ORGANIZATIONAL_UNIT, "b-team"),
+            (der::OID_ORGANIZATION, "dev"),
+            (der::OID_ORGANIZATION, ""),
+            (der::OID_ORGANIZATIONAL_UNIT, "a&team"),
+            (der::OID_COMMON_NAME, "alice"),
+            (der::OID_SERIAL_NUMBER, "7"),
+        ] {
+            let mut atv = der::encode_oid(oid);
+            atv.extend_from_slice(&der::encode_utf8_string(value));
+            ungrouped.extend_from_slice(&der::encode_set(&der::encode_sequence(&atv)));
+        }
+        let ungrouped = der::encode_sequence(&ungrouped);
+        assert_ne!(ungrouped, go);
+
+        for subject in [&go, &ungrouped] {
+            let cert = sign_request(subject, &[]);
+            assert_eq!(cert.subject_der, go);
+            assert_eq!(cert.subject_orgs, ["", "dev", "ops"]);
+        }
+    }
+
+    /// RC16FB-01-F: with an empty subject the SANs carry the whole identity
+    /// and are critical (RFC 5280 4.2.1.6, Go `buildCertExtensions`); the
+    /// `O`-only control keeps them non-critical.
+    #[test]
+    fn rc17_fb01f_san_is_critical_exactly_when_the_subject_is_empty() {
+        let san = crate::csr::subject_alt_name_extension_all(
+            &[],
+            &[],
+            &[],
+            &["spiffe://cluster.local/ns/rc17/sa/app".to_owned()],
+        );
+        let empty = sign_request(der::EMPTY_NAME_DER, core::slice::from_ref(&san));
+        assert_eq!(empty.subject_der, der::EMPTY_NAME_DER);
+        assert_eq!(empty.uris, ["spiffe://cluster.local/ns/rc17/sa/app"]);
+        assert!(empty.san_is_critical());
+
+        let o_only = crate::csr::encode_subject_name(
+            "",
+            &["rc17-team".to_owned()],
+            &crate::csr::SubjectAttributes::default(),
+        );
+        let control = sign_request(&o_only, &[san]);
+        assert_eq!(control.subject_der, o_only);
+        assert_eq!(control.subject_orgs, ["rc17-team"]);
+        assert!(!control.san_is_critical());
+    }
 }
