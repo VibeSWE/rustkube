@@ -8,7 +8,7 @@
 name: csr-vap-proof
 on:
   push:
-    branches: ["t3/csr-vap-proof-gha", "t3/csr-vap-proof-gha-r8"]
+    branches: ["t3/csr-vap-proof-gha", "t3/csr-vap-proof-gha-r8", "t3/csr-vap-proof-gha-r9"]
 permissions:
   contents: read
 concurrency:
@@ -35,6 +35,7 @@ jobs:
           . wf/.github/csr-vap-proof/params.env
           S=${{ matrix.side }}; S=${S^^}
           c=${S}_COMMIT; h=${S}_SHA256
+          if ! [[ "${!c}" =~ ^[0-9a-f]{40}$ ]]; then echo "params.env: ${S}_COMMIT '${!c}' is not a full sha"; exit 1; fi
           { echo "commit=${!c}"; echo "sha=${!h}"; echo "rustc=$RC_RUSTC"; echo "gcc=$RC_GCC"; } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:

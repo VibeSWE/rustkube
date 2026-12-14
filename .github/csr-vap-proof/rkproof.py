@@ -9,6 +9,14 @@
   mkcsr  <key.pem> <subject_hex> <out.csr> [ip:<addr> | uri:<uri> ...]
          a PKCS#10 request with the raw subject DER <subject_hex> and a SAN extensionRequest (IPs as given, an
          IPv4-mapped IPv6 address as 16 bytes).
+  ctrlcsr <audit.jsonl> <csr-name|*prefix> <since_ms> <until_ms>
+         JSON: the certificate-controller's requests on the CSR(s) in the window: successful GETs (re-reads, i.e.
+         reconcile passes), status writes (issuance or Failed) per name, deletes, and every request.
+  watchcerts <watch.json> <out-dir>   first status.certificate per CSR from `kubectl get csr -w --output-watch-events
+         -o json` -> <out-dir>/<name>.crt; prints the names.
+  name <attr>:<tag-hex>:<value-hex> ...   a raw subject Name (one RDN per attribute, in order) as hex; attr is
+         CN | O | OU | postalCode | serialNumber or a dotted OID; the value bytes go in verbatim (malformed on purpose).
+  bigcrd <group> <plural> <kind> <n-spec-props> <n-status-props>   a CRD JSON with that many schema properties.
   inspect <cert.pem>   JSON: subject/issuer hex, SAN value hex + critical, notBefore/notAfter unix.
   vapcases <dir>       policies/<name>.json + expected.json (upstream v1.37.3 TypeChecker warnings, as pinned by
                        the r8 head's rc17_csr_vap.rs) for the typeChecking cases.
@@ -230,6 +238,91 @@ def cmd_mkcsr(key, subject_hex, out, *sans):
     open(out, "w").write(der_to_pem(csr, "CERTIFICATE REQUEST"))
 
 
+ATTR_OIDS = {"CN": "2.5.4.3", "O": "2.5.4.10", "OU": "2.5.4.11", "postalCode": "2.5.4.17", "serialNumber": "2.5.4.5"}
+
+
+CSR_CTRL = "system:controller:certificate-controller"
+
+
+def cmd_ctrlcsr(audit, name, since_ms, until_ms):
+    since_ms, until_ms = int(since_ms), int(until_ms)
+    gets, status, deletes, alln = [], {}, {}, 0
+    try:
+        for line in open(audit, errors="replace"):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            rn = r.get("name") or ""
+            if r.get("resource") != "certificatesigningrequests" or (r.get("user") or {}).get("username") != CSR_CTRL:
+                continue
+            if not (rn.startswith(name[1:]) if name.startswith("*") else rn == name):
+                continue
+            ts = r.get("timestampUnixMs") or 0
+            if ts <= since_ms or ts >= until_ms:
+                continue
+            alln += 1
+            v, sr, c = r.get("verb"), r.get("subresource") or "", r.get("statusCode")
+            if v == "get" and c == 200 and not sr:
+                gets.append(ts)
+            elif v in ("update", "patch") and sr == "status" and c == 200:
+                status.setdefault(rn, []).append(ts)
+            elif v == "delete" and c == 200:
+                deletes.setdefault(rn, []).append(ts)
+    except OSError:
+        pass
+    gets.sort()
+    print(json.dumps({"n": alln, "gets": len(gets), "get_ms": gets, "span_ms": (gets[-1] - gets[0]) if gets else 0,
+                      "status_ms": status, "delete_ms": deletes}))
+
+
+def cmd_watchcerts(watch, outdir):
+    import base64
+    try:
+        text = open(watch, errors="replace").read()
+    except OSError:
+        text = ""
+    dec, i, seen = json.JSONDecoder(), 0, set()
+    while True:
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i >= len(text):
+            break
+        try:
+            ev, i = dec.raw_decode(text, i)
+        except ValueError:
+            break
+        o = ev.get("object") or {}
+        n = (o.get("metadata") or {}).get("name")
+        c = (o.get("status") or {}).get("certificate")
+        if n and c and n not in seen:
+            seen.add(n)
+            open(os.path.join(outdir, n + ".crt"), "wb").write(base64.b64decode(c))
+            print(n)
+
+
+def cmd_name(*specs):
+    rdns = b""
+    for sp in specs:
+        attr, tag, val = sp.split(":")
+        rdns += tlv(0x31, seq(oid(ATTR_OIDS.get(attr, attr)), tlv(int(tag, 16), bytes.fromhex(val))))
+    print(seq(rdns).hex())
+
+
+def cmd_bigcrd(group, plural, kind, n_spec, n_status):
+    spec = {f"p{i:05d}": {"type": "integer"} for i in range(int(n_spec))}
+    status = {f"s{i:05d}": {"type": "string"} for i in range(int(n_status))}
+    print(json.dumps({
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": f"{plural}.{group}"},
+        "spec": {"group": group, "scope": "Namespaced",
+                 "names": {"plural": plural, "singular": kind.lower(), "kind": kind},
+                 "versions": [{"name": "v1", "served": True, "storage": True, "schema": {"openAPIV3Schema": {
+                     "type": "object", "properties": {
+                         "spec": {"type": "object", "properties": spec},
+                         "status": {"type": "object", "properties": status}}}}}]}}))
+
+
 def cmd_inspect(path):
     c = cert_fields(pem_to_der(path, "CERTIFICATE"))
     san = c["exts"].get(oid("2.5.29.17").hex())
@@ -402,5 +495,6 @@ def cmd_csraudit(audit, name, since_ms, until_ms, exclude):
 if __name__ == "__main__":
     fn = {"mkca": cmd_mkca, "mkleaf": cmd_mkleaf, "mkcsr": cmd_mkcsr, "inspect": cmd_inspect,
           "vapcases": cmd_vapcases, "vapcheck": cmd_vapcheck, "vapcount": cmd_vapcount,
-          "csraudit": cmd_csraudit}[sys.argv[1]]
+          "csraudit": cmd_csraudit, "name": cmd_name, "bigcrd": cmd_bigcrd,
+          "ctrlcsr": cmd_ctrlcsr, "watchcerts": cmd_watchcerts}[sys.argv[1]]
     fn(*sys.argv[2:])

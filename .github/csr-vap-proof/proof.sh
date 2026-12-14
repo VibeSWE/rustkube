@@ -29,6 +29,13 @@
 #                       cert is issued at/after the CA's notAfter (issue time = notBefore + 300 s backdate), requests
 #                       approved after expiry are retried (controller re-reads in the audit log), a pending request
 #                       deleted mid-retry sees no further controller requests or log lines.
+# r9 cases (audit2 CHANGES REQUIRED on r8), on the same nv server:
+#   nv_r9_csr_malformed_*_rejected  a NEW request whose postalCode and/or OU is malformed (bad NumericString /
+#                       PrintableString / IA5String chars, control bytes, invalid UTF-8, odd BMPString, over the RFC 5280
+#                       upper bound, 4 KiB, BOOLEAN) is refused at create with a 4xx and never signed; every response
+#                       is in evidence.txt.
+#   nv_r9_vap_bigcrd_controller_responsive  a policy on a 6000-property CRD (5000 spec + 1000 status) type checks
+#                       while a clean policy still gets its status within 10 s and /readyz stays 200 under 2 s.
 # Cases that cannot be shown on a release binary are INFO with the reason.
 set -Euo pipefail
 B=$1; SIDE=$2; O=$3
@@ -378,10 +385,11 @@ ce_cases() { # short-lived CA server: RC16FB-01-J (no issue at/after CA expiry, 
   k create clusterrolebinding rk-ce-op --clusterrole=cluster-admin --serviceaccount=default:rk-ce-op >>"$O/proof.log" 2>&1
   local TOK; TOK=$(k create token rk-ce-op -n default --duration=2h 2>>"$O/proof.log")
   kubectl config --kubeconfig "$KC_TOK" set-credentials u --token="$TOK" >/dev/null
-  local ADMIN_USER SA_USER=system:serviceaccount:default:rk-ce-op
+  local ADMIN_USER
   ADMIN_USER=$(k auth whoami -o 'jsonpath={.status.userInfo.username}' 2>&1)
   log "$P whoami: admin=$ADMIN_USER mint=$(kubectl --kubeconfig "$KC_MINT" --request-timeout=10s auth whoami -o 'jsonpath={.status.userInfo.username}' 2>&1 | head -1) token=$(kubectl --kubeconfig "$KC_TOK" --request-timeout=10s auth whoami -o 'jsonpath={.status.userInfo.username}' 2>&1 | head -1)"
-  ck() { local f o; for f in "$KC_MINT" "$KC_TOK" "$KC"; do o=$(kubectl --kubeconfig "$f" --request-timeout=10s "$@" 2>&1) && { echo "$o"; return 0; }; done; echo "$o"; return 1; }
+  # r8 run: the re-issued admin cert gets 401 once the CA has expired (the token does not), so the token goes first.
+  ck() { local f o; for f in "$KC_TOK" "$KC_MINT" "$KC"; do o=$(kubectl --kubeconfig "$f" --request-timeout=10s "$@" 2>&1) && { echo "$o"; return 0; }; done; echo "$o"; return 1; }
   mkcsr_obj() { openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$d/$1.key" -out "$d/$1.csr" -subj "/CN=$1" 2>/dev/null
     cat >"$d/$1.yaml" <<YAML
 apiVersion: certificates.k8s.io/v1
@@ -393,6 +401,9 @@ spec:
   usages: [client auth, digital signature]
 YAML
     ck create -f "$d/$1.yaml"; }
+  # certificates are captured from a watch as they are issued: the CSR cleaner deletes a request once its (CA-clipped)
+  # certificate has expired, ~10 s after the CA's notAfter (r8 run), so reading the requests at the end sees nothing.
+  kubectl --kubeconfig "$KC_TOK" get csr -w --output-watch-events -o json >"$O/ce-csr-watch.json" 2>"$O/ce-csr-watch.err" & local CWPID=$!; PIDS+=("$CWPID")
   for i in $(seq -w 0 10) post del; do out=$(mkcsr_obj "rk-ce-$i"); log "$P create rk-ce-$i: $out"; done
   local lead=$(( CA_END - $(date +%s) ))
   log "$P setup done; CA notAfter $CA_END ($(date -u -d @"$CA_END" +%T)), $lead s left"
@@ -409,54 +420,179 @@ YAML
   local DEL_MS DEL_DONE_MS LOGOFF; DEL_MS=$(now_ms); LOGOFF=$(stat -c %s "$O/ce-rk.log")
   out=$(ck delete csr rk-ce-del --wait=true); DEL_DONE_MS=$(now_ms); log "$P delete rk-ce-del (pending signing): $out"
   sleep 25
-  local REUSE_MS REUSE_LOGOFF; REUSE_LOGOFF=$(stat -c %s "$O/ce-rk.log")
-  out=$(mkcsr_obj rk-ce-del); REUSE_MS=$(now_ms); log "$P recreate rk-ce-del: $out; approve: $(ck certificate approve rk-ce-del)"
+  local REUSE_MS REUSE_LOGOFF; REUSE_LOGOFF=$(stat -c %s "$O/ce-rk.log"); REUSE_MS=$(now_ms)
+  out=$(mkcsr_obj rk-ce-del); log "$P recreate rk-ce-del: $out; approve: $(ck certificate approve rk-ce-del)"
   sleep 10
   local END_MS; END_MS=$(now_ms)
   log "$P server alive after CA expiry: $(kill -0 "$CE_PID" 2>/dev/null && echo yes || echo NO)"
   # ---- J: certificates vs the CA's notAfter
-  local viol=() issued=() none=() lit=0 gc j
+  kill "$CWPID" 2>/dev/null; wait "$CWPID" 2>/dev/null
+  mkdir -p "$d/watched"; local wc; wc=$(py watchcerts "$O/ce-csr-watch.json" "$d/watched" | tr '\n' ' '); log "$P certificates seen on the watch: ${wc:-none}"
+  local ctl; ctl=$(py ctrlcsr "$AUDIT" '*rk-ce-' 0 "$END_MS"); echo "$ctl" | ev "$P certificate-controller requests on rk-ce-*"
+  local viol=() issued=() none=() lit=0 j cleaned
+  cleaned=$(echo "$ctl" | python3 -Ic 'import json,sys; print(len(json.load(sys.stdin)["delete_ms"]))')
   for i in $(seq -w 0 10) post; do
-    gc=$(ck get csr "rk-ce-$i" -o 'jsonpath={.status.certificate}' | grep -v '^error' ); local cond; cond=$(ck get csr "rk-ce-$i" -o 'jsonpath={range .status.conditions[*]}{.type}{" "}{end}')
+    local cond; cond=$(ck get csr "rk-ce-$i" -o 'jsonpath={range .status.conditions[*]}{.type}{" "}{end}' 2>&1 | grep -q NotFound && echo deleted-by-cleaner || ck get csr "rk-ce-$i" -o 'jsonpath={range .status.conditions[*]}{.type}{" "}{end}')
     local rel=n/a; [ -n "${APP_MS[$i]:-}" ] && rel=$(( ${APP_MS[$i]} - CA_END * 1000 ))
-    if [ -n "$gc" ] && echo "$gc" | base64 -d >"$d/rk-ce-$i.crt" 2>/dev/null && j=$(py inspect "$d/rk-ce-$i.crt" 2>/dev/null); then
+    local sw; sw=$(echo "$ctl" | python3 -Ic 'import json,sys; v=json.load(sys.stdin)["status_ms"].get(sys.argv[1]); print(v[0] if v else "")' "rk-ce-$i")
+    [ -n "$sw" ] && [ "$sw" -ge $(( CA_END * 1000 )) ] && viol+=("rk-ce-$i status write (issue/Failed) at CA+$(( sw - CA_END * 1000 )) ms")
+    if [ -s "$d/watched/rk-ce-$i.crt" ] && openssl x509 -inform DER -in "$d/watched/rk-ce-$i.crt" -out "$d/rk-ce-$i.crt" 2>/dev/null && j=$(py inspect "$d/rk-ce-$i.crt" 2>/dev/null); then
       local nb na; nb=$(echo "$j" | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["not_before"])'); na=$(echo "$j" | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["not_after"])')
       local at=$(( nb + 300 ))  # the signer backdates notBefore by 300 s
-      issued+=("$i(approve${rel}ms,issued@$(( at - CA_END ))s,notAfter$(( na - CA_END ))s)")
+      issued+=("$i(approve${rel}ms,status-write${sw:+@$(( sw - CA_END * 1000 ))ms},notBefore+300@$(( at - CA_END ))s,notAfter$(( na - CA_END ))s)")
       [ "$na" -ge "$CA_END" ] && lit=$((lit + 1))
       [ "$na" -gt "$CA_END" ] && viol+=("rk-ce-$i notAfter $na > CA $CA_END")
       [ "$at" -ge "$CA_END" ] && viol+=("rk-ce-$i issued at CA+$(( at - CA_END ))s (notBefore $nb + 300 s backdate)")
       [ "$rel" != n/a ] && [ "$rel" -ge 0 ] && viol+=("rk-ce-$i approved ${rel} ms after expiry yet issued")
       openssl x509 -in "$d/rk-ce-$i.crt" -noout -subject -dates 2>&1 | ev "$P rk-ce-$i cert"
-    else none+=("$i(approve${rel}ms${cond:+,$cond})"); fi
+    else none+=("$i(approve${rel}ms${cond:+,$cond}${sw:+,status-write@$(( sw - CA_END * 1000 ))ms})"); fi
   done
   log "$P issued: ${issued[*]:-none}; no cert: ${none[*]:-none}"
   if [ ${#issued[@]} -eq 0 ]; then case_line "${P}_csr_ca_expiry_never_issued_at_expiry" FAIL "no certificate at all, also for requests approved before expiry (signer inactive): no cert ${none[*]}"
   elif [ ${#viol[@]} -gt 0 ]; then case_line "${P}_csr_ca_expiry_never_issued_at_expiry" FAIL "${viol[*]}; issued ${issued[*]}"
-  else case_line "${P}_csr_ca_expiry_never_issued_at_expiry" PASS "every cert issued before CA notAfter (clipped to it: $lit with notAfter == CA notAfter, none later); approved at/after expiry: no cert. issued ${issued[*]}; no cert ${none[*]}"; fi
+  else case_line "${P}_csr_ca_expiry_never_issued_at_expiry" PASS "every cert issued before CA notAfter (clipped to it: $lit with notAfter == CA notAfter, none later; $cleaned later deleted by the CSR cleaner as expired); approved at/after expiry: no cert. issued ${issued[*]}; no cert ${none[*]}"; fi
   # ---- J: retries (no log line exists for a signing retry; the controller's re-reads of the request are audited)
-  local EXCL="$ADMIN_USER,$SA_USER" vis post_a logn
-  vis=$(py csraudit "$AUDIT" '*rk-ce-' 0 "$END_MS" "$EXCL" | python3 -Ic 'import json,sys; c=json.load(sys.stdin); print(c["gets"], json.dumps(c["groups"],separators=(",",":"))[:300])')
-  post_a=$(py csraudit "$AUDIT" rk-ce-post "$POST_MS" "$END_MS" "$EXCL"); echo "$post_a" | ev "$P rk-ce-post controller audit after approve"
+  # a signing retry = a certificate-controller re-read (GET 200) of the request; the approval itself triggers one
+  # pass, so a retry needs >= 4 re-reads spread over >= 3 s (backoff 200 ms, 400 ms, ...). The r8 run's rc16 side
+  # read the request once (plus an anonymous 401), which an earlier >= 2 threshold wrongly counted as retries.
+  local vis post_a logn
+  vis=$(echo "$ctl" | python3 -Ic 'import json,sys; c=json.load(sys.stdin); print(c["gets"], "controller GETs; status writes", json.dumps(c["status_ms"],separators=(",",":"))[:200])')
+  post_a=$(py ctrlcsr "$AUDIT" rk-ce-post "$POST_MS" "$END_MS"); echo "$post_a" | ev "$P rk-ce-post certificate-controller requests after approve"
   logn=$(grep -c 'rk-ce-post' "$O/ce-rk.log")
-  local pg pc; pg=$(echo "$post_a" | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["gets"])')
+  local pg pc ps; pg=$(echo "$post_a" | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["gets"])'); ps=$(echo "$post_a" | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["span_ms"])')
   pc=$(ck get csr rk-ce-post -o 'jsonpath={.status.certificate}{"|"}{range .status.conditions[*]}{.type}{" "}{end}')
   if [ "${vis%% *}" = 0 ]; then case_line "${P}_csr_ca_expiry_signing_retried" INFO "unobservable on a release binary: no controller GET of any rk-ce-* request in the audit log and no signing-retry log line (non-operator records: ${vis#* }); rk-ce-post cert|conditions=$pc"
-  elif [ "$pg" -ge 2 ] && [ "${pc%%|*}" = "" ] && ! echo "$pc" | grep -q Failed; then
+  elif [ "$pg" -ge 4 ] && [ "$ps" -ge 3000 ] && [ "${pc%%|*}" = "" ] && ! echo "$pc" | grep -q Failed; then
     case_line "${P}_csr_ca_expiry_signing_retried" PASS "approved at CA+3s: $pg controller re-reads in $(( (END_MS - POST_MS) / 1000 )) s ($(echo "$post_a" | python3 -Ic 'import json,sys; g=json.load(sys.stdin)["get_ms"]; print("gaps ms", [b-a for a,b in zip(g,g[1:])][:12])')), no certificate, no Failed (conditions: ${pc#*|}); server log lines naming it: $logn"
-  else local pcc=${pc%%|*}; case_line "${P}_csr_ca_expiry_signing_retried" FAIL "approved at CA+3s: controller re-reads=$pg, cert=${pcc:+present}, conditions=${pc#*|}, log lines=$logn"; fi
+  else local pcc=${pc%%|*}; case_line "${P}_csr_ca_expiry_signing_retried" FAIL "approved at CA+3s: controller re-reads=$pg over $ps ms (want >= 4 over >= 3000 ms), cert=${pcc:+present}, conditions=${pc#*|}, log lines=$logn"; fi
   # ---- L: deleted while pending signing
   local pre post2 pl
-  pre=$(py csraudit "$AUDIT" rk-ce-del "$DEL_APP_MS" "$DEL_MS" "$EXCL" | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["gets"])')
-  post2=$(py csraudit "$AUDIT" rk-ce-del $(( DEL_DONE_MS + 1000 )) "$REUSE_MS" "$EXCL"); echo "$post2" | ev "$P rk-ce-del non-operator audit after delete"
+  pre=$(py ctrlcsr "$AUDIT" rk-ce-del "$DEL_APP_MS" "$DEL_MS" | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["gets"])')
+  post2=$(py ctrlcsr "$AUDIT" rk-ce-del $(( DEL_DONE_MS + 1000 )) "$REUSE_MS"); echo "$post2" | ev "$P rk-ce-del certificate-controller requests after delete, before recreate"
+  local postw; postw=$(py ctrlcsr "$AUDIT" rk-ce-post $(( DEL_DONE_MS + 1000 )) "$REUSE_MS" | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["gets"])')
   pl=$(tail -c +$(( LOGOFF + 1 )) "$O/ce-rk.log" | head -c $(( REUSE_LOGOFF - LOGOFF )) | grep -c 'rk-ce-del')
-  local pn; pn=$(echo "$post2" | python3 -Ic 'import json,sys; c=json.load(sys.stdin); print(c["n"], json.dumps(c["groups"],separators=(",",":")))')
-  local reuse; reuse=$(py csraudit "$AUDIT" rk-ce-del "$REUSE_MS" "$END_MS" "$EXCL" | python3 -Ic 'import json,sys; c=json.load(sys.stdin); g=c["get_ms"]; print(f"first controller GET {g[0]-int(sys.argv[1])} ms after recreate, {len(g)} GETs in 10 s" if g else "no controller GET in 10 s")' "$REUSE_MS")
+  local pn; pn=$(echo "$post2" | python3 -Ic 'import json,sys; c=json.load(sys.stdin); print(c["n"], "requests, GET ms", c["get_ms"])')
+  local reuse; reuse=$(py ctrlcsr "$AUDIT" rk-ce-del "$REUSE_MS" "$END_MS" | python3 -Ic 'import json,sys; c=json.load(sys.stdin); g=c["get_ms"]; print(f"first controller GET {g[0]-int(sys.argv[1])} ms after recreate, gaps {[b-a for a,b in zip(g,g[1:])]}" if g else "no controller GET in 10 s")' "$REUSE_MS")
   if [ "${vis%% *}" = 0 ]; then case_line "${P}_csr_deleted_pending_no_retries" INFO "unobservable: controller requests not in the audit log; log lines after delete=$pl; name reuse: $reuse"
-  elif [ "$pre" -lt 2 ]; then case_line "${P}_csr_deleted_pending_no_retries" FAIL "precondition: only $pre signing retries (controller GETs) before the delete, so it was never pending signing; after delete: ${pn}, log lines $pl"
-  elif [ "${pn%% *}" = 0 ] && [ "$pl" = 0 ]; then case_line "${P}_csr_deleted_pending_no_retries" PASS "$pre retries before delete; 0 controller requests and 0 server log lines naming it in the 24 s after delete (+1 s grace); name reuse: $reuse"
+  elif [ "$pre" -lt 3 ]; then case_line "${P}_csr_deleted_pending_no_retries" FAIL "precondition: only $pre signing retries (controller GETs) before the delete, so it was never pending signing; after delete: ${pn}, log lines $pl"
+  elif [ "${pn%% *}" = 0 ] && [ "$pl" = 0 ]; then case_line "${P}_csr_deleted_pending_no_retries" PASS "$pre retries before delete; 0 controller requests and 0 server log lines naming it from delete+1 s to the recreate (rk-ce-post, still pending, was re-read $postw times in that window); name reuse: $reuse"
   else case_line "${P}_csr_deleted_pending_no_retries" FAIL "$pre retries before delete; after delete: controller requests ${pn}, server log lines $pl; name reuse: $reuse"; fi
-  log "$P all non-operator rk-ce-* GETs/groups: $vis"
+  log "$P certificate-controller on rk-ce-*: $vis"
+}
+
+# ---------------------------------------------------------------- r9 cases
+admin_creds() { # kubeconfig dir -> dir/{ca,crt,key}.pem, echoes the server URL
+  kubectl --kubeconfig "$1" config view --raw --minify -o 'jsonpath={.clusters[0].cluster.certificate-authority-data}' | base64 -d >"$2/ca.pem"
+  kubectl --kubeconfig "$1" config view --raw --minify -o 'jsonpath={.users[0].user.client-certificate-data}' | base64 -d >"$2/crt.pem"
+  kubectl --kubeconfig "$1" config view --raw --minify -o 'jsonpath={.users[0].user.client-key-data}' | base64 -d >"$2/key.pem"
+  kubectl --kubeconfig "$1" config view --minify -o 'jsonpath={.clusters[0].cluster.server}'; }
+csr_r9_malformed() { # prefix: a new CSR whose postalCode / OU is malformed is refused at create (4xx), never signed
+  local P=$1 d=$R/$1/csr9 SRVU; mkdir -p "$d"; SRVU=$(admin_creds "$KC" "$d")
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$d/k.pem" 2>/dev/null
+  local A41 A65 A4K; A41=$(printf '41%.0s' $(seq 1 41)); A65=$(printf '41%.0s' $(seq 1 65)); A4K=$(printf '41%.0s' $(seq 1 4096))
+  # shape -> tag:value-hex. Go x509.ParseCertificateRequest refuses: numeric_letters, printable_bad_char,
+  # printable_control, utf8_invalid, bmp_odd_len, ia5_nonascii. Go accepts (as of v1.37.3): utf8_control,
+  # overlong_ub (over the RFC 5280 upper bound: postalCode 40, OU 64), overlong_4k; Go skips: wrong_type_boolean.
+  local -A SHAPE=([numeric_letters]=12:3738613031 [printable_bad_char]=13:6f75402a78 [printable_control]=13:6162010763
+    [utf8_control]=0c:6162001b6364 [utf8_invalid]=0c:fffe41 [bmp_odd_len]=1e:004100 [ia5_nonascii]=16:618062
+    [overlong_4k]=0c:$A4K [wrong_type_boolean]=01:ff)
+  local names=(numeric_letters printable_bad_char printable_control utf8_control utf8_invalid bmp_odd_len ia5_nonascii overlong_ub overlong_4k wrong_type_boolean)
+  try_subject() { # label subject-hex -> echoes "<code>[,SIGNED]"
+    local lab=$1 n; n=rk9-bad-$(echo "$1" | tr '_A-Z' '-a-z' | cut -c1-50)
+    py mkcsr "$d/k.pem" "$2" "$d/$lab.csr" 2>>"$O/proof.log" || { echo "mkcsr-failed"; return; }
+    python3 -Ic 'import json,sys,base64; print(json.dumps({"apiVersion":"certificates.k8s.io/v1","kind":"CertificateSigningRequest","metadata":{"name":sys.argv[1]},"spec":{"request":base64.b64encode(open(sys.argv[2],"rb").read()).decode(),"signerName":"kubernetes.io/kube-apiserver-client","usages":["client auth","digital signature"]}}))' "$n" "$d/$lab.csr" >"$d/$lab.json"
+    local code; code=$(curl -sS -o "$d/$lab.resp" -w '%{http_code}' --cacert "$d/ca.pem" --cert "$d/crt.pem" --key "$d/key.pem" \
+      -H 'Content-Type: application/json' --data-binary @"$d/$lab.json" "$SRVU/apis/certificates.k8s.io/v1/certificatesigningrequests" 2>>"$O/proof.log")
+    { echo "subject $2" | cut -c1-200; echo "HTTP $code: $(head -c 400 "$d/$lab.resp")"; } | ev "$P r9 malformed $lab"
+    if [ "${code:0:1}" = 2 ]; then
+      k certificate approve "$n" >>"$O/proof.log" 2>&1; local t0=$SECONDS gc=
+      while [ $((SECONDS - t0)) -lt 15 ]; do gc=$(k get csr "$n" -o 'jsonpath={.status.certificate}' 2>/dev/null); [ -n "$gc" ] && break; sleep 1; done
+      echo "$code${gc:+,SIGNED}"
+    else echo "$code"; fi; }
+  local attr res out lab sh v code bad
+  for attr in postalCode OU; do
+    res=PASS; out=(); bad=0
+    for sh in "${names[@]}"; do
+      if [ "$sh" = overlong_ub ]; then v=0c:$([ "$attr" = OU ] && echo "$A65" || echo "$A41"); else v=${SHAPE[$sh]}; fi
+      lab=${attr}_$sh; code=$(try_subject "$lab" "$(py name CN:13:616c696365 "$attr:$v")")
+      out+=("$sh=$code"); case "$code" in 4??) ;; *) res=FAIL; bad=$((bad + 1));; esac
+    done
+    case_line "${P}_r9_csr_malformed_${attr,,}_rejected" "$res" "$( [ "$res" = FAIL ] && echo "$bad/${#names[@]} shapes not refused: ")${out[*]}"
+  done
+  # both attributes malformed in one subject
+  res=PASS; out=()
+  for sh in numeric_letters:printable_bad_char printable_control:utf8_invalid utf8_control:overlong_4k bmp_odd_len:wrong_type_boolean; do
+    local pv=${SHAPE[${sh%%:*}]} ov=${SHAPE[${sh#*:}]}
+    code=$(try_subject "both_${sh/:/_}" "$(py name CN:13:616c696365 "postalCode:$pv" "OU:$ov")")
+    out+=("postalCode=${sh%%:*}+OU=${sh#*:}=$code"); case "$code" in 4??) ;; *) res=FAIL;; esac
+  done
+  case_line "${P}_r9_csr_malformed_postalcode_and_ou_rejected" "$res" "${out[*]}"
+}
+
+vap_obs_ms() { # name timeout_s -> ms until observedGeneration == generation (echo "ms" or "timeout")
+  local t0; t0=$(now_ms); while :; do
+    local go; go=$(k get validatingadmissionpolicy "$1" -o 'jsonpath={.metadata.generation} {.status.observedGeneration}' 2>/dev/null)
+    local g=${go% *} o=${go#* }; [ -n "$g" ] && [ "$g" = "$o" ] && { echo $(( $(now_ms) - t0 )); return 0; }
+    [ $(( $(now_ms) - t0 )) -ge $(( $2 * 1000 )) ] && { echo timeout; return 1; }; sleep 0.2; done; }
+mk_clean_vap() { k create -f - >>"$O/proof.log" 2>&1 <<YAML
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: $1}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules: [{apiGroups: [apps], apiVersions: [v1], resources: [deployments], operations: [CREATE]}]
+  validations: [{expression: "object.spec.replicas > 1"}]
+YAML
+}
+vap_r9_bigcrd() { # prefix: the status controller stays responsive while type checking against a >= 5000-property CRD
+  local P=$1 d=$R/$1/vap9 SRVU; mkdir -p "$d"; SRVU=$(admin_creds "$KC" "$d")
+  local base; mk_clean_vap rk9-clean-a; base=$(vap_obs_ms rk9-clean-a 30); log "$P baseline clean VAP status latency: $base ms"
+  py bigcrd rc17.example.com bigs Big 5000 1000 >"$d/bigcrd.json"
+  local t0 crd_out; t0=$(now_ms); crd_out=$(k create -f "$d/bigcrd.json" 2>&1); log "$P big CRD ($(wc -c <"$d/bigcrd.json") B, 6000 props): $crd_out"
+  until k get --raw /openapi/v3/apis/rc17.example.com/v1 2>/dev/null | grep -q '\.Big"'; do
+    [ $(( $(now_ms) - t0 )) -ge 120000 ] && break; sleep 1; done
+  local served=$(( $(now_ms) - t0 )); log "$P big CRD schema served after $served ms"
+  ( end=$(( $(date +%s) + 45 )); while [ "$(date +%s)" -lt "$end" ]; do
+      curl -sS -o /dev/null -w '%{http_code} %{time_total}\n' --max-time 10 --cacert "$d/ca.pem" --cert "$d/crt.pem" --key "$d/key.pem" "$SRVU/readyz" 2>&1
+      sleep 0.25; done ) >"$O/$P-r9-readyz.txt" & local RPID=$!; PIDS+=("$RPID")
+  sleep 2
+  local vals; vals=$(python3 -Ic '
+import json
+v = [{"expression": f"object.spec.p{i:05d} > \x27x\x27"} for i in range(0, 5000, 250)]
+v += [{"expression": " + ".join(f"object.spec.p{i:05d}" for i in range(0, 5000, 100)) + " > \x27y\x27",
+       "messageExpression": "\x27sum \x27 + object.spec.p00001"}]
+v += [{"expression": "object.status.s00999 > 1"}, {"expression": "object.spec.nope > 1"}]
+print(json.dumps(v))')
+  python3 -Ic 'import json,sys; print(json.dumps({"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicy","metadata":{"name":"rk9-big"},"spec":{"failurePolicy":"Fail","matchConstraints":{"resourceRules":[{"apiGroups":["rc17.example.com"],"apiVersions":["v1"],"resources":["bigs"],"operations":["CREATE"]}]},"validations":json.loads(sys.argv[1])}}))' "$vals" >"$d/big-vap.json"
+  local tb; tb=$(now_ms); k create -f "$d/big-vap.json" >>"$O/proof.log" 2>&1 || log "$P create rk9-big failed"
+  mk_clean_vap rk9-clean-b; local cb; cb=$(vap_obs_ms rk9-clean-b 60)
+  # three more generations of the big policy back to back, then another clean policy
+  local g; for g in 1 2 3; do
+    k patch validatingadmissionpolicy rk9-big --type=json -p "[{\"op\":\"replace\",\"path\":\"/spec/validations/0/expression\",\"value\":\"object.spec.p0000$g > 'z$g'\"}]" >>"$O/proof.log" 2>&1; done
+  mk_clean_vap rk9-clean-c; local cc; cc=$(vap_obs_ms rk9-clean-c 60)
+  local bigms; bigms=$(vap_obs_ms rk9-big 120); bigms=$([ "$bigms" = timeout ] && echo timeout || echo $(( $(now_ms) - tb )))
+  local nw; nw=$(k get validatingadmissionpolicy rk9-big -o json 2>/dev/null | python3 -Ic 'import json,sys; v=json.load(sys.stdin); print(len(((v.get("status") or {}).get("typeChecking") or {}).get("expressionWarnings") or []), "warnings; gen", v["metadata"].get("generation"), "obs", (v.get("status") or {}).get("observedGeneration"))')
+  wait "$RPID" 2>/dev/null
+  local rz; rz=$(python3 -Ic '
+import sys
+codes, ts = {}, []
+for l in open(sys.argv[1]):
+    f = l.split()
+    if len(f) == 2:
+        codes[f[0]] = codes.get(f[0], 0) + 1
+        try: ts.append(float(f[1]))
+        except ValueError: pass
+ts.sort()
+q = lambda p: ts[min(len(ts) - 1, int(p * len(ts)))] * 1000 if ts else -1
+ok = ts and set(codes) == {"200"} and ts[-1] < 2.0
+print("OK" if ok else "BAD", f"n={len(ts)} codes={codes} p50={q(0.5):.0f}ms p99={q(0.99):.0f}ms max={(ts[-1] * 1000 if ts else -1):.0f}ms")' "$O/$P-r9-readyz.txt")
+  k get validatingadmissionpolicy rk9-big -o yaml 2>&1 | head -c 20000 | ev "$P rk9-big (first 20 kB)"
+  local res=PASS why=()
+  case "$cb" in timeout) res=FAIL; why+=("clean VAP during the big check: no status in 60 s");; *) [ "$cb" -le 10000 ] || res=FAIL;; esac
+  case "$cc" in timeout) res=FAIL; why+=("clean VAP after 3 more big generations: no status in 60 s");; *) [ "$cc" -le 10000 ] || res=FAIL;; esac
+  [ "${rz%% *}" = OK ] || { res=FAIL; why+=("/readyz not always 200 under 2 s"); }
+  case_line "${P}_r9_vap_bigcrd_controller_responsive" "$res" "${why[*]:+${why[*]}; }clean VAP status latency: baseline ${base} ms, during big check ${cb} ms, after 3 more big gens ${cc} ms (limit 10000); /readyz ${rz#* }; big CRD 6000 props served in ${served} ms; rk9-big observed after ${bigms} ms ($nw)"
 }
 
 # ================================================================ standalone
@@ -490,10 +626,13 @@ if wait_ready "$KC" "$NV_PID"; then
   mapfile -t NV_CAS < <(echo "$CA_KC"; find "$NV/data" -name 'ca*.crt' 2>/dev/null | sort)
   vap_r8_cases nv
   csr_r8_cases nv
+  csr_r9_malformed nv
+  vap_r9_bigcrd nv
 else
   log "nv server never ready"; tail -40 "$O/nv-rk.log" >&2
   for c in vap_typecheck_builtin_warning vap_typecheck_crd_warning vap_typecheck_message_expression_warning vap_typecheck_clean_empty \
-    vap_typecheck_unresolved_empty vap_recheck_once_per_generation csr_numeric_mapped_ip_issued csr_raw_go_subject_issued; do
+    vap_typecheck_unresolved_empty vap_recheck_once_per_generation csr_numeric_mapped_ip_issued csr_raw_go_subject_issued \
+    r9_csr_malformed_postalcode_rejected r9_csr_malformed_ou_rejected r9_csr_malformed_postalcode_and_ou_rejected r9_vap_bigcrd_controller_responsive; do
     case_line "nv_$c" FAIL "harness: nv server never ready"; done
 fi
 kill -TERM "$NV_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$NV_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$NV_PID" 2>/dev/null; wait "$NV_PID" 2>/dev/null
