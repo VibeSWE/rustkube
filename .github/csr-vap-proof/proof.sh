@@ -48,6 +48,15 @@
 #                       Failed, and certificate-controller re-reads (audit log) backing off from 200 ms, never > 10 in 10 s
 #   ha_csr_r9_ha_takeover_rewrites_no_status  SIGKILL the Raft leader: 25 s after the new leader, every CSR and VAP keeps
 #                       its resourceVersion and status (any rewrite fails)
+# r10 (audit2 r9 CHANGES REQUIRED):
+#   nv_csr_r10_malformed_oid_or_high_tag_next_to_valid_cn  valid CN + a malformed attribute-type OID (non-minimal /
+#                       truncated) or a high-tag-number value -> 422 each (Go oracle goparse.go when the runner has Go)
+#   st_csr_r10_malformed_oid_or_high_tag_stored_approved_never_signed  the same, stored + approved by rc16: never signed,
+#                       no Failed, one resourceVersion over 5 samples 20 s apart, >= 3 signer re-reads (audit log)
+#   nv_csr_r10_vap_huge_gvr_product_incomplete_warning  40 x 10 x 40 unresolvable GVRs: an "incomplete" warning
+#                       identical across two generations; a follow-up valid policy observed within 30 s
+#   nv_csr_r10_vap_many_typed_diagnostics_size_limit  400 bad long field refs: status written (obs == gen), marked
+#                       incomplete/truncated, no size error in the server log; fixing half reconciles at a new generation
 # Cases that cannot be shown on a release binary are INFO with the reason.
 set -Euo pipefail
 B=$1; SIDE=$2; O=$3; B16=${4:-$1}   # <rc16-bin-dir>: the writer of the stored malformed request (st case)
@@ -778,6 +787,144 @@ print("HOT" if hot else ("BACKOFF" if grows else ("FEW" if len(g) < 3 else "FLAT
   kill -TERM "$ps" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$ps" 2>/dev/null || break; sleep 1; done; kill -9 "$ps" 2>/dev/null; wait "$ps" 2>/dev/null
 }
 
+# ---------------------------------------------------------------- r10 cases (audit2 r9 CHANGES REQUIRED, coordinator 2026-12-14)
+# Reasoned Go expectation (encoding/asn1 as used by crypto/x509.ParseCertificateRequest):
+#   oid_nonminimal  attribute type 06 04 55 80 04 0a (a 0x80 pad octet in a sub-identifier): parseBase128Int refuses
+#                   ("integer is not minimally encoded") -> ParseCertificateRequest error -> REJECT
+#   oid_truncated   06 02 55 84 (the last octet keeps the continuation bit): "truncated base 128 integer" -> REJECT
+#   value_hightag   O value with the high-tag-number form 1f 81 00 (universal tag 128, minimally encoded): the
+#                   AttributeTypeAndValue.Value is `any`; an unknown universal tag leaves it nil (no error), and
+#                   FillFromRDNSequence skips non-string values -> ACCEPT, the attribute is dropped from the signed subject
+# The coordinator's spec counts 422 for every variant; where the Go oracle (goparse.go, run when the runner has Go)
+# disagrees, the case text says SPEC!=GO so the expectation can be ruled on.
+declare -A R10_SUBJ=([oid_nonminimal]="OID:CN=13:616c696365 RAWOID:06045580040a=13:78" [oid_truncated]="OID:CN=13:616c696365 RAWOID:06025584=13:78" [value_hightag]="OID:CN=13:616c696365 OID:O=1f8100:616263")
+declare -A R10_GOEXP=([oid_nonminimal]=REJECT [oid_truncated]=REJECT [value_hightag]=ACCEPT)
+R10_VARIANTS=(oid_nonminimal oid_truncated value_hightag)
+GOPARSE=
+go_oracle_build() { # -> sets GOPARSE when a Go toolchain exists on the runner (never downloads one)
+  local g; g=$(command -v go 2>/dev/null || ls -d /usr/local/go/bin/go /opt/hostedtoolcache/go/*/x64/bin/go 2>/dev/null | sort -V | tail -n 1)
+  [ -n "$g" ] && [ -x "$g" ] || { log "go oracle: no Go toolchain on this runner"; return 0; }
+  mkdir -p "$R/go/home" "$R/go/cache" "$R/go/path"
+  if HOME=$R/go/home GOCACHE=$R/go/cache GOPATH=$R/go/path GOTOOLCHAIN=local GOFLAGS='' GO111MODULE=auto "$g" build -o "$R/go/goparse" "$(dirname "$RKPY")/goparse.go" >>"$O/proof.log" 2>&1; then
+    GOPARSE=$R/go/goparse; log "go oracle: built with $("$g" version 2>&1)"; else log "go oracle: build failed with $g"; fi; }
+go_verdict() { # csr-file -> "ACCEPT <hex>|REJECT <err>|n/a"
+  [ -n "$GOPARSE" ] || { echo n/a; return; }; "$GOPARSE" "$1" 2>&1 | head -n 1 | cut -d' ' -f2- | cut -c1-200; }
+csr_r10_create() { # prefix: malformed OID / high-tag value next to a valid CN, created through the API
+  local P=$1 d=$R/$1/csr10 SRVU v code out=() res=PASS gv sub; mkdir -p "$d"; SRVU=$(admin_creds "$KC" "$d")
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$d/k.pem" 2>/dev/null
+  for v in "${R10_VARIANTS[@]}"; do
+    # shellcheck disable=SC2086  # the variant's parts are space-separated words by construction
+    sub=$(py rawname ${R10_SUBJ[$v]}); py mkcsr "$d/k.pem" "$sub" "$d/$v.csr" 2>>"$O/proof.log"
+    code=$(csr_post "$d" "rk10-$v" "$d/$v.csr"); gv=$(go_verdict "$d/$v.csr")
+    echo "subject $sub; HTTP $code: $(head -c 300 "$d/rk10-$v.resp"); go oracle: $gv (reasoned: ${R10_GOEXP[$v]})" | ev "$P r10 create $v"
+    local note=""; [ "$gv" != n/a ] && [ "${gv%% *}" != REJECT ] && note=",SPEC!=GO(go:${gv%% *})"
+    [ "$gv" = n/a ] && [ "${R10_GOEXP[$v]}" != REJECT ] && note=",SPEC!=GO(reasoned:${R10_GOEXP[$v]})"
+    out+=("$v=$code$note"); [ "$code" = 422 ] || res=FAIL
+    [ "${code:0:1}" = 2 ] && { k certificate deny "rk10-$v" >/dev/null 2>&1; k delete csr "rk10-$v" >/dev/null 2>&1; }
+  done
+  case_line "${P}_csr_r10_malformed_oid_or_high_tag_next_to_valid_cn" "$res" "valid CN plus a malformed RDN, create (want 422 each): ${out[*]}; go oracle $([ -n "$GOPARSE" ] && echo ran || echo 'n/a (no Go on the runner)')"
+}
+st10_case() { # rc16 stores + approves the r10 variants; this side's server reads them: never signed, rv stable over >= 3 retries
+  local d=$R/st10 KCS=$R/st10/admin.kubeconfig v code; mkdir -p "$d/c"
+  local cn=st_csr_r10_malformed_oid_or_high_tag_stored_approved_never_signed
+  "$B16/rustkube-server-single" server --single-node --fake-runtime --no-metrics --no-proxy --bind-addr 127.0.0.1:6447 \
+    --advertise-host 127.0.0.1 --node-name rkcsr-st10 --data-dir "$d/data" --kubeconfig "$KCS" >"$O/st10-rc16.log" 2>&1 & local p16=$!; PIDS+=("$p16")
+  if ! wait_ready "$KCS" "$p16"; then case_line "$cn" FAIL "harness: the rc16 writer server never ready"; kill -9 "$p16" 2>/dev/null; return; fi
+  KC=$KCS; local SRVU; SRVU=$(admin_creds "$KC" "$d/c")
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$d/c/k.pem" 2>/dev/null
+  local stored=() refused=()
+  for v in "${R10_VARIANTS[@]}"; do
+    # shellcheck disable=SC2086
+    py mkcsr "$d/c/k.pem" "$(py rawname ${R10_SUBJ[$v]})" "$d/c/$v.csr" 2>>"$O/proof.log"
+    code=$(csr_post "$d/c" "rk10s-$v" "$d/c/$v.csr")
+    if [ "${code:0:1}" = 2 ]; then k certificate approve "rk10s-$v" >>"$O/proof.log" 2>&1; stored+=("$v"); else refused+=("$v=$code"); fi
+  done
+  sleep 3
+  kill -TERM "$p16" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$p16" 2>/dev/null || break; sleep 1; done; kill -9 "$p16" 2>/dev/null; wait "$p16" 2>/dev/null
+  if [ ${#stored[@]} -eq 0 ]; then case_line "$cn" FAIL "setup: rc16 refused every variant at create (${refused[*]}): nothing stored to read"; return; fi
+  local AUD=$O/st10-audit.jsonl
+  "$B/rustkube-server-single" server --single-node --fake-runtime --no-metrics --no-proxy --bind-addr 127.0.0.1:6447 \
+    --advertise-host 127.0.0.1 --node-name rkcsr-st10 --data-dir "$d/data" --kubeconfig "$KCS" --audit-log "$AUD" >"$O/st10-rk.log" 2>&1 & local ps=$!; PIDS+=("$ps")
+  if ! wait_ready "$KCS" "$ps"; then case_line "$cn" FAIL "this side's server did not start on the rc16 data dir: $(tail -3 "$O/st10-rk.log" | tr '\n' ' ' | cut -c1-300)"; kill -9 "$ps" 2>/dev/null; return; fi
+  local t0 i; t0=$(now_ms); declare -A RVS
+  for i in 0 1 2 3 4; do
+    for v in "${stored[@]}"; do RVS[$v]+="$(k get csr "rk10s-$v" -o 'jsonpath={.metadata.resourceVersion}' 2>/dev/null) "; done
+    [ "$i" -lt 4 ] && sleep 20
+  done
+  local t1 res=PASS out=(); t1=$(now_ms)
+  for v in "${stored[@]}"; do
+    local st g u; st=$(k get csr "rk10s-$v" -o 'jsonpath=cert={.status.certificate} conds={range .status.conditions[*]}{.type}{","}{end}' 2>&1 | cut -c1-160)
+    g=$(py ctrlcsr "$AUD" "rk10s-$v" "$t0" "$t1" | python3 -Ic 'import json,sys; c=json.load(sys.stdin); print(c["gets"])')
+    u=$(echo "${RVS[$v]}" | tr ' ' '\n' | sed '/^$/d' | sort -u | wc -l)
+    local cert=${st#cert=}; cert=${cert%% conds=*}
+    out+=("$v(rv samples ${RVS[$v]% }: $u distinct; controller re-reads $g; ${st#* })")
+    { [ -z "$cert" ] && [[ "$st" != *Failed* ]] && [ "$u" = 1 ] && [ "$g" -ge 3 ]; } || res=FAIL
+  done
+  case_line "$cn" "$res" "rc16 stored+approved ${stored[*]}${refused[*]:+ (rc16 refused ${refused[*]})}; 80 s on this side, rv sampled every 20 s (want no certificate, no Failed, one resourceVersion, >= 3 signer re-reads): ${out[*]}"
+  kill -TERM "$ps" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$ps" 2>/dev/null || break; sleep 1; done; kill -9 "$ps" 2>/dev/null; wait "$ps" 2>/dev/null
+}
+
+vap_r10_gvr_product() { # prefix: 40 apiGroups x 10 apiVersions x 40 resources, none served: deterministic incomplete warning
+  local P=$1 d=$R/$1/vap10; mkdir -p "$d"
+  python3 -Ic '
+import json
+g = [f"g{i:02d}.rk10.example.com" for i in range(40)]; v = [f"v{i}" for i in range(1, 11)]; r = [f"things{i:02d}" for i in range(40)]
+print(json.dumps({"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy", "metadata": {"name": "rk10-gvr"},
+  "spec": {"failurePolicy": "Fail", "matchConstraints": {"resourceRules": [{"apiGroups": g, "apiVersions": v, "resources": r, "operations": ["CREATE"]}]},
+           "validations": [{"expression": "object.spec.replicas > 1"}]}}))' >"$d/gvr.json"
+  local out t0 m1 m2 tc1 tc2 cl tc3; t0=$(now_ms); out=$(k create -f "$d/gvr.json" 2>&1); log "$P rk10-gvr: $out"
+  m1=$(vap_obs_ms rk10-gvr 120); tc1=$(tc_of rk10-gvr)
+  k patch validatingadmissionpolicy rk10-gvr --type=merge -p '{"spec":{"failurePolicy":"Ignore"}}' >>"$O/proof.log" 2>&1
+  m2=$(vap_obs_ms rk10-gvr 120); tc2=$(tc_of rk10-gvr)
+  mk_clean_vap rk10-after-gvr; cl=$(vap_obs_ms rk10-after-gvr 120); tc3=$(tc_of rk10-after-gvr)
+  { echo "create: $out"; echo "gen1 obs ${m1} ms: $tc1"; echo "gen2 obs ${m2} ms: $tc2"; echo "follow-up obs ${cl} ms: $tc3"; } | cut -c1-3000 | ev "$P r10 huge GVR product"
+  local inc; inc=$(python3 -Ic 'import json,sys
+t = json.loads(sys.argv[1]) if sys.argv[1] not in ("?", "null") else None
+w = [x for x in ((t or {}).get("expressionWarnings") or []) if "incomplete" in (x.get("warning") or "").lower()]
+print(len(w), (w[0]["warning"].strip().replace(" ", "_")[:140] if w else "-"))' "$tc1" 2>/dev/null || echo "0 -")
+  local clsec; clsec=$([ "$cl" = timeout ] && echo timeout || python3 -Ic 'import sys; print(round(int(sys.argv[1]) / 1000, 1))' "$cl")
+  local wg; wg="40x10x40 unresolvable GVRs: create '${out:0:120}'; gen1 obs ${m1} ms, gen2 ${m2} ms; incomplete warnings: ${inc%% *} (${inc#* }); gen1 == gen2: $([ "$tc1" = "$tc2" ] && echo yes || echo NO); follow-up valid policy observed in ${clsec} s$([ "$cl" != timeout ] && [ "$cl" -gt 30000 ] && echo ' (FLAG > 30 s)')"
+  if [ "$m1" != timeout ] && [ "$m2" != timeout ] && [ "${inc%% *}" -ge 1 ] && [ "$tc1" = "$tc2" ] && [ "$cl" != timeout ] && [ "$cl" -le 30000 ]; then
+    case_line "${P}_csr_r10_vap_huge_gvr_product_incomplete_warning" PASS "$wg"
+  else case_line "${P}_csr_r10_vap_huge_gvr_product_incomplete_warning" FAIL "$wg (want an 'incomplete' warning identical across both generations and the follow-up policy within 30 s)"; fi
+}
+
+vap_r10_many_diags() { # prefix: hundreds of bad field refs: status write succeeds, obs == gen, marked incomplete/truncated; a later edit reconciles
+  local P=$1 d=$R/$1/vap10d; mkdir -p "$d"
+  local mk='
+import json, sys
+half = int(sys.argv[1])
+long = "x" * 280
+v = [{"expression": (f"object.spec.replicas > {i}" if i < half else f"object.spec.nofield{i:03d}{long} > {i}")} for i in range(400)]
+print(json.dumps({"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy", "metadata": {"name": "rk10-diags"},
+  "spec": {"failurePolicy": "Fail", "matchConstraints": {"resourceRules": [{"apiGroups": ["apps"], "apiVersions": ["v1"], "resources": ["deployments"], "operations": ["CREATE"]}]},
+           "validations": v}}))'
+  python3 -Ic "$mk" 0 >"$d/diags.json"; python3 -Ic "$mk" 200 >"$d/diags-half.json"
+  local loff out m1 g1 tc1 m2 g2 tc2; loff=$(stat -c %s "$O/nv-rk.log" 2>/dev/null || echo 0)
+  out=$(k create -f "$d/diags.json" 2>&1); log "$P rk10-diags ($(wc -c <"$d/diags.json") B): $out"
+  m1=$(vap_obs_ms rk10-diags 180); g1=$(gen_obs rk10-diags); tc1=$(tc_of rk10-diags)
+  local out2; out2=$(k replace -f "$d/diags-half.json" 2>&1); log "$P rk10-diags fix half: $out2"
+  m2=$(vap_obs_ms rk10-diags 180); g2=$(gen_obs rk10-diags); tc2=$(tc_of rk10-diags)
+  local errs; errs=$(tail -c +$(( loff + 1 )) "$O/nv-rk.log" 2>/dev/null | grep -iE '413|too large|request entity|exceeds the (maximum|max)|size limit' | head -3 | cut -c1-200 | tr '\n' ' ')
+  printf '%s\n' "$tc1" | head -c 4000 | ev "$P r10 many diagnostics gen1 typeChecking (first 4 kB)"
+  printf '%s\n' "$tc2" | head -c 2000 | ev "$P r10 many diagnostics after the half fix (first 2 kB)"
+  local a b; a=$(python3 -Ic 'import json,sys
+t = json.loads(sys.argv[1]) if sys.argv[1] not in ("?", "null") else None
+w = (t or {}).get("expressionWarnings") or []
+mark = [x for x in w if any(s in (x.get("warning") or "").lower() for s in ("truncat", "incomplete", "omitted", "more warnings"))]
+print(len(w), len(json.dumps(t or {})), len(mark), (mark[0]["warning"].strip().replace(" ", "_")[:120] if mark else "-"))' "$tc1" 2>/dev/null || echo "0 0 0 -")
+  b=$(python3 -Ic 'import json,sys
+t = json.loads(sys.argv[1]) if sys.argv[1] not in ("?", "null") else None
+print(len((t or {}).get("expressionWarnings") or []))' "$tc2" 2>/dev/null || echo 0)
+  read -r w1 sz1 mk1 mt1 <<<"$a"
+  local wd="400 validations, 400 with long bad field refs: create '${out:0:100}'; gen/obs $g1 after ${m1} ms; ${w1} warnings, typeChecking ${sz1} B, marked incomplete/truncated: ${mk1} (${mt1}); half fixed: '${out2:0:80}', gen/obs $g2 after ${m2} ms, ${b} warnings; size errors in the server log: ${errs:-none}"
+  local g1a=${g1% *} g1b=${g1#* } g2a=${g2% *} g2b=${g2#* }
+  if [ "${out:0:6}" != Error ] && [ "$m1" != timeout ] && [ "$g1a" = "$g1b" ] && [ "$mk1" -ge 1 ] && [ -z "$errs" ] && [ "$m2" != timeout ] && [ "$g2a" = "$g2b" ] && [ "$g2a" -gt "$g1a" ] 2>/dev/null; then
+    case_line "${P}_csr_r10_vap_many_typed_diagnostics_size_limit" PASS "$wd"
+  else case_line "${P}_csr_r10_vap_many_typed_diagnostics_size_limit" FAIL "$wd (want the status written with obs == gen and an incomplete/truncated marker, no size error, the half fix observed at a new generation)"; fi
+}
+go_oracle_build
+
 # ================================================================ standalone
 log "[1] standalone"
 mkdir -p "$R/sa"; KC=$R/sa/admin.kubeconfig
@@ -813,12 +960,16 @@ if wait_ready "$KC" "$NV_PID"; then
   vap_r9_bigcrd nv
   csr_r9_coord nv
   vap_r9_budget nv
+  csr_r10_create nv
+  vap_r10_gvr_product nv
+  vap_r10_many_diags nv
 else
   log "nv server never ready"; tail -40 "$O/nv-rk.log" >&2
   for c in vap_typecheck_builtin_warning vap_typecheck_crd_warning vap_typecheck_message_expression_warning vap_typecheck_clean_empty \
     vap_typecheck_unresolved_empty vap_recheck_once_per_generation csr_numeric_mapped_ip_issued csr_raw_go_subject_issued \
     r9_csr_malformed_postalcode_match_go r9_csr_malformed_ou_match_go r9_csr_malformed_postalcode_and_ou_match_go r9_vap_bigcrd_controller_responsive \
-    csr_r9_malformed_new_csr_422 csr_r9_numericstring_cn_o_signs csr_r9_vap_over_budget_deterministic_warning_others_reconcile; do
+    csr_r9_malformed_new_csr_422 csr_r9_numericstring_cn_o_signs csr_r9_vap_over_budget_deterministic_warning_others_reconcile \
+    csr_r10_malformed_oid_or_high_tag_next_to_valid_cn csr_r10_vap_huge_gvr_product_incomplete_warning csr_r10_vap_many_typed_diagnostics_size_limit; do
     case_line "nv_$c" FAIL "harness: nv server never ready"; done
 fi
 kill -TERM "$NV_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$NV_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$NV_PID" 2>/dev/null; wait "$NV_PID" 2>/dev/null
@@ -826,6 +977,8 @@ kill -TERM "$NV_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$NV_PID" 2>/
 # ================================================================ standalone: request stored by rc16, read by this side
 log "[1c] a malformed approved request stored by rc16 ($(sha256sum "$B16/rustkube" | cut -c1-16)), then this side's server on that data dir"
 st_case
+log "[1d] r10 malformed OID / high-tag requests stored by rc16, then this side's server on that data dir"
+st10_case
 
 # ================================================================ 3-voter HA
 log "[2] 3-voter HA"

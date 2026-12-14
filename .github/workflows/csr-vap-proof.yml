@@ -8,7 +8,7 @@
 name: csr-vap-proof
 on:
   push:
-    branches: ["t3/csr-vap-proof-gha", "t3/csr-vap-proof-gha-r8", "t3/csr-vap-proof-gha-r9"]
+    branches: ["t3/csr-vap-proof-gha", "t3/csr-vap-proof-gha-r8", "t3/csr-vap-proof-gha-r9", "t3/csr-vap-proof-gha-r10"]
 permissions:
   contents: read
 concurrency:

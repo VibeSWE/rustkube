@@ -309,6 +309,24 @@ def cmd_name(*specs):
     print(seq(rdns).hex())
 
 
+def cmd_rawname(*parts):
+    """r10: a subject from raw pieces. Each part is "OID:<dotted>|RAWOID:<hex of the full 06 TLV>" + "=" +
+    "<tag hex (1 or more bytes, e.g. 13 or 1f8100)>:<value hex>"; one RDN SET per part."""
+    rdns = b""
+    for pt in parts:
+        typ, _, val = pt.partition("=")
+        kind, _, t = typ.partition(":")
+        o = bytes.fromhex(t) if kind == "RAWOID" else oid(ATTR_OIDS.get(t, t))
+        tag, _, vh = val.partition(":")
+        v = bytes.fromhex(vh)
+        n = len(v)
+        ln = bytes([n]) if n < 0x80 else (b"\x81" + bytes([n]) if n < 0x100 else b"\x82" + n.to_bytes(2, "big"))
+        atv = bytes.fromhex(tag) + ln + v
+        body = o + atv
+        rdns += tlv(0x31, seq(body))
+    print(seq(rdns).hex())
+
+
 def cmd_bigcrd(group, plural, kind, n_spec, n_status):
     spec = {f"p{i:05d}": {"type": "integer"} for i in range(int(n_spec))}
     status = {f"s{i:05d}": {"type": "string"} for i in range(int(n_status))}
@@ -496,5 +514,5 @@ if __name__ == "__main__":
     fn = {"mkca": cmd_mkca, "mkleaf": cmd_mkleaf, "mkcsr": cmd_mkcsr, "inspect": cmd_inspect,
           "vapcases": cmd_vapcases, "vapcheck": cmd_vapcheck, "vapcount": cmd_vapcount,
           "csraudit": cmd_csraudit, "name": cmd_name, "bigcrd": cmd_bigcrd,
-          "ctrlcsr": cmd_ctrlcsr, "watchcerts": cmd_watchcerts}[sys.argv[1]]
+          "ctrlcsr": cmd_ctrlcsr, "rawname": cmd_rawname, "watchcerts": cmd_watchcerts}[sys.argv[1]]
     fn(*sys.argv[2:])
