@@ -31,7 +31,7 @@ use rk_cel::{
 use rk_dyndoc::{DynDoc, DynNode, ValueKind, ValueRef};
 use rk_schema::{
     CompileOptions, CompiledPrinterColumn, CompiledScalePaths, CompiledSchema, FieldValidation,
-    JsonSchemaProps, PrinterColumnSpec, ScaleSubresourceSpec,
+    JsonSchemaProps, PrinterColumnSpec, ScaleSubresourceSpec, SchemaAdmission,
 };
 
 const CRD_GVR: &str = "apiextensions.k8s.io/v1/customresourcedefinitions";
@@ -1652,6 +1652,8 @@ fn run_offline_crd_corpus(corpus_dir: &Path) -> Result<CorpusValidationReport, S
                 };
                 let opts = CompileOptions {
                     crd_root: true,
+                    // Persisted K3s CRDs: the stored-object (ratcheting) compile, as migrate uses.
+                    admission: SchemaAdmission::Stored,
                     scale: scale_spec,
                     printer_columns: printer_cols,
                 };

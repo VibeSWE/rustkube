@@ -935,7 +935,8 @@ impl Planner {
             return Err(e);
         }
         rk_crd::validation::set_defaults(&mut crd);
-        let errs = rk_crd::validation::validate_crd(&crd);
+        // Persisted objects: F-320 ratcheting keeps CRDs an older release admitted.
+        let errs = rk_crd::validation::validate_stored_crd(&crd);
         if !errs.is_empty() {
             return Err(format!("invalid CustomResourceDefinition: {errs}"));
         }
