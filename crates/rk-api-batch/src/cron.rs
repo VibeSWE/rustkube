@@ -296,11 +296,23 @@ fn parse_duration(orig: &str) -> Result<i128, String> {
                 .parse()
                 .map_err(|_e: core::num::ParseIntError| invalid())?
         };
+        // F-332 (R4-6): Go's `leadingInt` rejects an integer part above
+        // `1<<63` and every step is overflow-checked (`time/format.go`
+        // `ParseDuration`); an unchecked fraction add used to wrap a huge
+        // value into a small positive one (`Every(1)`) in release builds.
+        if int > i128::from(i64::MAX) {
+            return Err(invalid());
+        }
         let mut v = int.checked_mul(scale).ok_or_else(invalid)?;
         let mut frac_scale = scale;
         for d in frac_part.bytes() {
             frac_scale /= 10;
-            v += i128::from(d - b'0') * frac_scale;
+            v = v
+                .checked_add(i128::from(d - b'0') * frac_scale)
+                .ok_or_else(invalid)?;
+        }
+        if v > i128::from(i64::MAX) {
+            return Err(invalid());
         }
         total = total.checked_add(v).ok_or_else(invalid)?;
         if total > i128::from(i64::MAX) {
@@ -612,6 +624,27 @@ mod tests {
             every.next(RFC3339_MAX_SECS - 1, 0, &utc),
             Some(RFC3339_MAX_SECS)
         );
+        // R4-6: the duration parser's upper bound (Go `maxDuration`) and
+        // the overflowing inputs that used to wrap to `Every(1)`.
+        assert!(matches!(
+            parse_standard("@every 9223372036.854775807s"),
+            Ok(Schedule::Every(9_223_372_036))
+        ));
+        assert!(matches!(
+            parse_standard("@every 2562047h47m16.854775807s"),
+            Ok(Schedule::Every(9_223_372_036))
+        ));
+        for bad in [
+            "@every 9223372036.854775808s",
+            "@every 2562047h47m16.854775808s",
+            "@every 9223372037s",
+            "@every 170141183460469231731687303715.884105728s",
+            "@every 170141183460469231731687303715.9999999999s",
+            "@every 9223372036854775808ns",
+            "@every 99999999999999999999999999999999999999999h",
+        ] {
+            assert!(parse_standard(bad).is_err(), "{bad}");
+        }
         let longest = parse_standard("@every 2562047h").unwrap();
         assert_eq!(
             longest.next(RFC3339_MAX_SECS - 1, 0, &utc),
