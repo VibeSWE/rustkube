@@ -26,9 +26,7 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - 4987dace031343183ea4b75d531cd5f87eba3fc6
-          - 162aecd0c5ce77484ce0669dbb4875d69f12a11c
-          - 4dc963b738651e99af476b20adbe06395734ff36
+          - 8d0facacaac80b7c9efa37648bb3bcffaef242eb
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4dc963b738651e99af476b20adbe06395734ff36
+          ref: 8d0facacaac80b7c9efa37648bb3bcffaef242eb
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -77,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 2659962212a14e4ad8da47aa8a7a37e84ddc47dd
+          ref: b2f64fd3786589140a3d7738abb592a57824f507
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -115,7 +113,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4dc963b738651e99af476b20adbe06395734ff36
+          ref: 8d0facacaac80b7c9efa37648bb3bcffaef242eb
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.85.0
