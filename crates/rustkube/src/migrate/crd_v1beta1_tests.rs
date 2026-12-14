@@ -574,6 +574,14 @@ fn native_v1_crd_exports_as_upstream_stores_it() {
                 .json
         )
     );
+    // A2-R5-3: the storage object itself carries upstream's v1 defaults (the
+    // webhook service's `port: 443`), as `native.stored.json` does.
+    let stored: Value = serde_json::from_slice(&out).unwrap();
+    let upstream: Value = serde_json::from_slice(fixture!("native.stored.json")).unwrap();
+    assert_eq!(
+        stored["spec"]["conversion"], upstream["spec"]["conversion"],
+        "{stored}"
+    );
     // And through the export planner, as a CRD of an RKSNAP archive.
     use crate::migrate::export::{SecretPolicy, plan_export, read_rksnap_bytes};
     let key = format!("{CRD_PREFIX}natives.example.com");
@@ -883,4 +891,80 @@ fn export_refuses_a_malformed_crd_key_mandatorily() {
     assert_eq!(r.len(), 1, "{r:#?}");
     assert!(r[0].mandatory, "{r:#?}");
     assert!(r[0].reason.contains("not UTF-8"), "{r:#?}");
+}
+
+/// `OLDIES` (upstream's stored v1beta1 JSON) with `from` replaced by `to`.
+fn oldies_with(from: &str, to: &str) -> Vec<u8> {
+    let text = std::str::from_utf8(OLDIES).unwrap();
+    assert!(text.contains(from), "{from}");
+    text.replacen(from, to, 1).into_bytes()
+}
+
+/// A2-R5-2: a v1beta1 field of the wrong JSON type fails the conversion (upstream
+/// decodes the typed object before defaulting), whatever default could repair it:
+/// `scope: []` and a non-string `version` next to populated `versions`. The CRD is
+/// a mandatory reject and nothing of it is planned.
+#[test]
+fn beta_field_of_the_wrong_type_is_a_mandatory_conversion_failure() {
+    let cases = [
+        ("scope", oldies_with(r#""scope":"""#, r#""scope":[]"#)),
+        (
+            "version",
+            oldies_with(
+                r#""version":"v1""#,
+                r#""version":7,"versions":[{"name":"v1","served":true,"storage":true}]"#,
+            ),
+        ),
+    ];
+    for (field, raw) in cases {
+        match v1beta1_to_v1(&raw) {
+            Ok(c) => panic!(
+                "{field}: converted, and would be installed as {}",
+                String::from_utf8_lossy(&c.unwrap().json)
+            ),
+            Err(e) => assert!(
+                e.contains(&format!("`spec.{field}` is not")),
+                "{field}: {e}"
+            ),
+        }
+        let p = plan::plan(&k3s_source(&[("oldies.example.com", &raw)], true));
+        let crd = p
+            .report
+            .rejects
+            .iter()
+            .find(|r| r.key == format!("{CRD_PREFIX}oldies.example.com"))
+            .unwrap_or_else(|| panic!("{field}: no reject: {:#?}", p.report.rejects));
+        assert!(crd.mandatory, "{field}: {crd:#?}");
+        let key = format!("{CRD_PREFIX}oldies.example.com");
+        assert!(
+            p.entries.iter().all(|e| e.key.as_ref() != key.as_bytes()),
+            "{field}: the CRD was planned"
+        );
+    }
+}
+
+/// A2-R5-2 control: `null` and missing fields still take upstream's defaults
+/// (`scope` -> `Namespaced`; a `null` `version` next to `versions`), giving the
+/// same v1 object as the stored fixture.
+#[test]
+fn beta_null_or_missing_fields_still_take_upstream_defaults() {
+    let base = v1beta1_to_v1(OLDIES).unwrap().unwrap().json;
+    for raw in [
+        oldies_with(r#""scope":"","#, r#""scope":null,"#),
+        oldies_with(r#""scope":"","#, ""),
+        oldies_with(
+            r#""version":"v1""#,
+            r#""version":null,"versions":[{"name":"v1","served":true,"storage":true}]"#,
+        ),
+    ] {
+        let got = v1beta1_to_v1(&raw).unwrap().unwrap().json;
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            String::from_utf8_lossy(&base),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+        let v: Value = serde_json::from_slice(&got).unwrap();
+        assert_eq!(v["spec"]["scope"], "Namespaced");
+    }
 }
