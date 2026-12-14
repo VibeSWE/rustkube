@@ -7,6 +7,7 @@ use rk_api_apiextensions::{
     CustomResourceDefinition, CustomResourceDefinitionNames, CustomResourceDefinitionVersion,
 };
 use rk_api_meta::validation::{BadValue, ErrorList, FieldError, FieldErrorType, FieldPath};
+pub use rk_schema::SchemaAdmission;
 use rk_schema::{
     CompileOptions, CompiledJsonPath, CompiledSchema, JsonSchemaProps, PrinterColumnSpec,
     ScaleSubresourceSpec,
@@ -389,13 +390,26 @@ fn compile_selectable_fields(
     out
 }
 
-/// Validates and compiles one version (errors under `path` =
+/// Validates and compiles one version being admitted (errors under `path` =
 /// `spec.versions[i]`); `None` when it has errors.
-#[allow(clippy::too_many_lines)]
+/// [`compile_version_as`] with [`SchemaAdmission::Strict`].
 pub fn compile_version(
     v: &CustomResourceDefinitionVersion,
     path: &FieldPath,
     errs: &mut ErrorList,
+) -> Option<CompiledVersion> {
+    compile_version_as(v, path, errs, SchemaAdmission::Strict)
+}
+
+/// Validates and compiles one version under `admission`: Strict for a create
+/// or a changed schema, Stored for a persisted one (F-320 ratcheting; the
+/// upgrade/rollback boundary is on [`SchemaAdmission`]).
+#[allow(clippy::too_many_lines)]
+pub fn compile_version_as(
+    v: &CustomResourceDefinitionVersion,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+    admission: SchemaAdmission,
 ) -> Option<CompiledVersion> {
     let before = errs.len();
     let schema_path = path.child("schema").child("openAPIV3Schema");
@@ -502,6 +516,7 @@ pub fn compile_version(
         Ok(p) => {
             let opts = CompileOptions {
                 crd_root: true,
+                admission,
                 scale: scale.as_ref().map(|s| ScaleSubresourceSpec {
                     spec_replicas_path: s.spec_replicas_path.clone(),
                     status_replicas_path: s.status_replicas_path.clone(),
@@ -577,12 +592,14 @@ fn condition_true(crd: &CustomResourceDefinition, t: &str) -> bool {
         .any(|c| c.type_ == t && c.status == "True")
 }
 
-/// Compiles a (previously validated) CRD.
+/// Compiles a (previously validated or persisted) CRD with
+/// [`SchemaAdmission::Stored`], so a CRD an older release admitted keeps
+/// serving after an upgrade (load, refresh, watch, migration).
 ///
 /// # Errors
 ///
-/// The version-level errors of [`compile_version`] (a CRD stored by an older
-/// server that no longer compiles).
+/// The version-level errors of [`compile_version_as`] (a CRD stored by an
+/// older server that no longer compiles).
 pub fn compile_crd(crd: &CustomResourceDefinition) -> Result<CompiledCrd, ErrorList> {
     let mut errs = ErrorList::new();
     let mut versions = Vec::new();
@@ -595,7 +612,7 @@ pub fn compile_crd(crd: &CustomResourceDefinition) -> Result<CompiledCrd, ErrorL
         .iter()
         .enumerate()
     {
-        if let Some(cv) = compile_version(v, &vp.index(i), &mut errs) {
+        if let Some(cv) = compile_version_as(v, &vp.index(i), &mut errs, SchemaAdmission::Stored) {
             versions.push(Arc::new(cv));
         }
     }
