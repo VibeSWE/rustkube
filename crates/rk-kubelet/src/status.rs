@@ -772,7 +772,8 @@ fn pod_conditions(
 /// worker, which may be blocked in `killPod` for the whole grace period of
 /// a terminating pod; the pod worker calls this while it stops containers.
 /// `None` when nothing changed, or for a terminal phase (its conditions are
-/// final).
+/// final). A container whose reported `started` is not `true` is never made
+/// ready.
 #[must_use]
 pub fn with_container_readiness(
     pod: &v1::Pod,
@@ -791,8 +792,11 @@ pub fn with_container_readiness(
             .iter_mut()
             .chain(next.init_container_statuses.iter_mut())
             .find(|s| s.container_id == *id);
-        if let Some(st) = found.filter(|st| st.ready != *r) {
-            st.ready = *r;
+        // Never `ready` against a reported `started: false` (upstream
+        // readiness is gated on the reported `Started`, `worker.go:335-345`).
+        let r = *r && found.as_ref().is_some_and(|st| st.started == Some(true));
+        if let Some(st) = found.filter(|st| st.ready != r) {
+            st.ready = r;
             changed = true;
         }
     }
@@ -1694,6 +1698,7 @@ mod tests {
             name: name.to_owned(),
             container_id: format!("{CONTAINER_ID_PREFIX}{name}-0"),
             ready,
+            started: Some(true),
             state: v1::ContainerState {
                 running: Some(Box::default()),
                 ..v1::ContainerState::default()
@@ -1753,6 +1758,10 @@ mod tests {
         let ready = back.conditions.iter().find(|c| c.type_ == "Ready").unwrap();
         assert_eq!((ready.status.as_str(), ready.reason.as_str()), ("True", ""));
         assert_eq!(ready.last_transition_time, to_time(later));
+        // Never ready against a reported `started: false` (F334-2).
+        let mut unstarted = next.clone();
+        unstarted.container_statuses[1].started = Some(false);
+        assert!(with_container_readiness(&pod, &unstarted, &[(id("b"), true)], later).is_none());
         // A terminal phase is final.
         let mut done = last.clone();
         done.phase = "Failed".to_owned();

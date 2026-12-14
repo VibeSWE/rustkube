@@ -1330,6 +1330,8 @@ struct RtState {
     /// Total number of `list_sandboxes` calls started.
     list_sandboxes_started: u64,
     events: Option<mpsc::Sender<RuntimeEvent>>,
+    /// No event is delivered (a CRI runtime without an event stream).
+    events_muted: bool,
     /// Pods with a leaked container rootfs (no sandbox record).
     leaked: BTreeSet<String>,
     /// Remaining injected `start_container` failures per container name.
@@ -1509,7 +1511,7 @@ impl RtInner {
     }
 
     fn emit(st: &RtState, pod_uid: &str, id: &str, kind: RuntimeEventKind) {
-        if let Some(tx) = &st.events {
+        if let Some(tx) = st.events.as_ref().filter(|_| !st.events_muted) {
             let _full = tx
                 .try_send(RuntimeEvent {
                     pod_uid: pod_uid.to_owned(),
@@ -1579,6 +1581,7 @@ impl FakeRuntime {
                     max_creates_in_flight: 0,
                     list_sandboxes_started: 0,
                     events: None,
+                    events_muted: false,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
                     devcg_refusals: HashMap::new(),
@@ -1906,6 +1909,13 @@ impl FakeRuntime {
         } else {
             st.fail_listing_of.remove(pod_uid);
         }
+    }
+
+    /// Stops (`true`) or resumes delivering lifecycle events, like a CRI
+    /// runtime without an event stream: the kubelet then only learns of
+    /// container exits from its own listings.
+    pub fn mute_events(&self, muted: bool) {
+        lock(&self.inner.state).events_muted = muted;
     }
 
     /// Fails the next `n` `list_containers` calls (a transient runtime
