@@ -247,16 +247,6 @@ where
         }
     }
 
-    /// [`rk_kubelet::KubeletStats::abandoned_kills`] (F-336).
-    fn abandoned_kills(&self) -> u64 {
-        match self {
-            Self::Rt(k) => k.stats().abandoned_kills,
-            Self::Fake(k, _) => k.stats().abandoned_kills,
-            #[cfg(feature = "cri")]
-            Self::Cri(k) => k.stats().abandoned_kills,
-        }
-    }
-
     async fn shutdown(&self) {
         match self {
             Self::Rt(k) => k.shutdown().await,
@@ -272,18 +262,13 @@ where
     /// ([`Kubelet::teardown_all_pods_for_shutdown`]; Pod objects are kept).
     async fn stop(&self, owns_runtime: bool) -> Result<(), ServerError> {
         self.shutdown().await;
-        // F-336: pod workers abandon in-flight graceful kills on shutdown.
-        let abandoned = self.abandoned_kills();
-        if abandoned > 0 {
-            crate::log::info(
-                "kubelet",
-                "kills_abandoned",
-                format!(
-                    "{abandoned} graceful container stop(s) abandoned at shutdown; the node \
-                     runtime keeps the stops it was sent and the next kubelet kills those \
-                     still-terminating pods again"
-                ),
-            );
+        // F-336 (F336-5): abandoned stop attempts and unsent stops, logged
+        // like the agent's.
+        match self {
+            Self::Rt(k) => crate::log::kubelet_stopped_report(k),
+            Self::Fake(k, _) => crate::log::kubelet_stopped_report(k),
+            #[cfg(feature = "cri")]
+            Self::Cri(k) => crate::log::kubelet_stopped_report(k),
         }
         if !owns_runtime {
             return Ok(());

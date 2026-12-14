@@ -322,9 +322,30 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// stopped (F-336): the runtime keeps the stop it was sent, and the
     /// next kubelet re-kills the still-terminating pod.
     pub(crate) abandoned_kills: AtomicU64,
+    /// F-336 (F336-2): `(container id, reason)` of each
+    /// [`crate::pod_worker`] stop a stopping kubelet could not hand to the
+    /// runtime (at most [`STOP_DISPATCH_FAILURES_MAX`], oldest dropped).
+    pub(crate) stop_dispatch_failures: std::sync::Mutex<Vec<(String, String)>>,
 }
 
+/// Cap of [`Shared::stop_dispatch_failures`].
+pub(crate) const STOP_DISPATCH_FAILURES_MAX: usize = 256;
+
 impl<E: KubeletEnv> Shared<E> {
+    /// Records that the stop of container `id` could not be handed to the
+    /// runtime during shutdown ([`Self::stop_dispatch_failures`]); the
+    /// server logs each at warn, with no retry.
+    pub(crate) fn record_stop_dispatch_failure(&self, id: &str, reason: &str) {
+        let mut list = self
+            .stop_dispatch_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if list.len() >= STOP_DISPATCH_FAILURES_MAX {
+            list.remove(0);
+        }
+        list.push((id.to_owned(), reason.to_owned()));
+    }
+
     /// Forgets `uid`'s device allocations (`true` when there are none left
     /// to forget or the checkpoint write succeeded).
     pub(crate) fn release_devices(&self, uid: &str) -> bool {

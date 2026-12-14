@@ -53,7 +53,7 @@ use crate::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, ImageAccess,
     ImageRef, ImageService, LeakedRootfsInventory, NetworkAttachment, PodIps, PodNetwork,
     PodRuntime, RegistryAuth, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo,
-    SandboxNetworkMode, TeardownHold, VolumeHandle, fnv1a64, parse_attempt,
+    SandboxNetworkMode, StopSent, TeardownHold, VolumeHandle, fnv1a64, parse_attempt,
 };
 use crate::volumes::{PodVolumes, VolumeKind, VolumeManager, VolumePlan};
 
@@ -1429,6 +1429,8 @@ struct RtState {
     /// Remaining injected `stop_container` failures per container name
     /// (the container keeps running, like a stuck `SIGKILL`).
     fail_stops: HashMap<String, u32>,
+    /// [`FakeRuntime::fail_stop_dispatches`].
+    fail_stop_dispatches: HashMap<String, u32>,
     /// `list_containers` calls (a spinning worker shows up here).
     list_calls: u64,
     /// Remaining injected `list_leaked_pod_uids` failures (unreadable
@@ -1593,6 +1595,75 @@ impl RtInner {
         }
     }
 
+    /// The request half of a stop: records it (`stop {name}#{attempt}
+    /// grace=..`), applies the injected faults and returns the running
+    /// container's script, or `None` when there is nothing to wait for.
+    /// `dispatch`: a [`PodRuntime::stop_container_notify`] request, which
+    /// [`FakeRuntime::fail_stop_dispatches`] can refuse before it is sent.
+    fn begin_stop(
+        inner: &Arc<Self>,
+        id: &str,
+        grace: Duration,
+        dispatch: bool,
+    ) -> Result<Option<ContainerScript>> {
+        let mut st = lock(&inner.state);
+        let Some(c) = st.containers.get(id) else {
+            return Ok(None);
+        };
+        if c.info.state == ContainerRunState::Unknown {
+            let op = format!("stop_unknown {}#{}", c.info.name, c.info.attempt);
+            Self::op(&mut st, op);
+            return Ok(None);
+        }
+        if c.info.state != ContainerRunState::Running {
+            return Ok(None);
+        }
+        let name = c.info.name.clone();
+        let attempt = c.info.attempt;
+        if dispatch {
+            if let Some(n) = st.fail_stop_dispatches.get_mut(&name).filter(|n| **n > 0) {
+                *n -= 1;
+                Self::op(&mut st, format!("stop_unsent {name}#{attempt}"));
+                return Err(rt_err(format!(
+                    "stop of container {id} could not be sent: broken pipe"
+                )));
+            }
+        }
+        Self::op(
+            &mut st,
+            format!("stop {name}#{attempt} grace={}s", grace.as_secs()),
+        );
+        if let Some(n) = st.fail_stops.get_mut(&name).filter(|n| **n > 0) {
+            *n -= 1;
+            Self::op(&mut st, format!("stop_failed {name}#{attempt}"));
+            return Err(rt_err(format!("container {id} still running after stop")));
+        }
+        Ok(Some(st.scripts.get(&name).cloned().unwrap_or_default()))
+    }
+
+    /// The runtime half of a stop [`Self::begin_stop`] sent: `SIGTERM`,
+    /// then `SIGKILL` once `grace` ran out.
+    async fn finish_stop(inner: &Arc<Self>, id: &str, grace: Duration, script: ContainerScript) {
+        match script.sigterm_exit_after {
+            Some(d) if d < grace => {
+                if !d.is_zero() {
+                    tokio::time::sleep(d).await;
+                }
+                inner.exit(id, script.sigterm_exit_code, 15);
+            }
+            _ => {
+                tokio::time::sleep(grace).await;
+                {
+                    let mut st = lock(&inner.state);
+                    if st.containers.get(id).is_some_and(|c| c.info.is_running()) {
+                        Self::op(&mut st, format!("sigkill {id}"));
+                    }
+                }
+                inner.exit(id, 137, 9);
+            }
+        }
+    }
+
     /// Marks `id` exited (if still running).
     fn exit(&self, id: &str, code: i32, signal: i32) {
         let now = self.now_ns();
@@ -1663,6 +1734,7 @@ impl FakeRuntime {
                     apparmor_labels: HashMap::new(),
                     fail_apparmor_label_reads: 0,
                     fail_stops: HashMap::new(),
+                    fail_stop_dispatches: HashMap::new(),
                     list_calls: 0,
                     fail_leaked_listing: 0,
                     resource_update: true,
@@ -2255,6 +2327,16 @@ impl FakeRuntime {
     pub fn fail_stops(&self, name: &str, n: u32) {
         lock(&self.inner.state)
             .fail_stops
+            .insert(name.to_owned(), n);
+    }
+
+    /// Fails the next `n` [`PodRuntime::stop_container_notify`] requests
+    /// for running containers named `name` before they are sent (a broken
+    /// runtime socket): nothing is recorded but `stop_unsent {name}#{n}`,
+    /// and the container keeps running.
+    pub fn fail_stop_dispatches(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .fail_stop_dispatches
             .insert(name.to_owned(), n);
     }
 
@@ -3138,51 +3220,49 @@ impl PodRuntime for FakeRuntime {
         let inner = Arc::clone(&self.inner);
         let id = id.to_owned();
         async move {
-            let script = {
-                let mut st = lock(&inner.state);
-                let Some(c) = st.containers.get(&id) else {
-                    return Ok(());
-                };
-                if c.info.state == ContainerRunState::Unknown {
-                    let op = format!("stop_unknown {}#{}", c.info.name, c.info.attempt);
-                    RtInner::op(&mut st, op);
-                    return Ok(());
+            match RtInner::begin_stop(&inner, &id, grace, false)? {
+                Some(script) => {
+                    RtInner::finish_stop(&inner, &id, grace, script).await;
+                    Ok(())
                 }
-                if c.info.state != ContainerRunState::Running {
-                    return Ok(());
-                }
-                let name = c.info.name.clone();
-                let attempt = c.info.attempt;
-                RtInner::op(
-                    &mut st,
-                    format!("stop {name}#{attempt} grace={}s", grace.as_secs()),
-                );
-                if let Some(n) = st.fail_stops.get_mut(&name).filter(|n| **n > 0) {
-                    *n -= 1;
-                    RtInner::op(&mut st, format!("stop_failed {name}#{attempt}"));
-                    return Err(rt_err(format!("container {id} still running after stop")));
-                }
-                st.scripts.get(&name).cloned().unwrap_or_default()
-            };
-            match script.sigterm_exit_after {
-                Some(d) if d < grace => {
-                    if !d.is_zero() {
-                        tokio::time::sleep(d).await;
-                    }
-                    inner.exit(&id, script.sigterm_exit_code, 15);
-                }
-                _ => {
-                    tokio::time::sleep(grace).await;
-                    {
-                        let mut st = lock(&inner.state);
-                        if st.containers.get(&id).is_some_and(|c| c.info.is_running()) {
-                            RtInner::op(&mut st, format!("sigkill {id}"));
-                        }
-                    }
-                    inner.exit(&id, 137, 9);
-                }
+                None => Ok(()),
             }
-            Ok(())
+        }
+    }
+
+    /// Like the managed runtime, whose stop deadline lives in the runtime
+    /// once the request was written: the request is recorded (or refused
+    /// by [`FakeRuntime::fail_stop_dispatches`]) at the first poll, `sent`
+    /// is told, and the `SIGTERM` → `SIGKILL` wait then runs as a detached
+    /// task — dropping this future (a kubelet abandoning the wait, or
+    /// stopping) never cancels the kill.
+    fn stop_container_notify(
+        &self,
+        id: &str,
+        grace: Duration,
+        sent: StopSent,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let inner = Arc::clone(&self.inner);
+        let id = id.to_owned();
+        async move {
+            let script = match RtInner::begin_stop(&inner, &id, grace, true) {
+                Ok(s) => {
+                    sent.send(Ok(())).ok();
+                    s
+                }
+                Err(e) => {
+                    sent.send(Err(e.to_string())).ok();
+                    return Err(e);
+                }
+            };
+            let Some(script) = script else {
+                return Ok(());
+            };
+            let task = tokio::spawn(async move {
+                RtInner::finish_stop(&inner, &id, grace, script).await;
+            });
+            task.await
+                .map_err(|e| rt_err(format!("stop task failed: {e}")))
         }
     }
 
