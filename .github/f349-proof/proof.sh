@@ -22,7 +22,8 @@ mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/values.txt"
 exec 7>"$O/xtrace.log"; BASH_XTRACEFD=7; PS4='+ $(date -u +%T) ${LINENO}: '; set -x
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
 declare -A TAG=([r3_1_replacement_kill_each_prestop_once_plain]="[F349-R2-1]" [r3_1_replacement_kill_each_prestop_once_inv_fail]="[F349-R2-1]"
-  [r3_2_delete_5s_during_slow_inventory]="[F349-R2-2]" [r3_5_grace_1s_prestop_after_one_inventory_failure]="[F349-R2-5]")
+  [r3_2_delete_5s_during_slow_inventory]="[F349-R2-2]" [r3_5_grace_1s_prestop_after_one_inventory_failure]="[F349-R2-5]"
+  [f349_prestop_runs_after_inventory_error]="[F-349]" [r4_image_restart_stop_fail_then_delete_prestop_once]="[F349-R3-6]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 val() { local k=$1; shift; printf 'VAL %s %s\n' "$k" "$*" >>"$O/values.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -457,6 +458,9 @@ fi
 k -n "$NS" delete job f349r4j --wait=false >/dev/null 2>&1 || true
 # [F349-R2-4] needs a node-shutdown announcement (logind PrepareForShutdown) during a soft eviction's inventory retry
 case_line r3_4_shutdown_caps_eviction_grace_info INFO "[F349-R2-4] NOT_COVERED: a graceful node-shutdown announcement (and soft memory pressure) cannot be raised against release bytes on a hosted runner (unit-level)"
+case_line r4_r3_1_slow_killing_event_hook_grace_info INFO "NOT_COVERED [F349-R3-1]: a slow Killing Event write needs the Event create delayed server-side (no delaying admission hook staged for Events in this venue); covered by the worker's deterministic test"
+case_line r4_r3_5_shutdown_grace_min_group_spec_info INFO "NOT_COVERED [F349-R3-5]: node-shutdown grace (systemd inhibitor shutdown) cannot be triggered on a GitHub runner without shutting the runner down"
+case_line r4_r3_4_job_sidecar_shutdown_cap_info INFO "NOT_COVERED [F349-R3-4]: the shutdown cap needs a node shutdown (as R3-5); the DELETE leg of a finished Job with a live sidecar runs as r4_job_sidecar_short_grace_delete [parity]"
 # [F349-1] (shutdown replacing the kill while the first inventory is still pending) needs a gated runtime that holds one
 # inventory list pending across a node-shutdown announcement: not stageable from outside the release binary (coordinator: INFO)
 case_line f349_1_shutdown_replacing_kill_pending_inventory INFO "[F349-1] NOT_COVERED: needs a runtime that holds a pending inventory list across a graceful-shutdown group; not stageable against release bytes (unit-level)"
