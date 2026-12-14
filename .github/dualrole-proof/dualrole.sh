@@ -102,6 +102,9 @@
 #   dual_r7_r62_drifted_worker_runtime_voter_check_refused [F-324-R6-2]  a standalone worker on --data-dir /srv/worker, its
 #                                    fragments reset to the default ones, runtime left running: voter --check refused; INFO
 #                                    control: the same --check after the runtime is stopped
+#   dual_r7_r65_rendered_units_type_exec [F-324-R6-5]  every installed unit (server, agent, agent-rt) runs Type=exec, so an
+#                                    unstartable binary fails the start job instead of reading as started (NEG r6: Type=simple)
+#   dual_old_layout_rt_refused carries [F-324-R6-6] (rc16 worker guidance: refused with the stop instruction)
 #   R6-1 (partial discovery: bad-setting / missing fragments) and R6-3 (aliased CNI journal) stay unit-level (not reproduced)
 # NEG (rc16 bytes) is expected to fail from the first case (no --server/--ca-cert/--node-name; F-324 refusal).
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
@@ -119,7 +122,8 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/dualrole.log"; }
 declare -A TAG=([dual_r6_scoped_uninstall_refused]="[F-324-R5-2]" [dual_r6_agent_logs_dir_symlink_into_voter_tree_refused]="[F-324-R5-4]"
   [dual_r6_install_sh_binary_is_0644_destination_executable_running]="[F-324-R5-7]"
   [dual_r7_r62_drifted_worker_runtime_voter_check_refused]="[F-324-R6-2]" [dual_r7_r64_cgroup_parent_bind_mount_refused]="[F-324-R6-4]"
-  [dual_r7_r65_unusable_voter_exe_refused]="[F-324-R6-5]" [dual_r7_r65_unusable_worker_exe_refused]="[F-324-R6-5]")
+  [dual_r7_r65_unusable_voter_exe_refused]="[F-324-R6-5]" [dual_r7_r65_unusable_worker_exe_refused]="[F-324-R6-5]"
+  [dual_r7_r65_rendered_units_type_exec]="[F-324-R6-5]" [dual_old_layout_rt_refused]="[F-324-R6-6]")
 declare -A INFOTAG=([dual_r6_agent_install_restarts_voter_backend_equals_disk]="[S3]")
 case_line() { local t=""
   if [ -n "${INFOTAG[$1]:-}" ] && [ "$2" != INFO ]; then echo "CASE $1 INFO ${INFOTAG[$1]} result=$2 ${*:3}" | tee -a "$O/cases.txt"; return; fi
@@ -506,7 +510,13 @@ if [ "$AGENT_OK" = 1 ] || on "test -e /etc/systemd/system/rustkube-agent.service
   [[ "$modes" == "tokenFile=/etc/rustkube/agent/join-token "*"/etc/rustkube/agent/join-token 600 root "*"bootstrap-kubeconfig 600 root "*"cluster-ca.crt 644 root "*"copy-equals-original "* ]] \
     && case_line dual_agent_file_modes PASS "$modes" \
     || case_line dual_agent_file_modes FAIL "$modes"
-else case_line dual_token_not_exposed FAIL "no agent install to inspect"; case_line dual_agent_file_modes FAIL "no agent install to inspect"; fi
+  # r7 (R6-5): rendered units are Type=exec
+  types=$(on 'for u in rustkube.service rustkube-agent.service rustkube-agent-rt.service; do echo "$u=$(systemctl show -p Type --value $u 2>/dev/null) $(grep -h "^Type=" /etc/systemd/system/$u 2>/dev/null | tr "\n" " ")"; done' | tr '\n' ';')
+  [[ "$types" == "rustkube.service=exec Type=exec ;rustkube-agent.service=exec Type=exec ;rustkube-agent-rt.service=exec Type=exec ;" ]] \
+    && case_line dual_r7_r65_rendered_units_type_exec PASS "loaded/rendered Type per unit: $types" \
+    || case_line dual_r7_r65_rendered_units_type_exec FAIL "loaded/rendered Type per unit (want exec everywhere): $types"
+else case_line dual_token_not_exposed FAIL "no agent install to inspect"; case_line dual_agent_file_modes FAIL "no agent install to inspect"
+  case_line dual_r7_r65_rendered_units_type_exec FAIL "no agent install to inspect"; fi
 voter_paths >"$W/voter-paths.after"; cp "$W/voter-paths.after" "$O/voter-paths.after.txt"
 agent_where=$(on 'set +e; echo "sock=$(test -S /run/rustkube-agent/rt.sock && echo /run/rustkube-agent/rt.sock || ls /run/rustkube*/rt.sock 2>/dev/null | tr "\n" ,)"
   echo "podcg=$(find /sys/fs/cgroup/rustkube-agent -mindepth 1 -type d 2>/dev/null | wc -l)"' | tr '\n' ' ')
