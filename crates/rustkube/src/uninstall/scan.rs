@@ -44,7 +44,7 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
     for parent in &layout.cgroup_parents {
         walk_dirs(parent, &mut s.cgroups);
     }
-    s.cni = cni_attachments(layout, &mut warnings);
+    s.cni = cni_attachments(layout, &mut s.unverified_journals);
     s.hostport = hostport_rules();
     s.forward_accept = forward_accept_tools();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
@@ -214,38 +214,55 @@ fn walk_dirs(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every CNI attachment the journals in `layout`'s data dirs record.
-pub fn cni_attachments(layout: &Layout, warnings: &mut Vec<String>) -> Vec<CniAttachment> {
+/// Every CNI attachment the journals in `layout`'s data dirs record, by
+/// strict scans: a journal dir or record that cannot be read or decoded is
+/// pushed to `unverified` as `(path, why)` (its data dir is then kept and
+/// the uninstall reports failure, F-322 R3-5), never skipped as absent.
+pub fn cni_attachments(
+    layout: &Layout,
+    unverified: &mut Vec<(PathBuf, String)>,
+) -> Vec<CniAttachment> {
     let mut out = Vec::new();
     for d in &layout.data_dirs {
         // The server / agent `CniRuntime` journals straight into
         // `<data>/cni`; `<data>/cni/results` is the kubelet adapter layout.
         for dir in cni_journal_dirs(d) {
-            scan_cni(&dir, &mut out, warnings);
+            scan_cni(&dir, &mut out, unverified);
         }
     }
     out
 }
 
-fn scan_cni(state_dir: &Path, out: &mut Vec<CniAttachment>, warnings: &mut Vec<String>) {
-    if !state_dir.is_dir() {
-        return;
+fn scan_cni(
+    state_dir: &Path,
+    out: &mut Vec<CniAttachment>,
+    unverified: &mut Vec<(PathBuf, String)>,
+) {
+    match std::fs::metadata(state_dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            unverified.push((state_dir.to_path_buf(), e.to_string()));
+            return;
+        }
     }
     let journal = rk_cni::ResultJournal::new(state_dir);
-    let lists = [
-        journal.list_committed(),
-        journal.list_pending(),
-        journal.list_deleting(),
+    let scans = [
+        journal.scan_committed(),
+        journal.scan_pending(),
+        journal.scan_deleting(),
     ];
-    for list in lists {
-        let entries = match list {
-            Ok(e) => e,
+    for scan in scans {
+        let scan = match scan {
+            Ok(s) => s,
             Err(e) => {
-                warnings.push(format!("read CNI journal {}: {e}", state_dir.display()));
+                unverified.push((state_dir.to_path_buf(), e.to_string()));
                 continue;
             }
         };
-        for e in entries {
+        unverified.extend(scan.malformed);
+        for e in scan.entries {
             let dup = out.iter().any(|a| {
                 a.state_dir == state_dir
                     && a.network == e.network_name
