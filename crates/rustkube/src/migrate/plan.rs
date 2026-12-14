@@ -36,8 +36,9 @@
 //! lease-bound keys, allocator state, server-owned `default/kubernetes`, the exact
 //! etcd health probe key, built-in resources this build does not serve, K3s
 //! bootstrap data, server-managed local `APIService`s); anything else that cannot
-//! be imported faithfully is a **reject**. A remote or user-owned `APIService` is a
-//! mandatory reject on this build (RC16FA-06-A), never a silent skip.
+//! be imported faithfully is a **reject**. A remote or user-owned `APIService`
+//! (its `spec.service`, `caBundle` and `uid`) is imported (RC16FA-06), unless it is
+//! bound to an etcd lease: then it is a mandatory reject.
 
 use std::collections::BTreeMap;
 
@@ -1082,9 +1083,11 @@ impl Planner {
     /// exporter's narrow predicate, inbound: only an automanaged local registration
     /// whose stored name is its key's is skipped (the server re-creates it), whatever
     /// its lease. A malformed key (not UTF-8, not `apiservices/<name>`), a value that
-    /// does not decode, a name that does not match its key and any remote or
-    /// user-owned registration (its `spec.service` backend, `caBundle`) are mandatory
-    /// rejects: this build does not import them, and never drops one.
+    /// does not decode and a name that does not match its key are mandatory rejects.
+    /// RC16FA-06: an unleased remote or user-owned registration is imported with its
+    /// uid, `spec.service` backend and `caBundle`; one bound to an etcd lease is a
+    /// mandatory reject (never imported as permanent, never dropped), and so is one
+    /// the API server's codecs refuse.
     fn api_service(&mut self, kv: &SourceKv) {
         let key = String::from_utf8_lossy(&kv.key);
         let name = core::str::from_utf8(&kv.key)
@@ -1112,12 +1115,20 @@ impl Planner {
                 &key,
                 "server-managed local APIService (automanaged; re-registered by the server)",
             ),
-            Ok(_) => self.reject_mandatory(
+            Ok(_) if kv.lease != 0 => self.reject_mandatory(
                 &key,
-                "remote or user-owned APIService (spec.service backend / caBundle) is not \
-                 imported by this build: drop it from the source and re-register it on the \
-                 target after the import",
+                format!(
+                    "remote or user-owned APIService bound to etcd lease {}: a lease-bound \
+                     registration is neither imported as permanent nor dropped; re-register it \
+                     on the target after the import",
+                    kv.lease
+                ),
             ),
+            Ok(_) => {
+                if let Err(e) = self.builtin(kv, &key, &registry::APISERVICES) {
+                    self.reject_mandatory(&key, format!("APIService: {e}"));
+                }
+            }
             Err(e) => self.reject_mandatory(&key, format!("APIService: {e}")),
         }
     }
