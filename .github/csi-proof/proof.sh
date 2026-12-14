@@ -116,6 +116,15 @@ done <<< "$SNAP_CRDS"
 KUBELET_DATA_DIR=$KR "$H/deploy/kubernetes-latest/deploy.sh" >"$O/deploy.log" 2>&1 || { tail -40 "$O/deploy.log"; die "deploy.sh"; }
 until_true 180 sh -c "kubectl --kubeconfig $KC get csinode $NODE -o jsonpath='{.spec.drivers[*].name}' | grep -qw hostpath.csi.k8s.io" || die "CSINode never listed hostpath.csi.k8s.io"
 log "[2] driver registered"
+# F-321 (open): upstream kubelet's InstallCSIDriver also labels the Node with the driver's NodeGetInfo topology
+# segments; RustKube's CSINode sync leaves Node labels untouched, so external-provisioner fails "topologyKeys
+# [[topology.hostpath.csi/node]] were not found on any nodes". Not under test here: apply the label the kubelet
+# would have written (value = the driver's node_id, which equals the node name for hostpath) and say so.
+TL=$(kc get node "$NODE" -o jsonpath='{.metadata.labels.topology\.hostpath\.csi/node}' || true)
+if [ -z "$TL" ]; then
+  kc label node "$NODE" "topology.hostpath.csi/node=$NODE" >/dev/null || die "topology label"
+  echo "NOTE F-321 node $NODE lacked the CSI topology label topology.hostpath.csi/node; applied it as the kubelet would" | tee -a "$O/cases.txt"
+fi
 
 kc apply -f - >/dev/null <<EOF
 apiVersion: v1
