@@ -1,0 +1,140 @@
+# rc17 WAL r7 follow-up verify (branch-only, never lands): rk-wal verify-crate, MSRV, every
+# follow-up slice alone, the verifier's harness (t3/rc17-wal-harness-r2) against a REAL rc16
+# release (RK_WAL_RC16_BIN, reproduced bytes) with no retries, and the negative controls
+# (-negative-control: open_checked's header clearing removed, or moved before validation).
+name: rc17 WAL r7f harness
+
+on:
+  push:
+    branches: ["t3/rc17-wal-r7f-harness*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  NC: ${{ contains(github.ref_name, 'negative-control') }}
+  BASE: fe44256dd8b4159ac4a33eafcdb552eb2577815b
+  RC16_COMMIT: f46f3178c26281728de9120346c6b617d1584e3d
+  RC16_SHA256: 291bea89912e5982bbf9f41d4efb5f38fb7bc82929ce13a2cd33d15911fe7138
+  RC_RUSTC: "1.100.1"
+  RC_GCC: "13.3.0-6ubuntu2~24.04.2"
+  HARNESS_SHA: c42f1da8cd542c184f96f42ed95bca1331a1499d
+
+jobs:
+  rc16:
+    if: ${{ !contains(github.ref_name, 'negative-control') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RC16_COMMIT }}
+          path: src
+      - name: RC toolchain (as root, pinned GCC 13 revision)
+        run: |
+          set -euo pipefail
+          G="$RC_GCC"
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list; sudo apt-get update -qq || true
+          sudo apt-get install -y -qq protobuf-compiler gcc-13=$G gcc-13-x86-64-linux-gnu=$G libgcc-13-dev=$G >/dev/null
+          for p in gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev; do got=$(dpkg-query -W -f='${Version}' $p); [ "$got" = "$G" ] || { echo "GCC pin not applied: $p $got"; exit 1; }; done
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain "$RC_RUSTC"
+      - name: rc16 release build (must reproduce the rc16 bytes)
+        run: |
+          set -euo pipefail
+          cd src; [ "$(git rev-parse HEAD)" = "$RC16_COMMIT" ]
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          mkdir -p ../kit; cp target/release/rustkube ../kit/rustkube
+          got=$(sha256sum ../kit/rustkube | cut -c1-64)
+          echo "### rc16 $RC16_COMMIT -> rustkube sha256 $got (want $RC16_SHA256)" >> "$GITHUB_STEP_SUMMARY"
+          [ "$got" = "$RC16_SHA256" ] || { echo "NOT REPRODUCIBLE: built $got, want $RC16_SHA256"; exit 1; }
+          echo "$got  rustkube" > ../kit/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk-rc16-bin
+          path: kit
+          retention-days: 7
+
+  harness:
+    needs: rc16
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci && sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-rc16-bin
+          path: dl16
+      - name: Stage the rc16 release as RK_WAL_RC16_BIN
+        run: |
+          set -euo pipefail
+          (cd dl16 && sha256sum -c SHA256SUMS)
+          got=$(sha256sum dl16/rustkube | cut -c1-64); [ "$got" = "$RC16_SHA256" ] || { echo "rc16 bytes $got != $RC16_SHA256"; exit 1; }
+          sudo install -d -m 0755 /opt/rkwal16/bin
+          sudo install -m 0755 dl16/rustkube /opt/rkwal16/bin/rustkube; sudo ln -sfn rustkube /opt/rkwal16/bin/rustkube-server-single
+          echo "### RK_WAL_RC16_BIN: rc16 $RC16_COMMIT sha256 $got" >> "$GITHUB_STEP_SUMMARY"
+      - name: verifier harness (t3/rc17-wal-harness-r2) on this head, one try per case
+        run: |
+          set +e -o pipefail
+          git rev-parse HEAD; git log --oneline -3
+          got_h=$(git rev-parse origin/t3/rc17-wal-harness-r2); echo "harness $got_h"; [ "$got_h" = "$HARNESS_SHA" ] || { echo "harness is $got_h, want $HARNESS_SHA"; exit 1; }
+          echo "### harness t3/rc17-wal-harness-r2 $got_h" >> "$GITHUB_STEP_SUMMARY"
+          git show "$HARNESS_SHA":crates/rustkube-server-single/tests/suite/store_recovery.rs > crates/rustkube-server-single/tests/suite/store_recovery.rs
+          mkdir -p out /var/tmp/walk
+          # No --retries: a fixture is rebuilt in a fresh dir ONLY when its pre-mutation layout check fails (in the test).
+          TMPDIR=/var/tmp/walk RK_WAL_RC16_BIN=/opt/rkwal16/bin/rustkube-server-single \
+            cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --retries 0 \
+            --success-output final --failure-output final -E 'test(/rc16fa_01_(residual|r2_|r5b_|r3_|r4_)/)' 2>&1 | tee out/harness.txt
+          rc=${PIPESTATUS[0]}
+          echo "=== nextest exit status $rc"
+          grep -hE '^\s+(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out/harness.txt | sort -u
+          grep -h Summary out/harness.txt
+          echo "=== fresh-dir rebuilds after a failed layout premise"
+          grep -hE '(R2|RESIDUAL|R3 recycled) premise' out/harness.txt | sort -u
+          echo "=== rc16 headers (must be minor 0) and seeds"
+          grep -hE '(UPGRADE|KILLS): rc16 .* wrote headers|minor 0|KILLS: seed|header minors seen' out/harness.txt | cut -c1-400 | sort -u
+          grep -hE 'KILLS: seed [0-9]+' out/harness.txt | sort -u > out/seeds.txt
+          grep -hE 'WALK kept data dir' out/harness.txt | sort -u > out/kept.txt
+          for t in r3_upgrade_rc16_r3_rc16_serves r3_kills_during_prepare_and_rc16_ring_recycle_keep_acked_writes; do
+            grep -qE "PASS .*$t" out/harness.txt || { echo "missing PASS: $t"; [ "$rc" -eq 0 ] && rc=1; }
+          done
+          grep -qE 'UPGRADE: rc16 .* wrote headers' out/harness.txt && grep -qE 'KILLS: rc16 .* wrote headers' out/harness.txt \
+            || { echo "minor-0 check did not run"; [ "$rc" -eq 0 ] && rc=1; }
+          echo "rc=$rc" > out/rc.txt
+          exit $rc
+      - name: Keep failing seeds and data dirs
+        if: always()
+        run: |
+          set +e
+          mkdir -p out/failed-images
+          while read -r _ _ _ _ d; do
+            [ -d "$d" ] || continue
+            kb=$(du -sb "$d" | cut -f1)
+            if [ "$kb" -le 1610612736 ]; then tar -C "$(dirname "$d")" -czf "out/failed-images/$(basename "$d").tgz" "$(basename "$d")"; else echo "$d: $kb bytes, not kept" >> out/failed-images/SKIPPED; fi
+          done < out/kept.txt
+          ls -la out out/failed-images
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: harness-out
+          path: out
+          retention-days: 7
+
