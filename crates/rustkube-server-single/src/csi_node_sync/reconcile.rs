@@ -252,7 +252,6 @@ where
     /// Overrides [`CALL_TIMEOUT`], [`RESYNC`] and [`REGISTRATION_BUDGET`]
     /// (tests). Call before cloning.
     #[cfg(test)]
-    #[expect(dead_code, reason = "the server tests use it from the next slices on")]
     pub(crate) fn with_timing(
         mut self,
         call: Duration,
