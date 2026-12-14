@@ -22,7 +22,10 @@
 //! cursor, so however slowly two targets fail, a third one reaches the
 //! driver within one rotation. A selected operation keeps its turn through
 //! its preflight; a back-off only decides whether a target is eligible when
-//! the cursor reaches it.
+//! the cursor reaches it. Retries draw from one token bucket shared by
+//! every actor ([`VolumeManagerConfig::retry_rate`]), and retry delays are
+//! jittered (never above their cap), so many failing volumes neither
+//! synchronize nor exceed an aggregate retry rate.
 //!
 //! Error scope (rc17 audit2 RC16FC-05-L): a target's failure is the
 //! target's own. A staged `NodePublishVolume` refused with
@@ -66,6 +69,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
+use std::hash::BuildHasher as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -113,6 +117,11 @@ pub struct VolumeManagerConfig {
     /// of the pod ([`VolumeManager::add_pod`]) also retries its held
     /// publish targets at once.
     pub max_target_backoff: Duration,
+    /// Retries per second all volume actors may start together (a token
+    /// bucket refilled at this rate; first attempts are never limited).
+    pub retry_rate: u32,
+    /// Retries the shared bucket holds at most (burst).
+    pub retry_burst: u32,
     /// How `emptyDir{medium: Memory}` and memory-backed payload volumes
     /// (Secrets, bound tokens) get their size-capped `tmpfs`.
     pub memory_backing: MemoryBacking,
@@ -133,6 +142,8 @@ impl VolumeManagerConfig {
             initial_backoff: Duration::from_millis(500),
             max_backoff: Duration::from_secs(122),
             max_target_backoff: Duration::from_secs(5),
+            retry_rate: 20,
+            retry_burst: 40,
             memory_backing: MemoryBacking::Tmpfs,
             allow_disk_fallback_for_memory_volumes: false,
         }
@@ -198,6 +209,40 @@ struct SlotBackoff {
     until: Instant,
 }
 
+/// The retry token bucket every volume actor draws from
+/// ([`VolumeManagerConfig::retry_rate`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct RetryBudget {
+    /// Tokens left, in thousandths.
+    milli: u64,
+    /// Last refill (`None`: full).
+    at: Option<Instant>,
+}
+
+impl RetryBudget {
+    /// Takes one retry token at `now`, or returns when the next one is due.
+    fn take(&mut self, now: Instant, rate: u32, burst: u32) -> core::result::Result<(), Instant> {
+        let rate = u64::from(rate.max(1));
+        let full = u64::from(burst.max(1)) * 1000;
+        let milli = match self.at {
+            None => full,
+            Some(at) => {
+                let ms = u64::try_from(now.saturating_duration_since(at).as_millis())
+                    .unwrap_or(u64::MAX);
+                self.milli.saturating_add(ms.saturating_mul(rate)).min(full)
+            }
+        };
+        self.at = Some(now);
+        if milli >= 1000 {
+            self.milli = milli - 1000;
+            return Ok(());
+        }
+        self.milli = milli;
+        let wait_ms = (1000 - milli).div_ceil(rate);
+        Err(now + Duration::from_millis(wait_ms))
+    }
+}
+
 #[derive(Default)]
 struct State {
     dsw: DesiredStateOfWorld,
@@ -257,6 +302,8 @@ struct State {
     backoff: BTreeMap<(UniqueVolumeName, Slot), SlotBackoff>,
     /// Per-volume round-robin cursor: the last slot that had a turn.
     cursor: BTreeMap<UniqueVolumeName, Slot>,
+    /// Shared retry token bucket.
+    retries: RetryBudget,
     closed: bool,
 }
 
@@ -275,6 +322,8 @@ struct Shared<B> {
     scan: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     changed: watch::Sender<u64>,
+    /// Per-manager seed of the retry jitter.
+    jitter: std::collections::hash_map::RandomState,
 }
 
 /// Kubelet volume manager (see the module docs).
@@ -986,7 +1035,7 @@ impl<B: VolumeBackend> Shared<B> {
     }
 
     /// Records the outcome of `slot`'s op (`unpublish`: a teardown) of
-    /// `key`: a failure (or hold) backs off that slot only, with a
+    /// `key`: a failure (or hold) backs off that slot only, with a jittered
     /// delay (never above its cap: the target cap for targets, the volume
     /// cap otherwise); a success clears it.
     fn record_slot(
@@ -1013,12 +1062,16 @@ impl<B: VolumeBackend> Shared<B> {
             _ => self.config.max_backoff,
         };
         let delay = self.backoff(failures).min(cap);
+        // Staggered within [80 %, 100 %] of the delay.
+        let salt = self.jitter.hash_one((key.as_str(), slot, failures));
+        let spread =
+            delay.mul_f64(0.2 * (f64::from(u32::try_from(salt % 1024).unwrap_or(0)) / 1024.0));
         st.backoff.insert(
             k,
             SlotBackoff {
                 unpublish,
                 failures,
-                until: Instant::now() + delay,
+                until: Instant::now() + delay.saturating_sub(spread),
             },
         );
     }
@@ -1248,7 +1301,7 @@ async fn run_actor<B: VolumeBackend>(
             let mut st = shared.lock();
             let pruned = prune_consumers(&mut st, &key);
             drop_stale_backoff(&mut st, &key);
-            match plan(&st, &key, now, None) {
+            match plan_paced(&shared, &mut st, &key, now) {
                 Plan::Exit => {
                     st.asw.prune(&key);
                     st.actors.remove(&key);
@@ -1327,6 +1380,44 @@ async fn run_actor<B: VolumeBackend>(
             }
         }
         shared.bump();
+    }
+}
+
+/// [`plan`] under the shared retry budget: a planned retry (its slot
+/// failed before) without a token is deferred to the next token (its
+/// failure count kept) and the next slot is planned instead.
+fn plan_paced<B: VolumeBackend>(
+    shared: &Shared<B>,
+    st: &mut State,
+    key: &UniqueVolumeName,
+    now: Instant,
+) -> Plan {
+    loop {
+        let planned = plan(st, key, now, None);
+        let charged = match &planned {
+            Plan::Run(op, turn) => Some(charge(op, turn)),
+            Plan::Exit | Plan::Idle => None,
+        };
+        let Some((slot, unpublish)) = charged else {
+            return planned;
+        };
+        let k = (key.clone(), slot);
+        let retry = st
+            .backoff
+            .get(&k)
+            .is_some_and(|b| b.unpublish == unpublish && b.failures > 0);
+        if !retry {
+            return planned;
+        }
+        let cfg = &shared.config;
+        match st.retries.take(now, cfg.retry_rate, cfg.retry_burst) {
+            Ok(()) => return planned,
+            Err(next) => {
+                if let Some(b) = st.backoff.get_mut(&k) {
+                    b.until = next.max(now + Duration::from_millis(1));
+                }
+            }
+        }
     }
 }
 
@@ -2341,6 +2432,39 @@ fn legacy_held(target: &Path) -> Error {
     )
 }
 
+/// The `pending` journal a publish of `mount` records before its bind.
+fn pending_journal(
+    node_name: &str,
+    pod: &PodUid,
+    spec: &CsiVolumeSpec,
+    mount: &DesiredMount,
+    staging_path: String,
+    ownership_owed: bool,
+) -> VolData {
+    VolData {
+        driver_name: spec.driver.clone(),
+        volume_handle: spec.volume_handle.clone(),
+        spec_vol_id: mount.dir_name.clone(),
+        pod_uid: pod.as_str().to_owned(),
+        node_name: node_name.to_owned(),
+        volume_lifecycle_mode: if spec.ephemeral {
+            "Ephemeral"
+        } else {
+            "Persistent"
+        }
+        .to_owned(),
+        pv_name: spec.pv_name.clone().unwrap_or_default(),
+        state: JournalState::Pending,
+        staging_path,
+        alias: mount.spec_name.clone(),
+        consumers: Vec::new(),
+        // Durable before the first bind: a crash before or during the walk
+        // never loses it (cleared only by the `complete` record).
+        ownership_owed,
+        stage_mounted: false,
+    }
+}
+
 async fn publish_csi<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     key: &UniqueVolumeName,
@@ -2376,28 +2500,20 @@ async fn publish_csi<B: VolumeBackend>(
     if !live && how.live != Live::No {
         forget_live(&mut shared.lock(), key, pod, &mount.dir_name);
     }
-    let journal = (!live).then(|| VolData {
-        driver_name: spec.driver.clone(),
-        volume_handle: spec.volume_handle.clone(),
-        spec_vol_id: mount.dir_name.clone(),
-        pod_uid: pod.as_str().to_owned(),
-        node_name: shared.config.node_name.clone(),
-        volume_lifecycle_mode: if spec.ephemeral {
-            "Ephemeral"
-        } else {
-            "Persistent"
-        }
-        .to_owned(),
-        pv_name: spec.pv_name.clone().unwrap_or_default(),
-        state: JournalState::Pending,
-        staging_path: staging.clone(),
-        alias: mount.spec_name.clone(),
-        consumers: Vec::new(),
-        // Durable before the first bind: a crash before or during the walk
-        // never loses it (cleared only by the `complete` record).
-        ownership_owed: fs_group.is_some(),
-        stage_mounted: false,
+    let fresh = pending_journal(
+        &shared.config.node_name,
+        pod,
+        spec,
+        mount,
+        staging.clone(),
+        fs_group.is_some(),
+    );
+    let finalized = matches!(how.live, Live::Legacy(_)).then(|| VolData {
+        state: JournalState::Complete,
+        ownership_owed: false,
+        ..fresh.clone()
     });
+    let journal = (!live).then_some(fresh);
     {
         let s = Arc::clone(shared);
         let (pod, name) = (pod.clone(), mount.dir_name.clone());
@@ -2457,9 +2573,11 @@ async fn publish_csi<B: VolumeBackend>(
         })?;
     if live {
         // Content refresh only: never an ownership change of a volume in use.
-        if matches!(how.live, Live::Legacy(_)) {
-            // The legacy journal is finalized as it is (nothing owed).
-            blocking(move || fsops::set_journal_complete(&dir)).await?;
+        if let Some(finalized) = finalized {
+            // The verified legacy publication is finalized with nothing
+            // owed: its journal gains the identity a fresh one records
+            // (alias, staging path, PV name), never an ownership change.
+            blocking(move || finalized.store(&dir)).await?;
         }
         return Ok(());
     }
@@ -2756,6 +2874,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
                     ..State::default()
                 }),
                 changed,
+                jitter: std::collections::hash_map::RandomState::new(),
             }),
         })
     }
@@ -3439,6 +3558,71 @@ impl<B: VolumeBackend> VolumeManager<B> {
         out
     }
 
+    /// [`Self::pod_volume_path`] of a *verified* publication only (rc17
+    /// audit2 RC16FC-05-J): for a CSI volume, its publication at the
+    /// desired directory is `Published` (its last setup, ownership and
+    /// journal steps completed) and the target is, right now, the driver's
+    /// publication (a mount point, or the driver's own symlink) rather than
+    /// a bare directory left behind by a lost mount. A target that is not
+    /// is gated until its setup succeeds again, while the caller keeps any
+    /// handle it already holds.
+    ///
+    /// # Errors
+    /// [`ErrorKind::NotPublished`] for an unverified publication,
+    /// [`ErrorKind::InvalidSpec`] for an unknown volume, or a mount table
+    /// read failure.
+    pub fn verified_pod_volume_path(&self, pod: &PodUid, spec_name: &str) -> Result<PathBuf> {
+        let (path, published) = {
+            let st = self.shared.lock();
+            let found = st.dsw.pod_volumes(pod).iter().find_map(|k| {
+                st.dsw
+                    .volume(k)
+                    .and_then(|d| d.pods.get(pod))
+                    .filter(|m| m.spec_name == spec_name)
+                    .map(|m| (k, m))
+            });
+            let Some((key, dm)) = found else {
+                return Err(Error::new(
+                    ErrorKind::InvalidSpec,
+                    format!("pod {pod} has no desired volume {spec_name:?}"),
+                ));
+            };
+            match &*dm.spec {
+                VolumeSpec::HostPath { path, .. } => return Ok(PathBuf::from(path)),
+                VolumeSpec::Csi(_) => {}
+                other => return Ok(self.shared.mount_path(pod, other.plugin(), &dm.dir_name)),
+            }
+            let published = st.asw.volume(key).is_some_and(|v| {
+                v.publications().any(|(p, m)| {
+                    p == pod && m.dir_name == dm.dir_name && m.state == PodMountState::Published
+                })
+            });
+            let target = self.shared.paths.csi_publish_target(pod, &dm.dir_name);
+            (target, published)
+        };
+        let unverified = |why: &str| {
+            Error::new(
+                ErrorKind::NotPublished,
+                format!(
+                    "volume {spec_name:?} of pod {pod}: {} {why}",
+                    path.display()
+                ),
+            )
+        };
+        if !published {
+            return Err(unverified("is not published (verified) yet"));
+        }
+        let mounted = self.shared.snapshot_mounts()?.is_mount_point(&path);
+        let symlink = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        if mounted || symlink {
+            Ok(path)
+        } else {
+            Err(unverified(
+                "is no longer the driver's publication (lost mount)",
+            ))
+        }
+    }
+
     /// Status of one actual volume.
     #[must_use]
     pub fn volume_status(&self, key: &UniqueVolumeName) -> Option<VolumeStatus> {
@@ -3494,6 +3678,18 @@ impl<B: VolumeBackend> VolumeManager<B> {
     #[must_use]
     pub fn actor_count(&self) -> usize {
         self.shared.lock().actors.len()
+    }
+
+    /// Number of per-target retry entries held (publish and unpublish back-offs).
+    /// For tests that bound retry state under consumer churn.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn target_retry_entries(&self) -> usize {
+        let st = self.shared.lock();
+        st.backoff
+            .keys()
+            .filter(|(_, s)| matches!(s, Slot::Target(..)))
+            .count()
     }
 
     /// Stops every actor immediately (in-flight operations are abandoned
