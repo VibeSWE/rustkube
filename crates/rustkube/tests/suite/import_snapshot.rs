@@ -28,14 +28,14 @@ enum Op {
     Del,
 }
 
-struct Ev {
+pub(super) struct Ev {
     rev: u64,
     key: String,
     op: Op,
     lease: i64,
 }
 
-fn put(rev: u64, key: &str, value: Vec<u8>) -> Ev {
+pub(super) fn put(rev: u64, key: &str, value: Vec<u8>) -> Ev {
     Ev {
         rev,
         key: key.to_owned(),
@@ -342,7 +342,7 @@ fn meta_page(id: u64, root: u64, total: u64, txid: u64) -> Vec<u8> {
     p
 }
 
-fn etcd_snapshot(h: &[Ev]) -> Vec<u8> {
+pub(super) fn etcd_snapshot(h: &[Ev]) -> Vec<u8> {
     etcd_snapshot_compacted(h, COMPACTED, COMPACTED)
 }
 
@@ -3876,11 +3876,12 @@ fn bundle_crd_generation_negative_zero_imports() {
 /// driver over the K3s root) and written through. The rollback export of
 /// that store then hands K3s the same directory as `hostPath` type
 /// `Directory` with `Retain` (so a missing directory fails the mount instead
-/// of being created empty), also when the directory is absent; after the
-/// policy was flipped to `Delete` the export is refused, `--skip-rejects`
-/// included. Import writes the PV's adoption record in the same transaction
-/// as the PV, and backup and restore carry it byte for byte. Before the fix
-/// the stored bytes (`DirectoryOrCreate`, any policy) passed through.
+/// of being created empty), also when the directory is absent. Import writes
+/// the PV's adoption record in the same transaction, and the export is built
+/// from it: after the live policy was flipped to `Delete` the live PV is no
+/// longer the recorded object, so the export is refused naming the field,
+/// `--skip-rejects` included. Before the fix the stored bytes
+/// (`DirectoryOrCreate`, any policy) passed through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::unreachable, clippy::too_many_lines)]
 async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
@@ -4053,7 +4054,8 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
         fs::read(vol.join("sentinel")).unwrap(),
         b"written on rustkube"
     );
-    // Backup and restore carry the record byte for byte.
+    // Backup and restore carry the record byte for byte (the export above
+    // already read it from the saved snapshot, and refuses without it).
     let restored = root.join("restored");
     let o = cli(&[
         "ctl",
@@ -4109,7 +4111,10 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
         let (refused, out) = export(tag, extra);
         assert_ne!(refused.code, 0, "{tag}: {refused:?}");
         assert!(
-            refused.stdout.contains("pvc-rb1") && refused.stdout.contains("patch it to Retain"),
+            refused.stdout.contains("pvc-rb1")
+                && refused
+                    .stdout
+                    .contains("spec.persistentVolumeReclaimPolicy"),
             "{tag}: {}",
             refused.stdout
         );
