@@ -1263,3 +1263,263 @@ async fn shutdown_abandons_a_long_graceful_kill_and_the_next_kubelet_rekills() {
     );
     assert!(h.op_index("start app#1").is_none(), "{:?}", h.rt.op_names());
 }
+
+/// F-336 r2 tests: an app whose `postStart` exec (`hook`) exits 1, which
+/// ignores `SIGTERM`, with an optional slow `preStop` exec (`drain`, 600 s).
+fn f336_failing_post_start_app(h: &Harness, pre_stop: bool) -> v1::Container {
+    h.rt.script(
+        "app",
+        ContainerScript::default()
+            .ignoring_sigterm()
+            .with_exec(|cmd| match cmd.first().map(String::as_str) {
+                Some("hook") => (Duration::ZERO, 1, String::new()),
+                Some("drain") => (Duration::from_secs(600), 0, String::new()),
+                _ => (Duration::ZERO, 0, String::new()),
+            }),
+    );
+    let mut c = container("app");
+    c.lifecycle = Some(Box::new(v1::Lifecycle {
+        post_start: Some(Box::new(v1::LifecycleHandler {
+            exec: exec_handler(&["hook"]),
+            ..v1::LifecycleHandler::default()
+        })),
+        pre_stop: pre_stop.then(|| {
+            Box::new(v1::LifecycleHandler {
+                exec: exec_handler(&["drain"]),
+                ..v1::LifecycleHandler::default()
+            })
+        }),
+    }));
+    c
+}
+
+fn app_running(h: &Harness, uid: &str) -> bool {
+    h.containers_named(uid, "app")
+        .iter()
+        .any(rk_kubelet::runtime::ContainerInfo::is_running)
+}
+
+/// F336-2 (ruling A2): the stop of a container whose `postStart` failed is
+/// owed to no API object, so a stopping kubelet abandons only its WAIT:
+/// shutdown returns once the runtime has the `StopContainer` request (well
+/// inside 10 s of a 3600 s grace), the runtime's own deadline then kills the
+/// `SIGTERM`-ignoring container, and the restarted kubelet applies the
+/// restart policy to that exit.
+#[tokio::test(start_paused = true)]
+async fn f336_failed_post_start_stop_is_sent_before_shutdown_returns() {
+    let mut h = Harness::start().await;
+    let app = f336_failing_post_start_app(&h, false);
+    let mut p = pod("hooked", vec![app]);
+    p.spec.termination_grace_period_seconds = Some(3600);
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("postStart failed", Duration::from_secs(30), || {
+        h.op_index("exec app hook").is_some()
+    })
+    .await;
+    wait_until("postStart stop sent", Duration::from_secs(30), || {
+        h.op_index("stop app#0 grace=3600s").is_some()
+            || h.op_index("stop app#0 grace=3599s").is_some()
+    })
+    .await;
+
+    let stopping = tokio::time::Instant::now();
+    h.kubelet.shutdown().await;
+    let took = stopping.elapsed();
+    assert!(
+        took < Duration::from_secs(10),
+        "kubelet stop waited the postStart kill out: {took:?}"
+    );
+    assert!(h.kubelet.stop_dispatch_failures().is_empty());
+    assert!(
+        h.ops_matching("sigkill").is_empty(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert!(
+        app_running(&h, &uid),
+        "the stop's grace has not run out yet"
+    );
+
+    let next = Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
+    h.kubelet = next;
+    h.kubelet.start().await.expect("restart");
+    // Past the grace (virtual time): the runtime's deadline SIGKILLs it.
+    wait_until("runtime deadline kill", Duration::from_secs(4000), || {
+        !h.ops_matching("sigkill").is_empty() && !app_running(&h, &uid)
+    })
+    .await;
+    assert_eq!(
+        h.ops_matching("stop app#0 grace=").len(),
+        1,
+        "stopped once, by the request the stopping kubelet sent: {:?}",
+        h.rt.op_names()
+    );
+    // restartPolicy Always: the exit is restarted.
+    wait_until(
+        "restarted per restartPolicy",
+        Duration::from_secs(120),
+        || h.op_index("start app#1").is_some(),
+    )
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// F336-2: a shutdown during the failed-`postStart` kill's `preStop` skips
+/// the rest of the hook and sends `StopContainer` with the grace that is
+/// left, before shutdown returns.
+#[tokio::test(start_paused = true)]
+async fn f336_shutdown_in_post_start_kill_pre_stop_sends_remaining_grace() {
+    let mut h = Harness::start().await;
+    let app = f336_failing_post_start_app(&h, true);
+    let mut p = pod("hooked", vec![app]);
+    p.spec.termination_grace_period_seconds = Some(3600);
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until(
+        "preStop of the postStart kill",
+        Duration::from_secs(30),
+        || h.op_index("exec app drain").is_some(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(h.op_index("stop app#0").is_none(), "{:?}", h.rt.op_names());
+
+    let stopping = tokio::time::Instant::now();
+    h.kubelet.shutdown().await;
+    let took = stopping.elapsed();
+    assert!(took < Duration::from_secs(10), "shutdown took {took:?}");
+    let stops: Vec<String> = h
+        .ops_matching("stop app#0 grace=")
+        .into_iter()
+        .map(|o| o.op)
+        .collect();
+    assert_eq!(stops.len(), 1, "{:?}", h.rt.op_names());
+    let grace: u64 = stops
+        .first()
+        .and_then(|s| s.strip_prefix("stop app#0 grace="))
+        .and_then(|s| s.strip_suffix('s'))
+        .and_then(|s| s.parse().ok())
+        .expect("grace");
+    assert!(
+        (3580..3600).contains(&grace),
+        "the remaining grace, not a fresh 3600 s: {grace}"
+    );
+    assert!(
+        h.op_index("exec app drain")
+            .is_some_and(|d| { h.op_index("stop app#0").is_some_and(|s| s > d) })
+    );
+    assert!(h.kubelet.stop_dispatch_failures().is_empty());
+    wait_until("runtime deadline kill", Duration::from_secs(4000), || {
+        !app_running(&h, &uid)
+    })
+    .await;
+    assert!(
+        !h.ops_matching("sigkill").is_empty(),
+        "{:?}",
+        h.rt.op_names()
+    );
+}
+
+/// F336-2: when the stop request cannot be written (a broken runtime
+/// socket), shutdown stays bounded, records the container id with the
+/// reason (the server logs it at warn) and retries nothing.
+#[tokio::test(start_paused = true)]
+async fn f336_unsent_post_start_stop_is_recorded_and_shutdown_stays_bounded() {
+    let h = Harness::start().await;
+    let app = f336_failing_post_start_app(&h, true);
+    let mut p = pod("hooked", vec![app]);
+    p.spec.termination_grace_period_seconds = Some(3600);
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until(
+        "preStop of the postStart kill",
+        Duration::from_secs(30),
+        || h.op_index("exec app drain").is_some(),
+    )
+    .await;
+    h.rt.fail_stop_dispatches("app", 1);
+
+    let stopping = tokio::time::Instant::now();
+    h.kubelet.shutdown().await;
+    let took = stopping.elapsed();
+    assert!(took < Duration::from_secs(10), "shutdown took {took:?}");
+    let failures = h.kubelet.stop_dispatch_failures();
+    let app_id = h
+        .containers_named(&uid, "app")
+        .first()
+        .map(|c| c.id.clone())
+        .expect("app");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let (id, reason) = failures.first().expect("failure");
+    assert_eq!(id, &app_id);
+    assert!(reason.contains("could not be sent"), "{reason}");
+    assert_eq!(h.ops_matching("stop_unsent app#0").len(), 1);
+    assert!(h.op_index("stop app#0").is_none(), "{:?}", h.rt.op_names());
+    assert!(app_running(&h, &uid));
+}
+
+/// F336-3: only a graceful stop may be abandoned. The forced zero-grace
+/// stop of an incompatible sandbox (a `hostUsers: false` Pod in a
+/// host-user-namespace sandbox) completes even when shutdown begins while
+/// its inventory is in flight: `stop app#0 grace=0s`, no `preStop`, and no
+/// live app when the kubelet detaches.
+#[tokio::test(start_paused = true)]
+async fn f336_forced_stop_completes_when_shutdown_races_it() {
+    let mut h = Harness::start().await;
+    h.rt.script("app", ContainerScript::default().ignoring_sigterm());
+    let mut app = container("app");
+    app.lifecycle = Some(Box::new(v1::Lifecycle {
+        pre_stop: Some(Box::new(v1::LifecycleHandler {
+            exec: exec_handler(&["drain"]),
+            ..v1::LifecycleHandler::default()
+        })),
+        ..v1::Lifecycle::default()
+    }));
+    let mut p = pod("web", vec![app]);
+    p.spec.termination_grace_period_seconds = Some(300);
+    let mut created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    wait_until(
+        "running before the upgrade",
+        Duration::from_secs(10),
+        || h.pod("web").is_some_and(|p| p.status.phase == "Running"),
+    )
+    .await;
+    h.kubelet.shutdown().await;
+
+    created.spec.host_users = Some(false);
+    h.api.force_update(&created).expect("set hostUsers: false");
+    h.rt.reject_user_namespaces(true);
+    // Holds the pod's container inventories (the forced kill's included).
+    h.rt.script_container_listing(
+        &uid,
+        &[rk_kubelet::fake::ListingStep::Slow(Duration::from_secs(20)); 6],
+    );
+    let next = Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
+    h.kubelet = next;
+    h.kubelet.start().await.expect("restart");
+    wait_until(
+        "incompatible sandbox detected",
+        Duration::from_secs(60),
+        || h.events().iter().any(|e| e.message.contains("hostUsers")),
+    )
+    .await;
+    assert!(
+        h.op_index("stop app#").is_none(),
+        "shutdown must begin before the forced stop: {:?}",
+        h.rt.op_names()
+    );
+    h.kubelet.shutdown().await;
+
+    let stops: Vec<String> = h
+        .ops_matching("stop app#")
+        .into_iter()
+        .map(|o| o.op)
+        .collect();
+    assert_eq!(
+        stops,
+        vec!["stop app#0 grace=0s".to_owned()],
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert!(h.ops_matching("exec app drain").is_empty(), "no preStop");
+    assert!(!app_running(&h, &uid), "no live app at detach");
+}
