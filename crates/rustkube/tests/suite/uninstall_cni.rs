@@ -17,6 +17,8 @@
 //!   without persisted settings and `--keep-data`): the first keeps the
 //!   unit, env files, binary and journals, the second finds the same root
 //!   and deletes everything, a third is a no-op;
+//! * R3-5: committed records garbled between scan and `DEL`, which rk-cni's
+//!   own `DEL` tolerates: uninstall's read-error check alone keeps the root;
 //! * R3-3: quoted / escaped agent settings in either env file layout, and
 //!   an agent unit `rustkube agent` refuses, refuse every `--role` before a
 //!   plan exists.
@@ -65,6 +67,19 @@ exit 0
     )
 }
 
+/// The network config list the fixture's `ADD`s journal (ptp + portmap).
+fn net_config() -> NetworkConfigList {
+    NetworkConfigList::from_json_str(
+        &format!(
+            r#"{{"cniVersion":"1.1.0","name":"{CNI_NETWORK}","plugins":[
+                {{"type":"ptp","ipam":{{"type":"host-local"}}}},
+                {{"type":"portmap","capabilities":{{"portMappings":true}}}}]}}"#
+        ),
+        true,
+    )
+    .unwrap()
+}
+
 struct Fixture {
     _tmp: tempfile::TempDir,
     root: PathBuf,
@@ -106,15 +121,7 @@ impl Fixture {
     /// data dir as holding RustKube state.
     fn journal_pods(&self, data: &Path, tag: &str) -> Vec<String> {
         fs::create_dir_all(data.join("pki")).unwrap();
-        let cfg = NetworkConfigList::from_json_str(
-            &format!(
-                r#"{{"cniVersion":"1.1.0","name":"{CNI_NETWORK}","plugins":[
-                    {{"type":"ptp","ipam":{{"type":"host-local"}}}},
-                    {{"type":"portmap","capabilities":{{"portMappings":true}}}}]}}"#
-            ),
-            true,
-        )
-        .unwrap();
+        let cfg = net_config();
         let journal = ResultJournal::new(data.join("cni"));
         (0..PODS)
             .map(|i| {
@@ -816,4 +823,78 @@ fn f322_r3_3_unresolvable_worker_settings_refuse_every_role() {
         let e = fx.try_layout(role).unwrap_err();
         assert!(e.contains(service::AGENT_UNIT), "{role:?}: {e}");
     }
+}
+
+/// R3-5: committed records garbled between the scan and the `DEL`. rk-cni's
+/// own `DEL` tolerates a corrupt committed record (shown on one pod: it
+/// runs the chain and succeeds), but uninstall has no config list of its
+/// own to replay, so its read-error check fails those `DEL`s and is the
+/// only thing keeping the data root: treated as "already gone" (no record
+/// confirmed), the root would be removed with the records.
+#[test]
+fn f322_r3_5_unreadable_record_rk_cni_tolerates_keeps_the_root() {
+    let fx = Fixture::new();
+    let data = fx.path("data");
+    let plugins = fx.plugin_dir("data-cni");
+    let cids = fx.journal_pods(&data, "garbled");
+    let mut layout = Layout::default();
+    layout.data_dirs.push(data.clone());
+    layout.set_cni_path(&data, vec![plugins.clone()], CniPathSource::Persisted);
+    let steps = fx.plan(&layout, &cids);
+    let journal = ResultJournal::new(data.join("cni"));
+    for st in &steps {
+        if let Step::CniDel(a) = st {
+            let p = journal.committed_path(&a.network, &a.container_id, &a.ifname);
+            assert!(p.is_file(), "{}", p.display());
+            fs::write(&p, b"{garbled").unwrap();
+        }
+    }
+    // rk-cni's DEL accepts the first pod's garbled record.
+    let Some(Step::CniDel(first)) = steps.first() else {
+        panic!("{steps:?}");
+    };
+    let rt = rk_cni::CniRuntime::new(rk_cni::CniRuntimeConfig {
+        conf_dir: data.join("cni/net.d"),
+        bin_dirs: vec![plugins],
+        state_dir: data.join("cni"),
+        netns_dir: data.join("cni/netns"),
+        ..rk_cni::CniRuntimeConfig::default()
+    });
+    let att = Attachment::new(
+        &first.container_id,
+        fx.root.join("netns-gone").join(&first.container_id),
+    );
+    rt.del(&net_config(), &att).unwrap();
+    assert!(
+        fx.trace()
+            .contains(&format!("data-cni:portmap:DEL:{}", first.container_id))
+    );
+
+    // The uninstall: the first pod is confirmed gone; the others' records
+    // cannot be read, their DELs fail and the root holding them stays.
+    let results = run(&layout, &steps);
+    assert!(
+        data.join("cni").is_dir(),
+        "the root with the unreadable records was removed"
+    );
+    for (st, r) in steps.iter().zip(&results) {
+        match st {
+            Step::CniDel(a) if a.container_id == first.container_id => {
+                assert!(r.is_ok(), "{r:?}");
+            }
+            Step::CniDel(_) => {
+                let e = r.as_ref().unwrap_err();
+                assert!(e.contains("not readable"), "{e}");
+            }
+            Step::RemoveTree(t) => {
+                assert_eq!(t, &data);
+                let e = r.as_ref().unwrap_err();
+                assert!(e.contains("whose DEL failed"), "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut unverified = Vec::new();
+    scan::cni_attachments(&layout, &mut unverified);
+    assert_eq!(unverified.len(), cids.len() - 1, "{unverified:?}");
 }
