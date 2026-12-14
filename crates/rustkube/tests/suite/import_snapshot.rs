@@ -3431,38 +3431,23 @@ fn beta_crd_with_a_mistyped_version_member_is_a_mandatory_reject() {
     );
 }
 
-/// F-329 A2-R6-3: in etcd and kine snapshots, a stored v1beta1 CRD with the
-/// webhook port written `9443.0` or `9443e0`, or `metadata.generation` written
-/// `1.0`, is a mandatory reject; in a v1 bundle too.
+/// F-329 A2-R6-3: in etcd and kine snapshots, a stored v1beta1 CRD with its
+/// conversion webhook port written `9443.0` or `9443e0`, or `metadata.generation`
+/// written `1.0`, is a mandatory reject; in a v1 bundle too. (The small oldies
+/// fixture: the test's SQLite writer keeps a source in one leaf page.)
 #[test]
 fn beta_crd_with_a_non_integer_token_is_a_mandatory_reject() {
     let root = test_dir("import-crd-beta-int-token");
-    let widget = (
-        "/registry/example.com/widgets/default/w1",
-        cr(
-            "example.com/v1",
-            "Widget",
-            Some("default"),
-            "w1",
-            "b0000000-0000-4000-8000-0000000000fa",
-            json!({"size": 1}),
-            None,
-        ),
-    );
     let reason = "cannot unmarshal number";
-    for (label, to) in [
-        ("fraction", r#""port":9443.0"#),
-        ("exponent", r#""port":9443e0"#),
-    ] {
-        let raw = fixture_text_with("widgets.stored.json", r#""port":9443"#, to);
-        assert_snapshot_crd_refused(
-            &root,
-            label,
-            "widgets.example.com",
-            raw,
-            widget.clone(),
-            reason,
+    for (label, port) in [("fraction", "9443.0"), ("exponent", "9443e0")] {
+        let raw = fixture_text_with(
+            "oldies.stored.json",
+            r#""preserveUnknownFields":false"#,
+            &format!(
+                r#""preserveUnknownFields":false,"conversion":{{"strategy":"Webhook","webhookClientConfig":{{"service":{{"namespace":"n","name":"w","port":{port}}}}},"conversionReviewVersions":["v1beta1"]}}"#
+            ),
         );
+        assert_snapshot_crd_refused(&root, label, "oldies.example.com", raw, oldie_cr(), reason);
     }
     let raw = fixture_text_with(
         "oldies.stored.json",
