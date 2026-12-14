@@ -27,11 +27,13 @@
 //! * **Ownership.** Built-in drivers ([`BUILTIN_DRIVERS`], written by
 //!   [`crate::csi_provisioner`]) are never added, changed or removed by a
 //!   registration; an external plugin claiming a built-in name is refused.
-//!   RC16FC-01-B: when the node's built-in driver is ready
-//!   ([`CsiNodeSync::with_builtin_driver`]), every pass also publishes its
-//!   entry ([`ensure_builtin_driver`], the provisioner's exact entry), so a
-//!   joined worker of a `--disable-agent` control plane, where no
-//!   provisioner runs for the node, lists it too and heals its deletion. Every write is a
+//!   RC16FC-01-B: a node's CSI host reconciles the built-in entry to its
+//!   driver's state ([`CsiNodeSync::with_builtin_driver`]) on every pass:
+//!   ready, the canonical entry ([`builtin_driver_step`], the provisioner's
+//!   exact entry, drift cleared), so a joined worker of a `--disable-agent`
+//!   control plane, where no provisioner runs for the node, lists it too and
+//!   heals it; disabled or failed to open, the entry is removed, so a
+//!   restart never leaves a stale advertisement. Every write is a
 //!   `GET` + merge of only the entry being changed + one `PUT` carrying the
 //!   read `resourceVersion` (retried, bounded, on `409 Conflict` and
 //!   transient failures), so concurrent writers are never clobbered.
@@ -278,30 +280,109 @@ pub fn remove_driver(existing: &[CSINodeDriver], name: &str) -> Option<Vec<CSINo
     )
 }
 
-/// `spec.drivers` listing the built-in driver for `node` (the entry
-/// [`crate::csi_provisioner::csi_node_with_driver`] publishes: `nodeID` = the
-/// node name, no topology keys, no `allocatable`), every other entry kept;
-/// `None` when it is already listed with this `node`'s id.
+/// The built-in driver's canonical `CSINode` entry for `node`: `nodeID` =
+/// the node name, no topology keys (provisioned PVs use
+/// `kubernetes.io/hostname` affinity), no `allocatable` (no volume limit).
+/// What [`crate::csi_provisioner`] and a node whose built-in driver is ready
+/// publish.
 #[must_use]
-pub fn ensure_builtin_driver(existing: &[CSINodeDriver], node: &str) -> Option<Vec<CSINodeDriver>> {
-    let mut drivers = existing.to_vec();
-    if let Some(d) = drivers
-        .iter_mut()
-        .find(|d| d.name == rk_csi_local::DRIVER_NAME)
-    {
-        if d.node_id == node {
-            return None;
-        }
-        d.node_id = node.to_owned();
-    } else {
-        drivers.push(CSINodeDriver {
-            name: rk_csi_local::DRIVER_NAME.to_owned(),
-            node_id: node.to_owned(),
-            topology_keys: None,
-            allocatable: None,
-        });
+pub fn builtin_driver_entry(node: &str) -> CSINodeDriver {
+    CSINodeDriver {
+        name: rk_csi_local::DRIVER_NAME.to_owned(),
+        node_id: node.to_owned(),
+        topology_keys: None,
+        allocatable: None,
     }
-    Some(drivers)
+}
+
+/// Whether `have` and `want` share the fields `ValidateCSINodeUpdate` keeps
+/// immutable: `nodeID` and topology keys (absent = empty, as its semantic
+/// comparison).
+fn same_immutable(have: &CSINodeDriver, want: &CSINodeDriver) -> bool {
+    have.node_id == want.node_id
+        && have.topology_keys.as_deref().unwrap_or_default()
+            == want.topology_keys.as_deref().unwrap_or_default()
+}
+
+fn allocatable_count(d: &CSINodeDriver) -> Option<i32> {
+    d.allocatable.as_ref().and_then(|a| a.count)
+}
+
+/// One step converging `spec.drivers` to the canonical built-in entry
+/// ([`builtin_driver_entry`]), every other entry kept; `None` when already
+/// canonical (`nodeID`, topology keys, `allocatable.count`). Absent: the
+/// entry is appended. Mutable drift (`allocatable`): replaced in place. An
+/// entry with another `nodeID` or other topology keys (immutable): removed,
+/// and the next step, over a fresh read, appends the canonical entry.
+#[must_use]
+pub fn builtin_driver_step(existing: &[CSINodeDriver], node: &str) -> Option<Vec<CSINodeDriver>> {
+    let want = builtin_driver_entry(node);
+    let Some(i) = existing.iter().position(|d| d.name == want.name) else {
+        let mut out = existing.to_vec();
+        out.push(want);
+        return Some(out);
+    };
+    let have = existing.get(i)?;
+    if !same_immutable(have, &want) {
+        return remove_builtin_driver(existing);
+    }
+    if allocatable_count(have) == allocatable_count(&want) {
+        return None;
+    }
+    let mut out = existing.to_vec();
+    if let Some(d) = out.get_mut(i) {
+        *d = want;
+    }
+    Some(out)
+}
+
+/// `spec.drivers` without the built-in driver's entry (every other entry
+/// kept); `None` when it is not listed.
+#[must_use]
+pub fn remove_builtin_driver(existing: &[CSINodeDriver]) -> Option<Vec<CSINodeDriver>> {
+    existing
+        .iter()
+        .any(|d| d.name == rk_csi_local::DRIVER_NAME)
+        .then(|| {
+            existing
+                .iter()
+                .filter(|d| d.name != rk_csi_local::DRIVER_NAME)
+                .cloned()
+                .collect()
+        })
+}
+
+/// What a node's sync does with the built-in driver's `CSINode` entry
+/// ([`CsiNodeSync::with_builtin_driver`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuiltinDriverState {
+    /// Left alone (a sync not attached to a node's CSI host).
+    #[default]
+    Unmanaged,
+    /// The node's built-in driver is ready: its canonical entry is
+    /// published.
+    Ready,
+    /// Disabled (`--no-local-csi`) or failed to open: its entry is removed
+    /// (built-in volumes fail on this node, so it is never advertised).
+    Unavailable,
+}
+
+impl BuiltinDriverState {
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Unmanaged => 0,
+            Self::Ready => 1,
+            Self::Unavailable => 2,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Ready,
+            2 => Self::Unavailable,
+            _ => Self::Unmanaged,
+        }
+    }
 }
 
 /// `Node` annotation mapping each registered CSI driver to its `nodeID`
@@ -606,9 +687,8 @@ struct SyncInner<C> {
     startup_grace: Duration,
     /// Whether start-up reconciliation adopted the published drivers.
     reconciled: std::sync::atomic::AtomicBool,
-    /// Whether this node's built-in driver is ready, so the loop keeps its
-    /// `CSINode` entry published ([`CsiNodeSync::with_builtin_driver`]).
-    builtin: std::sync::atomic::AtomicBool,
+    /// [`BuiltinDriverState`] of this node ([`CsiNodeSync::with_builtin_driver`]).
+    builtin: std::sync::atomic::AtomicU8,
 }
 
 /// A candidate the hook is publishing / published.
@@ -802,7 +882,7 @@ where
                 started: Instant::now(),
                 startup_grace: STARTUP_RECONCILE_GRACE,
                 reconciled: std::sync::atomic::AtomicBool::new(false),
-                builtin: std::sync::atomic::AtomicBool::new(false),
+                builtin: std::sync::atomic::AtomicU8::new(BuiltinDriverState::Unmanaged.to_u8()),
             }),
         })
     }
@@ -816,18 +896,23 @@ where
         self
     }
 
-    /// RC16FC-01-B: this node's built-in driver is ready, so every pass
-    /// also keeps its `CSINode` entry published
-    /// ([`ensure_builtin_driver`]: created with the `CSINode`, healed after a
-    /// deletion, external entries kept), whether or not a provisioner runs
-    /// for this node: on a joined worker of a `--disable-agent` control
-    /// plane none does. Converges to exactly the entry the server's
-    /// provisioner writes for its own node, so both may run.
+    /// RC16FC-01-B: every pass also reconciles the built-in driver's
+    /// `CSINode` entry to `state`, whether or not a provisioner runs for
+    /// this node (on a joined worker of a `--disable-agent` control plane
+    /// none does). [`BuiltinDriverState::Ready`]: the canonical entry
+    /// ([`builtin_driver_step`]: created with the `CSINode`, healed after a
+    /// deletion, drift cleared), exactly what the server's provisioner
+    /// writes for its own node, so both may run.
+    /// [`BuiltinDriverState::Unavailable`]: the entry is removed (a ready
+    /// earlier boot's advertisement does not survive a restart with the
+    /// driver disabled or failed); an absent `CSINode` is never created for
+    /// it. Every write is `resourceVersion`-guarded and keeps the external
+    /// entries.
     #[must_use]
-    pub fn with_builtin_driver(self) -> Self {
+    pub fn with_builtin_driver(self, state: BuiltinDriverState) -> Self {
         self.inner
             .builtin
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+            .store(state.to_u8(), std::sync::atomic::Ordering::SeqCst);
         self
     }
 
@@ -1046,12 +1131,33 @@ where
         Box::pin(self.install_locked(driver, true)).await
     }
 
-    /// Publishes the built-in driver's `CSINode` entry
+    /// Reconciles the built-in driver's `CSINode` entry to `state`
     /// ([`Self::with_builtin_driver`]). `Ok(true)` when written.
-    async fn ensure_builtin(&self) -> Result<bool, SyncError> {
+    async fn reconcile_builtin(&self, state: BuiltinDriverState) -> Result<bool, SyncError> {
         let _op = self.inner.op.lock().await;
         let node = self.inner.node.as_str();
-        Box::pin(self.update_csi_node(|existing| Ok(ensure_builtin_driver(existing, node)))).await
+        match state {
+            BuiltinDriverState::Unmanaged => Ok(false),
+            BuiltinDriverState::Unavailable => {
+                Box::pin(self.update_csi_node(|existing| Ok(remove_builtin_driver(existing)))).await
+            }
+            BuiltinDriverState::Ready => {
+                // At most two writes: removing an entry with immutable
+                // drift, then (over a fresh read) appending the canonical
+                // one.
+                let mut wrote = false;
+                for _ in 0..2 {
+                    let step = Box::pin(
+                        self.update_csi_node(|existing| Ok(builtin_driver_step(existing, node))),
+                    );
+                    if !step.await? {
+                        break;
+                    }
+                    wrote = true;
+                }
+                Ok(wrote)
+            }
+        }
     }
 
     /// Re-applies the *currently* registered entry of `name`, read from the
@@ -1112,13 +1218,16 @@ where
     /// again), and stays while deferred or failing.
     pub async fn pass(&self, removals: &mut BTreeSet<String>) -> BTreeMap<String, SyncError> {
         let mut errors = BTreeMap::new();
-        if self.inner.builtin.load(std::sync::atomic::Ordering::SeqCst) {
-            match Box::pin(self.ensure_builtin()).await {
+        let state = BuiltinDriverState::from_u8(
+            self.inner.builtin.load(std::sync::atomic::Ordering::SeqCst),
+        );
+        if state != BuiltinDriverState::Unmanaged {
+            match Box::pin(self.reconcile_builtin(state)).await {
                 Ok(true) => log::info(
                     "csi-node-sync",
-                    "builtin_driver_installed",
+                    "builtin_driver_reconciled",
                     format!(
-                        "node={} driver={}",
+                        "node={} driver={} state={state:?}",
                         log::quote_value(&self.inner.node),
                         log::quote_value(rk_csi_local::DRIVER_NAME)
                     ),
@@ -1413,26 +1522,57 @@ mod tests {
     }
 
     #[test]
-    fn ensure_builtin_driver_publishes_the_provisioner_entry_and_keeps_others() {
+    fn builtin_driver_step_converges_to_the_canonical_entry_and_keeps_others() {
         let want = drv(BUILTIN, "n1", &[], None);
-        assert_eq!(ensure_builtin_driver(&[], "n1"), Some(vec![want.clone()]));
+        assert_eq!(builtin_driver_entry("n1"), want);
+        assert_eq!(builtin_driver_step(&[], "n1"), Some(vec![want.clone()]));
         let ext = drv("b.csi", "b-id", &["k"], Some(3));
         assert_eq!(
-            ensure_builtin_driver(core::slice::from_ref(&ext), "n1"),
+            builtin_driver_step(core::slice::from_ref(&ext), "n1"),
             Some(vec![ext.clone(), want.clone()])
         );
         assert_eq!(
-            ensure_builtin_driver(&[ext.clone(), want.clone()], "n1"),
+            builtin_driver_step(&[ext.clone(), want.clone()], "n1"),
             None
         );
+        // Absent topology keys equal empty ones (the apiserver's semantic
+        // comparison); likewise an `allocatable` without a count.
+        let mut empty = want.clone();
+        empty.topology_keys = Some(Vec::new());
+        empty.allocatable = Some(Box::new(VolumeNodeResources { count: None }));
+        assert_eq!(builtin_driver_step(&[empty], "n1"), None);
+        // Mutable drift: replaced in place.
         assert_eq!(
-            ensure_builtin_driver(&[drv(BUILTIN, "old", &[], None), ext.clone()], "n1"),
-            Some(vec![want.clone(), ext])
+            builtin_driver_step(&[drv(BUILTIN, "n1", &[], Some(5)), ext.clone()], "n1"),
+            Some(vec![want.clone(), ext.clone()])
         );
-        // The provisioner publishes exactly this entry.
+        // Immutable drift: removed first, appended by the next step.
+        for bad in [
+            drv(BUILTIN, "old", &[], None),
+            drv(BUILTIN, "n1", &["z"], None),
+        ] {
+            let removed = builtin_driver_step(&[bad, ext.clone()], "n1").expect("removal");
+            assert_eq!(removed, vec![ext.clone()]);
+            assert_eq!(
+                builtin_driver_step(&removed, "n1"),
+                Some(vec![ext.clone(), want.clone()])
+            );
+        }
+        assert_eq!(
+            remove_builtin_driver(&[want.clone(), ext.clone()]),
+            Some(vec![ext.clone()])
+        );
+        assert_eq!(remove_builtin_driver(core::slice::from_ref(&ext)), None);
+        // The provisioner takes the same steps.
         let c = crate::csi_provisioner::csi_node_with_driver(None, "n1").unwrap();
-        assert_eq!(c.spec.drivers, Some(vec![want]));
+        assert_eq!(c.spec.drivers, Some(vec![want.clone()]));
         assert!(crate::csi_provisioner::csi_node_with_driver(Some(&c), "n1").is_none());
+        let mut drifted = c;
+        drifted.spec.drivers = Some(vec![drv(BUILTIN, "old", &[], Some(2)), ext.clone()]);
+        let step = crate::csi_provisioner::csi_node_with_driver(Some(&drifted), "n1").unwrap();
+        assert_eq!(step.spec.drivers, Some(vec![ext.clone()]));
+        let step = crate::csi_provisioner::csi_node_with_driver(Some(&step), "n1").unwrap();
+        assert_eq!(step.spec.drivers, Some(vec![ext, want]));
     }
 
     #[test]
