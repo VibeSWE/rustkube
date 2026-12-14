@@ -493,15 +493,20 @@ draining_nonserving_case() { # R4-1: a draining (serving) endpoint keeps its flo
 }
 draining_nonserving_case || true
 
+snap() { # DO-NOT-LAND probe: conntrack + nft views of the probe flows on both nodes
+  { echo "== $1 $(date +%s.%N)"; for n in rkB rkA; do echo "-- $n conntrack"; on $n "sudo -n conntrack -L -p udp 2>/dev/null | grep -E 'sport=(40060|40090|40091) '" || true; done
+    echo "-- rkB nft (WDIP=${WDIP:-} USVC=${USVC:-})"; on rkB "sudo -n nft list tables; sudo -n nft list table inet rustkube_proxy 2>/dev/null | grep -n -E '${WDIP:-none}|${USVC:-none}' | head -20" || true
+    echo "-- rkA nft"; on rkA "sudo -n nft list table inet rustkube_proxy 2>/dev/null | grep -n -E '${WDIP:-none}' | head -10" || true; } >>"$O/probe.txt" 2>&1; }
 withdrawn_case() { # R4: an endpoint address withdrawn (no restart) loses its flow; restored, the flow answers from it again
   local p twd trs tend
   p=$(on rkB "python3 $T/udp_flow.py $WDIP 40060 once" 2>&1 | tail -1)
   [ "$p" = wd-x ] || { case_line udp_withdrawn_restored FAIL "setup: probe to $WDIP answered '$p'"; return; }
   ctlog_start wd "-p udp"; flow_start 40060 "$WDIP"; sleep 6
-  k label pod -n rkdp wd-x app=rkdp-wd-off --overwrite >/dev/null
-  for _ in $(seq 1 30); do [ -z "$(eps rkdp-wd)" ] && break; sleep 1; done; twd=$(date +%s); sleep 15
-  k label pod -n rkdp wd-x app=rkdp-wd --overwrite >/dev/null
-  for _ in $(seq 1 30); do [ "$(eps rkdp-wd)" = wd-x ] && break; sleep 1; done; trs=$(date +%s); sleep 20; tend=$(date +%s)
+  snap wd-before
+  k label pod -n rkdp wd-x app=rkdp-wd-off --overwrite >/dev/null; echo "wd label off $(date +%s.%N)" >>"$O/probe.txt"
+  for _ in $(seq 1 30); do [ -z "$(eps rkdp-wd)" ] && break; sleep 1; done; twd=$(date +%s); snap wd-withdrawn; k get endpointslices -n rkdp -l kubernetes.io/service-name=rkdp-wd -o yaml >>"$O/probe.txt" 2>&1; sleep 7; snap wd-withdrawn-7s; sleep 8
+  k label pod -n rkdp wd-x app=rkdp-wd --overwrite >/dev/null; echo "wd label on $(date +%s.%N)" >>"$O/probe.txt"
+  for _ in $(seq 1 30); do [ "$(eps rkdp-wd)" = wd-x ] && break; sleep 1; done; trs=$(date +%s); snap wd-restored; sleep 20; tend=$(date +%s)
   ctlog_stop wd; flow_stop 40060
   local dw x o t lx lo lt; dw=$(destroys wd 40060 $((twd - 2)) "$trs"); read -r x o t < <(answers 40060 wd-x $((twd + 5)) "$trs"); read -r lx lo lt < <(answers 40060 wd-x $((tend - 10)) "$tend")
   local why="flow 40060 -> $WDIP:5353: address withdrawn: DESTROY $dw, answers wd-x while withdrawn (from +5 s) $x; restored: last 10 s wd-x=$lx other=$lo none=$lt"
@@ -696,7 +701,7 @@ uninst_flush_case() { # R4-5: agent `uninstall --keep-data` deletes the kept tab
   on rkB "sudo -n rm -rf /var/tmp/rk-un && sudo -n mkdir -p /var/tmp/rk-un && sudo -n cp $P/rustkube /var/tmp/rk-un/rustkube"
   tun=$(date +%s)
   on rkB "sudo -n /var/tmp/rk-un/rustkube uninstall --keep-data --bin /var/tmp/rk-un/rustkube -o json" >"$O/uninstall-agent-keepdata.json" 2>&1 || true
-  sleep 6; after=$(handle rkB)
+  sleep 6; after=$(handle rkB); snap un-after-uninstall
   step=$(python3 -I -c 'import json,sys
 try: d = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])
 except (OSError, ValueError, IndexError): print("no-json"); sys.exit()
@@ -716,7 +721,7 @@ print(";".join("%s:%s:%s" % (x.get("action"), x.get("status"), (x.get("error") o
   # rollback to rc16 bytes (fake runtime: uninstall stopped this node's runtime), proxy enabled, then disabled
   local FR=(--drop-opt=--runtime-socket --drop-opt=--cgroup-parent --add=--fake-runtime) t1 t2 x o t x2 o2 hon hoff tr1
   if helper start agent --bin-dir "$P16" "${FR[@]}" >>"$O/dp.log" && agent_ready; then
-    sleep 20; t1=$(date +%s); hon=$(handle rkB)
+    snap rc16-started; sleep 20; t1=$(date +%s); hon=$(handle rkB); snap rc16-20s
     flow_stop 40090; flow_stop 40091
     read -r x o t < <(answers 40090 udp-y $((t1 - 10)) "$t1"); read -r x2 o2 _ < <(answers 40091 np-y $((t1 - 10)) "$t1")
     local why2="rc16 agent (proxy on) after uninstall --keep-data: table ${hon:-none}; last 10 s ClusterIP flow udp-y=$x other=$o none=$t, NodePort flow np-y=$x2 other=$o2"

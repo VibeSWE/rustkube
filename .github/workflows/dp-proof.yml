@@ -5,7 +5,7 @@
 name: dp-proof
 on:
   push:
-    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5"]
+    branches: ["t3/rc17-dp-probe-r6"]
 permissions:
   contents: read
 concurrency:
@@ -74,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [pos]
     runs-on: ubuntu-24.04
     timeout-minutes: 220
     steps:
