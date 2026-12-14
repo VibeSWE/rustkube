@@ -5392,7 +5392,7 @@ impl<E: KubeletEnv> Worker<E> {
         let rt = Arc::clone(&self.sh.deps.runtime);
         let host = self.probe_host();
         if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.post_start.as_deref()) {
-            let timeout = pod_grace(&self.pod).max(defaults::MIN_SIDECAR_GRACE);
+            let timeout = crate::lifecycle::post_start_timeout(&self.pod);
             let out = run_hook(&*rt, id, h, c, &host, timeout).await;
             if !out.ok {
                 // Upstream never puts hook output / argv in the event (secrets).
@@ -7186,6 +7186,95 @@ mod tests {
             exec.is_some_and(|e| stop.is_some_and(|s| e < s)),
             "hook lost to a late first poll of the container task: {ops:?}"
         );
+    }
+
+    /// F-332 × F-349 / F-336 (D1): a graceful kill handed `i64::MAX` or
+    /// `i64::MAX - 1` seconds of grace never overflows `Instant + grace`
+    /// (`kill_container`'s deadline, F-336, and the hook/stop deadline,
+    /// F-349): both saturate at [`crate::lifecycle::MAX_GRACE`], `preStop`
+    /// runs, and the stop carries the saturated rest. Today's callers clamp
+    /// the grace first (`grace_from_secs`, `MAX_KILL_GRACE`); this pins the
+    /// kill path itself.
+    #[tokio::test(start_paused = true)]
+    async fn huge_kill_grace_saturates_the_deadline() {
+        use crate::fake::{FakeApiServer, FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
+        for secs in [i64::MAX, i64::MAX - 1] {
+            let clock: crate::clock::SharedClock = Arc::new(crate::clock::TokioClock::new(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            ));
+            let rt = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+            let deps = crate::Deps::<crate::fake::FakeEnv> {
+                client: Arc::new(FakeApiServer::new(Arc::clone(&clock))),
+                runtime: Arc::clone(&rt),
+                images: Arc::new(FakeImages::default()),
+                volumes: Arc::new(FakeVolumes::default()),
+                network: Arc::new(FakeNetwork::default()),
+                clock,
+            };
+            let kubelet =
+                crate::Kubelet::new(deps, crate::KubeletConfig::new("node-1")).expect("kubelet");
+            rt.script(
+                "app",
+                crate::fake::ContainerScript::default()
+                    .with_exec(|_| (Duration::ZERO, 0, String::new())),
+            );
+            let _id = rt.start_container_out_of_band("uid-1", "web", "default", "app", "app:1");
+            let mut p = v1::Pod::default();
+            p.metadata.name = "web".to_owned();
+            p.metadata.namespace = "default".to_owned();
+            p.metadata.uid = "uid-1".to_owned();
+            p.spec.containers = Some(vec![v1::Container {
+                name: "app".to_owned(),
+                image: "app:1".to_owned(),
+                lifecycle: Some(Box::new(v1::Lifecycle {
+                    pre_stop: Some(Box::new(v1::LifecycleHandler {
+                        exec: Some(Box::new(v1::ExecAction {
+                            command: vec!["/bin/drain".to_owned()],
+                        })),
+                        ..v1::LifecycleHandler::default()
+                    })),
+                    ..v1::Lifecycle::default()
+                })),
+                ..v1::Container::default()
+            }]);
+            let pod = Arc::new(crate::api::Typed(p));
+            let sh = kubelet.shared();
+            let list = sh
+                .deps
+                .runtime
+                .list_containers(Some("uid-1"))
+                .await
+                .expect("list");
+            let marks = Arc::new(KillMarks::default());
+            let mode = KillMode::Graceful {
+                grace: Duration::from_secs(u64::try_from(secs).expect("positive")),
+                hooks: true,
+            };
+            assert!(
+                Box::pin(kill_listed(sh, &pod, list, mode, "10.0.0.1", Some(&marks))).await,
+                "{secs}: stopped"
+            );
+            let ops = rt.op_names();
+            let exec = ops
+                .iter()
+                .position(|o| o.starts_with("exec app /bin/drain"));
+            let stop = ops.iter().position(|o| o.starts_with("stop app#0 grace="));
+            assert!(
+                exec.is_some_and(|e| stop.is_some_and(|s| e < s)),
+                "{secs}: preStop, then the stop: {ops:?}"
+            );
+            let sent: u64 = stop
+                .and_then(|i| ops.get(i))
+                .and_then(|o| o.strip_prefix("stop app#0 grace="))
+                .and_then(|g| g.strip_suffix('s'))
+                .and_then(|g| g.parse().ok())
+                .expect("stop grace");
+            let max = crate::lifecycle::MAX_GRACE.as_secs();
+            assert!(
+                sent <= max && sent + 1 >= max,
+                "{secs}: the stop carries the saturated rest ({max} s): {sent} s"
+            );
+        }
     }
 
     /// F-289 r7 / F-303: the `Localhost` create gate refuses on `Missing`,
