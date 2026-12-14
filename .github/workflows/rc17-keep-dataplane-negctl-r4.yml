@@ -1,0 +1,63 @@
+# DO-NOT-LAND: RC16FC-07 r4 negative control. Each leg applies ONE control
+# commit (reverting one fix behind the same signatures) on the fix head and
+# runs the tests meant to catch it; every leg is expected to FAIL.
+name: rc17-keep-dataplane-negctl-r4
+on:
+  push:
+    branches: [t3/rc17-restart-keep-dataplane-negative-control-r4]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FIX: ba529fa5f4eeb1c87a2c4b2b4c06673b23d2a273
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: r3-1
+            control: 5580a628e31e6386003d01abe58add0f84e1e102
+            tests: -p rk-proxy-nft -E 'test(rc16fc07_)'
+          - leg: r3-2
+            control: ebfc071c67911ec3417d2215bdeee588ecabb02c
+            tests: -p rk-proxy-model -p rk-proxy-nft -E 'test(serving_endpoints_follow_upstream_is_serving) | test(rc16fc07_)'
+          - leg: r3-3
+            control: 4e039dacce12aabfc477086aa9b6c029e9e97c1a
+            tests: -p rk-proxy-nft -E 'test(rc16fc07_)'
+          - leg: r3-4
+            control: 71793e000c381c96dd223a13094618c62e7681ea
+            tests: -p rustkube-server-single -E 'test(rc16fc07)'
+          - leg: r3-5
+            control: 5405d135c0c44121c8fbd6822f6688f3f285b02c
+            tests: -p rustkube -E 'test(proxy_defaults_on_with_a_real_runtime) | test(disabling_the_proxy_retires_the_kept_table)'
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply one control on the fix head
+        run: |
+          git -c user.name=ci -c user.email=ci@invalid checkout -q "$FIX"
+          git -c user.name=ci -c user.email=ci@invalid cherry-pick -n "${{ matrix.control }}"
+          git diff --stat HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: targeted tests (expected to fail)
+        run: cargo nextest run --locked ${{ matrix.tests }} --no-fail-fast -j 2 --build-jobs 2
