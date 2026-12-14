@@ -1352,7 +1352,7 @@ fn requeue_stuck(d: &Deployment, status: &DeploymentStatus, now: Time) -> Reconc
         return ReconcileAction::Done;
     }
     let at = time_add_secs(current.last_update_time, i64::from(deadline));
-    let after = at.unix_seconds() - now.unix_seconds();
+    let after = at.unix_seconds().saturating_sub(now.unix_seconds());
     if after < 1 {
         return ReconcileAction::Requeue;
     }
@@ -1458,6 +1458,27 @@ mod tests {
         let s = calculate_status(&[&rs], Some(&rs), &d, now);
         assert_eq!(s.unavailable_replicas, 3);
         assert!(get_condition(&s, cond::AVAILABLE).is_some_and(|c| c.status == "False"));
+    }
+
+    /// F-332: a `lastUpdateTime` near `i64::MIN` (protobuf) never
+    /// overflows the requeue arithmetic.
+    #[test]
+    fn requeue_stuck_saturates_extreme_times() {
+        let mut d = Deployment::default();
+        d.spec.replicas = Some(1);
+        d.spec.progress_deadline_seconds = Some(i32::MAX - 1); // MaxInt32 means "no deadline"
+        d.status.conditions.push(new_condition(
+            cond::PROGRESSING,
+            "True",
+            reason::RS_UPDATED,
+            String::new(),
+            Time::from_unix_seconds(i64::MIN),
+        ));
+        let s = DeploymentStatus::default();
+        assert_eq!(
+            requeue_stuck(&d, &s, Time::from_unix_seconds(i64::MAX)),
+            ReconcileAction::Requeue
+        );
     }
 
     #[test]
