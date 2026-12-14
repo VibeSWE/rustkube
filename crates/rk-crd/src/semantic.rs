@@ -281,6 +281,14 @@ impl Parser<'_> {
 /// order and whitespace are not changes; `int64` and `float64` never compare
 /// equal, integers compare exactly. Bytes that do not decode compare byte for
 /// byte.
+///
+/// Restriction (F-320 audit2 R4-2): the input must be valid UTF-8 to decode.
+/// Go's decoder turns each invalid byte inside a string or key into U+FFFD
+/// (`decode.go:1415-1419`), so upstream finds `"\xff"` equal to
+/// `"\ufffd"`; here such a document does not decode and compares byte for
+/// byte, so it is unequal to anything but identical bytes. No persisted
+/// schema can hold such bytes: the compiler parses the schema as UTF-8 JSON
+/// first (`compile.rs`, `DynDoc::parse`).
 #[must_use]
 pub fn json_semantically_equal(a: &[u8], b: &[u8]) -> bool {
     match (decode(a), decode(b)) {
@@ -346,7 +354,48 @@ fn canonical(raw: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = String::new();
-    write_canonical(&v, &mut out);
+    write_canonical(&v, &mut out, Mode::Compare);
+    Some(out.into_bytes())
+}
+
+/// The two uses of the canonical encoding.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Mode {
+    /// Comparison bytes only ([`canonical`]): a `float64` is `F` plus its
+    /// bit pattern, both zeros collapse, a `null` default is dropped and an
+    /// empty map is none.
+    Compare,
+    /// JSON for the compiler ([`decode_values_like_go`]): an `int64` is its
+    /// decimal, a `float64` its shortest round-trip exponent form
+    /// (`9.223372036854776e18`), which every JSON parser here reads back as
+    /// the same `f64`, never as an integer.
+    Compile,
+}
+
+/// Rewrites every raw JSON value the compiler reads (`default`, `example`,
+/// `enum` members, at every nested schema) into the value upstream's
+/// `UnmarshalCaseSensitivePreserveInts` decodes from it (see the module
+/// docs), so the compiled schema is the same for any two spellings upstream
+/// cannot tell apart: `9223372036854775808` and `9223372036854775809` both
+/// compile to the `float64` 2^63, `1.0` and `1e0` to `1.0`, `[1, 2]` and
+/// `[1,2]` alike. A value that does not decode is left as it is (the
+/// compiler then refuses it as before).
+///
+/// rc16 compiled an integer token above `i64::MAX` as an exact `u64` and
+/// refused one outside the `u64` range; upstream decodes both as `float64`,
+/// and so does this. Values in `i64` range and every float compile exactly
+/// as before. The bytes a defaulted `float64` gets in a custom resource
+/// differ from Go's `encoding/json` only by F-347 (a whole float is written
+/// `9223372036854776000.0`, Go writes `9223372036854776000`).
+pub(crate) fn decode_values_like_go(p: &mut JSONSchemaProps) {
+    walk(p, Mode::Compile);
+}
+
+/// [`Mode::Compile`] for one raw value; `None` keeps the original bytes.
+fn compile_json(raw: &[u8]) -> Option<Vec<u8>> {
+    let v = decode(raw)?;
+    let mut out = String::new();
+    write_canonical(&v, &mut out, Mode::Compile);
     Some(out.into_bytes())
 }
 
@@ -368,11 +417,16 @@ fn write_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn write_canonical(v: &Decoded, out: &mut String) {
+fn write_canonical(v: &Decoded, out: &mut String, mode: Mode) {
     match v {
         Decoded::Null => out.push_str("null"),
         Decoded::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Decoded::Int(i) => out.push_str(&i.to_string()),
+        Decoded::Float(f) if mode == Mode::Compile => {
+            // `{:e}` is the shortest exponent form that parses back to `f`.
+            let text = format!("{f:e}");
+            out.push_str(&text);
+        }
         Decoded::Float(f) => {
             out.push('F');
             // `==` makes both zeros one value.
@@ -390,7 +444,7 @@ fn write_canonical(v: &Decoded, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                write_canonical(item, out);
+                write_canonical(item, out, mode);
             }
             out.push(']');
         }
@@ -402,7 +456,7 @@ fn write_canonical(v: &Decoded, out: &mut String) {
                 }
                 write_str(k, out);
                 out.push(':');
-                write_canonical(item, out);
+                write_canonical(item, out, mode);
             }
             out.push('}');
         }
@@ -420,24 +474,54 @@ fn canonical_optional(j: &mut Option<Json>) {
 }
 
 fn normalize(p: &mut JSONSchemaProps) {
-    canonical_optional(&mut p.default);
-    canonical_optional(&mut p.example);
-    for e in &mut p.enum_ {
-        if let Some(raw) = e.raw() {
-            *e = Json::new(canonical(raw).unwrap_or_else(|| b"null".to_vec()));
+    walk(p, Mode::Compare);
+}
+
+/// Rewrites one raw value in place for `mode`.
+fn rewrite(j: &mut Json, mode: Mode) {
+    let Some(raw) = j.raw() else {
+        return;
+    };
+    let next = match mode {
+        Mode::Compare => canonical(raw).unwrap_or_else(|| b"null".to_vec()),
+        Mode::Compile => match compile_json(raw) {
+            Some(b) => b,
+            None => return,
+        },
+    };
+    *j = Json::new(next);
+}
+
+fn walk(p: &mut JSONSchemaProps, mode: Mode) {
+    match mode {
+        Mode::Compare => {
+            canonical_optional(&mut p.default);
+            canonical_optional(&mut p.example);
+            p.enum_.iter_mut().for_each(|e| rewrite(e, mode));
+        }
+        Mode::Compile => {
+            for j in p
+                .default
+                .iter_mut()
+                .chain(p.example.iter_mut())
+                .chain(p.enum_.iter_mut())
+            {
+                rewrite(j, mode);
+            }
         }
     }
+    let mut recurse = |s: &mut JSONSchemaProps| walk(s, mode);
     if let Some(items) = p.items.as_deref_mut() {
         if let Some(s) = items.schema.as_deref_mut() {
-            normalize(s);
+            recurse(s);
         }
-        items.json_schemas.iter_mut().for_each(normalize);
+        items.json_schemas.iter_mut().for_each(&mut recurse);
     }
-    p.all_of.iter_mut().for_each(normalize);
-    p.one_of.iter_mut().for_each(normalize);
-    p.any_of.iter_mut().for_each(normalize);
+    p.all_of.iter_mut().for_each(&mut recurse);
+    p.one_of.iter_mut().for_each(&mut recurse);
+    p.any_of.iter_mut().for_each(&mut recurse);
     if let Some(s) = p.not.as_deref_mut() {
-        normalize(s);
+        recurse(s);
     }
     for or_bool in [
         p.additional_properties.as_deref_mut(),
@@ -447,7 +531,7 @@ fn normalize(p: &mut JSONSchemaProps) {
     .flatten()
     {
         if let Some(s) = or_bool.schema.as_deref_mut() {
-            normalize(s);
+            recurse(s);
         }
     }
     for map in [
@@ -456,25 +540,27 @@ fn normalize(p: &mut JSONSchemaProps) {
         &mut p.definitions,
     ] {
         // Semantic.DeepEqual: a nil map equals an empty one.
-        if map
-            .as_ref()
-            .is_some_and(std::collections::BTreeMap::is_empty)
+        if mode == Mode::Compare
+            && map
+                .as_ref()
+                .is_some_and(std::collections::BTreeMap::is_empty)
         {
             *map = None;
         }
         map.iter_mut()
             .flat_map(|m| m.values_mut())
-            .for_each(normalize);
+            .for_each(&mut recurse);
     }
-    if p.dependencies
-        .as_ref()
-        .is_some_and(std::collections::BTreeMap::is_empty)
+    if mode == Mode::Compare
+        && p.dependencies
+            .as_ref()
+            .is_some_and(std::collections::BTreeMap::is_empty)
     {
         p.dependencies = None;
     }
     for dep in p.dependencies.iter_mut().flat_map(|m| m.values_mut()) {
         if let Some(s) = dep.schema.as_deref_mut() {
-            normalize(s);
+            recurse(s);
         }
     }
 }
@@ -663,5 +749,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn f320_r5_invalid_utf8_does_not_decode() {
+        // Go decodes each invalid byte to U+FFFD (equal to "\ufffd"); here a
+        // document that is not UTF-8 never decodes and compares byte for byte.
+        assert!(decode(b"\"\xff\"").is_none());
+        assert!(!json_semantically_equal(b"\"\xff\"", b"\"\\ufffd\""));
+        assert!(!json_semantically_equal(
+            b"{\"\xff\":1}",
+            b"{\"\\ufffd\":1}"
+        ));
+        assert!(!json_semantically_equal(
+            b"{\"k\":\"\xff\"}",
+            b"{\"k\":\"\xfe\"}"
+        ));
+        assert!(json_semantically_equal(b"\"\xff\"", b"\"\xff\""));
+    }
+
+    #[test]
+    fn f320_r5_compiled_values_are_what_upstream_decodes() {
+        let compiled =
+            |raw: &str| compile_json(raw.as_bytes()).map(|b| String::from_utf8(b).unwrap());
+        for (raw, want) in [
+            ("9223372036854775808", "9.223372036854776e18"),
+            ("9223372036854775809", "9.223372036854776e18"),
+            ("18446744073709551616", "1.8446744073709552e19"),
+            ("-9223372036854775809", "-9.223372036854776e18"),
+            ("9223372036854775807", "9223372036854775807"),
+            ("-9223372036854775808", "-9223372036854775808"),
+            ("5", "5"),
+            ("-0", "0"),
+            ("1.0", "1e0"),
+            ("1e0", "1e0"),
+            ("1000", "1000"),
+            ("1e3", "1e3"),
+            ("2.5", "2.5e0"),
+            ("-0.0", "-0e0"),
+            ("null", "null"),
+            ("\"a\\u0001\\\"\"", "\"a\\u0001\\\"\""),
+            (
+                r#"{ "b": [1, 2.5], "a": "x", "a": "y" }"#,
+                r#"{"a":"y","b":[1,2.5e0]}"#,
+            ),
+        ] {
+            assert_eq!(compiled(raw).as_deref(), Some(want), "{raw}");
+        }
+        assert_eq!(
+            compiled("1e400"),
+            None,
+            "a value Go fails to decode stays as it is"
+        );
+        // Every compiled float parses back to the same f64 and never as an integer.
+        for raw in [
+            "9223372036854775809",
+            "1.0",
+            "2.5",
+            "1e-7",
+            "1.7976931348623157e308",
+        ] {
+            let out = compiled(raw).unwrap();
+            assert!(out.contains('e'), "{out}");
+            assert_eq!(out.parse::<f64>().ok(), raw.parse::<f64>().ok());
+        }
+        // Applied to every value of a schema, nested ones included.
+        let mut p = schema(
+            r#"{"type":"object","properties":{"p":{"type":"integer","default":9223372036854775809,"enum":[9223372036854775808, 1]},"o":{"type":"object","properties":{"q":{"type":"number","example":1.0}}}}}"#,
+        )
+        .open_api_v3_schema
+        .map(|b| *b)
+        .unwrap();
+        decode_values_like_go(&mut p);
+        let props = p.properties.as_ref().unwrap();
+        let raw =
+            |j: Option<&Json>| String::from_utf8(j.and_then(Json::raw).unwrap().to_vec()).unwrap();
+        assert_eq!(raw(props["p"].default.as_ref()), "9.223372036854776e18");
+        assert_eq!(raw(props["p"].enum_.first()), "9.223372036854776e18");
+        assert_eq!(raw(props["p"].enum_.get(1)), "1");
+        let q = &props["o"].properties.as_ref().unwrap()["q"];
+        assert_eq!(raw(q.example.as_ref()), "1e0");
     }
 }
