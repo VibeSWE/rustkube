@@ -78,6 +78,72 @@ async fn pre_stop_then_sigterm_then_sigkill_within_grace() {
     h.kubelet.shutdown().await;
 }
 
+/// F-349: a kill whose container inventory fails touched no container, so
+/// its retry still owes the `preStop` hook and the full grace (upstream
+/// `pod_workers.go:1288-1315,1336-1339` retries `SyncTerminatingPod` with
+/// the same grace; `kuberuntime_container.go:896-897` runs the hook). The
+/// pod's listing fails across at least one retry: no container is touched
+/// meanwhile, then the first real kill runs the hook and gives the app the
+/// whole grace, not the 2 s retry minimum.
+#[tokio::test(start_paused = true)]
+async fn pre_stop_and_full_grace_survive_a_failed_kill_inventory() {
+    let h = Harness::start().await;
+    h.rt.script(
+        "app",
+        ContainerScript::default().with_exec(|_| (Duration::from_secs(3), 0, String::new())),
+    );
+    let mut p = pod(
+        "web",
+        vec![with_pre_stop(container("app"), &["/bin/drain"])],
+    );
+    p.spec.termination_grace_period_seconds = Some(30);
+    let uid = h.create_pod(&p).metadata.uid.clone();
+    running(&h, "web").await;
+
+    let failed_before = h.rt.list_containers_failures();
+    h.rt.fail_container_listing_of(&uid, true);
+    h.api
+        .delete::<v1::Pod>("default", "web", None)
+        .expect("delete");
+    // The first kill and its 1 s retry both fail to list.
+    wait_until(
+        "two failed kill inventories",
+        Duration::from_secs(30),
+        || h.rt.list_containers_failures() >= failed_before + 2,
+    )
+    .await;
+    assert!(
+        h.ops_matching("exec app /bin/drain").is_empty() && h.ops_matching("stop app#0").is_empty(),
+        "a kill that could not list touched a container: {:?}",
+        h.rt.ops()
+    );
+    h.rt.fail_container_listing_of(&uid, false);
+    wait_until("deleted", Duration::from_secs(60), || {
+        h.pod("web").is_none()
+    })
+    .await;
+
+    let exec = h.ops_matching("exec app /bin/drain");
+    assert_eq!(
+        exec.len(),
+        1,
+        "preStop skipped after a failed kill inventory: {:?}",
+        h.rt.ops()
+    );
+    let stop = h.ops_matching("stop app#0");
+    assert_eq!(stop.len(), 1, "{stop:?}");
+    // The whole 30 s grace from the real kill, less the 3 s hook.
+    assert_eq!(stop[0].op, "stop app#0 grace=27s");
+    assert!(stop[0].at.duration_since(exec[0].at) >= Duration::from_secs(3));
+    assert_eq!(
+        h.ops_matching("exited app#0")
+            .first()
+            .map(|o| o.op.as_str()),
+        Some("exited app#0 code=143")
+    );
+    h.kubelet.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn sigterm_is_enough_when_the_app_cooperates() {
     let h = Harness::start().await;
