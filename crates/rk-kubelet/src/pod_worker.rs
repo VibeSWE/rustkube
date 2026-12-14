@@ -67,8 +67,7 @@ use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
     ContainerConfig, ContainerInfo, ContainerRunState, ImageRef, ImageService, Mount,
     NetworkAttachment, PodNamespaceModes, PodNetwork, PodRuntime, RegistryAuth, SandboxConfig,
-    SandboxInfo, SandboxNetworkMode, StopSent, TeardownHold, VolumeHandle, container_id,
-    parse_attempt, redact_credentials,
+    SandboxInfo, SandboxNetworkMode, TeardownHold, VolumeHandle, container_id, redact_credentials,
 };
 use crate::status::{
     ContainerView, PodStatusInput, PodStatusMemo, is_sidecar, is_terminal_phase,
@@ -261,9 +260,6 @@ pub(crate) fn next_token_retry(prev: Option<Duration>) -> Duration {
 /// `FailedPostStartHook` event message (upstream: hook output / argv are
 /// never recorded, they may carry secrets).
 pub(crate) const HOOK_FAILED_POST_START: &str = "PostStartHook failed";
-/// `Killing` message of the stop after a failed `postStart` (upstream
-/// `killContainer(.., "FailedPostStartHook", ..)`).
-pub(crate) const FAILED_POST_START_KILL: &str = "FailedPostStartHook";
 /// `FailedPreStopHook` event message (see [`HOOK_FAILED_POST_START`]).
 pub(crate) const HOOK_FAILED_PRE_STOP: &str = "PreStopHook failed";
 
@@ -3662,7 +3658,6 @@ impl<E: KubeletEnv> Worker<E> {
                 },
                 ordering: None,
                 marks: Some(&self.st.kill_marks),
-                dispatch_on_shutdown: false,
             },
         )
         .await;
@@ -3739,7 +3734,6 @@ impl<E: KubeletEnv> Worker<E> {
                     stop: Stop::Graceful { grace, hooks: true },
                     ordering: None,
                     marks: Some(&self.st.kill_marks),
-                    dispatch_on_shutdown: false,
                 },
             )
             .await;
@@ -4083,7 +4077,6 @@ impl<E: KubeletEnv> Worker<E> {
                     },
                     ordering: None,
                     marks: Some(&self.st.kill_marks),
-                    dispatch_on_shutdown: false,
                 };
                 let _stopped = kill_container(&self.sh, pod, cur, &msg, &host, how).await;
                 killed = true;
@@ -5403,40 +5396,8 @@ impl<E: KubeletEnv> Worker<E> {
                     HOOK_FAILED_POST_START,
                 )
                 .await;
-                // Upstream `killContainer(.., "FailedPostStartHook", ..)`:
-                // `Killing` event, `preStop`, the Pod's grace. A stopping
-                // kubelet still sends the stop (F336-2,
-                // [`Kill::dispatch_on_shutdown`]): no API object will ask
-                // the next kubelet for it.
-                let info = ContainerInfo {
-                    id: id.to_owned(),
-                    pod_uid: self.uid.clone(),
-                    name: c.name.clone(),
-                    attempt: parse_attempt(id),
-                    state: ContainerRunState::Running,
-                    created_ns: 0,
-                    started_ns: 0,
-                    exit: None,
-                    logs_drained: None,
-                };
-                let pod = Arc::clone(&self.pod);
-                let _stopped = kill_container(
-                    &self.sh,
-                    &pod,
-                    &info,
-                    FAILED_POST_START_KILL,
-                    &host,
-                    Kill {
-                        stop: Stop::Graceful {
-                            grace: pod_grace(&pod),
-                            hooks: true,
-                        },
-                        ordering: None,
-                        marks: Some(&self.st.kill_marks),
-                        dispatch_on_shutdown: true,
-                    },
-                )
-                .await;
+                let grace = pod_grace(&self.pod).max(defaults::MIN_SIDECAR_GRACE);
+                rt.stop_container(id, grace).await?;
                 return Ok(false);
             }
         }
@@ -6277,20 +6238,7 @@ struct Kill<'a> {
     /// F-349: the termination's per-container hook / stop state
     /// ([`KillMarks`]); `None` runs the hook whenever `hooks` says so.
     marks: Option<&'a KillMarks>,
-    /// F-336 (F336-2): a stopping kubelet abandons this kill's WAIT but
-    /// never its DISPATCH — the rest of `preStop` and the turn wait are
-    /// skipped and `StopContainer` is sent with the remaining grace
-    /// (≥ [`defaults::MIN_SIDECAR_GRACE`]) before [`kill_container`]
-    /// returns. Set for the kill of a container whose `postStart` failed:
-    /// no API object asks for that stop, so a later kubelet never repeats
-    /// it (upstream's kubelet, exiting mid-kill, never stops it at all).
-    dispatch_on_shutdown: bool,
 }
-
-/// How long a stopping kubelet waits for a [`Kill::dispatch_on_shutdown`]
-/// stop request to be handed to the runtime (one local socket write) before
-/// it records the dispatch as failed and moves on.
-const STOP_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Stops one container (upstream `killContainer`): `Killing` event, then per
 /// `how.stop` either `preStop` (if `hooks`) bounded by `deadline`, optional
@@ -6310,20 +6258,6 @@ const STOP_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// kills it again. `--stop-runtime-on-exit` is unaffected: its full stop
 /// (`Kubelet::teardown_all_pods_for_shutdown`) stops containers through the
 /// runtime directly, after the workers are joined.
-///
-/// Only a graceful stop is abandoned (F336-3): a [`Stop::Forced`] stop
-/// always completes. A [`Kill::dispatch_on_shutdown`] kill abandons only
-/// its wait (F336-2): it returns once `StopContainer` has been handed to
-/// the runtime, or once the hand-over failed — recorded per container in
-/// [`Shared::record_stop_dispatch_failure`] (the server logs it at warn;
-/// no retry at shutdown).
-///
-/// F336-4 (accepted as upstream parity): a kill abandoned by a stopping
-/// kubelet is repeated by the next one with a fresh grace, `preStop`
-/// included — the once-per-termination hook claim ([`KillMarks`], F-349)
-/// lives in memory, like upstream's, whose restarted kubelet also re-runs
-/// `preStop` for a pod it finds still terminating. No persistent record
-/// of a started hook is kept.
 async fn kill_container<E: KubeletEnv>(
     sh: &Arc<Shared<E>>,
     pod: &v1::Pod,
@@ -6332,94 +6266,18 @@ async fn kill_container<E: KubeletEnv>(
     host: &str,
     how: Kill<'_>,
 ) -> bool {
-    // F336-3: only a graceful stop may be abandoned; a forced zero-grace
-    // stop (isolation refusal) always completes, during shutdown too.
-    let Stop::Graceful { grace, .. } = how.stop else {
-        return Box::pin(kill_container_until_stopped(
-            sh, pod, info, message, host, how, None,
-        ))
-        .await;
-    };
-    // Computed when the kill task runs (the F-349 r4 dispatch rule).
-    let deadline = Instant::now() + grace;
     let mut shutdown = sh.shutdown.clone();
-    let stopping = *shutdown.borrow_and_update();
-    if !how.dispatch_on_shutdown {
-        if stopping {
+    if *shutdown.borrow_and_update() {
+        sh.abandoned_kills.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    tokio::select! {
+        biased;
+        stopped = Box::pin(kill_container_until_stopped(sh, pod, info, message, host, how)) => stopped,
+        _ = shutdown.wait_for(|stopping| *stopping) => {
             sh.abandoned_kills.fetch_add(1, Ordering::Relaxed);
-            return false;
+            false
         }
-        tokio::select! {
-            biased;
-            stopped = Box::pin(kill_container_until_stopped(sh, pod, info, message, host, how, None)) => {
-                return stopped;
-            }
-            _ = shutdown.wait_for(|stopping| *stopping) => {
-                sh.abandoned_kills.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-        }
-    }
-    let (tx, mut rx) = tokio::sync::oneshot::channel();
-    if stopping {
-        drop(tx);
-    } else {
-        tokio::select! {
-            biased;
-            stopped = Box::pin(kill_container_until_stopped(sh, pod, info, message, host, how, Some(tx))) => {
-                return stopped;
-            }
-            _ = shutdown.wait_for(|stopping| *stopping) => {}
-        }
-    }
-    // Shutdown: the kill above (its `preStop`, turn wait or stop wait) is
-    // dropped; the stop it may already have handed over stays sent.
-    sh.abandoned_kills.fetch_add(1, Ordering::Relaxed);
-    let sent = match tokio::time::timeout(STOP_DISPATCH_TIMEOUT, &mut rx).await {
-        Ok(Ok(sent)) => sent,
-        // Never issued: send it now, with the grace that is left.
-        Ok(Err(_)) => Box::pin(dispatch_stop(sh, info, deadline)).await,
-        Err(_) => Err(format!(
-            "not sent within {}s",
-            STOP_DISPATCH_TIMEOUT.as_secs()
-        )),
-    };
-    if let Err(reason) = sent {
-        sh.record_stop_dispatch_failure(&info.id, &reason);
-    }
-    false
-}
-
-/// Sends `info`'s `StopContainer` with the grace left before `deadline`
-/// (≥ [`defaults::MIN_SIDECAR_GRACE`]) and returns once the runtime has the
-/// request ([`PodRuntime::stop_container_notify`]), dropping the wait for
-/// the stop itself. Bounded by [`STOP_DISPATCH_TIMEOUT`].
-async fn dispatch_stop<E: KubeletEnv>(
-    sh: &Arc<Shared<E>>,
-    info: &ContainerInfo,
-    deadline: Instant,
-) -> core::result::Result<(), String> {
-    let grace = deadline
-        .saturating_duration_since(Instant::now())
-        .max(defaults::MIN_SIDECAR_GRACE);
-    let (tx, mut rx) = tokio::sync::oneshot::channel();
-    let mut stop = core::pin::pin!(sh.deps.runtime.stop_container_notify(&info.id, grace, tx));
-    let told = tokio::time::timeout(STOP_DISPATCH_TIMEOUT, async {
-        tokio::select! {
-            biased;
-            told = &mut rx => told.ok(),
-            // Every implementation tells `sent` before it finishes.
-            _ = &mut stop => rx.try_recv().ok(),
-        }
-    })
-    .await;
-    match told {
-        Ok(Some(sent)) => sent,
-        Ok(None) => Err("the runtime never took the request".to_owned()),
-        Err(_) => Err(format!(
-            "not sent within {}s",
-            STOP_DISPATCH_TIMEOUT.as_secs()
-        )),
     }
 }
 
@@ -6431,13 +6289,11 @@ async fn kill_container_until_stopped<E: KubeletEnv>(
     message: &str,
     host: &str,
     how: Kill<'_>,
-    sent: Option<StopSent>,
 ) -> bool {
     let Kill {
         stop,
         ordering,
         marks,
-        dispatch_on_shutdown: _,
     } = how;
     let spec = find_spec(pod, &info.name);
     let fp = spec
@@ -6482,11 +6338,7 @@ async fn kill_container_until_stopped<E: KubeletEnv>(
         d.saturating_duration_since(Instant::now())
             .max(defaults::MIN_SIDECAR_GRACE)
     });
-    let outcome = match sent {
-        Some(sent) => Box::pin(rt.stop_container_notify(&info.id, grace, sent)).await,
-        None => rt.stop_container(&info.id, grace).await,
-    };
-    let stopped = match outcome {
+    let stopped = match rt.stop_container(&info.id, grace).await {
         Ok(()) => {
             if let Some(o) = ordering {
                 o.container_terminated(&info.name);
@@ -6593,7 +6445,6 @@ async fn kill_listed<E: KubeletEnv>(
                 stop,
                 ordering: ordering.as_deref(),
                 marks: marks.as_deref(),
-                dispatch_on_shutdown: false,
             };
             kill_container(&sh, &pod, &info, &msg, &host, how).await
         });

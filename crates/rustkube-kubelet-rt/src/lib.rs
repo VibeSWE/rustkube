@@ -4,13 +4,10 @@
 //! [`RtPodRuntime`] implements [`PodRuntime`] over the blocking
 //! `rustkube_rt::client::Client` UDS protocol:
 //!
-//! * every request runs with a **pooled** connection. Short requests run on
-//!   `tokio::task::spawn_blocking`; the calls that can wait a whole grace
-//!   period or timeout — the deferred `StopContainer` / `StopSandbox` replies
-//!   (answered only once the exit is journaled) and `exec_sync` — run on
-//!   their own detached OS thread instead (F-336, F336-1), so a stopping
-//!   kubelet that abandons such a wait never leaves it holding a slot of the
-//!   blocking pool that shutdown itself needs;
+//! * every request runs on `tokio::task::spawn_blocking` with a **pooled**
+//!   connection, so the deferred `StopContainer` / `StopSandbox` replies
+//!   (answered only once the exit is journaled) hold their own connection for
+//!   the whole grace period without serialising other calls;
 //! * a dedicated, bounded-stack OS thread follows the journaled event stream
 //!   (`Snapshot` → `SubscribeEvents{head}`), maps container ids back to pod
 //!   UIDs and forwards [`RuntimeEvent`]s through a bounded channel; a lost
@@ -25,8 +22,8 @@
 //!   before the runtime is contacted — the kubelet never asks `rustkube-rt`
 //!   for host-binary mode;
 //! * `exec_sync` multiplexes stdout, stderr and the exec pidfd with `poll(2)`
-//!   on its one detached wait thread — no further helper threads — keeping
-//!   at most 10 KiB per stream like upstream exec probes, and
+//!   on the calling (blocking-pool) thread — no helper threads outlive the
+//!   call — keeping at most 10 KiB per stream like upstream exec probes, and
 //!   `SIGKILL`s the exec'd process through its pidfd on timeout.
 //!
 //! # Known gaps of the Phase-1 `rustkube-rt` wire protocol
@@ -86,8 +83,7 @@ use rk_kubelet::runtime::{
     APPARMOR_RESTART_HINT, AppArmorConfinement, ContainerConfig, ContainerExit, ContainerInfo,
     ContainerRunState, DEFAULT_RUN_DIR, DeviceMapping, ExecResult, LeakedRootfsInventory,
     LocalhostAppArmorSupport, Mount, PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent,
-    RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, StopSent, TeardownHold,
-    parse_attempt,
+    RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold, parse_attempt,
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
@@ -688,9 +684,6 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 /// Explicit stack for the event thread (perf-lint).
 const THREAD_STACK: usize = 256 * 1024;
-/// Explicit stack for a detached long-wait thread ([`RtPodRuntime::detached`]):
-/// one blocking `rustkube-rt` call, or an exec's `poll(2)` loop.
-const DETACHED_STACK: usize = 512 * 1024;
 /// Every capability up to `CAP_CHECKPOINT_RESTORE` (40) for privileged containers.
 pub const CAP_ALL: u64 = (1 << 41) - 1;
 // `CAP_ALL` matches `rustkube_rt::launch::PRIVILEGED_CAPS`; note that
@@ -3751,56 +3744,6 @@ impl RtPodRuntime {
         .await
     }
 
-    /// [`Self::blocking`] for a call that can wait a whole grace period: a
-    /// deferred `StopContainer` / `StopSandbox` reply (answered once the exit
-    /// is journaled) or an exec bounded by its timeout. F-336 (F336-1): it
-    /// runs on its own detached OS thread, outside tokio's blocking pool,
-    /// and answers over a oneshot. Dropping this future (a stopping kubelet
-    /// abandoning the wait) drops only the wait: the thread finishes its
-    /// call (the runtime keeps the stop it was sent) and never holds one of
-    /// the pool slots that shutdown itself needs — the store close, the
-    /// inventory and the short requests of a full stop — and the runtime's
-    /// shutdown never waits for it. Concurrent waits are bounded by the pod
-    /// workers' own kills, one thread each.
-    async fn detached<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Inner) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let inner = Arc::clone(&self.inner);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("rk-rt-wait".to_owned())
-            .stack_size(DETACHED_STACK)
-            .spawn(move || {
-                // The receiver is gone when the kubelet abandoned the wait.
-                tx.send(f(&inner)).ok();
-            })
-            .map_err(|e| {
-                err(
-                    ErrorKind::Runtime,
-                    "rustkube-rt wait thread",
-                    &e.to_string(),
-                )
-            })?;
-        rx.await
-            .unwrap_or_else(|e| Err(err(ErrorKind::Runtime, "rustkube-rt call", &e.to_string())))
-    }
-
-    /// [`Self::detached`] for a destructive call, holding `hold` like
-    /// [`Self::blocking_held`] until `f` returned.
-    async fn detached_held<T: Send + 'static>(
-        &self,
-        hold: TeardownHold,
-        f: impl FnOnce(&Inner) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        self.detached(move |i| {
-            let r = f(i);
-            drop(hold);
-            r
-        })
-        .await
-    }
-
     fn stop_sandbox_job(
         pod: &str,
         grace: Duration,
@@ -3927,7 +3870,7 @@ impl PodRuntime for RtPodRuntime {
     }
 
     async fn stop_sandbox(&self, pod: &str, grace: Duration) -> Result<()> {
-        self.detached(Self::stop_sandbox_job(pod, grace)?).await
+        self.blocking(Self::stop_sandbox_job(pod, grace)?).await
     }
 
     async fn remove_sandbox(&self, pod: &str) -> Result<()> {
@@ -3941,7 +3884,7 @@ impl PodRuntime for RtPodRuntime {
         grace: Duration,
         hold: TeardownHold,
     ) -> Result<()> {
-        self.detached_held(hold, Self::stop_sandbox_job(pod, grace)?)
+        self.blocking_held(hold, Self::stop_sandbox_job(pod, grace)?)
             .await
     }
 
@@ -3970,7 +3913,7 @@ impl PodRuntime for RtPodRuntime {
         grace: Duration,
         hold: TeardownHold,
     ) -> Result<()> {
-        self.detached_held(hold, Self::stop_container_job(id, grace)?)
+        self.blocking_held(hold, Self::stop_container_job(id, grace)?)
             .await
     }
 
@@ -4054,40 +3997,7 @@ impl PodRuntime for RtPodRuntime {
     }
 
     async fn stop_container(&self, id: &str, grace: Duration) -> Result<()> {
-        self.detached(Self::stop_container_job(id, grace)?).await
-    }
-
-    /// The request is written on the detached wait thread
-    /// ([`Self::detached`]), which tells `sent` the moment the frame is in
-    /// the runtime socket ([`Client::stop_container_then`]) and then waits
-    /// out the deferred reply; a kubelet that stops drops only that wait,
-    /// and the runtime keeps the stop and its in-memory `SIGKILL` deadline.
-    /// If the RUNTIME itself restarts inside the grace window, that
-    /// deadline is lost with it (a double fault; the container keeps
-    /// running until the next kubelet kills it again).
-    async fn stop_container_notify(&self, id: &str, grace: Duration, sent: StopSent) -> Result<()> {
-        let id = match cid(id) {
-            Ok(id) => id,
-            Err(e) => {
-                sent.send(Err(e.to_string())).ok();
-                return Err(e);
-            }
-        };
-        self.detached(move |i| {
-            let mut sent = Some(sent);
-            let r = i.call(grace.saturating_add(STOP_SLACK), |c| {
-                c.stop_container_then(id, grace_ms(grace), || {
-                    if let Some(s) = sent.take() {
-                        s.send(Ok(())).ok();
-                    }
-                })
-            });
-            if let (Some(s), Err(e)) = (sent.take(), r.as_ref()) {
-                s.send(Err(e.to_string())).ok();
-            }
-            tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("stop container", &e))
-        })
-        .await
+        self.blocking(Self::stop_container_job(id, grace)?).await
     }
 
     async fn remove_container(&self, id: &str) -> Result<()> {
@@ -4227,7 +4137,7 @@ impl PodRuntime for RtPodRuntime {
     async fn exec_sync(&self, id: &str, cmd: &[String], timeout: Duration) -> Result<ExecResult> {
         let id = cid(id)?;
         let cmd = cmd.to_vec();
-        self.detached(move |i| i.exec(id, cmd, timeout)).await
+        self.blocking(move |i| i.exec(id, cmd, timeout)).await
     }
 
     /// Owners of leaked overlay rootfs (the `pod-uid` marker survives until
