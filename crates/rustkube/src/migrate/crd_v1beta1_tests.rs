@@ -968,3 +968,126 @@ fn beta_null_or_missing_fields_still_take_upstream_defaults() {
         assert_eq!(v["spec"]["scope"], "Namespaced");
     }
 }
+
+/// `WIDGETS` (upstream's stored v1beta1 JSON) with `from` replaced by `to`.
+fn widgets_with(from: &str, to: &str) -> Vec<u8> {
+    let text = std::str::from_utf8(WIDGETS).unwrap();
+    assert!(text.contains(from), "{from}");
+    text.replacen(from, to, 1).into_bytes()
+}
+
+/// The stored v1beta1 CRD `raw` (named `name`) fails the conversion with `want`
+/// and is a mandatory reject of the planner, which plans nothing of it.
+fn assert_mandatory_conversion_failure(label: &str, name: &str, raw: &[u8], want: &str) {
+    match v1beta1_to_v1(raw) {
+        Ok(c) => panic!(
+            "{label}: converted, and would be installed as {}",
+            c.map_or_else(String::new, |c| String::from_utf8_lossy(&c.json)
+                .into_owned())
+        ),
+        Err(e) => assert!(e.contains(want), "{label}: {e}"),
+    }
+    let p = plan::plan(&k3s_source(&[(name, raw)], false));
+    let key = format!("{CRD_PREFIX}{name}");
+    let crd = p.report.rejects.iter().find(|r| r.key == key);
+    assert!(
+        crd.is_some_and(|r| r.mandatory),
+        "{label}: {:#?}",
+        p.report.rejects
+    );
+    assert!(
+        p.entries.iter().all(|e| e.key.as_ref() != key.as_bytes()),
+        "{label}: the CRD was planned"
+    );
+}
+
+/// A2-R6-2: each `versions[i]` member is decoded as upstream's typed version
+/// before the top-level fields are distributed over it: a mistyped
+/// `subresources`, `schema` or nested printer column is not hidden by the valid
+/// top-level `subresources`, `validation` and `additionalPrinterColumns`.
+#[test]
+fn beta_version_fields_are_typed_before_top_level_fields_replace_them() {
+    let version = |extra: &str| {
+        oldies_with(
+            r#""version":"v1""#,
+            &format!(
+                r#""version":"v1","versions":[{{"name":"v1","served":true,"storage":true,{extra}}}]"#
+            ),
+        )
+    };
+    for (label, raw) in [
+        ("subresources", version(r#""subresources":[]"#)),
+        ("schema", version(r#""schema":false"#)),
+        (
+            "column",
+            version(
+                r#""additionalPrinterColumns":[{"name":"Mode","type":"string","JSONPath":".spec.mode","priority":"1"}]"#,
+            ),
+        ),
+    ] {
+        assert_mandatory_conversion_failure(label, "oldies.example.com", &raw, "cannot unmarshal");
+    }
+}
+
+/// A2-R6-3: an integer field takes an integer token, as Go's `ParseInt` on the
+/// original token does: the webhook port as `9443.0` or `9443e0` and
+/// `metadata.generation` as `1.0` fail, never normalized to an integer first.
+#[test]
+fn beta_integer_fields_take_integer_tokens() {
+    for (label, name, raw) in [
+        (
+            "port-fraction",
+            "widgets.example.com",
+            widgets_with(r#""port":9443"#, r#""port":9443.0"#),
+        ),
+        (
+            "port-exponent",
+            "widgets.example.com",
+            widgets_with(r#""port":9443"#, r#""port":9443e0"#),
+        ),
+        (
+            "generation",
+            "oldies.example.com",
+            oldies_with(r#""generation":1"#, r#""generation":1.0"#),
+        ),
+    ] {
+        assert_mandatory_conversion_failure(label, name, &raw, "cannot unmarshal number");
+    }
+}
+
+/// A2-R6-3 controls: an explicit integer port is kept and an omitted one takes
+/// upstream's default 443.
+#[test]
+fn beta_webhook_port_controls() {
+    let port = |raw: &[u8]| {
+        let v: Value = serde_json::from_slice(&v1beta1_to_v1(raw).unwrap().unwrap().json).unwrap();
+        v["spec"]["conversion"]["webhook"]["clientConfig"]["service"]["port"].clone()
+    };
+    assert_eq!(port(WIDGETS), 9443);
+    assert_eq!(port(&widgets_with(r#","port":9443}"#, "}")), 443);
+}
+
+/// A2-R6-4: a repeated member anywhere in a stored CRD is a mandatory
+/// conversion failure: a mistyped `scope` hidden by a valid one after it, and a
+/// valid `scope` followed by `null` (Go keeps `Cluster`, a last-wins parse would
+/// default it to `Namespaced`).
+#[test]
+fn duplicate_members_are_a_mandatory_conversion_failure() {
+    for (label, raw) in [
+        (
+            "mistyped-first",
+            oldies_with(r#""scope":"""#, r#""scope":[],"scope":"""#),
+        ),
+        (
+            "null-second",
+            oldies_with(r#""scope":"""#, r#""scope":"Cluster","scope":null"#),
+        ),
+    ] {
+        assert_mandatory_conversion_failure(
+            label,
+            "oldies.example.com",
+            &raw,
+            "duplicate key `scope`",
+        );
+    }
+}
