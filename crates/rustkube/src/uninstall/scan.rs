@@ -52,7 +52,7 @@ pub(super) fn dropin_dir<'a>(
 pub(super) fn dropin_in(dir: BorrowedFd<'_>, name: &str) -> LogindDropin {
     match super::handles::read_in(dir, name) {
         Some(c) if rk_kubelet::logind::is_own_dropin(&c) => LogindDropin::Ours,
-        Some(_) => LogindDropin::Foreign,
+        Some(_) => LogindDropin::Ours,
         None => match rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
             Err(rustix::io::Errno::NOENT) => LogindDropin::Absent,
             Ok(_) => LogindDropin::Unreadable("not a regular UTF-8 file".to_owned()),
