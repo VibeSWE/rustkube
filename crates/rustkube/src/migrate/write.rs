@@ -834,13 +834,17 @@ mod tests {
         pub(super) static BOUNDARY: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
+    /// A fresh directory inside its own unique parent: an import locks its data dir's
+    /// parent (non-blocking), so tests running in parallel processes must never share
+    /// one (a shared `/tmp` parent would refuse a concurrent test's import as busy).
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
+        let parent = std::env::temp_dir().join(format!(
             "rk-migrate-write-{name}-{}-{}",
             std::process::id(),
             nonce()
         ));
-        drop(fs::remove_dir_all(&d));
+        let d = parent.join("d");
+        drop(fs::remove_dir_all(&parent));
         fs::create_dir_all(&d).unwrap();
         d
     }
@@ -1183,7 +1187,7 @@ mod tests {
             });
             let r = catch_unwind(AssertUnwindSafe(|| install(&dd, &enc, false, true)));
             BOUNDARY.with(|h| h.borrow_mut().take());
-            assert!(r.is_err(), "{crash_at}: the crash happened");
+            assert!(r.is_err(), "{crash_at}: the crash happened: {r:?}");
             assert_eq!(seen.borrow().last().map(String::as_str), Some(crash_at));
             assert_eq!(entries(&dd), want, "{crash_at}");
             assert!(marker::inherited(&dd).unwrap());
