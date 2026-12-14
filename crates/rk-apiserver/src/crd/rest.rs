@@ -51,6 +51,7 @@ use super::watch::WatchTarget;
 use crate::admission::{Admit, Gvr};
 use crate::alloc::{ALLOC_ATTEMPTS, alloc_exhausted};
 use crate::auth::{AuthzAttributes, check};
+use crate::delete_flow::{Begin, DeleteFlow, Next, Phase};
 use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
@@ -147,18 +148,17 @@ fn json_op_pins_rv(op: &Value) -> bool {
     }
 }
 
-/// How one round of a custom resource DELETE ended
-/// ([`ApiPipeline::cr_delete_update`], [`ApiPipeline::cr_delete_now`]).
-enum CrDeleteStep {
-    /// The request's outcome.
-    Done(DeleteOutcome<Value>),
-    /// Write conflict: read again.
-    Retry,
-    /// `errDeleteNow` on the object read at this revision: read again.
-    DeleteNowAt(Revision),
-    /// The object gained finalizers before its removal: back to the
-    /// finalizer update.
-    BackToUpdate,
+/// The request-wide arguments of a custom resource DELETE
+/// ([`ApiPipeline::cr_delete`]).
+#[derive(Clone, Copy)]
+struct CrDel<'a> {
+    r: &'a CrRef,
+    ns: &'a str,
+    name: &'a str,
+    /// The internal storage key.
+    key: &'a str,
+    opts: &'a DeleteOptions,
+    w: CrWrite<'a>,
 }
 
 /// The custom resource a request addresses.
@@ -191,6 +191,16 @@ impl CrRef {
             Some(rest) => format!("/registry/{rest}"),
             None => key,
         }
+    }
+
+    /// The never filled output of a dry-run `errDeleteNow`: the
+    /// request's GVK and nothing else (the custom resource store's
+    /// `NewFunc`, `customresource/etcd.go:44-74`).
+    fn empty_object(&self) -> Value {
+        serde_json::json!({
+            "apiVersion": format!("{}/{}", self.crd.group, self.ver.name),
+            "kind": self.crd.names.kind,
+        })
     }
 
     fn collection(&self, ns: &str) -> String {
@@ -900,11 +910,12 @@ fn check_preconditions(c: &CrRef, meta: &ObjectMeta, opts: &DeleteOptions) -> Ap
 }
 
 /// `storage.Preconditions.Check` of `uid` then `rv` on the current object:
-/// a storage `409` (`storage/interfaces.go:155-170`).
+/// a storage `409` (`storage/interfaces.go:155-170`) naming the key upstream
+/// reports ([`CrRef::upstream_key`]).
 fn storage_preconditions(
     r: &CrRef,
+    ns: &str,
     name: &str,
-    key: &str,
     uid: Option<&str>,
     rv: Option<&str>,
     meta: &ObjectMeta,
@@ -914,7 +925,7 @@ fn storage_preconditions(
         Some(failed) => Err(ApiError::storage_invalid_obj_conflict(
             r.gr(),
             name,
-            key,
+            &r.upstream_key(ns, name),
             &failed,
         )),
     }
@@ -3370,21 +3381,16 @@ where
     /// DELETE of one custom resource, upstream's generic `Store.Delete`
     /// (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:44-74`,
     /// `apiserver/pkg/registry/generic/registry/store.go:1203-1301`) for a
-    /// strategy without graceful deletion. `identity` is the admitted caller
-    /// (`None`: the finalization controller); `collection`: an item of a
-    /// DELETE collection, whose admission sees the original options.
+    /// strategy without graceful deletion, driven by the same [`DeleteFlow`]
+    /// as built-in kinds. `identity` is the admitted caller (`None`: the
+    /// finalization controller); `collection`: an item of a DELETE
+    /// collection, whose admission sees the original options.
     ///
-    /// An object with finalizers, or whose GC finalizers the options change,
-    /// goes through the finalizer update (`store.go:1236-1246,1116-1199`).
-    /// If that leaves finalizers, the object is marked as deleting and stays
-    /// ([`DeleteOutcome::Pending`]). If not, it is `errDeleteNow`
-    /// (`store.go:1157-1158,1188-1190`): nothing is written; a dry run
-    /// returns the empty object of the request's GVK
-    /// ([`DeleteOutcome::Unfilled`], `store.go:1272-1277`), and a live one
-    /// reads the current state again, as built-in kinds do
-    /// ([`ApiPipeline::delete`]): missing is `404`; moved since the update
-    /// read it, the request's storage preconditions and the update run
-    /// again; unchanged, `Storage.Delete` follows ([`Self::cr_delete_now`]).
+    /// The first read chooses, once (`store.go:1236-1247`): an object with
+    /// finalizers, or whose GC finalizers the options change, takes the
+    /// finalizer update ([`Self::cr_delete_update`]); any other is removed
+    /// directly ([`Self::cr_delete_remove`]). Storage errors name the key
+    /// upstream reports ([`CrRef::upstream_key`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn cr_delete(
         &self,
@@ -3410,10 +3416,19 @@ where
             identity,
             options: ClientOptions::delete(opts, collection),
         };
-        // The revision an update ending in `errDeleteNow` read.
-        let mut delete_now_at = None;
-        // `errDeleteNow` stood on an unchanged object: `Storage.Delete`.
-        let mut delete_now = false;
+        let d = CrDel {
+            r,
+            ns,
+            name,
+            key: &key,
+            opts,
+            w,
+        };
+        let pinned_rv = opts
+            .preconditions
+            .as_deref()
+            .is_some_and(|p| p.resource_version.is_some());
+        let mut flow = DeleteFlow::<Value>::new(pinned_rv, dry_run);
         // F-308: lost delete races retry until the request deadline.
         let mut budget = PatchRetry::new();
         while budget.next_round().await {
@@ -3432,7 +3447,7 @@ where
                     return Err(ApiError::storage_invalid_obj_conflict(
                         r.gr(),
                         name,
-                        &key,
+                        &r.upstream_key(ns, name),
                         "unsafe deletion is not allowed because the object is decodable from storage",
                     ));
                 }
@@ -3448,166 +3463,165 @@ where
                 }
                 Err(e) => return Err(e),
             };
-            let moved = match delete_now_at.take() {
-                Some(at) if at == entry.mod_rev => {
-                    delete_now = true;
-                    false
-                }
-                Some(_) => true,
-                None => false,
-            };
-            let step = if delete_now {
-                Box::pin(self.cr_delete_now(r, ns, name, &key, &entry, obj, opts, w)).await?
-            } else {
-                let up = self.cr_delete_update(r, ns, name, &key, &entry, obj, opts, w, moved);
-                Box::pin(up).await?
-            };
-            match step {
-                CrDeleteStep::Done(out) => return Ok(out),
-                CrDeleteStep::Retry => {}
-                CrDeleteStep::DeleteNowAt(at) => delete_now_at = Some(at),
-                CrDeleteStep::BackToUpdate => delete_now = false,
+            match flow.begin(entry.mod_rev) {
+                Begin::Run => {}
+                Begin::Fail(e) => return Err(e),
+                Begin::AlreadyDeleting(first) => return Ok(DeleteOutcome::Pending(first)),
+                Begin::Unfilled => return Ok(DeleteOutcome::Unfilled(r.empty_object())),
+            }
+            if let Some(out) = Box::pin(self.cr_delete_round(d, &entry, obj, &mut flow)).await? {
+                return Ok(out);
             }
         }
         Err(ApiError::patch_retry_timeout())
     }
 
-    /// One round of [`Self::cr_delete`] before `errDeleteNow`: the
-    /// preconditions (registry-style, or storage-style when the update is
-    /// retried on an object `moved` since it ended in `errDeleteNow`,
-    /// `etcd3/store.go:527-560`), admission, then the finalizer update, the
-    /// `errDeleteNow` decision or the direct removal.
-    #[allow(clippy::too_many_arguments)]
-    async fn cr_delete_update(
+    /// One round of [`Self::cr_delete`] on the object read at `entry`: the
+    /// preconditions (the registry's on the first read, storage's on every
+    /// later one), then the chosen step. `Ok(None)` = read again.
+    async fn cr_delete_round(
         &self,
-        r: &CrRef,
-        ns: &str,
-        name: &str,
-        key: &str,
-        entry: &KvEntry,
-        mut obj: Value,
-        opts: &DeleteOptions,
-        w: CrWrite<'_>,
-        moved: bool,
-    ) -> ApiResult<CrDeleteStep> {
-        let mut meta = stored_meta(&obj)?;
-        if moved {
-            let p = opts.preconditions.as_deref();
-            let uid = p.and_then(|p| p.uid.as_deref());
-            let rv = p.and_then(|p| p.resource_version.as_deref());
-            storage_preconditions(r, name, key, uid, rv, &meta)?;
-        } else {
-            check_preconditions(r, &meta, opts)?;
-        }
-        self.cr_admit_delete(r, name, &obj, &meta, w).await?;
-        let had_finalizers = !meta.finalizers.is_empty();
-        let gc_changed = apply_gc_finalizers(
-            &mut meta,
-            opts,
-            crate::kind::GarbageCollectionPolicy::DeleteDependents,
-        );
-        if !meta.finalizers.is_empty() {
-            let was_deleting = meta.deletion_timestamp.is_some();
-            mark_as_deleting(&mut meta, self.now());
-            set_meta(&mut obj, &meta)?;
-            if (gc_changed || !was_deleting) && !w.dry_run {
-                let enc = Encode::Splice {
-                    raw: &entry.value,
-                    obj: &obj,
-                    part: Splice::Metadata,
-                };
-                let expect = ExpectRev::Exact(entry.mod_rev);
-                match self
-                    .cr_put(
-                        r,
-                        name,
-                        key,
-                        expect,
-                        Some(enc),
-                        Some(&entry.value),
-                        &[],
-                        Fence::Write,
-                        None,
-                        None,
-                    )
-                    .await?
-                {
-                    PutOutcome::Committed(put) => set_rv(&mut obj, &rv_string(put.rev)),
-                    PutOutcome::ObjectConflict
-                    | PutOutcome::SideConflict
-                    | PutOutcome::NamespaceChanged => return Ok(CrDeleteStep::Retry),
-                }
-            }
-            return Ok(CrDeleteStep::Done(DeleteOutcome::Pending(obj)));
-        }
-        if had_finalizers || gc_changed {
-            if w.dry_run {
-                return Ok(CrDeleteStep::Done(DeleteOutcome::Unfilled(
-                    serde_json::json!({
-                        "apiVersion": format!("{}/{}", r.crd.group, r.ver.name),
-                        "kind": r.crd.names.kind,
-                    }),
-                )));
-            }
-            return Ok(CrDeleteStep::DeleteNowAt(entry.mod_rev));
-        }
-        Ok(
-            match self
-                .cr_remove(r, ns, name, key, entry, obj, w.dry_run)
-                .await?
-            {
-                Some(out) => CrDeleteStep::Done(DeleteOutcome::Deleted(out)),
-                None => CrDeleteStep::Retry,
-            },
-        )
-    }
-
-    /// `Storage.Delete` after `errDeleteNow` (`store.go:1278-1288`,
-    /// `etcd3/store.go:382-414`) on the CURRENT object (a missing one was
-    /// already `404`): the storage preconditions, the request's UID and a
-    /// `resourceVersion` precondition rewritten to the empty output's `""`
-    /// (`store.go:1257-1265`, conflicting with any stored object,
-    /// `storage/interfaces.go:155-170`); then removal admission of that
-    /// stored object, original finalizers included, and the fenced removal.
-    /// As on built-in kinds ([`ApiPipeline::delete`]), an object that gained
-    /// finalizers meanwhile is never removed: it returns to the finalizer
-    /// update.
-    #[allow(clippy::too_many_arguments)]
-    async fn cr_delete_now(
-        &self,
-        r: &CrRef,
-        ns: &str,
-        name: &str,
-        key: &str,
+        d: CrDel<'_>,
         entry: &KvEntry,
         obj: Value,
-        opts: &DeleteOptions,
-        w: CrWrite<'_>,
-    ) -> ApiResult<CrDeleteStep> {
+        flow: &mut DeleteFlow<Value>,
+    ) -> ApiResult<Option<DeleteOutcome<Value>>> {
         let meta = stored_meta(&obj)?;
-        let p = opts.preconditions.as_deref();
-        let uid = p.and_then(|p| p.uid.as_deref());
-        let rv = p.and_then(|p| p.resource_version.as_ref()).map(|_| "");
-        storage_preconditions(r, name, key, uid, rv, &meta)?;
+        if flow.is_first() {
+            // `rest.BeforeDelete` (`rest/delete.go:84-103`).
+            check_preconditions(d.r, &meta, d.opts)?;
+            let mut probe = meta.clone();
+            let gc_changed = apply_gc_finalizers(
+                &mut probe,
+                d.opts,
+                crate::kind::GarbageCollectionPolicy::DeleteDependents,
+            );
+            flow.enter(if meta.finalizers.is_empty() && !gc_changed {
+                Phase::Remove {
+                    last: None,
+                    rv: None,
+                    recount: false,
+                }
+            } else {
+                Phase::Update {
+                    initial: obj.clone(),
+                }
+            });
+        } else {
+            let p = d.opts.preconditions.as_deref();
+            let uid = p.and_then(|p| p.uid.as_deref());
+            let rv = flow.storage_rv(p.and_then(|p| p.resource_version.as_deref()));
+            if let Err(e) = storage_preconditions(d.r, d.ns, d.name, uid, rv, &meta) {
+                flow.failed(entry.mod_rev, e)?;
+                return Ok(None);
+            }
+        }
+        if matches!(flow.phase, Phase::Update { .. }) {
+            self.cr_delete_update(d, entry, obj, meta, flow).await
+        } else {
+            self.cr_delete_remove(d, entry, obj, &meta, flow).await
+        }
+    }
+
+    /// The finalizer update (`store.go:1116-1199`) on `obj` for a strategy
+    /// without graceful deletion: admission, the GC finalizers, then the
+    /// object marked as deleting while finalizers remain
+    /// ([`DeleteOutcome::Pending`]) or `errDeleteNow` when none do.
+    /// `Ok(None)` = read again.
+    async fn cr_delete_update(
+        &self,
+        d: CrDel<'_>,
+        entry: &KvEntry,
+        mut obj: Value,
+        mut meta: ObjectMeta,
+        flow: &mut DeleteFlow<Value>,
+    ) -> ApiResult<Option<DeleteOutcome<Value>>> {
+        if let Err(e) = self.cr_admit_delete(d.r, d.name, &obj, &meta, d.w).await {
+            flow.failed(entry.mod_rev, e)?;
+            return Ok(None);
+        }
+        let gc_changed = apply_gc_finalizers(
+            &mut meta,
+            d.opts,
+            crate::kind::GarbageCollectionPolicy::DeleteDependents,
+        );
+        if meta.finalizers.is_empty() {
+            return Ok(match flow.delete_now(entry.mod_rev) {
+                Next::Done(()) => Some(DeleteOutcome::Unfilled(d.r.empty_object())),
+                Next::Retry => None,
+            });
+        }
+        let was_deleting = meta.deletion_timestamp.is_some();
+        mark_as_deleting(&mut meta, self.now());
+        set_meta(&mut obj, &meta)?;
+        if (gc_changed || !was_deleting) && !d.w.dry_run {
+            let enc = Encode::Splice {
+                raw: &entry.value,
+                obj: &obj,
+                part: Splice::Metadata,
+            };
+            let expect = ExpectRev::Exact(entry.mod_rev);
+            match self
+                .cr_put(
+                    d.r,
+                    d.name,
+                    d.key,
+                    expect,
+                    Some(enc),
+                    Some(&entry.value),
+                    &[],
+                    Fence::Write,
+                    None,
+                    None,
+                )
+                .await?
+            {
+                PutOutcome::Committed(put) => set_rv(&mut obj, &rv_string(put.rev)),
+                PutOutcome::ObjectConflict
+                | PutOutcome::SideConflict
+                | PutOutcome::NamespaceChanged => {
+                    flow.write_conflict();
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(DeleteOutcome::Pending(obj)))
+    }
+
+    /// `Storage.Delete` (`etcd3/store.go:371-470`) of the stored `obj`:
+    /// removal admission of that object (its original finalizers included)
+    /// and the fenced removal with its quota release. As on built-in kinds,
+    /// an object that gained finalizers meanwhile is never removed: it
+    /// returns to the finalizer update. `Ok(None)` = read again.
+    async fn cr_delete_remove(
+        &self,
+        d: CrDel<'_>,
+        entry: &KvEntry,
+        obj: Value,
+        meta: &ObjectMeta,
+        flow: &mut DeleteFlow<Value>,
+    ) -> ApiResult<Option<DeleteOutcome<Value>>> {
         let mut probe = meta.clone();
         apply_gc_finalizers(
             &mut probe,
-            opts,
+            d.opts,
             crate::kind::GarbageCollectionPolicy::DeleteDependents,
         );
         if !probe.finalizers.is_empty() {
-            return Ok(CrDeleteStep::BackToUpdate);
+            flow.back_to_update(obj);
+            return Ok(None);
         }
-        self.cr_admit_delete(r, name, &obj, &meta, w).await?;
-        Ok(
-            match self
-                .cr_remove(r, ns, name, key, entry, obj, w.dry_run)
-                .await?
-            {
-                Some(out) => CrDeleteStep::Done(DeleteOutcome::Deleted(out)),
-                None => CrDeleteStep::Retry,
-            },
-        )
+        if let Err(e) = self.cr_admit_delete(d.r, d.name, &obj, meta, d.w).await {
+            flow.failed(entry.mod_rev, e)?;
+            return Ok(None);
+        }
+        let removed = self
+            .cr_remove(d.r, d.ns, d.name, d.key, entry, obj, d.w.dry_run)
+            .await?;
+        if removed.is_none() {
+            flow.write_conflict();
+        }
+        Ok(removed.map(DeleteOutcome::Deleted))
     }
 
     /// The fenced removal of the stored `obj` at exactly `entry`'s revision,
