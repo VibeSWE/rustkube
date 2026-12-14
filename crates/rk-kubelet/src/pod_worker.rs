@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rk_api_core::core_v1 as v1;
@@ -634,6 +634,52 @@ struct RetryGate {
     reported: bool,
 }
 
+/// F-349: what the kill attempts of one termination already did to each
+/// of its containers, by runtime container ID. A termination makes several
+/// attempts: retries after a failed inventory or stop, and replacements
+/// for a shorter grace (a node shutdown / drain, a newer
+/// `deletionGracePeriodSeconds`). A `preStop` hook is claimed atomically
+/// (`compare_exchange`) right before it is dispatched, so it runs at most
+/// once per container, even while a dropped attempt's task is still being
+/// polled. A container whose hook was never claimed and that was never
+/// sent a stop still owes the hook to the next attempt. Whether a stop was
+/// issued is kept apart from the hook.
+#[derive(Debug, Default)]
+struct KillMarks(std::sync::Mutex<HashMap<String, Arc<AtomicU8>>>);
+
+/// [`KillMarks`]: the container's `preStop` hook was dispatched.
+const HOOK_CLAIMED: u8 = 1;
+/// [`KillMarks`]: the container was sent a stop.
+const STOP_ISSUED: u8 = 2;
+
+/// Upper bound of a kill grace measured on the monotonic clock (a larger
+/// API grace waits the same, practically forever, and `Instant` arithmetic
+/// cannot overflow). F-332 owns the grace arithmetic's overflow handling.
+const MAX_KILL_GRACE: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+
+impl KillMarks {
+    fn marks(&self, id: &str) -> Arc<AtomicU8> {
+        let mut m = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(m.entry(id.to_owned()).or_default())
+    }
+
+    /// Claims the `preStop` hook of `id`: `true` once, and only while
+    /// neither its hook nor a stop was dispatched.
+    fn claim_hook(&self, id: &str) -> bool {
+        self.marks(id)
+            .compare_exchange(0, HOOK_CLAIMED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Records that `id` is being sent a stop (its hook is no longer owed).
+    fn stop_issued(&self, id: &str) {
+        self.marks(id).fetch_or(STOP_ISSUED, Ordering::AcqRel);
+    }
+}
+
 #[derive(Debug, Default)]
 struct PodState {
     /// F-304: admission is deferred until the pods admitted before a kubelet
@@ -766,6 +812,11 @@ struct PodState {
     evicted: Option<EvictionRequest>,
     /// Terminated for a graceful node shutdown or a drain, with this grace.
     node_shutdown_grace: Option<(Duration, crate::node_shutdown::LeaveMode)>,
+    /// The smallest node-shutdown / drain grace requested for this pod
+    /// (also for an evicted pod, whose outcome stays the eviction).
+    shutdown_grace: Option<Duration>,
+    /// F-349: per-container hook / stop state across kill attempts.
+    kill_marks: Arc<KillMarks>,
     /// Ephemeral container name → container id whose pid namespace it joins.
     pid_targets: HashMap<String, String>,
     /// Ephemeral containers already warned about an unsupported target.
@@ -1142,9 +1193,11 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// Picks up a graceful-node-shutdown termination (upstream
     /// `nodeshutdown` `killPodFunc`): `Failed` / `Terminated` with a
-    /// `DisruptionTarget`, killed with the group-capped grace.
+    /// `DisruptionTarget`, killed with the group-capped grace. An evicted
+    /// pod keeps its eviction outcome but its kill still takes a shorter
+    /// shutdown grace (upstream `pod_workers.go:1014-1029`).
     fn check_node_shutdown(&mut self) {
-        if self.st.node_shutdown_grace.is_some() || self.st.evicted.is_some() || self.st.terminal {
+        if self.st.terminal {
             return;
         }
         let Some((grace, mode)) = self.sh.node_shutdown.take_kill(&self.uid) else {
@@ -1153,10 +1206,12 @@ impl<E: KubeletEnv> Worker<E> {
         self.mark_node_shutdown(grace, mode);
     }
 
-    /// Records a node-shutdown kill as this pod's outcome (`Failed` /
-    /// [`crate::node_shutdown::POD_REASON`], `DisruptionTarget`, kill
-    /// grace), unless it was already evicted, shut down or terminal.
+    /// Records a node-shutdown kill: its grace lowers the kill grace
+    /// ([`Self::kill_grace`]); it becomes this pod's outcome (`Failed` /
+    /// [`crate::node_shutdown::POD_REASON`], `DisruptionTarget`) unless the
+    /// pod was already evicted, shut down or terminal.
     fn mark_node_shutdown(&mut self, grace: Duration, mode: crate::node_shutdown::LeaveMode) {
+        self.st.shutdown_grace = Some(self.st.shutdown_grace.map_or(grace, |g| g.min(grace)));
         if self.st.node_shutdown_grace.is_some() || self.st.evicted.is_some() || self.st.terminal {
             return;
         }
@@ -1167,51 +1222,95 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.node_shutdown_grace = Some((grace, mode));
     }
 
-    /// The first graceful kill of a termination that was not started by the
-    /// kubelet (deletion, restart policy, deadline), restarted when a
-    /// graceful node shutdown reaches the pod meanwhile (upstream
-    /// `podWorkers.UpdatePod` on a terminating pod: a `SyncPodKill` with a
-    /// shorter grace override restarts the kill, and its status function is
-    /// applied after termination). The pod then reports the shutdown
-    /// (`Failed` / `DisruptionTarget`), and when the shutdown's group-capped
-    /// grace ends sooner than the kill in flight, that kill is dropped and
-    /// re-issued with it (`preStop` hooks are not run again).
-    async fn kill_capped_by_node_shutdown(
-        &mut self,
-        pod: &Arc<PodObj>,
-        grace: Duration,
-        host: &str,
-    ) -> bool {
+    /// F-349: the effective grace of a kill attempt, computed when it is
+    /// dispatched (upstream `calculateEffectiveGracePeriod` /
+    /// `killPodOptions`, `pod_workers.go:1000-1039`): the latest pod
+    /// update's `deletionGracePeriodSeconds` (else the spec's), lowered by
+    /// the kubelet's eviction and node-shutdown overrides.
+    fn kill_grace(&self) -> Duration {
+        let mut g = pod_grace(&self.pod);
+        if let Some(ev) = &self.st.evicted {
+            g = g.min(ev.grace);
+        }
+        if let Some(s) = self.st.shutdown_grace {
+            g = g.min(s);
+        }
+        g.min(MAX_KILL_GRACE)
+    }
+
+    /// Drains the queued pod update and node-shutdown requests: `true` when
+    /// the effective grace ([`Self::kill_grace`]) now ends before
+    /// `deadline`.
+    fn grace_shortened(&mut self, deadline: Instant) -> bool {
+        self.refresh();
+        self.check_node_shutdown();
+        Instant::now() + self.kill_grace() < deadline
+    }
+
+    /// One kill attempt of the termination (upstream `SyncTerminatingPod`
+    /// → `killPod`, `kubelet.go:2374-2387`), retried with back-off by
+    /// [`Self::terminate`]. Lists the pod's containers, then, after that
+    /// inventory succeeded, drains the queued pod update and node-shutdown
+    /// requests and dispatches the kill with the effective grace computed
+    /// now ([`Self::kill_grace`]). A pod update or shutdown request that
+    /// ends the grace sooner, while the inventory is pending or the kill
+    /// runs, drops it and starts a replacement: a new inventory, then
+    /// dispatch with the grace computed then (upstream cancels a
+    /// terminating pod's sync for a shorter grace, `pod_workers.go:933-939`).
+    /// A node shutdown also becomes the outcome of a pod it reaches this way
+    /// (`Failed` / `DisruptionTarget`, applied after termination).
+    ///
+    /// As upstream, every attempt gets the current full effective grace: a
+    /// retry is not charged the time earlier attempts spent. A container's
+    /// `preStop` runs at most once across attempts, and only while no stop
+    /// was sent to it ([`KillMarks`]); each attempt deducts its hook's time
+    /// from that container's stop grace (`kuberuntime_container.go:889-915`).
+    /// An explicit zero grace runs no hook; every stop still gets at least
+    /// [`defaults::MIN_SIDECAR_GRACE`].
+    async fn kill_attempt(&mut self, host: &str) -> bool {
         let sh = Arc::clone(&self.sh);
         let wake = Arc::clone(&self.wake);
-        let mut deadline = Instant::now() + grace;
-        let mut kill = Box::pin(kill_pod(
-            &sh,
-            pod,
-            KillMode::Graceful { grace, hooks: true },
-            host,
-        ));
+        let marks = Arc::clone(&self.st.kill_marks);
+        let uid = self.uid.clone();
+        let mut updates = true;
         loop {
-            let notified = wake.notified();
-            if let Some((g, mode)) = sh.node_shutdown.take_kill(&self.uid) {
-                self.mark_node_shutdown(g, mode);
-                let capped = Instant::now() + g;
-                if capped < deadline {
-                    deadline = capped;
-                    kill = Box::pin(kill_pod(
-                        &sh,
-                        pod,
-                        KillMode::Graceful {
-                            grace: g,
-                            hooks: false,
-                        },
-                        host,
-                    ));
+            let mut deadline = Instant::now() + self.kill_grace();
+            let mut listing = Box::pin(sh.deps.runtime.list_containers(Some(&uid)));
+            let list = loop {
+                let notified = wake.notified();
+                tokio::select! {
+                    r = &mut listing => match r {
+                        Ok(list) => break list,
+                        Err(_) => return false,
+                    },
+                    () = notified => {}
+                    r = self.rx.changed(), if updates => updates = r.is_ok(),
                 }
-            }
-            tokio::select! {
-                ok = &mut kill => return ok,
-                () = notified => {}
+                if self.grace_shortened(deadline) {
+                    deadline = Instant::now() + self.kill_grace();
+                    listing = Box::pin(sh.deps.runtime.list_containers(Some(&uid)));
+                }
+            };
+            self.refresh();
+            self.check_node_shutdown();
+            let pod = Arc::clone(&self.pod);
+            let grace = self.kill_grace();
+            let deadline = Instant::now() + grace;
+            let mode = KillMode::Graceful {
+                grace,
+                hooks: !grace.is_zero(),
+            };
+            let mut kill = Box::pin(kill_listed(&sh, &pod, list, mode, host, Some(&marks)));
+            loop {
+                let notified = wake.notified();
+                tokio::select! {
+                    ok = &mut kill => return ok,
+                    () = notified => {}
+                    r = self.rx.changed(), if updates => updates = r.is_ok(),
+                }
+                if self.grace_shortened(deadline) {
+                    break;
+                }
             }
         }
     }
@@ -3516,6 +3615,7 @@ impl<E: KubeletEnv> Worker<E> {
                     hooks: false,
                 },
                 ordering: None,
+                marks: None,
             },
         )
         .await;
@@ -3594,6 +3694,7 @@ impl<E: KubeletEnv> Worker<E> {
                         hooks: true,
                     },
                     ordering: None,
+                    marks: None,
                 },
             )
             .await;
@@ -3936,6 +4037,7 @@ impl<E: KubeletEnv> Worker<E> {
                         hooks: true,
                     },
                     ordering: None,
+                    marks: None,
                 };
                 let _stopped = kill_container(&self.sh, pod, cur, &msg, &host, how).await;
                 killed = true;
@@ -5654,12 +5756,10 @@ impl<E: KubeletEnv> Worker<E> {
             .registry
             .set_stage(&self.uid, WorkerStage::Terminating);
         let mut delay = defaults::CLEANUP_RETRY_INITIAL;
-        let mut first = true;
         let mut cleaned = false;
         loop {
             if !cleaned {
-                cleaned = Box::pin(self.cleanup(first)).await;
-                first = false;
+                cleaned = Box::pin(self.cleanup()).await;
             }
             if cleaned {
                 // Upstream `RemovePod` / userns `Release`: the pod's containers are
@@ -5685,8 +5785,8 @@ impl<E: KubeletEnv> Worker<E> {
                     return false;
                 }
                 self.refresh();
-                // Retried kills already use the minimal grace; a shutdown
-                // reaching the pod now only sets its outcome.
+                // A shutdown reaching the pod now sets its outcome and
+                // lowers the next attempt's grace (F-349).
                 self.check_node_shutdown();
             }
             delay = (delay * 2).min(defaults::CLEANUP_RETRY_MAX);
@@ -5701,32 +5801,22 @@ impl<E: KubeletEnv> Worker<E> {
     /// already deleting when this kubelet process started, or whose
     /// sandbox this process never created, is still fully torn down).
     /// `true` when every step succeeded.
-    async fn cleanup(&mut self, first: bool) -> bool {
-        let pod = Arc::clone(&self.pod);
+    ///
+    /// F-349: each pass makes one kill attempt ([`Self::kill_attempt`]):
+    /// a pass whose inventory failed touched no container, and the next
+    /// one gets the then-current full grace and still owes every hook not
+    /// yet dispatched.
+    async fn cleanup(&mut self) -> bool {
         let mut ok = true;
-        let grace = match (self.kubelet_disruption(), first) {
-            // Upstream `evictPod` / node shutdown: the grace period override.
-            (Some((_, g)), true) => g,
-            (None, true) => pod_grace(&pod),
-            (_, false) => defaults::MIN_SIDECAR_GRACE,
-        };
         // A container still running after the stop timeout keeps its
         // network and volumes: tearing down the netns / projected files
         // under a live workload is never done. Cleanup is retried (and the
         // kill re-attempted) with back-off.
-        let mode = KillMode::Graceful {
-            grace,
-            hooks: first,
-        };
         let host = self.probe_host();
-        let killed = if first && self.kubelet_disruption().is_none() {
-            Box::pin(self.kill_capped_by_node_shutdown(&pod, grace, &host)).await
-        } else {
-            kill_pod(&self.sh, &pod, mode, &host).await
-        };
-        if !killed {
+        if !Box::pin(self.kill_attempt(&host)).await {
             return false;
         }
+        let pod = Arc::clone(&self.pod);
         // Every container is stopped (upstream `IsPodKnownTerminated`): the
         // pod no longer counts against other pods' admission, like the
         // scheduler, which stops counting it once its terminal phase is
@@ -6101,6 +6191,9 @@ struct Kill<'a> {
     stop: Stop,
     /// Pod termination ordering (`None`: a single container or forced kill).
     ordering: Option<&'a TerminationOrdering>,
+    /// F-349: the termination's per-container hook / stop state
+    /// ([`KillMarks`]); `None` runs the hook whenever `hooks` says so.
+    marks: Option<&'a KillMarks>,
 }
 
 /// Stops one container (upstream `killContainer`): `Killing` event, then per
@@ -6117,7 +6210,11 @@ async fn kill_container<E: KubeletEnv>(
     host: &str,
     how: Kill<'_>,
 ) -> bool {
-    let Kill { stop, ordering } = how;
+    let Kill {
+        stop,
+        ordering,
+        marks,
+    } = how;
     let spec = find_spec(pod, &info.name);
     let fp = spec
         .map(|(c, init)| field_path(c, init))
@@ -6137,7 +6234,7 @@ async fn kill_container<E: KubeletEnv>(
     {
         if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.pre_stop.as_deref()) {
             let budget = deadline.saturating_duration_since(Instant::now());
-            if !budget.is_zero() {
+            if !budget.is_zero() && marks.is_none_or(|m| m.claim_hook(&info.id)) {
                 let out =
                     tokio::time::timeout(budget, run_hook(&**rt, &info.id, h, c, host, budget))
                         .await;
@@ -6162,6 +6259,9 @@ async fn kill_container<E: KubeletEnv>(
         d.saturating_duration_since(Instant::now())
             .max(defaults::MIN_SIDECAR_GRACE)
     });
+    if let Some(m) = marks {
+        m.stop_issued(&info.id);
+    }
     let stopped = match rt.stop_container(&info.id, grace).await {
         Ok(()) => {
             if let Some(o) = ordering {
@@ -6223,6 +6323,19 @@ async fn kill_pod<E: KubeletEnv>(
     let Ok(list) = sh.deps.runtime.list_containers(Some(uid)).await else {
         return false;
     };
+    kill_listed(sh, pod, list, mode, host, None).await
+}
+
+/// [`kill_pod`] after its inventory `list`, with the termination's
+/// per-container hook / stop state `marks` ([`KillMarks`]).
+async fn kill_listed<E: KubeletEnv>(
+    sh: &Arc<Shared<E>>,
+    pod: &Arc<PodObj>,
+    list: Vec<ContainerInfo>,
+    mode: KillMode,
+    host: &str,
+    marks: Option<&Arc<KillMarks>>,
+) -> bool {
     let stop = match mode {
         KillMode::Graceful { grace, hooks } => Stop::Graceful {
             deadline: Instant::now() + grace,
@@ -6251,11 +6364,13 @@ async fn kill_pod<E: KubeletEnv>(
         let pod = Arc::clone(pod);
         let host = host.to_owned();
         let ordering = ordering.clone();
+        let marks = marks.cloned();
         set.spawn(async move {
             let msg = format!("Stopping container {}", info.name);
             let how = Kill {
                 stop,
                 ordering: ordering.as_deref(),
+                marks: marks.as_deref(),
             };
             kill_container(&sh, &pod, &info, &msg, &host, how).await
         });
