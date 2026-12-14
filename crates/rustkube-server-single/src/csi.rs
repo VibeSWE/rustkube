@@ -1205,6 +1205,43 @@ mod tests {
         }]
     }
 
+    /// RC16FC-05-C: default (`ReadWriteOnceWithFSType`) ownership follows
+    /// the PV's whole `accessModes` list, never its order.
+    #[test]
+    fn rwo_with_fs_type_ownership_ignores_access_mode_order() {
+        let gid = |modes: &[&str], fs_type: &str, read_only: bool| {
+            let v = CsiVolume {
+                pv_name: "pv".to_owned(),
+                driver: "d".to_owned(),
+                volume_handle: "h".to_owned(),
+                fs_type: fs_type.to_owned(),
+                read_only,
+                access_modes: modes.iter().map(|m| (*m).to_owned()).collect(),
+                ..CsiVolume::default()
+            };
+            match volume_spec(&v) {
+                VolumeSpec::Csi(c) => c.local_fs_group(Some(7), false),
+                other => panic!("not CSI: {other:?}"),
+            }
+        };
+        assert_eq!(
+            gid(&["ReadWriteMany", "ReadWriteOnce"], "ext4", false),
+            Some(7)
+        );
+        assert_eq!(
+            gid(&["ReadWriteOnce", "ReadWriteMany"], "ext4", false),
+            Some(7)
+        );
+        assert_eq!(gid(&["ReadWriteMany"], "ext4", false), None, "RWX alone");
+        assert_eq!(
+            gid(&["ReadOnlyMany", "ReadWriteOncePod"], "ext4", false),
+            Some(7)
+        );
+        assert_eq!(gid(&["ReadWriteOnce"], "", false), None, "empty fsType");
+        assert_eq!(gid(&["ReadWriteOnce"], "ext4", true), None, "read-only");
+        assert_eq!(gid(&[], "ext4", false), None, "no access modes");
+    }
+
     async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         tokio::task::spawn_blocking(f).await.expect("blocking task")
     }
