@@ -56,6 +56,11 @@
 #   r13o_generic_list_bad_apiversion_nested_exit3[_skip_rejects]  a generic List with apiVersion v2 (O1), with no
 #                                              apiVersion (O2) and apiVersion null (O3), items [[ConfigMap]]: all exit 3
 # r13a ledger tags (coordinator 2026-12-14): L/M/N/O -> [RC16FA-04-L/M/N/O]; every earlier case is [parity]
+# r14 (coordinator 2026-12-14, audit2 on r13a efa7b2dc; bundles):
+#   r14p_crd_dup_name_diff_{uid,min}_{a_then_b,b_then_a}_exit3  [RC16FA-04-P] two copies of one CRD name, different uid / a
+#                                              different schema minimum (same uid), both orders: exit 3, nothing written
+#   r14p_crd_dup_identical_copy_control_imported  [parity] control: two identical copies import (exit 0)
+#   r14q_crd_listkind_integer_exit3_{plain,skip_rejects,dry_run,skip_rejects_dry_run}  [RC16FA-04-Q] spec.names.listKind 7
 #   r13n_crd_acceptednames_listkind_list_raw_list_imported  (counted POSITIVE) CRD baskets.example.com, spec listKind
 #                                              BasketCollection, status.acceptedNames.listKind "List", plus a raw
 #                                              example.com/v1 List holding a typed Basket demo/c: exit 0, the report
@@ -84,6 +89,8 @@ for o in widgets_then_gizmos gizmos_then_widgets; do
   TAG[r13m_clash_second_crd_no_plural_${o}_exit3_skip_rejects]="[RC16FA-04-M]"
 done
 TAG[r13n_crd_acceptednames_listkind_list_raw_list_imported]="[RC16FA-04-N]"
+for v in uid min; do for o in a_then_b b_then_a; do TAG[r14p_crd_dup_name_diff_${v}_${o}_exit3]="[RC16FA-04-P]"; done; done
+for m in plain skip_rejects dry_run skip_rejects_dry_run; do TAG[r14q_crd_listkind_integer_exit3_$m]="[RC16FA-04-Q]"; done
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -372,6 +379,54 @@ for o in widgets-then-gizmos gizmos-then-widgets; do
   want3 "r13m_clash_second_crd_no_scope_${o//-/_}_exit3_skip_rejects" "r12b clash fixture ($o), spec.scope removed from the second CRD, + GizmoList CR + unrelated ConfigMap (--skip-rejects)"
   imp "r13m-noplural-$o" "$W/b/r13m-noplural-$o.json" - --format bundle --skip-rejects
   want3 "r13m_clash_second_crd_no_plural_${o//-/_}_exit3_skip_rejects" "r12b clash fixture ($o), names.plural removed (spec + acceptedNames) from the second CRD, + GizmoList CR + unrelated ConfigMap (--skip-rejects)"
+done
+
+# r14 (coordinator 2026-12-14, audit2 on r13a efa7b2dc: 04-P, 04-Q; bundles)
+log "[r14] bundles"
+python3 -I - "$W/b" <<'PY'
+import copy, json, os, sys
+d = sys.argv[1]
+ts = "2026-01-02T03:04:05Z"
+ns = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "demo", "uid": "d0000000-0000-4000-8000-000000000001",
+      "resourceVersion": "10", "creationTimestamp": ts}, "spec": {"finalizers": ["kubernetes"]}, "status": {"phase": "Active"}}
+unrelated = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "r14-unrelated", "namespace": "demo", "uid": "cb140000-0000-4000-8000-000000000002",
+             "resourceVersion": "91", "creationTimestamp": ts}, "data": {"k": "v"}}
+def crd(uid, minimum=1, list_kind="PartList"):
+    names = {"plural": "parts", "singular": "part", "kind": "Part", "listKind": list_kind}
+    schema = {"type": "object", "properties": {"spec": {"type": "object", "properties": {"size": {"type": "integer", "minimum": minimum}}}}}
+    return {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": "parts.r14.example.com", "uid": uid, "resourceVersion": "81", "creationTimestamp": ts, "generation": 1},
+            "spec": {"group": "r14.example.com", "scope": "Namespaced", "names": names,
+                     "versions": [{"name": "v1", "served": True, "storage": True, "schema": {"openAPIV3Schema": schema}}]},
+            "status": {"acceptedNames": {k: v for k, v in names.items()}, "storedVersions": ["v1"],
+                       "conditions": [{"type": "Established", "status": "True", "lastTransitionTime": ts,
+                                       "reason": "InitialNamesAccepted", "message": "the initial names have been accepted"}]}}
+A = crd("c9140000-0000-4000-8000-0000000000a1")
+Buid = crd("c9140000-0000-4000-8000-0000000000b2")
+Bmin = crd("c9140000-0000-4000-8000-0000000000a1", minimum=2)
+Q = crd("c9140000-0000-4000-8000-0000000000c3")
+Q["spec"]["names"]["listKind"] = 7
+bundles = {
+    "r14p-uid-a-then-b": [ns, A, Buid, unrelated], "r14p-uid-b-then-a": [ns, Buid, A, unrelated],
+    "r14p-min-a-then-b": [ns, A, Bmin, unrelated], "r14p-min-b-then-a": [ns, Bmin, A, unrelated],
+    "r14p-identical": [ns, A, copy.deepcopy(A), unrelated],
+    "r14q": [ns, Q, unrelated],
+}
+for n, docs in bundles.items():
+    with open(os.path.join(d, n + ".json"), "w") as f:
+        f.write("\n".join(json.dumps(x) for x in docs))
+PY
+for v in uid min; do for o in a-then-b b-then-a; do
+  imp "r14p-$v-$o" "$W/b/r14p-$v-$o.json" - --format bundle
+  want3 "r14p_crd_dup_name_diff_${v}_${o//-/_}_exit3" "two copies of CRD parts.r14.example.com, different $([ $v = uid ] && echo metadata.uid || echo 'schema minimum (1 vs 2), same uid'), $o, + unrelated ConfigMap"
+done; done
+imp r14p-identical "$W/b/r14p-identical.json" - --format bundle
+why="two IDENTICAL copies of CRD parts.r14.example.com + unrelated ConfigMap: rc=$IRC (want 0), data dir created $ICREATED, rejects ${IREJ:0:160}, error $(emsg)"
+if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ]; then case_line r14p_crd_dup_identical_copy_control_imported PASS "$why"; else case_line r14p_crd_dup_identical_copy_control_imported FAIL "$why"; fi
+for m in plain skip-rejects dry-run skip-rejects-dry-run; do
+  extra=(); case $m in skip-rejects) extra=(--skip-rejects) ;; dry-run) extra=(--dry-run) ;; skip-rejects-dry-run) extra=(--skip-rejects --dry-run) ;; esac
+  imp "r14q-$m" "$W/b/r14q.json" - --format bundle "${extra[@]}"
+  want3 "r14q_crd_listkind_integer_exit3_${m//-/_}" "CRD parts.r14.example.com with spec.names.listKind 7 (a number) + unrelated ConfigMap ($m)"
 done
 
 log "[c] install K3s $K3S_VERSION and etcdctl $ETCD_VERSION (sha256-checked)"
