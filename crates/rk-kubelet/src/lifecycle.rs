@@ -181,23 +181,41 @@ pub fn image_volume_pull_policy(src: &v1::ImageVolumeSource) -> Option<&'static 
 /// `pkg/registry/core/pod/strategy.go:175-206` accept any non-negative
 /// value), and `Instant + Duration` panics on overflow — a single pod
 /// `DELETE` with `gracePeriodSeconds=9223372036854775807` used to bring the
-/// whole server down.
-///
-/// Deliberate deviation: upstream computes
-/// `time.Duration(gracePeriod) * time.Second` (e.g.
-/// `pkg/kubelet/kuberuntime/kuberuntime_container.go:802`,
-/// `cri-client/pkg/remote_runtime.go:537`), which wraps — `MaxInt64`
-/// seconds become `-1s`, an immediate `SIGKILL` without `SIGTERM`. A huge
-/// grace is instead treated as "very long" (saturated here, then by the
-/// runtime wire format), which is what the user asked for and never panics.
+/// whole server down. The kill deadline is therefore safe on its own
+/// ([`deadline_after`]: capped and checked), whatever the API stores.
 pub const MAX_GRACE: Duration = Duration::from_secs(30 * 365 * 86_400);
 
-/// Grace of a user-set `int64` seconds value: negative is `0` (callers
-/// apply the upstream minimum shutdown window), anything above
-/// [`MAX_GRACE`] is [`MAX_GRACE`].
+/// Kill grace of a user-set `int64` seconds value, as upstream's kubelet
+/// effectively applies it: `time.Duration(gracePeriod) * time.Second`,
+/// wrapping like Go.
+///
+/// Upstream keeps the `int64` seconds through `killContainer`
+/// (`pkg/kubelet/kuberuntime/kuberuntime_container.go:802` waits the
+/// `preStop` hook for `time.Duration(gracePeriod)*time.Second`; the
+/// two-second minimum at `:908` only lifts values below 2) and hands them
+/// to the runtime, which converts the same way (containerd's
+/// `StopContainer`; `cri-client/pkg/remote_runtime.go:537` bounds only the
+/// RPC). `MaxInt64` seconds wrap to `-1s`: the `preStop` wait returns at
+/// once and the runtime `SIGKILL`s without waiting — a short kill, not a
+/// 292-year `Terminating` pod. This matches it: a value that wraps to zero
+/// or below is [`Duration::ZERO`], which every stop path lifts to the
+/// two-second minimum ([`crate::config::defaults::MIN_SIDECAR_GRACE`]).
+///
+/// Deliberate deviations, all toward a gentler kill: the stop is
+/// `SIGTERM`, then `SIGKILL` after those two seconds (upstream: an
+/// immediate `SIGKILL`), and a zero budget does not start the `preStop`
+/// hook (upstream starts it and abandons the wait). A positive wrapped
+/// value above [`MAX_GRACE`] is waited as [`MAX_GRACE`]. Non-positive
+/// input is [`Duration::ZERO`] (callers apply the minimum window).
 #[must_use]
 pub fn grace_from_secs(s: i64) -> Duration {
-    Duration::from_secs(u64::try_from(s).unwrap_or(0)).min(MAX_GRACE)
+    if s <= 0 {
+        return Duration::ZERO;
+    }
+    let go_nanos = s.wrapping_mul(1_000_000_000);
+    u64::try_from(go_nanos)
+        .map_or(Duration::ZERO, Duration::from_nanos)
+        .min(MAX_GRACE)
 }
 
 /// `now + grace` that never panics: `grace` is capped at [`MAX_GRACE`]
@@ -215,7 +233,7 @@ pub fn deadline_in(grace: Duration) -> Instant {
     deadline_after(Instant::now(), grace)
 }
 
-/// Termination grace for deleting `pod` (saturated at [`MAX_GRACE`]).
+/// Termination grace for deleting `pod` ([`grace_from_secs`]).
 #[must_use]
 pub fn pod_grace(pod: &v1::Pod) -> Duration {
     let s = pod
@@ -227,7 +245,7 @@ pub fn pod_grace(pod: &v1::Pod) -> Duration {
 }
 
 /// Grace for a liveness / startup probe kill (probe-level override first;
-/// saturated at [`MAX_GRACE`]).
+/// [`grace_from_secs`]).
 #[must_use]
 pub fn probe_kill_grace(pod: &v1::Pod, probe: Option<&v1::Probe>) -> Duration {
     probe
@@ -1150,16 +1168,17 @@ mod tests {
     use rk_projected::ConfigMapData;
 
     /// F-332: every user-set grace (`deletionGracePeriodSeconds`,
-    /// `terminationGracePeriodSeconds`, probe-level override) at `i64::MAX`
-    /// or negative yields a grace whose deadline never panics.
+    /// `terminationGracePeriodSeconds`, probe-level override) follows Go's
+    /// wrapping `time.Duration(s) * time.Second`: `i64::MAX` is `-1s`, a
+    /// short kill (zero, lifted to the two-second minimum by the stop
+    /// paths); negative is zero; the deadline never panics.
     #[tokio::test]
     async fn huge_or_negative_grace_never_panics() {
         let mut pod = v1::Pod::default();
         pod.spec.termination_grace_period_seconds = Some(i64::MAX);
-        assert_eq!(pod_grace(&pod), MAX_GRACE);
-        assert!(deadline_in(pod_grace(&pod)) > Instant::now());
+        assert_eq!(pod_grace(&pod), Duration::ZERO);
         pod.metadata.deletion_grace_period_seconds = Some(i64::MAX);
-        assert_eq!(pod_grace(&pod), MAX_GRACE);
+        assert_eq!(pod_grace(&pod), Duration::ZERO);
         pod.metadata.deletion_grace_period_seconds = Some(-5);
         assert_eq!(pod_grace(&pod), Duration::ZERO);
         pod.metadata.deletion_grace_period_seconds = Some(i64::MIN);
@@ -1169,7 +1188,7 @@ mod tests {
             termination_grace_period_seconds: Some(i64::MAX),
             ..Default::default()
         };
-        assert_eq!(probe_kill_grace(&pod, Some(&probe)), MAX_GRACE);
+        assert_eq!(probe_kill_grace(&pod, Some(&probe)), Duration::ZERO);
         let probe = v1::Probe {
             termination_grace_period_seconds: Some(-1),
             ..Default::default()
@@ -1177,6 +1196,19 @@ mod tests {
         assert_eq!(probe_kill_grace(&pod, Some(&probe)), Duration::ZERO);
         pod.spec.termination_grace_period_seconds = Some(45);
         assert_eq!(pod_grace(&pod), Duration::from_secs(45));
+        // Wrapping boundaries: the largest exact value; the first that
+        // wraps negative; one that wraps back positive (capped).
+        assert_eq!(
+            grace_from_secs(i64::MAX / 1_000_000_000),
+            MAX_GRACE.min(Duration::from_secs(9_223_372_036))
+        );
+        assert_eq!(grace_from_secs(9_223_372_037), Duration::ZERO);
+        assert_eq!(
+            grace_from_secs(18_446_744_074),
+            Duration::from_nanos(290_448_384)
+        );
+        assert_eq!(grace_from_secs(23_446_744_074), MAX_GRACE);
+        assert_eq!(grace_from_secs(30 * 365 * 86_400), MAX_GRACE);
         // The kill deadline is exactly `now + grace` below the cap and
         // saturates (never panics) above it, including `Duration::MAX`.
         let now = Instant::now();
@@ -1189,7 +1221,8 @@ mod tests {
             deadline_after(now, Duration::from_secs(u64::MAX)),
             now + MAX_GRACE
         );
-        assert!(deadline_in(grace_from_secs(i64::MAX)) > now);
+        assert!(deadline_in(grace_from_secs(i64::MAX)) >= now);
+        assert!(deadline_in(Duration::MAX) > now);
     }
 
     #[tokio::test(start_paused = true)]
