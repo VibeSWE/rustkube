@@ -42,7 +42,13 @@ jobs:
         run: |
           set -euo pipefail
           G='${{ steps.p.outputs.gcc }}'
-          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler gcc-13=$G gcc-13-x86-64-linux-gnu=$G libgcc-13-dev=$G >/dev/null && dpkg-query -W gcc-13 libgcc-13-dev
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list; sudo apt-get update -qq || true
+          sudo apt-get install -y -qq --allow-downgrades protobuf-compiler gcc-13=$G gcc-13-x86-64-linux-gnu=$G libgcc-13-dev=$G >/dev/null
+          for pkg in gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev; do
+            v=$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)
+            if [ "$v" != "$G" ]; then echo "GCC PIN FAILED: $pkg is '$v', want '$G'"; exit 1; fi
+            echo "pinned $pkg=$v"
+          done
           curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain '${{ steps.p.outputs.rustc }}'
       - name: Release build (rustkube, --locked, clean env)
         run: |
