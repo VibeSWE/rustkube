@@ -1676,13 +1676,12 @@ impl<E: KubeletEnv> Worker<E> {
             Box::pin(self.reconcile_sandbox(since)).await?;
         }
         if self.st.sandbox_ready_since.is_none() && !Box::pin(self.ensure_sandbox()).await? {
-            Box::pin(self.write_status(false)).await?;
-            return Ok(Outcome::Continue);
+            return Box::pin(self.publish_without_sandbox()).await;
         }
         Box::pin(self.maybe_refresh_volumes()).await;
         let mut groups = self.containers().await?;
         self.track_prior(&groups).await;
-        Box::pin(self.adopt_and_verify(&groups)).await;
+        Box::pin(self.adopt_and_verify(&groups)).await?;
         self.confirm_lost_starts(&groups);
         let resize = Box::pin(self.sync_resize(&groups)).await;
         if let Some(reason) = resize.initial_pod_cgroup_error {
@@ -1729,6 +1728,56 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(Outcome::Terminate);
         }
         Ok(Outcome::Continue)
+    }
+
+    /// The status just computed is terminal (and final): the pod is done.
+    fn terminal_reached(&mut self, status: &v1::PodStatus) -> bool {
+        let terminal = !self.st.term_pending && is_terminal_phase(&status.phase);
+        if terminal {
+            self.st.terminal = true;
+        }
+        terminal
+    }
+
+    /// The sandbox is not ready yet (e.g. volume setup failed): publishes
+    /// the status. F-330: upstream `syncPod` computes the phase
+    /// (`kubelet.go:2108`) and returns on a terminal one (`:2121-2123`)
+    /// before it waits for volumes (`:2230`), so a pod whose containers
+    /// vanished under `restartPolicy: Never` goes `Failed` even while its
+    /// volumes cannot be set up.
+    async fn publish_without_sandbox(&mut self) -> Result<Outcome> {
+        let status = Box::pin(self.write_status(false)).await?;
+        Ok(if self.terminal_reached(&status) {
+            Outcome::Terminate
+        } else {
+            Outcome::Continue
+        })
+    }
+
+    /// F-330: upstream `syncPod` publishes the phase BEFORE the runtime
+    /// starts containers (`kubelet.go:2108-2123` before `:2267`). When a
+    /// container reported `running` or `terminated` in the API status has no
+    /// incarnation in the runtime any more, its status is derived from the
+    /// previous one (`convertToAPIContainerStatuses`), which can make the pod
+    /// terminal (`restartPolicy: Never`): it is published first, and a
+    /// terminal pod never starts a container again (a run-once container
+    /// never runs twice: [`Self::pod_work_done`]); the end-of-sync status
+    /// then terminates it.
+    async fn publish_vanished(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
+        let st = &self.pod.status;
+        let vanished = st
+            .container_statuses
+            .iter()
+            .chain(&st.init_container_statuses)
+            .any(|s| {
+                (s.state.running.is_some() || s.state.terminated.is_some())
+                    && !groups.contains_key(&s.name)
+            });
+        if vanished {
+            let status = Box::pin(self.write_status(false)).await?;
+            self.terminal_reached(&status);
+        }
+        Ok(())
     }
 
     /// `true` when an earlier generation of this pod was published and the
@@ -3484,12 +3533,15 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     /// Adopts the runtime's containers once ([`Self::adopt`]), then checks
-    /// the confinement of those still pending ([`Self::verify_adopted_confinement`]).
-    async fn adopt_and_verify(&mut self, groups: &HashMap<String, Incarnations>) {
+    /// the confinement of those still pending ([`Self::verify_adopted_confinement`]),
+    /// then publishes the status first when a reported container vanished
+    /// ([`Self::publish_vanished`], F-330).
+    async fn adopt_and_verify(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
         if !self.st.adopted {
             self.adopt(groups);
         }
         Box::pin(self.verify_adopted_confinement(groups)).await;
+        Box::pin(self.publish_vanished(groups)).await
     }
 
     /// F-303: checks each adopted running container that requests a
@@ -4248,8 +4300,13 @@ impl<E: KubeletEnv> Worker<E> {
     /// container failed under `restartPolicy: Never`), so sidecars must NOT be
     /// restarted (upstream `kuberuntime_manager.go` `keepCount == 0 &&
     /// len(ContainersToStart) == 0` and `kuberuntime_container.go` init failure).
+    /// Also once the pod reached a terminal phase or its API object is gone
+    /// ([`Self::publish_vanished`]): nothing is started any more.
     fn pod_work_done(&self, groups: &HashMap<String, Incarnations>) -> bool {
-        self.app_work_done(groups) || self.init_failed_terminal(groups)
+        self.st.terminal
+            || self.removed
+            || self.app_work_done(groups)
+            || self.init_failed_terminal(groups)
     }
 
     fn app_work_done(&self, groups: &HashMap<String, Incarnations>) -> bool {
@@ -5805,6 +5862,7 @@ impl<E: KubeletEnv> Worker<E> {
             image_id: self.image_id(c).await,
             restart_pending,
             supports_recursive_read_only: self.supports_recursive_read_only(),
+            unobserved: false,
         }
     }
 
@@ -5979,13 +6037,34 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// F-330: before any sandbox was attempted (volume setup failing on the
+    /// first sync, e.g. after a kubelet restart or an import) the runtime is
+    /// still listed — read-only, nothing is collected — so a container it no
+    /// longer has is reported as gone (upstream
+    /// `convertToAPIContainerStatuses`), never with its stale previous
+    /// `running` status; a container it lists stays unobserved until
+    /// adoption. `None` = the listing failed: every container stays
+    /// unobserved.
+    async fn listed_names(&self) -> Option<HashSet<String>> {
+        let rt = &self.sh.deps.runtime;
+        let list = rt.list_containers(Some(&self.uid)).await.ok()?;
+        Some(list.into_iter().map(|c| c.name).collect())
+    }
+
     async fn write_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
         self.st.term_pending = false;
-        let groups = if self.st.sandbox_attempted || self.kubelet_disruption().is_some() {
+        let observed = self.st.sandbox_attempted || self.kubelet_disruption().is_some();
+        let groups = if observed {
             self.containers().await?
         } else {
             HashMap::new()
         };
+        let unadopted = if observed {
+            Some(HashSet::new())
+        } else {
+            self.listed_names().await
+        };
+        let unobserved = |name: &str| unadopted.as_ref().is_none_or(|l| l.contains(name));
         let pod = Arc::clone(&self.pod);
         let mut input = PodStatusInput {
             sandbox_ready: self.st.sandbox_ready_since.is_some() && !terminating,
@@ -5997,16 +6076,19 @@ impl<E: KubeletEnv> Worker<E> {
             ..PodStatusInput::default()
         };
         for c in &pod.spec.init_containers {
-            let v = self.view(c, &groups, terminating).await;
+            let mut v = self.view(c, &groups, terminating).await;
+            v.unobserved = unobserved(&c.name);
             input.init.push(v);
         }
         for c in app_containers(&pod) {
-            let v = self.view(c, &groups, terminating).await;
+            let mut v = self.view(c, &groups, terminating).await;
+            v.unobserved = unobserved(&c.name);
             input.app.push(v);
         }
         for ec in &pod.spec.ephemeral_containers {
             let c = rk_api_core::validation::ephemeral_as_container(&ec.ephemeral_container_common);
             let mut v = self.view(&c, &groups, terminating).await;
+            v.unobserved = unobserved(&c.name);
             // Ephemeral containers have no probes and are never `ready`.
             v.ready = false;
             v.resources = None;
@@ -6053,7 +6135,10 @@ impl<E: KubeletEnv> Worker<E> {
         let now = self.sh.deps.clock.now();
         let mut status = self.st.status_memo.compute(&pod, input, now);
         if !terminating && !self.st.adopted && !self.st.sandbox_attempted {
-            preserve_unobserved_container_statuses(&pod.status, &mut status);
+            match &unadopted {
+                Some(listed) => keep_unadopted_container_statuses(&pod.status, &mut status, listed),
+                None => preserve_unobserved_container_statuses(&pod.status, &mut status),
+            }
         }
         if self.st.term_pending && (terminating || is_terminal_phase(&status.phase)) {
             // Never publish a terminal phase — nor the final status of a
@@ -6615,14 +6700,46 @@ async fn kill_container<E: KubeletEnv>(
     stopped
 }
 
-/// Before the first observation of the pod's containers (kubelet restart:
-/// not adopted yet, no sandbox attempted — e.g. volume setup failed on the
-/// first sync), the computed container statuses carry no container ids.
+/// Before the containers could be observed at all (the runtime listing
+/// failed, no sandbox attempted yet — e.g. volume setup failed on the first
+/// sync), the computed container statuses carry no container ids.
 /// Writing them would clobber the saved `containerStatuses` /
 /// `initContainerStatuses` whose ids and images adoption relies on (an owed
 /// spec-change restart is detected from them), so the saved ones — and the
 /// saved `Running` phase they back — are kept until the containers are
 /// actually observed.
+/// F-330: before adoption (no sandbox attempted yet), a container the
+/// runtime DOES list keeps its saved status entry — the ids and images
+/// [`Worker::adopt`] reconstructs from, and the saved `Running` phase it
+/// backs, exactly as before F-330, so a live adopted container keeps its
+/// running state — while a container the runtime does not list keeps the
+/// computed status (upstream `convertToAPIContainerStatuses`: no container
+/// ID, previous `running` → `lastState` `ContainerStatusUnknown`), never the
+/// stale saved one.
+fn keep_unadopted_container_statuses(
+    saved: &v1::PodStatus,
+    next: &mut v1::PodStatus,
+    listed: &HashSet<String>,
+) {
+    let mut kept = false;
+    let mut keep = |next: &mut [v1::ContainerStatus], saved: &[v1::ContainerStatus]| {
+        for st in next.iter_mut().filter(|s| listed.contains(&s.name)) {
+            if let Some(old) = saved.iter().find(|o| o.name == st.name) {
+                st.clone_from(old);
+                kept = true;
+            }
+        }
+    };
+    keep(&mut next.container_statuses, &saved.container_statuses);
+    keep(
+        &mut next.init_container_statuses,
+        &saved.init_container_statuses,
+    );
+    if kept && next.phase == "Pending" && saved.phase == "Running" {
+        next.phase.clone_from(&saved.phase);
+    }
+}
+
 fn preserve_unobserved_container_statuses(saved: &v1::PodStatus, next: &mut v1::PodStatus) {
     let observed_before = saved
         .container_statuses

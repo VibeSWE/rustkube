@@ -115,6 +115,12 @@ pub struct ContainerView {
     /// resolves `volumeMounts[].recursiveReadOnly` of the status
     /// ([`volume_mount_statuses`]).
     pub supports_recursive_read_only: bool,
+    /// The runtime may still have this container but the worker has not
+    /// observed it yet (before adoption, or the runtime listing failed):
+    /// without an incarnation it reports the default `waiting` state, never
+    /// one derived from its previous API status (F-330: only a container
+    /// the runtime provably does not list is reported as gone).
+    pub unobserved: bool,
 }
 
 impl ContainerView {
@@ -222,16 +228,17 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
         .init
         .iter()
         .map(|v| {
+            let old = Previous::init(pod, v);
             (
                 v.sidecar,
-                restarting(v, init_container_status(v, "PodInitializing")),
+                restarting(v, init_container_status(v, "PodInitializing", old)),
             )
         })
         .collect();
     let app: Vec<v1::ContainerStatus> = input
         .app
         .iter()
-        .map(|v| restarting(v, container_status(v, app_default)))
+        .map(|v| restarting(v, container_status(v, app_default, Previous::app(pod, v))))
         .collect();
     let phase = get_phase(
         restart_policy(pod),
@@ -425,18 +432,138 @@ pub fn volume_mount_statuses(
         .collect()
 }
 
-fn init_container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerStatus {
-    container_status_inner(v, default_waiting, true)
+/// Upstream `kubecontainer.ContainerReasonStatusUnknown`.
+pub const REASON_STATUS_UNKNOWN: &str = "ContainerStatusUnknown";
+
+/// Upstream `lastState.terminated.message` of a container the runtime no
+/// longer lists although its previous status was `running`
+/// (`pkg/kubelet/kubelet_pods.go:2670`, two spaces included).
+pub const MESSAGE_MISSING_WAS_RUNNING: &str = "The container could not be located when the pod was deleted.  The container used to be Running";
+
+/// The previous API status of one container (upstream `oldStatuses`, from
+/// `pod.status`) and whether the pod is being deleted, consulted only for a
+/// container the runtime does not list at all.
+#[derive(Clone, Copy)]
+struct Previous<'a> {
+    old: Option<&'a v1::ContainerStatus>,
+    deleting: bool,
 }
 
-fn container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerStatus {
-    container_status_inner(v, default_waiting, false)
+impl<'a> Previous<'a> {
+    fn find(pod: &v1::Pod, list: &'a [v1::ContainerStatus], v: &ContainerView) -> Self {
+        Self {
+            old: list.iter().find(|s| s.name == v.spec.name),
+            deleting: pod.metadata.deletion_timestamp.is_some(),
+        }
+    }
+
+    fn init(pod: &'a v1::Pod, v: &ContainerView) -> Self {
+        Self::find(pod, &pod.status.init_container_statuses, v)
+    }
+
+    fn app(pod: &'a v1::Pod, v: &ContainerView) -> Self {
+        Self::find(pod, &pod.status.container_statuses, v)
+    }
+
+    fn ephemeral(pod: &'a v1::Pod, v: &ContainerView) -> Self {
+        Self::find(pod, &pod.status.ephemeral_container_statuses, v)
+    }
+}
+
+fn init_container_status(
+    v: &ContainerView,
+    default_waiting: &str,
+    prev: Previous<'_>,
+) -> v1::ContainerStatus {
+    container_status_inner(v, default_waiting, true, prev)
+}
+
+fn container_status(
+    v: &ContainerView,
+    default_waiting: &str,
+    prev: Previous<'_>,
+) -> v1::ContainerStatus {
+    container_status_inner(v, default_waiting, false, prev)
+}
+
+/// F-330: the status of a container the runtime does not list at all
+/// (no incarnation), folded with its previous API status exactly like
+/// upstream `convertToAPIContainerStatuses` (`pkg/kubelet/kubelet_pods.go`,
+/// v1.37.3):
+///
+/// * previously `terminated`: the previous status is kept whole (`:2583-2585`),
+///   container ID included; a restart reason chosen by the worker (upstream
+///   `reasonCache`, `:2778-2800`) moves it to `lastState`;
+/// * otherwise the default `waiting` state (no container ID, spec image)
+///   with the previous `restartCount` and `lastState` (`:2586-2589`), and —
+///   when it was `running` and has no recorded termination (`:2642-2664`) —
+///   `lastState.terminated` = `ContainerStatusUnknown` / exit code 137 /
+///   [`MESSAGE_MISSING_WAS_RUNNING`] (`:2668-2672`), with `restartCount + 1`
+///   unless the pod is being deleted (`:2674-2677`). [`get_phase`] then counts
+///   it as stopped (`:1812-1814`): `Running` under `Always` / `OnFailure`,
+///   `Failed` under `Never` once no container runs.
+///
+/// A container the runtime does list never reaches this: its runtime state
+/// (running included) is reported as observed.
+fn missing_container_status(
+    mut st: v1::ContainerStatus,
+    v: &ContainerView,
+    default_waiting: &str,
+    regular_init: bool,
+    prev: Previous<'_>,
+) -> v1::ContainerStatus {
+    // Upstream `ShouldContainerBeRestarted`: never once deleted.
+    let reason = v.waiting.clone().filter(|_| !prev.deleting);
+    let old = prev.old.filter(|_| !v.unobserved);
+    match old {
+        Some(old) if old.state.terminated.is_some() => {
+            let mut kept = old.clone();
+            if let Some((r, m)) = reason {
+                kept.last_state = std::mem::take(&mut kept.state);
+                kept.state = waiting_state(&r, &m);
+            }
+            // Upstream `prober_manager.UpdatePodStatus`: never started while
+            // not running; a regular init container that exited 0 is ready.
+            kept.started = Some(false);
+            if regular_init
+                && kept
+                    .state
+                    .terminated
+                    .as_ref()
+                    .is_some_and(|t| t.exit_code == 0)
+            {
+                kept.ready = true;
+            }
+            return kept;
+        }
+        Some(old) => {
+            st.restart_count = old.restart_count;
+            st.last_state = old.last_state.clone();
+            if old.state.running.is_some() && st.last_state.terminated.is_none() {
+                st.last_state.terminated = Some(Box::new(v1::ContainerStateTerminated {
+                    exit_code: 137,
+                    reason: REASON_STATUS_UNKNOWN.to_owned(),
+                    message: MESSAGE_MISSING_WAS_RUNNING.to_owned(),
+                    ..v1::ContainerStateTerminated::default()
+                }));
+                if !prev.deleting {
+                    st.restart_count = st.restart_count.saturating_add(1);
+                }
+            }
+        }
+        None => {}
+    }
+    let (r, m) = reason.unwrap_or_else(|| (default_waiting.to_owned(), String::new()));
+    st.state = waiting_state(&r, &m);
+    st.started = Some(false);
+    st
 }
 
 fn container_status_inner(
     v: &ContainerView,
     default_waiting: &str,
     is_init: bool,
+    prev: Previous<'_>,
 ) -> v1::ContainerStatus {
     let regular_init = is_init && !v.sidecar;
     let mut st = v1::ContainerStatus {
@@ -464,14 +591,7 @@ fn container_status_inner(
         }
     }
     match &v.current {
-        None => {
-            let (r, m) = v
-                .waiting
-                .clone()
-                .unwrap_or_else(|| (default_waiting.to_owned(), String::new()));
-            st.state = waiting_state(&r, &m);
-            st.started = Some(false);
-        }
+        None => return missing_container_status(st, v, default_waiting, regular_init, prev),
         Some(c) => {
             st.restart_count = i32::try_from(c.attempt).unwrap_or(i32::MAX);
             st.container_id = format!("{CONTAINER_ID_PREFIX}{}", c.id);
@@ -826,7 +946,7 @@ fn compute_pod_status_tracked(
     let init_statuses: Vec<v1::ContainerStatus> = input
         .init
         .iter()
-        .map(|v| init_container_status(v, "PodInitializing"))
+        .map(|v| init_container_status(v, "PodInitializing", Previous::init(pod, v)))
         .collect();
     let init_done = any_regular_container_started(input)
         || input.init.iter().all(|v| {
@@ -844,13 +964,13 @@ fn compute_pod_status_tracked(
     let app_statuses: Vec<v1::ContainerStatus> = input
         .app
         .iter()
-        .map(|v| container_status(v, app_default))
+        .map(|v| container_status(v, app_default, Previous::app(pod, v)))
         .collect();
 
     let ephemeral_statuses: Vec<v1::ContainerStatus> = input
         .ephemeral
         .iter()
-        .map(|v| container_status(v, "PodInitializing"))
+        .map(|v| container_status(v, "PodInitializing", Previous::ephemeral(pod, v)))
         .collect();
 
     let mut clock_read = false;
@@ -1036,9 +1156,11 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         current_carried,
         last_state_carried,
         supports_recursive_read_only,
+        unobserved,
     } = a;
     *sidecar == b.sidecar
         && *supports_recursive_read_only == b.supports_recursive_read_only
+        && *unobserved == b.unobserved
         && *started == b.started
         && *ready == b.ready
         && *restart_pending == b.restart_pending
@@ -1998,7 +2120,7 @@ mod tests {
     /// One random change to a container view (numerically equal but
     /// textually different quantities included).
     fn mutate_view(rng: &mut Rng, v: &mut ContainerView) {
-        match rng.below(8) {
+        match rng.below(9) {
             0 => v.ready = !v.ready,
             1 => v.started = !v.started,
             2 => v.current = random_current(rng),
@@ -2020,6 +2142,7 @@ mod tests {
                     ..v1::ResourceRequirements::default()
                 });
             }
+            7 => v.unobserved = !v.unobserved,
             _ => v.restart_pending = !v.restart_pending,
         }
     }
