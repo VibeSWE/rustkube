@@ -1021,6 +1021,7 @@ pub fn encode_and_verify(
         secrets_expected_prefix: plan.report.secrets_expected_prefix.clone(),
         encrypted_prefixes: plan.report.encrypted_prefixes.clone(),
         resources: plan.report.resources.clone(),
+        node_volumes: plan.report.converted_local_pvs.clone(),
     };
 
     let manifest_json = manifest.to_json();
