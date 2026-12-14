@@ -57,7 +57,7 @@ rk-client-api = { workspace = true, features = ["testutil"] }
 # Track 09 end-to-end: the real scheduler's `VolumeBinding` drives WFFC binding.
 rk-scheduler.workspace = true
 rk-ssa.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "test-util"] }
 
 [[test]]
 name = "suite"
