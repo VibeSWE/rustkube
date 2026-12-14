@@ -501,10 +501,13 @@ impl Gate {
     /// register the same handle through the journaled PV, and only once
     /// that PV is verified to still name the volume. An unknown or
     /// conflicting identity holds every other pod conservatively until the
-    /// reservation's last holder is gone ([`Self::sync_reservations`]).
+    /// reservation's last holder is gone ([`Self::sync_reservations`]). A
+    /// recovered stage no pod pins is reserved too, with no holder (rc17
+    /// audit2 RC16FC-05-D): until its own unstage and cleanup succeed, only
+    /// its verified journaled PV may use the handle.
     pub(crate) async fn reserve(&self, volumes: &[RecoveredVolume]) {
         let mut reserved = BTreeMap::new();
-        for v in volumes.iter().filter(|v| !v.pods.is_empty()) {
+        for v in volumes {
             let single = (!v.unnamed && v.pv_names.len() == 1)
                 .then(|| v.pv_names.iter().next().cloned())
                 .flatten();
@@ -535,6 +538,8 @@ impl Gate {
     /// succeeded, and a reservation goes once its volume is gone from the
     /// node (unstaged and cleaned up). Never released earlier, never by a
     /// pod's teardown of another volume (rc17 audit2 RC16FC-05-D, -02-C).
+    /// A volume the manager still holds for nobody (an unowned stage)
+    /// keeps its reservation: no registration owns the handle meanwhile.
     pub(crate) fn sync_reservations(&self, holders: &BTreeMap<(String, String), BTreeSet<PodUid>>) {
         let mut st = self.lock();
         st.reserved.retain(|key, r| {
@@ -542,7 +547,7 @@ impl Gate {
                 return false;
             };
             r.holders.retain(|p| live.iter().any(|l| l.as_str() == p));
-            !r.holders.is_empty()
+            !r.holders.is_empty() || live.is_empty()
         });
     }
 
