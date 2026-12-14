@@ -1,0 +1,44 @@
+# DO-NOT-LAND: branch-only RC16FC-07 negative control. Base f46f3178 plus the
+# new tests; the server's finish_proxy_run keeps the base behaviour (always
+# delete) behind the new signature. Every listed test is expected to FAIL.
+name: rc17-keep-dataplane-nc
+on:
+  push:
+    branches: [t3/rc17-restart-keep-dataplane-negative-control*]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [server, agent]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: server control (addons keep-on-stop tests)
+        if: matrix.leg == 'server'
+        run: cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast -j 2 --build-jobs 2 -E 'test(/addons::tests::(default_stop|only_a_pod_tearing)/)'
+      - name: agent control (proxy_restart suite)
+        if: matrix.leg == 'agent'
+        run: cargo nextest run --locked -p rustkube --test suite --no-fail-fast -j 2 --build-jobs 2 -E 'test(/proxy_restart::/)'
