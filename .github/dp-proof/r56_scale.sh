@@ -3,7 +3,9 @@
 # Sourced by dataplane-keep.sh after all its other cases. Uses its on/k/ka/helper/ready_server/node_ready/case_line/log
 # and $O $T $CP $WK $BUSY $RID. Everything runs on rkA (the server node) inside its own netns.
 #
-# r56_probe <entries> <stale> <services> <label>:
+# r56_probe <entries> <stale> <services> <label> [<stop entries> <stop stale>]:
+#   (the optional pair sizes only the stop-latency load, so SIGTERM can land mid-sweep on a small profile; dp r7 run
+#   49277946234: the 1000-stale homelab sweep ended at 0.24 s, before the TERM)
 #   <services> UDP Services (port 5353) all selecting one serving pod (LIVE); a second pod (OLD) is withdrawn
 #   (deleted) so its IP is a non-serving backend. With the server stopped by the default stop (proxy table kept),
 #   r56_ct.py inserts <entries> synthetic IPv4 conntrack entries over ctnetlink (no forked conntrack -I):
@@ -68,6 +70,7 @@ r56_ctmax_restore() {
 
 r56_body() { # entries stale services label; fills R[] (from r56_probe) and R56_WHY on a setup failure
   local N=$1 S=$2 NSVC=$3 ns=r56-$4 d=$O/r56-$4 i live old n cur
+  local SN=${5:-$1} SS=${6:-$2}   # stop-test load (defaults: the measured load)
   mkdir -p "$d"
   [ -n "$R56_RID" ] || { R56_WHY="no run id"; return 1; }
   on rkA "sudo -n tee $T/r56_ct.py >/dev/null" <"$R56_DIR/r56_ct.py" || { R56_WHY="staging r56_ct.py on rkA"; return 1; }
@@ -99,7 +102,7 @@ r56_body() { # entries stale services label; fills R[] (from r56_probe) and R56_
   on rkA "sudo -n tee $T/r56-svc-ips >/dev/null" <"$d/svc-ips" || { R56_WHY="copy ClusterIPs to rkA"; return 1; }
   echo "live=$live old(withdrawn)=$old services=$NSVC entries=$N stale=$S" >"$d/notes"
   cur=$(on rkA "cat /proc/sys/net/netfilter/nf_conntrack_count") || cur=0
-  r56_ctmax_raise $((cur + N + 20000)) "$d/notes" || { R56_WHY="nf_conntrack_max too low for $N entries ($(tail -1 "$d/notes"))"; return 1; }
+  r56_ctmax_raise $((cur + (SN > N ? SN : N) + 20000)) "$d/notes" || { R56_WHY="nf_conntrack_max too low for $N entries ($(tail -1 "$d/notes"))"; return 1; }
 
   log "[r56 $4] control restart (no synthetic entries)"
   r56_ct rss --unit "$R56_UNIT" >"$d/control-base.txt" 2>&1 || true
@@ -121,10 +124,11 @@ r56_body() { # entries stale services label; fills R[] (from r56_probe) and R56_
   log "[r56 $4] stop latency: the same load again, SIGTERM during the sweep"
   helper stop server >>"$O/dp.log" 2>&1
   r56_ct flush >"$d/flush-mid.txt" 2>&1 || true
-  r56_ct load --svc-file "$T/r56-svc-ips" --old "$old" --live "$live" --entries "$N" --stale "$S" >"$d/load2.txt" 2>&1 || true
-  [ "$(r56_v "$d/load2.txt" load_ok)" = "$N" ] || { R56_WHY="reload for the stop test: $(r56_v "$d/load2.txt" load_ok)/$N"; r56_recover || true; return 1; }
-  r56_mon "$d/stop.txt" --term-on-sweep --stale "$S" || true
-  r56_report_stop "$S" "$d"
+  r56_ct load --svc-file "$T/r56-svc-ips" --old "$old" --live "$live" --entries "$SN" --stale "$SS" >"$d/load2.txt" 2>&1 || true
+  [ "$(r56_v "$d/load2.txt" load_ok)" = "$SN" ] || { R56_WHY="reload for the stop test: $(r56_v "$d/load2.txt" load_ok)/$SN"; r56_recover || true; return 1; }
+  echo "stop test load: entries=$SN stale=$SS" >>"$d/notes"
+  r56_mon "$d/stop.txt" --term-on-sweep --stale "$SS" || true
+  r56_report_stop "$SS" "$d"
   r56_recover || { R56_WHY="server not ready after the stop test"; return 1; }
   r56_ct count >"$d/count-recovered.txt" 2>&1 || true
   echo "after the stop test + restart: stale left $(r56_v "$d/count-recovered.txt" n_stale_udp)" >>"$d/notes"
@@ -177,4 +181,4 @@ r56_probe() { # entries stale services label: always writes its 5 case lines, ne
 }
 
 r56_probe 100000 10000 200 large || true
-r56_probe 10000 1000 200 homelab || true
+r56_probe 10000 1000 200 homelab 40000 10000 || true
