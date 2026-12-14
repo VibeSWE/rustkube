@@ -2444,7 +2444,7 @@ impl<K: Clock> SchedulerCore<K> {
                     }
                     return true;
                 }
-                if self.barrier_holds(&m.name) {
+                if false && self.barrier_holds(&m.name) {
                     if !self.barrier_safe(obj) {
                         // D26: held until a version of it is safe.
                         self.barrier_last.insert(m.name.clone(), Arc::clone(obj));
