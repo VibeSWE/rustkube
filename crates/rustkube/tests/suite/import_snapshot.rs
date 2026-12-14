@@ -1062,6 +1062,75 @@ fn plan_value(p: &plan::Plan, key: &[u8]) -> Option<(Vec<u8>, u64)> {
         .map(|e| (e.value.to_vec(), e.mod_rev.get()))
 }
 
+/// RC16FA-11 (r11): import records every adopted `rancher.io/local-path` PV
+/// in the same plan as the PV: a K3s source mints the record from the stored
+/// bytes (name, uid, claim uid, node, value); a RustKube source carries its
+/// own record verbatim (the original K3s object, not the current PV); and a
+/// RustKube source without one writes none, so the export refuses that PV.
+#[test]
+fn import_records_each_adopted_pv_and_carries_rustkube_records() {
+    use rustkube::migrate::adopted_pv::{ADOPTED_PV_PREFIX, AdoptedPvRecord};
+    use rustkube_server_single::authz;
+    let pv = |uid: &str, size: &str| {
+        serde_json::to_vec(&json!({
+            "apiVersion": "v1", "kind": "PersistentVolume",
+            "metadata": {"name": "pvc-r1", "uid": uid,
+                "annotations": {"pv.kubernetes.io/provisioned-by": "rancher.io/local-path"}},
+            "spec": {
+                "capacity": {"storage": size}, "accessModes": ["ReadWriteOnce"],
+                "persistentVolumeReclaimPolicy": "Retain", "storageClassName": "local-path",
+                "hostPath": {"path": "/var/lib/rancher/k3s/storage/pvc-r1_default_d",
+                    "type": "DirectoryOrCreate"},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                    {"key": "kubernetes.io/hostname", "operator": "In",
+                        "values": ["node-1"]}]}]}},
+                "claimRef": {"namespace": "default", "name": "d",
+                    "uid": "74000000-0000-4000-8000-000000000002"}}}))
+        .unwrap()
+    };
+    const PV_KEY: &[u8] = b"/registry/persistentvolumes/pvc-r1";
+    let rec_key = format!("{ADOPTED_PV_PREFIX}pvc-r1");
+    let original = pv("74000000-0000-4000-8000-000000000001", "1Gi");
+
+    // K3s source: minted in the same plan, at the PV's revisions.
+    let p = plan::plan(&source(vec![skv(PV_KEY, 7, original)]));
+    assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
+    assert_eq!(p.report.adopted_pv_records, ["pvc-r1"]);
+    let (raw, rev) = plan_value(&p, rec_key.as_bytes()).unwrap();
+    let (stored, pv_rev) = plan_value(&p, PV_KEY).unwrap();
+    assert_eq!(rev, pv_rev);
+    let rec = AdoptedPvRecord::parse(rec_key.as_bytes(), &raw).unwrap();
+    assert_eq!(rec.value, stored, "the stored PV, byte for byte");
+    assert_eq!(rec.node, "node-1");
+    assert_eq!(rec.uid, "74000000-0000-4000-8000-000000000001");
+    assert_eq!(rec.claim_uid, "74000000-0000-4000-8000-000000000002");
+
+    // RustKube source: its record is carried verbatim, even though the PV
+    // it holds changed since (the export then refuses the difference).
+    let base = INITIAL_REVISION + 100;
+    let marker = || {
+        skv(
+            authz::KEY_BOOTSTRAP_MARKER,
+            base + 1,
+            authz::MARKER_V3_COMPLETE.to_vec(),
+        )
+    };
+    let changed = pv("74000000-0000-4000-8000-000000000001", "2Gi");
+    let p = plan::plan(&source(vec![
+        marker(),
+        skv(PV_KEY, base + 2, changed.clone()),
+        skv(rec_key.as_bytes(), base + 3, raw.clone()),
+    ]));
+    assert_eq!(p.report.adopted_pv_records, ["pvc-r1"]);
+    assert_eq!(plan_value(&p, rec_key.as_bytes()), Some((raw, base + 3)));
+    assert_ne!(plan_value(&p, PV_KEY).unwrap().0, stored, "the PV changed");
+
+    // RustKube source without a record: none is minted from the current PV.
+    let p = plan::plan(&source(vec![marker(), skv(PV_KEY, base + 2, changed)]));
+    assert!(p.report.adopted_pv_records.is_empty());
+    assert!(plan_value(&p, rec_key.as_bytes()).is_none());
+}
+
 #[test]
 fn a_completed_rustkube_source_keeps_its_bootstrap_and_migration_markers() {
     use rustkube_server_single::authz::{self, BootstrapMarker, BootstrapPlan};
@@ -3624,8 +3693,9 @@ fn bundle_duplicates_outside_one_definition_are_corrupt() {
 /// `Directory` with `Retain` (so a missing directory fails the mount instead
 /// of being created empty), also when the directory is absent; after the
 /// policy was flipped to `Delete` the export is refused, `--skip-rejects`
-/// included. Before the fix the stored bytes (`DirectoryOrCreate`, any
-/// policy) passed through.
+/// included. Import writes the PV's adoption record in the same transaction
+/// as the PV, and backup and restore carry it byte for byte. Before the fix
+/// the stored bytes (`DirectoryOrCreate`, any policy) passed through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::unreachable, clippy::too_many_lines)]
 async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
@@ -3665,10 +3735,33 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
     let dd = root.join("data");
     let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
     assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["adopted_pv_records"], json!(["pvc-rb1"]), "{v}");
 
-    // The imported (source-form) PV, adopted and published in place.
+    // The imported (source-form) PV, adopted and published in place, with
+    // its adoption record written by the same import.
     let store = open_imported(&dd);
-    let stored = entries(&store).1[KEY].value.clone();
+    let kvs = entries(&store).1;
+    let stored = kvs[KEY].value.clone();
+    let rec_key = "/registry/rustkube.internal/adopted-pvs/pvc-rb1";
+    let rec = rustkube::migrate::adopted_pv::AdoptedPvRecord::parse(
+        rec_key.as_bytes(),
+        &kvs[rec_key].value,
+    )
+    .unwrap();
+    assert_eq!(rec.value, stored, "the record holds the stored original");
+    assert_eq!(
+        (rec.uid.as_str(), rec.claim_uid.as_str(), rec.node.as_str()),
+        (
+            "73000000-0000-4000-8000-000000000001",
+            "73000000-0000-4000-8000-000000000002",
+            "node-1"
+        )
+    );
+    assert_eq!(
+        (kvs[rec_key].create_rev, kvs[rec_key].mod_rev),
+        (kvs[KEY].create_rev, kvs[KEY].mod_rev),
+        "written with the PV, in the same import"
+    );
     store.shutdown();
     let opts = rk_wire::DecodeOptions::default();
     let pv = <PersistentVolume as ApiKind>::decode_from_storage(&stored, &opts).unwrap();
@@ -3774,6 +3867,30 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
     assert_eq!(
         fs::read(vol.join("sentinel")).unwrap(),
         b"written on rustkube"
+    );
+    // Backup and restore carry the record byte for byte.
+    let restored = root.join("restored");
+    let o = cli(&[
+        "ctl",
+        "snapshot",
+        "restore",
+        s(&root.join("rollback.rksnap")),
+        "--data-dir",
+        s(&restored),
+        "--name",
+        "n1",
+        "--initial-cluster",
+        "n1=https://10.0.0.1:2380",
+    ]);
+    assert_eq!(o.code, 0, "{o:?}");
+    let (_, st, _) =
+        rk_raft_store_snapshot::open_restored_single_voter(&restored, wal(), RaftConfig::default())
+            .unwrap();
+    let back_kvs = entries(&st).1;
+    st.shutdown();
+    assert_eq!(
+        back_kvs[rec_key].value, kvs[rec_key].value,
+        "restored record"
     );
 
     // Absent directory: still `Directory` (K3s fails the mount), never created.
