@@ -1,0 +1,78 @@
+# F-321 r5 slice verify (branch-only, never lands): each slice of
+# t3/rc17-csi-topology-labels-r5 alone: fmt, xtask ci-fast, clippy
+# (-D warnings) and the CSI tests of rustkube-server-single; the full crate
+# suite on the head.
+name: F-321 r5 slice verify
+on:
+  push:
+    branches: ["t3/rc17-csi-r5-ghverify-do-not-land-slices*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  slice:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: s1
+            rev: e120402a48191f70ee6eee956cafdb4409fd22af
+          - leg: s3
+            rev: 065e93635
+          - leg: s3b
+            rev: f240df5dc
+          - leg: s4
+            rev: 250642d1e
+          - leg: s5-head
+            rev: 80c128cd3
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out the leg
+        run: git checkout -q "${{ matrix.rev }}" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: csi-r5-slices
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Checks
+        run: |
+          set -o pipefail
+          : > status.txt
+          cargo fmt --all -- --check > fmt.txt 2>&1 || echo "fmt FAILED" >> status.txt
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml > xtask.txt 2>&1 || echo "xtask ci-fast FAILED" >> status.txt
+          cargo clippy --locked -p rustkube-server-single --no-deps --all-targets -- -D warnings > clippy.txt 2>&1 || echo "clippy FAILED" >> status.txt
+          if [ "${{ matrix.leg }}" = s5-head ]; then filter='all()'; else filter='test(/csi/)'; fi
+          cargo nextest run --locked -p rustkube-server-single --retries 0 --no-fail-fast -E "$filter" > nextest.txt 2>&1 || echo "nextest FAILED" >> status.txt
+          tail -30 fmt.txt xtask.txt; tail -60 clippy.txt
+          grep -E '^\s+(PASS|FAIL|SIGSEGV|TIMEOUT)|Summary' nextest.txt | grep -v '^\s*PASS' | tail -60
+          grep -cE '^\s+PASS' nextest.txt || true
+          cat status.txt
+          test ! -s status.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: slice-${{ matrix.leg }}
+          path: |
+            status.txt
+            fmt.txt
+            xtask.txt
+            clippy.txt
+            nextest.txt
+          if-no-files-found: ignore
