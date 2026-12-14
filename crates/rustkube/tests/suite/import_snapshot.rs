@@ -2891,3 +2891,214 @@ fn unreadable_crd_values_are_mandatory_rejects() {
     ];
     assert_mandatory_crd_rejects(&root, "etcd", &snap, &want, &[empty_cr, bad_v1_cr]);
 }
+
+/// A JSON value from the F-329 fixtures.
+fn crd_fixture(name: &str) -> Value {
+    let path = format!(
+        "{}/tests/fixtures/crd_v1beta1/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+/// `v` without `apiVersion` and `kind`, as a typed list's items may be.
+fn without_type_meta(mut v: Value) -> Value {
+    let o = v.as_object_mut().unwrap();
+    o.remove("apiVersion");
+    o.remove("kind");
+    v
+}
+
+fn crd_list(api_version: &str, items: &[Value]) -> Value {
+    json!({"apiVersion": api_version, "kind": "CustomResourceDefinitionList",
+        "metadata": {}, "items": items})
+}
+
+/// Concatenated JSON documents, as a bundle file holds them.
+fn bundle_docs(root: &Path, name: &str, docs: &[Value]) -> PathBuf {
+    let text: Vec<String> = docs.iter().map(Value::to_string).collect();
+    write_fixture(root, name, text.join("\n").as_bytes())
+}
+
+/// A pruning cluster-scoped CRD `things.example.com` and its custom resource.
+fn things_crd() -> Vec<u8> {
+    crd(
+        "example.com",
+        "things",
+        "Thing",
+        false,
+        &[("v1", true)],
+        "c0000000-0000-4000-8000-0000000000f1",
+    )
+}
+
+fn thing_cr() -> Vec<u8> {
+    cr(
+        "example.com/v1",
+        "Thing",
+        None,
+        "t1",
+        "b0000000-0000-4000-8000-0000000000f1",
+        json!({"size": 1}),
+        None,
+    )
+}
+
+fn plain_configmap() -> Ev {
+    put(
+        5,
+        "/registry/configmaps/default/plain",
+        configmap_pb("default", "plain", "10000000-0000-4000-8000-0000000000f4"),
+    )
+}
+
+/// F-329 A2-R4-1: a typed `CustomResourceDefinitionList` whose item omits its
+/// TypeMeta (upstream allows it): a pruning CRD and its custom resource import in
+/// every mode.
+#[test]
+fn typed_crd_list_with_an_untyped_item_imports() {
+    let root = test_dir("import-crd-typed-list-ok");
+    let things: Value = serde_json::from_slice(&things_crd()).unwrap();
+    let thing: Value = serde_json::from_slice(&thing_cr()).unwrap();
+    let ok = bundle_docs(
+        &root,
+        "typed-ok.json",
+        &[
+            crd_list("apiextensions.k8s.io/v1", &[without_type_meta(things)]),
+            thing,
+        ],
+    );
+    for (mode, flags) in [
+        ("precheck", &["--precheck"][..]),
+        ("precheck-skip", &["--precheck", "--skip-rejects"][..]),
+        ("import", &[][..]),
+        ("import-skip", &["--skip-rejects"][..]),
+    ] {
+        let dd = root.join(format!("dd-typed-ok-{mode}"));
+        let mut args = vec![s(&ok), "--data-dir", s(&dd)];
+        args.extend_from_slice(flags);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 0, "typed-ok/{mode}: {v}");
+        assert_eq!(v["rejects"], json!([]), "typed-ok/{mode}: {v}");
+        assert_eq!(
+            v["resources"]["things.example.com"], 1,
+            "typed-ok/{mode}: {v}"
+        );
+    }
+}
+
+/// F-329 A2-R4-1: typed `CustomResourceDefinitionList`s whose items omit their
+/// TypeMeta: upstream's v1 view of a non-pruning CRD, the same CRD in a `v1beta1`
+/// typed list, their custom resource and a valid ConfigMap are refused (exit 6,
+/// nothing installed, also with --skip-rejects).
+#[test]
+fn typed_crd_lists_with_untyped_unreadable_items_are_mandatory_rejects() {
+    let root = test_dir("import-crd-typed-lists-refused");
+    let relic = json!({"apiVersion": "example.com/v1", "kind": "Relic",
+        "metadata": {"name": "r1", "uid": "d0000000-0000-4000-8000-0000000000f2"},
+        "spec": {"free": "form"}});
+    let configmap = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "keep", "namespace": "default",
+            "uid": "d0000000-0000-4000-8000-0000000000f3"},
+        "data": {"a": "b"}});
+    let refused = bundle_docs(
+        &root,
+        "typed-refused.json",
+        &[
+            crd_list(
+                "apiextensions.k8s.io/v1",
+                &[without_type_meta(crd_fixture("relics.v1.json"))],
+            ),
+            crd_list(
+                "apiextensions.k8s.io/v1beta1",
+                &[without_type_meta(crd_fixture("relics.stored.json"))],
+            ),
+            relic,
+            configmap,
+        ],
+    );
+    let want = [
+        (
+            format!("{CRD_KEY}relics.example.com"),
+            rustkube::migrate::crd_v1beta1::PRESERVE_UNKNOWN_FIELDS_REASON,
+        ),
+        (
+            "apiextensions.k8s.io/v1beta1 CustomResourceDefinition /relics.example.com".to_owned(),
+            "must be apiextensions.k8s.io/v1",
+        ),
+    ];
+    let deps = ["/registry/example.com/relics/r1"];
+    assert_mandatory_crd_rejects(&root, "typed", &refused, &want, &deps);
+}
+
+/// F-329 A2-R4-2: in etcd and kine snapshots, a CRD key with a malformed
+/// (non-UTF-8) name, with its custom resource and an unrelated ConfigMap, is a
+/// mandatory reject: exit 6 in every mode, nothing installed.
+#[test]
+fn crd_key_with_a_malformed_name_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-bad-key");
+    let relics = serde_json::to_vec(&crd_fixture("relics.stored.json")).unwrap();
+    let relic = cr(
+        "example.com/v1",
+        "Relic",
+        None,
+        "r1",
+        "b0000000-0000-4000-8000-0000000000f5",
+        json!({"free": "form"}),
+        None,
+    );
+    // A placeholder key, patched to end in 0xff after encoding.
+    let placeholder = format!("{CRD_KEY}relics.example.coX");
+    let mut bad = placeholder.clone().into_bytes();
+    *bad.last_mut().unwrap() = 0xff;
+    let h = [
+        plain_configmap(),
+        put(6, &placeholder, relics),
+        put(7, "/registry/example.com/relics/r1", relic),
+    ];
+    let want = [(
+        format!("{CRD_KEY}relics.example.co\u{fffd}"),
+        "key is not UTF-8",
+    )];
+    let deps = ["/registry/example.com/relics/r1"];
+    for (label, snap) in [
+        (
+            "bad-etcd",
+            patch_etcd_bytes(etcd_snapshot(&h), placeholder.as_bytes(), &bad),
+        ),
+        (
+            "bad-kine",
+            patch_sqlite_bytes(sqlite_db(&kine_rows(&h)), placeholder.as_bytes(), &bad),
+        ),
+    ] {
+        let file = write_fixture(&root, &format!("{label}.db"), &snap);
+        assert_mandatory_crd_rejects(&root, label, &file, &want, &deps);
+    }
+}
+
+/// F-329 A2-R4-2: in etcd and kine snapshots, a leased CRD key, with its custom
+/// resource and an unrelated ConfigMap, is a mandatory reject: exit 6 in every
+/// mode, nothing installed, and no leased CRD imported as a permanent one.
+#[test]
+fn leased_crd_key_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-leased-key");
+    let h = [
+        plain_configmap(),
+        Ev {
+            rev: 6,
+            key: format!("{CRD_KEY}things.example.com"),
+            op: Op::Put(things_crd()),
+            lease: 7,
+        },
+        put(7, "/registry/example.com/things/t1", thing_cr()),
+    ];
+    let want = [(format!("{CRD_KEY}things.example.com"), "etcd lease (TTL)")];
+    let deps = ["/registry/example.com/things/t1"];
+    for (label, snap) in [
+        ("leased-etcd", etcd_snapshot(&h)),
+        ("leased-kine", sqlite_db(&kine_rows(&h))),
+    ] {
+        let file = write_fixture(&root, &format!("{label}.db"), &snap);
+        assert_mandatory_crd_rejects(&root, label, &file, &want, &deps);
+    }
+}
