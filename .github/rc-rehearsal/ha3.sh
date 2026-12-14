@@ -23,9 +23,14 @@ B=$1; O=$2
 mkdir -p "$O"; : >"$O/cases.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 . "$HERE/params.env"
+. "$HERE/objsets.sh"
 WORKAROUNDS=${REH_HA3_WORKAROUNDS:-1}
 # NODE_CERT=mint (F-326 shake-out): operator-minted node credentials for workers joining under imported Node names
 NODE_CERT=${REH_HA3_NODE_CERT:-mint}
+# KMS off by default = the homelab (no K3s secrets encryption): a voter started with --kms-* over the imported PLAINTEXT
+# store refuses to stamp a KMS marker (run 49225353725), by design.
+KMS=${REH_HA3_KMS:-0}
+KMS_LINE=""; [ "$KMS" = 1 ] && KMS_LINE="kms-key-file: /etc/rustkube/kms.key"
 AGENT_ENV=/etc/rustkube/rustkube.env; [ "$WORKAROUNDS" = 0 ] && AGENT_ENV=/etc/rustkube/agent/agent.env
 UNINSTALL="uninstall --keep-data"; [ "$WORKAROUNDS" = 0 ] && UNINSTALL="uninstall --role all --keep-data"   # rc17 rollback (coordinator)
 NODES=(rkn1 rkn2 rkn3); IPS=(10.77.0.11 10.77.0.12 10.77.0.13)
@@ -190,6 +195,7 @@ k3 create configmap pre-cutover-cm -n rkha --from-literal=origin=k3s >/dev/null
 log "[1b] K3s: $(wc -l <"$O/pods.k3s") rkha pods, podCIDRs $(tr '\n' ' ' <"$O/podcidr.k3s"), $(wc -l <"$O/secrets.k3s") Secrets"
 
 # ------------------------------------------------------------------------------------------------- snapshot + stop
+objsets_dump "$O/objsets-k3s" "$W/k3s" kubectl --kubeconfig "$K3S_KC" --request-timeout=20s   # just before the snapshot
 log "[2] etcd-snapshot on rkn1, stop K3s everywhere (k3s-killall-style)"
 in_node rkn1 "k3s etcd-snapshot save --name pre-cutover --etcd-snapshot-compress=false" >"$O/k3s-snapshot.log" 2>&1 || die "etcd-snapshot save"
 PRE_SNAP=$(cd "$(root rkn1)" && ls -1 var/lib/rancher/k3s/server/db/snapshots/pre-cutover* | head -1); PRE_SNAP=/$PRE_SNAP
@@ -206,8 +212,19 @@ T_CUT=$(date -u +%s)
 
 # ------------------------------------------------------------------------------------------------- import + seed
 log "[3] offline import on rkn1 (never started) -> save --from-checkpoint -> verify -> restore --ha-seed per host"
-in_node rkn1 "rustkube migrate import-snapshot $PRE_SNAP --data-dir /var/lib/rk-import --skip-rejects -o json" >"$O/import.json" 2>"$O/import.err" \
-  || { cat "$O/import.err"; die "import"; }
+# Counting rules (coordinator 2026-12-14): `--precheck` exits 0 and the import runs WITHOUT --skip-rejects; any reject = FAIL.
+pcrc=0; in_node rkn1 "rustkube migrate import-snapshot $PRE_SNAP --precheck -o json" >"$O/import-precheck.json" 2>&1 || pcrc=$?
+irc=0; in_node rkn1 "rustkube migrate import-snapshot $PRE_SNAP --data-dir /var/lib/rk-import -o json" >"$O/import.json" 2>"$O/import.err" || irc=$?
+if [ "$pcrc" = 0 ] && [ "$irc" = 0 ]; then case_line ha_import_strict PASS "--precheck exit 0; import without --skip-rejects exit 0"
+else
+  case_line ha_import_strict FAIL "--precheck exit $pcrc, strict import exit $irc: $(python3 -I -c 'import json,sys
+try: d = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])
+except (OSError, ValueError, IndexError): print("no report"); sys.exit()
+r = d.get("rejects", []); print(len(r), "rejects:", "; ".join((x.get("key") or "")[-70:] for x in r[:6]))' "$O/import-precheck.json")"
+  note "NOT COUNTING from here: the import was re-run with --skip-rejects only so the shake-out can continue"
+  in_node rkn1 "rm -rf /var/lib/rk-import; rustkube migrate import-snapshot $PRE_SNAP --data-dir /var/lib/rk-import --skip-rejects -o json" >"$O/import.json" 2>"$O/import.err" \
+    || { cat "$O/import.err"; die "import (--skip-rejects shake-out fallback)"; }
+fi
 in_node rkn1 "test ! -e /var/lib/rk-import/admin.kubeconfig" || die "import dir was started?"
 in_node rkn1 "rustkube ctl snapshot save /var/lib/rk-cutover.rksnap --data-dir /var/lib/rk-import --from-checkpoint -o json" >"$O/cutover-save.json" 2>&1 || die "save --from-checkpoint"
 in_node rkn1 "rustkube ctl snapshot verify /var/lib/rk-cutover.rksnap -o json" >"$O/cutover-verify.json" 2>&1 || die "snapshot verify"
@@ -233,7 +250,7 @@ data-dir: /var/lib/rustkube
 pki-dir: /etc/rustkube/pki
 bind-addr: 0.0.0.0:6443
 advertise-host: ${IPS[$i]}
-kms-key-file: /etc/rustkube/kms.key
+$KMS_LINE
 bootstrap-token-file: /etc/rustkube/bootstrap-tokens
 service-cidr: 10.43.0.0/16
 cluster-dns: 10.43.0.10
@@ -283,6 +300,9 @@ print(sum(1 for r in d.get("rejects", []) if "/customresourcedefinitions/" in r.
 wcr=$(rk get widgets.rkha.example.com w1 -n rkha -o 'jsonpath={.spec.size}' 2>/dev/null)
 if [ "$crej" = 0 ] && cmp -s "$O/crds.k3s" "$O/crds.rk" && [ "$wcr" = 3 ]; then case_line ha_crds_equal PASS "$(wc -l <"$O/crds.k3s") CRDs on K3s = on RustKube, 0 rejected; user CR widgets/w1 kept (spec.size=3)"
 else case_line ha_crds_equal FAIL "K3s $(wc -l <"$O/crds.k3s") CRDs vs RK $(wc -l <"$O/crds.rk"); import rejected $crej CRDs; widgets/w1 spec.size='$wcr'; missing: $(comm -23 "$O/crds.k3s" "$O/crds.rk" | head -8 | tr '\n' ' ')"; fi
+objsets_compare "$O/objsets-k3s" "$O/objsets-rk" "$W/k3s" kubectl --kubeconfig "$RK_KC" --request-timeout=20s >"$O/objsets-verdict.txt" 2>&1
+read -r ov od < <(sed -n 1p "$O/objsets-verdict.txt"); case_line ha_kind_sets_equal "${ov:-FAIL}" "${od:-no verdict}"
+read -r cv cd < <(sed -n 2p "$O/objsets-verdict.txt"); case_line ha_cr_bytes_equal "${cv:-FAIL}" "${cd:-no verdict}"
 
 mint_node_cert() { # <node>: admin CSR (kube-apiserver-client-kubelet) + approve -> <agent data>/pki/kubelet-client-current.pem
   local m=$1 d; d=$(mktemp -d "$W/mint.XXXXXX")
@@ -518,7 +538,8 @@ else case_line ha_disabled_proxy_reboot_no_translation FAIL "rkn3 after disable-
 VD="$(root rkn1)/var/lib/rustkube,$(root rkn2)/var/lib/rustkube,$(root rkn3)/var/lib/rustkube"
 "$B/rustkube" ctl snapshot save "$W/rollback.rksnap" --ha-data-dirs "$VD" --fence-rev "$FREV" -o json >"$O/rollback-save.json" 2>&1 || die "HA cold save (fence $FREV)"
 HREV=$(python3 -I -c 'import json,sys; print(json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])["header"]["head_rev"])' "$O/rollback-save.json")
-"$B/rustkube" migrate export-snapshot "$W/rollback.rksnap" --fence-rev "$HREV" --out "$W/k3s-rollback.db" --kms-key-file "$W/kms.key" \
+KMS_ARGS=(); [ "$KMS" = 1 ] && KMS_ARGS=(--kms-key-file "$W/kms.key")
+"$B/rustkube" migrate export-snapshot "$W/rollback.rksnap" --fence-rev "$HREV" --out "$W/k3s-rollback.db" "${KMS_ARGS[@]}" \
   --target-provider identity --k3s-bootstrap-from "$W/pre-cutover.db" -o json >"$O/export.json" 2>&1 || die "export-snapshot"
 "$B/rustkube" migrate verify-export "$W/k3s-rollback.db" -o json >"$O/verify-export.json" 2>&1 || die "verify-export"
 install -m 0600 "$W/k3s-rollback.db" "$(root rkn1)/var/lib/rk-k3s-rollback.db"

@@ -16,6 +16,7 @@ RC=$1; B=$2; M=$3; O=$4
 mkdir -p "$O"; W=/var/lib/rk-rehearsal; rm -rf "$W" /var/lib/rancher/k3s; mkdir -p "$W"; chmod 0700 "$W"
 # default K3s data dir: --adopt-k3s-local-path adopts /var/lib/rancher/k3s/storage (the homelab layout)
 . "$(dirname "$0")/hazards.sh"; : >"$O/cases.txt"
+. "$(dirname "$0")/objsets.sh"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/rehearsal.log"; }
 K3S=/usr/local/bin/k3s; K3S_DATA=/var/lib/rancher/k3s; K3S_KC=$W/k3s.yaml; RK_DATA=$W/rk; RK_KC=$W/rk.yaml
 NODE=$(hostname); IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')
@@ -56,11 +57,22 @@ log "[1d] synthetic gpu.intel.com/i915 device plugin + GPU-limited workload on K
 i915_on_k3s >>"$O/rehearsal.log" 2>&1
 log "[1e] pod network: node podCIDRs + pod rr-ipkeep, Service rr-ipkeep-svc, DNS client rr-dnsclient"
 net_on_k3s >>"$O/rehearsal.log" 2>&1
+objsets_dump "$O/objsets-k3s" "$K3S" kubectl --kubeconfig "$K3S_KC" --request-timeout=20s   # just before the snapshot
 "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name pre-cutover --etcd-snapshot-compress=false >>"$O/k3s-1.log" 2>&1
 PRE_SNAP=$(ls -1 "$K3S_DATA"/server/db/snapshots/pre-cutover* | head -1)
 kill "$K3S_PID"; wait "$K3S_PID" 2>/dev/null || true; K3S_PID=
 log "[1c] strict import (no --skip-rejects) must refuse the non-local-path PV"
 hazards_strict_import
+# Counting rules (coordinator 2026-12-14): --precheck exit 0, no --skip-rejects, any reject = FAIL. The ONLY documented
+# exception in this component test is the deliberate foreign hostPath hazard (rr-foreign*), which the override cases need.
+pcrc=0; "$B/rustkube" migrate import-snapshot "$PRE_SNAP" --precheck -o json >"$O/import-precheck.json" 2>&1 || pcrc=$?
+nonhaz=$(python3 -I -c 'import json,sys
+try: d = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])
+except (OSError, ValueError, IndexError): print("no-report"); sys.exit()
+r = [x.get("key", "") for x in d.get("rejects", []) if "/rr-foreign" not in x.get("key", "")]
+print(len(r), "; ".join(k[-70:] for k in r[:6]))' "$O/import-precheck.json")
+if [ "${nonhaz%% *}" = 0 ]; then case_line import_rejects_only_hazards PASS "--precheck exit $pcrc; every reject is a deliberate rr-foreign hazard"
+else case_line import_rejects_only_hazards FAIL "--precheck exit $pcrc; non-hazard rejects: $nonhaz"; fi
 pkill -f containerd-shim 2>/dev/null || true; sleep 3   # K3s leaves its pod shims running after the server stops
 ip link del cni0 2>/dev/null || true; ip link del flannel.1 2>/dev/null || true
 i915_cutover_prep >>"$O/rehearsal.log" 2>&1
@@ -119,6 +131,9 @@ if grep -qx 'KillMode=process' "$O/rustkube.service" && grep -qx 'Delegate=yes' 
 else case_line cutover_unit FAIL "install-service unit lacks KillMode=process/Delegate=yes or stops the runtime on exit: $(grep -E 'KillMode|Delegate|ExecStart' "$O/rustkube.service" | tr '\n' ' ')"; fi
 wait_api "$RK_KC" "RustKube" "$RK_PID"; wait_node "$RK_KC"
 kc "$RK_KC" get cm pre-cutover-cm -o jsonpath='{.data.origin}' | grep -qx k3s
+OBJSETS_IGNORE='/rr-foreign' objsets_compare "$O/objsets-k3s" "$O/objsets-rk" "$K3S" kubectl --kubeconfig "$RK_KC" --request-timeout=20s >"$O/objsets-verdict.txt" 2>&1 || true
+read -r ov od < <(sed -n 1p "$O/objsets-verdict.txt") || true; case_line kind_sets_equal "${ov:-FAIL}" "${od:-no verdict}"
+read -r cv cd < <(sed -n 2p "$O/objsets-verdict.txt") || true; case_line cr_bytes_equal "${cv:-FAIL}" "${cd:-no verdict}"
 log "[2b] volume hazards on RustKube (hand off lp_ok only)"
 hazards_on_rustkube >>"$O/rehearsal.log" 2>&1
 log "[2c] i915: workload held while the plugin is gated, runs with the device after re-registration"
