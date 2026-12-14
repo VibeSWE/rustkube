@@ -14216,13 +14216,15 @@ fn rc16fc07_withdrawn_endpoint_loses_its_udp_flows() {
 /// table before deleting it ([`rk_proxy_nft::kept_table_udp_frontends`]) and
 /// then deletes every UDP conntrack entry the table translated: flows to any
 /// UDP Service `ip:port` (served, reject-only, both families) and translated
-/// flows to a UDP NodePort. A host listener on the NodePort number (not
-/// translated), TCP and other UDP ports survive; an absent table finds
-/// nothing.
+/// flows to a UDP NodePort at a local destination. A host listener on the
+/// NodePort number (not translated), R5-3: another system's DNAT to a remote
+/// address on that port (not a local destination), TCP and other UDP ports
+/// survive; an absent table finds nothing.
 #[test]
 fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
     use std::sync::Arc;
 
+    use rk_proxy_model::IpCidr;
     use rk_proxy_nft::{
         ConntrackCleaner, FakeConntrackCleaner, LocalRouteTable, kept_table_udp_frontends,
     };
@@ -14246,8 +14248,13 @@ fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
         )
     };
     let backend = Arc::new(FakeNftBackend::new());
+    let local: Vec<IpCidr> = ["192.0.2.10/32", "127.0.0.0/8"]
+        .iter()
+        .filter_map(|c| IpCidr::parse(c).ok())
+        .collect();
+    assert_eq!(local.len(), 2);
     assert!(
-        kept_table_udp_frontends(&*backend, RUSTKUBE_TABLE)
+        kept_table_udp_frontends(&*backend, RUSTKUBE_TABLE, &local)
             .unwrap()
             .is_empty(),
         "no table"
@@ -14260,7 +14267,7 @@ fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
     applier.sync_full(&st("10.244.31.2")).unwrap(); // a later generation
     drop(applier); // default stop: the table stays
 
-    let frontends = kept_table_udp_frontends(&*backend, RUSTKUBE_TABLE).unwrap();
+    let frontends = kept_table_udp_frontends(&*backend, RUSTKUBE_TABLE, &local).unwrap();
     let cl = ("10.244.40.5", 40_000);
     let ext = ("198.51.100.50", 5000);
     let vip = rc16fc07_flow(17, cl, ("10.96.95.1", 53), ("10.244.31.2", 5353));
@@ -14273,9 +14280,10 @@ fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
     let idle = rc16fc07_flow(17, cl, ("10.96.95.3", 54), ("10.244.31.1", 5353));
     let np = rc16fc07_flow(17, ext, ("192.0.2.10", 30_553), ("10.244.31.2", 5353));
     let np_host = rc16fc07_flow(17, ext, ("192.0.2.10", 30_553), ("192.0.2.10", 30_553));
+    let remote = rc16fc07_flow(17, cl, ("203.0.113.7", 30_553), ("203.0.113.8", 53));
     let tcp = rc16fc07_flow(6, cl, ("10.96.95.2", 80), ("10.244.31.9", 8080));
     let other = rc16fc07_flow(17, cl, ("10.96.95.1", 5353), ("10.244.31.2", 5353));
-    let all = [vip, vip6, idle, np, np_host, tcp, other];
+    let all = [vip, vip6, idle, np, np_host, remote, tcp, other];
     let mut cleaner = FakeConntrackCleaner::new();
     for e in all {
         cleaner.insert_entry(e);
@@ -14284,6 +14292,6 @@ fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
     assert_eq!(cleaner.reconcile_udp(&frontends).unwrap(), 4);
     assert_eq!(
         rc16fc07_order(&all, &cleaner.entries()),
-        vec![np_host, tcp, other]
+        vec![np_host, remote, tcp, other]
     );
 }
