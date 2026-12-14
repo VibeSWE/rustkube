@@ -60,9 +60,11 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/dp.log"; }
 # (the 6 r9 role sets NEG got wrong + udp_dup_vip_owner) carry the FC-07 blocker ids (PENDING until the worker's r9 ready
 # report maps them); the regression guards (NEG already passes: 3 r9 role sets + 7 others) are [parity] and listed as GUARD,
 # never counted as proof; every other counted case is [parity].
-declare -A TAG=([r9_restart_udp_slice_down]="[FC-07-PENDING]" [r9_endpoint_removed_live]="[FC-07-PENDING]"
-  [r9_endpoint_removed_down]="[FC-07-PENDING]" [r9_service_emptied_live]="[FC-07-PENDING]" [r9_nodeport_backend_changed_live]="[FC-07-PENDING]"
-  [r9_nodeport_backend_changed_down]="[FC-07-PENDING]" [udp_dup_vip_owner]="[FC-07-PENDING]")
+# worker r9 mapping (coordinator 2026-12-14): R8-6/7 are superseded and counted as r9-upstream cases; udp_dup_vip_owner is
+# [parity]-counted (the accepted owner rule)
+declare -A TAG=([r9_restart_udp_slice_down]="[RC16FC-07-R8-2]" [r9_endpoint_removed_live]="[RC16FC-07-R8-1]"
+  [r9_endpoint_removed_down]="[RC16FC-07-R8-1]" [r9_service_emptied_live]="[RC16FC-07-R8-3]" [r9_nodeport_backend_changed_live]="[RC16FC-07-R8-6]"
+  [r9_nodeport_backend_changed_down]="[RC16FC-07-R8-7]")
 GUARDS=" r9_restart_no_udp_slice_down r9_service_only_change_live r9_service_emptied_down udp_reject_vip_nodeport_collision udp_disable_reenable_reconciles live_anchor_death_removes agent_fake_runtime_proxy_removes server_stop_runtime_removes rollback_rc16_proxy_off rollback_rc16_proxy_on_after_reboot "
 case_line() { # id PASS|FAIL text; with CASE_INFO set (the superseded r7/r8 semantics) the line is INFO, never counted
   local t="${TAG[$1]:-[parity]}"; [ "${GUARDS/ $1 /}" != "$GUARDS" ] && t="[parity] guard"
