@@ -211,7 +211,7 @@ impl<S: BlockStore> WalEngine<S> {
     /// zero, [`Self::prepare_step`]) before `open` returns, an open-time cost of at most one
     /// segment of I/O, so the first commit pays only the 4 KiB header write.
     pub fn open(store: S, opts: EngineOptions) -> Result<Self> {
-        let mut eng = Self::recovered(store, opts.chain_break, opts.compacted_index)?;
+        let mut eng = Self::recovered(store, opts.chain_break, Some(opts.compacted_index))?;
         eng.check_interior_damage(opts.chain_break, opts.compacted_index)?;
         let reset_to = eng.check_compaction_floor(opts.compacted_index)?;
         eng.compacted_index = opts.compacted_index;
@@ -236,7 +236,7 @@ impl<S: BlockStore> WalEngine<S> {
         opts: EngineOptions,
         mut validate: impl FnMut(RecordRef<'_>) -> ControlFlow<()>,
     ) -> Result<Option<Self>> {
-        let mut eng = Self::recovered(store, opts.chain_break, opts.compacted_index)?;
+        let mut eng = Self::recovered(store, opts.chain_break, Some(opts.compacted_index))?;
         eng.check_interior_damage(opts.chain_break, opts.compacted_index)?;
         let reset_to = eng.check_compaction_floor(opts.compacted_index)?;
         eng.compacted_index = opts.compacted_index;
@@ -287,7 +287,7 @@ impl<S: BlockStore> WalEngine<S> {
     /// like in [`Self::open`] with no floor: a read-only consumer (cold snapshot save, repair
     /// preflight, export) must never publish a log that silently lost acknowledged records.
     pub fn open_read_only(store: S, chain_break: ChainBreakPolicy) -> Result<Self> {
-        let mut eng = Self::recovered(store, chain_break, 0)?;
+        let mut eng = Self::recovered(store, chain_break, None)?;
         eng.check_interior_damage(chain_break, 0)?;
         eng.compacted_index = eng.first_index().saturating_sub(1);
         eng.poisoned = true;
@@ -296,8 +296,9 @@ impl<S: BlockStore> WalEngine<S> {
 
     /// Builds the engine and runs the read-only recovery (no writes), refusing a chain
     /// break under [`ChainBreakPolicy::Refuse`]. `floor` is the caller's verified compaction
-    /// floor (`0` when unknown), used only to recognise an interrupted slot transition.
-    fn recovered(store: S, chain_break: ChainBreakPolicy, floor: u64) -> Result<Self> {
+    /// floor (`None` when unknown: a read-only open), used only to recognise an interrupted
+    /// slot transition.
+    fn recovered(store: S, chain_break: ChainBreakPolicy, floor: Option<u64>) -> Result<Self> {
         let geo = store.geometry().validate()?;
         let slots = usize::try_from(geo.slots)
             .map_err(|_e| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
@@ -377,7 +378,7 @@ impl<S: BlockStore> WalEngine<S> {
     }
 
     /// Read-only recovery (steps 1–4 of [`crate::recovery`]).
-    fn recover(&mut self, floor: u64) -> Result<()> {
+    fn recover(&mut self, floor: Option<u64>) -> Result<()> {
         // (epoch, slot, header, (minor, large-frame segment)).
         let mut candidates: Vec<(u64, u32, SegmentHeader, (u8, bool))> =
             Vec::with_capacity(self.slots.len());
@@ -479,8 +480,10 @@ impl<S: BlockStore> WalEngine<S> {
     /// * **retired**: a retirement cut while zeroing the header of the oldest segment
     ///   ([`Self::retire_front`]). It is recognised by the chain alone, never by the slot's
     ///   contents: the recovered chain (`span`: its first and next index) is non-empty and
-    ///   starts at `S <= floor + 1`, for the caller's verified compaction `floor > 0`, so the
-    ///   floor and the chain hold every record from `floor + 1` on without this slot. Only a
+    ///   starts at `S <= floor + 1`, for a **known** floor (the writable open's verified
+    ///   compaction index, `0` included; audit R6-A2: the writer retires a logically empty
+    ///   oldest segment even at floor 0), so the floor and the chain hold every record from
+    ///   `floor + 1` on without this slot. Only a
     ///   compacted chain segment is ever retired, and its header is zeroed before any byte of
     ///   its data region changes, so its body is old frames (and any frame images their
     ///   payloads carry) of records that are all `<= floor`.
@@ -491,7 +494,7 @@ impl<S: BlockStore> WalEngine<S> {
     /// chain (an epoch above every recovered segment's, `max_epoch`, or a first index at or
     /// above the chain's next index): an old segment's first frame is older on both counts,
     /// and nothing but a segment's first frame is ever written at block 1. A corrupt header
-    /// beside no chain, a chain starting above `floor + 1`, a read-only open (no floor) or a
+    /// beside no chain, a chain starting above `floor + 1`, a read-only open (`None`) or a
     /// continuing first frame stays corrupt and is refused. Media-only residual (documented on
     /// [`InteriorDamage`]): header rot on the newest segment plus damage to its first frame is
     /// retired. Open-time only, and only for a corrupt slot: one read of its data region until
@@ -501,7 +504,7 @@ impl<S: BlockStore> WalEngine<S> {
         slot: u32,
         span: Option<(u64, u64)>,
         max_epoch: u64,
-        floor: u64,
+        floor: Option<u64>,
     ) -> Result<bool> {
         let seg_len = self.geo.segment_len;
         let mut win = Window::default();
@@ -520,10 +523,10 @@ impl<S: BlockStore> WalEngine<S> {
         if seg_len.saturating_sub(off) < BLOCK_U64 {
             return Ok(true);
         }
-        let Some((first, next)) = span else {
+        let (Some((first, next)), Some(floor)) = (span, floor) else {
             return Ok(false);
         };
-        if floor == 0 || first > floor.saturating_add(1) {
+        if first > floor.saturating_add(1) {
             return Ok(false);
         }
         self.fill(&mut win, slot, BLOCK_U64, BLOCK)?;

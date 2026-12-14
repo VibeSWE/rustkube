@@ -208,16 +208,30 @@ fn r5_shapes_no_interrupted_write_leaves_refuse() {
     assert_refused_interior(&mut store, slot, at, u64::MAX);
 }
 
-/// Lands only the first `landed` bytes of one durable write, `skip` writes after it is armed,
-/// then fails it like a power cut.
+/// Lands only the first `landed` bytes of one durable write, then fails it like a power cut:
+/// `arm` picks the write `skip` writes after it is armed; `target` picks the next write to
+/// block 0 of a slot that is all zeros (a retirement or a header clearing, `zeros`) or not
+/// (a header write).
 struct CutStore {
     inner: MemStore,
     arm: Option<(u32, usize)>,
+    target: Option<Target>,
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    slot: u32,
+    zeros: bool,
+    landed: usize,
 }
 
 impl CutStore {
     fn new(inner: MemStore) -> Self {
-        Self { inner, arm: None }
+        Self {
+            inner,
+            arm: None,
+            target: None,
+        }
     }
 }
 
@@ -229,6 +243,14 @@ impl BlockStore for CutStore {
         self.inner.read_at(slot, offset, buf)
     }
     fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> crate::Result<()> {
+        if let Some(t) = self.target {
+            if t.slot == slot && offset == 0 && data.iter().all(|&b| b == 0) == t.zeros {
+                self.target = None;
+                let n = t.landed.min(data.len());
+                self.inner.write_durable(slot, offset, &data[..n])?;
+                return Err(err(WalErrorKind::Io, "power cut"));
+            }
+        }
         match self.arm {
             Some((0, landed)) => {
                 self.arm = None;
@@ -581,4 +603,101 @@ fn r6_newest_slot_header_rot_is_not_a_retired_slot() {
     );
     let e = reopen_at(&mut store, REFUSE, 3).expect_err("newest slot header rot");
     assert_eq!(e.kind(), WalErrorKind::Corrupt, "{e}");
+}
+
+/// Bytes of a segment header (block 0) a cut can leave partly written.
+const HEADER_BYTES: usize = 52;
+
+const HA: ChainBreakPolicy = ChainBreakPolicy::TruncateToPrefix;
+
+/// Every record `from..=to` replays bit-for-bit (`len`-byte payloads).
+fn assert_log<S: BlockStore>(eng: &mut WalEngine<S>, from: u64, to: u64, len: usize, what: &str) {
+    assert_eq!(eng.durable_index(), to, "{what}: next index");
+    let all = collect(eng, from);
+    let idx: Vec<u64> = all.iter().map(|r| r.0).collect();
+    assert_eq!(idx, (from..=to).collect::<Vec<_>>(), "{what}: indexes");
+    assert!(
+        all.iter().all(|r| r.2 == rec(r.0, len)),
+        "{what}: record bytes"
+    );
+}
+
+/// Opens `store` at `floor` under `policy`; the log must be `from..=to`, take the next
+/// append, and replay `from..=to + 1` after another open.
+fn assert_continues(
+    mut store: MemStore,
+    policy: ChainBreakPolicy,
+    floor: u64,
+    from: u64,
+    to: u64,
+    what: &str,
+) {
+    let mut eng =
+        reopen_at(&mut store, policy, floor).unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
+    assert_log(&mut eng, from, to, 100, what);
+    commit_n(&mut eng, to + 1, 1, 100);
+    drop(eng);
+    let mut eng =
+        reopen_at(store, policy, floor).unwrap_or_else(|e| panic!("{what}: second reopen: {e}"));
+    assert_log(&mut eng, from, to + 1, 100, what);
+}
+
+/// Drives the next slot transition of `eng`: idle preparation, or the synchronous fallback
+/// of the activation a commit of record `next` forces. With a cut armed, the call fails.
+fn transition<S: BlockStore>(eng: &mut WalEngine<S>, idle: bool, next: u64) -> bool {
+    if idle {
+        loop {
+            match eng.prepare_step() {
+                Ok(true) => {}
+                Ok(false) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, &rec(next, 100)));
+    eng.commit(&b).is_ok()
+}
+
+/// Audit RC16FA-01-R6-A2: with no checkpoint (floor 0) the writer retires a logically empty
+/// oldest segment. A first append torn after 2 frame bytes leaves slot 0 sealed and empty
+/// (non-zero body); record 1 then goes into slot 1; the retirement of slot 0 is cut after
+/// `r` header bytes (idle, or the activation a full slot 1 forces). Every restart succeeds at
+/// floor 0 under both policies, takes the next append and replays it; a read-only open (no
+/// floor) under `Refuse` still refuses the corrupt header over a non-empty body.
+#[test]
+fn r7_retiring_an_empty_segment_at_floor_zero() {
+    for policy in [REFUSE, HA] {
+        for idle in [true, false] {
+            for r in 0..HEADER_BYTES {
+                let what = format!("{policy:?}, idle {idle}, retirement cut {r}");
+                let mut eng = reopen_at(CutStore::new(mem(16 << 10, 2)), REFUSE, 0).unwrap();
+                eng.store_mut().arm = Some((1, 2));
+                assert!(!transition(&mut eng, false, 1), "{what}: torn first append");
+                let store = eng.into_store().inner;
+                assert!(store.images()[0][BLOCK..].iter().any(|&b| b != 0), "{what}");
+                let mut eng = reopen_at(CutStore::new(store), policy, 0)
+                    .unwrap_or_else(|e| panic!("{what}: restart: {e}"));
+                assert_eq!(eng.durable_index(), 0, "{what}");
+                let last = if idle { 1 } else { 3 };
+                commit_n(&mut eng, 1, last, 100);
+                assert_eq!(eng.segments().last().unwrap().slot, 1, "{what}");
+                eng.store_mut().target = Some(Target {
+                    slot: 0,
+                    zeros: true,
+                    landed: r,
+                });
+                assert!(
+                    !transition(&mut eng, idle, last + 1),
+                    "{what}: retirement cut"
+                );
+                let mut store = eng.into_store().inner;
+                if classify_segment_header(&store.images()[0][..BLOCK]) == HeaderState::Corrupt {
+                    let e = WalEngine::open_read_only(&mut store, REFUSE).expect_err(&what);
+                    assert_eq!(e.kind(), WalErrorKind::Corrupt, "{what}: {e}");
+                }
+                assert_continues(store, policy, 0, 1, last, &what);
+            }
+        }
+    }
 }
