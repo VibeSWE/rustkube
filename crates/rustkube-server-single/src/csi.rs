@@ -1823,6 +1823,17 @@ mod tests {
         blocking(move || m.teardown("uid-2"))
             .await
             .expect("teardown after restart");
+        // The orphan teardown released uid-2 with its publication; the
+        // stage it recovered is unstaged only behind a synced pod list (rc17
+        // audit2 r8 S1), which the server's recovery pass takes with an API
+        // client (none here): given directly.
+        assert!(!csi2.manager.confirm_unowned_stages().is_empty());
+        for _ in 0..400 {
+            if csi2.driver().publications().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         assert!(csi2.driver().publications().is_empty());
         assert!(!csi2.root().join("pods/uid-2").exists());
         csi2.driver()
