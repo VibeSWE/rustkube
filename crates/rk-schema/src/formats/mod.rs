@@ -56,11 +56,29 @@
 //! `\p{L}`/`\p{S}` in `hostname` (Go 1.26 ships Unicode 15, the `regex`
 //! crate a later version): characters assigned after Unicode 15 can differ.
 //!
-//! Deliberately not copied: kube-openapi's type check returns early for a
-//! `string` node with a kept format when the value is an array
-//! (`validate/type.go:165-167`), so upstream stores `[1]` in such a field.
-//! rk keeps rejecting it as not a string, since the structural schema (and
-//! CEL's typing of the field) says string.
+//! # Type decisions follow the kept format
+//!
+//! kube-openapi's type check reads the format left after stripping
+//! (`validate/type.go:157-167`), and so does `rk-schema`: a `string` node
+//! with a kept format accepts an array (upstream stores `[1]` there; no
+//! string check applies to it), and an untyped node (no `type`, e.g.
+//! `x-kubernetes-preserve-unknown-fields: true`) with a kept format rejects
+//! a boolean, number or object as not of that format. A stripped format
+//! changes neither. A format error is `FieldValueTypeInvalid`, as upstream's
+//! `InvalidType` becomes `field.TypeInvalid` (`validation.go:221-226`).
+//!
+//! # Persisted values
+//!
+//! Format checks are admission checks: a CRD's `default`s are checked only
+//! when a create or a schema change admits them, never when a stored CRD is
+//! compiled (cold load, refresh, an unchanged schema on update, migration),
+//! and migration moves stored custom resources with
+//! `CompiledSchema::validate_persisted`, which skips them (F-333 audit2
+//! A2-01/A2-02). Rollback note: this release admits values rc16 refused,
+//! such as an `ipv4` default `"01.02.03.004"` (Go's sloppy parser allows
+//! leading zeros, rc16's `Ipv4Addr` did not); rc16 compiles stored CRDs
+//! with default validation, so it would stop serving a CRD whose default
+//! only this release admits. Remove or fix such defaults before a downgrade.
 
 mod mail;
 mod net;
