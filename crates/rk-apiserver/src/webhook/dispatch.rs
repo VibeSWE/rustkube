@@ -717,8 +717,11 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<Option<ReviewResponse>> {
         // ONE absolute deadline (upstream `context.WithTimeout`), taken
         // BEFORE the TLS setup: TLS setup, lookup, dial, handshake and the
-        // exchange all share the same budget.
-        let deadline = tokio::time::Instant::now().checked_add(w.timeout);
+        // exchange all share the same budget, bounded by the request's
+        // (`dispatcher.go:275-297` derives it from the request context).
+        let deadline = tokio::time::Instant::now()
+            .checked_add(w.timeout)
+            .map(crate::request_deadline::bound);
         let uid = self.hooks.next_uid();
         if let Some(o) = request.as_object_mut() {
             o.insert("uid".to_owned(), Value::from(uid.as_str()));

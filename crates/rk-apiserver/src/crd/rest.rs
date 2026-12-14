@@ -51,7 +51,7 @@ use super::watch::WatchTarget;
 use crate::admission::{Admit, Gvr};
 use crate::alloc::{ALLOC_ATTEMPTS, alloc_exhausted};
 use crate::auth::{AuthzAttributes, check};
-use crate::delete_flow::{Begin, Deadline, DeleteFlow, Next, Phase};
+use crate::delete_flow::{Begin, DeleteFlow, Next, Phase, Rounds};
 use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
@@ -1364,6 +1364,8 @@ where
             }
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
             check_batch_object_size(&req).map_err(|e| ApiError::store(r.gr(), name, &e))?;
+            // No mutation starts after the request deadline.
+            crate::request_deadline::begin_write()?;
             let started = self.commit_clock();
             let committed = self.store.batch_txn(req).await;
             drop(charge);
@@ -3393,8 +3395,8 @@ where
     /// finalizers, or whose GC finalizers the options change, takes the
     /// finalizer update ([`Self::cr_delete_update`]); any other is removed
     /// directly ([`Self::cr_delete_remove`]). Storage errors name the key
-    /// upstream reports ([`CrRef::upstream_key`]). Rounds run until
-    /// `deadline`.
+    /// upstream reports ([`CrRef::upstream_key`]). Rounds run until the
+    /// request deadline ([`Rounds`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn cr_delete(
         &self,
@@ -3405,7 +3407,6 @@ where
         dry_run: bool,
         identity: Option<&Identity>,
         collection: bool,
-        deadline: Deadline,
     ) -> ApiResult<DeleteOutcome<Value>> {
         validate_delete_options(opts)?;
         let unsafe_ignore_read_errors =
@@ -3434,8 +3435,9 @@ where
             .as_deref()
             .is_some_and(|p| p.resource_version.is_some());
         let mut flow = CrFlow::new(pinned_rv, dry_run);
-        // Refreshes, phase changes and lost writes retry until the deadline.
-        let mut rounds = deadline.rounds();
+        // Refreshes, phase changes and lost writes retry until the request
+        // deadline.
+        let mut rounds = Rounds::of_request();
         while rounds.next().await {
             let read = match flow.take_read() {
                 Some(read) => read,
@@ -3718,7 +3720,6 @@ where
                 !opts.dry_run.is_empty(),
                 Some(c.req.identity),
                 false,
-                Deadline::named_delete(c.q().timeout),
             )
             .await?;
         let obj = match out {
@@ -3774,8 +3775,10 @@ where
         check_delete_collection_options(&opts)?;
         let dry_run = !opts.dry_run.is_empty();
         let (meta, items) = self.cr_list(r, c.ns, &list).await?;
-        let deadline = Deadline::request(c.q().timeout);
         for it in &items {
+            // The collection's request deadline bounds every item: none
+            // starts after it.
+            crate::request_deadline::check()?;
             let m = stored_meta(it)?;
             match self
                 .cr_delete(
@@ -3786,7 +3789,6 @@ where
                     dry_run,
                     Some(c.req.identity),
                     true,
-                    deadline,
                 )
                 .await
             {

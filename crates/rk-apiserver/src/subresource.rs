@@ -33,7 +33,6 @@ use rk_api_policy::{Eviction, PodDisruptionBudget};
 use rk_store_api::{ExpectRev, KvStore};
 
 use crate::admission::{Admit, BindingRoute};
-use crate::delete_flow::Deadline;
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{ApiKind, label_lookup};
 use crate::pipeline::{
@@ -892,8 +891,9 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         let opts = bumped.as_ref().unwrap_or(opts);
-        let deadline = Deadline::named_delete("");
-        Box::pin(self.delete_with::<Pod>(ns, name, opts, wo, false, deadline)).await
+        // The eviction's own request deadline bounds this DELETE too
+        // (`eviction.go:167-192,302,318-371`: the same context).
+        Box::pin(self.delete_with::<Pod>(ns, name, opts, wo, false)).await
     }
 
     /// The single PodDisruptionBudget selecting `pod` (`500` for several).
