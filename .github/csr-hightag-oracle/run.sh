@@ -22,8 +22,11 @@ SRV=$(kk config view --minify -o 'jsonpath={.clusters[0].cluster.server}')
 kk config view --raw --minify -o 'jsonpath={.clusters[0].cluster.certificate-authority-data}' | base64 -d >"$O/server-ca.pem"
 kk config view --raw --minify -o 'jsonpath={.users[0].user.client-certificate-data}' | base64 -d >"$KD/crt.pem"
 kk config view --raw --minify -o 'jsonpath={.users[0].user.client-key-data}' | base64 -d >"$KD/key.pem"
-# control CSR (normal subject) from the same key: proves the kube-apiserver-client signer issues on this cluster
-openssl req -new -key "$C/oracle-test-key.pem" -subj "/CN=alice-control" -out "$KD/control.csr" 2>/dev/null
+# control CSR (normal subject): proves the kube-apiserver-client signer issues on this cluster. Its key is made here:
+# the repo's .gitignore drops *.pem, so run 49282098698 had no key and an empty control request (HTTP 400).
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$KD/control-key.pem" 2>>"$O/run.log"
+openssl req -new -key "$KD/control-key.pem" -subj "/CN=alice-control" -out "$KD/control.csr" 2>>"$O/run.log" \
+  || { log "control CSR generation failed"; exit 4; }
 for v in control value_hightag oid_nonminimal oid_truncated; do
   f=$C/$v.csr; [ "$v" = control ] && f=$KD/control.csr
   n=rkht-$(echo "$v" | tr '_' '-')
