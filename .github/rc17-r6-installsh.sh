@@ -8,8 +8,8 @@
 #   with the unit name and exits nonzero; --no-start beside a running role
 #   is refused;
 # - S4: a --bin inside a role's tree is refused on a dual-role host;
-# - S5 (R5-7): a 0644 destination is reinstalled 0755 (same path, kept
-#   binary, equal hash);
+# - S5 (R5-7): a 0644 destination is reinstalled 0755 (same path, equal
+#   hash); without --binary it is refused, unchanged;
 # - S6 (R5-9): the refusal for an rc16 worker and for a runtime-only host
 #   names commands that, run as given, let `uninstall --keep-data` succeed
 #   and keep the worker's data;
@@ -44,8 +44,13 @@ snap() {
   true
 }
 clean() {
-  systemctl disable --now rustkube.service rustkube-agent.service rustkube-agent-rt.service >/dev/null 2>&1
-  systemctl reset-failed rustkube.service rustkube-agent.service rustkube-agent-rt.service >/dev/null 2>&1
+  # One unit at a time: a missing unit file fails a combined call, and
+  # the others would keep running.
+  for u in rustkube.service rustkube-agent.service rustkube-agent-rt.service; do
+    systemctl disable --now "$u" >/dev/null 2>&1
+    systemctl stop "$u" >/dev/null 2>&1
+    systemctl reset-failed "$u" >/dev/null 2>&1
+  done
   rm -f /etc/systemd/system/rustkube*.service /usr/local/bin/rustkube /usr/local/bin/rustkube-uninstall.sh
   rm -rf /etc/rustkube /var/lib/rustkube /var/lib/rustkube-agent "$NEWBIN" /run/rk-stub
   systemctl daemon-reload
@@ -61,7 +66,7 @@ first() {
   echo "$name: installed"
 }
 refused() {
-  name=$1
+  local name=$1
   shift
   before=$(snap)
   sleep 1 # an mtime rewrite is visible
@@ -301,14 +306,31 @@ s5_case() {
   fi
   clean
 }
-for name in same-path kept equal-hash; do
+# Without --binary a non-executable kept binary is no candidate: refused
+# before any change, with how to name one.
+clean
+mkdir -p /usr/local/bin
+cp "$B1" /usr/local/bin/rustkube
+chmod 0644 /usr/local/bin/rustkube
+before=$(snap)
+if sh install/install.sh --no-start >"$W/s5-kept.log" 2>&1; then
+  echo "S5 (kept): install.sh without --binary accepted a 0644 binary"
+  fail=1
+elif ! grep -q "pass --binary PATH" "$W/s5-kept.log" || [ "$before" != "$(snap)" ]; then
+  echo "S5 (kept): refused for another reason or changed the host:"
+  tail -3 "$W/s5-kept.log"
+  fail=1
+else
+  echo "S5 (kept): refused, nothing changed: $(tail -1 "$W/s5-kept.log" | cut -c1-120)"
+fi
+clean
+for name in same-path equal-hash; do
   clean
   mkdir -p /usr/local/bin
   cp "$B1" /usr/local/bin/rustkube
   chmod 0644 /usr/local/bin/rustkube
   case "$name" in
   same-path) s5_case "$name" --binary /usr/local/bin/rustkube ;;
-  kept) s5_case "$name" ;;
   equal-hash) s5_case "$name" --binary "$B1" ;;
   esac
 done
