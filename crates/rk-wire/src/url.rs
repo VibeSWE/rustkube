@@ -307,6 +307,10 @@ const F_ORPHAN_SET: u16 = 1 << 8;
 const F_ORPHAN: u16 = 1 << 9;
 const F_IGNORE_READ_ERR_SET: u16 = 1 << 10;
 const F_IGNORE_READ_ERR: u16 = 1 << 11;
+const F_FIELD_VALIDATION_SET: u16 = 1 << 12;
+/// `gracePeriodSeconds` was given: every `i64` is a valid period
+/// (`i64::MIN` included), so presence is not a sentinel value.
+const F_GRACE_SET: u16 = 1 << 13;
 
 /// Structured query parameters (`metav1.ListOptions` + write/delete/table
 /// options). String values borrow from the query or its decode buffer; an
@@ -349,6 +353,8 @@ pub struct QueryOptions<'a> {
     pub include_object: IncludeObject,
     /// The malformed `includeObject` value (`""` when valid or absent).
     include_object_raw: &'a str,
+    /// How many (valid, `All`) `dryRun` values the query repeated.
+    dry_run_count: u16,
 }
 
 const _: () = assert!(core::mem::size_of::<QueryOptions<'static>>() <= 176);
@@ -373,6 +379,7 @@ impl Default for QueryOptions<'_> {
             propagation_policy: PropagationPolicy::Unset,
             include_object: IncludeObject::Metadata,
             include_object_raw: "",
+            dry_run_count: 0,
         }
     }
 }
@@ -412,6 +419,29 @@ impl QueryOptions<'_> {
     #[must_use]
     pub const fn dry_run(&self) -> bool {
         self.flag(F_DRY_RUN_ALL)
+    }
+
+    /// The number of `dryRun=All` values the query carried (`0`: none):
+    /// the decoded options' `dryRun` list keeps every repeated value
+    /// (upstream `Convert_Slice_string_To_..._DryRun` copies the slice),
+    /// while [`Self::dry_run`] is what persistence decisions read.
+    #[must_use]
+    pub const fn dry_run_count(&self) -> u16 {
+        self.dry_run_count
+    }
+
+    /// `fieldValidation` exactly as the client gave it (`None`: absent or
+    /// empty, so the server default [`Self::field_validation`] applies).
+    /// The decoded `CreateOptions` / `UpdateOptions` / `PatchOptions`
+    /// carry only this explicit value (upstream `request.options` in an
+    /// `AdmissionReview`).
+    #[must_use]
+    pub const fn field_validation_explicit(&self) -> Option<FieldValidation> {
+        if self.flag(F_FIELD_VALIDATION_SET) {
+            Some(self.field_validation)
+        } else {
+            None
+        }
     }
 
     /// `sendInitialEvents` (`None` = not specified).
@@ -459,10 +489,10 @@ impl QueryOptions<'_> {
     /// `gracePeriodSeconds` (`None` = not specified).
     #[must_use]
     pub const fn grace_period_seconds(&self) -> Option<i64> {
-        if self.grace_period_seconds == UNSET_I64 {
-            None
-        } else {
+        if self.flag(F_GRACE_SET) {
             Some(self.grace_period_seconds)
+        } else {
+            None
         }
     }
 }
@@ -1157,7 +1187,8 @@ enum Loc<'a> {
 #[derive(Clone, Copy)]
 enum DryRun<'a> {
     Unset,
-    All,
+    /// This many `All` values (saturating).
+    All(u16),
     Bad(&'a str),
 }
 
@@ -1212,7 +1243,10 @@ fn collect_query<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> RawQuery<'a> {
         if idx == P_DRY_RUN {
             if !matches!(dry_run, DryRun::Bad(_)) {
                 dry_run = if is_dry_run_all(v) {
-                    DryRun::All
+                    match dry_run {
+                        DryRun::All(n) => DryRun::All(n.saturating_add(1)),
+                        _ => DryRun::All(1),
+                    }
                 } else {
                     DryRun::Bad(v)
                 };
@@ -1279,7 +1313,10 @@ impl<'a> RawQuery<'a> {
         if scope & bit(P_DRY_RUN) != 0 {
             match self.dry_run {
                 DryRun::Unset => {}
-                DryRun::All => opts.flags |= F_DRY_RUN_ALL,
+                DryRun::All(n) => {
+                    opts.flags |= F_DRY_RUN_ALL;
+                    opts.dry_run_count = n;
+                }
                 DryRun::Bad(v) => {
                     return Err(err(
                         WireErrorKind::InvalidOptions,
@@ -1450,10 +1487,21 @@ impl<'a> QueryOptions<'a> {
                 self.field_selector = v;
             }
             10 => self.set(0, F_PRETTY, parse_bool(v)),
-            12 => self.field_validation = parse_field_validation(v)?,
+            12 => {
+                self.field_validation = parse_field_validation(v)?;
+                // `""` decodes to the empty `fieldValidation` of the Go
+                // options struct: not given.
+                self.flags &= !F_FIELD_VALIDATION_SET;
+                if !v.is_empty() {
+                    self.flags |= F_FIELD_VALIDATION_SET;
+                }
+            }
             13 => self.field_manager = v,
             14 => self.set(F_FORCE_SET, F_FORCE, parse_bool(v)),
-            15 => self.grace_period_seconds = parse_i64(v)?,
+            15 => {
+                self.grace_period_seconds = parse_i64(v)?;
+                self.flags |= F_GRACE_SET;
+            }
             16 => self.propagation_policy = parse_propagation(v)?,
             17 => self.set(F_ORPHAN_SET, F_ORPHAN, parse_bool(v)),
             18 => match parse_include_object(v) {
@@ -1911,6 +1959,48 @@ mod tests {
                 .unwrap()
         );
     }
+    /// The decoded options keep what the client gave: an explicit
+    /// `fieldValidation` (never the server default) and every repeated
+    /// `dryRun=All` value.
+    #[test]
+    fn explicit_field_validation_and_dry_run_count() {
+        let mut b = Vec::new();
+        // The full signed range is a valid period (no sentinel collision).
+        for (raw, want) in [
+            ("gracePeriodSeconds=-9223372036854775808", Some(i64::MIN)),
+            ("gracePeriodSeconds=9223372036854775807", Some(i64::MAX)),
+            ("gracePeriodSeconds=0", Some(0)),
+            ("", None),
+        ] {
+            let q = parse_query(raw, &mut b).unwrap();
+            assert_eq!(q.grace_period_seconds(), want, "{raw}");
+        }
+        let q = parse_query("dryRun=All&dryRun=All&fieldValidation=Strict", &mut b).unwrap();
+        assert_eq!(q.field_validation_explicit(), Some(FieldValidation::Strict));
+        assert_eq!(q.dry_run_count(), 2, "every repeated dryRun=All is kept");
+        assert!(q.dry_run());
+        let d = QueryOptions::default();
+        assert_eq!(d.field_validation_explicit(), None);
+        assert_eq!(d.dry_run_count(), 0);
+        assert_eq!(
+            parse_query("dryRun=All", &mut b).unwrap().dry_run_count(),
+            1
+        );
+        // An explicit `Warn` is recorded; an empty value is not given.
+        assert_eq!(
+            parse_query("fieldValidation=Warn", &mut b)
+                .unwrap()
+                .field_validation_explicit(),
+            Some(FieldValidation::Warn)
+        );
+        assert_eq!(
+            parse_query("fieldValidation=", &mut b)
+                .unwrap()
+                .field_validation_explicit(),
+            None
+        );
+    }
+
     /// Each handler decodes only its own options struct.
     #[test]
     fn query_is_scoped_by_verb() {
