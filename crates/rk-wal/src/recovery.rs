@@ -15,30 +15,29 @@
 //!    `index += record_count` per frame. The segment ends at the **first** frame that fails
 //!    any check — a bad frame is never skipped. A CRC-valid frame with an unknown record kind
 //!    ([`crate::frame::FrameError::UnknownRecordKind`]) is refused like an unsupported header.
-//!    * **Interior damage (step 3a)** (newest live segment only, still read-only): when its scan
-//!      stops on anything but [`StopReason::SegmentFull`], every later 4 KiB block of that segment
-//!      is probed for evidence of a later frame of the **same epoch**: a CRC-valid frame with `seq`
-//!      at least `next_seq` ([`crate::frame::decode_successor`]), or a structurally valid header
-//!      ([`crate::frame::peek_frame_header`]) whose CRC or payload is damaged but whose `seq` above
-//!      `next_seq`, first index and offset can only follow the stop. Frames are appended in order,
-//!      each is durable before the next starts, every frame spans at least one block and one
-//!      record, and an epoch names one activation of one slot, so such a frame proves the stopping
-//!      frame was once durable: the stop is media damage hiding acknowledged records, not a torn
-//!      tail (etcd likewise treats a CRC mismatch before the last record as corruption). A **run**
-//!      of damaged frames is therefore caught as long as any later header survives. It is recorded
-//!      as [`RecoveryReport::interior_damage`]. Under [`ChainBreakPolicy::Refuse`] (single voter)
-//!      open refuses with [`crate::WalErrorKind::Corrupt`] naming the slot and offset, before any
-//!      byte is written, whenever a hidden record lies above the compaction floor (always, for
-//!      [`crate::WalEngine::open_read_only`]). Hidden records all at or below the floor are covered
-//!      by the checkpoint, which is what a cut in the middle of a reset scrub leaves behind, so
-//!      that case keeps converging. [`ChainBreakPolicy::TruncateToPrefix`] (HA voter) keeps the
-//!      valid prefix exactly as for a chain break: its durable vote watermark (`rk-raft-store`
-//!      `ha::durability`) already covers post-ack loss of durable frames and the leader
-//!      re-replicates the suffix. **Known limit:** when nothing recognisable survives after the
-//!      stop (a damaged last frame, or a suffix erased entirely), the stop stays indistinguishable
-//!      from a torn append and is truncated; one group-commit frame may carry several separately
-//!      answered proposals. Closing that needs a durable commit boundary (an on-disk format
-//!      change).
+//!    * **Tail damage (step 3a)** (newest live segment only, still read-only): when its scan
+//!      stops on anything but [`StopReason::SegmentFull`], recovery decides whether the stop is
+//!      a torn final append or damage that may hide acknowledged records. Frames are appended
+//!      in order and each is durable before the next starts, so only one write is ever in
+//!      flight. In a **zero-initialised** segment (header minor
+//!      [`crate::frame::MINOR_ZEROED`]: its data region was durably zero before activation)
+//!      the stop is torn only if it is a clean end or an identity-intact frame with a bad CRC
+//!      and an all-zero 512-byte sector (etcd's torn-entry rule), **and** every byte after that
+//!      in-flight write is zero. A **legacy** minor-0 segment (activated by rc16 or earlier,
+//!      over a recycled slot whose leftovers were never cleared) keeps the weaker rule: damage
+//!      only when a CRC-valid frame of the same epoch with `seq >= next_seq`
+//!      ([`crate::frame::decode_successor`]) follows the stop frame's announced extent. The
+//!      exact rule is on `WalEngine::scan_tail`; what it still cannot see is listed on
+//!      [`InteriorDamage`]. Damage is recorded as [`RecoveryReport::interior_damage`]. Under
+//!      [`ChainBreakPolicy::Refuse`] (single voter) open refuses with
+//!      [`crate::WalErrorKind::Corrupt`] naming the slot and offset, before any byte is
+//!      written, unless every hidden record is proven to lie at or below the compaction floor
+//!      (only CRC-valid later frames prove an index; anything else counts as `u64::MAX`;
+//!      [`crate::WalEngine::open_read_only`] uses floor 0).
+//!      [`ChainBreakPolicy::TruncateToPrefix`] (HA voter) keeps the valid prefix exactly as
+//!      for a chain break: its durable vote watermark (`rk-raft-store` `ha::durability`)
+//!      already covers post-ack loss of durable frames and the leader re-replicates the
+//!      suffix.
 //! 4. Every later segment must start exactly at the previous segment's `(next_seq,
 //!    next_index)`; otherwise it and everything after it is an [`SlotState::Orphan`] and
 //!    [`RecoveryReport::chain_break`] is set.
@@ -106,13 +105,43 @@ const _: () = assert!(core::mem::size_of::<SlotState>() <= 64);
 const _: () = assert!(core::mem::size_of::<RecoveryReport>() <= 96);
 const _: () = assert!(core::mem::size_of::<InteriorDamage>() <= 24);
 
-/// Interior damage in the newest live segment (module docs, step 3a): the frame at `offset`
-/// failed validation, yet CRC-valid frames of the same epoch follow it.
+/// Damage at the tail of the newest live segment (module docs, step 3a): the frame at
+/// `offset` failed validation and a torn final append cannot explain what recovery found.
+///
+/// **Remaining gaps.** Recovery has no durable record of how far the log was acknowledged
+/// (a durable commit mark is post-cutover backlog), so it can only judge the bytes it finds.
+/// In a zero-initialised (minor [`crate::frame::MINOR_ZEROED`]) segment:
+/// * **Fully erased suffix (hidden, truncated):** if the last acknowledged frames are erased
+///   to zeros entirely, the media looks exactly like a log that ended earlier.
+/// * **Damaged last frame with a zero sector (hidden, truncated):** if the *last* written
+///   frame is damaged so that a 512-byte sector of its header + payload reads as all zero
+///   (sector erasure, or a `payload_len` flip that stretches the claimed extent over zero
+///   padding), while its header keeps the expected epoch, `seq` and first index, it looks
+///   like a torn append. The same holds when its whole first sector reads as zero, and then
+///   for any later frames within one frame cap of it (1 MiB in a v2 segment, up to 4 MiB in a
+///   large-frame one), because the in-flight write's extent is then unknown: a payload may
+///   legitimately carry byte-exact frames of another WAL (audit RC16FA-01-R2-1). One group-commit frame may carry several separately answered proposals.
+/// * **Garbled in-flight sectors (refused, false alarm):** the torn rule assumes a cut write
+///   leaves each sector either old (zero) or new. A device that persists a sector of the
+///   in-flight write half-written or bit-flipped makes a genuine torn append look like
+///   damage, so a single voter refuses to start and the operator must check the device (an
+///   HA voter truncates). The DST power-cut model garbles in-flight writes and checks this
+///   path (`dst_wal_crash`).
+/// * **Unwritten-area bit rot (refused, false alarm):** any non-zero byte after the in-flight
+///   write is treated as a later write.
+///
+/// A legacy (minor 0) newest segment, possible only on the first open over an rc16 ring and
+/// gone after that open's first activation, keeps the weaker rule: only a CRC-valid later
+/// frame of the same epoch proves damage, so a damaged run, a damaged `seq` or a garbled
+/// successor header can still be hidden there, and a corrupt `frame_len` on the stop frame
+/// can skip a real successor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InteriorDamage {
     /// Byte offset of the first invalid frame (where the chain scan stopped).
     pub offset: u64,
-    /// Highest record index carried by a frame after the damage.
+    /// Highest record index proven by a CRC-valid frame after the damage, or `u64::MAX` when
+    /// the evidence proves no index (a damaged frame with no unwritten sector, a garbled
+    /// header, or an unattributable later write in a zero-initialised segment).
     pub last_hidden_index: u64,
     /// Ring slot of the damaged segment.
     pub slot: u32,

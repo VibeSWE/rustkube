@@ -22,19 +22,19 @@ use crate::wal::SCRATCH_IDLE_ROUNDS;
 use crate::wal::Wal;
 use crate::{ProbeOutcome, SyncMode, select_mode};
 
-fn geo(segment_len: u64, slots: u32) -> Geometry {
+pub(crate) fn geo(segment_len: u64, slots: u32) -> Geometry {
     Geometry { segment_len, slots }
 }
 
-fn mem(segment_len: u64, slots: u32) -> MemStore {
+pub(crate) fn mem(segment_len: u64, slots: u32) -> MemStore {
     MemStore::new(geo(segment_len, slots)).unwrap()
 }
 
-fn rec(i: u64, len: usize) -> Vec<u8> {
+pub(crate) fn rec(i: u64, len: usize) -> Vec<u8> {
     (0..len).map(|j| (i as usize * 31 + j * 7) as u8).collect()
 }
 
-fn commit_n(eng: &mut WalEngine<MemStore>, from: u64, n: u64, len: usize) {
+pub(crate) fn commit_n<S: BlockStore>(eng: &mut WalEngine<S>, from: u64, n: u64, len: usize) {
     for i in from..from + n {
         let mut b = BatchBuf::new();
         assert!(b.push(WalRecordKind::Entry, &rec(i, len)));
@@ -43,7 +43,10 @@ fn commit_n(eng: &mut WalEngine<MemStore>, from: u64, n: u64, len: usize) {
     }
 }
 
-fn collect(eng: &mut WalEngine<MemStore>, from: u64) -> Vec<(u64, WalRecordKind, Vec<u8>)> {
+pub(crate) fn collect<S: BlockStore>(
+    eng: &mut WalEngine<S>,
+    from: u64,
+) -> Vec<(u64, WalRecordKind, Vec<u8>)> {
     let mut out = Vec::new();
     eng.replay(from, u64::MAX, |r| {
         out.push((r.index, r.kind, r.data.to_vec()));
@@ -53,11 +56,14 @@ fn collect(eng: &mut WalEngine<MemStore>, from: u64) -> Vec<(u64, WalRecordKind,
     out
 }
 
-fn reopen(store: MemStore, policy: ChainBreakPolicy) -> crate::Result<WalEngine<MemStore>> {
+pub(crate) fn reopen(
+    store: MemStore,
+    policy: ChainBreakPolicy,
+) -> crate::Result<WalEngine<MemStore>> {
     reopen_at(store, policy, 0)
 }
 
-fn reopen_at<S: BlockStore>(
+pub(crate) fn reopen_at<S: BlockStore>(
     store: S,
     policy: ChainBreakPolicy,
     compacted_index: u64,
@@ -187,10 +193,11 @@ fn golden_bytes_v2() {
         segment_len: 65536,
     };
     encode_segment_header(&mut block, &h);
+    // Byte 5 is FORMAT_MINOR: 1 (MINOR_ZEROED) since slots start zeroed; readers ignore it.
     let seg = hex(&block[..52]);
     assert_eq!(
         seg,
-        "524b575302003400070000000000000003000000000000002800000000000000de03000000000000000001000000000053b11c79"
+        "524b575302013400070000000000000003000000000000002800000000000000de030000000000000000010000000000c29a47eb"
     );
     assert!(block[52..].iter().all(|&x| x == 0));
     assert_eq!(classify_segment_header(&block), HeaderState::Valid(h));
@@ -350,7 +357,7 @@ fn written_ring(n: u64) -> MemStore {
 
 /// Rewrites byte `at` of `slot`'s segment header and re-seals its CRC, so the header is a
 /// well-formed header of another (major or minor) revision rather than bit rot.
-fn reseal_header_byte(store: &mut MemStore, slot: u32, at: usize, value: u8) {
+pub(crate) fn reseal_header_byte(store: &mut MemStore, slot: u32, at: usize, value: u8) {
     let img = store.image_mut(slot).unwrap();
     img[at] = value;
     let crc = crc32c(&img[..48]);
@@ -378,7 +385,7 @@ fn format_contract_version_is_recorded_in_every_segment_header() {
             "frame of slot {slot}"
         );
     }
-    assert_eq!((crate::FORMAT_VERSION, crate::FORMAT_MINOR), (2, 0));
+    assert_eq!((crate::FORMAT_VERSION, crate::FORMAT_MINOR), (2, 1));
 }
 
 #[test]
@@ -472,7 +479,7 @@ fn format_contract_unsupported_middle_segment_is_never_scrubbed() {
 
 #[test]
 fn format_contract_any_minor_revision_is_accepted_both_ways() {
-    for minor in [1u8, 7, u8::MAX] {
+    for minor in [0u8, 1, 7, u8::MAX] {
         let mut store = written_ring(5);
         reseal_header_byte(&mut store, 0, 5, minor);
         let mut eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
@@ -682,19 +689,15 @@ fn torn_tail_truncates_at_the_first_bad_frame_and_appends_continue() {
     commit_n(&mut eng, 1, 6, 500);
     let seg = eng.segments().last().unwrap();
     let mut store = eng.into_store();
-    // Damage the *last* frame (#6): nothing follows it, so it is indistinguishable from an
-    // unacknowledged torn append (the accepted single-final-frame limit) and recovery
-    // truncates it.
-    let off = BLOCK * 6 + FRAME_HEADER_LEN + 10;
-    store.image_mut(seg.slot).unwrap()[off] ^= 0x10;
+    // The last frame (#6) was cut mid-write: its second 512-byte sector never landed, which
+    // in a zero-initialised segment reads as zeros (etcd's torn-entry rule).
+    let off = BLOCK * 6 + 512;
+    store.image_mut(seg.slot).unwrap()[off..off + 512].fill(0);
     let mut eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
     let rep = *eng.recovery();
     assert_eq!(rep.next_index, 6, "log ends before the torn final frame");
     assert_eq!(rep.tail_stop, Some(StopReason::Frame(FrameError::BadCrc)));
-    assert_eq!(
-        rep.interior_damage, None,
-        "a torn tail is not interior damage"
-    );
+    assert_eq!(rep.interior_damage, None, "a torn tail is not damage");
     commit_n(&mut eng, 6, 3, 500);
     let mut eng = reopen(eng.into_store(), ChainBreakPolicy::Refuse).unwrap();
     let all = collect(&mut eng, 1);
@@ -746,11 +749,15 @@ fn interior_damage_before_valid_frames_refuses_and_writes_nothing() {
         WalEngine::open_read_only(&mut store, ChainBreakPolicy::Refuse).unwrap_err(),
         "open_read_only",
     );
-    // A floor below the hidden record does not excuse it.
-    check(
-        reopen_at(&mut store, ChainBreakPolicy::Refuse, 2).unwrap_err(),
-        "open floor 2",
-    );
+    // A floor does not excuse it: a damaged frame proves no index, so nothing shows that
+    // every hidden record is covered by the checkpoint (the legacy-segment floor exception is
+    // `tests_tail::legacy_damage_*`).
+    for floor in [2, 3] {
+        check(
+            reopen_at(&mut store, ChainBreakPolicy::Refuse, floor).unwrap_err(),
+            "open with a floor",
+        );
+    }
     assert_eq!(store.images(), &snapshot[..], "nothing modified");
     assert_eq!(store.writes(), writes, "nothing written");
 
@@ -760,45 +767,72 @@ fn interior_damage_before_valid_frames_refuses_and_writes_nothing() {
     let d = eng.recovery().interior_damage.unwrap();
     assert_eq!(
         (d.slot, d.offset, d.last_hidden_index),
-        (seg.slot, 2 * BLOCK as u64, 3)
+        (seg.slot, 2 * BLOCK as u64, u64::MAX)
     );
     assert_eq!(eng.durable_index(), 1);
-
-    // Every hidden record already covered by the checkpoint: nothing acknowledged is lost
-    // beyond it, so the damage alone is not refused (the floor checks still apply).
-    let e = reopen_at(&mut store, ChainBreakPolicy::Refuse, 3).unwrap_err();
-    assert_eq!(e.kind(), WalErrorKind::IndexRegression, "{e}");
-    assert_eq!(store.images(), &snapshot[..], "nothing modified");
 }
 
-/// A zeroed (lost or discarded) header block of an acknowledged frame reads as a clean end,
-/// but the frames after it prove it was written: refused like a CRC failure.
+/// The last acknowledged frame damaged with every sector written (a bit flip, not a cut): a
+/// torn write cannot explain it, so it is refused too (etcd: a CRC mismatch without a zero
+/// sector is corruption, not a torn entry).
 #[test]
-fn zeroed_interior_frame_before_valid_frames_refuses() {
+fn damaged_last_frame_with_every_sector_written_refuses() {
+    let mut eng = reopen(mem(64 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 6, 500);
+    let slot = eng.segments().last().unwrap().slot;
+    let mut store = eng.into_store();
+    store.image_mut(slot).unwrap()[BLOCK * 6 + FRAME_HEADER_LEN + 10] ^= 0x10;
+    assert_refused_interior(&mut store, slot, 6 * BLOCK, u64::MAX);
+}
+
+/// A zeroed (lost or discarded) block of an acknowledged frame reads as a clean end, whose
+/// in-flight extent is unknown: a later write beyond one frame cap (1 MiB in a v2 segment)
+/// still proves damage and is refused.
+#[test]
+fn zeroed_frame_with_writes_beyond_one_frame_cap_refuses() {
+    let seg = 2 << 20;
+    let mut eng = reopen(mem(seg, 3), ChainBreakPolicy::Refuse).unwrap();
+    let frames = 2 + (LEGACY_MAX_FRAME_BYTES / BLOCK) as u64 + 8;
+    commit_n(&mut eng, 1, frames, 500);
+    let slot = eng.segments().last().unwrap().slot;
+    let mut store = eng.into_store();
+    store.image_mut(slot).unwrap()[2 * BLOCK..3 * BLOCK].fill(0);
+    assert_refused_interior(&mut store, slot, 2 * BLOCK, frames);
+}
+
+/// Known limit (`InteriorDamage` docs): within one frame cap after a clean end, written bytes
+/// may be the payload of the cut write itself, which can carry anything, including byte-exact
+/// frames of another WAL (audit RC16FA-01-R2-1), so later frames there cannot prove damage
+/// and the zeroed frame and its successors are truncated. Pinned so a durable commit mark
+/// flips it deliberately.
+#[test]
+fn zeroed_frame_with_successors_inside_one_frame_cap_is_a_known_limit() {
     let mut eng = reopen(mem(64 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
     commit_n(&mut eng, 1, 4, 500);
-    let seg = eng.segments().last().unwrap();
+    let slot = eng.segments().last().unwrap().slot;
     let mut store = eng.into_store();
-    store.image_mut(seg.slot).unwrap()[2 * BLOCK..3 * BLOCK].fill(0);
-    let snapshot = store.images().to_vec();
-    let e = reopen_at(&mut store, ChainBreakPolicy::Refuse, 0).unwrap_err();
-    assert_eq!(e.kind(), WalErrorKind::Corrupt);
-    assert_eq!(
-        e.damaged_frame_location(),
-        Some((seg.slot, 2 * BLOCK as u64))
-    );
-    assert_eq!(store.images(), &snapshot[..], "nothing modified");
+    store.image_mut(slot).unwrap()[2 * BLOCK..3 * BLOCK].fill(0);
+    let eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
+    assert_eq!(eng.durable_index(), 1);
+    assert_eq!(eng.recovery().interior_damage, None);
 }
 
 /// Asserts that every single-voter open path refuses `store` as interior damage at frame
 /// offset `at` of `slot`, without writing a byte.
-fn assert_refused_interior(store: &mut MemStore, slot: u32, at: usize, hidden: u64) {
+pub(crate) fn assert_refused_interior(store: &mut MemStore, slot: u32, at: usize, hidden: u64) {
     let snapshot = store.images().to_vec();
     let writes = store.writes();
     for (what, e) in [
         (
             "open",
             reopen_at(&mut *store, ChainBreakPolicy::Refuse, 0).err(),
+        ),
+        (
+            "open_checked",
+            WalEngine::open_checked(&mut *store, EngineOptions::default(), |_| {
+                ControlFlow::Continue(())
+            })
+            .err(),
         ),
         (
             "open_read_only",
@@ -825,7 +859,8 @@ fn assert_refused_interior(store: &mut MemStore, slot: u32, at: usize, hidden: u
 
 /// Audit2 RC16FA-01-A2-1: three separately acknowledged frames; the CRC fields of frames 2
 /// **and** 3 are damaged, every identity field and payload intact. No CRC-valid frame
-/// follows the stop, but frame 3's header proves frame 2 was durable: refused.
+/// follows the stop, but frame 2 has every sector written and frame 3 was written after it:
+/// refused.
 #[test]
 fn adjacent_damaged_crc_fields_on_the_last_two_frames_refuse() {
     let mut eng = reopen(mem(64 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
@@ -835,7 +870,7 @@ fn adjacent_damaged_crc_fields_on_the_last_two_frames_refuse() {
     let img = store.image_mut(slot).unwrap();
     img[2 * BLOCK + 44] ^= 0x01;
     img[3 * BLOCK + 44] ^= 0x01;
-    assert_refused_interior(&mut store, slot, 2 * BLOCK, 3);
+    assert_refused_interior(&mut store, slot, 2 * BLOCK, u64::MAX);
 }
 
 /// A run of payload-damaged trailing frames (headers intact) hides the last acknowledged
@@ -850,11 +885,11 @@ fn run_of_damaged_trailing_frames_refuses() {
     for f in 2..=4 {
         img[f * BLOCK + FRAME_HEADER_LEN + 10] ^= 0x10;
     }
-    assert_refused_interior(&mut store, slot, 2 * BLOCK, 4);
+    assert_refused_interior(&mut store, slot, 2 * BLOCK, u64::MAX);
 }
 
-/// Adjacent damage of every kind before an intact acknowledged frame: a zeroed block, a
-/// garbled header and a damaged payload in a row, then frame 5 intact.
+/// Adjacent damage of every kind before an intact acknowledged frame: a garbled header, a
+/// zeroed block and a damaged payload in a row, then frame 5 intact.
 #[test]
 fn zeroed_garbled_and_damaged_run_before_a_valid_frame_refuses() {
     let mut eng = reopen(mem(64 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
@@ -862,13 +897,13 @@ fn zeroed_garbled_and_damaged_run_before_a_valid_frame_refuses() {
     let slot = eng.segments().last().unwrap().slot;
     let mut store = eng.into_store();
     let img = store.image_mut(slot).unwrap();
-    img[2 * BLOCK..3 * BLOCK].fill(0);
-    img[3 * BLOCK..3 * BLOCK + FRAME_HEADER_LEN].fill(0xA5);
+    img[2 * BLOCK..2 * BLOCK + FRAME_HEADER_LEN].fill(0xA5);
+    img[3 * BLOCK..4 * BLOCK].fill(0);
     img[4 * BLOCK + FRAME_HEADER_LEN + 10] ^= 0x10;
-    assert_refused_interior(&mut store, slot, 2 * BLOCK, 5);
+    assert_refused_interior(&mut store, slot, 2 * BLOCK, u64::MAX);
 }
 
-/// Known limit (a durable commit boundary, i.e. a format change, is needed to close it): when
+/// Known limit (`InteriorDamage` docs; a durable commit mark is needed to close it): when
 /// every frame from the damage to the end of the written data is **erased** (zeroed), no
 /// trace of the later frames survives and the stop is indistinguishable from a torn append.
 /// Pinned here so a future boundary record flips this test deliberately.
@@ -885,8 +920,8 @@ fn erased_trailing_suffix_is_indistinguishable_from_a_torn_tail() {
 }
 
 /// A torn final frame whose payload carries a byte-exact copy of an **earlier** frame of the
-/// same segment at a block boundary (an object holding WAL bytes): the copy's `seq` is below
-/// the stopping frame's, so it never counts as a successor and the torn tail truncates.
+/// same segment at a block boundary (an object holding WAL bytes) lies inside the cut write's
+/// own extent, so it never counts as a later write and the torn tail truncates.
 #[test]
 fn earlier_frame_bytes_inside_a_torn_final_frame_are_not_successors() {
     let mut eng = reopen(mem(64 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
@@ -912,17 +947,34 @@ fn earlier_frame_bytes_inside_a_torn_final_frame_are_not_successors() {
     assert_eq!(eng.recovery().interior_damage, None);
 }
 
-/// Leftover CRC-valid frames of a recycled slot's previous life carry another epoch: they never
-/// count as successors, so a torn tail in a recycled segment still truncates.
+/// A ring of `1..=6` (16 KiB slots: slot 0 `1..=3`, slot 1 `4..=6`, 64-byte records)
+/// compacted at 3, then record 7 written into recycled slot 0, rebuilt as **rc16** would have
+/// left it: the slot's previous life (frames 2 and 3, CRC-valid, epoch 1) still after frame 7
+/// and a legacy minor-0 header. Returns the store and slot 0's previous life.
+pub(crate) fn legacy_recycled_ring() -> MemStore {
+    let mut eng = reopen(mem(16 << 10, 2), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 6, 64);
+    let old_life = eng.store().images()[0].clone();
+    eng.advance_compacted_index(3).unwrap();
+    commit_n(&mut eng, 7, 1, 64);
+    assert_eq!(eng.segments().last().unwrap().slot, 0);
+    let mut store = eng.into_store();
+    let img = store.image_mut(0).unwrap();
+    assert!(
+        img[2 * BLOCK..].iter().all(|&b| b == 0),
+        "cleared before reuse"
+    );
+    img[2 * BLOCK..].copy_from_slice(&old_life[2 * BLOCK..]);
+    reseal_header_byte(&mut store, 0, 5, 0);
+    store
+}
+
+/// Leftover CRC-valid frames of a recycled legacy slot's previous life carry another epoch:
+/// they never count as successors, so a torn tail in such a segment still truncates.
 #[test]
 fn stale_epoch_frames_after_a_torn_tail_are_not_successors() {
-    let mut eng = reopen(mem(16 << 10, 2), ChainBreakPolicy::Refuse).unwrap();
-    commit_n(&mut eng, 1, 6, 64); // slot 0: 1..=3, slot 1: 4..=6
-    eng.advance_compacted_index(3).unwrap();
-    commit_n(&mut eng, 7, 1, 64); // recycles slot 0: frame 7 at block 1, stale 2, 3 after it
-    let slot = eng.segments().last().unwrap().slot;
-    let mut store = eng.into_store();
-    store.image_mut(slot).unwrap()[BLOCK + FRAME_HEADER_LEN + 3] ^= 0x01;
+    let mut store = legacy_recycled_ring();
+    store.image_mut(0).unwrap()[BLOCK + FRAME_HEADER_LEN + 3] ^= 0x01;
     let mut eng = reopen_at(store, ChainBreakPolicy::Refuse, 3).unwrap();
     assert_eq!(eng.recovery().interior_damage, None);
     assert_eq!(eng.durable_index(), 6);
@@ -980,15 +1032,39 @@ fn ring_full_is_non_sticky_and_writes_nothing_until_compaction() {
     );
 }
 
+/// A recycled slot is cleared before its new header goes out, so no frame of its previous
+/// life survives behind the new epoch's frames.
 #[test]
-fn recycled_segment_fences_stale_frames() {
+fn recycled_segment_is_cleared_before_reuse() {
     let mut eng = reopen(mem(16 << 10, 2), ChainBreakPolicy::Refuse).unwrap();
     commit_n(&mut eng, 1, 6, 64); // slot 0: 1..=3, slot 1: 4..=6
     eng.advance_compacted_index(3).unwrap();
     commit_n(&mut eng, 7, 1, 64); // recycles slot 0: header + frame 7 at block 1
     let recycled_slot = eng.segments().last().unwrap().slot;
     let img = eng.store().images()[recycled_slot as usize].clone();
-    // Blocks 2 and 3 still hold CRC-valid frames (indexes 2, 3) from the previous life.
+    assert_eq!(img[5], crate::frame::MINOR_ZEROED);
+    assert!(
+        img[2 * BLOCK..].iter().all(|&b| b == 0),
+        "previous life cleared"
+    );
+    let mut eng = reopen_at(eng.into_store(), ChainBreakPolicy::Refuse, 3).unwrap();
+    assert_eq!(
+        eng.recovery().tail_stop,
+        Some(StopReason::Frame(FrameError::CleanEnd))
+    );
+    let all = collect(&mut eng, 4);
+    assert_eq!(
+        all.iter().map(|r| r.0).collect::<Vec<_>>(),
+        vec![4, 5, 6, 7]
+    );
+}
+
+/// A legacy (rc16) recycled segment still holds its previous life: the epoch fence stops the
+/// scan at the first stale frame, which is no successor.
+#[test]
+fn recycled_legacy_segment_fences_stale_frames() {
+    let store = legacy_recycled_ring();
+    let img = &store.images()[0];
     let stale = decode_frame(
         &img[2 * BLOCK..],
         Expect {
@@ -998,12 +1074,13 @@ fn recycled_segment_fences_stale_frames() {
         },
     );
     assert!(stale.is_ok(), "stale frame is still CRC-valid on media");
-    let mut eng = reopen_at(eng.into_store(), ChainBreakPolicy::Refuse, 3).unwrap();
+    let mut eng = reopen_at(store, ChainBreakPolicy::Refuse, 3).unwrap();
     let rep = *eng.recovery();
     assert_eq!(
         rep.tail_stop,
         Some(StopReason::Frame(FrameError::StaleEpoch))
     );
+    assert_eq!(rep.interior_damage, None);
     let all = collect(&mut eng, 4);
     assert_eq!(
         all.iter().map(|r| r.0).collect::<Vec<_>>(),
