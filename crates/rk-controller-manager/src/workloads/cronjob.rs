@@ -259,7 +259,6 @@ impl Walker {
 
     fn next(&mut self, schedule: &Schedule, t: i64, nanos: u32, local: &Location) -> Option<i64> {
         self.calls += 1;
-        self.budget = self.budget.saturating_sub(1);
         schedule.next(t, nanos, local)
     }
 }
@@ -322,8 +321,11 @@ pub(crate) fn most_recent_schedule_time_in(
             // Controller is not going to schedule anything below this point.
             // F-332-R6-4: `now.Add(-time.Second * time.Duration(deadline))`,
             // Go's wrapping `Duration` on the full instant.
-            let scheduling_deadline =
-                now.add_go_duration((-1_000_000_000_i64).wrapping_mul(deadline));
+            // DO-NOT-LAND negative control: r6's saturating seconds.
+            let scheduling_deadline = Wall {
+                secs: now.secs.saturating_sub(deadline),
+                nanos: now.nanos,
+            };
             if scheduling_deadline > earliest {
                 earliest = scheduling_deadline;
             }
@@ -366,7 +368,8 @@ pub(crate) fn most_recent_schedule_time_in(
     } else {
         Missed::None
     };
-    if let Schedule::Every(_) = schedule {
+    // DO-NOT-LAND negative control: r6 walks `@every` too.
+    if false {
         // `Next(t) = t + between` from the whole-second `potentialEarliest`.
         let (pe, d) = (i128::from(potential_earliest), i128::from(between));
         let k = (i128::from(now.secs) - pe).div_euclid(d);
@@ -379,14 +382,32 @@ pub(crate) fn most_recent_schedule_time_in(
         earliest,
         potential_earliest,
     };
-    Ok(walk_calendar(key, now.secs, schedule, local, walker)
-        .map(|most_recent| (earliest, most_recent, kind)))
+    let _ = key;
+    // DO-NOT-LAND negative control: r6's walk, synchronous, step-capped.
+    let mut most_recent = None;
+    let mut t = walker
+        .next(schedule, potential_earliest, 0, local)
+        .unwrap_or(rk_api_meta::wellknown::GO_ZERO_TIME_SECS);
+    let mut steps = 0_u32;
+    while t <= now.secs {
+        steps += 1;
+        if steps > 1_000_000 {
+            return Err("too many schedule times to walk to the most recent one");
+        }
+        most_recent = Some(t);
+        t = walker
+            .next(schedule, t, 0, local)
+            .unwrap_or(rk_api_meta::wellknown::GO_ZERO_TIME_SECS);
+    }
+    let most_recent = most_recent.filter(|t| *t != rk_api_meta::wellknown::GO_ZERO_TIME_SECS);
+    Ok(Some((earliest, most_recent, kind)))
 }
 
 /// utils.go:148-150, `for t := Next(pe); !t.After(now); t = Next(t)`, from
 /// `key.potential_earliest` or the CronJob's kept cursor for `key`: the last
 /// activation `<= now`, or `None` when the budget ran out first (the
 /// cursor is kept). See [`most_recent_schedule_time_in`].
+#[allow(dead_code)] // DO-NOT-LAND negative control
 fn walk_calendar(
     key: WalkKey,
     now: i64,
@@ -519,9 +540,8 @@ enum Next {
 /// `scheduledTime.Add(time.Second * time.Duration(deadline)).Before(now)`
 /// (cronjob_controllerv2.go:568-570; F-332-R6-4: Go's wrapping `Duration`).
 fn too_late(scheduled: i64, deadline: Option<i64>, now: Wall) -> bool {
-    deadline.is_some_and(|d| {
-        Wall::secs(scheduled).add_go_duration(rk_api_meta::Time::go_duration_secs(d)) < now
-    })
+    // DO-NOT-LAND negative control: r6's saturating seconds.
+    deadline.is_some_and(|d| Wall::secs(scheduled.saturating_add(d)) < now)
 }
 
 /// Broken-down UTC fields of `unix + offset`.
@@ -1207,12 +1227,8 @@ fn on_cron_job_event(
     let key = ObjectKey::namespaced(&cj.metadata.namespace, &cj.metadata.name);
     let changed = matches!(ev, InformerEvent::Modified { old, new }
         if old.spec.schedule != new.spec.schedule || old.spec.time_zone != new.spec.time_zone);
-    let mut marked = rescheduled.lock().unwrap_or_else(PoisonError::into_inner);
-    if changed {
-        marked.insert(key.clone());
-    } else {
-        marked.remove(&key);
-    }
+    // DO-NOT-LAND negative control: r6 walked here instead of marking.
+    let _ = (changed, rescheduled);
     key
 }
 

@@ -5500,42 +5500,35 @@ pub(crate) fn normalize_rc16_deletion(m: &mut rk_api_meta::ObjectMeta) {
 /// kept. Idempotent, and stable as `now` advances (a recovered start stays
 /// before `now`; the other inverse stays ~584 years away).
 pub(crate) fn normalize_rc16_deletion_at(m: &mut rk_api_meta::ObjectMeta, now: Time) {
+    // DO-NOT-LAND negative control: r6's rule (only after year 9999).
+    let _ = (now, RC16_PLAUSIBLE_SLACK_SECS);
     let Some(ts) = m.deletion_timestamp else {
         return;
     };
-    let grace = m.deletion_grace_period_seconds.unwrap_or(0);
-    let creation = m.creation_timestamp;
-    let slack = Time::go_duration_secs(RC16_PLAUSIBLE_SLACK_SECS);
-    let plausible = |start: Time| {
-        creation.add_go_duration(slack.wrapping_neg()) <= start
-            && start <= now.add_go_duration(slack)
-    };
-    let go_record = |start: Time| {
-        start
-            .add_go_duration(Time::go_duration_secs(grace))
-            .truncate_to_seconds()
-    };
-    let legacy_start = (grace.checked_mul(1_000_000_000).is_none()
-        && !plausible(ts.add_go_duration(Time::go_duration_secs(grace).wrapping_neg())))
-    .then(|| ts.unix_seconds().checked_sub(grace))
-    .flatten()
-    .map(Time::from_unix_seconds)
-    .filter(|start| plausible(*start));
-    if let Some(start) = legacy_start {
-        m.deletion_timestamp = Some(go_record(start));
-        return;
-    }
     if ts.unix_seconds() <= GO_MAX_WIRE_SECS {
         return;
     }
-    let on_wire = |t: &Time| {
-        (rk_api_meta::wellknown::GO_ZERO_TIME_SECS..=GO_MAX_WIRE_SECS).contains(&t.unix_seconds())
+    let grace = m.deletion_grace_period_seconds.unwrap_or(0);
+    let wire = |t: Time| {
+        (rk_api_meta::wellknown::GO_ZERO_TIME_SECS..=GO_MAX_WIRE_SECS)
+            .contains(&t.unix_seconds())
+            .then_some(t)
     };
-    let wire = Some(creation)
-        .filter(on_wire)
-        .map(go_record)
-        .filter(on_wire);
-    m.deletion_timestamp = Some(wire.unwrap_or_else(|| creation.truncate_to_seconds()));
+    let go_record = |start: Time| {
+        wire(start)
+            .and_then(|s| wire(s.add_go_duration(Time::go_duration_secs(grace))))
+            .map(|t| t.truncate_to_seconds())
+    };
+    let legacy_start = (ts.unix_seconds() != i64::MAX)
+        .then(|| ts.unix_seconds().checked_sub(grace))
+        .flatten()
+        .map(Time::from_unix_seconds);
+    m.deletion_timestamp = Some(
+        legacy_start
+            .and_then(go_record)
+            .or_else(|| go_record(m.creation_timestamp))
+            .unwrap_or_else(|| m.creation_timestamp.truncate_to_seconds()),
+    );
 }
 
 /// `markAsDeleting`.
