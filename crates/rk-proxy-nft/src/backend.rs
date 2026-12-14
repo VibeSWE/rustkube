@@ -1896,12 +1896,17 @@ impl NftBackend for NetlinkNftBackend {
     fn default_conntrack_cleaner(&self) -> Result<Option<Box<dyn ConntrackCleaner>>, NftError> {
         // R4 P1-3 / R5 P1-1: conntrack must target the same (pinned)
         // namespace as nf_tables; its `socket()` is bracketed like ours.
+        // RC16FC-07-R11: so is every replacement socket (R10-3) and its
+        // local route snapshot (R10-1).
         const CTX: &str = "NetlinkNftBackend: open default conntrack cleaner";
-        let cleaner = NetlinkConntrackCleaner::open_via(|| {
-            self.netns
-                .create_bracketed(CTX, Self::conntrack_socket)
-                .map_err(|err| NftError::new(err.kind(), CTX, err.to_string()))
-        })?;
+        let pin = Arc::clone(&self.netns);
+        let cleaner = NetlinkConntrackCleaner::open_via(
+            Arc::new(move || {
+                pin.create_bracketed(CTX, Self::conntrack_socket)
+                    .map_err(|err| NftError::new(err.kind(), CTX, err.to_string()))
+            }),
+            self.route_socket_opener(),
+        )?;
         Ok(Some(Box::new(cleaner)))
     }
 
