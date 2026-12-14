@@ -78,9 +78,14 @@
 #                       200 bad field refs of ~300 chars: the object fits, object + typeChecking does not): RustKube's
 #                       (obs == gen within 120 s, warning count, truncation marker) == K3s v1.37.3 with embedded etcd
 #                       (--cluster-init: etcd's 1.5 MiB request limit, like kind) doing the same; oracle missing = FAIL
-#   nv_csr_r12_status_too_large_event_once_across_restart  the same policy: resourceVersion unchanged over 60 s (no
-#                       rewrite loop) and exactly ONE Event reason=StatusTooLarge for its involvedObject UID, still exactly
-#                       one 45 s after a clean server restart (r12: idempotent by UID, generation, reason)
+#   nv_csr_r12_no_status_too_large_after_fallback [RC16FB-03-H]  the same near-limit policy: its full result is refused but a
+#                       smaller fallback (minimal incomplete result / observedGeneration only) is stored, so: observedGeneration
+#                       == generation, resourceVersion unchanged over 60 s, and NO StatusTooLarge Event before or 45 s after a
+#                       clean restart (r12 design: the Event only when the generation could not be observed at all)
+#   nv_csr_r12_status_too_large_event_once_across_restart [RC16FB-03-I]  an AT-LIMIT policy (one clean "true" validation whose
+#                       message length is binary-searched to the largest accepted create, so no status write fits, not even
+#                       observedGeneration alone): resourceVersion unchanged over 60 s (no rewrite loop), observedGeneration
+#                       absent, exactly ONE StatusTooLarge Event for its UID, still exactly one 45 s after a clean restart
 #   st_csr_r10_malformed_oid_stored_approved_never_signed  INFO since r12: upstream and rc16 refuse both variants at create,
 #                       and a direct-store writer would need a same-length re-signed request swapped inside the protobuf
 #                       value plus the rk_offline_put tool (not on this harness base): NOT_COVERED
@@ -89,7 +94,9 @@ set -Euo pipefail
 B=$1; SIDE=$2; O=$3; B16=${4:-$1}   # <rc16-bin-dir>: the writer of the stored malformed request (st case)
 mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/evidence.txt"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log" >&2; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+# audit2 ledger ids (user rule 2026-12-14; coordinator for r12): counted cases without one are [parity]; INFO lines carry none
+declare -A TAG=([nv_csr_r12_status_too_large_event_once_across_restart]="[RC16FB-03-I]" [nv_csr_r12_no_status_too_large_after_fallback]="[RC16FB-03-H]")
+case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 ev() { { echo "----- $*"; cat; } >>"$O/evidence.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 trap 'echo "$(date -u +%FT%TZ) ERR rc=$? line $LINENO: $BASH_COMMAND" >>"$O/proof.log"' ERR
@@ -1109,31 +1116,67 @@ k3s_r12_overlimit() { # upstream oracle for nv_csr_r12_vap_over_limit_matches_up
   else echo "refused ${out:0:200}" >"$K12_RES"; case_line k3s_r12_near_limit_upstream_info INFO "K3s v1.37.3 embedded etcd REFUSED the create: ${out:0:300}"; fi
   kill -TERM "$kp" 2>/dev/null; for _ in $(seq 1 20); do kill -0 "$kp" 2>/dev/null || break; sleep 1; done; kill -9 "$kp" 2>/dev/null; wait "$kp" 2>/dev/null
 }
-vap_r12_near_limit() { # prefix (nv server): over-limit vs upstream + StatusTooLarge Event once across a restart (restarts nv)
-  local P=$1 d=$R/$1/vap12 n=rk12-near out ob uid rvs rv0 e1 e2 ob2; mkdir -p "$d"; r12_near_json "$n" "$d/near.json"
+r12_atlim_json() { # name msg-bytes out -> one clean "true" validation with a <msg-bytes> message
+  python3 -Ic '
+import json, sys
+unit = "rk12 at limit 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz. "
+n = int(sys.argv[2]); msg = (unit * (n // len(unit) + 1))[:n]
+print(json.dumps({"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy", "metadata": {"name": sys.argv[1]},
+  "spec": {"failurePolicy": "Ignore", "matchConstraints": {"resourceRules": [{"apiGroups": ["apps"], "apiVersions": ["v1"],
+    "resources": ["deployments"], "operations": ["CREATE"]}]}, "validations": [{"expression": "true", "message": msg}]}}, separators=(",", ":")))' "$1" "$2" >"$3"; }
+r12_atlim_search() { # dir name -> echoes the largest accepted message length (the policy is left created at it) or "none <why>"
+  local d=$1 n=$2 lo=1400000 hi=1600000 mid out last=""
+  r12_atlim_json "$n" "$lo" "$d/at.json"; out=$(k create -f "$d/at.json" 2>&1) || { echo "none lo=$lo refused: ${out:0:160}"; return; }
+  k delete validatingadmissionpolicy "$n" --wait=true >/dev/null 2>&1
+  r12_atlim_json "$n" "$hi" "$d/at.json"
+  if k create -f "$d/at.json" >/dev/null 2>&1; then k delete validatingadmissionpolicy "$n" --wait=true >/dev/null 2>&1; echo "none hi=$hi accepted"; return; fi
+  while [ $((hi - lo)) -gt 1 ]; do mid=$(( (lo + hi) / 2 )); r12_atlim_json "$n" "$mid" "$d/at.json"
+    if out=$(k create -f "$d/at.json" 2>&1); then lo=$mid; k delete validatingadmissionpolicy "$n" --wait=true >/dev/null 2>&1
+    else hi=$mid; last=${out:0:160}; fi; done
+  r12_atlim_json "$n" "$lo" "$d/at.json"; out=$(k create -f "$d/at.json" 2>&1) || { echo "none final create at $lo refused: ${out:0:160}"; return; }
+  echo "$lo (first refused $hi: $last)"; }
+vap_r12_near_limit() { # prefix (nv server): over-limit vs upstream; no Event after a stored fallback (H); at-limit Event once across a restart (I) (restarts nv)
+  local P=$1 d=$R/$1/vap12 n=rk12-near na=rk12-atlim out ob uid uida srch rvs rv0 rvsa rva0 e1 e2 e1a e2a ob2 oba oba2; mkdir -p "$d"; r12_near_json "$n" "$d/near.json"
   out=$(k create -f "$d/near.json" 2>&1); log "$P $n ($(wc -c <"$d/near.json") B): ${out:0:200}"
-  local c1=${P}_csr_r12_vap_over_limit_matches_upstream c2=${P}_csr_r12_status_too_large_event_once_across_restart
+  local c1=${P}_csr_r12_vap_over_limit_matches_upstream c2=${P}_csr_r12_status_too_large_event_once_across_restart c3=${P}_csr_r12_no_status_too_large_after_fallback
   if ! k get validatingadmissionpolicy "$n" -o name >/dev/null 2>&1; then
     case_line "$c1" FAIL "create refused ($(wc -c <"$d/near.json") B; upstream: $(cut -c1-120 "$K12_RES")): ${out:0:240}"
-    case_line "$c2" FAIL "create refused: ${out:0:200}"; return; fi
-  ob=$(r12_observe k "$n" 120); uid=$(k get validatingadmissionpolicy "$n" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
-  local kres; kres=$(cat "$K12_RES" 2>/dev/null)
-  local mine="${ob%% *}"; local rest=${ob#* }; mine="$mine ${rest%% *}"; rest=${rest#* }; mine="$mine ${rest%% *}"
-  local theirs=""; if [ "${kres%% *}" = ok ]; then local kr=${kres#ok }; theirs="${kr%% *}"; kr=${kr#* }; theirs="$theirs ${kr%% *}"; kr=${kr#* }; theirs="$theirs ${kr%% *}"; fi
-  local w12="obs_eq/warnings/marker: RustKube [$mine] vs K3s v1.37.3 embedded etcd [${theirs:-$kres}] (full: rk $ob | k3s $kres)"
-  if [ -n "$theirs" ] && [ "$mine" = "$theirs" ]; then case_line "$c1" PASS "$w12"; else case_line "$c1" FAIL "$w12 (want identical)"; fi
-  # StatusTooLarge: rv stable over 60 s, exactly one Event before and after a clean restart
-  rv0=$(k get validatingadmissionpolicy "$n" -o 'jsonpath={.metadata.resourceVersion}' 2>/dev/null); rvs="$rv0"
-  for _ in 1 2 3 4 5 6; do sleep 10; rvs="$rvs $(k get validatingadmissionpolicy "$n" -o 'jsonpath={.metadata.resourceVersion}' 2>/dev/null)"; done
-  e1=$(r12_events k "$uid")
+    case_line "$c3" FAIL "create refused: ${out:0:200}"; n=""; fi
+  if [ -n "$n" ]; then
+    ob=$(r12_observe k "$n" 120); uid=$(k get validatingadmissionpolicy "$n" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
+    local kres; kres=$(cat "$K12_RES" 2>/dev/null)
+    local mine="${ob%% *}"; local rest=${ob#* }; mine="$mine ${rest%% *}"; rest=${rest#* }; mine="$mine ${rest%% *}"
+    local theirs=""; if [ "${kres%% *}" = ok ]; then local kr=${kres#ok }; theirs="${kr%% *}"; kr=${kr#* }; theirs="$theirs ${kr%% *}"; kr=${kr#* }; theirs="$theirs ${kr%% *}"; fi
+    local w12="obs_eq/warnings/marker: RustKube [$mine] vs K3s v1.37.3 embedded etcd [${theirs:-$kres}] (full: rk $ob | k3s $kres)"
+    if [ -n "$theirs" ] && [ "$mine" = "$theirs" ]; then case_line "$c1" PASS "$w12"; else case_line "$c1" FAIL "$w12 (want identical)"; fi
+  fi
+  # the at-limit policy (I): largest accepted create, so not even observedGeneration alone can be stored
+  srch=$(r12_atlim_search "$d" "$na"); log "$P $na search: $srch"
+  if [ "${srch%% *}" = none ]; then case_line "${c2}_info" INFO "NOT_COVERED: at-limit policy not built: $srch"; na=""
+  else uida=$(k get validatingadmissionpolicy "$na" -o 'jsonpath={.metadata.uid}' 2>/dev/null); sleep 20; fi
+  # rv over 60 s for both, Events before and 45 s after a clean restart
+  [ -n "$n" ] && { rv0=$(k get validatingadmissionpolicy "$n" -o 'jsonpath={.metadata.resourceVersion}' 2>/dev/null); rvs="$rv0"; }
+  [ -n "$na" ] && { rva0=$(k get validatingadmissionpolicy "$na" -o 'jsonpath={.metadata.resourceVersion}' 2>/dev/null); rvsa="$rva0"; }
+  for _ in 1 2 3 4 5 6; do sleep 10
+    [ -n "$n" ] && rvs="$rvs $(k get validatingadmissionpolicy "$n" -o 'jsonpath={.metadata.resourceVersion}' 2>/dev/null)"
+    [ -n "$na" ] && rvsa="$rvsa $(k get validatingadmissionpolicy "$na" -o 'jsonpath={.metadata.resourceVersion}' 2>/dev/null)"; done
+  [ -n "$n" ] && e1=$(r12_events k "$uid"); [ -n "$na" ] && { e1a=$(r12_events k "$uida"); oba=$(k get validatingadmissionpolicy "$na" -o 'jsonpath={.metadata.generation}/{.status.observedGeneration}' 2>/dev/null); }
   kill -TERM "$NV_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$NV_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$NV_PID" 2>/dev/null; wait "$NV_PID" 2>/dev/null
   nv_start
-  if wait_ready "$KC" "$NV_PID"; then sleep 45; e2=$(r12_events k "$uid"); ob2=$(r12_observe k "$n" 5)
-  else e2="? ? (server not ready after the restart)"; ob2="-"; fi
-  local stable=yes; for r in $rvs; do [ "$r" = "$rv0" ] || stable=no; done
-  w12="policy uid ${uid:0:8}: resourceVersion over 60 s [$rvs] stable=$stable; StatusTooLarge Event objects/sum(count) before the restart: $e1, 45 s after a clean restart: $e2; after the restart: $ob2"
-  if [ -n "$rv0" ] && [ "$stable" = yes ] && [ "${e1%% *}" = 1 ] && [ "${e2%% *}" = 1 ]; then case_line "$c2" PASS "$w12"
-  else case_line "$c2" FAIL "$w12 (want rv stable and exactly one StatusTooLarge Event before and after the restart)"; fi
+  if wait_ready "$KC" "$NV_PID"; then sleep 45
+    [ -n "$n" ] && { e2=$(r12_events k "$uid"); ob2=$(r12_observe k "$n" 5); }
+    [ -n "$na" ] && { e2a=$(r12_events k "$uida"); oba2=$(k get validatingadmissionpolicy "$na" -o 'jsonpath={.metadata.generation}/{.status.observedGeneration}' 2>/dev/null); }
+  else e2="? ? (server not ready after the restart)"; e2a=$e2; ob2="-"; oba2="-"; fi
+  local stable r
+  if [ -n "$n" ]; then stable=yes; for r in $rvs; do [ "$r" = "$rv0" ] || stable=no; done
+    w12="near-limit policy uid ${uid:0:8}: observe $ob; resourceVersion over 60 s [$rvs] stable=$stable; StatusTooLarge Event objects/sum(count) before the restart: $e1, 45 s after a clean restart: $e2; after the restart: $ob2"
+    local og oo; read -r _ _ _ _ og oo _ <<<"$ob"
+    if [ -n "$og" ] && [ "$og" = "$oo" ] && [ -n "$rv0" ] && [ "$stable" = yes ] && [ "${e1%% *}" = 0 ] && [ "${e2%% *}" = 0 ]; then case_line "$c3" PASS "$w12"
+    else case_line "$c3" FAIL "$w12 (want observedGeneration == generation, rv stable and NO StatusTooLarge Event before or after the restart)"; fi; fi
+  if [ -n "$na" ]; then stable=yes; for r in $rvsa; do [ "$r" = "$rva0" ] || stable=no; done
+    w12="at-limit policy uid ${uida:0:8} (message bytes $srch): generation/observedGeneration $oba -> $oba2 after the restart; resourceVersion over 60 s [$rvsa] stable=$stable; StatusTooLarge Event objects/sum(count) before the restart: $e1a, 45 s after a clean restart: $e2a"
+    if [ -n "$rva0" ] && [ "$stable" = yes ] && [ "${oba#*/}" = "" ] && [ "${e1a%% *}" = 1 ] && [ "${e2a%% *}" = 1 ]; then case_line "$c2" PASS "$w12"
+    else case_line "$c2" FAIL "$w12 (want rv stable, observedGeneration absent, exactly one StatusTooLarge Event before and after the restart)"; fi; fi
 }
 go_oracle_build
 
@@ -1187,7 +1230,7 @@ else
     r9_csr_malformed_postalcode_match_go r9_csr_malformed_ou_match_go r9_csr_malformed_postalcode_and_ou_match_go r9_vap_bigcrd_controller_responsive \
     csr_r9_malformed_new_csr_422 csr_r9_numericstring_cn_o_signs csr_r9_vap_over_budget_deterministic_warning_others_reconcile \
     csr_r10_malformed_oid_or_high_tag_next_to_valid_cn csr_r10_gt_frac5z_accepted_signed_cn_only csr_r10_gt_frac50z_422_not_stored csr_r10_vap_huge_gvr_product_incomplete_warning csr_r10_vap_many_typed_diagnostics_size_limit \
-    csr_r11_vap_big_message_clean_status_observed csr_r12_vap_over_limit_matches_upstream csr_r12_status_too_large_event_once_across_restart; do
+    csr_r11_vap_big_message_clean_status_observed csr_r12_vap_over_limit_matches_upstream csr_r12_status_too_large_event_once_across_restart csr_r12_no_status_too_large_after_fallback; do
     case_line "nv_$c" FAIL "harness: nv server never ready"; done
 fi
 kill -TERM "$NV_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$NV_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$NV_PID" 2>/dev/null; wait "$NV_PID" 2>/dev/null

@@ -8,7 +8,7 @@
 name: csr-vap-proof
 on:
   push:
-    branches: ["t3/csr-vap-proof-gha", "t3/csr-vap-proof-gha-r8", "t3/csr-vap-proof-gha-r9", "t3/csr-vap-proof-gha-r10", "t3/csr-vap-proof-gha-r11", "t3/csr-vap-proof-gha-r12"]
+    branches: ["t3/csr-vap-proof-gha", "t3/csr-vap-proof-gha-r8", "t3/csr-vap-proof-gha-r9", "t3/csr-vap-proof-gha-r10", "t3/csr-vap-proof-gha-r11", "t3/csr-vap-proof-gha-r12", "t3/csr-vap-proof-gha-r12p"]
 permissions:
   contents: read
 concurrency:
@@ -133,7 +133,7 @@ jobs:
                   pass
               return d
           neg, pos = load(sys.argv[1]), load(sys.argv[2])
-          print("| case | neg (rc16) | pos (fix) | reading |\n|---|---|---|---|")
+          print("| case | neg (pre-fix) | pos (fix) | reading |\n|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):
               n, p = neg.get(c, "-"), pos.get(c, "-")
