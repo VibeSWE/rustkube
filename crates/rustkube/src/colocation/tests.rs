@@ -590,19 +590,67 @@ fn a_running_voter_must_show_no_node() {
         ..UnitState::default()
     };
     let mut h = Fake::default_host();
-    voter_runs_no_node(&u, &h).unwrap();
+    voter_runs_no_node(&u, None, &h).unwrap();
     h.files.insert(
         pb("/sys/fs/cgroup/rustkube/cgroup.events"),
         "populated 1\nfrozen 0\n".to_owned(),
     );
     assert!(
-        voter_runs_no_node(&u, &h)
+        voter_runs_no_node(&u, None, &h)
             .unwrap_err()
             .contains("node of its own")
     );
     h.files.clear();
     h.metas.insert(pb(VOTER_RUNTIME_SOCKET), Meta::default());
-    assert!(voter_runs_no_node(&u, &h).is_err());
+    assert!(voter_runs_no_node(&u, None, &h).is_err());
+}
+
+/// An rc16-layout `rustkube-agent-rt` (its socket under /run/rustkube) is
+/// named, with how to stop it, instead of blaming the voter; a runtime on
+/// the agent's own paths leaves the voter's refusal as it is.
+#[test]
+fn an_rc16_layout_runtime_is_named_with_the_stop_command() {
+    let u = UnitState {
+        name: "rustkube.service".to_owned(),
+        active: true,
+        ..UnitState::default()
+    };
+    let unit_file = pb("/etc/systemd/system/rustkube-agent-rt.service");
+    let rt = UnitState {
+        name: "rustkube-agent-rt.service".to_owned(),
+        active: true,
+        fragment: Some(unit_file.clone()),
+        ..UnitState::default()
+    };
+    let exec = |run_dir: &str| {
+        format!(
+            "[Service]\nExecStart=/usr/local/bin/rustkube __anchor --socket x -- \
+             /usr/local/bin/rustkube __rt --anchor rustkube-agent-rt --run-dir {run_dir} \
+             --launch /usr/local/bin/rustkube --log-root /var/lib/rustkube-agent/logs \
+             --volume-root /var/lib/rustkube-agent/kubelet/pods --cgroup-parent \
+             {AGENT_CGROUP_PARENT}\n"
+        )
+    };
+    let mut h = Fake::default_host();
+    h.metas.insert(pb(VOTER_RUNTIME_SOCKET), Meta::default());
+    h.files.insert(unit_file.clone(), exec(VOTER_RUN_DIR));
+    let e = voter_runs_no_node(&u, Some(&rt), &h).unwrap_err();
+    assert!(
+        e.contains("an rc16-layout runtime (rustkube-agent-rt) is running")
+            && e.contains("stop it with `systemctl stop rustkube-agent-rt`")
+            && e.contains("and re-run")
+            && !e.contains("disable-agent"),
+        "{e}"
+    );
+    h.files.insert(unit_file, exec(AGENT_RUN_DIR));
+    let e = voter_runs_no_node(&u, Some(&rt), &h).unwrap_err();
+    assert!(e.contains("node of its own"), "{e}");
+    let stopped = UnitState {
+        active: false,
+        ..rt
+    };
+    let e = voter_runs_no_node(&u, Some(&stopped), &h).unwrap_err();
+    assert!(e.contains("node of its own"), "{e}");
 }
 
 /// R3-6: the running runtime's settings, from its real argv, must match.
