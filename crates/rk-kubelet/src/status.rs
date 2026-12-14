@@ -244,7 +244,13 @@ fn reconcile(pod: &v1::Pod, input: &PodStatusInput, terminal: bool) -> Reconcile
     let mut init: Vec<v1::ContainerStatus> = input
         .init
         .iter()
-        .map(|v| init_container_status(v, "PodInitializing", Previous::init(pod, v)))
+        .map(|v| {
+            let prev = Previous {
+                terminating: input.terminating,
+                ..Previous::init(pod, v)
+            };
+            init_container_status(v, "PodInitializing", prev)
+        })
         .collect();
     // Upstream `HasAnyRegularContainerCreated` (`kuberuntime_container.go`):
     // the runtime has a created, running or exited regular container.
@@ -290,7 +296,13 @@ fn reconcile(pod: &v1::Pod, input: &PodStatusInput, terminal: bool) -> Reconcile
     let app = input
         .app
         .iter()
-        .map(|v| container_status(v, app_default, Previous::app(pod, v)))
+        .map(|v| {
+            let prev = Previous {
+                terminating: input.terminating,
+                ..Previous::app(pod, v)
+            };
+            container_status(v, app_default, prev)
+        })
         .collect();
     Reconciled {
         init,
@@ -499,6 +511,8 @@ pub const MESSAGE_UNKNOWN_WAS_RUNNING: &str =
 struct Previous<'a> {
     old: Option<&'a v1::ContainerStatus>,
     deleting: bool,
+    /// The pod is terminating: no restart is owed any more (F-330 r3).
+    terminating: bool,
 }
 
 impl<'a> Previous<'a> {
@@ -506,6 +520,7 @@ impl<'a> Previous<'a> {
         Self {
             old: list.iter().find(|s| s.name == v.spec.name),
             deleting: pod.metadata.deletion_timestamp.is_some(),
+            terminating: false,
         }
     }
 
@@ -664,7 +679,18 @@ fn container_status_inner(
                     st.resources = v.resources.clone().map(Box::new);
                 }
                 ContainerRunState::Exited => {
-                    if let Some((r, m)) = &v.waiting {
+                    // F-330 r3 (R2-2): an owed kubelet-initiated replacement
+                    // (spec change) is reported pending, never as a final
+                    // exit — the published status itself keeps the obligation
+                    // (adoption restores it from a non-`terminated` report),
+                    // across any number of kubelet restarts until the
+                    // replacement started. A terminating pod owes no restart:
+                    // its exit is final.
+                    let pending = v.waiting.clone().or_else(|| {
+                        (v.restart_pending && !prev.terminating)
+                            .then(|| ("ContainerCreating".to_owned(), String::new()))
+                    });
+                    if let Some((r, m)) = &pending {
                         // Restart pending (back-off): Waiting + lastState = this exit.
                         st.state = waiting_state(r, m);
                         st.last_state = v1::ContainerState {

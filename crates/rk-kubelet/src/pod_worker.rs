@@ -2021,6 +2021,12 @@ impl<E: KubeletEnv> Worker<E> {
         mode: KillMode,
         sandbox_host_network: Option<bool>,
     ) -> bool {
+        // F-330 r3 (R2-3): initialization evidence belongs to the sandbox
+        // that supplied it; a replacement sandbox starts from the first init
+        // container (upstream `kuberuntime_manager.go:1358-1363`), whatever
+        // path released the old one.
+        self.st.initialized = false;
+        self.st.init_progress = 0;
         let rt = Arc::clone(&self.sh.deps.runtime);
         let pod = Arc::clone(&self.pod);
         let host = self.probe_host();
@@ -3314,6 +3320,21 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.adopted = true;
         let pod = Arc::clone(&self.pod);
         let reported = reported_by_id(&pod);
+        // F-330 r3 (R2-3): initialization is restored only here — from the
+        // inventory of the sandbox this sync adopted (or just created),
+        // never from an observation made before the sandbox was decided.
+        if app_containers(&pod)
+            .iter()
+            .any(|c| groups.contains_key(&c.name))
+        {
+            self.st.initialized = true;
+            self.st.init_progress = pod.spec.init_containers.len();
+        } else {
+            self.st.init_progress = self
+                .st
+                .init_progress
+                .max(observed_init_progress(&pod, groups));
+        }
         let now_ns = system_time_ns(self.sh.deps.clock.now());
         for inc in groups.values() {
             let Some(cur) = inc.current.as_ref() else {
@@ -3356,7 +3377,7 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// F-330: the part of adoption read from the last API status — the image
     /// each current incarnation was created from, owed spec-change
-    /// restarts, image IDs and initialization — captured ONCE, from the
+    /// restarts and image IDs — captured ONCE, from the
     /// observation behind this worker's first status write, i.e. before it
     /// publishes anything that could replace that evidence. Nothing is
     /// started, stopped or probed (only a stale resize-restart checkpoint is
@@ -3368,18 +3389,6 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.evidence_captured = true;
         let pod = Arc::clone(&self.pod);
         let reported = reported_by_id(&pod);
-        if app_containers(&pod)
-            .iter()
-            .any(|c| groups.contains_key(&c.name))
-        {
-            self.st.initialized = true;
-            self.st.init_progress = pod.spec.init_containers.len();
-        } else {
-            self.st.init_progress = self
-                .st
-                .init_progress
-                .max(observed_init_progress(&pod, groups));
-        }
         for inc in groups.values() {
             let Some(cur) = inc.current.as_ref() else {
                 continue;
@@ -5609,8 +5618,19 @@ impl<E: KubeletEnv> Worker<E> {
         let Some(rec) = crate::termination::SourceRecord::parse(&raw) else {
             return TermSource::Unknown("malformed termination-message source record".to_owned());
         };
-        let Some(pv) = self.st.volumes.as_ref() else {
-            return TermSource::Unknown("pod volumes are not set up yet".to_owned());
+        let recorded;
+        let pv = match self.st.volumes.as_ref() {
+            Some(pv) => pv,
+            None => match self.recorded_volume_root(&rec.volume).await {
+                Ok(Some(pv)) => {
+                    recorded = pv;
+                    &recorded
+                }
+                Ok(None) => {
+                    return TermSource::Unknown("pod volumes are not set up yet".to_owned());
+                }
+                Err(e) => return TermSource::Unknown(e.detail().to_owned()),
+            },
         };
         let only = v1::Container {
             volume_mounts: vec![v1::VolumeMount {
@@ -5642,6 +5662,40 @@ impl<E: KubeletEnv> Worker<E> {
             },
             Err(e) => TermSource::Unknown(e.detail().to_owned()),
         }
+    }
+
+    /// F-330 r3 (R2-6, upstream reads the observed mount,
+    /// `kuberuntime_container.go:552-565`): before (or without) a new volume
+    /// setup, the already-materialised root of `volume`, pinned read-only
+    /// ([`VolumeManager::existing_volume_root`]) — the recorded `subPath`
+    /// and inode identity are then checked against it exactly as for a set
+    /// up volume. `Ok(None)` when it cannot be found.
+    async fn recorded_volume_root(&self, volume: &str) -> Result<Option<PodVolumes>> {
+        let host_path = self
+            .pod
+            .spec
+            .volumes
+            .iter()
+            .find(|v| v.name == volume)
+            .and_then(|v| v.volume_source.host_path.as_ref())
+            .map(|h| h.path.clone());
+        let is_host_path = host_path.is_some();
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let (uid, name) = (self.uid.clone(), volume.to_owned());
+        let root = tokio::task::spawn_blocking(move || {
+            vols.existing_volume_root(&uid, &name, host_path.as_deref())
+        })
+        .await
+        .map_err(|e| err(ErrorKind::Volume, format!("volume root task: {e}")))??;
+        Ok(root.map(|(path, handle)| {
+            let mut pv = PodVolumes::default();
+            pv.paths.insert(volume.to_owned(), path);
+            pv.handles.insert(volume.to_owned(), handle);
+            if is_host_path {
+                pv.host_paths.insert(volume.to_owned());
+            }
+            pv
+        }))
     }
 
     /// [`Self::set_status`] from a fresh read-only runtime observation (each
