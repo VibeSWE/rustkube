@@ -24,7 +24,8 @@
 //!   clients) whose built-in driver failed to open or is disabled, which
 //!   never advertise it; a worker whose built-in driver is ready publishes
 //!   and heals its entry itself on a `--disable-agent` control plane
-//!   (RC16FC-01-A / RC16FC-01-B).
+//!   (RC16FC-01-A / RC16FC-01-B); restarted disabled or failed, the entry
+//!   is removed from the same persisted `CSINode` (RC16FC-01-B-R3-1).
 //!
 //! Conflict / outage / `413` / immutable-change fault injection lives in the
 //! crate's own `csi_node_sync::server_tests` (the sync constructor that
@@ -137,10 +138,24 @@ async fn start_server(data: &Path) -> (ServerHandle, RemoteClient, CSINodeDriver
 /// with joined workers runs: the Node authorizer then serves every
 /// `system:node:<name>`, not only the server's own node).
 async fn start_server_with(data: &Path, join: bool) -> (ServerHandle, RemoteClient, CSINodeDriver) {
+    let (handle, remote) = Box::pin(boot_server(data, join, true)).await;
+    let r = &remote;
+    let builtin = eventually("CSINode lists the built-in driver", move || async move {
+        csi_node(r).await.and_then(|c| find(&c, BUILTIN))
+    })
+    .await;
+    assert_eq!(builtin.node_id, NODE);
+    (handle, remote, builtin)
+}
+
+/// Boots the server (agent join when `join`, the built-in driver and its
+/// provisioner only when `local_csi`) and waits for its Node.
+async fn boot_server(data: &Path, join: bool, local_csi: bool) -> (ServerHandle, RemoteClient) {
     let mut cfg = ServerConfig::for_tests(data);
     if join {
         cfg.agent_join = Some(AgentJoin::default());
     }
+    cfg.local_csi = local_csi;
     cfg.storage = StorageMode::Ephemeral;
     cfg.node_name = NODE.to_owned();
     cfg.enable_controllers = true;
@@ -148,12 +163,39 @@ async fn start_server_with(data: &Path, join: bool) -> (ServerHandle, RemoteClie
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
     let r = &remote;
     eventually("Node registered", move || node(r)).await;
-    let builtin = eventually("CSINode lists the built-in driver", move || async move {
-        csi_node(r).await.and_then(|c| find(&c, BUILTIN))
-    })
-    .await;
-    assert_eq!(builtin.node_id, NODE);
-    (handle, remote, builtin)
+    (handle, remote)
+}
+
+/// Creates `CSINode/<name>` (as an admin) listing `drivers`: what a ready
+/// earlier boot left behind.
+async fn admin_create_csi_node(r: &RemoteClient, name: &str, drivers: Vec<CSINodeDriver>) {
+    let obj = CSINode {
+        type_meta: rk_api_meta::TypeMeta {
+            api_version: "storage.k8s.io/v1".to_owned(),
+            kind: "CSINode".to_owned(),
+        },
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: rk_api_storage::CSINodeSpec {
+            drivers: Some(drivers),
+        },
+        ..CSINode::default()
+    };
+    r.create_typed(&admin(), &Kube::new(obj), &CreateOptions::default())
+        .await
+        .expect("create the CSINode");
+}
+
+/// The built-in driver's canonical entry on `node`.
+fn builtin_entry(node: &str) -> CSINodeDriver {
+    CSINodeDriver {
+        name: BUILTIN.to_owned(),
+        node_id: node.to_owned(),
+        topology_keys: None,
+        allocatable: None,
+    }
 }
 
 /// A third-party driver installed on the node: its CSI socket plus a stock
@@ -450,11 +492,13 @@ async fn external_csi_drivers_publish_without_the_builtin_driver() {
     const KEY: &str = "topology.hostpath.csi/node";
     let dir = TempDir::new().unwrap();
     let data = dir.path().to_path_buf();
-    let (handle, remote, _) = Box::pin(start_server_with(&data, true)).await;
+    let (handle, remote) = Box::pin(boot_server(&data, true, false)).await;
     let r = &remote;
     let plugins = data.join("plugins");
 
-    // 1. The server's kubelet with --no-local-csi.
+    // 1. The server's kubelet with --no-local-csi, after a ready boot that
+    //    advertised the built-in driver (RC16FC-01-B-R3-1).
+    Box::pin(admin_create_csi_node(r, NODE, vec![builtin_entry(NODE)])).await;
     let kubelet_root = data.join("server-kubelet");
     let (_host, csi) =
         node_csi_host_synced(&LocalCsi::Disabled, &kubelet_root, NODE, handle.loopback());
@@ -464,6 +508,11 @@ async fn external_csi_drivers_publish_without_the_builtin_driver() {
     let mut p = install_plugin(&plugins.join("srv"), &reg_dir, DRV, NODE, 0, &[(KEY, NODE)]);
     let st = p.status().await;
     assert!(st.plugin_registered, "{st:?}");
+    eventually(
+        "the disabled built-in driver is unadvertised",
+        move || async move { csi_node(r).await.filter(|c| names(c) == set(&[DRV])) },
+    )
+    .await;
     let n = node(r).await.unwrap();
     assert_eq!(label(&n, KEY).as_deref(), Some(NODE), "topology label");
     assert_eq!(node_ids(&n).get(DRV).map(String::as_str), Some(NODE));
@@ -639,5 +688,77 @@ async fn joined_worker_publishes_and_heals_its_builtin_driver_entry() {
 
     drop(p.reg.take());
     csi.shutdown();
+    handle.shutdown().await.unwrap();
+}
+
+/// RC16FC-01-B-R3-1: the same joined worker restarted with its built-in
+/// driver ready, disabled (`--no-local-csi`), ready again, failed to open
+/// (an existing K3s root) and ready again, over the SAME persisted `Node`
+/// and `CSINode`, with an external plugin registered throughout: the
+/// built-in entry is listed exactly while the driver is ready (a stale
+/// advertisement never survives a restart); the external entry and its
+/// nodeid stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_reconciles_its_builtin_entry_across_restarts() {
+    const DRV: &str = "hostpath.csi.k8s.io";
+    const WORKER: &str = "csi-restarting-worker";
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().to_path_buf();
+    let (handle, remote, _) = Box::pin(start_server_with(&data.join("server"), true)).await;
+    let r = &remote;
+    let agent_data = data.join("agent");
+    let kubelet_root = agent_data.join("kubelet");
+    let ready = LocalCsi::open_node(&agent_data, WORKER, false, &agent_data.join("no-k3s"));
+    assert!(ready.driver().is_some(), "{ready:?}");
+    let failed = LocalCsi::Failed(Arc::from("K3s local-path storage exists"));
+    let node_client = Box::pin(join_worker(&handle, &remote, WORKER)).await;
+    // Installed before the first boot (its socket is found by every boot's
+    // initial scan).
+    let reg_dir = plugins_registry_dir(&kubelet_root);
+    std::fs::create_dir_all(&reg_dir).unwrap();
+    let _plugin = install_plugin(&data.join("plugins"), &reg_dir, DRV, WORKER, 0, &[]);
+    let boots = [
+        ready.clone(),
+        LocalCsi::Disabled,
+        ready.clone(),
+        failed,
+        ready,
+    ];
+    for (boot, local) in boots.into_iter().enumerate() {
+        let advertised = local.driver().is_some();
+        let (host, csi) =
+            node_csi_host_node_client(&local, &kubelet_root, WORKER, node_client.clone());
+        let csi = csi.expect("the worker's node CSI stack");
+        let want = if advertised {
+            set(&[BUILTIN, DRV])
+        } else {
+            set(&[DRV])
+        };
+        let want_ref = &want;
+        let c = eventually(
+            "the worker's CSINode follows its built-in driver",
+            move || async move {
+                csi_node_named(r, WORKER)
+                    .await
+                    .filter(|c| names(c) == *want_ref)
+            },
+        )
+        .await;
+        if advertised {
+            assert_eq!(
+                find(&c, BUILTIN),
+                Some(builtin_entry(WORKER)),
+                "boot {boot}"
+            );
+        }
+        let n = node_named(r, WORKER).await.unwrap();
+        assert_eq!(
+            node_ids(&n).get(DRV).map(String::as_str),
+            Some(WORKER),
+            "boot {boot}"
+        );
+        csi.shutdown();
+        drop((host, csi, local));
+    }
     handle.shutdown().await.unwrap();
 }
