@@ -43,7 +43,7 @@ use rk_csi_node::csi::{
     CapacityRange, NodeExpandVolumeRequest, NodePublishVolumeRequest, NodeStageVolumeRequest,
     NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest,
 };
-use rk_csi_node::{Code, NodeCapabilities};
+use rk_csi_node::{Code, NodeCapabilities, Status};
 use tokio::sync::{Notify, watch};
 use tokio::task::AbortHandle;
 
@@ -59,8 +59,8 @@ use crate::state::{
     DesiredStateOfWorld, GlobalMountState, PodMountState, VolumeStatus,
 };
 use crate::types::{
-    CsiVolumeSpec, MountState, NodeExpansion, PodUid, PodVolumes, UniqueVolumeName, VolumePlugin,
-    VolumeSpec,
+    CsiVolumeSpec, FsGroupPolicy, MountState, NodeExpansion, PodUid, PodVolumes, UniqueVolumeName,
+    VolumePlugin, VolumeSpec,
 };
 
 /// Volume manager configuration.
@@ -947,15 +947,14 @@ async fn stage<B: VolumeBackend>(
         secrets: spec.stage_secrets.clone(),
         volume_context: spec.volume_attributes.clone(),
     };
+    let secret_bearing = !req.secrets.is_empty();
     shared
         .backend
         .node_stage_volume(&spec.driver, req)
         .await
         .map_err(|s| {
-            Error::csi(
-                "NodeStageVolume",
-                scrub_csi_status(s, &spec.stage_secrets, None),
-            )
+            let s = scrub_csi_status(s, &spec.stage_secrets, None);
+            csi_op_error("NodeStageVolume", s, secret_bearing)
         })?;
     let dir = shared
         .paths
@@ -1621,15 +1620,15 @@ async fn publish_csi<B: VolumeBackend>(
         volume_context,
     };
     let token_val = spec.publish_attributes.get(TOKENS_ATTR).map(String::as_str);
+    // Projected tokens in the volume context are credentials too.
+    let secret_bearing = !req.secrets.is_empty() || token_val.is_some();
     shared
         .backend
         .node_publish_volume(&spec.driver, req)
         .await
         .map_err(|s| {
-            Error::csi(
-                "NodePublishVolume",
-                scrub_csi_status(s, &spec.publish_secrets, token_val),
-            )
+            let s = scrub_csi_status(s, &spec.publish_secrets, token_val);
+            csi_op_error("NodePublishVolume", s, secret_bearing)
         })?;
     // Local post-publish setup, then the completion record: a crash in
     // between leaves a `pending` journal that reconstruction re-runs.
@@ -1637,16 +1636,58 @@ async fn publish_csi<B: VolumeBackend>(
     let dir = shared
         .paths
         .pod_volume_dir(pod, VolumePlugin::Csi, &mount.dir_name);
-    let fs_group = spec.local_fs_group(mount.fs_group, mount_group);
+    let mut fs_group = spec.local_fs_group(mount.fs_group, mount_group);
+    let first_mount_only = spec.fs_group_policy == FsGroupPolicy::LocalVolume;
+    if first_mount_only && fs_group.is_some() && live_co_publisher(shared, spec, pod) {
+        fs_group = None;
+    }
     let read_only = spec.read_only;
     let policy = mount.fs_group_change_policy;
+    let (driver, handle) = (spec.driver.clone(), spec.volume_handle.clone());
+    let (me, my_dir) = (pod.clone(), mount.dir_name.clone());
     blocking(move || {
         if let Some(gid) = fs_group {
-            fsops::apply_fs_group_to_target(&s.root, &s.paths, &target, gid, read_only, policy)?;
+            // Upstream `local`: ownership only on the first mount. The
+            // actor serializes this volume's operations, so no other
+            // publication of it can appear between this check and the walk.
+            let shared_now = first_mount_only
+                && fsops::other_csi_publications(&s.paths, &driver, &handle, &me, &my_dir);
+            if !shared_now {
+                fsops::apply_fs_group_to_target(
+                    &s.root, &s.paths, &target, gid, read_only, policy,
+                )?;
+            }
         }
         fsops::set_journal_state(&dir, JournalState::Complete)
     })
     .await
+}
+
+/// [`Error::csi`], or [`Error::csi_redacted`] when the request carried node
+/// secrets (the driver's message may echo one).
+#[cold]
+#[inline(never)]
+fn csi_op_error(op: &str, status: Status, secret_bearing: bool) -> Error {
+    if secret_bearing {
+        Error::csi_redacted(op, &status)
+    } else {
+        Error::csi(op, status)
+    }
+}
+
+/// Whether a pod other than `pod` holds a publication of `spec`'s volume
+/// in the actual state of the world (any state: a publication that is
+/// still being set up or torn down shares the backing tree too).
+fn live_co_publisher<B: VolumeBackend>(
+    shared: &Shared<B>,
+    spec: &CsiVolumeSpec,
+    pod: &PodUid,
+) -> bool {
+    let key = UniqueVolumeName::csi(&spec.driver, &spec.volume_handle);
+    let st = shared.lock();
+    st.asw.volume(&key).is_some_and(|v| {
+        v.pods.keys().any(|p| p != pod) || v.duplicates.keys().any(|(p, _)| p != pod)
+    })
 }
 
 async fn unpublish_csi<B: VolumeBackend>(
