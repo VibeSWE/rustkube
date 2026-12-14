@@ -57,10 +57,10 @@ pub use backend::{
 pub use conntrack::{
     ConntrackCleaner, CtEntry, CtTuple, FakeConntrackCleaner, IPCTNL_MSG_CT_DELETE,
     IPCTNL_MSG_CT_GET, IPCTNL_MSG_CT_NEW, LocalRouteEntry, LocalRouteTable, NFNL_SUBSYS_CTNETLINK,
-    NetlinkConntrackCleaner, UdpRevalidation, UdpStaleFilter, ct_msg_type,
-    discover_local_route_prefixes, discover_local_route_table, encode_ct_delete_request,
-    encode_ct_dump_request, parse_ct_dump_datagram, parse_rtm_getroute_datagram,
-    parse_rtm_getroute_entries_datagram, parse_rtm_getroute_table_datagram,
+    NetlinkConntrackCleaner, UdpStaleFilter, ct_msg_type, discover_local_route_prefixes,
+    discover_local_route_table, encode_ct_delete_request, encode_ct_dump_request,
+    parse_ct_dump_datagram, parse_rtm_getroute_datagram, parse_rtm_getroute_entries_datagram,
+    parse_rtm_getroute_table_datagram,
 };
 pub use dispatch::{
     BackendAddr, Dispatch, DropReason, LocalAddrs, NodePortGuard, Outcome, Packet, UdpScope,
