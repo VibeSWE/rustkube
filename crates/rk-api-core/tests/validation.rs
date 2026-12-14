@@ -5345,3 +5345,389 @@ mod pod_subresources {
         }
     }
 }
+
+mod pvc_and_signer {
+    use std::collections::BTreeMap;
+
+    use super::{T, assert_only, assert_valid};
+    use rk_api_core::core_v1::{
+        PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimStatus,
+        TypedLocalObjectReference, TypedObjectReference, VolumeResourceRequirements,
+    };
+    use rk_api_core::validation::{
+        prepare_pvc_spec_for_create, validate_persistent_volume_claim,
+        validate_persistent_volume_claim_spec, validate_persistent_volume_claim_update,
+        validate_signer_name,
+    };
+    use rk_api_meta::validation::FieldPath;
+    use rk_api_meta::{LabelSelector, LabelSelectorRequirement, ObjectMeta, Quantity};
+
+    fn valid_pvc() -> PersistentVolumeClaim {
+        let mut reqs = BTreeMap::new();
+        reqs.insert(
+            "storage".to_owned(),
+            Quantity::parse("1Gi").expect("valid storage quantity"),
+        );
+        PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                name: "claim-1".to_owned(),
+                namespace: "default".to_owned(),
+                resource_version: "1".to_owned(),
+                ..Default::default()
+            },
+            spec: PersistentVolumeClaimSpec {
+                access_modes: vec!["ReadWriteOnce".to_owned()],
+                resources: VolumeResourceRequirements {
+                    requests: Some(reqs),
+                    ..Default::default()
+                },
+                volume_mode: Some("Filesystem".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn set_storage(pvc: &mut PersistentVolumeClaim, qty: &str) {
+        pvc.spec
+            .resources
+            .requests
+            .get_or_insert_with(BTreeMap::new)
+            .insert(
+                "storage".to_owned(),
+                Quantity::parse(qty).expect("valid storage quantity"),
+            );
+    }
+
+    #[test]
+    fn pvc_create_access_modes_and_storage() {
+        let pvc = valid_pvc();
+        assert_valid(&validate_persistent_volume_claim(&pvc));
+
+        // Bogus access mode -> NotSupported on spec.accessModes.
+        let mut bogus = pvc.clone();
+        bogus.spec.access_modes = vec!["Bogus".to_owned()];
+        let errs = validate_persistent_volume_claim(&bogus);
+        assert_only(&errs, T::NotSupported, "spec.accessModes");
+        assert!(
+            errs.to_string().contains(
+                r#"supported values: "ReadOnlyMany", "ReadWriteMany", "ReadWriteOnce", "ReadWriteOncePod""#
+            ),
+            "{errs}"
+        );
+
+        // Missing access modes & missing storage -> both Required.
+        let mut empty = pvc.clone();
+        empty.spec.access_modes.clear();
+        empty.spec.resources.requests = None;
+        let errs = validate_persistent_volume_claim(&empty);
+        assert!(errs.contains(T::Required, "spec.accessModes"), "{errs}");
+        assert!(
+            errs.contains(T::Required, "spec.resources[storage]"),
+            "{errs}"
+        );
+        assert!(
+            errs.to_string()
+                .contains("at least 1 access mode is required"),
+            "{errs}"
+        );
+
+        // ReadWriteOncePod cannot combine with other access modes.
+        let mut rwop = pvc.clone();
+        rwop.spec.access_modes = vec!["ReadWriteOncePod".to_owned(), "ReadWriteOnce".to_owned()];
+        assert_only(
+            &validate_persistent_volume_claim(&rwop),
+            T::Forbidden,
+            "spec.accessModes",
+        );
+
+        // Zero and negative storage requests are Invalid at spec.resources[storage].
+        for bad_qty in ["0", "-1Gi"] {
+            let mut neg = pvc.clone();
+            set_storage(&mut neg, bad_qty);
+            let errs = validate_persistent_volume_claim(&neg);
+            assert_only(&errs, T::Invalid, "spec.resources[storage]");
+            assert!(
+                errs.to_string().contains("must be greater than zero"),
+                "{errs}"
+            );
+        }
+
+        // Invalid volumeMode, storageClassName, volumeAttributesClassName.
+        let mut bad_fields = pvc;
+        bad_fields.spec.volume_mode = Some("Raw".to_owned());
+        bad_fields.spec.storage_class_name = Some("Bad_Class".to_owned());
+        bad_fields.spec.volume_attributes_class_name = Some("Bad_Vac".to_owned());
+        let errs = validate_persistent_volume_claim(&bad_fields);
+        assert!(errs.contains(T::NotSupported, "spec.volumeMode"), "{errs}");
+        assert!(errs.contains(T::Invalid, "spec.storageClassName"), "{errs}");
+        assert!(
+            errs.contains(T::Invalid, "spec.volumeAttributesClassName"),
+            "{errs}"
+        );
+    }
+
+    #[test]
+    fn pvc_data_source_and_data_source_ref_rules() {
+        let base = valid_pvc();
+
+        // Default apiGroup requires kind PersistentVolumeClaim.
+        let mut bad_kind = base.clone();
+        bad_kind.spec.data_source = Some(Box::new(TypedLocalObjectReference {
+            api_group: None,
+            kind: "Pod".to_owned(),
+            name: "p1".to_owned(),
+        }));
+        let errs = validate_persistent_volume_claim_spec(&bad_kind.spec, &FieldPath::new("spec"));
+        assert_only(&errs, T::Invalid, "spec.dataSource");
+        assert!(
+            errs.to_string()
+                .contains("must be 'PersistentVolumeClaim' when referencing the default apiGroup"),
+            "{errs}"
+        );
+
+        // Invalid apiGroup and missing name/kind.
+        let mut bad_dsr = base.clone();
+        bad_dsr.spec.data_source_ref = Some(Box::new(TypedObjectReference {
+            api_group: Some("Bad_Group".to_owned()),
+            kind: String::new(),
+            name: String::new(),
+            namespace: Some("Bad_NS".to_owned()),
+        }));
+        let errs = validate_persistent_volume_claim_spec(&bad_dsr.spec, &FieldPath::new("spec"));
+        assert!(
+            errs.contains(T::Required, "spec.dataSourceRef.name"),
+            "{errs}"
+        );
+        assert!(
+            errs.contains(T::Required, "spec.dataSourceRef.kind"),
+            "{errs}"
+        );
+        assert!(
+            errs.contains(T::Invalid, "spec.dataSourceRef.apiGroup"),
+            "{errs}"
+        );
+        assert!(
+            errs.contains(T::Invalid, "spec.dataSourceRef.namespace"),
+            "{errs}"
+        );
+
+        // dataSource + dataSourceRef.namespace is forbidden/invalid on spec.
+        let mut cross_ns = base.clone();
+        cross_ns.spec.data_source = Some(Box::new(TypedLocalObjectReference {
+            api_group: None,
+            kind: "PersistentVolumeClaim".to_owned(),
+            name: "src".to_owned(),
+        }));
+        cross_ns.spec.data_source_ref = Some(Box::new(TypedObjectReference {
+            api_group: None,
+            kind: "PersistentVolumeClaim".to_owned(),
+            name: "src".to_owned(),
+            namespace: Some("other-ns".to_owned()),
+        }));
+        let errs = validate_persistent_volume_claim_spec(&cross_ns.spec, &FieldPath::new("spec"));
+        assert_only(&errs, T::Invalid, "spec");
+        assert!(
+            errs.to_string()
+                .contains("may not be specified when dataSourceRef.namespace is specified"),
+            "{errs}"
+        );
+
+        // Mismatched dataSource and dataSourceRef.
+        let mut mismatch = base.clone();
+        mismatch.spec.data_source = Some(Box::new(TypedLocalObjectReference {
+            api_group: None,
+            kind: "PersistentVolumeClaim".to_owned(),
+            name: "src-a".to_owned(),
+        }));
+        mismatch.spec.data_source_ref = Some(Box::new(TypedObjectReference {
+            api_group: None,
+            kind: "PersistentVolumeClaim".to_owned(),
+            name: "src-b".to_owned(),
+            namespace: None,
+        }));
+        let errs = validate_persistent_volume_claim_spec(&mismatch.spec, &FieldPath::new("spec"));
+        assert_only(&errs, T::Invalid, "spec");
+        assert!(
+            errs.to_string().contains("must match dataSourceRef"),
+            "{errs}"
+        );
+
+        // PrepareForCreate normalizes dataSource -> dataSourceRef and drops legacy non-PVC/Snapshot dataSource.
+        let mut norm = base.spec.clone();
+        norm.data_source = Some(Box::new(TypedLocalObjectReference {
+            api_group: Some("snapshot.storage.k8s.io".to_owned()),
+            kind: "VolumeSnapshot".to_owned(),
+            name: "snap-1".to_owned(),
+        }));
+        prepare_pvc_spec_for_create(&mut norm);
+        assert!(norm.data_source.is_some());
+        assert!(norm.data_source_ref.is_some());
+        assert_valid(&validate_persistent_volume_claim_spec(
+            &norm,
+            &FieldPath::new("spec"),
+        ));
+
+        let mut legacy = base.spec;
+        legacy.data_source = Some(Box::new(TypedLocalObjectReference {
+            api_group: Some("example.com".to_owned()),
+            kind: "Widget".to_owned(),
+            name: "w-1".to_owned(),
+        }));
+        prepare_pvc_spec_for_create(&mut legacy);
+        assert!(legacy.data_source.is_none());
+        assert!(legacy.data_source_ref.is_none());
+    }
+
+    #[test]
+    fn pvc_update_rules() {
+        let mut old = valid_pvc();
+        old.metadata.annotations = Some(BTreeMap::from([(
+            "volume.beta.kubernetes.io/storage-class".to_owned(),
+            "gold".to_owned(),
+        )]));
+
+        // Changing beta storage-class annotation is rejected as immutable.
+        let mut bad_ann = old.clone();
+        bad_ann
+            .metadata
+            .annotations
+            .as_mut()
+            .expect("annotations set")
+            .insert(
+                "volume.beta.kubernetes.io/storage-class".to_owned(),
+                "silver".to_owned(),
+            );
+        let errs = validate_persistent_volume_claim_update(&bad_ann, &old);
+        assert_only(
+            &errs,
+            T::Immutable,
+            "metadata.annotations.volume.beta.kubernetes.io/storage-class",
+        );
+
+        // Upgrading from beta annotation while removing the annotation is allowed.
+        let mut upgrade = old.clone();
+        upgrade.metadata.annotations = None;
+        upgrade.spec.storage_class_name = Some("gold".to_owned());
+        assert_valid(&validate_persistent_volume_claim_update(&upgrade, &old));
+
+        // Immutable volumeMode is reported at path `volumeMode` (plus `spec`).
+        let mut bad_vm = old.clone();
+        bad_vm.spec.volume_mode = Some("Block".to_owned());
+        let errs = validate_persistent_volume_claim_update(&bad_vm, &old);
+        assert!(errs.contains(T::Immutable, "volumeMode"), "{errs}");
+
+        // Bound claim: VAC removal forbidden when status.currentVolumeAttributesClassName is set.
+        let mut bound = valid_pvc();
+        bound.spec.volume_attributes_class_name = Some("fast".to_owned());
+        bound.status = PersistentVolumeClaimStatus {
+            phase: "Bound".to_owned(),
+            capacity: Some(BTreeMap::from([(
+                "storage".to_owned(),
+                Quantity::parse("1Gi").expect("valid storage quantity"),
+            )])),
+            current_volume_attributes_class_name: Some("fast".to_owned()),
+            ..Default::default()
+        };
+        let mut clear_vac = bound.clone();
+        clear_vac.spec.volume_attributes_class_name = None;
+        let errs = validate_persistent_volume_claim_update(&clear_vac, &bound);
+        assert_only(&errs, T::Forbidden, "spec.volumeAttributesClassName");
+        assert!(
+            errs.to_string().contains(
+                "update to nil is forbidden when status.currentVolumeAttributesClassName is not nil"
+            ),
+            "{errs}"
+        );
+
+        // Bound claim: shrinking above status.capacity is allowed; shrinking to/below is forbidden.
+        let mut expanded = bound.clone();
+        set_storage(&mut expanded, "3Gi");
+        let mut recover = expanded.clone();
+        set_storage(&mut recover, "2Gi");
+        assert_valid(&validate_persistent_volume_claim_update(
+            &recover, &expanded,
+        ));
+
+        let mut too_small = expanded.clone();
+        set_storage(&mut too_small, "1Gi");
+        let errs = validate_persistent_volume_claim_update(&too_small, &expanded);
+        assert_only(&errs, T::Forbidden, "spec.resources.requests.storage");
+
+        // Pre-existing invalid label value in matchExpressions stays tolerated on update.
+        let mut legacy_sel = valid_pvc();
+        legacy_sel.spec.selector = Some(Box::new(LabelSelector {
+            match_labels: None,
+            match_expressions: vec![LabelSelectorRequirement {
+                key: "app".to_owned(),
+                operator: "In".to_owned(),
+                values: vec!["bad value!".to_owned()],
+            }],
+        }));
+        assert!(
+            !validate_persistent_volume_claim(&legacy_sel).is_empty(),
+            "create must reject invalid selector label value"
+        );
+        assert_valid(&validate_persistent_volume_claim_update(
+            &legacy_sel,
+            &legacy_sel,
+        ));
+    }
+
+    #[test]
+    fn signer_name_matches_upstream_validate_signer_name() {
+        let p = FieldPath::new("spec").child("signerName");
+        assert_valid(&validate_signer_name("example.com/signer", &p));
+        assert_valid(&validate_signer_name(
+            "kubernetes.io/kube-apiserver-client",
+            &p,
+        ));
+        assert_valid(&validate_signer_name("a.b.c/ns.name-1", &p));
+
+        // Empty -> Required.
+        assert_only(
+            &validate_signer_name("", &p),
+            T::Required,
+            "spec.signerName",
+        );
+
+        // Uppercase domain with two segments -> ONLY the label error, NO spurious two-segments error.
+        let errs = validate_signer_name("Example.COM/foo", &p);
+        assert_eq!(errs.len(), 1, "{errs}");
+        assert_only(&errs, T::Invalid, "spec.signerName");
+        let s = errs.to_string();
+        assert!(s.contains(r#"validating label "Example""#), "{s}");
+        assert!(
+            !s.contains("at least two segments"),
+            "must not emit spurious two-segments error: {s}"
+        );
+
+        // Single-segment domain -> two-segments error.
+        let errs = validate_signer_name("localhost/foo", &p);
+        assert_only(&errs, T::Invalid, "spec.signerName");
+        assert!(
+            errs.to_string()
+                .contains("should be a domain with at least two segments separated by dots"),
+            "{errs}"
+        );
+
+        // Missing or multiple slashes -> format error.
+        for bad in ["example.com", "example.com/a/b"] {
+            let errs = validate_signer_name(bad, &p);
+            assert_only(&errs, T::Invalid, "spec.signerName");
+            assert!(
+                errs.to_string()
+                    .contains("must be a fully qualified domain and path of the form 'example.com/signer-name'"),
+                "{bad}: {errs}"
+            );
+        }
+
+        // Invalid path segment.
+        let errs = validate_signer_name("example.com/Bad_Path", &p);
+        assert_only(&errs, T::Invalid, "spec.signerName");
+        assert!(
+            errs.to_string().contains(r#"validating label "Bad_Path""#),
+            "{errs}"
+        );
+    }
+}
