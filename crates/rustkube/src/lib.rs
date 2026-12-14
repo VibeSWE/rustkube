@@ -271,3 +271,7 @@ pub(crate) fn usage(err: &mut dyn Write, msg: &str, text: &str) -> u8 {
     drop(writeln!(err, "rustkube: {msg}\n\n{text}"));
     EXIT_USAGE
 }
+
+// DO NOT LAND: R7-8 negative control.
+#[cfg(all(test, target_os = "linux"))]
+mod install_sh_tests;
