@@ -799,6 +799,13 @@ print("HOT" if hot else ("BACKOFF" if grows else ("FEW" if len(g) < 3 else "FLAT
 #                   FillFromRDNSequence skips non-string values -> ACCEPT, the attribute is dropped from the signed subject
 # The coordinator's spec counts 422 for every variant; where the Go oracle (goparse.go, run when the runner has Go)
 # disagrees, the case text says SPEC!=GO so the expectation can be ruled on.
+# OBSERVED (csr-hightag-oracle run 49282098698, sha-pinned K3s v1.37.3+k3s1, Go oracle go1.26.11 = K3s's own Go):
+#   value_hightag   201 created, stored request == submitted bytes; approved under kube-apiserver-client -> issued,
+#                   subject CN=alice only (DER 3010310e300c06035504031305616c696365): the high-tag O is dropped. Go ACCEPT, same.
+#   oid_nonminimal  422 "asn1: syntax error: integer is not minimally encoded" (Go REJECT, same text)
+#   oid_truncated   422 "asn1: syntax error: truncated base 128 integer" (Go REJECT, same text)
+# The verdict below still counts 422 for value_hightag pending the coordinator's ruling (upstream parity = 201 + signed
+# with the attribute dropped).
 declare -A R10_SUBJ=([oid_nonminimal]="OID:CN=13:616c696365 RAWOID:06045580040a=13:78" [oid_truncated]="OID:CN=13:616c696365 RAWOID:06025584=13:78" [value_hightag]="OID:CN=13:616c696365 OID:O=1f8100:616263")
 declare -A R10_GOEXP=([oid_nonminimal]=REJECT [oid_truncated]=REJECT [value_hightag]=ACCEPT)
 R10_VARIANTS=(oid_nonminimal oid_truncated value_hightag)
