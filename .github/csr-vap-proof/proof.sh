@@ -53,6 +53,9 @@
 #                       valid CN + a malformed attribute-type OID (non-minimal / truncated) -> 422 naming spec.request,
 #                       not stored; valid CN + a high-tag-number O value -> 201, stored byte-identical,
 #                       issued subject exactly CN=alice (the attribute dropped)
+#   nv_csr_r10_gt_frac5z_accepted_signed_cn_only / nv_csr_r10_gt_frac50z_422_not_stored  GeneralizedTime O value with
+#                       ".5Z" -> 201, byte-identical, issued CN=alice only; ".50Z" -> 422 naming spec.request, not stored
+#                       (message: nv_csr_r10_gt_frac50z_message_info); oracle run 49285956809
 #   nv_csr_r10_oid_<v>_message_info  INFO, never counted: our 422 text vs upstream's asn1 message (match|mismatch)
 #   st_csr_r10_malformed_oid_stored_approved_never_signed  the malformed-OID variants stored + approved by rc16: never signed,
 #                       no Failed, one resourceVersion over 5 samples 20 s apart, >= 3 signer re-reads (audit log)
@@ -807,13 +810,18 @@ print("HOT" if hot else ("BACKOFF" if grows else ("FEW" if len(g) < 3 else "FLAT
 #   oid_nonminimal  422 "asn1: syntax error: integer is not minimally encoded" (Go REJECT, same text)
 #   oid_truncated   422 "asn1: syntax error: truncated base 128 integer" (Go REJECT, same text)
 # The verdicts below are exactly these observations.
-declare -A R10_SUBJ=([oid_nonminimal]="OID:CN=13:616c696365 RAWOID:06045580040a=13:78" [oid_truncated]="OID:CN=13:616c696365 RAWOID:06025584=13:78" [value_hightag]="OID:CN=13:616c696365 OID:O=1f8100:616263")
-declare -A R10_GOEXP=([oid_nonminimal]=REJECT [oid_truncated]=REJECT [value_hightag]=ACCEPT)
+declare -A R10_SUBJ=([oid_nonminimal]="OID:CN=13:616c696365 RAWOID:06045580040a=13:78" [oid_truncated]="OID:CN=13:616c696365 RAWOID:06025584=13:78" [value_hightag]="OID:CN=13:616c696365 OID:O=1f8100:616263"
+  [gt_frac5z]="OID:CN=13:616c696365 OID:O=18:32303236313231343132303030302e355a" [gt_frac50z]="OID:CN=13:616c696365 OID:O=18:32303236313231343132303030302e35305a")
+declare -A R10_GOEXP=([oid_nonminimal]=REJECT [oid_truncated]=REJECT [value_hightag]=ACCEPT [gt_frac5z]=ACCEPT [gt_frac50z]=REJECT)
 # upstream messages (K3s v1.37.3 422 text == Go encoding/asn1) and the subject upstream issues for value_hightag
-declare -A R10_MSG=([oid_nonminimal]="integer is not minimally encoded" [oid_truncated]="truncated base 128 integer")
+declare -A R10_MSG=([oid_nonminimal]="integer is not minimally encoded" [oid_truncated]="truncated base 128 integer"
+  [gt_frac50z]='time did not serialize back to the original value and may be invalid: given "20261214120000.50Z", but serialized as "20261214120000.5Z"')
+# GeneralizedTime O value, fractional seconds (oracle run 49285956809, K3s v1.37.3 == Go 1.26.11): ".5Z" -> 201, signed,
+# the O dropped (CN=alice); ".50Z" -> 422 naming spec.request. Counted as their own rows (gt_*), not in the OID/high-tag row.
+declare -A R10_GT_CASE=([gt_frac5z]=csr_r10_gt_frac5z_accepted_signed_cn_only [gt_frac50z]=csr_r10_gt_frac50z_422_not_stored)
 R10_HIGHTAG_ISSUED=3010310e300c06035504031305616c696365
 R10_ST_VARIANTS=(oid_nonminimal oid_truncated)   # stored-approved check: only what upstream refuses (value_hightag is signed)
-R10_VARIANTS=(oid_nonminimal oid_truncated value_hightag)
+R10_VARIANTS=(oid_nonminimal oid_truncated value_hightag gt_frac5z gt_frac50z)
 GOPARSE=
 go_oracle_build() { # -> sets GOPARSE when a Go toolchain exists on the runner (never downloads one)
   local g; g=$(command -v go 2>/dev/null || ls -d /usr/local/go/bin/go /opt/hostedtoolcache/go/*/x64/bin/go 2>/dev/null | sort -V | tail -n 1)
@@ -844,7 +852,7 @@ d = json.load(open(sys.argv[1]))
 c = [x.get("field") for x in ((d.get("details") or {}).get("causes") or [])]
 print("yes" if "spec.request" in c or "spec.request:" in (d.get("message") or "") else "no:" + ",".join(map(str, c)))' "$d/$n.resp" 2>/dev/null || echo no)
     stored=$(k get csr "$n" -o name 2>/dev/null || echo none)
-    if [ "$v" = value_hightag ]; then
+    if [ "$v" = value_hightag ] || [ "$v" = gt_frac5z ]; then
       local same=no gc='' got='' t0
       if [ "$code" = 201 ]; then
         k get csr "$n" -o 'jsonpath={.spec.request}' 2>/dev/null | base64 -d >"$d/$v.stored.csr" 2>/dev/null
@@ -862,10 +870,14 @@ print("yes" if "spec.request" in c or "spec.request:" in (d.get("message") or ""
       detail="HTTP $code, stored: $stored, names spec.request: $field"
       { [ "$code" = 422 ] && [ "$stored" = none ] && [ "$field" = yes ]; } || verdict=FAIL
       [[ "$msg" == *"$want"* ]] && mm=match
-      case_line "${P}_csr_r10_oid_${v}_message_info" INFO "$mm: upstream (K3s v1.37.3) '...asn1: syntax error: $want'; ours (HTTP $code) '...${msg: -140}'"
+      local iid=csr_r10_oid_${v}_message_info; [ "${v#gt_}" != "$v" ] && iid=csr_r10_${v}_message_info
+      case_line "${P}_${iid}" INFO "$mm: upstream (K3s v1.37.3) '...$want'; ours (HTTP $code) '...${msg: -140}'"
       [ "$stored" = none ] || { k certificate deny "$n" >/dev/null 2>&1; k delete csr "$n" >/dev/null 2>&1; }
     fi
     echo "subject $sub; $detail; full response: $(head -c 600 "$d/$n.resp"); go oracle: $gv" | ev "$P r10 create $v"
+    if [ -n "${R10_GT_CASE[$v]:-}" ]; then
+      case_line "${P}_${R10_GT_CASE[$v]}" "$([ "$verdict" = ok ] && echo PASS || echo FAIL)" "GeneralizedTime O value next to CN=alice (upstream: $([ "$v" = gt_frac5z ] && echo '201, byte-identical, issued CN=alice only' || echo '422 naming spec.request, not stored')): $detail; go ${gv%% *} (expected ${R10_GOEXP[$v]})"
+      continue; fi
     out+=("${v}[${verdict}: $detail; go ${gv%% *} (expected ${R10_GOEXP[$v]})]"); [ "$verdict" = ok ] || res=FAIL
   done
   case_line "${P}_csr_r10_malformed_oid_or_high_tag_next_to_valid_cn" "$res" "upstream parity (K3s v1.37.3): value_hightag 201 + byte-identical + issued CN=alice only; malformed OIDs 422 naming spec.request, not stored (message: *_message_info): ${out[*]}"
@@ -1015,7 +1027,7 @@ else
     vap_typecheck_unresolved_empty vap_recheck_once_per_generation csr_numeric_mapped_ip_issued csr_raw_go_subject_issued \
     r9_csr_malformed_postalcode_match_go r9_csr_malformed_ou_match_go r9_csr_malformed_postalcode_and_ou_match_go r9_vap_bigcrd_controller_responsive \
     csr_r9_malformed_new_csr_422 csr_r9_numericstring_cn_o_signs csr_r9_vap_over_budget_deterministic_warning_others_reconcile \
-    csr_r10_malformed_oid_or_high_tag_next_to_valid_cn csr_r10_vap_huge_gvr_product_incomplete_warning csr_r10_vap_many_typed_diagnostics_size_limit; do
+    csr_r10_malformed_oid_or_high_tag_next_to_valid_cn csr_r10_gt_frac5z_accepted_signed_cn_only csr_r10_gt_frac50z_422_not_stored csr_r10_vap_huge_gvr_product_incomplete_warning csr_r10_vap_many_typed_diagnostics_size_limit; do
     case_line "nv_$c" FAIL "harness: nv server never ready"; done
 fi
 kill -TERM "$NV_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$NV_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$NV_PID" 2>/dev/null; wait "$NV_PID" 2>/dev/null
