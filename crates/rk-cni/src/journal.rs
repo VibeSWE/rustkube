@@ -827,16 +827,66 @@ impl ResultJournal {
     }
 }
 
+/// F-324 R8-4: opens record `path` relative to its journal dir: the dir
+/// as given (it may be a `/proc/self/fd/<n>` handle path), then the name
+/// as one component with `openat2` `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
+/// | RESOLVE_NO_XDEV` and `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`:
+/// a record mounted over its name is `EXDEV`. Kernels without `openat2`
+/// (before 5.6): `openat` with the same flags, and the file's mount ID
+/// must be the dir's (`/proc/self/fdinfo`), else `EXDEV`.
+fn open_record(path: &Path) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags};
+    use rustix::io::Errno;
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(Errno::INVAL);
+    };
+    let dir = rustix::fs::open(
+        if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        },
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match rustix::fs::openat2(
+        &dir,
+        name,
+        flags,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    ) {
+        Err(Errno::NOSYS) => {
+            let fd = rustix::fs::openat(&dir, name, flags, Mode::empty())?;
+            match (fd_mnt_id(&dir), fd_mnt_id(&fd)) {
+                (Some(a), Some(b)) if a != b => Err(Errno::XDEV),
+                _ => Ok(fd),
+            }
+        }
+        r => r,
+    }
+}
+
+/// The mount ID of `fd` (`/proc/self/fdinfo/<fd>` `mnt_id`).
+fn fd_mnt_id(fd: &rustix::fd::OwnedFd) -> Option<u64> {
+    use rustix::fd::AsRawFd as _;
+    let t = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    t.lines()
+        .find_map(|l| l.strip_prefix("mnt_id:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
 /// Reads a record, never following a symlink and never blocking: only a
 /// missing name (`ENOENT`) is `Ok(None)`.
 ///
-/// The name is `lstat`ed first and opened with
-/// `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, then `fstat`ed on the
-/// open descriptor: anything but a regular file — symlink (even a dangling
-/// one), FIFO, socket, device, directory — is
+/// The name is `lstat`ed first and opened relative to its journal dir
+/// ([`open_record`]: never through a symlink or across a mount), then
+/// `fstat`ed on the open descriptor: anything but a regular file — symlink
+/// (even a dangling one), FIFO, socket, device, directory — is
 /// [`CniErrorKind::MalformedRecord`] (never "absent", and a FIFO planted
 /// under a record name can never hang a teardown holding the sandbox
-/// lock).
+/// lock), and so is a record on another mount than its dir (R8-4).
 fn read_entry_if_exists(path: &Path) -> Result<Option<JournalEntry>, CniError> {
     use std::io::Read as _;
     let malformed = |what: &str| {
@@ -871,19 +921,16 @@ fn read_entry_if_exists(path: &Path) -> Result<Option<JournalEntry>, CniError> {
             return Err(CniError::io(format!("lstat journal {}", path.display()), e));
         }
     }
-    let fd = match rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    ) {
+    let fd = match open_record(path) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         // Swapped for a symlink / socket between `lstat` and `open`.
         Err(rustix::io::Errno::LOOP) => return Err(malformed("a symlink")),
         Err(rustix::io::Errno::NXIO) => return Err(malformed("a socket")),
+        // F-324 R8-4: a record bind-mounted over its name.
+        Err(rustix::io::Errno::XDEV) => {
+            return Err(malformed("on another mount than its journal dir"));
+        }
         Err(e) => {
             return Err(CniError::io(
                 format!("open journal {}", path.display()),

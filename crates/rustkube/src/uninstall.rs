@@ -298,31 +298,38 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         );
     }
     drop(pre);
-    let (done, results) = match stop_then_act(&layout, &pl, &problems, opts, err, as_json) {
+    let (done, results, exec_warnings) =
+        match stop_then_act(&layout, &pl, &problems, opts, err, as_json) {
+            Ok(r) => r,
+            Err(msg) => return refuse(out, err, as_json, &msg),
+        };
+    // R8-10: what the execution pass found is reported too.
+    for w in exec_warnings {
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
+    }
+    let (left, residue) = match rescan(&mut layout, problems, opts) {
         Ok(r) => r,
-        Err(msg) => return refuse(out, err, as_json, &msg),
+        Err(msg) => {
+            warnings.push(msg.clone());
+            // Counted as a failure: never "removed from this host".
+            let mut results = results;
+            results.push(Err(msg));
+            return report_role(
+                out,
+                err,
+                as_json,
+                false,
+                role,
+                &done,
+                Some(&results),
+                &[],
+                &[],
+                &warnings,
+            );
+        }
     };
-    // The rescan: fresh handles and the unsafe paths as they are now.
-    let problems = if layout.fixed_layout {
-        crate::colocation::rendered_path_problems(&crate::colocation::Host, None)
-            .unwrap_or(problems)
-    } else {
-        problems
-    };
-    layout.unsafe_paths.clone_from(&problems);
-    let post = open_handles(&layout).unwrap_or_default();
-    let (mut after, _) = scan::scan(&layout, &post);
-    // Tables nothing can list were deleted unconditionally above; a failed
-    // delete is already a failed step, so they are never "left behind".
-    after.nft_unprobed.clear();
-    let mut again = plan(&layout, &after, opts);
-    skip_unsafe_targets(&mut again, &problems);
-    let left: Vec<Step> = again
-        .steps
-        .into_iter()
-        .filter(|s| !s.is_housekeeping())
-        .collect();
-    let residue = overlay::overlay_residue(&layout, &after);
     report_role(
         out,
         err,
@@ -335,6 +342,47 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         &residue,
         &warnings,
     )
+}
+
+/// What the act did: the steps run (stops, then the rest), their results
+/// and the execution scan's warnings and refused roots.
+type Executed = (Plan, Vec<Result<(), String>>, Vec<String>);
+
+/// The rescan after the act: fresh handles and the unsafe paths as they
+/// are now (`problems`: as they were before); the steps still left and the
+/// overlay residue.
+///
+/// # Errors
+/// R8-10: the rescan's roots cannot be opened. A rescan without handles
+/// verifies nothing: it is reported and the run fails, never taken for
+/// "nothing left".
+fn rescan(
+    layout: &mut Layout,
+    problems: Vec<(PathBuf, String)>,
+    opts: Options,
+) -> Result<(Vec<Step>, Vec<String>), String> {
+    let problems = if layout.fixed_layout {
+        crate::colocation::rendered_path_problems(&crate::colocation::Host, None)
+            .unwrap_or(problems)
+    } else {
+        problems
+    };
+    layout.unsafe_paths.clone_from(&problems);
+    let post = open_handles(layout).map_err(|e| {
+        format!("the result could not be verified (the rescan's roots cannot be opened: {e})")
+    })?;
+    let (mut after, _) = scan::scan(layout, &post);
+    // Tables nothing can list were deleted unconditionally above; a failed
+    // delete is already a failed step, so they are never "left behind".
+    after.nft_unprobed.clear();
+    let mut again = plan(layout, &after, opts);
+    skip_unsafe_targets(&mut again, &problems);
+    let left: Vec<Step> = again
+        .steps
+        .into_iter()
+        .filter(|s| !s.is_housekeeping())
+        .collect();
+    Ok((left, overlay::overlay_residue(layout, &after)))
 }
 
 /// U5: opens `layout`'s fixed roots ([`handles::roots`]) once.
@@ -352,12 +400,19 @@ fn refused_roots(h: &handles::Handles) -> impl Iterator<Item = String> + '_ {
 
 /// F-324 R7-5 (U5): stops the units and processes of `pl` first, then
 /// opens the fixed roots, scans, plans and acts in ONE pass through those
-/// handles (nothing is re-resolved by name after this plan). Returns the
-/// steps run (stops, then the rest) with their results.
+/// handles (nothing is re-resolved by name after this plan). R8 (r9): the
+/// plan's destructive targets are pinned right after it is made
+/// ([`handles::Handles::pin_plan`]). R8-7: destructive execution needs
+/// every stop to have succeeded AND the second scan to show no active unit
+/// and no stray process of the binary ([`quiescent`]); otherwise nothing
+/// is removed, each stop's result is reported and the run fails. Returns
+/// the steps run (stops, then the rest) with their results, and the
+/// execution scan's warnings and refused roots (R8-10).
 ///
 /// # Errors
-/// The roots cannot be opened, or the new plan fails the guard (the units
-/// were stopped, nothing was removed).
+/// The roots cannot be opened, the host is not quiescent after the stops,
+/// or the new plan fails the guard (the units were stopped, nothing was
+/// removed).
 fn stop_then_act(
     layout: &Layout,
     pl: &Plan,
@@ -365,20 +420,24 @@ fn stop_then_act(
     opts: Options,
     err: &mut dyn Write,
     quiet: bool,
-) -> Result<(Plan, Vec<Result<(), String>>), String> {
+) -> Result<Executed, String> {
     let stops: Vec<Step> = pl.steps.iter().filter(|s| s.is_stop()).cloned().collect();
     let mut results = exec::stop(layout, &stops, err, quiet);
     let stopped = |msg: String| format!("{msg}: the units were stopped, nothing was removed");
-    let handles = open_handles(layout).map_err(stopped)?;
-    let (sc, _) = scan::scan(layout, &handles);
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| stopped(format!("read /proc/self/mountinfo: {e}")))?;
+    let handles = handles::Handles::open(&handles::roots(layout), &mountinfo).map_err(stopped)?;
+    let (sc, mut warnings) = scan::scan(layout, &handles);
+    warnings.extend(refused_roots(&handles));
+    quiescent(&stops, &results, &sc)?;
     let mut act = plan(layout, &sc, opts);
     skip_unsafe_targets(&mut act, problems);
     guard_removals(layout, &act.steps, opts.keep_data).map_err(stopped)?;
     act.steps.retain(|s| !s.is_stop());
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|e| stopped(format!("read /proc/self/mountinfo: {e}")))?;
     let pins = handles.pin_plan(layout, &act.steps, &mountinfo);
-    results.extend(exec::execute(&handles, &pins, layout, &act.steps, err, quiet));
+    results.extend(exec::execute(
+        &handles, &pins, layout, &act.steps, err, quiet,
+    ));
     let mut kept = pl.kept.clone();
     kept.extend(act.kept.into_iter().filter(|k| !pl.kept.contains(k)));
     let mut steps = stops;
@@ -392,6 +451,48 @@ fn stop_then_act(
             reboot,
         },
         results,
+        warnings,
+    ))
+}
+
+/// F-324 R8-7: the quiescence gate before any destructive step: every stop
+/// (`stops`, with `results`) succeeded, and the scan after them (`sc`)
+/// shows no active RustKube unit and no stray process of the binary. A
+/// unit FILE left behind is not a live unit (it is removed later).
+///
+/// # Errors
+/// Each stop's result and what is still live: nothing is removed.
+pub fn quiescent(stops: &[Step], results: &[Result<(), String>], sc: &Scan) -> Result<(), String> {
+    let failed = results.iter().any(Result::is_err);
+    if !failed && sc.active_units.is_empty() && sc.stray_pids.is_empty() {
+        return Ok(());
+    }
+    let mut lines: Vec<String> = stops
+        .iter()
+        .zip(results)
+        .map(|(st, r)| match r {
+            Ok(()) => format!("{} {}: ok", st.action(), st.target()),
+            Err(e) => format!("{} {}: failed: {e}", st.action(), st.target()),
+        })
+        .collect();
+    if !sc.active_units.is_empty() {
+        lines.push(format!(
+            "still active after the stop: {}",
+            sc.active_units.join(", ")
+        ));
+    }
+    if !sc.stray_pids.is_empty() {
+        let pids: Vec<String> = sc.stray_pids.iter().map(u32::to_string).collect();
+        lines.push(format!(
+            "processes of the binary still running: {}",
+            pids.join(",")
+        ));
+    }
+    Err(format!(
+        "the installed roles did not stop ({}): nothing was removed (data, units and state are \
+         kept); stop them (`systemctl stop rustkube rustkube-agent rustkube-agent-rt`), then \
+         rerun",
+        lines.join("; ")
     ))
 }
 
