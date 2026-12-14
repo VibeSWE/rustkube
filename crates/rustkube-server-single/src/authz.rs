@@ -2858,7 +2858,8 @@ pub use rk_controller_manager::endpointslice::ENDPOINTSLICE_CONTROLLER_USER;
 ///   unnamed `watch`: a bootstrap token never sees other nodes' requests);
 /// * `system:controller:certificate-controller` may read / list / watch /
 ///   delete (garbage collection) CSRs, update their `approval` and `status`
-///   subresources, `approve`/`sign` the kubelet signers, `get` Nodes
+///   subresources, `approve`/`sign` the kubelet signers, `sign` (never
+///   `approve`) `kubernetes.io/kube-apiserver-client`, `get` Nodes
 ///   (to refuse bootstrap requests for an existing node's identity), and
 ///   `create` / `get` / `update` its durable node-identity claim
 ///   `ConfigMap`s (`kube-system/rk-node-claim-*`, never any other);
@@ -2952,14 +2953,26 @@ impl AgentJoinAuthorizer {
             ("authorization.k8s.io", "subjectaccessreviews", "") => {
                 user.name == CSR_CONTROLLER_USER && verb == "create"
             }
+            // Upstream's certificate-controller role: `approve` only the
+            // kubelet signers it auto-approves, `sign` those plus
+            // kube-apiserver-client (issued only after an explicit
+            // `/approval` by someone else, RC16FB-01).
             ("certificates.k8s.io", "signers", "") => {
                 user.name == CSR_CONTROLLER_USER
-                    && matches!(verb, "approve" | "sign")
-                    && matches!(
-                        res.name,
-                        rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET
-                            | rk_authn::SIGNER_KUBELET_SERVING
-                    )
+                    && match verb {
+                        "approve" => matches!(
+                            res.name,
+                            rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+                                | rk_authn::SIGNER_KUBELET_SERVING
+                        ),
+                        "sign" => matches!(
+                            res.name,
+                            rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+                                | rk_authn::SIGNER_KUBELET_SERVING
+                                | rk_authn::SIGNER_KUBE_APISERVER_CLIENT
+                        ),
+                        _ => false,
+                    }
             }
             _ => false,
         }
@@ -4828,6 +4841,55 @@ mod tests {
             mk(node, "get", "default", name),
             mk(not_node, "get", ns, name),
             mk(bootstrapper, "get", ns, name),
+        ] {
+            assert_eq!(
+                AgentJoinAuthorizer.decide(&denied),
+                RbacDecision::NoOpinion,
+                "unexpected allow for {denied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rc16fb_01_csr_controller_signs_but_never_approves_apiserver_client() {
+        let groups = vec!["system:authenticated".to_owned()];
+        let ctrl = UserInfo::new(CSR_CONTROLLER_USER, &groups);
+        let other = UserInfo::new("alice", &groups);
+        fn mk<'a>(user: UserInfo<'a>, verb: &'static str, name: &'static str) -> Attributes<'a> {
+            Attributes::new(AuthzRequest {
+                user,
+                verb,
+                namespace: "",
+                target: Target::Resource(ResourceAttrs {
+                    group: "certificates.k8s.io",
+                    resource: "signers",
+                    subresource: "",
+                    name,
+                }),
+            })
+        }
+        let client = rk_authn::SIGNER_KUBE_APISERVER_CLIENT;
+        let kubelet = rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET;
+        let serving = rk_authn::SIGNER_KUBELET_SERVING;
+        for allowed in [
+            mk(ctrl, "sign", client),
+            mk(ctrl, "sign", kubelet),
+            mk(ctrl, "sign", serving),
+            mk(ctrl, "approve", kubelet),
+            mk(ctrl, "approve", serving),
+        ] {
+            assert_eq!(
+                AgentJoinAuthorizer.decide(&allowed),
+                RbacDecision::Allow,
+                "unexpected deny for {allowed:?}"
+            );
+        }
+        for denied in [
+            mk(ctrl, "approve", client),
+            mk(ctrl, "sign", "kubernetes.io/legacy-unknown"),
+            mk(ctrl, "sign", "example.com/custom"),
+            mk(ctrl, "attest", client),
+            mk(other, "sign", client),
         ] {
             assert_eq!(
                 AgentJoinAuthorizer.decide(&denied),

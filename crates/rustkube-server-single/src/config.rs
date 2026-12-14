@@ -833,8 +833,9 @@ impl ServerConfig {
     /// Without agent-join nothing is ever auto-approved for a bootstrap
     /// token (there are none); the controller still signs every **approved**
     /// `kubernetes.io/kubelet-serving` /
-    /// `kubernetes.io/kube-apiserver-client-kubelet` request that is valid
-    /// for its signer (upstream `csrsigning`), approves a node's own client
+    /// `kubernetes.io/kube-apiserver-client-kubelet` /
+    /// `kubernetes.io/kube-apiserver-client` request that is valid for its
+    /// signer (upstream `csrsigning`, cluster signing CA), approves a node's own client
     /// renewal (`selfnodeclient`), and garbage-collects old requests
     /// (`csrcleaner`).
     #[must_use]

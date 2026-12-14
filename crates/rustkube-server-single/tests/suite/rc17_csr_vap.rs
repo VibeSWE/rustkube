@@ -1,0 +1,242 @@
+//! rc16 full-strictness review, shipped server path (single node; the HA
+//! leader term is covered by `ha_server::ha_csr_vap`):
+//!
+//! * RC16FB-01: an operator-approved `kubernetes.io/kube-apiserver-client`
+//!   request is signed by the cluster signing CA, and the issued
+//!   certificate authenticates as the requested user and groups; an
+//!   approved request with usages upstream's signer refuses gets `Failed`
+//!   (`SignerValidationFailure`) and no certificate.
+
+use serde_json::Value;
+
+use super::*;
+
+/// `kubernetes.io/kube-apiserver-client`.
+pub(super) const CLIENT_SIGNER: &str = "kubernetes.io/kube-apiserver-client";
+const CLIENT_USAGES: &[&str] = &["digital signature", "key encipherment", "client auth"];
+
+/// Raw JSON access to one API server as the admin of `kubeconfig`.
+pub(super) struct Api {
+    addr: SocketAddr,
+    kc: rk_authn::AdminKubeconfig,
+}
+
+impl Api {
+    pub(super) fn new(addr: SocketAddr, kubeconfig: &std::path::Path) -> Self {
+        let kc =
+            rk_authn::AdminKubeconfig::parse_yaml(&std::fs::read_to_string(kubeconfig).unwrap())
+                .unwrap();
+        Self { addr, kc }
+    }
+
+    /// Typed client of the same server and identity.
+    pub(super) fn remote(&self) -> RemoteClient {
+        RemoteClient::from_kubeconfig_yaml(&self.kc.to_yaml().unwrap()).unwrap()
+    }
+
+    /// `userInfo` of a `SelfSubjectReview` made with `cert_pem` / `key_pem`.
+    pub(super) async fn whoami(&self, cert_pem: &str, key_pem: &str) -> Value {
+        let (code, body) = raw_https_post_json(
+            self.addr,
+            "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+            &self.kc.ca_cert_pem,
+            Some((cert_pem, key_pem)),
+            r#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}"#,
+        )
+        .await;
+        assert_eq!(code, 201, "SelfSubjectReview with the issued cert: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        v["status"]["userInfo"].clone()
+    }
+}
+
+/// Approves `csr` through `/approval`, as `kubectl certificate approve` does.
+pub(super) async fn approve(remote: &RemoteClient, mut csr: CsrObj) {
+    csr.0
+        .status
+        .conditions
+        .push(rk_api_certificates::CertificateSigningRequestCondition {
+            type_: "Approved".to_owned(),
+            status: "True".to_owned(),
+            reason: "KubectlApprove".to_owned(),
+            message: "This CSR was approved by kubectl certificate approve.".to_owned(),
+            ..rk_api_certificates::CertificateSigningRequestCondition::default()
+        });
+    let target = ObjectRef::cluster(CsrObj::gvr(), csr.0.metadata.name.clone());
+    remote
+        .update_subresource_typed(
+            &RequestContext::new(Identity::default()),
+            &target,
+            &Subresource::Custom("approval".to_owned()),
+            &csr,
+            &UpdateOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn get_csr(remote: &RemoteClient, name: &str) -> CsrObj {
+    remote
+        .get_typed::<CsrObj>(
+            &RequestContext::new(Identity::default()),
+            NamespaceScope::Cluster,
+            name,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap()
+}
+
+/// Creates a `kube-apiserver-client` request `name` for `user` / `groups`
+/// (`expirationSeconds: 3600`), checks nothing auto-approves it, approves
+/// it and waits for the certificate. Returns `(cert_pem, key_pem)`.
+pub(super) async fn issue_client_cert(
+    remote: &RemoteClient,
+    name: &str,
+    user: &str,
+    groups: &[&str],
+) -> (String, String) {
+    let groups: Vec<String> = groups.iter().map(|g| (*g).to_owned()).collect();
+    let g = rk_authn::generate_csr(user, &groups).unwrap();
+    let mut obj = csr_object(
+        name,
+        CLIENT_SIGNER,
+        CLIENT_USAGES,
+        g.csr_pem.clone().into_bytes(),
+    );
+    obj.0.spec.expiration_seconds = Some(3600);
+    let created = remote
+        .create_typed(
+            &RequestContext::new(Identity::default()),
+            &obj,
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pending = get_csr(remote, name).await;
+    assert!(
+        pending.0.status.conditions.is_empty() && pending.0.status.certificate.is_none(),
+        "kube-apiserver-client requests are never auto-approved: {:?}",
+        pending.0.status
+    );
+    approve(remote, created).await;
+    let pem = eventually(
+        "kube-apiserver-client certificate issued",
+        Duration::from_secs(20),
+        || async { get_csr(remote, name).await.0.status.certificate },
+    )
+    .await;
+    let done = get_csr(remote, name).await;
+    assert!(
+        !done.0.status.conditions.iter().any(|c| c.type_ == "Failed"),
+        "{:?}",
+        done.0.status
+    );
+    (
+        String::from_utf8(pem).unwrap(),
+        g.key_pem.as_str().to_owned(),
+    )
+}
+
+/// Upstream-shaped certificate checks of an issued client certificate.
+pub(super) fn check_client_cert(pem: &str, ca_pem: &str, user: &str, groups: &[&str]) {
+    let der = rk_authn::decode_pem_all(pem, "CERTIFICATE")
+        .unwrap()
+        .remove(0);
+    let cert = rk_authn::parse_certificate(&der).unwrap();
+    let ca = rk_authn::parse_certificate(
+        &rk_authn::decode_pem_all(ca_pem, "CERTIFICATE")
+            .unwrap()
+            .remove(0),
+    )
+    .unwrap();
+    assert_eq!(cert.subject_cn.as_deref(), Some(user));
+    assert_eq!(
+        cert.subject_orgs,
+        groups.iter().map(|g| (*g).to_owned()).collect::<Vec<_>>()
+    );
+    assert_eq!(cert.issuer_cn, ca.subject_cn, "signed by the cluster CA");
+    assert!(!cert.is_ca(), "never a CA");
+    assert!(cert.has_client_auth_eku() && !cert.has_server_auth_eku());
+    // expirationSeconds 3600 (< 8 h: no notAfter backdate) + 5 min notBefore backdate.
+    assert_eq!(cert.not_after_unix - cert.not_before_unix, 3600 + 300);
+}
+
+/// The issued certificate authenticates as `user` with `groups`.
+pub(super) async fn check_authenticates(
+    api: &Api,
+    cert_pem: &str,
+    key_pem: &str,
+    user: &str,
+    groups: &[&str],
+) {
+    let info = api.whoami(cert_pem, key_pem).await;
+    assert_eq!(info["username"], user, "{info}");
+    let got: Vec<&str> = info["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for g in groups.iter().chain(&["system:authenticated"]) {
+        assert!(got.contains(g), "{g} missing from {info}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fb_01_approved_kube_apiserver_client_csr_is_signed_and_authenticates() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+    let remote = api.remote();
+
+    // 1. A valid operator-approved client request: signed, and the
+    //    certificate authenticates as its subject.
+    let (cert, key) = issue_client_cert(&remote, "rc17-client", "rc17-alice", &["rc17-team"]).await;
+    check_client_cert(&cert, h.pki().ca_cert_pem(), "rc17-alice", &["rc17-team"]);
+    check_authenticates(&api, &cert, &key, "rc17-alice", &["rc17-team"]).await;
+
+    // 2. Approved, but `server auth` is not a client usage: Failed with
+    //    upstream's reason and message, never signed.
+    let g = rk_authn::generate_csr("rc17-bob", &[]).unwrap();
+    let created = remote
+        .create_typed(
+            &RequestContext::new(Identity::default()),
+            &csr_object(
+                "rc17-bad-usage",
+                CLIENT_SIGNER,
+                &["digital signature", "server auth"],
+                g.csr_pem.into_bytes(),
+            ),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    approve(&remote, created).await;
+    let failed = eventually(
+        "invalid client request fails",
+        Duration::from_secs(20),
+        || async {
+            let c = get_csr(&remote, "rc17-bad-usage").await;
+            let f =
+                c.0.status
+                    .conditions
+                    .iter()
+                    .find(|c| c.type_ == "Failed")
+                    .cloned()?;
+            Some((f, c))
+        },
+    )
+    .await;
+    assert_eq!(failed.0.reason, "SignerValidationFailure");
+    assert_eq!(
+        failed.0.message,
+        "invalid usage for client certificate: server auth"
+    );
+    assert!(failed.1.0.status.certificate.is_none());
+    h.shutdown().await.unwrap();
+}
