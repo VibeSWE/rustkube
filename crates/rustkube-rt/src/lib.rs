@@ -99,6 +99,7 @@
 
 pub mod api;
 pub mod apparmor;
+pub mod bootmark;
 pub mod cgroup;
 pub mod client;
 pub mod codec;

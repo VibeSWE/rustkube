@@ -1691,6 +1691,15 @@ impl Rt {
                 ));
             }
         }
+        // F-340: a sandbox whose namespace pins are dead (the node rebooted
+        // with a persistent run dir, or a pin was unmounted) takes no start;
+        // the launcher verifies each pin again before `setns`.
+        if let Some(why) = self.sandbox_pins_dead(&sb_spec) {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                format!("sandbox namespaces lost: {why}; recreate the sandbox"),
+            ));
+        }
         // Astra R5 P1-3: `--sandbox` resolves through rt's RETAINED sandbox
         // directory descriptor (`/proc/<rt>/fd/<n>/.`), never `cfg.run_dir`.
         let sandbox = self.retained_sandbox_path(&pod);
