@@ -18,7 +18,13 @@
 //!   case-sensitive, so `date-time`, `datetime` and `d-a-t-e` count but `Date`
 //!   does not;
 //! * an `integer` node keeps only `int32`/`int64` and a `number` node only
-//!   `float`/`double`; no validator checks either (they are hints);
+//!   `float`/`double`. These are not hints: kube-openapi's numeric
+//!   validator checks the value against the format's range
+//!   (`validate/validator.go:76-88,150-151`, `IsValueValidAgainstRange`),
+//!   so `int32` refuses `2147483648` and `float` refuses a value past
+//!   float32 (apiextensions `validation_test.go:683-721`). RustKube does not
+//!   check those ranges yet: a known gap tracked as its own parity row
+//!   (F-333 audit2 R2-07), outside the string formats here;
 //! * any other format is dropped: unknown and custom formats never reject a
 //!   value.
 //!
@@ -87,7 +93,7 @@ mod text;
 mod unicode15;
 
 /// Recognized OpenAPI v3 `format` values (upstream `supportedVersionedFormats`
-/// plus the numeric hints).
+/// plus the numeric formats).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum FormatKind {
     /// `bsonobjectid`: 24 hex digits (12 bytes).
@@ -142,13 +148,17 @@ pub enum FormatKind {
     K8sShortName,
     /// `k8s-long-name`: an RFC 1123 subdomain.
     K8sLongName,
-    /// `int32` hint (never validated).
+    /// `int32`: upstream range-checks it on numbers (`validator.go:150-151`);
+    /// RustKube does not yet (F-333 audit2 R2-07 parity gap).
     Int32,
-    /// `int64` hint (never validated).
+    /// `int64`: upstream range-checks it on numbers (`validator.go:150-151`);
+    /// RustKube does not yet (F-333 audit2 R2-07 parity gap).
     Int64,
-    /// `float` hint (never validated).
+    /// `float`: upstream range-checks it on numbers (`validator.go:150-151`);
+    /// RustKube does not yet (F-333 audit2 R2-07 parity gap).
     Float,
-    /// `double` hint (never validated).
+    /// `double`: upstream range-checks it on numbers (`validator.go:150-151`);
+    /// RustKube does not yet (F-333 audit2 R2-07 parity gap).
     Double,
     /// Unknown or custom format: ignored, as upstream strips it.
     Other,
@@ -156,7 +166,7 @@ pub enum FormatKind {
 
 impl FormatKind {
     /// Parses an OpenAPI v3 `format` the way upstream looks it up: the numeric
-    /// hints by exact name, string formats with every `-` removed
+    /// formats by exact name, string formats with every `-` removed
     /// (`formats.go:105`), case-sensitively.
     #[must_use]
     pub fn parse(s: &str) -> Self {
@@ -208,9 +218,9 @@ impl FormatKind {
         )
     }
 
-    /// Whether `s` passes this format's upstream checker. Formats upstream
-    /// strips from string nodes (numeric hints, unknown names) accept
-    /// everything.
+    /// Whether the string `s` passes this format's upstream checker. Formats
+    /// upstream strips from string nodes (numeric formats, unknown names)
+    /// accept every string.
     #[must_use]
     pub fn accepts(self, s: &str) -> bool {
         match self {
