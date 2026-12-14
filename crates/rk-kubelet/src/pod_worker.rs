@@ -59,9 +59,9 @@ use crate::events::{EventTarget, EventType, reason};
 use crate::eviction::EvictionRequest;
 use crate::lifecycle::{
     backoff_key, container_argv, deadline_in, has_privileged_container, kubernetes_service_env,
-    log_path, log_rel_path, pod_grace, pod_resource_limits, pod_service_env, probe_kill_grace,
-    pull_backoff_key, pull_policy, resolve_env_with_service, resource_limits, security_config,
-    should_restart,
+    log_path, log_rel_path, pod_grace, pod_grace_secs, pod_resource_limits, pod_service_env,
+    probe_kill_grace, pull_backoff_key, pull_policy, resolve_env_with_service, resource_limits,
+    security_config, should_restart,
 };
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
@@ -1239,14 +1239,25 @@ impl<E: KubeletEnv> Worker<E> {
     /// `deletionGracePeriodSeconds` (else the spec's), the eviction override
     /// and the node-shutdown override (the group grace capped by the SPEC
     /// grace, never by a DELETE's, `nodeshutdown_manager.go:150-159`).
+    ///
+    /// Upstream folds these as raw int64 seconds and converts the result
+    /// once (F-332 R4-4): an override shorter than the pod's raw seconds
+    /// wins outright, so a huge pod grace never wraps below it first (an
+    /// i64::MAX grace under a 15 s shutdown group stops with 15 s, not the
+    /// two-second minimum). Values that do not wrap fold exactly as before.
     fn kill_grace(&self) -> Duration {
-        let mut g = pod_grace(&self.pod);
-        if let Some(ev) = &self.st.evicted {
-            g = g.min(ev.grace);
-        }
-        if let Some(s) = self.st.shutdown_grace {
-            g = g.min(s);
-        }
+        let over = [
+            self.st.evicted.as_ref().map(|ev| ev.grace),
+            self.st.shutdown_grace,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let g = match over {
+            Some(o) if u64::try_from(pod_grace_secs(&self.pod)).is_ok_and(|s| s > o.as_secs()) => o,
+            Some(o) => pod_grace(&self.pod).min(o),
+            None => pod_grace(&self.pod),
+        };
         g.min(MAX_KILL_GRACE)
     }
 
@@ -5392,7 +5403,7 @@ impl<E: KubeletEnv> Worker<E> {
         let rt = Arc::clone(&self.sh.deps.runtime);
         let host = self.probe_host();
         if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.post_start.as_deref()) {
-            let timeout = pod_grace(&self.pod).max(defaults::MIN_SIDECAR_GRACE);
+            let timeout = crate::lifecycle::post_start_timeout(&self.pod);
             let out = run_hook(&*rt, id, h, c, &host, timeout).await;
             if !out.ok {
                 // Upstream never puts hook output / argv in the event (secrets).
@@ -7186,6 +7197,95 @@ mod tests {
             exec.is_some_and(|e| stop.is_some_and(|s| e < s)),
             "hook lost to a late first poll of the container task: {ops:?}"
         );
+    }
+
+    /// F-332 × F-349 / F-336 (D1): a graceful kill handed `i64::MAX` or
+    /// `i64::MAX - 1` seconds of grace never overflows `Instant + grace`
+    /// (`kill_container`'s deadline, F-336, and the hook/stop deadline,
+    /// F-349): both saturate at [`crate::lifecycle::MAX_GRACE`], `preStop`
+    /// runs, and the stop carries the saturated rest. Today's callers clamp
+    /// the grace first (`grace_from_secs`, `MAX_KILL_GRACE`); this pins the
+    /// kill path itself.
+    #[tokio::test(start_paused = true)]
+    async fn huge_kill_grace_saturates_the_deadline() {
+        use crate::fake::{FakeApiServer, FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
+        for secs in [i64::MAX, i64::MAX - 1] {
+            let clock: crate::clock::SharedClock = Arc::new(crate::clock::TokioClock::new(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            ));
+            let rt = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+            let deps = crate::Deps::<crate::fake::FakeEnv> {
+                client: Arc::new(FakeApiServer::new(Arc::clone(&clock))),
+                runtime: Arc::clone(&rt),
+                images: Arc::new(FakeImages::default()),
+                volumes: Arc::new(FakeVolumes::default()),
+                network: Arc::new(FakeNetwork::default()),
+                clock,
+            };
+            let kubelet =
+                crate::Kubelet::new(deps, crate::KubeletConfig::new("node-1")).expect("kubelet");
+            rt.script(
+                "app",
+                crate::fake::ContainerScript::default()
+                    .with_exec(|_| (Duration::ZERO, 0, String::new())),
+            );
+            let _id = rt.start_container_out_of_band("uid-1", "web", "default", "app", "app:1");
+            let mut p = v1::Pod::default();
+            p.metadata.name = "web".to_owned();
+            p.metadata.namespace = "default".to_owned();
+            p.metadata.uid = "uid-1".to_owned();
+            p.spec.containers = Some(vec![v1::Container {
+                name: "app".to_owned(),
+                image: "app:1".to_owned(),
+                lifecycle: Some(Box::new(v1::Lifecycle {
+                    pre_stop: Some(Box::new(v1::LifecycleHandler {
+                        exec: Some(Box::new(v1::ExecAction {
+                            command: vec!["/bin/drain".to_owned()],
+                        })),
+                        ..v1::LifecycleHandler::default()
+                    })),
+                    ..v1::Lifecycle::default()
+                })),
+                ..v1::Container::default()
+            }]);
+            let pod = Arc::new(crate::api::Typed(p));
+            let sh = kubelet.shared();
+            let list = sh
+                .deps
+                .runtime
+                .list_containers(Some("uid-1"))
+                .await
+                .expect("list");
+            let marks = Arc::new(KillMarks::default());
+            let mode = KillMode::Graceful {
+                grace: Duration::from_secs(u64::try_from(secs).expect("positive")),
+                hooks: true,
+            };
+            assert!(
+                Box::pin(kill_listed(sh, &pod, list, mode, "10.0.0.1", Some(&marks))).await,
+                "{secs}: stopped"
+            );
+            let ops = rt.op_names();
+            let exec = ops
+                .iter()
+                .position(|o| o.starts_with("exec app /bin/drain"));
+            let stop = ops.iter().position(|o| o.starts_with("stop app#0 grace="));
+            assert!(
+                exec.is_some_and(|e| stop.is_some_and(|s| e < s)),
+                "{secs}: preStop, then the stop: {ops:?}"
+            );
+            let sent: u64 = stop
+                .and_then(|i| ops.get(i))
+                .and_then(|o| o.strip_prefix("stop app#0 grace="))
+                .and_then(|g| g.strip_suffix('s'))
+                .and_then(|g| g.parse().ok())
+                .expect("stop grace");
+            let max = crate::lifecycle::MAX_GRACE.as_secs();
+            assert!(
+                sent <= max && sent + 1 >= max,
+                "{secs}: the stop carries the saturated rest ({max} s): {sent} s"
+            );
+        }
     }
 
     /// F-289 r7 / F-303: the `Localhost` create gate refuses on `Missing`,
