@@ -2937,3 +2937,305 @@ fn skip_rejects_never_installs_a_pv_that_failed_adoption() {
     }
     assert!(!missing.exists(), "no directory was created");
 }
+
+/// RC16FA-06: a remote `APIService` (its `spec.service` backend, `caBundle`
+/// and `uid`) survives a real import and is served by the shipped server;
+/// only the automanaged local registration is skipped. Its imported
+/// `Available` verdict is recomputed (False: no backend here) and a dead
+/// backend never breaks discovery of the other groups. Before the fix the
+/// whole `/registry/apiregistration.k8s.io/` prefix was skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_api_service_survives_import_and_is_served() {
+    use rk_client_api::RequestContext;
+    use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
+    use rustkube_server_single::{ServerConfig, SingleNodeServer};
+
+    const CA_B64: &str =
+        "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClJDMTZGQTA2LUNBCi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K";
+    const REMOTE: &str = "/registry/apiregistration.k8s.io/apiservices/v1beta1.metrics.k8s.io";
+    const WARDLE: &str = "/registry/apiregistration.k8s.io/apiservices/v1alpha1.wardle.example.com";
+    const LOCAL: &str = "/registry/apiregistration.k8s.io/apiservices/v1.apps";
+    let root = test_dir("import-rc16fa06");
+    let remote = |name: &str, group: &str, version: &str, uid: &str, onstart: bool| {
+        let mut meta = json!({"name": name, "uid": uid,
+            "creationTimestamp": "2026-01-02T03:04:05Z"});
+        if onstart {
+            // A metrics-server takeover of an `onstart` name stays remote.
+            meta["labels"] = json!({"kube-aggregator.kubernetes.io/automanaged": "onstart"});
+        }
+        serde_json::to_vec(&json!({
+            "apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService",
+            "metadata": meta,
+            "spec": {"group": group, "version": version,
+                "service": {"namespace": "kube-system", "name": "metrics-server", "port": 443},
+                "caBundle": CA_B64, "groupPriorityMinimum": 100, "versionPriority": 100},
+            // The source cluster's last verdict: stale here (no such Service).
+            "status": {"conditions": [{"type": "Available", "status": "True",
+                "lastTransitionTime": "2026-01-02T03:04:05Z", "reason": "Passed",
+                "message": "all checks passed"}]}}))
+        .unwrap()
+    };
+    let local = serde_json::to_vec(&json!({
+        "apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService",
+        "metadata": {"name": "v1.apps", "uid": "72000000-0000-4000-8000-000000000003",
+            "labels": {"kube-aggregator.kubernetes.io/automanaged": "onstart"}},
+        "spec": {"group": "apps", "version": "v1",
+            "groupPriorityMinimum": 17800, "versionPriority": 15}}))
+    .unwrap();
+    let snap = write_fixture(
+        &root,
+        "apiservices.db",
+        &etcd_snapshot(&[
+            put(
+                5,
+                REMOTE,
+                remote(
+                    "v1beta1.metrics.k8s.io",
+                    "metrics.k8s.io",
+                    "v1beta1",
+                    "72000000-0000-4000-8000-000000000001",
+                    true,
+                ),
+            ),
+            put(
+                6,
+                WARDLE,
+                remote(
+                    "v1alpha1.wardle.example.com",
+                    "wardle.example.com",
+                    "v1alpha1",
+                    "72000000-0000-4000-8000-000000000002",
+                    false,
+                ),
+            ),
+            put(7, LOCAL, local),
+        ]),
+    );
+    let dd = root.join("dd");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{v}\n{err}");
+    assert_eq!(
+        v["resources"]["apiservices.apiregistration.k8s.io"], 2,
+        "{v}"
+    );
+    let skipped: Vec<&str> = v["skipped_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(skipped, [LOCAL], "{v}");
+
+    let server = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(dd)))
+        .await
+        .unwrap();
+    let cfg = RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+        .unwrap()
+        .with_wire_format(WirePreference::JsonOnly);
+    let admin = RemoteClient::from_config(cfg).unwrap();
+    let ctx = RequestContext::default();
+    let (_, disc) = admin
+        .get_path(&ctx, "/apis/apiregistration.k8s.io/v1")
+        .await
+        .unwrap();
+    let disc: Value = serde_json::from_slice(&disc).unwrap();
+    assert!(
+        disc["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "apiservices"),
+        "{disc}"
+    );
+    for (name, uid) in [
+        (
+            "v1beta1.metrics.k8s.io",
+            "72000000-0000-4000-8000-000000000001",
+        ),
+        (
+            "v1alpha1.wardle.example.com",
+            "72000000-0000-4000-8000-000000000002",
+        ),
+    ] {
+        let path = format!("/apis/apiregistration.k8s.io/v1/apiservices/{name}");
+        let (_, body) = admin
+            .get_path(&ctx, &path)
+            .await
+            .unwrap_or_else(|e| panic!("GET {path}: {e}"));
+        let got: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(got["metadata"]["uid"], uid, "{got}");
+        assert_eq!(
+            got["spec"]["service"],
+            json!({"namespace": "kube-system", "name": "metrics-server", "port": 443}),
+            "{got}"
+        );
+        assert_eq!(got["spec"]["caBundle"], CA_B64, "{got}");
+    }
+
+    // Availability is recomputed on the target, never trusted from the
+    // source: the imported `Available=True` flips to False (its backend
+    // Service does not exist here), the dead group answers an error, and
+    // built-in discovery for every other group keeps serving.
+    let path = "/apis/apiregistration.k8s.io/v1/apiservices/v1beta1.metrics.k8s.io";
+    let mut available = Value::Null;
+    for _ in 0..60 {
+        let (_, body) = admin.get_path(&ctx, path).await.unwrap();
+        let got: Value = serde_json::from_slice(&body).unwrap();
+        available = got["status"]["conditions"]
+            .as_array()
+            .and_then(|c| c.iter().find(|c| c["type"] == "Available"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if available["status"] == "False" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    assert_eq!(available["status"], "False", "{available}");
+    assert_eq!(available["reason"], "ServiceNotFound", "{available}");
+    assert!(
+        admin
+            .get_path(&ctx, "/apis/metrics.k8s.io/v1beta1")
+            .await
+            .is_err(),
+        "a dead backend's group was served"
+    );
+    let (_, apis) = admin.get_path(&ctx, "/apis").await.unwrap();
+    let apis: Value = serde_json::from_slice(&apis).unwrap();
+    assert!(
+        apis["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == "apps"),
+        "{apis}"
+    );
+    for local in ["/api/v1", "/apis/apps/v1"] {
+        let (_, body) = admin
+            .get_path(&ctx, local)
+            .await
+            .unwrap_or_else(|e| panic!("GET {local} with a dead extension: {e}"));
+        let d: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            !d["resources"].as_array().unwrap().is_empty(),
+            "{local}: {d}"
+        );
+    }
+    Box::pin(server.shutdown()).await.unwrap();
+}
+
+/// RC16FA-06-A: remote `APIService`s import from a JSON bundle whatever form
+/// they come in (a single object, a generic `List`, an `APIServiceList`),
+/// with and without `--skip-rejects`: every remote registration is stored
+/// with its uid, backend and `caBundle`, and only the automanaged local ones
+/// are skipped. Before, bundle keying knew only `registry::ALL`: each
+/// APIService was an unknown-kind reject, so a default import failed and
+/// `--skip-rejects` silently dropped them.
+#[test]
+fn remote_api_services_import_from_a_bundle_as_objects_and_lists() {
+    use rk_apiserver::kind::types::APIService;
+
+    const CA_B64: &str =
+        "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClJDMTZGQTA2LUNBCi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K";
+    let root = test_dir("import-rc16fa06a-bundle");
+    let remote = |name: &str, group: &str, version: &str, uid: &str| {
+        json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService",
+            "metadata": {"name": name, "uid": uid,
+                "creationTimestamp": "2026-01-02T03:04:05Z"},
+            "spec": {"group": group, "version": version,
+                "service": {"namespace": "kube-system", "name": "metrics-server", "port": 443},
+                "caBundle": CA_B64, "groupPriorityMinimum": 100, "versionPriority": 100}})
+    };
+    let local = |name: &str, group: &str, uid: &str| {
+        json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService",
+            "metadata": {"name": name, "uid": uid,
+                "labels": {"kube-aggregator.kubernetes.io/automanaged": "onstart"}},
+            "spec": {"group": group, "version": "v1",
+                "groupPriorityMinimum": 17800, "versionPriority": 15}})
+    };
+    let remotes = [
+        (
+            "v1beta1.metrics.k8s.io",
+            "metrics.k8s.io",
+            "v1beta1",
+            "72100000-0000-4000-8000-000000000001",
+        ),
+        (
+            "v1alpha1.wardle.example.com",
+            "wardle.example.com",
+            "v1alpha1",
+            "72100000-0000-4000-8000-000000000002",
+        ),
+        (
+            "v1beta1.custom.metrics.k8s.io",
+            "custom.metrics.k8s.io",
+            "v1beta1",
+            "72100000-0000-4000-8000-000000000003",
+        ),
+    ];
+    let r = |i: usize| {
+        let (n, g, v, u) = remotes[i];
+        remote(n, g, v, u)
+    };
+    let docs = [
+        // A single object.
+        r(0),
+        // A generic List.
+        json!({"apiVersion": "v1", "kind": "List", "items": [
+            r(1), local("v1.apps", "apps", "72100000-0000-4000-8000-000000000004")]}),
+        // An APIServiceList.
+        json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIServiceList",
+            "metadata": {}, "items": [
+                r(2), local("v1.batch", "batch", "72100000-0000-4000-8000-000000000005")]}),
+    ];
+    let text: Vec<String> = docs.iter().map(Value::to_string).collect();
+    let file = write_fixture(&root, "apiservices.json", text.join("\n").as_bytes());
+    for extra in [&[][..], &["--skip-rejects"][..]] {
+        let dd = root.join(format!("dd-{}", extra.len()));
+        let mut args = vec![s(&file), "--data-dir", s(&dd), "--format", "bundle"];
+        args.extend_from_slice(extra);
+        let (code, v, err) = import(&args);
+        assert_eq!(code, 0, "{extra:?}: {v}\n{err}");
+        assert_eq!(v["rejected"], 0, "{extra:?}: {v}");
+        assert_eq!(
+            v["resources"]["apiservices.apiregistration.k8s.io"], 3,
+            "{extra:?}: {v}"
+        );
+        let mut skipped: Vec<&str> = v["skipped_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["key"].as_str().unwrap())
+            .collect();
+        skipped.sort_unstable();
+        assert_eq!(
+            skipped,
+            [
+                "/registry/apiregistration.k8s.io/apiservices/v1.apps",
+                "/registry/apiregistration.k8s.io/apiservices/v1.batch",
+            ],
+            "{extra:?}: {v}"
+        );
+        let (_, m) = entries(&open_imported(&dd));
+        for (name, group, _, uid) in remotes {
+            let key = format!("/registry/apiregistration.k8s.io/apiservices/{name}");
+            let stored = m
+                .get(&key)
+                .unwrap_or_else(|| panic!("{extra:?}: {key} not imported"));
+            let svc = <APIService as ApiKind>::decode_from_storage(
+                &stored.value,
+                &rk_wire::DecodeOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(svc.metadata.uid, uid, "{key}");
+            assert_eq!(svc.spec.group, group, "{key}");
+            let backend = svc.spec.service.as_ref().expect("remote backend kept");
+            assert_eq!(
+                (backend.namespace.as_str(), backend.name.as_str()),
+                ("kube-system", "metrics-server"),
+                "{key}"
+            );
+            assert!(svc.spec.ca_bundle.is_some(), "{key}: caBundle kept");
+        }
+    }
+}
