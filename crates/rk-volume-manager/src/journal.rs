@@ -102,6 +102,13 @@ pub struct VolData {
     /// retry instead of completing without it.
     #[serde(rename = "rkOwnershipOwed", default, skip_serializing_if = "is_false")]
     pub ownership_owed: bool,
+    /// Global journals: the completed stage was a mount point at the
+    /// staging path. Only then is a missing mount there a *confirmed* loss
+    /// of the stage (a driver may stage without a mount, e.g. a symlink);
+    /// without it a target's `FAILED_PRECONDITION` only verifies the stage
+    /// (rc17 audit2 RC16FC-05-L).
+    #[serde(rename = "rkStageMounted", default, skip_serializing_if = "is_false")]
+    pub stage_mounted: bool,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` signature
@@ -250,6 +257,55 @@ impl VolData {
                 d.ownership_owed = false;
                 d.store(dir)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Records a completed stage (`complete`) and whether it is a mount
+    /// point ([`Self::stage_mounted`]).
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn set_stage_complete(dir: &Path, mounted: bool) -> Result<()> {
+        if let Some(mut d) = Self::load(dir)? {
+            if d.state != JournalState::Complete || d.stage_mounted != mounted {
+                d.state = JournalState::Complete;
+                d.stage_mounted = mounted;
+                d.store(dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rewrites the stage owners of the global journal in `dir` as one
+    /// atomic step: `(on disk ∪ keep) \ retire`, never written empty (an
+    /// owner set that would be is left as it is). Growing and shrinking in
+    /// one `rename(2)` leaves a crash with the old or the new set, so the
+    /// durable owners are always a superset of the pods still holding the
+    /// stage (rc17 audit2 RC16FC-05-D). The directory chain is `fsync`ed
+    /// on every call. No-op when the journal is absent.
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn record_owners(
+        dir: &Path,
+        keep: &[String],
+        retire: &[String],
+        durable_root: &Path,
+        dirs: &DurableDirs,
+    ) -> Result<()> {
+        if let Some(mut d) = Self::load(dir)? {
+            let before = d.consumers.clone();
+            d.merge_consumers(keep);
+            d.consumers.retain(|c| !retire.contains(c));
+            if d.consumers.is_empty() {
+                d.consumers = before.clone();
+                d.merge_consumers(keep);
+            }
+            if d.consumers != before {
+                d.write_renamed(dir)?;
+            }
+            dirs.sync_chain(dir, durable_root)?;
         }
         Ok(())
     }
