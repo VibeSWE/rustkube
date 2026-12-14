@@ -338,6 +338,39 @@ pub fn check_sandbox_userns_pin(dir: &Path, expected: UserNsMapping) -> io::Resu
 mod tests {
     use super::*;
 
+    /// F340-R2-9 (user namespace): an absent, malformed or other mapping
+    /// and an absent or non-nsfs pin are proven mismatches; a map that
+    /// cannot be read is no verdict at all.
+    #[test]
+    fn f340_userns_check_tells_a_mismatch_from_a_failed_look() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("rk-rt-userns-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        };
+        assert!(!check_sandbox_userns_pin(&dir, m).unwrap(), "no map");
+        write_sandbox_map_file(&dir, m).unwrap();
+        assert!(!check_sandbox_userns_pin(&dir, m).unwrap(), "no pin");
+        std::fs::write(dir.join(USERNS_PIN_NAME), b"").unwrap();
+        assert!(!check_sandbox_userns_pin(&dir, m).unwrap(), "not nsfs");
+        let other = UserNsMapping {
+            host_start: 131_072,
+            length: 65_536,
+        };
+        assert!(!check_sandbox_userns_pin(&dir, other).unwrap(), "other map");
+        let map = dir.join(USERNS_MAP_FILE);
+        std::fs::set_permissions(&map, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&map).is_err() {
+            assert!(check_sandbox_userns_pin(&dir, m).is_err(), "unreadable map");
+            assert!(!verify_sandbox_userns_pin(&dir, m), "launch stays closed");
+        }
+        std::fs::set_permissions(&map, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn mapping_validation_enforces_kep127_bounds() {
         assert!(
