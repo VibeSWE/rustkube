@@ -63,6 +63,11 @@
 #   f329_r9_native_v1_crd_exports_as_upstream_stores  (r9, [F-329-A2-2]) a v1 CRD created on RustKube after the import (+ a
 #                                         CR) is exported: K3s serves it Established with exact values, and etcd holds it
 #                                         with the apiVersion and key layout K3s uses for its own CRDs
+#   r15_k3s_established_crd_imports_and_serves  (r11, [F-329], carried from the integrity pair) a fresh K3s (etcd) with an
+#                                         Established CRD crates.r15.example.com + Crate c1: import --skip-rejects exits 0,
+#                                         no reject names crates, a reopened server serves c1 with the K3s uid
+#   r15_03b_checkpointed_copy_control_imported  (r11, [F-329], carried) a real K3s kine/SQLite state.db (stock v1beta1 CRDs)
+#                                         after PRAGMA wal_checkpoint(TRUNCATE) imports (rc 0); the rollback-tail exit-4 leg is INFO
 #   f329_rejects_reported_info            INFO: every reject the strict import reported (NEG: the rc16 CRD rejects)
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
 set -euo pipefail
@@ -87,7 +92,8 @@ declare -A TAG=([f329_bigint_exact_import_export]="[F-329-A2-1]" [f329_r9_decima
   [f329_crd_value_missing_brace_mandatory_reject]="[F-329-A2-R4-2]" [f329_r6_crd_key_invalid_utf8_exit6]="[F-329-A2-R4-2]"
   [f329_r6_leased_crd_key_exit6]="[F-329-A2-R4-2]"
   [f329_r11_crd_value_duplicate_json_member_exit6]="[F-329-R11-TBD]" [f329_r11_bundle_crd_duplicate_json_member_exit6]="[F-329-R11-TBD]"
-  [f329_r11_bundle_crd_duplicate_json_member_exit6_skip_rejects]="[F-329-R11-TBD]")
+  [f329_r11_bundle_crd_duplicate_json_member_exit6_skip_rejects]="[F-329-R11-TBD]"
+  [r15_k3s_established_crd_imports_and_serves]="[F-329]" [r15_03b_checkpointed_copy_control_imported]="[F-329]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -729,5 +735,145 @@ if [ -z "$xawhy" ]; then
   else case_line f329_export_invalid_crd_refused_no_output FAIL "setup: ctl snapshot save of the copy failed: $(tail -c 200 "$O/xa-save.json" | tr '
 ' ' ')"; fi
 else case_line f329_export_invalid_crd_refused_no_output FAIL "setup: $xawhy"; fi
+log "[9] r15 CRD-availability legs carried from the integrity pair (coordinator 2026-12-14: COUNTED here, POS = F-329 r11)"
+# imp15 <case> <src> [import args...] -> R15RC, R15J, R15SAME, R15CREATED, R15REJ ("<key>=<mandatory>;...")
+imp15() { local c=$1 src=$2 dd=$W/dd-$1; shift 2
+  local before; before=$(sha256sum "$src" | cut -c1-64)
+  R15RC=0; "$B/rustkube" migrate import-snapshot "$src" --data-dir "$dd" "$@" --unsafe-allow-volatile -o json >"$O/$c.json" 2>"$O/$c.err" || R15RC=$?
+  R15J=$(lastjson "$O/$c.json"); [ "$R15J" != "{}" ] || R15J=$(lastjson "$O/$c.err")
+  [ "$(sha256sum "$src" | cut -c1-64)" = "$before" ] && R15SAME=yes || R15SAME=no
+  [ -e "$dd" ] && R15CREATED=yes || R15CREATED=no
+  R15REJ=$(python3 -I -c 'import json, sys
+d = json.loads(sys.argv[1])
+r = d.get("rejects") or (d.get("error") or {}).get("rejects") or []
+print(";".join("{}={}".format(x.get("key", "?"), x.get("mandatory")) for x in r) or "none")' "$R15J" 2>/dev/null || echo "?"); }
+emsg15() { python3 -I -c 'import json, sys
+d = json.loads(sys.argv[1]); e = d.get("error") or {}
+print((str(e.get("kind", "")) + ": " + str(e.get("message", "")))[:260].replace("\n", " "))' "$R15J" 2>/dev/null || echo "?"; }
+rescount15() { python3 -I -c 'import json, sys; print(json.loads(sys.argv[1]).get("resources", {}).get(sys.argv[2], 0))' "$R15J" "$1" 2>/dev/null || echo "?"; }
+haskey15() { python3 -I -c 'import json, sys; print("yes" if sys.argv[2] in json.dumps(json.loads(sys.argv[1])) else "no")' "$R15J" "$1" 2>/dev/null || echo "?"; }
+# serve_uid15 <data-dir> <port> <resource> <ns> <name> -> "<state> <uid|none>" from a throwaway server on an imported data dir
+serve_uid15() { local dd=$1 port=$2 kcf=$1/admin.kubeconfig st="no readyz" u=""
+  printf 'data-dir: %s\nbind-addr: 127.0.0.1:%s\ndisable-agent: true\nservice-cidr: 10.43.0.0/16\n' "$dd" "$port" >"$W/rk-r15-$port.yaml"
+  "$B/rustkube" server --config "$W/rk-r15-$port.yaml" >"$O/serve-$port.log" 2>&1 & RK_PID=$!
+  for _ in $(seq 1 120); do [ -s "$kcf" ] && "$K3S" kubectl --kubeconfig "$kcf" --request-timeout=5s get --raw /readyz >/dev/null 2>&1 && { st=ready; break; }; sleep 1; done
+  for _ in $(seq 1 60); do u=$("$K3S" kubectl --kubeconfig "$kcf" --request-timeout=5s get "$3" "$5" -n "$4" -o 'jsonpath={.metadata.uid}' 2>/dev/null) && [ -n "$u" ] && break; sleep 1; done
+  "$K3S" kubectl --kubeconfig "$kcf" --request-timeout=5s get crd -o name >"$O/serve-$port-crds.txt" 2>&1 || true
+  kill "$RK_PID" 2>/dev/null || true; for _ in $(seq 1 30); do kill -0 "$RK_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$RK_PID" 2>/dev/null || true; wait "$RK_PID" 2>/dev/null || true; RK_PID=
+  echo "$st ${u:-none}"; }
+# (a) an Established real-cluster CRD (acceptedNames = spec names, shortNames/categories, a decimal schema bound) + one CR,
+# snapshotted from a fresh K3s in embedded-etcd mode (server only); K3s stores the CRD as apiextensions v1beta1 JSON
+R15D=/var/lib/rk-f329-r15; R15_KC=$W/k3s-r15.yaml; rm -rf "${R15D:?}"; R15WHY=""; SN_R15=""; CRATE_UID=""; R15_NAMES="?"
+"$K3S" server --cluster-init --disable-agent --write-kubeconfig "$R15_KC" --data-dir "$R15D" --disable "servicelb,metrics-server,traefik" \
+  >>"$O/k3s-r15.log" 2>&1 & K3S_PID=$!
+if ! wait_api "$R15_KC" "K3s (r15 etcd)" "$K3S_PID"; then R15WHY="K3s (r15 etcd) never served: $(tail -c 200 "$O/k3s-r15.log" | tr '\n' ' ')"
+elif ! kc "$R15_KC" apply -f - >>"$O/k3s-r15.log" 2>&1 <<'YAML'
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: crates.r15.example.com}
+spec:
+  group: r15.example.com
+  scope: Namespaced
+  names: {plural: crates, singular: crate, kind: Crate, listKind: CrateList, shortNames: [crt], categories: [r15]}
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec: {type: object, properties: {size: {type: number, minimum: 3.7e-22}}}
+YAML
+then R15WHY="r15 CRD apply failed"
+elif ! kc "$R15_KC" wait --for condition=established --timeout=90s crd/crates.r15.example.com >>"$O/k3s-r15.log" 2>&1; then R15WHY="r15 CRD never Established"
+else
+  for _ in $(seq 1 30); do kc "$R15_KC" apply -f - >>"$O/k3s-r15.log" 2>&1 <<'YAML' && break; sleep 2; done
+apiVersion: r15.example.com/v1
+kind: Crate
+metadata: {name: c1, namespace: default}
+spec: {size: 2.5}
+YAML
+  CRATE_UID=$(kc "$R15_KC" get crates.r15.example.com c1 -n default -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+  R15_NAMES=$(kc "$R15_KC" get crd crates.r15.example.com -o json | python3 -I -c 'import json, sys
+c = json.load(sys.stdin); s = c["spec"]["names"]; a = c["status"]["acceptedNames"]
+print("acceptedNames==spec.names" if s == a else "DIFFER spec=%s accepted=%s" % (json.dumps(s), json.dumps(a)))' 2>&1 || echo "?")
+  if [ -z "$CRATE_UID" ]; then R15WHY="r15 Crate default/c1 has no uid"
+  elif "$K3S" etcd-snapshot save --data-dir "$R15D" --name r15crd --etcd-snapshot-compress=false >>"$O/k3s-r15.log" 2>&1; then
+    SN_R15=$(ls -1 "$R15D"/server/db/snapshots/r15crd* 2>/dev/null | head -n 1); [ -n "$SN_R15" ] || R15WHY="r15 snapshot file missing"
+  else R15WHY="r15 etcd-snapshot save failed"; fi
+fi
+note "r15 premise: K3s CRD crates.r15.example.com, $R15_NAMES, Crate default/c1 uid ${CRATE_UID:-none}, snapshot ${SN_R15:-none}${R15WHY:+; setup: $R15WHY}"
+stop_k3s
+# (b) RC16FA-03-B staging: a REAL healthy SQLite rollback tail. K3s in its default kine/SQLite mode (no --cluster-init,
+# server only), stopped; then on its state.db: a committed write followed by a large transaction whose dirty pages SPILL into
+# the WAL (commit size 0) and is ROLLED BACK, copied while that connection is open (so nothing checkpoints them)
+SQ_DATA=/var/lib/rk-f329-sqlite; rm -rf "${SQ_DATA:?}"; SQ_KC=$W/k3s-sqlite.yaml
+"$K3S" server --disable-agent --write-kubeconfig "$SQ_KC" --data-dir "$SQ_DATA" --disable "servicelb,metrics-server,traefik" \
+  >>"$O/k3s-sqlite.log" 2>&1 & K3S_PID=$!
+sqok=no
+for _ in $(seq 1 240); do kill -0 "$K3S_PID" 2>/dev/null || break
+  [ -s "$SQ_KC" ] && "$K3S" kubectl --kubeconfig "$SQ_KC" --request-timeout=5s create configmap -n default r15-sq --from-literal=k=v >/dev/null 2>&1 && { sqok=yes; break; }; sleep 1; done
+sleep 5; stop_k3s
+rm -rf "${W:?}/sq-tail" "${W:?}/sq-ctl"; mkdir -p "$W/sq-tail" "$W/sq-ctl"
+SQP=$(python3 -I - "$SQ_DATA/server/db/state.db" "$W/sq-tail" "$W/sq-ctl" <<'PY' 2>&1
+import os, shutil, sqlite3, struct, sys
+db, tail, ctl = sys.argv[1:4]
+c = sqlite3.connect(db, isolation_level=None)
+c.execute("PRAGMA journal_mode=WAL")
+c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+c.execute("PRAGMA wal_autocheckpoint=0")
+c.execute("PRAGMA cache_size=8")
+c.execute("UPDATE kine SET name = name WHERE id = (SELECT max(id) FROM kine)")
+committed = os.path.getsize(db + "-wal")
+c.execute("BEGIN")
+for i in range(4000):
+    c.execute("INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value) VALUES (?,1,0,0,0,0,?,?)",
+              ("/registry/rk-spill/%d" % i, b"x" * 2000, b""))
+spilled = os.path.getsize(db + "-wal")
+c.execute("ROLLBACK")
+for f in ("", "-wal"):
+    shutil.copyfile(db + f, os.path.join(tail, "state.db" + f)); shutil.copyfile(db + f, os.path.join(ctl, "state.db" + f))
+w = open(os.path.join(tail, "state.db-wal"), "rb").read()
+ps = struct.unpack(">I", w[8:12])[0]; salts = w[16:24]; frames = []
+for off in range(32, len(w) - 24 - ps + 1, 24 + ps):
+    pg, size = struct.unpack(">II", w[off:off + 8]); frames.append((size, w[off + 8:off + 16] == salts))
+last = max((i for i, (s, _) in enumerate(frames) if s), default=-1)
+tailn = sum(1 for s, same in frames[last + 1:] if same and s == 0)
+print("wal bytes committed=%d after-spill=%d frames=%d last-commit-frame=%d same-salt-uncommitted-tail=%d" % (committed, spilled, len(frames), last, tailn), flush=True)
+os._exit(0)
+PY
+) || true
+note "r15 03-B premise: K3s sqlite up+configmap: $sqok; $SQP"
+if [ "$sqok" != yes ] || ! grep -q 'same-salt-uncommitted-tail=[1-9]' <<<"$SQP" || ! grep -q 'last-commit-frame=[0-9]' <<<"$SQP"; then
+  case_line r15_03b_real_sqlite_rollback_tail_checkpoint_hint_exit4_info INFO "NOT_COVERED: no committed WAL with a spilled rolled-back tail could be staged ($SQP)"
+  case_line r15_03b_checkpointed_copy_control_imported FAIL "setup: the K3s sqlite state could not be staged (K3s up+configmap: $sqok; $SQP)"
+else
+  wb=$(sha256sum "$W/sq-tail/state.db-wal" | cut -c1-64)
+  imp15 r15-03b "$W/sq-tail/state.db"
+  wsame=no; [ "$(sha256sum "$W/sq-tail/state.db-wal" | cut -c1-64)" = "$wb" ] && wsame=yes
+  hint=no; grep -q 'PRAGMA wal_checkpoint(TRUNCATE)' <<<"$R15J" && hint=yes
+  ekind=$(python3 -I -c 'import json, sys; print((json.loads(sys.argv[1]).get("error") or {}).get("kind", ""))' "$R15J" 2>/dev/null || echo "?")
+  case_line r15_03b_real_sqlite_rollback_tail_checkpoint_hint_exit4_info INFO "[RC16FA-03-B] (proven on the integrity pair; reference only here) real K3s state.db + WAL with a spilled rolled-back tail: rc=$R15RC (integrity wants 4), error kind '$ekind', checkpoint hint: $hint, db unchanged $R15SAME, wal unchanged $wsame, data dir created $R15CREATED"
+  # COUNTED control: follow the hint on a copy (checkpoint TRUNCATE drops the uncommitted tail), then import; the stock K3s
+  # sqlite state holds its v1beta1-stored CRDs, so a head without the F-329 conversion refuses it
+  ck=$(python3 -I -c 'import sqlite3, sys
+c = sqlite3.connect(sys.argv[1]); print(c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()); c.close()' "$W/sq-ctl/state.db" 2>&1) || true
+  imp15 r15-03b-ctl "$W/sq-ctl/state.db"
+  k=$(haskey15 r15-sq)
+  why="real K3s sqlite state.db after PRAGMA wal_checkpoint(TRUNCATE) ($ck): rc=$R15RC (want 0), data dir created $R15CREATED, report names configmap r15-sq: $k, rejects ${R15REJ:0:200}, error $(emsg15)"
+  if [ "$R15RC" = 0 ] && [ "$R15CREATED" = yes ]; then case_line r15_03b_checkpointed_copy_control_imported PASS "$why"; else case_line r15_03b_checkpointed_copy_control_imported FAIL "$why"; fi
+fi
+# (c) COUNTED availability: the Established K3s CRD + Crate imports (--skip-rejects as on the integrity pair) and is served
+if [ -z "$SN_R15" ]; then case_line r15_k3s_established_crd_imports_and_serves FAIL "setup: $R15WHY"
+else
+  imp15 r15-crd "$SN_R15" --skip-rejects
+  crej=$(tr ';' '\n' <<<"$R15REJ" | grep -c 'crates' || true); cn=$(rescount15 crates.r15.example.com)
+  read -r cst cuid < <(if [ "$R15RC" = 0 ] && [ "$R15CREATED" = yes ]; then serve_uid15 "$W/dd-r15-crd" 16452 crates.r15.example.com default c1; else echo "not-started none"; fi)
+  why="K3s etcd snapshot with Established CRD crates.r15.example.com ($R15_NAMES) + Crate default/c1, --skip-rejects: rc=$R15RC (want 0), rejects naming crates: $crej, report resources[crates.r15.example.com]=$cn, reopened server $cst, served uid $cuid (want $CRATE_UID), served CRDs: $(grep -c customresourcedefinition "$O/serve-16452-crds.txt" 2>/dev/null || echo 0); all rejects ${R15REJ:0:200}; error $(emsg15)"
+  if [ "$R15RC" = 0 ] && [ "$crej" = 0 ] && [ "$cuid" = "$CRATE_UID" ]; then case_line r15_k3s_established_crd_imports_and_serves PASS "$why"; else case_line r15_k3s_established_crd_imports_and_serves FAIL "$why"; fi
+  imp15 r15-crd-strict "$SN_R15"
+  note "r15 availability, strict (no --skip-rejects) reference: rc=$R15RC, rejects ${R15REJ:0:300}, error $(emsg15)"
+fi
 log "done: $(grep -c ' PASS' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL' "$O/cases.txt" || true) FAIL"
 exit 0
