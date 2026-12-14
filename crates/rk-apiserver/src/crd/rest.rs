@@ -51,7 +51,7 @@ use super::watch::WatchTarget;
 use crate::admission::{Admit, Gvr};
 use crate::alloc::{ALLOC_ATTEMPTS, alloc_exhausted};
 use crate::auth::{AuthzAttributes, check};
-use crate::delete_flow::{Begin, DeleteFlow, Next, Phase};
+use crate::delete_flow::{Begin, Deadline, DeleteFlow, Next, Phase};
 use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
@@ -3393,7 +3393,8 @@ where
     /// finalizers, or whose GC finalizers the options change, takes the
     /// finalizer update ([`Self::cr_delete_update`]); any other is removed
     /// directly ([`Self::cr_delete_remove`]). Storage errors name the key
-    /// upstream reports ([`CrRef::upstream_key`]).
+    /// upstream reports ([`CrRef::upstream_key`]). Rounds run until
+    /// `deadline`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn cr_delete(
         &self,
@@ -3404,6 +3405,7 @@ where
         dry_run: bool,
         identity: Option<&Identity>,
         collection: bool,
+        deadline: Deadline,
     ) -> ApiResult<DeleteOutcome<Value>> {
         validate_delete_options(opts)?;
         let unsafe_ignore_read_errors =
@@ -3432,9 +3434,9 @@ where
             .as_deref()
             .is_some_and(|p| p.resource_version.is_some());
         let mut flow = CrFlow::new(pinned_rv, dry_run);
-        // F-308: lost delete races retry until the request deadline.
-        let mut budget = PatchRetry::new();
-        while budget.next_round().await {
+        // Refreshes, phase changes and lost writes retry until the deadline.
+        let mut rounds = deadline.rounds();
+        while rounds.next().await {
             let read = match flow.take_read() {
                 Some(read) => read,
                 None => self.cr_entry(r, &key, name).await?,
@@ -3716,6 +3718,7 @@ where
                 !opts.dry_run.is_empty(),
                 Some(c.req.identity),
                 false,
+                Deadline::named_delete(c.q().timeout),
             )
             .await?;
         let obj = match out {
@@ -3771,6 +3774,7 @@ where
         check_delete_collection_options(&opts)?;
         let dry_run = !opts.dry_run.is_empty();
         let (meta, items) = self.cr_list(r, c.ns, &list).await?;
+        let deadline = Deadline::request(c.q().timeout);
         for it in &items {
             let m = stored_meta(it)?;
             match self
@@ -3782,6 +3786,7 @@ where
                     dry_run,
                     Some(c.req.identity),
                     true,
+                    deadline,
                 )
                 .await
             {
