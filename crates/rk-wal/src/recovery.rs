@@ -17,22 +17,28 @@
 //!    ([`crate::frame::FrameError::UnknownRecordKind`]) is refused like an unsupported header.
 //!    * **Interior damage (step 3a)** (newest live segment only, still read-only): when its scan
 //!      stops on anything but [`StopReason::SegmentFull`], every later 4 KiB block of that segment
-//!      is probed for a CRC-valid frame of the **same epoch** with `seq >= next_seq`
-//!      ([`crate::frame::decode_successor`]). Frames are appended in order and each is durable
-//!      before the next starts, and an epoch names one activation of one slot, so such a frame
-//!      proves the stopping frame was once durable: the stop is media damage hiding acknowledged
-//!      records, not a torn tail (etcd likewise treats a CRC mismatch before the last record as
-//!      corruption). It is recorded as [`RecoveryReport::interior_damage`]. Under
-//!      [`ChainBreakPolicy::Refuse`] (single voter) open refuses with
-//!      [`crate::WalErrorKind::Corrupt`] naming the slot and offset, before any byte is written,
-//!      whenever a hidden record lies above the compaction floor (always, for
+//!      is probed for evidence of a later frame of the **same epoch**: a CRC-valid frame with `seq`
+//!      at least `next_seq` ([`crate::frame::decode_successor`]), or a structurally valid header
+//!      ([`crate::frame::peek_frame_header`]) whose CRC or payload is damaged but whose `seq` above
+//!      `next_seq`, first index and offset can only follow the stop. Frames are appended in order,
+//!      each is durable before the next starts, every frame spans at least one block and one
+//!      record, and an epoch names one activation of one slot, so such a frame proves the stopping
+//!      frame was once durable: the stop is media damage hiding acknowledged records, not a torn
+//!      tail (etcd likewise treats a CRC mismatch before the last record as corruption). A **run**
+//!      of damaged frames is therefore caught as long as any later header survives. It is recorded
+//!      as [`RecoveryReport::interior_damage`]. Under [`ChainBreakPolicy::Refuse`] (single voter)
+//!      open refuses with [`crate::WalErrorKind::Corrupt`] naming the slot and offset, before any
+//!      byte is written, whenever a hidden record lies above the compaction floor (always, for
 //!      [`crate::WalEngine::open_read_only`]). Hidden records all at or below the floor are covered
 //!      by the checkpoint, which is what a cut in the middle of a reset scrub leaves behind, so
 //!      that case keeps converging. [`ChainBreakPolicy::TruncateToPrefix`] (HA voter) keeps the
 //!      valid prefix exactly as for a chain break: its durable vote watermark (`rk-raft-store`
 //!      `ha::durability`) already covers post-ack loss of durable frames and the leader
-//!      re-replicates the suffix. A damaged *last* frame has no successor and stays
-//!      indistinguishable from a torn append: it is truncated as before.
+//!      re-replicates the suffix. **Known limit:** when nothing recognisable survives after the
+//!      stop (a damaged last frame, or a suffix erased entirely), the stop stays indistinguishable
+//!      from a torn append and is truncated; one group-commit frame may carry several separately
+//!      answered proposals. Closing that needs a durable commit boundary (an on-disk format
+//!      change).
 //! 4. Every later segment must start exactly at the previous segment's `(next_seq,
 //!    next_index)`; otherwise it and everything after it is an [`SlotState::Orphan`] and
 //!    [`RecoveryReport::chain_break`] is set.
