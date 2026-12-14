@@ -111,7 +111,11 @@ async fn drain_cordons_and_stays_ready_then_rejoin_reopens() {
     assert_eq!(back.cordon, CordonState::Done);
     assert_eq!(h.kubelet.leave_mode(), None);
     assert_eq!(cordon(&h), (false, false));
-    assert!(h.has_event("NodeRejoin", "admitting pods again"));
+    // Events are delivered off the caller's path (queued, `events` docs).
+    wait_until("NodeRejoin event", Duration::from_secs(10), || {
+        h.has_event("NodeRejoin", "admitting pods again")
+    })
+    .await;
     h.create_pod(&pod("after", vec![container("after")]));
     ready(&h, "after").await;
     // The drained pod stays terminated (its controller replaced it).
