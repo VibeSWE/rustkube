@@ -1123,8 +1123,10 @@ impl Rt {
         let Ok(leaf) = ids::pidns_init_leaf(&self.cfg.cgroup_parent, pod) else {
             return PinCheck::Dead("no reaper leaf".to_owned());
         };
-        let Some(dir) = self.retained_sandbox_path(pod) else {
-            return PinCheck::Dead("sandbox directory not retained".to_owned());
+        // F340-R3-9: a directory still pending is inconclusive, not dead.
+        let dir = match self.retained_dir_for_check(pod) {
+            Ok(dir) => dir,
+            Err(check) => return check,
         };
         match launch::verify_pod_pid_ns(&dir, Some(&leaf)) {
             Ok(()) => PinCheck::Live,
@@ -1136,8 +1138,9 @@ impl Rt {
     /// F-340: the sandbox's recorded user namespace `m` against its pin and
     /// map ([`crate::userns::check_sandbox_userns_pin`]).
     fn userns_check(&self, pod: &PodUid, m: api::UserNsMapping) -> PinCheck {
-        let Some(dir) = self.retained_sandbox_path(pod) else {
-            return PinCheck::Dead("sandbox directory not retained".to_owned());
+        let dir = match self.retained_dir_for_check(pod) {
+            Ok(dir) => dir,
+            Err(check) => return check,
         };
         match crate::userns::check_sandbox_userns_pin(&dir, m) {
             Ok(true) => PinCheck::Live,
@@ -4088,6 +4091,44 @@ mod tests {
         );
         assert_eq!(f340_scoped_state(&rt, &pod), Some(SandboxState::Unknown));
         f340_chmod(&sb, 0o755);
+        assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady, "no reaper");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F340-R3-9: a `shareProcessNamespace` sandbox whose retained directory
+    /// is still pending (it could not be opened at recovery for another
+    /// reason than its absence) is unknown: its shared PID namespace check
+    /// cannot be made, so it never turns `NotReady` (a teardown of what may
+    /// be a healthy sandbox); the definite verdict returns once the
+    /// directory is reopened.
+    #[test]
+    fn f340_r3_9_a_pending_directory_keeps_a_shared_pid_sandbox_unknown() {
+        let (mut rt, peer, dir, pod, _id) = f340_rebooted_rt_with("f340-r39", true);
+        crate::bootmark::record(rt.journal.dir_fd(), F340_NEW_BOOT).unwrap();
+        crate::wire::send(&peer, &crate::wire::Msg::bare(crate::wire::Op::End), &[]).unwrap();
+        let sb = rt.sandbox_path(&pod).unwrap();
+        if !f340_chmod(&sb, 0o000) {
+            eprintln!("skipped: this user reads mode-000 directories (root)");
+            f340_chmod(&sb, 0o755);
+            return;
+        }
+        let run_fd = f340_run_fd(&dir);
+        rt.recover_in_boot(run_fd.as_fd(), Ok(F340_NEW_BOOT))
+            .unwrap();
+        assert!(rt.sandbox_dirs_pending.contains_key(&pod), "pending");
+        for _relist in 0..2 {
+            let r = rt.sandbox_statuses(false);
+            assert!(
+                matches!(&r, Err((ErrorCode::Unavailable, m)) if m.contains("could not be verified")),
+                "a pending shared-PID sandbox was reported {r:?}"
+            );
+            assert_eq!(f340_scoped_state(&rt, &pod), Some(SandboxState::Unknown));
+        }
+        assert!(!rt.journal.state().sandboxes[&pod].stopped, "not retired");
+        f340_chmod(&sb, 0o755);
+        rt.retry_sandbox_dirs();
+        assert!(rt.sandbox_dirs.contains_key(&pod), "reopened");
         assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady, "no reaper");
         drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
