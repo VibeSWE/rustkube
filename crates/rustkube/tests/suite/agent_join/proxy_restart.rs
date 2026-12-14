@@ -303,8 +303,8 @@ async fn disabling_the_proxy_retires_the_kept_table() {
     let held = nft.acquire_table_ownership(RUSTKUBE_TABLE).unwrap();
     let err = Box::pin(start_agent(cfg.clone()))
         .await
-        .err()
-        .expect("refused");
+        .map(drop)
+        .expect_err("refused");
     assert!(err.to_string().contains("retire proxy table"), "{err}");
     assert_eq!(nft.state_snapshot(), before, "untouched");
     drop(held);
