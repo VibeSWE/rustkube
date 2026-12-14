@@ -486,8 +486,8 @@ pub fn render(
                     "--data-dir {data} is the server's data dir: give the agent its own"
                 ));
             }
-            let rt_words = rt_args(b, data);
-            check_rt_args(&rt_words)?;
+            check_rt_args(&rt_args(b, data))?;
+            let rt_exec = rt_exec(b, data);
             let rt = format!(
                 "{}\
                  [Unit]\n\
@@ -499,7 +499,7 @@ pub fn render(
                  EnvironmentFile=-{AGENT_ENV_FILE}\n\
                  ExecStartPre=/bin/mkdir -p -m 0700 {AGENT_RUN_DIR}\n\
                  ExecStartPre=/bin/mkdir -p {AGENT_CGROUP_PARENT} {data}/logs {data}/kubelet/pods\n\
-                 ExecStart={b} __anchor --socket {AGENT_ANCHOR} -- {b} __rt {rt_words}\n\
+                 ExecStart={rt_exec}\n\
                  {}",
                 header(AGENT_RT_UNIT),
                 service_common(AGENT_RT_KILL_MODE, AGENT_RT_KILL_WHY)
@@ -853,6 +853,15 @@ fn runtime_roots(data: &Path) -> [PathBuf; 2] {
     [volume_root(data), data.join("logs")]
 }
 
+/// The agent runtime unit's `ExecStart=` command for binary `b` and agent
+/// data root `data`: the anchor, then `rustkube __rt` ([`rt_args`]).
+fn rt_exec(b: &str, data: &str) -> String {
+    format!(
+        "{b} __anchor --socket {AGENT_ANCHOR} -- {b} __rt {}",
+        rt_args(b, data)
+    )
+}
+
 /// The words of the `rustkube __rt` arguments of the agent runtime unit
 /// for binary `b` and agent data root `data`.
 fn rt_args(b: &str, data: &str) -> String {
@@ -938,8 +947,9 @@ struct HostView<'a> {
 }
 
 /// R3-6 / A2-13: what becomes of a running agent runtime. Its settings
-/// (from its real argv; on a dual-role host from its unit file, S3: never
-/// a live process there) must match the new agent's
+/// (from its real argv, R6-2 on a dual-role host too: there
+/// [`running_rt_is_rendered`] has already compared it word for word) must
+/// match the new agent's
 /// ([`colocation::rt_compatible`]), else the install is refused before
 /// anything is written; a compatible one is never restarted here.
 ///
@@ -974,12 +984,7 @@ fn rt_plan(
         .as_deref()
         .and_then(|f| probe.read(f).ok())
         .unwrap_or_default();
-    let running = if roles.server.is_some() {
-        unit_rt_args(&old)
-            .ok_or_else(|| format!("{AGENT_RT_UNIT}: its unit file runs no `__rt`"))?
-    } else {
-        live_rt_args(unit, probe)?
-    };
+    let running = live_rt_args(unit, probe)?;
     colocation::rt_compatible(&running, &proposed)?;
     // Stale: its unit file differs from the new one. A rerun after an
     // earlier rewrite finds the live arguments differ (R4-4: never file
@@ -1067,9 +1072,11 @@ struct Outcome {
 /// be the default one; no node runtime on the voter's paths; adding the
 /// voter checks the worker's runtime unit (R4-5).
 ///
-/// S3: nothing is compared against a running process. On a dual-role
-/// host the install (re)starts BOTH roles, so the files checked here are
-/// what runs: the result is the other role's unit to restart after this
+/// S3: the server and the agent are never compared against their running
+/// processes: on a dual-role host the install (re)starts BOTH roles, so the
+/// files checked here are what runs (R6-2: the agent runtime, which is
+/// never restarted, must already run exactly what is rendered,
+/// [`running_rt_is_rendered`]): the result is the other role's unit to restart after this
 /// install's own (`None`: a single-role host, or `--no-start`, which is
 /// refused while the other role runs). Concurrent edits of these files
 /// by another root process during an install are out of scope.
@@ -1136,8 +1143,18 @@ fn check_host(
     let server_facts = hostroles::facts_of(&server_command(&server, &server_env)?)?;
     let server_layout =
         colocation::ServerLayout::of_unit(&server, &server_env, inputs.check_config)?;
-    let agent_env = unit_env(&agent, host.read)?;
-    let (cfg, args) = agent_config(&agent, &agent_env)?;
+    // R6-6: an installed worker this binary cannot read (an rc16 unit, or
+    // an edited one) gets the sequence that works.
+    let unreadable = |e: String| match mode {
+        Mode::Server => format!(
+            "{AGENT_UNIT}: {e}: its settings cannot be read (an rc16 worker unit, or an edited \
+             one): nothing was changed; {}",
+            remove_worker_units(roles)
+        ),
+        Mode::Agent(_) => e,
+    };
+    let agent_env = unit_env(&agent, host.read).map_err(unreadable)?;
+    let (cfg, args) = agent_config(&agent, &agent_env).map_err(unreadable)?;
     let agent_layout = colocation::AgentLayout::of(&cfg, args.clone());
     let agent_facts = hostroles::AgentFacts {
         data_dir: cfg.data_dir.clone(),
@@ -1155,6 +1172,16 @@ fn check_host(
         roles.unit(AGENT_RT_UNIT),
         host.probe,
     )?;
+    let rt_command = match mode {
+        Mode::Agent(_) => rendered(AGENT_RT_UNIT)?
+            .exec_start
+            .ok_or_else(|| format!("the rendered {AGENT_RT_UNIT} has no ExecStart"))?,
+        Mode::Server => rt_exec(
+            plain_abs_path("--bin", inputs.bin)?,
+            plain_abs_path("--data-dir", &cfg.data_dir)?,
+        ),
+    };
+    running_rt_is_rendered(roles, &rt_command, host.probe)?;
     if let Mode::Server = mode {
         installed_rt_matches(roles, &agent_facts.data_dir, host.probe)?;
     }
@@ -1169,6 +1196,41 @@ fn check_host(
         ));
     }
     Ok(None)
+}
+
+/// F-324 R6-2: on a dual-role host a running agent runtime is never
+/// restarted by install-service (that stops the node's pods), so the
+/// runtime that stays must be exactly the one this install renders: the
+/// live command line of the process systemd names (`MainPID`, read once
+/// from `/proc/<pid>/cmdline`; no record file) must equal the rendered
+/// runtime `ExecStart` (`rendered`) word for word. A stopped runtime starts
+/// from the unit written here.
+///
+/// # Errors
+/// A different or unreadable command line, with the coordinated stop.
+fn running_rt_is_rendered(
+    roles: &hostroles::Roles,
+    rendered: &str,
+    probe: &dyn colocation::Probe,
+) -> Result<(), String> {
+    let Some(rt) = roles.unit(AGENT_RT_UNIT).filter(|u| u.active) else {
+        return Ok(());
+    };
+    let want: Vec<String> = rendered.split_whitespace().map(str::to_owned).collect();
+    let live = rt.main_pid.and_then(|p| probe.cmdline(p));
+    if live.as_deref() == Some(want.as_slice()) {
+        return Ok(());
+    }
+    let seen = live.map_or_else(
+        || "its command line cannot be read".to_owned(),
+        |w| format!("it runs `{}`", w.join(" ")),
+    );
+    Err(format!(
+        "{AGENT_RT_UNIT} is running and is never restarted by an install, but {seen}, not \
+         `{rendered}` as this install renders it: stop rustkube-agent and rustkube-agent-rt \
+         (pods on this node restart; `systemctl stop rustkube-agent rustkube-agent-rt`), then \
+         rerun"
+    ))
 }
 
 /// S6: what to do about an agent runtime unit without its agent unit (an
@@ -3140,6 +3202,154 @@ mod tests {
         let alone = hostroles::Roles::default();
         assert_eq!(check(&alone, &agent_mode, false), Ok(None));
         assert_eq!(check(&alone, &Mode::Server, false), Ok(None));
+    }
+
+    /// [`check_host`] on a dual-role host with the default units and
+    /// host-gw configuration (`bin` the incoming binary).
+    fn dual_check(
+        roles: &hostroles::Roles,
+        mode: &Mode,
+        probe: &dyn colocation::Probe,
+        bin: &Path,
+    ) -> Result<Option<&'static str>, String> {
+        let c = configs();
+        let units = render(mode, bin, true).unwrap();
+        let read = |p: &Path| -> std::io::Result<String> {
+            if p == Path::new(AGENT_ENV_FILE) {
+                Ok(HOST_GW_ENV.to_owned())
+            } else if p == Path::new(ENV_FILE) {
+                Err(std::io::ErrorKind::NotFound.into())
+            } else {
+                std::fs::read_to_string(p)
+            }
+        };
+        let host = HostView {
+            roles,
+            read: &read,
+            probe,
+        };
+        let inputs = Inputs {
+            unit_dir: Path::new(DEFAULT_UNIT_DIR),
+            bin,
+            check_config: Some(&c.voter),
+            no_start: false,
+        };
+        check_host(mode, &units, &host, &inputs)
+    }
+
+    /// F-324 R6-2, both orders: a running agent runtime (never restarted
+    /// by an install) must run exactly the rendered runtime command, read
+    /// once from its MainPID's command line. A runtime started for another
+    /// data root (its default unit files restored since) or one whose
+    /// command line cannot be read is refused before any write; a stopped
+    /// one is not read.
+    #[test]
+    fn a_drifted_running_runtime_is_refused_on_a_dual_host() {
+        let agent_mode = Mode::Agent(join("https://10.0.0.5:6443"));
+        let agent_units = render(&agent_mode, Path::new(DEFAULT_BIN), true).unwrap();
+        let rt_fragment = Path::new(DEFAULT_UNIT_DIR).join(AGENT_RT_UNIT);
+        let mut roles = running_dual(&agent_units[1].1);
+        roles.units.push(hostroles::UnitState {
+            name: AGENT_RT_UNIT.to_owned(),
+            loaded: true,
+            active: true,
+            fragment: Some(rt_fragment.clone()),
+            main_pid: Some(13),
+            ..hostroles::UnitState::default()
+        });
+        roles.agent_rt = true;
+        let words = |text: &str| -> Vec<String> {
+            text.lines()
+                .find_map(|l| l.strip_prefix("ExecStart="))
+                .unwrap()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect()
+        };
+        let exact = words(&agent_units[0].1);
+        let mut probe = TestProbe::default();
+        probe.files.insert(rt_fragment, agent_units[0].1.clone());
+        probe.cmdlines.insert(13, exact.clone());
+        let bin = Path::new(DEFAULT_BIN);
+        assert_eq!(
+            dual_check(&roles, &agent_mode, &probe, bin),
+            Ok(Some(SERVER_UNIT))
+        );
+        assert_eq!(
+            dual_check(&roles, &Mode::Server, &probe, bin),
+            Ok(Some(AGENT_UNIT))
+        );
+        // Started for /srv/worker; the default units were restored since.
+        let drifted: Vec<String> = exact
+            .iter()
+            .map(|w| w.replace(AGENT_DATA_DIR, "/srv/worker"))
+            .collect();
+        for live in [Some(drifted), None] {
+            let mut probe = TestProbe {
+                files: probe.files.clone(),
+                ..TestProbe::default()
+            };
+            if let Some(w) = live {
+                probe.cmdlines.insert(13, w);
+            }
+            for mode in [&agent_mode, &Mode::Server] {
+                let e = dual_check(&roles, mode, &probe, bin).unwrap_err();
+                assert!(
+                    e.contains("stop rustkube-agent and rustkube-agent-rt")
+                        && e.contains("(pods on this node restart"),
+                    "{e}"
+                );
+            }
+        }
+        // Another incoming binary than the runtime runs: refused as well.
+        let other = Path::new("/opt/rk-new/rustkube");
+        assert!(dual_check(&roles, &Mode::Server, &probe, other).is_err());
+        // A stopped runtime is not read (it starts from the written unit).
+        for u in &mut roles.units {
+            u.active = u.name != AGENT_RT_UNIT;
+        }
+        let silent = TestProbe {
+            files: probe.files.clone(),
+            ..TestProbe::default()
+        };
+        assert_eq!(
+            dual_check(&roles, &agent_mode, &silent, bin),
+            Ok(Some(SERVER_UNIT))
+        );
+    }
+
+    /// F-324 R6-6: adding the server beside the actual rc16 worker pair
+    /// (`agent --join …`, its runtime on /run/rustkube) is refused with the
+    /// worker recovery sequence, not the raw parser error.
+    #[test]
+    fn a_server_beside_an_rc16_worker_gets_the_recovery_sequence() {
+        let rc16_agent = format!(
+            "[Service]\nEnvironmentFile=-{ENV_FILE}\nExecStart={DEFAULT_BIN} agent --join \
+             https://10.0.0.5:6443 --token-file /etc/rustkube/join-token --data-dir \
+             {AGENT_DATA_DIR} $RUSTKUBE_AGENT_ARGS\n"
+        );
+        let unit = |name: &str| hostroles::UnitState {
+            name: name.to_owned(),
+            loaded: true,
+            fragment: Some(Path::new(DEFAULT_UNIT_DIR).join(name)),
+            ..hostroles::UnitState::default()
+        };
+        let roles = hostroles::Roles {
+            units: vec![unit(AGENT_UNIT), unit(AGENT_RT_UNIT)],
+            agent: Some(hostroles::unit_settings(&[rc16_agent])),
+            agent_rt: true,
+            ..hostroles::Roles::default()
+        };
+        let probe = TestProbe::default();
+        let e = dual_check(&roles, &Mode::Server, &probe, Path::new(DEFAULT_BIN)).unwrap_err();
+        assert!(
+            e.contains("an rc16 worker unit")
+                && e.contains("`systemctl disable --now rustkube-agent.service rustkube-agent-rt.service`")
+                && e.contains("`rm -f /etc/systemd/system/rustkube-agent.service /etc/systemd/system/rustkube-agent-rt.service`")
+                && e.contains("`systemctl daemon-reload`")
+                && e.contains("then re-run"),
+            "{e}"
+        );
     }
 
     /// S4 / R5-3: the binary the units run (and the runtime launches) may
