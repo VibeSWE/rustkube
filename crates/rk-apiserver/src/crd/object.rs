@@ -334,7 +334,9 @@ pub(crate) fn encode_storage(obj: &Value, crd: &CompiledCrd) -> ApiResult<Vec<u8
         .ok_or_else(|| ApiError::internal("custom resource definition has no storage version"))?;
     let mut v = convert(obj.clone(), crd, storage)?;
     set_rv(&mut v, "");
-    serde_json::to_vec(&v).map_err(|e| internal("failed to encode object", e))
+    // F-347: stored bytes carry Go's float spelling (`1`, not `1.0`), as
+    // upstream's etcd values do; rc16 `1.0` still decodes to the same value.
+    rk_crd::gojson::to_vec(&v).map_err(|e| internal("failed to encode object", e))
 }
 
 /// The part of a request-version object a subresource write splices into
@@ -553,7 +555,7 @@ pub(crate) fn splice_storage(
     }
     let mut v = convert(stored, crd, storage)?;
     set_rv(&mut v, "");
-    serde_json::to_vec(&v).map_err(|e| internal("failed to encode object", e))
+    rk_crd::gojson::to_vec(&v).map_err(|e| internal("failed to encode object", e))
 }
 
 /// `new` (a client's object at some version) with every member of the

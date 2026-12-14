@@ -578,8 +578,9 @@ impl<W: WatchCursor> CrWatch<W> {
             .unwrap_or("")
             .to_owned();
         let encoded = match self.target {
-            WatchTarget::Object => serde_json::to_vec(obj),
-            WatchTarget::Partial(mav) => serde_json::to_vec(&partial(obj, mav)),
+            // F-347: Go's float spelling, as in responses.
+            WatchTarget::Object => rk_crd::gojson::to_vec(obj),
+            WatchTarget::Partial(mav) => rk_crd::gojson::to_vec(&partial(obj, mav)),
             WatchTarget::Table(include, mav) => {
                 let mut include_object = include;
                 if bookmark && end && include == IncludeObject::None {
@@ -599,7 +600,7 @@ impl<W: WatchCursor> CrWatch<W> {
                     resource_version: rv.clone(),
                     ..TableListMeta::default()
                 };
-                serde_json::to_vec(&rk_crd::table::table(
+                rk_crd::gojson::to_vec(&rk_crd::table::table(
                     &self.r.ver,
                     core::iter::once(obj),
                     &meta,

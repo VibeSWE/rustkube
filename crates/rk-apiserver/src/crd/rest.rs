@@ -812,11 +812,13 @@ fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
     .map_err(|e| ApiError::wire(&e))
 }
 
+/// `v` as response (or patch-base) bytes, floats spelled as Go's
+/// `encoding/json` writes them (F-347, [`rk_crd::gojson`]).
 fn json(v: &Value, pretty: bool) -> ApiResult<Vec<u8>> {
     let r = if pretty {
-        serde_json::to_vec_pretty(v)
+        rk_crd::gojson::to_vec_pretty(v)
     } else {
-        serde_json::to_vec(v)
+        rk_crd::gojson::to_vec(v)
     };
     r.map_err(|e| ApiError::internal(format!("failed to encode object: {e}")))
 }

@@ -244,7 +244,8 @@ fn write_review(
         if i != 0 {
             out.push(b',');
         }
-        serde_json::to_writer(&mut out, o)?;
+        // F-347: webhooks decode with Go; send Go's float spelling.
+        crate::gojson::to_writer(&mut out, o)?;
     }
     out.extend_from_slice(b"],\"uid\":");
     serde_json::to_writer(&mut out, uid)?;
@@ -464,7 +465,7 @@ mod tests {
         let objects = [
             json!({"apiVersion": "example.com/v1", "kind": "Widget",
                    "metadata": {"name": "w", "labels": {"a": "1"}}, "spec": {"size": 1}}),
-            json!({"z": [1, 2.5, -3, null, "x\"\u{1}\u{e9}"],
+            json!({"z": [1, 2.5, 1.0, 1e21, -3, null, "x\"\u{1}\u{e9}"],
                    "a": {"y": 1, "b": 18_446_744_073_709_551_615_u64}}),
             json!(7),
             json!("s"),
@@ -475,7 +476,7 @@ mod tests {
                 ("apiextensions.k8s.io/v1", "u-1", "example.com/v2"),
                 ("apiextensions.k8s.io/v1beta1", "we\"ird\n", "g/v\u{e9}"),
             ] {
-                let tree = serde_json::to_vec(&json!({
+                let tree = crate::gojson::to_vec(&json!({
                     "apiVersion": av,
                     "kind": "ConversionReview",
                     "request": {"uid": uid, "desiredAPIVersion": desired, "objects": objs}
@@ -484,6 +485,21 @@ mod tests {
                 assert_eq!(write_review(av, uid, desired, objs).unwrap(), tree);
             }
         }
+    }
+
+    /// F-347: a conversion webhook (Go) reads the float spelling upstream
+    /// sends: `1` and `1e+21`, never `1.0` / `1e21`.
+    #[test]
+    fn f347_review_objects_use_go_float_spelling() {
+        let objs = [json!({"spec": {"i": 1.0, "e": 1e21, "p": 9_223_372_036_854_775_808_u64}})];
+        let body =
+            String::from_utf8(write_review("apiextensions.k8s.io/v1", "u", "g/v2", &objs).unwrap())
+                .unwrap();
+        assert!(
+            body.contains(r#""spec":{"e":1e+21,"i":1,"p":9223372036854775808}"#)
+                || body.contains(r#""spec":{"i":1,"e":1e+21,"p":9223372036854775808}"#),
+            "{body}"
+        );
     }
 
     #[derive(Debug)]

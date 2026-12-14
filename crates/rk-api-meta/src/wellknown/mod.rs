@@ -100,6 +100,13 @@ pub fn write_json_float(f: f64, out: &mut Vec<u8>) {
     json::write_go_float(f, out);
 }
 
+/// [`write_json_float`]'s bytes for `f`, passed to `k` from a stack buffer
+/// (zero heap allocations) — for encoders that write into an `io::Write`
+/// rather than a `Vec`.
+pub fn with_json_float<R>(f: f64, k: impl FnOnce(&[u8]) -> R) -> R {
+    json::with_go_float(f, k)
+}
+
 /// Decodes the JSON string token starting at `b[start] == b'"'` into `out`
 /// with Go's replacement rules (each invalid UTF-8 byte and each unpaired
 /// surrogate becomes U+FFFD; raw control characters are rejected); returns
