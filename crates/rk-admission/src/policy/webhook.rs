@@ -31,8 +31,8 @@ use serde_json::{Map, Value, json};
 
 use super::cel::{Activation, CompiledExpr, Evaluator};
 use super::matching::{
-    MatchInputs, RequestAttrs, namespace_selector_matches, object_selector_matches,
-    rules_match_version, validate_rule_with_operations,
+    MatchInputs, OperationOptions, RequestAttrs, namespace_selector_matches,
+    object_selector_matches, rules_match_version, validate_rule_with_operations,
 };
 use super::validating::{compile_match_conditions, eval_match_conditions};
 use super::{FailurePolicy, MatchPolicy, ReinvocationPolicy};
@@ -745,8 +745,9 @@ fn string_map(v: Option<&Value>) -> BTreeMap<String, String> {
 }
 
 /// Builds the `AdmissionRequest` (`request` in `AdmissionReview` and the
-/// `request` CEL variable). `options` is the operation's
-/// `CreateOptions` / `UpdateOptions` / `DeleteOptions`.
+/// `request` CEL variable). `options` is the operation's decoded
+/// `CreateOptions` / `UpdateOptions` / `DeleteOptions`
+/// ([`RequestAttrs::options`]).
 #[must_use]
 pub fn request_json(req: &RequestAttrs, object: Option<&Value>, old: Option<&Value>) -> Value {
     let (kg, kv) = req.kind_group_version();
@@ -803,15 +804,78 @@ pub fn request_json(req: &RequestAttrs, object: Option<&Value>, old: Option<&Val
     r.insert("oldObject".to_owned(), old.cloned().unwrap_or(Value::Null));
     r.insert("dryRun".to_owned(), Value::Bool(req.dry_run));
     if !options_kind.is_empty() {
-        let mut o = Map::new();
-        o.insert("apiVersion".to_owned(), Value::from("meta.k8s.io/v1"));
-        o.insert("kind".to_owned(), Value::from(options_kind));
-        if req.dry_run {
-            o.insert("dryRun".to_owned(), json!(["All"]));
-        }
-        r.insert("options".to_owned(), Value::Object(o));
+        r.insert("options".to_owned(), options_json(req, options_kind));
     }
     Value::Object(r)
+}
+
+/// `request.options`: the operation's decoded options under
+/// `meta.k8s.io/v1` (upstream sets that group version on them before
+/// admission, whatever group version a `DeleteOptions` body named).
+/// Options of another operation's shape are never mixed in.
+fn options_json(req: &RequestAttrs, kind: &'static str) -> Value {
+    use crate::object::AdmissionOperation as Op;
+    let mut o = Map::new();
+    o.insert("apiVersion".to_owned(), Value::from("meta.k8s.io/v1"));
+    o.insert("kind".to_owned(), Value::from(kind));
+    match (&req.options, req.operation) {
+        (OperationOptions::Delete(d), Op::Delete) => {
+            if let Some(g) = d.grace_period_seconds {
+                o.insert("gracePeriodSeconds".to_owned(), Value::from(g));
+            }
+            if let Some(p) = d.preconditions.as_deref() {
+                let mut pm = Map::new();
+                if let Some(uid) = p.uid.as_deref() {
+                    pm.insert("uid".to_owned(), Value::from(uid));
+                }
+                if let Some(rv) = p.resource_version.as_deref() {
+                    pm.insert("resourceVersion".to_owned(), Value::from(rv));
+                }
+                o.insert("preconditions".to_owned(), Value::Object(pm));
+            }
+            if let Some(od) = d.orphan_dependents {
+                o.insert("orphanDependents".to_owned(), Value::Bool(od));
+            }
+            if let Some(pp) = d.propagation_policy.as_deref() {
+                o.insert("propagationPolicy".to_owned(), Value::from(pp));
+            }
+            if !d.dry_run.is_empty() {
+                o.insert("dryRun".to_owned(), json!(d.dry_run));
+            }
+            if let Some(ig) = d.ignore_store_read_error_with_cluster_breaking_potential {
+                o.insert(
+                    "ignoreStoreReadErrorWithClusterBreakingPotential".to_owned(),
+                    Value::Bool(ig),
+                );
+            }
+        }
+        (
+            OperationOptions::Write {
+                field_manager,
+                field_validation,
+            },
+            Op::Create | Op::Update,
+        ) => {
+            if req.dry_run {
+                o.insert("dryRun".to_owned(), json!(["All"]));
+            }
+            if !field_manager.is_empty() {
+                o.insert(
+                    "fieldManager".to_owned(),
+                    Value::from(field_manager.as_str()),
+                );
+            }
+            if !field_validation.is_empty() {
+                o.insert("fieldValidation".to_owned(), Value::from(*field_validation));
+            }
+        }
+        _ => {
+            if req.dry_run {
+                o.insert("dryRun".to_owned(), json!(["All"]));
+            }
+        }
+    }
+    Value::Object(o)
 }
 
 fn meta_field<'a>(obj: &'a Value, field: &str) -> &'a Value {

@@ -54,11 +54,11 @@ use crate::auth::{AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, NS_FENCE_ATTEMPTS,
-    NamespaceFence, PatchRetry, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
-    check_delete_collection_options, dedup_owner_references, encode_continue,
-    encode_inconsistent_continue, grow_list_fetch_limit, mark_as_deleting, parse_rv, rel_key,
-    rv_string, validate_delete_options, validate_list_params,
+    ApiPipeline, CONTINUE_EXPIRED, ClientOptions, FRESH_LIST_RETRIES, ListParams,
+    NS_FENCE_ATTEMPTS, NamespaceFence, PatchRetry, REMAINING_COUNT_BUDGET, WriteOpts,
+    admitted_delete_grace, apply_gc_finalizers, check_delete_collection_options,
+    dedup_owner_references, encode_continue, encode_inconsistent_continue, grow_list_fetch_limit,
+    mark_as_deleting, parse_rv, rel_key, rv_string, validate_delete_options, validate_list_params,
 };
 use crate::quota::{ChargeReq, QuotaCharge};
 use crate::rest::{
@@ -232,6 +232,8 @@ pub(crate) struct CrWrite<'a> {
     /// The caller, for admission (`None`: the in-process CRD finalization
     /// controller, whose instance deletes are not admitted).
     pub(crate) identity: Option<&'a Identity>,
+    /// The client's decoded operation options (`request.options`).
+    pub(crate) options: ClientOptions<'a>,
 }
 
 impl<'a> CrWrite<'a> {
@@ -242,6 +244,7 @@ impl<'a> CrWrite<'a> {
             tracking: Tracking::Off,
             patch: false,
             exact: false,
+            options: self.options,
         }
     }
 
@@ -1615,7 +1618,11 @@ where
                 .await?;
         }
         if self.hooks.active() {
-            let req = cr_hook_request(self, r, &a, &opts);
+            let mut req = cr_hook_request(self, r, &a, &opts);
+            if let rk_admission::policy::OperationOptions::Delete(o) = &mut req.options {
+                o.grace_period_seconds =
+                    admitted_delete_grace(meta, o.grace_period_seconds, |_| None);
+            }
             let old_full = full_object(r, obj, meta)?;
             let versions = Some(CrVersions { crd: &r.crd });
             Box::pin(self.hooks_delete(&req, &old_full, versions)).await?;
@@ -2120,6 +2127,7 @@ where
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
+            options: ClientOptions::write(c.q()),
         };
         let out = self.cr_create(r, c.ns, obj, meta, w).await?;
         self.cr_object_reply(c, r, n, 201, &out, warnings)
@@ -2368,6 +2376,7 @@ where
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
+            options: ClientOptions::write(c.q()),
         };
         let out = self
             .cr_update_put(r, c.ns, c.name(), obj, meta, c.info.subresource, w)
@@ -2703,6 +2712,7 @@ where
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
+            options: ClientOptions::write(c.q()),
         };
         let pinned = patch_pinned_rv(kind, c.req.body);
         let mut budget = PatchRetry::new();
@@ -2785,6 +2795,7 @@ where
             dry_run: c.q().dry_run(),
             tracking: Tracking::Applied,
             identity: Some(c.req.identity),
+            options: ClientOptions::write(c.q()),
         };
         let mut create_ok = false;
         let mut budget = PatchRetry::new();
@@ -2955,6 +2966,7 @@ where
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
+            options: ClientOptions::write(c.q()),
         };
         let segs = scale_path_segments(&paths.spec_replicas_path);
         let version_paths_owned = cr_scale_version_paths(r);
@@ -3118,6 +3130,7 @@ where
             dry_run: c.q().dry_run(),
             tracking: Tracking::Applied,
             identity: Some(c.req.identity),
+            options: ClientOptions::write(c.q()),
         };
         let mut budget = PatchRetry::new();
         while budget.next_round().await {
@@ -3339,6 +3352,7 @@ where
             dry_run,
             tracking: Tracking::Off,
             identity,
+            options: ClientOptions::Delete(opts),
         };
         // F-308: lost delete races retry until the request deadline.
         let mut budget = PatchRetry::new();

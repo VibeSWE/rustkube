@@ -745,7 +745,8 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let mut orig = ev.delete_options.as_deref().cloned().unwrap_or_default();
         let dry_run = w.dry_run || !orig.dry_run.is_empty();
-        let wo = WriteOpts::new(w.identity, dry_run);
+        let mut wo = WriteOpts::new(w.identity, dry_run);
+        wo.options = w.options;
         self.admit_pod_subresource(
             ns,
             name,

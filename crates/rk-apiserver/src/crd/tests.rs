@@ -95,6 +95,7 @@ const INTERNAL: CrWrite<'static> = CrWrite {
     dry_run: false,
     tracking: Tracking::Off,
     identity: None,
+    options: crate::pipeline::ClientOptions::None,
 };
 
 #[test]

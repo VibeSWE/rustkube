@@ -233,6 +233,58 @@ pub struct WriteOpts<'a> {
     /// object, the write is abandoned before validation and commit with
     /// [`ApiError::admission_changed_exact_write`].
     pub exact: bool,
+    /// The options the client decoded with the operation, presented to
+    /// dynamic admission as `request.options` ([`ClientOptions::None`]
+    /// for internal writes).
+    pub options: ClientOptions<'a>,
+}
+
+/// The decoded options of a client operation, borrowed from the request:
+/// converted into [`rk_admission::policy::OperationOptions`] only when a
+/// dynamic admission hook is presented the request.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum ClientOptions<'a> {
+    /// No client options (internal writes).
+    #[default]
+    None,
+    /// `CreateOptions` / `UpdateOptions` / `PatchOptions` (converted like
+    /// upstream `patchToCreateOptions` / `patchToUpdateOptions`).
+    Write {
+        /// Explicit `fieldManager` (`""`: not given).
+        field_manager: &'a str,
+        /// Explicit `fieldValidation` (`None`: not given).
+        field_validation: Option<FieldValidation>,
+    },
+    /// `DeleteOptions` as decoded from the body or the query.
+    Delete(&'a DeleteOptions),
+}
+
+impl<'a> ClientOptions<'a> {
+    /// The write options a request's query decodes (`fieldManager` and
+    /// `fieldValidation` exactly as given; `dryRun` travels separately).
+    #[must_use]
+    pub const fn write(q: &rk_wire::QueryOptions<'a>) -> Self {
+        Self::Write {
+            field_manager: q.field_manager,
+            field_validation: q.field_validation_explicit(),
+        }
+    }
+
+    /// The owned admission view.
+    pub(crate) fn to_admission(self) -> rk_admission::policy::OperationOptions {
+        use rk_admission::policy::OperationOptions as O;
+        match self {
+            Self::None => O::Implied,
+            Self::Write {
+                field_manager,
+                field_validation,
+            } => O::Write {
+                field_manager: field_manager.to_owned(),
+                field_validation: field_validation.map_or("", FieldValidation::as_str),
+            },
+            Self::Delete(d) => O::Delete(Box::new(d.clone())),
+        }
+    }
 }
 
 impl<'a> WriteOpts<'a> {
@@ -245,6 +297,7 @@ impl<'a> WriteOpts<'a> {
             tracking: Tracking::Off,
             patch: false,
             exact: false,
+            options: ClientOptions::None,
         }
     }
 
@@ -5395,6 +5448,27 @@ pub(crate) fn before_delete<K: ApiKind>(
     }
 }
 
+/// `DeleteOptions.gracePeriodSeconds` as upstream delete admission reads
+/// it: `Store.Delete` runs `rest.BeforeDelete` on the shared options before
+/// the admission callback, which treats a negative period as `1`, reports a
+/// pending graceful deletion's period when none was requested, and stores
+/// the period a graceful strategy (`graceful`: [`ApiKind::graceful_delete_seconds`])
+/// chose. `meta` is the stored object's.
+pub(crate) fn admitted_delete_grace(
+    meta: &rk_api_meta::ObjectMeta,
+    requested: Option<i64>,
+    graceful: impl FnOnce(Option<i64>) -> Option<i64>,
+) -> Option<i64> {
+    let requested = requested.map(|g| if g < 0 { 1 } else { g });
+    if meta.deletion_timestamp.is_some() {
+        return match meta.deletion_grace_period_seconds.filter(|g| *g != 0) {
+            Some(cur) if requested.is_none() => Some(cur),
+            _ => requested,
+        };
+    }
+    graceful(requested).or(requested)
+}
+
 /// `markAsDeleting`.
 pub(crate) fn mark_as_deleting(m: &mut rk_api_meta::ObjectMeta, now: Time) {
     if m.deletion_timestamp.is_none() && m.generation > 0 {
@@ -5590,6 +5664,27 @@ mod tests {
             overflow.message(),
             r#"resourceVersion: Invalid value: "99999999999999999999999999": strconv.ParseUint: parsing "99999999999999999999999999": value out of range"#,
         );
+    }
+
+    #[test]
+    fn admitted_delete_grace_follows_before_delete() {
+        let none = |_: Option<i64>| None;
+        let mut m = rk_api_meta::ObjectMeta::default();
+        assert_eq!(admitted_delete_grace(&m, None, none), None);
+        assert_eq!(admitted_delete_grace(&m, Some(-5), none), Some(1));
+        assert_eq!(admitted_delete_grace(&m, Some(7), none), Some(7));
+        // A graceful strategy's chosen period.
+        assert_eq!(
+            admitted_delete_grace(&m, None, |r| Some(r.unwrap_or(30))),
+            Some(30)
+        );
+        // Pending graceful deletion: its period unless one was requested.
+        m.deletion_timestamp = Some(Time::from_unix_seconds(100));
+        m.deletion_grace_period_seconds = Some(30);
+        assert_eq!(admitted_delete_grace(&m, None, none), Some(30));
+        assert_eq!(admitted_delete_grace(&m, Some(5), none), Some(5));
+        m.deletion_grace_period_seconds = Some(0);
+        assert_eq!(admitted_delete_grace(&m, None, none), None);
     }
 
     #[test]

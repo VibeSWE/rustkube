@@ -42,7 +42,7 @@ use rk_admission::policy::validating::{EvalInputs, VersionView};
 use rk_admission::policy::webhook::{
     CompiledWebhook, ReviewResponse, check_immutable_metadata, request_json,
 };
-use rk_admission::policy::{MAX_MUTATING_PASSES, RequestAttrs};
+use rk_admission::policy::{MAX_MUTATING_PASSES, OperationOptions, RequestAttrs};
 use rk_admission::{AdmissionError, AdmissionOperation};
 use rk_api_meta::schema::Message;
 use rk_cel::{AuthzCheck, AuthzDecision, CelAuthorizer};
@@ -60,7 +60,7 @@ use crate::crd::convert_ctx::with_conversions;
 use crate::crd::object::CrRetype;
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
-use crate::pipeline::{ApiPipeline, WriteOpts};
+use crate::pipeline::{ApiPipeline, WriteOpts, admitted_delete_grace};
 
 tokio::task_local! {
     static WARNINGS: RefCell<Vec<String>>;
@@ -309,6 +309,7 @@ impl<S: KvStore> ApiPipeline<S> {
             kind_gv: None,
             served_versions: Vec::new(),
             original: None,
+            options: w.options.to_admission(),
         }
     }
 
@@ -1079,7 +1080,13 @@ impl<S: KvStore> ApiPipeline<S> {
             return Ok(());
         }
         let d = K::DEF;
-        let req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
+        let mut req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
+        if let OperationOptions::Delete(o) = &mut req.options {
+            o.grace_period_seconds =
+                admitted_delete_grace(stored.meta(), o.grace_period_seconds, |r| {
+                    stored.graceful_delete_seconds(r)
+                });
+        }
         let old = typed_value(stored)?;
         self.hooks_delete(&req, &old, None).await
     }

@@ -10,10 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rk_api_admissionregistration::{MatchResources, NamedRuleWithOperations, RuleWithOperations};
-use rk_api_meta::LabelSelector;
 use rk_api_meta::validation::{
     BadValue, ErrorList, FieldError, FieldPath, validate_label_selector,
 };
+use rk_api_meta::{DeleteOptions, LabelSelector};
 use rk_client_api::Identity;
 use serde_json::Value;
 
@@ -58,7 +58,38 @@ pub struct RequestAttrs {
     /// presented to a hook at an equivalent version (`requestKind` /
     /// `requestResource` / `requestSubResource`); `None`: this request.
     pub original: Option<Box<RequestCoords>>,
+    /// The decoded options of the operation (`request.options`, upstream
+    /// `admission.Attributes.GetOperationOptions`).
+    pub options: OperationOptions,
 }
+
+/// The options a client sent with the admitted operation, as decoded by
+/// the endpoint handler: what upstream
+/// `pkg/admission/plugin/webhook/request/admissionreview.go` serializes
+/// into `request.options` and the CEL `request.options` variable.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum OperationOptions {
+    /// The path decodes no client options (internal writes): `request.options`
+    /// carries only its type metadata and `dryRun`.
+    #[default]
+    Implied,
+    /// `CreateOptions` / `UpdateOptions`. A PATCH's `PatchOptions` are
+    /// converted exactly like upstream `patchToCreateOptions` /
+    /// `patchToUpdateOptions` (`endpoints/handlers/patch.go`): `force`
+    /// is dropped, the explicit `fieldManager` and `fieldValidation` stay.
+    Write {
+        /// `fieldManager` as given (`""`: not given; never the User-Agent
+        /// fallback the server tracks managed fields under).
+        field_manager: String,
+        /// `fieldValidation` as given (`""`: not given; never the server
+        /// default `Warn`).
+        field_validation: &'static str,
+    },
+    /// `DeleteOptions` as decoded from the body or the query.
+    Delete(Box<DeleteOptions>),
+}
+
+const _: () = assert!(core::mem::size_of::<OperationOptions>() <= 48);
 
 /// Group / version / kind and group / version / resource of a request.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -635,6 +666,7 @@ mod tests {
             kind_gv: None,
             served_versions: Vec::new(),
             original: None,
+            options: OperationOptions::Implied,
         }
     }
 
