@@ -49,9 +49,10 @@ use crate::api::{
     time_to_system,
 };
 pub use crate::csi_claim::{
-    CsiSecrets, LOCAL_VOLUME_FS_GROUP_POLICY, SecretRef, node_affinity_hold, node_secrets,
+    CsiSecrets, LOCAL_VOLUME_FS_GROUP_POLICY, SecretRef, driver_fs_group_policy,
+    node_affinity_hold, node_secrets, operation_csi_volume,
 };
-use crate::csi_claim::{check_claim_volume_mode, driver_fs_group_policy, volume_used};
+use crate::csi_claim::{check_claim_volume_mode, volume_used};
 use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
 use crate::error::{Error, ErrorKind, Result, err};
 pub use crate::image_volume::ImageVolume;
@@ -1222,12 +1223,18 @@ async fn resolve_claim<C: RkClient>(
     if let Some(why) = binding_mismatch(&pvc, &pv_name, &pv) {
         return Ok(ClaimSource::Pending(why));
     }
-    if let Some(why) = node_affinity_hold(client, ctx, &pv_name, &pv, node_name).await? {
-        return Ok(ClaimSource::Pending(why));
-    }
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
     let mut csi = match claim_source(&pv_name, &pv) {
         ClaimSource::Csi(c) => *c,
+        // CSI claims: the CSI host checks nodeAffinity inside every new
+        // stage / publish (upstream `checkNodeAffinity` is part of the mount
+        // operation), never in planning, so drift never stalls a running pod.
+        host @ ClaimSource::HostPath { .. } => {
+            if let Some(why) = node_affinity_hold(client, ctx, &pv_name, &pv, node_name).await? {
+                return Ok(ClaimSource::Pending(why));
+            }
+            return Ok(host);
+        }
         other => return Ok(other),
     };
     csi.pvc_uid.clone_from(&pvc.metadata.uid);
@@ -1726,6 +1733,32 @@ pub async fn fetch_volume_sources<C: RkClient>(
     fetch_volume_sources_with(client, ctx, pod, prev, now, true).await
 }
 
+/// Records the resolution of claim `claim` in `out`.
+///
+/// Like upstream's populator, a claim already set up for this pod (in
+/// the sources committed by its last successful setup) keeps its
+/// handle when re-resolution now fails: its mount stays, and every
+/// other volume (projected tokens, ConfigMaps, Secrets) is refreshed.
+fn commit_claim(
+    out: &mut VolumeSources,
+    prev: Option<&VolumeSources>,
+    claim: String,
+    resolved: ClaimSource,
+) {
+    let failed = matches!(
+        resolved,
+        ClaimSource::Pending(_) | ClaimSource::Unsupported(_)
+    );
+    let kept = prev
+        .and_then(|p| p.claims.get(&claim))
+        .filter(|k| matches!(k, ClaimSource::Csi(_) | ClaimSource::HostPath { .. }));
+    let resolved = match (failed, kept) {
+        (true, Some(kept)) => kept.clone(),
+        _ => resolved,
+    };
+    out.claims.insert(claim, resolved);
+}
+
 /// [`fetch_volume_sources`] with explicit token handling: with
 /// `refresh_tokens == false` every token present in `prev` is reused as-is
 /// (whatever its deadline) — used when only ConfigMaps / Secrets must be
@@ -1825,7 +1858,7 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             &mut out,
         )
         .await?;
-        out.claims.insert(claim, resolved);
+        commit_claim(&mut out, prev, claim, resolved);
     }
     let used_vols = referenced_volume_names(pod);
     for vol in &pod.spec.volumes {

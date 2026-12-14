@@ -3787,18 +3787,59 @@ fn assert_held(h: &Harness, name: &str, uid: &str) {
     assert_ne!(p.status.phase, "Running", "{name}");
 }
 
-/// rc16 RC16FC-02 through the kubelet's pod worker: a PV whose required
-/// nodeAffinity does not admit this node (the pod was bound by `nodeName`,
-/// never scheduled) is never set up; a matching PV runs.
+/// Turns a bound test PV into a plain (non-adopted) `local` PV over `dir`:
+/// a `hostPath`-kind claim, whose node affinity the kubelet checks while
+/// planning (CSI claims are checked by the CSI host per operation).
+fn into_local_pv(pv: &mut v1::PersistentVolume, dir: &std::path::Path) {
+    pv.spec.persistent_volume_source.csi = None;
+    pv.spec.persistent_volume_source.local = Some(Box::new(v1::LocalVolumeSource {
+        path: dir.to_str().expect("utf-8").to_owned(),
+        fs_type: None,
+    }));
+}
+
+fn required_label(key: &str, value: &str) -> Option<Box<v1::VolumeNodeAffinity>> {
+    let mut a = required_hostname("unused");
+    if let Some(term) = a
+        .as_deref_mut()
+        .and_then(|a| a.required.as_deref_mut())
+        .and_then(|r| r.node_selector_terms.as_mut())
+        .and_then(|t| t.first_mut())
+    {
+        term.match_expressions = vec![v1::NodeSelectorRequirement {
+            key: key.to_owned(),
+            operator: "In".to_owned(),
+            values: vec![value.to_owned()],
+        }];
+    }
+    a
+}
+
+fn set_node_label(h: &Harness, key: &str, value: &str) {
+    let mut n = h
+        .api
+        .get::<v1::Node>("", crate::harness::NODE)
+        .expect("node");
+    n.metadata
+        .labels
+        .get_or_insert_with(Default::default)
+        .insert(key.to_owned(), value.to_owned());
+    h.api.force_update(&n).expect("label node");
+}
+
+/// rc16 RC16FC-02 through the kubelet's pod worker: a `local` PV whose
+/// required nodeAffinity does not admit this node (the pod was bound by
+/// `nodeName`, never scheduled) is never set up; a matching PV runs.
 #[tokio::test(start_paused = true)]
 async fn pv_node_affinity_is_checked_against_this_node_at_mount_time() {
     let h = Harness::start().await;
-    let driver = "aff.csi.example.com";
-    no_attach_driver(&h, driver);
-    bound_csi_claim_with(&h, "far", None, driver, "far-handle", |pv| {
+    let dir = tempfile::tempdir().expect("tempdir");
+    bound_csi_claim_with(&h, "far", None, "unused", "far-handle", |pv| {
+        into_local_pv(pv, dir.path());
         pv.spec.node_affinity = required_hostname("some-other-node");
     });
-    bound_csi_claim_with(&h, "near", None, driver, "near-handle", |pv| {
+    bound_csi_claim_with(&h, "near", None, "unused", "near-handle", |pv| {
+        into_local_pv(pv, dir.path());
         pv.spec.node_affinity = required_hostname(crate::harness::NODE);
     });
     let far = h.create_pod(&claim_pod("far", "far", false)).metadata.uid;
@@ -3815,6 +3856,48 @@ async fn pv_node_affinity_is_checked_against_this_node_at_mount_time() {
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_held(&h, "far", &far);
     assert!(h.vols.setup_count(&near) > 0);
+    h.kubelet.shutdown().await;
+}
+
+/// rc17 audit2 RC16FC-02-B: node affinity gates only NEW mounts (upstream
+/// `checkNodeAffinity` runs in the mount operation). A running pod whose
+/// node loses the PV's label keeps its claim and keeps refreshing its
+/// other volumes (periodic rematerialisation, projected tokens) instead of
+/// failing every refresh until the label returns.
+#[tokio::test(start_paused = true)]
+async fn pv_node_affinity_drift_never_stalls_a_running_pods_volume_refresh() {
+    const ZONE: &str = "topology.example.com/zone";
+    let h = Harness::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    set_node_label(&h, ZONE, "a");
+    bound_csi_claim_with(&h, "drift", None, "unused", "drift-handle", |pv| {
+        into_local_pv(pv, dir.path());
+        pv.spec.node_affinity = required_label(ZONE, "a");
+    });
+    let uid = h
+        .create_pod(&claim_pod("drift", "drift", false))
+        .metadata
+        .uid;
+    wait_until("drift running", Duration::from_secs(60), || {
+        h.pod("drift").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    set_node_label(&h, ZONE, "b");
+    let before = h.vols.setup_count(&uid);
+    tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+    assert!(
+        !h.has_event("FailedMount", "node affinity"),
+        "a refresh of the running pod failed on the drifted label: {:?}",
+        h.events()
+            .iter()
+            .map(|e| e.message.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        h.vols.setup_count(&uid) > before,
+        "the running pod's volumes were never refreshed after the drift"
+    );
+    assert_eq!(h.pod("drift").expect("pod").status.phase, "Running");
     h.kubelet.shutdown().await;
 }
 
