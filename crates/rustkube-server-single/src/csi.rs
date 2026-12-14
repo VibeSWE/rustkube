@@ -748,7 +748,12 @@ fn pod_volumes(uid: &PodUid, pod_uid: &str, volumes: &[(&str, &CsiVolume)]) -> P
 /// One recovery pass of the node CSI stack (see
 /// [`NodeCsi::ensure_reconstructed`]): reconstruction and reservation once,
 /// the departed-consumer reconciliation until the API answers, then the
-/// reservations follow the volume manager.
+/// reservations follow the volume manager. A `foreground` pass (a publish,
+/// teardown or refresh) never lists the node's pods once the recovered
+/// identities are reserved: with an API client that reconciliation is the
+/// background task's alone, on its own back-off, so a failing list is
+/// never repeated by every caller under the recovery lock (rc17 audit2
+/// RC16FC-05-rate).
 ///
 /// # Errors
 /// The mount table could not be read (retried by the next pass).
@@ -756,6 +761,7 @@ async fn recover(
     manager: &VolumeManager<Backend>,
     gate: &Gate,
     rec: &mut Recovery,
+    foreground: bool,
 ) -> Result<(), Error> {
     if !rec.reconstructed {
         let report = manager
@@ -780,7 +786,7 @@ async fn recover(
         );
         rec.reconstructed = true;
     }
-    if !rec.reconciled {
+    if !rec.reconciled && !(foreground && gate.resolver().is_some()) {
         rec.reconciled = reconcile_departed(manager, gate).await;
     }
     gate.sync_reservations(&manager.csi_holders());
@@ -834,7 +840,7 @@ async fn run_recovery(
         };
         let done = {
             let mut rec = recovery.lock().await;
-            match Box::pin(recover(&m, &gate, &mut rec)).await {
+            match Box::pin(recover(&m, &gate, &mut rec, false)).await {
                 Ok(()) => rec.reconciled,
                 Err(e) => {
                     crate::log::warn("csi", "recovery_deferred", e.to_string());
@@ -1145,7 +1151,7 @@ impl NodeCsi {
     fn ensure_reconstructed(&self) -> Result<(), Error> {
         let mut rec = self.recovery.blocking_lock();
         self.runtime
-            .block_on(Box::pin(recover(&self.manager, &self.gate, &mut rec)))
+            .block_on(Box::pin(recover(&self.manager, &self.gate, &mut rec, true)))
     }
 
     /// Unpublishes what the built-in driver still has published for the
@@ -1245,13 +1251,17 @@ impl CsiVolumeHost for NodeCsi {
                     .wait_for_pod_volumes_mounted(&uid, self.timeout),
             )
             .map_err(|e| vol_err("mount CSI volumes", e))?;
+        // Only verified publications are handed out (rc17 audit2
+        // RC16FC-05-J): a target whose mount was lost (its bare directory
+        // left behind) is gated until its setup succeeds again, and the
+        // kubelet keeps the handle it already pinned.
         let paths: BTreeMap<String, PathBuf> = volumes
             .iter()
             .map(|(name, _)| {
                 self.manager
-                    .pod_volume_path(&uid, name)
+                    .verified_pod_volume_path(&uid, name)
                     .map(|p| ((*name).to_owned(), p))
-                    .ok_or_else(|| vol_err("CSI volume", format!("{name:?} has no published path")))
+                    .map_err(|e| vol_err("CSI volume", e))
             })
             .collect::<Result<_, _>>()?;
         warn_shared_fs_group_conflicts(&self.fs_group_warned, pod_uid, volumes, &paths);
