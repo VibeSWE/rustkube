@@ -1,6 +1,7 @@
 //! The CSI operation seam between the reconciler and real drivers.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rk_csi_node::csi::{
@@ -83,6 +84,18 @@ pub trait VolumeBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<CsiVolumeSpec>, Status>> + Send {
         let _ = (op, spec);
         core::future::ready(Ok(None))
+    }
+
+    /// The source of `driver`'s symlink publication of `volume_id` at
+    /// `target`, when the driver itself publishes by symlink and records
+    /// that publication (rc17 audit2 RC16FC-05-J-capture): a target that is
+    /// a symlink is captured as the publication only when its text is
+    /// exactly this source. The default (`None`: no driver publishes by
+    /// symlink) refuses every symlink; mount publications are verified
+    /// against the mount table instead. Called on the blocking pool.
+    fn publication_link(&self, driver: &str, volume_id: &str, target: &Path) -> Option<PathBuf> {
+        let _ = (driver, volume_id, target);
+        None
     }
 
     /// `NodeExpandVolume`, returning the driver-reported

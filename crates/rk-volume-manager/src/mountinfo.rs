@@ -193,6 +193,18 @@ impl MountTable {
         self.points.contains(path)
     }
 
+    /// The mount ID of the topmost mount at `path` (the last entry there:
+    /// mountinfo lists a mount after the one it covers), `None` when
+    /// `path` is not a mount point.
+    #[must_use]
+    pub fn mount_id_at(&self, path: &Path) -> Option<u64> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.mount_point == path)
+            .map(|e| e.mount_id)
+    }
+
     /// A copy without the mount at `point` (after unmounting it).
     #[must_use]
     pub fn without(&self, point: &Path) -> Self {
@@ -206,14 +218,20 @@ impl MountTable {
         Self { entries, points }
     }
 
-    /// Synthesises a table from bare mount points (tests, simulations).
+    /// Synthesises a table from bare mount points (tests, simulations, and
+    /// the built-in driver's symlink publications, which are verified by
+    /// their link instead). Each entry carries the mount ID the path itself
+    /// shows now (`statx`, not following a final symlink), so a synthetic
+    /// entry never contradicts the descriptor a capture opens there (rc17
+    /// audit2 RC16FC-05-J-capture); an unreadable path gets a synthetic ID
+    /// no descriptor has.
     #[must_use]
     pub fn from_mount_points<I: IntoIterator<Item = PathBuf>>(points: I) -> Self {
         let entries: Vec<MountEntry> = points
             .into_iter()
-            .zip(100u64..)
-            .map(|(mount_point, mount_id)| MountEntry {
-                mount_id,
+            .zip(u64::MAX / 2..)
+            .map(|(mount_point, synthetic)| MountEntry {
+                mount_id: path_mount_id(&mount_point).unwrap_or(synthetic),
                 parent_id: 1,
                 major_minor: "0:0".to_owned(),
                 root: PathBuf::from("/"),
@@ -249,6 +267,14 @@ impl MountTable {
             .map(PathBuf::as_path)
             .collect()
     }
+}
+
+/// The mount ID `path` shows now (`statx(STATX_MNT_ID)`, final symlink
+/// not followed).
+fn path_mount_id(path: &Path) -> Option<u64> {
+    use rk_mount::rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+    let x = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID).ok()?;
+    (x.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(x.stx_mnt_id)
 }
 
 /// Source of mount table snapshots (real `/proc/self/mountinfo` in
