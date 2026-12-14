@@ -24,7 +24,7 @@ use rk_kubelet::runtime::{
     AppArmorConfinement, AppArmorProfile, ContainerConfig, ExecResult, ImageRef, ImageService,
     LeakedRootfsInventory, LocalhostAppArmorSupport, NetworkAttachment, PodIps, PodNetwork,
     PodRuntime, RegistryAuth, ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo,
-    SandboxNetworkMode, SeccompProfile, TeardownHold, VolumeHandle,
+    SandboxNetworkMode, SeccompProfile, StopSent, TeardownHold, VolumeHandle,
 };
 use rk_kubelet::volumes::{
     CsiExpandOutcome, HostVolumeManager, ImageVolume, PodVolumes, VolumeManager, VolumePlan,
@@ -171,6 +171,12 @@ impl PodRuntime for NodePodRuntime {
 
     async fn stop_container(&self, id: &str, grace: Duration) -> Result<()> {
         dispatch_rt_async!(self, r => r.stop_container(id, grace))
+    }
+
+    /// F-336 (F336-2): each backend's own notification — `rustkube-rt`
+    /// reports the actual socket write; never the trait's first-poll default.
+    async fn stop_container_notify(&self, id: &str, grace: Duration, sent: StopSent) -> Result<()> {
+        dispatch_rt_async!(self, r => r.stop_container_notify(id, grace, sent))
     }
 
     async fn remove_container(&self, id: &str) -> Result<()> {
@@ -477,5 +483,39 @@ impl PodNetwork for NodePodNetwork {
 
     async fn ready(&self) -> bool {
         dispatch_net_async!(self, n => n.ready())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_kubelet::clock::SystemClock;
+
+    /// F-336 / SIZE49-02: the enum path reaches the backend's own
+    /// `stop_container_notify`, never the trait's first-poll default. The
+    /// fake's own implementation refuses an injected unsent dispatch and
+    /// tells `Err`; the default would call `stop_container` (no dispatch
+    /// fault), send the stop and tell `Ok`.
+    #[tokio::test]
+    async fn node_pod_runtime_forwards_stop_container_notify() {
+        let fake = Arc::new(FakeRuntime::new(Arc::new(SystemClock)));
+        let id = fake.start_container_out_of_band("uid-1", "p", "default", "app", "img");
+        fake.fail_stop_dispatches("app", 1);
+        let rt = NodePodRuntime::Fake(Arc::clone(&fake));
+        let (sent, told) = tokio::sync::oneshot::channel();
+        let stopped = rt
+            .stop_container_notify(&id, Duration::from_secs(1), sent)
+            .await;
+        let told = told.await.expect("the backend tells the dispatch result");
+        let ops = fake.op_names();
+        assert_eq!(
+            (
+                stopped.is_err(),
+                told.map_err(|e| e.contains("could not be sent")),
+                ops.contains(&"stop_unsent app#0".to_owned()),
+            ),
+            (true, Err(true), true),
+            "NodePodRuntime::Fake did not reach FakeRuntime::stop_container_notify: {ops:?}"
+        );
     }
 }
