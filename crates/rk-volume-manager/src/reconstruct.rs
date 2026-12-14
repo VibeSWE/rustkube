@@ -331,7 +331,13 @@ impl Ctx<'_> {
                 "{}: journal does not match its directory; left untouched",
                 dir.display()
             )),
-            Ok(None) if mounted => self.report.unrecorded_stages.push(dir),
+            // Held, reserved and reported once, as unrecorded (never also as
+            // a leaked mount): a pod journal referencing it, or a later
+            // registration, adopts it (rc17 audit2 r8 S1).
+            Ok(None) if mounted => {
+                self.report.unrecorded_stages.push(dir);
+                self.accounted.insert(staging);
+            }
             Ok(None) => {
                 let rel = self.paths.rel_csi_driver_dir(driver);
                 self.remove_if_manager_owned(&rel, hash, dir, CSI_GLOBAL_MOUNT_DIR);
@@ -411,6 +417,21 @@ impl Ctx<'_> {
                     // S1): its volume releases the stage only behind a
                     // synced desired state.
                     v.reconstructed = true;
+                    // rc17 audit2 RC16FC-05-D-adopt: a mounted stage of this
+                    // volume without its global record merges into it; the
+                    // journal's identity (it names this very directory)
+                    // recreates the record before anything else runs.
+                    let global = self.paths.csi_global_dir(&j.driver_name, &j.volume_handle);
+                    if v.global == GlobalMountState::NotStaged
+                        && self.report.unrecorded_stages.contains(&global)
+                    {
+                        let staging = global.join(CSI_GLOBAL_MOUNT_DIR);
+                        v.global = GlobalMountState::Staged;
+                        v.stage_required = Some(true);
+                        v.stage_mounted = Some(true);
+                        v.stage_root = crate::observe::capture(&staging).ok();
+                        v.unrecorded = Some(j.pv_name.clone());
+                    }
                 }
                 // Never overwrites another publication of this pod (e.g. an
                 // alias-named and a PV-named directory of the same volume):
