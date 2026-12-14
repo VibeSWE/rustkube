@@ -1395,9 +1395,11 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         previous_message,
         current_carried,
         last_state_carried,
+        restart_counted,
         supports_recursive_read_only,
     } = a;
     *sidecar == b.sidecar
+        && *restart_counted == b.restart_counted
         && *supports_recursive_read_only == b.supports_recursive_read_only
         && *started == b.started
         && *ready == b.ready

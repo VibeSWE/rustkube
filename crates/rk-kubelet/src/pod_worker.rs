@@ -4871,9 +4871,7 @@ impl<E: KubeletEnv> Worker<E> {
         // container was created, a regular init container the runtime lost
         // is inferred completed by the status builder, never a lost
         // (`255` / `Unknown`) failed initialization.
-        let app_created = pod
-            .spec
-            .containers
+        let app_created = app_containers(&pod)
             .iter()
             .any(|c| groups.get(&c.name).is_some_and(|g| g.current.is_some()));
         let inferred_complete = |name: &str| {
