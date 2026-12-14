@@ -4543,6 +4543,12 @@ fn agent_volume_manager(
     HostVolumeManager::new(kubelet_root, true)
 }
 
+/// DO-NOT-LAND negctl: the base agent runs no CSI preflight.
+#[allow(clippy::unnecessary_wraps)]
+fn agent_csi_preflight(_cfg: &AgentConfig) -> Result<(), AgentError> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6293,8 +6299,10 @@ mod tests {
     /// `claim_source`) is published in place from the adopted K3s root (same
     /// inode, data intact); without `--adopt-k3s-local-path` that root keeps
     /// CSI volumes held with the reason, never set up as a host path;
-    /// `--no-local-csi` is the bare manager. Before, every CSI plan on a
-    /// worker failed "none is configured".
+    /// `--no-local-csi` is the bare manager. A restart on the same data dir
+    /// that would abandon a live writable publication is refused before
+    /// start (RC16FA-09-B). Before, every CSI plan on a worker failed "none
+    /// is configured".
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::unreachable)]
     async fn joined_worker_volume_manager_publishes_adopted_local_path_volumes() {
@@ -6384,23 +6392,72 @@ mod tests {
             std::fs::read(path.join("payload")).expect("read"),
             b"rc16fa09"
         );
+
+        // RC16FA-09-B: restarting on the same data dir while that writable
+        // publication is live: without the adoption opt-in the worker would
+        // forget it (driver unavailable, nothing in use), so its start is
+        // refused before any runtime or kubelet, with drain and recovery
+        // steps; with the opt-in (the root stays enabled) it may start.
+        let restart = |adopt: bool, rt: bool| {
+            let mut cfg = cfg_for("adopt", adopt, true);
+            if rt {
+                cfg.runtime = AgentRuntime::Rt {
+                    socket: PathBuf::from("/nonexistent/rt.sock"),
+                    cni_conf_dir: PathBuf::from("/nonexistent/cni"),
+                    cni_bin_dir: PathBuf::from("/nonexistent/bin"),
+                    cgroup_parent: PathBuf::from("/nonexistent/cg"),
+                };
+            }
+            agent_csi_preflight(&cfg)
+        };
+        let blocked = restart(false, true)
+            .expect_err("a restart without the opt-in would abandon the publication")
+            .to_string();
+        for needle in [
+            "startup blocked",
+            "pvc-0a1b",
+            "drain",
+            "csi-clear-stale-publication",
+        ] {
+            assert!(blocked.contains(needle), "missing {needle:?}: {blocked}");
+        }
+        restart(true, true).expect("the adopted root stays enabled");
+        restart(false, false).expect("a fake runtime opens no driver");
         let m = Arc::clone(&mgr);
         tokio::task::spawn_blocking(move || m.teardown("uid-1"))
             .await
             .expect("join")
             .expect("teardown");
+        restart(false, true).expect("nothing left to abandon after teardown");
         assert_eq!(
             std::fs::read(vol.join("payload")).expect("kept"),
             b"rc16fa09"
         );
 
-        // K3s root present without the opt-in: held with the reason.
-        let (has_csi, _, res) = setup(cfg_for("held", false, true)).await;
+        // K3s root present with `--adopt-k3s-local-path=false` (RC16FA-09-A:
+        // parsed, not just defaulted): held with the reason, the root never
+        // scanned (no driver state was even created).
+        let parsed_cfg = |extra: &[&str]| {
+            let mut a = vec!["--kubeconfig", "/k", "--node-name", "worker-1"];
+            a.extend_from_slice(extra);
+            match parse_args(&args(&a)).expect("parse") {
+                AgentCommand::Run(cfg) => *cfg,
+                other => unreachable!("unexpected parse result: {other:?}"),
+            }
+        };
+        let mut held = parsed_cfg(&["--adopt-k3s-local-path=false"]);
+        held.data_dir = tmp.path().join("held");
+        held.k3s_storage_root.clone_from(&k3s);
+        let (has_csi, _, res) = setup(held).await;
         assert!(has_csi);
-        let e = res.expect_err("published without --adopt-k3s-local-path");
+        let e = res.expect_err("published with --adopt-k3s-local-path=false");
         assert!(
             e.to_string().contains("K3s local-path storage exists"),
             "{e}"
+        );
+        assert!(
+            !tmp.path().join("held").join("csi-local").exists(),
+            "the K3s root was never scanned"
         );
 
         // --no-local-csi: the bare manager.
@@ -6412,17 +6469,61 @@ mod tests {
             b"rc16fa09"
         );
 
-        let parsed = |extra: &[&str]| {
-            let mut a = vec!["--kubeconfig", "/k", "--node-name", "w"];
-            a.extend_from_slice(extra);
-            match parse_args(&args(&a)).expect("parse") {
-                AgentCommand::Run(cfg) => (cfg.local_csi, cfg.adopt_k3s_local_path),
-                other => unreachable!("unexpected parse result: {other:?}"),
-            }
-        };
-        assert_eq!(parsed(&[]), (true, false));
-        assert_eq!(parsed(&["--no-local-csi"]), (false, false));
-        assert_eq!(parsed(&["--adopt-k3s-local-path"]), (true, true));
         assert!(USAGE.contains("--adopt-k3s-local-path") && USAGE.contains("--no-local-csi"));
+    }
+
+    /// RC16FA-09-A: `--no-local-csi` and `--adopt-k3s-local-path` take the
+    /// server's strict booleans on both bootstrap paths (static kubeconfig
+    /// and token enrolment): bare and `=true` are on, `=false` is off, and a
+    /// malformed value is a usage error. Before, any inline value (`=false`
+    /// included) turned the switch on.
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn local_csi_switches_are_strict_booleans_on_both_bootstrap_paths() {
+        let bases: [&[&str]; 2] = [
+            &["--kubeconfig", "/k", "--node-name", "w"],
+            &[
+                "--server",
+                "https://127.0.0.1:6443",
+                "--ca-cert",
+                "/ca",
+                "--bootstrap-token",
+                "a.b",
+                "--node-name",
+                "w",
+            ],
+        ];
+        for base in bases {
+            let parsed = |extra: &[&str]| {
+                let mut a = base.to_vec();
+                a.extend_from_slice(extra);
+                parse_args(&args(&a)).map(|c| match c {
+                    AgentCommand::Run(cfg) => (cfg.local_csi, cfg.adopt_k3s_local_path),
+                    other => unreachable!("unexpected parse result: {other:?}"),
+                })
+            };
+            for (extra, want) in [
+                (&[][..], (true, false)),
+                (&["--no-local-csi"][..], (false, false)),
+                (&["--no-local-csi=true"][..], (false, false)),
+                (&["--no-local-csi=false"][..], (true, false)),
+                (&["--adopt-k3s-local-path"][..], (true, true)),
+                (&["--adopt-k3s-local-path=true"][..], (true, true)),
+                (&["--adopt-k3s-local-path=false"][..], (true, false)),
+            ] {
+                assert_eq!(parsed(extra), Ok(want), "{base:?} {extra:?}");
+            }
+            for bad in [
+                "--no-local-csi=yes",
+                "--adopt-k3s-local-path=1",
+                "--adopt-k3s-local-path=",
+            ] {
+                let e = parsed(&[bad]).expect_err(bad);
+                assert!(
+                    e.contains("invalid value") && e.contains("=false"),
+                    "{bad}: {e}"
+                );
+            }
+        }
     }
 }
