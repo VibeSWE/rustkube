@@ -1,12 +1,14 @@
 //! Byte-granular power cuts (RC16FA-01, round 5): a cut persists a prefix of a write's bytes
 //! at **any** byte and leaves the rest as it was. The verifier's three torn release-binary
-//! fixtures, and every prefix shape of an interrupted final frame on fresh and recycled
-//! slots (audit R4-A1).
+//! fixtures, every prefix shape of an interrupted final frame on fresh and recycled slots
+//! (audit R4-A1), and interrupted slot transitions (audit R4-A3).
 
 use crate::engine::WalEngine;
-use crate::error::WalErrorKind;
-use crate::frame::{BLOCK, BatchBuf, FRAME_HEADER_LEN, SECTOR, WalRecordKind};
-use crate::io::MemStore;
+use crate::error::{WalErrorKind, err};
+use crate::frame::{
+    BLOCK, BatchBuf, FRAME_HEADER_LEN, HeaderState, SECTOR, WalRecordKind, classify_segment_header,
+};
+use crate::io::{BlockStore, Geometry, MemStore};
 use crate::recovery::ChainBreakPolicy;
 use crate::tests::{assert_refused_interior, collect, commit_n, mem, rec, reopen, reopen_at};
 use crate::tests_tail::{TearStore, assert_truncates_and_continues, commit_one, open_tear};
@@ -207,4 +209,166 @@ fn r5_shapes_no_interrupted_write_leaves_refuse() {
     // payload_len 504 -> 512 (frame_len unchanged); the only record prefix says 4 + 500.
     img[at + 32..at + 36].copy_from_slice(&512u32.to_le_bytes());
     assert_refused_interior(&mut store, slot, at, u64::MAX);
+}
+
+/// Lands only the first `landed` bytes of one durable write, `skip` writes after it is armed,
+/// then fails it like a power cut.
+struct CutStore {
+    inner: MemStore,
+    arm: Option<(u32, usize)>,
+}
+
+impl CutStore {
+    fn new(inner: MemStore) -> Self {
+        Self { inner, arm: None }
+    }
+}
+
+impl BlockStore for CutStore {
+    fn geometry(&self) -> Geometry {
+        self.inner.geometry()
+    }
+    fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        self.inner.read_at(slot, offset, buf)
+    }
+    fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> crate::Result<()> {
+        match self.arm {
+            Some((0, landed)) => {
+                self.arm = None;
+                let n = landed.min(data.len());
+                self.inner.write_durable(slot, offset, &data[..n])?;
+                Err(err(WalErrorKind::Io, "power cut"))
+            }
+            Some((skip, landed)) => {
+                self.arm = Some((skip - 1, landed));
+                self.inner.write_durable(slot, offset, data)
+            }
+            None => self.inner.write_durable(slot, offset, data),
+        }
+    }
+}
+
+/// Two 16 KiB slots: slot 0 holds `1..=3`, slot 1 `4..=6`, compacted at 3.
+fn compacted_pair() -> WalEngine<CutStore> {
+    let mut eng = reopen_at(CutStore::new(mem(16 << 10, 2)), REFUSE, 0).unwrap();
+    commit_n(&mut eng, 1, 6, 100);
+    eng.advance_compacted_index(3).unwrap();
+    eng
+}
+
+/// After a cut slot transition: the open at `floor` keeps `first..=durable`, accepts the next
+/// append and replays it after another open.
+fn assert_opens_and_continues(
+    mut store: MemStore,
+    floor: u64,
+    first: u64,
+    durable: u64,
+    what: &str,
+) {
+    let mut eng = reopen_at(&mut store, REFUSE, floor).unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert_eq!(eng.recovery().corrupt_headers, 0, "{what}");
+    assert_eq!(
+        (eng.first_index(), eng.durable_index()),
+        (first, durable),
+        "{what}"
+    );
+    commit_n(&mut eng, durable + 1, 1, 100);
+    drop(eng);
+    let mut eng = reopen_at(store, REFUSE, floor).unwrap();
+    let idx: Vec<u64> = collect(&mut eng, first).iter().map(|r| r.0).collect();
+    assert_eq!(idx, (first..=durable + 1).collect::<Vec<_>>(), "{what}");
+}
+
+/// Audit RC16FA-01-R4-A3: a cut while retiring compacted slot 0 (zeroing its header) lands a
+/// byte prefix of the zeros, so block 0 is corrupt over the old life's frames `1..=3`. Under
+/// the verified floor 3 the chain `4..=6` needs nothing from the slot: it is retired, through
+/// idle preparation and through the synchronous fallback of an activation. Below the floor
+/// that covers it (2, or read-only with no floor) the same image still refuses.
+#[test]
+fn r5_retirement_cut_mid_header_is_a_retired_slot() {
+    for landed in [4, 20, 40] {
+        for idle in [true, false] {
+            let what = format!("retirement cut after {landed} bytes, idle {idle}");
+            let mut eng = compacted_pair();
+            eng.store_mut().arm = Some((0, landed));
+            if idle {
+                assert!(eng.prepare_step().is_err(), "{what}");
+            } else {
+                let mut b = BatchBuf::new();
+                assert!(b.push(WalRecordKind::Entry, &rec(7, 100)));
+                assert!(eng.commit(&b).is_err(), "{what}");
+            }
+            let mut store = eng.into_store().inner;
+            let img = &store.images()[0];
+            assert_eq!(
+                classify_segment_header(&img[..BLOCK]),
+                HeaderState::Corrupt,
+                "{what}"
+            );
+            assert!(
+                img[BLOCK..].iter().any(|&b| b != 0),
+                "{what}: old life left"
+            );
+            let e = reopen_at(&mut store, REFUSE, 2).expect_err(&what);
+            assert_eq!(e.kind(), WalErrorKind::Corrupt, "{what}: {e}");
+            let e = WalEngine::open_read_only(&mut store, REFUSE).expect_err(&what);
+            assert_eq!(e.kind(), WalErrorKind::Corrupt, "{what}: {e}");
+            assert_opens_and_continues(store, 3, 4, 6, &what);
+        }
+    }
+}
+
+/// Audit RC16FA-01-R4-A3: a cut while writing the header of the next activation (before its
+/// first frame) lands a byte prefix of it over a zero data region: the slot is unactivated,
+/// whatever the floor (read-only too). Fresh slot after idle preparation, fresh slot with the
+/// synchronous fallback, recycled slot after idle preparation, recycled slot with the
+/// synchronous fallback (retire, clear, then the cut header write).
+#[test]
+fn r5_activation_cut_mid_header_is_an_unactivated_slot() {
+    for landed in [4, 20, 40] {
+        for idle in [true, false] {
+            let what = format!("fresh activation cut after {landed} bytes, idle {idle}");
+            let mut eng = reopen_at(CutStore::new(mem(16 << 10, 2)), REFUSE, 0).unwrap();
+            commit_n(&mut eng, 1, 3, 100);
+            if idle {
+                while eng.prepare_step().unwrap() {}
+            }
+            eng.store_mut().arm = Some((0, landed));
+            let mut b = BatchBuf::new();
+            assert!(b.push(WalRecordKind::Entry, &rec(4, 100)));
+            assert!(eng.commit(&b).is_err(), "{what}");
+            let mut store = eng.into_store().inner;
+            assert_eq!(
+                classify_segment_header(&store.images()[1][..BLOCK]),
+                HeaderState::Corrupt,
+                "{what}"
+            );
+            let ro = WalEngine::open_read_only(&mut store, REFUSE).unwrap();
+            assert_eq!(ro.durable_index(), 3, "{what}");
+            drop(ro);
+            assert_opens_and_continues(store, 0, 1, 3, &what);
+
+            let what = format!("recycled activation cut after {landed} bytes, idle {idle}");
+            let mut eng = compacted_pair();
+            let skip = if idle {
+                while eng.prepare_step().unwrap() {}
+                0
+            } else {
+                2 // header zeroing, then the one 12 KiB clearing chunk
+            };
+            eng.store_mut().arm = Some((skip, landed));
+            let mut b = BatchBuf::new();
+            assert!(b.push(WalRecordKind::Entry, &rec(7, 100)));
+            assert!(eng.commit(&b).is_err(), "{what}");
+            let mut store = eng.into_store().inner;
+            let img = &store.images()[0];
+            assert_eq!(
+                classify_segment_header(&img[..BLOCK]),
+                HeaderState::Corrupt,
+                "{what}"
+            );
+            assert!(img[BLOCK..].iter().all(|&b| b == 0), "{what}: cleared");
+            assert_opens_and_continues(store, 3, 4, 6, &what);
+        }
+    }
 }
