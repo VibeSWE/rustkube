@@ -145,7 +145,7 @@ fn custom_server_paths_are_refused() {
     check_server(&s, true).unwrap();
     let e = check_server(
         &voter(&format!(
-            "{VOTER}kubeconfig: /etc/rustkube/agent/admin.kubeconfig\n"
+            "{VOTER}audit-log: /etc/rustkube/agent/audit.jsonl\n"
         )),
         true,
     )
@@ -205,7 +205,7 @@ fn custom_agent_paths_are_refused() {
     );
     let mut a = agent(&HOST_GW);
     a.argv
-        .push("--device-plugin-dir=/var/lib/rustkube/plugins".to_owned());
+        .push("--node-labels=/var/lib/rustkube/plugins".to_owned());
     let e = check_agent(&a, true).unwrap_err();
     assert!(e.contains("inside the server's trees"), "{e}");
 }

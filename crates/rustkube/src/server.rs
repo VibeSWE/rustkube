@@ -55,6 +55,8 @@ pub fn run_server_argv(argv: Vec<OsString>) -> ExitCode {
             }
         }
     }
+    // R4-4: a voter records what it runs with, for install-service.
+    crate::colocation::record_server_argv(&utf8);
     #[cfg(unix)]
     if let Ok(exe) = std::env::current_exe() {
         rustkube_server_single::managed_rt::use_self_exe_runtime(exe);
