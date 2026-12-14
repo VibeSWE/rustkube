@@ -75,7 +75,7 @@ jobs:
           if [ "${FIX_PROOF:-0}" = 1 ]; then
             python3 -I - ../wf/.github/rc-rehearsal/manifest.json ../out/manifest.json "$RC_COMMIT" ../out/rustkube ../out/rk-shadow-mirror <<'PY'
           import hashlib, json, os, sys
-          m = json.load(open(sys.argv[1])); m["commit"] = sys.argv[3]; m["rc_id"] = "fixproof"; m["builder"] = "gha-fix-proof"
+          m = json.load(open(sys.argv[1])); m["commit"] = sys.argv[3]; m["rc_id"] = "fixproof"; m["builder"] = "pre-built"  # rc.py VALID_BUILDERS; rc_id fixproof keeps it non-counting
           for b, path in (("rustkube", sys.argv[4]), ("rk-shadow-mirror", sys.argv[5])):
               m["binaries"][b]["sha256"] = hashlib.sha256(open(path, "rb").read()).hexdigest()
               m["binaries"][b]["size_bytes"] = os.path.getsize(path)

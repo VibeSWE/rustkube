@@ -373,7 +373,11 @@ net_check() { # kc tag case-suffix
   wait_phase "$1" rr-dnsclient Running 180 || true; out=""
   for _ in $(seq 1 30); do out=$(kc "$1" exec rr-dnsclient -- wget -q -T 3 -O - "http://$DNS_NAME:8080/" 2>&1 | tail -1 || true); [ "$out" = ipkeep ] && break; sleep 1; done
   if [ "$out" = ipkeep ]; then case_line "svc_dns_$3" PASS "$DNS_NAME:8080 answers from rr-dnsclient through cluster DNS"
-  else case_line "svc_dns_$3" FAIL "$DNS_NAME:8080 from rr-dnsclient: ${out:-no output}"; fi
+  else case_line "svc_dns_$3" FAIL "$DNS_NAME:8080 from rr-dnsclient: ${out:-no output}"
+    { echo "--- svc_dns_$3 diagnostics"; kc "$1" get pods -n kube-system -o wide; kc "$1" get svc,endpointslices -n kube-system -o wide
+      kc "$1" exec rr-dnsclient -- cat /etc/resolv.conf; kc "$1" exec rr-dnsclient -- nslookup "$DNS_NAME"
+      kc "$1" exec rr-dnsclient -- nslookup "$DNS_NAME" 10.43.0.10; kc "$1" logs -n kube-system -l k8s-app=kube-dns --tail=40; } 2>&1 | head -120 || true
+  fi
 }
 net_on_rustkube() { net_check "$RK_KC" rk rustkube; }
 net_after_rollback() { net_check "$K3S_KC" k3s1 rollback; }
