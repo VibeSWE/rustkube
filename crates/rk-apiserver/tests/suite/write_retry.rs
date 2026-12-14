@@ -1,7 +1,9 @@
 //! F-308 (F-297 residuals): every unconditional write retries lost write
-//! races the way upstream `GuaranteedUpdate` does: until the request
-//! deadline (60 s), with a 1024-round backstop that answers upstream's
-//! `504 Timeout`, never a `409` after a fixed small count.
+//! races the way upstream `GuaranteedUpdate` does: a PATCH or PUT until the
+//! request deadline (60 s), with a 1024-round backstop that answers
+//! upstream's `504 Timeout`, never a `409` after a fixed small count; a
+//! DELETE until its deadline only (RC16FB-02 audit2 R7-03: the request's
+//! `timeout`, at most 34 s, `endpoints/handlers/delete.go:72-74`).
 //!
 //! [`RivalStore`] makes the races deterministic: right before each
 //! compare-and-swap write (or delete) of the watched key it commits a
@@ -17,13 +19,19 @@
 //!   custom resource's merge PATCH (every rival annotation kept), its
 //!   `/scale` PATCH and PUT, a `Deployment` `/scale` PATCH and the custom
 //!   resource's DELETE each lose 40 races, then land.
-//! * [`endless_races_end_in_504_at_the_backstop`] — a PUT, a DELETE and a
-//!   custom resource PATCH that lose every race stop after 1024 rounds
-//!   with `504 Timeout` (`details: {}`).
+//! * [`endless_races_end_in_504_at_the_backstop`] — a PUT and a custom
+//!   resource PATCH that lose every race stop after 1024 rounds with
+//!   `504 Timeout` (`details: {}`).
+//! * [`delete_retries_until_its_deadline_not_a_round_count`] — a
+//!   `ConfigMap` and a custom resource DELETE each lose 1024 races and land
+//!   on the 1025th write; losing every race, each ends in `504 Timeout` at
+//!   the request's `timeout`, the object kept.
 
 use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use rk_apiserver::ApiPipeline;
 use rk_mvcc_cacher::MvccCacher;
@@ -47,6 +55,8 @@ const JSON: &str = "application/json";
 const RIVALS: usize = 40;
 /// `PATCH_MAX_ROUNDS` (`pipeline.rs`).
 const BACKSTOP: usize = 1024;
+/// `requestTimeoutUpperBound` (`endpoints/handlers/rest.go:54`).
+const DELETE_BOUND: Duration = Duration::from_secs(34);
 
 /// A `KvStore` that commits a rival write in front of the next `armed`
 /// CAS writes (or deletes) of the watched key.
@@ -375,13 +385,7 @@ fn a_lost_race_does_not_relax_an_explicit_resource_version() {
 fn endless_races_end_in_504_at_the_backstop() {
     let api = setup();
     let timeout = |what: &str, (c, o): (u16, Value), cas: usize| {
-        assert_eq!(c, 504, "{what}: {o}");
-        assert_eq!(o["reason"], "Timeout", "{what}: {o}");
-        assert_eq!(
-            o["details"],
-            json!({}),
-            "{what}: upstream NewTimeoutError: {o}"
-        );
+        assert_timeout(what, &(c, o));
         assert_eq!(
             cas, BACKSTOP,
             "{what}: one CAS per round up to the backstop"
@@ -392,10 +396,6 @@ fn endless_races_end_in_504_at_the_backstop() {
         send(a, Method::Put, &target, &cm("mine"), JSON)
     });
     timeout("PUT", out, cas);
-    let (out, (_, cas)) = raced(&api, CM_KEY, usize::MAX, |a| {
-        send(a, Method::Delete, &target, &Value::Null, "")
-    });
-    timeout("DELETE", out, cas);
     let (out, (_, cas)) = raced(&api, &widget_key(), usize::MAX, |a| {
         let body = json!({"metadata": {"labels": {"mine": "v"}}});
         send(a, Method::Patch, &format!("{WIDGETS}/w1"), &body, MERGE)
@@ -404,4 +404,78 @@ fn endless_races_end_in_504_at_the_backstop() {
     // Nothing was written by the requests that timed out.
     let (c, got) = send(&api, Method::Get, &target, &Value::Null, "");
     assert_eq!((c, &got["data"]["k"]), (200, &json!("seed")), "{got}");
+}
+
+/// Upstream `NewTimeoutError`: `504`, `Timeout`, `details: {}`.
+fn assert_timeout(what: &str, (c, o): &(u16, Value)) {
+    assert_eq!(*c, 504, "{what}: {o}");
+    assert_eq!(o["reason"], "Timeout", "{what}: {o}");
+    assert_eq!(
+        o["details"],
+        json!({}),
+        "{what}: upstream NewTimeoutError: {o}"
+    );
+}
+
+/// R7-03: a DELETE has no round count (upstream retries under the request
+/// context only, `etcd3/store.go:389-390,443-458,509-510,606-625`). A
+/// `ConfigMap` and a custom resource each lose exactly 1024 races, as many
+/// as the PATCH / PUT backstop allows, and the 1025th removal lands well
+/// inside the DELETE's deadline. Losing every race, the request's own
+/// `timeout=1s` ends each in `504 Timeout` no earlier than that, the object
+/// kept.
+#[test]
+fn delete_retries_until_its_deadline_not_a_round_count() {
+    let api = setup();
+    let mut cold = cm("cold");
+    cold["metadata"]["name"] = json!("cold");
+    for (what, target, key, spare) in [
+        (
+            "ConfigMap",
+            format!("{CMS}/hot"),
+            CM_KEY.to_owned(),
+            (CMS, cold),
+        ),
+        (
+            "Widget",
+            format!("{WIDGETS}/w1"),
+            widget_key(),
+            (WIDGETS, widget("w2", 1)),
+        ),
+    ] {
+        let started = Instant::now();
+        let ((c, o), counts) = raced(&api, &key, BACKSTOP, |a| {
+            send(a, Method::Delete, &target, &Value::Null, "")
+        });
+        let took = started.elapsed();
+        assert_eq!(c, 200, "{what}: the 1025th removal lands: {o}");
+        assert_eq!(
+            counts,
+            (BACKSTOP, BACKSTOP + 1),
+            "{what}: one CAS per round"
+        );
+        assert!(took < DELETE_BOUND, "{what}: inside the deadline: {took:?}");
+        let (c, o) = send(&api, Method::Get, &target, &Value::Null, "");
+        assert_eq!(c, 404, "{what}: deleted: {o}");
+
+        // A spare object, whose removal loses every race.
+        let (coll, body) = spare;
+        let (c, o) = send(&api, Method::Post, coll, &body, JSON);
+        assert_eq!(c, 201, "{what} spare: {o}");
+        let target = target.replace("/hot", "/cold").replace("/w1", "/w2");
+        let key = key.replace("/hot", "/cold").replace("/w1", "/w2");
+        let started = Instant::now();
+        let (out, _) = raced(&api, &key, usize::MAX, |a| {
+            let timed = format!("{target}?timeout=1s");
+            send(a, Method::Delete, &timed, &Value::Null, "")
+        });
+        let took = started.elapsed();
+        assert_timeout(what, &out);
+        assert!(
+            took >= Duration::from_secs(1) && took < DELETE_BOUND,
+            "{what}: ends at the request's timeout, not a count: {took:?}"
+        );
+        let (c, o) = send(&api, Method::Get, &target, &Value::Null, "");
+        assert_eq!(c, 200, "{what}: kept: {o}");
+    }
 }

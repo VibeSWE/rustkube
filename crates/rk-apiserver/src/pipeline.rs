@@ -50,7 +50,7 @@ use rk_wire::{DecodeOptions, FieldValidation, ResourceVersionMatch};
 use crate::admission::{Admit, NamespacePin};
 use crate::alloc::{ALLOC_ATTEMPTS, Reserve, SvcPlan, alloc_exhausted};
 use crate::auth::{AlwaysAllow, Authorizer, AuthzAttributes, check};
-use crate::delete_flow::{Begin, DeleteFlow, Next, Phase};
+use crate::delete_flow::{Begin, Deadline, DeleteFlow, Next, Phase};
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{AdmissionParamObject, ApiKind, GarbageCollectionPolicy, LifecycleDelete};
 use crate::quota::ChargeReq;
@@ -68,8 +68,8 @@ pub const DEFAULT_EVENT_TTL: Duration = Duration::from_secs(3600);
 pub const DEFAULT_EVENT_TTL_SECS: u32 = 3600;
 /// Retry limit for operations such as reads racing compaction.
 pub(crate) const MAX_RETRIES: usize = 16;
-/// How long a PATCH, PUT or DELETE keeps re-reading after lost write races
-/// (F-297, F-308). Upstream
+/// How long a PATCH or PUT keeps re-reading after lost write races
+/// (F-297, F-308; a DELETE has its own deadline, [`Deadline`]). Upstream
 /// `etcd3/store.go` `GuaranteedUpdate` retries every lost CAS with no
 /// count limit; only the request deadline ends it (`--request-timeout`,
 /// default `1m`, then `504` from `endpoints/handlers/finisher/finisher.go:146`).
@@ -79,8 +79,9 @@ pub(crate) const PATCH_RETRY_DEADLINE: Duration = Duration::from_secs(60);
 pub(crate) const PATCH_MAX_ROUNDS: usize = 1024;
 
 /// The re-read budget of one PATCH (JSON, merge, strategic merge and
-/// server-side apply), PUT or DELETE, main resource and `/scale`, built-in
-/// and custom resources (F-308: PUT and DELETE used to stop after 16).
+/// server-side apply) or PUT, main resource and `/scale`, built-in and
+/// custom resources (F-308: PUT used to stop after 16). A DELETE runs
+/// until its [`Deadline`] instead.
 /// When a patch WITHOUT a resourceVersion precondition loses
 /// the write race, the caller re-reads the latest object and re-applies the
 /// patch to it (admission and webhooks run again on the result). It stops
@@ -3511,7 +3512,23 @@ impl<S: KvStore> ApiPipeline<S> {
         opts: &DeleteOptions,
         w: &WriteOpts<'_>,
     ) -> ApiResult<DeleteOutcome<K>> {
-        self.delete_with::<K>(ns, name, opts, w, true).await
+        let deadline = Deadline::named_delete("");
+        self.delete_with::<K>(ns, name, opts, w, true, deadline)
+            .await
+    }
+
+    /// [`Self::delete`] until `deadline` (a REST DELETE's, honouring its
+    /// `timeout`).
+    pub(crate) async fn delete_until<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        opts: &DeleteOptions,
+        w: &WriteOpts<'_>,
+        deadline: Deadline,
+    ) -> ApiResult<DeleteOutcome<K>> {
+        self.delete_with::<K>(ns, name, opts, w, true, deadline)
+            .await
     }
 
     /// DELETE; `admit = false` skips DELETE admission (callers that already
@@ -3523,6 +3540,7 @@ impl<S: KvStore> ApiPipeline<S> {
         opts: &DeleteOptions,
         w: &WriteOpts<'_>,
         admit: bool,
+        deadline: Deadline,
     ) -> ApiResult<DeleteOutcome<K>> {
         check_item_scope::<K>(ns)?;
         validate_delete_options(opts)?;
@@ -3595,9 +3613,9 @@ impl<S: KvStore> ApiPipeline<S> {
             w,
             admit,
         };
-        // F-308: lost delete races retry until the request deadline.
-        let mut budget = PatchRetry::new();
-        while budget.next_round().await {
+        // Refreshes, phase changes and lost writes retry until the deadline.
+        let mut rounds = deadline.rounds();
+        while rounds.next().await {
             let read = match st.flow.take_read() {
                 Some(read) => read,
                 None => self
@@ -4150,6 +4168,22 @@ impl<S: KvStore> ApiPipeline<S> {
         opts: &DeleteOptions,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(ListMeta, Vec<K>)> {
+        let deadline = Deadline::request("");
+        self.delete_collection_until(ns, list, opts, w, deadline)
+            .await
+    }
+
+    /// [`Self::delete_collection`] with every item's DELETE until
+    /// `deadline`, the request's (`handlers/delete.go:225-226`: no 34 s
+    /// bound for a collection).
+    pub(crate) async fn delete_collection_until<K: ApiKind>(
+        &self,
+        ns: &str,
+        list: &ListParams,
+        opts: &DeleteOptions,
+        w: &WriteOpts<'_>,
+        deadline: Deadline,
+    ) -> ApiResult<(ListMeta, Vec<K>)> {
         check_cluster_scope::<K>(ns)?;
         if !K::DEF.allows_delete_collection() || (K::DEF.namespaced && ns.is_empty()) {
             return Err(ApiError::method_not_allowed());
@@ -4159,7 +4193,8 @@ impl<S: KvStore> ApiPipeline<S> {
         let (meta, mut items) = self.list::<K>(ns, list).await?;
         for item in &items {
             let (ins, name) = (item.meta().namespace.as_str(), item.meta().name.as_str());
-            match Box::pin(self.delete::<K>(ins, name, opts, w)).await {
+            let item = self.delete_with::<K>(ins, name, opts, w, true, deadline);
+            match Box::pin(item).await {
                 // Upstream `registry/generic/registry/store.go:1353,1431`
                 // (`DeleteCollection`): ignore per-item `NotFound` (concurrent
                 // delete) and return every originally listed item (snapshot RV
