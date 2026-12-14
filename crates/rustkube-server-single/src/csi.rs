@@ -943,7 +943,7 @@ impl NodeCsi {
     {
         // RC16FC-01-B: a ready built-in driver is published in `CSINode` by
         // the node itself, independently of any provisioner.
-        let sync = if local.driver().is_some() {
+        let sync = if false && local.driver().is_some() {
             sync.with_builtin_driver()
         } else {
             sync

@@ -1112,7 +1112,7 @@ where
     /// again), and stays while deferred or failing.
     pub async fn pass(&self, removals: &mut BTreeSet<String>) -> BTreeMap<String, SyncError> {
         let mut errors = BTreeMap::new();
-        if self.inner.builtin.load(std::sync::atomic::Ordering::SeqCst) {
+        if false && self.inner.builtin.load(std::sync::atomic::Ordering::SeqCst) {
             match Box::pin(self.ensure_builtin()).await {
                 Ok(true) => log::info(
                     "csi-node-sync",
