@@ -1,9 +1,9 @@
 //! Thread-safe registry of CSI drivers registered on this node, plus the
 //! `CSINode` driver-info builder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use rk_api_meta::meta_v1::{ObjectMeta, TypeMeta};
@@ -149,6 +149,26 @@ struct RegistryInner {
     /// Whether the watcher's initial scan completed (see
     /// [`CsiPluginRegistry::mark_initial_scan_complete`]).
     initial_scan: watch::Sender<bool>,
+    /// F-321 r9 (D4): every name registered or unregistered before the
+    /// initial scan completed ([`RegistrySnapshot::resolved`]); updated
+    /// with the drivers' write lock held (lock order: drivers, then this),
+    /// cleared when the scan completes.
+    resolved: Mutex<BTreeSet<String>>,
+}
+
+/// The registry as one consumer pass plans from ([`CsiPluginRegistry::snapshot`]).
+#[derive(Clone, Debug, Default)]
+pub struct RegistrySnapshot {
+    /// [`CsiPluginRegistry::generation`] of this state.
+    pub generation: u64,
+    /// The registered drivers.
+    pub drivers: BTreeMap<String, Arc<RegisteredCsiDriver>>,
+    /// Before the initial scan completed: every name this process
+    /// registered or unregistered (a failed registration after the plugin
+    /// was identified included, [`CsiPluginRegistry::deregister`]), the
+    /// names whose stale publication a consumer may remove although the
+    /// scan is not complete (F-321 r9, D4). Empty once it completed.
+    pub resolved: BTreeSet<String>,
 }
 
 /// Shared `driver_name -> RegisteredCsiDriver` map. Cheap to clone.
@@ -176,6 +196,7 @@ impl CsiPluginRegistry {
                 events,
                 generation,
                 initial_scan,
+                resolved: Mutex::new(BTreeSet::new()),
             }),
         }
     }
@@ -186,6 +207,18 @@ impl CsiPluginRegistry {
         self.inner
             .generation
             .send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// Records `name` as resolved before the initial scan (D4); called
+    /// with the drivers' write lock held.
+    fn note_locked(&self, name: &str) {
+        if !*self.inner.initial_scan.borrow() {
+            self.inner
+                .resolved
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(name.to_owned());
+        }
     }
 
     fn emit(&self, event: RegistryEvent) {
@@ -212,6 +245,7 @@ impl CsiPluginRegistry {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             let old = map.insert(name.clone(), driver);
+            self.note_locked(&name);
             self.bump_locked();
             old
         };
@@ -239,6 +273,7 @@ impl CsiPluginRegistry {
             if !map.get(&name).is_some_and(|d| Arc::ptr_eq(d, committed)) {
                 return false;
             }
+            self.note_locked(&name);
             let event = match prev {
                 Some(prev) => {
                     map.insert(name.clone(), prev);
@@ -259,8 +294,16 @@ impl CsiPluginRegistry {
     /// Removes `name`. When `socket` is given, only removes it if it was
     /// registered through that registration socket (a newer registration from
     /// another socket wins). Returns whether an entry was removed.
+    ///
+    /// Without `socket` this is the kubelet's `unregisterDriver(name)`
+    /// (F-321 r9): the name is dropped whatever registered it, and the
+    /// change is announced (generation bump + [`RegistryEvent::Deregistered`])
+    /// even when nothing was registered, recording the name as resolved
+    /// before the initial scan ([`RegistrySnapshot::resolved`]), so a
+    /// consumer withdraws a stale publication of a driver whose
+    /// registration failed after it was identified.
     pub fn deregister(&self, name: &str, socket: Option<&Path>) -> bool {
-        let removed = {
+        let (removed, announce) = {
             let mut map = self
                 .inner
                 .drivers
@@ -270,12 +313,14 @@ impl CsiPluginRegistry {
                 .get(name)
                 .is_some_and(|d| socket.is_none_or(|s| d.registration_socket == s));
             let removed = matches && map.remove(name).is_some();
-            if removed {
+            let announce = removed || socket.is_none();
+            if announce {
+                self.note_locked(name);
                 self.bump_locked();
             }
-            removed
+            (removed, announce)
         };
-        if removed {
+        if announce {
             self.emit(RegistryEvent::Deregistered(name.to_owned()));
         }
         removed
@@ -292,17 +337,27 @@ impl CsiPluginRegistry {
             .cloned()
     }
 
-    /// The registered drivers with the [`Self::generation`] they belong to,
-    /// read under one lock (a consumer planning from the map can tell
-    /// whether it is still current).
+    /// The registered drivers and resolved names with the
+    /// [`Self::generation`] they belong to, read under one lock (a consumer
+    /// planning from them can tell whether they are still current).
     #[must_use]
-    pub fn snapshot(&self) -> (u64, BTreeMap<String, Arc<RegisteredCsiDriver>>) {
+    pub fn snapshot(&self) -> RegistrySnapshot {
         let map = self
             .inner
             .drivers
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        (*self.inner.generation.borrow(), map.clone())
+        let resolved = self
+            .inner
+            .resolved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        RegistrySnapshot {
+            generation: *self.inner.generation.borrow(),
+            drivers: map.clone(),
+            resolved,
+        }
     }
 
     /// Registered driver names (sorted).
@@ -354,11 +409,22 @@ impl CsiPluginRegistry {
     /// what it no longer lists). Idempotent; never reset.
     ///
     /// This fence gates only that pruning of names the registry does not
-    /// list (F-321 r8, D4): a consumer still removes what this process
-    /// itself resolved and no longer lists (a refused, rolled-back or
-    /// deregistered driver) before it, as on the upstream kubelet.
+    /// list (F-321 r8/r9, D4): a consumer still removes what this process
+    /// itself resolved and no longer lists (a refused or deregistered
+    /// driver, [`RegistrySnapshot::resolved`]) before it, as on the
+    /// upstream kubelet; the resolved names are dropped here.
     pub fn mark_initial_scan_complete(&self) {
+        let _map = self
+            .inner
+            .drivers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         self.inner.initial_scan.send_replace(true);
+        self.inner
+            .resolved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Whether [`Self::mark_initial_scan_complete`] was called.
@@ -499,6 +565,39 @@ mod tests {
         assert!(reg.deregister("a.csi", Some(Path::new("/r/a.sock"))));
         assert!(!reg.deregister("a.csi", None));
         assert_eq!(reg.len(), 1);
+    }
+
+    /// F-321 r9 (D4): before the initial scan the registry records every
+    /// name registered or unregistered, an unregistration of a name that
+    /// was never registered included (announced like any change); the
+    /// record is dropped once the scan completes.
+    #[test]
+    fn resolved_names_until_the_initial_scan() {
+        let reg = CsiPluginRegistry::new();
+        let mut events = reg.subscribe();
+        reg.register(driver("a.csi", "/r/a.sock"));
+        let g = reg.generation();
+        assert!(!reg.deregister("x.csi", None), "nothing registered");
+        assert_eq!(reg.generation(), g + 1, "announced");
+        assert_eq!(
+            events.try_recv().unwrap(),
+            RegistryEvent::Registered("a.csi".into())
+        );
+        assert_eq!(
+            events.try_recv().unwrap(),
+            RegistryEvent::Deregistered("x.csi".into())
+        );
+        assert!(!reg.deregister("y.csi", Some(Path::new("/r/y.sock"))));
+        assert_eq!(reg.generation(), g + 1, "a socket-scoped miss is no change");
+        let snap = reg.snapshot();
+        assert_eq!(snap.generation, g + 1);
+        assert_eq!(snap.drivers.keys().collect::<Vec<_>>(), ["a.csi"]);
+        assert_eq!(snap.resolved.iter().collect::<Vec<_>>(), ["a.csi", "x.csi"]);
+        reg.mark_initial_scan_complete();
+        assert!(reg.snapshot().resolved.is_empty());
+        reg.register(driver("b.csi", "/r/b.sock"));
+        assert!(!reg.deregister("z.csi", None));
+        assert!(reg.snapshot().resolved.is_empty(), "never past the scan");
     }
 
     #[tokio::test]
