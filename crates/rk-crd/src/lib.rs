@@ -51,6 +51,7 @@ pub mod reserved;
 pub mod status;
 pub mod table;
 pub mod validation;
+pub mod warnings;
 
 pub use compile::{CompiledCrd, CompiledVersion, PrinterColumn, ScalePaths, compile_crd};
 pub use conversion::{ConversionFuture, ConversionTransport, WebhookConverter};

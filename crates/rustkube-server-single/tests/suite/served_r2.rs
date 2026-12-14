@@ -132,7 +132,7 @@ impl Https {
 #[derive(Debug)]
 pub(super) struct Reply {
     pub(super) code: u16,
-    warnings: Vec<String>,
+    pub(super) warnings: Vec<String>,
     pub(super) json: Value,
     pub(super) text: String,
 }
