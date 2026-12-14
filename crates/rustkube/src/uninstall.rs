@@ -453,6 +453,7 @@ pub fn resolve_roles(
         None => rustkube_server_single::cli::parse_args_with_config_env(["server"], None)
             .map_err(|e| format!("server config: {e}")),
     };
+    let mut server_arms_shutdown = false;
     let server = match server_cmd {
         Ok(cmd) => {
             if let rustkube_server_single::cli::Command::RunSingleNode(cfg)
@@ -461,6 +462,7 @@ pub fn resolve_roles(
                 if !fixed {
                     layout.add_server(cfg);
                 }
+                server_arms_shutdown = !cfg.disable_agent && cfg.node_shutdown.enabled();
             }
             facts_of(&cmd).ok()
         }
@@ -509,6 +511,19 @@ pub fn resolve_roles(
         };
         layout.protect_roots.extend(keeps.iter().map(PathBuf::from));
     }
+    // F-342: the logind drop-in stays while a role that stays arms graceful
+    // node shutdown (an agent whose settings cannot be read is assumed to).
+    layout.keep_logind_dropin = match role {
+        Role::Agent => roles.server.is_some() && server_arms_shutdown,
+        Role::Server => {
+            picked.has_agent()
+                && picked
+                    .agent
+                    .as_ref()
+                    .is_none_or(|a| agent_arms_shutdown(a, read))
+        }
+        Role::All => false,
+    };
     if legacy {
         let unit = crate::service::AGENT_UNIT;
         match role {
@@ -633,6 +648,17 @@ fn unit_cg(roles: &crate::hostroles::Roles, name: &str) -> PathBuf {
         .unit(name)
         .and_then(|u| u.cgroup.clone())
         .unwrap_or_else(|| unit_cgroup(name))
+}
+
+/// Whether the agent of unit `settings` arms graceful node shutdown
+/// (`true` when its settings cannot be read: keep, never guess off).
+fn agent_arms_shutdown(
+    settings: &crate::hostroles::UnitSettings,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> bool {
+    crate::hostroles::unit_env(settings, read)
+        .and_then(|env| crate::hostroles::agent_config(settings, &env))
+        .map_or(true, |(cfg, _)| cfg.node_shutdown.enabled())
 }
 
 /// The role that stays when `role` is removed (`None`: nothing stays),

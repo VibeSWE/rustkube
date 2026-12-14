@@ -113,6 +113,28 @@ pub fn dropin_contents(delay: Duration) -> String {
     )
 }
 
+/// `true` when `contents` is exactly a drop-in [`dropin_contents`] wrote
+/// (for any delay): `rustkube uninstall` removes only its own file of
+/// [`DROPIN_NAME`], never a foreign one (F-342).
+#[must_use]
+pub fn is_own_dropin(contents: &str) -> bool {
+    contents
+        .split_once("InhibitDelayMaxSec=")
+        .and_then(|(_, n)| n.strip_suffix('\n'))
+        .and_then(|n| n.parse::<u64>().ok())
+        .is_some_and(|secs| contents == dropin_contents(Duration::from_secs(secs)))
+}
+
+/// Makes logind re-read its configuration (upstream `ReloadLogindConf`, as
+/// on arm) over the system bus at `bus`: `rustkube uninstall` after it
+/// removed the drop-in (F-342).
+///
+/// # Errors
+/// The bus cannot be reached or systemd refuses the `KillUnit` call.
+pub fn reload_logind_conf(bus: &Path) -> Result<(), String> {
+    reload_logind(&mut Conn::open(bus)?)
+}
+
 /// Writes the drop-in (atomically); `false` when it was already current.
 fn write_dropin(dir: &Path, delay: Duration) -> io::Result<bool> {
     let path = dir.join(DROPIN_NAME);
