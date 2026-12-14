@@ -61,7 +61,10 @@ pub use conntrack::{
     encode_ct_dump_request, parse_ct_dump_datagram, parse_rtm_getroute_datagram,
     parse_rtm_getroute_entries_datagram, parse_rtm_getroute_table_datagram,
 };
-pub use dispatch::{Dispatch, DropReason, LocalAddrs, NodePortGuard, Outcome, Packet, dispatch};
+pub use dispatch::{
+    BackendAddr, Dispatch, DropReason, LocalAddrs, NodePortGuard, Outcome, Packet, UdpScope,
+    dispatch, dnat_backend, udp_entry_is_stale, udp_flow_is_served,
+};
 pub use error::{
     ERRNO_EACCES, ERRNO_EAFNOSUPPORT, ERRNO_EAGAIN, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_EINVAL,
     ERRNO_ENOENT, ERRNO_EOPNOTSUPP, ERRNO_EPERM, ERRNO_EPROTONOSUPPORT, ERRNO_ERESTART, NftError,
@@ -97,5 +100,6 @@ pub use wire::{
     encode_ifname16, nft_msg_type, nla_iter, parse_batch_ack, parse_batch_commit_reply,
     parse_chain_dump_datagram, parse_chain_info_dump_datagram, parse_genid_reply,
     parse_genid_reply_for_pid, parse_set_dump_datagram, parse_setelem_dump_datagram,
-    parse_table_dump_datagram, validate_ifname, validate_nft_name,
+    parse_setelem_entries_dump_datagram, parse_table_dump_datagram, validate_ifname,
+    validate_nft_name,
 };

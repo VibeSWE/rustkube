@@ -1,5 +1,6 @@
 //! Pure dispatch oracle over a compiled [`ProxyState`]: what the generated
-//! `nf_tables` ruleset does with the first packet of a new flow.
+//! `nf_tables` ruleset does with the first packet of a new flow, plus the UDP
+//! conntrack ownership scope and staleness verdict built on it.
 //!
 //! [`dispatch`] mirrors the rules [`crate::ProxyNftApplier`] installs, in hook
 //! order:
@@ -27,8 +28,14 @@
 //! test interpreter over the fake backend's installed ruleset for a matrix of
 //! models and packets and requires the same outcome set.
 //!
+//! [`UdpScope`] and [`udp_entry_is_stale`] decide which UDP conntrack entries a
+//! reconcile may delete: only DNATed entries whose destination one of this
+//! proxy's possibly-committed models dispatched, and whose backend was an
+//! endpoint of that frontend (plus untranslated entries at exactly such a VIP
+//! `ip:port`); and of those, only the ones the committed model no longer
+//! serves ([`udp_flow_is_served`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rk_proxy_model::{
@@ -36,7 +43,7 @@ use rk_proxy_model::{
     ProxyConfig, ProxyState, ServicePortRule, SessionAffinity, TrafficClass, TrafficPolicy,
 };
 
-use crate::conntrack::LocalRouteTable;
+use crate::conntrack::{CtEntry, LocalRouteTable};
 
 /// Host address classification used by `fib daddr type local` and
 /// `fib saddr type local`.
@@ -421,4 +428,326 @@ pub fn dispatch(state: &ProxyState, local: &impl LocalAddrs, pkt: &Packet) -> Di
             },
         },
     }
+}
+
+/// `(ip, port)` of a backend as conntrack reports it (the reply source).
+pub type BackendAddr = (IpAddr, u16);
+
+/// The UDP destinations whose DNATed conntrack entries this proxy may have
+/// created: the union over every possibly-committed model of its NAT-installed
+/// UDP frontends, each with every endpoint of its service port in that model.
+///
+/// An entry is in scope only when its original destination matches a frontend
+/// (an exact VIP; a NodePort whose guard admits the destination, judged with
+/// every local route table the caller has seen since its last successful
+/// reconcile; or, for a NodePort a kept table translated at adoption, the
+/// port at any destination) AND its backend was an endpoint of that
+/// frontend. The rules only ever DNAT to the frontend's own endpoints, so a
+/// translation another system made — to a backend this proxy never had, or
+/// through a destination no model of ours dispatched — is never touched.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UdpScope {
+    exact: BTreeMap<(IpAddr, u16), Backends>,
+    node_ports: BTreeMap<(IpFamily, u16), BTreeMap<NodePortGuard, Backends>>,
+    /// Kept-table NodePorts (adoption): any destination, these backends only.
+    node_ports_any_dst: BTreeMap<(IpFamily, u16), BTreeSet<BackendAddr>>,
+}
+
+/// Backends of one scoped frontend.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Backends {
+    /// Unknown (a kept table whose endpoint maps could not be identified): any backend.
+    Any,
+    /// Exactly these.
+    Only(BTreeSet<BackendAddr>),
+}
+
+impl Default for Backends {
+    fn default() -> Self {
+        Self::Only(BTreeSet::new())
+    }
+}
+
+impl Backends {
+    fn extend(&mut self, other: Option<impl IntoIterator<Item = BackendAddr>>) {
+        match (&mut *self, other) {
+            (Self::Any, _) => {}
+            (Self::Only(_), None) => *self = Self::Any,
+            (Self::Only(set), Some(more)) => set.extend(more),
+        }
+    }
+
+    fn contains(&self, backend: &BackendAddr) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Only(set) => set.contains(backend),
+        }
+    }
+
+    fn into_option(self) -> Option<BTreeSet<BackendAddr>> {
+        match self {
+            Self::Any => None,
+            Self::Only(set) => Some(set),
+        }
+    }
+}
+
+impl UdpScope {
+    /// Returns the scope of the UDP frontends `state` installs in the NAT stage.
+    #[must_use]
+    pub fn of_state(state: &ProxyState) -> Self {
+        Self::of_state_with(state, true)
+    }
+
+    /// [`Self::of_state`] with ANY backend for each frontend (NodePorts still
+    /// behind `state`'s guard): the first commit over an absent table, where
+    /// no inventory says which backends earlier rules translated to (R4-4).
+    #[must_use]
+    pub fn of_state_any_backend(state: &ProxyState) -> Self {
+        Self::of_state_with(state, false)
+    }
+
+    fn of_state_with(state: &ProxyState, known_backends: bool) -> Self {
+        let mut scope = Self::default();
+        let guard = NodePortGuard::of(&state.config);
+        for (key, target) in state.dispatch_v4.iter().chain(&state.dispatch_v6) {
+            if key.protocol() != Protocol::Udp {
+                continue;
+            }
+            let Some(rule) = state.services.get(&target.service) else {
+                continue;
+            };
+            if matches!(
+                installed(&state.config, *key, target, rule),
+                Installed::DropSet | Installed::RejectSet
+            ) {
+                continue;
+            }
+            let backends = rule
+                .internal_endpoints
+                .iter()
+                .chain(&rule.external_endpoints)
+                .chain(&rule.cluster_endpoints)
+                .chain(&rule.serving_endpoints)
+                .map(|b| (b.ip, b.port));
+            let backends = known_backends.then_some(backends);
+            match *key {
+                DispatchKey::Vip { ip, port, .. } => scope.add_exact(ip, port, backends),
+                DispatchKey::NodePort { family, port, .. } => {
+                    scope.add_node_port(family, port, guard.clone(), backends);
+                }
+            }
+        }
+        scope
+    }
+
+    /// Adds an exact VIP frontend with `backends` (`None`: any backend).
+    pub fn add_exact(
+        &mut self,
+        ip: IpAddr,
+        port: u16,
+        backends: Option<impl IntoIterator<Item = BackendAddr>>,
+    ) {
+        self.exact.entry((ip, port)).or_default().extend(backends);
+    }
+
+    /// Adds a NodePort frontend admitted by `guard`, with `backends` (`None`:
+    /// any backend).
+    pub fn add_node_port(
+        &mut self,
+        family: IpFamily,
+        port: u16,
+        guard: NodePortGuard,
+        backends: Option<impl IntoIterator<Item = BackendAddr>>,
+    ) {
+        self.node_ports
+            .entry((family, port))
+            .or_default()
+            .entry(guard)
+            .or_default()
+            .extend(backends);
+    }
+
+    /// Adds a NodePort frontend at ANY destination, limited to `backends`
+    /// (adoption of a kept table, whose guard and past local addresses are
+    /// unknown: R4-3, a flow through an address withdrawn while the proxy was
+    /// down stays in scope).
+    pub fn add_node_port_any_destination(
+        &mut self,
+        family: IpFamily,
+        port: u16,
+        backends: impl IntoIterator<Item = BackendAddr>,
+    ) {
+        self.node_ports_any_dst
+            .entry((family, port))
+            .or_default()
+            .extend(backends);
+    }
+
+    /// Adds every frontend and backend of `other`.
+    pub fn extend(&mut self, other: Self) {
+        for ((ip, port), backends) in other.exact {
+            self.add_exact(ip, port, backends.into_option());
+        }
+        for ((family, port), guards) in other.node_ports {
+            for (guard, backends) in guards {
+                self.add_node_port(family, port, guard, backends.into_option());
+            }
+        }
+        for ((family, port), backends) in other.node_ports_any_dst {
+            self.add_node_port_any_destination(family, port, backends);
+        }
+    }
+
+    /// Returns whether the scope has no frontend.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.node_ports.is_empty() && self.node_ports_any_dst.is_empty()
+    }
+
+    /// Keeps only the frontends of the families `keep` (`ipv6`) selects.
+    pub fn retain_families(&mut self, keep: impl Fn(bool) -> bool) {
+        self.exact.retain(|(ip, _), _| keep(ip.is_ipv6()));
+        self.node_ports
+            .retain(|(family, _), _| keep(*family == IpFamily::V6));
+        self.node_ports_any_dst
+            .retain(|(family, _), _| keep(*family == IpFamily::V6));
+    }
+
+    /// Returns whether the scope has a frontend of the `ipv6` family.
+    #[must_use]
+    pub fn has_family(&self, ipv6: bool) -> bool {
+        self.exact.keys().any(|(ip, _)| ip.is_ipv6() == ipv6)
+            || self
+                .node_ports
+                .keys()
+                .chain(self.node_ports_any_dst.keys())
+                .any(|(family, _)| (*family == IpFamily::V6) == ipv6)
+    }
+
+    /// Returns whether `entry` is a UDP entry this proxy may own: a DNATed
+    /// one (above), or an UNtranslated one whose original destination is
+    /// exactly a scoped VIP `ip:port` (a NULL-NAT binding made while no rule
+    /// translated it, which would otherwise keep a persistent sender away
+    /// from the rules; NodePort destinations stay DNAT-only, so a host
+    /// listener on a NodePort number is never touched). `local` answers
+    /// whether an address was local at any time the scope covers (for a
+    /// `fib daddr type local` guard).
+    #[must_use]
+    pub fn contains(&self, local: &impl LocalAddrs, entry: &CtEntry) -> bool {
+        let (dst, port) = (entry.orig.dst_ip, entry.orig.dst_port);
+        if entry.orig.proto != Protocol::Udp as u8 {
+            return false;
+        }
+        let Some(backend) = dnat_backend(entry) else {
+            return self.exact.contains_key(&(dst, port));
+        };
+        if self
+            .exact
+            .get(&(dst, port))
+            .is_some_and(|b| b.contains(&backend))
+        {
+            return true;
+        }
+        let family = IpFamily::of_ip(dst);
+        if self
+            .node_ports_any_dst
+            .get(&(family, port))
+            .is_some_and(|b| b.contains(&backend))
+        {
+            return true;
+        }
+        self.node_ports.get(&(family, port)).is_some_and(|guards| {
+            guards
+                .iter()
+                .any(|(guard, b)| b.contains(&backend) && guard.admits(local, dst, false))
+        })
+    }
+}
+
+/// The backend of a UDP entry the kernel translated (reply source differs from
+/// the original destination), or `None` for anything else (TCP, an untranslated
+/// flow, or a socket-LB connect that never went through DNAT).
+#[must_use]
+pub fn dnat_backend(entry: &CtEntry) -> Option<BackendAddr> {
+    let udp = entry.orig.proto == Protocol::Udp as u8;
+    let backend = (entry.reply.src_ip, entry.reply.src_port);
+    (udp && backend != (entry.orig.dst_ip, entry.orig.dst_port)).then_some(backend)
+}
+
+/// Returns whether the committed `state` still serves the translated UDP flow
+/// `entry`: a new packet with its original tuple is dispatched to a frontend
+/// (not denied by `loadBalancerSourceRanges`) whose service port either selects
+/// the entry's backend or still has it serving (upstream `CleanStaleEntries`
+/// keeps every serving endpoint, so a rolling update never breaks a flow to a
+/// draining backend; only while the rules still translate the tuple: a
+/// reject- or drop-only frontend protects nothing, R7-4). An UNtranslated UDP
+/// entry is served only while the
+/// rules leave such a packet untouched (otherwise the live rules would
+/// translate, reject or drop it, and the stale entry hides them).
+///
+/// Conntrack does not record the input interface, so the packet is judged as
+/// not coming from the Tailscale interface. A flow that did arrive there and
+/// matched only through a VIP keeps the same verdict; one whose destination
+/// is a local non-CGNAT address with a NodePort number is judged as if the
+/// NodePort applied (a documented limit; the [`UdpScope`] backend test still
+/// keeps foreign translations out).
+#[must_use]
+pub fn udp_flow_is_served(state: &ProxyState, local: &impl LocalAddrs, entry: &CtEntry) -> bool {
+    if entry.orig.proto != Protocol::Udp as u8 {
+        return false;
+    }
+    let pkt = Packet {
+        src: entry.orig.src_ip,
+        dst: entry.orig.dst_ip,
+        protocol: Protocol::Udp,
+        dport: entry.orig.dst_port,
+        from_tailscale: false,
+    };
+    let verdict = dispatch(state, local, &pkt);
+    let Some(backend) = dnat_backend(entry) else {
+        return verdict.outcomes.iter().all(|o| *o == Outcome::Untouched);
+    };
+    let Some((_, target)) = verdict.frontend else {
+        return false;
+    };
+    if verdict
+        .outcomes
+        .contains(&Outcome::Drop(DropReason::SourceRange))
+    {
+        return false;
+    }
+    let is_backend = |b: &BackendEndpoint| (b.ip, b.port) == backend;
+    let mut translated = false;
+    for outcome in &verdict.outcomes {
+        if let Outcome::Dnat(b) = outcome {
+            if is_backend(b) {
+                return true;
+            }
+            translated = true;
+        }
+    }
+    // R5-2 / R7-4: a draining backend keeps its flows only where the rules
+    // still translate this tuple; a reject- or drop-only frontend protects
+    // nothing (it is filtered after NAT, never intercepts the flow).
+    translated
+        && state
+            .services
+            .get(&target.service)
+            .is_some_and(|rule| rule.serving_endpoints.iter().any(is_backend))
+}
+
+/// Returns whether a UDP reconcile deletes `entry`: it is in `scope` (with
+/// `seen_local`: local at any time the scope covers) and the committed `state`
+/// no longer serves it (with `local`: the current local routes, which the
+/// live rules consult).
+#[must_use]
+pub fn udp_entry_is_stale(
+    scope: &UdpScope,
+    seen_local: &impl LocalAddrs,
+    state: &ProxyState,
+    local: &impl LocalAddrs,
+    entry: &CtEntry,
+) -> bool {
+    scope.contains(seen_local, entry) && !udp_flow_is_served(state, local, entry)
 }

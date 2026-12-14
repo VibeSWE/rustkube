@@ -28,8 +28,8 @@ use crate::wire::{
     encode_getchain_dump_request, encode_getgen_request, encode_getset_dump_request,
     encode_getsetelem_dump_request, encode_gettable_dump_request, parse_batch_commit_reply,
     parse_chain_dump_datagram, parse_chain_info_dump_datagram, parse_genid_reply_for_pid,
-    parse_set_dump_datagram, parse_setelem_dump_datagram, parse_table_dump_datagram,
-    validate_nft_name,
+    parse_set_dump_datagram, parse_setelem_dump_datagram, parse_setelem_entries_dump_datagram,
+    parse_table_dump_datagram, validate_nft_name,
 };
 use crate::wire::{NLMSG_DONE, NLMSG_ERROR, NLMSG_ERROR_MIN_PAYLOAD, NLMSG_HDRLEN, align4};
 
@@ -288,6 +288,22 @@ pub trait NftBackend: Send + Sync {
         ))
     }
 
+    /// RC16FC-07-R8: dumps every element of `set` in `inet <table>` with its
+    /// data (map value or verdict). The default (a backend that cannot dump
+    /// elements) fails with [`NftErrorKind::Unsupported`].
+    fn list_set_elems(
+        &self,
+        table: &str,
+        set: &str,
+    ) -> Result<Vec<(Vec<u8>, SetElemData)>, NftError> {
+        let _ = (table, set);
+        Err(NftError::new(
+            NftErrorKind::Unsupported,
+            "list_set_elems",
+            "backend cannot list set elements",
+        ))
+    }
+
     /// R5 P1-1: applies `txn` as ONE batch pinned to ruleset generation
     /// `genid` (`NFNL_BATCH_GENID`) with **no** internal genid retry: when
     /// the live generation is no longer `genid` the kernel rejects the
@@ -362,6 +378,14 @@ impl<B: NftBackend + ?Sized> NftBackend for Arc<B> {
 
     fn list_set_keys(&self, table: &str, set: &str) -> Result<Vec<Vec<u8>>, NftError> {
         (**self).list_set_keys(table, set)
+    }
+
+    fn list_set_elems(
+        &self,
+        table: &str,
+        set: &str,
+    ) -> Result<Vec<(Vec<u8>, SetElemData)>, NftError> {
+        (**self).list_set_elems(table, set)
     }
 
     fn apply_transaction_at_genid(
@@ -1889,6 +1913,35 @@ impl NftBackend for NetlinkNftBackend {
         })
     }
 
+    fn list_set_elems(
+        &self,
+        table: &str,
+        set: &str,
+    ) -> Result<Vec<(Vec<u8>, SetElemData)>, NftError> {
+        self.with_sock(|sock| {
+            let (req, seq) = encode_getsetelem_dump_request(NFPROTO_INET, table, set)?;
+            let mut elems = Vec::new();
+            Self::run_dump_locked(
+                sock,
+                &req,
+                seq,
+                "NFT_MSG_GETSETELEM send",
+                "NFT_MSG_GETSETELEM recv",
+                |dgram| {
+                    parse_setelem_entries_dump_datagram(
+                        dgram,
+                        seq,
+                        sock.reply_pid(),
+                        table,
+                        set,
+                        &mut elems,
+                    )
+                },
+            )?;
+            Ok(elems)
+        })
+    }
+
     fn max_datagram_bytes(&self) -> usize {
         self.max_datagram_bytes()
     }
@@ -1901,7 +1954,8 @@ impl NftBackend for NetlinkNftBackend {
             self.netns
                 .create_bracketed(CTX, Self::conntrack_socket)
                 .map_err(|err| NftError::new(err.kind(), CTX, err.to_string()))
-        })?;
+        })?
+        .with_route_opener(self.route_socket_opener());
         Ok(Some(Box::new(cleaner)))
     }
 
@@ -1983,6 +2037,7 @@ struct FakeNftInner {
     /// R5: per upcoming [`NftBackend::probe_table_owner`] call (in order):
     /// `Some(err)` fails it instead of probing, `None` probes normally.
     probe_errors: VecDeque<Option<NftError>>,
+    list_elems_errors: VecDeque<Option<NftError>>,
     /// R5: re-seeded `(name, userdata)` tables, one per subsequent
     /// successful probe, applied right AFTER that probe read the state (a
     /// concurrent out-of-band replacement between probe and commit).
@@ -2030,6 +2085,7 @@ impl FakeNftBackend {
                 max_genid_retries: DEFAULT_MAX_GENID_RETRIES,
                 max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
                 probe_errors: VecDeque::new(),
+                list_elems_errors: VecDeque::new(),
                 after_probe_reseed: VecDeque::new(),
                 pinned_conflicts: 0,
             }),
@@ -2146,6 +2202,13 @@ impl FakeNftBackend {
             guard.probe_errors.push_back(None);
         }
         guard.probe_errors.push_back(Some(err));
+    }
+
+    /// RC16FC-07-R8: the next [`NftBackend::list_set_elems`] call fails with
+    /// `err` (queued in order).
+    pub fn inject_list_elems_error(&self, err: NftError) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.list_elems_errors.push_back(Some(err));
     }
 
     /// R5: right AFTER the next successful [`NftBackend::probe_table_owner`]
@@ -2360,6 +2423,29 @@ impl NftBackend for FakeNftBackend {
             .get(&(NFPROTO_INET, table.to_owned()))
             .and_then(|t| t.sets.get(set))
             .map(|s| s.elements.keys().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    fn list_set_elems(
+        &self,
+        table: &str,
+        set: &str,
+    ) -> Result<Vec<(Vec<u8>, SetElemData)>, NftError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(Some(err)) = guard.list_elems_errors.pop_front() {
+            return Err(err);
+        }
+        Ok(guard
+            .state
+            .tables
+            .get(&(NFPROTO_INET, table.to_owned()))
+            .and_then(|t| t.sets.get(set))
+            .map(|s| {
+                s.elements
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
