@@ -41,7 +41,9 @@ use rk_csi_node::{
     RegistrationHook,
 };
 use rk_kubelet::error::{Error, ErrorKind};
-use rk_kubelet::volumes::{CsiExpandOutcome, CsiVolume, CsiVolumeHost, FinalExpandError};
+use rk_kubelet::volumes::{
+    CsiExpandOutcome, CsiVolume, CsiVolumeHost, FinalExpandError, LOCAL_VOLUME_FS_GROUP_POLICY,
+};
 use rk_store_api::KvStore;
 use rk_volume_manager::{
     CsiRegistryBackend, CsiVolumeSpec, FsGroupChangePolicy, FsGroupPolicy, MountInfoSource,
@@ -51,6 +53,7 @@ use rk_volume_manager::{
 use tokio::task::JoinHandle;
 
 use crate::audit::AuditingLoopback;
+use crate::csi_gate::{ApiResolver, Gate, GatedBackend, OpResolver};
 use crate::csi_node_sync::CsiNodeSync;
 
 /// How long one publish / unpublish waits before the kubelet retries.
@@ -503,7 +506,7 @@ impl LocalCsi {
     }
 }
 
-type Backend = HybridBackend<CsiRegistryBackend>;
+type Backend = GatedBackend<HybridBackend<CsiRegistryBackend>>;
 
 /// Mount table of the volume manager: the kernel's (external drivers'
 /// real mounts and the built-in driver's binds), plus the built-in
@@ -547,6 +550,13 @@ pub struct NodeCsi {
     root: PathBuf,
     /// Pods published through `manager` by this process.
     known: Mutex<BTreeSet<String>>,
+    /// Operation-time re-validation of PV publications
+    /// ([`crate::csi_gate`]).
+    gate: Arc<Gate>,
+    /// `<pod uid>/<volume>` already warned by
+    /// [`warn_shared_fs_group_conflicts`] (once per publication, not per
+    /// periodic refresh).
+    fs_group_warned: Mutex<BTreeSet<String>>,
     timeout: Duration,
 }
 
@@ -613,13 +623,22 @@ pub fn expand_outcome(
 }
 
 /// `CSIDriver.spec.fsGroupPolicy` (upstream default
-/// `ReadWriteOnceWithFSType` when empty or unknown).
+/// `ReadWriteOnceWithFSType` when empty or unknown), or the adopted
+/// `local` PV's [`LOCAL_VOLUME_FS_GROUP_POLICY`].
 fn fs_group_policy(policy: &str) -> FsGroupPolicy {
     match policy {
         "None" => FsGroupPolicy::None,
         "File" => FsGroupPolicy::File,
+        LOCAL_VOLUME_FS_GROUP_POLICY => FsGroupPolicy::LocalVolume,
         _ => FsGroupPolicy::ReadWriteOnceWithFsType,
     }
+}
+
+/// Upstream `hasReadWriteOnce` over the PV's whole `accessModes` list.
+fn has_read_write_once(modes: &[String]) -> bool {
+    modes
+        .iter()
+        .any(|m| m == "ReadWriteOnce" || m == "ReadWriteOncePod")
 }
 
 /// `securityContext.fsGroupChangePolicy` (`Always` when empty or unknown).
@@ -632,9 +651,11 @@ fn fs_group_change_policy(policy: &str) -> FsGroupChangePolicy {
 }
 
 /// The `rk-volume-manager` spec of a kubelet [`CsiVolume`]: raw block mode
-/// (a `Block` capability, never a filesystem `Mount`), the resolved node
-/// stage / publish secrets and the driver's `fsGroupPolicy` carry through
-/// to `NodeStageVolume` / `NodePublishVolume`.
+/// (a `Block` capability, never a filesystem `Mount`) and the driver's
+/// `fsGroupPolicy` carry through to `NodeStageVolume` /
+/// `NodePublishVolume`; `ReadWriteOnceWithFSType` eligibility uses the
+/// PV's whole `accessModes` list. Node secrets are not part of the spec:
+/// [`crate::csi_gate`] resolves them right before each RPC.
 #[must_use]
 pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
     VolumeSpec::Csi(CsiVolumeSpec {
@@ -648,9 +669,8 @@ pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
         access_mode: Some(access_mode(&v.access_modes, v.read_only)),
         volume_attributes: v.volume_attributes.clone(),
         publish_context: v.publish_context.clone(),
-        stage_secrets: v.node_stage_secrets.0.clone(),
-        publish_secrets: v.node_publish_secrets.0.clone(),
         fs_group_policy: fs_group_policy(&v.fs_group_policy),
+        pv_access_modes_rwo: Some(has_read_write_once(&v.access_modes)),
         ..CsiVolumeSpec::default()
     })
 }
@@ -709,6 +729,7 @@ impl NodeCsi {
             node_name,
             CsiPluginRegistry::new(),
             None,
+            None,
         )
     }
 
@@ -733,6 +754,8 @@ impl NodeCsi {
         S::Watch: 'static,
     {
         let registry = CsiPluginRegistry::new();
+        let resolver: Arc<dyn OpResolver> =
+            Arc::new(ApiResolver::new(loopback.clone(), node_name)?);
         let sync = CsiNodeSync::for_loopback(loopback, node_name, registry.clone())?;
         let csi = Self::start_inner(
             driver,
@@ -741,6 +764,7 @@ impl NodeCsi {
             node_name,
             registry,
             Some(sync.hook()),
+            Some(resolver),
         )?;
         let task = csi.runtime.spawn(sync.run());
         *csi.csi_node_sync
@@ -756,13 +780,18 @@ impl NodeCsi {
         node_name: &str,
         registry: CsiPluginRegistry,
         hook: Option<Arc<dyn RegistrationHook>>,
+        resolver: Option<Arc<dyn OpResolver>>,
     ) -> Result<Self, String> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|e| format!("the CSI volume manager needs a Tokio runtime: {e}"))?;
         for dir in [csi_root, plugins_dir] {
             std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
-        let backend = HybridBackend::new(driver.clone(), CsiRegistryBackend::new(registry.clone()));
+        let gate = Arc::new(Gate::new(resolver));
+        let backend = GatedBackend::new(
+            HybridBackend::new(driver.clone(), CsiRegistryBackend::new(registry.clone())),
+            Arc::clone(&gate),
+        );
         let manager = VolumeManager::new(
             VolumeManagerConfig::new(csi_root, node_name),
             backend,
@@ -788,6 +817,8 @@ impl NodeCsi {
             plugins_dir: plugins_dir.to_path_buf(),
             runtime,
             known: Mutex::new(BTreeSet::new()),
+            gate,
+            fs_group_warned: Mutex::new(BTreeSet::new()),
             timeout: CSI_OPERATION_TIMEOUT,
         })
     }
@@ -941,6 +972,9 @@ impl CsiVolumeHost for NodeCsi {
     ) -> Result<BTreeMap<String, PathBuf>, Error> {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
         let pod = pod_volumes(&uid, pod_uid, volumes);
+        for (_, v) in volumes {
+            self.gate.register(v);
+        }
         self.manager
             .add_pod(&pod)
             .map_err(|e| vol_err("CSI volumes", e))?;
@@ -951,7 +985,7 @@ impl CsiVolumeHost for NodeCsi {
                     .wait_for_pod_volumes_mounted(&uid, self.timeout),
             )
             .map_err(|e| vol_err("mount CSI volumes", e))?;
-        volumes
+        let paths: BTreeMap<String, PathBuf> = volumes
             .iter()
             .map(|(name, _)| {
                 self.manager
@@ -959,7 +993,9 @@ impl CsiVolumeHost for NodeCsi {
                     .map(|p| ((*name).to_owned(), p))
                     .ok_or_else(|| vol_err("CSI volume", format!("{name:?} has no published path")))
             })
-            .collect()
+            .collect::<Result<_, _>>()?;
+        warn_shared_fs_group_conflicts(&self.fs_group_warned, pod_uid, volumes, &paths);
+        Ok(paths)
     }
 
     fn unpublish(&self, pod_uid: &str) -> Result<(), Error> {
@@ -978,6 +1014,11 @@ impl CsiVolumeHost for NodeCsi {
             }
             self.known().remove(pod_uid);
         }
+        let prefix = format!("{pod_uid}/");
+        self.fs_group_warned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k| !k.starts_with(&prefix));
         self.sweep(pod_uid)
     }
 
@@ -1030,6 +1071,54 @@ impl CsiVolumeHost for NodeCsi {
             out.insert(UniqueVolumeName::csi(drv, &p.volume_id).as_str().to_owned());
         }
         out.into_iter().collect()
+    }
+}
+
+/// Upstream `local` `WarnAlreadyMountedVolume`: a pod joining an adopted
+/// `local` volume that another pod already uses keeps the volume's
+/// ownership (never re-walked while shared); a different requested
+/// `fsGroup` is logged, since the volume may not be shareable.
+fn warn_shared_fs_group_conflicts(
+    warned: &Mutex<BTreeSet<String>>,
+    pod_uid: &str,
+    volumes: &[(&str, &CsiVolume)],
+    paths: &BTreeMap<String, PathBuf>,
+) {
+    use std::os::unix::fs::MetadataExt as _;
+    for (name, v) in volumes {
+        let Some(want) = v.fs_group else {
+            continue;
+        };
+        if v.fs_group_policy != LOCAL_VOLUME_FS_GROUP_POLICY || v.read_only {
+            continue;
+        }
+        let Some(have) = paths
+            .get(*name)
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.gid())
+        else {
+            continue;
+        };
+        if have == want {
+            continue;
+        }
+        let first = warned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(format!("{pod_uid}/{name}"));
+        if first {
+            crate::log::warn(
+                "csi",
+                "fs_group_already_mounted",
+                format!(
+                    "pod={pod_uid} volume={} pv={} requested_fs_group={want} volume_gid={have} \
+                     note=\"the volume is in use by another pod and keeps its ownership; it may \
+                     not be shareable\"",
+                    crate::log::quote_value(name),
+                    crate::log::quote_value(&v.pv_name),
+                ),
+            );
+        }
     }
 }
 
@@ -1203,6 +1292,43 @@ mod tests {
                 ..CsiVolume::default()
             })),
         }]
+    }
+
+    /// RC16FC-05-C: default (`ReadWriteOnceWithFSType`) ownership follows
+    /// the PV's whole `accessModes` list, never its order.
+    #[test]
+    fn rwo_with_fs_type_ownership_ignores_access_mode_order() {
+        let gid = |modes: &[&str], fs_type: &str, read_only: bool| {
+            let v = CsiVolume {
+                pv_name: "pv".to_owned(),
+                driver: "d".to_owned(),
+                volume_handle: "h".to_owned(),
+                fs_type: fs_type.to_owned(),
+                read_only,
+                access_modes: modes.iter().map(|m| (*m).to_owned()).collect(),
+                ..CsiVolume::default()
+            };
+            match volume_spec(&v) {
+                VolumeSpec::Csi(c) => c.local_fs_group(Some(7), false),
+                other => panic!("not CSI: {other:?}"),
+            }
+        };
+        assert_eq!(
+            gid(&["ReadWriteMany", "ReadWriteOnce"], "ext4", false),
+            Some(7)
+        );
+        assert_eq!(
+            gid(&["ReadWriteOnce", "ReadWriteMany"], "ext4", false),
+            Some(7)
+        );
+        assert_eq!(gid(&["ReadWriteMany"], "ext4", false), None, "RWX alone");
+        assert_eq!(
+            gid(&["ReadOnlyMany", "ReadWriteOncePod"], "ext4", false),
+            Some(7)
+        );
+        assert_eq!(gid(&["ReadWriteOnce"], "", false), None, "empty fsType");
+        assert_eq!(gid(&["ReadWriteOnce"], "ext4", true), None, "read-only");
+        assert_eq!(gid(&[], "ext4", false), None, "no access modes");
     }
 
     async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
