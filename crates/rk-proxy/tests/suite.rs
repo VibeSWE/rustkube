@@ -2941,10 +2941,6 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
             ))
         }
 
-        fn local_routes(&mut self) -> Result<rk_proxy_nft::LocalRouteTable, NftError> {
-            Ok(rk_proxy_nft::LocalRouteTable::default())
-        }
-
         fn min_reconcile_interval(&self) -> Duration {
             Duration::ZERO
         }

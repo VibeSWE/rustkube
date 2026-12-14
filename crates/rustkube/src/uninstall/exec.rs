@@ -68,10 +68,6 @@ pub trait NftCleanup {
     fn flush_udp(&mut self, frontends: &UdpStaleFilter) -> Result<(), String>;
 }
 
-/// How many incomplete UDP conntrack flush passes `uninstall` makes before
-/// it reports the flush as failed.
-const UDP_FLUSH_ATTEMPTS: u32 = 3;
-
 /// [`NftCleanup`] on this host's nf_tables and conntrack.
 pub struct HostNftCleanup;
 
@@ -98,16 +94,9 @@ impl NftCleanup for HostNftCleanup {
             .default_conntrack_cleaner()
             .map_err(|e| format!("conntrack netlink: {e}"))?
             .ok_or_else(|| "conntrack netlink: unavailable".to_owned())?;
-        // RC16FC-07-R10 (R9-4): an incomplete pass (an interrupted dump, the
-        // pass deadline) is retried; it never counts as a clean flush.
-        let mut attempt = 1;
-        loop {
-            match ConntrackCleaner::reconcile_udp(&mut *cleaner, frontends) {
-                Ok(_) => return Ok(()),
-                Err(e) if e.is_incomplete() && attempt < UDP_FLUSH_ATTEMPTS => attempt += 1,
-                Err(e) => return Err(format!("flush the UDP conntrack entries: {e}")),
-            }
-        }
+        ConntrackCleaner::reconcile_udp(&mut *cleaner, frontends)
+            .map(drop)
+            .map_err(|e| format!("flush the UDP conntrack entries: {e}"))
     }
 }
 

@@ -329,24 +329,13 @@ fn evict_moved_flows(own: Ipv4Cidr, moved: &[Ipv4Addr]) {
         .collect::<Vec<_>>()
         .join(",");
     let res = NetlinkConntrackCleaner::open()
-        .and_then(|mut ct| ct.evict_matching(NFPROTO_IPV4, |e| moved_flow(e, own, moved)));
+        .and_then(|ct| ct.evict_matching(NFPROTO_IPV4, |e| moved_flow(e, own, moved)));
     match res {
         Ok(0) => {}
         Ok(n) => log::info(
             "node-network",
             "overlay_flows_evicted",
             format!("peers={} flows={n}", log::quote_value(&peers)),
-        ),
-        // RC16FC-07-R10 (R9-4): a pass that did not see the whole table
-        // (interrupted dump, deadline) is reported as such, never as clean.
-        Err(e) if e.is_incomplete() => log::warn(
-            "node-network",
-            "overlay_flows_evict_incomplete",
-            format!(
-                "peers={} error={}",
-                log::quote_value(&peers),
-                log::quote_value(&e.to_string())
-            ),
         ),
         Err(e) => log::warn(
             "node-network",

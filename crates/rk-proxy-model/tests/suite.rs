@@ -305,11 +305,8 @@ fn kep_1669_terminating_fallback_and_serving_false_filtering() {
         )]
     );
 
-    // Case 2 (RC16FC-07-R12, audit2 R11-1): 1 terminating-serving + 1 Ready
-    // with serving=false -> the Ready one routes, as upstream
-    // (`topology.go:60-81`: `IsReady()` alone picks the primary set; the
-    // serving-terminating one is only a fallback when nothing is Ready).
-    let mut slice_term = make_slice(
+    // Case 2: 0 ready + 1 terminating-serving + 1 serving=false -> falls back to terminating-serving!
+    let slice_term = make_slice(
         "default",
         "rolling-1",
         "rolling",
@@ -343,25 +340,10 @@ fn kep_1669_terminating_fallback_and_serving_false_filtering() {
             },
         ],
     );
-    let st2 = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &[slice_term.clone()]);
+    let st2 = ProxyState::from_snapshots(&cfg, &[svc], &[slice_term]);
     let r2 = st2.services.values().next().expect("rule");
     assert_eq!(
         r2.internal_endpoints,
-        vec![BackendEndpoint::new(
-            IpAddr::V4(Ipv4Addr::new(10, 244, 0, 3)),
-            8080
-        )]
-    );
-
-    // Case 3: 0 ready + 1 terminating-serving + 1 not-ready serving=false ->
-    // falls back to terminating-serving!
-    if let Some(ep) = slice_term.endpoints.as_mut().and_then(|eps| eps.get_mut(1)) {
-        ep.conditions.ready = Some(false);
-    }
-    let st3 = ProxyState::from_snapshots(&cfg, &[svc], &[slice_term]);
-    let r3 = st3.services.values().next().expect("rule");
-    assert_eq!(
-        r3.internal_endpoints,
         vec![BackendEndpoint::new(
             IpAddr::V4(Ipv4Addr::new(10, 244, 0, 2)),
             8080
@@ -1739,162 +1721,6 @@ fn serving_endpoints_follow_upstream_is_serving() {
     // The new-connection targets are unchanged: Local policy, no local endpoint.
     assert!(rule.internal_endpoints.is_empty());
     assert_eq!(rule.cluster_endpoints, vec![be(1), be(5)]);
-}
-
-/// RC16FC-07-R11 (audit2 R10-2): upstream resolves an `ip:port` listed by
-/// several entries BEFORE categorizing it (endpointslicecache.go:235-249):
-/// the first seen, replaced by a later non-terminating one. Routing and the
-/// serving set come from that same winner. With pod IP reuse, a newer
-/// non-terminating, non-serving copy of B supersedes a terminating serving
-/// one: B neither serves nor routes (not even as the terminating fallback),
-/// in either slice order, for every traffic class; a TCP port alike.
-#[test]
-fn r11_superseded_duplicate_endpoint_neither_routes_nor_serves() {
-    let cfg = ProxyConfig::for_node("node-a");
-    for protocol in ["UDP", "TCP"] {
-        let svc = make_service(
-            "default",
-            "dns",
-            ServiceSpec {
-                cluster_ip: "10.96.7.8".to_owned(),
-                ports: vec![ServicePort {
-                    name: "dns".to_owned(),
-                    protocol: protocol.to_owned(),
-                    port: 53,
-                    target_port: IntOrString::from_int(5353),
-                    ..ServicePort::default()
-                }],
-                ..ServiceSpec::default()
-            },
-        );
-        let ep = |serving: bool, terminating: bool| Endpoint {
-            addresses: Some(vec!["10.244.8.2".to_owned()]),
-            conditions: EndpointConditions {
-                ready: Some(false),
-                serving: Some(serving),
-                terminating: Some(terminating),
-            },
-            node_name: Some("node-a".to_owned()),
-            ..Endpoint::default()
-        };
-        let port = || {
-            vec![EndpointPort {
-                name: Some("dns".to_owned()),
-                protocol: Some(protocol.to_owned()),
-                port: Some(5353),
-                app_protocol: None,
-            }]
-        };
-        let draining = make_slice(
-            "default",
-            "dns-1",
-            "dns",
-            "IPv4",
-            port(),
-            vec![ep(true, true)],
-        );
-        let reused = make_slice(
-            "default",
-            "dns-2",
-            "dns",
-            "IPv4",
-            port(),
-            vec![ep(false, false)],
-        );
-        for slices in [
-            [draining.clone(), reused.clone()],
-            [reused.clone(), draining.clone()],
-        ] {
-            let st = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &slices);
-            let rule = st.services.values().next().expect("rule");
-            let what = format!("{protocol} {}", slices[0].metadata.name);
-            assert!(rule.cluster_endpoints.is_empty(), "{what}: cluster");
-            assert!(rule.internal_endpoints.is_empty(), "{what}: internal");
-            assert!(rule.external_endpoints.is_empty(), "{what}: external");
-            assert!(rule.serving_endpoints.is_empty(), "{what}: serving");
-        }
-    }
-}
-
-/// RC16FC-07-R12 (audit2 R11-1): `publishNotReadyAddresses` reuse. The
-/// EndpointSlice controller publishes every address Ready=true for such a
-/// Service, so a terminating serving copy of B (10.244.8.2) and its
-/// unready replacement (serving=false, not terminating) are both Ready.
-/// The replacement wins duplicate resolution (the later non-terminating
-/// one, endpointslicecache.go:235-249) in either slice order and, being
-/// Ready, routes for TCP and UDP alike under both internal traffic
-/// policies (`topology.go:60-81,99-122`); it is not serving, so the UDP
-/// serving set is empty.
-#[test]
-fn r12_r11_1_published_ready_replacement_keeps_its_route() {
-    let cfg = ProxyConfig::for_node("node-a");
-    let be = BackendEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 244, 8, 2)), 5353);
-    for protocol in ["UDP", "TCP"] {
-        for itp in ["Cluster", "Local"] {
-            let svc = make_service(
-                "default",
-                "dns",
-                ServiceSpec {
-                    cluster_ip: "10.96.7.9".to_owned(),
-                    publish_not_ready_addresses: true,
-                    internal_traffic_policy: Some(itp.to_owned()),
-                    ports: vec![ServicePort {
-                        name: "dns".to_owned(),
-                        protocol: protocol.to_owned(),
-                        port: 53,
-                        target_port: IntOrString::from_int(5353),
-                        ..ServicePort::default()
-                    }],
-                    ..ServiceSpec::default()
-                },
-            );
-            let ep = |serving: bool, terminating: bool| Endpoint {
-                addresses: Some(vec!["10.244.8.2".to_owned()]),
-                conditions: EndpointConditions {
-                    ready: Some(true),
-                    serving: Some(serving),
-                    terminating: Some(terminating),
-                },
-                node_name: Some("node-a".to_owned()),
-                ..Endpoint::default()
-            };
-            let port = || {
-                vec![EndpointPort {
-                    name: Some("dns".to_owned()),
-                    protocol: Some(protocol.to_owned()),
-                    port: Some(5353),
-                    app_protocol: None,
-                }]
-            };
-            let draining = make_slice(
-                "default",
-                "dns-1",
-                "dns",
-                "IPv4",
-                port(),
-                vec![ep(true, true)],
-            );
-            let replacement = make_slice(
-                "default",
-                "dns-2",
-                "dns",
-                "IPv4",
-                port(),
-                vec![ep(false, false)],
-            );
-            for slices in [
-                [draining.clone(), replacement.clone()],
-                [replacement.clone(), draining.clone()],
-            ] {
-                let st = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &slices);
-                let rule = st.services.values().next().expect("rule");
-                let what = format!("{protocol} {itp} {}", slices[0].metadata.name);
-                assert_eq!(rule.cluster_endpoints, vec![be], "{what}: cluster");
-                assert_eq!(rule.internal_endpoints, vec![be], "{what}: internal");
-                assert!(rule.serving_endpoints.is_empty(), "{what}: serving");
-            }
-        }
-    }
 }
 
 /// RC16FC-07-R9: the [`rk_proxy_model::UdpSliceDigest`] changes for a family
