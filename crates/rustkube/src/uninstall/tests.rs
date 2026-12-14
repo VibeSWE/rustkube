@@ -2771,3 +2771,5 @@ fn r8_3_a_symlinked_default_config_without_a_unit_never_enters_the_plan() {
         "{warnings:?}"
     );
 }
+
+mod r9;
