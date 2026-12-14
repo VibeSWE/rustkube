@@ -170,6 +170,18 @@ pub fn v1_to_v1beta1_storage(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// DO-NOT-LAND negative control: r1's export self-check basis (`same_crd`)
+/// as bytes, so the r2 tests compile against r1 code.
+pub(crate) fn v1_view(crd: &CustomResourceDefinition) -> Result<Vec<u8>, String> {
+    let mut c = crd.clone();
+    c.metadata.resource_version.clear();
+    rk_crd::validation::set_defaults(&mut c);
+    c.stamp_type_meta();
+    let mut json = Vec::new();
+    rk_wire::encode_json(&c, &mut json).map_err(|e| format!("{KIND} JSON encode: {e}"))?;
+    Ok(json)
+}
+
 /// Equal up to what upstream's decode defaults fill in.
 fn same_crd(a: &CustomResourceDefinition, b: &CustomResourceDefinition) -> bool {
     let norm = |c: &CustomResourceDefinition| {
