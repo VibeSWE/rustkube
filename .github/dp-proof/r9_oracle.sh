@@ -185,6 +185,58 @@ r9_case() { # scenario mode base setup-fn change-fn
 }
 
 # --- setups (arg: id) ---
+# r10 (coordinator 2026-12-14, audit2 on FC-07 r10): R10-1 a NONLOCAL ExternalIP Service whose port equals another
+# Service's NodePort, both served by B; B is withdrawn from the ExternalIP Service only (the NodePort keeps it).
+# R10-2 a selectorless NodePort Service whose only endpoint B arrives in two EndpointSlices with (ready, serving,
+# terminating) = (false, true, true) and (false, false, false); a stale NodePort entry DNATed to C (never an endpoint).
+r10s_shared_np() { local id=$1 X=203.0.113.40 P=31740
+  R9_KEY=r9-${id//_/-}; R9_KX=${R9_KEY}-x; local kn=${R9_KEY}-n
+  r9_label "$R9_KX" on b; r9_label "$kn" on b
+  r9ka <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: ${R9_KEY}x, namespace: $R9_NS}
+spec: {externalIPs: [$X], selector: {$R9_KX: "on"}, ports: [{name: u, protocol: UDP, port: $P, targetPort: 5353}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ${R9_KEY}n, namespace: $R9_NS}
+spec: {type: NodePort, selector: {$kn: "on"}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353, nodePort: $P}]}
+EOF
+  R9_CLEAN+=("${R9_KEY}x" "${R9_KEY}n"); R9_SVC=${R9_KEY}x
+  r9_wait_eps "${R9_KEY}x" r9-b && r9_wait_eps "${R9_KEY}n" r9-b || { R9_SETUP_ERR="endpoints x '$(r9_eps "${R9_KEY}x")' n '$(r9_eps "${R9_KEY}n")' (want r9-b)"; return 1; }
+  R9_E+=("$X $P $R9_B 5353" "$R9_NODEIP $P $R9_B 5353" "$R9_FOREIGN $P $R9_B 5353")
+  R9_ROLEARGS+=(--role "ExternalIP=$X" --port "nodePort=$P"); }
+r10c_shared_np() { r9_label "$R9_KX" off b
+  r9_wait_eps "$R9_SVC" "" || R9_SETUP_ERR="after withdrawing B from $R9_SVC: endpoints '$(r9_eps "$R9_SVC")'"
+  R9_NOTE="B withdrawn from the ExternalIP Service; the NodePort Service on the same port number still selects B"; }
+r10s_np_noserving() { local id=$1 P=31742 cip
+  R9_KEY=r9-${id//_/-}; R9_SVC=$R9_KEY
+  r9ka <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: $R9_KEY, namespace: $R9_NS}
+spec: {type: NodePort, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353, nodePort: $P}]}
+EOF
+  R9_CLEAN+=("$R9_KEY")
+  for _ in $(seq 1 30); do cip=$(r9_svcip "$R9_KEY"); [ -n "$cip" ] && break; sleep 1; done
+  [ -n "$cip" ] || { R9_SETUP_ERR="$R9_KEY has no ClusterIP"; return 1; }
+  R9_E+=("$R9_NODEIP $P $R9_C 5353" "$R9_NODEIP $P $R9_B 5353" "$cip 5353 $R9_C 5353")
+  R9_ROLEARGS+=(--role "ClusterIP=$cip" --port "nodePort=$P"); }
+r10c_np_noserving() { local n c
+  for n in 1:false:true:true 2:false:false:false; do IFS=: read -r i rd sv tm <<<"$n"
+    r9ka <<EOF
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata: {name: $R9_SVC-$i, namespace: $R9_NS, labels: {kubernetes.io/service-name: $R9_SVC}}
+addressType: IPv4
+ports: [{name: u, protocol: UDP, port: 5353}]
+endpoints: [{addresses: ["$R9_B"], conditions: {ready: $rd, serving: $sv, terminating: $tm}}]
+EOF
+  done
+  c=$(r9k get endpointslices -n "$R9_NS" -l "kubernetes.io/service-name=$R9_SVC" -o 'jsonpath={.items[*].metadata.name}' 2>/dev/null | wc -w)
+  [ "$c" = 2 ] || R9_SETUP_ERR="want 2 EndpointSlices for $R9_SVC, got $c"
+  R9_NOTE="two EndpointSlices for B: (ready, serving, terminating) = (false, true, true) and (false, false, false); stale entries DNATed to C"; }
 r9s_restart_none() {
   local u; u=$(r9_udp_slices)
   [ "${u%% *}" = 0 ] || { R9_SETUP_ERR="premise: UDP EndpointSlices present in the cluster: $u"; return 1; }
@@ -220,7 +272,8 @@ r9c_np_changed() { r9_label "$R9_KEY" on b
 r9_all() { # the scenario list (restart_no_udp_slice first: it needs a cluster without any UDP EndpointSlice)
   if ! r9_pods; then
     local id; for id in restart_no_udp_slice_down restart_udp_slice_down service_only_change_live endpoint_removed_live endpoint_removed_down \
-      service_emptied_live service_emptied_down nodeport_backend_changed_live nodeport_backend_changed_down; do
+      service_emptied_live service_emptied_down nodeport_backend_changed_live nodeport_backend_changed_down \
+      r10_shared_np_extip_withdrawn_live r10_np_no_serving_entry_live; do
       r9_record "$id" --setup "backend pods r9-a/b/c not Running with IPs: $(r9k get pods -n "$R9_NS" -o wide 2>&1 | tail -n 3 | tr '\n' ' ')"; r9_emit "$id"; done
     return; fi
   r9log "backends A=$R9_A B=$R9_B C=$R9_C; measured node $R9_NODEIP; $R9_VERSION"
@@ -233,5 +286,7 @@ r9_all() { # the scenario list (restart_no_udp_slice first: it needs a cluster w
   r9_case service_emptied down 42120 r9s_emptied_down r9c_emptied
   r9_case nodeport_backend_changed live 42140 r9s_np_changed_live r9c_np_changed
   r9_case nodeport_backend_changed down 42160 r9s_np_changed_down r9c_np_changed
+  r9_case r10_shared_np_extip_withdrawn live 42180 r10s_shared_np r10c_shared_np
+  r9_case r10_np_no_serving_entry live 42200 r10s_np_noserving r10c_np_noserving
   r9k delete namespace "$R9_NS" --wait=false >/dev/null 2>&1 || true
 }

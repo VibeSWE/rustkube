@@ -8,7 +8,7 @@
 name: dp-proof
 on:
   push:
-    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5", "t3/dp-proof-gha-r6", "t3/dp-proof-gha-r7", "t3/dp-proof-gha-r8", "t3/dp-proof-gha-r9", "t3/dp-proof-gha-r9b", "t3/dp-proof-gha-r9-shake", "t3/dp-proof-gha-r9c", "t3/dp-proof-gha-r9p", "t3/dp-proof-gha-r10"]
+    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5", "t3/dp-proof-gha-r6", "t3/dp-proof-gha-r7", "t3/dp-proof-gha-r8", "t3/dp-proof-gha-r9", "t3/dp-proof-gha-r9b", "t3/dp-proof-gha-r9-shake", "t3/dp-proof-gha-r9c", "t3/dp-proof-gha-r9p", "t3/dp-proof-gha-r10", "t3/dp-proof-gha-r11"]
 permissions:
   contents: read
 concurrency:

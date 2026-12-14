@@ -70,7 +70,9 @@ declare -A TAG=([r9_restart_udp_slice_down]="[RC16FC-07-R8-2]" [r9_endpoint_remo
   [r9_endpoint_removed_down]="[RC16FC-07-R8-1]" [r9_service_emptied_live]="[RC16FC-07-R8-3]" [r9_nodeport_backend_changed_live]="[RC16FC-07-R8-6]"
   [r9_nodeport_backend_changed_down]="[RC16FC-07-R8-7]"
   [r9x_extip_port_eq_other_nodeport_live_kept]="[RC16FC-07-R9-1]" [r9x_reject_only_local_vip_serving_nodeport_live_kept]="[RC16FC-07-R9-2]"
-  [r56_large_first_sync]="[RC16FC-07-R9-6]" [r56_large_readyz]="[RC16FC-07-R9-6]" [r56_large_stop]="[RC16FC-07-R9-6]")
+  [r56_large_first_sync]="[RC16FC-07-R10-3]" [r56_large_readyz]="[RC16FC-07-R10-3]" [r56_large_stop]="[RC16FC-07-R10-3]"
+  [r9_r10_shared_np_extip_withdrawn_live]="[RC16FC-07-R10-1]" [r9_r10_np_no_serving_entry_live]="[RC16FC-07-R10-2]"
+  [r11_nonlocal_extip_last_endpoint_withdrawn_cleared]="[RC16FC-07-R10-1]" [r11_local_extip_withdrawn_nodeport_flow_kept]="[RC16FC-07-R10-1]")
 GUARDS=" r9_restart_no_udp_slice_down r9_service_only_change_live r9_service_emptied_down udp_reject_vip_nodeport_collision udp_disable_reenable_reconciles live_anchor_death_removes agent_fake_runtime_proxy_removes server_stop_runtime_removes rollback_rc16_proxy_off rollback_rc16_proxy_on_after_reboot "
 case_line() { # id PASS|FAIL text; with CASE_INFO set (the superseded r7/r8 semantics) the line is INFO, never counted
   local t="${TAG[$1]:-[parity]}"; [ "${GUARDS/ $1 /}" != "$GUARDS" ] && t="[parity] guard"
@@ -409,6 +411,12 @@ OVIP=$(k get svc rkdp-ov -n rkdp -o 'jsonpath={.spec.clusterIP}'); DRIP=$(k get 
 echo "CASE ipv6_conntrack_gap INFO COVERAGE GAP (not a pass): NOT RUN, IPv4 single-stack venue; the IPv6 cleanup path is owed by worker unit/netns tests (coordinator 2026-12-14)" | tee -a "$O/cases.txt"
 echo "CASE r9_3_v4_cleanup_error_v6_cleaned_info INFO NOT_COVERED [RC16FC-07-R9-3]: the IPv4-only venue can neither inject a v4 conntrack cleanup error nor observe v6 cleanup; owed by worker unit/netns tests" | tee -a "$O/cases.txt"
 echo "CASE r9_6_concentrated_stale_100k_info INFO NOT_COVERED [RC16FC-07-R9-6]: only the mixed 100k profile (r56_large: 10k stale across 200 UDP Services) runs; no concentrated single-Service stale profile in this harness" | tee -a "$O/cases.txt"
+for g in "r10_3_slow_multipart_dump_delayed_ack_interrupted_dump:slow multipart conntrack dumps, a delayed last ACK and an interrupted dump with a healthy second family need netlink fault injection the venue does not have" \
+  "r10_3_uninstall_three_attempt_failure_overlay_warning:the overlay warning and the three-attempt uninstall failure need a failing uninstall target (not staged)" \
+  "r10_ipv6_legs:every R10-1/R10-2 leg is IPv4 only (single-stack venue)" \
+  "r10_server_node_and_multi_voter_legs:flows are measured on the joined agent rkB of a one-server cluster; no server-node (single-node) flow leg and no three-voter HA joined worker" \
+  "r10_rollback_hybrid_mode:normal detach, disabled-proxy retirement and the rc16 rollback run in standard mode only (guards above); hybrid mode is not staged"; do
+  echo "CASE ${g%%:*}_info INFO NOT_COVERED: ${g#*:}" | tee -a "$O/cases.txt"; done
 ct_case() {
   local p1 p2 p3 p4 tstart tready tend
   on rkB "command -v conntrack >/dev/null || sudo -n apt-get install -y -q conntrack >/dev/null" || true
@@ -808,6 +816,43 @@ EOF2
   k delete svc -n rkdp rkdp-r11x rkdp-r11np --wait=false >/dev/null 2>&1 || true; k delete pod -n rkdp r11-a --wait=false >/dev/null 2>&1 || true
 }
 r11_withdrawn_extip_case || true
+# R10-1 local control (audit2: "with X local the same entry must survive"): ExternalIP = the worker's own address, port = another
+# Service's NodePort, both serving one pod; the pod withdrawn from the ExternalIP Service: the live flow (= the NodePort flow) is kept
+NP7=31557
+r11_local_extip_case() {
+  ka <<EOF2
+apiVersion: v1
+kind: Pod
+metadata: {name: r11-l, namespace: rkdp, labels: {r11lx: "on", r11ly: "on"}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "r11-l"]}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-r11lx, namespace: rkdp}
+spec: {selector: {r11lx: "on"}, externalIPs: [$WKIP], ports: [{name: u, protocol: UDP, port: $NP7, targetPort: 5353}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-r11lnp, namespace: rkdp}
+spec: {type: NodePort, selector: {r11ly: "on"}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353, nodePort: $NP7}]}
+EOF2
+  for _ in $(seq 1 60); do [ "$(eps rkdp-r11lx)" = r11-l ] && [ "$(eps rkdp-r11lnp)" = r11-l ] && break; sleep 2; done
+  sleep 5
+  local p1; p1=$(on rkB "python3 $T/udp_flow.py $WKIP 40114 once $NP7" 2>&1 | tail -1)
+  if [ "$p1" != r11-l ]; then case_line r11_local_extip_withdrawn_nodeport_flow_kept_info INFO "NOT_COVERED: setup answer $WKIP:$NP7 '$p1' (want r11-l)"
+  else
+    local tw tend; ctlog_start r11l "-p udp"; flow_start 40115 "$WKIP" $NP7; sleep 6
+    k label pod -n rkdp r11-l r11lx- >/dev/null
+    for _ in $(seq 1 30); do [ -z "$(eps rkdp-r11lx)" ] && break; sleep 1; done; tw=$(date +%s); sleep 20; tend=$(date +%s)
+    ctlog_stop r11l; flow_stop 40115
+    local d x o t; d=$(destroys r11l 40115 $((tw - 2)) "$tend"); read -r x o t < <(answers 40115 r11-l $((tend - 10)) "$tend")
+    local why="live flow 40115 -> local ExternalIP $WKIP:$NP7 (= rkdp-r11lnp's NodePort, both -> r11-l); r11-l withdrawn from rkdp-r11lx: DESTROY within $((tend - tw)) s: $d; last 10 s r11-l=$x other=$o none=$t"
+    if [ "$d" -eq 0 ] && [ "$x" -ge 5 ]; then case_line r11_local_extip_withdrawn_nodeport_flow_kept PASS "$why"
+    else case_line r11_local_extip_withdrawn_nodeport_flow_kept FAIL "$why (want the NodePort flow kept: no DESTROY, still answered)"; fi
+  fi
+  k delete svc -n rkdp rkdp-r11lx rkdp-r11lnp --wait=false >/dev/null 2>&1 || true; k delete pod -n rkdp r11-l --wait=false >/dev/null 2>&1 || true
+}
+r11_local_extip_case || true
 
 reenable_case() { # R4: proxy disabled (table retired, the flow untranslated), then re-enabled: its first commit reconciles the flow
   local tre tend have
