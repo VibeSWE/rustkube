@@ -58,8 +58,8 @@ use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventTarget, EventType, reason};
 use crate::eviction::EvictionRequest;
 use crate::lifecycle::{
-    backoff_key, container_argv, has_privileged_container, kubernetes_service_env, log_path,
-    log_rel_path, pod_grace, pod_resource_limits, pod_service_env, probe_kill_grace,
+    backoff_key, container_argv, deadline_in, has_privileged_container, kubernetes_service_env,
+    log_path, log_rel_path, pod_grace, pod_resource_limits, pod_service_env, probe_kill_grace,
     pull_backoff_key, pull_policy, resolve_env_with_service, resource_limits, security_config,
     should_restart,
 };
@@ -6341,7 +6341,7 @@ async fn kill_container<E: KubeletEnv>(
         .await;
     };
     // Computed when the kill task runs (the F-349 r4 dispatch rule).
-    let deadline = Instant::now() + grace;
+    let deadline = deadline_in(grace);
     let mut shutdown = sh.shutdown.clone();
     let stopping = *shutdown.borrow_and_update();
     if !how.dispatch_on_shutdown {
@@ -6451,7 +6451,7 @@ async fn kill_container_until_stopped<E: KubeletEnv>(
         .enqueue(&target, EventType::Normal, reason::KILLING, message);
     let rt = &sh.deps.runtime;
     let (deadline, hooks) = match stop {
-        Stop::Graceful { grace, hooks } => (Some(Instant::now() + grace), hooks),
+        Stop::Graceful { grace, hooks } => (Some(deadline_in(grace)), hooks),
         Stop::Forced => (None, false),
     };
     // `preStop` needs a running container (never exec'd into an `Unknown` one).
