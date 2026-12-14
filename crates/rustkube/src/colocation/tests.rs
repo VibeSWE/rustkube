@@ -19,23 +19,30 @@ struct Fake {
     metas: BTreeMap<PathBuf, Meta>,
     dirs: BTreeMap<PathBuf, Vec<String>>,
     files: BTreeMap<PathBuf, String>,
+    cmdline: Option<Vec<String>>,
     started: Option<i64>,
 }
 
+/// A plain directory on device 1.
+const DIR: Meta = Meta {
+    symlink: false,
+    dir: true,
+    dev: 1,
+    mtime: 0,
+};
+
 impl Fake {
-    /// Every root and its ancestors as plain directories on device 1.
+    /// Every fixed directory and its ancestors as plain directories on
+    /// device 1, every fixed file a plain file.
     fn default_host() -> Self {
         let mut f = Self::default();
-        for root in ROOTS.map(Path::new) {
-            for p in root.ancestors() {
-                f.metas.insert(
-                    p.to_path_buf(),
-                    Meta {
-                        dev: 1,
-                        ..Meta::default()
-                    },
-                );
+        for d in VOTER_DIRS.iter().chain(&AGENT_DIRS).map(Path::new) {
+            for p in d.ancestors() {
+                f.metas.insert(p.to_path_buf(), DIR);
             }
+        }
+        for file in FIXED_FILES {
+            f.metas.insert(pb(file), Meta { dir: false, ..DIR });
         }
         f
     }
@@ -58,7 +65,7 @@ impl Probe for Fake {
         self.started
     }
     fn cmdline(&self, _: u32) -> Option<Vec<String>> {
-        None
+        self.cmdline.clone()
     }
 }
 
@@ -118,7 +125,7 @@ fn the_default_layout_passes() {
     let a = agent(&HOST_GW);
     assert_eq!(a.runtime_socket, Some(pb(AGENT_RUNTIME_SOCKET)));
     check_agent(&a, true).unwrap();
-    check_roots(&Fake::default_host()).unwrap();
+    check_fixed_paths(&Fake::default_host()).unwrap();
     check_units(&[], &Fake::default_host()).unwrap();
 }
 
@@ -151,6 +158,97 @@ fn custom_server_paths_are_refused() {
     )
     .unwrap_err();
     assert!(e.contains("inside the agent's trees"), "{e}");
+}
+
+/// D1 / R4-1 / R4-2: any explicit path setting other than the fixed value
+/// is refused, from the final argv (configuration flags, then unit words:
+/// every occurrence, so the last one cannot hide); the PKI and store as a
+/// pin root included; an explicit fixed value is no override.
+#[test]
+fn explicit_path_overrides_are_refused() {
+    for yaml in [
+        "proxy-bpf-pin-root: /var/lib/rustkube/pki\n",
+        "proxy-bpf-pin-root: /var/lib/rustkube/store\n",
+        "cni-conf-dir: /etc/cni/net.d\n",
+        "pki-dir: /srv/pki\n",
+        "kubeconfig: /etc/rustkube/agent/admin.kubeconfig\n",
+    ] {
+        let e = check_server(&voter(&format!("{VOTER}{yaml}")), true).unwrap_err();
+        let flag = yaml.split(':').next().unwrap();
+        assert!(e.contains(&format!("sets --{flag} ")), "{yaml}: {e}");
+    }
+    let mut s = voter(&format!("{VOTER}pki-dir: {VOTER_PKI_DIR}\n"));
+    check_server(&s, true).unwrap();
+    s.argv.extend(sv(&["--data-dir", "/srv/voter"]));
+    assert!(check_server(&s, true).unwrap_err().contains("/srv/voter"));
+    // The configuration file itself: --config or RUSTKUBE_CONFIG.
+    let mut s = voter(VOTER);
+    s.config_files = sv(&[CONFIG_FILE]);
+    check_server(&s, true).unwrap();
+    s.config_files
+        .push("/etc/rustkube/agent/voter.yaml".to_owned());
+    let e = check_server(&s, true).unwrap_err();
+    assert!(e.contains("/etc/rustkube/agent/voter.yaml"), "{e}");
+    // The agent: the last of two --data-dir wins in the parser; both are
+    // read here.
+    let a = agent(&["--pod-network-backend", "host-gw", "--data-dir", "/srv/w"]);
+    assert_eq!(a.data_dir, pb("/srv/w"));
+    assert!(
+        check_agent(&a, true)
+            .unwrap_err()
+            .contains("--data-dir /srv/w")
+    );
+    for extra in [
+        ["--cni-conf-dir", "/etc/cni/net.d"],
+        ["--cni-bin-dir", "/opt/cni/bin"],
+        ["--cgroup-parent", "/sys/fs/cgroup/rustkube"],
+    ] {
+        let mut argv = HOST_GW.to_vec();
+        argv.extend(extra);
+        let e = check_agent(&agent(&argv), true).unwrap_err();
+        assert!(e.contains(&format!("sets {} ", extra[0])), "{e}");
+    }
+    let mut a = agent(&HOST_GW);
+    a.argv.push(format!("--data-dir={AGENT_DATA_DIR}"));
+    check_agent(&a, true).unwrap();
+    assert_eq!(
+        flag_values(&sv(&["--x", "1", "--x=2", "--xy=3", "--x"]), "--x"),
+        sv(&["1", "2"])
+    );
+}
+
+/// D1: the layout from a unit and its environment names every
+/// configuration file the voter could read; the `--check-config` stand-in
+/// counts as the default.
+#[test]
+fn the_unit_names_its_configuration_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let c = tmp.path().join("voter.yaml");
+    std::fs::write(&c, format!("data-dir: {VOTER_DATA_DIR}\n{VOTER}")).unwrap();
+    let unit = |words: &str| {
+        hostroles::unit_settings(&[format!(
+            "[Service]\nExecStart=/usr/local/bin/rustkube server{words}\n"
+        )])
+    };
+    let env = |v: Option<&Path>| {
+        v.map(|p| ("RUSTKUBE_CONFIG".to_owned(), p.display().to_string()))
+            .into_iter()
+            .collect::<BTreeMap<_, _>>()
+    };
+    let s = ServerLayout::of_unit(&unit(""), &env(Some(c.as_path())), Some(c.as_path())).unwrap();
+    assert!(s.config_files.is_empty(), "{:?}", s.config_files);
+    check_server(&s, true).unwrap();
+    let s = ServerLayout::of_unit(&unit(""), &env(Some(c.as_path())), None).unwrap();
+    assert_eq!(s.config_files, vec![c.display().to_string()]);
+    assert!(check_server(&s, true).is_err());
+    let words = format!(" --config {}", c.display());
+    let s = ServerLayout::of_unit(&unit(&words), &env(None), None).unwrap();
+    assert_eq!(s.config_files, vec![c.display().to_string()]);
+    assert!(
+        check_server(&s, true)
+            .unwrap_err()
+            .contains("RUSTKUBE_CONFIG")
+    );
 }
 
 /// R3-5: host-gw named explicitly by both roles, whatever the voter's
@@ -271,110 +369,222 @@ fn units_must_be_plain_etc_fragments() {
     assert!(check_units(&[], &h).unwrap_err().contains("every service"));
 }
 
-/// R3-2 / R3-9: no symlink at or above a root, no mount point at a root.
+/// D2 / R4-2 / R4-8: every component of every fixed path is real: no
+/// symlink (the default PKI and `kubelet/pods` included), a directory (the
+/// config a file), no mount point at or below a role root.
 #[test]
-fn symlinked_and_mounted_roots_are_refused() {
-    let mut h = Fake::default_host();
-    h.metas.insert(
-        pb(AGENT_DATA_DIR),
-        Meta {
-            dev: 2,
-            ..Meta::default()
-        },
-    );
-    let e = check_roots(&h).unwrap_err();
-    assert!(
-        e.contains("mount point") && e.contains(AGENT_DATA_DIR),
-        "{e}"
-    );
-    let mut h = Fake::default_host();
-    h.metas.insert(
-        pb("/var/lib"),
-        Meta {
-            symlink: true,
-            dev: 1,
-            ..Meta::default()
-        },
-    );
-    let e = check_roots(&h).unwrap_err();
-    assert!(e.contains("/var/lib is a symlink"), "{e}");
-    // Missing roots are fine (a fresh host).
+fn every_fixed_component_must_be_real() {
+    for (path, meta, want) in [
+        (AGENT_DATA_DIR, Meta { dev: 2, ..DIR }, "mount point"),
+        (VOTER_PKI_DIR, Meta { dev: 2, ..DIR }, "mount point"),
+        (
+            "/var/lib",
+            Meta {
+                symlink: true,
+                ..DIR
+            },
+            "/var/lib is a symlink",
+        ),
+        (
+            VOTER_PKI_DIR,
+            Meta {
+                symlink: true,
+                ..DIR
+            },
+            "pki is a symlink",
+        ),
+        (
+            AGENT_PODS_DIR,
+            Meta {
+                symlink: true,
+                ..DIR
+            },
+            "pods is a symlink",
+        ),
+        (
+            AGENT_KUBELET_DIR,
+            Meta {
+                symlink: true,
+                ..DIR
+            },
+            "kubelet is a symlink",
+        ),
+        (
+            AGENT_KUBELET_DIR,
+            Meta { dir: false, ..DIR },
+            "not a directory",
+        ),
+        (
+            CONFIG_FILE,
+            Meta {
+                symlink: true,
+                ..DIR
+            },
+            "config.yaml is a symlink",
+        ),
+        (CONFIG_FILE, DIR, "not a regular file"),
+    ] {
+        let mut h = Fake::default_host();
+        h.metas.insert(pb(path), meta);
+        let e = check_fixed_paths(&h).unwrap_err();
+        assert!(e.contains(want), "{path}: {e}");
+    }
+    // Missing paths are fine (a fresh host); so is a mounted /var.
     let mut h = Fake::default_host();
     h.metas.remove(Path::new(AGENT_RUN_DIR));
-    check_roots(&h).unwrap();
+    h.metas.remove(Path::new(CONFIG_FILE));
+    h.metas.insert(pb("/var"), Meta { dev: 3, ..DIR });
+    h.metas.insert(pb("/var/lib"), Meta { dev: 3, ..DIR });
+    for d in [VOTER_DATA_DIR, VOTER_PKI_DIR, VOTER_STORE_DIR] {
+        h.metas.insert(pb(d), Meta { dev: 3, ..DIR });
+    }
+    for d in [AGENT_DATA_DIR, AGENT_KUBELET_DIR, AGENT_PODS_DIR] {
+        h.metas.insert(pb(d), Meta { dev: 3, ..DIR });
+    }
+    check_fixed_paths(&h).unwrap();
 }
 
-/// R3-2: a same-filesystem bind mount keeps the device; the mount table
-/// tells it.
+/// R3-2 / R4-2: a same-filesystem bind mount keeps the device; the mount
+/// table tells it, at a root or below one.
 #[test]
 fn a_bind_mount_from_the_mount_table_is_refused() {
-    let mut h = Fake::default_host();
-    h.files.insert(
-        pb(MOUNTINFO),
-        format!(
-            "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
-             90 22 8:1 /srv/w {AGENT_DATA_DIR} rw - ext4 /dev/sda1 rw\n"
-        ),
-    );
-    let e = check_roots(&h).unwrap_err();
-    assert!(
-        e.contains("mount point") && e.contains(AGENT_DATA_DIR),
-        "{e}"
-    );
+    for at in [AGENT_DATA_DIR, VOTER_PKI_DIR, AGENT_PODS_DIR] {
+        let mut h = Fake::default_host();
+        h.files.insert(
+            pb(MOUNTINFO),
+            format!(
+                "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                 90 22 8:1 /srv/w {at} rw - ext4 /dev/sda1 rw\n"
+            ),
+        );
+        let e = check_fixed_paths(&h).unwrap_err();
+        assert!(e.contains("mount point") && e.contains(at), "{e}");
+    }
     assert_eq!(
         mount_points("36 35 98:0 /mnt1 /mnt\\040two\\134x rw - ext3 /dev/r rw\n"),
         vec![pb("/mnt two\\x")]
     );
 }
 
-/// R3-2 with a real bind mount (same filesystem, same device): the verify
-/// workflow binds `RK_R4_BIND_FIXTURE` onto another directory and the
-/// real [`Host`] probe refuses it as a root.
+/// D3 / R4-6: aliases by mount-table location: a bind mount of a
+/// subdirectory is inside the directory, also below the mount point;
+/// another filesystem is not.
 #[test]
-fn a_real_bind_mount_is_a_mount_point() {
+fn bind_aliases_are_located() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for d in ["voter/store", "alias", "other"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let r = root.display();
+    let mounts = mount_table(&format!(
+        "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+         2 1 8:1 {r}/voter/store {r}/alias rw - ext4 /dev/sda1 rw\n\
+         3 1 0:40 / {r}/other rw - tmpfs tmpfs rw\n"
+    ));
+    assert_eq!(
+        location(&root.join("alias/x"), &mounts),
+        Some(("8:1".to_owned(), root.join("voter/store/x")))
+    );
+    assert!(aliased(&root.join("alias"), &root.join("voter"), &mounts));
+    assert!(aliased(&root.join("voter"), &root.join("alias/x"), &mounts));
+    assert!(!aliased(&root.join("other"), &root.join("voter"), &mounts));
+    assert!(!aliased(
+        &root.join("voter/a"),
+        &root.join("voter/b"),
+        &mounts
+    ));
+    // Without the table only the path and inode checks apply.
+    assert!(!aliased(&root.join("alias"), &root.join("voter"), &[]));
+}
+
+/// D2 / D3 with a real bind mount (same filesystem, same device): the
+/// verify workflow binds `<dir>/src` onto `RK_R4_BIND_FIXTURE` (`<dir>/dst`);
+/// the real mount table shows it and locates it at its source.
+#[test]
+fn a_real_bind_mount_is_located_at_its_source() {
     let Ok(dir) = std::env::var("RK_R4_BIND_FIXTURE") else {
         return;
     };
-    let root = Path::new(&dir);
-    let e = roots_are_plain(&[root], &Host).unwrap_err();
-    assert!(e.contains("mount point"), "{e}");
-    roots_are_plain(&[root.parent().unwrap()], &Host).unwrap();
+    let dst = Path::new(&dir);
+    let src = dst.parent().unwrap().join("src");
+    let text = std::fs::read_to_string(MOUNTINFO).unwrap();
+    assert!(mount_points(&text).iter().any(|p| p == dst));
+    let mounts = Mount::host().unwrap();
+    assert!(aliased(dst, &src, &mounts));
+    assert!(aliased(&dst.join("x"), &src, &mounts));
 }
 
-/// R3-4: a running role whose files changed after it started is refused.
+/// R4-4: a running agent runs what its files say, from its live argv: a
+/// preserved mtime or a same-second edit changes nothing here, and an
+/// unreadable argv is "restart it first".
 #[test]
-fn a_running_role_must_run_its_files() {
+fn a_running_agent_must_run_its_files() {
     let mut u = UnitState {
-        name: "rustkube.service".to_owned(),
+        name: "rustkube-agent.service".to_owned(),
         loaded: true,
         active: true,
         main_pid: Some(42),
         ..UnitState::default()
     };
+    let now = agent(&HOST_GW).argv;
     let mut h = Fake::default_host();
-    let config = pb("/etc/rustkube/config.yaml");
-    h.metas.insert(
-        config.clone(),
-        Meta {
-            mtime: 100,
-            ..Meta::default()
-        },
+    let mut live = sv(&["/usr/local/bin/rustkube", "agent"]);
+    live.extend(now.clone());
+    h.cmdline = Some(live.clone());
+    live_agent_matches(&u, &now, &h).unwrap();
+    // Started with vxlan; agent.env rewritten to host-gw since (whatever
+    // its mtime says).
+    let started = agent(&["--pod-network-backend", "vxlan"]).argv;
+    let mut old = sv(&["/usr/local/bin/rustkube", "agent"]);
+    old.extend(started);
+    h.cmdline = Some(old);
+    let e = live_agent_matches(&u, &now, &h).unwrap_err();
+    assert!(e.contains("restart rustkube-agent.service first"), "{e}");
+    h.cmdline = None;
+    assert!(
+        live_agent_matches(&u, &now, &h)
+            .unwrap_err()
+            .contains("cannot be read")
     );
-    h.started = Some(100);
-    not_drifted(&u, core::slice::from_ref(&config), &h).unwrap();
-    h.metas.insert(
-        config.clone(),
-        Meta {
-            mtime: 101,
-            ..Meta::default()
-        },
-    );
-    let e = not_drifted(&u, core::slice::from_ref(&config), &h).unwrap_err();
-    assert!(e.contains("changed after rustkube.service started"), "{e}");
-    h.started = None;
-    assert!(not_drifted(&u, core::slice::from_ref(&config), &h).is_err());
     u.active = false;
-    not_drifted(&u, &[config], &h).unwrap();
+    live_agent_matches(&u, &now, &h).unwrap();
+}
+
+/// R4-4: a running voter runs what its files say, from its start record:
+/// a deleted override (its record is of the other configuration), another
+/// process, no record at all.
+#[test]
+fn a_running_voter_must_run_its_files() {
+    let u = UnitState {
+        name: "rustkube.service".to_owned(),
+        active: true,
+        main_pid: Some(42),
+        ..UnitState::default()
+    };
+    let now = voter(VOTER).argv;
+    let mut h = Fake::default_host();
+    let e = live_server_matches(&u, &now, &h).unwrap_err();
+    assert!(e.contains("cannot be established"), "{e}");
+    h.files.insert(
+        pb(SERVER_ARGV_RECORD),
+        format!("42 {}\n", argv_digest(&now)),
+    );
+    live_server_matches(&u, &now, &h).unwrap();
+    let with_override = voter(&format!("{VOTER}pod-network-backend: vxlan\n")).argv;
+    h.files.insert(
+        pb(SERVER_ARGV_RECORD),
+        format!("42 {}\n", argv_digest(&with_override)),
+    );
+    let e = live_server_matches(&u, &now, &h).unwrap_err();
+    assert!(e.contains("restart rustkube.service first"), "{e}");
+    h.files.insert(
+        pb(SERVER_ARGV_RECORD),
+        format!("41 {}\n", argv_digest(&now)),
+    );
+    assert!(live_server_matches(&u, &now, &h).is_err());
+    assert_ne!(argv_digest(&sv(&["a b"])), argv_digest(&sv(&["a", "b"])));
+    assert_eq!(argv_digest(&[]).len(), 64);
 }
 
 #[test]
@@ -450,6 +660,89 @@ fn an_incompatible_running_runtime_is_refused() {
     assert!(e.contains("volume root") && e.contains("log root"), "{e}");
     assert!(rt_compatible(&sv(&["--bogus"]), &new).is_err());
     assert_eq!(rt_args_of(&sv(&["/bin/sleep", "1"])), None);
+}
+
+/// R3-2 / R3-9: no symlink at or above a root, no mount point at a root.
+#[test]
+fn symlinked_and_mounted_roots_are_refused() {
+    let mut h = Fake::default_host();
+    h.metas.insert(
+        pb(AGENT_DATA_DIR),
+        Meta {
+            dev: 2,
+            ..Meta::default()
+        },
+    );
+    let e = check_roots(&h).unwrap_err();
+    assert!(
+        e.contains("mount point") && e.contains(AGENT_DATA_DIR),
+        "{e}"
+    );
+    let mut h = Fake::default_host();
+    h.metas.insert(
+        pb("/var/lib"),
+        Meta {
+            symlink: true,
+            dev: 1,
+            ..Meta::default()
+        },
+    );
+    let e = check_roots(&h).unwrap_err();
+    assert!(e.contains("/var/lib is a symlink"), "{e}");
+    // Missing roots are fine (a fresh host).
+    let mut h = Fake::default_host();
+    h.metas.remove(Path::new(AGENT_RUN_DIR));
+    check_roots(&h).unwrap();
+}
+
+/// R3-2 with a real bind mount (same filesystem, same device): the verify
+/// workflow binds `RK_R4_BIND_FIXTURE` onto another directory and the
+/// real [`Host`] probe refuses it as a root.
+#[test]
+fn a_real_bind_mount_is_a_mount_point() {
+    let Ok(dir) = std::env::var("RK_R4_BIND_FIXTURE") else {
+        return;
+    };
+    let root = Path::new(&dir);
+    let e = roots_are_plain(&[root], &Host).unwrap_err();
+    assert!(e.contains("mount point"), "{e}");
+    roots_are_plain(&[root.parent().unwrap()], &Host).unwrap();
+}
+
+/// R3-4: a running role whose files changed after it started is refused.
+#[test]
+fn a_running_role_must_run_its_files() {
+    let mut u = UnitState {
+        name: "rustkube.service".to_owned(),
+        loaded: true,
+        active: true,
+        main_pid: Some(42),
+        ..UnitState::default()
+    };
+    let mut h = Fake::default_host();
+    let config = pb("/etc/rustkube/config.yaml");
+    h.metas.insert(
+        config.clone(),
+        Meta {
+            mtime: 100,
+            ..Meta::default()
+        },
+    );
+    h.started = Some(100);
+    not_drifted(&u, core::slice::from_ref(&config), &h).unwrap();
+    h.metas.insert(
+        config.clone(),
+        Meta {
+            mtime: 101,
+            ..Meta::default()
+        },
+    );
+    let e = not_drifted(&u, core::slice::from_ref(&config), &h).unwrap_err();
+    assert!(e.contains("changed after rustkube.service started"), "{e}");
+    h.started = None;
+    assert!(not_drifted(&u, core::slice::from_ref(&config), &h).is_err());
+    u.active = false;
+    not_drifted(&u, &[config], &h).unwrap();
 }
 
 #[test]
