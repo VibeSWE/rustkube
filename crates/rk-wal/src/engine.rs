@@ -60,8 +60,8 @@ use crate::frame::{
     BLOCK, BLOCK_U64, BatchBuf, FRAME_HEADER_LEN, FrameError, FrameHeader, HeaderState,
     LEGACY_MAX_FRAME_BYTES, RecordRef, Records, SegmentHeader, classify_segment_header,
     decode_frame, decode_successor, encode_frame, encode_segment_header_versioned, frame_len_for,
-    frame_payload_cap, max_frame_len, max_single_record_len, needs_large_segment, peek_frame_len,
-    split_frame_payload,
+    frame_payload_cap, max_frame_len, max_single_record_len, needs_large_segment,
+    peek_frame_header, peek_frame_len, split_frame_payload,
 };
 use crate::io::{AlignedBuf, BlockStore, Geometry};
 use crate::recovery::{
@@ -467,10 +467,13 @@ impl<S: BlockStore> WalEngine<S> {
     }
 
     /// Step 3a of [`crate::recovery`]: probes every block after the newest segment's stop at
-    /// `at.end_offset` for a CRC-valid frame of the same epoch with `seq >= at.next_seq`
-    /// ([`decode_successor`]). Read-only; reads the rest of the segment once in window-sized
-    /// sequential chunks (open-time only; nothing on the commit path). A matching frame is
-    /// skipped whole, anything else one block at a time.
+    /// `at.end_offset` for evidence of a later frame of the same epoch: a CRC-valid frame with
+    /// `seq >= at.next_seq` ([`decode_successor`]), or a structurally valid header whose CRC or
+    /// payload is damaged but whose identity fields fit a later position
+    /// ([`Self::plausible_damaged_successor`]), so a **run** of damaged frames ending the
+    /// segment is not mistaken for a torn tail. Read-only; reads the rest of the segment once in
+    /// window-sized sequential chunks (open-time only; nothing on the commit path). A CRC-valid
+    /// frame is skipped whole, anything else one block at a time.
     fn scan_interior_damage(
         &mut self,
         h: &SegmentHeader,
@@ -483,22 +486,29 @@ impl<S: BlockStore> WalEngine<S> {
         while seg_len.saturating_sub(off) >= BLOCK_U64 {
             self.fill(&mut win, at.slot, off, BLOCK)?;
             let avail = seg_len.saturating_sub(off);
-            let flen = peek_frame_len(win.view(self.buf.as_slice(), off, BLOCK))
-                .filter(|&l| l as u64 <= avail);
+            let found = peek_frame_header(win.view(self.buf.as_slice(), off, BLOCK))
+                .filter(|fh| fh.epoch == h.epoch && fh.seq >= at.next_seq);
             let mut step = BLOCK_U64;
-            if let Some(flen) = flen {
-                if flen > self.buf.len() {
-                    self.buf.ensure(flen)?;
-                    win = Window::default();
+            if let Some(fh) = found {
+                let flen = usize::try_from(fh.frame_len).unwrap_or(usize::MAX);
+                let mut valid = false;
+                if flen as u64 <= avail {
+                    if flen > self.buf.len() {
+                        self.buf.ensure(flen)?;
+                        win = Window::default();
+                    }
+                    self.fill(&mut win, at.slot, off, flen)?;
+                    let bytes = win.view(self.buf.as_slice(), off, flen);
+                    valid = decode_successor(bytes, h.epoch, at.next_seq).is_some();
                 }
-                self.fill(&mut win, at.slot, off, flen)?;
-                let bytes = win.view(self.buf.as_slice(), off, flen);
-                if let Some(fh) = decode_successor(bytes, h.epoch, at.next_seq) {
+                if valid || Self::plausible_damaged_successor(&fh, off, avail, at) {
                     let last = fh
                         .first_index
                         .saturating_add(u64::from(fh.record_count))
                         .saturating_sub(1);
                     last_hidden = Some(last_hidden.map_or(last, |m| m.max(last)));
+                }
+                if valid {
                     step = flen as u64;
                 }
             }
@@ -509,6 +519,33 @@ impl<S: BlockStore> WalEngine<S> {
             last_hidden_index,
             slot: at.slot,
         }))
+    }
+
+    /// `true` when the same-epoch header `fh` at segment offset `off` (CRC not verified) can
+    /// only belong to a frame written **after** the stopping frame at `at.end_offset`, which
+    /// therefore was once durable:
+    /// * `seq > at.next_seq` (the stopping frame itself carries `next_seq`; anything embedded in
+    ///   an earlier payload was written before it and carries a lower `seq`);
+    /// * every frame spans at least one block and carries at least one record, so frame `seq`
+    ///   starts at least `(seq - next_seq)` blocks after the stop and its first index is at
+    ///   least `next_index + (seq - next_seq)`;
+    /// * the announced frame fits the rest of the segment.
+    fn plausible_damaged_successor(
+        fh: &FrameHeader,
+        off: u64,
+        avail: u64,
+        at: &SegmentInfo,
+    ) -> bool {
+        let Some(gap) = fh.seq.checked_sub(at.next_seq).filter(|&g| g > 0) else {
+            return false;
+        };
+        let min_off = gap
+            .checked_mul(BLOCK_U64)
+            .and_then(|d| at.end_offset.checked_add(d));
+        let min_index = at.next_index.checked_add(gap);
+        min_off.is_some_and(|m| off >= m)
+            && min_index.is_some_and(|m| fh.first_index >= m)
+            && u64::from(fh.frame_len) <= avail
     }
 
     /// Streams every independently readable record of orphan segment `h` to `f` without
