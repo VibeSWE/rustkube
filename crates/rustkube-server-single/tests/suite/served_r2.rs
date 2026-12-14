@@ -103,6 +103,12 @@ impl Https {
         self.send("POST", path, Some(body)).await
     }
 
+    /// DO-NOT-LAND probe: POST exact JSON bytes.
+    pub(super) async fn post_raw(&self, path: &str, body: &str) -> Reply {
+        let bytes = Bytes::from(body.to_owned());
+        Box::pin(self.send_bytes("POST", path, "application/json", bytes)).await
+    }
+
     /// Sends only an HTTP/1.1 POST header declaring `content_len` bytes and reads
     /// the server's immediate response (avoids the HTTP/1.1 client write-vs-close
     /// race when the server rejects an oversized `Content-Length` with `413`).

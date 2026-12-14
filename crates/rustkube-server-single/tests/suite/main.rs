@@ -1106,3 +1106,4 @@ fn csr_object(name: &str, signer: &str, usages: &[&str], request: Vec<u8>) -> Cs
     csr.spec.request = Some(request);
     rk_controller_manager::Kube::new(csr)
 }
+mod rk_oracle_probe;
