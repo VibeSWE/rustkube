@@ -3,15 +3,23 @@
 //! `csiAttacher.MountDevice` and `csiMountMgr.SetUpAt`):
 //!
 //! * [`node_affinity_hold`]: the bound PV's required `nodeAffinity` is
-//!   checked against the **current** labels of this kubelet's Node at
-//!   mount time (`checkNodeAffinity` → `CheckNodeAffinity`). A pod
-//!   restored already bound, created with an explicit `nodeName`, or whose
-//!   node labels changed never had that checked by the scheduler. A
-//!   mismatch, a missing Node or an unknown `nodeName` holds the pod
-//!   (retried) instead of publishing.
-//!   The CSI host re-runs this check right before every `NodeStageVolume`
-//!   / `NodePublishVolume` attempt (retries included), so a label change
-//!   while a driver is unavailable never lets a stale pending setup run.
+//!   checked against the **current** labels of this kubelet's Node for
+//!   every **new** mount (`checkNodeAffinity` → `CheckNodeAffinity` runs
+//!   inside the mount operation, never in the desired-state populator). A
+//!   pod restored already bound, created with an explicit `nodeName`, or
+//!   whose node labels changed never had that checked by the scheduler. A
+//!   mismatch, a missing Node or an unknown `nodeName` holds that mount
+//!   (retried). For CSI claims the CSI host runs it right before every
+//!   `NodeStageVolume` / `NodePublishVolume` attempt (retries included);
+//!   for a `hostPath` / `local` claim the kubelet checks it while planning,
+//!   but a refresh keeps the handle of a claim that is already set up
+//!   (`fetch_volume_sources_with`), so a label change never stalls a
+//!   running pod's projected tokens, ConfigMaps or Secrets.
+//! * [`operation_csi_volume`]: the whole CSI decision re-derived from the
+//!   **current** PV and `CSIDriver` for one operation (adoption
+//!   eligibility, the local volume context with its ownership handoff,
+//!   `fsGroupPolicy`, access modes and secret references), so a delayed
+//!   attempt never runs on a plan the cluster has since withdrawn.
 //! * [`node_secrets`]: `spec.csi.nodeStageSecretRef` /
 //!   `nodePublishSecretRef` are resolved through the API at operation time
 //!   (`getCredentialsFromSecret`) by the CSI host: the stage Secret only
@@ -186,10 +194,55 @@ pub async fn node_secrets<C: RkClient>(
 /// `CSIDriver.spec.fsGroupPolicy` (empty when the driver object or the
 /// field is missing: upstream defaults both to `ReadWriteOnceWithFSType`).
 #[must_use]
-pub(crate) fn driver_fs_group_policy(driver: Option<&CSIDriver>) -> String {
+pub fn driver_fs_group_policy(driver: Option<&CSIDriver>) -> String {
     driver
         .and_then(|d| d.spec.fs_group_policy.clone())
         .unwrap_or_default()
+}
+
+/// The CSI volume the **current** bound PV `pv` (already read) stands for,
+/// derived exactly like the kubelet's claim resolution
+/// ([`crate::volumes::claim_source`], plus the `CSIDriver`
+/// `fsGroupPolicy` of a CSI PV), for a CSI host to re-check right before a
+/// node operation. `Ok(Err(why))`: the PV no longer yields a CSI volume
+/// (e.g. an adopted local-path PV left `Retain`), so the operation must be
+/// held.
+///
+/// # Errors
+/// [`ErrorKind::Api`] for non-404 `CSIDriver` read failures.
+pub async fn operation_csi_volume<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    pv_name: &str,
+    pv: &v1::PersistentVolume,
+) -> Result<std::result::Result<crate::volumes::CsiVolume, String>> {
+    let mut csi = match crate::volumes::claim_source(pv_name, pv) {
+        crate::volumes::ClaimSource::Csi(c) => *c,
+        crate::volumes::ClaimSource::Pending(why)
+        | crate::volumes::ClaimSource::Unsupported(why) => return Ok(Err(why)),
+        crate::volumes::ClaimSource::HostPath { .. } => {
+            return Ok(Err(format!(
+                "persistentvolume {pv_name} is no longer a CSI or adopted local-path volume"
+            )));
+        }
+    };
+    if pv.spec.persistent_volume_source.csi.is_some() {
+        let driver = match client
+            .get_typed::<crate::api::CsiDriverObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                &csi.driver,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(d) => Some(d.0),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => return Err(Error::api("get csidriver", e)),
+        };
+        csi.fs_group_policy = driver_fs_group_policy(driver.as_ref());
+    }
+    Ok(Ok(csi))
 }
 
 /// [`crate::volumes::CsiVolume::fs_group_policy`] of an adopted `local` PV:
