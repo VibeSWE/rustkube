@@ -1915,7 +1915,10 @@ async fn rc16fa_01_residual_last_frame(torn: bool) {
         "cm-3 is the newest segment's last frame (no successor)"
     );
     if torn {
-        let from = last + FRAME_HEADER_LEN.max(flen / 2);
+        // A torn write loses the frame's tail INCLUDING payload bytes: zero from cm-3's value onward (zeroing only
+        // the second half of a 4096-byte frame hit block padding alone and left the record intact).
+        let at = img[last..last + flen].windows(needle.len()).position(|w| w == needle).unwrap();
+        let from = last + FRAME_HEADER_LEN.max(at);
         img[from..last + flen].fill(0);
     } else {
         img[last + FRAME_HEADER_LEN + 8] ^= 0x01;
