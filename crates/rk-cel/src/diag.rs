@@ -224,6 +224,46 @@ fn write_type(out: &mut String, t: &CelType) {
     }
 }
 
+/// cel-go `isAssignable` between two operand types of a type-parameterised
+/// overload (`_==_`, `_!=_`, `_?_:_`, `@in`, `_+_` on lists) or of aggregate
+/// literal entries: `dyn` matches anything, `null` matches message-like types
+/// (schema objects, timestamps, durations and the Kubernetes object types),
+/// and otherwise the kinds and type parameters must agree.
+pub(crate) fn celgo_assignable(a: &CelType, b: &CelType) -> bool {
+    match (a, b) {
+        (CelType::Dyn | CelType::IntOrString, _)
+        | (_, CelType::Dyn | CelType::IntOrString)
+        | (CelType::Null, CelType::Null)
+        | (CelType::String { .. }, CelType::String { .. })
+        | (CelType::Bytes { .. }, CelType::Bytes { .. }) => true,
+        (CelType::Null, other) | (other, CelType::Null) => matches!(
+            other,
+            CelType::Object(_)
+                | CelType::Timestamp
+                | CelType::Duration
+                | CelType::Quantity
+                | CelType::Semver
+                | CelType::Url
+                | CelType::Format
+        ),
+        (CelType::Optional(x), CelType::Optional(y)) => celgo_assignable(x, y),
+        (CelType::List(x), CelType::List(y)) => celgo_assignable(&x.elem, &y.elem),
+        (CelType::Map(x), CelType::Map(y)) => {
+            celgo_assignable(&x.key, &y.key) && celgo_assignable(&x.value, &y.value)
+        }
+        _ => a == b,
+    }
+}
+
+/// cel-go `Type.IsEquivalentType` (exact type equality, used by the
+/// homogeneous aggregate literal validator).
+pub(crate) fn celgo_equivalent(a: &CelType, b: &CelType) -> bool {
+    match (a, b) {
+        (CelType::Object(x), CelType::Object(y)) => x == y,
+        _ => celgo_type_name(a) == celgo_type_name(b),
+    }
+}
+
 /// `undeclared reference to 'NAME' (in container '')`.
 pub(crate) fn msg_undeclared(name: &str) -> String {
     format!("undeclared reference to '{name}' (in container '')")
@@ -238,6 +278,23 @@ pub(crate) fn msg_undefined_field(name: &str) -> String {
 pub(crate) fn msg_unselectable(t: &CelType) -> String {
     format!(
         "type '{}' does not support field selection",
+        celgo_type_name(t)
+    )
+}
+
+/// `expected type 'E' but found 'A'`.
+pub(crate) fn msg_expected_type(expected: &CelType, actual: &CelType) -> String {
+    format!(
+        "expected type '{}' but found '{}'",
+        celgo_type_name(expected),
+        celgo_type_name(actual)
+    )
+}
+
+/// `expression of type 'T' cannot be range of a comprehension (must be list, map, or dynamic)`.
+pub(crate) fn msg_not_a_range(t: &CelType) -> String {
+    format!(
+        "expression of type '{}' cannot be range of a comprehension (must be list, map, or dynamic)",
         celgo_type_name(t)
     )
 }
