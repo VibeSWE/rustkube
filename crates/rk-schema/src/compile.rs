@@ -211,6 +211,8 @@ pub(crate) struct SchemaProp {
 pub struct SchemaNode {
     pub(crate) schema_type: Option<SchemaType>,
     pub(crate) format: Option<FormatKind>,
+    /// The raw `format` string (index into the strings table).
+    pub(crate) format_name: Option<u32>,
     pub(crate) flags: u16,
     pub(crate) list_type: Option<ListType>,
     pub(crate) map_type: Option<MapType>,
@@ -605,6 +607,11 @@ impl CompiledSchema {
         self.strings.get(idx as usize).map_or("", String::as_str)
     }
 
+    /// The raw `format` string of `sn` (`""` without one).
+    pub(crate) fn format_name(&self, sn: &SchemaNode) -> &str {
+        sn.format_name.map_or("", |i| self.str_by_idx(i))
+    }
+
     fn validate_compiled_default(
         &self,
         node_id: SchemaNodeId,
@@ -692,6 +699,11 @@ impl Compiler {
         let node_id = self.push_placeholder_node(path)?;
 
         let format = props.format.as_deref().map(FormatKind::parse);
+        let format_name = props
+            .format
+            .as_deref()
+            .map(|f| self.intern_string(f, path))
+            .transpose()?;
         let flags = build_flags(props, ctx);
 
         let compiled_props = self.compile_properties(props, path, ctx)?;
@@ -730,6 +742,7 @@ impl Compiler {
             *slot = SchemaNode {
                 schema_type,
                 format,
+                format_name,
                 flags,
                 list_type: props.x_kubernetes_list_type,
                 map_type: props.x_kubernetes_map_type,
@@ -761,6 +774,7 @@ impl Compiler {
         self.schema.nodes.push(SchemaNode {
             schema_type: None,
             format: None,
+            format_name: None,
             flags: 0,
             list_type: None,
             map_type: None,

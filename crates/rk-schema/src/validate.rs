@@ -44,6 +44,7 @@ impl CompiledSchema {
             path: String::new(),
             errs: &mut errs,
             depth_exceeded: false,
+            raw: false,
         };
         ctx.validate_node(self.root(), new_doc.root(), Some(old_doc.root()), 0);
         errs
@@ -56,6 +57,16 @@ pub(crate) fn validate_at(
     doc: &DynDoc,
     node_id: NodeId,
 ) -> ErrorList {
+    validate_with(schema, schema_id, doc, node_id, false)
+}
+
+fn validate_with(
+    schema: &CompiledSchema,
+    schema_id: SchemaNodeId,
+    doc: &DynDoc,
+    node_id: NodeId,
+    raw: bool,
+) -> ErrorList {
     let mut errs = ErrorList::new();
     let mut ctx = ValidateCtx {
         schema,
@@ -64,9 +75,48 @@ pub(crate) fn validate_at(
         path: String::new(),
         errs: &mut errs,
         depth_exceeded: false,
+        raw,
     };
     ctx.validate_node(schema_id, node_id, None, 0);
     errs
+}
+
+impl CompiledSchema {
+    /// Upstream `NewSchemaValidatorFromOpenAPI(s.ToKubeOpenAPI()).Validate(value)`
+    /// for the schema node `node`: the validator ValidateDefaults runs on a
+    /// `default` (apiextensions-apiserver v0.37.3
+    /// `pkg/apiserver/schema/defaulting/validation.go:75-76,92,136`, F-320
+    /// audit2 R6-2/R6-4), not the custom-resource one.
+    ///
+    /// `ToKubeOpenAPI` (`schema/kubeopenapi.go:46-60,85-87`) keeps the
+    /// declared `type` and the raw `format` and turns
+    /// `x-kubernetes-int-or-string` into a vendor extension only, so:
+    /// - the declared type is enforced; int-or-string does not widen it to
+    ///   `[integer, string]` (that conversion is the CR validator's,
+    ///   `validation.go:261-267`);
+    /// - the type and format decisions are kube-openapi's `typeValidator`
+    ///   (`validate/type.go:139-170`): a node with a format rejects a
+    ///   non-string, non-array value whose JSON type and Go format both
+    ///   differ (an untyped int-or-string with `format: ipv4` rejects `7`),
+    ///   and a formatted node that is not numeric accepts any string or array
+    ///   whatever its type (`type: string, format: custom-x` accepts `[1]`);
+    /// - a string with a format of the strfmt registry is checked
+    ///   (`validate/formats.go:38-67`), and a type or format failure is
+    ///   `FieldValueTypeInvalid` (`errors.InvalidType`,
+    ///   `apiserver/validation/validation.go:221-226`) carrying its value;
+    /// - every validator runs: a type failure does not stop the others
+    ///   (`validate/schema.go:174-182`); `null` meets only the type and enum
+    ///   checks (`:128-132`);
+    /// - nothing is defaulted first, and the `x-kubernetes-list-type`, embedded
+    ///   `apiVersion` / `kind` / `metadata` checks of custom resources do not
+    ///   apply (ValidateDefaults runs `objectmeta` checks itself).
+    ///
+    /// Error fields are relative to the value (`x.y`, `x[0]`, `[0]`), like
+    /// kube-openapi's `Name`.
+    #[must_use]
+    pub fn validate_openapi_value(&self, node: SchemaNodeId, value: &DynDoc) -> ErrorList {
+        validate_with(self, node, value, value.root(), true)
+    }
 }
 
 struct ValidateCtx<'a> {
@@ -76,6 +126,8 @@ struct ValidateCtx<'a> {
     path: String,
     errs: &'a mut ErrorList,
     depth_exceeded: bool,
+    /// [`CompiledSchema::validate_openapi_value`]'s kube-openapi semantics.
+    raw: bool,
 }
 
 /// Pass-through hasher for keys that are already SipHash-randomized `u64` digests.
@@ -160,6 +212,14 @@ impl ValidateCtx<'_> {
         // 1. Handle `null` / `nullable`.
         // When `null` is allowed (`nullable: true` or untyped preserve-unknown), do NOT
         // early-return before checking `enum` and combinators (`allOf`/`anyOf`/`oneOf`/`not`).
+        if val.is_null() && self.raw {
+            // `validate/schema.go:128-132`: only the type and enum checks.
+            if let (Some(t), false) = (sn.schema_type, sn.is_nullable()) {
+                self.push_invalid_type(t.as_str(), "null");
+            }
+            self.check_enum(sn, val);
+            return;
+        }
         if val.is_null() {
             let allow_null = sn.is_nullable()
                 || (sn.preserve_unknown_fields() && sn.schema_type.is_none())
@@ -183,7 +243,9 @@ impl ValidateCtx<'_> {
         }
 
         // 2. Type check (including `x-kubernetes-int-or-string`).
-        if !self.check_type(sn, val) {
+        if self.raw {
+            self.check_openapi_type(sn, val);
+        } else if !self.check_type(sn, val) {
             return;
         }
 
@@ -243,6 +305,63 @@ impl ValidateCtx<'_> {
             );
         }
         ok
+    }
+
+    /// kube-openapi `typeValidator.Validate` (`validate/type.go:139-170`) for
+    /// a non-null value, over the declared `type` and raw `format`.
+    fn check_openapi_type(&mut self, sn: &SchemaNode, val: ValueRef<'_>) {
+        if sn.schema_type.is_none() && sn.format.is_none() {
+            return; // `Applies` (`type.go:131-137`)
+        }
+        // `schemaInfoForType` for the values JSON decoding yields: int64
+        // integers, float64 for every other number.
+        let (sch_type, data_format) = match val.raw() {
+            DynNode::Int(_) => ("integer", "int64"),
+            DynNode::Uint(_) | DynNode::Float(_) => ("number", "double"),
+            DynNode::String(_) => ("string", ""),
+            DynNode::Bool(_) => ("boolean", ""),
+            DynNode::Array(_) => ("array", ""),
+            DynNode::Object(_) | DynNode::Null => ("object", ""),
+        };
+        let declared = sn.schema_type.map(SchemaType::as_str);
+        let contains = |t: &str| declared == Some(t);
+        let is_float_int = sch_type == "number" && is_integral_float(val) && contains("integer");
+        let is_int_float = sch_type == "integer" && contains("number");
+        let string_or_slice = matches!(val.kind(), ValueKind::String | ValueKind::Array);
+        if let Some(format) = sn.format {
+            let same_format = matches!(
+                (format, data_format),
+                (FormatKind::Int64, "int64") | (FormatKind::Double, "double")
+            );
+            if !string_or_slice
+                && !(contains(sch_type) || same_format || is_float_int || is_int_float)
+            {
+                let name = self.schema.format_name(sn).to_owned();
+                self.push_invalid_type(&name, data_format);
+                return;
+            }
+            if !(contains("number") || contains("integer")) && string_or_slice {
+                return;
+            }
+        }
+        if !(contains(sch_type) || is_float_int || is_int_float) {
+            self.push_invalid_type(declared.unwrap_or(""), sch_type);
+        }
+    }
+
+    /// kube-openapi `errors.InvalidType(path, "", type_name, value)`
+    /// (`errors/schema.go:225-246`), reported as `field.TypeInvalid` with the
+    /// value (`apiserver/validation/validation.go:221-226`).
+    #[cold]
+    #[inline(never)]
+    fn push_invalid_type(&mut self, type_name: &str, value: &str) {
+        let detail = format!("{} must be of type {type_name}: {value:?}", self.path);
+        self.errs.push_with_value(
+            ValidationErrorKind::TypeInvalid,
+            self.path.clone(),
+            rk_api_meta::validation::BadValue::Str(value.to_owned()),
+            detail,
+        );
     }
 
     fn check_enum(&mut self, sn: &SchemaNode, val: ValueRef<'_>) {
@@ -402,7 +521,39 @@ impl ValidateCtx<'_> {
             }
         }
         if let Some(fmt) = sn.format {
-            self.check_string_format(fmt, s);
+            if self.raw {
+                self.check_openapi_string_format(sn, fmt, s);
+            } else {
+                self.check_string_format(fmt, s);
+            }
+        }
+    }
+
+    /// kube-openapi `formatValidator` (`validate/formats.go:38-67`): a string
+    /// with a format of the registry that does not parse is
+    /// `errors.InvalidType(path, in, format, value)`.
+    fn check_openapi_string_format(&mut self, sn: &SchemaNode, fmt: FormatKind, s: &str) {
+        let ok = match fmt {
+            FormatKind::Byte => is_valid_base64(s),
+            FormatKind::Date => is_valid_rfc3339_date(s),
+            FormatKind::DateTime => is_valid_rfc3339_datetime(s),
+            FormatKind::Uuid => is_valid_uuid(s),
+            FormatKind::Ipv4 => s.parse::<Ipv4Addr>().is_ok(),
+            FormatKind::Ipv6 => s.parse::<Ipv6Addr>().is_ok(),
+            FormatKind::Cidr => is_valid_cidr(s),
+            FormatKind::Uri => is_valid_uri(s),
+            FormatKind::Email => is_valid_email(s),
+            FormatKind::Duration => is_valid_duration(s),
+            FormatKind::Password
+            | FormatKind::Other
+            | FormatKind::Int32
+            | FormatKind::Int64
+            | FormatKind::Float
+            | FormatKind::Double => true,
+        };
+        if !ok {
+            let name = self.schema.format_name(sn).to_owned();
+            self.push_invalid_type(&name, s);
         }
     }
 
@@ -468,15 +619,16 @@ impl ValidateCtx<'_> {
             }
         }
 
-        // `x-kubernetes-list-type: set` linear-time duplicate detection.
-        if sn.unique_items() || sn.list_type == Some(ListType::Set) {
+        // `x-kubernetes-list-type: set` linear-time duplicate detection
+        // (kube-openapi itself only knows `uniqueItems`).
+        if sn.unique_items() || (!self.raw && sn.list_type == Some(ListType::Set)) {
             self.check_unique_items(elems);
         }
 
         // `x-kubernetes-list-type: map` linear-time duplicate detection (with `Unspecified`
         // sentinel for missing keys and non-object rejection).
         let map_keys = self.schema.list_map_key_slice(sn.list_map_keys);
-        let is_list_map = sn.list_type == Some(ListType::Map) && !map_keys.is_empty();
+        let is_list_map = !self.raw && sn.list_type == Some(ListType::Map) && !map_keys.is_empty();
         if is_list_map {
             self.check_list_map_uniqueness(elems, map_keys);
         }
@@ -692,7 +844,7 @@ impl ValidateCtx<'_> {
         // `x-kubernetes-embedded-resource`: validate `apiVersion`, `kind`, and basic `metadata`.
         // Note: unchanged embedded resources already ratcheted at the top of `validate_node`;
         // changed embedded resources NEVER suppress invalid headers.
-        if sn.is_embedded_resource() {
+        if sn.is_embedded_resource() && !self.raw {
             self.check_embedded_resource_header(val);
         }
 
@@ -712,7 +864,7 @@ impl ValidateCtx<'_> {
             }
         }
 
-        let is_crd_root = depth == 0 && self.schema.crd_root;
+        let is_crd_root = depth == 0 && self.schema.crd_root && !self.raw;
 
         // Validate present fields against `properties` or `additionalProperties`.
         for (key, child_val) in val.object_entries() {
@@ -1011,6 +1163,7 @@ impl ValidateCtx<'_> {
             path: self.path.clone(),
             errs: &mut probe_errs,
             depth_exceeded: false,
+            raw: self.raw,
         };
         sub_ctx.validate_node(sub_id, node_id, None, depth);
         let exceeded = sub_ctx.depth_exceeded;
@@ -1831,5 +1984,125 @@ fn days_in_month(year: u32, month: u32) -> u32 {
         }
         4 | 6 | 9 | 11 => 30,
         _ => 31,
+    }
+}
+
+#[cfg(test)]
+mod openapi_tests {
+    use super::*;
+    use rk_api_meta::validation::BadValue;
+
+    /// `(kind, field, bad value)` of every error of `value` at node `p`.
+    fn check(p: &str, value: &str) -> Vec<(ValidationErrorKind, String, BadValue)> {
+        let schema = CompiledSchema::from_json_str(&format!(
+            r#"{{"type": "object", "properties": {{"p": {p}}}}}"#
+        ))
+        .expect("compile");
+        let node = schema.property(schema.root(), "p").expect("p");
+        let value = DynDoc::parse_str(value).expect("value");
+        schema
+            .validate_openapi_value(node, &value)
+            .into_iter()
+            .map(|e| (e.kind, e.field, e.bad_value))
+            .collect()
+    }
+
+    fn type_invalid(field: &str, value: &str) -> Vec<(ValidationErrorKind, String, BadValue)> {
+        vec![(
+            ValidationErrorKind::TypeInvalid,
+            field.to_owned(),
+            BadValue::Str(value.to_owned()),
+        )]
+    }
+
+    /// F-320 audit2 R6-2: a default meets its declared type; int-or-string
+    /// is only a vendor extension there.
+    #[test]
+    fn f320_r7_openapi_values_keep_the_declared_type() {
+        let p = r#"{"type": "string", "x-kubernetes-int-or-string": true}"#;
+        assert_eq!(check(p, "7"), type_invalid("", "integer"));
+        assert_eq!(check(p, r#""7""#), vec![]);
+        let untyped = r#"{"x-kubernetes-int-or-string": true}"#;
+        assert_eq!(check(untyped, "7"), vec![]);
+        assert_eq!(check(untyped, "true"), vec![]);
+        // `null` meets only the type and enum checks.
+        assert_eq!(
+            check(r#"{"type": "string"}"#, "null"),
+            type_invalid("", "null")
+        );
+        assert_eq!(
+            check(r#"{"type": "string", "nullable": true}"#, "null"),
+            vec![]
+        );
+    }
+
+    /// F-320 audit2 R6-4: the supplied value is checked as it is; nothing is
+    /// defaulted into it first.
+    #[test]
+    fn f320_r7_openapi_values_are_not_defaulted_first() {
+        let required = r#"{"type": "object", "required": ["x"],
+            "properties": {"x": {"type": "string", "default": "a"}}}"#;
+        assert_eq!(
+            check(required, "{}"),
+            vec![(
+                ValidationErrorKind::Required,
+                "x".to_owned(),
+                BadValue::Omitted
+            )]
+        );
+        let max = r#"{"type": "object", "maxProperties": 1, "properties": {
+            "x": {"type": "string"}, "y": {"type": "string", "default": "b"}}}"#;
+        assert_eq!(check(max, r#"{"x": "a"}"#), vec![]);
+    }
+
+    /// F-333 audit2 R2-03/R2-04 (shared with F-320 r7 M2): kube-openapi's
+    /// raw type and format decisions (`validate/type.go:139-170`), and a
+    /// format failure is `FieldValueTypeInvalid` with its value.
+    #[test]
+    fn f320_r7_openapi_values_use_raw_format_semantics() {
+        // An untyped formatted node rejects an int64 (`type.go:160-163`).
+        let ios = r#"{"x-kubernetes-int-or-string": true, "format": "ipv4"}"#;
+        assert_eq!(check(ios, "7"), type_invalid("", "int64"));
+        assert_eq!(check(ios, r#""10.0.0.1""#), vec![]);
+        assert_eq!(check(ios, r#""no""#), type_invalid("", "no"));
+        // A non-numeric formatted node accepts strings and arrays whatever
+        // its type (`type.go:165-167`).
+        assert_eq!(
+            check(r#"{"type": "string", "format": "custom-x"}"#, "[1]"),
+            vec![]
+        );
+        assert_eq!(
+            check(r#"{"type": "string", "format": "custom-x"}"#, "{}"),
+            type_invalid("", "")
+        );
+        // The matching Go format admits an integer on an untyped node, whose
+        // empty type then refuses it (`type.go:169-171`).
+        assert_eq!(
+            check(
+                r#"{"x-kubernetes-int-or-string": true, "format": "int64"}"#,
+                "7"
+            ),
+            type_invalid("", "integer")
+        );
+        // Nested: the path is relative to the value.
+        let nested = r#"{"type": "object", "properties": {"d": {"type": "string", "format": "date"},
+            "l": {"type": "array", "items": {"type": "string", "format": "uuid"}}}}"#;
+        let mut errs = check(nested, r#"{"d": "nope", "l": ["x"]}"#);
+        errs.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            errs,
+            vec![
+                (
+                    ValidationErrorKind::TypeInvalid,
+                    "d".to_owned(),
+                    BadValue::Str("nope".to_owned())
+                ),
+                (
+                    ValidationErrorKind::TypeInvalid,
+                    "l[0]".to_owned(),
+                    BadValue::Str("x".to_owned())
+                ),
+            ]
+        );
     }
 }
