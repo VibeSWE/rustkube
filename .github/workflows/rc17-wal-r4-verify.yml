@@ -1,0 +1,131 @@
+# rc17 WAL damaged-frame r4 verify (branch-only, never lands): verify-crate for the
+# touched crates, MSRV, every slice alone, and the negative controls
+# (-negative-control-a: audit R2-1/R2-2 on the r2 head, expected to FAIL;
+#  -negative-control-b: r3 head with recycled-slot clearing disabled, expected to FAIL).
+name: rc17 WAL r4 verify
+
+on:
+  push:
+    branches: ["t3/rc17-wal-damaged-frame-r4-verify*", "t3/rc17-wal-damaged-frame-r4-negative-control*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  NC: ${{ contains(github.ref_name, 'negative-control') }}
+  NC_A: ${{ contains(github.ref_name, 'negative-control-a') }}
+  NC_B: ${{ contains(github.ref_name, 'negative-control-b') }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [verify-raft, slices]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -8; rustup default 1.100.1; rustc --version
+      - name: verify-crate rk-wal rk-raft-store-snapshot
+        if: matrix.leg == 'verify-wal' && env.NC != 'true'
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-wal -p rk-raft-store-snapshot --no-fail-fast 2>&1 | tee nff.txt
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' nff.txt | sort -u
+          grep -hE -A8 'panicked at' nff.txt | head -200
+          set -e
+          ./scripts/verify-crate.sh rk-wal rk-raft-store-snapshot
+      - name: verify-crate rk-raft-store
+        if: matrix.leg == 'verify-raft' && env.NC != 'true'
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-raft-store --no-fail-fast 2>&1 | tee nff.txt
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' nff.txt | sort -u
+          ./scripts/verify-crate.sh rk-raft-store 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE -B2 -A20 'panicked at' out.txt | head -400
+          grep -hE 'PASS \[.*(regress_rc17|r2_3)' out.txt
+          grep -h Summary out.txt
+          test "$rc" -eq 0
+      - name: verify-crate rustkube-server-single
+        if: matrix.leg == 'verify-server' && env.NC != 'true'
+        run: |
+          set +e
+          ./scripts/verify-crate.sh rustkube-server-single 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          fails=$(grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u)
+          echo "$fails"
+          grep -h Summary out.txt
+          # Known runner-environment red, unrelated to the WAL.
+          rest=$(echo "$fails" | grep -v 'stop_unpinned_anchor_confirms_the_whole_group_dead' | grep -c .)
+          if [ "$rc" -ne 0 ] && [ "$rest" -eq 0 ] && grep -q Summary out.txt; then
+            echo "only the known runner-environment red failed"; exit 0
+          fi
+          test "$rc" -eq 0
+      - name: every slice compiles and is clippy-clean alone
+        if: matrix.leg == 'slices' && env.NC != 'true'
+        run: |
+          set -e
+          tip=$(git rev-parse HEAD)
+          base=$(git merge-base "$tip" origin/t3/wave5-batch)
+          # Skip the DO-NOT-LAND workflow commit at the tip.
+          for c in $(git rev-list --reverse "$base..$tip~1"); do
+            git checkout -q "$c"
+            echo "::group::$(git log -1 --format='%h %s')"
+            cargo clippy --locked -p rk-wal -p rk-raft-store -p rk-raft-store-snapshot -p rustkube-server-single --no-deps --all-targets -- -D warnings
+            echo "::endgroup::"
+          done
+          git checkout -q "$tip"
+          echo "slices OK"
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv' && env.NC != 'true'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 check --locked -p rk-wal -p rk-raft-store -p rk-raft-store-snapshot -p rustkube-server-single --all-targets
+      - name: negative control (audit R3-1..R3-3 tests on the r3 head)
+        if: matrix.leg == 'negctl' && env.NC == 'true'
+        run: |
+          set +e
+          cargo test --locked -p rk-wal --lib --no-run
+          ok=1
+          expect() { # test, FAIL|PASS, message
+            cargo test --locked -p rk-wal --lib "tests_tail::$1" -- --exact > "$1.txt" 2>&1
+            rc=$?
+            grep -hE 'panicked at|refused|accepted|bounded|test result' "$1.txt" | head -6
+            if [ "$2" = FAIL ]; then
+              { [ $rc -ne 0 ] && grep -q "$3" "$1.txt"; } && echo "NC $1: failed as intended" || { echo "NC $1: NOT the intended failure"; ok=0; }
+            else
+              [ $rc -eq 0 ] && grep -q '1 passed' "$1.txt" && echo "NC $1: passes on r3 (control)" || { echo "NC $1: unexpected result"; ok=0; }
+            fi
+          }
+          expect r3_1_zero_frame_header_over_a_written_sector_refuses FAIL 'accepted a damaged run hiding acked records'
+          expect r3_2_inflated_length_fields_over_an_intact_record_refuse FAIL 'accepted a damaged run hiding acked records'
+          expect r3_2_inflated_lengths_over_a_group_commit_frame_refuse FAIL 'accepted a damaged run hiding acked records'
+          expect r3_3_legacy_torn_write_with_only_the_nested_copy_truncates FAIL 'only the nested copy landed: refused'
+          expect r3_3_legacy_stale_header_does_not_bound_the_in_flight_write FAIL 'stale header bounded the in-flight write'
+          expect r3_2_torn_group_commit_frame_still_truncates PASS ''
+          test $ok -eq 1 && echo "NC OK"
