@@ -5495,7 +5495,9 @@ pub(crate) fn normalize_rc16_deletion(m: &mut rk_api_meta::ObjectMeta) {
 /// time.Duration(grace)`, whole seconds like the wire, so a shortening runs
 /// from that start. A timestamp no Go server can put on the wire (after
 /// year 9999, e.g. rc16's saturation value `i64::MAX`) whose start is not
-/// recoverable is rebuilt from `creationTimestamp` instead. Every other
+/// recoverable, and rc16's shortening of a saturated record (F-332-R7-1:
+/// seconds inverse non-negative but before `creationTimestamp`, Go inverse
+/// in the future), are rebuilt from `creationTimestamp` instead. Every other
 /// record is left as is. Grace, UID, finalizers and everything else are
 /// kept. Idempotent, and stable as `now` advances (a recovered start stays
 /// before `now`; the other inverse stays ~584 years away).
@@ -5515,17 +5517,31 @@ pub(crate) fn normalize_rc16_deletion_at(m: &mut rk_api_meta::ObjectMeta, now: T
             .add_go_duration(Time::go_duration_secs(grace))
             .truncate_to_seconds()
     };
-    let legacy_start = (grace.checked_mul(1_000_000_000).is_none()
-        && !plausible(ts.add_go_duration(Time::go_duration_secs(grace).wrapping_neg())))
-    .then(|| ts.unix_seconds().checked_sub(grace))
-    .flatten()
-    .map(Time::from_unix_seconds)
-    .filter(|start| plausible(*start));
+    let wraps = grace.checked_mul(1_000_000_000).is_none();
+    let go_inverse = ts.add_go_duration(Time::go_duration_secs(grace).wrapping_neg());
+    let seconds_inverse = ts.unix_seconds().checked_sub(grace);
+    let legacy_start = (wraps && !plausible(go_inverse))
+        .then_some(seconds_inverse)
+        .flatten()
+        .map(Time::from_unix_seconds)
+        .filter(|start| plausible(*start));
     if let Some(start) = legacy_start {
         m.deletion_timestamp = Some(go_record(start));
         return;
     }
-    if ts.unix_seconds() <= GO_MAX_WIRE_SECS {
+    // F-332-R7-1: rc16's saturation followed by a shortening. rc16 stored a
+    // huge grace as `(i64::MAX, i64::MAX)`, and a later rc16 DELETE `G`
+    // stored `(MAX - MAX + G, G)` = `(G, G)` (a valid year, e.g. 9892): its
+    // seconds inverse is the Unix epoch, before any real creation time, and
+    // its Go inverse lies in the future. No Go server writes that shape (a
+    // Go record's Go inverse is its write time). Its start is as lost as
+    // the saturated record's, so it takes the same fallback below.
+    let saturated_then_shortened = wraps
+        && go_inverse > now.add_go_duration(slack)
+        && seconds_inverse.is_some_and(|s| {
+            s >= 0 && Time::from_unix_seconds(s) < creation.add_go_duration(slack.wrapping_neg())
+        });
+    if ts.unix_seconds() <= GO_MAX_WIRE_SECS && !saturated_then_shortened {
         return;
     }
     let on_wire = |t: &Time| {
@@ -5982,6 +5998,52 @@ mod tests {
         let mut early = pod.metadata.clone();
         normalize_rc16_deletion_at(&mut early, Time::from_unix_seconds(T - 2 * 365 * 86_400));
         assert_eq!(early.deletion_timestamp, pod.metadata.deletion_timestamp);
+    }
+
+    /// F-332-R7-1: rc16 saturated `DELETE MaxInt64` to `(MAX, MAX)` and then
+    /// shortened it with `DELETE G` to `(G, G)` (year 9892 for G = 250e9;
+    /// 2554 for G = 10e9). The start is lost: both decode from
+    /// `creationTimestamp` (`T - 100 + wrap(G)`), and DELETE 5 at `T+1`
+    /// then never extends the deadline: `(T+1, 1)`, kept by the next decode.
+    /// Go-written records with the same graces keep literal Go handling.
+    #[test]
+    fn rc16_saturated_then_shortened_records_use_the_creation_fallback() {
+        const T: i64 = 1_800_000_000;
+        let mut pod = rk_api_core::Pod::default();
+        pod.spec.node_name = "offline".to_owned();
+        pod.metadata.creation_timestamp = Time::from_unix_seconds(T - 100);
+        pod.metadata.finalizers = vec!["example.com/hold".to_owned()];
+        let mut saturated = pod.clone();
+        saturated.metadata.deletion_timestamp = Some(Time::from_unix_seconds(i64::MAX));
+        saturated.metadata.deletion_grace_period_seconds = Some(i64::MAX);
+        round_trip(&mut saturated);
+        assert_readable(&saturated);
+        for (g, from_creation) in [
+            (250_000_000_000_i64, T - 100 - 8_254_417_032),
+            (10_000_000_000, T - 100 - 8_446_744_074),
+        ] {
+            let mut twice = pod.clone();
+            twice.metadata.deletion_timestamp = Some(Time::from_unix_seconds(g));
+            twice.metadata.deletion_grace_period_seconds = Some(g);
+            round_trip(&mut twice);
+            assert_eq!(stamp(&twice), (Some(from_creation), Some(g)), "{g}");
+            assert_readable(&twice);
+            let plan = delete(&mut twice, Some(5), Time::from_unix_seconds(T + 1));
+            assert_eq!(
+                (plan.grace, stamp(&twice)),
+                (1, (Some(T + 1), Some(1))),
+                "never extended {g}"
+            );
+            round_trip(&mut twice);
+            assert_eq!(stamp(&twice), (Some(T + 1), Some(1)), "re-read {g}");
+
+            // Go's own record with the same grace keeps literal Go handling.
+            let mut fresh = pod.clone();
+            delete(&mut fresh, Some(g), Time::from_unix_seconds(T));
+            let written = stamp(&fresh);
+            round_trip(&mut fresh);
+            assert_eq!(stamp(&fresh), written, "fresh {g}");
+        }
     }
 
     /// F-332: the spec's `terminationGracePeriodSeconds` takes the same
