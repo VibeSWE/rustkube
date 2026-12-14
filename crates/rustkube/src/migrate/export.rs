@@ -474,6 +474,7 @@ impl ExportPlanner<'_> {
         let name = key.strip_prefix(rk_crd::CRD_PREFIX).unwrap_or_default();
         let (plural, group) = name.split_once('.').unwrap_or((name, ""));
         let gp = (group.to_owned(), plural.to_owned());
+        let mut mandatory = false;
         let res = (|| -> Result<CompiledCrd, String> {
             let (mut crd, d) = decode_typed::<CustomResourceDefinition>(&kv.value)?;
             check_meta(&d.meta, "", name)?;
@@ -483,8 +484,12 @@ impl ExportPlanner<'_> {
                 return Err(format!("invalid CustomResourceDefinition: {errs}"));
             }
             let compiled = compile_crd(&crd).map_err(|e| format!("does not compile: {e}"))?;
-            // F-329: upstream's CRD storage form (v1beta1 JSON).
-            let stored = super::crd_v1beta1::v1_to_v1beta1_storage(&d.value)?;
+            // F-329: upstream's CRD storage form (v1beta1 JSON). Failing that is
+            // mandatory: an export without the CRD would drop all its objects.
+            let stored = super::crd_v1beta1::v1_to_v1beta1_storage(&d.value).map_err(|e| {
+                mandatory = true;
+                format!("cannot convert to upstream storage: {e}")
+            })?;
             let value = self
                 .encode(
                     key,
@@ -513,7 +518,7 @@ impl ExportPlanner<'_> {
             res.map_err(|e| format!("its CustomResourceDefinition `{name}` was rejected: {e}")),
         );
         if let Some(e) = err_msg {
-            self.reject(key, e, false);
+            self.reject(key, e, mandatory);
         }
     }
 
