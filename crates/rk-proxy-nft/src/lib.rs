@@ -50,7 +50,7 @@ pub use applier::{
 pub use backend::{
     CommitStats, DEFAULT_MAX_GENID_RETRIES, FakeBatchRecord, FakeChainState, FakeNftBackend,
     FakeNftState, FakeSetState, FakeTableState, NFNETLINK_RECV_TIMEOUT, NetlinkNftBackend,
-    NftBackend, RouteSocketOpener, TableInventory,
+    NftBackend, TableInventory,
 };
 pub use conntrack::{
     CT_DUMP_MAX_ATTEMPTS, CT_PASS_DEADLINE, ConntrackCleaner, CtEntry, CtTuple,

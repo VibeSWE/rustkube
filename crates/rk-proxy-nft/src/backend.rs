@@ -114,7 +114,6 @@ pub(crate) mod io_fault {
         static NETNS_PATH: RefCell<Option<String>> = const { RefCell::new(None) };
         static CT_SOCKET: RefCell<Option<CtSocketHook>> = const { RefCell::new(None) };
         static GETSOCKNAME: RefCell<Option<GetsocknameHook>> = const { RefCell::new(None) };
-        static ROUTE_SOCKET: RefCell<Option<CtSocketHook>> = const { RefCell::new(None) };
         static REPLY_CAP: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
@@ -166,14 +165,6 @@ pub(crate) mod io_fault {
         GETSOCKNAME.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
     }
 
-    /// R6 P1-2: supplies the `NETLINK_ROUTE` discovery socket the backend's
-    /// [`super::NftBackend::route_socket_opener`] creates on the current
-    /// thread (`None` from the hook fails its creation). Without a hook a
-    /// real `NETLINK_ROUTE` socket is opened.
-    pub(crate) fn install_route_socket(hook: impl FnMut() -> Option<OwnedFd> + 'static) {
-        ROUTE_SOCKET.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
-    }
-
     /// Overrides the per-datagram reply cap (`MAX_REPLY_DATAGRAM_BYTES`) for
     /// the current thread, so over-cap datagrams fit a test socketpair.
     pub(crate) fn set_reply_cap(cap: Option<usize>) {
@@ -188,7 +179,6 @@ pub(crate) mod io_fault {
         NETNS_PATH.with(|p| *p.borrow_mut() = None);
         CT_SOCKET.with(|h| *h.borrow_mut() = None);
         GETSOCKNAME.with(|h| *h.borrow_mut() = None);
-        ROUTE_SOCKET.with(|h| *h.borrow_mut() = None);
         REPLY_CAP.with(|c| c.set(None));
     }
 
@@ -218,11 +208,6 @@ pub(crate) mod io_fault {
     /// overrides this call.
     pub(super) fn getsockname() -> Option<rustix::io::Result<u32>> {
         GETSOCKNAME.with(|h| h.borrow_mut().as_mut().and_then(|hook| hook.as_mut()()))
-    }
-
-    /// `Some(hook result)` when a route-socket hook is installed.
-    pub(super) fn route_socket() -> Option<Option<OwnedFd>> {
-        ROUTE_SOCKET.with(|h| h.borrow_mut().as_mut().map(|hook| hook.as_mut()()))
     }
 
     pub(super) fn reply_cap() -> Option<usize> {
@@ -323,25 +308,7 @@ pub trait NftBackend: Send + Sync {
     fn default_conntrack_cleaner(&self) -> Result<Option<Box<dyn ConntrackCleaner>>, NftError> {
         Ok(None)
     }
-
-    /// R6 P1-2: creator of the raw `NETLINK_ROUTE` sockets for local route
-    /// discovery in the backend's namespace (the `_via` form of
-    /// [`crate::discover_local_route_table`]).
-    ///
-    /// A backend bound to a network namespace MUST return a creator that
-    /// only yields sockets in THAT namespace (or fails, in which case the
-    /// discovery fails closed).
-    /// [`NetlinkNftBackend`] brackets each `socket()` with its pinned
-    /// namespace checks. `None` (the default, e.g. [`FakeNftBackend`]) means
-    /// the backend has no kernel namespace: the calling thread's is used.
-    fn route_socket_opener(&self) -> Option<RouteSocketOpener> {
-        None
-    }
 }
-
-/// R6 P1-2: creates one raw (unbound) `NETLINK_ROUTE` socket in a backend's
-/// network namespace (see [`NftBackend::route_socket_opener`]).
-pub type RouteSocketOpener = Arc<dyn Fn() -> Result<OwnedFd, NftError> + Send + Sync>;
 
 impl<B: NftBackend + ?Sized> NftBackend for Arc<B> {
     fn apply_transaction(&self, txn: &NftTransaction) -> Result<CommitStats, NftError> {
@@ -378,10 +345,6 @@ impl<B: NftBackend + ?Sized> NftBackend for Arc<B> {
 
     fn default_conntrack_cleaner(&self) -> Result<Option<Box<dyn ConntrackCleaner>>, NftError> {
         (**self).default_conntrack_cleaner()
-    }
-
-    fn route_socket_opener(&self) -> Option<RouteSocketOpener> {
-        (**self).route_socket_opener()
     }
 }
 
@@ -658,8 +621,8 @@ pub struct NetlinkNftBackend {
     /// whenever a replacement socket is opened.
     max_datagram_bytes: AtomicUsize,
     /// R4 P1-3 / R5 P1-2: live, pinned reference to the network namespace
-    /// the original socket was opened in (R6 P1-2: shared with the
-    /// [`NftBackend::route_socket_opener`] creators handed out).
+    /// the original socket was opened in (shared with the conntrack
+    /// cleaner's socket opener).
     netns: Arc<NetnsPin>,
 }
 
@@ -1766,32 +1729,6 @@ impl NetlinkNftBackend {
         }
         NetlinkConntrackCleaner::new_socket()
     }
-
-    /// R6 P1-2: creates one `NETLINK_ROUTE` discovery socket, kept only when
-    /// the calling thread is in the pinned namespace `pin` immediately before
-    /// AND immediately after `socket()` (a socket created across a namespace
-    /// switch is closed unused); a mismatch is returned as the error.
-    fn open_route_socket_in(pin: &NetnsPin) -> Result<OwnedFd, NftError> {
-        const CTX: &str = "NetlinkNftBackend: open NETLINK_ROUTE discovery socket";
-        pin.create_bracketed(CTX, Self::route_socket)
-            .map_err(|err| NftError::new(err.kind(), CTX, err.to_string()))
-    }
-
-    /// Creates a raw `NETLINK_ROUTE` socket (test builds may substitute it
-    /// via [`io_fault::install_route_socket`]).
-    fn route_socket() -> Result<OwnedFd, NftError> {
-        #[cfg(test)]
-        if let Some(hooked) = io_fault::route_socket() {
-            return hooked.ok_or_else(|| {
-                NftError::new(
-                    NftErrorKind::Io,
-                    "open NETLINK_ROUTE",
-                    "test build: route socket refused",
-                )
-            });
-        }
-        crate::conntrack::new_route_socket()
-    }
 }
 
 impl NftBackend for NetlinkNftBackend {
@@ -1904,13 +1841,6 @@ impl NftBackend for NetlinkNftBackend {
                 .map_err(|err| NftError::new(err.kind(), CTX, err.to_string()))
         }))?;
         Ok(Some(Box::new(cleaner)))
-    }
-
-    fn route_socket_opener(&self) -> Option<RouteSocketOpener> {
-        // R6 P1-2: route/address discovery for conntrack eviction must read
-        // the SAME (pinned) namespace nf_tables and conntrack act on.
-        let pin = Arc::clone(&self.netns);
-        Some(Arc::new(move || Self::open_route_socket_in(&pin)))
     }
 }
 
@@ -5373,76 +5303,5 @@ mod tests {
                 "no request may follow on the retired socket (inventory={inventory})"
             );
         }
-    }
-
-    /// R6 P1-2 (a): the backend's `NETLINK_ROUTE` discovery socket is kept
-    /// only when the calling thread is in the PINNED namespace immediately
-    /// before AND after `socket()`; otherwise route discovery fails closed
-    /// before any request, and a created socket is closed.
-    #[test]
-    fn r6_p1_2_route_socket_opener_is_bracketed_by_pinned_netns() {
-        use crate::conntrack::discover_local_route_table_via;
-
-        let original = test_netns();
-        let other = NetnsId {
-            dev: original.dev,
-            ino: original.ino ^ 1,
-        };
-        let (backend, _server_fd) = r2_backend(TEST_PORT_ID, false, 0);
-        let opener = backend
-            .route_socket_opener()
-            .expect("a namespace-pinned backend supplies a route socket opener");
-        assert!(FakeNftBackend::new().route_socket_opener().is_none());
-
-        for (before, after) in [(original, other), (other, original)] {
-            let samples = Cell::new(0usize);
-            io_fault::install_netns(move || {
-                let n = samples.get();
-                samples.set(n + 1);
-                Some(if n == 0 { before } else { after })
-            });
-            let (client, server) = r4_socketpair();
-            let created = std::rc::Rc::new(Cell::new(false));
-            let flag = created.clone();
-            let mut fresh = Some(client);
-            io_fault::install_route_socket(move || {
-                flag.set(true);
-                fresh.take()
-            });
-            let res = discover_local_route_table_via(opener.as_ref()).map(drop);
-            let peer = if created.get() {
-                r4_next_request_type(&server)
-            } else {
-                None
-            };
-            io_fault::clear();
-
-            let when = if before == original {
-                "after"
-            } else {
-                "before"
-            };
-            let err = res.expect_err("namespace switch across route socket creation");
-            assert_eq!(err.kind(), NftErrorKind::Io, "{err}");
-            assert!(
-                err.context().contains("NETLINK_ROUTE discovery socket"),
-                "{err}"
-            );
-            assert!(
-                err.detail().contains(&format!("({when} socket creation)")),
-                "{err}"
-            );
-            assert_eq!(created.get(), before == original);
-            assert_eq!(peer, None, "route socket closed without any request");
-        }
-
-        // Both samples in the pinned namespace: the socket is handed out.
-        let (client, _server) = r4_socketpair();
-        let mut fresh = Some(client);
-        io_fault::install_route_socket(move || fresh.take());
-        io_fault::install_netns(move || Some(original));
-        let sock = opener();
-        io_fault::clear();
-        assert!(sock.is_ok(), "same-namespace route socket");
     }
 }

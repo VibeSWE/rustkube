@@ -1897,6 +1897,90 @@ fn r12_r11_1_published_ready_replacement_keeps_its_route() {
     }
 }
 
+/// RC16FC-07-R12-2 (regression guard): a Local UDP LoadBalancer whose
+/// node-local endpoints are a Ready terminating A (`serving=false`, as
+/// `publishNotReadyAddresses` publishes a stopping pod) and a Ready B at a
+/// different IP, plus a Ready remote C. Upstream categorizes by `IsReady()`
+/// (`topology.go:60-81,99-122`) and counts distinct local Ready IPs for
+/// `healthCheckNodePort` (`endpointschangetracker.go:270-298`): A and B
+/// route for external (Local) traffic and both count; A, B and C route for
+/// cluster traffic. The UDP serving set follows `IsServing()` alone: B and
+/// C, not A.
+#[test]
+fn r12_2_local_lb_counts_a_ready_terminating_endpoint_for_health() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let mut svc = make_service(
+        "default",
+        "dns-lb",
+        ServiceSpec {
+            type_: "LoadBalancer".to_owned(),
+            cluster_ip: "10.96.7.10".to_owned(),
+            external_traffic_policy: "Local".to_owned(),
+            health_check_node_port: 31_998,
+            publish_not_ready_addresses: true,
+            ports: vec![ServicePort {
+                name: "dns".to_owned(),
+                protocol: "UDP".to_owned(),
+                port: 53,
+                target_port: IntOrString::from_int(5353),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    svc.status = ServiceStatus {
+        load_balancer: LoadBalancerStatus {
+            ingress: vec![LoadBalancerIngress {
+                ip: "203.0.113.20".to_owned(),
+                ..LoadBalancerIngress::default()
+            }],
+        },
+        ..ServiceStatus::default()
+    };
+    let ep = |ip: &str, node: &str, serving: bool, terminating: bool| Endpoint {
+        addresses: Some(vec![ip.to_owned()]),
+        conditions: EndpointConditions {
+            ready: Some(true),
+            serving: Some(serving),
+            terminating: Some(terminating),
+        },
+        node_name: Some(node.to_owned()),
+        ..Endpoint::default()
+    };
+    let slice = make_slice(
+        "default",
+        "dns-lb-1",
+        "dns-lb",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("dns".to_owned()),
+            protocol: Some("UDP".to_owned()),
+            port: Some(5353),
+            app_protocol: None,
+        }],
+        vec![
+            ep("10.244.9.1", "node-a", false, true),
+            ep("10.244.9.2", "node-a", true, false),
+            ep("10.244.9.3", "node-b", true, false),
+        ],
+    );
+    let st = ProxyState::from_snapshots(&cfg, &[svc], &[slice]);
+    let rule = st.services.values().next().expect("rule");
+    let ip = |last: u8| IpAddr::V4(Ipv4Addr::new(10, 244, 9, last));
+    let be = |last: u8| BackendEndpoint::new(ip(last), 5353);
+    assert_eq!(rule.health_check_node_port, Some(31_998));
+    assert_eq!(rule.external_traffic_policy, TrafficPolicy::Local);
+    assert_eq!(rule.external_endpoints, vec![be(1), be(2)], "Local routing");
+    assert_eq!(rule.cluster_endpoints, vec![be(1), be(2), be(3)], "cluster");
+    assert_eq!(
+        rule.local_ready_ips,
+        [ip(1), ip(2)].into_iter().collect(),
+        "local Ready IPs"
+    );
+    assert_eq!(rule.local_endpoint_count, 2, "health count");
+    assert_eq!(rule.serving_endpoints, vec![be(2), be(3)], "UDP serving");
+}
+
 /// RC16FC-07-R9: the [`rk_proxy_model::UdpSliceDigest`] changes for a family
 /// exactly when upstream's UDP conntrack cleanup trigger fires there
 /// (`endpointschangetracker.go:211-229`): any change of a slice of a Service
