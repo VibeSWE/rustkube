@@ -1469,12 +1469,29 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
         let written = client
             .update_typed(ctx, &Typed(node.0), &UpdateOptions::default())
             .await;
-        if let (Some(guard), Some(_)) = (turn.as_mut(), assign) {
-            guard.record_outcome(node_name, crate::node_ipam::WriteOutcome::of(&written));
+        // D27: an assignment settles only on evidence (a newer Node naming
+        // the block); an elided one applied nothing and is retried with
+        // backoff, one that committed something else is recomputed from a
+        // fresh snapshot. Either way its block is freed now.
+        let outcome = assign.map(|cidr| {
+            crate::node_ipam::WriteOutcome::of_assignment(
+                written.as_ref().map(|n| &n.0),
+                &target_rv,
+                cidr,
+            )
+        });
+        if let (Some(guard), Some(outcome)) = (turn.as_mut(), outcome) {
+            guard.record_outcome(node_name, outcome);
         }
+        let unapplied = outcome == Some(crate::node_ipam::WriteOutcome::Rejected);
         drop(turn);
         match written {
             Err(e) if e.is_conflict() => {}
+            Ok(n) if unapplied => {
+                if !crate::node_ipam::fence_committed(&target_rv, &n.0.metadata.resource_version) {
+                    return Reconciled::Retry;
+                }
+            }
             Ok(_) => return done,
             Err(e) if e.is_not_found() => return Reconciled::Gone,
             Err(_) => return Reconciled::Retry,
