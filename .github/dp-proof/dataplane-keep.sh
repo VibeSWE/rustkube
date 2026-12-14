@@ -69,7 +69,8 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/dp.log"; }
 declare -A TAG=([r9_restart_udp_slice_down]="[RC16FC-07-R8-2]" [r9_endpoint_removed_live]="[RC16FC-07-R8-1]"
   [r9_endpoint_removed_down]="[RC16FC-07-R8-1]" [r9_service_emptied_live]="[RC16FC-07-R8-3]" [r9_nodeport_backend_changed_live]="[RC16FC-07-R8-6]"
   [r9_nodeport_backend_changed_down]="[RC16FC-07-R8-7]"
-  [r9x_extip_port_eq_other_nodeport_live_kept]="[RC16FC-07-R9-1]" [r9x_reject_only_local_vip_serving_nodeport_live_kept]="[RC16FC-07-R9-2]")
+  [r9x_extip_port_eq_other_nodeport_live_kept]="[RC16FC-07-R9-1]" [r9x_reject_only_local_vip_serving_nodeport_live_kept]="[RC16FC-07-R9-2]"
+  [r56_large_first_sync]="[RC16FC-07-R9-6]" [r56_large_readyz]="[RC16FC-07-R9-6]" [r56_large_stop]="[RC16FC-07-R9-6]")
 GUARDS=" r9_restart_no_udp_slice_down r9_service_only_change_live r9_service_emptied_down udp_reject_vip_nodeport_collision udp_disable_reenable_reconciles live_anchor_death_removes agent_fake_runtime_proxy_removes server_stop_runtime_removes rollback_rc16_proxy_off rollback_rc16_proxy_on_after_reboot "
 case_line() { # id PASS|FAIL text; with CASE_INFO set (the superseded r7/r8 semantics) the line is INFO, never counted
   local t="${TAG[$1]:-[parity]}"; [ "${GUARDS/ $1 /}" != "$GUARDS" ] && t="[parity] guard"
@@ -406,6 +407,8 @@ eps() { k get endpointslices -n rkdp -l "kubernetes.io/service-name=$1" -o "json
 for _ in $(seq 1 90); do [ "$(eps rkdp-np)" = np-x ] && [ "$(eps rkdp-ov)" = ov-x ] && [ "$(eps rkdp-dr)" = dr-x ] && [ "$(k get pod np-y -n rkdp -o 'jsonpath={.status.phase}')" = Running ] && break; sleep 2; done
 OVIP=$(k get svc rkdp-ov -n rkdp -o 'jsonpath={.spec.clusterIP}'); DRIP=$(k get svc rkdp-dr -n rkdp -o 'jsonpath={.spec.clusterIP}')
 echo "CASE ipv6_conntrack_gap INFO COVERAGE GAP (not a pass): NOT RUN, IPv4 single-stack venue; the IPv6 cleanup path is owed by worker unit/netns tests (coordinator 2026-12-14)" | tee -a "$O/cases.txt"
+echo "CASE r9_3_v4_cleanup_error_v6_cleaned_info INFO NOT_COVERED [RC16FC-07-R9-3]: the IPv4-only venue can neither inject a v4 conntrack cleanup error nor observe v6 cleanup; owed by worker unit/netns tests" | tee -a "$O/cases.txt"
+echo "CASE r9_6_concentrated_stale_100k_info INFO NOT_COVERED [RC16FC-07-R9-6]: only the mixed 100k profile (r56_large: 10k stale across 200 UDP Services) runs; no concentrated single-Service stale profile in this harness" | tee -a "$O/cases.txt"
 ct_case() {
   local p1 p2 p3 p4 tstart tready tend
   on rkB "command -v conntrack >/dev/null || sudo -n apt-get install -y -q conntrack >/dev/null" || true
