@@ -44,11 +44,25 @@
 //!
 //! Every unit: `Type=simple` (the server has no `sd_notify`, see
 //! `rustkube features`), `Restart=always`, `Delegate=yes` (cgroup v2),
-//! `TasksMax=infinity`, `LimitNOFILE=1048576`, and the `KillMode` the
-//! **binary** reports ([`kill_mode`]): `control-group` until
-//! [`crate::features::RUNTIME_DETACH_ADOPT`], so a stop or crash never
-//! leaves an orphan runtime the next start would refuse; `process` (pods
-//! survive a restart and are adopted) only for a binary that can adopt.
+//! `TasksMax=infinity`, `LimitNOFILE=1048576`, and a `KillMode` per unit
+//! (the summary prints each one):
+//!
+//! * server: the one the **binary** reports ([`kill_mode`]):
+//!   `control-group` until [`crate::features::RUNTIME_DETACH_ADOPT`], so a
+//!   stop or crash never leaves an orphan runtime the next start would
+//!   refuse; `process` (pods survive a restart and are adopted) only for a
+//!   binary that can adopt;
+//! * agent: [`AGENT_KILL_MODE`] `process`: the pods run under the runtime
+//!   unit, and a restarted or upgraded agent adopts them (kubelet restart
+//!   adoption; a new agent negotiates the runtime API version down to an
+//!   older running runtime and refuses what it lacks with `Unsupported`);
+//! * agent runtime: [`AGENT_RT_KILL_MODE`] `control-group`: its main process
+//!   is the anchor, which no new instance can adopt, so a stop is a clean
+//!   full stop. `install-service` therefore never restarts it while it runs
+//!   (A2-13): an unchanged unit is left running, a changed one is written
+//!   and reloaded with "runtime restart pending" (pods restart when the
+//!   operator restarts it, or at reboot).
+//!
 //! Environment such as `HTTPS_PROXY` goes in [`ENV_FILE`] (server) or
 //! [`AGENT_ENV_FILE`] (agent).
 //!
@@ -57,15 +71,18 @@
 //! An HA voter (`disable-agent: true`, no node of its own) and a worker can
 //! share a host ([`may_coexist`]): the agent's units, env file, `/etc`
 //! files ([`AGENT_ETC_DIR`]), data dir, run dir / runtime socket, anchor and
-//! cgroup parent are all distinct from the server's. A server that runs its
-//! own node is refused next to an agent (two kubelets on one host).
+//! cgroup parent are all distinct from the server's. Both roles are read
+//! from systemd and their units' own environment ([`crate::hostroles`]):
+//! a server that runs its own node is refused next to an agent (two
+//! kubelets on one host), so are a routing voter on a VXLAN/auto pod network
+//! (host-gw only) and state roots that are equal, nested or aliases.
 
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::features;
+use crate::{features, hostroles};
 
 /// Where `install.sh` puts the binary.
 pub const DEFAULT_BIN: &str = "/usr/local/bin/rustkube";
@@ -332,15 +349,35 @@ fn header(what: &str) -> String {
     )
 }
 
-fn service_common(kill: &str, detach_adopt: bool) -> String {
-    let why = if detach_adopt {
+/// Why the server unit has [`kill_mode`]`(detach_adopt)`.
+const fn server_kill_why(detach_adopt: bool) -> &'static str {
+    if detach_adopt {
         "this binary detaches on stop and adopts on start (`rustkube features`):\n\
          # a restart or upgrade keeps the pods; `rustkube uninstall` does the full\n\
          # stop (`--stop-runtime-on-exit`)"
     } else {
         "this binary cannot adopt running pods (`rustkube features`): a stop or\n\
          # crash takes the whole runtime down, so no orphan runtime blocks the restart"
-    };
+    }
+}
+
+/// `KillMode` of the agent's runtime unit: its MAIN process is the anchor,
+/// which holds every container's fds and cannot be adopted by a new
+/// instance, so a stop must be a clean full stop (A2-13).
+pub const AGENT_RT_KILL_MODE: &str = "control-group";
+const AGENT_RT_KILL_WHY: &str = "the anchor is this unit's main process and holds every\n\
+     # container's fds; no new instance can adopt them, so a stop is a clean full stop\n\
+     # (anchor and rt; the agent then stops the pods it can no longer manage).\n\
+     # `install-service` never restarts this unit while it runs, so agent restarts and\n\
+     # upgrades keep the pods; restart it (or reboot) to move pods to a new runtime";
+/// `KillMode` of the agent unit: only the agent process is stopped; the pods
+/// run under [`AGENT_RT_UNIT`] and a restarted or upgraded agent adopts them
+/// (kubelet restart adoption, `rk-kubelet` `restart_adopts_running_pods_and_cleans_orphans`).
+pub const AGENT_KILL_MODE: &str = "process";
+const AGENT_KILL_WHY: &str = "only the agent stops; the pods run under rustkube-agent-rt.service\n\
+     # and a restarted or upgraded agent adopts them";
+
+fn service_common(kill: &str, why: &str) -> String {
     format!(
         "Restart=always\n\
          RestartSec=5s\n\
@@ -387,7 +424,7 @@ pub fn render(
                  ExecStart={b} server\n\
                  {}",
                 header(SERVER_UNIT),
-                service_common(kill, detach_adopt)
+                service_common(kill, server_kill_why(detach_adopt))
             ),
         )]),
         Mode::Agent(join) => {
@@ -419,9 +456,7 @@ pub fn render(
                  ExecStart={b} __anchor --socket {AGENT_ANCHOR} -- {b} __rt {rt_args}\n\
                  {}",
                 header(AGENT_RT_UNIT),
-                // The agent's standalone runtime has no adopt path (the
-                // agent stops its pods when rt dies): always control-group.
-                service_common(kill_mode(false), false)
+                service_common(AGENT_RT_KILL_MODE, AGENT_RT_KILL_WHY)
             );
             let agent = format!(
                 "{}\
@@ -440,7 +475,7 @@ pub fn render(
                  ExecStart={b} agent --bootstrap-kubeconfig {BOOTSTRAP_KUBECONFIG} --node-name {node} --client-ca-file {AGENT_CA_FILE} --kubelet-port 0 --data-dir {data} --runtime-socket {AGENT_RUN_DIR}/rt.sock --cgroup-parent {AGENT_CGROUP_PARENT} $RUSTKUBE_AGENT_ARGS\n\
                  {}",
                 header(AGENT_UNIT),
-                service_common(kill, detach_adopt),
+                service_common(AGENT_KILL_MODE, AGENT_KILL_WHY),
                 tf = join.token_file.display(),
             );
             Ok(vec![(AGENT_RT_UNIT, rt), (AGENT_UNIT, agent)])
@@ -607,59 +642,146 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         .unit_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_UNIT_DIR));
-    let other: &[&str] = match mode {
-        Mode::Server => &[AGENT_UNIT, AGENT_RT_UNIT],
-        Mode::Agent(_) => &[SERVER_UNIT],
-    };
-    if let Some(u) = other.iter().find(|u| unit_dir.join(u).exists()) {
-        let disable_agent = server_config().map(|c| c.disable_agent);
-        if let Err(msg) = may_coexist(&mode, u, disable_agent) {
+    // A2-6: the roles systemd has loaded, wherever their unit files live.
+    let roles = match hostroles::query_units()
+        .and_then(|u| hostroles::discover(u, &hostroles::read_file))
+        .and_then(|roles| check_host(&mode, &units, &roles, &hostroles::read_file).map(|()| roles))
+    {
+        Ok(roles) => roles,
+        Err(msg) => {
             drop(writeln!(err, "rustkube: {msg}"));
             return EXIT_REFUSED;
         }
-    }
-    if let Err(e) = install(&a, &mode, &bin, &unit_dir, &units, err) {
-        return fail(err, &e);
-    }
-    summary(out, &a, &mode, &bin, &unit_dir, &units, detach_adopt);
+    };
+    let rt = match install(&a, &mode, &bin, &unit_dir, &units, &roles, err) {
+        Ok(rt) => rt,
+        Err(e) => return fail(err, &e),
+    };
+    let both_roles = match mode {
+        Mode::Server => roles.has_agent(),
+        Mode::Agent(_) => roles.server.is_some(),
+    };
+    summary(
+        out,
+        &a,
+        &mode,
+        &bin,
+        &unit_dir,
+        &units,
+        Outcome { rt, both_roles },
+    );
     0
 }
 
-/// Whether `mode` may be installed next to the other mode's unit `other`
-/// (already installed): only when the server runs no node of its own
-/// (`disable_agent`: `Some(true)` from `config.yaml`, e.g. an HA voter), so
-/// the host has ONE kubelet. Such a server has no runtime (a managed
-/// runtime with `disable-agent` is a config error), no kubelet port, no
-/// CNI, Service proxy, network policy or pod network: every nf_tables
-/// table, CNI attachment, pod route and overlay device on the host is the
-/// agent's, whose kubelet port is ephemeral (`--kubelet-port 0`). The
-/// units, env files, `/etc` files, data dirs, run dirs, runtime sockets,
-/// anchors and cgroup parents of the two modes are disjoint (see the
+/// What the summary reports beyond the units.
+#[derive(Clone, Copy)]
+struct Outcome {
+    rt: RtUnit,
+    both_roles: bool,
+}
+
+/// Whether `mode` (rendered as `units`) may be installed on a host that
+/// runs `roles`: when the other role is present, [`may_coexist`] with both
+/// roles' facts, each read from the unit that runs (or will run) it and that
+/// unit's own environment ([`hostroles`], A2-5): the installed server's unit
+/// and env file, or the server unit about to be written with
+/// [`ENV_FILE`]; the installed agent's unit and env file, or the agent unit
+/// about to be written with [`AGENT_ENV_FILE`].
+///
+/// # Errors
+/// Why not (an unreadable or ambiguous configuration included).
+fn check_host(
+    mode: &Mode,
+    units: &[(&'static str, String)],
+    roles: &hostroles::Roles,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> Result<(), String> {
+    use hostroles::{agent_facts, server_facts, unit_env, unit_settings};
+    let rendered = |name: &str| {
+        units
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, t)| unit_settings(core::slice::from_ref(t)))
+            .ok_or_else(|| format!("no {name} rendered"))
+    };
+    let (server, agent) = match mode {
+        Mode::Agent(_) => {
+            let Some(server) = &roles.server else {
+                return Ok(());
+            };
+            (server.clone(), rendered(AGENT_UNIT)?)
+        }
+        Mode::Server => {
+            if !roles.has_agent() {
+                return Ok(());
+            }
+            let Some(agent) = &roles.agent else {
+                return Err(format!(
+                    "{AGENT_RT_UNIT} is installed without {AGENT_UNIT}: remove it first                      (`rustkube uninstall --role agent`)"
+                ));
+            };
+            (rendered(SERVER_UNIT)?, agent.clone())
+        }
+    };
+    let server = server_facts(&server, &unit_env(&server, read)?)?;
+    let agent = agent_facts(&agent, &unit_env(&agent, read)?)?;
+    may_coexist(&server, &agent)
+}
+
+/// Whether a server and an agent with these facts can share a host
+/// (F-324):
+///
+/// * the server runs no node of its own (`disable-agent: true`, e.g. an HA
+///   voter), so the host has ONE kubelet. Such a server has no runtime (a
+///   managed runtime with `disable-agent` is a config error), no kubelet
+///   port, no CNI, Service proxy or network policy; the agent's kubelet
+///   port is ephemeral (`--kubelet-port 0`);
+/// * a voter that routes worker pod CIDRs ([`hostroles::ServerFacts::route_only`])
+///   and the agent both use the host-gw pod network (A2-3): with host-gw
+///   both reconcile the same proto-82 main-table routes (the voter skips the
+///   worker on its own host), while with vxlan/auto they would fight over
+///   the overlay device's neighbours and the reply-path routes and rule;
+/// * their state roots neither are equal nor hold one another, also through
+///   aliases (A2-2).
+///
+/// Units, env files, `/etc` files, run dirs, runtime sockets, anchors and
+/// cgroup parents of the two roles are disjoint by construction (see the
 /// tests); `rustkube uninstall --role server|agent` removes one of them.
 ///
 /// # Errors
 /// Why not, with what to do.
-pub fn may_coexist(mode: &Mode, other: &str, disable_agent: Option<bool>) -> Result<(), String> {
-    match disable_agent {
-        Some(true) => Ok(()),
-        known => {
-            let what = match mode {
-                Mode::Server => "the server",
-                Mode::Agent(_) => "an agent",
-            };
-            let why = if known.is_none() {
-                format!("{CONFIG_FILE} does not parse")
-            } else {
-                format!("the server runs its own node (no `disable-agent: true` in {CONFIG_FILE})")
-            };
-            Err(format!(
-                "{other} is installed and {why}: {what} can share this host only with a \
-                 server that runs no node (`disable-agent: true`, e.g. an HA voter); set \
-                 that, or run `rustkube uninstall` first (add --keep-data to keep the \
-                 cluster state)"
-            ))
-        }
+pub fn may_coexist(
+    server: &hostroles::ServerFacts,
+    agent: &hostroles::AgentFacts,
+) -> Result<(), String> {
+    if server.runs_node {
+        return Err(format!(
+            "the server runs its own node (no `disable-agent: true` in its configuration): an \
+             agent can share this host only with a server that runs no node (`disable-agent: \
+             true`, e.g. an HA voter); set that, or run `rustkube uninstall` first (add \
+             --keep-data to keep the cluster state). {SERVER_UNIT} and {AGENT_UNIT} would run \
+             two kubelets"
+        ));
     }
+    let agent_overlay = agent
+        .backend
+        .is_some_and(rustkube_server_single::pod_overlay::PodNetworkBackend::uses_overlay);
+    if server.route_only && (server.backend.uses_overlay() || agent_overlay) {
+        let (who, b) = if server.backend.uses_overlay() {
+            ("the server", server.backend)
+        } else {
+            ("the agent", agent.backend.unwrap_or(server.backend))
+        };
+        return Err(format!(
+            "{who} uses pod-network-backend {}: a voter and a worker share a host only on the \
+             host-gw pod network (they would both program this host's VXLAN overlay). Set \
+             `pod-network-backend: host-gw` in the server's configuration and drop any \
+             --pod-network-backend from the agent's RUSTKUBE_AGENT_ARGS ({AGENT_ENV_FILE}); \
+             host-gw needs every node on one L2 segment (directly reachable, no router between)",
+            b.as_str()
+        ));
+    }
+    hostroles::check_disjoint(core::slice::from_ref(&agent.data_dir), &server.state_roots)
 }
 
 /// The agent `--data-dir` of an installed agent unit's text (`None`:
@@ -672,14 +794,32 @@ pub fn installed_agent_data_dir(unit: &str) -> Option<PathBuf> {
     words.next().map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
+/// What [`install`] did with the agent's runtime unit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RtUnit {
+    /// Not an agent install, or the runtime unit was not running: it was
+    /// (re)started with the others.
+    Started,
+    /// Running and its unit is unchanged: left running (pods kept).
+    KeptRunning,
+    /// Running with a changed unit: written and reloaded, NOT restarted.
+    RestartPending,
+}
+
+/// The unit text without comment lines (the header names the version).
+fn unit_body(text: &str) -> Vec<&str> {
+    text.lines().filter(|l| !l.starts_with('#')).collect()
+}
+
 fn install(
     a: &Args,
     mode: &Mode,
     bin: &Path,
     unit_dir: &Path,
     units: &[(&'static str, String)],
+    roles: &hostroles::Roles,
     err: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<RtUnit, String> {
     if !bin.is_file() {
         return Err(format!("{} does not exist", bin.display()));
     }
@@ -694,12 +834,30 @@ fn install(
         if !have_token {
             drop(writeln!(
                 err,
-                "warning: no bootstrap token in {} (set {JOIN_TOKEN_ENV}): only a node that \
-                 already joined can start",
+                "warning: no bootstrap token in {}: only a node that already joined can start",
                 join.token_file.display()
             ));
         }
     }
+    // A2-13: a running agent runtime is never restarted here (its stop
+    // would stop every pod of the node); a changed unit waits for the
+    // operator's restart or the next boot.
+    let rt = roles.unit(AGENT_RT_UNIT).filter(|u| u.active);
+    let rt_state = match (rt, units.iter().find(|(n, _)| *n == AGENT_RT_UNIT)) {
+        (Some(u), Some((_, new))) => {
+            let old = u
+                .fragment
+                .as_deref()
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .unwrap_or_default();
+            if unit_body(&old) == unit_body(new) {
+                RtUnit::KeptRunning
+            } else {
+                RtUnit::RestartPending
+            }
+        }
+        _ => RtUnit::Started,
+    };
     std::fs::create_dir_all(unit_dir).map_err(|e| format!("mkdir {}: {e}", unit_dir.display()))?;
     for (name, text) in units {
         write_atomic(&unit_dir.join(name), text.as_bytes(), 0o644)?;
@@ -711,10 +869,14 @@ fn install(
     systemctl(&enable)?;
     if !a.no_start {
         let mut restart = vec!["restart"];
-        restart.extend(&names);
+        restart.extend(
+            names
+                .iter()
+                .filter(|n| rt_state == RtUnit::Started || **n != AGENT_RT_UNIT),
+        );
         systemctl(&restart)?;
     }
-    Ok(())
+    Ok(rt_state)
 }
 
 /// The agent install's [`AgentJoin`] from the parsed flags (`None`: server).
@@ -985,23 +1147,33 @@ fn summary(
     bin: &Path,
     unit_dir: &Path,
     units: &[(&'static str, String)],
-    detach_adopt: bool,
+    outcome: Outcome,
 ) {
-    for (name, _) in units {
-        drop(writeln!(out, "wrote {}", unit_dir.join(name).display()));
+    for (name, text) in units {
+        // A2-13: each unit's own KillMode, as written.
+        let kill = text
+            .lines()
+            .find_map(|l| l.strip_prefix("KillMode="))
+            .unwrap_or("?");
+        let state = match (a.no_start, *name == AGENT_RT_UNIT, outcome.rt) {
+            (true, ..) => "enabled",
+            (false, true, RtUnit::KeptRunning) => "enabled, left running (unchanged; pods kept)",
+            (false, true, RtUnit::RestartPending) => "enabled, left running (changed: see below)",
+            _ => "enabled and (re)started",
+        };
+        drop(writeln!(
+            out,
+            "wrote {} (KillMode={kill}): {state}",
+            unit_dir.join(name).display()
+        ));
     }
-    let names: Vec<&str> = units.iter().map(|(n, _)| *n).collect();
-    let verb = if a.no_start {
-        "enabled"
-    } else {
-        "enabled and (re)started"
-    };
-    drop(writeln!(
-        out,
-        "{verb} {} (KillMode={})",
-        names.join(" "),
-        kill_mode(detach_adopt)
-    ));
+    if outcome.rt == RtUnit::RestartPending && !a.no_start {
+        drop(writeln!(
+            out,
+            "runtime restart pending: pods on this node restart when {AGENT_RT_UNIT} is \
+             restarted (or at reboot)"
+        ));
+    }
     if bin != Path::new(DEFAULT_BIN) {
         drop(writeln!(
             out,
@@ -1038,8 +1210,7 @@ fn summary(
             ));
         }
     }
-    let both = unit_dir.join(SERVER_UNIT).exists() && unit_dir.join(AGENT_UNIT).exists();
-    let role = match (both, mode) {
+    let role = match (outcome.both_roles, mode) {
         (false, _) => "",
         (true, Mode::Server) => " --role server",
         (true, Mode::Agent(_)) => " --role agent",
@@ -1067,6 +1238,8 @@ fn fail(err: &mut dyn Write, msg: &str) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use rustkube_server_single::pod_overlay::PodNetworkBackend;
+
     use super::*;
 
     fn server_unit(detach_adopt: bool) -> String {
@@ -1241,9 +1414,19 @@ mod tests {
         for unit in [rt, agent] {
             assert!(!unit.contains("--bootstrap-token"), "{unit}");
             assert!(!unit.contains("--join"), "{unit}");
-            assert!(lines(unit).contains(&"KillMode=control-group"), "{unit}");
             assert!(lines(unit).contains(&"Delegate=yes"), "{unit}");
+            assert_eq!(
+                lines(unit)
+                    .iter()
+                    .filter(|l| l.starts_with("KillMode="))
+                    .count(),
+                1
+            );
         }
+        // A2-13: the runtime (anchor = main process) is a clean full stop;
+        // the agent alone is stopped and its successor adopts the pods.
+        assert!(lines(rt).contains(&"KillMode=control-group"), "{rt}");
+        assert!(lines(agent).contains(&"KillMode=process"), "{agent}");
         // The kubeconfig the agent reads: the server, the CA FILE and a
         // tokenFile; never an inline token.
         let kc = bootstrap_kubeconfig(&j).unwrap();
@@ -1573,6 +1756,195 @@ mod tests {
         );
     }
 
+    /// A2-3: a routing voter and a worker share a host only on host-gw;
+    /// the refusal names the fix and host-gw's L2 requirement.
+    #[test]
+    fn colocation_needs_the_host_gw_pod_network() {
+        let voter = hostroles::ServerFacts {
+            data_dir: PathBuf::from("/var/lib/rustkube"),
+            state_roots: vec![PathBuf::from("/var/lib/rustkube")],
+            runs_node: false,
+            route_only: true,
+            backend: PodNetworkBackend::HostGw,
+        };
+        let worker = hostroles::AgentFacts {
+            data_dir: PathBuf::from(AGENT_DATA_DIR),
+            env_files: Vec::new(),
+            args: Vec::new(),
+            backend: None,
+        };
+        may_coexist(&voter, &worker).unwrap();
+        for (server, agent) in [
+            (PodNetworkBackend::Vxlan, None),
+            (PodNetworkBackend::Auto, None),
+            (PodNetworkBackend::HostGw, Some(PodNetworkBackend::Vxlan)),
+            (PodNetworkBackend::HostGw, Some(PodNetworkBackend::Auto)),
+        ] {
+            let s = hostroles::ServerFacts {
+                backend: server,
+                ..voter.clone()
+            };
+            let a = hostroles::AgentFacts {
+                backend: agent,
+                ..worker.clone()
+            };
+            let e = may_coexist(&s, &a).unwrap_err();
+            assert!(
+                e.contains("pod-network-backend: host-gw") && e.contains("one L2 segment"),
+                "{e}"
+            );
+        }
+        // An explicit host-gw agent is fine; so is a voter that routes no
+        // pods (its overlay setting is never programmed on this host).
+        let a = hostroles::AgentFacts {
+            backend: Some(PodNetworkBackend::HostGw),
+            ..worker.clone()
+        };
+        may_coexist(&voter, &a).unwrap();
+        let quiet = hostroles::ServerFacts {
+            route_only: false,
+            backend: PodNetworkBackend::Vxlan,
+            ..voter.clone()
+        };
+        may_coexist(&quiet, &worker).unwrap();
+        // A2-2: equal, nested and default-swapped roots are refused.
+        for (srv, agt) in [
+            ("/srv/rk", "/srv/rk"),
+            ("/srv/rk", "/srv/rk/worker"),
+            ("/srv/rk/voter", "/srv/rk"),
+            (AGENT_DATA_DIR, AGENT_DATA_DIR),
+        ] {
+            let s = hostroles::ServerFacts {
+                data_dir: PathBuf::from(srv),
+                state_roots: vec![PathBuf::from(srv)],
+                ..voter.clone()
+            };
+            let a = hostroles::AgentFacts {
+                data_dir: PathBuf::from(agt),
+                ..worker.clone()
+            };
+            let e = may_coexist(&s, &a).unwrap_err();
+            assert!(e.contains("one holds the other"), "{srv} {agt}: {e}");
+        }
+    }
+
+    /// Both install orders resolve the OTHER role from its unit and the
+    /// role being installed from the unit about to be written, each with
+    /// its own environment (A2-5): an agent next to a node-running server
+    /// is refused, and a server whose unit env selects a node-running config
+    /// is refused next to an agent, whatever this process's environment.
+    #[test]
+    fn both_install_orders_check_the_effective_configs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let write = |name: &str, text: String| {
+            let p = t.join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let voter = write(
+            "voter.yaml",
+            format!(
+                "disable-agent: true\nenable-agent-join: true\ndata-dir: {}\n",
+                t.join("voter").display()
+            ),
+        );
+        let node = write(
+            "node.yaml",
+            format!(
+                "single-node: true\ndata-dir: {}\n",
+                t.join("node").display()
+            ),
+        );
+        let swapped = write(
+            "swapped.yaml",
+            format!("disable-agent: true\ndata-dir: {AGENT_DATA_DIR}\n"),
+        );
+        let vxlan = write(
+            "vxlan.yaml",
+            "disable-agent: true\nenable-agent-join: true\npod-network-backend: vxlan\n".to_owned(),
+        );
+        let bin = Path::new(DEFAULT_BIN);
+        let agent_mode = Mode::Agent(join("https://10.0.0.5:6443"));
+        let agent_units = render(&agent_mode, bin, true).unwrap();
+        let server_units = render(&Mode::Server, bin, true).unwrap();
+        // Agent install next to an installed server (its unit names the config).
+        for (config, ok) in [
+            (&voter, true),
+            (&node, false),
+            (&swapped, false),
+            (&vxlan, false),
+        ] {
+            let roles = hostroles::Roles {
+                server: Some(hostroles::unit_settings(&[format!(
+                    "[Service]\nExecStart={DEFAULT_BIN} server --config {}\n",
+                    config.display()
+                )])),
+                ..hostroles::Roles::default()
+            };
+            let r = check_host(&agent_mode, &agent_units, &roles, &|p: &Path| {
+                if p == Path::new(AGENT_ENV_FILE) {
+                    Err(std::io::ErrorKind::NotFound.into())
+                } else {
+                    std::fs::read_to_string(p)
+                }
+            });
+            assert_eq!(r.is_ok(), ok, "{}: {r:?}", config.display());
+        }
+        // Server install next to an installed agent: the config comes from
+        // the server unit's env file, not from this process.
+        let installed_agent = hostroles::Roles {
+            agent: Some(hostroles::unit_settings(core::slice::from_ref(
+                &agent_units[1].1,
+            ))),
+            agent_rt: true,
+            ..hostroles::Roles::default()
+        };
+        for (config, ok) in [(&voter, true), (&node, false), (&vxlan, false)] {
+            let env = format!("RUSTKUBE_CONFIG={}\n", config.display());
+            let r = check_host(
+                &Mode::Server,
+                &server_units,
+                &installed_agent,
+                &|p: &Path| {
+                    if p == Path::new(ENV_FILE) {
+                        Ok(env.clone())
+                    } else if p == Path::new(AGENT_ENV_FILE) {
+                        Err(std::io::ErrorKind::NotFound.into())
+                    } else {
+                        std::fs::read_to_string(p)
+                    }
+                },
+            );
+            assert_eq!(r.is_ok(), ok, "{}: {r:?}", config.display());
+        }
+        // An unreadable server env file is refused, never defaulted.
+        let r = check_host(
+            &Mode::Server,
+            &server_units,
+            &installed_agent,
+            &|p: &Path| {
+                if p == Path::new(ENV_FILE) {
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Err(std::io::ErrorKind::NotFound.into())
+                }
+            },
+        );
+        assert!(r.unwrap_err().contains(ENV_FILE));
+        // A runtime unit without its agent unit is refused too.
+        let rt_only = hostroles::Roles {
+            agent_rt: true,
+            ..hostroles::Roles::default()
+        };
+        assert!(
+            check_host(&Mode::Server, &server_units, &rt_only, &|_: &Path| Err(
+                std::io::ErrorKind::NotFound.into()
+            ))
+            .is_err()
+        );
+    }
+
     /// A custom agent `--data-dir` reaches the runtime unit too (its log
     /// and volume roots), never the default path.
     #[test]
@@ -1680,15 +2052,31 @@ mod tests {
         assert!(rt.contains(&format!("--run-dir {AGENT_RUN_DIR} ")), "{rt}");
         assert_eq!(socket, &Path::new(AGENT_RUN_DIR).join("rt.sock"));
         assert!(rt.contains(&format!("--cgroup-parent {}\n", cgroup_parent.display())));
-        // Policy: only next to a server that runs no node of its own.
-        let agent = Mode::Agent(j);
-        assert!(may_coexist(&agent, SERVER_UNIT, Some(true)).is_ok());
-        assert!(may_coexist(&Mode::Server, AGENT_UNIT, Some(true)).is_ok());
-        for known in [Some(false), None] {
-            let e = may_coexist(&agent, SERVER_UNIT, known).unwrap_err();
-            assert!(e.contains("disable-agent: true"), "{e}");
-            assert!(may_coexist(&Mode::Server, AGENT_UNIT, known).is_err());
-        }
+        // Policy: only next to a server that runs no node of its own, on
+        // host-gw when the voter routes pods, with disjoint state roots.
+        let voter = hostroles::ServerFacts {
+            data_dir: PathBuf::from(server::DEFAULT_DATA_DIR),
+            state_roots: vec![PathBuf::from(server::DEFAULT_DATA_DIR)],
+            runs_node: false,
+            route_only: true,
+            backend: PodNetworkBackend::HostGw,
+        };
+        let worker = hostroles::AgentFacts {
+            data_dir: cfg.data_dir.clone(),
+            env_files: vec![PathBuf::from(AGENT_ENV_FILE)],
+            args: argv,
+            backend: None,
+        };
+        may_coexist(&voter, &worker).unwrap();
+        let e = may_coexist(
+            &hostroles::ServerFacts {
+                runs_node: true,
+                ..voter.clone()
+            },
+            &worker,
+        )
+        .unwrap_err();
+        assert!(e.contains("disable-agent: true"), "{e}");
     }
 
     #[test]
