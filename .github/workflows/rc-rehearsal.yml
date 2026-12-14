@@ -162,3 +162,55 @@ jobs:
             out/i915-plugin.log
             out/i915-seen.log
           retention-days: 14
+  agent-leg:
+    # F-322: uninstall on a WORKER installed via the systemd units (custom --data-dir + --cni-bin-dir in
+    # RUSTKUBE_AGENT_ARGS of /etc/rustkube/rustkube.env), two booted nspawn nodes on one runner.
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-rehearsal-bin-${{ github.sha }}
+          path: dl
+      - name: Stage RC bytes + multicall aliases
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/b1"; install -m 0755 dl/rustkube "$RUNNER_TEMP/b1/"
+          (cd "$RUNNER_TEMP/b1" && sha256sum rustkube > SHA256SUMS && cat SHA256SUMS)
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$RUNNER_TEMP/b1/$a"; done
+      - name: CPU_PREFLIGHT (runner root)
+        run: grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo tee /sys/fs/cgroup/cgroup.subtree_control
+      - name: Boot the two nspawn nodes (rkA server, rkB worker)
+        working-directory: wf
+        run: sudo env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
+      - name: CPU preflight (each node root)
+        run: |
+          set +e -uo pipefail
+          bad=0
+          for n in rkA rkB; do
+            s="ssh -o BatchMode=yes -o ConnectTimeout=10 $n"
+            $s "grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo -n tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null"
+            $s "grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control" && echo "$n cpu ok" || { echo "$n cpu MISSING"; bad=1; }
+          done
+          [ "$bad" = 0 ] && echo VENUE_OK || { echo VENUE_BROKEN; exit 1; }
+      - name: Worker uninstall (agent leg)
+        run: |
+          set +e -uo pipefail
+          set -a; . wf/.github/rc-rehearsal/params.env; set +a
+          bash wf/.github/rc-rehearsal/agent-leg.sh "$RUNNER_TEMP/b1" "$PWD/out"
+          rc=$?
+          { echo "### agent-leg rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rk-rehearsal-agent-out
+          path: |
+            out
+            !out/.b1.tgz
+            !out/.admin.kubeconfig
+          retention-days: 14
