@@ -30,10 +30,11 @@
 #                       approved after expiry are retried (controller re-reads in the audit log), a pending request
 #                       deleted mid-retry sees no further controller requests or log lines.
 # r9 cases (audit2 CHANGES REQUIRED on r8), on the same nv server:
-#   nv_r9_csr_malformed_*_rejected  a NEW request whose postalCode and/or OU is malformed (bad NumericString /
-#                       PrintableString / IA5String chars, control bytes, invalid UTF-8, odd BMPString, over the RFC 5280
-#                       upper bound, 4 KiB, BOOLEAN) is refused at create with a 4xx and never signed; every response
-#                       is in evidence.txt.
+#   nv_r9_csr_malformed_*_match_go  MATCH GO per shape (coordinator 2026-12-14): a postalCode/OU value Go's
+#                       x509.ParseCertificateRequest rejects (bad NumericString / PrintableString / IA5String chars,
+#                       control bytes in PrintableString, invalid UTF-8, odd BMPString) -> 4xx at create, never signed;
+#                       one Go accepts (control bytes in UTF8String, over the RFC 5280 bound, 4 KiB, BOOLEAN) -> created,
+#                       signed, issued subject = Go's signer bytes. Every response + issued subject in evidence.txt.
 #   nv_r9_vap_bigcrd_controller_responsive  a policy on a 6000-property CRD (5000 spec + 1000 status) type checks
 #                       while a clean policy still gets its status within 10 s and /readyz stays 200 under 2 s.
 # Cases that cannot be shown on a release binary are INFO with the reason.
@@ -486,18 +487,24 @@ admin_creds() { # kubeconfig dir -> dir/{ca,crt,key}.pem, echoes the server URL
   kubectl --kubeconfig "$1" config view --raw --minify -o 'jsonpath={.users[0].user.client-certificate-data}' | base64 -d >"$2/crt.pem"
   kubectl --kubeconfig "$1" config view --raw --minify -o 'jsonpath={.users[0].user.client-key-data}' | base64 -d >"$2/key.pem"
   kubectl --kubeconfig "$1" config view --minify -o 'jsonpath={.clusters[0].cluster.server}'; }
-csr_r9_malformed() { # prefix: a new CSR whose postalCode / OU is malformed is refused at create (4xx), never signed
+csr_r9_malformed() { # prefix: MATCH GO (coordinator 2026-12-14), per shape: a subject Go's x509.ParseCertificateRequest
+  # rejects -> 4xx at create, never signed; a subject Go accepts -> created, signed, and the issued subject is the bytes
+  # Go's signer writes (pkix.Name.ToRDNSequence order postalCode, OU, CN; PrintableString when every byte is printable
+  # (no '*'/'&'), else UTF8String; non-string values dropped by FillFromRDNSequence).
   local P=$1 d=$R/$1/csr9 SRVU; mkdir -p "$d"; SRVU=$(admin_creds "$KC" "$d")
   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$d/k.pem" 2>/dev/null
   local A41 A65 A4K; A41=$(printf '41%.0s' $(seq 1 41)); A65=$(printf '41%.0s' $(seq 1 65)); A4K=$(printf '41%.0s' $(seq 1 4096))
-  # shape -> tag:value-hex. Go x509.ParseCertificateRequest refuses: numeric_letters, printable_bad_char,
-  # printable_control, utf8_invalid, bmp_odd_len, ia5_nonascii. Go accepts (as of v1.37.3): utf8_control,
-  # overlong_ub (over the RFC 5280 upper bound: postalCode 40, OU 64), overlong_4k; Go skips: wrong_type_boolean.
+  # shape -> tag:value-hex. Go (encoding/asn1 in ParseCertificateRequest) REJECTS: numeric_letters, printable_bad_char,
+  # printable_control, utf8_invalid, bmp_odd_len, ia5_nonascii. Go ACCEPTS: utf8_control, overlong_ub (over the RFC 5280
+  # upper bound: postalCode 40, OU 64), overlong_4k, wrong_type_boolean (accepted, then dropped from the signed subject).
   local -A SHAPE=([numeric_letters]=12:3738613031 [printable_bad_char]=13:6f75402a78 [printable_control]=13:6162010763
     [utf8_control]=0c:6162001b6364 [utf8_invalid]=0c:fffe41 [bmp_odd_len]=1e:004100 [ia5_nonascii]=16:618062
     [overlong_4k]=0c:$A4K [wrong_type_boolean]=01:ff)
+  # what Go's signer writes for an accepted value ("-" = attribute dropped)
+  local -A SIGNED=([utf8_control]=0c:6162001b6364 [overlong_4k]=13:$A4K [wrong_type_boolean]=-)
+  local -A GOREJ=([numeric_letters]=1 [printable_bad_char]=1 [printable_control]=1 [utf8_invalid]=1 [bmp_odd_len]=1 [ia5_nonascii]=1)
   local names=(numeric_letters printable_bad_char printable_control utf8_control utf8_invalid bmp_odd_len ia5_nonascii overlong_ub overlong_4k wrong_type_boolean)
-  try_subject() { # label subject-hex -> echoes "<code>[,SIGNED]"
+  try_subject() { # label subject-hex expected-signed-subject-hex|"" -> echoes "<code>[,SIGNED[,BYTES_GO|,BYTES_DIFF]]"
     local lab=$1 n; n=rk9-bad-$(echo "$1" | tr '_A-Z' '-a-z' | cut -c1-50)
     py mkcsr "$d/k.pem" "$2" "$d/$lab.csr" 2>>"$O/proof.log" || { echo "mkcsr-failed"; return; }
     python3 -Ic 'import json,sys,base64; print(json.dumps({"apiVersion":"certificates.k8s.io/v1","kind":"CertificateSigningRequest","metadata":{"name":sys.argv[1]},"spec":{"request":base64.b64encode(open(sys.argv[2],"rb").read()).decode(),"signerName":"kubernetes.io/kube-apiserver-client","usages":["client auth","digital signature"]}}))' "$n" "$d/$lab.csr" >"$d/$lab.json"
@@ -505,28 +512,53 @@ csr_r9_malformed() { # prefix: a new CSR whose postalCode / OU is malformed is r
       -H 'Content-Type: application/json' --data-binary @"$d/$lab.json" "$SRVU/apis/certificates.k8s.io/v1/certificatesigningrequests" 2>>"$O/proof.log")
     { echo "subject $2" | cut -c1-200; echo "HTTP $code: $(head -c 400 "$d/$lab.resp")"; } | ev "$P r9 malformed $lab"
     if [ "${code:0:1}" = 2 ]; then
-      k certificate approve "$n" >>"$O/proof.log" 2>&1; local t0=$SECONDS gc=
+      k certificate approve "$n" >>"$O/proof.log" 2>&1; local t0=$SECONDS gc='' got='' m=''
       while [ $((SECONDS - t0)) -lt 15 ]; do gc=$(k get csr "$n" -o 'jsonpath={.status.certificate}' 2>/dev/null); [ -n "$gc" ] && break; sleep 1; done
-      echo "$code${gc:+,SIGNED}"
+      if [ -n "$gc" ] && [ -n "$3" ]; then
+        base64 -d <<<"$gc" >"$d/$lab.crt" 2>/dev/null
+        got=$(py inspect "$d/$lab.crt" 2>/dev/null | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["subject_hex"])' 2>/dev/null)
+        m=$(python3 -I - "$got" "$3" <<'PY'
+import sys
+def inner(h):
+    b = bytes.fromhex(h or "")
+    if len(b) < 2: return b
+    n = b[1]; o = 2
+    if n & 0x80: k = n & 0x7f; n = int.from_bytes(b[2:2 + k], "big"); o = 2 + k
+    return b[o:o + n]
+g, e = sys.argv[1], sys.argv[2]
+print("BYTES_GO" if g and (g == e or inner(g) == inner(e)) else "BYTES_DIFF")
+PY
+)
+        echo "subject issued $got expected $3 -> $m" | cut -c1-600 | ev "$P r9 malformed $lab issued subject"
+      fi
+      echo "$code${gc:+,SIGNED}${m:+,$m}"
     else echo "$code"; fi; }
-  local attr res out lab sh v code bad
+  # verdict for one shape set: rejected-by-Go -> 4xx; accepted-by-Go -> 2xx,SIGNED,BYTES_GO
+  judge() { # <go-rejects 0|1> <code>
+    if [ "$1" = 1 ]; then [[ "$2" == 4?? ]]; else [[ "$2" == 2??,SIGNED,BYTES_GO ]]; fi; }
+  local attr res out lab sh v code bad rej sv exp
   for attr in postalCode OU; do
     res=PASS; out=(); bad=0
     for sh in "${names[@]}"; do
-      if [ "$sh" = overlong_ub ]; then v=0c:$([ "$attr" = OU ] && echo "$A65" || echo "$A41"); else v=${SHAPE[$sh]}; fi
-      lab=${attr}_$sh; code=$(try_subject "$lab" "$(py name CN:13:616c696365 "$attr:$v")")
-      out+=("$sh=$code"); case "$code" in 4??) ;; *) res=FAIL; bad=$((bad + 1));; esac
+      if [ "$sh" = overlong_ub ]; then v=0c:$([ "$attr" = OU ] && echo "$A65" || echo "$A41"); sv=13:${v#0c:}; else v=${SHAPE[$sh]}; sv=${SIGNED[$sh]:-}; fi
+      rej=${GOREJ[$sh]:-0}; exp=""
+      if [ "$rej" = 0 ]; then if [ "$sv" = - ]; then exp=$(py name CN:13:616c696365); else exp=$(py name "$attr:$sv" CN:13:616c696365); fi; fi
+      lab=${attr}_$sh; code=$(try_subject "$lab" "$(py name CN:13:616c696365 "$attr:$v")" "$exp")
+      out+=("$sh(go:$([ "$rej" = 1 ] && echo reject || echo accept))=$code"); judge "$rej" "$code" || { res=FAIL; bad=$((bad + 1)); }
     done
-    case_line "${P}_r9_csr_malformed_${attr,,}_rejected" "$res" "$( [ "$res" = FAIL ] && echo "$bad/${#names[@]} shapes not refused: ")${out[*]}"
+    case_line "${P}_r9_csr_malformed_${attr,,}_match_go" "$res" "$( [ "$res" = FAIL ] && echo "$bad/${#names[@]} shapes differ from Go: ")${out[*]}"
   done
-  # both attributes malformed in one subject
+  # both attributes in one subject (Go rejects the request if either value is rejected)
   res=PASS; out=()
   for sh in numeric_letters:printable_bad_char printable_control:utf8_invalid utf8_control:overlong_4k bmp_odd_len:wrong_type_boolean; do
-    local pv=${SHAPE[${sh%%:*}]} ov=${SHAPE[${sh#*:}]}
-    code=$(try_subject "both_${sh/:/_}" "$(py name CN:13:616c696365 "postalCode:$pv" "OU:$ov")")
-    out+=("postalCode=${sh%%:*}+OU=${sh#*:}=$code"); case "$code" in 4??) ;; *) res=FAIL;; esac
+    local p1=${sh%%:*} o1=${sh#*:} pv ov
+    pv=${SHAPE[$p1]}; ov=${SHAPE[$o1]}
+    rej=$(( ${GOREJ[$p1]:-0} | ${GOREJ[$o1]:-0} )); exp=""
+    if [ "$rej" = 0 ]; then local parts=(); [ "${SIGNED[$p1]}" != - ] && parts+=("postalCode:${SIGNED[$p1]}"); [ "${SIGNED[$o1]}" != - ] && parts+=("OU:${SIGNED[$o1]}"); exp=$(py name "${parts[@]}" CN:13:616c696365); fi
+    code=$(try_subject "both_${sh/:/_}" "$(py name CN:13:616c696365 "postalCode:$pv" "OU:$ov")" "$exp")
+    out+=("postalCode=$p1+OU=$o1(go:$([ "$rej" = 1 ] && echo reject || echo accept))=$code"); judge "$rej" "$code" || res=FAIL
   done
-  case_line "${P}_r9_csr_malformed_postalcode_and_ou_rejected" "$res" "${out[*]}"
+  case_line "${P}_r9_csr_malformed_postalcode_and_ou_match_go" "$res" "${out[*]}"
 }
 
 vap_obs_ms() { # name timeout_s -> ms until observedGeneration == generation (echo "ms" or "timeout")
@@ -632,7 +664,7 @@ else
   log "nv server never ready"; tail -40 "$O/nv-rk.log" >&2
   for c in vap_typecheck_builtin_warning vap_typecheck_crd_warning vap_typecheck_message_expression_warning vap_typecheck_clean_empty \
     vap_typecheck_unresolved_empty vap_recheck_once_per_generation csr_numeric_mapped_ip_issued csr_raw_go_subject_issued \
-    r9_csr_malformed_postalcode_rejected r9_csr_malformed_ou_rejected r9_csr_malformed_postalcode_and_ou_rejected r9_vap_bigcrd_controller_responsive; do
+    r9_csr_malformed_postalcode_match_go r9_csr_malformed_ou_match_go r9_csr_malformed_postalcode_and_ou_match_go r9_vap_bigcrd_controller_responsive; do
     case_line "nv_$c" FAIL "harness: nv server never ready"; done
 fi
 kill -TERM "$NV_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$NV_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$NV_PID" 2>/dev/null; wait "$NV_PID" 2>/dev/null
