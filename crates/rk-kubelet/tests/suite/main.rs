@@ -50,6 +50,7 @@ mod stale_status;
 mod stale_status_r2;
 mod stale_status_r3;
 mod start_backoff;
+mod terminating_readiness;
 mod termination;
 mod volume_expansion;
 mod volumes;
