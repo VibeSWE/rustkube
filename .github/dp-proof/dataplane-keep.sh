@@ -49,7 +49,9 @@ KC=/var/lib/rk-two-node/rk2n-$RID-server/server-data/admin.kubeconfig
 on rkA "printf '#!/bin/sh\nexec $K --kubeconfig $KC --request-timeout=15s \"\$@\"\n' | sudo -n tee $T/k >/dev/null; sudo -n chmod 0755 $T/k"
 k() { on rkA "sudo -n $T/k $(printf '%q ' "$@")"; }
 ka() { on rkA "sudo -n $T/k apply -f -" >/dev/null; }
-helper() { local n=rkA; [ "$2" = agent ] && n=rkB; on "$n" "sudo -n python3 $T/node_helper.py $T $RID $2 $1 $(printf '%q ' "${@:3}")"; }
+helper() { # op role [args]  (printf %q with no args would emit '' = an empty argument)
+  local n=rkA x=""; [ "$2" = agent ] && n=rkB; [ $# -gt 2 ] && x=$(printf '%q ' "${@:3}")
+  on "$n" "sudo -n python3 $T/node_helper.py $T $RID $2 $1 $x"; }
 CP=rk2n-$RID-cp; WK=rk2n-$RID-wk
 node_of() { [ "$1" = server ] && echo rkA || echo rkB; }
 handle() { on "$1" "sudo -n nft -a list table inet rustkube_proxy 2>/dev/null | head -1" | grep -oE 'handle [0-9]+' || true; }
