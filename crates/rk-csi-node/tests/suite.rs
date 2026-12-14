@@ -199,7 +199,14 @@ async fn initial_scan_registers_preexisting_sockets_and_ignores_non_sockets() {
     std::fs::write(e.reg_dir.join("README"), b"x").unwrap();
 
     let registry = CsiPluginRegistry::new();
+    assert!(!registry.initial_scan_complete());
     let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone()).spawn();
+    // The initial-scan fence opens only once every pre-existing socket had
+    // its handshake: the registry lists the live driver by then.
+    tokio::time::timeout(T, registry.wait_initial_scan())
+        .await
+        .expect("initial scan completes");
+    assert_eq!(registry.names(), ["a.csi"]);
     assert!(registry.wait_for_driver("a.csi", T).await.is_some());
     assert!(
         registrar
