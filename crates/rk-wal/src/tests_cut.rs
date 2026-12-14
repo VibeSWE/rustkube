@@ -4,7 +4,9 @@
 //! fresh and recycled slots (audits R4-A1, R5-A1), damage to the final frame alone (now
 //! truncated), and interrupted slot transitions (audits R4-A3, R5-A3).
 
-use crate::engine::WalEngine;
+use core::ops::ControlFlow;
+
+use crate::engine::{EngineOptions, WalEngine};
 use crate::error::{WalErrorKind, err};
 use crate::frame::{
     BLOCK, BatchBuf, FRAME_HEADER_LEN, HeaderState, SECTOR, WalRecordKind, classify_segment_header,
@@ -622,23 +624,79 @@ fn assert_log<S: BlockStore>(eng: &mut WalEngine<S>, from: u64, to: u64, len: us
     );
 }
 
-/// Opens `store` at `floor` under `policy`; the log must be `from..=to`, take the next
-/// append, and replay `from..=to + 1` after another open.
+/// Opens `store` at `floor` under `policy`: through [`WalEngine::open_checked`] with a
+/// validator that accepts every record (`checked`, the server's path, whose header clearing is
+/// its own call), or through [`WalEngine::open`].
+fn open_at<S: BlockStore>(
+    store: S,
+    policy: ChainBreakPolicy,
+    floor: u64,
+    checked: bool,
+) -> crate::Result<WalEngine<S>> {
+    if !checked {
+        return reopen_at(store, policy, floor);
+    }
+    let opts = EngineOptions {
+        chain_break: policy,
+        compacted_index: floor,
+    };
+    WalEngine::open_checked(store, opts, |_| ControlFlow::Continue(()))
+        .map(|eng| eng.expect("a validator that accepts every record never aborts the open"))
+}
+
+/// Audit RC16FA-01-R7-A1: the server's open aborted by its validator (on the first record)
+/// returns `Ok(None)` with not one byte written, even when block 0 of a slot is dirty and
+/// would be cleared by a completed open.
+fn assert_abort_writes_nothing(
+    store: &mut MemStore,
+    policy: ChainBreakPolicy,
+    floor: u64,
+    what: &str,
+) {
+    let (writes, images) = (store.writes(), store.images().to_vec());
+    let opts = EngineOptions {
+        chain_break: policy,
+        compacted_index: floor,
+    };
+    match WalEngine::open_checked(&mut *store, opts, |_| ControlFlow::Break(())) {
+        Ok(None) => {}
+        Ok(Some(_)) => panic!("{what}: the validator did not abort the open"),
+        Err(e) => panic!("{what}: aborted open: {e}"),
+    }
+    assert_eq!(
+        store.writes(),
+        writes,
+        "{what}: writes on a validator abort"
+    );
+    assert!(
+        store.images() == images.as_slice(),
+        "{what}: bytes changed on a validator abort"
+    );
+}
+
+/// Opens `store` at `floor` under `policy` (see [`open_at`]); the log must be `from..=to`,
+/// take the next append, and replay `from..=to + 1` after another open.
 fn assert_continues(
     mut store: MemStore,
     policy: ChainBreakPolicy,
+    checked: bool,
     floor: u64,
     from: u64,
     to: u64,
     what: &str,
 ) {
-    let mut eng =
-        reopen_at(&mut store, policy, floor).unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
+    let mut eng = open_at(&mut store, policy, floor, checked)
+        .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
     assert_log(&mut eng, from, to, 100, what);
-    commit_n(&mut eng, to + 1, 1, 100);
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, &rec(to + 1, 100)));
+    let info = eng
+        .commit(&b)
+        .unwrap_or_else(|e| panic!("{what}: append {}: {e}", to + 1));
+    assert_eq!(info.first_index, to + 1, "{what}");
     drop(eng);
-    let mut eng =
-        reopen_at(store, policy, floor).unwrap_or_else(|e| panic!("{what}: second reopen: {e}"));
+    let mut eng = open_at(store, policy, floor, checked)
+        .unwrap_or_else(|e| panic!("{what}: second reopen: {e}"));
     assert_log(&mut eng, from, to + 1, 100, what);
 }
 
@@ -664,15 +722,17 @@ fn transition<S: BlockStore>(eng: &mut WalEngine<S>, idle: bool, next: u64) -> b
 /// every pair of offsets, both policies, idle and synchronous. Without the header-block
 /// invariant a reactivation cut after the 4 magic bytes completes the old epoch-1 header left
 /// at bytes `r..52`, over a cleared body: the chain breaks below the floor. Every pair must
-/// keep `4..=6` bit-for-bit at floor 3, take record 7 and replay it after another open.
+/// keep `4..=6` bit-for-bit at floor 3, take record 7 and replay it after another open,
+/// through [`WalEngine::open`] and the server's [`WalEngine::open_checked`] (audit R7-A1),
+/// and a validator abort of the latter over either dirty header block writes nothing.
 #[test]
 fn r7_retirement_then_reactivation_cuts_keep_every_acked_record() {
-    for policy in [REFUSE, HA] {
+    for (policy, checked) in [(REFUSE, false), (REFUSE, true), (HA, false), (HA, true)] {
         for idle in [true, false] {
             for r in 0..=HEADER_BYTES {
                 for a in 0..HEADER_BYTES {
                     let what = format!(
-                        "{policy:?}, idle {idle}, retirement cut {r}, reactivation cut {a}"
+                        "{policy:?}, checked {checked}, idle {idle}, retirement cut {r}, reactivation cut {a}"
                     );
                     let mut eng = compacted_pair();
                     eng.store_mut().target = Some(Target {
@@ -681,8 +741,11 @@ fn r7_retirement_then_reactivation_cuts_keep_every_acked_record() {
                         landed: r,
                     });
                     assert!(!transition(&mut eng, idle, 7), "{what}: retirement cut");
-                    let store = eng.into_store().inner;
-                    let mut eng = reopen_at(CutStore::new(store), policy, 3)
+                    let mut store = eng.into_store().inner;
+                    if checked {
+                        assert_abort_writes_nothing(&mut store, policy, 3, &what);
+                    }
+                    let mut eng = open_at(CutStore::new(store), policy, 3, checked)
                         .unwrap_or_else(|e| panic!("{what}: first reopen: {e}"));
                     assert_log(&mut eng, 4, 6, 100, &what);
                     eng.store_mut().target = Some(Target {
@@ -694,7 +757,11 @@ fn r7_retirement_then_reactivation_cuts_keep_every_acked_record() {
                         assert!(transition(&mut eng, true, 7), "{what}: preparation");
                     }
                     assert!(!transition(&mut eng, false, 7), "{what}: reactivation cut");
-                    assert_continues(eng.into_store().inner, policy, 3, 4, 6, &what);
+                    let mut store = eng.into_store().inner;
+                    if checked {
+                        assert_abort_writes_nothing(&mut store, policy, 3, &what);
+                    }
+                    assert_continues(store, policy, checked, 3, 4, 6, &what);
                 }
             }
         }
@@ -705,10 +772,11 @@ fn r7_retirement_then_reactivation_cuts_keep_every_acked_record() {
 /// remnant: the next open classifies the slot the same way, and the log continues.
 #[test]
 fn r7_header_clearing_cut_is_classified_the_same() {
-    for policy in [REFUSE, HA] {
+    for (policy, checked) in [(REFUSE, false), (REFUSE, true), (HA, false), (HA, true)] {
         for r in 1..HEADER_BYTES {
             for z in 0..HEADER_BYTES {
-                let what = format!("{policy:?}, retirement cut {r}, clearing cut {z}");
+                let what =
+                    format!("{policy:?}, checked {checked}, retirement cut {r}, clearing cut {z}");
                 let mut eng = compacted_pair();
                 eng.store_mut().target = Some(Target {
                     slot: 0,
@@ -722,12 +790,12 @@ fn r7_header_clearing_cut_is_classified_the_same() {
                     zeros: true,
                     landed: z,
                 });
-                let Err(e) = reopen_at(&mut cut, policy, 3) else {
+                let Err(e) = open_at(&mut cut, policy, 3, checked) else {
                     panic!("{what}: the open did not cut the clearing write");
                 };
                 assert_eq!(e.kind(), WalErrorKind::Io, "{what}: {e}");
                 assert!(cut.target.is_none(), "{what}: the clearing write was cut");
-                assert_continues(cut.inner, policy, 3, 4, 6, &what);
+                assert_continues(cut.inner, policy, checked, 3, 4, 6, &what);
             }
         }
     }
@@ -774,7 +842,7 @@ fn r7_r5_a3_fixture_then_a_reactivation_cut() {
                     !transition(&mut eng, false, last + 1),
                     "{what}: reactivation cut"
                 );
-                assert_continues(eng.into_store().inner, policy, 2, 3, last, &what);
+                assert_continues(eng.into_store().inner, policy, false, 2, 3, last, &what);
             }
         }
     }
@@ -785,19 +853,22 @@ fn r7_r5_a3_fixture_then_a_reactivation_cut() {
 /// (non-zero body); record 1 then goes into slot 1; the retirement of slot 0 is cut after
 /// `r` header bytes (idle, or the activation a full slot 1 forces). Every restart succeeds at
 /// floor 0 under both policies, takes the next append and replays it; a read-only open (no
-/// floor) under `Refuse` still refuses the corrupt header over a non-empty body.
+/// floor) under `Refuse` still refuses the corrupt header over a non-empty body. Through
+/// [`WalEngine::open`] and the server's [`WalEngine::open_checked`] (audit R7-A1), whose
+/// validator abort writes nothing.
 #[test]
 fn r7_retiring_an_empty_segment_at_floor_zero() {
-    for policy in [REFUSE, HA] {
+    for (policy, checked) in [(REFUSE, false), (REFUSE, true), (HA, false), (HA, true)] {
         for idle in [true, false] {
             for r in 0..HEADER_BYTES {
-                let what = format!("{policy:?}, idle {idle}, retirement cut {r}");
+                let what =
+                    format!("{policy:?}, checked {checked}, idle {idle}, retirement cut {r}");
                 let mut eng = reopen_at(CutStore::new(mem(16 << 10, 2)), REFUSE, 0).unwrap();
                 eng.store_mut().arm = Some((1, 2));
                 assert!(!transition(&mut eng, false, 1), "{what}: torn first append");
                 let store = eng.into_store().inner;
                 assert!(store.images()[0][BLOCK..].iter().any(|&b| b != 0), "{what}");
-                let mut eng = reopen_at(CutStore::new(store), policy, 0)
+                let mut eng = open_at(CutStore::new(store), policy, 0, checked)
                     .unwrap_or_else(|e| panic!("{what}: restart: {e}"));
                 assert_eq!(eng.durable_index(), 0, "{what}");
                 let last = if idle { 1 } else { 3 };
@@ -817,7 +888,75 @@ fn r7_retiring_an_empty_segment_at_floor_zero() {
                     let e = WalEngine::open_read_only(&mut store, REFUSE).expect_err(&what);
                     assert_eq!(e.kind(), WalErrorKind::Corrupt, "{what}: {e}");
                 }
-                assert_continues(store, policy, 0, 1, last, &what);
+                if checked {
+                    assert_abort_writes_nothing(&mut store, policy, 0, &what);
+                }
+                assert_continues(store, policy, checked, 0, 1, last, &what);
+            }
+        }
+    }
+}
+
+/// Audit RC16FA-01-R7-A1, a 52-byte activation: after the retirement of compacted slot 0 is
+/// cut after `r` header bytes and the log reopens, the reactivation of slot 0 lands its whole
+/// header before the cut, so slot 0 is a valid empty segment newer than slot 1. The reopen at
+/// floor 3 replays `4..=6`; the seal-on-open activation of record 7 finds both slots pinned
+/// (slot 1 above the floor, slot 0 the newest), a plain `RingFull` that writes nothing. Once
+/// the durable floor reaches 6, record 7 is accepted and replays after another open, through
+/// [`WalEngine::open`] and the server's [`WalEngine::open_checked`], both policies.
+#[test]
+fn r7_whole_header_activation_cut_then_ring_full() {
+    for (policy, checked) in [(REFUSE, false), (REFUSE, true), (HA, false), (HA, true)] {
+        for idle in [true, false] {
+            for r in 0..=HEADER_BYTES {
+                let what =
+                    format!("{policy:?}, checked {checked}, idle {idle}, retirement cut {r}");
+                let mut eng = compacted_pair();
+                eng.store_mut().target = Some(Target {
+                    slot: 0,
+                    zeros: true,
+                    landed: r,
+                });
+                assert!(!transition(&mut eng, idle, 7), "{what}: retirement cut");
+                let store = eng.into_store().inner;
+                let mut eng = open_at(CutStore::new(store), policy, 3, checked)
+                    .unwrap_or_else(|e| panic!("{what}: first reopen: {e}"));
+                eng.store_mut().target = Some(Target {
+                    slot: 0,
+                    zeros: false,
+                    landed: HEADER_BYTES,
+                });
+                if idle {
+                    assert!(transition(&mut eng, true, 7), "{what}: preparation");
+                }
+                assert!(!transition(&mut eng, false, 7), "{what}: activation cut");
+                let mut store = eng.into_store().inner;
+                let h = classify_segment_header(&store.images()[0][..BLOCK]);
+                assert!(
+                    matches!(h, HeaderState::Valid(h) if h.slot == 0 && h.base_index == 7),
+                    "{what}: the whole header landed: {h:?}"
+                );
+                let mut eng = open_at(&mut store, policy, 3, checked)
+                    .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
+                assert_log(&mut eng, 4, 6, 100, &what);
+                let (writes, images) = (eng.store().writes(), eng.store().images().to_vec());
+                let mut b = BatchBuf::new();
+                assert!(b.push(WalRecordKind::Entry, &rec(7, 100)));
+                let Err(e) = eng.commit(&b) else {
+                    panic!("{what}: record 7 was accepted with both slots pinned");
+                };
+                assert_eq!(e.kind(), WalErrorKind::RingFull, "{what}: {e}");
+                assert_eq!(eng.store().writes(), writes, "{what}: writes on RingFull");
+                assert!(
+                    eng.store().images() == images.as_slice(),
+                    "{what}: bytes changed on RingFull"
+                );
+                assert_log(&mut eng, 4, 6, 100, &what);
+                eng.advance_compacted_index(6).unwrap();
+                eng.commit(&b)
+                    .unwrap_or_else(|e| panic!("{what}: record 7 at floor 6: {e}"));
+                drop(eng);
+                assert_continues(store, policy, checked, 6, 7, 7, &what);
             }
         }
     }
