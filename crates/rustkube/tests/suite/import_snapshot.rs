@@ -3127,8 +3127,9 @@ fn skip_rejects_never_installs_a_pv_that_failed_adoption() {
 /// and `uid`) survives a real import and is served by the shipped server;
 /// only the automanaged local registration is skipped. Its imported
 /// `Available` verdict is recomputed (False: no backend here) and a dead
-/// backend never breaks discovery of the other groups. Before the fix the
-/// whole `/registry/apiregistration.k8s.io/` prefix was skipped.
+/// backend never breaks discovery of the other groups. A lease-bound remote
+/// registration stays a mandatory reject, `--skip-rejects` or not. Before the
+/// fix the whole `/registry/apiregistration.k8s.io/` prefix was skipped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_api_service_survives_import_and_is_served() {
     use rk_client_api::RequestContext;
@@ -3210,6 +3211,49 @@ async fn remote_api_service_survives_import_and_is_served() {
         .map(|i| i["key"].as_str().unwrap())
         .collect();
     assert_eq!(skipped, [LOCAL], "{v}");
+
+    // A remote registration bound to an etcd lease is a mandatory reject next to
+    // an unleased one: never imported as permanent, never dropped, nothing written.
+    let mut leased = put(
+        6,
+        WARDLE,
+        remote(
+            "v1alpha1.wardle.example.com",
+            "wardle.example.com",
+            "v1alpha1",
+            "72000000-0000-4000-8000-000000000002",
+            false,
+        ),
+    );
+    leased.lease = 7;
+    let unleased = put(
+        5,
+        REMOTE,
+        remote(
+            "v1beta1.metrics.k8s.io",
+            "metrics.k8s.io",
+            "v1beta1",
+            "72000000-0000-4000-8000-000000000001",
+            true,
+        ),
+    );
+    let leased_snap = write_fixture(&root, "leased.db", &etcd_snapshot(&[unleased, leased]));
+    for extra in [&[][..], &["--skip-rejects"][..]] {
+        let ldd = root.join(format!("leased-{}", extra.len()));
+        let mut args = vec![s(&leased_snap), "--data-dir", s(&ldd)];
+        args.extend_from_slice(extra);
+        let (code, v, err) = import(&args);
+        assert_eq!(code, 6, "{extra:?}: {v}\n{err}");
+        let rejects = v["rejects"].as_array().unwrap();
+        assert_eq!(rejects.len(), 1, "{extra:?}: {v}");
+        assert_eq!(rejects[0]["key"], WARDLE, "{extra:?}: {v}");
+        assert_eq!(rejects[0]["mandatory"], true, "{extra:?}: {v}");
+        assert!(
+            rejects[0]["reason"].as_str().unwrap().contains("lease"),
+            "{extra:?}: {v}"
+        );
+        assert!(!ldd.join("store").exists(), "{extra:?}: nothing written");
+    }
 
     let server = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(dd)))
         .await
@@ -3314,10 +3358,9 @@ async fn remote_api_service_survives_import_and_is_served() {
 /// `APIServiceList` whose items carry no `apiVersion`/`kind`), with and
 /// without `--skip-rejects`: every remote registration is stored with its
 /// exact uid, backend (port included) and `caBundle` bytes, and only the
-/// automanaged local ones are skipped. An item contradicting its typed list
-/// refuses the bundle, override or not. Before, bundle keying knew only
-/// `registry::ALL` (each APIService an unknown-kind reject, dropped by
-/// `--skip-rejects`), and typed-list items without TypeMeta were rejected.
+/// automanaged local ones are skipped. Typed-list items get their TypeMeta
+/// from the bundle flattening (RC16FA-04-F, which also owns refusing an item
+/// that contradicts its list); this test pins what the import keeps.
 #[test]
 fn remote_api_services_import_from_a_bundle_as_objects_and_lists() {
     use rk_apiserver::kind::types::APIService;
@@ -3439,25 +3482,6 @@ fn remote_api_services_import_from_a_bundle_as_objects_and_lists() {
                 "{key}: exact caBundle bytes"
             );
         }
-    }
-
-    // An item contradicting its typed list: refused, override or not.
-    let mut wrong = untyped(r(2));
-    wrong["kind"] = json!("Service");
-    let bad = json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIServiceList",
-        "metadata": {}, "items": [wrong]});
-    let file = write_fixture(&root, "conflict.json", bad.to_string().as_bytes());
-    for extra in [&[][..], &["--skip-rejects"][..]] {
-        let dd = root.join(format!("conflict-{}", extra.len()));
-        let mut args = vec![s(&file), "--data-dir", s(&dd), "--format", "bundle"];
-        args.extend_from_slice(extra);
-        let (code, v, err) = import(&args);
-        assert_eq!(code, 3, "{extra:?}: {v}\n{err}");
-        assert!(
-            v.to_string().contains("refusing to guess its type"),
-            "{extra:?}: {v}"
-        );
-        assert!(!dd.join("store").exists(), "{extra:?}: nothing written");
     }
 }
 
