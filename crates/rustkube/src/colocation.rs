@@ -36,7 +36,9 @@
 //!
 //! S3: nothing here compares against a running process. install-service
 //! checks both roles' files and then (re)starts BOTH roles, so what runs is
-//! what was checked. Anything else on a dual-role host is refused, in both
+//! what was checked (R6-2: the agent runtime, never restarted by an
+//! install, must already run exactly the rendered command; install-service
+//! checks that). Anything else on a dual-role host is refused, in both
 //! install orders, before anything is written; `rustkube uninstall` on such
 //! a host removes both roles (`--role all`, S1) and only the fixed trees
 //! (S2), skipping and reporting any that fails these checks. Single-role
