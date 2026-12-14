@@ -1371,7 +1371,7 @@ where
     S: AsRef<str>,
 {
     let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
-    parse_with(items, &|rest| {
+    parse_with(&items, &|rest| {
         crate::config_file::with_config_args(
             rest,
             env_config,
@@ -1396,7 +1396,7 @@ where
     S: AsRef<str>,
 {
     let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
-    parse_with(items, &|rest| {
+    parse_with(&items, &|rest| {
         crate::config_file::with_config_text(rest, config)
     })
 }
@@ -1404,7 +1404,7 @@ where
 /// The parser, with `expand` inserting the configuration's flags before
 /// the server's own words.
 fn parse_with(
-    items: Vec<String>,
+    items: &[String],
     expand: &dyn Fn(Vec<String>) -> Result<Vec<String>, ServerError>,
 ) -> Result<Command, ServerError> {
     let first = items.first().map_or("", String::as_str);
