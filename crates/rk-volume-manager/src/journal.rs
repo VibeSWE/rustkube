@@ -92,6 +92,21 @@ pub struct VolData {
     /// once the desired state is populated.
     #[serde(rename = "rkConsumers", default, skip_serializing_if = "Vec::is_empty")]
     pub consumers: Vec<String>,
+    /// Pod journals: the kubelet-applied ownership (`fsGroup`) of this
+    /// publication is still owed. Set with the `pending` intent before the
+    /// first `NodePublishVolume` of a target that was not mounted, cleared
+    /// only by the `complete` record written once the walk finished (or was
+    /// decided against because another verified user already shares the
+    /// volume): a crash before or during the walk leaves it set, so the
+    /// retry finishes the walk, and an uncertain sharing state holds the
+    /// retry instead of completing without it.
+    #[serde(rename = "rkOwnershipOwed", default, skip_serializing_if = "is_false")]
+    pub ownership_owed: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` signature
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl VolData {
@@ -219,6 +234,46 @@ impl VolData {
                 d.state = state;
                 d.store(dir)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Records a completed publication: `complete`, and no ownership owed
+    /// any more.
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn set_complete(dir: &Path) -> Result<()> {
+        if let Some(mut d) = Self::load(dir)? {
+            if d.state != JournalState::Complete || d.ownership_owed {
+                d.state = JournalState::Complete;
+                d.ownership_owed = false;
+                d.store(dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes `pods` from the consumers of the global journal in `dir`
+    /// (no-op when the journal is absent or lists none of them), durably:
+    /// a stage consumer that departed (deleted pod, released by the
+    /// kubelet) never pins the stage again after a restart.
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn remove_consumers(
+        dir: &Path,
+        pods: &[String],
+        durable_root: &Path,
+        dirs: &DurableDirs,
+    ) -> Result<()> {
+        if let Some(mut d) = Self::load(dir)? {
+            let before = d.consumers.len();
+            d.consumers.retain(|c| !pods.contains(c));
+            if d.consumers.len() != before {
+                d.write_renamed(dir)?;
+            }
+            dirs.sync_chain(dir, durable_root)?;
         }
         Ok(())
     }

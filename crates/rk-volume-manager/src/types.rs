@@ -241,8 +241,12 @@ pub struct CsiVolumeSpec {
     /// CSI capability [`Self::access_mode`] sent to the driver. `None`
     /// (not known): [`Self::access_mode`] decides.
     pub pv_access_modes_rwo: Option<bool>,
-    /// `CSIDriver.spec.requiresRepublish`: re-invoke `NodePublishVolume`
-    /// on each refresh generation or whenever the desired publish spec changes.
+    /// `CSIDriver.spec.requiresRepublish`: a live publication is published
+    /// again (idempotent `NodePublishVolume` with the current secrets,
+    /// publish attributes and publish context) whenever the kubelet
+    /// re-processes its pod (upstream `csiPlugin.RequiresRemount` +
+    /// `MarkRemountRequired`), on each refresh generation, or whenever the
+    /// desired publish spec changes, while it keeps counting as mounted.
     pub requires_republish: bool,
     /// Monotonic refresh generation for `requiresRepublish` drivers so periodic
     /// refreshes trigger exactly one `NodePublishVolume` even when attributes
