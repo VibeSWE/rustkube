@@ -268,13 +268,18 @@ Options:
   --bootstrap-token-file <PATH>
                                Read bootstrap tokens (one per line, `#` comments) from a
                                regular file without group/other access (repeatable).
+                               Read at start only: give every HA voter the same lines
+                               and restart EACH voter after an edit.
                                A line `<ID.SECRET> node=<NAME>` binds the token to node
                                NAME only; it may also re-join an existing Node NAME
-                               (e.g. one kept by `migrate import`), once: keep the
-                               agent's data dir across retries (`uninstall --keep-data`),
-                               a lost agent key holds NAME until its certificate expires
-                               (--kubelet-cert-ttl-secs, default ~24h); use the same
-                               file on every HA voter
+                               (e.g. one kept by `migrate import`), once per agent key:
+                               keep the agent's data dir across retries (`uninstall
+                               --keep-data`). A lost key holds NAME until its claim
+                               expires (--kubelet-cert-ttl-secs + 5 min after approval,
+                               default ~24h). Sooner, once the old key is destroyed
+                               (its certificate stays valid until it expires): delete
+                               the issued CSR, then ConfigMap
+                               kube-system/rk-node-claim-<NAME>, and re-join
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)

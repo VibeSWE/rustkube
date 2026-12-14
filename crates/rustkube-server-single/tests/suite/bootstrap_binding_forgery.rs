@@ -4,7 +4,10 @@
 //! CSR's `spec.extra` ONLY from bootstrap-token authentication of a token
 //! configured as `<id>.<secret> node=<name>`. Over real HTTPS against a
 //! server in agent-join mode, none of these routes can set or change it:
-//! (1) `Impersonate-Extra-<key>` (refused, 403, even for `system:masters`);
+//! (1) `Impersonate-Extra-<key>` (refused, 403, even for `system:masters`;
+//! the HTTP client normalizes header names to lowercase, so this covers the
+//! normalized name: both wire spellings of the key's `%2F` are tested at the
+//! header-parser boundary in `rk-apiserver`'s `auth.rs` unit tests);
 //! (2) a CSR body carrying `spec.extra` (overwritten from the authenticated
 //! user: dropped for an unbound token, a client certificate or a
 //! ServiceAccount token, kept at the token's OWN name for a bound one);
@@ -137,7 +140,10 @@ async fn bootstrap_node_binding_cannot_be_forged_by_any_other_route() {
     assert_eq!(code, 201, "{body}");
 
     // (1) Impersonate-Extra-<key>: refused even for system:masters, as a
-    //     bootstrapper of the unbound token, in either percent-encoding.
+    //     bootstrapper of the unbound token. The client sends the NORMALIZED
+    //     (lowercase) header name for both inputs; the distinct wire
+    //     spellings (`%2F` / `%2f`) are covered at the parser boundary
+    //     (rk-apiserver auth.rs unit tests).
     for header in [extra_header.clone(), extra_header.to_lowercase()] {
         let (code, body) = api
             .post_csr(
