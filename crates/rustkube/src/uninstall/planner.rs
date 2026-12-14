@@ -628,7 +628,8 @@ impl Layout {
         for d in self.data_dirs.clone() {
             let p = node_cni_settings::path(&d);
             let mut text = String::new();
-            let read = crate::hostroles::open_input(&p).and_then(|f| {
+            // NEGATIVE CONTROL M13: the record is opened by its path name.
+            let read = std::fs::File::open(&p).and_then(|f| {
                 f.take(node_cni_settings::MAX_BYTES + 1)
                     .read_to_string(&mut text)
             });
