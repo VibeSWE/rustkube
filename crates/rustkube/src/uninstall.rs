@@ -457,12 +457,14 @@ pub fn resolve_roles(
         None => rustkube_server_single::cli::parse_args_with_config_env(["server"], None)
             .map_err(|e| format!("server config: {e}")),
     };
+    let mut server_arms_shutdown = false;
     let server = match server_cmd {
         Ok(cmd) => {
             if let rustkube_server_single::cli::Command::RunSingleNode(cfg)
             | rustkube_server_single::cli::Command::ResealEncryptionMarker(cfg) = &cmd
             {
                 layout.add_server(cfg);
+                server_arms_shutdown = !cfg.disable_agent && cfg.node_shutdown.enabled();
             }
             crate::hostroles::facts_of(&cmd).ok()
         }
@@ -492,6 +494,7 @@ pub fn resolve_roles(
     };
     let staying = staying_role(role, layout, &picked, server, agent.as_ref())?;
     layout.scope(role, staying.as_ref());
+    layout.keep_logind_dropin = staying_arms_shutdown(role, &picked, server_arms_shutdown, read);
     if legacy {
         target_legacy_unit(layout, role);
     }
@@ -853,6 +856,39 @@ fn unit_cg(roles: &crate::hostroles::Roles, name: &str) -> PathBuf {
         .unit(name)
         .and_then(|u| u.cgroup.clone())
         .unwrap_or_else(|| unit_cgroup(name))
+}
+
+/// F-342: whether the role that stays when `role` is removed arms graceful
+/// node shutdown, so the logind drop-in stays (an agent whose settings
+/// cannot be read is assumed to).
+fn staying_arms_shutdown(
+    role: Role,
+    roles: &crate::hostroles::Roles,
+    server_arms_shutdown: bool,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> bool {
+    match role {
+        Role::Agent => roles.server.is_some() && server_arms_shutdown,
+        Role::Server => {
+            roles.has_agent()
+                && roles
+                    .agent
+                    .as_ref()
+                    .is_none_or(|a| agent_arms_shutdown(a, read))
+        }
+        Role::All => false,
+    }
+}
+
+/// Whether the agent of unit `settings` arms graceful node shutdown
+/// (`true` when its settings cannot be read: keep, never guess off).
+fn agent_arms_shutdown(
+    settings: &crate::hostroles::UnitSettings,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> bool {
+    crate::hostroles::unit_env(settings, read)
+        .and_then(|env| crate::hostroles::agent_config(settings, &env))
+        .map_or(true, |(cfg, _)| cfg.node_shutdown.enabled())
 }
 
 /// The role that stays when `role` is removed (`None`: nothing stays),
