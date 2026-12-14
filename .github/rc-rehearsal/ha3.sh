@@ -271,6 +271,17 @@ PY
 # ------------------------------------------------------------------------------------------------- voters + agents
 log "[4] voters: install-service on every host"
 for m in "${NODES[@]}"; do in_node "$m" "rustkube install-service" >"$O/$m-install-service.log" 2>&1 || { cat "$O/$m-install-service.log"; die "install-service $m"; }; done
+if [ "$KMS" = 1 ]; then
+  # NON-COUNTING probe (coordinator 2026-12-14: the cutover runs with KMS off): every voter must refuse to stamp a KMS marker
+  # over the imported plaintext store, and the refusal must tell the operator which path to take.
+  sleep 60; kp=""
+  for m in "${NODES[@]}"; do j=$(in_node "$m" "journalctl -u rustkube.service --no-pager | grep -m1 'refusing to stamp a KMS marker'" 2>/dev/null)
+    if [ -n "$j" ] && grep -q -- 'restart without --kms' <<<"$j" && grep -qi 're-encrypt' <<<"$j"; then kp+=" $m:refused+hint"; else kp+=" $m:[${j:-no refusal line}]"; fi; done
+  [[ "$kp" != *"["* ]] && case_line ha_kms_probe_refusal_hint PASS "every voter refused the KMS marker over plaintext, naming both paths (restart without --kms-*, re-encrypt):$kp" \
+    || case_line ha_kms_probe_refusal_hint FAIL "$kp"
+  note "REH_HA3_KMS=1 is a NON-COUNTING probe: the run ends after the refusal check"
+  exit 0
+fi
 voter_ready() { in_node "$1" "test -s /var/lib/rustkube/admin.kubeconfig && kubectl --kubeconfig /var/lib/rustkube/admin.kubeconfig --server https://$2:6443 --request-timeout=5s get --raw /readyz" >/dev/null 2>&1; }
 for i in 0 1 2; do until_true 300 voter_ready "${NODES[$i]}" "${IPS[$i]}" || die "voter ${NODES[$i]} /readyz"; done
 cp "$(root rkn1)/var/lib/rustkube/admin.kubeconfig" "$RK_KC"; chmod 0600 "$RK_KC"
