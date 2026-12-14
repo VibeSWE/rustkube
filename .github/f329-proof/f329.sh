@@ -44,7 +44,8 @@
 #                                         exit 6, no data dir, bundle unchanged -- with --skip-rejects too
 #   f329_r5_bundle_beta_form_crd_item_refused[_skip_rejects]
 #                                         (r5) the same with the CRD as a v1beta1 CustomResourceDefinitionList item
-#                                         (preserveUnknownFields defaulted true): exit 6 (or 3), nothing installed
+#                                         (preserveUnknownFields defaulted true): exit 6 exactly (r4 ruling: v1beta1 CRD
+#                                         bundle items are a mandatory reject, not converted), nothing installed
 #   f329_r5_bundle_duplicate_crd_refused[_skip_rejects]
 #                                         (r5) the CRD twice (pruning, then non-pruning): exit 6 (or 3), nothing installed
 #   f329_rejects_reported_info            INFO: every reject the strict import reported (NEG: the rc16 CRD rejects)
@@ -214,8 +215,8 @@ print("rejects: " + ("; ".join("{}[{}]".format(x.get("key", "?"), "mandatory" if
     case $v in
       malformed) cn=f329_r5_bundle_malformed_nonpruning_crd_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
                  what="v1 CRD with numeric metadata.name and preserveUnknownFields=true + its CR + unrelated ConfigMap ($m): want exit 6" ;;
-      beta-item) cn=f329_r5_bundle_beta_form_crd_item_refused$sfx; ok=no; { [ "$brc" = 6 ] || [ "$brc" = 3 ]; } && ok=yes
-                 what="CustomResourceDefinitionList (v1beta1) item, preserveUnknownFields defaulted true + its CR + unrelated ConfigMap ($m): want exit 6 (or 3)" ;;
+      beta-item) cn=f329_r5_bundle_beta_form_crd_item_refused$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
+                 what="CustomResourceDefinitionList (v1beta1) item, preserveUnknownFields defaulted true + its CR + unrelated ConfigMap ($m): want exit 6 (r4 refuses v1beta1 bundle items mandatorily)" ;;
       duplicate) cn=f329_r5_bundle_duplicate_crd_refused$sfx; ok=no; { [ "$brc" = 6 ] || [ "$brc" = 3 ]; } && ok=yes
                  what="the same CRD twice (pruning, then preserveUnknownFields=true) + a CR + unrelated ConfigMap ($m): want exit 6 (or 3)" ;;
     esac
