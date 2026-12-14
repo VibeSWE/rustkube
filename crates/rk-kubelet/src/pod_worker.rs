@@ -5244,7 +5244,7 @@ impl<E: KubeletEnv> Worker<E> {
         let rt = Arc::clone(&self.sh.deps.runtime);
         let host = self.probe_host();
         if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.post_start.as_deref()) {
-            let timeout = pod_grace(&self.pod).max(defaults::MIN_SIDECAR_GRACE);
+            let timeout = crate::lifecycle::post_start_timeout(&self.pod);
             let out = run_hook(&*rt, id, h, c, &host, timeout).await;
             if !out.ok {
                 // Upstream never puts hook output / argv in the event (secrets).

@@ -1113,3 +1113,78 @@ async fn lost_sidecar_start_reply_does_not_block_init() {
     assert_eq!(h.ops_matching("start app#").len(), 1);
     h.kubelet.shutdown().await;
 }
+
+/// F-332 (R4-5): a `postStart` hook's timeout is never the Go-wrapped kill
+/// grace. On a pod with `terminationGracePeriodSeconds = 10_000_000_000`
+/// (which wraps to a negative kill grace) a five-second exec hook succeeds
+/// (the container is not stopped) and a five-second sleep hook waits its
+/// full five seconds before the container counts as started; upstream runs
+/// `postStart` without a timeout of its own
+/// (`kuberuntime_container.go:319-326`, `lifecycle/handlers.go:78-96`).
+/// Only then is the direct `DELETE` the short (two-second) kill.
+#[tokio::test(start_paused = true)]
+async fn post_start_hooks_on_a_large_grace_pod_get_their_time() {
+    const LARGE: i64 = 10_000_000_000;
+    let h = Harness::start().await;
+    h.rt.script(
+        "app",
+        ContainerScript::default().with_exec(|cmd: &[String]| {
+            if cmd.first().is_some_and(|c| c == "warm") {
+                (Duration::from_secs(5), 0, String::new())
+            } else {
+                (Duration::ZERO, 0, String::new())
+            }
+        }),
+    );
+    let mut p = pod(
+        "exec-hook",
+        vec![with_post_start(container("app"), &["warm"])],
+    );
+    p.spec.termination_grace_period_seconds = Some(LARGE);
+    h.create_pod(&p);
+    wait_until(
+        "exec-hook Ready (or its container stopped)",
+        Duration::from_secs(60),
+        || pod_ready(&h, "exec-hook") || !h.ops_matching("stop app#").is_empty(),
+    )
+    .await;
+    assert!(!h.ops_matching("exec app warm").is_empty(), "hook ran");
+    assert!(
+        h.ops_matching("stop app#").is_empty(),
+        "a successful 5 s hook must not stop the container: {:?}",
+        h.rt.op_names()
+    );
+    assert!(!h.has_event("FailedPostStartHook", ""), "{:?}", h.events());
+
+    let mut c = container("sleeper");
+    c.lifecycle = Some(Box::new(v1::Lifecycle {
+        post_start: Some(Box::new(v1::LifecycleHandler {
+            sleep: Some(Box::new(v1::SleepAction { seconds: 5 })),
+            ..v1::LifecycleHandler::default()
+        })),
+        ..v1::Lifecycle::default()
+    }));
+    let mut p = pod("sleep-hook", vec![c]);
+    p.spec.termination_grace_period_seconds = Some(LARGE);
+    h.create_pod(&p);
+    wait_until("sleep-hook Ready", Duration::from_secs(60), || {
+        pod_ready(&h, "sleep-hook")
+    })
+    .await;
+    let started = h.ops_matching("start sleeper#0");
+    let started = started.first().expect("sleeper started");
+    let waited = tokio::time::Instant::now().duration_since(started.at);
+    assert!(
+        waited >= Duration::from_secs(5),
+        "the sleep hook was cut short: Ready {waited:?} after the start"
+    );
+
+    // The direct DELETE: the wrapped grace is the short kill.
+    h.api
+        .delete::<v1::Pod>(NS, "exec-hook", None)
+        .expect("delete");
+    wait_until("short stop", Duration::from_secs(30), || {
+        h.op_index("stop app#0 grace=2s").is_some()
+    })
+    .await;
+}
