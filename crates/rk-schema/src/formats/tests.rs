@@ -357,17 +357,151 @@ fn f333_r2_defaults_are_format_checked_only_on_admission() {
     compile(SchemaAdmission::Stored).expect("a stored default is kept");
 }
 
-/// F-320 audit2 A2-4: a typed int-or-string union enforces a supported
-/// string format like `type: string` (upstream keeps the format on the
-/// union, `validation.go:261-269`); integers carry no format.
+/// F-320 audit2 A2-4, F-333 audit2 R2-02: an int-or-string union enforces
+/// a supported string format on its string values whatever `type` it
+/// declares: upstream converts it to the effective type
+/// `[integer,string]` (`validation.go:261-269`) before stripping formats
+/// (`formats.go:98-108`, a two-element type keeps string formats).
+/// Integers carry no format.
 #[test]
 fn f320_a2_4_typed_union_enforces_string_formats() {
+    for t in [
+        "",
+        r#""type":"string","#,
+        r#""type":"integer","#,
+        r#""type":"object","#,
+        r#""type":"array","#,
+    ] {
+        let s = CompiledSchema::from_json_str(&format!(
+            r#"{{"type":"object","properties":{{"v":{{{t}"format":"hostname","x-kubernetes-int-or-string":true}}}}}}"#
+        ))
+        .unwrap_or_else(|e| panic!("{t}: {e}"));
+        let v = |x: &str| s.validate(&DynDoc::parse_str(&format!(r#"{{"v":{x}}}"#)).expect("p"));
+        assert!(v(r#""example.com""#).is_empty(), "{t}");
+        assert!(v("7").is_empty(), "{t}");
+        let bad = v(r#""bad host""#);
+        assert_eq!(bad.len(), 1, "{t}: {bad:?}");
+        assert!(
+            bad.iter()
+                .all(|e| e.kind == crate::ValidationErrorKind::TypeInvalid),
+            "{t}: {bad:?}"
+        );
+    }
+}
+
+/// F-333 audit2 R2-01: persisted validation omits a format-dependent
+/// combinator, which a skipped format would decide wrongly: `not` of a
+/// format, `oneOf`/`anyOf` arms that differ only by format. An `allOf` arm
+/// without a format is still checked. Live validation keeps them all.
+#[test]
+fn f333_r3_persisted_validation_omits_format_dependent_combinators() {
     let s = CompiledSchema::from_json_str(
-        r#"{"type":"object","properties":{"v":{"type":"string","format":"hostname","x-kubernetes-int-or-string":true}}}"#,
+        r#"{"type":"object","properties":{
+            "n":{"type":"string","not":{"format":"hostname"}},
+            "o":{"type":"string","oneOf":[{"format":"hostname"},{"format":"ipv4"}]},
+            "a":{"type":"string","anyOf":[{"format":"date"},{"format":"uuid"}]},
+            "l":{"type":"string","allOf":[{"format":"hostname"},{"maxLength":3}]},
+            "x":{"type":"string","oneOf":[{"maxLength":1},{"maxLength":2}]}}}"#,
     )
     .expect("schema");
-    let v = |x: &str| s.validate(&DynDoc::parse_str(&format!(r#"{{"v":{x}}}"#)).expect("p"));
-    assert!(v(r#""example.com""#).is_empty());
-    assert!(v("7").is_empty());
-    assert_eq!(v(r#""bad host""#).len(), 1, "{:?}", v(r#""bad host""#));
+    let v = |doc: &str| DynDoc::parse_str(doc).expect("p");
+    let fields = |errs: crate::ErrorList| {
+        let mut f: Vec<String> = errs.iter().map(|e| e.field.clone()).collect();
+        f.sort();
+        f
+    };
+    // Valid live and persisted.
+    let ok = v(r#"{"n":"a b","o":"example.com","a":"2026-12-14","l":"abc","x":"aa"}"#);
+    assert!(s.validate(&ok).is_empty(), "{:?}", s.validate(&ok));
+    assert!(
+        s.validate_persisted(&ok).is_empty(),
+        "{:?}",
+        s.validate_persisted(&ok)
+    );
+    // Values a live write refuses only through a format: kept on import.
+    let tightened = v(r#"{"n":"example.com","o":"a b","a":"nope","l":"a b"}"#);
+    assert_eq!(fields(s.validate(&tightened)), ["a", "l", "n", "o"]);
+    assert!(s.validate_persisted(&tightened).is_empty());
+    // Format-free constraints stay: the allOf length arm, a plain oneOf.
+    let bad = v(r#"{"l":"abcd","x":"a"}"#);
+    assert_eq!(fields(s.validate_persisted(&bad)), ["l", "x"]);
+}
+
+/// F-333 audit2 R2-05/R2-06: the `/status` validator has its own empty
+/// root: `kind` and `apiVersion` right under `status` never ratchet once a
+/// sibling changed (an unchanged status still does, and a nested `kind`
+/// does), and paths follow `field.NewPath("status").Child(<kube-openapi
+/// path>)`, so an array status renders `status.[0]` with `[0] in body`.
+#[test]
+fn f333_r3_status_validator_has_its_own_root() {
+    let s = CompiledSchema::from_json_str(
+        r#"{"type":"object","properties":{"status":{"type":"object","properties":{
+            "kind":{"type":"string","format":"hostname"},
+            "apiVersion":{"type":"string","format":"hostname"},
+            "ready":{"type":"boolean"},
+            "sub":{"type":"object","properties":{"kind":{"type":"string","format":"hostname"}}}}}}}"#,
+    )
+    .expect("schema");
+    let doc = |status: &str| DynDoc::parse_str(&format!(r#"{{"status":{status}}}"#)).expect("p");
+    let old = doc(r#"{"kind":"a b","apiVersion":"c d","ready":false,"sub":{"kind":"e f"}}"#);
+    let new = doc(r#"{"kind":"a b","apiVersion":"c d","ready":true,"sub":{"kind":"e f"}}"#);
+    let fields = |errs: &crate::ErrorList| {
+        let mut f: Vec<String> = errs.iter().map(|e| e.field.clone()).collect();
+        f.sort();
+        f
+    };
+    let errs = s.validate_update_property("status", &new, Some(&old));
+    assert_eq!(
+        fields(&errs),
+        ["status.apiVersion", "status.kind"],
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .all(|e| e.kind == ValidationErrorKind::TypeInvalid)
+    );
+    assert!(
+        s.validate_update_property("status", &old, Some(&old))
+            .is_empty(),
+        "an unchanged status ratchets"
+    );
+
+    let roots = [
+        (
+            r#"{"type":"array","items":{"type":"string","format":"hostname"}}"#,
+            r#"["a b"]"#,
+            "status.[0]",
+            "[0]",
+        ),
+        (
+            r#"{"type":"object","additionalProperties":{"type":"string","format":"hostname"}}"#,
+            r#"{"k":"a b"}"#,
+            "status.k",
+            "k",
+        ),
+        (
+            r#"{"type":"string","format":"hostname"}"#,
+            r#""a b""#,
+            "status",
+            "",
+        ),
+    ];
+    for (schema, value, field, inner) in roots {
+        let s = CompiledSchema::from_json_str(&format!(
+            r#"{{"type":"object","properties":{{"status":{schema}}}}}"#
+        ))
+        .expect("schema");
+        let errs = s.validate_update_property("status", &doc(value), None);
+        let got: Vec<_> = errs
+            .iter()
+            .map(|e| (e.kind, e.field.as_str(), e.detail.as_str()))
+            .collect();
+        let detail =
+            format!(r#"Invalid value: "a b": {inner} in body must be of type hostname: "a b""#);
+        assert_eq!(
+            got,
+            [(ValidationErrorKind::TypeInvalid, field, detail.as_str())],
+            "{schema}"
+        );
+    }
 }
