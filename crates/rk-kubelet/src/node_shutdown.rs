@@ -172,6 +172,21 @@ impl NodeShutdownConfig {
     ///
     /// A human-readable description of the first violated rule.
     pub fn validate(&self) -> Result<(), String> {
+        // F-332: the budget (every group's grace, summed) is held as a logind
+        // inhibitor delay and added to deadlines; an absurd one is refused
+        // here instead of overflowing later.
+        let budget = if self.by_pod_priority.is_empty() {
+            self.grace_period
+        } else {
+            sum_graces(&self.by_pod_priority)
+        };
+        if budget > MAX_SHUTDOWN_BUDGET {
+            return Err(format!(
+                "shutdown grace budget {}s exceeds the {}s (365 days) maximum",
+                budget.as_secs(),
+                MAX_SHUTDOWN_BUDGET.as_secs()
+            ));
+        }
         if !self.by_pod_priority.is_empty() {
             if !self.grace_period.is_zero() || !self.grace_period_critical_pods.is_zero() {
                 return Err(
@@ -242,6 +257,10 @@ impl NodeShutdownConfig {
         sum_graces(&self.groups())
     }
 }
+
+/// Largest node-shutdown budget accepted (365 days): the sum of every
+/// group's grace, which logind holds the host's shutdown for (F-332).
+pub const MAX_SHUTDOWN_BUDGET: Duration = Duration::from_secs(365 * 86_400);
 
 /// Saturating sum of the group graces (`Sum for Duration` panics on
 /// overflow; the graces are operator flags of any `u64` seconds — F-332).
@@ -953,15 +972,30 @@ mod tests {
     }
 
     /// F-332: by-priority graces of any `u64` seconds never overflow the
-    /// budget sum (`Sum for Duration` panicked) or the drain deadline.
+    /// budget sum (`Sum for Duration` panicked) or the logind delay; an
+    /// absurd budget is refused by the shared flag validation (server and
+    /// agent both go through `from_flags`).
     #[test]
-    fn huge_priority_graces_saturate() {
+    fn huge_priority_graces_saturate_and_are_refused() {
         let groups = parse_by_pod_priority("0=18446744073709551615,1000=1").unwrap();
-        let c = NodeShutdownConfig::from_flags(None, None, Some(groups)).unwrap();
-        assert_eq!(c.total(), Duration::MAX);
-        for g in c.groups() {
+        assert_eq!(sum_graces(&groups), Duration::MAX);
+        let err = NodeShutdownConfig::from_flags(None, None, Some(groups.clone())).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        let unchecked = NodeShutdownConfig {
+            grace_period: Duration::ZERO,
+            grace_period_critical_pods: Duration::ZERO,
+            by_pod_priority: groups,
+        };
+        assert_eq!(unchecked.total(), Duration::MAX);
+        for g in unchecked.groups() {
             assert!(crate::lifecycle::deadline_in(g.grace) >= tokio::time::Instant::now());
         }
+        let near_max = parse_by_pod_priority("0=18446744073709551600").unwrap();
+        assert!(NodeShutdownConfig::from_flags(None, None, Some(near_max)).is_err());
+        let period = NodeShutdownConfig::from_flags(Some(Duration::MAX), None, None);
+        assert!(period.is_err());
+        let edge = NodeShutdownConfig::from_flags(Some(MAX_SHUTDOWN_BUDGET), None, None).unwrap();
+        assert_eq!(edge.total(), MAX_SHUTDOWN_BUDGET);
     }
 
     #[test]

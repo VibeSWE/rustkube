@@ -52,6 +52,15 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_GRPC_TIMEOUT: Duration = Duration::from_secs(30 * 365 * 86_400);
 const _: () = assert!(MAX_GRPC_TIMEOUT.as_secs() < 99_999_999 * 3600);
 
+/// A request carrying `deadline` as its `grpc-timeout`, capped at
+/// [`MAX_GRPC_TIMEOUT`] (F-332: tonic's encoder panics above 99,999,999
+/// hours, and a user-set grace may be that long).
+fn timed_request<T>(req: T, deadline: Duration) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(req);
+    request.set_timeout(deadline.min(MAX_GRPC_TIMEOUT));
+    request
+}
+
 /// Per-call deadlines.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CriTimeouts {
@@ -192,10 +201,7 @@ impl CriClient {
                     format!("connection error: {e}"),
                 )
             })?;
-            let mut request = tonic::Request::new(req);
-            // F-332: tonic's `grpc-timeout` encoder panics above 99,999,999
-            // hours; a user-set grace may be that long.
-            request.set_timeout(deadline.min(MAX_GRPC_TIMEOUT));
+            let request = timed_request(req, deadline);
             grpc.unary(
                 request,
                 PathAndQuery::from_static(method),
@@ -590,5 +596,38 @@ mod tests {
         assert_eq!(ceil_secs(Duration::from_secs(30)), 30);
         assert_eq!(ceil_secs(Duration::from_millis(30_001)), 31);
         assert_eq!(ceil_secs(Duration::MAX), i64::MAX);
+    }
+
+    /// F-332 (R3-4): the `grpc-timeout` header at the boundaries. tonic
+    /// picks the finest unit with at most 8 digits; the cap (946,080,000 s)
+    /// encodes as minutes, and anything longer, `Duration::MAX` included,
+    /// is the cap, where tonic alone panics.
+    #[test]
+    fn grpc_timeout_header_is_capped() {
+        let header = |d: Duration| {
+            timed_request((), d)
+                .metadata()
+                .get("grpc-timeout")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        assert_eq!(header(Duration::ZERO).as_deref(), Some("0n"));
+        assert_eq!(header(Duration::from_secs(120)).as_deref(), Some("120000m"));
+        for d in [
+            MAX_GRPC_TIMEOUT,
+            MAX_GRPC_TIMEOUT + Duration::from_nanos(1),
+            Duration::from_secs(u64::try_from(i64::MAX).unwrap()),
+            Duration::from_secs(u64::MAX),
+            Duration::MAX,
+        ] {
+            assert_eq!(header(d).as_deref(), Some("15768000M"), "{d:?}");
+        }
+        let unclamped = std::panic::catch_unwind(|| {
+            tonic::Request::new(()).set_timeout(Duration::MAX);
+        });
+        assert!(
+            unclamped.is_err(),
+            "tonic's encoder no longer panics: drop the cap?"
+        );
     }
 }
