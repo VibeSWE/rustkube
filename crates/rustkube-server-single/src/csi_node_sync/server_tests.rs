@@ -2038,6 +2038,144 @@ async fn assert_undone(
     assert!(!sync.is_known(name));
 }
 
+/// Another writer's `x` entry with `node_id` on both objects of [`NODE`]
+/// (admin writes), replacing what is there.
+async fn replace_with(r: &RemoteClient, name: &str, node_id: &str) -> CSINodeDriver {
+    let n = node(r).await.unwrap();
+    admin_patch_node(
+        r,
+        serde_json::json!({"metadata": {"annotations": {
+            NODE_ID_KEY: ids_with(&n, &[(name, node_id)]),
+        }}}),
+    )
+    .await;
+    let replacement = CSINodeDriver {
+        name: name.to_owned(),
+        node_id: node_id.to_owned(),
+        ..CSINodeDriver::default()
+    };
+    let mut c = csi_node(r).await.unwrap();
+    let drivers = c.spec.drivers.get_or_insert_with(Vec::new);
+    drivers.retain(|d| d.name != name);
+    drivers.push(replacement.clone());
+    r.update_typed(&admin(), &Kube::new(c), &UpdateOptions::default())
+        .await
+        .expect("another writer's CSINode entry");
+    replacement
+}
+
+async fn assert_replacement_kept(r: &RemoteClient, replacement: &CSINodeDriver, why: &str) {
+    assert_eq!(
+        node_ids(&node(r).await.unwrap())
+            .get(&replacement.name)
+            .map(String::as_str),
+        Some(replacement.node_id.as_str()),
+        "the replacement nodeid entry stays ({why})"
+    );
+    assert_eq!(
+        find(&csi_node(r).await.unwrap(), &replacement.name).as_ref(),
+        Some(replacement),
+        "the replacement CSINode entry stays ({why})"
+    );
+}
+
+/// F-321 A2-4-R4-2: a same-name writer publishing another `nodeID` on both
+/// objects while the attempt's `CSINode` `PUT` is held (which then fails
+/// with a genuine `409`, and the retry with the immutable conflict) owns
+/// its replacement: the failed attempt's undo removes only the `nodeID` it
+/// wrote, and later passes, the start-up grace (snapshot taken before)
+/// expired, never reclaim it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_written_during_an_attempt_survives_its_undo() {
+    const X: &str = "x.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, builtin) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    let (faults, _registry, sync) = racing_sync(&handle);
+    let sync = sync.with_startup_grace(Duration::from_secs(2));
+    let mut removals = BTreeSet::new();
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{errors:?}");
+
+    faults.barrier.store(true, Ordering::SeqCst);
+    let hook = tokio::spawn({
+        let sync = sync.clone();
+        async move {
+            sync.before_commit(Arc::new(registered(X, "x-1", None, &[])))
+                .await
+        }
+    });
+    faults.barrier_arrived.notified().await;
+    assert_eq!(
+        node_ids(&node(r).await.unwrap()).get(X).map(String::as_str),
+        Some("x-1"),
+        "the attempt's Node write landed"
+    );
+    let replacement = Box::pin(replace_with(r, X, "x-2")).await;
+    faults.barrier_release.notify_one();
+    let st = hook.await.unwrap().expect_err("immutable conflict");
+    assert!(!st.is_transient(), "{st:?}");
+    for _ in 0..2 {
+        let errors = Box::pin(sync.pass(&mut removals)).await;
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    Box::pin(assert_replacement_kept(r, &replacement, "undo")).await;
+
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    for _ in 0..2 {
+        let errors = Box::pin(sync.pass(&mut removals)).await;
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    Box::pin(assert_replacement_kept(
+        r,
+        &replacement,
+        "past the start-up grace",
+    ))
+    .await;
+    assert_eq!(find(&csi_node(r).await.unwrap(), BUILTIN), Some(builtin));
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321 A2-4-R4-2: start-up reconciliation reclaims only what its
+/// start-up snapshot listed: a driver another writer publishes after the
+/// first pass is never reclaimed once the grace expired, while one the
+/// snapshot listed (not registered) is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_startup_snapshot_never_reclaims_a_later_publication() {
+    const OLD: &str = "old.csi.example.com";
+    const LATER: &str = "later.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, builtin) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    let stale = Box::pin(replace_with(r, OLD, "old-1")).await;
+    let (_, _registry, sync) = racing_sync(&handle);
+    let sync = sync.with_startup_grace(Duration::from_secs(2));
+    let mut removals = BTreeSet::new();
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    Box::pin(assert_replacement_kept(r, &stale, "within the grace")).await;
+    let later = Box::pin(replace_with(r, LATER, "later-1")).await;
+
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    for _ in 0..2 {
+        let errors = Box::pin(sync.pass(&mut removals)).await;
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    Box::pin(assert_replacement_kept(
+        r,
+        &later,
+        "published after start-up",
+    ))
+    .await;
+    let c = csi_node(r).await.unwrap();
+    assert!(!names(&c).contains(OLD), "the snapshot's stale entry goes");
+    assert!(!node_ids(&node(r).await.unwrap()).contains_key(OLD));
+    assert_eq!(find(&c, BUILTIN), Some(builtin));
+
+    handle.shutdown().await.unwrap();
+}
+
 /// Polls the hook (`hook`) until a 2 s deadline cancels it, as the
 /// watcher's would; by then the attempt's write must be held.
 async fn cancel_at_barrier<F: Future>(faults: &Faults, hook: F) {
