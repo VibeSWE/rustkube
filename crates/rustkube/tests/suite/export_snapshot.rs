@@ -1902,7 +1902,7 @@ fn adopted_csi_pv(name: &str, path: &str, reclaim: &str, node: Option<&str>) -> 
 /// `extra`).
 fn export_pvs(
     tag: &str,
-    pvs: Vec<PersistentVolume>,
+    pvs: &[PersistentVolume],
     extra: &[&str],
 ) -> (super::Out, std::path::PathBuf) {
     let records: Vec<PersistentVolume> = pvs
@@ -1912,7 +1912,7 @@ fn export_pvs(
         .collect();
     export_pvs_recorded(
         tag,
-        &pvs,
+        pvs,
         &records,
         &["--target-provider", "identity"],
         extra,
@@ -1990,7 +1990,7 @@ fn cli_export_refuses_csi_pvs_adopted_outside_import() {
         {
             let (refused, out) = export_pvs(
                 &format!("csi-adopted-{tag}-{i}"),
-                vec![adopted_csi_pv("pvc-a", path, "Retain", node)],
+                &[adopted_csi_pv("pvc-a", path, "Retain", node)],
                 extra,
             );
             assert_eq!(
@@ -2142,7 +2142,7 @@ fn cli_export_rancher_local_path_pv_only_as_a_pinned_existing_directory() {
         ),
         unrelated.clone(),
     ];
-    let (ok, out) = export_pvs("rancher-ok", pvs.clone(), &["-o", "json"]);
+    let (ok, out) = export_pvs("rancher-ok", &pvs, &["-o", "json"]);
     assert_eq!(ok.code, 0, "stdout={} stderr={}", ok.stdout, ok.stderr);
     let r1 = exported_pv(&out, "pvc-r1");
     let hp = r1.spec.persistent_volume_source.host_path.as_ref().unwrap();
@@ -2203,7 +2203,7 @@ fn cli_export_rancher_local_path_pv_only_as_a_pinned_existing_directory() {
     assert_eq!(vols[3]["kind"], "hostPath");
 
     // The text report names each volume's directory and its one node.
-    let (text, _) = export_pvs("rancher-text", pvs, &[]);
+    let (text, _) = export_pvs("rancher-text", &pvs, &[]);
     assert_eq!(
         text.code, 0,
         "stdout={} stderr={}",
@@ -2328,7 +2328,11 @@ fn cli_export_rancher_local_path_pv_only_as_a_pinned_existing_directory() {
             .into_iter()
             .enumerate()
         {
-            let (refused, out) = export_pvs(&format!("rancher-{tag}-{i}"), vec![pv.clone()], extra);
+            let (refused, out) = export_pvs(
+                &format!("rancher-{tag}-{i}"),
+                std::slice::from_ref(&pv),
+                extra,
+            );
             assert_ne!(
                 refused.code, 0,
                 "{tag} {extra:?}: stdout={}",
@@ -2775,7 +2779,7 @@ fn cli_export_every_local_csi_volume_needs_a_single_node_pin() {
                 .enumerate()
             {
                 let tag = format!("11c-{name}-{i}");
-                let (refused, out) = export_pvs(&tag, vec![pv.clone()], extra);
+                let (refused, out) = export_pvs(&tag, std::slice::from_ref(&pv), extra);
                 assert_eq!(refused.code, 6, "{tag}: stdout={}", refused.stdout);
                 assert!(
                     refused.stdout.contains(&name)
@@ -2817,7 +2821,7 @@ fn cli_export_every_local_csi_volume_needs_a_single_node_pin() {
         .driver = "seaweedfs-csi-driver".to_owned();
     let (ok, out) = export_pvs(
         "11c-pass",
-        vec![good, manual.clone(), external.clone()],
+        &[good, manual.clone(), external.clone()],
         &["-o", "json"],
     );
     assert_eq!(ok.code, 0, "stdout={} stderr={}", ok.stdout, ok.stderr);
