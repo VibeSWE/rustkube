@@ -1485,7 +1485,8 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
 
 /// The node controller's periodic pass: every Node naming no range is
 /// queued again ([`NodeQueue::wake_waiters`]; one in backoff keeps its
-/// deadline).
+/// deadline), and so is every Node whose retry deadline passed untaken
+/// ([`NodeQueue::requeue_overdue`]).
 const NODE_RESYNC_PERIOD: Duration = Duration::from_secs(30);
 
 /// Node names one Node informer event queues for reconciliation. A deletion
@@ -1820,6 +1821,7 @@ pub async fn run_node_controller_with_join<C>(
             }
             _ = resync.tick() => {
                 queue.wake_waiters(lacking(&node_inf));
+                queue.requeue_overdue();
                 continue;
             }
             // A block freed outside a Node event (a refused or fenced
