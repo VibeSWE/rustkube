@@ -2,13 +2,14 @@
 """Echo admission webhook for adm-proof: logs every AdmissionReview's request (operation, kind, name, dryRun,
 options) as one JSON line and always allows. Usage: echo_webhook.py <port> <cert> <key> <log.jsonl> [<slow-file>]
 The apiserver appends ?timeout=<n>s to the URL: the hook name is the path without the query (r4 run 49253939669 logged
-"mutating?timeout=10s", so no case matched). r4 races: the FIRST validating review of a name listed in <slow-file> (re-read per request) is held for 6 s."""
+"mutating?timeout=10s", so no case matched). r4 races: the FIRST validating review of a name listed in <slow-file> (re-read per request) is held for 6 s; an entry
+"<name>@<n>" holds the n-th validating review of that name instead (r5: pause a DELETE in its removal review)."""
 import json, os, ssl, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 port, cert, key, logp = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 slowp = sys.argv[5] if len(sys.argv) > 5 else None
-held, lock = set(), threading.Lock()
+held, seen, lock = set(), {}, threading.Lock()
 
 class H(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -20,10 +21,15 @@ class H(BaseHTTPRequestHandler):
                "oldUid": ((req.get("oldObject") or {}).get("metadata") or {}).get("uid"), "t": time.time()}
         hold = False
         if slowp and self.path.split("?", 1)[0].strip("/") == "validating" and os.path.exists(slowp):
-            names = set(open(slowp).read().split())
+            want = {}   # name -> None (the first review while listed, as in r4) | n (the n-th review of that name)
+            for e in open(slowp).read().split():
+                n, _, k = e.partition("@")
+                want[n] = int(k) if k.isdigit() else None
             with lock:
-                if req.get("name") in names and req.get("name") not in held:
-                    held.add(req.get("name")); hold = True
+                nm = req.get("name")
+                seen[nm] = seen.get(nm, 0) + 1
+                if nm in want and nm not in held and (want[nm] is None or seen[nm] == want[nm]):
+                    held.add(nm); hold = True
         rec["held"] = hold
         if hold:
             time.sleep(6)

@@ -504,6 +504,76 @@ why="delete held in the webhook (rc=$arc: $(bsum "$(cat "$R/r5hold-A.out" 2>/dev
 [ "$prc" = 0 ] && [ "$gh" != gone ] && [[ "$(fld fin "$gh")" == *example.com/hold* ]] && case_line hold_finalizer_gained_before_removal_retained PASS "$why" \
   || case_line hold_finalizer_gained_before_removal_retained FAIL "$why (want the object kept with example.com/hold)"
 k patch configmap rk-r5-hold -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+# (r5 worker notes, coordinator 2026-12-14; compared with kind, reported as INFO lines, audit2 judges)
+# R3-01 CRD first-delete retry: a finalizer-held CRD; A = DELETE ?gracePeriodSeconds=-1 held in its first validating
+# review, B = plain DELETE committing meanwhile. In RustKube the CRD finalizer settles inside B, so A's retry really
+# changes the object (A rv != B rv); report codes, rvs, review counts and B's deletionTimestamp kept.
+k apply -f - >/dev/null 2>>"$O/ops.err" <<'EOF' || log "racers CRD apply failed"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: racers.rkadm.example.com, labels: {rk-adm: "1"}, finalizers: [example.com/hold]}
+spec:
+  group: rkadm.example.com
+  scope: Namespaced
+  names: {plural: racers, singular: racer, kind: Racer}
+  versions: [{name: v1, served: true, storage: true, schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}}]
+EOF
+for _ in $(seq 1 30); do [ "$(k get crd racers.rkadm.example.com -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ] && break; sleep 1; done
+RCP=/apis/apiextensions.k8s.io/v1/customresourcedefinitions/racers.rkadm.example.com
+m=$(mark); echo racers.rkadm.example.com >>"$R/slow.txt"
+( arc=0; k delete --raw "$RCP?gracePeriodSeconds=-1" >"$R/racers-A.out" 2>&1 || arc=$?; echo "$arc" >"$R/racers-A.rc" ) &
+apid=$!; sleep 1.5
+brc=0; k delete --raw "$RCP" >"$R/racers-B.out" 2>&1 || brc=$?
+wait "$apid" || true; arc=$(cat "$R/racers-A.rc" 2>/dev/null || echo "?")
+k get --raw "$RCP" >"$R/racers-G.out" 2>&1 || true; cp "$R"/racers-*.out "$O/" 2>/dev/null || true
+cv=$(python3 -I - "$R/racers-A.out" "$R/racers-B.out" "$R/racers-G.out" <<'PY2'
+import json, sys
+def load(p):
+    try: return json.load(open(p))
+    except (ValueError, OSError): return {}
+a, b, g = (load(p) for p in sys.argv[1:4])
+m = lambda d: d.get("metadata") or {}
+print(m(a).get("resourceVersion", "-"), m(b).get("resourceVersion", "-"), m(g).get("resourceVersion", "-"),
+      "yes" if m(g).get("deletionTimestamp") and m(g).get("deletionTimestamp") == m(b).get("deletionTimestamp") else "no",
+      ",".join(m(g).get("finalizers") or []) or "-")
+PY2
+)
+read -r crva crvb crvg cdtk cfin <<<"$cv"
+echo "CASE crd_first_delete_retry_info INFO A(-1, held) rc=$arc rv=$crva; B rc=$brc rv=$crvb; GET rv=$crvg; A rv != B rv: $([ "$crva" != "$crvb" ] && echo yes || echo no); B's deletionTimestamp kept: $cdtk; finalizers: $cfin; reviews v/m $(revs "$m" racers.rkadm.example.com)" | tee -a "$O/cases.txt"
+k patch crd racers.rkadm.example.com --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+
+# R4-04 zero-grace Pod relabelled during A's paused removal: A = DELETE gracePeriodSeconds 0 (pinned to the created rv,
+# and unpinned) held in its SECOND validating review (the removal step); B relabels the Pod meanwhile. Upstream
+# ShouldDeleteDuringUpdate: B's update removes the Pod; A then returns 200 with the object its own update wrote.
+for var in pinned free; do
+  pn=rk-r5-zg-$var
+  k apply -f - >/dev/null 2>>"$O/ops.err" <<EOF || log "$pn apply failed"
+apiVersion: v1
+kind: Pod
+metadata: {name: $pn, namespace: $NS}
+spec: {nodeName: rk-r5-ghost-node, terminationGracePeriodSeconds: 30, containers: [{name: c, image: registry.k8s.io/pause:3.10}]}
+EOF
+  PP=/api/v1/namespaces/$NS/pods/$pn
+  crv=$(k get --raw "$PP" 2>/dev/null | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["metadata"]["resourceVersion"])' 2>/dev/null || true)
+  if [ "$var" = pinned ]; then body="{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"gracePeriodSeconds\":0,\"preconditions\":{\"resourceVersion\":\"$crv\"}}"
+  else body='{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":0}'; fi
+  printf '%s' "$body" >"$R/zg-$var.json"
+  m=$(mark); echo "$pn@2" >>"$R/slow.txt"
+  ( arc=0; k delete --raw "$PP" -f "$R/zg-$var.json" >"$R/zg-$var-A.out" 2>&1 || arc=$?; echo "$arc" >"$R/zg-$var-A.rc" ) &
+  apid=$!
+  for _ in $(seq 1 40); do python3 -I -c 'import json,sys; sys.exit(0 if any(l.strip() and (lambda r: r["name"]==sys.argv[2] and r.get("held"))(json.loads(l)) for l in open(sys.argv[1])) else 1)' "$WL" "$pn" 2>/dev/null && break
+    [ "$(k get --raw "$PP" 2>/dev/null | python3 -Ic 'import json,sys; print(bool(json.load(sys.stdin)["metadata"].get("deletionTimestamp")))' 2>/dev/null)" = True ] && break; sleep 0.25; done
+  sleep 0.5
+  brc=0; k patch pod "$pn" -n "$NS" --type=merge -p '{"metadata":{"labels":{"raced":"yes"}}}' >"$R/zg-$var-B.out" 2>&1 || brc=$?
+  wait "$apid" || true; arc=$(cat "$R/zg-$var-A.rc" 2>/dev/null || echo "?"); sleep 1
+  cp "$R"/zg-"$var"-*.out "$O/" 2>/dev/null || true
+  am=$(python3 -I -c 'import json,sys
+try: d = json.load(open(sys.argv[1])); m = d.get("metadata") or {}
+except (ValueError, OSError): print("A-body-unreadable"); sys.exit()
+print("dt=" + ("set" if m.get("deletionTimestamp") else "-") + " dgps=" + str(m.get("deletionGracePeriodSeconds")) + " raced=" + str((m.get("labels") or {}).get("raced")))' "$R/zg-$var-A.out")
+  echo "CASE pod_zero_grace_relabel_${var}_info INFO A(grace 0, ${var}) rc=$arc [$am]; B relabel rc=$brc ($(tr '\n' ' ' <"$R/zg-$var-B.out" | cut -c1-120)); after: $(getm "$PP"); reviews v/m $(revs "$m" "$pn")" | tee -a "$O/cases.txt"
+  k delete pod "$pn" -n "$NS" --grace-period=0 --force >/dev/null 2>&1 || true
+done
 log "[last] Pod DELETE gracePeriodSeconds=int64 max (killed the server on rc16 and r4b: run last, then check the server survived)"
 pgcase pod_delete_grace_max rk-pgmax "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"gracePeriodSeconds\":$I64MAX}" "o.get('gracePeriodSeconds') == $I64MAX" "$I64MAX"
 sleep 5
