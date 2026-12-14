@@ -845,6 +845,31 @@ print(json.dumps([r.get("oldSeq") for r in recs], separators=(",", ":")))
 PY
 )
 val r6_02_oldseq "A=$(cat "$R/r7p-seq-A.code" 2>/dev/null || echo '?') validating-oldSeq=$sq"
+# ---- r8 (coordinator 2026-12-14, audit2 R7-01/R7-02 on b8ebc1473; R7-03 is unit-level): values compared POS == kind
+#   [RC16FB-02-A2-R7-01] r7_01_dryrun_pinned_race: dryRun=All DELETE of a finalizer-free Widget pinned to its rv, held in
+#     review 1 while a label PATCH lands: HTTP code + normalized body + DELETE reviews per hook (kind: 200, one per hook)
+#   [RC16FB-02-A2-R7-02] r7_02_pending_repeat_pinned_race: a Widget already pending deletion (hold finalizer, deletionTimestamp
+#     set): a repeated DELETE pinned to its current rv, held in review 1 while a label PATCH lands: HTTP code + normalized
+#     Status + DELETE reviews per hook (kind: 409)
+log "[r8] R7-01 dry-run pinned DELETE racing a PATCH, R7-02 repeated pinned DELETE of a pending Widget racing a PATCH"
+plain_w rk-r8-dry | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r8-dry apply failed"
+rv1=$(rv_of "$WDP/rk-r8-dry"); m=$(mark); echo rk-r8-dry >>"$R/slow.txt"
+( rawreq DELETE "$WDP/rk-r8-dry" "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"dryRun\":[\"All\"],\"preconditions\":{\"resourceVersion\":\"$rv1\"}}" "$O/r8-dry-A.json" >"$R/r8-dry-A.code" ) &
+apid=$!; sleep 1.5
+k patch widget rk-r8-dry -n "$NS" --type=merge -p '{"metadata":{"labels":{"raced":"yes"}}}' >/dev/null 2>&1 || log "rk-r8-dry relabel failed"
+wait "$apid" || true; sleep 1; r=$(revs "$m" rk-r8-dry)
+val r7_01_dryrun_pinned_race "$(normst "$(cat "$R/r8-dry-A.code" 2>/dev/null || echo '?')" "$O/r8-dry-A.json") validating=$(echo "$r" | cut -d' ' -f1) mutating=$(echo "$r" | cut -d' ' -f2) after=$(getm "$WDP/rk-r8-dry" | cut -d' ' -f1 | sed 's/rv=[0-9]*/present/')"
+plain_w rk-r8-pend example.com/hold | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r8-pend apply failed"
+k delete widget rk-r8-pend -n "$NS" --wait=false >/dev/null 2>&1 || log "rk-r8-pend first delete failed"; sleep 1
+rv2=$(rv_of "$WDP/rk-r8-pend"); dt2=$(fld dt "$(getm "$WDP/rk-r8-pend")"); m=$(mark); echo rk-r8-pend >>"$R/slow.txt"
+( rawreq DELETE "$WDP/rk-r8-pend" "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"preconditions\":{\"resourceVersion\":\"$rv2\"}}" "$O/r8-pend-A.json" >"$R/r8-pend-A.code" ) &
+apid=$!; sleep 1.5
+k patch widget rk-r8-pend -n "$NS" --type=merge -p '{"metadata":{"labels":{"raced":"yes"}}}' >/dev/null 2>&1 || log "rk-r8-pend relabel failed"
+wait "$apid" || true; sleep 1; r=$(revs "$m" rk-r8-pend)
+val r7_02_pending_repeat_pinned_race "$(normst "$(cat "$R/r8-pend-A.code" 2>/dev/null || echo '?')" "$O/r8-pend-A.json") validating=$(echo "$r" | cut -d' ' -f1) mutating=$(echo "$r" | cut -d' ' -f2) pending-before=$([ "$dt2" != - ] && [ -n "$dt2" ] && echo yes || echo no)"
+k patch widget rk-r8-pend -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+k delete widget rk-r8-dry -n "$NS" --wait=false >/dev/null 2>&1 || true
+
 echo "CASE r7p_values_info INFO $(tr '\n' ' ' <"$O/values.txt" | cut -c1-900)" | tee -a "$O/cases.txt"
 k delete widget rk-r7p-cnt rk-r7p-seq -n "$NS" --wait=false >/dev/null 2>&1 || true
 
