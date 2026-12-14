@@ -506,12 +506,11 @@ impl NodeCidrAllocator {
         // (re-)create its Node with the pinned block.
         self.pending
             .retain(|name, p| match seen.get(name.as_str()) {
-                // Observed: the snapshot holds whatever the Node names.
-                Some((true, _)) => false,
                 // Unchanged target: a late commit of our write is still possible.
                 Some((false, rv)) => p.target_rv == *rv,
-                // Gone: a preconditioned write can no longer commit.
-                None => false,
+                // Observed (the snapshot holds whatever the Node names), or
+                // gone (a preconditioned write can no longer commit).
+                Some((true, _)) | None => false,
             });
         self.snapshot_rv = got;
         Ok(())
