@@ -187,3 +187,98 @@ async fn a_pod_bound_mid_drain_is_rejected_at_once_through_the_shipped_path() {
     );
     handle.shutdown().await.unwrap();
 }
+
+/// F-336: stopping the server never waits out a pod's graceful kill. A pod
+/// deleted with a 3600 s grace whose container ignores `SIGTERM` is
+/// mid-kill when the server stops; the stop still finishes promptly (the
+/// kubelet abandons the kill, as upstream's does on its signal:
+/// `cmd/kubelet/app/server.go:304,1004-1009`). After the restart the pod is
+/// still in the API (terminating, or already finished by the new kubelet)
+/// and a force delete removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_stop_does_not_wait_out_a_long_graceful_kill() {
+    let dir = TempDir::new().unwrap();
+    let node = "f336-node";
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let fake = handle.fake_kubelet().unwrap().clone();
+    fake.runtime
+        .script("app", ContainerScript::default().ignoring_sigterm());
+    let mut p = sample_pod(NS, "slow-kill");
+    p.0.spec.node_name = node.to_owned();
+    p.0.spec.termination_grace_period_seconds = Some(3600);
+    remote
+        .create_typed(&ctx, &p, &CreateOptions::default())
+        .await
+        .unwrap();
+    wait_for_pod_running(&remote, &ctx, NS, "slow-kill", Duration::from_secs(30)).await;
+    remote
+        .delete_typed::<PodObj>(
+            &ctx,
+            NamespaceScope::namespaced(NS),
+            "slow-kill",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !fake
+        .runtime
+        .op_names()
+        .iter()
+        .any(|op| op.starts_with("stop app#0 grace=3"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "graceful kill never started: {:?}",
+            fake.runtime.op_names()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let stopping = Instant::now();
+    let stopped = tokio::time::timeout(Duration::from_secs(60), handle.shutdown()).await;
+    let took = stopping.elapsed();
+    assert!(
+        stopped.is_ok(),
+        "server stop waited out the 3600 s graceful kill (still stopping after {took:?})"
+    );
+    stopped.unwrap().unwrap();
+    assert!(took < Duration::from_secs(30), "server stop took {took:?}");
+
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .expect("restart");
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    if let Some(pod) = get_pod(&remote, "slow-kill").await {
+        assert!(
+            pod.metadata.deletion_timestamp.is_some(),
+            "{:?}",
+            pod.metadata
+        );
+        let forced = remote
+            .delete_typed::<PodObj>(
+                &ctx,
+                NamespaceScope::namespaced(NS),
+                "slow-kill",
+                &DeleteOptions {
+                    grace_period_seconds: Some(0),
+                    ..DeleteOptions::default()
+                },
+            )
+            .await;
+        assert!(
+            forced.as_ref().is_ok() || forced.as_ref().is_err_and(ClientError::is_not_found),
+            "{forced:?}"
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while get_pod(&remote, "slow-kill").await.is_some() {
+        assert!(Instant::now() < deadline, "slow-kill never removed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    handle.shutdown().await.unwrap();
+}
