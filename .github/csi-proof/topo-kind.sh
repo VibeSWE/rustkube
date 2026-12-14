@@ -40,6 +40,26 @@ until_true 300 plugin_up || die "hostpath driver never registered"
 for _ in $(seq 1 60); do [ -n "$(lbl)" ] && break; sleep 1; done
 log "[1] registered: label '$(lbl)', nodeid $(kc get node "$N" -o jsonpath='{.metadata.annotations.csi\.volume\.kubernetes\.io/nodeid}')"
 val label_after_registration "$(pres "$(lbl)")"
+# r8/r9 reference values: CSINode/nodeid after registration, a late nodeid write and a changed label value after 30 s
+nid() { kc get node "$N" -o jsonpath='{.metadata.annotations.csi\.volume\.kubernetes\.io/nodeid}' 2>/dev/null || true; }
+nid_for() { nid | python3 -I -c 'import json,sys
+s=sys.stdin.read().strip()
+try: print(json.loads(s).get(sys.argv[1], "") if s else "")
+except ValueError: print("UNPARSABLE")' "$1"; }
+val csinode_entry_after_registration "$([ "$(listed)" -ge 1 ] && echo present || echo absent)"
+val nodeid_entry_after_registration "$(pres "$(nid_for "$DRV")")"
+LATE=rkf-late.csi.example.com
+python3 -I - "$(nid)" "$LATE" >"$R/late-nid.json" <<'PYL'
+import json, sys
+s = sys.argv[1].strip(); d = json.loads(s) if s else {}
+d[sys.argv[2]] = "late-1"
+print(json.dumps({"metadata": {"annotations": {"csi.volume.kubernetes.io/nodeid": json.dumps(d, separators=(",", ":"))}}}))
+PYL
+kc patch node "$N" --type=merge --patch-file "$R/late-nid.json" >/dev/null 2>&1 || log "late nodeid patch refused"
+sleep 30; val r8_late_nodeid_after_30s "$(pres "$(nid_for "$LATE")")"
+kc label node "$N" --overwrite "$TK=rk-changed" >/dev/null 2>&1 || true
+sleep 30; [ "$(lbl)" = "$N" ] && val r8_changed_label_after_30s restored || val r8_changed_label_after_30s changed
+kc label node "$N" --overwrite "$TK=$N" >/dev/null 2>&1 || true
 kc label node "$N" "$TK-" >/dev/null 2>&1 || true; sleep 90; La=$(lbl); val a2_2_after_periodic_90s "$(pres "$La")"
 docker exec "$N" systemctl restart kubelet || die "kubelet restart"
 sleep 10; until_true 240 plugin_up || true; sleep 90; Lr=$(lbl); val a2_2_after_restart_90s "$(pres "$Lr")"
@@ -48,6 +68,13 @@ kc delete pod -n default csi-hostpathplugin-0 --wait=false >/dev/null 2>&1 || tr
 sleep 5; until_true 240 plugin_up || true
 for _ in $(seq 1 120); do [ -n "$(lbl)" ] && break; sleep 1; done; Lb=$(lbl); val a2_2_after_reregistration "$(pres "$Lb")"
 echo "CASE kind_a2_2_reference INFO periodic 90 s '$La', kubelet restart + 90 s '$Lr', removed again 30 s '$Lp', plugin re-registered '$Lb'" | tee -a "$O/cases.txt"
+# deregistration reference: delete the plugin StatefulSet, then CSINode / nodeid / label
+kc delete statefulset -n default csi-hostpathplugin --wait=false >/dev/null 2>&1 || true
+until_true 120 sh -c "! kubectl --kubeconfig $KC get pod -n default csi-hostpathplugin-0" || true
+for _ in $(seq 1 120); do [ "$(listed)" -eq 0 ] && [ -z "$(nid_for "$DRV")" ] && break; sleep 1; done
+val after_deregister_csinode_entry "$([ "$(listed)" -ge 1 ] && echo present || echo absent)"
+val after_deregister_nodeid_entry "$(pres "$(nid_for "$DRV")")"
+val after_deregister_label "$(pres "$(lbl)")"
 kc get node "$N" -o yaml >"$O/node.yaml" 2>&1 || true
 docker exec "$N" journalctl -u kubelet --no-pager 2>/dev/null | grep -i 'csi\|topolog' | tail -200 >"$O/kubelet-csi.log" || true
 exit 0

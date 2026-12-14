@@ -239,8 +239,11 @@ jobs:
           if vk:
               print("\n| value | ledger id | neg | pos | kind (upstream v1.37.3) | pos == kind |\n|---|---|---|---|---|---|")
               for k in sorted(vk):
-                  t = "[F-321-A2-2]" if k.startswith("a2_2_") else "[parity]"
-                  ok = vp.get(k) == vk[k]; bad += not ok
+                  t = "[F-321-A2-2]" if k.startswith("a2_2_") else {"r8_late_nodeid_after_30s": "[F-321-A2-4-R6-5]", "r8_changed_label_after_30s": "[F-321-R8-LABEL]"}.get(k, "[parity]")
+                  ok = vp.get(k) == vk[k]
+                  if k.startswith("r8_"):   # RustKube repairs these by design (upstream does not): reported, not gated
+                      print(f"| {k} | {t} | {vn.get(k, '-')} | {vp.get(k, '<missing>')} | {vk[k]} | {'same' if ok else 'intended deviation'} |"); continue
+                  bad += not ok
                   print(f"| {k} | {t} | {vn.get(k, '-')} | {vp.get(k, '<missing>')} | {vk[k]} | {'PASS' if ok else 'FAIL'} |")
           sys.exit(1 if bad or not pos else 0)
           PY

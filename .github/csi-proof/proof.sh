@@ -47,6 +47,15 @@
 #                        labels the Node again, nodeid entry + CSINode entry present
 #   topo_r6_fc01a_{no_local_csi,failed_local_csi}_external_host_kept  [RC16FC-01-A] with the built-in driver disabled /
 #                        failed (<data-dir>/csi-local a symlink) a topology PVC binds and a pod mounts it via the external driver
+#   r8/r9 (coordinator 2026-12-14; fake plugins = fake_plugin.py over grpcio):
+#   topo_r8_r6_5_late_node_write_repaired  [F-321-A2-4-R6-5] after a restart a late nodeid write (an unregistered driver's
+#                        entry) is removed within the 30 s resync; topo_r8_changed_label_value_restored [F-321-R8-LABEL] an
+#                        admin-overwritten value of the registered driver's topology label is restored within 30 s
+#   topo_r8_r7_4_refused_before_scan_unpublished  [F-321-A2-4-R7-4] a fake driver whose NotifyRegistrationStatus(true)
+#                        fails while 12 hold sockets keep the initial scan open: absent from the CSINode and nodeid annotation
+#   topo_r8_r7_5_stale_nodeid_pruned_near_full_budget  [F-321-A2-4-R7-5] a fake driver's nodeID left by the previous process
+#                        (plugin gone) is pruned after a restart with the annotations at 262128 B; padding kept, no 422
+#   topo_conflict_restart is INFO from r8 on (a changed value is restored before the restart can see it)
 #   topo_joined_*        the same on a joined agent node: .github/csi-proof/topo-joined.sh (nspawn two-node job)
 # Exit 0 after the cases are written (the pair verdict is computed by the workflow), 4 on a setup failure.
 set -euo pipefail
@@ -55,7 +64,9 @@ mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/values.txt"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
 # audit2 ledger tags (user rule 2026-12-14; coordinator F-321 r6 READY): untagged counted cases read [parity]; INFO lines untagged
 declare -A TAG=([topo_r6_a2_2_admin_removed_periodic_then_reregistered]="[F-321-A2-2]" [topo_r6_a2_1_no_local_csi_external_labels]="[F-321-A2-1]"
-  [topo_r6_fc01a_no_local_csi_external_host_kept]="[RC16FC-01-A]" [topo_r6_fc01a_failed_local_csi_external_host_kept]="[RC16FC-01-A]")
+  [topo_r6_fc01a_no_local_csi_external_host_kept]="[RC16FC-01-A]" [topo_r6_fc01a_failed_local_csi_external_host_kept]="[RC16FC-01-A]"
+  [topo_r8_r6_5_late_node_write_repaired]="[F-321-A2-4-R6-5]" [topo_r8_r7_4_refused_before_scan_unpublished]="[F-321-A2-4-R7-4]"
+  [topo_r8_r7_5_stale_nodeid_pruned_near_full_budget]="[F-321-A2-4-R7-5]" [topo_r8_changed_label_value_restored]="[F-321-R8-LABEL]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 val() { echo "VAL $1 $2" | tee -a "$O/values.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -232,6 +243,42 @@ EOF
   kc logs -n default csi-hostpathplugin-0 -c csi-provisioner >"$O/pre-unregister-provisioner.log" 2>&1 || true
   kc delete pod rk-topo --wait=true --timeout=120s >/dev/null 2>&1 || true
   kc delete pvc rk-topo --wait=true --timeout=120s >/dev/null 2>&1 || true
+  log "[3r8a] F-321 r8: a previous process's late Node write is repaired (R6-5); a changed label value is restored"
+  # helpers for the r8/r9 legs
+  nid_for() { nid | python3 -I -c 'import json,sys
+s=sys.stdin.read().strip()
+try: print(json.loads(s).get(sys.argv[1], "") if s else "")
+except ValueError: print("UNPARSABLE:" + s[:80])' "$1"; }
+  csin() { kc get csinode "$NODE" -o jsonpath='{.spec.drivers[*].name}' 2>/dev/null | tr ' ' '\n' | grep -cx -- "$1" || true; }
+  csin_n=$(csin "$DRV"); nid_n=$(nid_entry)
+  val csinode_entry_after_registration "$([ "$csin_n" -ge 1 ] && echo present || echo absent)"
+  val nodeid_entry_after_registration "$([ -n "$nid_n" ] && echo present || echo absent)"
+  stop_server; start_server || log "server not ready (r8a restart)"; until_true 240 plugin_up || log "driver not re-registered (r8a)"
+  sleep 10
+  LATE=rkf-late.csi.example.com
+  python3 -I - "$(nid)" "$LATE" >"$R/late-nid.json" <<'PY'
+import json, sys
+s = sys.argv[1].strip(); d = json.loads(s) if s else {}
+d[sys.argv[2]] = "late-1"
+print(json.dumps({"metadata": {"annotations": {"csi.volume.kubernetes.io/nodeid": json.dumps(d, separators=(",", ":"))}}}))
+PY
+  landed=$(kc patch node "$NODE" --type=merge --patch-file "$R/late-nid.json" -o jsonpath='{.metadata.annotations.csi\.volume\.kubernetes\.io/nodeid}' 2>"$O/late-nid.err" || true)
+  t0=$SECONDS; gone_at=""
+  for _ in $(seq 1 40); do [ -z "$(nid_for "$LATE")" ] && { gone_at=$((SECONDS - t0)); break; }; sleep 1; done
+  hpn=$(nid_entry)
+  val r8_late_nodeid_after_30s "$([ -n "$gone_at" ] && [ "$gone_at" -le 30 ] && echo absent || echo present)"
+  why="after a server restart (registered again: $(csin "$DRV")), a late nodeid write adding $LATE=late-1 landed as '${landed:0:160}' ($(head -c 120 "$O/late-nid.err" | tr '\n' ' ')); removed after: ${gone_at:-never (40 s)} s; $DRV entry '$hpn'"
+  if [[ "$landed" == *"$LATE"* ]] && [ -n "$gone_at" ] && [ "$gone_at" -le 30 ] && [ "$hpn" = "$NODE" ]; then case_line topo_r8_r6_5_late_node_write_repaired PASS "$why"
+  else case_line topo_r8_r6_5_late_node_write_repaired FAIL "$why (want the late entry gone within the 30 s resync, $DRV kept)"; fi
+  [ -n "$(nid_for "$LATE")" ] && kc patch node "$NODE" --type=merge -p "{\"metadata\":{\"annotations\":{\"csi.volume.kubernetes.io/nodeid\":$(nid | python3 -I -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); d.pop(sys.argv[1],None); print(json.dumps(json.dumps(d,separators=(",",":"))))' "$LATE")}}}" >/dev/null 2>&1 || true
+  lset=$(kc label node "$NODE" --overwrite "$TK=rk-changed" -o jsonpath='{.metadata.labels.topology\.hostpath\.csi/node}' 2>/dev/null || true)
+  t0=$SECONDS; back_at=""
+  for _ in $(seq 1 40); do [ "$(lbl)" = "$NODE" ] && { back_at=$((SECONDS - t0)); break; }; sleep 1; done
+  val r8_changed_label_after_30s "$([ -n "$back_at" ] && [ "$back_at" -le 30 ] && echo restored || echo changed)"
+  why="admin overwrote $TK of the registered $DRV to '${lset}'; value back to $NODE after: ${back_at:-never (40 s)} s; now '$(lbl)'"
+  if [ "$lset" = rk-changed ] && [ -n "$back_at" ] && [ "$back_at" -le 30 ]; then case_line topo_r8_changed_label_value_restored PASS "$why"
+  else case_line topo_r8_changed_label_value_restored FAIL "$why (want the registered driver's value restored within 30 s)"; fi
+  [ "$(lbl)" = "$NODE" ] || kc label node "$NODE" --overwrite "$TK=$NODE" >/dev/null 2>&1 || true
   log "[3a] F-321-A2-2: admin removes the label: a periodic pass must not re-add it; a restart and a re-registration (kind = reference)"
   pres() { [ -n "$1" ] && echo present || echo absent; }
   plugin_up() { [ "$(kc get pod -n default csi-hostpathplugin-0 -o jsonpath='{.status.phase}' 2>/dev/null)" = Running ] && [ "$(listed)" -ge 1 ]; }
@@ -261,6 +308,8 @@ print(json.dumps(d))' >"$R/plugin-sts.json" || true
   for _ in $(seq 1 120); do [ "$(listed)" -eq 0 ] && [ -z "$(nid_entry)" ] && break; sleep 1; done
   sock=$(ls "$KR/plugins_registry" 2>/dev/null | tr '\n' ' ' || true); L2=$(lbl); E2=$(nid_entry); C2=$(listed)
   why="plugin pod gone: $(kc get pod -n default csi-hostpathplugin-0 >/dev/null 2>&1 && echo no || echo yes); registry dir [$sock]; CSINode lists $DRV: $C2; nodeid entry '$E2' (annotation '$(nid)'); label $TK='$L2'"
+  val after_deregister_csinode_entry "$([ "$C2" -ge 1 ] && echo present || echo absent)"; val after_deregister_nodeid_entry "$([ -n "$E2" ] && echo present || echo absent)"
+  val after_deregister_label "$([ -n "$L2" ] && echo present || echo absent)"
   if [ "$C2" -eq 0 ] && [ -z "$E2" ] && [ "$L2" = "$NODE" ]; then case_line topo_unregister PASS "$why"
   else case_line topo_unregister FAIL "$why"; fi
   log "[3b] re-create the plugin for the r6 legs"
@@ -270,6 +319,77 @@ print(json.dumps(d))' >"$R/plugin-sts.json" || true
   rmount() { local n=rk-topo-$1 r; pvc "$n" rk-hp-topo Filesystem; pod "$n" "$n" "" 'echo RESULT MOUNTED'
     if until_true 180 bound "$n" && until_true 180 running "$n"; then r="PVC $n Bound, pod Running"; else r="PVC $n $(kc get pvc "$n" -o 'jsonpath={.status.phase}' 2>/dev/null), pod $(phase "$n")"; fi
     kc delete pod "$n" --wait=true --timeout=120s >/dev/null 2>&1 || true; kc delete pvc "$n" --wait=true --timeout=120s >/dev/null 2>&1 || true; echo "$r"; }
+  # r8/r9 legs with fake plugins (.github/csi-proof/fake_plugin.py, grpcio): registration timing the unmodified hostpath
+  # driver cannot produce. The watcher handshakes the sockets of its first scan one by one (BTreeMap order, 10 s RPC
+  # deadline), so twelve "hold" sockets whose NodeGetInfo outlives the deadline keep the initial scan open ~120 s.
+  FP=$(cd "$(dirname "$0")" && pwd)/fake_plugin.py; FPIDS=(); GRPC_OK=no
+  python3 -m pip install --quiet --break-system-packages grpcio==1.86.1 >"$O/pip-grpcio.log" 2>&1 && python3 -I -c 'import grpc' 2>>"$O/pip-grpcio.log" && GRPC_OK=yes
+  fake() { # mode name node-id tag
+    HOLD_S=${HOLD_S:-100} python3 -I "$FP" "$1" "$2" "$3" "$KR/plugins_registry/$4-reg.sock" "$KR/plugins/$4/csi.sock" "$O/fake-$4.log" >>"$O/fake-$4.out" 2>&1 & FPIDS+=($!); }
+  fakes_stop() { local p; for p in "${FPIDS[@]}"; do kill "$p" 2>/dev/null || true; done; for p in "${FPIDS[@]}"; do wait "$p" 2>/dev/null || true; done; FPIDS=()
+    rm -f "$KR"/plugins_registry/*rkf-*-reg.sock; rm -rf "$KR"/plugins/*rkf-*; }
+  if [ "$GRPC_OK" != yes ]; then
+    case_line topo_r8_r7_4_refused_before_scan_unpublished FAIL "setup: grpcio could not be installed ($(tail -c 200 "$O/pip-grpcio.log" | tr '\n' ' '))"
+    case_line topo_r8_r7_5_stale_nodeid_pruned_near_full_budget FAIL "setup: grpcio could not be installed"
+  else
+    log "[3r8b] R7-4: a registration refused (NotifyRegistrationStatus(true) fails) while the initial scan is still open"
+    F=rkf-f.csi.example.com
+    stop_server; fakes_stop
+    fake refuse "$F" f-1 0a-rkf-f
+    for i in 01 02 03 04 05 06 07 08 09 10 11 12; do HOLD_S=30 fake hold "rkf-h$i.csi.example.com" "h-$i" "0b$i-rkf-h"; done
+    sleep 3; ok=yes; start_server || ok="server not ready"
+    fseen=0; tref=""
+    for _ in $(seq 1 240); do
+      [ "$(csin "$F")" -ge 1 ] || [ -n "$(nid_for "$F")" ] && fseen=$((fseen + 1))
+      [ -z "$tref" ] && tref=$(awk '/REFUSED/{print int($1); exit}' "$O/fake-0a-rkf-f.log" 2>/dev/null)
+      [ -n "$tref" ] && [ $(( $(date +%s) - tref )) -ge 15 ] && break
+      sleep 0.5; done
+    Cf=$(csin "$F"); Ef=$(nid_for "$F"); tobs=$(date +%s)
+    nh=$(cat "$O"/fake-0b*-rkf-h.log 2>/dev/null | grep -c hold-start || true)
+    lastst=$(cat "$O"/fake-0b*-rkf-h.log 2>/dev/null | awk '/hold-start/{if (int($1) > t) t = int($1)} END{print t + 0}')
+    open=no; if [ "$nh" -lt 12 ] || [ $((tobs - lastst)) -lt 10 ]; then open=yes; fi
+    nref=$(grep -c REFUSED "$O/fake-0a-rkf-f.log" 2>/dev/null || true)
+    why="$([ "$ok" = yes ] || echo "$ok; ")$F refused its acknowledgement ${nref:-0} time(s) (first at ${tref:-never}); observed $([ -n "$tref" ] && echo $((tobs - tref)) || echo -) s later with the initial scan still open: $open (hold sockets reached: $nh/12, last hold started $((tobs - lastst)) s before); CSINode lists $F: $Cf, nodeid entry '$Ef'; polls that saw $F published: $fseen"
+    if [ -z "$tref" ]; then case_line topo_r8_r7_4_refused_before_scan_unpublished FAIL "$why (the watcher never acknowledged $F within 120 s)"
+    elif [ "$open" != yes ]; then case_line topo_r8_r7_4_refused_before_scan_unpublished_info INFO "[F-321-A2-4-R7-4] NOT_COVERED: the initial scan had completed before the observation :: $why"
+    elif [ "$Cf" -eq 0 ] && [ -z "$Ef" ]; then case_line topo_r8_r7_4_refused_before_scan_unpublished PASS "$why"
+    else case_line topo_r8_r7_4_refused_before_scan_unpublished FAIL "$why (want $F absent from the CSINode and the nodeid annotation before the scan completes)"; fi
+    case_line topo_r8_r7_4_deregistered_before_scan_info INFO "[F-321-A2-4-R7-4] NOT_COVERED: a socket removed during the initial scan is only processed after it (one watcher task), so a pre-scan deregistration of a published driver cannot be staged from outside; the refused variant above is counted"
+    for _ in $(seq 1 180); do [ "$(cat "$O"/fake-0b*-rkf-h.log 2>/dev/null | grep -c hold-start || true)" -ge 12 ] && break; sleep 1; done
+    sleep 12; fakes_stop; until_true 240 plugin_up || log "hostpath not registered after the R7-4 leg"
+    sleep 5; note_after=$(csin "$F")/$(nid_for "$F"); log "R7-4 after the fakes stopped: $F CSINode/nodeid '$note_after'"
+
+    log "[3r8c] R7-5: a stale nodeID is pruned after a restart while the Node's annotations are 16 bytes under the 256 KiB budget"
+    G=rkf-g.csi.example.com; PADK=rkcsi.example.com/pad
+    fake ok "$G" g-1 rkf-g
+    gpub=no; for _ in $(seq 1 120); do [ "$(nid_for "$G")" = g-1 ] && [ "$(csin "$G")" -ge 1 ] && { gpub=yes; break; }; sleep 1; done
+    kc get node "$NODE" -o json >"$R/node-prepad.json" 2>/dev/null || true
+    python3 -I - "$R/node-prepad.json" "$PADK" >"$R/pad.json" <<'PY'
+import json, sys
+a = json.load(open(sys.argv[1]))["metadata"].get("annotations") or {}
+tot = sum(len(k.encode()) + len(v.encode()) for k, v in a.items())
+n = 262144 - 16 - tot - len(sys.argv[2].encode())
+print(json.dumps({"metadata": {"annotations": {sys.argv[2]: "p" * n}}}))
+PY
+    kc patch node "$NODE" --type=merge --patch-file "$R/pad.json" >"$O/pad.out" 2>&1 || log "pad patch refused: $(tail -c 200 "$O/pad.out")"
+    atot() { kc get node "$NODE" -o json 2>/dev/null | python3 -I -c 'import json,sys
+a=json.load(sys.stdin)["metadata"].get("annotations") or {}
+print(sum(len(k.encode())+len(v.encode()) for k,v in a.items()), len(a.get(sys.argv[1], "")))' "$PADK" 2>/dev/null || echo "? ?"; }
+    read -r tot0 pad0 < <(atot)
+    stop_server; fakes_stop; ln0=$(wc -l <"$O/rk.log"); ok=yes
+    start_server || ok="server not ready"
+    until_true 240 plugin_up || ok="${ok/yes/}hostpath not re-registered"
+    gone_at=""; t0=$SECONDS; for _ in $(seq 1 120); do [ -z "$(nid_for "$G")" ] && { gone_at=$((SECONDS - t0)); break; }; sleep 1; done
+    read -r tot1 pad1 < <(atot)
+    e422=$(tail -n +"$((ln0 + 1))" "$O/rk.log" | grep -ciE '422|too long: must have at most 262144|Request entity too large' || true)
+    hpn=$(nid_entry)
+    why="$([ "$ok" = yes ] || echo "$ok; ")$G published before the restart: $gpub; annotations padded to $tot0 B (budget 262144, pad $pad0 B); after the restart (G's plugin gone) its nodeID removed after: ${gone_at:-never (120 s)} s; annotations now $tot1 B, pad $pad1 B; $DRV entry '$hpn'; 422/too-long lines in the server log since the restart: $e422"
+    if [ "$gpub" = yes ] && [ "$tot0" = 262128 ] && [ -n "$gone_at" ] && [ "$pad1" = "$pad0" ] && [ "${e422:-0}" -eq 0 ] && [ "$hpn" = "$NODE" ]; then
+      case_line topo_r8_r7_5_stale_nodeid_pruned_near_full_budget PASS "$why"
+    else case_line topo_r8_r7_5_stale_nodeid_pruned_near_full_budget FAIL "$why (want the stale nodeID pruned, padding kept, no 422)"; fi
+    kc patch node "$NODE" --type=merge -p "{\"metadata\":{\"annotations\":{\"$PADK\":null}}}" >/dev/null 2>&1 || log "pad not removed"
+    [ -n "$(nid_for "$G")" ] && log "stale $G nodeID still present after the R7-5 leg"
+  fi
   builtin() { kc get csinode "$NODE" -o jsonpath='{.spec.drivers[*].name}' 2>/dev/null | grep -cw local.csi.rustkube.io || true; }
   log "[3c] F-321-A2-1 + RC16FC-01-A (disabled): label removed, restart with --no-local-csi; the registration must label again"
   kc label node "$NODE" "$TK-" >/dev/null 2>&1 || true
@@ -313,8 +433,9 @@ print(json.dumps(d))' >"$R/plugin-sts.json" || true
   { kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar 2>/dev/null; kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar --previous 2>/dev/null; } >"$O/registrar-after-conflict.log" || true
   col=$(grep -ci 'collision' "$O/rk.log" || true)
   why="${pre}registrar "Registration process failed" lines: ${rej:-0}; CSINode lists $DRV: $C3; nodeid entry '$E3' (annotation '$(nid)'); label '$L3'; 'collision' lines in the RustKube log: $col"
-  if [ -z "$pre" ] && [ "${rej:-0}" -ge 1 ] && [ "$C3" -eq 0 ] && [ -z "$E3" ] && [ "$L3" = rk-conflict ]; then case_line topo_conflict_restart PASS "$why"
-  else case_line topo_conflict_restart FAIL "$why"; fi
+  # r8 restores a registered driver's changed label value while the server runs, so the conflicting value no longer
+  # survives until the restart (single node: the API is down while the server is): reported only
+  case_line topo_conflict_restart_info INFO "[parity] superseded by the r8 label-value restore (the conflict is undone before the restart) :: $why"
   log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE, topo)"
   exit 0
 fi
