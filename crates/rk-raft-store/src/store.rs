@@ -1203,10 +1203,17 @@ impl<S: BlockStore, C: CheckpointStore, K: RaftClock> Writer<S, C, K> {
     fn run_loop(&mut self) {
         let max = self.core.config().max_batch;
         loop {
-            let timeout = self.core.next_ttl_deadline_ms().map(|deadline| {
-                let target = deadline.max(self.expiry_backoff_until_ms);
-                Duration::from_millis(target.saturating_sub(self.clock.now_ms()))
-            });
+            // Idle WAL slot preparation: poll instead of waiting, one bounded step per idle
+            // round, so a write never queues behind more than one clearing write.
+            let prepare = self.core.wal_needs_prepare();
+            let timeout = if prepare {
+                Some(Duration::ZERO)
+            } else {
+                self.core.next_ttl_deadline_ms().map(|deadline| {
+                    let target = deadline.max(self.expiry_backoff_until_ms);
+                    Duration::from_millis(target.saturating_sub(self.clock.now_ms()))
+                })
+            };
             let exit = self
                 .queue
                 .pop_round_timeout(max, timeout, &mut self.cmds, &mut self.done);
@@ -1228,12 +1235,16 @@ impl<S: BlockStore, C: CheckpointStore, K: RaftClock> Writer<S, C, K> {
             } else {
                 None
             };
+            let idle = self.cmds.is_empty() && expiry_slot.is_none();
             let mut cmds = core::mem::take(&mut self.cmds);
             for cmd in cmds.drain(..) {
                 self.absorb(cmd);
             }
             self.cmds = cmds;
             self.round(expiry_slot);
+            if prepare && idle && !exit {
+                self.core.prepare_wal_step();
+            }
             self.flush_captures();
             self.maybe_checkpoint();
             if exit {
