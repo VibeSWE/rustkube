@@ -16,9 +16,10 @@
 //!   `CSINode` is healed
 //!   (provisioner + sync converge without clobbering each other); a plugin
 //!   claiming the built-in name is refused; after a restart live drivers
-//!   re-register and entries of drivers that never registered again stay
-//!   within the start-up grace (`STARTUP_RECONCILE_GRACE`; removal after it
-//!   is covered by the crate's own `csi_node_sync::server_tests`).
+//!   re-register and entries of drivers that never registered again are
+//!   removed once the watcher's initial scan completed (F-321 r6 start-up
+//!   fence; races are covered by the crate's own
+//!   `csi_node_sync::server_tests`).
 //!
 //! * external drivers work on joined workers (mTLS `system:node:<worker>`
 //!   clients) whose built-in driver failed to open or is disabled, which
@@ -375,9 +376,10 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     assert_eq!(find(&c, BUILTIN).map(|d| d.node_id), Some(NODE.to_owned()));
     drop(forged);
 
-    // 6. Restart: the live driver re-registers and stays; an entry left
-    //    behind by a driver that never registers again stays within the
-    //    start-up grace (live plugins get time to re-register first).
+    // 6. Restart (F-321 r6 start-up fence): the live driver re-registers
+    //    and stays; an entry left behind by a driver that never registers
+    //    again (in both objects) is removed once the watcher's initial scan
+    //    completed, and nothing else is.
     csi.shutdown();
     assert!(!csi.syncs_csi_node());
     drop(csi);
@@ -394,17 +396,41 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
         .update_typed(&admin(), &Kube::new(live), &UpdateOptions::default())
         .await
         .expect("plant stale entry");
+    let mut ids = node_ids(&node(r).await.unwrap());
+    ids.insert("stale.csi.example.com".to_owned(), "gone".to_owned());
+    let patch = serde_json::json!({"metadata": {"annotations": {
+        "csi.volume.kubernetes.io/nodeid": serde_json::to_string(&ids).unwrap(),
+    }}});
+    remote
+        .patch_typed::<Kube<Node>>(
+            &admin(),
+            NamespaceScope::Cluster,
+            NODE,
+            PatchBody::merge_patch(patch.to_string().into_bytes()),
+            &PatchOptions::default(),
+        )
+        .await
+        .expect("plant stale nodeid entry");
     let csi = start();
-    let rc = &csi;
-    eventually("the live driver re-registers", move || async move {
-        rc.plugin_registry().get(OTHER).map(drop)
+    let c = eventually("the stale entry is removed", move || async move {
+        csi_node(r)
+            .await
+            .filter(|c| names(c) == set(&[BUILTIN, OTHER]))
     })
     .await;
-    // Past the first convergence passes: still there.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let c = csi_node(r).await.unwrap();
-    assert_eq!(names(&c), set(&[BUILTIN, OTHER, "stale.csi.example.com"]));
+    assert!(csi.plugin_registry().get(OTHER).is_some());
     assert_eq!(find(&c, OTHER), Some(b));
+    let n = eventually("the stale nodeid entry is removed", move || async move {
+        node(r)
+            .await
+            .filter(|n| !node_ids(n).contains_key("stale.csi.example.com"))
+    })
+    .await;
+    assert_eq!(
+        node_ids(&n),
+        BTreeMap::from([(OTHER.to_owned(), "b-1".to_owned())])
+    );
+    assert_eq!(label(&n, TOPO_KEY).as_deref(), Some("dc1"), "labels stay");
 
     csi.shutdown();
     drop(other);
