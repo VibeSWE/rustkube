@@ -264,6 +264,8 @@ mod deferred_bootstrap;
 mod dra_device_taints;
 mod dra_pdb;
 mod exit_criteria;
+// F-332: pod DELETE / spec grace of i64::MAX never panics the server.
+mod grace_overflow;
 mod https_issuer_coredns;
 // F-029: impersonation denials over real HTTPS (policy 21).
 mod impersonation_negative;
