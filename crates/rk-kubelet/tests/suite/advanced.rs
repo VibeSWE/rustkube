@@ -1482,6 +1482,93 @@ async fn a_shutdown_during_an_eviction_inventory_retry_caps_its_grace() {
     h.kubelet.shutdown().await;
 }
 
+/// Audit F349-R4-1: a hard eviction's kill (1 s grace) of a 30 s pod fails
+/// its inventories until the back-off passed 10 s; the runtime recovers and
+/// a node shutdown (20 s regular group, so the effective 1 s grace is
+/// unchanged) reaches the evicted pod. The newly consumed request gets the
+/// kill one prompt retry (upstream queues the new kill,
+/// `pod_workers.go:988-1003,1240-1248,1550-1565`): the hook and the 2 s
+/// minimum stop come at once, and the pod keeps its eviction outcome.
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_retries_a_failed_hard_eviction_kill_at_once() {
+    let mut cfg = config();
+    cfg.eviction = EvictionConfig {
+        thresholds: parse_thresholds("memory.available<500Mi", "", "", "").expect("thresholds"),
+        pressure_transition_period: Duration::from_secs(30),
+        max_pod_grace_period: 60,
+        monitoring_interval: Duration::from_secs(5),
+        ..EvictionConfig::default()
+    };
+    cfg.node_shutdown = NodeShutdownConfig::new(Duration::from_secs(30), Duration::from_secs(10));
+    let h = Harness::start_with(cfg).await;
+    let stats = Arc::new(FakeStats::default());
+    stats.set_memory_available(2 * GI);
+    h.kubelet
+        .eviction()
+        .set_provider(Arc::clone(&stats) as Arc<dyn SummaryProvider>);
+    h.rt.script(
+        "app",
+        ContainerScript::default()
+            .ignoring_sigterm()
+            .with_exec(|_| (Duration::ZERO, 0, String::new())),
+    );
+    let mut p = pod(
+        "best-effort",
+        vec![with_pre_stop(container("app"), &["/bin/drain"])],
+    );
+    p.spec.termination_grace_period_seconds = Some(30);
+    let uid = h.create_pod(&p).metadata.uid;
+    ready(&h, "best-effort").await;
+    stats.set_usage("best-effort", 500 * MI);
+    let (source, tx) = ChannelShutdownSource::pair();
+    let handle = h
+        .kubelet
+        .start_node_shutdown(Box::new(source), true)
+        .expect("enabled");
+    wait_until("shutdown armed", Duration::from_secs(30), || {
+        matches!(handle.phase(), NodeShutdownPhase::Armed(_))
+    })
+    .await;
+
+    let failed = h.rt.list_containers_failures();
+    h.rt.fail_container_listing_of(&uid, true);
+    stats.set_memory_available(200 * MI);
+    wait_until("eviction kill failing", Duration::from_secs(30), || {
+        h.kubelet.stage(&uid) == Some(WorkerStage::Terminating)
+            && h.rt.list_containers_failures() > failed
+    })
+    .await;
+    let base = h.rt.list_containers_failures();
+    wait_until("back-off past 10 s", Duration::from_secs(120), || {
+        h.rt.list_containers_failures() >= base + 5
+    })
+    .await;
+    assert!(
+        h.ops_matching("exec app ").is_empty() && h.ops_matching("stop app#0").is_empty(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    h.rt.fail_container_listing_of(&uid, false);
+    let announced = tokio::time::Instant::now();
+    tx.send(true).await.expect("announce");
+    wait_until(
+        "evicted pod stopped well inside the shutdown group",
+        Duration::from_secs(10),
+        || !h.ops_matching("stop app#0").is_empty(),
+    )
+    .await;
+    assert_eq!(h.ops_matching("exec app /bin/drain").len(), 1);
+    let stop = &h.ops_matching("stop app#0")[0];
+    assert_eq!(stop.op, "stop app#0 grace=2s");
+    assert!(stop.at.duration_since(announced) < Duration::from_secs(3));
+    wait_until("evicted", Duration::from_secs(60), || {
+        h.pod("best-effort")
+            .is_some_and(|p| p.status.reason == "Evicted")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
 /// Finding 5: an `OnFailure` pod whose container exits 0 on a `RestartContainer`
 /// resize stop must still recreate the container after a kubelet restart rather
 /// than completing as `Succeeded`, and must clear the obligation once started.
