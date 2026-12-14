@@ -3863,6 +3863,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// NC for F340-5 (DO NOT LAND): an inconclusive pin check (`EACCES`)
+    /// must not make the sandbox `NotReady`.
+    #[test]
+    fn f340_nc_inconclusive_pin_check_is_never_not_ready() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (mut rt, peer, dir, pod, _id) = f340_rebooted_rt("f340-nc-eacces");
+        crate::bootmark::record(rt.journal.dir_fd(), F340_NEW_BOOT).unwrap();
+        crate::wire::send(&peer, &crate::wire::Msg::bare(crate::wire::Op::End), &[]).unwrap();
+        let run_fd = f340_run_fd(&dir);
+        rt.recover_in_boot(run_fd.as_fd(), Ok(F340_NEW_BOOT))
+            .unwrap();
+        let sb = rt.sandbox_path(&pod).unwrap();
+        for (ns, _) in launch::SANDBOX_NAMESPACES {
+            std::fs::set_permissions(sb.join(ns), std::fs::Permissions::from_mode(0)).unwrap();
+        }
+        assert!(
+            std::fs::File::open(sb.join("net")).is_err(),
+            "NC needs a non-root user (EACCES)"
+        );
+        assert_ne!(
+            f340_state(&rt, &pod),
+            SandboxState::NotReady,
+            "inconclusive pin check (EACCES) reported the sandbox NotReady"
+        );
+    }
+
     /// F-340, default layout (run dir on tmpfs): after a reboot the run dir
     /// is fresh — an empty journal, no sandboxes, no mark. Recovery records
     /// this boot's mark and reports nothing; the kubelet sees no sandbox for
