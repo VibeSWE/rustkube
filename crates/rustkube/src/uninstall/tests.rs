@@ -1863,6 +1863,206 @@ fn unsafe_fixed_trees_are_skipped_and_reported() {
     );
 }
 
+/// A dual host whose worker cgroup parent is a same-device bind mount
+/// and whose worker CNI journal dir is a symlink (R6-3 / R6-4).
+struct AliasedSources;
+
+impl crate::colocation::Probe for AliasedSources {
+    fn meta(&self, p: &Path) -> Option<crate::colocation::Meta> {
+        let dir = crate::colocation::Meta {
+            symlink: false,
+            dir: true,
+            dev: 1,
+        };
+        if p == Path::new(crate::colocation::AGENT_CNI_DIRS[0]) {
+            return Some(crate::colocation::Meta {
+                symlink: true,
+                ..dir
+            });
+        }
+        [
+            "/sys/fs/cgroup",
+            service::AGENT_CGROUP_PARENT,
+            service::AGENT_DATA_DIR,
+        ]
+        .iter()
+        .any(|d| p == Path::new(d))
+        .then_some(dir)
+    }
+    fn list(&self, _: &Path) -> Vec<String> {
+        Vec::new()
+    }
+    fn read(&self, p: &Path) -> std::io::Result<String> {
+        if p == Path::new(crate::colocation::MOUNTINFO) {
+            return Ok(format!(
+                "30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n\
+                 31 30 0:26 /system.slice/other {} rw - cgroup2 cgroup2 rw\n",
+                service::AGENT_CGROUP_PARENT
+            ));
+        }
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+    fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
+        panic!("process {pid} read")
+    }
+}
+
+/// F-324 R6-3 / R6-4: on a dual host a bind-mounted worker cgroup parent
+/// and a symlinked worker CNI journal dir are found by the real checks;
+/// the production filter then drops the cgroup kill and removals and the
+/// journal's CNI DEL with the link only it names, with and without
+/// --keep-data, and reports them. Nothing is executed.
+#[test]
+fn unsafe_cgroup_and_journal_sources_drive_no_step() {
+    let units = dual_units(&format!("{VOTER_WORDS} --pod-network-backend host-gw"));
+    let (l, _) = resolved(Role::All, false, Ok(units));
+    let l = l.unwrap();
+    let problems = crate::colocation::rendered_path_problems(&AliasedSources, None).unwrap();
+    let cg = pb(service::AGENT_CGROUP_PARENT);
+    let cni = pb(crate::colocation::AGENT_CNI_DIRS[0]);
+    for p in [&cg, &cni] {
+        assert!(
+            problems.iter().any(|(q, _)| q == p),
+            "{}: {problems:?}",
+            p.display()
+        );
+    }
+    let e = crate::colocation::check_rendered_paths(&AliasedSources, None).unwrap_err();
+    assert!(e.contains("mount point") || e.contains("symlink"), "{e}");
+    let attachment = |dir: &Path, iface: &str| CniAttachment {
+        state_dir: dir.to_path_buf(),
+        network: CNI_NETWORK.to_owned(),
+        container_id: "0123456789abcdef".to_owned(),
+        ifname: "eth0".to_owned(),
+        host_ifaces: vec![iface.to_owned()],
+    };
+    let voter_cni = pb(crate::colocation::VOTER_CNI_DIRS[0]);
+    let sc = Scan {
+        existing: l.recursive_roots(),
+        cgroups: vec![cg.clone(), cg.join("pod-a")],
+        cni: vec![
+            attachment(&cni, "vethext"),
+            attachment(&voter_cni, "vethok"),
+        ],
+        links: vec!["vethext".to_owned(), "vethok".to_owned()],
+        ..Scan::default()
+    };
+    for keep_data in [false, true] {
+        let mut pl = plan(&l, &sc, Options { keep_data });
+        assert!(
+            pl.steps.contains(&Step::KillCgroup(cg.clone())),
+            "{keep_data}"
+        );
+        assert!(
+            pl.steps
+                .iter()
+                .any(|s| matches!(s, Step::CniDel(a) if a.state_dir == cni))
+        );
+        skip_unsafe_targets(&mut pl, &problems);
+        for st in &pl.steps {
+            match st {
+                Step::KillCgroup(t) | Step::RemoveCgroup(t) => {
+                    assert!(!t.starts_with(&cg), "{keep_data}: {st:?}");
+                }
+                Step::CniDel(a) => assert_ne!(a.state_dir, cni, "{keep_data}"),
+                Step::DeleteLink(n) => assert_ne!(n, "vethext", "{keep_data}"),
+                _ => {}
+            }
+        }
+        assert!(
+            pl.steps
+                .iter()
+                .any(|s| matches!(s, Step::CniDel(a) if a.state_dir == voter_cni))
+        );
+        assert!(pl.steps.contains(&Step::DeleteLink("vethok".to_owned())));
+        for want in [
+            "not killed, unsafe",
+            "no CNI DEL, unsafe",
+            "not deleted, unsafe",
+        ] {
+            assert!(
+                pl.kept.iter().any(|k| k.why.starts_with(want)),
+                "{want}: {:?}",
+                pl.kept
+            );
+        }
+    }
+}
+
+/// F-324 R6-3: the scan reads no CNI journal through a symlinked journal
+/// dir (`<data>/cni` or `<data>/cni/results`) or a path found unsafe
+/// before the scan: an external committed record yields no attachment
+/// (so no CNI DEL, no link deletion); the same record in a real dir does.
+#[test]
+fn journals_behind_an_alias_are_not_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let commit = |dir: &Path| {
+        let journal = rk_cni::ResultJournal::new(dir);
+        let cfg = rk_cni::NetworkConfigList::from_json_str(
+            r#"{"cniVersion":"1.1.0","name":"podnet","plugins":[{"type":"loopback"}]}"#,
+            true,
+        )
+        .unwrap();
+        let att = rk_cni::Attachment::new("0123456789abcdef", "/run/netns/sb1");
+        let pending = rk_cni::JournalEntry::new_pending(&cfg, &att);
+        journal.write_pending(&pending).unwrap();
+        let result = rk_cni::CniResult {
+            cni_version: "1.1.0".to_owned(),
+            ..Default::default()
+        };
+        journal.commit(&pending, result).unwrap();
+    };
+    let external = root.join("external");
+    commit(&external.join("cni"));
+    commit(&external.join("results"));
+    let real = root.join("real");
+    commit(&real.join("cni"));
+    let cni_link = root.join("cni-link");
+    std::fs::create_dir_all(&cni_link).unwrap();
+    std::os::unix::fs::symlink(external.join("cni"), cni_link.join("cni")).unwrap();
+    let results_link = root.join("results-link");
+    std::fs::create_dir_all(results_link.join("cni")).unwrap();
+    std::os::unix::fs::symlink(external.join("results"), results_link.join("cni/results")).unwrap();
+    let read = |dirs: &[PathBuf], unsafe_paths: &[(PathBuf, String)]| {
+        let (mut out, mut warnings) = (Vec::new(), Vec::new());
+        let probe = crate::colocation::Host;
+        scan::cni_sources(
+            dirs,
+            unsafe_paths,
+            &probe,
+            Some(&[][..]),
+            &mut out,
+            &mut warnings,
+        );
+        (out, warnings)
+    };
+    let (out, _) = read(core::slice::from_ref(&real), &[]);
+    assert_eq!(out.len(), 1, "the fixture record is valid");
+    for dir in [&cni_link, &results_link] {
+        let (out, warnings) = read(core::slice::from_ref(dir), &[]);
+        assert!(out.is_empty(), "{}: {out:?}", dir.display());
+        assert!(
+            warnings.iter().any(|w| w.contains("not read, unsafe")),
+            "{warnings:?}"
+        );
+    }
+    let flagged = [(real.clone(), "it is a symlink".to_owned())];
+    let (out, warnings) = read(core::slice::from_ref(&real), &flagged);
+    assert!(out.is_empty() && warnings.iter().any(|w| w.contains("it is a symlink")));
+    // Without a mount table nothing is read.
+    let (mut out, mut warnings) = (Vec::new(), Vec::new());
+    scan::cni_sources(
+        core::slice::from_ref(&real),
+        &[],
+        &crate::colocation::Host,
+        None,
+        &mut out,
+        &mut warnings,
+    );
+    assert!(out.is_empty());
+}
+
 /// A host whose worker log root is a symlink (and nothing else exists).
 struct LogsLink;
 

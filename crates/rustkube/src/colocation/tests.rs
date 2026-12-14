@@ -728,3 +728,36 @@ fn main_pid_is_parsed() {
     assert_eq!(units[0].main_pid, Some(4242));
     assert_eq!(units[1].main_pid, None);
 }
+
+/// F-324 R6-3 / R6-4: the cgroup parents and the CNI journal dirs are
+/// rendered paths. The cgroup2 mount at /sys/fs/cgroup is fine; a
+/// same-device bind mount at either cgroup parent, or a symlinked journal
+/// dir, is refused.
+#[test]
+fn cgroup_parents_and_journal_dirs_are_checked() {
+    let cgroup2 = "30 1 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+    let mut h = Fake::default_host();
+    h.files.insert(pb(MOUNTINFO), cgroup2.to_owned());
+    check_rendered_paths(&h, None).unwrap();
+    for parent in [AGENT_CGROUP_PARENT, VOTER_CGROUP_PARENT] {
+        let mut h = Fake::default_host();
+        h.files.insert(
+            pb(MOUNTINFO),
+            format!("{cgroup2}31 30 0:26 /system.slice/other {parent} rw - cgroup2 cgroup2 rw\n"),
+        );
+        let e = check_rendered_paths(&h, None).unwrap_err();
+        assert!(e.contains(parent) && e.contains("mount point"), "{e}");
+    }
+    for dir in AGENT_CNI_DIRS.iter().chain(&VOTER_CNI_DIRS) {
+        let mut h = Fake::default_host();
+        h.metas.insert(
+            pb(dir),
+            Meta {
+                symlink: true,
+                ..DIR
+            },
+        );
+        let e = check_rendered_paths(&h, None).unwrap_err();
+        assert!(e.contains(dir) && e.contains("symlink"), "{e}");
+    }
+}

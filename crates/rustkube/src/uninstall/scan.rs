@@ -41,16 +41,29 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
         Ok(text) => s.mounts = parse_mountinfo(&text),
         Err(e) => warnings.push(format!("read /proc/self/mountinfo: {e}")),
     }
+    let table = match crate::colocation::Mount::host() {
+        Ok(t) => Some(t),
+        Err(e) => {
+            warnings.push(e);
+            None
+        }
+    };
+    let probe = crate::colocation::Host;
     for parent in &layout.cgroup_parents {
-        walk_dirs(parent, &mut s.cgroups);
-    }
-    for d in &layout.data_dirs {
-        // The server / agent `CniRuntime` journals straight into
-        // `<data>/cni`; `<data>/cni/results` is the kubelet adapter layout.
-        for dir in cni_journal_dirs(d) {
-            scan_cni(&dir, &mut s.cni, &mut warnings);
+        let root = Path::new(super::CGROUP_ROOT);
+        match source_problem(&layout.unsafe_paths, root, parent, &probe, table.as_deref()) {
+            Some(why) => warnings.push(format!("{}: not scanned, unsafe: {why}", parent.display())),
+            None => walk_dirs(parent, &mut s.cgroups),
         }
     }
+    cni_sources(
+        &layout.data_dirs,
+        &layout.unsafe_paths,
+        &probe,
+        table.as_deref(),
+        &mut s.cni,
+        &mut warnings,
+    );
     s.hostport = hostport_rules();
     s.forward_accept = forward_accept_tools();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
@@ -262,6 +275,60 @@ fn scan_cni(state_dir: &Path, out: &mut Vec<CniAttachment>, warnings: &mut Vec<S
                 ifname: e.ifname,
                 host_ifaces,
             });
+        }
+    }
+}
+
+/// R6-3 / R6-4: why the directory `path` under `root` (a data dir, or the
+/// cgroup root) must not be read or acted on, if so: it is, holds or lies
+/// in a path of `unsafe_paths`; the mount table is unknown (`mounts`
+/// `None`); or it or a directory between it and `root` is a symlink (or
+/// has one above it), not a directory, or a mount point
+/// ([`crate::colocation::dir_problem`]).
+#[must_use]
+pub fn source_problem(
+    unsafe_paths: &[(PathBuf, String)],
+    root: &Path,
+    path: &Path,
+    probe: &dyn crate::colocation::Probe,
+    mounts: Option<&[crate::colocation::Mount]>,
+) -> Option<String> {
+    if let Some((_, why)) = unsafe_paths
+        .iter()
+        .find(|(p, _)| p.starts_with(path) || path.starts_with(p))
+    {
+        return Some(why.clone());
+    }
+    let Some(mounts) = mounts else {
+        return Some("the mount table cannot be read".to_owned());
+    };
+    path.ancestors()
+        .take_while(|a| *a != root && a.starts_with(root))
+        .find_map(|a| crate::colocation::dir_problem(a, probe, mounts))
+}
+
+/// The CNI attachments journaled under `data_dirs` (the server / agent
+/// `CniRuntime` journals straight into `<data>/cni`; `<data>/cni/results`
+/// is the kubelet adapter layout), into `out`. R6-3: a journal dir with a
+/// [`source_problem`] is not read, so it contributes no CNI `DEL` and no
+/// link deletion (reported in `warnings`), with or without --keep-data.
+pub fn cni_sources(
+    data_dirs: &[PathBuf],
+    unsafe_paths: &[(PathBuf, String)],
+    probe: &dyn crate::colocation::Probe,
+    mounts: Option<&[crate::colocation::Mount]>,
+    out: &mut Vec<CniAttachment>,
+    warnings: &mut Vec<String>,
+) {
+    for d in data_dirs {
+        for dir in cni_journal_dirs(d) {
+            match source_problem(unsafe_paths, d, &dir, probe, mounts) {
+                Some(why) => warnings.push(format!(
+                    "CNI journal {}: not read, unsafe: {why}",
+                    dir.display()
+                )),
+                None => scan_cni(&dir, out, warnings),
+            }
         }
     }
 }
