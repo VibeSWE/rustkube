@@ -554,6 +554,17 @@ struct Wiring {
     extra: Option<ExtraMountPoints>,
 }
 
+/// Startup recovery of the node CSI stack ([`NodeCsi::ensure_reconstructed`]).
+#[derive(Debug, Default)]
+struct Recovery {
+    /// The volume manager's actual state was rebuilt from the journals and
+    /// the mount table, and the recovered identities reserved.
+    reconstructed: bool,
+    /// Stage consumers that departed while the server was down were
+    /// reconciled against the API's pods of this node.
+    reconciled: bool,
+}
+
 /// The node's CSI stack (see the module docs).
 pub struct NodeCsi {
     driver: LocalDriver,
@@ -570,10 +581,9 @@ pub struct NodeCsi {
     root: PathBuf,
     /// Pods published through `manager` by this process.
     known: Mutex<BTreeSet<String>>,
-    /// Whether the volume manager's actual state was rebuilt from the
-    /// journals and the mount table (done before the first publish or
-    /// teardown).
-    reconstructed: Mutex<bool>,
+    /// Startup recovery progress (done before the first publish or
+    /// teardown, see [`Self::ensure_reconstructed`]).
+    recovery: Mutex<Recovery>,
     /// Operation-time re-validation of PV publications
     /// ([`crate::csi_gate`]).
     gate: Arc<Gate>,
@@ -886,7 +896,7 @@ impl NodeCsi {
             plugins_dir: plugins_dir.to_path_buf(),
             runtime,
             known: Mutex::new(BTreeSet::new()),
-            reconstructed: Mutex::new(false),
+            recovery: Mutex::new(Recovery::default()),
             gate,
             fs_group_warned: Mutex::new(BTreeSet::new()),
             timeout: CSI_OPERATION_TIMEOUT,
@@ -963,45 +973,94 @@ impl NodeCsi {
 
     /// Rebuilds the volume manager's actual state from the pod / global
     /// journals and the live mount table once, before the first publish or
-    /// teardown (upstream kubelet volume reconstruction): a publication
-    /// still mounted after a server restart is known as published (never
-    /// set up or re-owned again), one lost to a reboot is re-published, and
-    /// every pre-restart consumer of a stage, re-added by the kubelet or
-    /// not, counts as a holder. Reconstructed publications are only torn
-    /// down once the kubelet removes their pod
-    /// ([`VolumeManager::remove_pod`]), never because a pod was not
-    /// re-added (yet).
+    /// teardown (upstream kubelet volume reconstruction):
+    ///
+    /// * a publication still mounted after a server restart is *recovered*:
+    ///   published again (idempotent; the driver verifies the target is its
+    ///   own publication of the volume, with the current secrets and
+    ///   publish context) before it counts as mounted, never re-owned; one
+    ///   lost to a reboot is re-published;
+    /// * every recovered PV-backed identity is reserved for the pods holding
+    ///   it before any new registration is accepted
+    ///   ([`crate::csi_gate::Gate::reserve`]);
+    /// * stage consumers only the journals still list are reconciled
+    ///   against a fresh list of this node's pods from the API: one that is
+    ///   no longer assigned here (and holds no publication: no container
+    ///   can use the stage through it) is durably retired
+    ///   ([`VolumeManager::retire_departed_consumers`]); assigned ones,
+    ///   plannable or not, are kept. Departed pods that still hold a
+    ///   publication are torn down by the kubelet's orphan sweep (API and
+    ///   runtime inventory). An API failure retries the reconciliation on
+    ///   the next call.
+    ///
+    /// Reconstructed publications are only torn down once the kubelet
+    /// removes their pod ([`VolumeManager::remove_pod`]), never because a
+    /// pod was not re-added (yet).
     ///
     /// # Errors
     /// The mount table could not be read (retried by the next call).
     fn ensure_reconstructed(&self) -> Result<(), Error> {
-        let mut done = self
-            .reconstructed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if *done {
-            return Ok(());
+        let mut rec = self.recovery.lock().unwrap_or_else(PoisonError::into_inner);
+        if !rec.reconstructed {
+            let report = self
+                .runtime
+                .block_on(self.manager.reconstruct())
+                .map_err(|e| vol_err("CSI volume reconstruction", e))?;
+            self.runtime.block_on(self.gate.reserve(&report.volumes));
+            crate::log::info(
+                "csi",
+                "volumes_reconstructed",
+                format!(
+                    "staged={} uncertain_stages={} recovered={} uncertain_publications={} \
+                     leaked_mounts={} unresolved_mounts={} reserved={}",
+                    report.staged,
+                    report.uncertain_stages,
+                    report.published,
+                    report.uncertain_publications,
+                    report.leaked_mounts.len(),
+                    report.unresolved_mounts.len(),
+                    report.volumes.len(),
+                ),
+            );
+            rec.reconstructed = true;
         }
-        let report = self
-            .runtime
-            .block_on(self.manager.reconstruct())
-            .map_err(|e| vol_err("CSI volume reconstruction", e))?;
-        crate::log::info(
-            "csi",
-            "volumes_reconstructed",
-            format!(
-                "staged={} uncertain_stages={} published={} uncertain_publications={} \
-                 leaked_mounts={} unresolved_mounts={}",
-                report.staged,
-                report.uncertain_stages,
-                report.published,
-                report.uncertain_publications,
-                report.leaked_mounts.len(),
-                report.unresolved_mounts.len(),
-            ),
-        );
-        *done = true;
+        if !rec.reconciled {
+            rec.reconciled = self.reconcile_departed();
+        }
         Ok(())
+    }
+
+    /// Durably retires journal-only stage consumers no longer assigned to
+    /// this node (see [`Self::ensure_reconstructed`]); `false` while the
+    /// API cannot be read (retried). Without an API client nothing is
+    /// retired (the kubelet's orphan sweep still releases each pod).
+    fn reconcile_departed(&self) -> bool {
+        let Some(resolver) = self.gate.resolver() else {
+            return true;
+        };
+        let assigned = match self.runtime.block_on(resolver.assigned_pods()) {
+            Ok(assigned) => assigned,
+            Err(why) => {
+                crate::log::warn("csi", "consumer_reconcile_deferred", why);
+                return false;
+            }
+        };
+        let retired = self
+            .manager
+            .retire_departed_consumers(&|p: &PodUid| assigned.contains(p.as_str()));
+        if !retired.is_empty() {
+            self.gate.release(&retired);
+            crate::log::info(
+                "csi",
+                "departed_consumers_retired",
+                retired
+                    .iter()
+                    .map(PodUid::as_str)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        true
     }
 
     /// Unpublishes what the built-in driver still has published for the
