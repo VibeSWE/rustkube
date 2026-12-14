@@ -19,6 +19,12 @@
 #   f332_c_delete_grace_max_configmap / _namespace / _deployment   DeleteOptions gracePeriodSeconds=int64 max
 #   f332_c_webhook_timeout_huge             ValidatingWebhookConfiguration timeoutSeconds=int32 max (API: 422 expected)
 #   f332_c_lease_duration_max               Lease spec.leaseDurationSeconds=int32 max
+# r3 (coordinator 2026-12-14, F-332 head CONFIRMED r3 68282daab): after (a) and (b) the DELETE must have taken effect
+#   f332_a_delete_marked_dts_readable / f332_b_delete_marked_dts_readable   DELETE accepted, and the pod is either gone or
+#                                           carries a deletionTimestamp that parses as RFC 3339 (counted)
+#   f332_a_api_fields_info / f332_b_api_fields_info   deletionTimestamp, deletionGracePeriodSeconds, presence at +10 s and
+#                                           +40 s vs kind (RustKube clamps at year 9999, upstream gives now-1s via overflow:
+#                                           documented deviation, INFO only)
 set -Eeuo pipefail
 B=$1; SIDE=$2; O=$3
 mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/states.txt"
@@ -66,6 +72,16 @@ surv() { # id what wait-seconds [state-fn] -> PASS if the server is alive after 
   sleep "$3"
   if alive; then local st=""; [ -n "${4:-}" ] && st=$("$4" 2>&1 | tr '\n' ' ' | cut -c1-300); case_line "$1" PASS "server alive ${3} s after: $2${st:+; state: $st}"; return 0; fi
   case_line "$1" FAIL "server died after: $2: $(panic_line)"; recover; return 0; }
+# dmark id delete-out-file label: the DELETE took effect (pod gone, or a readable RFC 3339 deletionTimestamp)
+dmark() { local j gone=no; j=$(k -n "$NS" get pod "$PNAME" -o json 2>"$R/dget.err") || { grep -q NotFound "$R/dget.err" && gone=yes; j='{}'; }
+  local dts; dts=$(python3 -I -c 'import json, sys, datetime
+m = json.loads(sys.argv[1]).get("metadata", {}); d = m.get("deletionTimestamp")
+try: datetime.datetime.strptime(d, "%Y-%m-%dT%H:%M:%SZ"); print("readable:" + d)
+except (TypeError, ValueError): print("unreadable:" + repr(d))' "$j" 2>/dev/null || echo "unreadable:?")
+  local why; why="DELETE client output: $(head -c 120 "$2" | tr '\n' ' '); pod gone: $gone; deletionTimestamp $dts"
+  if [ "$gone" = yes ] || [[ "$dts" == readable:* ]]; then case_line "$1" PASS "$why"; else case_line "$1" FAIL "$why"; fi
+  echo "$SIDE $3: gone=$gone $(pstate | tr '\n' ' ')" >>"$O/api-fields-$1.txt"; }
+dinfo() { echo "CASE $1 INFO $(tr '\n' ';' <"$O/api-fields-$2.txt" 2>/dev/null) (year-9999 clamp vs upstream now-1s: documented deviation)" | tee -a "$O/cases.txt"; }
 pstate() { k -n "$NS" get pod "$PNAME" -o 'jsonpath=phase={.status.phase} dgps={.metadata.deletionGracePeriodSeconds} dts={.metadata.deletionTimestamp} reason={.status.reason}' 2>&1 || true; }
 note_state() { echo "$SIDE $1: $("$2" 2>&1 | tr '\n' ' ')" >>"$O/states.txt"; }
 waitrun() { for _ in $(seq 1 60); do [ "$(k -n "$NS" get pod "$1" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Running ] && return 0; sleep 1; done; return 1; }
@@ -103,7 +119,10 @@ PNAME=f332-a; pod "$PNAME" "" | mk "/registry/pods/$NS/$PNAME"; waitrun "$PNAME"
 printf '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":%s}' "$I64MAX" >"$R/del.json"
 k delete --raw "/api/v1/namespaces/$NS/pods/$PNAME" -f "$R/del.json" >"$O/a-delete.out" 2>&1 || true
 surv f332_a_pod_delete_grace_max "DELETE pod gracePeriodSeconds=$I64MAX (client: $(head -c 120 "$O/a-delete.out" | tr '\n' ' '))" 10 pstate
+if alive; then dmark f332_a_delete_marked_dts_readable "$O/a-delete.out" "+10s"; fi
 sleep 30; alive && note_state "a +40s" pstate
+if alive; then g=no; k -n "$NS" get pod "$PNAME" >/dev/null 2>"$R/dget.err" || { grep -q NotFound "$R/dget.err" && g=yes; true; }; echo "$SIDE +40s: gone=$g $(pstate | tr '\n' ' ')" >>"$O/api-fields-f332_a_delete_marked_dts_readable.txt"; fi
+dinfo f332_a_api_fields_info f332_a_delete_marked_dts_readable
 k -n "$NS" delete pod "$PNAME" --grace-period=0 --force >/dev/null 2>&1 || true
 
 log "[b] Pod spec.terminationGracePeriodSeconds=int64 max: plain DELETE, then a server restart"
@@ -111,10 +130,13 @@ PNAME=f332-b; pod "$PNAME" "" | sed "s/terminationGracePeriodSeconds: 30/termina
 waitrun "$PNAME" || log "f332-b not Running: $(pstate)"
 k -n "$NS" delete pod "$PNAME" --wait=false >"$O/b-delete.out" 2>&1 || true
 surv f332_b_pod_tgps_max_delete "plain DELETE of a pod with terminationGracePeriodSeconds=$I64MAX" 10 pstate
+if alive; then dmark f332_b_delete_marked_dts_readable "$O/b-delete.out" "+10s"; fi
 if [ "$SIDE" = kind ]; then docker restart rkf332-control-plane >/dev/null 2>&1 || true; for _ in $(seq 1 120); do k get --raw=/readyz >/dev/null 2>&1 && break; sleep 1; done
 else stop_rk; start_rk || true; fi
 surv f332_b_pod_tgps_max_restart "server restart with that pod terminating" 20 pstate
 note_state "b after restart" pstate
+if alive; then echo "$SIDE after restart: $(pstate | tr '\n' ' ')" >>"$O/api-fields-f332_b_delete_marked_dts_readable.txt"; fi
+dinfo f332_b_api_fields_info f332_b_delete_marked_dts_readable
 k -n "$NS" delete pod "$PNAME" --grace-period=0 --force >/dev/null 2>&1 || true
 
 log "[c] other huge-int fields"
