@@ -132,14 +132,16 @@ pub fn generation_object_name(base: &str, sync_gen: u64) -> String {
 /// release starts): each UDP `ip:port` of the Service dispatch sets (single
 /// DNAT, verdict map, reject, drop; every generation present) with an empty
 /// serving set, and each UDP NodePort of the NodePort dispatch sets
-/// [retired](UdpStaleFilter::retire_node_port) (translated flows only). An
-/// absent table yields an empty filter.
+/// [retired](UdpStaleFilter::retire_node_port) (translated flows to
+/// `local_destinations` only, R5-3: the host's local prefixes, where a NodePort
+/// accepts traffic). An absent table yields an empty filter.
 ///
 /// Read it **before** deleting the table and apply it **after** (so no new
 /// entry is translated in between).
 pub fn kept_table_udp_frontends<B: NftBackend + ?Sized>(
     backend: &B,
     table: &str,
+    local_destinations: &[IpCidr],
 ) -> Result<UdpStaleFilter, NftError> {
     const SVC: [&str; 8] = [
         SET_SVC_DNAT_SINGLE_V4,
@@ -161,6 +163,7 @@ pub fn kept_table_udp_frontends<B: NftBackend + ?Sized>(
     ];
     let udp = Protocol::Udp.number();
     let mut filter = UdpStaleFilter::default();
+    filter.set_retired_node_port_destinations(local_destinations.to_vec());
     for set in backend.list_table_objects(table)?.sets {
         let base = generation_base_name(&set);
         let node_port = NODE_PORT.iter().find(|(name, _)| *name == base);

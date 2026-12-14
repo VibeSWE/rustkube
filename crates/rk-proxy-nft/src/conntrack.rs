@@ -803,7 +803,8 @@ pub struct CtEntry {
 /// with upstream (cleanup.go:67-123); a host reboot clears it.
 ///
 /// [`Self::retire_node_port`] adds a NodePort with no serving set that matches
-/// only translated flows (`rustkube uninstall`: nothing serves it afterwards).
+/// only translated flows to a local destination (`rustkube uninstall`: nothing
+/// serves it afterwards).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UdpStaleFilter {
     ip_frontends: BTreeMap<(IpAddr, u16), BTreeSet<(IpAddr, u16)>>,
@@ -811,6 +812,9 @@ pub struct UdpStaleFilter {
     node_ports: BTreeMap<(bool, u16), BTreeSet<(IpAddr, u16)>>,
     /// Keyed `(is_ipv6, node_port)`: retired NodePorts (see [`UdpStaleFilter`]).
     retired_node_ports: BTreeSet<(bool, u16)>,
+    /// RC16FC-07-R5-3: the destinations a retired NodePort accepted (the
+    /// host's local addresses); a flow to any other one is not ours.
+    retired_node_port_dsts: Vec<IpCidr>,
 }
 
 impl UdpStaleFilter {
@@ -849,6 +853,15 @@ impl UdpStaleFilter {
     /// translated) is stale.
     pub fn retire_node_port(&mut self, is_ipv6: bool, port: u16) {
         self.retired_node_ports.insert((is_ipv6, port));
+    }
+
+    /// RC16FC-07-R5-3: a retired NodePort matches only flows whose original
+    /// destination is in `local` (the host's `RT_TABLE_LOCAL` `RTN_LOCAL`
+    /// prefixes, where a NodePort accepts traffic), so another system's DNAT
+    /// to a remote address on the same port is never deleted. Without it no
+    /// retired NodePort matches anything.
+    pub fn set_retired_node_port_destinations(&mut self, local: Vec<IpCidr>) {
+        self.retired_node_port_dsts = local;
     }
 
     /// Whether no frontend is present (a reconcile would delete nothing).
@@ -892,7 +905,9 @@ impl UdpStaleFilter {
         {
             return true;
         }
-        self.retired_node_ports.contains(&node_port) && backend != (dst, entry.orig.dst_port)
+        self.retired_node_ports.contains(&node_port)
+            && backend != (dst, entry.orig.dst_port)
+            && self.retired_node_port_dsts.iter().any(|c| c.contains(dst))
     }
 }
 
