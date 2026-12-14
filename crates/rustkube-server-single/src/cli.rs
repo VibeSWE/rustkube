@@ -2735,6 +2735,17 @@ mod tests {
             .is_err()
         );
         assert!(parse(&["--shutdown-grace-period-by-pod-priority=x"]).is_err());
+        // F-332 (R3-1): an unrepresentable or absurd budget is a clear startup
+        // error, never a later Duration overflow.
+        for absurd in [
+            "--shutdown-grace-period-by-pod-priority=0=18446744073709551615,1000=1",
+            "--shutdown-grace-period-by-pod-priority=0=18446744073709551600",
+            "--shutdown-grace-period=8761h",
+        ] {
+            let err = parse(&[absurd]).unwrap_err();
+            assert!(err.contains("exceeds"), "{absurd}: {err}");
+        }
+        assert!(parse(&["--shutdown-grace-period=8760h"]).is_ok());
         assert!(USAGE.contains("--shutdown-grace-period-critical-pods <DUR>"));
     }
 

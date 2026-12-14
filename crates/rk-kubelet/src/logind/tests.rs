@@ -167,6 +167,42 @@ fn bus_address_and_dropin() {
     );
 }
 
+/// F-332 (R3-1): the inhibitor delay is the budget plus the reserve,
+/// saturating — a by-priority sum that saturated (`0=u64::MAX,1000=1`) or a
+/// single near-max group must not panic at startup.
+#[test]
+fn for_budget_saturates_on_huge_budgets() {
+    use crate::node_shutdown::{NodeShutdownConfig, parse_by_pod_priority};
+    let summed = NodeShutdownConfig {
+        grace_period: Duration::ZERO,
+        grace_period_critical_pods: Duration::ZERO,
+        by_pod_priority: parse_by_pod_priority("0=18446744073709551615,1000=1").expect("parse"),
+    };
+    assert_eq!(
+        LogindOptions::for_budget(summed.total()).delay,
+        Duration::MAX
+    );
+    let single = NodeShutdownConfig {
+        grace_period: Duration::ZERO,
+        grace_period_critical_pods: Duration::ZERO,
+        by_pod_priority: parse_by_pod_priority("0=18446744073709551600").expect("parse"),
+    };
+    assert_eq!(
+        LogindOptions::for_budget(single.total()).delay,
+        Duration::MAX
+    );
+    assert_eq!(
+        LogindOptions::for_budget(Duration::MAX).delay,
+        Duration::MAX
+    );
+    let normal =
+        NodeShutdownConfig::from_flags(Some(Duration::from_secs(30)), None, None).expect("valid");
+    assert_eq!(
+        LogindOptions::for_budget(normal.total()).delay,
+        Duration::from_secs(30) + STOP_RESERVE
+    );
+}
+
 /// The bus side of a socketpair: answers the client's handshake and
 /// calls through `reply`.
 struct FakeBus {

@@ -66,6 +66,13 @@ pub const SCHEDULED_TIMESTAMP_ANNOTATION: &str = "batch.kubernetes.io/cronjob-sc
 /// time so the sync sees it as met.
 const NEXT_SCHEDULE_DELTA_NANOS: i128 = 100_000_000;
 const TOO_CLOSE: &str = "time difference between two schedules is less than 1 second";
+/// F-332: the most-recent-time correction walk gave up (never for a valid
+/// schedule; see [`MAX_CORRECTION_STEPS`]).
+const TOO_MANY_STEPS: &str = "too many schedule times to walk to the most recent one";
+/// F-332: bound on `Next` calls in the most-recent-time correction walk.
+const MAX_CORRECTION_STEPS: u32 = 100_000;
+/// Go `maxDuration` in whole seconds (`time.Duration` is `int64` nanoseconds).
+const GO_MAX_DURATION_SECS: i64 = i64::MAX / 1_000_000_000;
 
 /// A wall-clock instant with Go `time.Time` ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -208,15 +215,35 @@ pub(crate) fn most_recent_schedule_time(
         return Err(TOO_CLOSE);
     }
     // The schedule is assumed to be periodic from here on; the estimate is
-    // corrected by walking the last period(s) with real `Next` calls.
+    // corrected by walking the last period(s) with real `Next` calls
+    // (utils.go:132-150).
+    //
+    // F-332: `t1` is in years 0001..=9999 (`Schedule::next` returns `None`
+    // outside them) and `now.secs >= t2 > t1`, so `elapsed` is exact and
+    // non-negative. Go's `int64(now.Sub(t1).Seconds())` saturates at
+    // `maxDuration` (~292 years): that value only feeds the missed-run
+    // count, so the `Missed` label (utils.go:136,169-174) is exactly Go's.
+    // The walk starts from the exact elapsed time instead: Go, for a `t1`
+    // over 292 years back, walks the surplus centuries one `Next` at a time
+    // (an unbounded loop for `@every 1s`) to reach the same most recent
+    // time this reaches in a step or two.
     let elapsed = now.secs.saturating_sub(t1);
-    let missed = elapsed / between + 1;
-    let potential_earliest = t1.saturating_add((missed - 2).saturating_mul(between));
+    let missed = elapsed.min(GO_MAX_DURATION_SECS) / between + 1;
+    let periods = elapsed / between;
+    let potential_earliest = t1.saturating_add(periods.saturating_sub(1).saturating_mul(between));
     let mut most_recent = None;
     let mut t = next(potential_earliest, 0);
+    let mut steps = 0_u32;
     while let Some(v) = t {
         if v > now.secs {
             break;
+        }
+        // Deliberately beyond upstream (whose loop at utils.go:148 has no
+        // limit): starting at most two periods back, a valid schedule takes
+        // a few thousand steps at worst (`* * 29 2 *` from 23:59).
+        steps += 1;
+        if steps > MAX_CORRECTION_STEPS {
+            return Err(TOO_MANY_STEPS);
         }
         most_recent = Some(v);
         t = next(v, 0);
