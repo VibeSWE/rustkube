@@ -9,8 +9,19 @@
 //!   `capacity`, `accessModes` and `status`. RC16FA-11: an adopted volume is
 //!   never exported as `DirectoryOrCreate` (K3s's kubelet would create an empty
 //!   directory in place of missing data) nor with `Delete`, and only with a
-//!   hostname node affinity naming the node that holds it. SeaweedFS and all
-//!   other PVs pass through byte-for-byte.
+//!   hostname node affinity naming the node that holds it.
+//! * `PersistentVolume`: stored `rancher.io/local-path` `hostPath` / `local`
+//!   PVs (RC16FA-11-A, identified exactly as adoption identifies them: the
+//!   `rancher.io/local-path` provisioner annotation or the `local-path`
+//!   class) stay in source form, but only with `Retain`, a `hostPath` type of
+//!   `Directory` (`DirectoryOrCreate` / unset is rewritten), and a
+//!   single-node affinity; anything else refuses the export.
+//!
+//! RC16FA-11-B: every exported local-path volume's affinity must pin one
+//! node in every ORed term, a `<pv>_<ns>_<pvc>` directory must name the PV
+//! and its claim, and the report lists name, uid, node and path for
+//! node-side verification before K3s workloads restart. SeaweedFS and all
+//! other PVs pass through byte-for-byte.
 
 use rk_api_certificates::{ClusterTrustBundle, certificates_v1beta1};
 use rk_api_meta::{ObjectMeta, TypeMeta};
@@ -20,7 +31,6 @@ use rk_apiserver::kind::types::{
 };
 use rk_csi_local::local_path::{
     EXPORTED_LOCAL_PV_ANNOTATION, EXPORTED_LOCAL_PV_UID_ANNOTATION, exported_marker_value,
-    hostname_affinity_node,
 };
 use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::{Map, Value};
@@ -46,10 +56,19 @@ pub const PROVISIONED_BY_ANNOTATION: &str = "pv.kubernetes.io/provisioned-by";
 pub struct ConvertedLocalPv {
     /// PV `metadata.name`.
     pub name: String,
+    /// PV `metadata.uid`.
+    pub uid: String,
     /// Exported volume kind (`"hostPath"` for adopted local-path, `"local"` for RustKube-provisioned).
     pub target_kind: String,
     /// Host directory path preserved on the node.
     pub path: String,
+    /// The single node the PV's affinity pins it to (empty: an unpinned
+    /// RustKube-provisioned volume).
+    pub node: String,
+    /// `true` for a stored `rancher.io/local-path` `hostPath`/`local` PV
+    /// (served by adoption, never rewritten to CSI in storage); `false` for a
+    /// `local.csi.rustkube.io` PV converted back.
+    pub rancher: bool,
 }
 
 pub(crate) fn storage_opts() -> DecodeOptions {
@@ -132,8 +151,9 @@ pub(crate) fn export_hpa(raw: &[u8]) -> Result<(Vec<u8>, ObjectMeta, bool), Stri
 ///   plus `rustkube.io/exported-local-pv-uid` when it has a hostname node
 ///   affinity and a uid, so a re-cutover can restore it.
 ///
-/// All non-`local.csi.rustkube.io` PVs (incl. SeaweedFS CSI and hostPath/local)
-/// pass through byte-for-byte.
+/// Stored `rancher.io/local-path` PVs go through the RC16FA-11-A guard (see
+/// the module docs); all other PVs (incl. SeaweedFS CSI and unrelated
+/// hostPath/local) pass through byte-for-byte.
 pub(crate) fn export_pv(
     raw: &[u8],
 ) -> Result<(Vec<u8>, ObjectMeta, Option<ConvertedLocalPv>), String> {
@@ -145,7 +165,11 @@ pub(crate) fn export_pv(
         .as_ref()
         .is_some_and(|c| c.driver == LOCAL_CSI_DRIVER);
     if !is_local_csi {
-        return Ok((d.value, d.meta, None));
+        return match export_local_path_pv(&pv)? {
+            None => Ok((d.value, d.meta, None)),
+            Some((None, info)) => Ok((d.value, d.meta, Some(info))),
+            Some((Some(out), info)) => self_checked(out, info),
+        };
     }
     let csi = pv
         .spec
@@ -167,21 +191,14 @@ pub(crate) fn export_pv(
     let is_adopted = attrs
         .and_then(|m| m.get(LOCAL_CSI_ORIGIN_ATTR))
         .is_some_and(|v| v == "local-path");
-    // RC16FA-11: an adopted directory lives on exactly one node; without a
-    // hostname affinity K3s could mount the PV on any node, where the data
-    // is not.
-    if is_adopted && hostname_affinity_node(&pv).is_none_or(|n| n.is_empty()) {
-        return Err(format!(
-            "adopted local.csi.rustkube.io PV `{}` has no kubernetes.io/hostname node affinity: \
-             refusing to export it as a hostPath K3s could mount on a node without its data",
-            pv.metadata.name
-        ));
-    }
+    let pinned = pinned_node(&pv, is_adopted, path)?;
 
     // F-036: only a PV pinned to one node with a uid can carry a verifiable
     // marker; any other RustKube-provisioned PV exports unmarked.
-    let export_node =
-        hostname_affinity_node(&pv).filter(|n| !n.is_empty() && !pv.metadata.uid.is_empty());
+    let export_node = pinned
+        .as_ref()
+        .filter(|_| !pv.metadata.uid.is_empty())
+        .cloned();
 
     let mut json_buf = Vec::new();
     rk_wire::encode_json(&pv, &mut json_buf).map_err(|e| format!("PV JSON encode: {e}"))?;
@@ -255,12 +272,226 @@ pub(crate) fn export_pv(
     out_pv
         .encode_for_storage(&mut out)
         .map_err(|e| format!("converted PV protobuf encode: {e}"))?;
-    let back = PersistentVolume::decode_from_storage(&out, &opts)
-        .map_err(|e| format!("converted PV self-check decode: {e}"))?;
     let info = ConvertedLocalPv {
-        name: back.metadata.name.clone(),
+        name: pv.metadata.name.clone(),
+        uid: pv.metadata.uid.clone(),
         target_kind: target_kind.to_owned(),
         path: path.to_owned(),
+        node: pinned.unwrap_or_default(),
+        rancher: false,
     };
+    self_checked(out, info)
+}
+
+/// Decodes a converted PV back (self-check) for its metadata.
+fn self_checked(
+    out: Vec<u8>,
+    info: ConvertedLocalPv,
+) -> Result<(Vec<u8>, ObjectMeta, Option<ConvertedLocalPv>), String> {
+    let back = PersistentVolume::decode_from_storage(&out, &storage_opts())
+        .map_err(|e| format!("converted PV self-check decode: {e}"))?;
     Ok((out, back.metadata, Some(info)))
+}
+
+/// The single node a `local.csi.rustkube.io` PV is pinned to, if any.
+///
+/// RC16FA-11: an adopted directory lives on exactly one node; without a
+/// hostname affinity K3s could mount the PV on any node, where the data is
+/// not. RC16FA-11-B: the affinity must pin exactly one node, and a
+/// local-path directory name must name this PV and its claim.
+///
+/// # Errors
+/// Why an adopted PV cannot be rolled back.
+fn pinned_node(
+    pv: &PersistentVolume,
+    is_adopted: bool,
+    path: &str,
+) -> Result<Option<String>, String> {
+    let pinned = single_hostname_node(pv);
+    if !is_adopted {
+        return Ok(pinned.ok());
+    }
+    let node = pinned.map_err(|why| {
+        format!(
+            "adopted local.csi.rustkube.io PV `{}` {why}: refusing to export it as a hostPath \
+             K3s could mount on a node without its data",
+            pv.metadata.name
+        )
+    })?;
+    check_local_path_identity(pv, path)?;
+    Ok(Some(node))
+}
+
+/// The one node `pv`'s required node affinity pins it to (RC16FA-11-B).
+///
+/// Node selector terms are ORed (upstream `nodeaffinity.go`), so every term
+/// must carry a `kubernetes.io/hostname In [<one node>]` requirement, every
+/// such requirement must name exactly one node, and all of them the same one.
+/// Any other selector could schedule the volume's consumers on a node that
+/// does not hold its directory (or holds an unrelated one at the same path).
+///
+/// # Errors
+/// Why the affinity is missing or ambiguous.
+pub(crate) fn single_hostname_node(pv: &PersistentVolume) -> Result<String, String> {
+    const HOSTNAME: &str = "kubernetes.io/hostname";
+    let terms = pv
+        .spec
+        .node_affinity
+        .as_ref()
+        .and_then(|a| a.required.as_ref())
+        .and_then(|sel| sel.node_selector_terms.as_ref())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| format!("has no {HOSTNAME} node affinity"))?;
+    let mut node: Option<&str> = None;
+    for (i, term) in terms.iter().enumerate() {
+        let mut pinned = false;
+        for r in term.match_expressions.iter().filter(|r| r.key == HOSTNAME) {
+            let [value] = r.values.as_slice() else {
+                return Err(format!(
+                    "has an ambiguous node affinity: term {i} requires {HOSTNAME} {} {:?} \
+                     (must be In exactly one node)",
+                    r.operator, r.values
+                ));
+            };
+            if r.operator != "In" || value.is_empty() {
+                return Err(format!(
+                    "has an ambiguous node affinity: term {i} requires {HOSTNAME} {} {:?} \
+                     (must be In exactly one node)",
+                    r.operator, r.values
+                ));
+            }
+            match node {
+                Some(n) if n != value => {
+                    return Err(format!(
+                        "has an ambiguous node affinity: its terms pin both {n:?} and {value:?}"
+                    ));
+                }
+                _ => node = Some(value),
+            }
+            pinned = true;
+        }
+        if !pinned {
+            return Err(format!(
+                "has an ambiguous node affinity: term {i} does not pin {HOSTNAME} (terms are \
+                 ORed, so it admits other nodes)"
+            ));
+        }
+    }
+    node.map(str::to_owned)
+        .ok_or_else(|| format!("has no {HOSTNAME} node affinity"))
+}
+
+/// The re-encoded PV (`None`: export the stored bytes) and its report entry.
+type LocalPathExport = (Option<Vec<u8>>, ConvertedLocalPv);
+
+/// RC16FA-11-A: a stored `rancher.io/local-path` `hostPath` / `local` PV (the
+/// predicate adoption uses: `provisioned-by: rancher.io/local-path` or
+/// `storageClassName: local-path`). It stays in its source form in RustKube's
+/// store (the kubelet adopts it in memory), so it goes back as stored except
+/// that rollback may never create, reclaim or misplace its directory:
+/// `Retain` is required, a `hostPath` of type `DirectoryOrCreate` (or no
+/// type) becomes `Directory` (a missing directory fails the mount on K3s),
+/// any other `hostPath` type is refused, and the affinity must pin one node.
+/// Any other PV is `None` (unrelated `hostPath`s pass through untouched).
+fn export_local_path_pv(pv: &PersistentVolume) -> Result<Option<LocalPathExport>, String> {
+    let provisioned_by = pv
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(PROVISIONED_BY_ANNOTATION))
+        .map(String::as_str);
+    if provisioned_by != Some(LOCAL_PATH_PROVISIONER) && pv.spec.storage_class_name != "local-path"
+    {
+        return Ok(None);
+    }
+    let src = &pv.spec.persistent_volume_source;
+    let (kind, path, hp_type) = if let Some(hp) = src.host_path.as_deref() {
+        (
+            "hostPath",
+            hp.path.as_str(),
+            Some(hp.type_.as_deref().unwrap_or_default()),
+        )
+    } else if let Some(l) = src.local.as_deref() {
+        ("local", l.path.as_str(), None)
+    } else {
+        return Ok(None);
+    };
+    let name = &pv.metadata.name;
+    if !path.starts_with('/') || path.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "rancher.io/local-path PV `{name}` has no clean absolute spec.{kind}.path ({path:?})"
+        ));
+    }
+    if pv.spec.persistent_volume_reclaim_policy != "Retain" {
+        return Err(format!(
+            "rancher.io/local-path PV `{name}` has reclaimPolicy {:?}: K3s's \
+             local-path-provisioner would delete {path} once its claim is released; patch it \
+             to Retain before exporting",
+            pv.spec.persistent_volume_reclaim_policy
+        ));
+    }
+    let node = single_hostname_node(pv)
+        .map_err(|why| format!("rancher.io/local-path PV `{name}` {why}: refusing to export it"))?;
+    check_local_path_identity(pv, path)?;
+    let rewritten = match hp_type {
+        None | Some("Directory") => None,
+        Some("" | "DirectoryOrCreate") => {
+            let mut out_pv = pv.clone();
+            if let Some(hp) = out_pv.spec.persistent_volume_source.host_path.as_mut() {
+                hp.type_ = Some("Directory".to_owned());
+            }
+            out_pv.metadata.resource_version.clear();
+            out_pv.stamp_type_meta();
+            let mut out = Vec::new();
+            out_pv
+                .encode_for_storage(&mut out)
+                .map_err(|e| format!("rancher.io/local-path PV `{name}` encode: {e}"))?;
+            Some(out)
+        }
+        Some(other) => {
+            return Err(format!(
+                "rancher.io/local-path PV `{name}` has hostPath type {other:?} (only a \
+                 directory volume can be rolled back)"
+            ));
+        }
+    };
+    Ok(Some((
+        rewritten,
+        ConvertedLocalPv {
+            name: name.clone(),
+            uid: pv.metadata.uid.clone(),
+            target_kind: kind.to_owned(),
+            path: path.to_owned(),
+            node,
+            rancher: true,
+        },
+    )))
+}
+
+/// RC16FA-11-B: a local-path directory named `<pv>_<namespace>_<pvc>` (what
+/// `local-path-provisioner` creates) must name this PV and, when bound, its
+/// claim: rollback must not hand K3s a PV over another volume's directory.
+/// Directories of another shape (a custom `pathPattern`) are not checked
+/// here; the export report lists every such volume for node-side
+/// verification before K3s workloads restart.
+fn check_local_path_identity(pv: &PersistentVolume, path: &str) -> Result<(), String> {
+    let Some(dir) = rk_csi_local::local_path::parse_path(std::path::Path::new(path)) else {
+        return Ok(());
+    };
+    let name = &pv.metadata.name;
+    let claim = pv
+        .spec
+        .claim_ref
+        .as_ref()
+        .map(|c| (c.namespace.as_str(), c.name.as_str()))
+        .filter(|(ns, n)| !ns.is_empty() || !n.is_empty());
+    let claim_mismatch = claim.filter(|&(ns, n)| ns != dir.namespace || n != dir.pvc_name);
+    if dir.pv_name != *name || claim_mismatch.is_some() {
+        return Err(format!(
+            "local-path PV `{name}` (claim {claim:?}) points at {path}, the directory of PV \
+             `{}` for claim {}/{}: refusing to export a PV over another volume's directory",
+            dir.pv_name, dir.namespace, dir.pvc_name
+        ));
+    }
+    Ok(())
 }

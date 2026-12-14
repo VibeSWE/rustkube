@@ -377,6 +377,19 @@ fn print_export_ok(
             .str("snapshot_sha256", &m.snapshot_sha256)
             .str("snapshot_db_sha256", &m.snapshot_db_sha256)
             .raw("resources", &res.finish())
+            .raw(
+                "rollback_volumes",
+                &crate::json::array(r.converted_local_pvs.iter().map(|v| {
+                    Obj::new()
+                        .str("name", &v.name)
+                        .str("uid", &v.uid)
+                        .str("kind", &v.target_kind)
+                        .str("path", &v.path)
+                        .str("node", &v.node)
+                        .bool("rancher_local_path", v.rancher)
+                        .finish()
+                })),
+            )
             .finish();
         return writeln!(out, "{o}");
     }
@@ -408,7 +421,7 @@ fn print_export_ok(
     )?;
     writeln!(
         out,
-        "  conversions: {} CTBs (v1->v1beta1), {} HPAs (v1->v2), {} local-CSI PVs; secrets: {} decrypted, target {} ({source})",
+        "  conversions: {} CTBs (v1->v1beta1), {} HPAs (v1->v2), {} local-path PVs; secrets: {} decrypted, target {} ({source})",
         r.converted_ctbs.len(),
         r.converted_hpas.len(),
         r.converted_local_pvs.len(),
@@ -419,7 +432,23 @@ fn print_export_ok(
         out,
         "  revisions: head {}, compacted {}; {} bytes, sha256 {}",
         m.head_rev, m.compacted_rev, m.snapshot_bytes, m.snapshot_sha256
-    )
+    )?;
+    // RC16FA-11-B: the export cannot see the nodes; before K3s restarts the
+    // workloads, each directory must be checked on the one node it names.
+    for v in &r.converted_local_pvs {
+        let node = if v.node.is_empty() {
+            "<unpinned>"
+        } else {
+            v.node.as_str()
+        };
+        writeln!(
+            out,
+            "  PV {} (uid {}): {} {} on node {node}: verify on that node that this directory \
+             holds the volume's data before starting K3s workloads that use it",
+            v.name, v.uid, v.target_kind, v.path
+        )?;
+    }
+    Ok(())
 }
 
 fn print_verify_ok(
