@@ -421,7 +421,7 @@ fn print_export_ok(
     )?;
     writeln!(
         out,
-        "  conversions: {} CTBs (v1->v1beta1), {} HPAs (v1->v2), {} local-path PVs; secrets: {} decrypted, target {} ({source})",
+        "  conversions: {} CTBs (v1->v1beta1), {} HPAs (v1->v2), {} node-local PVs; secrets: {} decrypted, target {} ({source})",
         r.converted_ctbs.len(),
         r.converted_hpas.len(),
         r.converted_local_pvs.len(),
@@ -433,19 +433,14 @@ fn print_export_ok(
         "  revisions: head {}, compacted {}; {} bytes, sha256 {}",
         m.head_rev, m.compacted_rev, m.snapshot_bytes, m.snapshot_sha256
     )?;
-    // RC16FA-11-B: the export cannot see the nodes; before K3s restarts the
-    // workloads, each directory must be checked on the one node it names.
+    // RC16FA-11: every node-local PV goes back as a `Directory` hostPath
+    // pinned to one node, so K3s refuses to mount it where its directory is
+    // missing instead of creating an empty one.
     for v in &r.converted_local_pvs {
-        let node = if v.node.is_empty() {
-            "<unpinned>"
-        } else {
-            v.node.as_str()
-        };
         writeln!(
             out,
-            "  PV {} (uid {}): {} {} on node {node}: verify on that node that this directory \
-             holds the volume's data before starting K3s workloads that use it",
-            v.name, v.uid, v.target_kind, v.path
+            "  PV {} (uid {}): {} {} (type Directory, Retain) pinned to node {}",
+            v.name, v.uid, v.target_kind, v.path, v.node
         )?;
     }
     Ok(())
