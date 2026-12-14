@@ -1990,6 +1990,7 @@ dependencies = [
  "rk-schema",
  "rk-ssa",
  "rk-wire",
+ "serde",
  "serde_json",
 ]
 
