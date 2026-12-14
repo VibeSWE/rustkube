@@ -58,6 +58,20 @@ pub(crate) const OID_PRIME256V1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0
 pub(crate) const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 /// OID `2.5.4.10` (`organizationName` / `O`).
 pub(crate) const OID_ORGANIZATION: &[u8] = &[0x55, 0x04, 0x0A];
+/// OID `2.5.4.6` (`countryName` / `C`).
+pub(crate) const OID_COUNTRY: &[u8] = &[0x55, 0x04, 0x06];
+/// OID `2.5.4.8` (`stateOrProvinceName` / `ST`).
+pub(crate) const OID_PROVINCE: &[u8] = &[0x55, 0x04, 0x08];
+/// OID `2.5.4.7` (`localityName` / `L`).
+pub(crate) const OID_LOCALITY: &[u8] = &[0x55, 0x04, 0x07];
+/// OID `2.5.4.9` (`streetAddress`).
+pub(crate) const OID_STREET_ADDRESS: &[u8] = &[0x55, 0x04, 0x09];
+/// OID `2.5.4.17` (`postalCode`).
+pub(crate) const OID_POSTAL_CODE: &[u8] = &[0x55, 0x04, 0x11];
+/// OID `2.5.4.11` (`organizationalUnitName` / `OU`).
+pub(crate) const OID_ORGANIZATIONAL_UNIT: &[u8] = &[0x55, 0x04, 0x0B];
+/// OID `2.5.4.5` (`serialNumber`).
+pub(crate) const OID_SERIAL_NUMBER: &[u8] = &[0x55, 0x04, 0x05];
 /// OID `1.3.6.1.4.1.57683.2` (Kubernetes X.509 User UID attribute,
 /// `staging/src/k8s.io/apimachinery/pkg/apis/asn1/oid.go`).
 pub(crate) const OID_USER_ID: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xC2, 0x53, 0x02];
@@ -223,14 +237,132 @@ pub(crate) fn encode_name_with_uid(
     organizations: &[String],
     uid: Option<&str>,
 ) -> Vec<u8> {
+    encode_name_full(
+        common_name,
+        organizations,
+        &crate::csr::SubjectAttributes::default(),
+        uid,
+    )
+}
+
+/// One single-valued RDN holding [`encode_go_atv`].
+fn encode_go_string_rdn(oid: &[u8], value: &str) -> Vec<u8> {
+    encode_set(&encode_go_atv(oid, value))
+}
+
+/// One `AttributeTypeAndValue` whose value Go `encoding/asn1` would marshal
+/// for a `string`: `PrintableString` when every byte is printable, else
+/// `UTF8String`.
+fn encode_go_atv(oid: &[u8], value: &str) -> Vec<u8> {
+    // Go `encoding/asn1.isPrintable` with asterisk and ampersand rejected
+    // (`makeBody` for an untagged `string`).
+    let printable = value.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b' ' | b'\'' | b'(' | b')' | b'+' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?'
+            )
+    });
+    let tag = if printable {
+        TAG_PRINTABLE_STRING
+    } else {
+        TAG_UTF8_STRING
+    };
+    let oid_der = encode_oid(oid);
+    let val_der = encode_tlv(tag, value.as_bytes());
+    let mut atv_body = Vec::with_capacity(oid_der.len() + val_der.len());
+    atv_body.extend_from_slice(&oid_der);
+    atv_body.extend_from_slice(&val_der);
+    encode_sequence(&atv_body)
+}
+
+/// Go `pkix.Name.appendRDNs` for one attribute: nothing for no values,
+/// else ONE multi-valued RDN holding every value, its `SET OF` elements in
+/// DER order (Go `encoding/asn1` `setEncoder`: sorted by encoded bytes).
+fn push_go_rdn(body: &mut Vec<u8>, oid: &[u8], values: &[String]) {
+    if values.is_empty() {
+        return;
+    }
+    let mut atvs: Vec<Vec<u8>> = values.iter().map(|v| encode_go_atv(oid, v)).collect();
+    atvs.sort_unstable();
+    body.extend_from_slice(&encode_set(&atvs.concat()));
+}
+
+/// Encodes an X.509 `Name` exactly as Go `asn1.Marshal(name.ToRDNSequence())`
+/// does for a `pkix.Name` decoded from a request (upstream `authority.Sign`
+/// copies `cr.Subject`): `C`, `ST`, `L`, `street`, `postalCode`, `O`, `OU`
+/// each as one RDN grouping all of that attribute's values (empty values
+/// included), then `CN` and `serialNumber` when non-empty; every value a
+/// Go `string` (`PrintableString` or `UTF8String`). Nothing else survives
+/// the `pkix.Name` round trip, so no `UID`.
+pub(crate) fn encode_name_go(
+    common_name: &str,
+    organizations: &[String],
+    attrs: &crate::csr::SubjectAttributes,
+) -> Vec<u8> {
     let mut body = Vec::new();
+    for (oid, values) in [
+        (OID_COUNTRY, attrs.country.as_slice()),
+        (OID_PROVINCE, attrs.province.as_slice()),
+        (OID_LOCALITY, attrs.locality.as_slice()),
+        (OID_STREET_ADDRESS, attrs.street_address.as_slice()),
+        (OID_POSTAL_CODE, attrs.postal_code.as_slice()),
+        (OID_ORGANIZATION, organizations),
+        (
+            OID_ORGANIZATIONAL_UNIT,
+            attrs.organizational_unit.as_slice(),
+        ),
+    ] {
+        push_go_rdn(&mut body, oid, values);
+    }
+    if !common_name.is_empty() {
+        body.extend_from_slice(&encode_go_string_rdn(OID_COMMON_NAME, common_name));
+    }
+    if let Some(serial) = attrs.serial_number.as_deref().filter(|s| !s.is_empty()) {
+        body.extend_from_slice(&encode_go_string_rdn(OID_SERIAL_NUMBER, serial));
+    }
+    encode_sequence(&body)
+}
+
+/// The DER of an empty X.509 `Name` (`SEQUENCE {}`): Go `emptyASN1Subject`.
+pub(crate) const EMPTY_NAME_DER: &[u8] = &[0x30, 0x00];
+
+/// Encodes an X.509 `Name` in Go `pkix.Name.ToRDNSequence` attribute order
+/// (`C`, `ST`, `L`, `street`, `postalCode`, `O`, `OU`, `CN`, `serialNumber`),
+/// one RDN per value, then the optional Kubernetes User `UID`. With empty
+/// `attrs` this is exactly [`encode_name_with_uid`]'s historical encoding
+/// (`O` and `CN` as `UTF8String`, empty values skipped).
+pub(crate) fn encode_name_full(
+    common_name: &str,
+    organizations: &[String],
+    attrs: &crate::csr::SubjectAttributes,
+    uid: Option<&str>,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (oid, values) in [
+        (OID_COUNTRY, &attrs.country),
+        (OID_PROVINCE, &attrs.province),
+        (OID_LOCALITY, &attrs.locality),
+        (OID_STREET_ADDRESS, &attrs.street_address),
+        (OID_POSTAL_CODE, &attrs.postal_code),
+    ] {
+        for v in values {
+            body.extend_from_slice(&encode_go_string_rdn(oid, v));
+        }
+    }
     for org in organizations {
         if !org.is_empty() {
             body.extend_from_slice(&encode_rdn(OID_ORGANIZATION, org));
         }
     }
+    for ou in &attrs.organizational_unit {
+        body.extend_from_slice(&encode_go_string_rdn(OID_ORGANIZATIONAL_UNIT, ou));
+    }
     if !common_name.is_empty() {
         body.extend_from_slice(&encode_rdn(OID_COMMON_NAME, common_name));
+    }
+    if let Some(serial) = attrs.serial_number.as_deref().filter(|s| !s.is_empty()) {
+        body.extend_from_slice(&encode_go_string_rdn(OID_SERIAL_NUMBER, serial));
     }
     if let Some(uid_val) = uid {
         if !uid_val.is_empty() {
@@ -238,6 +370,38 @@ pub(crate) fn encode_name_with_uid(
         }
     }
     encode_sequence(&body)
+}
+
+/// A `subjectAltName` extension value (`GeneralNames`) in Go `marshalSANs`
+/// order: `dNSName` [2], `rfc822Name` [1], `iPAddress` [7] (4 or 16 octets),
+/// `uniformResourceIdentifier` [6].
+pub(crate) fn encode_san_value(
+    dns_names: &[String],
+    email_addresses: &[String],
+    ip_addresses: &[IpAddr],
+    uris: &[String],
+) -> Vec<u8> {
+    let mut names = Vec::new();
+    for dns in dns_names {
+        names.extend_from_slice(&encode_tlv(TAG_CTX_IMPLICIT_2, dns.as_bytes()));
+    }
+    for email in email_addresses {
+        names.extend_from_slice(&encode_tlv(TAG_CTX_IMPLICIT_1, email.as_bytes()));
+    }
+    for ip in ip_addresses {
+        match ip {
+            IpAddr::V4(v4) => {
+                names.extend_from_slice(&encode_tlv(TAG_CTX_IMPLICIT_7, &v4.octets()));
+            }
+            IpAddr::V6(v6) => {
+                names.extend_from_slice(&encode_tlv(TAG_CTX_IMPLICIT_7, &v6.octets()));
+            }
+        }
+    }
+    for uri in uris {
+        names.extend_from_slice(&encode_tlv(TAG_CTX_IMPLICIT_6, uri.as_bytes()));
+    }
+    encode_sequence(&names)
 }
 
 pub(crate) fn encode_extension(oid: &[u8], critical: bool, extn_value: &[u8]) -> Vec<u8> {
@@ -515,6 +679,7 @@ impl CertFlags {
     const HAS_CLIENT_AUTH_EKU: u8 = 1 << 3;
     const HAS_SERVER_AUTH_EKU: u8 = 1 << 4;
     const HAS_KEY_USAGE_EXTENSION: u8 = 1 << 5;
+    const SAN_CRITICAL: u8 = 1 << 6;
 
     pub(crate) const fn is_ca(self) -> bool {
         (self.0 & Self::IS_CA) != 0
@@ -533,6 +698,9 @@ impl CertFlags {
     }
     pub(crate) const fn has_server_auth_eku(self) -> bool {
         (self.0 & Self::HAS_SERVER_AUTH_EKU) != 0
+    }
+    pub(crate) const fn san_is_critical(self) -> bool {
+        (self.0 & Self::SAN_CRITICAL) != 0
     }
 }
 
@@ -566,6 +734,10 @@ pub struct ParsedCertificate {
     pub dns_names: Vec<String>,
     /// Subject Alternative Name IP entries.
     pub ip_addresses: Vec<IpAddr>,
+    /// Subject Alternative Name `rfc822Name` (e-mail) entries.
+    pub email_addresses: Vec<String>,
+    /// Subject Alternative Name `uniformResourceIdentifier` entries.
+    pub uris: Vec<String>,
     /// Subject Key Identifier extension value, if present.
     pub subject_key_id: Option<Vec<u8>>,
     /// Raw public key bytes from `SubjectPublicKeyInfo`.
@@ -625,6 +797,15 @@ impl ParsedCertificate {
     #[must_use]
     pub const fn has_server_auth_eku(&self) -> bool {
         self.flags.has_server_auth_eku()
+    }
+
+    /// `true` when the `subjectAltName` extension is marked critical (Go
+    /// `x509.CreateCertificate` does so exactly when the subject is empty,
+    /// RFC 5280 4.2.1.6).
+    #[inline]
+    #[must_use]
+    pub const fn san_is_critical(&self) -> bool {
+        self.flags.san_is_critical()
     }
 }
 
@@ -688,6 +869,8 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
     let mut key_usage = KeyUsageBits::EMPTY;
     let mut dns_names = Vec::new();
     let mut ip_addresses = Vec::new();
+    let mut email_addresses = Vec::new();
+    let mut uris = Vec::new();
     let mut subject_key_id = None;
 
     if tbs.peek_tag() == Some(TAG_CTX_EXPLICIT_3) {
@@ -699,8 +882,12 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
             exts_body,
             &mut flags,
             &mut key_usage,
-            &mut dns_names,
-            &mut ip_addresses,
+            &mut SanNames {
+                dns_names: &mut dns_names,
+                ip_addresses: &mut ip_addresses,
+                email_addresses: &mut email_addresses,
+                uris: &mut uris,
+            },
             &mut subject_key_id,
         )?;
     }
@@ -719,6 +906,8 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
         not_after_unix,
         dns_names,
         ip_addresses,
+        email_addresses,
+        uris,
         subject_key_id,
         subject_public_key,
         subject_public_key_info_der,
@@ -995,8 +1184,7 @@ fn parse_extensions(
     exts_body: &[u8],
     flags: &mut CertFlags,
     key_usage: &mut KeyUsageBits,
-    dns_names: &mut Vec<String>,
-    ip_addresses: &mut Vec<IpAddr>,
+    sans: &mut SanNames<'_>,
     subject_key_id: &mut Option<Vec<u8>>,
 ) -> AuthResult<()> {
     let mut r = DerReader::new(exts_body);
@@ -1004,8 +1192,9 @@ fn parse_extensions(
         let ext_seq = r.expect_tag(TAG_SEQUENCE)?;
         let mut er = DerReader::new(ext_seq);
         let oid = er.expect_tag(TAG_OID)?;
+        let mut critical = false;
         if er.peek_tag() == Some(TAG_BOOLEAN) {
-            let _crit = er.expect_tag(TAG_BOOLEAN)?;
+            critical = er.expect_tag(TAG_BOOLEAN)? != [0x00];
         }
         let val = er.expect_tag(TAG_OCTET_STRING)?;
         er.ensure_empty()?;
@@ -1015,7 +1204,10 @@ fn parse_extensions(
             OID_KEY_USAGE => parse_key_usage(val, flags, key_usage)?,
             OID_EXT_KEY_USAGE => parse_eku(val, flags)?,
             OID_SUBJECT_ALT_NAME => {
-                parse_san(val, dns_names, ip_addresses)?;
+                if critical {
+                    flags.0 |= CertFlags::SAN_CRITICAL;
+                }
+                parse_san(val, sans)?;
             }
             OID_SUBJECT_KEY_IDENTIFIER => {
                 let mut sr = DerReader::new(val);
@@ -1089,6 +1281,57 @@ fn parse_eku(val: &[u8], flags: &mut CertFlags) -> AuthResult<()> {
     Ok(())
 }
 
+/// Go `pkix.Name.FillFromRDNSequence` for the standard attributes beyond
+/// `CN` / `O`: records `oid`'s value in `attrs` and returns `true` when
+/// `oid` is one of them (`serialNumber`: the last one wins), else `false`.
+pub(crate) fn collect_subject_attribute(
+    oid: &[u8],
+    tag: u8,
+    value: &[u8],
+    attrs: &mut crate::csr::SubjectAttributes,
+) -> AuthResult<bool> {
+    let list = match oid {
+        OID_COUNTRY => &mut attrs.country,
+        OID_PROVINCE => &mut attrs.province,
+        OID_LOCALITY => &mut attrs.locality,
+        OID_STREET_ADDRESS => &mut attrs.street_address,
+        OID_POSTAL_CODE => &mut attrs.postal_code,
+        OID_ORGANIZATIONAL_UNIT => &mut attrs.organizational_unit,
+        OID_SERIAL_NUMBER => {
+            attrs.serial_number = Some(decode_directory_string(tag, value)?);
+            return Ok(true);
+        }
+        _ => return Ok(false),
+    };
+    list.push(decode_directory_string(tag, value)?);
+    Ok(true)
+}
+
+/// The standard attributes beyond `CN` / `O` (`C`, `ST`, `L`, `street`,
+/// `postalCode`, `OU`, `serialNumber`) of a DER X.509 `Name` TLV, e.g.
+/// [`ParsedCertificate::subject_der`].
+///
+/// # Errors
+/// A malformed `Name` or attribute value.
+pub fn parse_name_attributes(name_der: &[u8]) -> AuthResult<crate::csr::SubjectAttributes> {
+    let mut outer = DerReader::new(name_der);
+    let body = outer.expect_tag(TAG_SEQUENCE)?;
+    outer.ensure_empty()?;
+    let mut r = DerReader::new(body);
+    let mut attrs = crate::csr::SubjectAttributes::default();
+    while !r.is_empty() {
+        let mut set_r = DerReader::new(r.expect_tag(TAG_SET)?);
+        while !set_r.is_empty() {
+            let mut atv_r = DerReader::new(set_r.expect_tag(TAG_SEQUENCE)?);
+            let oid = atv_r.expect_tag(TAG_OID)?;
+            let (tag, value) = atv_r.read_tlv()?;
+            atv_r.ensure_empty()?;
+            collect_subject_attribute(oid, tag, value, &mut attrs)?;
+        }
+    }
+    Ok(attrs)
+}
+
 /// [`decode_directory_string`] for sibling modules (CSR subject parsing).
 pub(crate) fn decode_directory_string_pub(tag: u8, bytes: &[u8]) -> AuthResult<String> {
     decode_directory_string(tag, bytes)
@@ -1104,7 +1347,33 @@ pub(crate) fn parse_san_pub(
     dns_names: &mut Vec<String>,
     ip_addresses: &mut Vec<IpAddr>,
 ) -> AuthResult<bool> {
-    parse_san(val, dns_names, ip_addresses)
+    parse_san(
+        val,
+        &mut SanNames {
+            dns_names,
+            ip_addresses,
+            email_addresses: &mut Vec::new(),
+            uris: &mut Vec::new(),
+        },
+    )
+}
+
+/// The four `GeneralName` kinds Go `parseSANExtension` keeps (its
+/// `dnsNames`, `emailAddresses`, `ipAddresses` and `uris`).
+pub(crate) struct SanNames<'a> {
+    /// `dNSName` [2].
+    pub(crate) dns_names: &'a mut Vec<String>,
+    /// `iPAddress` [7].
+    pub(crate) ip_addresses: &'a mut Vec<IpAddr>,
+    /// `rfc822Name` [1].
+    pub(crate) email_addresses: &'a mut Vec<String>,
+    /// `uniformResourceIdentifier` [6].
+    pub(crate) uris: &'a mut Vec<String>,
+}
+
+/// [`parse_san`] for sibling modules (CSR extension parsing).
+pub(crate) fn parse_san_names_pub(val: &[u8], sans: &mut SanNames<'_>) -> AuthResult<bool> {
+    parse_san(val, sans)
 }
 
 /// Go 1.26.11 `crypto/x509` `forEachSAN` + `parseSANExtension`
@@ -1122,13 +1391,10 @@ pub(crate) fn parse_san_pub(
 ///   `x400Address`, `directoryName`, `ediPartyName`, `registeredID`, or any
 ///   non-context tag) is skipped untouched.
 ///
-/// Returns `true` when any element other than `dNSName` / `iPAddress` is
-/// present.
-fn parse_san(
-    val: &[u8],
-    dns_names: &mut Vec<String>,
-    ip_addresses: &mut Vec<IpAddr>,
-) -> AuthResult<bool> {
+/// The `rfc822Name`, `dNSName`, `uniformResourceIdentifier` and
+/// `iPAddress` entries land in `sans`. Returns `true` when any element other
+/// than `dNSName` / `iPAddress` is present.
+fn parse_san(val: &[u8], sans: &mut SanNames<'_>) -> AuthResult<bool> {
     let mut r = DerReader::new(val);
     // No `ensure_empty`: Go reads the SEQUENCE into `der` itself.
     let seq = r.expect_tag(TAG_SEQUENCE)?;
@@ -1146,11 +1412,14 @@ fn parse_san(
         other |= tag != TAG_CTX_IMPLICIT_2 && tag != TAG_CTX_IMPLICIT_7;
         match tag {
             TAG_CTX_IMPLICIT_1 => {
-                if !is_ia5_string(body) {
-                    return Err(AuthError::invalid_certificate(
-                        "x509: SAN rfc822Name is malformed",
-                    ));
-                }
+                // IA5 (all bytes `<= 0x7f`) is always valid UTF-8.
+                let email = core::str::from_utf8(body)
+                    .ok()
+                    .filter(|_| is_ia5_string(body))
+                    .ok_or_else(|| {
+                        AuthError::invalid_certificate("x509: SAN rfc822Name is malformed")
+                    })?;
+                sans.email_addresses.push(email.to_owned());
             }
             TAG_CTX_IMPLICIT_2 => {
                 // IA5 (all bytes `<= 0x7f`) is always valid UTF-8.
@@ -1160,10 +1429,16 @@ fn parse_san(
                     .ok_or_else(|| {
                         AuthError::invalid_certificate("x509: SAN dNSName is malformed")
                     })?;
-                dns_names.push(dns.to_owned());
+                sans.dns_names.push(dns.to_owned());
             }
-            TAG_CTX_IMPLICIT_6 => check_san_uri(body)?,
-            TAG_CTX_IMPLICIT_7 => ip_addresses.push(san_ip_address(body)?),
+            TAG_CTX_IMPLICIT_6 => {
+                check_san_uri(body)?;
+                // `check_san_uri` accepted it as IA5, hence UTF-8.
+                if let Ok(uri) = core::str::from_utf8(body) {
+                    sans.uris.push(uri.to_owned());
+                }
+            }
+            TAG_CTX_IMPLICIT_7 => sans.ip_addresses.push(san_ip_address(body)?),
             _ => {}
         }
     }

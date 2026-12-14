@@ -13,11 +13,11 @@ use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _
 use zeroize::Zeroizing;
 
 use crate::clock::Clock;
+use crate::csr::{ParsedCsr, SubjectAttributes};
 use crate::der::{
     self, OID_AUTHORITY_KEY_IDENTIFIER, OID_BASIC_CONSTRAINTS, OID_EKU_CLIENT_AUTH,
     OID_EKU_SERVER_AUTH, OID_EXT_KEY_USAGE, OID_KEY_USAGE, OID_SUBJECT_ALT_NAME,
     OID_SUBJECT_KEY_IDENTIFIER, TAG_CTX_EXPLICIT_0, TAG_CTX_EXPLICIT_3, TAG_CTX_IMPLICIT_0,
-    TAG_CTX_IMPLICIT_2, TAG_CTX_IMPLICIT_7,
 };
 use crate::error::{AuthError, AuthResult};
 
@@ -239,6 +239,17 @@ pub struct LeafCertSpec {
     pub validity_secs: u64,
     /// Backdate `notBefore` by this many seconds (default 300 s).
     pub not_before_skew_secs: u64,
+    /// The other standard subject attributes (`C`, `ST`, `L`, `street`,
+    /// `postalCode`, `OU`, `serialNumber`; default none).
+    pub subject_attributes: SubjectAttributes,
+    /// Subject Alternative Name `rfc822Name`s (default none).
+    pub email_addresses: Vec<String>,
+    /// Subject Alternative Name `uniformResourceIdentifier`s (default none).
+    pub uris: Vec<String>,
+    /// `true` for [`Self::from_request`]: the subject and SANs are a
+    /// signature-verified request's, signed as requested (an absent `CN`
+    /// included) without the operator-input checks other leaves get.
+    pub from_request: bool,
 }
 
 impl LeafCertSpec {
@@ -255,6 +266,37 @@ impl LeafCertSpec {
             key_usage: KeyUsageBits::DIGITAL_SIGNATURE,
             validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
             not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
+            subject_attributes: SubjectAttributes::default(),
+            email_addresses: Vec::new(),
+            uris: Vec::new(),
+            from_request: false,
+        }
+    }
+
+    /// The certificate upstream `authority.Sign` (v1.37.3) builds from a
+    /// parsed request: the request's subject as Go `pkix.Name` carries it
+    /// (`CN`, which may be absent, `O` and the [`SubjectAttributes`]; other
+    /// attributes such as the Kubernetes user `UID` are not part of
+    /// `pkix.Name`'s marshalled form and are dropped, as upstream drops
+    /// them) and its DNS, e-mail, IP and URI SANs. Every requested extension
+    /// is discarded; the caller sets usages and lifetime (client
+    /// authentication and the default lifetime until then).
+    #[must_use]
+    pub fn from_request(csr: &ParsedCsr) -> Self {
+        Self {
+            common_name: csr.subject_cn.clone().unwrap_or_default(),
+            organizations: csr.subject_orgs.clone(),
+            uid: None,
+            dns_names: csr.dns_names.clone(),
+            ip_addresses: csr.ip_addresses.clone(),
+            usages: LeafKeyUsage::ClientAuth,
+            key_usage: KeyUsageBits::DIGITAL_SIGNATURE,
+            validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
+            not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
+            subject_attributes: csr.subject_attributes.clone(),
+            email_addresses: csr.email_addresses.clone(),
+            uris: csr.uris.clone(),
+            from_request: true,
         }
     }
 
@@ -275,6 +317,10 @@ impl LeafCertSpec {
             key_usage: KeyUsageBits::DIGITAL_SIGNATURE,
             validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
             not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
+            subject_attributes: SubjectAttributes::default(),
+            email_addresses: Vec::new(),
+            uris: Vec::new(),
+            from_request: false,
         }
     }
 
@@ -788,18 +834,30 @@ impl ClusterCa {
             .ok_or_else(|| AuthError::invalid_argument("leaf notAfter timestamp overflow"))?
             .min(self.not_after_unix);
 
-        let subject_der =
-            der::encode_name_with_uid(&spec.common_name, &spec.organizations, spec.uid.as_deref());
+        // A request's subject is re-encoded as Go does for upstream's
+        // `authority.Sign` (`Subject: cr.Subject`); other leaves keep the
+        // historical encoding.
+        let subject_der = if spec.from_request {
+            der::encode_name_go(
+                &spec.common_name,
+                &spec.organizations,
+                &spec.subject_attributes,
+            )
+        } else {
+            der::encode_name_full(
+                &spec.common_name,
+                &spec.organizations,
+                &spec.subject_attributes,
+                spec.uid.as_deref(),
+            )
+        };
         let leaf_ski = compute_ski(leaf_pub);
 
-        let exts = build_leaf_extensions(
-            spec.usages,
-            spec.key_usage,
-            &leaf_ski,
-            &self.subject_key_id,
-            &spec.dns_names,
-            &spec.ip_addresses,
-        );
+        // RFC 5280 4.2.1.6 / Go `buildCertExtensions`: with an empty
+        // subject the identity lives only in the SANs, which are then
+        // critical.
+        let san_critical = subject_der == der::EMPTY_NAME_DER;
+        let exts = build_leaf_extensions(spec, &leaf_ski, &self.subject_key_id, san_critical);
         let tbs = build_tbs_certificate_with_spki(
             serial,
             &self.subject_der,
@@ -838,6 +896,18 @@ pub struct IssuedCertificate {
 }
 
 fn validate_leaf_spec(spec: &LeafCertSpec) -> AuthResult<()> {
+    if spec.from_request {
+        // Go `x509.CreateCertificate` signs whatever subject and SANs the
+        // verified request carried (its SANs already passed Go's
+        // `parseSANExtension` rules when the request was parsed).
+        return if spec.validity_secs == 0 {
+            Err(AuthError::invalid_argument(
+                "leaf validity_secs must be greater than zero",
+            ))
+        } else {
+            Ok(())
+        };
+    }
     validate_dn_component("leaf common_name", &spec.common_name)?;
     for org in &spec.organizations {
         validate_dn_component("leaf organization", org)?;
@@ -1134,14 +1204,21 @@ fn build_ca_extensions(ski: &[u8; 20]) -> Vec<u8> {
     der::encode_sequence(&seq_body)
 }
 
+/// The extensions of the leaf `spec` (usages, key usage and SANs, the
+/// latter critical when `san_critical`).
 fn build_leaf_extensions(
-    usages: LeafKeyUsage,
-    key_usage: KeyUsageBits,
+    spec: &LeafCertSpec,
     leaf_ski: &[u8; 20],
     ca_ski: &[u8],
-    dns_names: &[String],
-    ip_addresses: &[IpAddr],
+    san_critical: bool,
 ) -> Vec<u8> {
+    let (usages, key_usage) = (spec.usages, spec.key_usage);
+    let (dns_names, email_addresses, ip_addresses, uris) = (
+        &spec.dns_names,
+        &spec.email_addresses,
+        &spec.ip_addresses,
+        &spec.uris,
+    );
     let mut seq_body = Vec::new();
 
     // BasicConstraints (critical): SEQUENCE {} (cA defaults to FALSE).
@@ -1190,26 +1267,16 @@ fn build_leaf_extensions(
         ));
     }
 
-    // SubjectAltName (if DNS or IP SANs were supplied)
-    if !dns_names.is_empty() || !ip_addresses.is_empty() {
-        let mut san_body = Vec::new();
-        for dns in dns_names {
-            san_body.extend_from_slice(&der::encode_tlv(TAG_CTX_IMPLICIT_2, dns.as_bytes()));
-        }
-        for ip in ip_addresses {
-            match ip {
-                IpAddr::V4(v4) => {
-                    san_body.extend_from_slice(&der::encode_tlv(TAG_CTX_IMPLICIT_7, &v4.octets()));
-                }
-                IpAddr::V6(v6) => {
-                    san_body.extend_from_slice(&der::encode_tlv(TAG_CTX_IMPLICIT_7, &v6.octets()));
-                }
-            }
-        }
-        let san_val = der::encode_sequence(&san_body);
+    // SubjectAltName (if any SAN was supplied), Go `marshalSANs` order.
+    if !dns_names.is_empty()
+        || !email_addresses.is_empty()
+        || !ip_addresses.is_empty()
+        || !uris.is_empty()
+    {
+        let san_val = der::encode_san_value(dns_names, email_addresses, ip_addresses, uris);
         seq_body.extend_from_slice(&der::encode_extension(
             OID_SUBJECT_ALT_NAME,
-            false,
+            san_critical,
             &san_val,
         ));
     }
@@ -1579,5 +1646,105 @@ mod tests {
                 | KeyUsageBits::KEY_AGREEMENT
                 | KeyUsageBits::DECIPHER_ONLY
         );
+    }
+
+    /// Go `asn1.Marshal(pkix.Name{C: [US], O: [ops dev ""], OU: [b-team
+    /// a&team], CN: alice, SerialNumber: 7}.ToRDNSequence())` (Go 1.27):
+    /// one RDN per attribute, its values sorted by encoded bytes
+    /// (`a&team` is a `UTF8String`, 0x0c, so it sorts first), the empty `O`
+    /// kept.
+    const GO_GROUPED_NAME_HEX: &str = "306c310b300906035504061302555331213007060355040a1300300a06\
+        0355040a1303646576300a060355040a13036f7073311e300d060355040b0c0661267465616d300d060355\
+        040b1306622d7465616d310e300c06035504031305616c696365310a30080603550405130137";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        let nibbles: Vec<u8> = s
+            .chars()
+            .map(|c| u8::try_from(c.to_digit(16).unwrap()).unwrap())
+            .collect();
+        nibbles
+            .chunks_exact(2)
+            .map(|p| (p[0] << 4) | p[1])
+            .collect()
+    }
+
+    /// Signs a request for `subject_der` (with `extensions`) the way the
+    /// `kube-apiserver-client` signer does and parses the certificate.
+    fn sign_request(subject_der: &[u8], extensions: &[Vec<u8>]) -> der::ParsedCertificate {
+        let clock = FixedClock::new(TEST_NOW);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("gen ca");
+        let g = crate::csr::generate_csr_with_subject_der(subject_der, extensions).unwrap();
+        let parsed = crate::csr::parse_csr_pem_first(g.csr_pem.as_bytes()).unwrap();
+        let spec = LeafCertSpec::from_request(&parsed);
+        let issued = ca.sign_spki(&spec, &parsed.spki_der, &clock).unwrap();
+        der::parse_certificate(&issued.cert_der).unwrap()
+    }
+
+    /// RC16FB-01-H: a request's repeated `O` / `OU` come out grouped as Go
+    /// `pkix.Name.ToRDNSequence` groups them, byte for byte, whether the
+    /// request already grouped them or put each value in its own RDN.
+    #[test]
+    fn rc17_fb01h_request_subject_is_reencoded_like_go() {
+        let go = unhex(GO_GROUPED_NAME_HEX);
+        let orgs = ["ops".to_owned(), "dev".to_owned(), String::new()];
+        let attrs = crate::csr::SubjectAttributes {
+            country: vec!["US".to_owned()],
+            organizational_unit: vec!["b-team".to_owned(), "a&team".to_owned()],
+            serial_number: Some("7".to_owned()),
+            ..crate::csr::SubjectAttributes::default()
+        };
+        assert_eq!(crate::csr::encode_subject_name("alice", &orgs, &attrs), go);
+
+        // The same values, one single-valued RDN each, in request order.
+        let mut ungrouped = Vec::new();
+        for (oid, value) in [
+            (der::OID_COUNTRY, "US"),
+            (der::OID_ORGANIZATION, "ops"),
+            (der::OID_ORGANIZATIONAL_UNIT, "b-team"),
+            (der::OID_ORGANIZATION, "dev"),
+            (der::OID_ORGANIZATION, ""),
+            (der::OID_ORGANIZATIONAL_UNIT, "a&team"),
+            (der::OID_COMMON_NAME, "alice"),
+            (der::OID_SERIAL_NUMBER, "7"),
+        ] {
+            let mut atv = der::encode_oid(oid);
+            atv.extend_from_slice(&der::encode_utf8_string(value));
+            ungrouped.extend_from_slice(&der::encode_set(&der::encode_sequence(&atv)));
+        }
+        let ungrouped = der::encode_sequence(&ungrouped);
+        assert_ne!(ungrouped, go);
+
+        for subject in [&go, &ungrouped] {
+            let cert = sign_request(subject, &[]);
+            assert_eq!(cert.subject_der, go);
+            assert_eq!(cert.subject_orgs, ["", "dev", "ops"]);
+        }
+    }
+
+    /// RC16FB-01-F: with an empty subject the SANs carry the whole identity
+    /// and are critical (RFC 5280 4.2.1.6, Go `buildCertExtensions`); the
+    /// `O`-only control keeps them non-critical.
+    #[test]
+    fn rc17_fb01f_san_is_critical_exactly_when_the_subject_is_empty() {
+        let san = crate::csr::subject_alt_name_extension_all(
+            &[],
+            &[],
+            &[],
+            &["spiffe://cluster.local/ns/rc17/sa/app".to_owned()],
+        );
+        let empty = sign_request(der::EMPTY_NAME_DER, core::slice::from_ref(&san));
+        assert_eq!(empty.subject_der, der::EMPTY_NAME_DER);
+        assert_eq!(empty.uris, ["spiffe://cluster.local/ns/rc17/sa/app"]);
+        assert!(empty.san_is_critical());
+
+        let o_only = crate::csr::encode_subject_name(
+            "",
+            &["rc17-team".to_owned()],
+            &crate::csr::SubjectAttributes::default(),
+        );
+        let control = sign_request(&o_only, &[san]);
+        assert_eq!(control.subject_der, o_only);
+        assert_eq!(control.subject_orgs, ["rc17-team"]);
+        assert!(!control.san_is_critical());
     }
 }
