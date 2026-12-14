@@ -819,6 +819,12 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
     admission_variant!(Pod);
     spec_eq!();
 
+    /// F-332: rc16 legacy pending deletions become Go-shaped here, for
+    /// every reader ([`crate::pipeline::normalize_rc16_deletion`]).
+    fn normalize_stored(&mut self) {
+        crate::pipeline::normalize_rc16_deletion(&mut self.metadata);
+    }
+
     fn prepare_for_create(&mut self) {
         self.status = rk_api_core::PodStatus {
             phase: "Pending".to_owned(),
