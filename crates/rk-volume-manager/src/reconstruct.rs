@@ -316,6 +316,12 @@ impl Ctx<'_> {
                 v.global = global;
                 v.stage_required = Some(true);
                 v.reconstructed = true;
+                if global == GlobalMountState::Staged {
+                    // A `Staged` stage is a live mount point: trusted, and
+                    // its root recorded for every later observation.
+                    v.stage_mounted = Some(true);
+                    v.stage_root = crate::observe::capture(&staging).ok();
+                }
                 v.consumers.extend(consumers);
                 self.accounted.insert(staging);
             }
@@ -367,6 +373,11 @@ impl Ctx<'_> {
                 // predates `rkOwnershipOwed` is ambiguous (see
                 // [`ActualPodMount::legacy`]).
                 let legacy = j.state == JournalState::Pending && mounted && !j.ownership_owed;
+                // A live target reconstruction trusts: its root is recorded
+                // for the republish's observation and later handoffs.
+                let root = (recovered || legacy)
+                    .then(|| crate::observe::capture(&target).ok())
+                    .flatten();
                 let state = if recovered {
                     self.report.published += 1;
                     PodMountState::Publishing
@@ -416,6 +427,9 @@ impl Ctx<'_> {
                         recovered,
                         remount: false,
                         legacy,
+                        root,
+                        lost: false,
+                        refreshing: false,
                     },
                 );
                 // Only a driver-confirmed publication attributes the live
@@ -474,6 +488,9 @@ impl Ctx<'_> {
                 recovered: false,
                 remount: false,
                 legacy: false,
+                root: None,
+                lost: false,
+                refreshing: false,
             },
         );
         self.report.builtin += 1;

@@ -186,17 +186,23 @@ async fn install_with_caps(
     let mut cfg = MockCsiConfig::new(name);
     cfg.node_id = NODE.to_owned();
     cfg.capabilities = caps;
+    cfg.real_targets = true;
     let mock = MockCsiDriver::new(cfg);
     let mirror = mounts.clone();
     mock.set_mount_hook(move |ev| {
         match ev {
             MountEvent::Published { path, .. } => {
                 let p = Path::new(path);
-                std::fs::create_dir_all(p).unwrap();
-                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o2775)).unwrap();
                 let child = p.join("child");
-                std::fs::write(&child, b"data").unwrap();
-                std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o600)).unwrap();
+                // A fresh mount brings the volume's content; a re-mount of
+                // the same volume keeps what is there.
+                if !child.exists() {
+                    std::fs::create_dir_all(p).unwrap();
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o2775)).unwrap();
+                    std::fs::write(&child, b"data").unwrap();
+                    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                }
             }
             MountEvent::Unpublished { path, .. } => {
                 let p = Path::new(path);

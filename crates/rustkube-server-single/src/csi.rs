@@ -1605,6 +1605,14 @@ mod tests {
 
     use super::*;
 
+    /// A mock driver config that creates and (re)mounts its targets like a
+    /// real driver.
+    fn real_targets(name: &str) -> rk_csi_node::mock::MockCsiConfig {
+        let mut cfg = rk_csi_node::mock::MockCsiConfig::new(name);
+        cfg.real_targets = true;
+        cfg
+    }
+
     /// [`node_csi_host`] whose mount table also lists `mirror`'s mount
     /// points: the mock external drivers below cannot mount unprivileged,
     /// so they report their targets through the mirror, and the verified
@@ -1792,7 +1800,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn external_csi_plugins_are_discovered_and_routed_through_node_csi() {
-        use rk_csi_node::mock::{MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent};
+        use rk_csi_node::mock::{MockCsiDriver, MockRegistrar, MountEvent};
         const EXT: &str = "ext.csi.example.com";
         let tmp = tempfile::tempdir().expect("tmp");
         let data = tmp.path().join("data");
@@ -1809,7 +1817,7 @@ mod tests {
         let ext_dir = tmp.path().join("plugins").join(EXT);
         std::fs::create_dir_all(&ext_dir).expect("plugin dir");
         let endpoint = ext_dir.join("csi.sock");
-        let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
+        let driver = MockCsiDriver::new(real_targets(EXT));
         // Like a real driver, `NodePublishVolume` materializes the target
         // (here a plain directory standing in for the driver's mount).
         let mirrored = mirror.clone();
@@ -1959,7 +1967,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[allow(clippy::too_many_lines)]
     async fn external_csi_receives_publish_context_and_tracks_volumes_in_use_through_unstage() {
-        use rk_csi_node::mock::{Fault, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent};
+        use rk_csi_node::mock::{Fault, MockCsiDriver, MockRegistrar, MountEvent};
         const EXT: &str = "ctx.csi.example.com";
         let tmp = tempfile::tempdir().expect("tmp");
         let data = tmp.path().join("data");
@@ -1971,7 +1979,7 @@ mod tests {
         let ext_dir = tmp.path().join("plugins").join(EXT);
         std::fs::create_dir_all(&ext_dir).expect("plugin dir");
         let endpoint = ext_dir.join("csi.sock");
-        let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
+        let driver = MockCsiDriver::new(real_targets(EXT));
         driver.require_publish_context("devicePath", "/dev/nvme1n1");
         let mirrored = mirror.clone();
         driver.set_mount_hook(move |ev| {
@@ -2071,7 +2079,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn external_csi_node_expand_volume_uses_publish_and_staging_paths() {
         use rk_csi_node::csi::NODE_EXPAND_VOLUME;
-        use rk_csi_node::mock::{Fault, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent};
+        use rk_csi_node::mock::{Fault, MockCsiDriver, MockRegistrar, MountEvent};
         const EXT: &str = "expand.csi.example.com";
         const GI2: i64 = 2 * 1024 * 1024 * 1024;
         let tmp = tempfile::tempdir().expect("tmp");
@@ -2084,7 +2092,7 @@ mod tests {
         let endpoint = ext_dir.join("csi.sock");
         // Stock capabilities: STAGE_UNSTAGE_VOLUME + GET_VOLUME_STATS +
         // EXPAND_VOLUME (like seaweedfs-csi-driver v1.4.40).
-        let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
+        let driver = MockCsiDriver::new(real_targets(EXT));
         let mirrored = mirror.clone();
         driver.set_mount_hook(move |ev| {
             mirrored.apply(ev);
