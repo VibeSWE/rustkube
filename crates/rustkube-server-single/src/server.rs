@@ -83,7 +83,9 @@ use crate::node_graph::run_node_graph_feeder;
 use crate::node_ipam::SharedIpam;
 use crate::node_proxy::{KubeletEndpoint, KubeletEndpointSetup};
 use crate::node_stream::NodeRuntime;
-use crate::pki::{ClusterPki, acquire_init_lock_cancellable, ensure_private_dir};
+use crate::pki::{
+    ClusterPki, acquire_init_lock_cancellable, ensure_private_child_dir, ensure_private_dir,
+};
 use crate::store::{ControlPlaneStore, ServerStore, build_encryption_config};
 use rk_controller_manager::csr::run_csr_controller;
 use rk_controller_manager::endpointslice::{
@@ -2502,14 +2504,34 @@ async fn prepare_pki_and_server_store(
         let _init_lock = init_lock;
         // F-043: a restored data dir is verified and opened before anything is written.
         let early = open_restored_storage_first(&cfg, &stop)?;
-        let init = init_dirs_and_pki(&cfg).and_then(|pki| {
-            let encryption = cfg.kms.as_ref().map(build_encryption_config).transpose()?;
-            Ok((pki, encryption))
+        if let Some(raft) = early {
+            let init = init_dirs_and_pki(&cfg).and_then(|pki| {
+                let encryption = cfg.kms.as_ref().map(build_encryption_config).transpose()?;
+                Ok((pki, encryption))
+            });
+            let (pki, encryption) = shutdown_early_on_err(init, Some(&raft))?;
+            return Ok::<_, ServerError>((pki, ServerStore::single(raft, encryption)));
+        }
+        ensure_storage_and_pki_dirs(&cfg)?;
+        let (pki_enc_res, store_res) = std::thread::scope(|s| {
+            let pki_h = s.spawn(|| {
+                let pki = ClusterPki::load_or_bootstrap_locked(&cfg)?;
+                let encryption = cfg.kms.as_ref().map(build_encryption_config).transpose()?;
+                Ok::<_, ServerError>((pki, encryption))
+            });
+            let store_res = open_storage_blocking(&cfg);
+            let pki_enc_res = pki_h
+                .join()
+                .unwrap_or_else(|_| Err(err_server("PKI initialization thread panicked")));
+            (pki_enc_res, store_res)
         });
-        let (pki, encryption) = shutdown_early_on_err(init, early.as_ref())?;
-        let raft = match early {
-            Some(store) => store,
-            None => open_storage_blocking(&cfg)?,
+        let (raft, pki, encryption) = match (store_res, pki_enc_res) {
+            (Ok(raft), Ok((pki, encryption))) => (raft, pki, encryption),
+            (Ok(raft), Err(e)) => {
+                raft.shutdown();
+                return Err(e);
+            }
+            (Err(e), _) => return Err(e),
         };
         Ok::<_, ServerError>((pki, ServerStore::single(raft, encryption)))
     });
@@ -2541,10 +2563,26 @@ async fn prepare_pki_and_storage(
         let _init_lock = init_lock;
         // F-043: a restored data dir is verified and opened before anything is written.
         let early = open_restored_storage_first(&cfg, &stop)?;
-        let pki = shutdown_early_on_err(init_dirs_and_pki(&cfg), early.as_ref())?;
-        let store = match early {
-            Some(store) => store,
-            None => open_storage_blocking(&cfg)?,
+        if let Some(store) = early {
+            let pki = shutdown_early_on_err(init_dirs_and_pki(&cfg), Some(&store))?;
+            return Ok::<_, ServerError>((pki, store));
+        }
+        ensure_storage_and_pki_dirs(&cfg)?;
+        let (pki_res, store_res) = std::thread::scope(|s| {
+            let pki_h = s.spawn(|| ClusterPki::load_or_bootstrap_locked(&cfg));
+            let store_res = open_storage_blocking(&cfg);
+            let pki_res = pki_h
+                .join()
+                .unwrap_or_else(|_| Err(err_server("PKI initialization thread panicked")));
+            (pki_res, store_res)
+        });
+        let (store, pki) = match (store_res, pki_res) {
+            (Ok(store), Ok(pki)) => (store, pki),
+            (Ok(store), Err(e)) => {
+                store.shutdown();
+                return Err(e);
+            }
+            (Err(e), _) => return Err(e),
         };
         Ok::<_, ServerError>((pki, store))
     });
@@ -2642,14 +2680,26 @@ fn open_restored_retrying(
     }
 }
 
+/// Creates/verifies the private `0700` subdirectories under `<data-dir>`
+/// (already made durable by `acquire_init_lock_cancellable`), syncing each
+/// parent directory once instead of re-walking ancestors from `/` per subdir.
+fn ensure_storage_and_pki_dirs(cfg: &ServerConfig) -> Result<(), ServerError> {
+    if cfg.pki_dir.is_some() {
+        ensure_private_dir(&cfg.pki_dir())?;
+    } else {
+        let _pki = ensure_private_child_dir(&cfg.data_dir, "pki", false)?;
+    }
+    let store_dir = ensure_private_child_dir(&cfg.data_dir, "store", true)?;
+    if cfg.storage == StorageMode::Durable {
+        let _wal = ensure_private_child_dir(&store_dir, "wal", false)?;
+        let _ckpt = ensure_private_child_dir(&store_dir, "checkpoints", true)?;
+    }
+    Ok(())
+}
+
 /// The private `0700` dirs, then the PKI (loaded, or bootstrapped on first start).
 fn init_dirs_and_pki(cfg: &ServerConfig) -> Result<ClusterPki, ServerError> {
-    ensure_private_dir(&cfg.pki_dir())?;
-    ensure_private_dir(&cfg.store_dir())?;
-    if cfg.storage == StorageMode::Durable {
-        ensure_private_dir(&cfg.store_dir().join("wal"))?;
-        ensure_private_dir(&cfg.store_dir().join("checkpoints"))?;
-    }
+    ensure_storage_and_pki_dirs(cfg)?;
     ClusterPki::load_or_bootstrap_locked(cfg)
 }
 

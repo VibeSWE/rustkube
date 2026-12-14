@@ -453,6 +453,76 @@ pub fn create_dir_all_durable_with_sync(
     Ok(())
 }
 
+/// Ensures `parent/child` exists as a private `0700` non-symlink directory
+/// without re-walking ancestors above `parent` (which the caller has already
+/// made durable). `parent` is `fsync`ed whenever `sync_parent` is `true` OR
+/// whenever `child` had to be created here.
+pub(crate) fn ensure_private_child_dir(
+    parent: &Path,
+    child: &str,
+    sync_parent: bool,
+) -> Result<PathBuf, ServerError> {
+    let path = parent.join(child);
+    let mut created = false;
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(err_io(format!(
+                    "directory path {} exists and is not a real directory (symlink or file)",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => created = true,
+                Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&path)
+                        .map_err(|se| err_io(format!("stat directory {}: {se}", path.display())))?;
+                    if !meta.file_type().is_dir() {
+                        return Err(err_io(format!(
+                            "directory path {} is not a real directory",
+                            path.display()
+                        )));
+                    }
+                }
+                Err(ce) => {
+                    return Err(err_io(format!("create directory {}: {ce}", path.display())));
+                }
+            }
+        }
+        Err(e) => {
+            return Err(err_io(format!("stat directory {}: {e}", path.display())));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| err_io(format!("stat private dir {}: {e}", path.display())))?;
+        if !meta.file_type().is_dir() {
+            return Err(err_io(format!(
+                "private dir {} is not a real directory",
+                path.display()
+            )));
+        }
+        if (meta.permissions().mode() & 0o777) != 0o700 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                .map_err(|e| err_io(format!("chmod 0700 {}: {e}", path.display())))?;
+        }
+    }
+    if created || sync_parent {
+        sync_dir_path(parent)?;
+    }
+    Ok(path)
+}
+
 /// Ensures `path` exists as a private `0700` non-symlink directory, durably
 /// `fsync`ing every created ancestor.
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), ServerError> {
@@ -592,7 +662,11 @@ impl ClusterPki {
     pub(crate) fn load_or_bootstrap_locked(config: &ServerConfig) -> Result<Self, ServerError> {
         let dir = config.pki_dir();
         let shared_pki = config.pki_dir.is_some();
-        ensure_private_dir(&dir)?;
+        if shared_pki {
+            ensure_private_dir(&dir)?;
+        } else {
+            ensure_private_child_dir(&config.data_dir, "pki", false)?;
+        }
         // When using an explicit shared `--pki-dir`, serialize any lazy CA / SA /
         // admin bootstrap under `<pki-dir>/.init.lock` so concurrent voters on one
         // host never race while initializing shared material (reusing the
@@ -600,9 +674,14 @@ impl ClusterPki {
         let _shared_lock = acquire_shared_pki_lock(config, &dir)?;
         let clock = SystemClock;
 
-        let ca = load_or_bootstrap_ca(config, clock)?;
-
         let (dns_sans, ip_sans) = apiserver_sans(config);
+        if !path_entry_exists(&dir.join("ca.crt"))? {
+            return Self::bootstrap_fresh_parallel(
+                config, &dir, shared_pki, &dns_sans, &ip_sans, clock,
+            );
+        }
+
+        let ca = load_or_bootstrap_ca(config, clock)?;
         let (apiserver_cert_der, apiserver_key_pkcs8_der) = if shared_pki {
             load_shared_or_issue_local_apiserver(
                 &dir,
@@ -621,6 +700,75 @@ impl ClusterPki {
             load_or_issue_webhook_client(&dir, &ca, clock)?;
         let sa_signing_key = load_or_create_sa_key(&dir)?;
         let front_proxy = load_or_bootstrap_front_proxy(&dir, clock)?;
+
+        Ok(Self {
+            ca,
+            apiserver_cert_der,
+            apiserver_key_pkcs8_der,
+            admin_cert_pem,
+            admin_key_pem,
+            webhook_client_cert_der,
+            webhook_client_key_pkcs8_der,
+            sa_signing_key,
+            front_proxy,
+        })
+    }
+
+    /// Fresh PKI bootstrap: CA, SA signing key, and front-proxy PKI touch
+    /// disjoint files; run them concurrently so keygen and ext4/xfs metadata
+    /// `fsync`s coalesce, then issue the three leaf certs in parallel.
+    fn bootstrap_fresh_parallel(
+        config: &ServerConfig,
+        dir: &Path,
+        shared_pki: bool,
+        dns_sans: &[String],
+        ip_sans: &[IpAddr],
+        clock: SystemClock,
+    ) -> Result<Self, ServerError> {
+        let (ca_res, sa_res, fp_res) = std::thread::scope(|s| {
+            let ca_h = s.spawn(|| load_or_bootstrap_ca(config, clock));
+            let sa_h = s.spawn(|| load_or_create_sa_key(dir));
+            let fp_res = load_or_bootstrap_front_proxy(dir, clock);
+            let ca_res = ca_h
+                .join()
+                .unwrap_or_else(|_| Err(err_pki("CA bootstrap thread panicked")));
+            let sa_res = sa_h
+                .join()
+                .unwrap_or_else(|_| Err(err_pki("SA key bootstrap thread panicked")));
+            (ca_res, sa_res, fp_res)
+        });
+        let ca = ca_res?;
+        let sa_signing_key = sa_res?;
+        let front_proxy = fp_res?;
+
+        let (api_res, admin_res, webhook_res) = std::thread::scope(|s| {
+            let api_h = s.spawn(|| {
+                if shared_pki {
+                    load_shared_or_issue_local_apiserver(
+                        dir,
+                        &config.data_dir.join("pki"),
+                        &ca,
+                        dns_sans,
+                        ip_sans,
+                        clock,
+                    )
+                } else {
+                    load_or_issue_apiserver(dir, &ca, dns_sans, ip_sans, clock)
+                }
+            });
+            let admin_h = s.spawn(|| load_or_issue_admin(dir, &ca, clock));
+            let webhook_res = load_or_issue_webhook_client(dir, &ca, clock);
+            let api_res = api_h
+                .join()
+                .unwrap_or_else(|_| Err(err_pki("apiserver cert thread panicked")));
+            let admin_res = admin_h
+                .join()
+                .unwrap_or_else(|_| Err(err_pki("admin cert thread panicked")));
+            (api_res, admin_res, webhook_res)
+        });
+        let (apiserver_cert_der, apiserver_key_pkcs8_der) = api_res?;
+        let (admin_cert_pem, admin_key_pem) = admin_res?;
+        let (webhook_client_cert_der, webhook_client_key_pkcs8_der) = webhook_res?;
 
         Ok(Self {
             ca,
@@ -1536,8 +1684,7 @@ fn load_or_bootstrap_front_proxy(
     dir: &Path,
     clock: SystemClock,
 ) -> Result<FrontProxyPki, ServerError> {
-    let ca_dir = dir.join(FRONT_PROXY_DIR);
-    ensure_private_dir(&ca_dir)?;
+    let ca_dir = ensure_private_child_dir(dir, FRONT_PROXY_DIR, true)?;
     let ca_cert_path = ca_dir.join("ca.crt");
     let ca_key_path = ca_dir.join("ca.key");
     let ca_cert_exists = path_entry_exists(&ca_cert_path)?;
