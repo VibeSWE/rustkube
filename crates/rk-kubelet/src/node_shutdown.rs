@@ -913,8 +913,8 @@ pub(crate) async fn drain<E: KubeletEnv>(
         let (Some(g), Some(bucket)) = (groups.get(i), buckets.get_mut(i)) else {
             continue;
         };
-        // Upstream: the group's grace caps the pod's own.
-        let grace = crate::lifecycle::pod_grace(&pod).min(g.grace);
+        // Upstream: the group's grace caps the pod's own (raw seconds first).
+        let grace = crate::lifecycle::pod_grace_capped(&pod, g.grace);
         bucket.push((pod.metadata.uid.clone(), grace));
     }
     let (mut requested, mut done) = (0, 0);

@@ -292,3 +292,92 @@ async fn an_unavailable_source_turns_the_feature_off_with_a_node_event() {
             .is_none()
     );
 }
+
+/// A running pod with `terminationGracePeriodSeconds = i64::MAX` and a
+/// three-second `preStop` hook, never deleted.
+fn max_grace_hooked_pod(name: &str, priority: Option<i32>) -> v1::Pod {
+    let mut c = container(name);
+    c.lifecycle = Some(Box::new(v1::Lifecycle {
+        pre_stop: Some(Box::new(v1::LifecycleHandler {
+            exec: crate::harness::exec_handler(&["flush"]),
+            ..v1::LifecycleHandler::default()
+        })),
+        ..v1::Lifecycle::default()
+    }));
+    let mut p = pod(name, vec![c]);
+    p.spec.priority = priority;
+    p.spec.termination_grace_period_seconds = Some(i64::MAX);
+    p
+}
+
+/// Drains `h` (one pod `name`, armed + announced) and checks the pod got
+/// its group's whole window: the `preStop` hook ran first and the stop
+/// that followed carries the rest of the `group` seconds (3 s spent in the
+/// hook), not the two-second stop of a wrapped grace.
+async fn assert_group_window_held(h: &Harness, name: &str, group: u64) {
+    ready(h, name).await;
+    let (source, tx) = ChannelShutdownSource::pair();
+    let handle = h
+        .kubelet
+        .start_node_shutdown(Box::new(source), true)
+        .expect("enabled");
+    phase_is(&handle, "armed", |p| {
+        matches!(p, NodeShutdownPhase::Armed(_))
+    })
+    .await;
+    tx.send(true).await.expect("announce");
+    phase_is(&handle, "drained", |p| *p == NodeShutdownPhase::Drained).await;
+    let hook = h.op_index(&format!("exec {name} flush"));
+    let stop = h.op_index(&format!("stop {name}#0 grace="));
+    let ops = h.rt.op_names();
+    assert!(
+        hook.is_some(),
+        "{name}: preStop skipped under a {group} s group window: {ops:?}"
+    );
+    let want = [
+        format!("stop {name}#0 grace={}s", group - 3),
+        format!("stop {name}#0 grace={}s", group - 4),
+    ];
+    let got = stop.and_then(|i| ops.get(i)).cloned().unwrap_or_default();
+    assert!(
+        hook < stop && want.contains(&got),
+        "{name}: expected the stop after the hook with the group's rest: {ops:?}"
+    );
+    assert_shutdown_failed(h, name);
+}
+
+/// F-332 (R4-4): the group grace caps the pod's RAW seconds before any
+/// conversion (`nodeshutdown_manager.go:150-159`): an undeleted
+/// `i64::MAX`-grace pod in the regular group (30 s - 10 s = 20 s) keeps its
+/// `preStop` and the 20 s window.
+#[tokio::test(start_paused = true)]
+async fn max_grace_pod_gets_the_regular_group_window_and_its_pre_stop() {
+    let h = Harness::start_with(shutdown_config()).await;
+    h.rt.script(
+        "maxg",
+        ContainerScript::default()
+            .with_exec(|_cmd: &[String]| (Duration::from_secs(3), 0, String::new())),
+    );
+    h.create_pod(&max_grace_hooked_pod("maxg", None));
+    assert_group_window_held(&h, "maxg", 20).await;
+}
+
+/// F-332 (R4-4): the same in a priority-configured group (15 s).
+#[tokio::test(start_paused = true)]
+async fn max_grace_pod_gets_its_priority_group_window_and_its_pre_stop() {
+    let mut c = config();
+    c.node_shutdown = NodeShutdownConfig::from_flags(
+        None,
+        None,
+        Some(rk_kubelet::node_shutdown::parse_by_pod_priority("0=15,1000000=5").expect("groups")),
+    )
+    .expect("valid");
+    let h = Harness::start_with(c).await;
+    h.rt.script(
+        "maxp",
+        ContainerScript::default()
+            .with_exec(|_cmd: &[String]| (Duration::from_secs(3), 0, String::new())),
+    );
+    h.create_pod(&max_grace_hooked_pod("maxp", Some(10)));
+    assert_group_window_held(&h, "maxp", 15).await;
+}
