@@ -2112,8 +2112,36 @@ async fn preflight<B: VolumeBackend>(
     let Some((name, request, spec)) = refresh_request(&op) else {
         return Preflight::Replan;
     };
+    // RC16FC-05-R10-01/02. Attachment evidence from a lookup started
+    // before the report does not authorize new device use. Check both
+    // sides of the lookup, before creating any uncertain publication.
+    let first_use = !matches!(
+        op,
+        Op::Publish {
+            live: Live::Yes,
+            ..
+        }
+    );
+    let reported = shared.lock().reported.contains(key);
     let refreshed = shared.backend.refresh_spec(request, spec).await;
     let mut st = shared.lock();
+    let refreshed = refreshed.and_then(|fresh| {
+        let current = fresh.as_ref().unwrap_or(spec);
+        if first_use
+            && current.attachable == Some(true)
+            && (!reported || !st.reported.contains(key))
+        {
+            let v = st
+                .asw
+                .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
+            v.attachable = Some(true);
+            return Err(rk_csi_node::Status::new(
+                rk_csi_node::Code::Unavailable,
+                not_reported(key).to_string(),
+            ));
+        }
+        Ok(fresh)
+    });
     let refreshed = match refreshed {
         Ok(r) => r,
         Err(status) => {
@@ -2468,7 +2496,7 @@ fn not_reported(key: &UniqueVolumeName) -> Error {
     Error::new(
         ErrorKind::NotPublished,
         format!(
-            "NodeStageVolume waits: {key} is attachable and not yet reported in use in the \
+            "new device use waits: {key} is attachable and not yet reported in use in the \
              node's status"
         ),
     )
