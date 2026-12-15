@@ -819,6 +819,47 @@ fn security_context_rules() {
     );
 }
 
+/// Upstream `validatePodHostName` (node e2e "Override hostname of Pod ...
+/// will fail to be created", [NodeConformance]).
+#[test]
+fn hostname_override_rules() {
+    let with = |name: &str, f: fn(&mut rk_api_core::core_v1::Pod)| {
+        let name = name.to_owned();
+        pod_with(move |p| {
+            p.spec.hostname_override = Some(name);
+            f(p);
+        })
+    };
+    assert_valid(&with("override-host", |_| {}));
+    assert_valid(&with("a.b-c.d", |p| p.spec.hostname = "custom-host".into()));
+    assert_valid(&with("override-host", |p| {
+        p.spec.subdomain = "t".into();
+        p.spec.set_hostname_as_fqdn = Some(false);
+    }));
+    assert_only(
+        &with("override-host", |p| {
+            p.spec.subdomain = "t".into();
+            p.spec.set_hostname_as_fqdn = Some(true);
+        }),
+        T::Forbidden,
+        "spec.hostnameOverride",
+    );
+    let errs = with("override-host", |p| p.spec.host_network = true);
+    assert!(
+        errs.iter()
+            .any(|e| e.field == "spec.hostnameOverride" && e.type_ == T::Forbidden),
+        "{errs}"
+    );
+    assert_only(
+        &with("Not_A_Subdomain", |_| {}),
+        T::Invalid,
+        "spec.hostnameOverride",
+    );
+    let long = format!("{}.{}", "a".repeat(32), "b".repeat(32));
+    assert_only(&with(&long, |_| {}), T::TooLong, "spec.hostnameOverride");
+    assert_valid(&with(long.get(..64).expect("64 bytes"), |_| {}));
+}
+
 #[test]
 fn dns_policy_none_requires_dns_config() {
     assert_only(

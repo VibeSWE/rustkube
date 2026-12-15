@@ -1,11 +1,15 @@
 //! Pure-Rust UDP conntrack eviction (`NFNL_SUBSYS_CTNETLINK` / `IPCTNL_MSG_CT_DELETE`)
 //! for stale Kubernetes UDP Service backends (zero `unsafe`, zero `conntrack` CLI subprocesses).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use rk_proxy_model::{IpCidr, Ipv4Cidr, Ipv6Cidr, Protocol, TailscaleConfig};
+use rk_proxy_model::{
+    DispatchKey, DispatchTarget, IpCidr, IpFamily, Ipv4Cidr, Ipv6Cidr, Protocol, ProxyState,
+    TrafficClass, TrafficPolicy,
+};
 use rustix::fd::OwnedFd;
 use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::sockopt::{self, Timeout};
@@ -56,435 +60,11 @@ pub const fn ct_msg_type(op: u16) -> u16 {
     (NFNL_SUBSYS_CTNETLINK << 8) | op
 }
 
-/// Stale UDP Service/backend tuple whose conntrack entries must be evicted after
-/// backend removal, IP/port change, or `externalTrafficPolicy: Cluster -> Local` transition.
-///
-/// Always carries an exact concrete `service_ip` (never a wildcard destination IP)
-/// so eviction can NEVER kill unrelated UDP flows!
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct UdpConntrackTuple {
-    /// Concrete Service VIP (`ClusterIP`, `ExternalIP`, `LoadBalancer` ingress IP, or
-    /// known local NodePort destination IP).
-    pub service_ip: IpAddr,
-    /// Service port (or NodePort).
-    pub service_port: u16,
-    /// Removed/stale backend pod IP.
-    pub backend_ip: IpAddr,
-    /// Removed/stale backend pod port.
-    pub backend_port: u16,
-}
-
-const _: () = assert!(core::mem::size_of::<UdpConntrackTuple>() <= 64);
-
-/// Non-empty set of independent traffic origins that can reach or be evicted for a UDP
-/// `(frontend, backend)` route, matching nftables `externalTrafficPolicy: Local` source
-/// classification:
-///
-/// * [`Self::InClusterOnly`]: matches ONLY in-cluster pod sources (`saddr` in `cluster_cidrs`)
-///   or host-originated sources (loopback or a local node IP, mirroring `fib saddr type local`).
-/// * [`Self::ExternalOnly`]: matches ONLY external sources (neither in `cluster_cidrs` nor a
-///   local/loopback node IP).
-/// * [`Self::Both`]: matches BOTH in-cluster/host-local and external sources (unrestricted).
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum UdpExposureOrigins {
-    /// In-cluster pod and host-local sources only.
-    InClusterOnly,
-    /// External non-cluster, non-local-host sources only.
-    ExternalOnly,
-    /// Both in-cluster/host-local and external sources (unrestricted).
-    #[default]
-    Both,
-}
-
-impl UdpExposureOrigins {
-    /// Returns `true` when in-cluster pod / host-local sources are included.
-    #[inline]
-    #[must_use]
-    pub const fn has_in_cluster(self) -> bool {
-        matches!(self, Self::InClusterOnly | Self::Both)
-    }
-
-    /// Returns `true` when external non-cluster, non-local sources are included.
-    #[inline]
-    #[must_use]
-    pub const fn has_external(self) -> bool {
-        matches!(self, Self::ExternalOnly | Self::Both)
-    }
-
-    /// Combines two origin sets.
-    #[inline]
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        match (
-            self.has_in_cluster() || other.has_in_cluster(),
-            self.has_external() || other.has_external(),
-        ) {
-            (true, true) | (false, false) => Self::Both,
-            (true, false) => Self::InClusterOnly,
-            (false, true) => Self::ExternalOnly,
-        }
-    }
-
-    /// Returns the subset of origins in `self` that are NOT covered by `active`.
-    #[inline]
-    #[must_use]
-    pub const fn retired_relative_to(self, active: Option<Self>) -> Option<Self> {
-        let (act_in, act_ext) = match active {
-            Some(a) => (a.has_in_cluster(), a.has_external()),
-            None => (false, false),
-        };
-        match (
-            self.has_in_cluster() && !act_in,
-            self.has_external() && !act_ext,
-        ) {
-            (true, true) => Some(Self::Both),
-            (true, false) => Some(Self::InClusterOnly),
-            (false, true) => Some(Self::ExternalOnly),
-            (false, false) => None,
-        }
-    }
-}
-
-/// Set of source IPs allowed to reach one traffic-origin half (`in_cluster` or `external`)
-/// of a UDP route, mirroring nftables `loadBalancerSourceRanges`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum UdpAllowedSourceRanges {
-    /// Unrestricted (`loadBalancerSourceRanges` is empty).
-    #[default]
-    All,
-    /// Sorted, deduplicated non-empty allowlist of source CIDRs.
-    Cidrs(Vec<IpCidr>),
-}
-
-impl UdpAllowedSourceRanges {
-    /// Returns `true` if `src_ip` is allowed by these source ranges.
-    #[inline]
-    #[must_use]
-    pub fn contains(&self, src_ip: IpAddr) -> bool {
-        match self {
-            Self::All => true,
-            Self::Cidrs(cidrs) => cidrs.iter().any(|cidr| cidr.contains(src_ip)),
-        }
-    }
-}
-
-/// Exposure policy for one UDP `(frontend, backend)` route under a specific `cluster_cidrs`
-/// and optional kernel host-local (`RT_TABLE_LOCAL` / `RTM_GETADDR`) classification snapshot.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct UdpExposurePolicy {
-    /// Allowed source ranges for in-cluster pod / host-local sources (`None` = denied).
-    pub in_cluster: Option<UdpAllowedSourceRanges>,
-    /// Allowed source ranges for external sources (`None` = denied).
-    pub external: Option<UdpAllowedSourceRanges>,
-    /// Optional snapshotted `cluster_cidrs` override for evaluating this policy.
-    /// When `None`, uses `classifier.cluster_cidrs` from [`UdpSourceClassifier`].
-    pub cluster_cidrs: Option<Vec<IpCidr>>,
-    /// Optional snapshotted `RT_TABLE_LOCAL` routes captured at retirement / route-expansion time
-    /// for evaluating host-origin locality (`fib saddr type local`) on this policy.
-    /// When `None`, uses `classifier.local_routes` from [`UdpSourceClassifier`].
-    pub local_routes: Option<LocalRouteTable>,
-    /// Optional snapshotted `RTM_GETADDR` interface addresses captured at retirement / discovery
-    /// time for evaluating host-origin locality on this policy (shared via `Arc` across
-    /// eviction targets expanded from the same dump).
-    /// When `None`, uses `classifier.local_node_ips` from [`UdpSourceClassifier`].
-    pub local_addrs: Option<Arc<[IpAddr]>>,
-}
-
-impl UdpExposurePolicy {
-    /// Returns `true` when in-cluster and external sources have different policies and
-    /// therefore require `cluster_cidrs` + host-local (`RTM_GETADDR`) source classification.
-    #[inline]
-    #[must_use]
-    pub fn is_origin_sensitive(&self) -> bool {
-        self.in_cluster != self.external
-    }
-
-    /// Returns `true` if `src_ip` is matched by this exposure policy under `classifier`
-    /// (using `self.cluster_cidrs`, `self.local_routes`, and `self.local_addrs` when present,
-    /// falling back to `classifier`'s current committed values for any `None` field).
-    #[must_use]
-    pub fn matches(&self, src_ip: IpAddr, classifier: &UdpSourceClassifier) -> bool {
-        let cluster_cidrs = self
-            .cluster_cidrs
-            .as_deref()
-            .unwrap_or(&classifier.cluster_cidrs);
-        let local_addrs = self
-            .local_addrs
-            .as_deref()
-            .unwrap_or(&classifier.local_node_ips);
-        let local_routes = self
-            .local_routes
-            .as_ref()
-            .unwrap_or(&classifier.local_routes);
-        let in_cluster =
-            is_in_cluster_or_local_with(src_ip, cluster_cidrs, local_addrs, local_routes);
-        let ranges = if in_cluster {
-            self.in_cluster.as_ref()
-        } else {
-            self.external.as_ref()
-        };
-        ranges.is_some_and(|r| r.contains(src_ip))
-    }
-}
-
-/// Optional per-target source-IP eviction policy refining [`UdpConntrackEviction::origins`].
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum UdpSourceEvictionPolicy {
-    /// Preserve flows whose `orig.src_ip` is contained in any CIDR in this sorted/deduplicated
-    /// `loadBalancerSourceRanges` allowlist (used when `cluster_cidrs` did not change).
-    PreserveSourceRanges(Box<[IpCidr]>),
-    /// Exact retired-vs-surviving policy revalidation across `cluster_cidrs` changes:
-    /// evicts `orig.src_ip` if and only if it matched `retired` under its snapshotted
-    /// `cluster_cidrs` AND does NOT match `surviving` under `classifier.cluster_cidrs`.
-    PolicyDiff {
-        /// Pre-change / retired exposure policy (evaluated with its snapshotted `cluster_cidrs`,
-        /// `local_routes`, and `local_addrs`).
-        retired: Box<UdpExposurePolicy>,
-        /// Current committed surviving exposure policy (evaluated with `classifier`).
-        /// `None` means the tuple is absent from the committed active state.
-        surviving: Option<Box<UdpExposurePolicy>>,
-    },
-}
-
-/// Optional destination-prefix matcher for `AllLocal` NodePort eviction targets covering
-/// non-host `RT_TABLE_LOCAL` `RTN_LOCAL` route prefixes (such as `127.0.0.0/8` or AnyIP
-/// local subnets), with exact CIDR exclusions (e.g. Tailscale CGNAT `100.64.0.0/10`) and
-/// exact IP exclusions (e.g. continuously shadowed local NAT VIPs or separately revalidated
-/// concrete destinations).
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct UdpDstPrefixMatcher {
-    /// Local route prefix (`RTN_LOCAL` in `RT_TABLE_LOCAL`) whose member destination IPs match.
-    pub prefix: IpCidr,
-    /// Sorted, deduplicated CIDRs excluded from `prefix` (e.g. Tailscale CGNAT `100.64.0.0/10`
-    /// or `fd7a:115c:a1e0::/48` when `exclude_cgnat_from_nodeport` is enabled).
-    pub excluded_cidrs: Box<[IpCidr]>,
-    /// Sorted, deduplicated concrete destination IPs excluded from `prefix` (e.g. shadowed
-    /// local NAT VIPs or separately revalidated concrete destinations).
-    pub excluded_ips: Box<[IpAddr]>,
-}
-
-impl UdpDstPrefixMatcher {
-    /// Constructs a canonicalized destination-prefix matcher with sorted, deduplicated
-    /// exclusion lists.
-    #[must_use]
-    pub fn new(
-        prefix: IpCidr,
-        mut excluded_cidrs: Vec<IpCidr>,
-        mut excluded_ips: Vec<IpAddr>,
-    ) -> Self {
-        excluded_cidrs.sort_unstable();
-        excluded_cidrs.dedup();
-        excluded_ips.sort_unstable();
-        excluded_ips.dedup();
-        Self {
-            prefix,
-            excluded_cidrs: excluded_cidrs.into_boxed_slice(),
-            excluded_ips: excluded_ips.into_boxed_slice(),
-        }
-    }
-
-    /// Returns `true` if `dst_ip` is a routable member of `self.prefix` that is not
-    /// unspecified, multicast, in `self.excluded_cidrs`, or in `self.excluded_ips`.
-    #[inline]
-    #[must_use]
-    pub fn matches_dst_ip(&self, dst_ip: IpAddr) -> bool {
-        if dst_ip.is_unspecified() || dst_ip.is_multicast() {
-            return false;
-        }
-        if !self.prefix.contains(dst_ip) {
-            return false;
-        }
-        if self.excluded_cidrs.iter().any(|cidr| cidr.contains(dst_ip)) {
-            return false;
-        }
-        self.excluded_ips.binary_search(&dst_ip).is_err()
-    }
-}
-
-/// Concrete UDP conntrack eviction target pairing a [`UdpConntrackTuple`] with the
-/// [`UdpExposureOrigins`] traffic-origin filter that was retired, an optional boxed
-/// [`UdpSourceEvictionPolicy`] (`loadBalancerSourceRanges` preservation or exact
-/// retired-vs-surviving policy diff across `cluster_cidrs` changes), and an optional boxed
-/// [`UdpDstPrefixMatcher`] for non-host `RT_TABLE_LOCAL` `RTN_LOCAL` NodePort prefixes.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct UdpConntrackEviction {
-    /// Concrete Service/backend tuple (for prefix targets, `service_ip` holds the canonical
-    /// network IP of `dst_prefix.prefix`).
-    pub tuple: UdpConntrackTuple,
-    /// Retired traffic-origin filter restricting which `CTA_TUPLE_ORIG` source IPs match
-    /// when `source_policy` is `None` or [`UdpSourceEvictionPolicy::PreserveSourceRanges`].
-    pub origins: UdpExposureOrigins,
-    /// Optional boxed source-IP eviction policy (8 B pointer, keeping
-    /// `size_of::<UdpConntrackEviction>() <= 64`).
-    pub source_policy: Option<Box<UdpSourceEvictionPolicy>>,
-    /// Optional boxed destination-prefix matcher for non-host `RT_TABLE_LOCAL` `RTN_LOCAL`
-    /// NodePort routes (`None` = exact `orig.dst_ip == tuple.service_ip` match; 8 B pointer,
-    /// keeping `size_of::<UdpConntrackEviction>() <= 64`).
-    pub dst_prefix: Option<Box<UdpDstPrefixMatcher>>,
-}
-
-impl UdpConntrackEviction {
-    /// Creates an origin-scoped UDP conntrack eviction target with no extra source policy.
-    #[inline]
-    #[must_use]
-    pub const fn new(tuple: UdpConntrackTuple, origins: UdpExposureOrigins) -> Self {
-        Self {
-            tuple,
-            origins,
-            source_policy: None,
-            dst_prefix: None,
-        }
-    }
-
-    /// Creates an origin-scoped UDP conntrack eviction target that preserves flows whose
-    /// `orig.src_ip` matches any CIDR in `preserved_source_ranges` (used when
-    /// `loadBalancerSourceRanges` narrows on an active LoadBalancer VIP).
-    #[must_use]
-    pub fn outside_source_ranges(
-        tuple: UdpConntrackTuple,
-        origins: UdpExposureOrigins,
-        preserved_source_ranges: impl Into<Vec<IpCidr>>,
-    ) -> Self {
-        let mut cidrs = preserved_source_ranges.into();
-        cidrs.sort_unstable();
-        cidrs.dedup();
-        let source_policy = if cidrs.is_empty() {
-            None
-        } else {
-            Some(Box::new(UdpSourceEvictionPolicy::PreserveSourceRanges(
-                cidrs.into_boxed_slice(),
-            )))
-        };
-        Self {
-            tuple,
-            origins,
-            source_policy,
-            dst_prefix: None,
-        }
-    }
-
-    /// Creates an exact retired-vs-surviving policy eviction target for revalidating
-    /// `orig.src_ip` across `cluster_cidrs` changes (`matches(retired) && !matches(surviving)`).
-    #[must_use]
-    pub fn policy_diff(
-        tuple: UdpConntrackTuple,
-        retired: UdpExposurePolicy,
-        surviving: Option<UdpExposurePolicy>,
-    ) -> Self {
-        Self {
-            tuple,
-            origins: UdpExposureOrigins::Both,
-            source_policy: Some(Box::new(UdpSourceEvictionPolicy::PolicyDiff {
-                retired: Box::new(retired),
-                surviving: surviving.map(Box::new),
-            })),
-            dst_prefix: None,
-        }
-    }
-
-    /// Creates an unrestricted (`Both`) UDP conntrack eviction target.
-    #[inline]
-    #[must_use]
-    pub const fn all_origins(tuple: UdpConntrackTuple) -> Self {
-        Self {
-            tuple,
-            origins: UdpExposureOrigins::Both,
-            source_policy: None,
-            dst_prefix: None,
-        }
-    }
-
-    /// Attaches a destination-prefix matcher for a non-host `RT_TABLE_LOCAL` `RTN_LOCAL`
-    /// NodePort route, canonicalizing `tuple.service_ip` to `matcher.prefix`'s network address.
-    #[must_use]
-    pub fn with_dst_prefix(mut self, matcher: UdpDstPrefixMatcher) -> Self {
-        self.tuple.service_ip = match matcher.prefix {
-            IpCidr::V4(v4) => IpAddr::V4(v4.network()),
-            IpCidr::V6(v6) => IpAddr::V6(v6.network()),
-        };
-        self.dst_prefix = Some(Box::new(matcher));
-        self
-    }
-
-    /// Returns `true` if `dst_ip` matches this target's exact `tuple.service_ip` or its
-    /// bounded `dst_prefix` matcher.
-    #[inline]
-    #[must_use]
-    pub fn matches_dst_ip(&self, dst_ip: IpAddr) -> bool {
-        match self.dst_prefix.as_deref() {
-            None => dst_ip == self.tuple.service_ip,
-            Some(matcher) => matcher.matches_dst_ip(dst_ip),
-        }
-    }
-
-    /// Returns the `loadBalancerSourceRanges` CIDRs preserved by this target (empty if none).
-    #[inline]
-    #[must_use]
-    pub fn preserved_ranges(&self) -> &[IpCidr] {
-        match self.source_policy.as_deref() {
-            Some(UdpSourceEvictionPolicy::PreserveSourceRanges(ranges)) => ranges,
-            _ => &[],
-        }
-    }
-
-    /// Returns `true` when evaluating this eviction target depends on in-cluster vs external
-    /// source classification (`cluster_cidrs` + kernel `RTM_GETADDR` `local_node_ips`).
-    #[inline]
-    #[must_use]
-    pub fn requires_origin_classification(&self) -> bool {
-        match self.source_policy.as_deref() {
-            None | Some(UdpSourceEvictionPolicy::PreserveSourceRanges(_)) => {
-                self.origins != UdpExposureOrigins::Both
-            }
-            Some(UdpSourceEvictionPolicy::PolicyDiff { retired, surviving }) => {
-                retired.is_origin_sensitive()
-                    || surviving
-                        .as_deref()
-                        .is_some_and(UdpExposurePolicy::is_origin_sensitive)
-            }
-        }
-    }
-
-    /// Returns `true` if `src_ip` satisfies this target's origin and source-policy filter under
-    /// `classifier`.
-    #[must_use]
-    pub fn matches_source_ip(&self, src_ip: IpAddr, classifier: &UdpSourceClassifier) -> bool {
-        match self.source_policy.as_deref() {
-            None => classifier.matches_origin(src_ip, self.origins),
-            Some(UdpSourceEvictionPolicy::PreserveSourceRanges(ranges)) => {
-                classifier.matches_origin(src_ip, self.origins)
-                    && !ranges.iter().any(|cidr| cidr.contains(src_ip))
-            }
-            Some(UdpSourceEvictionPolicy::PolicyDiff { retired, surviving }) => {
-                retired.matches(src_ip, classifier)
-                    && !surviving
-                        .as_deref()
-                        .is_some_and(|s| s.matches(src_ip, classifier))
-            }
-        }
-    }
-}
-
-const _: () = assert!(core::mem::size_of::<UdpConntrackEviction>() <= 64);
-
 #[inline]
 fn cidr_prefix_len(cidr: IpCidr) -> u8 {
     match cidr {
         IpCidr::V4(v4) => v4.prefix_len(),
         IpCidr::V6(v6) => v6.prefix_len(),
-    }
-}
-
-#[inline]
-fn cidr_strictly_covers(sup: IpCidr, sub: IpCidr) -> bool {
-    match (sup, sub) {
-        (IpCidr::V4(a), IpCidr::V4(b)) => {
-            a.prefix_len() < b.prefix_len() && a.contains(b.network())
-        }
-        (IpCidr::V6(a), IpCidr::V6(b)) => {
-            a.prefix_len() < b.prefix_len() && a.contains(b.network())
-        }
-        _ => false,
     }
 }
 
@@ -650,98 +230,6 @@ impl LocalRouteTable {
             None => local_node_ips.contains(&ip),
         }
     }
-
-    /// Returns every non-`RTN_LOCAL` prefix in `RT_TABLE_LOCAL` that overrides
-    /// `(local_prefix, local_metric)` under Linux FIB lookup: either a strictly more-specific
-    /// non-local prefix contained within `local_prefix` (e.g. `127.255.255.255/32` inside
-    /// `127.0.0.0/8` or `192.0.2.50/32` inside `192.0.2.0/24`), an equal-prefix-length non-local
-    /// route for `local_prefix` with strictly lower `metric < local_metric`, OR an
-    /// equal-prefix-length equal-metric non-local route appearing earlier in kernel dump order.
-    #[must_use]
-    pub fn non_local_overrides_for(&self, local_prefix: IpCidr, local_metric: u32) -> Vec<IpCidr> {
-        let local_idx = self
-            .entries
-            .iter()
-            .position(|e| e.is_local && e.prefix == local_prefix && e.metric == local_metric)
-            .unwrap_or(usize::MAX);
-        let mut out: Vec<IpCidr> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|&(idx, e)| {
-                !e.is_local
-                    && (cidr_strictly_covers(local_prefix, e.prefix)
-                        || (e.prefix == local_prefix
-                            && (e.metric < local_metric
-                                || (e.metric == local_metric && idx < local_idx))))
-            })
-            .map(|(_, e)| e.prefix)
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
-    }
-}
-
-fn is_in_cluster_or_local_with(
-    src_ip: IpAddr,
-    cluster_cidrs: &[IpCidr],
-    local_node_ips: &[IpAddr],
-    local_routes: &LocalRouteTable,
-) -> bool {
-    if cluster_cidrs.iter().any(|cidr| cidr.contains(src_ip)) {
-        return true;
-    }
-    if let Some(is_local) = local_routes.lookup(src_ip) {
-        return is_local;
-    }
-    if local_node_ips.contains(&src_ip) {
-        return true;
-    }
-    src_ip.is_loopback()
-}
-
-/// Node-level source-classification context matching nftables `externalTrafficPolicy: Local`
-/// in-cluster vs external classification (`cluster_cidrs` + host-local `RTN_LOCAL` addresses
-/// and `RT_TABLE_LOCAL` longest-prefix, lowest-metric route resolution).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct UdpSourceClassifier {
-    /// Configured pod CIDRs (`ProxyConfig::cluster_cidrs`).
-    pub cluster_cidrs: Vec<IpCidr>,
-    /// Local host IP addresses on this node (from `RTM_GETADDR`, used when no matching route in
-    /// `local_routes` overrides them). Loopback addresses (`127.0.0.0/8`, `::1`) are treated
-    /// as host-local unless overridden by a non-`RTN_LOCAL` route in `local_routes`.
-    pub local_node_ips: Vec<IpAddr>,
-    /// Snapshot of Linux `RT_TABLE_LOCAL` routes (from `RTM_GETROUTE`), capturing both
-    /// `RTN_LOCAL` prefixes and non-`RTN_LOCAL` overrides with their `RTA_PRIORITY` metrics.
-    /// Any explicit match in `local_routes` (including a non-local override for an interface IP)
-    /// takes precedence over `local_node_ips` and loopback fallback.
-    pub local_routes: LocalRouteTable,
-}
-
-impl UdpSourceClassifier {
-    /// Returns `true` if `src_ip` is classified as in-cluster/host-local (`cluster_cidrs`,
-    /// `RT_TABLE_LOCAL` winning `RTN_LOCAL` route, or `RTM_GETADDR` interface IP / loopback
-    /// fallback when no `RT_TABLE_LOCAL` route matched).
-    #[must_use]
-    pub fn is_in_cluster_or_local(&self, src_ip: IpAddr) -> bool {
-        is_in_cluster_or_local_with(
-            src_ip,
-            &self.cluster_cidrs,
-            &self.local_node_ips,
-            &self.local_routes,
-        )
-    }
-
-    /// Returns `true` if `src_ip` satisfies the requested [`UdpExposureOrigins`] filter.
-    #[must_use]
-    pub fn matches_origin(&self, src_ip: IpAddr, origins: UdpExposureOrigins) -> bool {
-        match origins {
-            UdpExposureOrigins::Both => true,
-            UdpExposureOrigins::InClusterOnly => self.is_in_cluster_or_local(src_ip),
-            UdpExposureOrigins::ExternalOnly => !self.is_in_cluster_or_local(src_ip),
-        }
-    }
 }
 
 /// Parsed 5-tuple inside a `ctnetlink` `CTA_TUPLE_ORIG` or `CTA_TUPLE_REPLY` attribute.
@@ -772,34 +260,447 @@ pub struct CtEntry {
     pub id: Option<u32>,
 }
 
+/// Which UDP conntrack entries are stale: a port of upstream kube-proxy's
+/// stateless `CleanStaleEntries` (Kubernetes v1.37.3
+/// `pkg/proxy/conntrack/cleanup.go`), rebuilt from the committed Services
+/// and their serving endpoints ([`Self::for_state`]) at every cleanup.
+/// Nothing is carried over from earlier states, so a restart, a crash or a
+/// retry needs no memory of what came before.
+///
+/// * Every UDP `ip:port` frontend (`ClusterIP`, LoadBalancer VIP, external IP;
+///   cleanup.go:99-111) maps to the serving endpoints of its Service
+///   (`IsServing()`, cleanup.go:73-87): traffic policy, topology and
+///   termination are ignored, so a Service change never breaks an existing
+///   flow. A Service without serving endpoints maps to the empty set, and
+///   every flow to its frontends is stale (cleanup.go:89-97).
+/// * Its NodePort maps to the same set, only when that set is not empty
+///   (cleanup.go:112-122), and is matched on the destination port alone (any
+///   destination address).
+/// * An entry is stale when its original destination is an `ip:port` frontend
+///   whose set lacks the entry's reply source (cleanup.go:139-147).
+///   Otherwise it is stale when its original destination port is a NodePort
+///   whose set lacks the reply source (cleanup.go:149-156).
+/// * Untranslated entries (reply source = original destination) are judged
+///   the same way. One to a frontend is deleted unless the frontend lists
+///   itself as a backend (cleanup.go:290-316 of the upstream test).
+///
+/// RC16FC-07-R12/R13, the ONE exception to upstream (coordinator rulings
+/// r12 and r13, R9-1, user decision 2026-12-14): an entry that the
+/// `ip:port` check KEEPS (its original destination is exactly a UDP
+/// `ClusterIP`, LoadBalancer VIP or external IP at the Service port, and its
+/// reply source is in that frontend's serving set) is final, never matched
+/// against a NodePort of the same port number, only when its reply source
+/// is also a CURRENT endpoint of that frontend: one the dispatch of that
+/// exact address routes new connections to (R13b, by its traffic class: a
+/// `ClusterIP` its internal endpoints, an external IP or LoadBalancer VIP
+/// its external endpoints plus, under `externalTrafficPolicy: Local`, the
+/// cluster endpoints pod and host traffic is short-circuited to; the
+/// terminating fallback included). A backend another address of the same
+/// Service routes to shields nothing here. Our applier runs
+/// the VIP NAT rules before the NodePort NAT rules, so such a VIP still
+/// translates packets to that backend and owns the session. Upstream
+/// (cleanup.go:143-147, no `continue` for a kept entry) falls through and
+/// may delete it.
+///
+/// Every other kept entry falls through to the NodePort check exactly as
+/// upstream: one whose backend is only serving (not ready and not a
+/// terminating fallback), e.g. to a reject-only VIP whose last ready
+/// endpoint is gone, which a same-port NodePort may have translated (R13:
+/// the verifier's `udp_reject_vip_nodeport_collision`; the next datagram
+/// goes to the NodePort's current backend, or is rejected). An entry the
+/// `ip:port` check rejects is deleted exactly as upstream, an empty set
+/// included (cleanup.go:89-97).
+///
+/// Accepted upstream parity:
+/// * RC16FC-07-R9-2: an entry to a VIP that only the filter stage rejects or
+///   drops, translated by a same-port NodePort, is deleted unless its backend
+///   is both in the VIP's serving set and in the NodePort's, as in upstream.
+///   The next datagram is translated again.
+/// * RC16FC-07-R9-5: a populated UDP NodePort judges every entry on its port
+///   number whatever the destination address (cleanup.go:112-122,149-155): an
+///   unrelated remote translation on that port to a backend that is not one
+///   of the NodePort's endpoints is deleted, as upstream deletes it.
+///
+/// Several Services claiming one `ip:port` (or one UDP NodePort with serving
+/// endpoints): upstream overwrites in Go map order (cleanup.go:67,103-121), so
+/// its winner is random. Here the Service the dataplane dispatches the key to
+/// wins (`ProxyState` `dispatch_v4/v6`, first claimant in `rk-proxy-model`),
+/// else the first claimant in `ServicePortId` order: one of upstream's
+/// possible outcomes, deterministically.
+///
+/// The upstream limit is kept: only CURRENT frontends are judged. A Service
+/// deleted while no proxy ran, or a NodePort whose Service has no serving
+/// endpoints, has no entry, so a sustained flow to it survives a restart, as
+/// with upstream (cleanup.go:67-123). A host reboot clears it.
+///
+/// `rustkube uninstall` (RC16FC-07-R4-5, unchanged) builds its own filter
+/// from the kept table: [`Self::retire_node_port`] adds a NodePort with no
+/// serving set that matches only translated flows, and
+/// [`Self::set_node_port_destinations`] limits NodePorts to the host's local
+/// prefixes (RC16FC-07-R5-3).
+///
+/// RC16FC-07 rollback note: an entry with a NULL NAT binding (`orig` dst = a
+/// frontend, `reply` src = that frontend: made by a packet sent while no proxy
+/// table translated it, e.g. right after `rustkube uninstall`) is stale for
+/// every frontend that has the frontend as no backend, so this cleanup (and
+/// upstream kube-proxy's) deletes it on the next run; an older release that
+/// only evicts removed backends never does (see `rustkube uninstall`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UdpStaleFilter {
+    ip_frontends: BTreeMap<(IpAddr, u16), BTreeSet<(IpAddr, u16)>>,
+    /// RC16FC-07-R13/R13b: per `ip:port` frontend, the backends the
+    /// dispatch of that address currently routes to (see
+    /// [`UdpStaleFilter`]): a kept entry to one of them is final. Claimed
+    /// like `ip_frontends`.
+    routed: BTreeMap<(IpAddr, u16), BTreeSet<(IpAddr, u16)>>,
+    /// Keyed `(is_ipv6, node_port)`.
+    node_ports: BTreeMap<(bool, u16), BTreeSet<(IpAddr, u16)>>,
+    /// Keyed `(is_ipv6, node_port)`: retired NodePorts (see [`UdpStaleFilter`]).
+    retired_node_ports: BTreeSet<(bool, u16)>,
+    /// RC16FC-07-R5-3: the destinations a NodePort accepts on (the host's
+    /// local addresses, or the configured `node_port_addresses`); a flow to
+    /// any other one is not judged by a NodePort. `None`: unrestricted, as
+    /// upstream (the live reconcile).
+    node_port_dsts: Option<Vec<IpCidr>>,
+}
+
+impl UdpStaleFilter {
+    /// Maps the UDP frontend `ip:port` to `serving` unless an earlier call
+    /// claimed it (first claimant wins, as the dataplane dispatch does).
+    pub fn add_ip_frontend(
+        &mut self,
+        ip: IpAddr,
+        port: u16,
+        serving: impl IntoIterator<Item = (IpAddr, u16)>,
+    ) {
+        if let btree_map::Entry::Vacant(v) = self.ip_frontends.entry((ip, port)) {
+            v.insert(serving.into_iter().collect());
+        }
+    }
+
+    /// RC16FC-07-R9: the filter of the committed `state`, as upstream builds
+    /// it (cleanup.go:61-123). For each UDP Service port of the state (both
+    /// families), `serving` holds its `IsServing()` endpoints
+    /// (`ServicePortRule::serving_endpoints`, cleanup.go:73-87). Its
+    /// `ClusterIP`, LoadBalancer VIPs and external IPs at the Service port
+    /// map to that set, even when it is empty (cleanup.go:89-111). Its
+    /// NodePort maps to it only when it is not empty (cleanup.go:112-122). A
+    /// key claimed by several Services goes to the dispatch owner (see
+    /// [`UdpStaleFilter`]).
+    #[must_use]
+    pub fn for_state(state: &ProxyState) -> Self {
+        let mut filter = Self::default();
+        let target = |key: &DispatchKey| -> Option<&DispatchTarget> {
+            let map = match key.family() {
+                IpFamily::V4 => &state.dispatch_v4,
+                IpFamily::V6 => &state.dispatch_v6,
+            };
+            map.get(key)
+        };
+        let owner = |key: &DispatchKey| target(key).map(|target| &target.service);
+        for rule in state.services.values() {
+            // cleanup.go:68-71: only UDP Services.
+            if rule.id.protocol != Protocol::Udp {
+                continue;
+            }
+            let serving: BTreeSet<(IpAddr, u16)> = rule
+                .serving_endpoints
+                .iter()
+                .map(|e| (e.ip, e.port))
+                .collect();
+            // R13b: the backends the dispatch of one address routes new
+            // connections to, by its traffic class (upstream
+            // serviceport.go:163-178, topology.go:57-126): a `ClusterIP`
+            // its internal endpoints; an external IP or LoadBalancer VIP its
+            // external endpoints, plus, under `externalTrafficPolicy:
+            // Local`, the cluster endpoints pod and host traffic is
+            // short-circuited to (nftables/proxier.go:1376-1475,1642-1706;
+            // `queue_install_external_local_dispatch`).
+            let routed_for = |class: TrafficClass| -> BTreeSet<(IpAddr, u16)> {
+                let mut routed: BTreeSet<(IpAddr, u16)> = rule
+                    .endpoints_for(class)
+                    .iter()
+                    .map(|e| (e.ip, e.port))
+                    .collect();
+                if class == TrafficClass::External
+                    && rule.external_traffic_policy == TrafficPolicy::Local
+                {
+                    routed.extend(rule.cluster_endpoints.iter().map(|e| (e.ip, e.port)));
+                }
+                routed
+            };
+            let port = rule.id.port;
+            let ips = std::iter::once(rule.cluster_ip)
+                .chain(rule.load_balancer_ips.iter().copied())
+                .chain(rule.external_ips.iter().copied());
+            for ip in ips {
+                let key = DispatchKey::Vip {
+                    ip,
+                    protocol: Protocol::Udp,
+                    port,
+                };
+                let is_owner = owner(&key) == Some(&rule.id);
+                if is_owner || owner(&key).is_none() {
+                    // The winning dispatch target's class; an address no
+                    // dispatch installs goes by its kind.
+                    let class = match target(&key) {
+                        Some(t) if is_owner => t.traffic_class,
+                        _ if ip == rule.cluster_ip => TrafficClass::Internal,
+                        _ => TrafficClass::External,
+                    };
+                    claim(&mut filter.ip_frontends, (ip, port), &serving, is_owner);
+                    claim(&mut filter.routed, (ip, port), &routed_for(class), is_owner);
+                }
+            }
+            if let Some(node_port) = rule.node_port {
+                if !serving.is_empty() {
+                    let key = DispatchKey::NodePort {
+                        family: rule.id.family,
+                        protocol: Protocol::Udp,
+                        port: node_port,
+                    };
+                    let is_owner = owner(&key) == Some(&rule.id);
+                    let v6 = rule.id.family == IpFamily::V6;
+                    claim(&mut filter.node_ports, (v6, node_port), &serving, is_owner);
+                }
+            }
+        }
+        filter
+    }
+
+    /// Maps the UDP NodePort of family `is_ipv6` to `serving`, unless `serving`
+    /// is empty (upstream cleanup.go:119) or an earlier call claimed it.
+    pub fn add_node_port(
+        &mut self,
+        is_ipv6: bool,
+        port: u16,
+        serving: impl IntoIterator<Item = (IpAddr, u16)>,
+    ) {
+        let serving: BTreeSet<(IpAddr, u16)> = serving.into_iter().collect();
+        if serving.is_empty() {
+            return;
+        }
+        if let btree_map::Entry::Vacant(v) = self.node_ports.entry((is_ipv6, port)) {
+            v.insert(serving);
+        }
+    }
+
+    /// Marks the UDP NodePort of family `is_ipv6` retired: every flow to that
+    /// port whose reply source differs from its original destination (it was
+    /// translated) is stale.
+    pub fn retire_node_port(&mut self, is_ipv6: bool, port: u16) {
+        self.retired_node_ports.insert((is_ipv6, port));
+    }
+
+    /// RC16FC-07-R5-3: a NodePort (live or retired) matches only flows whose
+    /// original destination is in `dsts` (the host's `RT_TABLE_LOCAL`
+    /// `RTN_LOCAL` prefixes), so another system's DNAT to a remote address on
+    /// the same port is never judged by it. `rustkube uninstall` sets it; the
+    /// live reconcile does not (as upstream, a flow to a node address withdrawn
+    /// before a restart is still judged there, R4-3).
+    pub fn set_node_port_destinations(&mut self, dsts: Vec<IpCidr>) {
+        self.node_port_dsts = Some(dsts);
+    }
+
+    /// RC16FC-07-R6-2: the frontends of the family (`is_ipv6`) only.
+    #[must_use]
+    pub fn for_family(&self, is_ipv6: bool) -> Self {
+        Self {
+            ip_frontends: self
+                .ip_frontends
+                .iter()
+                .filter(|((ip, _), _)| ip.is_ipv6() == is_ipv6)
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+            routed: self
+                .routed
+                .iter()
+                .filter(|((ip, _), _)| ip.is_ipv6() == is_ipv6)
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+            node_ports: self
+                .node_ports
+                .iter()
+                .filter(|((v6, _), _)| *v6 == is_ipv6)
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+            retired_node_ports: self
+                .retired_node_ports
+                .iter()
+                .filter(|(v6, _)| *v6 == is_ipv6)
+                .copied()
+                .collect(),
+            node_port_dsts: self.node_port_dsts.clone(),
+        }
+    }
+
+    /// Whether no frontend is present (a reconcile would delete nothing).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ip_frontends.is_empty()
+            && self.node_ports.is_empty()
+            && self.retired_node_ports.is_empty()
+    }
+
+    /// Whether any frontend of the family (`is_ipv6`) is present.
+    #[must_use]
+    pub fn has_family(&self, is_ipv6: bool) -> bool {
+        self.ip_frontends
+            .keys()
+            .any(|(ip, _)| ip.is_ipv6() == is_ipv6)
+            || self.node_ports.keys().any(|&(v6, _)| v6 == is_ipv6)
+            || self.retired_node_ports.iter().any(|&(v6, _)| v6 == is_ipv6)
+    }
+
+    /// Whether `entry` is a stale UDP flow (see [`UdpStaleFilter`]).
+    #[must_use]
+    pub fn is_stale(&self, entry: &CtEntry) -> bool {
+        if entry.orig.proto != Protocol::Udp.number() {
+            return false;
+        }
+        let backend = (entry.reply.src_ip, entry.reply.src_port);
+        let dst = entry.orig.dst_ip;
+        let frontend = (dst, entry.orig.dst_port);
+        if let Some(serving) = self.ip_frontends.get(&frontend) {
+            if !serving.contains(&backend) {
+                return true;
+            }
+            // R12/R13: the one exception (see [`UdpStaleFilter`]): a kept
+            // entry to a backend the Service still routes to is final; any
+            // other kept entry falls through to the NodePort check.
+            if self
+                .routed
+                .get(&frontend)
+                .is_some_and(|routed| routed.contains(&backend))
+            {
+                return false;
+            }
+        }
+        let node_port = (dst.is_ipv6(), entry.orig.dst_port);
+        let np_dst = self
+            .node_port_dsts
+            .as_ref()
+            .map(|dsts| dsts.iter().any(|c| c.contains(dst)));
+        if np_dst != Some(false)
+            && self
+                .node_ports
+                .get(&node_port)
+                .is_some_and(|serving| !serving.contains(&backend))
+        {
+            return true;
+        }
+        np_dst != Some(false)
+            && self.retired_node_ports.contains(&node_port)
+            && backend != (dst, entry.orig.dst_port)
+    }
+}
+
+/// Maps `key` to `serving`: the dispatch owner (`is_owner`) always, anyone
+/// else only if no earlier Service claimed it.
+fn claim<K: Ord>(
+    map: &mut BTreeMap<K, BTreeSet<(IpAddr, u16)>>,
+    key: K,
+    serving: &BTreeSet<(IpAddr, u16)>,
+    is_owner: bool,
+) {
+    match map.entry(key) {
+        btree_map::Entry::Vacant(v) => {
+            v.insert(serving.clone());
+        }
+        btree_map::Entry::Occupied(mut o) if is_owner => {
+            o.insert(serving.clone());
+        }
+        btree_map::Entry::Occupied(_) => {}
+    }
+}
+
+/// RC16FC-07-R9: the least time between two UDP conntrack cleanups of one
+/// applier (upstream's nftables `minSyncPeriod` default, 1 s, bounds its
+/// syncs and so its cleanups: `nftables/proxier.go:302`).
+pub const UDP_RECONCILE_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// RC16FC-07-R9: how often a dump interrupted by a concurrent table change
+/// (`NLM_F_DUMP_INTR`) is retried before its last result is used (upstream
+/// `MaxAttemptsEINTR`, `pkg/proxy/util/utils_linux.go:29`, around
+/// `ListEntries`, conntrack.go:59-65).
+pub const CT_DUMP_MAX_ATTEMPTS: usize = 5;
+
+/// RC16FC-07-R10 (R9-6): the longest one netlink cleanup pass of one family
+/// (dump and deletes) may take before it stops with an
+/// [`NftErrorKind::Incomplete`] result and its work stays due. A missing
+/// reply (the socket's receive timeout) aborts the pass at once.
+pub const CT_PASS_DEADLINE: Duration = Duration::from_secs(30);
+
 /// Abstraction for evicting stale UDP conntrack entries after nftables updates.
 pub trait ConntrackCleaner: Send {
-    /// Evicts stale UDP conntrack entries matching any `(tuple, origins)` target in `removed`,
-    /// classifying `CTA_TUPLE_ORIG` source IPs via `classifier`.
+    /// RC16FC-07: deletes every live UDP entry `filter` finds stale
+    /// ([`UdpStaleFilter::is_stale`], upstream `CleanStaleEntries`): one dump
+    /// per family the filter has frontends of.
+    ///
+    /// As upstream: a dump interrupted by a concurrent change is retried, and
+    /// after [`CT_DUMP_MAX_ATTEMPTS`] its last (possibly inconsistent) result
+    /// is cleaned (cleanup.go:51-59), but the call then fails as
+    /// [`NftErrorKind::Incomplete`] (R10, R9-4: upstream's `ListEntries`
+    /// reports the interruption too, conntrack.go:59-65), so the work stays
+    /// due. A delete the kernel refuses does not stop the others; the call
+    /// then fails (conntrack.go:67-87). A transport failure (no reply within
+    /// the socket timeout, a broken socket) or [`CT_PASS_DEADLINE`] stops the
+    /// pass (R9-6). Each family the filter has frontends of is attempted;
+    /// the first error is returned after all of them.
     ///
     /// Returns the number of conntrack entries evicted.
-    fn evict_udp_endpoints(
-        &mut self,
-        removed: &[UdpConntrackEviction],
-        classifier: &UdpSourceClassifier,
-    ) -> Result<usize, NftError>;
+    fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError>;
+
+    /// RC16FC-07-R9: the least time between two cleanups
+    /// ([`UDP_RECONCILE_MIN_INTERVAL`] by default).
+    fn min_reconcile_interval(&self) -> Duration {
+        UDP_RECONCILE_MIN_INTERVAL
+    }
+
+    /// RC16FC-07-R9: the clock [`Self::min_reconcile_interval`] is measured on.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 #[derive(Debug, Default)]
 struct FakeConntrackInner {
-    evicted: Vec<UdpConntrackEviction>,
-    last_classifier: UdpSourceClassifier,
-    batches: Vec<(Vec<UdpConntrackEviction>, UdpSourceClassifier)>,
-    injected_errors: VecDeque<NftError>,
+    /// Live entries [`ConntrackCleaner::reconcile_udp`] scans.
+    entries: Vec<CtEntry>,
+    /// Every successful reconcile request, in order.
+    reconciles: Vec<UdpStaleFilter>,
+    /// Errors the next reconciles return.
+    reconcile_errors: VecDeque<NftError>,
+    /// [`ConntrackCleaner::min_reconcile_interval`] (zero unless set).
+    min_interval: Duration,
+    /// How far [`ConntrackCleaner::now`] runs ahead of the creation time.
+    clock_offset: Duration,
+    /// Families (`[IPv4, IPv6]`) whose every cleanup fails.
+    failing_families: [bool; 2],
 }
 
 /// Recording in-memory [`ConntrackCleaner`] for unit & integration tests.
 ///
 /// Cheaply cloneable so tests can pass one handle to [`crate::ProxyNftApplier`]
-/// while inspecting recorded evictions and injecting transient failures from the test harness.
-#[derive(Clone, Debug, Default)]
+/// while seeding live entries, inspecting what is left and the recorded requests, and
+/// injecting transient failures from the test harness.
+///
+/// It does not rate-limit cleanups unless
+/// [`Self::set_min_reconcile_interval`] says so, and its clock only moves on
+/// [`Self::advance_clock`].
+#[derive(Clone, Debug)]
 pub struct FakeConntrackCleaner {
     inner: Arc<Mutex<FakeConntrackInner>>,
+    epoch: Instant,
+}
+
+impl Default for FakeConntrackCleaner {
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+            epoch: Instant::now(),
+        }
+    }
 }
 
 impl FakeConntrackCleaner {
@@ -809,88 +710,132 @@ impl FakeConntrackCleaner {
         Self::default()
     }
 
-    /// Queues an error to be returned by the next [`Self::evict_udp_endpoints`] call.
-    pub fn inject_error(&self, err: NftError) {
+    /// Queues an error for the next [`ConntrackCleaner::reconcile_udp`] call.
+    pub fn inject_reconcile_error(&self, err: NftError) {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .injected_errors
+            .reconcile_errors
             .push_back(err);
     }
 
-    /// Returns all UDP tuples evicted so far in chronological order.
-    #[must_use]
-    pub fn evicted(&self) -> Vec<UdpConntrackTuple> {
+    /// Seeds a live conntrack entry for [`ConntrackCleaner::reconcile_udp`] to
+    /// scan.
+    pub fn insert_entry(&self, entry: CtEntry) {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .evicted
-            .iter()
-            .map(|e| e.tuple)
-            .collect()
+            .entries
+            .push(entry);
     }
 
-    /// Returns all origin-scoped UDP eviction targets recorded so far in chronological order.
+    /// The live entries left (seeded and not reconciled away).
     #[must_use]
-    pub fn evicted_targets(&self) -> Vec<UdpConntrackEviction> {
+    pub fn entries(&self) -> Vec<CtEntry> {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .evicted
+            .entries
             .clone()
     }
 
-    /// Returns the [`UdpSourceClassifier`] supplied to the most recent successful eviction call.
+    /// Every successful reconcile request, in order.
     #[must_use]
-    pub fn last_classifier(&self) -> UdpSourceClassifier {
+    pub fn reconciles(&self) -> Vec<UdpStaleFilter> {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .last_classifier
+            .reconciles
             .clone()
     }
 
-    /// Returns all `(batch, classifier)` pairs delivered to successful eviction calls in
-    /// chronological order.
-    #[must_use]
-    pub fn recorded_batches(&self) -> Vec<(Vec<UdpConntrackEviction>, UdpSourceClassifier)> {
+    /// Sets [`ConntrackCleaner::min_reconcile_interval`].
+    pub fn set_min_reconcile_interval(&self, interval: Duration) {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .batches
-            .clone()
+            .min_interval = interval;
     }
 
-    /// Clears recorded evictions and resets the recorded classifier.
-    pub fn clear(&self) {
+    /// RC16FC-07-R10: makes every cleanup of the family (`is_ipv6`) fail
+    /// (`failing`), or succeed again.
+    pub fn set_family_failing(&self, is_ipv6: bool, failing: bool) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.evicted.clear();
-        guard.last_classifier = UdpSourceClassifier::default();
-        guard.batches.clear();
+        if let Some(flag) = guard.failing_families.get_mut(usize::from(is_ipv6)) {
+            *flag = failing;
+        }
+    }
+
+    /// Moves [`ConntrackCleaner::now`] forward by `by`.
+    pub fn advance_clock(&self, by: Duration) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.clock_offset = guard.clock_offset.saturating_add(by);
     }
 }
 
 impl ConntrackCleaner for FakeConntrackCleaner {
-    fn evict_udp_endpoints(
-        &mut self,
-        removed: &[UdpConntrackEviction],
-        classifier: &UdpSourceClassifier,
-    ) -> Result<usize, NftError> {
+    fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError> {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(err) = guard.injected_errors.pop_front() {
+        if let Some(err) = guard.reconcile_errors.pop_front() {
             return Err(err);
         }
-        guard.evicted.extend_from_slice(removed);
-        guard.last_classifier = classifier.clone();
-        guard.batches.push((removed.to_vec(), classifier.clone()));
-        Ok(removed.len())
+        let failing = [false, true].into_iter().any(|v6| {
+            filter.has_family(v6) && guard.failing_families.get(usize::from(v6)) == Some(&true)
+        });
+        if failing {
+            return Err(NftError::new(
+                NftErrorKind::Io,
+                "fake ctnetlink",
+                "the family's cleanups fail",
+            ));
+        }
+        let before = guard.entries.len();
+        guard.entries.retain(|e| !filter.is_stale(e));
+        let n = before - guard.entries.len();
+        guard.reconciles.push(filter.clone());
+        Ok(n)
+    }
+
+    fn min_reconcile_interval(&self) -> Duration {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .min_interval
+    }
+
+    fn now(&self) -> Instant {
+        let offset = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clock_offset;
+        self.epoch + offset
     }
 }
+
+/// Creates a socket for [`NetlinkConntrackCleaner`] in the right network
+/// namespace: raw for [`NetlinkConntrackCleaner::open_via`], which binds it;
+/// bound and ready in `NetlinkConntrackCleaner::opener`, called again for a
+/// fresh socket after a pass stopped mid-reply (RC16FC-07-R11, R10-3).
+pub(crate) type CtSocketOpener = Arc<dyn Fn() -> Result<OwnedFd, NftError> + Send + Sync>;
 
 /// Pure-Rust Linux `AF_NETLINK` `NETLINK_NETFILTER` (`NFNL_SUBSYS_CTNETLINK`)
 /// UDP conntrack cleaner (zero `unsafe`, zero `conntrack` CLI subprocesses).
 pub struct NetlinkConntrackCleaner {
     sock: OwnedFd,
+    /// [`CT_PASS_DEADLINE`], shorter in tests.
+    pass_deadline: Duration,
+    /// The receive timeout of one reply datagram when the pass deadline is
+    /// further away.
+    recv_timeout: Duration,
+    /// The `SO_RCVTIMEO` currently set on `sock`.
+    sock_timeout: Duration,
+    /// RC16FC-07-R11 (R10-3): `sock` may still hold part of an abandoned
+    /// reply; the next request first replaces it via `opener`.
+    sock_dirty: bool,
+    /// Creates a bound replacement socket (`None`: none can be made, a
+    /// dirty socket fails the next request).
+    opener: Option<CtSocketOpener>,
 }
 
 impl NetlinkConntrackCleaner {
@@ -900,7 +845,7 @@ impl NetlinkConntrackCleaner {
     /// follow a [`crate::NetlinkNftBackend`] should come from
     /// [`crate::NftBackend::default_conntrack_cleaner`], which verifies that.
     pub fn open() -> Result<Self, NftError> {
-        Self::open_via(Self::new_socket)
+        Self::open_via(Arc::new(Self::new_socket))
     }
 
     /// Creates the raw (unbound) `NETLINK_NETFILTER` socket [`Self::open`] uses.
@@ -914,30 +859,77 @@ impl NetlinkConntrackCleaner {
         .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "open ctnetlink socket"))
     }
 
-    /// R5 P1-1: like [`Self::open`], but the socket comes from `create`
-    /// (e.g. a `socket()` call bracketed by network-namespace checks).
-    pub(crate) fn open_via(
-        create: impl FnOnce() -> Result<OwnedFd, NftError>,
-    ) -> Result<Self, NftError> {
-        let sock = create()?;
+    /// R5 P1-1: like [`Self::open`], but sockets come from `opener` (e.g. a
+    /// `socket()` call bracketed by network-namespace checks).
+    pub(crate) fn open_via(create: CtSocketOpener) -> Result<Self, NftError> {
+        let opener: CtSocketOpener = Arc::new(move || Self::bind_new(create()?));
+        let sock = opener()?;
+        Ok(Self {
+            sock,
+            pass_deadline: CT_PASS_DEADLINE,
+            recv_timeout: NFNETLINK_RECV_TIMEOUT,
+            sock_timeout: NFNETLINK_RECV_TIMEOUT,
+            sock_dirty: false,
+            opener: Some(opener),
+        })
+    }
 
+    /// Sets the receive timeout of the raw `sock` and binds it.
+    fn bind_new(sock: OwnedFd) -> Result<OwnedFd, NftError> {
         sockopt::set_socket_timeout(&sock, Timeout::Recv, Some(NFNETLINK_RECV_TIMEOUT)).map_err(
             |e| NftError::from_os_errno(e, NftErrorKind::Io, "set ctnetlink SO_RCVTIMEO"),
         )?;
-
         let addr = SocketAddrNetlink::new(0, 0);
         rustix::net::bind(&sock, &addr)
             .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "bind ctnetlink socket"))?;
-
-        Ok(Self { sock })
+        Ok(sock)
     }
 
+    /// A cleaner on `sock` as is (its receive timeout is the per-datagram
+    /// one), with no way to replace it unless [`Self::set_opener`] gives one.
     #[cfg(test)]
     pub(crate) fn from_fd(sock: OwnedFd) -> Self {
-        Self { sock }
+        let recv_timeout = sockopt::socket_timeout(&sock, Timeout::Recv)
+            .ok()
+            .flatten()
+            .unwrap_or(NFNETLINK_RECV_TIMEOUT);
+        Self {
+            sock,
+            pass_deadline: CT_PASS_DEADLINE,
+            recv_timeout,
+            sock_timeout: recv_timeout,
+            sock_dirty: false,
+            opener: None,
+        }
     }
 
-    fn send_all(&self, bytes: &[u8], ctx: &str) -> Result<(), NftError> {
+    /// Test hook: replacement sockets come from `opener`, used as is.
+    #[cfg(test)]
+    pub(crate) fn set_opener(&mut self, opener: CtSocketOpener) {
+        self.opener = Some(opener);
+    }
+
+    /// Before a request: replaces a socket an aborted pass left mid-reply.
+    fn ensure_clean_socket(&mut self) -> Result<(), NftError> {
+        if !self.sock_dirty {
+            return Ok(());
+        }
+        let Some(opener) = self.opener.clone() else {
+            return Err(NftError::new(
+                NftErrorKind::Io,
+                "ctnetlink socket",
+                "a previous pass stopped mid-reply and no new socket can be opened",
+            ));
+        };
+        self.sock = opener()?;
+        // Unknown: the next receive sets it.
+        self.sock_timeout = Duration::MAX;
+        self.sock_dirty = false;
+        Ok(())
+    }
+
+    fn send_all(&mut self, bytes: &[u8], ctx: &str) -> Result<(), NftError> {
+        self.ensure_clean_socket()?;
         let sent = rustix::net::send(&self.sock, bytes, SendFlags::empty())
             .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, ctx))?;
         if sent != bytes.len() {
@@ -950,55 +942,115 @@ impl NetlinkConntrackCleaner {
         Ok(())
     }
 
-    fn dump_family(&self, family: u8) -> Result<Vec<CtEntry>, NftError> {
+    /// RC16FC-07-R11 (R10-3): receives one reply datagram, waiting no longer
+    /// than the per-datagram timeout or what is left until `deadline`. Any
+    /// failure leaves the socket mid-reply (`sock_dirty`): the next request
+    /// gets a fresh one.
+    fn recv_by(&mut self, buf: &mut [u8], deadline: Instant, ctx: &str) -> Result<usize, NftError> {
+        let res = self.recv_by_inner(buf, deadline, ctx);
+        if res.is_err() {
+            self.sock_dirty = true;
+        }
+        res
+    }
+
+    fn recv_by_inner(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Instant,
+        ctx: &str,
+    ) -> Result<usize, NftError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(incomplete_pass(format!(
+                "{ctx}: pass deadline {:?} reached mid-reply",
+                self.pass_deadline
+            )));
+        }
+        let wait = left.min(self.recv_timeout);
+        if wait != self.sock_timeout {
+            sockopt::set_socket_timeout(&self.sock, Timeout::Recv, Some(wait))
+                .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, ctx))?;
+            self.sock_timeout = wait;
+        }
+        let (n, _) = rustix::net::recv(&self.sock, buf, RecvFlags::empty()).map_err(|e| {
+            if wait < self.recv_timeout && Instant::now() >= deadline {
+                incomplete_pass(format!(
+                    "{ctx}: pass deadline {:?} reached",
+                    self.pass_deadline
+                ))
+            } else {
+                NftError::new(NftErrorKind::Io, ctx, e.to_string())
+            }
+        })?;
+        if n == 0 {
+            return Err(NftError::new(NftErrorKind::Protocol, ctx, "unexpected EOF"));
+        }
+        Ok(n)
+    }
+
+    /// One dump of `family`, and whether it is complete. RC16FC-07-R9: an
+    /// interrupted dump (`NLM_F_DUMP_INTR`) is read to its end and retried;
+    /// the rows of the [`CT_DUMP_MAX_ATTEMPTS`]th (or of the last attempt
+    /// before `deadline`) are returned even if interrupted, as upstream
+    /// cleans with a partial result after its EINTR retries
+    /// (cleanup.go:51-59), marked incomplete (R10, R9-4: conntrack.go:59-65
+    /// reports it).
+    fn dump_family(
+        &mut self,
+        family: u8,
+        deadline: Instant,
+    ) -> Result<(Vec<CtEntry>, bool), NftError> {
+        let mut attempt = 1;
+        loop {
+            let (entries, interrupted) = self.dump_family_once(family, deadline)?;
+            if !interrupted {
+                return Ok((entries, true));
+            }
+            if attempt >= CT_DUMP_MAX_ATTEMPTS || Instant::now() >= deadline {
+                return Ok((entries, false));
+            }
+            attempt += 1;
+        }
+    }
+
+    fn dump_family_once(
+        &mut self,
+        family: u8,
+        deadline: Instant,
+    ) -> Result<(Vec<CtEntry>, bool), NftError> {
+        const CTX: &str = "IPCTNL_MSG_CT_GET dump recv";
         let (req, seq) = encode_ct_dump_request(family)?;
         self.send_all(&req, "IPCTNL_MSG_CT_GET dump send")?;
 
         let mut entries = Vec::new();
+        let mut interrupted = false;
         let mut recv_buf = vec![0u8; 65_536];
         loop {
-            let (n, _) =
-                rustix::net::recv(&self.sock, &mut recv_buf, RecvFlags::empty()).map_err(|e| {
-                    NftError::new(
-                        NftErrorKind::Io,
-                        "IPCTNL_MSG_CT_GET dump recv",
-                        e.to_string(),
-                    )
-                })?;
-            if n == 0 {
-                return Err(NftError::new(
-                    NftErrorKind::Protocol,
-                    "IPCTNL_MSG_CT_GET dump recv",
-                    "unexpected EOF",
-                ));
-            }
+            let n = self.recv_by(&mut recv_buf, deadline, CTX)?;
             let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-            let done = parse_ct_dump_datagram(slice, seq, &mut entries)?;
-            if done {
-                return Ok(entries);
+            match parse_ct_dump_datagram_into(slice, seq, &mut entries, &mut interrupted) {
+                Ok(true) => return Ok((entries, interrupted)),
+                Ok(false) => {}
+                Err(err) => {
+                    self.sock_dirty = true;
+                    return Err(err);
+                }
             }
         }
     }
 
-    fn delete_entry(&self, entry: &CtEntry) -> Result<bool, NftError> {
+    fn delete_entry(&mut self, entry: &CtEntry, deadline: Instant) -> Result<bool, NftError> {
+        const CTX: &str = "IPCTNL_MSG_CT_DELETE recv";
         let (req, seq) = encode_ct_delete_request(entry)?;
         self.send_all(&req, "IPCTNL_MSG_CT_DELETE send")?;
 
         let mut recv_buf = vec![0u8; 4096];
         loop {
-            let (n, _) =
-                rustix::net::recv(&self.sock, &mut recv_buf, RecvFlags::empty()).map_err(|e| {
-                    NftError::new(NftErrorKind::Io, "IPCTNL_MSG_CT_DELETE recv", e.to_string())
-                })?;
-            if n == 0 {
-                return Err(NftError::new(
-                    NftErrorKind::Protocol,
-                    "IPCTNL_MSG_CT_DELETE recv",
-                    "unexpected EOF",
-                ));
-            }
+            let n = self.recv_by(&mut recv_buf, deadline, CTX)?;
             let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-            if let Some(errno) = parse_ct_delete_ack(slice, seq)? {
+            let ack = parse_ct_delete_ack(slice, seq).inspect_err(|_| self.sock_dirty = true)?;
+            if let Some(errno) = ack {
                 if errno == 0 {
                     return Ok(true);
                 }
@@ -1018,41 +1070,88 @@ impl NetlinkConntrackCleaner {
     }
 }
 
-impl ConntrackCleaner for NetlinkConntrackCleaner {
-    fn evict_udp_endpoints(
+impl NetlinkConntrackCleaner {
+    /// Deletes every `family` (`NFPROTO_IPV4` / `NFPROTO_IPV6`) entry that
+    /// `pred` selects: one dump, then one exact delete per match (entries
+    /// with ports: TCP, UDP, SCTP...). Returns how many the kernel removed;
+    /// one that expired meanwhile is not counted.
+    ///
+    /// # Errors
+    /// * The dump failed: nothing deleted.
+    /// * RC16FC-07-R10 (R9-4): the dump stayed interrupted for every attempt:
+    ///   the matching rows it returned were deleted best-effort, then
+    ///   [`NftErrorKind::Incomplete`] (the table was not seen whole: retry,
+    ///   or warn; never treat it as a clean success).
+    /// * The kernel refused a delete: every other match was still deleted.
+    /// * R9-6: a transport failure on a delete (no reply within the socket's
+    ///   receive timeout, a broken socket) stops the pass at once with that
+    ///   error. R11 (R10-3): [`CT_PASS_DEADLINE`] is one absolute deadline
+    ///   for the whole pass, enforced inside every receive (a slow multipart
+    ///   dump, a late ACK) and before every delete; reaching it stops the
+    ///   pass with [`NftErrorKind::Incomplete`]. A pass stopped mid-reply
+    ///   leaves its socket to be replaced before the next request.
+    pub fn evict_matching(
         &mut self,
-        removed: &[UdpConntrackEviction],
-        classifier: &UdpSourceClassifier,
+        family: u8,
+        pred: impl Fn(&CtEntry) -> bool,
     ) -> Result<usize, NftError> {
-        if removed.is_empty() {
-            return Ok(0);
-        }
-        let v4: Vec<UdpConntrackEviction> = removed
-            .iter()
-            .filter(|t| matches!(t.tuple.backend_ip, IpAddr::V4(_)))
-            .cloned()
-            .collect();
-        let v6: Vec<UdpConntrackEviction> = removed
-            .iter()
-            .filter(|t| matches!(t.tuple.backend_ip, IpAddr::V6(_)))
-            .cloned()
-            .collect();
-
-        let mut evicted = 0usize;
-        for (family, subset) in [(NFPROTO_IPV4, &v4), (NFPROTO_IPV6, &v6)] {
-            if subset.is_empty() {
-                continue;
+        let deadline = Instant::now() + self.pass_deadline;
+        let (entries, complete) = self.dump_family(family, deadline)?;
+        let mut evicted = 0;
+        let mut first_err = None;
+        for entry in entries.iter().filter(|e| pred(e)) {
+            if Instant::now() >= deadline {
+                return Err(incomplete_pass(format!(
+                    "pass deadline {:?} reached after {evicted} deletes",
+                    self.pass_deadline
+                )));
             }
-            let entries = self.dump_family(family)?;
-            for entry in &entries {
-                if ct_entry_matches_targets(entry, subset, classifier)
-                    && self.delete_entry(entry)?
-                {
-                    evicted += 1;
+            // RC16FC-07-R9: as upstream's `ConntrackDeleteFilters`, a delete
+            // the kernel refuses does not stop the others (conntrack.go:67-87).
+            match self.delete_entry(entry, deadline) {
+                Ok(true) => evicted += 1,
+                Ok(false) => {}
+                Err(err) if matches!(err.kind(), NftErrorKind::Kernel { .. }) => {
+                    first_err.get_or_insert(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if !complete {
+            return Err(incomplete_pass(format!(
+                "dump interrupted (NLM_F_DUMP_INTR) on every attempt; \
+                 {evicted} entries deleted from the partial result"
+            )));
+        }
+        Ok(evicted)
+    }
+}
+
+/// An [`NftErrorKind::Incomplete`] cleanup pass.
+#[cold]
+#[inline(never)]
+fn incomplete_pass(detail: String) -> NftError {
+    NftError::new(NftErrorKind::Incomplete, "ctnetlink cleanup pass", detail)
+}
+
+impl ConntrackCleaner for NetlinkConntrackCleaner {
+    fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError> {
+        let mut evicted = 0usize;
+        let mut first_err = None;
+        for (family, v6) in [(NFPROTO_IPV4, false), (NFPROTO_IPV6, true)] {
+            if filter.has_family(v6) {
+                match self.evict_matching(family, |e| filter.is_stale(e)) {
+                    Ok(n) => evicted += n,
+                    Err(err) => {
+                        first_err.get_or_insert(err);
+                    }
                 }
             }
         }
-        Ok(evicted)
+        first_err.map_or(Ok(evicted), Err)
     }
 }
 
@@ -1132,59 +1231,8 @@ fn encode_ct_tuple(tuple: &CtTuple) -> Result<Vec<u8>, NftError> {
     Ok(out)
 }
 
-/// Returns `true` if `entry` is a UDP conntrack flow matching any origin-scoped stale target in
-/// `removed` under source `classifier`.
-///
-/// Matches `orig.dst_ip` strictly via [`UdpConntrackEviction::matches_dst_ip`] (exact
-/// `tuple.service_ip` or bounded `RT_TABLE_LOCAL` `RTN_LOCAL` prefix with CGNAT/VIP exclusions,
-/// never an unbounded wildcard) and evaluates `orig.src_ip` against `t.origins` and
-/// `t.source_policy` (preserving `loadBalancerSourceRanges` allowlists or computing exact
-/// `matches(retired) && !matches(surviving)` policy revalidation across `cluster_cidrs` changes).
-#[must_use]
-pub fn ct_entry_matches_targets(
-    entry: &CtEntry,
-    removed: &[UdpConntrackEviction],
-    classifier: &UdpSourceClassifier,
-) -> bool {
-    let udp = Protocol::Udp.number();
-    if entry.orig.proto != udp || entry.reply.proto != udp {
-        return false;
-    }
-    removed.iter().any(|t| {
-        t.matches_dst_ip(entry.orig.dst_ip)
-            && entry.orig.dst_port == t.tuple.service_port
-            && entry.reply.src_ip == t.tuple.backend_ip
-            && entry.reply.src_port == t.tuple.backend_port
-            && t.matches_source_ip(entry.orig.src_ip, classifier)
-    })
-}
-
-/// Returns `true` if `entry` is a UDP conntrack flow matching any stale tuple in `removed`
-/// regardless of traffic origin (`Both`).
-///
-/// Requires an exact match on `orig.dst_ip == t.service_ip` (never wildcards destination IP).
-#[must_use]
-pub fn ct_entry_matches_removed(entry: &CtEntry, removed: &[UdpConntrackTuple]) -> bool {
-    let udp = Protocol::Udp.number();
-    if entry.orig.proto != udp || entry.reply.proto != udp {
-        return false;
-    }
-    removed.iter().any(|t| {
-        entry.orig.dst_ip == t.service_ip
-            && entry.orig.dst_port == t.service_port
-            && entry.reply.src_ip == t.backend_ip
-            && entry.reply.src_port == t.backend_port
-    })
-}
-
-// `NETLINK_ROUTE` `RTM_GETADDR` / `RTM_GETROUTE` constants
-// (`uapi/linux/rtnetlink.h`, `uapi/linux/if_addr.h`).
-const RTM_NEWADDR: u16 = 20;
-const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_GETROUTE: u16 = 26;
-const IFA_ADDRESS: u16 = 1;
-const IFA_LOCAL: u16 = 2;
 const RTA_DST: u16 = 1;
 const RTA_PRIORITY: u16 = 6;
 const RTA_TABLE: u16 = 15;
@@ -1195,38 +1243,6 @@ const RTM_F_CLONED: u32 = 0x200;
 const RTMSG_LEN: usize = 12;
 const AF_INET_U8: u8 = 2;
 const AF_INET6_U8: u8 = 10;
-
-/// Discovers local host IPv4 and IPv6 addresses via pure-Rust `NETLINK_ROUTE`
-/// `RTM_GETADDR` (zero `unsafe`), excluding unspecified/multicast addresses and
-/// Tailscale CGNAT/ULA addresses when `tailscale.exclude_cgnat_from_nodeport` is enabled.
-///
-/// Propagates socket errors, `SO_RCVTIMEO` receive timeouts, non-zero `NLMSG_ERROR`
-/// replies, malformed netlink frames, and premature EOF before `NLMSG_DONE` as `Err`
-/// (NEVER silently returning partial or empty addresses!).
-///
-/// Used to scope NodePort UDP conntrack eviction strictly to concrete local host IPs
-/// when `node_port_addresses` is empty (never wildcarding `orig_dst_ip`).
-///
-/// Opens its `NETLINK_ROUTE` socket in the CALLING THREAD's network namespace;
-/// a [`crate::ProxyNftApplier`] over a namespace-pinned backend instead uses
-/// the backend's [`crate::NftBackend::route_socket_opener`] (R6 P1-2).
-pub fn discover_local_node_port_addrs(
-    tailscale: &TailscaleConfig,
-) -> Result<Vec<IpAddr>, NftError> {
-    discover_local_node_port_addrs_via(tailscale, new_route_socket)
-}
-
-/// R6 P1-2: like [`discover_local_node_port_addrs`], but the raw `NETLINK_ROUTE`
-/// socket comes from `create` (e.g. a `socket()` call bracketed by the
-/// backend's pinned network-namespace checks). Any `create` error (such as a
-/// namespace mismatch) is returned before a request is sent.
-pub(crate) fn discover_local_node_port_addrs_via(
-    tailscale: &TailscaleConfig,
-    create: impl FnOnce() -> Result<OwnedFd, NftError>,
-) -> Result<Vec<IpAddr>, NftError> {
-    let sock = bind_route_socket(create, "set RTM_GETADDR SO_RCVTIMEO")?;
-    discover_local_node_port_addrs_on_fd(&sock, tailscale)
-}
 
 /// R6 P1-2: creates one raw (unbound) `NETLINK_ROUTE` socket in the CALLING
 /// THREAD's network namespace.
@@ -1258,165 +1274,6 @@ fn bind_route_socket(
     Ok(sock)
 }
 
-/// Runs the `RTM_GETADDR` request/reply exchange on an already-connected/bound socket `sock`.
-pub(crate) fn discover_local_node_port_addrs_on_fd(
-    sock: &OwnedFd,
-    tailscale: &TailscaleConfig,
-) -> Result<Vec<IpAddr>, NftError> {
-    let seq = next_seq();
-    let mut req = Vec::with_capacity(24);
-    let start = push_nlmsghdr(&mut req, RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP, seq);
-    // `struct ifaddrmsg` (8 zero bytes: AF_UNSPEC).
-    req.extend_from_slice(&[0u8; 8]);
-    finalize_nlmsg_at(&mut req, start)?;
-
-    let sent = rustix::net::send(sock, &req, SendFlags::empty())
-        .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "RTM_GETADDR send"))?;
-    if sent != req.len() {
-        return Err(NftError::new(
-            NftErrorKind::Io,
-            "RTM_GETADDR send",
-            format!("short RTM_GETADDR send: sent {sent} of {} bytes", req.len()),
-        ));
-    }
-
-    let mut addrs = BTreeSet::new();
-    let mut recv_buf = vec![0u8; 32_768];
-    loop {
-        let (n, _) = rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty())
-            .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "RTM_GETADDR recv"))?;
-        if n == 0 {
-            return Err(NftError::new(
-                NftErrorKind::Protocol,
-                "RTM_GETADDR recv",
-                "unexpected EOF before NLMSG_DONE",
-            ));
-        }
-        let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-        if parse_rtm_getaddr_datagram(slice, seq, tailscale, &mut addrs)? {
-            return Ok(addrs.into_iter().collect());
-        }
-    }
-}
-
-/// Parses one `RTM_GETADDR` dump datagram, inserting matching concrete local IPs into `out`
-/// and returning `Ok(true)` once `NLMSG_DONE` is observed (or `Err` on malformed framing,
-/// `NLM_F_DUMP_INTR`, negative `NLMSG_DONE` status, or non-zero `NLMSG_ERROR`).
-///
-/// Zero-error `NLMSG_ERROR` ACKs are ignored (dump completion requires `NLMSG_DONE`).
-pub fn parse_rtm_getaddr_datagram(
-    buf: &[u8],
-    seq: u32,
-    tailscale: &TailscaleConfig,
-    out: &mut BTreeSet<IpAddr>,
-) -> Result<bool, NftError> {
-    let mut offset = 0usize;
-    while offset < buf.len() {
-        let Some(rest) = buf.get(offset..) else {
-            break;
-        };
-        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _]) =
-            rest.first_chunk::<NLMSG_HDRLEN>()
-        else {
-            return Err(NftError::new(
-                NftErrorKind::Protocol,
-                "RTM_GETADDR reply",
-                "truncated nlmsghdr",
-            ));
-        };
-        let nl_len = u32::from_ne_bytes([l0, l1, l2, l3]) as usize;
-        if nl_len < NLMSG_HDRLEN || nl_len > rest.len() {
-            return Err(NftError::new(
-                NftErrorKind::Protocol,
-                "RTM_GETADDR reply",
-                "malformed nlmsg_len",
-            ));
-        }
-        let msg_type = u16::from_ne_bytes([t0, t1]);
-        let msg_flags = u16::from_ne_bytes([f0, f1]);
-        let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
-            if msg_flags & NLM_F_DUMP_INTR != 0 {
-                return Err(NftError::kernel(
-                    ERRNO_EAGAIN,
-                    "RTM_GETADDR reply",
-                    "netlink dump interrupted (NLM_F_DUMP_INTR)",
-                ));
-            }
-            let payload = rest.get(NLMSG_HDRLEN..nl_len).unwrap_or(&[]);
-            if msg_type == NLMSG_DONE {
-                if let Some(&[e0, e1, e2, e3, ..]) = payload.first_chunk::<4>() {
-                    let status = i32::from_ne_bytes([e0, e1, e2, e3]);
-                    if status < 0 {
-                        let pos = status.saturating_abs();
-                        let io_err = std::io::Error::from_raw_os_error(pos);
-                        return Err(NftError::kernel(
-                            pos,
-                            "RTM_GETADDR reply",
-                            format!("NLMSG_DONE kernel error {status}: {io_err}"),
-                        ));
-                    }
-                }
-                return Ok(true);
-            }
-            if msg_type == NLMSG_ERROR {
-                let errno = parse_ct_errno(payload, "RTM_GETADDR reply")?;
-                if errno != 0 {
-                    let pos = errno.saturating_abs();
-                    let io_err = std::io::Error::from_raw_os_error(pos);
-                    return Err(NftError::kernel(
-                        pos,
-                        "RTM_GETADDR reply",
-                        format!("kernel error {errno}: {io_err}"),
-                    ));
-                }
-                // Zero-error NLMSG_ERROR ACK is NOT dump completion; keep reading until NLMSG_DONE.
-            } else if msg_type == RTM_NEWADDR {
-                if let Some(ip) = parse_ifaddrmsg_ip(payload) {
-                    let excluded = ip.is_unspecified()
-                        || ip.is_multicast()
-                        || (tailscale.exclude_cgnat_from_nodeport
-                            && tailscale.is_tailscale_cgnat(ip));
-                    if !excluded {
-                        out.insert(ip);
-                    }
-                }
-            }
-        }
-        offset = offset.saturating_add(align4(nl_len));
-    }
-    Ok(false)
-}
-
-fn parse_ifaddrmsg_ip(payload: &[u8]) -> Option<IpAddr> {
-    let family = *payload.first()?;
-    let attrs = payload.get(8..)?;
-    let mut local_ip: Option<IpAddr> = None;
-    let mut addr_ip: Option<IpAddr> = None;
-    for item in nla_iter(attrs) {
-        let Ok((kind, val)) = item else {
-            break;
-        };
-        let parsed = match family {
-            AF_INET_U8 => <[u8; 4]>::try_from(val)
-                .ok()
-                .map(|b| IpAddr::V4(Ipv4Addr::from(b))),
-            AF_INET6_U8 => <[u8; 16]>::try_from(val)
-                .ok()
-                .map(|b| IpAddr::V6(Ipv6Addr::from(b))),
-            _ => None,
-        };
-        if let Some(ip) = parsed {
-            match kind & NLA_TYPE_MASK {
-                IFA_LOCAL => local_ip = Some(ip),
-                IFA_ADDRESS => addr_ip = Some(ip),
-                _ => {}
-            }
-        }
-    }
-    local_ip.or(addr_ip)
-}
-
 /// Discovers kernel `RT_TABLE_LOCAL` (`255`) IPv4/IPv6 routes — BOTH `RTN_LOCAL` prefixes AND
 /// non-`RTN_LOCAL` overrides (e.g. `RTN_BROADCAST 127.255.255.255/32`, `RTN_UNICAST`,
 /// `RTN_BLACKHOLE`, `RTN_UNREACHABLE`, `RTN_PROHIBIT`) — via pure-Rust `NETLINK_ROUTE`
@@ -1429,17 +1286,14 @@ fn parse_ifaddrmsg_ip(payload: &[u8]) -> Option<IpAddr> {
 /// `NLMSG_ERROR` replies, malformed netlink frames, and premature EOF before `NLMSG_DONE`
 /// as `Err` (NEVER silently returning partial or empty routes!).
 ///
-/// Opens its `NETLINK_ROUTE` socket in the CALLING THREAD's network namespace;
-/// a [`crate::ProxyNftApplier`] over a namespace-pinned backend instead uses
-/// the backend's [`crate::NftBackend::route_socket_opener`] (R6 P1-2).
+/// Opens its `NETLINK_ROUTE` socket in the CALLING THREAD's network namespace.
 pub fn discover_local_route_table() -> Result<LocalRouteTable, NftError> {
     discover_local_route_table_via(new_route_socket)
 }
 
-/// R6 P1-2: like [`discover_local_route_table`], but the raw `NETLINK_ROUTE`
-/// socket comes from `create` (e.g. a `socket()` call bracketed by the
-/// backend's pinned network-namespace checks). Any `create` error (such as a
-/// namespace mismatch) is returned before a request is sent.
+/// Like [`discover_local_route_table`], but the raw `NETLINK_ROUTE` socket
+/// comes from `create`. Any `create` error is returned before a request is
+/// sent.
 pub(crate) fn discover_local_route_table_via(
     create: impl FnOnce() -> Result<OwnedFd, NftError>,
 ) -> Result<LocalRouteTable, NftError> {
@@ -1731,11 +1585,33 @@ fn parse_rtmsg_local_table_route(payload: &[u8]) -> Option<LocalRouteEntry> {
 }
 
 /// Parses one `IPCTNL_MSG_CT_GET` dump datagram, appending decoded [`CtEntry`] rows to
-/// `out` and returning `Ok(true)` once `NLMSG_DONE` is observed.
+/// `out` and returning `Ok(true)` once `NLMSG_DONE` is observed. An
+/// interrupted dump (`NLM_F_DUMP_INTR`) is an error.
 pub fn parse_ct_dump_datagram(
     buf: &[u8],
     seq: u32,
     out: &mut Vec<CtEntry>,
+) -> Result<bool, NftError> {
+    let mut interrupted = false;
+    let done = parse_ct_dump_datagram_into(buf, seq, out, &mut interrupted)?;
+    if interrupted {
+        return Err(NftError::kernel(
+            ERRNO_EAGAIN,
+            "ct dump reply",
+            "netlink dump interrupted (NLM_F_DUMP_INTR)",
+        ));
+    }
+    Ok(done)
+}
+
+/// RC16FC-07-R9: [`parse_ct_dump_datagram`] that records `NLM_F_DUMP_INTR`
+/// in `interrupted` and keeps parsing (the cleaner reads the dump to its end
+/// and retries it).
+pub fn parse_ct_dump_datagram_into(
+    buf: &[u8],
+    seq: u32,
+    out: &mut Vec<CtEntry>,
+    interrupted: &mut bool,
 ) -> Result<bool, NftError> {
     let mut offset = 0usize;
     while offset < buf.len() {
@@ -1764,11 +1640,7 @@ pub fn parse_ct_dump_datagram(
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
         if msg_seq == seq {
             if msg_flags & NLM_F_DUMP_INTR != 0 {
-                return Err(NftError::kernel(
-                    ERRNO_EAGAIN,
-                    "ct dump reply",
-                    "netlink dump interrupted (NLM_F_DUMP_INTR)",
-                ));
+                *interrupted = true;
             }
             let payload = rest.get(NLMSG_HDRLEN..nl_len).unwrap_or(&[]);
             if msg_type == NLMSG_DONE {
@@ -1968,27 +1840,16 @@ fn parse_ct_tuple_attrs(buf: &[u8]) -> Result<Option<CtTuple>, NftError> {
 }
 
 #[cfg(test)]
+#[path = "conntrack_r10_shim.rs"]
+mod r10_shim;
+#[cfg(test)]
+#[path = "conntrack_r10_tests.rs"]
+mod r10_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ERRNO_EBUSY;
     use std::time::Duration;
-
-    fn build_rtm_newaddr(seq: u32, ip: IpAddr) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(48);
-        let start = push_nlmsghdr(&mut buf, RTM_NEWADDR, 0, seq);
-        match ip {
-            IpAddr::V4(v4) => {
-                buf.extend_from_slice(&[AF_INET_U8, 24, 0, 0, 1, 0, 0, 0]);
-                push_nla(&mut buf, IFA_LOCAL, &v4.octets()).expect("ifa local v4");
-            }
-            IpAddr::V6(v6) => {
-                buf.extend_from_slice(&[AF_INET6_U8, 64, 0, 0, 1, 0, 0, 0]);
-                push_nla(&mut buf, IFA_ADDRESS, &v6.octets()).expect("ifa addr v6");
-            }
-        }
-        finalize_nlmsg_at(&mut buf, start).expect("finalize");
-        buf
-    }
 
     fn build_nlmsg_done(seq: u32) -> Vec<u8> {
         let mut buf = Vec::with_capacity(20);
@@ -2018,271 +1879,6 @@ mod tests {
         u32::from_ne_bytes(seq_bytes)
     }
 
-    #[test]
-    fn r4_p1_8_rtm_getaddr_timeout_returns_err() {
-        let (client, _server) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("socketpair");
-        sockopt::set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_millis(50)))
-            .expect("set short recv timeout");
-
-        let err = discover_local_node_port_addrs_on_fd(&client, &TailscaleConfig::default())
-            .expect_err("SO_RCVTIMEO timeout must return Err, never empty Vec");
-        assert_eq!(err.kind(), NftErrorKind::Io);
-        assert!(err.context().contains("RTM_GETADDR"));
-    }
-
-    #[test]
-    fn r4_p1_8_rtm_getaddr_nlmsg_error_and_premature_eof_return_err() {
-        // 1. Non-zero NLMSG_ERROR returns Kernel errno Err.
-        {
-            let (client, server) = rustix::net::socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .expect("socketpair");
-            sockopt::set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_secs(2)))
-                .expect("timeout");
-            let t = std::thread::spawn(move || {
-                let seq = read_req_seq(&server);
-                let reply = build_nlmsg_error(seq, -ERRNO_EBUSY);
-                rustix::net::send(&server, &reply, SendFlags::empty()).expect("send err");
-            });
-            let err = discover_local_node_port_addrs_on_fd(&client, &TailscaleConfig::default())
-                .expect_err("non-zero NLMSG_ERROR must return Err");
-            t.join().expect("server thread");
-            assert_eq!(err.kind(), NftErrorKind::Kernel { errno: ERRNO_EBUSY });
-        }
-
-        // 2. Partial RTM_NEWADDR followed by premature EOF before NLMSG_DONE returns Protocol Err.
-        {
-            let (client, server) = rustix::net::socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .expect("socketpair");
-            sockopt::set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_secs(2)))
-                .expect("timeout");
-            let t = std::thread::spawn(move || {
-                let seq = read_req_seq(&server);
-                let partial = build_rtm_newaddr(seq, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)));
-                rustix::net::send(&server, &partial, SendFlags::empty()).expect("send partial");
-                // Drop `server` without sending NLMSG_DONE -> client sees EOF!
-            });
-            let err = discover_local_node_port_addrs_on_fd(&client, &TailscaleConfig::default())
-                .expect_err("premature EOF before NLMSG_DONE must return Err, never partial list");
-            t.join().expect("server thread");
-            assert_eq!(err.kind(), NftErrorKind::Protocol);
-        }
-
-        // 3. Complete RTM_NEWADDR + NLMSG_DONE returns filtered addresses cleanly.
-        {
-            let (client, server) = rustix::net::socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .expect("socketpair");
-            sockopt::set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_secs(2)))
-                .expect("timeout");
-            let t = std::thread::spawn(move || {
-                let seq = read_req_seq(&server);
-                let mut msg = build_rtm_newaddr(seq, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)));
-                msg.extend_from_slice(&build_rtm_newaddr(
-                    seq,
-                    IpAddr::V4(Ipv4Addr::new(100, 64, 1, 5)),
-                ));
-                msg.extend_from_slice(&build_rtm_newaddr(
-                    seq,
-                    IpAddr::V6("2001:db8::10".parse().expect("v6")),
-                ));
-                msg.extend_from_slice(&build_nlmsg_done(seq));
-                rustix::net::send(&server, &msg, SendFlags::empty()).expect("send complete");
-            });
-            let addrs = discover_local_node_port_addrs_on_fd(&client, &TailscaleConfig::default())
-                .expect("complete dump succeeds");
-            t.join().expect("server thread");
-            assert_eq!(
-                addrs,
-                vec![
-                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
-                    IpAddr::V6("2001:db8::10".parse().expect("v6")),
-                ]
-            );
-        }
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn r5_p1_8_rtm_getaddr_dump_intr_negative_done_and_zero_ack_return_err() {
-        let build_rtm_newaddr_with_flags = |seq: u32, flags: u16, ip: IpAddr| -> Vec<u8> {
-            let mut buf = Vec::with_capacity(48);
-            let start = push_nlmsghdr(&mut buf, RTM_NEWADDR, flags, seq);
-            match ip {
-                IpAddr::V4(v4) => {
-                    buf.extend_from_slice(&[AF_INET_U8, 24, 0, 0, 1, 0, 0, 0]);
-                    push_nla(&mut buf, IFA_LOCAL, &v4.octets()).expect("ifa local v4");
-                }
-                IpAddr::V6(v6) => {
-                    buf.extend_from_slice(&[AF_INET6_U8, 64, 0, 0, 1, 0, 0, 0]);
-                    push_nla(&mut buf, IFA_ADDRESS, &v6.octets()).expect("ifa addr v6");
-                }
-            }
-            finalize_nlmsg_at(&mut buf, start).expect("finalize");
-            buf
-        };
-        let build_nlmsg_done_status = |seq: u32, flags: u16, status: i32| -> Vec<u8> {
-            let mut buf = Vec::with_capacity(20);
-            let start = push_nlmsghdr(&mut buf, NLMSG_DONE, flags, seq);
-            buf.extend_from_slice(&status.to_ne_bytes());
-            finalize_nlmsg_at(&mut buf, start).expect("finalize");
-            buf
-        };
-
-        // 1. NLM_F_DUMP_INTR on RTM_NEWADDR -> returns Err(EAGAIN) immediately!
-        {
-            let (client, server) = rustix::net::socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .expect("socketpair");
-            sockopt::set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_secs(2)))
-                .expect("timeout");
-            let t = std::thread::spawn(move || {
-                let seq = read_req_seq(&server);
-                let mut msg = build_rtm_newaddr_with_flags(
-                    seq,
-                    NLM_F_DUMP_INTR,
-                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
-                );
-                msg.extend_from_slice(&build_nlmsg_done(seq));
-                rustix::net::send(&server, &msg, SendFlags::empty()).expect("send dump_intr");
-            });
-            let err = discover_local_node_port_addrs_on_fd(&client, &TailscaleConfig::default())
-                .expect_err("NLM_F_DUMP_INTR must return Err");
-            t.join().expect("server thread");
-            assert_eq!(
-                err.kind(),
-                NftErrorKind::Kernel {
-                    errno: ERRNO_EAGAIN
-                }
-            );
-            assert!(!err.is_permanent());
-        }
-
-        // 2. NLM_F_DUMP_INTR on NLMSG_DONE -> returns Err(EAGAIN)!
-        {
-            let (client, server) = rustix::net::socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .expect("socketpair");
-            sockopt::set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_secs(2)))
-                .expect("timeout");
-            let t = std::thread::spawn(move || {
-                let seq = read_req_seq(&server);
-                let mut msg = build_rtm_newaddr(seq, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)));
-                msg.extend_from_slice(&build_nlmsg_done_status(seq, NLM_F_DUMP_INTR, 0));
-                rustix::net::send(&server, &msg, SendFlags::empty()).expect("send done intr");
-            });
-            let err = discover_local_node_port_addrs_on_fd(&client, &TailscaleConfig::default())
-                .expect_err("NLM_F_DUMP_INTR on NLMSG_DONE must return Err");
-            t.join().expect("server thread");
-            assert_eq!(
-                err.kind(),
-                NftErrorKind::Kernel {
-                    errno: ERRNO_EAGAIN
-                }
-            );
-        }
-
-        // 3. Negative trailing i32 status in NLMSG_DONE -> returns Err(Kernel { errno })!
-        {
-            let (client, server) = rustix::net::socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .expect("socketpair");
-            sockopt::set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_secs(2)))
-                .expect("timeout");
-            let t = std::thread::spawn(move || {
-                let seq = read_req_seq(&server);
-                let mut msg = build_rtm_newaddr(seq, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)));
-                msg.extend_from_slice(&build_nlmsg_done_status(seq, 0, -ERRNO_EBUSY));
-                rustix::net::send(&server, &msg, SendFlags::empty()).expect("send neg done");
-            });
-            let err = discover_local_node_port_addrs_on_fd(&client, &TailscaleConfig::default())
-                .expect_err("negative NLMSG_DONE status must return Err");
-            t.join().expect("server thread");
-            assert_eq!(err.kind(), NftErrorKind::Kernel { errno: ERRNO_EBUSY });
-        }
-
-        // 4. Zero-error NLMSG_ERROR ACK WITHOUT NLMSG_DONE -> must NOT complete dump; hits EOF Err!
-        {
-            let (client, server) = rustix::net::socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .expect("socketpair");
-            sockopt::set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_secs(2)))
-                .expect("timeout");
-            let t = std::thread::spawn(move || {
-                let seq = read_req_seq(&server);
-                let ack = build_nlmsg_error(seq, 0);
-                rustix::net::send(&server, &ack, SendFlags::empty()).expect("send zero ack");
-                // Close server without sending NLMSG_DONE!
-            });
-            let err = discover_local_node_port_addrs_on_fd(&client, &TailscaleConfig::default())
-                .expect_err("zero-error NLMSG_ERROR without NLMSG_DONE must return Err");
-            t.join().expect("server thread");
-            assert_eq!(err.kind(), NftErrorKind::Protocol);
-        }
-
-        // 5. Zero-error NLMSG_ERROR ACK followed by RTM_NEWADDR + NLMSG_DONE -> succeeds!
-        {
-            let (client, server) = rustix::net::socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .expect("socketpair");
-            sockopt::set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_secs(2)))
-                .expect("timeout");
-            let t = std::thread::spawn(move || {
-                let seq = read_req_seq(&server);
-                let mut msg = build_nlmsg_error(seq, 0);
-                msg.extend_from_slice(&build_rtm_newaddr(
-                    seq,
-                    IpAddr::V4(Ipv4Addr::new(192, 168, 2, 20)),
-                ));
-                msg.extend_from_slice(&build_nlmsg_done(seq));
-                rustix::net::send(&server, &msg, SendFlags::empty()).expect("send ack+addr+done");
-            });
-            let addrs = discover_local_node_port_addrs_on_fd(&client, &TailscaleConfig::default())
-                .expect("zero-error ACK ignored until NLMSG_DONE");
-            t.join().expect("server thread");
-            assert_eq!(addrs, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 2, 20))]);
-        }
-    }
-
     fn build_ct_new_msg(seq: u32, entry: &CtEntry) -> Vec<u8> {
         let mut buf = Vec::with_capacity(160);
         let start = push_nlmsghdr(&mut buf, ct_msg_type(IPCTNL_MSG_CT_NEW), 0, seq);
@@ -2298,50 +1894,36 @@ mod tests {
         buf
     }
 
+    /// F-237: [`NetlinkConntrackCleaner::evict_matching`] deletes exactly
+    /// the entries its predicate selects (TCP here), by their orig tuple.
     #[test]
-    fn r9_p2_2_netlink_cleaner_evicts_only_matching_origin_over_ctnetlink() {
-        let node_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 101, 10));
-        let backend_ip = IpAddr::V4(Ipv4Addr::new(10, 244, 40, 1));
-        let pod_src = IpAddr::V4(Ipv4Addr::new(10, 244, 99, 5));
-        let ext_src = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
-        let udp = Protocol::Udp.number();
-
-        let pod_entry = CtEntry {
+    fn f237_evict_matching_deletes_only_selected_tcp_flows() {
+        let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+        let tcp = Protocol::Tcp.number();
+        let flow = |src: IpAddr, dst: IpAddr, reply_src: IpAddr, sport: u16, id: u32| CtEntry {
             family: NFPROTO_IPV4,
             orig: CtTuple {
-                src_ip: pod_src,
-                dst_ip: node_ip,
-                proto: udp,
-                src_port: 40_001,
-                dst_port: 30_953,
+                src_ip: src,
+                dst_ip: dst,
+                proto: tcp,
+                src_port: sport,
+                dst_port: 443,
             },
             reply: CtTuple {
-                src_ip: backend_ip,
-                dst_ip: pod_src,
-                proto: udp,
-                src_port: 5353,
-                dst_port: 40_001,
+                src_ip: reply_src,
+                dst_ip: src,
+                proto: tcp,
+                src_port: 6443,
+                dst_port: sport,
             },
-            id: Some(0x1111_2222),
+            id: Some(id),
         };
-        let ext_entry = CtEntry {
-            family: NFPROTO_IPV4,
-            orig: CtTuple {
-                src_ip: ext_src,
-                dst_ip: node_ip,
-                proto: udp,
-                src_port: 40_002,
-                dst_port: 30_953,
-            },
-            reply: CtTuple {
-                src_ip: backend_ip,
-                dst_ip: ext_src,
-                proto: udp,
-                src_port: 5353,
-                dst_port: 40_002,
-            },
-            id: Some(0x3333_4444),
-        };
+        let pod = v4(10, 244, 1, 5);
+        let voter = v4(192, 0, 2, 7);
+        // Through the Service VIP (DNAT): selected by its reply source.
+        let to_voter = flow(pod, v4(10, 96, 0, 1), voter, 40_001, 1);
+        let elsewhere = flow(pod, v4(10, 96, 0, 1), v4(192, 0, 2, 8), 40_002, 2);
+        let want = to_voter.orig;
 
         let (client, server) = rustix::net::socketpair(
             AddressFamily::UNIX,
@@ -2350,81 +1932,42 @@ mod tests {
             None,
         )
         .expect("socketpair");
-        sockopt::set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_secs(2)))
-            .expect("client timeout");
-        sockopt::set_socket_timeout(&server, Timeout::Recv, Some(Duration::from_secs(2)))
-            .expect("server timeout");
-
+        for s in [&client, &server] {
+            sockopt::set_socket_timeout(s, Timeout::Recv, Some(Duration::from_secs(2)))
+                .expect("timeout");
+        }
         let server_thread = std::thread::spawn(move || {
-            // 1. Receive IPCTNL_MSG_CT_GET dump request and reply with BOTH entries + NLMSG_DONE.
             let dump_seq = read_req_seq(&server);
-            let mut dump_reply = build_ct_new_msg(dump_seq, &pod_entry);
-            dump_reply.extend_from_slice(&build_ct_new_msg(dump_seq, &ext_entry));
-            dump_reply.extend_from_slice(&build_nlmsg_done(dump_seq));
-            rustix::net::send(&server, &dump_reply, SendFlags::empty()).expect("send dump reply");
-
-            // 2. Receive the single IPCTNL_MSG_CT_DELETE request and verify it deletes ONLY pod_entry!
-            let mut del_buf = [0u8; 256];
-            let (n, _) =
-                rustix::net::recv(&server, &mut del_buf, RecvFlags::empty()).expect("recv delete");
-            let del_slice = del_buf.get(..n).expect("delete slice");
-            let msg_type = u16::from_ne_bytes(
-                del_slice
-                    .get(4..6)
-                    .and_then(|s| s.try_into().ok())
-                    .expect("msg_type"),
-            );
-            let del_seq = u32::from_ne_bytes(
-                del_slice
-                    .get(8..12)
-                    .and_then(|s| s.try_into().ok())
-                    .expect("del_seq"),
-            );
+            let mut dump = build_ct_new_msg(dump_seq, &to_voter);
+            dump.extend_from_slice(&build_ct_new_msg(dump_seq, &elsewhere));
+            dump.extend_from_slice(&build_nlmsg_done(dump_seq));
+            rustix::net::send(&server, &dump, SendFlags::empty()).expect("send dump");
+            let mut buf = [0u8; 256];
+            let (n, _) = rustix::net::recv(&server, &mut buf, RecvFlags::empty()).expect("recv");
+            let del = buf.get(..n).expect("delete");
+            let msg_type = del.get(4..6).and_then(|b| b.try_into().ok());
+            let msg_type = u16::from_ne_bytes(msg_type.expect("type"));
+            let seq = del.get(8..12).and_then(|b| b.try_into().ok());
+            let seq = u32::from_ne_bytes(seq.expect("seq"));
             assert_eq!(msg_type, ct_msg_type(IPCTNL_MSG_CT_DELETE));
-
-            // Parse CTA_TUPLE_ORIG from the delete request to verify orig.src_ip == pod_src!
-            let payload = del_slice.get(NLMSG_HDRLEN..).expect("delete payload");
-            let attrs = payload.get(4..).expect("delete attrs");
-            let mut deleted_orig = None;
+            let attrs = del.get(NLMSG_HDRLEN + 4..).expect("attrs");
+            let mut orig = None;
             for item in nla_iter(attrs) {
                 let (kind, val) = item.expect("nla");
-                if (kind & NLA_TYPE_MASK) == CTA_TUPLE_ORIG {
-                    deleted_orig = parse_ct_tuple_attrs(val).expect("parse orig");
+                if kind & NLA_TYPE_MASK == CTA_TUPLE_ORIG {
+                    orig = parse_ct_tuple_attrs(val).expect("orig");
                 }
             }
-            assert_eq!(
-                deleted_orig,
-                Some(pod_entry.orig),
-                "IPCTNL_MSG_CT_DELETE MUST target ONLY the in-cluster pod flow, never the external client flow"
-            );
-
-            let ack = build_nlmsg_error(del_seq, 0);
-            rustix::net::send(&server, &ack, SendFlags::empty()).expect("send delete ack");
+            assert_eq!(orig, Some(want), "only the flow to the voter is deleted");
+            rustix::net::send(&server, &build_nlmsg_error(seq, 0), SendFlags::empty())
+                .expect("ack");
         });
-
         let mut cleaner = NetlinkConntrackCleaner::from_fd(client);
-        let target = UdpConntrackEviction::new(
-            UdpConntrackTuple {
-                service_ip: node_ip,
-                service_port: 30_953,
-                backend_ip,
-                backend_port: 5353,
-            },
-            UdpExposureOrigins::InClusterOnly,
-        );
-        let classifier = UdpSourceClassifier {
-            cluster_cidrs: vec![IpCidr::parse("10.244.0.0/16").expect("cidr")],
-            local_node_ips: vec![node_ip],
-            local_routes: LocalRouteTable::default(),
-        };
         let evicted = cleaner
-            .evict_udp_endpoints(&[target], &classifier)
-            .expect("evict_udp_endpoints succeeds");
+            .evict_matching(NFPROTO_IPV4, |e| e.reply.src_ip == voter)
+            .expect("evict_matching");
         server_thread.join().expect("server thread");
-        assert_eq!(
-            evicted, 1,
-            "exactly 1 of the 2 conntrack entries (the pod flow) must be evicted"
-        );
+        assert_eq!(evicted, 1);
     }
 
     #[test]
@@ -2717,104 +2260,6 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn r13_p2_1_and_3_netlink_cleaner_evicts_local_prefix_and_skips_excluded_vip() {
-        let backend_ip = IpAddr::V4(Ipv4Addr::new(10, 244, 50, 1));
-        let client_src = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
-        let dst_evicted = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
-        let dst_excluded_vip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
-        let udp = Protocol::Udp.number();
-
-        let make_entry = |dst_ip: IpAddr, src_port: u16, id: u32| CtEntry {
-            family: NFPROTO_IPV4,
-            orig: CtTuple {
-                src_ip: client_src,
-                dst_ip,
-                proto: udp,
-                src_port,
-                dst_port: 30_053,
-            },
-            reply: CtTuple {
-                src_ip: backend_ip,
-                dst_ip: client_src,
-                proto: udp,
-                src_port: 5353,
-                dst_port: src_port,
-            },
-            id: Some(id),
-        };
-
-        let evicted_entry = make_entry(dst_evicted, 41_001, 0xaaaa_0001);
-        let excluded_entry = make_entry(dst_excluded_vip, 41_002, 0xaaaa_0002);
-
-        let (client, server) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("socketpair");
-        sockopt::set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_secs(2)))
-            .expect("client timeout");
-        sockopt::set_socket_timeout(&server, Timeout::Recv, Some(Duration::from_secs(2)))
-            .expect("server timeout");
-
-        let server_thread = std::thread::spawn(move || {
-            let dump_seq = read_req_seq(&server);
-            let mut dump_reply = build_ct_new_msg(dump_seq, &evicted_entry);
-            dump_reply.extend_from_slice(&build_ct_new_msg(dump_seq, &excluded_entry));
-            dump_reply.extend_from_slice(&build_nlmsg_done(dump_seq));
-            rustix::net::send(&server, &dump_reply, SendFlags::empty()).expect("send dump");
-
-            let mut del_buf = [0u8; 256];
-            let (n, _) =
-                rustix::net::recv(&server, &mut del_buf, RecvFlags::empty()).expect("recv del");
-            let del_slice = del_buf.get(..n).expect("del slice");
-            let del_seq = u32::from_ne_bytes(
-                del_slice
-                    .get(8..12)
-                    .and_then(|s| s.try_into().ok())
-                    .expect("del seq"),
-            );
-            let payload = del_slice.get(NLMSG_HDRLEN..).expect("del payload");
-            let attrs = payload.get(4..).expect("del attrs");
-            let mut deleted_orig = None;
-            for item in nla_iter(attrs) {
-                let (kind, val) = item.expect("nla");
-                if (kind & NLA_TYPE_MASK) == CTA_TUPLE_ORIG {
-                    deleted_orig = parse_ct_tuple_attrs(val).expect("parse orig");
-                }
-            }
-            assert_eq!(
-                deleted_orig,
-                Some(evicted_entry.orig),
-                "prefix matcher MUST delete 127.0.0.3:30053 and skip excluded shadowed VIP 127.0.0.2:30053"
-            );
-            let ack = build_nlmsg_error(del_seq, 0);
-            rustix::net::send(&server, &ack, SendFlags::empty()).expect("send ack");
-        });
-
-        let mut cleaner = NetlinkConntrackCleaner::from_fd(client);
-        let prefix = IpCidr::parse("127.0.0.0/8").expect("loopback cidr");
-        let target = UdpConntrackEviction::all_origins(UdpConntrackTuple {
-            service_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
-            service_port: 30_053,
-            backend_ip,
-            backend_port: 5353,
-        })
-        .with_dst_prefix(UdpDstPrefixMatcher::new(
-            prefix,
-            Vec::new(),
-            vec![dst_excluded_vip],
-        ));
-        let evicted = cleaner
-            .evict_udp_endpoints(&[target], &UdpSourceClassifier::default())
-            .expect("prefix eviction succeeds");
-        server_thread.join().expect("server thread");
-        assert_eq!(evicted, 1);
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
     fn r14_p2_1_local_route_table_longest_prefix_excludes_broadcast_and_non_local_overrides() {
         const RTN_UNICAST: u8 = 1;
         const RTN_BROADCAST: u8 = 3;
@@ -2833,15 +2278,8 @@ mod tests {
             !live_table.is_local(lo_bcast),
             "broadcast 127.255.255.255/32 in RT_TABLE_LOCAL must NOT be local; got={live_table:?}"
         );
-        let live_classifier = UdpSourceClassifier {
-            cluster_cidrs: Vec::new(),
-            local_node_ips: Vec::new(),
-            local_routes: live_table,
-        };
-        assert!(live_classifier.is_in_cluster_or_local(lo_host));
-        assert!(!live_classifier.is_in_cluster_or_local(lo_bcast));
 
-        // 2. Mock `socketpair` RTM_GETROUTE dump with `local 127.0.0.0/8` + `broadcast
+        // 2. Mock `socketpair` RTM_GETROUTE dump        // 2. Mock `socketpair` RTM_GETROUTE dump with `local 127.0.0.0/8` + `broadcast
         //    127.255.255.255/32`, `local 192.0.2.0/24` + `unicast 192.0.2.50/32`, and nested
         //    `local 198.51.100.0/24` + `unicast 198.51.100.0/25` + `local 198.51.100.1/32`.
         let build_route = |seq: u32, rtm_type: u8, rtm_table: u8, cidr: IpCidr| -> Vec<u8> {
@@ -2938,22 +2376,5 @@ mod tests {
         assert!(table.is_local(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
         assert!(!table.is_local(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2))));
         assert!(table.is_local(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 200))));
-
-        let lo_prefix = IpCidr::parse("127.0.0.0/8").expect("lo");
-        let anyip_prefix = IpCidr::parse("192.0.2.0/24").expect("anyip");
-        let lo_matcher = UdpDstPrefixMatcher::new(
-            lo_prefix,
-            table.non_local_overrides_for(lo_prefix, 0),
-            Vec::new(),
-        );
-        let anyip_matcher = UdpDstPrefixMatcher::new(
-            anyip_prefix,
-            table.non_local_overrides_for(anyip_prefix, 0),
-            Vec::new(),
-        );
-        assert!(lo_matcher.matches_dst_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))));
-        assert!(!lo_matcher.matches_dst_ip(IpAddr::V4(Ipv4Addr::new(127, 255, 255, 255))));
-        assert!(anyip_matcher.matches_dst_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42))));
-        assert!(!anyip_matcher.matches_dst_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50))));
     }
 }

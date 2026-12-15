@@ -747,7 +747,7 @@ pub fn validate_service_update_with_options(
     let (ns, os) = (&new.spec, &old.spec);
     let external_name = ns.type_ == "ExternalName" || os.type_ == "ExternalName";
     let (nh, oh) = (is_headless(ns), is_headless(os));
-    if !external_name && !(nh && oh) {
+    if !(external_name || (nh && oh)) {
         errs.append(validate_cluster_ips_update(os, ns));
     }
     if !external_name && !nh && !oh {

@@ -19,6 +19,12 @@
 //!   `execve`. The process stays non-dumpable from before `setns(pid)` through that
 //!   `execve` (an `execve` would reset dumpability while still in the host mount
 //!   namespace), and no container-supplied library is ever loaded into host code.
+//! * `madvise(MADV_DONTNEED)` ([`release_clean_exe_pages`], F-096) — `rustix::mm::madvise`
+//!   is `unsafe` because dropping pages can change memory; it is applied only to private,
+//!   read-only executable mappings with no copy-on-write page, which refault identically.
+//! * `bpf(2)` ([`bpf_load_cgroup_device`], [`bpf_attach_cgroup_device`],
+//!   [`bpf_query_cgroup_device`], F-301) — rustix has no `bpf` wrapper; the
+//!   per-container device cgroup is a `BPF_PROG_TYPE_CGROUP_DEVICE` program.
 //!
 //! Sanctioned exception to the workspace `unsafe_code = "forbid"` (this crate sets
 //! `deny` and allows it only here). Removal path: upstream a safe `pidfd_get_info` and a
@@ -816,6 +822,205 @@ pub fn ns_get_userns<Fd: AsFd>(ns: Fd) -> io::Result<std::os::fd::OwnedFd> {
     }
 }
 
+/// Releases this process's resident pages of its own executable that are clean
+/// file pages (F-096, see `rustkube_anchor::trim`): `MADV_DONTNEED` on every
+/// mapping [`crate::exetrim::clean_exe_ranges`] selects. Returns the bytes advised.
+/// Best effort: any failure releases less, or nothing.
+///
+/// Durability: none affected. The mappings are private, read-only, and hold no
+/// copy-on-write page. Their file is the running executable, which cannot be
+/// written (`ETXTBSY`). Dropping them leaves the page cache untouched, and the
+/// next access refaults the identical bytes. Writable mappings (`.data`, `.bss`,
+/// heap, stacks) and the relocated `RELRO` pages are never selected. `smaps` and
+/// `exe` are read through the procfs-verified [`crate::userns::open_trusted_proc_task`]
+/// handle, so a foreign `/proc` cannot point this at other memory.
+pub fn release_clean_exe_pages() -> usize {
+    let Ok(task) = crate::userns::open_trusted_proc_task() else {
+        return 0;
+    };
+    // The executable's name exactly as `smaps` prints its mappings.
+    let Ok(exe) = rustix::fs::readlinkat(&task, "exe", Vec::new()) else {
+        return 0;
+    };
+    let Ok(exe) = exe.into_string() else {
+        return 0;
+    };
+    let Ok(smaps) = crate::userns::read_task_file(task.as_fd(), "smaps") else {
+        return 0;
+    };
+    let mut released = 0usize;
+    for (start, len) in crate::exetrim::clean_exe_ranges(&smaps, &exe) {
+        let addr = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(start);
+        // SAFETY: `[start, start + len)` is exactly one mapping of this process,
+        // as `smaps` described it: the private, read-only executable mapping with
+        // no anonymous page. Nothing in this process can make it writable or
+        // replace it in the meantime: no code here `mprotect`s, and `mmap`
+        // without `MAP_FIXED` never replaces a mapping. `MADV_DONTNEED` then only
+        // drops page-table entries for unmodified file pages. Every later read
+        // (code fetch, `&'static` data) refaults the same bytes from the page
+        // cache, so no Rust-visible memory changes.
+        if unsafe { rustix::mm::madvise(addr, len, rustix::mm::Advice::LinuxDontNeed) }.is_ok() {
+            released = released.saturating_add(len);
+        }
+    }
+    released
+}
+
+/// `bpf(2)` command numbers and constants used by the device cgroup (F-301).
+mod bpf_abi {
+    pub(super) const BPF_PROG_LOAD: u32 = 5;
+    pub(super) const BPF_PROG_ATTACH: u32 = 8;
+    pub(super) const BPF_PROG_QUERY: u32 = 16;
+    pub(super) const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
+    pub(super) const BPF_CGROUP_DEVICE: u32 = 6;
+    pub(super) const BPF_F_ALLOW_MULTI: u32 = 2;
+    /// The `union bpf_attr` prefix every command used here fits in.
+    pub(super) const ATTR_WORDS: usize = 16;
+}
+
+/// A zeroed, 8-byte aligned `union bpf_attr` image (128 B).
+struct BpfAttr([u64; bpf_abi::ATTR_WORDS]);
+
+impl BpfAttr {
+    const fn new() -> Self {
+        Self([0; bpf_abi::ATTR_WORDS])
+    }
+
+    fn put_u32(&mut self, off: usize, v: u32) {
+        let w = off / 8;
+        if let Some(word) = self.0.get_mut(w) {
+            let mut b = word.to_ne_bytes();
+            if let Some(dst) = b.get_mut(off % 8..off % 8 + 4) {
+                dst.copy_from_slice(&v.to_ne_bytes());
+            }
+            *word = u64::from_ne_bytes(b);
+        }
+    }
+
+    fn put_u64(&mut self, off: usize, v: u64) {
+        if let Some(word) = self.0.get_mut(off / 8) {
+            *word = v;
+        }
+    }
+
+    fn get_u32(&self, off: usize) -> u32 {
+        let b = self.0.get(off / 8).copied().unwrap_or(0).to_ne_bytes();
+        let mut v = [0u8; 4];
+        if let Some(src) = b.get(off % 8..off % 8 + 4) {
+            v.copy_from_slice(src);
+        }
+        u32::from_ne_bytes(v)
+    }
+}
+
+/// `bpf(cmd, attr, sizeof(attr))`.
+fn sys_bpf(cmd: u32, attr: &mut BpfAttr) -> io::Result<libc::c_long> {
+    // SAFETY: `attr` is a live, exclusively borrowed 128-byte, 8-aligned
+    // buffer the kernel reads (and for `BPF_PROG_QUERY` writes) only within
+    // the size passed. Every pointer stored in it was derived by the calling
+    // wrapper from a borrow that outlives this call, with its length stored
+    // next to it.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            libc::c_long::from(cmd),
+            attr.0.as_mut_ptr(),
+            core::mem::size_of::<BpfAttr>(),
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(ret)
+    }
+}
+
+/// Loads a `BPF_PROG_TYPE_CGROUP_DEVICE` program (`insns` are raw 8-byte
+/// `struct bpf_insn` words) named `name` (≤ 15 bytes). `log`, when given, receives
+/// the verifier log (`log_level = 1`).
+///
+/// # Errors
+/// The kernel's `bpf(BPF_PROG_LOAD)` error (`EPERM` without `CAP_BPF` /
+/// `CAP_SYS_ADMIN`, `EINVAL` / `EACCES` from the verifier, `E2BIG`).
+pub fn bpf_load_cgroup_device(
+    insns: &[u64],
+    name: &str,
+    log: Option<&mut [u8]>,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd as _;
+    const LICENSE: &[u8] = b"Apache-2.0\0";
+    let n = u32::try_from(insns.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "BPF program too long"))?;
+    let mut a = BpfAttr::new();
+    a.put_u32(0, bpf_abi::BPF_PROG_TYPE_CGROUP_DEVICE);
+    a.put_u32(4, n);
+    a.put_u64(8, insns.as_ptr() as usize as u64);
+    a.put_u64(16, LICENSE.as_ptr() as usize as u64);
+    if let Some(log) = log {
+        let size = u32::try_from(log.len()).unwrap_or(u32::MAX >> 8);
+        a.put_u32(24, 1);
+        a.put_u32(28, size);
+        a.put_u64(32, log.as_mut_ptr() as usize as u64);
+    }
+    // `prog_name` (16 bytes at offset 48): NUL-terminated, at most 15 bytes.
+    let mut nm = [0u8; 16];
+    for (d, s) in nm.iter_mut().zip(name.bytes().take(15)) {
+        *d = s;
+    }
+    let (lo, hi) = nm.split_at(8);
+    let word = |b: &[u8]| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(b);
+        u64::from_ne_bytes(w)
+    };
+    a.put_u64(48, word(lo));
+    a.put_u64(56, word(hi));
+    let fd = sys_bpf(bpf_abi::BPF_PROG_LOAD, &mut a)?;
+    let fd = i32::try_from(fd).map_err(io::Error::other)?;
+    // SAFETY: `fd` was just returned by a successful `BPF_PROG_LOAD`, which
+    // allocates a new descriptor this call exclusively owns.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+// The bpf_attr stores only the number. Borrow here so the wrapper retains
+// even an owned File or OwnedFd until sys_bpf has returned.
+fn fd_u32(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<u32> {
+    use std::os::fd::AsRawFd as _;
+    u32::try_from(fd.as_raw_fd()).map_err(io::Error::other)
+}
+
+/// Attaches the device program `prog` to the cgroup directory `cgroup` with
+/// `BPF_F_ALLOW_MULTI` (`bpf(BPF_PROG_ATTACH, BPF_CGROUP_DEVICE)`). The
+/// attachment belongs to the cgroup, not to either descriptor: it stays in
+/// force after both are closed and until the cgroup is removed. Descendant
+/// cgroups inherit it, and with `ALLOW_MULTI` a program attached below can only
+/// narrow access (every effective program must allow).
+///
+/// # Errors
+/// The kernel's `bpf(BPF_PROG_ATTACH)` error (`E2BIG` past 64 programs).
+pub fn bpf_attach_cgroup_device<C: AsFd, P: AsFd>(cgroup: C, prog: P) -> io::Result<()> {
+    let mut a = BpfAttr::new();
+    a.put_u32(0, fd_u32(cgroup.as_fd())?);
+    a.put_u32(4, fd_u32(prog.as_fd())?);
+    a.put_u32(8, bpf_abi::BPF_CGROUP_DEVICE);
+    a.put_u32(12, bpf_abi::BPF_F_ALLOW_MULTI);
+    sys_bpf(bpf_abi::BPF_PROG_ATTACH, &mut a).map(drop)
+}
+
+/// The number of device programs attached directly to the cgroup directory
+/// `cgroup` (`bpf(BPF_PROG_QUERY, BPF_CGROUP_DEVICE)`, not the inherited ones).
+///
+/// # Errors
+/// The kernel's `bpf(BPF_PROG_QUERY)` error.
+pub fn bpf_query_cgroup_device<C: AsFd>(cgroup: C) -> io::Result<u32> {
+    let mut a = BpfAttr::new();
+    a.put_u32(0, fd_u32(cgroup.as_fd())?);
+    a.put_u32(4, bpf_abi::BPF_CGROUP_DEVICE);
+    sys_bpf(bpf_abi::BPF_PROG_QUERY, &mut a)?;
+    // `prog_cnt` (u32 at offset 24) is written back by the kernel.
+    Ok(a.get_u32(24))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,6 +1087,23 @@ mod tests {
         // Not a namespace descriptor: refused, never misread.
         let plain = std::fs::File::open("/proc/self/status").unwrap();
         assert!(ns_get_userns(&plain).is_err());
+    }
+
+    #[test]
+    fn releasing_clean_exe_pages_keeps_the_process_running() {
+        static PROBE: &str = "rustkube-rt F-096 read-only probe";
+        let before = (PROBE.len(), parse_threads("Threads:\t3\n").unwrap());
+        // The test binary's own text and read-only data are clean exe pages.
+        assert!(
+            release_clean_exe_pages() > 0,
+            "no clean executable mapping released"
+        );
+        // Code and `&'static` data refault from the page cache, unchanged.
+        assert_eq!(PROBE, "rustkube-rt F-096 read-only probe");
+        assert_eq!(
+            (PROBE.len(), parse_threads("Threads:\t3\n").unwrap()),
+            before
+        );
     }
 
     #[test]

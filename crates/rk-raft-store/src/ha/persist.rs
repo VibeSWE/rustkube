@@ -1491,6 +1491,21 @@ impl<S: BlockStore> WalWriter<S> {
         res
     }
 
+    /// One bounded step of WAL next-slot preparation (`rk_wal::WalEngine::prepare_step`: at
+    /// most one durable 1 MiB clearing write); `Ok(false)` once nothing is left. Call only
+    /// when no job is waiting, so a commit never queues behind more than one step.
+    pub fn prepare_step(&mut self) -> Result<bool> {
+        self.wal
+            .prepare_step()
+            .map_err(|e| wal_err("prepare the next HA WAL segment", e))
+    }
+
+    /// `true` while [`Self::prepare_step`] has work to do.
+    #[must_use]
+    pub fn needs_prepare(&self) -> bool {
+        self.wal.needs_prepare()
+    }
+
     /// Lets `rk-wal` recycle records up to `floor` (clamped to the durable index).
     pub fn advance_floor(&mut self, floor: u64) -> Result<()> {
         let floor = floor.min(self.wal.durable_index());
@@ -2291,16 +2306,16 @@ mod tests {
             w.persist(&j, &mut *ck).unwrap();
         }
         let ops = writes.get() + SIDECAR_PUBLISH_OPS * ck.publishes + ck.mark_writes;
-        ops / BATCHES
+        // A single extra operation across the run must trip the budget.
+        ops.div_ceil(BATCHES)
     }
 
     /// Probe (crate-perf HANDOFF §2 item 2): durable ops per watermark-advancing batch,
     /// with mark slots (design C, measured) and without them (the sidecar republish every
     /// batch paid before: 1 WAL frame + a 4-step publish).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)]
     fn durable_ops_per_batch_probe() {
-        const DURABLE_OPS_PER_BATCH_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const DURABLE_OPS_PER_BATCH_BUDGET: usize = 2; // one WAL frame and one mark slot
         let mut ck = CountingCkpts {
             marks: true,
             ..CountingCkpts::default()

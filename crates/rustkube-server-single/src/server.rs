@@ -27,7 +27,7 @@ use rk_informer::{
     FactoryHandle, InformerConfig, SharedIndexInformer, SharedInformerFactory, ShutdownController,
     ShutdownSignal,
 };
-use rk_kubelet::adapters::{CniNetwork, OciImageService};
+use rk_kubelet::adapters::{CniAddGate, CniNetwork, OciImageService};
 use rk_kubelet::api::{NodeObj, ServiceObj};
 use rk_kubelet::clock::SystemClock;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
@@ -41,23 +41,23 @@ use rk_scheduler::{
 };
 use rk_store_api::KvStore;
 use rk_wal::{
-    Geometry, LinuxStoreConfig, MemStore, ProbeConfig, ProbeOutcome, SyncChoice, SyncMode,
+    CacheMiss, CacheOutcome, CacheWrite, CheckFailure, Geometry, LinuxStoreConfig, MemStore,
+    ProbeConfig, ProbeOutcome, SyncChoice, SyncMode,
 };
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
-use rustkube_oci::RegistryConfig;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::addons::Addons;
 use crate::admission_sync::{
-    AdmissionLoadOutcome, load_admission_config, run_admission_config_sync,
+    AdmissionLoadOutcome, load_admission_config_with_mask, run_admission_config_sync_with_mask,
 };
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS, CorednsAddonAuthorizer,
     DefaultServiceCidrReconcilerAuthorizer, KubernetesServiceEndpointsAuthorizer,
-    KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, StartupRbac,
-    USER_CONTROLLER_MANAGER, USER_GARBAGE_COLLECTOR, build_authorizer_full,
+    KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, NodeConfigCreateGuard,
+    StartupRbac, USER_CONTROLLER_MANAGER, USER_GARBAGE_COLLECTOR, build_authorizer_with_modes,
     controller_manager_identity, load_rbac_for_startup, load_rbac_snapshot_from_store,
     node_controller_identity, write_bootstrap_marker,
 };
@@ -173,6 +173,16 @@ impl<S: ControlPlaneStore> KubeletInstance<S>
 where
     S::Watch: 'static,
 {
+    /// The kubelet's node health inputs.
+    fn health(&self) -> &Arc<rk_kubelet::node::NodeHealth> {
+        self.kubelet.health()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lease(&self) -> &rk_kubelet::lease::LeaseController {
+        self.kubelet.lease()
+    }
+
     async fn start(&self) -> Result<(), ServerError> {
         Box::pin(self.kubelet.start())
             .await
@@ -199,12 +209,66 @@ where
             .map_err(|e| err_kubelet(format!("tear down pods of the owned runtime: {e}")))
     }
 
-    fn fake_handles(&self) -> Option<&FakeKubeletHandles> {
-        self.fake.as_ref()
-    }
-
     fn service_informer(&self) -> Option<SharedIndexInformer<ServiceObj>> {
         self.kubelet.service_informer()
+    }
+
+    /// Arms graceful node shutdown over systemd-logind for a real runtime
+    /// (never the fake one). `release_after_drain == false` (the server owns
+    /// a managed runtime): the inhibitor lock is kept until the server has
+    /// fully stopped that runtime too (`entry.rs`), and the announcements
+    /// stay observable after the kubelet stopped
+    /// ([`crate::host_shutdown::tee`], F-179).
+    fn arm_node_shutdown(&self, release_after_drain: bool) -> ArmedNodeShutdown {
+        #[cfg(target_os = "linux")]
+        {
+            let logind = |cfg: &rk_kubelet::KubeletConfig| {
+                let source: Box<dyn rk_kubelet::node_shutdown::ShutdownSource> =
+                    Box::new(rk_kubelet::logind::LogindShutdownSource::new(
+                        rk_kubelet::logind::LogindOptions::for_budget(cfg.node_shutdown.total()),
+                    ));
+                if release_after_drain {
+                    (source, None)
+                } else {
+                    let (source, host) = crate::host_shutdown::tee(source);
+                    (source, Some(host))
+                }
+            };
+            let (handle, host) = if self.fake.is_some() {
+                (None, None)
+            } else {
+                let (source, host) = logind(self.kubelet.config());
+                (
+                    self.kubelet
+                        .start_node_shutdown(source, release_after_drain),
+                    host,
+                )
+            };
+            // Without a manager (grace period 0) nothing is announced.
+            let host = host.filter(|_| handle.is_some());
+            (handle, host)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = release_after_drain;
+            (None, None)
+        }
+    }
+
+    /// [`ServerHandle::arm_fake_node_shutdown`].
+    fn arm_fake_node_shutdown(
+        &self,
+        source: Box<dyn rk_kubelet::node_shutdown::ShutdownSource>,
+    ) -> Option<rk_kubelet::node_shutdown::NodeShutdownHandle> {
+        if self.fake.is_some() {
+            self.kubelet.start_node_shutdown(source, true)
+        } else {
+            None
+        }
+    }
+
+    fn fake_handles(&self) -> Option<&FakeKubeletHandles> {
+        self.fake.as_ref()
     }
 
     /// Returns `true` only when THIS kubelet process currently observes healthy
@@ -330,6 +394,13 @@ pub struct SingleNodeServer;
 #[derive(Debug)]
 pub struct ControlPlaneServer;
 
+/// [`ServerHandle::node_shutdown`] plus, with a managed runtime,
+/// [`ServerHandle::host_shutdown`].
+type ArmedNodeShutdown = (
+    Option<rk_kubelet::node_shutdown::NodeShutdownHandle>,
+    Option<crate::host_shutdown::HostShutdownWatch>,
+);
+
 /// Running server handle with coordinated graceful shutdown.
 pub struct ServerHandle<S: ControlPlaneStore = RaftStore>
 where
@@ -367,6 +438,12 @@ where
     /// sandbox down first. By default the managed runtime is detached from
     /// instead and every pod keeps running.
     owns_runtime: bool,
+    /// Graceful node shutdown (`--shutdown-grace-period`; `None` when off,
+    /// without a kubelet, or with the fake runtime).
+    node_shutdown: Option<rk_kubelet::node_shutdown::NodeShutdownHandle>,
+    /// The host's shutdown announcements after the kubelet stopped (managed
+    /// runtime only; F-179).
+    host_shutdown: Option<crate::host_shutdown::HostShutdownWatch>,
     bg_shutdown: ShutdownController,
     bg_tasks: Vec<JoinHandle<()>>,
     /// In-process add-ons (`rk-controller-manager`, `rk-proxy`).
@@ -500,6 +577,7 @@ impl SingleNodeServer {
         }
         config.validate()?;
         crate::csi::check_startup_csi_preflight(&config)?;
+        crate::pod_overlay::check_startup_port(&config)?;
         let (pki, store) = prepare_pki_and_storage(&config, &mut shutdown).await?;
         Box::pin(start_single_node_with_store(
             config,
@@ -541,6 +619,7 @@ impl ControlPlaneServer {
         }
         config.validate()?;
         crate::csi::check_startup_csi_preflight(&config)?;
+        crate::pod_overlay::check_startup_port(&config)?;
         if let Some(ha_cfg) = config.ha.clone() {
             return Box::pin(start_ha_control_plane(
                 config,
@@ -581,6 +660,15 @@ where
     let owns_runtime = config.tears_down_pods_on_stop();
     let disable_agent = config.disable_agent;
 
+    // RC16FC-07-A2-1 / R3-4: without rk-proxy this run cannot reconcile a
+    // table a previous run kept; retire it before serving anything (the
+    // degraded path below returns its handle without ever starting the
+    // add-ons), failing the start closed.
+    if let Err(e) = crate::addons::retire_disabled_proxy_table(&config) {
+        shutdown_store(store).await;
+        return Err(e);
+    }
+
     // 3. Build empty SnapshotStore + authorizer chains + audit sink + not-yet-ready pipelines.
     //    The live RBAC authorizer FAILS CLOSED (non-superusers denied) whenever
     //    `rbac_syncer_healthy` is `false`; it is raised only once an authoritative
@@ -595,15 +683,17 @@ where
         snapshot_store,
         bootstrap_gate,
         external: rbac_authz,
+        internal_controllers: controller_authz,
         internal_bootstrap: bootstrap_authz,
         node_graph,
-    } = match build_authorizer_full(
+    } = match build_authorizer_with_modes(
         store.clone(),
         config.node_name.clone(),
         Arc::clone(&rbac_syncer_healthy),
         Arc::clone(&bootstrap_reconciled),
         agent_join,
         config.csr_controller_config().is_some(),
+        config.effective_authorization_modes(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -666,16 +756,27 @@ where
     // `flowcontrol.apiserver.k8s.io/v1` objects (bootstrap-maintained
     // below) and enforced by the API HTTPS listener.
     let apf = Arc::new(ApfController::with_bootstrap(ApfConfig::default()));
+    let (external_admission_cfg, dynamic_admission_mask) = match config.resolved_admission_config()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
     let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<St>>| {
         let this = this.clone();
         let health = Arc::clone(&component_health);
-        let mut external = new_pipeline(
+        let mut external = new_pipeline_with_admission(
             &store,
             service_alloc,
             audited_authz,
-            &config.psa_exemptions,
+            external_admission_cfg.clone(),
             config.event_ttl,
         )
+        // F-225: the legacy-token last-used stamp is the server's own write;
+        // upstream issues it through its audited loopback client.
+        .with_internal_write_audit(Arc::clone(&audit) as Arc<dyn rk_apiserver::InternalWriteAudit>)
         // Read-your-writes RBAC (F-089): a committed RBAC write through this
         // pipeline is published into the live snapshot before the next request
         // is authorized (`ensure_rbac_fresh`), instead of waiting for the
@@ -683,6 +784,8 @@ where
         // half, a revocation answers 403 on the very next request. Both
         // publishers order against the store's one revision watermark.
         .with_rbac_snapshot_store(Arc::clone(&snapshot_store))
+        // F-157: the reserved worker settings, on the decoded create name.
+        .with_admission_plugin(Arc::new(NodeConfigCreateGuard))
         .with_auth_apis()
         .with_token_issuer(Arc::clone(&sa_issuer))
         .with_flowcontrol(Arc::clone(&apf))
@@ -715,6 +818,8 @@ where
         }
         external
     });
+    // The local node's source is installed at once; the background task
+    // (`spawn_metrics_node_sources`) adds every other Node's kubelet (F-173).
     if let Some(api) = &metrics_api {
         if !disable_agent {
             api.set_sources(vec![local_node_metrics_source(&config, &pipeline)]);
@@ -732,10 +837,38 @@ where
         shutdown_store(store).await;
         return Err(err_server(format!("enable CRD conversion webhooks: {e}")));
     }
-    let loopback = AuditingLoopback::new(
+    let external_loopback = AuditingLoopback::new(
         LoopbackClient::new(Arc::clone(&pipeline)),
         Arc::clone(&audit),
     );
+    let loopback =
+        if config.effective_authorization_modes() == crate::config::DEFAULT_AUTHORIZATION_MODES {
+            external_loopback.clone()
+        } else {
+            // External `--authorization-mode` (e.g. `AlwaysDeny` or `RBAC,AlwaysAllow`)
+            // must not break or widen long-running in-process controllers: give them
+            // a dedicated Node+RBAC pipeline (no bootstrap phase gate) over the same store.
+            let ctrl_pipeline = Arc::new(
+                new_pipeline_with_admission(
+                    &store,
+                    service_alloc,
+                    AuditingAuthorizer::new(controller_authz, Arc::clone(&audit)),
+                    external_admission_cfg.clone(),
+                    config.event_ttl,
+                )
+                .with_internal_write_audit(
+                    Arc::clone(&audit) as Arc<dyn rk_apiserver::InternalWriteAudit>
+                )
+                .with_rbac_snapshot_store(Arc::clone(&snapshot_store))
+                .with_admission_plugin(Arc::new(NodeConfigCreateGuard))
+                .with_auth_apis()
+                .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_crds()
+                .with_dynamic_resources()
+                .with_shared_runtime(pipeline.as_ref()),
+            );
+            AuditingLoopback::new(LoopbackClient::new(ctrl_pipeline), Arc::clone(&audit))
+        };
     // INTERNAL bootstrap pipeline over the SAME store (cross-pipeline write
     // safety comes from conditional `batch_txn`s): the ONLY holder of the
     // bootstrap authorizer, reachable solely through this in-process
@@ -907,14 +1040,17 @@ where
     //     NO partial snapshot is published and the server boots DEGRADED
     //     (`/readyz` 503) until `run_admission_config_sync` (step 8)
     //     decodes a complete usable snapshot cleanly.
-    let degraded_admission = match load_admission_config(&store, pipeline.as_ref()).await {
-        Ok(AdmissionLoadOutcome::Loaded) => false,
-        Ok(AdmissionLoadOutcome::Corrupt(_)) => true,
-        Err(e) => {
-            shutdown_store(store).await;
-            return Err(err_storage(format!("load admission configuration: {e}")));
-        }
-    };
+    let degraded_admission =
+        match load_admission_config_with_mask(&store, pipeline.as_ref(), dynamic_admission_mask)
+            .await
+        {
+            Ok(AdmissionLoadOutcome::Loaded) => false,
+            Ok(AdmissionLoadOutcome::Corrupt(_)) => true,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(err_storage(format!("load admission configuration: {e}")));
+            }
+        };
     let admission_syncer_healthy = Arc::new(AtomicBool::new(!degraded_admission));
 
     // 6c. Initialize any pre-existing ResourceQuotas whose `spec.hard` is
@@ -956,16 +1092,14 @@ where
             return Err(e);
         }
     };
-    let authn_chain = match pki
-        .authenticator_chain_with_tokens(sa_issuer, bootstrap_tokens)
-        .map(|chain| chain.with_allow_anonymous(config.anonymous_auth))
-    {
-        Ok(c) => c,
-        Err(e) => {
-            shutdown_store(store).await;
-            return Err(e);
-        }
-    };
+    let (authn_chain, extra_client_cas) =
+        match pki.build_external_authn(&config, sa_issuer, bootstrap_tokens) {
+            Ok(pair) => pair,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
     let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
         Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
     let chain_authn = Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
@@ -1021,7 +1155,7 @@ where
     let api_https = match serve_https(
         api_listener,
         actual_addr,
-        pki.tls_config(),
+        pki.tls_config_with_extra_client_cas(&extra_client_cas),
         Arc::clone(&pipeline),
         Arc::clone(&authn),
         Arc::clone(&metrics_authz),
@@ -1054,7 +1188,7 @@ where
         Some((ml, maddr)) => match serve_https(
             ml,
             maddr,
-            pki.tls_config(),
+            pki.tls_config_with_extra_client_cas(&extra_client_cas),
             Arc::clone(&pipeline),
             Arc::clone(&authn),
             Arc::clone(&metrics_authz),
@@ -1139,13 +1273,23 @@ where
         Some(rbac_ready_tx),
         bg_shutdown.signal(),
     ))];
-    bg_tasks.push(tokio::spawn(run_admission_config_sync(
+    bg_tasks.push(tokio::spawn(run_admission_config_sync_with_mask(
         store.clone(),
         Arc::clone(&pipeline),
         Arc::clone(&admission_syncer_healthy),
         Some(admission_ready_tx),
         bg_shutdown.signal(),
+        dynamic_admission_mask,
     )));
+    // Built here, not held from the early install above: nothing new lives
+    // across the start future's awaits (`large_futures`).
+    bg_tasks.extend(spawn_metrics_node_sources(
+        metrics_api.as_ref(),
+        &pipeline,
+        (!disable_agent).then(|| local_node_metrics_source(&config, &pipeline)),
+        &pki,
+        bg_shutdown.signal(),
+    ));
     let node_graph_sig = bg_shutdown.signal();
     let node_graph_store = store.clone();
     bg_tasks.push(tokio::spawn(async move {
@@ -1165,8 +1309,12 @@ where
         &store,
         bg_shutdown.signal(),
     ));
-    if let Some(pending) = bootstrap_outcome.pending_kubernetes_slice {
-        let slice_loopback = kubernetes_slice_reconciler_loopback(&loopback, &audit);
+    if bootstrap_outcome.needs_slice_follow_up() {
+        let pending = bootstrap_outcome.pending_kubernetes_slice;
+        let slice_loopback = kubernetes_slice_reconciler_loopback_shared(&loopback, &audit);
+        // F-252: the per-port slice clean-up retry runs on the existing
+        // endpoints loopback (exact owned-slice `list` + canonical deletes).
+        let cleanup_loopback = kubernetes_service_endpoints_loopback_shared(&loopback, &audit);
         let slice_store = store.clone();
         let slice_sig = bg_shutdown.signal();
         bg_tasks.push(tokio::spawn(async move {
@@ -1174,6 +1322,7 @@ where
             Box::pin(run_kubernetes_endpoint_slice_reconciler(
                 slice_store,
                 slice_loopback,
+                cleanup_loopback,
                 pending,
                 slice_sig,
             ))
@@ -1202,6 +1351,10 @@ where
         ));
     }
     bg_tasks.push(tokio::spawn(run_flowcontrol(
+        Arc::clone(&pipeline),
+        bg_shutdown.signal(),
+    )));
+    bg_tasks.push(tokio::spawn(run_legacy_token_tracking_controller(
         Arc::clone(&pipeline),
         bg_shutdown.signal(),
     )));
@@ -1267,11 +1420,29 @@ where
             (false, false) => "",
         };
         log::warn("server", "degraded", reason);
+        // RC16FC-07: no rk-proxy runs until the repair; retire a kept table
+        // now (fail closed), see `retire_for_degraded_boot`.
+        if let Err(e) = crate::addons::retire_for_degraded_boot(&config) {
+            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+            return Err(e);
+        }
+        // F-158: no new pod is attached until `degraded_bringup` checked the
+        // claim and the embedded network watcher confirmed it.
+        let add_gate = embedded_add_gate(&config);
         let (kubelet, kubelet_endpoint) = match kubelet_setup {
             // The node controller has not run yet: no podCIDR claim (an
-            // existing default CNI config is reused, none is written).
+            // existing default CNI config is reused, none is written, and
+            // ADD stays gated).
             Some(setup) => {
-                match build_kubelet(&config, loopback.clone(), setup, &local_csi, None, None) {
+                match build_kubelet(
+                    &config,
+                    loopback.clone(),
+                    setup,
+                    &local_csi,
+                    None,
+                    None,
+                    add_gate.as_ref(),
+                ) {
                     Ok((k, endpoint)) => (Some(Arc::new(k)), Some(endpoint)),
                     Err(e) => {
                         cleanup_bg_and_listeners(
@@ -1308,6 +1479,7 @@ where
             pki.ca_cert_pem().to_owned(),
             hpa_metrics,
             kubelet.clone(),
+            add_gate,
             Arc::clone(&pipeline),
             Arc::clone(&component_health),
             rbac_ready_rx,
@@ -1315,6 +1487,9 @@ where
             bg_shutdown.signal(),
             bringup_ctl.signal(),
         ));
+        let (node_shutdown, host_shutdown) = kubelet.as_ref().map_or((None, None), |k| {
+            k.arm_node_shutdown(config.managed_runtime.is_none())
+        });
         return Ok(ServerHandle {
             data_dir: config.data_dir,
             kubeconfig_path,
@@ -1326,7 +1501,7 @@ where
             pki,
             store,
             pipeline,
-            loopback,
+            loopback: external_loopback,
             audit,
             compaction_metrics,
             rbac_syncer_healthy,
@@ -1340,6 +1515,8 @@ where
             kubelet,
             kubelet_endpoint,
             owns_runtime,
+            node_shutdown,
+            host_shutdown,
             bg_shutdown,
             bg_tasks,
             addons: Addons::none(),
@@ -1433,9 +1610,23 @@ where
     }
     // `--disable-agent` with joined workers: route their pod CIDRs.
     if crate::node_network::route_only_peer(&config) {
+        let net = crate::node_network::route_only_config(&config);
+        // F-209: no apiserver leases here: it publishes its own VTEP record
+        // (an overlay backend only; host-gw has no advert).
+        if let (Some(ip), Some(advert)) = (net.underlay, net.advert.clone()) {
+            bg_tasks.push(tokio::spawn(Box::pin(
+                crate::apiserver_leases::run_single_vtep_publisher(
+                    kubernetes_service_endpoints_loopback_shared(&loopback, &audit),
+                    ip,
+                    actual_addr.port(),
+                    advert,
+                    bg_shutdown.signal(),
+                ),
+            )));
+        }
         bg_tasks.push(tokio::spawn(Box::pin(crate::node_network::run(
             St::wrap_runtime_client(loopback.clone()),
-            crate::node_network::route_only_config(&config),
+            net,
             bg_shutdown.signal(),
         ))));
     }
@@ -1469,7 +1660,7 @@ where
     //     waiting for its initial sync). The same wiring runs in
     //     `degraded_bringup`; a failed start stops whatever it started
     //     (removing the owned nftables table).
-    let addons = match Box::pin(Addons::start(
+    let mut addons = match Box::pin(Addons::start(
         &config,
         &loopback,
         pki.ca_cert_pem(),
@@ -1498,7 +1689,7 @@ where
         match start_shared_service_informers(&config, &loopback, want_in_process_dns) {
             Ok(s) => Some(s),
             Err(e) => {
-                let _teardown = Box::pin(addons.stop()).await;
+                let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
@@ -1524,7 +1715,7 @@ where
             if let Some(h) = shared_service_informers {
                 h.shutdown_and_join().await;
             }
-            let _teardown = Box::pin(addons.stop()).await;
+            let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(err_server(
                 "shared service/endpointslice informers missing for in-process DNS",
@@ -1556,7 +1747,7 @@ where
                 if let Some(h) = shared_service_informers {
                     h.shutdown_and_join().await;
                 }
-                let _teardown = Box::pin(addons.stop()).await;
+                let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
@@ -1579,6 +1770,20 @@ where
             // keeps working, but no other node can join until it is
             // re-registered with one block.
             if let Some(steps) = node_ipam.with(|a| a.multi_block_hint(&config.node_name)) {
+                // F-223: name the DaemonSets on this node that tolerate the
+                // migration taint (read-only lists; the text keeps the
+                // listing command when this fails or goes stale).
+                let read = RequestContext::new(controller_manager_identity())
+                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
+                let scan = Box::pin(crate::pod_cidr_migration::scan_tolerating_daemonsets(
+                    &loopback,
+                    &read,
+                    &config.node_name,
+                ))
+                .await;
+                let steps = node_ipam
+                    .with(|a| a.multi_block_hint_with(&config.node_name, Some(&scan)))
+                    .unwrap_or(steps);
                 log::warn(
                     "node-ipam",
                     "multi_block_pod_cidr",
@@ -1604,11 +1809,40 @@ where
                 if let Some(h) = shared_service_informers {
                     h.shutdown_and_join().await;
                 }
-                let _teardown = Box::pin(addons.stop()).await;
+                let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
             }
+            // F-158: fail closed: a stale default config that cannot be
+            // removed would keep handing out the invalid range.
+            let local_pod_cidr =
+                match quiesce_invalid_local_claim(&config, &node_ipam, local_pod_cidr.as_deref()) {
+                    Ok(true) => None,
+                    Ok(false) => local_pod_cidr,
+                    Err(e) => {
+                        #[cfg(unix)]
+                        if let Some(dns) = in_process_dns {
+                            dns.shutdown().await;
+                        }
+                        if let Some(h) = shared_service_informers {
+                            h.shutdown_and_join().await;
+                        }
+                        let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
+                        cleanup_bg_and_listeners(
+                            bg_shutdown,
+                            bg_tasks,
+                            api_https,
+                            metrics_https,
+                            store,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                };
+            // F-158: ADD waits for the embedded network watcher's first
+            // authoritative pass (and closes whenever a pass quiesces).
+            let add_gate = embedded_add_gate(&config);
             let (kubelet, kubelet_endpoint) = match build_kubelet(
                 &config,
                 loopback.clone(),
@@ -1616,6 +1850,7 @@ where
                 &local_csi,
                 local_pod_cidr.as_deref(),
                 shared_svc_for_kubelet,
+                add_gate.as_ref(),
             ) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1635,7 +1870,7 @@ where
                     if let Some(h) = shared_service_informers {
                         h.shutdown_and_join().await;
                     }
-                    let _teardown = Box::pin(addons.stop()).await;
+                    let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                     cleanup_bg_and_listeners(
                         bg_shutdown,
                         bg_tasks,
@@ -1647,6 +1882,10 @@ where
                     return Err(e);
                 }
             };
+            addons.report_netpol_degraded(&config.node_name, kubelet.health());
+            #[cfg(target_os = "linux")]
+            addons.track_lb_speaker(kubelet.lease());
+            addons.hold_pod_network_until_netpol_verified(&config.node_name, kubelet.health());
             let kubelet_start_res = tokio::select! {
                 () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during kubelet start")),
                 res = Box::pin(kubelet.start()) => res,
@@ -1670,7 +1909,7 @@ where
                 if let Some(h) = shared_service_informers {
                     h.shutdown_and_join().await;
                 }
-                let _teardown = Box::pin(addons.stop()).await;
+                let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
@@ -1680,27 +1919,13 @@ where
                 "started",
                 format!("node={}", log::quote_value(&config.node_name)),
             );
-            // The default pod network: keep the pod egress masquerade and,
-            // with joined workers, route their podCIDRs via their
-            // InternalIPs (`crate::node_network`).
-            if matches!(
-                crate::default_cni::plan(&config),
-                crate::default_cni::Plan::Write(_)
-            ) {
-                bg_tasks.push(tokio::spawn(Box::pin(crate::node_network::run(
-                    St::wrap_runtime_client(loopback.clone()),
-                    crate::node_network::NodeNetworkConfig {
-                        node_name: config.node_name.clone(),
-                        data_dir: config.data_dir.clone(),
-                        write_conflist: false,
-                        routes: config.agent_join.is_some(),
-                        masquerade: crate::node_network::Masquerade::Cluster(config.pod_cidr),
-                        pod_network: config.node_cidr_policy().ok(),
-                        component: "rustkube-server",
-                    },
-                    bg_shutdown.signal(),
-                ))));
-            }
+            bg_tasks.extend(spawn_embedded_network(
+                &config,
+                &loopback,
+                local_pod_cidr.as_deref(),
+                add_gate,
+                &bg_shutdown.signal(),
+            ));
             if let Err(e) = Box::pin(wait_node_schedulable(
                 &loopback,
                 &kubelet,
@@ -1729,7 +1954,7 @@ where
                 if let Some(h) = shared_service_informers {
                     h.shutdown_and_join().await;
                 }
-                let _teardown = Box::pin(addons.stop()).await;
+                let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
@@ -1769,7 +1994,7 @@ where
         if let Some(h) = shared_service_informers {
             h.shutdown_and_join().await;
         }
-        let _teardown = Box::pin(addons.stop()).await;
+        let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
         cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
         return Err(e);
     }
@@ -1779,6 +2004,9 @@ where
     pipeline.mark_ready();
 
     let boot_duration = boot_started.elapsed();
+    let (node_shutdown, host_shutdown) = kubelet.as_ref().map_or((None, None), |k| {
+        k.arm_node_shutdown(config.managed_runtime.is_none())
+    });
     Ok(ServerHandle {
         data_dir: config.data_dir,
         kubeconfig_path,
@@ -1790,7 +2018,7 @@ where
         pki,
         store,
         pipeline,
-        loopback,
+        loopback: external_loopback,
         audit,
         compaction_metrics,
         rbac_syncer_healthy,
@@ -1804,6 +2032,8 @@ where
         kubelet,
         kubelet_endpoint,
         owns_runtime,
+        node_shutdown,
+        host_shutdown,
         bg_shutdown,
         bg_tasks,
         addons,
@@ -2040,6 +2270,36 @@ where
         Box::pin(self.shutdown_inner()).await
     }
 
+    /// Graceful node shutdown, when armed (`--shutdown-grace-period` with a
+    /// real runtime): its phase, drain notification and inhibitor lock.
+    #[must_use]
+    pub fn node_shutdown(&self) -> Option<&rk_kubelet::node_shutdown::NodeShutdownHandle> {
+        self.node_shutdown.as_ref()
+    }
+
+    /// The host's shutdown announcements, still observed after the kubelet
+    /// stopped (armed with a managed runtime only; F-179): a cancel after the
+    /// drained stop must bring the server back.
+    #[must_use]
+    pub fn host_shutdown(&self) -> Option<&crate::host_shutdown::HostShutdownWatch> {
+        self.host_shutdown.as_ref()
+    }
+
+    /// Arms graceful node shutdown on a FAKE-runtime kubelet with a
+    /// caller-driven `source` (tests announce `PrepareForShutdown` through a
+    /// [`rk_kubelet::node_shutdown::ChannelShutdownSource`] instead of
+    /// logind). `None` for real runtimes (they arm logind at start), without
+    /// a kubelet, or when the configured grace period is zero.
+    #[must_use]
+    pub fn arm_fake_node_shutdown(
+        &self,
+        source: Box<dyn rk_kubelet::node_shutdown::ShutdownSource>,
+    ) -> Option<rk_kubelet::node_shutdown::NodeShutdownHandle> {
+        self.kubelet
+            .as_deref()
+            .and_then(|k| k.arm_fake_node_shutdown(source))
+    }
+
     /// [`Self::shutdown`] that also tears every pod's runtime state down
     /// (CNI `DEL`, sandbox removal; offline when the runtime is already
     /// gone) because the server-owned runtime is about to be stopped — e.g.
@@ -2114,8 +2374,12 @@ where
         };
 
         // 3. Stop the in-process DNS server (if enabled) and shared Service
-        //    informers, then add-ons (controller manager; rk-proxy + removal of
-        //    its owned nftables table), then scheduler and in-process controllers.
+        //    informers, then add-ons (controller manager, rk-proxy), then
+        //    scheduler and in-process controllers. RC16FC-07: rk-proxy's owned
+        //    nftables table is removed only when the pods go too
+        //    (`--stop-runtime-on-exit`, a dead anchor, a node shutdown); a
+        //    default stop leaves it serving the pods the detached runtime
+        //    keeps running, for the next start to re-adopt.
         #[cfg(unix)]
         if let Some(dns) = self.in_process_dns.take() {
             dns.shutdown().await;
@@ -2124,7 +2388,15 @@ where
         if let Some(handle) = self.shared_service_informers.take() {
             handle.shutdown_and_join().await;
         }
-        let addons_stopped = Box::pin(core::mem::take(&mut self.addons).stop()).await;
+        let on_stop = crate::addons::ProxyTableOnStop::for_stop(self.owns_runtime);
+        let held_proxy = self.addons.has_proxy();
+        let mut addons_stopped = Box::pin(core::mem::take(&mut self.addons).stop(on_stop)).await;
+        // R3-4: no run removed the table (bringup never started rk-proxy, or
+        // it was off): a stop taking the pods retires a kept one itself.
+        if on_stop == crate::addons::ProxyTableOnStop::Remove && !held_proxy {
+            addons_stopped =
+                addons_stopped.and(crate::addons::retire_after_terminal_stop(&self.data_dir));
+        }
         self.bg_shutdown.shutdown();
         for task in self.bg_tasks {
             let _joined = task.await;
@@ -2241,15 +2513,17 @@ async fn start_ha_control_plane(
         snapshot_store,
         bootstrap_gate,
         external: rbac_authz,
+        internal_controllers: controller_authz,
         internal_bootstrap: bootstrap_authz,
         node_graph,
-    } = match build_authorizer_full(
+    } = match build_authorizer_with_modes(
         store.clone(),
         config.node_name.clone(),
         Arc::clone(&rbac_syncer_healthy),
         Arc::clone(&bootstrap_reconciled),
         agent_join,
         config.csr_controller_config().is_some(),
+        config.effective_authorization_modes(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -2295,16 +2569,28 @@ async fn start_ha_control_plane(
     let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
     component_health.mark_etcd_running();
     let apf = Arc::new(ApfController::with_bootstrap(ApfConfig::default()));
+    let (ha_admission_cfg, _) = match config.resolved_admission_config() {
+        Ok(v) => v,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
     let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<ServerStore>>| {
         let this = this.clone();
         let health = Arc::clone(&component_health);
-        let mut external = new_pipeline(
+        let mut external = new_pipeline_with_admission(
             &store,
             service_alloc,
             audited_authz,
-            &config.psa_exemptions,
+            ha_admission_cfg.clone(),
             config.event_ttl,
         )
+        // F-157: the reserved worker settings, on the decoded create name.
+        .with_admission_plugin(Arc::new(NodeConfigCreateGuard))
+        // F-225: the legacy-token last-used stamp is the server's own write;
+        // upstream issues it through its audited loopback client.
+        .with_internal_write_audit(Arc::clone(&audit) as Arc<dyn rk_apiserver::InternalWriteAudit>)
         .with_auth_apis()
         .with_token_issuer(Arc::clone(&sa_issuer))
         .with_flowcontrol(Arc::clone(&apf))
@@ -2338,10 +2624,38 @@ async fn start_ha_control_plane(
         shutdown_store(store).await;
         return Err(err_server(format!("enable CRD conversion webhooks: {e}")));
     }
-    let loopback = AuditingLoopback::new(
+    let external_loopback = AuditingLoopback::new(
         LoopbackClient::new(Arc::clone(&pipeline)),
         Arc::clone(&audit),
     );
+    let loopback =
+        if config.effective_authorization_modes() == crate::config::DEFAULT_AUTHORIZATION_MODES {
+            external_loopback.clone()
+        } else {
+            // External `--authorization-mode` (e.g. `AlwaysDeny` or `RBAC,AlwaysAllow`)
+            // must not break or widen long-running in-process controllers: give them
+            // a dedicated Node+RBAC pipeline (no bootstrap phase gate) over the same store.
+            let ctrl_pipeline = Arc::new(
+                new_pipeline_with_admission(
+                    &store,
+                    service_alloc,
+                    AuditingAuthorizer::new(controller_authz, Arc::clone(&audit)),
+                    ha_admission_cfg.clone(),
+                    config.event_ttl,
+                )
+                .with_internal_write_audit(
+                    Arc::clone(&audit) as Arc<dyn rk_apiserver::InternalWriteAudit>
+                )
+                .with_rbac_snapshot_store(Arc::clone(&snapshot_store))
+                .with_admission_plugin(Arc::new(NodeConfigCreateGuard))
+                .with_auth_apis()
+                .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_crds()
+                .with_dynamic_resources()
+                .with_shared_runtime(pipeline.as_ref()),
+            );
+            AuditingLoopback::new(LoopbackClient::new(ctrl_pipeline), Arc::clone(&audit))
+        };
     let bootstrap_pipeline = Arc::new(new_pipeline(
         &store,
         service_alloc,
@@ -2421,16 +2735,14 @@ async fn start_ha_control_plane(
             return Err(e);
         }
     };
-    let authn_chain = match pki
-        .authenticator_chain_with_tokens(sa_issuer, bootstrap_tokens)
-        .map(|chain| chain.with_allow_anonymous(config.anonymous_auth))
-    {
-        Ok(c) => c,
-        Err(e) => {
-            shutdown_store(store).await;
-            return Err(e);
-        }
-    };
+    let (authn_chain, extra_client_cas) =
+        match pki.build_external_authn(&config, sa_issuer, bootstrap_tokens) {
+            Ok(pair) => pair,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
     let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
         Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
     let chain_authn = Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
@@ -2464,7 +2776,7 @@ async fn start_ha_control_plane(
     let api_https = match serve_https(
         api_listener,
         actual_addr,
-        pki.tls_config(),
+        pki.tls_config_with_extra_client_cas(&extra_client_cas),
         Arc::clone(&pipeline),
         Arc::clone(&authn),
         Arc::clone(&metrics_authz),
@@ -2488,7 +2800,7 @@ async fn start_ha_control_plane(
         Some((ml, maddr)) => match serve_https(
             ml,
             maddr,
-            pki.tls_config(),
+            pki.tls_config_with_extra_client_cas(&extra_client_cas),
             Arc::clone(&pipeline),
             Arc::clone(&authn),
             Arc::clone(&metrics_authz),
@@ -2529,11 +2841,11 @@ async fn start_ha_control_plane(
     let controllers_leading = Arc::new(AtomicBool::new(false));
     let scheduler_leading = Arc::new(AtomicBool::new(false));
 
-    let mut bg_tasks = vec![tokio::spawn(run_node_graph_feeder(
+    let mut bg_tasks = vec![crate::node_graph::spawn_ha_node_graph_feeder(
         store.clone(),
         node_graph,
         bg_shutdown.signal(),
-    ))];
+    )];
     if config.compaction.is_enabled() {
         bg_tasks.push(spawn_compactor(
             store.clone(),
@@ -2544,6 +2856,14 @@ async fn start_ha_control_plane(
     }
     bg_tasks.extend(crate::mvcc_stats::spawn_if_enabled(
         &store,
+        bg_shutdown.signal(),
+    ));
+    // HA voters run no kubelet: every Node is a remote source (F-173).
+    bg_tasks.extend(spawn_metrics_node_sources(
+        metrics_api.as_ref(),
+        &pipeline,
+        None,
+        &pki,
         bg_shutdown.signal(),
     ));
     if config.enable_aggregation {
@@ -2589,7 +2909,7 @@ async fn start_ha_control_plane(
         pki,
         store,
         pipeline,
-        loopback,
+        loopback: external_loopback,
         audit,
         compaction_metrics,
         rbac_syncer_healthy,
@@ -2603,6 +2923,8 @@ async fn start_ha_control_plane(
         kubelet: None,
         kubelet_endpoint: None,
         owns_runtime,
+        node_shutdown: None,
+        host_shutdown: None,
         bg_shutdown,
         bg_tasks,
         addons: Addons::none(),
@@ -2892,14 +3214,21 @@ fn open_storage_inner(
 
 /// `key=value` detail of the `storage wal_opened` log line: the WAL filesystem, the
 /// durability mode in force and whether the start-up probe chose it (`source=probe`, with
-/// each probed mode's single-writer p50/p99 in microseconds) or it was fixed by
-/// `--wal-fdatasync` (`source=fixed`), plus NOCOW state and what recovery replayed.
+/// each probed mode's single-writer p50/p99 in microseconds), the pick persisted for this
+/// storage identity was reused after this start's coherency check passed (`source=cache`,
+/// `cache=hit`), or it was fixed by `--wal-fdatasync` (`source=fixed`); on a probe, why the
+/// cache was not used (`cache=miss:<reason>`) and whether the new pick was persisted; plus
+/// NOCOW state and what recovery replayed.
 fn wal_open_detail(report: &OpenReport) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(256);
     if let Some(ws) = &report.wal_store {
         let mode = ws.mode.map_or("none", SyncMode::label);
-        let source = if ws.probe.is_some() { "probe" } else { "fixed" };
+        let source = match (&ws.probe, ws.cache) {
+            (Some(_), _) => "probe",
+            (None, CacheOutcome::Hit { .. }) => "cache",
+            (None, _) => "fixed",
+        };
         let _ignored = write!(
             out,
             "fs={} mode={mode} source={source} nocow={} segments_nocow={} created_slots={} ",
@@ -2933,6 +3262,7 @@ fn wal_open_detail(report: &OpenReport) -> String {
             }
             out.push(' ');
         }
+        wal_cache_detail(&mut out, ws.cache, ws.cache_write);
     }
     let checkpoint = report
         .checkpoint_index
@@ -2943,6 +3273,43 @@ fn wal_open_detail(report: &OpenReport) -> String {
         report.replayed_entries, report.last_replayed_index, report.term
     );
     out
+}
+
+/// `cache=…` fields of [`wal_open_detail`] (nothing when the cache was not consulted).
+fn wal_cache_detail(out: &mut String, cache: CacheOutcome, write: CacheWrite) {
+    use std::fmt::Write as _;
+    let _ignored = match cache {
+        CacheOutcome::NotUsed => return,
+        CacheOutcome::Hit {
+            cached_p50,
+            check_p50,
+        } => write!(
+            out,
+            "cache=hit cached_p50_us={} check_p50_us={} ",
+            cached_p50 / 1_000,
+            check_p50 / 1_000
+        ),
+        CacheOutcome::Miss(miss) => {
+            let _ignored = write!(out, "cache=miss:{}", miss.label());
+            let _ignored = match miss {
+                CacheMiss::Stale(field) => write!(out, ":{}", field.label()),
+                CacheMiss::Unreadable(errno) => write!(out, "(errno={errno})"),
+                CacheMiss::CheckFailed(CheckFailure::OpenRejected(errno)) => {
+                    write!(out, ":open_rejected(errno={errno})")
+                }
+                CacheMiss::CheckFailed(CheckFailure::WriteRejected(errno)) => {
+                    write!(out, ":write_rejected(errno={errno})")
+                }
+                CacheMiss::CheckFailed(CheckFailure::VerifyFailed) => write!(out, ":verify_failed"),
+                CacheMiss::Absent | CacheMiss::Corrupt | CacheMiss::Refresh => Ok(()),
+            };
+            match write {
+                CacheWrite::Stored => write!(out, " cache_write=stored "),
+                CacheWrite::Failed(errno) => write!(out, " cache_write=failed(errno={errno}) "),
+                CacheWrite::NotAttempted => write!(out, " "),
+            }
+        }
+    };
 }
 
 async fn cleanup_listeners<S>(api_https: HttpsHandle, metrics_https: Option<HttpsHandle>, store: S)
@@ -3282,15 +3649,16 @@ where
 }
 
 /// Spawns the node controller until its initial abandoned-node
-/// reconciliation succeeds (`true`), retrying with cancellable bounded
-/// backoff; `false` once `cancel` fires. Every spawned task joins `tasks`.
+/// reconciliation succeeds (`Some`: the running controller's node IPAM,
+/// which the local claim must come from), retrying with cancellable bounded
+/// backoff; `None` once `cancel` fires. Every spawned task joins `tasks`.
 async fn reconcile_nodes_with_retry<S>(
     config: &ServerConfig,
     loopback: &AuditingLoopback<S>,
     bg_signal: &ShutdownSignal,
     cancel: &mut ShutdownSignal,
     tasks: &mut Vec<JoinHandle<()>>,
-) -> bool
+) -> Option<SharedIpam>
 where
     S: ControlPlaneStore + 'static,
     S::Watch: 'static,
@@ -3298,22 +3666,23 @@ where
     let mut backoff = DEGRADED_RETRY_INITIAL;
     loop {
         let (node_init_tx, node_init_rx) = oneshot::channel();
+        let ipam = SharedIpam::for_config(config);
         tasks.push(spawn_node_controller(
             config,
             loopback,
-            SharedIpam::for_config(config),
+            ipam.clone(),
             node_init_tx,
             bg_signal,
         ));
         let node_ok = tokio::select! {
-            () = cancel.cancelled() => return false,
+            () = cancel.cancelled() => return None,
             res = node_init_rx => matches!(res, Ok(true)),
         };
         if node_ok {
-            return true;
+            return Some(ipam);
         }
         if !backoff_or_cancel(cancel, &mut backoff).await {
-            return false;
+            return None;
         }
     }
 }
@@ -3353,6 +3722,7 @@ async fn degraded_bringup<S>(
     root_ca_pem: String,
     hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
     kubelet: Option<Arc<KubeletInstance<S>>>,
+    add_gate: Option<CniAddGate>,
     pipeline: Arc<ApiPipeline<S>>,
     component_health: Arc<ComponentHealthTracker>,
     rbac_ready_rx: oneshot::Receiver<bool>,
@@ -3386,12 +3756,17 @@ where
         let Some(outcome) = Box::pin(deferred.run(&config, &mut cancel)).await else {
             return BringupOutput::empty(tasks, Addons::none());
         };
-        if let Some(pending) = outcome.pending_kubernetes_slice {
-            let slice_loopback = kubernetes_slice_reconciler_loopback(&loopback, &deferred.audit);
+        if outcome.needs_slice_follow_up() {
+            let slice_loopback =
+                kubernetes_slice_reconciler_loopback_shared(&loopback, &deferred.audit);
+            // F-252: per-port slice clean-up retry (see the healthy path).
+            let cleanup_loopback =
+                kubernetes_service_endpoints_loopback_shared(&loopback, &deferred.audit);
             tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
                 deferred.store.clone(),
                 slice_loopback,
-                pending,
+                cleanup_loopback,
+                outcome.pending_kubernetes_slice,
                 bg_signal.clone(),
             )));
         }
@@ -3411,12 +3786,17 @@ where
     // Stage 2: controllers + initial abandoned-node reconciliation (BEFORE the scheduler).
     tasks.push(spawn_sa_controller(&config, &loopback, &bg_signal));
     tasks.push(spawn_dra_controllers(&loopback, &bg_signal));
-    if (!config.disable_agent || config.agent_join.is_some())
-        && !reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks)
-            .await
-    {
-        return BringupOutput::empty(tasks, Addons::none());
-    }
+    let node_ipam = if !config.disable_agent || config.agent_join.is_some() {
+        let Some(ipam) =
+            reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks)
+                .await
+        else {
+            return BringupOutput::empty(tasks, Addons::none());
+        };
+        Some(ipam)
+    } else {
+        None
+    };
     let sched_sig = bg_signal.clone();
     let sched_alive = component_health.start_scheduler();
     let sched_node = config.node_name.clone();
@@ -3437,7 +3817,7 @@ where
     // Stage 3: shared add-ons (controller manager + rk-proxy initial sync),
     // retried with backoff; a failed attempt stops whatever it started.
     let mut backoff = DEGRADED_RETRY_INITIAL;
-    let addons = loop {
+    let mut addons = loop {
         let deadline = tokio::time::Instant::now() + config.startup_timeout;
         match Box::pin(Addons::start(
             &config,
@@ -3529,6 +3909,29 @@ where
             in_process_dns,
         };
     };
+    // F-158: the same ownership check and network watcher as healthy
+    // startup, BEFORE the kubelet starts (its ADDs stay gated until the
+    // watcher's first authoritative pass); a withheld claim is retried.
+    match (node_ipam, add_gate) {
+        (Some(ipam), Some(gate)) => {
+            let claim = degraded_local_claim(&config, &ipam);
+            tasks.push(tokio::spawn(Box::pin(run_embedded_network_reclaiming(
+                config.clone(),
+                loopback.clone(),
+                ipam,
+                claim,
+                gate,
+                bg_signal.clone(),
+            ))));
+        }
+        (_, gate) => tasks.extend(spawn_embedded_network(
+            &config, &loopback, None, gate, &bg_signal,
+        )),
+    }
+    addons.report_netpol_degraded(&config.node_name, kubelet.health());
+    #[cfg(target_os = "linux")]
+    addons.track_lb_speaker(kubelet.lease());
+    addons.hold_pod_network_until_netpol_verified(&config.node_name, kubelet.health());
     let mut backoff = DEGRADED_RETRY_INITIAL;
     let mut logged_kubelet_err = false;
     loop {
@@ -3921,6 +4324,19 @@ where
     if *psa != PodSecurityExemptions::default() {
         admission = admission.with_pod_security_exemptions(psa.clone());
     }
+    new_pipeline_with_admission(store, service_alloc, authz, admission, event_ttl)
+}
+
+fn new_pipeline_with_admission<S>(
+    store: &S,
+    service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
+    authz: impl rk_apiserver::Authorizer + 'static,
+    admission: AdmissionConfig,
+    event_ttl: Duration,
+) -> ApiPipeline<S>
+where
+    S: KvStore + Clone,
+{
     ApiPipeline::new(store.clone())
         .with_config(PipelineConfig {
             elide_noop_updates: true,
@@ -3962,6 +4378,38 @@ fn record_storage_commit(
         .observe_request(op, gr.group, gr.resource, latency);
 }
 
+/// F-173: keeps the built-in `metrics.k8s.io` covering every Node
+/// ([`crate::node_metrics::remote`]); `local` is this server's own node,
+/// `None` on an HA voter. Without the API, or when the kubelet scrape
+/// client cannot be built (logged), only `local` is served.
+fn spawn_metrics_node_sources<S: KvStore + 'static>(
+    api: Option<&Arc<rk_metrics_api::MetricsApi>>,
+    pipeline: &Arc<ApiPipeline<S>>,
+    local: Option<Arc<dyn rk_metrics_api::MetricsSource>>,
+    pki: &ClusterPki,
+    signal: ShutdownSignal,
+) -> Option<JoinHandle<()>> {
+    use crate::node_metrics::remote::{kubelet_scrape_tls, spawn_node_sources};
+    let api = api?;
+    match kubelet_scrape_tls(pki) {
+        Ok(tls) => Some(spawn_node_sources(
+            Arc::clone(api),
+            Arc::downgrade(pipeline),
+            local,
+            tls,
+            signal,
+        )),
+        Err(e) => {
+            log::warn(
+                "metrics-api",
+                "remote nodes disabled",
+                format!("kubelet scrape client: {e}; serving the local node only"),
+            );
+            None
+        }
+    }
+}
+
 /// The local node's `metrics.k8s.io` source: cgroup v2 usage under
 /// `rustkube-rt`'s cgroup parent ([`crate::node_metrics::usage_mode`]: the
 /// managed runtime's owned subtree with `--spawn-runtime`, an external
@@ -3986,7 +4434,7 @@ fn local_node_metrics_source<S: KvStore + 'static>(
 /// on `discovery.k8s.io/endpointslices` `default/kubernetes`) and never
 /// exposed to HTTPS or [`ServerHandle`]. Shares the main [`ApiPipeline`]'s
 /// catalog, admission chain, and allocators via `with_authorizer_override`.
-pub(crate) fn kubernetes_slice_reconciler_loopback<S>(
+pub(crate) fn kubernetes_slice_reconciler_loopback_shared<S>(
     loopback: &AuditingLoopback<S>,
     audit: &Arc<AuditSink>,
 ) -> AuditingLoopback<S>
@@ -4003,6 +4451,28 @@ where
             )),
         Arc::clone(audit),
     )
+}
+
+/// Standalone store-backed variant used by unit tests in `apiserver_leases`
+/// that construct a reconciler without a full `SingleNodeServer`.
+#[cfg(test)]
+pub(crate) fn kubernetes_slice_reconciler_loopback<S>(
+    store: &S,
+    audit: &Arc<AuditSink>,
+) -> AuditingLoopback<S>
+where
+    S: KvStore + Clone + 'static,
+    S::Watch: 'static,
+{
+    let pipeline = Arc::new(new_pipeline(
+        store,
+        rk_apiserver::alloc::ServiceAllocConfig::default(),
+        AuditingAuthorizer::new(KubernetesSliceReconcilerAuthorizer, Arc::clone(audit)),
+        &PodSecurityExemptions::default(),
+        crate::config::DEFAULT_EVENT_TTL,
+    ));
+    pipeline.mark_not_ready();
+    AuditingLoopback::new(LoopbackClient::new(pipeline), Arc::clone(audit))
 }
 
 /// Private internal `Loopback` handed solely to
@@ -4036,7 +4506,7 @@ where
 /// to HTTPS or [`ServerHandle`] (callers additionally wrap it in a Lease-term
 /// fence). Shares the main [`ApiPipeline`]'s catalog, admission chain, and
 /// service allocators.
-pub(crate) fn kubernetes_service_endpoints_loopback<S>(
+pub(crate) fn kubernetes_service_endpoints_loopback_shared<S>(
     loopback: &AuditingLoopback<S>,
     audit: &Arc<AuditSink>,
 ) -> AuditingLoopback<S>
@@ -4053,6 +4523,30 @@ where
             )),
         Arc::clone(audit),
     )
+}
+
+/// Standalone store-backed variant used by unit tests in `apiserver_leases`
+/// that construct a reconciler without a full `SingleNodeServer`.
+#[cfg(test)]
+pub(crate) fn kubernetes_service_endpoints_loopback<S>(
+    store: &S,
+    service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
+    audit: &Arc<AuditSink>,
+    event_ttl: Duration,
+) -> AuditingLoopback<S>
+where
+    S: KvStore + Clone + 'static,
+    S::Watch: 'static,
+{
+    let pipeline = Arc::new(new_pipeline(
+        store,
+        service_alloc,
+        AuditingAuthorizer::new(KubernetesServiceEndpointsAuthorizer, Arc::clone(audit)),
+        &PodSecurityExemptions::default(),
+        event_ttl,
+    ));
+    pipeline.mark_not_ready();
+    AuditingLoopback::new(LoopbackClient::new(pipeline), Arc::clone(audit))
 }
 
 /// Private internal `Loopback` for the HA controller-manager term's CoreDNS
@@ -4094,10 +4588,42 @@ where
     let _joined = ctl.await;
 }
 
+/// Runs the legacy ServiceAccount token tracking controller (upstream
+/// `start-legacy-token-tracking-controller`:
+/// [`ApiPipeline::run_legacy_token_tracking`] creates
+/// `kube-system/kube-apiserver-legacy-service-account-token-tracking` when
+/// absent, retrying in the background) until `shutdown`. Startup never
+/// waits for it.
+pub(crate) async fn run_legacy_token_tracking_controller<S>(
+    pipeline: Arc<ApiPipeline<S>>,
+    mut shutdown: ShutdownSignal,
+) where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(None);
+    let ctl = tokio::spawn(pipeline.run_legacy_token_tracking(stop_rx));
+    shutdown.cancelled().await;
+    stop_tx.send_replace(Some(tokio::time::Instant::now()));
+    let _joined = ctl.await;
+}
+
 /// Bound on the graceful Raft leadership handoff of a stopping HA leader (a
 /// caught-up target takes over in about one round trip; a transfer the target
 /// never completes is abandoned by the leader after two election timeouts).
 pub(crate) const HA_STEP_DOWN_TIMEOUT: Duration = Duration::from_secs(3);
+// F-181 (Savant S-23): after a graceful node shutdown drained the pods, the
+// server steps down as HA leader and stops the managed runtime before it
+// releases the logind lock; those bounds must fit the kubelet's reserve for
+// them, or logind's `InhibitDelayMaxSec` expires mid-stop. (Moved here from
+// managed_rt when it became its own crate.)
+#[cfg(target_os = "linux")]
+const _: () = assert!(
+    HA_STEP_DOWN_TIMEOUT.as_secs()
+        + crate::managed_rt::STOP_GRACE.as_secs()
+        + crate::managed_rt::KILL_CONFIRM.as_secs()
+        <= rk_kubelet::logind::RUNTIME_STOP_ALLOWANCE.as_secs()
+);
 
 /// Graceful stop of an HA voter: if it is the Raft leader, transfers leadership
 /// to the reachable voter with the highest match index and waits (bounded) for
@@ -4392,6 +4918,10 @@ where
         let r = v.resources.iter().find(|r| r.resource == gvr.resource)?;
         Some(r.subresources.iter().any(|s| s.name == "scale"))
     }));
+    // The tokens controller signs legacy Secret tokens with the server's
+    // own ServiceAccount key (skipped without one).
+    let sa_token_issuer = pipeline.token_issuer().cloned();
+    let vap_schema = crate::vap_schema::policy_schema_source(&pipeline);
     let last_snapshot = Arc::new(std::sync::Mutex::new(None));
     registry.set_conditional_discovery_source(Arc::new(move || {
         let pipeline = Arc::clone(&pipeline);
@@ -4427,6 +4957,31 @@ where
                 RequestContext::new(crate::authz::storage_version_migrator_controller_identity())
                     .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
             ),
+            // Upstream's `ephemeral-volume-controller` identity (V15 grant).
+            (
+                ControllerName::EphemeralVolume,
+                RequestContext::new(crate::authz::ephemeral_volume_controller_identity())
+                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            ),
+            // Upstream's `clusterrole-aggregation-controller` identity (V16 grant).
+            (
+                ControllerName::ClusterRoleAggregation,
+                RequestContext::new(crate::authz::clusterrole_aggregation_controller_identity())
+                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            ),
+            // `service-lb-controller` (V18 grant).
+            (
+                ControllerName::ServiceLb,
+                RequestContext::new(crate::authz::service_lb_controller_identity())
+                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            ),
+            // Upstream's `validatingadmissionpolicy-status-controller`
+            // identity (V19 grant).
+            (
+                ControllerName::ValidatingAdmissionPolicyStatus,
+                RequestContext::new(crate::authz::vap_status_controller_identity())
+                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            ),
         ],
         registry,
         // Match upstream `kube-controller-manager` default `GCIgnoredResources`
@@ -4437,6 +4992,10 @@ where
         gc_ignored_resources: rk_controller_manager::default_ignored_resources(),
         node_lifecycle: node_lifecycle_config(config),
         hpa_metrics,
+        sa_token_issuer,
+        service_lb: crate::lb::controller_config(config)?,
+        // RC16FB-03-A: policies are type checked against the served schemas.
+        vap_schema: Some(vap_schema),
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)
@@ -4479,6 +5038,11 @@ fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> Kub
     }
     kcfg.root_dir = config.data_dir.join("kubelet");
     kcfg.log_root = config.data_dir.join("logs");
+    // `--lb-mode=l2`: the lease is the liveness signal layer-2 failover
+    // waits on, so it renews faster than the 10 s default.
+    if let Some(every) = config.lb.lease_renew_interval() {
+        kcfg.lease_renew_interval = kcfg.lease_renew_interval.min(every);
+    }
     let mut resources = rk_kubelet::allocation::detect_host_resources(
         &config.data_dir,
         config.rt_pod_cgroup_parent.as_deref(),
@@ -4491,6 +5055,7 @@ fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> Kub
     kcfg.kubernetes_service_host = Some(config.kubernetes_service_ip().to_string());
     kcfg.kubernetes_service_port = Some(443);
     kcfg.eviction = config.eviction.clone();
+    kcfg.node_shutdown = config.node_shutdown.clone();
     kcfg
 }
 
@@ -4583,7 +5148,24 @@ fn install_eviction_provider(
     eviction.set_provider(Arc::new(provider));
 }
 
+/// Pre-creates the standard kubelet subdirectories (`pods`, `plugins`,
+/// `plugins_registry`) beneath `root_dir`, matching upstream kubelet
+/// `setupDataDirs` (`pkg/kubelet/kubelet.go`).
+///
+/// CSI driver pods (`csi-hostpath`, CSI mock driver, `node-driver-registrar`)
+/// mount these hostPaths with `type: Directory`, which fails pod creation if
+/// absent. Idempotent: existing directories, mounts, and files are untouched.
+fn ensure_kubelet_dirs(root_dir: &Path) -> Result<(), ServerError> {
+    for sub in ["pods", "plugins", "plugins_registry"] {
+        let dir = root_dir.join(sub);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| err_kubelet(format!("create kubelet directory {}: {e}", dir.display())))?;
+    }
+    Ok(())
+}
+
 /// Builds the `RuntimeMode::Rt` kubelet and its HTTPS endpoint.
+#[allow(clippy::too_many_arguments)]
 fn build_rt_kubelet<S>(
     config: &ServerConfig,
     socket: &Path,
@@ -4592,18 +5174,24 @@ fn build_rt_kubelet<S>(
     endpoint: KubeletEndpointSetup,
     local_csi: &LocalCsi,
     clock: Arc<SystemClock>,
+    add_gate: Option<&CniAddGate>,
 ) -> Result<(KubeletInstance<S>, KubeletEndpoint), ServerError>
 where
     S: ControlPlaneStore,
     S::Watch: 'static,
 {
     let log_root = kcfg.log_root.clone();
+    ensure_kubelet_dirs(&kcfg.root_dir)?;
     // Allocations, actuated resources and user-namespace ranges
     // survive a kubelet restart (containers keep running under rt).
     let checkpoints =
         rk_kubelet::checkpoint::CheckpointDir::open(&kcfg.root_dir.join("checkpoints"))
             .map_err(|e| err_kubelet(format!("open kubelet checkpoint directory: {e}")))?;
     kcfg.checkpoints = Some(Arc::new(checkpoints));
+    kcfg.device_plugins = config
+        .device_plugin_dir
+        .clone()
+        .map(rk_kubelet::devices::DevicePluginsHandle::serve_dir);
     let run_dir = socket
         .parent()
         .map_or_else(|| PathBuf::from(DEFAULT_RUN_DIR), Path::to_path_buf);
@@ -4633,10 +5221,7 @@ where
     if config.managed_runtime.is_none() {
         let _ = runtime.probe_capabilities();
     }
-    let registry = RegistryConfig {
-        insecure_registries: config.insecure_registries.clone(),
-        ..RegistryConfig::default()
-    };
+    let registry = config.registry_config()?;
     let images = Arc::new(
         OciImageService::new(config.data_dir.join("images"), registry)
             .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
@@ -4655,7 +5240,12 @@ where
         crate::default_cni::plan(config),
         crate::default_cni::Plan::Write(_)
     ) {
-        let masq = crate::pod_masq::ensure(&[config.pod_cidr]);
+        let overlay = &config.pod_overlay;
+        let overlay_device = overlay
+            .backend
+            .uses_overlay()
+            .then_some(overlay.vxlan.device.as_str());
+        let masq = crate::pod_masq::ensure(&[config.pod_cidr], overlay_device);
         // Same-node pod -> pod is forwarded: a Docker/ufw FORWARD DROP would eat it.
         crate::forward_accept::ensure_logged(&[config.pod_cidr]);
         masq
@@ -4675,7 +5265,11 @@ where
         state_dir: config.data_dir.join("cni"),
         ..CniRuntimeConfig::default()
     };
-    let network = Arc::new(CniNetwork::new(CniRuntime::new(cni_cfg)));
+    let mut network = CniNetwork::new(CniRuntime::new(cni_cfg));
+    if let Some(gate) = add_gate {
+        network = network.with_add_gate(gate.clone());
+    }
+    let network = Arc::new(network);
     let deps = Deps::<NodeKubeletEnv<S::RuntimeClient>> {
         client: Arc::new(S::wrap_runtime_client(loopback)),
         runtime: Arc::new(NodePodRuntime::Rt(Arc::clone(&runtime))),
@@ -4781,6 +5375,196 @@ where
     })
 }
 
+/// F-158: the embedded kubelet's CNI `ADD` gate: `Some` (closed until the
+/// embedded network watcher's first authoritative pass) exactly when this
+/// server owns the default conflist ([`crate::default_cni::Plan::Write`]),
+/// which is also exactly when [`spawn_embedded_network`] runs the watcher.
+fn embedded_add_gate(config: &ServerConfig) -> Option<CniAddGate> {
+    matches!(
+        crate::default_cni::plan(config),
+        crate::default_cni::Plan::Write(_)
+    )
+    .then(CniAddGate::closed)
+}
+
+/// The embedded node's default pod network watcher (both bring-up paths):
+/// keeps the pod egress masquerade and, with joined workers, routes their
+/// podCIDRs via their InternalIPs (`crate::node_network`). F-158: every
+/// pass quiesces new allocations unless the range is exactly `claim` (the
+/// ownership-checked startup claim; `None`: withheld) and drives `add_gate`.
+fn spawn_embedded_network<S>(
+    config: &ServerConfig,
+    loopback: &AuditingLoopback<S>,
+    claim: Option<&str>,
+    add_gate: Option<CniAddGate>,
+    signal: &ShutdownSignal,
+) -> Option<JoinHandle<()>>
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
+    let gate = add_gate?;
+    let cfg = crate::node_network::embedded_config(config, claim).with_add_gate(gate);
+    Some(tokio::spawn(Box::pin(crate::node_network::run(
+        S::wrap_runtime_client(loopback.clone()),
+        cfg,
+        signal.clone(),
+    ))))
+}
+
+/// F-158: the degraded bring-up's local claim, through the same ownership
+/// check as healthy startup ([`quiesce_invalid_local_claim`]) but never
+/// fatal (startup already returned): no free block, an invalid claim or a
+/// failed quiesce are logged and withhold the claim (`None`): the watcher
+/// keeps quiescing with `ADD` gated while [`run_embedded_network_reclaiming`]
+/// retries.
+fn degraded_local_claim(config: &ServerConfig, ipam: &SharedIpam) -> Option<String> {
+    let claim = ipam.allocate(&config.node_name);
+    if claim.is_none() {
+        log::error(
+            "node-ipam",
+            "pod_cidr_exhausted",
+            format!(
+                "node={} pod_cidr={} (no free /{} block: new pods stay withheld)",
+                log::quote_value(&config.node_name),
+                config.pod_cidr,
+                ipam.with(|a| a.policy().mask)
+            ),
+        );
+        return None;
+    }
+    match quiesce_invalid_local_claim(config, ipam, claim.as_deref()) {
+        Ok(false) => claim,
+        // Already logged (`pod_cidr_quiesced`, with the removal error).
+        Ok(true) | Err(_) => None,
+    }
+}
+
+/// First and longest wait between two degraded-path claim retries
+/// ([`retry_local_claim`]).
+const CLAIM_RETRY_INITIAL: Duration = Duration::from_secs(1);
+const CLAIM_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// F-158 (P3 liveness): retries `try_claim` (the degraded path's
+/// [`degraded_local_claim`]) with bounded exponential backoff until it
+/// yields a validated claim (`Some`) or `signal` fires (`None`).
+async fn retry_local_claim(
+    signal: &mut ShutdownSignal,
+    mut try_claim: impl FnMut() -> Option<String>,
+) -> Option<String> {
+    let mut backoff = CLAIM_RETRY_INITIAL;
+    loop {
+        let wait = backoff;
+        backoff = (wait * 2).min(CLAIM_RETRY_MAX);
+        tokio::select! {
+            () = signal.cancelled() => return None,
+            () = tokio::time::sleep(wait) => {}
+        }
+        if let Some(claim) = try_claim() {
+            return Some(claim);
+        }
+    }
+}
+
+/// The degraded bring-up's embedded network watcher (F-158). While the
+/// claim is withheld (`claim == None`: no free block, an invalid claim or
+/// a failed quiesce), a withheld-pinned watcher keeps quiescing with
+/// `ADD` closed and the claim is retried ([`retry_local_claim`]) through
+/// the same ownership check; once one validates, that watcher stops and
+/// one pinned to the claim runs until `signal`, opening `ADD` only on an
+/// authoritative pass ([`crate::node_network::admits_add`]). A transient
+/// failure therefore never leaves the node `NotReady` until a restart.
+async fn run_embedded_network_reclaiming<S>(
+    config: ServerConfig,
+    loopback: AuditingLoopback<S>,
+    ipam: SharedIpam,
+    claim: Option<String>,
+    gate: CniAddGate,
+    mut signal: ShutdownSignal,
+) where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
+    let claim = match claim {
+        Some(claim) => claim,
+        None => {
+            let withheld_ctl = ShutdownController::new();
+            let withheld = tokio::spawn(Box::pin(crate::node_network::run(
+                S::wrap_runtime_client(loopback.clone()),
+                crate::node_network::embedded_config(&config, None).with_add_gate(gate.clone()),
+                withheld_ctl.signal(),
+            )));
+            let claim =
+                retry_local_claim(&mut signal, || degraded_local_claim(&config, &ipam)).await;
+            withheld_ctl.shutdown();
+            let _joined = withheld.await;
+            let Some(claim) = claim else {
+                return;
+            };
+            log::info(
+                "node-ipam",
+                "pod_cidr_reclaimed",
+                format!(
+                    "node={} claim={}",
+                    log::quote_value(&config.node_name),
+                    log::quote_value(&claim)
+                ),
+            );
+            claim
+        }
+    };
+    let cfg = crate::node_network::embedded_config(&config, Some(&claim)).with_add_gate(gate);
+    Box::pin(crate::node_network::run(
+        S::wrap_runtime_client(loopback),
+        cfg,
+        signal,
+    ))
+    .await;
+}
+
+/// F-141: the claim the local default CNI config may hand out addresses
+/// from. A claim outside the cluster pod CIDR or overlapping another
+/// Node's is withheld (`Ok(true)`: the caller passes no claim to the
+/// kubelet) and our persisted default config removed, so no new pod gets
+/// an address from it (running pods keep theirs).
+///
+/// # Errors
+/// F-158: the removal failed (fail closed: startup must not go on with a
+/// stale config still handing out the invalid range).
+fn quiesce_invalid_local_claim(
+    config: &ServerConfig,
+    ipam: &SharedIpam,
+    claim: Option<&str>,
+) -> Result<bool, ServerError> {
+    let Some(why) = ipam.with(|a| a.claim_problem(&config.node_name)) else {
+        return Ok(false);
+    };
+    let removed = crate::default_cni::remove_owned(&crate::default_cni::conf_dir(&config.data_dir));
+    log::error(
+        "node-ipam",
+        "pod_cidr_quiesced",
+        format!(
+            "node={} claim={} reason={} default_cni_removed={}",
+            log::quote_value(&config.node_name),
+            log::quote_value(claim.unwrap_or("")),
+            log::quote_value(&why),
+            log::quote_value(&format!("{removed:?}")),
+        ),
+    );
+    removed.map(|_removed| true)
+}
+
+/// The `/configz` runtime facts of `mode`.
+fn configz_runtime(mode: &RuntimeMode) -> crate::kubelet_configz::ConfigzRuntime<'_> {
+    use crate::kubelet_configz::ConfigzRuntime;
+    match mode {
+        RuntimeMode::Rt { .. } => ConfigzRuntime::Native,
+        RuntimeMode::Fake => ConfigzRuntime::Fake,
+        #[cfg(feature = "cri")]
+        RuntimeMode::Cri { socket, .. } => ConfigzRuntime::Cri { socket },
+    }
+}
+
 /// Builds the kubelet and starts its HTTPS endpoint (streams reach the same
 /// runtime the kubelet drives).
 /// `pod_cidr`: the local Node's claimed `spec.podCIDR` (registered by the
@@ -4792,6 +5576,7 @@ fn build_kubelet<S>(
     local_csi: &LocalCsi,
     pod_cidr: Option<&str>,
     service_informer: Option<SharedIndexInformer<ServiceObj>>,
+    add_gate: Option<&CniAddGate>,
 ) -> Result<(KubeletInstance<S>, KubeletEndpoint), ServerError>
 where
     S: ControlPlaneStore,
@@ -4799,6 +5584,15 @@ where
 {
     let mut kcfg = build_kubelet_config(config, endpoint.port());
     kcfg.pod_cidr = pod_cidr.map(str::to_owned);
+    let endpoint = endpoint.with_configz(crate::kubelet_configz::render(
+        &kcfg,
+        &crate::kubelet_configz::ConfigzServing {
+            address: config.node_ip,
+            runtime: configz_runtime(&config.runtime),
+            // The cluster chain: client certificates and bound SA tokens.
+            bearer_tokens: true,
+        },
+    ));
     let log_root = kcfg.log_root.clone();
     let clock = Arc::new(SystemClock);
 
@@ -4844,8 +5638,9 @@ where
             ))
         }
         RuntimeMode::Rt { socket } => {
-            let (instance, ep) =
-                build_rt_kubelet(config, socket, kcfg, loopback, endpoint, local_csi, clock)?;
+            let (instance, ep) = build_rt_kubelet(
+                config, socket, kcfg, loopback, endpoint, local_csi, clock, add_gate,
+            )?;
             if let Some(inf) = service_informer {
                 instance.kubelet.set_service_informer(inf);
             }
@@ -4856,14 +5651,12 @@ where
             socket,
             staging_root,
         } => {
+            ensure_kubelet_dirs(&kcfg.root_dir)?;
             // Opt-in CRI backend: every pod's non-private volumes pass the
             // `CriPodRuntime` staging gate (runtime-view inode proof) before
             // `CreateContainer`.
             let runtime = Arc::new(crate::cri::connect_runtime(socket, staging_root, &kcfg)?);
-            let registry = RegistryConfig {
-                insecure_registries: config.insecure_registries.clone(),
-                ..RegistryConfig::default()
-            };
+            let registry = config.registry_config()?;
             let images = Arc::new(
                 OciImageService::new(config.data_dir.join("images"), registry)
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
@@ -5126,6 +5919,95 @@ mod node_resource_tests {
         assert!(alloc.add_pod(&make_pod("fits", "3500m")).is_ok());
         assert!(alloc.add_pod(&make_pod("too-big", "100m")).is_err());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rt_kubelet_startup_precreates_kubelet_csi_dirs_idempotently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let make_cfg = || {
+            let mut cfg = ServerConfig::for_tests(dir.path());
+            cfg.storage = StorageMode::Ephemeral;
+            cfg.metrics_bind_addr = None;
+            cfg.coredns = false;
+            cfg.enable_metrics_api = false;
+            cfg.enable_aggregation = false;
+            cfg.local_csi = false;
+            cfg.device_plugin_dir = None;
+            cfg.k3s_storage_root = dir.path().join("no-k3s");
+            cfg.runtime = RuntimeMode::Rt {
+                socket: dir.path().join("missing-rt.sock"),
+            };
+            cfg.startup_timeout = Duration::from_millis(200);
+            cfg
+        };
+
+        // First boot on a fresh data dir: `build_rt_kubelet` runs before the
+        // readiness wait times out on the absent runtime socket.
+        let err = SingleNodeServer::start(make_cfg())
+            .await
+            .expect_err("absent runtime socket should time out waiting for Ready");
+        assert_eq!(
+            err.kind(),
+            crate::ErrorKind::Kubelet,
+            "expected Kubelet readiness timeout after build_rt_kubelet, got {err}"
+        );
+        assert!(
+            err.message().contains("timed out"),
+            "expected readiness timeout message, got: {}",
+            err.message()
+        );
+
+        let kubelet_root = dir.path().join("kubelet");
+        assert!(kubelet_root.join("checkpoints").is_dir());
+        for sub in ["pods", "plugins", "plugins_registry"] {
+            assert!(
+                kubelet_root.join(sub).is_dir(),
+                "Rt kubelet startup must pre-create kubelet/{sub} for CSI hostPath type: Directory mounts"
+            );
+        }
+
+        // Restart over existing data: pre-existing volume and plugin files must
+        // survive startup completely untouched.
+        let sentinels = [
+            (
+                kubelet_root.join("pods/existing-pod/volumes/marker"),
+                b"pod-vol-data".as_slice(),
+            ),
+            (
+                kubelet_root.join("plugins/existing-driver/marker"),
+                b"plugin-data".as_slice(),
+            ),
+            (
+                kubelet_root.join("plugins_registry/marker"),
+                b"registry-data".as_slice(),
+            ),
+        ];
+        for (path, bytes) in &sentinels {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, bytes).expect("write sentinel");
+        }
+
+        let err2 = SingleNodeServer::start(make_cfg())
+            .await
+            .expect_err("second start with absent runtime socket should also time out");
+        assert_eq!(
+            err2.kind(),
+            crate::ErrorKind::Kubelet,
+            "expected Kubelet readiness timeout on restart, got {err2}"
+        );
+        assert!(
+            err2.message().contains("timed out"),
+            "expected readiness timeout message on restart, got: {}",
+            err2.message()
+        );
+        for (path, bytes) in &sentinels {
+            assert_eq!(
+                std::fs::read(path).expect("read sentinel"),
+                *bytes,
+                "restart must not alter existing file {}",
+                path.display()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5335,6 +6217,8 @@ mod wal_open_log_tests {
             segments_nocow: EffectiveNocow::On,
             mode: Some(mode),
             probe,
+            cache: CacheOutcome::NotUsed,
+            cache_write: CacheWrite::NotAttempted,
             created_slots: 4,
             stale_probes_removed: 0,
         }
@@ -5394,6 +6278,69 @@ mod wal_open_log_tests {
     }
 
     #[test]
+    fn cached_open_logs_source_cache_and_the_check() {
+        let mut report = mem_open_report();
+        let mut ws = store_report(None, SyncMode::DirectFdatasync);
+        ws.cache = CacheOutcome::Hit {
+            cached_p50: 772_000,
+            check_p50: 801_000,
+        };
+        report.wal_store = Some(ws);
+        let line = wal_open_detail(&report);
+        assert!(
+            line.starts_with(
+                "fs=btrfs mode=direct+fdatasync source=cache nocow=set segments_nocow=on \
+                 created_slots=4 cache=hit cached_p50_us=772 check_p50_us=801 checkpoint=none "
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("probe="), "{line}");
+    }
+
+    #[test]
+    fn cache_miss_logs_why_and_whether_the_new_pick_was_stored() {
+        let probe = ProbeReport {
+            fs: FsKind::Btrfs,
+            results: vec![(
+                SyncMode::BufferedFdatasync,
+                ProbeOutcome::Durable(lat(747, 1_682)),
+            )],
+            selected: SyncMode::BufferedFdatasync,
+        };
+        let cases = [
+            (
+                CacheMiss::Stale(rk_wal::IdentityField::Kernel),
+                CacheWrite::Stored,
+                "cache=miss:stale:kernel cache_write=stored checkpoint=",
+            ),
+            (
+                CacheMiss::CheckFailed(CheckFailure::VerifyFailed),
+                CacheWrite::Stored,
+                "cache=miss:check_failed:verify_failed cache_write=stored checkpoint=",
+            ),
+            (
+                CacheMiss::Absent,
+                CacheWrite::Failed(28),
+                "cache=miss:absent cache_write=failed(errno=28) checkpoint=",
+            ),
+        ];
+        for (miss, write, want) in cases {
+            let mut report = mem_open_report();
+            let mut ws = store_report(Some(probe.clone()), SyncMode::BufferedFdatasync);
+            ws.cache = CacheOutcome::Miss(miss);
+            ws.cache_write = write;
+            report.wal_store = Some(ws);
+            let line = wal_open_detail(&report);
+            assert!(line.contains(" source=probe "), "{line}");
+            assert!(
+                line.contains(&format!("buffered+fdatasync:p50_us=747,p99_us=1682 {want}")),
+                "{line}"
+            );
+            assert!(!line.contains('\n'), "{line}");
+        }
+    }
+
+    #[test]
     fn report_without_block_store_logs_only_recovery() {
         let report = mem_open_report();
         assert!(report.wal_store.is_none());
@@ -5401,7 +6348,6 @@ mod wal_open_log_tests {
         assert!(line.starts_with("checkpoint=none replayed=0 "), "{line}");
     }
 }
-
 #[cfg(all(test, unix))]
 mod wave2_integration_tests {
     use super::*;
@@ -5629,5 +6575,156 @@ mod wave2_integration_tests {
         );
 
         handle.shutdown().await.expect("clean server shutdown");
+    }
+}
+
+#[cfg(test)]
+mod local_claim_quiesce_tests {
+    use super::*;
+    use crate::default_cni::{FILE_NAME, conf_dir, render, write_owned};
+
+    #[test]
+    fn startup_quiesce_fails_closed_when_the_stale_config_cannot_be_removed() {
+        // F-158: a colliding local claim is withheld and our stale default
+        // config removed; when the removal fails, startup stops instead of
+        // starting the kubelet over the stale config.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut config = ServerConfig::for_tests(tmp.path());
+        config.node_name = "cp".to_owned();
+        let ipam = SharedIpam::for_config(&config);
+        let claim = "10.244.0.0/24";
+        ipam.with(|a| {
+            a.observe("cp", claim);
+        });
+        assert_eq!(
+            quiesce_invalid_local_claim(&config, &ipam, Some(claim)).ok(),
+            Some(false),
+            "a valid claim is kept"
+        );
+        ipam.with(|a| {
+            a.observe("w1", claim);
+        });
+        let dir = conf_dir(&config.data_dir);
+        assert!(write_owned(&dir, &render(&config.data_dir, claim, None)).is_ok());
+        assert_eq!(
+            quiesce_invalid_local_claim(&config, &ipam, Some(claim)).ok(),
+            Some(true)
+        );
+        assert!(!dir.join(FILE_NAME).exists());
+        // Unremovable (a directory in its place): an error, not a pass.
+        std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let err = quiesce_invalid_local_claim(&config, &ipam, Some(claim))
+            .err()
+            .unwrap_or_else(|| panic!("a failed quiesce must fail startup"));
+        assert!(err.to_string().contains(FILE_NAME), "{err}");
+    }
+
+    #[test]
+    fn degraded_bringup_claims_through_the_same_ownership_check() {
+        // F-158 (rc6): the degraded bring-up used to start the kubelet with
+        // no claim check at all. It now claims from the node controller's
+        // IPAM and runs the same quiesce; an invalid claim or a failed
+        // quiesce withholds it (never fatal: startup already returned).
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut config = ServerConfig::for_tests(tmp.path());
+        config.node_name = "cp".to_owned();
+        assert!(
+            embedded_add_gate(&config).is_none(),
+            "no gate (and no watcher) unless the server owns the default conflist"
+        );
+        let ipam = SharedIpam::for_config(&config);
+        let claim = "10.244.0.0/24";
+        assert_eq!(
+            degraded_local_claim(&config, &ipam).as_deref(),
+            Some(claim),
+            "a fresh valid claim"
+        );
+        assert_eq!(degraded_local_claim(&config, &ipam).as_deref(), Some(claim));
+        // Another Node holds the same range: withheld, stale config removed.
+        ipam.with(|a| {
+            a.observe("w1", claim);
+        });
+        let dir = conf_dir(&config.data_dir);
+        assert!(write_owned(&dir, &render(&config.data_dir, claim, None)).is_ok());
+        assert_eq!(degraded_local_claim(&config, &ipam), None);
+        assert!(!dir.join(FILE_NAME).exists());
+        // A failed quiesce withholds it too (the watcher keeps retrying).
+        std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        assert_eq!(degraded_local_claim(&config, &ipam), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transiently_withheld_degraded_claim_is_retried_and_add_opens() {
+        // F-158 (P3 liveness): a blip (here a colliding Node plus an
+        // unremovable stale config) withholds the degraded claim once; it is
+        // retried through the same ownership check, and ADD opens only on
+        // the first authoritative pass over the re-validated claim.
+        use crate::node_network::{PeerNode, conflist_pass_and_gate, embedded_config};
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut config = ServerConfig::for_tests(tmp.path());
+        config.node_name = "cp".to_owned();
+        let claim = "10.244.0.0/24";
+        let ipam = SharedIpam::for_config(&config);
+        ipam.with(|a| {
+            a.observe("cp", claim);
+            a.observe("w1", claim);
+        });
+        let dir = conf_dir(&config.data_dir);
+        std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let first = degraded_local_claim(&config, &ipam);
+        assert_eq!(first, None, "withheld by the blip");
+        let peer = |name: &str, cidr: &str| PeerNode {
+            name: name.to_owned(),
+            pod_cidr: cidr.to_owned(),
+            internal_ip: None,
+            vtep_mac: None,
+            backend: None,
+            vxlan: None,
+        };
+        let gate = CniAddGate::closed();
+        let withheld = embedded_config(&config, first.as_deref()).with_add_gate(gate.clone());
+        let (_res, failed) = conflist_pass_and_gate(&withheld, &[peer("cp", claim)]);
+        assert!(
+            failed && !gate.is_open(),
+            "the withheld watcher keeps ADD closed"
+        );
+
+        let ctl = ShutdownController::new();
+        let mut signal = ctl.signal();
+        let mut attempts = 0_u32;
+        let started = tokio::time::Instant::now();
+        let reclaimed = retry_local_claim(&mut signal, || {
+            attempts += 1;
+            if attempts == 3 {
+                // The blip clears: the other Node is gone, the path is free.
+                ipam.with(|a| a.release("w1"));
+                let _gone = std::fs::remove_dir(dir.join(FILE_NAME));
+            }
+            degraded_local_claim(&config, &ipam)
+        })
+        .await;
+        assert_eq!(reclaimed.as_deref(), Some(claim));
+        assert_eq!(attempts, 3);
+        assert!(
+            started.elapsed() >= CLAIM_RETRY_INITIAL * 7,
+            "bounded exponential backoff (1 + 2 + 4 s)"
+        );
+        assert!(!gate.is_open(), "a validated claim alone does not open ADD");
+        let pinned = embedded_config(&config, reclaimed.as_deref()).with_add_gate(gate.clone());
+        assert_eq!(
+            conflist_pass_and_gate(&pinned, &[peer("cp", claim)]),
+            (Some(Ok(crate::default_cni::WriteOutcome::Written)), false)
+        );
+        assert!(gate.is_open(), "ADD opens on the authoritative pass");
+
+        // A shutdown while still withheld ends the retry loop.
+        ipam.with(|a| {
+            a.observe("w1", claim);
+        });
+        ctl.shutdown();
+        assert_eq!(
+            retry_local_claim(&mut signal, || degraded_local_claim(&config, &ipam)).await,
+            None
+        );
     }
 }

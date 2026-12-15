@@ -130,6 +130,7 @@ use self::transport::{
 use crate::aggregation::IdentityHeaders;
 use crate::auth::{AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult, gr};
+use crate::kind::types::CertificateSigningRequest;
 use crate::pipeline::ApiPipeline;
 use crate::registry;
 use crate::server::ResBody;
@@ -310,6 +311,153 @@ struct Located {
     kubelet_websockets: bool,
     /// API-resolved Pod UID for `/containerLogs` requests (forwarded as [`POD_UID_HEADER`]).
     pod_uid: Option<String>,
+}
+
+/// F-257 / F-260 (RC9-02): the whole CSR lookup behind the dial-failure
+/// hint (paged list, per-object decode and candidate selection) never
+/// delays the `502` by more than this; a slower lookup answers the generic
+/// error.
+const CSR_HINT_BUDGET: Duration = Duration::from_secs(1);
+
+/// F-230: a kubelet dial that failed (`502 error dialing backend`, e.g. the
+/// node's kubelet endpoint still waits for its serving certificate and
+/// refuses the TLS handshake at once, like upstream's) names the node's
+/// kubelet-serving CSR that is not issued yet, and how to approve it.
+///
+/// F-257 (RC8-01): the hint names a cluster-scoped object, so it is added
+/// only when `identity` may `get` that named
+/// `certificates.k8s.io/certificatesigningrequests` object (the caller
+/// could read the name and approval state directly). A pod-log / exec
+/// reader without that grant gets `e` unchanged, exactly upstream's
+/// generic backend error (upstream's log route has no CSR lookup); the
+/// worker's own log still names the pending CSR for its operator.
+/// Anything else, a lookup failure or one slower than [`CSR_HINT_BUDGET`],
+/// or no such CSR leaves `e` unchanged; the status code and reason are
+/// always kept. Error path only (one CSR list).
+async fn with_serving_csr_hint<S: KvStore>(
+    p: &ApiPipeline<S>,
+    identity: &Identity,
+    node: &str,
+    e: ApiError,
+) -> ApiError {
+    if e.code() != 502 || !e.message().starts_with("error dialing backend") {
+        return e;
+    }
+    let deadline = Instant::now() + CSR_HINT_BUDGET;
+    let Some((name, approved)) = Box::pin(unissued_serving_csr_within(p, node, deadline)).await
+    else {
+        return e;
+    };
+    if !may_get_csr(p, identity, &name) {
+        return e;
+    }
+    let state = if approved {
+        "approved but not issued yet"
+    } else {
+        "pending; approve it with `kubectl certificate approve` once its SANs are checked"
+    };
+    ApiError::from_status(Status::failure(
+        i32::from(e.code()),
+        e.reason(),
+        format!(
+            "{}: kubelet serving certificate for node {node:?} not approved (CSR {name} {state})",
+            e.message()
+        ),
+    ))
+}
+
+/// F-257: whether `identity` may `get` the named CSR (a non-HTTP check:
+/// a deny is never surfaced, it only withholds the hint).
+fn may_get_csr<S: KvStore>(p: &ApiPipeline<S>, identity: &Identity, name: &str) -> bool {
+    let path = format!("/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}");
+    let attrs = AuthzAttributes {
+        identity,
+        verb: "get",
+        resource_request: true,
+        api_group: "certificates.k8s.io",
+        api_version: "v1",
+        resource: "certificatesigningrequests",
+        subresource: "",
+        namespace: "",
+        name,
+        path: &path,
+        field_selector: "",
+        label_selector: "",
+    };
+    check(&*p.authz, &attrs).is_ok()
+}
+
+/// F-260 (RC9-02): [`newest_unissued_serving_csr`] over the stored CSRs,
+/// all of it before `deadline`. The paged store list is awaited under the
+/// deadline; each object is then decoded lazily, one at a time, with the
+/// deadline checked before every decode. Expiry, a list or decode error
+/// all answer `None` (the generic error).
+async fn unissued_serving_csr_within<S: KvStore>(
+    p: &ApiPipeline<S>,
+    node: &str,
+    deadline: Instant,
+) -> Option<(String, bool)> {
+    let def = &registry::CERTIFICATESIGNINGREQUESTS;
+    // CSRs never had a pre-unification storage prefix; if one appears,
+    // answer the generic error rather than miss its objects.
+    if def.legacy_prefix().is_some() {
+        return None;
+    }
+    let prefix = def.collection_prefix("");
+    let list = Box::pin(p.list_entries(&prefix, None));
+    let (entries, _) = tokio::time::timeout_at(deadline, list).await.ok()?.ok()?;
+    let csrs = entries
+        .iter()
+        .map(|entry| p.decode_stored_for_read::<CertificateSigningRequest>(entry));
+    newest_unissued_serving_csr(csrs, node, deadline, Instant::now)
+}
+
+/// The newest `kubernetes.io/kubelet-serving` request for `node` (subject
+/// `system:node:<node>`) with no certificate that is neither denied nor
+/// failed: `(name, approved)`.
+///
+/// F-260: `csrs` is pulled lazily and `now()` is checked against
+/// `deadline` before each item, so at most one decode and one PEM parse
+/// run between checks; expiry or a decode error answers `None`.
+fn newest_unissued_serving_csr(
+    csrs: impl IntoIterator<Item = ApiResult<CertificateSigningRequest>>,
+    node: &str,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+) -> Option<(String, bool)> {
+    let cn = format!("system:node:{node}");
+    let has =
+        |c: &CertificateSigningRequest, t: &str| c.status.conditions.iter().any(|k| k.type_ == t);
+    let newer = |a: &CertificateSigningRequest, b: &CertificateSigningRequest| {
+        (&a.metadata.creation_timestamp, &a.metadata.name)
+            > (&b.metadata.creation_timestamp, &b.metadata.name)
+    };
+    let mut best: Option<CertificateSigningRequest> = None;
+    let mut csrs = csrs.into_iter();
+    loop {
+        // Before `next()`: pulling an item is what decodes it.
+        if now() >= deadline {
+            return None;
+        }
+        let Some(c) = csrs.next() else { break };
+        let c = c.ok()?;
+        let candidate = c.spec.signer_name == rk_authn::SIGNER_KUBELET_SERVING
+            && c.status.certificate.as_ref().is_none_or(Vec::is_empty)
+            && !has(&c, "Denied")
+            && !has(&c, "Failed")
+            && c.spec
+                .request
+                .as_deref()
+                .and_then(|pem| rk_authn::parse_csr_pem_first(pem).ok())
+                .is_some_and(|r| r.subject_cn.as_deref() == Some(cn.as_str()));
+        if candidate && best.as_ref().is_none_or(|b| newer(&c, b)) {
+            best = Some(c);
+        }
+    }
+    best.map(|c| {
+        let approved = has(&c, "Approved");
+        (c.metadata.name, approved)
+    })
 }
 
 fn join_query(path: &str, query: &str) -> String {
@@ -531,7 +679,7 @@ impl NodeProxy {
             }
             (None, None) => &[],
         };
-        match (upgrade, opts) {
+        let res = match (upgrade, opts) {
             (Some(Upgrade::WebSocket { key, protocols }), Decoded::Log(_)) => {
                 let framing = LogFraming::negotiate(&protocols)?;
                 Box::pin(self.ws_logs(&route, &loc, &key, framing, extra_identities, req, stop))
@@ -564,6 +712,12 @@ impl NodeProxy {
                 Box::pin(self.forward(&route, &method, &loc, upgrade, extra_identities, req, stop))
                     .await
             }
+        };
+        match (&loc.up.via, res) {
+            (Via::Kubelet { node }, Err(e)) => {
+                Err(Box::pin(with_serving_csr_hint(p, identity, node, e)).await)
+            }
+            (_, res) => res,
         }
     }
 
@@ -1799,5 +1953,100 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(keys, ["connection", "upgrade", STREAM_PROTOCOL]);
         assert_eq!(r.headers()["upgrade"], "SPDY/3.1");
+    }
+}
+
+/// F-260 (RC9-02): the dial-failure CSR hint selection is bounded by one
+/// deadline.
+#[cfg(test)]
+mod csr_hint_tests {
+    use super::*;
+    use core::cell::Cell;
+    use rk_api_meta::{ObjectMeta, Time};
+
+    fn csr(name: &str, node: &str, secs: i64, conditions: &[&str]) -> CertificateSigningRequest {
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let generated =
+            rk_authn::generate_node_serving_csr(node, &[node.to_owned()], &[ip]).unwrap();
+        let mut c = CertificateSigningRequest {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                creation_timestamp: Time::from_unix(secs, 0),
+                ..ObjectMeta::default()
+            },
+            ..CertificateSigningRequest::default()
+        };
+        c.spec.signer_name = rk_authn::SIGNER_KUBELET_SERVING.to_owned();
+        c.spec.request = Some(generated.csr_pem.into_bytes());
+        for t in conditions {
+            c.status
+                .conditions
+                .push(rk_api_certificates::CertificateSigningRequestCondition {
+                    type_: (*t).to_owned(),
+                    status: "True".to_owned(),
+                    ..Default::default()
+                });
+        }
+        c
+    }
+
+    #[test]
+    fn csr_hint_selection_stops_at_the_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(1);
+        // The clock passes the deadline after three checks.
+        let checks = Cell::new(0_u32);
+        let now = || {
+            checks.set(checks.get() + 1);
+            if checks.get() <= 3 {
+                start
+            } else {
+                deadline + Duration::from_secs(1)
+            }
+        };
+        let pulled = Cell::new(0_u32);
+        let template = csr("node-serving-n-1", "n", 100, &[]);
+        let csrs = (0..50).map(|i| {
+            pulled.set(pulled.get() + 1);
+            let mut c = template.clone();
+            c.metadata.name = format!("node-serving-n-{i}");
+            Ok(c)
+        });
+        let got = newest_unissued_serving_csr(csrs, "n", deadline, now);
+        assert_eq!(
+            pulled.get(),
+            3,
+            "selection must stop pulling (decoding) CSRs once the deadline passes"
+        );
+        assert_eq!(got, None, "an expired lookup must answer the generic error");
+    }
+
+    #[test]
+    fn csr_hint_selection_picks_the_newest_unissued_match_before_the_deadline() {
+        let far = Instant::now() + Duration::from_secs(3600);
+        let mut issued = csr("issued", "n", 900, &["Approved"]);
+        issued.status.certificate = Some(b"cert".to_vec());
+        let mut other_signer = csr("other-signer", "n", 900, &[]);
+        other_signer.spec.signer_name = "example.com/other".to_owned();
+        let all = vec![
+            csr("older", "n", 100, &[]),
+            csr("newest", "n", 500, &["Approved"]),
+            csr("other-node", "m", 800, &[]),
+            csr("denied", "n", 800, &["Denied"]),
+            csr("failed", "n", 800, &["Failed"]),
+            issued,
+            other_signer,
+        ];
+        let got = newest_unissued_serving_csr(all.into_iter().map(Ok), "n", far, Instant::now);
+        assert_eq!(got, Some(("newest".to_owned(), true)));
+        let decode_error = vec![
+            Ok(csr("older", "n", 100, &[])),
+            Err(ApiError::bad_request("undecodable")),
+        ];
+        assert_eq!(
+            newest_unissued_serving_csr(decode_error, "n", far, Instant::now),
+            None,
+            "a decode error answers the generic error, as before"
+        );
     }
 }

@@ -960,6 +960,17 @@ impl DependencyGraph {
     /// * a virtual owner whose (guessed) namespace or coordinates differ from
     ///   the reference keeps the edge but the dependent is still enqueued for
     ///   verification.
+    ///
+    /// Attaching a dependent to a virtual owner ALWAYS enqueues that owner
+    /// (TEST-GC-PROPAGATION-DST-SEED0). Upstream drops a deleted owner's node
+    /// at once (graph_builder.go:557-560 `removeNode`, :861) so the next
+    /// dependent re-creates it and enqueues it (:448-469); this graph keeps a
+    /// virtual tombstone instead ([`Self::remove_node`]), so a dependent
+    /// joining an existing virtual owner must enqueue it too, or a
+    /// tombstone whose earlier dependents have all gone strands it
+    /// (`attemptToDeleteItem`, garbagecollector.go:520-531, then proves the
+    /// owner absent and the virtual delete event enqueues every dependent,
+    /// graph_builder.go:861-869).
     fn add_dependent_to_owners(
         &mut self,
         dep: &GcNode,
@@ -986,6 +997,9 @@ impl DependencyGraph {
                         verify = true;
                     }
                     o.dependents.insert(Arc::clone(&dep.uid));
+                    if !o.observed && o.uid != dep.uid {
+                        out.push(GcKey::Delete(Arc::clone(&ouid)));
+                    }
                 }
                 None => {
                     out.push(GcKey::Delete(Arc::clone(&ouid)));
@@ -1007,17 +1021,34 @@ impl DependencyGraph {
         }
     }
 
-    fn remove_dependent_from_owners(&mut self, dep_uid: &str, owners: &[OwnerReference]) {
+    /// Upstream `removeDependentFromOwners` (graph_builder.go:545-553). A
+    /// virtual owner left without dependents is dropped; one that keeps
+    /// other dependents is re-enqueued so the collector re-verifies it
+    /// against the dependents still referencing it
+    /// (TEST-GC-PROPAGATION-DST-SEED0): a virtual owner is never left
+    /// holding dependents without a pending verification.
+    fn remove_dependent_from_owners(
+        &mut self,
+        dep_uid: &str,
+        owners: &[OwnerReference],
+        out: &mut Vec<GcKey>,
+    ) {
         for owner in owners {
-            let remove_virtual = match self.nodes.get_mut(owner.uid.as_str()) {
+            let (remove_virtual, requeue) = match self.nodes.get_mut(owner.uid.as_str()) {
                 Some(n) => {
-                    n.dependents.remove(dep_uid);
-                    !n.observed && n.dependents.is_empty()
+                    let had = n.dependents.remove(dep_uid);
+                    let empty = n.dependents.is_empty();
+                    (
+                        !n.observed && empty,
+                        had && !n.observed && !empty && n.uid.as_ref() != dep_uid,
+                    )
                 }
-                None => false,
+                None => (false, false),
             };
             if remove_virtual {
                 self.nodes.remove(owner.uid.as_str());
+            } else if requeue {
+                out.push(GcKey::Delete(Arc::from(owner.uid.as_str())));
             }
         }
     }
@@ -1324,7 +1355,7 @@ impl DependencyGraph {
         }
         // Unwire stale identities FIRST so a corrected reference to the same
         // UID is wired (or rejected) by the add below, never undone by it.
-        self.remove_dependent_from_owners(&node.uid, &removed);
+        self.remove_dependent_from_owners(&node.uid, &removed, out);
         self.add_dependent_to_owners(node, &added, out);
     }
 
@@ -1346,13 +1377,13 @@ impl DependencyGraph {
             let key = coords_key(&node.api_version, &node.kind, &node.namespace, &node.name);
             self.unindex(&key, uid);
         }
-        self.remove_dependent_from_owners(uid, &node.owners);
         let mut out: Vec<GcKey> = node
             .dependents
             .iter()
             .filter(|d| d.as_ref() != uid)
             .map(|d| GcKey::Delete(Arc::clone(d)))
             .collect();
+        self.remove_dependent_from_owners(uid, &node.owners, &mut out);
         for owner in node.owners.iter() {
             if self
                 .nodes
@@ -1363,7 +1394,12 @@ impl DependencyGraph {
             }
         }
         if !node.dependents.is_empty() {
-            // Keep a virtual tombstone so dependents can still be resolved.
+            // Keep a virtual tombstone so dependents can still be resolved,
+            // and enqueue it: upstream removes the node outright
+            // (graph_builder.go:861), so the tombstone must be verified
+            // absent and dropped like any virtual owner
+            // (garbagecollector.go:520-531), never outlive its verification
+            // (TEST-GC-PROPAGATION-DST-SEED0).
             let mut tomb = node;
             tomb.observed = false;
             tomb.observations.clear();
@@ -1373,6 +1409,7 @@ impl DependencyGraph {
             tomb.orphaning = false;
             tomb.dependents.remove(uid);
             if !tomb.dependents.is_empty() {
+                out.push(GcKey::Delete(Arc::clone(&tomb.uid)));
                 self.nodes.insert(Arc::clone(&tomb.uid), tomb);
             }
         }
@@ -1683,7 +1720,9 @@ impl DependencyGraph {
     /// Updates a still-virtual owner's stored coordinates once a live lookup
     /// confirms `uid` exists at `(api_version, kind, namespace, name)`, and
     /// returns work items for dependents whose reference to `uid` mismatches
-    /// those real coordinates (without removing any dependent edge).
+    /// those real coordinates (without removing any dependent edge). Decide
+    /// whether to retry under the same lock, as the informer can observe the
+    /// owner or remove its last edge during the GET.
     pub(crate) fn confirm_virtual_owner(
         &mut self,
         uid: &str,
@@ -1691,15 +1730,23 @@ impl DependencyGraph {
         kind: &str,
         namespace: &str,
         name: &str,
-    ) -> Vec<GcKey> {
+    ) -> (Vec<GcKey>, ReconcileAction) {
         if !self.nodes.contains_key(uid) {
-            return Vec::new();
+            return (Vec::new(), ReconcileAction::Done);
         }
         let api_version_arc = self.interner.intern(api_version);
         let kind_arc = self.interner.intern(kind);
         let namespace_arc = self.interner.intern(namespace);
         let Some(node) = self.nodes.get_mut(uid) else {
-            return Vec::new();
+            return (Vec::new(), ReconcileAction::Done);
+        };
+        // Upstream garbagecollector.go:369-374. A matching GET is not an
+        // informer observation. The owner's entire lifetime can fit between
+        // two lists, leaving no deletion event to wake its dependents.
+        let action = if !node.observed && !node.dependents.is_empty() {
+            ReconcileAction::Requeue
+        } else {
+            ReconcileAction::Done
         };
         if !node.observed {
             node.api_version = api_version_arc;
@@ -1726,7 +1773,7 @@ impl DependencyGraph {
                 verify.push(GcKey::Delete(dep_uid));
             }
         }
-        verify
+        (verify, action)
     }
 
     /// Returns work items for dependents of `uid` that reference any
@@ -1776,7 +1823,7 @@ impl DependencyGraph {
             return Vec::new();
         };
         let observed = n.observed;
-        let deps: Vec<GcKey> = n
+        let mut deps: Vec<GcKey> = n
             .dependents
             .iter()
             .filter(|d| d.as_ref() != uid)
@@ -1787,7 +1834,7 @@ impl DependencyGraph {
                 .nodes
                 .remove(uid)
                 .map_or_else(empty_owners, |n| n.owners);
-            self.remove_dependent_from_owners(uid, &owners);
+            self.remove_dependent_from_owners(uid, &owners, &mut deps);
         }
         deps
     }
@@ -4407,11 +4454,11 @@ where
                 let (av, kind, ns, name) = &coord;
                 match self.lookup_any_version(uid, av, kind, ns, name).await? {
                     Lookup::Present(m) if m.uid == uid => {
-                        let verify = self.state.with_graph(|g| {
+                        let (verify, action) = self.state.with_graph(|g| {
                             g.confirm_virtual_owner(uid, av, kind, &m.namespace, &m.name)
                         });
                         self.state.enqueue_all(verify);
-                        return Ok(ReconcileAction::Done);
+                        return Ok(action);
                     }
                     Lookup::Uncertain => any_uncertain = true,
                     Lookup::UnknownKind | Lookup::CrossScope => any_kept_unverified = true,

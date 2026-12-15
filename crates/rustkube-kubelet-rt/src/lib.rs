@@ -79,8 +79,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rk_kubelet::runtime::{
-    ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, DEFAULT_RUN_DIR, ExecResult,
-    LeakedRootfsInventory, Mount, PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent,
+    APPARMOR_RESTART_HINT, AppArmorConfinement, ContainerConfig, ContainerExit, ContainerInfo,
+    ContainerRunState, DEFAULT_RUN_DIR, DeviceMapping, ExecResult, LeakedRootfsInventory,
+    LocalhostAppArmorSupport, Mount, PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent,
     RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold, parse_attempt,
 };
 use rk_kubelet::{Error, ErrorKind, Result};
@@ -691,15 +692,28 @@ fn pinned_dir_is_removed(fd: BorrowedFd<'_>) -> io::Result<bool> {
     if rustix::fs::fstat(fd)?.st_nlink == 0 {
         return Ok(true);
     }
+    getdents_says_removed(fd)
+}
+
+/// `true` when `getdents` on a FRESH descriptor of the pinned directory
+/// is refused with `ENOENT` (the VFS dead-directory mark set by `rmdir`).
+///
+/// rustix's [`rustix::fs::Dir::read`] reports a `getdents` `ENOENT` as end
+/// of stream (`None`), not `Some(Err(NOENT))`; `Dir::read_from` reopens
+/// the directory at offset 0, and a live directory always lists `.` first,
+/// so `None` on the first read means removed. Treating `None` as alive made
+/// every cgroupfs pod release report "pinned directory is still alive after
+/// unlinkat" although the directory was gone (RC16FC-07 terminal stop).
+fn getdents_says_removed(fd: BorrowedFd<'_>) -> io::Result<bool> {
     let mut dir = match rustix::fs::Dir::read_from(fd) {
         Ok(d) => d,
         Err(rustix::io::Errno::NOENT) => return Ok(true),
         Err(e) => return Err(e.into()),
     };
     match dir.read() {
-        Some(Err(rustix::io::Errno::NOENT)) => Ok(true),
+        None | Some(Err(rustix::io::Errno::NOENT)) => Ok(true),
         Some(Err(e)) => Err(e.into()),
-        Some(Ok(_)) | None => Ok(false),
+        Some(Ok(_)) => Ok(false),
     }
 }
 
@@ -893,6 +907,12 @@ struct Inner {
     resource_update: AtomicBool,
     /// Whether `Request::Version` capability negotiation has completed at least once.
     capabilities_probed: AtomicBool,
+    /// F-303: the DEFINITIVE `Localhost` `AppArmor` answer of the rt with
+    /// this `(pid, generation)` (an undecided probe is never cached).
+    apparmor_support: Mutex<Option<((i32, u32), bool)>>,
+    /// F-300: the DEFINITIVE device-mapping answer of the rt with this
+    /// `(pid, generation)` (an undecided probe is never cached).
+    device_support: Mutex<Option<((i32, u32), bool)>>,
 }
 
 /// Non-blocking `AF_UNIX` `SOCK_SEQPACKET` client for hot read RPCs
@@ -1222,6 +1242,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cold]
 #[inline(never)]
 fn rt_err(what: &str, e: &io::Error) -> Error {
+    // F-301: a refused device bind (string-stable on the wire, never a new
+    // `ErrorCode`) gets its own kind, so the kubelet reports it as such.
+    if rustkube_rt::devcg::is_devcg_refusal(&e.to_string()) {
+        return Error::new(
+            ErrorKind::DeviceCgroupUnavailable,
+            format!("rustkube-rt {what}: {e}"),
+        );
+    }
     let kind = match e.kind() {
         io::ErrorKind::NotFound => ErrorKind::NotFound,
         io::ErrorKind::Unsupported => ErrorKind::Unsupported,
@@ -1765,8 +1793,9 @@ pub fn prepare_mounts_confined(
 /// namespace (`user_namespaced`: `hostUsers: false`). This is what upstream
 /// gives a privileged container (every host device; e.g. the SeaweedFS CSI
 /// node plugin's `hostPath: /dev` → `/dev` for `/dev/fuse`); every other bind —
-/// `emptyDir`, projected, CSI, any mount of a non-privileged or
-/// user-namespaced container — stays `nodev,nosuid`. `rustkube-rt`
+/// `emptyDir`, projected, CSI, any mount of a user-namespaced container, any
+/// mount of a non-privileged one except a device `hostPath`
+/// ([`device_source_mounts`], F-298(a)) — stays `nodev,nosuid`. `rustkube-rt`
 /// re-authorizes the request at create, at start and in the launcher
 /// (`rustkube_rt::launch::check_mount_devices`).
 #[must_use]
@@ -1801,6 +1830,87 @@ pub fn grant_host_devices(
         spec.devices = mount_host_devices(m, privileged, user_namespaced);
     }
     Ok(())
+}
+
+/// `st_dev` of the host's `/dev` when it is its own filesystem (devtmpfs, or
+/// the tmpfs of a container-hosted node), else `None`: a `/dev` that is a
+/// plain directory of `/` would make every `hostPath` on `/` look like a
+/// device source ([`is_device_source`]).
+#[must_use]
+pub fn host_dev_fs() -> Option<u64> {
+    let dev = rustix::fs::stat("/dev").ok()?.st_dev;
+    let root = rustix::fs::stat("/").ok()?.st_dev;
+    (dev != root).then_some(dev)
+}
+
+/// F-298(a): `true` when a pinned `hostPath` source (`st_mode`, `st_dev` of
+/// the fd the kubelet resolved, [`rk_kubelet::runtime::Mount::open_source`])
+/// carries device nodes: it is a character or block device, or it lies on
+/// the host's `/dev` filesystem (`dev_fs`, [`host_dev_fs`]; e.g. the GPU
+/// device plugin's `hostPath: /dev/dri`). Decided on the resolved inode,
+/// never the path text: the kubelet pins a `hostPath` following its
+/// symlinks, so `/host-dev -> /dev` is a device source and a link that
+/// resolves to a regular directory is not.
+#[must_use]
+pub fn is_device_source(st_mode: u32, st_dev: u64, dev_fs: Option<u64>) -> bool {
+    matches!(
+        rustix::fs::FileType::from_raw_mode(st_mode),
+        rustix::fs::FileType::CharacterDevice | rustix::fs::FileType::BlockDevice
+    ) || dev_fs == Some(st_dev)
+}
+
+/// F-298(a): indices of the runtime mounts `specs` (built from the kubelet
+/// mounts `mounts` in order, [`prepare_mounts_confined`], with the passed
+/// fds `fds` in the order of their `source_fd` specs) that a
+/// **non-privileged** container outside a user namespace may bind with
+/// device nodes ([`MountSpec::devices`]): a `hostPath` whose pinned fd is a
+/// device source ([`is_device_source`]). `rustkube-rt` then keeps `nodev`
+/// off that bind only while the container's default-deny device program is
+/// attached, so every open stays decided by that program (upstream parity),
+/// and refuses the start otherwise
+/// (`rustkube_rt::devcg::DEVCG_REFUSED`). Every other mount stays `nodev`.
+///
+/// # Errors
+/// [`ErrorKind::Invalid`] when the tables do not line up, or `fstat` of a
+/// passed fd fails.
+pub fn device_source_mounts(
+    specs: &[MountSpec],
+    mounts: &[Mount],
+    fds: &[OwnedFd],
+    dev_fs: Option<u64>,
+) -> Result<Vec<usize>> {
+    let passed = specs.iter().filter(|s| s.source_fd).count();
+    if specs.len() != mounts.len() || passed != fds.len() {
+        return Err(err(
+            ErrorKind::Invalid,
+            "mount devices",
+            &format!(
+                "{} runtime mounts ({passed} passed by fd) for {} kubelet mounts and {} fds",
+                specs.len(),
+                mounts.len(),
+                fds.len()
+            ),
+        ));
+    }
+    let mut out = Vec::new();
+    let mut fd_iter = fds.iter();
+    for (i, (spec, m)) in specs.iter().zip(mounts).enumerate() {
+        let fd = if spec.source_fd { fd_iter.next() } else { None };
+        let Some(fd) = fd.filter(|_| m.is_host_path) else {
+            continue;
+        };
+        let st = rustix::fs::fstat(fd).map_err(|e| {
+            err(
+                ErrorKind::Invalid,
+                "fstat hostPath source",
+                &format!("{}: {e}", m.container_path),
+            )
+        })?;
+        if is_device_source(st.st_mode, st.st_dev, dev_fs) {
+            out.push(i);
+        }
+    }
+    Ok(out)
 }
 
 /// Subdirectory under `<volume_root>/<pod_uid>/` used by pre-upgrade
@@ -2015,6 +2125,79 @@ fn legacy_staging_pass(
     }
 }
 
+/// F-300: the rt device mappings of `cfg.devices`, in order, each with no
+/// node named: rt resolves the kind and numbers from the `O_PATH` fd of its
+/// `host_path` ([`open_device_nodes`]), passed after the mount source fds.
+/// At most [`rustkube_rt::api::MAX_DEVICES`], each with a non-empty `rwm`
+/// subset (rt checks the paths and duplicates again).
+///
+/// # Errors
+/// [`ErrorKind::Invalid`] for too many devices, a relative container path or
+/// bad permissions.
+pub fn device_specs(cfg: &ContainerConfig) -> Result<Vec<rustkube_rt::api::DeviceSpec>> {
+    if cfg.devices.len() > rustkube_rt::api::MAX_DEVICES {
+        return Err(err(
+            ErrorKind::Invalid,
+            "devices",
+            &format!(
+                "{} device nodes, at most {}",
+                cfg.devices.len(),
+                rustkube_rt::api::MAX_DEVICES
+            ),
+        ));
+    }
+    cfg.devices
+        .iter()
+        .map(|d| {
+            let access = rustkube_rt::api::device_access_of(&d.permissions).ok_or_else(|| {
+                err(
+                    ErrorKind::Invalid,
+                    "devices",
+                    &format!("{}: permissions {:?}", d.container_path, d.permissions),
+                )
+            })?;
+            if !d.container_path.starts_with('/') {
+                return Err(err(
+                    ErrorKind::Invalid,
+                    "devices",
+                    &format!("container path {:?} is not absolute", d.container_path),
+                ));
+            }
+            Ok(rustkube_rt::api::DeviceSpec {
+                container_path: d.container_path.clone(),
+                access,
+                ..rustkube_rt::api::DeviceSpec::default()
+            })
+        })
+        .collect()
+}
+
+/// F-300: an `O_PATH` fd of each device's `host_path`, opened at create and
+/// passed at once (nothing holds them afterwards; rt keeps its own until
+/// start). rt refuses a fd that is not a device node.
+///
+/// # Errors
+/// [`ErrorKind::Runtime`] when a node cannot be opened.
+fn open_device_nodes(devices: &[DeviceMapping]) -> Result<Vec<OwnedFd>> {
+    devices
+        .iter()
+        .map(|d| {
+            rustix::fs::open(
+                d.host_path.as_str(),
+                rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|e| {
+                err(
+                    ErrorKind::Runtime,
+                    "open device node",
+                    &format!("{}: {e}", d.host_path),
+                )
+            })
+        })
+        .collect()
+}
+
 /// Maps a kubelet container request onto the Phase-1 `ContainerSpec`
 /// (`rootfs` is filled in once the overlay is mounted).
 ///
@@ -2066,6 +2249,12 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
             ));
         }
     };
+    let apparmor_profile = rt_apparmor_profile(
+        &s.apparmor_profile,
+        s.privileged,
+        rustkube_rt::apparmor::host_supports(),
+    )
+    .map_err(|m| err(ErrorKind::Unsupported, "appArmorProfile", &m))?;
     Ok(ContainerSpec {
         id: Some(id),
         pod_uid: Some(pod_uid(&cfg.pod_uid)?),
@@ -2100,7 +2289,96 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         // kernel-fs hardening.
         privileged: s.privileged,
         unmasked_proc_mount: s.unmasked_proc_mount,
+        apparmor_profile,
+        devices: device_specs(cfg)?,
     })
+}
+
+/// The built-in runtime's `AppArmor` profile for a resolved kubelet profile,
+/// containerd's `generateApparmorSpecOpts` with `supported` =
+/// [`rustkube_rt::apparmor::host_supports`]:
+///
+/// * not supported: unset / `Unconfined` run unconfined; any other profile is
+///   refused (`apparmor is not supported`, a `CreateContainerError`);
+/// * `Unconfined` → none; `Localhost` → that profile (F-286);
+/// * `RuntimeDefault` and unset (kubernetes#51746) → the runtime's default
+///   profile [`rustkube_rt::apparmor::DEFAULT_PROFILE`] (F-289), except for a
+///   privileged container, which runs unconfined.
+///
+/// The default travels as a plain profile name in the existing `apparmor`
+/// wire / journal field, so an older runtime replays and applies it; the
+/// runtime client loads it before sending it (`create_container`), because
+/// an older runtime only applies a profile that is already loaded.
+///
+/// F-286 deviation kept: on a host where `AppArmor` is enabled but not
+/// `supported` (no parser, or a `container` environment) a loaded `Localhost`
+/// profile is still applied, where containerd refuses it.
+///
+/// # Errors
+/// containerd's `failed to generate apparmor spec opts: apparmor is not
+/// supported`.
+pub fn rt_apparmor_profile(
+    p: &rk_kubelet::runtime::AppArmorProfile,
+    privileged: bool,
+    supported: bool,
+) -> std::result::Result<Option<String>, String> {
+    use rk_kubelet::runtime::AppArmorProfile as P;
+    match p {
+        P::Localhost(name) => Ok(Some(name.clone())),
+        P::Unset | P::RuntimeDefault if supported => {
+            Ok((!privileged).then(|| rustkube_rt::apparmor::DEFAULT_PROFILE.to_owned()))
+        }
+        P::RuntimeDefault => {
+            Err("failed to generate apparmor spec opts: apparmor is not supported".to_owned())
+        }
+        P::Unset | P::Unconfined => Ok(None),
+    }
+}
+
+/// [`rt_apparmor_profile`] gated on the connected runtime's `AppArmor`
+/// support (F-289 over an adopted older rt; F-303's probe, `probe`). The
+/// probe runs only when the runtime default profile would be sent: an
+/// `AppArmor` host (`supported`), a non-privileged container, unset or
+/// `RuntimeDefault`. Otherwise nothing is probed or blocked: `Localhost` is
+/// gated by the kubelet before the create (F-303).
+///
+/// * `Applies`: the default profile, as [`rt_apparmor_profile`];
+/// * `Missing` (an adopted rt that predates `AppArmor`, e.g. rc11, would drop
+///   the create): unset runs unconfined as it did there (`None`); an explicit
+///   `RuntimeDefault` is refused with [`APPARMOR_RESTART_HINT`], like
+///   `Localhost`;
+/// * `Unknown` (the probe failed, e.g. the rt is restarting): a retryable
+///   error, so no container starts unconfined by mistake.
+///
+/// # Errors
+/// The error kind and message of the create error.
+pub fn rt_apparmor_profile_gated(
+    p: &rk_kubelet::runtime::AppArmorProfile,
+    privileged: bool,
+    supported: bool,
+    probe: impl FnOnce() -> LocalhostAppArmorSupport,
+) -> std::result::Result<Option<String>, (ErrorKind, String)> {
+    use rk_kubelet::runtime::AppArmorProfile as P;
+    let mapped =
+        rt_apparmor_profile(p, privileged, supported).map_err(|m| (ErrorKind::Unsupported, m))?;
+    if mapped.is_none() || matches!(p, P::Localhost(_)) {
+        return Ok(mapped);
+    }
+    match probe() {
+        LocalhostAppArmorSupport::Applies => Ok(mapped),
+        LocalhostAppArmorSupport::Missing if *p == P::Unset => Ok(None),
+        LocalhostAppArmorSupport::Missing => Err((
+            ErrorKind::Unsupported,
+            format!("AppArmor profile RuntimeDefault cannot be applied: {APPARMOR_RESTART_HINT}"),
+        )),
+        LocalhostAppArmorSupport::Unknown(why) => Err((
+            ErrorKind::Runtime,
+            format!(
+                "whether the runtime applies AppArmor profiles is not known yet ({why}); \
+                 the create is retried"
+            ),
+        )),
+    }
 }
 
 /// Maps a runtime exit record.
@@ -2267,6 +2545,103 @@ pub fn map_event(
         container_id: id.as_str().to_owned(),
         kind,
     }))
+}
+
+impl Inner {
+    /// F-303: whether the connected rt applies `Localhost` `AppArmor`, on a
+    /// dedicated connection (an older rt drops the connection the probe
+    /// uses), cached per rt identity once definitive.
+    fn localhost_apparmor_support(&self) -> LocalhostAppArmorSupport {
+        let unknown =
+            |what: &str, e: &io::Error| LocalhostAppArmorSupport::Unknown(format!("{what}: {e}"));
+        let mut c = match connect(&self.cfg.socket) {
+            Ok(c) => c,
+            Err(e) => return unknown("connect", &e),
+        };
+        let rt = match c.version() {
+            Ok(v) => (v.pid, v.generation),
+            Err(e) => return unknown("version", &e),
+        };
+        if let Some((known, applies)) = *lock(&self.apparmor_support) {
+            if known == rt {
+                return support(applies);
+            }
+        }
+        match c.apparmor_localhost_support() {
+            Ok(applies) => {
+                *lock(&self.apparmor_support) = Some((rt, applies));
+                support(applies)
+            }
+            Err(e) => unknown("capability probe", &e),
+        }
+    }
+
+    /// F-301: whether the connected rt attaches device programs now
+    /// ([`rustkube_rt::api::CAP_DEVICE_CGROUP`]), on a dedicated connection
+    /// (an older rt drops the probe's connection); never cached, it can
+    /// change while the rt runs. `None`: no answer this time.
+    fn device_cgroup_support(&self) -> Option<bool> {
+        let mut c = connect(&self.cfg.socket).ok()?;
+        c.device_cgroup_support().ok()
+    }
+
+    /// F-300: whether the connected rt creates device-plugin devices
+    /// ([`rustkube_rt::api::CAP_DEVICE_MAPPINGS`]), cached per rt identity
+    /// once definitive; `None` while undecided (connect, version or probe
+    /// failed, rt restarting).
+    fn device_mappings_support(&self) -> Option<bool> {
+        let mut c = connect(&self.cfg.socket).ok()?;
+        let v = c.version().ok()?;
+        let rt = (v.pid, v.generation);
+        if let Some((known, creates)) = *lock(&self.device_support) {
+            if known == rt {
+                return Some(creates);
+            }
+        }
+        let creates = c.device_mappings_support().ok()?;
+        *lock(&self.device_support) = Some((rt, creates));
+        Some(creates)
+    }
+
+    /// F-303: the `AppArmor` label of running container `id`'s init process,
+    /// read between two status calls that name the same running pid (a pid
+    /// reused by another process in between is never reported as its label).
+    fn apparmor_confinement(&self, id: ContainerId) -> Result<AppArmorConfinement> {
+        let status = |i: &Self| {
+            i.call(REQUEST_TIMEOUT, |c| c.container_status(id))
+                .map_err(|e| rt_err("container status", &e))
+        };
+        let before = status(self)?;
+        if before.state != ContainerState::Running || before.pid <= 0 {
+            return Err(err(ErrorKind::NotFound, "container", "not running"));
+        }
+        let label = read_apparmor_label(before.pid)
+            .map_err(|e| err(ErrorKind::Runtime, "read AppArmor label", &e.to_string()))?;
+        let after = status(self)?;
+        if after.state != ContainerState::Running || after.pid != before.pid {
+            return Err(err(
+                ErrorKind::Runtime,
+                "read AppArmor label",
+                "the container restarted while it was read",
+            ));
+        }
+        Ok(AppArmorConfinement::Label(label))
+    }
+}
+
+const fn support(applies: bool) -> LocalhostAppArmorSupport {
+    if applies {
+        LocalhostAppArmorSupport::Applies
+    } else {
+        LocalhostAppArmorSupport::Missing
+    }
+}
+
+/// `/proc/<pid>/attr/apparmor/current` (stacked LSMs), else the legacy
+/// `/proc/<pid>/attr/current`.
+fn read_apparmor_label(pid: i32) -> io::Result<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/attr/apparmor/current"))
+        .or_else(|_| std::fs::read_to_string(format!("/proc/{pid}/attr/current")))
 }
 
 /// Connects, reporting failures as `NotConnected` so a missing supervisor is
@@ -3016,6 +3391,31 @@ impl Inner {
         Ok(user_namespaced)
     }
 
+    /// F-298(a): marks [`MountSpec::devices`] on a non-privileged
+    /// container's device `hostPath` binds ([`device_source_mounts`]), unless
+    /// its sandbox has a user namespace (asked only when such a bind exists;
+    /// a missing sandbox fails closed).
+    fn grant_device_sources(
+        &self,
+        pod: &PodUid,
+        specs: &mut [MountSpec],
+        mounts: &[Mount],
+        fds: &[OwnedFd],
+    ) -> Result<()> {
+        let idx = device_source_mounts(specs, mounts, fds, host_dev_fs())?;
+        if idx.is_empty()
+            || self.sandbox_user_namespaced(pod, "hostPath devices", "device access")?
+        {
+            return Ok(());
+        }
+        for i in idx {
+            if let Some(s) = specs.get_mut(i) {
+                s.devices = true;
+            }
+        }
+        Ok(())
+    }
+
     /// `true` when `pod`'s sandbox has a user namespace (`hostUsers:
     /// false`), from rustkube-rt's own sandbox record (never the request).
     /// A missing or unreadable sandbox fails closed (`what` / `purpose`
@@ -3196,6 +3596,7 @@ impl Inner {
         &self,
         mut spec: ContainerSpec,
         mounts: &[Mount],
+        devices: &[DeviceMapping],
         layers: &[PathBuf],
     ) -> Result<()> {
         let Some(id) = spec.id else {
@@ -3203,10 +3604,11 @@ impl Inner {
         };
         let pod = spec.pod_uid.clone();
         let privileged = spec.privileged;
-        // Device nodes ([`mount_host_devices`]) only for a `hostPath` of a
-        // privileged container outside a user namespace: the sandbox is
-        // asked once, only when a propagating mount or such a candidate
-        // exists (fail closed).
+        // Device nodes ([`mount_host_devices`]) for a `hostPath` of a
+        // privileged container outside a user namespace, and (F-298(a),
+        // [`device_source_mounts`]) for a device `hostPath` of a
+        // non-privileged one: the sandbox is asked only when a propagating
+        // mount or such a candidate exists (fail closed).
         let user_namespaced = match &pod {
             Some(pod) => self.check_sandbox_mount_policy(pod, privileged, mounts)?,
             None => false,
@@ -3216,16 +3618,26 @@ impl Inner {
             self.cfg.csi_publish_root.as_deref(),
             mounts,
         )?;
-        if pod.is_some() {
+        if let Some(pod) = &pod {
             grant_host_devices(&mut mount_specs, mounts, privileged, user_namespaced)?;
+            if !privileged {
+                self.grant_device_sources(pod, &mut mount_specs, mounts, &mount_fds)?;
+            }
         }
         spec.mounts = mount_specs;
+        // F-300: one node fd per device, after the mount source fds.
+        let device_fds = open_device_nodes(devices)?;
         spec.rootfs = self.prepare_rootfs(&id, pod.as_ref(), layers)?;
-        let borrowed: Vec<BorrowedFd<'_>> = mount_fds.iter().map(AsFd::as_fd).collect();
+        let borrowed: Vec<BorrowedFd<'_>> = mount_fds
+            .iter()
+            .chain(&device_fds)
+            .map(AsFd::as_fd)
+            .collect();
         let r = self.call(REQUEST_TIMEOUT, |c| {
             c.create_container_with_fds(spec, &borrowed)
         });
         drop(mount_fds);
+        drop(device_fds);
         match tolerate(r, io::ErrorKind::AlreadyExists) {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -3687,6 +4099,8 @@ impl RtPodRuntime {
                 events_taken: AtomicBool::new(false),
                 resource_update: AtomicBool::new(initial),
                 capabilities_probed: AtomicBool::new(initial),
+                apparmor_support: Mutex::new(None),
+                device_support: Mutex::new(None),
             }),
         }
     }
@@ -4062,12 +4476,42 @@ impl PodRuntime for RtPodRuntime {
     }
 
     async fn create_container(&self, cfg: &ContainerConfig) -> Result<()> {
-        let spec = container_spec(cfg)?;
+        let mut spec = container_spec(cfg)?;
         require_layers(&cfg.image.layers)?;
         let layers = cfg.image.layers.clone();
         let mounts = cfg.mounts.clone();
-        self.blocking(move |i| i.create_container(spec, &mounts, &layers))
-            .await
+        let devices = cfg.devices.clone();
+        let profile = cfg.security.apparmor_profile.clone();
+        let privileged = cfg.security.privileged;
+        let cname = cfg.name.clone();
+        self.blocking(move |i| {
+            // F-289: the default profile only for an rt that applies it
+            // (an adopted rc11 rt drops the create): [`rt_apparmor_profile_gated`].
+            spec.apparmor_profile = rt_apparmor_profile_gated(
+                &profile,
+                privileged,
+                rustkube_rt::apparmor::host_supports(),
+                || i.localhost_apparmor_support(),
+            )
+            .map_err(|(kind, m)| {
+                err(
+                    kind,
+                    "appArmorProfile",
+                    &format!("container {cname:?}: {m}"),
+                )
+            })?;
+            // F-289: the default profile is loaded before its name is sent:
+            // an adopted older rt (a server upgrade never restarts it) only
+            // applies an already loaded profile (F-286) and would refuse
+            // every container otherwise. A no-op for any other profile, and
+            // skipped when no profile is sent.
+            if let Some(name) = spec.apparmor_profile.as_deref() {
+                rustkube_rt::apparmor::ensure_default_loaded(name)
+                    .map_err(|m| err(ErrorKind::Unsupported, "appArmorProfile", &m))?;
+            }
+            i.create_container(spec, &mounts, &devices, &layers)
+        })
+        .await
     }
 
     async fn start_container(&self, id: &str) -> Result<()> {
@@ -4104,8 +4548,50 @@ impl PodRuntime for RtPodRuntime {
         is_native_handler(runtime_handler)
     }
 
+    /// F-287: every read-only volume `rustkube-rt` binds is recursively
+    /// read-only. The recursive clone's root and each submount it carries
+    /// are remounted `ro` and verified from the trusted mountinfo (fail
+    /// closed, `launch::harden_volume_tree`), and propagation is refused
+    /// on a read-only mount, so no submount arrives later
+    /// (`launch` test `read_only_volume_makes_the_submounts_it_carries_read_only`).
+    fn supports_recursive_read_only_for_handler(&self, runtime_handler: &str) -> bool {
+        is_native_handler(runtime_handler)
+    }
+
     fn supports_pid_target(&self) -> bool {
         true
+    }
+
+    /// F-286 / F-289: `Localhost` is applied (refused at create when not
+    /// loaded); `RuntimeDefault` and unset get the runtime's default profile
+    /// ([`rt_apparmor_profile`]).
+    fn supports_apparmor_profile(&self, _profile: &rk_kubelet::runtime::AppArmorProfile) -> bool {
+        true
+    }
+
+    async fn device_cgroup_support(&self) -> Option<bool> {
+        self.blocking(|i| Ok(i.device_cgroup_support()))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn device_mappings_support(&self) -> Option<bool> {
+        self.blocking(|i| Ok(i.device_mappings_support()))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn localhost_apparmor_support(&self) -> LocalhostAppArmorSupport {
+        self.blocking(|i| Ok(i.localhost_apparmor_support()))
+            .await
+            .unwrap_or_else(|e| LocalhostAppArmorSupport::Unknown(e.to_string()))
+    }
+
+    async fn apparmor_confinement(&self, id: &str) -> Result<AppArmorConfinement> {
+        let id = cid(id)?;
+        self.blocking(move |i| i.apparmor_confinement(id)).await
     }
 
     fn supports_seccomp_profile(&self, profile: &rk_kubelet::runtime::SeccompProfile) -> bool {
@@ -4256,6 +4742,25 @@ mod tests {
     use rustkube_rt::api::{ExitReason, ExitVia};
 
     use super::*;
+
+    /// F-301: the rt's device-bind refusal (an API error whose text carries
+    /// `DEVCG_REFUSED`) becomes `DeviceCgroupUnavailable`; any other start
+    /// error keeps its kind.
+    #[test]
+    fn devcg_refusal_maps_to_its_own_kind() {
+        let refused = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "rt error FailedPrecondition: mount /dev/dri: {}; refusing",
+                rustkube_rt::devcg::DEVCG_REFUSED
+            ),
+        );
+        let e = rt_err("start container", &refused);
+        assert_eq!(e.kind(), ErrorKind::DeviceCgroupUnavailable);
+        assert!(e.detail().contains("start container"), "{}", e.detail());
+        let other = io::Error::new(io::ErrorKind::PermissionDenied, "mount /dev/dri: EPERM");
+        assert_eq!(rt_err("start container", &other).kind(), ErrorKind::Runtime);
+    }
 
     /// P0-2: the writable rootfs overlay is mounted `nodev`, and a reused
     /// overlay is remounted adding `MS_NODEV` while every existing
@@ -4529,6 +5034,172 @@ mod tests {
         assert!(pod_cgroup_usage(&root, other, &[]).is_none());
     }
 
+    /// F-289: containerd's `generateApparmorSpecOpts` matrix (failing before:
+    /// unset and `RuntimeDefault` mapped to no profile).
+    #[test]
+    fn apparmor_default_profile_matrix() {
+        use rk_kubelet::runtime::AppArmorProfile as P;
+        const D: Option<&str> = Some(rustkube_rt::apparmor::DEFAULT_PROFILE);
+        const NS: &str = "failed to generate apparmor spec opts: apparmor is not supported";
+        let lh = || P::Localhost("deny-write".into());
+        for (p, privileged, supported, want) in [
+            (P::Unset, false, true, Ok(D)),
+            (P::RuntimeDefault, false, true, Ok(D)),
+            (P::Unset, true, true, Ok(None)),
+            (P::RuntimeDefault, true, true, Ok(None)),
+            (P::Unconfined, false, true, Ok(None)),
+            (lh(), false, true, Ok(Some("deny-write"))),
+            (lh(), true, true, Ok(Some("deny-write"))),
+            (P::Unset, false, false, Ok(None)),
+            (P::Unconfined, false, false, Ok(None)),
+            (P::RuntimeDefault, false, false, Err(NS)),
+            (P::RuntimeDefault, true, false, Err(NS)),
+            (lh(), false, false, Ok(Some("deny-write"))),
+        ] {
+            let got = rt_apparmor_profile(&p, privileged, supported);
+            let got = got.as_ref().map(Option::as_deref).map_err(String::as_str);
+            assert_eq!(
+                got, want,
+                "{p:?} privileged={privileged} supported={supported}"
+            );
+        }
+    }
+
+    /// F-289 r7 (failing before: an adopted rc11 rt, `Missing`, got the
+    /// default profile for every unset container and dropped the create):
+    /// every (probe state x profile) cell, and no probe outside the scope.
+    #[test]
+    fn apparmor_default_profile_follows_rt_support() {
+        use LocalhostAppArmorSupport as S;
+        use rk_kubelet::runtime::AppArmorProfile as P;
+        const D: Option<&str> = Some(rustkube_rt::apparmor::DEFAULT_PROFILE);
+        let lh = || P::Localhost("deny-write".into());
+        let unknown = || S::Unknown("connect: refused".into());
+        for state in [S::Applies, S::Missing, unknown()] {
+            for (p, privileged) in [
+                (P::Unset, false),
+                (P::RuntimeDefault, false),
+                (lh(), false),
+                (P::Unconfined, false),
+                (P::Unset, true),
+                (P::RuntimeDefault, true),
+                (lh(), true),
+            ] {
+                for supported in [true, false] {
+                    let probed = std::cell::Cell::new(false);
+                    let got = rt_apparmor_profile_gated(&p, privileged, supported, || {
+                        probed.set(true);
+                        state.clone()
+                    });
+                    let in_scope =
+                        supported && !privileged && matches!(p, P::Unset | P::RuntimeDefault);
+                    let ctx =
+                        format!("{state:?} {p:?} privileged={privileged} supported={supported}");
+                    assert_eq!(probed.get(), in_scope, "probe only in scope: {ctx}");
+                    let got = got.as_ref().map(Option::as_deref);
+                    if !in_scope {
+                        let plain = rt_apparmor_profile(&p, privileged, supported);
+                        let plain = plain.as_ref().map(Option::as_deref);
+                        assert_eq!(
+                            got.map_err(|e| e.1.as_str()),
+                            plain.map_err(String::as_str),
+                            "{ctx}"
+                        );
+                        continue;
+                    }
+                    match (&state, &p) {
+                        (S::Applies, _) => assert_eq!(got, Ok(D), "{ctx}"),
+                        (S::Missing, P::Unset) => assert_eq!(got, Ok(None), "{ctx}"),
+                        (S::Missing, _) => {
+                            let e = got.expect_err(&ctx);
+                            assert_eq!(e.0, ErrorKind::Unsupported, "{ctx}");
+                            assert!(e.1.contains(APPARMOR_RESTART_HINT), "{ctx}: {}", e.1);
+                        }
+                        (S::Unknown(_), _) => {
+                            let e = got.expect_err(&ctx);
+                            assert_eq!(e.0, ErrorKind::Runtime, "{ctx}");
+                            assert!(e.1.contains("not known yet"), "{ctx}: {}", e.1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// F-300: plugin devices become rt mappings in order, with access bits
+    /// and no node named (rt resolves it from the passed fd); too many, bad
+    /// permissions or a relative path are refused before any fd is opened.
+    #[test]
+    fn device_specs_map_plugin_devices() {
+        use rustkube_rt::api::{
+            DEVICE_ACCESS_MKNOD, DEVICE_ACCESS_READ, DEVICE_ACCESS_WRITE, DeviceKind, MAX_DEVICES,
+        };
+        let dev = |c: &str, p: &str| DeviceMapping {
+            host_path: "/dev/null".to_owned(),
+            container_path: c.to_owned(),
+            permissions: p.to_owned(),
+        };
+        let mut cfg = container_cfg();
+        assert!(container_spec(&cfg).expect("spec").devices.is_empty());
+        cfg.devices = vec![dev("/dev/gpu0", "rw"), dev("/dev/gpu1", "rwm")];
+        let spec = container_spec(&cfg).expect("spec");
+        let got: Vec<_> = spec
+            .devices
+            .iter()
+            .map(|d| {
+                (
+                    d.container_path.as_str(),
+                    d.access,
+                    d.kind,
+                    d.major,
+                    d.minor,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "/dev/gpu0",
+                    DEVICE_ACCESS_READ | DEVICE_ACCESS_WRITE,
+                    DeviceKind::Unresolved,
+                    0,
+                    0
+                ),
+                (
+                    "/dev/gpu1",
+                    DEVICE_ACCESS_READ | DEVICE_ACCESS_WRITE | DEVICE_ACCESS_MKNOD,
+                    DeviceKind::Unresolved,
+                    0,
+                    0
+                ),
+            ]
+        );
+        for bad in [
+            vec![dev("/dev/gpu0", "")],
+            vec![dev("/dev/gpu0", "x")],
+            vec![dev("dev/gpu0", "rw")],
+            (0..=MAX_DEVICES)
+                .map(|i| dev(&format!("/dev/d{i}"), "r"))
+                .collect(),
+        ] {
+            cfg.devices = bad;
+            assert_eq!(
+                container_spec(&cfg).expect_err("refused").kind(),
+                ErrorKind::Invalid
+            );
+        }
+        // One fd per node, opened O_PATH at create; a missing node fails.
+        let fds = open_device_nodes(&[dev("/dev/a", "r"), dev("/dev/b", "r")]).expect("open");
+        assert_eq!(fds.len(), 2);
+        let mut missing = dev("/dev/a", "r");
+        missing.host_path = "/nonexistent/rk-device".to_owned();
+        assert_eq!(
+            open_device_nodes(&[missing]).expect_err("missing").kind(),
+            ErrorKind::Runtime
+        );
+    }
+
     #[test]
     fn container_spec_maps_env_ids_and_privilege() {
         let mut cfg = container_cfg();
@@ -4559,6 +5230,13 @@ mod tests {
         assert_eq!(spec.capabilities, CAP_ALL);
         assert!(spec.privileged, "privileged flag reaches ContainerSpec");
         assert!(!spec.unmasked_proc_mount);
+        // F-289: a privileged container never gets the default profile.
+        assert_eq!(spec.apparmor_profile, None);
+        let mut c = cfg.clone();
+        c.security.apparmor_profile =
+            rk_kubelet::runtime::AppArmorProfile::Localhost("deny-write".into());
+        let spec = container_spec(&c).expect("spec");
+        assert_eq!(spec.apparmor_profile.as_deref(), Some("deny-write"));
         assert!(
             !spec.no_new_privs,
             "privileged containers may gain privileges"
@@ -5033,6 +5711,94 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Invalid);
         drop(mounts);
         std::fs::remove_dir(&base).expect("remove temp dir");
+    }
+
+    /// F-298(a): a non-privileged container's `hostPath` is a device source
+    /// ([`device_source_mounts`]) only when its pinned, symlink-resolved
+    /// inode is a device node or lies on the host's `/dev` filesystem: `/dev`
+    /// itself, a symlink to it and `/dev/null` qualify; a regular directory
+    /// (also reached through a symlink) and a non-`hostPath` mount never do.
+    #[test]
+    fn device_sources_follow_the_pinned_inode() {
+        use rustix::fs::FileType as T;
+        let raw = |t: T| t.as_raw_mode() | 0o600;
+        assert!(is_device_source(raw(T::CharacterDevice), 1, None));
+        assert!(is_device_source(raw(T::BlockDevice), 1, Some(9)));
+        assert!(is_device_source(raw(T::Directory), 9, Some(9)));
+        assert!(!is_device_source(raw(T::Directory), 8, Some(9)));
+        assert!(!is_device_source(raw(T::RegularFile), 9, None));
+        let base = (0_u32..)
+            .map(|n| {
+                std::env::temp_dir()
+                    .join(format!("rk-kubelet-rt-devsrc-{}-{n}", std::process::id()))
+            })
+            .find(|p| std::fs::create_dir(p).is_ok())
+            .expect("exclusive temp dir");
+        let regular = base.join("regular");
+        std::fs::create_dir(&regular).expect("mkdir");
+        std::os::unix::fs::symlink("/dev", base.join("host-dev")).expect("symlink");
+        std::os::unix::fs::symlink(&regular, base.join("to-regular")).expect("symlink");
+        let mount = |src: &Path, dst: &str, is_host_path: bool| Mount {
+            host_path: src.to_path_buf(),
+            root: Some(pin_dir(src)),
+            sub_path: String::new(),
+            container_path: dst.to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: !is_host_path,
+            create_missing_sub_path: false,
+            is_host_path,
+            propagation: Default::default(),
+        };
+        let mounts = [
+            mount(Path::new("/dev"), "/dev", true),
+            mount(&base.join("host-dev"), "/host-dev", true),
+            mount(&regular, "/regular", true),
+            mount(&base.join("to-regular"), "/to-regular", true),
+            mount(&regular, "/cache", false),
+        ];
+        let (specs, fds) = prepare_mounts_confined(None, None, &mounts).expect("prepare");
+        let dev_fs = host_dev_fs();
+        let idx = device_source_mounts(&specs, &mounts, &fds, dev_fs).expect("classify");
+        if dev_fs.is_some() {
+            assert_eq!(idx, [0, 1], "{specs:?}");
+        } else {
+            assert!(
+                idx.is_empty(),
+                "/dev is not its own filesystem here: {idx:?}"
+            );
+        }
+        // Never with the tables out of line.
+        let e = device_source_mounts(&specs, &mounts, fds.get(1..).unwrap_or_default(), dev_fs)
+            .expect_err("fd count");
+        assert_eq!(e.kind(), ErrorKind::Invalid);
+        assert!(
+            device_source_mounts(specs.get(1..).unwrap_or_default(), &mounts, &fds, dev_fs)
+                .is_err()
+        );
+        // `/dev/null` as a `CharDevice` hostPath is a device source anywhere.
+        let null = Mount {
+            root: Some(rk_kubelet::runtime::VolumeHandle::new(
+                rustix::fs::open(
+                    "/dev/null",
+                    rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .expect("pin /dev/null"),
+            )),
+            ..mount(&regular, "/null", true)
+        };
+        let one = std::slice::from_ref(&null);
+        let (specs, fds) = prepare_mounts_confined(None, None, one).expect("prepare");
+        assert_eq!(
+            device_source_mounts(&specs, one, &fds, None).expect("null"),
+            [0]
+        );
+        drop((mounts, null));
+        std::fs::remove_file(base.join("host-dev")).ok();
+        std::fs::remove_file(base.join("to-regular")).ok();
+        std::fs::remove_dir(&regular).ok();
+        std::fs::remove_dir(&base).ok();
     }
 
     /// Upstream runc model (`hostPath` outside `--volume-root`, e.g. Sonobuoy
@@ -6526,6 +7292,39 @@ mod tests {
         release_pod_cgroup_at(root_fd.as_fd(), "pod-p2", &mut |_| {}).expect("release");
         assert!(!cg.join("pod-p2").exists());
         release_pod_cgroup_at(root_fd.as_fd(), "pod-p2", &mut |_| {}).expect("idempotent");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// RC16FC-07: the `getdents` liveness probe — the only one cgroupfs /
+    /// kernfs offers, since they keep `st_nlink == 2` after `rmdir` — sees a
+    /// removed pinned directory as removed (rustix reports the `ENOENT` as
+    /// end of stream) and a live or renamed-aside one as alive.
+    #[test]
+    fn getdents_probe_sees_an_rmdired_pinned_directory_as_removed() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-dead-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("pod-p1")).expect("dir");
+        let pinned = rustix::fs::open(
+            dir.join("pod-p1"),
+            pinned_dir_flags(),
+            rustix::fs::Mode::empty(),
+        )
+        .expect("pin");
+        assert!(
+            !getdents_says_removed(pinned.as_fd()).expect("probe"),
+            "live"
+        );
+        std::fs::rename(dir.join("pod-p1"), dir.join("aside")).expect("rename");
+        assert!(
+            !getdents_says_removed(pinned.as_fd()).expect("probe"),
+            "renamed, alive"
+        );
+        std::fs::remove_dir(dir.join("aside")).expect("rmdir");
+        assert!(
+            getdents_says_removed(pinned.as_fd()).expect("probe"),
+            "rmdir'ed"
+        );
+        assert!(pinned_dir_is_removed(pinned.as_fd()).expect("probe"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

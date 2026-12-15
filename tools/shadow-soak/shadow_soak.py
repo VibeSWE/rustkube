@@ -117,7 +117,9 @@ real host lives in this file):
    --disable-agent --node-id <ID> --initial-cluster <SPEC> --pki-dir <DIR>
    --data-dir <PATH> --bind-addr <ADDR:PORT> --raft-bind-addr <ADDR:PORT>
    --no-metrics`` - the shipped ``rustkube-server-ha`` HA voter CLI; the
-   server's ``--help`` must advertise every one of those flags
+   server's ``--help`` must advertise every one of those flags. On each host
+   advertising ``--device-plugin-dir``, pass the empty value to leave K3s's
+   kubelet socket alone. The CPU cap is per host
    (``cpu_quota`` per voter, default and ceiling ``200%``, e.g. ``150%`` on a
    4-core host, never below ``100%``; no other cgroup property throttles it),
    data dirs strictly under ``$HOME/rk-shadow/``, and every API / Raft /
@@ -587,12 +589,13 @@ VOTER_API_BIND_FLAG = "--bind-addr"
 VOTER_RAFT_BIND_FLAG = "--raft-bind-addr"
 VOTER_NO_METRICS_FLAG = "--no-metrics"
 VOTER_SERVER_SUBCOMMAND = ("server",)
-#: Every flag the voter argv passes; ``--help`` must advertise ALL of them.
+#: Mandatory voter flags; ``--help`` must advertise ALL of them.
 VOTER_REQUIRED_SERVER_FLAGS = (VOTER_HA_FLAG, VOTER_DISABLE_AGENT_FLAG, "--node-id", "--initial-cluster",
                                "--pki-dir", "--data-dir", VOTER_API_BIND_FLAG, VOTER_RAFT_BIND_FLAG,
                                VOTER_NO_METRICS_FLAG)
 #: Harness-owned server flags: never taken from `extra_args`.
-VOTER_HARNESS_SERVER_FLAGS = VOTER_REQUIRED_SERVER_FLAGS
+VOTER_DEVICE_PLUGIN_FLAG = "--device-plugin-dir"
+VOTER_HARNESS_SERVER_FLAGS = (*VOTER_REQUIRED_SERVER_FLAGS, VOTER_DEVICE_PLUGIN_FLAG)
 #: Server flags a co-resident voter must never carry (container runtime,
 #: agent enrolment, an unprobed metrics listener, another server mode,
 #: volatile storage).
@@ -1538,7 +1541,7 @@ def parse_usage_flags(usage: str) -> set[str]:
     """Flags advertised in the `Options:` block of `rk-shadow-mirror --help`."""
     flags: set[str] = set()
     for line in usage.splitlines():
-        m = re.match(r"^\s{2}(?:-h,\s+)?(--[a-z0-9][a-z0-9-]*)", line)
+        m = re.match(r"^\s{2}(?:-h,\s+)?(--[a-z0-9][a-z0-9-]*)(?=\s|$)", line)
         if m:
             flags.add(m.group(1))
     return flags
@@ -5667,19 +5670,21 @@ def node_argv(node: VoterNode, argv: list[str]) -> list[str]:
     return list(argv) if node.local else [*node.exec_prefix, shlex.join(argv)]
 
 
-def voter_server_argv(plan: VoterPlan, node: VoterNode) -> list[str]:
+def voter_server_argv(plan: VoterPlan, node: VoterNode, *, disable_plugins: bool = False) -> list[str]:
     """The shipped ``rustkube-server-ha`` HA voter CLI, flag for flag
     (:data:`VOTER_REQUIRED_SERVER_FLAGS`)."""
     return [plan.server_bin, *plan.server_subcommand, VOTER_HA_FLAG, VOTER_DISABLE_AGENT_FLAG,
             "--node-id", str(node.node_id), "--initial-cluster", plan.initial_cluster, "--pki-dir", node.pki_dir,
             "--data-dir", node.data_dir, VOTER_API_BIND_FLAG, f"{plan.bind_host}:{plan.api_port}",
-            VOTER_RAFT_BIND_FLAG, f"{plan.bind_host}:{plan.raft_port}", VOTER_NO_METRICS_FLAG, *plan.extra_args]
+            VOTER_RAFT_BIND_FLAG, f"{plan.bind_host}:{plan.raft_port}", VOTER_NO_METRICS_FLAG,
+            *([VOTER_DEVICE_PLUGIN_FLAG, ""] if disable_plugins else []), *plan.extra_args]
 
 
-def voter_launch_argv(plan: VoterPlan, node: VoterNode) -> list[str]:
+def voter_launch_argv(plan: VoterPlan, node: VoterNode, *, disable_plugins: bool = False) -> list[str]:
     """Guardrail 2: the ONLY way a voter is started."""
     return ["systemd-run", "--user", f"--unit={node.unit}", "-p", f"CPUQuota={node.cpu_quota}",
-            "-p", f"MemoryMax={VOTER_MEMORY_MAX}", "--", *VOTER_NICE_PREFIX, *voter_server_argv(plan, node)]
+            "-p", f"MemoryMax={VOTER_MEMORY_MAX}", "--", *VOTER_NICE_PREFIX,
+            *voter_server_argv(plan, node, disable_plugins=disable_plugins)]
 
 
 def voter_argv_problems(argv: list[str]) -> list[str]:
@@ -5717,6 +5722,10 @@ def voter_argv_problems(argv: list[str]) -> list[str]:
     if missing:
         problems.append(f"voter argv must carry each HA voter flag exactly once, got {missing} wrong "
                         "(shipped rustkube-server-ha CLI)")
+    if VOTER_DEVICE_PLUGIN_FLAG in words:
+        i = words.index(VOTER_DEVICE_PLUGIN_FLAG) + 1
+        if words.count(VOTER_DEVICE_PLUGIN_FLAG) != 1 or server[i:i + 2] != [VOTER_DEVICE_PLUGIN_FLAG, ""]:
+            problems.append(f"{VOTER_DEVICE_PLUGIN_FLAG} must occur once with an empty value")
     bad_flags = sorted({a.split("=", 1)[0] for a in server[1:]} & set(VOTER_FORBIDDEN_SERVER_FLAGS))
     if bad_flags:
         problems.append(f"forbidden voter server flags {bad_flags}")
@@ -5983,24 +5992,28 @@ def check_k3s_snapshots(env: Env, ns: argparse.Namespace, plan: VoterPlan, skew:
     return checks
 
 
-def check_server_help(env: Env, plan: VoterPlan, node: VoterNode) -> Check:
+def check_server_help(env: Env, plan: VoterPlan, node: VoterNode) -> tuple[Check, list[str]]:
     """The server binary on that host must advertise every flag the voter
     argv passes - ALL of :data:`VOTER_REQUIRED_SERVER_FLAGS` (``--ha-cluster``
     ... ``--raft-bind-addr``: only a ``rustkube-server-ha`` build has them)
     plus any ``extra_args`` flag. One missing flag refuses."""
-    server = voter_server_argv(plan, node)
     rc, out, err = env.run(node_argv(node, [plan.server_bin, *plan.server_subcommand, "--help"]), 30.0)
     name = f"{node.name}:server_flags"
     if rc != 0:
         return Check(name, False, f"`{os.path.basename(plan.server_bin)} --help` exited {rc}: "
-                                  f"{(err or out).strip()[:200]}")
+                                  f"{(err or out).strip()[:200]}"), []
     advertised = parse_usage_flags(out)
-    needed = {a.split("=", 1)[0] for a in server[1:] if a.startswith("--")} | set(VOTER_REQUIRED_SERVER_FLAGS)
+    # The help entry follows the device options. Reject incomplete output
+    # instead of mistaking it for a binary predating device plugins.
+    needed = set(VOTER_REQUIRED_SERVER_FLAGS) | {"--help"}
+    argv = voter_launch_argv(plan, node, disable_plugins=VOTER_DEVICE_PLUGIN_FLAG in advertised)
+    server = argv[argv.index("--") + 1 + len(VOTER_NICE_PREFIX):]
+    needed.update(a.split("=", 1)[0] for a in server[1:] if a.startswith("--"))
     missing = sorted(needed - advertised)
     return Check(name, not missing, f"server does not advertise {missing}; refusing (HA voter mode needs the "
                                     "rustkube-server-ha build of rustkube-server-single)" if missing
                  else f"all {len(needed)} flags advertised (incl. {VOTER_HA_FLAG} {VOTER_DISABLE_AGENT_FLAG})",
-                 fatal=bool(missing))
+                 fatal=bool(missing)), argv if not missing else []
 
 
 def check_unit_inactive(env: Env, node: VoterNode) -> Check:
@@ -6020,25 +6033,28 @@ def check_unit_inactive(env: Env, node: VoterNode) -> Check:
                  detail + ("" if ok else "; refusing to start a second voter (run kill-switch first)"))
 
 
-def voter_guardrail_checks(ns: argparse.Namespace, env: Env, plan: VoterPlan) -> list[Check]:
+def voter_guardrail_checks(ns: argparse.Namespace, env: Env, plan: VoterPlan) -> tuple[list[Check], dict[str, list[str]]]:
     """All voter-preflight checks on every node (read-only)."""
     slo = merge_slo(DEFAULT_SLO, getattr(ns, "slo_config", None), getattr(ns, "slo", []) or [])
     checks: list[Check] = []
+    launches: dict[str, list[str]] = {}
     for node in plan.nodes:
-        argv = voter_launch_argv(plan, node)
-        problems = voter_argv_problems(argv)
-        checks.append(Check(f"{node.name}:launch_argv", not problems, "; ".join(problems) or shlex.join(argv),
-                            fatal=bool(problems)))
         checks.append(check_node_non_root(env, node))
         checks.append(check_node_home(env, node))
         checks.append(check_ports_free_ss(env, node, plan.ports))
         if node.local:
             checks.append(check_ports_bindable(env, node, plan.ports))
         checks.append(check_unit_inactive(env, node))
-        checks.append(check_server_help(env, plan, node))
+        probe, argv = check_server_help(env, plan, node)
+        checks.append(probe)
+        if probe.ok:
+            problems = voter_argv_problems(argv)
+            checks.append(Check(f"{node.name}:launch_argv", not problems, "; ".join(problems) or shlex.join(argv),
+                                fatal=bool(problems)))
+            launches[node.name] = argv
     skew = float(slo["max_clock_skew_secs"])
     checks += check_k3s_snapshots(env, ns, plan, skew)
-    return checks
+    return checks, launches
 
 
 def coresident_mirror_checks(ns: argparse.Namespace, env: Env) -> list[Check]:
@@ -6071,10 +6087,10 @@ def _voter_plan(ns: argparse.Namespace) -> VoterPlan:
 
 def cmd_voter_preflight(ns: argparse.Namespace, env: Env) -> int:
     plan = _voter_plan(ns)
-    checks = voter_guardrail_checks(ns, env, plan)
+    checks, launches = voter_guardrail_checks(ns, env, plan)
     ok = all(c.ok for c in checks)
     env.out(json.dumps({"schema": VOTER_SCHEMA, "mode": "voter-preflight", "ok": ok, "ports": plan.ports,
-                        "launch": {n.name: node_argv(n, voter_launch_argv(plan, n)) for n in plan.nodes},
+                        "launch": {n.name: node_argv(n, launches[n.name]) for n in plan.nodes if n.name in launches},
                         "checks": [c.as_dict() for c in checks]}, indent=2, sort_keys=True) + "\n")
     return EXIT_OK if ok else EXIT_FAIL
 
@@ -6421,7 +6437,7 @@ def cmd_voter_deploy(ns: argparse.Namespace, env: Env) -> int:
     time >= ``--stagger-secs`` apart with every host's K3s quiet, and a slow
     K3s apply during the deploy aborts it."""
     plan = _voter_plan(ns)
-    checks = voter_guardrail_checks(ns, env, plan)
+    checks, launches = voter_guardrail_checks(ns, env, plan)
     stagger_why = stagger_problem(ns)
     checks.append(Check("stagger", not stagger_why, stagger_why or
                         f"voters start one at a time >= {ns.stagger_secs}s apart, each after "
@@ -6442,7 +6458,7 @@ def cmd_voter_deploy(ns: argparse.Namespace, env: Env) -> int:
             if not gate.ok:
                 failed = True
                 break
-            argv = voter_launch_argv(plan, node)
+            argv = launches[node.name]
             problems = voter_argv_problems(argv)
             if problems:  # re-validated right before exec
                 steps.append(Check(f"{node.name}:launch", False, "; ".join(problems)))
@@ -6499,7 +6515,7 @@ def cmd_voter_deploy(ns: argparse.Namespace, env: Env) -> int:
                 and len(started) == 2 * len(plan.nodes) and all(c.ok for c in steps))
     env.out(json.dumps({"schema": VOTER_SCHEMA, "mode": "voter-deploy", "ok": deployed or (ok and ns.dry_run),
                         "dry_run": ns.dry_run, "preflight_ok": ok, "started": started, "rolled_back": rolled_back,
-                        "launch": {n.name: node_argv(n, voter_launch_argv(plan, n)) for n in plan.nodes},
+                        "launch": {n.name: node_argv(n, launches[n.name]) for n in plan.nodes if n.name in launches},
                         "watchdog": {n.name: node_argv(n, watchdog_timer_argv(plan, n)) for n in plan.nodes},
                         "checks": [c.as_dict() for c in checks], "steps": [c.as_dict() for c in steps]},
                        indent=2, sort_keys=True) + "\n")

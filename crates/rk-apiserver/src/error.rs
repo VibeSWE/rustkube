@@ -26,6 +26,10 @@ struct Inner {
 
 const _: () = assert!(core::mem::size_of::<ApiError>() <= 24);
 
+/// Reason text of [`ApiError::admission_changed_exact_write`].
+pub const ADMISSION_CHANGED_EXACT_WRITE: &str = "mutating admission changed an internal write \
+     that allows no other change; the write was abandoned";
+
 /// etcd's `rpctypes.ErrRequestTooLarge` text: the `413` message of a write whose object is
 /// over [`rk_store_api::MAX_OBJECT_BYTES`] ([`StoreError::EntityTooLarge`]).
 pub const ETCD_TOO_LARGE: &str = "etcdserver: request is too large";
@@ -312,15 +316,19 @@ impl ApiError {
     }
 
     /// The generic `404 the server could not find the requested resource`.
+    /// Includes an empty `details: {}` object (upstream `errors.NewGenericServerResponse` /
+    /// `K2-404-details`) so clients such as `kubectl debug` never nil-deref `Status.Details`.
     #[cold]
     #[inline(never)]
     #[must_use]
     pub fn route_not_found() -> Self {
-        boxed(Status::failure(
+        let mut s = Status::failure(
             404,
             "NotFound",
             "the server could not find the requested resource",
-        ))
+        );
+        s.details = Some(Box::new(StatusDetails::default()));
+        boxed(s)
     }
 
     /// `errors.NewForbidden`.
@@ -337,6 +345,22 @@ impl ApiError {
     #[must_use]
     pub fn unauthorized(msg: &str) -> Self {
         boxed(Status::unauthorized(msg))
+    }
+
+    /// F-251: mutating admission changed an [`crate::pipeline::WriteOpts::exact`]
+    /// internal write, which is abandoned uncommitted (`409`, message
+    /// [`ADMISSION_CHANGED_EXACT_WRITE`]).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn admission_changed_exact_write(qr: GroupResource<'_>, name: &str) -> Self {
+        boxed(Status::conflict(qr, name, ADMISSION_CHANGED_EXACT_WRITE))
+    }
+
+    /// `true` for [`Self::admission_changed_exact_write`].
+    #[must_use]
+    pub fn is_admission_changed_exact_write(&self) -> bool {
+        self.code() == 409 && self.message().ends_with(ADMISSION_CHANGED_EXACT_WRITE)
     }
 
     /// `errors.NewInternalError`.
@@ -488,6 +512,24 @@ impl ApiError {
             retry_after_seconds: 1,
             ..StatusDetails::default()
         }));
+        boxed(s)
+    }
+
+    /// `errors.NewTimeoutError("request did not complete within requested
+    /// timeout - context deadline exceeded", 0)` (504, upstream
+    /// `endpoints/handlers/finisher/finisher.go:146`): a PATCH, PUT or
+    /// DELETE that kept losing write races until its re-read budget ran out.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub(crate) fn patch_retry_timeout() -> Self {
+        let mut s = Status::failure(
+            504,
+            "Timeout",
+            "Timeout: request did not complete within requested timeout - context deadline exceeded",
+        );
+        // `NewTimeoutError` always sets `Details{RetryAfterSeconds: 0}` (`"details": {}`).
+        s.details = Some(Box::new(StatusDetails::default()));
         boxed(s)
     }
 

@@ -1055,6 +1055,7 @@ def main() -> int:
             "missing": tally["missing"],
             "missingByOwner": tally["missingByOwner"],
             "byGroupVersion": tally["byGroupVersion"],
+            "addons": tally["addons"],
         }
         report["failures"] += [f"surface: {f}" for f in failures]
 

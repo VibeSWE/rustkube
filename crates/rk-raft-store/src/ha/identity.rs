@@ -118,36 +118,64 @@ pub fn read_voter_identity(store_dir: &Path) -> io::Result<Option<VoterIdentity>
     VoterIdentity::decode(&text).map(Some).map_err(bad)
 }
 
-/// Durably writes `id` as `store_dir`'s [`VOTER_ID_FILE`] (temp file, `fsync`,
-/// rename, directory `fsync`).
+/// Durably publishes `id` as `store_dir`'s FIRST [`VOTER_ID_FILE`]: a fresh temp
+/// file of this writer only (`O_EXCL`, `fsync`), hard-linked onto the record (which
+/// never replaces one), then the directory `fsync`.
+///
+/// F-163 (Astra rc5): a record is never overwritten, so of two writers racing on one
+/// store exactly one identity is published and the other gets
+/// [`io::ErrorKind::AlreadyExists`]; callers re-read ([`read_voter_identity`]) and
+/// compare. Changing a recorded identity means removing the file first.
 ///
 /// # Errors
 ///
-/// Any I/O error; the temp file is removed on failure.
+/// [`io::ErrorKind::AlreadyExists`] when a record exists; any other I/O error. The
+/// temp file is always removed.
 pub fn write_voter_identity(store_dir: &Path, id: &VoterIdentity) -> io::Result<()> {
-    let tmp = store_dir.join(format!(".{VOTER_ID_FILE}.tmp"));
-    let res = write_durably(store_dir, &tmp, id);
-    if res.is_err() {
-        drop(fs::remove_file(&tmp));
-    }
-    res
+    let tmp = store_dir.join(format!(".{VOTER_ID_FILE}.{}{TMP_SUFFIX}", unique_suffix()));
+    let res = write_new(&tmp, id).and_then(|()| fs::hard_link(&tmp, store_dir.join(VOTER_ID_FILE)));
+    drop(fs::remove_file(&tmp));
+    res?;
+    fs::File::open(store_dir)?.sync_all()
 }
 
-fn write_durably(store_dir: &Path, tmp: &Path, id: &VoterIdentity) -> io::Result<()> {
+const TMP_SUFFIX: &str = ".tmp";
+
+/// Whether `name` (an entry of a store directory) is a temp file left by
+/// [`write_voter_identity`] (or an older release's `.rk-voter-id.tmp`): never replica
+/// state.
+#[must_use]
+pub fn is_voter_identity_temp(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|n| n.strip_prefix(VOTER_ID_FILE))
+        .is_some_and(|n| n.starts_with('.') && n.ends_with(TMP_SUFFIX))
+}
+
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "{}-{nanos:x}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn write_new(tmp: &Path, id: &VoterIdentity) -> io::Result<()> {
     let mut f = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(tmp)?;
     f.write_all(id.encode().as_bytes())?;
-    f.sync_all()?;
-    fs::rename(tmp, store_dir.join(VOTER_ID_FILE))?;
-    fs::File::open(store_dir)?.sync_all()
+    f.sync_all()
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::*;
 
@@ -177,6 +205,66 @@ mod tests {
             read_voter_identity(&dir).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    /// F-163: a record is never replaced; concurrent first writers publish exactly
+    /// one identity, every loser gets `AlreadyExists`, and no temp file survives.
+    #[test]
+    fn first_identity_is_never_replaced_under_contention() {
+        let dir = std::env::temp_dir().join(format!("rk-voter-id-race-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        let ids: Vec<VoterIdentity> = (1..=8)
+            .map(|n| VoterIdentity {
+                node_id: n,
+                cluster_id: 0xfeed,
+            })
+            .collect();
+        let barrier = std::sync::Barrier::new(ids.len());
+        let results: Vec<io::Result<()>> = std::thread::scope(|s| {
+            let handles: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    let (dir, barrier) = (&dir, &barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        write_voter_identity(dir, id)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let winners: Vec<&VoterIdentity> = ids
+            .iter()
+            .zip(&results)
+            .filter(|(_, r)| r.is_ok())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(winners.len(), 1, "{results:?}");
+        for r in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert_eq!(r.kind(), io::ErrorKind::AlreadyExists, "{r}");
+        }
+        assert_eq!(read_voter_identity(&dir).unwrap(), Some(*winners[0]));
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![VOTER_ID_FILE.to_owned()]);
+        // A later writer never replaces it either.
+        let other = VoterIdentity {
+            node_id: 99,
+            cluster_id: 1,
+        };
+        assert_eq!(
+            write_voter_identity(&dir, &other).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(read_voter_identity(&dir).unwrap(), Some(*winners[0]));
+        assert!(is_voter_identity_temp(".rk-voter-id.tmp"));
+        assert!(is_voter_identity_temp(".rk-voter-id.12-ab-0.tmp"));
+        assert!(!is_voter_identity_temp("rk-voter-id"));
+        assert!(!is_voter_identity_temp(".rk-voter-idx.tmp"));
         drop(fs::remove_dir_all(&dir));
     }
 }

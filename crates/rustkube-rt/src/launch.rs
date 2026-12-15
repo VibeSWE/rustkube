@@ -193,11 +193,13 @@ pub mod applied {
     pub const PID_SHARED: u32 = 1 << 16;
     /// Stayed in the host PID namespace (`hostPID`): no `CLONE_NEWPID`.
     pub const HOST_PID: u32 = 1 << 17;
+    /// The payload `execve`d into its `AppArmor` profile (F-286).
+    pub const APPARMOR: u32 = 1 << 18;
 
     /// Human-readable list of all applied bits.
     #[must_use]
     pub fn describe(f: u32) -> String {
-        const NAMES: [(u32, &str); 17] = [
+        const NAMES: [(u32, &str); 19] = [
             (NET, "net"),
             (UTS, "uts"),
             (IPC, "ipc"),
@@ -208,6 +210,7 @@ pub mod applied {
             (crate::cgroup::applied::MEMORY_MAX, "memory.max"),
             (crate::cgroup::applied::PIDS_MAX, "pids.max"),
             (crate::cgroup::applied::CPU_MAX, "cpu.max"),
+            (crate::cgroup::applied::DEVICES, "devices"),
             (ROOTFS, "rootfs"),
             (READONLY, "readonly"),
             (USER, "user"),
@@ -215,6 +218,7 @@ pub mod applied {
             (SECCOMP, "seccomp"),
             (PID_SHARED, "pid-shared"),
             (HOST_PID, "host-pid"),
+            (APPARMOR, "apparmor"),
         ];
         let v: Vec<&str> = NAMES
             .iter()
@@ -383,6 +387,139 @@ pub struct LaunchSpec {
     pub pid_target: bool,
     /// Install the built-in `RuntimeDefault` seccomp BPF filter.
     pub seccomp_runtime_default: bool,
+    /// `--apparmor-profile <name>` ([`crate::api::ContainerSpec::apparmor_profile`]):
+    /// `init` and every exec session write `exec <name>` to their own
+    /// `attr/apparmor/exec` before anything else ([`crate::apparmor::set_onexec`]),
+    /// so the payload's `execve` enters the profile or the launch fails.
+    /// Refused outside `--isolation full`.
+    pub apparmor_profile: Option<String>,
+    /// `--devcg-attached`, `init` only (F-298(a)): the launcher attached the
+    /// container's default-deny device program
+    /// ([`crate::cgroup::applied::DEVICES`]) before `init` joined the leaf.
+    /// Set by the launcher from its own applied bits when it spawns `init`
+    /// ([`launch_payload`]); refused in every other mode, so rt can never
+    /// assert it. Gates a non-privileged [`LaunchMount::devices`] bind
+    /// ([`check_launch_devcg`]).
+    pub devcg_attached: bool,
+    /// `--device`, F-300: device-plugin devices ([`crate::api::ContainerSpec::devices`]),
+    /// each allowed by the leaf's device program and bind-mounted from its
+    /// passed fd ([`bind_allocated_devices`]); `--isolation full`, a rootfs
+    /// and no user namespace only.
+    pub devices: Vec<LaunchDevice>,
+}
+
+/// F-300: one device-plugin device as the launcher receives it: its node
+/// arrives as a passed `O_PATH` fd that must still be this exact node
+/// ([`check_device_fd`]).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LaunchDevice {
+    /// Absolute destination inside the rootfs.
+    pub container_path: PathBuf,
+    /// `BPF_DEVCG_ACC_*` bits (`rwm` subset, non-empty).
+    pub access: u8,
+    /// Block (else character) device.
+    pub block: bool,
+    /// Device major number.
+    pub major: u32,
+    /// Device minor number.
+    pub minor: u32,
+}
+
+impl LaunchDevice {
+    /// The `--device` node argument `<access>:<c|b>:<major>:<minor>`.
+    fn node_arg(&self) -> String {
+        let ty = if self.block { 'b' } else { 'c' };
+        format!("{}:{ty}:{}:{}", self.access, self.major, self.minor)
+    }
+
+    fn parse_args(it: &mut dyn Iterator<Item = OsString>) -> io::Result<Self> {
+        let node = it.next().ok_or_else(|| bad("--device node"))?;
+        let path = PathBuf::from(it.next().ok_or_else(|| bad("--device container_path"))?);
+        let parsed = node.to_str().and_then(|n| {
+            let mut f = n.split(':');
+            let access: u8 = f.next()?.parse().ok()?;
+            let block = match f.next()? {
+                "b" => true,
+                "c" => false,
+                _ => return None,
+            };
+            let d = Self {
+                container_path: path,
+                access,
+                block,
+                major: f.next()?.parse().ok()?,
+                minor: f.next()?.parse().ok()?,
+            };
+            (f.next().is_none() && d.node_arg() == n).then_some(d)
+        });
+        match parsed {
+            Some(d)
+                if d.access != 0
+                    && d.access & !crate::devcg::ACC_RWM == 0
+                    && d.container_path.is_absolute() =>
+            {
+                Ok(d)
+            }
+            _ => Err(bad("bad --device")),
+        }
+    }
+
+    /// The device-cgroup allow rule for exactly this node.
+    #[must_use]
+    pub const fn rule(&self) -> crate::devcg::DeviceRule {
+        crate::devcg::DeviceRule {
+            ty: if self.block {
+                crate::devcg::DevType::Block
+            } else {
+                crate::devcg::DevType::Char
+            },
+            major: Some(self.major),
+            minor: Some(self.minor),
+            access: self.access,
+        }
+    }
+}
+
+/// F-300: `(block, major, minor)` of a passed device fd, which must name a
+/// character or block device node (a regular file, directory or socket is
+/// refused).
+///
+/// # Errors
+/// `fstat` failure or not a device node.
+pub fn stat_device_fd(fd: BorrowedFd<'_>) -> io::Result<(bool, u32, u32)> {
+    use rustix::fs::FileType;
+    let st = rustix::fs::fstat(fd)?;
+    let block = match FileType::from_raw_mode(st.st_mode) {
+        FileType::BlockDevice => true,
+        FileType::CharacterDevice => false,
+        _ => return Err(bad("passed device fd is not a character or block device")),
+    };
+    #[allow(clippy::useless_conversion)]
+    let rdev = u64::from(st.st_rdev);
+    Ok((block, rustix::fs::major(rdev), rustix::fs::minor(rdev)))
+}
+
+/// F-300: the passed fd still names `d`'s node (type and numbers); a node
+/// replaced since it was granted is refused, never followed.
+///
+/// # Errors
+/// Not a device node, or another one.
+pub fn check_device_fd(fd: BorrowedFd<'_>, d: &LaunchDevice) -> io::Result<()> {
+    if stat_device_fd(fd)? == (d.block, d.major, d.minor) {
+        Ok(())
+    } else {
+        Err(bad(&format!(
+            "device {}: the passed node is not the granted {} {}:{}",
+            d.container_path.display(),
+            if d.block {
+                "block device"
+            } else {
+                "character device"
+            },
+            d.major,
+            d.minor
+        )))
+    }
 }
 
 /// One bind mount as the launcher receives it: the confinement contract of
@@ -411,7 +548,9 @@ pub struct LaunchMount {
     /// Device nodes stay usable on this bind (no `nodev`;
     /// [`crate::api::MountSpec::devices`]); `nosuid` is kept. The launcher
     /// re-authorizes explicit `privileged`, full [`PRIVILEGED_CAPS`] and no
-    /// user namespace ([`check_launch_devices`]) and confines the source
+    /// user namespace ([`check_launch_devices`]), or for a non-privileged
+    /// container the attached device program ([`check_launch_devcg`],
+    /// F-298(a)), and confines the source
     /// (`--volume-root` for path-based mounts, passed `SCM_RIGHTS` fds for
     /// `hostPath`), while trusting rt's privileged CRI client
     /// (`rustkube-kubelet-rt`) to restrict this bit to kubelet-authorized
@@ -628,6 +767,7 @@ impl LaunchSpec {
             "--env" => self.env.push(it.next().ok_or_else(|| bad("--env"))?),
             "--volume-root" => self.volume_root = Some(path(it.next())?),
             "--privileged" => self.privileged = true,
+            "--devcg-attached" => self.devcg_attached = true,
             "--unmasked-proc-mount" => self.unmasked_proc_mount = true,
             "--volume-root-ident" => {
                 let v = it.next().ok_or_else(|| bad("--volume-root-ident"))?;
@@ -635,6 +775,7 @@ impl LaunchSpec {
                     Some(parse_ident(&v).ok_or_else(|| bad("bad --volume-root-ident"))?);
             }
             "--mount" => self.mounts.push(LaunchMount::parse_args(it)?),
+            "--device" => self.devices.push(LaunchDevice::parse_args(it)?),
             "--hostname" => {
                 let v = it.next().ok_or_else(|| bad("--hostname"))?;
                 self.hostname = Some(v.into_string().map_err(|_| bad("bad --hostname"))?);
@@ -659,6 +800,16 @@ impl LaunchSpec {
             }
             "--pid-target" => self.pid_target = true,
             "--seccomp-runtime-default" => self.seccomp_runtime_default = true,
+            "--apparmor-profile" => {
+                let v = it.next().ok_or_else(|| bad("--apparmor-profile"))?;
+                let name = v
+                    .into_string()
+                    .map_err(|v| bad(&format!("bad --apparmor-profile {v:?}")))?;
+                if !crate::api::apparmor_profile_name_ok(&name) {
+                    return Err(bad("bad --apparmor-profile"));
+                }
+                self.apparmor_profile = Some(name);
+            }
             "--host-network" => self.host_network = true,
             "--host-ipc" => self.host_ipc = true,
             "--host-pid" => self.host_pid = true,
@@ -737,6 +888,9 @@ impl LaunchSpec {
         if let Some((rows, cols)) = self.tty_size {
             kv("--tty-size", format!("{rows}x{cols}").as_ref());
         }
+        if let Some(p) = &self.apparmor_profile {
+            kv("--apparmor-profile", p.as_ref());
+        }
         if let Some(v) = &self.volume_root {
             a.push("--volume-root".into());
             a.push(v.as_os_str().to_owned());
@@ -757,6 +911,11 @@ impl LaunchSpec {
                     .into(),
             );
         }
+        for d in &self.devices {
+            a.push("--device".into());
+            a.push(d.node_arg().into());
+            a.push(d.container_path.as_os_str().to_owned());
+        }
         if let Some(u) = self.userns {
             a.push("--userns-host-start".into());
             a.push(u.host_start.to_string().into());
@@ -776,6 +935,7 @@ impl LaunchSpec {
             ("--share-pid", self.share_pid),
             ("--privileged", self.privileged),
             ("--unmasked-proc-mount", self.unmasked_proc_mount),
+            ("--devcg-attached", self.devcg_attached),
         ] {
             if on {
                 a.push(k.into());
@@ -790,6 +950,29 @@ impl LaunchSpec {
 // ---------------------------------------------------------------------------
 // container mode
 // ---------------------------------------------------------------------------
+
+/// The device cgroup of a container leaf (F-301), as containerd's CRI + runc
+/// set it: a privileged container gets every device (`WithAllDevicesAllowed`),
+/// any other one runc's default allow list plus the given extra rules.
+#[derive(Clone, Copy, Debug)]
+enum DevicePolicy<'a> {
+    /// No device program (privileged).
+    AllowAll,
+    /// [`crate::devcg::RUNC_DEFAULT_ALLOW`] followed by these rules.
+    DefaultDeny(&'a [crate::devcg::DeviceRule]),
+}
+
+impl DevicePolicy<'_> {
+    /// The policy of `spec`; `extra` are its device-plugin devices' rules
+    /// ([`LaunchDevice::rule`], F-300).
+    fn of<'a>(spec: &LaunchSpec, extra: &'a [crate::devcg::DeviceRule]) -> DevicePolicy<'a> {
+        if spec.privileged {
+            DevicePolicy::AllowAll
+        } else {
+            DevicePolicy::DefaultDeny(extra)
+        }
+    }
+}
 
 struct LeafGuard {
     leaf: PathBuf,
@@ -807,7 +990,19 @@ impl LeafGuard {
     /// the leaf path is never re-resolved between them.
     /// Any failure after `mkdir` (e.g. a limit the host cannot apply) rolls the leaf
     /// back before returning, so a refused launch never leaks an empty leaf.
-    fn join(leaf: &Path, limits: &LeafLimits) -> io::Result<(Self, u32)> {
+    ///
+    /// F-301: the device policy is attached after the limits and **before**
+    /// the `cgroup.procs` join, so every process of a non-privileged leaf
+    /// runs under it. When the host refuses it (`bpf(2)` blocked by seccomp,
+    /// no `CAP_BPF`, no `CONFIG_CGROUP_BPF`) the container still runs, as before
+    /// F-301: `nodev` on every mount is the device barrier, the applied bits
+    /// lack [`cgroup::applied::DEVICES`] (anything that would drop `nodev`
+    /// must check that bit), and a WARN names the error.
+    fn join(
+        leaf: &Path,
+        limits: &LeafLimits,
+        devices: DevicePolicy<'_>,
+    ) -> io::Result<(Self, u32)> {
         let original = cgroup::self_cgroup()
             .map(|rel| Path::new(crate::rt::CGROUP_ROOT).join(rel.trim_start_matches('/')));
         match std::fs::create_dir(leaf) {
@@ -822,7 +1017,13 @@ impl LeafGuard {
         let joined = cgroup::open_cgroup_dir(leaf).and_then(|dir| {
             // Pinned before the first write, so a rollback also goes through it.
             let dir = guard.dir.insert(dir);
-            let f = cgroup::apply_limits_at(dir, limits)?;
+            let mut f = cgroup::apply_limits_at(dir, limits)?;
+            if let DevicePolicy::DefaultDeny(extra) = devices {
+                match crate::devcg::attach_default_deny(dir, extra) {
+                    Ok(()) => f |= cgroup::applied::DEVICES,
+                    Err(e) => Self::warn_device_cgroup(&e),
+                }
+            }
             cgroup::join_procs(dir)?;
             Ok(f)
         });
@@ -832,6 +1033,34 @@ impl LeafGuard {
                 guard.rollback();
                 Err(e)
             }
+        }
+    }
+
+    /// F-301 fallback: the device program could not be attached; the container
+    /// runs with `nodev` on every mount (the pre-F-301 barrier). A refusal by
+    /// the host's policy is a WARN; the kernel rejecting the program or the
+    /// attachment ([`crate::devcg::is_kernel_rejection`]) is an ERROR, since
+    /// no host setting fixes it.
+    #[cold]
+    #[inline(never)]
+    fn warn_device_cgroup(e: &io::Error) {
+        let _ = writeln!(io::stderr(), "{}", Self::device_cgroup_warning(e));
+    }
+
+    /// The log line of [`Self::warn_device_cgroup`].
+    fn device_cgroup_warning(e: &io::Error) -> String {
+        if crate::devcg::is_kernel_rejection(e) {
+            format!(
+                "rustkube-launch: ERROR device cgroup program rejected by the kernel ({e}): the \
+                 container runs with nodev on every mount and no device program; a RustKube bug, an \
+                 unsupported kernel or 64 programs already on the cgroup, not a host setting"
+            )
+        } else {
+            format!(
+                "rustkube-launch: WARN device cgroup unavailable ({e}): the container runs with \
+                 nodev on every mount and no device program (allow bpf(2) and BPF_PROG_ATTACH \
+                 for the runtime; before Linux 5.11 also raise its RLIMIT_MEMLOCK)"
+            )
         }
     }
 
@@ -1302,6 +1531,8 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
     } else {
         Vec::new()
     };
+    check_launch_device_spec(spec)?;
+    let device_fds = receive_device_fds(sock, spec, id)?;
     let pid_target = if spec.pid_target {
         Some(receive_pid_target(sock, id)?)
     } else {
@@ -1310,7 +1541,9 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
     let mut f = 0;
     let leaf = match &spec.cgroup {
         Some(p) => {
-            let (g, bits) = LeafGuard::join(p, &spec.limits)?;
+            let rules: Vec<crate::devcg::DeviceRule> =
+                spec.devices.iter().map(LaunchDevice::rule).collect();
+            let (g, bits) = LeafGuard::join(p, &spec.limits, DevicePolicy::of(spec, &rules))?;
             f |= bits;
             Some(g)
         }
@@ -1323,7 +1556,7 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
         full,
         f,
         vroot.as_ref(),
-        mount_fds,
+        (mount_fds, device_fds),
         pid_target.as_ref(),
     );
     if res.is_err() {
@@ -2121,6 +2354,100 @@ fn send_mount_source_fds(
     Ok(())
 }
 
+/// F-300: `aux` of a device fd handoff ([`MOUNT_SOURCE_HANDOFF`] record,
+/// `aux = DEVICE_AUX_BASE + device index`), disjoint from every mount index
+/// so a mount fd can never be taken for a device or the other way round.
+pub const DEVICE_AUX_BASE: u32 = 1 << 31;
+
+/// F-300: sends every device fd of `fds` over `sock` in device order, after
+/// the mount source fds (rt to the launcher, the launcher to `init`).
+///
+/// # Errors
+/// Index overflow or a failed send.
+pub fn send_device_fds(sock: BorrowedFd<'_>, id: ContainerId, fds: &[OwnedFd]) -> io::Result<()> {
+    for (idx, fd) in fds.iter().enumerate() {
+        let aux = u32::try_from(idx)
+            .ok()
+            .and_then(|i| DEVICE_AUX_BASE.checked_add(i))
+            .ok_or_else(|| bad("device index overflow"))?;
+        let handoff = Msg {
+            aux,
+            ..Msg::for_id(MOUNT_SOURCE_HANDOFF, id, 0)
+        };
+        wire::send(sock, &handoff, &[fd.as_fd()])?;
+    }
+    Ok(())
+}
+
+/// F-300: receives one fd per `spec.devices` entry on `sock`, in order, each
+/// still the granted node ([`check_device_fd`]).
+///
+/// # Errors
+/// Timeout, EOF, an unexpected record / index, or another node.
+fn receive_device_fds(
+    sock: BorrowedFd<'_>,
+    spec: &LaunchSpec,
+    id: ContainerId,
+) -> io::Result<Vec<OwnedFd>> {
+    let mut out = Vec::with_capacity(spec.devices.len());
+    for (idx, d) in spec.devices.iter().enumerate() {
+        if !wait_readable(Some(sock), INIT_STATUS_TIMEOUT_SECS * 1000) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no device fd handed over for device {idx}"),
+            ));
+        }
+        let expected_aux = u32::try_from(idx)
+            .ok()
+            .and_then(|i| DEVICE_AUX_BASE.checked_add(i))
+            .ok_or_else(|| bad("device index overflow"))?;
+        let fd = match wire::recv(sock)? {
+            Some((msg, mut fds))
+                if msg.op == MOUNT_SOURCE_HANDOFF
+                    && msg.id == id
+                    && msg.aux == expected_aux
+                    && fds.count() == 1 =>
+            {
+                fds.take1().ok_or_else(|| bad("device fd missing"))?
+            }
+            Some(_) => return Err(bad("unexpected record instead of a device fd handoff")),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "control socket closed before a device fd handoff",
+                ));
+            }
+        };
+        check_device_fd(fd.as_fd(), d)?;
+        out.push(fd);
+    }
+    Ok(out)
+}
+
+/// F-300: devices need `--isolation full`, a rootfs, no user namespace
+/// (`hostUsers: false` is refused, as rt does) and at most
+/// [`crate::api::MAX_DEVICES`] entries.
+///
+/// # Errors
+/// `InvalidInput` naming the reason.
+fn check_launch_device_spec(spec: &LaunchSpec) -> io::Result<()> {
+    if spec.devices.is_empty() {
+        return Ok(());
+    }
+    if spec.iso() != Isolation::Full || spec.rootfs.is_none() {
+        return Err(bad("--device requires --isolation full and a rootfs"));
+    }
+    if spec.userns.is_some() {
+        return Err(bad(
+            "device plugins are not supported with hostUsers: false",
+        ));
+    }
+    if spec.devices.len() > crate::api::MAX_DEVICES {
+        return Err(bad("too many --device"));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn launch_payload(
     sock: BorrowedFd<'_>,
@@ -2129,7 +2456,7 @@ fn launch_payload(
     full: bool,
     mut f: u32,
     vroot: Option<&PinnedVolumeRoot>,
-    mount_fds: Vec<Option<OwnedFd>>,
+    (mount_fds, device_fds): (Vec<Option<OwnedFd>>, Vec<OwnedFd>),
     pid_target: Option<&(i32, OwnedFd)>,
 ) -> io::Result<()> {
     if spec.readonly_rootfs && spec.rootfs.is_none() {
@@ -2187,6 +2514,9 @@ fn launch_payload(
         if spec.seccomp_runtime_default {
             f |= applied::SECCOMP;
         }
+        if spec.apparmor_profile.is_some() {
+            f |= applied::APPARMOR;
+        }
     }
     let PayloadStdio {
         out_r,
@@ -2207,8 +2537,14 @@ fn launch_payload(
     let mut cmd = Command::new("/proc/self/exe");
     // argv[0] picks the launch role in the multicall `rustkube` binary.
     cmd.arg0(crate::LAUNCH_ARGV0);
+    // F-298(a): `init` learns whether the device program is attached only
+    // from the launcher's own applied bits, never from rt's argv.
+    let init_spec = LaunchSpec {
+        devcg_attached: f & cgroup::applied::DEVICES != 0,
+        ..spec.clone()
+    };
     cmd.arg("init")
-        .args(spec.to_args())
+        .args(init_spec.to_args())
         .env_clear()
         .stdin(Stdio::from(st_w))
         .stdout(out_w)
@@ -2227,6 +2563,10 @@ fn launch_payload(
     }
     // Close launcher copies immediately after SCM_RIGHTS handoff to `init`.
     drop(mount_fds);
+    if let Err(e) = send_device_fds(st_r.as_fd(), id, &device_fds) {
+        return Err(kill_child(&mut child, e));
+    }
+    drop(device_fds);
     if let Some(target_fds) = pid_target_handoff {
         return handoff_pid_target_payload(
             sock,
@@ -2668,6 +3008,7 @@ fn setup_dev(
     rootfs: BorrowedFd<'_>,
     userns: Option<crate::api::UserNsMapping>,
     host_ipc: bool,
+    privileged: bool,
 ) -> io::Result<()> {
     if host_ipc && userns.is_some() {
         return Err(bad("hostIPC cannot be combined with a user namespace"));
@@ -2722,6 +3063,9 @@ fn setup_dev(
             rustix::mount::mount_bind(Path::new("/dev").join(n), proc_fd_path(node.as_fd())),
         )?;
     }
+    if privileged && userns.is_none() {
+        step("privileged: host devices", bind_host_devices(dev.as_fd()))?;
+    }
     let shm = step("pin /dev/shm", pin_rootfs_dir(dev.as_fd(), "shm"))?;
     if host_ipc {
         bind_host_dev_shm(shm.as_fd())?;
@@ -2744,6 +3088,279 @@ fn setup_dev(
         ("stderr", "/proc/self/fd/2"),
     ] {
         let _ = rustix::fs::symlinkat(target, &dev, name);
+    }
+    Ok(())
+}
+
+/// Top-level `/dev` entries never passed through to a privileged container:
+/// containerd's `HostDevices` skips these directories and `/dev/console`;
+/// `ptmx` stays out too (a host `ptmx` would allocate ptys in the host's
+/// devpts instance), and `/dev/hugepages` is a mount, not a device.
+const HOST_DEV_SKIP: [&str; 10] = [
+    "pts",
+    "shm",
+    "fd",
+    "mqueue",
+    ".lxc",
+    ".lxd-mounts",
+    ".udev",
+    "console",
+    "ptmx",
+    "hugepages",
+];
+/// Bound on the host device nodes passed through (each is one bind mount).
+const MAX_HOST_DEVICES: usize = 4096;
+/// Bound on the `/dev` directory depth walked (`/dev/dri/by-path` is depth 2).
+const MAX_HOST_DEV_DEPTH: usize = 4;
+
+/// The host's char/block device nodes under `root` (`/dev`), as paths
+/// relative to it (symlinks, sockets, FIFOs and regular files are skipped, as
+/// are [`HOST_DEV_SKIP`]), sorted, at most `max`; the second value counts the
+/// nodes found past `max` (never silently dropped: the caller warns).
+fn host_device_nodes(root: &Path, max: usize) -> (Vec<PathBuf>, usize) {
+    use std::os::unix::fs::FileTypeExt as _;
+    let mut out = Vec::new();
+    let mut over = 0usize;
+    let mut stack = vec![(PathBuf::new(), 0usize)];
+    while let Some((rel, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(root.join(&rel)) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            if depth == 0 && name.to_str().is_some_and(|n| HOST_DEV_SKIP.contains(&n)) {
+                continue;
+            }
+            // `DirEntry::file_type` does not follow symlinks.
+            let Ok(ft) = e.file_type() else { continue };
+            let r = rel.join(&name);
+            if ft.is_dir() && depth + 1 < MAX_HOST_DEV_DEPTH {
+                stack.push((r, depth + 1));
+            } else if ft.is_char_device() || ft.is_block_device() {
+                if out.len() < max {
+                    out.push(r);
+                } else {
+                    over += 1;
+                }
+            }
+        }
+    }
+    out.sort();
+    (out, over)
+}
+
+/// The launcher's stderr (the rt log) says when the host has more device
+/// nodes than [`MAX_HOST_DEVICES`]: the rest are not passed through.
+#[cold]
+fn warn_host_devices_capped(over: usize) {
+    let _ = writeln!(
+        io::stderr(),
+        "rustkube-launch: WARN privileged container: host /dev has {over} device \
+         node(s) past the {MAX_HOST_DEVICES} passed through; they are not in the container"
+    );
+}
+
+/// F-298(b): a privileged container sees the host's devices in its `/dev`, as
+/// containerd's CRI gives it (`WithHostDevices` + `WithAllDevicesAllowed`).
+/// Each host char/block node is **bind-mounted** onto a placeholder in the
+/// container's `/dev` tmpfs, which keeps its `nodev` (a node `mknod`ed there
+/// still cannot be opened); the bind's own mount (the host's devtmpfs) governs
+/// opening the device. Parent directories are created fd-relative inside the
+/// fresh tmpfs, never following a symlink. A name already present (the six
+/// standard nodes) is kept. Only for a privileged container without a user
+/// namespace; returns the number of nodes passed through.
+///
+/// The set is a **snapshot at container start**: a device hot-plugged later
+/// does not appear (and one unplugged stays as a dead node) until the
+/// container restarts, as with containerd's privileged containers. The binds
+/// live only in the container's private mount namespace (the launcher made
+/// `/` recursively `MS_PRIVATE` before building the rootfs), so nothing propagates to the
+/// host and they go away with the namespace.
+fn bind_host_devices(dev: BorrowedFd<'_>) -> io::Result<usize> {
+    use rustix::fs::{Mode, OFlags};
+    let host = Path::new("/dev");
+    let mut n = 0usize;
+    let (nodes, over) = host_device_nodes(host, MAX_HOST_DEVICES);
+    if over > 0 {
+        warn_host_devices_capped(over);
+    }
+    for rel in nodes {
+        let mut dir: Option<OwnedFd> = None;
+        let comps: Vec<&std::ffi::OsStr> = rel.iter().collect();
+        let Some((leaf, parents)) = comps.split_last() else {
+            continue;
+        };
+        let Some(leaf) = leaf.to_str() else { continue };
+        let mut ok = true;
+        for c in parents {
+            let at = dir.as_ref().map_or(dev, OwnedFd::as_fd);
+            match rustix::fs::mkdirat(at, *c, Mode::from_raw_mode(0o755)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            match rustix::fs::openat(
+                at,
+                *c,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(d) => dir = Some(d),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let at = dir.as_ref().map_or(dev, OwnedFd::as_fd);
+        match rustix::fs::openat(
+            at,
+            leaf,
+            OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(f) => drop(f),
+            // Already there (one of the six standard nodes): keep it.
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(e) => return Err(e.into()),
+        }
+        let node = rk_mount::open_beneath_no_symlinks(at, leaf, OFlags::PATH | OFlags::CLOEXEC)
+            .map_err(rk_err("pin host device placeholder"))?;
+        match rustix::mount::mount_bind(host.join(&rel), proc_fd_path(node.as_fd())) {
+            Ok(()) => n += 1,
+            // The node vanished (hot-unplug) between the walk and the bind.
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(n)
+}
+
+/// F-300: a detached clone of each device node (`open_tree(OPEN_TREE_CLONE)`
+/// of its passed fd, re-checked against the grant first), made `nosuid` and
+/// `MS_PRIVATE`, taken while still in the node's mount namespace (a clone
+/// from another namespace is refused with `EINVAL`).
+///
+/// # Errors
+/// Another node, or a failed clone.
+fn clone_device_trees(spec: &LaunchSpec, fds: Vec<OwnedFd>) -> io::Result<Vec<OwnedFd>> {
+    use rustix::mount::OpenTreeFlags;
+    if fds.len() != spec.devices.len() {
+        return Err(bad("device fds do not match --device"));
+    }
+    let mut trees = Vec::with_capacity(fds.len());
+    for (d, fd) in spec.devices.iter().zip(fds) {
+        check_device_fd(fd.as_fd(), d)?;
+        let tree = step(
+            "device: clone node",
+            rustix::mount::open_tree(
+                &fd,
+                "",
+                OpenTreeFlags::AT_EMPTY_PATH
+                    | OpenTreeFlags::OPEN_TREE_CLONE
+                    | OpenTreeFlags::OPEN_TREE_CLOEXEC,
+            ),
+        )?;
+        // A plugin usually passes nodes on devtmpfs. Keep their metadata
+        // read-only for verify_kernel_fs_mounts_under. This does not make
+        // device I/O read-only: the leaf's device rules govern that access.
+        let mut attrs = sys::MOUNT_ATTR_NOSUID;
+        if !spec.privileged {
+            attrs |= sys::MOUNT_ATTR_RDONLY;
+        }
+        step(
+            "device: harden clone",
+            sys::mount_setattr_attrs(tree.as_fd(), attrs, sys::MS_PRIVATE, false),
+        )?;
+        trees.push(tree);
+    }
+    Ok(trees)
+}
+
+/// F-300: attaches each cloned device node ([`clone_device_trees`]) at its
+/// `container_path` inside the rootfs (upstream: the device plugin's
+/// `DeviceSpec` becomes an OCI device). The placeholder is created
+/// `O_EXCL` (an existing non-directory is reused) under parents made
+/// fd-relative, never following a symlink; the node's own mount governs
+/// opening it, and the leaf's device program allows exactly the granted
+/// access (an unallocated sibling stays `EPERM`). Two mappings of one path
+/// are identical (rt refuses otherwise), so the first one wins.
+///
+/// # Errors
+/// A path component that is not a directory, or a failed attach.
+fn bind_allocated_devices(
+    root: BorrowedFd<'_>,
+    devices: &[LaunchDevice],
+    trees: Vec<OwnedFd>,
+) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::mount::MoveMountFlags;
+    let mut done: Vec<&Path> = Vec::with_capacity(devices.len());
+    for (d, tree) in devices.iter().zip(trees) {
+        if done.contains(&d.container_path.as_path()) {
+            continue;
+        }
+        let rel = d
+            .container_path
+            .strip_prefix("/")
+            .map_err(|_| bad("device container_path is not absolute"))?;
+        let comps: Vec<&std::ffi::OsStr> = rel.iter().collect();
+        let Some((leaf, parents)) = comps.split_last() else {
+            return Err(bad("device container_path is the root"));
+        };
+        let leaf = leaf
+            .to_str()
+            .ok_or_else(|| bad("device container_path is not UTF-8"))?;
+        let mut dir: Option<OwnedFd> = None;
+        for c in parents {
+            let at = dir.as_ref().map_or(root, OwnedFd::as_fd);
+            match rustix::fs::mkdirat(at, *c, Mode::from_raw_mode(0o755)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            dir = Some(step(
+                "device: open parent",
+                rustix::fs::openat(
+                    at,
+                    *c,
+                    OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ),
+            )?);
+        }
+        let at = dir.as_ref().map_or(root, OwnedFd::as_fd);
+        match rustix::fs::openat(
+            at,
+            leaf,
+            OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(f) => drop(f),
+            Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let target = rk_mount::open_beneath_no_symlinks(at, leaf, OFlags::PATH | OFlags::CLOEXEC)
+            .map_err(rk_err("device: pin placeholder"))?;
+        let st = rustix::fs::fstat(&target)?;
+        if rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Directory {
+            return Err(bad(&format!(
+                "device {}: a directory is in the way",
+                d.container_path.display()
+            )));
+        }
+        step(
+            "device: attach node",
+            rustix::mount::move_mount(
+                tree.as_fd(),
+                "",
+                target.as_fd(),
+                "",
+                MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+            ),
+        )?;
+        done.push(&d.container_path);
     }
     Ok(())
 }
@@ -3458,6 +4075,14 @@ pub fn check_mount_devices(
     if !devices || mount_devices_authorized(privileged, caps, userns) {
         return Ok(());
     }
+    if !privileged && !userns {
+        // F-298(a): a non-privileged container's device bind (upstream: a
+        // `hostPath` such as `/dev/dri`, with opens decided by the device
+        // cgroup) is deferred to `init`, which attaches it without `nodev`
+        // only once the launcher confirmed the default-deny device program
+        // ([`check_launch_devcg`]).
+        return Ok(());
+    }
     let why = if userns {
         "is not allowed in a pod with hostUsers: false"
     } else {
@@ -3486,6 +4111,51 @@ pub fn check_launch_devices(spec: &LaunchSpec) -> io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// F-298(a): `init`'s gate for a non-privileged [`LaunchMount::devices`]
+/// bind (one [`mount_devices_authorized`] does not cover): it keeps device
+/// nodes usable only when the launcher attached the container's default-deny
+/// device program ([`LaunchSpec::devcg_attached`], from
+/// [`crate::cgroup::applied::DEVICES`]), so opens stay decided by that
+/// program. Without it — the host refused `bpf(2)`, or no cgroup leaf
+/// (`isolation` other than `full`) — the launch is refused before anything
+/// is attached ([`crate::devcg::DEVCG_REFUSED`]), never run `nodev`-less
+/// without the program.
+///
+/// # Errors
+/// [`io::ErrorKind::PermissionDenied`] with [`crate::devcg::DEVCG_REFUSED`].
+pub fn check_launch_devcg(spec: &LaunchSpec) -> io::Result<()> {
+    if spec.devcg_attached {
+        return Ok(());
+    }
+    let userns = spec.userns.is_some();
+    match spec
+        .mounts
+        .iter()
+        .find(|m| m.devices && !mount_devices_authorized(spec.privileged, spec.caps, userns))
+    {
+        Some(m) => Err(devcg_refused(&m.container_path)),
+        // F-300: a device-plugin device is allowed only by the leaf's
+        // program (a privileged container has none and needs none).
+        None => match spec.devices.first().filter(|_| !spec.privileged) {
+            Some(d) => Err(devcg_refused(&d.container_path)),
+            None => Ok(()),
+        },
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn devcg_refused(container_path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "mount {}: {}; refusing",
+            container_path.display(),
+            crate::devcg::DEVCG_REFUSED
+        ),
+    )
 }
 
 /// The launcher's own re-authorization of every bind of `spec` before
@@ -3830,7 +4500,8 @@ fn bind_source_tags(
 /// Opens every bind source beneath the pinned `--volume-root` and clones each
 /// into a detached mount tree while still in `vroot`'s mount namespace.
 /// When `userns_fd` is `Some`, each volume clone is atomically idmapped with
-/// `mount_setattr(MOUNT_ATTR_IDMAP | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSUID [| MOUNT_ATTR_RDONLY])`.
+/// `mount_setattr(MOUNT_ATTR_IDMAP | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSUID)`;
+/// `ro` comes last, in [`apply_bind_mounts`] (F-265).
 ///
 /// `mountPropagation` ([`LaunchMount::propagation`]) is NOT mutated on the
 /// detached clone (Linux >= 6.16 rejects propagation changes on detached
@@ -3886,10 +4557,10 @@ fn prepare_bind_mounts(
         let source = bind_source_tags(m, fd.as_fd(), host_mountinfo.as_deref())?;
         let tree = match userns_fd {
             Some(ufd) => {
-                let mut attrs = sys::MOUNT_ATTR_NODEV | sys::MOUNT_ATTR_NOSUID;
-                if m.read_only {
-                    attrs |= sys::MOUNT_ATTR_RDONLY;
-                }
+                // F-265: never `ro` here: mount points of volumes nested
+                // inside this one are created after it is attached, and
+                // `apply_bind_mounts` makes it read-only last.
+                let attrs = sys::MOUNT_ATTR_NODEV | sys::MOUNT_ATTR_NOSUID;
                 let what = format!(
                     "idmapped volume bind {} -> {}",
                     m.source_root.display(),
@@ -3988,10 +4659,13 @@ fn verify_bind_propagation(
 /// once more on the detached tree, then `move_mount` below the private
 /// rootfs bind, which keeps the tree's own peer-group relation) and then
 /// [`harden_volume_tree`]ed: its root **and every nested submount** gets
-/// [`pod_volume_attrs`] (`nodev,nosuid`, plus `ro` when requested); the
+/// [`pod_volume_attrs`] (`nodev,nosuid`); the
 /// root's effective flags are verified on the attached fd and its
 /// peer-group relation to the source is proven from the trusted
-/// `mountinfo` ([`check_propagation_tags`]). Finally every
+/// `mountinfo` ([`check_propagation_tags`]). Once every bind is attached
+/// (so mount points of volumes nested inside a read-only volume could be
+/// created, F-265), each read-only volume's own mounts are remounted `ro`
+/// and verified through its pinned fd. Finally every
 /// destination must still resolve to exactly its own attached mount
 /// (mount-id equality): nothing shadowed, nothing redirected.
 fn apply_bind_mounts(
@@ -4001,15 +4675,20 @@ fn apply_bind_mounts(
     userns: Option<crate::api::UserNsMapping>,
     mi: &OwnedFd,
     harden_kernel_fs: bool,
+    devcg: bool,
 ) -> io::Result<Vec<AppliedMount>> {
     use rustix::fs::OFlags;
     if mounts.is_empty() {
         return Ok(Vec::new());
     }
     // Defense-in-depth (before anything is attached): a non-privileged
-    // container never gets a bind without `nodev`, whatever the spec says
-    // ([`check_launch_devices`] already refused it).
-    if let Some(m) = mounts.iter().find(|m| harden_kernel_fs && m.devices) {
+    // container never gets a bind without `nodev` unless its device program
+    // is attached (`devcg`, F-298(a); [`check_launch_devcg`] already
+    // refused it).
+    if let Some(m) = mounts
+        .iter()
+        .find(|m| harden_kernel_fs && m.devices && !devcg)
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -4064,13 +4743,17 @@ fn apply_bind_mounts(
                 tree.attach(&target, propagation)?
             }
         };
+        // F-265: `nodev,nosuid` (and the forced kernel pseudo-fs `ro`) now,
+        // the requested `ro` only once every bind is attached: a volume
+        // nested inside this one needs its mount point created first.
         let mode = VolumeMode {
-            read_only: m.read_only,
+            read_only: false,
             harden_kernel_fs,
             devices: m.devices,
+            devcg,
         };
-        let tree_ids = harden_volume_tree(fd.as_fd(), mount_id, mi, mode)?;
-        verify_volume_flags(&fd, m.read_only, m.devices)?;
+        let tree_ids = harden_volume_tree(fd.as_fd(), mount_id, mi, mode, None)?;
+        verify_volume_flags(&fd, false, m.devices)?;
         verify_bind_propagation(m, src.source, mount_id, mi)?;
         applied.push(AppliedMount {
             index: i,
@@ -4080,6 +4763,27 @@ fn apply_bind_mounts(
             devices: m.devices,
             tree_ids,
         });
+    }
+    // F-265 (runc `finalizeRootfs` ordering): read-only last. Every mount
+    // point, including those of volumes nested inside a read-only volume
+    // (K3s CoreDNS `/etc/coredns/custom` inside `/etc/coredns`), now exists;
+    // each read-only volume's own mounts (`tree_ids`: its root and the
+    // submounts its recursive clone carried, never a later bind attached
+    // beneath it) are remounted `ro` and verified through the pinned fd.
+    // Plain and idmapped (`hostUsers: false`) trees alike: neither is cloned
+    // read-only any more (F-267 covers the idmapped path). runc parity: a
+    // `readOnly` hostPath parent therefore gets the mount points of volumes
+    // nested inside it created **on the host**, in its source directory,
+    // while it is still writable (before anything in the container runs).
+    for a in applied.iter().filter(|a| a.read_only) {
+        let mode = VolumeMode {
+            read_only: true,
+            harden_kernel_fs,
+            devices: a.devices,
+            devcg,
+        };
+        harden_volume_tree(a.fd.as_fd(), a.mount_id, mi, mode, Some(&a.tree_ids))?;
+        verify_volume_flags(&a.fd, true, a.devices)?;
     }
     for a in &applied {
         let m = mounts.get(a.index).ok_or_else(|| bad("mount index"))?;
@@ -4156,9 +4860,23 @@ pub struct VolumeMode {
     /// kernel pseudo-fs of the tree is forced `ro,noexec`.
     pub harden_kernel_fs: bool,
     /// [`LaunchMount::devices`] (authorized by [`check_launch_devices`],
-    /// hence never together with `harden_kernel_fs`): `nodev` is **not**
-    /// added; `nosuid` still is, and an inherited `nodev` is never cleared.
+    /// hence never together with `harden_kernel_fs` unless [`Self::devcg`]):
+    /// `nodev` is **not** added; `nosuid` still is, and an inherited `nodev`
+    /// is never cleared.
     pub devices: bool,
+    /// F-298(a): the container's default-deny device program is attached
+    /// ([`LaunchSpec::devcg_attached`]), so a non-privileged
+    /// (`harden_kernel_fs`) bind may honor [`Self::devices`]; kernel
+    /// pseudo-filesystems stay forced `ro,noexec`.
+    pub devcg: bool,
+}
+
+impl VolumeMode {
+    /// `nodev` is left off: [`Self::devices`] of a privileged container, or
+    /// of a non-privileged one whose device program is attached.
+    const fn keeps_devices(self) -> bool {
+        self.devices && (!self.harden_kernel_fs || self.devcg)
+    }
 }
 
 /// `MS_REMOUNT | MS_BIND` flags of one mount of a pod-volume tree: the
@@ -4206,6 +4924,7 @@ pub fn volume_remount_flags_for(
             read_only,
             harden_kernel_fs,
             devices: false,
+            devcg: false,
         },
         fstype,
     )
@@ -4223,7 +4942,7 @@ pub fn volume_remount_flags_mode(
     let mut f = volume_remount_flags_devices(
         inherited,
         mode.read_only || force_pseudo_ro,
-        mode.devices && !mode.harden_kernel_fs,
+        mode.keeps_devices(),
     );
     if force_pseudo_ro {
         f |= MountFlags::NOEXEC;
@@ -4266,12 +4985,23 @@ pub fn volume_mount_hardened_for_devices(
     harden_kernel_fs: bool,
     devices: bool,
 ) -> bool {
-    let force_pseudo_ro = harden_kernel_fs && is_kernel_pseudo_fstype(&t.fstype);
-    volume_mount_hardened_devices(
+    volume_mount_hardened_mode(
         t,
-        read_only || force_pseudo_ro,
-        devices && !harden_kernel_fs,
-    ) && (!force_pseudo_ro || t.flags.contains(MountFlags::NOEXEC))
+        VolumeMode {
+            read_only,
+            harden_kernel_fs,
+            devices,
+            devcg: false,
+        },
+    )
+}
+
+/// [`volume_mount_hardened_for_devices`] under a full [`VolumeMode`]
+/// ([`VolumeMode::devcg`] lets a non-privileged device bind skip `nodev`).
+fn volume_mount_hardened_mode(t: &RoTarget, mode: VolumeMode) -> bool {
+    let force_pseudo_ro = mode.harden_kernel_fs && is_kernel_pseudo_fstype(&t.fstype);
+    volume_mount_hardened_devices(t, mode.read_only || force_pseudo_ro, mode.keeps_devices())
+        && (!force_pseudo_ro || t.flags.contains(MountFlags::NOEXEC))
 }
 
 /// P0 for a recursively attached pod-volume tree (`root`, mount id
@@ -4291,12 +5021,18 @@ pub fn volume_mount_hardened_for_devices(
 /// With [`VolumeMode::devices`] (an authorized privileged `hostPath` such as
 /// `/dev`, [`check_launch_devices`]) `nodev` is not added — `nosuid` (and
 /// `ro`) still are on every mount of the tree; `devices` together with
-/// `harden_kernel_fs` (a non-privileged container) is refused outright.
+/// `harden_kernel_fs` (a non-privileged container) is refused outright
+/// unless [`VolumeMode::devcg`] (its device program is attached, F-298(a)).
+///
+/// `only` restricts the pass to those mount ids (the read-only-last pass of
+/// [`apply_bind_mounts`], F-265: binds attached beneath the volume later are
+/// not part of it and keep their own mode).
 fn harden_volume_tree(
     root: BorrowedFd<'_>,
     root_id: u64,
     mi: &OwnedFd,
     mode: VolumeMode,
+    only: Option<&[u64]>,
 ) -> io::Result<Vec<u64>> {
     use rk_mount::Errno;
     use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
@@ -4304,8 +5040,9 @@ fn harden_volume_tree(
         read_only,
         harden_kernel_fs,
         devices,
+        devcg,
     } = mode;
-    if devices && harden_kernel_fs {
+    if devices && harden_kernel_fs && !devcg {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "device access (a volume without nodev) requested for a non-privileged container",
@@ -4318,7 +5055,10 @@ fn harden_volume_tree(
     let mut ids = Vec::new();
     let mut forced_ro_ids = Vec::new();
     let info = step("read trusted mountinfo", read_trusted_mountinfo(mi))?;
-    let tree = mounts_under(&info, &canon);
+    let mut tree = mounts_under(&info, &canon);
+    if let Some(only) = only {
+        tree.retain(|t| only.contains(&t.id));
+    }
     if !tree.iter().any(|t| t.id == root_id) {
         return Err(bad(
             "attached pod volume is missing from the trusted mountinfo",
@@ -4377,14 +5117,18 @@ fn harden_volume_tree(
             continue;
         }
         let must_ro = read_only || forced_ro_ids.contains(&t.id);
-        if !volume_mount_hardened_for_devices(&t, must_ro, harden_kernel_fs, devices) {
+        let want = VolumeMode {
+            read_only: must_ro,
+            ..mode
+        };
+        if !volume_mount_hardened_mode(&t, want) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "pod volume mount {} ({}) is not {}nosuid{}",
                     t.abs.display(),
                     t.fstype,
-                    if devices { "" } else { "nodev," },
+                    if want.keeps_devices() { "" } else { "nodev," },
                     if must_ro || (harden_kernel_fs && is_kernel_pseudo_fstype(&t.fstype)) {
                         ",ro"
                     } else {
@@ -4912,7 +5656,7 @@ fn attach_proc_mount(proc_tree: &OwnedFd, target: BorrowedFd<'_>) -> io::Result<
 fn setup_rootfs(
     spec: &LaunchSpec,
     root: &Path,
-    staged: &mut [Option<StagedMount>],
+    (staged, device_trees): (&mut [Option<StagedMount>], Vec<OwnedFd>),
     idmapped_rootfs: Option<OwnedFd>,
     mountinfo: &OwnedFd,
     proc_tree: Option<OwnedFd>,
@@ -4976,7 +5720,7 @@ fn setup_rootfs(
         "verify /proc",
         reopen_mounted(rootfd.as_fd(), "proc", PROC_SUPER_MAGIC),
     )?;
-    setup_dev(rootfd.as_fd(), spec.userns, spec.host_ipc)?;
+    setup_dev(rootfd.as_fd(), spec.userns, spec.host_ipc, spec.privileged)?;
     let cgroup_mount_id = setup_sys(rootfd.as_fd(), spec.userns, spec.cgroup.is_some())?;
     let sys_fd = reopen_mounted(rootfd.as_fd(), "sys", SYSFS_MAGIC)
         .ok()
@@ -4993,7 +5737,9 @@ fn setup_rootfs(
         spec.userns,
         mountinfo,
         harden_kernel_fs,
+        spec.devcg_attached,
     )?;
+    bind_allocated_devices(rootfd.as_fd(), &spec.devices, device_trees)?;
     if spec.readonly_rootfs {
         make_rootfs_readonly(rootfd.as_fd(), mountinfo, &applied)?;
     }
@@ -5079,7 +5825,7 @@ fn mount_host_proc(proc_tree: Option<OwnedFd>) -> io::Result<()> {
 fn build_mounts(
     spec: &LaunchSpec,
     vroot: Option<&PinnedVolumeRoot>,
-    mount_fds: &mut [Option<OwnedFd>],
+    (mount_fds, device_fds): (&mut [Option<OwnedFd>], Vec<OwnedFd>),
     userns_fd: Option<BorrowedFd<'_>>,
     proc_tree: Option<OwnedFd>,
 ) -> io::Result<()> {
@@ -5099,7 +5845,9 @@ fn build_mounts(
     // `mountPropagation` (privileged, writable, no user namespace) and device
     // access itself.
     check_launch_binds(spec)?;
+    check_launch_devcg(spec)?;
     let mut staged = prepare_bind_mounts(vroot, &spec.mounts, mount_fds, userns_fd)?;
+    let device_trees = clone_device_trees(spec, device_fds)?;
     const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
     let idmapped_rootfs = match (&spec.rootfs, spec.userns, userns_fd) {
         (Some(root), Some(m), Some(ufd)) => {
@@ -5153,7 +5901,7 @@ fn build_mounts(
             Some(setup_rootfs(
                 spec,
                 root,
-                &mut staged,
+                (&mut staged, device_trees),
                 idmapped_rootfs,
                 &mountinfo,
                 proc_tree,
@@ -5616,10 +6364,12 @@ pub enum ChildStage {
     AfterSetnsUser = 20,
     /// `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)` (`RuntimeDefault`).
     Seccomp = 21,
+    /// `exec <name>` to `/proc/thread-self/attr/apparmor/exec` (F-286).
+    AppArmor = 22,
 }
 
 impl ChildStage {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::AfterFork,
         Self::SetnsMnt,
         Self::AfterSetnsMnt,
@@ -5641,6 +6391,7 @@ impl ChildStage {
         Self::SetnsUser,
         Self::AfterSetnsUser,
         Self::Seccomp,
+        Self::AppArmor,
     ];
 
     /// Stable name (used in error text).
@@ -5668,6 +6419,7 @@ impl ChildStage {
             Self::SetnsUser => "setns user",
             Self::AfterSetnsUser => "non-dumpable after setns(user)",
             Self::Seccomp => "seccomp",
+            Self::AppArmor => "apparmor onexec",
         }
     }
 
@@ -6138,6 +6890,12 @@ fn prepare_init(
     spec: &LaunchSpec,
     status: Option<&OwnedFd>,
 ) -> io::Result<(IdentityPlan, Command, Option<OwnedFd>)> {
+    // F-286: first, while this thread still sees the host procfs. The
+    // transition happens at the payload's `execve` (no other `execve`
+    // follows in `init`) and is inherited by the `pid_target` payload fork.
+    if let Some(name) = spec.apparmor_profile.as_deref() {
+        apply_apparmor_onexec(spec, name)?;
+    }
     // Trusted host procfs handle of THIS thread, opened before `build_mounts`
     // unshares / pivots: in `pid_target` mode the container's `/proc` is the
     // TARGET's procfs and `init` stays in the host PID namespace, so every
@@ -6175,6 +6933,14 @@ fn prepare_init(
         } else {
             Vec::new()
         };
+        check_launch_device_spec(spec)?;
+        let device_fds = if spec.devices.is_empty() {
+            Vec::new()
+        } else {
+            let id = spec.id.ok_or_else(|| bad("missing --id"))?;
+            let st = status.ok_or_else(|| bad("no launcher status channel"))?;
+            receive_device_fds(st.as_fd(), spec, id)?
+        };
         let proc_tree = if spec.joins_existing_pid_ns() {
             let id = spec.id.ok_or_else(|| bad("missing --id"))?;
             let st = status.ok_or_else(|| bad("no launcher status channel"))?;
@@ -6187,7 +6953,7 @@ fn prepare_init(
         build_mounts(
             spec,
             vroot.as_ref(),
-            &mut mount_fds,
+            (&mut mount_fds, device_fds),
             userns_fd.as_ref().map(|(_, fd)| fd.as_fd()),
             proc_tree,
         )?;
@@ -6281,6 +7047,20 @@ fn prepare_init(
     }
     let cmd = payload_command(spec)?;
     Ok((identity, cmd, proc_task))
+}
+
+/// F-286: `init`'s `aa_change_onexec` (see [`crate::apparmor::set_onexec`]).
+fn apply_apparmor_onexec(spec: &LaunchSpec, name: &str) -> io::Result<()> {
+    if spec.iso() != Isolation::Full {
+        return Err(bad("apparmor profiles require --isolation full"));
+    }
+    let cmd = crate::apparmor::onexec_command(name)?;
+    crate::apparmor::set_onexec(&cmd).map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("apply apparmor profile {name:?}: {e}"),
+        )
+    })
 }
 
 /// `init` mode (pid 1 of the container, or host-PID-ns confined setup stage
@@ -6446,6 +7226,8 @@ fn expect_nondumpable(at: &'static str) -> io::Result<()> {
 /// syscalls only — no `String`, `Vec`, `format!` or file read after `fork`
 /// (async-signal-safe; pinned by `tests/alloc.rs`).
 struct ExecChild {
+    /// F-286: `exec <name>` for [`crate::apparmor::set_onexec`], built before `fork`.
+    apparmor: Option<std::ffi::CString>,
     mnt: Option<OwnedFd>,
     user: Option<OwnedFd>,
     full: bool,
@@ -6465,6 +7247,11 @@ impl ExecChild {
     /// after `setns(user)`, after `setgid`, after `setuid` and right before std's `execve`.
     fn run(&mut self) -> Result<(), ChildErr> {
         check_nondumpable(ChildStage::AfterFork)?;
+        if let Some(cmd) = &self.apparmor {
+            // F-286: in the host mount namespace (its procfs shows this
+            // thread), before `setns(mnt)` and any identity change.
+            ck(ChildStage::AppArmor, crate::apparmor::set_onexec(cmd))?;
+        }
         match self.mnt.take() {
             Some(mnt) => {
                 // `setns(CLONE_NEWNS)` also moves root + cwd to the container's root.
@@ -6640,6 +7427,64 @@ pub fn run_exec_relay(
     exec_session(sock, spec, &target_msg, target, Some(ctl))
 }
 
+/// Where an exec relay launcher came from (F-271): its cgroup v2 directory and
+/// cgroup namespace, opened before it joins the container's leaf and
+/// `setns`es into the container's cgroup namespace. Once the session is
+/// forked (inside the leaf), [`Self::rejoin`] moves the relay back, so the
+/// long-lived relay never counts against the container's `pids.max` — the
+/// session is the only process the exec adds to the container cgroup, as
+/// with runc + containerd (whose shim, the exec process's parent, stays
+/// outside the container cgroup).
+struct CgroupHome {
+    ns: OwnedFd,
+    dir: std::fs::File,
+}
+
+impl CgroupHome {
+    /// # Errors
+    /// No cgroup v2 entry in `/proc/self/cgroup`, or an open failure.
+    fn open() -> io::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        let rel = cgroup::self_cgroup().ok_or_else(|| bad("no cgroup v2 entry for self"))?;
+        let dir = cgroup::open_cgroup_dir(
+            &Path::new(crate::rt::CGROUP_ROOT).join(rel.trim_start_matches('/')),
+        )?;
+        let ns = rustix::fs::open(
+            "/proc/self/ns/cgroup",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(Self { ns, dir })
+    }
+
+    /// Back to the original cgroup namespace (the container's one does not
+    /// even show the original cgroup), then into the original cgroup.
+    ///
+    /// # Errors
+    /// `setns` or the `cgroup.procs` write failed.
+    fn rejoin(self) -> io::Result<()> {
+        step(
+            "setns(cgroup) back",
+            rustix::thread::move_into_link_name_space(
+                self.ns.as_fd(),
+                Some(LinkNameSpaceType::ControlGroup),
+            ),
+        )?;
+        cgroup::join_procs(&self.dir)
+    }
+}
+
+/// Best effort: a relay that cannot stay outside the container cgroup still
+/// relays (the pre-F-271 behavior, one extra pid in the leaf), and says so on
+/// the launcher's stderr.
+#[cold]
+fn warn_relay_cgroup(e: &io::Error) {
+    let _ = writeln!(
+        io::stderr(),
+        "rustkube-launch: exec relay stays in the container cgroup: {e}"
+    );
+}
+
 /// Sends the relayed session's raw `wait(2)` status as one
 /// [`EXEC_STATUS_RECORD`]. Never blocks and never raises `SIGPIPE`: the socket
 /// is made non-blocking and `sendmsg` uses `MSG_NOSIGNAL`, so a reader that is
@@ -6672,6 +7517,16 @@ fn exec_session(
 ) -> io::Result<()> {
     let id = spec.id.ok_or_else(|| bad("missing --id"))?;
     let full = spec.iso() == Isolation::Full;
+    // F-286: an exec session enters the container's AppArmor profile too.
+    let apparmor = match spec.apparmor_profile.as_deref() {
+        Some(name) => {
+            if !full {
+                return Err(bad("apparmor profiles require --isolation full"));
+            }
+            Some(crate::apparmor::onexec_command(name)?)
+        }
+        None => None,
+    };
     let ns = if full {
         Some(open_target_ns(
             target.as_fd(),
@@ -6731,6 +7586,21 @@ fn exec_session(
             .stderr(Stdio::from(err_w));
         keep.extend([in_w, out_r, err_r]);
     }
+    // F-271: a relay launcher outlives the commit as the session's parent, so
+    // it must not keep one of the container's `pids.max` slots (and its own
+    // memory) for the whole session. Like containerd's shim, it lives outside
+    // the container cgroup: it remembers where it came from, joins the leaf
+    // only so the session is forked into it, and returns right after the fork.
+    let home = match (relay, &spec.cgroup) {
+        (Some(_), Some(_)) => match CgroupHome::open() {
+            Ok(h) => Some(h),
+            Err(e) => {
+                warn_relay_cgroup(&e);
+                None
+            }
+        },
+        _ => None,
+    };
     if let Some(leaf) = &spec.cgroup {
         cgroup::join_procs(&cgroup::open_cgroup_dir(leaf)?)?;
     }
@@ -6756,6 +7626,7 @@ fn exec_session(
     // Everything the child touches is built now: after `fork` it only issues syscalls.
     let (report_r, report_w) = rustix::pipe::pipe_with(cloexec)?;
     let mut child_plan = ExecChild {
+        apparmor,
         mnt,
         user,
         full,
@@ -6768,6 +7639,12 @@ fn exec_session(
     drop(cmd); // closes the child's stdio ends, the report write end and the mnt-ns fd
     let mut child = spawned.map_err(|e| exec_spawn_error(&report_r, e))?;
     drop(report_r);
+    // The session was forked inside the leaf and stays there; the relay leaves.
+    if let Some(home) = home {
+        if let Err(e) = home.rejoin() {
+            warn_relay_cgroup(&e);
+        }
+    }
     let pid = Pid::from_child(&child);
     let raw_pid = pid.as_raw_nonzero().get();
     let pidfd = match rustix::process::pidfd_open(pid, PidfdFlags::empty()) {
@@ -8096,6 +8973,13 @@ pub fn unpin_sandbox_at_checked(dir: BorrowedFd<'_>) -> Result<usize, (usize, St
 pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
     let mode = args.next().unwrap_or_default();
     let spec = match LaunchSpec::parse(args) {
+        Ok(s) if s.devcg_attached && mode.to_str() != Some("init") => {
+            let _ = writeln!(
+                io::stderr(),
+                "rustkube-launch: --devcg-attached is set by the launcher for init only"
+            );
+            return 2;
+        }
         Ok(s) => s,
         Err(e) => {
             let _ = writeln!(io::stderr(), "rustkube-launch: {e}");
@@ -8158,6 +9042,23 @@ mod tests {
         .unwrap()
     }
 
+    /// F-301 s1b: the kernel rejecting the program is an ERROR that says no
+    /// host setting fixes it; the host refusing `bpf(2)` is a WARN with the fix.
+    #[test]
+    fn device_cgroup_warning_is_louder_on_kernel_rejection() {
+        let e = |n| io::Error::new(io::Error::from_raw_os_error(n).kind(), "attach");
+        for n in [libc::EINVAL, libc::E2BIG] {
+            let w = LeafGuard::device_cgroup_warning(&e(n));
+            assert!(w.starts_with("rustkube-launch: ERROR "), "{w}");
+            assert!(w.contains("not a host setting"), "{w}");
+        }
+        for n in [libc::EPERM, libc::ENOSYS, libc::EACCES] {
+            let w = LeafGuard::device_cgroup_warning(&e(n));
+            assert!(w.starts_with("rustkube-launch: WARN "), "{w}");
+            assert!(w.contains("allow bpf(2)"), "{w}");
+        }
+    }
+
     /// The relay's one status send never blocks and never raises `SIGPIPE`:
     /// a reader that is gone (`EPIPE`) or a full socket (`EAGAIN`) only
     /// drops the status (this test process would die of `SIGPIPE`, or hang,
@@ -8196,9 +9097,35 @@ mod tests {
         assert_eq!(EXEC_RELAY_REQUEST, 1);
         assert_ne!(EXEC_STATUS_RECORD, COMMIT);
     }
-
     fn os(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
+    }
+
+    /// F-298(b): the host `/dev` walk keeps char/block nodes (never the
+    /// skipped `pts`/`ptmx`/`console`, never a symlink) and **counts** what a
+    /// cap leaves out instead of dropping it silently; no root needed.
+    #[test]
+    fn host_device_nodes_skip_and_count_past_the_cap() {
+        use std::os::unix::fs::FileTypeExt as _;
+        let dev = Path::new("/dev");
+        let (all, over) = host_device_nodes(dev, usize::MAX);
+        assert_eq!(over, 0);
+        assert!(all.iter().any(|p| p == Path::new("null")), "{all:?}");
+        for p in &all {
+            let top = p.iter().next().and_then(|c| c.to_str()).unwrap_or_default();
+            assert!(!HOST_DEV_SKIP.contains(&top), "skipped entry walked: {p:?}");
+            let ft = std::fs::symlink_metadata(dev.join(p)).unwrap().file_type();
+            assert!(ft.is_char_device() || ft.is_block_device(), "{p:?}");
+        }
+        let mut sorted = all.clone();
+        sorted.sort();
+        assert_eq!(all, sorted);
+        let (one, over) = host_device_nodes(dev, 1);
+        assert_eq!(one.len(), 1);
+        assert_eq!(over, all.len() - 1, "every node past the cap is counted");
+        let (none, over) = host_device_nodes(dev, 0);
+        assert!(none.is_empty());
+        assert_eq!(over, all.len());
     }
 
     fn scratch(tag: &str) -> PathBuf {
@@ -8549,14 +9476,15 @@ mod tests {
     }
 
     /// Device access (a bind without `nodev`, [`LaunchMount::devices`]) is
-    /// authorized only for an explicitly `privileged` container holding
-    /// every capability outside a user namespace — never for
-    /// `privileged: false` with every capability, a privileged container
-    /// missing one (e.g. `CAP_MKNOD`), uncapped `None`, or `hostUsers:
-    /// false` — and the launcher refuses an unauthorized request outright
-    /// (never silently downgraded). Such a bind still gets `nosuid` (and
-    /// `ro`), is verified without `ST_NODEV`, keeps an inherited `nodev`,
-    /// and `harden_kernel_fs` (a non-privileged container) always wins.
+    /// authorized outright only for an explicitly `privileged` container
+    /// holding every capability outside a user namespace — never for a
+    /// privileged container missing one (e.g. `CAP_MKNOD`), uncapped `None`,
+    /// or `hostUsers: false`, which the launcher refuses outright (never
+    /// silently downgraded). A `privileged: false` request outside a user
+    /// namespace is deferred to `init` (F-298(a), [`check_launch_devcg`]).
+    /// Such a bind still gets `nosuid` (and `ro`), is verified without
+    /// `ST_NODEV`, keeps an inherited `nodev`, and `harden_kernel_fs` (a
+    /// non-privileged container) wins unless its device program is attached.
     #[test]
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn privileged_host_path_devices_policy() {
@@ -8565,9 +9493,12 @@ mod tests {
         assert!(mount_devices_authorized(true, all, false));
         assert!(mount_devices_authorized(true, Some(u64::MAX), false));
         check_mount_devices(true, true, all, false).unwrap();
+        // F-298(a): deferred to `init`'s device-program gate.
+        for caps in [all, Some(u64::MAX), Some(0), None] {
+            assert!(!mount_devices_authorized(false, caps, false));
+            check_mount_devices(true, false, caps, false).unwrap();
+        }
         for (privileged, caps, userns, why) in [
-            (false, all, false, "privileged"),
-            (false, Some(u64::MAX), false, "privileged"),
             (
                 true,
                 Some(PRIVILEGED_CAPS & !(1 << 27)),
@@ -8604,9 +9535,16 @@ mod tests {
             ..LaunchSpec::default()
         };
         check_launch_devices(&spec).unwrap();
+        check_launch_devcg(&spec).unwrap();
         spec.privileged = false;
-        let e = check_launch_devices(&spec).unwrap_err();
-        assert!(e.to_string().contains("/dev"), "{e}");
+        check_launch_devices(&spec).unwrap();
+        let e = check_launch_devcg(&spec).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().contains("mount /dev: "), "{e}");
+        assert!(crate::devcg::is_devcg_refusal(&e.to_string()), "{e}");
+        spec.devcg_attached = true;
+        check_launch_devcg(&spec).unwrap();
+        spec.devcg_attached = false;
         spec.privileged = true;
         spec.caps = Some(PRIVILEGED_CAPS & !(1 << 27));
         assert!(check_launch_devices(&spec).is_err());
@@ -8620,8 +9558,15 @@ mod tests {
         // `build_mounts` re-authorizes before anything is opened, cloned or
         // unshared (the rootfs path is never reached).
         spec.rootfs = Some(PathBuf::from("/nonexistent-rk-devices-rootfs"));
-        let e = build_mounts(&spec, None, &mut [], None, None).unwrap_err();
+        let e = build_mounts(&spec, None, (&mut [], Vec::new()), None, None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        // F-298(a): a non-privileged device bind without the device program
+        // is refused by `build_mounts` too, before anything is opened.
+        spec.userns = None;
+        spec.privileged = false;
+        spec.caps = Some(0);
+        let e = build_mounts(&spec, None, (&mut [], Vec::new()), None, None).unwrap_err();
+        assert!(crate::devcg::is_devcg_refusal(&e.to_string()), "{e}");
 
         // Effective (`fstatvfs`) flags of the attached bind.
         check_volume_flags_devices(F::NOSUID, false, true).unwrap();
@@ -8659,6 +9604,7 @@ mod tests {
             read_only: false,
             harden_kernel_fs: true,
             devices: true,
+            devcg: false,
         };
         assert!(
             volume_remount_flags_mode(inherited, non_priv, "tmpfs").contains(MountFlags::NODEV)
@@ -8667,6 +9613,29 @@ mod tests {
             volume_remount_flags_mode(inherited, non_priv, "devtmpfs")
                 .contains(MountFlags::NODEV | MountFlags::RDONLY | MountFlags::NOEXEC)
         );
+        // F-298(a): with the device program attached a non-privileged
+        // device bind skips `nodev`; kernel pseudo-fs stay `ro,noexec`.
+        let attached = VolumeMode {
+            devcg: true,
+            ..non_priv
+        };
+        let f = volume_remount_flags_mode(inherited, attached, "devtmpfs");
+        assert!(
+            f.contains(MountFlags::NOSUID | MountFlags::RDONLY | MountFlags::NOEXEC)
+                && !f.contains(MountFlags::NODEV),
+            "{f:?}"
+        );
+        let f = volume_remount_flags_mode(inherited, attached, "ext4");
+        assert!(
+            f.contains(MountFlags::NOSUID) && !f.intersects(MountFlags::NODEV | MountFlags::RDONLY),
+            "{f:?}"
+        );
+        // `devcg` alone never drops `nodev` (no `devices` request).
+        let plain = VolumeMode {
+            devices: false,
+            ..attached
+        };
+        assert!(volume_remount_flags_mode(inherited, plain, "ext4").contains(MountFlags::NODEV));
         let privileged = VolumeMode {
             harden_kernel_fs: false,
             ..non_priv
@@ -8705,6 +9674,21 @@ mod tests {
         assert!(!volume_mount_hardened_for(&t[0], false, false));
         assert!(!volume_mount_hardened_for_devices(&t[0], true, false, true));
         assert!(!volume_mount_hardened_for_devices(&t[0], false, true, true));
+        // F-298(a): non-privileged + device program: no `nodev` needed, but
+        // devtmpfs must be `ro,noexec`; without `devcg` `nodev` is required.
+        let np = |devcg| VolumeMode {
+            read_only: false,
+            harden_kernel_fs: true,
+            devices: true,
+            devcg,
+        };
+        let dri = "70 1 0:50 /dri /r/dri ro,nosuid,noexec - devtmpfs udev rw\n\
+                   71 1 0:50 /dri /r/rw rw,nosuid - devtmpfs udev rw\n";
+        let d = mounts_under(dri, Path::new("/r/dri"));
+        assert!(volume_mount_hardened_mode(&d[0], np(true)), "{d:?}");
+        assert!(!volume_mount_hardened_mode(&d[0], np(false)), "{d:?}");
+        let w = mounts_under(dri, Path::new("/r/rw"));
+        assert!(!volume_mount_hardened_mode(&w[0], np(true)), "{w:?}");
     }
 
     /// Pod-volume tree remount flags add `nodev,nosuid` (and `ro` for a
@@ -8794,7 +9778,8 @@ mod tests {
         let mut staged = prepare_bind_mounts(Some(&pin), &mounts, &mut [], None).unwrap();
         let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
         let applied =
-            apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true).unwrap();
+            apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true, false)
+                .unwrap();
         assert_eq!(applied.len(), 2);
         for a in &applied {
             assert!(
@@ -8828,6 +9813,412 @@ mod tests {
             !host.intersects(F::NODEV | F::NOSUID | F::RDONLY),
             "{host:?}"
         );
+    }
+
+    /// F-265: volumes mounted **inside** a read-only volume (stock K3s
+    /// CoreDNS mounts the optional `coredns-custom` ConfigMap at
+    /// `/etc/coredns/custom`, inside the read-only `/etc/coredns` ConfigMap)
+    /// must attach: a nested read-only ConfigMap, a writable emptyDir, a
+    /// read-only Secret and a file target (`subPath`), requested before their
+    /// parent. Every mount point is created while the parent is still
+    /// writable and `ro` is applied last (runc's `finalizeRootfs` ordering),
+    /// so the parent ends up read-only to the container all the same, and
+    /// the writable child stays writable.
+    ///
+    /// Privileged (real mounts); runs as root (skipped otherwise unless
+    /// `RK_REQUIRE_PRIVILEGED=1`), beneath a private self-bind of the
+    /// scratch directory, lazily detached at the end.
+    #[test]
+    fn volumes_nested_in_a_read_only_volume_attach_and_the_parent_stays_read_only() {
+        use rustix::fs::StatVfsMountFlags as F;
+        struct Detach(PathBuf, bool);
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
+                    return; // never recurse into a still-mounted tree
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        if !rustix::process::geteuid().is_root() {
+            assert_ne!(
+                std::env::var("RK_REQUIRE_PRIVILEGED").as_deref(),
+                Ok("1"),
+                "requires root (mounts)"
+            );
+            println!("skipped: requires root (real mounts)");
+            return;
+        }
+        let mut base = Detach(scratch("nested-ro"), false);
+        rustix::mount::mount_bind(&base.0, &base.0).unwrap();
+        base.1 = true;
+        rustix::mount::mount_change(
+            &base.0,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .unwrap();
+        let vroot = base.0.join("pods");
+        let vol = |name: &str, file: &str, body: &[u8]| {
+            let d = vroot.join("u1/volumes").join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            if !file.is_empty() {
+                std::fs::write(d.join(file), body).unwrap();
+            }
+            d
+        };
+        let coredns = vol(
+            "coredns",
+            "Corefile",
+            b".:53 { forward . /etc/resolv.conf }\n",
+        );
+        let custom = vol("coredns-custom", "a.server", b"example.org:53 {}\n");
+        let scratch_dir = vol("scratch", "", b"");
+        let secret = vol("secret", "token", b"s3cret\n");
+        let single = vol("single", "single.conf", b"one file\n");
+        let rootfs = base.0.join("rootfs");
+        std::fs::create_dir_all(rootfs.join("etc")).unwrap();
+
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+        let mount = |src: &Path, sub: &str, dst: &str, ro: bool| LaunchMount {
+            container_path: PathBuf::from(dst),
+            read_only: ro,
+            ..lm(src, sub)
+        };
+        // Children first: the ordering must still attach the parent first.
+        let mounts = [
+            mount(&custom, "", "/etc/coredns/custom", true),
+            mount(&scratch_dir, "", "/etc/coredns/scratch", false),
+            mount(&secret, "", "/etc/coredns/secret", true),
+            mount(&single, "single.conf", "/etc/coredns/single.conf", true),
+            mount(&coredns, "", "/etc/coredns", true),
+        ];
+        let mi = open_trusted_mountinfo().unwrap();
+        let mut staged = prepare_bind_mounts(Some(&pin), &mounts, &mut [], None).unwrap();
+        let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        let applied =
+            apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true, false)
+                .expect("F-265: volumes nested inside a read-only volume must attach");
+        assert_eq!(applied.len(), mounts.len());
+
+        let etc = rootfs.join("etc/coredns");
+        assert_eq!(
+            std::fs::read(etc.join("Corefile")).unwrap(),
+            b".:53 { forward . /etc/resolv.conf }\n"
+        );
+        assert_eq!(
+            std::fs::read(etc.join("custom/a.server")).unwrap(),
+            b"example.org:53 {}\n"
+        );
+        assert_eq!(
+            std::fs::read(etc.join("secret/token")).unwrap(),
+            b"s3cret\n"
+        );
+        assert_eq!(
+            std::fs::read(etc.join("single.conf")).unwrap(),
+            b"one file\n"
+        );
+        // The container can never write into the read-only parent, nor into
+        // any read-only child; the writable emptyDir stays writable.
+        for (rel, ro) in [
+            ("", true),
+            ("custom", true),
+            ("secret", true),
+            ("single.conf", true),
+            ("scratch", false),
+        ] {
+            let p = etc.join(rel);
+            let f = rustix::fs::statvfs(&p).unwrap().f_flag;
+            assert!(
+                f.contains(F::NODEV | F::NOSUID),
+                "/etc/coredns/{rel}: {f:?}"
+            );
+            assert_eq!(f.contains(F::RDONLY), ro, "/etc/coredns/{rel}: {f:?}");
+            let w = if rel == "single.conf" {
+                std::fs::OpenOptions::new().append(true).open(&p).map(drop)
+            } else {
+                std::fs::write(p.join("probe"), b"x")
+            };
+            if ro {
+                let e = w.expect_err(&format!("/etc/coredns/{rel} must be read-only"));
+                assert_eq!(e.raw_os_error(), Some(30), "/etc/coredns/{rel}: {e}");
+            } else {
+                w.unwrap();
+            }
+        }
+        let e = std::fs::create_dir(etc.join("new-dir")).unwrap_err();
+        assert_eq!(
+            e.raw_os_error(),
+            Some(30),
+            "mkdir in the read-only parent: {e}"
+        );
+        assert_eq!(std::fs::read(scratch_dir.join("probe")).unwrap(), b"x");
+    }
+
+    /// F-287: a read-only volume is **recursively** read-only. Every
+    /// submount its recursive clone carries (here a tmpfs mounted inside
+    /// the volume source before the container starts, as upstream node e2e
+    /// `mount_rro_linux_test.go` does) is remounted `ro` and verified
+    /// ([`harden_volume_tree`] over the volume's mount tree), and no
+    /// submount can arrive later (propagation is refused on a read-only
+    /// mount, [`rk_mount::MountPropagation::authorize`]). A writable bind of
+    /// the same volume keeps the submount writable. This is what lets the
+    /// kubelet treat the native runtime as supporting
+    /// `recursiveReadOnly: Enabled`.
+    ///
+    /// Privileged (real mounts); runs as root (skipped otherwise unless
+    /// `RK_REQUIRE_PRIVILEGED=1`), beneath a private self-bind of the
+    /// scratch directory, lazily detached at the end.
+    #[test]
+    fn read_only_volume_makes_the_submounts_it_carries_read_only() {
+        use rustix::fs::StatVfsMountFlags as F;
+        struct Detach(PathBuf, bool);
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
+                    return; // never recurse into a still-mounted tree
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        if !rustix::process::geteuid().is_root() {
+            assert_ne!(
+                std::env::var("RK_REQUIRE_PRIVILEGED").as_deref(),
+                Ok("1"),
+                "requires root (mounts)"
+            );
+            println!("skipped: requires root (real mounts)");
+            return;
+        }
+        let mut base = Detach(scratch("rro"), false);
+        rustix::mount::mount_bind(&base.0, &base.0).unwrap();
+        base.1 = true;
+        rustix::mount::mount_change(
+            &base.0,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .unwrap();
+        let vroot = base.0.join("pods");
+        let vol = vroot.join("u1/volumes/mnt");
+        std::fs::create_dir_all(vol.join("tmpfs")).unwrap();
+        rustix::mount::mount(
+            "none",
+            vol.join("tmpfs"),
+            "tmpfs",
+            rustix::mount::MountFlags::empty(),
+            None,
+        )
+        .unwrap();
+        std::fs::write(vol.join("tmpfs/seed"), b"seed\n").unwrap();
+        let rootfs = base.0.join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+        let mount = |dst: &str, ro: bool| LaunchMount {
+            container_path: PathBuf::from(dst),
+            read_only: ro,
+            ..lm(&vol, "")
+        };
+        let mounts = [mount("/mnt-ro", true), mount("/mnt-rw", false)];
+        let mi = open_trusted_mountinfo().unwrap();
+        let mut staged = prepare_bind_mounts(Some(&pin), &mounts, &mut [], None).unwrap();
+        let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        let applied =
+            apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true, false)
+                .expect("both binds attach");
+        assert_eq!(applied.len(), mounts.len());
+
+        for (dir, ro) in [
+            ("mnt-ro", true),
+            ("mnt-ro/tmpfs", true),
+            ("mnt-rw", false),
+            ("mnt-rw/tmpfs", false),
+        ] {
+            let p = rootfs.join(dir);
+            let f = rustix::fs::statvfs(&p).unwrap().f_flag;
+            assert_eq!(f.contains(F::RDONLY), ro, "/{dir}: {f:?}");
+            let w = std::fs::write(p.join("probe"), b"x");
+            if ro {
+                let e = w.expect_err(&format!("/{dir} must be read-only"));
+                assert_eq!(e.raw_os_error(), Some(30), "/{dir}: {e}");
+            } else {
+                w.unwrap_or_else(|e| panic!("/{dir} must stay writable: {e}"));
+            }
+        }
+        assert_eq!(
+            std::fs::read(rootfs.join("mnt-ro/tmpfs/seed")).unwrap(),
+            b"seed\n",
+            "the submount is carried, not hidden"
+        );
+    }
+
+    /// Kills and reaps the process holding a test user namespace.
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A real user namespace mapping `0 -> host_start` (65536 ids) for
+    /// idmapped mounts: `unshare -U` (no maps of its own), mapped by us
+    /// (root) once it has unshared. Keep the [`Reap`] alive while the fd is
+    /// used.
+    fn mapped_userns(host_start: u32) -> (Reap, std::fs::File) {
+        use std::os::unix::fs::MetadataExt;
+        let holder = Reap(
+            std::process::Command::new("unshare")
+                .args(["-U", "--", "sleep", "120"])
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn unshare -U"),
+        );
+        let ns_ident = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+        let ours = ns_ident(Path::new("/proc/self/ns/user"));
+        let proc_dir = PathBuf::from(format!("/proc/{}", holder.0.id()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ns_ident(&proc_dir.join("ns/user")) == ours {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unshare -U never left our user namespace"
+            );
+            std::thread::yield_now();
+        }
+        let map = format!("0 {host_start} 65536\n");
+        std::fs::write(proc_dir.join("uid_map"), &map).unwrap();
+        std::fs::write(proc_dir.join("gid_map"), &map).unwrap();
+        let userns = std::fs::File::open(proc_dir.join("ns/user")).unwrap();
+        (holder, userns)
+    }
+
+    /// F-267 (audit2 on F-265): the read-only-last pass also covers
+    /// **idmapped** volume binds (`hostUsers: false`), which are no longer
+    /// cloned read-only: a read-only ConfigMap with a nested read-only
+    /// ConfigMap and a nested writable emptyDir, all idmapped `0 -> 100000`
+    /// through a real user namespace, attach; the parent and the read-only
+    /// child end up `ro` to the container, the emptyDir stays writable.
+    ///
+    /// Privileged (real mounts and a user namespace); runs as root (skipped
+    /// otherwise unless `RK_REQUIRE_PRIVILEGED=1`), beneath a private
+    /// self-bind of the scratch directory, lazily detached at the end.
+    #[test]
+    fn idmapped_volumes_nested_in_a_read_only_volume_end_up_read_only() {
+        use rustix::fs::StatVfsMountFlags as F;
+        use std::os::unix::fs::MetadataExt;
+        struct Detach(PathBuf, bool);
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
+                    return; // never recurse into a still-mounted tree
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        if !rustix::process::geteuid().is_root() {
+            assert_ne!(
+                std::env::var("RK_REQUIRE_PRIVILEGED").as_deref(),
+                Ok("1"),
+                "requires root (mounts)"
+            );
+            println!("skipped: requires root (real mounts)");
+            return;
+        }
+        const HOST_START: u32 = 100_000;
+        let mapping = crate::api::UserNsMapping {
+            host_start: HOST_START,
+            length: 65_536,
+        };
+        let (_holder, userns) = mapped_userns(HOST_START);
+        let mut base = Detach(scratch("idmap-ro-last"), false);
+        rustix::mount::mount_bind(&base.0, &base.0).unwrap();
+        base.1 = true;
+        rustix::mount::mount_change(
+            &base.0,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .unwrap();
+        let vroot = base.0.join("pods");
+        let vol = |name: &str, file: &str| {
+            let d = vroot.join("u1/volumes").join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            if !file.is_empty() {
+                std::fs::write(d.join(file), name.as_bytes()).unwrap();
+            }
+            d
+        };
+        let coredns = vol("coredns", "Corefile");
+        let custom = vol("coredns-custom", "a.server");
+        let scratch_dir = vol("scratch", "");
+        let rootfs = base.0.join("rootfs");
+        std::fs::create_dir_all(rootfs.join("etc")).unwrap();
+
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+        let mount = |src: &Path, dst: &str, ro: bool| LaunchMount {
+            container_path: PathBuf::from(dst),
+            read_only: ro,
+            ..lm(src, "")
+        };
+        let mounts = [
+            mount(&custom, "/etc/coredns/custom", true),
+            mount(&scratch_dir, "/etc/coredns/scratch", false),
+            mount(&coredns, "/etc/coredns", true),
+        ];
+        let mi = open_trusted_mountinfo().unwrap();
+        let mut staged =
+            prepare_bind_mounts(Some(&pin), &mounts, &mut [], Some(userns.as_fd())).unwrap();
+        assert!(
+            staged
+                .iter()
+                .all(|s| matches!(s.as_ref().map(|s| &s.tree), Some(StagedTree::Idmapped(_))))
+        );
+        let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        let applied = apply_bind_mounts(
+            rootfd.as_fd(),
+            &mounts,
+            &mut staged,
+            Some(mapping),
+            &mi,
+            true,
+            false,
+        )
+        .expect("idmapped volumes nested inside a read-only volume must attach");
+        assert_eq!(applied.len(), mounts.len());
+
+        let etc = rootfs.join("etc/coredns");
+        // Idmapped: on-disk root shows as HOST_START through the binds.
+        let corefile = std::fs::metadata(etc.join("Corefile")).unwrap();
+        assert_eq!(corefile.uid(), HOST_START, "Corefile is not idmapped");
+        assert_eq!(
+            std::fs::read(etc.join("custom/a.server")).unwrap(),
+            b"coredns-custom"
+        );
+        // Writes go through the mapped fsuid, as the container's root would.
+        let ids = MappedFsIdGuard::enter(Some(mapping));
+        for (rel, ro) in [("", true), ("custom", true), ("scratch", false)] {
+            let p = etc.join(rel);
+            let f = rustix::fs::statvfs(&p).unwrap().f_flag;
+            assert!(
+                f.contains(F::NODEV | F::NOSUID),
+                "/etc/coredns/{rel}: {f:?}"
+            );
+            assert_eq!(
+                f.contains(F::RDONLY),
+                ro,
+                "F-267: idmapped /etc/coredns/{rel} read-only must be {ro}: {f:?}"
+            );
+            let w = std::fs::write(p.join("probe"), b"x");
+            if ro {
+                let e = w.expect_err(&format!("idmapped /etc/coredns/{rel} must be read-only"));
+                assert_eq!(e.raw_os_error(), Some(30), "/etc/coredns/{rel}: {e}");
+            } else {
+                w.unwrap();
+            }
+        }
+        drop(ids);
+        assert_eq!(std::fs::read(scratch_dir.join("probe")).unwrap(), b"x");
     }
 
     /// `--mount` opts carry `mountPropagation` (canonical order; `None`
@@ -8979,7 +10370,7 @@ mod tests {
         assert!(check_launch_propagation(&spec).is_err());
         // `build_mounts` refuses before anything is cloned or unshared.
         spec.rootfs = Some(dir.clone());
-        let e = build_mounts(&spec, None, &mut [], None, None).unwrap_err();
+        let e = build_mounts(&spec, None, (&mut [], Vec::new()), None, None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -9190,8 +10581,16 @@ mod tests {
             assert_eq!(s.source, src);
         }
         let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
-        let applied =
-            apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, false).unwrap();
+        let applied = apply_bind_mounts(
+            rootfd.as_fd(),
+            &mounts,
+            &mut staged,
+            None,
+            &mi,
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(applied.len(), 3);
         assert!(applied.iter().all(|a| !a.read_only));
         let info = read_trusted_mountinfo(&mi).unwrap();
@@ -9240,8 +10639,8 @@ mod tests {
         ] {
             let child = [mount(dst, p)];
             let mut st = prepare_bind_mounts(Some(&pin), &child, &mut [], None).unwrap();
-            let e =
-                apply_bind_mounts(rootfd.as_fd(), &child, &mut st, None, &mi, false).unwrap_err();
+            let e = apply_bind_mounts(rootfd.as_fd(), &child, &mut st, None, &mi, false, false)
+                .unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{dst}: {e}");
             assert!(e.to_string().contains("shared mount"), "{dst}: {e}");
         }
@@ -9609,6 +11008,148 @@ mod tests {
         IdentityPlan::new(&spec).unwrap();
     }
 
+    /// F-300: `--device` round-trips exactly (a non-canonical, empty-access
+    /// or relative one is refused), becomes one exact allow rule, needs a
+    /// full-isolation rootfs without a user namespace, and a non-privileged
+    /// container's device is refused ([`crate::devcg::DEVCG_REFUSED`])
+    /// unless the leaf's device program is attached.
+    #[test]
+    fn device_flags_rules_and_devcg_gate() {
+        let d = LaunchDevice {
+            container_path: PathBuf::from("/dev/fake0"),
+            access: crate::devcg::ACC_READ | crate::devcg::ACC_WRITE,
+            block: false,
+            major: 10,
+            minor: 200,
+        };
+        let blk = LaunchDevice {
+            container_path: PathBuf::from("/dev/disk/x"),
+            access: crate::devcg::ACC_RWM,
+            block: true,
+            major: 7,
+            minor: 3,
+        };
+        let spec = LaunchSpec {
+            isolation: Some(Isolation::Full),
+            rootfs: Some(PathBuf::from("/r")),
+            devices: vec![d.clone(), blk.clone()],
+            ..LaunchSpec::default()
+        };
+        let args = spec.to_args();
+        assert_eq!(LaunchSpec::parse(args).unwrap(), spec);
+        for bad in [
+            ["--device", "0:c:1:3", "/dev/x"],
+            ["--device", "8:c:1:3", "/dev/x"],
+            ["--device", "6:x:1:3", "/dev/x"],
+            ["--device", "6:c:1", "/dev/x"],
+            ["--device", "6:c:1:3:4", "/dev/x"],
+            ["--device", "06:c:1:3", "/dev/x"],
+            ["--device", "6:c:1:3", "dev/x"],
+        ] {
+            assert!(LaunchSpec::parse(os(&bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            d.rule(),
+            crate::devcg::DeviceRule {
+                ty: crate::devcg::DevType::Char,
+                major: Some(10),
+                minor: Some(200),
+                access: crate::devcg::ACC_READ | crate::devcg::ACC_WRITE,
+            }
+        );
+        assert_eq!(blk.rule().ty, crate::devcg::DevType::Block);
+        let rules = [d.rule()];
+        assert!(matches!(
+            DevicePolicy::of(&spec, &rules),
+            DevicePolicy::DefaultDeny(r) if r == rules.as_slice()
+        ));
+        let privileged = LaunchSpec {
+            privileged: true,
+            ..spec.clone()
+        };
+        assert!(matches!(
+            DevicePolicy::of(&privileged, &rules),
+            DevicePolicy::AllowAll
+        ));
+
+        check_launch_device_spec(&spec).unwrap();
+        for f in [
+            (|s: &mut LaunchSpec| s.isolation = Some(Isolation::None)) as fn(&mut LaunchSpec),
+            |s| s.rootfs = None,
+            |s| {
+                s.userns = Some(crate::api::UserNsMapping {
+                    host_start: 1 << 16,
+                    length: 1 << 16,
+                });
+            },
+            |s| s.devices = vec![LaunchDevice::default(); crate::api::MAX_DEVICES + 1],
+        ] {
+            let mut s = spec.clone();
+            f(&mut s);
+            assert!(check_launch_device_spec(&s).is_err(), "{s:?}");
+        }
+
+        let e = check_launch_devcg(&spec).unwrap_err();
+        assert!(crate::devcg::is_devcg_refusal(&e.to_string()), "{e}");
+        assert!(e.to_string().contains("/dev/fake0"), "{e}");
+        check_launch_devcg(&LaunchSpec {
+            devcg_attached: true,
+            ..spec.clone()
+        })
+        .unwrap();
+        check_launch_devcg(&privileged).unwrap();
+    }
+
+    /// F-300: a passed device fd must still be the granted node.
+    #[test]
+    fn device_fd_must_be_the_granted_node() {
+        let open = |p: &str| {
+            rustix::fs::open(
+                p,
+                rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap()
+        };
+        let null = LaunchDevice {
+            container_path: PathBuf::from("/dev/n"),
+            access: crate::devcg::ACC_READ,
+            block: false,
+            major: 1,
+            minor: 3,
+        };
+        assert_eq!(
+            stat_device_fd(open("/dev/null").as_fd()).unwrap(),
+            (false, 1, 3)
+        );
+        check_device_fd(open("/dev/null").as_fd(), &null).unwrap();
+        assert!(check_device_fd(open("/dev/zero").as_fd(), &null).is_err());
+        let as_block = LaunchDevice {
+            block: true,
+            ..null.clone()
+        };
+        assert!(check_device_fd(open("/dev/null").as_fd(), &as_block).is_err());
+        assert!(stat_device_fd(open("/proc/self/stat").as_fd()).is_err());
+        assert!(stat_device_fd(open("/dev").as_fd()).is_err());
+    }
+
+    /// F-298(a): `--devcg-attached` round-trips for `init`, and every other
+    /// mode refuses it before doing anything (rt never asserts it).
+    #[test]
+    fn devcg_attached_is_init_only() {
+        let dc = LaunchSpec::parse(os(&["--devcg-attached", "--", "x"])).unwrap();
+        assert!(dc.devcg_attached);
+        assert_eq!(LaunchSpec::parse(dc.to_args()).unwrap(), dc);
+        assert!(!LaunchSpec::parse(os(&["--", "x"])).unwrap().devcg_attached);
+        for mode in ["container", "exec", "exec-relay", "sandbox", "clone-proc"] {
+            assert_eq!(
+                main_with_args(os(&[mode, "--devcg-attached", "--", "x"]).into_iter()),
+                2,
+                "{mode}"
+            );
+        }
+    }
+
     #[test]
     fn parse_and_serialize() {
         let a = LaunchSpec::parse(os(&[
@@ -9791,7 +11332,7 @@ mod tests {
             mounts: vec![m],
             ..LaunchSpec::default()
         };
-        let e = build_mounts(&spec, None, &mut [], None, None).unwrap_err();
+        let e = build_mounts(&spec, None, (&mut [], Vec::new()), None, None).unwrap_err();
         assert!(e.to_string().contains("mounts require a rootfs"), "{e}");
 
         // hostPath mount works ONLY through a passed source fd (`source_fd: true`),
@@ -10530,6 +12071,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(false),
+            false,
         )
         .expect("memory emptyDir binds must attach cleanly on Linux >= 6.16");
         assert_eq!(applied.len(), 2);
@@ -10863,6 +12405,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(false),
+            false,
         )
         .unwrap();
 
@@ -10907,6 +12450,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(true),
+            false,
         )
         .unwrap();
         std::fs::write(rootfs.join("node-priv/proc/sys/net/ipv4/ip_forward"), v)
@@ -11107,6 +12651,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(false),
+            false,
         )
         .expect("non-privileged writable hostPath: / with devtmpfs /node/dev must succeed");
 
@@ -11283,6 +12828,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(true),
+            false,
         )
         .expect("privileged hostPath /dev with devices");
         let a = applied.first().unwrap();
@@ -11314,6 +12860,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(true),
+            false,
         )
         .unwrap();
         assert!(applied2.iter().all(|a| !a.devices));
@@ -11339,6 +12886,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
@@ -11498,6 +13046,32 @@ mod tests {
         assert!(err.to_string().contains("procfs root inode"), "{err}");
     }
 
+    /// F-286: `--apparmor-profile` round-trips; an invalid name is refused.
+    #[test]
+    fn apparmor_profile_flag_roundtrip() {
+        let aa = LaunchSpec::parse(os(&[
+            "--apparmor-profile",
+            "e2e-node-apparmor-test-deny-write",
+            "--",
+            "touch",
+            "foo",
+        ]))
+        .unwrap();
+        assert_eq!(
+            aa.apparmor_profile.as_deref(),
+            Some("e2e-node-apparmor-test-deny-write")
+        );
+        assert_eq!(LaunchSpec::parse(aa.to_args()).unwrap(), aa);
+        for bad in ["", " p", "p\n"] {
+            assert!(
+                LaunchSpec::parse(os(&["--apparmor-profile", bad, "--", "x"])).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(LaunchSpec::parse(os(&["--apparmor-profile"])).is_err());
+        assert!(applied::describe(applied::APPARMOR).contains("apparmor"));
+    }
+
     #[test]
     fn seccomp_flag_and_child_stage_roundtrip() {
         let s = LaunchSpec {
@@ -11515,6 +13089,11 @@ mod tests {
             Some(ChildStage::Seccomp)
         );
         assert_eq!(ChildStage::Seccomp.as_str(), "seccomp");
+        assert_eq!(
+            ChildStage::from_u32(ChildStage::AppArmor as u32),
+            Some(ChildStage::AppArmor)
+        );
+        assert_eq!(ChildStage::AppArmor.as_str(), "apparmor onexec");
     }
 
     /// Body of the top-level `fn` starting with `sig` in this file.
@@ -11606,15 +13185,24 @@ mod tests {
         assert!(flags_at < verify_at);
         assert!(build.contains("open_beneath_no_symlinks(&slash, \"sys/fs/cgroup\", PIN_DIR)"));
         // Astra R1 #4: the leaf is pinned once; limits and the join go through it.
-        let join = fn_body(src, "    fn join(leaf: &Path, limits: &LeafLimits)");
+        let join = fn_body(
+            src,
+            "    fn join(\n        leaf: &Path,\n        limits: &LeafLimits,",
+        );
         for want in [
             "cgroup::open_cgroup_dir(leaf)",
             "guard.dir.insert(dir)",
             "cgroup::apply_limits_at(dir, limits)",
+            "crate::devcg::attach_default_deny(dir, extra)",
             "cgroup::join_procs(dir)",
         ] {
             assert!(join.contains(want), "missing {want}:\n{join}");
         }
+        // F-301: the device program is attached before any process joins.
+        assert!(
+            join.find("attach_default_deny").unwrap()
+                < join.find("cgroup::join_procs(dir)").unwrap()
+        );
         assert!(
             !join.contains("leaf.join("),
             "no path re-resolution:\n{join}"
@@ -12031,6 +13619,24 @@ mod tests {
             );
         }
         let init = fn_body(src, "fn prepare_init(");
+        // F-286: the AppArmor on-exec write is init's first step (host
+        // procfs, before any unshare/pivot/userns), and the exec child's
+        // first step after the fork's dumpable check (before `setns(mnt)`).
+        let aa_at = init
+            .find("apply_apparmor_onexec(spec, name)")
+            .expect("prepare_init applies the AppArmor profile");
+        assert!(
+            aa_at < init.find("open_trusted_proc_task()").unwrap()
+                && aa_at < init.find("build_mounts(").unwrap()
+                && aa_at < init.find("LinkNameSpaceType::User").unwrap(),
+            "apparmor onexec must precede every namespace step"
+        );
+        let child = fn_body(src, "fn run(&mut self) -> Result<(), ChildErr>");
+        let ca = child
+            .find("crate::apparmor::set_onexec(cmd)")
+            .expect("exec child applies the AppArmor profile");
+        assert!(ca < child.find("LinkNameSpaceType::Mount").unwrap());
+        assert!(ca < child.find("self.identity.apply(true)").unwrap());
         let open_at = init
             .find("open_trusted_proc_task()")
             .expect("prepare_init opens the trusted handle");
@@ -12307,6 +13913,7 @@ mod tests {
                     None,
                     &mi,
                     should_harden_volume_kernel_fs(false),
+                    false,
                 )
                 .unwrap();
                 assert_eq!(applied.len(), 4);
@@ -12465,6 +14072,7 @@ mod tests {
                 None,
                 &mi,
                 should_harden_volume_kernel_fs(true),
+                false,
             )
             .expect("passed-fd Bidirectional/HostToContainer/None must attach cleanly");
             assert_eq!(applied.len(), 3);
@@ -12512,8 +14120,16 @@ mod tests {
             let nested = [mk("/bidi/nested", P::None)];
             let mut n_fds = vec![Some(open_hp())];
             let mut n_staged = prepare_bind_mounts(None, &nested, &mut n_fds, None).unwrap();
-            let e = apply_bind_mounts(rootfd.as_fd(), &nested, &mut n_staged, None, &mi, false)
-                .unwrap_err();
+            let e = apply_bind_mounts(
+                rootfd.as_fd(),
+                &nested,
+                &mut n_staged,
+                None,
+                &mi,
+                false,
+                false,
+            )
+            .unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
             assert!(e.to_string().contains("shared mount"), "{e}");
 
@@ -12762,6 +14378,7 @@ mod tests {
                     None,
                     &mi,
                     should_harden_volume_kernel_fs(true),
+                    false,
                 )
                 .unwrap_err();
                 assert!(
@@ -12800,6 +14417,7 @@ mod tests {
                     None,
                     &mi,
                     should_harden_volume_kernel_fs(true),
+                    false,
                 )
                 .unwrap();
                 assert_eq!(applied.len(), 2);

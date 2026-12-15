@@ -47,6 +47,8 @@
 #                           vol_data.json journal + mountinfo crash reconstruction
 #     crates/rk-csi-local   built-in local.csi.rustkube.io CSI v1 driver: btrfs subvolumes + qgroups
 #                           (portable fallback), btrfs/FICLONE snapshots, in-place local-path adoption
+#     crates/rk-device-plugin kubelet device-plugin manager (F-300): v1beta1 Registration on
+#                           kubelet.sock, ListAndWatch sessions, device registry (gRPC via rk-csi-node)
 #   Tier 1 (patch engines, zero async runtime / zero I/O):
 #     crates/rk-ssa         RFC 6902 JSON Patch, RFC 7386 merge patch, descriptor-driven strategic merge patch
 #     crates/rk-crd         dynamic CRD TypeRegistry: CRD validation, compiled per-version schema / CEL / SMD / printer IR
@@ -71,6 +73,9 @@
 #   Tier 3 (binaries & tooling):
 #     crates/rustkube       multicall CLI: `rustkube ctl snapshot save|restore|verify|status`
 #     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
+#     crates/rustkube-server-base  ServerError/ErrorCode, durable dirs, runtime config types
+#     crates/rustkube-server-managed-rt  --spawn-runtime anchor/rt lifecycle (split from server-single)
+#     crates/rustkube-server-node-stream  embedded kubelet streaming seam (split from server-single)
 #     crates/rustkube-server-single `server --single-node`: apiserver + RaftStore + scheduler +
 #                           kubelet over the authenticated Loopback transport (authz/admission/audit)
 #   Test tooling (dev-only, never linked into shipped binaries):
@@ -148,6 +153,9 @@ members = [
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-model",
+    "crates/rk-netpol",
+    "crates/rk-netpol-nft",
+    "crates/rk-lb",
     "crates/rk-proxy-nft",
     "crates/rk-proxy-ebpf",
     "crates/rk-proxy",
@@ -165,10 +173,14 @@ members = [
     "crates/rk-kubelet",
     "crates/rustkube-kubelet-rt",
     "crates/rk-kubelet-streaming",
+    "crates/rustkube-server-base",
+    "crates/rustkube-server-managed-rt",
+    "crates/rustkube-server-node-stream",
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
     "crates/rk-csi-local",
+    "crates/rk-device-plugin",
     "crates/rk-shadow-mirror",
     "crates/rustkube-cri-client",
 ]
@@ -244,6 +256,9 @@ default-members = [
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-model",
+    "crates/rk-netpol",
+    "crates/rk-netpol-nft",
+    "crates/rk-lb",
     "crates/rk-proxy-nft",
     "crates/rk-proxy-ebpf",
     "crates/rk-proxy",
@@ -256,10 +271,14 @@ default-members = [
     "crates/rustkube-kubelet-rt",
     "crates/rk-kubelet-streaming",
     "crates/rustkube",
+    "crates/rustkube-server-base",
+    "crates/rustkube-server-managed-rt",
+    "crates/rustkube-server-node-stream",
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
     "crates/rk-csi-local",
+    "crates/rk-device-plugin",
     "crates/rk-shadow-mirror",
 ]
 
@@ -334,6 +353,9 @@ rk-event-record = { path = "crates/rk-event-record" }
 rk-scheduler = { path = "crates/rk-scheduler" }
 rk-crypto-kms = { path = "crates/rk-crypto-kms" }
 rk-proxy-model = { path = "crates/rk-proxy-model" }
+rk-netpol = { path = "crates/rk-netpol" }
+rk-netpol-nft = { path = "crates/rk-netpol-nft" }
+rk-lb = { path = "crates/rk-lb" }
 rk-proxy-nft = { path = "crates/rk-proxy-nft" }
 rk-proxy-ebpf = { path = "crates/rk-proxy-ebpf" }
 rk-proxy = { path = "crates/rk-proxy" }
@@ -345,8 +367,12 @@ rustkube-rt = { path = "crates/rustkube-rt" }
 rk-kubelet = { path = "crates/rk-kubelet" }
 rk-kubelet-streaming = { path = "crates/rk-kubelet-streaming" }
 rustkube-kubelet-rt = { path = "crates/rustkube-kubelet-rt" }
+rustkube-server-base = { path = "crates/rustkube-server-base" }
+rustkube-server-managed-rt = { path = "crates/rustkube-server-managed-rt" }
+rustkube-server-node-stream = { path = "crates/rustkube-server-node-stream" }
 rustkube-server-single = { path = "crates/rustkube-server-single" }
 rk-csi-node = { path = "crates/rk-csi-node" }
+rk-device-plugin = { path = "crates/rk-device-plugin" }
 rk-volume-manager = { path = "crates/rk-volume-manager" }
 rk-csi-local = { path = "crates/rk-csi-local" }
 rustkube-cri-client = { path = "crates/rustkube-cri-client" }
@@ -360,7 +386,9 @@ bytes = "1.11"
 crc32c-hw = { package = "crc32c", version = "=0.6.9", default-features = false }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "mount", "net", "process", "rand", "thread"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
+# float_roundtrip: correctly rounded float parsing (F-329: a CRD default or
+# bound like 0.9007199254740993 must not change in migrate's JSON conversion).
+serde_json = { version = "1.0.150", features = ["float_roundtrip"] }
 # rk-stream: pure-Rust raw inflate for SPDY preset-dictionary header blocks
 # (outbound header blocks are stored-block zlib, so no deflate state at all).
 # Match `flate2`'s `miniz_oxide` major line so only one copy links into the binary.

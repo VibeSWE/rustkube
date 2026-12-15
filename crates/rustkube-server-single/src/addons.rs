@@ -5,9 +5,17 @@
 //! Healthy startup, degraded-boot repair, and [`crate::server::ServerHandle`]
 //! shutdown all go through [`Addons::start`] / [`Addons::stop`], so a
 //! repaired degraded boot can never flip `/readyz` to `200` without the
-//! controllers and the Service proxy running, and every exit path (clean
-//! shutdown or a failed startup gate after the proxy programmed its table)
-//! removes the owned `inet` table again.
+//! controllers and the Service proxy running.
+//!
+//! RC16FC-07: what a stop does with the owned `inet` table follows what it
+//! does with the pods ([`ProxyTableOnStop`]). A default stop, restart or
+//! upgrade detaches the managed runtime and every pod keeps running, so the
+//! table stays programmed: Service and ClusterIP traffic keeps flowing
+//! while no server runs, and the next start re-adopts it under the node's
+//! persisted owner marker and reconciles it with a blue/green generation
+//! cutover (never a flush). Only a stop that also tears every pod down
+//! (`--stop-runtime-on-exit`, a dead runtime anchor, a node shutdown)
+//! removes it; `rustkube uninstall` deletes every `rustkube_*` table.
 //!
 //! Teardown contract ([`teardown_owned_table`]): exclusive ownership of the
 //! `(netns, table)` pair ([`TableOwnership`]) is taken **before** the proxy
@@ -20,8 +28,8 @@
 //! marker) counts as an already-absent table; an `ENOENT` from the
 //! generation read or the owner probe is a real teardown error.
 //! The run loop hands that applier back on every exit, error or not
-//! ([`rk_proxy::ProxyRunOutcome`]), and [`finish_proxy_run`] deletes the
-//! table **before** the run error is propagated.
+//! ([`rk_proxy::ProxyRunOutcome`]), and [`finish_proxy_run`] (when asked to
+//! remove the table) deletes it **before** the run error is propagated.
 //!
 //! R6 P1-2: the proxy's table owner marker is a stable per-node marker
 //! persisted under `--data-dir` ([`crate::proxy_owner`]) before the table can
@@ -57,6 +65,43 @@ use rk_proxy::{ProxyControllerConfig, ProxyErrorKind, ProxyHandle, ProxyRunOutco
 #[cfg(target_os = "linux")]
 use tokio::task::JoinHandle;
 
+/// What [`Addons::stop`] does with the proxy's owned `inet` table
+/// (RC16FC-07).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProxyTableOnStop {
+    /// Leave it programmed: the pods keep running (detached runtime, or a
+    /// startup that failed before it owned them), so their Service traffic
+    /// must keep its DNAT until the next start re-adopts and reconciles
+    /// the table without a flush window.
+    ///
+    /// RC16FC-07-R4-5, R5-4: starting an **older release** (or K3s) over a
+    /// kept table is unsupported: it may neither adopt the table (with the
+    /// proxy disabled it keeps translating) nor reconcile the UDP flows this
+    /// release translated. The supported rollback is this release's
+    /// `rustkube uninstall --keep-data`, which deletes the table and the UDP
+    /// conntrack entries it translated (`rustkube::uninstall`), **then a host
+    /// reboot**, which clears whatever no table names any more (a proxy
+    /// retired earlier, a failed cleanup), then the older release.
+    Keep,
+    /// Delete it (ownership-gated, through the programming applier): every
+    /// pod is being torn down with this stop.
+    Remove,
+}
+
+impl ProxyTableOnStop {
+    /// [`Self::Remove`] only for a stop that tears every pod down
+    /// (`--stop-runtime-on-exit`, a dead runtime anchor, a node shutdown);
+    /// a default stop, restart or upgrade keeps the table.
+    #[must_use]
+    pub(crate) const fn for_stop(tears_down_pods: bool) -> Self {
+        if tears_down_pods {
+            Self::Remove
+        } else {
+            Self::Keep
+        }
+    }
+}
+
 /// Running add-ons; [`Addons::none`] when nothing is enabled or started.
 pub(crate) struct Addons<S: ControlPlaneStore = RaftStore>
 where
@@ -67,6 +112,11 @@ where
     volume_controllers: Option<Box<VolumeControllersHandle<S::RuntimeClient>>>,
     #[cfg(target_os = "linux")]
     proxy: Option<Box<ProxyRuntime>>,
+    #[cfg(target_os = "linux")]
+    netpol: Option<Box<crate::netpol_addon::NetpolRuntime>>,
+    /// This node's layer-2 load-balancer speaker (`--lb-mode=l2`).
+    #[cfg(target_os = "linux")]
+    lb_speaker: Option<LbSpeaker>,
 }
 
 impl<S: ControlPlaneStore> Default for Addons<S>
@@ -102,7 +152,62 @@ where
             volume_controllers: None,
             #[cfg(target_os = "linux")]
             proxy: None,
+            #[cfg(target_os = "linux")]
+            netpol: None,
+            #[cfg(target_os = "linux")]
+            lb_speaker: None,
         }
+    }
+
+    /// Whether an `rk-proxy` run is held (and so owns the table on stop).
+    pub(crate) fn has_proxy(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.proxy.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Attach the local speaker before the kubelet's first lease renewal.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn track_lb_speaker(&self, lease: &rk_kubelet::lease::LeaseController) {
+        if let Some(speaker) = &self.lb_speaker {
+            lease.track_l2_speaker(speaker.ready.clone(), speaker.every);
+        }
+    }
+
+    /// Reports the NetworkPolicy controller's degraded state (F-191) on the
+    /// in-process kubelet's `NetworkPolicyDegraded` node condition.
+    pub(crate) fn report_netpol_degraded(
+        &self,
+        node: &str,
+        health: &std::sync::Arc<rk_kubelet::node::NodeHealth>,
+    ) {
+        #[cfg(target_os = "linux")]
+        if let Some(np) = &self.netpol {
+            np.report_degraded(node, health);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (node, health);
+    }
+
+    /// F-208: holds the in-process kubelet's new pod networks while native
+    /// NetworkPolicy cannot filter bridged traffic (retried, re-checked
+    /// after release; the watch stops with [`Self::stop`]).
+    pub(crate) fn hold_pod_network_until_netpol_verified(
+        &mut self,
+        node: &str,
+        health: &std::sync::Arc<rk_kubelet::node::NodeHealth>,
+    ) {
+        #[cfg(target_os = "linux")]
+        if let Some(np) = &mut self.netpol {
+            np.hold_pod_network(node, health);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (node, health);
     }
 
     /// Live liveness flags for the running controller-manager tasks (core
@@ -126,8 +231,8 @@ where
     /// — on Linux) `rk-proxy`, waiting (bounded by
     /// `deadline`, cancellable via `cancel`) for its initial nftables sync.
     ///
-    /// On error everything this call started is stopped again (including
-    /// removal of the proxy's owned table) before returning.
+    /// On error everything this call started is stopped again before
+    /// returning ([`Self::stop_failed_start`]).
     ///
     /// # Errors
     /// [`ServerError`] if a component fails to start, the proxy exits or
@@ -142,6 +247,7 @@ where
     ) -> Result<Self, ServerError> {
         let mut addons = Self::none();
         let runtime_client = S::wrap_runtime_client(loopback.clone());
+        log::info("lb", "config", crate::lb::summary(&config.lb));
         if config.enable_controllers {
             match crate::server::start_core_controllers(
                 config,
@@ -174,22 +280,22 @@ where
             match start_storage_protection_controllers(&runtime_client) {
                 Ok(h) => addons.storage_protection = Some(Box::new(h)),
                 Err(e) => {
-                    let _teardown = Box::pin(addons.stop()).await;
+                    let _teardown =
+                        Box::pin(addons.stop_failed_start(config.tears_down_pods_on_stop())).await;
                     return Err(e);
                 }
             }
             match start_volume_controllers(&runtime_client) {
                 Ok(h) => addons.volume_controllers = Some(Box::new(h)),
                 Err(e) => {
-                    let _teardown = Box::pin(addons.stop()).await;
+                    let _teardown =
+                        Box::pin(addons.stop_failed_start(config.tears_down_pods_on_stop())).await;
                     return Err(e);
                 }
             }
         }
         #[cfg(target_os = "linux")]
-        // A real node runtime (`rustkube-rt`, or an opt-in CRI runtime) when
-        // the local agent is enabled.
-        if !config.disable_agent && config.enable_proxy && config.runtime != RuntimeMode::Fake {
+        if runs_proxy(config) {
             if let Err(e) = addons.start_proxy(config, loopback, cancel, deadline).await {
                 log::error(
                     "rk-proxy",
@@ -201,7 +307,8 @@ where
                     ),
                 );
                 // Best effort: the startup error is the one worth reporting.
-                let _teardown = Box::pin(addons.stop()).await;
+                let _teardown =
+                    Box::pin(addons.stop_failed_start(config.tears_down_pods_on_stop())).await;
                 return Err(e);
             }
             log::info(
@@ -210,9 +317,44 @@ where
                 format!("node={}", log::quote_value(&config.node_name)),
             );
         }
+        #[cfg(target_os = "linux")]
+        if !config.disable_agent && config.runtime != RuntimeMode::Fake {
+            match crate::netpol_addon::start_netpol(config, loopback, deadline).await {
+                Ok(rt) => addons.netpol = rt.map(Box::new),
+                Err(e) => {
+                    log::error(
+                        "netpol",
+                        "start_failed",
+                        format!("error={}", log::quote_value(&e.to_string())),
+                    );
+                    let _teardown =
+                        Box::pin(addons.stop_failed_start(config.tears_down_pods_on_stop())).await;
+                    return Err(e);
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if !config.disable_agent
+            && config.runtime != RuntimeMode::Fake
+            && config.lb.mode == rk_lb::LbMode::L2
+        {
+            addons.lb_speaker = Some(start_lb_speaker(config, loopback)?);
+        }
         #[cfg(not(target_os = "linux"))]
         let _unused = (cancel, deadline);
         Ok(addons)
+    }
+
+    /// [`Self::stop`] after a failed server start: the proxy's owned table
+    /// is removed only when the server tears its pods down on stop
+    /// (`tears_down_pods`: [`ServerConfig::tears_down_pods_on_stop`]); a
+    /// failed restart leaves the Service traffic of the pods it detached
+    /// from running.
+    ///
+    /// # Errors
+    /// As [`Self::stop`].
+    pub(crate) async fn stop_failed_start(self, tears_down_pods: bool) -> Result<(), ServerError> {
+        Box::pin(self.stop(ProxyTableOnStop::for_stop(tears_down_pods))).await
     }
 
     #[cfg(target_os = "linux")]
@@ -263,16 +405,21 @@ where
         }
     }
 
-    /// Stops the controller manager, then stops `rk-proxy` and deletes its
-    /// owned nftables table through the applier its run loop returned, under
-    /// the held [`TableOwnership`] ([`finish_proxy_run`]) — also when the run
-    /// loop itself failed, whose error is reported only after the delete.
+    /// Stops the controller manager, then stops `rk-proxy`. With
+    /// [`ProxyTableOnStop::Remove`] its owned nftables table is deleted
+    /// through the applier its run loop returned, under the held
+    /// [`TableOwnership`] ([`finish_proxy_run`]) — also when the run loop
+    /// itself failed, whose error is reported only after the delete; with
+    /// [`ProxyTableOnStop::Keep`] the table stays programmed for the pods
+    /// that keep running. The NetworkPolicy table is never deleted here
+    /// (fail-closed).
     ///
     /// # Errors
-    /// [`ServerError`] if the run loop failed, the owned table could not be
-    /// removed, or the run loop lost its applier (the table is then left in
-    /// place, never deleted through a fresh applier).
-    pub(crate) async fn stop(mut self) -> Result<(), ServerError> {
+    /// [`ServerError`] if the run loop failed or, with
+    /// [`ProxyTableOnStop::Remove`], the owned table could not be removed
+    /// or the run loop lost its applier (the table is then left in place,
+    /// never deleted through a fresh applier).
+    pub(crate) async fn stop(mut self, on_stop: ProxyTableOnStop) -> Result<(), ServerError> {
         if let Some(vc) = self.volume_controllers.take() {
             Box::pin(vc.shutdown()).await;
         }
@@ -282,6 +429,15 @@ where
         if let Some(mgr) = self.controller_mgr.take() {
             let _report = Box::pin(mgr.shutdown()).await;
             log::info("controller-manager", "stopped", "");
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(speaker) = self.lb_speaker.take() {
+            speaker.stop.shutdown();
+            let _joined = speaker.task.await;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(np) = self.netpol.take() {
+            crate::netpol_addon::stop_netpol(*np).await;
         }
         #[cfg(target_os = "linux")]
         if let Some(p) = self.proxy.take() {
@@ -301,7 +457,7 @@ where
                 )),
             });
             let res = tokio::task::spawn_blocking(move || {
-                let out = finish_proxy_run(outcome, &ownership);
+                let out = finish_proxy_run(outcome, &ownership, on_stop);
                 drop(ownership);
                 out
             })
@@ -317,29 +473,50 @@ where
             }
             return res;
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = on_stop;
         Ok(())
     }
 }
 
-/// R3 P1-6: ends a stopped `rk-proxy` run. Deletes the owned table through
-/// the applier the run loop handed back ([`teardown_owned_table`])
-/// **first**, whatever the run loop returned, and only then propagates the
-/// run error (a cancellation this shutdown requested is not one).
+/// R3 P1-6: ends a stopped `rk-proxy` run.
+///
+/// * [`ProxyTableOnStop::Keep`] (RC16FC-07, a default stop): nothing is
+///   issued; the table stays programmed with its last reconciled state and
+///   the node's persisted owner marker, which the next start re-adopts.
+///   Only the run error (a cancellation this shutdown requested is not
+///   one) is reported.
+/// * [`ProxyTableOnStop::Remove`]: deletes the owned table through the
+///   applier the run loop handed back ([`teardown_owned_table`])
+///   **first**, whatever the run loop returned, and only then propagates
+///   the run error.
 ///
 /// # Errors
-/// [`ServerError`] naming the run error and/or the teardown failure; a
-/// missing applier (table left in place) is always an error.
+/// [`ServerError`] naming the run error and/or the teardown failure; with
+/// [`ProxyTableOnStop::Remove`] a missing applier (table left in place)
+/// is always an error.
 #[cfg(target_os = "linux")]
 pub(crate) fn finish_proxy_run<B: NftBackend>(
     outcome: ProxyRunOutcome<B>,
     ownership: &TableOwnership,
+    on_stop: ProxyTableOnStop,
 ) -> Result<(), ServerError> {
     let ProxyRunOutcome { applier, result } = outcome;
-    let teardown = teardown_owned_table(applier, ownership);
     let run_err = result
         .err()
         .filter(|e| e.kind() != ProxyErrorKind::Cancelled)
         .map(|e| format!("; rk-proxy run loop failed: {e}"));
+    if on_stop == ProxyTableOnStop::Keep {
+        // Dropping the applier issues nothing: the table stays live.
+        drop(applier);
+        return match run_err {
+            None => Ok(()),
+            Some(e) => Err(err_server(format!(
+                "rk-proxy stopped (owned nftables table kept for the running pods){e}"
+            ))),
+        };
+    }
+    let teardown = teardown_owned_table(applier, ownership);
     let run_err = run_err.as_deref().unwrap_or("");
     match teardown {
         Ok(TableTeardown::NoApplier) => Err(err_server(format!(
@@ -353,6 +530,136 @@ pub(crate) fn finish_proxy_run<B: NftBackend>(
         Err(e) => Err(err_server(format!(
             "remove rk-proxy nftables table on shutdown: {e}{run_err}"
         ))),
+    }
+}
+
+/// `true` when this server runs `rk-proxy`: the local agent is enabled
+/// with a real node runtime (`rustkube-rt`, or an opt-in CRI runtime) and
+/// the proxy is not disabled (`--no-proxy`, `--disable=proxy`).
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) fn runs_proxy(config: &ServerConfig) -> bool {
+    !config.disable_agent && config.enable_proxy && config.runtime != RuntimeMode::Fake
+}
+
+/// RC16FC-07-A2-1 / A2-3: retires the host's `inet rustkube_proxy` table
+/// a previous run from `data_dir` kept, when nothing will reconcile it
+/// ([`crate::proxy_owner::retire_persisted_owner_table`]: only with a
+/// persisted marker, under the table lock, only a table carrying exactly
+/// that marker).
+///
+/// # Errors
+/// [`ServerError`] when the lock is held by a running proxy, netlink
+/// cannot be opened, or the probe or delete fails.
+#[cfg(target_os = "linux")]
+pub(crate) fn retire_kept_proxy_table(
+    data_dir: &std::path::Path,
+) -> Result<crate::proxy_owner::Retired, ServerError> {
+    use rk_proxy::rk_proxy_nft::RUSTKUBE_TABLE;
+    crate::proxy_owner::retire_persisted_owner_table(data_dir, RUSTKUBE_TABLE, || {
+        let ownership = TableOwnership::acquire(RUSTKUBE_TABLE)?;
+        Ok((
+            rk_proxy::rk_proxy_nft::NetlinkNftBackend::open()?,
+            ownership,
+        ))
+    })
+}
+
+/// RC16FC-07-A2-1 / R3-4: a start that will not run `rk-proxy`
+/// ([`runs_proxy`]) cannot reconcile the table a previous run from this data
+/// dir kept, so it retires it ([`retire_kept_proxy_table`]) before serving
+/// anything: healthy or degraded, before any node workload starts.
+///
+/// # Errors
+/// [`ServerError`] when the table could not be retired; the start fails
+/// closed.
+pub(crate) fn retire_disabled_proxy_table(config: &ServerConfig) -> Result<(), ServerError> {
+    #[cfg(target_os = "linux")]
+    if let Some(reason @ "proxy_disabled") = start_retirement_reason(config, false) {
+        return retire_logged(&config.data_dir, reason);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = config;
+    Ok(())
+}
+
+/// RC16FC-07 (verifier `degraded_boot_retires`): a DEGRADED boot (corrupt
+/// persisted RBAC or admission configuration) starts no add-on, `rk-proxy`
+/// included, until the repair lets its bringup finish, so nothing reconciles
+/// a table a previous run kept. It is retired **immediately**, before the
+/// degraded handle is returned, exactly like a start without the proxy
+/// ([`retire_disabled_proxy_table`]): the running pods lose Service
+/// forwarding while degraded rather than keep it towards backends nothing
+/// checks; the bringup's `rk-proxy` programs a fresh table (and reconciles
+/// UDP conntrack on its first apply) once repaired.
+///
+/// # Errors
+/// [`ServerError`] when the table could not be retired; the start fails
+/// closed.
+pub(crate) fn retire_for_degraded_boot(config: &ServerConfig) -> Result<(), ServerError> {
+    #[cfg(target_os = "linux")]
+    if let Some(reason @ "degraded_boot") = start_retirement_reason(config, true) {
+        return retire_logged(&config.data_dir, reason);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = config;
+    Ok(())
+}
+
+/// Why a start retires a kept proxy table before serving: `proxy_disabled`
+/// when it will not run `rk-proxy` at all ([`runs_proxy`], retired before
+/// anything else), `degraded_boot` when it runs it but boots `degraded`
+/// ([`retire_for_degraded_boot`]); `None` when its `rk-proxy` adopts it.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) fn start_retirement_reason(
+    config: &ServerConfig,
+    degraded: bool,
+) -> Option<&'static str> {
+    if !runs_proxy(config) {
+        Some("proxy_disabled")
+    } else if degraded {
+        Some("degraded_boot")
+    } else {
+        None
+    }
+}
+
+/// RC16FC-07-R3-4: a stop that takes the pods down
+/// ([`ProxyTableOnStop::Remove`]) while no `rk-proxy` run is held (a degraded
+/// boot whose bringup never started it, or a start without the proxy) retires
+/// a table a previous run from `data_dir` kept; idempotent.
+///
+/// # Errors
+/// [`ServerError`] when the table could not be retired.
+pub(crate) fn retire_after_terminal_stop(data_dir: &std::path::Path) -> Result<(), ServerError> {
+    #[cfg(target_os = "linux")]
+    {
+        retire_logged(data_dir, "runtime_stopped")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = data_dir;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn retire_logged(data_dir: &std::path::Path, reason: &str) -> Result<(), ServerError> {
+    match retire_kept_proxy_table(data_dir) {
+        Ok(crate::proxy_owner::Retired::Deleted) => {
+            log::info("rk-proxy", "retired_kept_table", format!("reason={reason}"));
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(e) => {
+            log::error(
+                "rk-proxy",
+                "retire_failed",
+                format!("reason={reason} error={}", log::quote_value(&e.to_string())),
+            );
+            Err(e)
+        }
     }
 }
 
@@ -509,6 +816,32 @@ fn socket_lb_cgroup(
 mod tests {
     use std::sync::Arc;
 
+    /// RC16FC-07 (verifier `degraded_boot_retires`): a start that runs
+    /// `rk-proxy` but boots DEGRADED retires a kept table immediately (no
+    /// `rk-proxy` runs until the repair); a healthy one adopts it; one
+    /// without the proxy retires it before anything else, degraded or not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn degraded_boot_retires_the_kept_proxy_table() {
+        use super::start_retirement_reason;
+        use crate::config::{RuntimeMode, ServerConfig};
+
+        let mut c = ServerConfig::for_tests("/tmp/rk-unused");
+        c.enable_proxy = true;
+        c.runtime = RuntimeMode::Rt {
+            socket: "/run/rk-unused/rt.sock".into(),
+        };
+        assert_eq!(start_retirement_reason(&c, false), None, "adopted");
+        assert_eq!(start_retirement_reason(&c, true), Some("degraded_boot"));
+        c.enable_proxy = false;
+        for degraded in [false, true] {
+            assert_eq!(
+                start_retirement_reason(&c, degraded),
+                Some("proxy_disabled")
+            );
+        }
+    }
+
     use std::collections::BTreeMap;
 
     use rk_api_core::{Service, ServicePort, ServiceSpec};
@@ -521,7 +854,7 @@ mod tests {
     };
     use rk_proxy::{ProxyError, ProxyErrorKind, ProxyRunOutcome};
 
-    use super::{TableTeardown, finish_proxy_run, teardown_owned_table};
+    use super::{ProxyTableOnStop, TableTeardown, finish_proxy_run, teardown_owned_table};
 
     const NFPROTO_INET: u8 = 1;
 
@@ -703,7 +1036,7 @@ mod tests {
             applier: Some(a),
             result: Err(ProxyError::from(err)),
         };
-        let res = finish_proxy_run(outcome, &own);
+        let res = finish_proxy_run(outcome, &own, ProxyTableOnStop::Remove);
         assert!(!has_table(&b, &t), "owned table left behind");
         let msg = res.unwrap_err().to_string();
         assert!(msg.contains("commit failed"), "run error lost: {msg}");
@@ -729,7 +1062,7 @@ mod tests {
             applier: Some(a),
             result: Err(ProxyError::from(err)),
         };
-        let res = finish_proxy_run(outcome, &own);
+        let res = finish_proxy_run(outcome, &own, ProxyTableOnStop::Remove);
         assert!(!has_table(&b, &t), "pre-cutover table left behind");
         assert!(res.unwrap_err().to_string().contains("denied"));
     }
@@ -745,8 +1078,68 @@ mod tests {
             applier: Some(applier(&b, &t)),
             result: Err(ProxyError::new(ProxyErrorKind::Cancelled, "stop")),
         };
-        finish_proxy_run(outcome, &own).unwrap();
+        finish_proxy_run(outcome, &own, ProxyTableOnStop::Remove).unwrap();
         assert!(!has_table(&b, &t));
+    }
+
+    /// RC16FC-07: a default (detaching) stop issues nothing — the table
+    /// stays exactly as last reconciled, Service DNAT included, under the
+    /// owner marker the next start re-adopts — whether the run loop ended
+    /// cleanly, by the requested cancellation, or with its applier lost.
+    #[test]
+    fn default_stop_keeps_the_programmed_table() {
+        let t = unique("keep");
+        let own = TableOwnership::acquire(&t).unwrap();
+        for result in [
+            Ok(()),
+            Err(ProxyError::new(ProxyErrorKind::Cancelled, "stop")),
+        ] {
+            // A fresh kernel each round: the kept table carries the
+            // previous applier's (random) marker.
+            let b = Arc::new(FakeNftBackend::new());
+            let mut a = applier(&b, &t);
+            a.sync_full(&big_state(3)).unwrap();
+            let (before, n) = (b.state_snapshot(), b.batch_count());
+            let outcome = ProxyRunOutcome {
+                applier: Some(a),
+                result,
+            };
+            finish_proxy_run(outcome, &own, ProxyTableOnStop::Keep).unwrap();
+            assert_eq!(b.batch_count(), n, "a default stop issues no batch");
+            assert_eq!(b.state_snapshot(), before, "table kept as programmed");
+        }
+        let b = Arc::new(FakeNftBackend::new());
+        drop(applier(&b, &t));
+        let outcome = ProxyRunOutcome::<Arc<FakeNftBackend>> {
+            applier: None,
+            result: Err(ProxyError::new(ProxyErrorKind::Dataplane, "task died")),
+        };
+        let err = finish_proxy_run(outcome, &own, ProxyTableOnStop::Keep).unwrap_err();
+        assert!(err.to_string().contains("task died"), "{err}");
+        assert!(has_table(&b, &t));
+    }
+
+    /// RC16FC-07: a default stop still reports a failed run loop, and
+    /// keeps the table rather than deleting it.
+    #[test]
+    fn default_stop_reports_a_run_error_and_keeps_the_table() {
+        let t = unique("keepfail");
+        let b = Arc::new(FakeNftBackend::new());
+        let own = TableOwnership::acquire(&t).unwrap();
+        let outcome = ProxyRunOutcome {
+            applier: Some(applier(&b, &t)),
+            result: Err(ProxyError::new(ProxyErrorKind::Dataplane, "boom")),
+        };
+        let err = finish_proxy_run(outcome, &own, ProxyTableOnStop::Keep).unwrap_err();
+        assert!(err.to_string().contains("boom"), "{err}");
+        assert!(has_table(&b, &t), "kept despite the run error");
+    }
+
+    /// RC16FC-07: only a stop that tears the pods down removes the table.
+    #[test]
+    fn only_a_pod_tearing_stop_removes_the_table() {
+        assert_eq!(ProxyTableOnStop::for_stop(false), ProxyTableOnStop::Keep);
+        assert_eq!(ProxyTableOnStop::for_stop(true), ProxyTableOnStop::Remove);
     }
 
     /// An externally deleted table (e.g. an operator `nft delete table`)
@@ -858,4 +1251,47 @@ mod socket_lb_cgroup_tests {
         assert!(socket_lb_cgroup(None, Some(&pinned)).is_none());
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
+}
+
+#[cfg(target_os = "linux")]
+struct LbSpeaker {
+    every: std::time::Duration,
+    stop: ShutdownController,
+    task: JoinHandle<()>,
+    ready: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Starts this node's layer-2 speaker as the node itself (it reads Services
+/// and its own Lease, what any node may).
+#[cfg(target_os = "linux")]
+fn start_lb_speaker<S: rk_store_api::KvStore + 'static>(
+    config: &ServerConfig,
+    loopback: &AuditingLoopback<S>,
+) -> Result<LbSpeaker, ServerError>
+where
+    S::Watch: 'static,
+{
+    let identity = rk_client_api::Identity::node(&config.node_name)
+        .map_err(|e| err_server(format!("lb speaker identity: {e}")))?;
+    let speaker = crate::lb::SpeakerConfig {
+        node_name: config.node_name.clone(),
+        pools: config.lb.pool_set()?,
+        interface: config.lb.interface.clone(),
+        failover_timeout: config.lb.failover_timeout,
+    };
+    let stop = ShutdownController::new();
+    let (tx, ready) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(crate::lb::run_speaker(
+        loopback.clone(),
+        rk_client_api::RequestContext::new(identity),
+        speaker,
+        tx,
+        stop.signal(),
+    ));
+    Ok(LbSpeaker {
+        every: rk_lb::mode::lease_renew_interval(config.lb.failover_timeout),
+        stop,
+        task,
+        ready,
+    })
 }

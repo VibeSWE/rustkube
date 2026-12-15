@@ -19,7 +19,13 @@
 
 #![allow(clippy::print_stderr)] // netns test progress / skip diagnostics
 
+mod drain;
 mod endpoint;
+mod endpoint_x509_memo;
+mod netpol_bridge;
+mod netpol_degraded;
+mod netpol_gate;
+mod netpol_mode;
 mod proxy_restart;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,6 +89,8 @@ use rustkube_server_single::{AgentJoin, ServerConfig, ServerHandle, SingleNodeSe
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroizing;
+
+use crate::Gated;
 
 const TOKEN: &str = "abcdef.0123456789abcdef";
 const NS: &str = "default";
@@ -1268,11 +1276,279 @@ async fn node_config_is_published_and_readable_only_by_nodes() {
             .await,
     );
     // The agent's reader refuses a server that does not share the settings.
-    let err = Box::pin(cluster_settings::fetch(&boot, Duration::from_secs(5)))
-        .await
-        .unwrap_err()
-        .to_string();
+    let needs = cluster_settings::Needs {
+        dns: true,
+        pod_network: true,
+    };
+    let err = Box::pin(cluster_settings::fetch(
+        &boot,
+        Duration::from_secs(5),
+        needs,
+    ))
+    .await
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("--cluster-dns"), "{err}");
+    assert!(err.contains("--cluster-cidr"), "{err}");
+    // F-207: an older control plane is named per the version-skew rule.
+    assert!(err.contains("upgrade the control plane first"), "{err}");
+    server.shutdown().await.unwrap();
+}
+
+/// F-156: a standalone restart rewrites a persisted legacy node config
+/// (rc4 format: an un-normalized domain, no label) and republishes a changed
+/// `--cluster-domain` through the PRODUCTION bootstrap authorizer. Before
+/// the fix, startup failed with a 403 for `system:rk-bootstrap` updating the
+/// object (exit 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_config_is_rewritten_on_restart_from_legacy_data_or_changed_flags() {
+    use rustkube_server_single::node_config::{KEY_CLUSTER_DOMAIN, LABEL, NAME, NAMESPACE};
+
+    let dir = test_dir("nodecfg-restart");
+    let mut config = join_config(&dir, vec![TOKEN.to_owned()]);
+    "k8s.example".clone_into(&mut config.cluster_domain);
+    let scope = || NamespaceScope::Namespaced(NAMESPACE.to_owned());
+    let published = |server: &ServerHandle| {
+        let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+        async move {
+            admin
+                .get_typed::<Kube<ConfigMap>>(&ctx(), scope(), NAME, &GetOptions::default())
+                .await
+                .unwrap()
+        }
+    };
+    let domain = |cm: &Kube<ConfigMap>| {
+        cm.0.data
+            .as_ref()
+            .and_then(|d| d.get(KEY_CLUSTER_DOMAIN))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    // 1. First start publishes; the object is then put back in rc4 format.
+    let server = Box::pin(SingleNodeServer::start(config.clone()))
+        .await
+        .unwrap();
+    let mut cm = published(&server).await;
+    assert_eq!(domain(&cm), "k8s.example");
+    cm.0.data
+        .get_or_insert_with(BTreeMap::new)
+        .insert(KEY_CLUSTER_DOMAIN.to_owned(), "K8s.Example.".to_owned());
+    cm.0.metadata.labels = None;
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    admin
+        .update_typed(&ctx(), &cm, &UpdateOptions::default())
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+
+    // 2. Unchanged flags on the legacy object: normalized and relabelled.
+    let server = Box::pin(SingleNodeServer::start(config.clone()))
+        .await
+        .expect("restart on a legacy node config");
+    let cm = published(&server).await;
+    assert_eq!(domain(&cm), "k8s.example");
+    let label = cm.0.metadata.labels.as_ref().and_then(|l| l.get(LABEL.0));
+    assert_eq!(label.map(String::as_str), Some(LABEL.1));
+    server.shutdown().await.unwrap();
+
+    // 3. A changed --cluster-domain is republished.
+    "rk.test".clone_into(&mut config.cluster_domain);
+    let server = Box::pin(SingleNodeServer::start(config))
+        .await
+        .expect("restart with a changed cluster domain");
+    assert_eq!(domain(&published(&server).await), "rk.test");
+    server.shutdown().await.unwrap();
+}
+
+/// F-157: a principal with ordinary RBAC write access to `kube-system`
+/// ConfigMaps cannot change, delete or bulk-delete the worker settings the
+/// control plane publishes; `system:masters` keeps break-glass access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_config_writes_are_reserved_to_the_control_plane() {
+    use rustkube_server_single::node_config::{KEY_CLUSTER_CIDR, NAME, NAMESPACE};
+
+    let dir = test_dir("nodecfg-guard");
+    let server = Box::pin(SingleNodeServer::start(join_config(
+        &dir,
+        vec![TOKEN.to_owned()],
+    )))
+    .await
+    .unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let rbac = |resource: &str, body: &[u8]| {
+        let c = CollectionRef::new(
+            GroupVersionResource::new("rbac.authorization.k8s.io", "v1", resource),
+            NamespaceScope::Namespaced(NAMESPACE.to_owned()),
+        );
+        (c, EncodedBody::new(ContentFormat::Json, body.to_vec()))
+    };
+    for (c, body) in [
+        rbac(
+            "roles",
+            br#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role",
+            "metadata":{"name":"cm-writer","namespace":"kube-system"},
+            "rules":[{"apiGroups":[""],"resources":["configmaps"],
+            "verbs":["get","list","create","update","patch","delete","deletecollection"]}]}"#,
+        ),
+        rbac(
+            "rolebindings",
+            br#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding",
+            "metadata":{"name":"cm-writer","namespace":"kube-system"},
+            "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"cm-writer"},
+            "subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"cm-writer"}]}"#,
+        ),
+    ] {
+        admin
+            .create(&ctx(), &c, body, &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+    let writer = || {
+        let mut id = Identity::new("cm-writer");
+        id.groups = vec!["system:authenticated".to_owned()];
+        ctx().with_impersonate(id)
+    };
+    let scope = || NamespaceScope::Namespaced(NAMESPACE.to_owned());
+    let mut probe = ConfigMap::default();
+    NAMESPACE.clone_into(&mut probe.metadata.namespace);
+    "cm-writer-probe".clone_into(&mut probe.metadata.name);
+    let probe = Kube::new(probe);
+    eventually(
+        "RBAC grants cm-writer kube-system ConfigMaps",
+        WAIT,
+        || async {
+            admin
+                .create_typed(&writer(), &probe, &CreateOptions::default())
+                .await
+                .ok()
+                .map(drop)
+        },
+    )
+    .await;
+
+    let mut cm = admin
+        .get_typed::<Kube<ConfigMap>>(&writer(), scope(), NAME, &GetOptions::default())
+        .await
+        .expect("the writer may read it");
+    cm.0.data
+        .get_or_insert_with(BTreeMap::new)
+        .insert(KEY_CLUSTER_CIDR.to_owned(), "10.99.0.0/16".to_owned());
+    let update = admin
+        .update_typed(&writer(), &cm, &UpdateOptions::default())
+        .await;
+    assert!(
+        update.as_ref().is_err_and(ClientError::is_forbidden),
+        "update: {update:?}"
+    );
+    let delete = admin
+        .delete_typed::<Kube<ConfigMap>>(&writer(), scope(), NAME, &DeleteOptions::default())
+        .await;
+    assert!(
+        delete.as_ref().is_err_and(ClientError::is_forbidden),
+        "delete: {delete:?}"
+    );
+    let all = admin
+        .delete_collection(
+            &writer(),
+            &CollectionRef::new(GroupVersionResource::new("", "v1", "configmaps"), scope()),
+            &DeleteCollectionOptions::default(),
+        )
+        .await;
+    assert!(
+        all.as_ref().is_err_and(ClientError::is_forbidden),
+        "deletecollection: {all:?}"
+    );
+    admin
+        .get_typed::<Kube<ConfigMap>>(&ctx(), scope(), NAME, &GetOptions::default())
+        .await
+        .expect("still published");
+    // Break-glass: system:masters may still write it (the next start
+    // rewrites it from the flags).
+    admin
+        .update_typed(&ctx(), &cm, &UpdateOptions::default())
+        .await
+        .expect("system:masters update");
+    server.shutdown().await.unwrap();
+}
+
+/// Kills the child process when dropped (a failed assertion included).
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        drop(self.0.kill());
+        drop(self.0.wait());
+    }
+}
+
+/// F-175 (F-148): the real `rustkube` binary runs `rustkube agent` inside
+/// `rustkube::run` for its whole life while its tokio workers log to
+/// stderr; a stdio lock held by `main` blocked every worker's first log
+/// line forever and the Node never became Ready. Behaviour, not source: the
+/// binary agent joins and its Node reaches Ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agent_binary_reaches_ready_while_its_workers_log() {
+    let dir = test_dir("bin-agent");
+    let server = Box::pin(SingleNodeServer::start(join_config(
+        &dir,
+        vec![TOKEN.to_owned()],
+    )))
+    .await
+    .unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let stderr_path = dir.join("agent.stderr");
+    let stdout = std::fs::File::create(dir.join("agent.stdout")).unwrap();
+    let stderr = std::fs::File::create(&stderr_path).unwrap();
+    let data = dir.join("bin-w1");
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_rustkube"))
+        .args(["agent", "--server", server.server_url(), "--ca-cert"])
+        .arg(&ca)
+        .args([
+            "--bootstrap-token",
+            TOKEN,
+            "--node-name",
+            "bin-w1",
+            "--pod-cidr",
+            "10.244.7.0/24",
+            "--fake-runtime",
+            "--data-dir",
+        ])
+        .arg(&data)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .gated_spawn()
+        .unwrap();
+    let mut agent = KillOnDrop(child);
+    let ready = tokio::time::timeout(WAIT * 3, async {
+        loop {
+            if node_ready(&admin, "bin-w1").await.is_some() {
+                return;
+            }
+            if let Ok(Some(status)) = agent.0.try_wait() {
+                panic!(
+                    "the agent binary exited ({status}): {}",
+                    std::fs::read_to_string(&stderr_path).unwrap_or_default()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert!(
+        ready.is_ok(),
+        "the agent binary's Node never became Ready (a held stdio lock blocks its tokio \
+         workers' logging); stderr:\n{log}"
+    );
+    assert!(
+        agent.0.try_wait().unwrap().is_none(),
+        "still running: {log}"
+    );
+    drop(agent);
     server.shutdown().await.unwrap();
 }
 
@@ -4231,7 +4507,7 @@ fn sh(args: &[&str]) -> Result<String, String> {
     let (prog, rest) = args.split_first().ok_or("empty command")?;
     let out = std::process::Command::new(prog)
         .args(rest)
-        .output()
+        .gated_output()
         .map_err(|e| format!("{args:?}: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -4295,7 +4571,7 @@ impl Netns {
     fn new() -> Self {
         let holder = std::process::Command::new("unshare")
             .args(["-n", "sleep", "3600"])
-            .spawn()
+            .gated_spawn()
             .unwrap();
         let pid = holder.id().to_string();
         let own = std::fs::read_link("/proc/self/ns/net").unwrap();
@@ -4896,13 +5172,14 @@ async fn pod_cidr_of(admin: &RemoteClient, name: &str) -> Option<String> {
 /// `/24` blocks of `--pod-cidr` (the server's the first, where its old
 /// host-local range started); the worker's network task, over the agent's
 /// own `system:node` mTLS identity, writes the default conflist over the
-/// worker's block (routes off: no netlink here); a block is reused only
-/// after its Node is deleted, and a podCIDR set at registration is kept.
+/// worker's block (routes off: no netlink here) and quiesces it while
+/// another Node collides (F-158); a block is reused only after its Node is
+/// deleted, and a podCIDR set at registration is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist() {
     use rk_informer::ShutdownController;
     use rustkube_server_single::node_network::{
-        Masquerade, NodeNetworkConfig, run as run_node_network,
+        ConflistMode, Masquerade, NodeNetworkConfig, run as run_node_network,
     };
 
     let dir = test_dir("ipam");
@@ -4927,19 +5204,33 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
     eventually("node-a Ready", WAIT, || node_ready(&admin, "node-a")).await;
 
     // The worker's default network, as `rustkube agent` runs it.
+    let net_cfg = |data: &Path| NodeNetworkConfig {
+        node_name: "node-a".to_owned(),
+        data_dir: data.to_path_buf(),
+        conflist: ConflistMode::Follow,
+        routes: false,
+        masquerade: Masquerade::Off,
+        // F-141: the conflist is written only for one node block of
+        // the trusted policy (the server's default 10.244.0.0/16, /24).
+        pod_network: Some(
+            rustkube_server_single::node_ipam::NodeCidrPolicy::new(
+                "10.244.0.0/16".parse().unwrap(),
+                24,
+            )
+            .unwrap(),
+        ),
+        component: "rustkube-agent",
+        backend: rustkube_server_single::pod_overlay::PodNetworkBackend::HostGw,
+        vxlan: rustkube_server_single::pod_overlay::VxlanSettings::default(),
+        add_gate: None,
+        underlay: None,
+        advert: None,
+    };
     let data = dir.join("node-a-net");
     let net = ShutdownController::new();
     let task = tokio::spawn(Box::pin(run_node_network(
         a.client().clone(),
-        NodeNetworkConfig {
-            node_name: "node-a".to_owned(),
-            data_dir: data.clone(),
-            write_conflist: true,
-            routes: false,
-            masquerade: Masquerade::Off,
-            pod_network: None,
-            component: "rustkube-agent",
-        },
+        net_cfg(&data),
         net.signal(),
     )));
     let conflist = data.join("cni/net.d/10-rustkube.conflist");
@@ -4962,6 +5253,36 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
         data.join("cni/ipam").display().to_string()
     );
     assert_eq!(v["plugins"][1]["type"], "portmap");
+    // F-158: the RUNNING worker stops new CNI ADDs once another Node
+    // claims its block (its conflist removed, leases kept) and resumes
+    // once the collision is gone.
+    let mut ghost = Node::default();
+    ghost.metadata.name = "ghost".to_owned();
+    ghost.spec.pod_cidr = "10.244.1.0/24".to_owned();
+    ghost.spec.pod_cidrs = vec!["10.244.1.0/24".to_owned()];
+    admin
+        .create_typed(&ctx(), &Kube::new(ghost), &CreateOptions::default())
+        .await
+        .unwrap();
+    eventually("node-a quiesced", WAIT, || {
+        let p = conflist.clone();
+        async move { (!p.exists()).then_some(()) }
+    })
+    .await;
+    admin
+        .delete_typed::<Kube<Node>>(
+            &ctx(),
+            NamespaceScope::Cluster,
+            "ghost",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    eventually("node-a conflist rewritten", WAIT, || {
+        let p = conflist.clone();
+        async move { p.exists().then_some(()) }
+    })
+    .await;
     net.shutdown();
     task.await.unwrap();
 
@@ -4973,6 +5294,24 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
         pod_cidr_of(&admin, "node-b").await.as_deref(),
         Some("10.244.2.0/24")
     );
+
+    // F-158: a network pass that finds its Node deleted (an empty range)
+    // quiesces too; before F-158 it skipped the pass and the stale
+    // conflist kept handing out node-a's block. (Its own task over the
+    // admin client outlives node-a's agent.)
+    let data2 = dir.join("node-a-net2");
+    let conflist2 = data2.join("cni/net.d/10-rustkube.conflist");
+    let net2 = ShutdownController::new();
+    let task2 = tokio::spawn(Box::pin(run_node_network(
+        admin.clone(),
+        net_cfg(&data2),
+        net2.signal(),
+    )));
+    eventually("node-a conflist (second network task)", WAIT, || {
+        let p = conflist2.clone();
+        async move { p.exists().then_some(()) }
+    })
+    .await;
 
     // No reuse while node-a exists; its block is free once it is deleted.
     assert!(a.shutdown().await.is_none());
@@ -4992,6 +5331,13 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
             .then_some(())
     })
     .await;
+    eventually("node-a quiesced once its Node was deleted", WAIT, || {
+        let p = conflist2.clone();
+        async move { (!p.exists()).then_some(()) }
+    })
+    .await;
+    net2.shutdown();
+    task2.await.unwrap();
     let mut cfg_c = agent_config(&url, &ca, "node-c", &dir, "unused", 0.7);
     cfg_c.pod_cidr = None;
     let c = Box::pin(start_agent(cfg_c)).await.unwrap();

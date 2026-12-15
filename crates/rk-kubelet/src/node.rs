@@ -4,7 +4,7 @@
 //! `PIDPressure` / `NetworkUnavailable` conditions).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::SystemTime;
 
 use rk_api_core::core_v1 as v1;
@@ -18,6 +18,7 @@ use tokio::sync::Notify;
 use crate::api::{NodeObj, Typed, to_time};
 use crate::config::KubeletConfig;
 use crate::error::{Error, Result};
+use crate::runtime::PodRuntime;
 
 /// Operating system reported by this kubelet (`kubernetes.io/os` and
 /// `status.nodeInfo.operatingSystem`), matching upstream `runtime.GOOS` on Linux
@@ -47,6 +48,12 @@ pub const NODE_CONDITIONS: [&str; 5] = [
     "Ready",
 ];
 
+/// Kubelet-owned condition reported only while the node's NetworkPolicy
+/// controller cannot program the current policy (F-191): `status=True`
+/// means the node keeps enforcing the PREVIOUS generation, so new policies
+/// and pod IPs are not applied yet. Absent when healthy.
+pub const NETWORK_POLICY_DEGRADED: &str = "NetworkPolicyDegraded";
+
 /// Live node health inputs (runtime / network readiness, pressure signals).
 /// Setters wake the status loop immediately on a transition.
 ///
@@ -59,6 +66,20 @@ pub struct NodeHealth {
     memory_pressure: AtomicBool,
     disk_pressure: AtomicBool,
     pid_pressure: AtomicBool,
+    /// Graceful node shutdown in progress (KEP-2000): `Ready=False`.
+    shutting_down: AtomicBool,
+    /// NetworkPolicy programming is failing (F-191).
+    netpol_degraded: AtomicBool,
+    /// Local pod addresses outside the NetworkPolicy gate ranges (F-219).
+    netpol_gate_uncovered: AtomicBool,
+    /// Active [`PodNetworkHold`] bits ([`PodNetworkHolds`]).
+    pod_network_holds: AtomicU8,
+    /// F-303 [`HealthSnapshot::localhost_apparmor`]: 0 not reported,
+    /// 1 applies, 2 missing.
+    localhost_apparmor: AtomicU8,
+    /// F-301 [`HealthSnapshot::device_cgroup`]: 0 not reported, 1 attached,
+    /// 2 not attached.
+    device_cgroup: AtomicU8,
     changed: Notify,
 }
 
@@ -70,6 +91,12 @@ impl Default for NodeHealth {
             memory_pressure: AtomicBool::new(false),
             disk_pressure: AtomicBool::new(false),
             pid_pressure: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            netpol_degraded: AtomicBool::new(false),
+            netpol_gate_uncovered: AtomicBool::new(false),
+            pod_network_holds: AtomicU8::new(0),
+            localhost_apparmor: AtomicU8::new(0),
+            device_cgroup: AtomicU8::new(0),
             changed: Notify::new(),
         }
     }
@@ -88,7 +115,153 @@ pub struct HealthSnapshot {
     pub disk_pressure: bool,
     /// PID pressure.
     pub pid_pressure: bool,
+    /// A graceful node shutdown is in progress (`Ready=False`,
+    /// "node is shutting down").
+    pub shutting_down: bool,
+    /// NetworkPolicy programming is failing ([`NETWORK_POLICY_DEGRADED`]).
+    pub netpol_degraded: bool,
+    /// Local pod addresses are outside the NetworkPolicy gate ranges
+    /// ([`NETWORK_POLICY_DEGRADED`] with [`NETPOL_GATE_UNCOVERED_MESSAGE`]).
+    pub netpol_gate_uncovered: bool,
+    /// Why new pod networks are held ([`PodNetworkHold`]): while any reason
+    /// is active, no new CNI `ADD` runs and `Ready=False` with the first
+    /// reason's [`PodNetworkHold::message`].
+    pub pod_network_holds: PodNetworkHolds,
+    /// F-303: on an `AppArmor` host, whether the runtime applies `Localhost`
+    /// profiles (`Some(false)`: [`crate::runtime::APPARMOR_CONDITION`] is
+    /// `True`). `None`: not reported (no `AppArmor`, or no definitive answer
+    /// yet), and the condition keeps its last reported status.
+    pub localhost_apparmor: Option<bool>,
+    /// F-301: whether the runtime attaches the device cgroup program to
+    /// non-privileged containers (`Some(false)`:
+    /// [`crate::runtime::DEVICE_CGROUP_CONDITION`] is `True`). `None`: not
+    /// reported (a runtime without one, or no answer yet), and the condition
+    /// keeps its last reported status.
+    pub device_cgroup: Option<bool>,
 }
+
+impl HealthSnapshot {
+    /// Any [`PodNetworkHold`] is active.
+    #[must_use]
+    pub const fn pod_network_held(&self) -> bool {
+        !self.pod_network_holds.is_empty()
+    }
+}
+
+/// Why new pod networks are held (F-208). Each reason is held and released
+/// independently ([`NodeHealth::hold_pod_network`] /
+/// [`NodeHealth::release_pod_network`]), so one subsystem releasing its hold
+/// never clears another's.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum PodNetworkHold {
+    /// Native NetworkPolicy owns this node's policy but cannot filter
+    /// bridged pod traffic (`br_netfilter` missing or its sysctls off).
+    /// Pod networks attached before the hold keep their unfiltered bridged
+    /// traffic until they are recreated: the kubelet names them in a
+    /// [`crate::events::reason::NETWORK_POLICY_NOT_ENFORCED`] event on each
+    /// pod and one on the node.
+    BridgeFilter,
+    /// Native NetworkPolicy has no pod range for its fail-closed gate yet
+    /// (F-207: no `--pod-cidr` / cluster pool on an external CNI, until this
+    /// Node's `spec.podCIDRs` are known), so a new pod would be reachable
+    /// before its policy is programmed.
+    NetpolGate,
+    /// The node's pod-CIDR ownership is not confirmed yet (the node-network
+    /// reconciler, F-158).
+    NodeNetworkOwnership,
+    /// Native NetworkPolicy gates the configured pod ranges but has not yet
+    /// confirmed every IP family this Node allocates (F-245: a dual-stack
+    /// Node's other family is programmed before any pod network starts).
+    NetpolGateFamilies,
+}
+
+impl PodNetworkHold {
+    /// Every reason, in `Ready` message precedence order.
+    pub const ALL: [Self; 4] = [
+        Self::BridgeFilter,
+        Self::NetpolGate,
+        Self::NetpolGateFamilies,
+        Self::NodeNetworkOwnership,
+    ];
+
+    const fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+
+    /// `Ready=False` message (names the fix).
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::BridgeFilter => POD_NETWORK_HELD_MESSAGE,
+            Self::NetpolGate => NETPOL_GATE_HELD_MESSAGE,
+            Self::NetpolGateFamilies => NETPOL_GATE_FAMILIES_HELD_MESSAGE,
+            Self::NodeNetworkOwnership => {
+                "pod network held: this node's pod-CIDR ownership is not confirmed yet \
+                 (the node-network reconciler retries)"
+            }
+        }
+    }
+}
+
+/// A set of active [`PodNetworkHold`]s.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PodNetworkHolds(u8);
+
+impl PodNetworkHolds {
+    /// No hold is active.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// `r` is active.
+    #[must_use]
+    pub const fn contains(self, r: PodNetworkHold) -> bool {
+        self.0 & r.bit() != 0
+    }
+
+    /// The highest-precedence active reason ([`PodNetworkHold::ALL`]).
+    #[must_use]
+    pub fn first(self) -> Option<PodNetworkHold> {
+        PodNetworkHold::ALL.into_iter().find(|r| self.contains(*r))
+    }
+
+    /// Reasons active in `self` but not in `prev`.
+    #[must_use]
+    pub const fn added_since(self, prev: Self) -> Self {
+        Self(self.0 & !prev.0)
+    }
+}
+
+/// `NetworkPolicyDegraded` message while local pod addresses are outside the
+/// gate ranges (F-219: a CNI with its own IPAM; names the fix).
+pub const NETPOL_GATE_UNCOVERED_MESSAGE: &str = "pod addresses on this node are outside the \
+     NetworkPolicy gate ranges (the CNI allocates pod addresses elsewhere), so an unprogrammed \
+     pod there is not gated; fix: pass --pod-cidr with the CNI's pod range, or run with \
+     --network-policy=off if the CNI enforces NetworkPolicy (the node agent log names the pods)";
+
+/// `Ready=False` message of [`PodNetworkHold::NetpolGate`] (names the fix).
+pub const NETPOL_GATE_HELD_MESSAGE: &str = "pod network held: NetworkPolicy has no pod range \
+     to gate on this node yet (waiting for this Node's spec.podCIDRs); fix: pass --pod-cidr \
+     (this node's pod range) or --cluster-cidr, or run with --network-policy=off if another \
+     CNI enforces NetworkPolicy";
+
+/// `Ready=False` message of [`PodNetworkHold::NetpolGateFamilies`]: ranges
+/// are configured, so the fix is not a flag (normally a moment at start; a
+/// long hold means this Node cannot be read or a new family is not applied
+/// yet, which the node agent log names).
+pub const NETPOL_GATE_FAMILIES_HELD_MESSAGE: &str = "pod network held: NetworkPolicy is \
+     confirming every IP family this Node allocates (waiting to read this Node's \
+     spec.podCIDRs and to gate any family the configured ranges lack); the node agent log \
+     names what it is waiting for";
+
+/// `Ready=False` message while [`HealthSnapshot::pod_network_held`].
+pub const POD_NETWORK_HELD_MESSAGE: &str = "pod network held: NetworkPolicy enforcement is not \
+     verified on this node (bridged pod traffic is not filtered); fix: as root modprobe \
+     br_netfilter and sysctl -w net.bridge.bridge-nf-call-iptables=1 \
+     net.bridge.bridge-nf-call-ip6tables=1, or run with --network-policy=off if another CNI \
+     enforces NetworkPolicy";
 
 impl NodeHealth {
     fn set(&self, flag: &AtomicBool, v: bool) {
@@ -117,6 +290,66 @@ impl NodeHealth {
     pub fn set_pid_pressure(&self, v: bool) {
         self.set(&self.pid_pressure, v);
     }
+    /// Graceful node shutdown in progress.
+    pub fn set_shutting_down(&self, v: bool) {
+        self.set(&self.shutting_down, v);
+    }
+    /// NetworkPolicy programming failing (reports [`NETWORK_POLICY_DEGRADED`]).
+    pub fn set_netpol_degraded(&self, v: bool) {
+        self.set(&self.netpol_degraded, v);
+    }
+    /// Local pod addresses outside the NetworkPolicy gate ranges (F-219).
+    pub fn set_netpol_gate_uncovered(&self, v: bool) {
+        self.set(&self.netpol_gate_uncovered, v);
+    }
+    /// F-303: the runtime's definitive `Localhost` `AppArmor` answer
+    /// (`None` leaves the last one in place; see
+    /// [`HealthSnapshot::localhost_apparmor`]).
+    pub fn set_localhost_apparmor(&self, applies: Option<bool>) {
+        let v = match applies {
+            None => return,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        if self.localhost_apparmor.swap(v, Ordering::SeqCst) != v {
+            self.changed.notify_one();
+        }
+    }
+    /// F-301: the runtime's device cgroup answer (`None` leaves the last
+    /// one in place; see [`HealthSnapshot::device_cgroup`]).
+    pub fn set_device_cgroup(&self, attached: Option<bool>) {
+        let v = match attached {
+            None => return,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        if self.device_cgroup.swap(v, Ordering::SeqCst) != v {
+            self.changed.notify_one();
+        }
+    }
+    /// Holds new pod networks for `reason` ([`HealthSnapshot::pod_network_holds`]).
+    pub fn hold_pod_network(&self, reason: PodNetworkHold) {
+        if self
+            .pod_network_holds
+            .fetch_or(reason.bit(), Ordering::SeqCst)
+            & reason.bit()
+            == 0
+        {
+            self.changed.notify_one();
+        }
+    }
+
+    /// Releases `reason`'s hold; other reasons stay held.
+    pub fn release_pod_network(&self, reason: PodNetworkHold) {
+        if self
+            .pod_network_holds
+            .fetch_and(!reason.bit(), Ordering::SeqCst)
+            & reason.bit()
+            != 0
+        {
+            self.changed.notify_one();
+        }
+    }
 
     /// Snapshot.
     #[must_use]
@@ -127,6 +360,20 @@ impl NodeHealth {
             memory_pressure: self.memory_pressure.load(Ordering::SeqCst),
             disk_pressure: self.disk_pressure.load(Ordering::SeqCst),
             pid_pressure: self.pid_pressure.load(Ordering::SeqCst),
+            shutting_down: self.shutting_down.load(Ordering::SeqCst),
+            netpol_degraded: self.netpol_degraded.load(Ordering::SeqCst),
+            netpol_gate_uncovered: self.netpol_gate_uncovered.load(Ordering::SeqCst),
+            pod_network_holds: PodNetworkHolds(self.pod_network_holds.load(Ordering::SeqCst)),
+            localhost_apparmor: match self.localhost_apparmor.load(Ordering::SeqCst) {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            },
+            device_cgroup: match self.device_cgroup.load(Ordering::SeqCst) {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            },
         }
     }
 
@@ -284,6 +531,47 @@ fn cond(ty: &str, on: bool, reason: &str, message: &str) -> v1::NodeCondition {
     }
 }
 
+/// F-303: [`crate::runtime::APPARMOR_CONDITION`] for
+/// [`HealthSnapshot::localhost_apparmor`] (none while not reported).
+fn apparmor_condition(applies: Option<bool>) -> Option<v1::NodeCondition> {
+    Some(if applies? {
+        cond(
+            crate::runtime::APPARMOR_CONDITION,
+            false,
+            crate::runtime::APPARMOR_CONDITION_APPLIES,
+            "the container runtime applies Localhost AppArmor profiles",
+        )
+    } else {
+        cond(
+            crate::runtime::APPARMOR_CONDITION,
+            true,
+            crate::runtime::APPARMOR_CONDITION_MISSING,
+            crate::runtime::APPARMOR_RESTART_HINT,
+        )
+    })
+}
+
+/// F-301: [`crate::runtime::DEVICE_CGROUP_CONDITION`] for
+/// [`HealthSnapshot::device_cgroup`] (none while not reported).
+fn device_cgroup_condition(attached: Option<bool>) -> Option<v1::NodeCondition> {
+    use crate::runtime as r;
+    Some(if attached? {
+        cond(
+            r::DEVICE_CGROUP_CONDITION,
+            false,
+            r::DEVICE_CGROUP_CONDITION_ATTACHED,
+            "the container runtime attaches the device cgroup program to non-privileged containers",
+        )
+    } else {
+        cond(
+            r::DEVICE_CGROUP_CONDITION,
+            true,
+            r::DEVICE_CGROUP_CONDITION_MISSING,
+            r::DEVICE_CGROUP_MISSING_MESSAGE,
+        )
+    })
+}
+
 /// Computes node conditions, preserving `lastTransitionTime` when a
 /// condition's status is unchanged and stamping `lastHeartbeatTime = now`.
 #[must_use]
@@ -352,7 +640,18 @@ pub fn node_conditions(
             "pod network is not ready",
         )
     };
-    let ready = if !h.runtime_ready {
+    let ready = if h.shutting_down {
+        // Upstream `nodeshutdown` readiness: the node stops being Ready as
+        // soon as a shutdown is announced, before any pod is killed.
+        cond(
+            "Ready",
+            false,
+            "KubeletNotReady",
+            crate::node_shutdown::NOT_READY_MESSAGE,
+        )
+    } else if let Some(hold) = h.pod_network_holds.first() {
+        cond("Ready", false, "KubeletNotReady", hold.message())
+    } else if !h.runtime_ready {
         cond(
             "Ready",
             false,
@@ -376,6 +675,24 @@ pub fn node_conditions(
     };
     let t = to_time(now);
     let mut out = vec![mem, disk, pid, net, ready];
+    if h.netpol_degraded {
+        out.push(cond(
+            NETWORK_POLICY_DEGRADED,
+            true,
+            "NetworkPolicySyncFailing",
+            "NetworkPolicy programming is failing; the node keeps enforcing the previous \
+             policy generation (see the node agent log and rk_netpol_sync_degraded)",
+        ));
+    } else if h.netpol_gate_uncovered {
+        out.push(cond(
+            NETWORK_POLICY_DEGRADED,
+            true,
+            "PodAddressesOutsideGate",
+            NETPOL_GATE_UNCOVERED_MESSAGE,
+        ));
+    }
+    out.extend(apparmor_condition(h.localhost_apparmor));
+    out.extend(device_cgroup_condition(h.device_cgroup));
     for c in &mut out {
         c.last_heartbeat_time = t;
         c.last_transition_time = old
@@ -477,7 +794,7 @@ async fn adopt_node<C: RkClient>(
 }
 
 /// Local inputs that determine every kubelet-owned field of `Node.status`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct LocalNodeInputs {
     health: HealthSnapshot,
     volumes_in_use: Vec<String>,
@@ -486,10 +803,18 @@ struct LocalNodeInputs {
     hostname: String,
     kubelet_port: i32,
     node_info: crate::config::NodeInfoSpec,
+    runtime_handlers: Option<Vec<v1::NodeRuntimeHandler>>,
+    device_resources: Vec<(String, usize, usize)>,
 }
 
 impl LocalNodeInputs {
-    fn capture(cfg: &KubeletConfig, health: HealthSnapshot, volumes_in_use: Vec<String>) -> Self {
+    fn capture(
+        cfg: &KubeletConfig,
+        health: HealthSnapshot,
+        volumes_in_use: Vec<String>,
+        runtime_handlers: Option<Vec<v1::NodeRuntimeHandler>>,
+        device_resources: Vec<(String, usize, usize)>,
+    ) -> Self {
         Self {
             health,
             volumes_in_use,
@@ -498,6 +823,8 @@ impl LocalNodeInputs {
             hostname: cfg.hostname.clone(),
             kubelet_port: cfg.kubelet_port,
             node_info: cfg.node_info.clone(),
+            runtime_handlers,
+            device_resources,
         }
     }
 }
@@ -516,6 +843,33 @@ struct LastPosted {
 #[derive(Debug, Default)]
 pub struct NodeStatusReporter {
     last: Option<LastPosted>,
+    /// `status.runtimeHandlers` to report ([`Self::set_runtime_handlers`]);
+    /// `None` keeps what the stored `Node` has.
+    runtime_handlers: Option<Vec<v1::NodeRuntimeHandler>>,
+    /// Device-plugin resources ([`Self::set_device_resources`]).
+    device_resources: Vec<(String, usize, usize)>,
+}
+
+/// F-292 (upstream `setters.go` `RuntimeHandlers` from CRI
+/// `RuntimeStatus.runtime_handlers`): one `node.status.runtimeHandlers`
+/// entry per handler `rt` serves, with `features.recursiveReadOnlyMounts`
+/// and `features.userNamespaces` exactly as the kubelet enforces them
+/// ([`PodRuntime::supports_recursive_read_only_for_handler`],
+/// [`PodRuntime::supports_user_namespaces_for_handler`]).
+#[must_use]
+pub fn runtime_handlers<R: PodRuntime>(rt: &R) -> Vec<v1::NodeRuntimeHandler> {
+    rt.runtime_handler_names()
+        .into_iter()
+        .map(|name| v1::NodeRuntimeHandler {
+            features: Some(Box::new(v1::NodeRuntimeHandlerFeatures {
+                recursive_read_only_mounts: Some(
+                    rt.supports_recursive_read_only_for_handler(&name),
+                ),
+                user_namespaces: Some(rt.supports_user_namespaces_for_handler(&name)),
+            })),
+            name,
+        })
+        .collect()
 }
 
 /// Result of [`NodeStatusReporter::sync`].
@@ -529,16 +883,20 @@ pub enum NodeStatusOutcome {
 
 /// Builds a minimal Strategic Merge Patch carrying only kubelet-owned
 /// `Node.status` fields (`capacity`, `allocatable`, `conditions`, `addresses`,
-/// `daemonEndpoints`, `nodeInfo`, `volumesInUse`), never touching `spec`,
-/// `metadata`, `status.images`, extended resources, or foreign conditions.
+/// `daemonEndpoints`, `nodeInfo`, `volumesInUse`, and when configured
+/// `runtimeHandlers`), never touching `spec`, `metadata`, `status.images`,
+/// unrelated extended resources, or foreign conditions.
+#[allow(clippy::too_many_arguments)]
 fn build_node_status_patch(
     cfg: &KubeletConfig,
     existing_conditions: &[v1::NodeCondition],
     health: HealthSnapshot,
     effective_now: SystemTime,
     volumes_in_use: &[String],
+    cap: BTreeMap<String, Quantity>,
+    alloc: BTreeMap<String, Quantity>,
+    runtime_handlers: Option<&[v1::NodeRuntimeHandler]>,
 ) -> Result<PatchBody> {
-    let (cap, alloc) = node_resources(cfg);
     let foreign_net = existing_conditions.iter().any(|c| {
         c.type_ == "NetworkUnavailable" && !KUBELET_NET_REASONS.contains(&c.reason.as_str())
     });
@@ -546,10 +904,33 @@ fn build_node_status_patch(
     if foreign_net {
         conditions.retain(|c| c.type_ != "NetworkUnavailable");
     }
+    /// Kubelet-owned optional conditions emitted only while active/reported;
+    /// when one was present on the stored `Node` and is no longer emitted by
+    /// `node_conditions`, the Strategic Merge Patch must explicitly emit
+    /// `{"type":"<name>","$patch":"delete"}` so the merge-keyed `conditions`
+    /// list removes it instead of retaining the stale entry forever.
+    const OPTIONAL_KUBELET_CONDITIONS: &[&str] = &[
+        NETWORK_POLICY_DEGRADED,
+        crate::runtime::APPARMOR_CONDITION,
+        crate::runtime::DEVICE_CGROUP_CONDITION,
+    ];
+    let deleted_types: Vec<&str> = OPTIONAL_KUBELET_CONDITIONS
+        .iter()
+        .copied()
+        .filter(|&ty| {
+            existing_conditions.iter().any(|c| c.type_ == ty)
+                && !conditions.iter().any(|c| c.type_ == ty)
+        })
+        .collect();
+    let (patch_conditions, extra_conditions) = if deleted_types.is_empty() {
+        (conditions, Vec::new())
+    } else {
+        (Vec::new(), conditions)
+    };
     let patch_status = v1::NodeStatus {
         capacity: Some(cap),
         allocatable: Some(alloc),
-        conditions,
+        conditions: patch_conditions,
         addresses: addresses(cfg),
         daemon_endpoints: v1::NodeDaemonEndpoints {
             kubelet_endpoint: v1::DaemonEndpoint {
@@ -558,12 +939,38 @@ fn build_node_status_patch(
         },
         node_info: node_info(cfg),
         volumes_in_use: volumes_in_use.to_vec(),
+        runtime_handlers: runtime_handlers.map(ToOwned::to_owned).unwrap_or_default(),
         ..v1::NodeStatus::default()
     };
     let mut status_json = crate::api::encode_json_bytes(&patch_status)
         .map_err(|e| Error::api("encode node status patch", e))?;
+    if !deleted_types.is_empty() {
+        let mut cond_buf = Vec::new();
+        cond_buf.push(b'[');
+        for (i, c) in extra_conditions.iter().enumerate() {
+            if i > 0 {
+                cond_buf.push(b',');
+            }
+            let encoded = crate::api::encode_json_bytes(c)
+                .map_err(|e| Error::api("encode node condition", e))?;
+            cond_buf.extend_from_slice(&encoded);
+        }
+        for ty in &deleted_types {
+            if cond_buf.len() > 1 {
+                cond_buf.push(b',');
+            }
+            cond_buf.extend_from_slice(br#"{"type":"#);
+            crate::api::write_json_str(ty, &mut cond_buf);
+            cond_buf.extend_from_slice(br#","$patch":"delete"}"#);
+        }
+        cond_buf.push(b']');
+        crate::api::append_json_field(&mut status_json, "conditions", &cond_buf);
+    }
     if volumes_in_use.is_empty() {
         crate::api::append_json_field(&mut status_json, "volumesInUse", b"[]");
+    }
+    if runtime_handlers.is_some_and(<[_]>::is_empty) {
+        crate::api::append_json_field(&mut status_json, "runtimeHandlers", b"[]");
     }
     let mut body = Vec::with_capacity(status_json.len() + 12);
     body.extend_from_slice(b"{\"status\":");
@@ -600,6 +1007,32 @@ impl NodeStatusReporter {
         self.last = None;
     }
 
+    /// Reports `handlers` as `status.runtimeHandlers` from the next sync on
+    /// ([`runtime_handlers`]).
+    pub fn set_runtime_handlers(&mut self, handlers: Vec<v1::NodeRuntimeHandler>) {
+        self.runtime_handlers = Some(handlers);
+    }
+
+    /// Reports `(resource, capacity, allocatable)` device-plugin resources
+    /// in `status.capacity` / `status.allocatable` from the next sync on
+    /// ([`crate::devices::DeviceManager::node_resources`]).
+    pub fn set_device_resources(&mut self, resources: Vec<(String, usize, usize)>) {
+        self.device_resources = resources;
+    }
+
+    /// [`node_resources`] plus the device-plugin resources.
+    fn resources(
+        &self,
+        cfg: &KubeletConfig,
+    ) -> (BTreeMap<String, Quantity>, BTreeMap<String, Quantity>) {
+        let (mut cap, mut alloc) = node_resources(cfg);
+        let count = |n: usize| qty(i64::try_from(n).unwrap_or(i64::MAX));
+        for (name, c, a) in &self.device_resources {
+            cap.insert(name.clone(), count(*c));
+            alloc.insert(name.clone(), count(*a));
+        }
+        (cap, alloc)
+    }
     /// Recomputes and (if needed) writes `nodes/<name>/status`, retrying
     /// conflicts with a fresh GET (5 attempts, `nodeStatusUpdateRetry`).
     ///
@@ -647,7 +1080,13 @@ impl NodeStatusReporter {
         let mut in_use = volumes_in_use.to_vec();
         in_use.sort();
         in_use.dedup();
-        let inputs = LocalNodeInputs::capture(cfg, health, in_use);
+        let inputs = LocalNodeInputs::capture(
+            cfg,
+            health,
+            in_use,
+            self.runtime_handlers.clone(),
+            self.device_resources.clone(),
+        );
         if let Some(last) = &self.last {
             if last.inputs == inputs && last.at.elapsed() < cfg.node_status_report_frequency {
                 return Ok(NodeStatusOutcome::Skipped);
@@ -674,12 +1113,16 @@ impl NodeStatusReporter {
                 }
             };
             let effective_now = monotonic_heartbeat_time(&existing_conditions, now);
+            let (cap, alloc) = self.resources(cfg);
             let patch = build_node_status_patch(
                 cfg,
                 &existing_conditions,
                 health,
                 effective_now,
                 &inputs.volumes_in_use,
+                cap,
+                alloc,
+                self.runtime_handlers.as_deref(),
             )?;
             match Box::pin(client.patch_status::<NodeObj>(
                 ctx,
@@ -748,9 +1191,31 @@ pub fn merge_conditions(
         }
     }
     for c in old {
-        if !NODE_CONDITIONS.contains(&c.type_.as_str()) {
+        if !NODE_CONDITIONS.contains(&c.type_.as_str())
+            && c.type_ != NETWORK_POLICY_DEGRADED
+            && c.type_ != crate::runtime::APPARMOR_CONDITION
+            && c.type_ != crate::runtime::DEVICE_CGROUP_CONDITION
+        {
             out.push(c.clone());
         }
+    }
+    // F-303: kubelet-owned, never kept as foreign (one copy, replaced by a
+    // definitive answer); with no answer yet (e.g. right after a restart)
+    // the last reported status stays.
+    if h.localhost_apparmor.is_none() {
+        out.extend(
+            old.iter()
+                .find(|c| c.type_ == crate::runtime::APPARMOR_CONDITION)
+                .cloned(),
+        );
+    }
+    // F-301: the same for the device cgroup condition.
+    if h.device_cgroup.is_none() {
+        out.extend(
+            old.iter()
+                .find(|c| c.type_ == crate::runtime::DEVICE_CGROUP_CONDITION)
+                .cloned(),
+        );
     }
     out
 }
@@ -801,6 +1266,244 @@ mod tests {
         assert!(
             !NodeHealth::default().snapshot().runtime_ready,
             "unverified = not ready"
+        );
+    }
+
+    /// F-303: `RuntimeAppArmorUnavailable` is owned by the kubelet: one
+    /// copy, replaced by each definitive answer (so it clears once a
+    /// restarted runtime applies profiles), kept as is while undecided.
+    #[test]
+    fn apparmor_condition_is_replaced_never_duplicated() {
+        use crate::runtime::APPARMOR_CONDITION as T;
+        let now = SystemTime::UNIX_EPOCH;
+        let count = |cs: &[v1::NodeCondition]| cs.iter().filter(|c| c.type_ == T).count();
+        let status = |cs: &[v1::NodeCondition]| {
+            cs.iter()
+                .find(|c| c.type_ == T)
+                .map(|c| (c.status.clone(), c.reason.clone()))
+        };
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        h.set_localhost_apparmor(Some(false));
+        let mut cs = merge_conditions(&[], h.snapshot(), now);
+        for _ in 0..3 {
+            cs = merge_conditions(&cs, h.snapshot(), now);
+        }
+        assert_eq!(count(&cs), 1, "{cs:?}");
+        assert_eq!(
+            status(&cs),
+            Some((
+                "True".to_owned(),
+                crate::runtime::APPARMOR_CONDITION_MISSING.to_owned()
+            ))
+        );
+        // A restarted kubelet has no answer yet: the last status stays.
+        let fresh = NodeHealth::default();
+        fresh.set_runtime_ready(true);
+        fresh.set_network_ready(true);
+        cs = merge_conditions(&cs, fresh.snapshot(), now);
+        assert_eq!(count(&cs), 1, "{cs:?}");
+        assert_eq!(status(&cs).map(|s| s.0), Some("True".to_owned()));
+        // The restarted runtime applies profiles: cleared, still one copy.
+        fresh.set_localhost_apparmor(Some(true));
+        for _ in 0..2 {
+            cs = merge_conditions(&cs, fresh.snapshot(), now);
+        }
+        assert_eq!(count(&cs), 1, "{cs:?}");
+        assert_eq!(
+            status(&cs),
+            Some((
+                "False".to_owned(),
+                crate::runtime::APPARMOR_CONDITION_APPLIES.to_owned()
+            ))
+        );
+    }
+
+    /// F-301: `DeviceCgroupUnavailable` is kubelet-owned: one copy, replaced
+    /// by each answer (it follows the runtime both ways), kept while there
+    /// is none, never reported for a runtime that does not report it.
+    #[test]
+    fn device_cgroup_condition_follows_the_runtime_one_copy() {
+        use crate::runtime::DEVICE_CGROUP_CONDITION as T;
+        let now = SystemTime::UNIX_EPOCH;
+        let of = |cs: &[v1::NodeCondition]| {
+            let all: Vec<_> = cs
+                .iter()
+                .filter(|c| c.type_ == T)
+                .map(|c| (c.status.clone(), c.reason.clone()))
+                .collect();
+            assert!(all.len() <= 1, "{cs:?}");
+            all.into_iter().next()
+        };
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        let mut cs = merge_conditions(&[], h.snapshot(), now);
+        assert_eq!(of(&cs), None, "not reported: no condition");
+        h.set_device_cgroup(Some(false));
+        for _ in 0..3 {
+            cs = merge_conditions(&cs, h.snapshot(), now);
+        }
+        assert_eq!(
+            of(&cs),
+            Some((
+                "True".to_owned(),
+                crate::runtime::DEVICE_CGROUP_CONDITION_MISSING.to_owned()
+            ))
+        );
+        // No answer this time (or a restarted kubelet): the last one stays.
+        h.set_device_cgroup(None);
+        let fresh = NodeHealth::default();
+        fresh.set_runtime_ready(true);
+        fresh.set_network_ready(true);
+        cs = merge_conditions(&cs, fresh.snapshot(), now);
+        assert_eq!(of(&cs).map(|s| s.0), Some("True".to_owned()));
+        fresh.set_device_cgroup(Some(true));
+        for _ in 0..2 {
+            cs = merge_conditions(&cs, fresh.snapshot(), now);
+        }
+        assert_eq!(
+            of(&cs),
+            Some((
+                "False".to_owned(),
+                crate::runtime::DEVICE_CGROUP_CONDITION_ATTACHED.to_owned()
+            ))
+        );
+        fresh.set_device_cgroup(Some(false));
+        cs = merge_conditions(&cs, fresh.snapshot(), now);
+        assert_eq!(of(&cs).map(|s| s.0), Some("True".to_owned()));
+    }
+
+    #[test]
+    fn netpol_degraded_condition_is_reported_only_while_degraded() {
+        let now = SystemTime::UNIX_EPOCH;
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        h.set_netpol_degraded(true);
+        let degraded = merge_conditions(&[], h.snapshot(), now);
+        let c = degraded
+            .iter()
+            .find(|c| c.type_ == NETWORK_POLICY_DEGRADED)
+            .expect("degraded condition reported");
+        assert_eq!(
+            (c.status.as_str(), c.reason.as_str()),
+            ("True", "NetworkPolicySyncFailing")
+        );
+        let ready = degraded.iter().find(|c| c.type_ == "Ready").expect("ready");
+        assert_eq!(
+            ready.status, "True",
+            "a degraded policy sync keeps the node Ready"
+        );
+        h.set_netpol_degraded(false);
+        let healed = merge_conditions(&degraded, h.snapshot(), now);
+        assert!(
+            healed.iter().all(|c| c.type_ != NETWORK_POLICY_DEGRADED),
+            "the kubelet-owned condition is dropped, not kept as foreign: {healed:?}"
+        );
+        assert_eq!(healed.len(), NODE_CONDITIONS.len());
+    }
+
+    /// F-219: pod addresses outside the gate ranges are reported on the same
+    /// condition with their own reason and a message naming the fix; the node
+    /// stays Ready.
+    #[test]
+    fn gate_coverage_mismatch_is_a_degraded_condition_naming_the_fix() {
+        let now = SystemTime::UNIX_EPOCH;
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        h.set_netpol_gate_uncovered(true);
+        let out = merge_conditions(&[], h.snapshot(), now);
+        let c = out
+            .iter()
+            .find(|c| c.type_ == NETWORK_POLICY_DEGRADED)
+            .expect("mismatch reported");
+        assert_eq!(
+            (c.status.as_str(), c.reason.as_str(), c.message.as_str()),
+            (
+                "True",
+                "PodAddressesOutsideGate",
+                NETPOL_GATE_UNCOVERED_MESSAGE
+            )
+        );
+        for fix in ["--pod-cidr", "--network-policy=off"] {
+            assert!(NETPOL_GATE_UNCOVERED_MESSAGE.contains(fix), "{fix}");
+        }
+        let ready = out.iter().find(|c| c.type_ == "Ready").expect("ready");
+        assert_eq!(ready.status, "True");
+        h.set_netpol_gate_uncovered(false);
+        let healed = merge_conditions(&out, h.snapshot(), now);
+        assert!(healed.iter().all(|c| c.type_ != NETWORK_POLICY_DEGRADED));
+    }
+
+    #[test]
+    fn a_held_pod_network_makes_the_node_not_ready_until_released() {
+        let now = SystemTime::UNIX_EPOCH;
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        h.hold_pod_network(PodNetworkHold::BridgeFilter);
+        let ready = |c: &[v1::NodeCondition]| {
+            c.iter()
+                .find(|c| c.type_ == "Ready")
+                .map(|c| (c.status.clone(), c.message.clone()))
+        };
+        let held = node_conditions(&[], h.snapshot(), now);
+        assert_eq!(
+            ready(&held),
+            Some(("False".to_owned(), POD_NETWORK_HELD_MESSAGE.to_owned()))
+        );
+        // Fail with a hint: the operator is told both ways out.
+        for fix in ["modprobe", "br_netfilter", "--network-policy=off"] {
+            assert!(POD_NETWORK_HELD_MESSAGE.contains(fix), "{fix}");
+        }
+        h.release_pod_network(PodNetworkHold::BridgeFilter);
+        let released = node_conditions(&held, h.snapshot(), now);
+        assert_eq!(ready(&released).map(|r| r.0), Some("True".to_owned()));
+    }
+
+    /// F-208 r2: holds are keyed by reason, so releasing one subsystem's
+    /// hold (the bridge filter) never clears another's (node-network
+    /// ownership, F-158); the node is Ready only once every hold is gone.
+    #[test]
+    fn releasing_one_pod_network_hold_keeps_the_others() {
+        let now = SystemTime::UNIX_EPOCH;
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        h.hold_pod_network(PodNetworkHold::NodeNetworkOwnership);
+        h.hold_pod_network(PodNetworkHold::BridgeFilter);
+        h.hold_pod_network(PodNetworkHold::BridgeFilter);
+        h.release_pod_network(PodNetworkHold::BridgeFilter);
+        let snap = h.snapshot();
+        assert!(snap.pod_network_held(), "ownership hold survives");
+        assert!(
+            snap.pod_network_holds
+                .contains(PodNetworkHold::NodeNetworkOwnership)
+        );
+        assert!(
+            !snap
+                .pod_network_holds
+                .contains(PodNetworkHold::BridgeFilter)
+        );
+        let ready = node_conditions(&[], snap, now)
+            .into_iter()
+            .find(|c| c.type_ == "Ready")
+            .map(|c| (c.status, c.message));
+        assert_eq!(
+            ready,
+            Some((
+                "False".to_owned(),
+                PodNetworkHold::NodeNetworkOwnership.message().to_owned()
+            ))
+        );
+        h.release_pod_network(PodNetworkHold::NodeNetworkOwnership);
+        assert!(!h.snapshot().pod_network_held());
+        assert_eq!(
+            PodNetworkHolds(0b11).added_since(PodNetworkHolds(0b10)),
+            PodNetworkHolds(0b01)
         );
     }
 

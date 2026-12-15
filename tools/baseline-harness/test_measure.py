@@ -2505,5 +2505,62 @@ class TestAstraR7Fixes(unittest.TestCase):
         self.assertEqual(ev[self.RT], {"recorded_p50": None, "paired_by": "single_snapshot"})
 
 
+
+class TestEtcdMutationsLikeForLike(unittest.TestCase):
+    """latency.etcd_mutations keeps only committed-mutation operations on both systems (rc17 bench tail)."""
+
+    @staticmethod
+    def _key(op: str) -> "measure.SeriesKey":
+        return ("ep", "etcd_request_duration_seconds_bucket", (("operation", op), ("resource", "pods")))
+
+    def test_reads_are_excluded_and_ops_seen_recorded(self) -> None:
+        prev = {self._key("get"): {0.005: 100.0, math.inf: 100.0},
+                self._key("update"): {0.005: 10.0, 0.1: 10.0, math.inf: 10.0}}
+        curr = {self._key("get"): {0.005: 1100.0, math.inf: 1100.0},
+                self._key("update"): {0.005: 10.0, 0.1: 110.0, math.inf: 110.0},
+                self._key("create"): {0.005: 0.0, 0.1: 50.0, math.inf: 50.0}}
+        by_op = measure.etcd_op_buckets(prev, curr)
+        self.assertEqual(measure._histogram_total(by_op["get"]), 1000.0)
+        out = measure.etcd_mutations_summary(by_op, 10.0, "etcd_request_duration_seconds", "delta_window")
+        self.assertTrue(out["available"])
+        self.assertEqual(out["count"], 150)  # 100 updates + 50 creates; the 1000 gets are not counted
+        self.assertEqual(out["ops_seen"], {"create": 50, "get": 1000, "update": 100})
+        self.assertGreater(out["p50_ms"], 5.0)  # every mutation was slower than 5 ms
+        self.assertAlmostEqual(out["rate_per_sec"], 15.0)
+
+    def test_cumulative_and_unlabelled(self) -> None:
+        curr = {("ep", "x", (("le_free", "1"),)): {0.005: 7.0, math.inf: 7.0}}
+        out = measure.etcd_mutations_summary(measure.etcd_op_buckets(None, curr), None, None, "single_snapshot")
+        self.assertFalse(out["available"])
+        self.assertEqual(out["ops_seen"], {"(none)": 7})
+
+    def test_txn_counts_as_mutation(self) -> None:
+        curr = {self._key("txn"): {0.025: 4.0, math.inf: 4.0}}
+        out = measure.etcd_mutations_summary(measure.etcd_op_buckets(None, curr), None, "m", "w")
+        self.assertEqual(out["count"], 4)
+
+    def test_merge_worst_node_and_old_reports(self) -> None:
+        def rep(mut):
+            lat = {"etcd": {}}
+            if mut is not None:
+                lat["etcd_mutations"] = mut
+            return {"summary": {"latency": lat}}
+        a = {"available": True, "metric_name": "m", "ops_seen": {"update": 3}, "p50_ms": 1.0, "p95_ms": 2.0,
+             "p99_ms": 9.0, "count": 3, "rate_per_sec": 0.5}
+        b = dict(a, ops_seen={"update": 1, "get": 5}, p99_ms=4.0, count=1, rate_per_sec=0.25)
+        m = measure._merge_etcd_mutations([rep(a), rep(b), rep(None)])
+        self.assertEqual((m["p99_ms"], m["count"], m["rate_per_sec"]), (9.0, 4, 0.75))
+        self.assertEqual(m["ops_seen"], {"get": 5, "update": 4})
+        self.assertEqual(m["window"], "merged_worst_node")
+        none = measure._merge_etcd_mutations([rep(None)])
+        self.assertFalse(none["available"])
+        self.assertIsNone(none["count"])
+
+    def test_diff_metrics_carry_the_mutation_rows(self) -> None:
+        paths = {tuple(p) for _l, _id, p, _d, _u in measure.DIFF_METRICS}
+        for q in ("p50_ms", "p95_ms", "p99_ms"):
+            self.assertIn(("latency", "etcd_mutations", q), paths)
+            self.assertIn(("latency", "etcd", q), paths)
+
 if __name__ == "__main__":
     unittest.main()

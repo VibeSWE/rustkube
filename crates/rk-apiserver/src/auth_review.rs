@@ -339,19 +339,25 @@ where
                 if review.spec.token.is_empty() {
                     return Err(empty_token_review_error());
                 }
-                let mut out = match self.token_reviewer() {
-                    TokenReviewer::Live(reviewer) => {
-                        if let Some(fut) = reviewer.review_token(&review) {
-                            fut.await?
-                        } else {
-                            self.evaluate_token_review_fallback(review).await?
+                // The reviewed token's authentication is isolated from this
+                // (the reviewer's) request: its warnings and audit
+                // annotations are discarded (F-231).
+                let mut out = Box::pin(crate::auth::review_isolated(async {
+                    match self.token_reviewer() {
+                        TokenReviewer::Live(reviewer) => {
+                            if let Some(fut) = reviewer.review_token(&review) {
+                                fut.await
+                            } else {
+                                self.evaluate_token_review_fallback(review).await
+                            }
+                        }
+                        TokenReviewer::Unset => self.evaluate_token_review_fallback(review).await,
+                        TokenReviewer::Dropped => {
+                            Err(ApiError::unavailable("token reviewer is unavailable"))
                         }
                     }
-                    TokenReviewer::Unset => self.evaluate_token_review_fallback(review).await?,
-                    TokenReviewer::Dropped => {
-                        return Err(ApiError::unavailable("token reviewer is unavailable"));
-                    }
-                };
+                }))
+                .await?;
                 out.type_meta = tm;
                 with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warnings)
             }
@@ -792,6 +798,1055 @@ pub(crate) mod tests {
             drop(Box::pin(pipe.create("", crb, &opts)).await);
         }
         pipe
+    }
+
+    /// Edits the LIVE `demo/builder-token` Secret: a legacy token's use
+    /// stamps its last-used label (F-216), so an earlier read is stale after
+    /// any review.
+    async fn edit_live_secret(
+        p: &ApiPipeline<MvccCacher>,
+        o: &WriteOpts<'_>,
+        f: impl FnOnce(&mut Secret),
+    ) {
+        let mut s = p
+            .lookup::<Secret>("demo", "builder-token")
+            .await
+            .expect("lookup")
+            .expect("secret");
+        f(&mut s);
+        Box::pin(p.update::<Secret>(
+            "demo",
+            "builder-token",
+            s,
+            crate::pipeline::UpdateMode::Main,
+            o,
+        ))
+        .await
+        .expect("update");
+    }
+
+    /// Legacy Secret-based tokens review through the pipeline's own live
+    /// bound-object prefetch: accepted while the Secret holds the token,
+    /// rejected once it is labelled invalid, holds another token, or is
+    /// deleted (upstream `legacyValidator.Validate`).
+    #[tokio::test]
+    async fn legacy_secret_token_follows_the_live_secret() {
+        use std::collections::BTreeMap;
+
+        use rk_api_authentication::{TokenReview, TokenReviewSpec};
+
+        let issuer = Arc::new(
+            ServiceAccountTokenAuthenticator::new(
+                "https://kubernetes.default.svc.cluster.local",
+                Arc::new(SigningKeyRing::new(SigningKey::generate().expect("key"))),
+            )
+            .expect("issuer"),
+        );
+        let pipe = ApiPipeline::new(MvccCacher::new()).with_token_issuer(Arc::clone(&issuer));
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        let meta = |ns: &str, name: &str| ObjectMeta {
+            name: name.to_owned(),
+            namespace: ns.to_owned(),
+            ..ObjectMeta::default()
+        };
+        Box::pin(pipe.create::<Namespace>(
+            "",
+            Namespace {
+                metadata: meta("", "demo"),
+                ..Namespace::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("ns");
+        let sa = Box::pin(pipe.create::<ServiceAccount>(
+            "demo",
+            ServiceAccount {
+                metadata: meta("demo", "builder"),
+                ..ServiceAccount::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("sa");
+        let token = issuer
+            .issue_legacy_token("demo", "builder", &sa.metadata.uid, "builder-token")
+            .expect("token");
+        let mut secret = Secret {
+            metadata: meta("demo", "builder-token"),
+            type_: rk_authn::SECRET_TYPE_SERVICE_ACCOUNT_TOKEN.to_owned(),
+            data: Some(BTreeMap::from([(
+                "token".to_owned(),
+                Some(token.as_bytes().to_vec()),
+            )])),
+            ..Secret::default()
+        };
+        secret.metadata.annotations = Some(BTreeMap::from([(
+            "kubernetes.io/service-account.name".to_owned(),
+            "builder".to_owned(),
+        )]));
+        Box::pin(pipe.create::<Secret>("demo", secret, &opts))
+            .await
+            .expect("secret");
+        let (p, o) = (&pipe, &opts);
+        let review = |t: String| async move {
+            let r = TokenReview {
+                spec: TokenReviewSpec {
+                    token: t,
+                    ..TokenReviewSpec::default()
+                },
+                ..TokenReview::default()
+            };
+            p.evaluate_token_review_fallback(r)
+                .await
+                .expect("review")
+                .status
+        };
+        let ok = review(token.clone()).await;
+        assert!(ok.authenticated, "{}", ok.error);
+        assert_eq!(ok.user.username, "system:serviceaccount:demo:builder");
+        assert_eq!(ok.user.uid, sa.metadata.uid);
+
+        let invalid_since = |v: &str| {
+            Some(BTreeMap::from([(
+                rk_authn::LEGACY_TOKEN_INVALID_SINCE_LABEL.to_owned(),
+                v.to_owned(),
+            )]))
+        };
+        // Upstream `legacy.go:154` invalidates only a NONEMPTY
+        // invalid-since value (label absent: authenticated above).
+        edit_live_secret(p, o, |s| s.metadata.labels = invalid_since("")).await;
+        let r = review(token.clone()).await;
+        assert!(r.authenticated, "empty invalid-since label: {}", r.error);
+        edit_live_secret(p, o, |s| s.metadata.labels = invalid_since("2026-12-01")).await;
+        assert!(
+            !review(token.clone()).await.authenticated,
+            "invalid-since label"
+        );
+
+        edit_live_secret(p, o, |s| {
+            s.metadata.labels = None;
+            s.data = Some(BTreeMap::from([(
+                "token".to_owned(),
+                Some(b"another-token".to_vec()),
+            )]));
+        })
+        .await;
+        assert!(!review(token.clone()).await.authenticated, "token mismatch");
+        edit_live_secret(p, o, |s| {
+            s.data = Some(BTreeMap::from([(
+                "token".to_owned(),
+                Some(token.as_bytes().to_vec()),
+            )]));
+        })
+        .await;
+        assert!(review(token.clone()).await.authenticated, "restored");
+
+        Box::pin(pipe.delete::<Secret>("demo", "builder-token", &DeleteOptions::default(), &opts))
+            .await
+            .expect("delete");
+        assert!(!review(token.clone()).await.authenticated, "secret deleted");
+    }
+
+    /// RC6-SA-USAGE: upstream `legacyValidator.Validate` +
+    /// `patchSecretWithLastUsedDate` (`legacy.go:154-206`). A legacy token
+    /// that authenticates stamps its Secret's `last-used` label with today's
+    /// UTC date (no write while it already reads today or tomorrow) and
+    /// audits whether the Secret is auto-generated (listed in the
+    /// ServiceAccount's `secrets`) or manual; a token rejected only by a
+    /// nonempty invalid-since label is audited as invalidated and still
+    /// stamped.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn legacy_token_use_is_stamped_and_audited() {
+        use std::collections::BTreeMap;
+
+        use rk_api_authentication::{TokenReview, TokenReviewSpec};
+        use rk_api_core::ObjectReference;
+
+        use crate::pipeline::UpdateMode;
+
+        const LAST_USED: &str = "kubernetes.io/legacy-token-last-used";
+        const INVALID_SINCE: &str = "kubernetes.io/legacy-token-invalid-since";
+        fn utc_date(t: std::time::SystemTime) -> String {
+            let mut out = Vec::new();
+            rk_api_meta::Time::from_system_time(t).write_rfc3339(&mut out);
+            String::from_utf8(out).unwrap().chars().take(10).collect()
+        }
+        let today = || utc_date(std::time::SystemTime::now());
+
+        let issuer = Arc::new(
+            ServiceAccountTokenAuthenticator::new(
+                "https://kubernetes.default.svc.cluster.local",
+                Arc::new(SigningKeyRing::new(SigningKey::generate().expect("key"))),
+            )
+            .expect("issuer"),
+        );
+        let pipe = ApiPipeline::new(MvccCacher::new()).with_token_issuer(Arc::clone(&issuer));
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        let meta = |ns: &str, name: &str| ObjectMeta {
+            name: name.to_owned(),
+            namespace: ns.to_owned(),
+            ..ObjectMeta::default()
+        };
+        Box::pin(pipe.create::<Namespace>(
+            "",
+            Namespace {
+                metadata: meta("", "demo"),
+                ..Namespace::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("ns");
+        let sa = Box::pin(pipe.create::<ServiceAccount>(
+            "demo",
+            ServiceAccount {
+                metadata: meta("demo", "builder"),
+                ..ServiceAccount::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("sa");
+        let token = issuer
+            .issue_legacy_token("demo", "builder", &sa.metadata.uid, "builder-token")
+            .expect("token");
+        let mut secret_meta = meta("demo", "builder-token");
+        secret_meta.annotations = Some(BTreeMap::from([(
+            "kubernetes.io/service-account.name".to_owned(),
+            "builder".to_owned(),
+        )]));
+        let secret = Secret {
+            metadata: secret_meta,
+            type_: rk_authn::SECRET_TYPE_SERVICE_ACCOUNT_TOKEN.to_owned(),
+            data: Some(BTreeMap::from([(
+                "token".to_owned(),
+                Some(token.as_bytes().to_vec()),
+            )])),
+            ..Secret::default()
+        };
+        Box::pin(pipe.create::<Secret>("demo", secret, &opts))
+            .await
+            .expect("secret");
+        let (p, o, tok) = (&pipe, &opts, &token);
+        let review = || async move {
+            let r = TokenReview {
+                spec: TokenReviewSpec {
+                    token: tok.clone(),
+                    ..TokenReviewSpec::default()
+                },
+                ..TokenReview::default()
+            };
+            let (status, audit) = Box::pin(crate::scope_audit_annotations(async move {
+                Box::pin(p.evaluate_token_review_fallback(r))
+                    .await
+                    .expect("review")
+                    .status
+            }))
+            .await;
+            (status, audit.into_iter().collect::<BTreeMap<_, _>>())
+        };
+        let live = || async move {
+            p.lookup::<Secret>("demo", "builder-token")
+                .await
+                .expect("lookup")
+                .expect("secret")
+        };
+        let label = |s: &Secret, k: &str| {
+            s.metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(k))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let set_labels = |labels: &[(&str, &str)]| {
+            let labels: BTreeMap<String, String> = labels
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            async move {
+                let mut s = live().await;
+                s.metadata.labels = Some(labels);
+                Box::pin(p.update::<Secret>("demo", "builder-token", s, UpdateMode::Main, o))
+                    .await
+                    .expect("update secret");
+            }
+        };
+
+        // Manual Secret: authenticated, audited as manual, stamped today.
+        let before = today();
+        let (st, audit) = Box::pin(review()).await;
+        assert!(st.authenticated, "{}", st.error);
+        assert_eq!(
+            audit
+                .get("authentication.k8s.io/legacy-token-manual-secret")
+                .map(String::as_str),
+            Some("builder-token"),
+            "{audit:?}"
+        );
+        let stamped = live().await;
+        let used = label(&stamped, LAST_USED);
+        assert!(used == before || used == today(), "last-used {used:?}");
+
+        // Already stamped today: no further write.
+        let (st, _) = Box::pin(review()).await;
+        assert!(st.authenticated);
+        assert_eq!(
+            live().await.metadata.resource_version,
+            stamped.metadata.resource_version,
+            "same-day use must not rewrite the Secret"
+        );
+
+        // A stale date is refreshed.
+        set_labels(&[(LAST_USED, "2000-01-01")]).await;
+        let (st, _) = Box::pin(review()).await;
+        assert!(st.authenticated);
+        assert_ne!(label(&live().await, LAST_USED), "2000-01-01");
+
+        // Listed in the ServiceAccount's `secrets`: auto-generated.
+        let mut sa_live = p
+            .lookup::<ServiceAccount>("demo", "builder")
+            .await
+            .expect("lookup")
+            .expect("sa");
+        sa_live.secrets = vec![ObjectReference {
+            name: "builder-token".to_owned(),
+            ..ObjectReference::default()
+        }];
+        Box::pin(p.update::<ServiceAccount>("demo", "builder", sa_live, UpdateMode::Main, &opts))
+            .await
+            .expect("update sa");
+        let (st, audit) = Box::pin(review()).await;
+        assert!(st.authenticated);
+        assert_eq!(
+            audit
+                .get("authentication.k8s.io/legacy-token-autogenerated-secret")
+                .map(String::as_str),
+            Some("builder-token"),
+            "{audit:?}"
+        );
+        assert!(!audit.contains_key("authentication.k8s.io/legacy-token-manual-secret"));
+
+        // Invalidated (nonempty invalid-since): rejected, audited, stamped.
+        set_labels(&[(INVALID_SINCE, "2026-12-01"), (LAST_USED, "2000-01-01")]).await;
+        let (st, audit) = Box::pin(review()).await;
+        assert!(!st.authenticated);
+        assert_eq!(
+            audit
+                .get("authentication.k8s.io/legacy-token-invalidated")
+                .map(String::as_str),
+            Some("builder-token/demo"),
+            "{audit:?}"
+        );
+        assert_ne!(label(&live().await, LAST_USED), "2000-01-01");
+
+        // A token rejected for another reason (wrong bytes) is neither
+        // audited nor stamped.
+        let mut other = live().await;
+        other.data = Some(BTreeMap::from([(
+            "token".to_owned(),
+            Some(b"another-token".to_vec()),
+        )]));
+        other.metadata.labels = Some(BTreeMap::from([(
+            LAST_USED.to_owned(),
+            "2000-01-01".to_owned(),
+        )]));
+        Box::pin(p.update::<Secret>("demo", "builder-token", other, UpdateMode::Main, &opts))
+            .await
+            .expect("update secret");
+        let (st, audit) = Box::pin(review()).await;
+        assert!(!st.authenticated);
+        assert!(
+            !audit
+                .keys()
+                .any(|k| k.starts_with("authentication.k8s.io/legacy-token")),
+            "{audit:?}"
+        );
+        assert_eq!(label(&live().await, LAST_USED), "2000-01-01");
+    }
+
+    /// Upstream `patchSecretWithLastUsedDate`: one stamp per UTC day
+    /// (today and tomorrow both count as fresh), written only to the Secret
+    /// of the recorded UID.
+    #[tokio::test]
+    async fn legacy_last_used_stamp_is_date_coalesced_and_uid_guarded() {
+        use std::collections::BTreeMap;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use crate::auth::{LegacySecretUse, legacy_last_used_due};
+
+        let late = UNIX_EPOCH + Duration::from_secs(1_765_065_599); // 2025-12-06T23:59:59Z
+        assert_eq!(
+            legacy_last_used_due("", late).as_deref(),
+            Some("2025-12-06")
+        );
+        assert_eq!(
+            legacy_last_used_due("2025-12-05", late).as_deref(),
+            Some("2025-12-06")
+        );
+        assert_eq!(legacy_last_used_due("2025-12-06", late), None);
+        assert_eq!(legacy_last_used_due("2025-12-07", late), None);
+        let midnight = late + Duration::from_secs(1);
+        assert_eq!(
+            legacy_last_used_due("2025-12-06", midnight).as_deref(),
+            Some("2025-12-07")
+        );
+
+        let pipe = ApiPipeline::new(MvccCacher::new());
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        Box::pin(pipe.create::<Namespace>(
+            "",
+            Namespace {
+                metadata: ObjectMeta {
+                    name: "demo".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Namespace::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("ns");
+        let s = Box::pin(pipe.create::<Secret>(
+            "demo",
+            Secret {
+                metadata: ObjectMeta {
+                    name: "tok".to_owned(),
+                    namespace: "demo".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Secret::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("secret");
+        let mut used = LegacySecretUse {
+            namespace: "demo".to_owned(),
+            name: "tok".to_owned(),
+            uid: "a-recreated-secret".to_owned(),
+            ..LegacySecretUse::default()
+        };
+        assert!(
+            !pipe
+                .mark_legacy_token_used(&used, late)
+                .await
+                .expect("mark")
+        );
+        let live = pipe.lookup::<Secret>("demo", "tok").await.unwrap().unwrap();
+        assert_eq!(live.metadata.resource_version, s.metadata.resource_version);
+        used.uid.clone_from(&s.metadata.uid);
+        assert!(
+            pipe.mark_legacy_token_used(&used, late)
+                .await
+                .expect("mark")
+        );
+        let live = pipe.lookup::<Secret>("demo", "tok").await.unwrap().unwrap();
+        assert_eq!(
+            live.metadata.labels,
+            Some(BTreeMap::from([(
+                rk_authn::LEGACY_TOKEN_LAST_USED_LABEL.to_owned(),
+                "2025-12-06".to_owned()
+            )]))
+        );
+        used.last_used = "2025-12-06".to_owned();
+        assert!(
+            !pipe
+                .mark_legacy_token_used(&used, late)
+                .await
+                .expect("mark")
+        );
+    }
+
+    /// F-251: a mutating admission plugin that, while `mutate` is set,
+    /// adds an annotation to every Secret update it sees (`seen` counts
+    /// the Secret updates).
+    struct SecretMutator {
+        mutate: Arc<core::sync::atomic::AtomicBool>,
+        seen: Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::admission::AdmissionPlugin for SecretMutator {
+        fn admit(
+            &self,
+            attrs: &rk_admission::AdmissionAttributes,
+            obj: &mut rk_admission::AdmissionObject,
+            _old: Option<&rk_admission::AdmissionObject>,
+        ) -> Result<(), rk_admission::AdmissionError> {
+            let rk_admission::AdmissionObject::Secret(s) = obj else {
+                return Ok(());
+            };
+            if attrs.operation != rk_admission::AdmissionOperation::Update {
+                return Ok(());
+            }
+            self.seen.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            if self.mutate.load(core::sync::atomic::Ordering::SeqCst) {
+                s.metadata
+                    .annotations
+                    .get_or_insert_with(std::collections::BTreeMap::new)
+                    .insert("example.com/injected".to_owned(), "x".to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    /// F-251: counts [`crate::auth::InternalWriteAudit::legacy_stamp_abandoned`].
+    struct AbandonCount(Arc<core::sync::atomic::AtomicUsize>);
+
+    impl crate::auth::InternalWriteAudit for AbandonCount {
+        fn record(&self, _write: crate::auth::InternalWrite) {}
+
+        fn legacy_stamp_abandoned(&self, _namespace: &str, _name: &str) {
+            self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// F-251 (rc7 Astra RC7-10): the last-used stamp may change its label
+    /// and nothing else. A mutating admission change makes it abandon the
+    /// write uncommitted (the Secret keeps its resourceVersion, gets neither
+    /// the injected annotation nor the label) with the backoff kept armed;
+    /// admission that changes nothing lets the stamp through.
+    #[tokio::test]
+    async fn legacy_stamp_is_abandoned_when_admission_changes_the_secret() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use crate::auth::{LEGACY_STAMP_BACKOFF, LegacySecretUse};
+
+        let mutate = Arc::new(core::sync::atomic::AtomicBool::new(true));
+        let seen = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let abandoned = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let pipe = ApiPipeline::new(MvccCacher::new())
+            .with_admission_plugin(Arc::new(SecretMutator {
+                mutate: Arc::clone(&mutate),
+                seen: Arc::clone(&seen),
+            }))
+            .with_internal_write_audit(Arc::new(AbandonCount(Arc::clone(&abandoned))));
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        Box::pin(pipe.create::<Namespace>(
+            "",
+            Namespace {
+                metadata: ObjectMeta {
+                    name: "demo".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Namespace::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("ns");
+        let s = Box::pin(pipe.create::<Secret>(
+            "demo",
+            Secret {
+                metadata: ObjectMeta {
+                    name: "tok".to_owned(),
+                    namespace: "demo".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Secret::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("secret");
+        let used = LegacySecretUse {
+            namespace: "demo".to_owned(),
+            name: "tok".to_owned(),
+            uid: s.metadata.uid.clone(),
+            ..LegacySecretUse::default()
+        };
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_765_065_599);
+        let stamped = pipe.mark_legacy_token_used(&used, t0).await;
+        assert!(
+            matches!(stamped, Ok(false)),
+            "abandoned, not an error: {stamped:?}"
+        );
+        assert_eq!(seen.load(core::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            abandoned.load(core::sync::atomic::Ordering::SeqCst),
+            1,
+            "reported to the operator"
+        );
+        let live = pipe.lookup::<Secret>("demo", "tok").await.unwrap().unwrap();
+        assert_eq!(
+            live.metadata.resource_version, s.metadata.resource_version,
+            "nothing committed"
+        );
+        assert_eq!(live.metadata.annotations, s.metadata.annotations);
+        assert_eq!(live.metadata.labels, s.metadata.labels);
+        // The backoff stays armed: no retry through the same admission.
+        let again = pipe
+            .mark_legacy_token_used(&used, t0 + Duration::from_secs(1))
+            .await;
+        assert!(matches!(again, Ok(false)), "{again:?}");
+        assert_eq!(seen.load(core::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            abandoned.load(core::sync::atomic::Ordering::SeqCst),
+            1,
+            "once per Secret per backoff"
+        );
+        // Admission that changes nothing: the stamp (its label only) lands.
+        mutate.store(false, core::sync::atomic::Ordering::SeqCst);
+        let later = t0 + LEGACY_STAMP_BACKOFF + Duration::from_secs(1);
+        assert!(
+            pipe.mark_legacy_token_used(&used, later)
+                .await
+                .expect("mark")
+        );
+        let live = pipe.lookup::<Secret>("demo", "tok").await.unwrap().unwrap();
+        assert!(
+            live.metadata
+                .labels
+                .as_ref()
+                .is_some_and(|l| l.contains_key(rk_authn::LEGACY_TOKEN_LAST_USED_LABEL))
+        );
+        assert_eq!(live.metadata.annotations, s.metadata.annotations);
+    }
+
+    /// F-225: an in-memory store whose writes (`txn` / `batch_txn`) are
+    /// counted and, per `mode`, pass ([`STAMP_OK`]), fail transiently
+    /// ([`STAMP_FAIL`]) or never answer ([`STAMP_HANG`]).
+    struct StampFaultStore {
+        inner: MvccCacher,
+        mode: Arc<core::sync::atomic::AtomicU8>,
+        writes: Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    const STAMP_OK: u8 = 0;
+    const STAMP_FAIL: u8 = 1;
+    const STAMP_HANG: u8 = 2;
+
+    impl StampFaultStore {
+        async fn write_gate(&self) -> Result<(), rk_store_api::StoreError> {
+            self.writes
+                .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            match self.mode.load(core::sync::atomic::Ordering::SeqCst) {
+                STAMP_FAIL => Err(rk_store_api::StoreError::Transient(
+                    "injected stamp write failure",
+                )),
+                STAMP_HANG => core::future::pending().await,
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl rk_store_api::KvStore for StampFaultStore {
+        type Watch = <MvccCacher as rk_store_api::KvStore>::Watch;
+
+        fn current_revision(&self) -> rk_store_api::Revision {
+            self.inner.current_revision()
+        }
+
+        fn compacted_revision(&self) -> rk_store_api::Revision {
+            self.inner.compacted_revision()
+        }
+
+        async fn read_index(&self) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+            self.inner.read_index().await
+        }
+
+        async fn get(
+            &self,
+            key: &[u8],
+            at: Option<rk_store_api::Revision>,
+        ) -> Result<(Option<rk_store_api::KvEntry>, rk_store_api::Revision), rk_store_api::StoreError>
+        {
+            self.inner.get(key, at).await
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &[u8],
+            start_after: Option<&[u8]>,
+            limit: usize,
+            at: Option<rk_store_api::Revision>,
+        ) -> Result<rk_store_api::ListPage, rk_store_api::StoreError> {
+            self.inner.list_page(prefix, start_after, limit, at).await
+        }
+
+        async fn txn(
+            &self,
+            req: rk_store_api::TxnRequest,
+        ) -> Result<rk_store_api::TxnOutcome, rk_store_api::StoreError> {
+            self.write_gate().await?;
+            self.inner.txn(req).await
+        }
+
+        async fn batch_txn(
+            &self,
+            req: rk_store_api::BatchTxnRequest,
+        ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
+            self.write_gate().await?;
+            self.inner.batch_txn(req).await
+        }
+
+        async fn compact(
+            &self,
+            rev: rk_store_api::Revision,
+        ) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+            self.inner.compact(rev).await
+        }
+
+        fn subscribe(
+            &self,
+            prefix: &[u8],
+            from_rev: rk_store_api::Revision,
+        ) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner.subscribe(prefix, from_rev)
+        }
+
+        fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner.watch_list(prefix)
+        }
+
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: rk_store_api::Revision,
+        ) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
+        }
+    }
+
+    /// F-225: records the server's own writes.
+    #[derive(Default)]
+    struct RecordedWrites(std::sync::Mutex<Vec<crate::auth::InternalWrite>>);
+
+    impl crate::auth::InternalWriteAudit for RecordedWrites {
+        fn record(&self, write: crate::auth::InternalWrite) {
+            self.0.lock().unwrap().push(write);
+        }
+    }
+
+    impl RecordedWrites {
+        fn codes(&self) -> Vec<u16> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|w| w.status_code)
+                .collect()
+        }
+    }
+
+    /// F-225 fixture: a pipeline over a [`StampFaultStore`] (writes passing)
+    /// with Secret `demo/tok` and an [`RecordedWrites`] audit sink:
+    /// `(pipeline, mode, write count since setup, audit, the Secret's use)`.
+    async fn stamp_fault_fixture() -> (
+        ApiPipeline<StampFaultStore>,
+        Arc<core::sync::atomic::AtomicU8>,
+        Arc<core::sync::atomic::AtomicUsize>,
+        Arc<RecordedWrites>,
+        crate::auth::LegacySecretUse,
+    ) {
+        let mode = Arc::new(core::sync::atomic::AtomicU8::new(STAMP_OK));
+        let writes = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let audit = Arc::new(RecordedWrites::default());
+        let pipe = ApiPipeline::new(StampFaultStore {
+            inner: MvccCacher::new(),
+            mode: Arc::clone(&mode),
+            writes: Arc::clone(&writes),
+        })
+        .with_internal_write_audit(Arc::clone(&audit) as Arc<dyn crate::auth::InternalWriteAudit>);
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        let ns = Namespace {
+            metadata: ObjectMeta {
+                name: "demo".to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        };
+        Box::pin(pipe.create::<Namespace>("", ns, &opts))
+            .await
+            .expect("ns");
+        let secret = Secret {
+            metadata: ObjectMeta {
+                name: "tok".to_owned(),
+                namespace: "demo".to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..Secret::default()
+        };
+        let s = Box::pin(pipe.create::<Secret>("demo", secret, &opts))
+            .await
+            .expect("secret");
+        writes.store(0, core::sync::atomic::Ordering::SeqCst);
+        let used = crate::auth::LegacySecretUse {
+            namespace: "demo".to_owned(),
+            name: "tok".to_owned(),
+            uid: s.metadata.uid,
+            ..crate::auth::LegacySecretUse::default()
+        };
+        (pipe, mode, writes, audit, used)
+    }
+
+    /// F-225: while stamp writes keep failing (an error, or a write cut off
+    /// at the caller's deadline), a Secret's legacy-token requests add at
+    /// most one write attempt per [`crate::auth::LEGACY_STAMP_BACKOFF`]
+    /// window instead of one (and a bounded wait) per request; a written
+    /// stamp re-opens it at once.
+    #[tokio::test]
+    async fn legacy_stamp_backs_off_after_a_failed_or_abandoned_write() {
+        use core::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use crate::auth::LEGACY_STAMP_BACKOFF;
+
+        let (pipe, mode, writes, _audit, used) = Box::pin(stamp_fault_fixture()).await;
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_765_022_400); // 2025-12-06T12:00:00Z
+        let minute = Duration::from_secs(60);
+
+        mode.store(STAMP_FAIL, SeqCst);
+        assert!(pipe.mark_legacy_token_used(&used, t0).await.is_err());
+        for i in 1..=8 {
+            let now = t0 + minute * i;
+            let r = pipe.mark_legacy_token_used(&used, now).await;
+            assert!(
+                matches!(r, Ok(false)),
+                "repeated requests in one window after a failed stamp must add no write \
+                 attempt (request {i}: {r:?}, writes {})",
+                writes.load(SeqCst)
+            );
+        }
+        assert_eq!(
+            writes.load(SeqCst),
+            1,
+            "repeated requests in one window after a failed stamp must add no write attempt"
+        );
+        let t1 = t0 + LEGACY_STAMP_BACKOFF;
+        assert!(pipe.mark_legacy_token_used(&used, t1).await.is_err());
+        assert_eq!(writes.load(SeqCst), 2, "one retry per elapsed window");
+
+        // A stamp abandoned at the caller's deadline arms the backoff too.
+        mode.store(STAMP_HANG, SeqCst);
+        let t2 = t1 + LEGACY_STAMP_BACKOFF;
+        let cut = tokio::time::timeout(
+            Duration::from_millis(50),
+            pipe.mark_legacy_token_used(&used, t2),
+        )
+        .await;
+        assert!(cut.is_err(), "the hung write is cut off");
+        mode.store(STAMP_OK, SeqCst);
+        assert!(
+            !pipe
+                .mark_legacy_token_used(&used, t2 + minute)
+                .await
+                .expect("skipped")
+        );
+        assert_eq!(
+            writes.load(SeqCst),
+            3,
+            "a write abandoned at the deadline must arm the backoff"
+        );
+
+        // After the window the stamp is written, and a written stamp leaves
+        // no backoff behind.
+        let t3 = t2 + LEGACY_STAMP_BACKOFF;
+        assert!(pipe.mark_legacy_token_used(&used, t3).await.expect("stamp"));
+        assert!(
+            pipe.mark_legacy_token_used(&used, t3 + minute)
+                .await
+                .expect("stamp")
+        );
+    }
+
+    /// F-225: the stamp is the server's own write (upstream: an audited
+    /// loopback patch), so each attempt is audited with its real status:
+    /// the store error, `504` when abandoned at the caller's deadline, `200`.
+    #[tokio::test]
+    async fn legacy_stamp_write_is_audited() {
+        use core::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use crate::auth::LEGACY_STAMP_BACKOFF;
+
+        let (pipe, mode, _writes, audit, used) = Box::pin(stamp_fault_fixture()).await;
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_765_022_400); // 2025-12-06T12:00:00Z
+        assert!(
+            audit.codes().is_empty(),
+            "setup writes are not internal writes"
+        );
+
+        mode.store(STAMP_FAIL, SeqCst);
+        let err = pipe.mark_legacy_token_used(&used, t0).await.unwrap_err();
+        mode.store(STAMP_HANG, SeqCst);
+        let t1 = t0 + LEGACY_STAMP_BACKOFF;
+        let cut = tokio::time::timeout(
+            Duration::from_millis(50),
+            pipe.mark_legacy_token_used(&used, t1),
+        )
+        .await;
+        assert!(cut.is_err(), "the hung write is cut off");
+        mode.store(STAMP_OK, SeqCst);
+        assert!(
+            pipe.mark_legacy_token_used(&used, t1 + LEGACY_STAMP_BACKOFF)
+                .await
+                .expect("stamp")
+        );
+        assert_eq!(
+            audit.codes(),
+            vec![err.code(), 504, 200],
+            "every internal stamp write must be audited with its status"
+        );
+        let writes = audit.0.lock().unwrap().clone();
+        for w in &writes {
+            assert_eq!(
+                (w.verb, w.resource, w.namespace.as_str(), w.name.as_str()),
+                ("update", "secrets", "demo", "tok")
+            );
+        }
+        assert!(!writes[0].reason.is_empty() && writes[2].reason.is_empty());
+    }
+
+    /// A pipeline with namespace `demo`, ServiceAccount `builder` and its
+    /// legacy token Secret `builder-token`: `(issuer, pipeline, token)`.
+    async fn legacy_token_fixture() -> (
+        Arc<ServiceAccountTokenAuthenticator>,
+        ApiPipeline<MvccCacher>,
+        String,
+    ) {
+        let issuer = Arc::new(
+            ServiceAccountTokenAuthenticator::new(
+                "https://kubernetes.default.svc.cluster.local",
+                Arc::new(SigningKeyRing::new(SigningKey::generate().expect("key"))),
+            )
+            .expect("issuer"),
+        );
+        let pipe = ApiPipeline::new(MvccCacher::new()).with_token_issuer(Arc::clone(&issuer));
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        let meta = |ns: &str, name: &str| ObjectMeta {
+            name: name.to_owned(),
+            namespace: ns.to_owned(),
+            ..ObjectMeta::default()
+        };
+        Box::pin(pipe.create::<Namespace>(
+            "",
+            Namespace {
+                metadata: meta("", "demo"),
+                ..Namespace::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("ns");
+        let sa = Box::pin(pipe.create::<ServiceAccount>(
+            "demo",
+            ServiceAccount {
+                metadata: meta("demo", "builder"),
+                ..ServiceAccount::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("sa");
+        let token = issuer
+            .issue_legacy_token("demo", "builder", &sa.metadata.uid, "builder-token")
+            .expect("token");
+        Box::pin(pipe.create::<Secret>(
+            "demo",
+            Secret {
+                metadata: meta("demo", "builder-token"),
+                data: Some(std::collections::BTreeMap::from([(
+                    "token".to_owned(),
+                    Some(token.as_bytes().to_vec()),
+                )])),
+                ..Secret::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("secret");
+        (issuer, pipe, token)
+    }
+
+    /// The last-used stamp is best effort and bounded: a store write error
+    /// or a stamp that never completes (a stalled commit) neither fails
+    /// nor holds up authentication beyond [`crate::LEGACY_STAMP_TIMEOUT`].
+    #[tokio::test]
+    async fn legacy_token_stamp_failure_or_stall_never_fails_authentication() {
+        use core::future::Future;
+        use core::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use rk_api_authentication::{TokenReview, TokenReviewSpec};
+        use rk_authn::KubernetesClaims;
+
+        use crate::auth::{BoundFuture, LegacySecretUse, finish_with_live_bound_objects};
+        use crate::error::{ApiError, ApiResult};
+
+        struct Faulty<'p> {
+            pipe: &'p ApiPipeline<MvccCacher>,
+            hang: bool,
+            calls: AtomicUsize,
+        }
+        impl BoundObjectSource for Faulty<'_> {
+            fn prefetch<'a>(&'a self, c: &'a KubernetesClaims) -> BoundFuture<'a> {
+                self.pipe.prefetch(c)
+            }
+            fn record_legacy_token_use<'a>(
+                &'a self,
+                _secret: &'a LegacySecretUse,
+            ) -> Pin<Box<dyn Future<Output = ApiResult<()>> + Send + 'a>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.hang {
+                    Box::pin(core::future::pending())
+                } else {
+                    Box::pin(core::future::ready(Err(ApiError::unavailable(
+                        "store write failed",
+                    ))))
+                }
+            }
+        }
+
+        let (issuer, pipe, token) = Box::pin(legacy_token_fixture()).await;
+        let chain = rk_authn::AuthenticatorChain::new().with_service_account(Arc::clone(&issuer));
+        for hang in [false, true] {
+            let src = Faulty {
+                pipe: &pipe,
+                hang,
+                calls: AtomicUsize::new(0),
+            };
+            let review = TokenReview {
+                spec: TokenReviewSpec {
+                    token: token.clone(),
+                    ..TokenReviewSpec::default()
+                },
+                ..TokenReview::default()
+            };
+            let started = Instant::now();
+            let step = chain.token_review_begin(&review, &rk_authn::SystemClock);
+            let result = finish_with_live_bound_objects(&chain, &src, step).await;
+            let out = rk_authn::token_review_response(&review, result);
+            assert!(
+                out.status.authenticated,
+                "hang={hang}: {}",
+                out.status.error
+            );
+            assert_eq!(
+                out.status.user.username,
+                "system:serviceaccount:demo:builder"
+            );
+            assert_eq!(
+                src.calls.load(Ordering::SeqCst),
+                1,
+                "hang={hang}: stamp attempted"
+            );
+            assert!(
+                started.elapsed() < crate::LEGACY_STAMP_TIMEOUT + Duration::from_secs(5),
+                "hang={hang}: authentication waited {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[tokio::test]

@@ -448,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     if not args.bin.is_file():
-        print(f"ERROR: {args.bin} not found; build with `cargo build --release -p rustkube-server-single`", file=sys.stderr)
+        print(f"ERROR: {args.bin} not found; build with `tools/lib/build-rk.sh --default-profile gate` (prints the bin dir)", file=sys.stderr)
         return 1
 
     kubectl_bin = args.kubectl

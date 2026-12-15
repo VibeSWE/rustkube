@@ -35,7 +35,6 @@ case "$tier1_part" in
     *) echo "ERROR: unknown CI_TIER1_PART '$tier1_part'" >&2; exit 2 ;;
 esac
 want() { [[ "$tier1_part" == all || "$tier1_part" == "$1" ]]; }
-
 max_secs=${CI_TIER1_MAX_SECS:-90}
 if ! [[ "$max_secs" =~ ^[0-9]+$ ]]; then
     echo "ERROR: CI_TIER1_MAX_SECS must be a non-negative integer (got '$max_secs')" >&2
@@ -182,6 +181,13 @@ fi
 if want lint; then
 run_step "baseline-harness unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/baseline-harness/test_measure.py
 run_step "quickstart-gate unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/quickstart-gate/test_unit.py
+run_step "e2e-extended unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/e2e-extended/test_unit.py
+run_step "e2e-extended run-upstream-kind.sh syntax check" bash -n tools/e2e-extended/run-upstream-kind.sh
+run_step "e2e-node unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/e2e-node/test_unit.py
+run_step "F-300 device-plugin fixture offline tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/f300-device-plugin-e2e/test_unit.py
+run_step "mutants ratchet unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/mutants/test_unit.py
+run_step "build-rk helper unit tests (fake cargo)" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/lib/test_build_rk.py
+run_step "build-rk.sh syntax check" bash -n tools/lib/build-rk.sh
 run_step "record-golden.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile scripts/record-golden.py
 run_step "record-golden.sh syntax check" bash -n scripts/record-golden.sh
 run_step "kubectl-discovery syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-discovery/test_discovery.py

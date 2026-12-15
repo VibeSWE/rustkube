@@ -467,7 +467,6 @@ mod tests {
     /// teardown (`emptyDir`, not a mount point) against a 256-entry table
     /// of unrelated mounts. Temp-dir only; nothing is mounted or unmounted.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn teardown_builtin_table_clone_probe() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = KubeletPaths::new(tmp.path());
@@ -493,9 +492,9 @@ mod tests {
         assert!(!dir.exists(), "the volume dir was removed");
         assert_eq!(mounts.entries().len(), 256);
 
-        const TEARDOWN_TABLE_CLONE_BUDGET: usize = usize::MAX; // owner pins after measuring
-        assert!(
-            n <= TEARDOWN_TABLE_CLONE_BUDGET,
+        const TEARDOWN_TABLE_CLONE_BUDGET: usize = 0;
+        assert_eq!(
+            n, TEARDOWN_TABLE_CLONE_BUDGET,
             "TEARDOWN_TABLE_CLONE measured {n}"
         );
     }

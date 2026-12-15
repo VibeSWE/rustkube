@@ -113,6 +113,9 @@ from pathlib import Path
 
 GATE = "dogfood-scheduler-on-k3s"
 TOOL_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOL_DIR.parent))
+import dogfood_server
+
 RBAC_READ = TOOL_DIR / "rbac-shadow-readonly.yaml"
 RBAC_SECONDARY = TOOL_DIR / "rbac-secondary.yaml"
 SA_SECONDARY = "rustkube-scheduler"
@@ -1854,9 +1857,8 @@ def external_deployment(ns: str, sched: str) -> dict:
 
 def server_argv(bin_dir: Path, wd: Path, port: int) -> list[str]:
     single = bin_dir / "rustkube-server-single"
-    base = [str(single)] if single.is_file() else [str(bin_dir / "rustkube")]
-    return base + [
-        "server",
+    binary = single if single.is_file() else bin_dir / "rustkube"
+    return dogfood_server.server_command(binary) + [
         "--single-node",
         "--fake-runtime",
         "--no-proxy",
@@ -3230,6 +3232,11 @@ def _self_test_expect_survives_optimize() -> None:
 
 
 def self_test() -> int:
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        for name in ("rustkube", "rustkube-server-single"):
+            (root / name).touch()
+            dogfood_server.check_server_command(lambda: server_argv(root, root, 12345), root / name)
     _self_test_expect_survives_optimize()
     _self_test_oracle()
     _self_test_reports()

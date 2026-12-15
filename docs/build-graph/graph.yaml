@@ -961,6 +961,8 @@
   - neon
   - astra
   notes: 'Needs standalone flanneld (kube subnet manager) on the node because K3s embeds flannel in its agent, and may need K3s egress-selector-mode tuning for apiserver-to-kubelet dialing. Proves SPDY against the real Go implementation. 24h soak started 2026-12-08T00:56Z (clock reset cleanly to 2026-12-08T02:01Z after brief 5m pause for 2-node sonobuoy; keep todo until 2026-12-09T02:01Z + K3s apiserver streaming check with --egress-selector-mode=disabled): release 623876d8 rustkube agent (sha256: 62784cbf..., --kubelet-port 10250 --enable-proxy, tainted NoSchedule) joined to isolated K3s v1.37.2+k3s1; bidirectional cross-node pod-to-pod + pod-to-ClusterIP verified; idle RSS 19.57 MiB (13.49 MiB PSS), incremental RAM +0.337 MiB/pod over +20 pods.'
+  evidence:
+  - '2026-12-09 verifier soak housekeeping (~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md): 24h soak PASS on rk-test-node, agent 623876d8 joined to the test K3s as rk-k3s-worker (tainted, --enable-proxy, pod CIDR 10.42.1.0/24), started 2026-12-08T02:01:29Z, stopped at ~44h. At 24h: agent+rt active, NRestarts 0, agent RSS 25.7 MB / PSS 23.3 MB, node Ready, 10 pods 0 restarts. Per-pod RAM (cgroup at 44h): current 0.25-1.2 MB, peak 0.8-2.4 MB; slice 5.3 MB current / 13.2 MB peak. Met: 24h soak with per-pod RAM measured. NOT re-checked in this soak: kubectl logs -f / exec -it / port-forward via the K3s apiserver, so the node stays todo.'
 - id: rk-controller-runtime
   kind: crate
   title: Workqueue, expectations, fenced Lease leader election
@@ -1031,6 +1033,7 @@
   evidence:
   - "2026-12-07T15:03:17Z: started 7-day (168h) continuous live read-only shadow soak (rk-shadow-controllers-soak7d.service, CPUQuota=50%, MemoryMax=512M, 30m health timer) against isolated test K3s v1.37.2+k3s1 using t3/wave5-batch @ 3e6dad9f release rustkube (sha256 0b3651ea98eb093bd313c893860abc8df47ae6c2f588ada4db0ad842ffa4cf74; initial 12.6 MiB RSS, --rbac-preflight required, prior 20s live proof zero-diff 0 writes); flip due 2026-12-14T15:03:17Z."
   - "2026-12-07 (user decision): running soak started 2026-12-07T15:03:17Z now flips due 2026-12-08T15:03:17Z (the rk-shadow-controllers-soak7d service can keep running; the 24h point is the gate)."
+  - '2026-12-09 rk-shadow-controllers-soak7d (3e6dad9f) INTERRUPTED at ~54.5h by the same venue restart. It was a transient unit, so its end-of-run shadow diff report (under /tmp) is lost. RustKube RSS 17.2 MB at 24h (0 restarts) and 17.4 MB at the last sample (21:30Z). There is no per-controller diff report, so the zero-semantic-diff and diff-report criteria are not evidenced and the node stays todo. A restart needs the supervisor''s OK. Source: ~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md.'
 - id: k3s-interop-dogfood
   kind: milestone
   title: RustKube components dogfooded inside the K3s cluster
@@ -1854,6 +1857,8 @@
   proposed_by:
   - fable
   notes: 'Extra milestone carrying the roadmap''s Phase 1 memory exit gate. 48h soak started 2026-12-07T22:54Z (keep todo until 2026-12-09T22:54Z) on release 6684ec6f (rustkube-server-single sha256: 09fc8a5f..., --single-node --no-local-csi --spawn-runtime --proxy-mode nftables --wal-fdatasync, 10 real workload pods + ClusterIP verified). Measured baseline: idle RSS 50.78 MiB (<= 90 MiB), incremental RAM per pod +0.334 MiB/pod (< 1 MiB/pod over +20 cached pods).'
+  evidence:
+  - '2026-12-09 rk-single-node-dogfood48h on 6684ec6f (started 2026-12-07T22:53:55Z) INTERRUPTED at ~46.9h by a venue restart (session-wide Lima restart ~21:50-21:56Z; the watchdog rebooted the test node), ~1.1h short of 48h. Not a product failure, but NOT a completed 48h soak, so the node stays todo. Before the interruption: 97 health samples, 0 unclean (active, nrestarts 0, 10/10 pods ready, 0 pod restarts). Server RSS: idle baseline 46.1 MB, loaded 99.0 MB, 122.9 MB at ~11h, 124.6 MB at ~47h (+1.7 MB over the last 36h, near flat but not proven flat). The unit is stopped and disabled. Source: ~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md.'
 - id: rk-api-groups-rest
   kind: crate
   title: Remaining API groups (batch, autoscaling, policy, networking, storage, apiextensions, admissionregistration, resource, ...)
@@ -2301,6 +2306,8 @@
   - neon
   - astra
   notes: 'HA correctness is proven by its own gates plus 24 h of shadow; verified full backups (tested via ops-k3s-restore-drill) protect homelab data before cutover. Harness PASS at 6684ec6f (tools/three-node-ha/run.sh: 25s, 914 API / 106 kubectl ops, 0 failed, SIGKILL failover 2.691s, rejoin 0.404s) and cross-commit rolling upgrade 58aa88ae -> 6684ec6f PASS (25s, 912 API / 106 kubectl ops, 0 failed, failover 2.612s, rejoin 0.403s); keep todo pending 24h 3-voter shadow soak. The 3-voter shadow soak gates the combined 3-voter control-plane PSS <= 384 MiB (402653184 bytes; ADR-024 gate, user decision 2026-12-08: 384 MiB combined; K3s uses about 2.2 GB; was 96 MiB). Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
+  evidence:
+  - 'Latest RC evidence (results.jsonl): rc2 2656cdfd three-node-ha a1 and leader-kills lk20 a2 counted for the gate, but rc2 FAILED (Astra) and no later RC has re-run them; node stays todo until a shipping RC qualifies it.'
 - id: rk-controllers-workloads
   kind: crate
   title: StatefulSet, DaemonSet, Job, Disruption (PDB), NodeLifecycle controllers
@@ -2600,7 +2607,7 @@
   title: Stock kube-state-metrics (list/watch every resource)
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-client-go-core
   - rk-api-groups-rest
@@ -2620,6 +2627,8 @@
   evidence:
   - "2026-12-07: tools/kube-state-metrics/run.sh --bin-dir <9296be49> --fake-runtime PREP-PASS in 3.1s (kube-state-metrics v2.20.0 sha256 17f9136203a8b2ea83a9defdb97f0a4527cbdeed0a062b0874c727a3b81000fa, zero reflector errors, /var/tmp/rk-logs/ksm-9296be49.json); differential K3s v1.37.2+k3s1 vs RustKube 9296be49 (sha256 958c9e3e, --no-local-csi --fake-runtime) across 16 resource kinds: 110/110 metric families identical (only_k3s=[], only_rk=[], telemetry_errors=[], /var/tmp/rk-logs/ksm-k3s-diff-9296be49.json)."
   - "2026-12-07T18:06:53Z: started 24h relist-storm soak (rk-ksm-soak24h.service + rk-ksm-soak24h-server.service --no-local-csi --no-proxy --fake-runtime, watch_ok=32 list_err=0 watch_err=0, 30m health timer); flip due 2026-12-08T18:06:53Z."
+  - '2026-12-09 verifier soak housekeeping (~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md): rk-ksm-soak24h (kube-state-metrics v2.20.0 vs RustKube 9296be49) 24h verdict PASS. At the 24h mark (2026-12-08T17:37Z): server + ksm active, NRestarts 0, server RSS 58.6 MB, ksm RSS 54.4 MB, watch_ok 8915, watch_err 0, list_err 0. watch_err 0 throughout ~51h; server RSS flat at 58.9 MB at 50h. Units stopped, timer disabled.'
+  - 'DONE 2026-12-09 (supervisor approved): all 3 exit criteria met. (1) all default collectors start and report has-synced: 2026-12-07 PREP-PASS, zero reflector errors; (2) metric families diff clean vs K3s: 110/110 identical, no only_k3s/only_rk/telemetry errors; (3) no relist storms in 24h: verifier KSM soak on 9296be49 PASS at 24h, 0 watch_err and 0 list_err over ~51h, server RSS flat ~59 MB (~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md).'
 - id: tool-import-snapshot
   kind: tooling
   title: '`rustkube migrate import-snapshot` and 28-CRD replay gate'
@@ -2825,7 +2834,7 @@
   title: '>= 70% CNCF conformance on the ratchet (Phase 2 exit)'
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-sonobuoy-quick
   - rk-crd
@@ -2853,6 +2862,9 @@
   - neon
   - astra
   notes: 'Extra milestone. Effort is the triage/fix tail, not new crates. Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
+  evidence:
+  - 'rc4-QUALIFIED 2026-12-09 (results.jsonl counts_for_gate=true): run A two-node nspawn 462/462 (14:05Z) + run B GHA 48334385712 462/462 on reproduced bytes (16:33Z); 2 consecutive full runs, 0 failures, nothing to triage.'
+  - 'rc4 = e595dd11 (manifest ~/.cache/rk-rc/rc4/manifest.json, release build). rc4 is a FAILED RC overall: Astra security/storage review FAIL unwaived (F-138..F-147), so the next shipping RC must re-qualify.'
 - id: dogfood-controller-swap-k3s
   kind: test-gate
   title: Replace one K3s built-in controller with RustKube's
@@ -3166,6 +3178,8 @@
   - fable
   - neon
   - astra
+  evidence:
+  - 'Latest RC evidence (results.jsonl): rc1 and rc2 runs did not count for the gate (rc2 a1 stopped at cycle 737/1100; a2 not counted); no rc3/rc4 run yet.'
 - id: test-e2e-disruptive
   kind: test-gate
   title: Upstream e2e [Disruptive]/[Serial] suites
@@ -3242,6 +3256,9 @@
   - neon
   - astra
   notes: 'Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
+  evidence:
+  - 'Suite criteria met on rc4 (2026-12-09): 462/462 on run A (nspawn) confirmed by a second full run on the same build (GHA 48334385712); certified-conformance mode 462/462 on non-RC aa629825 (GHA 48293314442). Stays todo: depends on three-node-ha (todo).'
+  - 'rc4 = e595dd11 (manifest ~/.cache/rk-rc/rc4/manifest.json, release build). rc4 is a FAILED RC overall: Astra security/storage review FAIL unwaived (F-138..F-147), so the next shipping RC must re-qualify.'
 - id: test-bench-vs-k3s-baseline
   kind: test-gate
   title: Benchmark comparison against the recorded K3s baseline
@@ -3393,7 +3410,7 @@
   title: Land round-1 crate performance optimizations (17 crates)
   phase: 3
   track: '02'
-  status: todo
+  status: done
   depends_on: []
   soft_after: []
   deliverable: Land the 17 crates' round-1 hot-path/allocation performance optimizations from branch t3/crate-perf-landing onto t3/wave5-batch.
@@ -3406,6 +3423,8 @@
   proposed_by:
   - coordinator
   notes: Owner is crate-perf thread (branch t3/crate-perf-landing @ f641235d; rustfmt fix in progress before ci-tier1 and Merge Queue). Status tracked in ~/.cache/rk-savant/crate-perf/STATUS.txt.
+  evidence:
+  - 'Round 1 landed on t3/wave5-batch d4eef5db (from t3/crate-perf-landing @ e125d942): merge train #2 fmt + xtask + clippy pass; per-crate rows in ~/.cache/rk-savant/crate-perf/STATUS.txt (L0 landed).'
 - id: perf-round2-ranked
   kind: crate
   title: Round-2 ranked crate performance pass (HANDOFF items 1, 3, 4, 6-13 + G1/G2)
@@ -3470,8 +3489,7 @@
   title: Conformance runnable again (conformance pause / rc3 gate cleared)
   phase: 3
   track: test
-  status: blocked
-  blocked_reason: Waits for the conformance pause / rc3 gate to clear; only the supervisor flips this to done (no work item).
+  status: done
   depends_on: []
   soft_after: []
   deliverable: The conformance pause is lifted and the rc3 gate has cleared, so conformance runs are scheduled again.
@@ -3483,6 +3501,8 @@
   proposed_by:
   - supervisor
   notes: 'Gate node for the 2026-12-09 triage-584cc5de items: flip to done only when the supervisor records that conformance is runnable again. Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.'
+  evidence:
+  - 'Supervisor declared the gate cleared 2026-12-09: conformance runs again. GHA certified-conformance mode 462/462 (run 48293314442, non-RC aa629825); rc4 e595dd11 qualifying pair 462/462 x2 (run A two-node nspawn + GHA 48334385712).'
 - id: triage-584cc5de-review
   kind: ops
   title: Review pass over the triage-584cc5de pending items before scheduling
@@ -3510,27 +3530,29 @@
   title: 'F-119 (P2) Kubelet: a lost StartContainer reply must still start probes and never double-start'
   phase: 3
   track: '07'
-  status: in-progress
+  status: done
   depends_on:
   - triage-584cc5de-review
   soft_after: []
   deliverable: On a start error, if the runtime reports the container Running, mark it post-started without re-running the hook and start its probes instead of removing it.
   exit_criteria:
-  - test lost_start_reply_still_probes_and_never_double_starts in rk-kubelet tests (FakeRuntime knobs start_then_fail, remove_refuses_running)
+  - test lost_start_reply_still_probes_and_never_double_starts in rk-kubelet tests (FakeRuntime knobs lose_start_replies, refuse_remove_running)
   - a container that is Running after a lost start reply becomes started/ready and is never started twice
   - postStart is NOT re-run (upstream parity)
   effort: M
   dogfood: cloud-sandbox
   proposed_by:
   - triage-584cc5de
-  notes: 'REVIEW 2026-12-09: CONFIRMED F-119 P2 (availability only). Shipped via the RtPodRuntime adapter (rustkube-kubelet-rt start_container, 40 s receive timeout behind the single-threaded rt, or rt restart after commit): pod_worker.rs:4404 remove refused (rustkube-rt handlers.rs:1238) → container Running but never started/ready (adopt once, post_start only) → pod never Ready, no liveness. No double start (fixed attempt ids, start requires Created). Durability: none. Rank 1. pod_worker''s start error path calls remove_container (wave5 ~4393-4406); rustkube-rt refuses removing a Running container (rustkube-rt/src/handlers.rs:640-648); adopt runs once and probes start only from adopt/post_start, so the running container never becomes started/ready. Upstream parity: DIVERGES (kubelet does not remove on a StartContainer error; probes are per-spec; postStart is not re-run). stopSignal sub-item: dismissed (gated off in rk-api-core/src/template.rs). Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.'
+  notes: 'REVIEW 2026-12-09: CONFIRMED F-119 P2 (availability only). Shipped via the RtPodRuntime adapter (rustkube-kubelet-rt start_container, 40 s receive timeout behind the single-threaded rt, or rt restart after commit): pod_worker.rs:4404 remove refused (rustkube-rt handlers.rs:1238) → container Running but never started/ready (adopt once, post_start only) → pod never Ready, no liveness. No double start (fixed attempt ids, start requires Created). Durability: none. Rank 1. pod_worker''s start error path calls remove_container (wave5 ~4393-4406); rustkube-rt refuses removing a Running container (rustkube-rt/src/handlers.rs:640-648); adopt runs once and probes start only from adopt/post_start, so the running container never becomes started/ready. Upstream parity: DIVERGES (kubelet does not remove on a StartContainer error; probes are per-spec; postStart is not re-run). stopSignal sub-item: dismissed (gated off in rk-api-core/src/template.rs). Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09. DONE 2026-12-09: start error re-lists the pod; a Running container is confirmed as started (no postStart, probes start, no remove or second start); otherwise the start is recorded unconfirmed and the next sync confirms it once the runtime lists it running. Behaviour: no Failed event on the confirmed path. Fails-without-fix control f25c496b (tests with the old pod_worker.rs) still queued on Colab.'
+  evidence:
+  - 't3/wave5-batch 4386fd28 (merge of t3/f119-kubelet-lost-start-reply-r2 @ 3b943a3a): warm gate rk-kubelet 1827/1827 + clippy --all-targets -D warnings + doctests; tests lost_start_reply_still_probes_and_never_double_starts, lost_start_reply_during_runtime_outage_is_confirmed_by_the_next_sync, lost_sidecar_start_reply_does_not_block_init'
   owner: main
 - id: p0-ha-node-identity-guard
   kind: crate
   title: 'F-120 (P2) HA voter identity: record before open + legacy-dir adoption rule'
   phase: 3
   track: '01'
-  status: todo
+  status: done
   depends_on:
   - triage-584cc5de-review
   soft_after: []
@@ -3545,24 +3567,28 @@
   - triage-584cc5de
   notes: 'REVIEW 2026-12-09: PARTLY CLOSED by F-100 → F-120 P2. Start-time refusal exists (ha_voter.rs:699 check_voter_identity). Gaps: a pre-F-100 dir with no rk-voter-id adopts any --node-id; the id is written only after HaRaftStore::open started transport (:774→:791). Needs operator error; durability: a wrong-id first start could vote/append and mis-count quorum (committed-write loss risk). No start-refusal test exists. Rank 2. The data dir never records the self node id (persist.rs Sidecar holds term/vote/watermark/lineage only); lineage hashes only the voter id set, so a remapped/swapped id opens another node''s dir. The shim also derives ids positionally (rk-etcd-shim main.rs:825). Parity: DIVERGES from etcd (member id bound to the data dir). members()-static sub-item: feature absent, dropped. Brief corrections: the shipped HA server is rustkube-server-single ha_voter/ha_server with explicit --node-id; rk-etcd-shim is quarantined and only exercised by etcd-robustness tooling. scripts/ci-tier1.sh:106 EXCLUDES rk-etcd-shim; its tests run only in .github/workflows/ci.yml:132-135. Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.'
   owner: crate-perf
+  evidence:
+  - 'F-120 landed on t3/wave5-batch d5c7e9a4 (6c900c1a + 4afa1887): voter identity durable before the replica opens; copied or reassigned data dir refused; legacy stores need ctl snapshot voter-id once. Colab verify-crate green rkc-20261209-033630-4afa1887-e75e11 (FINDINGS F-120 landed).'
 - id: p0-raft-snapshot-vs-rc-suffix-pin
   kind: crate
   title: 'F-121 (P3) Test: an installed snapshot''s membership beats a durable RC suffix across a crash'
   phase: 3
   track: '01'
-  status: todo
+  status: done
   depends_on:
   - triage-584cc5de-review
   soft_after: []
   deliverable: A regression test pinning that replay keeps an installed snapshot's membership over a durable reconfiguration suffix after a crash.
   exit_criteria:
-  - test installed_snapshot_membership_beats_durable_rc_suffix_across_crash in rk-raft-store/tests/ha_suite/regress_r16.rs
+  - test installed_snapshot_membership_beats_durable_rc_suffix_across_crash in rk-raft-store (placed next to installed_snapshot_replays_only_entries_after_its_own_marker in src/ha/persist.rs)
   - test passes on the current tip (test only; open a fix node if it fails)
   effort: S
   dogfood: cloud-sandbox
   proposed_by:
   - triage-584cc5de
-  notes: 'REVIEW 2026-12-09: TEST-ONLY F-121 P3, behaviour correct (persist.rs:740-771 skip until the matching marker; node.rs:584 membership). Durability: none. Add the pin test next to persist.rs installed_snapshot_replays_only_entries_after_its_own_marker (regress_r16.rs does not exist yet). Rank 3, test only. Replay drops RC entries like noops while awaiting the reset marker (persist.rs:507-512). Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.'
+  notes: 'REVIEW 2026-12-09: TEST-ONLY F-121 P3, behaviour correct (persist.rs:740-771 skip until the matching marker; node.rs:584 membership). Durability: none. Add the pin test next to persist.rs installed_snapshot_replays_only_entries_after_its_own_marker (regress_r16.rs does not exist yet). Rank 3, test only. Replay drops RC entries like noops while awaiting the reset marker (persist.rs:507-512). Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09. DONE 2026-12-09: the test first proves the stale suffix carries a real conf change to {1,2,3,4} (no snapshot), then asserts voters {1,2,3} with the marker pending and again after marker + new entry 11. Mutation control 1c813889 (replay applies RC before the marker) still queued on Colab.'
+  evidence:
+  - 't3/wave5-batch e1683e47 (merge of t3/f121-raft-rc-suffix-pin @ a4df67a3): warm gate green; test only'
   owner: main
 - id: p0-etcd-shim-bounded-range
   kind: crate

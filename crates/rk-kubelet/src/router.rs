@@ -1247,6 +1247,10 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
+    fn device_mappings_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        self.default.device_mappings_support()
+    }
+
     fn supports_user_namespaces(&self) -> bool {
         self.default.supports_user_namespaces()
     }
@@ -1266,8 +1270,62 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
+    fn supports_recursive_read_only_for_handler(&self, runtime_handler: &str) -> bool {
+        match self.resolve(runtime_handler) {
+            // Every handler resolved to the default backend runs as its
+            // own default handler.
+            Some(Backend::Default) => self.default.supports_recursive_read_only_for_handler(""),
+            Some(Backend::Alternate(i)) => self
+                .alternates
+                .get(i)
+                .is_some_and(|(_, a)| a.supports_recursive_read_only_for_handler(runtime_handler)),
+            None => false,
+        }
+    }
+
+    /// Every configured handler ([`Self::handlers`]): the default ones,
+    /// then the alternates.
+    fn runtime_handler_names(&self) -> Vec<String> {
+        self.handlers().into_iter().map(str::to_owned).collect()
+    }
+
     fn supports_seccomp_profile(&self, profile: &crate::runtime::SeccompProfile) -> bool {
         self.default.supports_seccomp_profile(profile)
+    }
+
+    fn supports_apparmor_profile(&self, profile: &crate::runtime::AppArmorProfile) -> bool {
+        self.default.supports_apparmor_profile(profile)
+    }
+
+    /// F-301: the default backend's device cgroup.
+    fn device_cgroup_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        self.default.device_cgroup_support()
+    }
+
+    /// F-303: the default backend applies `AppArmor` profiles.
+    fn localhost_apparmor_support(
+        &self,
+    ) -> impl Future<Output = crate::runtime::LocalhostAppArmorSupport> + Send {
+        self.default.localhost_apparmor_support()
+    }
+
+    /// F-303: read from the backend owning `id`.
+    fn apparmor_confinement(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<crate::runtime::AppArmorConfinement>> + Send {
+        async move {
+            match self.owner_of_container(id).await? {
+                Some(Backend::Default) => Box::pin(self.default.apparmor_confinement(id)).await,
+                Some(Backend::Alternate(i)) => {
+                    Box::pin(self.alt(i)?.apparmor_confinement(id)).await
+                }
+                None => Err(err(
+                    ErrorKind::NotFound,
+                    format!("container {id} not found"),
+                )),
+            }
+        }
     }
 
     fn supports_pid_target(&self) -> bool {
@@ -1531,6 +1589,54 @@ mod tests {
             runtime_handler: handler.to_owned(),
             ..SandboxConfig::default()
         }
+    }
+
+    /// F-287: recursive read-only support is the owning backend's; an
+    /// unknown handler has none.
+    #[test]
+    fn recursive_read_only_support_follows_the_owning_backend() {
+        let default = Arc::new(FakeRuntime::default());
+        default.set_recursive_read_only(true);
+        let r = RuntimeRouter::new(default)
+            .with_default_handler("runc")
+            .expect("runc")
+            .with_handler("cri:/run/x.sock", alt_runtime("cri:/run/x.sock"))
+            .expect("cri");
+        assert!(r.supports_recursive_read_only_for_handler(""));
+        assert!(r.supports_recursive_read_only_for_handler("runc"));
+        assert!(!r.supports_recursive_read_only_for_handler("cri:/run/x.sock"));
+        assert!(!r.supports_recursive_read_only_for_handler("kata"));
+        assert!(!router().supports_recursive_read_only_for_handler(""));
+    }
+
+    /// F-292: `node.status.runtimeHandlers` lists every configured handler
+    /// (default ones first) with exactly the recursive read-only and user
+    /// namespace support the kubelet enforces for it.
+    #[test]
+    fn node_runtime_handlers_advertise_each_backends_features() {
+        let default = Arc::new(FakeRuntime::default());
+        default.set_recursive_read_only(true);
+        let r = RuntimeRouter::new(default)
+            .with_default_handler("runc")
+            .expect("runc")
+            .with_handler("cri:/run/x.sock", alt_runtime("cri:/run/x.sock"))
+            .expect("cri");
+        let got = crate::node::runtime_handlers(&r)
+            .into_iter()
+            .map(|h| {
+                let f = h.features.unwrap_or_default();
+                (h.name, f.recursive_read_only_mounts, f.user_namespaces)
+            })
+            .collect::<Vec<_>>();
+        let want = |name: &str, rro: bool| (name.to_owned(), Some(rro), Some(false));
+        assert_eq!(
+            got,
+            [
+                want("", true),
+                want("runc", true),
+                want("cri:/run/x.sock", false)
+            ]
+        );
     }
 
     #[tokio::test]

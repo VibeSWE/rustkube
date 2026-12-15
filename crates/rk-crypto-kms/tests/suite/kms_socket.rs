@@ -27,11 +27,10 @@ use crate::common::{
 };
 
 fn socket_path(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("rk-kms-h2-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rk-kms-{name}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
-    dir.join("kms.sock")
+    dir.join("k.sock")
 }
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
@@ -576,6 +575,22 @@ fn transport_failures_fail_closed() {
     });
     let (e, _) = timed(&path);
     assert_eq!(e.kind(), KmsErrorKind::ProtocolError, "{e}");
+
+    // F-193: the same HTTP/1.1 reply sent without reading anything, then a close. The
+    // client's write races the close (`EPIPE` or a successful write); either way the
+    // reply it already received makes this a protocol error.
+    let path = socket_path("http1-eager");
+    let l = UnixListener::bind(&path).unwrap();
+    spawn("http1-eager", move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            drop(s.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n"));
+        }
+    });
+    for _ in 0..20 {
+        let (e, _) = timed(&path);
+        assert_eq!(e.kind(), KmsErrorKind::ProtocolError, "{e}");
+    }
 
     // A peer that hangs up mid-call.
     let path = socket_path("hangup");

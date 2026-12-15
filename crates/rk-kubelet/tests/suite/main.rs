@@ -10,20 +10,27 @@
     unreachable_pub
 )]
 
+mod apparmor_adopt;
 mod harness;
+mod kill_grace;
 
 mod advanced;
 mod burst_start;
 mod cni_dead_netns;
 
 mod containers;
+mod device_cgroup;
+mod devices;
 mod kubelet_status;
 mod lifecycle;
 mod network;
+mod node_drain;
 mod node_lease;
+mod node_shutdown;
 mod pod_certificate;
 mod pod_os;
 mod probes;
+mod prop_phase;
 mod regressions;
 mod regressions_r10;
 mod regressions_r11;
@@ -40,6 +47,7 @@ mod regressions_r9;
 mod restart;
 mod runtime_class;
 mod stale_sandbox;
+mod start_backoff;
 mod termination;
 mod volume_expansion;
 mod volumes;

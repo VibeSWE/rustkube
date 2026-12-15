@@ -566,7 +566,7 @@ impl Inner {
                 let _ingested = store.ingest_prepared(
                     s.node_name(),
                     ts,
-                    prepared,
+                    &prepared,
                     self.cfg.limits.max_containers,
                 );
             }

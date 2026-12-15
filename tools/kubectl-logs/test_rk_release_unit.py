@@ -2568,7 +2568,14 @@ FAKE_CARGO = r"""#!/bin/sh
 d="$RK_FAKE_CARGO_DIR"
 printf '%s\n' "$*" > "$d/argv"
 pwd > "$d/cwd"
-if [ "$RK_FAKE_CARGO" = ok ]; then exit 0; fi
+if [ "$RK_FAKE_CARGO" = ok ]; then
+  # tools/lib/build_rk.py's JSON protocol; a NON-executable `rustkube`, so the
+  # driver handed `--bin-dir <CARGO_TARGET_DIR>/gate` reports missing binaries.
+  out="$CARGO_TARGET_DIR/gate"
+  mkdir -p "$out" && : > "$out/rustkube"
+  printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"rustkube"},"executable":"%s"}\n' "$out/rustkube"
+  exit 0
+fi
 echo $$ > "$d/cargo.tmp" && mv "$d/cargo.tmp" "$d/cargo"
 sleep 300 &
 echo $! > "$d/member.tmp" && mv "$d/member.tmp" "$d/member"
@@ -2588,7 +2595,7 @@ class RunShBuildTests(TmpCase):
         cargo = bin_dir / "cargo"
         cargo.write_text(FAKE_CARGO, encoding="utf-8")
         cargo.chmod(0o755)
-        drop = ("RK_APISERVER_HARNESS_BIN", "RK_KUBECTL_GATE_DRIVER", "RK_RELEASE_BIN_DIR", "KUBECTL_SLOTS", "CARGO_TARGET_DIR", "RK_FAKE_CARGO")
+        drop = ("RK_APISERVER_HARNESS_BIN", "RK_KUBECTL_GATE_DRIVER", "RK_RELEASE_BIN_DIR", "KUBECTL_SLOTS", "CARGO_TARGET_DIR", "RK_FAKE_CARGO", "RK_BUILD_PROFILE")
         env = {k: v for k, v in os.environ.items() if k not in drop}
         env.update(PATH=f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}", RK_FAKE_CARGO_DIR=str(self.tmp), RK_PY=sys.executable, **env_extra)
         out = open(self.tmp / "out.txt", "wb")  # noqa: SIM115 - the child owns it
@@ -2689,11 +2696,13 @@ class RunShBuildTests(TmpCase):
             signal.signal(signal.SIGCHLD, signal.SIG_IGN)
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
-        env = {k: v for k, v in os.environ.items() if k not in ("RK_APISERVER_HARNESS_BIN", "RK_KUBECTL_GATE_DRIVER", "RK_RELEASE_BIN_DIR", "KUBECTL_SLOTS")}
+        env = {k: v for k, v in os.environ.items() if k not in ("RK_APISERVER_HARNESS_BIN", "RK_KUBECTL_GATE_DRIVER", "RK_RELEASE_BIN_DIR", "KUBECTL_SLOTS", "RK_BUILD_PROFILE")}
         env.update(PATH=f"{self.tmp / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}", RK_FAKE_CARGO_DIR=str(self.tmp), CARGO_TARGET_DIR=str(self.tmp / "tgt"))
         r = subprocess.run(["bash", str(RUN_SH["kubectl-logs"])], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120,
                            preexec_fn=hostile)  # fmt: skip
-        self.assertEqual(r.returncode, 2, r.stderr[-2000:])
+        # This cargo reports no `rustkube` executable: the build fails closed (1).
+        self.assertEqual(r.returncode, 1, r.stderr[-2000:])
+        self.assertIn(b"did not report the rustkube bin executable", r.stderr)
         state = dict(line.split(":", 1) for line in (self.tmp / "sigstate").read_text().splitlines())
         blocked, ignored = int(state["SigBlk"].strip(), 16), int(state["SigIgn"].strip(), 16)
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGCHLD):
@@ -2708,21 +2717,39 @@ class RunShBuildTests(TmpCase):
                 p = self.start(RUN_SH[gate], RK_FAKE_CARGO="ok", CARGO_TARGET_DIR=str(target))
                 rc = p.wait(timeout=120)
                 out = (self.tmp / "out.txt").read_text(errors="replace")
-                # The driver ran with --bin-dir <CARGO_TARGET_DIR>/release (empty here -> exit 2).
+                # The driver ran with --bin-dir <CARGO_TARGET_DIR>/gate (no executable -> exit 2).
                 self.assertEqual(rc, 2, out[-2000:])
                 self.assertIn("missing release binaries", out)
+                self.assertIn(str(target / "gate" / "rustkube-server-single"), out)
                 self.assertEqual((self.tmp / "cwd").read_text().strip(), str(REPO))
+                self.assertEqual((self.tmp / "argv").read_text().split(), rk_release_build().cargo_argv()[1:])
+                for alias in ("rustkube-server-single", "rustkube-anchor", "rustkube-rt", "rustkube-launch"):
+                    self.assertEqual(os.readlink(target / "gate" / alias), "rustkube")
 
-    def test_release_bin_dir(self) -> None:
+    def test_build_rk_argv_and_bin_dir(self) -> None:
         rb = rk_release_build()
+        base = ["cargo", "build", "--locked", "-p", "rustkube", "--bin", "rustkube"]
         with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("CARGO_TARGET_DIR", None)
-            self.assertEqual(rb.release_bin_dir("/r"), "/r/target/release")
-            os.environ["CARGO_TARGET_DIR"] = "/abs/t"
-            self.assertEqual(rb.release_bin_dir("/r"), "/abs/t/release")
-            os.environ["CARGO_TARGET_DIR"] = "rel"
-            self.assertEqual(rb.release_bin_dir("/r"), "/r/rel/release")
-        self.assertEqual(rb.cargo_argv()[:4], ["cargo", "build", "--release", "--locked"])
+            os.environ.pop("RK_BUILD_PROFILE", None)
+            self.assertEqual(rb.cargo_argv()[:9], [*base, "--profile", "gate"])
+            os.environ["RK_BUILD_PROFILE"] = "release"
+            self.assertEqual(rb.cargo_argv()[:8], [*base, "--release"])
+            os.environ["RK_BUILD_PROFILE"] = "bench"
+            with self.assertRaises(rb.build_rk.BuildError):
+                rb.cargo_argv()
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(rb.main(["--gate", "g", "--repo-root", "/r", "--", "d.py"]), 2)
+            self.assertIn("RK_BUILD_PROFILE", err.getvalue())
+        self.assertNotIn("--bins", rb.cargo_argv())
+        msg = '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"rustkube"},"executable":"%s"}'
+        for exe, want in ((self.tmp / "abs" / "gate" / "rustkube", self.tmp / "abs" / "gate"),
+                          (pathlib.Path("rel/gate/rustkube"), self.tmp / "rel" / "gate")):
+            (self.tmp / want).mkdir(parents=True, exist_ok=True)
+            (want / "rustkube").write_text("")
+            self.assertEqual(rb.built_bin_dir("noise\n" + msg % exe, str(self.tmp)), str(want))
+            self.assertEqual(os.readlink(want / "rustkube-launch"), "rustkube")
+        with self.assertRaises(rb.build_rk.BuildError):
+            rb.built_bin_dir('{"reason":"build-finished"}', str(self.tmp))
         with self.assertRaises(SystemExit):
             rb.parse(["--gate", "g", "--repo-root", "/r"])
         self.assertEqual(rb.parse(["--gate", "g", "--repo-root", "/r", "--", "d.py", "--x"]), ("g", "/r", "d.py", ["--x"]))

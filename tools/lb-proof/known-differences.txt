@@ -1,0 +1,3 @@
+# RESULT lines where RustKube (--lb-mode=l2) is EXPECTED to differ from MetalLB on tools/lb-proof/scenario.sh,
+# one `RESULT <step> <svc>` prefix per line with the reason after `#`. lb-proof.yml fails on any other
+# difference. Empty: RustKube allocates exactly as MetalLB does in every scenario step.

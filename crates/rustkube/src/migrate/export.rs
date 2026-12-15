@@ -9,8 +9,10 @@
 //! * **Key & value normalization for K3s.** RustKube-only keys are skipped;
 //!   CRs move `/registry/crds/<group>/<plural>/…` -> `/registry/<group>/<plural>/…`;
 //!   CTB (`v1` -> `v1beta1`), HPA (`v1` -> `v2`), and `local.csi.rustkube.io`
-//!   PVs are converted via [`super::export_convert`]; encrypted Secrets fail
-//!   closed unless decrypted by [`SecretPolicy`].
+//!   PVs are converted via [`super::export_convert`]; CRDs are written as the
+//!   `apiextensions.k8s.io/v1beta1` JSON upstream stores
+//!   ([`super::crd_v1beta1`]); encrypted Secrets fail closed unless decrypted
+//!   by [`SecretPolicy`].
 //! * **Export-time self-check.** [`encode_and_verify`] encodes the bbolt
 //!   snapshot ([`super::export_bolt`]), builds the [`ExportManifest`]
 //!   ([`super::export_manifest`]), runs [`verify_export_bytes`], and compares
@@ -351,6 +353,15 @@ fn export_static_skip(key: &str) -> Option<&'static str> {
 /// backend, e.g. a metrics-server takeover of an `onstart` name) is user
 /// data the target cannot reconstruct, so it is exported.
 fn server_managed_api_service(a: &APIService) -> Option<&'static str> {
+    is_server_managed_api_service(a)
+        .then_some("server-managed local APIService (automanaged; re-registered by K3s)")
+}
+
+/// The predicate of [`server_managed_api_service`], shared with the import
+/// direction (RC16FA-06): only an automanaged (`onstart` / `true`) local
+/// registration named `<version>.<group>` of its own spec is re-created by
+/// the target; every other `APIService` is user data.
+pub(crate) fn is_server_managed_api_service(a: &APIService) -> bool {
     let managed = a
         .metadata
         .labels
@@ -359,12 +370,7 @@ fn server_managed_api_service(a: &APIService) -> Option<&'static str> {
         .map(String::as_str);
     let local = a.spec.service.is_none();
     let own_name = a.metadata.name == format!("{}.{}", a.spec.version, a.spec.group);
-    match managed {
-        Some(AUTOMANAGED_ON_START | AUTOMANAGED_TRUE) if local && own_name => {
-            Some("server-managed local APIService (automanaged; re-registered by K3s)")
-        }
-        _ => None,
-    }
+    matches!(managed, Some(AUTOMANAGED_ON_START | AUTOMANAGED_TRUE)) && local && own_name
 }
 
 struct ExportPlanner<'p> {
@@ -469,6 +475,7 @@ impl ExportPlanner<'_> {
         let (plural, group) = name.split_once('.').unwrap_or((name, ""));
         let gp = (group.to_owned(), plural.to_owned());
         let res = (|| -> Result<CompiledCrd, String> {
+            super::crd_v1beta1::no_repeated_members(&kv.value)?;
             let (mut crd, d) = decode_typed::<CustomResourceDefinition>(&kv.value)?;
             check_meta(&d.meta, "", name)?;
             rk_crd::validation::set_defaults(&mut crd);
@@ -477,13 +484,16 @@ impl ExportPlanner<'_> {
                 return Err(format!("invalid CustomResourceDefinition: {errs}"));
             }
             let compiled = compile_crd(&crd).map_err(|e| format!("does not compile: {e}"))?;
+            // F-329: upstream's CRD storage form (v1beta1 JSON).
+            let stored = super::crd_v1beta1::v1_to_v1beta1_storage(&d.value)
+                .map_err(|e| format!("cannot convert to upstream storage: {e}"))?;
             let value = self
                 .encode(
                     key,
                     ("apiextensions.k8s.io", "customresourcedefinitions"),
                     &kv.key,
                     rk_crd::CRD_PREFIX.to_owned(),
-                    d.value,
+                    stored,
                 )
                 .ok_or_else(|| "target encryption failed".to_owned())?;
             self.kvs.push(ExportKv {
@@ -504,8 +514,11 @@ impl ExportPlanner<'_> {
             gp,
             res.map_err(|e| format!("its CustomResourceDefinition `{name}` was rejected: {e}")),
         );
+        // F-329: failing to export ANY CRD (decode, metadata, validation,
+        // compile, conversion) is mandatory: a rollback snapshot without it
+        // would silently lose the CRD and every object of it.
         if let Some(e) = err_msg {
-            self.reject(key, e, false);
+            self.reject(key, e, true);
         }
     }
 
@@ -868,7 +881,9 @@ pub fn plan_export(
     let mut rest: Vec<(&ExportKv, &str)> = Vec::with_capacity(src.kvs.len());
     for kv in &src.kvs {
         let Ok(key) = core::str::from_utf8(&kv.key) else {
-            p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8", false);
+            // F-329: a CRD key with a malformed name is mandatory, as on import.
+            let crd = kv.key.starts_with(rk_crd::CRD_PREFIX.as_bytes());
+            p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8", crd);
             continue;
         };
         if let Some(reason) = export_static_skip(key) {

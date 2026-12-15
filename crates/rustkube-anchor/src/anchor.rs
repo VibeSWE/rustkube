@@ -40,6 +40,7 @@ use rustix::process::{Pid, PidfdFlags, WaitId, WaitIdOptions, WaitOptions};
 
 use crate::emit;
 use crate::table::{Backoff, FdTable, Slot, TableFull, authorize, decode_slot_tag, slot_tag};
+use crate::trim::TrimSchedule;
 use crate::wire::{self, Msg, Op};
 
 /// Anchor configuration (parsed once at startup).
@@ -58,6 +59,9 @@ pub struct AnchorConfig {
     /// Test knob: `SO_SNDBUF` for accepted rt connections (tiny values force the
     /// drop-stalled-client and resumable-replay paths).
     pub client_sndbuf: Option<usize>,
+    /// Releases this process's clean executable pages on the
+    /// [`crate::trim::TrimSchedule`] cadence (F-096); `None` never releases.
+    pub idle_trim: Option<crate::trim::ReleaseFn>,
 }
 
 impl AnchorConfig {
@@ -142,6 +146,8 @@ pub struct Anchor {
     /// `(index, epoch, since)` of slots whose pidfd fired before the payload was
     /// reparented to us (see [`REPARENT_POLL`]). At most one entry per slot.
     reparent: Vec<(usize, u32, Instant)>,
+    /// When [`AnchorConfig::idle_trim`] runs next.
+    trim: TrimSchedule,
 }
 
 /// Raises `RLIMIT_NOFILE` soft to hard (up to 4 fds per container slot). Best effort.
@@ -221,6 +227,7 @@ impl Anchor {
             orphans_reaped: 0,
             my_uid: rustix::process::getuid().as_raw(),
             reparent: Vec::new(),
+            trim: TrimSchedule::new(Instant::now()),
         })
     }
 
@@ -260,6 +267,12 @@ impl Anchor {
                 if let Err(e) = self.spawn_rt() {
                     emit!("RK anchor rt_spawn_failed err={e}");
                     self.schedule_respawn(None);
+                }
+            }
+            // No extra wakeup: the loop wakes at least every `SWEEP_INTERVAL`.
+            if let Some(release) = self.cfg.idle_trim {
+                if self.trim.due(Instant::now()) {
+                    release();
                 }
             }
         }
@@ -967,6 +980,7 @@ mod tests {
             respawn_max: Duration::from_millis(8),
             max_slots,
             client_sndbuf: None,
+            idle_trim: None,
         }
     }
 

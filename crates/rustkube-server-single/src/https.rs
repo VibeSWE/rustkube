@@ -467,6 +467,13 @@ async fn accept_loop<S>(
     }
 }
 
+/// Maximum HTTP/1.1 request-head buffer and HTTP/2 header-list size (1 MiB
+/// matching upstream Go `http.DefaultMaxHeaderBytes`, plus 64 KiB headroom).
+/// Prevents spurious `431 Request Header Fields Too Large` on large `kubectl`
+/// queries and headers.
+const MAX_HTTP_HEAD_BYTES: usize = 1024 * 1024 + 64 * 1024;
+const MAX_HTTP2_HEADER_LIST_BYTES: u32 = 1024 * 1024 + 64 * 1024;
+
 async fn serve_conn<S, I>(
     io: TokioIo<I>,
     peer_addr: SocketAddr,
@@ -483,7 +490,7 @@ async fn serve_conn<S, I>(
     builder
         .http1()
         .timer(TokioTimer::new())
-        .max_buf_size(64 * 1024);
+        .max_buf_size(MAX_HTTP_HEAD_BYTES);
     builder
         .http2()
         .timer(TokioTimer::new())
@@ -491,7 +498,7 @@ async fn serve_conn<S, I>(
         .max_send_buf_size(64 * 1024)
         .initial_stream_window_size(256 * 1024)
         .initial_connection_window_size(1024 * 1024)
-        .max_header_list_size(64 * 1024)
+        .max_header_list_size(MAX_HTTP2_HEADER_LIST_BYTES)
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));
     let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
@@ -608,6 +615,36 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
     }
     v.push('"');
     HeaderValue::from_str(&v).ok()
+}
+
+/// Adds request-scope warnings (recorded outside dispatch, e.g. by
+/// authentication; F-231) as `Warning: 299` headers AHEAD of the dispatch
+/// warnings already on the response (upstream's recorder keeps record
+/// order, and authentication runs first): a value is never repeated
+/// (upstream dedupes per request), and the total stays within the
+/// diagnostics cap.
+fn append_request_warnings(h: &mut http::HeaderMap, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let dispatch: Vec<HeaderValue> = h.get_all(http::header::WARNING).iter().cloned().collect();
+    h.remove(http::header::WARNING);
+    let mut kept: Vec<HeaderValue> = Vec::with_capacity(warnings.len() + dispatch.len());
+    for v in warnings
+        .iter()
+        .filter_map(|w| warning_value(w.as_str()))
+        .chain(dispatch)
+    {
+        if kept.len() >= rk_wire::json::MAX_FIELD_DIAGNOSTICS {
+            break;
+        }
+        if !kept.contains(&v) {
+            kept.push(v);
+        }
+    }
+    for v in kept {
+        h.append(http::header::WARNING, v);
+    }
 }
 
 /// Converts a pipeline response with the same wire semantics as
@@ -2246,10 +2283,10 @@ where
     let path = uri.path();
 
     let dry_run = rk_wire::url::dry_run_label(uri.query().unwrap_or_default());
-    let tracked = scope_audit_capture(
+    let tracked = rk_apiserver::webhook::scope_request_warnings(scope_audit_capture(
         shared.audit.enabled(),
         started,
-        handle_inner(
+        Box::pin(handle_inner(
             &shared,
             &peer,
             parts,
@@ -2258,10 +2295,11 @@ where
             method,
             target,
             path,
-        ),
-    );
-    let (((mut outcome, captured), webhook), queued) =
+        )),
+    ));
+    let ((((mut outcome, captured), authn_warnings), webhook), queued) =
         rk_apf::scope_queue_wait(rk_apiserver::webhook::scope_webhook_duration(tracked)).await;
+    append_request_warnings(outcome.response.headers_mut(), &authn_warnings);
     let duration = started.elapsed();
 
     let excluded = Some(queued.saturating_add(webhook));

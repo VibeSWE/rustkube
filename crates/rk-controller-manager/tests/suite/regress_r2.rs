@@ -730,12 +730,14 @@ async fn r2_p2_10_all_controllers_stopped_cancels_election() {
         le_config(&[ControllerName::ServiceAccount], "lonely"),
     )
     .await;
-    // The elector publishes the term before the controller starts. Stopping
-    // an idle controller legitimately returns None, so witness its first write.
+    // F-264: `is_leading()` turns true when the term is acquired, before the
+    // term starts its controllers; a `stop_controller` in that gap finds the
+    // controller not running yet and rightly returns `None`. The controller
+    // has run once its `default` ServiceAccount exists.
     eventually(
         &server,
         "kube-system",
-        "leader created the default account",
+        "leading and the controller running",
         || {
             h.is_leading()
                 && server

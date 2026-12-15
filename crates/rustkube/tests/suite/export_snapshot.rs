@@ -35,7 +35,7 @@ use rustkube::migrate::bolt;
 use rustkube_server_single::store::{KmsConfig, build_encryption_config};
 use serde_json::Value;
 
-use super::{SAVE_FLAGS, cli, open, s, test_dir, wal};
+use super::{Gated, SAVE_FLAGS, cli, open, s, test_dir, wal};
 
 fn pb<K: ApiKind>(mut obj: K) -> Vec<u8> {
     obj.stamp_type_meta();
@@ -554,8 +554,17 @@ fn imported_pv(data_dir: &std::path::Path, name: &str) -> PersistentVolume {
 /// F-036 (policy 21): an export marker that no longer matches its PV, and an
 /// unmarked classless `local` PV, are refused by the real binary's re-import
 /// (exit 6, nothing written); `--skip-rejects` imports them unchanged.
+/// It reopens a WAL right after closing it, so it runs in its own process.
 #[test]
 fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv() {
+    super::in_own_process(
+        "export_snapshot::cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv_alone",
+    );
+}
+
+#[test]
+#[ignore = "run in its own process by cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv"]
+fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv_alone() {
     let root = test_dir("export-f036-neg");
     let (src_dir, kek) = seed_store_with_kms(&root);
     let vol = root.join("vols").join("pvc-rk-0");
@@ -1019,7 +1028,7 @@ pub(super) fn independent_cbc_decrypt(
     match std::process::Command::new("openssl")
         .args(["enc", "-d", &alg, "-K", &hex(key), "-iv", &hex(iv), "-in"])
         .arg(&ct_path)
-        .output()
+        .gated_output()
     {
         Ok(o) => {
             assert!(
@@ -1502,7 +1511,7 @@ fn bin(args: &[&str], fault: Option<&str>) -> super::Out {
     if let Some(f) = fault {
         cmd.env(rustkube::migrate::export_manifest::PUBLISH_FAULT_ENV, f);
     }
-    let o = cmd.output().unwrap();
+    let o = cmd.gated_output().unwrap();
     super::Out {
         code: u8::try_from(o.status.code().unwrap()).unwrap(),
         stdout: String::from_utf8(o.stdout).unwrap(),
@@ -1663,7 +1672,62 @@ fn cli_export_publication_is_locked_prepared_and_recoverable() {
     fs::remove_file(&odd_man).unwrap();
     let r = export(&odd, &secretbox, None);
     assert_eq!(r.code, 4, "different content stdout={}", r.stdout);
-    assert!(r.stdout.contains("partial publication"), "{}", r.stdout);
+    assert!(r.stdout.contains("interrupted publication"), "{}", r.stdout);
+    let mut args = secretbox.clone();
+    args.push("--force");
+    assert_eq!(export(&odd, &args, None).code, 0);
+    verify(&odd, None);
+    // F-145 (Astra rc4): an ENCRYPTED database link without its manifest. A
+    // same-input retry re-encrypts (fresh nonces) and is refused, naming the
+    // recovery; `verify-export --finish-publication` verifies the published
+    // generation and adds only the manifest link: same generation, same bytes.
+    fs::remove_file(&odd_man).unwrap();
+    let odd_d = root.join("odd.db.d");
+    let held = generations(&odd_d);
+    let db_before = fs::read(&odd).unwrap();
+    let r = export(&odd, &secretbox, None);
+    assert_eq!(r.code, 4, "encrypted retry stdout={}", r.stdout);
+    assert!(r.stdout.contains("--finish-publication"), "{}", r.stdout);
+    let fin = bin(
+        &[
+            "migrate",
+            "verify-export",
+            s(&odd),
+            "--finish-publication",
+            "-o",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(
+        fin.code, 0,
+        "finish stdout={} stderr={}",
+        fin.stdout, fin.stderr
+    );
+    assert!(fs::read_link(&odd_man).is_ok(), "manifest link installed");
+    assert_eq!(generations(&odd_d), held, "nothing re-exported");
+    assert_eq!(
+        fs::read(&odd).unwrap(),
+        db_before,
+        "database bytes unchanged"
+    );
+    verify(&odd, None);
+    // Finishing a complete pair only verifies it; a foreign manifest file is
+    // never replaced.
+    let again = bin(
+        &["migrate", "verify-export", s(&odd), "--finish-publication"],
+        None,
+    );
+    assert_eq!(again.code, 0, "{}", again.stdout);
+    fs::remove_file(&odd_man).unwrap();
+    fs::write(&odd_man, b"{}").unwrap();
+    let foreign = bin(
+        &["migrate", "verify-export", s(&odd), "--finish-publication"],
+        None,
+    );
+    assert_eq!(foreign.code, 4, "{}", foreign.stdout);
+    assert_eq!(fs::read(&odd_man).unwrap(), b"{}");
+    fs::remove_file(&odd_man).unwrap();
     let mut args = secretbox.clone();
     args.push("--force");
     assert_eq!(export(&odd, &args, None).code, 0);
@@ -1730,7 +1794,7 @@ fn cli_export_publication_is_locked_prepared_and_recoverable() {
                 .env_remove(rustkube::migrate::export_manifest::PUBLISH_FAULT_ENV)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .spawn()
+                .gated_spawn()
                 .unwrap()
         };
         let (mut a, mut b) = (run(&identity), run(&secretbox));
@@ -1743,4 +1807,205 @@ fn cli_export_publication_is_locked_prepared_and_recoverable() {
         let (gens, cur) = generations(&pair_d);
         assert_eq!(gens, vec![cur], "round {round}");
     }
+}
+
+/// F-329 A2-R2-1 through the shipped binary: a stored CRD the export cannot
+/// validate (an update may keep a `generateName` that create validation
+/// refuses) is a mandatory reject. With or without `--skip-rejects`, export
+/// exits 6 and writes no snapshot or manifest, though an unrelated key is valid.
+#[test]
+fn cli_export_refuses_a_crd_it_cannot_export_even_with_skip_rejects() {
+    let root = test_dir("export-crd-mandatory");
+    let dir = root.join("src-store");
+    let store = open(&dir);
+    let crd_json = serde_json::json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": { "name": "widgets.example.com", "generateName": "Widgets-", "uid": "uid-crd-gn" },
+        "spec": {
+            "group": "example.com",
+            "names": { "plural": "widgets", "singular": "widget", "kind": "Widget", "listKind": "WidgetList" },
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "schema": { "openAPIV3Schema": { "type": "object", "properties": {
+                    "spec": { "type": "object", "properties": { "color": { "type": "string" } } }
+                }}}
+            }]
+        },
+        "status": { "storedVersions": ["v1"] }
+    });
+    let mut warnings = Vec::new();
+    let crd: CustomResourceDefinition = rk_wire::decode_json(
+        &serde_json::to_vec(&crd_json).unwrap(),
+        &storage_opts(),
+        &mut warnings,
+    )
+    .unwrap();
+    put(
+        &store,
+        "/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com",
+        pb(crd),
+    );
+    let cr_json = serde_json::json!({
+        "apiVersion": "example.com/v1", "kind": "Widget",
+        "metadata": { "name": "w1", "namespace": "default", "uid": "uid-cr-gn" },
+        "spec": { "color": "blue" }
+    });
+    put(
+        &store,
+        "/registry/crds/example.com/widgets/default/w1",
+        serde_json::to_vec(&cr_json).unwrap(),
+    );
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "unrelated".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-cm-unrelated".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..ConfigMap::default()
+    };
+    put(&store, "/registry/configmaps/default/unrelated", pb(cm));
+    store.shutdown();
+
+    let rksnap = root.join("crd.rksnap");
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+    for (tag, extra) in [("strict", None), ("skip", Some("--skip-rejects"))] {
+        let out = root.join(format!("{tag}.db"));
+        let mut args = vec![
+            "migrate",
+            "export-snapshot",
+            "--fence-rev",
+            "1",
+            s(&rksnap),
+            "--out",
+            s(&out),
+            "--target-provider",
+            "identity",
+            "-o",
+            "json",
+        ];
+        args.extend(extra);
+        let exp = cli(&args);
+        assert_eq!(
+            exp.code, 6,
+            "{tag}: stdout={} stderr={}",
+            exp.stdout, exp.stderr
+        );
+        assert!(exp.stdout.contains("mandatory"), "{tag}: {}", exp.stdout);
+        assert!(fs::symlink_metadata(&out).is_err(), "{tag}: no snapshot");
+        assert!(
+            fs::symlink_metadata(out.with_extension("db.manifest.json")).is_err(),
+            "{tag}: no manifest"
+        );
+        let mut d = out.as_os_str().to_owned();
+        d.push(".d");
+        assert!(
+            !std::path::Path::new(&d).exists(),
+            "{tag}: no generation dir"
+        );
+    }
+}
+
+/// A valid v1 CRD `widgets.example.com` as JSON text, `scope` written `scope`
+/// and `extra` members added to its metadata.
+fn widgets_crd_text(scope: &str, extra: &str) -> String {
+    format!(
+        r#"{{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{{"name":"widgets.example.com","uid":"uid-crd-dup"{extra}}},"spec":{{"group":"example.com","names":{{"plural":"widgets","singular":"widget","kind":"Widget","listKind":"WidgetList"}},{scope},"versions":[{{"name":"v1","served":true,"storage":true,"schema":{{"openAPIV3Schema":{{"type":"object"}}}}}}]}},"status":{{"storedVersions":["v1"]}}}}"#
+    )
+}
+
+/// F-329 A2-R7-3: a store holding the CRD value `crd` next to an unrelated
+/// ConfigMap exports to nothing: with or without `--skip-rejects`, exit 6 for a
+/// mandatory reject (its reason is checked by the export planner's unit tests;
+/// the CLI's JSON error names only the count).
+fn assert_export_refuses_crd(label: &str, crd: Vec<u8>) {
+    let root = test_dir(label);
+    let dir = root.join("src-store");
+    let store = open(&dir);
+    put(
+        &store,
+        "/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com",
+        crd,
+    );
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "unrelated".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-cm-dup".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..ConfigMap::default()
+    };
+    put(&store, "/registry/configmaps/default/unrelated", pb(cm));
+    store.shutdown();
+    let rksnap = root.join("crd.rksnap");
+    let mut save = vec!["ctl", "snapshot", "save", s(&rksnap), "--data-dir", s(&dir)];
+    save.extend(SAVE_FLAGS);
+    let save = cli(&save);
+    assert_eq!(save.code, 0, "{label}: save stderr={}", save.stderr);
+    for (tag, extra) in [("strict", None), ("skip", Some("--skip-rejects"))] {
+        let out = root.join(format!("{tag}.db"));
+        let mut args = vec!["migrate", "export-snapshot", "--fence-rev", "1", s(&rksnap)];
+        args.extend([
+            "--out",
+            s(&out),
+            "--target-provider",
+            "identity",
+            "-o",
+            "json",
+        ]);
+        args.extend(extra);
+        let exp = cli(&args);
+        assert!(
+            exp.code == 6 && exp.stdout.contains("mandatory"),
+            "{label}/{tag}: exited {}: stdout={} stderr={}",
+            exp.code,
+            exp.stdout,
+            exp.stderr
+        );
+        assert!(
+            fs::symlink_metadata(&out).is_err(),
+            "{label}/{tag}: no snapshot"
+        );
+    }
+}
+
+/// F-329 A2-R7-3: a native protobuf CRD whose `managedFields[0].fieldsV1` (raw
+/// JSON, carried verbatim) repeats `f:spec`.
+#[test]
+fn cli_export_refuses_a_protobuf_crd_with_a_repeated_fields_v1_member() {
+    let managed = r#","managedFields":[{"manager":"kubectl","operation":"Update","apiVersion":"apiextensions.k8s.io/v1","time":"2026-01-02T03:04:05Z","fieldsType":"FieldsV1","fieldsV1":{"f:spec":{"f:group":{}},"f:spec":{"f:names":{}}}}]"#;
+    let text = widgets_crd_text(r#""scope":"Namespaced""#, managed);
+    let mut warnings = Vec::new();
+    let crd: CustomResourceDefinition =
+        rk_wire::decode_json(text.as_bytes(), &storage_opts(), &mut warnings).unwrap();
+    let raw = crd.metadata.managed_fields[0]
+        .fields_v1
+        .as_ref()
+        .unwrap()
+        .raw()
+        .to_vec();
+    assert_eq!(raw.windows(8).filter(|w| *w == b"\"f:spec\"").count(), 2);
+    assert_export_refuses_crd("export-crd-dup-fieldsv1", pb(crd));
+}
+
+/// F-329 A2-R7-3: a JSON CRD value with `scope` twice (the typed decode keeps
+/// the last one).
+#[test]
+fn cli_export_refuses_a_json_crd_with_a_repeated_typed_member() {
+    let text = widgets_crd_text(r#""scope":"Namespaced","scope":"Cluster""#, "");
+    assert_export_refuses_crd("export-crd-dup-scope", text.into_bytes());
 }

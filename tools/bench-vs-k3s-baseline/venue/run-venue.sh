@@ -17,6 +17,11 @@
 # Both three-* modes end with the same F-095 idle probe and write three-node-measurement.json.
 # nspawn-setup.sh builds the 3-node venue: the two-node conformance venue plus a third node and a /dev/kmsg
 # bind, keeping the cpu-delegation, /proc/sys, apt-timer and mirror fixes; it fails closed with VENUE_BROKEN.
+# Disk (rc17 bench tail): before bring-up every mode writes disk-facts.json (venue.py disk-facts: mount, backing
+# disk, queue settings, lsblk, a python write+fdatasync baseline and, when installable, fio's etcd-style check)
+# for the directory holding the node data, so a storage-latency gap can be told apart from the runner's disk.
+# A three-* run stops its nspawn nodes when it ends (after the logs are collected), so a second run on the same
+# host (the GitHub-runner pair job: three-k3s then three-rustkube on ONE runner) starts from an idle venue.
 #
 # Identical on both systems, on every node at once after a warm-up:
 #   measure.py --target <k3s|rustkube> --kubeconfig <node admin kc> --kubectl-bin <pinned kubectl 1.37>
@@ -77,6 +82,7 @@ finish() {
   [ -s "$OUT/RESULT" ] || echo "FAIL exit=$rc" >"$OUT/RESULT"
   [ -n "${WL_PID:-}" ] && kill -TERM "$WL_PID" 2>/dev/null
   collect_logs
+  if three; then for m in "${NODES[@]}"; do machinectl terminate "$m" 2>/dev/null; done; fi
   cp /var/tmp/rkvenue.log "$OUT/run.log" 2>/dev/null
   tar -C /var/tmp -czf /var/tmp/rkvenue-result.tgz rkvenue-out && chmod 0644 /var/tmp/rkvenue-result.tgz
   echo "$rc" >/var/tmp/rkvenue.rc
@@ -122,6 +128,12 @@ esac
 # Real per-task nr_wakeups for measure.py AND the idle probe, identically on both systems.
 sysctl -qw kernel.sched_schedstats=1 && [ "$(cat /proc/sys/kernel/sched_schedstats)" = 1 ] || fail "cannot enable kernel.sched_schedstats"
 run venue facts --mode "$MODE" --vm-type "$VM_TYPE" --measure-py "$MEASURE" --tools-commit "$TOOLS_COMMIT" --out "$OUT/venue-facts.json"
+# Disk under the node data + fsync baseline, identical for both systems, on an idle venue (before bring-up).
+FIO=$(command -v fio || true)
+if [ -z "$FIO" ]; then apt-get install -y -q fio >>"$OUT/logs/fio-install.log" 2>&1 || true; FIO=$(command -v fio || true); fi
+if three; then DISK_DIR=/var/lib/machines; else DISK_DIR=/var/lib; fi
+mkdir -p "$DISK_DIR"
+run venue disk-facts --dir "$DISK_DIR" ${FIO:+--fio "$FIO"} --out "$OUT/disk-facts.json" || fail "disk facts / fsync baseline failed"
 run venue fetch kubectl --dest "$W/kubectl" || fail "pinned kubectl download/sha256 failed"
 if [ "$TARGET" = k3s ]; then
   run venue k3s-fetch --version "$K3S_VERSION" --dest "$W/k3s" --out "$OUT/k3s-verify.json" || fail "K3s $K3S_VERSION download / sha256 verification failed"

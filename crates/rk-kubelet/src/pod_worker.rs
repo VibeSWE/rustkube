@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rk_api_core::core_v1 as v1;
@@ -46,6 +46,7 @@ use crate::allocation::{
 use crate::api::{PodObj, ServiceObj, system_time_ns, time_to_system, to_time};
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
+use crate::devices::DeviceRunOptions;
 use crate::dns::{
     read_host_etc_hosts, read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_hosts,
     render_pod_resolv_conf,
@@ -83,6 +84,9 @@ use crate::volumes::{
 
 /// Finished pod UIDs remembered to ignore late informer events.
 pub(crate) const FINISHED_TOMBSTONES: usize = 1024;
+
+/// Event reason of a device-plugin warning (F-300).
+const REASON_DEVICE_PLUGIN: &str = "DevicePluginWarning";
 
 /// Longest a pod whose termination message falls back to a container log
 /// (`FallbackToLogsOnError`) holds back publishing its terminal phase while
@@ -175,6 +179,11 @@ const PULL_FAILURE_RESYNC: Duration = Duration::from_secs(1);
 /// Re-sync delay while a container is in the indeterminate
 /// [`ContainerRunState::Unknown`] state (stopped, waiting for a definite one).
 const UNKNOWN_STATE_RESYNC: Duration = Duration::from_secs(2);
+/// F-303: attempts to read an adopted `Localhost` container's `AppArmor`
+/// label before it counts as unverifiable (and is stopped).
+const CONFINEMENT_TRIES: u8 = 3;
+/// F-303: delay between those attempts.
+const CONFINEMENT_RETRY: Duration = Duration::from_secs(1);
 
 /// First retry of a pod whose sandbox, volumes, network or container
 /// config are not ready yet (a ConfigMap / Secret / token / runtime still
@@ -260,6 +269,23 @@ pub(crate) struct Incarnations {
     pub(crate) previous: Option<ContainerInfo>,
 }
 
+/// The `FailedMount` event text, as upstream `VolumeToMount.GenerateError`
+/// renders it ("<prefix> for volume %q : <cause>", the event's simple
+/// message): a volume error (`volume "<name>": <cause>`, see
+/// `volumes::plan_volumes`) names the volume, so node e2e's wait for
+/// "MountVolume.SetUp failed for volume" sees it; an error tied to no one
+/// volume keeps `<prefix>: <detail>`.
+pub(crate) fn mount_failed_message(prefix: &str, detail: &str) -> String {
+    let scoped = detail
+        .strip_prefix("volume \"")
+        .and_then(|rest| rest.split_once("\": "))
+        .filter(|(name, _)| !name.is_empty() && !name.contains(['"', '\\']));
+    match scoped {
+        Some((name, cause)) => format!("{prefix} for volume \"{name}\" : {cause}"),
+        None => format!("{prefix}: {detail}"),
+    }
+}
+
 /// Groups runtime containers by name (newest attempt first); returns the
 /// groups and the ids of older incarnations to garbage-collect.
 pub(crate) fn group_containers(
@@ -306,16 +332,54 @@ pub(crate) fn truncate_pod_hostname(raw: &str) -> String {
     }
 }
 
-/// Computes the sandbox UTS hostname for `pod` (`spec.hostname` if set,
-/// otherwise `metadata.name`, truncated to an RFC 1123 label <= 63 bytes).
+/// Computes the pod hostname (upstream `GeneratePodHostNameAndDomain`):
+/// `spec.hostnameOverride` if set (GA in v1.37; the pod then has no
+/// domain), else `spec.hostname`, else `metadata.name`, truncated to
+/// <= 63 bytes.
 #[must_use]
 pub(crate) fn pod_hostname(pod: &v1::Pod) -> String {
-    let raw = if pod.spec.hostname.is_empty() {
-        pod.metadata.name.as_str()
-    } else {
-        pod.spec.hostname.as_str()
+    let raw = match pod.spec.hostname_override.as_deref() {
+        Some(o) => o,
+        None if pod.spec.hostname.is_empty() => pod.metadata.name.as_str(),
+        None => pod.spec.hostname.as_str(),
     };
     truncate_pod_hostname(raw)
+}
+
+/// Longest FQDN the kernel `nodename` field holds (upstream
+/// `GetNodenameForKernel`: 64 bytes).
+pub(crate) const MAX_POD_FQDN_LEN: usize = 64;
+
+/// The sandbox UTS hostname (upstream `generatePodSandboxConfig`:
+/// `GeneratePodHostNameAndDomain` then `GetNodenameForKernel`): the pod's
+/// FQDN `<hostname>.<subdomain>.<ns>.svc.<clusterDomain>` when
+/// `setHostnameAsFQDN: true` and the pod has a domain (a `subdomain` and
+/// no `hostnameOverride`), else [`pod_hostname`]. An FQDN over
+/// [`MAX_POD_FQDN_LEN`] bytes is upstream's error, which the caller reports
+/// as `FailedCreatePodSandBox` while the pod stays `Pending`.
+pub(crate) fn pod_kernel_hostname(
+    pod: &v1::Pod,
+    cluster_domain: &str,
+) -> std::result::Result<String, String> {
+    let hostname = pod_hostname(pod);
+    let has_domain = pod.spec.hostname_override.is_none() && !pod.spec.subdomain.is_empty();
+    if !has_domain || pod.spec.set_hostname_as_fqdn != Some(true) {
+        return Ok(hostname);
+    }
+    let fqdn = format!(
+        "{hostname}.{}.{}.svc.{}",
+        pod.spec.subdomain,
+        pod.metadata.namespace,
+        cluster_domain.trim().trim_end_matches('.')
+    );
+    if fqdn.len() > MAX_POD_FQDN_LEN {
+        return Err(format!(
+            "failed to construct FQDN from pod hostname and cluster domain, FQDN {fqdn} is too \
+             long ({MAX_POD_FQDN_LEN} characters is the max, {} characters requested)",
+            fqdn.len()
+        ));
+    }
+    Ok(fqdn)
 }
 
 /// Go-style duration (`10s`, `1m20s`, `5m0s`) used in back-off messages.
@@ -590,13 +654,75 @@ impl<E: KubeletEnv> Drop for VolumeCachePodGuard<E> {
     }
 }
 
+/// F-312: a container whose create or start the runtime refused is not
+/// tried again before `at`. The runtime events of that attempt (create,
+/// remove) wake the worker at once, so pacing by the wake-up delay alone
+/// retried it in a tight loop; every sync now waits the gate out.
+#[derive(Clone, Copy, Debug)]
+struct RetryGate {
+    at: Instant,
+    /// Report a failed start as `CrashLoopBackOff` during the delay.
+    report_backoff: bool,
+    /// The `BackOff` event of this gate was recorded.
+    reported: bool,
+}
+
+/// F-349: the `preStop` hooks this worker already dispatched, by runtime
+/// container ID, shared by every graceful kill of the worker: the
+/// termination's attempts (retries after a failed inventory or stop,
+/// replacements for a shorter grace), image / probe restarts,
+/// restart-required resizes and stale-sandbox teardown. A hook is claimed
+/// atomically (`compare_exchange`) right before it is dispatched, so it runs
+/// at most once per container incarnation, also against a dropped attempt's
+/// task still being polled and across a failed restart stop handed over to
+/// the termination. A new container ID gets its own hook; entries of
+/// incarnations a successful listing no longer shows are pruned
+/// ([`Self::retain`]).
+#[derive(Debug, Default)]
+struct KillMarks(std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>);
+
+/// Upper bound of a kill grace measured on the monotonic clock (a larger
+/// API grace waits the same, practically forever, and `Instant` arithmetic
+/// cannot overflow). F-332 owns the grace arithmetic's overflow handling.
+const MAX_KILL_GRACE: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+
+impl KillMarks {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<AtomicBool>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Claims the `preStop` hook of `id`: `true` once per incarnation.
+    fn claim_hook(&self, id: &str) -> bool {
+        let claimed = Arc::clone(self.lock().entry(id.to_owned()).or_default());
+        claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Forgets every incarnation a successful listing (`live`) no longer
+    /// shows: it is gone and cannot run a hook again.
+    fn retain(&self, live: &[ContainerInfo]) {
+        self.lock().retain(|id, _| live.iter().any(|c| c.id == *id));
+    }
+}
 #[derive(Debug, Default)]
 struct PodState {
+    /// F-304: admission is deferred until the pods admitted before a kubelet
+    /// restart are reconciled ([`AdmitError::Deferred`]); the event is
+    /// recorded once per deferral.
+    admit_deferred: bool,
     /// Last `compute_pod_status` result of [`Worker::write_status`], reused
     /// while the pod object and the status input are unchanged.
     status_memo: PodStatusMemo,
     start_time: Option<Time>,
-    sandbox_ready: bool,
+    sandbox_ready_since: Option<Instant>,
+    /// Delay for the next loss of a ready sandbox. Independent of setup
+    /// retries, which reset as soon as creation succeeds.
+    sandbox_loss_delay: Duration,
+    /// Applies only to creation. A failed cleanup must still retry promptly.
+    sandbox_recreate_at: Option<Instant>,
     sandbox_attempted: bool,
     sandbox_retry_at: Option<Instant>,
     /// Consecutive "not ready yet" retries ([`not_ready_retry_delay`]):
@@ -649,6 +775,9 @@ struct PodState {
     unconfirmed_starts: HashMap<String, UnconfirmedStart>,
     reported_backoff: HashSet<String>,
     pull_failed_at: HashMap<String, Instant>,
+    /// F-312: containers whose last create or start the runtime refused,
+    /// by name ([`RetryGate`]).
+    container_retry: HashMap<String, RetryGate>,
     initialized: bool,
     adopted: bool,
     failed: Option<(String, String)>,
@@ -688,6 +817,15 @@ struct PodState {
     probe_killed: HashSet<String>,
     /// Containers killed because their spec changed (restarted regardless of policy).
     spec_changed: HashSet<String>,
+    /// F-303: adopted running containers whose requested `Localhost`
+    /// `AppArmor` confinement is not verified yet (no probes until it is).
+    confinement_pending: HashSet<String>,
+    /// F-303: adopted running containers that are not (provably) confined
+    /// as requested, with why: killed and replaced through a confined create.
+    confinement_failed: HashMap<String, String>,
+    /// F-303: failed attempts to read a pending container's confinement
+    /// (it is stopped after [`CONFINEMENT_TRIES`]).
+    confinement_tries: HashMap<String, u8>,
     /// Image each running container id was created from.
     started_image: HashMap<String, String>,
     /// Resources this pod was admitted with (upstream "allocated"): what
@@ -699,6 +837,23 @@ struct PodState {
     resize_in_progress: Option<v1::PodCondition>,
     /// The eviction manager evicted this pod.
     evicted: Option<EvictionRequest>,
+    /// Terminated for a graceful node shutdown or a drain, with this grace.
+    node_shutdown_grace: Option<(Duration, crate::node_shutdown::LeaveMode)>,
+    /// The smallest node-shutdown / drain grace requested for this pod
+    /// (also for an evicted pod, whose outcome stays the eviction).
+    shutdown_grace: Option<Duration>,
+    /// F-349: `preStop` hooks dispatched by any graceful kill of this
+    /// worker, per container ID.
+    kill_marks: Arc<KillMarks>,
+    /// F-349: the effective grace of the kill attempt in flight or last
+    /// failed (`None` once a kill succeeded). A strictly shorter one
+    /// interrupts the inventory back-off for one prompt attempt.
+    kill_pending: Option<Duration>,
+    /// F-349: a node-shutdown / drain kill request was consumed since the
+    /// current kill attempt was dispatched: a failed kill gets one prompt
+    /// retry even when its effective grace is unchanged (upstream queues
+    /// the new kill, `pod_workers.go:988-1003,1240-1248,1550-1565`).
+    kill_requested: bool,
     /// Ephemeral container name → container id whose pid namespace it joins.
     pid_targets: HashMap<String, String>,
     /// Ephemeral containers already warned about an unsupported target.
@@ -985,17 +1140,92 @@ impl<E: KubeletEnv> Worker<E> {
     /// `Failed` with the rejection reason (upstream `rejectPod`). A transient
     /// checkpoint persistence failure leaves `alloc = None` so the sync loop
     /// retries admission without acknowledging uncheckpointed state.
+    /// Resource fit, then upstream `appArmorAdmitHandler` (F-286). A pod
+    /// that fits but fails `AppArmor` admission never counts against other
+    /// pods: its allocation is deactivated here.
+    fn admit_fit_and_apparmor(&self) -> std::result::Result<PodAlloc, AdmitError> {
+        let alloc = self
+            .sh
+            .alloc
+            .add_pod_with_devices(&self.api_pod, self.sh.devices.as_ref())?;
+        match crate::apparmor::admit(&self.api_pod, self.sh.apparmor_host) {
+            Ok(()) => Ok(alloc),
+            Err((reason, message)) => {
+                self.sh.alloc.deactivate(&self.uid);
+                Err(AdmitError::Rejected(crate::allocation::Rejection {
+                    reason,
+                    message,
+                }))
+            }
+        }
+    }
+
+    /// Upstream device-manager admit handler (F-300), after the fit: a pod
+    /// whose plugin devices cannot be allocated never counts against other
+    /// pods. The allocation is checkpointed before this returns `Ok`.
+    async fn admit_resources(&self) -> std::result::Result<PodAlloc, AdmitError> {
+        let Some(dm) = &self.sh.devices else {
+            return self.admit_fit_and_apparmor();
+        };
+        let admission = dm.begin_admission(&self.api_pod).await;
+        let alloc = self.admit_fit_and_apparmor()?;
+        let unknown = dm.unknown_requests(&self.api_pod);
+        if !unknown.is_empty() {
+            let node = Box::pin(self.sh.deps.client.get_typed::<crate::api::NodeObj>(
+                &self.sh.ctx,
+                NamespaceScope::Cluster,
+                &self.sh.config.node_name,
+                &GetOptions::default(),
+            ))
+            .await
+            .map_err(|e| AdmitError::Persist(format!("read node device capacity: {e}")))?;
+            if let Some(name) = unknown.into_iter().find(|name| {
+                node.0
+                    .status
+                    .allocatable
+                    .as_ref()
+                    .and_then(|m| m.get(*name))
+                    .is_some_and(|q| q.as_milli_i64() == Some(0))
+            }) {
+                self.sh.alloc.deactivate(&self.uid);
+                return Err(AdmitError::Rejected(crate::allocation::Rejection {
+                    reason: crate::devices::REASON_UNEXPECTED_ADMISSION.to_owned(),
+                    message: format!("node reports no allocatable {name}"),
+                }));
+            }
+        }
+        match Box::pin(admission.allocate()).await {
+            Ok(()) => Ok(alloc),
+            Err(crate::devices::DeviceAdmitError::Rejected(reason, message)) => {
+                self.sh.alloc.deactivate(&self.uid);
+                Err(AdmitError::Rejected(crate::allocation::Rejection {
+                    reason,
+                    message,
+                }))
+            }
+            Err(crate::devices::DeviceAdmitError::Persist(msg)) => Err(AdmitError::Persist(msg)),
+        }
+    }
+
     async fn admit(&mut self) {
         if self.should_terminate() {
             return;
         }
-        let verdict = match self
-            .sh
-            .eviction
-            .admit_with_source(&self.api_pod, self.source)
-        {
-            Ok(()) => self.sh.alloc.add_pod(&self.api_pod),
-            Err(r) => Err(AdmitError::Rejected(r)),
+        let verdict = if self.sh.node_shutdown.is_active() {
+            // Upstream `nodeshutdown` admit handler.
+            Err(AdmitError::Rejected(crate::allocation::Rejection {
+                reason: crate::node_shutdown::ADMIT_REASON.to_owned(),
+                message: self.sh.node_shutdown.admit_message().to_owned(),
+            }))
+        } else {
+            match self
+                .sh
+                .eviction
+                .admit_with_source(&self.api_pod, self.source)
+            {
+                Ok(()) => Box::pin(self.admit_resources()).await,
+                Err(r) => Err(AdmitError::Rejected(r)),
+            }
         };
         match verdict {
             Ok(alloc) => {
@@ -1007,6 +1237,17 @@ impl<E: KubeletEnv> Worker<E> {
                 self.record("", EventType::Warning, &r.reason, &r.message)
                     .await;
                 self.st.failed = Some((r.reason, format!("Pod was rejected: {}", r.message)));
+            }
+            Err(AdmitError::Deferred(r)) => {
+                if !self.st.admit_deferred {
+                    self.st.admit_deferred = true;
+                    let msg = format!(
+                        "admission deferred until the pods admitted before the kubelet restart are reconciled: {}",
+                        r.message
+                    );
+                    self.record("", EventType::Warning, reason::FAILED_SYNC, &msg)
+                        .await;
+                }
             }
             Err(AdmitError::Persist(msg)) => {
                 self.record(
@@ -1042,7 +1283,8 @@ impl<E: KubeletEnv> Worker<E> {
     /// performing destructive teardown, so a kubelet restart mid-teardown
     /// resumes termination rather than restarting the pod.
     async fn check_eviction(&mut self) {
-        if self.st.evicted.is_some() || self.st.terminal {
+        self.check_node_shutdown();
+        if self.st.evicted.is_some() || self.st.terminal || self.st.node_shutdown_grace.is_some() {
             return;
         }
         let Some(req) = self.sh.eviction.peek_request(&self.uid) else {
@@ -1069,6 +1311,174 @@ impl<E: KubeletEnv> Worker<E> {
         .await;
         self.st.failed = Some((crate::eviction::REASON.to_owned(), req.message.clone()));
         self.st.evicted = Some(req);
+    }
+
+    /// Picks up a graceful-node-shutdown termination (upstream
+    /// `nodeshutdown` `killPodFunc`): `Failed` / `Terminated` with a
+    /// `DisruptionTarget`, killed with the group-capped grace. An evicted
+    /// pod keeps its eviction outcome but its kill still takes a shorter
+    /// shutdown grace (upstream `pod_workers.go:1014-1029`), and so does a
+    /// terminal pod still tearing down (native sidecars of a finished Job:
+    /// the shutdown manager only asks workers that have not terminated),
+    /// keeping its result (upstream `nodeshutdown_manager.go:150-163`).
+    fn check_node_shutdown(&mut self) {
+        let Some((grace, mode)) = self.sh.node_shutdown.take_kill(&self.uid) else {
+            return;
+        };
+        self.st.kill_requested = true;
+        self.mark_node_shutdown(grace, mode);
+    }
+
+    /// Records a node-shutdown kill: its grace lowers the kill grace
+    /// ([`Self::kill_grace`]); it becomes this pod's outcome (`Failed` /
+    /// [`crate::node_shutdown::POD_REASON`], `DisruptionTarget`) unless the
+    /// pod was already evicted, shut down or terminal.
+    fn mark_node_shutdown(&mut self, grace: Duration, mode: crate::node_shutdown::LeaveMode) {
+        self.st.shutdown_grace = Some(self.st.shutdown_grace.map_or(grace, |g| g.min(grace)));
+        if self.st.node_shutdown_grace.is_some() || self.st.evicted.is_some() || self.st.terminal {
+            return;
+        }
+        self.st.failed = Some((
+            crate::node_shutdown::POD_REASON.to_owned(),
+            mode.pod_message().to_owned(),
+        ));
+        self.st.node_shutdown_grace = Some((grace, mode));
+    }
+
+    /// F-349: the effective grace of a kill attempt, computed when it is
+    /// dispatched (upstream `calculateEffectiveGracePeriod` /
+    /// `killPodOptions`, `pod_workers.go:1000-1039`): the minimum of the
+    /// present inputs, each kept independently — the latest pod update's
+    /// `deletionGracePeriodSeconds` (else the spec's), the eviction override
+    /// and the node-shutdown override (the group grace capped by the SPEC
+    /// grace, never by a DELETE's, `nodeshutdown_manager.go:150-159`).
+    fn kill_grace(&self) -> Duration {
+        let mut g = pod_grace(&self.pod);
+        if let Some(ev) = &self.st.evicted {
+            g = g.min(ev.grace);
+        }
+        if let Some(s) = self.st.shutdown_grace {
+            g = g.min(s);
+        }
+        g.min(MAX_KILL_GRACE)
+    }
+
+    /// Drains the queued pod update and node-shutdown requests: `true` when
+    /// the effective grace ([`Self::kill_grace`]) is now strictly shorter
+    /// than `current`, whatever time was already spent (upstream compares
+    /// durations, `pod_workers.go:933-939,1009-1039`).
+    fn grace_shortened(&mut self, current: Duration) -> bool {
+        self.refresh();
+        self.check_node_shutdown();
+        self.kill_grace() < current
+    }
+
+    /// F-349: whether a failed kill skips the rest of its back-off for one
+    /// prompt attempt: a node-shutdown / drain request consumed since it
+    /// was dispatched (even with an unchanged effective grace), or an
+    /// effective grace now strictly shorter than its own (upstream queues
+    /// the new kill at once, `pod_workers.go:988-1003,1240-1248,
+    /// 1550-1565`). Each request counts once and the back-off still grows,
+    /// so repeated failures and ordinary wake-ups never spin.
+    fn kill_retry_now(&mut self) -> bool {
+        let Some(g) = self.st.kill_pending else {
+            return false;
+        };
+        std::mem::take(&mut self.st.kill_requested) || self.kill_grace() < g
+    }
+
+    /// One kill attempt of the termination (upstream `SyncTerminatingPod`
+    /// → `killPod`, `kubelet.go:2374-2387`), retried with back-off by
+    /// [`Self::terminate`]. Lists the pod's containers, then, after that
+    /// inventory succeeded, drains the queued pod update and node-shutdown
+    /// requests and dispatches the kill with the effective grace computed
+    /// now ([`Self::kill_grace`]). The pending inventory and the running
+    /// kill record their effective grace; a pod update or shutdown request
+    /// making it strictly shorter drops them and starts a replacement: a
+    /// new inventory, then dispatch with the grace computed then (upstream
+    /// cancels a terminating pod's sync for a shorter grace,
+    /// `pod_workers.go:933-939`).
+    /// A node shutdown also becomes the outcome of a pod it reaches this way
+    /// (`Failed` / `DisruptionTarget`, applied after termination).
+    ///
+    /// As upstream, every attempt gets the current full effective grace: a
+    /// retry is not charged the time earlier attempts spent. A container's
+    /// `preStop` runs at most once ([`KillMarks`]); its hook, turn-wait and
+    /// stop budget starts when that container's kill task runs ([`Stop`];
+    /// events are queued, never awaited), and the hook's time is deducted
+    /// from its stop grace (`kuberuntime_container.go:889-915`).
+    /// An explicit zero grace runs no hook; every stop still gets at least
+    /// [`defaults::MIN_SIDECAR_GRACE`].
+    async fn kill_attempt(&mut self, host: &str) -> bool {
+        let sh = Arc::clone(&self.sh);
+        let wake = Arc::clone(&self.wake);
+        let marks = Arc::clone(&self.st.kill_marks);
+        let uid = self.uid.clone();
+        let mut updates = true;
+        loop {
+            let mut current = self.kill_grace();
+            self.st.kill_pending = Some(current);
+            self.st.kill_requested = false;
+            let mut listing = Box::pin(sh.deps.runtime.list_containers(Some(&uid)));
+            let list = loop {
+                let notified = wake.notified();
+                tokio::select! {
+                    r = &mut listing => match r {
+                        Ok(list) => break list,
+                        Err(_) => return false,
+                    },
+                    () = notified => {}
+                    r = self.rx.changed(), if updates => updates = r.is_ok(),
+                }
+                if self.grace_shortened(current) {
+                    // The replacement inventory serves the requests
+                    // consumed so far.
+                    current = self.kill_grace();
+                    self.st.kill_pending = Some(current);
+                    self.st.kill_requested = false;
+                    listing = Box::pin(sh.deps.runtime.list_containers(Some(&uid)));
+                }
+            };
+            marks.retain(&list);
+            self.refresh();
+            self.check_node_shutdown();
+            let pod = Arc::clone(&self.pod);
+            let grace = self.kill_grace();
+            self.st.kill_pending = Some(grace);
+            self.st.kill_requested = false;
+            let mode = KillMode::Graceful {
+                grace,
+                hooks: !grace.is_zero(),
+            };
+            let mut kill = Box::pin(kill_listed(&sh, &pod, list, mode, host, Some(&marks)));
+            loop {
+                let notified = wake.notified();
+                tokio::select! {
+                    ok = &mut kill => {
+                        if ok {
+                            self.st.kill_pending = None;
+                        }
+                        return ok;
+                    }
+                    () = notified => {}
+                    r = self.rx.changed(), if updates => updates = r.is_ok(),
+                }
+                if self.grace_shortened(grace) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The kubelet-initiated disruption of this pod (eviction or node
+    /// shutdown): its `DisruptionTarget` message and kill grace.
+    fn kubelet_disruption(&self) -> Option<(&str, Duration)> {
+        if let Some(ev) = &self.st.evicted {
+            return Some((ev.message.as_str(), ev.grace));
+        }
+        self.st
+            .node_shutdown_grace
+            .map(|(g, mode)| (mode.pod_message(), g))
     }
 
     fn should_terminate(&self) -> bool {
@@ -1130,14 +1540,33 @@ impl<E: KubeletEnv> Worker<E> {
         // `Succeeded` / `Failed` (or been deleted) while it waited, and the
         // copy taken at spawn time is stale.
         self.refresh();
+        // F-307: a pod admitted before a kubelet restart re-claims its host
+        // ports now, before (or without: a terminal pod is only torn down)
+        // re-admission, so no new pod takes them before its cleanup.
+        self.sh.alloc.reclaim_host_ports(&self.api_pod);
+        // A node-shutdown drain that reached this pod while it was gated
+        // (upstream: an admitted pod, killed by `killPodFunc`) terminates it
+        // as a shutdown kill, not as an admission rejection.
+        self.check_node_shutdown();
         if !self.should_terminate() {
-            let rejected = admit_pod(&self.pod)
-                .map_err(|(why, msg)| (why, msg.to_owned()))
-                .and_then(|()| {
-                    // Upstream `sysctl.patternAllowlist` admit handler.
-                    crate::sysctl::admit(&self.pod, &self.sh.config.allowed_unsafe_sysctls)
-                        .map_err(|msg| (crate::sysctl::FORBIDDEN_REASON, msg))
-                });
+            // Upstream `nodeshutdown` admit handler → `rejectPod`: a pod that
+            // arrives while the node shuts down is reported `Failed` /
+            // `NodeShutdown` straight away. It never started, so nothing
+            // waits for the runtime (busy stopping the drained pods) before
+            // its status is written.
+            let first = if self.sh.node_shutdown.is_active() {
+                Err((
+                    crate::node_shutdown::ADMIT_REASON,
+                    self.sh.node_shutdown.admit_message().to_owned(),
+                ))
+            } else {
+                admit_pod(&self.pod).map_err(|(why, msg)| (why, msg.to_owned()))
+            };
+            let rejected = first.and_then(|()| {
+                // Upstream `sysctl.patternAllowlist` admit handler.
+                crate::sysctl::admit(&self.pod, &self.sh.config.allowed_unsafe_sysctls)
+                    .map_err(|msg| (crate::sysctl::FORBIDDEN_REASON, msg))
+            });
             if let Err((why, msg)) = rejected {
                 Box::pin(self.handle_os_rejection(why, &msg)).await;
                 return;
@@ -1411,8 +1840,13 @@ impl<E: KubeletEnv> Worker<E> {
         Some(limit.saturating_sub(elapsed))
     }
 
-    /// Retries deferred admission (after a transient checkpoint write failure).
-    /// Returns `Ok(Some(Outcome::Terminate))` if rejected, `Ok(None)` once admitted.
+    /// Retries deferred admission (after a transient checkpoint write failure,
+    /// or while restart reconciliation defers it, F-304).
+    /// Returns `Ok(Some(Outcome::Terminate))` if rejected, `Ok(None)` once
+    /// admitted, and `Ok(Some(Outcome::Continue))` with a retry in
+    /// [`SYNC_ERROR_RESYNC`] while still pending. F-307: pending is not a
+    /// sync error; [`Self::admit`] already reported why (once per deferral,
+    /// or per failed checkpoint write), so no generic `FailedSync` follows.
     async fn ensure_admitted(&mut self) -> Result<Option<Outcome>> {
         if self.st.alloc.is_some() {
             return Ok(None);
@@ -1422,10 +1856,8 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(Some(Outcome::Terminate));
         }
         if self.st.alloc.is_none() {
-            return Err(err(
-                ErrorKind::Volume,
-                "pod allocation checkpoint pending retry",
-            ));
+            self.st.next_wake = Some(SYNC_ERROR_RESYNC);
+            return Ok(Some(Outcome::Continue));
         }
         Ok(None)
     }
@@ -1469,19 +1901,17 @@ impl<E: KubeletEnv> Worker<E> {
         if let Some(outcome) = self.ensure_admitted().await? {
             return Ok(outcome);
         }
-        if self.st.sandbox_ready {
-            Box::pin(self.reconcile_sandbox()).await?;
+        if let Some(since) = self.st.sandbox_ready_since {
+            Box::pin(self.reconcile_sandbox(since)).await?;
         }
-        if !self.st.sandbox_ready && !Box::pin(self.ensure_sandbox()).await? {
+        if self.st.sandbox_ready_since.is_none() && !Box::pin(self.ensure_sandbox()).await? {
             Box::pin(self.write_status(false)).await?;
             return Ok(Outcome::Continue);
         }
         Box::pin(self.maybe_refresh_volumes()).await;
         let mut groups = self.containers().await?;
         self.st.containers_mutated = false;
-        if !self.st.adopted {
-            self.adopt(&groups);
-        }
+        Box::pin(self.adopt_and_verify(&groups)).await;
         self.confirm_lost_starts(&groups);
         let resize = Box::pin(self.sync_resize(&groups)).await;
         if let Some(reason) = resize.initial_pod_cgroup_error {
@@ -1523,7 +1953,7 @@ impl<E: KubeletEnv> Worker<E> {
         self.finish_completed_resize().await;
         let observed = (!self.st.containers_mutated).then_some(&groups);
         let status = Box::pin(self.write_status_with_groups(false, observed)).await?;
-        self.st.steady_running = self.st.sandbox_ready
+        self.st.steady_running = self.st.sandbox_ready_since.is_some()
             && self.pod.spec.active_deadline_seconds.is_none()
             && status.phase == "Running"
             && self.st.waiting.is_empty()
@@ -1685,7 +2115,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// `FailedCreatePodSandBox` and torn down (CNI `DEL` before
     /// `remove_sandbox`) before any container (re)start; the regular path then
     /// recreates it with the right handler.
-    async fn reconcile_sandbox(&mut self) -> Result<()> {
+    async fn reconcile_sandbox(&mut self, ready_since: Instant) -> Result<()> {
         let observed = self.observe_sandbox().await?;
         let userns_missing = self.pod.spec.host_users == Some(false)
             && observed
@@ -1749,8 +2179,31 @@ impl<E: KubeletEnv> Worker<E> {
         } else {
             KillMode::graceful(&self.pod)
         };
+        let lost = observed.as_ref().is_none_or(|s| !s.ready);
+        let uptime = ready_since.elapsed();
         self.invalidate_sandbox_with(mode, observed_hn).await;
+        if lost {
+            self.back_off_sandbox_loss(uptime);
+        }
         Ok(())
+    }
+
+    /// Recover from an isolated runtime restart immediately. If each new
+    /// sandbox dies shortly after creation, its own runtime events can wake
+    /// the worker continuously. Keep a deadline across those notifications,
+    /// even when the app started successfully in between losses.
+    fn back_off_sandbox_loss(&mut self, uptime: Duration) {
+        let cfg = &self.sh.config;
+        let delay = if uptime >= cfg.backoff_reset {
+            Duration::ZERO
+        } else {
+            self.st.sandbox_loss_delay
+        };
+        self.st.sandbox_loss_delay = delay
+            .saturating_mul(2)
+            .max(cfg.backoff_initial)
+            .min(cfg.backoff_max);
+        self.st.sandbox_recreate_at = (!delay.is_zero()).then(|| Instant::now() + delay);
     }
 
     /// Forgets the sandbox: stops probes of its containers, detaches CNI
@@ -1774,7 +2227,7 @@ impl<E: KubeletEnv> Worker<E> {
         mode: KillMode,
         sandbox_host_network: Option<bool>,
     ) -> bool {
-        self.st.sandbox_ready = false;
+        self.st.sandbox_ready_since = None;
         self.st.pod_ips.clear();
         self.st.initialized = false;
         self.st.init_progress = 0;
@@ -1827,7 +2280,7 @@ impl<E: KubeletEnv> Worker<E> {
         let rt = Arc::clone(&self.sh.deps.runtime);
         let pod = Arc::clone(&self.pod);
         let host = self.probe_host();
-        if !kill_pod(&self.sh, &pod, mode, &host).await {
+        if !kill_pod(&self.sh, &pod, mode, &host, &self.st.kill_marks).await {
             self.record(
                 "",
                 EventType::Warning,
@@ -1907,6 +2360,23 @@ impl<E: KubeletEnv> Worker<E> {
         if pod_has_uncached_dynamic_volumes(&self.pod) {
             return None;
         }
+        // CSI volumes with `CSIDriver.spec.requiresRepublish: true` must run
+        // periodic `refresh_volumes()` so `NodePublishVolume` is re-invoked.
+        if self.st.sources.as_ref().is_some_and(|s| {
+            s.claims.values().any(|c| {
+                matches!(
+                    c,
+                    crate::volumes::ClaimSource::Csi(csi) if csi.requires_republish
+                )
+            }) || s.inline_csi.values().any(|c| {
+                matches!(
+                    c,
+                    crate::volumes::InlineCsiSource::Ready(csi) if csi.requires_republish
+                )
+            })
+        }) {
+            return None;
+        }
         let has_downward = pod_has_downward_api_volumes(&self.pod);
         Some(VolumeRefreshStamp {
             source_revs,
@@ -1963,7 +2433,7 @@ impl<E: KubeletEnv> Worker<E> {
                             let d = next_token_retry(self.st.token_retry.map(|(_, d)| d));
                             self.st.token_retry = Some((now + d, d));
                         }
-                        let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                        let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
                         self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
                             .await;
                     }
@@ -2060,14 +2530,86 @@ impl<E: KubeletEnv> Worker<E> {
         self.set_wake(d);
     }
 
-    /// A container could not be configured, created or started yet
-    /// (`CreateContainerConfigError` / `CreateContainerError` /
-    /// `RunContainerError`): retried on the short not-ready back-off instead
-    /// of waiting for the `POD_RESYNC`; once the fast retries are spent the
-    /// pod resync paces it as before.
+    /// A container could not be configured yet (`CreateContainerConfigError`:
+    /// a ConfigMap / Secret / token still settling, no runtime call made):
+    /// retried on the short not-ready back-off instead of waiting for the
+    /// `POD_RESYNC`; once the fast retries are spent the pod resync paces it.
     fn retry_container(&mut self) {
         if let Some(d) = self.next_not_ready_delay() {
             self.set_wake(d);
+        }
+    }
+
+    /// F-312: the runtime refused to create or start `c`. Retry after its
+    /// CrashLoopBackOff delay (upstream: `10 s`, doubling, `5 min` cap,
+    /// reset after `10 min` without a failure), never sooner.
+    fn gate_container(&mut self, c: &v1::Container, report_backoff: bool) {
+        let now = Instant::now();
+        let d = self.sh.backoff.next(&backoff_key(&self.uid, &c.name), now);
+        self.st.container_retry.insert(
+            c.name.clone(),
+            RetryGate {
+                at: now + d,
+                report_backoff,
+                reported: false,
+            },
+        );
+        self.set_wake(d);
+    }
+
+    /// F-312: `true` while `c` waits out a [`RetryGate`] (the wake-up is
+    /// re-armed for its end). A refused start is reported as upstream's
+    /// `CrashLoopBackOff` (and one `BackOff` event); a refused create or device bind keeps
+    /// its `CreateContainerError`.
+    async fn retry_gated(&mut self, c: &v1::Container, init: bool) -> bool {
+        let Some(gate) = self.st.container_retry.get_mut(&c.name) else {
+            return false;
+        };
+        let rem = gate.at.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            self.st.container_retry.remove(&c.name);
+            return false;
+        }
+        if gate.report_backoff {
+            let first = !core::mem::replace(&mut gate.reported, true);
+            let delay = self
+                .sh
+                .backoff
+                .delay(&backoff_key(&self.uid, &c.name))
+                .unwrap_or(rem);
+            self.report_backoff(c, init, delay, first).await;
+        }
+        self.set_wake(rem);
+        true
+    }
+
+    async fn report_backoff(
+        &mut self,
+        c: &v1::Container,
+        init: bool,
+        delay: Duration,
+        first: bool,
+    ) {
+        let m = &self.pod.metadata;
+        let msg = format!(
+            "back-off {} restarting failed container={} pod={}_{}({})",
+            go_duration(delay),
+            c.name,
+            m.name,
+            m.namespace,
+            self.uid
+        );
+        self.set_waiting(c, "CrashLoopBackOff", msg);
+        if first {
+            let m = &self.pod.metadata;
+            let ev = format!(
+                "Back-off restarting failed container {} in pod {}_{}({})",
+                c.name, m.name, m.namespace, self.uid
+            );
+            let fp =
+                ephemeral_field_path(&self.pod, &c.name).unwrap_or_else(|| field_path(c, init));
+            self.record(&fp, EventType::Warning, reason::BACKOFF, &ev)
+                .await;
         }
     }
 
@@ -2111,7 +2653,7 @@ impl<E: KubeletEnv> Worker<E> {
                     }
                     self.st.sources = Some(Arc::new(next));
                 }
-                let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
                 self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
                     .await;
                 self.retry_sandbox();
@@ -2167,7 +2709,7 @@ impl<E: KubeletEnv> Worker<E> {
                 Ok(Box::pin(self.expand_on_mount()).await)
             }
             Err(e) => {
-                let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
                 self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
                     .await;
                 self.retry_sandbox();
@@ -2190,9 +2732,9 @@ impl<E: KubeletEnv> Worker<E> {
                 true
             }
             Err(e) => {
-                let msg = format!(
-                    "MountVolume.Setup failed while expanding volume: {}",
-                    e.detail()
+                let msg = mount_failed_message(
+                    "MountVolume.Setup failed while expanding volume",
+                    e.detail(),
                 );
                 self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
                     .await;
@@ -2359,7 +2901,7 @@ impl<E: KubeletEnv> Worker<E> {
                 Ok(r) => r,
                 Err(e) => {
                     // Unreadable records: never guess a generation.
-                    let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                    let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
                     self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
                         .await;
                     self.retry_sandbox();
@@ -2402,7 +2944,7 @@ impl<E: KubeletEnv> Worker<E> {
                 }
                 ImageOutcome::Waiting(why, msg) => {
                     let detail =
-                        format!("MountVolume.SetUp failed for volume {name:?}: {why}: {msg}");
+                        format!("MountVolume.SetUp failed for volume {name:?} : {why}: {msg}");
                     self.record("", EventType::Warning, reason::FAILED_MOUNT, &detail)
                         .await;
                     // `ensure_image_ref` already scheduled the retry (pull
@@ -2617,6 +3159,13 @@ impl<E: KubeletEnv> Worker<E> {
                 self.retry_sandbox();
                 return Ok(false);
             }
+            if let Some(at) = self.st.sandbox_recreate_at {
+                let remaining = at.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    self.set_wake(remaining);
+                    return Ok(false);
+                }
+            }
             let Some(user_ns) = self.sandbox_user_ns(&runtime_handler).await else {
                 self.retry_sandbox();
                 return Ok(false);
@@ -2734,7 +3283,8 @@ impl<E: KubeletEnv> Worker<E> {
                 }
             }
         }
-        self.st.sandbox_ready = true;
+        self.st.sandbox_ready_since = Some(Instant::now());
+        self.st.sandbox_recreate_at = None;
         self.st.sandbox_retry_at = None;
         self.st.not_ready_attempts = 0;
         self.sh.backoff.reset(&format!("sandbox/{}/pod", self.uid));
@@ -2845,7 +3395,19 @@ impl<E: KubeletEnv> Worker<E> {
             }
         };
         self.st.runtime_handler = Some(runtime_handler.clone());
-        let cfg = sandbox_config(&self.uid, &pod, runtime_handler);
+        let mut cfg = sandbox_config(&self.uid, &pod, runtime_handler);
+        if !pod.spec.host_network {
+            match pod_kernel_hostname(&pod, &self.sh.config.cluster_domain) {
+                Ok(h) => cfg.hostname = h,
+                Err(e) => {
+                    let msg = format!("Failed to create pod sandbox: {e}");
+                    self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                        .await;
+                    self.retry_sandbox();
+                    return Ok(None);
+                }
+            }
+        }
         let precheck = if !rt.supports_runtime_handler(&cfg.runtime_handler) {
             Err(err(
                 ErrorKind::Unsupported,
@@ -3008,6 +3570,15 @@ impl<E: KubeletEnv> Worker<E> {
                 return false;
             }
         }
+        // F-208: no new pod network while NetworkPolicy enforcement of this
+        // node is unverified (upstream `NetworkNotReady`); retried.
+        if let Some(hold) = self.sh.health.snapshot().pod_network_holds.first() {
+            let msg = format!("network is not ready: {}", hold.message());
+            self.record("", EventType::Warning, reason::NETWORK_NOT_READY, &msg)
+                .await;
+            self.retry_sandbox();
+            return false;
+        }
         let att = self.attachment();
         match net.setup(&att).await {
             Ok(ips) if !ips.ips.is_empty() => {
@@ -3053,6 +3624,7 @@ impl<E: KubeletEnv> Worker<E> {
     async fn containers(&self) -> Result<HashMap<String, Incarnations>> {
         let rt = &self.sh.deps.runtime;
         let list = rt.list_containers(Some(&self.uid)).await?;
+        self.st.kill_marks.retain(&list);
         let (groups, garbage) = group_containers(list);
         for id in garbage {
             let _gc = rt.remove_container(&id).await.is_err();
@@ -3102,6 +3674,13 @@ impl<E: KubeletEnv> Worker<E> {
             };
             if cur.is_running() && ephemeral_field_path(&pod, &cur.name).is_some() {
                 self.st.post_started.insert(cur.id.clone());
+                // F-303: a `kubectl debug` container is checked like any
+                // other kind (it never gets probes either way).
+                if let Ok(crate::runtime::AppArmorProfile::Localhost(_)) =
+                    crate::apparmor::resolve_by_name(&pod, &cur.name)
+                {
+                    self.st.confinement_pending.insert(cur.id.clone());
+                }
                 continue;
             }
             let Some((spec, init)) = find_spec(&pod, &cur.name) else {
@@ -3156,23 +3735,173 @@ impl<E: KubeletEnv> Worker<E> {
                     .image_ids
                     .insert(cur.name.clone(), s.image_id.clone());
             }
-            if self.sh.probes.is_probing(&cur.id) {
+            // F-303: a container that predates the runtime's `Localhost`
+            // support may run unconfined; it is not treated as running (no
+            // probes) until `verify_adopted_confinement` checked it.
+            // Only `Localhost` is checked (F-289 scope): the rest, and a
+            // profile that does not resolve, are adopted as before.
+            if let Ok(crate::runtime::AppArmorProfile::Localhost(_)) =
+                crate::apparmor::resolve(&pod, &cur.name, spec.security_context.as_deref())
+            {
+                self.st.confinement_pending.insert(cur.id.clone());
                 continue;
             }
-            self.sh.probes.start(
-                &self.sh.deps.runtime,
-                spec,
-                ProbeTarget {
-                    pod_uid: self.uid.clone(),
-                    container_id: cur.id.clone(),
-                    container_name: Arc::from(spec.name.as_str()),
-                    host: self.probe_host(),
-                    running_for: Duration::from_nanos(now_ns.saturating_sub(cur.started_ns)),
-                    seed_started: prev.is_some_and(|s| s.started == Some(true)),
-                    seed_ready: prev.is_some_and(|s| s.ready),
-                },
-            );
+            self.start_adopted_probes(cur, spec, prev.copied(), now_ns);
         }
+    }
+
+    /// Resumes probing an adopted running container, seeded from its last
+    /// reported status.
+    fn start_adopted_probes(
+        &self,
+        cur: &ContainerInfo,
+        spec: &v1::Container,
+        prev: Option<&v1::ContainerStatus>,
+        now_ns: u64,
+    ) {
+        if self.sh.probes.is_probing(&cur.id) {
+            return;
+        }
+        self.sh.probes.start(
+            &self.sh.deps.runtime,
+            spec,
+            ProbeTarget {
+                pod_uid: self.uid.clone(),
+                container_id: cur.id.clone(),
+                container_name: Arc::from(spec.name.as_str()),
+                host: self.probe_host(),
+                running_for: Duration::from_nanos(now_ns.saturating_sub(cur.started_ns)),
+                seed_started: prev.is_some_and(|s| s.started == Some(true)),
+                seed_ready: prev.is_some_and(|s| s.ready),
+            },
+        );
+    }
+
+    /// Adopts the runtime's containers once ([`Self::adopt`]), then checks
+    /// the confinement of those still pending ([`Self::verify_adopted_confinement`]).
+    async fn adopt_and_verify(&mut self, groups: &HashMap<String, Incarnations>) {
+        if !self.st.adopted {
+            self.adopt(groups);
+        }
+        Box::pin(self.verify_adopted_confinement(groups)).await;
+    }
+
+    /// F-303: checks each adopted running container that requests a
+    /// `Localhost` `AppArmor` profile against the runtime's report of its
+    /// init process's label, whatever its kind (regular, init, sidecar or
+    /// ephemeral). A verified one resumes probing (an ephemeral one has
+    /// none); a mismatched or unverifiable one is marked for
+    /// [`Self::kill_for_restart`] (fail closed): replaced through a confined
+    /// create, or for an ephemeral container stopped and never replaced.
+    async fn verify_adopted_confinement(&mut self, groups: &HashMap<String, Incarnations>) {
+        if self.st.confinement_pending.is_empty() {
+            return;
+        }
+        let pod = Arc::clone(&self.pod);
+        let now_ns = system_time_ns(self.sh.deps.clock.now());
+        let pending = std::mem::take(&mut self.st.confinement_pending);
+        for inc in groups.values() {
+            let Some(cur) = inc
+                .current
+                .as_ref()
+                .filter(|c| c.is_running() && pending.contains(&c.id))
+            else {
+                continue;
+            };
+            // `None`: an ephemeral container (never probed, never replaced).
+            let found = find_spec(&pod, &cur.name).map(|(spec, init)| (spec.clone(), init));
+            let fp = match &found {
+                Some((spec, init)) => field_path(spec, *init),
+                None => match ephemeral_field_path(&pod, &cur.name) {
+                    Some(fp) => fp,
+                    None => continue,
+                },
+            };
+            let requested = crate::apparmor::resolve_by_name(&pod, &cur.name);
+            let verdict = match &requested {
+                Ok(r) => crate::apparmor::adopt_verdict(&*self.sh.deps.runtime, &cur.id, r).await,
+                Err(why) => crate::apparmor::AdoptVerdict::Stop(why.clone()),
+            };
+            let why = match verdict {
+                crate::apparmor::AdoptVerdict::Keep => {
+                    self.st.confinement_tries.remove(&cur.id);
+                    let Some((spec, _)) = &found else {
+                        continue;
+                    };
+                    let full_id = format!("{}{}", crate::status::CONTAINER_ID_PREFIX, cur.id);
+                    let prev = pod
+                        .status
+                        .init_container_statuses
+                        .iter()
+                        .chain(&pod.status.container_statuses)
+                        .find(|s| s.container_id == full_id);
+                    self.start_adopted_probes(cur, spec, prev, now_ns);
+                    continue;
+                }
+                crate::apparmor::AdoptVerdict::Retry(why) => {
+                    let tries = self.st.confinement_tries.entry(cur.id.clone()).or_default();
+                    *tries = tries.saturating_add(1);
+                    if *tries < CONFINEMENT_TRIES {
+                        self.st.confinement_pending.insert(cur.id.clone());
+                        self.set_wake(CONFINEMENT_RETRY);
+                        continue;
+                    }
+                    why
+                }
+                crate::apparmor::AdoptVerdict::Stop(why) => why,
+            };
+            self.st.confinement_tries.remove(&cur.id);
+            let m = &pod.metadata;
+            crate::apparmor::warn_not_enforced(
+                &format!("{}/{}", m.namespace, m.name),
+                &cur.name,
+                requested
+                    .as_ref()
+                    .unwrap_or(&crate::runtime::AppArmorProfile::Unset),
+                &why,
+            );
+            self.record(
+                &fp,
+                EventType::Warning,
+                reason::APPARMOR_NOT_ENFORCED,
+                &format!(
+                    "Container {} is not confined by its requested AppArmor profile: {why}",
+                    cur.name
+                ),
+            )
+            .await;
+            self.st.confinement_failed.insert(cur.id.clone(), why);
+        }
+    }
+
+    /// F-303: stops an adopted ephemeral container that is not (provably)
+    /// confined by its requested `Localhost` profile. Ephemeral containers
+    /// are one-shot, so it is never replaced ([`Self::sync_ephemeral`]
+    /// skips an exited incarnation).
+    async fn stop_unconfined_ephemeral(&self, pod: &v1::Pod, cur: &ContainerInfo, why: &str) {
+        let msg = format!(
+            "Container {} is not confined by its requested AppArmor profile ({why}), \
+             will not be restarted",
+            cur.name
+        );
+        self.sh.probes.stop(&cur.id);
+        let host = self.probe_host();
+        let _stopped = kill_container(
+            &self.sh,
+            pod,
+            cur,
+            &msg,
+            &host,
+            Kill {
+                stop: Stop::Graceful {
+                    grace: pod_grace(pod),
+                    hooks: false,
+                },
+                ordering: None,
+                marks: Some(&self.st.kill_marks),
+            },
+        )
+        .await;
     }
 
     /// Kills running containers that must be recreated: a failed liveness /
@@ -3185,6 +3914,10 @@ impl<E: KubeletEnv> Worker<E> {
                 continue;
             };
             let Some((spec, _)) = find_spec(&pod, &cur.name) else {
+                if let Some(why) = self.st.confinement_failed.remove(&cur.id) {
+                    self.stop_unconfined_ephemeral(&pod, cur, &why).await;
+                    killed = true;
+                }
                 continue;
             };
             let changed = self
@@ -3192,7 +3925,19 @@ impl<E: KubeletEnv> Worker<E> {
                 .started_image
                 .get(&cur.id)
                 .is_some_and(|img| *img != spec.image);
-            let (grace, msg) = if changed {
+            let (grace, msg) = if let Some(why) = self.st.confinement_failed.remove(&cur.id) {
+                // F-303: replaced through a confined create whatever the
+                // restart policy (an old runtime refuses that create).
+                self.st.spec_changed.insert(cur.id.clone());
+                (
+                    pod_grace(&pod),
+                    format!(
+                        "Container {} is not confined by its requested AppArmor profile ({why}), \
+                         will be replaced",
+                        cur.name
+                    ),
+                )
+            } else if changed {
                 self.st.spec_changed.insert(cur.id.clone());
                 (
                     pod_grace(&pod),
@@ -3227,11 +3972,9 @@ impl<E: KubeletEnv> Worker<E> {
                 &msg,
                 &host,
                 Kill {
-                    stop: Stop::Graceful {
-                        deadline: Instant::now() + grace,
-                        hooks: true,
-                    },
+                    stop: Stop::Graceful { grace, hooks: true },
                     ordering: None,
+                    marks: Some(&self.st.kill_marks),
                 },
             )
             .await;
@@ -3574,10 +4317,11 @@ impl<E: KubeletEnv> Worker<E> {
                 let msg = format!("Container {} resize requires restart", c.name);
                 let how = Kill {
                     stop: Stop::Graceful {
-                        deadline: Instant::now() + pod_grace(pod),
+                        grace: pod_grace(pod),
                         hooks: true,
                     },
                     ordering: None,
+                    marks: Some(&self.st.kill_marks),
                 };
                 let _stopped = kill_container(&self.sh, pod, cur, &msg, &host, how).await;
                 killed = true;
@@ -4013,43 +4757,29 @@ impl<E: KubeletEnv> Worker<E> {
         exited: &ContainerInfo,
         init: bool,
     ) -> Result<bool> {
+        // A refused replacement waits from the failed attempt, even
+        // when the old container exited long before that attempt.
+        if self.retry_gated(c, init).await {
+            return Ok(false);
+        }
         let key = backoff_key(&self.uid, &c.name);
         let since = self.instant_of(exited.exit.as_ref().map_or(0, |e| e.finished_ns));
         let now = Instant::now();
         if let Some(rem) = self.sh.backoff.remaining(&key, since, now) {
             let delay = self.sh.backoff.delay(&key).unwrap_or(rem);
-            let m = &self.pod.metadata;
-            let msg = format!(
-                "back-off {} restarting failed container={} pod={}_{}({})",
-                go_duration(delay),
-                c.name,
-                m.name,
-                m.namespace,
-                self.uid
-            );
-            self.st
-                .waiting
-                .insert(c.name.clone(), ("CrashLoopBackOff".to_owned(), msg));
-            if self.st.reported_backoff.insert(exited.id.clone()) {
-                let ev = format!(
-                    "Back-off restarting failed container {} in pod {}_{}({})",
-                    c.name, m.name, m.namespace, self.uid
-                );
-                self.record(
-                    &field_path(c, init),
-                    EventType::Warning,
-                    reason::BACKOFF,
-                    &ev,
-                )
-                .await;
-            }
+            let first = self.st.reported_backoff.insert(exited.id.clone());
+            self.report_backoff(c, init, delay, first).await;
             self.set_wake(rem);
             return Ok(false);
         }
-        self.sh.backoff.next(&key, now);
         self.sh.probes.stop(&exited.id);
         let next = exited.attempt.saturating_add(1);
         let started = Box::pin(self.start(c, next, init)).await?;
+        // A refused create/start already advanced this same backoff in
+        // gate_container. Count the replacement attempt exactly once.
+        if !self.st.container_retry.contains_key(&c.name) {
+            self.sh.backoff.next(&key, now);
+        }
         // The kill markers (`spec_changed` / `probe_killed`) are only dropped
         // once the replacement container actually **started** (`start`
         // records `started_image` only after `start_container` succeeded):
@@ -4343,6 +5073,7 @@ impl<E: KubeletEnv> Worker<E> {
         sources: &VolumeSources,
     ) -> Result<ContainerConfig> {
         let service = Box::pin(self.service_env()).await?;
+        let devices = Box::pin(self.device_options(c)).await?;
         let termination_log = Box::pin(self.termination_log(c, attempt)).await?;
         let own = termination_log.as_ref().map(|(_, h)| h.clone());
         let mut cfg = self.build_config(
@@ -4353,6 +5084,7 @@ impl<E: KubeletEnv> Worker<E> {
             sources,
             &service,
             termination_log,
+            devices,
         )?;
         // Upstream reads the termination message from the first mount at
         // `terminationMessagePath`: when that is a pod volume (the kubelet's
@@ -4445,6 +5177,57 @@ impl<E: KubeletEnv> Worker<E> {
         Ok(bound)
     }
 
+    /// Upstream `GetDeviceRunContainerOptions` (F-300): the container's
+    /// device-plugin allocations (`PreStartContainer` first where required),
+    /// rebuilt from the checkpoint for every creation. Warnings (CDI names
+    /// ignored) become a pod event once per resource.
+    async fn device_options(&self, c: &v1::Container) -> Result<DeviceRunOptions> {
+        let Some(dm) = &self.sh.devices else {
+            return Ok(DeviceRunOptions::default());
+        };
+        let opts = Box::pin(dm.run_options(&self.pod, c))
+            .await
+            .map_err(|e| err(ErrorKind::Config, format!("container {:?}: {e}", c.name)))?;
+        for w in &opts.warnings {
+            self.record("", EventType::Warning, REASON_DEVICE_PLUGIN, w)
+                .await;
+        }
+        if !opts.devices.is_empty()
+            && self.sh.deps.runtime.device_mappings_support().await != Some(true)
+        {
+            return Err(err(
+                ErrorKind::Unsupported,
+                format!(
+                    "container {:?}: device plugins: the container runtime cannot create device nodes",
+                    c.name
+                ),
+            ));
+        }
+        Ok(opts)
+    }
+
+    /// The pod's kubelet-rendered `/etc/hosts`, unless a mount already
+    /// covers that path.
+    fn etc_hosts_mount(&self, mounts: &[Mount]) -> Option<Mount> {
+        let (host_path, handle) = self.st.etc_hosts.as_ref()?;
+        if mounts.iter().any(|m| m.container_path == "/etc/hosts") {
+            return None;
+        }
+        Some(Mount {
+            host_path: host_path.clone(),
+            root: Some(handle.clone()),
+            sub_path: String::new(),
+            container_path: "/etc/hosts".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            // Rendered by the kubelet into its pod directory.
+            kubelet_managed: true,
+            create_missing_sub_path: false,
+            is_host_path: false,
+            propagation: rk_mount::MountPropagation::None,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_config(
         &self,
@@ -4455,22 +5238,36 @@ impl<E: KubeletEnv> Worker<E> {
         sources: &VolumeSources,
         service: &[(String, String)],
         termination_log: Option<(PathBuf, VolumeHandle)>,
+        devices: DeviceRunOptions,
     ) -> Result<ContainerConfig> {
         let pod = &self.pod;
         // Service env is resolved together with the container env so it is
         // visible to `$(VAR)` expansion while explicit user env wins.
         let env = resolve_env_with_service(pod, c, image, sources, &self.facts(), service)?;
+        // Upstream: the device plugins' envs come first and the container's
+        // win on a clash; command, args and `subPathExpr` see both.
+        let env = crate::devices::with_plugin_env(devices.envs, env);
         let argv = container_argv(c, image, &env)?;
         let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let empty = PodVolumes::default();
         let vols = self.st.volumes.as_ref().unwrap_or(&empty);
-        let mut mounts = container_mounts(
+        // F-287: `recursiveReadOnly: Enabled` only on a handler that binds
+        // read-only mounts recursively (an unknown handler counts as none).
+        let supports_rro = self.st.runtime_handler.as_deref().is_some_and(|h| {
+            self.sh
+                .deps
+                .runtime
+                .supports_recursive_read_only_for_handler(h)
+        });
+        crate::volumes::check_recursive_read_only(c, supports_rro)?;
+        let volumes = container_mounts(
             c,
             vols,
             &forced_read_only(pod),
             pod.spec.host_users == Some(false),
             &|s| expand(s, &lookup),
         )?;
+        let mut mounts = crate::devices::with_plugin_mounts(&devices.mounts, volumes)?;
         if let Some((host_path, handle)) = &self.st.resolv_conf {
             if !mounts
                 .iter()
@@ -4515,23 +5312,7 @@ impl<E: KubeletEnv> Worker<E> {
                 propagation: rk_mount::MountPropagation::None,
             });
         }
-        if let Some((host_path, handle)) = &self.st.etc_hosts {
-            if !mounts.iter().any(|m| m.container_path == "/etc/hosts") {
-                mounts.push(Mount {
-                    host_path: host_path.clone(),
-                    root: Some(handle.clone()),
-                    sub_path: String::new(),
-                    container_path: "/etc/hosts".to_owned(),
-                    read_only: false,
-                    atomic_writer: false,
-                    // Rendered by the kubelet into its pod directory.
-                    kubelet_managed: true,
-                    create_missing_sub_path: false,
-                    is_host_path: false,
-                    propagation: rk_mount::MountPropagation::None,
-                });
-            }
-        }
+        mounts.extend(self.etc_hosts_mount(&mounts));
         Ok(ContainerConfig {
             pod_uid: self.uid.clone(),
             pod_name: pod.metadata.name.clone(),
@@ -4550,8 +5331,10 @@ impl<E: KubeletEnv> Worker<E> {
             },
             env,
             mounts,
+            devices: devices.devices,
             security: {
                 let sec = security_config(pod, c, image)?;
+                self.check_apparmor(c, &sec.apparmor_profile)?;
                 if !self
                     .sh
                     .deps
@@ -4578,6 +5361,41 @@ impl<E: KubeletEnv> Worker<E> {
         })
     }
 
+    /// F-303: a `Localhost` `AppArmor` container is not created on a runtime
+    /// that definitively cannot apply the profile (an adopted older runtime
+    /// would reject or drop the create); the error says why
+    /// ([`localhost_apparmor_gate`]).
+    async fn localhost_apparmor_refusal(
+        &self,
+        c: &v1::Container,
+        cfg: &ContainerConfig,
+    ) -> Option<Error> {
+        let crate::runtime::AppArmorProfile::Localhost(name) = &cfg.security.apparmor_profile
+        else {
+            return None;
+        };
+        let support = self.sh.deps.runtime.localhost_apparmor_support().await;
+        localhost_apparmor_gate(&c.name, name, &support)
+    }
+
+    /// F-286: refuses an `AppArmor` profile the runtime cannot enforce.
+    fn check_apparmor(
+        &self,
+        c: &v1::Container,
+        profile: &crate::runtime::AppArmorProfile,
+    ) -> Result<()> {
+        if !self.sh.deps.runtime.supports_apparmor_profile(profile) {
+            return Err(err(
+                ErrorKind::Unsupported,
+                format!(
+                    "container {:?}: AppArmor profile {profile:?} is not supported by the container runtime",
+                    c.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn set_waiting(&mut self, c: &v1::Container, why: &str, msg: String) {
         self.st
             .waiting
@@ -4589,7 +5407,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// The latest desired state is re-read before create, start and
     /// `postStart`, so a delete arriving during a slow pull aborts startup.
     async fn start(&mut self, c: &v1::Container, attempt: u32, init: bool) -> Result<bool> {
-        if self.aborted() {
+        if self.aborted() || self.retry_gated(c, init).await {
             return Ok(false);
         }
         let ephemeral = ephemeral_field_path(&self.pod, &c.name);
@@ -4638,7 +5456,11 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let rt = Arc::clone(&self.sh.deps.runtime);
         self.st.containers_mutated = true;
-        if let Err(e) = rt.create_container(&cfg).await {
+        let created = match self.localhost_apparmor_refusal(c, &cfg).await {
+            Some(refused) => Err(refused),
+            None => rt.create_container(&cfg).await,
+        };
+        if let Err(e) = created {
             // A runtime pulling with the pod's credential may echo it in
             // its error (Astra R3 P2-3): scrubbed before any Event / status.
             let msg = redact_credentials(e.detail(), cfg.pull_auth.as_ref());
@@ -4660,7 +5482,7 @@ impl<E: KubeletEnv> Worker<E> {
                 "CreateContainerError"
             };
             self.set_waiting(c, why, msg);
-            self.retry_container();
+            self.gate_container(c, false);
             return Ok(false);
         }
         self.record(
@@ -4700,6 +5522,7 @@ impl<E: KubeletEnv> Worker<E> {
         )
         .await;
         self.st.waiting.remove(&c.name);
+        self.st.container_retry.remove(&c.name);
         self.st.not_ready_attempts = 0;
         if self.aborted() {
             // Termination stops it; `postStart` never runs for a deleted pod.
@@ -4714,7 +5537,7 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// `StartContainer` for `cfg`: `Some(true)` when it started (run
     /// `postStart`), `None` when it failed (the event, removal attempt,
-    /// unconfirmed-start record, `RunContainerError` and retry are done).
+    /// unconfirmed-start record, waiting reason and retry are done).
     ///
     /// F-119: a failed `StartContainer` may only have lost its reply
     /// (adapter receive timeout, runtime restart between commit and reply).
@@ -4736,13 +5559,17 @@ impl<E: KubeletEnv> Worker<E> {
             return Some(false);
         }
         let msg = e.detail().to_owned();
-        self.record(
-            fp,
-            EventType::Warning,
-            reason::FAILED,
-            &format!("Error: {msg}"),
-        )
-        .await;
+        // F-301: a refused device bind is a node condition, not a crash of
+        // the payload: its own Warning reason, and `CreateContainerError`
+        // (the container never ran) instead of `RunContainerError`.
+        let device_refusal = e.kind() == ErrorKind::DeviceCgroupUnavailable;
+        let (event, waiting) = if device_refusal {
+            (reason::DEVICE_CGROUP_UNAVAILABLE, "CreateContainerError")
+        } else {
+            (reason::FAILED, "RunContainerError")
+        };
+        self.record(fp, EventType::Warning, event, &format!("Error: {msg}"))
+            .await;
         // Removed without recording `started_image` or clearing any kill
         // marker: the required restart is retried. A runtime that started it
         // after all refuses the removal; the next sync then confirms the
@@ -4755,8 +5582,10 @@ impl<E: KubeletEnv> Worker<E> {
                 alloc: (!is_ephemeral).then(|| ContainerAlloc::of(&c.resources)),
             },
         );
-        self.set_waiting(c, "RunContainerError", msg);
-        self.retry_container();
+        self.set_waiting(c, waiting, msg);
+        // Both refusals use the F-312 delay. A device bind failed before
+        // the payload ran, so keep its create error during the wait.
+        self.gate_container(c, !device_refusal);
         None
     }
 
@@ -4817,6 +5646,7 @@ impl<E: KubeletEnv> Worker<E> {
                 self.st.started_image.remove(&prev.id);
             }
             self.st.waiting.remove(&cur.name);
+            self.st.container_retry.remove(&cur.name);
             self.st.not_ready_attempts = 0;
             let running_for = Duration::from_nanos(now_ns.saturating_sub(cur.started_ns));
             match find_spec(&pod, &cur.name) {
@@ -4948,6 +5778,8 @@ impl<E: KubeletEnv> Worker<E> {
             Some(x) => self.termination_message(c, x).await,
             None => String::new(),
         };
+        let supports_recursive_read_only = self.supports_recursive_read_only();
+        let volume_mounts = crate::status::volume_mount_statuses(c, supports_recursive_read_only);
         ContainerView {
             current_message,
             previous_message,
@@ -4964,6 +5796,30 @@ impl<E: KubeletEnv> Worker<E> {
             ready,
             image_id: self.image_id(c).await,
             restart_pending,
+            supports_recursive_read_only,
+            volume_mounts,
+        }
+    }
+
+    /// F-292: whether this pod's runtime handler binds read-only mounts
+    /// recursively (upstream `runtimeClassSupportsRecursiveReadOnlyMounts`).
+    /// Before the handler was looked up, a pod without `runtimeClassName`
+    /// runs on the default (empty) handler; any other pod reports `false`
+    /// until its `RuntimeClass` was resolved.
+    fn supports_recursive_read_only(&self) -> bool {
+        let rt = &self.sh.deps.runtime;
+        match self.st.runtime_handler.as_deref() {
+            Some(h) => rt.supports_recursive_read_only_for_handler(h),
+            None if self
+                .pod
+                .spec
+                .runtime_class_name
+                .as_deref()
+                .is_none_or(str::is_empty) =>
+            {
+                rt.supports_recursive_read_only_for_handler("")
+            }
+            None => false,
         }
     }
 
@@ -5137,7 +5993,7 @@ impl<E: KubeletEnv> Worker<E> {
         let fetched;
         let groups: &HashMap<String, Incarnations> = if let Some(g) = observed {
             g
-        } else if self.st.sandbox_attempted || self.st.evicted.is_some() {
+        } else if self.st.sandbox_attempted || self.kubelet_disruption().is_some() {
             fetched = self.containers().await?;
             &fetched
         } else {
@@ -5146,7 +6002,7 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let pod = Arc::clone(&self.pod);
         let mut input = PodStatusInput {
-            sandbox_ready: self.st.sandbox_ready && !terminating,
+            sandbox_ready: self.st.sandbox_ready_since.is_some() && !terminating,
             host_ip: self.sh.config.host_ip().to_owned(),
             pod_ips: self.st.pod_ips.clone(),
             start_time: self.st.start_time,
@@ -5197,13 +6053,14 @@ impl<E: KubeletEnv> Worker<E> {
         input
             .owned_conditions
             .extend(self.st.resize_in_progress.iter().cloned());
-        if let Some(ev) = &self.st.evicted {
-            // Upstream `evictPod`: `DisruptionTarget` / `TerminationByKubelet`.
+        if let Some((message, _)) = self.kubelet_disruption() {
+            // Upstream `evictPod` / node shutdown: `DisruptionTarget` /
+            // `TerminationByKubelet`.
             input.owned_conditions.push(v1::PodCondition {
                 type_: "DisruptionTarget".to_owned(),
                 status: "True".to_owned(),
                 reason: "TerminationByKubelet".to_owned(),
-                message: ev.message.clone(),
+                message: message.to_owned(),
                 ..v1::PodCondition::default()
             });
         }
@@ -5219,7 +6076,7 @@ impl<E: KubeletEnv> Worker<E> {
             // `write_terminating_status`).
             return Ok(status);
         }
-        let owns_disruption = self.st.evicted.is_some();
+        let owns_disruption = self.kubelet_disruption().is_some();
         if let crate::status::StatusWrite::Gone = self
             .sh
             .status
@@ -5244,19 +6101,18 @@ impl<E: KubeletEnv> Worker<E> {
             .registry
             .set_stage(&self.uid, WorkerStage::Terminating);
         let mut delay = defaults::CLEANUP_RETRY_INITIAL;
-        let mut first = true;
         let mut cleaned = false;
         loop {
             if !cleaned {
-                cleaned = Box::pin(self.cleanup(first)).await;
-                first = false;
+                cleaned = Box::pin(self.cleanup()).await;
             }
             if cleaned {
                 // Upstream `RemovePod` / userns `Release`: the pod's containers are
                 // gone, so its requests no longer count against node allocatable
                 // and its ID range may be reused. Retry transient checkpoint write
                 // failures before marking `Terminated` so neither resource leaks.
-                let alloc_ok = self.sh.alloc.remove_pod(&self.uid).is_ok();
+                let alloc_ok = self.sh.release_devices(&self.uid)
+                    && self.sh.alloc.remove_pod(&self.uid).is_ok();
                 let userns_ok = self.sh.userns.release(&self.uid).is_ok();
                 let ev_ckpt_ok = self.sh.eviction_ckpt.release(&self.uid).is_ok();
                 if alloc_ok && userns_ok && ev_ckpt_ok {
@@ -5270,10 +6126,16 @@ impl<E: KubeletEnv> Worker<E> {
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
             {
+                if self.kill_retry_now() {
+                    break;
+                }
                 if !self.wait(left).await {
                     return false;
                 }
                 self.refresh();
+                // A shutdown reaching the pod now sets its outcome and
+                // lowers the next attempt's grace (F-349).
+                self.check_node_shutdown();
             }
             delay = (delay * 2).min(defaults::CLEANUP_RETRY_MAX);
         }
@@ -5287,26 +6149,32 @@ impl<E: KubeletEnv> Worker<E> {
     /// already deleting when this kubelet process started, or whose
     /// sandbox this process never created, is still fully torn down).
     /// `true` when every step succeeded.
-    async fn cleanup(&mut self, first: bool) -> bool {
-        let pod = Arc::clone(&self.pod);
+    ///
+    /// F-349: each pass makes one kill attempt ([`Self::kill_attempt`]):
+    /// a pass whose inventory failed touched no container, and the next
+    /// one gets the then-current full grace and still owes every hook not
+    /// yet dispatched.
+    async fn cleanup(&mut self) -> bool {
         let mut ok = true;
-        let grace = match (&self.st.evicted, first) {
-            // Upstream `evictPod`: the eviction's grace period override.
-            (Some(ev), true) => ev.grace,
-            (None, true) => pod_grace(&pod),
-            (_, false) => defaults::MIN_SIDECAR_GRACE,
-        };
         // A container still running after the stop timeout keeps its
         // network and volumes: tearing down the netns / projected files
         // under a live workload is never done. Cleanup is retried (and the
         // kill re-attempted) with back-off.
-        let mode = KillMode::Graceful {
-            grace,
-            hooks: first,
-        };
-        if !kill_pod(&self.sh, &pod, mode, &self.probe_host()).await {
+        let host = self.probe_host();
+        if !Box::pin(self.kill_attempt(&host)).await {
             return false;
         }
+        let pod = Arc::clone(&self.pod);
+        // Every container is stopped (upstream `IsPodKnownTerminated`): the
+        // pod no longer counts against other pods' admission, like the
+        // scheduler, which stops counting it once its terminal phase is
+        // published (below, or already by the sync that saw its containers
+        // exit). Its allocation is released by `remove_pod` after cleanup.
+        if let Some(d) = &self.sh.devices {
+            d.deactivate(&self.uid);
+        }
+        // Only clear the restart deferral once stopped devices are free.
+        self.sh.alloc.deactivate(&self.uid);
         let rt = Arc::clone(&self.sh.deps.runtime);
         match rt.list_containers(Some(&self.uid)).await {
             Ok(list) => {
@@ -5656,10 +6524,12 @@ impl KillMode {
 /// How [`kill_container`] stops one container.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stop {
-    /// `preStop` (if `hooks`) bounded by `deadline`, then `SIGTERM` →
-    /// `SIGKILL` after the remaining grace (≥
-    /// [`defaults::MIN_SIDECAR_GRACE`]).
-    Graceful { deadline: Instant, hooks: bool },
+    /// `preStop` (if `hooks`) and the KEP-753 turn wait bounded by `grace`
+    /// from when the container's own kill task runs (upstream passes the
+    /// duration into each container's `killContainer`,
+    /// `kuberuntime_container.go:946-953`), then `SIGTERM` → `SIGKILL`
+    /// after the remaining grace (≥ [`defaults::MIN_SIDECAR_GRACE`]).
+    Graceful { grace: Duration, hooks: bool },
     /// [`KillMode::Forced`]: no `preStop`, zero grace (immediate `SIGKILL`).
     Forced,
 }
@@ -5671,6 +6541,9 @@ struct Kill<'a> {
     stop: Stop,
     /// Pod termination ordering (`None`: a single container or forced kill).
     ordering: Option<&'a TerminationOrdering>,
+    /// F-349: the termination's per-container hook / stop state
+    /// ([`KillMarks`]); `None` runs the hook whenever `hooks` says so.
+    marks: Option<&'a KillMarks>,
 }
 
 /// Stops one container (upstream `killContainer`): `Killing` event, then per
@@ -5680,26 +6553,31 @@ struct Kill<'a> {
 /// (zero grace, no hook). `true` once the runtime confirmed the stop (only
 /// then is `ordering` told the container terminated).
 async fn kill_container<E: KubeletEnv>(
-    sh: &Shared<E>,
+    sh: &Arc<Shared<E>>,
     pod: &v1::Pod,
     info: &ContainerInfo,
     message: &str,
     host: &str,
     how: Kill<'_>,
 ) -> bool {
-    let Kill { stop, ordering } = how;
+    let Kill {
+        stop,
+        ordering,
+        marks,
+    } = how;
     let spec = find_spec(pod, &info.name);
     let fp = spec
         .map(|(c, init)| field_path(c, init))
         .or_else(|| ephemeral_field_path(pod, &info.name))
         .unwrap_or_default();
     let target = EventTarget::pod(pod, fp);
+    // Queued in call order, never awaited (`events` module docs): the hook
+    // and stop budget never pays for event I/O.
     sh.recorder
-        .record(&target, EventType::Normal, reason::KILLING, message)
-        .await;
+        .enqueue(&target, EventType::Normal, reason::KILLING, message);
     let rt = &sh.deps.runtime;
     let (deadline, hooks) = match stop {
-        Stop::Graceful { deadline, hooks } => (Some(deadline), hooks),
+        Stop::Graceful { grace, hooks } => (Some(Instant::now() + grace), hooks),
         Stop::Forced => (None, false),
     };
     // `preStop` needs a running container (never exec'd into an `Unknown` one).
@@ -5707,20 +6585,18 @@ async fn kill_container<E: KubeletEnv>(
     {
         if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.pre_stop.as_deref()) {
             let budget = deadline.saturating_duration_since(Instant::now());
-            if !budget.is_zero() {
+            if !budget.is_zero() && marks.is_none_or(|m| m.claim_hook(&info.id)) {
                 let out =
                     tokio::time::timeout(budget, run_hook(&**rt, &info.id, h, c, host, budget))
                         .await;
                 if !matches!(out, Ok(o) if o.ok) {
                     // Generic message: never leak hook argv / output.
-                    sh.recorder
-                        .record(
-                            &target,
-                            EventType::Warning,
-                            reason::FAILED_PRE_STOP_HOOK,
-                            HOOK_FAILED_PRE_STOP,
-                        )
-                        .await;
+                    sh.recorder.enqueue(
+                        &target,
+                        EventType::Warning,
+                        reason::FAILED_PRE_STOP_HOOK,
+                        HOOK_FAILED_PRE_STOP,
+                    );
                 }
             }
         }
@@ -5742,8 +6618,7 @@ async fn kill_container<E: KubeletEnv>(
         Err(e) => {
             let msg = format!("error killing container {}: {e}", info.name);
             sh.recorder
-                .record(&target, EventType::Warning, reason::FAILED_KILL_POD, &msg)
-                .await;
+                .enqueue(&target, EventType::Warning, reason::FAILED_KILL_POD, &msg);
             false
         }
     };
@@ -5788,16 +6663,28 @@ async fn kill_pod<E: KubeletEnv>(
     pod: &Arc<PodObj>,
     mode: KillMode,
     host: &str,
+    marks: &Arc<KillMarks>,
 ) -> bool {
     let uid = pod.metadata.uid.as_str();
     let Ok(list) = sh.deps.runtime.list_containers(Some(uid)).await else {
         return false;
     };
+    marks.retain(&list);
+    kill_listed(sh, pod, list, mode, host, Some(marks)).await
+}
+
+/// [`kill_pod`] after its inventory `list`, with the termination's
+/// per-container hook / stop state `marks` ([`KillMarks`]).
+async fn kill_listed<E: KubeletEnv>(
+    sh: &Arc<Shared<E>>,
+    pod: &Arc<PodObj>,
+    list: Vec<ContainerInfo>,
+    mode: KillMode,
+    host: &str,
+    marks: Option<&Arc<KillMarks>>,
+) -> bool {
     let stop = match mode {
-        KillMode::Graceful { grace, hooks } => Stop::Graceful {
-            deadline: Instant::now() + grace,
-            hooks,
-        },
+        KillMode::Graceful { grace, hooks } => Stop::Graceful { grace, hooks },
         KillMode::Forced => Stop::Forced,
     };
     // `Unknown` (CRI `CONTAINER_UNKNOWN`) may still run: it is stopped too,
@@ -5821,11 +6708,13 @@ async fn kill_pod<E: KubeletEnv>(
         let pod = Arc::clone(pod);
         let host = host.to_owned();
         let ordering = ordering.clone();
+        let marks = marks.cloned();
         set.spawn(async move {
             let msg = format!("Stopping container {}", info.name);
             let how = Kill {
                 stop,
                 ordering: ordering.as_deref(),
+                marks: marks.as_deref(),
             };
             kill_container(&sh, &pod, &info, &msg, &host, how).await
         });
@@ -6307,16 +7196,227 @@ fn pod_grow_target(
     })
 }
 
+/// F-303's create gate for a `Localhost` `AppArmor` container, by the
+/// runtime's support: `Missing` refuses it with
+/// [`crate::runtime::APPARMOR_RESTART_HINT`]; `Unknown` (the probe failed,
+/// e.g. the runtime is restarting) fails the create too, retried like any
+/// create error, so the container never starts unconfined (F-289 r7);
+/// `Applies` lets it through.
+fn localhost_apparmor_gate(
+    container: &str,
+    profile: &str,
+    support: &crate::runtime::LocalhostAppArmorSupport,
+) -> Option<Error> {
+    use crate::runtime::LocalhostAppArmorSupport as S;
+    match support {
+        S::Applies => None,
+        S::Missing => Some(err(
+            ErrorKind::Unsupported,
+            format!(
+                "container {container:?}: AppArmor profile localhost/{profile} cannot be applied: {}",
+                crate::runtime::APPARMOR_RESTART_HINT
+            ),
+        )),
+        S::Unknown(why) => Some(err(
+            ErrorKind::Runtime,
+            format!(
+                "container {container:?}: AppArmor profile localhost/{profile}: whether the \
+                 runtime applies it is not known yet ({why}); the create is retried"
+            ),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::ContainerRunState;
 
+    /// Audit F349-R4-3: each container's hook budget starts when its own
+    /// kill task runs (upstream `kuberuntime_container.go:946-953`), never
+    /// at a deadline shared by the parent. A 1 s graceful kill (a hard
+    /// eviction's grace) of one running app with an immediate `preStop`:
+    /// the parent spawns the task and waits; the task first runs 2 s later,
+    /// past the old shared deadline, and still runs the hook before the
+    /// stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_first_poll_still_runs_the_hook() {
+        use crate::fake::{FakeApiServer, FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::TokioClock::new(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        ));
+        let rt = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+        let deps = crate::Deps::<crate::fake::FakeEnv> {
+            client: Arc::new(FakeApiServer::new(Arc::clone(&clock))),
+            runtime: Arc::clone(&rt),
+            images: Arc::new(FakeImages::default()),
+            volumes: Arc::new(FakeVolumes::default()),
+            network: Arc::new(FakeNetwork::default()),
+            clock,
+        };
+        let kubelet =
+            crate::Kubelet::new(deps, crate::KubeletConfig::new("node-1")).expect("kubelet");
+        rt.script(
+            "app",
+            crate::fake::ContainerScript::default()
+                .with_exec(|_| (Duration::ZERO, 0, String::new())),
+        );
+        let _id = rt.start_container_out_of_band("uid-1", "web", "default", "app", "app:1");
+        let mut p = v1::Pod::default();
+        p.metadata.name = "web".to_owned();
+        p.metadata.namespace = "default".to_owned();
+        p.metadata.uid = "uid-1".to_owned();
+        p.spec.containers = Some(vec![v1::Container {
+            name: "app".to_owned(),
+            image: "app:1".to_owned(),
+            lifecycle: Some(Box::new(v1::Lifecycle {
+                pre_stop: Some(Box::new(v1::LifecycleHandler {
+                    exec: Some(Box::new(v1::ExecAction {
+                        command: vec!["/bin/drain".to_owned()],
+                    })),
+                    ..v1::LifecycleHandler::default()
+                })),
+                ..v1::Lifecycle::default()
+            })),
+            ..v1::Container::default()
+        }]);
+        let pod = Arc::new(crate::api::Typed(p));
+        let sh = kubelet.shared();
+        let list = sh
+            .deps
+            .runtime
+            .list_containers(Some("uid-1"))
+            .await
+            .expect("list");
+        let marks = Arc::new(KillMarks::default());
+        let mode = KillMode::Graceful {
+            grace: Duration::from_secs(1),
+            hooks: true,
+        };
+        let kill = kill_listed(sh, &pod, list, mode, "10.0.0.1", Some(&marks));
+        tokio::pin!(kill);
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(kill.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "the parent waits on its spawned task");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(kill.await, "stopped");
+        let ops = rt.op_names();
+        let exec = ops
+            .iter()
+            .position(|o| o.starts_with("exec app /bin/drain"));
+        let stop = ops.iter().position(|o| o.starts_with("stop app#0"));
+        assert!(
+            exec.is_some_and(|e| stop.is_some_and(|s| e < s)),
+            "hook lost to a late first poll of the container task: {ops:?}"
+        );
+    }
+
+    /// F-289 r7 / F-303: the `Localhost` create gate refuses on `Missing`,
+    /// fails (retryably) on `Unknown` instead of creating, and passes on
+    /// `Applies`.
+    #[test]
+    fn localhost_apparmor_gate_by_support() {
+        use crate::runtime::LocalhostAppArmorSupport as S;
+        assert!(localhost_apparmor_gate("c", "p", &S::Applies).is_none());
+        let missing = localhost_apparmor_gate("c", "p", &S::Missing).expect("refused");
+        assert_eq!(missing.kind(), ErrorKind::Unsupported);
+        assert!(
+            missing
+                .detail()
+                .contains(crate::runtime::APPARMOR_RESTART_HINT)
+        );
+        let unknown = localhost_apparmor_gate("c", "p", &S::Unknown("connect: refused".into()))
+            .expect("held");
+        assert_eq!(unknown.kind(), ErrorKind::Runtime);
+        assert!(
+            unknown
+                .detail()
+                .contains("not known yet (connect: refused)")
+        );
+    }
+
+    /// Upstream `VolumeToMount.GenerateError`'s event text: the volume is
+    /// named ("for volume %q : <cause>"); errors tied to no volume keep
+    /// "<prefix>: <detail>".
+    #[test]
+    fn mount_failed_message_names_the_volume_like_upstream() {
+        let p = "MountVolume.SetUp failed";
+        for (detail, want) in [
+            (
+                "volume \"cm\": ConfigMap \"cm-that-unblock-pod-condition\" not found",
+                "MountVolume.SetUp failed for volume \"cm\" : ConfigMap \"cm-that-unblock-pod-condition\" not found",
+            ),
+            (
+                "volume \"data\": mkdir x: exists",
+                "MountVolume.SetUp failed for volume \"data\" : mkdir x: exists",
+            ),
+            (
+                "pod DNS config: bad",
+                "MountVolume.SetUp failed: pod DNS config: bad",
+            ),
+            ("volume \"\": x", "MountVolume.SetUp failed: volume \"\": x"),
+            (
+                "volume \"a\\\"b\": x",
+                "MountVolume.SetUp failed: volume \"a\\\"b\": x",
+            ),
+            ("volume \"open", "MountVolume.SetUp failed: volume \"open"),
+        ] {
+            assert_eq!(mount_failed_message(p, detail), want, "{detail}");
+        }
+    }
+
+    /// Upstream `GeneratePodHostNameAndDomain` + `GetNodenameForKernel`.
+    #[test]
+    fn kernel_hostname_honours_override_and_set_hostname_as_fqdn() {
+        let mut p = v1::Pod::default();
+        p.metadata.name = "web".into();
+        p.metadata.namespace = "ns".into();
+        assert_eq!(
+            pod_kernel_hostname(&p, "cluster.local").as_deref(),
+            Ok("web")
+        );
+        p.spec.hostname = "custom-host".into();
+        p.spec.subdomain = "t".into();
+        assert_eq!(
+            pod_kernel_hostname(&p, "cluster.local").as_deref(),
+            Ok("custom-host"),
+            "a subdomain alone keeps the short name"
+        );
+        p.spec.set_hostname_as_fqdn = Some(true);
+        assert_eq!(
+            pod_kernel_hostname(&p, "cluster.local.").as_deref(),
+            Ok("custom-host.t.ns.svc.cluster.local")
+        );
+        p.spec.hostname_override = Some("override.example.host".into());
+        assert_eq!(pod_hostname(&p), "override.example.host");
+        assert_eq!(
+            pod_kernel_hostname(&p, "cluster.local").as_deref(),
+            Ok("override.example.host"),
+            "an override has no domain, so no FQDN"
+        );
+        p.spec.hostname_override = None;
+        p.spec.hostname = "h".repeat(50);
+        let e = pod_kernel_hostname(&p, "cluster.local").expect_err("too long");
+        let fqdn = format!("{}.t.ns.svc.cluster.local", "h".repeat(50));
+        assert_eq!(
+            e,
+            format!(
+                "failed to construct FQDN from pod hostname and cluster domain, FQDN {fqdn} is \
+                 too long (64 characters is the max, {} characters requested)",
+                fqdn.len()
+            )
+        );
+        p.spec.hostname = "h".repeat(64 - ".t.ns.svc.cluster.local".len());
+        assert_eq!(
+            pod_kernel_hostname(&p, "cluster.local").map(|h| h.len()),
+            Ok(64),
+            "exactly 64 bytes fits"
+        );
+    }
+
     /// Probe: [`PodUpdate`] clones made by the `refresh` channel read over
     /// 64 loop iterations with an unchanged update (every worker wake-up's
     /// steady state), plus the changed / foreign-UID cases it must keep.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn refresh_pull_update_clones_per_iteration() {
         use crate::eviction::PodSource;
         let mut pod = v1::Pod::default();
@@ -6356,9 +7456,9 @@ mod tests {
         assert!(u.pod.is_none());
         assert!(u.removed);
 
-        const REFRESH_POD_UPDATE_CLONES_BUDGET: usize = usize::MAX; // owner pins after measuring
-        assert!(
-            n <= REFRESH_POD_UPDATE_CLONES_BUDGET,
+        const REFRESH_POD_UPDATE_CLONES_BUDGET: usize = 0;
+        assert_eq!(
+            n, REFRESH_POD_UPDATE_CLONES_BUDGET,
             "REFRESH_POD_UPDATE_CLONES measured {n}"
         );
     }

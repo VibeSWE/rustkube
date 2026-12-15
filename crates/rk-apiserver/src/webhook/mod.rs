@@ -53,7 +53,7 @@ pub use client::{
     CallError, ClientIdentity, Endpoint, MAX_RESPONSE_BYTES, WebhookClient, check_destination,
 };
 pub(crate) use dispatch::{collect_warnings, push_audit_annotations, push_warnings};
-pub use dispatch::{scope_audit_annotations, scope_webhook_duration};
+pub use dispatch::{scope_audit_annotations, scope_request_warnings, scope_webhook_duration};
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;

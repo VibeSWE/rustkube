@@ -255,6 +255,7 @@ class Workloads(unittest.TestCase):
                                      cni_conf=Path("/w/cni"), registry_addr="127.0.0.1:5000")
         cmd = g.server_cmd(Path("/bin-dir"), Path("/w"), node, Path("/cni"), 6443, 9090)
         self.assertNotIn("--enable-metrics-api", cmd)
+        self.assertEqual(cmd[-1], "--no-metrics-api")
         self.assertEqual(cmd[cmd.index("--node-name") + 1], NODE)
         self.assertIn("--spawn-runtime", cmd)
         self.assertNotIn("--fake-runtime", cmd)

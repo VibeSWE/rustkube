@@ -16,6 +16,14 @@ The fixture has two hand-reviewed parts next to the recorded one:
     most specific rule wins. This is the ONLY place ownership is recorded; a
     node's status is read from ``docs/build-graph/graph.yaml`` at test time.
 
+``addons``
+    ``{"<group/version>": {"reason", "preferredVersion", "resources"}}``: the
+    RustKube add-on group-versions that are NOT part of the upstream surface
+    but are expected (today only the built-in ``metrics.k8s.io/v1beta1``,
+    which upstream and K3s serve through an aggregated metrics-server). Each
+    carries a non-empty ``reason``, never names an upstream group-version, and
+    records the exact discovery shape (the normalized resources).
+
 ``missing``
     Sorted ``<group/version>/<name>`` keys, one per line: the upstream
     resources the shipped server does not serve yet. Everything else in
@@ -32,9 +40,12 @@ The fixture has two hand-reviewed parts next to the recorded one:
   once all of its resources left the list;
 * a resource that is served but still listed in ``missing`` fails, so the
   change that starts serving it deletes its line in the same commit;
-* nothing outside the upstream surface may be served.
+* nothing outside the upstream surface may be served, except an ``addons``
+  group-version: it may be absent (``--no-metrics-api``) or served, and then
+  exactly with its recorded resources (none more, none less, same shape) and
+  its group in ``/apis`` with the recorded preferred version.
 
-There is no ledger of exceptions. A branch that newly serves a resource
+There is no ledger of exceptions for upstream resources. A branch that newly serves a resource
 deletes that resource's line(s) from ``missing`` and changes nothing else.
 ``missing`` is never merged by hand: ``cargo xtask regen-surface`` regenerates
 it (prune-only: it drops served keys, never adds one), is the git merge driver
@@ -171,6 +182,27 @@ def missing_problems(fixture: dict) -> list[str]:
     return out
 
 
+def addon_problems(fixture: dict) -> list[str]:
+    """Shape errors of the `addons` allowlist (reason, no upstream overlap)."""
+    out = []
+    upstream_gvs = set(fixture["upstream"]["resources"])
+    upstream_groups = {g["name"] for g in fixture["upstream"]["groups"]}
+    for gv, addon in fixture.get("addons", {}).items():
+        if "/" not in gv:
+            out.append(f"addon {gv}: a core (legacy) group-version cannot be an add-on")
+            continue
+        group, version = gv.split("/", 1)
+        if gv in upstream_gvs or group in upstream_groups:
+            out.append(f"addon {gv}: overlaps the upstream surface")
+        if not str(addon.get("reason", "")).strip():
+            out.append(f"addon {gv}: needs a non-empty `reason`")
+        if addon.get("preferredVersion") != version:
+            out.append(f"addon {gv}: `preferredVersion` must be {version!r}")
+        if not addon.get("resources"):
+            out.append(f"addon {gv}: records no resources")
+    return out
+
+
 def expected_surface(fixture: dict) -> dict:
     """The served surface the fixture demands: the served baseline (every
     upstream resource not listed in `missing`), exactly as upstream serves it."""
@@ -199,8 +231,9 @@ def compare(fixture: dict, served: dict, statuses: dict[str, str]) -> tuple[list
     """Returns `(failures, report)` of the served surface against the fixture."""
     upstream = fixture["upstream"]
     missing = set(fixture.get("missing", []))
-    failures: list[str] = missing_problems(fixture)
-    report = {"served": [], "missing": [], "missingByOwner": {}, "byGroupVersion": {}}
+    addons = fixture.get("addons", {})
+    failures: list[str] = missing_problems(fixture) + addon_problems(fixture)
+    report = {"served": [], "missing": [], "missingByOwner": {}, "byGroupVersion": {}, "addons": {}}
     served_res = served["resources"]
     baseline_gvs = set()
 
@@ -244,10 +277,32 @@ def compare(fixture: dict, served: dict, statuses: dict[str, str]) -> tuple[list
             tally["served"] += 1
             report["served"].append(key)
 
+    served_addons = []
     for gv, rs in served_res.items():
+        addon = addons.get(gv)
+        if addon is not None and gv not in upstream["resources"]:
+            # An expected RustKube add-on: served exactly as recorded.
+            want_rs = addon.get("resources", {})
+            for name in sorted(set(rs) | set(want_rs)):
+                if name not in want_rs:
+                    failures.append(f"{gv}/{name}: served but not a resource of the {gv} add-on")
+                elif name not in rs:
+                    failures.append(f"{gv}/{name}: the {gv} add-on is served without it")
+                else:
+                    for f in COMPARED:
+                        if want_rs[name].get(f) != rs[name].get(f):
+                            failures.append(
+                                f"{gv}/{name}: {f} differs from the {gv} add-on: served {rs[name].get(f)!r}, "
+                                f"recorded {want_rs[name].get(f)!r}"
+                            )
+            served_addons.append(gv)
+            report["addons"][gv] = "served"
+            continue
         for name in rs:
             if name not in upstream["resources"].get(gv, {}):
                 failures.append(f"{gv}/{name}: served but not part of the upstream {upstream['kubernetesVersion']} surface")
+    for gv in addons:
+        report["addons"].setdefault(gv, "absent")
 
     # Group / version lists follow from the resources: a group-version is
     # served exactly when one of its resources is in the served baseline.
@@ -260,6 +315,13 @@ def compare(fixture: dict, served: dict, statuses: dict[str, str]) -> tuple[list
         if versions:
             preferred = g["preferredVersion"] if g["preferredVersion"] in versions else versions[0]
             want_groups.append({"name": g["name"], "versions": versions, "preferredVersion": preferred})
+    for gv in served_addons:
+        group, version = gv.split("/", 1)
+        entry = next((g for g in want_groups if g["name"] == group), None)
+        if entry is None:
+            entry = {"name": group, "versions": [], "preferredVersion": addons[gv]["preferredVersion"]}
+            want_groups.append(entry)
+        entry["versions"].append(version)
     got_groups = sorted(served.get("groups", []), key=lambda g: g["name"])
     if got_groups != sorted(want_groups, key=lambda g: g["name"]):
         failures.append(

@@ -4,7 +4,9 @@
 //! equivalent for Track 08 (§2.3) and ADR-023:
 //!
 //! * **CNI 1.0.0 / 1.1.0 conformant** (`ADD` forward chain, `DEL` strict reverse
-//!   chain, `CHECK`, `VERSION`, and CNI 1.1.0 `STATUS` / `GC`).
+//!   chain, `CHECK`, `VERSION`, and CNI 1.1.0 `STATUS` / `GC`), and like
+//!   upstream `libcni` (F-280) runs configs at 0.1.0 – 0.4.0 too (stock
+//!   flannel's `0.3.1`), reading their results in the 1.0 shape.
 //! * **Lexicographical config discovery** from `/etc/cni/net.d/*.{conflist,conf,json}`
 //!   (ignoring hidden files and non-JSON files).
 //! * **Write-ahead intent journal** (`pending` -> `committed` atomic rename +
@@ -19,6 +21,10 @@
 //!   `RTAX_MTU=1280` keeping pod `veth` at 1500+GSO/GRO, plus optional
 //!   plugin-config clamping and explicit rejection of `flannel host-gw` over
 //!   L3 TUN interfaces).
+//! * **VXLAN overlay netlink** ([`overlay`]: `vxlan` device, permanent neighbour and
+//!   `self` FDB entries, onlink routes with a preferred source, source policy rules,
+//!   link / neighbour / rule dumps; [`ethtool`]: offload features over ethtool
+//!   generic netlink), byte-for-byte the requests `iproute2` sends.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -33,9 +39,11 @@
 
 pub mod config;
 pub mod error;
+pub mod ethtool;
 pub mod journal;
 pub mod mtu;
 pub mod netns;
+pub mod overlay;
 pub mod runtime;
 pub mod types;
 

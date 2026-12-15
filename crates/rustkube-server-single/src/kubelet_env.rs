@@ -21,9 +21,10 @@ use rk_client_remote::RemoteClient;
 use rk_kubelet::adapters::{CniNetwork, OciImageService};
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::runtime::{
-    ContainerConfig, ExecResult, ImageRef, ImageService, LeakedRootfsInventory, NetworkAttachment,
-    PodIps, PodNetwork, PodRuntime, RegistryAuth, ResourceLimits, RuntimeEvent, SandboxConfig,
-    SandboxInfo, SandboxNetworkMode, SeccompProfile, TeardownHold, VolumeHandle,
+    AppArmorConfinement, AppArmorProfile, ContainerConfig, ExecResult, ImageRef, ImageService,
+    LeakedRootfsInventory, LocalhostAppArmorSupport, NetworkAttachment, PodIps, PodNetwork,
+    PodRuntime, RegistryAuth, ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo,
+    SandboxNetworkMode, SeccompProfile, TeardownHold, VolumeHandle,
 };
 use rk_kubelet::volumes::{
     CsiExpandOutcome, HostVolumeManager, ImageVolume, PodVolumes, VolumeManager, VolumePlan,
@@ -200,8 +201,36 @@ impl PodRuntime for NodePodRuntime {
         dispatch_rt!(self, r => r.supports_user_namespaces_for_handler(runtime_handler))
     }
 
+    fn supports_recursive_read_only_for_handler(&self, runtime_handler: &str) -> bool {
+        dispatch_rt!(self, r => r.supports_recursive_read_only_for_handler(runtime_handler))
+    }
+
+    fn runtime_handler_names(&self) -> Vec<String> {
+        dispatch_rt!(self, r => r.runtime_handler_names())
+    }
+
+    async fn device_mappings_support(&self) -> Option<bool> {
+        dispatch_rt_async!(self, r => r.device_mappings_support())
+    }
+
     fn supports_seccomp_profile(&self, profile: &SeccompProfile) -> bool {
         dispatch_rt!(self, r => r.supports_seccomp_profile(profile))
+    }
+
+    fn supports_apparmor_profile(&self, profile: &AppArmorProfile) -> bool {
+        dispatch_rt!(self, r => r.supports_apparmor_profile(profile))
+    }
+
+    async fn apparmor_confinement(&self, id: &str) -> Result<AppArmorConfinement> {
+        dispatch_rt_async!(self, r => r.apparmor_confinement(id))
+    }
+
+    async fn localhost_apparmor_support(&self) -> LocalhostAppArmorSupport {
+        dispatch_rt_async!(self, r => r.localhost_apparmor_support())
+    }
+
+    async fn device_cgroup_support(&self) -> Option<bool> {
+        dispatch_rt_async!(self, r => r.device_cgroup_support())
     }
 
     fn supports_pid_target(&self) -> bool {
@@ -545,13 +574,6 @@ impl rk_proxy::rk_proxy_nft::NftBackend for NodeNftBackend {
         match self {
             Self::Netlink(b) => b.default_conntrack_cleaner(),
             Self::Fake(b) => b.default_conntrack_cleaner(),
-        }
-    }
-
-    fn route_socket_opener(&self) -> Option<rk_proxy::rk_proxy_nft::RouteSocketOpener> {
-        match self {
-            Self::Netlink(b) => b.route_socket_opener(),
-            Self::Fake(b) => b.route_socket_opener(),
         }
     }
 }

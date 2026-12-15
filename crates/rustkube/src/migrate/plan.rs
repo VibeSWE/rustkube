@@ -35,8 +35,9 @@
 //! Keys that are not portable are **skipped** with a reason (Events and other
 //! lease-bound keys, allocator state, server-owned `default/kubernetes`, the exact
 //! etcd health probe key, built-in resources this build does not serve, K3s
-//! bootstrap data); anything else that cannot be imported faithfully is a
-//! **reject**.
+//! bootstrap data, server-managed local `APIService`s); anything else that cannot
+//! be imported faithfully is a **reject**. A remote or user-owned `APIService` is a
+//! mandatory reject on this build (RC16FA-06-A), never a silent skip.
 
 use std::collections::BTreeMap;
 
@@ -157,6 +158,28 @@ pub struct PendingExportedPv {
     pub path: String,
 }
 
+/// A K3s `helm.cattle.io` `HelmChart` / `HelmChartConfig` object: imported, but
+/// nothing processes it after cutover (RustKube runs no Helm controller), so the
+/// release keeps running and upgrades must go through `helm` directly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelmChartItem {
+    /// `HelmChart` or `HelmChartConfig`.
+    pub kind: String,
+    /// Namespace.
+    pub namespace: String,
+    /// Name.
+    pub name: String,
+    /// `spec.chart` (empty for a `HelmChartConfig`).
+    pub chart: String,
+    /// `spec.version` (may be empty).
+    pub version: String,
+    /// `spec.repo` (may be empty).
+    pub repo: String,
+}
+
+/// The API group of K3s's Helm controller objects.
+pub const HELM_CATTLE_GROUP: &str = "helm.cattle.io";
+
 /// What the planner did, per category.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
@@ -179,6 +202,10 @@ pub struct Report {
     /// `ClusterTrustBundle`s converted from `certificates.k8s.io/v1beta1` to
     /// `certificates.k8s.io/v1`.
     pub converted_cluster_trust_bundles: Vec<ConvertedClusterTrustBundle>,
+    /// CustomResourceDefinitions converted from upstream's
+    /// `apiextensions.k8s.io/v1beta1` storage version to `v1` (F-329; see
+    /// [`super::crd_v1beta1`]).
+    pub converted_crds: Vec<String>,
     /// Not portable (with reasons).
     pub skipped: Vec<Item>,
     /// Not importable faithfully (with reasons).
@@ -196,6 +223,9 @@ pub struct Report {
     /// serves the volume only from its own Ready record for that id at that
     /// path, else `NOT_FOUND` / `FAILED_PRECONDITION` (sorted by name).
     pub exported_pvs_pending_node_verification: Vec<PendingExportedPv>,
+    /// Imported K3s `HelmChart` / `HelmChartConfig` objects (cutover warning only;
+    /// sorted by namespace/name).
+    pub helm_charts: Vec<HelmChartItem>,
     /// Added to every source revision.
     pub revision_offset: u64,
     /// The bootstrap marker payload written (`in-progress`, or a RustKube source's
@@ -234,9 +264,36 @@ fn storage_opts() -> DecodeOptions {
     }
 }
 
+/// RC16FA-06-D: why `a`'s name, group or version could never be registered, if so:
+/// rk-apiserver's `APIService` validation (`aggregation::validation`, upstream
+/// kube-aggregator's) — a path-segment name, a DNS-1123 subdomain group (empty only
+/// for the legacy core `v1.`) and a DNS-1035 label version. A registration with such
+/// a name is never skipped as server-managed: the server could not re-create it.
+fn invalid_registration(a: &APIService) -> Option<String> {
+    use rk_api_meta::validation::{
+        is_dns1035_label, is_dns1123_subdomain, validate_path_segment_name,
+    };
+    let mut why = validate_path_segment_name(&a.metadata.name, false);
+    if a.spec.group.is_empty() {
+        if a.spec.version != "v1" {
+            why.push("only v1 may have an empty group (the legacy core group)".to_owned());
+        }
+    } else {
+        why.extend(is_dns1123_subdomain(&a.spec.group));
+    }
+    why.extend(is_dns1035_label(&a.spec.version));
+    (!why.is_empty()).then(|| why.join("; "))
+}
+
+/// Every `apiregistration.k8s.io` storage key ([`Planner::api_service`]).
+const APIREGISTRATION_PREFIX: &[u8] = b"/registry/apiregistration.k8s.io/";
+
 /// Why `key` is not portable, if it is not.
 fn static_skip(key: &str) -> Option<&'static str> {
-    const RULES: [(&str, &str); 6] = [
+    // RC16FA-06: `/registry/apiregistration.k8s.io/` is NOT skipped wholesale:
+    // only server-managed local registrations are (see `Planner::api_service`); a
+    // remote APIService (spec.service, caBundle) is user data.
+    const RULES: [(&str, &str); 5] = [
         (
             "/registry/rustkube.internal/",
             "server-private RustKube state (re-seeded on import)",
@@ -253,10 +310,6 @@ fn static_skip(key: &str) -> Option<&'static str> {
         (
             "/registry/events.k8s.io/",
             "Events are TTL-bound and not migrated",
-        ),
-        (
-            "/registry/apiregistration.k8s.io/",
-            "APIService registrations are re-created by the server (re-register aggregated APIs)",
         ),
     ];
     if !key.starts_with("/registry/") {
@@ -847,7 +900,15 @@ impl Planner {
         *self.report.resources.entry(resource).or_insert(0) += 1;
     }
 
-    fn crd(&mut self, kv: &SourceKv, key: &str) -> Result<(), String> {
+    /// Imports a CRD (or records its reject). F-329: every failure here is a
+    /// mandatory reject (A2-R8-1), through a successful compile and insert: a value
+    /// that cannot be read as a CRD (whatever its form: upstream's `v1beta1` JSON,
+    /// `v1` JSON or protobuf, a bundle item; empty, damaged or undecodable), a
+    /// legacy non-pruning CRD, a bad name or key, missing metadata, divergent
+    /// accepted names (a pending rename included), a validation or compile
+    /// failure. Skipping one would silently drop the CRD and every object of it,
+    /// so `--skip-rejects` never publishes a target without a rejected CRD.
+    fn crd(&mut self, kv: &SourceKv, key: &str) {
         let name = key.strip_prefix(rk_crd::CRD_PREFIX).unwrap_or_default();
         let (plural, group) = name.split_once('.').unwrap_or((name, ""));
         let gp = (group.to_owned(), plural.to_owned());
@@ -857,13 +918,56 @@ impl Planner {
             r.clone()
                 .map_err(|e| format!("its CustomResourceDefinition `{name}` was rejected: {e}")),
         );
-        r.map(|_| ())
+        if let Err(e) = r {
+            self.reject_mandatory(key, e);
+        }
     }
 
     fn crd_inner(&mut self, kv: &SourceKv, name: &str) -> Result<CompiledCrd, String> {
         let (c, m, v) = map_revs(kv, self.offset)?;
-        let (mut crd, d) = decode_typed::<CustomResourceDefinition>(&kv.value)?;
+        let converted = super::crd_v1beta1::v1beta1_to_v1(&kv.value)
+            .map_err(|e| format!("cannot convert from upstream storage: {e}"))?;
+        let raw = converted.as_ref().map_or(kv.value.as_slice(), |c| &c.json);
+        let (mut crd, d) = decode_typed::<CustomResourceDefinition>(raw)?;
+        super::crd_v1beta1::encoded_v1_has_no_repeated_members(&crd)?;
+        // Whatever the source form (v1beta1, v1 JSON or protobuf, bundle).
+        if crd.spec.preserve_unknown_fields {
+            return Err(super::crd_v1beta1::PRESERVE_UNKNOWN_FIELDS_REASON.to_owned());
+        }
+        // F-329-A2-R5-1/R6-1: the definition's identity by rk-crd's own rules (`metadata.name` = `<plural>.<group>`, a DNS-1035
+        // plural, a dotted DNS-1123 group) and the key naming exactly it.
+        let errs = rk_crd::validation::validate_identity(&crd);
+        if !errs.is_empty() {
+            return Err(format!("invalid CustomResourceDefinition name: {errs}"));
+        }
+        if crd.metadata.name != name {
+            return Err(format!(
+                "metadata.name `{}` does not match its key name `{name}`",
+                crd.metadata.name
+            ));
+        }
         check_meta(&d.meta, "", name)?;
+        // RC16FA-04-T/U/V: the bundle reader's accepted-names check.
+        let (spec, accepted) = (&crd.spec.names, &crd.status.accepted_names);
+        let mismatch = super::bundle::accepted_names_mismatch(
+            &super::bundle::CrdNames {
+                kind: spec.kind.clone(),
+                plural: spec.plural.clone(),
+                list_kind: spec.list_kind.clone(),
+                other_set: false,
+            },
+            &super::bundle::CrdNames {
+                kind: accepted.kind.clone(),
+                plural: accepted.plural.clone(),
+                list_kind: accepted.list_kind.clone(),
+                other_set: !accepted.singular.is_empty()
+                    || !accepted.short_names.is_empty()
+                    || !accepted.categories.is_empty(),
+            },
+        );
+        if let Some(e) = mismatch {
+            return Err(e);
+        }
         rk_crd::validation::set_defaults(&mut crd);
         let errs = rk_crd::validation::validate_crd(&crd);
         if !errs.is_empty() {
@@ -875,6 +979,9 @@ impl Planner {
         }
         self.note_value(d.transcoded);
         self.entries.push(entry(kv.key.clone(), d.value, c, m, v));
+        if converted.is_some() {
+            self.report.converted_crds.push(name.to_owned());
+        }
         self.report.crds.push(name.to_owned());
         self.report.builtin_objects += 1;
         self.count("customresourcedefinitions.apiextensions.k8s.io".to_owned());
@@ -1029,7 +1136,82 @@ impl Planner {
             .push(entry(new_key.into_bytes(), kv.value.clone(), c, m, v));
         self.report.custom_resources += 1;
         self.count(format!("{}.{}", crd.spec_plural, crd.group));
+        if crd.group == HELM_CATTLE_GROUP && matches!(kind, "HelmChart" | "HelmChartConfig") {
+            let spec = |f: &str| {
+                obj.get("spec")
+                    .and_then(|sp| sp.get(f))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            self.report.helm_charts.push(HelmChartItem {
+                kind: kind.to_owned(),
+                namespace: ns.to_owned(),
+                name: name.to_owned(),
+                chart: spec("chart"),
+                version: spec("version"),
+                repo: spec("repo"),
+            });
+        }
         Ok(())
+    }
+
+    /// RC16FA-06-A / RC16FA-06-C: a key under `/registry/apiregistration.k8s.io/`,
+    /// handled before the UTF-8 reject, static skips and the lease/TTL skip. The
+    /// exporter's narrow predicate, inbound: only an automanaged local registration
+    /// whose stored name is its key's is skipped (the server re-creates it), whatever
+    /// its lease. A malformed key (not UTF-8, not `apiservices/<name>`), a value that
+    /// does not decode, a name that does not match its key and any remote or
+    /// user-owned registration (its `spec.service` backend, `caBundle`) are mandatory
+    /// rejects: this build does not import them, and never drops one.
+    fn api_service(&mut self, kv: &SourceKv) {
+        let key = String::from_utf8_lossy(&kv.key);
+        let name = core::str::from_utf8(&kv.key)
+            .ok()
+            .and_then(|k| k.strip_prefix(registry::APISERVICES.prefix))
+            .filter(|n| !n.is_empty() && !n.contains('/'));
+        let Some(name) = name else {
+            self.reject_mandatory(
+                &key,
+                "malformed APIService key (not UTF-8, or not \
+                 /registry/apiregistration.k8s.io/apiservices/<name>): a registration is never \
+                 dropped",
+            );
+            return;
+        };
+        let a = match decode_typed::<APIService>(&kv.value) {
+            Ok((a, _)) => a,
+            Err(e) => return self.reject_mandatory(&key, format!("APIService: {e}")),
+        };
+        if a.metadata.name != name {
+            self.reject_mandatory(
+                &key,
+                format!(
+                    "APIService stored as `{}` under the key of `{name}`",
+                    a.metadata.name
+                ),
+            );
+        } else if let Some(why) = invalid_registration(&a) {
+            self.reject_mandatory(
+                &key,
+                format!(
+                    "APIService `{name}` has an invalid name, group or version ({why}): a \
+                     registration is never dropped"
+                ),
+            );
+        } else if super::export::is_server_managed_api_service(&a) {
+            self.skip(
+                &key,
+                "server-managed local APIService (automanaged; re-registered by the server)",
+            );
+        } else {
+            self.reject_mandatory(
+                &key,
+                "remote or user-owned APIService (spec.service backend / caBundle) is not \
+                 imported by this build: drop it from the source and re-register it on the \
+                 target after the import",
+            );
+        }
     }
 
     fn other(&mut self, kv: &SourceKv, key: &str) {
@@ -1097,7 +1279,11 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
         },
     };
     for r in &src.rejects {
-        p.reject(&r.key, r.reason.clone());
+        if r.mandatory {
+            p.reject_mandatory(&r.key, r.reason.clone());
+        } else {
+            p.reject(&r.key, r.reason.clone());
+        }
     }
     let mut kvs: Vec<&SourceKv> = src.kvs.iter().collect();
     kvs.sort_by(|a, b| a.key.cmp(&b.key));
@@ -1112,6 +1298,32 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
             p.reject_mandatory(&key, super::dra::reject_reason(&key));
             continue;
         }
+        // RC16FA-06-C: next to the DRA gate, so a leased, undecodable or malformed
+        // APIService key is never skipped or ordinarily rejected.
+        if kv.key.starts_with(APIREGISTRATION_PREFIX) {
+            p.api_service(kv);
+            continue;
+        }
+        // F-329: likewise for CRDs. A CRD key with a malformed (non-UTF-8) name
+        // or an unexpected lease is a mandatory reject: rejecting it ordinarily
+        // or skipping it would drop the CRD and all of its objects unread, and
+        // a leased CRD is never imported as a permanent one.
+        if kv.key.starts_with(rk_crd::CRD_PREFIX.as_bytes()) {
+            match core::str::from_utf8(&kv.key) {
+                Err(_) => p.reject_mandatory(
+                    &String::from_utf8_lossy(&kv.key),
+                    "CustomResourceDefinition key is not UTF-8 (a malformed name): the \
+                     definition and all of its objects cannot be imported",
+                ),
+                Ok(key) if kv.lease != 0 => p.reject_mandatory(
+                    key,
+                    "CustomResourceDefinition bound to an etcd lease (TTL): upstream never \
+                     leases a definition, and RustKube does not import it as a permanent one",
+                ),
+                Ok(key) => p.crd(kv, key),
+            }
+            continue;
+        }
         let Ok(key) = core::str::from_utf8(&kv.key) else {
             p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8");
             continue;
@@ -1122,10 +1334,6 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
             p.skip(key, reason);
         } else if kv.lease != 0 {
             p.skip(key, "bound to an etcd lease (TTL); not migrated");
-        } else if key.starts_with(rk_crd::CRD_PREFIX) {
-            if let Err(e) = p.crd(kv, key) {
-                p.reject(key, e);
-            }
         } else {
             rest.push((kv, key));
         }
@@ -1210,6 +1418,9 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
     p.report
         .exported_pvs_pending_node_verification
         .sort_by(|a, b| a.name.cmp(&b.name));
+    p.report
+        .helm_charts
+        .sort_by(|a, b| (&a.namespace, &a.name, &a.kind).cmp(&(&b.namespace, &b.name, &b.kind)));
     let compacted = if src.compacted_rev == 0 {
         0
     } else {

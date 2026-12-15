@@ -98,10 +98,13 @@
 )]
 
 pub mod api;
+pub mod apparmor;
 pub mod cgroup;
 pub mod client;
 pub mod codec;
 pub mod crilog;
+pub mod devcg;
+pub mod exetrim;
 pub mod exitinfo;
 pub mod handlers;
 pub mod ids;

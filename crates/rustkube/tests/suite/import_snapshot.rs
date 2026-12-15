@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 
 use super::{cli, s, test_dir, wal};
 
+mod integrity;
+
 // ---------------------------------------------------------------- event log
 
 enum Op {
@@ -782,69 +784,89 @@ fn etcd_snapshot_imports_crds_first_with_exact_revisions_and_server_layout() {
     store.shutdown();
 }
 
+/// RC16FA-02-A/08-C: a finished import is never replaced, with or without --force
+/// (move it aside or pass a fresh --data-dir), whether or not a store has it open;
+/// the same source into a fresh dir yields the identical checkpoint.
+/// It reopens a WAL right after closing it, so it runs in its own process.
 #[test]
-fn reimport_refuses_without_force_and_is_idempotent_with_it() {
+fn reimport_is_refused_with_or_without_force() {
+    super::in_own_process("import_snapshot::reimport_is_refused_with_or_without_force_alone");
+}
+
+#[test]
+#[ignore = "run in its own process by reimport_is_refused_with_or_without_force"]
+fn reimport_is_refused_with_or_without_force_alone() {
     let root = test_dir("import-force");
     let snap = write_fixture(&root, "etcd.db", &etcd_snapshot(&history(false)));
     let dd = root.join("data");
     let (code, first, _) = import(&[s(&snap), "--data-dir", s(&dd)]);
     assert_eq!(code, 0, "{first}");
 
-    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd)]);
-    assert_eq!(code, 4, "{v}");
-    assert_eq!(v["error"]["kind"], "refused");
-
-    // A running store holds the WAL lock: even --force is refused.
+    let refused = |extra: &[&str]| {
+        let mut args = vec![s(&snap), "--data-dir", s(&dd)];
+        args.extend_from_slice(extra);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 4, "{extra:?}: {v}");
+        assert_eq!(v["error"]["kind"], "refused", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("fresh --data-dir"),
+            "{v}"
+        );
+    };
+    refused(&[]);
     let store = open_imported(&dd);
-    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd), "--force"]);
-    assert_eq!(code, 4, "{v}");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("running server"),
-        "{v}"
-    );
+    refused(&["--force"]);
     store.shutdown();
     drop(store);
-
-    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd), "--force"]);
-    assert_eq!(code, 0, "{v}");
-    assert_eq!(v["checkpoint_sha256"], first["checkpoint_sha256"]);
-    assert_eq!(v["previous_identical"], true, "{v}");
-    let kept = PathBuf::from(v["replaced_store"].as_str().unwrap());
-    assert!(kept.join("checkpoints").is_dir());
+    refused(&["--force"]);
+    assert!(!dd.join("rk-import.pending").exists());
     let (head, m) = entries(&open_imported(&dd));
     assert_eq!((head, m.len()), (rv(16), 11));
+
+    let (code, again, _) = import(&[s(&snap), "--data-dir", s(&root.join("fresh"))]);
+    assert_eq!(code, 0, "{again}");
+    assert_eq!(again["checkpoint_sha256"], first["checkpoint_sha256"]);
 }
 
+/// A kine `state.db` imports exactly what the etcd snapshot of the same history does;
+/// a `-wal` sidecar holding frames is refused (RC16FA-03, rc17), never applied.
 #[test]
-fn kine_sqlite_with_wal_yields_the_identical_store() {
+fn kine_sqlite_yields_the_identical_store_and_wal_frames_are_refused() {
     let root = test_dir("import-kine");
     let h = history(false);
     let etcd = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
     let (code, e, _) = import(&[s(&etcd), "--data-dir", s(&root.join("e")), "--dry-run"]);
     assert_eq!(code, 0, "{e}");
 
-    // Base file: all but the last two events; the WAL commits the rest.
     let rows = kine_rows(&h);
     let base = sqlite_db(&rows[..rows.len() - 2]);
     let full = sqlite_db(&rows);
     assert_eq!(base.len(), full.len(), "same page layout");
-    let db = write_fixture(&root, "state.db", &base);
-    let (code, partial, _) = import(&[s(&db), "--data-dir", s(&root.join("p")), "--dry-run"]);
-    assert_eq!(code, 0, "{partial}");
-    assert_ne!(partial["checkpoint_sha256"], e["checkpoint_sha256"]);
-
-    write_fixture(&root, "state.db-wal", &sqlite_wal(&base, &full));
+    let db = write_fixture(&root, "state.db", &full);
     let (code, k, _) = import(&[s(&db), "--data-dir", s(&root.join("k"))]);
     assert_eq!(code, 0, "{k}");
     assert_eq!(k["format"], "sqlite");
     assert_eq!(
         k["checkpoint_sha256"], e["checkpoint_sha256"],
-        "kine + WAL == etcd: {k}"
+        "kine == etcd: {k}"
     );
-    assert!(k["notes"][0].as_str().unwrap().contains("WAL"), "{k}");
+
+    // The same history split between the database and a WAL commit is refused.
+    let db = write_fixture(&root, "split.db", &base);
+    write_fixture(&root, "split.db-wal", &sqlite_wal(&base, &full));
+    let (code, v, _) = import(&[s(&db), "--data-dir", s(&root.join("w"))]);
+    assert_eq!(code, 4, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("may contain frames"),
+        "{v}"
+    );
+    assert!(!root.join("w").exists());
 }
 
 #[test]
@@ -2500,4 +2522,1277 @@ fn precheck_reports_local_path_reclaim_delete_and_classless_local_pvs() {
         "{}",
         clean_out.stdout
     );
+}
+
+/// Cutover preflight: NetworkPolicies in the source are never imported into a target
+/// that nothing enforces (`--network-policy=off`), which would fail open.
+#[test]
+fn network_policies_refuse_an_unenforced_target() {
+    let root = test_dir("import-netpol");
+    let ns = json!({"apiVersion": "v1", "kind": "Namespace",
+        "metadata": {"name": "demo", "uid": "e0000000-0000-4000-8000-000000000001"}});
+    let deny = json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+        "metadata": {"name": "default-deny", "namespace": "demo",
+            "uid": "e0000000-0000-4000-8000-000000000002"},
+        "spec": {"podSelector": {}, "policyTypes": ["Ingress"]}});
+    let cm = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "plain", "namespace": "demo",
+            "uid": "e0000000-0000-4000-8000-000000000003"},
+        "data": {"a": "b"}});
+    let bundle = |items: Vec<Value>| {
+        serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "List", "items": items})).unwrap()
+    };
+    let with = write_fixture(
+        &root,
+        "with.json",
+        &bundle(vec![ns.clone(), deny, cm.clone()]),
+    );
+    let without = write_fixture(&root, "without.json", &bundle(vec![ns, cm]));
+
+    // `off` with a policy in the source: refused, reported, nothing written.
+    let dd = root.join("off");
+    let (code, v, _) = import(&[s(&with), "--data-dir", s(&dd), "--network-policy", "off"]);
+    assert_eq!(code, 4, "{v}");
+    assert_eq!(v["error"]["kind"], "refused", "{v}");
+    assert_eq!(v["network_policies"], 1, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("NetworkPolicy"),
+        "{v}"
+    );
+    assert!(
+        !dd.join("store").exists(),
+        "a refused import writes nothing"
+    );
+    // The read-only precheck flags it too.
+    let (code, v, _) = import(&[s(&with), "--precheck", "--network-policy", "off"]);
+    assert_eq!((code, &v["error"]["kind"]), (4, &json!("refused")), "{v}");
+
+    // The native enforcer (also the default, as on the server) or an
+    // acknowledged external one imports it.
+    for mode in ["", "native", "external"] {
+        let dd = root.join(format!("ok-{mode}"));
+        let mut args = vec![s(&with), "--data-dir", s(&dd)];
+        if !mode.is_empty() {
+            args.extend(["--network-policy", mode]);
+        }
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 0, "{mode}: {v}");
+        assert_eq!(v["network_policies"], 1, "{v}");
+        assert!(
+            entries(&open_imported(&dd))
+                .1
+                .contains_key("/registry/networkpolicies/demo/default-deny")
+        );
+    }
+
+    // `off` without any policy is fine; an unknown mode is a usage error.
+    let dd = root.join("none");
+    let (code, v, _) = import(&[
+        s(&without),
+        "--data-dir",
+        s(&dd),
+        "--dry-run",
+        "--network-policy",
+        "off",
+    ]);
+    assert_eq!((code, &v["network_policies"]), (0, &json!(0)), "{v}");
+    let o = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&with),
+        "--data-dir",
+        s(&dd),
+        "--dry-run",
+        "--network-policy",
+        "kube-router",
+    ]);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    let said = format!("{}{}", o.stdout, o.stderr);
+    assert!(said.contains("--network-policy must be"), "{said}");
+}
+
+/// K3s `helm.cattle.io` objects import, but nothing processes them after cutover:
+/// the precheck warns (listing each one) without changing the exit code.
+#[test]
+fn helm_chart_objects_warn_without_failing() {
+    let root = test_dir("import-helm");
+    let crd_value = |plural: &str, kind: &str, uid: &str| -> Value {
+        serde_json::from_slice(&crd(
+            "helm.cattle.io",
+            plural,
+            kind,
+            true,
+            &[("v1", true)],
+            uid,
+        ))
+        .unwrap()
+    };
+    let items = vec![
+        json!({"apiVersion": "v1", "kind": "Namespace",
+            "metadata": {"name": "kube-system", "uid": "f0000000-0000-4000-8000-000000000001"}}),
+        crd_value(
+            "helmcharts",
+            "HelmChart",
+            "f0000000-0000-4000-8000-000000000002",
+        ),
+        crd_value(
+            "helmchartconfigs",
+            "HelmChartConfig",
+            "f0000000-0000-4000-8000-000000000003",
+        ),
+        json!({"apiVersion": "helm.cattle.io/v1", "kind": "HelmChart",
+            "metadata": {"name": "tailscale-operator", "namespace": "kube-system",
+                "uid": "f0000000-0000-4000-8000-000000000004"},
+            "spec": {"chart": "tailscale-operator", "version": "1.80.0",
+                "repo": "https://pkgs.tailscale.com/helmcharts"}}),
+        json!({"apiVersion": "helm.cattle.io/v1", "kind": "HelmChartConfig",
+            "metadata": {"name": "traefik", "namespace": "kube-system",
+                "uid": "f0000000-0000-4000-8000-000000000005"},
+            "spec": {"valuesContent": "a: b"}}),
+    ];
+    let file = write_fixture(
+        &root,
+        "helm.json",
+        &serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "List", "items": items})).unwrap(),
+    );
+
+    let (code, v, _) = import(&[s(&file), "--precheck"]);
+    assert_eq!(code, 0, "a warning only: {v}");
+    assert_eq!(
+        v["helm_charts"],
+        json!([
+            {"kind": "HelmChart", "namespace": "kube-system", "name": "tailscale-operator",
+             "chart": "tailscale-operator", "version": "1.80.0",
+             "repo": "https://pkgs.tailscale.com/helmcharts"},
+            {"kind": "HelmChartConfig", "namespace": "kube-system", "name": "traefik",
+             "chart": "", "version": "", "repo": ""},
+        ]),
+        "{v}"
+    );
+
+    let o = cli(&["migrate", "import-snapshot", s(&file), "--precheck"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.contains("WARNING: 2 K3s Helm object(s)"),
+        "{}",
+        o.stdout
+    );
+    assert!(
+        o.stdout.contains("upgrade them with `helm` directly"),
+        "{}",
+        o.stdout
+    );
+    assert!(
+        o.stdout.contains(
+            "HelmChart kube-system/tailscale-operator chart=tailscale-operator version=1.80.0 \
+             repo=https://pkgs.tailscale.com/helmcharts"
+        ),
+        "{}",
+        o.stdout
+    );
+}
+
+// ---------------------------------------------------------------- F-329 A2-3
+
+const CRD_KEY: &str = "/registry/apiextensions.k8s.io/customresourcedefinitions/";
+
+/// Every mode refuses the source with exit 6 and leaves the target absent:
+/// each `(key, reason)` is a mandatory reject `--skip-rejects` cannot pass,
+/// and each of `deps` (a dependent custom resource) is rejected too.
+fn assert_mandatory_crd_rejects(
+    root: &Path,
+    label: &str,
+    src: &Path,
+    want: &[(String, &str)],
+    deps: &[&str],
+) {
+    for (mode, flags) in [
+        ("precheck", &["--precheck"][..]),
+        ("precheck-skip", &["--precheck", "--skip-rejects"][..]),
+        ("import", &[][..]),
+        ("import-skip", &["--skip-rejects"][..]),
+    ] {
+        let dd = root.join(format!("dd-{label}-{mode}"));
+        let mut args = vec![s(src), "--data-dir", s(&dd)];
+        args.extend_from_slice(flags);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 6, "{label}/{mode}: {v}");
+        for (key, reason) in want {
+            let r = v["rejects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["key"] == key.as_str())
+                .unwrap_or_else(|| panic!("{label}/{mode}: no reject for {key}: {v}"));
+            assert_eq!(r["mandatory"], true, "{label}/{mode}: {v}");
+            assert!(
+                r["reason"].as_str().unwrap().contains(reason),
+                "{label}/{mode}: {v}"
+            );
+        }
+        for dep in deps {
+            assert!(
+                v["rejects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["key"] == *dep),
+                "{label}/{mode}: {dep} must be rejected: {v}"
+            );
+        }
+        assert!(!dd.exists(), "{label}/{mode}: nothing may be installed");
+    }
+}
+
+/// CRD bundle items that cannot be imported faithfully (A2-3, A2-R3-1), each
+/// with its custom resource, next to a valid unrelated ConfigMap: upstream's
+/// v1 view of a legacy non-pruning CRD (`preserveUnknownFields: true`), the
+/// same CRD as a `v1beta1` item (upstream serves CRDs only as `v1`), a `v1`
+/// CRD whose `metadata.name` is not a string (no storage key), and an identical
+/// second copy of a valid CRD (one definition: no reject).
+#[test]
+fn non_pruning_crd_in_a_bundle_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-puf-bundle");
+    let fixture = |name: &str| -> Value {
+        let path = format!(
+            "{}/tests/fixtures/crd_v1beta1/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let crd = fixture("relics.v1.json");
+    assert_eq!(crd["spec"]["preserveUnknownFields"], true);
+    let beta = fixture("relics.stored.json");
+    assert_eq!(beta["apiVersion"], "apiextensions.k8s.io/v1beta1");
+    let cr = json!({"apiVersion": "example.com/v1", "kind": "Relic",
+        "metadata": {"name": "r1", "uid": "d0000000-0000-4000-8000-0000000000a1"},
+        "spec": {"free": "form"}});
+    let unkeyable = json!({"apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": 7, "uid": "d0000000-0000-4000-8000-0000000000a2"},
+        "spec": {"group": "example.com", "scope": "Cluster", "preserveUnknownFields": true,
+            "names": {"plural": "malformeds", "singular": "malformed", "kind": "Malformed",
+                "listKind": "MalformedList"},
+            "versions": [{"name": "v1", "served": true, "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object",
+                    "x-kubernetes-preserve-unknown-fields": true}}}]}});
+    let unkeyable_cr = json!({"apiVersion": "example.com/v1", "kind": "Malformed",
+        "metadata": {"name": "m1", "uid": "d0000000-0000-4000-8000-0000000000a3"}});
+    let widgets = fixture("widgets.v1.json");
+    let configmap = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "keep", "namespace": "default",
+            "uid": "d0000000-0000-4000-8000-0000000000a4"},
+        "data": {"a": "b"}});
+    let bundle = json!({"apiVersion": "v1", "kind": "List", "items": [
+        crd, cr, beta, unkeyable, unkeyable_cr, widgets.clone(), widgets, configmap]});
+    let file = write_fixture(&root, "bundle.json", &serde_json::to_vec(&bundle).unwrap());
+    let want = [
+        (
+            format!("{CRD_KEY}relics.example.com"),
+            rustkube::migrate::crd_v1beta1::PRESERVE_UNKNOWN_FIELDS_REASON,
+        ),
+        (
+            "apiextensions.k8s.io/v1beta1 CustomResourceDefinition /relics.example.com".to_owned(),
+            "must be apiextensions.k8s.io/v1",
+        ),
+        (
+            "apiextensions.k8s.io/v1 CustomResourceDefinition /".to_owned(),
+            "without apiVersion, kind or metadata.name",
+        ),
+    ];
+    let deps = [
+        "/registry/example.com/relics/r1",
+        "/registry/example.com/malformeds/m1",
+    ];
+    assert_mandatory_crd_rejects(&root, "bundle", &file, &want, &deps);
+    let (_, v, _) = import(&[s(&file), "--precheck", "--data-dir", s(&root.join("dd-x"))]);
+    let dup = format!("{CRD_KEY}widgets.example.com");
+    assert!(
+        v["rejects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["key"] != dup.as_str()),
+        "an identical copy is one definition, never a reject: {v}"
+    );
+}
+
+/// Two copies of one CustomResourceDefinition in a bundle: identical copies are
+/// one definition (imported once, no reject); copies that differ in any field are
+/// corrupt (exit 3) in every mode, so `--skip-rejects` never picks one.
+#[test]
+fn crd_copies_in_a_bundle_are_one_or_corrupt() {
+    let root = test_dir("import-crd-copies");
+    let path = format!(
+        "{}/tests/fixtures/crd_v1beta1/widgets.v1.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let crd: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let same = json!({"apiVersion": "v1", "kind": "List", "items": [crd.clone(), crd.clone()]});
+    let same = write_fixture(&root, "same.json", &serde_json::to_vec(&same).unwrap());
+    for (mode, flags) in [("precheck", &["--precheck"][..]), ("import", &[][..])] {
+        let dd = root.join(format!("dd-same-{mode}"));
+        let mut args = vec![s(&same), "--data-dir", s(&dd)];
+        args.extend_from_slice(flags);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 0, "same/{mode}: {v}");
+        assert_eq!(v["rejects"], json!([]), "same/{mode}: {v}");
+        assert_eq!(v["crds"], 1, "same/{mode}: {v}");
+    }
+    let mut other = crd.clone();
+    other["metadata"]["labels"]["copy"] = json!("second");
+    let differ = json!({"apiVersion": "v1", "kind": "List", "items": [crd, other]});
+    let differ = write_fixture(&root, "differ.json", &serde_json::to_vec(&differ).unwrap());
+    for (mode, flags) in [
+        ("precheck", &["--precheck"][..]),
+        ("precheck-skip", &["--precheck", "--skip-rejects"][..]),
+        ("import", &[][..]),
+        ("import-skip", &["--skip-rejects"][..]),
+    ] {
+        let dd = root.join(format!("dd-differ-{mode}"));
+        let mut args = vec![s(&differ), "--data-dir", s(&dd)];
+        args.extend_from_slice(flags);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 3, "differ/{mode}: {v}");
+        assert_eq!(v["error"]["kind"], "corrupt", "differ/{mode}: {v}");
+        assert!(!dd.exists(), "differ/{mode}: nothing may be installed");
+    }
+}
+
+/// CRD values that do not decode as a CRD (A2-3, A2-R2-2): `v1beta1` JSON
+/// truncated or nested deeper than the parser allows, an empty live value,
+/// and `v1` JSON that fails to decode, the last two with a dependent custom
+/// resource.
+#[test]
+fn unreadable_crd_values_are_mandatory_rejects() {
+    let root = test_dir("import-crd-undecodable");
+    let mut schema = String::from(r#"{"type":"string"}"#);
+    for _ in 0..70 {
+        schema = format!(r#"{{"type":"object","properties":{{"x":{schema}}}}}"#);
+    }
+    let deep = format!(
+        r#"{{"apiVersion":"apiextensions.k8s.io/v1beta1","kind":"CustomResourceDefinition",
+        "metadata":{{"name":"deeps.example.com","uid":"u-deep"}},
+        "spec":{{"group":"example.com","version":"v1","scope":"Cluster",
+         "names":{{"plural":"deeps","kind":"Deep"}},"preserveUnknownFields":false,
+         "validation":{{"openAPIV3Schema":{schema}}}}}}}"#
+    );
+    let bad_v1 = br#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+        "metadata":{"name":"badv1s.example.com","uid":"u-badv1"},"spec":{"group":5}}"#;
+    let (empty_cr, bad_v1_cr) = (
+        "/registry/example.com/empties/e1",
+        "/registry/example.com/badv1s/demo/b1",
+    );
+    let h = [
+        put(5, &format!("{CRD_KEY}deeps.example.com"), deep.into_bytes()),
+        put(
+            6,
+            &format!("{CRD_KEY}broken.example.com"),
+            br#"{"apiVersion":"apiextensions.k8s.io/v1beta1","kind":"CustomResourceDefin"#.to_vec(),
+        ),
+        put(
+            7,
+            "/registry/configmaps/demo/cm1",
+            configmap_pb("demo", "cm1", "a0000000-0000-4000-8000-0000000000a7"),
+        ),
+        put(8, &format!("{CRD_KEY}empties.example.com"), Vec::new()),
+        put(9, &format!("{CRD_KEY}badv1s.example.com"), bad_v1.to_vec()),
+        put(
+            10,
+            empty_cr,
+            cr(
+                "example.com/v1",
+                "Empty",
+                None,
+                "e1",
+                "b0000000-0000-4000-8000-0000000000e1",
+                json!({}),
+                None,
+            ),
+        ),
+        put(
+            11,
+            bad_v1_cr,
+            cr(
+                "example.com/v1",
+                "Badv1",
+                Some("demo"),
+                "b1",
+                "b0000000-0000-4000-8000-0000000000b1",
+                json!({}),
+                None,
+            ),
+        ),
+    ];
+    let snap = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
+    let want = [
+        (format!("{CRD_KEY}deeps.example.com"), "not decodable JSON"),
+        (format!("{CRD_KEY}broken.example.com"), "not decodable JSON"),
+        (
+            format!("{CRD_KEY}empties.example.com"),
+            "neither a Kubernetes protobuf envelope nor JSON",
+        ),
+        (format!("{CRD_KEY}badv1s.example.com"), "JSON decode"),
+    ];
+    assert_mandatory_crd_rejects(&root, "etcd", &snap, &want, &[empty_cr, bad_v1_cr]);
+}
+
+/// A JSON value from the F-329 fixtures.
+fn crd_fixture(name: &str) -> Value {
+    let path = format!(
+        "{}/tests/fixtures/crd_v1beta1/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+/// `v` without `apiVersion` and `kind`, as a typed list's items may be.
+fn without_type_meta(mut v: Value) -> Value {
+    let o = v.as_object_mut().unwrap();
+    o.remove("apiVersion");
+    o.remove("kind");
+    v
+}
+
+fn crd_list(api_version: &str, items: &[Value]) -> Value {
+    json!({"apiVersion": api_version, "kind": "CustomResourceDefinitionList",
+        "metadata": {}, "items": items})
+}
+
+/// Concatenated JSON documents, as a bundle file holds them.
+fn bundle_docs(root: &Path, name: &str, docs: &[Value]) -> PathBuf {
+    let text: Vec<String> = docs.iter().map(Value::to_string).collect();
+    write_fixture(root, name, text.join("\n").as_bytes())
+}
+
+/// A pruning cluster-scoped CRD `things.example.com` and its custom resource.
+fn things_crd() -> Vec<u8> {
+    crd(
+        "example.com",
+        "things",
+        "Thing",
+        false,
+        &[("v1", true)],
+        "c0000000-0000-4000-8000-0000000000f1",
+    )
+}
+
+fn thing_cr() -> Vec<u8> {
+    cr(
+        "example.com/v1",
+        "Thing",
+        None,
+        "t1",
+        "b0000000-0000-4000-8000-0000000000f1",
+        json!({"size": 1}),
+        None,
+    )
+}
+
+fn plain_configmap() -> Ev {
+    put(
+        5,
+        "/registry/configmaps/default/plain",
+        configmap_pb("default", "plain", "10000000-0000-4000-8000-0000000000f4"),
+    )
+}
+
+/// F-329 A2-R4-1: a typed `CustomResourceDefinitionList` whose item omits its
+/// TypeMeta (upstream allows it): a pruning CRD and its custom resource import in
+/// every mode.
+#[test]
+fn typed_crd_list_with_an_untyped_item_imports() {
+    let root = test_dir("import-crd-typed-list-ok");
+    let things: Value = serde_json::from_slice(&things_crd()).unwrap();
+    let thing: Value = serde_json::from_slice(&thing_cr()).unwrap();
+    let ok = bundle_docs(
+        &root,
+        "typed-ok.json",
+        &[
+            crd_list("apiextensions.k8s.io/v1", &[without_type_meta(things)]),
+            thing,
+        ],
+    );
+    for (mode, flags) in [
+        ("precheck", &["--precheck"][..]),
+        ("precheck-skip", &["--precheck", "--skip-rejects"][..]),
+        ("import", &[][..]),
+        ("import-skip", &["--skip-rejects"][..]),
+    ] {
+        let dd = root.join(format!("dd-typed-ok-{mode}"));
+        let mut args = vec![s(&ok), "--data-dir", s(&dd)];
+        args.extend_from_slice(flags);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 0, "typed-ok/{mode}: {v}");
+        assert_eq!(v["rejects"], json!([]), "typed-ok/{mode}: {v}");
+        assert_eq!(
+            v["resources"]["things.example.com"], 1,
+            "typed-ok/{mode}: {v}"
+        );
+    }
+}
+
+/// F-329 A2-R4-1: typed `CustomResourceDefinitionList`s whose items omit their
+/// TypeMeta: upstream's v1 view of a non-pruning CRD, the same CRD in a `v1beta1`
+/// typed list, their custom resource and a valid ConfigMap are refused (exit 6,
+/// nothing installed, also with --skip-rejects).
+#[test]
+fn typed_crd_lists_with_untyped_unreadable_items_are_mandatory_rejects() {
+    let root = test_dir("import-crd-typed-lists-refused");
+    let relic = json!({"apiVersion": "example.com/v1", "kind": "Relic",
+        "metadata": {"name": "r1", "uid": "d0000000-0000-4000-8000-0000000000f2"},
+        "spec": {"free": "form"}});
+    let configmap = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "keep", "namespace": "default",
+            "uid": "d0000000-0000-4000-8000-0000000000f3"},
+        "data": {"a": "b"}});
+    let refused = bundle_docs(
+        &root,
+        "typed-refused.json",
+        &[
+            crd_list(
+                "apiextensions.k8s.io/v1",
+                &[without_type_meta(crd_fixture("relics.v1.json"))],
+            ),
+            crd_list(
+                "apiextensions.k8s.io/v1beta1",
+                &[without_type_meta(crd_fixture("relics.stored.json"))],
+            ),
+            relic,
+            configmap,
+        ],
+    );
+    let want = [
+        (
+            format!("{CRD_KEY}relics.example.com"),
+            rustkube::migrate::crd_v1beta1::PRESERVE_UNKNOWN_FIELDS_REASON,
+        ),
+        (
+            "apiextensions.k8s.io/v1beta1 CustomResourceDefinition /relics.example.com".to_owned(),
+            "must be apiextensions.k8s.io/v1",
+        ),
+    ];
+    let deps = ["/registry/example.com/relics/r1"];
+    assert_mandatory_crd_rejects(&root, "typed", &refused, &want, &deps);
+}
+
+/// F-329 A2-R4-2: in etcd and kine snapshots, a CRD key with a malformed
+/// (non-UTF-8) name, with its custom resource and an unrelated ConfigMap, is a
+/// mandatory reject: exit 6 in every mode, nothing installed.
+#[test]
+fn crd_key_with_a_malformed_name_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-bad-key");
+    let relics = serde_json::to_vec(&crd_fixture("relics.stored.json")).unwrap();
+    let relic = cr(
+        "example.com/v1",
+        "Relic",
+        None,
+        "r1",
+        "b0000000-0000-4000-8000-0000000000f5",
+        json!({"free": "form"}),
+        None,
+    );
+    // A placeholder key, patched to end in 0xff after encoding.
+    let placeholder = format!("{CRD_KEY}relics.example.coX");
+    let mut bad = placeholder.clone().into_bytes();
+    *bad.last_mut().unwrap() = 0xff;
+    let h = [
+        plain_configmap(),
+        put(6, &placeholder, relics),
+        put(7, "/registry/example.com/relics/r1", relic),
+    ];
+    let want = [(
+        format!("{CRD_KEY}relics.example.co\u{fffd}"),
+        "key is not UTF-8",
+    )];
+    let deps = ["/registry/example.com/relics/r1"];
+    for (label, snap) in [
+        (
+            "bad-etcd",
+            patch_etcd_bytes(etcd_snapshot(&h), placeholder.as_bytes(), &bad),
+        ),
+        (
+            "bad-kine",
+            patch_sqlite_bytes(sqlite_db(&kine_rows(&h)), placeholder.as_bytes(), &bad),
+        ),
+    ] {
+        let file = write_fixture(&root, &format!("{label}.db"), &snap);
+        assert_mandatory_crd_rejects(&root, label, &file, &want, &deps);
+    }
+}
+
+/// F-329 A2-R4-2: in etcd and kine snapshots, a leased CRD key, with its custom
+/// resource and an unrelated ConfigMap, is a mandatory reject: exit 6 in every
+/// mode, nothing installed, and no leased CRD imported as a permanent one.
+#[test]
+fn leased_crd_key_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-leased-key");
+    let h = [
+        plain_configmap(),
+        Ev {
+            rev: 6,
+            key: format!("{CRD_KEY}things.example.com"),
+            op: Op::Put(things_crd()),
+            lease: 7,
+        },
+        put(7, "/registry/example.com/things/t1", thing_cr()),
+    ];
+    let want = [(format!("{CRD_KEY}things.example.com"), "etcd lease (TTL)")];
+    let deps = ["/registry/example.com/things/t1"];
+    for (label, snap) in [
+        ("leased-etcd", etcd_snapshot(&h)),
+        ("leased-kine", sqlite_db(&kine_rows(&h))),
+    ] {
+        let file = write_fixture(&root, &format!("{label}.db"), &snap);
+        assert_mandatory_crd_rejects(&root, label, &file, &want, &deps);
+    }
+}
+
+/// F-329 A2-R5-1/R5-2: `--skip-rejects` refuses `src` too (exit 6) and publishes
+/// nothing: no unrelated key (the ConfigMap) is installed without the definition.
+fn assert_skip_publishes_nothing(root: &Path, label: &str, src: &Path) {
+    let dd = root.join(format!("dd-{label}-skip-first"));
+    let (code, v, _) = import(&[s(src), "--data-dir", s(&dd), "--skip-rejects"]);
+    assert!(
+        code == 6 && !dd.exists(),
+        "{label}: --skip-rejects exited {code} and published {}: {v}",
+        if dd.exists() { "the target" } else { "nothing" }
+    );
+}
+
+/// F-329 A2-R5-1: a bundle's (pruning) v1 CRD whose name has a `/` keys under an
+/// extra path segment and is a mandatory reject, next to its custom resource and
+/// a ConfigMap.
+#[test]
+fn bundle_crd_name_with_a_slash_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-slash-name");
+    let mut things: Value = serde_json::from_slice(&things_crd()).unwrap();
+    things["metadata"]["name"] = json!("things.example.com/extra");
+    let thing: Value = serde_json::from_slice(&thing_cr()).unwrap();
+    let configmap = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "keep", "namespace": "default",
+            "uid": "d0000000-0000-4000-8000-0000000000f6"},
+        "data": {"a": "b"}});
+    let file = bundle_docs(&root, "slash.json", &[things, thing, configmap]);
+    let want = [(
+        format!("{CRD_KEY}things.example.com/extra"),
+        "must be spec.names.plural",
+    )];
+    let deps = ["/registry/example.com/things/t1"];
+    assert_skip_publishes_nothing(&root, "slash", &file);
+    assert_mandatory_crd_rejects(&root, "slash", &file, &want, &deps);
+}
+
+/// F-329 A2-R6: `src` is refused in every mode (exit 6, each of `want` a
+/// mandatory reject, each of `deps` rejected), `--skip-rejects` publishes
+/// nothing, and the source file is left byte-identical.
+fn assert_refused_unchanged(
+    root: &Path,
+    label: &str,
+    src: &Path,
+    want: &[(String, &str)],
+    deps: &[&str],
+) {
+    let before = fs::read(src).unwrap();
+    assert_skip_publishes_nothing(root, label, src);
+    assert_mandatory_crd_rejects(root, label, src, want, deps);
+    assert_eq!(
+        fs::read(src).unwrap(),
+        before,
+        "{label}: the source changed"
+    );
+}
+
+/// A stored F-329 fixture's exact text (never re-encoded) with `from` replaced
+/// by `to`.
+fn fixture_text_with(name: &str, from: &str, to: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/tests/fixtures/crd_v1beta1/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains(from), "{name}: {from}");
+    text.replacen(from, to, 1).into_bytes()
+}
+
+/// The Oldie custom resource of `oldies.example.com`.
+fn oldie_cr() -> (&'static str, Vec<u8>) {
+    (
+        "/registry/example.com/oldies/ns1/o1",
+        cr(
+            "example.com/v1",
+            "Oldie",
+            Some("ns1"),
+            "o1",
+            "b0000000-0000-4000-8000-0000000000f9",
+            json!({"mode": "manual"}),
+            None,
+        ),
+    )
+}
+
+/// The source forms of the F-329 refusal tests.
+#[derive(Clone, Copy)]
+enum Form {
+    Etcd,
+    Kine,
+    Bundle,
+}
+
+/// An unrelated ConfigMap bundle document.
+const KEEP_CM: &str = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"keep","namespace":"default","uid":"d0000000-0000-4000-8000-0000000000fa"},"data":{"a":"b"}}"#;
+
+/// One stored CRD value (`crd`, under `CRD_KEY` + `name`) next to an unrelated
+/// ConfigMap and, when given, a custom resource of it, refused with `reason`.
+struct Refusal {
+    name: String,
+    crd: Vec<u8>,
+    cr: Option<(String, Vec<u8>)>,
+    /// Whether a bundle keys the custom resource (and rejects it as a dependent).
+    bundle_keys_cr: bool,
+    reason: &'static str,
+}
+
+impl Refusal {
+    fn new(name: &str, crd: Vec<u8>, reason: &'static str) -> Self {
+        Self {
+            name: name.to_owned(),
+            crd,
+            cr: None,
+            bundle_keys_cr: true,
+            reason,
+        }
+    }
+
+    fn cr(mut self, (key, cr): (&str, Vec<u8>)) -> Self {
+        self.cr = Some((key.to_owned(), cr));
+        self
+    }
+
+    /// The source as `form` (bundle documents keep their exact text).
+    fn write(&self, root: &Path, form: Form) -> PathBuf {
+        let key = format!("{CRD_KEY}{}", self.name);
+        let mut h = vec![plain_configmap(), put(6, &key, self.crd.clone())];
+        h.extend(self.cr.iter().map(|(k, v)| put(7, k, v.clone())));
+        match form {
+            Form::Etcd => write_fixture(root, "src.db", &etcd_snapshot(&h)),
+            Form::Kine => write_fixture(root, "src.db", &sqlite_db(&kine_rows(&h))),
+            Form::Bundle => {
+                let mut text = self.crd.clone();
+                for doc in self.cr.iter().map(|(_, v)| v.as_slice()) {
+                    text.push(b'\n');
+                    text.extend_from_slice(doc);
+                }
+                text.push(b'\n');
+                text.extend_from_slice(KEEP_CM.as_bytes());
+                write_fixture(root, "src.json", &text)
+            }
+        }
+    }
+
+    /// Refused in every mode, `--skip-rejects` publishing nothing, the source
+    /// unchanged ([`assert_refused_unchanged`]).
+    fn refused(&self, label: &str, form: Form) {
+        let root = test_dir(label);
+        let file = self.write(&root, form);
+        let want = [(format!("{CRD_KEY}{}", self.name), self.reason)];
+        let deps: Vec<&str> = match form {
+            Form::Bundle if !self.bundle_keys_cr => Vec::new(),
+            _ => self.cr.iter().map(|(k, _)| k.as_str()).collect(),
+        };
+        assert_refused_unchanged(&root, label, &file, &want, &deps);
+    }
+}
+
+/// One `#[test]` per (sub-case, source form): each has its own failing-before
+/// line (F-329 A2-R7).
+macro_rules! crd_refusals {
+    ($($test:ident => $case:expr, $form:ident;)*) => {$(
+        #[test]
+        fn $test() {
+            $case.refused(stringify!($test), Form::$form);
+        }
+    )*};
+}
+
+/// F-329 A2-R5-1: a CRD key whose suffix is not exactly the name of its (pruning)
+/// definition — empty, with an extra path segment, or another name.
+fn key_naming(name: &str) -> Refusal {
+    Refusal::new(name, things_crd(), "does not match its key name")
+        .cr(("/registry/example.com/things/t1", thing_cr()))
+}
+
+/// F-329 A2-R5-2: upstream's stored v1beta1 CRD with `scope: []` (a type error
+/// upstream's decode reports; never defaulted to `Namespaced`).
+fn beta_scope_mistyped() -> Refusal {
+    let raw = fixture_text_with("oldies.stored.json", r#""scope":"""#, r#""scope":[]"#);
+    Refusal::new(
+        "oldies.example.com",
+        raw,
+        "cannot unmarshal array into Go struct field",
+    )
+    .cr(oldie_cr())
+}
+
+/// A pruning `things` CRD in `group` and its custom resource.
+fn things_in(group: &str, plural: &str, reason: &'static str) -> Refusal {
+    let uid = "c0000000-0000-4000-8000-0000000000f8";
+    let crd = crd(group, plural, "Thing", false, &[("v1", true)], uid);
+    let cr = cr(
+        &format!("{group}/v1"),
+        "Thing",
+        None,
+        "t1",
+        "b0000000-0000-4000-8000-0000000000f8",
+        json!({"size": 1}),
+        None,
+    );
+    let key = format!("/registry/{group}/{plural}/t1");
+    Refusal::new(&format!("{plural}.{group}"), crd, reason).cr((&key, cr))
+}
+
+/// F-329 A2-R6-1: a name that is not `<plural>.<group>` (`gizmos.example.com`
+/// with plural `things`), key and `metadata.name` agreeing.
+fn not_plural_group() -> Refusal {
+    let mut gizmos: Value = serde_json::from_slice(&things_crd()).unwrap();
+    gizmos["metadata"]["name"] = json!("gizmos.example.com");
+    let raw = serde_json::to_vec(&gizmos).unwrap();
+    Refusal::new("gizmos.example.com", raw, "must be spec.names.plural")
+        .cr(("/registry/example.com/things/t1", thing_cr()))
+}
+
+/// F-329 A2-R6-2: a stored v1beta1 CRD whose `versions[0].subresources` is
+/// mistyped, behind a valid top-level `subresources`.
+fn beta_version_member_mistyped() -> Refusal {
+    let raw = fixture_text_with(
+        "oldies.stored.json",
+        r#""version":"v1""#,
+        r#""version":"v1","versions":[{"name":"v1","served":true,"storage":true,"subresources":[]}]"#,
+    );
+    Refusal::new(
+        "oldies.example.com",
+        raw,
+        "cannot unmarshal array into Go struct field",
+    )
+    .cr(oldie_cr())
+}
+
+/// F-329 A2-R6-3: a stored v1beta1 CRD with its conversion webhook port written
+/// `port` (the small oldies fixture: the test's SQLite writer keeps a source in
+/// one leaf page).
+fn beta_port(port: &str) -> Refusal {
+    let raw = fixture_text_with(
+        "oldies.stored.json",
+        r#""preserveUnknownFields":false"#,
+        &format!(
+            r#""preserveUnknownFields":false,"conversion":{{"strategy":"Webhook","webhookClientConfig":{{"service":{{"namespace":"n","name":"w","port":{port}}}}},"conversionReviewVersions":["v1beta1"]}}"#
+        ),
+    );
+    Refusal::new("oldies.example.com", raw, "cannot unmarshal number").cr(oldie_cr())
+}
+
+/// F-329 A2-R6-3: `metadata.generation` written `1.0` in a stored v1beta1 CRD.
+fn beta_generation_fraction() -> Refusal {
+    let raw = fixture_text_with(
+        "oldies.stored.json",
+        r#""generation":1"#,
+        r#""generation":1.0"#,
+    );
+    Refusal::new("oldies.example.com", raw, "cannot unmarshal number").cr(oldie_cr())
+}
+
+/// F-329 A2-R6-3: `metadata.generation` written `1.0` in a v1 bundle CRD.
+fn bundle_generation_fraction() -> Refusal {
+    let mut things: Value = serde_json::from_slice(&things_crd()).unwrap();
+    things["metadata"]["generation"] = json!(1.0);
+    let raw = serde_json::to_vec(&things).unwrap();
+    Refusal::new("things.example.com", raw, "cannot unmarshal number")
+        .cr(("/registry/example.com/things/t1", thing_cr()))
+}
+
+/// F-329 A2-R6-4: a stored v1beta1 CRD with `scope` repeated as `to`.
+fn beta_duplicate(to: &str) -> Refusal {
+    let raw = fixture_text_with("oldies.stored.json", r#""scope":"""#, to);
+    Refusal::new("oldies.example.com", raw, "duplicate key `scope`").cr(oldie_cr())
+}
+
+/// A group of four 61-byte labels: `things.<group>` is 254 bytes.
+fn group_254() -> String {
+    ["a", "b", "c", "d"].map(|c| c.repeat(61)).join(".")
+}
+
+/// F-329 A2-R7-1: an empty plural (`.example.com`, which is `<plural>.<group>`
+/// for it).
+fn empty_plural() -> Refusal {
+    let uid = "c0000000-0000-4000-8000-0000000000fb";
+    let mut v: Value = serde_json::from_slice(&crd(
+        "example.com",
+        "",
+        "Thing",
+        false,
+        &[("v1", true)],
+        uid,
+    ))
+    .unwrap();
+    // No accepted names: a bundle's name table refuses a partial set as corrupt.
+    v["status"].as_object_mut().unwrap().remove("acceptedNames");
+    let raw = serde_json::to_vec(&v).unwrap();
+    Refusal::new(".example.com", raw, "spec.names.plural: Required value")
+}
+
+/// A slim pruning `things` CRD in `group` (no custom resource: with a long
+/// group, the test's SQLite writer keeps a source in one leaf page only so).
+fn slim_things(group: &str, reason: &'static str) -> Refusal {
+    let uid = "c0000000-0000-4000-8000-0000000000fc";
+    let raw = crd(group, "things", "Thing", false, &[("v1", true)], uid);
+    let mut v: Value = serde_json::from_slice(&raw).unwrap();
+    v["status"].as_object_mut().unwrap().remove("conditions");
+    let version = &mut v["spec"]["versions"][0];
+    version.as_object_mut().unwrap().remove("subresources");
+    version["schema"] = json!({"openAPIV3Schema": {"type": "object"}});
+    let raw = serde_json::to_vec(&v).unwrap();
+    Refusal::new(&format!("things.{group}"), raw, reason)
+}
+
+/// F-329 A2-R7-1: a 254-byte name (a DNS-1123 subdomain is at most 253).
+fn name_254() -> Refusal {
+    let group = group_254();
+    assert_eq!(format!("things.{group}").len(), 254);
+    slim_things(&group, "must be no more than 253 characters")
+}
+
+/// F-329 A2-R8-1: upstream's stored v1beta1 CRD with a pending listKind rename
+/// (`spec.names.listKind` set, `status.acceptedNames.listKind` still the old one).
+fn beta_pending_list_kind() -> Refusal {
+    let raw = fixture_text_with(
+        "oldies.stored.json",
+        r#""names":{"plural":"oldies","kind":"Oldie"}"#,
+        r#""names":{"plural":"oldies","kind":"Oldie","listKind":"OldieCollection"}"#,
+    );
+    let reason = "status.acceptedNames.listKind `OldieList` is not spec.names.listKind";
+    Refusal::new("oldies.example.com", raw, reason).cr(oldie_cr())
+}
+
+/// F-329 A2-R8-1: a v1 CRD without `metadata.uid`.
+fn crd_without_uid() -> Refusal {
+    let mut v: Value = serde_json::from_slice(&things_crd()).unwrap();
+    v["metadata"].as_object_mut().unwrap().remove("uid");
+    let raw = serde_json::to_vec(&v).unwrap();
+    Refusal::new("things.example.com", raw, "missing metadata.uid")
+        .cr(("/registry/example.com/things/t1", thing_cr()))
+}
+
+/// The `things` CRD bundle text with `metadata.generation` spelled `spelling`.
+fn things_generation(spelling: &str) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(&things_crd()).unwrap();
+    v["metadata"]["generation"] = json!("GENERATION");
+    let text = serde_json::to_string(&v).unwrap();
+    text.replacen(r#""GENERATION""#, spelling, 1).into_bytes()
+}
+
+/// F-329 A2-R8-6: a v1 bundle CRD with `metadata.generation` spelled as a float
+/// zero (`-0.0`, `-0e0`): refused like any fraction, never read as an integer.
+fn bundle_generation_float_zero(spelling: &str) -> Refusal {
+    Refusal::new(
+        "things.example.com",
+        things_generation(spelling),
+        "cannot unmarshal number",
+    )
+    .cr(("/registry/example.com/things/t1", thing_cr()))
+}
+
+crd_refusals! {
+    crd_key_empty_etcd => key_naming(""), Etcd;
+    crd_key_empty_kine => key_naming(""), Kine;
+    crd_key_extra_segment_etcd => key_naming("things.example.com/extra"), Etcd;
+    crd_key_extra_segment_kine => key_naming("things.example.com/extra"), Kine;
+    crd_key_other_name_etcd => key_naming("gizmos.example.com"), Etcd;
+    crd_key_other_name_kine => key_naming("gizmos.example.com"), Kine;
+    beta_crd_mistyped_scope_etcd => beta_scope_mistyped(), Etcd;
+    beta_crd_mistyped_scope_kine => beta_scope_mistyped(), Kine;
+    crd_group_without_a_dot_bundle => things_in("example", "things", "should be a domain with at least one dot"), Bundle;
+    crd_group_without_a_dot_etcd => things_in("example", "things", "should be a domain with at least one dot"), Etcd;
+    crd_group_without_a_dot_kine => things_in("example", "things", "should be a domain with at least one dot"), Kine;
+    crd_plural_not_dns1035_bundle => things_in("example.com", "1things", "DNS-1035"), Bundle;
+    crd_plural_not_dns1035_etcd => things_in("example.com", "1things", "DNS-1035"), Etcd;
+    crd_plural_not_dns1035_kine => things_in("example.com", "1things", "DNS-1035"), Kine;
+    crd_name_not_plural_group_bundle => not_plural_group(), Bundle;
+    crd_name_not_plural_group_etcd => not_plural_group(), Etcd;
+    crd_name_not_plural_group_kine => not_plural_group(), Kine;
+    beta_crd_mistyped_version_member_etcd => beta_version_member_mistyped(), Etcd;
+    beta_crd_mistyped_version_member_kine => beta_version_member_mistyped(), Kine;
+    beta_crd_port_fraction_etcd => beta_port("9443.0"), Etcd;
+    beta_crd_port_fraction_kine => beta_port("9443.0"), Kine;
+    beta_crd_port_exponent_etcd => beta_port("9443e0"), Etcd;
+    beta_crd_port_exponent_kine => beta_port("9443e0"), Kine;
+    beta_crd_generation_fraction_etcd => beta_generation_fraction(), Etcd;
+    beta_crd_generation_fraction_kine => beta_generation_fraction(), Kine;
+    bundle_crd_generation_fraction => bundle_generation_fraction(), Bundle;
+    beta_crd_duplicate_mistyped_first_etcd => beta_duplicate(r#""scope":[],"scope":"""#), Etcd;
+    beta_crd_duplicate_mistyped_first_kine => beta_duplicate(r#""scope":[],"scope":"""#), Kine;
+    beta_crd_duplicate_null_second_etcd => beta_duplicate(r#""scope":"Cluster","scope":null"#), Etcd;
+    beta_crd_duplicate_null_second_kine => beta_duplicate(r#""scope":"Cluster","scope":null"#), Kine;
+    crd_empty_plural_bundle => empty_plural(), Bundle;
+    crd_empty_plural_etcd => empty_plural(), Etcd;
+    crd_empty_plural_kine => empty_plural(), Kine;
+    crd_name_of_254_bytes_bundle => name_254(), Bundle;
+    crd_name_of_254_bytes_etcd => name_254(), Etcd;
+    crd_name_of_254_bytes_kine => name_254(), Kine;
+    beta_crd_pending_list_kind_rename_etcd => beta_pending_list_kind(), Etcd;
+    beta_crd_pending_list_kind_rename_kine => beta_pending_list_kind(), Kine;
+    crd_without_uid_bundle => crd_without_uid(), Bundle;
+    crd_without_uid_etcd => crd_without_uid(), Etcd;
+    crd_without_uid_kine => crd_without_uid(), Kine;
+    bundle_crd_generation_negative_zero_fraction => bundle_generation_float_zero("-0.0"), Bundle;
+    bundle_crd_generation_negative_zero_exponent => bundle_generation_float_zero("-0e0"), Bundle;
+}
+
+/// F-329 A2-R7-1 control: a 253-byte name (the most a DNS-1123 subdomain holds)
+/// imports in every source form.
+#[test]
+fn crd_name_of_253_bytes_imports() {
+    let group = format!("{}.{}", group_254().get(..185).unwrap(), "d".repeat(60));
+    assert_eq!(format!("things.{group}").len(), 253);
+    let case = slim_things(&group, "");
+    for (label, form) in [
+        ("etcd", Form::Etcd),
+        ("kine", Form::Kine),
+        ("bundle", Form::Bundle),
+    ] {
+        let root = test_dir(&format!("import-crd-253-{label}"));
+        let file = case.write(&root, form);
+        let dd = root.join("dd");
+        let (code, v, _) = import(&[s(&file), "--data-dir", s(&dd)]);
+        assert!(code == 0 && dd.exists(), "{label}: exited {code}: {v}");
+    }
+}
+
+/// F-329 r13 (A): `text` as a bundle is corrupt input (exit 3, kind `corrupt`)
+/// with or without `--skip-rejects`, nothing installed, the error holding `want`
+/// (the document, the path and the key). Returns the message without serde's
+/// position suffix.
+fn assert_bundle_corrupt(label: &str, text: &str, want: &str) -> String {
+    let root = test_dir(label);
+    let file = write_fixture(&root, "src.json", text.as_bytes());
+    let mut msg = String::new();
+    for (mode, flags) in [("import", &[][..]), ("skip", &["--skip-rejects"][..])] {
+        let dd = root.join(format!("dd-{mode}"));
+        let mut args = vec![s(&file), "--data-dir", s(&dd)];
+        args.extend_from_slice(flags);
+        let (code, v, err) = import(&args);
+        let m = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            code == 3 && v["error"]["kind"] == "corrupt" && !dd.exists() && m.contains(want),
+            "{label}/{mode}: exited {code}: {v} {err}"
+        );
+        msg = m
+            .rsplit_once(" at line ")
+            .map_or(m, |(head, _)| head)
+            .to_owned();
+    }
+    msg
+}
+
+/// The `things` CRD bundle text with `from` replaced by `to` (once).
+fn things_text(from: &str, to: &str) -> String {
+    let text = String::from_utf8(things_crd()).unwrap();
+    assert!(text.contains(from), "{from}");
+    text.replacen(from, to, 1)
+}
+
+/// The `things` CRD with a schema `example` spelled `example` (raw JSON text).
+fn things_with_example(example: &str) -> String {
+    let mut v: Value = serde_json::from_slice(&things_crd()).unwrap();
+    v["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["example"] = json!("EXAMPLE");
+    let text = serde_json::to_string(&v).unwrap();
+    text.replacen(r#""EXAMPLE""#, example, 1)
+}
+
+/// A `List` document (collection revision `rv`) holding `items`.
+fn list_of(rv: &str, items: &str) -> String {
+    format!(
+        r#"{{"apiVersion":"v1","kind":"List","metadata":{{"resourceVersion":"{rv}"}},"items":[{items}]}}"#
+    )
+}
+
+const SCOPE: &str = r#""scope":"Cluster""#;
+const SCOPE_TWICE: &str = r#""scope":"Cluster","scope":"Namespaced""#;
+const SCOPE_TWICE_SWAPPED: &str = r#""scope":"Namespaced","scope":"Cluster""#;
+
+/// One `#[test]` per bundle-duplicate case: corrupt, naming document, path, key.
+macro_rules! bundle_corrupt {
+    ($($test:ident => $text:expr, $want:expr;)*) => {$(
+        #[test]
+        fn $test() {
+            assert_bundle_corrupt(stringify!($test), &$text, $want);
+        }
+    )*};
+}
+
+bundle_corrupt! {
+    bundle_dup_in_a_list_envelope => format!(
+        r#"{{"apiVersion":"v1","kind":"List","metadata":{{}},"metadata":{{}},"items":[{}]}}"#,
+        String::from_utf8(things_crd()).unwrap()
+    ), "JSON bundle document 1: duplicate key `metadata` in one object at the top level";
+    bundle_dup_own_kind_of_a_crd => things_text(
+        r#""kind":"CustomResourceDefinition""#,
+        r#""kind":"CustomResourceDefinition","kind":"CustomResourceDefinition""#,
+    ), "JSON bundle document 1: duplicate key `kind` in one object at the top level";
+    bundle_dup_in_a_crd => format!("{}\n{KEEP_CM}", things_text(SCOPE, SCOPE_TWICE)),
+        "JSON bundle document 1: duplicate key `scope` in one object at spec ";
+    bundle_dup_in_a_typed_list_crd_item => {
+        let item = without_type_meta(serde_json::from_slice(&things_crd()).unwrap())
+            .to_string()
+            .replacen(SCOPE, SCOPE_TWICE, 1);
+        let list = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinitionList","metadata":{},"items":[ITEM]}"#
+            .replacen("ITEM", &item, 1);
+        format!("{list}\n{KEEP_CM}")
+    }, "JSON bundle document 1: duplicate key `scope` in one object at items[0].spec ";
+    bundle_dup_deep_in_a_crd_example => format!(
+        "{}\n{KEEP_CM}",
+        things_with_example(r#"{"spec":{"size":1,"size":2}}"#)
+    ), "JSON bundle document 1: duplicate key `size` in one object at spec.versions[0].schema.openAPIV3Schema.example.spec ";
+    bundle_dup_in_a_custom_resource => format!(
+        "{}\n{}\n{KEEP_CM}",
+        String::from_utf8(things_crd()).unwrap(),
+        String::from_utf8(thing_cr()).unwrap().replacen(r#""name":"t1""#, r#""name":"t1","name":"t1""#, 1)
+    ), "JSON bundle document 2: duplicate key `name` in one object at metadata ";
+    bundle_dup_in_a_configmap => format!(
+        "{}\n{}",
+        String::from_utf8(things_crd()).unwrap(),
+        KEEP_CM.replacen(r#""a":"b""#, r#""a":"b","a":"c""#, 1)
+    ), "JSON bundle document 2: duplicate key `a` in one object at data ";
+    bundle_dup_crd_next_to_a_clean_copy => format!(
+        "{}\n{}",
+        String::from_utf8(things_crd()).unwrap(),
+        things_text(SCOPE, SCOPE_TWICE)
+    ), "JSON bundle document 2: duplicate key `scope` in one object at spec ";
+}
+
+/// F-329 r13 (A): bundles `a` and `b` (one repeated member's two values
+/// swapped) are both corrupt with `want` and the identical message.
+fn assert_order_independent(label: &str, a: &str, b: &str, want: &str) {
+    let first = assert_bundle_corrupt(&format!("import-dup-order-{label}-a"), a, want);
+    let second = assert_bundle_corrupt(&format!("import-dup-order-{label}-b"), b, want);
+    assert_eq!(first, second, "{label}: the order changed the result");
+}
+
+/// The `things` CRD with `metadata` revisions spelled `rvs` (raw JSON text after
+/// the first `"resourceVersion":`).
+fn things_with_revisions(rvs: &str) -> String {
+    things_text(
+        r#""generation":1"#,
+        &format!(r#""generation":1,"resourceVersion":{rvs}"#),
+    )
+}
+
+/// The `things` CRD with another uid.
+fn other_uid(text: &str) -> String {
+    text.replacen(
+        "c0000000-0000-4000-8000-0000000000f1",
+        "c0000000-0000-4000-8000-0000000000ff",
+        1,
+    )
+}
+
+/// F-329 r13 (A): a definition's `scope` twice, either value first.
+#[test]
+fn bundle_dup_scope_order_never_changes_the_result() {
+    assert_order_independent(
+        "scope",
+        &format!("{}\n{KEEP_CM}", things_text(SCOPE, SCOPE_TWICE)),
+        &format!("{}\n{KEEP_CM}", things_text(SCOPE, SCOPE_TWICE_SWAPPED)),
+        "JSON bundle document 1: duplicate key `scope` in one object at spec ",
+    );
+}
+
+/// F-329 A2-R8-3: a list item's revision twice (`11` above the list's `10`
+/// first, or `9` first): the identical corrupt result.
+#[test]
+fn bundle_dup_item_revision_order_never_changes_the_result() {
+    let a = list_of(
+        "10",
+        &things_with_revisions(r#""11","resourceVersion":"9""#),
+    );
+    let b = list_of(
+        "10",
+        &things_with_revisions(r#""9","resourceVersion":"11""#),
+    );
+    assert_order_independent(
+        "item-rv",
+        &format!("{a}\n{KEEP_CM}"),
+        &format!("{b}\n{KEEP_CM}"),
+        "JSON bundle document 1: duplicate key `resourceVersion` in one object at items[0].metadata ",
+    );
+}
+
+/// F-329 A2-R8-4: two conflicting definitions that both repeat `scope`, either
+/// one first: corrupt, never two mandatory rejects.
+#[test]
+fn bundle_two_conflicting_repeated_definitions_are_corrupt_in_either_order() {
+    let twice = things_text(SCOPE, SCOPE_TWICE);
+    let other = other_uid(&twice);
+    assert_order_independent(
+        "two-marked-copies",
+        &format!("{twice}\n{other}\n{KEEP_CM}"),
+        &format!("{other}\n{twice}\n{KEEP_CM}"),
+        "JSON bundle document 1: duplicate key `scope` in one object at spec ",
+    );
+}
+
+/// F-329 A2-R8-3 control: a unique item revision above its list's collection
+/// revision stays corrupt (an inconsistent export).
+#[test]
+fn bundle_item_above_its_list_revision_stays_corrupt() {
+    let item = things_text(
+        r#""generation":1"#,
+        r#""generation":1,"resourceVersion":"11""#,
+    );
+    let text = format!("{}\n{KEEP_CM}", list_of("10", &item));
+    assert_bundle_corrupt(
+        "import-item-rv-above-list",
+        &text,
+        "resourceVersion is above its list's collection resourceVersion 10",
+    );
+}
+
+/// F-329 A2-R8-5: a literal `\u0000rk-migrate:repeated-members` key, once, in a
+/// schema `example` is ordinary JSON: the bundle imports and keeps it.
+#[test]
+fn bundle_crd_with_a_literal_marker_like_example_key_imports() {
+    let root = test_dir("import-crd-literal-marker-key");
+    let text = format!(
+        "{}\n{KEEP_CM}",
+        things_with_example(r#"{"\u0000rk-migrate:repeated-members":1}"#)
+    );
+    let file = write_fixture(&root, "src.json", text.as_bytes());
+    let dd = root.join("dd");
+    let (code, v, err) = import(&[s(&file), "--data-dir", s(&dd)]);
+    assert!(code == 0 && dd.exists(), "exited {code}: {v} {err}");
+    let (_, kvs) = entries(&open_imported(&dd));
+    let crd = &kvs[&format!("{CRD_KEY}things.example.com")];
+    assert!(
+        crd.value
+            .windows(27)
+            .any(|w| w == b"rk-migrate:repeated-members"),
+        "the example key was dropped"
+    );
+}
+
+/// F-329 A2-R8-6: a v1 bundle CRD with `metadata.generation` spelled `-0` (an
+/// integer token, 0 as upstream reads it) imports.
+#[test]
+fn bundle_crd_generation_negative_zero_imports() {
+    let root = test_dir("import-crd-generation-negative-zero");
+    let mut text = things_generation("-0");
+    assert!(text.windows(15).any(|w| w == br#""generation":-0"#));
+    text.push(b'\n');
+    text.extend_from_slice(KEEP_CM.as_bytes());
+    let file = write_fixture(&root, "src.json", &text);
+    let dd = root.join("dd");
+    let (code, v, err) = import(&[s(&file), "--data-dir", s(&dd)]);
+    assert!(code == 0 && dd.exists(), "exited {code}: {v} {err}");
 }

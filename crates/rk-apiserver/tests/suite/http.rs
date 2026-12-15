@@ -1291,17 +1291,26 @@ fn apf_live_http_headers_exempt_limited_watch_and_429_retry_after() {
                 .and_then(|v| v.to_str().ok()),
             Some(rk_apf::priority_level_uid("bob-pl").as_str())
         );
-        let (code, _, _) = c
-            .req(
-                "GET",
-                CMS,
-                &[
-                    ("authorization", "Bearer bob-token"),
-                    ("accept", "application/json"),
-                ],
-                Vec::new(),
-            )
-            .await;
+        // The watch pump releases the watch-init seat once the initial events
+        // are sent (upstream also holds it until the watch is initialized),
+        // asynchronously to the response headers the client already holds:
+        // a request fired the instant those headers arrive can still see the
+        // 1-seat level busy (429; ~1 in 10 Colab runs since 2026-12-06). Assert
+        // the seat is released promptly, not before the headers: the retry
+        // window (<= 2 s) is well inside the watch's 5 s lifetime, so a seat
+        // held for the whole watch still fails.
+        let bob = [
+            ("authorization", "Bearer bob-token"),
+            ("accept", "application/json"),
+        ];
+        let (mut code, _, _) = c.req("GET", CMS, &bob, Vec::new()).await;
+        for _ in 0..100 {
+            if code != 429 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            (code, _, _) = c.req("GET", CMS, &bob, Vec::new()).await;
+        }
         assert_eq!(code, 200, "open watch must not hold APF seat after init");
         drop(watch_resp);
 

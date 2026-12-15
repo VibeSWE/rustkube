@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use rk_api_admissionregistration::ValidatingAdmissionPolicy;
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use rk_api_batch::{CronJob, Job};
 use rk_api_certificates::CertificateSigningRequest;
@@ -34,6 +35,7 @@ use rk_api_meta::{
     ListMeta, ObjectMeta, PartialObjectMetadata, Status, StatusCause, StatusDetails, Time, TypeMeta,
 };
 use rk_api_policy::PodDisruptionBudget;
+use rk_api_rbac::ClusterRole;
 use rk_api_resource::{ResourceClaim, ResourceClaimTemplate};
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_api_storagemigration::StorageVersionMigration;
@@ -173,6 +175,8 @@ obj_impl!(CertificateSigningRequest, status);
 obj_impl!(ResourceClaim, status);
 obj_impl!(ResourceClaimTemplate, spec);
 obj_impl!(StorageVersionMigration, status);
+obj_impl!(ClusterRole,);
+obj_impl!(ValidatingAdmissionPolicy, status);
 
 /// Metadata-only object of a kind without a typed model (e.g. `batch/v1`
 /// `Job`), served so the garbage collector's metadata monitors have
@@ -728,6 +732,18 @@ impl FakeServer {
             "storagemigration.k8s.io",
             "storageversionmigrations",
             decode_box::<StorageVersionMigration>,
+            false,
+        );
+        reg(
+            "rbac.authorization.k8s.io",
+            "clusterroles",
+            decode_box::<ClusterRole>,
+            false,
+        );
+        reg(
+            "admissionregistration.k8s.io",
+            "validatingadmissionpolicies",
+            decode_box::<ValidatingAdmissionPolicy>,
             false,
         );
         reg("", "events", decode_box::<Event>, true);
@@ -1615,6 +1631,22 @@ impl FakeServer {
         ));
     }
 
+    /// Installs a one-shot hook fired when a main-resource PUT (not
+    /// `/status`) of `group/resource` `name` arrives, before it is applied.
+    pub(crate) fn on_update(
+        &self,
+        group: &str,
+        resource: &str,
+        name: &str,
+        f: impl FnOnce(&FakeServer) + Send + 'static,
+    ) {
+        self.write_hooks.lock().unwrap().push((
+            format!("{}#update", gvr_key(group, resource)),
+            name.to_owned(),
+            Box::new(f),
+        ));
+    }
+
     fn fire_write_hook(&self, key: &str, name: &str) {
         let hook = {
             let mut hooks = self.write_hooks.lock().unwrap();
@@ -2045,23 +2077,27 @@ impl FakeServer {
         });
     }
 
+    /// Runs the observer on a snapshot listed while holding the observer
+    /// lock, so concurrent writers deliver snapshots in list order (a stale
+    /// snapshot never follows a newer one).
     fn notify(&self, key: &str) {
         if key == gvr_key("apps", "replicasets") {
-            let rss = self.list::<ReplicaSet>(None);
-            if let Some(f) = self.rs_observer.lock().unwrap().as_ref() {
-                f(&rss);
+            let guard = self.rs_observer.lock().unwrap();
+            if let Some(f) = guard.as_ref() {
+                f(&self.list::<ReplicaSet>(None));
             }
             return;
         }
         if key != gvr_key("", "pods") {
             return;
         }
-        let pods = self.list::<Pod>(None);
-        let pods: Vec<Pod> = pods
-            .into_iter()
-            .filter(|p| p.metadata.deletion_timestamp.is_none())
-            .collect();
-        if let Some(f) = self.observer.lock().unwrap().as_ref() {
+        let guard = self.observer.lock().unwrap();
+        if let Some(f) = guard.as_ref() {
+            let pods: Vec<Pod> = self
+                .list::<Pod>(None)
+                .into_iter()
+                .filter(|p| p.metadata.deletion_timestamp.is_none())
+                .collect();
             f(&pods);
         }
     }
@@ -2251,6 +2287,12 @@ impl FakeServer {
                 &format!("{}/status", target.gvr.resource),
             );
             self.fire_write_hook(&status_key, &target.name);
+        } else if sub.is_none() {
+            let update_key = format!(
+                "{}#update",
+                gvr_key(&target.gvr.group, &target.gvr.resource)
+            );
+            self.fire_write_hook(&update_key, &target.name);
         }
         if self.update_faults.lock().unwrap().contains(&key) {
             return Err(status_err(
@@ -2724,7 +2766,7 @@ impl FakeServer {
         let ns = scope_ns(&collection.namespace);
         let from = opts.resource_version.parse::<u64>().unwrap_or(current);
         let (handle, stream) = MockWatchStream::pair();
-        // A hold applies to replay too. Informers can report LIST sync
+        // F-183: A hold applies to replay too. Informers can report LIST sync
         // before opening this watch. Release will deliver the held suffix.
         let held_from = ks
             .held

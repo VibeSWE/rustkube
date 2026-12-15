@@ -25,7 +25,7 @@ use std::fs::OpenOptions;
 use std::fs::{self, File};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,9 +36,9 @@ use rk_apiserver::{AggregationConfig, TlsConfig};
 use rk_authn::{
     AdminKubeconfig, AuthenticatorChain, BootstrapToken, BootstrapTokenAuthenticator,
     CaBootstrapConfig, CaBundle, Clock as _, ClusterCa, LeafCertSpec,
-    ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, SystemClock, X509Authenticator,
-    decode_pem_all, decode_pem_single_secret, parse_certificate, write_public_file_atomic,
-    write_secret_file_atomic,
+    ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, StaticTokenAuthenticator,
+    SystemClock, X509Authenticator, decode_pem_all, decode_pem_single_secret, parse_certificate,
+    write_public_file_atomic, write_secret_file_atomic,
 };
 use rk_client_api::GROUP_SYSTEM_MASTERS;
 use rk_informer::ShutdownSignal;
@@ -47,6 +47,10 @@ use zeroize::Zeroizing;
 
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_cancelled, err_io, err_pki, err_storage};
+pub use rustkube_server_base::fs::create_dir_all_durable_with_sync;
+pub(crate) use rustkube_server_base::fs::{
+    create_dir_all_durable, ensure_private_dir, sync_dir_path,
+};
 
 /// Admin client certificate Common Name (`CN=kubernetes-admin`).
 pub const ADMIN_COMMON_NAME: &str = "kubernetes-admin";
@@ -351,143 +355,6 @@ pub(crate) async fn acquire_init_lock_cancellable(
     }
 }
 
-fn parent_dir_of(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| {
-            if path.is_absolute() {
-                Path::new("/")
-            } else {
-                Path::new(".")
-            }
-        })
-}
-
-/// Creates `path` and every missing ancestor top-down with `mode`, walking ALL
-/// components of `path` and `fsync`ing every component's parent directory (even
-/// for already-existing ancestors, so a retry after a crash between `mkdir(a)`
-/// and `fsync(parent(a))` still durably syncs `parent(a)`). Rejects symlink
-/// components along the path.
-pub(crate) fn create_dir_all_durable(path: &Path, mode: u32) -> Result<(), ServerError> {
-    create_dir_all_durable_with_sync(path, mode, &mut sync_dir_path)
-}
-
-/// Same as [`create_dir_all_durable`] with an injectable `sync_dir` callback
-/// (for deterministic unit testing of ancestor parent `fsync` coverage).
-///
-/// # Errors
-/// [`ServerError`] if any path component is a symlink/non-directory, cannot be
-/// created or chmodded, or `sync_dir` fails.
-pub fn create_dir_all_durable_with_sync(
-    path: &Path,
-    mode: u32,
-    sync_dir: &mut impl FnMut(&Path) -> Result<(), ServerError>,
-) -> Result<(), ServerError> {
-    if path.as_os_str().is_empty() {
-        return Ok(());
-    }
-
-    let mut cur = PathBuf::new();
-    for comp in path.components() {
-        cur.push(comp);
-        if matches!(
-            comp,
-            Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::ParentDir
-        ) {
-            continue;
-        }
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if !meta.file_type().is_dir() {
-                    return Err(err_io(format!(
-                        "directory path {} exists and is not a real directory (symlink or file)",
-                        cur.display()
-                    )));
-                }
-                // Always fsync this component's parent even if `cur` already existed:
-                // an earlier run may have crashed between `mkdir(cur)` and `fsync(parent(cur))`.
-                sync_dir(parent_dir_of(&cur))?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut builder = fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt as _;
-                    builder.mode(mode);
-                }
-                #[cfg(not(unix))]
-                let _ = mode;
-
-                match builder.create(&cur) {
-                    Ok(()) => {}
-                    Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {
-                        let meta = fs::symlink_metadata(&cur).map_err(|se| {
-                            err_io(format!("stat directory {}: {se}", cur.display()))
-                        })?;
-                        if !meta.file_type().is_dir() {
-                            return Err(err_io(format!(
-                                "directory path {} is not a real directory",
-                                cur.display()
-                            )));
-                        }
-                    }
-                    Err(ce) => {
-                        return Err(err_io(format!("create directory {}: {ce}", cur.display())));
-                    }
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    fs::set_permissions(&cur, fs::Permissions::from_mode(mode)).map_err(|pe| {
-                        err_io(format!("chmod {:04o} {}: {pe}", mode, cur.display()))
-                    })?;
-                }
-                sync_dir(parent_dir_of(&cur))?;
-            }
-            Err(e) => {
-                return Err(err_io(format!("stat directory {}: {e}", cur.display())));
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Ensures `path` exists as a private `0700` non-symlink directory, durably
-/// `fsync`ing every created ancestor.
-pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), ServerError> {
-    create_dir_all_durable(path, 0o700)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let meta = fs::symlink_metadata(path)
-            .map_err(|e| err_io(format!("stat private dir {}: {e}", path.display())))?;
-        if !meta.file_type().is_dir() {
-            return Err(err_io(format!(
-                "private dir {} is not a real directory",
-                path.display()
-            )));
-        }
-        if (meta.permissions().mode() & 0o777) != 0o700 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-                .map_err(|e| err_io(format!("chmod 0700 {}: {e}", path.display())))?;
-        }
-    }
-    Ok(())
-}
-
-fn sync_dir_path(dir: &Path) -> Result<(), ServerError> {
-    #[cfg(unix)]
-    {
-        File::open(dir)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| err_io(format!("fsync directory {}: {e}", dir.display())))?;
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
-
 /// Verifies `path` is a regular file (NOT a symlink) with no group/world
 /// permissions (`(mode & 0o077) == 0`). Fails closed on any violation.
 pub(crate) fn validate_secret_file(path: &Path) -> Result<(), ServerError> {
@@ -758,6 +625,19 @@ impl ClusterPki {
     /// verification against the cluster CA.
     #[must_use]
     pub fn tls_config(&self) -> TlsConfig {
+        self.tls_config_with_extra_client_cas(&[])
+    }
+
+    /// Builds a [`TlsConfig`] for `rk-apiserver` / metrics HTTPS with mTLS
+    /// verification against the cluster CA plus any extra `--client-ca-file`
+    /// DER trust anchors.
+    #[must_use]
+    pub fn tls_config_with_extra_client_cas(&self, extra_client_cas: &[Vec<u8>]) -> TlsConfig {
+        let mut client_ca = Vec::with_capacity(1 + extra_client_cas.len());
+        client_ca.push(CertificateDer::from(self.ca.cert_der().to_vec()));
+        for der in extra_client_cas {
+            client_ca.push(CertificateDer::from(der.clone()));
+        }
         TlsConfig {
             cert_chain: vec![
                 CertificateDer::from(self.apiserver_cert_der.clone()),
@@ -766,7 +646,7 @@ impl ClusterPki {
             key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
                 self.apiserver_key_pkcs8_der.as_slice().to_vec(),
             )),
-            client_ca: vec![CertificateDer::from(self.ca.cert_der().to_vec())],
+            client_ca,
         }
     }
 
@@ -862,16 +742,79 @@ impl ClusterPki {
         sa_auth: Arc<ServiceAccountTokenAuthenticator>,
         tokens: Vec<BootstrapToken>,
     ) -> Result<AuthenticatorChain, ServerError> {
-        let ca_bundle = CaBundle::from_single_der(self.ca.cert_der())
-            .map_err(|e| err_pki(format!("x509 CA bundle: {e}")))?;
+        self.authenticator_chain_full(sa_auth, tokens, None, &[])
+    }
+
+    /// Full [`AuthenticatorChain`] builder supporting optional static bearer
+    /// tokens (`--token-auth-file`) and extra client CA trust anchors
+    /// (`--client-ca-file`) alongside the cluster CA, SA JWTs, and bootstrap
+    /// tokens.
+    ///
+    /// # Errors
+    /// [`ServerError`] on an invalid CA bundle.
+    pub fn authenticator_chain_full(
+        &self,
+        sa_auth: Arc<ServiceAccountTokenAuthenticator>,
+        tokens: Vec<BootstrapToken>,
+        static_tokens: Option<Arc<StaticTokenAuthenticator>>,
+        extra_client_cas: &[Vec<u8>],
+    ) -> Result<AuthenticatorChain, ServerError> {
+        // Always validate the cluster's own root CA with strict X.509 v3 rules;
+        // extra `--client-ca-file` trust anchors additionally permit legacy
+        // RFC 5280 §6.1.4 self-issued X.509 v1 root CAs (e.g. upstream
+        // `hack/testdata/ca/ca.crt`), while still strictly enforcing v3 CA
+        // extensions on every v2/v3 certificate.
+        let ca_bundle = if extra_client_cas.is_empty() {
+            CaBundle::from_single_der(self.ca.cert_der())
+                .map_err(|e| err_pki(format!("x509 CA bundle: {e}")))?
+        } else {
+            let _ = CaBundle::from_single_der(self.ca.cert_der())
+                .map_err(|e| err_pki(format!("x509 CA bundle: {e}")))?;
+            let mut ca_ders: Vec<&[u8]> = Vec::with_capacity(1 + extra_client_cas.len());
+            ca_ders.push(self.ca.cert_der());
+            for der in extra_client_cas {
+                ca_ders.push(der.as_slice());
+            }
+            CaBundle::from_der_certs_allow_v1_roots(&ca_ders)
+                .map_err(|e| err_pki(format!("x509 CA bundle: {e}")))?
+        };
         let x509 = Arc::new(X509Authenticator::new(ca_bundle));
         let bootstrap = Arc::new(BootstrapTokenAuthenticator::new(tokens));
 
-        Ok(AuthenticatorChain::new()
+        let mut chain = AuthenticatorChain::new()
             .with_x509(x509)
             .with_service_account(sa_auth)
             .with_bootstrap(bootstrap)
-            .with_allow_anonymous(false))
+            .with_allow_anonymous(false);
+        if let Some(st) = static_tokens {
+            chain = chain.with_static_tokens(st);
+        }
+        Ok(chain)
+    }
+
+    /// Loads and validates `--client-ca-file` PEM trust anchors (bounded read
+    /// `<= 1 MiB` per file) and `--token-auth-file` CSV static tokens (bounded
+    /// read `<= 4 MiB`), returning the configured [`AuthenticatorChain`] and
+    /// the validated extra client CA DERs for [`Self::tls_config_with_extra_client_cas`].
+    ///
+    /// # Errors
+    /// [`ServerError`] if any file cannot be read or fails validation.
+    pub fn build_external_authn(
+        &self,
+        config: &ServerConfig,
+        sa_auth: Arc<ServiceAccountTokenAuthenticator>,
+        bootstrap_tokens: Vec<BootstrapToken>,
+    ) -> Result<(AuthenticatorChain, Vec<Vec<u8>>), ServerError> {
+        let extra_client_cas = load_extra_client_cas(&config.extra_client_ca_files)?;
+        let static_tokens = config
+            .token_auth_file
+            .as_deref()
+            .map(load_static_token_file)
+            .transpose()?;
+        let chain = self
+            .authenticator_chain_full(sa_auth, bootstrap_tokens, static_tokens, &extra_client_cas)?
+            .with_allow_anonymous(config.anonymous_auth);
+        Ok((chain, extra_client_cas))
     }
 
     /// An independent handle on the cluster CA (for the in-process kubelet
@@ -1778,6 +1721,78 @@ fn load_existing_sa_key(dir: &Path) -> Result<SigningKey, ServerError> {
     );
     SigningKey::from_pem(&pem, None).map_err(|e| err_pki(format!("parse {}: {e}", path.display())))
 }
+/// Maximum byte size accepted for a single `--client-ca-file` PEM bundle (1 MiB).
+const MAX_CLIENT_CA_FILE_BYTES: u64 = 1024 * 1024;
+/// Maximum byte size accepted for a `--token-auth-file` CSV (4 MiB).
+const MAX_TOKEN_AUTH_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64, flag: &str) -> Result<String, ServerError> {
+    use std::io::Read as _;
+
+    let meta =
+        fs::metadata(path).map_err(|e| err_pki(format!("stat {flag} {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(err_pki(format!(
+            "{flag} {} must be a regular file",
+            path.display()
+        )));
+    }
+    let file =
+        File::open(path).map_err(|e| err_pki(format!("open {flag} {}: {e}", path.display())))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| err_pki(format!("read {flag} {}: {e}", path.display())))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(err_pki(format!(
+            "{flag} {} exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| err_pki(format!("{flag} {} is not valid UTF-8: {e}", path.display())))
+}
+
+/// Loads and validates one or more `--client-ca-file` PEM bundles, returning
+/// their DER certificates.
+///
+/// # Errors
+/// [`ServerError`] if any file is unreadable, oversized, contains no
+/// `CERTIFICATE` blocks, or fails X.509 CA validation (`BasicConstraints(CA=true)`
+/// and `KeyUsage(keyCertSign)`).
+pub fn load_extra_client_cas(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>, ServerError> {
+    let mut ders = Vec::new();
+    for path in paths {
+        let pem = read_bounded_utf8_file(path, MAX_CLIENT_CA_FILE_BYTES, "--client-ca-file")?;
+        let parsed = decode_pem_all(&pem, "CERTIFICATE")
+            .map_err(|e| err_pki(format!("parse --client-ca-file {}: {e}", path.display())))?;
+        if parsed.is_empty() {
+            return Err(err_pki(format!(
+                "--client-ca-file {} contains no CERTIFICATE PEM blocks",
+                path.display()
+            )));
+        }
+        let slices: Vec<&[u8]> = parsed.iter().map(Vec::as_slice).collect();
+        CaBundle::from_der_certs_allow_v1_roots(&slices)
+            .map_err(|e| err_pki(format!("validate --client-ca-file {}: {e}", path.display())))?;
+        ders.extend(parsed);
+    }
+    Ok(ders)
+}
+
+/// Loads and parses a Kubernetes `--token-auth-file` CSV into a constant-time
+/// [`StaticTokenAuthenticator`].
+///
+/// # Errors
+/// [`ServerError`] if the file is unreadable, oversized, or contains malformed
+/// or duplicate CSV entries.
+pub fn load_static_token_file(path: &Path) -> Result<Arc<StaticTokenAuthenticator>, ServerError> {
+    let csv = read_bounded_utf8_file(path, MAX_TOKEN_AUTH_FILE_BYTES, "--token-auth-file")?;
+    let auth = StaticTokenAuthenticator::from_csv(&csv)
+        .map_err(|e| err_pki(format!("parse --token-auth-file {}: {e}", path.display())))?;
+    Ok(Arc::new(auth))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2025,5 +2040,70 @@ mod tests {
         write_secret_file_atomic(&bad_key, other.key_pem.as_bytes()).unwrap();
         cfg_override.admission_webhook_client_key = Some(bad_key);
         assert!(pki.webhook_client_identity(&cfg_override).is_err());
+    }
+
+    #[test]
+    fn token_auth_file_and_extra_client_ca_authenticate_through_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        let pki = ClusterPki::load_or_bootstrap(&cfg).unwrap();
+
+        // Write a static token CSV file.
+        let token_path = dir.path().join("tokens.csv");
+        fs::write(
+            &token_path,
+            "admin-token,admin,admin,\"system:masters\"\nuser-token,alice,u-1,\"devs,qa\"\n",
+        )
+        .unwrap();
+        cfg.token_auth_file = Some(token_path);
+
+        // Mint an independent extra client CA + leaf cert signed by it.
+        let extra_ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let extra_ca_path = dir.path().join("extra-ca.crt");
+        fs::write(&extra_ca_path, extra_ca.cert_pem()).unwrap();
+        let extra_leaf = extra_ca
+            .sign_leaf(
+                &LeafCertSpec::client("ext-user", vec!["ext-group".to_owned()]),
+                &SystemClock,
+            )
+            .unwrap();
+        cfg.extra_client_ca_files.push(extra_ca_path);
+
+        let sa = pki.service_account_token_authenticator().unwrap();
+        let (chain, extra_cas) = pki.build_external_authn(&cfg, sa, Vec::new()).unwrap();
+        assert_eq!(extra_cas.len(), 1);
+        let tls = pki.tls_config_with_extra_client_cas(&extra_cas);
+        assert_eq!(tls.client_ca.len(), 2);
+
+        // Static bearer token authenticates.
+        let tok_req = rk_authn::AuthRequest {
+            authorization_header: Some("Bearer admin-token"),
+            ..rk_authn::AuthRequest::default()
+        };
+        let tok_out = chain
+            .authenticate(&tok_req, &rk_authn::AllowAllBoundObjects, &SystemClock)
+            .unwrap();
+        assert_eq!(tok_out.method, rk_authn::AuthMethod::StaticToken);
+        assert_eq!(tok_out.identity.username, "admin");
+        assert!(
+            tok_out
+                .identity
+                .groups
+                .iter()
+                .any(|g| g == GROUP_SYSTEM_MASTERS)
+        );
+
+        // Client cert signed by extra CA authenticates.
+        let leaf_chain = [extra_leaf.cert_der.as_slice()];
+        let x509_req = rk_authn::AuthRequest {
+            client_cert_chain: &leaf_chain,
+            ..rk_authn::AuthRequest::default()
+        };
+        let x509_out = chain
+            .authenticate(&x509_req, &rk_authn::AllowAllBoundObjects, &SystemClock)
+            .unwrap();
+        assert_eq!(x509_out.method, rk_authn::AuthMethod::X509);
+        assert_eq!(x509_out.identity.username, "ext-user");
+        assert!(x509_out.identity.groups.iter().any(|g| g == "ext-group"));
     }
 }

@@ -319,6 +319,10 @@ pub trait ApiKind:
         validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
     }
 
+    /// API-level deprecation warning (`Warning: 299 - "<msg>"`) emitted on
+    /// every REST request against this kind (e.g. `v1 Endpoints` in v1.33+).
+    const DEPRECATION_WARNING: Option<&'static str> = None;
+
     /// Strategy `WarningsOnCreate`: non-fatal `Warning` response headers on
     /// successful create (and create-on-update).
     fn warnings_on_create(&self) -> Vec<String> {
@@ -447,6 +451,13 @@ pub trait ApiKind:
 
     /// Read-only `Service` view (reservation release on removal).
     fn service(&self) -> Option<&Service> {
+        None
+    }
+
+    /// Read-only `APIService` view (`APIService` only): a create of an
+    /// external `v1beta1.metrics.k8s.io` replaces the local built-in one
+    /// ([`crate::aggregation::builtin_metrics_takeover`]).
+    fn api_service(&self) -> Option<&APIService> {
         None
     }
 
@@ -808,6 +819,85 @@ fn bool_str(b: bool) -> Cow<'static, str> {
     Cow::Borrowed(if b { "true" } else { "false" })
 }
 
+/// Upstream `podStrategy.WarningsOnCreate` (`pkg/registry/core/pod/strategy.go:132`)
+/// and `podutil.GetWarningsForPod` (`pkg/api/pod/warnings.go`):
+/// non-DNS1123-label names, deprecated Pod annotations, and legacy seccomp
+/// annotations without an accompanying `seccompProfile` field.
+fn pod_warnings_on_create(pod: &Pod) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let name = &pod.metadata.name;
+    if !name.is_empty() && !is_dns1123_label_str(name) {
+        warnings.push(
+            "metadata.name: this is used in the Pod's hostname, which can result in surprising behavior; a DNS label is recommended: [a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')]".to_owned(),
+        );
+    }
+    let Some(anns) = pod.metadata.annotations.as_ref() else {
+        return warnings;
+    };
+    const DEPRECATED_ANNOTATIONS: [(&str, &str); 3] = [
+        (
+            "scheduler.alpha.kubernetes.io/critical-pod",
+            "non-functional in v1.16+; use the \"priorityClassName\" field instead",
+        ),
+        (
+            "security.alpha.kubernetes.io/sysctls",
+            "non-functional in v1.11+; use the \"sysctls\" field instead",
+        ),
+        (
+            "security.alpha.kubernetes.io/unsafe-sysctls",
+            "non-functional in v1.11+; use the \"sysctls\" field instead",
+        ),
+    ];
+    for &(key, msg) in &DEPRECATED_ANNOTATIONS {
+        if anns.contains_key(key) {
+            warnings.push(format!("metadata.annotations[{key:?}]: {msg}"));
+        }
+    }
+    const SECCOMP_POD_KEY: &str = "seccomp.security.alpha.kubernetes.io/pod";
+    const SECCOMP_CONTAINER_PREFIX: &str = "container.seccomp.security.alpha.kubernetes.io/";
+    let pod_has_seccomp = pod
+        .spec
+        .security_context
+        .as_deref()
+        .is_some_and(|sc| sc.seccomp_profile.is_some());
+    if !pod_has_seccomp && anns.contains_key(SECCOMP_POD_KEY) {
+        warnings.push(format!(
+            "metadata.annotations[{SECCOMP_POD_KEY:?}]: non-functional in v1.27+; use the \"seccompProfile\" field instead"
+        ));
+    }
+    for k in anns.keys() {
+        if let Some(cname) = k.strip_prefix(SECCOMP_CONTAINER_PREFIX) {
+            let has_field = pod
+                .spec
+                .containers
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .chain(&pod.spec.init_containers)
+                .find(|c| c.name == cname)
+                .and_then(|c| c.security_context.as_deref())
+                .is_some_and(|sc| sc.seccomp_profile.is_some());
+            if !has_field {
+                warnings.push(format!(
+                    "metadata.annotations[{k:?}]: non-functional in v1.27+; use the \"seccompProfile\" field instead"
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+fn is_dns1123_label_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 63 {
+        return false;
+    }
+    let is_alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    b.first().copied().is_some_and(is_alnum)
+        && b.last().copied().is_some_and(is_alnum)
+        && b.iter().all(|&c| is_alnum(c) || c == b'-')
+}
+
 api_kind!(Pod, rk_api_core::PodList, PODS {
     defaults!(rk_api_core::defaults::apply_defaults_pod);
     validators!(
@@ -817,6 +907,10 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
     printer_table!();
     admission_variant!(Pod);
     spec_eq!();
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        pod_warnings_on_create(self)
+    }
 
     fn prepare_for_create(&mut self) {
         self.status = rk_api_core::PodStatus {
@@ -1044,6 +1138,8 @@ api_kind!(Service, rk_api_core::ServiceList, SERVICES {
 });
 
 api_kind!(Endpoints, rk_api_core::EndpointsList, ENDPOINTS {
+    const DEPRECATION_WARNING: Option<&'static str> =
+        Some("v1 Endpoints is deprecated in v1.33+; use discovery.k8s.io/v1 EndpointSlice");
     defaults!(rk_api_core::defaults::apply_defaults_endpoints);
     validators!(
         rk_api_core::validation::validate_endpoints,
@@ -1108,6 +1204,18 @@ api_kind!(Secret, rk_api_core::SecretList, SECRETS {
     }
 });
 
+/// Canonicalizes `ServiceAccount.secrets[]` entries to `{name}` only,
+/// matching upstream `pkg/registry/core/serviceaccount/strategy.go` (`Canonicalize`).
+fn canonicalize_service_account_secrets(sa: &mut ServiceAccount) {
+    for secret in &mut sa.secrets {
+        let name = core::mem::take(&mut secret.name);
+        *secret = rk_api_core::ObjectReference {
+            name,
+            ..rk_api_core::ObjectReference::default()
+        };
+    }
+}
+
 api_kind!(ServiceAccount, rk_api_core::ServiceAccountList, SERVICEACCOUNTS {
     validators!(
         rk_api_core::validation::validate_service_account,
@@ -1115,6 +1223,14 @@ api_kind!(ServiceAccount, rk_api_core::ServiceAccountList, SERVICEACCOUNTS {
     );
     printer_table!();
     admission_variant!(ServiceAccount);
+
+    fn prepare_for_create(&mut self) {
+        canonicalize_service_account_secrets(self);
+    }
+
+    fn prepare_for_update(&mut self, _old: &Self) {
+        canonicalize_service_account_secrets(self);
+    }
 });
 
 api_kind!(Namespace, rk_api_core::NamespaceList, NAMESPACES {
@@ -2771,7 +2887,13 @@ fn validate_csr_update(
 }
 
 api_kind!(CertificateSigningRequest, rk_api_certificates::CertificateSigningRequestList, CERTIFICATESIGNINGREQUESTS {
-    default_table!();
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::certificate_signing_request(items, list, opts)
+    }
     admission_variant!(CertificateSigningRequest);
 
     /// Upstream `csrStrategy.GetResetFields`
@@ -5031,6 +5153,10 @@ api_kind!(APIService, rk_api_apiregistration::APIServiceList, APISERVICES {
 
     fn adopt_status(&mut self, new: &Self) {
         self.status.clone_from(&new.status);
+    }
+
+    fn api_service(&self) -> Option<&APIService> {
+        Some(self)
     }
 
     /// `apiServerStrategy.PrepareForCreate`: the status is reset, and a

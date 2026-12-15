@@ -679,3 +679,60 @@ fn privileged_and_gc_only_binding_updates_are_still_validated() {
         }
     }
 }
+
+// Mutation-testing survivors (cargo-mutants, .github/workflows/mutants.yml).
+
+/// `is_only_mutating_gc_fields_*` gate the apiserver's escalation skip: a
+/// subject or roleRef change is never "GC only" (mutants: `-> true` / `-> false`).
+#[test]
+fn gc_only_predicates_see_real_binding_changes() {
+    use rk_authz::escalation::{
+        is_only_mutating_gc_fields_cluster_role_binding, is_only_mutating_gc_fields_role_binding,
+    };
+    let old = rb("payments", "x", "ClusterRole", "edit", vec![user("z")]);
+    let mut gc = old.clone();
+    gc.metadata.finalizers = vec!["example.com/keep".into()];
+    let mut subjects = old.clone();
+    subjects.subjects = vec![user("z"), user("mallory")];
+    let mut role_ref = old.clone();
+    role_ref.role_ref.name = "admin".into();
+    assert!(is_only_mutating_gc_fields_role_binding(&old, &gc));
+    assert!(!is_only_mutating_gc_fields_role_binding(&old, &subjects));
+    assert!(!is_only_mutating_gc_fields_role_binding(&old, &role_ref));
+
+    let crb_old = crb("x", "view", vec![user("z")]);
+    let mut crb_gc = crb_old.clone();
+    crb_gc.metadata.finalizers = vec!["example.com/keep".into()];
+    let mut crb_subjects = crb_old.clone();
+    crb_subjects.subjects = vec![user("mallory")];
+    assert!(is_only_mutating_gc_fields_cluster_role_binding(
+        &crb_old, &crb_gc
+    ));
+    assert!(!is_only_mutating_gc_fields_cluster_role_binding(
+        &crb_old,
+        &crb_subjects
+    ));
+}
+
+/// A GC-only update needs no privilege at all, for ClusterRoles and
+/// ClusterRoleBindings too (mutants: `privileged || gc_only` → `&&`).
+#[test]
+fn unprivileged_gc_only_cluster_updates_are_allowed() {
+    let snap = realistic_cache().compile();
+    let nobody = identity("nobody", &[AUTH]);
+    let old = cluster_role("big", &[], vec![rule(&["*"], &["*"], &["*"])]);
+    let mut gc = old.clone();
+    gc.metadata.finalizers = vec!["example.com/cleanup".into()];
+    assert!(cluster_role_update(&snap, &nobody, &old, &gc).is_ok());
+    let mut relabelled = old.clone();
+    relabelled.metadata.labels = Some([("a".to_owned(), "b".to_owned())].into_iter().collect());
+    assert!(cluster_role_update(&snap, &nobody, &old, &relabelled).is_err());
+
+    let crb_old = crb("x", "cluster-admin", vec![user("z")]);
+    let mut crb_gc = crb_old.clone();
+    crb_gc.metadata.finalizers = vec!["example.com/keep".into()];
+    assert!(check_cluster_role_binding_update(&snap, &snap, &nobody, &crb_old, &crb_gc).is_ok());
+    let mut crb_more = crb_old.clone();
+    crb_more.subjects = vec![user("z"), user("nobody")];
+    assert!(check_cluster_role_binding_update(&snap, &snap, &nobody, &crb_old, &crb_more).is_err());
+}

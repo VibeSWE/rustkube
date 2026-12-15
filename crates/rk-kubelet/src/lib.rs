@@ -49,10 +49,12 @@
 pub mod adapters;
 pub mod allocation;
 pub mod api;
+pub mod apparmor;
 pub mod checkpoint;
 pub mod clock;
 pub mod config;
 pub mod context;
+pub mod devices;
 pub mod dns;
 pub mod downward;
 pub mod error;
@@ -63,8 +65,12 @@ pub mod fake;
 pub mod image_volume;
 pub mod lease;
 pub mod lifecycle;
+#[cfg(target_os = "linux")]
+pub mod logind;
 pub mod manager;
 pub mod node;
+pub mod node_drain;
+pub mod node_shutdown;
 pub(crate) mod pod_worker;
 pub mod probes;
 pub mod router;

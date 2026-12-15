@@ -163,6 +163,26 @@ fn apply_delete(graph: &NodeGraph, key: &[u8]) {
     }
 }
 
+/// Keep the HA watch consumer off the API workers. During bulk Pod changes
+/// a lagging graph forces synchronous snapshot scans on those workers. If
+/// the consumer queues behind the scans it cannot catch up, prolonging lag.
+/// One blocking worker drives the same watch, revision fence and shutdown
+/// future. The server signals and joins it before closing the store.
+pub(crate) fn spawn_ha_node_graph_feeder<S>(
+    store: S,
+    feed: Arc<NodeGraphFeed>,
+    shutdown: ShutdownSignal,
+) -> tokio::task::JoinHandle<()>
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(run_node_graph_feeder(store, feed, shutdown));
+    })
+}
+
 /// Feeds `feed`'s graph from `store` until `shutdown` fires.
 pub async fn run_node_graph_feeder<S>(
     store: S,
@@ -224,6 +244,70 @@ pub async fn run_node_graph_feeder<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ha_graph_tracks_bind_and_delete_without_api_worker_turns() {
+        use rk_informer::ShutdownController;
+        use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
+        use rk_store_api::{KvStore, TxnRequest};
+        use rk_wal::{Geometry, MemStore};
+
+        const KEY: &[u8] = b"/registry/pods/default/p1";
+        let (store, _) = RaftStore::open(
+            MemStore::new(Geometry {
+                segment_len: 4 << 20,
+                slots: 4,
+            })
+            .unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let feed = Arc::new(NodeGraphFeed::new(Arc::new(NodeGraph::new())));
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        // Enter the API runtime to register the task but never drive its
+        // worker. The writer and the timeout run on an independent runtime.
+        let api = runtime();
+        let stop = ShutdownController::new();
+        let task = {
+            let _entered = api.enter();
+            spawn_ha_node_graph_feeder(store.clone(), Arc::clone(&feed), stop.signal())
+        };
+        runtime().block_on(async {
+            let current = async |count| {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !feed.is_current() || feed.graph().pod_count() != count {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("graph stalled behind occupied API worker");
+            };
+            let mut pod = Pod::default();
+            "default".clone_into(&mut pod.metadata.namespace);
+            "p1".clone_into(&mut pod.metadata.name);
+            "node-a".clone_into(&mut pod.spec.node_name);
+            let mut value = Vec::new();
+            rk_wire::encode_protobuf(&pod, &mut value).unwrap();
+            store.txn(TxnRequest::create(KEY, value)).await.unwrap();
+            current(1).await;
+            let bound = feed.graph().revision();
+            store.txn(TxnRequest::delete(KEY, None)).await.unwrap();
+            current(0).await;
+            assert!(feed.graph().revision() > bound);
+            stop.shutdown();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        store.shutdown();
+    }
 
     #[test]
     fn splits_namespaced_keys() {

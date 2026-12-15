@@ -108,6 +108,16 @@ impl fmt::Display for ObjectKey {
     }
 }
 
+/// Canonical namespace key for a validated [`ObjectMeta`] without allocating.
+#[inline]
+pub(crate) fn canonical_meta_ns(meta: &ObjectMeta, is_namespaced: bool) -> &str {
+    if is_namespaced {
+        meta.namespace_or_default()
+    } else {
+        ""
+    }
+}
+
 /// Validates and extracts `(namespace, name)` from [`ObjectMeta`] without allocating.
 pub(crate) fn validate_meta_key(
     meta: &ObjectMeta,
@@ -124,10 +134,5 @@ pub(crate) fn validate_meta_key(
             meta.name, meta.namespace
         )));
     }
-    let ns = if is_namespaced {
-        meta.namespace_or_default()
-    } else {
-        ""
-    };
-    Ok((ns, meta.name.as_str()))
+    Ok((canonical_meta_ns(meta, is_namespaced), meta.name.as_str()))
 }

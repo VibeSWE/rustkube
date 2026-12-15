@@ -1039,6 +1039,116 @@ def venue_facts(mode: str, vm_type: str, measure_py: Path, tools_commit: str) ->
             "measure_py_sha256": sha256_file(measure_py), "tools_commit": tools_commit, "captured_at": utc_now()}
 
 
+# --------------------------------------------------------------------------- disk facts + fsync baseline
+# Bench tail investigation (rc17): the venue records the disk under the node data and a short
+# write+fdatasync baseline BEFORE bring-up, identically for both systems, so a storage-latency gap can
+# be split into "this runner's disk" and "the code". Shape of etcd's documented disk check
+# (fio --rw=write --ioengine=sync --fdatasync=1 --size=22m --bs=2300): the python probe always runs
+# (FSYNC_PROBE_WRITES writes, fails closed), fio runs too when it is installed (recorded either way).
+FSYNC_PROBE_WRITES = 1000
+FSYNC_PROBE_BS = 2300
+FIO_ARGS = ("--name=rkvenue-fsync", "--rw=write", "--ioengine=sync", "--fdatasync=1", "--size=22m", "--bs=2300",
+            "--output-format=json")
+LSBLK_COLS = "NAME,KNAME,PKNAME,TYPE,SIZE,MODEL,VENDOR,ROTA,TRAN,SCHED,DISC-GRAN,LOG-SEC,PHY-SEC,FSTYPE"
+QUEUE_FILES = ("rotational", "scheduler", "write_cache", "nr_requests", "logical_block_size", "max_hw_sectors_kb")
+
+
+def _pct(sorted_vals: list[int], q: float) -> int:
+    return sorted_vals[min(len(sorted_vals) - 1, max(0, math.ceil(q * len(sorted_vals)) - 1))]
+
+
+def fsync_probe(directory: Path, writes: int = FSYNC_PROBE_WRITES, bs: int = FSYNC_PROBE_BS) -> dict[str, Any]:
+    """Sequential `bs`-byte writes, each followed by fdatasync, in a fresh file under `directory`."""
+    need(writes > 0 and bs > 0, "fsync probe needs writes > 0 and bs > 0")
+    fd, name = tempfile.mkstemp(prefix=".rkvenue-fsync-", dir=directory)
+    lat: list[int] = []
+    try:
+        buf = b"\0" * bs
+        for _ in range(writes):
+            t0 = time.perf_counter_ns()
+            need(os.write(fd, buf) == bs, "short write in the fsync probe")
+            os.fdatasync(fd)
+            lat.append((time.perf_counter_ns() - t0) // 1000)
+    finally:
+        os.close(fd)
+        os.unlink(name)
+    s = sorted(lat)
+    return {"method": "python: sequential write + fdatasync per write", "writes": writes, "bs": bs,
+            "p50_us": _pct(s, 0.50), "p95_us": _pct(s, 0.95), "p99_us": _pct(s, 0.99), "max_us": s[-1],
+            "mean_us": round(sum(s) / len(s), 1)}
+
+
+def fio_summary(doc: Any) -> dict[str, Any]:
+    """fdatasync latency + write rate from `fio --output-format=json` (FIO_ARGS)."""
+    job = doc["jobs"][0]
+    sync = job["sync"]["lat_ns"]
+    pct = sync.get("percentile") or {}
+
+    def us(key: str) -> float | None:
+        v = pct.get(key)
+        return None if v is None else round(v / 1000.0, 1)
+    return {"fio_version": doc.get("fio version"), "args": list(FIO_ARGS),
+            "fdatasync_p50_us": us("50.000000"), "fdatasync_p99_us": us("99.000000"),
+            "fdatasync_p99_9_us": us("99.900000"), "fdatasync_max_us": round(sync["max"] / 1000.0, 1),
+            "fdatasync_mean_us": round(sync["mean"] / 1000.0, 1), "write_iops": round(job["write"]["iops"], 1)}
+
+
+def _cmd_json(argv: list[str], run: Any) -> Any:
+    try:
+        r = run(argv, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"error": f"{argv[0]}: {exc}"}
+    if r.returncode != 0:
+        return {"error": f"{argv[0]} exit {r.returncode}: {r.stderr.strip()[:200]}"}
+    try:
+        return json.loads(r.stdout)
+    except ValueError as exc:
+        return {"error": f"{argv[0]}: not JSON ({exc})"}
+
+
+def backing_disk(source: str, run: Any = subprocess.run) -> str | None:
+    """The whole-disk kernel name under a mount source (/dev/root, /dev/sda1, a dm device, ...)."""
+    source = re.sub(r"\[[^\]]*\]$", "", source)  # btrfs subvolume suffix: /dev/mapper/root[/@]
+    dev = os.path.realpath(source) if source.startswith("/dev/") else source
+    try:  # -s: the device and everything under it (partition -> disk, dm/crypt -> partition -> disk)
+        r = run(["lsblk", "-nso", "KNAME,TYPE", dev], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    disks = [ln.split()[0] for ln in r.stdout.splitlines() if len(ln.split()) == 2 and ln.split()[1] == "disk"]
+    return disks[0] if r.returncode == 0 and disks else None
+
+
+def disk_facts(directory: Path, fio: str | None, run: Any = subprocess.run,
+               sys_block: str = "/sys/block") -> dict[str, Any]:
+    need(directory.is_dir(), f"disk-facts: {directory} is not a directory")
+    mnt = _cmd_json(["findmnt", "-J", "-o", "SOURCE,FSTYPE,OPTIONS,TARGET", "-T", str(directory)], run)
+    fs = (mnt.get("filesystems") or [{}])[0] if isinstance(mnt, dict) else {}
+    disk = backing_disk(str(fs.get("source") or ""), run) if fs.get("source") else None
+    queue: dict[str, Any] = {}
+    if disk:
+        for f in QUEUE_FILES:
+            queue[f] = _read(f"{sys_block}/{disk}/queue/{f}").strip() or None
+        queue["model"] = _read(f"{sys_block}/{disk}/device/model").strip() or None
+        queue["vendor"] = _read(f"{sys_block}/{disk}/device/vendor").strip() or None
+    out: dict[str, Any] = {"dir": str(directory), "mount": fs or mnt, "backing_disk": disk, "queue": queue,
+                           "lsblk": _cmd_json(["lsblk", "-J", "-b", "-o", LSBLK_COLS], run),
+                           "fsync_probe": fsync_probe(directory), "fio": None, "captured_at": utc_now()}
+    if fio:
+        # fio writes into a private directory under `directory`, removed whatever happens (nothing else touched).
+        with tempfile.TemporaryDirectory(prefix=".rkvenue-fio-", dir=directory) as fio_dir:
+            doc = _cmd_json([fio, f"--directory={fio_dir}", *FIO_ARGS], run)
+        if isinstance(doc, dict) and "error" not in doc:
+            try:
+                out["fio"] = fio_summary(doc)
+            except (KeyError, IndexError, TypeError) as exc:
+                out["fio"] = {"error": f"unexpected fio JSON: {exc}"}
+        else:
+            out["fio"] = doc
+    else:
+        out["fio"] = {"error": "fio not installed"}
+    return out
+
+
 # --------------------------------------------------------------------------- CLI
 def _dump(obj: Any, out: str | None) -> None:
     text = json.dumps(obj, indent=2) + "\n"
@@ -1071,6 +1181,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("validate-three-node").add_argument("file")
     s = sub.add_parser("facts"); s.add_argument("--mode", required=True); s.add_argument("--vm-type", required=True)
     s.add_argument("--measure-py", required=True); s.add_argument("--tools-commit", required=True); s.add_argument("--out", required=True)
+    s = sub.add_parser("disk-facts"); s.add_argument("--dir", required=True); s.add_argument("--fio"); s.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     try:
         if a.cmd == "check-params":
@@ -1133,6 +1244,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1 if errs else 0
         elif a.cmd == "facts":
             _dump(venue_facts(a.mode, a.vm_type, Path(a.measure_py), a.tools_commit), a.out)
+        elif a.cmd == "disk-facts":
+            doc = disk_facts(Path(a.dir), a.fio)
+            _dump(doc, a.out)
+            fp, fio = doc["fsync_probe"], doc["fio"] or {}
+            print(f"disk-facts: {doc['backing_disk']} model={doc['queue'].get('model')} "
+                  f"fs={(doc['mount'] or {}).get('fstype')} probe p50={fp['p50_us']}us p99={fp['p99_us']}us "
+                  f"fio p99={fio.get('fdatasync_p99_us', fio.get('error'))}", file=sys.stderr)
     except (VenueError, OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as exc:
         print(f"venue.py {a.cmd}: FAIL: {exc}", file=sys.stderr)
         return 1

@@ -3,9 +3,12 @@
 //!
 //! Trust is **only** the configuration's `caBundle`:
 //!
-//! * no system / webpki roots, no "insecure skip verify" switch, no custom
-//!   verifier — rustls' standard WebPKI verification against a
-//!   [`rustls::RootCertStore`] built from the bundle alone;
+//! * no system / webpki roots, no "insecure skip verify" switch — rustls'
+//!   standard WebPKI verification against the bundle alone, plus Go's one
+//!   addition: a served certificate byte-equal to a bundle certificate is
+//!   its own chain even when it is a CA (`openssl req -x509`), still checked
+//!   for validity, name and server-auth usage
+//!   ([`crate::server_trust::BundleVerifier`]);
 //! * an empty bundle, a bundle with no certificate, a malformed PEM block,
 //!   a non-`CERTIFICATE` PEM section or a certificate rustls refuses as a
 //!   trust anchor fails the call closed ([`CallError::Trust`]) — a bundle is
@@ -644,11 +647,19 @@ impl WebhookClient {
         {
             return Ok((Arc::clone(c), digest));
         }
-        let roots = parse_ca_bundle(bundle).map_err(trust)?;
+        // All or nothing: every PEM block is a trust anchor, or the call
+        // fails closed.
+        parse_ca_bundle(bundle).map_err(trust)?;
+        let certs = CertificateDer::pem_slice_iter(bundle)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| trust(format!("caBundle contains an invalid PEM block: {e}")))?;
+        let verifier =
+            crate::server_trust::BundleVerifier::new(certs, provider()).map_err(trust)?;
         let builder = rustls::ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| trust(format!("webhook tls: {e}")))?
-            .with_root_certificates(roots);
+            .dangerous()
+            .with_custom_certificate_verifier(verifier);
         let mut cfg = match &self.identity {
             None => builder.with_no_client_auth(),
             Some(id) => builder

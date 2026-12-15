@@ -1,0 +1,1074 @@
+//! Tests of `rustkube uninstall` (plan, report, install scripts).
+
+use std::path::{Path, PathBuf};
+
+use rk_cni::overlay::{
+    AF_BRIDGE, FR_ACT_TO_TBL, KernelNeigh, KernelRule, LinkDetails, NUD_PERMANENT,
+};
+use rustkube_server_single::node_network::HostRoute;
+use rustkube_server_single::pod_overlay::{self, REPLY_TABLE};
+
+use super::*;
+use crate::service;
+
+fn pb(s: &str) -> PathBuf {
+    PathBuf::from(s)
+}
+
+/// A host with a full default server install, pods running, and K3s
+/// installed side by side.
+fn busy_host() -> (Layout, Scan) {
+    let layout = Layout::defaults();
+    let scan = Scan {
+        unit_files: vec![service::SERVER_UNIT.to_owned(), "k3s.service".to_owned()],
+        active_units: vec![service::SERVER_UNIT.to_owned(), "k3s.service".to_owned()],
+        stray_pids: vec![],
+        mounts: vec![
+            pb("/"),
+            pb("/var/lib/rustkube"),
+            pb("/var/lib/rustkube/cni/netns/cni-1"),
+            pb("/var/lib/rustkube/kubelet/pods/u1/volumes/kubernetes.io~empty-dir/t"),
+            pb("/var/lib/rustkube/kubelet/pods/u1/volumes/kubernetes.io~empty-dir/t"),
+            pb("/run/rustkube/netns/sb1"),
+            pb("/var/lib/rancher/k3s/agent/containerd/x/rootfs"),
+            pb("/run/k3s/containerd/io.containerd.grpc.v1.cri/sandboxes/y/shm"),
+            pb("/var/lib/kubelet/pods/z/volumes/kubernetes.io~projected/kube-api-access"),
+            pb("/var/lib/rustkube-other/m"),
+        ],
+        cgroups: vec![
+            pb("/sys/fs/cgroup/rustkube"),
+            pb("/sys/fs/cgroup/rustkube/rk-managed-10-ab"),
+            pb("/sys/fs/cgroup/rustkube/rk-managed-10-ab/pod-u1"),
+            pb("/sys/fs/cgroup/rustkube/rk-managed-10-ab/pod-u1/c1"),
+        ],
+        cni: vec![CniAttachment {
+            state_dir: pb("/var/lib/rustkube/cni/results"),
+            network: "rustkube".to_owned(),
+            container_id: "ab".repeat(32),
+            ifname: "eth0".to_owned(),
+            host_ifaces: vec!["veth1234abcd".to_owned()],
+        }],
+        links: vec![
+            "lo".to_owned(),
+            "cni0".to_owned(),
+            "flannel.1".to_owned(),
+            "veth1234abcd".to_owned(),
+            "vethk3s0001".to_owned(),
+        ],
+        nft_tables: vec![
+            ("inet".to_owned(), "rustkube_proxy".to_owned()),
+            ("inet".to_owned(), "rustkube_netpol".to_owned()),
+            ("ip".to_owned(), "nat".to_owned()),
+            ("inet".to_owned(), "kube-proxy".to_owned()),
+            ("ip".to_owned(), "cni_plugins_masquerade".to_owned()),
+        ],
+        nft_unprobed: vec![],
+        owned_routes: vec![],
+        hostport: vec![],
+        forward_accept: vec![],
+        vxlan_links: vec![],
+        vxlan_fdb: vec![],
+        overlay_rules: vec![],
+        reply_table_routes: vec![],
+        existing: vec![
+            pb("/usr/local/bin/rustkube"),
+            pb("/etc/rustkube"),
+            pb("/var/lib/rustkube"),
+            pb("/run/rustkube"),
+            pb("/sys/fs/bpf/rustkube-proxy"),
+            pb("/var/lib/rancher"),
+        ],
+        aliases: vec![pb("/usr/local/bin/rustkube-uninstall.sh")],
+        data_dirs_with_state: vec![pb("/var/lib/rustkube")],
+    };
+    (layout, scan)
+}
+
+fn rendered(p: &Plan) -> Vec<String> {
+    p.steps
+        .iter()
+        .map(|s| format!("{} {}", s.action(), s.target()))
+        .collect()
+}
+
+#[test]
+fn full_plan_is_ordered_and_never_touches_k3s() {
+    let (layout, scan) = busy_host();
+    let p = plan(&layout, &scan, Options::default());
+    let cid = "ab".repeat(32);
+    assert_eq!(
+        rendered(&p),
+        [
+            "stop-unit rustkube.service".to_owned(),
+            "disable-unit rustkube.service".to_owned(),
+            "stop-processes /usr/local/bin/rustkube (any left after the unit stop)".to_owned(),
+            "kill-cgroup /sys/fs/cgroup/rustkube".to_owned(),
+            format!("cni-del rustkube/{cid}/eth0 (/var/lib/rustkube/cni/results)"),
+            // Deepest first; the stacked layer twice; the data dir's own
+            // mount (a user's filesystem) stays.
+            "unmount /var/lib/rustkube/kubelet/pods/u1/volumes/kubernetes.io~empty-dir/t"
+                .to_owned(),
+            "unmount /var/lib/rustkube/kubelet/pods/u1/volumes/kubernetes.io~empty-dir/t"
+                .to_owned(),
+            "unmount /var/lib/rustkube/cni/netns/cni-1".to_owned(),
+            "unmount /run/rustkube/netns/sb1".to_owned(),
+            "remove-cgroup /sys/fs/cgroup/rustkube/rk-managed-10-ab/pod-u1/c1".to_owned(),
+            "remove-cgroup /sys/fs/cgroup/rustkube/rk-managed-10-ab/pod-u1".to_owned(),
+            "remove-cgroup /sys/fs/cgroup/rustkube/rk-managed-10-ab".to_owned(),
+            "remove-cgroup /sys/fs/cgroup/rustkube".to_owned(),
+            "delete-link veth1234abcd".to_owned(),
+            "delete-nft-table inet rustkube_proxy".to_owned(),
+            "delete-nft-table inet rustkube_netpol".to_owned(),
+            "remove-tree /sys/fs/bpf/rustkube-proxy".to_owned(),
+            "remove-tree /run/rustkube".to_owned(),
+            "remove-tree /var/lib/rustkube".to_owned(),
+            "remove-tree /etc/rustkube".to_owned(),
+            "remove-file /etc/systemd/system/rustkube.service".to_owned(),
+            "daemon-reload systemd".to_owned(),
+            "remove-file /usr/local/bin/rustkube-uninstall.sh".to_owned(),
+            "remove-file /usr/local/bin/rustkube".to_owned(),
+        ]
+    );
+    let all = rendered(&p).join("\n");
+    for k3s in [
+        "k3s",
+        "rancher",
+        "/var/lib/kubelet",
+        "cni0",
+        "flannel",
+        "vethk3s",
+        " nat",
+        "inet kube-proxy",
+        "cni_plugins",
+    ] {
+        assert!(!all.contains(k3s), "plan touches {k3s}:\n{all}");
+    }
+    assert!(render_plan(&p).contains("kill-cgroup"));
+}
+
+#[test]
+fn keep_data_keeps_data_and_config_but_still_stops_and_unmounts() {
+    let (layout, scan) = busy_host();
+    let p = plan(&layout, &scan, Options { keep_data: true });
+    let r = rendered(&p).join("\n");
+    assert!(!r.contains("remove-tree /var/lib/rustkube"), "{r}");
+    assert!(!r.contains("remove-tree /etc/rustkube"), "{r}");
+    assert!(
+        r.contains("unmount /var/lib/rustkube/cni/netns/cni-1"),
+        "{r}"
+    );
+    assert!(r.contains("kill-cgroup /sys/fs/cgroup/rustkube"), "{r}");
+    assert!(r.contains("remove-tree /run/rustkube"), "{r}");
+    assert!(r.contains("remove-file /usr/local/bin/rustkube"), "{r}");
+    let kept: Vec<&str> = p.kept.iter().map(|k| k.what.as_str()).collect();
+    assert_eq!(kept, ["/var/lib/rustkube", "/etc/rustkube"]);
+}
+
+#[test]
+fn configured_paths_into_k3s_or_system_dirs_are_kept_not_removed() {
+    let (mut layout, mut scan) = busy_host();
+    // A config.yaml pointing the data dir at K3s' tree or at /var/lib,
+    // and the runtime cgroup parent at the cgroup root.
+    layout.data_dirs = vec![pb("/var/lib/rancher/k3s/rk"), pb("/var/lib")];
+    layout.cgroup_parents = vec![pb("/sys/fs/cgroup")];
+    scan.existing
+        .extend([pb("/var/lib/rancher/k3s/rk"), pb("/var/lib")]);
+    scan.mounts.push(pb("/var/lib/rancher/k3s/rk/m"));
+    let p = plan(&layout, &scan, Options::default());
+    let r = rendered(&p).join("\n");
+    assert!(!r.contains("rancher"), "{r}");
+    assert!(!r.contains("remove-tree /var/lib\n"), "{r}");
+    assert!(!r.contains("kill-cgroup"), "{r}");
+    assert!(!r.contains("remove-cgroup"), "{r}");
+    let kept: Vec<&str> = p.kept.iter().map(|k| k.what.as_str()).collect();
+    assert!(kept.contains(&"/var/lib/rancher/k3s/rk"), "{kept:?}");
+    assert!(kept.contains(&"/var/lib"), "{kept:?}");
+    assert!(kept.contains(&"/sys/fs/cgroup"), "{kept:?}");
+    // Mounts below /var/lib other than K3s' / kubelet's are ours only
+    // because /var/lib was (mis)configured: still never K3s'.
+    assert!(!r.contains("/var/lib/kubelet"), "{r}");
+}
+
+#[test]
+fn configured_data_dir_is_removed_only_with_rustkube_state() {
+    let (mut layout, mut scan) = busy_host();
+    layout.data_dirs.push(pb("/home/me"));
+    layout.data_dirs.push(pb("/srv/rk"));
+    scan.existing.extend([pb("/home/me"), pb("/srv/rk")]);
+    scan.data_dirs_with_state = vec![pb("/srv/rk")];
+    let p = plan(&layout, &scan, Options::default());
+    let r = rendered(&p).join("\n");
+    assert!(r.contains("remove-tree /srv/rk"), "{r}");
+    assert!(!r.contains("/home/me"), "{r}");
+    assert!(p.kept.iter().any(|k| k.what == "/home/me"), "{:?}", p.kept);
+    // The default data dir needs no marker.
+    assert!(r.contains("remove-tree /var/lib/rustkube"), "{r}");
+}
+
+#[test]
+fn shared_cgroup_parent_only_loses_its_rk_managed_children() {
+    let (mut layout, mut scan) = busy_host();
+    layout.cgroup_parents = vec![pb("/sys/fs/cgroup/kubepods.slice")];
+    scan.cgroups = vec![
+        pb("/sys/fs/cgroup/kubepods.slice"),
+        pb("/sys/fs/cgroup/kubepods.slice/burstable"),
+        pb("/sys/fs/cgroup/kubepods.slice/rk-managed-7-01"),
+        pb("/sys/fs/cgroup/kubepods.slice/rk-managed-7-01/p"),
+    ];
+    let p = plan(&layout, &scan, Options::default());
+    let r = rendered(&p);
+    let cg: Vec<&String> = r.iter().filter(|s| s.contains("cgroup")).collect();
+    assert_eq!(
+        cg,
+        [
+            "kill-cgroup /sys/fs/cgroup/kubepods.slice/rk-managed-7-01",
+            "remove-cgroup /sys/fs/cgroup/kubepods.slice/rk-managed-7-01/p",
+            "remove-cgroup /sys/fs/cgroup/kubepods.slice/rk-managed-7-01",
+        ]
+    );
+}
+
+#[test]
+fn agent_install_stops_agent_before_its_runtime_and_stray_processes() {
+    let layout = Layout::defaults();
+    let scan = Scan {
+        unit_files: vec![
+            service::AGENT_RT_UNIT.to_owned(),
+            service::AGENT_UNIT.to_owned(),
+        ],
+        stray_pids: vec![4242],
+        existing: vec![pb("/var/lib/rustkube-agent"), pb("/usr/local/bin/rustkube")],
+        ..Scan::default()
+    };
+    let p = plan(&layout, &scan, Options::default());
+    assert_eq!(
+        rendered(&p),
+        [
+            "stop-unit rustkube-agent.service",
+            "disable-unit rustkube-agent.service",
+            "stop-unit rustkube-agent-rt.service",
+            "disable-unit rustkube-agent-rt.service",
+            "stop-processes /usr/local/bin/rustkube (pids 4242)",
+            "remove-tree /var/lib/rustkube-agent",
+            "remove-file /etc/systemd/system/rustkube-agent.service",
+            "remove-file /etc/systemd/system/rustkube-agent-rt.service",
+            "daemon-reload systemd",
+            "remove-file /usr/local/bin/rustkube",
+        ]
+    );
+}
+
+#[test]
+fn pod_network_routes_and_podnet_table_are_removed() {
+    let mut scan = Scan {
+        nft_tables: vec![
+            ("ip".to_owned(), "nat".to_owned()),
+            ("ip".to_owned(), "rustkube_podnet".to_owned()),
+        ],
+        owned_routes: vec![
+            ("10.42.2.0".parse().unwrap(), 24),
+            ("10.42.1.0".parse().unwrap(), 24),
+        ],
+        ..Scan::default()
+    };
+    let p = plan(&Layout::defaults(), &scan, Options::default());
+    assert_eq!(
+        rendered(&p),
+        [
+            "delete-route 10.42.1.0/24 proto 82",
+            "delete-route 10.42.2.0/24 proto 82",
+            "delete-nft-table ip rustkube_podnet",
+        ]
+    );
+    // No `nft` CLI: the unlistable table is deleted unconditionally,
+    // once even when it was also listed.
+    scan.owned_routes.clear();
+    scan.nft_unprobed = vec![
+        ("ip".to_owned(), "rustkube_podnet".to_owned()),
+        ("ip".to_owned(), "nat".to_owned()),
+    ];
+    let p = plan(&Layout::defaults(), &scan, Options::default());
+    assert_eq!(rendered(&p), ["delete-nft-table ip rustkube_podnet"]);
+}
+
+/// `iptables-save` of a host running RustKube (two leaked mappings, one
+/// with an orphaned chain) next to K3s (flannel's `cbr0`) and another
+/// CNI network whose name merely starts with ours.
+const SAVE: &str = r#"# Generated by iptables-save v1.8.10 (nf_tables)
+*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -m comment --comment "dnat name: \"rustkube\" id: \"filter-table\"" -j ACCEPT
+COMMIT
+*nat
+:PREROUTING ACCEPT [0:0]
+:CNI-HOSTPORT-DNAT - [0:0]
+:CNI-DN-aaaa - [0:0]
+:CNI-DN-bbbb - [0:0]
+:CNI-DN-k3s0 - [0:0]
+:CNI-DN-cccc - [0:0]
+-A PREROUTING -m addrtype --dst-type LOCAL -j CNI-HOSTPORT-DNAT
+-A CNI-HOSTPORT-DNAT -p tcp -m comment --comment "dnat name: \"rustkube\" id: \"c1\"" -m multiport --dports 18080 -j CNI-DN-aaaa
+-A CNI-HOSTPORT-DNAT -p tcp -m comment --comment "dnat name: \"cbr0\" id: \"k1\"" -m multiport --dports 8080 -j CNI-DN-k3s0
+-A CNI-HOSTPORT-DNAT -p tcp -m comment --comment "dnat name: \"rustkube-other\" id: \"o1\"" -m multiport --dports 9090 -j CNI-DN-cccc
+-A CNI-DN-aaaa -s 10.42.0.5/32 -p tcp -m tcp --dport 18080 -j CNI-HOSTPORT-SETMARK
+-A CNI-DN-aaaa -p tcp -m tcp --dport 18080 -j DNAT --to-destination 10.42.0.5:8080
+-A CNI-DN-bbbb -p tcp -m comment --comment "dnat name: \"rustkube\" id: \"c2\"" -m tcp --dport 18081 -j DNAT --to-destination 10.42.0.6:8080
+-A CNI-DN-k3s0 -p tcp -m tcp --dport 8080 -j DNAT --to-destination 10.43.0.9:8080
+-A CNI-HOSTPORT-MASQ -m mark --mark 0x2000/0x2000 -j MASQUERADE
+COMMIT
+"#;
+
+#[test]
+fn hostport_sweep_takes_only_our_network_in_the_nat_table() {
+    let h = parse_hostport("iptables-nft", SAVE, CNI_NETWORK);
+    assert_eq!(h.tool, "iptables-nft");
+    assert_eq!(
+        h.rules,
+        [
+            r#"-A CNI-HOSTPORT-DNAT -p tcp -m comment --comment "dnat name: \"rustkube\" id: \"c1\"" -m multiport --dports 18080 -j CNI-DN-aaaa"#
+        ]
+    );
+    // The jump target and the orphaned chain holding our rule; never
+    // K3s's chain, the other network's, or the shared MASQ / SETMARK.
+    assert_eq!(h.chains, ["CNI-DN-aaaa", "CNI-DN-bbbb"]);
+    assert_eq!(
+        h.restore_script(),
+        "*nat\n\
+         -D CNI-HOSTPORT-DNAT -p tcp -m comment --comment \"dnat name: \\\"rustkube\\\" id: \\\"c1\\\"\" -m multiport --dports 18080 -j CNI-DN-aaaa\n\
+         -F CNI-DN-aaaa\n-F CNI-DN-bbbb\n-X CNI-DN-aaaa\n-X CNI-DN-bbbb\nCOMMIT\n"
+    );
+    assert!(parse_hostport("iptables", "*nat\nCOMMIT\n", CNI_NETWORK).is_empty());
+    // A plain-quoted comment (another iptables front end) matches too.
+    let plain = "*nat\n-A CNI-HOSTPORT-DNAT -m comment --comment 'dnat name: \"rustkube\" id: \"x\"' -j CNI-DN-dddd\n";
+    assert_eq!(
+        parse_hostport("iptables", plain, CNI_NETWORK).chains,
+        ["CNI-DN-dddd"]
+    );
+}
+
+#[test]
+fn f270_forward_accept_chain_is_found_only_in_filter_and_removed() {
+    let docker = "*nat\n:PREROUTING ACCEPT [0:0]\n-A POSTROUTING -j RUSTKUBE-FORWARD-NOT\nCOMMIT\n\
+                  *filter\n:INPUT ACCEPT [0:0]\n:FORWARD DROP [0:0]\n:DOCKER-USER - [0:0]\n\
+                  -A FORWARD -j DOCKER-USER\nCOMMIT\n";
+    assert!(!has_forward_accept(docker));
+    let ours = docker.replace(
+        "-A FORWARD -j DOCKER-USER\n",
+        "-A FORWARD -j DOCKER-USER\n-A FORWARD -j RUSTKUBE-FORWARD\n",
+    );
+    assert!(has_forward_accept(&ours));
+    // Only the chain left (the jump already gone): still ours to delete.
+    let chain_only = docker.replace(":DOCKER-USER", ":RUSTKUBE-FORWARD - [0:0]\n:DOCKER-USER");
+    assert!(has_forward_accept(&chain_only));
+    let scan = Scan {
+        forward_accept: vec!["iptables-nft".to_owned()],
+        ..Scan::default()
+    };
+    let p = plan(&Layout::defaults(), &scan, Options::default());
+    assert_eq!(
+        rendered(&p),
+        ["delete-forward-accept iptables-nft filter: FORWARD jumps + RUSTKUBE-FORWARD"]
+    );
+}
+
+#[test]
+fn hostport_leftovers_are_planned_after_the_cni_del() {
+    let h = parse_hostport("iptables", SAVE, CNI_NETWORK);
+    let scan = Scan {
+        hostport: vec![h, HostportRules::default()],
+        ..Scan::default()
+    };
+    let p = plan(&Layout::defaults(), &scan, Options::default());
+    assert_eq!(
+        rendered(&p),
+        ["delete-hostport-rules iptables nat: 1 rule(s), chains [CNI-DN-aaaa,CNI-DN-bbbb]"]
+    );
+}
+
+#[test]
+fn cni_network_is_the_default_conflist_name() {
+    let conf = rustkube_server_single::default_cni::render(
+        Path::new("/var/lib/rustkube"),
+        "10.42.0.0/24",
+        None,
+    );
+    let v: serde_json::Value = serde_json::from_str(&conf).unwrap();
+    assert_eq!(
+        v.get("name").and_then(serde_json::Value::as_str),
+        Some(CNI_NETWORK)
+    );
+    let plugins: Vec<&str> = v
+        .get("plugins")
+        .and_then(serde_json::Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.get("type").and_then(serde_json::Value::as_str))
+        .collect();
+    assert!(plugins.contains(&"portmap"), "{plugins:?}");
+}
+
+#[test]
+fn cni_journals_are_scanned_where_the_runtime_writes_them() {
+    assert_eq!(
+        scan::cni_journal_dirs(Path::new("/var/lib/rustkube")),
+        [
+            pb("/var/lib/rustkube/cni"),
+            pb("/var/lib/rustkube/cni/results")
+        ]
+    );
+}
+
+#[test]
+fn known_tables_and_route_protocol_match_their_owners() {
+    let known: Vec<(&str, &str)> = KNOWN_NFT_TABLES.to_vec();
+    assert!(known.contains(&("inet", rk_proxy::rk_proxy_nft::RUSTKUBE_TABLE)));
+    assert!(known.contains(&("ip", rustkube_server_single::pod_masq::TABLE)));
+    assert!(known.iter().all(|(_, n)| n.starts_with(NFT_TABLE_PREFIX)));
+    assert_eq!(
+        OWNED_ROUTE_PROTOCOL,
+        rustkube_server_single::node_network::RTPROT_RUSTKUBE
+    );
+}
+
+#[test]
+fn clean_host_has_an_empty_plan() {
+    let p = plan(&Layout::defaults(), &Scan::default(), Options::default());
+    assert!(p.steps.is_empty());
+    assert!(render_plan(&p).contains("not installed"));
+    // No unit and no process: no stop-processes step either.
+    assert!(!rendered(&p).iter().any(|s| s.starts_with("stop-processes")));
+    // Housekeeping alone is never "left behind".
+    assert!(Step::DaemonReload.is_housekeeping());
+    assert!(!Step::RemoveFile(pb("/x")).is_housekeeping());
+}
+
+/// The installer's `cleanup` EXIT trap runs under `set -eu`: a false
+/// test as its last command once made every `--binary` install (no
+/// download temp file) exit 1 after a successful install.
+#[test]
+fn install_sh_exit_trap_keeps_a_successful_exit_status() {
+    let installer = include_str!("../../../../install/install.sh");
+    let cleanup = installer
+        .lines()
+        .find(|l| l.starts_with("cleanup()"))
+        .expect("install.sh defines cleanup()");
+    for shell in ["sh", "bash"] {
+        if std::process::Command::new(shell)
+            .args(["-c", "true"])
+            .status()
+            .is_err()
+        {
+            continue;
+        }
+        for with_tmp in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let tmp = dir.path().join("download");
+            let pki = dir.path().join("pki");
+            std::fs::write(&tmp, b"x").unwrap();
+            std::fs::create_dir(&pki).unwrap();
+            let (t, k) = if with_tmp {
+                (tmp.display().to_string(), pki.display().to_string())
+            } else {
+                (String::new(), String::new())
+            };
+            let script =
+                format!("set -eu\nTMP='{t}'\nPKI='{k}'\n{cleanup}\ntrap cleanup EXIT\ntrue\n");
+            let st = std::process::Command::new(shell)
+                .args(["-c", &script])
+                .status()
+                .unwrap();
+            assert!(st.success(), "{shell} (temp files: {with_tmp}): {st}");
+            assert_eq!(tmp.exists(), !with_tmp, "{shell}");
+            assert_eq!(pki.exists(), !with_tmp, "{shell}");
+        }
+    }
+}
+
+#[test]
+fn install_sh_embeds_the_marked_uninstall_wrapper_verbatim() {
+    let wrapper = include_str!("../../../../install/rustkube-uninstall.sh");
+    let installer = include_str!("../../../../install/install.sh");
+    assert!(
+        installer.contains(wrapper),
+        "install.sh drifted from rustkube-uninstall.sh"
+    );
+    assert_eq!(wrapper.lines().nth(1), Some(UNINSTALL_SCRIPT_MARKER));
+    assert!(wrapper.contains("exec \"$BIN\" uninstall --bin \"$BIN\" \"$@\""));
+    // The installer drives the binary's own unit generator.
+    assert!(installer.contains("set -- install-service --bin \"$BIN\""));
+    assert!(installer.contains("--url needs --sha256"));
+}
+
+#[test]
+fn protection_rules() {
+    for p in [
+        "/",
+        "/etc",
+        "/var/lib",
+        "/usr/local/bin",
+        "/sys/fs/cgroup",
+        "/var/lib/rancher",
+        "/var/lib/rancher/k3s",
+        "/etc/rancher/k3s/k3s.yaml",
+        "/var/lib/kubelet/pods",
+        "/etc/cni/net.d",
+        "/opt/cni/bin",
+        "/run/k3s",
+        "relative/x",
+        "/var/lib/../etc",
+    ] {
+        assert!(protected(Path::new(p)).is_some(), "{p}");
+    }
+    for p in [
+        "/var/lib/rustkube",
+        "/etc/rustkube",
+        "/run/rustkube",
+        "/usr/local/bin/rustkube",
+        "/sys/fs/bpf/rustkube-proxy",
+        "/srv/rk-data",
+    ] {
+        assert!(protected(Path::new(p)).is_none(), "{p}");
+    }
+}
+
+#[test]
+fn args_and_json_shapes() {
+    assert!(parse(&["--bin".to_owned(), "rel".to_owned()]).is_err());
+    assert!(parse(&["--bin".to_owned()]).is_err());
+    assert!(parse(&["--frobnicate".to_owned()]).is_err());
+    let a = parse(&[
+        "--dry-run".to_owned(),
+        "--keep-data".to_owned(),
+        "--bin=/opt/rk/rustkube".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert!(a.dry_run && a.keep_data);
+    assert_eq!(a.bin, Some(pb("/opt/rk/rustkube")));
+    assert!(parse(&["-h".to_owned()]).unwrap().is_none());
+    let (layout, scan) = busy_host();
+    let p = plan(&layout, &scan, Options::default());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = report(&mut out, &mut err, true, true, &p, None, &[], &[], &[]);
+    assert_eq!(code, 0);
+    let s = String::from_utf8(out).unwrap();
+    assert!(
+        s.starts_with("{\"ok\":true,\"command\":\"uninstall\",\"dry_run\":true"),
+        "{s}"
+    );
+    assert!(s.contains("{\"action\":\"kill-cgroup\",\"target\":\"/sys/fs/cgroup/rustkube\",\"status\":\"planned\"}"), "{s}");
+    // A failed step or anything left behind is exit 1.
+    let results: Vec<Result<(), String>> = p.steps.iter().map(|_| Err("x".to_owned())).collect();
+    let mut out = Vec::new();
+    assert_eq!(
+        report(
+            &mut out,
+            &mut err,
+            true,
+            false,
+            &p,
+            Some(&results),
+            &[],
+            &[],
+            &[]
+        ),
+        1
+    );
+    let mut out = Vec::new();
+    assert_eq!(
+        report(
+            &mut out,
+            &mut err,
+            false,
+            false,
+            &p,
+            None,
+            &[Step::RemoveFile(pb("/x"))],
+            &[],
+            &[]
+        ),
+        1
+    );
+}
+
+fn vxlan_link(index: u32, name: &str, mac: [u8; 6]) -> LinkDetails {
+    LinkDetails {
+        index,
+        flags: 1,
+        name: name.to_owned(),
+        mtu: Some(1450),
+        mac: Some(mac),
+        kind: Some("vxlan".to_owned()),
+        vxlan: None,
+    }
+}
+
+fn fdb(ifindex: u32, mac: [u8; 6], dst: &str) -> KernelNeigh {
+    KernelNeigh {
+        family: AF_BRIDGE,
+        ifindex,
+        state: NUD_PERMANENT,
+        flags: 2,
+        dst: Some(dst.parse().unwrap()),
+        lladdr: Some(mac),
+    }
+}
+
+fn rule(priority: u32, table: u32, src: &str, src_len: u8, protocol: Option<u8>) -> KernelRule {
+    KernelRule {
+        family: 2,
+        src_len,
+        dst_len: 0,
+        action: FR_ACT_TO_TBL,
+        table,
+        src: Some(src.parse().unwrap()),
+        priority: Some(priority),
+        protocol,
+    }
+}
+
+fn table_route(dst: &str, dst_len: u8, protocol: u8) -> HostRoute {
+    HostRoute {
+        table: u32::from(REPLY_TABLE),
+        protocol,
+        route_type: 1,
+        dst: Some(dst.parse().unwrap()),
+        dst_len,
+        gateway: dst.parse().ok(),
+        oif: Some(7),
+        onlink: true,
+        prefsrc: None,
+    }
+}
+
+const OUR_MAC: [u8; 6] = [0x0e, 0x6b, 10, 0, 0, 1];
+const FLANNEL_MAC: [u8; 6] = [0x6a, 0x11, 0x22, 0x33, 0x44, 0x55];
+
+/// A VXLAN overlay node (`rk.vxlan`, two peers) that also runs K3s
+/// Flannel (`flannel.1`, its own FDB) and has an administrator's policy
+/// rule and table-82 route.
+fn overlay_host() -> Scan {
+    Scan {
+        owned_routes: vec![("10.42.2.0".parse().unwrap(), 24)],
+        vxlan_links: vec![
+            vxlan_link(7, pod_overlay::DEFAULT_DEVICE, OUR_MAC),
+            vxlan_link(8, "flannel.1", FLANNEL_MAC),
+        ],
+        vxlan_fdb: vec![
+            fdb(7, [0x0e, 0x6b, 10, 0, 0, 3], "10.0.0.3"),
+            fdb(7, [0x0e, 0x6b, 10, 0, 0, 2], "10.0.0.2"),
+            fdb(8, [0x6a, 0, 0, 0, 0, 9], "10.0.0.9"),
+        ],
+        overlay_rules: vec![
+            rule(82, 82, "10.42.1.0", 24, Some(OWNED_ROUTE_PROTOCOL)),
+            rule(82, 100, "198.51.100.0", 24, None),
+        ],
+        reply_table_routes: vec![
+            table_route("10.0.0.2", 32, OWNED_ROUTE_PROTOCOL),
+            table_route("10.0.0.3", 32, OWNED_ROUTE_PROTOCOL),
+            table_route("172.16.0.0", 12, 4),
+        ],
+        ..Scan::default()
+    }
+}
+
+#[test]
+fn overlay_device_fdb_rule_and_reply_routes_are_removed_and_foreign_state_kept() {
+    let layout = Layout::defaults();
+    assert_eq!(layout.vxlan_devices, [pod_overlay::DEFAULT_DEVICE]);
+    let scan = overlay_host();
+    let p = plan(&layout, &scan, Options::default());
+    assert_eq!(
+        rendered(&p),
+        [
+            "delete-route 10.42.2.0/24 proto 82",
+            "delete-rule from 10.42.1.0/24 lookup 82 pref 82",
+            "delete-route 10.0.0.2/32 table 82 proto 82",
+            "delete-route 10.0.0.3/32 table 82 proto 82",
+            "delete-vxlan rk.vxlan (vxlan; fdb 0e:6b:0a:00:00:02 dst 10.0.0.2, \
+             0e:6b:0a:00:00:03 dst 10.0.0.3)",
+        ]
+    );
+    // Flannel's device and FDB, the foreign rule and the foreign route stay.
+    let all = rendered(&p).join("\n");
+    for foreign in ["flannel.1", "10.0.0.9", "198.51.100.0", "172.16.0.0"] {
+        assert!(!all.contains(foreign), "{foreign} planned: {all}");
+    }
+    assert!(p.kept.is_empty());
+    // The dry run lists every overlay item.
+    let dry = render_plan(&p);
+    assert!(
+        dry.contains("delete-vxlan     rk.vxlan (vxlan; fdb"),
+        "{dry}"
+    );
+    assert!(dry.contains("delete-rule      from 10.42.1.0/24"), "{dry}");
+    assert!(dry.contains("10.0.0.3/32 table 82 proto 82"), "{dry}");
+    // The rule (priority 82 but table 100) and the proto-4 table-82 route
+    // are reported as residue, never removed; flannel.1 is not ours at all.
+    let residue = overlay::overlay_residue(&layout, &scan);
+    assert_eq!(residue.len(), 2, "{residue:?}");
+    assert!(
+        residue
+            .first()
+            .is_some_and(|r| r.contains("pref 82 from 198.51.100.0/24 lookup 100"))
+    );
+    assert!(
+        residue
+            .get(1)
+            .is_some_and(|r| r.contains("172.16.0.0/12 in table 82 (proto 4)"))
+    );
+    assert!(!residue.iter().any(|r| r.contains("flannel.1")));
+    // Old kernels drop FRA_PROTOCOL: table + priority still prove the rule.
+    let mut old = scan.clone();
+    if let Some(r) = old.overlay_rules.first_mut() {
+        r.protocol = None;
+    }
+    assert!(
+        rendered(&plan(&layout, &old, Options::default()))
+            .contains(&"delete-rule from 10.42.1.0/24 lookup 82 pref 82".to_owned())
+    );
+}
+
+/// F-235: a rule is ours only by the full owned-rule identity. Rules that
+/// share our source prefix but look up another table, or sit at another
+/// priority, are residue: reported, never planned for removal.
+#[test]
+fn a_rule_sharing_only_our_source_prefix_is_residue_not_ours() {
+    let layout = Layout::defaults();
+    let mut scan = overlay_host();
+    scan.overlay_rules.extend([
+        rule(82, 100, "10.42.1.0", 24, None),
+        rule(100, 82, "10.42.1.0", 24, None),
+    ]);
+    let steps = rendered(&plan(&layout, &scan, Options::default()));
+    let rules: Vec<&String> = steps
+        .iter()
+        .filter(|s| s.starts_with("delete-rule"))
+        .collect();
+    assert_eq!(
+        rules,
+        ["delete-rule from 10.42.1.0/24 lookup 82 pref 82"],
+        "{steps:?}"
+    );
+    let residue = overlay::overlay_residue(&layout, &scan);
+    for impostor in [
+        "pref 82 from 10.42.1.0/24 lookup 100",
+        "pref 100 from 10.42.1.0/24 lookup 82",
+    ] {
+        assert!(
+            residue.iter().any(|r| r.contains(impostor)),
+            "{impostor} not reported as not-ours: {residue:?}"
+        );
+    }
+    // Our exact rule is ours: planned above and never residue.
+    assert!(
+        !residue
+            .iter()
+            .any(|r| r.contains("pref 82 from 10.42.1.0/24 lookup 82 ")),
+        "{residue:?}"
+    );
+    assert_eq!(residue.len(), 4, "{residue:?}");
+}
+
+#[test]
+fn a_vxlan_device_under_our_name_without_our_mac_prefix_is_kept() {
+    let layout = Layout::defaults();
+    let scan = Scan {
+        vxlan_links: vec![vxlan_link(7, pod_overlay::DEFAULT_DEVICE, FLANNEL_MAC)],
+        vxlan_fdb: vec![fdb(7, [0x0e, 0x6b, 10, 0, 0, 2], "10.0.0.2")],
+        ..Scan::default()
+    };
+    let p = plan(&layout, &scan, Options::default());
+    assert!(p.steps.is_empty(), "{:?}", rendered(&p));
+    assert_eq!(
+        p.kept.iter().map(|k| k.what.as_str()).collect::<Vec<_>>(),
+        ["vxlan device rk.vxlan"]
+    );
+    // A foreign rule alone (another table at our priority) plans nothing.
+    let scan = Scan {
+        overlay_rules: vec![rule(82, 100, "198.51.100.0", 24, None)],
+        ..Scan::default()
+    };
+    assert!(plan(&layout, &scan, Options::default()).steps.is_empty());
+}
+
+#[test]
+fn a_custom_vxlan_device_is_removed_only_when_configured() {
+    let scan = Scan {
+        vxlan_links: vec![vxlan_link(9, "rk.custom", OUR_MAC)],
+        ..Scan::default()
+    };
+    let mut layout = Layout::defaults();
+    // Unknown name: our MAC prefix alone proves nothing; reported only.
+    assert!(plan(&layout, &scan, Options::default()).steps.is_empty());
+    let residue = overlay::overlay_residue(&layout, &scan);
+    assert_eq!(residue.len(), 1);
+    assert!(
+        residue
+            .first()
+            .is_some_and(|r| r.starts_with("vxlan device rk.custom has RustKube's vtep MAC prefix"))
+    );
+    // A configured --vxlan-device of that name is ours.
+    layout.vxlan_devices.push("rk.custom".to_owned());
+    assert_eq!(
+        rendered(&plan(&layout, &scan, Options::default())),
+        ["delete-vxlan rk.custom (vxlan)"]
+    );
+    assert!(overlay::overlay_residue(&layout, &scan).is_empty());
+}
+
+#[test]
+fn overlay_residue_is_reported_in_text_and_json() {
+    let layout = Layout::defaults();
+    let scan = overlay_host();
+    let p = plan(&layout, &scan, Options::default());
+    let residue = overlay::overlay_residue(&layout, &scan);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        report(
+            &mut out,
+            &mut err,
+            false,
+            true,
+            &p,
+            None,
+            &[],
+            &residue,
+            &[]
+        ),
+        0
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("not-ours         policy rule pref 82"),
+        "{text}"
+    );
+    let mut out = Vec::new();
+    report(&mut out, &mut err, true, true, &p, None, &[], &residue, &[]);
+    let json = String::from_utf8(out).unwrap();
+    assert!(
+        json.contains("\"residue\":[\"policy rule pref 82"),
+        "{json}"
+    );
+    assert!(json.contains("\"action\":\"delete-vxlan\""), "{json}");
+    // Residue after a real run is reported but never fails the uninstall.
+    let mut out = Vec::new();
+    let results: Vec<Result<(), String>> = p.steps.iter().map(|_| Ok(())).collect();
+    assert_eq!(
+        report(
+            &mut out,
+            &mut err,
+            false,
+            false,
+            &p,
+            Some(&results),
+            &[],
+            &residue,
+            &[]
+        ),
+        0
+    );
+    let e = String::from_utf8(err).unwrap();
+    assert!(
+        e.contains("not removed (not proven RustKube's): policy rule"),
+        "{e}"
+    );
+}
+
+/// RC16FC-07-R5-5: records the nf_tables / conntrack calls of the table steps
+/// and fails the ones asked to.
+#[derive(Default)]
+struct FakeNftCleanup {
+    calls: Vec<String>,
+    fail: &'static str,
+}
+
+impl exec::NftCleanup for FakeNftCleanup {
+    fn delete_table(&mut self, family: &str, name: &str) -> Result<(), String> {
+        self.calls.push(format!("delete {family} {name}"));
+        if self.fail == "delete" && name == PROXY_TABLE.1 {
+            return Err("injected delete failure".to_owned());
+        }
+        Ok(())
+    }
+
+    fn read_proxy_frontends(
+        &mut self,
+        name: &str,
+    ) -> Result<rk_proxy::rk_proxy_nft::UdpStaleFilter, String> {
+        self.calls.push(format!("read {name}"));
+        if self.fail == "read" {
+            return Err("injected read failure".to_owned());
+        }
+        let mut f = rk_proxy::rk_proxy_nft::UdpStaleFilter::default();
+        f.add_ip_frontend(std::net::IpAddr::from([10, 96, 0, 10]), 53, []);
+        Ok(f)
+    }
+
+    fn flush_udp(&mut self, _: &rk_proxy::rk_proxy_nft::UdpStaleFilter) -> Result<(), String> {
+        self.calls.push("flush".to_owned());
+        if self.fail == "flush" {
+            return Err("injected flush failure".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// RC16FC-07-R5-5, R5-4: an inconclusive proxy table discovery (netlink cannot
+/// be opened, or the owner probe fails) still plans the idempotent retirement;
+/// the executor attempts the deletion whatever fails (frontend read, delete,
+/// conntrack flush), a failure is exit 1, and the report requires a reboot.
+#[test]
+fn rc16fc07_inconclusive_proxy_discovery_still_retires_the_table() {
+    use rk_proxy::rk_proxy_nft::{FakeNftBackend, NftError, NftErrorKind};
+
+    let layout = Layout::defaults();
+    let proxy = (PROXY_TABLE.0.to_owned(), PROXY_TABLE.1.to_owned());
+    let mut warnings = Vec::new();
+    let mut sc = Scan::default();
+    sc.nft_tables = scan::nft_tables_via_netlink(
+        || Err::<FakeNftBackend, _>("injected open failure".to_owned()),
+        &mut sc.nft_unprobed,
+        &mut warnings,
+    );
+    assert!(sc.nft_tables.is_empty());
+    assert!(sc.nft_unprobed.contains(&proxy), "{:?}", sc.nft_unprobed);
+
+    let probed = FakeNftBackend::new();
+    probed.inject_probe_error(NftError::new(NftErrorKind::Io, "probe", "injected"));
+    let mut unprobed = Vec::new();
+    let found = scan::nft_tables_via_netlink(|| Ok(probed), &mut unprobed, &mut warnings);
+    assert!(found.is_empty(), "absent or unknown");
+    assert!(unprobed.contains(&proxy), "a failed probe is not absent");
+    assert!(
+        !unprobed.contains(&("inet".to_owned(), "rustkube_netpol".to_owned())),
+        "the next probe found it absent"
+    );
+
+    let p = plan(&layout, &sc, Options { keep_data: true });
+    let proxy_step = Step::DeleteNftTable {
+        family: proxy.0.clone(),
+        name: proxy.1.clone(),
+    };
+    assert!(p.steps.contains(&proxy_step), "{:?}", rendered(&p));
+    assert_eq!(p.reboot, Some(REBOOT_PROXY_UNPROBED));
+
+    for fail in ["", "read", "delete", "flush"] {
+        let mut nft = FakeNftCleanup {
+            fail,
+            ..FakeNftCleanup::default()
+        };
+        let results = exec::execute_with(&layout, &p.steps, &mut Vec::new(), true, &mut nft);
+        assert!(
+            nft.calls.contains(&format!("delete inet {}", proxy.1)),
+            "{fail}: {:?}",
+            nft.calls
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = report(
+            &mut out,
+            &mut err,
+            false,
+            false,
+            &p,
+            Some(&results),
+            &[],
+            &[],
+            &warnings,
+        );
+        assert_eq!(code, u8::from(!fail.is_empty()), "{fail}");
+        let err = String::from_utf8_lossy(&err);
+        assert!(err.contains("reboot required"), "{fail}: {err}");
+    }
+}
+
+/// RC16FC-07-R5-4 (verifier `rollback_rc16_proxy_on`): every successful run
+/// that deleted the proxy table requires a reboot (untranslated UDP flows can
+/// stay unanswered under an older proxy), in JSON and text; a failed
+/// retirement says so; an installed host without the table (retired earlier)
+/// requires one too.
+#[test]
+fn rc16fc07_a_deleted_proxy_table_always_requires_a_reboot() {
+    let layout = Layout::defaults();
+    let proxy = (PROXY_TABLE.0.to_owned(), PROXY_TABLE.1.to_owned());
+    let found = Scan {
+        nft_tables: vec![proxy.clone()],
+        ..Scan::default()
+    };
+    let p = plan(&layout, &found, Options { keep_data: true });
+    assert_eq!(p.reboot, Some(REBOOT_PROXY_RETIRED));
+    let mut nft = FakeNftCleanup::default();
+    let results = exec::execute_with(&layout, &p.steps, &mut Vec::new(), true, &mut nft);
+    assert_eq!(
+        nft.calls,
+        vec![
+            format!("read {}", proxy.1),
+            format!("delete inet {}", proxy.1),
+            "flush".to_owned(),
+        ]
+    );
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = report(
+        &mut out,
+        &mut err,
+        true,
+        false,
+        &p,
+        Some(&results),
+        &[],
+        &[],
+        &[],
+    );
+    assert_eq!(code, 0);
+    assert!(
+        String::from_utf8_lossy(&out).contains("\"reboot_required\":true"),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    assert!(String::from_utf8_lossy(&out).contains("stay unanswered under an older proxy"));
+    let (mut text, mut text_err) = (Vec::new(), Vec::new());
+    let code = report(
+        &mut text,
+        &mut text_err,
+        false,
+        false,
+        &p,
+        Some(&results),
+        &[],
+        &[],
+        &[],
+    );
+    assert_eq!(code, 0);
+    assert!(
+        String::from_utf8_lossy(&text_err).contains("reboot required"),
+        "every successful run that deleted a proxy table says so"
+    );
+    let mut nft = FakeNftCleanup {
+        fail: "flush",
+        ..FakeNftCleanup::default()
+    };
+    let results = exec::execute_with(&layout, &p.steps, &mut Vec::new(), true, &mut nft);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = report(
+        &mut out,
+        &mut err,
+        true,
+        false,
+        &p,
+        Some(&results),
+        &[],
+        &[],
+        &[],
+    );
+    assert_eq!(code, 1);
+    assert!(String::from_utf8_lossy(&out).contains(REBOOT_PROXY_CLEANUP_FAILED));
+
+    // Installed without a proxy table (retired earlier): a reboot is required.
+    let (layout, mut busy) = busy_host();
+    busy.nft_tables.retain(|t| *t != proxy);
+    assert_eq!(
+        plan(&layout, &busy, Options::default()).reboot,
+        Some(REBOOT_PROXY_NOT_FOUND)
+    );
+}

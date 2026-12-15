@@ -564,6 +564,16 @@ fn start_ext(
     trust: FrontProxyTrust,
     flavor: Flavor,
 ) -> Ext {
+    start_ext_with(listener, (cert_of(serving), key_of(serving)), trust, flavor)
+}
+
+/// [`start_ext`] presenting any certificate and key.
+fn start_ext_with(
+    listener: TcpListener,
+    (cert, key): (CertificateDer<'static>, PrivateKeyDer<'static>),
+    trust: FrontProxyTrust,
+    flavor: Flavor,
+) -> Ext {
     let mut roots = rustls::RootCertStore::empty();
     for c in &trust.ca {
         roots.add(c.clone()).unwrap();
@@ -576,7 +586,7 @@ fn start_ext(
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_client_cert_verifier(verifier)
-        .with_single_cert(vec![cert_of(serving)], key_of(serving))
+        .with_single_cert(vec![cert], key)
         .unwrap();
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
@@ -881,6 +891,21 @@ impl Rig {
         let serving = server_cert(&self.ext_ca, &["api.wardle.svc"]);
         let trust = self.front_proxy_trust().await;
         start_ext(self.wardle.take().unwrap(), &serving, trust, Flavor::Wardle)
+    }
+
+    /// Wardle serving `cert` / `key` (any certificate).
+    async fn start_wardle_serving(
+        &mut self,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+    ) -> Ext {
+        let trust = self.front_proxy_trust().await;
+        start_ext_with(
+            self.wardle.take().unwrap(),
+            (cert, key),
+            trust,
+            Flavor::Wardle,
+        )
     }
 
     async fn start_keda(&mut self) -> Ext {
@@ -1589,6 +1614,32 @@ async fn extension_tls_is_verified_against_the_ca_bundle() {
             .iter()
             .all(|s| s.client_cn == "front-proxy-client")
     );
+}
+
+/// [WEBHOOK-CA-LEAF]: an extension serving a self-signed `cA: TRUE`
+/// certificate (`openssl req -x509`'s default) with that certificate as
+/// the `APIService`'s `caBundle` is verified, as Go's `crypto/x509` does
+/// (a leaf in the roots pool is its own chain): available and proxied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_extension_serving_its_own_self_signed_ca_is_trusted() {
+    use crate::test_cert::{Spec, self_signed};
+    let mut rig = Rig::start().await;
+    let served = self_signed(&Spec {
+        dns: vec!["api.wardle.svc".to_owned()],
+        ips: Vec::new(),
+        ..Spec::ca_leaf("wardle")
+    });
+    let ext = rig.start_wardle_serving(served.cert(), served.key()).await;
+    rig.service("wardle", "api").await;
+    let bundle = base64::engine::general_purpose::STANDARD.encode(&served.pem);
+    rig.api_service(wardle_api_service(Some(&bundle), false))
+        .await;
+    rig.reconcile().await;
+    let (st, reason, msg) = rig.available("v1alpha1.wardle.example.com").await;
+    assert_eq!((st.as_str(), reason.as_str()), ("True", "Passed"), "{msg}");
+    let (code, body) = rig.call("alice", "GET", FLUNDERS, &Value::Null).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(!ext.seen().is_empty(), "the extension was called");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

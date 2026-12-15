@@ -76,6 +76,7 @@ use crate::node_proxy::{NodeProxy, ProxyRoute};
 use crate::pipeline::ApiPipeline;
 use crate::rest::{
     RestReply, RestRequest, RestResponse, RestWatch, WatchOut, WatchResponse, error_response,
+    error_response_for,
 };
 
 /// Maximum request body (`3 MiB`, upstream `MaxRequestBodyBytes`).
@@ -652,6 +653,15 @@ async fn accept_loop<S>(
     }
 }
 
+/// Maximum HTTP/1.1 request-head buffer and HTTP/2 header-list size (1 MiB
+/// matching upstream Go `http.DefaultMaxHeaderBytes`, plus 64 KiB headroom).
+/// Lifts Hyper's default 8 KiB HTTP/1.1 buffer up to `http::Uri`'s 65,534-byte
+/// request-target ceiling (`u16` offsets in `http 1.6`) plus up to 1 MiB of
+/// HTTP headers, preventing spurious `431 Request Header Fields Too Large` on
+/// large `kubectl` queries and headers.
+const MAX_HTTP_HEAD_BYTES: usize = 1024 * 1024 + 64 * 1024;
+const MAX_HTTP2_HEADER_LIST_BYTES: u32 = 1024 * 1024 + 64 * 1024;
+
 async fn serve_conn<S, I>(
     io: TokioIo<I>,
     peer_addr: SocketAddr,
@@ -668,7 +678,7 @@ async fn serve_conn<S, I>(
     builder
         .http1()
         .timer(TokioTimer::new())
-        .max_buf_size(64 * 1024);
+        .max_buf_size(MAX_HTTP_HEAD_BYTES);
     builder
         .http2()
         .timer(TokioTimer::new())
@@ -676,7 +686,7 @@ async fn serve_conn<S, I>(
         .max_send_buf_size(64 * 1024)
         .initial_stream_window_size(256 * 1024)
         .initial_connection_window_size(1024 * 1024)
-        .max_header_list_size(64 * 1024)
+        .max_header_list_size(MAX_HTTP2_HEADER_LIST_BYTES)
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));
     let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
@@ -763,6 +773,36 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
     }
     v.push('"');
     HeaderValue::from_str(&v).ok()
+}
+
+/// Adds request-scope warnings (recorded outside dispatch, e.g. by
+/// authentication; F-231) as `Warning: 299` headers AHEAD of the dispatch
+/// warnings already on the response (upstream's recorder keeps record
+/// order, and authentication runs first): a value is never repeated
+/// (upstream dedupes per request), and the total stays within the
+/// diagnostics cap.
+fn append_request_warnings(h: &mut http::HeaderMap, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let dispatch: Vec<HeaderValue> = h.get_all(http::header::WARNING).iter().cloned().collect();
+    h.remove(http::header::WARNING);
+    let mut kept: Vec<HeaderValue> = Vec::with_capacity(warnings.len() + dispatch.len());
+    for v in warnings
+        .iter()
+        .filter_map(|w| warning_value(w.as_str()))
+        .chain(dispatch)
+    {
+        if kept.len() >= rk_wire::json::MAX_FIELD_DIAGNOSTICS {
+            break;
+        }
+        if !kept.contains(&v) {
+            kept.push(v);
+        }
+    }
+    for v in kept {
+        h.append(http::header::WARNING, v);
+    }
 }
 
 /// Converts a pipeline response; `head` answers a `HEAD` request (body
@@ -1066,7 +1106,9 @@ where
             impersonation,
         )
     });
-    let (mut resp, dry_run) = handle_request(&shared, &peer, parts, body).await;
+    let ((mut resp, dry_run), authn_warnings) =
+        crate::webhook::scope_request_warnings(handle_request(&shared, &peer, parts, body)).await;
+    append_request_warnings(resp.headers_mut(), &authn_warnings);
     if is_head_verb {
         resp = strip_head_body(resp, head);
     }
@@ -1185,7 +1227,10 @@ where
         match shared.authn.authenticate_arc(peer, authorization).await {
             Ok(caller) => {
                 if let Some(e) = imp_err {
-                    return (build(error_response(accept.as_ref(), &e), head), false);
+                    return (
+                        build(error_response_for(accept.as_ref(), target, &e), head),
+                        false,
+                    );
                 }
                 if imp.is_empty() {
                     caller
@@ -1197,12 +1242,20 @@ where
                     {
                         Ok(o) => Arc::new(o.identity),
                         Err(e) => {
-                            return (build(error_response(accept.as_ref(), &e), head), false);
+                            return (
+                                build(error_response_for(accept.as_ref(), target, &e), head),
+                                false,
+                            );
                         }
                     }
                 }
             }
-            Err(e) => return (build(error_response(accept.as_ref(), &e), head), false),
+            Err(e) => {
+                return (
+                    build(error_response_for(accept.as_ref(), target, &e), head),
+                    false,
+                );
+            }
         };
     // Aggregated group-versions (a remote `APIService`): see `proxy_aggregated`.
     // Routes are (re)loaded before a request is routed — at first and after
@@ -1217,7 +1270,10 @@ where
         Err(_not_loaded) => match Box::pin(shared.pipeline.aggregation_resolve(path)).await {
             Ok(r) => r,
             Err(e) if path.starts_with("/apis") => {
-                return (build(error_response(accept.as_ref(), &e), head), false);
+                return (
+                    build(error_response_for(accept.as_ref(), target, &e), head),
+                    false,
+                );
             }
             Err(_) => None,
         },
@@ -1258,7 +1314,7 @@ where
     let body = match read_body(&parts.headers, body, shared.body_read_timeout).await {
         Ok(b) => b,
         Err(e) => {
-            let mut resp = build(error_response(accept.as_ref(), &e), head);
+            let mut resp = build(error_response_for(accept.as_ref(), target, &e), head);
             permit.write_http_headers(resp.headers_mut());
             return (resp, false);
         }

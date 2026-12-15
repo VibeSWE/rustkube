@@ -44,6 +44,7 @@ pub mod der;
 pub mod error;
 pub mod jwt;
 pub mod kubeconfig;
+pub mod legacy;
 pub mod oidc;
 pub mod x509;
 
@@ -55,23 +56,25 @@ pub use ca::{
 pub use chain::{
     AuthMethod, AuthOutcome, AuthRequest, AuthenticatorChain, BOOTSTRAP_EXTRA_GROUP_PREFIX,
     BOOTSTRAP_USER_PREFIX, BearerStep, BootstrapToken, BootstrapTokenAuthenticator,
-    GROUP_SYSTEM_BOOTSTRAPPERS, parse_bearer_header, token_review_response,
+    GROUP_SYSTEM_BOOTSTRAPPERS, StaticToken, StaticTokenAuthenticator, parse_bearer_header,
+    token_review_response,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use csr::{
     CsrSubject, EXTRA_CLIENT_CERT_PUBKEY_SHA256, EXTRA_CLIENT_CERT_SHA256, GeneratedCsr,
     POD_CERTIFICATE_KEY_TYPES, ParsedCsr, SIGNER_KUBE_APISERVER_CLIENT,
-    SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SIGNER_KUBELET_SERVING, StubPkcs10,
-    basic_constraints_extension, canonical_ip, generate_csr, generate_csr_with_extensions,
-    generate_node_client_csr, generate_node_serving_csr, generate_stub_pkcs10_request,
-    is_exact_dns_name, parse_csr_der, parse_csr_pem, parse_csr_pem_first, parse_csr_subject_der,
-    parse_csr_subject_pem, pkcs10_pod_certificate_key_type, public_key_sha256_hex, sha256_hex,
-    subject_alt_name_extension, validate_kubelet_client_csr, validate_kubelet_serving_csr,
+    SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SIGNER_KUBELET_SERVING, StubPkcs10, SubjectAttributes,
+    basic_constraints_extension, canonical_ip, encode_subject_name, generate_csr,
+    generate_csr_with_extensions, generate_csr_with_subject_der, generate_node_client_csr,
+    generate_node_serving_csr, generate_stub_pkcs10_request, is_exact_dns_name, parse_csr_der,
+    parse_csr_pem, parse_csr_pem_first, parse_csr_subject_der, parse_csr_subject_pem,
+    pkcs10_pod_certificate_key_type, public_key_sha256_hex, sha256_hex, subject_alt_name_extension,
+    subject_alt_name_extension_all, validate_kubelet_client_csr, validate_kubelet_serving_csr,
     verify_pkcs10_der, verify_pkcs10_pem,
 };
 pub use der::{
     ParsedCertificate, decode_pem_all, decode_pem_single_secret, encode_pem, encode_secret_pem,
-    parse_certificate,
+    parse_certificate, parse_name_attributes,
 };
 pub use error::{AuthError, AuthErrorKind, AuthResult};
 pub use jwt::{
@@ -88,8 +91,12 @@ pub use kubeconfig::{
     AdminKubeconfig, AdminKubeconfigOptions, DEFAULT_ADMIN_CN, DEFAULT_CLUSTER_NAME,
     DEFAULT_CONTEXT_NAME,
 };
+pub use legacy::{
+    LEGACY_ISSUER, LEGACY_TOKEN_INVALID_SINCE_LABEL, LEGACY_TOKEN_LAST_USED_LABEL,
+    SECRET_TYPE_SERVICE_ACCOUNT_TOKEN, legacy_token_invalidated,
+};
 pub use oidc::{
     Jwk, JwksDocument, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OidcDiscoveryDocument,
     validate_jwks_uri, validate_service_account_issuer,
 };
-pub use x509::{CaBundle, X509Authenticator, X509ConnCache};
+pub use x509::{CaBundle, MemoLookup, X509Authenticator, X509ConnCache};

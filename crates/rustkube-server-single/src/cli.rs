@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::{
-    AgentJoin, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, HaClusterConfig, Ipv4Cidr, ManagedRuntime,
-    RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
+    AgentJoin, AuthorizationMode, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, HaClusterConfig,
+    Ipv4Cidr, ManagedRuntime, RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
 use crate::error::{ErrorCode, ServerError, err_config};
 use crate::ha_voter::{
@@ -71,11 +71,12 @@ pub enum Command {
 
 /// Quick-start lines printed above [`USAGE`] by `--help`.
 pub const QUICKSTART: &str = "\
-Quick start (as root):
-  rustkube server                      one machine: API, controllers, kubelet and runtime
+Quick start:
+  sudo rustkube server                 one machine: API, controllers, kubelet and runtime
+  rustkube server                      without root: control plane only, no node on this
+                                       host (state under ~/.local/share/rustkube)
   rustkube server --no-agent           control plane only (no kubelet / pods on this host)
-  rustkube server --fake-runtime       try the API without root (state under
-                                       ~/.local/share/rustkube; pods never really run)
+  rustkube server --fake-runtime       try the API without root (pods never really run)
   then run the `next:` line it prints once ready
 Common: --data-dir, --node-name, --node-ip, --pod-cidr, --disable <LIST>, --error-format json
 
@@ -143,14 +144,29 @@ Options:
                                rk-dns-wire server fed by shared Service/EndpointSlice informers)
   --in-process-dns-bind <ADDR> UDP/TCP bind address for --dns-mode=in-process (default:
                                <cluster-dns>:53)
+  --network-policy <MODE>      NetworkPolicy enforcement: native (default; built-in
+                               nftables) or off (the CNI enforces, e.g. Cilium/Calico)
+  --lb-mode <MODE>             LoadBalancer Services: off (default; they stay <pending>),
+                               l2 (addresses from --lb-pool, answered on the LAN by one
+                               node each, moved when it fails) or node-ip (the nodes' own
+                               addresses; one Service per port)
+  --lb-pool <[NAME=]RANGE[,RANGE]>
+                               l2 address pool (repeatable): CIDR, A-B or one IP, unused on
+                               the nodes' LAN; pick one with the lb.rustkube.io/address-pool
+                               (or metallb.io/address-pool) annotation (unnamed: default)
+  --lb-interface <IFACE>       l2: interface answering ARP/NDP (default: the one routing to
+                               the first pool)
+  --lb-failover-timeout <DUR>  l2: how long a node may go silent before its addresses move
+                               (default: 10s; 6s-40s; node leases renew every quarter)
+  --lb-avoid-buggy-ips         l2: never hand out IPv4 .0 / .255 addresses
   --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
                                socket-LB fast path over nftables; falls back to nftables
                                when BPF is unavailable)
   --proxy-bpf-pin-root <PATH>  Absolute bpffs root for hybrid socket-LB pins (default:
                                /sys/fs/bpf/rustkube-proxy; node dir = <PATH>/<encoded node>)
   --enable-metrics-api         Serve the built-in metrics.k8s.io/v1beta1 (kubectl top) from
-                               the local node (default: off; use metrics-server instead)
-  --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1 (default)
+                               every node's kubelet (default: on; yields to a metrics-server APIService)
+  --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1
   --no-aggregation             Do not serve apiregistration.k8s.io APIServices (no aggregated
                                extension API servers; built-in groups stay served)
   --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
@@ -187,7 +203,21 @@ Options:
   --no-default-cni             Never write that default CNI config
   --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin, then the
                                distro dirs /usr/libexec/cni and /usr/lib/cni for the default config)
-  --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
+  --pod-network-backend <MODE> How that default pod network reaches other Nodes: host-gw
+                               (default; one L2 segment), vxlan (a VXLAN overlay to every Node)
+                               or auto (host-gw on-link, VXLAN for Nodes behind a router);
+                               with vxlan/auto new pods get the overlay MTU (underlay - 50)
+  --vxlan-vni <N>              VXLAN network id of that overlay (default: 1); workers take the
+                               backend, VNI and port from the server
+  --vxlan-port <PORT>          Its UDP port, open between Nodes (default: 8472); vxlan refuses
+                               to start when a vxlan device (K3s flannel.1) holds it on our VNI
+  --vxlan-device <NAME>        Its device (default: rk.vxlan)
+  --insecure-registry <HOST:PORT>
+                               HTTP only for this loopback registry (localhost, 127.0.0.0/8
+                               or [::1], explicit port, repeatable). Defaults to HTTPS.
+  --device-plugin-dir <PATH>   Device plugin dir: kubelet.sock is served there while the
+                               runtime can create device nodes (default:
+                               /var/lib/kubelet/device-plugins; empty: no device plugins)
   --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
                                memory.available<100Mi,nodefs.available<10%,
                                nodefs.inodesFree<5%,imagefs.available<15%,imagefs.inodesFree<5%)
@@ -205,6 +235,15 @@ Options:
   --eviction-psi-accelerate <EXPR>
                                PSI some avg10 % accelerating soft eviction (default: memory=20,io=20)
   --eviction-psi-min <EXPR>    Optional minimum PSI some avg10 % required to evict (default: off)
+  --shutdown-grace-period <DUR>
+                               Graceful node shutdown: a host shutdown/reboot (systemd-logind)
+                               waits up to this long while pods are terminated, critical pods
+                               last (default: 30s; 0 = off; off without logind). A server
+                               stop, restart or upgrade never triggers it
+  --shutdown-grace-period-critical-pods <DUR>
+                               The part of it kept for critical pods (default: a third)
+  --shutdown-grace-period-by-pod-priority <PRIO=SECS,...>
+                               Per-priority budgets instead (e.g. 2000000000=10,0=20)
   --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
   --adopt-k3s-local-path       Opt in to adopting /var/lib/rancher/k3s/storage into the
                                built-in local.csi.rustkube.io driver (Retain policy; requires
@@ -216,7 +255,7 @@ Options:
   --wal-slots <N>              Number of WAL ring slots (default: 4 single-node, 8 HA)
   --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
   --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
-  --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
+  --compaction-retention <DUR> MVCC history retention before compaction, >= interval (default: 5m)
   --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
   --history-min-age <DUR>      Keep MVCC history this young past the soft caps, so watches
                                and list continues from it never get 410 (default: 75s,
@@ -266,6 +305,15 @@ Options:
                                PEM client cert chain presented to mTLS webhooks
   --admission-webhook-client-key <PATH>
                                PEM private key for --admission-webhook-client-cert (0600)
+  --token-auth-file <PATH>     CSV static bearer token file (`token,user,uid[,groups]`)
+  --client-ca-file <PATH>      Extra PEM client CA bundle trusted for mTLS authn (repeatable)
+  --enable-admission-plugins <LIST>
+                               Admission plugins to enable, comma-separated / repeatable
+  --disable-admission-plugins <LIST>
+                               Admission plugins to disable, comma-separated / repeatable
+                               (must not overlap --enable-admission-plugins)
+  --authorization-mode <LIST>  Ordered external authorization modes: Node, RBAC, AlwaysAllow,
+                               AlwaysDeny (comma-separated / repeatable; default: Node,RBAC)
   -h, --help                   Show this help message
 
 HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-cluster`, or `--ha-voter`):
@@ -296,17 +344,14 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
                                HA controller/scheduler Lease retry period ms (default: 2000)
   --client-bind-addr <ADDR>    (`--ha-voter` only) Loopback-only HTTP KV API (default: 127.0.0.1:2379)
   --write-timeout-ms <N>       (`--ha-voter` only) Client write deadline, then 504 (default: 5000)
-  --fault-wal-stall-file <PATH>
-                               Chaos hook: durable WAL writes block while PATH exists
-  --fault-rbac-publish-delay-ms <N>
-                               Chaos hook: HA RBAC syncer publishes snapshots N ms late
   --config <FILE>              Read flags from a YAML file (keys are flag names without --;
                                default: RUSTKUBE_CONFIG, else /etc/rustkube/config.yaml if
                                present); command-line flags override it
   --error-format <text|json>   Startup errors as text (default) or one JSON line on stderr
                                with code/cause/fix (also RUSTKUBE_ERROR_FORMAT=json)
   --no-preflight               Skip the host checks (privileges, ports, data dir, runtime,
-                               CNI) that run before startup
+                               CNI, cgroup cpu controller) that run before startup; a cpu
+                               controller that cannot be enabled is then only a warning
   -V, --version                Show version
 ";
 
@@ -320,13 +365,47 @@ CRI runtime (opt-in `cri` build):
                                CRI runtime (default: /run/rustkube/cri-staging)
 ";
 
-/// Every `--flag` named in [`USAGE`] (plus [`CRI_USAGE`] in a `cri` build),
-/// in order of first appearance.
+/// Extra usage of a test build with the `ha-fault-hooks` feature (F-170): HA
+/// fault-injection controls that a release build does not parse at all.
+#[cfg(feature = "ha-fault-hooks")]
+pub const FAULT_USAGE: &str = "\
+HA fault injection (test-only `ha-fault-hooks` build):
+  --fault-rbac-publish-delay-ms <N>
+                               HA RBAC syncer publishes snapshots N ms late
+";
+
+#[cfg(feature = "cri")]
+const CRI_TEXT: &str = CRI_USAGE;
+#[cfg(not(feature = "cri"))]
+const CRI_TEXT: &str = "";
+#[cfg(feature = "ha-fault-hooks")]
+const FAULT_TEXT: &str = FAULT_USAGE;
+#[cfg(not(feature = "ha-fault-hooks"))]
+const FAULT_TEXT: &str = "";
+
+/// Accepted but never listed by `--help` (F-170, accepted by design for the
+/// `test-ha-chaos` gate, which must qualify on the release binary):
+/// `--fault-wal-stall-file <PATH>` makes every durable WAL write of an HA voter
+/// block while `<PATH>` exists. It is refused unless `<PATH>` is inside the
+/// node's data dir (outside its `ha/` store), and a voter started with it logs
+/// a `WARN ha fault_injection_enabled` line naming the flag.
+pub const HIDDEN_FLAGS: &[&str] = &["--fault-wal-stall-file"];
+
+/// Every `--flag` the parser accepts: [`documented_flags`] plus [`HIDDEN_FLAGS`].
 fn known_flags() -> Vec<&'static str> {
-    #[cfg(feature = "cri")]
-    let texts = [USAGE, CRI_USAGE];
-    #[cfg(not(feature = "cri"))]
-    let texts = [USAGE];
+    let mut out = documented_flags();
+    for &flag in HIDDEN_FLAGS {
+        if !out.contains(&flag) {
+            out.push(flag);
+        }
+    }
+    out
+}
+
+/// Every `--flag` named in [`USAGE`] (plus [`CRI_USAGE`] in a `cri` build and
+/// [`FAULT_USAGE`] in an `ha-fault-hooks` build), in order of first appearance.
+fn documented_flags() -> Vec<&'static str> {
+    let texts = [USAGE, CRI_TEXT, FAULT_TEXT];
     let mut out: Vec<&'static str> = Vec::new();
     for text in texts {
         for (start, _) in text.match_indices("--") {
@@ -375,7 +454,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// nearest within a typo budget), for "did you mean" hints.
 #[must_use]
 pub fn suggest_flag(flag: &str) -> Option<&'static str> {
-    let known = known_flags();
+    // Hidden fault controls are never suggested (F-170).
+    let known = documented_flags();
     let prefixed: Vec<&'static str> = known
         .iter()
         .copied()
@@ -468,7 +548,21 @@ fn apply_quickstart_defaults(
     }
     let ha_mode = state.ha_cluster || state.ha_touched;
     if !state.single_node && !ha_mode && !state.cfg.disable_agent && !given("--single-node") {
-        state.single_node = true;
+        let node_choice = state.fake_runtime
+            || state.runtime_socket_set
+            || state.cri_endpoint.is_some()
+            || NODE_CHOICE_FLAGS.iter().any(|f| given(f));
+        if !reseal && !node_choice && !running_as_root() {
+            // A normal user cannot run a node (runtime, CNI and Service proxy need root),
+            // so the bare command runs what it can for real: the control plane, with no
+            // node. Pods stay Pending; nothing pretends to run. An explicit
+            // `--single-node` (or any runtime flag) keeps the node and fails preflight
+            // with its fix hint instead.
+            state.cfg.disable_agent = true;
+            state.cfg.unprivileged_control_plane = true;
+        } else {
+            state.single_node = true;
+        }
     }
     let real_node = !state.cfg.disable_agent && !state.fake_runtime;
     if !real_node || reseal {
@@ -493,6 +587,39 @@ fn apply_quickstart_defaults(
     // node listens on all interfaces; admin.kubeconfig still uses 127.0.0.1.
     if !given("--bind-addr") {
         state.cfg.bind_addr = QUICKSTART_BIND_ADDR;
+    }
+}
+
+/// Flags that choose how this host runs a node; with any of them (or `--single-node`) a
+/// non-root `server` keeps the node instead of defaulting to control plane only.
+const NODE_CHOICE_FLAGS: [&str; 6] = [
+    "--fake-runtime",
+    "--spawn-runtime",
+    "--runtime-socket",
+    "--cri-endpoint",
+    "--runtime-bin-dir",
+    "--rt-cgroup-parent",
+];
+
+#[cfg(test)]
+thread_local! {
+    /// Unit tests parse as root unless a test opts into the non-root defaults.
+    static TEST_AS_ROOT: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
+}
+
+/// Whether the parse applies root defaults (effective uid 0).
+fn running_as_root() -> bool {
+    #[cfg(test)]
+    {
+        TEST_AS_ROOT.with(core::cell::Cell::get)
+    }
+    #[cfg(all(unix, not(test)))]
+    {
+        rustix::process::geteuid().is_root()
+    }
+    #[cfg(all(not(unix), not(test)))]
+    {
+        true
     }
 }
 
@@ -575,6 +702,17 @@ struct ParseState {
     /// `--cri-staging-root`.
     cri_staging_root: Option<PathBuf>,
     eviction: rk_kubelet::eviction::EvictionFlags,
+    /// `--shutdown-grace-period*` (resolved by
+    /// [`rk_kubelet::node_shutdown::NodeShutdownConfig::from_flags`]).
+    shutdown: ShutdownFlags,
+}
+
+/// The `--shutdown-grace-period*` flags as given.
+#[derive(Debug, Default)]
+struct ShutdownFlags {
+    period: Option<Duration>,
+    critical: Option<Duration>,
+    by_priority: Option<Vec<rk_kubelet::node_shutdown::PriorityGrace>>,
 }
 
 impl ParseState {
@@ -600,6 +738,7 @@ impl ParseState {
             cri_endpoint: None,
             cri_staging_root: None,
             eviction: rk_kubelet::eviction::EvictionFlags::default(),
+            shutdown: ShutdownFlags::default(),
         }
     }
 }
@@ -661,12 +800,32 @@ fn apply_history_flag(
     Some(parse_num(flag, value).map(|v| *slot = v))
 }
 
+/// `--pod-network-backend` / `--vxlan-*` (`None`: not one of them).
+fn apply_pod_network_flag(
+    net: &mut crate::pod_overlay::PodNetworkSettings,
+    flag: &str,
+    value: &str,
+) -> Option<Result<(), ServerError>> {
+    use crate::pod_overlay::{parse_device, parse_port, parse_vni};
+    let res = match flag {
+        "--pod-network-backend" => value.parse().map(|b| net.backend = b),
+        "--vxlan-vni" => parse_vni(value).map(|v| net.vxlan.vni = v),
+        "--vxlan-port" => parse_port(value).map(|p| net.vxlan.port = p),
+        "--vxlan-device" => parse_device(value).map(|d| net.vxlan.device = d),
+        _ => return None,
+    };
+    Some(res.map_err(err_config))
+}
+
 fn apply_extra_flag(
     cfg: &mut ServerConfig,
     flag: &str,
     value: &str,
 ) -> Option<Result<(), ServerError>> {
     if let Some(res) = apply_history_flag(&mut cfg.history, flag, value) {
+        return Some(res);
+    }
+    if let Some(res) = apply_pod_network_flag(&mut cfg.pod_overlay, flag, value) {
         return Some(res);
     }
     match flag {
@@ -711,6 +870,16 @@ fn apply_extra_flag(
                 .map(|addr| cfg.in_process_dns_bind = Some(addr))
                 .map_err(|e| err_config(format!("invalid --in-process-dns-bind {value:?}: {e}"))),
         ),
+        flag if flag.starts_with("--lb-") => crate::lb::apply_flag(&mut cfg.lb, flag, value),
+        "--network-policy" => Some(
+            rk_proxy::NetworkPolicyMode::parse(value)
+                .map(|m| cfg.network_policy = m)
+                .ok_or_else(|| {
+                    err_config(format!(
+                        "invalid --network-policy {value:?}: expected native or off"
+                    ))
+                }),
+        ),
         "--proxy-mode" => Some(
             rk_proxy::ProxyMode::parse(value)
                 .map(|m| cfg.proxy_mode = m)
@@ -738,8 +907,63 @@ fn apply_extra_flag(
             cfg.admission_webhook_client_key = Some(PathBuf::from(value));
             Some(Ok(()))
         }
+        "--token-auth-file" => {
+            if value.is_empty() {
+                return Some(Err(err_config("--token-auth-file must not be empty")));
+            }
+            cfg.token_auth_file = Some(PathBuf::from(value));
+            Some(Ok(()))
+        }
+        "--client-ca-file" => {
+            if value.is_empty() {
+                return Some(Err(err_config("--client-ca-file must not be empty")));
+            }
+            cfg.extra_client_ca_files.push(PathBuf::from(value));
+            Some(Ok(()))
+        }
+        "--enable-admission-plugins" => Some(extend_plugin_csv(
+            &mut cfg.enable_admission_plugins,
+            flag,
+            value,
+        )),
+        "--disable-admission-plugins" => Some(extend_plugin_csv(
+            &mut cfg.disable_admission_plugins,
+            flag,
+            value,
+        )),
+        "--authorization-mode" => Some(extend_authz_modes(&mut cfg.authorization_modes, value)),
         _ => None,
     }
+}
+
+fn extend_plugin_csv(out: &mut Vec<String>, flag: &str, value: &str) -> Result<(), ServerError> {
+    if value.trim().is_empty() {
+        return Ok(());
+    }
+    for item in value.split(',').map(str::trim) {
+        if item.is_empty() {
+            return Err(err_config(format!("invalid {flag} {value:?}: empty entry")));
+        }
+        out.push(item.to_owned());
+    }
+    Ok(())
+}
+
+fn extend_authz_modes(out: &mut Vec<AuthorizationMode>, value: &str) -> Result<(), ServerError> {
+    if value.trim().is_empty() {
+        return Err(err_config(
+            "--authorization-mode must specify at least one mode",
+        ));
+    }
+    for item in value.split(',').map(str::trim) {
+        if item.is_empty() {
+            return Err(err_config(format!(
+                "invalid --authorization-mode {value:?}: empty entry"
+            )));
+        }
+        out.push(item.parse::<AuthorizationMode>()?);
+    }
+    Ok(())
 }
 
 fn apply_ha_cluster_flag(
@@ -784,6 +1008,8 @@ fn apply_ha_cluster_flag(
             state.ha_touched = true;
             state.ha_cfg.fault_wal_stall_file = Some(PathBuf::from(value));
         }
+        // F-170: a test-only fault control; a release build rejects the flag.
+        #[cfg(feature = "ha-fault-hooks")]
         "--fault-rbac-publish-delay-ms" => {
             state.ha_touched = true;
             state.ha_cfg.fault_rbac_publish_delay =
@@ -837,6 +1063,27 @@ fn apply_eviction_flag(
     Ok(true)
 }
 
+/// `--shutdown-grace-period*`; `false` when `flag` is none of them.
+fn apply_shutdown_flag(
+    shutdown: &mut ShutdownFlags,
+    flag: &str,
+    value: &str,
+) -> Result<bool, ServerError> {
+    match flag {
+        "--shutdown-grace-period" => shutdown.period = Some(parse_duration(flag, value)?),
+        "--shutdown-grace-period-critical-pods" => {
+            shutdown.critical = Some(parse_duration(flag, value)?);
+        }
+        "--shutdown-grace-period-by-pod-priority" => {
+            let groups = rk_kubelet::node_shutdown::parse_by_pod_priority(value)
+                .map_err(|e| err_config(format!("invalid {flag}: {e}")))?;
+            shutdown.by_priority = Some(groups);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// Container runtime, CNI and registry flags; `false` when `flag` is none of them.
 fn apply_runtime_flag(state: &mut ParseState, flag: &str, value: &str) -> bool {
     match flag {
@@ -854,6 +1101,9 @@ fn apply_runtime_flag(state: &mut ParseState, flag: &str, value: &str) -> bool {
         }
         "--cni-bin-dir" => state.cni_bin_dirs.push(PathBuf::from(value)),
         "--insecure-registry" => state.cfg.insecure_registries.push(value.to_owned()),
+        "--device-plugin-dir" => {
+            state.cfg.device_plugin_dir = (!value.is_empty()).then(|| PathBuf::from(value));
+        }
         _ => return false,
     }
     true
@@ -874,6 +1124,7 @@ fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
         "--allow-insecure-apiservice-tls" => |c, on| c.allow_insecure_apiservice_tls = on,
         "--no-local-csi" => |c, on| c.local_csi = !on,
         "--adopt-k3s-local-path" => |c, on| c.adopt_k3s_local_path = on,
+        "--lb-avoid-buggy-ips" => |c, on| c.lb.avoid_buggy_ips = on,
         _ => return None,
     };
     Some(set)
@@ -886,6 +1137,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
     if apply_runtime_flag(state, flag, &value)
         || apply_ha_cluster_flag(state, flag, &value)?
         || apply_eviction_flag(&mut state.eviction, flag, &value)?
+        || apply_shutdown_flag(&mut state.shutdown, flag, &value)?
         || apply_node_resource_flag(state, flag, &value)?
         || apply_ux_flag(state, flag, &value)?
     {
@@ -932,6 +1184,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .map_err(|e| err_config(format!("invalid {flag} {value:?}: {e}")))?;
         }
         "--pod-cidr" => state.cfg.pod_cidr = value.parse::<Ipv4Cidr>()?,
+
         "--node-cidr-mask-size" => {
             state.cfg.node_cidr_mask_size = Some(value.parse::<u8>().map_err(|e| {
                 err_config(format!("invalid --node-cidr-mask-size {value:?}: {e}"))
@@ -943,7 +1196,11 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .map_err(|e| err_config(format!("invalid --cluster-dns {value:?}: {e}")))?;
             state.cfg.cluster_dns = Some(ip);
         }
-        "--cluster-domain" => state.cfg.cluster_domain = value,
+        "--cluster-domain" => {
+            // F-138: one spelling everywhere (validated in `ServerConfig::validate`).
+            state.cfg.cluster_domain =
+                rk_kubelet::dns::normalize_cluster_domain(&value).unwrap_or(value);
+        }
         "--resolv-conf" => state.cfg.resolv_conf = PathBuf::from(value),
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
@@ -1022,7 +1279,7 @@ fn apply_ux_flag(state: &mut ParseState, flag: &str, value: &str) -> Result<bool
 /// Parses a non-negative duration: `0`, bare seconds (`300`), or one or more
 /// `<digits><unit>` segments with units `ms`, `s`, `m`, `h` (e.g. `5m`, `300s`,
 /// `1m30s`, `1h`, `500ms`).
-fn parse_duration(flag: &str, raw: &str) -> Result<Duration, ServerError> {
+pub(crate) fn parse_duration(flag: &str, raw: &str) -> Result<Duration, ServerError> {
     let bad = || {
         err_config(format!(
             "invalid {flag} {raw:?} (expected e.g. `5m`, `300s`, `300`, `1h`, `500ms`, or `0`)"
@@ -1447,6 +1704,12 @@ fn finalize_server_state(
         .eviction
         .build()
         .map_err(|e| err_config(format!("invalid --eviction-* flags: {e}")))?;
+    state.cfg.node_shutdown = rk_kubelet::node_shutdown::NodeShutdownConfig::from_flags(
+        state.shutdown.period,
+        state.shutdown.critical,
+        state.shutdown.by_priority.take(),
+    )
+    .map_err(|e| err_config(format!("invalid --shutdown-grace-period* flags: {e}")))?;
     state.cfg.validate()?;
     Ok(Command::RunSingleNode(Box::new(state.cfg)))
 }
@@ -1903,6 +2166,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn network_policy_flag() {
+        let base = ["server", "--single-node", "--fake-runtime", "--ephemeral"];
+        let mode = |extra: &[&str]| match parse_args(base.iter().chain(extra).copied()) {
+            Ok(Command::RunSingleNode(cfg)) => Ok(cfg.network_policy),
+            Ok(_) => panic!("expected RunSingleNode"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(mode(&[]).unwrap(), rk_proxy::NetworkPolicyMode::Native);
+        assert_eq!(
+            mode(&["--network-policy", "off"]).unwrap(),
+            rk_proxy::NetworkPolicyMode::Off
+        );
+        assert_eq!(
+            mode(&["--network-policy=native"]).unwrap(),
+            rk_proxy::NetworkPolicyMode::Native
+        );
+        assert!(mode(&["--network-policy", "calico"]).is_err());
+        assert!(USAGE.contains("--network-policy"));
+    }
+
+    #[test]
     fn proxy_mode_flag() {
         let base = ["server", "--single-node", "--fake-runtime", "--ephemeral"];
         let mode = |extra: &[&str]| match parse_args(base.iter().chain(extra).copied()) {
@@ -2143,6 +2427,59 @@ mod tests {
     }
 
     #[test]
+    fn pod_network_backend_and_vxlan_flags() {
+        use crate::pod_overlay::{PodNetworkBackend, VxlanSettings};
+        let parse = |v: &[&str]| {
+            let mut a = vec!["server", "--single-node"];
+            a.extend_from_slice(v);
+            parse_args(a).map(|c| match c {
+                Command::RunSingleNode(c) => c.pod_overlay,
+                other => panic!("expected RunSingleNode, got {other:?}"),
+            })
+        };
+        let d = parse(&[]).unwrap();
+        assert_eq!(d.backend, PodNetworkBackend::HostGw);
+        assert_eq!(d.vxlan, VxlanSettings::default());
+        let n = parse(&[
+            "--pod-network-backend=auto",
+            "--vxlan-vni",
+            "4096",
+            "--vxlan-port=8473",
+            "--vxlan-device",
+            "rk.vx2",
+        ])
+        .unwrap();
+        assert_eq!(n.backend, PodNetworkBackend::Auto);
+        assert_eq!(
+            n.vxlan,
+            VxlanSettings {
+                device: "rk.vx2".to_owned(),
+                vni: 4096,
+                port: 8473
+            }
+        );
+        for bad in [
+            &["--pod-network-backend", "wireguard"][..],
+            &["--vxlan-vni", "0"],
+            &["--vxlan-port", "0"],
+            &["--vxlan-device", "much-too-long-name"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        for flag in [
+            "--pod-network-backend",
+            "--vxlan-vni",
+            "--vxlan-port",
+            "--vxlan-device",
+        ] {
+            assert!(
+                is_known_flag(flag),
+                "{flag} (YAML config keys come from USAGE)"
+            );
+        }
+    }
+
+    #[test]
     fn parses_real_runtime_cni_and_registry_flags() {
         let cmd = parse_args([
             "server",
@@ -2266,6 +2603,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn insecure_registry_requires_explicit_loopback_authorities() {
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--single-node",
+            "--insecure-registry=localhost:9000",
+            "--insecure-registry",
+            "[::1]:80",
+            "--insecure-registry",
+            "127.1.2.3:123",
+        ])
+        .unwrap() else {
+            panic!("expected single-node config")
+        };
+        assert_eq!(
+            cfg.registry_config().unwrap().insecure_registries,
+            ["localhost:9000", "[::1]:80", "127.1.2.3:123"]
+        );
+        for bad in [
+            "registry.example:80",
+            "10.0.0.1:80",
+            "[::]:80",
+            "localhost",
+            "localhost:0",
+            "user:registry-secret@localhost:80",
+        ] {
+            let err = parse_args(["server", "--single-node", "--insecure-registry", bad])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("--insecure-registry") && err.contains("loopback"),
+                "{err}"
+            );
+            assert!(!err.contains("registry-secret"));
+        }
+    }
+
     /// Astra R1 P1 #4: an EXTERNAL runtime (`--runtime-socket`, no
     /// `--spawn-runtime`) started with a custom `--cgroup-parent` is
     /// described by `--rt-cgroup-parent`; it is never a managed runtime.
@@ -2337,7 +2711,7 @@ mod tests {
     }
 
     #[test]
-    fn metrics_api_is_opt_in() {
+    fn metrics_api_is_on_by_default_and_no_metrics_api_turns_it_off() {
         let parse = |extra: &[&str]| {
             let mut v = vec!["server", "--single-node", "--fake-runtime"];
             v.extend_from_slice(extra);
@@ -2346,8 +2720,9 @@ mod tests {
                 _ => panic!("expected RunSingleNode"),
             }
         };
-        assert!(!parse(&[]), "built-in metrics.k8s.io is off by default");
-        assert!(!ServerConfig::new(DEFAULT_DATA_DIR).enable_metrics_api);
+        assert!(parse(&[]), "built-in metrics.k8s.io is on by default");
+        assert!(ServerConfig::new(DEFAULT_DATA_DIR).enable_metrics_api);
+        // `--enable-metrics-api` stays accepted (the release gates pass it).
         assert!(parse(&["--enable-metrics-api"]));
         assert!(parse(&["--enable-metrics-api=true"]));
         assert!(!parse(&[
@@ -2355,8 +2730,126 @@ mod tests {
             "--enable-metrics-api=false"
         ]));
         assert!(!parse(&["--no-metrics-api"]));
+        assert!(!parse(&["--no-metrics-api=true"]));
+        assert!(parse(&["--no-metrics-api=false"]));
+        assert!(!parse(&["--disable", "metrics-api"]));
+        // Last wins.
         assert!(!parse(&["--enable-metrics-api", "--no-metrics-api"]));
         assert!(parse(&["--no-metrics-api", "--enable-metrics-api"]));
+    }
+
+    #[test]
+    fn metrics_api_yaml_config_parity() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let parse = |yaml: &str, extra: &[&str]| {
+            let path = dir.path().join("config.yaml");
+            std::fs::write(&path, yaml).unwrap();
+            let path = path.to_str().unwrap().to_owned();
+            let mut v = vec!["server", "--config", path.as_str(), "--fake-runtime"];
+            v.extend_from_slice(extra);
+            match parse_args(v).unwrap() {
+                Command::RunSingleNode(cfg) => cfg.enable_metrics_api,
+                _ => panic!("expected RunSingleNode"),
+            }
+        };
+        assert!(parse("single-node: true\n", &[]));
+        assert!(!parse("no-metrics-api: true\n", &[]));
+        assert!(!parse("enable-metrics-api: false\n", &[]));
+        assert!(parse("enable-metrics-api: true\n", &[]));
+        assert!(!parse("disable:\n  - metrics-api\n", &[]));
+        // The command line comes after the file, so it wins.
+        assert!(parse("no-metrics-api: true\n", &["--enable-metrics-api"]));
+        assert!(!parse("enable-metrics-api: true\n", &["--no-metrics-api"]));
+    }
+
+    #[test]
+    fn device_plugin_dir_defaults_to_upstream_and_empty_turns_it_off() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let parse = |yaml: &str, extra: &[&str]| {
+            let path = dir.path().join("config.yaml");
+            std::fs::write(&path, yaml).unwrap();
+            let path = path.to_str().unwrap().to_owned();
+            let mut v = vec!["server", "--config", path.as_str(), "--single-node"];
+            v.extend_from_slice(extra);
+            match parse_args(v).unwrap() {
+                Command::RunSingleNode(cfg) => cfg.device_plugin_dir,
+                _ => panic!("expected RunSingleNode"),
+            }
+        };
+        let dp = |p: &str| Some(PathBuf::from(p));
+        assert_eq!(parse("", &[]), dp("/var/lib/kubelet/device-plugins"));
+        assert_eq!(
+            parse("", &["--device-plugin-dir", "/run/dp"]),
+            dp("/run/dp")
+        );
+        assert_eq!(parse("", &["--device-plugin-dir="]), None);
+        assert_eq!(parse("device-plugin-dir: /srv/dp\n", &[]), dp("/srv/dp"));
+        assert_eq!(parse("device-plugin-dir: \"\"\n", &[]), None);
+        // The command line comes after the file, so it wins.
+        assert_eq!(
+            parse("device-plugin-dir: \"\"\n", &["--device-plugin-dir=/x"]),
+            dp("/x")
+        );
+    }
+
+    #[test]
+    fn shutdown_grace_flags_default_on_and_resolve_like_upstream() {
+        use rk_kubelet::node_shutdown::{NodeShutdownConfig, PriorityGrace};
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node"];
+            v.extend_from_slice(extra);
+            match parse_args(v) {
+                Ok(Command::RunSingleNode(cfg)) => Ok(cfg.node_shutdown),
+                Ok(_) => panic!("expected RunSingleNode"),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        let secs = Duration::from_secs;
+        assert_eq!(parse(&[]), Ok(NodeShutdownConfig::new(secs(30), secs(10))));
+        assert_eq!(
+            parse(&["--shutdown-grace-period=1m"]),
+            Ok(NodeShutdownConfig::new(secs(60), secs(20)))
+        );
+        assert_eq!(
+            parse(&[
+                "--shutdown-grace-period",
+                "45s",
+                "--shutdown-grace-period-critical-pods=15s"
+            ]),
+            Ok(NodeShutdownConfig::new(secs(45), secs(15)))
+        );
+        assert!(!parse(&["--shutdown-grace-period=0"]).unwrap().enabled());
+        let by = parse(&["--shutdown-grace-period-by-pod-priority=2000000000=10,0=20"]).unwrap();
+        assert_eq!(
+            by.groups(),
+            vec![
+                PriorityGrace {
+                    priority: 0,
+                    grace: secs(20)
+                },
+                PriorityGrace {
+                    priority: 2_000_000_000,
+                    grace: secs(10)
+                }
+            ]
+        );
+        assert!(
+            parse(&[
+                "--shutdown-grace-period=5s",
+                "--shutdown-grace-period-critical-pods=6s"
+            ])
+            .unwrap_err()
+            .contains("--shutdown-grace-period")
+        );
+        assert!(
+            parse(&[
+                "--shutdown-grace-period=30s",
+                "--shutdown-grace-period-by-pod-priority=0=5"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--shutdown-grace-period-by-pod-priority=x"]).is_err());
+        assert!(USAGE.contains("--shutdown-grace-period-critical-pods <DUR>"));
     }
 
     #[test]
@@ -2496,6 +2989,93 @@ mod tests {
                 "/k"
             ])
             .is_ok_and(|c| matches!(c, Command::ResealEncryptionMarker(_)))
+        );
+    }
+
+    /// Runs `f` with the parser's non-root defaults.
+    fn as_user<T>(f: impl FnOnce() -> T) -> T {
+        TEST_AS_ROOT.with(|c| c.set(false));
+        let out = f();
+        TEST_AS_ROOT.with(|c| c.set(true));
+        out
+    }
+
+    #[test]
+    fn non_root_bare_server_runs_the_control_plane_only() {
+        let Command::RunSingleNode(cfg) =
+            as_user(|| parse_args(["server", "--data-dir", "/tmp/rk"])).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.disable_agent, "no node without root");
+        assert!(cfg.unprivileged_control_plane, "the start-up note is shown");
+        assert!(cfg.managed_runtime.is_none(), "no runtime is spawned");
+        assert_eq!(
+            cfg.bind_addr,
+            crate::config::DEFAULT_BIND_ADDR,
+            "loopback API"
+        );
+        // Flags that are not about the node keep the default.
+        let Command::RunSingleNode(cfg) = as_user(|| {
+            parse_args([
+                "server",
+                "--data-dir",
+                "/tmp/rk",
+                "--no-metrics",
+                "--event-ttl",
+                "2h",
+            ])
+        })
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.disable_agent && cfg.unprivileged_control_plane);
+    }
+
+    #[test]
+    fn non_root_with_an_explicit_node_choice_keeps_the_node() {
+        for args in [
+            &["server", "--single-node"][..],
+            &["server", "--fake-runtime"],
+            &["server", "--spawn-runtime"],
+            &["server", "--runtime-socket", "/run/ext/rt.sock"],
+            // `--cri-endpoint` counts as a node choice too; parsing it needs the
+            // opt-in `cri` feature, so it is not exercised here.
+        ] {
+            let Command::RunSingleNode(cfg) = as_user(|| parse_args(args.iter().copied())).unwrap()
+            else {
+                panic!("expected RunSingleNode for {args:?}");
+            };
+            assert!(!cfg.disable_agent, "{args:?} asks for a node");
+            assert!(!cfg.unprivileged_control_plane, "{args:?}");
+        }
+        // Explicit control plane only: same mode, no note.
+        let Command::RunSingleNode(cfg) = as_user(|| parse_args(["server", "--no-agent"])).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.disable_agent && !cfg.unprivileged_control_plane);
+        // `--single-node=false` is still a usage error, not a silent mode switch.
+        let err = as_user(|| parse_args(["server", "--single-node=false"])).unwrap_err();
+        assert!(err.to_string().contains("without a mode"), "{err}");
+    }
+
+    #[test]
+    fn root_bare_server_still_runs_a_full_node() {
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!cfg.disable_agent && !cfg.unprivileged_control_plane);
+        assert!(cfg.managed_runtime.is_some());
+    }
+
+    #[test]
+    fn quickstart_names_the_non_root_default() {
+        assert!(QUICKSTART.contains("sudo rustkube server "), "{QUICKSTART}");
+        assert!(
+            QUICKSTART.contains("without root: control plane only"),
+            "{QUICKSTART}"
         );
     }
 
@@ -3212,10 +3792,14 @@ mod tests {
             other => panic!("expected RunSingleNode (HA control plane), got {other:?}"),
         };
         assert_eq!(delay(&[]), None);
+        // F-170: test-only; a release build does not parse it.
+        #[cfg(feature = "ha-fault-hooks")]
         assert_eq!(
             delay(&["--fault-rbac-publish-delay-ms", "1500"]),
             Some(std::time::Duration::from_millis(1500))
         );
+        #[cfg(not(feature = "ha-fault-hooks"))]
+        assert!(cluster(&["--fault-rbac-publish-delay-ms", "1500"]).is_err());
         assert_eq!(cluster_ticks(&["--raft-election-ticks=3"]), 3);
         assert_eq!(voter_ticks(&["--raft-election-ticks=600"]), 600);
         for bad in ["0", "1", "2", "601", "abc"] {
@@ -3734,5 +4318,76 @@ mod tests {
 
         assert!(parse_args(["csi-clear-stale-publication", "--volume", "pvc-1"]).is_err());
         assert!(parse_args(["csi-clear-stale-publication", "--target", "/tmp/t"]).is_err());
+    }
+
+    #[test]
+    fn upstream_authn_authz_and_admission_flags_parse_and_validate() {
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--no-agent",
+            "--token-auth-file",
+            "/tmp/tokens.csv",
+            "--client-ca-file",
+            "/tmp/extra-ca1.crt",
+            "--client-ca-file=/tmp/extra-ca2.crt",
+            "--enable-admission-plugins=LimitRanger,ResourceQuota",
+            "--disable-admission-plugins=ServiceAccount,DefaultStorageClass,DefaultTolerationSeconds,MutatingAdmissionWebhook,ValidatingAdmissionWebhook,StorageObjectInUseProtection",
+            "--authorization-mode=RBAC,AlwaysAllow",
+        ])
+        .unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.token_auth_file, Some(PathBuf::from("/tmp/tokens.csv")));
+        assert_eq!(
+            cfg.extra_client_ca_files,
+            vec![
+                PathBuf::from("/tmp/extra-ca1.crt"),
+                PathBuf::from("/tmp/extra-ca2.crt"),
+            ]
+        );
+        assert_eq!(
+            cfg.effective_authorization_modes(),
+            &[AuthorizationMode::Rbac, AuthorizationMode::AlwaysAllow]
+        );
+        let (adm, mask) = cfg.resolved_admission_config().unwrap();
+        assert!(adm.is_enabled(rk_admission::BuiltinPlugin::LimitRanger));
+        assert!(adm.is_enabled(rk_admission::BuiltinPlugin::ResourceQuota));
+        assert!(!adm.is_enabled(rk_admission::BuiltinPlugin::ServiceAccount));
+        assert!(!adm.is_enabled(rk_admission::BuiltinPlugin::DefaultStorageClass));
+        assert!(!adm.is_enabled(rk_admission::BuiltinPlugin::DefaultTolerationSeconds));
+        assert!(!adm.is_enabled(rk_admission::BuiltinPlugin::StorageObjectInUseProtection));
+        assert!(!mask.mutating_webhooks);
+        assert!(!mask.validating_webhooks);
+        assert!(mask.mutating_policies);
+        assert!(mask.validating_policies);
+
+        // Overlapping --enable-admission-plugins and --disable-admission-plugins
+        // must fail closed (matching upstream kube-apiserver options/admission.go:204).
+        assert!(
+            parse_args([
+                "server",
+                "--no-agent",
+                "--enable-admission-plugins=ServiceAccount",
+                "--disable-admission-plugins=ServiceAccount",
+            ])
+            .is_err()
+        );
+
+        // Empty --disable-admission-plugins= is an accepted no-op.
+        assert!(parse_args(["server", "--no-agent", "--disable-admission-plugins="]).is_ok());
+
+        // Unknown plugins, unknown modes, and duplicate modes fail closed.
+        assert!(
+            parse_args([
+                "server",
+                "--no-agent",
+                "--disable-admission-plugins=NoSuchPlugin"
+            ])
+            .is_err()
+        );
+        assert!(parse_args(["server", "--no-agent", "--authorization-mode=Bogus"]).is_err());
+        assert!(parse_args(["server", "--no-agent", "--authorization-mode=RBAC,RBAC"]).is_err());
+        assert!(parse_args(["server", "--no-agent", "--authorization-mode="]).is_err());
     }
 }

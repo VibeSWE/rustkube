@@ -820,7 +820,7 @@ pub fn parse_lint_tables(cargo_toml: &str, prefix: &str) -> BTreeMap<String, Str
 /// A manifest with neither this nor its own `[lints.<tool>]` tables silently
 /// compiles with rustc/clippy defaults (see [`check_metadata`]).
 #[must_use]
-fn inherits_workspace_lints(cargo_toml: &str) -> bool {
+pub fn inherits_workspace_lints(cargo_toml: &str) -> bool {
     let mut in_lints = false;
     let mut top_level = true;
     for raw_line in cargo_toml.lines() {
@@ -849,7 +849,6 @@ fn inherits_workspace_lints(cargo_toml: &str) -> bool {
     }
     false
 }
-
 /// Pre-existing lint-mirror drift, tolerated per crate until the code is cleaned up
 /// (ratchet: a NEW missing lint still fails, and an entry whose lint is now present
 /// fails as stale, so this list can only shrink).

@@ -115,12 +115,11 @@ fn steady_round_trip(chain: &TransformerChain) -> (usize, usize) {
 /// crate-perf probe: heap allocator calls per steady-state Secret encrypt / decrypt
 /// (rk-aead AES-256-GCM, and KMS v2 envelope over [`LocalKms`]).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // usize::MAX budgets until the owner pins them
 fn secret_encrypt_decrypt_alloc_probe() {
-    const AEAD_ENCRYPT_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    const AEAD_DECRYPT_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    const KMS_ENCRYPT_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    const KMS_DECRYPT_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const AEAD_ENCRYPT_ALLOCS_BUDGET: usize = 1;
+    const AEAD_DECRYPT_ALLOCS_BUDGET: usize = 2;
+    const KMS_ENCRYPT_ALLOCS_BUDGET: usize = 2;
+    const KMS_DECRYPT_ALLOCS_BUDGET: usize = 2;
 
     let aead = TransformerChain::single(
         Transformer::aead(

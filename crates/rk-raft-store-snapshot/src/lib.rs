@@ -155,7 +155,8 @@ pub use crate::format::{
 };
 pub use crate::ha_save::{HaSaveOptions, record_voter_identity, save_ha_data_dirs};
 pub use crate::manifest::{
-    ClusterManifest, MANIFEST_FILE, MAX_VOTERS, Voter, parse_initial_cluster, validate_voters,
+    ClusterManifest, IMPORT_PENDING_FILE, MANIFEST_FILE, MAX_VOTERS, Voter, parse_initial_cluster,
+    validate_voters,
 };
 pub use crate::restore::{
     DEFAULT_CLUSTER_TOKEN, DEFAULT_MAX_CHECKPOINT_BYTES, HaSeedOptions, HaSeedRecord, HaSeedReport,

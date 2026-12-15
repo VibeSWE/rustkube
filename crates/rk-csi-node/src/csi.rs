@@ -502,7 +502,24 @@ proto_message! {
 
 // ---------------------------------------------------------------- Node
 
+struct RedactedVolumeContext<'a>(&'a BTreeMap<String, String>);
+
+impl core::fmt::Debug for RedactedVolumeContext<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut m = f.debug_map();
+        for (k, v) in self.0 {
+            if k == "csi.storage.k8s.io/serviceAccount.tokens" {
+                m.entry(k, &"[REDACTED]");
+            } else {
+                m.entry(k, v);
+            }
+        }
+        m.finish()
+    }
+}
+
 proto_message! {
+    @no_debug
     /// `NodeStageVolumeRequest`.
     NodeStageVolumeRequest {
         /// Volume id (PV `volumeHandle`).
@@ -517,6 +534,22 @@ proto_message! {
         5 => secrets: BTreeMap<String, String> = string_map,
         /// PV `volumeAttributes`.
         6 => volume_context: BTreeMap<String, String> = string_map,
+    }
+}
+
+impl core::fmt::Debug for NodeStageVolumeRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NodeStageVolumeRequest")
+            .field("volume_id", &self.volume_id)
+            .field("publish_context", &self.publish_context)
+            .field("staging_target_path", &self.staging_target_path)
+            .field("volume_capability", &self.volume_capability)
+            .field("secrets_len", &self.secrets.len())
+            .field(
+                "volume_context",
+                &RedactedVolumeContext(&self.volume_context),
+            )
+            .finish()
     }
 }
 
@@ -541,6 +574,7 @@ proto_message! {
 }
 
 proto_message! {
+    @no_debug
     /// `NodePublishVolumeRequest`.
     NodePublishVolumeRequest {
         /// Volume id.
@@ -559,6 +593,24 @@ proto_message! {
         7 => secrets: BTreeMap<String, String> = string_map,
         /// Volume attributes (+ pod info when `podInfoOnMount`).
         8 => volume_context: BTreeMap<String, String> = string_map,
+    }
+}
+
+impl core::fmt::Debug for NodePublishVolumeRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NodePublishVolumeRequest")
+            .field("volume_id", &self.volume_id)
+            .field("publish_context", &self.publish_context)
+            .field("staging_target_path", &self.staging_target_path)
+            .field("target_path", &self.target_path)
+            .field("volume_capability", &self.volume_capability)
+            .field("readonly", &self.readonly)
+            .field("secrets_len", &self.secrets.len())
+            .field(
+                "volume_context",
+                &RedactedVolumeContext(&self.volume_context),
+            )
+            .finish()
     }
 }
 
@@ -662,6 +714,7 @@ impl UsageUnit {
 }
 
 proto_message! {
+    @no_debug
     /// `NodeExpandVolumeRequest`.
     NodeExpandVolumeRequest {
         /// Volume id.
@@ -676,6 +729,19 @@ proto_message! {
         5 => volume_capability: Option<VolumeCapability> = message,
         /// `nodeExpandSecretRef` contents.
         6 => secrets: BTreeMap<String, String> = string_map,
+    }
+}
+
+impl core::fmt::Debug for NodeExpandVolumeRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NodeExpandVolumeRequest")
+            .field("volume_id", &self.volume_id)
+            .field("volume_path", &self.volume_path)
+            .field("capacity_range", &self.capacity_range)
+            .field("staging_target_path", &self.staging_target_path)
+            .field("volume_capability", &self.volume_capability)
+            .field("secrets_len", &self.secrets.len())
+            .finish()
     }
 }
 

@@ -561,7 +561,6 @@ mod tests {
     /// Probe: state-mutex acquisitions made by 256 `lease_for_key_rev` reads when
     /// no key has lease history (one lease is granted but never attached).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_lease_for_key_rev_locks_without_leased_keys() {
         let lm = LeaseManager::new(1);
         let (_id, _ttl) = lm.grant(0, 60).unwrap();
@@ -573,9 +572,9 @@ mod tests {
             assert_eq!(lm.lease_for_key_rev(k, rev), 0);
         }
         let n = LEASE_STATE_LOCKS.with(std::cell::Cell::get) - before;
-        const LEASE_FOR_KEY_REV_LOCKS_BUDGET: usize = usize::MAX; // owner pins after measuring
-        assert!(
-            n <= LEASE_FOR_KEY_REV_LOCKS_BUDGET,
+        const LEASE_FOR_KEY_REV_LOCKS_BUDGET: usize = 0;
+        assert_eq!(
+            n, LEASE_FOR_KEY_REV_LOCKS_BUDGET,
             "LEASE_FOR_KEY_REV_LOCKS measured {n}"
         );
     }

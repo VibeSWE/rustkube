@@ -95,15 +95,21 @@ const NODE: &str = "worker-1";
 
 type Header<'a> = (&'a str, &'a str);
 type Headers<'a> = Vec<Header<'a>>;
-const USERS: [&str; 7] = [
+const USERS: [&str; 9] = [
     "pod-reader",
     "log-reader",
     "exec-creator",
     "exec-getter",
     "streamer",
     "proxier",
+    "csr-streamer",
+    "other-csr-streamer",
     "admin",
 ];
+
+/// F-257: the kubelet-serving CSR the F-230 fixture files; `csr-streamer`
+/// may `get` exactly this object, `other-csr-streamer` only another one.
+const PENDING_SERVING_CSR: &str = "node-serving-unapproved-node-1";
 
 // ---------------------------------------------------------------------------
 // PKI + RBAC
@@ -238,6 +244,27 @@ fn client_cert(ca: &ClusterCa, user: &str, groups: &[&str]) -> SignedCertificate
     .unwrap()
 }
 
+/// `get` on the named `certificates.k8s.io` CSR (F-257 fixture).
+fn csr_get(name: &str) -> PolicyRule {
+    PolicyRule {
+        verbs: Some(vec!["get".to_owned()]),
+        api_groups: vec!["certificates.k8s.io".to_owned()],
+        resources: vec!["certificatesigningrequests".to_owned()],
+        resource_names: vec![name.to_owned()],
+        ..PolicyRule::default()
+    }
+}
+
+fn streamer_rules() -> Vec<PolicyRule> {
+    vec![
+        rule(&["get"], &["pods/log"]),
+        rule(
+            &["get", "create"],
+            &["pods/exec", "pods/attach", "pods/portforward"],
+        ),
+    ]
+}
+
 fn rule(verbs: &[&str], resources: &[&str]) -> PolicyRule {
     PolicyRule {
         verbs: Some(verbs.iter().map(|s| (*s).to_owned()).collect()),
@@ -249,21 +276,19 @@ fn rule(verbs: &[&str], resources: &[&str]) -> PolicyRule {
 
 /// Exact per-user ClusterRoles, compiled by `rk-authz`.
 fn rbac() -> RbacSnapshot {
-    let roles: [(&str, Vec<PolicyRule>); 6] = [
+    let with_csr = |name: &str| {
+        let mut rules = streamer_rules();
+        rules.push(csr_get(name));
+        rules
+    };
+    let roles: [(&str, Vec<PolicyRule>); 8] = [
         ("pod-reader", vec![rule(&["get", "list"], &["pods"])]),
         ("log-reader", vec![rule(&["get"], &["pods", "pods/log"])]),
         ("exec-creator", vec![rule(&["create"], &["pods/exec"])]),
         ("exec-getter", vec![rule(&["get"], &["pods/exec"])]),
-        (
-            "streamer",
-            vec![
-                rule(&["get"], &["pods/log"]),
-                rule(
-                    &["get", "create"],
-                    &["pods/exec", "pods/attach", "pods/portforward"],
-                ),
-            ],
-        ),
+        ("streamer", streamer_rules()),
+        ("csr-streamer", with_csr(PENDING_SERVING_CSR)),
+        ("other-csr-streamer", with_csr("node-serving-other-node-1")),
         (
             "proxier",
             vec![rule(
@@ -366,6 +391,7 @@ fn process(stdio: ProcessStdio, f: impl FnOnce() -> i32 + Send + 'static) -> Pro
             rx.await
                 .map_err(|_closed| BackendError::internal("process died"))
         }),
+        detach_on_stdin_close: false,
     }
 }
 
@@ -3027,6 +3053,137 @@ async fn rogue_kubelet(cert: &SignedCertificate) -> (u16, Arc<AtomicUsize>, Arc<
         }
     });
     (port, handshakes, bytes)
+}
+
+/// F-230: a kubelet endpoint still waiting for its serving certificate (the
+/// agent's `refuse_while_pending`, upstream `pkg/kubelet/kubelet.go:962-967`):
+/// answers every `ClientHello` with a fatal `internal_error` alert.
+async fn pending_kubelet() -> u16 {
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 2048];
+                drop(s.read(&mut buf).await);
+                drop(
+                    s.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50])
+                        .await,
+                );
+                drop(s.shutdown().await);
+                while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+    port
+}
+
+/// F-230: `kubectl exec` / `logs` to a pod whose node has no approved
+/// kubelet serving certificate fail at once (upstream: the kubelet refuses
+/// the TLS handshake) with `502 error dialing backend`.
+///
+/// F-257 (RC8-01): the pending kubelet-serving CSR is named only to a
+/// caller that may `get` that CSR; a pod-stream reader without that grant
+/// (or with `get` on another CSR only) sees upstream's generic error, with
+/// no CSR name or approval state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unapproved_kubelet_serving_cert_fails_fast_naming_the_csr_only_to_its_readers() {
+    use base64::Engine as _;
+
+    // A dial timeout far above the bound asserted below.
+    let rig = Rig::start_with(KubeletOpts {
+        tune: |c, _| c.dial_timeout = Duration::from_secs(30),
+        ..KubeletOpts::DEFAULT
+    })
+    .await;
+    let node = "unapproved-node";
+    rig.add_node(node, pending_kubelet().await).await;
+    rig.add_pod("unapproved-pod", Some(node), &[("app", &[])])
+        .await;
+    let csr = rk_authn::generate_node_serving_csr(
+        node,
+        &[node.to_owned()],
+        &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    )
+    .unwrap();
+    let request = base64::engine::general_purpose::STANDARD.encode(csr.csr_pem.as_bytes());
+    rig.admin_json(
+        "POST",
+        "/apis/certificates.k8s.io/v1/certificatesigningrequests",
+        &json!({
+            "metadata": {"name": PENDING_SERVING_CSR},
+            "spec": {
+                "request": request,
+                "signerName": "kubernetes.io/kubelet-serving",
+                "usages": ["digital signature", "server auth"],
+            },
+        }),
+    )
+    .await;
+    let key = generate_key();
+    let mut checked = 0;
+    for (path, upgrade) in [
+        (
+            "/api/v1/namespaces/default/pods/unapproved-pod/exec?command=ls&stdout=true",
+            true,
+        ),
+        ("/api/v1/namespaces/default/pods/unapproved-pod/log", false),
+    ] {
+        let hdrs: Vec<(&str, &str)> = if upgrade {
+            ws_headers(&key, "v5.channel.k8s.io").to_vec()
+        } else {
+            Vec::new()
+        };
+        for (user, named) in [
+            ("streamer", false),
+            ("other-csr-streamer", false),
+            ("csr-streamer", true),
+        ] {
+            let started = std::time::Instant::now();
+            let (code, _, body) = rig.call(Some(user), "GET", path, &hdrs, b"").await;
+            let waited = started.elapsed();
+            assert!(
+                waited < Duration::from_secs(5),
+                "{user} {path}: must fail at once, not at the dial timeout (waited {waited:?})"
+            );
+            assert_eq!(
+                code,
+                StatusCode::BAD_GATEWAY,
+                "{user} {path}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let st = Rig::status_of(&body);
+            let msg = st["message"].as_str().unwrap();
+            assert!(
+                msg.starts_with("error dialing backend: "),
+                "{user} {path}: {msg}"
+            );
+            let hint = "kubelet serving certificate for node \"unapproved-node\" not approved \
+                        (CSR node-serving-unapproved-node-1 pending";
+            if named {
+                assert!(
+                    msg.contains(hint),
+                    "{user} {path}: a caller that may get the CSR is told its name: {msg}"
+                );
+            } else {
+                for leak in [
+                    PENDING_SERVING_CSR,
+                    "kubelet serving certificate",
+                    "not approved",
+                    "not issued",
+                    "pending",
+                    "certificate approve",
+                ] {
+                    assert!(
+                        !msg.contains(leak),
+                        "{user} {path}: a caller without get on the CSR must not see {leak:?}: {msg}"
+                    );
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 6, "every (path, caller) pair must be checked");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

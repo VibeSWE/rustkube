@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# run-rustkube.sh - the RustKube side of .github/workflows/e2e-node.yml: one plan.py shard of the
+# upstream node e2e suite (e2e_node.test v1.37.3, [NodeConformance]) against a single-node
+# `rustkube server` started exactly as README's quick start does (`sudo rustkube server`, distro CNI
+# plugins), with the suite in "already running node" mode (--start-services=false).
+#
+# Usage: sudo run-rustkube.sh --rustkube <bin> --focus-file <shard.focus> --out <dir> [--procs N]
+# Needs root on a fresh host (GitHub-hosted ubuntu runner): no other Kubernetes, no /var/lib/rustkube,
+# containernetworking-plugins installed, swap off (the upstream side needs it off; both sides match).
+# The suite talks to the API server with --host + --bearer-token only (node e2e mode ignores
+# kubeconfigs): a ServiceAccount token bound to cluster-admin. It reads the kubelet's configuration
+# through /api/v1/nodes/<node>/proxy/configz before any spec runs.
+# Writes <out>/junit_01.xml, ginkgo.log, server.log, cluster.txt. Exit 0 once ginkgo ran (results in
+# the JUnit), 2 usage, 4 setup failure.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=tools/e2e-node/common.sh
+. "$HERE/common.sh"
+RK=""; FOCUS_FILE=""; OUT=""; PROCS=4
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --rustkube) RK=$2; shift 2 ;;
+    --focus-file) FOCUS_FILE=$2; shift 2 ;;
+    --out) OUT=$2; shift 2 ;;
+    --procs) PROCS=$2; shift 2 ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown arg $1"; exit 2 ;;
+  esac
+done
+[ -x "$RK" ] && [ -s "$FOCUS_FILE" ] && [ -n "$OUT" ] || { echo "need --rustkube <bin> --focus-file <file> --out <dir>"; exit 2; }
+[[ "$PROCS" =~ ^[1-9][0-9]?$ ]] || { echo "bad --procs"; exit 2; }
+[ "$(id -u)" = 0 ] || { echo "needs root"; exit 2; }
+[ ! -e /var/lib/rustkube ] || { echo "/var/lib/rustkube exists: run on a fresh host"; exit 4; }
+read_focus "$FOCUS_FILE"
+W=${RUNNER_TEMP:-/tmp}/rk-node-e2e
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
+fetch_suite "$W"
+
+say "starting rustkube server"
+# The suite's helpers reach the kubelet as nodes/<node>:10250/proxy/... (framework.KubeletPort, upstream's
+# fixed port); RustKube binds an ephemeral kubelet port unless told otherwise.
+"$RK" server --kubelet-port 10250 > "$OUT/server.stdout" 2> "$OUT/server.log" &
+SRV=$!
+cleanup() {
+  kill -TERM "$SRV" 2>/dev/null || true
+  wait "$SRV" 2>/dev/null || true
+}
+trap cleanup EXIT
+KC=""
+for _ in $(seq 1 600); do
+  KC=$(sed -n 's/^next: export KUBECONFIG=\([^ ]*\) && kubectl get nodes$/\1/p' "$OUT/server.stdout" | head -1)
+  [ -z "$KC" ] || break
+  kill -0 "$SRV" 2>/dev/null || { tail -50 "$OUT/server.log"; echo "server exited before ready"; exit 4; }
+  sleep 0.5
+done
+[ -n "$KC" ] || { tail -50 "$OUT/server.log"; echo "server never printed its next: line"; exit 4; }
+k() { "$KUBECTL" --kubeconfig "$KC" "$@"; }
+k wait --for=condition=Ready nodes --all --timeout=300s >/dev/null \
+  || { k get nodes -o yaml > "$OUT/cluster.txt" 2>&1; echo "node never Ready"; exit 4; }
+NODE=$(k get nodes -o jsonpath='{.items[0].metadata.name}')
+HOST=$(k config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+
+# The suite's API identity: a cluster-admin ServiceAccount token (bound SA JWT).
+k -n kube-system create serviceaccount node-e2e >/dev/null
+k create clusterrolebinding node-e2e --clusterrole=cluster-admin --serviceaccount=kube-system:node-e2e >/dev/null
+TOKEN=$(k -n kube-system create token node-e2e --duration=6h)
+# What the suite's SynchronizedBeforeSuite needs before any spec: /configz through the node proxy.
+curl -fsSk -H "Authorization: Bearer $TOKEN" "$HOST/api/v1/nodes/$NODE/proxy/configz" > "$OUT/configz.json" \
+  || say "warning: /api/v1/nodes/$NODE/proxy/configz failed (every spec will fail at suite setup)"
+{ "$RK" --version 2>&1 || true; echo; k version; echo; k get nodes -o wide; echo; k get pods -A -o wide; } > "$OUT/cluster.txt" 2>&1
+say "node $NODE Ready at $HOST; running ginkgo (procs=$PROCS, timeout ${NODE_E2E_TIMEOUT_MIN}m)"
+
+rc=0
+run_suite "$OUT" "$PROCS" --start-services=false --host="$HOST" --bearer-token="$TOKEN" --node-name="$NODE" || rc=$?
+k get events -A --sort-by=.lastTimestamp 2>/dev/null | tail -n 300 > "$OUT/events-tail.txt" || true
+k get pods -A -o wide > "$OUT/pods-after.txt" 2>&1 || true
+[ -s "$OUT/junit_01.xml" ] || { echo "no junit_01.xml (ginkgo exit $rc)"; exit 4; }
+exit 0

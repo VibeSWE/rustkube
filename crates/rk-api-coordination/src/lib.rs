@@ -72,3 +72,27 @@ mod kinds_v1alpha2 {
         LeaseCandidate => "leasecandidates", namespaced, list LeaseCandidateList;
     }
 }
+
+const L2_SPEAKER_READY: &str = "lb.rustkube.io/speaker-ready";
+
+impl Lease {
+    /// Record speaker readiness for this renewal only. A subsequent writer
+    /// that preserves unknown annotations cannot renew a stale signal.
+    pub fn set_l2_speaker_ready(&mut self, ready: bool) {
+        if let Some(time) = self.spec.renew_time.filter(|_| ready) {
+            self.metadata
+                .annotations
+                .get_or_insert_with(Default::default)
+                .insert(L2_SPEAKER_READY.to_owned(), time.to_string());
+        } else if let Some(annotations) = &mut self.metadata.annotations {
+            annotations.remove(L2_SPEAKER_READY);
+        }
+    }
+
+    /// Returns the current renewal marker if the L2 speaker was ready.
+    #[must_use]
+    pub fn l2_speaker_renewal(&self) -> Option<&str> {
+        let marker = self.metadata.annotations.as_ref()?.get(L2_SPEAKER_READY)?;
+        (self.spec.renew_time?.to_string() == *marker).then_some(marker.as_str())
+    }
+}

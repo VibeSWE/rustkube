@@ -516,6 +516,45 @@ pub mod field {
 #[doc(hidden)]
 macro_rules! proto_message {
     (
+        @no_debug
+        $(#[$meta:meta])*
+        $name:ident {
+            $(
+                $(#[$fmeta:meta])*
+                $tag:literal => $field:ident : $ty:ty = $kind:ident
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Default, PartialEq, Eq)]
+        pub struct $name {
+            $(
+                $(#[$fmeta])*
+                pub $field: $ty,
+            )*
+        }
+
+        impl $crate::proto::Message for $name {
+            #[allow(unused_variables)]
+            fn encode_raw(&self, buf: &mut ::std::vec::Vec<u8>) {
+                $( $crate::proto::field::$kind::encode($tag, &self.$field, buf); )*
+            }
+
+            #[allow(clippy::match_single_binding)]
+            fn merge_field(
+                &mut self,
+                tag: u32,
+                wire: $crate::proto::WireType,
+                dec: &mut $crate::proto::Decoder<'_>,
+            ) -> ::core::result::Result<(), $crate::proto::DecodeError> {
+                match tag {
+                    $( $tag => $crate::proto::field::$kind::merge(&mut self.$field, wire, dec), )*
+                    _ => dec.skip(wire),
+                }
+            }
+        }
+    };
+    (
         $(#[$meta:meta])*
         $name:ident {
             $(

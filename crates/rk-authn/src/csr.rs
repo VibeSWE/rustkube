@@ -122,6 +122,27 @@ pub struct CsrSubject {
     pub organizations: Vec<String>,
 }
 
+/// The standard X.509 subject attributes beyond `CN` and `O` that Go
+/// `pkix.Name` carries (`FillFromRDNSequence` / `ToRDNSequence`), each in
+/// request order.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SubjectAttributes {
+    /// `C` (`2.5.4.6`).
+    pub country: Vec<String>,
+    /// `ST` (`2.5.4.8`).
+    pub province: Vec<String>,
+    /// `L` (`2.5.4.7`).
+    pub locality: Vec<String>,
+    /// `street` (`2.5.4.9`).
+    pub street_address: Vec<String>,
+    /// `postalCode` (`2.5.4.17`).
+    pub postal_code: Vec<String>,
+    /// `OU` (`2.5.4.11`).
+    pub organizational_unit: Vec<String>,
+    /// `serialNumber` (`2.5.4.5`; the last one when several are present).
+    pub serial_number: Option<String>,
+}
+
 /// A strictly parsed, signature-verified PKCS#10 request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedCsr {
@@ -129,6 +150,9 @@ pub struct ParsedCsr {
     pub subject_cn: Option<String>,
     /// Subject `O` values in request order.
     pub subject_orgs: Vec<String>,
+    /// The other standard subject attributes (`C`, `ST`, `L`, `street`,
+    /// `postalCode`, `OU`, `serialNumber`).
+    pub subject_attributes: SubjectAttributes,
     /// Raw public key bytes from the `SubjectPublicKeyInfo` BIT STRING
     /// (signature verified: e.g. 65-byte uncompressed P-256 point, DER
     /// `RSAPublicKey`, or 32-byte Ed25519 key).
@@ -141,6 +165,10 @@ pub struct ParsedCsr {
     pub dns_names: Vec<String>,
     /// Requested SAN `iPAddress`es.
     pub ip_addresses: Vec<IpAddr>,
+    /// Requested SAN `rfc822Name`s (e-mail addresses).
+    pub email_addresses: Vec<String>,
+    /// Requested SAN `uniformResourceIdentifier`s.
+    pub uris: Vec<String>,
     /// `true` when the SAN extension carried any other name type (e-mail,
     /// URI, …), which no kubelet signer accepts.
     pub has_other_sans: bool,
@@ -202,6 +230,35 @@ pub fn generate_csr_with_extensions(
             "CSR organizations must be non-empty without control characters",
         ));
     }
+    generate_csr_with_subject_der(&der::encode_name(common_name, organizations), extensions)
+}
+
+/// The DER X.509 `Name` of `common_name` (omitted when empty),
+/// `organizations` and the other standard `attributes` exactly as Go
+/// `asn1.Marshal(pkix.Name.ToRDNSequence())` encodes it (one RDN per
+/// attribute grouping its values), e.g. for
+/// [`generate_csr_with_subject_der`]; a certificate signed from such a
+/// request with [`crate::LeafCertSpec::from_request`] carries these bytes.
+#[must_use]
+pub fn encode_subject_name(
+    common_name: &str,
+    organizations: &[String],
+    attributes: &SubjectAttributes,
+) -> Vec<u8> {
+    der::encode_name_go(common_name, organizations, attributes)
+}
+
+/// Generates an ECDSA P-256 key and a PKCS#10 request whose subject is the
+/// DER `Name` `subject_der` taken as given (e.g. [`encode_subject_name`],
+/// also without a `CN`), additionally requesting the DER `Extension`s in
+/// `extensions`.
+///
+/// # Errors
+/// A `ring` failure.
+pub fn generate_csr_with_subject_der(
+    subject_der: &[u8],
+    extensions: &[Vec<u8>],
+) -> AuthResult<GeneratedCsr> {
     let rng = SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
         .map_err(|_err| AuthError::crypto("failed to generate P-256 keypair"))?;
@@ -213,7 +270,7 @@ pub fn generate_csr_with_extensions(
     // CertificationRequestInfo ::= SEQUENCE { version 0, subject, spki, [0] attributes }
     let mut cri_body = Vec::with_capacity(256);
     cri_body.extend_from_slice(&der::encode_integer_unsigned(&[0]));
-    cri_body.extend_from_slice(&der::encode_name(common_name, organizations));
+    cri_body.extend_from_slice(subject_der);
     cri_body.extend_from_slice(&der::encode_ec_p256_spki(&public_key)?);
     let attributes = if extensions.is_empty() {
         Vec::new()
@@ -411,18 +468,24 @@ pub fn generate_node_client_csr(node_name: &str) -> AuthResult<GeneratedCsr> {
 /// [`generate_csr_with_extensions`].
 #[must_use]
 pub fn subject_alt_name_extension(dns_names: &[String], ip_addresses: &[IpAddr]) -> Vec<u8> {
-    let mut names = Vec::new();
-    for dns in dns_names {
-        names.extend_from_slice(&der::encode_tlv(der::TAG_CTX_IMPLICIT_2, dns.as_bytes()));
-    }
-    for ip in ip_addresses {
-        let octets = match ip {
-            IpAddr::V4(v4) => v4.octets().to_vec(),
-            IpAddr::V6(v6) => v6.octets().to_vec(),
-        };
-        names.extend_from_slice(&der::encode_tlv(der::TAG_CTX_IMPLICIT_7, &octets));
-    }
-    der::encode_extension(OID_SUBJECT_ALT_NAME, false, &der::encode_sequence(&names))
+    subject_alt_name_extension_all(dns_names, &[], ip_addresses, &[])
+}
+
+/// [`subject_alt_name_extension`] also carrying `email_addresses` as
+/// `rfc822Name` and `uris` as `uniformResourceIdentifier`, in Go
+/// `marshalSANs` order (DNS, e-mail, IP, URI).
+#[must_use]
+pub fn subject_alt_name_extension_all(
+    dns_names: &[String],
+    email_addresses: &[String],
+    ip_addresses: &[IpAddr],
+    uris: &[String],
+) -> Vec<u8> {
+    der::encode_extension(
+        OID_SUBJECT_ALT_NAME,
+        false,
+        &der::encode_san_value(dns_names, email_addresses, ip_addresses, uris),
+    )
 }
 
 /// Generates an ECDSA P-256 key and a kubelet **serving** PKCS#10 request
@@ -500,14 +563,19 @@ pub fn parse_csr_pem_first(pem: &[u8]) -> AuthResult<ParsedCsr> {
 pub fn parse_csr_der(der_bytes: &[u8]) -> AuthResult<ParsedCsr> {
     let mut env = parse_pkcs10_envelope(der_bytes)?;
     verify_envelope_signature(&mut env)?;
-    let (subject_cn, subject_orgs) = parse_subject(env.subject)?;
+    let mut subject_attributes = SubjectAttributes::default();
+    let (subject_cn, subject_orgs) =
+        parse_subject_fields(env.subject, false, &mut subject_attributes)?;
     let mut parsed = ParsedCsr {
         subject_cn,
         subject_orgs,
+        subject_attributes,
         public_key: env.public_key.to_vec(),
         spki_der: env.spki_raw.to_vec(),
         dns_names: Vec::new(),
         ip_addresses: Vec::new(),
+        email_addresses: Vec::new(),
+        uris: Vec::new(),
         has_other_sans: false,
         requests_ca: false,
     };
@@ -639,7 +707,8 @@ pub fn parse_csr_subject_pem(pem: &[u8]) -> AuthResult<CsrSubject> {
 /// [`AuthError`] when the DER structure or subject RDNs are malformed.
 pub fn parse_csr_subject_der(der_bytes: &[u8]) -> AuthResult<CsrSubject> {
     let env = parse_pkcs10_envelope(der_bytes)?;
-    let (common_name, organizations) = parse_subject_fields(env.subject, true)?;
+    let (common_name, organizations) =
+        parse_subject_fields(env.subject, true, &mut SubjectAttributes::default())?;
     Ok(CsrSubject {
         common_name,
         organizations,
@@ -888,12 +957,19 @@ fn unsupported_csr_algorithm() -> AuthError {
 }
 
 fn parse_subject(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>)> {
-    parse_subject_fields(body, false)
+    parse_subject_fields(body, false, &mut SubjectAttributes::default())
 }
 
+/// `(CN, O values)` of a request subject `Name` body; the other standard
+/// attributes land in `attrs`. Every attribute value, `CN` and `O`
+/// included, is read as Go reads a request's
+/// ([`der::decode_request_value`]): string values decoded (`NumericString`
+/// too), valid non-string values skipped (a non-string `CN` is no `CN`),
+/// and a value Go refuses fails the whole request.
 fn parse_subject_fields(
     body: &[u8],
     allow_multiple_cn: bool,
+    attrs: &mut SubjectAttributes,
 ) -> AuthResult<(Option<String>, Vec<String>)> {
     let mut r = DerReader::new(body);
     let mut cn = None;
@@ -905,10 +981,15 @@ fn parse_subject_fields(
             let atv = sr.expect_tag(TAG_SEQUENCE)?;
             let mut ar = DerReader::new(atv);
             let oid = ar.expect_tag(TAG_OID)?;
+            // Go `parseName` (`parser.go:225-233`): every attribute type is a
+            // valid OID, known or not.
+            der::validate_der_oid(oid, "CSR subject attribute type")?;
             let (tag, value) = ar.read_tlv()?;
             ar.ensure_empty()?;
             if oid == OID_COMMON_NAME || oid == OID_ORGANIZATION {
-                let text = der::decode_directory_string_pub(tag, value)?;
+                let Some(text) = der::decode_request_value(tag, value)? else {
+                    continue;
+                };
                 if oid == OID_COMMON_NAME {
                     if !allow_multiple_cn && cn.is_some() {
                         return Err(AuthError::invalid_certificate(
@@ -919,6 +1000,8 @@ fn parse_subject_fields(
                 } else {
                     orgs.push(text);
                 }
+            } else {
+                der::collect_request_attribute(oid, tag, value, attrs)?;
             }
         }
     }
@@ -939,8 +1022,15 @@ fn parse_attributes(body: &[u8], out: &mut ParsedCsr) -> AuthResult<()> {
         while !er.is_empty() {
             let (ext_oid, value) = parse_csr_extension(er.expect_tag(TAG_SEQUENCE)?)?;
             if ext_oid == OID_SUBJECT_ALT_NAME {
-                out.has_other_sans |=
-                    der::parse_san_pub(value, &mut out.dns_names, &mut out.ip_addresses)?;
+                out.has_other_sans |= der::parse_san_names_pub(
+                    value,
+                    &mut der::SanNames {
+                        dns_names: &mut out.dns_names,
+                        ip_addresses: &mut out.ip_addresses,
+                        email_addresses: &mut out.email_addresses,
+                        uris: &mut out.uris,
+                    },
+                )?;
             } else if ext_oid == OID_BASIC_CONSTRAINTS {
                 out.requests_ca |= basic_constraints_is_ca(value)?;
             }

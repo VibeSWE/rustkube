@@ -10,8 +10,9 @@ use rk_api_meta::Time;
 use rk_authn::csr::usages;
 use rk_authn::{
     CaBootstrapConfig, ClusterCa, EXTRA_CLIENT_CERT_PUBKEY_SHA256, EXTRA_CLIENT_CERT_SHA256,
-    KeyUsageBits, LeafCertSpec, SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SystemClock, decode_pem_all,
-    generate_node_client_csr, parse_certificate, public_key_sha256_hex, sha256_hex,
+    FixedClock, KeyUsageBits, LeafCertSpec, SIGNER_KUBE_APISERVER_CLIENT,
+    SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SystemClock, decode_pem_all, generate_node_client_csr,
+    parse_certificate, public_key_sha256_hex, sha256_hex,
 };
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
@@ -21,8 +22,9 @@ use rk_client_api::{
 use rk_controller_manager::csr::{
     CLAIM_NAMESPACE, CertFingerprint, ClaimIssuer, CsrControllerConfig, CsrObj, ExtendOutcome,
     IssuedRecord, MAX_CLAIM_FINGERPRINTS, NodeClaim, PinError, PinRequest,
-    REASON_NODE_IDENTITY_CLAIMED, SignOutcome, claim_name, extend_claim, is_approved,
-    pin_installed_certificate, reconcile_csr_at, request_sha256, sign_request,
+    REASON_NODE_IDENTITY_CLAIMED, ReconcileOutcome, SignOutcome, claim_name, extend_claim,
+    is_approved, pin_installed_certificate, reconcile_csr_at, reconcile_csr_outcome_at,
+    request_sha256, sign_request,
 };
 
 use super::*;
@@ -1635,15 +1637,25 @@ async fn fetch_csr(server: &FakeServer, name: &str) -> CertificateSigningRequest
 /// `kubectl certificate approve <name>`: an `Approved` condition through
 /// the `approval` subresource.
 async fn operator_approve(server: &FakeServer, name: &str, now: i64) {
+    operator_decide(server, name, "Approved", now).await;
+}
+
+/// `kubectl certificate approve|deny <name>`: a `decision` (`Approved` or
+/// `Denied`) condition through the `approval` subresource.
+async fn operator_decide(server: &FakeServer, name: &str, decision: &str, now: i64) {
     let mut csr = Kube(fetch_csr(server, name).await);
     csr.0
         .status
         .conditions
         .push(CertificateSigningRequestCondition {
-            type_: "Approved".to_owned(),
+            type_: decision.to_owned(),
             status: "True".to_owned(),
-            reason: "KubectlApprove".to_owned(),
-            message: "This CSR was approved by kubectl certificate approve.".to_owned(),
+            reason: if decision == "Approved" {
+                "KubectlApprove".to_owned()
+            } else {
+                "KubectlDeny".to_owned()
+            },
+            message: format!("This CSR was {decision} by kubectl certificate approve|deny."),
             last_update_time: Time::from_unix_seconds(now),
             last_transition_time: Time::from_unix_seconds(now),
         });
@@ -1736,4 +1748,387 @@ async fn serving_requests_stay_pending_until_an_operator_approves_them() {
         failed.status
     );
     assert!(failed.status.certificate.is_none(), "never signed");
+}
+
+/// Creates `name`: an ordinary `kubernetes.io/kube-apiserver-client`
+/// request for `CN=user`, submitted by an administrator.
+async fn submit_client_request(server: &FakeServer, name: &str, user: &str) {
+    let g = rk_authn::generate_csr(user, &[]).unwrap();
+    submit_request_pem(server, name, g.csr_pem.into_bytes()).await;
+}
+
+/// Stores an unapproved `kube-apiserver-client` request with PEM `request`.
+async fn submit_request_pem(server: &FakeServer, name: &str, request: Vec<u8>) {
+    let mut csr = CertificateSigningRequest::default();
+    csr.metadata.name = name.to_owned();
+    csr.spec = CertificateSigningRequestSpec {
+        request: Some(request),
+        signer_name: SIGNER_KUBE_APISERVER_CLIENT.to_owned(),
+        usages: vec![
+            usages::DIGITAL_SIGNATURE.to_owned(),
+            usages::CLIENT_AUTH.to_owned(),
+        ],
+        username: "admin".to_owned(),
+        groups: vec!["system:authenticated".to_owned()],
+        expiration_seconds: Some(3600),
+        ..CertificateSigningRequestSpec::default()
+    };
+    server
+        .create_typed(
+            &RequestContext::default(),
+            &Kube(csr),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+/// RC16FB-01-D: a signing error that is not the request's fault (the CA is
+/// not yet valid at the controller's clock) leaves an approved
+/// `kube-apiserver-client` request untouched and NOT done (the controller's
+/// pending queue retries it, upstream requeues), and the next attempt with
+/// a working CA issues it. RC16FB-01-E: an operator-denied request is never
+/// signed, also through later successful reconciliations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rc17_client_signer_retries_transient_errors_and_never_signs_denied() {
+    let server = FakeServer::new();
+    let ctx = RequestContext::default();
+    let cfg = CsrControllerConfig::default();
+    let now = unix_now();
+    let not_yet_valid =
+        ClusterCa::generate(&CaBootstrapConfig::default(), &FixedClock::new(now + 7200)).unwrap();
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    submit_client_request(&server, "c-ok", "rc17-alice").await;
+    submit_client_request(&server, "c-denied", "rc17-mallory").await;
+    operator_decide(&server, "c-denied", "Denied", now).await;
+
+    // Never auto-approved.
+    assert!(Box::pin(reconcile_csr_at(&server, &ctx, &ca, &cfg, "c-ok", now)).await);
+    let pending = fetch_csr(&server, "c-ok").await;
+    assert!(pending.status.conditions.is_empty(), "{:?}", pending.status);
+    assert!(pending.status.certificate.is_none());
+
+    operator_approve(&server, "c-ok", now).await;
+    assert_eq!(
+        Box::pin(reconcile_csr_outcome_at(
+            &server,
+            &ctx,
+            &not_yet_valid,
+            &cfg,
+            "c-ok",
+            now
+        ))
+        .await,
+        ReconcileOutcome::SigningRetry,
+        "a transient signing error must leave the request queued for a backed-off retry"
+    );
+    let retried = fetch_csr(&server, "c-ok").await;
+    assert!(
+        retried
+            .status
+            .conditions
+            .iter()
+            .all(|c| c.type_ != "Failed"),
+        "a transient signing error must not store a terminal Failed: {:?}",
+        retried.status
+    );
+    assert!(retried.status.certificate.is_none());
+
+    assert!(Box::pin(reconcile_csr_at(&server, &ctx, &ca, &cfg, "c-ok", now)).await);
+    let issued = fetch_csr(&server, "c-ok").await;
+    assert!(
+        issued.status.conditions.iter().all(|c| c.type_ != "Failed"),
+        "{:?}",
+        issued.status
+    );
+    let pem = String::from_utf8(issued.status.certificate.expect("issued on retry")).unwrap();
+    let leaf = parse_certificate(&decode_pem_all(&pem, "CERTIFICATE").unwrap().remove(0)).unwrap();
+    assert_eq!(leaf.subject_cn.as_deref(), Some("rc17-alice"));
+
+    for signer_ca in [&not_yet_valid, &ca, &ca] {
+        assert!(
+            Box::pin(reconcile_csr_at(
+                &server, &ctx, signer_ca, &cfg, "c-denied", now
+            ))
+            .await
+        );
+        let denied = fetch_csr(&server, "c-denied").await;
+        assert!(
+            denied.status.certificate.is_none(),
+            "a denied request is never signed"
+        );
+        assert_eq!(
+            denied
+                .status
+                .conditions
+                .iter()
+                .map(|c| c.type_.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Denied"]
+        );
+    }
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    let nibbles: Vec<u8> = s
+        .chars()
+        .map(|c| u8::try_from(c.to_digit(16).unwrap()).unwrap())
+        .collect();
+    nibbles
+        .chunks_exact(2)
+        .map(|p| (p[0] << 4) | p[1])
+        .collect()
+}
+
+/// Attribute type OID contents Go refuses: a non-minimal component
+/// (`06 04 55 80 04 0a`) and a truncated one (`06 02 55 84`).
+const NON_MINIMAL_OID: &[u8] = &[0x55, 0x80, 0x04, 0x0a];
+const TRUNCATED_OID: &[u8] = &[0x55, 0x84];
+
+/// An `O` value Go 1.26 accepts and drops: a valid high-tag-number
+/// identifier (`1f 81 00`, tag 128) around `abc`.
+const HIGH_TAG_ORG: &[u8] = &[0x1f, 0x81, 0x00, 0x03, b'a', b'b', b'c'];
+
+/// `CN=alice` as Go issues it (`PrintableString`).
+const CN_ALICE_NAME_DER: &str = "3010310e300c06035504031305616c696365";
+
+/// Raw DER `tag length body` (short lengths only).
+fn raw_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag, u8::try_from(body.len()).unwrap()];
+    out.extend_from_slice(body);
+    out
+}
+
+/// A request subject of single-valued RDNs `(oid, tag, value)`, raw DER
+/// (short lengths only).
+fn raw_subject(atvs: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+    let elements: Vec<(&[u8], Vec<u8>)> = atvs
+        .iter()
+        .map(|(oid, tag, value)| (*oid, raw_tlv(*tag, value)))
+        .collect();
+    raw_subject_elements(&elements)
+}
+
+/// A request subject of single-valued RDNs `(attribute type OID contents,
+/// whole value element)`, raw DER: the element may use any identifier
+/// form (a high-tag-number one included).
+fn raw_subject_elements(atvs: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+    let mut rdns = Vec::new();
+    for (oid, element) in atvs {
+        let mut atv = raw_tlv(0x06, oid);
+        atv.extend_from_slice(element);
+        rdns.extend_from_slice(&raw_tlv(0x31, &raw_tlv(0x30, &atv)));
+    }
+    raw_tlv(0x30, &rdns)
+}
+
+const CN: &[u8] = &[0x55, 0x04, 0x03];
+const O: &[u8] = &[0x55, 0x04, 0x0a];
+const OU: &[u8] = &[0x55, 0x04, 0x0b];
+const POSTAL_CODE: &[u8] = &[0x55, 0x04, 0x11];
+
+/// RC16FB-01-I, approved replay: stored, approved requests an earlier
+/// release accepted whose subject carries a value Go refuses (a
+/// `NumericString` postal code `78a01`, a `PrintableString` OU `a@b`, a
+/// non-minimal or truncated attribute type OID; each beside an ordinary
+/// `CN`, as recorded from Go 1.26.11) are never signed: each attempt is a
+/// retryable parse error (upstream `signer.go:168-171` requeues it) that
+/// writes nothing, so the request stays readable, approved, without a
+/// certificate or a `Failed` condition. A request whose `CN`, `O` and
+/// postal code are valid `NumericString`s signs with them, and one with a
+/// high-tag-number `O` beside `CN=alice` signs as Go does: the `O` dropped,
+/// the subject exactly `CN=alice`, no group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rc17_client_signer_never_signs_stored_requests_go_refuses() {
+    let server = FakeServer::new();
+    let ctx = RequestContext::default();
+    let cfg = CsrControllerConfig::default();
+    let now = unix_now();
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    let malformed = [
+        (
+            "c-bad-postal",
+            raw_subject(&[(CN, 0x0c, b"alice"), (POSTAL_CODE, 0x12, b"78a01")]),
+        ),
+        (
+            "c-bad-ou",
+            raw_subject(&[(CN, 0x0c, b"alice"), (OU, 0x13, b"a@b")]),
+        ),
+        // Go refuses an invalid attribute type OID.
+        (
+            "c-bad-type",
+            raw_subject_elements(&[
+                (CN, raw_tlv(0x0c, b"alice")),
+                (NON_MINIMAL_OID, raw_tlv(0x0c, b"a")),
+            ]),
+        ),
+        (
+            "c-trunc-type",
+            raw_subject_elements(&[
+                (CN, raw_tlv(0x0c, b"alice")),
+                (TRUNCATED_OID, raw_tlv(0x0c, b"a")),
+            ]),
+        ),
+    ];
+    for (name, subject) in &malformed {
+        let g = rk_authn::generate_csr_with_subject_der(subject, &[]).unwrap();
+        assert!(rk_authn::verify_pkcs10_pem(g.csr_pem.as_bytes()).is_err());
+        submit_request_pem(&server, name, g.csr_pem.into_bytes()).await;
+        operator_approve(&server, name, now).await;
+        let stored = fetch_csr(&server, name).await;
+        for attempt in 0..2 {
+            assert_eq!(
+                Box::pin(reconcile_csr_outcome_at(
+                    &server, &ctx, &ca, &cfg, name, now
+                ))
+                .await,
+                ReconcileOutcome::SigningRetry,
+                "{name} attempt {attempt}"
+            );
+            let after = fetch_csr(&server, name).await;
+            assert!(
+                after.status.certificate.is_none(),
+                "{name}: {:?}",
+                after.status
+            );
+            assert_eq!(
+                after.metadata.resource_version,
+                stored.metadata.resource_version
+            );
+            assert!(is_approved(&after), "{name}");
+            assert!(
+                after.status.conditions.iter().all(|c| c.type_ != "Failed"),
+                "{name}: {:?}",
+                after.status
+            );
+        }
+    }
+
+    let numeric = raw_subject(&[
+        (CN, 0x12, b"123"),
+        (O, 0x12, b"42"),
+        (POSTAL_CODE, 0x12, b"78701"),
+    ]);
+    let g = rk_authn::generate_csr_with_subject_der(&numeric, &[]).unwrap();
+    rk_authn::verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap();
+    submit_request_pem(&server, "c-numeric", g.csr_pem.into_bytes()).await;
+    operator_approve(&server, "c-numeric", now).await;
+    assert_eq!(
+        Box::pin(reconcile_csr_outcome_at(
+            &server,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-numeric",
+            now
+        ))
+        .await,
+        ReconcileOutcome::Done
+    );
+    let issued = fetch_csr(&server, "c-numeric").await;
+    let pem = String::from_utf8(issued.status.certificate.expect("issued")).unwrap();
+    let leaf = parse_certificate(&decode_pem_all(&pem, "CERTIFICATE").unwrap().remove(0)).unwrap();
+    assert_eq!(leaf.subject_cn.as_deref(), Some("123"));
+    assert_eq!(leaf.subject_orgs, ["42"]);
+
+    let high_tag =
+        raw_subject_elements(&[(CN, raw_tlv(0x0c, b"alice")), (O, HIGH_TAG_ORG.to_vec())]);
+    let g = rk_authn::generate_csr_with_subject_der(&high_tag, &[]).unwrap();
+    rk_authn::verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap();
+    submit_request_pem(&server, "c-high-tag", g.csr_pem.into_bytes()).await;
+    operator_approve(&server, "c-high-tag", now).await;
+    assert_eq!(
+        Box::pin(reconcile_csr_outcome_at(
+            &server,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-high-tag",
+            now
+        ))
+        .await,
+        ReconcileOutcome::Done
+    );
+    let issued = fetch_csr(&server, "c-high-tag").await;
+    let pem = String::from_utf8(issued.status.certificate.expect("issued")).unwrap();
+    let leaf = parse_certificate(&decode_pem_all(&pem, "CERTIFICATE").unwrap().remove(0)).unwrap();
+    assert_eq!(leaf.subject_der, unhex(CN_ALICE_NAME_DER));
+    assert!(leaf.subject_orgs.is_empty());
+}
+
+/// RC16FB-01-I: an approved request an earlier release accepted and stored
+/// (subject `CN=alice`, `postalCode` as `NumericString`, `serialNumber` as
+/// `INTEGER`, raw bytes) still signs after the upgrade, with the subject Go
+/// re-encodes. RC16FB-01-J: while the CA's `notAfter` is the controller's
+/// second (or past), the attempt is a retryable signing error that writes
+/// nothing; the retry with a valid CA issues the certificate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rc17_client_signer_retries_ca_expiry_and_signs_earlier_release_subjects() {
+    let server = FakeServer::new();
+    let ctx = RequestContext::default();
+    let cfg = CsrControllerConfig::default();
+    let now = unix_now();
+    let expiring = ClusterCa::generate(
+        &CaBootstrapConfig {
+            validity_secs: 3600,
+            ..CaBootstrapConfig::default()
+        },
+        &FixedClock::new(now - 3600),
+    )
+    .unwrap();
+    assert_eq!(expiring.not_after_unix(), now);
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    let raw = unhex(
+        "303a310e300c06035504031305616c696365310e300c060355041112053738373031310a3008060355\
+         0405020107310c300a060355040b0403726177",
+    );
+    let g = rk_authn::generate_csr_with_subject_der(&raw, &[]).unwrap();
+    submit_request_pem(&server, "c-earlier", g.csr_pem.into_bytes()).await;
+    operator_approve(&server, "c-earlier", now).await;
+
+    assert_eq!(
+        Box::pin(reconcile_csr_outcome_at(
+            &server,
+            &ctx,
+            &expiring,
+            &cfg,
+            "c-earlier",
+            now
+        ))
+        .await,
+        ReconcileOutcome::SigningRetry
+    );
+    let pending = fetch_csr(&server, "c-earlier").await;
+    assert!(pending.status.certificate.is_none(), "{:?}", pending.status);
+    assert!(
+        pending
+            .status
+            .conditions
+            .iter()
+            .all(|c| c.type_ != "Failed"),
+        "{:?}",
+        pending.status
+    );
+
+    assert_eq!(
+        Box::pin(reconcile_csr_outcome_at(
+            &server,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-earlier",
+            now
+        ))
+        .await,
+        ReconcileOutcome::Done
+    );
+    let issued = fetch_csr(&server, "c-earlier").await;
+    let pem = String::from_utf8(issued.status.certificate.expect("issued on retry")).unwrap();
+    let leaf = parse_certificate(&decode_pem_all(&pem, "CERTIFICATE").unwrap().remove(0)).unwrap();
+    // Go: `postalCode` re-encoded as a `PrintableString`, the non-string
+    // `serialNumber` and `OU` dropped.
+    assert_eq!(
+        leaf.subject_der,
+        unhex("3020310e300c060355041113053738373031310e300c06035504031305616c696365")
+    );
 }

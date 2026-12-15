@@ -753,10 +753,16 @@ async fn forward_spdy_io_dyn(
         tokio::pin!(spdy_to_backend);
         tokio::pin!(backend_to_spdy);
         let mut spdy_to_backend_done = false;
-        let mut backend_to_spdy_done = false;
         let mut err_out: Option<CopyError> = None;
 
-        while !(spdy_to_backend_done && backend_to_spdy_done) {
+        // Match upstream CRI / containerd `PortForward`: once the backend
+        // finishes writing and shuts down its write side (`backend_to_spdy`
+        // reaches EOF and sends SPDY FIN on `data`), finish the forward so the
+        // `error` stream closes promptly even if the client left its write half
+        // open (e.g. Kubernetes v1.38 WebSocket-tunneled port-forward tests).
+        // Client-initiated half-close (`spdy_to_backend` EOF) still waits for
+        // `backend_to_spdy` to finish sending the reply.
+        loop {
             tokio::select! {
                 res = &mut spdy_to_backend, if !spdy_to_backend_done => {
                     spdy_to_backend_done = true;
@@ -765,12 +771,11 @@ async fn forward_spdy_io_dyn(
                         break;
                     }
                 }
-                res = &mut backend_to_spdy, if !backend_to_spdy_done => {
-                    backend_to_spdy_done = true;
+                res = &mut backend_to_spdy => {
                     if let Err(e) = res {
                         err_out = Some(e);
-                        break;
                     }
+                    break;
                 }
             }
         }
@@ -1985,6 +1990,82 @@ mod tests {
         drop(srv_task.await);
         ok_task.abort();
         rst_task.abort();
+    }
+
+    /// Upstream v1.38 WebSocket-tunneled SPDY port-forward conformance: when the
+    /// pod backend writes its reply and closes the TCP socket while the client
+    /// leaves its `data` write half open, both `data` and `error` streams MUST
+    /// reach clean EOF with zero error bytes instead of timing out.
+    #[tokio::test]
+    async fn spdy_and_ws_tunnel_close_error_stream_on_backend_eof_without_client_fin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = listener.local_addr().unwrap().port();
+        let backend_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    drop(s.write_all(b"banner-reply").await);
+                    drop(s.shutdown().await);
+                });
+            }
+        });
+
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(8080, backend_port);
+        let dialer: Arc<dyn NetnsDialer> = Arc::new(MapDialer(map));
+        let pod = PodRef {
+            namespace: "default".into(),
+            name: "web".into(),
+            uid: None,
+        };
+
+        // Test over WebSocket SPDY tunnel (`tunneling.k8s.io`), the exact v1.38 path.
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let srv_task = tokio::spawn(serve_upgraded_with_shutdown(
+            server_io,
+            PortForwardUpgrade::WsSpdyTunnel {
+                accept: String::new(),
+            },
+            pod,
+            dialer,
+            64 * 1024,
+            stop_rx,
+        ));
+
+        let client_tunnel = WsTunnel::new(client_io, Role::Client, 64 * 1024);
+        let (client, client_conn) =
+            Session::new(client_tunnel, Role::Client, SessionConfig::default());
+        let conn_task = tokio::spawn(client_conn);
+
+        let mut pair = rk_stream::spdy::portforward::open(&client, 8080, "req-eof")
+            .await
+            .unwrap();
+        // Deliberately do NOT close or reset `pair.data` before reading both streams to EOF.
+        let (data_bytes, err_bytes) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut data_out = Vec::new();
+            while let Some(chunk) = pair.data.recv().await.unwrap() {
+                data_out.extend_from_slice(&chunk);
+            }
+            let mut err_out = Vec::new();
+            while let Some(chunk) = pair.error.recv().await.unwrap() {
+                err_out.extend_from_slice(&chunk);
+            }
+            (data_out, err_out)
+        })
+        .await
+        .expect("error stream must close promptly on backend EOF without client FIN");
+        assert_eq!(data_bytes, b"banner-reply");
+        assert!(
+            err_bytes.is_empty(),
+            "unexpected port-forward error stream bytes: {:?}",
+            String::from_utf8_lossy(&err_bytes)
+        );
+
+        client.close();
+        let _sent = stop_tx.send(true);
+        drop(conn_task.await);
+        drop(srv_task.await);
+        backend_task.abort();
     }
 
     #[tokio::test]

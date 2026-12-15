@@ -14,7 +14,7 @@
 //!    zero lost committed K8s objects and clean post-failover writes & Lease takeover.
 
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -33,13 +33,15 @@ use tempfile::TempDir;
 use tokio::net::TcpStream;
 
 mod ha_coredns;
+// RC16FB-01 / RC16FB-03 in the elected controller term.
+mod ha_csr_vap;
 mod ha_seed;
 
 const BIN: &str = env!("CARGO_BIN_EXE_rustkube-server-single");
 
+/// Named-before-bound loopback address (F-188): see [`crate::free_addr_outside_ephemeral`].
 fn free_addr() -> SocketAddr {
-    let l = StdTcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap()
+    crate::free_addr_outside_ephemeral()
 }
 
 fn write_kms_key(dir: &Path, name: &str, bytes: [u8; 32]) -> PathBuf {
@@ -495,9 +497,16 @@ impl HaCluster {
     /// Spawns voter `id` with the cluster's fixed flags, addresses and dirs
     /// (a restart reuses the same `--data-dir`).
     fn spawn_voter(&self, id: u64) -> Child {
+        // F-184: keep each voter's stderr so a non-converging
+        // `wait_ha_ready` can print it.
+        let err = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.path().join(format!("f184-voter-{id}.err")))
+            .unwrap();
         self.voter_command(id, &self.kms_args)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(err))
             .spawn()
             .unwrap()
     }
@@ -1273,31 +1282,83 @@ where
     Fut: core::future::Future<Output = ()>,
 {
     let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(30);
+    // F-184: every poll's (id, role, term, leader,
+    // commit) and the one leader each term has ever been seen with.
+    let mut history: Vec<String> = Vec::new();
+    let mut leader_of_term: BTreeMap<u64, u64> = BTreeMap::new();
     loop {
         let mut ready = 0usize;
         let mut leaders = Vec::new();
         for id in [1u64, 2, 3] {
             let addr = cluster.api_addrs[&id];
-            if let Ok((200, _, _)) =
-                https_call(addr, "GET", "/readyz", &kc.ca_cert_pem, creds, None, None).await
-            {
+            // F-187: a voter that is not ready says why (`/readyz` code and
+            // first body line, or the transport error).
+            let readyz =
+                https_call(addr, "GET", "/readyz", &kc.ca_cert_pem, creds, None, None).await;
+            let is_ready = match &readyz {
+                Ok((200, _, _)) => "ok".to_owned(),
+                Ok((code, _, body)) => format!("{code}:{:?}", body.lines().next().unwrap_or("")),
+                Err(e) => format!("err:{e:?}"),
+            };
+            if matches!(readyz, Ok((200, _, _))) {
                 Box::pin(on_ready(addr)).await;
                 ready += 1;
             }
-            if let Some(st) = raft_status(addr, kc).await {
+            let st = raft_status(addr, kc).await;
+            history.push(match &st {
+                Some(s) => format!(
+                    "F184 t={}ms id={id} ready={is_ready} role={} term={} leader={} commit={} applied={}",
+                    start.elapsed().as_millis(),
+                    s["role"],
+                    s["term"],
+                    s["leader"],
+                    s["commit"],
+                    s["applied"]
+                ),
+                None => format!(
+                    "F184 t={}ms id={id} ready={is_ready} status=none",
+                    start.elapsed().as_millis()
+                ),
+            });
+            if let Some(st) = st {
                 if st["role"] == "leader" {
                     leaders.push(id);
+                    if let Some(term) = st["term"].as_u64() {
+                        let first = *leader_of_term.entry(term).or_insert(id);
+                        assert_eq!(
+                            first,
+                            id,
+                            "F184 SAME-TERM DUAL LEADER: term {term} led by {first} and {id}\n{}",
+                            history.join("\n")
+                        );
+                    }
                 }
             }
         }
         if ready == 3 && leaders.len() == 1 {
             return leaders[0];
         }
-        assert!(
-            Instant::now() < deadline,
-            "3-voter HA cluster did not converge (ready={ready}, leaders={leaders:?})"
-        );
+        if Instant::now() >= deadline {
+            let tails: Vec<String> = [1u64, 2, 3]
+                .iter()
+                .map(|id| {
+                    let log = std::fs::read_to_string(
+                        cluster.root.path().join(format!("f184-voter-{id}.err")),
+                    )
+                    .unwrap_or_default();
+                    let lines: Vec<&str> = log.lines().collect();
+                    let from = lines.len().saturating_sub(60);
+                    format!("----- voter {id} stderr tail\n{}", lines[from..].join("\n"))
+                })
+                .collect();
+            panic!(
+                "3-voter HA cluster did not converge (ready={ready}, leaders={leaders:?})\nF184 leader_of_term={leader_of_term:?}\n{}\n{}",
+                history.join("\n"),
+                tails.join("\n")
+            );
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -1671,7 +1732,7 @@ async fn ha_zero_ttl_event_survives_failover_to_positive_ttl_voter() {
     let make_cfg = |id: u64, event_ttl: Duration| {
         let mut cfg = ServerConfig::for_tests(root.path().join(format!("node-{id}")));
         cfg.node_name = format!("cp-{id}");
-        cfg.bind_addr = free_addr();
+        // F-188: the API listener binds `127.0.0.1:0` (`for_tests`) once; tests read `local_addr()`.
         cfg.metrics_bind_addr = None;
         cfg.disable_agent = true;
         cfg.storage = StorageMode::Durable;

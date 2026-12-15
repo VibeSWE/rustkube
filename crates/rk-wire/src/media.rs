@@ -628,7 +628,7 @@ fn applies(
     f: WireFormat,
     ctx: NegotiationContext,
 ) -> bool {
-    if !governing(header, clauses, f, c, ctx).is_some_and(|g| g.start == c.start) {
+    if governing(header, clauses, f, c, ctx).is_none_or(|g| g.start != c.start) {
         return false;
     }
     !c.xform

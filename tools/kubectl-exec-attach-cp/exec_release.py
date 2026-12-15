@@ -70,7 +70,7 @@ In `--fake-runtime` the runtime simulates exec / attach (built-in `echo`,
 resize are NOT-VERIFIED there, so the verdict is at best PREFLIGHT-PASS.
 
 Usage:
-  tools/kubectl-exec-attach-cp/exec_release.py --bin-dir target/release [--fake-runtime]
+  tools/kubectl-exec-attach-cp/exec_release.py --bin-dir target/gate [--fake-runtime]
   tools/kubectl-exec-attach-cp/exec_release.py --node-local --bin-dir <dir>   (root)
   tools/kubectl-exec-attach-cp/exec_release.py --self-test
 """

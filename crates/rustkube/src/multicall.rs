@@ -24,6 +24,10 @@
 //! renamed even from `exe`. A launch stage started through `/proc/self/exe`
 //! keeps `exe`, exactly as with the separate binaries: its inner stages are
 //! not launchers.
+//!
+//! The long-lived anchor and rt map this whole executable, so each periodically
+//! releases the clean executable pages it touched (F-096, see
+//! [`rustkube_anchor::trim`]).
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
@@ -207,7 +211,12 @@ pub fn run_role(role: Role, skip: usize, args: Vec<OsString>) -> ExitCode {
         Role::Anchor => {
             let rest: Vec<OsString> = args.into_iter().skip(skip).collect();
             name_process(role);
-            ExitCode::from(rustkube_anchor::cli::main_with_args(rest))
+            // F-096: the long-lived anchor drops the clean pages of this large
+            // executable it touched (rt does the same on its own loop).
+            ExitCode::from(rustkube_anchor::cli::main_with_args_releasing(
+                rest,
+                rustkube_rt::sys::release_clean_exe_pages,
+            ))
         }
         Role::Rt => {
             let rest: Vec<OsString> = args.into_iter().skip(skip).collect();

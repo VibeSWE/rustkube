@@ -206,7 +206,7 @@ fn uncounted_value(u: &UncountedTerminatedPods) -> BadValue {
 /// cleared unless the stored object already uses it) plus
 /// `pod.DropDisabledTemplateFields` on `spec.template`.
 pub fn drop_disabled_fields(spec: &mut JobSpec, old: Option<&JobSpec>) {
-    if !old.is_some_and(|o| o.scheduling.is_some()) {
+    if old.is_none_or(|o| o.scheduling.is_none()) {
         spec.scheduling = None;
     }
     rk_api_core::template::drop_disabled_template_fields(

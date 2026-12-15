@@ -10,6 +10,21 @@ use crate::error::{Error, Result};
 /// Upstream `emptyDir` permissions (`0777`, world-writable for any UID).
 pub const EMPTY_DIR_MODE: u32 = 0o777;
 
+/// Root of a `medium: Memory` `emptyDir`: upstream mounts its tmpfs without
+/// `mode=`, so the root keeps tmpfs's default `1777` (world-writable and
+/// sticky: only a file's owner may remove it).
+pub const EMPTY_DIR_TMPFS_MODE: u32 = 0o1777;
+
+/// The root mode of an `emptyDir` on `medium` ([`EMPTY_DIR_MODE`] on disk,
+/// [`EMPTY_DIR_TMPFS_MODE`] on tmpfs).
+#[must_use]
+pub const fn empty_dir_mode(medium: EmptyDirMedium) -> u32 {
+    match medium {
+        EmptyDirMedium::Disk => EMPTY_DIR_MODE,
+        EmptyDirMedium::Memory { .. } => EMPTY_DIR_TMPFS_MODE,
+    }
+}
+
 /// `emptyDir.medium`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum EmptyDirMedium {
@@ -31,6 +46,8 @@ pub enum EmptyDirMedium {
 pub struct EmptyDirVolume {
     dir: OwnedFd,
     mount: Option<TmpfsMount>,
+    /// An existing tmpfs was adopted rather than mounted by this call.
+    adopted: bool,
 }
 
 impl EmptyDirVolume {
@@ -44,6 +61,14 @@ impl EmptyDirVolume {
     #[must_use]
     pub fn is_memory_backed(&self) -> bool {
         self.mount.is_some()
+    }
+
+    /// Whether an existing tmpfs was adopted (a retry or a kubelet restart)
+    /// instead of mounted by this call: its contents and root mode are the
+    /// ones left there. Always `false` for a disk volume.
+    #[must_use]
+    pub fn adopted(&self) -> bool {
+        self.adopted
     }
 
     /// Whether the tmpfs was mounted with `noswap`.
@@ -136,7 +161,11 @@ fn setup_volume_dir_with(
     let dir = open_dir(parent, name)?;
     let EmptyDirMedium::Memory { size_limit_bytes } = medium else {
         fs::fchmod(&dir, Mode::from_raw_mode(mode)).map_err(Error::sys("fchmod"))?;
-        return Ok(EmptyDirVolume { dir, mount: None });
+        return Ok(EmptyDirVolume {
+            dir,
+            mount: None,
+            adopted: false,
+        });
     };
     let opts = TmpfsOptions {
         size_bytes: size_limit_bytes.filter(|&n| n > 0),
@@ -151,6 +180,7 @@ fn setup_volume_dir_with(
         return Ok(EmptyDirVolume {
             dir,
             mount: Some(existing),
+            adopted: true,
         });
     }
     fs::fchmod(&dir, Mode::from_raw_mode(mode)).map_err(Error::sys("fchmod"))?;
@@ -167,10 +197,12 @@ fn setup_volume_dir_with(
     Ok(EmptyDirVolume {
         dir,
         mount: Some(mount),
+        adopted: false,
     })
 }
 
-/// Sets up an `emptyDir` volume (`0777`).
+/// Sets up an `emptyDir` volume ([`empty_dir_mode`]: `0777` on disk, `1777`
+/// on tmpfs). An existing tmpfs is adopted with whatever root mode it has.
 ///
 /// # Errors
 /// As [`setup_volume_dir`].
@@ -179,7 +211,7 @@ pub fn setup_empty_dir(
     name: &str,
     medium: EmptyDirMedium,
 ) -> Result<EmptyDirVolume> {
-    setup_volume_dir(parent, name, medium, EMPTY_DIR_MODE)
+    setup_volume_dir(parent, name, medium, empty_dir_mode(medium))
 }
 
 /// Sets up the memory-backed directory for a Secret / bound-token /

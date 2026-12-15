@@ -498,6 +498,11 @@ pub struct LinuxContainerSecurityContext {
     pub readonly_rootfs: bool,
     #[prost(int64, repeated, tag = "8")]
     pub supplemental_groups: Vec<i64>,
+    /// Deprecated `AppArmor` profile string (`runtime/default`,
+    /// `unconfined`, `localhost/<name>`; empty = none), still sent next to
+    /// [`Self::apparmor`] for runtimes that predate field 16, as upstream.
+    #[prost(string, tag = "9")]
+    pub apparmor_profile: String,
     #[prost(bool, tag = "11")]
     pub no_new_privs: bool,
     #[prost(message, optional, tag = "12")]
@@ -509,6 +514,32 @@ pub struct LinuxContainerSecurityContext {
     /// Paths mounted read-only inside the container.
     #[prost(string, repeated, tag = "14")]
     pub readonly_paths: Vec<String>,
+    /// `AppArmor` profile (`None` = the runtime's default).
+    #[prost(message, optional, tag = "16")]
+    pub apparmor: Option<SecurityProfile>,
+}
+
+/// CRI `SecurityProfile` (seccomp / `AppArmor`).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SecurityProfile {
+    /// [`ProfileType`].
+    #[prost(enumeration = "ProfileType", tag = "1")]
+    pub profile_type: i32,
+    /// Profile name for [`ProfileType::Localhost`].
+    #[prost(string, tag = "2")]
+    pub localhost_ref: String,
+}
+
+/// CRI `SecurityProfile.ProfileType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum ProfileType {
+    /// `RuntimeDefault`.
+    RuntimeDefault = 0,
+    /// `Unconfined`.
+    Unconfined = 1,
+    /// `Localhost`.
+    Localhost = 2,
 }
 
 /// `LinuxContainerConfig`.
@@ -1191,6 +1222,20 @@ mod tests {
             round_trip(&sc),
             [0x6a, 0x02, b'/', b'm', 0x72, 0x02, b'/', b'r']
         );
+        // F-286: deprecated `apparmor_profile` = 9 (string), then
+        // `apparmor` = 16 (len): profile_type = 1, localhost_ref = 2.
+        let aa = LinuxContainerSecurityContext {
+            apparmor_profile: "localhost/p".to_owned(),
+            apparmor: Some(SecurityProfile {
+                profile_type: ProfileType::Localhost as i32,
+                localhost_ref: "p".to_owned(),
+            }),
+            ..LinuxContainerSecurityContext::default()
+        };
+        let mut want = vec![0x4a, 0x0b];
+        want.extend_from_slice(b"localhost/p");
+        want.extend_from_slice(&[0x82, 0x01, 0x05, 0x08, 0x02, 0x12, 0x01, b'p']);
+        assert_eq!(round_trip(&aa), want);
         let st = ContainerStatus {
             mounts: vec![Mount {
                 host_path: "/h".to_owned(),

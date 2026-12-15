@@ -66,8 +66,54 @@ pub const REMAINING_COUNT_BUDGET: usize = 4096;
 pub const DEFAULT_EVENT_TTL: Duration = Duration::from_secs(3600);
 /// Default Event TTL in seconds.
 pub const DEFAULT_EVENT_TTL_SECS: u32 = 3600;
-/// Bounded `GuaranteedUpdate` retries for unconditional writes.
+/// Retry limit for operations such as reads racing compaction.
 pub(crate) const MAX_RETRIES: usize = 16;
+/// How long a PATCH, PUT or DELETE keeps re-reading after lost write races
+/// (F-297, F-308). Upstream
+/// `etcd3/store.go` `GuaranteedUpdate` retries every lost CAS with no
+/// count limit; only the request deadline ends it (`--request-timeout`,
+/// default `1m`, then `504` from `endpoints/handlers/finisher/finisher.go:146`).
+pub(crate) const PATCH_RETRY_DEADLINE: Duration = Duration::from_secs(60);
+/// Backstop on write re-read rounds, so a store that reports a lost race
+/// on every write still ends long before [`PATCH_RETRY_DEADLINE`].
+pub(crate) const PATCH_MAX_ROUNDS: usize = 1024;
+
+/// The re-read budget of one PATCH (JSON, merge, strategic merge and
+/// server-side apply), PUT or DELETE, main resource and `/scale`, built-in
+/// and custom resources (F-308: PUT and DELETE used to stop after 16).
+/// When a patch WITHOUT a resourceVersion precondition loses
+/// the write race, the caller re-reads the latest object and re-applies the
+/// patch to it (admission and webhooks run again on the result). It stops
+/// only at the deadline or the backstop, then answers upstream's `504`.
+/// A patch that carries a resourceVersion still gets its `409` on the
+/// first mismatch: callers never retry a pinned patch.
+pub(crate) struct PatchRetry {
+    started: Instant,
+    rounds: usize,
+}
+
+impl PatchRetry {
+    pub(crate) fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            rounds: 0,
+        }
+    }
+
+    /// `true` when another round may run. A retry first yields, so the
+    /// writer that won the race (or any other contender sharing the
+    /// executor) can make progress.
+    pub(crate) async fn next_round(&mut self) -> bool {
+        if self.rounds > 0 {
+            if self.rounds >= PATCH_MAX_ROUNDS || self.started.elapsed() >= PATCH_RETRY_DEADLINE {
+                return false;
+            }
+            tokio::task::yield_now().await;
+        }
+        self.rounds += 1;
+        true
+    }
+}
 /// `RetryGenerateName` attempts.
 const GENERATE_NAME_ATTEMPTS: usize = 8;
 /// Attempts of a namespaced create whose namespace kept changing between
@@ -182,6 +228,12 @@ pub struct WriteOpts<'a> {
     /// checks (`resourceclaims/binding`, `resourceclaims/driver`) repeat the
     /// verb of the request.
     pub patch: bool,
+    /// An internal write whose whole change its caller fixed (F-251: the
+    /// legacy-token last-used stamp may change one label and nothing else):
+    /// if mutating admission (a built-in plugin or a webhook) changes the
+    /// object, the write is abandoned before validation and commit with
+    /// [`ApiError::admission_changed_exact_write`].
+    pub exact: bool,
 }
 
 impl<'a> WriteOpts<'a> {
@@ -193,6 +245,7 @@ impl<'a> WriteOpts<'a> {
             dry_run,
             tracking: Tracking::Off,
             patch: false,
+            exact: false,
         }
     }
 
@@ -870,6 +923,8 @@ pub struct ApiPipeline<S: KvStore> {
     /// custom resource watch re-lists after overflow) can reach storage
     /// without borrowing `self`.
     pub(crate) store: Arc<S>,
+    /// Shared by this pipeline's live node-filtered Pod watches only.
+    pub(crate) pod_nodes: std::sync::Mutex<Weak<crate::watch::PodNodes>>,
     pub(crate) cfg: PipelineConfig,
     /// Shared so `Table` watches can sample "now" per event.
     pub(crate) clock: Arc<dyn Clock>,
@@ -904,7 +959,7 @@ pub struct ApiPipeline<S: KvStore> {
     /// for kubelet / scheduler field-selector push-down.
     pub(crate) pod_node_index: Arc<PodNodeIndex<S::Watch>>,
     /// Served-API catalog behind discovery and OpenAPI.
-    pub(crate) catalog: crate::catalog::ApiCatalog,
+    pub(crate) catalog: Arc<crate::catalog::ApiCatalog>,
     /// Out-of-tree admission plugins (after the built-in chain).
     pub(crate) admission_plugins: Vec<Arc<dyn crate::admission::AdmissionPlugin>>,
     /// Usernames whose RBAC object writes are restricted to removing
@@ -957,6 +1012,11 @@ pub struct ApiPipeline<S: KvStore> {
     /// Bounded shared watch-frame serialization cache so concurrent watchers
     /// receiving the same event clone [`Bytes`] in O(1) with zero re-encoding.
     pub(crate) watch_cache: Arc<crate::rest::WatchFrameCache>,
+    /// Failure backoff of the legacy-token last-used stamp (F-225).
+    pub(crate) legacy_stamp_backoff: crate::auth::LegacyStampBackoff,
+    /// Audit sink of the server's own writes
+    /// ([`Self::with_internal_write_audit`]).
+    pub(crate) internal_write_audit: Option<Arc<dyn crate::auth::InternalWriteAudit>>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -1160,6 +1220,7 @@ impl<S: KvStore> ApiPipeline<S> {
     pub fn new(store: S) -> Self {
         Self {
             store: Arc::new(store),
+            pod_nodes: std::sync::Mutex::default(),
             cfg: PipelineConfig::default(),
             clock: Arc::new(SystemClock),
             authz: Arc::new(AlwaysAllow),
@@ -1175,7 +1236,7 @@ impl<S: KvStore> ApiPipeline<S> {
             quota_cache: Arc::new(crate::quota::QuotaPresenceCache::new()),
             admission_cache: Arc::new(crate::admission::AdmissionCache::new()),
             pod_node_index: Arc::new(PodNodeIndex::new()),
-            catalog: crate::catalog::ApiCatalog::builtin(),
+            catalog: Arc::new(crate::catalog::ApiCatalog::builtin()),
             admission_plugins: Vec::new(),
             gc_only_rbac_writers: Vec::new(),
             token_issuer: None,
@@ -1192,7 +1253,21 @@ impl<S: KvStore> ApiPipeline<S> {
             flowcontrol: None,
             commit_observer: None,
             watch_cache: Arc::new(crate::rest::WatchFrameCache::new()),
+            legacy_stamp_backoff: crate::auth::LegacyStampBackoff::default(),
+            internal_write_audit: None,
         }
+    }
+
+    /// Reports the writes this server makes on its own behalf (the
+    /// legacy-token last-used stamp, [`Self::mark_legacy_token_used`]) to
+    /// `audit`, as upstream's loopback client would audit them.
+    #[must_use]
+    pub fn with_internal_write_audit(
+        mut self,
+        audit: Arc<dyn crate::auth::InternalWriteAudit>,
+    ) -> Self {
+        self.internal_write_audit = Some(audit);
+        self
     }
 
     /// Reports every committed store mutation of this pipeline (object
@@ -1394,7 +1469,7 @@ impl<S: KvStore> ApiPipeline<S> {
     /// Creates a lightweight view of this pipeline that shares ALL mutable and
     /// cached state (`store`, `catalog`, OpenAPI/discovery caches, `crds`,
     /// `aggregation`, `hooks`, `svc_alloc`, `service_alloc_index`,
-    /// `watch_cache`, `quota_lock`, `rbac_store`, `rbac_sync`, `readiness`,
+    /// `watch_cache`, `quota_locks`, `rbac_store`, `rbac_sync`, `readiness`,
     /// `flowcontrol`, `metrics_api`) while substituting `authz`.
     #[must_use]
     pub fn with_authorizer_override(&self, authz: impl Authorizer + 'static) -> Self {
@@ -1412,6 +1487,7 @@ impl<S: KvStore> ApiPipeline<S> {
             authz,
             rng: SystemRandom::new(),
             readiness: Arc::clone(&self.readiness),
+            pod_nodes: std::sync::Mutex::default(),
             svc_alloc: Arc::clone(&self.svc_alloc),
             service_alloc: self.service_alloc,
             service_alloc_index: Arc::clone(&self.service_alloc_index),
@@ -1420,7 +1496,7 @@ impl<S: KvStore> ApiPipeline<S> {
             quota_cache: Arc::clone(&self.quota_cache),
             admission_cache: Arc::clone(&self.admission_cache),
             pod_node_index: Arc::clone(&self.pod_node_index),
-            catalog: self.catalog.clone(),
+            catalog: Arc::clone(&self.catalog),
             admission_plugins: self.admission_plugins.clone(),
             gc_only_rbac_writers: self.gc_only_rbac_writers.clone(),
             token_issuer: self.token_issuer.clone(),
@@ -1437,9 +1513,27 @@ impl<S: KvStore> ApiPipeline<S> {
             flowcontrol: self.flowcontrol.clone(),
             commit_observer: self.commit_observer,
             watch_cache: Arc::clone(&self.watch_cache),
+            legacy_stamp_backoff: crate::auth::LegacyStampBackoff::default(),
+            internal_write_audit: self.internal_write_audit.clone(),
         }
     }
 
+    /// Shares `other`'s live served-API discovery catalog, dynamic admission
+    /// hook registry (`ValidatingAdmissionPolicy`, `MutatingAdmissionPolicy`,
+    /// `ValidatingWebhookConfiguration`, `MutatingWebhookConfiguration`, plus
+    /// webhook client identity), CRD registry/conversion state, and RBAC
+    /// snapshot sync state so runtime updates installed on `other` take effect
+    /// atomically on this pipeline.
+    #[must_use]
+    pub fn with_shared_runtime(mut self, other: &Self) -> Self {
+        self.catalog = Arc::clone(&other.catalog);
+        self.hooks = Arc::clone(&other.hooks);
+        self.rbac_sync = Arc::clone(&other.rbac_sync);
+        if let Some(crds) = &other.crds {
+            self.crds = Some(Arc::clone(crds));
+        }
+        self
+    }
     /// Advertises `authentication.k8s.io/v1` and `authorization.k8s.io/v1` in
     /// discovery and OpenAPI.
     #[must_use]
@@ -1463,6 +1557,13 @@ impl<S: KvStore> ApiPipeline<S> {
         self.catalog.set_service_account_token(true);
         self.catalog.set_oidc_discovery(oidc_served);
         self
+    }
+
+    /// The ServiceAccount token signer set by [`Self::with_token_issuer`]
+    /// (the tokens controller signs legacy Secret tokens with it).
+    #[must_use]
+    pub fn token_issuer(&self) -> Option<&Arc<rk_authn::ServiceAccountTokenAuthenticator>> {
+        self.token_issuer.as_ref()
     }
 
     /// Configures the full [`rk_authn::AuthenticatorChain`] used by
@@ -2531,12 +2632,24 @@ impl<S: KvStore> ApiPipeline<S> {
         ApiError::validate_storage_key(&key)?;
         let name = obj.meta().name.clone();
         let legacy = ops.def.legacy_key(&ns, &name);
+        // An external `v1beta1.metrics.k8s.io` (metrics-server) replaces the
+        // local built-in one in place (cold; `None` for every other create).
+        let takeover = obj
+            .as_any()
+            .downcast_ref::<crate::kind::types::APIService>()
+            .is_some_and(crate::aggregation::builtin_metrics_takeover);
+        let takeover = if takeover {
+            Box::pin(self.builtin_metrics_local_rev()).await?
+        } else {
+            None
+        };
         if dry_run {
-            if self
-                .fetch_entry_def(ops.def, &ns, &name)
-                .await
-                .map_err(|e| ApiError::store(ops.qr(), &name, &e))?
-                .is_some()
+            if takeover.is_none()
+                && self
+                    .fetch_entry_def(ops.def, &ns, &name)
+                    .await
+                    .map_err(|e| ApiError::store(ops.qr(), &name, &e))?
+                    .is_some()
             {
                 return Err(ApiError::already_exists(ops.qr(), &name).storage_race());
             }
@@ -2564,17 +2677,24 @@ impl<S: KvStore> ApiPipeline<S> {
                 expect: ExpectRev::Absent,
             });
         }
-        match self
-            .write_with_def(
-                ops.def,
-                &name,
-                &key,
-                expect,
-                self.put_op_def(ops.def, value),
-                &side,
-            )
-            .await?
-        {
+        let written = match takeover {
+            None => {
+                self.write_with_def(
+                    ops.def,
+                    &name,
+                    &key,
+                    expect,
+                    self.put_op_def(ops.def, value),
+                    &side,
+                )
+                .await?
+            }
+            Some(rev) => {
+                Box::pin(self.write_builtin_takeover_def(ops.def, &name, &key, rev, &value, &side))
+                    .await?
+            }
+        };
+        match written {
             Some(rev) => {
                 if !plan.ops.is_empty() {
                     self.record_service_plan_committed(plan, rev);
@@ -2617,6 +2737,42 @@ impl<S: KvStore> ApiPipeline<S> {
                 Ok(Err(CreateRetry::Realloc))
             }
         }
+    }
+
+    /// The create of an external `v1beta1.metrics.k8s.io` over the local
+    /// built-in one, read at `rev` ([`crate::aggregation::builtin_metrics_takeover`]):
+    /// replaces it only at the exact revision it was read at. A concurrent
+    /// write re-reads it — still the local built-in (e.g. a status write by
+    /// the aggregation controller): retried at its new revision; gone: a
+    /// plain create; external (another owner won the race): the plain
+    /// create fails and the caller answers `409 AlreadyExists`. `None` when
+    /// no attempt committed.
+    #[cold]
+    #[inline(never)]
+    async fn write_builtin_takeover_def(
+        &self,
+        def: &'static ResourceDef,
+        name: &str,
+        key: &str,
+        rev: Revision,
+        value: &Bytes,
+        side: &[BatchOp],
+    ) -> ApiResult<Option<Revision>> {
+        let mut expect = ExpectRev::Exact(rev);
+        for _ in 0..crate::aggregation::BUILTIN_TAKEOVER_ATTEMPTS {
+            let put = self.put_op_def(def, value.clone());
+            if let Some(done) = self
+                .write_with_def(def, name, key, expect, put, side)
+                .await?
+            {
+                return Ok(Some(done));
+            }
+            expect = match Box::pin(self.builtin_metrics_local_rev()).await? {
+                Some(r) => ExpectRev::Exact(r),
+                None => ExpectRev::Absent,
+            };
+        }
+        Ok(None)
     }
 
     // -----------------------------------------------------------------------
@@ -2841,7 +2997,10 @@ impl<S: KvStore> ApiPipeline<S> {
         let allows_create = matches!(input, UpdateInput::Object(_, _))
             && allows_create_on_update_def(ops.def, mode);
         let mut reallocs = 0;
-        for _ in 0..MAX_RETRIES {
+        // F-308: lost CAS races retry until the request deadline
+        // (`GuaranteedUpdate`), not for a fixed count.
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let found = self
                 .fetch_entry_def(ops.def, ns, name)
                 .await
@@ -3000,7 +3159,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
             }
         }
-        Err(ApiError::conflict_modified(ops.qr(), name))
+        Err(ApiError::patch_retry_timeout())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3339,6 +3498,11 @@ impl<S: KvStore> ApiPipeline<S> {
             plan = self.release_plan(svc).await?;
         }
         if ops.def.has(crate::registry::SUB_SCALE) && mode == UpdateMode::Scale {
+            // Upstream `apps/deployment/storage/storage.go:356` (and RS/STS/RC)
+            // + `registry/generic/registry/store.go:849`: `toScaleUpdateValidation`
+            // projects `Scale` from the updated parent AFTER parent validation,
+            // so validating webhooks see the parent's live `status.selector`
+            // and `status.replicas` even when the client omitted `status`.
             let new_scale = crate::subresource::scale_of_erased(&*new)?;
             self.admit_scale_validate_erased(ops.def, &**old, &new_scale, ns, name, w)
                 .await?;
@@ -3849,7 +4013,9 @@ impl<S: KvStore> ApiPipeline<S> {
             .and_then(|p| p.uid.as_deref())
             .is_none();
         let mut pinned_uid: Option<String> = None;
-        for _ in 0..MAX_RETRIES {
+        // F-308: lost delete races retry until the request deadline.
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let (key, entry) = self
                 .fetch_entry_def(ops.def, ns, name)
                 .await
@@ -3914,7 +4080,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 return Ok(out);
             }
         }
-        Err(ApiError::conflict_modified(ops.qr(), name))
+        Err(ApiError::patch_retry_timeout())
     }
 
     #[cfg(test)]
@@ -4251,7 +4417,14 @@ impl<S: KvStore> ApiPipeline<S> {
         let prefix = ops.def.collection_prefix(ns);
         ApiError::validate_storage_key(&prefix)?;
         let (at, start_from) = self.list_start(p, &prefix).await?;
-        let limit = usize::try_from(p.limit).unwrap_or(0);
+        // Upstream `staging/src/k8s.io/apiserver/pkg/storage/cacher/cacher.go:701-715`:
+        // LIST with `resourceVersion=0` (and no `continue` token) is served from
+        // the watch cache without pagination, ignoring `limit`.
+        let limit = if p.resource_version == "0" && p.continue_token.is_empty() {
+            0
+        } else {
+            usize::try_from(p.limit).unwrap_or(0)
+        };
         let is_continuation = start_from.is_some();
         let mut require_lease = at.is_some() && is_continuation;
         let legacy_prefix = ops.def.legacy_collection_prefix(ns);
@@ -6957,6 +7130,74 @@ mod tests {
         assert_eq!(
             after.mod_rev, rev_before,
             "rejected /scale update must not mutate storage"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_shared_runtime_shares_catalog_hooks_crds_and_rbac_sync() {
+        let store = rk_mvcc_cacher::MvccCacher::new();
+        let primary = ApiPipeline::new(store.clone()).with_crds();
+        let secondary = ApiPipeline::new(store)
+            .with_crds()
+            .with_shared_runtime(&primary);
+        assert!(Arc::ptr_eq(&primary.catalog, &secondary.catalog));
+        assert!(Arc::ptr_eq(&primary.hooks, &secondary.hooks));
+        assert!(Arc::ptr_eq(&primary.rbac_sync, &secondary.rbac_sync));
+        assert!(Arc::ptr_eq(
+            primary.crds.as_ref().unwrap(),
+            secondary.crds.as_ref().unwrap()
+        ));
+
+        // Establishing a CRD through `primary` must immediately appear in
+        // `secondary`'s live discovery catalog (used by namespace/GC controllers).
+        let admin = Identity::new("admin");
+        let crd_json = br#"{
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": "widgets.demo.example.com"},
+            "spec": {
+                "group": "demo.example.com",
+                "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+                "scope": "Namespaced",
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object"}}
+                }]
+            }
+        }"#;
+        let reply = Box::pin(primary.handle(&crate::rest::RestRequest {
+            method: rk_wire::Method::Post,
+            target: "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            accept: "application/json",
+            content_type: "application/json",
+            body: crd_json,
+            identity: &admin,
+            user_agent: "test/1.0",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        }))
+        .await;
+        match reply {
+            crate::rest::RestReply::Response(resp) => {
+                assert_eq!(
+                    resp.code,
+                    201,
+                    "create CRD failed: {}",
+                    String::from_utf8_lossy(&resp.body)
+                );
+            }
+            other => panic!("expected RestReply::Response, got {other:?}"),
+        }
+        assert!(
+            secondary
+                .catalog()
+                .snapshot()
+                .resource("demo.example.com", "v1", "widgets")
+                .is_some(),
+            "secondary pipeline catalog must immediately see established CRD"
         );
     }
 }

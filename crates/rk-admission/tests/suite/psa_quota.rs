@@ -1370,3 +1370,78 @@ fn psa_proc_mount_unmasked_forbidden_under_restricted_with_host_users_false() {
             .is_ok()
     );
 }
+
+// Mutation-testing survivors (cargo-mutants, .github/workflows/mutants.yml).
+
+/// Legacy AppArmor annotations: only empty, `runtime/default` and
+/// `localhost/*` pass baseline (mutant: `v == "runtime/default"` → `!=`,
+/// which let `unconfined` through).
+#[test]
+fn psa_apparmor_annotations_allow_only_safe_profiles() {
+    let with = |value: &str| {
+        let mut p = restricted(|_| {});
+        p.metadata.annotations = Some(BTreeMap::from([(
+            "container.apparmor.security.beta.kubernetes.io/c".to_owned(),
+            value.to_owned(),
+        )]));
+        p
+    };
+    for ok in ["", "runtime/default", "localhost/my-profile"] {
+        for level in [Level::Baseline, Level::Restricted] {
+            assert_eq!(eval(level, LATEST, &with(ok)), "", "{ok:?} {level:?}");
+        }
+    }
+    for bad in ["unconfined", "runtime/defaultx", "localhost"] {
+        let got = eval(Level::Baseline, LATEST, &with(bad));
+        assert!(
+            got.starts_with("forbidden AppArmor profile"),
+            "{bad:?}: {got}"
+        );
+        assert!(got.contains(bad), "{bad:?}: {got}");
+    }
+}
+
+/// restricted: a container-level `RuntimeDefault` / `Localhost` seccomp
+/// profile satisfies the check without a pod-level one (mutant: the
+/// per-container `!ok(t)` guard → true).
+#[test]
+fn psa_restricted_container_level_seccomp_profiles_pass() {
+    for t in [
+        json!({"type": "RuntimeDefault"}),
+        json!({"type": "Localhost", "localhostProfile": "p.json"}),
+    ] {
+        let p = restricted(|s| {
+            s["securityContext"]
+                .as_object_mut()
+                .unwrap()
+                .remove("seccompProfile");
+            s["containers"][0]["securityContext"]["seccompProfile"] = t.clone();
+        });
+        assert_eq!(eval(Level::Restricted, LATEST, &p), "", "{t}");
+    }
+}
+
+/// The TCP keepalive / fin-timeout sysctls are in the baseline safe set
+/// (mutant: that `sysctl_allowed` match arm deleted).
+#[test]
+fn psa_baseline_allows_tcp_keepalive_sysctls() {
+    for name in [
+        "net.ipv4.tcp_keepalive_time",
+        "net.ipv4.tcp_fin_timeout",
+        "net.ipv4.tcp_keepalive_intvl",
+        "net.ipv4.tcp_keepalive_probes",
+    ] {
+        let p = restricted(|s| {
+            s["securityContext"]["sysctls"] = json!([{"name": name, "value": "30"}]);
+        });
+        assert_eq!(eval(Level::Baseline, LATEST, &p), "", "{name}");
+        assert_eq!(eval(Level::Restricted, LATEST, &p), "", "{name}");
+    }
+    let p = restricted(|s| {
+        s["securityContext"]["sysctls"] = json!([{"name": "kernel.msgmax", "value": "1"}]);
+    });
+    assert_eq!(
+        eval(Level::Baseline, LATEST, &p),
+        "forbidden sysctls (kernel.msgmax)"
+    );
+}

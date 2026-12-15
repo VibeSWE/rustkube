@@ -135,6 +135,8 @@ pub const NFT_MSG_GETSET: u16 = 10;
 pub const NFT_MSG_DELSET: u16 = 11;
 /// `NFT_MSG_NEWSETELEM`.
 pub const NFT_MSG_NEWSETELEM: u16 = 12;
+/// `NFT_MSG_GETSETELEM`.
+pub const NFT_MSG_GETSETELEM: u16 = 13;
 /// `NFT_MSG_DELSETELEM`.
 pub const NFT_MSG_DELSETELEM: u16 = 14;
 /// `NFT_MSG_NEWGEN`.
@@ -2393,6 +2395,147 @@ pub fn parse_set_dump_datagram(
         offset = offset.saturating_add(align4(nl_len));
     }
     Ok(false)
+}
+
+/// Encodes an `NFT_MSG_GETSETELEM` (`NLM_F_REQUEST | NLM_F_DUMP`) request listing
+/// the elements of set/map `set` in `(family, table)`.
+pub fn encode_getsetelem_dump_request(
+    family: u8,
+    table: &str,
+    set: &str,
+) -> Result<(Vec<u8>, u32), NftError> {
+    validate_nft_name("table", table)?;
+    validate_nft_name("set", set)?;
+    let seq = next_seq();
+    let mut buf = Vec::with_capacity(96);
+    let start = push_nlmsghdr(
+        &mut buf,
+        nft_msg_type(NFT_MSG_GETSETELEM),
+        NLM_F_REQUEST | NLM_F_DUMP,
+        seq,
+    );
+    push_nfgenmsg(&mut buf, family, 0);
+    push_nla_str(&mut buf, NFTA_SET_ELEM_LIST_TABLE, table)?;
+    push_nla_str(&mut buf, NFTA_SET_ELEM_LIST_SET, set)?;
+    finalize_nlmsg_at(&mut buf, start)?;
+    Ok((buf, seq))
+}
+
+/// Parses one `NFT_MSG_GETSETELEM` dump datagram, appending the raw key bytes
+/// (`NFTA_SET_ELEM_KEY` / `NFTA_DATA_VALUE`) of every element of `expected_set`
+/// in `expected_table` to `out`; `Ok(true)` on `NLMSG_DONE`.
+///
+/// Frame correlation and errors as [`parse_set_dump_datagram`]
+/// (`NLM_F_DUMP_INTR` is `EAGAIN`; foreign `seq`/`pid` frames are skipped).
+pub fn parse_setelem_dump_datagram(
+    buf: &[u8],
+    seq: u32,
+    expected_pid: Option<u32>,
+    expected_table: &str,
+    expected_set: &str,
+    out: &mut Vec<Vec<u8>>,
+) -> Result<bool, NftError> {
+    const CTX: &str = "NFT_MSG_GETSETELEM reply";
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let Some(rest) = buf.get(offset..) else {
+            break;
+        };
+        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, p @ ..]) =
+            rest.first_chunk::<NLMSG_HDRLEN>()
+        else {
+            return Err(NftError::new(
+                NftErrorKind::Protocol,
+                CTX,
+                "truncated nlmsghdr",
+            ));
+        };
+        let nl_len = u32::from_ne_bytes([l0, l1, l2, l3]) as usize;
+        if nl_len < NLMSG_HDRLEN || nl_len > rest.len() {
+            return Err(NftError::new(
+                NftErrorKind::Protocol,
+                CTX,
+                "malformed nlmsg length",
+            ));
+        }
+        let msg_type = u16::from_ne_bytes([t0, t1]);
+        let msg_flags = u16::from_ne_bytes([f0, f1]);
+        if u32::from_ne_bytes([s0, s1, s2, s3]) == seq
+            && expected_pid.is_none_or(|pid| pid == u32::from_ne_bytes(p))
+        {
+            if msg_flags & NLM_F_DUMP_INTR != 0 {
+                return Err(NftError::kernel(
+                    ERRNO_EAGAIN,
+                    CTX,
+                    "netlink dump interrupted (NLM_F_DUMP_INTR)",
+                ));
+            }
+            let payload = rest.get(NLMSG_HDRLEN..nl_len).unwrap_or(&[]);
+            if msg_type == NLMSG_DONE {
+                check_dump_done_status(payload, CTX)?;
+                return Ok(true);
+            }
+            if msg_type == NLMSG_ERROR {
+                let errno = parse_nlmsg_error_code(payload, CTX)?;
+                if errno != 0 {
+                    let pos = errno.saturating_abs();
+                    let io_err = std::io::Error::from_raw_os_error(pos);
+                    return Err(NftError::kernel(
+                        pos,
+                        CTX,
+                        format!("kernel error {errno}: {io_err}"),
+                    ));
+                }
+            } else if msg_type == nft_msg_type(NFT_MSG_NEWSETELEM) {
+                let attrs = payload.get(4..).ok_or_else(|| {
+                    NftError::new(NftErrorKind::Protocol, CTX, "truncated nfgenmsg")
+                })?;
+                parse_setelem_attrs(attrs, expected_table, expected_set, out)?;
+            }
+        }
+        offset = offset.saturating_add(align4(nl_len));
+    }
+    Ok(false)
+}
+
+fn parse_setelem_attrs(
+    attrs: &[u8],
+    expected_table: &str,
+    expected_set: &str,
+    out: &mut Vec<Vec<u8>>,
+) -> Result<(), NftError> {
+    let (mut table, mut set, mut elems) = (None, None, None);
+    for item in nla_iter(attrs) {
+        let (kind, val) = item?;
+        match kind & NLA_TYPE_MASK {
+            NFTA_SET_ELEM_LIST_TABLE => table = Some(val.strip_suffix(&[0]).unwrap_or(val)),
+            NFTA_SET_ELEM_LIST_SET => set = Some(val.strip_suffix(&[0]).unwrap_or(val)),
+            NFTA_SET_ELEM_LIST_ELEMENTS => elems = Some(val),
+            _ => {}
+        }
+    }
+    if table != Some(expected_table.as_bytes()) || set != Some(expected_set.as_bytes()) {
+        return Ok(());
+    }
+    for elem in nla_iter(elems.unwrap_or(&[])) {
+        let (kind, elem) = elem?;
+        if kind & NLA_TYPE_MASK != NFTA_LIST_ELEM {
+            continue;
+        }
+        for attr in nla_iter(elem) {
+            let (kind, key) = attr?;
+            if kind & NLA_TYPE_MASK != NFTA_SET_ELEM_KEY {
+                continue;
+            }
+            for data in nla_iter(key) {
+                let (kind, value) = data?;
+                if kind & NLA_TYPE_MASK == NFTA_DATA_VALUE {
+                    out.push(value.to_vec());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Sequence and port-ID correlation bounds for a committed batch confirmed by a

@@ -692,10 +692,9 @@ mod perf_probe {
     }
 
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // until the owner pins the budget
     fn probe_namespace_label_lookups() {
         let n = measured(work::NS_LABEL_LOOKUPS);
-        const NS_LABEL_LOOKUPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const NS_LABEL_LOOKUPS_BUDGET: usize = 8_080;
         assert!(
             n <= NS_LABEL_LOOKUPS_BUDGET,
             "NS_LABEL_LOOKUPS measured {n}"
@@ -703,26 +702,23 @@ mod perf_probe {
     }
 
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // until the owner pins the budget
     fn probe_selector_evals() {
         let n = measured(work::SELECTOR_EVALS);
-        const SELECTOR_EVALS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const SELECTOR_EVALS_BUDGET: usize = 55_029;
         assert!(n <= SELECTOR_EVALS_BUDGET, "SELECTOR_EVALS measured {n}");
     }
 
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // until the owner pins the budget
     fn probe_included_evals() {
         let n = measured(work::INCLUDED_EVALS);
-        const INCLUDED_EVALS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const INCLUDED_EVALS_BUDGET: usize = 14_400;
         assert!(n <= INCLUDED_EVALS_BUDGET, "INCLUDED_EVALS measured {n}");
     }
 
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // until the owner pins the budget
     fn probe_ipa_score_probes() {
         let n = measured(work::IPA_SCORE_PROBES);
-        const IPA_SCORE_PROBES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const IPA_SCORE_PROBES_BUDGET: usize = 46_461;
         assert!(
             n <= IPA_SCORE_PROBES_BUDGET,
             "IPA_SCORE_PROBES measured {n}"

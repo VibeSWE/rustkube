@@ -2938,7 +2938,7 @@ def run_remote(args: argparse.Namespace) -> int:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="test-kubectl-krew-plugins: release rustkube-server-single stage")
-    ap.add_argument("--bin-dir", default="target/release", help="Directory with the release binaries")
+    ap.add_argument("--bin-dir", default="target/release", help="Directory with the shipped binaries (run-release.sh builds them into target/gate/)")
     ap.add_argument("--node-local", action="store_true", help="Real containers on this node (requires root)")
     ap.add_argument("--ssh-host", default="", help="Run the real-container mode on this SSH host (never hardcoded)")
     ap.add_argument("--ssh-config", default="", help="Optional SSH config file (-F)")

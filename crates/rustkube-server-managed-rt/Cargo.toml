@@ -1,0 +1,24 @@
+[package]
+name = "rustkube-server-managed-rt"
+description = "Tier 3: `--spawn-runtime` lifecycle of `rustkube server` (launch, adopt, detach and stop of its own rustkube-anchor + rustkube-rt pair), split out of rustkube-server-single so it compiles in parallel with rk-apiserver."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rk-proxy.workspace = true
+rustkube-rt.workspace = true
+rustkube-server-base.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "rand"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
+
+[lints]
+workspace = true

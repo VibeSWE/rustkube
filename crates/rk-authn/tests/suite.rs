@@ -989,6 +989,62 @@ fn sign_raw_jwt(key: &SigningKey, header_json: &str, payload_json: &str) -> Stri
     format!("{signing_input}.{}", B64URL.encode(sig.as_ref()))
 }
 
+/// The signature check is only reached by tokens that pass the size and
+/// ASCII prefilter: a correctly signed 16 KiB+ token, or one with a non-ASCII
+/// byte, is rejected without being decoded, and an empty ServiceAccount UID
+/// is never minted.
+#[test]
+fn oversized_or_non_ascii_signed_tokens_and_empty_uids_are_rejected() {
+    let clock = FixedClock::new(BASE_TIME);
+    let key = SigningKey::generate().expect("k");
+    let kid = key.kid().to_owned();
+    let ring = Arc::new(SigningKeyRing::new(
+        SigningKey::from_pkcs8_der(
+            zeroize::Zeroizing::new(key.pkcs8_der().to_vec()),
+            Some(kid.clone()),
+        )
+        .expect("clone key"),
+    ));
+    let authn = ServiceAccountTokenAuthenticator::new(ISSUER, ring)
+        .expect("SA authn")
+        .with_clock_skew_secs(5);
+    let hdr = format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"JWT"}}"#);
+    let payload = |pad: &str| {
+        format!(
+            r#"{{"iss":"{ISSUER}","sub":"system:serviceaccount:default:app","aud":["{ISSUER}"],"exp":{},"nbf":{},"iat":{},"pad":"{pad}","kubernetes.io":{{"namespace":"default","serviceaccount":{{"name":"app","uid":"u1"}}}}}}"#,
+            BASE_TIME + 600,
+            BASE_TIME,
+            BASE_TIME
+        )
+    };
+    let small = sign_raw_jwt(&key, &hdr, &payload("x"));
+    authn
+        .verify_signed_claims(&small, &[], &clock)
+        .expect("control: the small signed token verifies");
+    let big = sign_raw_jwt(&key, &hdr, &payload(&"x".repeat(16 * 1024)));
+    assert!(big.len() > 16 * 1024 && big.is_ascii());
+    let err = authn
+        .verify_signed_claims(&big, &[], &clock)
+        .expect_err("a signed token over 16 KiB must be rejected");
+    assert_eq!(err.kind(), AuthErrorKind::InvalidToken);
+    assert!(err.to_string().contains("maximum length"), "{err}");
+    let err = authn
+        .verify_signed_claims(&format!("{small}\u{e9}"), &[], &clock)
+        .expect_err("a non-ASCII token must be rejected");
+    assert!(err.to_string().contains("non-ASCII"), "{err}");
+
+    for uid in ["", "u\n1"] {
+        assert_eq!(
+            authn
+                .issue_token(&IssueTokenParams::new("default", "app", uid), &clock)
+                .expect_err("an empty or control-character SA UID is never minted")
+                .kind(),
+            AuthErrorKind::InvalidArgument,
+            "{uid:?}"
+        );
+    }
+}
+
 /// Two-phase chain authentication: only a ServiceAccount JWT whose
 /// signature and standard claims verified ever asks for bound objects
 /// (`BearerStep::NeedsBoundObjects`); forged / wrong-key / malformed-identity
@@ -3244,4 +3300,77 @@ fn x509_conn_cache_intermediate_chain_keyed_on_presented_chain() {
             .is_err()
     );
     assert_eq!(conn.full_verifications(), 2);
+}
+
+/// F-056: hand-built DER chains with an issuer expiring before the leaf.
+#[path = "fixtures/f056.rs"]
+mod f056;
+
+/// Warms a memo on `leaf` + `intermediate` at [`BASE_TIME`], then checks it
+/// is served only inside the chain's intersected window, which ends at
+/// `chain_not_after` (an issuer's `notAfter`, before the leaf's): one
+/// second before, a memo hit; one second after, while the leaf alone is
+/// still valid, a full re-verification that fails and clears the memo.
+fn assert_memo_bounded_by_chain(
+    root: &[u8],
+    intermediate: &[u8],
+    leaf: &[u8],
+    chain_not_after: i64,
+) {
+    assert!(
+        chain_not_after < f056::LEAF_NOT_AFTER,
+        "fixture: issuer expires first"
+    );
+    let authn = X509Authenticator::new(CaBundle::from_der_certs(&[root]).expect("fixture root"));
+    let conn = rk_authn::X509ConnCache::new();
+    let chain = [intermediate];
+    let clock = FixedClock::new(BASE_TIME);
+    let warm = authn
+        .authenticate_der_cached(&conn, leaf, &chain, &clock, |id| id)
+        .expect("fixture chain verifies inside every window");
+    assert_eq!(warm.username, "f056-chain-user");
+    assert_eq!(conn.full_verifications(), 1);
+
+    clock.set(chain_not_after - 1);
+    let hit = authn
+        .authenticate_der_cached(&conn, leaf, &chain, &clock, |id| id)
+        .expect("inside the chain window");
+    assert_eq!(hit, warm);
+    assert_eq!(conn.full_verifications(), 1, "served from the memo");
+
+    // After the issuer's notAfter but before the leaf's: never the memo.
+    clock.set(chain_not_after + 1);
+    let served = authn.authenticate_der_cached(&conn, leaf, &chain, &clock, |id| id);
+    assert_eq!(
+        conn.full_verifications(),
+        2,
+        "the memo window must be the chain intersection, not the leaf's alone \
+         (served: {served:?})"
+    );
+    let err = served.expect_err("an expired issuer rejects the still-valid leaf");
+    assert_eq!(err.kind(), AuthErrorKind::ExpiredToken, "{err}");
+    assert!(!conn.is_warm(), "failures are never memoized");
+}
+
+/// F-056: a root CA that expires before the leaf bounds the memo.
+#[test]
+fn x509_conn_cache_window_ends_when_the_root_ca_expires_before_the_leaf() {
+    assert_memo_bounded_by_chain(
+        f056::ROOT_SHORT,
+        f056::INT_A,
+        f056::LEAF_A,
+        f056::ROOT_SHORT_NOT_AFTER,
+    );
+}
+
+/// F-056: an intermediate that expires before the leaf (under a longer-lived
+/// root) bounds the memo.
+#[test]
+fn x509_conn_cache_window_ends_when_the_intermediate_expires_before_the_leaf() {
+    assert_memo_bounded_by_chain(
+        f056::ROOT_LONG,
+        f056::INT_B,
+        f056::LEAF_B,
+        f056::INT_B_NOT_AFTER,
+    );
 }

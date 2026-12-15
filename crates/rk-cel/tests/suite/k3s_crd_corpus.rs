@@ -631,9 +631,10 @@ fn map_cardinality_multiplier(obj_schema: ValueRef<'_>, add_props_schema: ValueR
 /// matching upstream Kubernetes CRD CEL validation rules) while preserving any
 /// schema-declared properties.
 fn enrich_crd_root_cel_type(ty: CelType) -> CelType {
-    let CelType::Object(mut root_obj) = ty else {
+    let CelType::Object(root_obj) = ty else {
         return ty;
     };
+    let mut root_obj = std::sync::Arc::unwrap_or_clone(root_obj);
     if root_obj.field("apiVersion").is_none() {
         root_obj.insert_field("apiVersion".to_owned(), CelType::string());
     }
@@ -653,7 +654,7 @@ fn enrich_crd_root_cel_type(ty: CelType) -> CelType {
         meta_obj.insert_field(name.to_owned(), field_ty);
     }
     root_obj.insert_field("metadata".to_owned(), CelType::object(meta_obj));
-    CelType::object(*root_obj)
+    CelType::object(root_obj)
 }
 
 enum ExtractedRule {

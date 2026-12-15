@@ -192,8 +192,9 @@ pub struct VerifiedExport {
     pub compacted_rev: u64,
     /// Count of `/registry/secrets/` keys verified against the expected prefix.
     pub secret_count: usize,
-    /// F-129: why a publication pruned no old generations (its `current` could
-    /// not be confirmed); the published pair itself verified. Always `None`
+    /// F-129/F-147: why the cleanup after a publication is incomplete (its
+    /// `current` could not be confirmed, or named stale entries could not be
+    /// removed); the published pair itself verified. Always `None`
     /// from [`verify_export_files`] / [`verify_export_bytes`].
     pub prune_error: Option<String>,
 }
@@ -405,9 +406,69 @@ fn io_err(what: &str, path: &Path, e: &io::Error) -> Error {
 }
 
 fn fsync_dir(dir: &Path) -> Result<(), Error> {
+    #[cfg(test)]
+    if fsync_probe::hit(dir) {
+        return Err(io_err(
+            "fsync",
+            dir,
+            &io::Error::other("injected barrier failure"),
+        ));
+    }
     File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(|e| io_err("fsync", dir, &e))
+}
+
+/// Unit-test barrier probe: records every directory [`fsync_dir`] syncs on
+/// this thread and fails the one armed with [`fsync_probe::fail_once`].
+#[cfg(test)]
+pub(crate) mod fsync_probe {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static LOG: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static FAIL: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn hit(dir: &Path) -> bool {
+        LOG.with(|l| l.borrow_mut().push(dir.to_path_buf()));
+        FAIL.with(|f| {
+            let mut f = f.borrow_mut();
+            if f.as_deref() == Some(dir) {
+                *f = None;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub(crate) fn fail_once(dir: &Path) {
+        FAIL.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
+    }
+
+    pub(crate) fn take_log() -> Vec<PathBuf> {
+        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+}
+
+/// F-169 (Astra rc5): makes a finished or recovered publication durable
+/// before it is reported: the generation directory, `<out>.d/` (holding
+/// `current`) and the directories of both stable links are synced again.
+/// A retry after an interrupted or failed barrier therefore never reports
+/// success for a pair that a power loss could still undo; every sync is
+/// idempotent.
+fn sync_publication(layout: &Layout, generation: &str) -> Result<(), Error> {
+    fsync_dir(&layout.root.join(generation))?;
+    fsync_dir(&layout.root)?;
+    let [(out, _), (man, _)] = &layout.links;
+    let (out_dir, man_dir) = (parent_dir(out), parent_dir(man));
+    fsync_dir(out_dir)?;
+    if man_dir != out_dir {
+        fsync_dir(man_dir)?;
+    }
+    Ok(())
 }
 
 fn read_regular_not_symlink(path: &Path, label: &str) -> Result<Vec<u8>, Error> {
@@ -518,16 +579,28 @@ pub(crate) enum PublishStage {
     ManifestLinked,
 }
 
-/// F-102 fault hook of the shipped binary (integration tests): names the
+/// F-102 fault hook of the test binary (integration tests): names the
 /// [`PublishStage`] at which `migrate export-snapshot` stops publishing
 /// (`generation-written`, `switched`, `manifest-linked`), exiting 1 exactly
 /// as a process terminated there would. It can only make an export fail
-/// earlier than a `kill` could; it never skips a check.
+/// earlier than a `kill` could; it never skips a check. F-115: read only
+/// with the test-only `export-fault-hook` feature; release builds ignore it.
 pub const PUBLISH_FAULT_ENV: &str = "RK_TEST_EXPORT_PUBLISH_FAULT";
 
 impl PublishStage {
     fn from_env() -> Option<Self> {
-        match std::env::var(PUBLISH_FAULT_ENV).ok()?.as_str() {
+        Self::parse_hook(
+            cfg!(feature = "export-fault-hook"),
+            std::env::var(PUBLISH_FAULT_ENV).ok().as_deref(),
+        )
+    }
+
+    /// The stage `value` names, only when the hook is `enabled` (F-115).
+    pub(crate) fn parse_hook(enabled: bool, value: Option<&str>) -> Option<Self> {
+        if !enabled {
+            return None;
+        }
+        match value? {
             "generation-written" => Some(Self::GenerationWritten),
             "switched" => Some(Self::Switched),
             "manifest-linked" => Some(Self::ManifestLinked),
@@ -715,8 +788,13 @@ impl Layout {
             Error::new(
                 ErrorKind::Refused,
                 format!(
-                    "output `{}` is a partial publication of different content (pass --force to replace)",
-                    partial_dest.display()
+                    "output `{}` is an interrupted publication of different content: keep it as is \
+                     with `rustkube migrate verify-export {} --manifest {} --finish-publication` \
+                     (verifies and finishes it, nothing re-exported), or pass --force to replace it \
+                     with this export",
+                    partial_dest.display(),
+                    self.links[0].0.display(),
+                    self.links[1].0.display()
                 ),
             )
         };
@@ -965,6 +1043,9 @@ impl Publication<'_> {
                 self.stop(PublishStage::ManifestLinked)?;
             }
         }
+        // F-169: a recovered generation (or a `current` switched by an
+        // interrupted run) was never re-synced by this run's own barriers.
+        sync_publication(layout, &generation)?;
         let mut verified = verify_export_files(out, man_path)?;
         verified.prune_error = prune(&layout.root, &generation).err();
         Ok(verified)
@@ -990,6 +1071,31 @@ impl Publication<'_> {
 /// `keep`; an unreadable or different `current` (or an unlistable root) is
 /// returned instead, and every generation stays.
 pub(crate) fn prune(root: &Path, keep: &str) -> Result<(), String> {
+    prune_with(root, keep, remove_stale)
+}
+
+/// Removes one stale entry by its own type (a directory tree, or a file or
+/// symlink); one that is already gone counts as removed (F-147).
+pub(crate) fn remove_stale(path: &Path) -> io::Result<()> {
+    let res = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match res {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// [`prune`] with the entry remover injected (tests). F-147: every entry that
+/// could not be listed or removed is named in the returned error; the
+/// verified generation is never touched.
+pub(crate) fn prune_with(
+    root: &Path,
+    keep: &str,
+    remove: impl Fn(&Path) -> io::Result<()>,
+) -> Result<(), String> {
     let cur = root.join(CURRENT);
     match fs::read_link(&cur) {
         Ok(t) if t == Path::new(keep) => {}
@@ -1009,15 +1115,95 @@ pub(crate) fn prune(root: &Path, keep: &str) -> Result<(), String> {
     }
     let entries = fs::read_dir(root)
         .map_err(|e| format!("list `{}`: {e}: old generations kept", root.display()))?;
-    for e in entries.flatten() {
-        let name = e.file_name();
+    let mut failed = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                failed.push(format!("an entry of `{}`: {e}", root.display()));
+                continue;
+            }
+        };
+        let name = entry.file_name();
         let stale = name.to_str().is_some_and(|n| {
             (n.starts_with("gen-") && n != keep) || n.starts_with(".rk-export-link-")
         });
-        if stale {
-            drop(fs::remove_dir_all(e.path()));
-            drop(fs::remove_file(e.path()));
+        if !stale {
+            continue;
+        }
+        if let Err(e) = remove(&entry.path()) {
+            failed.push(format!("`{}`: {e}", entry.path().display()));
         }
     }
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not remove {} stale entr{} ({}); the verified `{keep}` is kept",
+            failed.len(),
+            if failed.len() == 1 { "y" } else { "ies" },
+            failed.join("; ")
+        ))
+    }
+}
+
+/// F-145 (Astra rc4): finishes an interrupted publication AS IS, without
+/// re-exporting (so an encrypted generation is never re-encrypted or
+/// replaced). Under the publisher lock: `out` must be this layout's own
+/// database link; when the `manifest` link is missing, the generation
+/// `current` names is verified from its own files and only then is the
+/// manifest link installed (never over an existing file). An already
+/// complete pair is just verified. Either way every directory of the pair is
+/// synced before success (F-169). Returns the verification of the finished
+/// pair.
+///
+/// # Errors
+///
+/// [`ErrorKind::Refused`] when `out` is not this layout's database link, the
+/// manifest path holds something else, or `current` names no generation;
+/// the verification errors of [`verify_export_files`].
+pub fn finish_publication(out: &Path, manifest: &Path) -> Result<VerifiedExport, Error> {
+    let layout = Layout::new(out, manifest)?;
+    let refuse = |why: String| Error::new(ErrorKind::Refused, why);
+    if !fs::symlink_metadata(&layout.root).is_ok_and(|m| m.is_dir()) {
+        return Err(refuse(format!(
+            "`{}` is not an export publication directory: nothing to finish",
+            layout.root.display()
+        )));
+    }
+    let _lock = lock_root(&layout.root)?;
+    let [(out, out_target), (man, man_target)] = &layout.links;
+    if fs::read_link(out).ok().as_ref() != Some(out_target) {
+        return Err(refuse(format!(
+            "`{}` is not this publication's database link (`{}`): nothing to finish",
+            out.display(),
+            out_target.display()
+        )));
+    }
+    let linked = fs::symlink_metadata(man).is_ok();
+    if linked && fs::read_link(man).ok().as_ref() != Some(man_target) {
+        return Err(refuse(format!(
+            "`{}` exists and is not this publication's manifest link (`{}`)",
+            man.display(),
+            man_target.display()
+        )));
+    }
+    let cur = layout.root.join(CURRENT);
+    let generation = fs::read_link(&cur)
+        .ok()
+        .and_then(|g| {
+            g.to_str()
+                .filter(|g| g.starts_with("gen-") && !g.contains('/'))
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| refuse(format!("`{}` names no generation", cur.display())))?;
+    if !linked {
+        let gen_dir = layout.root.join(&generation);
+        verify_export_files(&gen_dir.join(GEN_SNAPSHOT), &gen_dir.join(GEN_MANIFEST))?;
+        place_symlink(man, man_target, false)?;
+    }
+    // F-169: also on the already-linked branch (a retry after the link was
+    // renamed but its barrier failed or never ran).
+    sync_publication(&layout, &generation)?;
+    verify_export_files(out, man)
 }

@@ -42,7 +42,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, Clock, DeleteOutcome, ListParams, MAX_RETRIES, UpdateMode, WriteOpts,
+    ApiPipeline, Clock, DeleteOutcome, ListParams, PatchRetry, UpdateMode, WriteOpts,
     check_cluster_scope_def, qr, rv_string, scope_ns, scope_ns_def,
     unconditional_update_invalid_def, validate_delete_options, validate_list_params,
 };
@@ -52,8 +52,8 @@ use crate::ssa::{
 };
 use crate::watch::{KindWatch, WatchItem, WatchParams, bookmark_object};
 
-/// Served wire formats (JSON + protobuf).
-pub const SERVED: ServedFormats = ServedFormats::DEFAULT;
+/// Served wire formats (JSON + protobuf + YAML, matching upstream `kube-apiserver`).
+pub const SERVED: ServedFormats = ServedFormats::DEFAULT.with(WireFormat::Yaml);
 
 /// One transport-neutral request.
 #[derive(Clone, Copy, Debug)]
@@ -278,11 +278,19 @@ thread_local! {
     /// allocation when frames are cloned into [`WatchFrameCache`].
     static WATCH_SLAB: core::cell::RefCell<Option<bytes::BytesMut>> =
         const { core::cell::RefCell::new(None) };
+    /// Encoded bytes per item of this thread's last list body that needed
+    /// a staging buffer above [`STAGE_KEEP_BYTES`] (`0`: none yet); see
+    /// [`encode_list_msg`].
+    static LIST_ITEM_BYTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 /// Largest body copied out of the staging buffer, and largest staging
 /// capacity a thread keeps between bodies (template 4: 64 KiB).
 const STAGE_KEEP_BYTES: usize = 64 * 1024;
+
+/// Largest up-front staging reservation [`encode_list_msg`] makes from its
+/// size estimate (larger bodies grow past it as before).
+const STAGE_HINT_MAX: usize = 64 << 20;
 
 /// Encodes any message in `format`.
 ///
@@ -296,7 +304,9 @@ pub(crate) fn encode_msg<M: Message>(
     format: WireFormat,
     pretty: bool,
 ) -> ApiResult<Vec<u8>> {
-    encode_msg_with(|staged, tmp| rk_wire::encode(m, format, pretty, staged, tmp))
+    encode_msg_with(format, pretty, 0, |wf, wp, staged, tmp| {
+        rk_wire::encode(m, wf, wp, staged, tmp)
+    })
 }
 
 pub(crate) fn encode_erased_msg(
@@ -304,29 +314,77 @@ pub(crate) fn encode_erased_msg(
     format: WireFormat,
     pretty: bool,
 ) -> ApiResult<Vec<u8>> {
-    encode_msg_with(|staged, tmp| m.encode_wire(format, pretty, staged, tmp))
+    encode_msg_with(format, pretty, 0, |wf, wp, staged, tmp| {
+        m.encode_wire(wf, wp, staged, tmp)
+    })
 }
 
+/// [`encode_msg`] for a list body of `items` items.
+///
+/// A body above [`STAGE_KEEP_BYTES`] leaves with the staging buffer, so the
+/// next large list would otherwise regrow a fresh one by doubling (a 1 MiB
+/// body: ~12 reallocations copying ~2x its size). This thread remembers the
+/// bytes per item of its last large list and reserves `items` times that
+/// (+1/8) up front, capped at [`STAGE_HINT_MAX`]. The kept capacity cap is
+/// unchanged: an over-estimate for a small body is dropped by [`restage`].
+/// The bytes are exactly what [`encode_msg`] writes.
+pub(crate) fn encode_list_msg<M: Message>(
+    m: &M,
+    items: usize,
+    format: WireFormat,
+    pretty: bool,
+) -> ApiResult<Vec<u8>> {
+    let per_item = LIST_ITEM_BYTES.with(core::cell::Cell::get);
+    let hint = per_item.saturating_mul(items).min(STAGE_HINT_MAX);
+    let hint = if hint > STAGE_KEEP_BYTES { hint } else { 0 };
+    let body = encode_msg_with(format, pretty, hint, |wf, wp, staged, tmp| {
+        rk_wire::encode(m, wf, wp, staged, tmp)
+    })?;
+    if items > 0 && (hint > 0 || body.len() > STAGE_KEEP_BYTES) {
+        // Learn (or correct an over-estimate) from this body.
+        let per = body.len().div_ceil(items);
+        LIST_ITEM_BYTES.with(|c| c.set(per.saturating_add(per / 8)));
+    }
+    Ok(body)
+}
+
+/// Stages an encoded message into this thread's buffer, reserving `hint` bytes
+/// up front when it is non-zero (else the usual 256).
 fn encode_msg_with(
-    f: impl FnOnce(&mut Vec<u8>, &mut ScratchBuf) -> Result<(), WireError>,
+    format: WireFormat,
+    pretty: bool,
+    hint: usize,
+    f: impl FnOnce(WireFormat, bool, &mut Vec<u8>, &mut ScratchBuf) -> Result<(), WireError>,
 ) -> ApiResult<Vec<u8>> {
     // Re-entrant use (never expected) finds the slot empty and stages into
     // a fresh buffer.
     let mut staged = STAGE.with(core::cell::Cell::take);
     staged.clear();
-    staged.reserve(256);
+    if hint > 0 {
+        staged.reserve_exact(hint);
+    } else {
+        staged.reserve(256);
+    }
+    let (wire_fmt, wire_pretty) = if format == WireFormat::Yaml {
+        (WireFormat::Json, false)
+    } else {
+        (format, pretty)
+    };
     let r = SCRATCH.with(|cell| {
         let mut fresh = ScratchBuf::new();
         // Re-entrant use (never expected) falls back to a fresh buffer.
         let mut guard = cell.try_borrow_mut();
         let tmp = guard.as_deref_mut().unwrap_or(&mut fresh);
-        let r = f(&mut staged, tmp);
+        let r = f(wire_fmt, wire_pretty, &mut staged, tmp);
         tmp.reset();
         r
     });
     if let Err(e) = r {
         restage(staged);
         return Err(ApiError::wire(&e));
+    }
+    if format == WireFormat::Yaml {
+        return finish_yaml_staged(staged);
     }
     if staged.len() > STAGE_KEEP_BYTES {
         // The next body on this thread stages into a new buffer.
@@ -335,6 +393,53 @@ fn encode_msg_with(
     let out = staged.as_slice().to_vec();
     restage(staged);
     Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+fn finish_yaml_staged(staged: Vec<u8>) -> ApiResult<Vec<u8>> {
+    let mut yaml = Vec::with_capacity(staged.len());
+    let res = crate::yaml_wire::json_to_yaml(&staged, &mut yaml);
+    restage(staged);
+    res?;
+    Ok(yaml)
+}
+
+#[cold]
+#[inline(never)]
+fn finish_partial_yaml(json_bytes: &[u8]) -> ApiResult<Vec<u8>> {
+    let mut yaml = Vec::with_capacity(json_bytes.len());
+    crate::yaml_wire::json_to_yaml(json_bytes, &mut yaml)?;
+    Ok(yaml)
+}
+
+fn finish_partial_bytes(format: WireFormat, out: Vec<u8>) -> ApiResult<Vec<u8>> {
+    if format == WireFormat::Yaml {
+        finish_partial_yaml(&out)
+    } else {
+        Ok(out)
+    }
+}
+
+/// Zero-allocation RFC 8259 JSON + UTF-8 syntax pre-check for PATCH bodies so a
+/// malformed PATCH on a missing resource returns `400 Bad Request` before
+/// hitting storage (`404 NotFound`), without building a throwaway DOM.
+#[inline(never)]
+pub(crate) fn validate_json_patch_syntax(body: &[u8]) -> ApiResult<()> {
+    if core::str::from_utf8(body).is_err() {
+        return Err(ApiError::bad_request("invalid JSON patch: invalid UTF-8"));
+    }
+    let Some(end) = rk_wire::json::value_end(body) else {
+        return Err(ApiError::bad_request("invalid JSON patch"));
+    };
+    let tail = body.get(end..).unwrap_or(&[]);
+    if !tail
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return Err(ApiError::bad_request("invalid JSON patch: trailing tokens"));
+    }
+    Ok(())
 }
 
 /// Returns the (emptied) staging buffer to this thread, dropping it once its
@@ -358,10 +463,17 @@ pub(crate) fn negotiate_for_review(accept: &str, endpoint: EndpointKind) -> ApiR
 }
 
 pub(crate) fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
+    // Upstream `codec_factory.go`: `application/yaml` has no StreamSerializer,
+    // so watch streams only serve JSON and Protobuf.
+    let served = if endpoint == EndpointKind::Watch {
+        ServedFormats::DEFAULT
+    } else {
+        SERVED
+    };
     rk_wire::negotiate_output(
         accept,
         &NegotiationContext {
-            served: SERVED,
+            served,
             endpoint,
             tables: true,
         },
@@ -372,13 +484,24 @@ pub(crate) fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negot
 /// Encodes `err` as a `Status` response honoring `Accept` (JSON fallback).
 #[must_use]
 pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
+    error_response_for(accept, "", err)
+}
+
+/// Encodes `err` as a `Status` response honoring both `Accept` and `?pretty=`
+/// on the request target (upstream `R2-EK14-pretty-print-errors`).
+#[must_use]
+pub fn error_response_for(accept: &str, target: &str, err: &ApiError) -> RestResponse {
     let n = negotiate(accept, EndpointKind::Other).unwrap_or_default();
-    let (format, ct) = if matches!(n.format, WireFormat::Protobuf | WireFormat::Json) {
+    let (format, ct) = if matches!(
+        n.format,
+        WireFormat::Protobuf | WireFormat::Json | WireFormat::Yaml
+    ) {
         (n.format, n.content_type())
     } else {
         (WireFormat::Json, "application/json")
     };
-    let body = encode_msg(err.status(), format, false).unwrap_or_default();
+    let pretty = n.pretty() || target_wants_pretty(target);
+    let body = encode_msg(err.status(), format, pretty).unwrap_or_default();
     let mut headers = vec![("Cache-Control", "no-cache, private".to_owned())];
     if let Some(secs) = err
         .status()
@@ -399,6 +522,22 @@ pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
         headers,
         ..RestResponse::default()
     }
+}
+
+/// Zero-alloc check for `?pretty=true` / `?pretty=1` / `?pretty` in a request target.
+fn target_wants_pretty(target: &str) -> bool {
+    let Some((_, q)) = target.split_once('?') else {
+        return false;
+    };
+    let mut wants = false;
+    for part in q.split('&') {
+        if let Some(v) = part.strip_prefix("pretty=") {
+            wants = matches!(v, "" | "1" | "t" | "T" | "true" | "TRUE" | "True");
+        } else if part == "pretty" {
+            wants = true;
+        }
+    }
+    wants
 }
 
 pub(crate) fn text(code: u16, body: impl Into<Vec<u8>>, ct: &'static str) -> RestReply {
@@ -475,8 +614,14 @@ pub(crate) fn decode_body<M: Message>(
         rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
     let mut warnings = Vec::new();
     let opts = DecodeOptions::with_validation(q.field_validation);
-    let m = rk_wire::decode::<M>(req.body, format, &opts, &mut warnings)
-        .map_err(|e| ApiError::wire(&e))?;
+    let m = if format == WireFormat::Yaml {
+        let json = crate::yaml_wire::yaml_to_json(req.body, q.field_validation, &mut warnings)?;
+        rk_wire::decode::<M>(&json, WireFormat::Json, &opts, &mut warnings)
+            .map_err(|e| ApiError::wire(&e))?
+    } else {
+        rk_wire::decode::<M>(req.body, format, &opts, &mut warnings)
+            .map_err(|e| ApiError::wire(&e))?
+    };
     Ok((m, warnings))
 }
 
@@ -494,8 +639,21 @@ fn decode_object_erased(
         rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
     let mut warnings = Vec::new();
     let opts = DecodeOptions::with_validation(q.field_validation);
-    let mut obj = (ops.decode_wire)(req.body, format, &opts, &mut warnings)
-        .map_err(|e| ApiError::wire(&e))?;
+    let yaml_json = if format == WireFormat::Yaml {
+        Some(crate::yaml_wire::yaml_to_json(
+            req.body,
+            q.field_validation,
+            &mut warnings,
+        )?)
+    } else {
+        None
+    };
+    let (decode_bytes, decode_fmt) = match yaml_json.as_deref() {
+        Some(j) => (j, WireFormat::Json),
+        None => (req.body, format),
+    };
+    let mut obj = (ops.decode_wire)(decode_bytes, decode_fmt, &opts, &mut warnings)
+        .map_err(|e| transform_decode_error(ops.def.kind, decode_bytes, decode_fmt, &e))?;
     obj.check_incoming().map_err(|e| {
         let (kind, version) = (ops.def.kind, ops.def.version);
         ApiError::bad_request(format!(
@@ -503,10 +661,103 @@ fn decode_object_erased(
         ))
     })?;
     obj.apply_defaults();
-    mark_managed_fields_reset_erased(&mut *obj, req.body);
+    mark_managed_fields_reset_erased(&mut *obj, decode_bytes);
     Ok((obj, warnings))
 }
 
+/// Upstream `transformDecodeError` (`apiserver/pkg/endpoints/handlers/rest.go`) for a create /
+/// update body that does not decode as `into_kind` (400 `BadRequest`): when the body names its
+/// kind, `<Kind> in version "<v>" cannot be handled as a <into_kind>: <err>`; when even
+/// `apiVersion` / `kind` cannot be read (`json.SimpleMetaFactory.Interpret` fails, e.g. a YAML
+/// body sent without a YAML content type, as `kubectl create --raw -f x.yaml` does),
+/// `the object provided is unrecognized (must be of type <into_kind>): couldn't get
+/// version/kind; json parse error: <err> (<summary>)`. Only JSON-body decode failures are
+/// rewritten; size, depth, strict-field and protobuf errors keep their own status and text.
+#[cold]
+#[inline(never)]
+fn transform_decode_error(
+    into_kind: &str,
+    body: &[u8],
+    format: WireFormat,
+    e: &WireError,
+) -> ApiError {
+    if format != WireFormat::Json || e.kind() != rk_wire::WireErrorKind::Json {
+        return ApiError::wire(e);
+    }
+    let peek_opts = DecodeOptions::with_validation(FieldValidation::Ignore);
+    let mut ignored = Vec::new();
+    match rk_wire::decode_json::<TypeMeta>(body, &peek_opts, &mut ignored) {
+        Ok(tm) if !tm.kind.is_empty() => {
+            let version = tm.api_version.rsplit('/').next().unwrap_or_default();
+            ApiError::bad_request(format!(
+                "{} in version {version:?} cannot be handled as a {into_kind}: {}",
+                tm.kind,
+                e.detail()
+            ))
+        }
+        Ok(_) => ApiError::wire(e),
+        Err(peek) => {
+            let detail = go_json_start_error(body).unwrap_or_else(|| peek.detail().to_owned());
+            ApiError::bad_request(format!(
+                "the object provided is unrecognized (must be of type {into_kind}): couldn't get \
+                 version/kind; json parse error: {detail} ({})",
+                summarize_data(body, 30)
+            ))
+        }
+    }
+}
+
+/// Go `encoding/json`'s error for a document whose first non-blank byte cannot start a JSON
+/// value (`invalid character 'a' looking for beginning of value`); `None` when it can.
+fn go_json_start_error(body: &[u8]) -> Option<String> {
+    let first = *body
+        .iter()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))?;
+    if matches!(
+        first,
+        b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
+    ) {
+        return None;
+    }
+    Some(match first {
+        b'\'' => "invalid character '\\'' looking for beginning of value".to_owned(),
+        0x20..=0x7e => format!(
+            "invalid character '{}' looking for beginning of value",
+            char::from(first)
+        ),
+        b => format!("invalid character '\\x{b:02x}' looking for beginning of value"),
+    })
+}
+
+/// Upstream `summarizeData`: `<empty>`, a JSON-looking body's first `max` bytes as text, any
+/// other body's first `max` bytes in hex; ` ...` when cut.
+fn summarize_data(data: &[u8], max: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let Some(&first) = data.first() else {
+        return "<empty>".to_owned();
+    };
+    let head = data.get(..max).unwrap_or(data);
+    let mut out = if first == b'{' {
+        String::from_utf8_lossy(head).into_owned()
+    } else {
+        let mut h = String::with_capacity(head.len() * 2);
+        for &b in head {
+            h.push(char::from(HEX[usize::from(b >> 4)]));
+            h.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+        h
+    };
+    if data.len() > max {
+        out.push_str(" ...");
+    }
+    out
+}
+
+/// An explicit `metadata.managedFields: []` in a JSON body resets field
+/// ownership like `[{}]` (`isResetManagedFields`: a non-nil empty slice),
+/// but decodes to the same empty list as an omitted field: substitute the
+/// `[{}]` marker the field manager recognizes. (A protobuf body cannot
+/// express an empty-but-present repeated field.)
 fn mark_managed_fields_reset_erased(obj: &mut dyn DynApiObj, json: &[u8]) {
     if obj.meta().managed_fields.is_empty() && rk_ssa::smd::explicit_empty_managed_fields(json) {
         obj.meta_mut().managed_fields = rk_ssa::smd::reset_marker();
@@ -593,6 +844,63 @@ fn map_wire_patch_err(submitted_patch: &[u8], err: &rk_wire::WireError) -> ApiEr
     }
 }
 
+/// Go types `FromUnstructured` hands to their `json.Unmarshaler` (a JSON
+/// decode error, not a `cannot restore struct` one).
+const SMP_JSON_UNMARSHALERS: &[&str] = &[
+    "Time",
+    "MicroTime",
+    "Duration",
+    "Quantity",
+    "IntOrString",
+    "RawExtension",
+    "FieldsV1",
+    "JSON",
+];
+
+/// The shape error upstream's strategic merge patch reports for a patched
+/// document that does not fit the typed object: `smpPatcher` converts the
+/// merged map with `runtime.DefaultUnstructuredConverter.FromUnstructured`
+/// (`apimachinery/pkg/runtime/converter.go`), whose errors read `cannot
+/// restore map from string`, `cannot restore slice from bool` or `cannot
+/// restore struct from: string` (kubectl's `test/cmd` matches the first).
+/// `None` for every other decode failure, which keeps
+/// [`map_wire_patch_err`]'s text. The detail names Go reflect kinds only,
+/// never a merged value, so it cannot leak stored fields.
+#[cold]
+#[inline(never)]
+fn smp_restore_detail(patch_kind: PatchKind, err: &rk_wire::WireError) -> Option<String> {
+    if patch_kind != PatchKind::Strategic || err.kind() != rk_wire::WireErrorKind::Json {
+        return None;
+    }
+    // rk-wire `type_error`: `json: cannot unmarshal <found> into Go struct
+    // field <path> of type <expected>`.
+    let rest = err.detail().strip_prefix("json: cannot unmarshal ")?;
+    let (found, rest) = rest.split_once(" into Go struct field ")?;
+    let (_, expected) = rest.rsplit_once(" of type ")?;
+    // The reflect kind of the unstructured value (`null` decodes to the zero
+    // value upstream and numbers are int64 or float64: neither is mapped).
+    let from = match found {
+        "object" => "map",
+        "array" => "slice",
+        "string" => "string",
+        "bool" => "bool",
+        _ => return None,
+    };
+    match expected {
+        "map" => Some(format!("cannot restore map from {from}")),
+        "array" => Some(format!("cannot restore slice from {from}")),
+        // A nested schema (`ObjectMeta`, `PodSpec`, ...) is a Go struct,
+        // except the types upstream decodes with their own JSON unmarshaler.
+        s if s.starts_with(|c: char| c.is_ascii_uppercase())
+            && s.chars().all(|c| c.is_ascii_alphanumeric())
+            && !SMP_JSON_UNMARSHALERS.contains(&s) =>
+        {
+            Some(format!("cannot restore struct from: {from}"))
+        }
+        _ => None,
+    }
+}
+
 /// Decodes the JSON document produced by applying a JSON / merge / strategic
 /// merge patch, validates `apiVersion` / `kind` for JSON and merge patches
 /// (upstream `jsonPatcher.applyPatchToCurrentObject` in `patch.go:349`:
@@ -616,8 +924,12 @@ pub(crate) fn decode_patched_typed<M: Message>(
     missing_api_version: MissingApiVersionPolicy,
 ) -> ApiResult<M> {
     let (expected_api_version, expected_kind) = expected_gvk;
-    let mut obj: M = rk_wire::decode_json(patched, opts, warnings)
-        .map_err(|e| map_wire_patch_err(submitted_patch, &e))?;
+    let mut obj: M = rk_wire::decode_json(patched, opts, warnings).map_err(|e| {
+        match smp_restore_detail(patch_kind, &e) {
+            Some(detail) => patch_decode_invalid(submitted_patch, detail),
+            None => map_wire_patch_err(submitted_patch, &e),
+        }
+    })?;
     let tm = type_meta_mut(&mut obj);
     if patch_kind != PatchKind::Strategic {
         if !tm.api_version.is_empty() && tm.api_version != expected_api_version {
@@ -682,7 +994,10 @@ fn decode_patched_kind_erased(
                     opts,
                     warnings,
                 ) {
-                    let mut obj = res.map_err(|e| map_wire_patch_err(submitted_patch, &e))?;
+                    let mut obj = res.map_err(|e| match smp_restore_detail(patch_kind, &e) {
+                        Some(detail) => patch_decode_invalid(submitted_patch, detail),
+                        None => map_wire_patch_err(submitted_patch, &e),
+                    })?;
                     obj.stamp_type_meta();
                     return Ok(obj);
                 }
@@ -690,8 +1005,13 @@ fn decode_patched_kind_erased(
         }
     }
     let (expected_api_version, expected_kind) = (ops.def.api_version(), ops.def.kind);
-    let mut obj = (ops.decode_json)(patched, opts, warnings)
-        .map_err(|e| map_wire_patch_err(submitted_patch, &e))?;
+    let mut obj =
+        (ops.decode_json)(patched, opts, warnings).map_err(|e| {
+            match smp_restore_detail(patch_kind, &e) {
+                Some(detail) => patch_decode_invalid(submitted_patch, detail),
+                None => map_wire_patch_err(submitted_patch, &e),
+            }
+        })?;
     let tm = obj.type_meta_mut();
     if patch_kind != PatchKind::Strategic {
         if !tm.api_version.is_empty() && tm.api_version != expected_api_version {
@@ -906,9 +1226,22 @@ fn decode_delete_options_body(
         case_insensitive_fields: true,
         ..DecodeOptions::default()
     };
-    let o = rk_wire::decode::<DeleteOptions>(req.body, format, &opts, &mut warnings)
+    let yaml_json = if format == WireFormat::Yaml {
+        Some(crate::yaml_wire::yaml_to_json(
+            req.body,
+            FieldValidation::Ignore,
+            &mut warnings,
+        )?)
+    } else {
+        None
+    };
+    let (decode_bytes, decode_fmt) = match yaml_json.as_deref() {
+        Some(j) => (j, WireFormat::Json),
+        None => (req.body, format),
+    };
+    let o = rk_wire::decode::<DeleteOptions>(decode_bytes, decode_fmt, &opts, &mut warnings)
         .map_err(|e| ApiError::wire(&e))?;
-    validate_delete_options_type_meta(&o, req.body)?;
+    validate_delete_options_type_meta(&o, decode_bytes)?;
     Ok(o)
 }
 
@@ -985,11 +1318,26 @@ pub(crate) fn observed_dry_run(
             case_insensitive_fields: true,
             ..DecodeOptions::default()
         };
-        let Ok(opts) = rk_wire::decode::<DeleteOptions>(body, format, &decode_opts, &mut warnings)
+        let yaml_json = if format == WireFormat::Yaml {
+            let Ok(j) =
+                crate::yaml_wire::yaml_to_json(body, FieldValidation::Ignore, &mut warnings)
+            else {
+                return false;
+            };
+            Some(j)
+        } else {
+            None
+        };
+        let (decode_bytes, decode_fmt) = match yaml_json.as_deref() {
+            Some(j) => (j, WireFormat::Json),
+            None => (body, format),
+        };
+        let Ok(opts) =
+            rk_wire::decode::<DeleteOptions>(decode_bytes, decode_fmt, &decode_opts, &mut warnings)
         else {
             return false;
         };
-        if validate_delete_options_type_meta(&opts, body).is_err() {
+        if validate_delete_options_type_meta(&opts, decode_bytes).is_err() {
             return false;
         }
         return !opts.dry_run.is_empty() && opts.dry_run.iter().all(|d| d == "All");
@@ -2221,6 +2569,7 @@ impl Call<'_, '_> {
             dry_run: self.info.query.dry_run(),
             tracking: Tracking::Update(&self.manager),
             patch: self.verb == Verb::Patch,
+            exact: false,
         }
     }
 }
@@ -2275,6 +2624,28 @@ const fn is_public_probe_route(info: &RequestInfo<'_>) -> bool {
         )
 }
 
+/// Whether [`ApiPipeline::authorize_request_with_method`] for
+/// `(raw_method, target)` authorized exactly `a` (identity aside: both use
+/// the caller's).
+fn pre_body_attrs_match(a: &AuthzAttributes<'_>, raw_method: &str, target: &str) -> bool {
+    crate::auth::with_request_target(raw_method, target, |parsed| {
+        parsed.is_ok_and(|(t, _)| {
+            let b = t.as_authz_attrs(a.identity);
+            a.verb == b.verb
+                && a.resource_request == b.resource_request
+                && a.api_group == b.api_group
+                && a.api_version == b.api_version
+                && a.resource == b.resource
+                && a.subresource == b.subresource
+                && a.namespace == b.namespace
+                && a.name == b.name
+                && a.path == b.path
+                && a.field_selector == b.field_selector
+                && a.label_selector == b.label_selector
+        })
+    })
+}
+
 impl<S: KvStore> ApiPipeline<S>
 where
     S::Watch: 'static,
@@ -2323,32 +2694,20 @@ where
     ) -> ApiResult<PreAuthToken> {
         self.ensure_rbac_fresh_for(identity).await?;
         let gen_before = self.rbac_store.as_ref().map(|s| s.load_with_generation().1);
-        let method = Method::parse(raw_method);
-        let mut scratch = UrlScratch::new();
-        let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
-        let mut path_only_fallback = false;
-        let info = match rk_wire::parse_request_allow_dots(method, no_frag, &mut scratch) {
-            Ok(info) => info,
-            Err(e) => {
-                let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
-                scratch.reset();
-                path_only_fallback = true;
-                match rk_wire::parse_request_allow_dots(method, raw_path, &mut scratch) {
-                    Ok(info) => info,
-                    Err(_) => return Err(ApiError::wire(&e)),
-                }
-            }
-        };
         // Single source of truth with KEP-5284 constrained impersonation
-        // (`auth::request_target_from_info`, upstream `requestinfo.go:127-274`
-        // + `filters/authorization.go:113-149`), reusing `info` without
-        // re-parsing the URL.
-        let req_target =
-            crate::auth::request_target_from_info(raw_method, no_frag, &info, path_only_fallback);
-        check(
-            &*self.authz,
-            &req_target.as_authz_attrs(identity, &req_target.verb),
-        )?;
+        // (`auth::with_request_target`, upstream `requestinfo.go:127-274`
+        // + `filters/authorization.go:113-149`), parsed once: the same parse
+        // classifies public probes. A path that fails to route even without
+        // its query is rejected with the strict parse's error.
+        let decision =
+            crate::auth::with_request_target(raw_method, target, |parsed| -> ApiResult<_> {
+                let (t, info) = parsed.map_err(|e| ApiError::wire(&e))?;
+                check(&*self.authz, &t.as_authz_attrs(identity))?;
+                if !info.is_resource_request() && is_public_probe_route(info) {
+                    return Ok(PreBodyDecision::SkipBody);
+                }
+                Ok(PreBodyDecision::Allow)
+            })?;
         // Node-graph-gated requests (`system:nodes`) depend on mutable
         // Pod/Node/VolumeAttachment graph state outside the RBAC SnapshotStore,
         // so never skip dispatch-time reauthorization for node identities.
@@ -2363,11 +2722,6 @@ where
                 Some(g)
             }
             _ => None,
-        };
-        let decision = if !info.is_resource_request() && is_public_probe_route(&info) {
-            PreBodyDecision::SkipBody
-        } else {
-            PreBodyDecision::Allow
         };
         Ok(PreAuthToken {
             decision,
@@ -2497,7 +2851,7 @@ where
                     match r {
                         Ok(reply) => with_warnings(Ok(reply), warnings),
                         Err(e) => {
-                            let mut resp = error_response(req.accept, &e);
+                            let mut resp = error_response_for(req.accept, req.target, &e);
                             resp.warnings.extend(warnings);
                             Ok(RestReply::Response(resp))
                         }
@@ -2516,7 +2870,9 @@ where
             }
             Err(e) => Err(ApiError::wire(&e)),
         };
-        let mut reply = res.unwrap_or_else(|e| RestReply::Response(error_response(req.accept, &e)));
+        let mut reply = res.unwrap_or_else(|e| {
+            RestReply::Response(error_response_for(req.accept, req.target, &e))
+        });
         if !req.raw_items {
             if let RestReply::Response(resp) = &mut reply {
                 maybe_compress_response(resp, req.accept_encoding, req.accept);
@@ -2631,35 +2987,73 @@ where
                         }
                     }
                 }
-                self.resource(info, query_err, req, pre_authorized).await
+                self.resource(info, query_err, raw_method, req, pre_authorized)
+                    .await
             }
         }
     }
 
+    /// Authorizes a non-resource / discovery request (skipped when
+    /// [`Self::pre_authorized_once`]).
     fn authorize_path(
         &self,
         info: &RequestInfo<'_>,
         raw_method: &str,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<()> {
         let verb = info.authz_verb(raw_method);
-        check(
-            &*self.authz,
-            &AuthzAttributes {
-                identity: req.identity,
-                verb: &verb,
-                resource_request: false,
-                api_group: "",
-                api_version: "",
-                resource: "",
-                subresource: "",
-                namespace: "",
-                name: "",
-                path: info.path,
-                field_selector: "",
-                label_selector: "",
-            },
-        )
+        let attrs = AuthzAttributes {
+            identity: req.identity,
+            verb: &verb,
+            resource_request: false,
+            api_group: "",
+            api_version: "",
+            resource: "",
+            subresource: "",
+            namespace: "",
+            name: "",
+            path: info.path,
+            field_selector: "",
+            label_selector: "",
+        };
+        if Self::pre_authorized_once(&attrs, raw_method, req, pre_authorized) {
+            return Ok(());
+        }
+        check(&*self.authz, &attrs)
+    }
+
+    /// Whether the pre-body check ([`Self::authorize_request_with_method`])
+    /// already authorized exactly `attrs`, so a second identical `authorize`
+    /// is skipped: `pre_authorized` is set only by
+    /// [`Self::handle_preauthorized_with_method`] AND when the strict query
+    /// parse succeeded (no `query_err`).
+    ///
+    /// Both checks route the same `(method, path)` with the same routing
+    /// view of the query (`watch`, `fieldSelector`), and take selectors from
+    /// the same raw query, so the attributes are identical. The one case
+    /// where this request's query converts but the pre-body (body-less)
+    /// strict parse does not is a `DELETE` with a body (`has_body` only
+    /// changes `DeleteOptions` decoding), whose routing never consults the
+    /// query. When this request's query fails to convert, the pre-body check
+    /// used its path-only fallback (and `watch` rewrite), so the request is
+    /// authorized again. In-process callers never set `pre_authorized`.
+    /// Debug builds re-derive the pre-body attributes and assert they match.
+    fn pre_authorized_once(
+        attrs: &AuthzAttributes<'_>,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+        pre_authorized: bool,
+    ) -> bool {
+        if !pre_authorized {
+            return false;
+        }
+        debug_assert!(
+            pre_body_attrs_match(attrs, raw_method, req.target),
+            "pre-body authorization attributes differ from {attrs:?} for {raw_method} {}",
+            req.target
+        );
+        true
     }
 
     async fn non_resource(
@@ -2670,9 +3064,7 @@ where
         req: &RestRequest<'_>,
         pre_authorized: bool,
     ) -> ApiResult<RestReply> {
-        if !pre_authorized {
-            self.authorize_path(info, raw_method, req)?;
-        }
+        self.authorize_path(info, raw_method, req, pre_authorized && query_err.is_none())?;
         let (kind, root) = match info.non_resource {
             NonResourcePath::Version => {
                 if let Some(r) = read_only(info, req) {
@@ -2788,9 +3180,7 @@ where
         req: &RestRequest<'_>,
         pre_authorized: bool,
     ) -> ApiResult<RestReply> {
-        if !pre_authorized {
-            self.authorize_path(info, raw_method, req)?;
-        }
+        self.authorize_path(info, raw_method, req, pre_authorized && query_err.is_none())?;
         if let Some(r) = read_only(info, req) {
             return Ok(r);
         }
@@ -2909,12 +3299,17 @@ where
 
     /// Authorizes a routed resource request (`server/config.go:1040`,
     /// `requestinfo.go:191-271`, `filters/authorization.go:113-149`).
+    ///
+    /// Skipped when the HTTPS pre-body check already authorized these exact
+    /// attributes ([`Self::pre_authorized_once`]).
     fn authorize_resource(
         &self,
         def: &ResourceDef,
         info: &RequestInfo<'_>,
         verb: Verb,
+        raw_method: &str,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<()> {
         let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
         let (field_selector, label_selector) = crate::auth::extract_request_selectors(
@@ -2922,23 +3317,24 @@ where
             verb.as_str(),
             no_frag.split_once('?').map(|(_, q)| q),
         );
-        check(
-            &*self.authz,
-            &AuthzAttributes {
-                identity: req.identity,
-                verb: verb.as_str(),
-                resource_request: true,
-                api_group: def.group,
-                api_version: def.version,
-                resource: def.resource,
-                subresource: info.subresource,
-                namespace: info.namespace,
-                name: &info.name,
-                path: info.path,
-                field_selector: &field_selector,
-                label_selector: &label_selector,
-            },
-        )
+        let attrs = AuthzAttributes {
+            identity: req.identity,
+            verb: verb.as_str(),
+            resource_request: true,
+            api_group: def.group,
+            api_version: def.version,
+            resource: def.resource,
+            subresource: info.subresource,
+            namespace: info.namespace,
+            name: &info.name,
+            path: info.path,
+            field_selector: &field_selector,
+            label_selector: &label_selector,
+        };
+        if Self::pre_authorized_once(&attrs, raw_method, req, pre_authorized) {
+            return Ok(());
+        }
+        check(&*self.authz, &attrs)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2946,6 +3342,7 @@ where
         &self,
         info: &RequestInfo<'_>,
         query_err: Option<WireError>,
+        raw_method: &str,
         req: &RestRequest<'_>,
         pre_authorized: bool,
     ) -> ApiResult<RestReply> {
@@ -3000,12 +3397,15 @@ where
         let verb = info.verb;
         // Authorization runs before route-level 405 and before query option
         // decoding, matching upstream `server/config.go:1040` (`WithAuthorization`)
-        // and `endpoints/installer.go:529`. Skipped when `pre_authorized` is set
-        // because `authorize_request_with_method` already evaluated the exact
-        // same attributes before body buffering.
-        if !pre_authorized {
-            self.authorize_resource(def, info, verb, req)?;
-        }
+        // and `endpoints/installer.go:529`.
+        self.authorize_resource(
+            def,
+            info,
+            verb,
+            raw_method,
+            req,
+            pre_authorized && query_err.is_none(),
+        )?;
         if is_method_not_allowed(def, verb, info) {
             return Err(ApiError::method_not_allowed());
         }
@@ -3171,7 +3571,7 @@ where
         c: &Call<'_, '_>,
     ) -> ApiResult<RestReply> {
         let ns = scope_ns_def(ops.def, c.ns);
-        match (c.verb, c.info.subresource) {
+        let reply = match (c.verb, c.info.subresource) {
             (Verb::Get, "" | "status" | "approval" | "ephemeralcontainers" | "resize") => {
                 self.get_reply_erased(ops, c, ns).await
             }
@@ -3190,6 +3590,10 @@ where
                 Box::pin(self.delete_collection_reply_erased(ops, c, ns)).await
             }
             (_, _) => Err(ApiError::method_not_allowed()),
+        };
+        match crate::with_kind!(ops.def.id, |K| K::DEPRECATION_WARNING) {
+            Some(w) => with_warnings(reply, vec![w.to_owned()]),
+            None => reply,
         }
     }
 
@@ -3212,9 +3616,51 @@ where
         c: &Call<'_, '_>,
         ns: &str,
     ) -> ApiResult<RestReply> {
-        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        let n = negotiate(c.req.accept, EndpointKind::Get)?;
+        Self::validate_table_opts(c, n)?;
         let s = self.get_scale::<K>(ns, c.name()).await?;
-        message_reply(n, c.pretty(n), 200, &s)
+        self.scale_object_reply(c, n, 200, &s)
+    }
+
+    pub(crate) fn scale_object_reply(
+        &self,
+        c: &Call<'_, '_>,
+        n: Negotiated,
+        code: u16,
+        s: &rk_api_autoscaling::Scale,
+    ) -> ApiResult<RestReply> {
+        let pretty = c.pretty(n);
+        let body = match n.target {
+            Target::Object => encode_msg(s, n.format, pretty)?,
+            Target::Table => {
+                let opts = self.table_opts(c, n)?;
+                let t = crate::table::scale(s, &opts).map_err(|e| ApiError::wire(&e))?;
+                encode_msg(&t, n.format, pretty)?
+            }
+            Target::PartialObjectMetadata => {
+                let mut out = Vec::new();
+                let r = if n.format == WireFormat::Protobuf {
+                    rk_wire::encode_partial_protobuf(s, n.meta_version, &mut out)
+                } else {
+                    rk_wire::encode_partial_json(s, n.meta_version, &mut out)
+                };
+                r.map_err(|e| ApiError::wire(&e))?;
+                finish_partial_bytes(n.format, out)?
+            }
+            Target::PartialObjectMetadataList => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadataList, but the requested object is not a list (*autoscaling.Scale)",
+                ));
+            }
+        };
+        Ok(RestReply::Response(RestResponse {
+            code,
+            content_type: n.content_type(),
+            body,
+            resource_version: s.metadata.resource_version.clone(),
+            headers: vec![("Cache-Control", "no-cache, private".to_owned())],
+            ..RestResponse::default()
+        }))
     }
 
     async fn put_scale_reply<K: ApiKind>(
@@ -3274,9 +3720,11 @@ where
         ns: &str,
         kind: PatchKind,
     ) -> ApiResult<(rk_api_autoscaling::Scale, Vec<String>)> {
+        validate_json_patch_syntax(c.req.body)?;
         let fv = c.q().field_validation;
         let opts = DecodeOptions::with_validation(fv);
-        for _ in 0..MAX_RETRIES {
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let (entry, obj) = self.fetch_obj::<K>(ns, c.name()).await?;
             let read_rev = entry.mod_rev;
             let cur = crate::subresource::scale_of(&obj)?;
@@ -3308,7 +3756,7 @@ where
                 Ok(out) => return Ok((out, warnings)),
             }
         }
-        Err(ApiError::conflict_modified(qr::<K>(), c.name()))
+        Err(ApiError::patch_retry_timeout())
     }
 
     /// Validates negotiated `Table` query options (e.g. `includeObject`)
@@ -3356,9 +3804,10 @@ where
                 let t = obj.table_one(&opts).map_err(|e| ApiError::wire(&e))?;
                 encode_msg(&t, n.format, pretty)?
             }
-            Target::PartialObjectMetadata => {
-                encode_partial_object_erased(obj, n.format, n.meta_version)?
-            }
+            Target::PartialObjectMetadata => finish_partial_bytes(
+                n.format,
+                encode_partial_object_erased(obj, n.format, n.meta_version)?,
+            )?,
             Target::PartialObjectMetadataList => {
                 return Err(ApiError::not_acceptable(format!(
                     "you requested PartialObjectMetadataList, but the requested object is not a list (*{}.{})",
@@ -3444,6 +3893,7 @@ where
                 }));
             }
         }
+        let count = items.len();
         let body = match n.target {
             Target::Object => items.encode_list(meta, n.format, pretty)?,
             Target::Table => {
@@ -3451,7 +3901,7 @@ where
                 let t = items
                     .encode_table(&meta, &opts)
                     .map_err(|e| ApiError::wire(&e))?;
-                encode_msg(&t, n.format, pretty)?
+                encode_list_msg(&t, count, n.format, pretty)?
             }
             Target::PartialObjectMetadata => {
                 return Err(ApiError::not_acceptable(format!(
@@ -3460,9 +3910,10 @@ where
                     ops.def.list_kind,
                 )));
             }
-            Target::PartialObjectMetadataList => {
-                items.encode_partial_list(meta, n.format, n.meta_version)?
-            }
+            Target::PartialObjectMetadataList => finish_partial_bytes(
+                n.format,
+                items.encode_partial_list(meta, n.format, n.meta_version)?,
+            )?,
         };
         Ok(RestReply::Response(RestResponse {
             code: 200,
@@ -3735,9 +4186,14 @@ where
         kind: PatchKind,
         mode: UpdateMode,
     ) -> ApiResult<RestReply> {
+        // Upstream `endpoints/handlers/patch.go`: validate patch JSON syntax
+        // before fetching the object so a malformed PATCH on a missing object
+        // returns `400 Bad Request` rather than `404 NotFound` (`V3-malformed-patch`).
+        validate_json_patch_syntax(c.req.body)?;
         let fv = c.q().field_validation;
         let opts = DecodeOptions::with_validation(fv);
-        for _ in 0..MAX_RETRIES {
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let (entry, mut cur) = self.fetch_obj_erased(ops, ns, c.name()).await?;
             cur.stamp_type_meta();
             let read_rev = entry.mod_rev;
@@ -3784,7 +4240,7 @@ where
                 }
             }
         }
-        Err(ApiError::conflict_modified(ops.qr(), c.name()))
+        Err(ApiError::patch_retry_timeout())
     }
 
     async fn apply_reply_erased(
@@ -3805,7 +4261,8 @@ where
             sub: mode.subresource(),
             now: self.now(),
         };
-        for _ in 0..MAX_RETRIES {
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             req.now = self.now();
             if let ApplyRound::Done(out, warnings, code) =
                 Box::pin(self.apply_once_erased(ops, c, ns, mode, &req, &w)).await?
@@ -3813,7 +4270,7 @@ where
                 return self.object_reply_erased(ops, c, n, code, &*out, warnings);
             }
         }
-        Err(ApiError::conflict_modified(ops.qr(), c.name()))
+        Err(ApiError::patch_retry_timeout())
     }
 
     async fn apply_once_erased(
@@ -4475,7 +4932,7 @@ fn maybe_compress_response(resp: &mut RestResponse, accept_encoding: &str, accep
             ensure_vary_accept_encoding(resp);
         }
         crate::httpcache::ContentEncoding::Gzip => {
-            let compressed = crate::httpcache::gzip(resp.body_bytes());
+            let compressed = crate::httpcache::gzip_fast(resp.body_bytes());
             resp.shared_body = None;
             resp.body = compressed;
             resp.headers.push(("Content-Encoding", "gzip".to_owned()));
@@ -5184,5 +5641,291 @@ mod tests {
             target: WatchCacheTarget::Object,
         };
         assert!(cache.get(&probe0).is_some());
+    }
+
+    /// A large list body leaves with the staging buffer; the next large
+    /// list on the thread reserves its learned size up front (one
+    /// allocation, no doubling chain), and the thread never keeps more than
+    /// [`STAGE_KEEP_BYTES`] of staging capacity.
+    #[test]
+    fn large_list_reserves_learned_size_up_front() {
+        use crate::kind::types::ConfigMap;
+        fn list(n: usize, value_len: usize) -> <ConfigMap as ApiKind>::List {
+            let items = (0..n)
+                .map(|i| {
+                    let mut cm = ConfigMap {
+                        data: Some([("k".to_owned(), "v".repeat(value_len))].into()),
+                        ..ConfigMap::default()
+                    };
+                    cm.metadata.name = format!("cm-{i}");
+                    cm
+                })
+                .collect();
+            ConfigMap::new_list(ListMeta::default(), items)
+        }
+        fn kept() -> usize {
+            STAGE.with(|s| {
+                let v = s.take();
+                let cap = v.capacity();
+                s.set(v);
+                cap
+            })
+        }
+        // Fresh thread: no learned size, no staged buffer.
+        std::thread::spawn(|| {
+            let n = 300;
+            let big = list(n, 1000);
+            let cold = encode_list_msg(&big, n, WireFormat::Json, false).unwrap();
+            assert!(cold.len() > STAGE_KEEP_BYTES, "{}", cold.len());
+            assert_eq!(kept(), 0, "the large body took the staging buffer");
+            let per = cold.len().div_ceil(n);
+            let hint = (per + per / 8) * n;
+            let warm = encode_list_msg(&big, n, WireFormat::Json, false).unwrap();
+            assert_eq!(warm, cold);
+            assert_eq!(
+                warm.capacity(),
+                hint,
+                "the warm list stages into one up-front reservation"
+            );
+            assert_eq!(warm, encode_msg(&big, WireFormat::Json, false).unwrap());
+            // An over-estimate (small items) is not kept, and is corrected.
+            let small = encode_list_msg(&list(100, 1), 100, WireFormat::Json, false).unwrap();
+            assert!(small.len() <= STAGE_KEEP_BYTES, "{}", small.len());
+            assert!(kept() <= STAGE_KEEP_BYTES, "{}", kept());
+            let per_small = small.len().div_ceil(100);
+            assert_eq!(
+                LIST_ITEM_BYTES.with(core::cell::Cell::get),
+                per_small + per_small / 8
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Records every authorization (verb, resource, path) and denies
+    /// `secrets`.
+    /// `(verb, resource, path)` of every `authorize` call.
+    type SeenAuthz = Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+    struct CountingAuthz(SeenAuthz);
+
+    impl crate::auth::Authorizer for CountingAuthz {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> crate::auth::Decision {
+            self.0.lock().unwrap().push((
+                a.verb.to_owned(),
+                a.resource.to_owned(),
+                a.path.to_owned(),
+            ));
+            if a.resource == "secrets" {
+                crate::auth::Decision::Deny("no secrets".to_owned())
+            } else {
+                crate::auth::Decision::Allow
+            }
+        }
+    }
+
+    fn counting_pipeline() -> (
+        crate::pipeline::ApiPipeline<rk_mvcc_cacher::MvccCacher>,
+        SeenAuthz,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pipe = crate::pipeline::ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new())
+            .with_authorizer(CountingAuthz(Arc::clone(&seen)));
+        (pipe, seen)
+    }
+
+    fn get<'a>(target: &'a str, id: &'a Identity) -> RestRequest<'a> {
+        RestRequest {
+            method: Method::Get,
+            target,
+            accept: "application/json",
+            content_type: "application/json",
+            body: &[],
+            identity: id,
+            user_agent: "test/1.0",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        }
+    }
+
+    /// The HTTPS flow (pre-body check, then `handle_preauthorized_with_method`)
+    /// authorizes an allowed request exactly once; a query that fails to
+    /// convert is authorized again (the pre-body check used its path-only
+    /// fallback); a denied request stays denied; in-process `handle` still
+    /// authorizes.
+    #[tokio::test]
+    async fn preauthorized_request_authorizes_once() {
+        let (pipe, seen) = counting_pipeline();
+        let id = Identity::new("counted");
+        let take = || core::mem::take(&mut *seen.lock().unwrap());
+        for (target, verb, resource) in [
+            (
+                "/api/v1/namespaces/default/configmaps",
+                "list",
+                "configmaps",
+            ),
+            (
+                "/api/v1/namespaces/default/configmaps?watch=0",
+                "list",
+                "configmaps",
+            ),
+            (
+                "/api/v1/namespaces/default/configmaps?labelSelector=a%3Db",
+                "list",
+                "configmaps",
+            ),
+            (
+                "/api/v1/namespaces/default/configmaps/missing",
+                "get",
+                "configmaps",
+            ),
+            ("/version", "get", ""),
+            ("/apis", "get", ""),
+            ("/healthz", "get", ""),
+        ] {
+            pipe.authorize_request_with_method("GET", target, &id)
+                .await
+                .unwrap();
+            let r = pipe
+                .handle_preauthorized_with_method("GET", &get(target, &id))
+                .await
+                .into_response()
+                .unwrap();
+            assert_ne!(r.code, 403, "{target}");
+            let calls = take();
+            assert_eq!(calls.len(), 1, "{target}: {calls:?}");
+            assert_eq!(
+                (calls[0].0.as_str(), calls[0].1.as_str()),
+                (verb, resource),
+                "{target}"
+            );
+            // In-process (Loopback) dispatch authorizes on its own.
+            let r = pipe
+                .handle(&get(target, &id))
+                .await
+                .into_response()
+                .unwrap();
+            assert_ne!(r.code, 403, "{target}");
+            assert_eq!(take().len(), 1, "{target}");
+        }
+
+        // Unconvertible query: authorized twice, then the query error.
+        let bad = "/api/v1/namespaces/default/configmaps?timeoutSeconds=notanumber";
+        pipe.authorize_request_with_method("GET", bad, &id)
+            .await
+            .unwrap();
+        let r = pipe
+            .handle_preauthorized_with_method("GET", &get(bad, &id))
+            .await
+            .into_response()
+            .unwrap();
+        assert!(r.code == 400 || r.code == 422, "{}", r.code);
+        assert_eq!(take().len(), 2);
+
+        // Denied: the pre-body check refuses, and the in-process path too.
+        let secrets = "/api/v1/namespaces/default/secrets";
+        let e = pipe
+            .authorize_request_with_method("GET", secrets, &id)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), 403);
+        let r = pipe
+            .handle(&get(secrets, &id))
+            .await
+            .into_response()
+            .unwrap();
+        assert_eq!(r.code, 403);
+        assert_eq!(take().len(), 2);
+    }
+
+    /// Pre-body classification parses once and keeps its error behaviour:
+    /// a path that fails to route is rejected with the strict parse's error
+    /// (never authorized), an unconvertible query falls back to the path
+    /// (nameless `GET ?watch` authorizes `watch`), and public probes skip
+    /// the body even with a malformed query.
+    #[tokio::test]
+    async fn pre_body_parse_errors_and_fallbacks() {
+        let (pipe, seen) = counting_pipeline();
+        let id = Identity::new("counted");
+        let take = || core::mem::take(&mut *seen.lock().unwrap());
+        for target in [
+            "/api/v1/namespaces/a%2Fb/configmaps",
+            "/api/v1/namespaces/default/configmaps/%zz",
+            "/api/v1/namespaces/default/configmaps/a\\b?watch=true",
+        ] {
+            let e = pipe
+                .authorize_request_with_method("GET", target, &id)
+                .await
+                .unwrap_err();
+            let mut scratch = UrlScratch::new();
+            let want = ApiError::wire(
+                &rk_wire::parse_request_allow_dots(Method::Get, target, &mut scratch).unwrap_err(),
+            );
+            assert_eq!(
+                (e.code(), &e.status().message),
+                (want.code(), &want.status().message),
+                "{target}"
+            );
+            assert!(take().is_empty(), "{target}: never authorized");
+            // The impersonation / APF classification of the same target is
+            // the raw-path non-resource fallback.
+            let t = crate::auth::request_target_from_http_method("GET", target);
+            assert!(!t.resource_request, "{target}");
+            assert_eq!(t.verb, "get");
+            assert_eq!(t.path, target.split_once('?').map_or(target, |(p, _)| p));
+        }
+        let cases = [
+            (
+                "/api/v1/namespaces/default/configmaps?watch=true&timeoutSeconds=notanumber",
+                "watch",
+                "configmaps",
+                PreBodyDecision::Allow,
+            ),
+            (
+                "/api/v1/namespaces/default/configmaps/c?watch=true&timeoutSeconds=notanumber",
+                "get",
+                "configmaps",
+                PreBodyDecision::Allow,
+            ),
+            ("/healthz?verbose=%zz", "get", "", PreBodyDecision::SkipBody),
+            ("/livez/ping", "get", "", PreBodyDecision::SkipBody),
+            ("/version#frag", "get", "", PreBodyDecision::SkipBody),
+            ("/apis", "get", "", PreBodyDecision::Allow),
+        ];
+        for (target, verb, resource, decision) in cases {
+            let d = pipe
+                .authorize_request_with_method("GET", target, &id)
+                .await
+                .unwrap();
+            assert_eq!(d, decision, "{target}");
+            let calls = take();
+            assert_eq!(calls.len(), 1, "{target}: {calls:?}");
+            assert_eq!(
+                (calls[0].0.as_str(), calls[0].1.as_str()),
+                (verb, resource),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_json_patch_syntax_rejects_invalid_utf8_and_trailing_bytes() {
+        assert!(validate_json_patch_syntax(br#"{"spec":{"replicas":2}}"#).is_ok());
+        assert!(
+            validate_json_patch_syntax(b"  [{\"op\":\"add\",\"path\":\"/a\",\"value\":1}] \n")
+                .is_ok()
+        );
+
+        for bad in [
+            b"{\"a\":\"\xff\"}" as &[u8],
+            b"\x80",
+            b"{invalid}",
+            b"{\"a\":1} trailing",
+            b"",
+        ] {
+            let err = validate_json_patch_syntax(bad).unwrap_err();
+            assert_eq!(err.code(), 400, "expected 400 for {bad:?}");
+        }
     }
 }

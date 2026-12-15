@@ -37,6 +37,7 @@ use rk_client_api::{CreateOptions, RequestContext, RkClient};
 use rk_controller_manager::Kube;
 
 use crate::config::Ipv4Cidr;
+use crate::pod_cidr_migration::{self as migration, DaemonSetScan};
 
 /// Default `--node-cidr-mask-size` for IPv4 (upstream default `/24`).
 pub const DEFAULT_NODE_CIDR_MASK: u8 = 24;
@@ -155,6 +156,19 @@ pub struct IpamReport {
     pub reason: &'static str,
     /// Actionable message.
     pub message: String,
+    /// F-223: the legacy multi-block holder whose re-registration steps
+    /// the message carries (the controller re-renders them with the
+    /// tolerating DaemonSets it finds, [`no_free_block_legacy_message`]).
+    pub migration: Option<LegacyHolder>,
+}
+
+/// A Node holding a pre-IPAM multi-block `spec.podCIDR`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LegacyHolder {
+    /// Node name.
+    pub holder: String,
+    /// Its `spec.podCIDR`.
+    pub cidr: String,
 }
 
 /// In-memory block occupancy, rebuilt from the Nodes on every controller
@@ -221,6 +235,7 @@ impl NodeCidrAllocator {
                      --pod-cidr so the controller assigns a free block",
                     others.join(", ")
                 ),
+                None,
             );
         }
         out
@@ -253,13 +268,14 @@ impl NodeCidrAllocator {
             return Some(h.cidr.clone());
         }
         let Some(idx) = self.lowest_free() else {
-            let msg = if let Some((holder, cidr)) = self.multi_block_holder(node) {
-                format!(
-                    "no free /{} block left in the cluster pod CIDR {}: {}",
-                    self.policy.mask,
-                    self.policy.cluster,
-                    legacy_pod_cidr_steps(holder, cidr, self.policy)
-                )
+            let legacy = self
+                .multi_block_holder(node)
+                .map(|(holder, cidr)| LegacyHolder {
+                    holder: holder.to_owned(),
+                    cidr: cidr.to_owned(),
+                });
+            let msg = if let Some(h) = &legacy {
+                no_free_block_legacy_message(self.policy, h, None)
             } else {
                 format!(
                     "no free /{} block left in the cluster pod CIDR {} ({} blocks): delete \
@@ -270,7 +286,7 @@ impl NodeCidrAllocator {
                     self.policy.blocks()
                 )
             };
-            self.report(node, REASON_CIDR_NOT_AVAILABLE, msg);
+            self.report(node, REASON_CIDR_NOT_AVAILABLE, msg, legacy);
             return None;
         };
         let cidr = self.policy.block(idx).to_string();
@@ -295,9 +311,46 @@ impl NodeCidrAllocator {
     /// (`None`: it holds at most one block, or nothing).
     #[must_use]
     pub fn multi_block_hint(&self, node: &str) -> Option<String> {
+        self.multi_block_hint_with(node, None)
+    }
+
+    /// F-223: [`Self::multi_block_hint`] naming the tolerating DaemonSets
+    /// a [`migration::scan_tolerating_daemonsets`] found.
+    #[must_use]
+    pub fn multi_block_hint_with(
+        &self,
+        node: &str,
+        scan: Option<&DaemonSetScan>,
+    ) -> Option<String> {
         let h = self.held.get(node)?;
         let (s, e) = h.span?;
-        (e > s).then(|| legacy_pod_cidr_steps(node, &h.cidr, self.policy))
+        (e > s).then(|| legacy_pod_cidr_steps_with(node, &h.cidr, self.policy, scan))
+    }
+
+    /// F-141: why `node`'s recorded claim must not hand out pod addresses
+    /// (`None`: it may, or it has none). Outside the cluster pod CIDR, or
+    /// overlapping another Node's. A pre-IPAM multi-block claim alone is
+    /// allowed: it holds every block it touches ([`Self::multi_block_hint`]).
+    #[must_use]
+    pub fn claim_problem(&self, node: &str) -> Option<String> {
+        let h = self.held.get(node)?;
+        // A supernet of the cluster range has a span too (it touches every
+        // block) but would hand out addresses outside the pod network.
+        let inside = parse_pod_cidr(&h.cidr).is_some_and(|c| self.policy.cluster.contains_cidr(c));
+        if h.span.is_none() || !inside {
+            return Some(format!(
+                "spec.podCIDR {} is outside the cluster pod CIDR {}",
+                h.cidr, self.policy.cluster
+            ));
+        }
+        match self.overlap_of(node) {
+            Observe::Overlap(others) => Some(format!(
+                "spec.podCIDR {} overlaps the pod CIDR of node(s) {}",
+                h.cidr,
+                others.join(", ")
+            )),
+            Observe::Held | Observe::Outside => None,
+        }
     }
 
     /// The first other Node (by name) holding more than one block.
@@ -325,7 +378,13 @@ impl NodeCidrAllocator {
         }
     }
 
-    fn report(&mut self, node: &str, reason: &'static str, message: String) {
+    fn report(
+        &mut self,
+        node: &str,
+        reason: &'static str,
+        message: String,
+        migration: Option<LegacyHolder>,
+    ) {
         if self
             .reported
             .get(node)
@@ -339,6 +398,7 @@ impl NodeCidrAllocator {
             node: node.to_owned(),
             reason,
             message,
+            migration,
         });
     }
 
@@ -353,23 +413,123 @@ impl NodeCidrAllocator {
 ///
 /// `spec.podCIDR` is set-once and a running kubelet re-registers a deleted
 /// Node from its own (stale) configuration, so the Node is deleted while no
-/// kubelet runs on it (`--disable-agent`), and only after its pods are gone
-/// (none may keep an address of the old range).
+/// kubelet runs on it (`--disable-agent`), and only after no pod holds an
+/// address of the old range. F-146: the steps never discard node-local
+/// data on the operator's behalf: `kubectl drain` without
+/// `--delete-emptydir-data` stops at such pods so their data can be copied
+/// off first. F-166: every pod other than a DaemonSet's leaves through the
+/// drain (the Eviction API, so PodDisruptionBudgets apply); nothing uses a
+/// `NoExecute` taint, whose eviction deletes any untolerating pod outside
+/// the Eviction API. DaemonSet pods tolerate `unschedulable` and come back
+/// after a drain, so only once the drain succeeded a `NoSchedule` taint
+/// stops their re-creation (an existing daemon pod keeps running under it)
+/// and the operator evicts exactly the pods a DaemonSet owns, one at a
+/// time, by submitting a `policy/v1` Eviction to `pods/eviction` (rc6
+/// residual: reading a budget's allowed disruptions and then deleting
+/// reserves nothing, so concurrent maintenance could spend the same
+/// allowance first; the apiserver checks and charges each selecting budget
+/// atomically, or refuses with `429 TooManyRequests` and disrupts nothing;
+/// each Eviction carries a `uid` precondition, so a re-run never evicts a
+/// pod re-created under the same name).
+/// A refused eviction is re-run, with a bounded wait before the budget's
+/// owner is asked to make room; the steps deliberately offer no direct
+/// `kubectl delete pod` override (that would bypass the budget), and a pod
+/// the drain left that no DaemonSet owns is never evicted here: its owner
+/// moves it. RustKube nodes run no static pods
+/// (there is no manifest directory), so no mirror pod can hold an address.
+/// Before the Node is deleted, the API shows no pod on it and the node's
+/// host-local IPAM directory holds no address reservation. A new Node
+/// object carries neither the cordon nor the taint.
+///
+/// F-223: a DaemonSet that tolerates every taint ignores the migration
+/// taint and re-creates its pod, so the steps list such DaemonSets and
+/// give the explicit, opt-in nodeAffinity exclusion with its undo
+/// ([`crate::pod_cidr_migration`]); only hostNetwork pods (no pod-CIDR
+/// address) may be named out of the zero-pods count.
 #[must_use]
 pub fn legacy_pod_cidr_steps(holder: &str, cidr: &str, policy: NodeCidrPolicy) -> String {
+    legacy_pod_cidr_steps_with(holder, cidr, policy, None)
+}
+
+/// `CIDRNotAvailable` message for a node that finds no free block while
+/// `h` holds a legacy multi-block CIDR (`scan`: the tolerating DaemonSets
+/// found on `h`, `None`: not looked up).
+#[must_use]
+pub fn no_free_block_legacy_message(
+    policy: NodeCidrPolicy,
+    h: &LegacyHolder,
+    scan: Option<&DaemonSetScan>,
+) -> String {
+    format!(
+        "no free /{} block left in the cluster pod CIDR {}: {}",
+        policy.mask,
+        policy.cluster,
+        legacy_pod_cidr_steps_with(&h.holder, &h.cidr, policy, scan)
+    )
+}
+
+/// [`legacy_pod_cidr_steps`], naming the tolerating DaemonSets `scan`
+/// found (with their exact exclusion and undo patches) in steps (3), (4)
+/// and (6).
+#[must_use]
+pub fn legacy_pod_cidr_steps_with(
+    holder: &str,
+    cidr: &str,
+    policy: NodeCidrPolicy,
+    scan: Option<&DaemonSetScan>,
+) -> String {
+    let (detected3, detected4, detected6) = scan.map_or_else(Default::default, |sc| {
+        (
+            migration::step3_detected(holder, sc),
+            migration::step4_detected(sc),
+            migration::step6_detected(sc),
+        )
+    });
     format!(
         "node {holder} holds spec.podCIDR {cidr}, more than one /{mask} block of {cluster} \
          (assigned by a release before per-node pod CIDRs); a podCIDR cannot change in place, \
-         so no block is free for new nodes. To re-register {holder} with one block without \
-         losing workloads: (1) `kubectl drain {holder} --ignore-daemonsets \
-         --delete-emptydir-data`, then `kubectl delete pods -A --field-selector \
-         spec.nodeName={holder}` and wait until none are left; (2) restart its rustkube server \
-         once with --disable-agent (an agent: stop it) and run `kubectl delete node {holder}`; \
-         (3) start it again normally (an agent: without --pod-cidr): it re-registers with one \
-         block and drained workloads are scheduled again. Waiting nodes then get their blocks \
-         automatically",
+         so no block is free for new nodes. To re-register {holder} with one block: \
+         (1) copy off any data its pods keep only on this node (emptyDir, hostPath, local \
+         volumes): it does not move with them; \
+         (2) `kubectl drain {holder} --ignore-daemonsets` until it succeeds (evictions honor \
+         PodDisruptionBudgets, so it waits while a budget allows no disruption; it stops at \
+         pods with emptyDir data: back those up, then re-run with --delete-emptydir-data; \
+         never add --force or --disable-eviction: have the owner of a pod it refuses move it); \
+         (3) only after the drain succeeded, `kubectl taint node {holder} \
+         rustkube.io/pod-cidr-migration=:NoSchedule` so DaemonSets stop re-creating their pods \
+         there{guide3}{detected3}; then remove the pods the drain left: evict only pods owned by \
+         a DaemonSet \
+         (`kubectl get pods -A --field-selector spec.nodeName={holder} -o \
+         custom-columns=NS:.metadata.namespace,NAME:.metadata.name,UID:.metadata.uid,\
+         OWNER:.metadata.ownerReferences[0].kind` \
+         shows OWNER DaemonSet), one at a time through the Eviction API, which checks and \
+         charges their PodDisruptionBudgets atomically, pinned to the UID listed so a pod \
+         re-created under the same name is never evicted by a re-run: `echo \
+         '{{\"apiVersion\":\"policy/v1\",\"kind\":\"Eviction\",\"metadata\":\
+         {{\"name\":\"NAME\",\"namespace\":\"NS\"}},\"deleteOptions\":\
+         {{\"preconditions\":{{\"uid\":\"UID\"}}}}}}' | kubectl create --raw \
+         /api/v1/namespaces/NS/pods/NAME/eviction -f -` (a Conflict (409) means that pod is \
+         gone: list again); a TooManyRequests (429) refusal disrupted nothing: either a budget \
+         allows no disruption now or the apiserver is throttling requests, and re-running is \
+         right in both cases: re-run the same eviction every minute; refused for 30 minutes, \
+         have the budget's owner make room (scale the workload up, relax the budget, or, when \
+         the pod is not ready and the budget uses the default IfHealthyBudget, set its \
+         unhealthyPodEvictionPolicy: AlwaysAllow), then re-run it; a pod is never deleted \
+         directly (that bypasses its budget); a pod no DaemonSet owns is never evicted here: \
+         have its owner move it; \
+         (4) wait until `kubectl get pods -A --field-selector spec.nodeName={holder}` lists \
+         none{guide4}{detected4}, and on {holder} its data directory's cni/ipam/rustkube holds \
+         no file named after an IP address (each is an address still in use); \
+         (5) restart its rustkube server once with --disable-agent (an agent: stop it) so no \
+         kubelet re-registers the old range, then `kubectl delete node {holder}`; \
+         (6) start it again normally (an agent: without --pod-cidr): it re-registers with one \
+         block, without the cordon and taint, and workloads are scheduled again{guide6}\
+         {detected6}. Waiting nodes then get their blocks automatically",
         mask = policy.mask,
         cluster = policy.cluster,
+        guide3 = migration::step3_guidance(holder, scan),
+        guide4 = migration::step4_guidance(),
+        guide6 = migration::step6_guidance(),
     )
 }
 
@@ -411,7 +571,7 @@ impl SharedIpam {
 
 /// Best-effort legacy `core/v1` Warning Event about Node `node` (involved
 /// object uid = node name, as the kubelet does, so `kubectl describe node`
-/// lists it).
+/// lists it). Returns the Event's name once created (`None`: logged).
 pub async fn post_node_event<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -419,7 +579,7 @@ pub async fn post_node_event<C: RkClient>(
     component: &str,
     reason: &str,
     message: String,
-) {
+) -> Option<String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -447,17 +607,22 @@ pub async fn post_node_event<C: RkClient>(
     ev.count = 1;
     ev.type_ = "Warning".to_owned();
     ev.reporting_component = component.to_owned();
+    let name = ev.metadata.name.clone();
     let ev = Kube::new(ev);
-    if let Err(e) = Box::pin(client.create_typed(ctx, &ev, &CreateOptions::default())).await {
-        crate::log::warn(
-            "node-network",
-            "event_failed",
-            format!(
-                "node={} reason={reason} error={}",
-                crate::log::quote_value(node),
-                crate::log::quote_value(&e.to_string())
-            ),
-        );
+    match Box::pin(client.create_typed(ctx, &ev, &CreateOptions::default())).await {
+        Ok(_) => Some(name),
+        Err(e) => {
+            crate::log::warn(
+                "node-network",
+                "event_failed",
+                format!(
+                    "node={} reason={reason} error={}",
+                    crate::log::quote_value(node),
+                    crate::log::quote_value(&e.to_string())
+                ),
+            );
+            None
+        }
     }
 }
 
@@ -492,6 +657,42 @@ mod tests {
         assert_eq!(p.span(cidr("10.245.0.0/24")), None);
         let whole = NodeCidrPolicy::new(cidr("0.0.0.0/0"), 24).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(whole.block(0xff_ffff).to_string(), "255.255.255.0/24");
+    }
+
+    #[test]
+    fn claim_problem_refuses_outside_wider_and_overlapping_claims() {
+        // F-141: the local default CNI config hands out only a claim
+        // inside the cluster range that no other Node shares.
+        let mut a = alloc("10.244.0.0/16", 24);
+        assert_eq!(a.claim_problem("cp"), None, "no claim yet");
+        assert_eq!(a.allocate("cp").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(a.claim_problem("cp"), None);
+        // An rc2 whole-pool claim alone is fine (F-131 handles expansion).
+        let mut legacy = alloc("10.244.0.0/16", 24);
+        assert_eq!(legacy.observe("cp", "10.244.0.0/16"), Observe::Held);
+        assert_eq!(legacy.claim_problem("cp"), None);
+
+        let mut out = alloc("10.244.0.0/16", 24);
+        assert_eq!(out.observe("cp", "10.245.0.0/24"), Observe::Outside);
+        let why = out.claim_problem("cp").unwrap_or_default();
+        assert!(
+            why.contains("outside the cluster pod CIDR 10.244.0.0/16"),
+            "{why}"
+        );
+        assert_eq!(out.observe("wide", "10.0.0.0/8"), Observe::Held);
+        let why = out.claim_problem("wide").unwrap_or_default();
+        assert!(why.contains("outside the cluster pod CIDR"), "{why}");
+        assert_eq!(out.observe("v6", "fd00::/64"), Observe::Outside);
+        assert!(out.claim_problem("v6").is_some());
+
+        let mut dup = alloc("10.244.0.0/16", 24);
+        assert_eq!(dup.observe("w1", "10.244.3.0/24"), Observe::Held);
+        assert_eq!(
+            dup.observe("cp", "10.244.3.0/24"),
+            Observe::Overlap(vec!["w1".to_owned()])
+        );
+        let why = dup.claim_problem("cp").unwrap_or_default();
+        assert!(why.contains("overlaps the pod CIDR of node(s) w1"), "{why}");
     }
 
     #[test]
@@ -538,13 +739,49 @@ mod tests {
             .unwrap_or_else(|| panic!("no hint"));
         for want in [
             "node cp holds spec.podCIDR 10.244.0.0/16",
-            "kubectl drain cp",
+            "copy off any data",
+            "kubectl drain cp --ignore-daemonsets`",
+            "PodDisruptionBudgets",
+            "rustkube.io/pod-cidr-migration=:NoSchedule",
+            "evict only pods owned by a DaemonSet",
             "spec.nodeName=cp",
+            "cni/ipam/rustkube",
             "--disable-agent",
             "kubectl delete node cp",
         ] {
             assert!(hint.contains(want), "{want:?} missing: {hint}");
         }
+        // F-146: no up-front emptyDir discard.
+        assert!(
+            !hint.contains("--ignore-daemonsets --delete-emptydir-data"),
+            "{hint}"
+        );
+        // F-166: no NoExecute taint (it evicts any pod outside the Eviction
+        // API, bypassing PodDisruptionBudgets) and no direct pod deletion:
+        // DaemonSet pods are evicted after the PDB-honoring drain succeeded.
+        assert!(!hint.contains("NoExecute"), "{hint}");
+        assert!(!hint.contains("delete pods"), "{hint}");
+        assert!(!hint.contains("kubectl delete pod"), "{hint}");
+        let order: Vec<usize> = [
+            "(1)",
+            "(2)",
+            "until it succeeds",
+            "(3)",
+            "only after the drain succeeded",
+            ":NoSchedule",
+            "evict only pods owned by a DaemonSet",
+            "/eviction -f -",
+            "(4)",
+            "(5)",
+            "kubectl delete node",
+        ]
+        .iter()
+        .map(|m| {
+            hint.find(m)
+                .unwrap_or_else(|| panic!("{m} missing: {hint}"))
+        })
+        .collect();
+        assert!(order.is_sorted(), "{hint}");
         // A joining worker finds no block, and its report names the holder
         // and the steps instead of "use a larger --pod-cidr".
         assert_eq!(a.allocate("w1"), None);
@@ -617,6 +854,54 @@ mod tests {
         assert_eq!(a.allocate("w5").as_deref(), Some("10.244.5.0/24"));
         a.release("bad");
         assert_eq!(a.allocate("w6").as_deref(), Some("10.244.1.0/24"));
+    }
+
+    #[test]
+    fn residual_daemonset_pods_leave_through_the_eviction_api() {
+        // F-166 (rc6): reading a budget's ALLOWED DISRUPTIONS reserves
+        // nothing, so a later direct `kubectl delete pod` can spend an
+        // allowance concurrent maintenance already took. Each residual
+        // DaemonSet pod is submitted as a policy/v1 Eviction instead (the
+        // apiserver checks and charges the budget atomically, or refuses
+        // with 429 and disrupts nothing), and a refusal is re-run, never
+        // turned into a delete.
+        let policy =
+            NodeCidrPolicy::new(cidr("10.244.0.0/16"), 24).unwrap_or_else(|e| panic!("{e}"));
+        let hint = legacy_pod_cidr_steps("cp", "10.244.0.0/16", policy);
+        for want in [
+            "kubectl create --raw /api/v1/namespaces/NS/pods/NAME/eviction -f -",
+            r#"{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"NAME","namespace":"NS"},"deleteOptions":{"preconditions":{"uid":"UID"}}}"#,
+            "UID:.metadata.uid",
+            "TooManyRequests (429)",
+            "throttling",
+            "unhealthyPodEvictionPolicy: AlwaysAllow",
+            "re-run the same eviction",
+            "never deleted directly",
+        ] {
+            assert!(hint.contains(want), "{want:?} missing: {hint}");
+        }
+        assert!(
+            !hint.contains("kubectl delete pod"),
+            "residual pods must not be deleted outside the Eviction API: {hint}"
+        );
+        assert!(
+            !hint.contains("ALLOWED DISRUPTIONS"),
+            "a budget read must not gate a disruption: {hint}"
+        );
+        let order: Vec<usize> = [
+            "only after the drain succeeded",
+            ":NoSchedule",
+            "/eviction -f -",
+            "TooManyRequests",
+            "(4)",
+        ]
+        .iter()
+        .map(|m| {
+            hint.find(m)
+                .unwrap_or_else(|| panic!("{m} missing: {hint}"))
+        })
+        .collect();
+        assert!(order.is_sorted(), "{hint}");
     }
 
     #[test]

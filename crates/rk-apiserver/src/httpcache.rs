@@ -315,13 +315,22 @@ pub fn zstd_compress(data: &[u8]) -> Vec<u8> {
     zstd::bulk::compress(data, ZSTD_LEVEL).unwrap_or_default()
 }
 
-/// gzip (default level) of `data`.
+/// gzip (default level 6) of `data`: for bodies compressed once and cached
+/// (the discovery / OpenAPI [`Artifact`]s).
 #[must_use]
 pub fn gzip(data: &[u8]) -> Vec<u8> {
-    let mut enc = flate2::write::GzEncoder::new(
-        Vec::with_capacity(data.len() / 4 + 64),
-        flate2::Compression::default(),
-    );
+    gzip_level(data, flate2::Compression::default())
+}
+
+/// gzip (fastest level 1) of `data`: for dynamic per-request bodies, which
+/// are compressed synchronously on the serving thread for every response.
+#[must_use]
+pub fn gzip_fast(data: &[u8]) -> Vec<u8> {
+    gzip_level(data, flate2::Compression::fast())
+}
+
+fn gzip_level(data: &[u8], level: flate2::Compression) -> Vec<u8> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 4 + 64), level);
     // Writing into a `Vec` cannot fail.
     if enc.write_all(data).is_err() {
         return Vec::new();

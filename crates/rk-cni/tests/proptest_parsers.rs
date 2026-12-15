@@ -580,6 +580,26 @@ mod proptest_netlink {
             let _ = parse_rtmsg(&bytes);
             let _ = decode_rtax_mtu(&bytes);
             let _ = nlmsg_errno(&bytes);
+            // The VXLAN overlay and ethtool decoders (`overlay`, `ethtool`).
+            let mut links = Vec::new();
+            drop(rk_cni::overlay::parse_link_dump(&bytes, seq, &mut links));
+            prop_assert!(links.len() <= bytes.len() / (NLMSG_HDRLEN + 16));
+            let mut neighs = Vec::new();
+            drop(rk_cni::overlay::parse_neigh_dump(&bytes, seq, &mut neighs));
+            prop_assert!(neighs.len() <= bytes.len() / (NLMSG_HDRLEN + 12));
+            prop_assert!(rk_cni::overlay::parse_ndmsg(&bytes).is_some() == (bytes.len() >= 12));
+            prop_assert!(rk_cni::overlay::parse_link_details(&bytes).is_none() || bytes.len() >= 16);
+            let mut rules = Vec::new();
+            drop(rk_cni::overlay::parse_rule_dump(&bytes, seq, &mut rules));
+            prop_assert!(rules.len() <= bytes.len() / (NLMSG_HDRLEN + 12));
+            prop_assert!(rk_cni::overlay::parse_fib_rule(&bytes).is_some() == (bytes.len() >= 12));
+            drop(rk_cni::ethtool::parse_get_family_reply(&bytes, seq));
+            drop(rk_cni::ethtool::parse_features_get_reply(
+                &bytes,
+                seq,
+                23,
+                rk_cni::ethtool::TX_CHECKSUM_IP_GENERIC,
+            ));
         }
 
         #[test]
@@ -684,8 +704,13 @@ mod proptest_netlink {
 // ============================================================================ config
 
 const VERSIONS: &[&str] = &[
+    "0.1.0",
+    "0.2.0",
+    "0.3.0",
     "0.3.1",
+    "0.3.2",
     "0.4.0",
+    "0.5.0",
     "1.0.0",
     "1.1.0",
     "01.0.0",
@@ -893,6 +918,7 @@ fn cni_document() -> impl Strategy<Value = (Value, bool)> {
 #[derive(Debug)]
 struct Accepted {
     best: CniVersion,
+    /// The offered versions upstream `libcni` accepts (F-280: 0.1.0 – 1.1.0).
     one_x: BTreeSet<CniVersion>,
     name: String,
     plugins: Vec<Map<String, Value>>,
@@ -932,7 +958,12 @@ fn config_oracle(doc: &Value, is_conflist: bool) -> Option<Accepted> {
     let one_x: BTreeSet<CniVersion> = offered
         .iter()
         .filter_map(|v| parse_version(v))
-        .filter(|v| v.major == 1 && v.minor <= 1)
+        .filter(|v| {
+            matches!(
+                (v.major, v.minor, v.patch),
+                (0, 1..=2 | 4, 0) | (0, 3, 0..=1) | (1, 0..=1, 0)
+            )
+        })
         .collect();
     let best = *one_x.iter().next_back()?;
     let name = obj.get("name").and_then(Value::as_str).map(str::trim)?;

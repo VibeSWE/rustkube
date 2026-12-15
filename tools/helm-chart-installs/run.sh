@@ -12,12 +12,13 @@
 #
 # Unprivileged pre-flight (`rustkube server --fake-runtime`: everything except
 # real pod networking; reports PREFLIGHT-PASS, never PASS):
-#     tools/helm-chart-installs/run.sh --fake-runtime --bin-dir target/release
+#     tools/helm-chart-installs/run.sh --fake-runtime --bin-dir target/gate
 #
-# <dir> holds the release binaries rustkube, rustkube-server-single,
-# rustkube-anchor, rustkube-rt and rustkube-launch:
-#     cargo build --release --locked -p rustkube -p rustkube-server-single \
-#         -p rustkube-anchor -p rustkube-rt --bins
+# <dir> holds rustkube plus its role-name symlinks rustkube-server-single,
+# rustkube-anchor, rustkube-rt and rustkube-launch; this builds it and prints it
+# (gate profile -> target/gate/; RK_BUILD_PROFILE=release only for qualifying or
+# measured runs):
+#     tools/lib/build-rk.sh --default-profile gate
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)

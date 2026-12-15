@@ -403,8 +403,7 @@ fn named_events_gvr() -> GroupVersionResource {
 /// `true` when `gvr` addresses the shared core Event storage (`v1/events` or
 /// `events.k8s.io/*/events`).
 pub(crate) fn is_event_alias_gvr(gvr: &GroupVersionResource) -> bool {
-    (gvr.group.is_empty() && gvr.resource == "events")
-        || (gvr.group == "events.k8s.io" && gvr.resource == "events")
+    gvr.resource == "events" && (gvr.group.is_empty() || gvr.group == "events.k8s.io")
 }
 
 /// Per-group discovered `(served_versions, served_resources)` catalog used to

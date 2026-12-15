@@ -1260,8 +1260,32 @@ fn release_deleted_node(nodes: &[Arc<NodeObj>], ipam: &SharedIpam, name: &str) {
 
 /// Logs and posts (best effort) the queued Node IPAM problems as Warning
 /// Events on their Nodes.
-async fn post_ipam_reports<C: RkClient>(client: &C, ctx: &RequestContext, ipam: &SharedIpam) {
-    for r in ipam.with(crate::node_ipam::NodeCidrAllocator::take_reports) {
+///
+/// F-223: a report carrying a legacy holder's re-registration steps is
+/// re-rendered naming the DaemonSets on that holder that tolerate the
+/// migration taint ([`crate::pod_cidr_migration::scan_tolerating_daemonsets`]).
+/// The lookup is read-only (a Node get, pod and DaemonSet lists) and runs
+/// under the in-process controller-manager identity, which already reads
+/// pods and DaemonSets: the node controller's own role stays nodes and
+/// events only (no RBAC change, no migration row). It runs once per new
+/// report (reports are de-duplicated by message), never per loop.
+pub(crate) async fn post_ipam_reports<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    ipam: &SharedIpam,
+) {
+    let reports = ipam.with(crate::node_ipam::NodeCidrAllocator::take_reports);
+    let policy = ipam.with(|a| a.policy());
+    for mut r in reports {
+        if let Some(h) = r.migration.as_ref() {
+            let read = RequestContext::new(crate::authz::controller_manager_identity())
+                .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
+            let scan = Box::pin(crate::pod_cidr_migration::scan_tolerating_daemonsets(
+                client, &read, &h.holder,
+            ))
+            .await;
+            r.message = crate::node_ipam::no_free_block_legacy_message(policy, h, Some(&scan));
+        }
         log::warn(
             "node-ipam",
             r.reason,

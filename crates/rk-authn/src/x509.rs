@@ -78,6 +78,21 @@ impl CaBundle {
     /// Enforces `BasicConstraints(CA=true)`, explicit `KeyUsage(keyCertSign)`, and a
     /// non-inverted validity window `[notBefore, notAfter]` on every root CA certificate.
     pub fn from_der_certs(ders: &[&[u8]]) -> AuthResult<Self> {
+        Self::from_der_certs_inner(ders, false)
+    }
+
+    /// Like [`Self::from_der_certs`], but additionally permits legacy RFC 5280
+    /// §6.1.4 self-issued X.509 v1 root trust anchors (which carry no v3
+    /// extensions by definition, matching Go `crypto/x509` and upstream
+    /// Kubernetes `--client-ca-file` fixtures such as `hack/testdata/ca/ca.crt`).
+    ///
+    /// Every X.509 v2/v3 certificate — and every non-self-issued v1 certificate —
+    /// still strictly requires `BasicConstraints(CA=true)` and `KeyUsage(keyCertSign)`.
+    pub fn from_der_certs_allow_v1_roots(ders: &[&[u8]]) -> AuthResult<Self> {
+        Self::from_der_certs_inner(ders, true)
+    }
+
+    fn from_der_certs_inner(ders: &[&[u8]], allow_v1_roots: bool) -> AuthResult<Self> {
         if ders.is_empty() {
             return Err(AuthError::invalid_argument(
                 "CA bundle must contain at least one certificate",
@@ -87,15 +102,19 @@ impl CaBundle {
         let mut windows = Vec::with_capacity(ders.len());
         for &der_bytes in ders {
             let parsed = der::parse_certificate(der_bytes)?;
-            if !parsed.is_ca() {
-                return Err(AuthError::invalid_certificate(
-                    "trust anchor certificate is missing BasicConstraints(CA=true)",
-                ));
-            }
-            if !parsed.has_key_usage_extension() || !parsed.has_key_cert_sign() {
-                return Err(AuthError::invalid_certificate(
-                    "trust anchor certificate is missing KeyUsage(keyCertSign)",
-                ));
+            let is_legacy_v1_root =
+                allow_v1_roots && parsed.x509_version() == 1 && parsed.is_self_issued();
+            if !is_legacy_v1_root {
+                if !parsed.is_ca() {
+                    return Err(AuthError::invalid_certificate(
+                        "trust anchor certificate is missing BasicConstraints(CA=true)",
+                    ));
+                }
+                if !parsed.has_key_usage_extension() || !parsed.has_key_cert_sign() {
+                    return Err(AuthError::invalid_certificate(
+                        "trust anchor certificate is missing KeyUsage(keyCertSign)",
+                    ));
+                }
             }
             if parsed.not_before_unix > parsed.not_after_unix {
                 return Err(AuthError::invalid_certificate(
@@ -237,20 +256,56 @@ impl X509Authenticator {
         clock: &dyn Clock,
         finish: impl FnOnce(Identity) -> Identity,
     ) -> AuthResult<Arc<Identity>> {
+        self.authenticate_der_memo_arc(cache, leaf_der, intermediates, clock, finish)
+            .0
+    }
+
+    /// [`Self::authenticate_der_cached`], also reporting whether THIS call
+    /// was served from the memo ([`MemoLookup::Hit`]) or not
+    /// ([`MemoLookup::Miss`]: it ran a full verification, or was refused
+    /// before any lookup). The decision is the lookup's own, so concurrent
+    /// calls on one connection (HTTP/2 streams) never misreport each other
+    /// (F-254).
+    pub fn authenticate_der_memo(
+        &self,
+        cache: &X509ConnCache,
+        leaf_der: &[u8],
+        intermediates: &[&[u8]],
+        clock: &dyn Clock,
+        finish: impl FnOnce(Identity) -> Identity,
+    ) -> (AuthResult<Identity>, MemoLookup) {
+        let (result, lookup) =
+            self.authenticate_der_memo_arc(cache, leaf_der, intermediates, clock, finish);
+        (result.map(|id| id.as_ref().clone()), lookup)
+    }
+
+    /// [`Self::authenticate_der_memo`] returning a shared [`Arc<Identity>`] so
+    /// cache hits avoid cloning the verified [`Identity`].
+    pub fn authenticate_der_memo_arc(
+        &self,
+        cache: &X509ConnCache,
+        leaf_der: &[u8],
+        intermediates: &[&[u8]],
+        clock: &dyn Clock,
+        finish: impl FnOnce(Identity) -> Identity,
+    ) -> (AuthResult<Arc<Identity>>, MemoLookup) {
         let now_secs = clock.now_unix_secs();
         if now_secs < 0 {
             // Never consult the memo for a pre-epoch clock (fail closed).
             cache.clear();
-            return Err(AuthError::not_yet_valid(
-                "clock timestamp precedes Unix epoch",
-            ));
+            return (
+                Err(AuthError::not_yet_valid(
+                    "clock timestamp precedes Unix epoch",
+                )),
+                MemoLookup::Miss,
+            );
         }
         let bundle = self.current_bundle();
         if let Some(identity) = cache.lookup_arc(&bundle, now_secs, leaf_der, intermediates) {
-            return Ok(identity);
+            return (Ok(identity), MemoLookup::Hit);
         }
         cache.full_verifications.fetch_add(1, Ordering::Relaxed);
-        match verify_at(&bundle, leaf_der, intermediates, now_secs) {
+        let result = match verify_at(&bundle, leaf_der, intermediates, now_secs) {
             Ok(verified) => {
                 let identity = Arc::new(finish(verified.identity));
                 cache.store(CachedX509 {
@@ -268,7 +323,8 @@ impl X509Authenticator {
                 cache.clear();
                 Err(err)
             }
-        }
+        };
+        (result, MemoLookup::Miss)
     }
 
     /// [`Self::authenticate_der_cached_arc`] over a shared immutable peer chain
@@ -282,26 +338,46 @@ impl X509Authenticator {
         clock: &dyn Clock,
         finish: impl FnOnce(Identity) -> Identity,
     ) -> AuthResult<Arc<Identity>> {
+        self.authenticate_chain_memo_arc(cache, chain, clock, finish)
+            .0
+    }
+
+    /// [`Self::authenticate_chain_cached_arc`], also reporting whether THIS
+    /// call was served from the memo ([`MemoLookup::Hit`]) or ran a full
+    /// verification / failed before lookup ([`MemoLookup::Miss`], F-254).
+    pub fn authenticate_chain_memo_arc(
+        &self,
+        cache: &X509ConnCache,
+        chain: &Arc<[Box<[u8]>]>,
+        clock: &dyn Clock,
+        finish: impl FnOnce(Identity) -> Identity,
+    ) -> (AuthResult<Arc<Identity>>, MemoLookup) {
         let now_secs = clock.now_unix_secs();
         if now_secs < 0 {
             cache.clear();
-            return Err(AuthError::not_yet_valid(
-                "clock timestamp precedes Unix epoch",
-            ));
+            return (
+                Err(AuthError::not_yet_valid(
+                    "clock timestamp precedes Unix epoch",
+                )),
+                MemoLookup::Miss,
+            );
         }
         let bundle = self.current_bundle();
         if let Some(identity) = cache.lookup_shared_arc(&bundle, now_secs, chain) {
-            return Ok(identity);
+            return (Ok(identity), MemoLookup::Hit);
         }
         let Some((leaf, rest)) = chain.split_first() else {
             cache.clear();
-            return Err(AuthError::invalid_certificate(
-                "empty client certificate chain",
-            ));
+            return (
+                Err(AuthError::invalid_certificate(
+                    "empty client certificate chain",
+                )),
+                MemoLookup::Miss,
+            );
         };
         let intermediates: Vec<&[u8]> = rest.iter().map(Box::as_ref).collect();
         cache.full_verifications.fetch_add(1, Ordering::Relaxed);
-        match verify_at(&bundle, leaf, &intermediates, now_secs) {
+        let result = match verify_at(&bundle, leaf, &intermediates, now_secs) {
             Ok(verified) => {
                 let identity = Arc::new(finish(verified.identity));
                 cache.store(CachedX509 {
@@ -316,7 +392,8 @@ impl X509Authenticator {
                 cache.clear();
                 Err(err)
             }
-        }
+        };
+        (result, MemoLookup::Miss)
     }
 
     /// Authenticates a PEM-encoded client certificate chain (leaf first, intermediates after).
@@ -415,6 +492,17 @@ fn verify_at(
         vec![x509_credential_id(leaf_der)],
     );
     Ok(Verified { identity, window })
+}
+
+/// Whether one [`X509Authenticator::authenticate_der_memo`] call was
+/// served from its connection's [`X509ConnCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoLookup {
+    /// Served from the memo: no chain verification ran.
+    Hit,
+    /// Not served from the memo (a full verification ran, or the call was
+    /// refused before any lookup).
+    Miss,
 }
 
 /// Per-connection memo of one successful X.509 authentication.
@@ -1341,5 +1429,101 @@ mod tests {
             .unwrap();
         assert!(!Arc::ptr_eq(&s1, &s3));
         assert_eq!(shared_cache.full_verifications(), 2);
+    }
+
+    #[test]
+    fn legacy_x509_v1_root_ca_authenticates_client_leaf_under_allow_v1_roots() {
+        use crate::der::{
+            OID_COMMON_NAME, encode_oid, encode_sequence, encode_set, encode_utf8_string,
+        };
+        let now = 1_750_000_000_i64;
+        let clock = FixedClock::new(now);
+        let rng = SystemRandom::new();
+        let ca_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let ca_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ca_pkcs8.as_ref(), &rng)
+                .unwrap();
+
+        let mut cn_atv = encode_oid(OID_COMMON_NAME);
+        cn_atv.extend_from_slice(&encode_utf8_string("legacy-v1-ca"));
+        let ca_name = encode_sequence(&encode_set(&encode_sequence(&cn_atv)));
+
+        // X.509 v1 root CA: omits [0] version tag (defaults to v1) and has no extensions.
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&der::encode_integer_unsigned(&[0x01, 0x02, 0x03]));
+        tbs_body.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        tbs_body.extend_from_slice(&ca_name);
+        let mut validity = Vec::new();
+        validity.extend_from_slice(&der::encode_x509_time(now - 60).unwrap());
+        validity.extend_from_slice(&der::encode_x509_time(now + 86_400).unwrap());
+        tbs_body.extend_from_slice(&encode_sequence(&validity));
+        tbs_body.extend_from_slice(&ca_name);
+        tbs_body.extend_from_slice(&der::encode_ec_p256_spki(ca_kp.public_key().as_ref()).unwrap());
+        let tbs_der = encode_sequence(&tbs_body);
+        let sig = ca_kp.sign(&rng, &tbs_der).unwrap();
+        let mut cert_body = tbs_der;
+        cert_body.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        cert_body.extend_from_slice(&der::encode_bit_string(sig.as_ref(), 0));
+        let v1_ca_der = encode_sequence(&cert_body);
+
+        // Production strict `from_der_certs` still rejects v1 root CAs.
+        assert!(CaBundle::from_der_certs(&[v1_ca_der.as_slice()]).is_err());
+
+        // `from_der_certs_allow_v1_roots` accepts the self-issued v1 root CA.
+        let bundle = CaBundle::from_der_certs_allow_v1_roots(&[v1_ca_der.as_slice()]).unwrap();
+        let authn = X509Authenticator::new(bundle);
+
+        // Sign a v3 client leaf cert under the v1 root CA and verify authentication succeeds.
+        let leaf_pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let leaf_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, leaf_pkcs8.as_ref(), &rng)
+                .unwrap();
+        let mut leaf_cn = encode_oid(OID_COMMON_NAME);
+        leaf_cn.extend_from_slice(&encode_utf8_string("v1-client"));
+        let leaf_name = encode_sequence(&encode_set(&encode_sequence(&leaf_cn)));
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&der::encode_extension(
+            OID_BASIC_CONSTRAINTS,
+            true,
+            &encode_sequence(&[]),
+        ));
+        exts.extend_from_slice(&der::encode_extension(
+            OID_KEY_USAGE,
+            true,
+            &der::encode_bit_string(&[0x80], 7),
+        ));
+        exts.extend_from_slice(&der::encode_extension(
+            der::OID_EXT_KEY_USAGE,
+            false,
+            &encode_sequence(&der::encode_oid(der::OID_EKU_CLIENT_AUTH)),
+        ));
+        let mut l_tbs = Vec::new();
+        l_tbs.extend_from_slice(&der::encode_tlv(
+            TAG_CTX_EXPLICIT_0,
+            &der::encode_integer_unsigned(&[2]),
+        ));
+        l_tbs.extend_from_slice(&der::encode_integer_unsigned(&[0x04, 0x05]));
+        l_tbs.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        l_tbs.extend_from_slice(&ca_name);
+        l_tbs.extend_from_slice(&encode_sequence(&validity));
+        l_tbs.extend_from_slice(&leaf_name);
+        l_tbs.extend_from_slice(&der::encode_ec_p256_spki(leaf_kp.public_key().as_ref()).unwrap());
+        l_tbs.extend_from_slice(&der::encode_tlv(
+            der::TAG_CTX_EXPLICIT_3,
+            &encode_sequence(&exts),
+        ));
+        let l_tbs_der = encode_sequence(&l_tbs);
+        let l_sig = ca_kp.sign(&rng, &l_tbs_der).unwrap();
+        let mut l_cert = l_tbs_der;
+        l_cert.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        l_cert.extend_from_slice(&der::encode_bit_string(l_sig.as_ref(), 0));
+        let leaf_der = encode_sequence(&l_cert);
+
+        let id = authn.authenticate_der(&leaf_der, &[], &clock).unwrap();
+        assert_eq!(id.username, "v1-client");
+
+        // A v3 leaf cert is STILL rejected as a trust anchor even under allow_v1_roots.
+        assert!(CaBundle::from_der_certs_allow_v1_roots(&[leaf_der.as_slice()]).is_err());
     }
 }

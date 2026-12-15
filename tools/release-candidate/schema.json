@@ -133,6 +133,7 @@
         "verdict": { "enum": ["PASS", "FAIL", "INCOMPLETE"] },
         "counts_for_gate": { "type": "boolean" },
         "log_ref": { "type": "string", "minLength": 1 },
+        "conformance_run_id": { "type": "string", "minLength": 1 },
         "verified_binaries": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }

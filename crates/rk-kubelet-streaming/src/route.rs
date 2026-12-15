@@ -8,8 +8,9 @@ use crate::backend::{ContainerRef, PodRef, StreamRequest};
 
 /// Longest accepted request path.
 pub const MAX_PATH_LEN: usize = 1024;
-/// Longest accepted raw query string.
-pub const MAX_QUERY_LEN: usize = 16 * 1024;
+/// Longest accepted raw query string (1 MiB, matching upstream Go
+/// `http.DefaultMaxHeaderBytes` so long `kubectl exec` commands succeed).
+pub const MAX_QUERY_LEN: usize = 1024 * 1024;
 /// Most `key=value` pairs accepted in one query.
 pub const MAX_QUERY_PAIRS: usize = 256;
 /// Most `command` arguments accepted for `/exec`.
@@ -35,6 +36,10 @@ pub enum Route {
     StatsSummary,
     /// `/healthz`.
     Healthz,
+    /// `/configz`: the kubelet's effective configuration as upstream's
+    /// `component-base/configz` document, `{"kubeletconfig": {…}}` (a
+    /// `kubelet.config.k8s.io/v1beta1` `KubeletConfiguration`).
+    Configz,
 }
 
 /// HTTP methods a kubelet route may be called with.
@@ -75,7 +80,9 @@ impl Route {
             Self::Exec(_) | Self::Attach(_) | Self::PortForward(_) | Self::StatsSummary => {
                 AllowedMethods::GetOrPost
             }
-            Self::ContainerLogs(_) | Self::MetricsResource | Self::Healthz => AllowedMethods::Get,
+            Self::ContainerLogs(_) | Self::MetricsResource | Self::Healthz | Self::Configz => {
+                AllowedMethods::Get
+            }
         }
     }
 
@@ -227,6 +234,7 @@ pub fn parse_route(path: &str) -> Result<Route, RouteError> {
     }
     match *segs {
         ["healthz"] => Ok(Route::Healthz),
+        ["configz"] => Ok(Route::Configz),
         ["metrics", "resource"] => Ok(Route::MetricsResource),
         ["stats", "summary"] => Ok(Route::StatsSummary),
         ["containerLogs", ns, pod, c] => container_ref(ns, pod, None, c).map(Route::ContainerLogs),
@@ -463,6 +471,11 @@ mod tests {
                 "{bad}"
             );
         }
+        let r = parse_route("/configz").unwrap();
+        assert_eq!(r, Route::Configz);
+        assert_eq!(r.methods(), AllowedMethods::Get);
+        assert!(!r.is_streaming());
+        assert_eq!(parse_route("/configz/x"), Err(RouteError::NotFound));
         let r = parse_route("/stats/summary").unwrap();
         assert_eq!(r, Route::StatsSummary);
         assert_eq!(r.methods(), AllowedMethods::GetOrPost);

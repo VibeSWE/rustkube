@@ -114,7 +114,6 @@ impl ExecSession {
         }
         None
     }
-
     /// Never blocks: the Kubernetes exit code once it is known (published by
     /// `PIDFD_INFO_EXIT`, or relayed), else `None` (still running, not
     /// published yet, or unavailable).
@@ -143,8 +142,10 @@ impl ExecSession {
             Ok(Some((m, _))) if m.op == crate::launch::EXEC_STATUS_RECORD && m.pid == self.pid => m
                 .status
                 .map(|raw| WaitStatus::from_raw(raw).k8s_exit_code()),
-            // EOF without a record (the relay died, e.g. `cgroup.kill`), or a
-            // malformed / foreign record: no status, for good.
+            // EOF without a record (the relay died: it lives outside the
+            // container cgroup since F-271, so a container `cgroup.kill` no
+            // longer reaches it), or a malformed / foreign record: no status,
+            // for good.
             Ok(_) | Err(_) => None,
         };
         *self.relayed.get_or_init(|| got)
@@ -167,6 +168,21 @@ pub fn api_error(code: ErrorCode, message: &str) -> io::Error {
         }
     };
     io::Error::new(kind, ApiError(format!("{code}: {message}")))
+}
+
+/// F-303: the container spec of the `AppArmor` capability probe
+/// ([`Client::apparmor_localhost_support`]). It names no container and no
+/// pod, so every rt refuses it (`id and pod_uid are required`, or earlier)
+/// before any side effect; only its `AppArmor` tag tells an rt that decodes
+/// it from one that does not.
+#[must_use]
+pub fn apparmor_probe_spec() -> ContainerSpec {
+    ContainerSpec {
+        id: None,
+        pod_uid: None,
+        apparmor_profile: Some("rk-capability-probe".to_owned()),
+        ..ContainerSpec::default()
+    }
 }
 
 /// `true` for an rt `Error` *answer* ([`api_error`]): a definitive outcome,
@@ -203,6 +219,31 @@ fn is_peer_drop(e: &io::Error) -> bool {
         e.kind(),
         io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
     )
+}
+
+/// [`is_peer_drop`] or an aborted connection: the peer went away.
+/// F-295 follow-up: an rt reporting API v3+ refused a v2 sandbox request it
+/// must serve; falling back to v1 would drop every sandbox's `user_ns`.
+#[cold]
+#[inline(never)]
+fn v3_refused_v2_sandboxes() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "rt reports API v3+ but refused a v2 sandbox request; not falling back to v1 (no user_ns)",
+    )
+}
+
+fn is_drop(e: &io::Error) -> bool {
+    is_peer_drop(e) || e.kind() == io::ErrorKind::ConnectionAborted
+}
+
+/// What a side-effect-free capability probe resent after a peer drop got
+/// ([`Client::resend_after_drop`]).
+enum Resent<T> {
+    /// The rt's answer to the resent probe (on a fresh connection).
+    Answer(io::Result<T>),
+    /// The same rt dropped the probe twice: it predates the request.
+    Predates,
 }
 
 /// R3 P1-1: the transport failed after an exec request was sent, so the
@@ -264,6 +305,42 @@ fn is_v2_fallback_err(e: &io::Error) -> bool {
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
     )
+}
+
+/// The [`AttachStreams`] of a [`Response::Attach`] and its fds.
+fn attach_from_fds(has_stdin: bool, tty: bool, fds: Vec<OwnedFd>) -> io::Result<AttachStreams> {
+    let mut it = fds.into_iter();
+    let stdout = it
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no stdout fd"))?;
+    let stderr = it
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no stderr fd"))?;
+    let fd2 = if has_stdin || tty {
+        Some(
+            it.next()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no stdin/tty fd"))?,
+        )
+    } else {
+        None
+    };
+    let (stdin_fd, tty_master) = match (fd2, tty) {
+        (Some(master), true) => {
+            let stdin = if has_stdin {
+                Some(master.try_clone()?)
+            } else {
+                None
+            };
+            (stdin, Some(master))
+        }
+        (fd, _) => (fd, None),
+    };
+    Ok(AttachStreams {
+        stdin: stdin_fd,
+        stdout,
+        stderr: Some(stderr),
+        tty_master,
+    })
 }
 
 impl Client {
@@ -693,6 +770,82 @@ impl Client {
         }
     }
 
+    /// F-295: decides whether the failure `first` of a v2 sandbox request
+    /// ([`Request::ListSandboxesV2`] / [`Request::SnapshotV2`]) proves the
+    /// peer predates it — the only case in which this client may fall back
+    /// to the v1 requests for good (they carry no `user_ns`, so every
+    /// `hostUsers: false` sandbox would then look unisolated and be killed):
+    /// an API `Unsupported` answer, or the same rt dropping the request twice
+    /// ([`Self::resend_after_drop`]); then `Ok(None)` (on a usable
+    /// connection). The retried request's answer is `Ok(Some(_))`.
+    ///
+    /// An rt whose `Version` reports [`api::API_VERSION_V3`] or later never
+    /// predates the v2 sandbox requests (v3 came after them), so its refusal
+    /// is never a reason to fall back: the client stays undecided and the
+    /// caller gets an error (F-295 follow-up).
+    ///
+    /// # Errors
+    /// `first` when the rt changed between the attempts (nothing is decided:
+    /// the next call probes again), the retry's own failure, or a refusal by
+    /// an rt that reports API v3 or later.
+    fn retry_sandbox_v2<T>(
+        &mut self,
+        first: io::Error,
+        v2: fn(&mut Self) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        if first.kind() != io::ErrorKind::Unsupported {
+            match self.resend_after_drop(first, v2)? {
+                Resent::Answer(Ok(out)) => return Ok(Some(out)),
+                Resent::Answer(Err(e)) if e.kind() != io::ErrorKind::Unsupported => return Err(e),
+                Resent::Answer(Err(_)) | Resent::Predates => {}
+            }
+        }
+        self.ensure_negotiated()?;
+        if self.proto >= api::API_VERSION_V3 {
+            return Err(v3_refused_v2_sandboxes());
+        }
+        Ok(None)
+    }
+
+    /// F-295: a dropped connection is not proof that the rt predates a
+    /// request — an rt killed or restarted under the connection drops it
+    /// too. Reconnects, learns the rt's identity (`Version` generation and
+    /// pid), resends the side-effect-free `probe` once and returns what it
+    /// got ([`Resent::Answer`]); only when the SAME rt (identity unchanged
+    /// across the second drop) drops it again does the rt predate it
+    /// ([`Resent::Predates`], on a fresh negotiated connection).
+    ///
+    /// # Errors
+    /// `first` when the rt changed between the attempts (nothing is decided:
+    /// the next call probes again), or a reconnect / `Version` failure.
+    fn resend_after_drop<T>(
+        &mut self,
+        first: io::Error,
+        probe: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<Resent<T>> {
+        self.reconnect()?;
+        let before = self.version()?;
+        match probe(self) {
+            Err(e) if is_drop(&e) => {}
+            answer => return Ok(Resent::Answer(answer)),
+        }
+        self.reconnect()?;
+        let after = self.version()?;
+        if (after.generation, after.pid) == (before.generation, before.pid) {
+            Ok(Resent::Predates)
+        } else {
+            Err(first)
+        }
+    }
+
+    /// Re-establishes [`Request::ExecOwned`] support on a connection a
+    /// capability probe reconnected (R3 P1-1: decided before any command).
+    fn reprobe_exec_owned(&mut self) -> io::Result<()> {
+        if self.legacy_exec || self.exec_owned_confirmed {
+            return Ok(());
+        }
+        self.probe_exec_owned()
+    }
     /// `ListSandboxes` (all chunks): negotiates [`Request::ListSandboxesV2`]
     /// (carrying `user_ns` metadata) with automatic v1 [`Request::ListSandboxes`]
     /// fallback against older runtimes.
@@ -707,8 +860,9 @@ impl Client {
                     return Ok(all);
                 }
                 Err(e) if self.sandbox_v2.is_none() && is_v2_fallback_err(&e) => {
-                    if e.kind() != io::ErrorKind::Unsupported {
-                        self.reconnect()?;
+                    if let Some(all) = self.retry_sandbox_v2(e, Self::list_sandboxes_v2_inner)? {
+                        self.sandbox_v2 = Some(true);
+                        return Ok(all);
                     }
                     self.sandbox_v2 = Some(false);
                 }
@@ -765,9 +919,9 @@ impl Client {
                     return Ok(out);
                 }
                 Err(e) if self.sandbox_v2.is_none() && is_v2_fallback_err(&e) => {
-                    if e.kind() != io::ErrorKind::Unsupported {
-                        self.reconnect()?;
-                        self.ensure_negotiated()?;
+                    if let Some(out) = self.retry_sandbox_v2(e, Self::snapshot_v2_inner)? {
+                        self.sandbox_v2 = Some(true);
+                        return Ok(out);
                     }
                     self.sandbox_v2 = Some(false);
                 }
@@ -1066,6 +1220,111 @@ impl Client {
         Ok(ExecSession::new(pid, pidfd, it.collect(), relay))
     }
 
+    /// F-303: whether this rt applies `Localhost` `AppArmor` profiles (to
+    /// a container's init and every exec, F-286). An rt from rc13 on says so
+    /// ([`Request::Capabilities`]); one that predates that op drops the
+    /// connection, and is then asked with [`apparmor_probe_spec`] — an
+    /// `AppArmor`-tagged create that can never create anything (no id): an
+    /// rt that decodes the tag refuses it with an API error (rc12: applies
+    /// `Localhost`), one that does not (rc11) drops the connection.
+    ///
+    /// A drop is decided by [`Self::resend_after_drop`]: only the SAME rt
+    /// (pid + generation) dropping the resent probe means "predates"; an
+    /// rt that restarted in between is an error (undecided, probe again).
+    ///
+    /// # Errors
+    /// Undecided: transport errors, an rt restart mid-probe, or an answer
+    /// that is neither a refusal nor a drop. Callers treat that as unknown
+    /// (fail closed for exec), never as "applies" or "predates".
+    pub fn apparmor_localhost_support(&mut self) -> io::Result<bool> {
+        let explicit = match self.capabilities_once() {
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                match self.resend_after_drop(e, Self::capabilities_once)? {
+                    Resent::Answer(r) => r?,
+                    Resent::Predates => None,
+                }
+            }
+            r => r?,
+        };
+        if let Some(bits) = explicit {
+            return Ok(bits & api::CAP_APPARMOR_LOCALHOST != 0);
+        }
+        match self.apparmor_create_probe() {
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                match self.resend_after_drop(e, Self::apparmor_create_probe)? {
+                    Resent::Answer(r) => r.map(|()| true),
+                    Resent::Predates => Ok(false),
+                }
+            }
+            r => r.map(|()| true),
+        }
+    }
+
+    /// F-301: whether this rt attaches the default-deny device cgroup
+    /// program to non-privileged containers right now
+    /// ([`api::CAP_DEVICE_CGROUP`]; it can change while the rt runs, so it
+    /// is never cached). An rt that predates [`Request::Capabilities`] (it
+    /// drops the connection, or answers `Unsupported`) predates F-301 too:
+    /// `false`.
+    ///
+    /// # Errors
+    /// Undecided: transport errors, or an rt restart mid-probe
+    /// ([`Self::resend_after_drop`]).
+    pub fn device_cgroup_support(&mut self) -> io::Result<bool> {
+        self.supports_capability(api::CAP_DEVICE_CGROUP)
+    }
+
+    /// F-300: whether this rt creates device-plugin devices
+    /// ([`api::CAP_DEVICE_MAPPINGS`]). An rt that answers
+    /// [`Request::Capabilities`] without the bit, answers it `Unsupported`,
+    /// or predates it (the SAME rt drops the resent request,
+    /// [`Self::resend_after_drop`]) does not.
+    ///
+    /// # Errors
+    /// Undecided: transport errors or an rt restart mid-probe. Callers
+    /// treat that as unknown, never as "creates devices".
+    pub fn device_mappings_support(&mut self) -> io::Result<bool> {
+        self.supports_capability(api::CAP_DEVICE_MAPPINGS)
+    }
+
+    fn supports_capability(&mut self, mask: u64) -> io::Result<bool> {
+        let bits = match self.capabilities_once() {
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                match self.resend_after_drop(e, Self::capabilities_once)? {
+                    Resent::Answer(r) => r?,
+                    Resent::Predates => None,
+                }
+            }
+            r => r?,
+        };
+        Ok(bits.is_some_and(|b| b & mask != 0))
+    }
+
+    /// [`Request::Capabilities`]: `Some(bits)`, or `None` when the rt
+    /// answers `Unsupported`.
+    fn capabilities_once(&mut self) -> io::Result<Option<u64>> {
+        let req_id = self.send(Request::Capabilities)?;
+        match self.response(req_id) {
+            Ok((Response::Capabilities { bits }, _)) => Ok(Some(bits)),
+            Ok((other, _)) => Err(unexpected(&other)),
+            Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::Unsupported => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Sends [`apparmor_probe_spec`]; `Ok` = the rt decoded its `AppArmor`
+    /// tag and refused the id-less spec with an API error.
+    fn apparmor_create_probe(&mut self) -> io::Result<()> {
+        let req_id = self.send(Request::CreateContainer(Box::new(apparmor_probe_spec())))?;
+        match self.response(req_id) {
+            Err(e) if is_api_error(&e) => Ok(()),
+            Ok((other, _)) => Err(io::Error::other(format!(
+                "AppArmor capability probe was answered {other:?} instead of being refused"
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Side-effect-free probe for [`Request::ExecWithStatus`] (same contract
     /// as [`Self::probe_exec_owned_tty`]: an empty `argv` is refused with
     /// `InvalidArgument` by an rt that knows it; an rt that predates it drops
@@ -1076,71 +1335,88 @@ impl Client {
     /// # Errors
     /// Transport errors (also a peer drop on a subscribed connection).
     fn probe_exec_with_status(&mut self, id: ContainerId) -> io::Result<()> {
-        let req_id = self.send(Request::ExecWithStatus {
-            id,
-            argv: Vec::new(),
-            tty: false,
-            rows: 0,
-            cols: 0,
-        })?;
-        match self.response(req_id) {
+        let probe = move |c: &mut Self| {
+            let req_id = c.send(Request::ExecWithStatus {
+                id,
+                argv: Vec::new(),
+                tty: false,
+                rows: 0,
+                cols: 0,
+            })?;
+            c.response(req_id)
+        };
+        let answer = match probe(self) {
+            // F-295: only the same rt dropping the probe twice predates it.
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                match self.resend_after_drop(e, probe)? {
+                    Resent::Answer(a) => a,
+                    Resent::Predates => {
+                        self.legacy_status_exec = true;
+                        return self.reprobe_exec_owned();
+                    }
+                }
+            }
+            a => a,
+        };
+        match answer {
             Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::InvalidInput => {
                 self.status_exec_confirmed = true;
-                Ok(())
             }
             Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::Unsupported => {
                 self.legacy_status_exec = true;
-                Ok(())
             }
-            Err(e) if !self.subscribed && is_peer_drop(&e) => {
-                self.reconnect()?;
-                self.probe_exec_owned()?;
-                self.legacy_status_exec = true;
-                Ok(())
-            }
-            Ok((other, _)) => Err(unexpected(&other)),
-            Err(e) => Err(e),
+            Ok((other, _)) => return Err(unexpected(&other)),
+            Err(e) => return Err(e),
         }
+        self.reprobe_exec_owned()
     }
-
     /// R3 P1-1: decides `ExecOwned` support **before** any command is sent,
     /// with `ExecAck{exec_req_id: 0}` — a no-op on every rt (`0` is never a
     /// request id): an rt that has `ExecOwned` answers `NotFound` (or `Ok`,
     /// the R2 rt), one that predates it answers `Unsupported` or drops the
-    /// connection on the unknown op. A drop is retried once on a fresh
-    /// connection (an rt restarting mid-probe must not downgrade us) before
-    /// concluding the peer predates `ExecOwned`. Nothing here can run a
-    /// command, so a reconnect is always safe.
+    /// connection on the unknown op. A drop is resent once on a fresh
+    /// connection, and only the same rt dropping it again means it predates
+    /// `ExecOwned` (F-295, [`Self::resend_after_drop`]: an rt restarting
+    /// mid-probe never downgrades us). Nothing here can run a command, so a
+    /// reconnect is always safe.
     ///
     /// # Errors
     /// Transport errors other than a peer drop, or a reconnect failure.
     pub fn probe_exec_owned(&mut self) -> io::Result<()> {
-        for attempt in 0..2 {
-            let req_id = self.send(Request::ExecAck { exec_req_id: 0 })?;
-            match self.response(req_id) {
-                Ok((Response::Ok, _)) => {
-                    self.exec_owned_confirmed = true;
-                    return Ok(());
-                }
-                Ok((other, _)) => return Err(unexpected(&other)),
-                Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::NotFound => {
-                    self.exec_owned_confirmed = true;
-                    return Ok(());
-                }
-                Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::Unsupported => {
-                    self.legacy_exec = true;
-                    return Ok(());
-                }
-                Err(e) if !self.subscribed && is_peer_drop(&e) => {
-                    self.reconnect()?;
-                    if attempt == 1 {
+        let answer = match self.exec_ack_probe() {
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                match self.resend_after_drop(e, Self::exec_ack_probe)? {
+                    Resent::Answer(a) => a,
+                    Resent::Predates => {
                         self.legacy_exec = true;
+                        return Ok(());
                     }
                 }
-                Err(e) => return Err(e),
             }
+            a => a,
+        };
+        match answer {
+            Ok((Response::Ok, _)) => {
+                self.exec_owned_confirmed = true;
+                Ok(())
+            }
+            Ok((other, _)) => Err(unexpected(&other)),
+            Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::NotFound => {
+                self.exec_owned_confirmed = true;
+                Ok(())
+            }
+            Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::Unsupported => {
+                self.legacy_exec = true;
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
-        Ok(())
+    }
+
+    /// The [`Self::probe_exec_owned`] request: `ExecAck{exec_req_id: 0}`.
+    fn exec_ack_probe(&mut self) -> io::Result<(Response, Vec<OwnedFd>)> {
+        let req_id = self.send(Request::ExecAck { exec_req_id: 0 })?;
+        self.response(req_id)
     }
 
     /// Side-effect-free probe for [`Request::ExecOwnedTty`]: an empty `argv`
@@ -1153,30 +1429,39 @@ impl Client {
     /// Transport errors (also a peer drop on a subscribed connection, which
     /// cannot be reconnected).
     fn probe_exec_owned_tty(&mut self, id: ContainerId) -> io::Result<()> {
-        let req_id = self.send(Request::ExecOwnedTty {
-            id,
-            argv: Vec::new(),
-            rows: 1,
-            cols: 1,
-        })?;
-        match self.response(req_id) {
+        let probe = move |c: &mut Self| {
+            let req_id = c.send(Request::ExecOwnedTty {
+                id,
+                argv: Vec::new(),
+                rows: 1,
+                cols: 1,
+            })?;
+            c.response(req_id)
+        };
+        let answer = match probe(self) {
+            // F-295: only the same rt dropping the probe twice predates it.
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                match self.resend_after_drop(e, probe)? {
+                    Resent::Answer(a) => a,
+                    Resent::Predates => {
+                        self.legacy_sized_exec = true;
+                        return self.reprobe_exec_owned();
+                    }
+                }
+            }
+            a => a,
+        };
+        match answer {
             Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::InvalidInput => {
                 self.sized_exec_confirmed = true;
-                Ok(())
             }
             Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::Unsupported => {
                 self.legacy_sized_exec = true;
-                Ok(())
             }
-            Err(e) if !self.subscribed && is_peer_drop(&e) => {
-                self.reconnect()?;
-                self.probe_exec_owned()?;
-                self.legacy_sized_exec = true;
-                Ok(())
-            }
-            Ok((other, _)) => Err(unexpected(&other)),
-            Err(e) => Err(e),
+            Ok((other, _)) => return Err(unexpected(&other)),
+            Err(e) => return Err(e),
         }
+        self.reprobe_exec_owned()
     }
 
     /// `Attach` (output-only convenience wrapper around [`Self::attach_streams`]).
@@ -1195,46 +1480,27 @@ impl Client {
     /// See [`Self::call`].
     pub fn attach_streams(&mut self, id: ContainerId, stdin: bool) -> io::Result<AttachStreams> {
         if !self.legacy_attach {
-            let req_id = self.send(Request::AttachStreams { id, stdin })?;
-            match self.response(req_id) {
+            let probe = move |c: &mut Self| {
+                let req_id = c.send(Request::AttachStreams { id, stdin })?;
+                c.response(req_id)
+            };
+            let answer = match probe(self) {
+                // F-295: only the same rt dropping the request twice predates
+                // it (the dropped first attempt attached nothing: its rt is gone).
+                Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                    match self.resend_after_drop(e, probe)? {
+                        Resent::Answer(a) => a,
+                        Resent::Predates => Err(io::Error::from(io::ErrorKind::Unsupported)),
+                    }
+                }
+                a => a,
+            };
+            match answer {
                 Ok((Response::Attach { has_stdin, tty }, fds)) => {
-                    let mut it = fds.into_iter();
-                    let stdout = it.next().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "no stdout fd")
-                    })?;
-                    let stderr = it.next().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "no stderr fd")
-                    })?;
-                    let fd2 = if has_stdin || tty {
-                        Some(it.next().ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidData, "no stdin/tty fd")
-                        })?)
-                    } else {
-                        None
-                    };
-                    let (stdin_fd, tty_master) = match (fd2, tty) {
-                        (Some(master), true) => {
-                            let stdin = if has_stdin {
-                                Some(master.try_clone()?)
-                            } else {
-                                None
-                            };
-                            (stdin, Some(master))
-                        }
-                        (fd, _) => (fd, None),
-                    };
-                    return Ok(AttachStreams {
-                        stdin: stdin_fd,
-                        stdout,
-                        stderr: Some(stderr),
-                        tty_master,
-                    });
+                    return attach_from_fds(has_stdin, tty, fds);
                 }
                 Ok((other, _)) => return Err(unexpected(&other)),
                 Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                    self.legacy_attach = true;
-                }
-                Err(e) if !self.subscribed && is_peer_drop(&e) && self.reconnect().is_ok() => {
                     self.legacy_attach = true;
                 }
                 Err(e) => return Err(e),
@@ -2167,5 +2433,244 @@ mod tests {
         assert_eq!(client.proto_version(), API_VERSION_V3);
         drop(client);
         assert_eq!(srv_v3.join().unwrap(), 1);
+    }
+
+    /// F-295: a scripted rt on a unix socket: the `n`-th accepted
+    /// connection is served as the rt `rts[n]` (`(generation, pid)` in its
+    /// `Version` answer); every other request gets `answer(n, req)`, where
+    /// `None` drops the connection (an rt killed mid-request, or one that
+    /// predates the request). Returns the socket path and the server thread.
+    fn scripted_rt(
+        tag: &str,
+        rts: Vec<(u32, i32)>,
+        answer: impl Fn(usize, &Request) -> Option<Response> + Send + 'static,
+    ) -> (PathBuf, std::thread::JoinHandle<()>) {
+        scripted_rt_api(tag, API_VERSION_V1, rts, answer)
+    }
+
+    /// [`scripted_rt`] whose `Version` reports API `api`.
+    fn scripted_rt_api(
+        tag: &str,
+        api: u8,
+        rts: Vec<(u32, i32)>,
+        answer: impl Fn(usize, &Request) -> Option<Response> + Send + 'static,
+    ) -> (PathBuf, std::thread::JoinHandle<()>) {
+        let dir = std::env::temp_dir().join(format!("rk-rt-f295-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("rt.sock");
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&listener, &SocketAddrUnix::new(&sock).unwrap()).unwrap();
+        rustix::net::listen(&listener, 8).unwrap();
+        let srv = std::thread::spawn(move || {
+            for (n, (generation, pid)) in rts.into_iter().enumerate() {
+                let conn = rustix::net::accept(&listener).unwrap();
+                let mut buf = [0u8; 4096];
+                while let Ok((len, _)) = rustix::net::recv(&conn, &mut buf, RecvFlags::empty()) {
+                    let Ok(Frame::Request { req_id, req }) =
+                        api::decode_frame(buf.get(..len).unwrap_or(&[]))
+                    else {
+                        break;
+                    };
+                    let resp = if matches!(req, Request::Version) {
+                        Response::Version {
+                            api,
+                            anchor_proto: 1,
+                            generation,
+                            pid,
+                            exit_info: "f295".into(),
+                            resource_update: false,
+                        }
+                    } else if let Some(r) = answer(n, &req) {
+                        r
+                    } else {
+                        break;
+                    };
+                    let mut out = Vec::new();
+                    assert!(api::encode_frame(
+                        &mut out,
+                        &Frame::Response { req_id, resp }
+                    ));
+                    rustix::net::send(&conn, &out, SendFlags::empty()).unwrap();
+                }
+            }
+        });
+        (sock, srv)
+    }
+
+    fn userns_sandbox() -> SandboxStatus {
+        SandboxStatus {
+            spec: SandboxSpec {
+                pod_uid: PodUid::new("pod-userns").unwrap(),
+                name: "app".into(),
+                namespace: "default".into(),
+                hostname: "app".into(),
+                share_pid: false,
+                host_network: false,
+                host_pid: false,
+                host_ipc: false,
+                user_ns: Some(crate::api::UserNsMapping {
+                    host_start: 65_536,
+                    length: 65_536,
+                }),
+            },
+            state: SandboxState::Ready,
+            created_ns: 1,
+        }
+    }
+
+    /// The scripted answer of an rt that serves both sandbox lists.
+    fn serve_lists(req: &Request) -> Option<Response> {
+        let list = vec![userns_sandbox()];
+        match req {
+            Request::ListSandboxesV2 => Some(Response::SandboxesV2 { list, more: false }),
+            Request::ListSandboxes => Some(Response::Sandboxes { list, more: false }),
+            _ => None,
+        }
+    }
+
+    /// F-295 (failing before: the drop downgraded the client to the v1 list
+    /// for good, which carries no `user_ns`): the rt is killed under the
+    /// first `ListSandboxesV2` of a fresh client and its successor (another
+    /// generation) serves the retried request.
+    #[test]
+    fn rt_killed_under_the_first_v2_list_never_downgrades() {
+        let (sock, srv) = scripted_rt("killed", vec![(1, 100), (2, 200)], |n, req| {
+            if n == 0 { None } else { serve_lists(req) }
+        });
+        let mut client = Client::connect(&sock).unwrap();
+        let listed = client.list_sandboxes().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].spec.user_ns,
+            userns_sandbox().spec.user_ns,
+            "the hostUsers: false sandbox keeps its user namespace"
+        );
+        assert_eq!(client.sandbox_v2, Some(true));
+        drop(client);
+        srv.join().unwrap();
+    }
+
+    /// F-295: when the rt changes between the drop and the retried request's
+    /// drop (two restarts), nothing is decided: the call fails, the client
+    /// stays undecided and the next call gets the v2 list.
+    #[test]
+    fn rt_restarting_twice_leaves_v2_undecided() {
+        let (sock, srv) = scripted_rt("twice", vec![(1, 100), (2, 200), (3, 300)], |n, req| {
+            if n < 2 { None } else { serve_lists(req) }
+        });
+        let mut client = Client::connect(&sock).unwrap();
+        assert!(
+            client.list_sandboxes().is_err(),
+            "undecided: the call fails"
+        );
+        assert_eq!(client.sandbox_v2, None, "never downgraded on a changed rt");
+        let listed = client.list_sandboxes().unwrap();
+        assert_eq!(listed[0].spec.user_ns, userns_sandbox().spec.user_ns);
+        assert_eq!(client.sandbox_v2, Some(true));
+        drop(client);
+        srv.join().unwrap();
+    }
+
+    /// F-295: an explicit `Unsupported` answer is proof on its own.
+    #[test]
+    fn unsupported_v2_list_answer_downgrades() {
+        let (sock, srv) = scripted_rt("unsupported", vec![(1, 100)], |_, req| match req {
+            Request::ListSandboxesV2 => Some(Response::Error {
+                code: ErrorCode::Unsupported,
+                message: "unknown".into(),
+            }),
+            other => serve_lists(other),
+        });
+        let mut client = Client::connect(&sock).unwrap();
+        let listed = client.list_sandboxes().unwrap();
+        assert_eq!(listed[0].spec.user_ns, None, "v1 carries no user_ns");
+        assert_eq!(client.sandbox_v2, Some(false));
+        drop(client);
+        srv.join().unwrap();
+    }
+
+    /// F-295 follow-up (failing before: a v3 rt dropping `ListSandboxesV2`
+    /// twice, or answering `Unsupported`, downgraded the client to v1): an
+    /// rt that reports API v3 or later never predates the v2 sandbox
+    /// requests, so the client stays undecided and reports an error.
+    #[test]
+    fn v3_rt_refusing_v2_lists_never_downgrades() {
+        let (sock, srv) = scripted_rt_api(
+            "v3-drops",
+            api::API_VERSION_V3,
+            vec![(1, 100), (1, 100), (1, 100)],
+            |_, req| match req {
+                Request::ListSandboxesV2 => None,
+                other => serve_lists(other),
+            },
+        );
+        let mut client = Client::connect(&sock).unwrap();
+        let e = client.list_sandboxes().unwrap_err();
+        assert!(e.to_string().contains("API v3+"), "{e}");
+        assert_eq!(client.sandbox_v2, None, "a v3 rt is never downgraded to v1");
+        drop(client);
+        srv.join().unwrap();
+
+        let (sock, srv) = scripted_rt_api(
+            "v3-unsupported",
+            api::API_VERSION_V3,
+            vec![(1, 100)],
+            |_, req| match req {
+                Request::ListSandboxesV2 => Some(Response::Error {
+                    code: ErrorCode::Unsupported,
+                    message: "unknown".into(),
+                }),
+                other => serve_lists(other),
+            },
+        );
+        let mut client = Client::connect(&sock).unwrap();
+        assert!(client.list_sandboxes().is_err());
+        assert_eq!(client.sandbox_v2, None, "a v3 rt is never downgraded to v1");
+        drop(client);
+        srv.join().unwrap();
+    }
+
+    /// F-295: the `ExecOwned` probe follows the same rule (failing before:
+    /// two drops by DIFFERENT rts set `legacy_exec`).
+    #[test]
+    fn exec_owned_probe_downgrades_only_for_the_same_rt() {
+        let not_found = || {
+            Some(Response::Error {
+                code: ErrorCode::NotFound,
+                message: "no such exec".into(),
+            })
+        };
+        // Killed once: the successor answers.
+        let (sock, srv) = scripted_rt("exec-killed", vec![(1, 100), (2, 200)], move |n, _| {
+            if n == 0 { None } else { not_found() }
+        });
+        let mut client = Client::connect(&sock).unwrap();
+        client.probe_exec_owned().unwrap();
+        assert!(client.exec_owned_confirmed && !client.legacy_exec);
+        drop(client);
+        srv.join().unwrap();
+        // Two drops by different rts: undecided, never legacy.
+        let (sock, srv) = scripted_rt("exec-twice", vec![(1, 100), (2, 200), (3, 300)], |_, _| {
+            None
+        });
+        let mut client = Client::connect(&sock).unwrap();
+        assert!(client.probe_exec_owned().is_err());
+        assert!(!client.legacy_exec, "never downgraded on a changed rt");
+        drop(client);
+        srv.join().unwrap();
+        // Two drops by the same rt: it predates `ExecOwned`.
+        let (sock, srv) = scripted_rt("exec-old", vec![(1, 100), (1, 100), (1, 100)], |_, _| None);
+        let mut client = Client::connect(&sock).unwrap();
+        client.probe_exec_owned().unwrap();
+        assert!(client.legacy_exec);
+        drop(client);
+        srv.join().unwrap();
     }
 }

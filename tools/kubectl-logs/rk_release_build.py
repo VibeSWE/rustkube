@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
-"""Supervised release build + hand-over for the release kubectl gates' `run.sh`
+"""Supervised build + hand-over for the shipped-server kubectl gates' `run.sh`
 (`test-kubectl-logs`, `test-kubectl-exec-attach-cp`,
 `test-kubectl-port-forward-proxy`).
+
+The build is tools/lib/build_rk.py's ONE build (`cargo build --locked -p rustkube
+--bin rustkube`), `gate` profile (target/gate/) unless `RK_BUILD_PROFILE`
+(`release` only for qualifying / measured runs); the historical names
+(`rustkube-server-single`, `rustkube-anchor`, `rustkube-rt`, `rustkube-launch`)
+are symlinked to `rustkube` in the dir Cargo reported. To build on Colab
+instead, non-qualifying callers use `RK_COLAB_PROFILE=gate rk-colab-job <rev>
+release-server` and pass `--bin-dir` / `RK_RELEASE_BIN_DIR`.
 
     rk_release_build.py --gate <name> --repo-root <dir> -- <driver.py> [driver args...]
 
@@ -26,8 +34,9 @@ supervisor for the whole build:
      `setsid()`ed) is killed and reaped until ECHILD. Exit 130 / 143.
   3. After a successful build, SIGINT / SIGTERM are BLOCKED (a late signal
      stays pending across `execve`) and this process `exec`s
-     `python3 <driver.py> [driver args...] --bin-dir <target>/release`, whose
+     `python3 <driver.py> [driver args...] --bin-dir <dir of rustkube>`, whose
      `rk_release.main_for` installs its handlers and only then unblocks them.
+     A build whose Cargo JSON names no `rustkube` executable fails (exit 1).
 
 Runtime verdicts never rely on Python `assert` (safe under PYTHONOPTIMIZE).
 """
@@ -36,12 +45,22 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import importlib.util
 import os
+import pathlib
 import select
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+
+_BUILD_RK = pathlib.Path(__file__).resolve().parents[1] / "lib" / "build_rk.py"
+_spec = importlib.util.spec_from_file_location("build_rk", _BUILD_RK)
+if _spec is None or _spec.loader is None:
+    raise ImportError(f"cannot load {_BUILD_RK}")
+build_rk = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(build_rk)
 
 PR_SET_CHILD_SUBREAPER = 36
 #: Signals whose inherited mask / disposition the supervisor resets before Cargo.
@@ -50,15 +69,13 @@ UNBLOCK_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signa
 CHILD_DEFAULT_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD, signal.SIGQUIT, signal.SIGPIPE)
 TERM_GRACE_S = 5.0
 KILL_WAIT_S = 5.0
-#: The release binaries every mode of the gates may need.
-PACKAGES = ("rustkube-server-single", "rustkube-anchor", "rustkube-rt")
+#: Profile of a self-build when `RK_BUILD_PROFILE` is unset (these are gate harnesses).
+DEFAULT_PROFILE = "gate"
 
 
 def cargo_argv() -> list[str]:
-    argv = ["cargo", "build", "--release", "--locked"]
-    for p in PACKAGES:
-        argv += ["-p", p]
-    return [*argv, "--bins"]
+    """tools/lib/build_rk.py's one build, for the resolved profile."""
+    return build_rk.cargo_argv(build_rk.resolve_profile(DEFAULT_PROFILE))
 
 
 class Supervisor:
@@ -155,11 +172,13 @@ def _child_signal_defaults() -> None:
     signal.pthread_sigmask(signal.SIG_SETMASK, set())
 
 
-def run_build(sup: Supervisor, argv: list[str], cwd: str) -> int | None:
-    """Run the build in its own session; its exit code, or None if cancelled."""
+def run_build(sup: Supervisor, argv: list[str], cwd: str, stdout: object = None) -> int | None:
+    """Run the build in its own session; its exit code, or None if cancelled.
+    `stdout` (a file) receives Cargo's JSON messages."""
     if sup.sig:
         return None
-    proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=_child_signal_defaults)
+    proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, start_new_session=True,
+                            preexec_fn=_child_signal_defaults)
     pid = proc.pid
     while not sup.sig and not leader_exited(pid):
         sup.pause(0.05)
@@ -207,9 +226,13 @@ def reap_all_descendants() -> None:
         time.sleep(0.01)
 
 
-def release_bin_dir(repo_root: str) -> str:
-    target = os.environ.get("CARGO_TARGET_DIR") or "target"
-    return os.path.join(repo_root, target, "release")  # an absolute CARGO_TARGET_DIR wins in join
+def built_bin_dir(messages: str, repo_root: str) -> str:
+    """The dir Cargo put `rustkube` in (from its JSON messages), with the
+    historical-name symlinks laid out there."""
+    exe = build_rk.executable_from_messages(messages.splitlines())
+    bin_dir = pathlib.Path(repo_root, exe).parent  # an absolute executable path wins in join
+    build_rk.make_alias_links(bin_dir)
+    return str(bin_dir)
 
 
 def parse(argv: list[str]) -> tuple[str, str, str, list[str]]:
@@ -224,17 +247,29 @@ def parse(argv: list[str]) -> tuple[str, str, str, list[str]]:
 
 def main(argv: list[str]) -> int:
     gate, repo_root, driver, driver_args = parse(argv)
-    sup = Supervisor()
     try:
         cmd = cargo_argv()
-        print(f"==> [{gate}] building release {', '.join(PACKAGES)} (supervised: {' '.join(cmd)})", file=sys.stderr, flush=True)
-        rc = run_build(sup, cmd, repo_root)
-    finally:
-        reap_all_descendants()
-    if rc is None or sup.sig:
-        return 128 + (sup.sig or signal.SIGTERM)
-    if rc != 0:
-        return rc
+    except build_rk.BuildError as exc:
+        print(f"ERROR: [{gate}] {exc}", file=sys.stderr)
+        return 2
+    sup = Supervisor()
+    with tempfile.TemporaryFile(mode="w+", prefix="rk-build-json-") as out:
+        try:
+            print(f"==> [{gate}] building rustkube + historical-name links (supervised: {' '.join(cmd)})",
+                  file=sys.stderr, flush=True)
+            rc = run_build(sup, cmd, repo_root, stdout=out)
+        finally:
+            reap_all_descendants()
+        if rc is None or sup.sig:
+            return 128 + (sup.sig or signal.SIGTERM)
+        if rc != 0:
+            return rc
+        out.seek(0)
+        try:
+            bin_dir = built_bin_dir(out.read(), repo_root)
+        except (build_rk.BuildError, OSError) as exc:
+            print(f"ERROR: [{gate}] {exc}", file=sys.stderr)
+            return 1
     # Hand over to the driver. Blocked signals stay pending across execve; the
     # driver installs its handlers and only then unblocks (rk_release.main_for).
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
@@ -245,7 +280,7 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     if signal.getsignal(signal.SIGHUP) == sup._on_sig:
         signal.signal(signal.SIGHUP, signal.SIG_DFL)
-    os.execv(sys.executable, [sys.executable, driver, *driver_args, "--bin-dir", release_bin_dir(repo_root)])
+    os.execv(sys.executable, [sys.executable, driver, *driver_args, "--bin-dir", bin_dir])
     return 127  # not reached
 
 

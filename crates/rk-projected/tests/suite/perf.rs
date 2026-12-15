@@ -117,7 +117,6 @@ fn big_payload(tag: u8) -> Payload {
 /// Probe: allocated bytes of a no-op [`AtomicWriter::write_at`] (payload
 /// already current: the kubelet restart / re-sync path).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn atomic_writer_noop_alloc_probe() {
     let t = TempDir::new("aw-alloc-noop");
     let mut w = AtomicWriter::new(t.open("")).unwrap();
@@ -128,7 +127,8 @@ fn atomic_writer_noop_alloc_probe() {
     let (_calls, bytes) = disarm();
     assert!(!out.unwrap().written);
 
-    const ATOMIC_WRITE_NOOP_ALLOC_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+    // Rounded up to the next KiB for variable temporary path lengths.
+    const ATOMIC_WRITE_NOOP_ALLOC_BYTES_BUDGET: usize = 75_776;
     assert!(
         bytes <= ATOMIC_WRITE_NOOP_ALLOC_BYTES_BUDGET,
         "ATOMIC_WRITE_NOOP_ALLOC_BYTES measured {bytes}"
@@ -138,7 +138,6 @@ fn atomic_writer_noop_alloc_probe() {
 /// Probe: allocated bytes of a rotation [`AtomicWriter::write_at`] (every
 /// file changed: a new generation is staged and swapped in).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn atomic_writer_rotation_alloc_probe() {
     let t = TempDir::new("aw-alloc-rotate");
     let mut w = AtomicWriter::new(t.open("")).unwrap();
@@ -149,7 +148,8 @@ fn atomic_writer_rotation_alloc_probe() {
     let (_calls, bytes) = disarm();
     assert!(out.unwrap().written);
 
-    const ATOMIC_WRITE_ROTATION_ALLOC_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+    // Rounded up to the next KiB for variable temporary path lengths.
+    const ATOMIC_WRITE_ROTATION_ALLOC_BYTES_BUDGET: usize = 80_896;
     assert!(
         bytes <= ATOMIC_WRITE_ROTATION_ALLOC_BYTES_BUDGET,
         "ATOMIC_WRITE_ROTATION_ALLOC_BYTES measured {bytes}"

@@ -392,13 +392,12 @@ fn poll_allocs(opts: LogOptions) -> usize {
 
 /// `kubectl logs -f` (default flags): allocations of one poll over [`PROBE_LINES`] lines.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn logs_follow_poll_allocs_probe() {
     let n = poll_allocs(LogOptions {
         follow: true,
         ..LogOptions::default()
     });
-    const LOG_FOLLOW_POLL_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const LOG_FOLLOW_POLL_ALLOCS_BUDGET: usize = 1_019;
     assert!(
         n <= LOG_FOLLOW_POLL_ALLOCS_BUDGET,
         "LOG_FOLLOW_POLL_ALLOCS measured {n}"
@@ -407,14 +406,13 @@ fn logs_follow_poll_allocs_probe() {
 
 /// `kubectl logs -f --timestamps`: allocations of one poll over [`PROBE_LINES`] lines.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn logs_follow_timestamps_poll_allocs_probe() {
     let n = poll_allocs(LogOptions {
         follow: true,
         timestamps: true,
         ..LogOptions::default()
     });
-    const LOG_FOLLOW_TS_POLL_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const LOG_FOLLOW_TS_POLL_ALLOCS_BUDGET: usize = 1_019;
     assert!(
         n <= LOG_FOLLOW_TS_POLL_ALLOCS_BUDGET,
         "LOG_FOLLOW_TS_POLL_ALLOCS measured {n}"
@@ -423,10 +421,9 @@ fn logs_follow_timestamps_poll_allocs_probe() {
 
 /// `kubectl logs` (no follow): allocations of the one poll that reads the whole file.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn logs_snapshot_poll_allocs_probe() {
     let n = poll_allocs(LogOptions::default());
-    const LOG_SNAPSHOT_POLL_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const LOG_SNAPSHOT_POLL_ALLOCS_BUDGET: usize = 1_018;
     assert!(
         n <= LOG_SNAPSHOT_POLL_ALLOCS_BUDGET,
         "LOG_SNAPSHOT_POLL_ALLOCS measured {n}"

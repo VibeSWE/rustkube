@@ -2242,23 +2242,41 @@ fn size_and_adr023_slab_memory_budget_sanity() {
 // 6. Astra 6.2 R3 Regression Tests (P1-1..P1-4, P2-1..P2-3)
 // ============================================================================
 
+/// Returns a loopback address whose listener never accepts and whose accept queue
+/// is full, so the kernel silently drops further SYNs and a connect to it stalls
+/// until its own timeout. The listener and the queued client streams must be kept
+/// alive for as long as the stall is needed.
+fn saturated_loopback_listener() -> (SocketAddr, TcpListener, Vec<TcpStream>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut queued = Vec::new();
+    // std's listen backlog is at most SOMAXCONN (4096 by default on Linux).
+    for _ in 0..8192 {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            Ok(stream) => queued.push(stream),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                return (addr, listener, queued);
+            }
+            Err(e) => panic!(
+                "filling the loopback accept queue failed after {} connects: {e}",
+                queued.len()
+            ),
+        }
+    }
+    panic!(
+        "loopback accept queue never filled after {} connects",
+        queued.len()
+    );
+}
+
 #[test]
 fn r3_p1_1_tcp_upstream_connect_cancellable_on_shutdown() {
-    // Find a blackhole TCP endpoint that genuinely stalls SYN packets (RFC 5737 TEST-NET).
-    let candidates = [
-        SocketAddr::from(([192, 0, 2, 1], 53)),
-        SocketAddr::from(([198, 51, 100, 1], 53)),
-        SocketAddr::from(([203, 0, 113, 1], 53)),
-    ];
-    let blackhole = candidates
-        .into_iter()
-        .find(|addr| {
-            matches!(
-                TcpStream::connect_timeout(addr, Duration::from_millis(120)),
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut
-            )
-        })
-        .expect("at least one RFC 5737 TEST-NET address should blackhole TCP SYN");
+    // Local SYN blackhole: a loopback listener that never accepts, with its accept
+    // queue filled. The kernel then drops every further SYN, so the server's upstream
+    // TCP connect stalls deterministically, with no dependence on how the host's
+    // network treats public RFC 5737 TEST-NET addresses (that probe flaked at the
+    // second connection on cloud VMs).
+    let (blackhole, _listener, _queued) = saturated_loopback_listener();
 
     let mut cfg = DnsServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
     cfg.tcp_bind = Some(SocketAddr::from(([127, 0, 0, 1], 0)));

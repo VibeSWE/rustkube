@@ -18,12 +18,18 @@
 //!   `WaitForFirstConsumer` claims are provisioned only once the scheduler
 //!   selected **this** node. An existing `rancher.io/local-path` directory
 //!   `<pv>_<ns>_<pvc>` is adopted in place (CSI `--extra-create-metadata`).
+//!   For a PVC clone, resolve the live source binding and verify exclusive
+//!   local ownership before giving its handle to `CreateVolume`.
 //! * **delete** (`reclaimPolicy: Delete`): a `Released` PV — or a PV being
 //!   deleted that carries [`PV_DELETION_FINALIZER`] — gets `DeleteVolume`,
 //!   then its finalizer is dropped and the PV object deleted (UID
 //!   precondition). Only a PV whose `volumeHandle` equals its own name is
 //!   ever deleted through the driver: a forged PV can never delete another
 //!   volume's data. `Retain` keeps the data and the PV (`Released`).
+//! * **resize** ([`resize`]): a bound claim of this node's volume whose
+//!   storage request grew gets `ControllerExpandVolume`, then the PV
+//!   capacity and the claim's resize status (the `external-resizer`'s job
+//!   elsewhere).
 //! * **register**: the node's `CSINode` lists the driver (what the kubelet's
 //!   plugin registration does for external drivers), so the scheduler's
 //!   `VolumeBinding` plugin accepts the node for the driver's classes.
@@ -52,13 +58,15 @@ use rk_csi_local::local_path::{
     LOCAL_PATH_PROVISIONER, PARAM_CLAIM_UID, PARAM_PVC_NAME, PARAM_PVC_NAMESPACE,
     PARAM_UNCOMMITTED, PROVISIONED_BY_ANNOTATION,
 };
-use rk_csi_local::proto::{CreateVolumeRequest, DeleteVolumeRequest, Volume};
+use rk_csi_local::proto::{CreateVolumeRequest, DeleteVolumeRequest, Volume, VolumeContentSource};
 use rk_csi_local::state::Phase;
 use rk_csi_local::{DRIVER_NAME, LocalDriver, TOPOLOGY_KEY};
 use rk_csi_node::csi::{AccessModeKind, CapacityRange, VolumeCapability};
 use rk_informer::{
     InformerConfig, OverflowPolicy, SharedInformerFactory, ShutdownSignal, SubscriptionConfig,
 };
+
+pub mod resize;
 
 /// Provisioner names served by the built-in driver.
 pub const PROVISIONERS: [&str; 2] = [DRIVER_NAME, LOCAL_PATH_PROVISIONER];
@@ -95,6 +103,13 @@ pub const ANN_BETA_STORAGE_CLASS: &str = "volume.beta.kubernetes.io/storage-clas
 /// `Released`/`Delete` PV before `DeleteVolume` is invoked (closes stale-cache
 /// and concurrent `Retain` races).
 pub const ANN_RECLAIM_IN_PROGRESS: &str = rk_apiserver::kind::PV_RECLAIM_IN_PROGRESS_ANNOTATION;
+/// Free-text description annotation of the built-in StorageClasses.
+pub const ANN_DESCRIPTION: &str = "kubernetes.io/description";
+/// What the built-in classes' capacity means (see [`resize`]).
+pub const CLASS_DESCRIPTION: &str = "Node-local volume of the built-in local.csi.rustkube.io driver. \
+On a btrfs data directory with quotas (server running as root) it is a subvolume whose size is \
+an enforced qgroup limit, raised in place by expansion; otherwise it is a plain directory and \
+its requested or expanded capacity is nominal (not enforced).";
 /// `kubernetes.io/hostname` node label.
 pub const LABEL_HOSTNAME: &str = "kubernetes.io/hostname";
 
@@ -175,12 +190,20 @@ pub fn resolve_claim_class<'a>(
 /// The two StorageClasses bootstrapped when the built-in driver is enabled:
 /// [`STORAGE_CLASS_LOCAL_PATH`] (`rancher.io/local-path`, the default class,
 /// exactly like K3s) and [`STORAGE_CLASS_LOCAL_CSI`]
-/// (`local.csi.rustkube.io`); both `Delete` + `WaitForFirstConsumer`.
+/// (`local.csi.rustkube.io`); both `Delete` + `WaitForFirstConsumer`, and
+/// both `allowVolumeExpansion: true` (the driver expands online through
+/// [`resize`]; K3s's own `local-path` class cannot be expanded) with a
+/// [`CLASS_DESCRIPTION`] of what that capacity means. Created only when
+/// absent: an existing class, edited or older, is never rewritten.
 #[must_use]
 pub fn default_storage_classes() -> [StorageClass; 2] {
     let mk = |name: &str, provisioner: &str, default: bool| {
-        let annotations =
-            default.then(|| BTreeMap::from([(ANN_DEFAULT_CLASS.to_owned(), "true".to_owned())]));
+        let mut annotations =
+            BTreeMap::from([(ANN_DESCRIPTION.to_owned(), CLASS_DESCRIPTION.to_owned())]);
+        if default {
+            annotations.insert(ANN_DEFAULT_CLASS.to_owned(), "true".to_owned());
+        }
+        let annotations = Some(annotations);
         StorageClass {
             type_meta: rk_api_meta::TypeMeta {
                 api_version: "storage.k8s.io/v1".to_owned(),
@@ -194,6 +217,7 @@ pub fn default_storage_classes() -> [StorageClass; 2] {
             provisioner: provisioner.to_owned(),
             reclaim_policy: Some("Delete".to_owned()),
             volume_binding_mode: Some("WaitForFirstConsumer".to_owned()),
+            allow_volume_expansion: Some(true),
             ..StorageClass::default()
         }
     };
@@ -316,7 +340,70 @@ fn access_mode(modes: &[String]) -> AccessModeKind {
     }
 }
 
-/// The `CreateVolume` request for `pvc` in `class`: CO-reserved
+/// Kubernetes may mirror one reference into the other. Validate both so
+/// an unsupported or conflicting reference never falls back to empty storage.
+fn clone_source_name(pvc: &PersistentVolumeClaim) -> Result<Option<&str>, String> {
+    fn validate<'a>(group: Option<&str>, kind: &str, name: &'a str) -> Result<&'a str, String> {
+        if kind != "PersistentVolumeClaim" || !group.unwrap_or_default().is_empty() {
+            return Err(format!(
+                "{DRIVER_NAME} supports only core PersistentVolumeClaim data sources, got {kind} in group {group:?}"
+            ));
+        }
+        if name.is_empty() {
+            return Err("clone source PVC name is required".to_owned());
+        }
+        Ok(name)
+    }
+
+    let mut source = None;
+    if let Some(ds) = pvc.spec.data_source.as_deref() {
+        source = Some(validate(ds.api_group.as_deref(), &ds.kind, &ds.name)?);
+    }
+    if let Some(ds) = pvc.spec.data_source_ref.as_deref() {
+        if ds
+            .namespace
+            .as_ref()
+            .is_some_and(|ns| *ns != pvc.metadata.namespace)
+        {
+            return Err(format!(
+                "{DRIVER_NAME} does not support cross-namespace dataSourceRef"
+            ));
+        }
+        let name = validate(ds.api_group.as_deref(), &ds.kind, &ds.name)?;
+        if source.is_some_and(|s| s != name) {
+            return Err("dataSource and dataSourceRef name different PVCs".to_owned());
+        }
+        source = Some(name);
+    }
+    Ok(source)
+}
+
+fn claim_requirements(pvc: &PersistentVolumeClaim) -> Result<(i64, Option<&str>), String> {
+    if let Some(mode) = pvc
+        .spec
+        .volume_mode
+        .as_deref()
+        .filter(|m| *m != "Filesystem")
+    {
+        return Err(format!("{DRIVER_NAME} does not support volumeMode {mode}"));
+    }
+    if pvc.spec.selector.is_some() {
+        return Err(format!(
+            "{DRIVER_NAME} does not support dynamic provisioning for claims with a label selector"
+        ));
+    }
+    Ok((storage_request_bytes(pvc)?, clone_source_name(pvc)?))
+}
+
+fn volume_capability(pvc: &PersistentVolumeClaim, class: &StorageClass) -> VolumeCapability {
+    VolumeCapability::mount(
+        &fs_type_of(class),
+        class.mount_options.clone(),
+        access_mode(&pvc.spec.access_modes),
+    )
+}
+
+/// The source-free `CreateVolume` request for `pvc` in `class`: CO-reserved
 /// `csi.storage.k8s.io/*` and driver-reserved `local.csi.rustkube.io/*`
 /// class parameters are dropped, and the claim's name / namespace / UID
 /// plus the uncommitted marker are added (`--extra-create-metadata`, which
@@ -324,27 +411,26 @@ fn access_mode(modes: &[String]) -> AccessModeKind {
 /// in place).
 ///
 /// # Errors
-/// A claim without a usable storage request, in block mode, or carrying an
-/// unsupported `dataSource`, `dataSourceRef`, or label `selector`.
+/// Invalid claim or a data source requiring live resolution by the provisioner.
 pub fn create_volume_request(
     name: &str,
     pvc: &PersistentVolumeClaim,
     class: &StorageClass,
 ) -> Result<CreateVolumeRequest, String> {
-    if pvc.spec.volume_mode.as_deref() == Some("Block") {
-        return Err(format!("{DRIVER_NAME} does not support volumeMode Block"));
+    let (bytes, source) = claim_requirements(pvc)?;
+    if source.is_some() {
+        return Err("PVC cloning requires a resolved source volume".to_owned());
     }
-    if pvc.spec.data_source.is_some() || pvc.spec.data_source_ref.is_some() {
-        return Err(format!(
-            "{DRIVER_NAME} does not support dynamic provisioning from dataSource or dataSourceRef"
-        ));
-    }
-    if pvc.spec.selector.is_some() {
-        return Err(format!(
-            "{DRIVER_NAME} does not support dynamic provisioning for claims with a label selector"
-        ));
-    }
-    let bytes = storage_request_bytes(pvc)?;
+    Ok(volume_request(name, pvc, class, bytes, None))
+}
+
+fn volume_request(
+    name: &str,
+    pvc: &PersistentVolumeClaim,
+    class: &StorageClass,
+    bytes: i64,
+    volume_content_source: Option<VolumeContentSource>,
+) -> CreateVolumeRequest {
     let mut parameters: BTreeMap<String, String> = class
         .parameters
         .iter()
@@ -363,21 +449,17 @@ pub fn create_volume_request(
         parameters.insert(PARAM_CLAIM_UID.to_owned(), pvc.metadata.uid.clone());
     }
     parameters.insert(PARAM_UNCOMMITTED.to_owned(), "true".to_owned());
-    let fs_type = fs_type_of(class);
-    Ok(CreateVolumeRequest {
+    CreateVolumeRequest {
         name: name.to_owned(),
         capacity_range: Some(CapacityRange {
             required_bytes: bytes,
             limit_bytes: 0,
         }),
-        volume_capabilities: vec![VolumeCapability::mount(
-            &fs_type,
-            class.mount_options.clone(),
-            access_mode(&pvc.spec.access_modes),
-        )],
+        volume_capabilities: vec![volume_capability(pvc, class)],
+        volume_content_source,
         parameters,
         ..CreateVolumeRequest::default()
-    })
+    }
 }
 
 fn fs_type_of(class: &StorageClass) -> String {
@@ -710,6 +792,21 @@ fn pv_node_ownership(pv: &PersistentVolume, node: &str) -> NodeOwnership {
     }
 }
 
+fn pv_matches_claim(epv: &PersistentVolume, live_pvc: &PersistentVolumeClaim, name: &str) -> bool {
+    let matches_handle = epv
+        .spec
+        .persistent_volume_source
+        .csi
+        .as_deref()
+        .is_some_and(|c| c.driver == DRIVER_NAME && c.volume_handle == name);
+    let matches_claim = epv.spec.claim_ref.as_deref().is_some_and(|r| {
+        r.uid == live_pvc.metadata.uid
+            && r.name == live_pvc.metadata.name
+            && r.namespace == live_pvc.metadata.namespace
+    });
+    matches_handle && matches_claim
+}
+
 /// Decides what to do with `pv` (provisioned by one of [`PROVISIONERS`]
 /// for the built-in driver) on `node`.
 #[must_use]
@@ -820,13 +917,10 @@ fn live_class_drift(
             live.metadata.name
         ));
     }
-    let req = match create_volume_request(name, live_pvc, live) {
-        Ok(req) => req,
-        Err(why) => return Some(why),
-    };
-    req.volume_capabilities
-        .iter()
-        .find_map(rk_csi_local::volume_capability_error)
+    if let Err(why) = claim_requirements(live_pvc) {
+        return Some(why);
+    }
+    rk_csi_local::volume_capability_error(&volume_capability(live_pvc, live))
         .map(|why| format!("StorageClass {:?}: {why}", live.metadata.name))
 }
 
@@ -1041,6 +1135,24 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
                     }
                 }
                 ClaimDecision::Skip | ClaimDecision::Wait => {}
+            }
+        }
+        let pv_by_name: BTreeMap<&str, &PersistentVolume> = pvs
+            .iter()
+            .map(|v| (v.0.metadata.name.as_str(), &v.0))
+            .collect();
+        for pvc in pvcs {
+            let pvc = &pvc.0;
+            let Some(pv) = pv_by_name.get(pvc.spec.volume_name.as_str()) else {
+                continue;
+            };
+            if resize::decide_resize(pvc, pv, &self.node).is_none() {
+                continue;
+            }
+            let key = format!("resize/{}/{}", pvc.metadata.namespace, pvc.metadata.name);
+            active_keys.insert(key.clone());
+            if self.retries.ready(&key) {
+                Box::pin(self.resize(pvc, &key)).await;
             }
         }
         for pv in pvs {
@@ -1347,6 +1459,139 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         (ok, next)
     }
 
+    async fn get_claim(&self, ns: &str, name: &str) -> Result<PersistentVolumeClaim, ClientError> {
+        self.client
+            .get_typed::<Kube<PersistentVolumeClaim>>(
+                &self.ctx,
+                NamespaceScope::namespaced(ns),
+                name,
+                &GetOptions::default(),
+            )
+            .await
+            .map(|k| k.0)
+    }
+
+    /// Read both ends of the binding live, only for a clone that is ready
+    /// to provision. Missing objects and incomplete bindings use the same
+    /// bounded retry path as transient driver failures.
+    async fn resolve_clone_source(
+        &self,
+        pvc: &PersistentVolumeClaim,
+        name: &str,
+        bytes: i64,
+    ) -> Result<Option<VolumeContentSource>, String> {
+        let ns = &pvc.metadata.namespace;
+        let source = self
+            .get_claim(ns, name)
+            .await
+            .map_err(|e| client_msg(&format!("get clone source PVC {ns}/{name}"), &e))?;
+        if source.metadata.namespace != *ns
+            || source.metadata.name != name
+            || source.metadata.uid.is_empty()
+            || source.metadata.deletion_timestamp.is_some()
+        {
+            return Err(format!(
+                "clone source PVC {ns}/{name} is invalid or being deleted"
+            ));
+        }
+        let id = &source.spec.volume_name;
+        if source.status.phase != "Bound" || id.is_empty() {
+            return Err(format!(
+                "waiting for clone source PVC {ns}/{name} to be Bound"
+            ));
+        }
+        let pv = self
+            .client
+            .get_typed::<PvObj>(
+                &self.ctx,
+                NamespaceScope::Cluster,
+                id,
+                &GetOptions::default(),
+            )
+            .await
+            .map_err(|e| client_msg(&format!("get clone source PV {id}"), &e))?
+            .0;
+        self.check_clone_source(
+            &source,
+            &pv,
+            bytes,
+            annotation(&pvc.metadata, ANN_SELECTED_NODE),
+        )
+    }
+
+    /// `None` leaves an Immediate claim to the source node. A selected
+    /// node cannot defer to another node, so report that conflict instead.
+    fn check_clone_source(
+        &self,
+        source: &PersistentVolumeClaim,
+        pv: &PersistentVolume,
+        bytes: i64,
+        selected: Option<&str>,
+    ) -> Result<Option<VolumeContentSource>, String> {
+        let id = &source.spec.volume_name;
+        if pv.metadata.name != *id
+            || pv.metadata.uid.is_empty()
+            || pv.metadata.deletion_timestamp.is_some()
+            || pv.status.phase != "Bound"
+            || !pv_matches_claim(pv, source, id)
+        {
+            return Err(format!(
+                "clone source PV {id} must be Bound to the source PVC with matching claimRef, {DRIVER_NAME} driver and volumeHandle"
+            ));
+        }
+        match pv_node_ownership(pv, &self.node) {
+            NodeOwnership::OtherNode if selected.is_none() => return Ok(None),
+            NodeOwnership::OtherNode => {
+                return Err(format!(
+                    "clone source PV {id} is on another node, incompatible with selected node {}",
+                    self.node
+                ));
+            }
+            NodeOwnership::NotExclusive => {
+                return Err(format!(
+                    "clone source PV {id} lacks exclusive node affinity"
+                ));
+            }
+            NodeOwnership::ExclusiveLocal => {}
+        }
+        for mode in [
+            source.spec.volume_mode.as_deref(),
+            pv.spec.volume_mode.as_deref(),
+        ] {
+            if mode.unwrap_or("Filesystem") != "Filesystem" {
+                return Err(format!("clone source {id} must use volumeMode Filesystem"));
+            }
+        }
+        // During expansion the PV and PVC may temporarily disagree.
+        let capacity = [pv.spec.capacity.as_ref(), source.status.capacity.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("storage"))
+            .max()
+            .and_then(Quantity::as_bytes_i64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("clone source {id} has no usable storage capacity"))?;
+        if bytes < capacity {
+            return Err(format!(
+                "requested {bytes} bytes is smaller than clone source {id} capacity {capacity} bytes"
+            ));
+        }
+        // A replacement PV can reuse a retained handle. Require the same
+        // durable ownership proof as expansion before exposing its data.
+        let owned = self.driver.volume(id).is_some_and(|rec| {
+            rec.phase == Phase::Ready
+                && !rec.uncommitted
+                && rec.pv_uid.as_deref() == Some(pv.metadata.uid.as_str())
+                && rec.claim_uid.as_deref() == Some(source.metadata.uid.as_str())
+        });
+        if !owned {
+            return Err(format!(
+                "clone source {id} lacks matching committed PV/claim ownership"
+            ));
+        }
+        Ok(Some(VolumeContentSource::volume(id)))
+    }
+
     async fn provision(
         &mut self,
         pvc: &PersistentVolumeClaim,
@@ -1356,13 +1601,29 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
     ) {
         let key = format!("pvc/{}/{}", pvc.metadata.namespace, pvc.metadata.name);
         let involved = claim_ref(pvc);
-        let req = match create_volume_request(name, pvc, class) {
+        let (bytes, source) = match claim_requirements(pvc) {
             Ok(r) => r,
             Err(why) => {
                 self.warn(&key, involved, "ProvisioningFailed", why).await;
                 return;
             }
         };
+        let content = if let Some(source) = source {
+            match Box::pin(self.resolve_clone_source(pvc, source, bytes)).await {
+                Ok(Some(content)) => Some(content),
+                Ok(None) => {
+                    self.retries.succeeded(&key);
+                    return;
+                }
+                Err(why) => {
+                    self.warn(&key, involved, "ProvisioningFailed", why).await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let req = volume_request(name, pvc, class, bytes, content);
         let driver = self.driver.clone();
         let created = tokio::task::spawn_blocking(move || driver.create_volume(&req)).await;
         let volume = match created {
@@ -1560,16 +1821,10 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         key: &str,
     ) -> Option<(PersistentVolumeClaim, StorageClass)> {
         let live_pvc = match self
-            .client
-            .get_typed::<PvcObj>(
-                &self.ctx,
-                NamespaceScope::namespaced(&pvc.metadata.namespace),
-                &pvc.metadata.name,
-                &GetOptions::default(),
-            )
+            .get_claim(&pvc.metadata.namespace, &pvc.metadata.name)
             .await
         {
-            Ok(c) => c.0,
+            Ok(c) => c,
             Err(e) if e.is_not_found() => {
                 if self
                     .rollback_uncommitted(name, &pvc.metadata.uid, false, claim_ref(pvc))
@@ -1673,8 +1928,9 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             && live_pvc.spec.volume_name.is_empty()
             && live_pvc.status.phase != "Bound"
             && live_pvc.spec.volume_mode.as_deref() != Some("Block")
-            && live_pvc.spec.data_source.is_none()
-            && live_pvc.spec.data_source_ref.is_none()
+            && live_pvc.spec.data_source == cached_pvc.spec.data_source
+            && live_pvc.spec.data_source_ref == cached_pvc.spec.data_source_ref
+            && live_pvc.spec.resources.requests == cached_pvc.spec.resources.requests
             && live_pvc.spec.selector.is_none()
             && live_handoff_ok
             && class_ok
@@ -1730,19 +1986,8 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         live_pvc: &PersistentVolumeClaim,
         name: &str,
     ) -> bool {
-        let matches_handle = epv
-            .spec
-            .persistent_volume_source
-            .csi
-            .as_deref()
-            .is_some_and(|c| c.driver == DRIVER_NAME && c.volume_handle == name);
-        let matches_claim = epv.spec.claim_ref.as_deref().is_some_and(|r| {
-            r.uid == live_pvc.metadata.uid
-                && r.name == live_pvc.metadata.name
-                && r.namespace == live_pvc.metadata.namespace
-        });
-        let matches_node = pv_node_ownership(epv, &self.node) == NodeOwnership::ExclusiveLocal;
-        matches_handle && matches_claim && matches_node
+        pv_matches_claim(epv, live_pvc, name)
+            && pv_node_ownership(epv, &self.node) == NodeOwnership::ExclusiveLocal
     }
 
     /// On `AlreadyExists`, verifies the existing PV actually matches `live_pvc`
@@ -2686,7 +2931,7 @@ mod tests {
     /// `dataSourceRef`, and `selector` early instead of provisioning an empty
     /// volume, and strips `local.csi.rustkube.io/*` from StorageClass params.
     #[test]
-    fn create_request_rejects_data_source_and_selector() {
+    fn create_request_rejects_unresolved_sources_and_selectors() {
         let sc = class("fast", DRIVER_NAME, false);
         let mut ds = pvc("fast", &[]);
         ds.spec.data_source = Some(Box::new(rk_api_core::TypedLocalObjectReference {
@@ -2711,6 +2956,236 @@ mod tests {
             match_expressions: Vec::new(),
         }));
         assert!(create_volume_request("pvc-1", &sel, &sc).is_err());
+    }
+
+    fn clone_claim() -> PersistentVolumeClaim {
+        let mut target = claim_named("copy", "aabbcc");
+        target.spec.data_source_ref = Some(Box::new(rk_api_core::TypedObjectReference {
+            api_group: Some(String::new()),
+            kind: "PersistentVolumeClaim".to_owned(),
+            name: "original".to_owned(),
+            namespace: Some("ns1".to_owned()),
+        }));
+        target
+    }
+
+    #[test]
+    fn clone_references_must_agree_and_name_a_local_core_pvc() {
+        let mut c = clone_claim();
+        assert_eq!(clone_source_name(&c).expect("ref"), Some("original"));
+        c.spec.data_source = Some(Box::new(rk_api_core::TypedLocalObjectReference {
+            api_group: None,
+            kind: "PersistentVolumeClaim".to_owned(),
+            name: "original".to_owned(),
+        }));
+        assert_eq!(clone_source_name(&c).expect("mirrored"), Some("original"));
+        c.spec.data_source_ref.as_mut().expect("ref").name = "other".to_owned();
+        assert!(clone_source_name(&c).is_err());
+        c.spec.data_source_ref.as_mut().expect("ref").namespace = Some("other".to_owned());
+        assert!(
+            clone_source_name(&c)
+                .expect_err("cross namespace")
+                .contains("cross-namespace")
+        );
+        c.spec.data_source_ref = None;
+        assert_eq!(clone_source_name(&c).expect("local"), Some("original"));
+        c.spec.data_source.as_mut().expect("ds").api_group = Some("other".to_owned());
+        assert!(clone_source_name(&c).is_err());
+        let ds = c.spec.data_source.as_mut().expect("ds");
+        ds.api_group = None;
+        ds.name.clear();
+        assert!(clone_source_name(&c).is_err());
+        let mut c = clone_claim();
+        c.spec.volume_mode = Some("Block".to_owned());
+        assert!(claim_requirements(&c).is_err());
+    }
+
+    fn clone_fixture(
+        driver: &LocalDriver,
+        sc: &StorageClass,
+    ) -> (PersistentVolumeClaim, PersistentVolume) {
+        let mut source = claim_named("original", "deadbeef");
+        let id = volume_name_for(&source).expect("id");
+        let req = create_volume_request(&id, &source, sc).expect("request");
+        let vol = driver
+            .create_volume(&req)
+            .expect("create")
+            .volume
+            .expect("volume");
+        let mut pv = build_pv(&source, sc, &vol, DRIVER_NAME, "n1");
+        pv.metadata.uid = "uid-source-pv".to_owned();
+        pv.status.phase = "Bound".to_owned();
+        driver
+            .commit_volume_owner(&id, &pv.metadata.uid, &source.metadata.uid)
+            .expect("commit");
+        source.status.phase = "Bound".to_owned();
+        source.spec.volume_name = id;
+        (source, pv)
+    }
+
+    #[test]
+    fn clone_requires_exclusive_local_ownership_binding_and_capacity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_, p) = mock_provisioner(&tmp);
+        let mut sc = class("imm", DRIVER_NAME, false);
+        sc.mount_options.clear();
+        let (mut source, pv) = clone_fixture(&p.driver, &sc);
+        let bytes = storage_request_bytes(&source).expect("bytes");
+        let check = |pv: &PersistentVolume| p.check_clone_source(&source, pv, bytes, None);
+        assert_eq!(
+            check(&pv).expect("eligible"),
+            Some(VolumeContentSource::volume(&pv.metadata.name))
+        );
+        assert!(
+            p.check_clone_source(&source, &pv, bytes - 1, None)
+                .expect_err("undersized")
+                .contains("smaller")
+        );
+        let mut other = pv.clone();
+        other.spec.node_affinity = build_pv(&source, &sc, &Volume::default(), DRIVER_NAME, "n2")
+            .spec
+            .node_affinity;
+        assert_eq!(check(&other).expect("defer Immediate"), None);
+        assert!(
+            p.check_clone_source(&source, &other, bytes, Some("n1"))
+                .expect_err("wrong node")
+                .contains("selected node n1")
+        );
+        other.spec.node_affinity = None;
+        assert!(check(&other).is_err());
+        let mut forged = pv.clone();
+        forged.metadata.uid = "replacement".to_owned();
+        assert!(
+            check(&forged)
+                .expect_err("retained handle")
+                .contains("ownership")
+        );
+        let mut forged = pv.clone();
+        forged.spec.claim_ref.as_mut().expect("claimRef").uid = "different".to_owned();
+        assert!(check(&forged).is_err());
+        let mut forged = pv.clone();
+        forged
+            .spec
+            .persistent_volume_source
+            .csi
+            .as_mut()
+            .expect("CSI")
+            .driver = "foreign".to_owned();
+        assert!(check(&forged).is_err());
+        let mut forged = pv.clone();
+        forged
+            .spec
+            .persistent_volume_source
+            .csi
+            .as_mut()
+            .expect("CSI")
+            .volume_handle = "different".to_owned();
+        assert!(check(&forged).is_err());
+        let mut block = pv.clone();
+        block.spec.volume_mode = Some("Block".to_owned());
+        assert!(check(&block).is_err());
+        source.spec.volume_mode = Some("Block".to_owned());
+        assert!(p.check_clone_source(&source, &pv, bytes, None).is_err());
+        source.spec.volume_mode = None;
+        source.status.capacity = Some(BTreeMap::from([(
+            "storage".to_owned(),
+            Quantity::new(bytes + 1, Format::BinarySI),
+        )]));
+        assert!(
+            p.check_clone_source(&source, &pv, bytes, None)
+                .expect_err("status capacity")
+                .contains("smaller")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clone_retries_until_bound_and_reuses_the_populated_volume() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (client, mut p) = hook_provisioner(&tmp, false);
+        let mut sc = class("imm", DRIVER_NAME, false);
+        sc.mount_options.clear();
+        let target = clone_claim();
+        let id = volume_name_for(&target).expect("id");
+        client
+            .create_typed(&p.ctx, &Kube::new(sc.clone()), &CreateOptions::default())
+            .await
+            .expect("class");
+        client
+            .create_typed(
+                &p.ctx,
+                &Kube::new(target.clone()),
+                &CreateOptions::default(),
+            )
+            .await
+            .expect("target");
+        let key = "pvc/ns1/copy";
+        Box::pin(p.provision(&target, &sc, DRIVER_NAME, &id)).await;
+        assert!(!p.retries.ready(key));
+        assert!(p.driver.volume(&id).is_none());
+        let (source, pv) = clone_fixture(&p.driver, &sc);
+        let mut pending = source.clone();
+        pending.status.phase = "Pending".to_owned();
+        pending.spec.volume_name.clear();
+        client
+            .create_typed(&p.ctx, &Kube::new(pending), &CreateOptions::default())
+            .await
+            .expect("pending");
+        Box::pin(p.provision(&target, &sc, DRIVER_NAME, &id)).await;
+        assert!(
+            p.retries
+                .reported
+                .get(key)
+                .expect("waiting")
+                .contains("to be Bound")
+        );
+        assert!(p.driver.volume(&id).is_none());
+        let source_id = &pv.metadata.name;
+        let original = p
+            .driver
+            .volume(source_id)
+            .expect("source")
+            .path
+            .join("file");
+        std::fs::write(&original, b"old").expect("write");
+        client
+            .update_typed(&p.ctx, &Kube::new(source), &UpdateOptions::default())
+            .await
+            .expect("bound");
+        client
+            .create_typed(&p.ctx, &Kube::new(pv.clone()), &CreateOptions::default())
+            .await
+            .expect("pv");
+        Box::pin(p.provision(&target, &sc, DRIVER_NAME, &id)).await;
+        assert!(p.retries.ready(key), "{:?}", p.retries.reported);
+        let rec = p.driver.volume(&id).expect("clone");
+        assert!(!rec.uncommitted);
+        let copy = rec.path.join("file");
+        assert_eq!(std::fs::read(&copy).expect("read"), b"old");
+        let created = client
+            .get_typed::<PvObj>(&p.ctx, NamespaceScope::Cluster, &id, &GetOptions::default())
+            .await
+            .expect("clone PV")
+            .0;
+        assert!(p.pv_matches_local_claim(&created, &target, &id));
+        let volume = p
+            .driver
+            .list_volumes(&rk_csi_local::proto::ListVolumesRequest::default())
+            .expect("list")
+            .entries
+            .into_iter()
+            .filter_map(|e| e.volume)
+            .find(|v| v.volume_id == id)
+            .expect("clone");
+        assert_eq!(
+            volume.content_source,
+            Some(VolumeContentSource::volume(source_id))
+        );
+
+        std::fs::write(original, b"changed").expect("write");
+        Box::pin(p.provision(&target, &sc, DRIVER_NAME, &id)).await;
+        assert!(p.retries.ready(key), "{:?}", p.retries.reported);
+        assert_eq!(p.driver.volume(&id).expect("same clone"), rec);
+        assert_eq!(std::fs::read(copy).expect("read"), b"old");
     }
 
     fn test_driver(tmp: &tempfile::TempDir) -> LocalDriver {

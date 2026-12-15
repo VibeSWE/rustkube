@@ -84,20 +84,28 @@ use crate::authz::{
     MIGRATION_V9_VOLUME_CONTROLLERS, MIGRATION_V10_DEVICE_TAINT_EVICTION,
     MIGRATION_V11_CONTROLLERS_REST, MIGRATION_V12_CSR_AUTOAPPROVE,
     MIGRATION_V13_STORAGE_VERSION_MIGRATOR, MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS,
-    ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+    MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER, MIGRATION_V16_CLUSTERROLE_AGGREGATION,
+    MIGRATION_V17_LOCAL_CSI_RESIZER, MIGRATION_V18_SERVICE_LB_CONTROLLER, MIGRATION_V19_VAP_STATUS,
+    ROLE_CONTROLLER_MANAGER, clusterrole_aggregation_controller_cluster_role,
+    clusterrole_aggregation_controller_cluster_role_binding, controller_manager_cluster_role,
     controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
     controller_manager_rest_cluster_role, controller_manager_rest_cluster_role_binding,
     device_taint_eviction_controller_cluster_role,
-    device_taint_eviction_controller_cluster_role_binding, garbage_collector_cluster_role,
-    garbage_collector_cluster_role_binding, namespace_controller_cluster_role,
-    namespace_controller_cluster_role_binding, node_autoapprove_bootstrap_cluster_role_binding,
+    device_taint_eviction_controller_cluster_role_binding,
+    ephemeral_volume_controller_cluster_role, ephemeral_volume_controller_cluster_role_binding,
+    garbage_collector_cluster_role, garbage_collector_cluster_role_binding,
+    local_csi_resizer_cluster_role, local_csi_resizer_cluster_role_binding,
+    namespace_controller_cluster_role, namespace_controller_cluster_role_binding,
+    node_autoapprove_bootstrap_cluster_role_binding,
     node_autoapprove_rotation_cluster_role_binding, node_controller_cluster_role,
     node_controller_cluster_role_binding, read_rbac_migration_marker,
     resourceclaim_controller_cluster_role, resourceclaim_controller_cluster_role_binding,
     sa_controller_cluster_role, sa_controller_cluster_role_binding,
+    service_lb_controller_cluster_role, service_lb_controller_cluster_role_binding,
     storage_protection_cluster_role, storage_protection_cluster_role_binding,
     storage_version_migrator_controller_cluster_role,
-    storage_version_migrator_controller_cluster_role_binding, volume_controllers_cluster_role,
+    storage_version_migrator_controller_cluster_role_binding, vap_status_controller_cluster_role,
+    vap_status_controller_cluster_role_binding, volume_controllers_cluster_role,
     volume_controllers_cluster_role_binding, write_rbac_migration_marker,
 };
 use crate::bootstrap::{
@@ -350,6 +358,58 @@ pub const MIGRATIONS: &[Row] = &[
                 binding: storage_version_migrator_controller_cluster_role_binding,
             },
         ],
+    },
+    // The ephemeral volume controller (default-on upstream) runs in the
+    // server under upstream's own `kube-system` `ephemeral-volume-controller`
+    // ServiceAccount identity; additive reconciliation like V13.
+    Row {
+        marker: MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER,
+        steps: &[Step::Reconcile {
+            role: ephemeral_volume_controller_cluster_role,
+            binding: ephemeral_volume_controller_cluster_role_binding,
+        }],
+    },
+    // The ClusterRole aggregation controller (default-on upstream) runs in
+    // the server under upstream's own `kube-system`
+    // `clusterrole-aggregation-controller` ServiceAccount identity; additive
+    // reconciliation like V15.
+    Row {
+        marker: MIGRATION_V16_CLUSTERROLE_AGGREGATION,
+        steps: &[Step::Reconcile {
+            role: clusterrole_aggregation_controller_cluster_role,
+            binding: clusterrole_aggregation_controller_cluster_role_binding,
+        }],
+    },
+    // The in-process local CSI resizer writes claim `/status` (resize
+    // progress and the new capacity) as the provisioner's own user, through
+    // an additive role: the one-time provisioner grant is never patched.
+    Row {
+        marker: MIGRATION_V17_LOCAL_CSI_RESIZER,
+        steps: &[Step::Reconcile {
+            role: local_csi_resizer_cluster_role,
+            binding: local_csi_resizer_cluster_role_binding,
+        }],
+    },
+    // The Service load-balancer controller (`--lb-mode`) runs in the server
+    // under its own `kube-system` `service-lb-controller` ServiceAccount
+    // identity; additive reconciliation like V15.
+    Row {
+        marker: MIGRATION_V18_SERVICE_LB_CONTROLLER,
+        steps: &[Step::Reconcile {
+            role: service_lb_controller_cluster_role,
+            binding: service_lb_controller_cluster_role_binding,
+        }],
+    },
+    // The ValidatingAdmissionPolicy status controller (default-on upstream)
+    // runs in the server under upstream's own `kube-system`
+    // `validatingadmissionpolicy-status-controller` ServiceAccount identity;
+    // additive reconciliation like V15.
+    Row {
+        marker: MIGRATION_V19_VAP_STATUS,
+        steps: &[Step::Reconcile {
+            role: vap_status_controller_cluster_role,
+            binding: vap_status_controller_cluster_role_binding,
+        }],
     },
 ];
 
@@ -917,28 +977,56 @@ mod tests {
                 b"v12-csr-autoapprove",
                 b"v13-storage-version-migrator",
                 b"v14-controller-service-accounts",
+                b"v15-ephemeral-volume-controller",
+                b"v16-clusterrole-aggregation-controller",
+                b"v17-local-csi-resizer",
+                b"v18-service-lb-controller",
+                b"v19-validatingadmissionpolicy-status-controller",
             ]
         );
-        assert_eq!(latest_marker(), b"v14-controller-service-accounts");
         assert_eq!(
-            position(Some(b"v13-storage-version-migrator")),
+            latest_marker(),
+            b"v19-validatingadmissionpolicy-status-controller"
+        );
+        assert_eq!(
+            position(Some(b"v18-service-lb-controller")),
             Position::Next(MIGRATIONS.len() - 1)
         );
         assert_eq!(
-            position(Some(b"v12-csr-autoapprove")),
+            position(Some(b"v17-local-csi-resizer")),
             Position::Next(MIGRATIONS.len() - 2)
         );
         assert_eq!(
-            position(Some(b"v11-controllers-rest")),
+            position(Some(b"v16-clusterrole-aggregation-controller")),
             Position::Next(MIGRATIONS.len() - 3)
         );
         assert_eq!(
-            position(Some(b"v10-device-taint-eviction")),
+            position(Some(b"v15-ephemeral-volume-controller")),
             Position::Next(MIGRATIONS.len() - 4)
         );
         assert_eq!(
-            position(Some(b"v9-volume-controllers")),
+            position(Some(b"v14-controller-service-accounts")),
             Position::Next(MIGRATIONS.len() - 5)
+        );
+        assert_eq!(
+            position(Some(b"v13-storage-version-migrator")),
+            Position::Next(MIGRATIONS.len() - 6)
+        );
+        assert_eq!(
+            position(Some(b"v12-csr-autoapprove")),
+            Position::Next(MIGRATIONS.len() - 7)
+        );
+        assert_eq!(
+            position(Some(b"v11-controllers-rest")),
+            Position::Next(MIGRATIONS.len() - 8)
+        );
+        assert_eq!(
+            position(Some(b"v10-device-taint-eviction")),
+            Position::Next(MIGRATIONS.len() - 9)
+        );
+        assert_eq!(
+            position(Some(b"v9-volume-controllers")),
+            Position::Next(MIGRATIONS.len() - 10)
         );
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
@@ -947,11 +1035,11 @@ mod tests {
             position(Some(latest_marker())),
             Position::Next(MIGRATIONS.len())
         );
-        assert_eq!(position(Some(b"v15-from-the-future")), Position::Unknown);
+        assert_eq!(position(Some(b"v99-from-the-future")), Position::Unknown);
         assert!(pending(None));
         assert!(pending(Some(b"v13-storage-version-migrator")));
         assert!(!pending(Some(latest_marker())));
-        assert!(!pending(Some(b"v15-from-the-future")));
+        assert!(!pending(Some(b"v16-from-the-future")));
         // The markers of the unmerged `rk-controllers-rest` drafts were never
         // shipped on this line: unknown, so nothing runs over them.
         for draft in [
@@ -1160,6 +1248,262 @@ mod tests {
         assert_eq!(
             controller_manager_cluster_role().rules,
             Some(controller_manager_rules_v8())
+        );
+    }
+
+    /// V15 reconciles upstream's `system:controller:ephemeral-volume-controller`
+    /// role (pods read, `pods/finalizers` update, PVC read + create, events)
+    /// bound to its `kube-system` ServiceAccount.
+    #[test]
+    fn v15_grants_only_upstreams_ephemeral_volume_role() {
+        use crate::authz::{
+            KUBE_SYSTEM_SA_NAMESPACE, ROLE_EPHEMERAL_VOLUME_CONTROLLER,
+            SA_EPHEMERAL_VOLUME_CONTROLLER,
+        };
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER)
+            .unwrap();
+        let [Step::Reconcile { role, binding }] = row.steps else {
+            panic!("V15 must be a single Reconcile step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_EPHEMERAL_VOLUME_CONTROLLER);
+        assert_eq!(binding.role_ref.name, ROLE_EPHEMERAL_VOLUME_CONTROLLER);
+        let subj = binding.subjects.first().expect("SA subject");
+        assert_eq!(
+            (
+                subj.kind.as_str(),
+                subj.namespace.as_str(),
+                subj.name.as_str()
+            ),
+            (
+                "ServiceAccount",
+                KUBE_SYSTEM_SA_NAMESPACE,
+                SA_EPHEMERAL_VOLUME_CONTROLLER
+            )
+        );
+        let rules = role.rules.unwrap();
+        let allows = |verb: &str, res: &str| {
+            rules.iter().any(|r| {
+                r.verbs.iter().flatten().any(|v| v == verb)
+                    && r.api_groups.iter().any(String::is_empty)
+                    && r.resources.iter().any(|x| x == res)
+            })
+        };
+        for (verb, res) in [
+            ("watch", "pods"),
+            ("update", "pods/finalizers"),
+            ("list", "persistentvolumeclaims"),
+            ("create", "persistentvolumeclaims"),
+            ("create", "events"),
+        ] {
+            assert!(allows(verb, res), "{verb} {res}");
+        }
+        assert!(!allows("delete", "persistentvolumeclaims"));
+        assert!(!allows("create", "pods"));
+    }
+
+    /// V16 reconciles upstream's
+    /// `system:controller:clusterrole-aggregation-controller` role
+    /// (`escalate get list watch update patch` on `clusterroles`, nothing
+    /// else) bound to its `kube-system` ServiceAccount.
+    #[test]
+    fn v16_grants_only_upstreams_clusterrole_aggregation_role() {
+        use crate::authz::{
+            KUBE_SYSTEM_SA_NAMESPACE, ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER,
+            SA_CLUSTERROLE_AGGREGATION_CONTROLLER,
+        };
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V16_CLUSTERROLE_AGGREGATION)
+            .unwrap();
+        let [Step::Reconcile { role, binding }] = row.steps else {
+            panic!("V16 must be a single Reconcile step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER);
+        assert_eq!(
+            binding.role_ref.name,
+            ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER
+        );
+        let subj = binding.subjects.first().expect("SA subject");
+        assert_eq!(
+            (
+                subj.kind.as_str(),
+                subj.namespace.as_str(),
+                subj.name.as_str()
+            ),
+            (
+                "ServiceAccount",
+                KUBE_SYSTEM_SA_NAMESPACE,
+                SA_CLUSTERROLE_AGGREGATION_CONTROLLER
+            )
+        );
+        let rules = role.rules.unwrap();
+        let [rule] = rules.as_slice() else {
+            panic!("one rule");
+        };
+        let mut verbs = rule.verbs.clone().unwrap_or_default();
+        verbs.sort();
+        assert_eq!(
+            verbs,
+            ["escalate", "get", "list", "patch", "update", "watch"]
+        );
+        assert_eq!(rule.api_groups, ["rbac.authorization.k8s.io"]);
+        assert_eq!(rule.resources, ["clusterroles"]);
+        assert!(rule.resource_names.is_empty() && rule.non_resource_urls.is_empty());
+    }
+
+    /// V17 grants the in-process provisioner's user `update` on
+    /// `persistentvolumeclaims/status` (the resizer's claim status writes)
+    /// through its own additive role.
+    #[test]
+    fn v17_grants_the_local_csi_resizer_only_claim_status_updates() {
+        use crate::authz::ROLE_LOCAL_CSI_RESIZER;
+        use crate::csi_provisioner::USER_LOCAL_CSI_PROVISIONER;
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V17_LOCAL_CSI_RESIZER)
+            .unwrap();
+        let [Step::Reconcile { role, binding }] = row.steps else {
+            panic!("V17 must be a single Reconcile step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_LOCAL_CSI_RESIZER);
+        assert_eq!(binding.role_ref.name, ROLE_LOCAL_CSI_RESIZER);
+        let subj = binding.subjects.first().expect("user subject");
+        assert_eq!(
+            (subj.kind.as_str(), subj.name.as_str()),
+            ("User", USER_LOCAL_CSI_PROVISIONER)
+        );
+        let rules = role.rules.unwrap();
+        let [rule] = rules.as_slice() else {
+            panic!("one rule");
+        };
+        assert_eq!(rule.verbs.as_deref(), Some(&["update".to_owned()][..]));
+        assert_eq!(rule.api_groups, [""]);
+        assert_eq!(rule.resources, ["persistentvolumeclaims/status"]);
+        assert!(rule.resource_names.is_empty() && rule.non_resource_urls.is_empty());
+    }
+
+    /// V18 reconciles the Service load-balancer controller's role and
+    /// binds its `kube-system` ServiceAccount. The role
+    /// writes Services (finalizer, annotation, status) and events only;
+    /// everything else it touches is read-only.
+    #[test]
+    fn v18_grants_the_service_lb_controller() {
+        use crate::authz::{
+            KUBE_SYSTEM_SA_NAMESPACE, ROLE_SERVICE_LB_CONTROLLER, SA_SERVICE_LB_CONTROLLER,
+        };
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V18_SERVICE_LB_CONTROLLER)
+            .unwrap();
+        let [Step::Reconcile { role, binding }] = row.steps else {
+            panic!("V18 must be a single Reconcile step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_SERVICE_LB_CONTROLLER);
+        assert_eq!(binding.role_ref.name, ROLE_SERVICE_LB_CONTROLLER);
+        let subj = binding.subjects.first().expect("sa subject");
+        assert_eq!(
+            (
+                subj.kind.as_str(),
+                subj.namespace.as_str(),
+                subj.name.as_str()
+            ),
+            (
+                "ServiceAccount",
+                KUBE_SYSTEM_SA_NAMESPACE,
+                SA_SERVICE_LB_CONTROLLER
+            )
+        );
+        let writes = ["create", "update", "patch", "delete", "deletecollection"];
+        for rule in role.rules.unwrap() {
+            let writes_here = rule
+                .verbs
+                .iter()
+                .flatten()
+                .any(|v| writes.contains(&v.as_str()));
+            if writes_here {
+                assert!(
+                    rule.resources
+                        .iter()
+                        .all(|r| ["services", "services/status", "events"].contains(&r.as_str())),
+                    "{rule:?}"
+                );
+            }
+            assert!(
+                !rule
+                    .verbs
+                    .iter()
+                    .flatten()
+                    .any(|v| v == "delete" || v == "*"),
+                "{rule:?}"
+            );
+        }
+    }
+
+    /// V19 (the last row) reconciles upstream's
+    /// `system:controller:validatingadmissionpolicy-status-controller` role
+    /// bound to its `kube-system` ServiceAccount: reads policies, writes only
+    /// their `/status` and events.
+    #[test]
+    fn v19_grants_only_upstreams_vap_status_role() {
+        use crate::authz::{
+            KUBE_SYSTEM_SA_NAMESPACE, ROLE_VAP_STATUS_CONTROLLER, SA_VAP_STATUS_CONTROLLER,
+        };
+        assert_eq!(latest_marker(), MIGRATION_V19_VAP_STATUS);
+        let row = MIGRATIONS.last().unwrap();
+        let [Step::Reconcile { role, binding }] = row.steps else {
+            panic!("V19 must be a single Reconcile step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_VAP_STATUS_CONTROLLER);
+        assert_eq!(binding.role_ref.name, ROLE_VAP_STATUS_CONTROLLER);
+        let subj = binding.subjects.first().expect("sa subject");
+        assert_eq!(
+            (
+                subj.kind.as_str(),
+                subj.namespace.as_str(),
+                subj.name.as_str()
+            ),
+            (
+                "ServiceAccount",
+                KUBE_SYSTEM_SA_NAMESPACE,
+                SA_VAP_STATUS_CONTROLLER
+            )
+        );
+        let rules = role.rules.unwrap();
+        let got: Vec<(Vec<String>, Vec<String>, Vec<String>)> = rules
+            .iter()
+            .map(|r| {
+                let mut verbs = r.verbs.clone().unwrap_or_default();
+                verbs.sort();
+                (verbs, r.api_groups.clone(), r.resources.clone())
+            })
+            .collect();
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    s(&["get", "list", "watch"]),
+                    s(&["admissionregistration.k8s.io"]),
+                    s(&["validatingadmissionpolicies"]),
+                ),
+                (
+                    s(&["get", "patch", "update"]),
+                    s(&["admissionregistration.k8s.io"]),
+                    s(&["validatingadmissionpolicies/status"]),
+                ),
+                (
+                    s(&["create", "patch", "update"]),
+                    s(&["", "events.k8s.io"]),
+                    s(&["events"]),
+                ),
+            ]
         );
     }
 

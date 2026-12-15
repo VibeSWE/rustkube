@@ -1005,6 +1005,7 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
         argv: vec!["sh".to_owned(), "-c".to_owned(), "sleep 3600".to_owned()],
         env: vec![("A".to_owned(), "1".to_owned())],
         working_dir: "/work".to_owned(),
+        devices: Vec::new(),
         mounts: vec![Mount {
             host_path: volume_dir(log_root, uid, name),
             root: Some(pinned_volume(&volume_dir(log_root, uid, name))),

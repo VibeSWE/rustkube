@@ -50,6 +50,8 @@
 pub mod checkpoint;
 pub mod codec;
 pub mod error;
+#[cfg(test)]
+mod golden_fixture;
 pub mod ha;
 mod raft;
 mod store;

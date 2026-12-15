@@ -104,6 +104,14 @@ pub struct ContainerView {
     pub current_message: String,
     /// `lastState.terminated.message` of an exited [`Self::previous`].
     pub previous_message: String,
+    /// The pod's runtime handler binds read-only mounts recursively
+    /// ([`crate::runtime::PodRuntime::supports_recursive_read_only_for_handler`]):
+    /// resolves `volumeMounts[].recursiveReadOnly` of the status
+    /// ([`volume_mount_statuses`]).
+    pub supports_recursive_read_only: bool,
+    /// Precomputed `containerStatuses[].volumeMounts` for this container
+    /// ([`volume_mount_statuses`]), avoiding cloning the full `v1::Container`.
+    pub volume_mounts: Vec<v1::VolumeMountStatus>,
 }
 
 impl ContainerView {
@@ -385,6 +393,35 @@ fn waiting_state(reason: &str, message: &str) -> v1::ContainerState {
     }
 }
 
+/// F-292 (upstream `convertToAPIContainerStatuses`, KEP-3857): one
+/// `volumeMounts[]` status entry per spec `volumeMounts` entry (name, mount
+/// path, `readOnly` as asked). A read-only mount reports
+/// `recursiveReadOnly: Enabled` when it resolves recursive on this runtime
+/// handler ([`crate::volumes::resolve_recursive_read_only`]) and `Disabled`
+/// otherwise (also when it cannot be resolved: such a container is never
+/// created); a writable mount reports none.
+#[must_use]
+pub fn volume_mount_statuses(
+    c: &v1::Container,
+    supports_recursive_read_only: bool,
+) -> Vec<v1::VolumeMountStatus> {
+    c.volume_mounts
+        .iter()
+        .map(|vm| v1::VolumeMountStatus {
+            name: vm.name.clone(),
+            mount_path: vm.mount_path.clone(),
+            read_only: vm.read_only,
+            recursive_read_only: vm.read_only.then(|| {
+                let rro =
+                    crate::volumes::resolve_recursive_read_only(vm, supports_recursive_read_only)
+                        .unwrap_or(false);
+                if rro { "Enabled" } else { "Disabled" }.to_owned()
+            }),
+            volume_status: None,
+        })
+        .collect()
+}
+
 fn init_container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerStatus {
     container_status_inner(v, default_waiting, true)
 }
@@ -404,6 +441,7 @@ fn container_status_inner(
         name: v.name.clone(),
         image: v.started_image.clone().unwrap_or_else(|| v.image.clone()),
         image_id: v.image_id.clone(),
+        volume_mounts: v.volume_mounts.clone(),
         ..v1::ContainerStatus::default()
     };
     if let Some(prev) = &v.previous {
@@ -436,10 +474,11 @@ fn container_status_inner(
                     };
                     if regular_init {
                         // Upstream `prober_manager.UpdatePodStatus`: a
-                        // regular (non-restartable) init container always
-                        // reports `started: false` and is never ready
-                        // while running.
-                        st.started = Some(false);
+                        // running regular (non-restartable) init container
+                        // is started (`isContainerStarted`: running, and it
+                        // can have no startup probe) but never ready while
+                        // running; it turns ready only on a zero exit.
+                        st.started = Some(true);
                         st.ready = false;
                     } else {
                         st.started = Some(v.started);
@@ -982,8 +1021,12 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         allocated,
         current_message,
         previous_message,
+        supports_recursive_read_only,
+        volume_mounts,
     } = a;
     *sidecar == b.sidecar
+        && *supports_recursive_read_only == b.supports_recursive_read_only
+        && *volume_mounts == b.volume_mounts
         && *started == b.started
         && *ready == b.ready
         && *restart_pending == b.restart_pending
@@ -2043,7 +2086,6 @@ mod tests {
     /// Probe: previous-condition scan steps of one `pod_conditions` call
     /// over 32 previous conditions (27 readiness gates).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn pod_conditions_scan_steps_for_32_conditions() {
         let (pod, input) = pod_with_32_conditions();
         COND_SCAN_STEPS.with(|c| c.set(0));
@@ -2066,7 +2108,7 @@ mod tests {
             "all readiness gates are True"
         );
         assert_eq!(conds.len(), 32 + 2);
-        const POD_CONDITIONS_SCAN_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const POD_CONDITIONS_SCAN_BUDGET: usize = 165;
         assert!(
             n <= POD_CONDITIONS_SCAN_BUDGET,
             "POD_CONDITIONS_SCAN measured {n}"
@@ -3089,7 +3131,9 @@ mod tests {
         assert_eq!(init_cond.status, "False");
         assert_eq!(init_cond.reason, "ContainersNotInitialized");
 
-        // 2. Running regular init container: ready=false, started=false, state=Running.
+        // 2. Running regular init container: ready=false, started=true, state=Running
+        //    (upstream `isContainerStarted`; the node e2e "regular container has its
+        //    image updated during initialization" spec waits for `started`).
         let running_input = PodStatusInput {
             init: vec![ContainerView {
                 name: "init1".to_owned(),
@@ -3111,7 +3155,7 @@ mod tests {
         let st = compute_pod_status(&pod, &running_input, SystemTime::UNIX_EPOCH);
         let init0 = st.init_container_statuses.first().expect("init0");
         assert!(!init0.ready);
-        assert_eq!(init0.started, Some(false));
+        assert_eq!(init0.started, Some(true));
         assert!(init0.state.running.is_some());
 
         // 3. Completed regular init container (exitCode 0): ready=true, started=false, state=Terminated.

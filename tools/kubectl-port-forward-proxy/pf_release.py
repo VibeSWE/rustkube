@@ -66,7 +66,7 @@ stream; there is no pod network, so pods/services proxy is NOT-VERIFIED and the
 verdict is at best PREFLIGHT-PASS.
 
 Usage:
-  tools/kubectl-port-forward-proxy/pf_release.py --bin-dir target/release [--fake-runtime]
+  tools/kubectl-port-forward-proxy/pf_release.py --bin-dir target/gate [--fake-runtime]
   tools/kubectl-port-forward-proxy/pf_release.py --node-local --bin-dir <dir>   (root)
   tools/kubectl-port-forward-proxy/pf_release.py --self-test
 """

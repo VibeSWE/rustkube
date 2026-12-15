@@ -53,6 +53,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use rk_api_admissionregistration::ValidatingAdmissionPolicy;
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use rk_api_batch::{CronJob, Job};
 use rk_api_coordination::Lease;
@@ -62,8 +63,10 @@ use rk_api_core::{
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_policy::PodDisruptionBudget;
+use rk_api_rbac::ClusterRole;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_api_storagemigration::StorageVersionMigration;
+use rk_authn::ServiceAccountTokenAuthenticator;
 use rk_client_api::{
     CreateOptions, GroupVersionResource, Identity, NamespaceScope, PatchBody, PatchOptions,
     RequestContext, ResourceObject, RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER,
@@ -77,15 +80,18 @@ use rk_informer::{
     FactoryHandle, InformerConfig, ObjectKey, SharedIndexInformer, SharedInformerFactory,
     ShutdownController, ShutdownSignal,
 };
+use rk_lb::LbMode;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::clusterroleaggregation::ClusterRoleAggregationController;
 use crate::deployment::DeploymentController;
 use crate::endpoints::{EndpointsController, EndpointsInformers};
 use crate::endpointslice::{DEFAULT_MAX_ENDPOINTS_PER_SLICE, EndpointSliceController};
 use crate::endpointslice_mirroring::{
     EndpointSliceMirroringController, EndpointSliceMirroringInformers,
 };
+use crate::ephemeral::EphemeralVolumeController;
 use crate::gc::{
     GarbageCollector, GcKey, GcState, default_ignored_resources, is_ignored_resource, watch_kind,
 };
@@ -100,18 +106,21 @@ use crate::resource::{ApiKind, Kube};
 use crate::resourceclaim::{ResourceClaimController, ResourceClaimInformers};
 use crate::resourcequota::{QuotaInformers, ResourceQuotaController};
 use crate::rootca::RootCaPublisher;
+use crate::satoken::ServiceAccountTokenController;
 use crate::serviceaccount::ServiceAccountController;
+use crate::servicelb::{ServiceLbConfig, ServiceLbController};
 use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, TermSlot};
 use crate::storage::{
     AttachDetachController, AttachDetachInformers, DEFAULT_AMBIGUOUS_CREATE_FENCE,
-    DEFAULT_MAX_WAIT_FOR_UNMOUNT, PersistentVolumeController, PvObj, PvProtectionController,
-    PvcObj, PvcProtectionController, VacProtectionController,
+    DEFAULT_MAX_WAIT_FOR_UNMOUNT, ExpandController, PersistentVolumeController, PvObj,
+    PvProtectionController, PvcObj, PvcProtectionController, VacProtectionController,
 };
 use crate::storageversionmigrator::StorageVersionMigrator;
 use crate::util::{
-    ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventCorrelator, EventRecorder,
-    EventSourceObjectSpamFilter, RecordedEvent, is_not_found,
+    ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder, RecordedEvent,
+    event_correlator, is_not_found,
 };
+use crate::vapstatus::ValidatingAdmissionPolicyStatusController;
 use crate::workloads::disruption::DEFAULT_DELETION_TIMEOUT;
 use crate::workloads::nodelifecycle::NODE_LEASE_NAMESPACE;
 use crate::workloads::{
@@ -142,7 +151,14 @@ use crate::workloads::{
 /// `endpointslice-mirroring` (`rk-controllers-rest`),
 /// `storage-version-migrator` (`rk-controllers-rest`; opt-in, see
 /// [`crate::storageversionmigrator`]), `pod-garbage-collector`
-/// (`rk-controllers-rest`, [`crate::podgc`]).
+/// (`rk-controllers-rest`, [`crate::podgc`]), `ephemeral-volume`
+/// (`rk-controllers-rest`, [`crate::ephemeral`]), `clusterrole-aggregation`
+/// (`rk-controllers-rest`, [`crate::clusterroleaggregation`]),
+/// `serviceaccount-token` (`rk-controllers-rest`, [`crate::satoken`]; needs
+/// the server's signing key, [`ControllerManagerConfig::sa_token_issuer`]),
+/// `validatingadmissionpolicy-status` (`rk-controllers-rest`,
+/// [`crate::vapstatus`]; publishes `typeChecking` when the server injects
+/// [`ControllerManagerConfig::vap_schema`], else leaves it absent).
 ///
 /// **Covered inside another controller here:**
 /// * `ttl-after-finished` — the `job` controller deletes finished Jobs
@@ -151,16 +167,15 @@ use crate::workloads::{
 /// * `certificatesigningrequest-approving`, `-signing` and `-cleaner` —
 ///   [`crate::csr`], started by the embedding server with its CA (not a
 ///   variant: the signer needs key material the manager config never
-///   carries). Signers: `kubernetes.io/kube-apiserver-client-kubelet` and
-///   `kubernetes.io/kubelet-serving`.
+///   carries). Signers: `kubernetes.io/kube-apiserver-client-kubelet`,
+///   `kubernetes.io/kubelet-serving` and `kubernetes.io/kube-apiserver-client`
+///   (all with the cluster signing CA, upstream's shared
+///   `--cluster-signing-cert-file`).
 ///
 /// **Not implemented (owned by this node, `rk-controllers-rest`; still to
-/// do):** `clusterrole-aggregation`, `ttl` (node TTL annotation),
-/// `serviceaccount-token` and `legacy-serviceaccount-token-cleaner`
-/// (legacy Secret-based tokens), `ephemeral-volume`,
-/// `persistentvolume-expander`, `validatingadmissionpolicy-status`,
-/// `service-cidr`, and the `kubernetes.io/kube-apiserver-client` CSR
-/// signer. (`kubernetes.io/legacy-unknown` is intentionally excluded for new
+/// do):** `ttl` (node TTL annotation),
+/// `legacy-serviceaccount-token-cleaner` (legacy Secret-based tokens),
+/// and `service-cidr`. (`kubernetes.io/legacy-unknown` is intentionally excluded for new
 /// CSRs: upstream v1 validation rejects new `legacy-unknown` requests and
 /// retains the name only for compatibility with pre-v1 stored data.)
 ///
@@ -241,11 +256,33 @@ pub enum ControllerName {
     /// `pod-garbage-collector` (terminated, orphaned, unscheduled-terminating
     /// and out-of-service pods; [`crate::podgc`]).
     PodGarbageCollector,
+    /// `ephemeral-volume` (creates the PVCs of generic ephemeral volumes;
+    /// [`crate::ephemeral`]).
+    EphemeralVolume,
+    /// `clusterrole-aggregation` (writes aggregated `ClusterRole` rules;
+    /// [`crate::clusterroleaggregation`]).
+    ClusterRoleAggregation,
+    /// `persistentvolume-expander` (hands grown claims to their volume's
+    /// resizer; [`crate::storage::expand`]). Watches only `core/v1` claims,
+    /// so unlike the Track 09 storage controllers it is on by default.
+    PersistentVolumeExpander,
+    /// `serviceaccount-token` (populates legacy ServiceAccount token
+    /// Secrets; [`crate::satoken`]). Runs only when the embedding server
+    /// passes [`ControllerManagerConfig::sa_token_issuer`].
+    ServiceAccountToken,
+    /// `service-lb` (`status.loadBalancer` of `type: LoadBalancer`
+    /// Services; [`crate::servicelb`]). On by default: with
+    /// [`ControllerManagerConfig::service_lb`] in `off` mode it only
+    /// releases Services it served earlier.
+    ServiceLb,
+    /// `validatingadmissionpolicy-status` (`status.observedGeneration` of
+    /// ValidatingAdmissionPolicies; [`crate::vapstatus`]).
+    ValidatingAdmissionPolicyStatus,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 32] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -272,6 +309,12 @@ impl ControllerName {
         Self::EndpointSliceMirroring,
         Self::StorageVersionMigrator,
         Self::PodGarbageCollector,
+        Self::EphemeralVolume,
+        Self::ClusterRoleAggregation,
+        Self::PersistentVolumeExpander,
+        Self::ServiceAccountToken,
+        Self::ServiceLb,
+        Self::ValidatingAdmissionPolicyStatus,
     ];
 
     /// Controllers enabled by default and by `--controllers=*`. The Track 09
@@ -279,7 +322,7 @@ impl ControllerName {
     /// attach/detach controller watch `storage.k8s.io/v1` kinds, which an API
     /// server without the storage group cannot serve (their caches would
     /// never sync).
-    pub const DEFAULT: [Self; 19] = [
+    pub const DEFAULT: [Self; 25] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -299,6 +342,12 @@ impl ControllerName {
         Self::Endpoints,
         Self::EndpointSliceMirroring,
         Self::PodGarbageCollector,
+        Self::EphemeralVolume,
+        Self::ClusterRoleAggregation,
+        Self::PersistentVolumeExpander,
+        Self::ServiceAccountToken,
+        Self::ServiceLb,
+        Self::ValidatingAdmissionPolicyStatus,
     ];
 
     /// `true` for the Track 09 storage controllers.
@@ -344,6 +393,12 @@ impl ControllerName {
             Self::EndpointSliceMirroring => "endpointslice-mirroring-controller",
             Self::StorageVersionMigrator => crate::storageversionmigrator::CONTROLLER_NAME,
             Self::PodGarbageCollector => "pod-garbage-collector-controller",
+            Self::EphemeralVolume => crate::ephemeral::CONTROLLER_NAME,
+            Self::ClusterRoleAggregation => crate::clusterroleaggregation::CONTROLLER_NAME,
+            Self::PersistentVolumeExpander => crate::storage::expand::CONTROLLER_NAME,
+            Self::ServiceAccountToken => crate::satoken::CONTROLLER_NAME,
+            Self::ServiceLb => crate::servicelb::CONTROLLER_NAME,
+            Self::ValidatingAdmissionPolicyStatus => crate::vapstatus::CONTROLLER_NAME,
         }
     }
 
@@ -427,6 +482,16 @@ pub struct ControllerManagerConfig {
     /// Pod GC: `--terminated-pod-gc-threshold` and its pass / quarantine
     /// periods.
     pub pod_gc: PodGcConfig,
+    /// ServiceAccount token controller: the ServiceAccount token signer
+    /// (the controller is skipped when `None`; key material the manager's
+    /// own flags never carry). `ca.crt` comes from [`Self::root_ca_pem`].
+    pub sa_token_issuer: Option<Arc<ServiceAccountTokenAuthenticator>>,
+    /// `service-lb-controller`: mode, pools, failover timeout.
+    pub service_lb: ServiceLbConfig,
+    /// The served API schemas `validatingadmissionpolicy-status` type checks
+    /// policies against ([`crate::vaptypecheck`]); `None` (the default) =
+    /// no type checking, `status.typeChecking` stays absent.
+    pub vap_schema: Option<crate::vaptypecheck::PolicySchemaSource>,
 }
 
 /// Default [`ControllerManagerConfig::lease_shutdown_grace`].
@@ -455,6 +520,9 @@ impl Default for ControllerManagerConfig {
             pdb_deletion_timeout: DEFAULT_DELETION_TIMEOUT,
             hpa_metrics: None,
             pod_gc: PodGcConfig::default(),
+            sa_token_issuer: None,
+            service_lb: ServiceLbConfig::default(),
+            vap_schema: None,
         }
     }
 }
@@ -699,6 +767,7 @@ impl ControllerManagerConfig {
     pub fn is_enabled(&self, name: ControllerName) -> bool {
         self.controllers.contains(&name)
             && (name != ControllerName::RootCaPublisher || self.root_ca_pem.is_some())
+            && (name != ControllerName::ServiceAccountToken || self.sa_token_issuer.is_some())
     }
 }
 
@@ -860,6 +929,12 @@ struct Informers {
     /// `StorageVersionMigration`s, created only when the storage version
     /// migrator is enabled (listed and watched as that controller).
     svms: Option<SharedIndexInformer<Kube<StorageVersionMigration>>>,
+    /// `ClusterRole`s, created only when clusterrole aggregation is enabled
+    /// (listed and watched as that controller).
+    cluster_roles: Option<SharedIndexInformer<Kube<ClusterRole>>>,
+    /// `ValidatingAdmissionPolicy`s, created only when the policy status
+    /// controller is enabled (listed and watched as that controller).
+    vaps: Option<SharedIndexInformer<Kube<ValidatingAdmissionPolicy>>>,
 }
 
 /// Workload-controller caches (each kind only when a controller needs it,
@@ -897,13 +972,17 @@ impl WorkloadInformers {
         let rc = on(ControllerName::ReplicationController);
         let ep = on(ControllerName::Endpoints) || on(ControllerName::EndpointSliceMirroring);
         let opt = |want: bool| want.then_some(());
+        let lb_leases = on(ControllerName::ServiceLb) && cfg.service_lb.mode == LbMode::L2;
         Ok(Self {
             revisions: opt(ds || sts).map(|()| gc_informer(f, cfg)).transpose()?,
             daemonsets: opt(ds).map(|()| gc_informer(f, cfg)).transpose()?,
             statefulsets: opt(sts || pdb).map(|()| gc_informer(f, cfg)).transpose()?,
-            pvcs: opt(sts || quota)
-                .map(|()| gc_informer(f, cfg))
-                .transpose()?,
+            pvcs: opt(sts
+                || quota
+                || on(ControllerName::EphemeralVolume)
+                || on(ControllerName::PersistentVolumeExpander))
+            .map(|()| gc_informer(f, cfg))
+            .transpose()?,
             jobs: opt(on(ControllerName::Job) || on(ControllerName::CronJob))
                 .map(|()| gc_informer(f, cfg))
                 .transpose()?,
@@ -919,11 +998,18 @@ impl WorkloadInformers {
                 .map(|()| gc_informer(f, cfg))
                 .transpose()?,
             endpoints: opt(ep).map(|()| gc_informer(f, cfg)).transpose()?,
-            node_leases: opt(on(ControllerName::NodeLifecycle))
+            node_leases: opt(on(ControllerName::NodeLifecycle) || lb_leases)
                 .map(|()| {
+                    // Listed as node-lifecycle when it runs, else as the
+                    // load-balancer controller (both may read node Leases).
+                    let reader = if on(ControllerName::NodeLifecycle) {
+                        ControllerName::NodeLifecycle
+                    } else {
+                        ControllerName::ServiceLb
+                    };
                     f.informer_with(
                         InformerConfig::default()
-                            .with_request_context(cfg.request_for(ControllerName::NodeLifecycle))
+                            .with_request_context(cfg.request_for(reader))
                             .with_scope(NamespaceScope::namespaced(NODE_LEASE_NAMESPACE.to_owned()))
                             .with_strip_managed_fields(true),
                     )
@@ -1103,6 +1189,32 @@ impl Informers {
                 secret.string_data = None;
             }),
         )?;
+        let cluster_roles = if cfg.is_enabled(ControllerName::ClusterRoleAggregation) {
+            Some(
+                f.informer_with(
+                    InformerConfig::default()
+                        .with_request_context(
+                            cfg.request_for(ControllerName::ClusterRoleAggregation),
+                        )
+                        .with_strip_managed_fields(true),
+                )?,
+            )
+        } else {
+            None
+        };
+        let vaps = if cfg.is_enabled(ControllerName::ValidatingAdmissionPolicyStatus) {
+            Some(
+                f.informer_with(
+                    InformerConfig::default()
+                        .with_request_context(
+                            cfg.request_for(ControllerName::ValidatingAdmissionPolicyStatus),
+                        )
+                        .with_strip_managed_fields(true),
+                )?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             pods,
             rss: gc_informer(f, cfg)?,
@@ -1118,6 +1230,8 @@ impl Informers {
             workloads,
             resourceclaim,
             svms,
+            cluster_roles,
+            vaps,
         })
     }
 }
@@ -1377,14 +1491,49 @@ where
                 }
                 ControllerName::ReplicationController
                 | ControllerName::Endpoints
-                | ControllerName::EndpointSliceMirroring => {
+                | ControllerName::EndpointSliceMirroring
+                | ControllerName::EphemeralVolume
+                | ControllerName::PersistentVolumeExpander => {
                     build_conformance(name, &ctrl_ctx, config, inf, cfg)?
                 }
                 ControllerName::PodGarbageCollector => build_pod_gc(ctrl_ctx, config, inf, cfg)?,
+                ControllerName::ServiceLb => build_service_lb(ctrl_ctx, config, inf, cfg)?,
                 ControllerName::StorageVersionMigrator => {
                     let svms = inf.svms.as_ref().ok_or_else(|| missing_informer(name))?;
                     let m = StorageVersionMigrator::new(ctrl_ctx, svms, cfg.registry.clone());
                     entry(name, m.into_controller(config, svms)?)
+                }
+                ControllerName::ClusterRoleAggregation => {
+                    let roles = inf
+                        .cluster_roles
+                        .as_ref()
+                        .ok_or_else(|| missing_informer(name))?;
+                    let r = ClusterRoleAggregationController::new(ctrl_ctx, roles);
+                    entry(name, r.into_controller(config, roles)?)
+                }
+                ControllerName::ValidatingAdmissionPolicyStatus => {
+                    let vaps = inf.vaps.as_ref().ok_or_else(|| missing_informer(name))?;
+                    let r = ValidatingAdmissionPolicyStatusController::new(
+                        ctrl_ctx,
+                        vaps,
+                        cfg.vap_schema.clone(),
+                    );
+                    entry(name, r.into_controller(config, vaps)?)
+                }
+                ControllerName::ServiceAccountToken => {
+                    let issuer = cfg
+                        .sa_token_issuer
+                        .clone()
+                        .ok_or_else(|| missing_informer(name))?;
+                    let ca = cfg.root_ca_pem.clone().unwrap_or_default().into_bytes();
+                    let r = ServiceAccountTokenController::new(
+                        ctrl_ctx,
+                        &inf.secrets,
+                        &inf.sas,
+                        issuer,
+                        ca,
+                    );
+                    entry(name, r.into_controller(config, &inf.secrets, &inf.sas)?)
                 }
                 storage => build_storage(storage, &ctrl_ctx, config, inf, cfg)?,
             };
@@ -1573,8 +1722,9 @@ where
 
 /// Drains the bounded asynchronous Event queue into `sink` until `stop` fires
 /// or every sender is dropped, deduplicating repeated identical events into a
-/// single server-side `Event` via [`EventCorrelator`] (`client-go/tools/record`
-/// `event.go:294-352`, `events_cache.go:327-387`). Cancels any in-flight Event
+/// single server-side `Event` via [`EventCorrelator`](crate::util::EventCorrelator)
+/// (`client-go/tools/record` `event.go:294-352`, `events_cache.go:327-387`), and
+/// dropping what its spam filter skips. Cancels any in-flight Event
 /// write promptly when `stop` fires so a slow or hanging Event sink never
 /// stalls manager shutdown.
 async fn run_event_recorder<S: WriteSink>(
@@ -1586,8 +1736,7 @@ async fn run_event_recorder<S: WriteSink>(
 ) {
     let create_opts = CreateOptions::default();
     let patch_opts = PatchOptions::default();
-    let mut spam_filter = EventSourceObjectSpamFilter::new();
-    let mut correlator = EventCorrelator::new();
+    let mut correlator = event_correlator(&clock);
     loop {
         tokio::select! {
             biased;
@@ -1595,14 +1744,13 @@ async fn run_event_recorder<S: WriteSink>(
             maybe_ev = rx.recv() => {
                 let Some(rec) = maybe_ev else { return; };
                 let req = rec.request.as_ref().unwrap_or(&request);
-                // Upstream `client-go/tools/record/events_cache.go:514-518`:
-                // aggregate and observe/count the event BEFORE checking the
-                // spam filter so suppressed observations still advance the
-                // cached count when tokens later refill.
-                let mut correlated = correlator.correlate(rec.event.0);
-                if spam_filter.filter(&correlated.event, clock.now_monotonic()) {
+                // Upstream `client-go/tools/record/events_cache.go:509-520`: the
+                // correlator aggregates and counts the event BEFORE its spam filter,
+                // so suppressed observations still advance the cached count when
+                // tokens later refill; `None` is upstream's `Skip`.
+                let Some(mut correlated) = correlator.correlate(rec.event.0) else {
                     continue;
-                }
+                };
                 let saved = if let Some(patch_bytes) = correlated.patch {
                     let ns = NamespaceScope::namespaced(correlated.event.metadata.namespace.clone());
                     let name = correlated.event.metadata.name.clone();
@@ -1805,8 +1953,48 @@ where
     Ok(e)
 }
 
-/// Builds one conformance controller (ReplicationController, Endpoints,
-/// EndpointSliceMirroring).
+fn build_service_lb<C, F>(
+    ctx: ControllerContext<C, ManagerWriteSink<C, F>>,
+    config: ControllerConfig,
+    inf: &Informers,
+    cfg: &ControllerManagerConfig,
+) -> Result<Entry, ControllerError>
+where
+    C: RkClient + Clone + 'static,
+    F: FencedCollectionWriteClient + Clone + 'static,
+{
+    let leases = if cfg.service_lb.mode == LbMode::L2 {
+        Some(
+            inf.workloads
+                .node_leases
+                .as_ref()
+                .ok_or_else(|| missing_informer(ControllerName::ServiceLb))?,
+        )
+    } else {
+        None
+    };
+    let r = ServiceLbController::new(
+        ctx,
+        cfg.service_lb.clone(),
+        &inf.svcs,
+        &inf.nodes,
+        &inf.slices,
+        leases,
+    );
+    let reprime = r.reprime_hook();
+    let ctrl = r.into_controller(config, &inf.svcs, &inf.nodes, &inf.slices, leases)?;
+    let kick = Arc::clone(&ctrl);
+    let mut e = entry_arc(ControllerName::ServiceLb, ctrl);
+    e.pre_term = Some(reprime);
+    e.kick = Some(Arc::new(move || {
+        kick.enqueue(ObjectKey::cluster(crate::servicelb::PASS_KEY));
+    }));
+    Ok(e)
+}
+
+/// Builds one `rk-controllers-rest` controller (ReplicationController,
+/// Endpoints, EndpointSliceMirroring, EphemeralVolume,
+/// PersistentVolumeExpander).
 fn build_conformance<C, F>(
     name: ControllerName,
     ctx: &ControllerContext<C, ManagerWriteSink<C, F>>,
@@ -1842,6 +2030,16 @@ where
             };
             let r = EndpointsController::new(ctx.clone(), &i);
             entry(name, r.into_controller(config, &i)?)
+        }
+        ControllerName::EphemeralVolume => {
+            let pvcs = w.pvcs.as_ref().ok_or_else(missing)?;
+            let r = EphemeralVolumeController::new(ctx.clone(), &inf.pods, pvcs);
+            entry(name, r.into_controller(config, &inf.pods, pvcs)?)
+        }
+        ControllerName::PersistentVolumeExpander => {
+            let pvcs = w.pvcs.as_ref().ok_or_else(missing)?;
+            let r = ExpandController::new(ctx.clone(), pvcs);
+            entry(name, r.into_controller(config, pvcs)?)
         }
         _ => {
             let i = EndpointSliceMirroringInformers {

@@ -6,7 +6,9 @@
 //!   `X-Remote-*` identity headers on connections authenticated with it.
 //! * The extension's serving certificate is verified against the
 //!   `APIService`'s `spec.caBundle` for the Service DNS name
-//!   `<name>.<namespace>.svc` (upstream `kube-aggregator`). Only an
+//!   `<name>.<namespace>.svc` (upstream `kube-aggregator`), as Go's
+//!   `crypto/x509` does ([`crate::server_trust::BundleVerifier`]: a served
+//!   certificate that is itself in the bundle is its own chain). Only an
 //!   `APIService` that explicitly sets `insecureSkipTLSVerify: true` skips
 //!   verification (signatures are still checked) — and only while the
 //!   server allows it ([`super::AggregationConfig::allow_insecure_skip_tls_verify`],
@@ -167,14 +169,17 @@ pub(crate) fn client_tls(
             b.dangerous()
                 .with_custom_certificate_verifier(Arc::new(SkipVerify(p)))
         } else {
-            let roots = match ca_roots(spec.ca_bundle.as_deref().unwrap_or_default()) {
-                Ok(roots) => roots,
+            let pem = spec.ca_bundle.as_deref().unwrap_or_default();
+            let verifier = ca_roots(pem)
+                .and_then(|_all_anchors| ca_bundle_certs(pem))
+                .and_then(|certs| crate::server_trust::BundleVerifier::new(certs, Arc::clone(&p)));
+            match verifier {
+                Ok(v) => b.dangerous().with_custom_certificate_verifier(v),
                 Err(e) => {
                     *ca_error = Some(e);
-                    rustls::RootCertStore::empty()
+                    b.with_root_certificates(rustls::RootCertStore::empty())
                 }
-            };
-            b.with_root_certificates(roots)
+            }
         };
         let mut c = b
             .with_client_auth_cert(chain.to_vec(), key.clone_key())

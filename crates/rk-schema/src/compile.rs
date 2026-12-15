@@ -341,6 +341,7 @@ pub struct CompiledSchema {
     pub(crate) crd_root: bool,
     pub(crate) scale_paths: Option<CompiledScalePaths>,
     pub(crate) printer_columns: Vec<CompiledPrinterColumn>,
+    pub(crate) has_embedded_resources: bool,
 }
 
 // Compile-time thread-safety guard (`ArcSwap<TypeRegistry>` requires `Send + Sync`).
@@ -411,6 +412,7 @@ impl CompiledSchema {
                 crd_root,
                 scale_paths,
                 printer_columns,
+                has_embedded_resources: false,
             },
             string_dedup: HashMap::new(),
             default_checks: Vec::new(),
@@ -428,6 +430,11 @@ impl CompiledSchema {
             },
         )?;
         builder.schema.root = root;
+        builder.schema.has_embedded_resources = builder
+            .schema
+            .nodes
+            .iter()
+            .any(SchemaNode::is_embedded_resource);
 
         // Validate every schema `default` against its own compiled subtree after arena assembly.
         let checks = std::mem::take(&mut builder.default_checks);
@@ -479,6 +486,30 @@ impl CompiledSchema {
         let start = node.validations.start as usize;
         let end = start.saturating_add(node.validations.len as usize);
         self.validation_rules.get(start..end).unwrap_or(&[])
+    }
+
+    /// Returns `true` if any node in the compiled schema carries
+    /// `x-kubernetes-embedded-resource: true`.
+    #[must_use]
+    pub const fn has_embedded_resources(&self) -> bool {
+        self.has_embedded_resources
+    }
+
+    /// Returns the compiled item schema for an array node, if any.
+    #[must_use]
+    pub fn items(&self, node_id: SchemaNodeId) -> Option<SchemaNodeId> {
+        self.node(node_id)?.items
+    }
+
+    /// Returns the compiled `additionalProperties` value schema, if any.
+    #[must_use]
+    pub fn additional_properties_schema(&self, node_id: SchemaNodeId) -> Option<SchemaNodeId> {
+        match self.node(node_id)?.additional_props {
+            AdditionalPropsCompiled::Schema(id) => Some(id),
+            AdditionalPropsCompiled::None
+            | AdditionalPropsCompiled::Forbidden
+            | AdditionalPropsCompiled::AllowedAny => None,
+        }
     }
 
     /// Looks up a declared property by name on `node_id` using binary search / linear scan.

@@ -125,20 +125,18 @@ fn admitted_pod() -> Pod {
 }
 
 #[test]
-// The budgets stay `usize::MAX` (always true) until the owner pins them.
-#[allow(clippy::absurd_extreme_comparisons)]
 fn pod_defaults_and_update_alloc_probe() {
     let mut defaulted = admitted_pod();
     let (n, ()) = allocs_of(|| apply_defaults_pod(&mut defaulted));
-    const POD_DEFAULTS_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= POD_DEFAULTS_ALLOCS_BUDGET,
+    const POD_DEFAULTS_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        n, POD_DEFAULTS_ALLOCS_BUDGET,
         "POD_DEFAULTS_ALLOCS measured {n}"
     );
 
     let (n, errs) = allocs_of(|| validate_pod_update(&defaulted, &defaulted));
     assert!(errs.is_empty(), "{errs}");
-    const POD_UPDATE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const POD_UPDATE_ALLOCS_BUDGET: usize = 126;
     assert!(
         n <= POD_UPDATE_ALLOCS_BUDGET,
         "POD_UPDATE_ALLOCS measured {n}"

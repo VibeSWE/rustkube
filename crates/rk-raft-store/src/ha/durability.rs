@@ -224,7 +224,7 @@
 //! ### Durable ops per watermark-advancing batch (steady state, no term change)
 //!
 //! Measured by `persist::tests::durable_ops_per_batch_probe` (budget
-//! `DURABLE_OPS_PER_BATCH_BUDGET`, unpinned until the owner measures on hardware):
+//! `DURABLE_OPS_PER_BATCH_BUDGET` counts storage operations, independent of device timing):
 //!
 //! | | WAL | watermark | durable ops | flush barriers | fs-journal commits |
 //! | :--- | :--- | :--- | :--- | :--- | :--- |
