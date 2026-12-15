@@ -2493,6 +2493,8 @@ impl<K: Clock> SchedulerCore<K> {
             // D36: the latest accepted object is kept for the opening step
             // ([`Self::on_gate_opened`]) and admitted now as held.
             self.held_last = Some(Arc::clone(obj));
+            self.evict_node(&m.name);
+            return true;
         }
         // D35/D36: a held Node is admitted too, as no candidate
         // ([`Self::admit_node`]).
