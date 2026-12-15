@@ -366,7 +366,13 @@ fn plan(st: &State, key: &UniqueVolumeName) -> Plan {
                 m.state != PodMountState::Published
                     // Built-in payloads are rewritten when content changes
                     // (or after a restart, when the applied spec is unknown).
+                    // CSI volumes with `CSIDriver.spec.requiresRepublish` also
+                    // republish whenever their desired publish spec changes
+                    // (e.g. rotated `tokenRequests` or updated `podInfoOnMount`).
                     || (!is_csi && m.applied.as_ref().is_none_or(|ap| **ap != *dm.spec))
+                    || (is_csi
+                        && dm.spec.as_csi().is_some_and(|c| c.requires_republish)
+                        && m.applied.as_ref().is_none_or(|ap| **ap != *dm.spec))
             }
         };
         if needs {
@@ -1845,6 +1851,8 @@ impl<B: VolumeBackend> VolumeManager<B> {
                             p == pod
                                 && m.state == PodMountState::Published
                                 && m.dir_name == w.dir_name
+                                && (!w.spec.as_csi().is_some_and(|c| c.requires_republish)
+                                    || m.applied.as_deref() == Some(w.spec.as_ref()))
                         }),
                         _ => false,
                     }

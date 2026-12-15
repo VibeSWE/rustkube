@@ -3964,6 +3964,82 @@ async fn clearing_mount_hold_under_publishing_intent_retains_pending_orphan() {
     wait_until("holds cleared", || mgr.unresolved_mounts().is_empty()).await;
 }
 
+#[tokio::test]
+async fn csi_requires_republish_republishes_on_spec_change_and_ephemeral_skips_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let drv = driver("repub.csi.example.com", true, &mounts);
+    let mgr = manager(dir.path(), in_process(&[&drv]), &mounts);
+
+    let p = uid("pod-repub-1");
+    let mut spec = csi_spec("repub.csi.example.com", "vol-tok", "pv-tok");
+    spec.requires_republish = true;
+    spec.volume_attributes.insert(
+        "csi.storage.k8s.io/serviceAccount.tokens".to_owned(),
+        "{\"aud\":{\"token\":\"t1\"}}".to_owned(),
+    );
+    // Debug must redact token material and secrets.
+    spec.publish_secrets
+        .insert("secret-key".to_owned(), "super-secret-val".to_owned());
+    let dbg = format!("{spec:?}");
+    assert!(!dbg.contains("t1"), "token leaked in Debug: {dbg}");
+    assert!(
+        !dbg.contains("super-secret-val"),
+        "publish secret leaked in Debug: {dbg}"
+    );
+
+    mgr.add_pod(&pod("pod-repub-1").with_volume("data", VolumeSpec::Csi(spec.clone())))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
+    assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 1);
+
+    // Updating the token with requires_republish=true must trigger a second
+    // NodePublishVolume without re-staging, and wait_for_pod_volumes_mounted
+    // must wait until the updated spec is published.
+    let mut rotated = spec.clone();
+    rotated.volume_attributes.insert(
+        "csi.storage.k8s.io/serviceAccount.tokens".to_owned(),
+        "{\"aud\":{\"token\":\"t2\"}}".to_owned(),
+    );
+    mgr.add_pod(&pod("pod-repub-1").with_volume("data", VolumeSpec::Csi(rotated)))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
+    assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 2);
+
+    // Inline ephemeral CSI volume: never stages even though driver has
+    // STAGE_UNSTAGE_VOLUME, and never appears in csi_volumes_in_use().
+    let ep_uid = uid("pod-inline-1");
+    let ep_spec = CsiVolumeSpec::from_inline(
+        &rk_api_core::CSIVolumeSource {
+            driver: "repub.csi.example.com".to_owned(),
+            read_only: Some(true),
+            volume_attributes: Some(BTreeMap::from([("k".to_owned(), "v".to_owned())])),
+            ..Default::default()
+        },
+        &ep_uid,
+        "ephem",
+    );
+    mgr.add_pod(&pod("pod-inline-1").with_volume("ephem", VolumeSpec::Csi(ep_spec)))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&ep_uid, T).await.unwrap();
+    assert_eq!(
+        drv.call_count(NODE_STAGE_VOLUME),
+        1,
+        "inline ephemeral volume must never invoke NodeStageVolume"
+    );
+    assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 3);
+    let in_use = mgr.csi_volumes_in_use();
+    assert_eq!(in_use.len(), 1, "only persistent PV should be in_use: {in_use:?}");
+    assert!(in_use[0].contains("vol-tok"));
+
+    mgr.remove_pod(&ep_uid);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&ep_uid, T).await);
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+}
+
 // ------------------------------------------------------------------ alloc probes
 
 /// `CountingAlloc` probes. Counting is thread-isolated via `const`-initialised

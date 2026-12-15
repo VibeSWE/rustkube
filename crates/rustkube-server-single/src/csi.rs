@@ -618,13 +618,16 @@ pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
     VolumeSpec::Csi(CsiVolumeSpec {
         driver: v.driver.clone(),
         volume_handle: v.volume_handle.clone(),
-        pv_name: Some(v.pv_name.clone()),
+        pv_name: (!v.pv_name.is_empty()).then(|| v.pv_name.clone()),
         read_only: v.read_only,
         fs_type: v.fs_type.clone(),
         mount_flags: v.mount_options.clone(),
         access_mode: Some(access_mode(&v.access_modes, v.read_only)),
         volume_attributes: v.volume_attributes.clone(),
         publish_context: v.publish_context.clone(),
+        publish_secrets: v.publish_secrets.clone(),
+        ephemeral: v.ephemeral,
+        requires_republish: v.requires_republish,
         ..CsiVolumeSpec::default()
     })
 }

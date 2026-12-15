@@ -188,7 +188,7 @@ pub enum NodeExpansion {
 /// `publish_secrets`, `access_mode`, `mount_flags`, ...) of one pod never
 /// overwrite another pod's, while the single global stage of the
 /// `(driver, volume_handle)` uses the latest spec.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CsiVolumeSpec {
     /// Driver name.
     pub driver: String,
@@ -218,6 +218,45 @@ pub struct CsiVolumeSpec {
     pub ephemeral: bool,
     /// `CSIDriver.spec.fsGroupPolicy`.
     pub fs_group_policy: FsGroupPolicy,
+    /// `CSIDriver.spec.requiresRepublish`: re-invoke `NodePublishVolume`
+    /// whenever the desired publish spec changes (e.g. rotated tokens).
+    pub requires_republish: bool,
+}
+
+impl core::fmt::Debug for CsiVolumeSpec {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        struct RedactedAttrs<'a>(&'a BTreeMap<String, String>);
+        impl core::fmt::Debug for RedactedAttrs<'_> {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                let mut m = f.debug_map();
+                for (k, v) in self.0 {
+                    if k == "csi.storage.k8s.io/serviceAccount.tokens" {
+                        m.entry(k, &"[REDACTED]");
+                    } else {
+                        m.entry(k, v);
+                    }
+                }
+                m.finish()
+            }
+        }
+        f.debug_struct("CsiVolumeSpec")
+            .field("driver", &self.driver)
+            .field("volume_handle", &self.volume_handle)
+            .field("pv_name", &self.pv_name)
+            .field("read_only", &self.read_only)
+            .field("fs_type", &self.fs_type)
+            .field("mount_flags", &self.mount_flags)
+            .field("block", &self.block)
+            .field("access_mode", &self.access_mode)
+            .field("volume_attributes", &RedactedAttrs(&self.volume_attributes))
+            .field("publish_context", &self.publish_context)
+            .field("stage_secrets_len", &self.stage_secrets.len())
+            .field("publish_secrets_len", &self.publish_secrets.len())
+            .field("ephemeral", &self.ephemeral)
+            .field("fs_group_policy", &self.fs_group_policy)
+            .field("requires_republish", &self.requires_republish)
+            .finish()
+    }
 }
 
 impl CsiVolumeSpec {
