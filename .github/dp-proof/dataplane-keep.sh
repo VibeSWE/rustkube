@@ -1100,12 +1100,15 @@ r13b_cycle() { # np-prefix wait-cond-cmd... : agent down, move the NodePort's ba
   helper stop agent >>"$O/dp.log"; R13B_TDOWN=$(date +%s)
   k label pod -n rkdp "$pf-a" "app=rkdp-$pf-retired" --overwrite >/dev/null; k label pod -n rkdp "$pf-a2" "app=rkdp-$pf-a" --overwrite >/dev/null
   "$@"
-  R13B_DOWNSTATE=""; for _ in $(seq 1 30); do [ "$(eps "rkdp-$pf-n")" = "$pf-a2" ] && r13b_ready_cond && break; sleep 1; done
+  R13B_DOWNSTATE=""; R13B_PRE=miss; for _ in $(seq 1 30); do [ "$(eps "rkdp-$pf-n")" = "$pf-a2" ] && r13b_ready_cond && { R13B_PRE=ok; break; }; sleep 1; done
   R13B_DOWNSTATE="np eps '$(eps "rkdp-$pf-n")', vip eps '$(r13b_cond "rkdp-$pf-v")'"; sleep 2
   helper start agent >>"$O/dp.log"; agent_ready || log "r13b: agent not Ready after its start"
   sleep 20; R13B_TEND=$(date +%s); }
-r13b_verdict() { # case-id why judge-lines... -> PASS when every judge line is ok
+r13b_verdict() { # case-id why judge-lines... -> PASS when every judge line is ok (NOT_COVERED when the down-state precondition was
+  # never reached: r13b run 49440942420 r13b_3 judged flows against a Terminating pod that was no longer serving)
   local id=$1 why=$2 all=ok l; shift 2
+  if [ "${R13B_PRE:-ok}" != ok ]; then
+    case_line "${id}_info" INFO "NOT_COVERED [RC16FC-07-R13-1]: the down-state precondition was not reached within 30 s ($R13B_DOWNSTATE), so the expectations do not apply; $why; flows (reported only): $*"; return; fi
   for l in "$@"; do [ "${l%% *}" = ok ] || all=bad; done
   if [ "$all" = ok ]; then case_line "$id" PASS "$why; flows: $*"; else case_line "$id" FAIL "$why; flows: $* (want every flow ok)"; fi; }
 r13b_clean() { k delete svc -n rkdp "rkdp-$1-n" "rkdp-$1-v" --wait=false >/dev/null 2>&1 || true
