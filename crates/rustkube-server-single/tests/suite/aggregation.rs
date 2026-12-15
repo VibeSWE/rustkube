@@ -35,18 +35,22 @@ use tokio::net::TcpListener;
 use super::{raw_https_exchange, raw_https_http1_write, raw_https_post_json};
 use rustkube_server_single::{ServerConfig, SingleNodeServer, StorageMode};
 
-const GROUP: &str = "wardle.example.com";
-const VERSION: &str = "v1alpha1";
-const APISERVICE: &str = "v1alpha1.wardle.example.com";
-const NS: &str = "wardle";
-const SVC: &str = "api";
+// MIGRATE-METRICS-APISERVICE: the migration import record of an
+// `insecureSkipTLSVerify` APIService.
+mod imported_insecure;
+
+pub(crate) const GROUP: &str = "wardle.example.com";
+pub(crate) const VERSION: &str = "v1alpha1";
+pub(crate) const APISERVICE: &str = "v1alpha1.wardle.example.com";
+pub(crate) const NS: &str = "wardle";
+pub(crate) const SVC: &str = "api";
 
 /// One request the mock extension API server saw.
 #[derive(Clone, Debug)]
-struct Seen {
-    path: String,
-    client_cn: String,
-    user: String,
+pub(crate) struct Seen {
+    pub(crate) path: String,
+    pub(crate) client_cn: String,
+    pub(crate) user: String,
     groups: Vec<String>,
     /// Every `x-remote-*` header name received.
     remote_headers: Vec<String>,
@@ -54,16 +58,16 @@ struct Seen {
 
 /// A mock extension API server: address, CA PEM, requests seen and TCP
 /// connections accepted (a TLS handshake needs one).
-struct Extension {
-    addr: SocketAddr,
-    ca_pem: String,
-    seen: Arc<Mutex<Vec<Seen>>>,
+pub(crate) struct Extension {
+    pub(crate) addr: SocketAddr,
+    pub(crate) ca_pem: String,
+    pub(crate) seen: Arc<Mutex<Vec<Seen>>>,
     accepted: Arc<AtomicUsize>,
 }
 
 /// A non-loopback local address the aggregator may dial (it never dials
 /// loopback / link-local); `None` on a host without one.
-fn routable_local_ip() -> Option<IpAddr> {
+pub(crate) fn routable_local_ip() -> Option<IpAddr> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     // TEST-NET-1: `connect` only picks the outgoing interface, nothing is sent.
     s.connect("192.0.2.1:9").ok()?;
@@ -71,7 +75,7 @@ fn routable_local_ip() -> Option<IpAddr> {
     rk_apiserver::aggregation::dialable_ip(ip).then_some(ip)
 }
 
-fn base64(data: &[u8]) -> String {
+pub(crate) fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {
@@ -95,7 +99,7 @@ fn base64(data: &[u8]) -> String {
 /// Starts a mock extension API server on `ip`: TLS for
 /// `api.wardle.svc` (signed by its own CA), client certificates required and
 /// verified against `front_proxy_ca_pem`.
-async fn start_extension(ip: IpAddr, front_proxy_ca_pem: &str) -> Extension {
+pub(crate) async fn start_extension(ip: IpAddr, front_proxy_ca_pem: &str) -> Extension {
     let ca = ClusterCa::generate(
         &CaBootstrapConfig {
             common_name: "wardle-ca".to_owned(),

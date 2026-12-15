@@ -760,7 +760,8 @@ where
             let mut agg_cfg = pki
                 .aggregation_config()
                 .with_resync_interval(AGGREGATION_RESYNC_INTERVAL)
-                .with_allow_insecure_skip_tls_verify(config.allow_insecure_apiservice_tls);
+                .with_allow_insecure_skip_tls_verify(config.allow_insecure_apiservice_tls)
+                .with_notice(log_aggregation_notice);
             if let Some(resolver) = &config.aggregation_resolver {
                 agg_cfg.resolver = Arc::clone(resolver);
             }
@@ -2367,7 +2368,8 @@ async fn start_ha_control_plane(
             let mut agg_cfg = pki
                 .aggregation_config()
                 .with_resync_interval(AGGREGATION_RESYNC_INTERVAL)
-                .with_allow_insecure_skip_tls_verify(config.allow_insecure_apiservice_tls);
+                .with_allow_insecure_skip_tls_verify(config.allow_insecure_apiservice_tls)
+                .with_notice(log_aggregation_notice);
             if let Some(resolver) = &config.aggregation_resolver {
                 agg_cfg.resolver = Arc::clone(resolver);
             }
@@ -3951,6 +3953,36 @@ where
             )));
         }
         tokio::time::sleep(AGGREGATION_RETRY_INTERVAL).await;
+    }
+}
+
+/// MIGRATE-METRICS-APISERVICE: logs which `insecureSkipTLSVerify: true`
+/// `APIService`s the aggregator dials under their migration import record
+/// (once per name and uid), with the remedy, and every import record that
+/// grants nothing because it does not parse.
+fn log_aggregation_notice(n: &rk_apiserver::aggregation::AggregationNotice) {
+    use rk_apiserver::aggregation::{AggregationNotice, imported_trust};
+    match n {
+        AggregationNotice::ImportedInsecureAllowed { name, uid } => log::warn(
+            "aggregation",
+            "imported_insecure_apiservice_allowed",
+            format!(
+                "apiservice={} uid={} reason={} remedy={}",
+                log::quote_value(name),
+                log::quote_value(uid),
+                log::quote_value(
+                    "insecureSkipTLSVerify is dialed (unverified TLS, front-proxy client \
+                     certificate presented) only because the migration import recorded this \
+                     APIService with this uid"
+                ),
+                log::quote_value(imported_trust::REMEDY),
+            ),
+        ),
+        AggregationNotice::InvalidImportRecord(why) => log::warn(
+            "aggregation",
+            "invalid_imported_insecure_record",
+            format!("detail={}", log::quote_value(why)),
+        ),
     }
 }
 
