@@ -22,7 +22,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 
 /// The configuration written when there is none (install.sh's default
-/// before R9-7, byte for byte).
+/// before R9-7, with the registry example restricted to loopback).
 pub const DEFAULT_TEXT: &str = "\
 # RustKube server configuration: every key is a `rustkube server` flag
 # without the leading `--` (see `rustkube server --help`); a list repeats the
@@ -32,7 +32,7 @@ pub const DEFAULT_TEXT: &str = "\
 # pod-cidr: 10.244.0.0/16
 # disable: [metrics-api]
 # insecure-registry:
-#   - 10.0.0.5:5000
+#   - 127.0.0.1:5000
 ";
 
 /// The comment written above an appended `enable-agent-join: true`.

@@ -1083,7 +1083,7 @@ pub fn aliased(a: &Path, b: &Path, mounts: &[Mount]) -> bool {
 /// Evidence of a node, with what to do.
 pub fn no_node_on_voter_paths(
     server: Option<&UnitState>,
-    rt: Option<&UnitState>,
+    rt: Option<(&UnitState, &str)>,
     probe: &dyn Probe,
 ) -> Result<(), String> {
     let events = Path::new(VOTER_CGROUP_PARENT).join("cgroup.events");
@@ -1093,7 +1093,7 @@ pub fn no_node_on_voter_paths(
     if probe.meta(Path::new(VOTER_RUNTIME_SOCKET)).is_none() && !populated {
         return Ok(());
     }
-    if let Some(rt) = rt.filter(|r| r.active && rt_file_on_voter_paths(r, probe)) {
+    if let Some((rt, _)) = rt.filter(|(r, text)| r.active && rt_file_on_voter_paths(text)) {
         let unit = rt.name.trim_end_matches(".service");
         return Err(format!(
             "{SCOPE}: an rc16-layout runtime ({unit}) is running on the voter's paths \
@@ -1114,15 +1114,11 @@ pub fn no_node_on_voter_paths(
 
 /// Whether the agent runtime `rt`'s unit file uses the voter's run dir or
 /// cgroup parent: the rc16 layout.
-fn rt_file_on_voter_paths(rt: &UnitState, probe: &dyn Probe) -> bool {
+fn rt_file_on_voter_paths(text: &str) -> bool {
     let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
-    rt.fragment
-        .as_deref()
-        .and_then(|f| probe.read(f).ok())
-        .and_then(|text| {
-            let exec = text.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
-            rt_args_of(&words(exec))
-        })
+    text.lines()
+        .find_map(|l| l.strip_prefix("ExecStart="))
+        .and_then(|exec| rt_args_of(&words(exec)))
         .and_then(|a| {
             rustkube_rt::rt::RtConfig::parse(a.into_iter().map(Into::into).collect(), 1).ok()
         })

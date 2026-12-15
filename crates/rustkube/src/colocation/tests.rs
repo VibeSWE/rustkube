@@ -637,7 +637,7 @@ fn an_rc16_layout_runtime_is_named_with_the_stop_command() {
     let rt = UnitState {
         name: "rustkube-agent-rt.service".to_owned(),
         active: true,
-        fragment: Some(unit_file.clone()),
+        fragment: Some(unit_file),
         ..UnitState::default()
     };
     let exec = |run_dir: &str| {
@@ -651,8 +651,8 @@ fn an_rc16_layout_runtime_is_named_with_the_stop_command() {
     };
     let mut h = Fake::default_host();
     h.metas.insert(pb(VOTER_RUNTIME_SOCKET), Meta::default());
-    h.files.insert(unit_file.clone(), exec(VOTER_RUN_DIR));
-    let e = no_node_on_voter_paths(Some(&u), Some(&rt), &h).unwrap_err();
+    let legacy = exec(VOTER_RUN_DIR);
+    let e = no_node_on_voter_paths(Some(&u), Some((&rt, &legacy)), &h).unwrap_err();
     assert!(
         e.contains("an rc16-layout runtime (rustkube-agent-rt) is running")
             && e.contains("stop it with `systemctl stop rustkube-agent-rt`")
@@ -660,14 +660,14 @@ fn an_rc16_layout_runtime_is_named_with_the_stop_command() {
             && !e.contains("disable-agent"),
         "{e}"
     );
-    h.files.insert(unit_file, exec(AGENT_RUN_DIR));
-    let e = no_node_on_voter_paths(Some(&u), Some(&rt), &h).unwrap_err();
+    let current = exec(AGENT_RUN_DIR);
+    let e = no_node_on_voter_paths(Some(&u), Some((&rt, &current)), &h).unwrap_err();
     assert!(e.contains("was left"), "{e}");
     let stopped = UnitState {
         active: false,
         ..rt
     };
-    let e = no_node_on_voter_paths(Some(&u), Some(&stopped), &h).unwrap_err();
+    let e = no_node_on_voter_paths(Some(&u), Some((&stopped, &legacy)), &h).unwrap_err();
     assert!(e.contains("was left"), "{e}");
 }
 
