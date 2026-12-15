@@ -654,3 +654,59 @@ async fn replacement_continues_from_the_local_count_not_the_log_fallback() {
     h.kubelet.shutdown().await;
     std::fs::remove_dir_all(&logs).ok();
 }
+
+// An informer gate change must reach the shared local lookup even when
+// generation cannot complete a runtime listing and API writes fail.
+#[tokio::test(start_paused = true)]
+async fn r4_gate_removal_updates_lookup_without_a_worker_write() {
+    let h = Harness::start().await;
+    let mut p = pod("web", vec![container("app")]);
+    let gate = "example.com/admitted";
+    p.spec.readiness_gates.push(v1::PodReadinessGate {
+        condition_type: gate.to_owned(),
+    });
+    p.status.conditions.push(v1::PodCondition {
+        type_: gate.to_owned(),
+        status: "True".to_owned(),
+        ..v1::PodCondition::default()
+    });
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("initial Ready", Duration::from_secs(30), || ready(&h)).await;
+    let lookup = h.kubelet.pod_lookup();
+    h.rt.fail_container_listing_of(&uid, true);
+    fail_status_writes(&h);
+    let mut live = h.pod("web").expect("pod");
+    live.status.conditions.retain(|c| c.type_ != gate);
+    let removed = h.api.force_update_status(&live).expect("gate removed");
+    wait_until("informer caught up", Duration::from_secs(30), || {
+        lookup
+            .pod_and_status(NS, "web")
+            .is_some_and(|(p, _)| p.metadata.resource_version == removed.metadata.resource_version)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (_, cached) = lookup.pod_and_status(NS, "web").expect("cached");
+    assert!(
+        cached.conditions.iter().all(|c| c.type_ != gate),
+        "stale gate"
+    );
+    assert!(
+        cached.conditions.iter().any(|c| c.type_ == "Ready"
+            && c.status == "False"
+            && c.reason == "ReadinessGatesNotReady"),
+        "{cached:?}"
+    );
+    h.rt.fail_container_listing_of(&uid, false);
+    h.api.clear_faults();
+    wait_until("Ready corrected", Duration::from_secs(60), || !ready(&h)).await;
+    live = h.pod("web").expect("pod");
+    live.status.conditions.push(v1::PodCondition {
+        type_: gate.to_owned(),
+        status: "True".to_owned(),
+        ..v1::PodCondition::default()
+    });
+    h.api.force_update_status(&live).expect("gate restored");
+    wait_until("Ready restored", Duration::from_secs(60), || ready(&h)).await;
+    assert_eq!(creates(&h, "app"), 1);
+    h.kubelet.shutdown().await;
+}

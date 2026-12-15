@@ -7915,37 +7915,28 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// The pod as status generation sees it (upstream `generateAPIPodStatus`
     /// `oldPodStatus`, `kubelet_pods.go:1926-1933`): [`Self::pod`] with the
-    /// local status from the status manager when there is one — never an
-    /// API snapshot or echo that may lag behind it — except the foreign
-    /// conditions (scheduler, readiness gates, controllers), which upstream
-    /// copies from the API pod (`pod.Status.Conditions`). Cached per (pod,
-    /// local version), so an unchanged pod keeps hitting the status memo.
+    /// local status and authoritative foreign conditions from the status
+    /// manager when there is one — never an API snapshot or echo that may lag
+    /// behind it (F330-R4-1). Cached per `(pod, local revision)`, so an
+    /// unchanged pod keeps hitting the status memo.
     fn status_pod(&mut self) -> Arc<PodObj> {
-        let version = self.sh.status.local_version(&self.uid);
-        if version == 0 {
-            return Arc::clone(&self.pod);
-        }
-        if let Some((base, v, derived)) = &self.st.status_pod {
-            if Arc::ptr_eq(base, &self.pod) && *v == version {
-                return Arc::clone(derived);
+        let rev = self.sh.status.local_revision(&self.uid);
+        if rev > 0 {
+            if let Some((base, r, derived)) = &self.st.status_pod {
+                if Arc::ptr_eq(base, &self.pod) && *r == rev {
+                    return Arc::clone(derived);
+                }
             }
         }
-        let Some((v, status)) = self.sh.status.local_status(&self.uid) else {
+        let Some((r, status)) = self.sh.status.status_for_generation(&self.pod.0) else {
             return Arc::clone(&self.pod);
         };
         let mut pod = (*self.pod).clone();
-        let owned = |c: &v1::PodCondition| crate::status::kubelet_owned_condition(&c.type_);
-        let mut conditions: Vec<v1::PodCondition> = status
-            .conditions
-            .iter()
-            .filter(|c| owned(c))
-            .cloned()
-            .collect();
-        conditions.extend(pod.0.status.conditions.drain(..).filter(|c| !owned(c)));
         pod.0.status = status;
-        pod.0.status.conditions = conditions;
         let derived = Arc::new(pod);
-        self.st.status_pod = Some((Arc::clone(&self.pod), v, Arc::clone(&derived)));
+        if r > 0 {
+            self.st.status_pod = Some((Arc::clone(&self.pod), r, Arc::clone(&derived)));
+        }
         derived
     }
 

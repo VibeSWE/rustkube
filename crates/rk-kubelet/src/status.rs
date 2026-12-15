@@ -2023,23 +2023,19 @@ fn status_by_kubelet_equal(api: &v1::PodStatus, local: &v1::PodStatus, owns_dt: 
     !status_differs(&a, local)
 }
 
-/// F-330 r4 (R3-4): upstream `generateAPIPodStatus` (`kubelet_pods.go:1938-1950`)
-/// and `mergePodStatus` (`status/status_manager.go:1512-1523`): an
-/// authoritative terminal phase recorded in the API for the same UID
-/// supersedes a non-terminal `status` — phase, and its reason and message
-/// (kept when `status` has none) — with `ContainersReady` / `Ready` turned
+/// F-330 r4 (R3-4, R4-3): upstream `generateAPIPodStatus`
+/// (`kubelet_pods.go:1938-1950`) and `mergePodStatus`
+/// (`status/status_manager.go:1512-1523`): an authoritative terminal phase
+/// recorded in the API for the same UID supersedes a non-terminal `status` —
+/// phase, reason and message — with `ContainersReady` / `Ready` turned
 /// `False` (`PodCompleted` / `PodFailed`). `true` when `status` changed.
 fn supersede_with_terminal(status: &mut v1::PodStatus, api: &v1::PodStatus, now: Time) -> bool {
     if !is_terminal_phase(&api.phase) || is_terminal_phase(&status.phase) {
         return false;
     }
     status.phase.clone_from(&api.phase);
-    if status.reason.is_empty() {
-        status.reason.clone_from(&api.reason);
-    }
-    if status.message.is_empty() {
-        status.message.clone_from(&api.message);
-    }
+    status.reason.clone_from(&api.reason);
+    status.message.clone_from(&api.message);
     let why = if api.phase == "Succeeded" {
         "PodCompleted"
     } else {
@@ -2065,6 +2061,76 @@ fn rv_older(a: &str, b: &str) -> bool {
     }
 }
 
+/// `true` when incoming `rv` is older than an already-recorded `known` RV
+/// (including an unversioned snapshot against a versioned one).
+fn rv_stale(rv: &str, known: &str) -> bool {
+    if known.is_empty() {
+        return false;
+    }
+    if rv.is_empty() {
+        return true;
+    }
+    rv_older(rv, known)
+}
+
+fn is_owned_condition(ty: &str, owns_disruption_target: bool) -> bool {
+    kubelet_owned_condition(ty) || (owns_disruption_target && ty == "DisruptionTarget")
+}
+
+fn foreign_conditions(status: &v1::PodStatus) -> Vec<v1::PodCondition> {
+    status
+        .conditions
+        .iter()
+        .filter(|c| !kubelet_owned_condition(&c.type_))
+        .cloned()
+        .collect()
+}
+
+/// Replaces the foreign conditions in `status` with `foreign` (preserving
+/// kubelet-owned conditions, kubelet-owned `DisruptionTarget` when `owns_dt`,
+/// and any kubelet-synthesized `PodScheduled` not overridden by `foreign` or
+/// readiness gates), then re-evaluates `Ready` against readiness gates.
+fn merge_foreign_conditions(
+    spec: &v1::PodSpec,
+    status: &mut v1::PodStatus,
+    foreign: &[v1::PodCondition],
+    owns_dt: bool,
+    now: Time,
+) {
+    let keep_scheduled = !foreign.iter().any(|c| c.type_ == "PodScheduled")
+        && !spec
+            .readiness_gates
+            .iter()
+            .any(|g| g.condition_type == "PodScheduled");
+    let scheduled = if keep_scheduled {
+        status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "PodScheduled")
+            .cloned()
+    } else {
+        None
+    };
+    status
+        .conditions
+        .retain(|c| is_owned_condition(&c.type_, owns_dt));
+    for c in foreign {
+        if !is_owned_condition(&c.type_, owns_dt) {
+            status.conditions.push(c.clone());
+        }
+    }
+    if let Some(c) = scheduled {
+        status.conditions.push(c);
+    }
+    reevaluate_ready_gates(spec, status, now);
+}
+
+#[derive(Clone, Debug)]
+struct ForeignSnapshot {
+    rv: String,
+    conditions: Vec<v1::PodCondition>,
+}
+
 /// F-330 r3: the kubelet-local status of one pod (upstream
 /// `versionedPodStatus`, `status_manager.go:1067-1073`): what every
 /// reconciliation decision reads, delivered to the API separately
@@ -2075,8 +2141,11 @@ struct LocalStatus {
     /// the delivery; never its status).
     pod: Arc<PodObj>,
     status: v1::PodStatus,
-    /// Bumped on every accepted change.
+    /// Bumped on every accepted kubelet-owned change (triggers API delivery).
     version: u64,
+    /// Bumped on every change to `status` (including foreign-only updates),
+    /// so `status_pod` cache invalidates even when `version` did not bump.
+    revision: u64,
     /// The highest version known to be in the API.
     synced: u64,
     owns_disruption_target: bool,
@@ -2126,11 +2195,14 @@ pub struct StatusManager<C> {
     /// syncs), so an older version can never land after a newer one.
     deliver: tokio::sync::Mutex<()>,
     clock: StatusClock,
-    /// F-330 r4 (R3-7): the foreign conditions (readiness gates,
-    /// scheduler, controllers) of the latest authoritative API read per UID
-    /// — removals included — kept apart from the write shortcut `last`
-    /// (an ambiguous write never discards them).
-    foreign: Mutex<HashMap<String, Vec<v1::PodCondition>>>,
+    /// F-330 r4 (R3-7, R4-1): the foreign conditions (readiness gates,
+    /// scheduler, controllers) of the latest authoritative API observation
+    /// per UID (ordered by `resourceVersion`, removals included) — kept apart
+    /// from the write shortcut `last`.
+    ///
+    /// Lock order: `local` -> `foreign` -> `observed`; `last` is always locked
+    /// independently so no lock inversion or deadlock is possible.
+    foreign: Mutex<HashMap<String, ForeignSnapshot>>,
 }
 
 impl<C: RkClient> StatusManager<C> {
@@ -2159,6 +2231,17 @@ impl<C: RkClient> StatusManager<C> {
         self
     }
 
+    fn write_observed(&self, uid: &str, status: &v1::PodStatus) {
+        let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        match observed.get_mut(uid) {
+            Some(prev) if *prev == *status => {}
+            Some(prev) => prev.clone_from(status),
+            None => {
+                observed.insert(uid.to_owned(), status.clone());
+            }
+        }
+    }
+
     /// Upstream `SetPodStatus` (`status_manager.go:485-509`,
     /// `updateStatusInternal` `:933-1092`): records `status` as the local
     /// status of `pod` — what later reconciliation reads
@@ -2170,7 +2253,9 @@ impl<C: RkClient> StatusManager<C> {
     /// ([`supersede_with_terminal`], R3-4); no container leaves `terminated`
     /// illegally, checked against the cached status or else the API's
     /// ([`check_container_state_transition`], R3-6: the update is refused);
-    /// an identical status (by [`status_differs`]) is not a new version.
+    /// authoritative foreign conditions are merged before comparing so a stale
+    /// worker snapshot never regresses foreign conditions or `Ready` (R4-1);
+    /// an identical kubelet-owned status is not a new version.
     /// `true` when a new version was recorded.
     pub fn set_pod_status(
         &self,
@@ -2179,62 +2264,80 @@ impl<C: RkClient> StatusManager<C> {
         owns_disruption_target: bool,
     ) -> bool {
         let uid = pod.metadata.uid.as_str();
-        let mut superseded;
-        let status = if is_terminal_phase(&pod.status.phase) && !is_terminal_phase(&status.phase) {
-            superseded = status.clone();
-            supersede_with_terminal(&mut superseded, &pod.status, to_time(self.clock.0.now()));
-            &superseded
-        } else {
-            status
-        };
-        {
-            let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
-            let old = local.get(uid).map_or(&pod.status, |e| &e.status);
-            if check_container_state_transition(old, status, &pod.spec).is_err() {
-                return false;
-            }
+        let now = to_time(self.clock.0.now());
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut working = status.clone();
+        if is_terminal_phase(&pod.status.phase) && !is_terminal_phase(&working.phase) {
+            supersede_with_terminal(&mut working, &pod.status, now);
         }
-        {
-            let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
-            match observed.get_mut(uid) {
-                Some(prev) if *prev == *status => {}
-                Some(prev) => *prev = status.clone(),
-                None => {
-                    observed.insert(uid.to_owned(), status.clone());
+        let foreign_snap = self
+            .foreign
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .cloned();
+        if let Some(snap) = &foreign_snap {
+            merge_foreign_conditions(
+                &pod.spec,
+                &mut working,
+                &snap.conditions,
+                owns_disruption_target,
+                now,
+            );
+        }
+        if let Some(prev) = local.get(uid) {
+            if let (Some(pr), Some(wr)) = (
+                prev.status.conditions.iter().find(|c| c.type_ == "Ready"),
+                working.conditions.iter_mut().find(|c| c.type_ == "Ready"),
+            ) {
+                if pr.status == wr.status {
+                    wr.last_transition_time = pr.last_transition_time;
                 }
             }
         }
-        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = local.get(uid).map_or(&pod.status, |e| &e.status);
+        if check_container_state_transition(old, &working, &pod.spec).is_err() {
+            return false;
+        }
         match local.get_mut(uid) {
             Some(e) => {
-                if !Arc::ptr_eq(&e.pod, pod) {
+                if !Arc::ptr_eq(&e.pod, pod)
+                    && !rv_stale(
+                        &pod.metadata.resource_version,
+                        &e.pod.metadata.resource_version,
+                    )
+                {
                     e.pod = Arc::clone(pod);
                 }
                 let regress =
-                    is_terminal_phase(&e.status.phase) && !is_terminal_phase(&status.phase);
+                    is_terminal_phase(&e.status.phase) && !is_terminal_phase(&working.phase);
                 // Upstream `updateStatusInternal` (`:1047-1051`): the same
                 // status by `isPodStatusByKubeletEqual` is no new version
                 // (foreign conditions come from the API, [`Self::adopt_foreign`]).
                 let same = e.owns_disruption_target == owns_disruption_target
-                    && !status_differs_where(&e.status, status, |c| {
-                        kubelet_owned_condition(&c.type_) || c.type_ == "DisruptionTarget"
+                    && !status_differs_where(&e.status, &working, |c| {
+                        is_owned_condition(&c.type_, owns_disruption_target)
                     });
                 if e.gone || regress || same {
                     return false;
                 }
-                e.status.clone_from(status);
+                e.status = working;
                 e.owns_disruption_target = owns_disruption_target;
                 e.version = e.version.saturating_add(1);
+                e.revision = e.revision.saturating_add(1);
                 e.failures = 0;
                 e.retry_at = None;
+                self.write_observed(uid, &e.status);
             }
             None => {
+                self.write_observed(uid, &working);
                 local.insert(
                     uid.to_owned(),
                     LocalStatus {
                         pod: Arc::clone(pod),
-                        status: status.clone(),
+                        status: working,
                         version: 1,
+                        revision: 1,
                         synced: 0,
                         owns_disruption_target,
                         gone: false,
@@ -2250,6 +2353,56 @@ impl<C: RkClient> StatusManager<C> {
         drop(local);
         self.publish_wake.notify_one();
         true
+    }
+
+    /// Revision of the local status of `uid` (`0` = none), bumped on every
+    /// mutation including foreign-only condition updates.
+    #[must_use]
+    pub(crate) fn local_revision(&self, uid: &str) -> u64 {
+        self.local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .map_or(0, |e| e.revision)
+    }
+
+    /// Returns the authoritative `(revision, PodStatus)` for status
+    /// generation of `pod` (R4-1): keeps the status manager's authoritative
+    /// foreign conditions when they are at least as recent as `pod`, only
+    /// folding in `pod`'s foreign conditions if `pod` carries a strictly
+    /// newer RV than the latest observed foreign snapshot.
+    #[must_use]
+    pub(crate) fn status_for_generation(&self, pod: &v1::Pod) -> Option<(u64, v1::PodStatus)> {
+        let uid = pod.metadata.uid.as_str();
+        let rv = pod.metadata.resource_version.as_str();
+        let now = to_time(self.clock.0.now());
+        let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        let foreign = self.foreign.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(e) = local.get(uid) {
+            let mut st = e.status.clone();
+            let pod_newer = foreign.get(uid).is_none_or(|snap| {
+                !rv.is_empty() && (snap.rv.is_empty() || rv_older(&snap.rv, rv))
+            });
+            if pod_newer {
+                let pod_foreign = foreign_conditions(&pod.status);
+                merge_foreign_conditions(
+                    &pod.spec,
+                    &mut st,
+                    &pod_foreign,
+                    e.owns_disruption_target,
+                    now,
+                );
+            }
+            return Some((e.revision, st));
+        }
+        if let Some(snap) = foreign.get(uid) {
+            if rv_stale(rv, &snap.rv) {
+                let mut st = pod.status.clone();
+                merge_foreign_conditions(&pod.spec, &mut st, &snap.conditions, false, now);
+                return Some((0, st));
+            }
+        }
+        None
     }
 
     /// The local status of `uid` and its version (upstream
@@ -2303,9 +2456,15 @@ impl<C: RkClient> StatusManager<C> {
     /// `syncBatch` → `needsReconcile` (`status/status_manager.go:1212-1228,
     /// 1353-1392`), checked whatever the local version:
     ///
-    /// * R3-4: a terminal phase the API recorded for the same UID supersedes
-    ///   a non-terminal local status ([`supersede_with_terminal`]; a new
-    ///   version, so cleanup is acknowledged on its delivery).
+    /// * R4-1: foreign conditions (readiness gates, removals included) are
+    ///   reconciled on every non-stale observation — even while a delivery is
+    ///   pending or kubelet-owned fields are equal — re-evaluating local
+    ///   `Ready` and refreshing the shared `observed` cache; `version` only
+    ///   bumps when a kubelet-owned field changes.
+    /// * R3-4 / R4-3: a terminal phase the API recorded for the same UID
+    ///   supersedes a non-terminal local status ([`supersede_with_terminal`];
+    ///   a new version, refreshing `observed`, so cleanup is acknowledged on
+    ///   its delivery).
     /// * R3-1: at an acknowledged version, kubelet-owned fields that differ
     ///   from both the local status and the last written one
     ///   ([`status_by_kubelet_equal`]) are drift: the next delivery bypasses
@@ -2323,102 +2482,167 @@ impl<C: RkClient> StatusManager<C> {
             .unwrap_or_else(PoisonError::into_inner)
             .get(uid)
             .cloned();
-        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(e) = local.get_mut(uid) else {
-            return;
-        };
-        if e.gone {
-            return;
+        let mut clear_last = false;
+        let mut wake = false;
+        {
+            let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+            wake |= self.adopt_foreign_locked(&mut local, uid, &pod.status, rv, false, now);
+            let Some(e) = local.get_mut(uid) else {
+                return;
+            };
+            if e.gone {
+                return;
+            }
+            if supersede_with_terminal(&mut e.status, &pod.status, now) {
+                e.version = e.version.saturating_add(1);
+                e.revision = e.revision.saturating_add(1);
+                e.failures = 0;
+                e.retry_at = None;
+                self.write_observed(uid, &e.status);
+                wake = true;
+            } else if !rv.is_empty() && rv != e.written_rv && !rv_older(rv, &e.written_rv) {
+                let owns = e.owns_disruption_target;
+                if e.synced < e.version || e.reconcile {
+                    // Pending delivery: if the observed API object differs on
+                    // kubelet-owned fields, drop `last` so the delivery cannot
+                    // short-circuit on a stale write cache.
+                    if !status_by_kubelet_equal(&pod.status, &e.status, owns) {
+                        clear_last = true;
+                    }
+                } else if rv != e.checked_rv {
+                    rv.clone_into(&mut e.checked_rv);
+                    if !status_by_kubelet_equal(&pod.status, &e.status, owns)
+                        && !last
+                            .as_ref()
+                            .is_some_and(|l| status_by_kubelet_equal(&pod.status, l, owns))
+                    {
+                        e.reconcile = true;
+                        e.failures = 0;
+                        e.retry_at = None;
+                        clear_last = true;
+                        wake = true;
+                    }
+                }
+            }
         }
-        if supersede_with_terminal(&mut e.status, &pod.status, now) {
-            e.version = e.version.saturating_add(1);
-            e.failures = 0;
-            e.retry_at = None;
-            drop(local);
+        if clear_last {
+            self.last
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(uid);
+        }
+        if wake {
             self.publish_wake.notify_one();
-            return;
         }
-        if e.synced < e.version || e.reconcile {
-            // A pending delivery reads the live object anyway.
-            return;
-        }
-        if rv.is_empty() || rv == e.checked_rv || rv == e.written_rv || rv_older(rv, &e.written_rv)
-        {
-            return;
-        }
-        rv.clone_into(&mut e.checked_rv);
-        let owns = e.owns_disruption_target;
-        if status_by_kubelet_equal(&pod.status, &e.status, owns)
-            || last
-                .as_ref()
-                .is_some_and(|l| status_by_kubelet_equal(&pod.status, l, owns))
-        {
-            return;
-        }
-        e.reconcile = true;
-        e.failures = 0;
-        e.retry_at = None;
-        drop(local);
-        self.last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(uid);
-        self.publish_wake.notify_one();
     }
 
-    /// R3-4: the live object of `uid` is terminal: the local status takes
-    /// its phase (a new version) unless it is terminal already.
+    /// R3-4 / R4-3: the live object of `uid` is terminal: the local status
+    /// takes its authoritative phase, reason and message (a new version)
+    /// unless it is terminal already, and refreshes `observed`.
     fn supersede_local(&self, uid: &str, api: &v1::PodStatus) {
         let now = to_time(self.clock.0.now());
         let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(e) = local.get_mut(uid) {
             if supersede_with_terminal(&mut e.status, api, now) {
                 e.version = e.version.saturating_add(1);
+                e.revision = e.revision.saturating_add(1);
+                e.failures = 0;
+                e.retry_at = None;
+                self.write_observed(uid, &e.status);
             }
         }
     }
 
-    /// R3-7: records the foreign conditions of an authoritative read of
-    /// `uid` (live GET or write response) and reconciles the local status
-    /// with them: its foreign conditions are replaced (removals included)
-    /// and `Ready` re-evaluated against the readiness gates
-    /// ([`reevaluate_ready_gates`]) — never rolling a newer container state
-    /// back. A changed kubelet-owned condition is a new version.
-    fn adopt_foreign(&self, uid: &str, api: &v1::PodStatus, rv: &str) {
-        let foreign: Vec<v1::PodCondition> = api
-            .conditions
-            .iter()
-            .filter(|c| !kubelet_owned_condition(&c.type_))
-            .cloned()
-            .collect();
-        let now = to_time(self.clock.0.now());
-        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(e) = local.get_mut(uid) {
-            if !rv.is_empty() {
-                rv.clone_into(&mut e.written_rv);
-                rv.clone_into(&mut e.checked_rv);
-            }
-            let mut next = e.status.clone();
-            next.conditions
-                .retain(|c| kubelet_owned_condition(&c.type_));
-            next.conditions.extend(foreign.iter().cloned());
-            // As the live merge does for what it writes: `Ready` of ready
-            // containers follows the readiness gates (a missing one is
-            // unsatisfied); container readiness itself stays local.
-            reevaluate_ready_gates(&e.pod.spec, &mut next, now);
-            let owned_changed = !status_by_kubelet_equal(&next, &e.status, true);
-            if owned_changed || next.conditions != e.status.conditions {
-                e.status = next;
-                if owned_changed {
-                    e.version = e.version.saturating_add(1);
+    /// Adopts foreign conditions at `rv` when `rv` is not older than the
+    /// latest adopted foreign snapshot for `uid`, merges them into `local`,
+    /// re-evaluates `Ready` against readiness gates, and refreshes `observed`.
+    /// Returns `true` when a kubelet-owned field changed (and thus delivery
+    /// should wake). Caller must hold `self.local`.
+    fn adopt_foreign_locked(
+        &self,
+        local: &mut HashMap<String, LocalStatus>,
+        uid: &str,
+        api: &v1::PodStatus,
+        rv: &str,
+        record_written: bool,
+        now: Time,
+    ) -> bool {
+        let foreign = foreign_conditions(api);
+        {
+            let mut fmap = self.foreign.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(prev) = fmap.get(uid) {
+                if rv_stale(rv, &prev.rv) {
+                    return false;
                 }
             }
+            fmap.insert(
+                uid.to_owned(),
+                ForeignSnapshot {
+                    rv: rv.to_owned(),
+                    conditions: foreign.clone(),
+                },
+            );
         }
-        drop(local);
-        self.foreign
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(uid.to_owned(), foreign);
+        let Some(e) = local.get_mut(uid) else {
+            return false;
+        };
+        if e.gone {
+            return false;
+        }
+        if record_written && !rv.is_empty() && !rv_stale(rv, &e.written_rv) {
+            rv.clone_into(&mut e.written_rv);
+            if !rv_stale(rv, &e.checked_rv) {
+                rv.clone_into(&mut e.checked_rv);
+            }
+        }
+        let mut next = e.status.clone();
+        merge_foreign_conditions(
+            &e.pod.spec,
+            &mut next,
+            &foreign,
+            e.owns_disruption_target,
+            now,
+        );
+        let owned_changed = !status_by_kubelet_equal(&next, &e.status, e.owns_disruption_target);
+        if owned_changed || next.conditions != e.status.conditions {
+            e.status = next;
+            e.revision = e.revision.saturating_add(1);
+            if owned_changed {
+                e.version = e.version.saturating_add(1);
+                e.failures = 0;
+                e.retry_at = None;
+            }
+            self.write_observed(uid, &e.status);
+        }
+        owned_changed
+    }
+
+    fn adopt_foreign_with_write(
+        &self,
+        uid: &str,
+        api: &v1::PodStatus,
+        rv: &str,
+        record_written: bool,
+    ) {
+        let now = to_time(self.clock.0.now());
+        let wake = {
+            let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+            self.adopt_foreign_locked(&mut local, uid, api, rv, record_written, now)
+        };
+        if wake {
+            self.publish_wake.notify_one();
+        }
+    }
+
+    /// R3-7 / R4-1: records the foreign conditions of an authoritative read
+    /// of `uid` (live GET or write response) and reconciles the local status
+    /// with them (subject to RV ordering): its foreign conditions are
+    /// replaced (removals included), `Ready` is re-evaluated against the
+    /// readiness gates ([`reevaluate_ready_gates`]), and `observed` is
+    /// refreshed — never rolling a newer container state back. A changed
+    /// kubelet-owned condition is a new version.
+    fn adopt_foreign(&self, uid: &str, api: &v1::PodStatus, rv: &str) {
+        self.adopt_foreign_with_write(uid, api, rv, true);
     }
 
     /// Upstream `SetContainerReadiness` (`status_manager.go:520-577`,
@@ -2434,22 +2658,22 @@ impl<C: RkClient> StatusManager<C> {
     /// when nothing changed (no local status, unknown container, already in
     /// that state, terminal or gone pod).
     pub fn set_container_readiness(&self, pod_uid: &str, container_id: &str, ready: bool) -> bool {
-        let snapshot = self
-            .foreign
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(pod_uid)
-            .cloned();
         let now = to_time(self.clock.0.now());
         let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(e) = local.get_mut(pod_uid) else {
             return false;
         };
+        let snapshot = self
+            .foreign
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(pod_uid)
+            .map(|s| s.conditions.clone());
         let foreign: Vec<v1::PodCondition> = snapshot.unwrap_or_else(|| {
             e.status
                 .conditions
                 .iter()
-                .filter(|c| !kubelet_owned_condition(&c.type_))
+                .filter(|c| !is_owned_condition(&c.type_, e.owns_disruption_target))
                 .cloned()
                 .collect()
         });
@@ -2496,14 +2720,11 @@ impl<C: RkClient> StatusManager<C> {
             }
         }
         e.version = e.version.saturating_add(1);
+        e.revision = e.revision.saturating_add(1);
         e.failures = 0;
         e.retry_at = None;
-        let snapshot = e.status.clone();
+        self.write_observed(pod_uid, &e.status);
         drop(local);
-        self.observed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(pod_uid.to_owned(), snapshot);
         self.publish_wake.notify_one();
         true
     }
@@ -2539,15 +2760,24 @@ impl<C: RkClient> StatusManager<C> {
             )
         };
         let out = Box::pin(self.sync_with_disruption_target(&pod, &status, owns)).await;
+        let last = self
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .cloned();
         let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(e) = local.get_mut(uid) {
             match &out {
                 Ok(StatusWrite::Gone) => e.gone = true,
                 Ok(_) => {
-                    e.synced = e.synced.max(version);
+                    let converged = last.as_ref().is_some_and(|l| {
+                        status_by_kubelet_equal(l, &e.status, e.owns_disruption_target)
+                    });
+                    e.synced = e.synced.max(if converged { e.version } else { version });
                     e.failures = 0;
                     e.retry_at = None;
-                    if e.version == version {
+                    if e.synced >= e.version {
                         e.reconcile = false;
                     }
                 }
@@ -2657,15 +2887,13 @@ impl<C: RkClient> StatusManager<C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(uid);
-        self.local
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        local.remove(uid);
+        self.foreign
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(uid);
         self.observed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(uid);
-        self.foreign
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(uid);
@@ -2717,15 +2945,12 @@ impl<C: RkClient> StatusManager<C> {
     ) -> Result<StatusWrite> {
         let uid = pod.metadata.uid.as_str();
         // Publish the exact status (probe times included) without re-allocating
-        // its key or deep-copying it when the cache already holds it.
+        // its key or deep-copying it when the cache already holds it — only
+        // when `local` does not already own the authoritative view for `uid`.
         {
-            let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
-            match observed.get_mut(uid) {
-                Some(prev) if *prev == *status => {}
-                Some(prev) => *prev = status.clone(),
-                None => {
-                    observed.insert(uid.to_owned(), status.clone());
-                }
+            let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+            if !local.contains_key(uid) {
+                self.write_observed(uid, status);
             }
         }
         // Compare in place: never clone the last written status just to read it.
@@ -2748,8 +2973,14 @@ impl<C: RkClient> StatusManager<C> {
             if fresh.metadata.uid != uid {
                 return Ok(StatusWrite::Gone);
             }
-            // R3-7: the authoritative foreign conditions, removals included.
-            self.adopt_foreign(uid, &fresh.status, "");
+            // R3-7 / R4-1: the authoritative foreign conditions, removals
+            // included (ordered by RV; does not mark `written_rv` until write).
+            self.adopt_foreign_with_write(
+                uid,
+                &fresh.status,
+                &fresh.metadata.resource_version,
+                false,
+            );
             let mut next = status.clone();
             // R3-4 (`kubelet_pods.go:1938-1950`): a terminal phase recorded
             // for this UID by another writer supersedes a non-terminal
@@ -4426,6 +4657,179 @@ mod tests {
             cond(&local, "example.com/gate").is_none(),
             "the removal is the local view too: {local:?}"
         );
+    }
+
+    const GATE: &str = "example.com/gate";
+    type TestManager = StatusManager<crate::fake::FakeApiServer>;
+
+    async fn gated_status() -> (TestManager, crate::fake::FakeApiServer, Arc<PodObj>) {
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::ManualClock::new(
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        ));
+        let api = crate::fake::FakeApiServer::new(Arc::clone(&clock));
+        let mut p = v1::Pod::default();
+        p.metadata.name = "gated".to_owned();
+        p.metadata.namespace = "default".to_owned();
+        p.spec.node_name = "n1".to_owned();
+        p.spec.containers = Some(vec![ctr("app")]);
+        p.spec.readiness_gates = vec![v1::PodReadinessGate {
+            condition_type: GATE.to_owned(),
+        }];
+        p.status.conditions.push(condition(GATE, true, "", ""));
+        let obj = Arc::new(crate::api::Typed(api.create(&p).expect("create")));
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").expect("node"));
+        let sm = StatusManager::new(Arc::new(api.clone()), ctx).with_clock(clock);
+        let mut status = obj.status.clone();
+        status.phase = "Running".to_owned();
+        status.conditions.extend([
+            condition("Initialized", true, "", ""),
+            condition("ContainersReady", false, "ContainersNotReady", "x"),
+            condition("Ready", false, "ContainersNotReady", "x"),
+        ]);
+        status.container_statuses.push(v1::ContainerStatus {
+            name: "app".to_owned(),
+            container_id: "rustkube://k1-0".to_owned(),
+            started: Some(true),
+            ..v1::ContainerStatus::default()
+        });
+        let uid = &obj.metadata.uid;
+        assert!(sm.set_pod_status(&obj, &status, false));
+        sm.publish(uid).await.expect("converged");
+        assert!(sm.delivered(uid));
+        (sm, api, obj)
+    }
+
+    fn check_observed(sm: &TestManager, uid: &str) -> v1::PodStatus {
+        let (_, local) = sm.local_status(uid).expect("local status");
+        let cache = sm.observed_cache();
+        let observed = cache.lock().expect("observed");
+        assert_eq!(
+            observed.get(uid),
+            Some(&local),
+            "lookup diverged from local"
+        );
+        local
+    }
+
+    fn remove_gate(api: &crate::fake::FakeApiServer) -> v1::Pod {
+        let mut p = api.get::<v1::Pod>("default", "gated").expect("pod");
+        p.status.conditions.retain(|c| c.type_ != GATE);
+        api.force_update_status(&p).expect("remove gate")
+    }
+
+    #[tokio::test]
+    async fn r4_gate_removal_after_convergence_precedes_readiness() {
+        let (sm, api, pod) = gated_status().await;
+        let uid = &pod.metadata.uid;
+        let version = sm.local_version(uid);
+        let removed = remove_gate(&api);
+        sm.observe_api(&removed);
+        assert_eq!(sm.local_version(uid), version, "foreign-only change");
+        assert!(sm.delivered(uid));
+        assert!(sm.set_container_readiness(uid, "k1-0", true));
+        let local = check_observed(&sm, uid);
+        assert_eq!(
+            cond(&local, "ContainersReady").expect("containers").status,
+            "True"
+        );
+        assert_eq!(
+            cond(&local, "Ready").expect("ready").reason,
+            "ReadinessGatesNotReady"
+        );
+        assert!(cond(&local, GATE).is_none());
+        sm.publish(uid).await.expect("publish");
+        assert!(sm.delivered(uid));
+    }
+
+    #[tokio::test]
+    async fn r4_gate_changes_coalesce_while_delivery_pending() {
+        let (sm, api, pod) = gated_status().await;
+        let uid = &pod.metadata.uid;
+        assert!(sm.set_container_readiness(uid, "k1-0", true));
+        let (version, stale) = sm.local_status(uid).expect("pending");
+        let removed = remove_gate(&api);
+        sm.observe_api(&removed);
+        assert_eq!(sm.local_version(uid), version + 1, "Ready changed");
+        assert!(cond(&check_observed(&sm, uid), GATE).is_none());
+        set_live_gate(&api, "False");
+        let no = api.get::<v1::Pod>("default", "gated").expect("false");
+        sm.observe_api(&no);
+        sm.observe_api(&removed);
+        sm.adopt_foreign(uid, &removed.status, &removed.metadata.resource_version);
+        assert_eq!(sm.local_version(uid), version + 1, "Ready unchanged");
+        assert!(!sm.set_pod_status(&pod, &stale, false), "stale generation");
+        let local = check_observed(&sm, uid);
+        assert_eq!(cond(&local, GATE).expect("newer gate").status, "False");
+        assert_eq!(cond(&local, "Ready").expect("ready").status, "False");
+        set_live_gate(&api, "True");
+        let yes = api.get::<v1::Pod>("default", "gated").expect("true");
+        sm.observe_api(&yes);
+        sm.observe_api(&yes);
+        sm.observe_api(&no);
+        assert_eq!(sm.local_version(uid), version + 2);
+        assert_eq!(
+            cond(&check_observed(&sm, uid), "Ready")
+                .expect("ready")
+                .status,
+            "True"
+        );
+        let writes = sm.writes();
+        sm.publish(uid).await.expect("publish latest");
+        assert!(sm.delivered(uid));
+        assert_eq!(sm.writes(), writes + 1);
+        let live = api.get::<v1::Pod>("default", "gated").expect("pod");
+        assert_eq!(cond(&live.status, "Ready").expect("ready").status, "True");
+    }
+
+    #[tokio::test]
+    async fn r4_live_gate_merge_updates_lookup_and_rejects_stale_echo() {
+        let (sm, api, pod) = gated_status().await;
+        let uid = &pod.metadata.uid;
+        let old = api.get::<v1::Pod>("default", "gated").expect("pod");
+        assert!(sm.set_container_readiness(uid, "k1-0", true));
+        remove_gate(&api);
+        sm.publish(uid).await.expect("merge live removal");
+        sm.observe_api(&old);
+        let local = check_observed(&sm, uid);
+        assert!(cond(&local, GATE).is_none());
+        assert_eq!(cond(&local, "Ready").expect("ready").status, "False");
+        // A publisher with the obsolete snapshot must not overwrite lookup.
+        Box::pin(sm.sync(&old, &old.status))
+            .await
+            .expect("older delivery");
+        check_observed(&sm, uid);
+    }
+
+    #[tokio::test]
+    async fn r4_terminal_reason_and_message_follow_authoritative_phase() {
+        for via_informer in [true, false] {
+            let (sm, api, pod) = gated_status().await;
+            let uid = &pod.metadata.uid;
+            let (_, mut local) = sm.local_status(uid).expect("local");
+            local.reason = "Starting".to_owned();
+            local.message = "old message".to_owned();
+            assert!(sm.set_pod_status(&pod, &local, false));
+            let mut terminal = api.get::<v1::Pod>("default", "gated").expect("pod");
+            terminal.status.phase = "Failed".to_owned();
+            terminal.status.reason = "Evicted".to_owned();
+            terminal.status.message = "external eviction".to_owned();
+            let terminal = api.force_update_status(&terminal).expect("evicted");
+            if via_informer {
+                sm.observe_api(&terminal);
+            } else {
+                sm.publish(uid).await.expect("live merge");
+            }
+            let (_, s) = sm.local_status(uid).expect("superseded");
+            assert_eq!(
+                (&s.phase, &s.reason, &s.message),
+                (
+                    &terminal.status.phase,
+                    &terminal.status.reason,
+                    &terminal.status.message
+                )
+            );
+            check_observed(&sm, uid);
+        }
     }
 
     fn never_spec(apps: &[&str], inits: &[&str]) -> v1::PodSpec {
