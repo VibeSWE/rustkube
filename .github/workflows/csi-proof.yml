@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos, rc16]   # r9: rc16 bytes built separately for the updown leg (NEG is no longer rc16)
+        side: [neg, pos, rc16, neg9]   # r9: rc16 bytes for the updown leg; r10: neg9 = the r9 POS (discriminates R9-01/02/05/06)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -69,9 +69,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg, pos, neg9]   # r10: neg9 runs the proof leg only (reboot/updown stay neg/pos)
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
@@ -226,7 +226,7 @@ jobs:
       - name: Pair verdict
         run: |
           set -uo pipefail
-          python3 -I - res/csi-proof-neg/cases.txt,res/csi-reboot-neg/cases.txt,res/csi-rebootp-neg/cases.txt,res/csi-updown-neg/cases.txt res/csi-proof-pos/cases.txt,res/csi-reboot-pos/cases.txt,res/csi-rebootp-pos/cases.txt,res/csi-updown-pos/cases.txt wf/.github/csi-proof/expected.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/csi-proof-neg/cases.txt,res/csi-reboot-neg/cases.txt,res/csi-rebootp-neg/cases.txt,res/csi-updown-neg/cases.txt res/csi-proof-pos/cases.txt,res/csi-reboot-pos/cases.txt,res/csi-rebootp-pos/cases.txt,res/csi-updown-pos/cases.txt res/csi-proof-neg9/cases.txt wf/.github/csi-proof/expected.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           TAGS = {}
           def load(ps):
@@ -242,25 +242,29 @@ jobs:
                   except OSError:
                       pass
               return d
-          neg, pos = load(sys.argv[1]), load(sys.argv[2])
-          exp = [l.split()[1] for l in open(sys.argv[3]) if l.strip() and not l.startswith("#")]
+          neg, pos, neg9 = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
+          exp = [l.split()[1] for l in open(sys.argv[4]) if l.strip() and not l.startswith("#")]
           for c in exp:
               neg.setdefault(c, "MISSING"); pos.setdefault(c, "MISSING")
-          print("| case | ledger id | neg | pos (fix) | pair |\n|---|---|---|---|---|")
+              if c.startswith("csi_r10_"):
+                  neg9.setdefault(c, "MISSING")
+          # r10: NEG9 (the r9 POS) is the discriminating side for the [RC16FC-05-R9-*] legs
+          print("| case | ledger id | neg | neg9 (r9) | pos (fix) | pair | vs neg9 |\n|---|---|---|---|---|---|---|")
           rows = []
           bad = 0
           for c in sorted(set(neg) | set(pos)):
-              n, p = neg.get(c, "-"), pos.get(c, "-")
+              n, p, n9 = neg.get(c, "-"), pos.get(c, "-"), neg9.get(c, "-")
               if p == "INFO" or c.endswith("_info"):
-                  print(f"| {c} | - | {n} | {p} | INFO |"); continue
+                  print(f"| {c} | - | {n} | {n9} | {p} | INFO | - |"); continue
               v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
+              v9 = "-" if n9 == "-" else ("PROVEN" if (p == "PASS" and n9 == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL"))
               bad += p != "PASS"
-              t = TAGS.get(c, "[parity]"); rows.append((t, n, p))
-              print(f"| {c} | {t} | {n} | {p} | {v} |")
-          print("\n| ledger id | cases | NEG PASS | POS PASS |\n|---|---|---|---|")
+              t = TAGS.get(c, "[parity]"); rows.append((t, n, p, n9))
+              print(f"| {c} | {t} | {n} | {n9} | {p} | {v} | {v9} |")
+          print("\n| ledger id | cases | NEG PASS | NEG9 PASS | POS PASS |\n|---|---|---|---|---|")
           for t in sorted({r[0] for r in rows}):
               sel = [r for r in rows if r[0] == t]
-              print(f"| {t} | {len(sel)} | {sum(r[1] == 'PASS' for r in sel)} | {sum(r[2] == 'PASS' for r in sel)} |")
+              print(f"| {t} | {len(sel)} | {sum(r[1] == 'PASS' for r in sel)} | {sum(r[3] == 'PASS' for r in sel)} | {sum(r[2] == 'PASS' for r in sel)} |")
           sys.exit(1 if bad or not pos else 0)
           PY
       - name: P1-1b values, RustKube vs kind v1.37.3 (information)

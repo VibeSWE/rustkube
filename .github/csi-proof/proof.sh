@@ -123,7 +123,10 @@ declare -A TAG=([csi_r6_slow_failing_publish_does_not_block_healthy_pod]="[RC16F
   [csi_r7_j_lost_target_never_empty_to_container]="[RC16FC-05-J]" [csi_r7_j_replaced_target_never_handed]="[RC16FC-05-J]"
   [csi_r7_j_repair_lost_target_republished]="[RC16FC-05-J-repair][RC16FC-05-I-restart]"
   [csi_p1b_pod_released_volumesinuse_until_unstage]="[P1-1b]" [csi_p1b_shared_volume_unstaged_after_last_user]="[P1-1b][RC16FC-05-D-pin]"
-  [csi_r4_pod_deleted_while_down_single_unstage]="[RC16FC-05-D-sync]" [csi_r5_crash_after_unpublish_before_unstage]="[RC16FC-05-D-unstage]")
+  [csi_r4_pod_deleted_while_down_single_unstage]="[RC16FC-05-D-sync]" [csi_r5_crash_after_unpublish_before_unstage]="[RC16FC-05-D-unstage]"
+  [csi_r10_r901_restart_never_shrinks_volumesinuse]="[RC16FC-05-R9-01]" [csi_r10_r902_stage_after_reported_in_use]="[RC16FC-05-R9-02]"
+  [csi_r10_r902_staged_va_kept_after_consumer_left]="[RC16FC-05-R9-02]" [csi_r10_r905_unbound_claim_does_not_block_unstage]="[RC16FC-05-R9-05]"
+  [csi_r10_r906_departed_journal_lost_stage_kept]="[RC16FC-05-R9-06]" [csi_r10_r906_successor_waits_stage_kept]="[RC16FC-05-R9-06]")
 case_line() { local t=""; [ "$2" = INFO ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 die() { log "SETUP FAILED: $*"
@@ -1478,6 +1481,182 @@ p1b_drvlog() { drv_raw; }; p1b_out() { case_line "$@"; }; P1B_NODE=$NODE; P1B_SC
 # shellcheck source=p1b.sh
 . "$HERE/p1b.sh"; p1b_run || true
 
+log "[r10] csi-bridge r10 (audit2 r9 R9-01/02/05/06): reportedInUse handshake, population, single teardown path, built-in orphans"
+# A gRPC proxy (r6 style, every call forwarded unchanged) in front of the hostpath driver socket fails NodeUnstageVolume
+# with INTERNAL for every handle listed in $R/r10-fail-unstage.txt (the driver never sees those calls: its log then shows
+# exactly the unstages that really ran). The server is restarted once so it dials the proxy.
+cat >"$R/r10-proxy.py" <<'PY'
+import grpc, sys, time
+from concurrent import futures
+real, listen, fail_f, log_f = sys.argv[1:5]
+ch = grpc.insecure_channel("unix://" + real)
+def handles():
+    try: return [l.strip().encode() for l in open(fail_f) if l.strip()]
+    except OSError: return []
+def note(s):
+    with open(log_f, "a") as f: f.write(f"{time.time():.3f} {s}\n")
+class H(grpc.GenericRpcHandler):
+    def service(self, hcd):
+        m = hcd.method
+        def fn(req, ctx):
+            if m.endswith("/NodeUnstageVolume"):
+                for h in handles():
+                    if h in req:
+                        note(f"FAIL NodeUnstageVolume {h.decode()}")
+                        ctx.abort(grpc.StatusCode.INTERNAL, "rk-proof: unstage held")
+            try:
+                return ch.unary_unary(m)(req, timeout=170)
+            except grpc.RpcError as e:
+                ctx.abort(e.code(), e.details() or "")
+        return grpc.unary_unary_rpc_method_handler(fn)
+s = grpc.server(futures.ThreadPoolExecutor(16)); s.add_generic_rpc_handlers((H(),))
+s.add_insecure_port("unix://" + listen); s.start(); note("proxy up"); s.wait_for_termination()
+PY
+R10_CASES=(csi_r10_r901_restart_never_shrinks_volumesinuse csi_r10_r902_stage_after_reported_in_use csi_r10_r902_staged_va_kept_after_consumer_left
+  csi_r10_r905_unbound_claim_does_not_block_unstage csi_r10_r906_departed_journal_lost_stage_kept csi_r10_r906_successor_waits_stage_kept)
+: >"$R/r10-fail-unstage.txt"; : >"$O/r10-proxy.txt"
+[ -x "$R/gv/bin/python3" ] || { python3 -m venv "$R/gv" >/dev/null 2>&1 && "$R/gv/bin/pip" install -q 'grpcio==1.68.1' >"$O/r10-pip.txt" 2>&1; } || true
+SOCK=$(find "$KR/plugins" -maxdepth 2 -path '*csi-hostpath*' -name csi.sock -type s 2>/dev/null | head -n 1); PXP=
+if [ -n "$SOCK" ] && [ -x "$R/gv/bin/python3" ]; then
+  mv "$SOCK" "$SOCK.real"
+  "$R/gv/bin/python3" -I "$R/r10-proxy.py" "$SOCK.real" "$SOCK" "$R/r10-fail-unstage.txt" "$O/r10-proxy.txt" >>"$O/r10-proxy.txt" 2>&1 & PXP=$!
+  for _ in $(seq 1 30); do [ -S "$SOCK" ] && break; sleep 1; done
+  stop_server; start_server || log "r10 proxy restart: not ready"
+fi
+r10_ok=no; [ -n "$PXP" ] && kill -0 "$PXP" 2>/dev/null && grep -q 'proxy up' "$O/r10-proxy.txt" && r10_ok=yes
+viu_has() { kc get node "$NODE" -o 'jsonpath={.status.volumesInUse}' 2>/dev/null | grep -c -F -- "$1" || true; }
+va_pv() { kc get volumeattachments -o json 2>/dev/null | python3 -I -c 'import json, sys
+print(sum(1 for v in json.load(sys.stdin)["items"] if v["spec"]["source"].get("persistentVolumeName") == sys.argv[1]))' "$1" 2>/dev/null || echo "?"; }
+pv_of() { kc get pvc "$1" -o 'jsonpath={.spec.volumeName}' 2>/dev/null || true; }
+unst_n() { drv_raw | tail -n +"$(( $2 + 1 ))" | grep -F gRPCCall | grep -F NodeUnstageVolume | grep -c -F -- "$1" || true; }   # handle from-line
+stage_n() { drv_raw | tail -n +"$(( $2 + 1 ))" | grep -F gRPCCall | grep -F 'Node/NodeStageVolume' | grep -c -F -- "$1" || true; }
+pfail_n() { grep -c -F -- "FAIL NodeUnstageVolume $1" "$O/r10-proxy.txt" || true; }
+bad_pod() { # name claim: assigned, the bound claim staged + published, the container never starts (unpullable image)
+  kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $1, namespace: default}
+spec:
+  nodeName: $NODE
+  containers:
+  - {name: c, image: "registry.invalid/rk-proof/never:0", command: ["sh"], volumeMounts: [{name: v, mountPath: /data}]}
+  volumes: [{name: v, persistentVolumeClaim: {claimName: $2}}]
+EOF
+}
+delkey() { "$B/rustkube-server-single" store delete-key --data-dir "$D" "/registry/pods/default/$1" 2>&1; }
+if [ "$r10_ok" != yes ]; then
+  for c in "${R10_CASES[@]}"; do case_line "$c" FAIL "setup: the r10 unstage proxy did not come up (socket ${SOCK:-none}, pid ${PXP:-none}; r10-proxy.txt)"; done
+else
+# ---- R9-01: a mounted tearingDown stage (consumer gone, NodeUnstage failing) across a restart
+pvc rk-r901 rk-hp Filesystem; until_true 120 bound rk-r901 || true
+pod r901 rk-r901 "" 'echo RESULT UP'; until_true 180 running r901 || true
+H901=$(handle_of rk-r901); PV901=$(pv_of rk-r901)
+echo "$H901" >"$R/r10-fail-unstage.txt"
+kc delete pod r901 --wait=false >/dev/null 2>&1 || true
+for _ in $(seq 1 120); do [ "$(pfail_n "$H901")" -ge 1 ] && break; sleep 1; done
+pre901="handle ${H901:-none} (PV ${PV901:-none}); failed unstages before the restart: $(pfail_n "$H901"); volumesInUse lists it: $(viu_has "$H901"); VAs: $(va_pv "$PV901")"
+RAW901=$(drv_raw | wc -l)
+# two samplers (each <= 0.5 s apart): "epoch n" with n = handle count in Node volumesInUse / VAs for the PV, '-' = no answer
+( while :; do v=$(kc get node "$NODE" -o 'jsonpath={.status.volumesInUse}' 2>/dev/null) && v=$(grep -c -F -- "$H901" <<<"$v" || true) || v=-
+    echo "$(date +%s.%N) $v"; sleep 0.25; done ) >"$O/r10-r901-viu.txt" 2>/dev/null & SMP=$!
+( while :; do a=$(kc get volumeattachments -o json 2>/dev/null | python3 -I -c 'import json, sys
+print(sum(1 for v in json.load(sys.stdin)["items"] if v["spec"]["source"].get("persistentVolumeName") == sys.argv[1]))' "$PV901" 2>/dev/null) || a=-
+    echo "$(date +%s.%N) ${a:--}"; sleep 0.25; done ) >"$O/r10-r901-va.txt" 2>/dev/null & SMP2=$!
+sleep 3; stop_server; start_server || log "r901 restart: not ready"
+sleep 90
+kill "$SMP" "$SMP2" 2>/dev/null || true; wait "$SMP" "$SMP2" 2>/dev/null || true
+miss_viu=$(awk '$2 == "0"' "$O/r10-r901-viu.txt" | wc -l); miss_va=$(awk '$2 == "0"' "$O/r10-r901-va.txt" | wc -l)
+nsmp=$(awk '$2 != "-"' "$O/r10-r901-viu.txt" | wc -l); nva=$(awk '$2 != "-"' "$O/r10-r901-va.txt" | wc -l)
+gap=$(awk '$2 != "-" {if (p != "" && $1 - p > g) g = $1 - p; p = $1} END {printf "%.2f", g}' "$O/r10-r901-viu.txt"); held_unst=$(unst_n "$H901" "$RAW901")
+: >"$R/r10-fail-unstage.txt"; T901C=$(date +%s); RAW901C=$(drv_raw | wc -l)
+for _ in $(seq 1 120); do [ "$(unst_n "$H901" "$RAW901C")" -ge 1 ] && [ "$(viu_has "$H901")" = 0 ] && [ "$(va_pv "$PV901")" = 0 ] && break; sleep 1; done
+sleep 10; n901=$(unst_n "$H901" "$RAW901C"); v901=$(viu_has "$H901"); a901=$(va_pv "$PV901")
+why="$pre901; restart (no reconstruction slowdown: the server is not run under ptrace); from before the stop to 90 s after ready: $nsmp answered volumesInUse samples (largest gap between answers ${gap} s, the outage included) without the handle $miss_viu, $nva answered VA samples with the VA absent $miss_va; driver NodeUnstage while held: $held_unst; after clearing the fault: driver NodeUnstage $n901, volumesInUse lists it $v901, VAs $a901 ($(( $(date +%s) - T901C )) s)"
+if [ "$nsmp" -ge 90 ] && [ "$nva" -ge 60 ] && [ "$miss_viu" = 0 ] && [ "$miss_va" = 0 ] && [ "$held_unst" = 0 ] && [ "$n901" = 1 ] && [ "$v901" = 0 ] && [ "$a901" = 0 ]; then
+  case_line csi_r10_r901_restart_never_shrinks_volumesinuse PASS "$why"
+else case_line csi_r10_r901_restart_never_shrinks_volumesinuse FAIL "$why (want the handle and VA kept on every answered sample, then exactly one unstage, volumesInUse and the VA gone)"; fi
+case_line csi_r10_r901_reconstruction_slowdown INFO "NOT_COVERED: no reconstruction slowdown leg; the server's startup reconstruction can only be slowed by running the release binary under ptrace/strace, which also slows the API whose samples are the evidence; the restart above runs at native speed"
+# ---- R9-02: NodeStage only after Node status lists the handle; a staged volume's VA kept once its consumer left
+pvc rk-r902 rk-hp Filesystem
+( kubectl --kubeconfig "$KC" --request-timeout=0 get node "$NODE" -w -o 'jsonpath={.status.volumesInUse}{"\n"}' 2>/dev/null \
+  | while IFS= read -r l; do echo "$(date +%s.%N) $l"; done ) >"$O/r10-r902-watch.txt" & WCH=$!
+sleep 2; RAW902=$(drv_raw | wc -l)
+pod r902 rk-r902 "" 'echo RESULT UP'; until_true 180 running r902 || true
+sleep 3; pkill -P "$WCH" 2>/dev/null || true; kill "$WCH" 2>/dev/null || true; wait "$WCH" 2>/dev/null || true
+H902=$(handle_of rk-r902); PV902=$(pv_of rk-r902)
+t_viu=$(awk -v h="$H902" 'h != "" && index($0, h) {print $1; exit}' "$O/r10-r902-watch.txt")
+t_stg=$(drv_raw | tail -n +"$((RAW902 + 1))" | awk -v h="$H902" 'index($0, "GRPC call: ") {c = index($0, "GRPC call: /csi.v1.Node/NodeStageVolume") ? $0 : ""; next}
+  c != "" && h != "" && index($0, h) && index($0, "staging_target_path") {print c; exit}' | klog_epoch || true)
+ord902=$(python3 -I -c 'import sys
+v, s = (float(x) if x else None for x in sys.argv[1:3])
+print("no data" if v is None or s is None else ("ok" if s >= v - 0.1 else "EARLY")) ' "$t_viu" "$t_stg")
+why="pod r902 on a fresh claim (handle ${H902:-none}) $(phase r902); volumesInUse first listed it (watch arrival) at ${t_viu:-never}; driver NodeStageVolume request at ${t_stg:-never} (driver clock, 0.1 s tolerance): $ord902"
+if [ "$ord902" = ok ]; then case_line csi_r10_r902_stage_after_reported_in_use PASS "$why"
+else case_line csi_r10_r902_stage_after_reported_in_use FAIL "$why (want the stage no earlier than the report)"; fi
+echo "$H902" >"$R/r10-fail-unstage.txt"; RAW902B=$(drv_raw | wc -l)
+kc delete pod r902 --wait=false >/dev/null 2>&1 || true
+for _ in $(seq 1 120); do [ "$(pfail_n "$H902")" -ge 1 ] && break; sleep 1; done
+gone=0; for _ in $(seq 1 60); do [ "$(va_pv "$PV902")" = 0 ] && gone=$((gone + 1)); sleep 1; done
+held902=$(unst_n "$H902" "$RAW902B"); pf902=$(pfail_n "$H902")
+: >"$R/r10-fail-unstage.txt"
+for _ in $(seq 1 120); do [ "$(va_pv "$PV902")" = 0 ] && break; sleep 1; done
+why="consumer r902 deleted while NodeUnstage of ${H902:-none} fails ($pf902 failed attempts); 60 s at 1 s: VA absent $gone time(s), driver NodeUnstage while held $held902; after clearing: driver NodeUnstage $(unst_n "$H902" "$RAW902B"), VAs $(va_pv "$PV902")"
+if [ "$pf902" -ge 1 ] && [ "$gone" = 0 ] && [ "$held902" = 0 ]; then case_line csi_r10_r902_staged_va_kept_after_consumer_left PASS "$why"
+else case_line csi_r10_r902_staged_va_kept_after_consumer_left FAIL "$why (want the VA kept while the stage stays)"; fi
+# ---- R9-05: an assigned pod on an UNBOUND claim (B) must not block A's unstage; C (a Pending pod's bound claim) stays staged
+pvc rk-r905a rk-hp Filesystem; pvc rk-r905c rk-hp Filesystem; pvc rk-r905b rk-r905-nonexistent Filesystem
+pod r905a rk-r905a "" 'echo RESULT UP'; bad_pod r905c rk-r905c; pod r905b rk-r905b "" 'echo RESULT UP'
+until_true 180 running r905a || true; until_true 120 bound rk-r905c || true
+HA5=$(handle_of rk-r905a); HC5=$(handle_of rk-r905c)
+for _ in $(seq 1 120); do [ "$(stage_n "$HC5" 0)" -ge 1 ] && break; sleep 1; done
+pre905="A ${HA5:-none} (r905a $(phase r905a)), C ${HC5:-none} (r905c $(phase r905c), staged $(stage_n "$HC5" 0)x), B claim $(kc get pvc rk-r905b -o 'jsonpath={.status.phase}' 2>/dev/null || true) volumeName '$(pv_of rk-r905b)' (r905b $(phase r905b)); volumesInUse A $(viu_has "$HA5") C $(viu_has "$HC5")"
+stop_server; dk=$(delkey r905a | tail -c 160 | tr '\n' ' ' || true)
+RAW905=$(drv_raw | wc -l); start_server || log "r905 restart: not ready"; T905=$(date +%s)
+for _ in $(seq 1 120); do [ "$(unst_n "$HA5" "$RAW905")" -ge 1 ] && [ "$(viu_has "$HA5")" = 0 ] && break; sleep 1; done
+tA=$(( $(date +%s) - T905 )); sleep 20
+nA=$(unst_n "$HA5" "$RAW905"); vA=$(viu_has "$HA5"); nC=$(unst_n "$HC5" "$RAW905"); vC=$(viu_has "$HC5")
+why="$pre905; r905a removed while down ($dk); after the restart: A driver NodeUnstage $nA, volumesInUse lists A $vA (${tA} s); C driver NodeUnstage $nC, volumesInUse lists C $vC, r905c $(phase r905c); r905b $(phase r905b)"
+if [ -n "$HA5" ] && [ -n "$HC5" ] && [ "$nA" -ge 1 ] && [ "$vA" = 0 ] && [ "$tA" -le 120 ] && [ "$nC" = 0 ] && [ "$vC" -ge 1 ]; then
+  case_line csi_r10_r905_unbound_claim_does_not_block_unstage PASS "$why"
+else case_line csi_r10_r905_unbound_claim_does_not_block_unstage FAIL "$why (want A unstaged and out of volumesInUse within 120 s, C kept staged and listed)"; fi
+kc delete pod r905b r905c --wait=false >/dev/null 2>&1 || true
+# ---- R9-06: built-in local.csi.rustkube.io (StorageClass local-csi): a departed pod's lost journal / an assigned successor
+# Stage = <kubelet>/plugins/kubernetes.io/csi/<driver>/<sha256(handle)>/globalmount; publication =
+# <kubelet>/pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount; both judged from the host mount table (mountpoint -q).
+pvc rk-r906 local-csi Filesystem; kc annotate pvc rk-r906 volume.kubernetes.io/selected-node="$NODE" --overwrite >/dev/null 2>&1 || true   # WaitForFirstConsumer + spec.nodeName (no scheduler pass)
+pod r906a rk-r906 "" 'echo RESULT UP'; pod r906b rk-r906 "" 'echo RESULT UP'
+until_true 180 running r906a || true; until_true 180 running r906b || true
+PV906=$(pv_of rk-r906); H906=$(handle_of rk-r906); U6A=$(uid_of r906a); U6B=$(uid_of r906b)
+G906="$KR/plugins/kubernetes.io/csi/local.csi.rustkube.io/$(printf %s "$H906" | sha256sum | cut -d' ' -f1)/globalmount"
+stg() { mountpoint -q "$G906" 2>/dev/null && echo 1 || echo 0; }
+pub() { [ -n "$1" ] && mountpoint -q "$KR/pods/$1/volumes/kubernetes.io~csi/$PV906/mount" 2>/dev/null && echo 1 || echo 0; }
+stg0=$(stg); p6a0=$(pub "$U6A"); p6b0=$(pub "$U6B")
+pre906="PV ${PV906:-none} handle ${H906:-none} (local-csi); r906a $(phase r906a), r906b $(phase r906b); before the stop: stage mounted $stg0 ($(awk '$5 ~ /local\.csi\.rustkube\.io\/.*\/globalmount$/' /proc/self/mountinfo | wc -l) built-in globalmounts on the host), r906a published $p6a0, r906b published $p6b0"
+J6B="$KR/pods/$U6B/volumes/kubernetes.io~csi/$PV906/vol_data.json"
+stop_server; jrm=no; [ -n "$U6B" ] && [ -f "$J6B" ] && rm -f "${J6B:?}" && jrm=yes; dk=$(delkey r906b | tail -c 120 | tr '\n' ' ' || true)
+start_server || log "r906 restart: not ready"
+for _ in $(seq 1 120); do [ "$(pub "$U6B")" = 0 ] && break; sleep 1; done
+s_min=1; for _ in $(seq 1 30); do [ "$(stg)" = 0 ] && s_min=0; sleep 1; done
+p6a1=$(pub "$U6A"); p6b1=$(pub "$U6B"); r6a=no; running r906a && r6a=yes
+why="$pre906; server stopped, r906b's pod journal removed ($jrm) and r906b deleted from the store ($dk), the driver records and the global record kept; after the restart: r906b published $p6b1, r906a published $p6a1 (Running $r6a), stage mounted on every 1 s sample over 30 s: $s_min"
+if [ "$stg0" = 1 ] && [ "$p6b0" = 1 ] && [ "$jrm" = yes ] && [ "$p6b1" = 0 ] && [ "$p6a1" = 1 ] && [ "$s_min" = 1 ] && [ "$r6a" = yes ]; then
+  case_line csi_r10_r906_departed_journal_lost_stage_kept PASS "$why"
+elif [ "$stg0" = 0 ] || [ "$p6b0" = 0 ] || [ "$jrm" = no ]; then case_line csi_r10_r906_departed_journal_lost_stage_kept FAIL "$why (setup: the built-in stage, r906b's publication or its journal was not there before the stop)"
+else case_line csi_r10_r906_departed_journal_lost_stage_kept FAIL "$why (want r906b's publication torn down, the stage and r906a's publication kept)"; fi
+# variant: the remaining user departs while down (journal removed too) and an assigned successor (never starts) waits
+bad_pod r906s rk-r906; sleep 20; U6S=$(uid_of r906s); p6s0=$(pub "$U6S")
+J6A="$KR/pods/$U6A/volumes/kubernetes.io~csi/$PV906/vol_data.json"
+stop_server; jra=no; [ -n "$U6A" ] && [ -f "$J6A" ] && rm -f "${J6A:?}" && jra=yes; dk=$(delkey r906a | tail -c 120 | tr '\n' ' ' || true)
+start_server || log "r906 variant restart: not ready"
+for _ in $(seq 1 120); do [ "$(pub "$U6A")" = 0 ] && break; sleep 1; done
+s_min=1; for _ in $(seq 1 60); do [ "$(stg)" = 0 ] && s_min=0; sleep 1; done
+p6a2=$(pub "$U6A"); p6s2=$(pub "$U6S")
+why="successor r906s (assigned, image never pulls) $(phase r906s), published before $p6s0; server stopped, r906a's journal removed ($jra) and r906a deleted from the store ($dk); after the restart: r906a published $p6a2, r906s published $p6s2, stage mounted on every 1 s sample over 60 s: $s_min"
+if [ "$jra" = yes ] && [ "$p6a2" = 0 ] && [ "$s_min" = 1 ]; then case_line csi_r10_r906_successor_waits_stage_kept PASS "$why"
+else case_line csi_r10_r906_successor_waits_stage_kept FAIL "$why (want r906a's publication torn down and the stage never torn down while r906s waits)"; fi
+kc delete pod r906s --wait=false >/dev/null 2>&1 || true
+fi
+if [ -n "$PXP" ]; then kill "$PXP" 2>/dev/null || true; wait "$PXP" 2>/dev/null || true; rm -f "${SOCK:?}"; mv "$SOCK.real" "$SOCK"; PXP=; fi
 log "[11] fc06 secret values nowhere RustKube writes (checked last, after every case handled them)"
 kc get events -A -o yaml >"$R/scan-events.yaml" 2>&1 || true
 kc get pods -A -o yaml >"$R/scan-pods.yaml" 2>&1 || true
