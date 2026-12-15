@@ -394,6 +394,20 @@ fn kill_cgroup(fd: BorrowedFd<'_>, cg: &Path) -> Result<(), String> {
 /// mount crossings, R8-4). Fail-closed: a record that cannot be loaded, or
 /// none at all, is an error (no `DEL`), and so is an entry that names other
 /// host interfaces than the scan saw ([`handles::PROVENANCE`]).
+///
+/// F-324 R9-4: right before this runs, [`Handles::act_pinned`] checks the
+/// attachment's exact record set against the plan's, through the pinned
+/// journal dir fd: the same names present and absent (a deleting intent
+/// that appeared would take priority), the same files, the same bytes. Any
+/// difference drops this `DEL` and the link deletions only these records
+/// justified. Nothing in rk-cni locks the journal across processes; the
+/// serialization is R9-2's quiescence: every unit of the removed roles is
+/// masked and proven inactive and no process of any installed executable
+/// runs ([`crate::uninstall::quiescent`]), and the host lock is held
+/// ([`crate::quiesce::lock`]), so no RustKube writer can change the
+/// journal between that check and the `DEL`. A writer outside RustKube
+/// (root, by hand) in that window is the residual recorded as disputed
+/// with the r10 ruling.
 fn cni_del(dir: BorrowedFd<'_>, a: &CniAttachment) -> Result<(), String> {
     let through = handles::fd_path(dir);
     let journal = rk_cni::ResultJournal::new(&through);

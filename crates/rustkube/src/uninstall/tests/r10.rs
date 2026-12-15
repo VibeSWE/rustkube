@@ -378,3 +378,118 @@ fn r9_2_every_installed_executable_is_matched() {
         assert!(all.contains(&p), "{} not matched: {all:?}", p.display());
     }
 }
+
+/// The CNI attachment of one committed record (`rk-r94-veth0`) in
+/// `<tmp>/data/cni`, its journal dir, the handles and the pins of its `DEL`
+/// and its link deletion.
+fn pinned_record(tmp: &Path) -> (PathBuf, handles::Handles, Vec<Step>, handles::Pins) {
+    let data = tmp.join("data");
+    let cni = data.join("cni");
+    super::commit_record(&cni, "0123456789abcdef", "rk-r94-veth0");
+    let (h, found, warnings) = super::r9::scan_cni(&data);
+    assert_eq!(found.len(), 1, "{warnings:?}");
+    let steps: Vec<Step> = found
+        .iter()
+        .cloned()
+        .map(Step::CniDel)
+        .chain([Step::DeleteLink("rk-r94-veth0".to_owned())])
+        .collect();
+    let pins = h.pin_plan(&Layout::default(), &steps, &super::mountinfo());
+    (cni, h, steps, pins)
+}
+
+/// [`handles::Handles::act_pinned`] of the `DEL` pin with a recording
+/// callback: `(result, the callback ran)`.
+fn recorded_del(h: &handles::Handles, pins: &handles::Pins) -> (Result<(), String>, bool) {
+    let ran = std::cell::Cell::new(false);
+    let del = |_: std::os::fd::BorrowedFd<'_>| {
+        ran.set(true);
+        Ok(())
+    };
+    let Some(Ok(pin)) = pins.get(0) else {
+        panic!("the DEL was not pinned: {:?}", pins.get(0));
+    };
+    let r = h.act_pinned(pin, handles::Op::CniDel(&del));
+    (r, ran.get())
+}
+
+/// F-324 R9-4 proof hint: after the pin, a same-key deleting intent with
+/// another netns and no result appears (the committed record untouched).
+/// It would take priority in the `DEL`: the `DEL` must not run. On the r9
+/// head only the records present at plan are checked: the callback runs.
+#[test]
+fn r9_4_a_deleting_intent_after_the_plan_drops_the_del() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cni, h, _, pins) = pinned_record(&tmp.path().canonicalize().unwrap());
+    let cfg = rk_cni::NetworkConfigList::from_json_str(
+        r#"{"cniVersion":"1.1.0","name":"rustkube","plugins":[{"type":"loopback"}]}"#,
+        true,
+    )
+    .unwrap();
+    let att = rk_cni::Attachment::new("0123456789abcdef", "/run/netns/rk-r94-other");
+    rk_cni::ResultJournal::new(&cni)
+        .write_deleting(&rk_cni::JournalEntry::new_deleting(&cfg, &att, None))
+        .unwrap();
+    let (r, ran) = recorded_del(&h, &pins);
+    assert!(
+        !ran && r.is_err(),
+        "R9-4 DEFECT: a deleting intent written after the plan (another netns, no result) did \
+         not stop the CNI DEL (callback ran: {ran}): {r:?}"
+    );
+    let e = r.unwrap_err();
+    assert!(
+        e.starts_with("skipped:") && e.contains("gained a CNI record"),
+        "{e}"
+    );
+}
+
+/// F-324 R9-4: the committed record rewritten in place after the pin (the
+/// same file, another netns): the `DEL` and the link deletion only that
+/// record justified are dropped, each with a reported `skipped:` result.
+/// On the r9 head the record's bytes are not bound: the callback runs.
+#[test]
+fn r9_4_a_record_rewritten_after_the_plan_drops_the_del_and_its_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cni, h, steps, pins) = pinned_record(&tmp.path().canonicalize().unwrap());
+    let committed = std::fs::read_dir(&cni)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.is_file())
+        .unwrap();
+    let text = std::fs::read_to_string(&committed).unwrap();
+    assert!(text.contains("/run/netns/sb1"), "{text}");
+    let rewritten = text.replace("/run/netns/sb1", "/run/netns/sb9");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&committed)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, rewritten.as_bytes()))
+        .unwrap();
+    let (r, ran) = recorded_del(&h, &pins);
+    assert!(
+        !ran && r.is_err(),
+        "R9-4 DEFECT: the CNI record was rewritten in place after the plan and the DEL still \
+         ran (callback ran: {ran}): {r:?}"
+    );
+    let results = exec::execute(
+        &h,
+        &pins,
+        &Layout::default(),
+        &steps,
+        &mut Vec::<u8>::new(),
+        true,
+    );
+    assert!(
+        results.first().is_some_and(|r| r
+            .as_ref()
+            .is_err_and(|e| e.contains("rewritten CNI record"))),
+        "{results:?}"
+    );
+    assert!(
+        results
+            .get(1)
+            .is_some_and(|r| r.as_ref().is_err_and(|e| e.starts_with("skipped:"))),
+        "the link deletion ran: {results:?}"
+    );
+}
