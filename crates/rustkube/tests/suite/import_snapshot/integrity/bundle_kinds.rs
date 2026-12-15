@@ -338,6 +338,12 @@ fn api_services_and_their_list_are_resources_of_the_bundle() {
         if v["resources"]["apiservices.apiregistration.k8s.io"] != 2 {
             fails.push(format!("{label}: the two remote ones imported: {v}"));
         }
+        // MIGRATE-METRICS-APISERVICE: both are insecureSkipTLSVerify without a
+        // caBundle: each gets its import record.
+        let recorded = json!(["v1beta1.custom.metrics.k8s.io", "v1beta1.metrics.k8s.io"]);
+        if v["imported_insecure_api_services"] != recorded {
+            fails.push(format!("{label}: both recorded: {v}"));
+        }
         let local_skipped = v["skipped_keys"]
             .as_array()
             .map(Vec::as_slice)
@@ -346,6 +352,27 @@ fn api_services_and_their_list_are_resources_of_the_bundle() {
             .any(|k| k["key"].as_str() == Some(key("v1.apps").as_str()));
         if !local_skipped {
             fails.push(format!("{label}: the local one skipped: {v}"));
+        }
+    }
+    // The checkpoint holds each one's record (name and imported uid), next to
+    // the registration itself.
+    let (_, m) = entries(&open_imported(&root.join("dd-plain")));
+    for (name, rv) in [
+        ("v1beta1.custom.metrics.k8s.io", "31"),
+        ("v1beta1.metrics.k8s.io", "30"),
+    ] {
+        let rec = format!(
+            "{}{name}",
+            rk_apiserver::aggregation::imported_trust::IMPORTED_INSECURE_PREFIX
+        );
+        let got = m.get(&rec).map(|e| {
+            rk_apiserver::aggregation::imported_trust::ImportedInsecureApiService::parse(
+                &e.key, &e.value,
+            )
+        });
+        let uid = format!("c2000000-0000-4000-8000-0000000000{rv}");
+        if !matches!(&got, Some(Ok(r)) if r.uid == uid) || !m.contains_key(&key(name)) {
+            fails.push(format!("plain: record of {name} with uid {uid}: {got:?}"));
         }
     }
     // Only the local registration: it is skipped and the import succeeds.

@@ -741,6 +741,22 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
             i64::try_from(r.import_baseline_records).unwrap_or(i64::MAX),
         )
         .raw(
+            "imported_insecure_api_services",
+            &json::array(
+                r.imported_insecure_api_services
+                    .iter()
+                    .map(|n| json::string(n)),
+            ),
+        )
+        .str(
+            "imported_insecure_api_service_remedy",
+            rk_apiserver::aggregation::imported_trust::REMEDY,
+        )
+        .raw(
+            "dropped_source_trust_keys",
+            &json::array(r.dropped_source_trust_keys.iter().map(|n| json::string(n))),
+        )
+        .raw(
             "reissued_legacy_sa_tokens",
             &json::array(r.reissued_legacy_sa_tokens.iter().map(|n| json::string(n))),
         )
@@ -914,6 +930,23 @@ fn print_outcome(
         }
     }
     write_helm_charts(out, &r.helm_charts)?;
+    for a in &r.imported_insecure_api_services {
+        writeln!(
+            out,
+            "  APIService {a}: insecureSkipTLSVerify without caBundle; recorded so the aggregator \
+             still dials it (this object only): {}",
+            rk_apiserver::aggregation::imported_trust::REMEDY
+        )?;
+    }
+    if !r.dropped_source_trust_keys.is_empty() {
+        writeln!(
+            out,
+            "  kube-system/extension-apiserver-authentication: the source API server's trust ({}) \
+             is not imported; RustKube publishes its own (the rollback export restores the \
+             source's)",
+            r.dropped_source_trust_keys.join(", ")
+        )?;
+    }
     for pv in &r.restored_exported_pvs {
         writeln!(
             out,
