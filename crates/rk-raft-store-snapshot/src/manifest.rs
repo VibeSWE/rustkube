@@ -43,6 +43,11 @@ use crate::error::{ErrorKind, Result, err, io_err};
 pub const MANIFEST_FILE: &str = "rk-cluster.manifest";
 /// Manifest format version.
 pub const MANIFEST_FORMAT: u32 = 2;
+/// RC16FA-02: the marker `rustkube migrate import-snapshot` keeps in a data dir while it
+/// publishes the imported [`MANIFEST_FILE`] and store (two renames, the manifest first).
+/// Every server mode and both snapshot save modes refuse a data dir carrying it, so an
+/// interrupted publication is never started, opened or exported without its guard.
+pub const IMPORT_PENDING_FILE: &str = "rk-import.pending";
 /// Largest voter set a restore accepts.
 pub const MAX_VOTERS: usize = 9;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;

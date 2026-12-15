@@ -61,8 +61,21 @@
 //!   and restart records one Event per policy instance and generation; a
 //!   recreated policy (new UID) or a new generation gets its own. Once the
 //!   Event expires (the server's Event TTL), a later attempt records it
-//!   again, as upstream's recorder would. A failed Event create is retried
-//!   on its own (a few attempts) and does not repeat the status writes.
+//!   again, as upstream's recorder would.
+//! * **Delivery.** The Event is delivered off the status queue: the
+//!   reconcile hands it to a delivery task and finishes, so a failing
+//!   Event create never fails the reconcile, never repeats the status
+//!   writes and never holds the worker. A delivery retries a failed create
+//!   up to [`EVENT_ATTEMPTS`] times with doubling backoff (from
+//!   [`EVENT_RETRY_BASE`], about 6 s in all); when the attempts run out the
+//!   Event is dropped, best effort as upstream's recorder drops an Event
+//!   past its retry limit, and the policy is not requeued for it: a later
+//!   reconcile of the same unobserved generation (an edit, a relist, a new
+//!   term) reports it again. At most [`MAX_EVENT_DELIVERIES`] deliveries run
+//!   at once, one per Event name (a report whose Event is already being
+//!   delivered, or past the bound, is dropped the same way). A delivery
+//!   uses the controller's fenced write sink, so one outliving its lease
+//!   term is refused and dropped while the new term reports for itself.
 //!
 //! # Worker use
 //!
@@ -72,7 +85,8 @@
 //! manager's `--concurrent-syncs`
 //! ([`ValidatingAdmissionPolicyStatusController::into_controller`]), so at most one check
 //! holds a blocking thread and its schema and diagnostic allocations, and
-//! no async worker thread that other controllers' reconciles run on.
+//! no async worker thread that other controllers' reconciles run on. Event
+//! deliveries run beside it (see **Delivery** above), never in it.
 //!
 //! # Differences from upstream
 //!
@@ -85,11 +99,14 @@
 //!   conflict retries from the refreshed cache. The stored status is the
 //!   same.
 
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use rk_api_admissionregistration::{
     ExpressionWarning, TypeChecking, ValidatingAdmissionPolicy, ValidatingAdmissionPolicyStatus,
 };
 use rk_api_core::{Event, EventSource};
-use rk_client_api::{CreateOptions, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, RequestContext, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -140,6 +157,73 @@ pub const STATUS_TOO_LARGE_REASON: &str = "StatusTooLarge";
 /// Namespace of the controller's Events about (cluster-scoped) policies,
 /// as upstream's recorder places them.
 pub const EVENT_NAMESPACE: &str = "default";
+
+/// Create attempts of one [`STATUS_TOO_LARGE_REASON`] Event delivery
+/// before it is dropped ([module docs](self#stored-size)).
+pub const EVENT_ATTEMPTS: u32 = 6;
+
+/// The wait before an Event delivery's second attempt; each later wait
+/// doubles it (200 ms to 3.2 s, about 6 s over [`EVENT_ATTEMPTS`]).
+pub const EVENT_RETRY_BASE: core::time::Duration = core::time::Duration::from_millis(200);
+
+/// Event deliveries in flight at once ([module docs](self#stored-size)).
+pub const MAX_EVENT_DELIVERIES: usize = 16;
+
+/// How an Event delivery ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delivery {
+    /// The create succeeded.
+    Created,
+    /// The Event already existed: an earlier attempt (any term) delivered it.
+    AlreadyExisted,
+    /// Every attempt failed; the Event was dropped.
+    Dropped,
+}
+
+/// Creates `ev` through `sink`, retrying a failure up to [`EVENT_ATTEMPTS`]
+/// times with doubling waits from `retry`.
+pub async fn deliver_event<S: WriteSink>(
+    sink: &S,
+    request: &RequestContext,
+    ev: &Kube<Event>,
+    retry: core::time::Duration,
+) -> Delivery {
+    let mut wait = retry;
+    for attempt in 0..EVENT_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(wait).await;
+            wait = wait.saturating_mul(2);
+        }
+        match sink
+            .create_typed(request, ev, &CreateOptions::default())
+            .await
+        {
+            Ok(_) => return Delivery::Created,
+            Err(e) if crate::util::is_already_exists(&e) => return Delivery::AlreadyExisted,
+            Err(_) => {}
+        }
+    }
+    Delivery::Dropped
+}
+
+/// Names of the Events being delivered, at most [`MAX_EVENT_DELIVERIES`].
+type InFlight = Arc<Mutex<BTreeSet<String>>>;
+
+/// Releases a delivery's [`InFlight`] slot when the delivery ends (or its
+/// task is cancelled).
+struct DeliverySlot {
+    in_flight: InFlight,
+    name: String,
+}
+
+impl Drop for DeliverySlot {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.name);
+    }
+}
 
 /// The deterministic name of the [`STATUS_TOO_LARGE_REASON`] Event for
 /// generation `generation` of the policy named `name` with UID `uid`:
@@ -287,6 +371,8 @@ pub struct ValidatingAdmissionPolicyStatusController<C, S> {
     ctx: ControllerContext<C, S>,
     policies: Lister<PolicyObj>,
     schema: Option<PolicySchemaSource>,
+    in_flight: InFlight,
+    event_retry: core::time::Duration,
 }
 impl<C, S> core::fmt::Debug for ValidatingAdmissionPolicyStatusController<C, S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -312,6 +398,8 @@ where
             ctx,
             policies: policies.lister(),
             schema,
+            in_flight: InFlight::default(),
+            event_retry: EVENT_RETRY_BASE,
         }
     }
 
@@ -382,67 +470,73 @@ where
         }
         // Every candidate was refused as too large. For an outstanding
         // generation the last one was `observedGeneration` alone, so the
-        // generation could not be observed: report it. At an observed
-        // generation (a missing result) the generation is written: silent.
+        // generation could not be observed: report it (delivered off this
+        // queue). At an observed generation (a missing result) the
+        // generation is written: silent.
         let policy = &cached.0;
         if policy.metadata.generation > policy.status.observed_generation {
-            self.report_too_large(policy).await?;
+            self.report_too_large(policy);
         }
         Ok(ReconcileAction::Done)
     }
 
-    /// Creates the [`STATUS_TOO_LARGE_REASON`] Event for `policy`'s
-    /// generation under its deterministic name ([`too_large_event_name`]);
-    /// `AlreadyExists` means an earlier attempt (any term) delivered it.
-    async fn report_too_large(
-        &self,
-        policy: &ValidatingAdmissionPolicy,
-    ) -> Result<(), ControllerError> {
-        let meta = &policy.metadata;
-        let now = crate::util::now_time(&self.ctx.clock);
-        let mut ev = Event::default();
-        ev.metadata.name = too_large_event_name(&meta.name, &meta.uid, meta.generation);
-        ev.metadata.namespace = EVENT_NAMESPACE.to_owned();
-        ev.involved_object = crate::util::object_ref(policy);
-        ev.reason = STATUS_TOO_LARGE_REASON.to_owned();
-        ev.message = format!(
-            "status of generation {} cannot be stored: the policy is too close to the \
-             {MAX_OBJECT_BYTES}-byte object limit for observedGeneration to be written",
-            meta.generation
-        );
-        ev.source = EventSource {
-            component: CONTROLLER_NAME.to_owned(),
-            host: String::new(),
-        };
-        ev.first_timestamp = now;
-        ev.last_timestamp = now;
-        ev.count = 1;
-        ev.type_ = "Warning".to_owned();
-        ev.reporting_component = CONTROLLER_NAME.to_owned();
-        let ev = Kube::new(ev);
-        let mut attempt = 0u32;
-        loop {
-            let created = self
-                .ctx
-                .sink
-                .create_typed(&self.ctx.request, &ev, &CreateOptions::default())
-                .await;
-            match created {
-                Ok(_) => return Ok(()),
-                Err(e) if crate::util::is_already_exists(&e) => return Ok(()),
-                Err(e) if attempt >= 2 => {
-                    return Err(ControllerError::reconcile(format!(
-                        "record {STATUS_TOO_LARGE_REASON} event for validatingadmissionpolicy {}: {e}",
-                        meta.name
-                    )));
-                }
-                Err(_) => {
-                    attempt += 1;
-                    tokio::time::sleep(core::time::Duration::from_millis(200 << attempt)).await;
-                }
+    /// Hands the [`STATUS_TOO_LARGE_REASON`] Event for `policy`'s
+    /// generation, under its deterministic name ([`too_large_event_name`]),
+    /// to a delivery task ([`deliver_event`]) and returns: unless that Event
+    /// is already being delivered or [`MAX_EVENT_DELIVERIES`] are in flight
+    /// (then it is dropped; [module docs](self#stored-size)).
+    fn report_too_large(&self, policy: &ValidatingAdmissionPolicy) {
+        let ev = too_large_event(policy, crate::util::now_time(&self.ctx.clock));
+        let name = ev.metadata.name.clone();
+        {
+            let mut in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if in_flight.contains(&name) || in_flight.len() >= MAX_EVENT_DELIVERIES {
+                return;
             }
+            in_flight.insert(name.clone());
         }
+        let slot = DeliverySlot {
+            in_flight: Arc::clone(&self.in_flight),
+            name,
+        };
+        let sink = self.ctx.sink.clone();
+        let request = self.ctx.request.clone();
+        let retry = self.event_retry;
+        // Detached: the delivery ends on its own (bounded attempts).
+        let _detached = tokio::spawn(async move {
+            let _slot = slot;
+            deliver_event(&sink, &request, &Kube::new(ev), retry).await
+        });
     }
+}
+
+/// The [`STATUS_TOO_LARGE_REASON`] `Warning` Event for `policy`'s
+/// generation, stamped `now`.
+fn too_large_event(policy: &ValidatingAdmissionPolicy, now: rk_api_meta::Time) -> Event {
+    let meta = &policy.metadata;
+    let mut ev = Event::default();
+    ev.metadata.name = too_large_event_name(&meta.name, &meta.uid, meta.generation);
+    ev.metadata.namespace = EVENT_NAMESPACE.to_owned();
+    ev.involved_object = crate::util::object_ref(policy);
+    ev.reason = STATUS_TOO_LARGE_REASON.to_owned();
+    ev.message = format!(
+        "status of generation {} cannot be stored: the policy is too close to the \
+         {MAX_OBJECT_BYTES}-byte object limit for observedGeneration to be written",
+        meta.generation
+    );
+    ev.source = EventSource {
+        component: CONTROLLER_NAME.to_owned(),
+        host: String::new(),
+    };
+    ev.first_timestamp = now;
+    ev.last_timestamp = now;
+    ev.count = 1;
+    ev.type_ = "Warning".to_owned();
+    ev.reporting_component = CONTROLLER_NAME.to_owned();
+    ev
 }
 
 impl<C, S> Reconciler<ObjectKey> for ValidatingAdmissionPolicyStatusController<C, S>
@@ -804,5 +898,268 @@ mod tests {
             None,
             "nothing left to clear"
         );
+    }
+
+    /// RC16FB-03-J: Event delivery runs off the status queue.
+    mod delivery {
+        use std::time::{Duration, Instant};
+
+        use rk_api_meta::Status;
+        use rk_client_api::mock::{MockClient, MockWatchStream};
+        use rk_client_api::{
+            ClientError, CollectionRef, ContentFormat, DeleteOptions, DeleteResult, EncodedBody,
+            ObjectRef, PatchBody, PatchOptions, RawObject, ResourceObject, Subresource,
+        };
+        use rk_controller_runtime::RuntimeClock;
+        use rk_informer::{FactoryHandle, SharedInformerFactory};
+
+        use super::*;
+
+        /// What the [`ScriptedSink`] saw.
+        #[derive(Default)]
+        struct Seen {
+            /// Status `PUT`s: the policy name and the Event creates made
+            /// before it.
+            status_puts: Vec<(String, usize)>,
+            /// Names of the Events whose create was attempted, in order.
+            creates: Vec<String>,
+        }
+
+        /// Refuses (`413`) every status write of the policies in `too_large`,
+        /// fails the first `failing_creates` Event creates (`500`), and
+        /// accepts everything else.
+        #[derive(Clone)]
+        struct ScriptedSink {
+            too_large: &'static [&'static str],
+            failing_creates: usize,
+            seen: Arc<Mutex<Seen>>,
+        }
+
+        impl ScriptedSink {
+            fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+                self.seen.lock().unwrap()
+            }
+        }
+
+        fn refused(code: i32, reason: &str) -> ControllerError {
+            ControllerError::from(ClientError::from_status(Status {
+                code,
+                reason: reason.to_owned(),
+                ..Status::default()
+            }))
+        }
+
+        impl WriteSink for ScriptedSink {
+            fn create(
+                &self,
+                _ctx: &RequestContext,
+                _collection: &CollectionRef,
+                body: EncodedBody,
+                _opts: &CreateOptions,
+            ) -> impl Future<Output = Result<RawObject, ControllerError>> + Send {
+                let name = Kube::<Event>::decode(&body).map(|e| e.0.metadata.name);
+                let mut seen = self.seen();
+                seen.creates.push(name.unwrap_or_default());
+                let out = if seen.creates.len() <= self.failing_creates {
+                    Err(refused(500, "InternalError"))
+                } else {
+                    Ok(RawObject::from_body(body))
+                };
+                core::future::ready(out)
+            }
+
+            fn update_subresource(
+                &self,
+                _ctx: &RequestContext,
+                target: &ObjectRef,
+                _subresource: &Subresource,
+                body: EncodedBody,
+                _opts: &UpdateOptions,
+            ) -> impl Future<Output = Result<RawObject, ControllerError>> + Send {
+                let mut seen = self.seen();
+                let creates = seen.creates.len();
+                seen.status_puts.push((target.name.clone(), creates));
+                let out = if self.too_large.contains(&target.name.as_str()) {
+                    Err(refused(413, "RequestEntityTooLarge"))
+                } else {
+                    Ok(RawObject::from_body(body))
+                };
+                core::future::ready(out)
+            }
+
+            fn update(
+                &self,
+                _ctx: &RequestContext,
+                _target: &ObjectRef,
+                _body: EncodedBody,
+                _opts: &UpdateOptions,
+            ) -> impl Future<Output = Result<RawObject, ControllerError>> + Send {
+                core::future::ready(Err(refused(405, "MethodNotAllowed")))
+            }
+
+            fn patch(
+                &self,
+                _ctx: &RequestContext,
+                _target: &ObjectRef,
+                _patch: PatchBody,
+                _opts: &PatchOptions,
+            ) -> impl Future<Output = Result<RawObject, ControllerError>> + Send {
+                core::future::ready(Err(refused(405, "MethodNotAllowed")))
+            }
+
+            fn delete(
+                &self,
+                _ctx: &RequestContext,
+                _target: &ObjectRef,
+                _opts: &DeleteOptions,
+            ) -> impl Future<Output = Result<DeleteResult<RawObject>, ControllerError>> + Send
+            {
+                core::future::ready(Err(refused(405, "MethodNotAllowed")))
+            }
+
+            fn create_subresource(
+                &self,
+                _ctx: &RequestContext,
+                _target: &ObjectRef,
+                _subresource: &Subresource,
+                _body: EncodedBody,
+                _opts: &CreateOptions,
+            ) -> impl Future<Output = Result<RawObject, ControllerError>> + Send {
+                core::future::ready(Err(refused(405, "MethodNotAllowed")))
+            }
+
+            fn patch_subresource(
+                &self,
+                _ctx: &RequestContext,
+                _target: &ObjectRef,
+                _subresource: &Subresource,
+                _patch: PatchBody,
+                _opts: &PatchOptions,
+            ) -> impl Future<Output = Result<RawObject, ControllerError>> + Send {
+                core::future::ready(Err(refused(405, "MethodNotAllowed")))
+            }
+        }
+
+        /// A controller (no schema source, 50 ms retry base) over cached
+        /// policies `big` and `small`, both at generation 2 observed 1,
+        /// writing through `sink`.
+        async fn rig(
+            sink: &ScriptedSink,
+        ) -> (
+            ValidatingAdmissionPolicyStatusController<MockClient, ScriptedSink>,
+            FactoryHandle,
+        ) {
+            let mock = MockClient::new();
+            for name in ["big", "small"] {
+                let mut p = policy(2, 1);
+                p.metadata.name = name.to_owned();
+                p.metadata.uid = format!("uid-{name}");
+                p.metadata.resource_version = "5".to_owned();
+                let raw =
+                    RawObject::from_body(Kube::new(p).encode(ContentFormat::Protobuf).unwrap())
+                        .with_resource_version("5");
+                mock.seed_object(&ObjectRef::cluster(PolicyObj::gvr(), name), raw)
+                    .unwrap();
+            }
+            let (_watch, stream) = MockWatchStream::pair();
+            mock.enqueue_watch(stream);
+            let factory = SharedInformerFactory::new(mock.clone());
+            let informer = factory.informer::<PolicyObj>().unwrap();
+            let handle = factory.start().unwrap();
+            handle.wait_for_cache_sync().await.unwrap();
+            let ctx = ControllerContext::new(
+                mock,
+                sink.clone(),
+                RequestContext::default(),
+                RuntimeClock::System,
+            );
+            let mut ctrl = ValidatingAdmissionPolicyStatusController::new(ctx, &informer, None);
+            ctrl.event_retry = Duration::from_millis(50);
+            (ctrl, handle)
+        }
+
+        /// Waits until no Event delivery is in flight.
+        async fn deliveries_end<C, S>(ctrl: &ValidatingAdmissionPolicyStatusController<C, S>) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ctrl.in_flight.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "Event delivery still in flight");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        fn puts_of(seen: &Seen, name: &str) -> usize {
+            seen.status_puts.iter().filter(|(n, _)| n == name).count()
+        }
+
+        /// Three refused Event creates, then a successful one: the reconcile
+        /// finishes at once, its refused status write is not repeated, an
+        /// unrelated policy is written while the Event is still being
+        /// retried, and the Event is created on the fourth attempt under
+        /// its deterministic name.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn rc17_fb03j_event_retries_stay_off_the_status_queue() {
+            let sink = ScriptedSink {
+                too_large: &["big"],
+                failing_creates: 3,
+                seen: Arc::default(),
+            };
+            let (ctrl, _informers) = rig(&sink).await;
+            assert!(matches!(ctrl.sync("big").await, Ok(ReconcileAction::Done)));
+            assert!(matches!(
+                ctrl.sync("small").await,
+                Ok(ReconcileAction::Done)
+            ));
+            {
+                let seen = sink.seen();
+                let small = seen.status_puts.iter().find(|(n, _)| n == "small");
+                assert!(
+                    small.is_some_and(|&(_, creates)| creates < 4),
+                    "the unrelated policy waited for the Event: {:?}",
+                    seen.status_puts
+                );
+            }
+            deliveries_end(&ctrl).await;
+            let seen = sink.seen();
+            let name = too_large_event_name("big", "uid-big", 2);
+            assert_eq!(
+                seen.creates,
+                vec![name; 4],
+                "three refused creates, then one"
+            );
+            assert_eq!(
+                puts_of(&seen, "big"),
+                1,
+                "the refused status write is not repeated"
+            );
+            assert_eq!(puts_of(&seen, "small"), 1);
+        }
+
+        /// Every Event create refused: the delivery gives up after
+        /// [`EVENT_ATTEMPTS`] and drops the Event, a report of an Event
+        /// already being delivered starts no second delivery, and a later
+        /// reconcile reports it again.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn rc17_fb03j_exhausted_event_delivery_is_dropped() {
+            let sink = ScriptedSink {
+                too_large: &["big"],
+                failing_creates: usize::MAX,
+                seen: Arc::default(),
+            };
+            let (ctrl, _informers) = rig(&sink).await;
+            let attempts = usize::try_from(EVENT_ATTEMPTS).unwrap();
+            assert!(matches!(ctrl.sync("big").await, Ok(ReconcileAction::Done)));
+            assert!(matches!(ctrl.sync("big").await, Ok(ReconcileAction::Done)));
+            deliveries_end(&ctrl).await;
+            {
+                let seen = sink.seen();
+                assert_eq!(seen.creates.len(), attempts, "one delivery, then dropped");
+                assert_eq!(puts_of(&seen, "big"), 2, "one write per reconcile");
+            }
+            assert!(matches!(ctrl.sync("big").await, Ok(ReconcileAction::Done)));
+            deliveries_end(&ctrl).await;
+            let seen = sink.seen();
+            assert_eq!(seen.creates.len(), 2 * attempts, "reported again");
+            assert_eq!(puts_of(&seen, "big"), 3);
+        }
     }
 }
