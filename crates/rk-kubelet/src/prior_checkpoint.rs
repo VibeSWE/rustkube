@@ -39,8 +39,10 @@
 //!   → directory `fsync`): a crash leaves the old or the new file, never a
 //!   mix. A failed write changes nothing, in memory or on disk.
 //! * **When re-read:** at kubelet start ([`PriorCheckpoint::new`]); a pod
-//!   worker takes its entry when it starts. Precedence: this checkpoint,
-//!   then the runtime's own records, then the published status.
+//!   worker takes its entry when it starts. Evidence (F-340 r5): this
+//!   checkpoint and the runtime's own records only; the published status
+//!   is a rendering input, and seeds held entries only for a pod with no
+//!   journal (`PodWorker::seed_uninitialized`).
 //! * **When released:** once the pod is gone ([`PriorCheckpoint::release`]:
 //!   every section, next to the other per-pod checkpoints); the history
 //!   shrinks as the runtime holds older incarnations of its own again.
@@ -54,8 +56,9 @@
 //!   directory `fsync`), and no history is written until, once the pod
 //!   informer synced, every pod bound to the node is durably recorded as
 //!   uncertain in [`RECOVERY_FILE`] ([`PriorCheckpoint::complete_recovery`]).
-//!   An uncertain pod runs nothing that is not `restartPolicy: Always` again
-//!   on published status alone, until its decisions are durably resolved
+//!   An uncertain pod is seeded like a pod with no journal (its one-shot
+//!   work held, never run again on the published status), until its
+//!   decisions are durably resolved
 //!   ([`PriorCheckpoint::resolve_uncertain`]); the marker survives every
 //!   rewrite and restart until then.
 //! * **Unreadable file** (an I/O error such as `EIO` or `EMFILE`): never
@@ -1111,8 +1114,8 @@ mod tests {
             started_ns: 4,
             exit: None,
         };
-        let b = Entry::first("b", Kind::Init, &o, true);
-        let a = Entry::first("a", Kind::App, &o, false);
+        let b = Entry::held_seed("b", Kind::Init, &o);
+        let a = Entry::first("a", Kind::App, &o);
         c.record_journal("u1", &[b.clone(), a.clone()]).unwrap();
         c.record_section("u1", 'o', &lines(&["theirs"])).unwrap();
         let again = PriorCheckpoint::new(store);
@@ -1157,7 +1160,7 @@ mod tests {
                     id: format!("k{i}-0"),
                     ..Observed::default()
                 };
-                Entry::first(&format!("init-{i}"), Kind::Init, &o, false)
+                Entry::first(&format!("init-{i}"), Kind::Init, &o)
             })
             .collect();
         c.record_journal("u", &many)
@@ -1308,7 +1311,7 @@ mod tests {
                     id: format!("k{i}-0"),
                     ..Observed::default()
                 };
-                Entry::first(&format!("c{i}"), Kind::App, &o, false)
+                Entry::first(&format!("c{i}"), Kind::App, &o)
             })
             .collect();
         let uid = |p: usize| format!("{p:08x}-0000-4000-8000-000000000000");
@@ -1358,7 +1361,7 @@ mod tests {
             id: "k-0".to_owned(),
             ..Observed::default()
         };
-        c.record_journal(uid, &[Entry::first("a", Kind::App, &o, false)])
+        c.record_journal(uid, &[Entry::first("a", Kind::App, &o)])
             .expect("a history row is never charged");
         let left = MAX_FILE - used;
         let over = vec!["y".repeat(left.saturating_sub(40) + 1)];
