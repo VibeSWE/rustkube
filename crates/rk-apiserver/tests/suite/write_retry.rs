@@ -39,10 +39,12 @@
 use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rk_apiserver::ApiPipeline;
+use rk_apiserver::RestRequest;
+use rk_client_api::Identity;
 use rk_mvcc_cacher::MvccCacher;
 use rk_store_api::{
     BatchTxnRequest, BatchTxnResponse, ExpectRev, KvEntry, KvStore, ListPage, Revision, StoreError,
@@ -50,6 +52,7 @@ use rk_store_api::{
 };
 use rk_wire::Method;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::common::{call_raw, json_of};
 use crate::crd::{CRDS, crd, widget};
@@ -79,6 +82,21 @@ struct RivalStore {
     slow: Mutex<Option<(Vec<u8>, Duration)>>,
     /// Becomes [`Self::slow`] once a rival write lands.
     slow_after_race: Mutex<Option<(Vec<u8>, Duration)>>,
+    /// `(key prefix, release)` of the next read to hold until released.
+    gate: Mutex<Option<(Vec<u8>, Arc<Notify>)>>,
+    /// Becomes [`Self::gate`] once its trigger committed.
+    gate_after: Mutex<Option<GateAfter>>,
+    /// Reads held by a gate so far.
+    held: AtomicUsize,
+}
+
+/// A read gate armed by a commit ([`RivalStore::gate_after_race`],
+/// [`RivalStore::gate_after_write`]).
+struct GateAfter {
+    /// The write that arms it (`None`: the next rival write).
+    write: Option<Vec<u8>>,
+    read: Vec<u8>,
+    release: Arc<Notify>,
 }
 
 impl RivalStore {
@@ -91,6 +109,60 @@ impl RivalStore {
             cas_writes: AtomicUsize::new(0),
             slow: Mutex::new(None),
             slow_after_race: Mutex::new(None),
+            gate: Mutex::new(None),
+            gate_after: Mutex::new(None),
+            held: AtomicUsize::new(0),
+        }
+    }
+
+    /// The next `get` / `list_page` of `read` after the next rival write
+    /// waits until released (an asynchronous storage stall).
+    fn gate_after_race(&self, read: &str) -> Arc<Notify> {
+        self.arm_gate(None, read)
+    }
+
+    /// The next `get` / `list_page` of `read` after a commit writing
+    /// `write` waits until released.
+    fn gate_after_write(&self, write: &str, read: &str) -> Arc<Notify> {
+        self.arm_gate(Some(write.as_bytes().to_vec()), read)
+    }
+
+    fn arm_gate(&self, write: Option<Vec<u8>>, read: &str) -> Arc<Notify> {
+        let release = Arc::new(Notify::new());
+        *self.gate_after.lock().unwrap() = Some(GateAfter {
+            write,
+            read: read.as_bytes().to_vec(),
+            release: Arc::clone(&release),
+        });
+        self.held.store(0, Ordering::SeqCst);
+        release
+    }
+
+    /// Installs the armed gate when `wrote` (`None`: a rival write)
+    /// triggers it.
+    fn trigger_gate(&self, wrote: Option<&[u8]>) {
+        let mut armed = self.gate_after.lock().unwrap();
+        let hit = armed.as_ref().is_some_and(|g| match (&g.write, wrote) {
+            (None, None) => true,
+            (Some(w), Some(k)) => k == w.as_slice(),
+            _ => false,
+        });
+        if let Some(g) = armed.take_if(|_| hit) {
+            *self.gate.lock().unwrap() = Some((g.read, g.release));
+        }
+    }
+
+    async fn maybe_gate(&self, key: &[u8]) {
+        let release = {
+            let mut gate = self.gate.lock().unwrap();
+            match gate.as_ref() {
+                Some((p, _)) if key.starts_with(p) => gate.take().map(|(_, r)| r),
+                _ => None,
+            }
+        };
+        if let Some(release) = release {
+            self.held.fetch_add(1, Ordering::SeqCst);
+            release.notified().await;
         }
     }
 
@@ -169,6 +241,7 @@ impl RivalStore {
         if let Some(next) = self.slow_after_race.lock().unwrap().take() {
             *self.slow.lock().unwrap() = Some(next);
         }
+        self.trigger_gate(None);
     }
 }
 
@@ -193,6 +266,7 @@ impl KvStore for RivalStore {
         at: Option<Revision>,
     ) -> Result<(Option<KvEntry>, Revision), StoreError> {
         self.maybe_slow(key);
+        self.maybe_gate(key).await;
         self.inner.get(key, at).await
     }
 
@@ -204,12 +278,18 @@ impl KvStore for RivalStore {
         at: Option<Revision>,
     ) -> Result<ListPage, StoreError> {
         self.maybe_slow(prefix);
+        self.maybe_gate(prefix).await;
         self.inner.list_page(prefix, start_after, limit, at).await
     }
 
     async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
         self.before_write(&req.key, req.expect).await;
-        self.inner.txn(req).await
+        let key = req.key.clone();
+        let out = self.inner.txn(req).await;
+        if matches!(out, Ok(TxnOutcome::Committed { .. })) {
+            self.trigger_gate(Some(&key));
+        }
+        out
     }
 
     async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
@@ -217,7 +297,14 @@ impl KvStore for RivalStore {
         if let Some(op) = req.ops.iter().find(|o| *o.key == *watched) {
             self.before_write(&op.key, op.expect).await;
         }
-        self.inner.batch_txn(req).await
+        let keys: Vec<_> = req.ops.iter().map(|o| o.key.clone()).collect();
+        let out = self.inner.batch_txn(req).await;
+        if out.is_ok() {
+            for k in &keys {
+                self.trigger_gate(Some(k));
+            }
+        }
+        out
     }
 
     fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
@@ -647,4 +734,157 @@ fn a_malformed_timeout_is_a_bad_request() {
     }
     let (c, o) = send(&api, Method::Get, &format!("{CMS}/hot"), &Value::Null, "");
     assert_eq!(c, 200, "kept: {o}");
+}
+
+/// One request as `system:admin`, awaited on the test's runtime (the
+/// request deadline then runs on a real timer).
+async fn send_async(api: &Api, method: Method, target: &str, body: &Value) -> (u16, Value) {
+    let raw = if body.is_null() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).unwrap()
+    };
+    let id = Identity::new("system:admin").with_group("system:masters");
+    let reply = api
+        .handle(&RestRequest {
+            method,
+            target,
+            accept: JSON,
+            content_type: JSON,
+            body: &raw,
+            identity: &id,
+            user_agent: "",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        })
+        .await;
+    json_of(reply)
+}
+
+/// How long a gate stays closed: well past a `timeout=100ms` deadline.
+const GATED: Duration = Duration::from_secs(1);
+
+/// `send_async`, answered within `within` or reported as still pending.
+async fn answered_within(
+    api: &Api,
+    method: Method,
+    target: &str,
+    body: &Value,
+    within: Duration,
+) -> ((u16, Value), Duration) {
+    let started = Instant::now();
+    let out = tokio::time::timeout(within, send_async(api, method, target, body))
+        .await
+        .unwrap_or_else(|_| panic!("{method:?} {target}: still pending after {within:?}"));
+    (out, started.elapsed())
+}
+
+/// R9-03: a write that settled — an eviction's condition write that lost
+/// its race — leaves nothing in flight, so the retry stalled on its Pod
+/// read is answered `504` AT the deadline (upstream
+/// `server/filters/timeout.go:96-147`, `finisher.go:124-146`), and it
+/// changes nothing once the read is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_stalled_after_a_lost_race_answers_at_the_deadline() {
+    let api = ApiPipeline::new(RivalStore::new());
+    let pods = "/api/v1/namespaces/default/pods";
+    let pod = json!({"apiVersion": "v1", "kind": "Pod",
+                     "metadata": {"name": "p", "namespace": "default"},
+                     "spec": {"containers": [{"name": "c", "image": "busybox"}]}});
+    let (c, o) = send_async(&api, Method::Post, pods, &pod).await;
+    assert_eq!(c, 201, "{o}");
+    let key = "/registry/pods/default/p";
+    let release = api.store().gate_after_race(key);
+    api.store().arm(key, 1);
+    let evict = format!("{pods}/p/eviction?timeout=100ms");
+    let ((c, o), took) = answered_within(
+        &api,
+        Method::Post,
+        &evict,
+        &eviction("p"),
+        Duration::from_millis(500),
+    )
+    .await;
+    let (rivals, _) = api.store().counts();
+    api.store().arm("", 0);
+    assert_eq!(rivals, 1, "the condition write lost a race: {o}");
+    assert_eq!(
+        api.store().held.load(Ordering::SeqCst),
+        1,
+        "the retry's read was held"
+    );
+    assert_eq!((c, o["reason"].as_str()), (504, Some("Timeout")), "{o}");
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    let (_, before) = send_async(&api, Method::Get, &format!("{pods}/p"), &Value::Null).await;
+    tokio::time::sleep(GATED).await;
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (c, after) = send_async(&api, Method::Get, &format!("{pods}/p"), &Value::Null).await;
+    assert_eq!(c, 200, "{after}");
+    assert_eq!(
+        after["metadata"]["resourceVersion"], before["metadata"]["resourceVersion"],
+        "no change after the release: {after}"
+    );
+    assert!(after["status"]["conditions"].is_null(), "{after}");
+}
+
+/// R9-03: a collection DELETE whose second item's read stalls after the
+/// first item's deletion settled answers `504` at the deadline; the second
+/// item stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_collection_stalled_on_its_second_item_answers_at_the_deadline() {
+    let api = ApiPipeline::new(RivalStore::new());
+    for name in ["a", "b"] {
+        let body = json!({"apiVersion": "v1", "kind": "ConfigMap",
+                          "metadata": {"name": name, "namespace": "default",
+                                       "labels": {"sel": "x"}}});
+        let (c, o) = send_async(&api, Method::Post, CMS, &body).await;
+        assert_eq!(c, 201, "{o}");
+    }
+    let release = api.store().gate_after_write(
+        "/registry/configmaps/default/a",
+        "/registry/configmaps/default/b",
+    );
+    let target = format!("{CMS}?timeout=100ms&labelSelector=sel%3Dx");
+    let ((c, o), took) = answered_within(
+        &api,
+        Method::Delete,
+        &target,
+        &Value::Null,
+        Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(
+        api.store().held.load(Ordering::SeqCst),
+        1,
+        "item b's read was held"
+    );
+    assert_eq!((c, o["reason"].as_str()), (504, Some("Timeout")), "{o}");
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    tokio::time::sleep(GATED).await;
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (c, o) = send_async(&api, Method::Get, &format!("{CMS}/a"), &Value::Null).await;
+    assert_eq!(c, 404, "the first item was deleted: {o}");
+    let (c, o) = send_async(&api, Method::Get, &format!("{CMS}/b"), &Value::Null).await;
+    assert_eq!(c, 200, "the second item stays: {o}");
+}
+
+/// R9-07: a refused `timeout` keeps Go's own `time.ParseDuration`
+/// diagnostic: `missing unit`, `unknown unit`, `invalid duration`.
+#[test]
+fn a_malformed_timeout_keeps_gos_diagnostic() {
+    let api = setup();
+    let p = "invalid timeout specified in the request URL - time: ";
+    for (raw, want) in [
+        ("1", r#"missing unit in duration "1""#),
+        ("1xyz", r#"unknown unit "xyz" in duration "1xyz""#),
+        ("x", r#"invalid duration "x""#),
+    ] {
+        let target = format!("{CMS}/hot?timeout={raw}");
+        let (c, o) = send(&api, Method::Get, &target, &Value::Null, "");
+        assert_eq!(c, 400, "{raw}: {o}");
+        assert_eq!(o["message"], format!("{p}{want}"), "{raw}");
+    }
 }

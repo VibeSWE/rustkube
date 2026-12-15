@@ -430,6 +430,15 @@ impl ExtState {
                             "timestamp": "2026-12-05T00:00:00Z", "value": "42"}]}),
                 )
             }
+            // A remote that answers an ordinary read after 1.5 s.
+            (Flavor::Wardle, "GET", p) if p.strip_prefix(FLUNDERS) == Some("/slow") => {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                json_resp(
+                    200,
+                    &json!({"apiVersion": "wardle.example.com/v1alpha1", "kind": "Flunder",
+                            "metadata": {"name": "slow", "namespace": "default"}}),
+                )
+            }
             (Flavor::Wardle, _, p) if p.starts_with(FLUNDERS) => {
                 let rest = p.strip_prefix(FLUNDERS).unwrap_or("").trim_matches('/');
                 let mut parts = rest.split('/').filter(|s| !s.is_empty());
@@ -1139,6 +1148,39 @@ async fn local_apiservices_and_the_extension_authentication_configmap() {
         )
         .await;
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+}
+
+/// R9-01 (aggregated leg): an ordinary aggregated read spends the request
+/// deadline started at receipt (`filters/request_deadline.go:64-99`
+/// wraps the aggregator too): a remote answering after it gets the client
+/// `504` at the deadline, not its late `200`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aggregated_read_answers_504_at_its_request_deadline() {
+    let mut rig = Rig::start().await;
+    let ext = rig.start_wardle().await;
+    let ca = rig.ext_ca_bundle();
+    rig.api_service(wardle_api_service(Some(&ca), false)).await;
+    rig.service("wardle", "api").await;
+    rig.reconcile().await;
+    let (st, reason, msg) = rig.available("v1alpha1.wardle.example.com").await;
+    assert_eq!((st.as_str(), reason.as_str()), ("True", "Passed"), "{msg}");
+    let slow = format!("{FLUNDERS}/slow");
+    let started = std::time::Instant::now();
+    let (code, v) = rig
+        .call("alice", "GET", &format!("{slow}?timeout=1s"), &Value::Null)
+        .await;
+    let took = started.elapsed();
+    assert_eq!(code, StatusCode::GATEWAY_TIMEOUT, "{v}");
+    assert_eq!(v["reason"], "Timeout", "{v}");
+    assert_eq!(
+        v["message"], "Timeout: request did not complete within the allotted timeout",
+        "{v}"
+    );
+    assert!(
+        took < Duration::from_millis(1400),
+        "answered at the deadline: {took:?}"
+    );
+    assert!(!ext.seen_path(&slow).is_empty(), "the read was forwarded");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
