@@ -6520,6 +6520,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// F340-R4-9: rt's synthesized start failure renders as containerd's
+    /// `StartError` / 128; a real exit 128 stays `Error`.
+    #[test]
+    fn f340_r4_9_a_synthesized_start_failure_is_start_error() {
+        let exit = |via| ExitInfo {
+            code: 128,
+            signal: 0,
+            reason: ExitReason::Error,
+            via,
+            oom_kills: 0,
+            finished_ns: 3,
+        };
+        assert_eq!(
+            container_exit(&exit(ExitVia::Synthesized)).reason,
+            "StartError"
+        );
+        assert_eq!(
+            container_exit(&exit(ExitVia::PidfdInfoExit)).reason,
+            "Error"
+        );
+    }
+
     #[test]
     fn status_mapping_recovers_attempt_and_exit() {
         let cfg = container_cfg();

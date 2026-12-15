@@ -1141,4 +1141,38 @@ mod tests {
             "a damaged file"
         );
     }
+
+    /// F340-R4-14: history rows, framing included, are never charged:
+    /// 1000 names for each of 110 pods with 36-byte UIDs are written and
+    /// read back whole, next to opaque sections.
+    #[test]
+    fn f340_r4_14_history_framing_is_never_charged() {
+        use crate::container_journal::{Entry, Kind, Observed};
+        let store = Arc::new(CheckpointDir::in_memory());
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        let names: Vec<Entry> = (0..1000)
+            .map(|i| {
+                let o = Observed {
+                    attempt: 0,
+                    id: format!("k{i}-0"),
+                    ..Observed::default()
+                };
+                Entry::first(&format!("c{i}"), Kind::App, &o, false)
+            })
+            .collect();
+        let uid = |p: usize| format!("{p:08x}-0000-4000-8000-000000000000");
+        for p in 0..110 {
+            assert_eq!(uid(p).len(), 36);
+            c.record_journal(&uid(p), &names)
+                .unwrap_or_else(|e| panic!("pod {p}: {e}"));
+            if p % 10 == 0 {
+                c.record_section(&uid(p), 'f', &lines(&["opaque"])).unwrap();
+            }
+        }
+        let back = PriorCheckpoint::new(store);
+        for p in 0..110 {
+            assert_eq!(back.journal(&uid(p)).len(), 1000, "pod {p}");
+        }
+        assert_eq!(back.section(&uid(0), 'f'), lines(&["opaque"]));
+    }
 }

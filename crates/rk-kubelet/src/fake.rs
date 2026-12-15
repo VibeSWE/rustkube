@@ -660,6 +660,11 @@ impl FakeApiServer {
             .push_back((verb, resource.to_owned(), error));
     }
 
+    /// Drops every injected fault not taken yet ([`Self::inject_fault`]).
+    pub fn clear_faults(&self) {
+        lock(&self.inner.state).faults.clear();
+    }
+
     /// Delays every `GET` of `resource` by `d` (tokio time; the call is
     /// logged and faults are taken when it arrives, the object is read when
     /// the delay elapsed). `Duration::ZERO` removes the delay.
@@ -1334,6 +1339,8 @@ struct RtState {
     leaked: BTreeSet<String>,
     /// Remaining injected `start_container` failures per container name.
     fail_starts: HashMap<String, u32>,
+    /// F340-R4-11: a stop of an exited container fails.
+    reject_stop_exited: bool,
     rolled_back_starts: HashMap<String, u32>,
     /// F-301: remaining device-cgroup start refusals per container name.
     devcg_refusals: HashMap<String, u32>,
@@ -1586,6 +1593,7 @@ impl FakeRuntime {
                     events: None,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
+                    reject_stop_exited: false,
                     rolled_back_starts: HashMap::new(),
                     devcg_refusals: HashMap::new(),
                     device_cgroup: None,
@@ -2065,6 +2073,15 @@ impl FakeRuntime {
     ) {
         lock(&self.inner.race_hooks).insert(pod_uid.to_owned(), Box::new(hook));
         self.race_sandbox_on_next_create(pod_uid, handler);
+    }
+
+    /// F340-R4-11: when `reject`, every stop of an already exited container
+    /// fails and is logged (`stop_exited <name>#<attempt>`): a kubelet acting
+    /// on a stale snapshot (running its `preStop` again) is caught. Opt-in:
+    /// teardown legitimately stops whatever is listed, and a real runtime
+    /// treats that as done.
+    pub fn reject_stops_of_exited(&self, reject: bool) {
+        lock(&self.inner.state).reject_stop_exited = reject;
     }
 
     /// Fails the next `n` `start_container` calls of containers named `name`;
@@ -3098,6 +3115,11 @@ impl PodRuntime for FakeRuntime {
                     let op = format!("stop_unknown {}#{}", c.info.name, c.info.attempt);
                     RtInner::op(&mut st, op);
                     return Ok(());
+                }
+                if c.info.state == ContainerRunState::Exited && st.reject_stop_exited {
+                    let op = format!("stop_exited {}#{}", c.info.name, c.info.attempt);
+                    RtInner::op(&mut st, op);
+                    return Err(rt_err(format!("container {id} already exited")));
                 }
                 if c.info.state != ContainerRunState::Running {
                     return Ok(());

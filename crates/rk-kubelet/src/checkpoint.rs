@@ -39,9 +39,24 @@ pub struct CheckpointDir {
     /// Fault injection (tests): this many next reads of the named
     /// checkpoint fail as unreadable.
     fail_named_reads: Mutex<BTreeMap<String, u32>>,
+    /// NC shim (tests): this many next writes of the named checkpoint fail.
+    fail_named_writes: Mutex<BTreeMap<String, u32>>,
     /// The directory existed before this process opened it
     /// ([`Self::existed`]).
     existed: bool,
+}
+
+/// NC shim: the r5 store origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Created by this process.
+    Fresh,
+    /// Present at open.
+    Present,
+    /// On tmpfs/ramfs.
+    Volatile,
+    /// In memory.
+    Memory,
 }
 
 /// How a checkpoint read ([`CheckpointDir::load_classified`]).
@@ -83,6 +98,13 @@ impl CheckpointDir {
         Self::memory_store(true)
     }
 
+    /// NC shim: r4 has no inventory marker; a present in-memory store is
+    /// the closest stand-in for a fresh one.
+    #[must_use]
+    pub fn in_memory_fresh() -> Self {
+        Self::memory_store(true)
+    }
+
     fn memory_store(existed: bool) -> Self {
         Self {
             dir: None,
@@ -91,6 +113,7 @@ impl CheckpointDir {
             fail_reads: AtomicU32::new(0),
             write_budget: AtomicU32::new(u32::MAX),
             fail_named_reads: Mutex::new(BTreeMap::new()),
+            fail_named_writes: Mutex::new(BTreeMap::new()),
             existed,
         }
     }
@@ -112,6 +135,48 @@ impl CheckpointDir {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(name.to_owned(), n);
+    }
+
+    /// NC shim (tests): the next `n` writes of checkpoint `name` fail.
+    pub fn fail_writes_of(&self, name: &str, n: u32) {
+        self.fail_named_writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), n);
+    }
+
+    fn named_write_injected(&self, name: &str) -> bool {
+        let mut m = self
+            .fail_named_writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match m.get_mut(name) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// NC shim: where the store lives (r4 records only `existed`).
+    #[must_use]
+    pub fn origin(&self) -> Origin {
+        let Some(fd) = self.dir.as_ref() else {
+            return Origin::Memory;
+        };
+        let volatile = fs::fstatfs(fd).is_ok_and(|s| {
+            #[allow(clippy::unnecessary_cast)]
+            let t = s.f_type as i64;
+            t == 0x0102_1994 || t == 0x8584_58f6
+        });
+        if volatile {
+            Origin::Volatile
+        } else if self.existed {
+            Origin::Present
+        } else {
+            Origin::Fresh
+        }
     }
 
     /// Fault injection (tests): the next `n` reads are [`Loaded::Unreadable`].
@@ -177,6 +242,7 @@ impl CheckpointDir {
             fail_reads: AtomicU32::new(0),
             write_budget: AtomicU32::new(u32::MAX),
             fail_named_reads: Mutex::new(BTreeMap::new()),
+            fail_named_writes: Mutex::new(BTreeMap::new()),
             existed,
         })
     }
@@ -285,7 +351,7 @@ impl CheckpointDir {
     /// The rename or the directory `fsync` failed (`name` may then still be
     /// in place).
     pub fn set_aside(&self, name: &str, aside: &str) -> Result<()> {
-        if self.write_injected() {
+        if self.named_write_injected(name) || self.write_injected() {
             return Err(err(
                 ErrorKind::Volume,
                 format!("checkpoint {name}: injected write failure"),
@@ -333,7 +399,7 @@ impl CheckpointDir {
     }
 
     fn store_inner(&self, name: &str, body: &[u8], strict: bool) -> Result<()> {
-        if self.write_injected() {
+        if self.named_write_injected(name) || self.write_injected() {
             return Err(err(
                 ErrorKind::Volume,
                 format!("checkpoint {name}: injected write failure"),

@@ -522,10 +522,11 @@ async fn f340_r4_a_the_first_status_is_reconciled() {
     h.kubelet.shutdown().await;
 }
 
-/// F-330 cross-ruling (b): a published termination is a hint, never
-/// evidence. After a runtime wipe an `OnFailure` app published `Completed`
-/// with no other record is restarted (upstream: no runtime status), and no
-/// status is computed from the hint or from a recovery (never 255).
+/// F-330 cross-ruling (b), as narrowed by the r5 ruling (1): a published
+/// termination is never evidence of a restart decision. After a runtime
+/// wipe, a pod with no journal whose `OnFailure` app is published
+/// `Completed` is held (upstream's retained-reboot result: never run
+/// again), and no status is computed from a recovery (never 255).
 #[tokio::test(start_paused = true)]
 async fn f340_r4_b_a_published_status_is_only_a_hint() {
     let mut h = Harness::start().await;
@@ -555,10 +556,12 @@ async fn f340_r4_b_a_published_status_is_only_a_hint() {
     let before = h.api.history::<v1::Pod>(NS, "job").len();
     h.rt = Arc::new(FakeRuntime::new(Arc::clone(&h.clock)));
     start_kubelet(&mut h).await;
-    wait_until("a restarted", Duration::from_secs(120), || {
-        starts(&h, "a").iter().any(|s| s == "start a#1")
-    })
-    .await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(
+        starts(&h, "a").iter().all(|s| s != "start a#1"),
+        "a held completion ran again: {:?}",
+        h.rt.op_names()
+    );
     let guessed = h
         .api
         .history::<v1::Pod>(NS, "job")

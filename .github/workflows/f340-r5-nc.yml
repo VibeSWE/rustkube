@@ -1,0 +1,43 @@
+# DO NOT LAND: F-340 r5 negative control (r4 head f2096395 + r5 tests).
+name: F-340 r5 NC
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-r5-nc*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: r5 tests on the r4 head
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet -p rustkube-kubelet-rt \
+            -E 'test(/f340_r4_|f340_r5_|f340_power_cut_history_comes_from_the_published_status_not_logs/)' > nc.log 2>&1
+          echo "rc=$?"
+          set -e
+          grep -E "^\s+(PASS|FAIL|TIMEOUT|SKIP) |Summary|error(\[|:)" nc.log | head -80
+          echo "---- failure text per test"
+          grep -E -B1 -A5 "panicked at" nc.log | cut -c1-400 | head -260
+          echo "---- skips"
+          grep -E "skipped:" nc.log || true
