@@ -2854,6 +2854,8 @@ async fn csi_bridge_republish_resolves_the_current_attachment_every_attempt() {
     let b = Box::pin(Bridge::start()).await;
     create_csi_driver(&b, ATT_ON, true, true).await;
     create_csi_driver(&b, ATT_OFF, true, false).await;
+    // rc17 r10 (A): the node's status updates report what it uses.
+    let _reported = spawn_in_use_reporter(&b.node_csi);
     let on = b.install(ATT_ON, &[]).await;
     let off = b.install(ATT_OFF, &[]).await;
     let mut cases = Vec::new();
@@ -2889,6 +2891,7 @@ async fn csi_bridge_republish_resolves_the_current_attachment_every_attempt() {
         );
     }
     let csi2 = b.restart_node_csi(ATT_ON).await;
+    let _reported2 = spawn_in_use_reporter(&csi2);
     // The kubelet re-adds each pod with its plan from before the restart.
     let pending: Vec<_> = cases
         .iter()
@@ -3661,5 +3664,471 @@ async fn csi_bridge_overlapping_removals_release_both_pods_and_keep_the_stage_re
     .await;
     Bridge::unpublish_direct(&b.node_csi, &uc).await;
     unstaged_eventually(mock, "h-ov").await;
+    b.stop().await;
+}
+
+/// A gate the node CSI stack's mount table waits at: every snapshot blocks
+/// until it is opened (a slow reconstruction, held deterministically).
+#[derive(Clone, Default)]
+struct MountGate(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl MountGate {
+    fn wait(&self) {
+        let (open, cv) = &*self.0;
+        let mut open = open.lock().unwrap();
+        while !*open {
+            open = cv.wait(open).unwrap();
+        }
+    }
+
+    fn open(&self) {
+        let (open, cv) = &*self.0;
+        *open.lock().unwrap() = true;
+        cv.notify_all();
+    }
+}
+
+/// [`start_node_csi`] whose mount table waits at `gate`.
+fn start_node_csi_gated(b: &Bridge, gate: &MountGate) -> NodeCsi {
+    let kubelet_root = b.data.join("kubelet");
+    let (mirror, gate) = (b.mounts.clone(), gate.clone());
+    NodeCsi::start_with_driver_synced_mounts(
+        b.node_csi.driver().clone(),
+        &csi_root(&kubelet_root),
+        &plugins_registry_dir(&kubelet_root),
+        NODE,
+        b.handle.loopback(),
+        Some(Arc::new(move || {
+            gate.wait();
+            mirror.mount_points().into_iter().collect()
+        })),
+    )
+    .expect("node CSI stack")
+    .with_timeout(Duration::from_secs(10))
+}
+
+/// The Node the R9-01 status writer reports for (the test server's own
+/// kubelet writes `NODE`'s status).
+const STATUS_NODE: &str = "csi-status-node";
+
+/// Registers [`STATUS_NODE`] with `in_use` as its stored `volumesInUse`.
+async fn seed_status_node(b: &Bridge, in_use: &[String]) {
+    let node = Typed(rk_api_core::Node {
+        type_meta: rk_api_core::Node::type_meta(),
+        metadata: ObjectMeta {
+            name: STATUS_NODE.to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..rk_api_core::Node::default()
+    });
+    b.remote
+        .create_typed(&admin(), &node, &CreateOptions::default())
+        .await
+        .expect("create the status node");
+    let r = &b.remote;
+    Box::pin(eventually("volumesInUse seeded", move || async move {
+        let mut node = r
+            .get_typed::<NodeObj>(
+                &admin(),
+                NamespaceScope::Cluster,
+                STATUS_NODE,
+                &GetOptions::default(),
+            )
+            .await
+            .ok()?;
+        node.0.status.volumes_in_use = in_use.to_vec();
+        r.update_status(&admin(), &node, &rk_client_api::UpdateOptions::default())
+            .await
+            .ok()
+            .map(drop)
+    }))
+    .await;
+}
+
+/// [`STATUS_NODE`]'s stored `volumesInUse`.
+async fn stored_in_use(b: &Bridge) -> Vec<String> {
+    b.remote
+        .get_typed::<NodeObj>(
+            &admin(),
+            NamespaceScope::Cluster,
+            STATUS_NODE,
+            &GetOptions::default(),
+        )
+        .await
+        .expect("status node")
+        .0
+        .status
+        .volumes_in_use
+}
+
+/// One node status sync of `vm` (the kubelet's status loop step) with a
+/// fresh reporter, so every call writes.
+async fn status_sync(b: &Bridge, vm: &HostVolumeManager) -> Option<String> {
+    let cfg = rk_kubelet::config::KubeletConfig::new(STATUS_NODE);
+    let mut reporter = rk_kubelet::node::NodeStatusReporter::default();
+    let (out, hint) = Box::pin(rk_kubelet::node::sync_node_status_volumes(
+        &mut reporter,
+        vm,
+        &b.remote,
+        &admin(),
+        &cfg,
+        rk_kubelet::node::HealthSnapshot::default(),
+        std::time::SystemTime::now(),
+    ))
+    .await;
+    out.expect("node status update");
+    hint
+}
+
+/// [RC16FC-05-R9-01] rc17 audit2 r10 (A): a restart whose reconstruction is
+/// slow (its mount table held at a gate) or incomplete (a corrupt record
+/// of another stage) never shrinks the stored `volumesInUse`: every status
+/// update until a clean pass completes keeps the persisted list (the
+/// recovered stage and a stale entry alike), with the hint naming the
+/// failed path. Once the pass completes the list converges to the actual
+/// report: the recovered stage stays, the stale entry goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r10_volumes_in_use_never_shrinks_before_reconstruction_completes() {
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("iu", "pv-iu", REC, "h-iu", |_| {}).await;
+    let p = b.create_pod(pod("iu-a", NODE, "iu", false)).await;
+    let u = p.metadata.uid.clone();
+    let csi = b.planned_csi(&p).await;
+    Bridge::publish_direct(&b.node_csi, &u, &csi).await.unwrap();
+    b.node_csi.shutdown();
+    let unique = format!("kubernetes.io/csi/{REC}^h-iu");
+    let stale = format!("kubernetes.io/csi/{REC}^h-gone");
+    Box::pin(seed_status_node(&b, &[unique.clone(), stale.clone()])).await;
+    // A corrupt record of another stage: the first clean pass needs it gone.
+    let corrupt = rk_volume_manager::KubeletPaths::new(csi_root(&b.data.join("kubelet")))
+        .csi_global_dir(REC, "h-corrupt");
+    std::fs::create_dir_all(&corrupt).unwrap();
+    std::fs::write(corrupt.join("vol_data.json"), b"{not json").unwrap();
+
+    let gate = MountGate::default();
+    let csi2 = Arc::new(start_node_csi_gated(&b, &gate));
+    let host = Arc::clone(&csi2) as Arc<dyn CsiVolumeHost>;
+    let vm = HostVolumeManager::new(&b.data.join("kubelet"), false).with_csi(host);
+    for round in 0..3 {
+        let hint = Box::pin(status_sync(&b, &vm)).await;
+        let stored = stored_in_use(&b).await;
+        assert!(
+            stored.contains(&unique) && stored.contains(&stale),
+            "round {round}: volumesInUse shrank before reconstruction completed: {stored:?}"
+        );
+        assert!(
+            hint.is_some(),
+            "round {round}: synced while held at the gate"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    gate.open();
+    let (vmr, c) = (&vm, &corrupt);
+    let hint = eventually(
+        "the incomplete pass names the corrupt record",
+        move || async move {
+            vmr.volumes_in_use_synced()
+                .err()
+                .filter(|h| h.contains(&*c.file_name().unwrap().to_string_lossy()))
+        },
+    )
+    .await;
+    assert!(hint.contains("Hint"), "{hint}");
+    Box::pin(status_sync(&b, &vm))
+        .await
+        .expect("still not synced");
+    let stored = stored_in_use(&b).await;
+    assert!(
+        stored.contains(&unique) && stored.contains(&stale),
+        "volumesInUse shrank after an incomplete pass: {stored:?}"
+    );
+    std::fs::remove_dir_all(&corrupt).unwrap();
+    eventually("a clean pass", move || async move {
+        vmr.volumes_in_use_synced().ok()
+    })
+    .await;
+    assert_eq!(Box::pin(status_sync(&b, &vm)).await, None);
+    assert_eq!(
+        stored_in_use(&b).await,
+        std::slice::from_ref(&unique),
+        "converged to the reconstructed report"
+    );
+    Bridge::unpublish_direct(&csi2, &u).await;
+    csi2.shutdown();
+    b.stop().await;
+}
+
+/// Marks what `host` reports in use as reported, every 100 ms (the
+/// kubelet's node status updates succeeding; until `host` is dropped).
+fn spawn_in_use_reporter(host: &Arc<NodeCsi>) -> tokio::task::JoinHandle<()> {
+    let weak = Arc::downgrade(host);
+    tokio::spawn(async move {
+        while let Some(h) = weak.upgrade() {
+            h.mark_volumes_reported_in_use(&h.volumes_in_use());
+            drop(h);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+}
+
+/// `CSIDriver` with `attachRequired` (R9-02).
+const ATT_IU: &str = "att-iu.csi.example.com";
+
+/// [RC16FC-05-R9-02] rc17 audit2 r10 (A): an attachable volume is reported
+/// in use from the start of desire, staged only once a node status update
+/// reporting it succeeded and its `VolumeAttachment` is attached at
+/// dispatch, and reported through the end of its unstage (a held unstage
+/// after the consumer is deleted keeps it in the Node's `volumesInUse`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r10_an_attachable_volume_is_staged_only_once_reported_in_use() {
+    let b = Box::pin(Bridge::start()).await;
+    create_csi_driver(&b, ATT_IU, true, false).await;
+    let plugin = b.install(ATT_IU, &[]).await;
+    let mock = &plugin.mock;
+    b.bind("aiu", "pv-aiu", ATT_IU, "h-aiu", |_| {}).await;
+    let p = b.create_pod(pod("aiu-a", NODE, "aiu", false)).await;
+    let va = rk_volume_binding::volume_attachment_name("h-aiu", ATT_IU, NODE);
+    set_attachment(&b, &va, true, "1").await;
+    let csi = b.planned_csi(&p).await;
+    let u = p.metadata.uid.clone();
+    let unique = format!("kubernetes.io/csi/{ATT_IU}^h-aiu");
+    // The last node status update reported nothing in use.
+    b.node_csi.mark_volumes_reported_in_use(&[]);
+    let (h, uu, c) = (Arc::clone(&b.node_csi), u.clone(), csi.clone());
+    let first = tokio::spawn(async move { drop(Bridge::publish_direct(&h, &uu, &c).await) });
+    let host = &b.node_csi;
+    eventually("reported from the start of desire", move || async move {
+        in_use(host, ATT_IU, "h-aiu").then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        called(mock, "NodeStageVolume", "h-aiu"),
+        0,
+        "staged before a node status update reported it in use"
+    );
+    // Reported, but detached at dispatch: still no stage.
+    set_attachment(&b, &va, false, "1").await;
+    b.node_csi
+        .mark_volumes_reported_in_use(std::slice::from_ref(&unique));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        called(mock, "NodeStageVolume", "h-aiu"),
+        0,
+        "staged while detached"
+    );
+    set_attachment(&b, &va, true, "2").await;
+    first.await.unwrap();
+    until_ok("published once reported and attached", || {
+        let (h, u, c) = (Arc::clone(&b.node_csi), u.clone(), csi.clone());
+        async move { Bridge::publish_direct(&h, &u, &c).await.map(drop) }
+    })
+    .await;
+    assert_eq!(applied(mock, "h-aiu"), (1, 1));
+    // Teardown with the unstage held: reported through the end of unstage.
+    for _ in 0..100_000 {
+        mock.inject_for_volume(
+            NODE_UNSTAGE_VOLUME,
+            "h-aiu",
+            rk_csi_node::mock::Fault::Fail(Code::Internal, "unstage held".to_owned()),
+        );
+    }
+    depart(&b, &["aiu-a"]).await;
+    let bg = unpublish_in_background(&b.node_csi, &u);
+    eventually("the unstage attempted", || async {
+        (called(mock, "NodeUnstageVolume", "h-aiu") >= 1).then_some(())
+    })
+    .await;
+    assert!(
+        in_use(&b.node_csi, ATT_IU, "h-aiu"),
+        "left volumesInUse before its unstage succeeded"
+    );
+    Box::pin(seed_status_node(&b, &[])).await;
+    let host = Arc::clone(&b.node_csi) as Arc<dyn CsiVolumeHost>;
+    let vm = HostVolumeManager::new(&b.data.join("kubelet"), false).with_csi(host);
+    assert_eq!(Box::pin(status_sync(&b, &vm)).await, None);
+    assert!(
+        stored_in_use(&b).await.contains(&unique),
+        "the Node stopped reporting a volume whose unstage is held"
+    );
+    mock.clear_faults();
+    unstaged_eventually(mock, "h-aiu").await;
+    let host = &b.node_csi;
+    eventually("left volumesInUse after the unstage", move || async move {
+        (!in_use(host, ATT_IU, "h-aiu")).then_some(())
+    })
+    .await;
+    bg.await.unwrap();
+    b.stop().await;
+}
+
+/// A live mount nobody's journal attributes under `pods/` (an unresolved
+/// hold: every `NodeUnstageVolume` is held, without an RPC, while it stays).
+fn stray_mount(b: &Bridge) -> PathBuf {
+    let dir =
+        csi_root(&b.data.join("kubelet")).join("pods/stray-uid/volumes/kubernetes.io~csi/pv-stray");
+    let target = dir.join("mount");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(dir.join("vol_data.json"), b"{corrupt").unwrap();
+    b.mounts.insert(target.clone());
+    target
+}
+
+/// [RC16FC-05-R9-04] rc17 audit2 r10 (B): a stage-only crash (no pod
+/// journal) whose pod is gone at the restart: the recovery's verification
+/// of the journaled PV fails (the node may not read it), so the
+/// reservation keeps it as an unverified candidate. The assigned successor
+/// arrives later; its registration re-verifies the candidate against the
+/// driver and handle and publishes through the kept stage, never unstaged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r10_an_unverified_recovered_pv_is_reverified_for_the_successor() {
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("rv1", "pv-rv1", REC, "h-rv1", |_| {}).await;
+    let p = b.create_pod(pod("rv-a", NODE, "rv1", false)).await;
+    let mock = &b.rec.mock;
+    for _ in 0..100_000 {
+        mock.inject_for_volume(
+            NODE_PUBLISH_VOLUME,
+            "h-rv1",
+            rk_csi_node::mock::Fault::Fail(Code::Internal, "publish refused".to_owned()),
+        );
+    }
+    let c = b.planned_csi(&p).await;
+    Bridge::publish_direct(&b.node_csi, &p.metadata.uid, &c)
+        .await
+        .expect_err("a refused publication");
+    assert_eq!(applied(mock, "h-rv1"), (1, 0));
+    b.node_csi.shutdown();
+    drop_pod_journals(&b, &p.metadata.uid);
+    mock.clear_faults();
+    let stray = stray_mount(&b);
+    delete_pod_now(&b, "rv-a").await;
+    // The node may no longer read the PV (no pod of this node names it).
+    let lb = b.handle.loopback();
+    let node_ctx = RequestContext::new(
+        Identity::new(format!("system:node:{NODE}")).with_group("system:nodes"),
+    );
+    let (lb, ctx) = (&lb, &node_ctx);
+    eventually("the PV unreadable as the node", move || async move {
+        lb.get_typed::<rk_kubelet::api::PvObj>(
+            ctx,
+            NamespaceScope::Cluster,
+            "pv-rv1",
+            &GetOptions::default(),
+        )
+        .await
+        .is_err()
+        .then_some(())
+    })
+    .await;
+    let csi2 = Arc::new(start_node_csi(
+        &b.handle,
+        &b.data,
+        b.node_csi.driver().clone(),
+        &b.mounts,
+    ));
+    let h2 = &csi2;
+    eventually("the stage recovered", move || async move {
+        in_use(h2, REC, "h-rv1").then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let p2 = b.create_pod(pod("rv-a", NODE, "rv1", false)).await;
+    assert_ne!(p2.metadata.uid, p.metadata.uid);
+    let c2 = b.planned_csi(&p2).await;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let Err(e) = Bridge::publish_direct(&csi2, &p2.metadata.uid, &c2).await else {
+            break;
+        };
+        assert!(
+            Instant::now() < deadline,
+            "the successor never published through the kept stage: {e}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(applied(mock, "h-rv1"), (1, 1));
+    assert_eq!(called(mock, "NodeUnstageVolume", "h-rv1"), 0);
+    b.mounts.apply(&MountEvent::Unpublished {
+        volume_id: "stray".to_owned(),
+        path: stray.to_string_lossy().into_owned(),
+    });
+    depart(&b, &["rv-a"]).await;
+    Bridge::unpublish_direct(&csi2, &p2.metadata.uid).await;
+    unstaged_eventually(mock, "h-rv1").await;
+    csi2.shutdown();
+    b.stop().await;
+}
+
+/// [RC16FC-05-R9-05] rc17 audit2 r10 (B): a journaled stage is recovered
+/// after its consumer departed, while another assigned pod waits on a
+/// claim that exists but is not bound (and another pod lists a claim no
+/// container uses). Population completes per volume, like upstream: the
+/// unbound claim keeps only a stage it might own (none here), so the
+/// recovered stage is unstaged and leaves `volumesInUse`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r10_an_unrelated_unbound_claim_never_pins_recovered_stages() {
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("ua", "pv-ua", REC, "h-ua", |_| {}).await;
+    let pa = b.create_pod(pod("ua-a", NODE, "ua", false)).await;
+    let c = b.planned_csi(&pa).await;
+    let target = Bridge::publish_direct(&b.node_csi, &pa.metadata.uid, &c)
+        .await
+        .unwrap();
+    b.node_csi.shutdown();
+    // The consumer's publication is gone with its journal: only the
+    // journaled stage is recovered.
+    lose_target_mount(&b.rec.mock, "h-ua", &target).await;
+    std::fs::remove_dir_all(target.parent().unwrap()).unwrap();
+    delete_pod_now(&b, "ua-a").await;
+    // A claim that exists but stays unbound (no such class), used by a pod.
+    let mut requests = BTreeMap::new();
+    requests.insert(
+        "storage".to_owned(),
+        Quantity::new(16 << 20, Format::BinarySI),
+    );
+    let pvc = PvcObj(PersistentVolumeClaim {
+        type_meta: PersistentVolumeClaim::type_meta(),
+        metadata: ObjectMeta {
+            name: "ub".to_owned(),
+            namespace: NS.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeClaimSpec {
+            access_modes: vec!["ReadWriteOnce".to_owned()],
+            storage_class_name: Some("no-such-class".to_owned()),
+            resources: VolumeResourceRequirements {
+                requests: Some(requests),
+                ..VolumeResourceRequirements::default()
+            },
+            ..PersistentVolumeClaimSpec::default()
+        },
+        ..PersistentVolumeClaim::default()
+    });
+    b.remote
+        .create_typed(&admin(), &pvc, &CreateOptions::default())
+        .await
+        .expect("create the unbound claim");
+    b.create_pod(pod("ub-b", NODE, "ub", false)).await;
+    // A claim listed but used by no container is skipped too.
+    let mut unused = pod("uc-c", NODE, "no-such-claim", false);
+    unused.spec.containers.as_mut().unwrap()[0]
+        .volume_mounts
+        .clear();
+    b.create_pod(unused).await;
+
+    let csi2 = Arc::new(start_node_csi(
+        &b.handle,
+        &b.data,
+        b.node_csi.driver().clone(),
+        &b.mounts,
+    ));
+    unstaged_eventually(&b.rec.mock, "h-ua").await;
+    let h2 = &csi2;
+    eventually("left volumesInUse", move || async move {
+        (!in_use(h2, REC, "h-ua")).then_some(())
+    })
+    .await;
+    csi2.shutdown();
     b.stop().await;
 }
