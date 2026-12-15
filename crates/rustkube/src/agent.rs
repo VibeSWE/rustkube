@@ -237,6 +237,24 @@ options:
                                   stopped if rt died (default: /sys/fs/cgroup/rustkube)
   --cert-rotation-fraction <F>    rotate the client cert at F of its lifetime (default: 0.7)
   --cert-expiration-secs <N>      requested client-cert lifetime (CSR expirationSeconds)
+  --eviction-hard <EXPR>          replace the default hard thresholds (kubelet syntax:
+                                  memory.available<100Mi,nodefs.available<10%,
+                                  nodefs.inodesFree<5%,imagefs.available<15%,imagefs.inodesFree<5%)
+  --eviction-soft <EXPR>          soft thresholds (each needs a grace period)
+  --eviction-soft-grace-period <EXPR>
+                                  grace period per soft threshold (memory.available=1m30s)
+  --eviction-minimum-reclaim <EXPR>
+                                  minimum reclaim per signal (imagefs.available=10%)
+  --eviction-pressure-transition-period <DURATION>
+                                  keep reporting pressure after recovery (default: 5m)
+  --eviction-max-pod-grace-period <SECS>
+                                  maximum pod grace for soft evictions (default: 0)
+  --eviction-monitoring-period <DURATION>
+                                  eviction check interval (default: 10s)
+  --eviction-psi-accelerate <EXPR>
+                                  PSI some avg10 % to accelerate soft evictions
+                                  (default: memory=20,io=20)
+  --eviction-psi-min <EXPR>       minimum PSI some avg10 % to evict (default: off)
   --shutdown-grace-period <DUR>   graceful node shutdown: a host shutdown/reboot
                                   (systemd-logind) waits up to this long while pods are
                                   terminated, critical pods last (default: 30s; 0 = off;
@@ -551,6 +569,8 @@ pub struct AgentConfig {
     /// API servers after the first `--server` (repeated or comma-separated
     /// `--server`): failover endpoints of the [`server_lb`] balancer (F-153).
     pub fallback_servers: Vec<String>,
+    /// Node-pressure eviction thresholds and timing (`--eviction-*`).
+    pub eviction: rk_kubelet::eviction::EvictionConfig,
     /// Graceful node shutdown (`--shutdown-grace-period*`; default on,
     /// see [`rk_kubelet::node_shutdown::DEFAULT_GRACE_PERIOD`]); armed over
     /// systemd-logind with a real runtime only.
@@ -601,6 +621,7 @@ impl AgentConfig {
             cluster_settings_from_server: false,
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             fallback_servers: Vec::new(),
+            eviction: rk_kubelet::eviction::EvictionConfig::default(),
             node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
             drain_on_sleep: true,
             device_plugin_dir: Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR)),
@@ -738,6 +759,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut resolv_conf = None;
     let mut cluster_cidr = None;
     let mut node_cidr_mask = None;
+    let mut eviction = rk_kubelet::eviction::EvictionFlags::default();
     let mut shutdown: (Option<Duration>, Option<Duration>, Option<Vec<_>>) = (None, None, None);
     let mut drain_on_sleep = true;
     let mut device_plugin_dir = Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR));
@@ -788,6 +810,11 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 i += 1;
                 match args.get(i) {
                     Some(v) if !v.starts_with("--") => v.clone(),
+                    _ if flag.starts_with("--eviction-")
+                        && !rustkube_server_single::cli::is_known_flag(flag) =>
+                    {
+                        return Err(format!("unrecognized flag {flag:?}"));
+                    }
                     _ => return Err(format!("missing value for {flag}")),
                 }
             }
@@ -918,10 +945,19 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                         format!("invalid --cert-expiration-secs: {e}")
                     })?));
             }
-            other => return Err(format!("unrecognized flag {other:?}")),
+            other => {
+                if !rustkube_server_single::cli::apply_eviction_flag(&mut eviction, other, &value)
+                    .map_err(|e| e.message().to_owned())?
+                {
+                    return Err(format!("unrecognized flag {other:?}"));
+                }
+            }
         }
         i += 1;
     }
+    let eviction = eviction
+        .build()
+        .map_err(|e| format!("invalid --eviction-* flags: {e}"))?;
     let node_shutdown = rk_kubelet::node_shutdown::NodeShutdownConfig::from_flags(
         shutdown.0, shutdown.1, shutdown.2,
     )
@@ -942,6 +978,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         }
         let node_name = node_name.ok_or("missing --node-name")?;
         let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig(k), node_name);
+        cfg.eviction = eviction;
         cfg.node_shutdown = node_shutdown;
         cfg.drain_on_sleep = drain_on_sleep;
         cfg.device_plugin_dir = device_plugin_dir;
@@ -999,6 +1036,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let node_name = node_name.ok_or("missing --node-name")?;
     let mut cfg = AgentConfig::new(bootstrap, node_name);
     cfg.fallback_servers = servers.collect();
+    cfg.eviction = eviction;
     cfg.node_shutdown = node_shutdown;
     cfg.drain_on_sleep = drain_on_sleep;
     cfg.device_plugin_dir = device_plugin_dir;
@@ -2450,6 +2488,7 @@ impl AgentKubelet {
         kcfg.cluster_dns.clone_from(&cfg.cluster_dns);
         kcfg.cluster_domain.clone_from(&cfg.cluster_domain);
         kcfg.resolv_conf_path.clone_from(&cfg.resolv_conf);
+        kcfg.eviction.clone_from(&cfg.eviction);
         kcfg.node_shutdown.clone_from(&cfg.node_shutdown);
         if let Some(every) = cfg.lease_renew_interval {
             kcfg.lease_renew_interval = every;
@@ -6218,6 +6257,183 @@ mod tests {
             );
         }
         drop(std::fs::remove_dir_all(&root));
+    }
+
+    // Build the worker kubelet without starting it or contacting an API server.
+    fn eviction_kubelet(join: &[&str], flags: &[&str]) -> Kubelet<UnifiedKubeletEnv> {
+        let mut argv = args(&["--node-name", "worker", "--fake-runtime"]);
+        argv.extend(args(join));
+        argv.extend(args(flags));
+        let AgentCommand::Run(cfg) = parse_args(&argv).unwrap() else {
+            panic!("expected agent");
+        };
+        let client =
+            RemoteClient::from_config(RemoteClientConfig::new("https://127.0.0.1:6443").unwrap())
+                .unwrap();
+        let (worker, ..) = AgentKubelet::build(&cfg, client, 0, None).unwrap();
+        assert!(worker.is_fake);
+        worker.kubelet
+    }
+
+    #[test]
+    fn agent_eviction_flags_match_server_in_every_join_mode() {
+        use rk_kubelet::eviction::EvictionConfig;
+        use rustkube_server_single::cli;
+
+        let flags = [
+            "--eviction-hard=memory.available<1Gi,imagefs.available<5%",
+            "--eviction-soft",
+            "memory.available<2Gi",
+            "--eviction-soft-grace-period=memory.available=30s",
+            "--eviction-minimum-reclaim",
+            "imagefs.available=10%",
+            "--eviction-pressure-transition-period=20s",
+            "--eviction-max-pod-grace-period=5",
+            "--eviction-monitoring-period=2s",
+            "--eviction-psi-accelerate=memory=25,io=off",
+            "--eviction-psi-min=memory=5,io=3",
+        ];
+        for flag in flags.iter().filter(|s| s.starts_with("--")) {
+            let name = flag.split('=').next().unwrap();
+            assert!(USAGE.split_whitespace().any(|word| word == name), "{name}");
+        }
+        // Ignore any server configuration installed on the test host.
+        let empty = tempfile::NamedTempFile::new().unwrap();
+        let mut server = vec![
+            "server",
+            "--single-node",
+            "--config",
+            empty.path().to_str().unwrap(),
+        ];
+        server.extend(flags);
+        let cli::Command::RunSingleNode(server) = cli::parse_args(server).unwrap() else {
+            panic!("expected single-node server");
+        };
+        for join in [
+            &["--kubeconfig", "k"][..],
+            &["--bootstrap-kubeconfig", "k"],
+            &[
+                "--server",
+                "https://127.0.0.1:6443",
+                "--ca-cert",
+                "ca",
+                "--bootstrap-token",
+                "a.b",
+            ],
+        ] {
+            let stock = eviction_kubelet(join, &[]);
+            assert_eq!(stock.config().eviction, EvictionConfig::default());
+            let worker = eviction_kubelet(join, &flags);
+            assert_eq!(worker.eviction().config(), &server.eviction);
+        }
+    }
+
+    #[test]
+    fn agent_eviction_minimum_reclaim_alone_keeps_default_thresholds() {
+        use rk_kubelet::eviction::{EvictionConfig, Signal, ThresholdValue};
+
+        let worker = eviction_kubelet(
+            &["--bootstrap-kubeconfig", "k"],
+            &["--eviction-minimum-reclaim=imagefs.available=10%"],
+        );
+        let mut expected = EvictionConfig::default();
+        let imagefs = expected
+            .thresholds
+            .iter_mut()
+            .find(|t| t.signal == Signal::ImageFsAvailable)
+            .unwrap();
+        imagefs.min_reclaim = Some(ThresholdValue::Percentage(0.10));
+        assert_eq!(worker.config().eviction, expected);
+    }
+
+    #[test]
+    fn agent_eviction_flags_reject_invalid_values_and_unknown_options() {
+        let error = |flag: &str| {
+            parse_args(&args(&["--kubeconfig", "k", "--node-name", "worker", flag])).unwrap_err()
+        };
+        for flag in [
+            "--eviction-hard=bogus.available<5%",
+            "--eviction-hard=imagefs.available<101%",
+            "--eviction-soft=memory.available<1Gi",
+            "--eviction-soft-grace-period=memory.available=bad",
+            "--eviction-minimum-reclaim=imagefs.available=-1%",
+            "--eviction-pressure-transition-period=0s",
+            "--eviction-pressure-transition-period=9223372036854775808s9223372036854775808s",
+            "--eviction-max-pod-grace-period=-1",
+            "--eviction-monitoring-period=0s",
+            "--eviction-psi-accelerate=cpu=10",
+            "--eviction-psi-min=memory=150",
+        ] {
+            let msg = error(flag);
+            assert!(msg.starts_with("invalid --eviction-"), "{flag}: {msg}");
+        }
+        assert_eq!(
+            error("--eviction-hard"),
+            "missing value for --eviction-hard"
+        );
+        assert_eq!(
+            error("--eviction-hadr"),
+            "unrecognized flag \"--eviction-hadr\""
+        );
+        assert_eq!(
+            error("--eviction-unknown=1"),
+            "unrecognized flag \"--eviction-unknown\""
+        );
+    }
+
+    #[test]
+    fn agent_eviction_at_eleven_percent_free_uses_the_configured_thresholds() {
+        use rk_kubelet::eviction::{Observation, Signal, Summary, ThresholdValue};
+
+        let build = |extra: &[&str]| eviction_kubelet(&["--kubeconfig", "k"], extra);
+        let free = Observation {
+            available: 11,
+            capacity: 100,
+            time: None,
+        };
+        let mut sample = Summary::default();
+        sample.observations.insert(Signal::NodeFsAvailable, free);
+        sample.observations.insert(Signal::ImageFsAvailable, free);
+        let stock = build(&[]);
+        let crossed = stock.eviction().evaluate(UNIX_EPOCH, &sample).unwrap();
+        assert_eq!(crossed.signal, Signal::ImageFsAvailable);
+        assert_eq!(crossed.value, ThresholdValue::Percentage(0.15));
+
+        let worker = build(&[
+            "--eviction-hard=nodefs.available<5%,imagefs.available<5%",
+            "--eviction-minimum-reclaim=nodefs.available=10%,imagefs.available=10%",
+        ]);
+        let thresholds = &worker.config().eviction.thresholds;
+        assert_eq!(thresholds.len(), 2);
+        for signal in [Signal::NodeFsAvailable, Signal::ImageFsAvailable] {
+            let t = thresholds.iter().find(|t| t.signal == signal).unwrap();
+            assert!(t.is_hard());
+            assert_eq!(t.value, ThresholdValue::Percentage(0.05));
+            assert_eq!(t.min_reclaim, Some(ThresholdValue::Percentage(0.10)));
+        }
+        assert_eq!(worker.eviction().evaluate(UNIX_EPOCH, &sample), None);
+
+        let duplicate = build(&["--eviction-hard=imagefs.available<15%,imagefs.available<5%"]);
+        let only = &duplicate.config().eviction.thresholds;
+        assert_eq!(only.len(), 1);
+        let t = only.first().unwrap();
+        assert_eq!(t.signal, Signal::ImageFsAvailable);
+        assert!(t.is_hard());
+        assert_eq!(t.value, ThresholdValue::Percentage(0.05));
+        assert_eq!(duplicate.eviction().evaluate(UNIX_EPOCH, &sample), None);
+
+        let repeated = build(&[
+            "--eviction-hard=nodefs.available<5%",
+            "--eviction-hard=imagefs.available<5%",
+        ]);
+        let both = &repeated.config().eviction.thresholds;
+        assert_eq!(both.len(), 2);
+        for signal in [Signal::NodeFsAvailable, Signal::ImageFsAvailable] {
+            let t = both.iter().find(|t| t.signal == signal).unwrap();
+            assert!(t.is_hard());
+            assert_eq!(t.value, ThresholdValue::Percentage(0.05));
+        }
+        assert_eq!(repeated.eviction().evaluate(UNIX_EPOCH, &sample), None);
     }
 
     #[test]

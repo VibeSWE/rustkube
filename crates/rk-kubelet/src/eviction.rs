@@ -437,18 +437,25 @@ pub struct EvictionConfig {
     pub psi: PsiConfig,
 }
 
-impl Default for EvictionConfig {
-    /// Upstream `DefaultEvictionHard` (Linux).
-    fn default() -> Self {
-        let hard = "memory.available<100Mi,nodefs.available<10%,nodefs.inodesFree<5%,\
-                    imagefs.available<15%,imagefs.inodesFree<5%";
+/// Upstream `DefaultEvictionHard` (Linux).
+const DEFAULT_HARD: &str = "memory.available<100Mi,nodefs.available<10%,nodefs.inodesFree<5%,\
+                            imagefs.available<15%,imagefs.inodesFree<5%";
+
+impl EvictionConfig {
+    fn with_thresholds(thresholds: Vec<Threshold>) -> Self {
         Self {
-            thresholds: parse_thresholds(hard, "", "", "").unwrap_or_default(),
+            thresholds,
             pressure_transition_period: Duration::from_secs(300),
             max_pod_grace_period: 0,
             monitoring_interval: Duration::from_secs(10),
             psi: PsiConfig::default(),
         }
+    }
+}
+
+impl Default for EvictionConfig {
+    fn default() -> Self {
+        Self::with_thresholds(parse_thresholds(DEFAULT_HARD, "", "", "").unwrap_or_default())
     }
 }
 
@@ -476,39 +483,60 @@ pub struct EvictionFlags {
 }
 
 impl EvictionFlags {
+    /// Apply one kubelet map flag, returning `false` for other flags. The first
+    /// explicit hard map replaces the defaults. Later occurrences extend it.
+    ///
+    /// Kubernetes v1.37.3 `cmd/kubelet/app/options/options.go:491-496` and
+    /// component-base v0.37.3 `cli/flag/langle_separated_map_string_string.go:50-71`.
+    ///
+    /// # Errors
+    /// Reject a malformed entry immediately, even if a later flag overrides it.
+    pub fn apply_map_flag(&mut self, flag: &str, value: &str) -> Result<bool> {
+        // Keep the raw flag representation for callers constructing EvictionFlags
+        // directly. Validate each occurrence before appending it to the same list.
+        let target = match flag {
+            "--eviction-hard" => {
+                parse_signal_map(value, '<', ThresholdValue::parse_threshold)?;
+                self.hard.get_or_insert_with(String::new)
+            }
+            "--eviction-soft" => {
+                parse_signal_map(value, '<', ThresholdValue::parse_threshold)?;
+                &mut self.soft
+            }
+            "--eviction-soft-grace-period" => {
+                parse_signal_map(value, '=', parse_grace_period)?;
+                &mut self.soft_grace_period
+            }
+            "--eviction-minimum-reclaim" => {
+                parse_signal_map(value, '=', ThresholdValue::parse_min_reclaim)?;
+                &mut self.minimum_reclaim
+            }
+            _ => return Ok(false),
+        };
+        if !target.is_empty() {
+            target.push(',');
+        }
+        target.push_str(value);
+        Ok(true)
+    }
+
     /// The configuration these flags describe.
     ///
     /// # Errors
     /// See [`parse_thresholds`]; malformed or zero durations.
     pub fn build(&self) -> Result<EvictionConfig> {
-        let mut cfg = EvictionConfig::default();
+        let thresholds = parse_thresholds(
+            self.hard.as_deref().unwrap_or(DEFAULT_HARD),
+            &self.soft,
+            &self.soft_grace_period,
+            &self.minimum_reclaim,
+        )?;
+        let mut cfg = EvictionConfig::with_thresholds(thresholds);
         let duration = |what: &str, s: &str| {
             parse_go_duration(s)
                 .filter(|d| !d.is_zero())
                 .ok_or_else(|| err(ErrorKind::Invalid, format!("invalid {what} {s:?}")))
         };
-        let soft = parse_thresholds(
-            "",
-            &self.soft,
-            &self.soft_grace_period,
-            &self.minimum_reclaim,
-        )?;
-        match &self.hard {
-            Some(hard) => {
-                cfg.thresholds = parse_thresholds(hard, "", "", &self.minimum_reclaim)?;
-            }
-            None if !self.minimum_reclaim.is_empty() => {
-                // Apply the min-reclaim values to the default hard thresholds.
-                for (sig, v) in parse_pairs(&self.minimum_reclaim, '=')? {
-                    let v = ThresholdValue::parse_min_reclaim(sig, v)?;
-                    for t in cfg.thresholds.iter_mut().filter(|t| t.signal == sig) {
-                        t.min_reclaim = Some(v);
-                    }
-                }
-            }
-            None => {}
-        }
-        cfg.thresholds.extend(soft);
         if let Some(p) = &self.pressure_transition_period {
             cfg.pressure_transition_period = duration("eviction pressure transition period", p)?;
         }
@@ -540,9 +568,14 @@ impl EvictionFlags {
     }
 }
 
-fn parse_pairs(expr: &str, sep: char) -> Result<Vec<(Signal, &str)>> {
-    let mut out = Vec::new();
-    for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+// At most six keys. Keep first-seen order for ties in EvictionManager::evaluate.
+fn parse_signal_map<T>(
+    expr: &str,
+    sep: char,
+    parse: impl Fn(Signal, &str) -> Result<T>,
+) -> Result<Vec<(Signal, T)>> {
+    let mut out: Vec<(Signal, T)> = Vec::new();
+    for part in expr.split(',').filter(|p| !p.is_empty()) {
         let bad = || {
             err(
                 ErrorKind::Invalid,
@@ -550,36 +583,30 @@ fn parse_pairs(expr: &str, sep: char) -> Result<Vec<(Signal, &str)>> {
             )
         };
         let (sig, val) = part.split_once(sep).ok_or_else(bad)?;
-        out.push((Signal::parse(sig.trim()).ok_or_else(bad)?, val.trim()));
+        let sig = Signal::parse(sig.trim()).ok_or_else(bad)?;
+        let value = parse(sig, val.trim())?;
+        if let Some((_, previous)) = out.iter_mut().find(|(key, _)| *key == sig) {
+            *previous = value;
+        } else {
+            out.push((sig, value));
+        }
     }
     Ok(out)
 }
 
 fn parse_go_duration(s: &str) -> Option<Duration> {
-    let mut total = Duration::ZERO;
-    let mut rest = s;
-    if rest.is_empty() {
-        return None;
-    }
-    while !rest.is_empty() {
-        let digits = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
-        let (num, tail) = rest.split_at(digits);
-        let n: f64 = num.parse().ok()?;
-        let (unit, len) = if tail.starts_with("ms") {
-            (0.001, 2)
-        } else if tail.starts_with('s') {
-            (1.0, 1)
-        } else if tail.starts_with('m') {
-            (60.0, 1)
-        } else if tail.starts_with('h') {
-            (3600.0, 1)
-        } else {
-            return None;
-        };
-        total += Duration::try_from_secs_f64(n * unit).ok()?;
-        rest = tail.get(len..)?;
-    }
-    Some(total)
+    // The shared Go parser uses checked_add on nanoseconds and bounds the
+    // total to i64 before conversion to the wider std::time::Duration.
+    rk_api_meta::Duration::parse(s).ok()?.to_std()
+}
+
+fn parse_grace_period(_: Signal, value: &str) -> Result<Duration> {
+    parse_go_duration(value).ok_or_else(|| {
+        err(
+            ErrorKind::Invalid,
+            format!("invalid grace period {value:?}"),
+        )
+    })
 }
 
 /// Parses the kubelet `--eviction-hard`, `--eviction-soft`,
@@ -594,37 +621,31 @@ pub fn parse_thresholds(
     soft_grace: &str,
     min_reclaim: &str,
 ) -> Result<Vec<Threshold>> {
-    let mut reclaim = BTreeMap::new();
-    for (sig, v) in parse_pairs(min_reclaim, '=')? {
-        reclaim.insert(sig, ThresholdValue::parse_min_reclaim(sig, v)?);
-    }
-    let mut grace = BTreeMap::new();
-    for (sig, v) in parse_pairs(soft_grace, '=')? {
-        let d = parse_go_duration(v)
-            .ok_or_else(|| err(ErrorKind::Invalid, format!("invalid grace period {v:?}")))?;
-        grace.insert(sig, d);
-    }
+    let reclaim = parse_signal_map(min_reclaim, '=', ThresholdValue::parse_min_reclaim)?;
+    let grace = parse_signal_map(soft_grace, '=', parse_grace_period)?;
+    let min_reclaim = |sig| reclaim.iter().find(|(k, _)| *k == sig).map(|(_, v)| *v);
     let mut out = Vec::new();
-    for (sig, v) in parse_pairs(hard, '<')? {
-        let Some(val) = ThresholdValue::parse_threshold(sig, v)? else {
+    for (sig, value) in parse_signal_map(hard, '<', ThresholdValue::parse_threshold)? {
+        let Some(val) = value else {
             continue;
         };
         out.push(Threshold {
             signal: sig,
             value: val,
             grace: Duration::ZERO,
-            min_reclaim: reclaim.get(&sig).copied(),
+            min_reclaim: min_reclaim(sig),
         });
     }
-    for (sig, v) in parse_pairs(soft, '<')? {
+    for (sig, value) in parse_signal_map(soft, '<', ThresholdValue::parse_threshold)? {
         // Upstream `parseThresholdStatement` ignores 0% and 100% before soft
         // grace period validation, so disabled soft thresholds need no grace.
-        let Some(val) = ThresholdValue::parse_threshold(sig, v)? else {
+        let Some(val) = value else {
             continue;
         };
         let g = grace
-            .get(&sig)
-            .copied()
+            .iter()
+            .find(|(k, _)| *k == sig)
+            .map(|(_, v)| *v)
             .filter(|g| !g.is_zero())
             .ok_or_else(|| {
                 err(
@@ -639,7 +660,7 @@ pub fn parse_thresholds(
             signal: sig,
             value: val,
             grace: g,
-            min_reclaim: reclaim.get(&sig).copied(),
+            min_reclaim: min_reclaim(sig),
         });
     }
     Ok(out)
