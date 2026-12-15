@@ -544,6 +544,13 @@ impl CompiledWebhook {
         )
     }
 
+    /// Whether this webhook defines any CEL `matchConditions`.
+    #[inline]
+    #[must_use]
+    pub const fn has_match_conditions(&self) -> bool {
+        !self.match_conditions.is_empty()
+    }
+
     /// `matchConditions` (`object`, `oldObject`, `request` in scope).
     ///
     /// # Errors

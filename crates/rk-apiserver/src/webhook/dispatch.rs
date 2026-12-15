@@ -895,21 +895,22 @@ impl<S: KvStore> ApiPipeline<S> {
                 views.push((version, view));
                 idx
             };
-            let (vreq, vobj, vold) = match views.get(view_idx).and_then(|(_, v)| v.as_ref()) {
-                Some(v) => (&v.req, v.object.as_ref(), v.old.as_ref()),
-                None => (req, inp.object, inp.old_object),
-            };
-            let vinp = MatchInputs {
-                req: vreq,
-                object: vobj,
-                old_object: vold,
-                namespace_labels: ns.labels,
-            };
-            let cond_req = request_json(vreq, vobj, vold);
-            if !Self::conditions_hold(w, &vinp, &cond_req, &self.cel_authz(req))? {
-                continue;
+            if w.has_match_conditions() {
+                let (vreq, vobj, vold) = match views.get(view_idx).and_then(|(_, v)| v.as_ref()) {
+                    Some(v) => (&v.req, v.object.as_ref(), v.old.as_ref()),
+                    None => (req, inp.object, inp.old_object),
+                };
+                let vinp = MatchInputs {
+                    req: vreq,
+                    object: vobj,
+                    old_object: vold,
+                    namespace_labels: ns.labels,
+                };
+                let cond_req = request_json(vreq, vobj, vold);
+                if !Self::conditions_hold(w, &vinp, &cond_req, &self.cel_authz(req))? {
+                    continue;
+                }
             }
-            drop(cond_req);
             w.check_dry_run(req).map_err(|e| rejected(&e))?;
             pending.push((w, view_idx));
         }

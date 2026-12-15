@@ -726,12 +726,14 @@ impl<W> PodNodeIndex<W> {
         store: &S,
         prefix: &[u8],
         node_name: &str,
-    ) -> Option<(Revision, Vec<Bytes>)>
+    ) -> PodNodeIndexLookup
     where
         W: rk_store_api::WatchCursor,
     {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let st = guard.as_mut()?;
+        let Some(st) = guard.as_mut() else {
+            return PodNodeIndexLookup::Cold;
+        };
         for _ in 0..4 {
             let head = store.current_revision();
             let progress = store.watch_progress_revision();
@@ -739,7 +741,7 @@ impl<W> PodNodeIndex<W> {
                 Ok(changed) => {
                     if st.cursor.is_closed() {
                         *guard = None;
-                        return None;
+                        return PodNodeIndexLookup::Cold;
                     }
                     if st.cursor.rev_has_more() {
                         continue;
@@ -756,20 +758,20 @@ impl<W> PodNodeIndex<W> {
                                         .collect::<Vec<_>>()
                                 })
                                 .unwrap_or_default();
-                            return Some((confirmed, keys));
+                            return PodNodeIndexLookup::Hit(confirmed, keys);
                         }
                     }
                     if !changed {
-                        return None;
+                        return PodNodeIndexLookup::Unconfirmed;
                     }
                 }
                 Err(()) => {
                     *guard = None;
-                    return None;
+                    return PodNodeIndexLookup::Cold;
                 }
             }
         }
-        None
+        PodNodeIndexLookup::Unconfirmed
     }
 
     async fn keys_for_node<S: KvStore<Watch = W>>(
@@ -781,8 +783,10 @@ impl<W> PodNodeIndex<W> {
     where
         W: rk_store_api::WatchCursor,
     {
-        if let Some(hit) = self.try_lookup_locked(store, prefix, node_name) {
-            return Some(hit);
+        match self.try_lookup_locked(store, prefix, node_name) {
+            PodNodeIndexLookup::Hit(rev, keys) => return Some((rev, keys)),
+            PodNodeIndexLookup::Unconfirmed => return None,
+            PodNodeIndexLookup::Cold => {}
         }
         // Cold seed: paginate `/registry/pods/` at one pinned snapshot revision
         // and open a watch cursor strictly after it.
@@ -837,8 +841,17 @@ impl<W> PodNodeIndex<W> {
                 });
             }
         }
-        self.try_lookup_locked(store, prefix, node_name)
+        match self.try_lookup_locked(store, prefix, node_name) {
+            PodNodeIndexLookup::Hit(rev, keys) => Some((rev, keys)),
+            PodNodeIndexLookup::Cold | PodNodeIndexLookup::Unconfirmed => None,
+        }
     }
+}
+
+enum PodNodeIndexLookup {
+    Hit(Revision, Vec<Bytes>),
+    Cold,
+    Unconfirmed,
 }
 
 /// The typed REST request pipeline over a [`KvStore`].
