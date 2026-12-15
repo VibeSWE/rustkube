@@ -59,10 +59,10 @@ use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventTarget, EventType, reason};
 use crate::eviction::EvictionRequest;
 use crate::lifecycle::{
-    backoff_key, completes_on_success, container_argv, container_should_restart,
-    has_privileged_container, kubernetes_service_env, log_path, log_rel_path, pod_grace,
-    pod_resource_limits, pod_service_env, probe_kill_grace, pull_backoff_key, pull_policy,
-    resolve_env_with_service, resource_limits, restarts_on_failure, security_config,
+    backoff_key, container_argv, container_should_restart, has_privileged_container,
+    kubernetes_service_env, log_path, log_rel_path, pod_grace, pod_resource_limits,
+    pod_service_env, probe_kill_grace, pull_backoff_key, pull_policy, resolve_env_with_service,
+    resource_limits, restarts_on_failure, security_config,
 };
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
@@ -4997,30 +4997,25 @@ impl<E: KubeletEnv> Worker<E> {
     /// debug container runs again — for a `Never` pod any of whose
     /// containers was ever started in an earlier sandbox (the journal has an
     /// entry), nor for a pod whose app containers were all created and none
-    /// is to run again (a successful `OnFailure` one not stopped by the
-    /// kubelet while running; a held one, [`Self::held`]). Decided from the
-    /// journal, which holds the statuses from before the teardown and
-    /// survives a kubelet restart.
+    /// is to run again. F340-R5-2 (coordinator r6 (C)): "to run again" is
+    /// the one hold/restart decision ([`Self::next_action`]) at each app's
+    /// journal attempt — a held container that always restarts, a durable
+    /// replacement owed whatever the policy (F340-R3-5) and a container
+    /// never recorded all need the sandbox; a held one ([`Self::held_now`])
+    /// or one done for good (a successful `OnFailure` one not stopped by
+    /// the kubelet while running, under the effective policy: F340-R3-11)
+    /// does not. Decided from the journal, which holds the statuses from
+    /// before the teardown and survives a kubelet restart.
     fn sandbox_not_recreated(&self) -> bool {
         let j = &self.st.journal;
-        let policy = restart_policy(&self.pod);
-        if policy == "Never" {
+        if restart_policy(&self.pod) == "Never" {
             return !j.is_empty();
         }
+        let none = HashMap::new();
         let apps = app_containers(&self.pod);
-        // Upstream `runOnce`: the effective (container or pod) policy does
-        // not restart a success (F340-R3-11).
         let to_start = apps.iter().any(|c| {
-            j.get(&c.name).is_none_or(|e| {
-                // F340-R3-5: a replacement owed whatever the policy (a
-                // durable resize restart included) is reconciled here,
-                // before any withhold decision.
-                let succeeded = e.current.phase == Phase::Exited
-                    && e.current.exit.as_ref().is_some_and(|x| x.code == 0)
-                    && !e.replace
-                    && !self.replace_forced(&e.current.id);
-                !(e.held || (completes_on_success(c, policy) && succeeded))
-            })
+            let eff = self.effective(&none, &c.name);
+            !matches!(self.next_action(c, &eff), Next::Held | Next::Done)
         });
         !to_start && apps.iter().any(|c| j.contains_key(&c.name))
     }
@@ -5345,23 +5340,32 @@ impl<E: KubeletEnv> Worker<E> {
         Ok(Some(Outcome::Terminate))
     }
 
-    /// F-330 (2) / F340-R4-10: app container `c`, which the runtime holds no
-    /// record of, is (re)started by this worker — the phase counts it as
-    /// restarting, never as a final exit: a full wipe reruns it, or its
-    /// journal attempt is not final (a start in progress, a lost attempt the
-    /// policy restarts, a durable replacement obligation: [`Self::wants_restart`]),
-    /// unless it is held ([`Self::held`]) or the pod is being deleted.
-    fn will_start(&self, c: &v1::Container) -> bool {
+    /// F-330 (2) / F340-R4-10 / R5-5: app container `c` at its effective
+    /// attempt `eff` is (re)started by this worker — the phase counts it as
+    /// restarting, never as a final exit — per the one hold/restart
+    /// decision ([`Self::next_action`]): a restart (its policy, or an owed
+    /// replacement), an unknown one stopped first, a never-started record
+    /// that replaces an earlier run (an outstanding replacement intent left
+    /// `Created`, a failed retry setup: until it progresses past its
+    /// intent), and, with nothing recorded, a container a full wipe reruns.
+    /// Never while held or done, nor for a pod being deleted. A first
+    /// never-started record is `waiting`, as upstream.
+    fn will_start(&self, c: &v1::Container, eff: &Effective) -> bool {
         if self.pod.metadata.deletion_timestamp.is_some() {
             return false;
         }
-        match self.st.journal.get(&c.name) {
-            None => self.st.wiped.contains(&c.name),
-            Some(e) if e.held && !self.always_restarts(&c.name) => false,
-            Some(e) => {
-                let x = e.info(&self.uid);
-                x.state != ContainerRunState::Exited || self.wants_restart(c, &x)
+        match self.next_action(c, eff) {
+            Next::Start => self.st.wiped.contains(&c.name),
+            Next::Restart(_) | Next::StopUnknown(_) => true,
+            Next::Retry(_) => {
+                eff.previous.is_some()
+                    || self
+                        .st
+                        .journal
+                        .get(&c.name)
+                        .is_some_and(|e| e.replace || e.forced || e.last.is_some())
             }
+            Next::Keep | Next::Held | Next::Done => false,
         }
     }
 
@@ -7004,9 +7008,9 @@ impl<E: KubeletEnv> Worker<E> {
         // lists from its published status (upstream's 137 fold).
         let eff = self.effective(groups, &c.name);
         if eff.renderable && (eff.decided || eff.from_journal) {
-            inc.current = eff.current;
+            inc.current.clone_from(&eff.current);
             if !eff.decided {
-                inc.previous = eff.previous;
+                inc.previous.clone_from(&eff.previous);
             }
         }
         // F-340 rule 1: rendering is keyed on runtime evidence. A container
@@ -7042,18 +7046,18 @@ impl<E: KubeletEnv> Worker<E> {
         let waiting = waiting.filter(|_| running.is_none());
         let never = !restarts_on_failure(c, restart_policy(&self.pod));
         let app = find_spec(&self.pod, &c.name).is_some_and(|(_, init)| !init);
+        // F340-R5-5: an app's restart is pending exactly when the one
+        // hold/restart decision restarts it ([`Self::will_start`]), so the
+        // phase and the scheduler never disagree.
         let restart_pending = !terminating
-            && match inc.current.as_ref() {
-                Some(x) => {
-                    x.state == ContainerRunState::Exited
-                        && (self.st.spec_changed.contains(&x.id)
-                            || (app && self.owes_replacement(&c.name))
-                            || (!never
-                                && (self.st.probe_killed.contains(&x.id)
-                                    || self.journal_replace(&x.id))))
-                }
-                None => app && self.will_start(c),
-            };
+            && (inc.current.as_ref().is_some_and(|x| {
+                x.state == ContainerRunState::Exited
+                    && (self.st.spec_changed.contains(&x.id)
+                        || (app && self.owes_replacement(&c.name))
+                        || (!never
+                            && (self.st.probe_killed.contains(&x.id)
+                                || self.journal_replace(&x.id))))
+            }) || (app && self.will_start(c, &eff)));
         let started_image = inc
             .current
             .as_ref()
