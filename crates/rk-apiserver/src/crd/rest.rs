@@ -1364,11 +1364,13 @@ where
             }
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
             check_batch_object_size(&req).map_err(|e| ApiError::store(r.gr(), name, &e))?;
-            // No mutation starts after the request deadline.
-            crate::request_deadline::begin_write()?;
+            // No mutation starts after the request deadline; while it is
+            // in flight the request is not dropped at its deadline.
+            let submitting = crate::request_deadline::begin_write()?;
             let started = self.commit_clock();
             let committed = self.store.batch_txn(req).await;
             drop(charge);
+            drop(submitting);
             match committed {
                 Ok(resp) => {
                     self.observe_commit(kind, r.gr(), started);

@@ -129,6 +129,7 @@ pub use pipeline::{
     with_create_preconditions,
 };
 pub use registry::{ResourceDef, ResourceId};
+pub use request_deadline::Received;
 pub use rest::{
     PreBodyDecision, RawItem, RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut,
 };
