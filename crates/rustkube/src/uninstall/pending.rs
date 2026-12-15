@@ -75,7 +75,7 @@ impl Record {
         use rustix::fs::{Mode, OFlags, fsync, openat};
         let fd = openat(dir, ".", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty());
         fd.and_then(fsync)
-            .map_err(|e| format!("sync removal parent (pending {}): {e}", self.0.display()))?;
+            .map_err(|e| format!("sync removal parent failed ({e}), verify the final tree state before clearing pending {}", self.0.display()))?;
         self.cancel()
     }
 

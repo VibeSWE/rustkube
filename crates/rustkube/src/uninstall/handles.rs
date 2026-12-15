@@ -702,7 +702,9 @@ fn stage(
     id: &Ident,
 ) -> Result<(OsString, super::pending::Record), String> {
     for n in 0..64_u32 {
-        let staged = OsString::from(format!(".rk-uninstall-{}-{n}", std::process::id()));
+        // bpffs reserves names containing a dot. Keep a single component
+        // valid on both ordinary filesystems and the proxy pin mount.
+        let staged = OsString::from(format!("rk-uninstall-{}-{n}", std::process::id()));
         let record = super::pending::Record::prepare(at, &at.with_file_name(&staged), id)?;
         let moved =
             rustix::fs::renameat_with(dir, name, dir, &staged, rustix::fs::RenameFlags::NOREPLACE);

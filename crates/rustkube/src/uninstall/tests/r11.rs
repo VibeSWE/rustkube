@@ -166,8 +166,8 @@ fn r10_4_retry_reports_the_interrupted_tree_without_sweeping_siblings() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let (data, layout) = r10::data_layout(&root, &[]);
-    let sibling = root.join(format!(".rk-uninstall-{}-0", std::process::id()));
-    let staged = root.join(format!(".rk-uninstall-{}-1", std::process::id()));
+    let sibling = root.join(format!("rk-uninstall-{}-0", std::process::id()));
+    let staged = root.join(format!("rk-uninstall-{}-1", std::process::id()));
     std::fs::create_dir(&sibling).unwrap();
     std::fs::write(sibling.join("keep"), b"unrelated").unwrap();
     let hook = crate::testhook::set(|point| {
@@ -200,7 +200,7 @@ fn r10_4_final_rmdir_failure_restores_the_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let (data, layout) = r10::data_layout(&root, &[]);
-    let staged = root.join(format!(".rk-uninstall-{}-0", std::process::id()));
+    let staged = root.join(format!("rk-uninstall-{}-0", std::process::id()));
     let hook = crate::testhook::set(move |point| {
         if point == "u11-rmdir" {
             std::fs::write(staged.join("late"), b"keep").unwrap();
