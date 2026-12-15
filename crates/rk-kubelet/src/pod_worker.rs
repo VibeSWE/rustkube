@@ -804,6 +804,27 @@ struct UnconfirmedStart {
     alloc: Option<ContainerAlloc>,
 }
 
+/// F340-R5-7 (coordinator r6 (B)): one container's effective attempt
+/// ([`PodWorker::effective`]): what is scheduled, rendered and counted for
+/// the phase.
+#[derive(Clone, Debug, Default)]
+struct Effective {
+    /// The newest applicable attempt.
+    current: Option<ContainerInfo>,
+    /// The attempt before it (`lastState`).
+    previous: Option<ContainerInfo>,
+    /// `current` is the journal's record: the runtime lists no incarnation
+    /// of the container, or only an older one.
+    from_journal: bool,
+    /// `current` is the kubelet's final decision on the listed attempt
+    /// (F340-R4-12 / R5-6).
+    decided: bool,
+    /// `current` renders as observed: a runtime record, a durable real
+    /// exit or a decision — never a recovery guess, a held seed or a
+    /// published hint (those render from the published status).
+    renderable: bool,
+}
+
 /// F-312: a container whose create or start the runtime refused is not
 /// tried again before `at`. The runtime events of that attempt (create,
 /// remove) wake the worker at once, so pacing by the wake-up delay alone
@@ -4650,7 +4671,8 @@ impl<E: KubeletEnv> Worker<E> {
             return false;
         }
         apps.iter().all(|c| {
-            self.current_or_journal(groups, &c.name)
+            self.effective(groups, &c.name)
+                .current
                 .is_some_and(|x| x.state == ContainerRunState::Exited && !self.wants_restart(c, &x))
         })
     }
@@ -4668,7 +4690,7 @@ impl<E: KubeletEnv> Worker<E> {
             if is_sidecar(c) || i < progress {
                 continue;
             }
-            if let Some(x) = self.current_or_journal(groups, &c.name) {
+            if let Some(x) = self.effective(groups, &c.name).current {
                 if x.state == ContainerRunState::Exited
                     && !x.succeeded()
                     && !exit_restarts(c, policy, &x)
@@ -4715,7 +4737,7 @@ impl<E: KubeletEnv> Worker<E> {
             }
             Some(x) => Box::pin(self.restart(c, x, true)).await? && gated,
             // F-340: a sidecar the runtime lost restarts as `previous + 1`.
-            None => match self.journal_info(groups, &c.name) {
+            None => match self.effective(groups, &c.name).current {
                 // F340-R4-8: a definitely unstarted intent is retried as is.
                 Some(p) if p.state == ContainerRunState::Created => {
                     Box::pin(self.start(c, p.attempt, true)).await? && gated
@@ -4743,7 +4765,7 @@ impl<E: KubeletEnv> Worker<E> {
     ) -> Result<bool> {
         let pod = Arc::clone(&self.pod);
         let policy = restart_policy(&pod);
-        match self.journal_info(groups, &c.name) {
+        match self.effective(groups, &c.name).current {
             // F340-R4-8: a definitely unstarted intent is retried as is.
             Some(p) if p.state == ContainerRunState::Created => {
                 Box::pin(self.start(c, p.attempt, true)).await?;
@@ -4783,10 +4805,15 @@ impl<E: KubeletEnv> Worker<E> {
                 .max(observed_init_progress(&pod, groups));
         }
         for (i, c) in pod.spec.init_containers.iter().enumerate() {
-            let decided = self.decided(groups, &c.name);
-            let cur = decided
-                .as_ref()
-                .or_else(|| groups.get(&c.name).and_then(|g| g.current.as_ref()));
+            // The listed incarnation (or the decision on it); a container
+            // the runtime lost is [`Self::start_lost_init`]'s.
+            let eff = self.effective(groups, &c.name);
+            let listed = groups.get(&c.name).and_then(|g| g.current.as_ref());
+            let cur = if eff.decided {
+                eff.current.as_ref()
+            } else {
+                listed
+            };
             let previously_initialized = self.st.initialized || i < self.st.init_progress;
             if is_sidecar(c) {
                 let up = Box::pin(self.sync_sidecar(c, cur, groups)).await?;
@@ -4888,7 +4915,7 @@ impl<E: KubeletEnv> Worker<E> {
             // only an older one): decided like an exited container
             // (`restartPolicy`; a successful `OnFailure` or any `Never`
             // container is not run again).
-            match self.current_or_journal(groups, &c.name) {
+            match self.effective(groups, &c.name).current {
                 Some(x) if x.is_running() => {}
                 Some(x) if x.state == ContainerRunState::Unknown => self.stop_unknown(&x).await,
                 Some(x) if x.state == ContainerRunState::Exited => {
@@ -5008,23 +5035,50 @@ impl<E: KubeletEnv> Worker<E> {
         .max(floor)
     }
 
-    /// F-340: the journal's record of `name` when the runtime holds no
-    /// incarnation of it, or only an older one: the journal never goes back
-    /// to an older attempt (a partial removal, a stale snapshot).
-    fn journal_info(
-        &self,
-        groups: &HashMap<String, Incarnations>,
-        name: &str,
-    ) -> Option<ContainerInfo> {
-        let e = self.st.journal.get(name)?;
+    /// F340-R5-7 (coordinator r6 (B)): the one effective-attempt selector
+    /// for container `name`. The journal's attempt when the runtime holds no
+    /// incarnation of it, or only an older one (the journal never goes back
+    /// to an older attempt: a partial removal, a stale snapshot); the
+    /// journal's decision on the listed attempt ([`Self::decided`]); else
+    /// the runtime's current incarnation.
+    fn effective(&self, groups: &HashMap<String, Incarnations>, name: &str) -> Effective {
+        let inc = groups.get(name).cloned().unwrap_or_default();
+        let listed = Effective {
+            renderable: inc.current.is_some(),
+            current: inc.current.clone(),
+            previous: inc.previous.clone(),
+            ..Effective::default()
+        };
+        let Some(e) = self.st.journal.get(name) else {
+            return listed;
+        };
         if let Some(d) = self.decided(groups, name) {
-            return Some(d);
+            return Effective {
+                current: Some(d),
+                previous: inc.previous,
+                from_journal: true,
+                decided: true,
+                renderable: true,
+            };
         }
-        let rt = groups.get(name).and_then(|g| g.current.as_ref());
-        if rt.is_some_and(|x| x.attempt >= e.current.attempt) {
-            return None;
+        if inc
+            .current
+            .as_ref()
+            .is_some_and(|x| x.attempt >= e.current.attempt)
+        {
+            return listed;
         }
-        Some(e.info(&self.uid))
+        Effective {
+            current: Some(e.info(&self.uid)),
+            previous: e
+                .last
+                .as_ref()
+                .filter(|l| !l.synthetic)
+                .and_then(|_| e.last_info(&self.uid)),
+            from_journal: true,
+            decided: false,
+            renderable: e.current.phase == Phase::Exited && !quiet_attempt(&e.current) && !e.held,
+        }
     }
 
     /// F340-R4-12: the journal's durable decision on the very attempt the
@@ -5090,17 +5144,6 @@ impl<E: KubeletEnv> Worker<E> {
                 .await;
         }
         self.set_wake(UNKNOWN_STATE_RESYNC);
-    }
-
-    /// The runtime's current incarnation of `name`, unless the journal
-    /// holds a newer attempt.
-    fn current_or_journal(
-        &self,
-        groups: &HashMap<String, Incarnations>,
-        name: &str,
-    ) -> Option<ContainerInfo> {
-        self.journal_info(groups, name)
-            .or_else(|| groups.get(name).and_then(|g| g.current.clone()))
     }
 
     /// F-340: the kubelet stopped attempt `id` while it ran (journal
@@ -6879,7 +6922,12 @@ impl<E: KubeletEnv> Worker<E> {
         terminating: bool,
     ) -> ContainerView {
         let mut inc = groups.get(&c.name).cloned().unwrap_or_default();
-        if let Some(d) = self.decided(groups, &c.name) {
+        if let Effective {
+            current: Some(d),
+            decided: true,
+            ..
+        } = self.effective(groups, &c.name)
+        {
             inc.current = Some(d);
         }
         // F-340 rule 1: rendering is keyed on runtime evidence. A container
