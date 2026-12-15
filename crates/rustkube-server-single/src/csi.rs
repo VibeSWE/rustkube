@@ -535,7 +535,7 @@ impl MountInfoSource for NodeMounts {
     fn snapshot(&self) -> io::Result<MountTable> {
         let mut table = ProcSelfMountInfo.snapshot()?;
         if self.0.publish_mode() == PublishMode::Symlink {
-            table = table.with_mount_points(self.0.publications());
+            table = table.with_link_points(self.0.publications());
         }
         if let Some(extra) = &self.1 {
             table = table.with_mount_points(extra());
@@ -791,22 +791,28 @@ async fn recover(
 }
 
 /// The server path's synced desired state (see
-/// [`NodeCsi::ensure_reconstructed`]): with a complete list of this node's
-/// pods in hand, every reconstructed stage nobody publishes or wants is
-/// confirmed unowned ([`VolumeManager::confirm_unowned_stages`], rc17
-/// audit2 r8 S1: stage owners are derived from pod journals and the
-/// desired state, never from a journaled list); `false` while the API
-/// cannot be read (retried). Without an API client nothing is confirmed
-/// (the kubelet's orphan sweep still releases each pod).
+/// [`NodeCsi::ensure_reconstructed`]): one completed population pass over
+/// a complete list of this node's pods, resolved to every volume handle
+/// they name ([`OpResolver::wanted_handles`], rc17 audit2 r9 R9-2), then
+/// every reconstructed stage nobody publishes, wants or names is confirmed
+/// unowned ([`VolumeManager::confirm_unowned_stages`], rc17 audit2 r8 S1:
+/// stage owners are derived from pod journals and the desired state,
+/// never from a journaled list); `false` while the pass cannot complete
+/// (retried, nothing confirmed). Without an API client nothing is
+/// confirmed: such a stage stays staged and reported until the kubelet
+/// wants it again.
 async fn reconcile_departed(manager: &VolumeManager<Backend>, gate: &Gate) -> bool {
     let Some(resolver) = gate.resolver() else {
         return true;
     };
-    if let Err(why) = resolver.assigned_pods().await {
-        crate::log::warn("csi", "consumer_reconcile_deferred", why);
-        return false;
-    }
-    let confirmed = manager.confirm_unowned_stages(&std::collections::BTreeSet::new());
+    let wanted = match resolver.wanted_handles().await {
+        Ok(wanted) => wanted,
+        Err(why) => {
+            crate::log::warn("csi", "consumer_reconcile_deferred", why);
+            return false;
+        }
+    };
+    let confirmed = manager.confirm_unowned_stages(&wanted);
     if !confirmed.is_empty() {
         crate::log::info(
             "csi",
@@ -1321,8 +1327,11 @@ impl CsiVolumeHost for NodeCsi {
             }
             self.known().remove(pod_uid);
         }
-        self.gate.retire(pod_uid);
-        self.gate.sync_reservations(&self.manager.csi_holders());
+        // The pod is released after its own teardown; a stage it used stays
+        // reserved for its PV until the stage itself is gone (r9 R9-1).
+        let held = self.manager.csi_holders();
+        self.gate.retire(pod_uid, &held);
+        self.gate.sync_reservations(&held);
         let prefix = format!("{pod_uid}/");
         self.fs_group_warned
             .lock()
@@ -1789,6 +1798,14 @@ mod tests {
         blocking(move || m.teardown("uid-1"))
             .await
             .expect("teardown");
+        // The pod is released after its own unpublish; its stage is
+        // unstaged independently right after (rc17 audit2 r9 R9-1).
+        for _ in 0..400 {
+            if csi.driver().publications().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         assert!(csi.driver().publications().is_empty());
         assert_eq!(
             std::fs::read(vol_dir.join("hello")).expect("data kept"),
@@ -1820,7 +1837,7 @@ mod tests {
         assert!(
             !csi2
                 .manager
-                .confirm_unowned_stages(&std::collections::BTreeSet::new())
+                .confirm_unowned_stages(&BTreeSet::new())
                 .is_empty()
         );
         for _ in 0..400 {
@@ -2108,9 +2125,20 @@ mod tests {
             "volume stays in volumes_in_use while unstage is still in flight"
         );
         teardown.await.expect("join").expect("teardown");
+        // rc17 audit2 r9 R9-1: the pod's removal completes after its own
+        // unpublish; the stage (keyed on itself) leaves volumes_in_use only
+        // once NodeUnstageVolume and its cleanup completed.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !mgr.volumes_in_use().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "volume leaves volumes_in_use once unpublish + unstage complete"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(
-            mgr.volumes_in_use().is_empty(),
-            "volume leaves volumes_in_use once unpublish + unstage complete"
+            driver.call_count(rk_csi_node::csi::NODE_UNSTAGE_VOLUME) >= 1,
+            "the stage left volumes_in_use only through NodeUnstageVolume"
         );
         csi.shutdown();
     }
@@ -2505,9 +2533,9 @@ mod tests {
             Box::pin(async { Ok(crate::csi_gate::Fresh::for_tests(&["ReadWriteOnce"])) })
         }
 
-        fn assigned_pods(
+        fn wanted_handles(
             &self,
-        ) -> crate::csi_gate::BoxFuture<'_, Result<BTreeSet<String>, String>> {
+        ) -> crate::csi_gate::BoxFuture<'_, Result<BTreeSet<(String, String)>, String>> {
             self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.stall {
                 Box::pin(std::future::pending())
