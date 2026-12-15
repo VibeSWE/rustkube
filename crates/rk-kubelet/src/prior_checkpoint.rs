@@ -37,7 +37,9 @@
 //!   lag (an exit 0 that was never published) and cannot stand in for it.
 //!   Every change rewrites the whole file (`<name>.tmp` → `fsync` → `rename`
 //!   → directory `fsync`): a crash leaves the old or the new file, never a
-//!   mix. A failed write changes nothing, in memory or on disk.
+//!   mix. A failed write leaves the cache unchanged, but the rename may
+//!   already be visible. The next update must synchronize the whole file
+//!   before acknowledging even a section that matches the cache.
 //! * **When re-read:** at kubelet start ([`PriorCheckpoint::new`]); a pod
 //!   worker takes its entry when it starts. Evidence (F-340 r5): this
 //!   checkpoint and the runtime's own records only; the published status
@@ -161,6 +163,9 @@ enum FileState {
 #[derive(Debug)]
 struct Inner {
     entries: BTreeMap<String, Sections>,
+    /// A failed synchronized write may have installed a different body.
+    /// Only a successful whole-file replacement clears this under the lock.
+    rewrite_required: bool,
     state: FileState,
     /// The damaged file is still at [`PRIOR_FILE`] (setting it aside failed).
     aside_pending: bool,
@@ -472,6 +477,7 @@ impl PriorCheckpoint {
         let inventory = read_inventory(&store);
         let mut inner = Inner {
             entries: read.entries,
+            rewrite_required: false,
             state: read.state,
             aside_pending: read.aside,
             uncertain: read.uncertain,
@@ -628,7 +634,7 @@ impl PriorCheckpoint {
     }
 
     /// Durably replaces pod `uid`'s history with `recs` (none: removes it).
-    /// Unchanged history writes nothing.
+    /// Unchanged history writes nothing unless a failed write needs repair.
     ///
     /// # Errors
     /// As [`Self::record_section`].
@@ -652,7 +658,7 @@ impl PriorCheckpoint {
     }
 
     /// Durably replaces pod `uid`'s container journal with `entries` (none:
-    /// removes it). Unchanged entries write nothing.
+    /// removes it). Unchanged entries write nothing unless repairing a failed write.
     ///
     /// # Errors
     /// As [`Self::record_section`].
@@ -683,14 +689,14 @@ impl PriorCheckpoint {
 
     /// Durably replaces section `tag` of pod `uid` with `lines` (an empty
     /// slice clears it); the pod's other sections are kept. Unchanged lines
-    /// write nothing. Lines are opaque, stored as given.
+    /// write nothing unless repairing a failed write. Lines are opaque.
     ///
     /// # Errors
     /// A line holding a raw `\n`, a whitespace or control `tag`, an opaque
     /// section over [`MAX_SECTION`] or a file over [`MAX_FILE`] bytes
     /// ([`HISTORY`] not counted for either), a newer file
-    /// on disk, or a storage error (including the directory `fsync`);
-    /// nothing then changes, in memory or on disk.
+    /// on disk, or a storage error. A failed directory `fsync` may leave
+    /// the new file visible. The cache retains the last acknowledged body.
     pub fn record_section(&self, uid: &str, tag: char, lines: &[String]) -> Result<()> {
         if uid.is_empty()
             || !tag_ok(tag)
@@ -753,9 +759,10 @@ impl PriorCheckpoint {
         }
         let mut sections = g.entries.get(uid).cloned().unwrap_or_default();
         f(&mut sections);
-        if g.entries
-            .get(uid)
-            .map_or(sections.is_empty(), |old| *old == sections)
+        if !g.rewrite_required
+            && g.entries
+                .get(uid)
+                .map_or(sections.is_empty(), |old| *old == sections)
         {
             return Ok(());
         }
@@ -786,8 +793,12 @@ impl PriorCheckpoint {
                 g.marker_absent = false;
             }
         }
+        // The error cannot distinguish a failure before rename from one
+        // after it. Never authorize cleanup from cached equality alone.
+        g.rewrite_required = true;
         self.store.store_synced(PRIOR_FILE, body.as_bytes())?;
         g.entries = next;
+        g.rewrite_required = false;
         Ok(())
     }
 }
