@@ -3979,13 +3979,23 @@ impl<E: KubeletEnv> Worker<E> {
             }
             let full_id = format!("{}{}", crate::status::CONTAINER_ID_PREFIX, cur.id);
             let prev = reported.get(full_id.as_str());
-            if let Some(s) = prev.filter(|s| !s.image.is_empty()) {
+            // A status PUT may never have succeeded. Match both ID and
+            // attempt, so an older listed exit cannot borrow a successor's
+            // image or revive a spent replacement.
+            let recorded = self
+                .st
+                .journal
+                .get(&cur.name)
+                .filter(|e| e.current.id == cur.id && e.current.attempt == cur.attempt)
+                .and_then(|e| e.image.as_ref());
+            if let Some(image) = recorded
+                .or_else(|| prev.map(|s| &s.image))
+                .filter(|s| !s.is_empty())
+            {
                 // The image the container was created from (detects a spec
                 // change made while the kubelet was down, or one whose
                 // replacement had not started yet).
-                self.st
-                    .started_image
-                    .insert(cur.id.clone(), s.image.clone());
+                self.st.started_image.insert(cur.id.clone(), image.clone());
                 // Exited, but never reported as a final `terminated` exit
                 // (still `running`, or `waiting` on its replacement: a
                 // pull / start failure or back-off) and created from an
@@ -3993,8 +4003,8 @@ impl<E: KubeletEnv> Worker<E> {
                 if cur.state == ContainerRunState::Exited
                     && !init
                     && !superseded
-                    && s.state.terminated.is_none()
-                    && s.image != spec.image
+                    && prev.is_some_and(|s| s.state.terminated.is_none())
+                    && *image != spec.image
                 {
                     self.st.spec_changed.insert(cur.id.clone());
                 }
@@ -6157,7 +6167,13 @@ impl<E: KubeletEnv> Worker<E> {
     /// is about to be started, before anything is created; the attempt
     /// never goes back. Returns the entry before it, for
     /// [`Self::journal_rollback`].
-    fn journal_intend(&mut self, name: &str, attempt: u32, id: &str) -> Result<Option<Entry>> {
+    fn journal_intend(
+        &mut self,
+        c: &v1::Container,
+        attempt: u32,
+        id: &str,
+    ) -> Result<Option<Entry>> {
+        let name = c.name.as_str();
         let before = self.st.journal.get(name).cloned();
         let kind = container_kind(&self.pod, name).unwrap_or_default();
         let newer = match self.st.journal.get_mut(name) {
@@ -6191,6 +6207,9 @@ impl<E: KubeletEnv> Worker<E> {
                     before.as_ref().map_or(0, |e| e.current.attempt)
                 ),
             ));
+        }
+        if let Some(entry) = self.st.journal.get_mut(name) {
+            entry.image = Some(c.image.clone());
         }
         if let Err(e) = self.persist_journal() {
             self.journal_restore(name, before);
@@ -7100,7 +7119,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
         // F-340 (R2-7): the attempt is durably recorded before anything is
         // created, so a crash after the start never runs it twice.
-        let before = match self.journal_intend(&c.name, attempt, &cfg.id) {
+        let before = match self.journal_intend(c, attempt, &cfg.id) {
             Ok(before) => before,
             Err(e) => {
                 self.history_not_written(c, &fp, &e).await;

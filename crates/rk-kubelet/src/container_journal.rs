@@ -50,6 +50,11 @@
 //! @2 name kind flags  attempt id phase started code signal finished synth reason  [last: 9 fields | -]
 //! ```
 //!
+//! An `@3` line inserts the escaped spec image after the flags. It
+//! belongs only to the current attempt and is saved before Create so
+//! adoption works even if no status write succeeded. Older records
+//! without image evidence still use `@2`. Older readers reject `@3`.
+//!
 //! `kind`: `i` init, `a` app, `e` ephemeral. `flags`: any of `r` (replace),
 //! `f` (forced replace), `h` (held), `u` (definitely unstarted intent,
 //! F340-R4-8), `c` (continuity of an ephemeral container's unissued first
@@ -78,6 +83,7 @@ pub const LOST_REASON: &str = "Unknown";
 pub const MAX_REASON: usize = 256;
 /// Line format marker (never a container name: not a DNS label).
 const FORMAT: &str = "@2";
+const IMAGE_FORMAT: &str = "@3";
 
 /// Which list of the pod spec a container is in.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -167,6 +173,9 @@ pub struct Entry {
     pub kind: Kind,
     /// The highest attempt.
     pub current: Attempt,
+    /// Spec image of this exact local creation intent, absent on older
+    /// records and attempts known only from a runtime or API observation.
+    pub image: Option<String>,
     /// The termination before it (`lastState`).
     pub last: Option<Attempt>,
     /// The kubelet stopped this attempt while it ran (a sandbox teardown or
@@ -221,6 +230,7 @@ impl Entry {
             name: name.to_owned(),
             kind,
             current: attempt_of(o),
+            image: None,
             last: None,
             replace: false,
             forced: false,
@@ -251,6 +261,7 @@ impl Entry {
             {
                 return false;
             }
+            self.image = None;
             let old = core::mem::replace(&mut self.current, attempt_of(o));
             if old.phase == Phase::Exited {
                 self.last = Some(old);
@@ -527,11 +538,19 @@ pub fn encode(e: &Entry) -> String {
         }
     }
     let mut f = vec![
-        FORMAT.to_owned(),
+        if e.image.is_some() {
+            IMAGE_FORMAT
+        } else {
+            FORMAT
+        }
+        .to_owned(),
         escape_field(&e.name),
         kind.to_owned(),
         flags,
     ];
+    if let Some(image) = &e.image {
+        f.push(escape_field(image));
+    }
     push_attempt(&mut f, &e.current);
     match &e.last {
         Some(l) => push_attempt(&mut f, l),
@@ -596,6 +615,7 @@ fn decode_legacy(line: &str) -> Option<Entry> {
     Some(Entry {
         name,
         kind: Kind::App,
+        image: None,
         current: Attempt {
             attempt,
             id,
@@ -624,7 +644,8 @@ fn decode_legacy(line: &str) -> Option<Entry> {
 #[must_use]
 pub fn decode(line: &str) -> Option<Entry> {
     let mut p = line.split('\t');
-    if p.next()? != FORMAT {
+    let format = p.next()?;
+    if !matches!(format, FORMAT | IMAGE_FORMAT) {
         return decode_legacy(line);
     }
     let name = unescape_field(p.next()?)?;
@@ -641,6 +662,11 @@ pub fn decode(line: &str) -> Option<Entry> {
     {
         return None;
     }
+    let image = if format == IMAGE_FORMAT {
+        Some(unescape_field(p.next()?)?)
+    } else {
+        None
+    };
     let current = parse_attempt(&mut p)?;
     let rest: Vec<&str> = p.collect();
     let last = match rest.as_slice() {
@@ -651,6 +677,7 @@ pub fn decode(line: &str) -> Option<Entry> {
     let entry = Entry {
         name,
         kind,
+        image,
         current,
         last,
         replace: flags.contains('r') || flags.contains('f'),
@@ -1040,6 +1067,25 @@ mod tests {
         let mut f = e;
         assert!(!f.observe(&obs(1, Phase::Exited, Some(0))));
         assert!(f.decided && f.current.exit.as_ref().is_some_and(|x| x.code == 137));
+    }
+
+    #[test]
+    fn creation_image_follows_only_its_own_attempt() {
+        let mut e = Entry::first("app", Kind::App, &obs(0, Phase::Intent, None));
+        let old = encode(&e);
+        assert_eq!(decode(&old), Some(e.clone()));
+        assert_eq!(decode(&old.replacen("@2", "@3", 1)), None);
+        e.image = Some("registry.local/a:1\tline\nnext".to_owned());
+        e.unstarted = true;
+        let mut back = decode(&encode(&e)).expect("intent");
+        assert_eq!(back, e);
+        assert!(back.observe(&obs(0, Phase::Running, None)));
+        assert_eq!(back.image, e.image);
+        assert!(back.observe(&obs(0, Phase::Exited, Some(0))));
+        assert_eq!(back.image, e.image);
+        assert!(back.intend(1, "new"));
+        assert_eq!(back.image, None);
+        assert_eq!(decode(&encode(&back)), Some(back));
     }
 
     fn bare_entry(name: &str) -> Entry {

@@ -67,8 +67,8 @@
 //!   taken as empty. Every write first reads it again, and fails until a
 //!   read succeeds.
 //! * **Bounded by the pods, never by a count (F340-R3-13):** the
-//!   [`HISTORY`] section holds one constant-size record per container name
-//!   of the pod (reasons cut to [`MAX_REASON`] bytes), and names come only
+//!   [`HISTORY`] section holds one record per container name, with at most
+//!   one spec image and reasons cut to [`MAX_REASON`] bytes. Names come only
 //!   from the pod's spec and its ephemeral containers: an admitted pod's
 //!   own API object bounds them, so the history of every admitted pod — and
 //!   the seeding of a large pod on upgrade — always fits, and no start ever
@@ -78,6 +78,7 @@
 //!
 //! # Rollback contract (F340-R3-14)
 //!
+//! An r13 reader rejects F-330’s `@3` records with a creation image.
 //! An r10 reader rejects r11's optional `@2` flag `c`. Validation covers
 //! every history section in the file. A single such entry can therefore
 //! make the checkpoint unreadable by r10 for all pods on this node.
