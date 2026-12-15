@@ -82,6 +82,22 @@ pub struct Handles {
     nested: Vec<PathBuf>,
     /// CNI journal dirs the scan read, with the directory it read.
     journals: std::cell::RefCell<Vec<(PathBuf, Ident)>>,
+    /// R9-5: the binary's aliases the scan found ours, each with the entry
+    /// it found ([`Self::record_alias`]).
+    aliases: std::cell::RefCell<Vec<(PathBuf, AliasId)>>,
+}
+
+/// F-324 R9-5: an alias as the scan found it ours: the entry's device and
+/// inode (a hard link: the installed binary's), and for a symlink its
+/// target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AliasId {
+    /// The entry's device.
+    pub dev: u64,
+    /// The entry's inode.
+    pub ino: u64,
+    /// A symlink's target (`None`: a hard link of the binary).
+    pub link: Option<Vec<u8>>,
 }
 
 /// The prefix of a step result whose CNI journal changed provenance
@@ -350,6 +366,21 @@ impl Handles {
             Ok(None) => {}
             Err(e) => skipped.push((root.to_path_buf(), e)),
         }
+    }
+
+    /// R9-5: records that the scan found the alias `path` ours as `id`;
+    /// only that entry is removed ([`Self::pin_plan`]).
+    pub fn record_alias(&self, path: &Path, id: AliasId) {
+        self.aliases.borrow_mut().push((path.to_path_buf(), id));
+    }
+
+    /// The entry the scan found the alias `path` ours as.
+    fn alias(&self, path: &Path) -> Option<AliasId> {
+        self.aliases
+            .borrow()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, id)| id.clone())
     }
 
     /// The CNI journal dir `dir` for the scan, through the handles; the

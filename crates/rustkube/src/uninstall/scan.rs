@@ -11,7 +11,7 @@ use rk_cni::overlay::AF_BRIDGE;
 use rustkube_server_single::node_network::HostRoute;
 use rustkube_server_single::pod_overlay::REPLY_TABLE;
 
-use super::handles::Handles;
+use super::handles::{AliasId, Handles};
 use super::overlay::is_overlay_rule;
 use super::{
     BIN_ALIASES, CNI_NETWORK, CniAttachment, HostportRules, KNOWN_NFT_TABLES, Layout,
@@ -601,6 +601,8 @@ pub fn parse_nft_tables(text: &str) -> Vec<(String, String)> {
 /// [`UNINSTALL_SCRIPT`]. F-324 R8-6: the evidence is read relative to the
 /// bin dir's handle (a root of this uninstall), never by name; the plan
 /// pins it and [`Handles::act_pinned`] checks it again before the unlink.
+/// R9-5: each alias found ours is recorded with its entry
+/// ([`Handles::record_alias`]); only that entry is ever removed.
 #[must_use]
 pub fn our_aliases(handles: &Handles, bin: &Path) -> Vec<PathBuf> {
     use rustix::fs::{AtFlags, FileType};
@@ -624,19 +626,28 @@ pub fn our_aliases(handles: &Handles, bin: &Path) -> Vec<PathBuf> {
         let Some((dev, ino, kind)) = id(n, AtFlags::SYMLINK_NOFOLLOW) else {
             continue;
         };
-        let ours = if kind == FileType::Symlink {
-            let target_named = rustix::fs::readlinkat(&fd, n, Vec::new()).is_ok_and(|t| {
+        let (ours, link) = if kind == FileType::Symlink {
+            let target = rustix::fs::readlinkat(&fd, n, Vec::new()).ok();
+            let target_named = target.as_ref().is_some_and(|t| {
                 Path::new(std::ffi::OsStr::from_bytes(t.as_bytes()))
                     .file_name()
                     .is_some_and(|f| f == "rustkube")
             });
             let same =
                 id(n, AtFlags::empty()).map(|(d, i, _)| (d, i)) == bin_id && bin_id.is_some();
-            target_named || same
+            (
+                (target_named || same) && target.is_some(),
+                target.map(|t| t.as_bytes().to_vec()),
+            )
         } else {
-            kind == FileType::RegularFile && Some((dev, ino)) == bin_id
+            (
+                kind == FileType::RegularFile && Some((dev, ino)) == bin_id,
+                None,
+            )
         };
         if ours {
+            // R9-5: the entry found ours is the only one ever removed.
+            handles.record_alias(&dir.join(name), AliasId { dev, ino, link });
             out.push(dir.join(name));
         }
     }
