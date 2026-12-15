@@ -371,3 +371,52 @@ async fn f340_r8_4_lost_reply_never_replays() {
     first_launch(true, Cut::LostReply).await;
     first_launch(false, Cut::LostReply).await;
 }
+
+/// Keep the one-write boundary too. A failed pre-Start spend must leave
+/// the first attempt recoverable without a create/remove event loop.
+#[tokio::test]
+async fn f340_r8_4_failed_spend_backs_off_before_first_launch() {
+    use rk_kubelet::prior_checkpoint::PRIOR_FILE;
+
+    let store = Arc::new(CheckpointDir::in_memory_fresh());
+    let h = on_store(&store).await;
+    store.fail_writes_of(PRIOR_FILE, 1);
+    let mut once = container("once");
+    once.restart_policy = Some("Never".to_owned());
+    let uid = h.create_pod(&pod("web", vec![once])).metadata.uid;
+    wait_until("spend failed", Duration::from_secs(10), || {
+        h.has_event("Failed", "failed to record container history")
+    })
+    .await;
+    // Use real time while a broken retry loop might starve virtual time.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let saved = read_entry(&store, &uid, "once");
+    assert!(saved.unstarted && saved.current.phase == Phase::Intent);
+    assert!(starts(&h, "once").is_empty());
+    assert_eq!(
+        h.ops_matching("create once#").len(),
+        1,
+        "failed spend bypassed retry delay"
+    );
+    assert!(
+        h.containers_named(&uid, "once")
+            .iter()
+            .any(|x| x.state == ContainerRunState::Created)
+    );
+    assert!(
+        h.api
+            .history::<rk_api_core::core_v1::Pod>(NS, "web")
+            .iter()
+            .all(|p| {
+                !matches!(p.status.phase.as_str(), "Failed" | "Succeeded")
+                    && status_of(p, "once").is_none_or(|s| s.state.running.is_none())
+            })
+    );
+    tokio::time::pause();
+    store.fail_writes_of(PRIOR_FILE, u32::MAX);
+    wait_until("journal writable", LIMIT, || running(&h, "web", "once")).await;
+    assert_eq!(starts(&h, "once"), ["start once#0"]);
+    let started = read_entry(&store, &uid, "once");
+    assert!(!started.unstarted && started.current.phase == Phase::Running);
+    h.kubelet.shutdown().await;
+}

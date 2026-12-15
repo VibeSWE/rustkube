@@ -618,15 +618,24 @@ async fn f340_r4_6_a_failed_flush_publishes_nothing() {
         ContainerScript::exits_after(Duration::from_secs(3_600), 0),
     );
     h.rt.exit_after_start_replies("done", 1);
-    store.fail_writes_of(rk_kubelet::prior_checkpoint::PRIOR_FILE, 1);
+    // The local intent is first durable as unissued, then spent before
+    // Start. Fail the following write, which records the actual exit.
+    store.fail_writes_of(rk_kubelet::prior_checkpoint::PRIOR_FILE, 2);
     let mut p = pod("job", vec![container("done")]);
     p.spec.restart_policy = "OnFailure".to_owned();
-    h.create_pod(&p);
+    let uid = h.create_pod(&p).metadata.uid;
     wait_until("done started", Duration::from_secs(60), || {
         !starts(&h, "done").is_empty()
     })
     .await;
     tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(h.op_index("exited done#0 code=0").is_some());
+    let saved = super::f340_r8::read_entry(&store, &uid, "done");
+    assert_eq!(
+        saved.current.phase,
+        rk_kubelet::container_journal::Phase::Intent
+    );
+    assert!(!saved.unstarted && saved.current.exit.is_none());
     let published = |h: &Harness| {
         h.api
             .history::<v1::Pod>(crate::harness::NS, "job")
