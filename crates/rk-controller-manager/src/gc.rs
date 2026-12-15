@@ -1241,7 +1241,9 @@ impl DependencyGraph {
     /// Updates a still-virtual owner's stored coordinates once a live lookup
     /// confirms `uid` exists at `(api_version, kind, namespace, name)`, and
     /// returns work items for dependents whose reference to `uid` mismatches
-    /// those real coordinates (without removing any dependent edge).
+    /// those real coordinates (without removing any dependent edge). Decide
+    /// whether to retry under the same lock, as the informer can observe the
+    /// owner or remove its last edge during the GET.
     pub(crate) fn confirm_virtual_owner(
         &mut self,
         uid: &str,
@@ -1249,9 +1251,17 @@ impl DependencyGraph {
         kind: &str,
         namespace: &str,
         name: &str,
-    ) -> Vec<GcKey> {
+    ) -> (Vec<GcKey>, ReconcileAction) {
         let Some(node) = self.nodes.get_mut(uid) else {
-            return Vec::new();
+            return (Vec::new(), ReconcileAction::Done);
+        };
+        // Upstream garbagecollector.go:369-374. A matching GET is not an
+        // informer observation. The owner's entire lifetime can fit between
+        // two lists, leaving no deletion event to wake its dependents.
+        let action = if !node.observed && !node.dependents.is_empty() {
+            ReconcileAction::Requeue
+        } else {
+            ReconcileAction::Done
         };
         if !node.observed {
             node.api_version = api_version.to_owned();
@@ -1285,7 +1295,7 @@ impl DependencyGraph {
                 verify.push(GcKey::Delete(dep_uid));
             }
         }
-        verify
+        (verify, action)
     }
 
     /// Returns work items for dependents of `uid` that reference any
@@ -3967,11 +3977,11 @@ where
                 let (av, kind, ns, name) = &coord;
                 match self.lookup_any_version(uid, av, kind, ns, name).await? {
                     Lookup::Present(m) if m.uid == uid => {
-                        let verify = self.state.with_graph(|g| {
+                        let (verify, action) = self.state.with_graph(|g| {
                             g.confirm_virtual_owner(uid, av, kind, &m.namespace, &m.name)
                         });
                         self.state.enqueue_all(verify);
-                        return Ok(ReconcileAction::Done);
+                        return Ok(action);
                     }
                     Lookup::Uncertain => any_uncertain = true,
                     Lookup::UnknownKind | Lookup::CrossScope => any_kept_unverified = true,
