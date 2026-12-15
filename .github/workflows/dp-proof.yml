@@ -203,7 +203,7 @@ jobs:
           def load(p):
               d = {}
               try:
-                  for l in open(p):
+                  for l in open(p, encoding="utf-8", errors="replace"):
                       f = l.split(None, 5)
                       if len(f) >= 3 and f[0] == "CASE":
                           tg = f[3] if len(f) > 3 and f[3].startswith("[") and f[3].endswith("]") else "-"

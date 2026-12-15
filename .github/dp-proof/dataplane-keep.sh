@@ -85,7 +85,9 @@ GUARDS=" r9_restart_no_udp_slice_down r9_service_only_change_live r9_service_emp
 # reported INFO, never counted
 INFO_IDS=" r9_r10_local_shared_np_extip_withdrawn_live "
 case_line() { # id PASS|FAIL text; with CASE_INFO set (the superseded r7/r8 semantics) the line is INFO, never counted
-  local t="${TAG[$1]:-[parity]}"; [ "${GUARDS/ $1 /}" != "$GUARDS" ] && t="[parity] guard"
+  # a guard keeps its counted tag when it has one (r13b printed udp_reject_vip_nodeport_collision as "[parity] guard" although
+  # it carries [RC16FC07-R12-REJVIP])
+  local t="${TAG[$1]:-[parity]}"; [ "${GUARDS/ $1 /}" != "$GUARDS" ] && t="$t guard"
   if [ "${INFO_IDS/ $1 /}" != "$INFO_IDS" ]; then echo "CASE ${1}_info INFO $t (would-be $2): ${*:3}" | tee -a "$O/cases.txt"; return; fi
   if [ -n "${CASE_INFO:-}" ]; then echo "CASE ${1}_info INFO (would-be $2; $CASE_INFO): ${*:3}"; else echo "CASE $1 $2 $t ${*:3}"; fi | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
