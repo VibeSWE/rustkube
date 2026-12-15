@@ -645,6 +645,36 @@ pub fn resolve_host(
     )
 }
 
+/// F-324 R10-2: an unreadable voter may force the fixed plan, but
+/// cannot erase the worker, its environment or its executable. Discover
+/// worker units independently, including their drop-ins. A failed manager
+/// query supplies no evidence that a worker is absent.
+fn removal_roles(
+    units: Result<Vec<crate::hostroles::UnitState>, String>,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+    strict: bool,
+    warnings: &mut Vec<String>,
+) -> Result<(crate::hostroles::Roles, bool), String> {
+    use crate::hostroles::discover;
+    let units = units.map_err(|e| format!("{e}: worker units unknown: nothing was changed"))?;
+    let (voter, worker): (Vec<_>, Vec<_>) = units
+        .into_iter()
+        .partition(|u| u.name == crate::service::SERVER_UNIT);
+    let mut roles = discover(worker, read)
+        .map_err(|e| format!("{e}: worker settings unknown: nothing was changed"))?;
+    let server = match discover(voter, read) {
+        Ok(r) => r,
+        Err(e) => {
+            soft(strict, warnings, e)?;
+            return Ok((roles, true));
+        }
+    };
+    roles.server = server.server;
+    roles.units.extend(server.units);
+    roles.fragments.extend(server.fragments);
+    Ok((roles, false))
+}
+
 /// [`resolve_host`] with the units (`units`: [`crate::hostroles::query_units`]
 /// or its error), the file reader and the host probe given.
 ///
@@ -654,7 +684,8 @@ pub fn resolve_host(
 /// runtime unit without its agent unit refuses before a single step runs,
 /// S6: with a sequence that works), and no data / run dir of the plan may
 /// overlap the staying role's state (A2-2, A2-5, A2-6). Only plain
-/// `--role all` (the default) keeps warn-and-continue with the defaults.
+/// `--role all` can use fixed paths for a missing voter fragment.
+/// Unknown worker units or an unreadable worker environment always refuse.
 ///
 /// F-324 r6/r7, a host with both roles ([`role_evidence`] for both, or any
 /// discovery error: when in doubt, it's dual): S1, only [`Role::All`]; S2,
@@ -674,24 +705,26 @@ pub fn resolve_roles(
     probe: &dyn crate::colocation::Probe,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
-    use crate::service::AGENT_UNIT;
     let strict = role != Role::All || keep_data;
     // R6-1: each role's evidence comes from the raw unit states and the
     // fixed paths, before anything is parsed.
-    let (server_seen, agent_seen) = role_evidence(units.as_deref().ok(), probe);
-    let (roles, failed) = match units.and_then(|u| crate::hostroles::discover(u, read)) {
-        Ok(r) => (r, None),
-        Err(e) => (crate::hostroles::Roles::default(), Some(e)),
-    };
-    // When in doubt, it's dual: both roles evidenced, or discovery failed.
-    let dual = (server_seen && agent_seen) || failed.is_some();
+    let evidence = crate::hostroles::role_evidence(units.as_deref().ok(), probe);
+    let both = evidence.server() && evidence.agent();
+    if both && role != Role::All {
+        return Err(DUAL_ROLE_SCOPE.to_owned());
+    }
+    let (roles, failed) = removal_roles(units, read, strict, warnings)?;
+    let dual = both || failed;
     if dual && role != Role::All {
         return Err(DUAL_ROLE_SCOPE.to_owned());
     }
-    if let Some(e) = failed {
-        soft(strict, warnings, e)?;
+    if (evidence.agent_unit && roles.agent.is_none()) || (evidence.rt_unit && !roles.agent_rt) {
+        return Err(unresolved_agent(
+            "worker unit evidence without readable settings",
+            &roles,
+        ));
     }
-    if strict && roles.agent_rt && roles.agent.is_none() {
+    if roles.agent_rt && roles.agent.is_none() {
         return Err(format!(
             "{}: nothing was changed",
             crate::service::runtime_only_guidance(&roles)
@@ -741,17 +774,7 @@ pub fn resolve_roles(
                 layout.add_agent(&f);
                 Some(f)
             }
-            Err(e) if strict => {
-                return Err(format!(
-                    "{AGENT_UNIT}: {e}: its settings cannot be read (an rc16 worker unit, or an \
-                     edited one): nothing was changed; {}",
-                    crate::service::remove_worker_units(&roles)
-                ));
-            }
-            Err(e) => {
-                warnings.push(format!("{e}; using the default paths"));
-                None
-            }
+            Err(e) => return Err(unresolved_agent(&e, &roles)),
         },
         None => None,
     };
@@ -1033,7 +1056,7 @@ pub fn guard_with(
 pub fn removal_layout(agent_data_dir: &Path) -> Layout {
     let mut layout = Layout::defaults();
     let mut warnings = Vec::new();
-    // Plain `--role all` never refuses: unresolved facts are warnings.
+    // The fixed plan tolerates an unreadable voter only after worker resolution.
     drop(resolve_host(&mut layout, Role::All, false, &mut warnings));
     if !layout.data_dirs.iter().any(|d| d == agent_data_dir) {
         layout.data_dirs.push(agent_data_dir.to_path_buf());

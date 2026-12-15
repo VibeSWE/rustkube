@@ -2381,7 +2381,7 @@ impl crate::colocation::Probe for LogsLink {
 
 /// D4 / R4-3: with --keep-data or a role uninstall, a failed discovery,
 /// an unreadable unit file or a runtime unit without its agent unit is a
-/// refusal; only plain `--role all` warns and goes on.
+/// refusal. Only a voter read error permits the fixed plain-all fallback.
 #[test]
 fn unresolved_roles_refuse_when_anything_is_kept() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2414,7 +2414,7 @@ fn unresolved_roles_refuse_when_anything_is_kept() {
             assert!(!e.contains("--role agent`"), "{name}: {e}");
         }
         let (r, _) = resolved(Role::All, false, units);
-        assert!(r.is_ok(), "{name}: plain --role all goes on: {:?}", r.err());
+        assert_eq!(r.is_ok(), name == "unreadable", "{name}: {r:?}");
     }
 }
 
@@ -2834,3 +2834,5 @@ fn fixture(query: UnitQuery<'_>) -> Execution<'_> {
         },
     }
 }
+
+mod r11;
