@@ -1,0 +1,141 @@
+# rc17 CSI bridge r14 verify (branch-only, never lands): verify-crate for the
+# touched crates, the csi_* server suites, every r14 slice alone (on S60), MSRV.
+# Toolchain 1.100.1.
+name: rc17 CSI bridge r14 verify
+
+on:
+  push:
+    branches: ["t3/rc17-csi-bridge-r14-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  NEXTEST_NO_FAIL_FAST: "1"
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [verify-kubelet, verify-server, suite, slices-r14, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -6; rustup default 1.100.1; rustc --version
+      - name: Check both capture-loss controls on S60
+        if: matrix.leg == 'verify-kubelet'
+        run: |
+          tip=$(git rev-parse HEAD)
+          git checkout -q 8b01d5a916e8c24c30bfb028bc2e48bb04931c01
+          file=crates/rk-volume-manager/tests/suite.rs
+          {
+            set -euo pipefail
+            file=crates/rk-volume-manager/tests/suite.rs
+            for mode in false true; do
+              git show "6590a34fc43cddc869d6d4c79b9811f34deda78d:$file" |
+                sed -n '/^async fn r14_10_capture_then_loss_converges()/,/^}$/p' |
+                sed -e '1i#[tokio::test(flavor = "multi_thread", worker_threads = 4)]' -e "s/loss_converges()/loss_converges_$mode()/" -e "s/for stage in \[false, true\]/for stage in [$mode]/"
+            done
+          } >> "$file"
+          git add "$file"
+          git write-tree
+          test "$(git write-tree)" = c90ed94af26a9333c317ad75ff81bcf93c86df84
+          rc=0
+          cargo test --locked -p rk-volume-manager --test suite r14_10_capture_then_loss_converges -- --test-threads=2 > "$RUNNER_TEMP/capture" 2>&1 || rc=$?
+          tail -35 "$RUNNER_TEMP/capture"
+          test "$rc" -eq 101
+          grep -Fq "lost root still unknown stage=true" "$RUNNER_TEMP/capture"
+          grep -Fq "lost root still unknown stage=false" "$RUNNER_TEMP/capture"
+          git restore --staged --worktree "$file"
+          git checkout -q "$tip"
+      - name: verify-crate rk-volume-manager rk-kubelet rk-csi-node rk-csi-local
+        if: matrix.leg == 'verify-kubelet'
+        run: |
+          set +e
+          ./scripts/verify-crate.sh rk-volume-manager rk-kubelet rk-csi-node rk-csi-local 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE '^\s+PASS \[.*(r14_|r13_|r12_|r11_|pr52_a2_|r10_|a_foreign|held_not_adopted|stock_kubelet_pv_named|node_expand_volume_targets|durable_store|sharing_needs_proof|upstream_field_names)' out.txt | sort -u
+          grep -h Summary out.txt
+          test "$rc" -eq 0
+      - name: verify-crate rustkube-server-single
+        if: matrix.leg == 'verify-server'
+        run: |
+          set +e
+          ./scripts/verify-crate.sh rustkube-server-single 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE '^\s+PASS \[.*(r14_|r13_|r12_|r11_|pr52_a2_|f325_|r10_|kubelet_env::|local_csi_driver_is_recognized|external_csi_receives_publish_context)' out.txt | sort -u
+          grep -h Summary out.txt
+          test "$rc" -eq 0
+      - name: csi server suites (csi_bridge, csi_local, csi_node_sync, controllers_storage)
+        if: matrix.leg == 'suite'
+        run: |
+          set +e
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast \
+            -E 'test(/csi_bridge::|csi_local::|csi_node_sync::|controllers_storage::/)' 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE -B2 -A14 'panicked at' out.txt | head -700
+          grep -h Summary out.txt
+          test "$rc" -eq 0
+      - name: every r14 slice compiles and is clippy-clean alone
+        if: startsWith(matrix.leg, 'slices-')
+        run: |
+          set +e
+          tip=$(git rev-parse HEAD)
+          base=$(git rev-parse 8b01d5a916e8c24c30bfb028bc2e48bb04931c01)
+          n=r14
+          mine=$(git rev-list --reverse "$base..$tip" | head -n -1)
+          test "$(echo "$mine" | wc -l)" -eq 2 || exit 1
+          echo "leg r14: $(echo "$mine" | wc -l) slices"
+          fails=""
+          for c in $mine; do
+            git checkout -q "$c" || exit 1
+            echo "::group::$(git log -1 --format='%h %s')"
+            cargo fmt --all -- --check || exit 1
+            if ! cargo clippy --locked -p rk-volume-manager -p rk-kubelet -p rk-csi-node -p rk-csi-local -p rustkube-server-single -p rustkube --no-deps --all-targets -- -D warnings; then
+              fails="$fails $(git log -1 --format=%h)"
+              echo "::error::slice $(git log -1 --format='%h %s') fails clippy/compile"
+            fi
+            echo "::endgroup::"
+          done
+          git checkout -q "$tip"
+          if [ -n "$fails" ]; then echo "FAILED slices:$fails"; exit 1; fi
+          echo "slices leg $n OK"
+        env:
+          MATRIX_LEG: ${{ matrix.leg }}
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          set -e
+          for product in $(git rev-list --reverse 8b01d5a916e8c24c30bfb028bc2e48bb04931c01..HEAD^); do
+            git checkout -q "$product"
+            echo "MSRV $product"
+            cargo +1.85.0 check --locked -p rk-volume-manager -p rk-kubelet -p rk-csi-node -p rk-csi-local -p rustkube-server-single -p rustkube --all-targets
+          done
