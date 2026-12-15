@@ -1,0 +1,41 @@
+# DO NOT LAND: F-340 r6 debug (stress one flaky test).
+name: F-340 r6 dbg
+on:
+  push:
+    branches:
+      - t3/rc17-f340-r6-dbg*
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  dbg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: build
+        run: cargo test --locked -p rk-kubelet --test suite --no-run
+      - name: stress
+        run: |
+          fails=0
+          for i in $(seq 1 60); do
+            if ! cargo test --locked -p rk-kubelet --test suite -- f340_r5::f340_r5_a_counted_lost_attempt_is_never_seeded_as_an_exit --exact > run.log 2>&1; then
+              fails=$((fails+1)); echo "FAIL on iteration $i"
+              [ $fails -eq 1 ] && cp run.log first-fail.log
+            fi
+          done
+          echo "fails=$fails/60"
+          if [ -f first-fail.log ]; then grep -A60 "panicked at" first-fail.log | cut -c1-3000; fi
+          for i in $(seq 1 30); do
+            cargo test --locked -p rk-kubelet --test suite -- f340_r6::f340_r5_5_a_created_replacement_never_finalizes --exact > r55.log 2>&1 || { echo "R5-5 FAIL $i"; grep -A5 "panicked" r55.log | cut -c1-1500; break; }
+          done
+          echo stress-done

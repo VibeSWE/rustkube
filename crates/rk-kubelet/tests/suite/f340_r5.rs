@@ -845,7 +845,32 @@ async fn f340_r5_a_counted_lost_attempt_is_never_seeded_as_an_exit() {
     h.rt.fail_container_listing_of(&uid, true);
     h.restart_kubelet().await;
     tokio::time::sleep(Duration::from_secs(30)).await;
-    assert!(counted(&h), "listing failing: {:?}", app(&h));
+    let hist: Vec<String> = h
+        .api
+        .history::<v1::Pod>(crate::harness::NS, "web")
+        .iter()
+        .map(|p| {
+            let s = status_of(p, "app");
+            format!(
+                "rv={} phase={} rc={:?} run={:?} wait={:?} last={:?} conds={:?}",
+                p.metadata.resource_version,
+                p.status.phase,
+                s.map(|s| s.restart_count),
+                s.map(|s| s.state.running.is_some()),
+                s.and_then(|s| s.state.waiting.as_ref().map(|w| w.reason.clone())),
+                s.and_then(|s| s.last_state.terminated.as_ref().map(|t| t.exit_code)),
+                p.status.conditions.iter().map(|c| format!("{}={}", c.type_, c.status)).collect::<Vec<_>>()
+            )
+        })
+        .collect();
+    assert!(
+        counted(&h),
+        "listing failing: {:?}\nHISTORY:\n{}\nOPS {:?}\nEVENTS {:?}",
+        app(&h),
+        hist.join("\n"),
+        h.rt.op_names(),
+        h.events().iter().map(|e| format!("{}: {}", e.reason, e.message)).collect::<Vec<_>>()
+    );
     h.rt.fail_container_listing_of(&uid, false);
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert!(counted(&h), "listing recovered: {:?}", app(&h));
