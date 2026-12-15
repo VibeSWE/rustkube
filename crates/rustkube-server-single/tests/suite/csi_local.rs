@@ -1023,6 +1023,14 @@ async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubele
         .unwrap()
         .expect("teardown");
 
+    // Pod teardown waits for unpublish. Let the asynchronous unstage and
+    // cleanup finish too, so the restored PV exercises the driver's retained
+    // source check without racing the previous staging symlink.
+    eventually("legacy PV no longer in use", || async {
+        mgr.volumes_in_use().is_empty().then_some(())
+    })
+    .await;
+
     // Astra R2 P1-5: a restored same-name PV pointing to a different directory
     // B under the local-path root MUST NOT mount retained directory A.
     let dir_b = lp_root.join("pvc-legacy-rancher_default_restored-b");
