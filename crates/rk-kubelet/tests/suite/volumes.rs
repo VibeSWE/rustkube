@@ -1042,12 +1042,21 @@ fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
                 fs_group: None,
             },
         },
+        VolumePlan {
+            name: "host-ro".to_owned(),
+            kind: VolumeKind::HostPath {
+                path: host_dir.to_str().expect("utf-8").to_owned(),
+                type_: "Directory".to_owned(),
+                read_only: true,
+            },
+        },
     ];
     let vols = mgr.setup("pod-hostpath-subpath-1", &plans).expect("setup");
     // The hostPath root is not a kubelet-materialised volume (it is neither
     // handed over as a private path nor removed on teardown); the creation
     // allowance comes from `host_paths`, not from `kubelet_managed`.
     assert!(!vols.kubelet_managed.contains("host"));
+    assert!(!vols.managed.contains("host"));
     assert!(vols.kubelet_managed.contains("scratch"));
 
     let mut c = container("app");
@@ -1064,6 +1073,12 @@ fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
             sub_path: "created/by/kubelet".to_owned(),
             ..v1::VolumeMount::default()
         },
+        v1::VolumeMount {
+            name: "host-ro".to_owned(),
+            mount_path: "/host-ro".to_owned(),
+            sub_path: "ro-claim/missing".to_owned(),
+            ..v1::VolumeMount::default()
+        },
     ];
     let mounts = container_mounts(
         &c,
@@ -1077,7 +1092,7 @@ fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
         .iter()
         .find(|m| m.container_path == "/host")
         .expect("host mount");
-    assert!(!host.read_only && !host.atomic_writer);
+    assert!(!host.read_only && !host.atomic_writer && !host.kubelet_managed);
     assert!(
         host.create_missing_sub_path,
         "a writable hostPath subPath is created like upstream"
@@ -1100,10 +1115,31 @@ fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
         std::fs::read(host_dir.join("created/by/kubelet/test-file")).expect("read"),
         b"mount-tester new file"
     );
-    // A symlink planted in the (container-writable) hostPath root never
-    // steers creation or resolution outside it.
-    std::os::unix::fs::symlink("/etc", host_dir.join("evil")).expect("symlink");
-    for escape in ["evil/rk-never-created", "../outside"] {
+    // A retry adopts the existing subPath (same inode, contents kept).
+    let again = std::fs::File::from(host.open_source().expect("existing subPath"))
+        .metadata()
+        .expect("fstat retry");
+    assert_eq!((again.dev(), again.ino()), (on_disk.dev(), on_disk.ino()));
+    assert_eq!(
+        std::fs::read(made.join("test-file")).expect("kept"),
+        b"mount-tester new file"
+    );
+    // Symlinks planted in the (container-writable) hostPath root never steer
+    // creation or resolution outside it: an absolute target, an in-tree
+    // target and a dangling one all fail under RESOLVE_NO_SYMLINKS.
+    let outside = root.join("outside-target");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::create_dir_all(host_dir.join("real")).expect("real dir");
+    std::os::unix::fs::symlink(&outside, host_dir.join("evil")).expect("symlink");
+    std::os::unix::fs::symlink(host_dir.join("real"), host_dir.join("in-tree")).expect("in-tree");
+    std::os::unix::fs::symlink(host_dir.join("nowhere"), host_dir.join("dangling"))
+        .expect("dangling");
+    for escape in [
+        "evil/rk-never-created",
+        "in-tree/planted",
+        "dangling/x",
+        "../outside",
+    ] {
         let m = Mount {
             sub_path: escape.to_owned(),
             ..host.clone()
@@ -1111,8 +1147,22 @@ fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
         let e = m.open_source().expect_err(escape);
         assert_eq!(e.kind(), ErrorKind::Config, "{escape}: {}", e.detail());
     }
-    assert!(!std::path::Path::new("/etc/rk-never-created").exists());
+    assert!(!outside.join("rk-never-created").exists());
+    assert!(!host_dir.join("real/planted").exists());
+    assert!(!host_dir.join("nowhere").exists());
     assert!(!root.join("outside").exists());
+    // A read-only volume claim still sets the flag (the volume is a
+    // hostPath) but `open_source` never creates beneath it.
+    let host_ro = mounts
+        .iter()
+        .find(|m| m.container_path == "/host-ro")
+        .expect("read-only hostPath mount");
+    assert!(host_ro.read_only && host_ro.create_missing_sub_path);
+    assert_eq!(
+        host_ro.open_source().map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Config)
+    );
+    assert!(!host_dir.join("ro-claim").exists());
     // A read-only mount never creates a missing subPath.
     let ro = Mount {
         sub_path: "read-only/missing".to_owned(),
@@ -1172,6 +1222,9 @@ fn nested_writable_sub_path_creation_preserves_setgid() {
 
     assert_eq!(sub_path_dir_mode(0o42770), 0o2770);
     assert_eq!(sub_path_dir_mode(0o40777), 0o777);
+    // Sticky (e.g. a `/tmp` hostPath root, `01777`) is deliberately not
+    // inherited: only rwx + setgid are.
+    assert_eq!(sub_path_dir_mode(0o41777), 0o777);
     assert_eq!(sub_path_dir_mode(0o42000), 0o750);
     assert_eq!(sub_path_dir_mode(0o40000), 0o750);
 

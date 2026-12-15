@@ -4769,17 +4769,31 @@ mod tests {
             is_host_path: true,
             propagation: Default::default(),
         };
-        let spec = mount_spec(&m).expect("hostPath subPath is created");
+        let (spec, fd) = mount_spec_with_fd(&m).expect("hostPath subPath is created");
         assert!(spec.source_fd && spec.host_path);
         assert!(spec.sub_path.is_empty());
         let made = dir.join("made/by/kubelet");
         let on_disk = std::fs::metadata(&made).expect("created");
         assert!(on_disk.is_dir());
+        let fd = fd.expect("hostPath source fd is passed");
+        let pinned = std::fs::File::from(fd).metadata().expect("fstat passed fd");
         assert_eq!(
-            spec.root_identity,
-            Some((on_disk.dev(), on_disk.ino())),
+            (pinned.dev(), pinned.ino()),
+            (on_disk.dev(), on_disk.ino()),
             "the passed fd is the created directory"
         );
+        assert_eq!(spec.root_identity, Some((on_disk.dev(), on_disk.ino())));
+        // A read-only mount of the same hostPath never creates a missing
+        // subPath (the exact shape `container_mounts` emits for a read-only
+        // hostPath claim: flag set, read_only true).
+        let ro = Mount {
+            sub_path: "ro/missing".to_owned(),
+            read_only: true,
+            ..m.clone()
+        };
+        let e = mount_spec_with_fd(&ro).expect_err("read-only hostPath subPath");
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(!dir.join("ro").exists());
         let mut hand = m.clone();
         hand.sub_path = "other".to_owned();
         hand.create_missing_sub_path = false;
