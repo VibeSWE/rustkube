@@ -19,6 +19,7 @@ rk-api-storage.workspace = true
 rk-cel.workspace = true
 rk-client-api.workspace = true
 rk-dyndoc.workspace = true
+rk-event-record.workspace = true
 rk-informer.workspace = true
 rk-metrics.workspace = true
 rk-scheduler-core.workspace = true

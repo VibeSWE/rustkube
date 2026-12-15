@@ -59,7 +59,7 @@ use rk_client_api::{
     PatchOptions, RequestContext, ResourceObject, RkClient, Subresource, USER_AGENT_KUBE_SCHEDULER,
 };
 use rk_informer::{
-    EventSubscription, InformerConfig, InformerError, InformerEvent, Lister, OverflowPolicy,
+    EventSubscription, InformerConfig, InformerError, InformerEvent, OverflowPolicy,
     SharedIndexInformer, SharedInformerFactory, ShutdownSignal, SubscriptionConfig,
 };
 use rk_scheduler_core::{
@@ -88,10 +88,12 @@ use crate::objects::{
 };
 use crate::queue::{BackoffPolicy, Clock, ClusterEvent, SchedulingQueue, TokioClock};
 use crate::report::{
-    BindVerdict, EventType, REASON_FAILED_SCHEDULING, REASON_PREEMPTED, REASON_SCHEDULED,
-    REASON_SCHEDULER_ERROR, REASON_UNSCHEDULABLE, bind_error_is_ambiguous, bind_verdict,
-    binding_for, clear_nominated_node_patch, disruption_target_patch, has_pod_scheduled_false,
-    pod_event, pod_scheduled_false_patch, pod_status_patch_with_nomination, report_is_current,
+    BindVerdict, EVENT_DRAIN_TIMEOUT, EVENT_RECORDER_QUEUE_CAPACITY, EventRecorder, EventType,
+    REASON_FAILED_SCHEDULING, REASON_PREEMPTED, REASON_SCHEDULED, REASON_SCHEDULER_ERROR,
+    REASON_UNSCHEDULABLE, bind_error_is_ambiguous, bind_verdict, binding_for,
+    clear_nominated_node_patch, disruption_target_patch, drain_event_recorder,
+    has_pod_scheduled_false, pod_event, pod_scheduled_false_patch,
+    pod_status_patch_with_nomination, report_is_current, run_event_recorder,
 };
 use crate::rv::{LOW_CARDINALITY_TOMBSTONES, RvTracker};
 use crate::shadow::{
@@ -3531,7 +3533,6 @@ struct BindDone {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum ReportKind {
-    Scheduled,
     Unschedulable,
     Preempted,
     SchedulerError,
@@ -3548,11 +3549,6 @@ enum PatchResult {
 /// A report waiting for a free report-task slot.
 #[derive(Debug)]
 enum ReportJob {
-    Scheduled {
-        key: Arc<str>,
-        pod: Arc<PodObject>,
-        node: String,
-    },
     Preempt(Box<PreemptRequest>),
     Failure {
         key: Arc<str>,
@@ -3606,9 +3602,6 @@ impl Reports {
                 break;
             };
             match job {
-                ReportJob::Scheduled { key, pod, node } => {
-                    self.tasks.spawn(io.scheduled_event(key, pod, node));
-                }
                 ReportJob::Preempt(req) => {
                     self.tasks.spawn(io.preempt_report(*req));
                 }
@@ -3639,7 +3632,6 @@ struct ReportDone {
     key: Arc<str>,
     kind: ReportKind,
     message: String,
-    event_ok: bool,
     patch: PatchResult,
     nominated_node: String,
     preempted_victims: Vec<String>,
@@ -4272,12 +4264,88 @@ async fn recv_dra(subs: &mut Option<Box<DraSubs>>) -> Option<DraEvent> {
     }
 }
 
-/// All storeless (non-Pod) informers tracked during startup so their initial
-/// `Added` streams can be drained completely and their `RvTracker` floors
-/// sealed before pods are seeded and the first scheduling cycle runs.
+/// Compact concurrent map of currently pending (unassigned, non-terminating,
+/// non-terminal) pods observed from the storeless Pod informer, replacing a
+/// full `Lister<PodObject>` so bound/running pods are never retained in
+/// scheduler memory.
+#[derive(Clone, Debug, Default)]
+struct PendingPodStore {
+    inner: Arc<std::sync::RwLock<HashMap<String, Arc<PodObject>>>>,
+}
+
+impl PendingPodStore {
+    fn get(&self, namespace: &str, name: &str) -> Option<Arc<PodObject>> {
+        let mut key = String::with_capacity(namespace.len() + 1 + name.len());
+        key.push_str(namespace);
+        key.push('/');
+        key.push_str(name);
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&key).cloned()
+    }
+
+    /// Applies an informer event admitted by [`SchedulerCore::on_pod_event`].
+    /// Bound, terminating, terminal, and deleted pods are removed immediately
+    /// so retained memory scales only with pending pods.
+    fn apply(&self, event: &InformerEvent<PodObject>) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match event {
+            InformerEvent::Deleted(obj) => {
+                let mut key = String::with_capacity(
+                    obj.0.metadata.namespace.len() + 1 + obj.0.metadata.name.len(),
+                );
+                write_pod_key(&mut key, &obj.0);
+                guard.remove(&key);
+                Self::maybe_shrink(&mut guard);
+            }
+            InformerEvent::Added(obj)
+            | InformerEvent::Resync(obj)
+            | InformerEvent::Modified { new: obj, .. } => {
+                let p = &obj.0;
+                let mut key =
+                    String::with_capacity(p.metadata.namespace.len() + 1 + p.metadata.name.len());
+                write_pod_key(&mut key, p);
+                if is_assigned(p) || p.metadata.deletion_timestamp.is_some() || is_terminal(p) {
+                    guard.remove(&key);
+                    Self::maybe_shrink(&mut guard);
+                } else {
+                    guard.insert(key, Arc::clone(obj));
+                }
+            }
+        }
+    }
+
+    fn remove_if_uid(&self, key: &str, uid: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.get(key).is_some_and(|p| p.0.metadata.uid == uid) {
+            guard.remove(key);
+            Self::maybe_shrink(&mut guard);
+        }
+    }
+
+    fn maybe_shrink(map: &mut HashMap<String, Arc<PodObject>>) {
+        if map.capacity() > 256 && map.capacity() > map.len().saturating_mul(4) {
+            map.shrink_to(map.len().saturating_mul(2));
+        }
+    }
+}
+
+/// All storeless informers tracked during startup so their initial `Added`
+/// streams can be drained completely (non-Pod informers first, then bound pods
+/// ahead of pending pods) and their `RvTracker` floors sealed before the first
+/// scheduling cycle runs.
 struct StorelessInformers {
     nodes: SharedIndexInformer<NodeObject>,
     namespaces: SharedIndexInformer<NamespaceObject>,
+    pods: SharedIndexInformer<PodObject>,
     spread: Option<SpreadInformers>,
     volume: Option<Box<VolumeInformers>>,
     preemption: Option<Box<PreemptionInformers>>,
@@ -4289,14 +4357,13 @@ impl StorelessInformers {
         factory: &SharedInformerFactory<C>,
         sub: SubscriptionConfig,
         options: &SchedulerOptions,
-    ) -> Result<(Box<Self>, LiveSubs, Lister<PodObject>), InformerError> {
+    ) -> Result<(Box<Self>, LiveSubs), InformerError> {
         let node_inf = factory.storeless_informer::<NodeObject>()?;
         let ns_inf = factory.storeless_informer::<NamespaceObject>()?;
-        let pod_inf = factory.informer::<PodObject>()?;
+        let pod_inf = factory.storeless_informer::<PodObject>()?;
         let nodes = node_inf.subscribe(sub)?;
         let namespaces = ns_inf.subscribe(sub)?;
         let pods = pod_inf.subscribe(sub)?;
-        let pod_lister = pod_inf.lister();
         let (spread_inf, spread) = if options.default_spread {
             let (i, subs) = SpreadInformers::subscribe(factory, sub)?;
             (Some(i), Some(subs))
@@ -4325,6 +4392,7 @@ impl StorelessInformers {
         let infs = Box::new(Self {
             nodes: node_inf,
             namespaces: ns_inf,
+            pods: pod_inf,
             spread: spread_inf,
             volume: volume_inf,
             preemption: preempt_inf,
@@ -4339,7 +4407,7 @@ impl StorelessInformers {
             preemption,
             dra,
         };
-        Ok((infs, subs, pod_lister))
+        Ok((infs, subs))
     }
 
     fn all_dispatched(&self) -> bool {
@@ -4360,6 +4428,10 @@ impl StorelessInformers {
             && self.dra.as_deref().is_none_or(DraInformers::all_dispatched)
     }
 
+    fn pods_dispatched(&self) -> bool {
+        self.pods.stats().watches > 0
+    }
+
     fn seal<K: Clock>(&self, core: &mut SchedulerCore<K>) {
         core.seed_namespaces(
             &[],
@@ -4378,6 +4450,10 @@ impl StorelessInformers {
         if let Some(d) = &self.dra {
             d.seal(core);
         }
+    }
+
+    fn seal_pods<K: Clock>(&self, core: &mut SchedulerCore<K>) {
+        core.seed_pods(&[], &self.pods.lister().last_relist_resource_version());
     }
 }
 
@@ -4454,6 +4530,74 @@ async fn drain_initial_storeless(
             () = tokio::task::yield_now() => {}
         }
     }
+}
+
+/// Applies one Pod informer event to `core` and mirrors admitted changes into
+/// `pending_pods` (retaining only unassigned, non-terminating, non-terminal
+/// pods).
+fn apply_pod_event<K: Clock>(
+    core: &mut SchedulerCore<K>,
+    pending_pods: &PendingPodStore,
+    event: &InformerEvent<PodObject>,
+) {
+    if core.on_pod_event(event) {
+        pending_pods.apply(event);
+    }
+}
+
+/// Drains the storeless Pod informer's initial list stream so every bound pod
+/// is accounted in `core` (and its `PodObject` dropped immediately) before any
+/// pending pod is queued, then seals `pod_rv` at the list RV and replays any
+/// post-list watch events in exact FIFO order.
+async fn drain_initial_pods(
+    core: &mut SchedulerCore<TokioClock>,
+    infs: &StorelessInformers,
+    subs: &mut LiveSubs,
+    pending_pods: &PendingPodStore,
+    shutdown: &mut ShutdownSignal,
+) -> bool {
+    let mut pending_init: Vec<InformerEvent<PodObject>> = Vec::new();
+    let mut watch_tail: Vec<InformerEvent<PodObject>> = Vec::new();
+    let mut route = |core: &mut SchedulerCore<TokioClock>, e: InformerEvent<PodObject>| {
+        if watch_tail.is_empty() {
+            match &e {
+                InformerEvent::Added(obj) if is_assigned(&obj.0) => {
+                    apply_pod_event(core, pending_pods, &e);
+                }
+                InformerEvent::Added(_) => pending_init.push(e),
+                InformerEvent::Modified { .. }
+                | InformerEvent::Deleted(_)
+                | InformerEvent::Resync(_) => watch_tail.push(e),
+            }
+        } else {
+            watch_tail.push(e);
+        }
+    };
+    loop {
+        while let Ok(e) = subs.pods.try_recv() {
+            route(core, e);
+        }
+        if infs.pods_dispatched() {
+            while let Ok(e) = subs.pods.try_recv() {
+                route(core, e);
+            }
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return false,
+            Some(e) = subs.pods.recv() => route(core, e),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    for e in &pending_init {
+        apply_pod_event(core, pending_pods, e);
+    }
+    infs.seal_pods(core);
+    for e in &watch_tail {
+        apply_pod_event(core, pending_pods, e);
+    }
+    true
 }
 
 /// Async scheduler over any [`RkClient`].
@@ -4538,15 +4682,22 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
                 .with_request_context(ctx.clone())
                 .with_strip_managed_fields(true),
         );
-        // Subscribed before `factory.start()`: storeless non-Pod informers
-        // stream their initial list directly as `Added` events, while Pods
-        // retain a lister for status-patch freshness checks and initial
-        // bound-before-pending seeding.
+        // Subscribed before `factory.start()`: every scheduler informer
+        // (including Pods) is storeless and streams its initial list directly
+        // as `Added` events. Bound pods are accounted and dropped immediately;
+        // `PendingPodStore` retains only currently pending pods for
+        // `preempt_report` and `failure_report` freshness checks.
         let sub = SubscriptionConfig::new(options.subscription_capacity)
             .with_overflow_policy(OverflowPolicy::Wait)
             .with_initial_snapshot(false);
-        let (storeless_infs, mut subs, pod_lister) =
-            StorelessInformers::subscribe(&factory, sub, &options)?;
+        let (storeless_infs, mut subs) = StorelessInformers::subscribe(&factory, sub, &options)?;
+        let (events, event_rx) = EventRecorder::channel(EVENT_RECORDER_QUEUE_CAPACITY);
+        let event_task = tokio::spawn(run_event_recorder(
+            client.clone(),
+            ctx.clone(),
+            event_rx,
+            events.failures_counter(),
+        ));
         // Everything `options` feeds is extracted before the first await, so
         // the (large) options never live in the `run` future.
         let io = Io {
@@ -4554,7 +4705,8 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             ctx,
             component: options.scheduler_name.clone(),
             observer,
-            pods: pod_lister,
+            pods: PendingPodStore::default(),
+            events,
             patch_attempts: options.status_patch_attempts.max(1),
             reconcile_timeout: options.assume_ttl,
             volume_opts: options.volume_binding,
@@ -4573,19 +4725,23 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         };
         match synced {
             None => {
+                drop(io);
+                drain_event_recorder(event_task, EVENT_DRAIN_TIMEOUT).await;
                 handle.shutdown_and_join().await;
                 return Ok(RunStats::default());
             }
             Some(Err(e)) => {
+                drop(io);
+                drain_event_recorder(event_task, EVENT_DRAIN_TIMEOUT).await;
                 handle.shutdown_and_join().await;
                 return Err(e);
             }
             Some(Ok(())) => {}
         }
-        // Drain every storeless informer's initial list stream before sealing
-        // RV floors and seeding pods so every node, namespace, selector source,
-        // volume, PDB, PriorityClass and DRA object is present before the first
-        // scheduling cycle.
+        // Drain every non-Pod storeless informer's initial list stream before
+        // sealing RV floors and seeding pods so every node, namespace,
+        // selector source, volume, PDB, PriorityClass and DRA object is
+        // present before the first scheduling cycle.
         let seeded = Box::pin(drain_initial_storeless(
             &mut core,
             &storeless_infs,
@@ -4594,15 +4750,29 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         ))
         .await;
         if !seeded {
+            drop(io);
+            drain_event_recorder(event_task, EVENT_DRAIN_TIMEOUT).await;
             handle.shutdown_and_join().await;
             return Ok(RunStats::default());
         }
         storeless_infs.seal(&mut core);
+        let pods_seeded = Box::pin(drain_initial_pods(
+            &mut core,
+            &storeless_infs,
+            &mut subs,
+            &io.pods,
+            &mut shutdown,
+        ))
+        .await;
         drop(storeless_infs);
-        let pod_snap = io.pods.snapshot();
-        core.seed_pods(&pod_snap.list_all(), pod_snap.last_resource_version());
+        if !pods_seeded {
+            drop(io);
+            drain_event_recorder(event_task, EVENT_DRAIN_TIMEOUT).await;
+            handle.shutdown_and_join().await;
+            return Ok(RunStats::default());
+        }
         // Boxed: keeps the `run` future (and every caller's) small.
-        let stats = Box::pin(event_loop(
+        let mut stats = Box::pin(event_loop(
             &mut core,
             &io,
             &clock,
@@ -4611,6 +4781,10 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             limits,
         ))
         .await;
+        let event_failures = io.events.failures_counter();
+        drop(io);
+        drain_event_recorder(event_task, EVENT_DRAIN_TIMEOUT).await;
+        stats.event_failures = event_failures.load(std::sync::atomic::Ordering::Relaxed);
         handle.shutdown_and_join().await;
         Ok(stats)
     }
@@ -4671,7 +4845,7 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
                 core.on_namespace_event(&e);
             }
             Some(e) = subs.pods.recv() => {
-                on_pod_informer_event(core, io, &mut reports, &mut stats, &e);
+                on_pod_informer_event(core, io, &mut stats, &e);
             }
             Some(e) = recv_spread(&mut subs.spread) => {
                 stats.informer_events += 1;
@@ -4703,7 +4877,7 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
                 }
             }
             Some(done) = bind_checks.join_next(), if !bind_checks.is_empty() => {
-                on_bind_check_done(core, io, &mut reports, &mut stats, done.ok());
+                on_bind_check_done(core, io, &mut stats, done.ok());
             }
             Some(done) = dra_recoveries.join_next(), if !dra_recoveries.is_empty() => {
                 on_recovery_done(core, done.ok());
@@ -4745,6 +4919,7 @@ fn publish_shadow<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
     io: &Io<C>,
     stats: &mut RunStats,
 ) {
+    stats.event_failures = io.events.failures();
     if core.shadow.is_some() {
         for d in core.take_shadow_decisions() {
             io.notify(SchedulerEvent::ShadowEvaluated(d));
@@ -5013,13 +5188,12 @@ fn next_wake<K: Clock>(core: &mut SchedulerCore<K>) -> Option<Duration> {
 fn on_pod_informer_event<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
     core: &mut SchedulerCore<K>,
     io: &Io<C>,
-    reports: &mut Reports,
     stats: &mut RunStats,
     event: &InformerEvent<PodObject>,
 ) {
     stats.informer_events += 1;
-    core.on_pod_event(event);
-    report_watch_confirmed(core, io, reports, stats);
+    apply_pod_event(core, &io.pods, event);
+    report_watch_confirmed(core, io, stats);
 }
 
 /// Applies a finished claim recovery task (`None`: it was cancelled).
@@ -5037,13 +5211,12 @@ fn on_recovery_done<K: Clock>(
 fn on_bind_check_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
     core: &mut SchedulerCore<K>,
     io: &Io<C>,
-    reports: &mut Reports,
     stats: &mut RunStats,
     done: Option<(BindCheck, BindEstablished)>,
 ) {
     if let Some((check, established)) = done {
         core.on_bind_established(&check, &established);
-        report_watch_confirmed(core, io, reports, stats);
+        report_watch_confirmed(core, io, stats);
     }
 }
 
@@ -5051,11 +5224,10 @@ fn on_bind_check_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
 fn report_watch_confirmed<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
     core: &mut SchedulerCore<K>,
     io: &Io<C>,
-    reports: &mut Reports,
     stats: &mut RunStats,
 ) {
     for c in core.take_watch_confirmed() {
-        on_watch_confirmed(io, reports, stats, c);
+        on_watch_confirmed(io, stats, &c);
     }
 }
 
@@ -5127,21 +5299,15 @@ fn run_cycle<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
 /// count it once and emit the `Bound` notification + `Scheduled` Event.
 fn on_watch_confirmed<C: RkClient + Clone + Send + Sync + 'static>(
     io: &Io<C>,
-    reports: &mut Reports,
     stats: &mut RunStats,
-    c: WatchConfirmedBind,
+    c: &WatchConfirmedBind,
 ) {
     stats.bound += 1;
     io.notify(SchedulerEvent::Bound {
         pod: c.key.to_string(),
         node: c.node.clone(),
     });
-    let job = ReportJob::Scheduled {
-        key: c.key,
-        pod: c.pod,
-        node: c.node,
-    };
-    reports.submit(io, stats, job);
+    io.record_scheduled_event(&c.key, &c.pod, &c.node);
 }
 
 fn on_bind_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
@@ -5172,17 +5338,14 @@ fn on_bind_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
     match (outcome, message) {
         (BindOutcome::Bound, _) => {
             stats.bound += 1;
+            io.pods.remove_if_uid(&req.key, &req.uid);
             io.notify(SchedulerEvent::Bound {
                 pod,
                 node: req.node.clone(),
             });
-            // The Event is best effort and never delays BindDone handling.
-            let job = ReportJob::Scheduled {
-                key: req.key,
-                pod: req.pod,
-                node: req.node,
-            };
-            reports.submit(io, stats, job);
+            // Best effort via the decoupled async EventRecorder: never delays
+            // BindDone handling or occupies a Reports slot.
+            io.record_scheduled_event(&req.key, &req.pod, &req.node);
         }
         (BindOutcome::BoundElsewhere, _) => {}
         (BindOutcome::Failed, message) => {
@@ -5217,9 +5380,6 @@ fn on_report_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
     stats: &mut RunStats,
     done: ReportDone,
 ) {
-    if !done.event_ok {
-        stats.event_failures += 1;
-    }
     stats.victims_evicted += done.victims_evicted;
     // The observer's pod key is only rendered for a notification actually
     // sent: a `Scheduled` report (every bound pod) and a patched
@@ -5273,7 +5433,7 @@ fn on_report_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
                     nominated_node: done.nominated_node,
                     victims: done.preempted_victims,
                 }),
-                ReportKind::Scheduled | ReportKind::SchedulerError => None,
+                ReportKind::SchedulerError => None,
             }
         }
     };
@@ -5738,7 +5898,8 @@ struct Io<C> {
     ctx: RequestContext,
     component: String,
     observer: Option<mpsc::Sender<SchedulerEvent>>,
-    pods: Lister<PodObject>,
+    pods: PendingPodStore,
+    events: EventRecorder,
     patch_attempts: u32,
     /// Bound on the ambiguous-bind reconciliation `GET`.
     reconcile_timeout: Duration,
@@ -5821,42 +5982,19 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         }
     }
 
-    /// Best-effort `Scheduled` Event.
-    fn scheduled_event(
-        &self,
-        key: Arc<str>,
-        pod: Arc<PodObject>,
-        node: String,
-    ) -> impl Future<Output = ReportDone> + Send + 'static {
-        let client = self.client.clone();
-        let ctx = self.ctx.clone();
-        let component = self.component.clone();
-        async move {
-            let event = pod_event(
-                &pod.0,
-                &component,
-                EventType::Normal,
-                REASON_SCHEDULED,
-                "Binding",
-                &format!("Successfully assigned {key} to {node}"),
-                event_suffix(),
-            );
-            let event_ok = client
-                .create_typed(&ctx, &event, &CreateOptions::default())
-                .await
-                .is_ok();
-            ReportDone {
-                key,
-                kind: ReportKind::Scheduled,
-                message: String::new(),
-                event_ok,
-                patch: PatchResult::NotNeeded,
-                nominated_node: String::new(),
-                preempted_victims: Vec::new(),
-                victims_evicted: 0,
-                preemption: None,
-            }
-        }
+    /// Non-blocking best-effort `Scheduled` Event pushed onto the decoupled
+    /// [`EventRecorder`] background task.
+    fn record_scheduled_event(&self, key: &str, pod: &PodObject, node: &str) {
+        let event = pod_event(
+            &pod.0,
+            &self.component,
+            EventType::Normal,
+            REASON_SCHEDULED,
+            "Binding",
+            &format!("Successfully assigned {key} to {node}"),
+            event_suffix(),
+        );
+        self.events.record(event);
     }
 
     /// Executes `DefaultPreemption` (upstream `prepareCandidate`):
@@ -5893,6 +6031,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         let ctx = self.ctx.clone();
         let component = self.component.clone();
         let lister = self.pods.clone();
+        let events = self.events.clone();
         let attempts = self.patch_attempts;
         async move {
             let p = &req.pod.0;
@@ -5952,11 +6091,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                                 ),
                                 event_suffix(),
                             );
-                            drop(
-                                client
-                                    .create_typed(&ctx, &ev, &CreateOptions::default())
-                                    .await,
-                            );
+                            events.record(ev);
                         }
                     }
                     Err(m) => {
@@ -5996,9 +6131,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                 Some(PreemptionResult::Failed(m)) => format!("{}; {m}", req.message),
                 _ => req.message.clone(),
             };
-            let event_ok = if matches!(result, Some(PreemptionResult::Cancelled)) {
-                true
-            } else {
+            if !matches!(result, Some(PreemptionResult::Cancelled)) {
                 let fail_ev = pod_event(
                     p,
                     &component,
@@ -6008,11 +6141,8 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                     &message,
                     event_suffix(),
                 );
-                client
-                    .create_typed(&ctx, &fail_ev, &CreateOptions::default())
-                    .await
-                    .is_ok()
-            };
+                events.record(fail_ev);
+            }
             let (patch, result) = match result {
                 Some(r) => (PatchResult::NotNeeded, r),
                 None => {
@@ -6056,7 +6186,6 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                 key: req.key,
                 kind: ReportKind::Preempted,
                 message,
-                event_ok,
                 patch,
                 nominated_node: req.nominated_node,
                 preempted_victims: victim_keys,
@@ -6066,10 +6195,10 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         }
     }
 
-    /// `FailedScheduling` Event, then (when the pod is unchanged since the
-    /// cycle and the condition or nomination differs) a `PodScheduled=False`
-    /// status patch with UID + resourceVersion preconditions, retried on
-    /// transient errors.
+    /// Enqueues a decoupled `FailedScheduling` Event without awaiting it, and
+    /// immediately applies (when the pod is unchanged since the cycle and the
+    /// condition or nomination differs) a `PodScheduled=False` status patch
+    /// with UID + resourceVersion preconditions, retried on transient errors.
     fn failure_report(
         &self,
         key: Arc<str>,
@@ -6082,6 +6211,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         let ctx = self.ctx.clone();
         let component = self.component.clone();
         let lister = self.pods.clone();
+        let events = self.events.clone();
         let attempts = self.patch_attempts;
         async move {
             let p = &pod.0;
@@ -6099,10 +6229,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                 &message,
                 event_suffix(),
             );
-            let event_ok = client
-                .create_typed(&ctx, &event, &CreateOptions::default())
-                .await
-                .is_ok();
+            events.record(event);
             let current = lister.get(&p.metadata.namespace, &p.metadata.name);
             let clear_needed = clear_nominated_node && !p.status.nominated_node_name.is_empty();
             let nominated_patch = clear_needed.then_some("");
@@ -6127,7 +6254,6 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                 key,
                 kind,
                 message,
-                event_ok,
                 patch,
                 nominated_node: String::new(),
                 preempted_victims: Vec::new(),

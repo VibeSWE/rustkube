@@ -2388,6 +2388,7 @@ dependencies = [
  "rk-cel",
  "rk-client-api",
  "rk-dyndoc",
+ "rk-event-record",
  "rk-informer",
  "rk-metrics",
  "rk-mvcc-cacher",
