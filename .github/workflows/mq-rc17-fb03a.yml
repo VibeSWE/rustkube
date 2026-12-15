@@ -1,0 +1,67 @@
+# Temporary verification branch. Only the test slice is a candidate.
+name: MQ RC17 VAP audit timing regression
+on:
+  push:
+    branches: [t3/mq-rc17-fb03a]
+permissions:
+  contents: read
+env:
+  CANDIDATE: 401f7d10571a9e756fe8f77b16962e62f5980a19
+  BASE: 3e4072398de3e9c934b81c78341e49159503f33c
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 205
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint, fb03a]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 6f58545a2448c6c58aee36fc097bbe97d5b2bc1c
+          test "$(git rev-list --count "$BASE..HEAD")" = 1
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - uses: taiki-e/install-action@v2
+        if: matrix.part != 'workspace' && matrix.part != 'lint'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Workspace all targets
+        if: matrix.part == 'workspace'
+        run: cargo check --workspace --all-targets --locked
+      - name: Tier-1 lint and offline harness
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+      - name: Strict Clippy on the integrated server
+        if: matrix.part == 'fb03a'
+        run: cargo clippy --locked -p rustkube-server-single --no-deps --all-targets -- -D warnings
+      - name: VAP generation and takeover tests
+        if: matrix.part == 'fb03a'
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --no-fail-fast --no-tests=fail -p rustkube-server-single --test suite -E 'test(=rc17_csr_vap::rc17_fb03a_vap_status_publishes_type_checking_per_generation) | test(=ha_server::ha_csr_vap::ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_takeover)' 2>&1 | tee "$RUNNER_TEMP/proof"
+          grep -F "2 tests run: 2 passed" "$RUNNER_TEMP/proof"
