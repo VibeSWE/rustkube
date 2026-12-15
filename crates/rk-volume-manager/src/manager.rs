@@ -7660,4 +7660,221 @@ mod recovery_tests {
             .expect("ConserveGuard drop woke k1 actor");
         assert!(mgr.shared.lock().conserving.is_empty());
     }
+
+    fn test_csi_spec(h: &str, pv: &str, uid: &str) -> VolumeSpec {
+        let mut c = crate::types::CsiVolumeSpec::from_persistent_volume(
+            pv,
+            &rk_api_core::CSIPersistentVolumeSource {
+                driver: "d".into(),
+                volume_handle: h.into(),
+                ..Default::default()
+            },
+            rk_csi_node::csi::AccessModeKind::SingleNodeWriter,
+            &[],
+            false,
+        );
+        c.pv_uid = Some(uid.into());
+        VolumeSpec::Csi(Box::new(c))
+    }
+
+    fn seed_legacy_stage_only(
+        mgr: &VolumeManager<StubBackend>,
+        h: &str,
+        pv: &str,
+        pv_uid: &str,
+    ) -> (UniqueVolumeName, PathBuf) {
+        let key = UniqueVolumeName::csi("d", h);
+        let dir = mgr.paths().csi_global_dir("d", h);
+        std::fs::create_dir_all(dir.join(crate::paths::CSI_GLOBAL_MOUNT_DIR)).unwrap();
+        VolData {
+            driver_name: "d".into(),
+            volume_handle: h.into(),
+            pv_name: pv.into(),
+            pv_uid: pv_uid.into(),
+            state: JournalState::Complete,
+            ..VolData::default()
+        }
+        .store(&dir)
+        .unwrap();
+        let mut st = mgr.shared.lock();
+        let v = st.asw.entry(
+            &key,
+            VolumePlugin::Csi,
+            Some(CsiIdentity {
+                driver: "d".into(),
+                volume_handle: h.into(),
+                ephemeral: false,
+            }),
+        );
+        v.global = GlobalMountState::Staged;
+        v.stage_required = Some(true);
+        v.reconstructed = true;
+        v.stage_pv = pv.into();
+        (key, dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r16_13_stale_registration_cannot_resurrect_or_overwrite() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mgr = Arc::new(
+            VolumeManager::new(
+                VolumeManagerConfig::new(tmp.path(), "node"),
+                StubBackend,
+                Arc::new(StubMounts),
+            )
+            .unwrap(),
+        );
+        let (k1, g1) = seed_legacy_stage_only(&mgr, "h1", "pv-h1", "");
+        let p1 = PodUid::new("p1").unwrap();
+        let (arrived, release) = mgr.durable_dirs().pause_once(g1.clone());
+        let mgr_t = Arc::clone(&mgr);
+        let pod1 = PodVolumes::new(p1.clone(), "p1", "default")
+            .with_volume("v1", test_csi_spec("h1", "pv-h1", "uid-1"));
+        let h_add = std::thread::spawn(move || mgr_t.add_pod(&pod1));
+        arrived.recv_timeout(Duration::from_secs(2)).unwrap();
+        mgr.remove_pod(&p1);
+        release.send(()).unwrap();
+        let err = h_add.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotPublished);
+        {
+            let st = mgr.shared.lock();
+            assert!(!st.dsw.has_pod(&p1), "removed pod resurrected by stale add");
+            assert!(st.conserving.is_empty() && st.in_flight_regs.is_empty());
+            let v1 = st.asw.volume(&k1).unwrap();
+            assert_eq!(v1.stage_pv_uid, "uid-1");
+            assert!(v1.stage_pv_uid_durable);
+        }
+
+        // Concurrent newer add_pod for same pod must not be overwritten by paused older add_pod.
+        let (_, g2) = seed_legacy_stage_only(&mgr, "h2", "pv-h2", "");
+        let p2 = PodUid::new("p2").unwrap();
+        let (arrived2, release2) = mgr.durable_dirs().pause_once(g2.clone());
+        let mgr_t2 = Arc::clone(&mgr);
+        let old_pod2 = PodVolumes::new(p2.clone(), "p2", "default")
+            .with_volume("v2", test_csi_spec("h2", "pv-h2", "uid-2"));
+        let h_old = std::thread::spawn(move || mgr_t2.add_pod(&old_pod2));
+        arrived2.recv_timeout(Duration::from_secs(2)).unwrap();
+        let new_pod2 = PodVolumes::new(p2.clone(), "p2", "default")
+            .with_volume("v_new", test_csi_spec("h_new", "pv-new", "uid-new"));
+        mgr.add_pod(&new_pod2).unwrap();
+        release2.send(()).unwrap();
+        assert_eq!(
+            h_old.join().unwrap().unwrap_err().kind(),
+            ErrorKind::NotPublished
+        );
+        {
+            let st = mgr.shared.lock();
+            let vols = st.dsw.pod_volumes(&p2);
+            assert_eq!(vols, vec![UniqueVolumeName::csi("d", "h_new")]);
+            assert!(st.conserving.is_empty() && st.in_flight_regs.is_empty());
+        }
+
+        // Concurrent remove_pod while update_pod_volumes is paused must not resurrect pod.
+        let (k3, _) = seed_legacy_stage_only(&mgr, "h3", "pv-h3", "");
+        let p3 = PodUid::new("p3").unwrap();
+        let p3_dir = mgr.paths().pod_volume_dir(&p3, VolumePlugin::Csi, "pv-h3");
+        std::fs::create_dir_all(&p3_dir).unwrap();
+        VolData {
+            driver_name: "d".into(),
+            volume_handle: "h3".into(),
+            pod_uid: p3.as_str().into(),
+            spec_vol_id: "pv-h3".into(),
+            pv_name: "pv-h3".into(),
+            state: JournalState::Complete,
+            ..VolData::default()
+        }
+        .store(&p3_dir)
+        .unwrap();
+        {
+            let mut st = mgr.shared.lock();
+            st.asw.volume_mut(&k3).unwrap().pods.insert(
+                p3.clone(),
+                ActualPodMount {
+                    journal_pv: Some("pv-h3".into()),
+                    journal_pv_uid: Some(String::new()),
+                    dir_name: "pv-h3".into(),
+                    spec_name: "v3".into(),
+                    state: PodMountState::Published,
+                    applied: None,
+                    reconstructed: true,
+                    recovered: false,
+                    remount: false,
+                    root: None,
+                    lost: false,
+                    refreshing: false,
+                    completed_once: true,
+                    undispatched: false,
+                },
+            );
+        }
+        let (arrived3, release3) = mgr.durable_dirs().pause_once(p3_dir);
+        let mgr_t3 = Arc::clone(&mgr);
+        let upd = PodVolumes::new(p3.clone(), "p3", "default")
+            .with_volume("v3", test_csi_spec("h3", "pv-h3", "uid-3"));
+        let h_upd = std::thread::spawn(move || mgr_t3.update_pod_volumes(&upd));
+        arrived3.recv_timeout(Duration::from_secs(2)).unwrap();
+        mgr.remove_pod(&p3);
+        release3.send(()).unwrap();
+        assert_eq!(
+            h_upd.join().unwrap().unwrap_err().kind(),
+            ErrorKind::NotPublished
+        );
+        let st = mgr.shared.lock();
+        assert!(
+            !st.dsw.has_pod(&p3),
+            "removed pod resurrected by stale update"
+        );
+        assert!(st.released.contains(&p3));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r16_13_multi_key_conservation_prevalidates_and_syncs_partial_io() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mgr = VolumeManager::new(
+            VolumeManagerConfig::new(tmp.path(), "node"),
+            StubBackend,
+            Arc::new(StubMounts),
+        )
+        .unwrap();
+        let (k1, g1) = seed_legacy_stage_only(&mgr, "h1", "pv-h1", "");
+        let (_, g2) = seed_legacy_stage_only(&mgr, "h2", "pv-h2", "uid-conflict");
+        let p_bad = PodUid::new("p-bad").unwrap();
+        let multi = PodVolumes::new(p_bad.clone(), "p-bad", "default")
+            .with_volume("v1", test_csi_spec("h1", "pv-h1", "uid-1"))
+            .with_volume("v2", test_csi_spec("h2", "pv-h2", "uid-2"));
+        // 1) Prevalidation catches g2's on-disk UID conflict BEFORE mutating g1.
+        assert!(mgr.add_pod(&multi).is_err());
+        let g1_after = VolData::load(&g1).unwrap().unwrap();
+        assert!(
+            g1_after.pv_uid.is_empty() && g1_after.pending_pv_uid.is_empty(),
+            "failed multi-key prevalidation mutated g1: {g1_after:?}"
+        );
+        assert!(!mgr.shared.lock().dsw.has_pod(&p_bad));
+
+        // 2) Partial fsync failure on g2 after g1 wrote still syncs g1 into ASW and wakes k1 actor.
+        let mut g2_clean = VolData::load(&g2).unwrap().unwrap();
+        g2_clean.pv_uid.clear();
+        g2_clean.store(&g2).unwrap();
+        let notify1 = Arc::new(Notify::new());
+        mgr.shared.lock().actors.insert(
+            k1.clone(),
+            ActorEntry {
+                notify: Arc::clone(&notify1),
+                abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+            },
+        );
+        mgr.durable_dirs().inject_failure(&g2, 1);
+        let woke = notify1.notified();
+        assert_eq!(mgr.add_pod(&multi).unwrap_err().kind(), ErrorKind::Io);
+        tokio::time::timeout(Duration::from_millis(200), woke)
+            .await
+            .expect("k1 actor woken after partial multi-key fsync failure");
+        assert_eq!(VolData::load(&g1).unwrap().unwrap().pv_uid, "uid-1");
+        let st = mgr.shared.lock();
+        assert!(!st.dsw.has_pod(&p_bad));
+        assert!(st.conserving.is_empty() && st.in_flight_regs.is_empty());
+        let v1 = st.asw.volume(&k1).unwrap();
+        assert_eq!(v1.stage_pv_uid, "uid-1");
+        assert!(v1.stage_pv_uid_durable);
+    }
 }

@@ -605,6 +605,13 @@ fn absent_record(dir: &Path) -> Error {
     )
 }
 
+#[cfg(test)]
+type SyncPause = (
+    PathBuf,
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
 /// Zero-cache durable directory-chain `fsync`er for journal directories.
 ///
 /// [`Self::sync_chain`] `fsync`s the journal directory and *every* ancestor
@@ -624,6 +631,9 @@ pub struct DurableDirs {
     faults: Mutex<BTreeMap<PathBuf, u32>>,
     /// Successful `fsync`s, recorded only while a test enabled tracing.
     trace: Mutex<Option<SyncTrace>>,
+    /// One-shot barrier on `fsync(dir)`, for deterministic concurrency tests.
+    #[cfg(test)]
+    pause: Mutex<Option<SyncPause>>,
 }
 
 /// One traced directory `fsync` (test hook, see [`DurableDirs::trace_into`]).
@@ -658,6 +668,21 @@ impl DurableDirs {
     }
 
     fn fsync(&self, dir: &Path) -> Result<()> {
+        #[cfg(test)]
+        {
+            let hit = {
+                let mut slot = locked(&self.pause);
+                if slot.as_ref().is_some_and(|(target, _, _)| target == dir) {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((_, arrived, release)) = hit {
+                let _sent: bool = arrived.send(()).is_ok();
+                let _released: bool = release.recv().is_ok();
+            }
+        }
         if let Some(left) = locked(&self.faults).get_mut(dir).filter(|n| **n > 0) {
             *left -= 1;
             return Err(crate::error::Error::new(
@@ -700,6 +725,22 @@ impl DurableDirs {
     #[doc(hidden)]
     pub fn trace_into(&self, sink: SyncTrace) {
         *locked(&self.trace) = Some(sink);
+    }
+
+    /// Test hook: blocks the next `fsync` of `dir`, signaling arrival and
+    /// waiting for release.
+    #[cfg(test)]
+    pub(crate) fn pause_once(
+        &self,
+        dir: PathBuf,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *locked(&self.pause) = Some((dir, arrived_tx, release_rx));
+        (arrived_rx, release_tx)
     }
 }
 

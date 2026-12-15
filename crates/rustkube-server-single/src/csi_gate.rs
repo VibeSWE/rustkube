@@ -2304,4 +2304,84 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn r16_07_filter_wanted_drops_recreated_uid_for_clean_pending_ownerless_stage() {
+        let gate = Gate::new(Some(Arc::new(SpoofingResolver)));
+        let pending_only = RecoveredVolume {
+            driver: "d".into(),
+            volume_handle: "h".into(),
+            pv_names: BTreeSet::from(["a".into()]),
+            pending_pv_uids: BTreeSet::from(["uid-a".into()]),
+            ..RecoveredVolume::default()
+        };
+        let recreated = BTreeSet::from([WantedHandle {
+            handle: "h".into(),
+            pv_name: "a".into(),
+            pv_uid: "uid-b".into(),
+        }]);
+        let same_uid = BTreeSet::from([WantedHandle {
+            handle: "h".into(),
+            pv_name: "a".into(),
+            pv_uid: "uid-a".into(),
+        }]);
+        let empty_uid = BTreeSet::from([WantedHandle {
+            handle: "h".into(),
+            pv_name: "a".into(),
+            pv_uid: String::new(),
+        }]);
+
+        // While incomplete, pending UID keeps recreated wanted handle conservatively.
+        gate.reserve(std::slice::from_ref(&pending_only), true)
+            .await;
+        assert!(!gate.filter_wanted_for_unstage(recreated.clone()).is_empty());
+
+        // Once recovery is clean and ownerless, pending UID drops differing recreated UID
+        // so the old stage can unstage, while keeping same-UID/empty-UID and rejecting uid-b.
+        gate.reserve(std::slice::from_ref(&pending_only), false)
+            .await;
+        assert!(
+            gate.filter_wanted_for_unstage(recreated.clone()).is_empty(),
+            "clean ownerless pending stage wedged recreated PV unstage"
+        );
+        assert!(!gate.filter_wanted_for_unstage(same_uid).is_empty());
+        assert!(!gate.filter_wanted_for_unstage(empty_uid).is_empty());
+        assert!(
+            gate.register("two", &[("v", &volume("a", "uid-b", "h"))])
+                .is_err(),
+            "recreated UID must stay refused until old stage unstages"
+        );
+
+        // Live holder, unnamed stage, or conflict keeps recreated wanted handle even when clean.
+        let gate_live = Gate::new(Some(Arc::new(SpoofingResolver)));
+        let mut with_holder = pending_only.clone();
+        with_holder.pods.insert(PodUid::new("one").unwrap());
+        gate_live.reserve(&[with_holder], false).await;
+        assert!(
+            !gate_live
+                .filter_wanted_for_unstage(recreated.clone())
+                .is_empty()
+        );
+
+        let gate_unnamed = Gate::new(Some(Arc::new(SpoofingResolver)));
+        let mut unnamed_pending = pending_only;
+        unnamed_pending.unnamed = true;
+        unnamed_pending.unnamed_stage = true;
+        gate_unnamed.reserve(&[unnamed_pending], false).await;
+        assert!(
+            !gate_unnamed
+                .filter_wanted_for_unstage(recreated.clone())
+                .is_empty()
+        );
+
+        let mut conflict_rescan = r14_volume("a", "hidden");
+        conflict_rescan.pv_uids.insert("uid-b".into());
+        gate.merge(&[conflict_rescan], false);
+        let third_uid = BTreeSet::from([WantedHandle {
+            handle: "h".into(),
+            pv_name: "a".into(),
+            pv_uid: "uid-c".into(),
+        }]);
+        assert!(!gate.filter_wanted_for_unstage(third_uid).is_empty());
+    }
 }
