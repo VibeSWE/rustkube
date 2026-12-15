@@ -26,7 +26,7 @@ use rustkube_rt::ids::{ContainerId, PodUid};
 use rustkube_rt::{crilog, transport};
 use serde_json::Value;
 
-use super::{Out, cli};
+use super::{Gated, Out, cli, fork_gate};
 
 const POD_A: &str = "0f0e7a52-9a2d-4c1e-8f3b-aaaaaaaaaaaa";
 const POD_B: &str = "1e1d6b41-8b3c-4d2f-9e4c-bbbbbbbbbbbb";
@@ -317,7 +317,10 @@ fn help_documents_native_subcommands_and_flags() {
         }
     }
     let bin = env!("CARGO_BIN_EXE_rustkube");
-    let st = Command::new(bin).args(["ctl", "--help"]).output().unwrap();
+    let st = Command::new(bin)
+        .args(["ctl", "--help"])
+        .gated_output()
+        .unwrap();
     assert_eq!(st.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&st.stdout).contains("ctl pods|ps|logs|exec"));
 }
@@ -553,8 +556,7 @@ fn exec_separates_streams_and_propagates_the_exit_code() {
     let s = rt.sock();
     let ok_cmd = "printf '%s\\n' RK_OUT_OK; printf '%s\\n' RK_ERR_OK >&2";
     let fail_cmd = "printf '%s\\n' RK_OUT_FAIL; printf '%s\\n' RK_ERR_FAIL >&2; exit 42";
-    let supported = exitinfo::probe(Command::new("sh").args(["-c", "exit 7"]), 7)
-        .is_ok_and(|p| p.support == ExitInfoSupport::Supported);
+    let supported = exit_info_supported();
 
     let ok = cli(&[
         "ctl",
@@ -630,7 +632,7 @@ fn exec_separates_streams_and_propagates_the_exit_code() {
                 "-c",
                 fail_cmd,
             ])
-            .output()
+            .gated_output()
             .unwrap();
         assert_eq!(st.status.code(), Some(42), "{st:?}");
         assert_eq!(st.stdout, b"RK_OUT_FAIL\n");
@@ -639,6 +641,8 @@ fn exec_separates_streams_and_propagates_the_exit_code() {
 }
 
 fn exit_info_supported() -> bool {
+    // The probe spawns: behind the fork gate.
+    let _gate = fork_gate();
     exitinfo::probe(Command::new("sh").args(["-c", "exit 7"]), 7)
         .is_ok_and(|p| p.support == ExitInfoSupport::Supported)
 }
@@ -651,7 +655,7 @@ fn run_bin(args: &[&str], stdin: &[u8], limit: Duration) -> Option<Output> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .gated_spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     input.write_all(stdin).unwrap();
@@ -765,7 +769,7 @@ fn logs_or_hang(live: &Path) -> (io::Result<()>, String, String) {
 }
 
 fn mkfifo(p: &Path) {
-    let st = Command::new("mkfifo").arg(p).status().unwrap();
+    let st = Command::new("mkfifo").arg(p).gated_status().unwrap();
     assert!(st.success(), "mkfifo {}", p.display());
 }
 
