@@ -927,6 +927,33 @@ r9req r9_eviction_timeout_1s POST "/api/v1/namespaces/$NS/pods/rk-r9-ev/eviction
 plain_w rk-r9-get | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r9-get apply failed"
 r9req r9_bad_timeout_get GET "$WDP/rk-r9-get?timeout=x" '' "$WDP/rk-r9-get"
 r9req r9_bad_timeout_delete DELETE "$WDP/rk-r9-get?timeout=x" '{"kind":"DeleteOptions","apiVersion":"v1"}' "$WDP/rk-r9-get"
+# R8-02: a CR deletecollection whose LIST is slowed by a conversion webhook (stored v1, requested v2, each conversion
+# held 3 s while slow.txt.conv exists), ?timeout=1s -> 504 and nothing deleted (after states read through v1: no conversion)
+k apply -f - >/dev/null 2>>"$O/ops.err" <<EOF || log "convs CRD apply failed"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: convs.rkadm.example.com, labels: {rk-adm: "1"}}
+spec:
+  group: rkadm.example.com
+  scope: Namespaced
+  names: {plural: convs, singular: conv, kind: Conv, listKind: ConvList}
+  conversion:
+    strategy: Webhook
+    webhook: {conversionReviewVersions: [v1], clientConfig: {url: "https://$WH_IP:$PORT/convert", caBundle: "$CA"}}
+  versions:
+  - {name: v1, served: true, storage: true, schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}}
+  - {name: v2, served: true, storage: false, schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}}
+EOF
+for _ in $(seq 1 30); do [ "$(k get crd convs.rkadm.example.com -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ] && break; sleep 1; done
+CVP1=/apis/rkadm.example.com/v1/namespaces/$NS/convs; CVP2=/apis/rkadm.example.com/v2/namespaces/$NS/convs
+for i in 1 2 3; do printf 'apiVersion: rkadm.example.com/v1\nkind: Conv\nmetadata: {name: rk-r9-cv%s, namespace: %s, labels: {rk-r9cv: "1"}}\nspec: {k: v}\n' "$i" "$NS" | k apply -f - >/dev/null 2>>"$O/ops.err"; done
+cvpre=$(k get --raw "$CVP2" 2>/dev/null | grep -o '"name":"rk-r9-cv[0-9]"' | sort -u | tr '\n' ' '); log "R8-02 setup: v2 list before the slow window: ${cvpre:-none}"
+echo 3000 >"$R/slow.txt.conv"
+r9req r9_cr_deletecollection_conversion_slow DELETE "$CVP2?labelSelector=rk-r9cv%3D1&timeout=1s" '{"kind":"DeleteOptions","apiVersion":"v1"}' "$CVP1/rk-r9-cv1" "$CVP1/rk-r9-cv2" "$CVP1/rk-r9-cv3"
+sleep 4; rm -f "$R/slow.txt.conv"
+echo "VAL r9_cr_dc_conv_after_4s $(for i in 1 2 3; do getm "$CVP1/rk-r9-cv$i" | cut -d' ' -f1-2 | sed -E 's/rv=[0-9]*/present/'; done | tr '\n' ' ')" >>"$O/r8b-detail.txt"
+k delete crd convs.rkadm.example.com --wait=false >/dev/null 2>&1 || true
+echo "CASE r9_r8_04_clock_step_info INFO [RC16FB-02-A2-R8-04] NOT_COVERED: a wall-clock step during a deadline is not stageable on a hosted runner (deterministic tests)" | tee -a "$O/cases.txt"
 sleep 4; sed -i -E '/^rk-r9-(slow|ev|dc[0-9])~[0-9]+$/d' "$R/slow.txt"
 k delete widget rk-r9-slow rk-r9-get rk-r9-dc1 rk-r9-dc2 rk-r9-dc3 rk-r9-dc4 rk-r9-dc5 -n "$NS" --wait=false >/dev/null 2>&1 || true
 k delete pod rk-r9-ev -n "$NS" --grace-period=0 --force --wait=false >/dev/null 2>&1 || true

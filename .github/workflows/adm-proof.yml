@@ -5,7 +5,7 @@
 name: adm-proof
 on:
   push:
-    branches: ["t3/adm-proof-gha", "t3/adm-proof-gha-r3", "t3/adm-proof-gha-r4", "t3/adm-proof-gha-r5", "t3/adm-proof-gha-r6", "t3/admission-proof-gha-r7", "t3/admission-proof-gha-r7p", "t3/admission-proof-gha-r8"]
+    branches: ["t3/adm-proof-gha", "t3/adm-proof-gha-r3", "t3/adm-proof-gha-r4", "t3/adm-proof-gha-r5", "t3/adm-proof-gha-r6", "t3/admission-proof-gha-r7", "t3/admission-proof-gha-r7p", "t3/admission-proof-gha-r8", "t3/admission-proof-gha-r9b"]
 permissions:
   contents: read
 concurrency:
@@ -175,8 +175,9 @@ jobs:
                  ("r6_01_reviews", "[RC16FB-02-A2-R6-01]"), ("r6_02_oldseq", "[RC16FB-02-A2-R6-02]"),
                  ("r7_01_dryrun_pinned_race", "[RC16FB-02-A2-R7-01]"), ("r7_02_pending_repeat_pinned_race", "[RC16FB-02-A2-R7-02]"),
                  ("r7_03_timeout_1s", "[RC16FB-02-A2-R7-03]"), ("r7_03_named_default", "[RC16FB-02-A2-R7-03]"),
-                 ("r9_webhook_sleeps_past_timeout_delete", "[parity]"), ("r9_deletecollection_budget", "[parity]"),
-                 ("r9_eviction_timeout_1s", "[parity]"), ("r9_bad_timeout_get", "[parity]"), ("r9_bad_timeout_delete", "[parity]")]
+                 ("r9_webhook_sleeps_past_timeout_delete", "[RC16FB-02-A2-R8-01]"), ("r9_deletecollection_budget", "[RC16FB-02-A2-R8-01]"),
+                 ("r9_cr_deletecollection_conversion_slow", "[RC16FB-02-A2-R8-02]"),
+                 ("r9_eviction_timeout_1s", "[RC16FB-02-A2-R8-03]"), ("r9_bad_timeout_get", "[RC16FB-02-A2-R8-05]"), ("r9_bad_timeout_delete", "[RC16FB-02-A2-R8-05]")]
           print("\n| value (counted) | ledger id | pos == kind | neg == kind |\n|---|---|---|---|")
           per = {}
           for k, t in R7P:

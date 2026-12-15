@@ -7,7 +7,9 @@ The apiserver appends ?timeout=<n>s to the URL: the hook name is the path withou
 r7p: several "<name>@<n>" entries hold each listed review; every record logs oldObject label rk-seq ("oldSeq").
 r7: an entry "<name>!<n>" DENIES (403) the n-th validating review of that name; every record also logs the
 oldObject's metadata.finalizers ("oldFinalizers") so a case can see which stored object an admission review got.
-r8b: an entry "<name>~<ms>" holds EVERY validating DELETE review of that name for <ms> milliseconds (endless contention)."""
+r8b: an entry "<name>~<ms>" holds EVERY validating DELETE review of that name for <ms> milliseconds (endless contention).
+r9 (R8-02): path /convert answers a CRD ConversionReview (apiVersion set to desiredAPIVersion, nothing else changed); while
+the file <slow-file>.conv exists it holds each review for the milliseconds it contains (a slow conversion = a slow LIST)."""
 import json, os, ssl, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -19,6 +21,8 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         rev = json.loads(body)
+        if self.path.split("?", 1)[0].strip("/") == "convert":
+            return self.convert(rev)
         req = rev.get("request", {})
         rec = {"hook": self.path.split("?", 1)[0].strip("/"), "operation": req.get("operation"), "name": req.get("name"),
                "namespace": req.get("namespace"), "dryRun": req.get("dryRun"), "options": req.get("options"),
@@ -70,6 +74,30 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(out)))
         self.end_headers()
         self.wfile.write(out)
+
+    def convert(self, rev):
+        req = rev.get("request", {})
+        ms = 0
+        if slowp and os.path.exists(slowp + ".conv"):
+            try:
+                ms = int(open(slowp + ".conv").read().split()[0])
+            except (OSError, ValueError, IndexError):
+                ms = 0
+        objs = req.get("objects") or []
+        with open(logp, "a") as f:
+            f.write(json.dumps({"hook": "convert", "n": len(objs), "to": req.get("desiredAPIVersion"), "held_ms": ms, "t": time.time()}, sort_keys=True) + "\n")
+        if ms:
+            time.sleep(ms / 1000.0)
+        out = []
+        for o in objs:
+            o = dict(o); o["apiVersion"] = req.get("desiredAPIVersion"); out.append(o)
+        body = json.dumps({"apiVersion": "apiextensions.k8s.io/v1", "kind": "ConversionReview",
+                           "response": {"uid": req.get("uid"), "result": {"status": "Success"}, "convertedObjects": out}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, *a):
         pass
