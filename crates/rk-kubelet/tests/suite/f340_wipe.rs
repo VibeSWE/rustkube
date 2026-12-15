@@ -15,7 +15,7 @@ use rk_kubelet::checkpoint::{CheckpointDir, INVENTORY_FILE};
 use rk_kubelet::fake::{ContainerScript, FakeRuntime};
 use rk_kubelet::status::MESSAGE_MISSING_WAS_RUNNING;
 
-use crate::harness::{Harness, config, container, pod, status_of, wait_until};
+use crate::harness::{Harness, NS, config, container, pod, status_of, wait_until};
 
 fn starts(h: &Harness, name: &str) -> Vec<String> {
     h.ops_matching(&format!("start {name}#"))
@@ -101,12 +101,24 @@ async fn assert_no_replay(h: &Harness, what: &str) {
 }
 
 /// (a) Full wipe + `Never` (pod not terminal, as upstream generates it):
-/// the completed container runs exactly once more, reported as upstream
-/// reports a fresh start (attempt 0, `restartCount` 0, no `lastState`).
+/// the completed container runs exactly once more, as attempt 0. Its
+/// `running` state is never published: after the restart the status
+/// manager compares against the API status (`done` terminated 0), and a
+/// `Never` pod without restart rules may not move a terminated container
+/// to a non-terminated state — upstream `checkContainerStateTransition`
+/// (`status_manager.go:853-889`) aborts that update (`:951-955`). The rerun's
+/// own completion is published: a fresh start (`startedAt` after the
+/// reboot, `restartCount` 0, no `lastState`, attempt 0's id).
 #[tokio::test(start_paused = true)]
 async fn f340_wipe_a_never_container_runs_once_more() {
     let mut h = present().await;
     partly_done_never_pod(&h).await;
+    let first_start = h
+        .pod("job")
+        .and_then(|p| status_of(&p, "done").and_then(|s| s.state.terminated.clone()))
+        .map(|t| t.started_at)
+        .expect("done completed once");
+    let published_before = h.api.history::<v1::Pod>(NS, "job").len();
     reboot(
         &mut h,
         Some(CheckpointDir::in_memory_fresh()),
@@ -116,18 +128,47 @@ async fn f340_wipe_a_never_container_runs_once_more() {
         )],
     )
     .await;
-    wait_until("done ran again, fresh", Duration::from_secs(120), || {
-        h.pod("job").is_some_and(|p| {
-            status_of(&p, "done").is_some_and(|s| {
-                s.state.running.is_some()
-                    && s.restart_count == 0
-                    && s.last_state.terminated.is_none()
-                    && s.container_id.ends_with("-0")
+    wait_until(
+        "done ran again and completed",
+        Duration::from_secs(120),
+        || {
+            h.pod("job").is_some_and(|p| {
+                status_of(&p, "done").is_some_and(|s| {
+                    s.state
+                        .terminated
+                        .as_ref()
+                        .is_some_and(|t| t.exit_code == 0 && t.started_at > first_start)
+                })
             })
-        })
-    })
+        },
+    )
     .await;
     tokio::time::sleep(Duration::from_secs(60)).await;
+    let done = h
+        .pod("job")
+        .and_then(|p| status_of(&p, "done").cloned())
+        .expect("done");
+    let t = done.state.terminated.as_ref().expect("terminated");
+    assert!(
+        t.reason == "Completed"
+            && t.started_at > first_start
+            && done.restart_count == 0
+            && done.last_state.terminated.is_none()
+            && done.container_id.ends_with("-0"),
+        "the rerun's fresh completion: {done:?}"
+    );
+    let shown: Vec<v1::ContainerStatus> = h
+        .api
+        .history::<v1::Pod>(NS, "job")
+        .into_iter()
+        .skip(published_before)
+        .filter_map(|p| status_of(&p, "done").cloned())
+        .filter(|s| s.state.terminated.is_none())
+        .collect();
+    assert!(
+        shown.is_empty(),
+        "a non-terminated done was published (status_manager.go:853-889): {shown:?}"
+    );
     assert_eq!(
         starts(&h, "done"),
         ["start done#0"],
