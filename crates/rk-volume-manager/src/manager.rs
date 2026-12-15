@@ -248,6 +248,8 @@ enum Op {
 enum Plan {
     Exit,
     Idle,
+    /// Work exists, but every eligible consumer is backed off until this deadline.
+    Wait(std::time::Instant),
     Run(Box<Op>),
 }
 
@@ -265,7 +267,7 @@ fn csi_identity(spec: &CsiVolumeSpec) -> CsiIdentity {
 }
 
 /// Next step for `key` (pure; see module docs for the ordering rules).
-fn plan(st: &State, key: &UniqueVolumeName) -> Plan {
+fn plan(st: &State, key: &UniqueVolumeName, now: std::time::Instant) -> Plan {
     let desired = st.dsw.volume(key);
     let actual = st.asw.volume(key);
     if desired.is_none() && actual.is_none() {
@@ -353,9 +355,33 @@ fn plan(st: &State, key: &UniqueVolumeName) -> Plan {
             staged = true;
         }
     }
+    plan_publish_consumer(d, actual, staged, mount_group, now)
+}
+
+/// Picks the next consumer pod needing publish / republish in round-robin order
+/// starting strictly after the last published pod, skipping pods whose
+/// per-consumer retry backoff has not elapsed (PR52-A2-03).
+fn plan_publish_consumer(
+    d: &crate::state::DesiredVolume,
+    actual: Option<&ActualVolume>,
+    staged: bool,
+    mount_group: bool,
+    now: std::time::Instant,
+) -> Plan {
     let is_csi = d.spec.as_csi().is_some();
-    for (pod, dm) in &d.pods {
-        let needs = match actual.and_then(|a| a.pods.get(pod)) {
+    let cursor = actual.and_then(|a| a.last_published_pod.as_ref());
+    let mut earliest_retry: Option<std::time::Instant> = None;
+    let pods_after = d
+        .pods
+        .iter()
+        .filter(|(p, _)| cursor.is_none_or(|last| *p > last));
+    let pods_before = d
+        .pods
+        .iter()
+        .filter(|(p, _)| cursor.is_some_and(|last| *p <= last));
+    for (pod, dm) in pods_after.chain(pods_before) {
+        let mount = actual.and_then(|a| a.pods.get(pod));
+        let needs = match mount {
             None => true,
             // A (reconstructed) publication at another directory (e.g. an
             // alias-named dir while the DSW now wants the PV-named one) is
@@ -375,16 +401,21 @@ fn plan(st: &State, key: &UniqueVolumeName) -> Plan {
                         && m.applied.as_ref().is_none_or(|ap| **ap != *dm.spec))
             }
         };
-        if needs {
-            return Plan::Run(Box::new(Op::Publish {
-                pod: pod.clone(),
-                mount: dm.clone(),
-                staged,
-                mount_group,
-            }));
+        if !needs {
+            continue;
         }
+        if let Some(until) = mount.and_then(|m| m.next_retry).filter(|&t| t > now) {
+            earliest_retry = Some(earliest_retry.map_or(until, |e| e.min(until)));
+            continue;
+        }
+        return Plan::Run(Box::new(Op::Publish {
+            pod: pod.clone(),
+            mount: dm.clone(),
+            staged,
+            mount_group,
+        }));
     }
-    Plan::Idle
+    earliest_retry.map_or(Plan::Idle, Plan::Wait)
 }
 
 /// Releases stage consumers that no longer need the stage while some other
@@ -446,12 +477,21 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
                 state: PodMountState::Publishing,
                 applied: None,
                 reconstructed: false,
+                failures: 0,
+                next_retry: None,
+                last_error: None,
             });
             // The planner never retargets an existing publication (its
             // directory is the only record of where it is mounted).
             debug_assert_eq!(m.dir_name, mount.dir_name);
             m.spec_name.clone_from(&mount.spec_name);
-            m.state = PodMountState::Publishing;
+            // Retain an already-Published mount as Published across refresh /
+            // republish attempts so a transient refresh failure never downgrades
+            // the live publication (PR52-A2-03).
+            if m.state != PodMountState::Published {
+                m.state = PodMountState::Publishing;
+            }
+            v.last_published_pod = Some(pod.clone());
         }
         Op::Unpublish { pod, dir_name, .. } => {
             if let Some(m) = st
@@ -465,8 +505,17 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
     }
 }
 
-/// Records the outcome of `op`.
-fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Outcome>) {
+/// Records the outcome of `op`. Returns whether the actor should apply a
+/// volume-wide backoff sleep (`None` for per-pod publish failures, which record
+/// per-consumer retry deadlines so other pods sharing the volume are not starved).
+fn complete(
+    st: &mut State,
+    key: &UniqueVolumeName,
+    op: &Op,
+    result: &Result<Outcome>,
+    now: std::time::Instant,
+    backoff: impl Fn(u32) -> Duration,
+) -> Option<Duration> {
     if let Op::Capabilities { driver } = op {
         // Always materialize the entry so a failed probe (e.g. driver not yet
         // registered) is visible through `last_error` / `failures`.
@@ -485,10 +534,9 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
             v.mount_group = Some(caps.contains(NodeCapabilities::VOLUME_MOUNT_GROUP));
         }
     }
-    let Some(v) = st.asw.volume_mut(key) else {
-        return;
-    };
+    let v = st.asw.volume_mut(key)?;
     let mut released = false;
+    let mut per_pod_backoff = false;
     match (op, result) {
         (Op::Stage { .. }, Ok(_)) => v.global = GlobalMountState::Staged,
         (Op::Unstage { .. }, Ok(_)) => {
@@ -502,14 +550,24 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
                 m.state = PodMountState::Published;
                 m.applied = Some(Arc::clone(&mount.spec));
                 m.reconstructed = false;
+                m.failures = 0;
+                m.next_retry = None;
+                m.last_error = None;
             }
         }
-        (Op::Publish { staged: true, .. }, Err(e))
-            if e.grpc_status()
-                .is_some_and(|s| s.code() == Code::FailedPrecondition) =>
-        {
-            // The driver lost the stage (e.g. it restarted): re-stage.
-            v.global = GlobalMountState::Staging;
+        (Op::Publish { pod, staged, .. }, Err(e)) => {
+            let lost_stage = *staged
+                && e.grpc_status()
+                    .is_some_and(|s| s.code() == Code::FailedPrecondition);
+            if lost_stage {
+                // The driver lost the stage (e.g. it restarted): re-stage.
+                v.global = GlobalMountState::Staging;
+            } else if let Some(m) = v.pods.get_mut(pod) {
+                m.failures = m.failures.saturating_add(1);
+                m.next_retry = Some(now + backoff(m.failures));
+                m.last_error = Some(e.to_string());
+                per_pod_backoff = true;
+            }
         }
         (Op::Unpublish { pod, dir_name, .. }, Ok(_)) => {
             v.remove_publication(pod, dir_name);
@@ -517,19 +575,27 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
         }
         _ => {}
     }
-    match result {
+    let vol_sleep = match result {
         Ok(_) => {
             v.failures = 0;
-            v.last_error = None;
+            v.last_error = v.pods.values().find_map(|m| m.last_error.clone());
+            None
         }
         Err(e) => {
-            v.failures = v.failures.saturating_add(1);
             v.last_error = Some(e.to_string());
+            if per_pod_backoff {
+                v.failures = 0;
+                None
+            } else {
+                v.failures = v.failures.saturating_add(1);
+                Some(backoff(v.failures))
+            }
         }
-    }
+    };
     if released {
         prune_consumers(st, key);
     }
+    vol_sleep
 }
 
 async fn blocking<T, F>(f: F) -> Result<T>
@@ -779,10 +845,11 @@ async fn run_actor<B: VolumeBackend>(
     notify: Arc<Notify>,
 ) {
     loop {
-        let (op, pruned) = {
+        let now = std::time::Instant::now();
+        let (op, wait_until, pruned) = {
             let mut st = shared.lock();
             let pruned = prune_consumers(&mut st, &key);
-            match plan(&st, &key) {
+            match plan(&st, &key, now) {
                 Plan::Exit => {
                     st.asw.prune(&key);
                     st.actors.remove(&key);
@@ -791,18 +858,19 @@ async fn run_actor<B: VolumeBackend>(
                     shared.bump();
                     return;
                 }
-                Plan::Idle => (None, pruned),
+                Plan::Idle => (None, None, pruned),
+                Plan::Wait(until) => (None, Some(until), pruned),
                 // Never (re)stage, publish or tear down under an in-flight
                 // `NodeExpandVolume`; its lease wakes this actor when done.
                 Plan::Run(op) if st.expanding.contains(&key) && excludes_expansion(&op) => {
-                    (None, pruned)
+                    (None, None, pruned)
                 }
                 Plan::Run(op) => {
                     begin(&mut st, &key, &op);
                     if excludes_expansion(&op) {
                         st.exclusive.insert(key.clone());
                     }
-                    (Some(*op), pruned)
+                    (Some(*op), None, pruned)
                 }
             }
         };
@@ -810,23 +878,40 @@ async fn run_actor<B: VolumeBackend>(
             if pruned {
                 shared.bump();
             }
-            notify.notified().await;
+            if let Some(until) = wait_until {
+                tokio::select! {
+                    () = notify.notified() => {}
+                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(until)) => {}
+                }
+            } else {
+                notify.notified().await;
+            }
             continue;
         };
         shared.bump();
         let result = execute(&shared, &op).await;
-        let failures = {
+        let vol_sleep = {
             let mut st = shared.lock();
-            complete(&mut st, &key, &op, &result);
+            let sleep = complete(
+                &mut st,
+                &key,
+                &op,
+                &result,
+                std::time::Instant::now(),
+                |n| shared.backoff(n),
+            );
             st.exclusive.remove(&key);
             if result.is_ok() && matches!(op, Op::Unstage { .. }) {
                 st.expanded.remove(&key);
             }
-            st.asw.volume(&key).map_or(0, |v| v.failures)
+            sleep
         };
         shared.bump();
-        if result.is_err() {
-            tokio::time::sleep(shared.backoff(failures)).await;
+        if let Some(delay) = vol_sleep {
+            tokio::select! {
+                () = notify.notified() => {}
+                () = tokio::time::sleep(delay) => {}
+            }
         }
     }
 }
@@ -898,31 +983,24 @@ async fn execute<B: VolumeBackend>(shared: &Arc<Shared<B>>, op: &Op) -> Result<O
     }
 }
 
-fn scrub_csi_status(
+const CSI_TOKENS_KEY: &str = "csi.storage.k8s.io/serviceAccount.tokens";
+
+/// Sanitizes a CSI RPC error status whenever the request carried credentials
+/// (node secrets or bound service-account tokens in either `secrets` or
+/// `volume_context`): retains the gRPC status code and discards the arbitrary
+/// driver message so an individual token or secret echoed by the driver can
+/// never leak into `last_error`, timeouts, or `FailedMount` events (PR52-A2-01).
+fn sanitize_csi_status(
     status: rk_csi_node::Status,
-    secrets: &BTreeMap<String, String>,
-    extra: Option<&str>,
+    carries_credentials: bool,
 ) -> rk_csi_node::Status {
-    let msg = status.message();
-    let needs_scrub = secrets
-        .values()
-        .any(|v| !v.is_empty() && msg.contains(v.as_str()))
-        || extra.is_some_and(|v| !v.is_empty() && msg.contains(v));
-    if !needs_scrub {
+    if !carries_credentials {
         return status;
     }
-    let mut scrubbed = msg.to_owned();
-    for val in secrets.values().filter(|v| !v.is_empty()) {
-        if scrubbed.contains(val.as_str()) {
-            scrubbed = scrubbed.replace(val.as_str(), "[REDACTED]");
-        }
-    }
-    if let Some(val) = extra.filter(|v| !v.is_empty()) {
-        if scrubbed.contains(val) {
-            scrubbed = scrubbed.replace(val, "[REDACTED]");
-        }
-    }
-    rk_csi_node::Status::new(status.code(), scrubbed)
+    rk_csi_node::Status::new(
+        status.code(),
+        "driver error message redacted (request carried credentials)",
+    )
 }
 
 async fn stage<B: VolumeBackend>(
@@ -939,6 +1017,8 @@ async fn stage<B: VolumeBackend>(
         let journal = shared.global_journal(spec, consumers);
         blocking(move || fsops::prepare_stage(&s.root, &s.paths, &s.durable, &journal)).await?;
     }
+    let carries_credentials =
+        !spec.stage_secrets.is_empty() || spec.volume_attributes.contains_key(CSI_TOKENS_KEY);
     let req = NodeStageVolumeRequest {
         volume_id: spec.volume_handle.clone(),
         publish_context: spec.publish_context.clone(),
@@ -954,7 +1034,7 @@ async fn stage<B: VolumeBackend>(
         .map_err(|s| {
             Error::csi(
                 "NodeStageVolume",
-                scrub_csi_status(s, &spec.stage_secrets, None),
+                sanitize_csi_status(s, carries_credentials),
             )
         })?;
     let dir = shared
@@ -1610,10 +1690,9 @@ async fn publish_csi<B: VolumeBackend>(
         secrets: spec.publish_secrets.clone(),
         volume_context,
     };
-    let token_val = spec
-        .publish_attributes
-        .get("csi.storage.k8s.io/serviceAccount.tokens")
-        .map(String::as_str);
+    let carries_credentials = !spec.publish_secrets.is_empty()
+        || spec.publish_attributes.contains_key(CSI_TOKENS_KEY)
+        || spec.volume_attributes.contains_key(CSI_TOKENS_KEY);
     shared
         .backend
         .node_publish_volume(&spec.driver, req)
@@ -1621,7 +1700,7 @@ async fn publish_csi<B: VolumeBackend>(
         .map_err(|s| {
             Error::csi(
                 "NodePublishVolume",
-                scrub_csi_status(s, &spec.publish_secrets, token_val),
+                sanitize_csi_status(s, carries_credentials),
             )
         })?;
     // Local post-publish setup, then the completion record: a crash in
@@ -1944,9 +2023,13 @@ impl<B: VolumeBackend> VolumeManager<B> {
                         .pod_volumes(pod)
                         .iter()
                         .filter_map(|k| {
-                            st.asw
-                                .volume(k)
-                                .and_then(|v| v.last_error.clone().map(|e| (k.clone(), e)))
+                            st.asw.volume(k).and_then(|v| {
+                                v.pods
+                                    .get(pod)
+                                    .and_then(|m| m.last_error.as_deref())
+                                    .or(v.last_error.as_deref())
+                                    .map(|e| (k.clone(), e.to_owned()))
+                            })
                         })
                         .collect()
                 };
@@ -2037,6 +2120,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         if !caps.contains(NodeCapabilities::EXPAND_VOLUME) {
             return Ok(NodeExpansion::NotSupported);
         }
+        let carries_credentials = !secrets.is_empty();
         let paths = &self.shared.paths;
         let req = NodeExpandVolumeRequest {
             volume_id: spec.volume_handle.clone(),
@@ -2064,7 +2148,12 @@ impl<B: VolumeBackend> VolumeManager<B> {
             .backend
             .node_expand_volume(&spec.driver, req)
             .await
-            .map_err(|s| Error::csi("NodeExpandVolume", s))?;
+            .map_err(|s| {
+                Error::csi(
+                    "NodeExpandVolume",
+                    sanitize_csi_status(s, carries_credentials),
+                )
+            })?;
         lease.record_expanded(required_bytes.max(reported));
         drop(lease);
         Ok(NodeExpansion::Expanded {
@@ -2339,6 +2428,9 @@ mod expansion_tests {
                 state: PodMountState::Published,
                 applied: None,
                 reconstructed: true,
+                failures: 0,
+                next_retry: None,
+                last_error: None,
             },
         );
         let t = check(&st).expect("live publication");

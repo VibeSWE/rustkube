@@ -215,6 +215,12 @@ pub struct ActualPodMount {
     pub applied: Option<Arc<VolumeSpec>>,
     /// Discovered at startup rather than set up by this process.
     pub reconstructed: bool,
+    /// Consecutive failed publish / republish attempts for this pod.
+    pub failures: u32,
+    /// Earliest instant at which this pod may retry a failed publish / republish.
+    pub next_retry: Option<std::time::Instant>,
+    /// Last publish / republish error for this pod.
+    pub last_error: Option<String>,
 }
 
 /// An actual volume.
@@ -253,6 +259,8 @@ pub struct ActualVolume {
     pub last_error: Option<String>,
     /// Consecutive failed operations.
     pub failures: u32,
+    /// Last pod selected for publish / republish (round-robin fairness cursor).
+    pub last_published_pod: Option<PodUid>,
 }
 
 impl ActualVolume {
@@ -271,6 +279,7 @@ impl ActualVolume {
             reconstructed: false,
             last_error: None,
             failures: 0,
+            last_published_pod: None,
         }
     }
 

@@ -355,6 +355,9 @@ impl Ctx<'_> {
                         state,
                         applied: None,
                         reconstructed: true,
+                        failures: 0,
+                        next_retry: None,
+                        last_error: None,
                     },
                 );
                 // Only a driver-confirmed publication attributes the live
@@ -410,6 +413,9 @@ impl Ctx<'_> {
                 state,
                 applied: None,
                 reconstructed: true,
+                failures: 0,
+                next_retry: None,
+                last_error: None,
             },
         );
         self.report.builtin += 1;
