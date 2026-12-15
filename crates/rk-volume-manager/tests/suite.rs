@@ -197,13 +197,13 @@ fn pv(driver: &str, handle: &str) -> VolumeSpec {
         volume_attributes: Some(BTreeMap::from([("tier".into(), "gold".into())])),
         ..CSIPersistentVolumeSource::default()
     };
-    VolumeSpec::Csi(CsiVolumeSpec::from_persistent_volume(
+    VolumeSpec::Csi(Box::new(CsiVolumeSpec::from_persistent_volume(
         &format!("pv-{handle}"),
         &src,
         AccessModeKind::MultiNodeMultiWriter,
         &["noatime".to_owned()],
         false,
-    ))
+    )))
 }
 
 fn pod(uid: &str) -> PodVolumes {
@@ -1353,7 +1353,7 @@ async fn per_pod_publish_settings_are_never_overwritten() {
         c.read_only = read_only;
         c.publish_secrets = BTreeMap::from([("token".to_owned(), secret.to_owned())]);
         c.publish_context = BTreeMap::from([("pod".to_owned(), secret.to_owned())]);
-        VolumeSpec::Csi(c)
+        VolumeSpec::Csi(Box::new(c))
     };
     // Both pods are admitted before any publish runs (the stage is slow).
     d.inject(NODE_STAGE_VOLUME, Fault::Delay(Duration::from_millis(300)));
@@ -1456,7 +1456,7 @@ async fn crash_before_fs_group_completes_local_setup_before_published() {
     let p = uid("p");
     let mut c = csi_spec("fsg.csi", "h", "pv-fsg");
     c.fs_type = "ext4".into();
-    let mut spec = pod("p").with_volume("data", VolumeSpec::Csi(c));
+    let mut spec = pod("p").with_volume("data", VolumeSpec::Csi(Box::new(c)));
     spec.fs_group = Some(gid);
 
     d.inject(NODE_PUBLISH_VOLUME, Fault::ApplyThenHang);
@@ -1611,7 +1611,7 @@ async fn stock_kubelet_pv_named_directory_with_pod_alias() {
     assert_eq!(report.uncertain_publications, 1, "{report:?}");
     assert_eq!(report.leaked_mounts, vec![target.clone()], "{report:?}");
     assert_eq!(report.unresolved_mounts, vec![target.clone()], "{report:?}");
-    let spec = VolumeSpec::Csi(csi_spec("stock.csi", "h-123", "pvc-123"));
+    let spec = VolumeSpec::Csi(Box::new(csi_spec("stock.csi", "h-123", "pvc-123")));
     mgr.add_pod(&pod("web-0").with_volume("app-data", spec))
         .unwrap();
     mgr.mark_desired_state_populated();
@@ -2115,7 +2115,9 @@ async fn reconstructed_alias_publication_is_never_overwritten() {
         .unwrap();
     let report = mgr.reconstruct().await.unwrap();
     assert_eq!(report.published, 1, "{report:?}");
-    mgr.add_pod(&pod("p").with_volume("v", VolumeSpec::Csi(csi_spec("al.csi", "h", "pv-h"))))
+    mgr.add_pod(
+        &pod("p").with_volume("v", VolumeSpec::Csi(Box::new(csi_spec("al.csi", "h", "pv-h")))),
+    )
         .unwrap();
     // Not populated yet: the alias publication is neither overwritten nor
     // mistaken for the desired (PV-named) target.
@@ -2258,7 +2260,10 @@ async fn pending_journal_on_live_mount_keeps_unattributed_hold_across_restart() 
     let backend = in_process(&[&d]);
     let p = uid("p");
     let wants = |handle: &str| {
-        pod("p").with_volume("v", VolumeSpec::Csi(csi_spec("pj.csi", handle, "pv-x")))
+        pod("p").with_volume(
+            "v",
+            VolumeSpec::Csi(Box::new(csi_spec("pj.csi", handle, "pv-x"))),
+        )
     };
     {
         let mgr1 = manager(&root, backend.clone(), &mounts);
@@ -2414,7 +2419,10 @@ async fn reconstructed_duplicate_alias_and_pv_dirs_both_unpublish_before_unstage
     let p = uid("p");
     {
         let mgr1 = manager(&root, backend.clone(), &mounts);
-        mgr1.add_pod(&pod("p").with_volume("v", VolumeSpec::Csi(csi_spec("dp.csi", "h", "pv-h"))))
+        mgr1.add_pod(&pod("p").with_volume(
+            "v",
+            VolumeSpec::Csi(Box::new(csi_spec("dp.csi", "h", "pv-h"))),
+        ))
             .unwrap();
         mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
     }
@@ -3974,39 +3982,65 @@ async fn csi_requires_republish_republishes_on_spec_change_and_ephemeral_skips_s
     let p = uid("pod-repub-1");
     let mut spec = csi_spec("repub.csi.example.com", "vol-tok", "pv-tok");
     spec.requires_republish = true;
-    spec.volume_attributes.insert(
+    spec.republish_generation = 0;
+    spec.volume_attributes
+        .insert("pv-attr".to_owned(), "shared-val".to_owned());
+    spec.publish_attributes.insert(
+        "csi.storage.k8s.io/pod.uid".to_owned(),
+        "pod-repub-1".to_owned(),
+    );
+    spec.publish_attributes.insert(
         "csi.storage.k8s.io/serviceAccount.tokens".to_owned(),
-        "{\"aud\":{\"token\":\"t1\"}}".to_owned(),
+        "{\"aud\":{\"token\":\"sentinel-tok-1\"}}".to_owned(),
     );
     // Debug must redact token material and secrets.
     spec.publish_secrets
         .insert("secret-key".to_owned(), "super-secret-val".to_owned());
     let dbg = format!("{spec:?}");
-    assert!(!dbg.contains("t1"), "token leaked in Debug: {dbg}");
+    assert!(!dbg.contains("sentinel-tok-1"), "token leaked in Debug: {dbg}");
     assert!(
         !dbg.contains("super-secret-val"),
         "publish secret leaked in Debug: {dbg}"
     );
 
-    mgr.add_pod(&pod("pod-repub-1").with_volume("data", VolumeSpec::Csi(spec.clone())))
+    mgr.add_pod(
+        &pod("pod-repub-1").with_volume("data", VolumeSpec::Csi(Box::new(spec.clone()))),
+    )
         .unwrap();
     mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
     assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
     assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 1);
 
-    // Updating the token with requires_republish=true must trigger a second
-    // NodePublishVolume without re-staging, and wait_for_pod_volumes_mounted
-    // must wait until the updated spec is published.
-    let mut rotated = spec.clone();
-    rotated.volume_attributes.insert(
-        "csi.storage.k8s.io/serviceAccount.tokens".to_owned(),
-        "{\"aud\":{\"token\":\"t2\"}}".to_owned(),
-    );
-    mgr.add_pod(&pod("pod-repub-1").with_volume("data", VolumeSpec::Csi(rotated)))
+    // Periodic refresh with identical attributes/tokens but incremented
+    // republish_generation must trigger another NodePublishVolume without
+    // re-staging, and wait_for_pod_volumes_mounted must wait for it.
+    let mut periodic = spec.clone();
+    periodic.republish_generation = 1;
+    mgr.add_pod(&pod("pod-repub-1").with_volume("data", VolumeSpec::Csi(Box::new(periodic))))
         .unwrap();
     mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
     assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
     assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 2);
+
+    // A second pod sharing the staged PV gets its own publish_attributes
+    // without triggering a second NodeStageVolume.
+    let p2 = uid("pod-repub-2");
+    let mut spec2 = csi_spec("repub.csi.example.com", "vol-tok", "pv-tok");
+    spec2.volume_attributes
+        .insert("pv-attr".to_owned(), "shared-val".to_owned());
+    spec2.publish_attributes.insert(
+        "csi.storage.k8s.io/pod.uid".to_owned(),
+        "pod-repub-2".to_owned(),
+    );
+    mgr.add_pod(&pod("pod-repub-2").with_volume("data", VolumeSpec::Csi(Box::new(spec2))))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p2, T).await.unwrap();
+    assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
+    assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 3);
+
+    // Verify pod_volume_paths returns all desired paths in one pass.
+    let all_paths = mgr.pod_volume_paths(&p);
+    assert!(all_paths.contains_key("data"));
 
     // Inline ephemeral CSI volume: never stages even though driver has
     // STAGE_UNSTAGE_VOLUME, and never appears in csi_volumes_in_use().
@@ -4021,7 +4055,7 @@ async fn csi_requires_republish_republishes_on_spec_change_and_ephemeral_skips_s
         &ep_uid,
         "ephem",
     );
-    mgr.add_pod(&pod("pod-inline-1").with_volume("ephem", VolumeSpec::Csi(ep_spec)))
+    mgr.add_pod(&pod("pod-inline-1").with_volume("ephem", VolumeSpec::Csi(Box::new(ep_spec))))
         .unwrap();
     mgr.wait_for_pod_volumes_mounted(&ep_uid, T).await.unwrap();
     assert_eq!(
@@ -4029,13 +4063,15 @@ async fn csi_requires_republish_republishes_on_spec_change_and_ephemeral_skips_s
         1,
         "inline ephemeral volume must never invoke NodeStageVolume"
     );
-    assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 3);
+    assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 4);
     let in_use = mgr.csi_volumes_in_use();
     assert_eq!(in_use.len(), 1, "only persistent PV should be in_use: {in_use:?}");
     assert!(in_use[0].contains("vol-tok"));
 
     mgr.remove_pod(&ep_uid);
     assert!(mgr.wait_for_pod_volumes_torn_down(&ep_uid, T).await);
+    mgr.remove_pod(&p2);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p2, T).await);
     mgr.remove_pod(&p);
     assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
 }

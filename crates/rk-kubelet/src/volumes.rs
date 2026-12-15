@@ -126,9 +126,13 @@ pub struct CsiVolume {
     pub read_only: bool,
     /// `spec.csi.fsType` or inline `csi.fsType`.
     pub fs_type: String,
-    /// `volumeAttributes` (plus kubelet-injected `podInfoOnMount`, `ephemeral`,
-    /// and `tokenRequests` context entries when configured on `CSIDriver`).
+    /// `volumeAttributes` (PV-level attributes passed to both `NodeStageVolume`
+    /// and `NodePublishVolume`).
     pub volume_attributes: BTreeMap<String, String>,
+    /// Per-pod `NodePublishVolume`-only context overrides (`podInfoOnMount`,
+    /// `csi.storage.k8s.io/ephemeral`, `csi.storage.k8s.io/serviceAccount.tokens`).
+    /// Never forwarded to global `NodeStageVolume`.
+    pub publish_attributes: BTreeMap<String, String>,
     /// PV `spec.accessModes` (`["ReadWriteOnce"]` for inline ephemeral).
     pub access_modes: Vec<String>,
     /// PV `spec.mountOptions`.
@@ -152,8 +156,11 @@ pub struct CsiVolume {
     /// when `CSIDriver.spec.serviceAccountTokenInSecrets: true`).
     pub publish_secrets: BTreeMap<String, String>,
     /// `CSIDriver.spec.requiresRepublish`: re-invoke `NodePublishVolume` on
-    /// refresh when the publish spec (e.g. rotated tokens) changes.
+    /// periodic refresh and whenever the publish spec changes.
     pub requires_republish: bool,
+    /// Monotonic refresh generation propagated to `rk-volume-manager` when
+    /// `requires_republish` is true.
+    pub republish_generation: u64,
 }
 
 impl core::fmt::Debug for CsiVolume {
@@ -179,6 +186,10 @@ impl core::fmt::Debug for CsiVolume {
             .field("read_only", &self.read_only)
             .field("fs_type", &self.fs_type)
             .field("volume_attributes", &RedactedAttrs(&self.volume_attributes))
+            .field(
+                "publish_attributes",
+                &RedactedAttrs(&self.publish_attributes),
+            )
             .field("access_modes", &self.access_modes)
             .field("mount_options", &self.mount_options)
             .field("publish_context", &self.publish_context)
@@ -188,6 +199,7 @@ impl core::fmt::Debug for CsiVolume {
             .field("ephemeral", &self.ephemeral)
             .field("publish_secrets_len", &self.publish_secrets.len())
             .field("requires_republish", &self.requires_republish)
+            .field("republish_generation", &self.republish_generation)
             .finish()
     }
 }
@@ -637,7 +649,7 @@ impl core::fmt::Debug for PendingPodCert {
 }
 
 /// API objects referenced by a pod's volumes and container environment.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct VolumeSources {
     /// ConfigMaps by name (`None` = not found).
     pub config_maps: BTreeMap<String, Option<ConfigMapData>>,
@@ -651,6 +663,10 @@ pub struct VolumeSources {
     pub claims: BTreeMap<String, ClaimSource>,
     /// Inline `csi` ephemeral volume resolutions by volume name.
     pub inline_csi: BTreeMap<String, InlineCsiSource>,
+    /// Monotonic refresh generation incremented on each refresh fetch so
+    /// `CSIDriver.spec.requiresRepublish: true` volumes trigger periodic
+    /// `NodePublishVolume` calls even when attributes/tokens did not change.
+    pub csi_republish_generation: u64,
     /// `ClusterTrustBundle` PEMs fetched by explicit `name` (`None` = not found).
     pub cluster_trust_bundles_by_name: BTreeMap<String, Option<String>>,
     /// Cluster-wide `ClusterTrustBundle` list (fetched when any source selects
@@ -662,6 +678,30 @@ pub struct VolumeSources {
     /// before the first volume setup; carried over by every later fetch, so
     /// a periodic refresh re-plans the very image that is mounted).
     pub images: BTreeMap<String, ImageVolume>,
+}
+
+impl core::fmt::Debug for VolumeSources {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VolumeSources")
+            .field("config_maps_len", &self.config_maps.len())
+            .field("secrets_len", &self.secrets.len())
+            .field("tokens_len", &self.tokens.len())
+            .field("token_lifetimes", &self.token_lifetimes)
+            .field("claims", &self.claims)
+            .field("inline_csi", &self.inline_csi)
+            .field("csi_republish_generation", &self.csi_republish_generation)
+            .field(
+                "cluster_trust_bundles_by_name_len",
+                &self.cluster_trust_bundles_by_name.len(),
+            )
+            .field(
+                "cluster_trust_bundles_list_len",
+                &self.cluster_trust_bundles_list.as_ref().map(Vec::len),
+            )
+            .field("pod_certificates", &self.pod_certificates)
+            .field("images", &self.images)
+            .finish()
+    }
 }
 
 impl VolumeSources {
@@ -806,19 +846,17 @@ async fn ensure_token<C: RkClient>(
     audience: &str,
     exp: i64,
     out: &mut VolumeSources,
-) -> Result<(String, SystemTime)> {
+) -> Result<()> {
     let key = (audience.to_owned(), exp);
-    if let (Some(tok), Some(life)) = (out.tokens.get(&key), out.token_lifetimes.get(&key)) {
-        return Ok((String::from_utf8_lossy(tok).into_owned(), life.expires));
+    if out.tokens.contains_key(&key) && out.token_lifetimes.contains_key(&key) {
+        return Ok(());
     }
     if let Some(p) = fetch.prev {
         if let (Some(tok), Some(life)) = (p.tokens.get(&key), p.token_lifetimes.get(&key)) {
             if !fetch.refresh_tokens || fetch.now < life.refresh_at {
-                let token_str = String::from_utf8_lossy(tok).into_owned();
-                let expires = life.expires;
                 out.tokens.insert(key.clone(), tok.clone());
                 out.token_lifetimes.insert(key, *life);
-                return Ok((token_str, expires));
+                return Ok(());
             }
         }
     }
@@ -842,7 +880,6 @@ async fn ensure_token<C: RkClient>(
         .map_err(|e| Error::api("create serviceaccount token", e))?;
     let expires = time_to_system(&resp.0.status.expiration_timestamp)
         .unwrap_or_else(|| fetch.now + Duration::from_secs(u64::try_from(exp).unwrap_or(0)));
-    let token_str = resp.0.status.token;
     out.token_lifetimes.insert(
         key.clone(),
         TokenLifetime {
@@ -850,8 +887,8 @@ async fn ensure_token<C: RkClient>(
             refresh_at: token_refresh_at(fetch.now, expires),
         },
     );
-    out.tokens.insert(key, token_str.as_bytes().to_vec());
-    Ok((token_str, expires))
+    out.tokens.insert(key, resp.0.status.token.into_bytes());
+    Ok(())
 }
 
 fn strip_reserved_csi_attrs(attrs: &mut BTreeMap<String, String>) {
@@ -865,6 +902,10 @@ fn strip_reserved_csi_attrs(attrs: &mut BTreeMap<String, String>) {
 
 /// Applies `CSIDriver` metadata (`podInfoOnMount`, `tokenRequests`,
 /// `serviceAccountTokenInSecrets`, `requiresRepublish`) to `csi`.
+///
+/// Kubelet-injected pod identity and token attributes are placed into
+/// `csi.publish_attributes` (never `csi.volume_attributes`) so they reach
+/// per-pod `NodePublishVolume` and never leak into global `NodeStageVolume`.
 async fn apply_csi_driver_attributes<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -873,56 +914,98 @@ async fn apply_csi_driver_attributes<C: RkClient>(
     csi: &mut CsiVolume,
     out: &mut VolumeSources,
 ) -> Result<()> {
-    // Never allow a PV or pod spec to spoof kubelet-managed token attributes.
-    csi.volume_attributes
-        .remove(CSI_ATTR_SERVICE_ACCOUNT_TOKENS);
+    // Strip all reserved kubelet-managed keys from PV / pod attributes so
+    // neither persistent PVs nor inline pods can spoof pod identity or tokens.
+    strip_reserved_csi_attrs(&mut csi.volume_attributes);
     csi.publish_secrets.remove(CSI_ATTR_SERVICE_ACCOUNT_TOKENS);
+    if csi.ephemeral {
+        csi.publish_attributes
+            .insert(CSI_ATTR_EPHEMERAL.to_owned(), "true".to_owned());
+    }
     let Some(driver) = driver else {
         csi.requires_republish = false;
+        csi.republish_generation = 0;
         return Ok(());
     };
     csi.requires_republish = driver.spec.requires_republish.unwrap_or(false);
+    csi.republish_generation = if csi.requires_republish {
+        out.csi_republish_generation
+    } else {
+        0
+    };
     if driver.spec.pod_info_on_mount == Some(true) {
-        csi.volume_attributes
+        csi.publish_attributes
             .insert(CSI_ATTR_POD_NAME.to_owned(), fetch.pod.metadata.name.clone());
-        csi.volume_attributes.insert(
+        csi.publish_attributes.insert(
             CSI_ATTR_POD_NAMESPACE.to_owned(),
             fetch.pod.metadata.namespace.clone(),
         );
-        csi.volume_attributes
+        csi.publish_attributes
             .insert(CSI_ATTR_POD_UID.to_owned(), fetch.pod.metadata.uid.clone());
-        csi.volume_attributes.insert(
+        csi.publish_attributes.insert(
             CSI_ATTR_SERVICE_ACCOUNT_NAME.to_owned(),
             fetch.pod.spec.service_account_name.clone(),
         );
-        csi.volume_attributes.insert(
+        csi.publish_attributes.insert(
             CSI_ATTR_EPHEMERAL.to_owned(),
             if csi.ephemeral { "true" } else { "false" }.to_owned(),
         );
     }
     if !driver.spec.token_requests.is_empty() {
-        let mut minted: BTreeMap<&str, (String, SystemTime)> = BTreeMap::new();
+        let mut keys: BTreeMap<&str, (String, i64)> = BTreeMap::new();
         for tr in &driver.spec.token_requests {
             let exp = tr
                 .expiration_seconds
                 .unwrap_or(CSI_TOKEN_DEFAULT_EXPIRATION_SECONDS);
-            let (tok, expires) = ensure_token(client, ctx, fetch, &tr.audience, exp, out).await?;
-            minted.insert(tr.audience.as_str(), (tok, expires));
+            ensure_token(client, ctx, fetch, &tr.audience, exp, out).await?;
+            keys.insert(tr.audience.as_str(), (tr.audience.clone(), exp));
         }
-        let entries: Vec<(&str, &str, SystemTime)> = minted
-            .iter()
-            .map(|(&aud, (tok, exp))| (aud, tok.as_str(), *exp))
-            .collect();
+        let mut entries: Vec<(&str, &str, SystemTime)> = Vec::with_capacity(keys.len());
+        for (&aud, key) in &keys {
+            if let (Some(tok), Some(life)) = (out.tokens.get(key), out.token_lifetimes.get(key)) {
+                let tok_str = core::str::from_utf8(tok).unwrap_or("");
+                entries.push((aud, tok_str, life.expires));
+            }
+        }
         let json = format_csi_tokens_json(&entries);
         if driver.spec.service_account_token_in_secrets == Some(true) {
             csi.publish_secrets
                 .insert(CSI_ATTR_SERVICE_ACCOUNT_TOKENS.to_owned(), json);
         } else {
-            csi.volume_attributes
+            csi.publish_attributes
                 .insert(CSI_ATTR_SERVICE_ACCOUNT_TOKENS.to_owned(), json);
         }
     }
     Ok(())
+}
+
+/// Names of volumes referenced by at least one container (`containers`,
+/// `initContainers`, `ephemeralContainers` via `volumeMounts` or `volumeDevices`).
+fn referenced_volume_names(pod: &v1::Pod) -> BTreeSet<&str> {
+    let mut used = BTreeSet::new();
+    for c in pod
+        .spec
+        .containers
+        .iter()
+        .flatten()
+        .chain(pod.spec.init_containers.iter())
+    {
+        for vm in &c.volume_mounts {
+            used.insert(vm.name.as_str());
+        }
+        for vd in &c.volume_devices {
+            used.insert(vd.name.as_str());
+        }
+    }
+    for ec in &pod.spec.ephemeral_containers {
+        for vm in &ec.ephemeral_container_common.volume_mounts {
+            used.insert(vm.name.as_str());
+        }
+        for vd in &ec.ephemeral_container_common.volume_devices {
+            used.insert(vd.name.as_str());
+        }
+    }
+    used
 }
 
 /// Computes the upstream inline CSI ephemeral volume handle:
@@ -954,10 +1037,8 @@ async fn resolve_inline_csi<C: RkClient>(
             "pod has no metadata.uid for inline CSI volume handle".to_owned(),
         ));
     }
-    let driver = get_csi_driver(client, ctx, &src.driver, driver_cache)
-        .await?
-        .cloned();
-    let Some(driver) = driver else {
+    let _ = get_csi_driver(client, ctx, &src.driver, driver_cache).await?;
+    let Some(driver) = driver_cache.get(&src.driver).and_then(Option::as_ref) else {
         return Ok(InlineCsiSource::Pending(format!(
             "CSIDriver {:?} not found; inline ephemeral CSI volumes require a CSIDriver with \
              volumeLifecycleModes containing Ephemeral",
@@ -977,8 +1058,13 @@ async fn resolve_inline_csi<C: RkClient>(
     }
     let mut publish_secrets = BTreeMap::new();
     if let Some(secret_ref) = src.node_publish_secret_ref.as_deref() {
-        if !secret_ref.name.is_empty() {
-            let secret = match client
+        if secret_ref.name.is_empty() {
+            return Ok(InlineCsiSource::Pending(
+                "nodePublishSecretRef has an empty secret name".to_owned(),
+            ));
+        }
+        if !out.secrets.contains_key(&secret_ref.name) {
+            match client
                 .get_typed::<SecretObj>(
                     ctx,
                     NamespaceScope::namespaced(fetch.ns),
@@ -987,42 +1073,45 @@ async fn resolve_inline_csi<C: RkClient>(
                 )
                 .await
             {
-                Ok(s) => s,
+                Ok(s) => {
+                    out.secrets
+                        .insert(secret_ref.name.clone(), Some(secret_data(&s)));
+                }
                 Err(e) if e.is_not_found() => {
-                    return Ok(InlineCsiSource::Pending(format!(
-                        "nodePublishSecretRef secret {}/{} not found",
-                        fetch.ns, secret_ref.name
-                    )));
+                    out.secrets.insert(secret_ref.name.clone(), None);
                 }
                 Err(e) => return Err(Error::api("get csi nodePublishSecretRef secret", e)),
-            };
-            for (k, bytes) in secret_data(&secret).data {
-                let Ok(val) = String::from_utf8(bytes) else {
-                    return Ok(InlineCsiSource::Pending(format!(
-                        "nodePublishSecretRef secret {}/{} key {:?} is not valid UTF-8",
-                        fetch.ns, secret_ref.name, k
-                    )));
-                };
-                publish_secrets.insert(k, val);
             }
         }
+        let Some(Some(sd)) = out.secrets.get(&secret_ref.name) else {
+            return Ok(InlineCsiSource::Pending(format!(
+                "nodePublishSecretRef secret {}/{} not found",
+                fetch.ns, secret_ref.name
+            )));
+        };
+        for (k, bytes) in &sd.data {
+            let Ok(val) = core::str::from_utf8(bytes) else {
+                return Ok(InlineCsiSource::Pending(format!(
+                    "nodePublishSecretRef secret {}/{} key {:?} is not valid UTF-8",
+                    fetch.ns, secret_ref.name, k
+                )));
+            };
+            publish_secrets.insert(k.clone(), val.to_owned());
+        }
     }
-    let mut volume_attributes = src.volume_attributes.clone().unwrap_or_default();
-    strip_reserved_csi_attrs(&mut volume_attributes);
-    volume_attributes.insert(CSI_ATTR_EPHEMERAL.to_owned(), "true".to_owned());
     let mut csi = CsiVolume {
         pv_name: String::new(),
         driver: src.driver.clone(),
         volume_handle: inline_csi_volume_handle(&fetch.pod.metadata.uid, vol_name),
         read_only: src.read_only.unwrap_or(false),
         fs_type: src.fs_type.clone().unwrap_or_default(),
-        volume_attributes,
+        volume_attributes: src.volume_attributes.clone().unwrap_or_default(),
         access_modes: vec!["ReadWriteOnce".to_owned()],
         ephemeral: true,
         publish_secrets,
         ..CsiVolume::default()
     };
-    apply_csi_driver_attributes(client, ctx, fetch, Some(&driver), &mut csi, out).await?;
+    apply_csi_driver_attributes(client, ctx, fetch, Some(driver), &mut csi, out).await?;
     Ok(InlineCsiSource::Ready(Box::new(csi)))
 }
 
@@ -1123,10 +1212,23 @@ async fn resolve_csi_attachment<C: RkClient>(
     out: &mut VolumeSources,
 ) -> Result<ClaimSource> {
     let node_name = fetch.pod.spec.node_name.as_str();
-    let driver = get_csi_driver(client, ctx, &csi.driver, driver_cache)
-        .await?
-        .cloned();
-    if rk_volume_binding::attach_required(driver.as_ref()) {
+    let _ = get_csi_driver(client, ctx, &csi.driver, driver_cache).await?;
+    let driver = driver_cache.get(&csi.driver).and_then(Option::as_ref);
+    if let Some(d) = driver {
+        if !d.spec.volume_lifecycle_modes.is_empty()
+            && !d
+                .spec
+                .volume_lifecycle_modes
+                .iter()
+                .any(|m| m == "Persistent")
+        {
+            return Ok(ClaimSource::Pending(format!(
+                "CSIDriver {:?} does not support Persistent volumeLifecycleModes",
+                csi.driver
+            )));
+        }
+    }
+    if rk_volume_binding::attach_required(driver) {
         if node_name.is_empty() {
             return Ok(ClaimSource::Pending(format!(
                 "persistentvolume {} ({}): pod has no nodeName yet for VolumeAttachment lookup",
@@ -1169,7 +1271,7 @@ async fn resolve_csi_attachment<C: RkClient>(
             csi.publish_context = meta;
         }
     }
-    apply_csi_driver_attributes(client, ctx, fetch, driver.as_ref(), &mut csi, out).await?;
+    apply_csi_driver_attributes(client, ctx, fetch, driver, &mut csi, out).await?;
     Ok(ClaimSource::Csi(Box::new(csi)))
 }
 
@@ -1589,6 +1691,11 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
     let mut out = VolumeSources::default();
     if let Some(p) = prev {
         out.images.clone_from(&p.images);
+        out.csi_republish_generation = if refresh_tokens {
+            p.csi_republish_generation.saturating_add(1)
+        } else {
+            p.csi_republish_generation
+        };
     }
     for name in cms {
         let got = client
@@ -1643,6 +1750,16 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
     };
     let mut driver_cache: BTreeMap<String, Option<rk_api_storage::CSIDriver>> = BTreeMap::new();
     for (claim, ephemeral) in claim_names(pod) {
+        // Retain already-resolved non-republishing CSI claims across periodic
+        // refreshes so a transient lookup failure never blocks projected-token
+        // rotation and unchanged CSI claims incur zero extra API calls.
+        if let Some(ClaimSource::Csi(prev_csi)) = prev.and_then(|p| p.claims.get(&claim)) {
+            if !prev_csi.requires_republish {
+                out.claims
+                    .insert(claim, ClaimSource::Csi(prev_csi.clone()));
+                continue;
+            }
+        }
         let owner = ephemeral.then_some(pod);
         let resolved = resolve_claim(
             client,
@@ -1656,8 +1773,21 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
         .await?;
         out.claims.insert(claim, resolved);
     }
+    let used_vols = referenced_volume_names(pod);
     for vol in &pod.spec.volumes {
         if let Some(csi_src) = vol.volume_source.csi.as_deref() {
+            if !used_vols.contains(vol.name.as_str()) {
+                continue;
+            }
+            if let Some(InlineCsiSource::Ready(prev_csi)) =
+                prev.and_then(|p| p.inline_csi.get(&vol.name))
+            {
+                if !prev_csi.requires_republish {
+                    out.inline_csi
+                        .insert(vol.name.clone(), InlineCsiSource::Ready(prev_csi.clone()));
+                    continue;
+                }
+            }
             let resolved = resolve_inline_csi(
                 client,
                 ctx,
@@ -1672,7 +1802,7 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
         }
     }
     for (audience, exp) in tokens {
-        let _ = ensure_token(client, ctx, &fetch_ctx, &audience, exp, &mut out).await?;
+        ensure_token(client, ctx, &fetch_ctx, &audience, exp, &mut out).await?;
     }
     fetch_cluster_trust_bundles(client, ctx, pod, &mut out).await?;
     fetch_pod_certificates(client, ctx, pod, sa, prev, now, refresh_tokens, &mut out).await?;
@@ -2484,6 +2614,9 @@ pub fn plan_volumes(
                 }
             }
         } else if src.csi.is_some() {
+            if !referenced_volume_names(pod).contains(name) {
+                continue;
+            }
             match sources.inline_csi.get(name) {
                 Some(InlineCsiSource::Ready(v)) => VolumeKind::Csi(v.clone()),
                 Some(InlineCsiSource::Pending(why)) => {
