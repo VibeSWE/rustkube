@@ -9095,6 +9095,7 @@ async fn r15_01_pv_uid_persists_across_stage_restart_and_lost_intent() {
     );
     assert_eq!(VolData::load(&gdir).unwrap().unwrap().pv_uid, "uid-1");
     mgr.remove_pod(&uid("two"));
+    assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
 
     d.clear_faults();
     wait_volume_gone(&mgr, &key).await;
@@ -9272,4 +9273,266 @@ async fn r15_03_stale_global_retries_after_transient_error() {
     // and removes the stale manager layout while preserving the foreign file.
     wait_until("stale global removed after retry", || !stale_dir.exists()).await;
     assert_eq!(std::fs::read(&keep).unwrap(), b"preserve");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r16_01_live_republish_promotes_legacy_journals_with_known_uid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("r16a.csi", true, &mounts);
+    let start = || manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+
+    // 1. Mount with legacy empty-UID spec (rkFormat = 1, no rkPvUID).
+    let mgr = start();
+    let p = uid("one");
+    let gdir = mgr.paths().csi_global_dir(d.name(), "h");
+    let pdir = mgr.paths().pod_volume_dir(&p, VolumePlugin::Csi, "pv-h");
+    mgr.add_pod(&pod("one").with_volume("v", pv_with_uid(d.name(), "h", "")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    let orig_g = VolData::load(&gdir).unwrap().unwrap();
+    let orig_p = VolData::load(&pdir).unwrap().unwrap();
+    assert_eq!(orig_g.format, 1);
+    assert!(orig_g.pv_uid.is_empty());
+    assert!(orig_p.pv_uid.is_empty());
+    assert!(orig_p.ever_completed);
+    drop(mgr);
+
+    // 2. Cold restart and live republish carrying proven pv_uid = "uid-1".
+    // Inject a transient durable sync failure on gdir first to verify failed
+    // writes hold conservatively and retry cleanly without losing fields.
+    let mgr = start();
+    let report = mgr.reconstruct().await.unwrap();
+    let rec = report
+        .volumes
+        .iter()
+        .find(|v| v.volume_handle == "h")
+        .expect("legacy volume recovered");
+    assert!(rec.pv_uids.is_empty());
+    mgr.durable_dirs().inject_failure(&gdir, 1);
+    mgr.add_pod(&pod("one").with_volume("v", pv_with_uid(d.name(), "h", "uid-1")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+
+    let prom_g = VolData::load(&gdir).unwrap().unwrap();
+    let prom_p = VolData::load(&pdir).unwrap().unwrap();
+    assert_eq!(prom_g.format, 1);
+    assert_eq!(prom_g.pv_uid, "uid-1");
+    assert_eq!(prom_g.state, JournalState::Complete);
+    assert_eq!(prom_g.stage_mounted, orig_g.stage_mounted);
+    assert_eq!(prom_g.stage_mount_required, orig_g.stage_mount_required);
+    assert_eq!(prom_g.stage_generation, orig_g.stage_generation);
+    assert_eq!(prom_p.format, 1);
+    assert_eq!(prom_p.pv_uid, "uid-1");
+    assert_eq!(prom_p.state, JournalState::Complete);
+    assert!(prom_p.ever_completed);
+    assert_eq!(prom_p.staging_path, orig_p.staging_path);
+    drop(mgr);
+
+    // 3. Conflicting stale spec UID is refused without rewriting either journal.
+    let mgr = start();
+    let report2 = mgr.reconstruct().await.unwrap();
+    let rec2 = report2
+        .volumes
+        .iter()
+        .find(|v| v.volume_handle == "h")
+        .expect("promoted volume recovered");
+    assert_eq!(rec2.pv_uids, BTreeSet::from(["uid-1".to_owned()]));
+    mgr.add_pod(&pod("one").with_volume("v", pv_with_uid(d.name(), "h", "uid-2")))
+        .unwrap();
+    assert!(
+        mgr.wait_for_pod_volumes_mounted(&p, Duration::from_millis(350))
+            .await
+            .is_err(),
+        "conflicting spec UID succeeded on promoted live record"
+    );
+    assert_eq!(VolData::load(&gdir).unwrap().unwrap().pv_uid, "uid-1");
+    assert_eq!(VolData::load(&pdir).unwrap().unwrap().pv_uid, "uid-1");
+    drop(mgr);
+
+    // 4. Unnamed legacy holder (empty pv_name) is never promoted with a UID.
+    let mgr = start();
+    let u = uid("unnamed-live");
+    let ugdir = mgr.paths().csi_global_dir(d.name(), "h-un");
+    let updir = mgr.paths().pod_volume_dir(&u, VolumePlugin::Csi, "pv-h-un");
+    mgr.add_pod(&pod("unnamed-live").with_volume("v", pv_with_uid(d.name(), "h-un", "")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&u, T).await.unwrap();
+    drop(mgr);
+    let mut ug = VolData::load(&ugdir).unwrap().unwrap();
+    ug.pv_name.clear();
+    ug.pv_uid.clear();
+    ug.store(&ugdir).unwrap();
+    let mut up = VolData::load(&updir).unwrap().unwrap();
+    up.pv_name.clear();
+    up.pv_uid.clear();
+    up.store(&updir).unwrap();
+
+    let mgr = start();
+    mgr.reconstruct().await.unwrap();
+    mgr.add_pod(&pod("unnamed-live").with_volume("v", pv_with_uid(d.name(), "h-un", "uid-u")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&u, T).await.unwrap();
+    assert!(
+        VolData::load(&ugdir).unwrap().unwrap().pv_uid.is_empty(),
+        "unnamed global record must not be promoted"
+    );
+    assert!(
+        VolData::load(&updir).unwrap().unwrap().pv_uid.is_empty(),
+        "unnamed pod record must not be promoted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r16_01_legacy_global_learns_known_pod_uid_before_last_unpublish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("r16b.csi", true, &mounts);
+    let start = || manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+    let key = UniqueVolumeName::csi(d.name(), "h");
+
+    // Arm B: legacy global stage (no rkPvUID) + known pod journal (uid-1).
+    let mgr = start();
+    let p1 = uid("one");
+    let gdir = mgr.paths().csi_global_dir(d.name(), "h");
+    let pdir = mgr.paths().pod_volume_dir(&p1, VolumePlugin::Csi, "pv-h");
+    mgr.add_pod(&pod("one").with_volume("v", pv_with_uid(d.name(), "h", "uid-1")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p1, T).await.unwrap();
+    drop(mgr);
+
+    // Clear ONLY global rkPvUID, preserving pod journal's uid-1.
+    let mut g = VolData::load(&gdir).unwrap().unwrap();
+    let orig_gen = g.stage_generation;
+    let orig_req = g.stage_mount_required;
+    g.pv_uid.clear();
+    g.store(&gdir).unwrap();
+    assert!(VolData::load(&gdir).unwrap().unwrap().pv_uid.is_empty());
+    assert_eq!(VolData::load(&pdir).unwrap().unwrap().pv_uid, "uid-1");
+
+    // Cold restart #1 with unstage withheld; inject 1 sync failure on gdir
+    // before last unpublish to ensure pod journal stays until global promotion succeeds.
+    d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+    let mgr = start();
+    let report1 = mgr.reconstruct().await.unwrap();
+    let rec1 = report1
+        .volumes
+        .iter()
+        .find(|v| v.volume_handle == "h")
+        .expect("mixed recovered");
+    assert_eq!(rec1.pv_uids, BTreeSet::from(["uid-1".to_owned()]));
+    mgr.durable_dirs().inject_failure(&gdir, 1);
+    mgr.mark_desired_state_populated();
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p1, T).await);
+    assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
+    wait_until("failed unstage", || d.call_count(NODE_UNSTAGE_VOLUME) > 0).await;
+    drop(mgr);
+
+    // Global TearingDown journal must have conserved uid-1 before pod journal vanished.
+    let settled = VolData::load(&gdir).unwrap().unwrap();
+    assert_eq!(settled.format, 1);
+    assert_eq!(settled.state, JournalState::TearingDown);
+    assert_eq!(settled.pv_uid, "uid-1");
+    assert_eq!(settled.stage_generation, orig_gen);
+    assert!(settled.stage_mount_required || !orig_req);
+    assert!(!pdir.exists());
+
+    // Cold restart #2: only the global TearingDown journal remains.
+    let mgr = start();
+    let report2 = mgr.reconstruct().await.unwrap();
+    let rec2 = report2
+        .volumes
+        .iter()
+        .find(|v| v.volume_handle == "h")
+        .expect("held stage recovered after 2nd cold restart");
+    assert_eq!(rec2.pv_names, BTreeSet::from(["pv-h".to_owned()]));
+    assert_eq!(rec2.pv_uids, BTreeSet::from(["uid-1".to_owned()]));
+
+    // Incompatible uid-2 is refused without overwriting global journal.
+    mgr.add_pod(&pod("two").with_volume("v", pv_with_uid(d.name(), "h", "uid-2")))
+        .unwrap();
+    assert!(
+        mgr.wait_for_pod_volumes_mounted(&uid("two"), Duration::from_millis(350))
+            .await
+            .is_err(),
+        "recreated uid-2 admitted onto legacy-promoted held stage"
+    );
+    assert_eq!(VolData::load(&gdir).unwrap().unwrap().pv_uid, "uid-1");
+    mgr.remove_pod(&uid("two"));
+
+    // Same uid-1 successor succeeds, then clears cleanly once faults lift.
+    mgr.add_pod(&pod("three").with_volume("v", pv_with_uid(d.name(), "h", "uid-1")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&uid("three"), T)
+        .await
+        .unwrap();
+    d.clear_faults();
+    mgr.remove_pod(&uid("three"));
+    assert!(mgr.wait_for_pod_volumes_torn_down(&uid("three"), T).await);
+    mgr.confirm_unowned_stages(&none());
+    wait_volume_gone(&mgr, &key).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r16_02_disagreeing_pod_uids_do_not_promote_legacy_global() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("r16dis.csi", true, &mounts);
+    let start = || manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+
+    // Disagreement guard: two pods with conflicting UIDs on a legacy global stage
+    // must NOT promote either UID when the last pod unpublishes.
+    let mgr = start();
+    let pa = uid("dis-a");
+    let pb = uid("dis-b");
+    let dgdir = mgr.paths().csi_global_dir(d.name(), "h-dis");
+    let padir = mgr
+        .paths()
+        .pod_volume_dir(&pa, VolumePlugin::Csi, "pv-h-dis");
+    let pbdir = mgr
+        .paths()
+        .pod_volume_dir(&pb, VolumePlugin::Csi, "pv-h-dis");
+    mgr.add_pod(&pod("dis-a").with_volume("v", pv_with_uid(d.name(), "h-dis", "uid-1")))
+        .unwrap();
+    mgr.add_pod(&pod("dis-b").with_volume("v", pv_with_uid(d.name(), "h-dis", "uid-1")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&pa, T).await.unwrap();
+    mgr.wait_for_pod_volumes_mounted(&pb, T).await.unwrap();
+    drop(mgr);
+
+    let mut dg = VolData::load(&dgdir).unwrap().unwrap();
+    dg.pv_uid.clear();
+    dg.store(&dgdir).unwrap();
+    let mut dp = VolData::load(&pbdir).unwrap().unwrap();
+    dp.pv_uid = "uid-2".into();
+    dp.store(&pbdir).unwrap();
+    assert_eq!(VolData::load(&padir).unwrap().unwrap().pv_uid, "uid-1");
+
+    let unstages_before = d.call_count(NODE_UNSTAGE_VOLUME);
+    d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+    let mgr = start();
+    let rep_dis = mgr.reconstruct().await.unwrap();
+    let rec_dis = rep_dis
+        .volumes
+        .iter()
+        .find(|v| v.volume_handle == "h-dis")
+        .expect("disagreeing recovered");
+    assert_eq!(
+        rec_dis.pv_uids,
+        BTreeSet::from(["uid-1".to_owned(), "uid-2".to_owned()])
+    );
+    mgr.mark_desired_state_populated();
+    assert!(mgr.wait_for_pod_volumes_torn_down(&pa, T).await);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&pb, T).await);
+    assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
+    wait_until("disagreement unstage attempted", || {
+        d.call_count(NODE_UNSTAGE_VOLUME) > unstages_before
+    })
+    .await;
+    assert!(
+        VolData::load(&dgdir).unwrap().unwrap().pv_uid.is_empty(),
+        "conflicting pod UIDs must not promote either UID into legacy global stage"
+    );
+    d.clear_faults();
+    wait_volume_gone(&mgr, &UniqueVolumeName::csi(d.name(), "h-dis")).await;
 }

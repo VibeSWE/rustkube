@@ -5014,6 +5014,7 @@ async fn csi_bridge_r15_01_cold_restart_preserves_pv_uid_across_withheld_unstage
         .await
         .unwrap();
     assert_eq!(called(mock, "NodePublishVolume", "h-held-cold"), 2);
+    depart(&b, &["held-cold-one", "held-cold-two"]).await;
     mock.clear_faults();
     Bridge::unpublish_direct(&host, &y.metadata.uid).await;
     eventually("released after cold restart", || async {
@@ -5082,5 +5083,264 @@ async fn csi_bridge_r15_02_unnamed_holder_blocks_non_holder_until_departure() {
     Bridge::unpublish_direct(&host, &x.metadata.uid).await;
     Bridge::unpublish_direct(&host, &z.metadata.uid).await;
     host.shutdown();
+    b.stop().await;
+}
+
+async fn delete_pv_for_recreation(b: &Bridge, claim_name: &str, pv_name: &str) {
+    drop(
+        b.remote
+            .delete_typed::<PvcObj>(
+                &admin(),
+                NamespaceScope::namespaced(NS),
+                claim_name,
+                &DeleteOptions::default(),
+            )
+            .await,
+    );
+    if let Ok(mut pvc) = Box::pin(b.remote.get_typed::<PvcObj>(
+        &admin(),
+        NamespaceScope::namespaced(NS),
+        claim_name,
+        &GetOptions::default(),
+    ))
+    .await
+    {
+        if !pvc.0.metadata.finalizers.is_empty() {
+            pvc.0.metadata.finalizers.clear();
+            drop(
+                Box::pin(
+                    b.remote
+                        .update_typed(&admin(), &pvc, &UpdateOptions::default()),
+                )
+                .await,
+            );
+        }
+    }
+    Box::pin(b.remote.delete_typed::<PvObj>(
+        &admin(),
+        NamespaceScope::Cluster,
+        pv_name,
+        &DeleteOptions::default(),
+    ))
+    .await
+    .expect("delete persistentvolume");
+    let r = &b.remote;
+    Box::pin(eventually(
+        &format!("PV {pv_name} deleted"),
+        move || async move {
+            match Box::pin(r.get_typed::<PvObj>(
+                &admin(),
+                NamespaceScope::Cluster,
+                pv_name,
+                &GetOptions::default(),
+            ))
+            .await
+            {
+                Err(_) => Some(()),
+                Ok(mut pv) => {
+                    if !pv.0.metadata.finalizers.is_empty() {
+                        pv.0.metadata.finalizers.clear();
+                        drop(
+                            Box::pin(r.update_typed(&admin(), &pv, &UpdateOptions::default()))
+                                .await,
+                        );
+                    }
+                    None
+                }
+            }
+        },
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r16_01_legacy_global_conserves_pod_uid_across_two_cold_restarts() {
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("r16-cold-a", "pv-r16-cold", REC, "h-r16-cold", |_| {})
+        .await;
+    let x = b
+        .create_pod(pod("r16-cold-x", NODE, "r16-cold-a", false))
+        .await;
+    let first = b.planned_csi(&x).await;
+    assert!(!first.pv_uid.is_empty());
+    let orig_uid = first.pv_uid.clone();
+    let mock = &b.rec.mock;
+    Bridge::publish_direct(&b.node_csi, &x.metadata.uid, &first)
+        .await
+        .unwrap();
+    b.node_csi.shutdown();
+
+    // Simulate a legacy rkFormat=1 global stage (no rkPvUID) while keeping
+    // pod x's known UID on disk.
+    let paths = rk_volume_manager::KubeletPaths::new(csi_root(&b.data.join("kubelet")));
+    let gdir = paths.csi_global_dir(REC, "h-r16-cold");
+    let mut g = rk_volume_manager::VolData::load(&gdir).unwrap().unwrap();
+    assert_eq!(g.pv_uid, orig_uid);
+    g.pv_uid.clear();
+    g.store(&gdir).unwrap();
+    assert!(
+        rk_volume_manager::VolData::load(&gdir)
+            .unwrap()
+            .unwrap()
+            .pv_uid
+            .is_empty()
+    );
+
+    // Cold restart #1: unpublish final pod x while NodeUnstageVolume is withheld.
+    mock.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+    let host1 = b.restart_node_csi(REC).await;
+    depart(&b, &["r16-cold-x"]).await;
+    Bridge::unpublish_direct(&host1, &x.metadata.uid).await;
+    eventually("withheld unstage after legacy global restart", || async {
+        (called(mock, "NodeUnstageVolume", "h-r16-cold") > 0).then_some(())
+    })
+    .await;
+    host1.shutdown();
+
+    // Cold restart #2: pod x's journal is gone; only the global TearingDown
+    // journal remains, and it must have conserved orig_uid.
+    let host2 = b.restart_node_csi(REC).await;
+    Box::pin(delete_pv_for_recreation(&b, "r16-cold-a", "pv-r16-cold")).await;
+    b.bind("r16-cold-b", "pv-r16-cold", REC, "h-r16-cold", |_| {})
+        .await;
+    let z = b
+        .create_pod(pod("r16-cold-z", NODE, "r16-cold-b", false))
+        .await;
+    let recreated = b.planned_csi(&z).await;
+    assert_ne!(recreated.pv_uid, orig_uid);
+
+    let err = Bridge::publish_direct(&host2, &z.metadata.uid, &recreated)
+        .await
+        .unwrap_err();
+    assert!(err.contains("in use"), "unexpected error: {err}");
+    assert_eq!(
+        called(mock, "NodePublishVolume", "h-r16-cold"),
+        1,
+        "recreated PV published onto held stage after legacy global lost last pod"
+    );
+    let g_after = rk_volume_manager::VolData::load(&gdir).unwrap().unwrap();
+    assert_eq!(g_after.format, 1);
+    assert_eq!(g_after.state, rk_volume_manager::JournalState::TearingDown);
+    assert_eq!(g_after.pv_uid, orig_uid);
+
+    // Clearing unstage faults after pod z departs releases the held stage so a
+    // fresh pod on the recreated PV can mount cleanly.
+    depart(&b, &["r16-cold-z"]).await;
+    mock.clear_faults();
+    eventually("held stage released", || async {
+        (!in_use(&host2, REC, "h-r16-cold")).then_some(())
+    })
+    .await;
+    let w = b
+        .create_pod(pod("r16-cold-w", NODE, "r16-cold-b", false))
+        .await;
+    let fresh = b.planned_csi(&w).await;
+    Bridge::publish_direct(&host2, &w.metadata.uid, &fresh)
+        .await
+        .unwrap();
+    assert_eq!(called(mock, "NodePublishVolume", "h-r16-cold"), 2);
+    depart(&b, &["r16-cold-w"]).await;
+    Bridge::unpublish_direct(&host2, &w.metadata.uid).await;
+    host2.shutdown();
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r16_02_legacy_global_same_uid_successor_and_live_republish() {
+    let b = Box::pin(Bridge::start()).await;
+    let paths = rk_volume_manager::KubeletPaths::new(csi_root(&b.data.join("kubelet")));
+    let mock = &b.rec.mock;
+
+    // Arm 1: legacy global + known pod -> unpublish with withheld unstage ->
+    // 2nd cold restart still admits the same-UID successor and releases cleanly.
+    b.bind("r16-same", "pv-r16-same", REC, "h-r16-same", |_| {})
+        .await;
+    let x = b
+        .create_pod(pod("r16-same-x", NODE, "r16-same", false))
+        .await;
+    let first = b.planned_csi(&x).await;
+    let orig_uid = first.pv_uid.clone();
+    Bridge::publish_direct(&b.node_csi, &x.metadata.uid, &first)
+        .await
+        .unwrap();
+    b.node_csi.shutdown();
+
+    let gdir = paths.csi_global_dir(REC, "h-r16-same");
+    let mut g = rk_volume_manager::VolData::load(&gdir).unwrap().unwrap();
+    g.pv_uid.clear();
+    g.store(&gdir).unwrap();
+
+    mock.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+    let host1 = b.restart_node_csi(REC).await;
+    depart(&b, &["r16-same-x"]).await;
+    Bridge::unpublish_direct(&host1, &x.metadata.uid).await;
+    eventually("withheld unstage for same-uid arm", || async {
+        (called(mock, "NodeUnstageVolume", "h-r16-same") > 0).then_some(())
+    })
+    .await;
+    host1.shutdown();
+
+    let host2 = b.restart_node_csi(REC).await;
+    assert_eq!(
+        rk_volume_manager::VolData::load(&gdir)
+            .unwrap()
+            .unwrap()
+            .pv_uid,
+        orig_uid
+    );
+    let y = b
+        .create_pod(pod("r16-same-y", NODE, "r16-same", false))
+        .await;
+    let same = b.planned_csi(&y).await;
+    assert_eq!(orig_uid, same.pv_uid);
+    Bridge::publish_direct(&host2, &y.metadata.uid, &same)
+        .await
+        .unwrap();
+    assert_eq!(called(mock, "NodePublishVolume", "h-r16-same"), 2);
+    depart(&b, &["r16-same-y"]).await;
+    mock.clear_faults();
+    Bridge::unpublish_direct(&host2, &y.metadata.uid).await;
+    eventually("same-uid stage released", || async {
+        (!in_use(&host2, REC, "h-r16-same")).then_some(())
+    })
+    .await;
+    host2.shutdown();
+
+    // Arm 2: live same-ID republish over legacy global + legacy pod journals
+    // durably promotes rkPvUID into both journals while keeping rkFormat = 1.
+    b.bind("r16-live", "pv-r16-live", REC, "h-r16-live", |_| {})
+        .await;
+    let p = b
+        .create_pod(pod("r16-live-p", NODE, "r16-live", false))
+        .await;
+    let live_spec = b.planned_csi(&p).await;
+    let live_uid = live_spec.pv_uid.clone();
+    let host3 = b.restart_node_csi(REC).await;
+    let target = Bridge::publish_direct(&host3, &p.metadata.uid, &live_spec)
+        .await
+        .unwrap();
+    host3.shutdown();
+
+    let lgdir = paths.csi_global_dir(REC, "h-r16-live");
+    let lpdir = target.parent().unwrap().to_owned();
+    let mut lg = rk_volume_manager::VolData::load(&lgdir).unwrap().unwrap();
+    lg.pv_uid.clear();
+    lg.store(&lgdir).unwrap();
+    let mut lp = rk_volume_manager::VolData::load(&lpdir).unwrap().unwrap();
+    lp.pv_uid.clear();
+    lp.store(&lpdir).unwrap();
+
+    let host4 = b.restart_node_csi(REC).await;
+    Bridge::publish_direct(&host4, &p.metadata.uid, &live_spec)
+        .await
+        .unwrap();
+    let lg_after = rk_volume_manager::VolData::load(&lgdir).unwrap().unwrap();
+    let lp_after = rk_volume_manager::VolData::load(&lpdir).unwrap().unwrap();
+    assert_eq!(lg_after.format, 1);
+    assert_eq!(lg_after.pv_uid, live_uid);
+    assert_eq!(lp_after.format, 1);
+    assert_eq!(lp_after.pv_uid, live_uid);
+    Bridge::unpublish_direct(&host4, &p.metadata.uid).await;
+    host4.shutdown();
     b.stop().await;
 }
