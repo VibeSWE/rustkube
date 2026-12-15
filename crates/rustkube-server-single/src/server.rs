@@ -204,12 +204,7 @@ where
     }
 
     fn service_informer(&self) -> Option<SharedIndexInformer<ServiceObj>> {
-        match self {
-            Self::Rt(k) => k.service_informer(),
-            Self::Fake(k, _) => k.service_informer(),
-            #[cfg(feature = "cri")]
-            Self::Cri(k) => k.service_informer(),
-        }
+        self.kubelet.service_informer()
     }
 
     /// Returns `true` only when THIS kubelet process currently observes healthy
@@ -4850,8 +4845,8 @@ where
         RuntimeMode::Rt { socket } => {
             let (instance, ep) =
                 build_rt_kubelet(config, socket, kcfg, loopback, endpoint, local_csi, clock)?;
-            if let (Some(inf), KubeletInstance::Rt(k)) = (service_informer, &instance) {
-                k.set_service_informer(inf);
+            if let Some(inf) = service_informer {
+                instance.kubelet.set_service_informer(inf);
             }
             Ok((instance, ep))
         }

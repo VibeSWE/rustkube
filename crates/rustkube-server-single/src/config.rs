@@ -1345,13 +1345,16 @@ impl ServerConfig {
         }
         if self.dns_mode == crate::dns::DnsMode::InProcess {
             let bind = self.effective_in_process_dns_bind();
-            if bind.port() != 53
-                && bind.port() != 0
+            let consumers_need_port_53 = !self.disable_agent || self.agent_join.is_some();
+            let hermetic_loopback_ephemeral =
+                bind.port() == 0 && bind.ip().is_loopback() && self.agent_join.is_none();
+            if consumers_need_port_53
                 && self.cluster_dns.is_none()
-                && !self.disable_agent
+                && bind.port() != 53
+                && !hermetic_loopback_ephemeral
             {
                 return Err(err_config(
-                    "--in-process-dns-bind must listen on port 53 (or pass --cluster-dns for an external forwarder) when the kubelet agent is enabled",
+                    "--in-process-dns-bind must listen on port 53 (or pass --cluster-dns for an external forwarder) when local or joined kubelets consume cluster DNS",
                 ));
             }
             if self.agent_join.is_some()

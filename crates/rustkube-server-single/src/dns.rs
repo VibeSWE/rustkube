@@ -152,6 +152,51 @@ fn is_valid_wire_label(label: &str) -> bool {
     !label.is_empty() && label.len() <= 63 && label.is_ascii() && !label.contains('.')
 }
 
+/// Collects local host interface IPv4 and IPv6 addresses on Linux so wildcard
+/// `:53` listeners never forward recursively to secondary local interfaces.
+fn local_host_ips() -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(fib) = std::fs::read_to_string("/proc/net/fib_trie") {
+            let mut prev_ip: Option<std::net::Ipv4Addr> = None;
+            for line in fib.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("/32 host LOCAL") {
+                    if let Some(v4) = prev_ip.take() {
+                        let ip = IpAddr::V4(v4);
+                        if !ips.contains(&ip) {
+                            ips.push(ip);
+                        }
+                    }
+                } else {
+                    prev_ip = trimmed
+                        .trim_start_matches(|c: char| !c.is_ascii_digit())
+                        .parse::<std::net::Ipv4Addr>()
+                        .ok();
+                }
+            }
+        }
+        if let Ok(if_inet6) = std::fs::read_to_string("/proc/net/if_inet6") {
+            for line in if_inet6.lines() {
+                let Some(hex) = line.split_whitespace().next() else {
+                    continue;
+                };
+                if hex.len() != 32 {
+                    continue;
+                }
+                if let Ok(raw) = u128::from_str_radix(hex, 16) {
+                    let ip = IpAddr::V6(std::net::Ipv6Addr::from(raw));
+                    if !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    ips
+}
+
 /// Parses upstream DNS resolver addresses from `resolv_conf` (or
 /// `/etc/resolv.conf`), excluding unspecified addresses and any local address
 /// that would recurse back onto `bind_addr` (while keeping remote external
@@ -165,6 +210,12 @@ fn load_upstream_resolvers(
     let path = resolv_conf.unwrap_or_else(|| std::path::Path::new("/etc/resolv.conf"));
     let Ok(contents) = std::fs::read_to_string(path) else {
         return Vec::new();
+    };
+    let wildcard_53 = bind_addr.port() == 53 && bind_addr.ip().is_unspecified();
+    let local_ips = if wildcard_53 {
+        local_host_ips()
+    } else {
+        Vec::new()
     };
     let mut out = Vec::new();
     for line in contents.lines() {
@@ -185,12 +236,14 @@ fn load_upstream_resolvers(
             continue;
         }
         // Avoid recursive forwarding back into the in-process DNS listener
-        // without discarding remote resolvers when bound on wildcard `:53`.
+        // (including any local interface IP when bound on wildcard `:53`)
+        // while preserving remote external resolvers.
         let addr = SocketAddr::new(ip, 53);
         let is_self = addr == bind_addr
             || (bind_addr.port() == 53
                 && (ip == bind_addr.ip()
-                    || (bind_addr.ip().is_unspecified() && (ip.is_loopback() || ip == node_ip))));
+                    || (wildcard_53
+                        && (ip.is_loopback() || ip == node_ip || local_ips.contains(&ip)))));
         if is_self {
             continue;
         }
@@ -301,6 +354,28 @@ pub fn build_catalog(
                             let Ok(ip) = raw_addr.parse::<IpAddr>() else {
                                 continue;
                             };
+                            // When `hostname` is absent/rejected, `rk-dns-wire`
+                            // synthesizes a dashed IP label; validate the
+                            // effective FQDN length so one oversized endpoint
+                            // never aborts the entire catalog rebuild.
+                            let eff_label_len = hostname
+                                .as_deref()
+                                .map_or_else(|| ip.to_string().len(), str::len);
+                            if eff_label_len == 0
+                                || eff_label_len > 63
+                                || eff_label_len + 1 + svc_fqdn_len > 253
+                            {
+                                crate::log::warn(
+                                    "in-process-dns",
+                                    "skip_unrepresentable_endpoint",
+                                    format!(
+                                        "namespace={} service={} ip={ip}",
+                                        crate::log::quote_value(&svc.metadata.namespace),
+                                        crate::log::quote_value(&svc.metadata.name),
+                                    ),
+                                );
+                                continue;
+                            }
                             endpoints.push(EndpointRecord {
                                 ip,
                                 hostname: hostname.clone(),
