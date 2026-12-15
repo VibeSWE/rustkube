@@ -24,7 +24,7 @@ use rk_api_meta::MicroTime;
 /// `0001-01-01`, the epoch itself and earlier times never are).
 #[must_use]
 pub const fn is_valid_heartbeat(t: &MicroTime) -> bool {
-    t.unix_seconds() > 0
+    t.unix_seconds() > i64::MIN
 }
 
 /// One node Lease's heartbeat progress (see the module docs).
