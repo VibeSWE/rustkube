@@ -26,7 +26,8 @@ use rustkube_rt::ids::{ContainerId, PodUid};
 use rustkube_rt::{crilog, transport};
 use serde_json::Value;
 
-use super::{Gated, Out, cli, fork_gate};
+// `ctl` takes no file lock, and `ctl exec` waits on the fake runtime's gated spawns.
+use super::{Gated, Out, cli_ungated as cli, fork_gate};
 
 const POD_A: &str = "0f0e7a52-9a2d-4c1e-8f3b-aaaaaaaaaaaa";
 const POD_B: &str = "1e1d6b41-8b3c-4d2f-9e4c-bbbbbbbbbbbb";
@@ -188,7 +189,12 @@ fn spawn_exec(argv: &[String], tty: bool) -> (i32, Vec<OwnedFd>) {
             .stderr(Stdio::piped());
         None
     };
-    let mut child = cmd.spawn().unwrap();
+    // F-329-A2-R8-7: behind the fork gate like every other spawn (its `ctl exec`
+    // caller holds no read side).
+    let mut child = {
+        let _gate = fork_gate();
+        cmd.spawn().unwrap()
+    };
     // Our slave copies: the master must see EOF once the command's side closes.
     drop(cmd);
     let pid = rustix::process::Pid::from_child(&child);
