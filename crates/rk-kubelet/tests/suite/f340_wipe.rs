@@ -116,7 +116,7 @@ async fn f340_wipe_a_never_container_runs_once_more() {
         )],
     )
     .await;
-    wait_until("done ran again, fresh", Duration::from_secs(120), || {
+    let ok = |h: &Harness| {
         h.pod("job").is_some_and(|p| {
             status_of(&p, "done").is_some_and(|s| {
                 s.state.running.is_some()
@@ -125,8 +125,23 @@ async fn f340_wipe_a_never_container_runs_once_more() {
                     && s.container_id.ends_with("-0")
             })
         })
-    })
-    .await;
+    };
+    for _ in 0..120 {
+        if ok(&h) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(
+        ok(&h),
+        "DIAG: phase {:?} done {:?} slow {:?} conds {:?} ops {:?} events {:?}",
+        h.pod("job").map(|p| p.status.phase),
+        h.pod("job").and_then(|p| status_of(&p, "done").cloned()),
+        h.pod("job").and_then(|p| status_of(&p, "slow").cloned()),
+        h.pod("job").map(|p| p.status.conditions),
+        h.rt.op_names(),
+        h.events().iter().map(|e| format!("{}: {}", e.reason, e.message)).collect::<Vec<_>>()
+    );
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(
         starts(&h, "done"),
