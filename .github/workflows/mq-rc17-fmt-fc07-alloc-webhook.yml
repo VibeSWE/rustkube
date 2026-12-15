@@ -1,0 +1,87 @@
+# Temporary verification branch. Only the 55 source-equivalent slices are candidates.
+name: MQ RC17 FC07 service forwarding, startup allocations and webhook trust
+on:
+  push:
+    branches: [t3/mq-rc17-fmt-fc07-alloc-webhook]
+permissions:
+  contents: read
+env:
+  RUSTKUBE_DEV_TOOL: cargo
+  CANDIDATE: 474b414bc0299040f918707f8c77e6d16da344d2
+  BASE: 9f336568dd9318218bd30b33b609235bcaf925da
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 205
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [format-base, workspace, lint, server, agent-proxy]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 0783c3403c5fa22f76655bfd037af9903eed648c
+          test "$(git rev-list --count "$BASE..HEAD")" = 55
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - uses: taiki-e/install-action@v2
+        if: matrix.part == 'server' || matrix.part == 'agent-proxy'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Format-only prerequisite on the CSI merge
+        if: matrix.part == 'format-base'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: |
+          set -euo pipefail
+          git checkout --detach c33b2ed41758936a53fc4e2a818e50d5520949b5
+          test "$(git rev-parse 'HEAD^')" = "$BASE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 8b7dcfd0abec3a30c5ece7c53c54e29b5672b7ef
+          cargo check --workspace --all-targets --locked
+          ./scripts/ci-tier1.sh
+      - name: Workspace all targets
+        if: matrix.part == 'workspace'
+        run: cargo check --workspace --all-targets --locked
+      - name: Tier-1 lint and offline harness
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+      - name: Verify the integrated server
+        if: matrix.part == 'server'
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p rustkube-server-single --no-fail-fast --no-tests=fail
+          cargo test --locked -p rustkube-server-single --doc
+      - name: Agent, proxy and runtime tests
+        if: matrix.part == 'agent-proxy'
+        run: |
+          set -euo pipefail
+          crates=(rustkube rk-csi-node rk-volume-manager rk-kubelet rk-authn rk-controller-runtime rk-proxy rk-proxy-model rk-proxy-nft rk-proxy-ebpf rustkube-kubelet-rt)
+          flags=()
+          for pkg in "${crates[@]}"; do flags+=(-p "$pkg"); done
+          cargo nextest run --locked "${flags[@]}" --no-fail-fast --no-tests=fail
+          cargo test --locked "${flags[@]}" --doc
+          RUSTDOCFLAGS="-D warnings -A rustdoc::private-intra-doc-links" cargo doc --locked -p rk-proxy-nft --no-deps
