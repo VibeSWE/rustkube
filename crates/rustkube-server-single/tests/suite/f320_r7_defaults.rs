@@ -528,3 +528,138 @@ async fn f320_r7_1_rc16_map_payload_survives_restart_status_and_label_writes() {
     assert_eq!(stored.matches(r#""count":7"#).count(), 2, "{stored}");
     handle.shutdown().await.unwrap();
 }
+
+/// Independent rc16 seed per operation. The first rewrite of the raw number
+/// must be the operation under test, including when that operation is a PUT.
+async fn seed_map(dir: &TempDir, count: &str) -> (ServerHandle, String, String) {
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "map-seed"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let map = json!({"type":"object","additionalProperties":true});
+    let mut crd = new_crd("maps", &json!({"m":map,"s":{"type":"string"}}));
+    let v = &mut crd["spec"]["versions"][0];
+    v["subresources"] = json!({"status":{}});
+    v["schema"]["openAPIV3Schema"]["properties"]["status"] = json!({
+        "type":"object","properties":{"ready":{"type":"boolean"},"m":map}
+    });
+    let mut alt = v.clone();
+    alt["name"] = json!("v1beta1");
+    alt["storage"] = json!(false);
+    crd["spec"]["versions"].as_array_mut().unwrap().push(alt);
+    admin.post(CRDS, &crd).await.expect(201);
+    let base = format!("/apis/{GROUP}/v1/namespaces/default/maps");
+    wait_listable(&admin, &base).await;
+    let obj = json!({"apiVersion":format!("{GROUP}/v1"),"kind":"Maps",
+        "metadata":{"name":"a"},"spec":{"m":{"k":{}},"s":"x"}});
+    admin.post(&base, &obj).await.expect(201);
+    let key = format!("/registry/crds/{GROUP}/maps/default/a");
+    let now = stored_text(&handle, &key).await;
+    let rc16 = now.replacen(r#""k":{}"#, &format!(r#""k":{{"count":{count}}}"#), 1);
+    assert_ne!(rc16, now, "{now}");
+    let rc16 = format!(
+        r#"{},"status":{{"m":{{"k":{{"count":7}}}}}}}}"#,
+        rc16.strip_suffix('}').unwrap()
+    );
+    handle
+        .store()
+        .txn(TxnRequest::put(key.clone(), rc16.into_bytes()))
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
+    let handle = reopen_map(dir, &base).await;
+    (handle, base, key)
+}
+
+async fn reopen_map(dir: &TempDir, base: &str) -> ServerHandle {
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "map-seed"))
+        .await
+        .unwrap();
+    wait_listable(&Https::admin(&handle), base).await;
+    handle
+}
+
+async fn patch_status_map(version: &str, json_patch: bool) {
+    let dir = TempDir::new().unwrap();
+    let (handle, base, key) = Box::pin(seed_map(&dir, "7")).await;
+    let admin = Https::admin(&handle);
+    let path = format!("{base}/a");
+    let av = format!("{GROUP}/{version}");
+    let (mime, body) = if json_patch {
+        (
+            "application/json-patch+json",
+            json!([
+                {"op":"replace","path":"/apiVersion","value":av},
+                {"op":"add","path":"/status/ready","value":true},
+                {"op":"add","path":"/status/m/n","value":{"extra":9}}
+            ]),
+        )
+    } else {
+        (
+            "application/merge-patch+json",
+            json!({"apiVersion":av,"status":{"ready":true}}),
+        )
+    };
+    let mode = if json_patch { "Warn" } else { "Strict" };
+    let resp = admin
+        .send_typed(
+            "PATCH",
+            &format!("{path}/status?fieldValidation={mode}"),
+            mime,
+            &body.to_string(),
+        )
+        .await
+        .expect(200);
+    let check = |v: &Value| {
+        assert_eq!(v["status"]["ready"], true, "{v}");
+        assert_eq!(v["spec"]["m"]["k"]["count"], 7, "{v}");
+        assert_eq!(v["status"]["m"]["k"]["count"], 7, "status map lost: {v}");
+        if json_patch {
+            assert_eq!(v["status"]["m"]["n"], json!({}), "{v}");
+        }
+    };
+    check(&resp.json);
+    assert_eq!(
+        resp.warnings.iter().any(|w| w.contains("status.m.n.extra")),
+        json_patch,
+        "{:?}",
+        resp.warnings
+    );
+    assert!(
+        !resp.warnings.iter().any(|w| w.contains("count")),
+        "{:?}",
+        resp.warnings
+    );
+    check(&serde_json::from_str(&stored_text(&handle, &key).await).unwrap());
+    check(&admin.get(&path).await.expect(200).json);
+    let bad = json!({"apiVersion":av,"status":{"m":{"k":{"count":8}}}});
+    admin
+        .send_typed(
+            "PATCH",
+            &format!("{path}/status?fieldValidation=Strict"),
+            "application/merge-patch+json",
+            &bad.to_string(),
+        )
+        .await
+        .expect(422);
+    handle.shutdown().await.unwrap();
+    let handle = reopen_map(&dir, &base).await;
+    check(&Https::admin(&handle).get(&path).await.expect(200).json);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r8_1_status_merge_patch_other_version() {
+    Box::pin(patch_status_map("v1beta1", false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r8_1_status_json_patch_other_version() {
+    Box::pin(patch_status_map("v1beta1", true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r8_1_status_patch_same_version() {
+    Box::pin(patch_status_map("v1", false)).await;
+    Box::pin(patch_status_map("v1", true)).await;
+}
