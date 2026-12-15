@@ -1210,3 +1210,613 @@ fn disabled_publishers_and_later_repair_cannot_claim_operator_maps_alone() {
     with_publisher_mode(&root, Publishers::Enabled, async |_| {});
     check("republished");
 }
+
+fn with_node_server<T>(
+    root: &Path,
+    node_name: &str,
+    disable_agent: bool,
+    f: impl AsyncFnOnce(&RemoteClient) -> T,
+) -> (PathBuf, T) {
+    let data_dir = root.join("server");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let out = rt.block_on(async {
+        let mut config = ServerConfig::for_tests(&data_dir);
+        node_name.clone_into(&mut config.node_name);
+        config.disable_agent = disable_agent;
+        let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+        let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+        let out = f(&admin).await;
+        drop(admin);
+        Box::pin(server.shutdown()).await.unwrap();
+        out
+    });
+    drop(rt);
+    (data_dir, out)
+}
+
+fn system_node_binding_baseline(
+    subjects: Vec<rustkube_server_single::control_plane_rbac::Subject>,
+) -> ClusterRoleBinding {
+    let mut b = rustkube_server_single::control_plane_rbac::control_plane_rbac()
+        .cluster_role_bindings
+        .remove("system:node")
+        .unwrap();
+    b.metadata.uid = "74000000-0000-4000-8000-000000000011".to_owned();
+    b.subjects = subjects;
+    b
+}
+
+fn import_k3s_entries(root: &Path, entries: &[(&str, Vec<u8>)]) {
+    use super::import_snapshot::{etcd_snapshot, put};
+    let history: Vec<_> = entries
+        .iter()
+        .zip(5u64..)
+        .map(|((k, v), rev)| put(rev, k, v.clone()))
+        .collect();
+    let snap = root.join("k3s.db");
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(&snap, etcd_snapshot(&history)).unwrap();
+    let o = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&snap),
+        "--data-dir",
+        s(&root.join("server")),
+        "--unsafe-allow-volatile",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 0, "{o:?}");
+}
+
+async fn update_obj_via_api<K: ApiKind>(
+    admin: &RemoteClient,
+    gvr: GroupVersionResource,
+    scope: NamespaceScope,
+    name: &str,
+    mutate: impl FnOnce(&mut K),
+) -> K {
+    use rk_client_api::{GetOptions, UpdateOptions};
+    let target = ObjectRef::new(gvr, scope, name);
+    let ctx = RequestContext::new(Identity::default());
+    let raw = admin
+        .get(&ctx, &target, &GetOptions::default())
+        .await
+        .unwrap();
+    let mut obj: K = if raw.body.bytes.starts_with(b"k8s\0") {
+        rk_wire::decode_protobuf(&raw.body.bytes, &storage_opts()).unwrap()
+    } else {
+        let mut w = Vec::new();
+        rk_wire::decode_json(&raw.body.bytes, &storage_opts(), &mut w).unwrap()
+    };
+    mutate(&mut obj);
+    let mut encoded = Vec::new();
+    rk_wire::encode_json(&obj, &mut encoded).unwrap();
+    let updated = admin
+        .update(
+            &ctx,
+            &target,
+            EncodedBody::new(ContentFormat::Json, encoded),
+            &UpdateOptions::default(),
+        )
+        .await
+        .unwrap();
+    if updated.body.bytes.starts_with(b"k8s\0") {
+        rk_wire::decode_protobuf(&updated.body.bytes, &storage_opts()).unwrap()
+    } else {
+        let mut w = Vec::new();
+        rk_wire::decode_json(&updated.body.bytes, &storage_opts(), &mut w).unwrap()
+    }
+}
+
+async fn replace_system_node_subjects_via_api(
+    admin: &RemoteClient,
+    subjects: Vec<rustkube_server_single::control_plane_rbac::Subject>,
+) {
+    let gvr = GroupVersionResource::new("rbac.authorization.k8s.io", "v1", "clusterrolebindings");
+    update_obj_via_api::<ClusterRoleBinding>(
+        admin,
+        gvr,
+        NamespaceScope::Cluster,
+        "system:node",
+        |crb| crb.subjects = subjects,
+    )
+    .await;
+}
+
+#[test]
+fn system_node_binding_operator_replacement_is_refused() {
+    super::in_own_process("export_live::system_node_binding_operator_replacement_is_refused_alone");
+}
+
+#[test]
+#[ignore = "run in its own process by system_node_binding_operator_replacement_is_refused"]
+fn system_node_binding_operator_replacement_is_refused_alone() {
+    use rk_apiserver::pipeline::publication::NODE_BINDING_KEY;
+    use rustkube_server_single::control_plane_rbac::Subject;
+
+    let key = format!("{CRB}system:node");
+    let group = Subject {
+        api_group: "rbac.authorization.k8s.io".to_owned(),
+        kind: "Group".to_owned(),
+        name: "system:nodes".to_owned(),
+        namespace: String::new(),
+    };
+    let node_b = Subject {
+        api_group: "rbac.authorization.k8s.io".to_owned(),
+        kind: "User".to_owned(),
+        name: "system:node:node-b".to_owned(),
+        namespace: String::new(),
+    };
+    let base = system_node_binding_baseline(vec![group.clone()]);
+
+    // Legitimate ordinary roundtrip across restarts and node-name change:
+    // restores baseline [Group system:nodes] + UID and never exports receipt.
+    let ok_root = test_dir("s6-r3-node-legitimate-roundtrip");
+    import_k3s_entries(&ok_root, &[(&key, pb(base.clone()))]);
+    let (data_dir, ()) = with_node_server(&ok_root, "node-a", false, async |_| {});
+    with_node_server(&ok_root, "node-a", false, async |_| {});
+    with_node_server(&ok_root, "node-b", false, async |_| {});
+    let (ok, out) = rbac_export(&ok_root, &data_dir, "legitimate");
+    assert_eq!(ok.code, 0, "legitimate roundtrip must succeed: {ok:?}");
+    let restored_raw = exported_value(&out, &key).expect("system:node binding exported");
+    let restored = ClusterRoleBinding::decode_from_storage(&restored_raw, &storage_opts()).unwrap();
+    assert_eq!(restored.metadata.uid, base.metadata.uid);
+    assert_eq!(restored.subjects, vec![group.clone()]);
+    assert!(exported_value(&out, NODE_BINDING_KEY).is_none());
+
+    // API replacement after bootstrap added node-a must refuse.
+    let root = test_dir("s6-r3-node-replace-api");
+    import_k3s_entries(&root, &[(&key, pb(base.clone()))]);
+    let (data_dir, ()) = with_node_server(&root, "node-a", false, async |admin| {
+        replace_system_node_subjects_via_api(admin, vec![group.clone(), node_b.clone()]).await;
+    });
+    let (refused, out) = rbac_export(&root, &data_dir, "replace-api");
+    assert_eq!(refused.code, 6, "API replacement must refuse: {refused:?}");
+    assert!(
+        refused.stdout.contains("ClusterRoleBinding/system:node"),
+        "{refused:?}"
+    );
+    assert!(!out.exists());
+
+    // Offline stopped-store replacement after bootstrap added node-a must refuse.
+    let root = test_dir("s6-r3-node-replace-store");
+    import_k3s_entries(&root, &[(&key, pb(base))]);
+    let (data_dir, ()) = with_node_server(&root, "node-a", false, async |_| {});
+    let st = open_served_store(&data_dir);
+    let raw = st
+        .mvcc()
+        .snapshot()
+        .get(key.as_bytes())
+        .unwrap()
+        .value
+        .to_vec();
+    let mut live = ClusterRoleBinding::decode_from_storage(&raw, &storage_opts()).unwrap();
+    live.subjects = vec![group, node_b];
+    super::export_snapshot::put(&st, &key, pb(live));
+    st.shutdown();
+    let (refused, out) = rbac_export(&root, &data_dir, "replace-store");
+    assert_eq!(
+        refused.code, 6,
+        "store replacement must refuse: {refused:?}"
+    );
+    assert!(
+        refused.stdout.contains("ClusterRoleBinding/system:node"),
+        "{refused:?}"
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn system_node_binding_disable_agent_operator_add_is_refused() {
+    super::in_own_process(
+        "export_live::system_node_binding_disable_agent_operator_add_is_refused_alone",
+    );
+}
+
+#[test]
+#[ignore = "run in its own process by system_node_binding_disable_agent_operator_add_is_refused"]
+fn system_node_binding_disable_agent_operator_add_is_refused_alone() {
+    use rustkube_server_single::control_plane_rbac::Subject;
+
+    let key = format!("{CRB}system:node");
+    let group = Subject {
+        api_group: "rbac.authorization.k8s.io".to_owned(),
+        kind: "Group".to_owned(),
+        name: "system:nodes".to_owned(),
+        namespace: String::new(),
+    };
+    let node_b = Subject {
+        api_group: "rbac.authorization.k8s.io".to_owned(),
+        kind: "User".to_owned(),
+        name: "system:node:node-b".to_owned(),
+        namespace: String::new(),
+    };
+    let base = system_node_binding_baseline(vec![group.clone()]);
+
+    // Imported baseline with --disable-agent: operator adds node-b -> refuse.
+    let root = test_dir("s6-r3-disable-agent-imported");
+    import_k3s_entries(&root, &[(&key, pb(base))]);
+    let (data_dir, ()) = with_node_server(&root, "node-a", true, async |admin| {
+        replace_system_node_subjects_via_api(admin, vec![group, node_b.clone()]).await;
+    });
+    let (refused, out) = rbac_export(&root, &data_dir, "disable-agent-imported");
+    assert_eq!(
+        refused.code, 6,
+        "disable-agent imported add must refuse: {refused:?}"
+    );
+    assert!(!out.exists());
+
+    // Generated binding with --disable-agent: no-edit export drops cleanly.
+    let ok_root = test_dir("s6-r3-disable-agent-generated-ok");
+    let (data_dir, ()) = with_node_server(&ok_root, "node-a", true, async |_| {});
+    let (ok, out) = rbac_export(&ok_root, &data_dir, "disable-agent-generated-ok");
+    assert_eq!(
+        ok.code, 0,
+        "disable-agent generated no-edit must drop: {ok:?}"
+    );
+    assert!(exported_value(&out, &key).is_none());
+
+    // Generated binding with --disable-agent: operator adds node-b -> refuse.
+    let root = test_dir("s6-r3-disable-agent-generated");
+    let (data_dir, ()) = with_node_server(&root, "node-a", true, async |admin| {
+        replace_system_node_subjects_via_api(admin, vec![node_b]).await;
+    });
+    let (refused, out) = rbac_export(&root, &data_dir, "disable-agent-generated");
+    assert_eq!(
+        refused.code, 6,
+        "disable-agent generated add must refuse: {refused:?}"
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn system_node_binding_writer_reorder_restores_baseline() {
+    super::in_own_process(
+        "export_live::system_node_binding_writer_reorder_restores_baseline_alone",
+    );
+}
+
+#[test]
+#[ignore = "run in its own process by system_node_binding_writer_reorder_restores_baseline"]
+fn system_node_binding_writer_reorder_restores_baseline_alone() {
+    use rustkube_server_single::control_plane_rbac::Subject;
+
+    let key = format!("{CRB}system:node");
+    let node_a = Subject {
+        api_group: "rbac.authorization.k8s.io".to_owned(),
+        kind: "User".to_owned(),
+        name: "system:node:node-a".to_owned(),
+        namespace: String::new(),
+    };
+    let ops = Subject {
+        api_group: "rbac.authorization.k8s.io".to_owned(),
+        kind: "Group".to_owned(),
+        name: "ops".to_owned(),
+        namespace: String::new(),
+    };
+    let base = system_node_binding_baseline(vec![node_a.clone(), ops.clone()]);
+    let root = test_dir("s6-r3-writer-reorder");
+    import_k3s_entries(&root, &[(&key, pb(base.clone()))]);
+    let (data_dir, ()) = with_node_server(&root, "node-a", false, async |_| {});
+    let (ok, out) = rbac_export(&root, &data_dir, "writer-reorder");
+    assert_eq!(ok.code, 0, "writer reorder must restore baseline: {ok:?}");
+    let got_raw = exported_value(&out, &key).expect("system:node binding exported");
+    let got = ClusterRoleBinding::decode_from_storage(&got_raw, &storage_opts()).unwrap();
+    assert_eq!(got.metadata.uid, base.metadata.uid);
+    assert_eq!(got.subjects, vec![node_a, ops]);
+}
+
+/// ROLLBACK-S6-R3-COVERAGE-01: real in-process node-config, root-CA,
+/// extension-trust and system:node publishers update imported baselined
+/// objects; export restores baseline data/UIDs while preserving unrelated
+/// operator metadata/binaryData with no duplicate keys or objects.
+#[test]
+fn baselined_configmaps_restored_after_real_publishers_preserve_operator_fields() {
+    super::in_own_process(
+        "export_live::baselined_configmaps_restored_after_real_publishers_preserve_operator_fields_alone",
+    );
+}
+
+struct BaselinedPublishersFixture {
+    node: ConfigMap,
+    public_ca: ConfigMap,
+    default_ca: ConfigMap,
+    auth: ConfigMap,
+    binding: ClusterRoleBinding,
+}
+
+fn baselined_publishers_fixture(root: &Path) -> BaselinedPublishersFixture {
+    use rustkube_server_single::control_plane_rbac::Subject;
+
+    let default_root_ca = "/registry/configmaps/default/kube-root-ca.crt";
+    let node_binding_key = format!("{CRB}system:node");
+
+    let mut node = ConfigMap::default();
+    node.metadata.namespace = "kube-system".to_owned();
+    node.metadata.name = "rustkube-node-config".to_owned();
+    node.metadata.uid = "74000000-0000-4000-8000-000000000021".to_owned();
+    node.metadata.labels =
+        Some([("example.org/baseline".to_owned(), "node-keep".to_owned())].into());
+    node.data = Some([("operator-key".to_owned(), "baseline-value".to_owned())].into());
+    node.binary_data = Some([("seed.bin".to_owned(), Some(vec![1, 2, 3, 4]))].into());
+
+    let mut public_ca = ConfigMap::default();
+    public_ca.metadata.namespace = "kube-public".to_owned();
+    public_ca.metadata.name = "kube-root-ca.crt".to_owned();
+    public_ca.metadata.uid = "74000000-0000-4000-8000-000000000022".to_owned();
+    public_ca.metadata.annotations =
+        Some([("example.org/ca-owner".to_owned(), "k3s".to_owned())].into());
+    public_ca.data = Some(
+        [
+            ("ca.crt".to_owned(), K3S_CA_PEM.to_owned()),
+            ("custom-key".to_owned(), "keep-from-base".to_owned()),
+        ]
+        .into(),
+    );
+    public_ca.binary_data = Some([("base.bin".to_owned(), Some(vec![9, 8]))].into());
+
+    let mut default_ca = ConfigMap::default();
+    default_ca.metadata.namespace = "default".to_owned();
+    default_ca.metadata.name = "kube-root-ca.crt".to_owned();
+    default_ca.metadata.uid = "74000000-0000-4000-8000-000000000023".to_owned();
+    default_ca.metadata.labels = Some([("example.org/ns".to_owned(), "default".to_owned())].into());
+    default_ca.data = Some([("ca.crt".to_owned(), K3S_CA_PEM.to_owned())].into());
+
+    let mut auth = ConfigMap::default();
+    auth.metadata.namespace = "kube-system".to_owned();
+    auth.metadata.name = "extension-apiserver-authentication".to_owned();
+    auth.metadata.uid = "74000000-0000-4000-8000-000000000024".to_owned();
+    auth.data = Some(
+        [
+            (
+                "requestheader-client-ca-file".to_owned(),
+                "K3S-FRONT-PROXY-CA".to_owned(),
+            ),
+            ("custom-auth".to_owned(), "base".to_owned()),
+        ]
+        .into(),
+    );
+
+    let group = Subject {
+        api_group: "rbac.authorization.k8s.io".to_owned(),
+        kind: "Group".to_owned(),
+        name: "system:nodes".to_owned(),
+        namespace: String::new(),
+    };
+    let binding = system_node_binding_baseline(vec![group]);
+
+    import_k3s_entries(
+        root,
+        &[
+            (NODE_CM, pb(node.clone())),
+            (K3S_ROOT_CA, pb(public_ca.clone())),
+            (default_root_ca, pb(default_ca.clone())),
+            (AUTH_CM, pb(auth.clone())),
+            (&node_binding_key, pb(binding.clone())),
+        ],
+    );
+    BaselinedPublishersFixture {
+        node,
+        public_ca,
+        default_ca,
+        auth,
+        binding,
+    }
+}
+
+fn run_real_publishers_and_window_edits(data_dir: &Path, fixture: &BaselinedPublishersFixture) {
+    use rk_apiserver::pipeline::publication::{NODE_BINDING_KEY, PREFIX};
+    use rustkube_server_single::node_config::LABEL as NODE_LABEL;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut config = ServerConfig::for_tests(data_dir);
+        config.node_name = "export-live".to_owned();
+        config.enable_controllers = true;
+        config.agent_join = Some(rustkube_server_single::AgentJoin::default());
+        config.startup_timeout = Duration::from_secs(45);
+        let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+        let deadline = tokio::time::timeout(Duration::from_secs(40), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tick.tick().await;
+                let snapshot = server.store().mvcc().snapshot();
+                let cm_ready = [
+                    "kube-system/rustkube-node-config",
+                    "kube-system/extension-apiserver-authentication",
+                    "default/kube-root-ca.crt",
+                    "kube-public/kube-root-ca.crt",
+                    "kube-system/kube-root-ca.crt",
+                ]
+                .iter()
+                .all(|k| snapshot.get(format!("{PREFIX}{k}").as_bytes()).is_some());
+                if cm_ready && snapshot.get(NODE_BINDING_KEY.as_bytes()).is_some() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(deadline.is_ok(), "all real publishers must commit receipts");
+
+        let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+        let cms = GroupVersionResource::new("", "v1", "configmaps");
+
+        // Confirm node-config publisher actually overwrote data/label/binaryData on same UID,
+        // then add an unrelated operator window annotation.
+        let updated_node = update_obj_via_api::<ConfigMap>(
+            &admin,
+            cms.clone(),
+            NamespaceScope::Namespaced("kube-system".to_owned()),
+            "rustkube-node-config",
+            |cm| {
+                assert_eq!(cm.metadata.uid, fixture.node.metadata.uid);
+                assert_eq!(
+                    cm.metadata
+                        .labels
+                        .as_ref()
+                        .and_then(|l| l.get(NODE_LABEL.0))
+                        .map(String::as_str),
+                    Some(NODE_LABEL.1)
+                );
+                assert!(cm.binary_data.is_none());
+                cm.metadata
+                    .annotations
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert("example.org/window".to_owned(), "node-keep".to_owned());
+            },
+        )
+        .await;
+        assert_eq!(updated_node.metadata.uid, fixture.node.metadata.uid);
+
+        // Confirm root-CA publisher actually overwrote ca.crt on kube-public UID,
+        // then add an unrelated operator window label and binaryData key.
+        let updated_ca = update_obj_via_api::<ConfigMap>(
+            &admin,
+            cms,
+            NamespaceScope::Namespaced("kube-public".to_owned()),
+            "kube-root-ca.crt",
+            |cm| {
+                assert_eq!(cm.metadata.uid, fixture.public_ca.metadata.uid);
+                assert_ne!(
+                    cm.data
+                        .as_ref()
+                        .and_then(|d| d.get("ca.crt"))
+                        .map(String::as_str),
+                    Some(K3S_CA_PEM)
+                );
+                cm.metadata
+                    .labels
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert("example.org/window".to_owned(), "ca-keep".to_owned());
+                cm.binary_data
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert("window.bin".to_owned(), Some(vec![7, 6]));
+            },
+        )
+        .await;
+        assert_eq!(updated_ca.metadata.uid, fixture.public_ca.metadata.uid);
+
+        drop(admin);
+        Box::pin(server.shutdown()).await.unwrap();
+    });
+    drop(rt);
+}
+
+#[test]
+#[ignore = "run in its own process by baselined_configmaps_restored_after_real_publishers_preserve_operator_fields"]
+fn baselined_configmaps_restored_after_real_publishers_preserve_operator_fields_alone() {
+    use std::collections::BTreeSet;
+
+    let root = test_dir("s6-r3-baselined-real-publishers");
+    let default_root_ca = "/registry/configmaps/default/kube-root-ca.crt";
+    let node_binding_key = format!("{CRB}system:node");
+    let fixture = baselined_publishers_fixture(&root);
+    let data_dir = root.join("server");
+    run_real_publishers_and_window_edits(&data_dir, &fixture);
+
+    let (ok, out) = rbac_export(&root, &data_dir, "baselined-real-publishers");
+    assert_eq!(
+        ok.code, 0,
+        "real publisher updates on baselined maps must restore cleanly: {ok:?}"
+    );
+
+    let etcd = bolt::read_etcd(&std::fs::read(&out).unwrap()).unwrap();
+    let unique: BTreeSet<&[u8]> = etcd.kvs.iter().map(|kv| kv.key.as_slice()).collect();
+    assert_eq!(
+        unique.len(),
+        etcd.kvs.len(),
+        "exported snapshot must not contain duplicate keys"
+    );
+    assert!(
+        etcd.kvs
+            .iter()
+            .all(|kv| !kv.key.starts_with(b"/registry/rustkube.internal/")),
+        "private records must never reach exported snapshot"
+    );
+
+    let got_node = ConfigMap::decode_from_storage(
+        &exported_value(&out, NODE_CM).expect("node-config exported"),
+        &storage_opts(),
+    )
+    .unwrap();
+    assert_eq!(got_node.metadata.uid, fixture.node.metadata.uid);
+    assert_eq!(got_node.data, fixture.node.data);
+    assert_eq!(got_node.binary_data, fixture.node.binary_data);
+    assert_eq!(got_node.metadata.labels, fixture.node.metadata.labels);
+    assert_eq!(
+        got_node
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("example.org/window"))
+            .map(String::as_str),
+        Some("node-keep")
+    );
+
+    let got_public_ca = ConfigMap::decode_from_storage(
+        &exported_value(&out, K3S_ROOT_CA).expect("kube-public root-ca exported"),
+        &storage_opts(),
+    )
+    .unwrap();
+    assert_eq!(got_public_ca.metadata.uid, fixture.public_ca.metadata.uid);
+    assert_eq!(got_public_ca.data, fixture.public_ca.data);
+    assert_eq!(
+        got_public_ca.metadata.annotations,
+        fixture.public_ca.metadata.annotations
+    );
+    assert_eq!(
+        got_public_ca
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("example.org/window"))
+            .map(String::as_str),
+        Some("ca-keep")
+    );
+    let got_bin = got_public_ca.binary_data.expect("binaryData preserved");
+    assert_eq!(got_bin.get("base.bin"), Some(&Some(vec![9, 8])));
+    assert_eq!(got_bin.get("window.bin"), Some(&Some(vec![7, 6])));
+
+    let got_default_ca = ConfigMap::decode_from_storage(
+        &exported_value(&out, default_root_ca).expect("default root-ca exported"),
+        &storage_opts(),
+    )
+    .unwrap();
+    assert_eq!(got_default_ca.metadata.uid, fixture.default_ca.metadata.uid);
+    assert_eq!(got_default_ca.data, fixture.default_ca.data);
+    assert_eq!(
+        got_default_ca.metadata.labels,
+        fixture.default_ca.metadata.labels
+    );
+
+    let got_auth = ConfigMap::decode_from_storage(
+        &exported_value(&out, AUTH_CM).expect("extension-auth exported"),
+        &storage_opts(),
+    )
+    .unwrap();
+    assert_eq!(got_auth.metadata.uid, fixture.auth.metadata.uid);
+    assert_eq!(got_auth.data, fixture.auth.data);
+
+    let got_binding = ClusterRoleBinding::decode_from_storage(
+        &exported_value(&out, &node_binding_key).expect("system:node binding exported"),
+        &storage_opts(),
+    )
+    .unwrap();
+    assert_eq!(got_binding.metadata.uid, fixture.binding.metadata.uid);
+    assert_eq!(got_binding.subjects, fixture.binding.subjects);
+    assert!(
+        exported_value(&out, "/registry/configmaps/kube-system/kube-root-ca.crt").is_none(),
+        "generated kube-system/kube-root-ca.crt must be dropped"
+    );
+}
