@@ -1,0 +1,140 @@
+# F-321 r11 verify (branch-only, never lands): the last r10 chunk again with
+# full SHAs (R10-EVIDENCE) plus the two r11 slices, each alone (fmt of the
+# stack's own files, xtask ci-fast, clippy -D warnings over all targets of
+# rk-csi-node, rustkube-server-single and rustkube); the head (full suites);
+# the r11 negative controls.
+name: F-321 r11 verify (9f336568d)
+on:
+  push:
+    branches: ["t3/rc17-csi-r11-ghverify-do-not-land"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  every-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: csi-r6-slices
+      - name: Every commit
+        run: |
+          set +e
+          : > status.txt
+          for rev in 8a1634de1137a36717242496cdd9be96ff10c786 4f0e3182c3ed664cfd750df53d688c7b557bf355 db86c03524fc9dfaf1fe8f78612e48dd7d1db308 994c733752de354845f95485fe1d246d82d41ca6 3282fc81bde481c9c953fba6b93022cce3bbf327 0b8cef36a704f6827459619ca57cc222c1224fb4 b6e5d2e2fbe60393bf10113d44f348a99d49eca9 615cccf67dd2d5e7347ac31b07136048f4870290 c5c765de0001f457a7148c974d985767f8382293 f41f83ba172ae98da7ac74e83771014cad5f3d9d a9a54757dc52fcdd47c38b63199259893c354de4; do
+            if ! git checkout -q "$rev"; then echo "$rev checkout FAILED" >> status.txt; continue; fi
+            echo "== $(git log --oneline -1)"
+            git diff --name-only --diff-filter=AM 9f336568d "$rev" -- '*.rs' | xargs -r rustfmt --edition 2024 --check > fmt.txt 2>&1 || { echo "$rev fmt FAILED" >> status.txt; head -n 30 fmt.txt; }
+            cargo --locked xtask ci-fast --ledger conformance/ledger.toml > xtask.txt 2>&1 || { echo "$rev xtask FAILED" >> status.txt; tail -n 20 xtask.txt; }
+            cargo clippy --locked --no-deps -p rk-csi-node -p rustkube-server-single -p rustkube --all-targets -- -D warnings > clippy.txt 2>&1 || { echo "$rev clippy FAILED" >> status.txt; sed 's/\x1b\[[0-9;]*m//g' clippy.txt | grep -E '^(error|warning)' -A8 | head -n 60; }
+            echo "$rev checked" >> checked.txt
+          done
+          echo "--- checked"; cat checked.txt; echo "--- status"; cat status.txt
+          test ! -s status.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: every-commit
+          path: |
+            status.txt
+            checked.txt
+          if-no-files-found: ignore
+  slice:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: head
+            rev: "a9a54757dc52fcdd47c38b63199259893c354de4"
+          - leg: ncver
+            rev: "0eab2e16b27b37333a3c1d9b5495ed796e4cbfa3"
+          - leg: ncsrv-a
+            rev: "70aad328098307faf9c1e506e6691dc79f4ea635"
+          - leg: ncsrv-b
+            rev: "b01c08c011317f0fb7b483ecb65202ebf4f613c4"
+          - leg: ncsrv-c
+            rev: "fa0463107ebb0dc197bc4d2b6d2316a06c1cf4ed"
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out the leg
+        run: git checkout -q "${{ matrix.rev }}" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: csi-r6-slices
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Checks
+        run: |
+          set +e
+          : > status.txt
+          strip() { sed 's/\x1b\[[0-9;]*m//g' "$1"; }
+          SRV='test(/server_kubelet_without_its_builtin_driver|shipped_server_refuses_startup_with_live_wave5|failed_or_disabled_builtin_driver_refuses/)'
+          case "${{ matrix.leg }}" in
+            ncver)
+              cargo nextest run --locked -p rk-csi-node --retries 0 --no-fail-fast -E 'test(/mixed_version_list|duplicate_without/)' > nextest.txt 2>&1
+              strip nextest.txt | grep -B2 -A6 'panicked' | head -n 40
+              strip nextest.txt | grep -E 'Summary|^\s+(PASS|FAIL)|^error' | tail -n 8
+              exit 0 ;;
+            ncsrv-*)
+              cargo nextest run --locked -p rustkube-server-single --retries 0 --no-fail-fast -E "$SRV" > nextest.txt 2>&1
+              strip nextest.txt | grep -B2 -A6 'panicked' | head -n 60
+              strip nextest.txt | grep -E 'Summary|^\s+(PASS|FAIL)|^error' | tail -n 8
+              exit 0 ;;
+          esac
+          git diff --name-only --diff-filter=AM 9f336568d HEAD -- '*.rs' | xargs -r rustfmt --edition 2024 --check > fmt.txt 2>&1 || echo "fmt FAILED" >> status.txt
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml > xtask.txt 2>&1 || echo "xtask ci-fast FAILED" >> status.txt
+          cargo clippy --locked --no-deps -p rk-csi-node -p rustkube-server-single -p rustkube --all-targets -- -D warnings > clippy.txt 2>&1 || echo "clippy FAILED" >> status.txt
+          cargo nextest run --locked -p rk-csi-node --retries 0 --no-fail-fast > nextest-csi-node.txt 2>&1 || echo "rk-csi-node nextest FAILED" >> status.txt
+          cargo nextest run --locked -p rustkube --retries 0 --no-fail-fast -E 'test(/agent::tests::.*(csi|volume|local_path|driver).*/)' > nextest-agent.txt 2>&1 || echo "rustkube agent test FAILED" >> status.txt
+          cargo nextest run --locked -p rustkube-server-single --retries 0 --success-output final -E 'test(/backoff_conflicts_are_throttled|r9_backoff_/)' > nextest-backoff.txt 2>&1 || echo "backoff nextest FAILED" >> status.txt
+          cargo nextest run --locked -p rustkube-server-single --retries 0 --no-fail-fast > nextest.txt 2>&1 || echo "nextest FAILED" >> status.txt
+          cat fmt.txt; tail -n 5 xtask.txt; strip clippy.txt | grep -E '^(error|warning)' -A8 | head -n 60
+          for f in nextest-csi-node.txt nextest-agent.txt nextest.txt; do strip $f | grep -E 'Summary|^\s+(FAIL|TIMEOUT|SIGSEGV)' | tail -n 20; done
+          strip nextest-backoff.txt | grep -h 'BACKOFF:'
+          cat status.txt
+          test ! -s status.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: slice-${{ matrix.leg }}
+          path: |
+            status.txt
+            fmt.txt
+            xtask.txt
+            clippy.txt
+            nextest.txt
+            nextest-csi-node.txt
+            nextest-agent.txt
+            nextest-backoff.txt
+          if-no-files-found: ignore
