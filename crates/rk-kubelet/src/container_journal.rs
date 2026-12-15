@@ -182,10 +182,9 @@ pub struct Entry {
     /// not run again unless the container always restarts, until the
     /// runtime's own record of it, or a newer attempt, replaces the seed.
     pub held: bool,
-    /// F340-R4-8: the current attempt (an intent) is definitely not started:
-    /// the runtime reported it `Created` when the kubelet removed that record
-    /// to retry it. Never recovered as lost while unlisted; ends once the
-    /// start is issued, observed past its intent, or superseded.
+    /// The worker prepared a first local intent or checkpointed a
+    /// definitely unstarted Created retry. The proof survives local
+    /// preparation until spent before Start, or superseded by observation.
     pub unstarted: bool,
     /// F340-R5-6: the kubelet decided the current attempt's outcome
     /// itself (a CRI-unknown regular init container failed under an
