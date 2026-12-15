@@ -39,6 +39,9 @@ pub struct CheckpointDir {
     /// Fault injection (tests): this many next reads of the named
     /// checkpoint fail as unreadable.
     fail_named_reads: Mutex<BTreeMap<String, u32>>,
+    /// Fault injection (tests): this many more writes of the named
+    /// checkpoint succeed, every later one fails.
+    fail_named_writes: Mutex<BTreeMap<String, u32>>,
     /// How [`Self::open`] found the directory ([`Origin`]).
     origin: Origin,
 }
@@ -132,6 +135,7 @@ impl CheckpointDir {
             fail_reads: AtomicU32::new(0),
             write_budget: AtomicU32::new(u32::MAX),
             fail_named_reads: Mutex::new(BTreeMap::new()),
+            fail_named_writes: Mutex::new(BTreeMap::new()),
             origin: if fresh { Origin::Fresh } else { Origin::Memory },
         }
     }
@@ -153,6 +157,20 @@ impl CheckpointDir {
             .insert(name.to_owned(), n);
     }
 
+    /// Fault injection (tests): the next `n` writes of checkpoint `name`
+    /// succeed, every later one fails; `u32::MAX` lifts the limit.
+    pub fn fail_writes_of(&self, name: &str, n: u32) {
+        let mut g = self
+            .fail_named_writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if n == u32::MAX {
+            g.remove(name);
+        } else {
+            g.insert(name.to_owned(), n);
+        }
+    }
+
     /// Fault injection (tests): the next `n` reads are [`Loaded::Unreadable`].
     pub fn fail_next_reads(&self, n: u32) {
         self.fail_reads.store(n, Ordering::Release);
@@ -172,9 +190,20 @@ impl CheckpointDir {
 
     /// Whether this write fails by injection ([`Self::set_fail_writes`],
     /// [`Self::fail_writes_after`]).
-    fn write_injected(&self) -> bool {
+    fn write_injected(&self, name: &str) -> bool {
         if self.fail_writes.load(Ordering::Acquire) {
             return true;
+        }
+        if let Some(left) = self
+            .fail_named_writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(name)
+        {
+            match left.checked_sub(1) {
+                Some(n) => *left = n,
+                None => return true,
+            }
         }
         let mut n = self.write_budget.load(Ordering::Acquire);
         loop {
@@ -232,6 +261,7 @@ impl CheckpointDir {
             fail_reads: AtomicU32::new(0),
             write_budget: AtomicU32::new(u32::MAX),
             fail_named_reads: Mutex::new(BTreeMap::new()),
+            fail_named_writes: Mutex::new(BTreeMap::new()),
             origin,
         })
     }
@@ -320,6 +350,7 @@ impl CheckpointDir {
             fail_reads: AtomicU32::new(0),
             write_budget: AtomicU32::new(u32::MAX),
             fail_named_reads: Mutex::new(BTreeMap::new()),
+            fail_named_writes: Mutex::new(BTreeMap::new()),
             origin: Origin::Present,
         })
     }
@@ -428,7 +459,7 @@ impl CheckpointDir {
     /// The rename or the directory `fsync` failed (`name` may then still be
     /// in place).
     pub fn set_aside(&self, name: &str, aside: &str) -> Result<()> {
-        if self.write_injected() {
+        if self.write_injected(name) {
             return Err(err(
                 ErrorKind::Volume,
                 format!("checkpoint {name}: injected write failure"),
@@ -476,7 +507,7 @@ impl CheckpointDir {
     }
 
     fn store_inner(&self, name: &str, body: &[u8], strict: bool) -> Result<()> {
-        if self.write_injected() {
+        if self.write_injected(name) {
             return Err(err(
                 ErrorKind::Volume,
                 format!("checkpoint {name}: injected write failure"),
