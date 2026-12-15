@@ -364,6 +364,47 @@ fn into_blocking(fd: OwnedFd) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// Outcome of one non-blocking `SOCK_SEQPACKET` connect attempt.
+#[derive(Debug)]
+pub enum NonblockingConnect {
+    /// Connected immediately.
+    Connected(OwnedFd),
+    /// Handshake in progress (`EINPROGRESS`); wait for writable and call
+    /// [`finish_nonblocking_connect`].
+    InProgress(OwnedFd),
+    /// Listener backlog temporarily full (`EAGAIN`); wait briefly and retry.
+    BacklogFull,
+}
+
+/// Attempts one non-blocking `AF_UNIX` `SOCK_SEQPACKET` connect to `path`.
+///
+/// # Errors
+/// Socket creation or immediate `connect(2)` failure other than `EINPROGRESS` / `EAGAIN`.
+pub fn try_connect_nonblocking(path: &Path) -> io::Result<NonblockingConnect> {
+    let addr = SocketAddrUnix::new(path)?;
+    loop {
+        let fd = seqpacket(true)?;
+        match rustix::net::connect(&fd, &addr) {
+            Ok(()) => return Ok(NonblockingConnect::Connected(fd)),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(rustix::io::Errno::INPROGRESS) => return Ok(NonblockingConnect::InProgress(fd)),
+            Err(rustix::io::Errno::AGAIN) => return Ok(NonblockingConnect::BacklogFull),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Verifies `SO_ERROR` after a non-blocking connect became writable.
+///
+/// # Errors
+/// `getsockopt(SO_ERROR)` failure or the completed connect error.
+pub fn finish_nonblocking_connect(fd: OwnedFd) -> io::Result<OwnedFd> {
+    match rustix::net::sockopt::socket_error(&fd)? {
+        Ok(()) => Ok(fd),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// [`connect_timeout`] with [`CONNECT_TIMEOUT`].
 ///
 /// # Errors
