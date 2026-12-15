@@ -6649,7 +6649,7 @@ impl<E: KubeletEnv> Worker<E> {
         // `RestartAllContainersOnContainerExits`, beta and on by default in
         // v1.37). Never for a container run again after a full wipe, which
         // starts as never run.
-        if inc.previous.is_none()
+        if false && inc.previous.is_none()
             && last_state_carried.is_none()
             && !self.st.wiped.contains(&c.name)
         {
