@@ -46,7 +46,7 @@
 //! * Unassigned pods with a `deletionTimestamp` leave the queue and release
 //!   any assumption immediately.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -173,80 +173,6 @@ impl NodeGate {
 
     fn subscribe(&self) -> watch::Receiver<bool> {
         self.open.subscribe()
-    }
-}
-
-/// `NoSchedule` taint key the node lifecycle sets on a worker whose
-/// heartbeat expired.
-const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
-/// `NoSchedule` taint key the node lifecycle sets on a worker that is not
-/// `Ready`.
-const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
-
-/// F-326 D26: worker Nodes held OUT of scheduling until each is safe
-/// ([`SchedulerOptions::worker_barrier`]).
-///
-/// `rustkube-server-single` holds every worker Node it found at startup
-/// (imported, possibly dead while the control plane was down) before this
-/// scheduler starts. A held worker is never admitted until the latest
-/// accepted version of it is SAFE: it carries a
-/// `node.kubernetes.io/unreachable` or `node.kubernetes.io/not-ready`
-/// `NoSchedule` taint (the startup barrier landed), or it reports
-/// `Ready=True` and its health owner attested a live kubelet
-/// ([`Self::attest_live`]: a fresh heartbeat). A deleted worker is
-/// released. A released worker is scheduled as usual (taints, cordon). The
-/// barrier never writes the API, and a Node it never held (one that
-/// joined after startup) is unaffected.
-#[derive(Debug)]
-pub struct WorkerBarrier {
-    state: watch::Sender<BarrierState>,
-}
-
-/// The held and the attested-live workers of a [`WorkerBarrier`].
-#[derive(Clone, Debug, Default)]
-struct BarrierState {
-    held: BTreeSet<String>,
-    live: BTreeSet<String>,
-}
-
-impl WorkerBarrier {
-    /// A barrier holding no Node.
-    #[must_use]
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: watch::Sender::new(BarrierState::default()),
-        })
-    }
-
-    /// Holds `nodes` (before the scheduler starts; idempotent).
-    pub fn hold(&self, nodes: impl IntoIterator<Item = String>) {
-        let mut nodes = nodes.into_iter().peekable();
-        if nodes.peek().is_some() {
-            self.state.send_modify(|s| s.held.extend(nodes));
-        }
-    }
-
-    /// Node `node`'s health owner saw a live kubelet: a fresh heartbeat
-    /// and `Ready=True` (the scheduler admits it once it sees that too).
-    pub fn attest_live(&self, node: &str) {
-        self.state
-            .send_if_modified(|s| s.live.insert(node.to_owned()));
-    }
-
-    /// `true` while Node `node` is held.
-    #[must_use]
-    pub fn is_held(&self, node: &str) -> bool {
-        self.state.borrow().held.contains(node)
-    }
-
-    /// `true` once a live kubelet was attested on Node `node`.
-    #[must_use]
-    pub fn is_live(&self, node: &str) -> bool {
-        self.state.borrow().live.contains(node)
-    }
-
-    fn subscribe(&self) -> watch::Receiver<BarrierState> {
-        self.state.subscribe()
     }
 }
 
@@ -384,10 +310,6 @@ pub struct SchedulerOptions {
     /// from the first cycle on, until its [`NodeGate`] opens; it is then
     /// admitted as last seen. `None` (the default) gates nothing.
     pub held_node: Option<Arc<NodeGate>>,
-    /// F-326 D26: worker Nodes never admitted into the scheduling snapshot
-    /// until each is safe ([`WorkerBarrier`]). `None` (the default) holds
-    /// nothing.
-    pub worker_barrier: Option<Arc<WorkerBarrier>>,
     /// F-326 r11: every Node existing at this scheduler's initial LIST is
     /// held out of scheduling until this scheduler observes a renewal of
     /// its node Lease ([`RenewalGateOptions`]). `None` (the default) holds
@@ -442,7 +364,6 @@ impl Default for SchedulerOptions {
             default_spread: true,
             allowed_node: None,
             held_node: None,
-            worker_barrier: None,
             renewal_gate: None,
             volume_binding: None,
             decline_volume_claims: false,
@@ -1189,13 +1110,6 @@ pub struct SchedulerCore<K: Clock> {
     held_node: Option<Arc<NodeGate>>,
     held_last: Option<Arc<NodeObject>>,
     gate_open: bool,
-    /// F-326 D26: [`SchedulerOptions::worker_barrier`]; the latest
-    /// ACCEPTED object of each worker this core still holds; and the
-    /// workers it released (safe, or deleted). As with `held_node`, this
-    /// core's own view of Node events decides admission.
-    worker_barrier: Option<Arc<WorkerBarrier>>,
-    barrier_last: BTreeMap<String, Arc<NodeObject>>,
-    barrier_released: BTreeSet<String>,
     /// F-326 r11: the renewal gate, once begun
     /// ([`Self::begin_renewal_gate`]).
     renewal: Option<RenewalGate>,
@@ -1303,9 +1217,6 @@ impl<K: Clock> SchedulerCore<K> {
             held_node: options.held_node.clone(),
             held_last: None,
             gate_open: false,
-            worker_barrier: options.worker_barrier.clone(),
-            barrier_last: BTreeMap::new(),
-            barrier_released: BTreeSet::new(),
             renewal: None,
             invalid_objects: 0,
             last_invalid: None,
@@ -2497,11 +2408,6 @@ impl<K: Clock> SchedulerCore<K> {
                 {
                     self.held_last = None;
                 }
-                if self.barrier_holds(&m.name) {
-                    // Gone: released (a re-created Node is a new kubelet's).
-                    self.barrier_last.remove(&m.name);
-                    self.barrier_released.insert(m.name.clone());
-                }
                 if let Some(g) = self.renewal.as_mut() {
                     // A deleted UID leaves the renewal gate.
                     let _gone = g.release(&m.uid);
@@ -2537,7 +2443,7 @@ impl<K: Clock> SchedulerCore<K> {
 
     /// Admits an ACCEPTED Node version (past the resourceVersion filter)
     /// unless a gate holds it: not the allowed Node, the gated local Node,
-    /// a Node the renewal gate holds, or a worker the barrier holds.
+    /// or a Node the renewal gate holds.
     fn upsert_accepted(&mut self, obj: &Arc<NodeObject>) -> bool {
         let m = &obj.0.metadata;
         if self
@@ -2561,16 +2467,6 @@ impl<K: Clock> SchedulerCore<K> {
             // r11: held until this scheduler observes a Lease renewal.
             self.evict_node(&m.name);
             return true;
-        }
-        if self.barrier_holds(&m.name) {
-            if !self.barrier_safe(obj) {
-                // D26: held until a version of it is safe.
-                self.barrier_last.insert(m.name.clone(), Arc::clone(obj));
-                self.evict_node(&m.name);
-                return true;
-            }
-            self.barrier_last.remove(&m.name);
-            self.barrier_released.insert(m.name.clone());
         }
         self.admit_node(obj)
     }
@@ -2694,57 +2590,6 @@ impl<K: Clock> SchedulerCore<K> {
             Some(obj) => self.admit_node(&obj),
             None => false,
         }
-    }
-
-    /// `true` while this core holds worker `node`
-    /// ([`SchedulerOptions::worker_barrier`]).
-    fn barrier_holds(&self, node: &str) -> bool {
-        !self.barrier_released.contains(node)
-            && self
-                .worker_barrier
-                .as_ref()
-                .is_some_and(|b| b.is_held(node))
-    }
-
-    /// F-326 D26: `true` when this version of a held worker is safe: a
-    /// barrier taint, or `Ready=True` with a live kubelet attested.
-    fn barrier_safe(&self, obj: &NodeObject) -> bool {
-        let n = &obj.0;
-        let tainted = n.spec.taints.iter().any(|t| {
-            t.effect == "NoSchedule" && (t.key == TAINT_UNREACHABLE || t.key == TAINT_NOT_READY)
-        });
-        let ready = n
-            .status
-            .conditions
-            .iter()
-            .any(|c| c.type_ == "Ready" && c.status == "True");
-        tainted
-            || (ready
-                && self
-                    .worker_barrier
-                    .as_ref()
-                    .is_some_and(|b| b.is_live(&n.metadata.name)))
-    }
-
-    /// F-326 D26: re-evaluates the held workers once the
-    /// [`WorkerBarrier`] changed (a live kubelet attested), in the same
-    /// serialized sequence as Node events: each whose latest accepted
-    /// object is now safe is released and admitted. `true` when any was.
-    pub fn on_barrier_changed(&mut self) -> bool {
-        let safe: Vec<Arc<NodeObject>> = self
-            .barrier_last
-            .values()
-            .filter(|o| self.barrier_safe(o))
-            .cloned()
-            .collect();
-        let mut admitted = false;
-        for obj in safe {
-            let name = &obj.0.metadata.name;
-            self.barrier_last.remove(name);
-            self.barrier_released.insert(name.clone());
-            admitted |= self.admit_node(&obj);
-        }
-        admitted
     }
 
     /// Admits (or updates) an accepted Node in the scheduling snapshot.
@@ -4639,13 +4484,6 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         self
     }
 
-    /// The [`WorkerBarrier`] this scheduler holds workers behind
-    /// ([`SchedulerOptions::worker_barrier`]).
-    #[must_use]
-    pub fn worker_barrier(&self) -> Option<Arc<WorkerBarrier>> {
-        self.options.worker_barrier.clone()
-    }
-
     /// Publishes a live copy of the [`RunStats`] to `tx`: once when the
     /// caches are synced and the core is seeded (the first value a receiver
     /// sees change), then after every event-loop wakeup. Lossless for the
@@ -4754,7 +4592,6 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         // Subscribed before seeding: an opening after it always wakes the loop.
         let mut gates = Gates {
             node: options.held_node.as_ref().map(|g| g.subscribe()),
-            workers: options.worker_barrier.as_ref().map(|b| b.subscribe()),
             leases,
         };
         drop(options);
@@ -4832,18 +4669,16 @@ async fn gate_opened(gate: &mut Option<watch::Receiver<bool>>) -> Option<()> {
     opened.then_some(())
 }
 
-/// The scheduling gates [`event_loop`] watches: the [`NodeGate`]'s opening,
-/// the [`WorkerBarrier`]'s changes and the renewal gate's node Leases.
+/// The scheduling gates [`event_loop`] watches: the [`NodeGate`]'s opening
+/// and the renewal gate's node Leases.
 struct Gates {
     node: Option<watch::Receiver<bool>>,
-    workers: Option<watch::Receiver<BarrierState>>,
     leases: Option<EventSubscription<LeaseObject>>,
 }
 
 /// What [`Gates::changed`] saw.
 enum GateChange {
     NodeOpened,
-    Barrier,
     Lease(InformerEvent<LeaseObject>),
 }
 
@@ -4853,7 +4688,6 @@ impl Gates {
     async fn changed(&mut self) -> Option<GateChange> {
         tokio::select! {
             Some(()) = gate_opened(&mut self.node) => Some(GateChange::NodeOpened),
-            Some(()) = barrier_changed(&mut self.workers) => Some(GateChange::Barrier),
             Some(e) = recv_lease(&mut self.leases) => Some(GateChange::Lease(e)),
             else => None,
         }
@@ -4865,9 +4699,6 @@ fn on_gate_change(core: &mut SchedulerCore<TokioClock>, change: GateChange) {
     match change {
         GateChange::NodeOpened => {
             core.on_gate_opened();
-        }
-        GateChange::Barrier => {
-            core.on_barrier_changed();
         }
         GateChange::Lease(e) => {
             core.on_lease_event(&e);
@@ -4885,16 +4716,6 @@ async fn recv_lease(
         *sub = None;
     }
     ev
-}
-
-/// Resolves on each [`WorkerBarrier`] change; `None` at once when there is
-/// no barrier (the branch stays disabled) or it is gone.
-async fn barrier_changed(rx: &mut Option<watch::Receiver<BarrierState>>) -> Option<()> {
-    let changed = rx.as_mut()?.changed().await.is_ok();
-    if !changed {
-        *rx = None;
-    }
-    changed.then_some(())
 }
 
 /// Live informer subscriptions multiplexed by [`event_loop`].
