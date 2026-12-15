@@ -843,9 +843,11 @@ impl Gate {
 
     /// Drops a wanted `(handle, pv_name, pv_uid)` entry only when `pv_uid` is
     /// authoritatively non-empty and every reservation for `handle` holds a
-    /// different non-empty PV UID with no live or unknown holders (so a pod
-    /// assigned to a recreated PV incarnation cannot deadlock unstaging of the
-    /// old held stage it is forbidden from mounting).
+    /// different non-empty, non-conflicting PV UID with no live or unknown
+    /// holders (requiring an established UID while recovery is still
+    /// incomplete, and allowing a clean ownerless pending UID once recovery
+    /// has synced so a pod assigned to a recreated PV incarnation cannot
+    /// deadlock unstaging of the old held stage it is forbidden from mounting).
     pub(crate) fn filter_wanted_for_unstage(
         &self,
         wanted: BTreeSet<WantedHandle>,
@@ -863,8 +865,9 @@ impl Gate {
                         continue;
                     }
                     matched_res = true;
-                    if r.uid.is_empty()
-                        || !r.uid_established
+                    if r.conflict
+                        || r.uid.is_empty()
+                        || (st.incomplete && !r.uid_established)
                         || r.uid == w.pv_uid
                         || !r.holders.is_empty()
                         || r.has_unknown_holder()

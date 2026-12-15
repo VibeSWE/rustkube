@@ -517,6 +517,38 @@ impl VolData {
         d.commit(changed, dir, root, dirs)?;
         Ok(true)
     }
+
+    /// Durably promotes an already-recorded `rkPendingPvUID` to `rkPvUID` once
+    /// recovery holds have cleared cleanly, preserving all other journal fields.
+    ///
+    /// Unlike [`Self::check_and_promote_uid`], this never promotes a record that
+    /// lacks a matching `rkPendingPvUID` on disk (returns `Ok(false)`).
+    ///
+    /// # Errors
+    /// I/O or sync failures, foreign/corrupt records, or identity/UID conflicts.
+    pub fn promote_pending_pv_uid(
+        dir: &Path,
+        want: &Self,
+        root: &Path,
+        dirs: &DurableDirs,
+    ) -> Result<bool> {
+        let Some(mut d) = Self::load(dir)? else {
+            return Ok(false);
+        };
+        crate::fsops::check_record_identity(dir, &d, want)?;
+        if d.pv_name.is_empty()
+            || d.pv_name != want.pv_name
+            || want.pv_uid.is_empty()
+            || !d.pv_uid.is_empty()
+            || d.pending_pv_uid != want.pv_uid
+        {
+            return Ok(false);
+        }
+        d.pv_uid.clone_from(&want.pv_uid);
+        d.pending_pv_uid.clear();
+        d.store_durable(dir, root, dirs)?;
+        Ok(true)
+    }
 }
 
 /// Whether an existing current-format record naming a known PV may durably

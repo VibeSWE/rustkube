@@ -305,6 +305,12 @@ struct State {
     /// serialized against all actor journal writers (`run_actor` / `preflight`
     /// park while present, and every release notifies the volume's actor).
     conserving: BTreeSet<UniqueVolumeName>,
+    /// Monotonic token for in-flight out-of-lock pod registrations.
+    reg_seq: u64,
+    /// In-flight out-of-lock pod registrations (`(pod, token) -> superseded`),
+    /// marked superseded by concurrent `remove_pod`, `add_pod`, or
+    /// `update_pod_volumes` commits for the same pod.
+    in_flight_regs: BTreeMap<(PodUid, u64), bool>,
     /// Volumes whose actor is running a stage / unstage / publish /
     /// unpublish ([`excludes_expansion`]): a `NodeExpandVolume` waits for
     /// it.
@@ -1902,7 +1908,7 @@ async fn conserve_held_legacy_identities<B: VolumeBackend>(
         if !pod_ok && !global_ok && !pending_ok {
             return;
         }
-        st.conserving.insert(key.clone());
+        mark_conserving(&mut st, key);
         drop(st);
         (
             pod_ok,
@@ -1911,6 +1917,7 @@ async fn conserve_held_legacy_identities<B: VolumeBackend>(
             ConserveGuard {
                 shared: shared.as_ref(),
                 keys: vec![key.clone()],
+                reg: None,
             },
         )
     };
@@ -2516,9 +2523,25 @@ async fn preflight<B: VolumeBackend>(
                         && !st.conserving.contains(key) =>
                 {
                     let op = *again;
-                    begin(&mut st, key, &op);
-                    st.exclusive.insert(key.clone());
-                    Some(Preflight::Begun(Box::new(op), turn, r.map(Box::new)))
+                    if let Err(err) =
+                        check_publish_preflight_stage(&shared.paths, &st, key, &op, r.as_ref())
+                    {
+                        let v = st
+                            .asw
+                            .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
+                        v.failures = v.failures.saturating_add(1);
+                        v.last_error = Some(err.to_string());
+                        let (slot, unpublish) = charge(&op, &turn);
+                        shared.record_slot(&mut st, key, &slot, unpublish, false);
+                        if ends_turn(&op) {
+                            st.cursor.insert(key.clone(), turn);
+                        }
+                        Some(Preflight::Replan)
+                    } else {
+                        begin(&mut st, key, &op);
+                        st.exclusive.insert(key.clone());
+                        Some(Preflight::Begun(Box::new(op), turn, r.map(Box::new)))
+                    }
                 }
                 _ => Some(Preflight::Replan),
             },
@@ -3524,31 +3547,34 @@ fn collect_hold_candidates<B: VolumeBackend>(
     Some((holds, pending, stale_globals, st.hold_epoch, changes))
 }
 
-async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Result<()> {
-    let _scan = shared.scan.lock().await;
-    let Some((holds, pending, stale_globals, epoch, changes)) =
-        collect_hold_candidates(shared, &mut shared.lock())
-    else {
-        return Ok(());
-    };
-    let unreadable: Vec<PathBuf> = holds
-        .iter()
-        .filter(|(_, k)| *k == HoldKind::Unreadable)
-        .map(|(p, _)| p.clone())
-        .collect();
-    let s = Arc::clone(shared);
-    let (mounts, rescans, pending, probed_globals) =
-        read_candidates(s, unreadable, pending, stale_globals).await?;
+struct HoldRescanOutcome {
+    holds_cleared: bool,
+    holds_changed: bool,
+    rescanned_any: bool,
+    touched_any: bool,
+    removed_orphan: bool,
+    reason: Option<String>,
+}
+
+fn apply_hold_rescan<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    holds: Vec<(PathBuf, HoldKind)>,
+    epoch: u64,
+    changes: &Mutex<BTreeSet<UniqueVolumeName>>,
+    results: RescannedHolds,
+) -> Result<HoldRescanOutcome> {
+    let (mounts, rescans, pending, probed_globals) = results;
     let mut st = shared.lock();
-    let busy = changes.lock().unwrap_or_else(PoisonError::into_inner);
-    for found in rescans
-        .iter()
-        .map(|(_, r)| &r.asw)
-        .chain(pending.iter().map(|(_, _, _, r)| &r.asw))
     {
-        check_snapshot(found, &busy)?;
+        let busy = changes.lock().unwrap_or_else(PoisonError::into_inner);
+        for found in rescans
+            .iter()
+            .map(|(_, r)| &r.asw)
+            .chain(pending.iter().map(|(_, _, _, r)| &r.asw))
+        {
+            check_snapshot(found, &busy)?;
+        }
     }
-    drop(busy);
     settle_stale_globals(shared, &mut st, probed_globals);
     let holds_before = st.holds.clone();
     let pending_before = st.pending_orphans.clone();
@@ -3632,19 +3658,157 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
             actor.notify.notify_one();
         }
     }
-    drop(st);
-    if rescanned_any || !touched.is_empty() {
+    Ok(HoldRescanOutcome {
+        holds_cleared,
+        holds_changed,
+        rescanned_any,
+        touched_any: !touched.is_empty(),
+        removed_orphan,
+        reason,
+    })
+}
+
+async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Result<()> {
+    let _scan = shared.scan.lock().await;
+    let Some((holds, pending, stale_globals, epoch, changes)) =
+        collect_hold_candidates(shared, &mut shared.lock())
+    else {
+        return Ok(());
+    };
+    let unreadable: Vec<PathBuf> = holds
+        .iter()
+        .filter(|(_, k)| *k == HoldKind::Unreadable)
+        .map(|(p, _)| p.clone())
+        .collect();
+    let s = Arc::clone(shared);
+    let results = read_candidates(s, unreadable, pending, stale_globals).await?;
+    let outcome = apply_hold_rescan(shared, holds, epoch, &changes, results)?;
+    if outcome.holds_cleared {
+        promote_clean_pending_globals(shared).await;
+    }
+    if outcome.rescanned_any || outcome.touched_any || outcome.holds_cleared {
         shared.reconcile.send_modify(|n| *n = n.wrapping_add(1));
     }
-    if !touched.is_empty() || holds_changed || removed_orphan {
+    if outcome.touched_any || outcome.holds_changed || outcome.removed_orphan {
         shared.bump();
     }
-    match reason {
+    match outcome.reason {
         Some(reason) => Err(Error::new(
             ErrorKind::StillMounted,
             format!("NodeUnstageVolume held: {reason} may still use a staged volume"),
         )),
         None => Ok(()),
+    }
+}
+
+async fn promote_clean_pending_globals<B: VolumeBackend>(shared: &Arc<Shared<B>>) {
+    let candidates: Vec<(UniqueVolumeName, CsiIdentity, String, String, u64)> = {
+        let st = shared.lock();
+        if !st.holds.is_empty() || st.closed {
+            return;
+        }
+        let epoch = st.hold_epoch;
+        st.asw
+            .iter()
+            .filter_map(|(key, v)| {
+                let csi = v.csi.as_ref().filter(|c| !c.ephemeral)?;
+                if v.reconstructed
+                    && v.foreign.is_none()
+                    && !v.stage_uid_conflict
+                    && v.global != GlobalMountState::NotStaged
+                    && !v.has_publications()
+                    && !v.stage_pv.is_empty()
+                    && !v.stage_pv_uid.is_empty()
+                    && !v.stage_pv_uid_durable
+                    && !st.exclusive.contains(key)
+                    && !st.conserving.contains(key)
+                {
+                    Some((
+                        key.clone(),
+                        csi.clone(),
+                        v.stage_pv.clone(),
+                        v.stage_pv_uid.clone(),
+                        epoch,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let mut promoted_any = false;
+    for (key, csi, pv_name, pv_uid, epoch) in candidates {
+        let mut guard = {
+            let mut st = shared.lock();
+            let eligible = !st.closed
+                && st.holds.is_empty()
+                && st.hold_epoch == epoch
+                && !st.exclusive.contains(&key)
+                && !st.conserving.contains(&key)
+                && st.asw.volume(&key).is_some_and(|v| {
+                    v.reconstructed
+                        && v.foreign.is_none()
+                        && !v.stage_uid_conflict
+                        && v.global != GlobalMountState::NotStaged
+                        && !v.has_publications()
+                        && v.stage_pv == pv_name
+                        && v.stage_pv_uid == pv_uid
+                        && !v.stage_pv_uid_durable
+                });
+            if !eligible {
+                continue;
+            }
+            mark_conserving(&mut st, &key);
+            ConserveGuard {
+                shared: shared.as_ref(),
+                keys: vec![key.clone()],
+                reg: None,
+            }
+        };
+        let dir = shared.paths.csi_global_dir(&csi.driver, &csi.volume_handle);
+        let want = record_identity(&csi, &pv_name, &pv_uid);
+        let s = Arc::clone(shared);
+        let res = blocking(move || {
+            VolData::promote_pending_pv_uid(&dir, &want, s.paths.root(), &s.durable)
+        })
+        .await;
+        {
+            let mut st = shared.lock();
+            guard.release_under(&mut st);
+            if matches!(res, Ok(true)) && st.holds.is_empty() && st.hold_epoch == epoch {
+                if let Some(v) = st.asw.volume_mut(&key) {
+                    if v.foreign.is_none()
+                        && !v.stage_uid_conflict
+                        && v.stage_pv == pv_name
+                        && v.stage_pv_uid == pv_uid
+                        && !v.has_publications()
+                    {
+                        v.stage_pv_uid_durable = true;
+                        let mut pv_names = BTreeSet::new();
+                        pv_names.insert(pv_name);
+                        let mut pv_uids = BTreeSet::new();
+                        pv_uids.insert(pv_uid);
+                        st.rescanned_volumes
+                            .push(crate::reconstruct::RecoveredVolume {
+                                driver: csi.driver,
+                                volume_handle: csi.volume_handle,
+                                pv_names,
+                                pv_uids,
+                                pending_pv_uids: BTreeSet::new(),
+                                pods: BTreeSet::new(),
+                                unnamed_pods: BTreeSet::new(),
+                                unnamed: false,
+                                unnamed_stage: false,
+                            });
+                        promoted_any = true;
+                    }
+                }
+            }
+        }
+    }
+    if promoted_any {
+        shared.reconcile.send_modify(|n| *n = n.wrapping_add(1));
+        shared.bump();
     }
 }
 
@@ -4453,6 +4617,60 @@ fn publish_volume_context(spec: &CsiVolumeSpec) -> BTreeMap<String, String> {
     context
 }
 
+fn check_stage_in_memory_compat(
+    dir: &Path,
+    v: &ActualVolume,
+    spec_pv: &str,
+    spec_uid: &str,
+    live: bool,
+) -> Result<()> {
+    if v.stage_uid_conflict && !(live && v.stage_pv.is_empty()) {
+        return Err(record_held(dir, "conflicting stage PV UID evidence"));
+    }
+    if !spec_pv.is_empty() && !v.stage_pv.is_empty() && v.stage_pv != spec_pv {
+        return Err(record_held(dir, "stage PV name mismatch"));
+    }
+    if !spec_uid.is_empty() && !v.stage_pv_uid.is_empty() && v.stage_pv_uid != spec_uid {
+        return Err(record_held(dir, "stage PV UID mismatch"));
+    }
+    Ok(())
+}
+
+fn check_publish_preflight_stage(
+    paths: &KubeletPaths,
+    st: &State,
+    key: &UniqueVolumeName,
+    op: &Op,
+    fresh: Option<&CsiVolumeSpec>,
+) -> Result<()> {
+    let Op::Publish {
+        mount,
+        staged: true,
+        live,
+        ..
+    } = op
+    else {
+        return Ok(());
+    };
+    let Some(spec) = fresh
+        .or_else(|| mount.spec.as_csi())
+        .filter(|c| !c.ephemeral)
+    else {
+        return Ok(());
+    };
+    let Some(v) = st.asw.volume(key) else {
+        return Ok(());
+    };
+    let dir = paths.csi_global_dir(&spec.driver, &spec.volume_handle);
+    check_stage_in_memory_compat(
+        &dir,
+        v,
+        spec.pv_name.as_deref().unwrap_or(""),
+        spec.pv_uid.as_deref().unwrap_or(""),
+        *live == Live::Yes,
+    )
+}
+
 async fn check_stage_record<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     spec: &CsiVolumeSpec,
@@ -4469,12 +4687,7 @@ async fn check_stage_record<B: VolumeBackend>(
     let promote = {
         let st = shared.lock();
         if let Some(v) = st.asw.volume(&key) {
-            if v.stage_uid_conflict && !(live && v.stage_pv.is_empty()) {
-                return Err(record_held(&dir, "conflicting stage PV UID evidence"));
-            }
-            if !spec_uid.is_empty() && !v.stage_pv_uid.is_empty() && v.stage_pv_uid != spec_uid {
-                return Err(record_held(&dir, "stage PV UID mismatch"));
-            }
+            check_stage_in_memory_compat(&dir, v, spec_pv, spec_uid, live)?;
             promote
                 && !v.stage_uid_conflict
                 && st.holds.is_empty()
@@ -4525,6 +4738,10 @@ async fn publish_csi<B: VolumeBackend>(
     let walk = fs_group.is_some() && !how.completed_once;
     let settled = settle_live(shared, key, pod, mount, how.live).await?;
     let (live, mut owed) = publish_decision(settled, walk, &target)?;
+    if how.staged {
+        // Check stage identity before creating or mutating any pod journal on disk.
+        check_stage_record(shared, spec, false, live).await?;
+    }
     let fresh = pending_journal(
         &shared.config.node_name,
         pod,
@@ -5278,24 +5495,57 @@ struct LegacyConserveOp {
 struct ConserveGuard<'a, B: VolumeBackend> {
     shared: &'a Shared<B>,
     keys: Vec<UniqueVolumeName>,
+    reg: Option<(PodUid, u64)>,
 }
 
 impl<B: VolumeBackend> ConserveGuard<'_, B> {
-    fn release_under(&mut self, st: &mut State) {
+    fn release_under(&mut self, st: &mut State) -> bool {
         for k in self.keys.drain(..) {
             st.conserving.remove(&k);
             if let Some(actor) = st.actors.get(&k) {
                 actor.notify.notify_one();
             }
         }
+        self.reg
+            .take()
+            .and_then(|reg| st.in_flight_regs.remove(&reg))
+            .unwrap_or(false)
     }
 }
 
 impl<B: VolumeBackend> Drop for ConserveGuard<'_, B> {
     fn drop(&mut self) {
-        if !self.keys.is_empty() {
+        if !self.keys.is_empty() || self.reg.is_some() {
             let mut st = self.shared.lock();
             self.release_under(&mut st);
+        }
+    }
+}
+
+fn mark_conserving(st: &mut State, key: &UniqueVolumeName) {
+    st.conserving.insert(key.clone());
+    for changes in [&st.scanning, &st.hold_scan]
+        .into_iter()
+        .filter_map(std::sync::Weak::upgrade)
+    {
+        changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone());
+    }
+}
+
+fn register_in_flight(st: &mut State, pod: &PodUid) -> u64 {
+    st.reg_seq = st.reg_seq.wrapping_add(1);
+    let token = st.reg_seq;
+    st.in_flight_regs.insert((pod.clone(), token), false);
+    token
+}
+
+fn supersede_in_flight_pod(st: &mut State, pod: &PodUid) {
+    for ((p, _), superseded) in &mut st.in_flight_regs {
+        if p == pod {
+            *superseded = true;
         }
     }
 }
@@ -5358,7 +5608,7 @@ fn plan_legacy_conservation<B: VolumeBackend>(
                 format!("legacy volume {key} is busy; retry registration"),
             ));
         }
-        st.conserving.insert(key.clone());
+        mark_conserving(st, key);
         reserved.push(key.clone());
         if pod_eligible {
             let dir = shared
@@ -5396,32 +5646,80 @@ fn plan_legacy_conservation<B: VolumeBackend>(
     Ok((ops, reserved, hold_epoch))
 }
 
+fn prevalidate_legacy_conservation(ops: &[LegacyConserveOp]) -> Result<()> {
+    for op in ops {
+        let Some(have) = VolData::load(&op.dir)? else {
+            continue;
+        };
+        let want = match &op.kind {
+            LegacyConserveKind::Pod { want, .. } | LegacyConserveKind::Global { want, .. } => want,
+        };
+        fsops::check_record_identity(&op.dir, &have, want)?;
+    }
+    Ok(())
+}
+
 fn persist_legacy_conservation<B: VolumeBackend>(
     shared: &Shared<B>,
     ops: &[LegacyConserveOp],
-) -> Result<Vec<bool>> {
+) -> (Vec<bool>, Result<()>) {
+    if let Err(e) = prevalidate_legacy_conservation(ops) {
+        return (Vec::new(), Err(e));
+    }
     let root = shared.paths.root();
     let durable = &shared.durable;
     let mut wrote = Vec::with_capacity(ops.len());
     for op in ops {
-        let ok = match &op.kind {
+        let res = match &op.kind {
             LegacyConserveKind::Pod { want, .. } => {
-                VolData::check_and_promote_uid(&op.dir, want, false, true, root, durable)?
+                VolData::check_and_promote_uid(&op.dir, want, false, true, root, durable)
             }
             LegacyConserveKind::Global {
                 want,
                 promote: true,
                 ..
-            } => VolData::check_and_promote_uid(&op.dir, want, false, true, root, durable)?,
+            } => VolData::check_and_promote_uid(&op.dir, want, false, true, root, durable),
             LegacyConserveKind::Global {
                 want,
                 promote: false,
                 ..
-            } => VolData::record_pending_pv_uid(&op.dir, want, root, durable)?,
+            } => VolData::record_pending_pv_uid(&op.dir, want, root, durable),
         };
-        wrote.push(ok);
+        match res {
+            Ok(ok) => wrote.push(ok),
+            Err(e) => return (wrote, Err(e)),
+        }
     }
-    Ok(wrote)
+    (wrote, Ok(()))
+}
+
+fn finish_legacy_conservation<B: VolumeBackend>(
+    st: &mut State,
+    guard: &mut ConserveGuard<'_, B>,
+    pod: &PodUid,
+    hold_epoch: u64,
+    ops: &[LegacyConserveOp],
+    wrote: &[bool],
+    persist_res: Result<()>,
+) -> Result<()> {
+    let superseded = guard.release_under(st);
+    if wrote.iter().any(|&ok| ok) {
+        apply_legacy_conservation(st, pod, hold_epoch, ops, wrote);
+    }
+    persist_res?;
+    if st.closed {
+        return Err(Error::new(
+            ErrorKind::Runtime,
+            "volume manager is shut down",
+        ));
+    }
+    if superseded {
+        return Err(Error::new(
+            ErrorKind::NotPublished,
+            "pod registration superseded during legacy conservation",
+        ));
+    }
+    Ok(())
 }
 
 fn apply_legacy_conservation(
@@ -5598,7 +5896,9 @@ impl<B: VolumeBackend> VolumeManager<B> {
                     "reconstruction already in progress",
                 ));
             }
-            let changes = Arc::new(Mutex::new(st.exclusive.clone()));
+            let mut active = st.exclusive.clone();
+            active.extend(st.conserving.iter().cloned());
+            let changes = Arc::new(Mutex::new(active));
             st.scanning = Arc::downgrade(&changes);
             (changes, st.scanned || !st.actors.is_empty())
         };
@@ -5747,23 +6047,35 @@ impl<B: VolumeBackend> VolumeManager<B> {
         let (ops, reserved, hold_epoch) =
             plan_legacy_conservation(&self.shared, &mut st, pod, &keys)?;
         if !ops.is_empty() {
+            let reg_token = register_in_flight(&mut st, &pod.uid);
             drop(st);
             let mut guard = ConserveGuard {
                 shared: &self.shared,
                 keys: reserved,
+                reg: Some((pod.uid.clone(), reg_token)),
             };
-            let wrote = persist_legacy_conservation(&self.shared, &ops)?;
+            let (wrote, persist_res) = persist_legacy_conservation(&self.shared, &ops);
             st = self.shared.lock();
-            guard.release_under(&mut st);
-            if st.closed {
-                return Err(Error::new(
-                    ErrorKind::Runtime,
-                    "volume manager is shut down",
-                ));
+            let applied = wrote.iter().any(|&ok| ok);
+            let done = finish_legacy_conservation(
+                &mut st,
+                &mut guard,
+                &pod.uid,
+                hold_epoch,
+                &ops,
+                &wrote,
+                persist_res,
+            );
+            if let Err(e) = done {
+                drop(st);
+                if applied {
+                    self.shared.bump();
+                }
+                return Err(e);
             }
-            apply_legacy_conservation(&mut st, &pod.uid, hold_epoch, &ops, &wrote);
         }
         let mut touched = st.dsw.add_pod(pod)?;
+        supersede_in_flight_pod(&mut st, &pod.uid);
         if st.partial.remove(&pod.uid) {
             touched.extend(
                 st.asw
@@ -5823,22 +6135,33 @@ impl<B: VolumeBackend> VolumeManager<B> {
         let (ops, reserved, hold_epoch) =
             plan_legacy_conservation(&self.shared, &mut st, &merged, &keys)?;
         if !ops.is_empty() {
+            let reg_token = register_in_flight(&mut st, &pod.uid);
             drop(st);
             let mut guard = ConserveGuard {
                 shared: &self.shared,
                 keys: reserved,
+                reg: Some((pod.uid.clone(), reg_token)),
             };
-            let wrote = persist_legacy_conservation(&self.shared, &ops)?;
+            let (wrote, persist_res) = persist_legacy_conservation(&self.shared, &ops);
             st = self.shared.lock();
-            guard.release_under(&mut st);
-            if st.closed {
-                return Err(Error::new(
-                    ErrorKind::Runtime,
-                    "volume manager is shut down",
-                ));
+            let applied = wrote.iter().any(|&ok| ok);
+            let done = finish_legacy_conservation(
+                &mut st,
+                &mut guard,
+                &pod.uid,
+                hold_epoch,
+                &ops,
+                &wrote,
+                persist_res,
+            )
+            .and_then(|()| check_update_published(&st, pod));
+            if let Err(e) = done {
+                drop(st);
+                if applied {
+                    self.shared.bump();
+                }
+                return Err(e);
             }
-            check_update_published(&st, pod)?;
-            apply_legacy_conservation(&mut st, &pod.uid, hold_epoch, &ops, &wrote);
             merged = merge_pod_volumes(&st, pod);
         }
         let given: Vec<UniqueVolumeName> = pod
@@ -5848,6 +6171,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
             .collect();
         let first = !st.dsw.has_pod(&pod.uid);
         let touched = st.dsw.add_pod(&merged)?;
+        supersede_in_flight_pod(&mut st, &pod.uid);
         if first {
             st.partial.insert(pod.uid.clone());
         }
@@ -6074,6 +6398,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// asynchronously (see [`Self::is_pod_unmounted`]).
     pub fn remove_pod(&self, pod: &PodUid) {
         let mut st = self.shared.lock();
+        supersede_in_flight_pod(&mut st, pod);
         let keys = st.dsw.remove_pod(pod);
         st.partial.remove(pod);
         // Also wake actors of reconstructed volumes the pod never re-added.
@@ -7321,6 +7646,7 @@ mod recovery_tests {
             let _guard = ConserveGuard {
                 shared: &mgr.shared,
                 keys: vec![k1.clone()],
+                reg: None,
             };
             let p_one = PodVolumes::new(PodUid::new("p1").unwrap(), "p1", "default")
                 .with_volume("v1", make_spec("h1", "pv-h1", "uid-1"));
