@@ -1,4 +1,4 @@
-# DO NOT LAND: F-340 r5 negative control (r4 head f2096395 + r5 tests).
+# DO NOT LAND: F-340 r5 negative control (r4 head f2096395 + the FINAL r5 tests of ed059bfce, exact bytes).
 name: F-340 r5 NC
 
 on:
@@ -13,6 +13,8 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_BUILD_JOBS: "2"
+  FINAL: ed059bfce2
+  FINAL_REF: t3/rc17-f340-verify-r5d
 
 jobs:
   nc:
@@ -29,6 +31,40 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: taiki-e/install-action@nextest
       - run: git log --oneline -3
+      - name: the r5 tests are the final head's exact bytes
+        run: |
+          git fetch -q origin "$FINAL_REF"
+          final=$(git rev-parse --verify "${FINAL}^{commit}")
+          echo "final $final"
+          a=$(git show "$final:crates/rk-kubelet/tests/suite/f340_r5.rs" | sha256sum | cut -d' ' -f1)
+          b=$(sha256sum crates/rk-kubelet/tests/suite/f340_r5.rs | cut -d' ' -f1)
+          echo "f340_r5.rs final=$a nc=$b"; test "$a" = "$b"
+          python3 - "$final" <<'PY'
+          import subprocess,sys,re
+          final=sys.argv[1]
+          def fn(src,name):
+              i=src.index('fn '+name+'(')
+              i=src.rindex('\n#[',0,i)
+              j=src.find('\n}\n',i)
+              return src[i:j+3]
+          checks=[('crates/rk-kubelet/tests/suite/f340_r4.rs','f340_r4_b_a_published_status_is_only_a_hint'),
+                  ('crates/rk-kubelet/tests/suite/restart.rs','f340_power_cut_history_comes_from_the_published_status_not_logs'),
+                  ('crates/rk-kubelet/tests/suite/advanced.rs','f340_r4_10_a_failed_replacement_keeps_the_obligation'),
+                  ('crates/rk-kubelet/tests/suite/advanced.rs','f340_r4_11_a_resize_stop_is_never_repeated'),
+                  ('crates/rk-kubelet/src/prior_checkpoint.rs','f340_r4_14_history_framing_is_never_charged'),
+                  ('crates/rustkube-kubelet-rt/src/lib.rs','f340_r4_9_a_synthesized_start_failure_is_start_error')]
+          bad=0
+          for path,name in checks:
+              a=fn(subprocess.check_output(['git','show',final+':'+path]).decode(),name)
+              b=fn(open(path).read(),name)
+              if name=='f340_r4_14_history_framing_is_never_charged':
+                  b=b.replace('Entry::first(&format!("c{i}"), Kind::App, &o, false)','Entry::first(&format!("c{i}"), Kind::App, &o)')
+                  print('note: r4 Entry::first takes a 4th from_status arg (false); compared modulo it')
+              same=a==b
+              print(('SAME ' if same else 'DIFF ')+name)
+              bad|=not same
+          sys.exit(bad)
+          PY
       - name: r5 tests on the r4 head
         run: |
           set +e
@@ -38,6 +74,6 @@ jobs:
           set -e
           grep -E "^\s+(PASS|FAIL|TIMEOUT|SKIP) |Summary|error(\[|:)" nc.log | head -80
           echo "---- failure text per test"
-          grep -E -B1 -A5 "panicked at" nc.log | cut -c1-400 | head -260
+          grep -E -A3 "panicked at" nc.log | cut -c1-600 | head -200
           echo "---- skips"
           grep -E "skipped:" nc.log || true
