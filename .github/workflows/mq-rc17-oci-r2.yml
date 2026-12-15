@@ -1,0 +1,83 @@
+# Temporary verification branch. Only the 2 source-equivalent slices are candidates.
+name: MQ RC17 loopback registry opt-in
+on:
+  push:
+    branches: [t3/mq-rc17-oci-r2]
+permissions:
+  contents: read
+env:
+  RUSTKUBE_DEV_TOOL: cargo
+  CANDIDATE: ae990f92319e8ef9f69e46f32d26f5da1d136fb6
+  BASE: 474b414bc0299040f918707f8c77e6d16da344d2
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 205
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint, server, agent-oci]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 3b30440aa5c89bb799730a493ed3937b862cbec2
+          test "$(git rev-list --count "$BASE..HEAD")" = 2
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - uses: taiki-e/install-action@v2
+        if: matrix.part == 'server' || matrix.part == 'agent-oci'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Workspace all targets
+        if: matrix.part == 'workspace'
+        run: cargo check --workspace --all-targets --locked
+      - name: Tier-1 lint and offline harness
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+      - name: Verify the integrated server
+        if: matrix.part == 'server'
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p rustkube-server-single --no-fail-fast --no-tests=fail
+          cargo test --locked -p rustkube-server-single --doc
+
+      - name: Check the two slices, agent and registry
+        if: matrix.part == 'agent-oci'
+        run: |
+          set -euo pipefail
+          git cat-file -e 543b6d78a6ca727bf8d0c718cfc1a5277e352b80:crates/rustkube-server-single/src/cli.rs
+          for rev in 1847934ad990e1c40a603ab45509debd6fc2cae4 "$CANDIDATE"; do
+            git checkout -q --detach "$rev"
+            test "$(git rev-parse HEAD)" = "$rev"
+            cargo fmt --all -- --check
+            cargo xtask ci-fast
+            cargo clippy --locked --no-deps --all-targets -p rustkube-oci -p rustkube-server-single -p rustkube -- -D warnings
+            git diff --exit-code HEAD
+            echo "PASS $rev"
+          done
+          python3 -I tools/shadow-soak/test_unit.py R7HaVoterCliTests R8HaUsageFixtureTests
+          cargo nextest run --locked -p rustkube -p rustkube-oci --no-fail-fast --no-tests=fail
+          cargo test --locked -p rustkube -p rustkube-oci --doc
