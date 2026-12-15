@@ -395,6 +395,14 @@ async fn f340_r5_5_a_created_replacement_never_finalizes() {
     {
         leave_created(&h, &uid, "job", "c1", 1).await;
     }
+    eprintln!(
+        "DBG after shutdown: {:?}",
+        h.containers_named(&uid, "c1")
+            .iter()
+            .map(|x| format!("{}#{} {:?} {:?}", x.name, x.attempt, x.state, x.exit.as_ref().map(|e| e.code)))
+            .collect::<Vec<_>>()
+    );
+    eprintln!("DBG ops so far: {:?}", h.rt.op_names());
     h.rt.fail_starts("c1", 0);
     h.images.fail_pulls("registry.local/c1:1.0", 1);
     start_kubelet(&mut h).await;
@@ -409,6 +417,18 @@ async fn f340_r5_5_a_created_replacement_never_finalizes() {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    for p in h.api.history::<v1::Pod>(NS, "job").iter().skip(before) {
+        let st = status_of(p, "c1");
+        eprintln!(
+            "DBG hist phase={} rc={:?} run={} wait={:?} last={:?}",
+            p.status.phase,
+            st.map(|s| s.restart_count),
+            st.is_some_and(|s| s.state.running.is_some()),
+            st.and_then(|s| s.state.waiting.as_ref().map(|w| w.reason.clone())),
+            st.and_then(|s| s.last_state.terminated.as_ref().map(|t| t.exit_code))
+        );
+    }
+    eprintln!("DBG ops final: {:?}", h.rt.op_names());
     let terminal = h
         .api
         .history::<v1::Pod>(NS, "job")

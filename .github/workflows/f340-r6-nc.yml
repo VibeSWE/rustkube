@@ -33,7 +33,7 @@ jobs:
         run: |
           set +e
           cargo nextest run --locked --no-fail-fast -p rk-kubelet -p rustkube-kubelet-rt \
-            -E 'test(/f340_r6::|f340_r4_15_/)' > nc.log 2>&1
+            -E 'test(/f340_r5_5_/)' --no-capture > nc.log 2>&1; grep DBG nc.log | cut -c1-3000
           echo "rc=$?"
           set -e
           grep -E "^\s+(PASS|FAIL|TIMEOUT|SKIP) |Summary|error(\[|:)" nc.log | head -80
