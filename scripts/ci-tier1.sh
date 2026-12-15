@@ -141,46 +141,6 @@ for pkg in "${workspace_exclude_pkgs[@]}"; do
     workspace_excludes+=(--exclude "$pkg")
 done
 
-discover_doctest_pkg_flags() {
-    # Dynamically find non-excluded workspace library crates containing doc-test
-    # code fences (`/// ``` ` or `//! ``` `) so `cargo test --doc` skips empty
-    # crates (and generated `rk-api-*` crates with no doctests) while picking up
-    # any newly added doctest automatically.
-    doctest_pkg_flags=()
-    local manifest crate_dir pkg excluded skip
-    for manifest in crates/*/Cargo.toml; do
-        [[ -f "$manifest" ]] || continue
-        crate_dir=$(dirname "$manifest")
-        pkg=$(awk '
-            /^[[:space:]]*\[/ { in_pkg = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*(#.*)?$/); next }
-            in_pkg && /^[[:space:]]*name[[:space:]]*=/ {
-                val = $0
-                sub(/^[[:space:]]*name[[:space:]]*=[[:space:]]*/, "", val)
-                sub(/[[:space:]]*(#.*)?$/, "", val)
-                gsub(/^["'\'']|["'\'']$/, "", val)
-                print val
-                exit
-            }
-        ' "$manifest")
-        [[ -n "$pkg" ]] || continue
-        skip=0
-        for excluded in "${workspace_exclude_pkgs[@]}"; do
-            if [[ "$pkg" == "$excluded" ]]; then
-                skip=1
-                break
-            fi
-        done
-        (( skip == 0 )) || continue
-        # `cargo test --doc -p <pkg>` errors if the package has no library target.
-        if [[ ! -f "$crate_dir/src/lib.rs" ]] && ! grep -Eq '^[[:space:]]*\[lib\]([[:space:]]*(#.*)?)?$' "$manifest"; then
-            continue
-        fi
-        if [[ -d "$crate_dir/src" ]] && grep -Erq --include='*.rs' '^[[:space:]]*//[/!].*```' "$crate_dir/src"; then
-            doctest_pkg_flags+=(-p "$pkg")
-        fi
-    done
-}
-
 if want lint; then
     run_step "clippy (--locked --workspace --all-targets -D warnings)" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
 fi
@@ -205,12 +165,10 @@ rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
 run_step "workspace binaries (--locked --workspace --bins)" cargo build --locked --workspace "${workspace_excludes[@]}" --bins
 if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
     run_step "workspace tests (nextest)" cargo nextest run --locked --workspace "${workspace_excludes[@]}"
-    discover_doctest_pkg_flags
-    if (( ${#doctest_pkg_flags[@]} > 0 )); then
-        run_step "workspace doctests ($(( ${#doctest_pkg_flags[@]} / 2 )) crates)" cargo test --doc --locked "${doctest_pkg_flags[@]}"
-    else
-        echo "==> [tier1] workspace doctests (no library crates with doc fences; skipped)"
-    fi
+    # Match the exact `--workspace --exclude ...` package set used by nextest so
+    # Cargo preserves unified feature fingerprints instead of recompiling crates
+    # under a narrower `-p` subset (saved ~275s on hosted runners).
+    run_step "workspace doctests" cargo test --doc --locked --workspace "${workspace_excludes[@]}"
 else
     run_step "workspace tests (cargo test)" cargo test --locked --workspace "${workspace_excludes[@]}"
 fi

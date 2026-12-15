@@ -49,8 +49,10 @@ check_shard 0 CI_TIER1_PART=test-rest NEXTEST_RC=0
 grep -q -- 'build --locked --workspace .*--exclude rustkube-server-single .*--bins' "$tmp/calls"
 grep -q -- 'build --locked --workspace .*--exclude rk-dst .*--bins' "$tmp/calls"
 grep -q -- 'nextest run --locked --workspace .*--exclude rustkube-server-single' "$tmp/calls"
+grep -q -- 'test --doc --locked --workspace .*--exclude rustkube-server-single' "$tmp/calls"
 grep -q 'workspace binaries (.*--bins) passed' "$tmp/summary"
 grep -q 'workspace tests (nextest) passed' "$tmp/summary"
+grep -q 'workspace doctests passed' "$tmp/summary"
 
 # A new checkout makes every input look newer than the cache. Restore only
 # identical files, including fixtures with spaces, and leave symlinks alone.
