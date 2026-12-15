@@ -2892,6 +2892,62 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(())
     }
 
+    async fn validate_prepared_update<K: ApiKind>(
+        &self,
+        old: &K,
+        new: &K,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        // Strategy checks that need the namespace or the authorizer run on
+        // the prepared object and report before the field validation.
+        let strategy_errs = if mode == UpdateMode::Status {
+            self.dra_status_errors(new, old, w).await?
+        } else {
+            ErrorList::new()
+        };
+        validate_update_with(
+            old,
+            new,
+            mode,
+            &self.service_validation_options(),
+            strategy_errs,
+        )?;
+        if K::DEF.id == ResourceId::PersistentVolumes {
+            self.check_adopted_volume(old, new).await?;
+        }
+        Ok(())
+    }
+
+    // Check the prepared object on every attempt. PV status updates also
+    // allow metadata writes. Adoption records are immutable outside import.
+    async fn check_adopted_volume<K: ApiKind>(&self, old: &K, new: &K) -> ApiResult<()> {
+        let (Some(before), Some(after)) = (
+            (old as &dyn core::any::Any).downcast_ref::<rk_api_core::PersistentVolume>(),
+            (new as &dyn core::any::Any).downcast_ref::<rk_api_core::PersistentVolume>(),
+        ) else {
+            return Err(ApiError::internal("expected PersistentVolume update"));
+        };
+        if !adoption_transition(before, after) {
+            return Ok(());
+        }
+        let name = &before.metadata.name;
+        let key = format!("/registry/rustkube.internal/adopted-pvs/{name}");
+        if self
+            .fetch(&key)
+            .await
+            .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
+            .is_some_and(|record| previous_adoption(&record.value, before) != Some(true))
+        {
+            return Err(ApiError::forbidden(
+                qr::<K>(),
+                name,
+                "cannot change the class or remove local-path classification of an adopted volume without a verified replacement UID",
+            ));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn prepare_update<K: ApiKind>(
         &self,
@@ -2951,20 +3007,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .is_on()
             .then(|| core::mem::take(&mut new.meta_mut().managed_fields));
         let mut new = prepare_for_update(old, new, mode, self.now());
-        // Strategy checks that need the namespace or the authorizer run on
-        // the prepared object and report before the field validation.
-        let strategy_errs = if mode == UpdateMode::Status {
-            self.dra_status_errors(&new, old, w).await?
-        } else {
-            ErrorList::new()
-        };
-        validate_update_with(
-            old,
-            &new,
-            mode,
-            &self.service_validation_options(),
-            strategy_errs,
-        )?;
+        self.validate_prepared_update(old, &new, mode, w).await?;
         if let Some(m) = managed {
             new.meta_mut().managed_fields = m;
             keep_managed_timestamps(&mut new, old);
@@ -5025,6 +5068,57 @@ fn ephemeral_containers_base<K: ApiKind>(old: &K, mut new: K) -> K {
         base.meta_mut().generation = old.meta().generation + 1;
     }
     base
+}
+
+/// Only imported in-tree volumes have a private adoption record. Both
+/// kubelets use the class or provisioner to avoid a raw directory mount.
+fn adoption_transition(
+    old: &rk_api_core::PersistentVolume,
+    new: &rk_api_core::PersistentVolume,
+) -> bool {
+    let src = &old.spec.persistent_volume_source;
+    if src.csi.is_some() || (src.host_path.is_none() && src.local.is_none()) {
+        return false;
+    }
+    let provisioner = |pv: &rk_api_core::PersistentVolume| {
+        pv.metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("pv.kubernetes.io/provisioned-by"))
+            .is_some_and(|p| p == "rancher.io/local-path")
+    };
+    let class = &old.spec.storage_class_name;
+    (class == "local-path" || provisioner(old))
+        && (*class != new.spec.storage_class_name || (class != "local-path" && !provisioner(new)))
+}
+
+/// A stale name-keyed record must not constrain a replacement. Verify the
+/// embedded original before relying on a different UID in the index.
+fn previous_adoption(raw: &[u8], old: &rk_api_core::PersistentVolume) -> Option<bool> {
+    let record: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let uid = record.get("uid")?.as_str()?;
+    if record.get("format")?.as_str()? != "rustkube.io/adopted-local-path-pv/v1"
+        || record.get("name")?.as_str()? != old.metadata.name
+        || uid.is_empty()
+        || old.metadata.uid.is_empty()
+    {
+        return None;
+    }
+    if uid == old.metadata.uid {
+        return Some(false);
+    }
+    let encoded = record.get("value_hex")?.as_str()?;
+    if !encoded.is_ascii() || !encoded.as_bytes().chunks_exact(2).remainder().is_empty() {
+        return None;
+    }
+    let value = encoded
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let pv = rk_api_core::PersistentVolume::decode_from_storage(&value, &storage_decode_options())
+        .ok()?;
+    Some(pv.metadata.uid == uid && pv.metadata.name == old.metadata.name)
 }
 
 /// The object a `/status` write stores: `old` with the request's status

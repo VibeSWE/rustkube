@@ -5116,3 +5116,179 @@ async fn legacy_sa_tokens_are_refused_or_reissued_and_authenticate() {
     }
     Box::pin(server.shutdown()).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn r12_adoption_survives_pv_metadata_updates() {
+    use rk_api_core::PersistentVolume;
+    use rk_client_api::{
+        CreateOptions, DeleteOptions, GetOptions, NamespaceScope, RequestContext, RkClient,
+        UpdateOptions,
+    };
+    use rk_client_remote::{RemoteClient, RemoteClientConfig};
+    use rk_controller_manager::resource::Kube;
+    use rk_kubelet::volumes::{ClaimSource, claim_source};
+    use rustkube_server_single::{ServerConfig, SingleNodeServer};
+
+    const PROVISIONER: &str = "pv.kubernetes.io/provisioned-by";
+    let root = test_dir("r12-live-pv");
+    let build = |name: &str, class: &str, uid: &str| {
+        serde_json::to_vec(&json!({
+            "apiVersion":"v1", "kind":"PersistentVolume",
+            "metadata":{"name":name,"uid":uid,
+                "annotations":{(PROVISIONER):"rancher.io/local-path"}},
+            "spec":{"capacity":{"storage":"1Gi"},"accessModes":["ReadWriteOnce"],
+                "persistentVolumeReclaimPolicy":"Retain", "volumeMode":"Filesystem",
+                "storageClassName":class,
+                "hostPath":{"path":s(&root.join(format!("{name}_default_data"))),"type":"DirectoryOrCreate"},
+                "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[
+                    {"key":"kubernetes.io/hostname","operator":"In","values":["node-1"]}]}]}},
+                "claimRef":{"kind":"PersistentVolumeClaim","namespace":"default",
+                    "name":"data","uid":"73000000-0000-4000-8000-000000000002"}},
+            "status":{"phase":"Bound"}
+        })).unwrap()
+    };
+    let snap = write_fixture(
+        &root,
+        "pvs.db",
+        &etcd_snapshot(&[
+            put(
+                5,
+                "/registry/persistentvolumes/pvc-a",
+                build(
+                    "pvc-a",
+                    "fast-local",
+                    "73000000-0000-4000-8000-000000000001",
+                ),
+            ),
+            put(
+                6,
+                "/registry/persistentvolumes/pvc-b",
+                build(
+                    "pvc-b",
+                    "local-path",
+                    "73000000-0000-4000-8000-000000000003",
+                ),
+            ),
+        ]),
+    );
+    let dd = root.join("dd");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["adopted_pv_records"], json!(["pvc-a", "pvc-b"]));
+    let server = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(dd)))
+        .await
+        .unwrap();
+    let admin = RemoteClient::from_config(
+        RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path()).unwrap(),
+    )
+    .unwrap();
+    let ctx = RequestContext::default();
+    let opts = UpdateOptions::default();
+    let get_opts = GetOptions::default();
+    let get = |name: &'static str| {
+        admin.get_typed::<Kube<PersistentVolume>>(&ctx, NamespaceScope::Cluster, name, &get_opts)
+    };
+    let mut live = get("pvc-a").await.unwrap();
+    live.0
+        .metadata
+        .annotations
+        .as_mut()
+        .unwrap()
+        .insert("example.org/operator".to_owned(), "keep".to_owned());
+    let original = admin.update_typed(&ctx, &live, &opts).await.unwrap();
+    let mut lost = original.clone();
+    lost.0
+        .metadata
+        .annotations
+        .as_mut()
+        .unwrap()
+        .remove(PROVISIONER);
+    let result = admin.update_typed(&ctx, &lost, &opts).await;
+    assert!(
+        matches!(&result, Err(e) if e.is_forbidden()),
+        "adopted UID lost its last classifier: {result:?}"
+    );
+    assert!(
+        admin
+            .update_status(&ctx, &lost, &opts)
+            .await
+            .unwrap_err()
+            .is_forbidden()
+    );
+    let after = get("pvc-a").await.unwrap();
+    assert_eq!(after.0.metadata, original.0.metadata);
+    assert!(matches!(
+        claim_source("pvc-a", &after.0),
+        ClaimSource::Csi(_)
+    ));
+    assert!(!root.join("pvc-a_default_data").exists());
+
+    let mut by_class = get("pvc-b").await.unwrap();
+    let mut incompatible = by_class.clone();
+    incompatible.0.spec.storage_class_name = "unrelated".to_owned();
+    assert!(
+        admin
+            .update_typed(&ctx, &incompatible, &opts)
+            .await
+            .unwrap_err()
+            .is_forbidden()
+    );
+    by_class
+        .0
+        .metadata
+        .annotations
+        .as_mut()
+        .unwrap()
+        .remove(PROVISIONER);
+    let mut only_class = admin.update_typed(&ctx, &by_class, &opts).await.unwrap();
+    only_class.0.spec.storage_class_name.clear();
+    assert!(
+        admin
+            .update_typed(&ctx, &only_class, &opts)
+            .await
+            .unwrap_err()
+            .is_forbidden()
+    );
+    assert_eq!(
+        get("pvc-b").await.unwrap().0.spec.storage_class_name,
+        "local-path"
+    );
+
+    // Same classifier on a native volume, then a new UID under the recorded name.
+    admin
+        .delete_typed::<Kube<PersistentVolume>>(
+            &ctx,
+            NamespaceScope::Cluster,
+            "pvc-a",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    for name in ["other", "pvc-a"] {
+        let mut create = original.clone();
+        create.0.metadata = rk_api_meta::ObjectMeta {
+            name: name.to_owned(),
+            annotations: original.0.metadata.annotations.clone(),
+            ..Default::default()
+        };
+        let mut native = admin
+            .create_typed(&ctx, &create, &CreateOptions::default())
+            .await
+            .unwrap();
+        assert_ne!(native.0.metadata.uid, original.0.metadata.uid);
+        native
+            .0
+            .metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .remove(PROVISIONER);
+        let updated = admin.update_typed(&ctx, &native, &opts).await.unwrap();
+        assert!(matches!(
+            claim_source(name, &updated.0),
+            ClaimSource::HostPath { .. }
+        ));
+    }
+    Box::pin(server.shutdown()).await.unwrap();
+}
