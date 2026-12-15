@@ -1,0 +1,63 @@
+# Branch-only probe (never lands): does `systemctl mask --runtime` block a
+# start of a unit whose file is in /etc/systemd/system?
+name: rk mask probe
+on:
+  push:
+    branches: ["t3/rc17-install-service-mask-probe"]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - run: |
+          set -x
+          systemctl --version | head -1
+          u=rkx.service
+          printf '[Unit]\nDescription=probe\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' | sudo tee /etc/systemd/system/$u
+          sudo systemctl daemon-reload
+          sudo systemctl enable $u || true
+          sudo systemctl start $u; systemctl show -p ActiveState,MainPID,LoadState,UnitFileState $u
+          echo "== A: mask --runtime while running (file in /etc)"
+          sudo systemctl mask --runtime $u; echo "mask rc=$?"
+          ls -l /run/systemd/system/$u || true
+          systemctl show -p ActiveState,MainPID,LoadState,UnitFileState $u
+          sudo systemctl stop $u; echo "stop rc=$?"
+          systemctl show -p ActiveState,MainPID,LoadState,UnitFileState $u
+          sudo systemctl start $u; echo "start-after-runtime-mask rc=$?"
+          systemctl show -p ActiveState,MainPID,LoadState,UnitFileState $u
+          sudo systemctl daemon-reload
+          sudo systemctl start $u; echo "start-after-reload rc=$?"
+          systemctl show -p ActiveState,MainPID,LoadState,UnitFileState $u
+          sudo systemctl stop $u
+          sudo systemctl unmask --runtime $u; echo "unmask rc=$?"
+          ls -l /run/systemd/system/$u || true
+          echo "== B: unit file only in /run? control: unit in /usr/lib"
+          sudo mv /etc/systemd/system/$u /usr/lib/systemd/system/$u
+          sudo systemctl daemon-reload
+          sudo systemctl mask --runtime $u; echo "mask rc=$?"
+          sudo systemctl start $u; echo "start-masked-usrlib rc=$?"
+          sudo systemctl unmask --runtime $u
+          sudo mv /usr/lib/systemd/system/$u /etc/systemd/system/$u
+          sudo systemctl daemon-reload
+          echo "== C: mask link in /run/systemd/system.control"
+          sudo mkdir -p /run/systemd/system.control
+          sudo ln -s /dev/null /run/systemd/system.control/$u
+          sudo systemctl daemon-reload
+          systemctl show -p ActiveState,LoadState,UnitFileState $u
+          sudo systemctl start $u; echo "start-control-mask rc=$?"
+          sudo rm /run/systemd/system.control/$u; sudo systemctl daemon-reload
+          echo "== D: mask --runtime is refused?"
+          sudo systemctl start $u
+          sudo systemctl mask --runtime --now $u; echo "mask-now rc=$?"
+          systemctl show -p ActiveState,LoadState,UnitFileState $u
+          sudo systemctl unmask --runtime $u
+          echo "== E: rename unit file away while running"
+          sudo systemctl start $u
+          sudo mv /etc/systemd/system/$u /root/$u.staged; sudo systemctl daemon-reload
+          systemctl show -p ActiveState,LoadState,MainPID $u
+          sudo systemctl stop $u; echo "stop rc=$?"
+          sudo systemctl start $u; echo "start-after-move rc=$?"
+          systemctl show -p ActiveState,LoadState $u
+          true
