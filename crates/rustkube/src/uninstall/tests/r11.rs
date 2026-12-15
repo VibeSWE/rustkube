@@ -259,3 +259,19 @@ fn failed_del_preserves_retry_inputs_through_a_fresh_scan() {
     assert_eq!(again.len(), 1, "{warnings:?}");
     assert_eq!(std::fs::read(config).unwrap(), b"fixture");
 }
+
+#[test]
+fn r10_7_selected_unit_query_failure_after_stop_blocks_removal() {
+    let name = service::SERVER_UNIT.to_owned();
+    let stops = [Step::StopUnit(name.clone())];
+    let results = [Ok(())];
+    let units = [name];
+    let states = Err("recorded manager query failure after stop".to_owned());
+    let r = quiescent(&stops, &results, &units, &states, &[]);
+    assert!(
+        r.as_ref()
+            .is_err_and(|e| e.contains("recorded manager query failure after stop")
+                && e.contains("nothing was removed")),
+        "R10-7 DEFECT: a failed selected-unit query after stop admitted removal: {r:?}"
+    );
+}
