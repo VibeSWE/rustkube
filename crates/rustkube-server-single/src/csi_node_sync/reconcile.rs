@@ -1099,8 +1099,15 @@ where
         let resync = self.inner.timing.resync;
         let mut backoff = PASS_RETRY_INITIAL.min(resync);
         let mut throttle = Duration::ZERO;
+        // DO-NOT-LAND evidence control: the pass right after a completed
+        // (released) resync sleep is skipped, as if it missed its repair.
+        let mut skip_next = false;
         loop {
-            let out = Box::pin(self.pass_outcome()).await;
+            let out = if std::mem::take(&mut skip_next) {
+                PassOutcome::default()
+            } else {
+                Box::pin(self.pass_outcome()).await
+            };
             let errors = out.errors;
             self.report(&errors, &mut reported);
             if out.exhausted {
@@ -1126,7 +1133,7 @@ where
             };
             let fenced = self.inner.registry.initial_scan_complete();
             tokio::select! {
-                () = sleep(wait) => {}
+                () = sleep(wait) => { skip_next = cfg!(test); }
                 () = self.inner.wake.notified() => {}
                 () = self.inner.registry.wait_initial_scan(), if !fenced => {}
                 ev = events.recv() => {
