@@ -517,9 +517,7 @@ fn filter_rest<E: NodeExtension>(
 pub(crate) fn filter_static_node(cy: &Cycle<'_>, node: &NodeInfo) -> Option<FailReason> {
     // F-326: first and unconditional (no toleration, nomination or
     // `spec.nodeName` bypasses it); unresolvable for preemption.
-    if node.held {
-        return Some(FailReason::NodeLeaseNotRenewed);
-    }
+    // MUTATION (D35): no held-Node filter.
     let pod = cy.pod;
     if !pod.node_name.is_empty() && pod.node_name != node.name {
         return Some(FailReason::NodeNameMismatch);
