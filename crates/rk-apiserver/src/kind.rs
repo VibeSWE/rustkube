@@ -204,6 +204,12 @@ pub trait ApiKind:
     /// update), e.g. legacy `Secret.stringData` folded into `data`.
     fn normalize_stored(&mut self) {}
 
+    /// Whether decoding only protobuf field 1 (`metadata: ObjectMeta`) yields
+    /// the exact same `ObjectMeta` as `decode_from_storage`, `apply_defaults`,
+    /// and `normalize_stored` (false for kinds whose read defaults or
+    /// conversions mutate `metadata.labels` or `metadata.annotations`).
+    const METADATA_ONLY_PROTO_DECODE: bool = true;
+
     /// Metadata view passed to `validate_common_fields` / status-update
     /// metadata checks. Defaults to [`Self::meta`]; `DaemonSet` strips
     /// `deprecated.daemonset.template.generation` to match upstream's internal
@@ -1112,6 +1118,7 @@ api_kind!(ServiceAccount, rk_api_core::ServiceAccountList, SERVICEACCOUNTS {
 });
 
 api_kind!(Namespace, rk_api_core::NamespaceList, NAMESPACES {
+    const METADATA_ONLY_PROTO_DECODE: bool = false;
     defaults!(rk_api_core::defaults::apply_defaults_namespace);
     validators!(
         rk_api_core::validation::validate_namespace,
@@ -2131,6 +2138,7 @@ impl StatusRules {
 }
 
 api_kind!(ReplicationController, rk_api_core::ReplicationControllerList, REPLICATIONCONTROLLERS {
+    const METADATA_ONLY_PROTO_DECODE: bool = false;
     admission_variant!(ReplicationController);
     defaults!(rk_api_core::defaults::apply_defaults_replication_controller);
     validators!(
@@ -2393,6 +2401,8 @@ api_kind!(DaemonSet, rk_api_apps::DaemonSetList, DAEMONSETS {
     fn normalize_stored(&mut self) {
         rk_api_apps::strategy::normalize_stored_daemon_set(self);
     }
+
+    const METADATA_ONLY_PROTO_DECODE: bool = false;
 
     /// `daemonSetStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
@@ -3848,6 +3858,7 @@ fn hpa_v1_spec_eq(new: &HorizontalPodAutoscaler, old: &HorizontalPodAutoscaler) 
 // `autoscaling/v2` object, exactly like upstream runs them on the internal
 // type, and the object is stored as `autoscaling/v2`.
 api_kind!(HorizontalPodAutoscaler, rk_api_autoscaling::HorizontalPodAutoscalerList, HORIZONTALPODAUTOSCALERS {
+    const METADATA_ONLY_PROTO_DECODE: bool = false;
     defaults!(rk_api_autoscaling::defaults::apply_defaults_horizontal_pod_autoscaler);
     fn table(
         items: &[Self],
@@ -3978,6 +3989,8 @@ api_kind!(
             crate::hpa::drop_round_trip_annotations(&mut self.metadata.annotations);
         }
 
+        const METADATA_ONLY_PROTO_DECODE: bool = false;
+
         /// `autoscalerStatusStrategy`: `spec` is reset; metadata stays writable.
         const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 
@@ -4100,6 +4113,7 @@ api_kind!(PriorityClass, rk_api_scheduling::PriorityClassList, PRIORITYCLASSES {
 // ---------------------------------------------------------------------------
 
 api_kind!(Job, rk_api_batch::JobList, JOBS {
+    const METADATA_ONLY_PROTO_DECODE: bool = false;
     defaults!(rk_api_batch::defaults::apply_defaults_job);
     validators!(
         rk_api_batch::validation::validate_job,

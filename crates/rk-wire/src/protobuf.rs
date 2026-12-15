@@ -259,44 +259,6 @@ fn proto_schema<M: Message>() -> Result<Schema, WireError> {
     Ok(schema)
 }
 
-// ===========================================================================
-// Encoding.
-// ===========================================================================
-
-/// Body writer: one field occurrence per scalar / element.
-pub(crate) struct PbWriter<'o> {
-    pub(crate) out: &'o mut Vec<u8>,
-    tag: u32,
-    desc: FieldDesc,
-    err: Option<WireError>,
-}
-
-impl<'o> PbWriter<'o> {
-    pub(crate) fn new(out: &'o mut Vec<u8>) -> Self {
-        Self {
-            out,
-            tag: 0,
-            desc: FieldDesc::new(0, 0, 0, Kind::Msg, rk_api_meta::schema::Shape::Value, 0, 0),
-            err: None,
-        }
-    }
-
-    fn fail(&mut self, e: WireError) {
-        if self.err.is_none() {
-            self.err = Some(e);
-        }
-    }
-
-    pub(crate) fn finish(self) -> Result<(), WireError> {
-        self.err.map_or(Ok(()), Err)
-    }
-
-    /// Targets field `tag` for the next value written through the visitor.
-    pub(crate) fn set_tag(&mut self, tag: u32) {
-        self.tag = tag;
-    }
-}
-
 /// Wire field numbers of a top-level (enveloped) body.
 ///
 /// Every generated message is tagged by its schema, except that
@@ -347,64 +309,95 @@ const _: () = {
     assert!(BodyTags::PartialListV1Beta1.map(BodyTags::PartialListV1Beta1.map(2)) == 2);
 };
 
-/// Writes the gogo `Marshal()` body of `m` (no envelope).
-pub(crate) fn write_body<M: Message>(w: &mut PbWriter<'_>, m: &M) {
-    write_body_tagged(w, m, BodyTags::Schema);
-}
-
-/// [`write_body`] under the `tags` numbering, fields in ascending *wire* tag
-/// order like gogo.
-fn write_body_tagged<M: Message>(w: &mut PbWriter<'_>, m: &M, tags: BodyTags) {
-    let schema = match proto_schema::<M>() {
-        Ok(s) => s,
-        Err(e) => return w.fail(e),
-    };
-    let saved = (w.tag, w.desc);
-    if tags == BodyTags::Schema {
-        for &idx in schema.proto_order {
-            let Some(desc) = schema.fields.get(usize::from(idx)).copied() else {
-                continue;
-            };
-            if desc.tag != 0 {
-                (w.tag, w.desc) = (u32::from(desc.tag), desc);
-                m.visit_field(idx, w);
-            }
-        }
-    } else {
-        // Remapped numbering: select fields by ascending wire tag (tiny
-        // schemas only; no allocation).
-        let mut last = 0_u32;
-        loop {
-            let next = schema
-                .proto_order
-                .iter()
-                .filter_map(|&idx| {
-                    let desc = schema.fields.get(usize::from(idx)).copied()?;
-                    let wire = tags.map(u32::from(desc.tag));
-                    (desc.tag != 0 && wire > last).then_some((wire, idx, desc))
-                })
-                .min_by_key(|&(wire, ..)| wire);
-            let Some((wire, idx, desc)) = next else { break };
-            (w.tag, w.desc) = (wire, desc);
-            m.visit_field(idx, w);
-            last = wire;
-        }
-    }
-    (w.tag, w.desc) = saved;
-}
-
-impl FieldVisitor for PbWriter<'_> {
-    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
-        value.accept(self);
-    }
-}
-
 fn unwrapped(mut desc: FieldDesc) -> FieldDesc {
     desc.flags &= !PROTO_WRAPPED;
     desc
 }
 
-impl ValueVisitor for PbWriter<'_> {
+// ===========================================================================
+// Sizing + backward encoding (zero `copy_within` shifts, single allocation).
+// ===========================================================================
+
+#[inline]
+fn key_len(tag: u32, wire_type: u8) -> usize {
+    varint_len((u64::from(tag) << 3) | u64::from(wire_type))
+}
+
+#[inline]
+fn bytes_field_len(tag: u32, byte_len: usize) -> usize {
+    key_len(tag, WT_LEN) + varint_len(usize_u64(byte_len)) + byte_len
+}
+
+/// Exact-length protobuf sizer: one O(N) pass, zero allocations, zero writes.
+pub(crate) struct PbSizer {
+    len: usize,
+    tag: u32,
+    desc: FieldDesc,
+    err: Option<WireError>,
+}
+
+impl PbSizer {
+    pub(crate) fn new() -> Self {
+        Self {
+            len: 0,
+            tag: 0,
+            desc: FieldDesc::new(0, 0, 0, Kind::Msg, rk_api_meta::schema::Shape::Value, 0, 0),
+            err: None,
+        }
+    }
+
+    fn fail(&mut self, e: WireError) {
+        if self.err.is_none() {
+            self.err = Some(e);
+        }
+    }
+
+    pub(crate) fn set_tag(&mut self, tag: u32) {
+        self.tag = tag;
+    }
+
+    pub(crate) fn add_len(&mut self, n: usize) {
+        self.len += n;
+    }
+
+    pub(crate) fn finish(self) -> Result<usize, WireError> {
+        match self.err {
+            Some(e) => Err(e),
+            None => Ok(self.len),
+        }
+    }
+}
+
+pub(crate) fn size_body_tagged<M: Message>(s: &mut PbSizer, m: &M, tags: BodyTags) {
+    let schema = match proto_schema::<M>() {
+        Ok(sc) => sc,
+        Err(e) => return s.fail(e),
+    };
+    let saved = (s.tag, s.desc);
+    for &idx in schema.proto_order {
+        let Some(desc) = schema.fields.get(usize::from(idx)).copied() else {
+            continue;
+        };
+        if desc.tag != 0 {
+            let wire = if tags == BodyTags::Schema {
+                u32::from(desc.tag)
+            } else {
+                tags.map(u32::from(desc.tag))
+            };
+            (s.tag, s.desc) = (wire, desc);
+            m.visit_field(idx, s);
+        }
+    }
+    (s.tag, s.desc) = saved;
+}
+
+impl FieldVisitor for PbSizer {
+    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
+        value.accept(self);
+    }
+}
+
+impl ValueVisitor for PbSizer {
     fn bool(&mut self, v: bool) {
         self.u64(u64::from(v));
     }
@@ -418,33 +411,30 @@ impl ValueVisitor for PbWriter<'_> {
         self.u64(u64::from(v));
     }
     fn u64(&mut self, v: u64) {
-        put_key(self.out, self.tag, WT_VARINT);
-        put_varint(self.out, v);
+        self.len += key_len(self.tag, WT_VARINT) + varint_len(v);
     }
-    fn f64(&mut self, v: f64) {
-        put_key(self.out, self.tag, WT_I64);
-        self.out.extend_from_slice(&v.to_bits().to_le_bytes());
+    fn f64(&mut self, _v: f64) {
+        self.len += key_len(self.tag, WT_I64) + 8;
     }
     fn str(&mut self, v: &str) {
-        put_bytes(self.out, self.tag, v.as_bytes());
+        self.len += bytes_field_len(self.tag, v.len());
     }
     fn bytes(&mut self, v: &[u8]) {
-        put_bytes(self.out, self.tag, v);
+        self.len += bytes_field_len(self.tag, v.len());
     }
     fn well_known<W: WellKnown>(&mut self, v: &W) {
         let Some(r) = WellKnownRef::of(v) else {
             return self.fail(pb_err("unsupported well-known type"));
         };
-        let codec = r.codec();
-        put_key(self.out, self.tag, WT_LEN);
-        put_varint(self.out, usize_u64(codec.proto_len()));
-        codec.write_proto(self.out);
+        let n = r.codec().proto_len();
+        self.len += bytes_field_len(self.tag, n);
     }
     fn message<M: Message>(&mut self, v: &M) {
-        put_key(self.out, self.tag, WT_LEN);
-        let start = begin_nested(self.out);
-        write_body(self, v);
-        end_nested(self.out, start);
+        let outer = self.len;
+        self.len = 0;
+        size_body_tagged(self, v, BodyTags::Schema);
+        let inner = self.len;
+        self.len = outer + bytes_field_len(self.tag, inner);
     }
     fn option<T: Value + Default>(&mut self, v: Option<&T>) {
         if let Some(v) = v {
@@ -457,50 +447,314 @@ impl ValueVisitor for PbWriter<'_> {
             return;
         }
         let saved = (self.tag, self.desc);
-        put_key(self.out, self.tag, WT_LEN);
-        let start = begin_nested(self.out);
+        let outer = self.len;
+        self.len = 0;
         (self.tag, self.desc) = (1, unwrapped(saved.1));
         v.iter().for_each(|item| item.accept(self));
+        let inner = self.len;
         (self.tag, self.desc) = saved;
-        end_nested(self.out, start);
+        self.len = outer + bytes_field_len(self.tag, inner);
     }
     fn map<T: Value + Default>(&mut self, v: &BTreeMap<String, T>) {
         for (k, item) in v {
-            self.map_entry(k, item);
+            let tag = self.tag;
+            let outer = self.len;
+            self.len = bytes_field_len(1, k.len());
+            self.tag = 2;
+            item.accept(self);
+            let inner = self.len;
+            self.tag = tag;
+            self.len = outer + bytes_field_len(tag, inner);
         }
     }
 }
 
-impl PbWriter<'_> {
-    /// One `{1: key, 2: value}` map entry under the current tag.
-    ///
-    /// Like `k8s.io/api@v0.37.3/core/v1/generated.pb.go:12786`
-    /// (`Secret.Data`), the entry wrapper and its key are *always* written;
-    /// only a nil value (`None`) omits field 2, and an empty `[]byte{}` is
-    /// written as a zero-length field 2. A `Secret` with `"data":
-    /// {"empty": null}` therefore keeps the key `"empty"` across a protobuf
-    /// round trip.
-    fn map_entry<T: Value>(&mut self, k: &str, item: &T) {
+/// Backward body writer: writes directly into a pre-sized slice region
+/// `out[start..end]` from `end` down to `start` in descending field order so
+/// every nested message length is known before its prefix is emitted — zero
+/// `copy_within` shifts and zero extra allocations.
+pub(crate) struct PbBackWriter<'o> {
+    pub(crate) out: &'o mut Vec<u8>,
+    pos: usize,
+    tag: u32,
+    desc: FieldDesc,
+    err: Option<WireError>,
+}
+
+impl<'o> PbBackWriter<'o> {
+    pub(crate) fn new(out: &'o mut Vec<u8>, end: usize) -> Self {
+        Self {
+            out,
+            pos: end,
+            tag: 0,
+            desc: FieldDesc::new(0, 0, 0, Kind::Msg, rk_api_meta::schema::Shape::Value, 0, 0),
+            err: None,
+        }
+    }
+
+    fn fail(&mut self, e: WireError) {
+        if self.err.is_none() {
+            self.err = Some(e);
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<(), WireError> {
+        self.err.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn set_tag(&mut self, tag: u32) {
+        self.tag = tag;
+    }
+
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    pub(crate) fn put_slice_back(&mut self, bytes: &[u8]) {
+        let new_pos = self.pos.saturating_sub(bytes.len());
+        if let Some(dst) = self.out.get_mut(new_pos..self.pos) {
+            dst.copy_from_slice(bytes);
+        }
+        self.pos = new_pos;
+    }
+
+    #[inline]
+    pub(crate) fn put_varint_back(&mut self, mut v: u64) {
+        if v < 0x80 {
+            let b = [low7(v)];
+            self.put_slice_back(&b);
+            return;
+        }
+        let mut buf = [0_u8; 10];
+        let mut n = 0_usize;
+        while v >= 0x80 {
+            if let Some(slot) = buf.get_mut(n) {
+                *slot = low7(v) | 0x80;
+            }
+            n += 1;
+            v >>= 7;
+        }
+        if let Some(slot) = buf.get_mut(n) {
+            *slot = low7(v);
+        }
+        n += 1;
+        if let Some(slice) = buf.get(..n) {
+            self.put_slice_back(slice);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn put_key_back(&mut self, tag: u32, wire_type: u8) {
+        self.put_varint_back((u64::from(tag) << 3) | u64::from(wire_type));
+    }
+
+    #[inline]
+    fn put_bytes_back(&mut self, tag: u32, bytes: &[u8]) {
+        self.put_slice_back(bytes);
+        self.put_varint_back(usize_u64(bytes.len()));
+        self.put_key_back(tag, WT_LEN);
+    }
+
+    fn map_entry_back<T: Value>(&mut self, k: &str, item: &T) {
         let tag = self.tag;
-        put_key(self.out, tag, WT_LEN);
-        let start = begin_nested(self.out);
-        put_bytes(self.out, 1, k.as_bytes());
+        let entry_end = self.pos;
         self.tag = 2;
         item.accept(self);
+        self.put_bytes_back(1, k.as_bytes());
         self.tag = tag;
-        end_nested(self.out, start);
+        let entry_len = entry_end.saturating_sub(self.pos);
+        self.put_varint_back(usize_u64(entry_len));
+        self.put_key_back(tag, WT_LEN);
+    }
+}
+
+pub(crate) fn write_body_back_tagged<M: Message>(w: &mut PbBackWriter<'_>, m: &M, tags: BodyTags) {
+    let schema = match proto_schema::<M>() {
+        Ok(s) => s,
+        Err(e) => return w.fail(e),
+    };
+    let saved = (w.tag, w.desc);
+    if tags == BodyTags::Schema {
+        for &idx in schema.proto_order.iter().rev() {
+            let Some(desc) = schema.fields.get(usize::from(idx)).copied() else {
+                continue;
+            };
+            if desc.tag != 0 {
+                (w.tag, w.desc) = (u32::from(desc.tag), desc);
+                m.visit_field(idx, w);
+            }
+        }
+    } else {
+        let mut limit = u32::MAX;
+        loop {
+            let next = schema
+                .proto_order
+                .iter()
+                .filter_map(|&idx| {
+                    let desc = schema.fields.get(usize::from(idx)).copied()?;
+                    let wire = tags.map(u32::from(desc.tag));
+                    (desc.tag != 0 && wire < limit).then_some((wire, idx, desc))
+                })
+                .max_by_key(|&(wire, ..)| wire);
+            let Some((wire, idx, desc)) = next else { break };
+            (w.tag, w.desc) = (wire, desc);
+            m.visit_field(idx, w);
+            limit = wire;
+        }
+    }
+    (w.tag, w.desc) = saved;
+}
+
+impl FieldVisitor for PbBackWriter<'_> {
+    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
+        value.accept(self);
+    }
+}
+
+impl ValueVisitor for PbBackWriter<'_> {
+    fn bool(&mut self, v: bool) {
+        self.u64(u64::from(v));
+    }
+    fn i32(&mut self, v: i32) {
+        self.i64(i64::from(v));
+    }
+    fn i64(&mut self, v: i64) {
+        self.u64(u64::from_ne_bytes(v.to_ne_bytes()));
+    }
+    fn u32(&mut self, v: u32) {
+        self.u64(u64::from(v));
+    }
+    fn u64(&mut self, v: u64) {
+        self.put_varint_back(v);
+        self.put_key_back(self.tag, WT_VARINT);
+    }
+    fn f64(&mut self, v: f64) {
+        self.put_slice_back(&v.to_bits().to_le_bytes());
+        self.put_key_back(self.tag, WT_I64);
+    }
+    fn str(&mut self, v: &str) {
+        self.put_bytes_back(self.tag, v.as_bytes());
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        self.put_bytes_back(self.tag, v);
+    }
+    fn well_known<W: WellKnown>(&mut self, v: &W) {
+        let Some(r) = WellKnownRef::of(v) else {
+            return self.fail(pb_err("unsupported well-known type"));
+        };
+        let codec = r.codec();
+        let wlen = codec.proto_len();
+        if wlen > 0 {
+            let tail = self.out.len();
+            codec.write_proto(self.out);
+            let written = self.out.len().saturating_sub(tail);
+            let new_pos = self.pos.saturating_sub(written);
+            self.out.copy_within(tail..tail + written, new_pos);
+            self.out.truncate(tail);
+            self.pos = new_pos;
+        }
+        self.put_varint_back(usize_u64(wlen));
+        self.put_key_back(self.tag, WT_LEN);
+    }
+    fn message<M: Message>(&mut self, v: &M) {
+        let msg_end = self.pos;
+        write_body_back_tagged(self, v, BodyTags::Schema);
+        let msg_len = msg_end.saturating_sub(self.pos);
+        self.put_varint_back(usize_u64(msg_len));
+        self.put_key_back(self.tag, WT_LEN);
+    }
+    fn option<T: Value + Default>(&mut self, v: Option<&T>) {
+        if let Some(v) = v {
+            v.accept(self);
+        }
+    }
+    fn list<T: Value + Default>(&mut self, v: &[T]) {
+        if !self.desc.has(PROTO_WRAPPED) {
+            v.iter().rev().for_each(|item| item.accept(self));
+            return;
+        }
+        let saved = (self.tag, self.desc);
+        let list_end = self.pos;
+        (self.tag, self.desc) = (1, unwrapped(saved.1));
+        v.iter().rev().for_each(|item| item.accept(self));
+        (self.tag, self.desc) = saved;
+        let list_len = list_end.saturating_sub(self.pos);
+        self.put_varint_back(usize_u64(list_len));
+        self.put_key_back(self.tag, WT_LEN);
+    }
+    fn map<T: Value + Default>(&mut self, v: &BTreeMap<String, T>) {
+        for (k, item) in v.iter().rev() {
+            self.map_entry_back(k, item);
+        }
+    }
+}
+
+/// Exact encoded byte length of `m`'s gogo protobuf body (no envelope),
+/// as written by [`encode_protobuf_body`].
+pub fn encode_protobuf_body_len<M: Message>(m: &M) -> Result<usize, WireError> {
+    let mut s = PbSizer::new();
+    size_body_tagged(&mut s, m, BodyTags::Schema);
+    s.finish()
+}
+
+/// Exact encoded byte length of `m`'s `k8s\0` protobuf envelope (as written by
+/// [`encode_protobuf`]).
+pub fn encode_protobuf_len<M: Message>(m: &M) -> Result<usize, WireError> {
+    let schema = proto_schema::<M>()?;
+    let mut tm = TypeMetaLen::<M> {
+        tm_len: 0,
+        found: false,
+        tags: BodyTags::Schema,
+        _m: core::marker::PhantomData,
+    };
+    if let Some(idx) = type_meta_field(&schema) {
+        m.visit_field(idx, &mut tm);
+    }
+    let tm_inner = if tm.found { tm.tm_len } else { 4 };
+    let mut s = PbSizer::new();
+    size_body_tagged(&mut s, m, tm.tags);
+    let body_len = s.finish()?;
+    Ok(MAGIC.len() + bytes_field_len(1, tm_inner) + bytes_field_len(2, body_len) + 4)
+}
+
+struct TypeMetaLen<M> {
+    tm_len: usize,
+    found: bool,
+    tags: BodyTags,
+    _m: core::marker::PhantomData<fn(&M)>,
+}
+
+impl<M: Message> FieldVisitor for TypeMetaLen<M> {
+    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
+        if let Some(tm) = (value as &dyn Any).downcast_ref::<TypeMeta>() {
+            self.tm_len =
+                bytes_field_len(1, tm.api_version.len()) + bytes_field_len(2, tm.kind.len());
+            self.found = true;
+            self.tags = BodyTags::of::<M>(&tm.api_version);
+        }
     }
 }
 
 /// gogo `Marshal()` of `m` (no envelope) appended to `out`.
 pub fn encode_protobuf_body<M: Message>(m: &M, out: &mut Vec<u8>) -> Result<(), WireError> {
-    let mut w = PbWriter::new(out);
-    write_body(&mut w, m);
+    let mut s = PbSizer::new();
+    size_body_tagged(&mut s, m, BodyTags::Schema);
+    let body_len = s.finish()?;
+    let start = out.len();
+    let end = start + body_len;
+    out.resize(end, 0);
+    let mut w = PbBackWriter::new(out, end);
+    write_body_back_tagged(&mut w, m, BodyTags::Schema);
     w.finish()
 }
 
-/// Appends `runtime.TypeMeta{apiVersion, kind}`'s body.
-fn write_runtime_type_meta(out: &mut Vec<u8>, api_version: &str, kind: &str) {
+/// Appends `runtime.TypeMeta{apiVersion, kind}`'s body prefixed by its tag and
+/// exact varint length.
+fn write_runtime_type_meta_field(out: &mut Vec<u8>, api_version: &str, kind: &str) {
+    let tm_len = bytes_field_len(1, api_version.len()) + bytes_field_len(2, kind.len());
+    put_key(out, 1, WT_LEN);
+    put_varint(out, usize_u64(tm_len));
     put_bytes(out, 1, api_version.as_bytes());
     put_bytes(out, 2, kind.as_bytes());
 }
@@ -514,7 +768,7 @@ pub(crate) fn type_meta_field(schema: &Schema) -> Option<u8> {
     u8::try_from(idx).ok()
 }
 
-/// Writes the inline `TypeMeta` of an object as `runtime.TypeMeta`.
+/// Writes the inline `TypeMeta` of an object as field 1 (`runtime.TypeMeta`).
 struct TypeMetaOut<'o, M> {
     out: &'o mut Vec<u8>,
     found: bool,
@@ -525,7 +779,7 @@ struct TypeMetaOut<'o, M> {
 impl<M: Message> FieldVisitor for TypeMetaOut<'_, M> {
     fn field<T: Value>(&mut self, _idx: u8, value: &T) {
         if let Some(tm) = (value as &dyn Any).downcast_ref::<TypeMeta>() {
-            write_runtime_type_meta(self.out, &tm.api_version, &tm.kind);
+            write_runtime_type_meta_field(self.out, &tm.api_version, &tm.kind);
             self.found = true;
             self.tags = BodyTags::of::<M>(&tm.api_version);
         }
@@ -540,24 +794,36 @@ impl<M: Message> FieldVisitor for TypeMetaOut<'_, M> {
 /// metadata = 2`, see [`crate::partial::partial_list_tags`]).
 pub fn encode_protobuf<M: Message>(m: &M, out: &mut Vec<u8>) -> Result<(), WireError> {
     let schema = proto_schema::<M>()?;
-    out.extend_from_slice(&MAGIC);
-    put_key(out, 1, WT_LEN);
-    let start = begin_nested(out);
-    let mut tm = TypeMetaOut::<M> {
-        out: &mut *out,
+    let mut tm_probe = TypeMetaLen::<M> {
+        tm_len: 0,
         found: false,
         tags: BodyTags::Schema,
         _m: core::marker::PhantomData,
     };
     if let Some(idx) = type_meta_field(&schema) {
+        m.visit_field(idx, &mut tm_probe);
+    }
+    let tm_inner = if tm_probe.found { tm_probe.tm_len } else { 4 };
+    let tags = tm_probe.tags;
+    let mut s = PbSizer::new();
+    size_body_tagged(&mut s, m, tags);
+    let body_len = s.finish()?;
+    let total = MAGIC.len() + bytes_field_len(1, tm_inner) + bytes_field_len(2, body_len) + 4;
+    out.reserve(total);
+    out.extend_from_slice(&MAGIC);
+    let mut tm = TypeMetaOut::<M> {
+        out: &mut *out,
+        found: false,
+        tags,
+        _m: core::marker::PhantomData,
+    };
+    if let Some(idx) = type_meta_field(&schema) {
         m.visit_field(idx, &mut tm);
     }
-    let (found, tags) = (tm.found, tm.tags);
-    if !found {
-        write_runtime_type_meta(out, "", "");
+    if !tm.found {
+        write_runtime_type_meta_field(out, "", "");
     }
-    end_nested(out, start);
-    write_envelope_raw(m, out, tags)
+    write_envelope_raw_sized(m, out, tags, body_len)
 }
 
 /// Like [`encode_protobuf`] with an explicit `apiVersion` / `kind` (the
@@ -570,44 +836,90 @@ pub fn encode_protobuf_as<M: Message>(
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
     proto_schema::<M>()?;
-    let raw = begin_envelope(out, api_version, kind);
-    let mut w = PbWriter::new(out);
-    write_body_tagged(&mut w, m, BodyTags::of::<M>(api_version));
-    w.finish()?;
-    end_envelope(out, raw);
-    Ok(())
+    let tags = BodyTags::of::<M>(api_version);
+    let mut s = PbSizer::new();
+    size_body_tagged(&mut s, m, tags);
+    let body_len = s.finish()?;
+    let tm_inner = bytes_field_len(1, api_version.len()) + bytes_field_len(2, kind.len());
+    let total = MAGIC.len() + bytes_field_len(1, tm_inner) + bytes_field_len(2, body_len) + 4;
+    out.reserve(total);
+    write_envelope_header(out, api_version, kind, body_len);
+    write_body_and_trailer(m, out, tags, body_len)
 }
 
-/// Writes [`MAGIC`] + `typeMeta` and opens the `raw` field; returns the raw
-/// body start for [`end_envelope`].
-pub(crate) fn begin_envelope(out: &mut Vec<u8>, api_version: &str, kind: &str) -> usize {
+/// Writes [`MAGIC`] + `typeMeta` + field-2 (`raw`) tag and exact length prefix.
+pub(crate) fn write_envelope_header(
+    out: &mut Vec<u8>,
+    api_version: &str,
+    kind: &str,
+    body_len: usize,
+) {
     out.extend_from_slice(&MAGIC);
-    put_key(out, 1, WT_LEN);
-    let start = begin_nested(out);
-    write_runtime_type_meta(out, api_version, kind);
-    end_nested(out, start);
+    write_runtime_type_meta_field(out, api_version, kind);
     put_key(out, 2, WT_LEN);
-    begin_nested(out)
+    put_varint(out, usize_u64(body_len));
 }
 
-/// Closes `raw` and writes the empty `contentEncoding` / `contentType`.
-pub(crate) fn end_envelope(out: &mut Vec<u8>, raw_start: usize) {
-    end_nested(out, raw_start);
+/// Byte size of one length-delimited protobuf field (`tag`, varint `payload_len`,
+/// and `payload_len` payload bytes).
+#[must_use]
+pub fn protobuf_len_field_size(tag: u32, payload_len: usize) -> usize {
+    bytes_field_len(tag, payload_len)
+}
+
+/// Appends the tag + length varint prefix of one length-delimited protobuf field.
+pub fn write_protobuf_len_field_prefix(out: &mut Vec<u8>, tag: u32, payload_len: usize) {
+    put_key(out, tag, WT_LEN);
+    put_varint(out, usize_u64(payload_len));
+}
+
+/// Appends the `k8s\0` + `runtime.Unknown` header (`typeMeta` + field-2 `raw`
+/// length prefix for `body_len` bytes) so callers can stream the body into a
+/// compressor and finish with [`write_protobuf_envelope_trailer`].
+pub fn write_protobuf_envelope_header(
+    out: &mut Vec<u8>,
+    api_version: &str,
+    kind: &str,
+    body_len: usize,
+) {
+    write_envelope_header(out, api_version, kind, body_len);
+}
+
+/// Appends the 4-byte `runtime.Unknown` trailer (`contentEncoding=""`,
+/// `contentType=""`).
+pub fn write_protobuf_envelope_trailer(out: &mut Vec<u8>) {
+    write_envelope_trailer(out);
+}
+
+/// Appends the empty `contentEncoding` / `contentType` envelope trailer.
+pub(crate) fn write_envelope_trailer(out: &mut Vec<u8>) {
     out.extend_from_slice(&[0x1a, 0x00, 0x22, 0x00]);
 }
 
-fn write_envelope_raw<M: Message>(
+fn write_envelope_raw_sized<M: Message>(
     m: &M,
     out: &mut Vec<u8>,
     tags: BodyTags,
+    body_len: usize,
 ) -> Result<(), WireError> {
     put_key(out, 2, WT_LEN);
-    let start = begin_nested(out);
-    let mut w = PbWriter::new(out);
-    write_body_tagged(&mut w, m, tags);
+    put_varint(out, usize_u64(body_len));
+    write_body_and_trailer(m, out, tags, body_len)
+}
+
+fn write_body_and_trailer<M: Message>(
+    m: &M,
+    out: &mut Vec<u8>,
+    tags: BodyTags,
+    body_len: usize,
+) -> Result<(), WireError> {
+    let start = out.len();
+    let end = start + body_len;
+    out.resize(end, 0);
+    let mut w = PbBackWriter::new(out, end);
+    write_body_back_tagged(&mut w, m, tags);
     w.finish()?;
-    end_nested(out, start);
-    out.extend_from_slice(&[0x1a, 0x00, 0x22, 0x00]);
+    write_envelope_trailer(out);
     Ok(())
 }
 
@@ -1187,6 +1499,136 @@ pub fn decode_protobuf<M: Message>(data: &[u8], opts: &DecodeOptions) -> Result<
         m.visit_field_mut(idx, &mut stamp);
     }
     Ok(m)
+}
+
+/// Decodes only the `ObjectMeta` field (protobuf tag `meta_tag`, typically `1`)
+/// from a `k8s\0` protobuf envelope, skipping `spec`, `status`, `data`, and
+/// every other top-level field without decoding or allocating them.
+///
+/// Used by `PartialObjectMetadataList` projections so listing metadata over
+/// large objects (`ConfigMap`, `Secret`, `Pod`) avoids allocating payload fields.
+pub fn decode_protobuf_metadata_tag(
+    data: &[u8],
+    meta_tag: u32,
+    opts: &DecodeOptions,
+) -> Result<rk_api_meta::ObjectMeta, WireError> {
+    if data.len() > opts.max_len {
+        return Err(err_limit(
+            WireErrorKind::TooLarge,
+            "protobuf body too large",
+            opts.max_len,
+            data.len(),
+        ));
+    }
+    let u = parse_unknown(data)?;
+    if !u.content_encoding.is_empty() {
+        return Err(pb_err("unsupported contentEncoding in protobuf envelope"));
+    }
+    let mut meta = rk_api_meta::ObjectMeta::default();
+    let mut r = PbReader::new(opts);
+    let mut i = 0_usize;
+    while i < u.raw.len() && r.ok() {
+        match next_field(u.raw, &mut i) {
+            Ok((tag, WireVal::Bytes(b))) if tag == meta_tag => {
+                if r.charge(0) {
+                    read_body(&mut r, b, &mut meta);
+                }
+            }
+            Ok((tag, _)) if tag == meta_tag => {
+                r.fail(pb_err("wrong wire type for metadata field"));
+            }
+            Ok(_) => {}
+            Err(what) => r.fail(pb_err(what)),
+        }
+    }
+    r.finish()?;
+    Ok(meta)
+}
+
+/// Decodes only the `metadata: ObjectMeta` field of `M` from a `k8s\0` protobuf
+/// envelope, validating the envelope GVK against `M` and skipping all other
+/// fields (`spec`, `status`, `data`) without decoding or allocating them.
+pub fn decode_protobuf_metadata<M: Message>(
+    data: &[u8],
+    opts: &DecodeOptions,
+) -> Result<rk_api_meta::ObjectMeta, WireError> {
+    if data.len() > opts.max_len {
+        return Err(err_limit(
+            WireErrorKind::TooLarge,
+            "protobuf body too large",
+            opts.max_len,
+            data.len(),
+        ));
+    }
+    let schema = proto_schema::<M>()?;
+    let meta_idx = crate::partial::object_meta_field::<M>()?;
+    let meta_tag = schema
+        .fields
+        .get(usize::from(meta_idx))
+        .map_or(1_u32, |f| u32::from(f.tag));
+    let u = parse_unknown(data)?;
+    let _stamp = resolve_envelope_gvk(&u, M::GVK, schema.name)?;
+    let mut meta = rk_api_meta::ObjectMeta::default();
+    let mut r = PbReader::new(opts);
+    let mut i = 0_usize;
+    while i < u.raw.len() && r.ok() {
+        match next_field(u.raw, &mut i) {
+            Ok((tag, WireVal::Bytes(b))) if tag == meta_tag => {
+                if r.charge(0) {
+                    read_body(&mut r, b, &mut meta);
+                }
+            }
+            Ok((tag, _)) if tag == meta_tag => {
+                r.fail(pb_err("wrong wire type for metadata field"));
+            }
+            Ok(_) => {}
+            Err(what) => r.fail(pb_err(what)),
+        }
+    }
+    r.finish()?;
+    Ok(meta)
+}
+
+/// Zero-allocation extraction of a nested string field along `tag_path` inside
+/// a `k8s\0` protobuf envelope (e.g. `&[2, 10]` for `Pod.spec.nodeName`).
+///
+/// Follows protobuf merge semantics (later occurrences override earlier ones),
+/// returns `Ok(None)` if the path or field is absent, and never allocates.
+pub fn extract_protobuf_nested_str<'a>(
+    data: &'a [u8],
+    tag_path: &[u32],
+) -> Result<Option<&'a str>, WireError> {
+    let Some((&first, rest)) = tag_path.split_first() else {
+        return Ok(None);
+    };
+    let u = parse_unknown(data)?;
+    extract_nested_str_body(u.raw, first, rest)
+}
+
+fn extract_nested_str_body<'a>(
+    body: &'a [u8],
+    target: u32,
+    rest: &[u32],
+) -> Result<Option<&'a str>, WireError> {
+    let mut found: Option<&'a str> = None;
+    let mut i = 0_usize;
+    while i < body.len() {
+        let (tag, val) = next_field(body, &mut i).map_err(pb_err)?;
+        if tag != target {
+            continue;
+        }
+        let WireVal::Bytes(b) = val else {
+            return Err(pb_err("wrong wire type along protobuf path"));
+        };
+        if let Some((&next, tail)) = rest.split_first() {
+            if let Some(s) = extract_nested_str_body(b, next, tail)? {
+                found = Some(s);
+            }
+        } else {
+            found = Some(utf8(b)?);
+        }
+    }
+    Ok(found)
 }
 
 pub use rk_api_meta::schema::Gvk;

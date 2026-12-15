@@ -83,10 +83,13 @@ pub(crate) fn doc_value(doc: &DynDoc) -> ApiResult<Value> {
     Ok(value_ref_to_json(doc.root_ref()))
 }
 
-/// `obj` as a [`DynDoc`].
+/// `obj` as a [`DynDoc`] (serializing through a reusable thread-local buffer).
 pub(crate) fn value_doc(obj: &Value) -> ApiResult<DynDoc> {
-    let bytes = serde_json::to_vec(obj).map_err(|e| internal("failed to encode object", e))?;
-    parse_doc_with_scratch(&bytes).map_err(|e| internal("failed to parse object", e))
+    crate::rest::with_stage_buf(|buf| {
+        serde_json::to_writer(&mut *buf, obj)
+            .map_err(|e| internal("failed to encode object", e))?;
+        parse_doc_with_scratch(buf).map_err(|e| internal("failed to parse object", e))
+    })
 }
 
 /// Decodes a request body of version `ver`: strict / warn unknown-field

@@ -80,6 +80,40 @@ pub struct WatchParams {
     pub allow_bookmarks: bool,
 }
 
+/// Raw MVCC metadata carried from a pre-decode watch event so `ErasedWatch` can
+/// probe and populate `WatchFrameCache` using `(resource, key, entry_mod_rev,
+/// event_rev, service_ip_mode)` before decoding `KvEntry`.
+#[derive(Clone, Debug)]
+pub(crate) struct RawWatchMeta {
+    pub(crate) key: Bytes,
+    pub(crate) entry_mod_rev: u64,
+    pub(crate) event_rev: u64,
+    pub(crate) service_ip_mode: u8,
+}
+
+/// Outcome of polling [`KindWatch`] with an optional pre-decode frame cache
+/// probe.
+pub(crate) enum PolledWatch<K> {
+    /// Pre-serialized frame hit in `WatchFrameCache` (object decode skipped).
+    Cached(crate::rest::WatchOut),
+    /// Normal decoded item plus optional [`RawWatchMeta`] for populating the
+    /// pre-decode cache entry.
+    Item(WatchItem<K>, Option<RawWatchMeta>),
+}
+
+#[inline]
+fn service_ip_mode_byte<K: ApiKind>(families: crate::alloc::ClusterIpFamilies) -> u8 {
+    if K::DEF.id != crate::registry::ResourceId::Services {
+        return 0;
+    }
+    match families {
+        crate::alloc::ClusterIpFamilies::SingleV4 => 1,
+        crate::alloc::ClusterIpFamilies::SingleV6 => 2,
+        crate::alloc::ClusterIpFamilies::DualV4V6 => 3,
+        crate::alloc::ClusterIpFamilies::DualV6V4 => 4,
+    }
+}
+
 /// One typed watch event.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WatchItem<K> {
@@ -1253,12 +1287,30 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
 
     /// Polls the next event; `Ready(None)` once the watch has terminated.
     pub fn poll_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchItem<K>>> {
+        match self.poll_item_with_probe(cx, |_, _| None) {
+            Poll::Pending | Poll::Ready(Some(PolledWatch::Cached(_))) => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(PolledWatch::Item(item, _))) => Poll::Ready(Some(item)),
+        }
+    }
+
+    /// Polls the next event, running `probe` on `sel.is_everything()` events
+    /// BEFORE calling `decode_stored::<K>` so `(N-1)/N` concurrent watchers
+    /// skip protobuf decoding entirely on a `WatchFrameCache` hit.
+    pub(crate) fn poll_item_with_probe<F>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut probe: F,
+    ) -> Poll<Option<PolledWatch<K>>>
+    where
+        F: FnMut(rk_wire::EventType, &RawWatchMeta) -> Option<crate::rest::WatchOut>,
+    {
         loop {
             if let Some(e) = self.pending_error.take() {
                 self.cursor = None;
                 self.dual = None;
                 self.wait_fresh = None;
-                return Poll::Ready(Some(WatchItem::Error(e)));
+                return Poll::Ready(Some(PolledWatch::Item(WatchItem::Error(e), None)));
             }
             if let Some(wait) = self.wait_fresh.as_mut() {
                 match wait.poll(cx) {
@@ -1292,8 +1344,8 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                         self.dual = None;
                     }
                     Poll::Ready(Ok(step)) => {
-                        if let Some(item) = self.map_dual_step(step) {
-                            return Poll::Ready(Some(item));
+                        if let Some(polled) = self.map_dual_step(step, &mut probe) {
+                            return Poll::Ready(Some(polled));
                         }
                     }
                 }
@@ -1316,15 +1368,18 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 Poll::Ready(Err(e)) => self.pending_error = Some(error_status(&e)),
                 Poll::Ready(Ok(ev)) => {
                     let more = cursor.rev_has_more();
-                    if let Some(item) = self.map_event(ev, more) {
-                        return Poll::Ready(Some(item));
+                    if let Some(polled) = self.map_event(ev, more, &mut probe) {
+                        return Poll::Ready(Some(polled));
                     }
                 }
             }
         }
     }
 
-    fn map_dual_step(&mut self, step: DualStep) -> Option<WatchItem<K>> {
+    fn map_dual_step<F>(&mut self, step: DualStep, probe: &mut F) -> Option<PolledWatch<K>>
+    where
+        F: FnMut(rk_wire::EventType, &RawWatchMeta) -> Option<crate::rest::WatchOut>,
+    {
         match step {
             DualStep::Bookmark {
                 rev,
@@ -1342,10 +1397,13 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 if self.initial_done {
                     self.last_rev = self.last_rev.max(rev);
                 }
-                show.then_some(WatchItem::Bookmark {
-                    rev,
-                    initial_events_end,
-                })
+                show.then_some(PolledWatch::Item(
+                    WatchItem::Bookmark {
+                        rev,
+                        initial_events_end,
+                    },
+                    None,
+                ))
             }
             // Progress through a live revision only advances at its
             // `Progress` step, once every transition of it was emitted.
@@ -1354,7 +1412,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                     return None;
                 }
                 self.rev_open = self.initial_done;
-                self.transition(prev.as_ref(), cur.as_ref(), rev)
+                self.transition(prev.as_ref(), cur.as_ref(), rev, probe)
             }
             DualStep::Progress(rev) => {
                 self.rev_open = false;
@@ -1397,7 +1455,10 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         }
     }
 
-    fn map_event(&mut self, ev: WatchEvent, more: bool) -> Option<WatchItem<K>> {
+    fn map_event<F>(&mut self, ev: WatchEvent, more: bool, probe: &mut F) -> Option<PolledWatch<K>>
+    where
+        F: FnMut(rk_wire::EventType, &RawWatchMeta) -> Option<crate::rest::WatchOut>,
+    {
         let rev = ev.rev();
         if let WatchEvent::Bookmark {
             rev,
@@ -1417,10 +1478,13 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             if self.initial_done {
                 self.last_rev = self.last_rev.max(rev);
             }
-            return show.then_some(WatchItem::Bookmark {
-                rev,
-                initial_events_end,
-            });
+            return show.then_some(PolledWatch::Item(
+                WatchItem::Bookmark {
+                    rev,
+                    initial_events_end,
+                },
+                None,
+            ));
         }
         if self.initial_done && rev <= self.min_rev {
             self.rev_open = more;
@@ -1431,9 +1495,11 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         }
         let item = match ev {
             WatchEvent::Bookmark { .. } => return None,
-            WatchEvent::Added { entry } => self.transition(None, Some(&entry), rev),
-            WatchEvent::Modified { entry, prev } => self.transition(Some(&prev), Some(&entry), rev),
-            WatchEvent::Deleted { prev, rev } => self.transition(Some(&prev), None, rev),
+            WatchEvent::Added { entry } => self.transition(None, Some(&entry), rev, probe),
+            WatchEvent::Modified { entry, prev } => {
+                self.transition(Some(&prev), Some(&entry), rev, probe)
+            }
+            WatchEvent::Deleted { prev, rev } => self.transition(Some(&prev), None, rev, probe),
         };
         // Every consumed (delivered or filtered) event advances progress only
         // once its whole atomic revision has been consumed (`!more`, honouring
@@ -1449,39 +1515,99 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         item
     }
 
-    fn transition(
+    fn transition<F>(
         &mut self,
         prev: Option<&KvEntry>,
         cur: Option<&KvEntry>,
         rev: Revision,
-    ) -> Option<WatchItem<K>> {
+        probe: &mut F,
+    ) -> Option<PolledWatch<K>>
+    where
+        F: FnMut(rk_wire::EventType, &RawWatchMeta) -> Option<crate::rest::WatchOut>,
+    {
         let everything = self.sel.is_everything();
-        let cur_obj = match cur {
+        if everything {
+            let (ev_ty, entry) = match (prev, cur) {
+                (Some(_), Some(c)) => (rk_wire::EventType::Modified, c),
+                (None, Some(c)) => (rk_wire::EventType::Added, c),
+                (Some(p), None) => (rk_wire::EventType::Deleted, p),
+                (None, None) => return None,
+            };
+            let rm = RawWatchMeta {
+                key: entry.key.clone(),
+                entry_mod_rev: entry.mod_rev.get(),
+                event_rev: rev.get(),
+                service_ip_mode: service_ip_mode_byte::<K>(self.service_ip_families),
+            };
+            if let Some(hit) = probe(ev_ty, &rm) {
+                return Some(PolledWatch::Cached(hit));
+            }
+            return match self.decode_at(entry, rev) {
+                Ok(o) => {
+                    let item = match ev_ty {
+                        rk_wire::EventType::Added => WatchItem::Added(o),
+                        rk_wire::EventType::Modified => WatchItem::Modified(o),
+                        rk_wire::EventType::Deleted => WatchItem::Deleted(o),
+                        _ => return None,
+                    };
+                    Some(PolledWatch::Item(item, Some(rm)))
+                }
+                Err(item) => Some(PolledWatch::Item(item, None)),
+            };
+        }
+        let (prev_may_match, cur_may_match) = if K::DEF.id == crate::registry::ResourceId::Pods {
+            if let crate::selector::ExactField::Exact(want) = self.sel.fields.exact_node_name() {
+                let pm = prev.is_some_and(|e| {
+                    crate::pipeline::extract_pod_node_name(&e.value).is_none_or(|n| n == want)
+                });
+                let cm = cur.is_some_and(|e| {
+                    crate::pipeline::extract_pod_node_name(&e.value).is_none_or(|n| n == want)
+                });
+                if !pm && !cm {
+                    return None;
+                }
+                (pm, cm)
+            } else {
+                (prev.is_some(), cur.is_some())
+            }
+        } else {
+            (prev.is_some(), cur.is_some())
+        };
+        let cur_obj = match cur.filter(|_| cur_may_match) {
             Some(e) => match self.decode_at(e, rev) {
                 Ok(o) => Some(o),
-                Err(item) => return Some(item),
+                Err(item) => return Some(PolledWatch::Item(item, None)),
             },
             None => None,
         };
-        let cur_match = cur_obj.as_ref().map(|o| everything || self.sel.matches(o));
-        // The previous state only matters when it can change the event kind.
-        let need_prev = cur.is_none() || (!everything && prev.is_some());
+        let cur_match = if cur.is_some() {
+            Some(cur_obj.as_ref().is_some_and(|o| self.sel.matches(o)))
+        } else {
+            None
+        };
+        let need_prev = prev_may_match && (cur.is_none() || prev.is_some());
         let prev_obj = match prev.filter(|_| need_prev) {
             Some(e) => match self.decode_at(e, rev) {
                 Ok(o) => Some(o),
-                Err(item) => return Some(item),
+                Err(item) => return Some(PolledWatch::Item(item, None)),
             },
             None => None,
         };
-        let prev_match = if everything {
-            prev.map(|_| true)
+        let prev_match = if prev.is_some() {
+            Some(prev_obj.as_ref().is_some_and(|o| self.sel.matches(o)))
         } else {
-            prev_obj.as_ref().map(|o| self.sel.matches(o))
+            None
         };
         match (prev_match, cur_match) {
-            (Some(true), Some(true)) => cur_obj.map(WatchItem::Modified),
-            (None | Some(false), Some(true)) => cur_obj.map(WatchItem::Added),
-            (Some(true), None | Some(false)) => prev_obj.map(WatchItem::Deleted),
+            (Some(true), Some(true)) => {
+                cur_obj.map(|o| PolledWatch::Item(WatchItem::Modified(o), None))
+            }
+            (None | Some(false), Some(true)) => {
+                cur_obj.map(|o| PolledWatch::Item(WatchItem::Added(o), None))
+            }
+            (Some(true), None | Some(false)) => {
+                prev_obj.map(|o| PolledWatch::Item(WatchItem::Deleted(o), None))
+            }
             _ => None,
         }
     }
@@ -1520,6 +1646,7 @@ impl<S: KvStore> ApiPipeline<S> {
 
     /// WATCH with an optional linearizable `read_index()` revision obtained
     /// when `resourceVersion` is unset (see [`watch_needs_read_index`]).
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn watch_with_min_rev<K: ApiKind>(
         &self,
         ns: &str,
@@ -1528,9 +1655,45 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<KindWatch<K, S::Watch>> {
         crate::pipeline::check_cluster_scope::<K>(ns)?;
         let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
-        let prefix = K::DEF.collection_prefix(ns);
+        let mut eff_ns: Option<&str> = if !K::DEF.namespaced {
+            Some("")
+        } else if !ns.is_empty() {
+            Some(ns)
+        } else if let crate::selector::ExactField::Exact(sel_ns) = sel.fields.exact_namespace() {
+            if !sel_ns.is_empty() && !sel_ns.contains('/') && !ApiError::has_dot_segment(sel_ns) {
+                Some(sel_ns)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut prefix = K::DEF.collection_prefix(ns);
+        let mut legacy_prefix = K::DEF.legacy_collection_prefix(ns);
+        if K::DEF.namespaced && ns.is_empty() {
+            if let Some(sel_ns) = eff_ns {
+                let narrow = K::DEF.collection_prefix(sel_ns);
+                if ApiError::validate_storage_key(&narrow).is_ok() {
+                    prefix = narrow;
+                    legacy_prefix = K::DEF.legacy_collection_prefix(sel_ns);
+                } else {
+                    eff_ns = None;
+                }
+            }
+        }
+        if legacy_prefix.is_none() {
+            if let (Some(ens), crate::selector::ExactField::Exact(name)) =
+                (eff_ns, sel.fields.exact_name())
+            {
+                if !name.is_empty() && !name.contains('/') && !ApiError::has_dot_segment(name) {
+                    let key = K::DEF.key(ens, name);
+                    if ApiError::validate_storage_key(&key).is_ok() {
+                        prefix = key;
+                    }
+                }
+            }
+        }
         let parsed_rv = parse_rv(p.resource_version.as_str())?;
-        let legacy_prefix = K::DEF.legacy_collection_prefix(ns);
 
         let service_ip_families = self.service_alloc.ip_families();
         let (use_watchlist, hide_end, requested) = match (p.send_initial_events, parsed_rv) {

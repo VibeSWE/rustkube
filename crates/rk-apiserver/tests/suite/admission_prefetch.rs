@@ -223,7 +223,8 @@ fn pod_writes_prefetch_only_what_their_admission_reads() {
     assert_eq!(c, 200, "{b}");
     assert!(reads.is_empty(), "label update read {reads:?}");
 
-    // Resize: LimitRanger still runs (and rejects cpu over the max) ...
+    // Resize: LimitRanger still runs (serving from watch-backed LimitRange cache
+    // with zero redundant storage scan) and rejects cpu over the max ...
     let over = json!({"spec": {"containers": [{"name": "c", "image": "busybox:1",
         "resources": {"limits": {"cpu": "900m", "memory": "128Mi"},
                       "requests": {"cpu": "100m", "memory": "64Mi"}}}]}});
@@ -234,6 +235,27 @@ fn pod_writes_prefetch_only_what_their_admission_reads() {
             .as_str()
             .unwrap_or_default()
             .contains("maximum cpu usage per Container is 500m"),
+        "{b}"
+    );
+    assert!(!reads_any(&reads, "/limitranges/ns/"), "{reads:?}");
+    assert!(!reads_any(&reads, "/priorityclasses/"), "{reads:?}");
+    assert!(!reads_any(&reads, "/serviceaccounts/"), "{reads:?}");
+    // Updating the namespace's LimitRange invalidates its watch-backed entry so
+    // the next resize re-reads `/limitranges/ns/` and enforces the new max.
+    let (c, b) = req(
+        &a,
+        Method::Patch,
+        "/api/v1/namespaces/ns/limitranges/lr",
+        &json!({"spec": {"limits": [{"type": "Container", "max": {"cpu": "600m"}}]}}),
+    );
+    assert_eq!(c, 200, "{b}");
+    let (c, b, reads) = recorded(&a, Method::Patch, &format!("{PODS}/p/resize"), &over);
+    assert_eq!(c, 403, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("maximum cpu usage per Container is 600m"),
         "{b}"
     );
     assert!(reads_any(&reads, "/limitranges/ns/"), "{reads:?}");

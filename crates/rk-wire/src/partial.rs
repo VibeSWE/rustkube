@@ -23,7 +23,7 @@ use crate::error::{WireError, WireErrorKind, err};
 use crate::json::{JsonWriter, no_schema, write_key};
 use crate::media::MetaVersion;
 use crate::protobuf::{
-    PbWriter, WT_LEN, begin_envelope, begin_nested, end_envelope, end_nested, put_key,
+    PbBackWriter, PbSizer, WT_LEN, write_envelope_header, write_envelope_trailer,
 };
 
 /// `kind` of a single projection.
@@ -288,12 +288,19 @@ pub fn encode_partial_protobuf<M: Message>(
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
     let idx = object_meta_field::<M>()?;
-    let raw = begin_envelope(out, version.api_version(), PARTIAL_KIND);
-    let mut w = PbWriter::new(out);
+    let mut s = PbSizer::new();
+    s.set_tag(1);
+    obj.visit_field(idx, &mut s);
+    let body_len = s.finish()?;
+    write_envelope_header(out, version.api_version(), PARTIAL_KIND, body_len);
+    let start = out.len();
+    let end = start + body_len;
+    out.resize(end, 0);
+    let mut w = PbBackWriter::new(out, end);
     w.set_tag(1);
     obj.visit_field(idx, &mut w);
     w.finish()?;
-    end_envelope(out, raw);
+    write_envelope_trailer(out);
     Ok(())
 }
 
@@ -312,31 +319,38 @@ pub const fn partial_list_tags(version: MetaVersion) -> (u32, u32) {
     }
 }
 
-/// Streams list items as `items` (tag `tag`) partial bodies.
-struct ItemsProto<'w, 'o> {
-    w: &'w mut PbWriter<'o>,
+/// Sizes list items as `items` (tag `tag`) partial bodies.
+struct ItemsProtoSizer<'s> {
+    s: &'s mut PbSizer,
     tag: u32,
     err: Option<WireError>,
 }
 
-impl FieldVisitor for ItemsProto<'_, '_> {
+impl FieldVisitor for ItemsProtoSizer<'_> {
     fn field<T: Value>(&mut self, _idx: u8, value: &T) {
         value.accept(self);
     }
 }
 
-impl ValueVisitor for ItemsProto<'_, '_> {
+impl ValueVisitor for ItemsProtoSizer<'_> {
     ignore_scalars!();
     fn message<M: Message>(&mut self, v: &M) {
         let idx = match object_meta_field::<M>() {
             Ok(idx) => idx,
             Err(e) => return self.err = Some(e),
         };
-        put_key(self.w.out, self.tag, WT_LEN);
-        let start = begin_nested(self.w.out);
-        self.w.set_tag(1);
-        v.visit_field(idx, self.w);
-        end_nested(self.w.out, start);
+        let mut inner = PbSizer::new();
+        inner.set_tag(1);
+        v.visit_field(idx, &mut inner);
+        match inner.finish() {
+            Ok(n) => {
+                let klen =
+                    crate::protobuf::varint_len((u64::from(self.tag) << 3) | u64::from(WT_LEN));
+                let vlen = crate::protobuf::varint_len(u64::try_from(n).unwrap_or(u64::MAX));
+                self.s.add_len(klen + vlen + n);
+            }
+            Err(e) => self.err = Some(e),
+        }
     }
     fn option<T: Value + Default>(&mut self, v: Option<&T>) {
         if let Some(v) = v {
@@ -345,6 +359,44 @@ impl ValueVisitor for ItemsProto<'_, '_> {
     }
     fn list<T: Value + Default>(&mut self, v: &[T]) {
         v.iter().for_each(|item| item.accept(self));
+    }
+}
+
+/// Streams list items backwards as `items` (tag `tag`) partial bodies.
+struct ItemsProtoBack<'w, 'o> {
+    w: &'w mut PbBackWriter<'o>,
+    tag: u32,
+    err: Option<WireError>,
+}
+
+impl FieldVisitor for ItemsProtoBack<'_, '_> {
+    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
+        value.accept(self);
+    }
+}
+
+impl ValueVisitor for ItemsProtoBack<'_, '_> {
+    ignore_scalars!();
+    fn message<M: Message>(&mut self, v: &M) {
+        let idx = match object_meta_field::<M>() {
+            Ok(idx) => idx,
+            Err(e) => return self.err = Some(e),
+        };
+        let item_end = self.w.pos();
+        self.w.set_tag(1);
+        v.visit_field(idx, self.w);
+        let item_len = item_end.saturating_sub(self.w.pos());
+        self.w
+            .put_varint_back(u64::try_from(item_len).unwrap_or(u64::MAX));
+        self.w.put_key_back(self.tag, WT_LEN);
+    }
+    fn option<T: Value + Default>(&mut self, v: Option<&T>) {
+        if let Some(v) = v {
+            v.accept(self);
+        }
+    }
+    fn list<T: Value + Default>(&mut self, v: &[T]) {
+        v.iter().rev().for_each(|item| item.accept(self));
     }
 }
 
@@ -357,13 +409,32 @@ pub fn encode_partial_list_protobuf<L: Message>(
     let meta_idx = field_of::<L>("metadata", Some(ListMeta::MSG), "ListMeta")?;
     let items_idx = field_of::<L>("items", None, "items")?;
     let (meta_tag, items_tag) = partial_list_tags(version);
-    let raw = begin_envelope(out, version.api_version(), PARTIAL_LIST_KIND);
-    let mut w = PbWriter::new(out);
-    if meta_tag < items_tag {
+
+    let mut s = PbSizer::new();
+    s.set_tag(meta_tag);
+    list.visit_field(meta_idx, &mut s);
+    let mut items_s = ItemsProtoSizer {
+        s: &mut s,
+        tag: items_tag,
+        err: None,
+    };
+    list.visit_field(items_idx, &mut items_s);
+    if let Some(e) = items_s.err {
+        return Err(e);
+    }
+    let body_len = s.finish()?;
+
+    write_envelope_header(out, version.api_version(), PARTIAL_LIST_KIND, body_len);
+    let start = out.len();
+    let end = start + body_len;
+    out.resize(end, 0);
+    let mut w = PbBackWriter::new(out, end);
+    // Write fields in descending tag order (exact reverse of gogo ascending order).
+    if meta_tag > items_tag {
         w.set_tag(meta_tag);
         list.visit_field(meta_idx, &mut w);
     }
-    let mut items = ItemsProto {
+    let mut items = ItemsProtoBack {
         w: &mut w,
         tag: items_tag,
         err: None,
@@ -372,12 +443,12 @@ pub fn encode_partial_list_protobuf<L: Message>(
     if let Some(e) = items.err {
         return Err(e);
     }
-    if meta_tag > items_tag {
+    if meta_tag < items_tag {
         w.set_tag(meta_tag);
         list.visit_field(meta_idx, &mut w);
     }
     w.finish()?;
-    end_envelope(out, raw);
+    write_envelope_trailer(out);
     Ok(())
 }
 

@@ -873,9 +873,11 @@ impl<S: KvStore> ApiPipeline<S> {
         if run_policies {
             Box::pin(self.validate_policies(set, inp, ns.object, versions, audit)).await?;
         }
-        if !run_webhooks {
+        if !run_webhooks || set.validating_webhooks.is_empty() {
             return Ok(());
         }
+        // Prepare matching webhook calls in deterministic configuration order.
+        let mut pending: Vec<(&CompiledWebhook, Value)> = Vec::new();
         for w in &set.validating_webhooks {
             let Some(version) = Self::webhook_version(w, inp)? else {
                 continue;
@@ -896,7 +898,79 @@ impl<S: KvStore> ApiPipeline<S> {
                 continue;
             }
             w.check_dry_run(req).map_err(|e| rejected(&e))?;
-            let Some(resp) = self.call_admission_webhook(w, request).await? else {
+            pending.push((w, request));
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // Fast path: 1 matching webhook runs directly inline with zero boxing.
+        if pending.len() == 1 {
+            if let Some((w, request)) = pending.pop() {
+                if let Some(resp) = self.call_admission_webhook(w, request).await? {
+                    push_warnings(w.warnings(&resp));
+                    audit.0.extend(w.audit_annotations(&resp));
+                    if !resp.allowed {
+                        return Err(rejected(&w.denial(&resp)));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // Execute multiple validating webhooks concurrently (bounded fan-out)
+        // and apply warnings, audit annotations, and denials in deterministic
+        // webhook configuration order (upstream `validating/dispatcher.go`).
+        const MAX_CONCURRENT_VALIDATING_WEBHOOKS: usize = 16;
+        type ValidatingFuture<'a> = core::pin::Pin<
+            Box<dyn core::future::Future<Output = ApiResult<Option<ReviewResponse>>> + Send + 'a>,
+        >;
+        let webhooks: Vec<&CompiledWebhook> = pending.iter().map(|(w, _)| *w).collect();
+        let mut futs: Vec<ValidatingFuture<'_>> = pending
+            .into_iter()
+            .map(|(w, request)| Box::pin(self.call_admission_webhook(w, request)) as _)
+            .collect();
+        let total = futs.len();
+        let mut results: Vec<Option<ApiResult<Option<ReviewResponse>>>> =
+            (0..total).map(|_| None).collect();
+        let mut next_launch = 0_usize;
+        let mut active: Vec<usize> =
+            Vec::with_capacity(total.min(MAX_CONCURRENT_VALIDATING_WEBHOOKS));
+        core::future::poll_fn(|cx| {
+            while active.len() < MAX_CONCURRENT_VALIDATING_WEBHOOKS && next_launch < total {
+                active.push(next_launch);
+                next_launch += 1;
+            }
+            let mut i = 0_usize;
+            while i < active.len() {
+                let idx = active[i];
+                if let Some(fut) = futs.get_mut(idx) {
+                    if let core::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
+                        if let Some(slot) = results.get_mut(idx) {
+                            *slot = Some(res);
+                        }
+                        let _ = active.swap_remove(i);
+                        while active.len() < MAX_CONCURRENT_VALIDATING_WEBHOOKS
+                            && next_launch < total
+                        {
+                            active.push(next_launch);
+                            next_launch += 1;
+                        }
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if active.is_empty() && next_launch >= total {
+                core::task::Poll::Ready(())
+            } else {
+                core::task::Poll::Pending
+            }
+        })
+        .await;
+        for (w, res) in webhooks.into_iter().zip(results) {
+            let Some(res) = res else {
+                continue;
+            };
+            let Some(resp) = res? else {
                 continue;
             };
             push_warnings(w.warnings(&resp));
