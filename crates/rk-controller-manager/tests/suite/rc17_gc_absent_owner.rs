@@ -17,6 +17,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rk_api_core::ConfigMap;
 use rk_api_meta::{ObjectMeta, OwnerReference, Time};
@@ -24,7 +25,7 @@ use rk_controller_manager::gc::FINALIZER_FOREGROUND;
 use rk_controller_manager::{
     ControllerContext, GarbageCollector, GcKey, GcState, ResourceRegistry,
 };
-use rk_controller_runtime::{ControllerConfig, LiveWriteSink, RuntimeClock};
+use rk_controller_runtime::{Controller, ControllerConfig, LiveWriteSink, RuntimeClock};
 use rk_informer::ShutdownController;
 
 use super::fake::FakeServer;
@@ -271,8 +272,8 @@ fn dependent_updated_to_reference_tombstone_is_queued() {
 }
 
 /// (c) The owner is never observed by the graph: its virtual node was
-/// verified PRESENT once (so its work item ended), then the owner vanished
-/// without the graph ever seeing it. A later dependent must re-queue it.
+/// verified PRESENT once, then the owner vanished without the graph ever
+/// seeing it. A later attachment must wake it independently of retries.
 #[test]
 fn never_observed_owner_vanishing_after_verification() {
     let mut sim = Sim::new();
@@ -292,6 +293,171 @@ fn never_observed_owner_vanishing_after_verification() {
         sim.work
     );
     assert!(!sim.virtual_node("o"));
+}
+
+/// GC-ABSENT-OWNER-R1-02. Isolate the edge removal from both attachments
+/// and any delayed work. Only the departing sibling can wake the owner.
+#[test]
+fn sibling_departure_rechecks_owner_but_last_edge_drops_it() {
+    for keep_sibling in [true, false] {
+        let mut sim = Sim::new();
+        sim.live.insert("o".to_owned());
+        let mut d1 = cm_meta("d1", Some(("o", false)));
+        sim.observe(&mut d1, None, false);
+        if keep_sibling {
+            let mut d2 = cm_meta("d2", Some(("o", true)));
+            sim.observe(&mut d2, None, false);
+        }
+        assert!(sim.virtual_node("o"));
+        sim.mark();
+        sim.live.remove("o");
+        sim.observe(&mut d1, None, true);
+        if keep_sibling {
+            assert_eq!(
+                sim.work,
+                [del("o"), del("d2")],
+                "GC-ABSENT-OWNER-R1-02: sibling removal must verify o and queue d2"
+            );
+        } else {
+            assert!(sim.work.is_empty(), "last edge emitted {:?}", sim.work);
+        }
+        assert!(sim.s.graph.lock().unwrap().node("o").is_none());
+    }
+}
+
+enum WatchGap {
+    MissedDeletion,
+    OwnerObserved,
+    LastEdgeRemoved,
+}
+
+/// GC-ABSENT-OWNER-R1-01. Only +D reaches the graph. A matching live GET
+/// cannot tell us whether the watch will ever deliver O. Paused Tokio time
+/// advances only after runnable tasks drain, including the queue worker.
+async fn check_watch_gap(end: WatchGap) {
+    let server = FakeServer::new();
+    let ns = "rc17gcgap";
+    make_ns(&server, ns).await;
+    let o = server.create_obj(cm_with_owner(ns, "o", &[])).await;
+    let uid = &o.metadata.uid;
+    let mut d = cm_with_owner(ns, "d", &[]);
+    d.metadata.owner_references = vec![owner_ref("v1", "ConfigMap", "o", uid, true)];
+    let d = server.create_obj(d).await;
+    let ctx = ControllerContext::new(
+        server.clone(),
+        LiveWriteSink::new(server.clone()),
+        rk_client_api::RequestContext::default(),
+        RuntimeClock::default(),
+    );
+    let collector = GarbageCollector::new(ctx, ResourceRegistry::builtin());
+    let state = collector.state();
+    let ctrl = collector
+        .into_controller(ControllerConfig::new("rc17-gc-watch-gap"))
+        .unwrap();
+    let keys = state.observe_typed("v1", "ConfigMap", &d.metadata, None, false);
+    assert_eq!(keys, [del(uid)]);
+    for key in keys {
+        ctrl.enqueue(key);
+    }
+    let shutdown = ShutdownController::new();
+    let task = {
+        let c = Arc::clone(&ctrl);
+        let signal = shutdown.signal();
+        tokio::spawn(async move { c.run(signal).await })
+    };
+    let gets = || server.gets_of("", "configmaps", "o");
+    // After the first successful reconciliation, before the 5 ms backoff.
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    assert_eq!(gets(), 1);
+    assert_eq!(ctrl.stats().succeeded + ctrl.stats().requeued, 1);
+    assert!(!state.graph.lock().unwrap().node(uid).unwrap().observed);
+    assert_eq!(
+        server.get::<ConfigMap>(ns, "d").unwrap().metadata,
+        d.metadata
+    );
+
+    match end {
+        WatchGap::MissedDeletion => {
+            // O is absent from both watch snapshots. No graph callbacks,
+            // new edges, or controller restart to rescue the dependent.
+            server
+                .delete_obj::<ConfigMap>(ns, "o", Some("Background"))
+                .await
+                .unwrap();
+            assert!(server.get::<ConfigMap>(ns, "o").is_none());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(
+                gets() > 1 && server.get::<ConfigMap>(ns, "d").is_none(),
+                "GC-ABSENT-OWNER-R1-01: missed deletion, GET(o)={}, d present={}",
+                gets(),
+                server.get::<ConfigMap>(ns, "d").is_some()
+            );
+            assert!(state.graph.lock().unwrap().node(uid).is_none());
+        }
+        WatchGap::OwnerObserved | WatchGap::LastEdgeRemoved => {
+            check_live_retries(&ctrl, &server, &o.metadata, &d.metadata, end).await;
+        }
+    }
+    assert_eq!(ctrl.stats().errors, 0);
+    assert_eq!(ctrl.queue().num_requeues(&del(uid)), 0);
+    assert_eq!(ctrl.queue().delayed_len(), 0);
+    shutdown.shutdown();
+    task.await.unwrap().unwrap();
+}
+
+async fn check_live_retries(
+    ctrl: &Controller<GcKey, GarbageCollector<FakeServer, LiveWriteSink<FakeServer>>>,
+    server: &FakeServer,
+    o: &ObjectMeta,
+    d: &ObjectMeta,
+    end: WatchGap,
+) {
+    let uid = &o.uid;
+    let ns = &d.namespace;
+    let state = ctrl.reconciler().state();
+    let gets = || server.gets_of("", "configmaps", "o");
+    // The exponential limiter allows retries at 5, 15, 35 and
+    // 75 ms. A live owner keeps D intact and only one key delayed.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        gets(),
+        5,
+        "GC-ABSENT-OWNER-R1-01: expected bounded live retries"
+    );
+    assert_eq!(ctrl.queue().delayed_len(), 1);
+    assert_eq!(ctrl.queue().num_requeues(&del(uid)), 5);
+    assert_eq!(server.get::<ConfigMap>(ns, "d").unwrap().metadata, *d);
+
+    // Race the next successful response with the terminating event.
+    let (entered, release) = server.pause_get_response("", "configmaps", "o");
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .unwrap();
+    let keys = if matches!(end, WatchGap::OwnerObserved) {
+        state.observe_typed("v1", "ConfigMap", o, None, false)
+    } else {
+        server
+            .delete_obj::<ConfigMap>(ns, "d", Some("Background"))
+            .await
+            .unwrap();
+        state.observe_typed("v1", "ConfigMap", d, None, true)
+    };
+    assert!(keys.is_empty());
+    release.notify_one();
+    tokio::time::sleep(Duration::from_secs(1_001)).await;
+    assert_eq!(ctrl.stats().requeued, 5, "stale response scheduled a retry");
+    assert_eq!(gets(), 6);
+}
+
+#[tokio::test(start_paused = true)]
+async fn matching_get_then_missed_deletion_collects_without_callbacks() {
+    check_watch_gap(WatchGap::MissedDeletion).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_retries_stop_on_observation_or_last_edge_removal() {
+    check_watch_gap(WatchGap::OwnerObserved).await;
+    check_watch_gap(WatchGap::LastEdgeRemoved).await;
 }
 
 /// (c) The owner was foreground-deleted: its non-blocking dependent did not
