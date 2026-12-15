@@ -444,13 +444,18 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
         );
     };
 
+    if head_end.is_none() {
+        return Err("incomplete HTTP response headers".to_owned());
+    }
+    if content_length_invalid {
+        return Err("conflicting or invalid Content-Length header".to_owned());
+    }
+
     let mut reusable = false;
     if allow_keep_alive
         && proto == "HTTP/1.1"
         && !conn_close
         && !has_transfer_encoding
-        && !content_length_invalid
-        && head_end.is_some()
         && !(100..200).contains(&code)
     {
         let body_len = if matches!(code, 204 | 304) {

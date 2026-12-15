@@ -1171,8 +1171,19 @@ impl UdpMuxForwarder {
         self.reply_buf.len()
             + self.tx_scratch.capacity()
             + self.rx_scratch.capacity()
+            + self.poll_set.retained_bytes()
             + inflight_vec
             + inflight_queries
+    }
+
+    #[inline]
+    fn shrink_if_idle(&mut self) {
+        if self.inflight.is_empty() {
+            if self.inflight.capacity() > 32 {
+                self.inflight.shrink_to(16);
+            }
+            self.poll_set.shrink_if_idle();
+        }
     }
 
     /// Starts sending `query` to the first reachable upstream starting at
@@ -1762,6 +1773,7 @@ fn run_udp_forward_mux(
         // 2. Expire any in-flight queries that have hit their per-upstream timeout.
         let now = Instant::now();
         mux.expire_deadlines(now, reply_socket, ctx);
+        mux.shrink_if_idle();
         mem_guard.update(mux.retained_bytes());
 
         if ctx.shutdown.load(Ordering::Acquire) {
@@ -1807,9 +1819,7 @@ fn run_udp_forward_mux(
                 deferred_work = true;
             }
         }
-        if mux.inflight.is_empty() && mux.inflight.capacity() > 32 {
-            mux.inflight.shrink_to(16);
-        }
+        mux.shrink_if_idle();
         mem_guard.update(mux.retained_bytes());
     }
 }

@@ -340,8 +340,10 @@ impl RuntimeClassCache {
                 if st.generation == gen_before {
                     st.entries
                         .insert(name.to_owned(), (handler.clone(), tokio::time::Instant::now()));
+                    st.generation = st.generation.wrapping_add(1);
                 }
                 if st.watch_task.is_none() && !*self.shutdown.borrow() {
+                    st.generation = st.generation.wrapping_add(1);
                     let inner = Arc::clone(&self.inner);
                     let client = Arc::clone(client);
                     let ctx = ctx.clone();
@@ -356,6 +358,7 @@ impl RuntimeClassCache {
                 let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 if st.generation == gen_before {
                     st.entries.remove(name);
+                    st.generation = st.generation.wrapping_add(1);
                 }
                 Err(err(
                     ErrorKind::Config,
@@ -366,6 +369,7 @@ impl RuntimeClassCache {
                 let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 if st.generation == gen_before {
                     st.entries.remove(name);
+                    st.generation = st.generation.wrapping_add(1);
                 }
                 Err(err(
                     ErrorKind::NotFound,

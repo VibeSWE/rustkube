@@ -41,6 +41,7 @@
 use core::future::Future;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -49,7 +50,7 @@ use tokio::sync::{mpsc, watch};
 use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
     ContainerConfig, ContainerInfo, ExecResult, LeakedRootfsInventory, PodRuntime, RuntimeEvent,
-    SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold,
+    RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold,
 };
 
 /// Which backend owns a pod / container.
@@ -230,6 +231,8 @@ pub struct RuntimeRouter<D, A> {
     /// Per-call wait bound for cold-start inventory probes (in-flight probes
     /// keep running in the background past this bound and are aborted on drop).
     inventory_timeout: Duration,
+    /// `true` only while the default backend's own event stream is open.
+    default_events_active: Arc<AtomicBool>,
 }
 
 impl<D, A> Drop for RuntimeRouter<D, A> {
@@ -300,6 +303,7 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
             alternates: Vec::new(),
             shared: Arc::new(RouterShared::new()),
             inventory_timeout: DEFAULT_INVENTORY_TIMEOUT,
+            default_events_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1433,19 +1437,46 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
     /// tasks on the current Tokio runtime (without a runtime only the
     /// default backend's stream is returned, the others rely on resyncs).
     fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>> {
-        let mut rxs: Vec<mpsc::Receiver<RuntimeEvent>> = Vec::new();
-        rxs.extend(self.default.take_events());
+        let default_rx = self.default.take_events();
+        let has_default = default_rx.is_some();
+        self.default_events_active
+            .store(has_default, Ordering::Release);
+        let mut alt_rxs: Vec<mpsc::Receiver<RuntimeEvent>> = Vec::new();
         for (_, a) in &self.alternates {
-            rxs.extend(a.take_events());
+            alt_rxs.extend(a.take_events());
         }
-        if rxs.len() <= 1 {
-            return rxs.pop();
+        let total = usize::from(has_default) + alt_rxs.len();
+        if total == 0 {
+            return None;
+        }
+        if total == 1 {
+            return default_rx.or_else(|| alt_rxs.pop());
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return rxs.into_iter().next();
+            return default_rx.or_else(|| alt_rxs.into_iter().next());
         };
         let (tx, rx) = mpsc::channel(MERGED_EVENTS_CAP);
-        for mut src in rxs {
+        if let Some(mut src) = default_rx {
+            let tx = tx.clone();
+            let active = Arc::clone(&self.default_events_active);
+            drop(handle.spawn(async move {
+                while let Some(ev) = src.recv().await {
+                    if tx.send(ev).await.is_err() {
+                        break;
+                    }
+                }
+                active.store(false, Ordering::Release);
+                drop(
+                    tx.send(RuntimeEvent {
+                        pod_uid: String::new(),
+                        container_id: String::new(),
+                        kind: RuntimeEventKind::ResyncAll,
+                    })
+                    .await,
+                );
+            }));
+        }
+        for mut src in alt_rxs {
             let tx = tx.clone();
             drop(handle.spawn(async move {
                 while let Some(ev) = src.recv().await {
@@ -1456,6 +1487,10 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
             }));
         }
         Some(rx)
+    }
+
+    fn default_events_active(&self) -> bool {
+        self.default_events_active.load(Ordering::Acquire) && self.default.default_events_active()
     }
 
     fn sandbox_netns(&self, pod_uid: &str) -> PathBuf {

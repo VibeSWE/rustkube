@@ -1169,6 +1169,7 @@ impl<E: KubeletEnv> Worker<E> {
             // to a CRI backend without an event stream).
             let effective_resync = if self.st.steady_running
                 && self.sh.pleg_active()
+                && self.sh.deps.runtime.default_events_active()
                 && self.pod.spec.runtime_class_name.is_none()
                 && resync >= defaults::POD_RESYNC
             {
@@ -1885,10 +1886,27 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     fn current_volume_refresh_stamp(&self) -> Option<VolumeRefreshStamp> {
+        self.build_volume_refresh_stamp(self.sh.volume_cache.volume_source_revisions(&self.pod)?)
+    }
+
+    fn current_volume_refresh_stamp_if_unchanged(
+        &self,
+        expected_watch_seq: u64,
+    ) -> Option<VolumeRefreshStamp> {
+        let source_revs = self
+            .sh
+            .volume_cache
+            .volume_source_revisions_if_unchanged(&self.pod, expected_watch_seq)?;
+        self.build_volume_refresh_stamp(source_revs)
+    }
+
+    fn build_volume_refresh_stamp(
+        &self,
+        source_revs: Vec<(crate::volumes::SourceKey, u64)>,
+    ) -> Option<VolumeRefreshStamp> {
         if pod_has_uncached_dynamic_volumes(&self.pod) {
             return None;
         }
-        let source_revs = self.sh.volume_cache.volume_source_revisions(&self.pod)?;
         let has_downward = pod_has_downward_api_volumes(&self.pod);
         Some(VolumeRefreshStamp {
             source_revs,
@@ -1999,13 +2017,7 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let watch_seq_before = self.sh.volume_cache.watch_update_seq();
         let mut pending = self.fetch_sources(true).await?;
-        let stamp_before_setup = if self.sh.volume_cache.watch_update_seq() == watch_seq_before {
-            self.current_volume_refresh_stamp()
-        } else {
-            // A watch updated/evicted a volume source concurrently with fetch;
-            // leave stamp `None` so the next refresh picks up the new revision.
-            None
-        };
+        let stamp_before_setup = self.current_volume_refresh_stamp_if_unchanged(watch_seq_before);
         let plans = plan_volumes(&self.pod, &pending, &self.facts())?;
         let vols = Arc::clone(&self.sh.deps.volumes);
         let before_in_use = vols.volumes_in_use();
@@ -2077,11 +2089,7 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let watch_seq_before = self.sh.volume_cache.watch_update_seq();
         let pending = self.fetch_sources(true).await?;
-        let stamp_before_setup = if self.sh.volume_cache.watch_update_seq() == watch_seq_before {
-            self.current_volume_refresh_stamp()
-        } else {
-            None
-        };
+        let stamp_before_setup = self.current_volume_refresh_stamp_if_unchanged(watch_seq_before);
         let pending = if images.is_empty() {
             pending
         } else {

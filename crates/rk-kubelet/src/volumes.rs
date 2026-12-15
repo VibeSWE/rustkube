@@ -1436,6 +1436,40 @@ impl VolumeSourceCache {
         }
     }
 
+    /// Same as [`Self::volume_source_revisions`], but returns `None` if any
+    /// concurrent watch update, refcount eviction, or cache replacement
+    /// advanced `watch_update_seq` beyond `expected_watch_seq` — checked
+    /// atomically under the same lock so the returned revision vector can
+    /// never describe a newer payload than what the caller fetched.
+    pub(crate) fn volume_source_revisions_if_unchanged(
+        &self,
+        pod: &v1::Pod,
+        expected_watch_seq: u64,
+    ) -> Option<Vec<(SourceKey, u64)>> {
+        let keys = volume_referenced_keys(pod);
+        let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.watch_update_seq != expected_watch_seq {
+            return None;
+        }
+        if keys.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            match st.entries.get(&key) {
+                Some(CacheEntry::Immutable { rev, .. }) => out.push((key, *rev)),
+                Some(CacheEntry::Mutable {
+                    fetched_at,
+                    watched,
+                    rev,
+                    ..
+                }) if *watched || fetched_at.elapsed() < self.ttl => out.push((key, *rev)),
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
     /// Returns the current monotonic revision vector for every `ConfigMap` and
     /// `Secret` mounted in `pod.spec.volumes`, ONLY if every such key is
     /// currently cached and fresh (immutable, actively watched, or within TTL).
@@ -1628,23 +1662,34 @@ impl VolumeSourceCache {
         }
         let rev = st.bump_rev();
         if immutable {
-            st.entries
-                .insert(key.clone(), CacheEntry::Immutable { payload, rev });
+            if st
+                .entries
+                .insert(key.clone(), CacheEntry::Immutable { payload, rev })
+                .is_some()
+            {
+                st.watch_update_seq = st.watch_update_seq.saturating_add(1);
+            }
             if let Some((_, h)) = st.watches.remove(key) {
                 h.abort();
             }
             return;
         }
         let already_watched = st.watches.contains_key(key);
-        st.entries.insert(
-            key.clone(),
-            CacheEntry::Mutable {
-                payload,
-                fetched_at: tokio::time::Instant::now(),
-                watched: already_watched,
-                rev,
-            },
-        );
+        if st
+            .entries
+            .insert(
+                key.clone(),
+                CacheEntry::Mutable {
+                    payload,
+                    fetched_at: tokio::time::Instant::now(),
+                    watched: already_watched,
+                    rev,
+                },
+            )
+            .is_some()
+        {
+            st.watch_update_seq = st.watch_update_seq.saturating_add(1);
+        }
         let Some(stop) = self.shutdown.clone() else {
             return;
         };

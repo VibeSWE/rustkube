@@ -420,12 +420,13 @@ impl<C: RkClient + 'static> EventRecorder<C> {
         if !self.start() {
             return;
         }
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_FLUSH_GRACE;
         let (ack_tx, ack_rx) = oneshot::channel();
-        if tokio::time::timeout(SHUTDOWN_FLUSH_GRACE, self.tx.send(SinkMsg::Flush(ack_tx)))
+        if tokio::time::timeout_at(deadline, self.tx.send(SinkMsg::Flush(ack_tx)))
             .await
             .is_ok_and(|r| r.is_ok())
         {
-            drop(tokio::time::timeout(SHUTDOWN_FLUSH_GRACE, ack_rx).await);
+            drop(tokio::time::timeout_at(deadline, ack_rx).await);
         }
     }
 
@@ -444,13 +445,11 @@ impl<C: RkClient + 'static> EventRecorder<C> {
         let Some(mut task) = task else {
             return;
         };
-        drop(
-            tokio::time::timeout(Duration::from_millis(200), self.tx.send(SinkMsg::Shutdown)).await,
-        );
-        if tokio::time::timeout(SHUTDOWN_FLUSH_GRACE, &mut task)
-            .await
-            .is_err()
-        {
+        let now = tokio::time::Instant::now();
+        let deadline = now + SHUTDOWN_FLUSH_GRACE;
+        let send_deadline = deadline.min(now + Duration::from_millis(200));
+        drop(tokio::time::timeout_at(send_deadline, self.tx.send(SinkMsg::Shutdown)).await);
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
             task.abort();
             drop(task.await);
         }

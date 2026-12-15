@@ -899,6 +899,22 @@ impl PollSet {
         self.fds.clear();
     }
 
+    /// Heap bytes currently retained by the descriptor buffer.
+    #[inline]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.fds
+            .capacity()
+            .saturating_mul(core::mem::size_of::<libc::pollfd>())
+    }
+
+    /// Shrinks the descriptor buffer back to its baseline idle capacity after a burst.
+    #[inline]
+    pub(crate) fn shrink_if_idle(&mut self) {
+        if self.fds.capacity() > 33 {
+            self.fds = Vec::with_capacity(17);
+        }
+    }
+
     /// Registers `fd` for `POLLIN` readiness notifications.
     #[inline]
     pub(crate) fn push_read(&mut self, fd: std::os::fd::RawFd) {
