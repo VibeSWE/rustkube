@@ -1,0 +1,66 @@
+# DO NOT LAND: F-340 r13 negative control (r12 head 4c25d9205 + r13 tests).
+name: F-340 r13 NC
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-r13-nc*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: r13 controls on r12 plus tests only
+        run: |
+          set -eu
+          git checkout -q --detach b6ba93b5b1868f97f1c3088ad64822dc8b857dfe
+          test "$(git rev-parse HEAD^)" = 4c25d9205077ac8b175d65ffb18f1ce9130a2d10
+          git diff --exit-code HEAD^ HEAD -- . ':(exclude)crates/rk-kubelet/tests/suite/'
+          rc=0
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet -E 'test(/f340_r12_1_|f340_wipe_a2_|f340_wipe_g_|f340_wipe_h_|f340_r11_1_forced_init_keeps_prior_exit_and_duty/)' > nc.log 2>&1 || rc=$?
+          grep -E "^\s+(PASS|FAIL|TIMEOUT|SKIP) |Summary|error(\[|:)" nc.log | head -80 || true
+          grep -E -B1 -A7 "panicked at|error\[" nc.log | cut -c1-1800 | head -180 || true
+          test "$rc" -ne 0
+      - name: same no-object case with r11 worker and r12 fake
+        if: always()
+        run: |
+          set -eu
+          prior=ec8fe2cbf406370e61cacec3da9b5b2ee95feac3
+          git restore --source="$prior" --worktree -- crates/rk-kubelet/src/pod_worker.rs
+          git diff --name-only "$prior"
+          git diff --exit-code "$prior" -- . ':(exclude)crates/rk-kubelet/tests/suite/' ':(exclude)crates/rk-kubelet/src/fake.rs'
+          rc=0
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet -E 'test(/f340_r12_1_no_object_retries/)' > prior.log 2>&1 || rc=$?
+          tail -40 prior.log
+          test "$rc" -eq 0
+          grep -E 'PASS .*f340_r12_1_no_object_retries$' prior.log
+      - name: assert observed r12 failures and guards
+        if: always()
+        run: |
+          grep -F 'terminal during replay gate' nc.log
+          for mode in Missing Late Reopen Outage; do
+            grep -F "owed replay abandoned $mode" nc.log
+          done
+          for t in synchronized_preparation visible_created issued_start_stays_spent delete_cancels_replay ordinary_first_stays_pending; do
+            grep -E "PASS .*f340_r12_1_$t$" nc.log
+          done
+          grep -E '14 tests run: 9 passed, 5 failed' nc.log
