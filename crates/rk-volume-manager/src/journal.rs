@@ -255,36 +255,56 @@ impl VolData {
         dirs.sync_chain(dir, durable_root)
     }
 
+    /// Rewrites the record durably when `changed`, and otherwise still
+    /// `fsync`s its directory chain (rc17 audit2 r9 R9-3,
+    /// RC16FC-05-D-durability): an earlier attempt may have renamed the file
+    /// into place and then failed its directory `fsync`, so a visible
+    /// record is never trusted as durable without a successful sync now.
+    fn commit(&self, changed: bool, dir: &Path, root: &Path, dirs: &DurableDirs) -> Result<()> {
+        if changed {
+            self.store_durable(dir, root, dirs)
+        } else {
+            dirs.sync_chain(dir, root)
+        }
+    }
+
     /// Updates only the state (pod journals: an absent journal is left
-    /// absent).
+    /// absent), durably ([`Self::commit`]).
     ///
     /// # Errors
-    /// I/O failures.
-    pub fn set_state(dir: &Path, state: JournalState) -> Result<()> {
+    /// I/O failures, a failed directory `fsync` included.
+    pub fn set_state(
+        dir: &Path,
+        state: JournalState,
+        root: &Path,
+        dirs: &DurableDirs,
+    ) -> Result<()> {
         if let Some(mut d) = Self::load(dir)? {
-            if d.state != state {
-                d.state = state;
-                d.store(dir)?;
-            }
+            let changed = d.state != state;
+            d.state = state;
+            d.commit(changed, dir, root, dirs)?;
         }
         Ok(())
     }
 
     /// Records a completed publication: `complete`, no ownership owed any
-    /// more, and completed at least once ([`Self::ever_completed`]).
+    /// more, and completed at least once ([`Self::ever_completed`]),
+    /// durably. The pod journal must exist (rc17 audit2 r9 R9-6,
+    /// RC16FC-05-I-complete): a first handoff never happens without the
+    /// durable completion record that attributes the stage to the pod and
+    /// keeps its ownership walk from ever repeating.
     ///
     /// # Errors
-    /// I/O failures.
-    pub fn set_complete(dir: &Path) -> Result<()> {
-        if let Some(mut d) = Self::load(dir)? {
-            if d.state != JournalState::Complete || d.ownership_owed || !d.ever_completed {
-                d.state = JournalState::Complete;
-                d.ownership_owed = false;
-                d.ever_completed = true;
-                d.store(dir)?;
-            }
-        }
-        Ok(())
+    /// I/O failures, or an absent journal.
+    pub fn set_complete(dir: &Path, root: &Path, dirs: &DurableDirs) -> Result<()> {
+        let Some(mut d) = Self::load(dir)? else {
+            return Err(absent_pod_journal(dir));
+        };
+        let changed = d.state != JournalState::Complete || d.ownership_owed || !d.ever_completed;
+        d.state = JournalState::Complete;
+        d.ownership_owed = false;
+        d.ever_completed = true;
+        d.commit(changed, dir, root, dirs)
     }
 
     /// Whether this pod journal shows a completed publication (rc17 audit2
@@ -294,51 +314,76 @@ impl VolData {
         self.state == JournalState::Complete || self.ever_completed
     }
 
+    /// Whether this global record shows a stage once proven a mount point:
+    /// the sticky [`Self::stage_mount_required`], or a record written
+    /// before it existed that says the completed stage was a mount
+    /// ([`Self::stage_mounted`], rc17 audit2 r9 R9-5, RC16FC-05-L-restage).
+    #[must_use]
+    pub fn mount_required(&self) -> bool {
+        self.stage_mount_required || self.stage_mounted
+    }
+
     /// Records a completed stage (`complete`), whether it is a mount point
-    /// ([`Self::stage_mounted`]; a mount also sets the sticky
-    /// [`Self::stage_mount_required`]) and its root generation. The global
-    /// journal must exist: a completion never succeeds without the record
-    /// (rc17 audit2 RC16FC-05-D-unstage).
+    /// ([`Self::stage_mounted`]; a mount, or an earlier proof of one
+    /// ([`Self::mount_required`]), sets the sticky
+    /// [`Self::stage_mount_required`]) and its root generation, durably.
+    /// The global journal must exist and name `want`'s volume (rc17 audit2
+    /// RC16FC-05-D-unstage; r9 R9-4, RC16FC-05-D-identity): a record of
+    /// another volume found here is refused unchanged, never completed.
     ///
     /// # Errors
-    /// I/O failures, or an absent journal.
+    /// I/O failures, an absent journal, or one naming another volume.
     pub fn set_stage_complete(
         dir: &Path,
+        want: &Self,
         mounted: bool,
         generation: Option<StageGeneration>,
+        root: &Path,
+        dirs: &DurableDirs,
     ) -> Result<()> {
-        let Some(mut d) = Self::load(dir)? else {
+        let Some(d) = Self::load(dir)? else {
             return Err(absent_record(dir));
         };
+        crate::fsops::check_record_identity(dir, &d, want)?;
         let mut next = d.clone();
         next.state = JournalState::Complete;
         next.stage_mounted = mounted;
-        next.stage_mount_required |= mounted;
+        next.stage_mount_required = d.mount_required() || mounted;
         next.stage_generation = if mounted { generation } else { None };
-        if next != d || !d.consumers.is_empty() {
-            d = next;
-            d.store(dir)?;
-        }
-        Ok(())
+        let changed = next != d || !d.consumers.is_empty();
+        next.commit(changed, dir, root, dirs)
     }
 
     /// The global journal's teardown intent (`tearingDown`), written
-    /// durably before `NodeUnstageVolume`. The journal must exist (rc17
-    /// audit2 RC16FC-05-D-unstage): the caller recreates it from proof or
-    /// holds.
+    /// durably before `NodeUnstageVolume`, and synced again on every retry
+    /// that finds it already written ([`Self::commit`]). The journal must
+    /// exist and name `want`'s volume (rc17 audit2 RC16FC-05-D-unstage):
+    /// the caller recreates it from proof or holds.
     ///
     /// # Errors
-    /// I/O failures, or an absent journal.
-    pub fn set_unstaging(dir: &Path) -> Result<()> {
+    /// I/O failures, an absent journal, or one naming another volume.
+    pub fn set_unstaging(dir: &Path, want: &Self, root: &Path, dirs: &DurableDirs) -> Result<()> {
         let Some(mut d) = Self::load(dir)? else {
             return Err(absent_record(dir));
         };
-        if d.state != JournalState::TearingDown || !d.consumers.is_empty() {
-            d.state = JournalState::TearingDown;
-            d.store(dir)?;
-        }
-        Ok(())
+        crate::fsops::check_record_identity(dir, &d, want)?;
+        let changed = d.state != JournalState::TearingDown || !d.consumers.is_empty();
+        d.state = JournalState::TearingDown;
+        d.commit(changed, dir, root, dirs)
     }
+}
+
+/// A pod journal that is absent where a completion must be recorded.
+#[cold]
+#[inline(never)]
+fn absent_pod_journal(dir: &Path) -> Error {
+    Error::new(
+        ErrorKind::NotPublished,
+        format!(
+            "the pod journal in {} is absent: completion withheld",
+            dir.display()
+        ),
+    )
 }
 
 /// A global stage record that is absent where it must exist.
@@ -494,18 +539,37 @@ mod tests {
         read.store(tmp.path()).unwrap();
         assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
         std::fs::write(tmp.path().join(VOL_DATA_FILE), old).unwrap();
-        VolData::set_stage_complete(tmp.path(), true, None).unwrap();
+        let (dirs, root) = (DurableDirs::default(), tmp.path());
+        let want = VolData {
+            driver_name: "d".into(),
+            volume_handle: "h".into(),
+            ..VolData::default()
+        };
+        VolData::set_stage_complete(tmp.path(), &want, true, None, root, &dirs).unwrap();
         assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
         assert!(on_disk().contains(r#""rkStageMountRequired":true"#));
         std::fs::write(tmp.path().join(VOL_DATA_FILE), old).unwrap();
-        VolData::set_unstaging(tmp.path()).unwrap();
+        VolData::set_unstaging(tmp.path(), &want, root, &dirs).unwrap();
         assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
         assert!(on_disk().contains(r#""rkState":"tearingDown""#));
         // A mount requirement, once proven, survives a mountless completion.
-        VolData::set_stage_complete(tmp.path(), true, None).unwrap();
-        VolData::set_stage_complete(tmp.path(), false, None).unwrap();
+        VolData::set_stage_complete(tmp.path(), &want, true, None, root, &dirs).unwrap();
+        VolData::set_stage_complete(tmp.path(), &want, false, None, root, &dirs).unwrap();
         let back = VolData::load(tmp.path()).unwrap().unwrap();
         assert!(back.stage_mount_required && !back.stage_mounted);
+        // r9 R9-5: an r7 record that says only `rkStageMounted` keeps the
+        // requirement through a mountless completion.
+        let r7 =
+            r#"{"driverName":"d","volumeHandle":"h","rkState":"complete","rkStageMounted":true}"#;
+        std::fs::write(tmp.path().join(VOL_DATA_FILE), r7).unwrap();
+        assert!(VolData::load(tmp.path()).unwrap().unwrap().mount_required());
+        VolData::set_stage_complete(tmp.path(), &want, false, None, root, &dirs).unwrap();
+        assert!(
+            VolData::load(tmp.path())
+                .unwrap()
+                .unwrap()
+                .stage_mount_required
+        );
     }
 
     #[test]
@@ -549,8 +613,29 @@ mod tests {
         // Absent global record: completion and unstage intent are errors
         // (held), never create one.
         let empty = tempfile::tempdir().unwrap();
-        assert!(VolData::set_stage_complete(empty.path(), true, None).is_err());
-        assert!(VolData::set_unstaging(empty.path()).is_err());
+        let root = empty.path();
+        assert!(VolData::set_stage_complete(empty.path(), &d, true, None, root, &dirs).is_err());
+        assert!(VolData::set_unstaging(empty.path(), &d, root, &dirs).is_err());
+        assert!(VolData::set_complete(empty.path(), root, &dirs).is_err());
         assert!(VolData::load(empty.path()).unwrap().is_none());
+        // r9 R9-4: a record of another volume is refused unchanged.
+        let other = VolData {
+            volume_handle: "other".into(),
+            ..d.clone()
+        };
+        other.store(empty.path()).unwrap();
+        let bytes = std::fs::read(empty.path().join(VOL_DATA_FILE)).unwrap();
+        assert!(VolData::set_stage_complete(empty.path(), &d, true, None, root, &dirs).is_err());
+        assert!(VolData::set_unstaging(empty.path(), &d, root, &dirs).is_err());
+        assert_eq!(
+            std::fs::read(empty.path().join(VOL_DATA_FILE)).unwrap(),
+            bytes
+        );
+        // r9 R9-3: an equal-state retry still syncs the directory chain.
+        d.store(empty.path()).unwrap();
+        VolData::set_unstaging(empty.path(), &d, root, &dirs).unwrap();
+        dirs.inject_failure(empty.path(), 1);
+        assert!(VolData::set_unstaging(empty.path(), &d, root, &dirs).is_err());
+        assert_eq!(dirs.pending_failures(), 0);
     }
 }
