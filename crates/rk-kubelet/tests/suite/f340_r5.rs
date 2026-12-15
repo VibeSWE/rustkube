@@ -12,7 +12,7 @@ use rk_client_api::ClientError;
 use rk_kubelet::Kubelet;
 use rk_kubelet::checkpoint::{CheckpointDir, Origin};
 use rk_kubelet::fake::{ContainerScript, FakeRuntime, FakeVerb};
-use rk_kubelet::runtime::ContainerInfo;
+use rk_kubelet::runtime::{ContainerInfo, PodRuntime};
 
 use crate::harness::{Harness, config, container, pod, status_of, wait_until};
 
