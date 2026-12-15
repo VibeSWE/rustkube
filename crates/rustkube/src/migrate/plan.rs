@@ -180,9 +180,43 @@ pub struct HelmChartItem {
 /// The API group of K3s's Helm controller objects.
 pub const HELM_CATTLE_GROUP: &str = "helm.cattle.io";
 
+// Test compatibility only. Old code never populates this field.
+/// A field of a custom resource that fails the current value checks of its
+/// schema (type, enum, format, range, …). Report-only (F-320 audit2 R7-3,
+/// F-333-A2-R3-1, F-347-A2-1): both migration directions copy the bytes
+/// unchanged and never reject or skip the object for it, as upstream keeps
+/// serving such a stored object (it never validates on read, and a write
+/// that leaves the value unchanged ratchets it). Names no values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValueFinding {
+    /// The custom resource's kind.
+    pub kind: String,
+    /// `<plural>.<group>`.
+    pub resource: String,
+    /// Namespace (empty for a cluster-scoped resource).
+    pub namespace: String,
+    /// Name.
+    pub name: String,
+    /// The field path of the finding.
+    pub field: String,
+    /// The upstream reason (`FieldValueTypeInvalid`, …).
+    pub reason: String,
+}
+
+/// The report-only value findings of a migration ([`ValueFinding`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ValueFindings {
+    /// The findings of every affected custom resource.
+    pub items: Vec<ValueFinding>,
+    /// Number of findings.
+    pub total: u64,
+}
+
 /// What the planner did, per category.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
+    /// Empty compatibility field for the test.
+    pub value_findings: ValueFindings,
     /// Live keys read from the source.
     pub source_keys: u64,
     /// Imported objects per resource (`configmaps`, `widgets.example.com`, …).

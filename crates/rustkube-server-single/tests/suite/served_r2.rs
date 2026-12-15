@@ -110,6 +110,19 @@ impl Https {
         Box::pin(self.send_bytes(method, path, "application/json", bytes)).await
     }
 
+    /// `method` with exactly the bytes `body` as `content_type` (a merge
+    /// patch or JSON Patch).
+    pub(super) async fn send_typed(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        body: &str,
+    ) -> Reply {
+        let bytes = Bytes::from(body.to_owned());
+        Box::pin(self.send_bytes(method, path, content_type, bytes)).await
+    }
+
     /// Sends only an HTTP/1.1 POST header declaring `content_len` bytes and reads
     /// the server's immediate response (avoids the HTTP/1.1 client write-vs-close
     /// race when the server rejects an oversized `Content-Length` with `413`).
@@ -157,7 +170,7 @@ impl Https {
 #[derive(Debug)]
 pub(super) struct Reply {
     pub(super) code: u16,
-    warnings: Vec<String>,
+    pub(super) warnings: Vec<String>,
     pub(super) json: Value,
     pub(super) text: String,
 }
