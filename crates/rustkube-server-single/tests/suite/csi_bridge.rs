@@ -3811,14 +3811,14 @@ async fn csi_bridge_r10_volumes_in_use_never_shrinks_before_reconstruction_compl
     let vm = HostVolumeManager::new(&b.data.join("kubelet"), false).with_csi(host);
     for round in 0..3 {
         let hint = status_sync(&b, &vm).await;
-        assert!(
-            hint.is_some(),
-            "round {round}: synced while held at the gate"
-        );
         let stored = stored_in_use(&b).await;
         assert!(
             stored.contains(&unique) && stored.contains(&stale),
             "round {round}: volumesInUse shrank before reconstruction completed: {stored:?}"
+        );
+        assert!(
+            hint.is_some(),
+            "round {round}: synced while held at the gate"
         );
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
