@@ -4876,3 +4876,94 @@ async fn csi_bridge_r13_01_pending_pvc_stays_mounted_during_inline_refresh() {
     h.shutdown();
     b.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r14_04_withheld_unstage_keeps_known_uid() {
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("held", "pv-held", REC, "h-held", |_| {}).await;
+    let x = b.create_pod(pod("held-one", NODE, "held", false)).await;
+    let y = b.create_pod(pod("held-two", NODE, "held", false)).await;
+    let first = b.planned_csi(&x).await;
+    let same = b.planned_csi(&y).await;
+    assert!(!first.pv_uid.is_empty());
+    assert_eq!(first.pv_uid, same.pv_uid);
+    let mock = &b.rec.mock;
+    Bridge::publish_direct(&b.node_csi, &x.metadata.uid, &first)
+        .await
+        .unwrap();
+    mock.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+    Bridge::unpublish_direct(&b.node_csi, &x.metadata.uid).await;
+    eventually("withheld unstage", || async {
+        (called(mock, "NodeUnstageVolume", "h-held") > 0).then_some(())
+    })
+    .await;
+    let mut changed = same.clone();
+    changed.pv_uid.push_str("-recreated");
+    let err = Bridge::publish_direct(&b.node_csi, &y.metadata.uid, &changed)
+        .await
+        .unwrap_err();
+    assert!(err.contains("in use"), "{err}");
+    assert_eq!(called(mock, "NodePublishVolume", "h-held"), 1);
+    Bridge::publish_direct(&b.node_csi, &y.metadata.uid, &same)
+        .await
+        .unwrap();
+    assert_eq!(called(mock, "NodePublishVolume", "h-held"), 2);
+    mock.clear_faults();
+    Bridge::unpublish_direct(&b.node_csi, &y.metadata.uid).await;
+    eventually("released", || async {
+        (!in_use(&b.node_csi, REC, "h-held")).then_some(())
+    })
+    .await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r14_03_unnamed_pending_holder_cannot_choose_another_pv() {
+    let b = Box::pin(Bridge::start()).await;
+    let plugin = b.install_with_caps(PUB, Vec::new()).await;
+    b.bind("ka", "pv-ka", PUB, "h-constraint", |_| {}).await;
+    b.bind("ub", "pv-ub", PUB, "h-constraint", |_| {}).await;
+    let x = b.create_pod(pod("known-a", NODE, "ka", false)).await;
+    let y = b.create_pod(pod("unknown-b", NODE, "ub", false)).await;
+    let a = b.planned_csi(&x).await;
+    let other = b.planned_csi(&y).await;
+    let target = Bridge::publish_direct(&b.node_csi, &x.metadata.uid, &a)
+        .await
+        .unwrap();
+    b.node_csi.shutdown();
+    let mut j = rk_volume_manager::VolData::load(target.parent().unwrap())
+        .unwrap()
+        .unwrap();
+    j.pv_name.clear();
+    j.spec_vol_id.clone_from(&other.pv_name);
+    j.pod_uid.clone_from(&y.metadata.uid);
+    j.state = rk_volume_manager::JournalState::Pending;
+    let paths = rk_volume_manager::KubeletPaths::new(csi_root(&b.data.join("kubelet")));
+    let path = paths.csi_publish_target(
+        &rk_volume_manager::PodUid::new(&y.metadata.uid).unwrap(),
+        &other.pv_name,
+    );
+    std::fs::create_dir_all(&path).unwrap();
+    j.store(path.parent().unwrap()).unwrap();
+    let host = b.restart_node_csi(PUB).await;
+    assert!(
+        Bridge::publish_direct(&host, &y.metadata.uid, &other)
+            .await
+            .unwrap_err()
+            .contains("in use")
+    );
+    assert_eq!(called(&plugin.mock, "NodePublishVolume", "h-constraint"), 1);
+    Bridge::unpublish_direct(&host, &y.metadata.uid).await;
+    assert!(
+        Bridge::publish_direct(&host, &y.metadata.uid, &other)
+            .await
+            .is_err()
+    );
+    Bridge::unpublish_direct(&host, &x.metadata.uid).await;
+    Bridge::publish_direct(&host, &y.metadata.uid, &other)
+        .await
+        .unwrap();
+    Bridge::unpublish_direct(&host, &y.metadata.uid).await;
+    host.shutdown();
+    b.stop().await;
+}
