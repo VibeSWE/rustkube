@@ -12,6 +12,7 @@ use std::time::Duration;
 use rk_api_core::core_v1 as v1;
 use rk_kubelet::apparmor::exec_check;
 use rk_kubelet::checkpoint::CheckpointDir;
+use rk_kubelet::prior_checkpoint::PRIOR_FILE;
 use rk_kubelet::runtime::{
     APPARMOR_CONDITION, AppArmorProfile, ContainerInfo, LocalhostAppArmorSupport,
 };
@@ -119,9 +120,9 @@ async fn f340_r3_12_a_failed_history_write_keeps_the_mandatory_stop() {
     h.kubelet.shutdown().await;
     h.rt.set_localhost_apparmor(Some(LocalhostAppArmorSupport::Missing));
     h.rt.set_apparmor_label(&app.id, Some("unconfined"));
-    // Unchanged history writes nothing: the first write to fail is the
-    // replacement recorded before the stop.
-    store.set_fail_writes(true);
+    // Allow the first synchronized acknowledgement of the loaded file
+    // (shared by both pods). Fail the replacement write before the stop.
+    store.fail_writes_of(PRIOR_FILE, 1);
     h.restart_kubelet().await;
     wait_until("stop decided", Duration::from_secs(60), || {
         h.has_event("AppArmorNotEnforced", "app")
@@ -133,7 +134,10 @@ async fn f340_r3_12_a_failed_history_write_keeps_the_mandatory_stop() {
         Some(app.id.clone()),
         "stopped without a durable replacement"
     );
-    store.set_fail_writes(false);
+    let saved = crate::f340_r8::read_entry(&store, &web, "app");
+    assert_eq!(saved.current.id, app.id);
+    assert!(!saved.replace && !saved.forced);
+    store.fail_writes_of(PRIOR_FILE, u32::MAX);
     wait_until(
         "the selected stop proceeds",
         Duration::from_secs(120),
