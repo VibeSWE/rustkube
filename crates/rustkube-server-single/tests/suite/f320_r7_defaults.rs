@@ -200,6 +200,39 @@ async fn f320_r7_typed_int_or_string_default_meets_its_declared_type() {
     handle.shutdown().await.unwrap();
 }
 
+/// F-320 audit2 R7-4: a fractional default of an untyped int-or-string
+/// node with a kept format is refused naming the decoded value's Go kind,
+/// `float64` (kube-openapi `type.go:102-104,160-162`), never `double`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r7_4_fractional_default_names_float64() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-r7-4"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let p = json!({"x-kubernetes-int-or-string": true, "format": "ipv4", "default": 2.5});
+    let reply = admin
+        .post(CRDS, &new_crd("fractions", &json!({"p": p})))
+        .await;
+    assert_refused(
+        "create",
+        &reply,
+        "FieldValueTypeInvalid",
+        "properties[p].default",
+    );
+    let message = reply.json["details"]["causes"][0]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    println!("F320-R7-4 cause: {message}");
+    assert!(
+        message.contains(r#"must be of type ipv4: "float64""#) && !message.contains("double"),
+        "{}",
+        reply.text
+    );
+    handle.shutdown().await.unwrap();
+}
+
 /// audit2 R6-3: a metadata-only update checks the default with the field's
 /// CEL rules (old = default, then old = nil) and decodes embedded
 /// `metadata` without dropping invalid fields. Both CRDs stay loadable.
@@ -377,5 +410,121 @@ async fn f320_r7_default_formats_use_raw_kube_openapi_semantics() {
         "FieldValueTypeInvalid",
         "properties[d].default",
     );
+    handle.shutdown().await.unwrap();
+}
+
+/// The stored bytes of custom resource `key`, as text.
+async fn stored_text(handle: &ServerHandle, key: &str) -> String {
+    String::from_utf8(stored_value(handle.store(), key.as_bytes()).await.unwrap()).unwrap()
+}
+
+/// F-320 audit2 R7-1: data already persisted is never pruned harder than
+/// rc16 pruned it. rc16 kept the whole value of an
+/// `additionalProperties: true` key; upstream prunes a request body's value
+/// there against a nil schema, so a create here stores `k: {}`. The rc16
+/// bytes of the same object (`count: 7` under `spec.m.k` and `status.m.k`)
+/// survive a restart, a read, a status-only `PUT` and a label merge patch;
+/// a `PUT` that adds `spec.m.n` gets upstream request pruning for what it
+/// added (`n: {}`, reported), and the stored payload stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r7_1_rc16_map_payload_survives_restart_status_and_label_writes() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-r7-1"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let map = json!({"type": "object", "additionalProperties": true});
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": format!("maps.{GROUP}")},
+        "spec": {"group": GROUP, "scope": "Namespaced",
+            "names": {"plural": "maps", "kind": "Maps", "listKind": "MapsList"},
+            "versions": [{"name": "v1", "served": true, "storage": true,
+                "subresources": {"status": {}},
+                "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                    "spec": {"type": "object", "properties": {"m": map, "s": {"type": "string"}}},
+                    "status": {"type": "object",
+                        "properties": {"ready": {"type": "boolean"}, "m": map}}}}}}]},
+    });
+    admin.post(CRDS, &crd).await.expect(201);
+    let base = format!("/apis/{GROUP}/v1/namespaces/default/maps");
+    wait_listable(&admin, &base).await;
+    let obj = json!({"apiVersion": format!("{GROUP}/v1"), "kind": "Maps",
+        "metadata": {"name": "a"}, "spec": {"m": {"k": {"count": 7}}, "s": "x"}});
+    let created = admin.post(&base, &obj).await.expect(201);
+    assert_eq!(
+        created.json["spec"]["m"]["k"],
+        json!({}),
+        "{}",
+        created.text
+    );
+    let key = format!("/registry/crds/{GROUP}/maps/default/a");
+    let now = stored_text(&handle, &key).await;
+    // What rc16 stored for the same object, with a status written by rc16.
+    let rc16 = now.replacen(r#""k":{}"#, r#""k":{"count":7}"#, 1);
+    assert_ne!(rc16, now, "{now}");
+    let rc16 = format!(
+        r#"{},"status":{{"m":{{"k":{{"count":7}}}}}}}}"#,
+        rc16.strip_suffix('}').unwrap()
+    );
+    handle
+        .store()
+        .txn(TxnRequest::put(key.clone(), rc16.into_bytes()))
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
+
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-r7-1"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    wait_listable(&admin, &base).await;
+    let path = format!("{base}/a");
+    let seven = |v: &Value, what: &str| {
+        assert_eq!(v["spec"]["m"]["k"]["count"], 7, "{what}: {v}");
+        assert_eq!(v["status"]["m"]["k"]["count"], 7, "{what}: {v}");
+    };
+    let got = admin.get(&path).await.expect(200);
+    seven(&got.json, "read after restart");
+
+    let mut status = got.json.clone();
+    status["status"]["ready"] = json!(true);
+    let put = admin
+        .put(&format!("{path}/status"), &status)
+        .await
+        .expect(200);
+    seven(&put.json, "status PUT");
+    assert_eq!(put.json["status"]["ready"], true);
+    let stored = stored_text(&handle, &key).await;
+    assert_eq!(stored.matches(r#""count":7"#).count(), 2, "{stored}");
+
+    let patched = admin
+        .send_typed(
+            "PATCH",
+            &path,
+            "application/merge-patch+json",
+            r#"{"metadata":{"labels":{"a":"b"}}}"#,
+        )
+        .await
+        .expect(200);
+    seven(&patched.json, "label merge patch");
+    assert_eq!(patched.json["metadata"]["labels"]["a"], "b");
+    let stored = stored_text(&handle, &key).await;
+    assert_eq!(stored.matches(r#""count":7"#).count(), 2, "{stored}");
+
+    let mut added = patched.json.clone();
+    added["spec"]["m"]["n"] = json!({"y": 2});
+    added["spec"]["s"] = json!("z");
+    let put = admin.put(&path, &added).await.expect(200);
+    seven(&put.json, "PUT adding spec.m.n");
+    assert_eq!(put.json["spec"]["m"]["n"], json!({}), "{}", put.text);
+    assert_eq!(put.json["spec"]["s"], "z");
+    assert!(
+        put.warnings.iter().any(|w| w.contains("spec.m.n.y")),
+        "{:?}",
+        put.warnings
+    );
+    let stored = stored_text(&handle, &key).await;
+    assert_eq!(stored.matches(r#""count":7"#).count(), 2, "{stored}");
     handle.shutdown().await.unwrap();
 }
