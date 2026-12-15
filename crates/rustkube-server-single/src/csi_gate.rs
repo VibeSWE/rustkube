@@ -982,7 +982,12 @@ impl Gate {
         };
         let fresh = resolver.resolve(driver, handle, &entry, kind).await?;
         let mut next = spec.clone();
+        // The PV's attributes re-read now, filtered like the kubelet's plan
+        // (no PV may set the kubelet-managed pod identity or token keys);
+        // the per-pod `publish_attributes` stay and reach only
+        // `NodePublishVolume` (rc17 audit2 PR52-A2-N1).
         next.volume_attributes = fresh.volume_attributes;
+        rk_kubelet::volumes::strip_reserved_csi_attrs(&mut next.volume_attributes);
         next.fs_group_policy = crate::csi::fs_group_policy(&fresh.fs_group_policy);
         next.pv_access_modes_rwo = Some(crate::csi::has_read_write_once(&fresh.access_modes));
         if let Some(context) = fresh.publish_context {
@@ -995,12 +1000,35 @@ impl Gate {
                 next.publish_secrets.clear();
             }
             GateOp::Publish => {
+                // The node publish secrets are re-resolved; the projected
+                // service account tokens the kubelet minted for this
+                // publication (`serviceAccountTokenInSecrets`) stay.
+                let tokens = spec
+                    .publish_secrets
+                    .get(rk_kubelet::volumes::CSI_ATTR_SERVICE_ACCOUNT_TOKENS)
+                    .cloned();
                 next.publish_secrets = fresh.secrets;
+                if let Some(t) = tokens {
+                    next.publish_secrets.insert(
+                        rk_kubelet::volumes::CSI_ATTR_SERVICE_ACCOUNT_TOKENS.to_owned(),
+                        t,
+                    );
+                }
                 next.stage_secrets.clear();
             }
         }
         Ok(Some(next))
     }
+}
+
+/// Whether a `NodePublishVolume` request carries credentials: node publish
+/// secrets, or projected service account tokens in its volume context
+/// (rc17 audit2 PR52-A2-N1).
+fn publish_bears_credentials(req: &NodePublishVolumeRequest) -> bool {
+    !req.secrets.is_empty()
+        || req
+            .volume_context
+            .contains_key(rk_kubelet::volumes::CSI_ATTR_SERVICE_ACCOUNT_TOKENS)
 }
 
 /// `status`, reduced to the RPC name and code when the request carried
@@ -1073,7 +1101,7 @@ impl<B: VolumeBackend> VolumeBackend for GatedBackend<B> {
         driver: &str,
         req: NodePublishVolumeRequest,
     ) -> Result<(), Status> {
-        let bearing = !req.secrets.is_empty();
+        let bearing = publish_bears_credentials(&req);
         Box::pin(self.inner.node_publish_volume(driver, req))
             .await
             .map_err(|s| scrub(GateOp::Publish.rpc(), s, bearing))
@@ -1148,6 +1176,128 @@ mod tests {
         let scrubbed = scrub("NodeStageVolume", s, true);
         assert_eq!(scrubbed.code(), Code::PermissionDenied);
         assert!(!scrubbed.to_string().contains("hunter2"), "{scrubbed}");
+    }
+
+    /// rc17 audit2 PR52-A2-N1: a gated `NodePublishVolume` failure whose
+    /// driver message echoes a projected token in the volume context keeps
+    /// the code only.
+    #[test]
+    fn a_token_in_the_volume_context_scrubs_the_publish_error() {
+        let mut req = NodePublishVolumeRequest::default();
+        assert!(!publish_bears_credentials(&req));
+        req.volume_context.insert(
+            rk_kubelet::volumes::CSI_ATTR_SERVICE_ACCOUNT_TOKENS.to_owned(),
+            "TOKEN-BYTES-1".to_owned(),
+        );
+        assert!(publish_bears_credentials(&req));
+        let s = Status::new(Code::Internal, "bad token TOKEN-BYTES-1");
+        let out = scrub("NodePublishVolume", s, publish_bears_credentials(&req));
+        assert_eq!(out.code(), Code::Internal);
+        assert!(!out.to_string().contains("TOKEN-BYTES-1"), "{out}");
+    }
+
+    /// Re-derives operations from a PV whose attributes spoof the
+    /// kubelet-managed keys, with fresh node secrets per operation.
+    struct SpoofingResolver;
+
+    impl OpResolver for SpoofingResolver {
+        fn resolve<'a>(
+            &'a self,
+            _driver: &'a str,
+            _volume_id: &'a str,
+            _entry: &'a GateEntry,
+            op: GateOp,
+        ) -> BoxFuture<'a, Result<Fresh, Status>> {
+            Box::pin(async move {
+                let mut f = Fresh::for_tests(&["ReadWriteOnce"]);
+                f.volume_attributes = BTreeMap::from([
+                    ("user".to_owned(), "v".to_owned()),
+                    (
+                        rk_kubelet::volumes::CSI_ATTR_POD_NAME.to_owned(),
+                        "spoofed".to_owned(),
+                    ),
+                    (
+                        rk_kubelet::volumes::CSI_ATTR_SERVICE_ACCOUNT_TOKENS.to_owned(),
+                        "spoofed-token".to_owned(),
+                    ),
+                ]);
+                let key = if matches!(op, GateOp::Stage) {
+                    "stage-key"
+                } else {
+                    "publish-key"
+                };
+                f.secrets = BTreeMap::from([(key.to_owned(), "fresh".to_owned())]);
+                Ok(f)
+            })
+        }
+
+        fn wanted_handles<'a>(
+            &'a self,
+            _candidates: &'a [(String, String)],
+        ) -> BoxFuture<'a, Result<BTreeSet<(String, String)>, String>> {
+            Box::pin(async { Ok(BTreeSet::new()) })
+        }
+
+        fn names_volume<'a>(
+            &'a self,
+            _pv_name: &'a str,
+            _driver: &'a str,
+            _volume_id: &'a str,
+        ) -> BoxFuture<'a, bool> {
+            Box::pin(async { true })
+        }
+    }
+
+    /// rc17 audit2 PR52-A2-N1: the PV attributes re-read before an
+    /// operation are filtered like the kubelet's plan (no spoofed pod
+    /// identity or token), the per-pod publish attributes stay, and a
+    /// publication's kubelet-minted tokens (`serviceAccountTokenInSecrets`)
+    /// are combined with the fresh node publish secrets; a stage carries
+    /// no publish secrets.
+    #[tokio::test]
+    async fn refreshed_pv_attributes_are_filtered_and_minted_tokens_kept() {
+        use rk_kubelet::volumes::{CSI_ATTR_POD_NAME, CSI_ATTR_SERVICE_ACCOUNT_TOKENS};
+        let gate = Gate::new(Some(Arc::new(SpoofingResolver)));
+        gate.register("pod-a", &[("data", &volume("pv-a", "uid-1", "h"))])
+            .unwrap();
+        let mut s = spec("pv-a", "h");
+        s.publish_attributes =
+            BTreeMap::from([(CSI_ATTR_POD_NAME.to_owned(), "pod-a-name".to_owned())]);
+        s.publish_secrets = BTreeMap::from([
+            (
+                CSI_ATTR_SERVICE_ACCOUNT_TOKENS.to_owned(),
+                "minted".to_owned(),
+            ),
+            ("stale".to_owned(), "old".to_owned()),
+        ]);
+        let user = BTreeMap::from([("user".to_owned(), "v".to_owned())]);
+        let p = gate
+            .refresh(&publish("pod-a"), &s)
+            .await
+            .unwrap()
+            .expect("re-derived");
+        assert_eq!(p.volume_attributes, user);
+        assert_eq!(p.publish_attributes, s.publish_attributes);
+        assert_eq!(
+            p.publish_secrets,
+            BTreeMap::from([
+                (
+                    CSI_ATTR_SERVICE_ACCOUNT_TOKENS.to_owned(),
+                    "minted".to_owned()
+                ),
+                ("publish-key".to_owned(), "fresh".to_owned()),
+            ])
+        );
+        let stage = CsiOperation::Stage {
+            consumers: vec![PodUid::new("pod-a").unwrap()],
+        };
+        let st = gate.refresh(&stage, &s).await.unwrap().expect("re-derived");
+        assert_eq!(st.volume_attributes, user);
+        assert!(st.publish_secrets.is_empty());
+        assert_eq!(
+            st.stage_secrets,
+            BTreeMap::from([("stage-key".to_owned(), "fresh".to_owned())])
+        );
     }
 
     fn volume(pv: &str, uid: &str, handle: &str) -> CsiVolume {
