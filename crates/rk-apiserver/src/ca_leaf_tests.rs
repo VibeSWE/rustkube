@@ -189,7 +189,10 @@ fn names_go_refuses_next_to_its_matches_are_refused() {
 }
 
 /// The bundle's own certificate outside its validity window: Go's
-/// `isValid` refusal.
+/// `isValid` refusal, which is also the WebPKI outcome. WebPKI checks the
+/// validity window before it checks for a CA used as an end entity, so
+/// this refusal is the same with or without the one-certificate fallback.
+/// It guards the outcome, not the fallback's own `isValid` check.
 #[test]
 fn an_expired_or_future_self_signed_ca_is_refused() {
     let now = now_unix();
