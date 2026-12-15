@@ -1,0 +1,48 @@
+# DO NOT LAND. Isolated verification on integrated F-329, base 37eca5fabcdd1234efa04a7fa646c6da47663bdc.
+# S6 publication and first-cluster admission. No product branch triggers.
+name: rc17-rbac-api
+on:
+  push:
+    branches: [t3/rc17-fidelity-verify-41]
+permissions:
+  contents: read
+env:
+  REV: c6ec8596dbf76c079eaf7f26b13323919a89aaae
+  CARGO_BUILD_JOBS: "1"
+  NEXTEST_TEST_THREADS: "1"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    name: api-full
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the exact product revision
+        run: git checkout -q "$REV" && git log -1 --format="%H %T"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - run: rustup toolchain install 1.85.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Verify API server including full suite and MSRV
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REV"
+          free -h
+          /usr/bin/time -v ./scripts/verify-crate.sh rk-apiserver --msrv
