@@ -252,6 +252,12 @@ pub struct CsiVolumeSpec {
     /// refreshes trigger exactly one `NodePublishVolume` even when attributes
     /// and tokens are unchanged.
     pub republish_generation: u64,
+    /// Whether the volume is attachable (`CSIDriver.spec.attachRequired`
+    /// is not `false`), as the backend resolved it right before a stage
+    /// (`None`: not known). An attachable volume is staged only once a
+    /// node status update reporting it in use has succeeded (rc17 audit2
+    /// r10 (A), upstream `waitForVolumeAttach` / `ReportedInUse`).
+    pub attachable: Option<bool>,
 }
 
 /// Attributes with the projected service account tokens redacted.
@@ -295,6 +301,7 @@ impl fmt::Debug for CsiVolumeSpec {
             .field("pv_access_modes_rwo", &self.pv_access_modes_rwo)
             .field("requires_republish", &self.requires_republish)
             .field("republish_generation", &self.republish_generation)
+            .field("attachable", &self.attachable)
             .finish()
     }
 }
