@@ -51,7 +51,7 @@ jobs:
         if: env.LIBONLY != 'true'
         run: |
           set +e
-          cargo clippy --locked -p rk-volume-manager -p rk-kubelet -p rustkube-server-single -p rk-csi-node -p rk-csi-local --all-targets -- -D warnings 2>&1 | tee out.txt
+          cargo clippy --locked -p rk-volume-manager -p rk-kubelet -p rustkube-server-single -p rk-csi-node -p rk-csi-local -p rustkube --all-targets -- -D warnings 2>&1 | tee out.txt
           rc=${PIPESTATUS[0]}
           grep -E -A14 '^(error|warning)' out.txt | head -1200
           test "$rc" -eq 0
@@ -61,7 +61,7 @@ jobs:
           set +e
           cargo nextest run --locked -p rk-volume-manager --no-fail-fast 2>&1 | tee t.txt
           a=${PIPESTATUS[0]}
-          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast -E 'test(/^csi::/)' 2>&1 | tee -a t.txt
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast -E 'test(/^csi::|^kubelet_env::/)' 2>&1 | tee -a t.txt
           b=${PIPESTATUS[0]}
           cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast -E 'test(/csi_bridge::|csi_local::/)' 2>&1 | tee -a t.txt
           c=${PIPESTATUS[0]}
