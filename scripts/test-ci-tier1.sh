@@ -27,7 +27,7 @@ esac
 FORGE
 chmod +x "$tmp/forge"
 # Hermetic PATH so a host-installed cargo-nextest does not leak into fallback tests.
-for cmd in bash dirname git date grep sed uname rm mktemp mkdir; do
+for cmd in bash dirname git date grep sed uname rm mktemp mkdir awk; do
     ln -sf "$(command -v "$cmd")" "$tmp/$cmd"
 done
 check_shard() {
