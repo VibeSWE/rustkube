@@ -86,7 +86,7 @@ Both bundles include the package in `candidate/`, both original e2e reports, gat
 
 ## Development
 
-Use `./dev` for local and VM development. It runs [Forge v0.2.0](https://github.com/0xtlt/forge/releases/tag/v0.2.0) with the workspace lockfile for the default build. Its default output is `target/forge/debug/rustkube`.
+Use `./dev` for local and VM development. It runs [Forge v0.2.1](https://github.com/0xtlt/forge/releases/tag/v0.2.1) with the workspace lockfile for the default build. Its default output is `target/forge/debug/rustkube`.
 
 ```sh
 ./dev setup                     # once on a fresh host with rustup
@@ -99,9 +99,9 @@ Use `./dev` for local and VM development. It runs [Forge v0.2.0](https://github.
 ./scripts/verify-crate.sh rk-meta-soa
 ```
 
-Forge supports glibc Linux on x86-64 and ARM64, and Apple Silicon. The wrapper prefers installed Rust 1.100.1, then 1.99.1. Set `RUSTUP_TOOLCHAIN=1.99.1` to reproduce the original measurements. With rustup, `./dev setup` adds a supported toolchain, Clippy and rustfmt if needed. Add `--msrv` for Rust 1.87.0 and `./scripts/verify-crate.sh rk-meta-soa --msrv`. Setup preserves existing defaults and directory overrides. On a new installation, rustup can select its first toolchain as the default.
+Forge supports glibc Linux on [x86-64-v2](https://github.com/0xtlt/forge/blob/v0.2.1/docs/cross-compilation.md#linux-glibc-from-a-mac) and ARM64, and macOS on Apple Silicon. On older x86-64 CPUs, use `RUSTKUBE_DEV_TOOL=cargo ./dev`. The wrapper prefers installed Rust 1.100.1, then 1.99.1. With rustup, `./dev setup` adds a supported toolchain, Clippy and rustfmt if needed. Add `--msrv` for Rust 1.87.0 and `./scripts/verify-crate.sh rk-meta-soa --msrv`. Setup preserves existing defaults and directory overrides. On a new installation, rustup can select its first toolchain as the default.
 
-The first Forge command downloads a pinned archive and verifies its SHA-256 and OpenSSH signature before extraction. It needs `curl`, `tar`, `ssh-keygen` and either `sha256sum` or `shasum`. Worktrees share the installation and local cache under `${XDG_CACHE_HOME:-$HOME/.cache}/rustkube/forge/`. To use an existing v0.2.0 installation, specify `RUSTKUBE_FORGE_HOME` or `FORGE_HOME`. Use `FORGE_VERBOSE=1 ./dev` to see cache hits. Cargo can download dependencies. Use `--offline` with a populated cache.
+The first Forge command downloads a pinned archive and verifies its SHA-256 and OpenSSH signature before extraction. It needs `curl`, `tar`, `ssh-keygen` and either `sha256sum` or `shasum`. Worktrees share the installation and local cache under `${XDG_CACHE_HOME:-$HOME/.cache}/rustkube/forge/`. To use an existing v0.2.1 installation, specify `RUSTKUBE_FORGE_HOME` or `FORGE_HOME`. Use `FORGE_VERBOSE=1 ./dev` to see cache hits. Cargo can download dependencies. Use `--offline` with a populated cache.
 
 If Forge cannot run, the command stops. For a Cargo/LLVM control, prefix the command with `RUSTKUBE_DEV_TOOL=cargo`. Bare Cargo, formatting, explicit `+toolchain`, `--release` or `--profile` arguments, MSRV, CI, release candidates, conformance and size gates keep their existing tools and profiles.
 
@@ -111,15 +111,17 @@ If Forge cannot run, the command stops. For a Cargo/LLVM control, prefix the com
 tools/load-test/run.sh --duration 30 --concurrency 8       # build z and measure
 tools/load-test/run.sh --bin-dir target/forge-pgo/release --duration 30  # repeat without rebuilding
 ./dev release                   # build z without measuring
-./dev release mixed             # prioritize import speed
+./dev release mixed             # prioritize import and export speed
 RUSTKUBE_DEV_TOOL=cargo ./dev release   # Cargo/LLVM control in target/release/
 ```
 
-`./dev release` uses Forge's native profile-guided optimization (PGO) with `opt-level = "z"` and preserves the hot crates' level 3 overrides. The optional `mixed` mode also sets level 3 for `rustkube`, `serde_json`, `rk-api-meta`, `bytes` and `rk-ssa`. Training runs a dry import and a loopback ConfigMap load test. The second pass reuses the libraries and recompiles only the executable. Use independent workloads to confirm any throughput improvement.
+`./dev release` uses Forge's native profile-guided optimization (PGO). Both modes use `opt-level = "z"` for cold code, preserve the workspace's hot-crate overrides and set level 3 for `rk-raft-store-snapshot` to speed up archive verification. For faster imports and exports, `mixed` also sets level 3 for `rustkube`, `serde_json`, `rk-api-meta`, `bytes` and `rk-ssa`.
+
+Training runs a dry import and a loopback ConfigMap load test. The second pass reuses the libraries and recompiles only the executable. Use independent workloads to confirm any throughput improvement.
 
 The latest build and its metadata are `target/forge-pgo/release/rustkube` and `rustkube.build.json` in the same directory. Load tests record the binary's SHA-256 and check it against the metadata when present. Set `RK_LOAD_TEST_BUILD=forge-mixed` or `RK_LOAD_TEST_BUILD=cargo` to select another build. Allow about 2 GiB of temporary space. Logs, profiles and results stay under `target/forge-pgo/runs/`. Use `./dev release --out NEW_DIR` to keep intermediate builds too.
 
-At revision `05b7a7fde` on x86-64 with Rust 1.99.1 and four jobs, `z` took about five minutes including training and produced a 47.9 MiB binary. Cargo/LLVM took about 13 minutes and produced 50.8 MiB. ConfigMap imports took 8% longer with `z` and 9% less time with `mixed` than with Cargo/LLVM. The `mixed` binary was 59.0 MiB.
+On an AMD EPYC Linux VM with Rust sources at `b04113c41`, Forge v0.2.1, Rust 1.100.1 and four build jobs, `z` produced a 48.7 MiB binary, `mixed` 60.4 MiB and Cargo/LLVM 52.6 MiB. Across 24 rounds, the snapshot override cut median verification time for an archive of 24,576 Pods, Services and Deployments by 17% with `z` and 19% with `mixed`. The medians were 18.4 ms, 19.0 ms and 18.7 ms for `z`, `mixed` and Cargo/LLVM, respectively.
 
 ### Benchmark on a disposable VM
 

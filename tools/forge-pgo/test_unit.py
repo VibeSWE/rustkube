@@ -12,21 +12,28 @@ import forge_pgo  # noqa: E402
 
 
 class Flags(unittest.TestCase):
+    def check_overrides(self, flags, policy, packages, *, strip=False):
+        configs = [flags[i + 1] for i, flag in enumerate(flags) if flag == '--config']
+        wanted = [f'profile.release.package.{name}.opt-level=3' for name in packages]
+        if strip:
+            wanted.append('profile.release.package.rustkube.strip="symbols"')
+        self.assertCountEqual(configs, wanted)
+        self.assertTrue(forge_pgo.profile_description(policy).endswith('opt-level 3 for ' + ' '.join(packages)))
+
     def test_z_keeps_checked_in_overrides(self):
         flags = forge_pgo.build_flags('/f/forge', 'z', 4, '/t', frozen=True)
         self.assertEqual(flags[:4], ['/f/forge', 'build', '--release', '--frozen'])
         for required in ('--no-store', '--no-llvm-fallback', '-j4', '--timings'):
             self.assertIn(required, flags)
         self.assertEqual(flags[flags.index('--target-dir') + 1], '/t')
-        self.assertNotIn('--config', flags)
+        self.check_overrides(flags, 'z', ('rk-raft-store-snapshot',))
 
-    def test_mixed_adds_five_packages_at_three(self):
+    def test_mixed_optimizes_imports_and_snapshot_verification(self):
         flags = forge_pgo.build_flags('forge', 'mixed', 2, '/t', frozen=False)
         self.assertIn('--locked', flags)
-        configs = [flags[i + 1] for i, f in enumerate(flags) if f == '--config']
-        for package in ('rustkube', 'serde_json', 'rk-api-meta', 'bytes', 'rk-ssa'):
-            self.assertIn(f'profile.release.package.{package}.opt-level=3', configs)
-        self.assertIn('profile.release.package.rustkube.strip="symbols"', configs)
+        self.check_overrides(flags, 'mixed', (
+            'rk-raft-store-snapshot', 'rustkube', 'serde_json', 'rk-api-meta', 'bytes', 'rk-ssa',
+        ), strip=True)
 
     def test_unknown_policy(self):
         with self.assertRaises(ValueError):
@@ -55,8 +62,10 @@ class Checks(unittest.TestCase):
         self.assertFalse(forge_pgo.forge_units(rows[1:])[2])
 
     def test_environment_requires_dev_and_no_fallback(self):
-        env = dict(FORGE_RUSTC='r', FORGE_CARGO='c', FORGE_BACKEND='b', FORGE_NO_LLVM_FALLBACK='1')
+        env = dict(FORGE_RUSTC='r', FORGE_CARGO='c', FORGE_BACKEND='b', FORGE_NO_LLVM_FALLBACK='1',
+                   RUSTKUBE_FORGE_VERSION='v0.2.1')
         self.assertIsNone(forge_pgo.check_environment(env))
+        self.assertIn('RUSTKUBE_FORGE_VERSION', forge_pgo.check_environment({**env, 'RUSTKUBE_FORGE_VERSION': ''}))
         self.assertIn('./dev release', forge_pgo.check_environment({**env, 'FORGE_BACKEND': ''}))
         self.assertIsNotNone(forge_pgo.check_environment({**env, 'FORGE_NO_LLVM_FALLBACK': '0'}))
         self.assertIsNotNone(forge_pgo.check_environment({**env, 'CARGO_BUILD_TARGET': 'x'}))

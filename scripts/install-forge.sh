@@ -4,12 +4,12 @@ set -euo pipefail
 umask 077
 version=$1
 host=$2
-[[ $version == v0.2.0 ]] || { echo "install-forge.sh only knows the digests for v0.2.0" >&2; exit 2; }
-# Signed release manifest for 0xtlt/forge at 3d67651fed3d7c99d6664f549d66b2c7a3504063.
+[[ $version == v0.2.1 ]] || { echo "install-forge.sh only knows the digests for v0.2.1" >&2; exit 2; }
+# Signed release manifest for 0xtlt/forge at 349bab09df746bb4e036789a39e9a7d60cc1ce93.
 case "$host" in
-    x86_64-unknown-linux-gnu) digest=d7393143ce863f1f8987c6c6735146918d42846a2f5b22df7fa3643b02dabcd1 ;;
-    aarch64-unknown-linux-gnu) digest=f70bd7211f37cbd4bb38960b0fa789ee45fe9c6cf03247ea7138eb18e6de3fee ;;
-    aarch64-apple-darwin) digest=fbf9df2e8b109f3241b2130adabb8c2313338194b38fccd4c4a3cb4fab2fefa0 ;;
+    x86_64-unknown-linux-gnu) digest=c0ef07cbb359d02af875eb5a8d3506b49740d61c0268fc78add5ac572efb0c6d ;;
+    aarch64-unknown-linux-gnu) digest=41705071d504c57228c2a0da7f0bfe19184d27ab6843bf226d203a027e2e4076 ;;
+    aarch64-apple-darwin) digest=cf33eab8d4299fc9529e4c20165ac5b6ed4c8d30de25bd7bf536dbe3be1e2938 ;;
     *) exit 2 ;;
 esac
 archive=forge-$version-$host.tar.gz
