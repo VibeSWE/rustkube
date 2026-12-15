@@ -147,7 +147,7 @@ gboat scp target/forge-pgo/release/rustkube.build.json "$ID:/tmp/rkbin/rustkube.
 gboat exec "$ID" --timeout 60 -- 'cd /home/user/rustkube && tools/load-test/run.sh --bin-dir /tmp/rkbin --duration 30'
 ```
 
-The Colab `crate-test` and `verify-crate` jobs use Forge on revisions that provide `./dev setup` and report `dev_tool`. Older revisions and the release, workspace and CI jobs retain the runtime's stable Cargo.
+The Colab `crate-test` and `verify-crate` jobs use Forge on revisions that provide `./dev setup`. Set `RUSTKUBE_DEV_TOOL=cargo` for Cargo/LLVM evidence, including release candidate checks. Older revisions and the release, workspace and CI jobs use Cargo. Check `dev_tool` in the job results or verification log before comparing runs. Colab only reuses results built with the selected tool.
 
 ## Architecture Documentation
 Synthesized from 30 independent architectural RFCs (10 tracks × 3 models: Gemini 4 Neon, Claude Fable 5.2, GPT-6.2 Astra):

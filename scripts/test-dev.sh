@@ -24,6 +24,12 @@ cat > "$bin/cargo" <<'EOF'
 [[ $1 == --version ]] && exit 0
 [[ -z ${FORGE_HOME:-} && -z ${CARGO_TARGET_DIR:-} ]] || exit 3
 echo "cargo $*"
+case "$*" in
+    'nextest --version') exit "${PROBE_EXIT:-1}" ;;
+    'nextest run '*) exit "${NEXTEST_EXIT:-0}" ;;
+    'test --doc '*) exit "${DOC_EXIT:-0}" ;;
+    'run --locked --package xtask -- '*) exit "${LOCK_EXIT:-0}" ;;
+esac
 EOF
 cat > "$bin/cargo-nextest" <<'EOF'
 #!/usr/bin/env bash
@@ -37,11 +43,16 @@ cat > "$home/bin/forge" <<'EOF'
 [[ $FORGE_BACKEND == "${EXPECT_BACKEND:-$FORGE_HOME/backend/librustc_codegen_forge.so}" ]] || exit 8
 [[ -z ${FORGE_STORE:-}${FORGE_STORE_S3_BUCKET:-}${FORGE_PGO_USE:-} ]] || exit 9
 echo "forge $*"
+case "$*" in
+    'test --doc '*) exit "${DOC_EXIT:-0}" ;;
+    'run --locked --package xtask -- '*) exit "${LOCK_EXIT:-0}" ;;
+esac
 exit "${FORGE_EXIT:-0}"
 EOF
 cat > "$bin/rustup" <<'EOF'
 #!/usr/bin/env bash
 [[ $1 == --version ]] && exit 0
+[[ $1 == run ]] && exit "${MSRV_EXIT:-0}"
 [[ $RUSTUP_AUTO_INSTALL == 0 ]] || touch "$HOME/unexpected-install"
 [[ $1 == which && " ${INSTALLED-1.100.1} " == *" $3 "* ]]
 EOF
@@ -114,6 +125,45 @@ grep -Fxq 'forge run --locked --package xtask -- ci-fast --ledger conformance/le
 grep -Fxq 'forge clippy --locked -p rk-wire --no-deps --all-targets -- -D warnings' "$work/scoped"
 grep -Fxq 'forge --color=auto test --no-run --locked -p rk-wire' "$work/scoped"
 grep -Fxq 'forge test --doc --locked -p rk-wire' "$work/scoped"
+tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=forge$'
+for override in RUSTKUBE_DEV_TOOL=cargo CI=true; do
+    invoke "$override" ./scripts/verify-crate.sh rk-wire >"$work/scoped"
+    grep -Fxq 'cargo nextest run --locked -p rk-wire' "$work/scoped"
+    tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=cargo$'
+done
+
+scoped_failure() {
+    local expected=$1 status=0
+    shift
+    invoke "$@" >"$work/scoped" 2>"$work/stderr" || status=$?
+    if [[ $status != "$expected" ]] || grep -q 'ALL CHECKS PASSED' "$work/scoped"; then
+        cat "$work/scoped" "$work/stderr" >&2
+        echo "Expected exit $expected, got $status for $*" >&2
+        exit 1
+    fi
+}
+for builder in forge cargo; do
+    scoped_failure 42 RUSTKUBE_DEV_TOOL="$builder" DOC_EXIT=42 ./scripts/verify-crate.sh rk-wire
+    scoped_failure 43 RUSTKUBE_DEV_TOOL="$builder" LOCK_EXIT=43 ./scripts/verify-crate.sh rk-wire
+    grep -Fq 'run --locked --package xtask -- ci-fast' "$work/scoped"
+    scoped_failure 44 RUSTKUBE_DEV_TOOL="$builder" INSTALLED='1.100.1 1.87.0' MSRV_EXIT=44 ./scripts/verify-crate.sh rk-wire --msrv
+done
+
+# A Cargo subcommand can be present without a separate executable.
+mv "$work/.cargo/bin/cargo-nextest" "$work/nextest"
+# A system-wide plugin must not leak into the missing-executable fixtures.
+for cmd in bash dirname git date grep sed uname; do
+    ln -s "$(command -v "$cmd")" "$bin/$cmd"
+done
+scoped_failure 42 PATH="$bin" RUSTKUBE_DEV_TOOL=cargo PROBE_EXIT=0 NEXTEST_EXIT=42 ./scripts/verify-crate.sh rk-wire
+grep -Fxq 'cargo nextest run --locked -p rk-wire' "$work/scoped"
+scoped_failure 2 PATH="$bin" PROBE_EXIT=0 ./scripts/verify-crate.sh rk-wire
+grep -q 'Forge needs a cargo-nextest executable' "$work/stderr"
+for builder in forge cargo; do
+    invoke PATH="$bin" RUSTKUBE_DEV_TOOL="$builder" PROBE_EXIT=1 ./scripts/verify-crate.sh rk-wire >"$work/scoped"
+    grep -Fxq "$builder test --locked -p rk-wire" "$work/scoped"
+done
+mv "$work/nextest" "$work/.cargo/bin/cargo-nextest"
 
 # Cargo stays the tool for formatting, explicit toolchains, CI and releases.
 expect 'cargo check' RUSTKUBE_DEV_TOOL=cargo ./dev check

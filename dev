@@ -2,6 +2,7 @@
 # RustKube development and local benchmarks. Use ./dev setup on a fresh host.
 #
 #   ./dev [cargo-command ...]   Forge v0.2.1 for local builds, checks and tests
+#   ./dev --print-dev-tool      show the builder selected for development tests
 #   ./dev release [z|mixed]     Forge native PGO multicall binary for local/VM benchmarks
 #   ./dev setup [--msrv] [--offline]
 #                               prepare Rust, Clippy, rustfmt and Forge on a host or VM
@@ -44,6 +45,10 @@ case "$tool" in
 esac
 if [[ ${CI:-false} != false && ${CI:-} != 0 ]]; then
     tool=cargo
+fi
+if [[ $1 == --print-dev-tool ]]; then
+    printf '%s\n' "$tool"
+    exit 0
 fi
 
 setup=0
@@ -255,6 +260,7 @@ if [[ $1 == nextest ]]; then
     export CARGO="$forge"
     # Cargo also finds installed plugins outside PATH.
     if [[ -x "$cargo_bin/cargo-nextest" ]]; then exec "$cargo_bin/cargo-nextest" "$@"; fi
+    command -v cargo-nextest >/dev/null 2>&1 || die "Forge needs a cargo-nextest executable. Use RUSTKUBE_DEV_TOOL=cargo for a Cargo-only nextest command."
     exec cargo-nextest "$@"
 fi
 exec "$forge" "$@"

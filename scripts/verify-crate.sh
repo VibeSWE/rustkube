@@ -15,7 +15,7 @@ rustfmt and xtask ci-fast only once):
   2. ./dev xtask ci-fast
   3. ./dev clippy --locked -p <pkg1> [-p <pkg2> ...] --no-deps --all-targets -- -D warnings
   4. ./dev nextest run --locked -p <pkg1> ... + ./dev test --doc --locked -p <pkg1> ...
-     (falls back to `./dev test --locked -p <pkg1> ...` if cargo-nextest is absent)
+     (falls back to `./dev test --locked -p <pkg1> ...` if nextest is unavailable)
   5. [--msrv] rustup run 1.87.0 cargo check --locked -p <pkg1> ... --all-targets
 
 ./dev uses Forge and stops if it cannot run. On a fresh host or VM, run
@@ -138,6 +138,8 @@ run_step() {
     echo "    [verify-crate:${pkg_label}] $label passed (${elapsed}s)"
 }
 
+test_tool=$(./dev --print-dev-tool)
+echo "==> [verify-crate:${pkg_label}] test builder dev_tool=$test_tool"
 run_step "rustfmt check" ./dev fmt --all -- --check
 
 ci_fast_args=(xtask ci-fast --ledger conformance/ledger.toml)
@@ -149,7 +151,8 @@ run_step "xtask ci-fast" ./dev "${ci_fast_args[@]}"
 run_step "clippy (${pkg_flags[*]} --no-deps --all-targets -D warnings)" \
     ./dev clippy --locked "${pkg_flags[@]}" --no-deps --all-targets -- -D warnings
 
-if command -v cargo-nextest >/dev/null 2>&1 || [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-nextest" ]]; then
+if command -v cargo-nextest >/dev/null 2>&1 || [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-nextest" ]] \
+    || RUSTUP_AUTO_INSTALL=0 cargo nextest --version >/dev/null 2>&1; then
     run_step "nextest (${pkg_flags[*]})" ./dev nextest run --locked "${pkg_flags[@]}"
     run_step "doctests (${pkg_flags[*]})" ./dev test --doc --locked "${pkg_flags[@]}"
 else
@@ -168,4 +171,4 @@ fi
 
 total_end=$(date +%s)
 total_elapsed=$((total_end - total_start))
-echo "==> [verify-crate:${pkg_label}] ALL CHECKS PASSED in ${total_elapsed}s"
+echo "==> [verify-crate:${pkg_label}] ALL CHECKS PASSED in ${total_elapsed}s dev_tool=$test_tool"
