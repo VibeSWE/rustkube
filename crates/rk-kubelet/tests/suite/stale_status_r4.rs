@@ -19,7 +19,7 @@ use rk_kubelet::{Kubelet, KubeletConfig};
 
 use crate::harness::{Harness, NS, condition, config, container, pod, status_of, wait_until};
 use crate::regressions_r5::set_image;
-use crate::stale_status::app_status;
+use crate::stale_status::{MISSING_MESSAGE, UNKNOWN, app_status};
 
 fn phase(h: &Harness) -> Option<String> {
     h.pod("web").map(|p| p.status.phase)
@@ -532,11 +532,14 @@ async fn successful_drain_survives_an_immediate_restart() {
 /// attempt 3 is counted once (kubelet_pods.go:2660-2676, the F-340 r4
 /// journal rule), so the replacement is attempt 4 — attempt, container id,
 /// log path and `restartCount` agree, also after another kubelet restart.
-/// The state says the same: `lastState` is attempt 3's loss (137
-/// `ContainerStatusUnknown` under attempt 3's container ID, upstream
-/// `convertContainerStatus` carrying the previous termination,
-/// `kubelet_pods.go:2337-2351`), and the surviving `0.log` is left as it
-/// was — no earlier attempt's log is reused.
+/// The state says the same: `lastState` is attempt 3's loss — upstream
+/// reports the missing running container with `lastState` 137
+/// `ContainerStatusUnknown` / "could not be located" and no container ID
+/// (`kubelet_pods.go:2660-2676`), which the replacement carries
+/// (`convertContainerStatus`, `RestartAllContainersOnContainerExits`,
+/// `kubelet_pods.go:2337-2351`; the runtime holds no older container,
+/// `:2733-2737`), never attempt 2's earlier exit — and the surviving
+/// `0.log` is left as it was: no earlier attempt's log is reused.
 #[tokio::test(start_paused = true)]
 async fn replacement_continues_from_the_local_count_not_the_log_fallback() {
     let (mut cfg, _store) = durable_config();
@@ -609,8 +612,9 @@ async fn replacement_continues_from_the_local_count_not_the_log_fallback() {
         let t = s.last_state.terminated.as_deref();
         assert!(
             t.is_some_and(|t| t.exit_code == 137
-                && t.reason == "ContainerStatusUnknown"
-                && t.container_id.ends_with(&last)),
+                && t.reason == UNKNOWN
+                && t.message == MISSING_MESSAGE
+                && t.container_id.is_empty()),
             "{when}: lastState is not attempt 3's loss: {s:?}"
         );
         assert_eq!(
