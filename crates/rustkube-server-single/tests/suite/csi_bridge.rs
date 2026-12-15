@@ -4030,11 +4030,18 @@ async fn csi_bridge_r10_an_unverified_recovered_pv_is_reverified_for_the_success
     let p2 = b.create_pod(pod("rv-a", NODE, "rv1", false)).await;
     assert_ne!(p2.metadata.uid, p.metadata.uid);
     let c2 = b.planned_csi(&p2).await;
-    until_ok("the successor publishes through the kept stage", || {
-        let (h, u, c) = (Arc::clone(&csi2), p2.metadata.uid.clone(), c2.clone());
-        async move { Bridge::publish_direct(&h, &u, &c).await.map(drop) }
-    })
-    .await;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let e = match Bridge::publish_direct(&csi2, &p2.metadata.uid, &c2).await {
+            Ok(_) => break,
+            Err(e) => e,
+        };
+        assert!(
+            Instant::now() < deadline,
+            "the successor never published through the kept stage: {e}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     assert_eq!(applied(mock, "h-rv1"), (1, 1));
     assert_eq!(called(mock, "NodeUnstageVolume", "h-rv1"), 0);
     b.mounts.apply(&MountEvent::Unpublished {

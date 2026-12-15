@@ -7453,9 +7453,9 @@ async fn r10_a_refused_first_stage_keeps_its_pv_and_never_tears_down_the_conflic
     tokio::time::sleep(Duration::from_millis(800)).await;
     let bytes = saved.lock().unwrap().clone().expect("the record replaced");
     assert_eq!(
-        std::fs::read(gdir.join("vol_data.json")).unwrap(),
-        bytes,
-        "the record refused as another PV's was rewritten"
+        std::fs::read(gdir.join("vol_data.json")).ok(),
+        Some(bytes),
+        "the record refused as another PV's was rewritten or removed"
     );
     assert_eq!(
         d.call_count(NODE_UNSTAGE_VOLUME),

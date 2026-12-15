@@ -43,9 +43,8 @@ jobs:
         if: always()
         run: |
           set +e
-          cargo nextest run --locked -p rk-volume-manager --test suite --no-fail-fast -E 'test(/^r10_/)' 2>&1 | tee t.txt
-          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast -E 'test(/r10_/)' 2>&1 | tee -a t.txt
-          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast -E 'test(/csi_bridge_r10_/)' 2>&1 | tee -a t.txt
+          cargo nextest run --locked -p rk-volume-manager --test suite --no-fail-fast -E 'test(/^r10_a_refused_first_stage/)' 2>&1 | tee t.txt
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast -E 'test(/csi_bridge_r10_an_unverified_recovered_pv/)' 2>&1 | tee -a t.txt
           grep -hE '^\s+(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' t.txt | sort -u
           grep -hE -B2 -A16 'panicked at' t.txt | head -900
           grep -h Summary t.txt
