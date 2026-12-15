@@ -39,9 +39,42 @@ pub struct CheckpointDir {
     /// Fault injection (tests): this many next reads of the named
     /// checkpoint fail as unreadable.
     fail_named_reads: Mutex<BTreeMap<String, u32>>,
-    /// The directory existed before this process opened it
-    /// ([`Self::existed`]).
-    existed: bool,
+    /// How [`Self::open`] found the directory ([`Origin`]).
+    origin: Origin,
+}
+
+/// Name of the F-340 inventory marker ([`CheckpointDir::open`]).
+pub const INVENTORY_FILE: &str = "container_history_inventory";
+
+/// How [`CheckpointDir::open`] found the checkpoint directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Origin {
+    /// It was absent on persistent storage: this open created it atomically
+    /// with the inventory marker `origin=fresh` ([`INVENTORY_FILE`]).
+    Fresh,
+    /// It already existed (its content is whatever an earlier process left).
+    Present,
+    /// It was absent on a `tmpfs` / `ramfs` file system: created plainly,
+    /// with no marker. An absent directory there is an ordinary reboot,
+    /// never evidence that the node's history was wiped.
+    Volatile,
+    /// The in-memory store (tests, `--fake-runtime`).
+    Memory,
+}
+
+/// `statfs(2)` `f_type` of `tmpfs`.
+const TMPFS_MAGIC: i64 = 0x0102_1994;
+/// `statfs(2)` `f_type` of `ramfs`.
+const RAMFS_MAGIC: i64 = 0x8584_58f6;
+
+/// The body of a fresh inventory marker: format, a generation unique to
+/// this creation, and its origin.
+#[must_use]
+pub fn inventory_marker(origin: &str) -> String {
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("v1 {ns:x}-{:x} origin={origin}\n", std::process::id())
 }
 
 /// How a checkpoint read ([`CheckpointDir::load_classified`]).
@@ -75,15 +108,23 @@ impl CheckpointDir {
         Self::memory_store(false)
     }
 
-    /// An in-memory store standing for a checkpoint directory that already
-    /// existed when it was opened ([`Self::existed`]; tests of the F-340
-    /// full-wipe determination).
+    /// An in-memory store standing for a checkpoint directory this process
+    /// created fresh ([`Origin::Fresh`], its inventory marker written; tests
+    /// of the F-340 full-wipe determination).
     #[must_use]
-    pub fn in_memory_present() -> Self {
-        Self::memory_store(true)
+    pub fn in_memory_fresh() -> Self {
+        let s = Self::memory_store(true);
+        s.memory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                INVENTORY_FILE.to_owned(),
+                inventory_marker("fresh").into_bytes(),
+            );
+        s
     }
 
-    fn memory_store(existed: bool) -> Self {
+    fn memory_store(fresh: bool) -> Self {
         Self {
             dir: None,
             memory: Mutex::new(BTreeMap::new()),
@@ -91,18 +132,16 @@ impl CheckpointDir {
             fail_reads: AtomicU32::new(0),
             write_budget: AtomicU32::new(u32::MAX),
             fail_named_reads: Mutex::new(BTreeMap::new()),
-            existed,
+            origin: if fresh { Origin::Fresh } else { Origin::Memory },
         }
     }
 
-    /// The directory was present before this process opened it: its
-    /// content (possibly nothing) is an inventory of the node's state. A
-    /// directory this process had to create, and [`Self::in_memory`] (the
-    /// non-durable default), are no inventory at all: an empty read from
-    /// them proves nothing was lost.
+    /// How [`Self::open`] found the directory. Informational: the F-340
+    /// classification reads the durable marker ([`INVENTORY_FILE`]), never
+    /// this.
     #[must_use]
-    pub fn existed(&self) -> bool {
-        self.existed
+    pub fn origin(&self) -> Origin {
+        self.origin
     }
 
     /// Fault injection (tests): the next `n` reads of checkpoint `name` are
@@ -158,12 +197,28 @@ impl CheckpointDir {
 
     /// Opens (creating it if needed, mode `0700`) the checkpoint directory.
     ///
+    /// F-340 (user decision, rc17): a directory absent on persistent
+    /// storage is a node whose history is gone. It is created **atomically
+    /// with its inventory marker** ([`INVENTORY_FILE`], `origin=fresh`): the
+    /// marker is written and `fsync`ed in a temporary sibling, the sibling
+    /// renamed into place and the parent `fsync`ed, all before this returns
+    /// (so before any pod work). A crash at any point leaves either no
+    /// directory (absent again: fresh again) or the directory with its
+    /// marker — never a directory without one, which reads as an earlier
+    /// installation (`origin=upgrade`, conservative). On `tmpfs` / `ramfs`
+    /// an absent directory is an ordinary reboot: it is created plainly,
+    /// without a marker ([`Origin::Volatile`], warned once).
+    ///
     /// # Errors
-    /// The directory cannot be created or opened.
+    /// The directory cannot be created or opened, or the fresh creation
+    /// (marker write, rename, parent `fsync`) failed.
     pub fn open(dir: &Path) -> Result<Self> {
-        let existed = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
-        std::fs::create_dir_all(dir)
-            .map_err(|e| err(ErrorKind::Volume, format!("checkpoint dir: {e}")))?;
+        let io = |e: std::io::Error| err(ErrorKind::Volume, format!("checkpoint dir: {e}"));
+        let origin = match std::fs::symlink_metadata(dir) {
+            Ok(_) => Origin::Present,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::create(dir)?,
+            Err(e) => return Err(io(e)),
+        };
         let fd = fs::open(
             dir,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -177,7 +232,93 @@ impl CheckpointDir {
             fail_reads: AtomicU32::new(0),
             write_budget: AtomicU32::new(u32::MAX),
             fail_named_reads: Mutex::new(BTreeMap::new()),
-            existed,
+            origin,
+        })
+    }
+
+    /// Creates the absent directory `dir` ([`Self::open`]).
+    fn create(dir: &Path) -> Result<Origin> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let io = |e: std::io::Error| err(ErrorKind::Volume, format!("checkpoint dir: {e}"));
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+            return Err(err(ErrorKind::Volume, "checkpoint dir: no parent"));
+        };
+        std::fs::create_dir_all(parent).map_err(io)?;
+        let mut mk = std::fs::DirBuilder::new();
+        mk.mode(0o700);
+        let volatile = fs::statfs(parent).is_ok_and(|s| {
+            #[allow(clippy::unnecessary_cast)]
+            let t = s.f_type as i64;
+            t == TMPFS_MAGIC || t == RAMFS_MAGIC
+        });
+        if volatile {
+            eprintln!(
+                "kubelet: checkpoint directory {} is on tmpfs/ramfs: container history does not \
+                 survive a reboot, and an absent directory is never taken as a wiped node",
+                dir.display()
+            );
+            match mk.create(dir) {
+                Ok(()) => return Ok(Origin::Volatile),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Ok(Origin::Present);
+                }
+                Err(e) => return Err(io(e)),
+            }
+        }
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(".rk-new");
+        let tmp = parent.join(tmp_name);
+        // A sibling left by a crash before its rename is incomplete: ours.
+        match std::fs::remove_dir_all(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(e)),
+        }
+        mk.create(&tmp).map_err(io)?;
+        let staged = Self::open_plain(&tmp)?;
+        staged.store_synced(INVENTORY_FILE, inventory_marker("fresh").as_bytes())?;
+        drop(staged);
+        match std::fs::rename(&tmp, dir) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                // Created concurrently: someone else's directory.
+                let _gone = std::fs::remove_dir_all(&tmp);
+                return Ok(Origin::Present);
+            }
+            Err(e) => return Err(io(e)),
+        }
+        let pfd = fs::open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| io(e.into()))?;
+        fs::fsync(&pfd).map_err(|e| io(e.into()))?;
+        Ok(Origin::Fresh)
+    }
+
+    /// A store over an existing directory, nothing classified.
+    fn open_plain(dir: &Path) -> Result<Self> {
+        let fd = fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| err(ErrorKind::Volume, format!("checkpoint dir: {e}")))?;
+        Ok(Self {
+            dir: Some(fd),
+            memory: Mutex::new(BTreeMap::new()),
+            fail_writes: AtomicBool::new(false),
+            fail_reads: AtomicU32::new(0),
+            write_budget: AtomicU32::new(u32::MAX),
+            fail_named_reads: Mutex::new(BTreeMap::new()),
+            origin: Origin::Present,
         })
     }
 

@@ -11,9 +11,8 @@ use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
 use rk_kubelet::Kubelet;
-use rk_kubelet::checkpoint::CheckpointDir;
+use rk_kubelet::checkpoint::{CheckpointDir, INVENTORY_FILE};
 use rk_kubelet::fake::{ContainerScript, FakeRuntime};
-use rk_kubelet::prior_checkpoint::PRIOR_FILE;
 use rk_kubelet::status::MESSAGE_MISSING_WAS_RUNNING;
 
 use crate::harness::{Harness, config, container, pod, status_of, wait_until};
@@ -28,7 +27,7 @@ fn starts(h: &Harness, name: &str) -> Vec<String> {
 /// A kubelet over a checkpoint directory that already held its state.
 async fn present() -> Harness {
     let mut cfg = config();
-    cfg.checkpoints = Some(Arc::new(CheckpointDir::in_memory_present()));
+    cfg.checkpoints = Some(Arc::new(CheckpointDir::in_memory_fresh()));
     Harness::start_with(cfg).await
 }
 
@@ -110,7 +109,7 @@ async fn f340_wipe_a_never_container_runs_once_more() {
     partly_done_never_pod(&h).await;
     reboot(
         &mut h,
-        Some(CheckpointDir::in_memory_present()),
+        Some(CheckpointDir::in_memory_fresh()),
         &[(
             "done",
             ContainerScript::exits_after(Duration::from_secs(5), 0),
@@ -155,7 +154,7 @@ async fn f340_wipe_a2_a_running_never_container_fails_as_upstream() {
         running(&h, "job", "once")
     })
     .await;
-    reboot(&mut h, Some(CheckpointDir::in_memory_present()), &[]).await;
+    reboot(&mut h, Some(CheckpointDir::in_memory_fresh()), &[]).await;
     wait_until("job failed", Duration::from_secs(120), || {
         h.pod("job").is_some_and(|p| p.status.phase == "Failed")
     })
@@ -203,7 +202,7 @@ async fn f340_wipe_b_an_ephemeral_container_runs_again() {
         })
     })
     .await;
-    reboot(&mut h, Some(CheckpointDir::in_memory_present()), &[]).await;
+    reboot(&mut h, Some(CheckpointDir::in_memory_fresh()), &[]).await;
     wait_until("debugger ran again", Duration::from_secs(120), || {
         !starts(&h, "debugger").is_empty()
     })
@@ -230,7 +229,7 @@ async fn f340_wipe_c_onfailure_restarts_with_a_warning() {
         running(&h, "job", "a")
     })
     .await;
-    reboot(&mut h, Some(CheckpointDir::in_memory_present()), &[]).await;
+    reboot(&mut h, Some(CheckpointDir::in_memory_fresh()), &[]).await;
     wait_until("a restarted", Duration::from_secs(120), || {
         !starts(&h, "a").is_empty() && running(&h, "job", "a")
     })
@@ -268,15 +267,15 @@ async fn f340_wipe_d_an_ordinary_reboot_replays_nothing() {
     h.kubelet.shutdown().await;
 }
 
-/// (e) The kubelet history cannot be read when the kubelet opens it (the
-/// runtime is empty): no wipe, nothing runs again, even once a retry reads
-/// it.
+/// (e) The inventory marker cannot be read when the kubelet opens it (the
+/// runtime is empty): no wipe, nothing runs again, even once a retry could
+/// read it (F340-R4-1: only a marker read at open is evidence).
 #[tokio::test(start_paused = true)]
 async fn f340_wipe_e_a_read_error_is_never_a_wipe() {
     let mut h = present().await;
     partly_done_never_pod(&h).await;
-    let store = CheckpointDir::in_memory_present();
-    store.fail_reads_of(PRIOR_FILE, 1);
+    let store = CheckpointDir::in_memory_fresh();
+    store.fail_reads_of(INVENTORY_FILE, 1);
     reboot(&mut h, Some(store), &[]).await;
     assert_no_replay(&h, "read error").await;
     h.kubelet.shutdown().await;
@@ -320,7 +319,7 @@ async fn f340_wipe_h_a_terminal_pod_is_never_restarted() {
         h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
     })
     .await;
-    reboot(&mut h, Some(CheckpointDir::in_memory_present()), &[]).await;
+    reboot(&mut h, Some(CheckpointDir::in_memory_fresh()), &[]).await;
     tokio::time::sleep(Duration::from_secs(120)).await;
     assert!(
         starts(&h, "once").is_empty() && h.ops_matching("create_sandbox").is_empty(),
