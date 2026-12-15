@@ -18,10 +18,9 @@
 //! absent (ROLLBACK-RESIDUE-STORAGECLASS, ROLLBACK-RESIDUE-NODECONFIG): K3s
 //! has no reconciler that removes a `StorageClass` or a ConfigMap it does not
 //! define. [`RESIDUES`] lists them all, with what marks each as RustKube's.
-//! It also lists every namespace's `kube-root-ca.crt` that carries
-//! RustKube's cluster CA (ROLLBACK-RESIDUE-KUBE-ROOT-CA), which needs no
-//! baseline: K3s's root-CA publisher rewrites it anyway, only too late for a
-//! client that read the wrong CA first.
+//! It also lists every namespace's `kube-root-ca.crt` (ROLLBACK-RESIDUE-KUBE-ROOT-CA).
+//! Version two records the original maps and counts all records so missing
+//! history cannot masquerade as an empty baseline.
 //!
 //! So import keeps, in the same checkpoint as the objects themselves, the
 //! exact stored bytes of every imported `ClusterRole`, `ClusterRoleBinding`,
@@ -46,7 +45,7 @@ pub const BASELINE_PREFIX: &str = "/registry/rustkube.internal/import-baseline/"
 /// value), even when the source holds no baselined object.
 pub const BASELINE_COMPLETE_KEY: &str = "/registry/rustkube.internal/import-baseline-complete";
 
-/// Value of [`BASELINE_COMPLETE_KEY`].
+/// Original format. It did not cover namespace CA ConfigMaps.
 pub const BASELINE_FORMAT: &[u8] = b"rustkube.io/import-baseline/v1";
 
 /// The ConfigMap every API server publishes its client and request-header
@@ -74,12 +73,7 @@ pub enum Owner {
     BuiltinStorageClass(&'static str),
     /// An object carrying this label.
     Label(&'static str, &'static str),
-    /// A ConfigMap whose `data["ca.crt"]` holds exactly the certificates of
-    /// RustKube's cluster CA, as RustKube's root-CA publisher writes it. The
-    /// export learns that CA from the source's own
-    /// `extension-apiserver-authentication` (`client-ca-file`, the same
-    /// cluster CA); without it nothing matches and every copy is kept. Never
-    /// baselined, and dropped whether or not the baseline holds the name.
+    /// Namespace root CA. Only the v2 baseline records originals.
     ClusterCa,
 }
 
@@ -114,7 +108,7 @@ const fn rbac(id: ResourceId, kind: &'static str) -> Residue {
 }
 
 /// Every object RustKube's bootstrap creates or edits on a cluster it
-/// serves. Import records the baseline of each (but [`Owner::ClusterCa`]);
+/// serves. Import records the baseline of each;
 /// the rollback export drops a copy only when its [`Owner`] marks it
 /// RustKube's AND the baseline does not hold it (see `export_rbac`).
 pub const RESIDUES: [Residue; 8] = {
@@ -192,7 +186,7 @@ pub fn residue(id: ResourceId, key: &str) -> Option<&'static Residue> {
 /// Whether the object stored at `key` (of resource `id`) is baselined.
 #[must_use]
 pub fn is_baselined(id: ResourceId, key: &str) -> bool {
-    residue(id, key).is_some_and(|r| r.owner != Owner::ClusterCa)
+    residue(id, key).is_some()
 }
 
 /// The baseline record key of the object stored at `object_key`.
@@ -212,24 +206,45 @@ pub fn object_key(record_key: &str) -> Option<String> {
 /// The baseline of a keyspace (object key -> stored bytes), or `None` when
 /// its [`BASELINE_COMPLETE_KEY`] is missing or carries another format.
 pub fn collect<'a>(kvs: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Option<Baseline> {
-    let mut complete = false;
+    let mut marker = None;
     let mut objects = BTreeMap::new();
     for (key, value) in kvs {
         let Ok(key) = core::str::from_utf8(key) else {
             continue;
         };
         if key == BASELINE_COMPLETE_KEY {
-            complete = value == BASELINE_FORMAT;
+            marker = Some(value);
         } else if let Some(obj) = object_key(key) {
             objects.insert(obj, value.to_vec());
         }
     }
-    complete.then_some(Baseline { objects })
+    let marker = marker?;
+    let coverage = if marker == BASELINE_FORMAT {
+        Coverage::Legacy
+    } else if marker == complete_marker(u64::try_from(objects.len()).ok()?) {
+        Coverage::All
+    } else {
+        return None;
+    };
+    Some(Baseline { objects, coverage })
+}
+
+pub(super) fn complete_marker(records: u64) -> Vec<u8> {
+    format!("rustkube.io/import-baseline/v2/{records}").into_bytes()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Coverage {
+    #[default]
+    Unknown,
+    Legacy,
+    All,
 }
 
 /// A store's import baseline.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Baseline {
+    pub(super) coverage: Coverage,
     /// Object key -> the exact bytes import stored for it.
     pub objects: BTreeMap<String, Vec<u8>>,
 }
@@ -264,6 +279,22 @@ mod tests {
     }
 
     #[test]
+    fn v2_counts_records_and_distinguishes_empty_from_incomplete() {
+        let key = BASELINE_COMPLETE_KEY.as_bytes();
+        let empty = complete_marker(0);
+        let one = complete_marker(1);
+        assert_eq!(
+            collect([(key, empty.as_slice())]).unwrap().coverage,
+            Coverage::All
+        );
+        assert!(collect([(key, one.as_slice())]).is_none());
+        assert_eq!(
+            collect([(key, BASELINE_FORMAT)]).unwrap().coverage,
+            Coverage::Legacy
+        );
+    }
+
+    #[test]
     fn the_storage_class_and_node_config_residues_are_baselined_by_exact_name() {
         let sc = residue(
             ResourceId::StorageClasses,
@@ -293,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn every_kube_root_ca_is_a_residue_but_none_is_baselined() {
+    fn every_kube_root_ca_is_baselined() {
         for key in [
             "/registry/configmaps/default/kube-root-ca.crt",
             "/registry/configmaps/team-a/kube-root-ca.crt",
@@ -303,7 +334,7 @@ mod tests {
                 Some(Owner::ClusterCa),
                 "{key}"
             );
-            assert!(!is_baselined(ResourceId::ConfigMaps, key), "{key}");
+            assert!(is_baselined(ResourceId::ConfigMaps, key), "{key}");
         }
         assert_eq!(
             residue(

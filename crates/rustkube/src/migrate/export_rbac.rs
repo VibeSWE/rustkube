@@ -465,6 +465,7 @@ mod tests {
     fn rollback(base: &[(String, Vec<u8>)]) -> RbacRollback {
         RbacRollback::new(
             Baseline {
+                coverage: crate::migrate::import_baseline::Coverage::All,
                 objects: base.iter().cloned().collect(),
             },
             None,
@@ -877,6 +878,7 @@ mod tests {
         let k3s_copy = config_map("default", "kube-root-ca.crt", &[("ca.crt", K3S_CA)]);
         let based = RbacRollback::new(
             Baseline {
+                coverage: crate::migrate::import_baseline::Coverage::All,
                 objects: [(key, k3s_copy)].into_iter().collect(),
             },
             ca,

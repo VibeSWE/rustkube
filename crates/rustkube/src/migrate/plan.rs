@@ -70,7 +70,7 @@ use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::Value;
 
 use super::adopted_pv::{ADOPTED_PV_PREFIX, AdoptedPvRecord, is_adopted_local_path};
-use super::import_baseline::{self, BASELINE_COMPLETE_KEY, BASELINE_FORMAT, BASELINE_PREFIX};
+use super::import_baseline::{self, BASELINE_COMPLETE_KEY, BASELINE_PREFIX};
 use super::source::{Source, SourceKv};
 
 /// `rustkube_server_single::authz::KEY_BOOTSTRAP_MARKER` (pinned by a test).
@@ -1144,11 +1144,11 @@ impl Planner {
             return;
         };
         let e = if self.rustkube_source {
-            let Some(kv) = self.source_baseline.get(rec.as_bytes()) else {
+            let Some(kv) = self.source_baseline.remove(rec.as_bytes()) else {
                 return;
             };
-            let (c, m, v) = map_revs(kv, self.offset).unwrap_or(revs);
-            entry(kv.key.clone(), kv.value.clone(), c, m, v)
+            let (c, m, v) = map_revs(&kv, self.offset).unwrap_or(revs);
+            entry(kv.key, kv.value, c, m, v)
         } else {
             let (c, m, v) = revs;
             entry(rec.into_bytes(), value.to_vec(), c, m, v)
@@ -1574,6 +1574,7 @@ pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_token
     }
     p.rustkube_source = !p.markers.is_empty()
         || !p.source_adopted.is_empty()
+        || !p.source_baseline.is_empty()
         || p.source_baseline_complete.is_some();
     for (kv, key) in rest {
         p.other(kv, key);
@@ -1632,6 +1633,17 @@ fn seed_markers(p: &mut Planner, head: u64) {
 /// source carries its own marker (none if it has none: its export refuses).
 fn seed_baseline_complete(p: &mut Planner, head: u64) {
     let kv = if p.rustkube_source {
+        // Deleted objects have history but no live row. Carry the private
+        // record for the count and for replacement detection, never as an API object.
+        for (_, record) in core::mem::take(&mut p.source_baseline) {
+            let (c, m, v) = map_revs(&record, p.offset).unwrap_or((
+                Revision(head),
+                Revision(head),
+                record.version.max(1),
+            ));
+            p.entries.push(entry(record.key, record.value, c, m, v));
+            p.report.import_baseline_records += 1;
+        }
         let Some(kv) = p.source_baseline_complete.take() else {
             return;
         };
@@ -1641,7 +1653,7 @@ fn seed_baseline_complete(p: &mut Planner, head: u64) {
     } else {
         entry(
             BASELINE_COMPLETE_KEY.as_bytes().to_vec(),
-            BASELINE_FORMAT.to_vec(),
+            import_baseline::complete_marker(p.report.import_baseline_records),
             Revision(head),
             Revision(head),
             1,

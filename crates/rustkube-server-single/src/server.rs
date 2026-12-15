@@ -2678,6 +2678,7 @@ async fn prepare_pki_and_server_store(
         let _init_lock = init_lock;
         // F-043: a restored data dir is verified and opened before anything is written.
         let early = open_restored_storage_first(&cfg, &stop)?;
+        let fresh = claim_new_native_store(&cfg, early.is_some())?;
         let init = init_dirs_and_pki(&cfg).and_then(|pki| {
             let encryption = cfg.kms.as_ref().map(build_encryption_config).transpose()?;
             Ok((pki, encryption))
@@ -2693,6 +2694,9 @@ async fn prepare_pki_and_server_store(
             crate::store::verify_single_encryption_marker(&raft, encryption.as_ref()),
             Some(&raft),
         )?;
+        if fresh {
+            shutdown_early_on_err(record_empty_native_baseline(&raft), Some(&raft))?;
+        }
         Ok::<_, ServerError>((pki, ServerStore::single(raft, encryption)))
     });
     tokio::select! {
@@ -2723,6 +2727,7 @@ async fn prepare_pki_and_storage(
         let _init_lock = init_lock;
         // F-043: a restored data dir is verified and opened before anything is written.
         let early = open_restored_storage_first(&cfg, &stop)?;
+        let fresh = claim_new_native_store(&cfg, early.is_some())?;
         let pki = shutdown_early_on_err(init_dirs_and_pki(&cfg), early.as_ref())?;
         let store = match early {
             Some(store) => store,
@@ -2733,6 +2738,9 @@ async fn prepare_pki_and_storage(
             crate::store::verify_single_encryption_marker(&store, None),
             Some(&store),
         )?;
+        if fresh {
+            shutdown_early_on_err(record_empty_native_baseline(&store), Some(&store))?;
+        }
         Ok::<_, ServerError>((pki, store))
     });
 
@@ -2827,6 +2835,44 @@ fn open_restored_retrying(
         std::thread::sleep(backoff.min(deadline - now));
         backoff = (backoff * 2).min(RESTORED_LOCK_MAX_BACKOFF);
     }
+}
+
+/// Under the data-dir init lock, only a successful exclusive mkdir
+/// establishes a new native store. A retry after a crash, even with an
+/// empty directory, has no such proof. Restores are opened separately.
+fn claim_new_native_store(cfg: &ServerConfig, restored: bool) -> Result<bool, ServerError> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    if restored || cfg.storage != StorageMode::Durable {
+        return Ok(false);
+    }
+    match std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(cfg.store_dir())
+    {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(err_storage(format!("create private store directory: {e}"))),
+    }
+}
+
+/// A new native store has a known empty pre-bootstrap baseline. Never
+/// manufacture one for an old archive or a newly joined HA replica.
+fn record_empty_native_baseline(store: &RaftStore) -> Result<(), ServerError> {
+    use rk_store_api::{BatchOp, BatchTxnRequest, ExpectRev, INITIAL_REVISION};
+    let snapshot = store.mvcc().snapshot();
+    let head = snapshot.revision();
+    if head.get() != INITIAL_REVISION || !snapshot.is_empty() {
+        return Err(err_storage("new store was not empty before bootstrap"));
+    }
+    let op = BatchOp::put(
+        "/registry/rustkube.internal/import-baseline-complete",
+        "rustkube.io/import-baseline/v2/0",
+    )
+    .with_expect(ExpectRev::Absent);
+    store
+        .batch_txn_blocking(BatchTxnRequest::new(vec![op]).with_expect_head(head))
+        .map_err(|e| err_storage(format!("commit empty native rollback baseline: {e}")))?;
+    Ok(())
 }
 
 /// The private `0700` dirs, then the PKI (loaded, or bootstrapped on first start).

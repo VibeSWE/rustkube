@@ -1075,3 +1075,36 @@ fn rollback_export_keeps_an_operator_class_and_a_baselined_node_config_alone() {
         "{dropped:?}"
     );
 }
+
+#[test]
+fn native_baseline_requires_fresh_directory_and_survives_restart() {
+    use rustkube::migrate::import_baseline::BASELINE_COMPLETE_KEY;
+
+    let marker = |dir: &Path| {
+        let store = open_served_store(dir);
+        let value = store
+            .mvcc()
+            .snapshot()
+            .get(BASELINE_COMPLETE_KEY.as_bytes())
+            .map(|e| (e.value.clone(), e.create_rev, e.mod_rev));
+        store.shutdown();
+        value
+    };
+    let root = test_dir("fresh-native-history");
+    let (dir, ()) = with_server(&root, async |_| {});
+    let first = marker(&dir).unwrap();
+    assert_eq!(first.0.as_ref(), b"rustkube.io/import-baseline/v2/0");
+    assert_eq!(first.1.get(), rk_store_api::INITIAL_REVISION + 1);
+    assert_eq!(first.1, first.2);
+    with_server(&root, async |_| {});
+    assert_eq!(marker(&dir), Some(first));
+
+    // Interrupted between directory claim and record commit. No inference
+    // on retry, before or after the first successful bootstrap.
+    let interrupted = test_dir("interrupted-native-history");
+    std::fs::create_dir_all(interrupted.join("server/store")).unwrap();
+    let (dir, ()) = with_server(&interrupted, async |_| {});
+    assert!(marker(&dir).is_none());
+    with_server(&interrupted, async |_| {});
+    assert!(marker(&dir).is_none());
+}
