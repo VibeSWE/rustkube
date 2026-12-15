@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc as std_mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rk_stream::Role;
 use rk_stream::spdy::frame::rst;
@@ -81,6 +81,26 @@ fn lines_of(stdout: std::process::ChildStdout) -> std_mpsc::Receiver<String> {
         }
     });
     rx
+}
+
+/// Child exit can precede the reader's final send. Drain until its sender drops,
+/// with one deadline for the entire remaining output.
+async fn drain_stdout(lines: std_mpsc::Receiver<String>, role: &str) -> Vec<String> {
+    tokio::task::spawn_blocking(move || {
+        let mut output = Vec::new();
+        let deadline = Instant::now() + T;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match lines.recv_timeout(remaining) {
+                Ok(line) => output.push(line),
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => return Ok(output),
+                Err(std_mpsc::RecvTimeoutError::Timeout) => break,
+            }
+        }
+        Err(output)
+    })
+    .await
+    .expect("join Go stdout drain")
+    .unwrap_or_else(|output| panic!("timed out draining Go {role} stdout: {output:#?}"))
 }
 
 async fn read_all(stream: &mut SpdyStream) -> Vec<u8> {
@@ -202,7 +222,7 @@ async fn go_spdystream_client_against_rk_stream_server() {
         .await
         .unwrap()
         .unwrap();
-    let output: Vec<String> = lines.try_iter().collect();
+    let output = drain_stdout(lines, "client").await;
     assert!(status.success(), "Go client failed: {output:#?}");
     assert!(output.iter().any(|l| l == "GO-CLIENT OK"), "{output:#?}");
     for check in [
@@ -396,7 +416,7 @@ async fn rk_stream_client_against_go_spdystream_server() {
         .await
         .unwrap()
         .unwrap();
-    let output: Vec<String> = lines.try_iter().collect();
+    let output = drain_stdout(lines, "server").await;
     assert!(status.success(), "Go server failed: {output:#?}");
     assert!(output.iter().all(|l| !l.starts_with("FAIL")), "{output:#?}");
     for check in [
