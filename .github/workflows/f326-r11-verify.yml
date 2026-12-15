@@ -27,9 +27,9 @@ jobs:
       matrix:
         sha:
           - 3b0c87d4d1e68a6996b89dc7885ad6e748f8b66b
-          - 0d2a6d9f5c8d0fc5086c32460739feb62b0bc808
-          - 30b9cdd7e4076243dfea0b2ec6bb3be7c55a35b8
-          - 82132ffb0e5c6e68d2a661c04298d1f85fa7445b
+          - 7a236ba241b15fcff0c9585bfe823147f63f14da
+          - ff2b98de84fb71db08fd297f69131d44b3a0cf4b
+          - fa6bfd8658b7e37fa10599b44db1179b24949f22
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,7 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 82132ffb0e5c6e68d2a661c04298d1f85fa7445b
+          ref: fa6bfd8658b7e37fa10599b44db1179b24949f22
       - uses: dtolnay/rust-toolchain@1.85.0
       - name: HEAD
         run: git log --oneline -1
@@ -70,7 +70,7 @@ jobs:
       matrix:
         include:
           - name: r11-head
-            sha: 82132ffb0e5c6e68d2a661c04298d1f85fa7445b
+            sha: fa6bfd8658b7e37fa10599b44db1179b24949f22
             server: ""
             sched: "--skip no-test-is-skipped"
             suite: "d26 d29 d30 fresh_ready_heartbeat_survives_restart"
@@ -80,22 +80,22 @@ jobs:
             sched: ""
             suite: "d29 d30"
           - name: nc-gate-mutation
-            sha: f9d8490050f4e53fc3220b8df9b0259ff4cf1476
+            sha: c017a0b397abaa83e1ed55b3e955026641d27668
             server: "d26"
             sched: "r11"
             suite: "d30"
           - name: nc-uid-mutation
-            sha: 71211c39bdd57589326ca340833492a250b9d615
+            sha: 089c6e717d9dc52f26d8b0d59f46d84c61f7535c
             server: "d26"
             sched: "r11"
             suite: ""
           - name: nc-selfwrites-mutation
-            sha: 596a98dbec8790d7e43c8dc03859fa4a37279612
+            sha: a888b22eba89286f7fa7a4e3fd32d154aa5f5e2c
             server: "d32"
             sched: ""
             suite: ""
           - name: nc-empty-mutation
-            sha: 2c0bdf976f13964314e1e98c93a9a85df9488395
+            sha: 7a2092aa3f5535adc7b4ab93cb112e1e7ca07293
             server: "d32"
             sched: ""
             suite: ""
