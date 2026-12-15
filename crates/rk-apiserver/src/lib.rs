@@ -83,6 +83,7 @@ pub mod registry;
 pub mod rest;
 pub mod selector;
 pub mod server;
+pub(crate) mod server_trust;
 pub mod ssa;
 pub mod subresource;
 pub(crate) mod table;
