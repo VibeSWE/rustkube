@@ -3726,7 +3726,7 @@ async fn seed_status_node(b: &Bridge, in_use: &[String]) {
         .await
         .expect("create the status node");
     let r = &b.remote;
-    eventually("volumesInUse seeded", move || async move {
+    Box::pin(eventually("volumesInUse seeded", move || async move {
         let mut node = r
             .get_typed::<NodeObj>(
                 &admin(),
@@ -3741,7 +3741,7 @@ async fn seed_status_node(b: &Bridge, in_use: &[String]) {
             .await
             .ok()
             .map(drop)
-    })
+    }))
     .await;
 }
 
@@ -3766,7 +3766,7 @@ async fn stored_in_use(b: &Bridge) -> Vec<String> {
 async fn status_sync(b: &Bridge, vm: &HostVolumeManager) -> Option<String> {
     let cfg = rk_kubelet::config::KubeletConfig::new(STATUS_NODE);
     let mut reporter = rk_kubelet::node::NodeStatusReporter::default();
-    let (out, hint) = rk_kubelet::node::sync_node_status_volumes(
+    let (out, hint) = Box::pin(rk_kubelet::node::sync_node_status_volumes(
         &mut reporter,
         vm,
         &b.remote,
@@ -3774,7 +3774,7 @@ async fn status_sync(b: &Bridge, vm: &HostVolumeManager) -> Option<String> {
         &cfg,
         rk_kubelet::node::HealthSnapshot::default(),
         std::time::SystemTime::now(),
-    )
+    ))
     .await;
     out.expect("node status update");
     hint
@@ -3798,7 +3798,7 @@ async fn csi_bridge_r10_volumes_in_use_never_shrinks_before_reconstruction_compl
     b.node_csi.shutdown();
     let unique = format!("kubernetes.io/csi/{REC}^h-iu");
     let stale = format!("kubernetes.io/csi/{REC}^h-gone");
-    seed_status_node(&b, &[unique.clone(), stale.clone()]).await;
+    Box::pin(seed_status_node(&b, &[unique.clone(), stale.clone()])).await;
     // A corrupt record of another stage: the first clean pass needs it gone.
     let corrupt = rk_volume_manager::KubeletPaths::new(csi_root(&b.data.join("kubelet")))
         .csi_global_dir(REC, "h-corrupt");
@@ -3810,7 +3810,7 @@ async fn csi_bridge_r10_volumes_in_use_never_shrinks_before_reconstruction_compl
     let host = Arc::clone(&csi2) as Arc<dyn CsiVolumeHost>;
     let vm = HostVolumeManager::new(&b.data.join("kubelet"), false).with_csi(host);
     for round in 0..3 {
-        let hint = status_sync(&b, &vm).await;
+        let hint = Box::pin(status_sync(&b, &vm)).await;
         let stored = stored_in_use(&b).await;
         assert!(
             stored.contains(&unique) && stored.contains(&stale),
@@ -3834,7 +3834,9 @@ async fn csi_bridge_r10_volumes_in_use_never_shrinks_before_reconstruction_compl
     )
     .await;
     assert!(hint.contains("Hint"), "{hint}");
-    status_sync(&b, &vm).await.expect("still not synced");
+    Box::pin(status_sync(&b, &vm))
+        .await
+        .expect("still not synced");
     let stored = stored_in_use(&b).await;
     assert!(
         stored.contains(&unique) && stored.contains(&stale),
@@ -3845,7 +3847,7 @@ async fn csi_bridge_r10_volumes_in_use_never_shrinks_before_reconstruction_compl
         vmr.volumes_in_use_synced().ok()
     })
     .await;
-    assert_eq!(status_sync(&b, &vm).await, None);
+    assert_eq!(Box::pin(status_sync(&b, &vm)).await, None);
     assert_eq!(
         stored_in_use(&b).await,
         std::slice::from_ref(&unique),
@@ -3941,10 +3943,10 @@ async fn csi_bridge_r10_an_attachable_volume_is_staged_only_once_reported_in_use
         in_use(&b.node_csi, ATT_IU, "h-aiu"),
         "left volumesInUse before its unstage succeeded"
     );
-    seed_status_node(&b, &[]).await;
+    Box::pin(seed_status_node(&b, &[])).await;
     let host = Arc::clone(&b.node_csi) as Arc<dyn CsiVolumeHost>;
     let vm = HostVolumeManager::new(&b.data.join("kubelet"), false).with_csi(host);
-    assert_eq!(status_sync(&b, &vm).await, None);
+    assert_eq!(Box::pin(status_sync(&b, &vm)).await, None);
     assert!(
         stored_in_use(&b).await.contains(&unique),
         "the Node stopped reporting a volume whose unstage is held"
@@ -4036,9 +4038,8 @@ async fn csi_bridge_r10_an_unverified_recovered_pv_is_reverified_for_the_success
     let c2 = b.planned_csi(&p2).await;
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
-        let e = match Bridge::publish_direct(&csi2, &p2.metadata.uid, &c2).await {
-            Ok(_) => break,
-            Err(e) => e,
+        let Err(e) = Bridge::publish_direct(&csi2, &p2.metadata.uid, &c2).await else {
+            break;
         };
         assert!(
             Instant::now() < deadline,
