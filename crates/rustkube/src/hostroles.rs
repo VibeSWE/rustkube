@@ -645,7 +645,8 @@ pub fn server_input(
         .as_deref()
         .ok_or_else(|| format!("{SERVER_UNIT} has no ExecStart="))?;
     let args = exec_args(exec, "server", env).map_err(|e| format!("{SERVER_UNIT}: {e}"))?;
-    let config = read_config(&args, env.get("RUSTKUBE_CONFIG").map(String::as_str))
+    // NEGATIVE CONTROL A2-3: the service env file's config selector is ignored.
+    let config = read_config(&args, env.get("NEGATIVE_CONTROL_A2_3").map(String::as_str))
         .map_err(|e| format!("{SERVER_UNIT}: its configuration {e}"))?;
     Ok(ServerInput { args, config })
 }
