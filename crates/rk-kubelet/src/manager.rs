@@ -1884,38 +1884,28 @@ async fn node_status_loop<E: KubeletEnv>(
             report_unfiltered_pods(&sh, &node_uid).await;
         }
         holds = snap.pod_network_holds;
-        // rc17 audit2 r10 (A), RC16FC-05-R9-01: until the volume state has
-        // synced (reconstruction complete with no scan error), the stored
-        // `volumesInUse` is kept beside the current list (upstream
-        // `nodestatus.VolumesInUse` waits for `ReconcilerStatesHasBeenSynced`).
-        let synced = sh.deps.volumes.volumes_in_use_synced();
-        let in_use = sh.deps.volumes.volumes_in_use();
-        if let Err(hint) = &synced {
-            warn_volumes_unsynced(&sh, &node_uid, hint, &mut unsynced_warned).await;
-        }
         reporter.set_runtime_handlers(crate::node::runtime_handlers(&*sh.deps.runtime));
         reporter.set_device_resources(sh.devices.as_ref().map_or_else(
             || sh.former_devices.clone(),
             crate::devices::DeviceManager::node_resources,
         ));
-        let out = reporter
-            .sync_volumes_in_use(
-                &*sh.deps.client,
-                &sh.ctx,
-                &sh.config,
-                snap,
-                sh.deps.clock.now(),
-                &in_use,
-                synced.is_err(),
-            )
-            .await;
-        // Upstream `markVolumesFromNode`: what the stored Node now reports
-        // in use (after a successful update, or as fetched when none was
-        // due) is what an attachable volume's stage waits for.
-        if let Ok((_, reported)) = &out {
-            sh.deps.volumes.mark_volumes_reported_in_use(reported);
+        // rc17 audit2 r10 (A), RC16FC-05-R9-01/-02: the stored
+        // `volumesInUse` is kept until the volume state synced, and what the
+        // stored Node then reports in use releases waiting stages.
+        let (out, unsynced) = crate::node::sync_node_status_volumes(
+            &mut reporter,
+            &*sh.deps.volumes,
+            &*sh.deps.client,
+            &sh.ctx,
+            &sh.config,
+            snap,
+            sh.deps.clock.now(),
+        )
+        .await;
+        if let Some(hint) = &unsynced {
+            warn_volumes_unsynced(&sh, &node_uid, hint, &mut unsynced_warned).await;
         }
-        match out.map(|(outcome, _)| outcome) {
+        match out {
             Ok(NodeStatusOutcome::Updated) => {
                 lock(&stats).node_status_updates += 1;
                 published_ready.store(snap.runtime_ready && snap.network_ready, Ordering::Release);

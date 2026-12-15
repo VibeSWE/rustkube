@@ -1915,6 +1915,121 @@ mod tests {
         csi2.shutdown();
     }
 
+    /// [RC16FC-05-R9-06] rc17 audit2 r10 (C): one teardown path. A
+    /// built-in publication whose pod journal did not survive the restart
+    /// (both driver records and the global record kept) is fed into the
+    /// volume manager, which unpublishes it through its journaled
+    /// operation; the stage is never unstaged by the sweep: it stays until
+    /// the synced pod list confirms it unowned, and an assigned successor's
+    /// pass (it names the volume) keeps it even then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r10_an_orphan_publication_is_torn_down_only_through_the_manager() {
+        use rk_csi_local::PublicationKind;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
+        let csi = csi.expect("the node CSI stack starts unprivileged");
+        csi.driver()
+            .create_volume(&CreateVolumeRequest {
+                name: "pvc-orph".to_owned(),
+                capacity_range: Some(CapacityRange {
+                    required_bytes: 1 << 20,
+                    limit_bytes: 0,
+                }),
+                volume_capabilities: vec![VolumeCapability::mount(
+                    "",
+                    Vec::new(),
+                    AccessModeKind::SingleNodeWriter,
+                )],
+                ..CreateVolumeRequest::default()
+            })
+            .expect("CreateVolume");
+        let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
+        let m = Arc::clone(&mgr);
+        blocking(move || m.setup("uid-2", &csi_plan("pvc-orph")))
+            .await
+            .expect("setup");
+        csi.shutdown();
+        drop(mgr);
+        let journals: Vec<PathBuf> = walk(&csi.root().join("pods/uid-2"))
+            .into_iter()
+            .filter(|f| f.ends_with("vol_data.json"))
+            .collect();
+        assert_eq!(journals.len(), 1, "{journals:?}");
+        std::fs::remove_file(&journals[0]).expect("remove the pod journal");
+        let kinds = |c: &NodeCsi| -> (usize, usize) {
+            let r = c.driver().publication_records();
+            (
+                r.iter()
+                    .filter(|p| p.kind == PublicationKind::Publish)
+                    .count(),
+                r.iter()
+                    .filter(|p| p.kind == PublicationKind::Stage)
+                    .count(),
+            )
+        };
+        assert_eq!(kinds(&csi), (1, 1));
+
+        let (host2, csi2) = node_csi_host(&data, &kubelet, "node-a");
+        let csi2 = csi2.expect("restart");
+        let mgr2 = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host2));
+        let m = Arc::clone(&mgr2);
+        blocking(move || m.teardown("uid-2"))
+            .await
+            .expect("teardown after restart");
+        assert_eq!(
+            kinds(&csi2),
+            (0, 1),
+            "the orphan's teardown unstaged the stage before the synced pod list confirmed it"
+        );
+        let global = rk_volume_manager::KubeletPaths::new(csi2.root().to_path_buf())
+            .csi_global_dir(DRIVER_NAME, "pvc-orph");
+        assert!(
+            rk_volume_manager::VolData::load(&global)
+                .expect("record")
+                .is_some(),
+            "the stage's record is kept"
+        );
+        // An assigned successor's pass names the volume: still kept.
+        let wanted = BTreeSet::from([("pvc-orph".to_owned(), "pvc-orph".to_owned())]);
+        assert!(csi2.manager.confirm_unowned_stages(&wanted).is_empty());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(kinds(&csi2), (0, 1), "unstaged while a successor wants it");
+        // A later pass without it releases the stage.
+        assert!(
+            !csi2
+                .manager
+                .confirm_unowned_stages(&BTreeSet::new())
+                .is_empty()
+        );
+        for _ in 0..400 {
+            if kinds(&csi2) == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(kinds(&csi2), (0, 0));
+        csi2.shutdown();
+    }
+
+    /// Every file under `dir` (recursively).
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() && !p.is_symlink() {
+                    stack.push(p);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn external_csi_plugins_are_discovered_and_routed_through_node_csi() {
         use rk_csi_node::mock::{MockCsiDriver, MockRegistrar, MountEvent};

@@ -1033,6 +1033,35 @@ impl NodeStatusReporter {
     }
 }
 
+/// One node status sync carrying the volume manager's in-use report (the
+/// kubelet's node status loop; rc17 audit2 r10 (A)): until `volumes` has
+/// synced ([`crate::volumes::VolumeManager::volumes_in_use_synced`]) the
+/// stored `volumesInUse` is kept beside the current list (upstream sets it
+/// only once `ReconcilerStatesHasBeenSynced`), and what the stored Node
+/// then reports in use is handed back to `volumes` (upstream
+/// `markVolumesFromNode`). Returns the outcome and, while `volumes` has not
+/// synced, its operator hint.
+pub async fn sync_node_status_volumes<C: RkClient, V: crate::volumes::VolumeManager + ?Sized>(
+    reporter: &mut NodeStatusReporter,
+    volumes: &V,
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &KubeletConfig,
+    health: HealthSnapshot,
+    now: SystemTime,
+) -> (Result<NodeStatusOutcome>, Option<String>) {
+    let synced = volumes.volumes_in_use_synced();
+    let in_use = volumes.volumes_in_use();
+    let out = reporter
+        .sync_volumes_in_use(client, ctx, cfg, health, now, &in_use, synced.is_err())
+        .await
+        .map(|(outcome, reported)| {
+            volumes.mark_volumes_reported_in_use(&reported);
+            outcome
+        });
+    (out, synced.err())
+}
+
 /// Reasons the kubelet itself uses for `NetworkUnavailable`.
 const KUBELET_NET_REASONS: [&str; 2] = ["NetworkReady", "NetworkNotReady"];
 
