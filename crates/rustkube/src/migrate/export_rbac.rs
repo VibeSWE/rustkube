@@ -31,7 +31,7 @@
 
 mod maps;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rk_api_meta::{ObjectMeta, TypeMeta};
 use rk_apiserver::kind::types::StorageClass;
@@ -70,6 +70,7 @@ pub(crate) struct RbacRollback {
     baseline: Baseline,
     owned: ControlPlaneRbac,
     converged: BTreeSet<String>,
+    publications: BTreeMap<String, Vec<u8>>,
 }
 
 enum Obj {
@@ -437,6 +438,18 @@ impl RbacRollback {
             baseline,
             owned: control_plane_rbac(),
             converged: BTreeSet::new(),
+            publications: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn index_publications(&mut self, src: &super::export::RkSnapSource) {
+        use rk_apiserver::pipeline::publication::PREFIX;
+        for kv in &src.kvs {
+            if kv.key.starts_with(PREFIX.as_bytes()) && !src.ttls.contains_key(&kv.key) {
+                if let Ok(key) = core::str::from_utf8(&kv.key) {
+                    self.publications.insert(key.to_owned(), kv.value.clone());
+                }
+            }
         }
     }
 
@@ -510,9 +523,15 @@ impl RbacRollback {
         };
         match (entry.owner, base) {
             (Owner::ControlPlaneGrant, base) => self.decide_grant(entry, ns, name, base, live),
-            (Owner::ServerTrust | Owner::Label(..) | Owner::ClusterCa, base) => {
-                maps::decide(entry, self.baseline.coverage, base, live, ns, name)
-            }
+            (Owner::ServerTrust | Owner::Label(..) | Owner::ClusterCa, base) => maps::decide(
+                entry,
+                self.baseline.coverage,
+                base,
+                live,
+                ns,
+                name,
+                &self.publications,
+            ),
             (owner, None)
                 if self.baseline.coverage != Coverage::Unknown && marked(id, owner, live) =>
             {
@@ -600,8 +619,6 @@ impl RbacRollback {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
     use crate::migrate::import_baseline::EXTENSION_AUTH_KEY;
     use rk_api_core::ConfigMap;
@@ -1003,7 +1020,18 @@ mod tests {
     #[test]
     fn the_node_config_map_is_dropped_only_when_labelled_and_not_baselined() {
         let ours = node_config(Some(("rustkube.io/addon", "node-config")));
-        let Decision::Drop(r) = decide_ns(&rollback(&[]), ResourceId::ConfigMaps, NODE_CM, &ours)
+        let mut published = rollback(&[]);
+        let node = decode_typed::<ConfigMap>(&ours).unwrap().0;
+        let key = rk_apiserver::pipeline::publication::key(&node);
+        assert!(matches!(
+            decide_ns(&published, ResourceId::ConfigMaps, NODE_CM, &ours),
+            Decision::Refuse(_)
+        ));
+        published.publications.insert(
+            key.clone(),
+            rk_apiserver::pipeline::publication::record(None, &node, None),
+        );
+        let Decision::Drop(r) = decide_ns(&published, ResourceId::ConfigMaps, NODE_CM, &ours)
         else {
             panic!("RustKube's node-config must be dropped");
         };
@@ -1013,7 +1041,12 @@ mod tests {
             decide_ns(&rollback(&[]), ResourceId::ConfigMaps, NODE_CM, &unlabelled),
             Decision::Live
         );
-        let based = rollback(&[(NODE_CM.to_owned(), node_config(None))]);
+        let mut based = rollback(&[(NODE_CM.to_owned(), node_config(None))]);
+        let previous = decode_typed::<ConfigMap>(&node_config(None)).unwrap().0;
+        based.publications.insert(
+            key,
+            rk_apiserver::pipeline::publication::record(Some(&previous), &node, None),
+        );
         assert!(matches!(
             decide_ns(&based, ResourceId::ConfigMaps, NODE_CM, &ours),
             Decision::Rewrite(_)
@@ -1041,7 +1074,12 @@ mod tests {
         let check = |rb: &RbacRollback, cm: &ConfigMap| {
             decide_ns(rb, ResourceId::ConfigMaps, key, &json(cm))
         };
-        let known = rollback(&[]);
+        let mut known = rollback(&[]);
+        assert!(matches!(check(&known, &cm), Decision::Refuse(_)));
+        known.publications.insert(
+            rk_apiserver::pipeline::publication::key(&cm),
+            rk_apiserver::pipeline::publication::record(None, &cm, None),
+        );
         assert!(matches!(check(&known, &cm), Decision::Drop(_)));
         for coverage in [Coverage::Unknown, Coverage::Legacy] {
             let rb = RbacRollback::new(Baseline {

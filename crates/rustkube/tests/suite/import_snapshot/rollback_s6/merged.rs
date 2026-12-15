@@ -13,7 +13,7 @@ fn restored_map_cannot_exceed_one_mib() {
     for map in [&source, &live] {
         assert!(rk_api_core::validation::validate_config_map(map).is_empty());
     }
-    let out = rollback(
+    let out = published(
         "oversize-merge",
         &[(ROOT, pb(source.clone()))],
         &[(ROOT, pb(live.clone()))],
@@ -21,7 +21,7 @@ fn restored_map_cannot_exceed_one_mib() {
     );
     let available = 1024 * 1024 - 960 * 1024 - SOURCE_CA.len();
     live.binary_data = Some([("window".to_owned(), Some(vec![0; available]))].into());
-    let good = rollback(
+    let good = published(
         "exact-merge",
         &[(ROOT, pb(source.clone()))],
         &[(ROOT, pb(live.clone()))],
@@ -33,7 +33,7 @@ fn restored_map_cannot_exceed_one_mib() {
     let snap = out.with_file_name("window.rksnap");
     verify_retained_pair(&snap, &good);
     live.binary_data = Some([("source".to_owned(), Some(vec![1]))].into());
-    let collision = rollback(
+    let collision = published(
         "key-conflict",
         &[(ROOT, pb(source))],
         &[(ROOT, pb(live))],

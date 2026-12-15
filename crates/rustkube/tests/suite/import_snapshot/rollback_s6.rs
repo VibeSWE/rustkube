@@ -228,17 +228,39 @@ fn exported(out: &std::path::Path, key: &str) -> ConfigMap {
 }
 
 fn trust_data() -> BTreeMap<String, String> {
-    rk_apiserver::aggregation::EXTENSION_AUTH_MANAGED_KEYS
-        .into_iter()
-        .map(|k| {
-            let val = if k.ends_with("ca-file") {
-                "window-placeholder"
-            } else {
-                "[]"
-            };
-            (k.to_owned(), val.to_owned())
-        })
-        .collect()
+    rk_apiserver::aggregation::AggregationConfig::new(
+        Vec::new(),
+        rustls_pki_types::PrivatePkcs8KeyDer::from(Vec::<u8>::new()).into(),
+        "window-placeholder",
+        "window-placeholder",
+    )
+    .authentication_data()
+}
+
+// A synthetic committed publication. Actual writer-to-storage paths are
+// exercised separately by the live bootstrap tests. Plain rollback() never
+// grants provenance to objects injected by the fixture.
+fn published(
+    tag: &str,
+    base: &[(&str, Vec<u8>)],
+    live: &[(&str, Vec<u8>)],
+    refuse: bool,
+) -> PathBuf {
+    use rk_apiserver::pipeline::publication;
+    let (key, raw) = live.first().unwrap();
+    let decode = |bytes: &[u8]| {
+        ConfigMap::decode_from_storage(bytes, &rk_wire::DecodeOptions::default()).unwrap()
+    };
+    let current = decode(raw);
+    let original = base
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, bytes)| decode(bytes));
+    let record = publication::record(original.as_ref(), &current, None);
+    let record_key = publication::key(&current);
+    let mut rows = live.to_vec();
+    rows.push((&record_key, record));
+    rollback(tag, base, &rows, refuse)
 }
 
 #[test]
@@ -251,7 +273,7 @@ fn s6_extension_trust_restores_only_managed_keys() {
     data.insert("example-owner".to_owned(), "updated".to_owned());
     live.data = Some(data);
     live.metadata.annotations = Some([("example.org/change".to_owned(), "keep".to_owned())].into());
-    let out = rollback(
+    let out = published(
         "s6-extension",
         &[(key, pb(base))],
         &[(key, pb(live.clone()))],
@@ -267,7 +289,7 @@ fn s6_extension_trust_restores_only_managed_keys() {
     assert_eq!(data["example-owner"], "updated");
     assert_eq!(data.len(), 2);
     let seed = "/registry/configmaps/default/seed";
-    let out = rollback(
+    let out = published(
         "s6-extension-new",
         &[(seed, pb(cm(seed)))],
         &[(key, pb(live))],
@@ -294,7 +316,7 @@ fn s6_node_config_recovers_imported_data_and_operator_metadata() {
     live.metadata.uid = UID.to_owned();
     live.metadata.annotations =
         Some([("example.org/operator".to_owned(), "keep".to_owned())].into());
-    let out = rollback(
+    let out = published(
         "s6-node",
         &[(key, pb(base.clone()))],
         &[(key, pb(live.clone()))],
@@ -310,7 +332,7 @@ fn s6_node_config_recovers_imported_data_and_operator_metadata() {
     assert_eq!(got.metadata.annotations, live.metadata.annotations);
     assert_eq!(got.metadata.uid, UID);
     let seed = "/registry/configmaps/default/seed";
-    rollback(
+    published(
         "s6-node-edited",
         &[(seed, pb(cm(seed)))],
         &[(key, pb(live))],
@@ -353,7 +375,7 @@ fn s6_root_ca_rollback_without_aggregation() {
             ext.data = Some([("client-ca-file".to_owned(), SOURCE_CA.to_owned())].into());
             base.push((EXTENSION_AUTH_KEY, pb(ext)));
         }
-        let out = rollback(
+        let out = published(
             &format!("s6-no-aggregation-{stale}"),
             &base,
             &[(ROOT, pb(changed.clone()))],
@@ -374,7 +396,7 @@ fn s6_root_ca_retains_uid_and_operator_bytes() {
     ext.metadata.uid = "uid-extension".to_owned();
     ext.data = Some([("client-ca-file".to_owned(), WINDOW_CA.to_owned())].into());
     let base = [(ROOT, pb(source.clone())), (EXTENSION_AUTH_KEY, pb(ext))];
-    let out = rollback(
+    let out = published(
         "s6-retain-root",
         &base,
         &[(ROOT, pb(changed.clone()))],
@@ -516,3 +538,5 @@ fn rollback_replays_v19_binding_without_losing_operator_subjects() {
 mod grants;
 mod merged;
 mod native_ha;
+
+mod publication;

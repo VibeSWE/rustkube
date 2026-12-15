@@ -1558,7 +1558,9 @@ pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_token
             p.source_adopted.insert(name.to_owned(), kv.clone());
         } else if key == BASELINE_COMPLETE_KEY {
             p.source_baseline_complete = Some(kv.clone());
-        } else if key.starts_with(BASELINE_PREFIX) {
+        } else if key.starts_with(BASELINE_PREFIX)
+            || key.starts_with(rk_apiserver::pipeline::publication::PREFIX)
+        {
             p.source_baseline.insert(kv.key.clone(), kv.clone());
         } else if let Some(reason) = static_skip(key) {
             p.skip(key, reason);
@@ -1641,8 +1643,12 @@ fn seed_baseline_complete(p: &mut Planner, head: u64) {
                 Revision(head),
                 record.version.max(1),
             ));
+            // A RustKube reimport also carries private publisher evidence.
+            // It is not a source object and never changes the baseline count.
+            if record.key.starts_with(BASELINE_PREFIX.as_bytes()) {
+                p.report.import_baseline_records += 1;
+            }
             p.entries.push(entry(record.key, record.value, c, m, v));
-            p.report.import_baseline_records += 1;
         }
         let Some(kv) = p.source_baseline_complete.take() else {
             return;

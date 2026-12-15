@@ -1001,6 +1001,7 @@ pub fn plan_export(
     };
 
     p.rbac.index_roles(src);
+    p.rbac.index_publications(src);
     let mut rest: Vec<(&ExportKv, &str)> = Vec::with_capacity(src.kvs.len());
     for kv in &src.kvs {
         let Ok(key) = core::str::from_utf8(&kv.key) else {

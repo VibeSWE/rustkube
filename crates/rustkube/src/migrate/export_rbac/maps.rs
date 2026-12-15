@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use rk_api_core::ConfigMap;
 use rk_apiserver::ApiKind;
 use rk_apiserver::aggregation::EXTENSION_AUTH_MANAGED_KEYS;
-use rustkube_server_single::node_config::{LABEL, NodeClusterConfig};
+use rk_apiserver::pipeline::publication;
+use rustkube_server_single::node_config::LABEL;
 
 use super::{Coverage, Decision, Owner, Residue, decode_typed, has_label};
 
@@ -17,6 +18,7 @@ pub(super) fn decide(
     raw: &[u8],
     ns: &str,
     name: &str,
+    publications: &BTreeMap<String, Vec<u8>>,
 ) -> Decision {
     let refuse = |reason: &str| {
         Decision::Refuse(format!(
@@ -44,10 +46,18 @@ pub(super) fn decide(
     } else {
         None
     };
+    let receipt = publications.get(&publication::key(&live));
+    let proven = receipt.is_some_and(|bytes| publication::proves(original.as_ref(), &live, bytes));
     let result = match entry.owner {
-        Owner::ClusterCa => root_ca(&mut live, original.as_ref(), coverage),
-        Owner::ServerTrust => trust(&mut live, original.as_ref(), coverage),
-        Owner::Label(..) => node(&mut live, original.as_ref(), coverage),
+        Owner::ClusterCa => root_ca(&mut live, original.as_ref(), coverage, proven),
+        Owner::ServerTrust => trust(&mut live, original.as_ref(), coverage, proven),
+        Owner::Label(..) => node(
+            &mut live,
+            original.as_ref(),
+            coverage,
+            proven,
+            receipt.is_some(),
+        ),
         _ => Err("unknown publisher"),
     };
     match result {
@@ -110,7 +120,12 @@ fn restore_key(
     }
 }
 
-fn trust(cm: &mut ConfigMap, base: Option<&ConfigMap>, coverage: Coverage) -> ResultAction {
+fn trust(
+    cm: &mut ConfigMap,
+    base: Option<&ConfigMap>,
+    coverage: Coverage,
+    proven: bool,
+) -> ResultAction {
     let old = base.and_then(|b| b.data.as_ref());
     let data = cm.data.as_ref();
     if EXTENSION_AUTH_MANAGED_KEYS
@@ -119,20 +134,7 @@ fn trust(cm: &mut ConfigMap, base: Option<&ConfigMap>, coverage: Coverage) -> Re
     {
         return Ok(Action::Keep);
     }
-    // authentication_data always writes the request-header CA and every
-    // request-header list. The client CA is optional.
-    if coverage == Coverage::Unknown
-        || !EXTENSION_AUTH_MANAGED_KEYS.iter().all(|&k| {
-            k == "client-ca-file"
-                || data.and_then(|d| d.get(k)).is_some_and(|v| {
-                    if k == "requestheader-client-ca-file" {
-                        !v.is_empty()
-                    } else {
-                        serde_json::from_str::<Vec<String>>(v).is_ok()
-                    }
-                })
-        })
-    {
+    if coverage == Coverage::Unknown || !proven {
         return Err("unproven extension authentication changes");
     }
     for key in EXTENSION_AUTH_MANAGED_KEYS {
@@ -144,25 +146,27 @@ fn trust(cm: &mut ConfigMap, base: Option<&ConfigMap>, coverage: Coverage) -> Re
     Ok(Action::Restore)
 }
 
-fn node(cm: &mut ConfigMap, base: Option<&ConfigMap>, coverage: Coverage) -> ResultAction {
-    let label = |cm: &ConfigMap| has_label(&cm.metadata, LABEL);
+fn node(
+    cm: &mut ConfigMap,
+    base: Option<&ConfigMap>,
+    coverage: Coverage,
+    proven: bool,
+    recorded: bool,
+) -> ResultAction {
+    // The node writer compares only data and label before deciding
+    // whether to write. Binary-only edits on a no-op are independent.
     if let Some(b) = base {
-        if b.data == cm.data && b.binary_data == cm.binary_data && label(b) == label(cm) {
+        if b.data == cm.data
+            && b.metadata.labels.as_ref().and_then(|m| m.get(LABEL.0))
+                == cm.metadata.labels.as_ref().and_then(|m| m.get(LABEL.0))
+            && !proven
+        {
             return Ok(Action::Keep);
         }
-    } else if !label(cm) {
+    } else if !has_label(&cm.metadata, LABEL) && !recorded {
         return Ok(Action::Keep);
     }
-    let canonical = cm.data.as_ref().is_some_and(|d| {
-        NodeClusterConfig::from_data(d).is_ok_and(|cfg| {
-            cfg.overlay.is_some() && cfg.network_policy.is_some() && cfg.to_data() == *d
-        })
-    });
-    if coverage == Coverage::Unknown
-        || !label(cm)
-        || !canonical
-        || cm.binary_data.as_ref().is_some_and(|m| !m.is_empty())
-    {
+    if coverage == Coverage::Unknown || !proven {
         return Err("cannot separate node settings from operator changes");
     }
     restore_key(
@@ -181,7 +185,12 @@ fn node(cm: &mut ConfigMap, base: Option<&ConfigMap>, coverage: Coverage) -> Res
     }
 }
 
-fn root_ca(cm: &mut ConfigMap, base: Option<&ConfigMap>, coverage: Coverage) -> ResultAction {
+fn root_ca(
+    cm: &mut ConfigMap,
+    base: Option<&ConfigMap>,
+    coverage: Coverage,
+    proven: bool,
+) -> ResultAction {
     use rk_controller_manager::rootca::{DESCRIPTION, DESCRIPTION_ANNOTATION, ROOT_CA_KEY};
     if coverage != Coverage::All {
         return Err("namespace CA history unavailable");
@@ -212,7 +221,8 @@ fn root_ca(cm: &mut ConfigMap, base: Option<&ConfigMap>, coverage: Coverage) -> 
     }
     // The publisher replaces all data and the description, leaving
     // everything else alone. Do not guess from optional aggregation trust.
-    if !published
+    if !proven
+        || !published
         || !data.is_some_and(|d| d.len() == 1 && d.get(ROOT_CA_KEY).is_some_and(|v| !v.is_empty()))
     {
         return Err("cannot separate namespace CA publication from user changes");
@@ -226,14 +236,7 @@ fn root_ca(cm: &mut ConfigMap, base: Option<&ConfigMap>, coverage: Coverage) -> 
         cm.data.clone_from(&original.data);
         return Ok(Action::Restore);
     }
-    if disposable(cm)
-        && data.and_then(|d| d.get(ROOT_CA_KEY)).is_some_and(|pem| {
-            let pem = pem.trim();
-            pem.starts_with("-----BEGIN CERTIFICATE-----")
-                && pem.ends_with("-----END CERTIFICATE-----")
-                && pem.matches("-----BEGIN CERTIFICATE-----").count() == 1
-        })
-    {
+    if disposable(cm) {
         return Ok(Action::Drop);
     }
     Err("namespace CA has no original and is not a disposable publisher copy")

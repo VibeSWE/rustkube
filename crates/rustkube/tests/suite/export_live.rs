@@ -60,6 +60,21 @@ fn decode_api_service(body: &EncodedBody) -> APIService {
 /// Starts the shipped server on `root/server`, runs `f` against an admin
 /// client, then stops the server cleanly. Returns the server data dir.
 fn with_server<T>(root: &Path, f: impl AsyncFnOnce(&RemoteClient) -> T) -> (PathBuf, T) {
+    with_publisher_mode(root, Publishers::Default, f)
+}
+
+#[derive(Clone, Copy)]
+enum Publishers {
+    Default,
+    Enabled,
+    Disabled,
+}
+
+fn with_publisher_mode<T>(
+    root: &Path,
+    publish: Publishers,
+    f: impl AsyncFnOnce(&RemoteClient) -> T,
+) -> (PathBuf, T) {
     let data_dir = root.join("server");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -69,8 +84,49 @@ fn with_server<T>(root: &Path, f: impl AsyncFnOnce(&RemoteClient) -> T) -> (Path
     let out = rt.block_on(async {
         let mut config = ServerConfig::for_tests(&data_dir);
         config.node_name = "export-live".to_owned();
+        if matches!(publish, Publishers::Enabled) {
+            config.enable_controllers = true;
+            config.agent_join = Some(rustkube_server_single::AgentJoin::default());
+            config.startup_timeout = std::time::Duration::from_secs(45);
+        }
+        if matches!(publish, Publishers::Disabled) {
+            config.enable_aggregation = false;
+        }
         let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
         let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+        if matches!(publish, Publishers::Enabled) {
+            use rk_apiserver::pipeline::publication::PREFIX;
+            use std::time::Duration;
+            let deadline = tokio::time::timeout(Duration::from_secs(40), async {
+                let mut tick = tokio::time::interval(Duration::from_millis(100));
+                loop {
+                    tick.tick().await;
+                    let snapshot = server.store().mvcc().snapshot();
+                    let complete = [
+                        "kube-system/rustkube-node-config",
+                        "kube-system/extension-apiserver-authentication",
+                        "default/kube-root-ca.crt",
+                        "kube-system/kube-root-ca.crt",
+                    ]
+                    .iter()
+                    .all(|k| snapshot.get(format!("{PREFIX}{k}").as_bytes()).is_some());
+                    let converged = snapshot
+                        .get(b"/registry/clusterroles/view")
+                        .and_then(|e| {
+                            ClusterRole::decode_from_storage(&e.value, &storage_opts()).ok()
+                        })
+                        .is_some_and(|role| role.rules.as_ref().is_some_and(|r| !r.is_empty()));
+                    if complete && converged {
+                        break;
+                    }
+                }
+            })
+            .await;
+            assert!(
+                deadline.is_ok(),
+                "publishers and aggregate view must converge"
+            );
+        }
         let out = f(&admin).await;
         drop(admin);
         Box::pin(server.shutdown()).await.unwrap();
@@ -761,7 +817,12 @@ fn rbac_residue_fixture(tag: &str, operator: bool) -> (PathBuf, PathBuf, Vec<(St
                     "name": "window-user"}]}),
         ),
     ];
-    let (data_dir, ()) = with_server(&root, async |admin: &RemoteClient| {
+    let mode = if operator {
+        Publishers::Default
+    } else {
+        Publishers::Enabled
+    };
+    let (data_dir, ()) = with_publisher_mode(&root, mode, async |admin: &RemoteClient| {
         for (gvr, body) in &users {
             create_json(admin, gvr.clone(), body).await;
         }
@@ -777,20 +838,6 @@ fn rbac_residue_fixture(tag: &str, operator: bool) -> (PathBuf, PathBuf, Vec<(St
                 "kind": "StorageClass", "metadata": {"name": "local-csi"},
                 "provisioner": "example.com/nfs"});
             create_json(admin, sc, &body).await;
-        } else {
-            let mut raw = Vec::new();
-            rk_wire::encode_json(&node_config_map(), &mut raw).unwrap();
-            let cm: Value = serde_json::from_slice(&raw).unwrap();
-            let cms = GroupVersionResource::new("", "v1", "configmaps");
-            create_json(admin, cms.clone(), &cm).await;
-            let ca = std::fs::read_to_string(root.join("server").join("pki").join("ca.crt"))
-                .expect("the server's cluster CA");
-            for ns in ["default", "kube-system"] {
-                let mut raw = Vec::new();
-                rk_wire::encode_json(&root_ca_map(ns, &ca), &mut raw).unwrap();
-                let cm: Value = serde_json::from_slice(&raw).unwrap();
-                create_json(admin, cms.clone(), &cm).await;
-            }
         }
     });
 
@@ -1114,4 +1161,52 @@ fn native_baseline_requires_fresh_directory_and_survives_restart() {
     assert_eq!(refused.code, 6, "{refused:?}");
     assert!(refused.stdout.contains("baseline"), "{refused:?}");
     assert!(!out.exists());
+}
+
+#[test]
+fn disabled_publishers_and_later_repair_cannot_claim_operator_maps() {
+    super::in_own_process(
+        "export_live::disabled_publishers_and_later_repair_cannot_claim_operator_maps_alone",
+    );
+}
+
+#[test]
+#[ignore = "run in its own process by disabled_publishers_and_later_repair_cannot_claim_operator_maps"]
+fn disabled_publishers_and_later_repair_cannot_claim_operator_maps_alone() {
+    let root = test_dir("disabled-publication");
+    let (dir, ()) = with_publisher_mode(&root, Publishers::Disabled, async |admin| {
+        let cms = GroupVersionResource::new("", "v1", "configmaps");
+        let mut node = node_config_map();
+        node.data
+            .as_mut()
+            .unwrap()
+            .insert("clusterDomain".to_owned(), "operator.example".to_owned());
+        for cm in [node, root_ca_map("default", K3S_CA_PEM)] {
+            let mut raw = Vec::new();
+            rk_wire::encode_json(&cm, &mut raw).unwrap();
+            let body: Value = serde_json::from_slice(&raw).unwrap();
+            create_json(admin, cms.clone(), &body).await;
+        }
+        let body = serde_json::json!({"apiVersion":"v1","kind":"ConfigMap",
+            "metadata":{"name":"extension-apiserver-authentication","namespace":"kube-system"},
+            "data":{"requestheader-allowed-names":"[\"operator\"]"}});
+        create_json(admin, cms, &body).await;
+    });
+    let check = |tag| {
+        let (refused, out) = rbac_export(&test_dir(tag), &dir, tag);
+        assert_eq!(refused.code, 6, "{refused:?}");
+        for key in [
+            NODE_CM,
+            AUTH_CM,
+            "/registry/configmaps/default/kube-root-ca.crt",
+        ] {
+            assert!(refused.stdout.contains(key), "{refused:?}");
+        }
+        assert!(!out.exists());
+    };
+    check("disabled");
+    // A later real repair starts from the operator's object. That is not a
+    // publisher create, even if the current object is otherwise disposable.
+    with_publisher_mode(&root, Publishers::Enabled, async |_| {});
+    check("republished");
 }
