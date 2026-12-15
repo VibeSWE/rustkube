@@ -2291,8 +2291,15 @@ where
                         .map(drop)
                 }
                 Some(mut cm) => {
-                    let next =
-                        union_authentication_data(cm.data.as_ref(), data.clone(), unix_now());
+                    // NC: the managed keys are replaced (last writer wins), as before.
+                    let kept: BTreeMap<String, String> = cm
+                        .data
+                        .iter()
+                        .flatten()
+                        .filter(|(k, _)| !EXTENSION_AUTH_MANAGED_KEYS.contains(&k.as_str()))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let next = union_authentication_data(Some(&kept), data.clone(), unix_now());
                     if cm.data.as_ref() == Some(&next) {
                         return Ok(());
                     }
