@@ -712,13 +712,22 @@ pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
         fs_type: v.fs_type.clone(),
         mount_flags: v.mount_options.clone(),
         block: v.block,
-        access_mode: Some(access_mode(&v.access_modes, v.read_only)),
+        // Upstream inline ephemeral CSI volumes always request
+        // `SINGLE_NODE_WRITER` capability and carry `readonly` separately.
+        access_mode: Some(if v.ephemeral {
+            AccessModeKind::SingleNodeWriter
+        } else {
+            access_mode(&v.access_modes, v.read_only)
+        }),
         volume_attributes: v.volume_attributes.clone(),
         publish_attributes: v.publish_attributes.clone(),
         publish_context: v.publish_context.clone(),
+        publish_secrets: v.publish_secrets.clone(),
         fs_group_policy: fs_group_policy(&v.fs_group_policy),
         pv_access_modes_rwo: Some(has_read_write_once(&v.access_modes)),
+        ephemeral: v.ephemeral,
         requires_republish: v.requires_republish,
+        republish_generation: v.republish_generation,
         ..CsiVolumeSpec::default()
     }))
 }

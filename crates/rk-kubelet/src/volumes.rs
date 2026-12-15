@@ -117,8 +117,24 @@ pub enum RuntimeUse {
     NotInUse,
 }
 
-/// A CSI persistent volume a pod's PVC is bound to.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// `NodePublishVolume` context key: pod name (`CSIDriver.spec.podInfoOnMount`).
+pub const CSI_ATTR_POD_NAME: &str = "csi.storage.k8s.io/pod.name";
+/// `NodePublishVolume` context key: pod namespace (`CSIDriver.spec.podInfoOnMount`).
+pub const CSI_ATTR_POD_NAMESPACE: &str = "csi.storage.k8s.io/pod.namespace";
+/// `NodePublishVolume` context key: pod UID (`CSIDriver.spec.podInfoOnMount`).
+pub const CSI_ATTR_POD_UID: &str = "csi.storage.k8s.io/pod.uid";
+/// `NodePublishVolume` context key: pod ServiceAccount name (`CSIDriver.spec.podInfoOnMount`).
+pub const CSI_ATTR_SERVICE_ACCOUNT_NAME: &str = "csi.storage.k8s.io/serviceAccount.name";
+/// `NodePublishVolume` context key: `"true"` for inline ephemeral, `"false"` for persistent.
+pub const CSI_ATTR_EPHEMERAL: &str = "csi.storage.k8s.io/ephemeral";
+/// `NodePublishVolume` context (or secrets when `serviceAccountTokenInSecrets: true`) key
+/// carrying JSON-encoded bound ServiceAccount tokens (`CSIDriver.spec.tokenRequests`).
+pub const CSI_ATTR_SERVICE_ACCOUNT_TOKENS: &str = "csi.storage.k8s.io/serviceAccount.tokens";
+/// Upstream default `expirationSeconds` for `CSIDriver.spec.tokenRequests` (1 hour).
+pub const CSI_TOKEN_DEFAULT_EXPIRATION_SECONDS: i64 = 3600;
+
+/// A CSI volume (PV-backed or inline ephemeral).
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CsiVolume {
     /// Bound PV name (empty for inline ephemeral CSI volumes).
     pub pv_name: String,
@@ -177,11 +193,77 @@ pub struct CsiVolume {
     pub fs_group_change_policy: String,
     /// `CSIDriver.spec.requiresRepublish`: the CSI host publishes the live
     /// volume again whenever the pod is re-processed (upstream
-    /// `RequiresRemount`), with the current secrets and publish context.
+    /// `RequiresRemount`), on each refresh generation, or when the publish
+    /// spec changes, with the current secrets, tokens and publish context.
     pub requires_republish: bool,
     /// Whether the pod's containers may be using the volume (set by the pod
     /// worker before each setup, [`RuntimeUse`]).
     pub runtime_use: RuntimeUse,
+    /// Inline CSI ephemeral volume (`pod.spec.volumes[].csi`): pod-scoped,
+    /// never attached or staged.
+    pub ephemeral: bool,
+    /// Resolved `nodePublishSecretRef` (and `csi.storage.k8s.io/serviceAccount.tokens`
+    /// when `CSIDriver.spec.serviceAccountTokenInSecrets: true`).
+    pub publish_secrets: BTreeMap<String, String>,
+    /// Monotonic refresh generation propagated to `rk-volume-manager` when
+    /// `requires_republish` is true.
+    pub republish_generation: u64,
+}
+
+impl core::fmt::Debug for CsiVolume {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        struct RedactedAttrs<'a>(&'a BTreeMap<String, String>);
+        impl core::fmt::Debug for RedactedAttrs<'_> {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                let mut m = f.debug_map();
+                for (k, v) in self.0 {
+                    if k == CSI_ATTR_SERVICE_ACCOUNT_TOKENS {
+                        m.entry(k, &"[REDACTED]");
+                    } else {
+                        m.entry(k, v);
+                    }
+                }
+                m.finish()
+            }
+        }
+        f.debug_struct("CsiVolume")
+            .field("pv_name", &self.pv_name)
+            .field("driver", &self.driver)
+            .field("volume_handle", &self.volume_handle)
+            .field("read_only", &self.read_only)
+            .field("fs_type", &self.fs_type)
+            .field("volume_attributes", &RedactedAttrs(&self.volume_attributes))
+            .field(
+                "publish_attributes",
+                &RedactedAttrs(&self.publish_attributes),
+            )
+            .field("access_modes", &self.access_modes)
+            .field("mount_options", &self.mount_options)
+            .field("publish_context", &self.publish_context)
+            .field("block", &self.block)
+            .field("pvc_uid", &self.pvc_uid)
+            .field("pv_uid", &self.pv_uid)
+            .field("ephemeral", &self.ephemeral)
+            .field("publish_secrets_len", &self.publish_secrets.len())
+            .field("node_stage_secret_ref", &self.node_stage_secret_ref)
+            .field("node_publish_secret_ref", &self.node_publish_secret_ref)
+            .field("fs_group_policy", &self.fs_group_policy)
+            .field("fs_group", &self.fs_group)
+            .field("fs_group_change_policy", &self.fs_group_change_policy)
+            .field("requires_republish", &self.requires_republish)
+            .field("republish_generation", &self.republish_generation)
+            .field("runtime_use", &self.runtime_use)
+            .finish()
+    }
+}
+
+/// How a pod's inline `csi` ephemeral volume (`pod.spec.volumes[].csi`) resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineCsiSource {
+    /// `CSIDriver` allows `Ephemeral` lifecycle and secrets/tokens resolved.
+    Ready(Box<CsiVolume>),
+    /// Waiting on `CSIDriver` (`Ephemeral` lifecycle) or `nodePublishSecretRef` Secret (retried).
+    Pending(String),
 }
 
 /// How a pod's `persistentVolumeClaim` resolved.
@@ -961,7 +1043,12 @@ async fn ensure_token<C: RkClient>(
     Ok(())
 }
 
-fn strip_reserved_csi_attrs(attrs: &mut BTreeMap<String, String>) {
+/// Removes the kubelet-managed keys (pod identity, the ephemeral flag,
+/// projected tokens) from PV or pod attributes, so neither can spoof them:
+/// the kubelet alone sets them, per pod, in `publish_attributes`. The CSI
+/// host applies the same filter to the PV attributes it re-reads right
+/// before each operation (rc17 audit2 PR52-A2-N1).
+pub fn strip_reserved_csi_attrs(attrs: &mut BTreeMap<String, String>) {
     attrs.remove(CSI_ATTR_POD_NAME);
     attrs.remove(CSI_ATTR_POD_NAMESPACE);
     attrs.remove(CSI_ATTR_POD_UID);
@@ -1004,8 +1091,10 @@ async fn apply_csi_driver_attributes<C: RkClient>(
         0
     };
     if driver.spec.pod_info_on_mount == Some(true) {
-        csi.publish_attributes
-            .insert(CSI_ATTR_POD_NAME.to_owned(), fetch.pod.metadata.name.clone());
+        csi.publish_attributes.insert(
+            CSI_ATTR_POD_NAME.to_owned(),
+            fetch.pod.metadata.name.clone(),
+        );
         csi.publish_attributes.insert(
             CSI_ATTR_POD_NAMESPACE.to_owned(),
             fetch.pod.metadata.namespace.clone(),
@@ -1258,6 +1347,7 @@ async fn resolve_claim<C: RkClient>(
         // stage / publish (upstream `checkNodeAffinity` is part of the mount
         // operation), never in planning, so drift never stalls a running pod.
         host @ ClaimSource::HostPath { .. } => {
+            let node_name = fetch.pod.spec.node_name.as_str();
             if let Some(why) = node_affinity_hold(client, ctx, &pv_name, &pv, node_name).await? {
                 return Ok(ClaimSource::Pending(why));
             }
@@ -1290,46 +1380,18 @@ async fn resolve_csi_attachment<C: RkClient>(
     driver_cache: &mut BTreeMap<String, Option<rk_api_storage::CSIDriver>>,
     out: &mut VolumeSources,
 ) -> Result<ClaimSource> {
-    let driver = match client
-        .get_typed::<CsiDriverObj>(
-            ctx,
-            NamespaceScope::Cluster,
-            &csi.driver,
-            &GetOptions::default(),
-        )
-        .await
-    {
-        Ok(d) => Some(d.0),
-        Err(e) if e.is_not_found() => None,
-        Err(e) => return Err(Error::api("get csidriver", e)),
-    };
-    csi.fs_group_policy = driver_fs_group_policy(driver.as_ref());
-    csi.requires_republish = driver
-        .as_ref()
-        .and_then(|d| d.spec.requires_republish)
-        .unwrap_or(false);
-    if !rk_volume_binding::attach_required(driver.as_ref()) {
-        return Ok(ClaimSource::Csi(Box::new(csi)));
-    }
-    if node_name.is_empty() {
-        return Ok(ClaimSource::Pending(format!(
-            "persistentvolume {} ({}): pod has no nodeName yet for VolumeAttachment lookup",
-            csi.pv_name, csi.driver
-        )));
-    }
-    let va_name =
-        rk_volume_binding::volume_attachment_name(&csi.volume_handle, &csi.driver, node_name);
-    let va = match client
-        .get_typed::<VolumeAttachmentObj>(
-            ctx,
-            NamespaceScope::Cluster,
-            &va_name,
-            &GetOptions::default(),
-        )
-        .await
-    {
-        Ok(va) => va,
-        Err(e) if e.is_not_found() || e.is_forbidden() => {
+    let node_name = fetch.pod.spec.node_name.as_str();
+    let _ = get_csi_driver(client, ctx, &csi.driver, driver_cache).await?;
+    let driver = driver_cache.get(&csi.driver).and_then(Option::as_ref);
+    csi.fs_group_policy = driver_fs_group_policy(driver);
+    if let Some(d) = driver {
+        if !d.spec.volume_lifecycle_modes.is_empty()
+            && !d
+                .spec
+                .volume_lifecycle_modes
+                .iter()
+                .any(|m| m == "Persistent")
+        {
             return Ok(ClaimSource::Pending(format!(
                 "CSIDriver {:?} does not support Persistent volumeLifecycleModes",
                 csi.driver
@@ -1364,12 +1426,11 @@ async fn resolve_csi_attachment<C: RkClient>(
             Err(e) => return Err(Error::api("get volumeattachment", e)),
         };
         if !va.0.status.attached {
-            let detail = va
-                .0
-                .status
-                .attach_error
-                .as_deref()
-                .map_or_else(String::new, |err| format!(": {}", err.message));
+            let detail =
+                va.0.status
+                    .attach_error
+                    .as_deref()
+                    .map_or_else(String::new, |err| format!(": {}", err.message));
             return Ok(ClaimSource::Pending(format!(
                 "volumeattachment {va_name} for persistentvolume {} is not attached yet{detail}",
                 csi.pv_name
@@ -1790,6 +1851,47 @@ pub async fn fetch_volume_sources<C: RkClient>(
     fetch_volume_sources_with(client, ctx, pod, prev, now, true).await
 }
 
+/// Records the resolution of claim `claim` in `out`.
+///
+/// Like upstream's populator, a CSI claim already set up for this pod
+/// (in the sources committed by its last successful setup) keeps its
+/// handle when re-resolution now fails: the CSI host keeps its
+/// publication, and every other volume (projected tokens, ConfigMaps,
+/// Secrets) is refreshed. A hostPath / local claim is never re-planned
+/// from a stale path (that would re-open, or create, the path): it
+/// waits, and the pod worker keeps its pinned root while it refreshes
+/// the independent projections ([`plan_independent_volumes`]).
+///
+/// A claim-specific read failure fails only that claim (it waits):
+/// the tokens and every other source are still fetched (rc17
+/// audit2 RC16FC-02-B; upstream's populator skips just that volume).
+fn commit_claim(
+    out: &mut VolumeSources,
+    prev: Option<&VolumeSources>,
+    claim: String,
+    resolved: Result<ClaimSource>,
+) {
+    let resolved = match resolved {
+        Ok(resolved) => resolved,
+        Err(e) => ClaimSource::Pending(format!(
+            "persistentvolumeclaim {claim} could not be read: {}",
+            e.detail()
+        )),
+    };
+    let failed = matches!(
+        resolved,
+        ClaimSource::Pending(_) | ClaimSource::Unsupported(_)
+    );
+    let kept = prev
+        .and_then(|p| p.claims.get(&claim))
+        .filter(|k| matches!(k, ClaimSource::Csi(_)));
+    let resolved = match (failed, kept) {
+        (true, Some(kept)) => kept.clone(),
+        _ => resolved,
+    };
+    out.claims.insert(claim, resolved);
+}
+
 /// [`fetch_volume_sources`] with explicit token handling: with
 /// `refresh_tokens == false` every token present in `prev` is reused as-is
 /// (whatever its deadline) — used when only ConfigMaps / Secrets must be
@@ -1854,39 +1956,6 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             Err(e) => return Err(Error::api("get secret", e)),
         }
     }
-    for (claim, ephemeral) in claim_names(pod) {
-        let owner = ephemeral.then_some(pod);
-        // A claim-specific read failure fails only that claim (it waits):
-        // the tokens and every other source below are still fetched (rc17
-        // audit2 RC16FC-02-B; upstream's populator skips just that volume).
-        let mut resolved =
-            match resolve_claim(client, ctx, ns, &claim, &pod.spec.node_name, owner).await {
-                Ok(resolved) => resolved,
-                Err(e) => ClaimSource::Pending(format!(
-                    "persistentvolumeclaim {claim} could not be read: {}",
-                    e.detail()
-                )),
-            };
-        // Like upstream's populator, a CSI claim already set up for this pod
-        // (in the sources committed by its last successful setup) keeps its
-        // handle when re-resolution now fails: the CSI host keeps its
-        // publication, and every other volume (projected tokens, ConfigMaps,
-        // Secrets) is refreshed. A hostPath / local claim is never re-planned
-        // from a stale path (that would re-open, or create, the path): it
-        // waits, and the pod worker keeps its pinned root while it refreshes
-        // the independent projections ([`plan_independent_volumes`]).
-        let failed = matches!(
-            resolved,
-            ClaimSource::Pending(_) | ClaimSource::Unsupported(_)
-        );
-        let kept = prev
-            .and_then(|p| p.claims.get(&claim))
-            .filter(|k| matches!(k, ClaimSource::Csi(_)));
-        if let (true, Some(kept)) = (failed, kept) {
-            resolved = kept.clone();
-        }
-        out.claims.insert(claim, resolved);
-    }
     let sa = if pod.spec.service_account_name.is_empty() {
         "default"
     } else {
@@ -1907,8 +1976,7 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
         // rotation and unchanged CSI claims incur zero extra API calls.
         if let Some(ClaimSource::Csi(prev_csi)) = prev.and_then(|p| p.claims.get(&claim)) {
             if !prev_csi.requires_republish {
-                out.claims
-                    .insert(claim, ClaimSource::Csi(prev_csi.clone()));
+                out.claims.insert(claim, ClaimSource::Csi(prev_csi.clone()));
                 continue;
             }
         }
@@ -1922,8 +1990,8 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             &mut driver_cache,
             &mut out,
         )
-        .await?;
-        out.claims.insert(claim, resolved);
+        .await;
+        commit_claim(&mut out, prev, claim, resolved);
     }
     let used_vols = referenced_volume_names(pod);
     for vol in &pod.spec.volumes {
@@ -3761,13 +3829,16 @@ impl HostVolumeManager {
         // the volume directory), each pinned by the descriptor the host
         // verified: never reopened here (rc17 audit2 RC16FC-05-J).
         let mut published = host.publish_pinned(pod_uid, &wanted)?;
-        for (name, _) in wanted {
+        for (name, csi) in wanted {
             let (path, fd) = published.remove(name).ok_or_else(|| {
                 err(
                     ErrorKind::Volume,
                     format!("volume {name:?}: the CSI volume host returned no path"),
                 )
             })?;
+            if csi.read_only {
+                out.read_only.insert(name.to_owned());
+            }
             out.handles.insert(name.to_owned(), VolumeHandle::new(fd));
             out.paths.insert(name.to_owned(), path);
             out.kubelet_managed.insert(name.to_owned());

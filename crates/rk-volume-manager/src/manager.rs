@@ -718,8 +718,15 @@ fn setup_op(
         Some(m) if m.dir_name != dm.dir_name => return None,
         Some(m) => {
             m.state != PodMountState::Published
-                // `requiresRepublish`: published again while mounted.
+                // `requiresRepublish` (one path, two triggers, one
+                // `NodePublishVolume` per pass): the kubelet re-processed the
+                // pod (upstream `MarkRemountRequired`), or the desired publish
+                // spec differs from the applied one (rotated `tokenRequests`,
+                // `podInfoOnMount`, a refresh generation).
                 || (is_csi && m.remount)
+                || (is_csi
+                    && dm.spec.as_csi().is_some_and(|c| c.requires_republish)
+                    && m.applied.as_ref().is_none_or(|ap| **ap != *dm.spec))
                 // Built-in payloads are rewritten when content changes
                 // (or after a restart, when the applied spec is unknown).
                 || (!is_csi && m.applied.as_ref().is_none_or(|ap| **ap != *dm.spec))
@@ -1224,7 +1231,7 @@ fn publication_target(
         ));
     };
     let desired = match &*mount.spec {
-        VolumeSpec::Csi(c) if !c.ephemeral && c.pv_name.is_some() => c,
+        VolumeSpec::Csi(c) if !c.ephemeral && c.pv_name.is_some() => &**c,
         _ => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -1309,7 +1316,7 @@ fn live_publication(
         )));
     }
     let applied = match m.applied.as_deref() {
-        Some(VolumeSpec::Csi(c)) => c,
+        Some(VolumeSpec::Csi(c)) => &**c,
         Some(other) => {
             return Err(not_published(format!(
                 "publication is a {:?} volume",
@@ -1929,7 +1936,7 @@ fn refresh_request(op: &Op) -> Option<(&'static str, CsiOperation, &CsiVolumeSpe
             VolumeSpec::Csi(c) => Some((
                 "NodePublishVolume",
                 CsiOperation::Publish { pod: pod.clone() },
-                c,
+                &**c,
             )),
             _ => None,
         },
@@ -2163,6 +2170,33 @@ fn record_identity(csi: &CsiIdentity, pv_name: &str) -> VolData {
     }
 }
 
+fn scrub_csi_status(
+    status: rk_csi_node::Status,
+    secrets: &BTreeMap<String, String>,
+    extra: Option<&str>,
+) -> rk_csi_node::Status {
+    let msg = status.message();
+    let needs_scrub = secrets
+        .values()
+        .any(|v| !v.is_empty() && msg.contains(v.as_str()))
+        || extra.is_some_and(|v| !v.is_empty() && msg.contains(v));
+    if !needs_scrub {
+        return status;
+    }
+    let mut scrubbed = msg.to_owned();
+    for val in secrets.values().filter(|v| !v.is_empty()) {
+        if scrubbed.contains(val.as_str()) {
+            scrubbed = scrubbed.replace(val.as_str(), "[REDACTED]");
+        }
+    }
+    if let Some(val) = extra.filter(|v| !v.is_empty()) {
+        if scrubbed.contains(val) {
+            scrubbed = scrubbed.replace(val, "[REDACTED]");
+        }
+    }
+    rk_csi_node::Status::new(status.code(), scrubbed)
+}
+
 /// A stage whose record cannot be settled: held, with the reason.
 #[cold]
 #[inline(never)]
@@ -2297,7 +2331,10 @@ async fn stage<B: VolumeBackend>(
         .backend
         .node_stage_volume(&spec.driver, req)
         .await
-        .map_err(|s| csi_op_error("NodeStageVolume", s, secret_bearing))?;
+        .map_err(|s| {
+            let s = scrub_csi_status(s, &spec.stage_secrets, None);
+            csi_op_error("NodeStageVolume", s, secret_bearing)
+        })?;
     let want = record_identity(&csi_identity(spec), spec.pv_name.as_deref().unwrap_or(""));
     let s = Arc::clone(shared);
     blocking(move || {
@@ -3146,12 +3183,7 @@ fn pending_journal(
         spec_vol_id: mount.dir_name.clone(),
         pod_uid: pod.as_str().to_owned(),
         node_name: node_name.to_owned(),
-        volume_lifecycle_mode: if spec.ephemeral {
-            "Ephemeral"
-        } else {
-            "Persistent"
-        }
-        .to_owned(),
+        volume_lifecycle_mode: lifecycle_mode(spec.ephemeral).to_owned(),
         pv_name: spec.pv_name.clone().unwrap_or_default(),
         state: JournalState::Pending,
         staging_path,
@@ -3166,6 +3198,26 @@ fn pending_journal(
         stage_mount_required: false,
         stage_generation: None,
     }
+}
+
+/// The projected service-account tokens key (`CSIDriver.spec.tokenRequests`).
+const TOKENS_ATTR: &str = "csi.storage.k8s.io/serviceAccount.tokens";
+
+/// The journal's `volumeLifecycleMode` (upstream `vol_data.json`).
+fn lifecycle_mode(ephemeral: bool) -> &'static str {
+    if ephemeral { "Ephemeral" } else { "Persistent" }
+}
+
+/// The `NodePublishVolume` volume context of `spec`: its PV attributes
+/// overlaid with the per-pod publish attributes (podInfoOnMount,
+/// tokenRequests, the inline ephemeral flag), which reach
+/// `NodePublishVolume` only, never the global `NodeStageVolume`.
+fn publish_volume_context(spec: &CsiVolumeSpec) -> BTreeMap<String, String> {
+    let mut context = spec.volume_attributes.clone();
+    for (k, v) in &spec.publish_attributes {
+        context.insert(k.clone(), v.clone());
+    }
+    context
 }
 
 async fn publish_csi<B: VolumeBackend>(
@@ -3219,11 +3271,8 @@ async fn publish_csi<B: VolumeBackend>(
         .await?;
         owed &= !ever;
     }
-    let group = if how.mount_group {
-        mount.fs_group
-    } else {
-        None
-    };
+    let group = mount.fs_group.filter(|_| how.mount_group);
+    let volume_context = publish_volume_context(spec);
     let req = NodePublishVolumeRequest {
         volume_id: spec.volume_handle.clone(),
         publish_context: spec.publish_context.clone(),
@@ -3234,7 +3283,9 @@ async fn publish_csi<B: VolumeBackend>(
         secrets: spec.publish_secrets.clone(),
         volume_context,
     };
-    let secret_bearing = !req.secrets.is_empty();
+    let token_val = spec.publish_attributes.get(TOKENS_ATTR).map(String::as_str);
+    // Projected tokens in the volume context are credentials too.
+    let secret_bearing = !req.secrets.is_empty() || token_val.is_some();
     if how.staged {
         // rc17 audit2 r9 R9-4 (RC16FC-05-D-identity): a stage record that
         // changed (or was recovered) since the stage must still name this
@@ -3257,7 +3308,10 @@ async fn publish_csi<B: VolumeBackend>(
         .backend
         .node_publish_volume(&spec.driver, req)
         .await
-        .map_err(|s| csi_op_error("NodePublishVolume", s, secret_bearing))?;
+        .map_err(|s| {
+            let s = scrub_csi_status(s, &spec.publish_secrets, token_val);
+            csi_op_error("NodePublishVolume", s, secret_bearing)
+        })?;
     if how.staged {
         // ... and again after it: a stage that changed during the RPC
         // withholds the completion (the target is set up again once the
@@ -4582,6 +4636,25 @@ impl<B: VolumeBackend> VolumeManager<B> {
             VolumeSpec::HostPath { path, .. } => PathBuf::from(path),
             other => self.shared.mount_path(pod, other.plugin(), &dm.dir_name),
         })
+    }
+
+    /// Host paths for every desired volume of `pod` in a single lock acquisition
+    /// and traversal (keyed by pod volume `spec_name`).
+    #[must_use]
+    pub fn pod_volume_paths(&self, pod: &PodUid) -> BTreeMap<String, PathBuf> {
+        let st = self.shared.lock();
+        let mut out = BTreeMap::new();
+        for k in st.dsw.pod_volumes(pod) {
+            let Some(dm) = st.dsw.volume(k).and_then(|d| d.pods.get(pod)) else {
+                continue;
+            };
+            let path = match &*dm.spec {
+                VolumeSpec::HostPath { path, .. } => PathBuf::from(path),
+                other => self.shared.mount_path(pod, other.plugin(), &dm.dir_name),
+            };
+            out.insert(dm.spec_name.clone(), path);
+        }
+        out
     }
 
     /// The verified publication root of `pod`'s volume `spec_name`: its
