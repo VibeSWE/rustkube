@@ -1875,6 +1875,8 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         self.st.terminal = true;
+        self.st.sandbox_removed = true;
+        self.st.logs_removed = true;
         self.sh
             .registry
             .set_stage(&self.uid, WorkerStage::Terminated);
@@ -8147,16 +8149,21 @@ impl<E: KubeletEnv> Worker<E> {
             }
             delay = (delay * 2).min(defaults::CLEANUP_RETRY_MAX);
         }
-        // R3-3: stopped, but not cleaned while removal is deferred: the
-        // same-name gate and `wait_cleaned_up` stay closed until
-        // [`Self::finish`] completed it.
+        self.mark_cleanup_stage();
+        true
+    }
+
+    /// A durable outcome permits reclaiming the pod's resources. Only
+    /// successful sandbox and log removal also releases its name (R4-2).
+    fn mark_cleanup_stage(&self) {
         let stage = if self.st.removal_deferred {
             WorkerStage::Stopped
-        } else {
+        } else if self.st.sandbox_removed && self.st.logs_removed {
             WorkerStage::Terminated
+        } else {
+            WorkerStage::Retained
         };
         self.sh.registry.set_stage(&self.uid, stage);
-        true
     }
 
     /// One cleanup pass driven by **observed** state (so a pod that was
@@ -8562,17 +8569,9 @@ impl<E: KubeletEnv> Worker<E> {
         self.removed || self.sh.status.delivered(&self.uid)
     }
 
-    /// One pass of [`Self::finish`]'s local cleanup, in order:
-    ///
-    /// * R3-2 / R3-3: the deferred removal, once the final outcome is
-    ///   durable (recording it is retried, so a transient storage failure
-    ///   never waits for the API); the UID is cleaned
-    ///   ([`WorkerStage::Terminated`]) after it;
-    /// * F-330 r3: the final status delivered (upstream `canBeDeleted` /
-    ///   `PodResourcesAreReclaimed`; the asynchronous publisher retries it on
-    ///   its own schedule, this only re-checks);
-    /// * a deleting pod's retained records and logs removed, and the pod's
-    ///   checkpoints released.
+    /// Retry deferred teardown once its outcome is durable. A later
+    /// deletion removes retained records even when a durably recorded
+    /// status still awaits delivery. Keep the checkpoint until delivery.
     async fn finish_cleanup(&mut self) -> FinishStep {
         if self.st.removal_deferred {
             if !(self.status_delivered() || self.record_final_outcome()) {
@@ -8582,18 +8581,19 @@ impl<E: KubeletEnv> Worker<E> {
                 return FinishStep::Backoff;
             }
             self.st.removal_deferred = false;
-            self.sh
-                .registry
-                .set_stage(&self.uid, WorkerStage::Terminated);
+            self.mark_cleanup_stage();
+        }
+        if self.is_deleting() && (!self.st.sandbox_removed || !self.st.logs_removed) {
+            if !(self.status_delivered() || self.record_final_outcome()) {
+                return FinishStep::Poll;
+            }
+            if !Box::pin(self.remove_sandbox_and_logs()).await {
+                return FinishStep::Backoff;
+            }
+            self.mark_cleanup_stage();
         }
         if !self.status_delivered() {
             return FinishStep::Poll;
-        }
-        if self.is_deleting()
-            && (!self.st.sandbox_removed || !self.st.logs_removed)
-            && !Box::pin(self.remove_sandbox_and_logs()).await
-        {
-            return FinishStep::Backoff;
         }
         if self.st.eviction_ckpt_deferred {
             if !self.release_pod_checkpoints() {

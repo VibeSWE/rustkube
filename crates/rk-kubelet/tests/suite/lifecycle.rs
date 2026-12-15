@@ -157,8 +157,8 @@ async fn job_with_sidecar_succeeds_and_sidecar_is_terminated() {
         h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
     })
     .await;
-    wait_until("Terminated", Duration::from_secs(30), || {
-        h.kubelet.stage(&uid) == Some(WorkerStage::Terminated)
+    wait_until("Retained", Duration::from_secs(30), || {
+        h.kubelet.stage(&uid) == Some(WorkerStage::Retained)
     })
     .await;
     let p = h
@@ -581,9 +581,9 @@ async fn completed_pod_retains_records_and_logs_until_deleted() {
     )
     .unwrap();
 
-    wait_until("Succeeded + Terminated", Duration::from_secs(30), || {
+    wait_until("Succeeded + Retained", Duration::from_secs(30), || {
         h.pod("done").is_some_and(|p| p.status.phase == "Succeeded")
-            && h.kubelet.stage(&uid) == Some(WorkerStage::Terminated)
+            && h.kubelet.stage(&uid) == Some(WorkerStage::Retained)
     })
     .await;
 

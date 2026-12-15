@@ -166,6 +166,7 @@ pub(crate) fn shutdown_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<Arc<PodObj>> {
                 WorkerStage::Gated
                 | WorkerStage::Syncing
                 | WorkerStage::Stopped
+                | WorkerStage::Retained
                 | WorkerStage::Terminated => None,
             }
         })
@@ -338,8 +339,8 @@ where
 /// every monitoring interval evaluates thresholds over a fresh stats sample,
 /// runs node-level reclamation (dead containers + unused images) and
 /// re-samples before choosing a victim under disk pressure, and waits
-/// (bounded by [`POD_CLEANUP_TIMEOUT`]) for the victim's cleanup to reach
-/// [`WorkerStage::Terminated`] before sampling again.
+/// (bounded by [`POD_CLEANUP_TIMEOUT`]) for the victim's resources to be reclaimed
+/// before sampling again.
 async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth>) {
     use crate::eviction::{POD_CLEANUP_TIMEOUT, Pressure};
     let mut shutdown = sh.shutdown.clone();
@@ -403,10 +404,10 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
             w.notify_one();
         }
         // Upstream `waitForPodsCleanup`: wait until the victim's worker has
-        // finished teardown (`Terminated` / removed) or the bounded timeout
+        // released its resources (logs may be retained) or the bounded timeout
         // elapses, never stopping early when the worker enters `Terminating`.
         tokio::select! {
-            () = sh.registry.wait_cleaned_up(&req.uid) => {}
+            () = sh.registry.wait_resources_reclaimed(&req.uid) => {}
             () = tokio::time::sleep(POD_CLEANUP_TIMEOUT) => {}
             _ = shutdown.changed() => return,
         }

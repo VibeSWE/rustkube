@@ -82,7 +82,11 @@ pub enum WorkerStage {
     /// outcome is durable: a same-name successor stays gated and
     /// [`PodRegistry::wait_cleaned_up`] keeps waiting.
     Stopped,
-    /// Containers stopped, sandbox / volumes / network cleaned up.
+    /// Volumes, network, writable filesystems and allocations released.
+    /// A completed pod still retains its stopped sandbox and logs until
+    /// deletion. It continues to own its name until removal succeeds.
+    Retained,
+    /// Containers stopped, sandbox / logs / volumes / network cleaned up.
     Terminated,
 }
 
@@ -218,7 +222,23 @@ impl PodRegistry {
         matches!(self.stage(uid), None | Some(WorkerStage::Terminated))
     }
 
-    /// Waits until [`Self::is_cleaned_up`] is `true` (upstream `waitForPodsCleanup`).
+    /// Eviction and shutdown can finish reclaiming resources before a
+    /// completed pod is deleted (pod_workers.go:704-725 distinguishes
+    /// runtime teardown from removal of retained content).
+    pub(crate) async fn wait_resources_reclaimed(&self, uid: &str) {
+        loop {
+            let notified = self.changed.notified();
+            if matches!(
+                self.stage(uid),
+                None | Some(WorkerStage::Retained | WorkerStage::Terminated)
+            ) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits for full cleanup including retained sandbox records and logs.
     pub async fn wait_cleaned_up(&self, uid: &str) {
         loop {
             let notified = self.changed.notified();

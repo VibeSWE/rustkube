@@ -710,3 +710,118 @@ async fn r4_gate_removal_updates_lookup_without_a_worker_write() {
     assert_eq!(creates(&h, "app"), 1);
     h.kubelet.shutdown().await;
 }
+
+// Completion reclaims resources while still retaining sandbox records
+// and logs. A later deletion must remove both before the name is reused.
+#[tokio::test(start_paused = true)]
+async fn r4_retained_completion_gates_successor_until_removal_succeeds() {
+    let (cfg, _store) = durable_config();
+    let h = Harness::start_with(cfg).await;
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(1), 0),
+    );
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.restart_policy = "Never".to_owned();
+    let old = h.create_pod(&p).metadata.uid;
+    wait_until(
+        "completed, resources released",
+        Duration::from_secs(60),
+        || {
+            phase(&h).as_deref() == Some("Succeeded")
+                && h.vols.teardowns().contains(&old)
+                && h.net.teardowns().contains(&old)
+                && h.rt.sandbox_ready(&old) == Some(false)
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(h.op_index(&format!("remove_sandbox {old}")).is_none());
+    h.rt.fail_sandbox_removals(1_000);
+    h.api
+        .delete::<v1::Pod>(NS, "web", Some(0))
+        .expect("forced deletion");
+    h.rt.script("app", ContainerScript::default());
+    let new = h.create_pod(&p).metadata.uid;
+    assert_ne!(old, new);
+    let registry = h.kubelet.registry();
+    wait_until(
+        "old removal retry and new worker",
+        Duration::from_secs(60),
+        || {
+            h.ops_matching(&format!("remove_sandbox {old}")).len() >= 2
+                && registry.stage(&new).is_some()
+        },
+    )
+    .await;
+    let cleaned = registry.wait_cleaned_up(&old);
+    tokio::pin!(cleaned);
+    let premature = tokio::time::timeout(Duration::from_secs(20), &mut cleaned).await;
+    assert!(
+        h.ops_matching(&format!("create_sandbox {new}")).is_empty(),
+        "retained predecessor bypassed: {:?}",
+        h.rt.op_names()
+    );
+    assert!(premature.is_err() && registry.is_gated(&new));
+    h.rt.fail_sandbox_removals(0);
+    tokio::time::timeout(Duration::from_secs(120), cleaned)
+        .await
+        .expect("cleanup signalled");
+    wait_until("successor Ready", Duration::from_secs(60), || ready(&h)).await;
+    assert!(!registry.is_gated(&new));
+    assert_eq!(h.rt.sandbox_ready(&old), None);
+    let ops = h.rt.op_names();
+    let removed = ops
+        .iter()
+        .rposition(|o| *o == format!("remove_sandbox {old}"))
+        .expect("removed");
+    let created = ops
+        .iter()
+        .position(|o| *o == format!("create_sandbox {new}"))
+        .expect("created");
+    assert!(removed < created, "{ops:?}");
+    h.kubelet.shutdown().await;
+}
+
+// A recorded outcome is sufficient for removal. API delivery and release
+// of the final checkpoint can follow later.
+#[tokio::test(start_paused = true)]
+async fn r4_retained_completion_can_be_removed_before_status_delivery() {
+    let (cfg, _store) = durable_config();
+    let h = Harness::start_with(cfg).await;
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.restart_policy = "Never".to_owned();
+    p.metadata.finalizers = vec!["test.rustkube.io/hold".to_owned()];
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("ready", Duration::from_secs(30), || ready(&h)).await;
+    fail_status_writes(&h);
+    h.rt.crash(&container_id(&uid, "app", 0), 0);
+    wait_until(
+        "retained after durable recording",
+        Duration::from_secs(60),
+        || h.vols.teardowns().contains(&uid) && h.rt.sandbox_ready(&uid) == Some(false),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(phase(&h).as_deref(), Some("Running"));
+    h.api
+        .delete::<v1::Pod>(NS, "web", Some(1))
+        .expect("deletion requested");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        h.rt.sandbox_ready(&uid),
+        None,
+        "retained sandbox while delivery blocked"
+    );
+    assert!(h.kubelet.registry().is_cleaned_up(&uid));
+    assert_eq!(phase(&h).as_deref(), Some("Running"));
+    h.api.clear_faults();
+    wait_until(
+        "recorded completion delivered",
+        Duration::from_secs(120),
+        || phase(&h).as_deref() == Some("Succeeded"),
+    )
+    .await;
+    assert_eq!(creates(&h, "app"), 1);
+    h.kubelet.shutdown().await;
+}
