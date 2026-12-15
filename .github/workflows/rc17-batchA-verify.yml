@@ -1,0 +1,94 @@
+# DO NOT LAND. Run 7 supplied all unchanged evidence, including the controls.
+# One build directory for the three production inputs plus one test-only patch.
+name: rc17-batchA-verify
+on:
+  push:
+    branches: [t3/rc17-batchA-verify-8]
+permissions:
+  contents: read
+env:
+  F320: 79de9a0db405cf432d756189b9843f8f90e53f60
+  F333: 1f038c1d411a059da6ad3c1793c306074a3c02ed
+  F347: 7505276d1a3540845f776b8f33c8c45f7605d2ef
+  FIXTURE: 692cee987728fa224fd006ee73a7ec26cc66adc3
+  FILE: crates/rustkube-server-single/tests/suite/f320_int_or_string_crd.rs
+  BLOB: 0773a2fc1745262ab4b7fd0b09e4280ae62b98d3
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Pin fixture and prepare shared checks
+        id: prepare
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$FIXTURE^")" = "$F333"
+          test "$(git diff --name-only "$F333" "$FIXTURE")" = "$FILE"
+          git diff "$F333" "$FIXTURE" > "$RUNNER_TEMP/fixture.patch"
+          rustup toolchain install 1.85.0 --profile minimal --no-self-update
+          rustup default 1.100.1
+          cat > "$RUNNER_TEMP/check.sh" <<'CHECK'
+          set -euo pipefail
+          head=$1
+          tree=$2
+          selection=$3
+          # Discard the preceding step's fixture overlay only.
+          git restore --staged --worktree --source HEAD -- "$FILE"
+          git checkout -q --detach "$head"
+          if [ "$head" = "$F333" ]; then
+            git checkout -q --detach "$FIXTURE"
+          else
+            git apply --index "$RUNNER_TEMP/fixture.patch"
+          fi
+          echo "production $head + $FIXTURE tree $(git write-tree) blob $(git rev-parse ":$FILE")"
+          test "$(git write-tree)" = "$tree"
+          test "$(git rev-parse ":$FILE")" = "$BLOB"
+          git diff --exit-code
+          git diff --check "$head"
+          cargo fmt --all -- --check
+          target=(-p rustkube-server-single --test suite)
+          cargo clippy --locked "${target[@]}" --no-deps -j 2 -- -D warnings
+          suite=(cargo nextest run --locked "${target[@]}" --no-fail-fast --build-jobs 2 --no-tests=fail)
+          # Includes the unchanged HA test of background resync.
+          "${suite[@]}" -E "$selection"
+          for i in {1..10}; do
+            echo "Repeat $i on $tree"
+            "${suite[@]}" -E 'test(/::f320_r6_refusal_reports_carry_no_schema_literals$/)'
+          done
+          cargo +1.85.0 check --locked "${target[@]}" -j 2
+          git diff --exit-code
+          CHECK
+
+      - name: F333 server selection, repeats and fixture checks
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        run: bash "$RUNNER_TEMP/check.sh" "$F333" 5573b58d3248bda6595a6ce5414dc050e31ba4cb 'test(/f333|f320/)'
+
+      - name: F320 server selection, repeats and fixture checks
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        run: bash "$RUNNER_TEMP/check.sh" "$F320" 034d18506b8404903836d79cf2d5e2e133dbe138 'test(/f320/)'
+
+      - name: F347 server selection, repeats and fixture checks
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        run: bash "$RUNNER_TEMP/check.sh" "$F347" d1df2def354b2f66cc68ddb6083bed394bbdf5fb 'test(/f333|f320|f347/)'
