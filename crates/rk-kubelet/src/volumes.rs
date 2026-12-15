@@ -345,6 +345,19 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     fn volumes_in_use(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Whether [`Self::volumes_in_use`] is complete (rc17 audit2 r10 (A)):
+    /// `Err` (an operator hint) until the host's volume state synced; the
+    /// node status writer keeps the stored list meanwhile.
+    ///
+    /// # Errors
+    /// The hint while the volume state has not synced.
+    fn volumes_in_use_synced(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    /// The `volumesInUse` a node status update just stored (upstream
+    /// `MarkVolumesAsReportedInUse`): an attachable volume is staged only
+    /// once listed (rc17 audit2 r10 (A)).
+    fn mark_volumes_reported_in_use(&self, _names: &[String]) {}
     /// CSI `NodeExpandVolume` of the published volume `volume_name` of
     /// `pod_uid` to `required_bytes` with the resolved `nodeExpandSecretRef`
     /// `secrets` (see [`crate::volume_expansion`]); hosts that cannot expand
@@ -605,6 +618,15 @@ pub trait VolumeManager: Send + Sync + 'static {
     fn volumes_in_use(&self) -> Vec<String> {
         Vec::new()
     }
+    /// See [`CsiVolumeHost::volumes_in_use_synced`].
+    ///
+    /// # Errors
+    /// The hint while the volume state has not synced.
+    fn volumes_in_use_synced(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    /// See [`CsiVolumeHost::mark_volumes_reported_in_use`].
+    fn mark_volumes_reported_in_use(&self, _names: &[String]) {}
     /// The `image` volumes (KEP-4639) of `pod_uid` the node still records
     /// as mounted, by volume name: a restarted kubelet adopts exactly these
     /// generations instead of re-pulling (and replacing) them under the
@@ -4752,6 +4774,18 @@ impl VolumeManager for HostVolumeManager {
         self.csi
             .as_ref()
             .map_or_else(Vec::new, |CsiHost(host)| host.volumes_in_use())
+    }
+
+    fn volumes_in_use_synced(&self) -> std::result::Result<(), String> {
+        self.csi
+            .as_ref()
+            .map_or(Ok(()), |CsiHost(host)| host.volumes_in_use_synced())
+    }
+
+    fn mark_volumes_reported_in_use(&self, names: &[String]) {
+        if let Some(CsiHost(host)) = &self.csi {
+            host.mark_volumes_reported_in_use(names);
+        }
     }
 
     fn expand_csi(
