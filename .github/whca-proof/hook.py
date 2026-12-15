@@ -7,6 +7,7 @@ hook.py <bind-ip> <log-file> <port>:<cert>:<key> [<port>:<cert>:<key> ...]
 /mutate admits it with a JSONPatch that adds the label rkwh-mutated=<case>.
 Every request is logged as "<epoch> <port> <path> <case> <uid>". TLS handshake failures are logged
 as "<epoch> <port> tls-error <reason>" (socketserver drops them silently otherwise).
+/convert (pair r1) answers a CRD ConversionReview and logs "<epoch> <port> /convert <case> <uid>".
 """
 import base64
 import json
@@ -32,6 +33,8 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         review = json.loads(self.rfile.read(n) or b"{}")
+        if self.path.split("?", 1)[0] == "/convert":
+            return self.convert(review)
         req = review.get("request") or {}
         obj = req.get("object") or {}
         labels = (obj.get("metadata") or {}).get("labels") or {}
@@ -49,6 +52,24 @@ class H(BaseHTTPRequestHandler):
             resp["patch"] = base64.b64encode(json.dumps(patch).encode()).decode()
         body = json.dumps({"apiVersion": review.get("apiVersion", "admission.k8s.io/v1"),
                            "kind": "AdmissionReview", "response": resp}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+    def convert(self, review):
+        """pair r1: a CRD ConversionReview (apiVersion set to desiredAPIVersion); logged as "<port> /convert <case> <uid>"."""
+        req = review.get("request") or {}
+        objs = req.get("objects") or []
+        case = ((objs[0].get("metadata") or {}).get("labels") or {}).get("rkwh-case", "-") if objs else "-"
+        log("%d /convert %s %s" % (self.server.server_address[1], case, req.get("uid", "")))
+        out = []
+        for o in objs:
+            o = dict(o); o["apiVersion"] = req.get("desiredAPIVersion"); out.append(o)
+        body = json.dumps({"apiVersion": "apiextensions.k8s.io/v1", "kind": "ConversionReview",
+                           "response": {"uid": req.get("uid", ""), "result": {"status": "Success"}, "convertedObjects": out}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

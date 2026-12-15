@@ -12,6 +12,12 @@
 #   validating: DENIED_BY_HOOK (verdict applied) | REJECTED (call failure under Fail; message kept) | ADMITTED
 #   mutating:   MUTATED (verdict applied) | REJECTED | ADMITTED_UNMUTATED
 # PASS = the hook was called and its verdict applied (the kind expectation); the verdict job compares rk with kind.
+# pair r1 (coordinator 2026-12-15, WEBHOOK-CA-LEAF r1 READY; NEG = wave5 75adf0c20, POS = r1 merged onto it):
+#   other   SAFETY control: a DIFFERENT self-signed CA:TRUE cert is served while caBundle = the selfca cert -> 0 hook calls;
+#           Fail -> REJECTED, Ignore -> admitted unchanged (counted, as kind)
+#   conversion legs: a CRD conversion webhook served with selfca (caBundle = it) / caleaf control -> GET at v2 converts
+#   aggregation legs: an APIService whose backend serves a self-signed CA:TRUE cert for <svc>.<ns>.svc (caBundle = it) /
+#           a CA+leaf control -> Available and a GET is served
 set -uo pipefail
 B=$1; SIDE=$2; O=$3
 mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/values.txt"
@@ -20,11 +26,11 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
 case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
 val() { local k=$1; shift; printf 'VAL %s %s\n' "$k" "$*" >>"$O/values.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
-R=/var/lib/rkwhca; KC=$R/admin.kubeconfig; NS=rkwh; RK_PID=; HOOK_PID=; HERE=$(cd "$(dirname "$0")" && pwd)
+R=/var/lib/rkwhca; KC=$R/admin.kubeconfig; NS=rkwh; RK_PID=; HOOK_PID=; AGG_PIDS=; HERE=$(cd "$(dirname "$0")" && pwd)
 cleanup() { rc=$?; set +e
   cp "$R/hook.log" "$O/hook.log" 2>/dev/null
   for f in "$R"/certs/*.crt; do [ -f "$f" ] && { echo "== $f"; openssl x509 -in "$f" -noout -text; } ; done >"$O/certs.txt" 2>&1
-  [ -n "$HOOK_PID" ] && kill "$HOOK_PID" 2>/dev/null; [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; wait 2>/dev/null
+  for p in $AGG_PIDS; do kill "$p" 2>/dev/null; done; [ -n "$HOOK_PID" ] && kill "$HOOK_PID" 2>/dev/null; [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; wait 2>/dev/null
   [ "$SIDE" = kind ] && kind delete cluster --name rkwhca >/dev/null 2>&1; exit $rc; }
 trap cleanup EXIT
 k() { kubectl --kubeconfig "$KC" --request-timeout=40s "$@"; }
@@ -51,6 +57,10 @@ cp "$C/ca.crt" "$C/caleaf.bundle"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=rkwh-selfca" -addext "subjectAltName=IP:$IP" \
   -keyout "$C/selfca.key" -out "$C/selfca.crt" >>"$O/cert.log" 2>&1 || die "selfca"
 cp "$C/selfca.crt" "$C/selfca.bundle"
+# safety control: a different self-signed CA:TRUE cert served, NOT in the bundle (the bundle is the selfca cert)
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=rkwh-other" -addext "subjectAltName=IP:$IP" \
+  -keyout "$C/other.key" -out "$C/other.crt" >>"$O/cert.log" 2>&1 || die "other"
+cp "$C/selfca.crt" "$C/other.bundle"
 # Helm genSelfSignedCert
 HELM_SRC=none
 if ! command -v helm >/dev/null 2>&1; then
@@ -74,9 +84,9 @@ if [ "$HELM_SRC" = none ]; then   # sprig getBaseCertTemplate emulated: CA:FALSE
     -keyout "$C/helm.key" -out "$C/helm.crt" >>"$O/cert.log" 2>&1 && HELM_SRC="openssl emulation of sprig genSelfSignedCert"
 fi
 cp "$C/helm.crt" "$C/helm.bundle" 2>/dev/null || true
-KINDS="caleaf selfca"; [ -s "$C/helm.crt" ] && KINDS="$KINDS helm"
-declare -A PORT=([caleaf]=18440 [selfca]=18441 [helm]=18442)
-for c in caleaf selfca helm; do
+KINDS="caleaf selfca other"; [ -s "$C/helm.crt" ] && KINDS="$KINDS helm"
+declare -A PORT=([caleaf]=18440 [selfca]=18441 [helm]=18442 [other]=18443)
+for c in caleaf selfca other helm; do
   [ -s "$C/$c.crt" ] || { case_line "whca_${c}_info" INFO "NOT_COVERED: no $c certificate ($(tail -c 200 "$O/cert.log" | tr '\n' ' '))"; continue; }
   bc=$(openssl x509 -in "$C/$c.crt" -noout -ext basicConstraints 2>/dev/null | tail -n +2 | tr -d ' ' | tr '\n' ' ')
   self=no; [ "$(openssl x509 -in "$C/$c.crt" -noout -subject -nameopt compat)" = "$(openssl x509 -in "$C/$c.crt" -noout -issuer -nameopt compat | sed 's/^issuer/subject/')" ] && self=yes
@@ -167,17 +177,101 @@ for case in "${CASES[@]}"; do
   msg=$(tr '\n' ' ' <<<"$out" | cut -c1-260)
   if [ "$t" = validating ]; then
     if grep -q "rkwh-deny $case" <<<"$out"; then oc=DENIED_BY_HOOK; elif [ $rc -ne 0 ]; then oc=REJECTED; else oc=ADMITTED; fi
-    want=DENIED_BY_HOOK
+    want=DENIED_BY_HOOK; [ "$c" = other ] && { [ "$p" = fail ] && want=REJECTED || want=ADMITTED; }
   else
     if [ $rc -ne 0 ]; then oc=REJECTED
     elif [ "$(k -n "$NS" get configmap "obj-$case" -o 'jsonpath={.metadata.labels.rkwh-mutated}' 2>/dev/null)" = "$case" ]; then oc=MUTATED
     else oc=ADMITTED_UNMUTATED; fi
-    want=MUTATED
+    want=MUTATED; [ "$c" = other ] && { [ "$p" = fail ] && want=REJECTED || want=ADMITTED_UNMUTATED; }
   fi
-  name="whca_${c}_${t}_${p}"; [ "$c" = caleaf ] && name="whca_control_caleaf_${t}_${p}"
-  st=FAIL; [ "$oc" = "$want" ] && [ "$calls" -ge 1 ] && st=PASS
-  case_line "$name" "$st" "[WEBHOOK-CA-LEAF] outcome=$oc hook_calls=$calls tls_errors_at_hook=$tlse (want $want, hook called) :: kubectl rc=$rc: $msg"
+  name="whca_${c}_${t}_${p}"; [ "$c" = caleaf ] && name="whca_control_caleaf_${t}_${p}"; [ "$c" = other ] && name="whca_safety_other_${t}_${p}"
+  st=FAIL
+  if [ "$c" = other ]; then [ "$oc" = "$want" ] && [ "$calls" -eq 0 ] && st=PASS; wc="0 hook calls"
+  else [ "$oc" = "$want" ] && [ "$calls" -ge 1 ] && st=PASS; wc="hook called"; fi
+  case_line "$name" "$st" "[WEBHOOK-CA-LEAF] outcome=$oc hook_calls=$calls tls_errors_at_hook=$tlse (want $want, $wc) :: kubectl rc=$rc: $msg"
   val "$name" "$oc calls=$([ "$calls" -ge 1 ] && echo yes || echo no)"
+done
+
+# --- conversion legs: a CRD conversion webhook served with selfca (caBundle = it) and the caleaf control ---------------
+for c in selfca caleaf; do
+  pl="wh${c}s"; kd="Wh${c^}"; cab=$(base64 -w0 <"$C/$c.bundle")
+  k apply -f - >>"$O/apply.out" 2>&1 <<EOF || log "conversion CRD $pl apply failed"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: $pl.rkwh.example.com}
+spec:
+  group: rkwh.example.com
+  scope: Namespaced
+  names: {plural: $pl, singular: wh$c, kind: $kd, listKind: ${kd}List}
+  conversion:
+    strategy: Webhook
+    webhook: {conversionReviewVersions: [v1], clientConfig: {url: "https://$IP:${PORT[$c]}/convert", caBundle: "$cab"}}
+  versions:
+  - {name: v1, served: true, storage: true, schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}}
+  - {name: v2, served: true, storage: false, schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}}
+EOF
+done
+for c in selfca caleaf; do
+  pl="wh${c}s"; kd="Wh${c^}"
+  for _ in $(seq 1 30); do [ "$(k get crd "$pl.rkwh.example.com" -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ] && break; sleep 1; done
+  for _ in $(seq 1 15); do printf 'apiVersion: rkwh.example.com/v1\nkind: %s\nmetadata: {name: x, namespace: %s, labels: {rkwh-case: conv-%s}}\nspec: {k: v}\n' "$kd" "$NS" "$c" | k apply -f - >>"$O/apply.out" 2>&1 && break; sleep 1; done
+  n0=$(wc -l <"$R/hook.log")
+  out=$(k get --raw "/apis/rkwh.example.com/v2/namespaces/$NS/$pl/x" 2>&1); rc=$?
+  sleep 1; calls=$(tail -n +$((n0 + 1)) "$R/hook.log" | awk -v w="conv-$c" '$3 == "/convert" && $4 == w' | wc -l)
+  av=$(python3 -I -c 'import json,sys
+try: print(json.loads(sys.argv[1]).get("apiVersion", "?"))
+except ValueError: print("not-json")' "$out" 2>/dev/null)
+  if [ $rc -eq 0 ] && [ "$av" = rkwh.example.com/v2 ]; then oc=CONVERTED; else oc=FAILED; fi
+  name="whca_conv_${c}"; [ "$c" = caleaf ] && name="whca_control_conv_caleaf"
+  st=FAIL; [ "$oc" = CONVERTED ] && [ "$calls" -ge 1 ] && st=PASS
+  case_line "$name" "$st" "[WEBHOOK-CA-LEAF:conversion] GET at v2 of a CR stored at v1: outcome=$oc convert_calls=$calls (want CONVERTED, webhook called) :: rc=$rc: $(tr '\n' ' ' <<<"$out" | cut -c1-220)"
+  val "$name" "$oc calls=$([ "$calls" -ge 1 ] && echo yes || echo no)"
+done
+
+# --- aggregation legs: APIService backends serving a self-signed CA:TRUE cert for <svc>.<ns>.svc, and a CA+leaf control --
+declare -A APORT=([selfca]=18450 [caleaf]=18451)
+for c in selfca caleaf; do
+  svc="rkwh-agg-$c"; grp="wh$c.example.com"
+  if [ "$c" = selfca ]; then
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$svc" -addext "subjectAltName=DNS:$svc.$NS.svc,IP:$IP" \
+      -keyout "$C/agg-$c.key" -out "$C/agg-$c.crt" >>"$O/cert.log" 2>&1 || log "agg $c cert failed"
+    cp "$C/agg-$c.crt" "$C/agg-$c.bundle"
+  else
+    openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$svc" -keyout "$C/agg-$c.key" -out "$C/agg-$c.csr" >>"$O/cert.log" 2>&1
+    printf 'subjectAltName=DNS:%s.%s.svc,IP:%s\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid\n' "$svc" "$NS" "$IP" >"$C/agg-$c.ext"
+    openssl x509 -req -in "$C/agg-$c.csr" -CA "$C/ca.crt" -CAkey "$C/ca.key" -CAcreateserial -days 1 -extfile "$C/agg-$c.ext" -out "$C/agg-$c.crt" >>"$O/cert.log" 2>&1 || log "agg $c leaf failed"
+    cp "$C/ca.crt" "$C/agg-$c.bundle"
+  fi
+  python3 -I "$HERE/agg_backend.py" "$IP" "${APORT[$c]}" "$C/agg-$c.crt" "$C/agg-$c.key" "$O/agg-$c.jsonl" "$grp" >"$O/agg-$c.out" 2>&1 & AGG_PIDS="$AGG_PIDS $!"
+  k apply -f - >>"$O/apply.out" 2>&1 <<EOF || log "aggregation objects for $c failed"
+apiVersion: v1
+kind: Service
+metadata: {name: $svc, namespace: $NS}
+spec: {ports: [{name: https, port: 443, targetPort: ${APORT[$c]}, protocol: TCP}]}
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata: {name: $svc-1, namespace: $NS, labels: {kubernetes.io/service-name: $svc, endpointslice.kubernetes.io/managed-by: rkwh-proof}}
+addressType: IPv4
+ports: [{name: https, port: ${APORT[$c]}, protocol: TCP}]
+endpoints: [{addresses: ["$IP"], conditions: {ready: true}}]
+---
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata: {name: v1.$grp}
+spec: {group: $grp, version: v1, groupPriorityMinimum: 1000, versionPriority: 15, caBundle: "$(base64 -w0 <"$C/agg-$c.bundle")", service: {name: $svc, namespace: $NS, port: 443}}
+EOF
+done
+for c in selfca caleaf; do
+  grp="wh$c.example.com"; av=
+  for _ in $(seq 1 90); do av=$(k get apiservice "v1.$grp" -o 'jsonpath={.status.conditions[?(@.type=="Available")].status}' 2>/dev/null || true); [ "$av" = True ] && break; sleep 1; done
+  why=$(k get apiservice "v1.$grp" -o 'jsonpath={.status.conditions[?(@.type=="Available")].reason}: {.status.conditions[?(@.type=="Available")].message}' 2>&1 | cut -c1-200)
+  out=$(k get --raw "/apis/$grp/v1/namespaces/$NS/things/fast" 2>&1); rc=$?
+  if [ $rc -eq 0 ] && grep -q '"kind": *"Thing"' <<<"$out"; then oc=SERVED; else oc=FAILED; fi
+  name="whca_agg_${c}"; [ "$c" = caleaf ] && name="whca_control_agg_caleaf"
+  st=FAIL; [ "$oc" = SERVED ] && [ "$av" = True ] && st=PASS
+  case_line "$name" "$st" "[WEBHOOK-CA-LEAF:aggregation] APIService v1.$grp Available=${av:-none} ($why); GET outcome=$oc (want Available + SERVED) :: rc=$rc: $(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+  val "$name" "$oc available=${av:-none}"
 done
 grep "tls-error" "$R/hook.log" | tail -5 | sed 's/^/  hook: /' | tee -a "$O/proof.log"
 exit 0

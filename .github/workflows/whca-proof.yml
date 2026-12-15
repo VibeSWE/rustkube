@@ -1,6 +1,7 @@
 # whca-proof: [WEBHOOK-CA-LEAF] (unattached). An admission webhook served with a self-signed cert used directly as the
 # serving cert (caBundle = that cert): openssl default CA:TRUE, Helm genSelfSignedCert, plus a CA+leaf control, under
-# validating/mutating x Fail/Ignore. Release rustkube at RK_COMMIT vs a kind v1.37.3 oracle. Evidence only.
+# validating/mutating x Fail/Ignore. pair r1: release rustkube NEG (wave5 75adf0c20) / POS (r1 on it) vs a kind v1.37.3 oracle,
+# plus a different-CA safety control, conversion and aggregation legs. Evidence only.
 name: whca-proof
 on:
   push:
@@ -12,6 +13,10 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [neg, pos]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -25,8 +30,9 @@ jobs:
         run: |
           set -euo pipefail
           . wf/.github/whca-proof/params.env
-          [[ "$RK_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "RK_COMMIT not a 40-hex commit"; exit 1; }
-          { echo "commit=$RK_COMMIT"; echo "rustc=$RC_RUSTC"; echo "gcc=$RC_GCC"; } >> "$GITHUB_OUTPUT"
+          S=${{ matrix.side }}; S=${S^^}; c=${S}_COMMIT
+          [[ "${!c}" =~ ^[0-9a-f]{40}$ ]] || { echo "$c not a 40-hex commit"; exit 1; }
+          { echo "commit=${!c}"; echo "rustc=$RC_RUSTC"; echo "gcc=$RC_GCC"; } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           ref: ${{ steps.p.outputs.commit }}
@@ -45,15 +51,19 @@ jobs:
           sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
           mkdir -p ../kit; cp target/release/rustkube ../kit/rustkube
-          got=$(sha256sum ../kit/rustkube | cut -c1-64); echo "### rk: ${{ steps.p.outputs.commit }} -> $got" >> "$GITHUB_STEP_SUMMARY"
+          got=$(sha256sum ../kit/rustkube | cut -c1-64); echo "### ${{ matrix.side }}: ${{ steps.p.outputs.commit }} -> $got" >> "$GITHUB_STEP_SUMMARY"
           echo "$got  rustkube" > ../kit/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: rk-whca
+          name: rk-whca-${{ matrix.side }}
           path: kit
           retention-days: 7
   proof:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [neg, pos]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -62,7 +72,7 @@ jobs:
           path: wf
       - uses: actions/download-artifact@v4
         with:
-          name: rk-whca
+          name: rk-whca-${{ matrix.side }}
           path: dl
       - name: Stage bytes
         run: |
@@ -74,12 +84,12 @@ jobs:
           set +e -uo pipefail
           sudo bash wf/.github/whca-proof/proof.sh /opt/rkwhca/bin rk "$PWD/out"
           rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
-          { echo "### rk rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: whca-proof-rk
+          name: whca-proof-${{ matrix.side }}
           path: out
           retention-days: 14
   oracle:
@@ -111,28 +121,31 @@ jobs:
         with:
           pattern: whca-proof-*
           path: res
-      - name: rk vs kind per case
+      - name: NEG / POS vs kind per case
         run: |
           set -uo pipefail
           python3 -I - res <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
-          def load(p):
+          def load(p, kind):
               d = {}
               try:
                   for l in open(p, errors="replace"):
-                      f = l.rstrip("\n").split(None, 2)
-                      if len(f) == 3 and f[0] == "VAL":
-                          d[f[1]] = f[2]
+                      f = l.rstrip("\n").split(None, 4) if kind == "CASE" else l.rstrip("\n").split(None, 2)
+                      if len(f) >= 3 and f[0] == kind:
+                          d[f[1]] = (f[2], f[3] if len(f) > 3 else "") if kind == "CASE" else f[2]
               except OSError:
                   pass
               return d
-          rk = load(sys.argv[1] + "/whca-proof-rk/values.txt"); kd = load(sys.argv[1] + "/whca-proof-kind/values.txt")
-          print("| case [WEBHOOK-CA-LEAF] | rustkube | kind v1.37.3 | match |\n|---|---|---|---|")
+          r = sys.argv[1]
+          V = {s: load(f"{r}/whca-proof-{s}/values.txt", "VAL") for s in ("neg", "pos", "kind")}
+          C = {s: load(f"{r}/whca-proof-{s}/cases.txt", "CASE") for s in ("neg", "pos", "kind")}
+          print("| case | tag | NEG case | POS case | NEG value | POS value | kind value | POS == kind |\n|---|---|---|---|---|---|---|---|")
           bad = 0
-          for c in sorted(set(rk) | set(kd)):
-              m = "PASS" if rk.get(c) == kd.get(c) and c in rk else "DIFF"
-              bad += m != "PASS"
-              print(f"| {c} | {rk.get(c, '-')} | {kd.get(c, '-')} | {m} |")
-          print(f"\n{bad} case(s) differ from kind" if (rk and kd) else "\nMISSING SIDE: rk %d values, kind %d values" % (len(rk), len(kd)))
-          sys.exit(1 if bad or not rk or not kd else 0)
+          for c in sorted(set(V["pos"]) | set(V["kind"]) | set(V["neg"])):
+              tag = (C["pos"].get(c) or C["neg"].get(c) or ("", ""))[1]
+              m = V["pos"].get(c) is not None and V["pos"].get(c) == V["kind"].get(c)
+              bad += not m
+              print(f"| {c} | {tag} | {C['neg'].get(c, ('-',))[0]} | {C['pos'].get(c, ('-',))[0]} | {V['neg'].get(c, '-')} | {V['pos'].get(c, '-')} | {V['kind'].get(c, '-')} | {'PASS' if m else 'DIFF'} |")
+          print(f"\n{bad} value(s) where POS differs from kind" if all(V.values()) else "\nMISSING SIDE: " + ", ".join(f"{s} {len(v)}" for s, v in V.items()))
+          sys.exit(1 if bad or not all(V.values()) else 0)
           PY
