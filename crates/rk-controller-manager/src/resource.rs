@@ -10,6 +10,7 @@ use core::ops::{Deref, DerefMut};
 
 use rk_api_admissionregistration::ValidatingAdmissionPolicy;
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use rk_api_authentication::TokenReview;
 use rk_api_authorization::SubjectAccessReview;
 use rk_api_autoscaling::Scale;
 use rk_api_batch::{CronJob, Job};
@@ -108,6 +109,15 @@ api_kind!(
     "certificates.k8s.io/v1",
     "CertificateSigningRequest",
     "certificatesigningrequests",
+    false
+);
+api_kind!(
+    TokenReview,
+    "authentication.k8s.io",
+    "v1",
+    "authentication.k8s.io/v1",
+    "TokenReview",
+    "tokenreviews",
     false
 );
 api_kind!(

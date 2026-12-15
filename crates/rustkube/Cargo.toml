@@ -22,6 +22,7 @@ bytes.workspace = true
 cbc.workspace = true
 crypto_secretbox.workspace = true
 ring = "0.17"
+rk-api-authentication.workspace = true
 rk-api-authorization.workspace = true
 rk-api-autoscaling.workspace = true
 rk-api-certificates.workspace = true

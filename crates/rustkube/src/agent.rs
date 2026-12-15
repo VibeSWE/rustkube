@@ -150,6 +150,7 @@ pub mod cluster_settings;
 pub mod control;
 pub mod default_network;
 pub mod kubelet_endpoint;
+pub mod kubelet_webhook;
 pub mod node_ip;
 pub mod overlay_identity;
 pub mod server_lb;
