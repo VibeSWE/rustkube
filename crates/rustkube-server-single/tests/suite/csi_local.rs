@@ -1739,6 +1739,40 @@ async fn shipped_server_refuses_startup_with_live_wave5_adopted_publication_unti
     assert!(std::fs::symlink_metadata(&pub_path).is_ok());
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"k3s-live-sentinel");
 
+    // RC16FA-09-B-R10-SERVER: the same node with `--no-local-csi` runs a
+    // kubelet but no built-in driver that could unpublish the records:
+    // refused too, by the preflight and the shipped start, records intact.
+    // A control-plane-only voter (`--disable-agent`) runs no kubelet.
+    let mut no_csi = cfg.clone();
+    no_csi.local_csi = false;
+    no_csi.disable_agent = false;
+    let blocked = rustkube_server_single::csi::check_startup_csi_preflight(&no_csi)
+        .expect_err("[RC16FA-09-B-R10-SERVER] --no-local-csi over a live publication")
+        .to_string();
+    for needle in [
+        "startup blocked",
+        "--no-local-csi",
+        "pvc-wave5-k3s",
+        "drain",
+        "csi-clear-stale-publication",
+    ] {
+        assert!(blocked.contains(needle), "missing {needle:?}: {blocked}");
+    }
+    let started = SingleNodeServer::start(no_csi.clone())
+        .await
+        .expect_err("[RC16FA-09-B-R10-SERVER] shipped start with --no-local-csi")
+        .to_string();
+    assert!(started.contains("pvc-wave5-k3s"), "{started}");
+    let mut voter = no_csi.clone();
+    voter.disable_agent = true;
+    rustkube_server_single::csi::check_startup_csi_preflight(&voter)
+        .expect("a control-plane-only voter runs no kubelet");
+    assert_eq!(
+        std::fs::read(state_dir.join("publications.json")).unwrap(),
+        pubs_before
+    );
+    assert!(std::fs::symlink_metadata(&pub_path).is_ok());
+
     // 3. Drain old consumer with the previous driver config (unpublish + unstage).
     let prev = LocalDriver::open(wave5_cfg).unwrap();
     prev.node_unpublish_volume(&NodeUnpublishVolumeRequest {
@@ -1752,6 +1786,8 @@ async fn shipped_server_refuses_startup_with_live_wave5_adopted_publication_unti
     })
     .unwrap();
     drop(prev);
+    rustkube_server_single::csi::check_startup_csi_preflight(&no_csi)
+        .expect("drained: --no-local-csi starts with external CSI drivers");
 
     // 4. Now shipped SingleNodeServer starts cleanly, serves discovery + real
     //    client requests, and preserves the sentinel.
@@ -1773,6 +1809,179 @@ async fn shipped_server_refuses_startup_with_live_wave5_adopted_publication_unti
     assert_eq!(lp.0.provisioner, "rancher.io/local-path");
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"k3s-live-sentinel");
 
+    handle.shutdown().await.unwrap();
+}
+
+/// RC16FA-09-B-R10-SERVER: a server whose kubelet runs on this node never
+/// starts over a recorded built-in publication that nothing on that start
+/// could unpublish: with the built-in driver failing to open (an unexpected
+/// K3s storage root, no opt-in), with `--no-local-csi`, or with the node CSI
+/// host unable to start (`plugins_registry` a regular file). Each refusal
+/// names the volume and the drain and recovery steps and leaves the records
+/// and the target alone; after the consumer drained, every case starts (a
+/// clean node keeps external CSI drivers). Before, the failed driver only
+/// logged, `--no-local-csi` skipped the preflight and the failed host fell
+/// back to `UnavailableCsi`.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_kubelet_without_its_builtin_driver_refuses_recorded_publications_until_drained() {
+    use rk_csi_local::proto::CreateVolumeRequest;
+    use rk_csi_local::{BackendSelection, LocalDriver, LocalDriverConfig, PublishMode};
+    use rk_csi_node::csi::{
+        AccessModeKind, CapacityRange, NodePublishVolumeRequest, NodeStageVolumeRequest,
+        NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest, VolumeCapability,
+    };
+    use rustkube_server_single::csi::{check_startup_csi_preflight, node_kubelet_csi_host_synced};
+
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let k3s = dir.path().join("k3s-storage");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&k3s).unwrap();
+    let kubelet_root = data.join("kubelet");
+    let csi_dir = rustkube_server_single::csi::csi_root(&kubelet_root);
+    let stage = csi_dir.join("plugins/local.csi.rustkube.io/pv/pvc-plain/globalmount");
+    let target = csi_dir.join("pods/pod-plain/volumes/local.csi.rustkube.io/pvc-plain/mount");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+    // A regular provisioned volume, staged and published (not adopted, so
+    // the adopted-root preflight has nothing to say about it).
+    let mut dcfg = LocalDriverConfig::new(NODE, data.join("csi-local"));
+    dcfg.storage_base = Some(data.clone());
+    dcfg.allowed_target_roots = vec![csi_dir.clone()];
+    dcfg.backend = BackendSelection::Portable;
+    dcfg.publish_mode = PublishMode::Symlink;
+    let driver = LocalDriver::open(dcfg.clone()).unwrap();
+    let cap = VolumeCapability::mount("", Vec::new(), AccessModeKind::SingleNodeWriter);
+    driver
+        .create_volume(&CreateVolumeRequest {
+            name: "pvc-plain".to_owned(),
+            capacity_range: Some(CapacityRange {
+                required_bytes: 4 << 20,
+                limit_bytes: 0,
+            }),
+            volume_capabilities: vec![cap.clone()],
+            ..CreateVolumeRequest::default()
+        })
+        .unwrap();
+    driver
+        .node_stage_volume(&NodeStageVolumeRequest {
+            volume_id: "pvc-plain".to_owned(),
+            staging_target_path: stage.to_string_lossy().into_owned(),
+            volume_capability: Some(cap.clone()),
+            ..NodeStageVolumeRequest::default()
+        })
+        .unwrap();
+    driver
+        .node_publish_volume(&NodePublishVolumeRequest {
+            volume_id: "pvc-plain".to_owned(),
+            staging_target_path: stage.to_string_lossy().into_owned(),
+            target_path: target.to_string_lossy().into_owned(),
+            volume_capability: Some(cap),
+            ..NodePublishVolumeRequest::default()
+        })
+        .unwrap();
+    drop(driver);
+    let state_dir = data.join("csi-local/state");
+    let pubs_before = std::fs::read(state_dir.join("publications.json")).unwrap();
+    let intact = || {
+        assert_eq!(
+            std::fs::read(state_dir.join("publications.json")).unwrap(),
+            pubs_before,
+            "records untouched"
+        );
+        assert!(std::fs::symlink_metadata(&target).is_ok(), "target kept");
+    };
+    let needles = |e: &str, why: &str| {
+        for needle in [
+            "startup blocked",
+            why,
+            "pvc-plain",
+            "drain",
+            "csi-clear-stale-publication",
+        ] {
+            assert!(e.contains(needle), "missing {needle:?}: {e}");
+        }
+    };
+
+    let mut failed = ServerConfig::for_tests(&data);
+    failed.storage = StorageMode::Ephemeral;
+    failed.node_name = NODE.to_owned();
+    failed.enable_controllers = true;
+    failed.k3s_storage_root = k3s.clone();
+    let mut no_csi = failed.clone();
+    no_csi.local_csi = false;
+    no_csi.k3s_storage_root = dir.path().join("absent-k3s-storage");
+
+    // (a) The built-in driver fails to open (K3s root, no opt-in).
+    check_startup_csi_preflight(&failed).expect("no adopted publication outside a root");
+    let e = SingleNodeServer::start(failed.clone())
+        .await
+        .expect_err("[RC16FA-09-B-R10-SERVER] a failed built-in driver over a recorded publication")
+        .to_string();
+    needles(&e, "the built-in CSI driver failed to open");
+    assert!(e.contains("K3s local-path storage exists"), "{e}");
+    intact();
+
+    // (b) `--no-local-csi`.
+    let e = check_startup_csi_preflight(&no_csi)
+        .expect_err("[RC16FA-09-B-R10-SERVER] --no-local-csi over a recorded publication")
+        .to_string();
+    needles(&e, "--no-local-csi is set");
+    intact();
+
+    // (c) The node CSI host cannot start: the `rt` / `cri` kubelet's host,
+    // over a loopback of a second, clean server.
+    let other = dir.path().join("other");
+    let mut other_cfg = ServerConfig::for_tests(&other);
+    other_cfg.storage = StorageMode::Ephemeral;
+    other_cfg.node_name = NODE.to_owned();
+    let handle = SingleNodeServer::start(other_cfg).await.unwrap();
+    std::fs::write(kubelet_root.join("plugins_registry"), b"not a dir").unwrap();
+    let host = |handle: &ServerHandle| {
+        node_kubelet_csi_host_synced(
+            &LocalCsi::Disabled,
+            &kubelet_root,
+            &data,
+            NODE,
+            handle.loopback(),
+        )
+    };
+    let e = host(&handle)
+        .map(drop)
+        .expect_err("[RC16FA-09-B-R10-SERVER] a failed CSI host over a recorded publication");
+    needles(&e, "the node CSI host failed to start");
+    intact();
+
+    // Drain with the driver that published, then every case starts.
+    let prev = LocalDriver::open(dcfg).unwrap();
+    prev.node_unpublish_volume(&NodeUnpublishVolumeRequest {
+        volume_id: "pvc-plain".to_owned(),
+        target_path: target.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    prev.node_unstage_volume(&NodeUnstageVolumeRequest {
+        volume_id: "pvc-plain".to_owned(),
+        staging_target_path: stage.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    drop(prev);
+    let held = host(&handle).expect("a clean node holds CSI volumes instead");
+    let v = CsiVolume {
+        driver: "local.csi.rustkube.io".to_owned(),
+        ..CsiVolume::default()
+    };
+    let e = held
+        .publish("uid-1", &[("data", &v)])
+        .expect_err("held with the reason");
+    assert!(e.to_string().contains("plugins_registry"), "{e}");
+    handle.shutdown().await.unwrap();
+    std::fs::remove_file(kubelet_root.join("plugins_registry")).unwrap();
+    check_startup_csi_preflight(&no_csi).expect("drained: --no-local-csi starts");
+    let handle = SingleNodeServer::start(failed)
+        .await
+        .expect("drained: the failed built-in driver holds its volumes, the server starts");
     handle.shutdown().await.unwrap();
 }
 
