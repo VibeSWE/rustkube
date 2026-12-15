@@ -515,3 +515,4 @@ fn rollback_replays_v19_binding_without_losing_operator_subjects() {
 
 mod grants;
 mod merged;
+mod native_ha;

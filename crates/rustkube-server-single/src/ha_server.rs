@@ -86,7 +86,7 @@ use crate::server::{
     start_core_controllers,
 };
 use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
-use crate::store::{EncryptionMarkerCheck, ServerStore, check_or_init_encryption_marker};
+use crate::store::{EncryptionMarkerCheck, ServerStore, check_ha_encryption_marker};
 use crate::volume_controllers::{VolumeControllersHandle, start_volume_controllers};
 
 /// `true` while the store's RBAC migration marker is behind this binary's
@@ -128,6 +128,7 @@ const ENDPOINTS_RETRY_MAX: Duration = Duration::from_secs(2);
 pub(crate) async fn admit_encryption_marker(
     store: &ServerStore,
     ha_store: &HaRaftStore,
+    unseeded: bool,
     shutdown: &mut ShutdownSignal,
 ) -> Result<(), ServerError> {
     let mut backoff = HA_BOOTSTRAP_POLL;
@@ -148,7 +149,7 @@ pub(crate) async fn admit_encryption_marker(
                     "startup cancelled while verifying the cluster Secrets encryption marker",
                 ));
             }
-            r = Box::pin(check_or_init_encryption_marker(store, is_leader)) => r?,
+            r = Box::pin(check_ha_encryption_marker(store, is_leader, unseeded)) => r?,
         };
         match attempt {
             EncryptionMarkerCheck::Verified => return Ok(()),
