@@ -1,0 +1,70 @@
+# DO-NOT-LAND: ROLLBACK-RBAC-RESIDUE synthetic diagnostic: identity mode only,
+# RBAC dumped on K3s pre-cutover, RustKube booted/window, K3s post-rollback; binary =
+# harness-6 run 49393784515's gate build of fbae9602b (no RBAC export change since).
+name: rc17-k3s-roundtrip-verify
+on:
+  push:
+    branches: [t3/rc17-fidelity-harness-*]
+permissions:
+  contents: read
+  actions: read
+env:
+  REV: 69c6feba13861adaa6dca78a59e468380ba97273
+  K3S_VERSION: v1.37.3+k3s1
+  K3S_SHA256: 08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec3c
+jobs:
+  roundtrip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [identity]
+    name: roundtrip ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git log --oneline -2
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-bin
+          path: kit
+          run-id: 49393784515
+          github-token: ${{ github.token }}
+      - name: Venue (multicall layout, pinned K3s, AppArmor userns, docker off)
+        run: |
+          set -euo pipefail
+          S=/opt/rk/bin; sudo mkdir -p "$S"
+          sudo install -m 0755 kit/rustkube "$S/rustkube"
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -s rustkube "$S/$a"; done
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/k3s" "https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}/k3s"
+          echo "$K3S_SHA256  $RUNNER_TEMP/k3s" | sha256sum -c --quiet
+          sudo install -m 0755 "$RUNNER_TEMP/k3s" /usr/local/bin/k3s
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo swapoff -a
+          k3s --version; uname -r; ls -l "$S"
+      - name: Run the harness (${{ matrix.mode }})
+        run: |
+          sudo env RBAC_DIAG_STOP=1 RBAC_DIAG_DIR=$RUNNER_TEMP/rbac DISPOSABLE_K3S_VM=1 K3S_SECRETS_MODE=${{ matrix.mode }} \
+            RK_BIN=/opt/rk/bin/rustkube RK_SERVER_BIN=/opt/rk/bin/rustkube-server-single \
+            K3S_BIN=/usr/local/bin/k3s RK_RT_BIN_DIR=/opt/rk/bin \
+            bash tools/k3s-rollback-roundtrip/run.sh 2>&1 | tee "$RUNNER_TEMP/roundtrip.log"
+          exit "${PIPESTATUS[0]}"
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### roundtrip ${{ matrix.mode }} @ $REV"; echo '```'; grep -E '^(PASS|FAIL|MISMATCH)' "$RUNNER_TEMP/roundtrip.log" || true; tail -n 3 "$RUNNER_TEMP/roundtrip.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+      - name: RBAC diff
+        if: always()
+        run: |
+          sudo chmod -R a+r "$RUNNER_TEMP/rbac" || true
+          python3 .github/rbac-diag/diff.py "$RUNNER_TEMP/rbac" identity | tee "$RUNNER_TEMP/rbac-diff.txt"
+          { echo '```'; cat "$RUNNER_TEMP/rbac-diff.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rbac-diag
+          path: ${{ runner.temp }}/rbac
+          retention-days: 5
