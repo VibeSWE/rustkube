@@ -7596,3 +7596,151 @@ async fn r10_a_rejected_replacement_root_is_held_never_blessed_by_a_restage() {
     );
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
 }
+
+// ---- rc17 audit2 r10, restacked onto PR #52 (coordinator rulings 1-3)
+
+const TOKENS_ATTR: &str = "csi.storage.k8s.io/serviceAccount.tokens";
+
+/// rc17 r10 restack ruling 1: `requiresRepublish` is one path with two
+/// triggers. A re-processed pod (upstream `MarkRemountRequired`) whose
+/// desired publish spec changed in the same pass (a new refresh generation
+/// with a freshly minted token) gets exactly one `NodePublishVolume`,
+/// carrying the fresh token; a later re-process alone gets exactly one
+/// more. Never a re-stage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r10_both_republish_triggers_in_one_pass_issue_one_node_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("rp2.csi", true, &mounts);
+    let mgr = manager(&tmp.path().join("kubelet"), in_process(&[&d]), &mounts);
+    let p = uid("rp");
+    let mut c = csi_spec("rp2.csi", "vol-rp2", "pv-rp2");
+    c.requires_republish = true;
+    c.publish_attributes
+        .insert(TOKENS_ATTR.to_owned(), "tok-1".to_owned());
+    let spec =
+        |c: &CsiVolumeSpec| pod("rp").with_volume("data", VolumeSpec::Csi(Box::new(c.clone())));
+    mgr.add_pod(&spec(&c)).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 1);
+    // Both triggers at once: re-processed, and a new generation and token.
+    c.republish_generation = 1;
+    c.publish_attributes
+        .insert(TOKENS_ATTR.to_owned(), "tok-2".to_owned());
+    mgr.add_pod(&spec(&c)).unwrap();
+    wait_until("republished", || d.call_count(NODE_PUBLISH_VOLUME) >= 2).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        d.call_count(NODE_PUBLISH_VOLUME),
+        2,
+        "both triggers of one pass issued more than one NodePublishVolume"
+    );
+    let last = d.publish_requests().last().cloned().unwrap();
+    assert_eq!(
+        last.volume_context.get(TOKENS_ATTR).map(String::as_str),
+        Some("tok-2"),
+        "republished without the fresh token"
+    );
+    // A re-process alone (same spec): exactly one more.
+    mgr.add_pod(&spec(&c)).unwrap();
+    wait_until("republished again", || {
+        d.call_count(NODE_PUBLISH_VOLUME) >= 3
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 3);
+    assert_eq!(d.call_count(NODE_STAGE_VOLUME), 1);
+}
+
+/// rc17 r10 restack ruling 2: no secret or token bytes in a spec's `Debug`
+/// output nor in the status of a failed `NodeStageVolume` /
+/// `NodePublishVolume` whose driver message echoes them; the per-pod
+/// publish attributes never reach `NodeStageVolume`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r10_secrets_and_tokens_never_reach_debug_output_or_errors() {
+    const SECRETS: [&str; 3] = ["STAGE-SECRET-1", "PUB-SECRET-1", "TOKEN-BYTES-1"];
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("rd.csi", true, &mounts);
+    let mgr = manager(&tmp.path().join("kubelet"), in_process(&[&d]), &mounts);
+    let p = uid("rd");
+    let mut c = csi_spec("rd.csi", "vol-rd", "pv-rd");
+    c.stage_secrets
+        .insert("s".to_owned(), "STAGE-SECRET-1".to_owned());
+    c.publish_secrets
+        .insert("p".to_owned(), "PUB-SECRET-1".to_owned());
+    c.publish_attributes
+        .insert(TOKENS_ATTR.to_owned(), "TOKEN-BYTES-1".to_owned());
+    let dbg = format!("{c:?}");
+    for s in SECRETS {
+        assert!(!dbg.contains(s), "{s} in Debug: {dbg}");
+    }
+    let key = UniqueVolumeName::csi("rd.csi", "vol-rd");
+    let clean = |what: &str| {
+        let st = format!("{:?}", mgr.volume_status(&key));
+        for s in SECRETS {
+            assert!(!st.contains(s), "{what}: {s} in the status: {st}");
+        }
+    };
+    let echo = "driver says: STAGE-SECRET-1 PUB-SECRET-1 TOKEN-BYTES-1";
+    for _ in 0..4 {
+        d.inject(
+            NODE_STAGE_VOLUME,
+            Fault::Fail(Code::InvalidArgument, echo.to_owned()),
+        );
+        d.inject(
+            NODE_PUBLISH_VOLUME,
+            Fault::Fail(Code::InvalidArgument, echo.to_owned()),
+        );
+    }
+    mgr.add_pod(&pod("rd").with_volume("data", VolumeSpec::Csi(Box::new(c))))
+        .unwrap();
+    wait_until("the stage failure reported", || {
+        last_error_contains(&mgr, &key, "NodeStageVolume")
+    })
+    .await;
+    clean("stage");
+    wait_until("the publish failure reported", || {
+        last_error_contains(&mgr, &key, "NodePublishVolume")
+    })
+    .await;
+    clean("publish");
+    d.clear_faults();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    for r in d.stage_requests() {
+        assert!(
+            !r.volume_context.contains_key(TOKENS_ATTR),
+            "a publish attribute reached NodeStageVolume"
+        );
+    }
+}
+
+/// rc17 r10 restack ruling 3 with (A): a `requiresRepublish` republish of an
+/// attachable volume never waits on the reportedInUse stage gate (it never
+/// stages); only a stage does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r10_a_republish_of_an_attachable_volume_never_waits_on_the_report_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("ra.csi", true, &mounts);
+    let mgr = manager(&tmp.path().join("kubelet"), in_process(&[&d]), &mounts);
+    let p = uid("ra");
+    let key = UniqueVolumeName::csi("ra.csi", "vol-ra");
+    let mut c = csi_spec("ra.csi", "vol-ra", "pv-ra");
+    c.requires_republish = true;
+    c.attachable = Some(true);
+    mgr.mark_volumes_reported_in_use(&[key.as_str().to_owned()]);
+    mgr.add_pod(&pod("ra").with_volume("data", VolumeSpec::Csi(Box::new(c.clone()))))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    // The latest node status update did not list it (say, a stale writer).
+    mgr.mark_volumes_reported_in_use(&[]);
+    c.republish_generation = 1;
+    mgr.add_pod(&pod("ra").with_volume("data", VolumeSpec::Csi(Box::new(c))))
+        .unwrap();
+    wait_until("republished without a report", || {
+        d.call_count(NODE_PUBLISH_VOLUME) == 2
+    })
+    .await;
+    assert_eq!(d.call_count(NODE_STAGE_VOLUME), 1);
+}
