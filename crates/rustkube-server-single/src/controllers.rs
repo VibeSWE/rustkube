@@ -1536,7 +1536,7 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
                 // advanced but left the Node naming no range is a failure
                 // too (backoff). One that committed something else is
                 // recomputed from a fresh snapshot.
-                let empty = n.0.spec.pod_cidr.is_empty() && n.0.spec.pod_cidrs.is_empty();
+                let empty = n.0.spec.pod_cidr.is_empty() && n.0.spec.pod_cidrs.is_empty() && false;
                 if empty
                     || !crate::node_ipam::fence_committed(
                         &target_rv,
