@@ -1274,6 +1274,39 @@ mod tests {
         drop(std::fs::remove_dir_all(&root));
     }
 
+    /// F340-R5-8: a failed parent probe (EINTR here, injected for the
+    /// probe alone: mkdir, rename and sync stay real) is inconclusive: the
+    /// absent directory is created plainly, without a marker, and neither
+    /// this open nor any later one is fresh. A probe that answers tmpfs is
+    /// volatile whatever the host's storage.
+    #[test]
+    fn f340_r5_8_a_failed_probe_is_never_fresh() {
+        use crate::checkpoint::Origin;
+        let root = scratch("probe", &std::env::temp_dir());
+        let dir = root.join("checkpoints");
+        let eintr = |_: &std::path::Path| -> std::io::Result<i64> {
+            Err(std::io::Error::from_raw_os_error(4))
+        };
+        let store = Arc::new(CheckpointDir::open_with_statfs(&dir, &eintr).unwrap());
+        assert_eq!(store.origin(), Origin::Unverified);
+        assert!(!dir.join(INVENTORY_FILE).exists(), "no marker");
+        assert!(!PriorCheckpoint::new(store).fresh_inventory());
+        for _ in 0..2 {
+            let (s, c) = reopen(&dir);
+            assert_eq!(s.origin(), Origin::Present);
+            assert!(
+                !c.fresh_inventory(),
+                "an unverified directory is never fresh"
+            );
+        }
+        let tmpfs = |_: &std::path::Path| -> std::io::Result<i64> { Ok(0x0102_1994) };
+        let vdir = root.join("volatile");
+        let store = Arc::new(CheckpointDir::open_with_statfs(&vdir, &tmpfs).unwrap());
+        assert_eq!(store.origin(), Origin::Volatile);
+        assert!(!PriorCheckpoint::new(store).fresh_inventory());
+        drop(std::fs::remove_dir_all(&root));
+    }
+
     /// F340-R4-1: the marker is positive evidence only — the in-memory
     /// default, an unreadable or torn marker are never fresh, and an
     /// unknown marker is never rewritten.

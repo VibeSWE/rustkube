@@ -61,6 +61,12 @@ pub enum Origin {
     /// with no marker. An absent directory there is an ordinary reboot,
     /// never evidence that the node's history was wiped.
     Volatile,
+    /// It was absent and the file-system probe (`statfs(2)` of its parent)
+    /// failed: the storage is unknown. Created plainly, with no marker
+    /// (F340-R5-8): an inconclusive probe is never evidence of a wipe, so a
+    /// later open reads the unmarked directory conservatively (an earlier
+    /// installation), never as fresh.
+    Unverified,
     /// The in-memory store (tests, `--fake-runtime`).
     Memory,
 }
@@ -242,10 +248,28 @@ impl CheckpointDir {
     /// The directory cannot be created or opened, or the fresh creation
     /// (marker write, rename, parent `fsync`) failed.
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_with_statfs(dir, &|p| {
+            let s = fs::statfs(p)?;
+            #[allow(clippy::unnecessary_cast)]
+            let t = s.f_type as i64;
+            Ok(t)
+        })
+    }
+
+    /// [`Self::open`] with the parent's file-system probe supplied: it
+    /// returns the `statfs(2)` `f_type` of the given path. Tests inject a
+    /// failing probe (F340-R5-8); everything else is the real file system.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_with_statfs(
+        dir: &Path,
+        statfs: &dyn Fn(&Path) -> std::io::Result<i64>,
+    ) -> Result<Self> {
         let io = |e: std::io::Error| err(ErrorKind::Volume, format!("checkpoint dir: {e}"));
         let origin = match std::fs::symlink_metadata(dir) {
             Ok(_) => Origin::Present,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::create(dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::create(dir, statfs)?,
             Err(e) => return Err(io(e)),
         };
         let fd = fs::open(
@@ -267,7 +291,7 @@ impl CheckpointDir {
     }
 
     /// Creates the absent directory `dir` ([`Self::open`]).
-    fn create(dir: &Path) -> Result<Origin> {
+    fn create(dir: &Path, statfs: &dyn Fn(&Path) -> std::io::Result<i64>) -> Result<Origin> {
         use std::os::unix::fs::DirBuilderExt as _;
         let io = |e: std::io::Error| err(ErrorKind::Volume, format!("checkpoint dir: {e}"));
         let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
@@ -276,24 +300,31 @@ impl CheckpointDir {
         std::fs::create_dir_all(parent).map_err(io)?;
         let mut mk = std::fs::DirBuilder::new();
         mk.mode(0o700);
-        let volatile = fs::statfs(parent).is_ok_and(|s| {
-            #[allow(clippy::unnecessary_cast)]
-            let t = s.f_type as i64;
-            t == TMPFS_MAGIC || t == RAMFS_MAGIC
-        });
-        if volatile {
+        // F340-R5-8: only a probe that answers decides; an error (EINTR,
+        // EIO, ...) is inconclusive and never yields a fresh marker.
+        let plain = match statfs(parent) {
+            Ok(t) if t == TMPFS_MAGIC || t == RAMFS_MAGIC => Some((
+                Origin::Volatile,
+                "is on tmpfs/ramfs: container history does not survive a reboot".to_owned(),
+            )),
+            Ok(_) => None,
+            Err(e) => Some((
+                Origin::Unverified,
+                format!("has a file system that could not be probed ({e})"),
+            )),
+        };
+        if let Some((origin, why)) = plain {
             // Once per process: the directory is opened once, at startup.
             let _ignored = std::io::Write::write_fmt(
                 &mut std::io::stderr().lock(),
                 format_args!(
-                    "warning: kubelet: checkpoint directory {} is on tmpfs/ramfs: container \
-                     history does not survive a reboot, and an absent directory is never taken \
-                     as a wiped node\n",
+                    "warning: kubelet: checkpoint directory {} {why}, and an absent directory \
+                     is never taken as a wiped node\n",
                     dir.display()
                 ),
             );
             match mk.create(dir) {
-                Ok(()) => return Ok(Origin::Volatile),
+                Ok(()) => return Ok(origin),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     return Ok(Origin::Present);
                 }
