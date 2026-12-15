@@ -662,8 +662,8 @@ pub fn parse_request_with_body_allow_dots<'a>(
 /// `staging/src/k8s.io/apiserver/pkg/endpoints/installer.go:529`).
 ///
 /// Path-decoding and routing errors still fail immediately. When query option
-/// conversion fails, `info.query` holds the lenient routing view (`watch` and
-/// `fieldSelector`) and the conversion error is returned in the second slot.
+/// conversion fails, `info.query` holds the lenient routing and deadline view
+/// (`watch`, `fieldSelector` and `timeout`) and the conversion error is returned in the second slot.
 pub fn parse_request_with_body_lenient<'a>(
     method: Method,
     target: &'a str,
@@ -1293,8 +1293,8 @@ impl<'a> RawQuery<'a> {
         }
     }
 
-    /// The lenient view `NewRequestInfo` routes with: only `watch` and
-    /// `fieldSelector`, never failing (upstream falls back to the raw
+    /// The lenient view for routing and the request deadline, never
+    /// failing (upstream falls back to the raw
     /// `watch` value when `ListOptions` do not decode).
     fn routing(&self) -> QueryOptions<'a> {
         let mut q = QueryOptions::default();
@@ -1303,6 +1303,11 @@ impl<'a> RawQuery<'a> {
         }
         if let Some(Ok(v)) = self.value(P_FIELD_SELECTOR) {
             q.field_selector = v;
+        }
+        // The receipt filter reads timeout independently. In particular,
+        // DELETE query options can become irrelevant once a body arrives.
+        if let Some(Ok(v)) = self.value(P_TIMEOUT) {
+            q.timeout = v;
         }
         q
     }

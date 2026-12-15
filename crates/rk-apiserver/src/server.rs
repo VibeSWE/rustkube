@@ -238,9 +238,17 @@ impl Body for ResBody {
         match self.get_mut() {
             Self::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|b| Ok(Frame::data(b)))),
-            Self::Proxied(b) => Pin::new(b)
-                .poll_frame(cx)
-                .map(|o| o.map(|r| r.map_err(BodyError::from))),
+            Self::Proxied(b) => {
+                if b.delivery_expired(cx) {
+                    return Poll::Ready(Some(Err(std::io::Error::from(
+                        std::io::ErrorKind::TimedOut,
+                    )
+                    .into())));
+                }
+                Pin::new(b)
+                    .poll_frame(cx)
+                    .map(|o| o.map(|r| r.map_err(BodyError::from)))
+            }
             Self::Empty => Poll::Ready(None),
         }
     }
@@ -981,8 +989,9 @@ impl OwnedMeta {
 }
 
 /// [`handle_request`] under the deadline started at receipt: `504` at the
-/// deadline. A mutating request owns its state, so one still committing
-/// at its deadline settles detached from the response
+/// deadline. Even GET and HEAD can submit a last-used stamp during
+/// authentication. A bounded request owns its state so that a pending
+/// write can settle independently of the response
 /// ([`crate::request_deadline::Received::serve_detached`]).
 async fn serve_received<S>(
     shared: &Arc<Shared<S>>,
@@ -997,7 +1006,7 @@ where
 {
     let (accept, head) = (meta.accept, meta.head);
     let timed_out = |e: ApiError| (build(error_response(accept, &e), head), false);
-    if received.is_bounded() && !matches!(meta.method, Method::Get | Method::Head) {
+    if received.is_bounded() {
         let owned = OwnedMeta::of(meta);
         let (shared, peer) = (Arc::clone(shared), Arc::clone(peer));
         let handler = async move {
@@ -1182,6 +1191,9 @@ where
     };
     let identity = match shared.authn.authenticate(&creds).await {
         Ok(caller) => {
+            if let Err(e) = crate::Received::check_active() {
+                return (build(error_response(meta.accept, &e), meta.head), false);
+            }
             if let Some(e) = imp_err {
                 return (build(error_response(meta.accept, &e), meta.head), false);
             }
@@ -1252,6 +1264,7 @@ where
         Ok(p) => p,
         Err(err) => return (apf_rejected_response(&err, meta.head), false),
     };
+    crate::Received::enter_local_handler();
     let body = match read_body(req, shared.body_read_timeout).await {
         Ok(b) => b,
         Err(e) => {

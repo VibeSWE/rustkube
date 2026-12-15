@@ -1039,6 +1039,10 @@ where
     let mut repair_only = false;
     let identity: Identity = match shared.authn.authenticate(&creds).await {
         Ok(caller) => {
+            crate::audit::capture_caller(&caller);
+            if let Err(e) = Received::check_active() {
+                return refused(accept, &e);
+            }
             if let Some(e) = imp_err {
                 let code = e.code();
                 let reason = e.status().message.clone();
@@ -1666,19 +1670,22 @@ where
             drop(req);
             Bytes::new()
         }
-        Ok(PreBodyDecision::Allow) => match read_body(req, shared.body_read_timeout).await {
-            Ok(b) => b,
-            Err(e) => {
-                let code = e.code();
-                let reason = e.status().message.clone();
-                return HandleOutcome {
-                    response: full(error_response(accept, &e)),
-                    identity: Some(identity),
-                    status_code: code,
-                    reason,
-                };
+        Ok(PreBodyDecision::Allow) => {
+            Received::enter_local_handler();
+            match read_body(req, shared.body_read_timeout).await {
+                Ok(b) => b,
+                Err(e) => {
+                    let code = e.code();
+                    let reason = e.status().message.clone();
+                    return HandleOutcome {
+                        response: full(error_response(accept, &e)),
+                        identity: Some(identity),
+                        status_code: code,
+                        reason,
+                    };
+                }
             }
-        },
+        }
         Err(e) => {
             let code = e.code();
             let reason = e.status().message.clone();
@@ -1881,7 +1888,7 @@ fn build_audit_completion(
     path: String,
     duration: std::time::Duration,
 ) -> AuditCompletion {
-    let outcome_identity = outcome.identity.take();
+    let outcome_identity = outcome.identity.take().or(captured.caller);
     let outcome_status_code = outcome.status_code;
     let outcome_reason = core::mem::take(&mut outcome.reason);
     let (imp_caller, impersonated_user, impersonation_constraint) = match captured.impersonation {
@@ -2015,8 +2022,9 @@ fn refused(accept: &str, e: &ApiError) -> HandleOutcome {
 }
 
 /// [`handle_inner`] under the deadline started at receipt: `504` at the
-/// deadline. A mutating request owns its state, so one still committing
-/// at its deadline settles detached from the response
+/// deadline. Even GET and HEAD can submit a last-used stamp during
+/// authentication. A bounded request owns its state so that a pending
+/// write can settle independently of the response
 /// ([`Received::serve_detached`]).
 async fn serve_received<S>(
     shared: &Arc<Shared<S>>,
@@ -2031,7 +2039,7 @@ where
     S::Watch: 'static,
 {
     let timed_out = |e: ApiError| refused(accept, &e);
-    if received.is_bounded() && !matches!(method, Method::Get | Method::Head) {
+    if received.is_bounded() {
         let (shared, peer) = (Arc::clone(shared), Arc::clone(peer));
         let (raw_method, target, path) =
             (raw_method.to_owned(), target.to_owned(), path.to_owned());

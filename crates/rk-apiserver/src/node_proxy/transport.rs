@@ -224,7 +224,19 @@ pub struct ProxyBody {
     /// is relayed unmodified), sent first.
     head: Option<Bytes>,
     inner: Incoming,
-    _guard: ConnGuard,
+    guard: BodyGuard,
+}
+
+#[derive(Debug)]
+enum BodyGuard {
+    Unbounded {
+        _connection: ConnGuard,
+    },
+    Bounded {
+        deadline: Instant,
+        expired: oneshot::Receiver<()>,
+        _connection: Arc<std::sync::Mutex<Option<ConnGuard>>>,
+    },
 }
 
 impl ProxyBody {
@@ -232,7 +244,53 @@ impl ProxyBody {
         Self {
             head: None,
             inner,
-            _guard: guard,
+            guard: BodyGuard::Unbounded { _connection: guard },
+        }
+    }
+
+    /// An ordinary aggregated request keeps its receipt deadline after
+    /// the listener hands the response to hyper. A stalled downstream can
+    /// stop polling the body entirely, so the timer must run independently.
+    pub(crate) fn bounded(inner: Incoming, guard: ConnGuard, deadline: Instant) -> Self {
+        let connection = Arc::new(std::sync::Mutex::new(Some(guard)));
+        // Only the body owns a strong reference. Normal completion still
+        // drops the socket and permit synchronously and disarms the timer.
+        let weak = Arc::downgrade(&connection);
+        let (mut alarm, expired) = oneshot::channel();
+        tokio::spawn(async move {
+            if tokio::time::timeout_at(deadline, alarm.closed())
+                .await
+                .is_err()
+            {
+                if let Some(slot) = weak.upgrade() {
+                    drop(
+                        slot.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take(),
+                    );
+                }
+                let _closed = alarm.send(());
+            }
+        });
+        Self {
+            head: None,
+            inner,
+            guard: BodyGuard::Bounded {
+                deadline,
+                expired,
+                _connection: connection,
+            },
+        }
+    }
+
+    /// Headers have been sent. Fail the stream even if the upstream
+    /// buffered additional frames or the caller only just resumed polling.
+    pub(crate) fn delivery_expired(&mut self, cx: &mut Context<'_>) -> bool {
+        match &mut self.guard {
+            BodyGuard::Unbounded { .. } => false,
+            BodyGuard::Bounded {
+                deadline, expired, ..
+            } => Instant::now() >= *deadline || Pin::new(expired).poll(cx).is_ready(),
         }
     }
 
@@ -241,7 +299,7 @@ impl ProxyBody {
         Self {
             head: (!head.is_empty()).then_some(head),
             inner,
-            _guard: guard,
+            guard: BodyGuard::Unbounded { _connection: guard },
         }
     }
 }

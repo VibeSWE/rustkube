@@ -66,6 +66,8 @@ struct Scope {
     deadline: Cell<Instant>,
     /// A create / update / patch / delete handler: its timeout message.
     finisher: bool,
+    /// Apply the write cap once routed to a local handler.
+    upper: bool,
     /// Mutations submitted and not settled, plus owed follow-ups running.
     busy: Cell<u32>,
     /// Owed follow-ups running: their writes start after the deadline.
@@ -73,10 +75,11 @@ struct Scope {
 }
 
 impl Scope {
-    const fn new(deadline: Instant, finisher: bool) -> Self {
+    const fn new(deadline: Instant, finisher: bool, upper: bool) -> Self {
         Self {
             deadline: Cell::new(deadline),
             finisher,
+            upper,
             busy: Cell::new(0),
             exempt: Cell::new(0),
         }
@@ -87,6 +90,7 @@ impl Scope {
         Self {
             deadline: Cell::new(self.deadline.get()),
             finisher: self.finisher,
+            upper: self.upper,
             busy: Cell::new(self.busy.get()),
             exempt: Cell::new(self.exempt.get()),
         }
@@ -186,7 +190,7 @@ impl Started {
 /// received (`filters/request_deadline.go:64-99`).
 #[derive(Clone, Copy, Debug)]
 pub struct Received {
-    deadline: Option<(Instant, bool)>,
+    deadline: Option<(Instant, bool, bool)>,
 }
 
 impl Received {
@@ -218,8 +222,8 @@ impl Received {
         };
         let deadline = match bound {
             Bound::LongRunning => None,
-            Bound::Deadline { finisher, .. } => {
-                Some((Instant::now() + request_timeout(timeout)?, finisher))
+            Bound::Deadline { finisher, upper } => {
+                Some((Instant::now() + request_timeout(timeout)?, finisher, upper))
             }
         };
         Ok(Self { deadline })
@@ -231,6 +235,26 @@ impl Received {
         self.deadline.is_some()
     }
 
+    /// Enters the local handler after routing and queueing, before reading
+    /// its body. The write cap starts here (v1.37.3 handlers/create.go:77,
+    /// update.go:65, patch.go:98, delete.go:72). REST can only shorten it.
+    pub fn enter_local_handler() {
+        let _outside = SCOPE.try_with(|s| {
+            if s.upper {
+                s.deadline
+                    .set(s.deadline.get().min(Instant::now() + UPPER_BOUND));
+            }
+        });
+    }
+
+    /// Stop after authentication if a bookkeeping write settled late.
+    ///
+    /// # Errors
+    /// Returns the request's timeout error when its deadline has passed.
+    pub fn check_active() -> ApiResult<()> {
+        if expired() { Err(timed_out()) } else { Ok(()) }
+    }
+
     /// Serves the request `fut` under its deadline: at the deadline
     /// `on_timeout` answers (`504`) and `fut` is dropped — once the work in
     /// flight settled when it is busy (see the module docs).
@@ -238,12 +262,14 @@ impl Received {
     where
         F: Future<Output = T>,
     {
-        let Some((deadline, finisher)) = self.deadline else {
+        let Some((deadline, finisher, upper)) = self.deadline else {
             return fut.await;
         };
         let fut = core::pin::pin!(fut);
         let raced = race_in_place(fut, on_timeout);
-        SCOPE.scope(Scope::new(deadline, finisher), raced).await
+        SCOPE
+            .scope(Scope::new(deadline, finisher, upper), raced)
+            .await
     }
 
     /// [`Self::serve`] answering `504` AT the deadline even while work is
@@ -253,11 +279,13 @@ impl Received {
     where
         F: Future<Output = T> + Send + 'static,
     {
-        let Some((deadline, finisher)) = self.deadline else {
+        let Some((deadline, finisher, upper)) = self.deadline else {
             return fut.await;
         };
         let raced = race_detached(Box::pin(fut), on_timeout);
-        SCOPE.scope(Scope::new(deadline, finisher), raced).await
+        SCOPE
+            .scope(Scope::new(deadline, finisher, upper), raced)
+            .await
     }
 }
 
@@ -400,7 +428,9 @@ where
 {
     let fut = core::pin::pin!(make());
     let raced = race_in_place(fut, Err);
-    SCOPE.scope(Scope::new(deadline, finisher), raced).await
+    SCOPE
+        .scope(Scope::new(deadline, finisher, false), raced)
+        .await
 }
 
 /// The handler `fut` against the scope's deadline (inside the scope); a

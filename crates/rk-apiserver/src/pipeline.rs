@@ -2151,9 +2151,13 @@ impl<S: KvStore> ApiPipeline<S> {
             drop(charge);
             match res {
                 Ok(Ok(mut out)) => {
+                    // The committed quota owes initialization, including
+                    // acquiring the quota lock and reading the stored spec.
                     if stage.needs_reconcile {
-                        if let Some(reconciled) =
-                            Box::pin(self.reconcile_quota_by_key(a.ns, &key)).await?
+                        if let Some(reconciled) = Box::pin(crate::request_deadline::owed(
+                            self.reconcile_quota_by_key(a.ns, &key),
+                        ))
+                        .await?
                         {
                             if let Some(q) = out.resource_quota_mut() {
                                 *q = reconciled;
@@ -2558,7 +2562,11 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<()> {
         Box::pin(self.recount_quota_usage(ns, recount_after)).await;
         if stage.needs_reconcile {
-            if let Some(reconciled) = Box::pin(self.reconcile_quota_by_key(ns, entry_key)).await? {
+            if let Some(reconciled) = Box::pin(crate::request_deadline::owed(
+                self.reconcile_quota_by_key(ns, entry_key),
+            ))
+            .await?
+            {
                 if let Some(q) = out.resource_quota_mut() {
                     *q = reconciled;
                 }

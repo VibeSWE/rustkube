@@ -114,7 +114,7 @@ async fn a_detached_request_answers_at_the_deadline_and_settles_its_debt() {
     let steps = Arc::new(AtomicU32::new(0));
     let s = Arc::clone(&steps);
     let received = Received {
-        deadline: Some((Instant::now() + Duration::from_millis(100), true)),
+        deadline: Some((Instant::now() + Duration::from_millis(100), true, true)),
     };
     let started = Instant::now();
     let handler = async move {
@@ -267,4 +267,47 @@ impl Bound {
             upper,
         }
     }
+}
+
+#[tokio::test]
+async fn local_handler_only_caps_single_writes() {
+    let path = "/api/v1/namespaces/d/configmaps";
+    let item = format!("{path}/c");
+    for (method, target, capped) in [
+        (Method::Post, path, true),
+        (Method::Put, item.as_str(), true),
+        (Method::Patch, item.as_str(), true),
+        (Method::Delete, item.as_str(), true),
+        (Method::Delete, path, false),
+        (Method::Get, item.as_str(), false),
+    ] {
+        let receipt = Received::at(method, target).unwrap();
+        receipt
+            .serve(
+                async {
+                    let parent = deadline().unwrap();
+                    let start = Instant::now();
+                    Received::enter_local_handler();
+                    let local = deadline().unwrap();
+                    if capped {
+                        assert!(
+                            local < parent
+                                && local >= start + UPPER_BOUND
+                                && local <= Instant::now() + UPPER_BOUND
+                        );
+                    } else {
+                        assert_eq!(local, parent);
+                    }
+                },
+                |err| panic!("{err}"),
+            )
+            .await;
+    }
+    let mixed = format!("{item}?timeout=bad&propagationPolicy=");
+    assert_eq!(
+        Received::at(Method::Delete, &mixed).unwrap_err().code(),
+        400
+    );
+    let watch = format!("{path}?watch=true&timeout=bad&limit=bad");
+    assert!(!Received::at(Method::Get, &watch).unwrap().is_bounded());
 }

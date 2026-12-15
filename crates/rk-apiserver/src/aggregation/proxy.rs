@@ -595,7 +595,11 @@ where
         *out.headers_mut() = rparts.headers;
         return Ok(out);
     }
-    let mut out = Response::new(ResBody::Proxied(ProxyBody::new(rbody, guard)));
+    let body = match crate::request_deadline::deadline() {
+        Some(at) if !attrs.long_running => ProxyBody::bounded(rbody, guard, at),
+        _ => ProxyBody::new(rbody, guard),
+    };
+    let mut out = Response::new(ResBody::Proxied(body));
     *out.status_mut() = rparts.status;
     *out.headers_mut() = rparts.headers;
     Ok(out)
