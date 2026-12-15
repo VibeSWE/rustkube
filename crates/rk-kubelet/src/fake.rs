@@ -1496,6 +1496,9 @@ struct RtState {
     fail_listing_of: BTreeSet<String>,
     /// Scripted answers of `list_containers(Some(pod_uid))`, per pod.
     listing_script: HashMap<String, VecDeque<ListingStep>>,
+    /// Exits armed by [`FakeRuntime::exit_on_listing`], per pod: listings
+    /// still to pass, container name, exit code.
+    exit_on_listing: HashMap<String, (u32, String, i32)>,
     list_containers_failures: u32,
     arm_fail_list_containers_on_stop: HashMap<String, u32>,
     /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
@@ -1727,6 +1730,7 @@ impl FakeRuntime {
                     fail_list_containers: 0,
                     fail_listing_of: BTreeSet::new(),
                     listing_script: HashMap::new(),
+                    exit_on_listing: HashMap::new(),
                     list_containers_failures: 0,
                     arm_fail_list_containers_on_stop: HashMap::new(),
                     reject_user_namespaces: false,
@@ -2021,6 +2025,9 @@ impl FakeRuntime {
         &self,
         pod_uid: Option<&str>,
     ) -> (Option<Duration>, Result<Vec<ContainerInfo>>) {
+        if let Some((id, code)) = pod_uid.and_then(|u| self.exit_due(u)) {
+            self.inner.exit(&id, code, 0);
+        }
         let mut st = lock(&self.inner.state);
         st.list_calls += 1;
         let step = pod_uid
@@ -2075,6 +2082,38 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .listing_script
             .insert(pod_uid.to_owned(), steps.iter().copied().collect());
+    }
+
+    /// F340-R5-4: the running container `name` of `pod_uid` exits with
+    /// `code` just before the `n`-th `list_containers(Some(pod_uid))` call
+    /// from now (`n` = 1: the next one) is answered, so that listing is the
+    /// first to report the exit.
+    pub fn exit_on_listing(&self, pod_uid: &str, name: &str, n: u32, code: i32) {
+        lock(&self.inner.state)
+            .exit_on_listing
+            .insert(pod_uid.to_owned(), (n, name.to_owned(), code));
+    }
+
+    /// Counts a listing of `pod_uid` against [`Self::exit_on_listing`]: the
+    /// id and code of the running container due to exit now, if any.
+    fn exit_due(&self, pod_uid: &str) -> Option<(String, i32)> {
+        let mut st = lock(&self.inner.state);
+        let (left, _, _) = st.exit_on_listing.get_mut(pod_uid)?;
+        *left = left.saturating_sub(1);
+        if *left > 0 {
+            return None;
+        }
+        let (_, name, code) = st.exit_on_listing.remove(pod_uid)?;
+        let id = st
+            .containers
+            .values()
+            .find(|c| {
+                c.info.pod_uid == pod_uid
+                    && c.info.name == name
+                    && c.info.state == ContainerRunState::Running
+            })
+            .map(|c| c.info.id.clone())?;
+        Some((id, code))
     }
 
     /// Scripted listing answers of `pod_uid` not yet given.
@@ -3970,6 +4009,9 @@ pub struct FakeVolumes {
     active: Mutex<BTreeMap<String, Vec<VolumePlan>>>,
     teardowns: Mutex<Vec<String>>,
     fail_setups: Mutex<u32>,
+    /// [`Self::block_setups`]: whether setups wait, and how many wait now.
+    setup_gate: Mutex<(bool, u32)>,
+    setup_gate_cv: std::sync::Condvar,
     fail_teardowns: Mutex<u32>,
     setups: Mutex<HashMap<String, u32>>,
     teardown_delay: Mutex<Duration>,
@@ -4066,6 +4108,20 @@ impl FakeVolumes {
         *lock(&self.fail_setups) = n;
     }
 
+    /// F340-R5-4: while `block` is set, every setup waits (its
+    /// blocking-pool thread parked) before doing anything; clearing it lets
+    /// the waiting setups go on. Clear it before the test's runtime ends.
+    pub fn block_setups(&self, block: bool) {
+        lock(&self.setup_gate).0 = block;
+        self.setup_gate_cv.notify_all();
+    }
+
+    /// Setups waiting on [`Self::block_setups`] now.
+    #[must_use]
+    pub fn setups_blocked(&self) -> u32 {
+        lock(&self.setup_gate).1
+    }
+
     /// Fails the next `n` teardowns.
     pub fn fail_teardowns(&self, n: u32) {
         *lock(&self.fail_teardowns) = n;
@@ -4114,6 +4170,19 @@ impl FakeVolumes {
 
 impl VolumeManager for FakeVolumes {
     fn setup(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
+        {
+            let mut g = lock(&self.setup_gate);
+            if g.0 {
+                g.1 += 1;
+                while g.0 {
+                    g = self
+                        .setup_gate_cv
+                        .wait(g)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                g.1 -= 1;
+            }
+        }
         {
             let mut f = lock(&self.fail_setups);
             if *f > 0 {
