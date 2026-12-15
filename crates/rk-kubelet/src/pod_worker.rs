@@ -8141,6 +8141,20 @@ fn preserve_unobserved_container_statuses(
     // runtime lists it but it is not adopted yet)
     // keeps its saved status; one the runtime provably no longer lists is
     // reported as gone.
+    // A deferred debugger listing can be an orphan older than the
+    // published run. Preserve that evidence through setup failures even
+    // when its only trace is lastState. Debuggers never decide pod phase.
+    for st in &mut next.ephemeral_container_statuses {
+        if unobserved(&st.name) {
+            if let Some(old) = saved
+                .ephemeral_container_statuses
+                .iter()
+                .find(|s| s.name == st.name)
+            {
+                st.clone_from(old);
+            }
+        }
+    }
     let mut kept = false;
     for (list, from) in [
         (&mut next.container_statuses, &saved.container_statuses),
