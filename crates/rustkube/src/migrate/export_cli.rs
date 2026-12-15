@@ -377,6 +377,11 @@ fn print_export_ok(
             .str("snapshot_sha256", &m.snapshot_sha256)
             .str("snapshot_db_sha256", &m.snapshot_db_sha256)
             .raw("resources", &res.finish())
+            .raw(
+                "value_findings",
+                &super::value_findings_json(&r.value_findings),
+            )
+            .num("value_findings_total", r.value_findings.total)
             .finish();
         return writeln!(out, "{o}");
     }
@@ -504,6 +509,12 @@ pub fn run_export(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
                     "rustkube migrate export-snapshot: note: no --k3s-encryption-config rule selects `secrets`; Secrets are written with the default identity transformer (unencrypted), exactly as the target kube-apiserver stores them under this config"
                 ));
             }
+            let report = &run.0.plan.report;
+            drop(super::write_value_findings(
+                err,
+                "export-snapshot",
+                &report.value_findings,
+            ));
             print_export_ok(out, &opts, &run).map_or(1, |()| 0)
         }
         Err(e) => print_cli_error(out, err, "export-snapshot", &e, opts.as_json),

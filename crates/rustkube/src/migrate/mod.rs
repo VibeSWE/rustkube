@@ -433,8 +433,15 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         network_policy: opts.network_policy,
     };
     let code = match import(&file, &data_dir, &opts) {
-        Ok(o) => print_outcome(out, &ctx, &o, None).map(|()| 0),
+        Ok(o) => print_outcome(out, &ctx, &o, None)
+            .and_then(|()| {
+                write_value_findings(err, "import-snapshot", &o.plan.report.value_findings)
+            })
+            .map(|()| 0),
         Err((e, Some(o))) => print_outcome(out, &ctx, &o, Some(&e))
+            .and_then(|()| {
+                write_value_findings(err, "import-snapshot", &o.plan.report.value_findings)
+            })
             .and_then(|()| print_error(out, err, &e, p.json, true))
             .map(|()| e.kind().exit_code()),
         Err((e, None)) => print_error(out, err, &e, p.json, false).map(|()| e.kind().exit_code()),
@@ -498,6 +505,50 @@ fn converted_ctbs_json(items: &[plan::ConvertedClusterTrustBundle]) -> String {
             .str("from_version", &c.from_version)
             .finish()
     }))
+}
+
+/// The report-only value findings ([`plan::ValueFinding`]) as JSON.
+pub(crate) fn value_findings_json(f: &plan::ValueFindings) -> String {
+    json::array(f.items.iter().map(|v| {
+        Obj::new()
+            .str("resource", &v.resource)
+            .str("namespace", &v.namespace)
+            .str("name", &v.name)
+            .str("field", &v.field)
+            .str("reason", &v.reason)
+            .finish()
+    }))
+}
+
+/// Writes the report-only value findings to `w` (stderr), with their count;
+/// nothing when there are none. The exit status never depends on them.
+pub(crate) fn write_value_findings(
+    w: &mut dyn Write,
+    command: &str,
+    f: &plan::ValueFindings,
+) -> std::io::Result<()> {
+    if f.total == 0 {
+        return Ok(());
+    }
+    writeln!(
+        w,
+        "rustkube migrate {command}: warning: {} value check finding(s) in custom resources \
+         copied unchanged (report-only: upstream serves them as stored, and refuses only a \
+         later write that changes such a value):",
+        f.total
+    )?;
+    for v in &f.items {
+        writeln!(
+            w,
+            "  {} {}/{} {}: {}",
+            v.resource, v.namespace, v.name, v.field, v.reason
+        )?;
+    }
+    let listed = u64::try_from(f.items.len()).unwrap_or(u64::MAX);
+    if f.total > listed {
+        writeln!(w, "  ({} more not listed)", f.total - listed)?;
+    }
+    Ok(())
 }
 
 fn helm_charts_json(items: &[plan::HelmChartItem]) -> String {
@@ -660,6 +711,8 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         .raw("rejects", &items_json(&r.rejects, true))
         .raw("pv_adoption_issues", &pv_issues_json(&r.pv_adoption_issues))
         .raw("helm_charts", &helm_charts_json(&r.helm_charts))
+        .raw("value_findings", &value_findings_json(&r.value_findings))
+        .num("value_findings_total", r.value_findings.total)
         .raw(
             "restored_exported_pvs",
             &json::array(r.restored_exported_pvs.iter().map(|n| json::string(n))),
