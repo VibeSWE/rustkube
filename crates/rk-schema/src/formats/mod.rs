@@ -78,9 +78,10 @@
 //! unchanged ones too, as upstream's `ValidateDefaults`, F-320 audit2
 //! R5-3), never when a stored CRD is compiled (cold load, refresh,
 //! migration),
-//! and migration moves stored custom resources with
-//! `CompiledSchema::validate_persisted`, which skips them (F-333 audit2
-//! A2-01/A2-02). Rollback note: this release admits values rc16 refused,
+//! and migration moves stored custom resources checking only their
+//! envelope (`CompiledSchema::validate_persisted`, F-333-A2-R3-1); its
+//! report-only `CompiledSchema::persisted_value_findings` skips formats
+//! (F-333 audit2 A2-01/A2-02). Rollback note: this release admits values rc16 refused,
 //! such as an `ipv4` default `"01.02.03.004"` (Go's sloppy parser allows
 //! leading zeros, rc16's `Ipv4Addr` did not); rc16 compiles stored CRDs
 //! with default validation, so it would stop serving a CRD whose default

@@ -594,6 +594,14 @@ impl ExportPlanner<'_> {
             // Report-only (F-320 audit2 R7-3): the bytes are exported unchanged.
             let resource = format!("{}.{}", crd.spec_plural, crd.group);
             let errs = version.schema.validate_persisted(&doc.doc);
+            if !errs.is_empty() {
+                let detail: Vec<String> = errs.iter().map(ToString::to_string).collect();
+                return Err(format!(
+                    "is not a stored custom resource: {}",
+                    detail.join("; ")
+                ));
+            }
+            let errs = version.schema.persisted_value_findings(&doc.doc);
             self.report
                 .value_findings
                 .note(&resource, kind, (ns, name), &errs);
