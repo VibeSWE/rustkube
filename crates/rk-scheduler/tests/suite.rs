@@ -1147,10 +1147,25 @@ impl RkClient for Router {
         let (ctx, target, opts) = (ctx.clone(), target.clone(), opts.clone());
         async move {
             use std::sync::atomic::Ordering;
+            struct InflightGuard {
+                counter: Arc<AtomicUsize>,
+                active: bool,
+            }
+            impl Drop for InflightGuard {
+                fn drop(&mut self) {
+                    if self.active {
+                        self.counter.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            }
             if is_event {
                 let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
             }
+            let _inflight_guard = InflightGuard {
+                counter: inflight,
+                active: is_event,
+            };
             pass(gate).await;
             let res = if patch.patch_type == rk_client_api::PatchType::MergePatch
                 && (target.gvr.resource == "persistentvolumes"
@@ -1216,9 +1231,6 @@ impl RkClient for Router {
             } else {
                 mock.patch(&ctx, &target, patch, &opts).await
             };
-            if is_event {
-                inflight.fetch_sub(1, Ordering::SeqCst);
-            }
             res
         }
     }
@@ -2337,6 +2349,16 @@ async fn e2e_obsolete_unschedulable_report_is_dropped_without_patch() {
             stats.status_patches
         ),
         (1, 1, 1)
+    );
+    let big_events: Vec<_> = cluster
+        .event_objects()
+        .await
+        .into_iter()
+        .filter(|e| e.involved_object.name == "big")
+        .collect();
+    assert!(
+        big_events.is_empty(),
+        "obsolete failure report for big must not persist any Event, got {big_events:?}"
     );
 }
 

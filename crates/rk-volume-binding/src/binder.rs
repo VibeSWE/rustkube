@@ -353,8 +353,8 @@ enum PvIndexKey {
     /// Unbound (`claim_ref.is_none()`), `Available`, non-deleting PV grouped by
     /// `pv_class(pv)`.
     Available(String),
-    /// Non-deleting PV with `spec.claimRef` grouped by `pvc_key(ns, name)`.
-    ClaimRef(String),
+    /// Non-deleting PV with `spec.claimRef` grouped by `(namespace, name)`.
+    ClaimRef(String, String),
 }
 
 fn pv_index_key(pv: &PersistentVolume) -> Option<PvIndexKey> {
@@ -362,10 +362,10 @@ fn pv_index_key(pv: &PersistentVolume) -> Option<PvIndexKey> {
         return None;
     }
     if let Some(claim_ref) = pv.spec.claim_ref.as_deref() {
-        return Some(PvIndexKey::ClaimRef(pvc_key(
-            &claim_ref.namespace,
-            &claim_ref.name,
-        )));
+        return Some(PvIndexKey::ClaimRef(
+            claim_ref.namespace.clone(),
+            claim_ref.name.clone(),
+        ));
     }
     if pv.status.phase == VOLUME_AVAILABLE {
         return Some(PvIndexKey::Available(pv_class(pv).to_owned()));
@@ -383,9 +383,10 @@ pub struct VolumeBinder {
     pv_index_state: HashMap<String, PvIndexKey>,
     /// Unbound `Available` (non-deleting) PV names grouped by `storageClassName`.
     available_pvs_by_class: HashMap<String, BTreeSet<String>>,
-    /// Non-deleting PV names with `spec.claimRef` grouped by `pvc_key(ns, name)`,
-    /// so pre-bound / reserved PVs are resolved in O(1) without scanning all PVs.
-    pvs_by_claim_ref: HashMap<String, BTreeSet<String>>,
+    /// Non-deleting PV names with `spec.claimRef` grouped by `namespace -> name`,
+    /// so pre-bound / reserved PVs are resolved in O(1) without heap allocation
+    /// or scanning all PVs.
+    pvs_by_claim_ref: HashMap<String, HashMap<String, BTreeSet<String>>>,
     pvcs: AssumeCache<PersistentVolumeClaim>,
     classes: HashMap<String, Arc<StorageClass>>,
     csi_nodes: HashMap<String, Arc<CSINode>>,
@@ -438,17 +439,27 @@ impl VolumeBinder {
             return;
         }
         if let Some(old) = self.pv_index_state.remove(name) {
-            let bucket_map = match &old {
-                PvIndexKey::Available(_) => &mut self.available_pvs_by_class,
-                PvIndexKey::ClaimRef(_) => &mut self.pvs_by_claim_ref,
-            };
-            let bucket_key = match &old {
-                PvIndexKey::Available(k) | PvIndexKey::ClaimRef(k) => k.as_str(),
-            };
-            if let Some(names) = bucket_map.get_mut(bucket_key) {
-                names.remove(name);
-                if names.is_empty() {
-                    bucket_map.remove(bucket_key);
+            match &old {
+                PvIndexKey::Available(class) => {
+                    if let Some(names) = self.available_pvs_by_class.get_mut(class.as_str()) {
+                        names.remove(name);
+                        if names.is_empty() {
+                            self.available_pvs_by_class.remove(class.as_str());
+                        }
+                    }
+                }
+                PvIndexKey::ClaimRef(ns, claim_name) => {
+                    if let Some(ns_map) = self.pvs_by_claim_ref.get_mut(ns.as_str()) {
+                        if let Some(names) = ns_map.get_mut(claim_name.as_str()) {
+                            names.remove(name);
+                            if names.is_empty() {
+                                ns_map.remove(claim_name.as_str());
+                            }
+                        }
+                        if ns_map.is_empty() {
+                            self.pvs_by_claim_ref.remove(ns.as_str());
+                        }
+                    }
                 }
             }
         }
@@ -460,9 +471,11 @@ impl VolumeBinder {
                         .or_default()
                         .insert(name.to_owned());
                 }
-                PvIndexKey::ClaimRef(claim) => {
+                PvIndexKey::ClaimRef(ns, claim_name) => {
                     self.pvs_by_claim_ref
-                        .entry(claim.clone())
+                        .entry(ns.clone())
+                        .or_default()
+                        .entry(claim_name.clone())
                         .or_default()
                         .insert(name.to_owned());
                 }
@@ -816,7 +829,6 @@ impl VolumeBinder {
                 continue;
             }
             let class = claim_class(pvc);
-            let claim_key = pvc_key(&pvc.metadata.namespace, &pvc.metadata.name);
             // Visit PVs referencing this claim first (pre-bound / reserved),
             // then unbound `Available` PVs in `class`, avoiding a full scan of
             // unrelated bound PVs in the cluster. Keep pre-bound PVs in the
@@ -824,7 +836,12 @@ impl VolumeBinder {
             // `node` blocks scheduling onto `node` instead of falling through
             // to dynamic provisioning; for general Available PVs, require the
             // PV's CSI driver to exist on `node`.
-            let prebound = self.pvs_by_claim_ref.get(&claim_key).into_iter().flatten();
+            let prebound = self
+                .pvs_by_claim_ref
+                .get(pvc.metadata.namespace.as_str())
+                .and_then(|ns| ns.get(pvc.metadata.name.as_str()))
+                .into_iter()
+                .flatten();
             let available = self.available_pvs_by_class.get(class).into_iter().flatten();
             let candidates = prebound
                 .chain(available)
@@ -2532,7 +2549,8 @@ mod tests {
         assert!(!b.available_pvs_by_class.contains_key("fast"));
         assert!(
             b.pvs_by_claim_ref
-                .get("ns/c1")
+                .get("ns")
+                .and_then(|m| m.get("c1"))
                 .is_some_and(|s| s.contains("pv-1"))
         );
 
@@ -2561,7 +2579,12 @@ mod tests {
                 .get("fast")
                 .is_some_and(|s| s.contains("pv-1"))
         );
-        assert!(!b.pvs_by_claim_ref.contains_key("ns/c1"));
+        assert!(
+            b.pvs_by_claim_ref
+                .get("ns")
+                .and_then(|m| m.get("c1"))
+                .is_none()
+        );
         let (r2_after, v2_after) = b.find_pod_volumes(&c2, node);
         assert!(r2_after.is_empty());
         assert_eq!(v2_after.static_bindings[0].pv.metadata.name, "pv-1");

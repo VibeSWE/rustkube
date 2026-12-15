@@ -445,6 +445,7 @@ impl EventSourceObjectSpamFilter {
 pub(crate) struct EventRecorder {
     tx: mpsc::Sender<EventObject>,
     failures: Arc<AtomicU64>,
+    pending: Arc<AtomicU64>,
 }
 
 impl EventRecorder {
@@ -456,6 +457,7 @@ impl EventRecorder {
             Self {
                 tx,
                 failures: Arc::new(AtomicU64::new(0)),
+                pending: Arc::new(AtomicU64::new(0)),
             },
             rx,
         )
@@ -464,7 +466,9 @@ impl EventRecorder {
     /// Enqueues `event` without awaiting. Best-effort: drops and bumps the
     /// failure counter if the bounded channel is full or closed.
     pub(crate) fn record(&self, event: EventObject) {
+        self.pending.fetch_add(1, Ordering::AcqRel);
         if self.tx.try_send(event).is_err() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
             self.failures.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -474,6 +478,13 @@ impl EventRecorder {
     #[must_use]
     pub(crate) fn failures_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.failures)
+    }
+
+    /// Shared counter of accepted Events not yet completed or spam-suppressed
+    /// by the background sink.
+    #[must_use]
+    pub(crate) fn pending_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.pending)
     }
 
     /// Current failure count.
@@ -493,6 +504,7 @@ pub(crate) async fn run_event_recorder<C: RkClient>(
     ctx: RequestContext,
     mut rx: mpsc::Receiver<EventObject>,
     failures: Arc<AtomicU64>,
+    pending: Arc<AtomicU64>,
 ) {
     let create_opts = CreateOptions::default();
     let patch_opts = PatchOptions::default();
@@ -504,6 +516,8 @@ pub(crate) async fn run_event_recorder<C: RkClient>(
         // observations still advance the cached count when tokens later refill.
         let mut correlated = correlator.correlate(ev.0);
         if spam_filter.filter(&correlated.event, tokio::time::Instant::now()) {
+            // Deliberate spam suppression is not a failure.
+            pending.fetch_sub(1, Ordering::AcqRel);
             continue;
         }
         let saved = if let Some(patch_bytes) = correlated.patch {
@@ -542,16 +556,31 @@ pub(crate) async fn run_event_recorder<C: RkClient>(
                 failures.fetch_add(1, Ordering::Relaxed);
             }
         }
+        pending.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 /// Waits up to `timeout` for the background Event recorder task to flush its
 /// remaining queued Events after senders drop, then aborts it if the sink is
-/// hung so scheduler shutdown stays bounded.
-pub(crate) async fn drain_event_recorder(mut task: tokio::task::JoinHandle<()>, timeout: Duration) {
-    if tokio::time::timeout(timeout, &mut task).await.is_err() {
-        task.abort();
-        drop(task.await);
+/// hung so scheduler shutdown stays bounded. Any accepted Events left
+/// unfinished due to drain timeout or recorder failure are folded into
+/// `failures` (deliberate spam suppression is already excluded).
+pub(crate) async fn drain_event_recorder(
+    mut task: tokio::task::JoinHandle<()>,
+    timeout: Duration,
+    failures: &AtomicU64,
+    pending: &AtomicU64,
+) {
+    let unfinished = match tokio::time::timeout(timeout, &mut task).await {
+        Ok(Ok(())) | Ok(Err(_)) => pending.swap(0, Ordering::AcqRel),
+        Err(_) => {
+            task.abort();
+            drop(task.await);
+            pending.swap(0, Ordering::AcqRel)
+        }
+    };
+    if unfinished > 0 {
+        failures.fetch_add(unfinished, Ordering::Relaxed);
     }
 }
 

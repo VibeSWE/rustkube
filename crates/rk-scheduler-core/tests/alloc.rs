@@ -666,3 +666,68 @@ fn dra_extended_resource_solve_node_steady_state_zero_allocs() {
         "steady-state extended-resource DRA solve_node must not allocate"
     );
 }
+
+#[test]
+fn soft_hostname_spread_over_4096_matching_pods_zero_allocs() {
+    // Regression test for Astra Track D Medium #4: 50 nodes * 100 matching pods
+    // = 5,000 matching pods (> 4,096 tuple / 64 KiB scratch trim threshold).
+    // Pre-populating `soft_host_counts` by feasible node and incrementing in
+    // place keeps steady-state scheduling strictly zero-allocation.
+    let mut snap = ClusterSnapshot::new();
+    let num_nodes = 50usize;
+    let pods_per_node = 100usize;
+    snap.reserve(num_nodes, num_nodes * pods_per_node + 16);
+    snap.upsert_namespace("prod", &[]);
+    for i in 0..num_nodes {
+        let name = format!("host-{i:02}");
+        let n = NodeInput::new(&name, 64_000, 256 * GI, 200).label(HOST, &name);
+        snap.upsert_node(&n).unwrap();
+        for j in 0..pods_per_node {
+            let p = PodInput::new("prod", &format!("m-{i}-{j}"))
+                .label("app", "spread-big")
+                .request(10, GI / 64)
+                .on_node(&name);
+            snap.upsert_pod(&p).unwrap();
+        }
+    }
+    let incoming = snap
+        .compile_pod(
+            &PodInput::new("prod", "incoming")
+                .label("app", "spread-big")
+                .request(10, GI / 64)
+                .spread(
+                    1,
+                    HOST,
+                    "ScheduleAnyway",
+                    LabelSelectorInput::labels(&[("app", "spread-big")]),
+                ),
+        )
+        .unwrap();
+    let mut sched = GenericScheduler::new(SchedulerConfig::default());
+    let mut scratch = ScheduleScratch::new();
+    // Warm up scratch buffers once (resets + trims at end of cycle).
+    assert!(matches!(
+        sched.schedule_pod(&snap, &incoming, &mut scratch),
+        ScheduleOutcome::Scheduled(_)
+    ));
+
+    // Repeated cycles must perform zero allocations despite 5,000 matching pods.
+    let (ok, calls, bytes) = measure_allocs(|| {
+        let mut scheduled = 0usize;
+        for _ in 0..20 {
+            if matches!(
+                black_box(sched.schedule_pod(&snap, &incoming, &mut scratch)),
+                ScheduleOutcome::Scheduled(_)
+            ) {
+                scheduled += 1;
+            }
+        }
+        scheduled
+    });
+    assert_eq!(ok, 20);
+    assert_eq!(
+        (calls, bytes),
+        (0, 0),
+        "soft hostname spread over 5,000 matching pods must not allocate in steady state"
+    );
+}

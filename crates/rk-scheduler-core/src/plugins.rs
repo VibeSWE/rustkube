@@ -1372,7 +1372,7 @@ pub(crate) struct PreScoreState {
 impl PreScoreState {
     pub(crate) fn reserve(&mut self, nodes: usize, pods: usize) {
         reserve_capped(&mut self.soft_domains, nodes);
-        reserve_capped(&mut self.soft_host_counts, pods.max(nodes));
+        reserve_capped(&mut self.soft_host_counts, nodes);
         reserve_capped(&mut self.soft_node_mask, nodes);
         reserve_capped(&mut self.target_ns, 16);
         reserve_capped(&mut self.spread_ignored, nodes);
@@ -1434,6 +1434,7 @@ impl PreScoreState {
                     continue;
                 };
                 if c.topology_key == Sym::LABEL_HOSTNAME {
+                    self.soft_host_counts.push(((s.idx, n), 0));
                     continue;
                 }
                 let v = info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
@@ -1441,6 +1442,7 @@ impl PreScoreState {
             }
         }
         coalesce(&mut self.soft_domains);
+        coalesce(&mut self.soft_host_counts);
         let host_size = feasible.len().saturating_sub(ignored);
         for s in &mut self.soft {
             let is_host = pod
@@ -1464,11 +1466,7 @@ impl PreScoreState {
             return;
         }
         let has_non_host = !self.soft_domains.is_empty();
-        let has_host = self.soft.iter().any(|s| {
-            pod.spread
-                .get(s.idx as usize)
-                .is_some_and(|c| c.topology_key == Sym::LABEL_HOSTNAME)
-        });
+        let has_host = !self.soft_host_counts.is_empty();
         if !has_non_host && !has_host {
             return;
         }
@@ -1508,11 +1506,9 @@ impl PreScoreState {
                 node_info,
                 node_mask,
                 has_non_host,
+                has_host,
                 require_all,
             );
-        }
-        if has_host {
-            coalesce(&mut self.soft_host_counts);
         }
     }
 
@@ -1568,6 +1564,7 @@ impl PreScoreState {
         node_info: &NodeInfo,
         node_mask: u64,
         has_non_host: bool,
+        has_host: bool,
         require_all: bool,
     ) {
         let pod = cy.pod;
@@ -1576,8 +1573,18 @@ impl PreScoreState {
                 continue;
             };
             if c.topology_key == Sym::LABEL_HOSTNAME {
-                if !c.selector.is_empty() && c.selector.matches(&p.labels, cy.interner) {
-                    self.soft_host_counts.push(((s.idx, node_idx), 1));
+                if !has_host || c.selector.is_empty() {
+                    continue;
+                }
+                if let Ok(i) = self
+                    .soft_host_counts
+                    .binary_search_by_key(&(s.idx, node_idx), |e| e.0)
+                {
+                    if c.selector.matches(&p.labels, cy.interner) {
+                        if let Some(e) = self.soft_host_counts.get_mut(i) {
+                            e.1 = e.1.saturating_add(1);
+                        }
+                    }
                 }
                 continue;
             }
