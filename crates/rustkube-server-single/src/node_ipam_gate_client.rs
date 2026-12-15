@@ -9,7 +9,9 @@
 //! applied), fail the next updates of one named Node with a status code,
 //! and count every Node's update attempts (F-326 D19/D21-D24) and GETs
 //! (B5). A one-shot hook can run when a named Node's update is sent
-//! (F-326 D28: a stall or a side effect at an exact point).
+//! (F-326 D28: a stall or a side effect at an exact point). It can fail
+//! only the assignments of one Node (updates naming a `spec.podCIDR`),
+//! forwarding its other writes, and count them (F-326 D32).
 
 use core::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -39,6 +41,9 @@ struct Gates {
     elide_update: bool,
     /// Node name, updates left to fail, status code.
     fail_updates: Option<(String, u32, u16)>,
+    /// Node name and status code: its assignments fail, nothing else.
+    fail_assignments: Option<(String, u16)>,
+    assignments: std::collections::BTreeMap<String, usize>,
     attempts: std::collections::BTreeMap<String, usize>,
     gets: std::collections::BTreeMap<String, usize>,
     on_update: std::collections::BTreeMap<String, UpdateHook>,
@@ -120,7 +125,21 @@ impl GateClient {
 
     /// Updates fail no longer (ends [`Self::fail_updates_of`]).
     pub(crate) fn stop_failing_updates(&self) {
-        self.gates().fail_updates = None;
+        let mut g = self.gates();
+        g.fail_updates = None;
+        g.fail_assignments = None;
+    }
+
+    /// Every assignment of Node `name` (an update naming a `spec.podCIDR`)
+    /// fails with `code`, until [`Self::stop_failing_updates`]; its other
+    /// updates (fences, taints) are applied.
+    pub(crate) fn fail_assignments_of(&self, name: &str, code: u16) {
+        self.gates().fail_assignments = Some((name.to_owned(), code));
+    }
+
+    /// Every assignment of Node `name` sent so far (failed ones included).
+    pub(crate) fn assignments_of(&self, name: &str) -> usize {
+        self.gates().assignments.get(name).copied().unwrap_or(0)
     }
 
     /// Every update of Node `name` sent so far (failed ones included).
@@ -222,10 +241,16 @@ impl RkClient for GateClient {
         if let Some(hook) = hook {
             hook(&self.inner);
         }
+        let assigning = nodes
+            && rk_kubelet::api::decode_message::<rk_api_core::Node>(&body)
+                .is_ok_and(|n| !n.spec.pod_cidr.is_empty());
         let (lose, elide, fail) = {
             let mut g = self.gates();
             if nodes {
                 *g.attempts.entry(target.name.clone()).or_default() += 1;
+            }
+            if assigning {
+                *g.assignments.entry(target.name.clone()).or_default() += 1;
             }
             let elide = nodes && core::mem::take(&mut g.elide_update);
             let mut fail = None;
@@ -236,6 +261,11 @@ impl RkClient for GateClient {
                     if *left == 0 {
                         g.fail_updates = None;
                     }
+                }
+            }
+            if let Some((name, code)) = &g.fail_assignments {
+                if assigning && fail.is_none() && *name == target.name {
+                    fail = Some(*code);
                 }
             }
             (
