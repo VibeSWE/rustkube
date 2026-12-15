@@ -331,8 +331,12 @@ pub fn check_no_driver_csi_preflight(data_dir: &Path, no_driver: &str) -> Result
 /// `rancher.io/local-path` volume whose local-path root is no longer enabled
 /// (or whose volume record is quarantined or missing).
 ///
-/// Skipped when `--disable-agent` or `--no-local-csi` is set (no built-in CSI
-/// driver is started). Accepts relative `--data-dir` paths.
+/// Skipped when `--disable-agent` is set (a control-plane-only voter runs no
+/// kubelet). With `--no-local-csi` (RC16FA-09-B-R10-SERVER) no built-in
+/// driver will serve the state, so every recorded publication or stage (or
+/// unreadable state) refuses the start ([`check_no_driver_csi_preflight`]),
+/// as on a joined worker; a clean node starts with external CSI drivers.
+/// Accepts relative `--data-dir` paths.
 ///
 /// Mutates nothing: no unmount, no delete, no record rewrite. A missing
 /// `csi-local` or `state` directory (fresh node) passes.
@@ -343,8 +347,12 @@ pub fn check_no_driver_csi_preflight(data_dir: &Path, no_driver: &str) -> Result
 /// offline recovery instructions, or reporting an unreadable/symlinked state
 /// directory.
 pub fn check_startup_csi_preflight(config: &crate::ServerConfig) -> Result<(), crate::ServerError> {
-    if config.disable_agent || !config.local_csi {
+    if config.disable_agent {
         return Ok(());
+    }
+    if !config.local_csi {
+        return check_no_driver_csi_preflight(&config.data_dir, "--no-local-csi is set")
+            .map_err(preflight_blocked);
     }
     let data_dir = resolve_abs_data_dir(&config.data_dir).map_err(|e| {
         crate::ServerError::new(
@@ -363,6 +371,44 @@ pub fn check_startup_csi_preflight(config: &crate::ServerConfig) -> Result<(), c
         format!("error={}", crate::log::quote_value(&msg)),
     );
     Err(crate::ServerError::new(crate::ErrorKind::Config, msg))
+}
+
+/// Logs and wraps a startup CSI refusal.
+fn preflight_blocked(msg: String) -> crate::ServerError {
+    crate::log::error(
+        "csi-local",
+        "startup_preflight_blocked",
+        format!("error={}", crate::log::quote_value(&msg)),
+    );
+    crate::ServerError::new(crate::ErrorKind::Config, msg)
+}
+
+/// RC16FA-09-B-R10-SERVER: refuses the start of a server whose kubelet
+/// runs on this node (not `--disable-agent`) when its built-in driver failed
+/// to open while `<data-dir>/csi-local/state` records any publication or
+/// stage (or cannot be read): nothing on this start could unpublish them,
+/// and the kubelet would report the volumes unused and could tear their
+/// pods down over live mounts. A clean node starts, built-in volumes held
+/// with the reason and external CSI drivers running (F-321 A2-1).
+///
+/// # Errors
+/// [`crate::ServerError`] (`Config`) with the refusal, drain and offline
+/// recovery steps.
+pub fn check_failed_local_csi(
+    config: &crate::ServerConfig,
+    local: &LocalCsi,
+) -> Result<(), crate::ServerError> {
+    if config.disable_agent {
+        return Ok(());
+    }
+    let Some(why) = local.failure_reason() else {
+        return Ok(());
+    };
+    check_no_driver_csi_preflight(
+        &config.data_dir,
+        &format!("the built-in CSI driver failed to open ({why})"),
+    )
+    .map_err(preflight_blocked)
 }
 
 /// Acquires the same non-blocking exclusive `flock` a running server holds on
@@ -2313,6 +2359,55 @@ where
     }
 }
 
+/// RC16FA-09-B-R10-SERVER: the CSI host of a server's own `rt` / `cri`
+/// kubelet ([`node_csi_host_synced`]), refusing instead of falling back to
+/// [`UnavailableCsi`] when the host cannot start while
+/// `<data_dir>/csi-local/state` records any publication or stage, or cannot
+/// be read ([`check_no_driver_csi_preflight`]). On a clean node the stand-in
+/// ([`UnavailableCsi::over`]) holds CSI volumes with the reason.
+///
+/// # Errors
+/// The refusal, with drain and offline recovery steps.
+pub fn node_kubelet_csi_host_synced<S>(
+    local: &LocalCsi,
+    kubelet_root: &Path,
+    data_dir: &Path,
+    node_name: &str,
+    loopback: AuditingLoopback<S>,
+) -> Result<Arc<dyn CsiVolumeHost>, String>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let why = match NodeCsi::start_local_synced(
+        local,
+        &csi_root(kubelet_root),
+        &plugins_registry_dir(kubelet_root),
+        node_name,
+        loopback,
+    ) {
+        Ok(csi) => return Ok(Arc::new(csi)),
+        Err(why) => why,
+    };
+    check_no_driver_csi_preflight(
+        data_dir,
+        &format!("the node CSI host failed to start ({why})"),
+    )?;
+    crate::log::warn(
+        "csi-local",
+        "csi_host_unavailable",
+        format!(
+            "node={} csi_volumes=held reason={}",
+            crate::log::quote_value(node_name),
+            crate::log::quote_value(&why)
+        ),
+    );
+    // The stand-in keeps the surviving CSI state under the root
+    // (`UnavailableCsi::over`): an unpublish of a recorded pod is held,
+    // never acknowledged.
+    Ok(Arc::new(UnavailableCsi::over(why, &csi_root(kubelet_root))))
+}
+
 /// RC16FA-09 / RC16FC-01: the CSI volume host of a joined worker
 /// (`rustkube agent`), the same stack the server's own kubelet gets
 /// ([`node_csi_host_synced`]): the node's built-in driver opened by
@@ -3132,6 +3227,31 @@ mod tests {
         assert!(driver.staged().is_empty());
         assert!(!csi2.volumes_in_use().contains(&unique));
         csi2.shutdown();
+    }
+
+    /// RC16FA-09-B-R10-SERVER: a failed built-in driver refuses a kubelet
+    /// start over unreadable (as over recorded) driver state, and `--no-local-csi`
+    /// refuses in the startup preflight; a clean node and a control-plane-only
+    /// voter (`--disable-agent`) start.
+    #[test]
+    fn failed_or_disabled_builtin_driver_refuses_over_unreadable_state() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut cfg = crate::ServerConfig::for_tests(tmp.path());
+        let failed = LocalCsi::Failed(Arc::from("open failed"));
+        check_failed_local_csi(&cfg, &failed).expect("a clean node starts");
+        check_failed_local_csi(&cfg, &LocalCsi::Disabled).expect("not failed");
+        let state = tmp.path().join("csi-local").join("state");
+        std::fs::create_dir_all(&state).expect("state");
+        std::fs::write(state.join("publications.json"), b"{not json").expect("corrupt");
+        let e = check_failed_local_csi(&cfg, &failed)
+            .expect_err("unreadable records")
+            .to_string();
+        assert!(e.contains("csi-local"), "names the unreadable state: {e}");
+        cfg.local_csi = false;
+        assert!(check_startup_csi_preflight(&cfg).is_err(), "--no-local-csi");
+        cfg.disable_agent = true;
+        check_failed_local_csi(&cfg, &failed).expect("a voter runs no kubelet");
+        check_startup_csi_preflight(&cfg).expect("a voter runs no kubelet");
     }
 
     #[test]
