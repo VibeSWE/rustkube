@@ -4,7 +4,7 @@
 name: newpath-proof
 on:
   push:
-    branches: ["t3/newpath-proof-gha-r1"]
+    branches: ["t3/newpath-proof-gha-r1", "t3/newpath-proof-gha-r1b", "t3/newpath-proof-gha-r2"]
 permissions:
   contents: read
 concurrency:
