@@ -1,11 +1,11 @@
 # DO NOT LAND: F-330 r6 TRIAL restack on F-340 r5 r5 3527a1ac1:
 # head fmt + clippy + full rk-kubelet nextest, and the r6 negative controls.
-name: F-330 verify r7b
+name: F-330 verify r7c
 
 on:
   push:
     branches:
-      - t3/rc17-f330-verify-r7b*
+      - t3/rc17-f330-verify-r7c*
 
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
           sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
       - uses: actions/checkout@v4
         with:
-          ref: f15cbc17509a34d9865164d029894501796e95bb
+          ref: 34159fa6935f39d27d2e229c6f3ca639d1c78dd3
           fetch-depth: 1
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
@@ -57,11 +57,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: nc12a-r310-lost-counted-twice
-            sha: 769190ede7bd9cc6f9310a7e0d767136333835e2
+          - name: nc13a-r310-lost-counted-twice
+            sha: 5ff17ce85217b46801bc539ef2aa8e629e9a1b38
             filter: test(/stale_status_r4::replacement_continues/)
-          - name: nc12b-r310-log-fallback
-            sha: 1ca8a3e0bc395217cbc7fd8401f751c4c4350a1c
+          - name: nc13b-r310-log-fallback
+            sha: 87bc68b5173205eaed6afeef2fb2f077cff31150
             filter: test(/stale_status_r4::replacement_continues/)
     steps:
       - name: swap
