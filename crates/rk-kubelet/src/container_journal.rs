@@ -17,8 +17,8 @@
 //!   pod has no journal (see `PodWorker::seed_uninitialized`);
 //! * log file counts are never evidence (only a floor for the next attempt
 //!   number, decided by the caller);
-//! * on recovery, an attempt still recorded as intended or running that the
-//!   runtime holds no record of is exited `255` / `Unknown`
+//! * on recovery, a missing intent with proof of nonissuance is retried.
+//!   Any other missing intent or running attempt is exited `255` / `Unknown`
 //!   ([`Entry::recover_lost`]).
 //!
 //! The kubelet writes (and `fsync`s) the journal before every start
@@ -182,7 +182,7 @@ pub struct Entry {
     /// not run again unless the container always restarts, until the
     /// runtime's own record of it, or a newer attempt, replaces the seed.
     pub held: bool,
-    /// The worker prepared a first local intent or checkpointed a
+    /// The worker prepared a new local intent or checkpointed a
     /// definitely unstarted Created retry. The proof survives local
     /// preparation until spent before Start, or superseded by observation.
     pub unstarted: bool,
@@ -341,10 +341,9 @@ impl Entry {
         // Only this local transition proves that StartContainer has
         // not been issued for the successor. A higher external observation
         // still clears the proof. consume_start spends it before launch.
-        let unstarted = self.unstarted;
         let advanced = self.observe(&o);
         if advanced {
-            self.unstarted = unstarted;
+            self.unstarted = true;
         }
         advanced
     }
@@ -676,8 +675,15 @@ mod tests {
             "loss after launch cannot force a second replacement"
         );
         assert!(
-            back.recover_lost(5) && back.replace && back.forced,
-            "an unissued replacement is still owed"
+            !back.recover_lost(5) && back.unstarted && back.replace && back.forced,
+            "an unissued replacement keeps the same intent"
+        );
+        // A legacy forced intent has no separate proof of nonissuance.
+        back.unstarted = false;
+        let mut legacy = decode(&encode(&back)).expect("legacy intent");
+        assert!(
+            legacy.recover_lost(5) && legacy.replace && legacy.forced,
+            "a legacy replacement is still owed"
         );
         let mut fresh = decode(&encode(&done)).expect("decodes");
         assert!(
@@ -691,6 +697,23 @@ mod tests {
             !started.replace && !started.forced,
             "discharged once observed"
         );
+    }
+
+    #[test]
+    fn f340_r9_2_only_local_advancement_proves_nonissuance() {
+        let mut local = Entry::first("a", Kind::App, &obs(0, Phase::Exited, Some(137)));
+        let mut external = local.clone();
+        assert!(external.observe(&obs(1, Phase::Intent, None)));
+        assert!(!external.unstarted && external.recover_lost(1));
+        assert!(local.intend(1, "k1-a-1"));
+        let mut next = decode(&encode(&local)).expect("new intent");
+        assert!(next.unstarted && !next.recover_lost(1));
+        assert_eq!(next.last, external.last);
+        assert!(next.consume_start("k1-a-1").is_some());
+        let mut spent = decode(&encode(&next)).expect("issued");
+        assert!(spent.intend(1, "k1-a-1"));
+        assert!(!spent.unstarted && spent.recover_lost(2));
+        assert_eq!(spent.last, external.last);
     }
 
     #[test]
