@@ -43,6 +43,9 @@ mod options_convert_once;
 #[path = "admission_options_subresources.rs"]
 mod options_subresources;
 
+#[path = "admission_eviction_hooks.rs"]
+mod eviction_hooks;
+
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};

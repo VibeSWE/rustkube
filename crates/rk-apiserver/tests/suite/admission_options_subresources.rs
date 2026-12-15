@@ -6,14 +6,13 @@
 //! these admitted operations still hands webhooks the options its handler
 //! decoded (`request.options`, upstream `admissionreview.go`
 //! `Options: attr.GetOperationOptions()`): `UpdateOptions` for a `/scale`
-//! PUT or PATCH and a `/resize` PUT, `CreateOptions` for a `binding`, with
-//! the explicit `fieldManager` / `fieldValidation` and `dryRun`, whether
+//! PUT or PATCH and a `/resize` PUT, `CreateOptions` for a `binding` or an
+//! `eviction`, with the explicit `fieldManager` / `fieldValidation` and `dryRun`, whether
 //! the request came over REST or through the loopback client, fenced or
 //! not. A kind without `/scale` is refused before any admission.
 //!
-//! `pods/eviction` is not covered here: its CREATE admission runs only the
-//! built-in chain, not webhooks or admission policies. That gap predates
-//! this change and is reported separately.
+//! `pods/eviction` reaches the dynamic hooks since
+//! [ADMISSION-EVICTION-DYNAMIC-HOOKS] (see `admission_eviction_hooks.rs`).
 //!
 //! A child of [`super`], sharing its mTLS mock webhooks and helpers.
 
@@ -104,6 +103,11 @@ fn binding(name: &str) -> Value {
            "target": {"apiVersion": "v1", "kind": "Node", "name": "node-a"}})
 }
 
+fn eviction(name: &str) -> Value {
+    json!({"apiVersion": "policy/v1", "kind": "Eviction",
+           "metadata": {"name": name, "namespace": "default"}})
+}
+
 fn obj_ref(group: &str, resource: &str, name: &str) -> ObjectRef {
     ObjectRef::new(
         GroupVersionResource::new(group, "v1", resource),
@@ -155,7 +159,7 @@ async fn subresource_and_loopback_writes_carry_their_operation_options() {
     let extra = json!({"rules": [{"operations": ["CREATE", "UPDATE"],
         "apiGroups": ["", "apps"], "apiVersions": ["v1"],
         "resources": ["deployments/scale", "configmaps/scale", "pods/binding",
-                      "pods/resize"]}]});
+                      "pods/eviction", "pods/resize"]}]});
     api.set_mutating_webhook_configurations(&[mutating(
         "m",
         vec![webhook(
@@ -269,6 +273,23 @@ async fn subresource_and_loopback_writes_carry_their_operation_options() {
                "fieldManager": "binder", "fieldValidation": "Ignore"})
     );
 
+    // REST `eviction`: CreateOptions as given.
+    created(&api, &format!("{NS}/pods"), &pod("e")).await;
+    let n = mock.calls().len();
+    let r = send(
+        &api,
+        Method::Post,
+        &format!("{NS}/pods/e/eviction?fieldManager=evictor"),
+        &eviction("e"),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    assert_eq!(
+        options_since(&mock, n, "eviction", "CREATE", "eviction"),
+        json!({"apiVersion": "meta.k8s.io/v1", "kind": "CreateOptions",
+               "fieldManager": "evictor"})
+    );
+
     // REST `resize`: UpdateOptions as given.
     created(&api, &format!("{NS}/pods"), &pod("r")).await;
     let r = send(&api, Method::Get, &format!("{NS}/pods/r"), &Value::Null).await;
@@ -338,6 +359,29 @@ async fn subresource_and_loopback_writes_carry_their_operation_options() {
         options_since(&mock, n, "loopback binding", "CREATE", "binding"),
         json!({"apiVersion": "meta.k8s.io/v1", "kind": "CreateOptions",
                "fieldManager": "loopback-binder"})
+    );
+
+    created(&api, &format!("{NS}/pods"), &pod("le")).await;
+    let n = mock.calls().len();
+    let out = lb
+        .create_subresource(
+            &ctx,
+            &obj_ref("", "pods", "le"),
+            &Subresource::Eviction,
+            EncodedBody::json(serde_json::to_vec(&eviction("le")).unwrap()),
+            &CreateOptions {
+                field_manager: "loopback-evictor".to_owned(),
+                ..CreateOptions::default()
+            },
+        )
+        .await;
+    if let Err(e) = out {
+        panic!("loopback eviction: {e:?}");
+    }
+    assert_eq!(
+        options_since(&mock, n, "loopback eviction", "CREATE", "eviction"),
+        json!({"apiVersion": "meta.k8s.io/v1", "kind": "CreateOptions",
+               "fieldManager": "loopback-evictor"})
     );
 
     // Lease-fenced loopback `/scale` update, as `AuditingLoopback` runs it
