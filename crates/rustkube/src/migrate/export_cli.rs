@@ -390,6 +390,20 @@ fn print_export_ok(
                         .finish()
                 })),
             )
+            // ROLLBACK-PV-LOCAL-SPEC: every recorded hostPath whose type the
+            // export changed (to fail closed on a missing directory).
+            .raw(
+                "rewritten_pv_types",
+                &crate::json::array(r.converted_local_pvs.iter().filter_map(|v| {
+                    v.rewritten_from.as_ref().map(|from| {
+                        Obj::new()
+                            .str("name", &v.name)
+                            .str("from", from)
+                            .str("to", "Directory")
+                            .finish()
+                    })
+                })),
+            )
             .finish();
         return writeln!(out, "{o}");
     }
@@ -433,15 +447,30 @@ fn print_export_ok(
         "  revisions: head {}, compacted {}; {} bytes, sha256 {}",
         m.head_rev, m.compacted_rev, m.snapshot_bytes, m.snapshot_sha256
     )?;
-    // RC16FA-11: every node-local PV goes back as a `Directory` hostPath
-    // pinned to one node, so K3s refuses to mount it where its directory is
-    // missing instead of creating an empty one.
+    // RC16FA-11: every node-local PV goes back pinned to one node, as a source
+    // K3s refuses to mount where its directory is missing instead of creating
+    // an empty one. ROLLBACK-PV-LOCAL-SPEC: an adopted `spec.local` PV goes back unchanged
+    // (it fails closed already), and every hostPath type change is listed.
     for v in &r.converted_local_pvs {
+        let ty = if v.target_kind == "local" {
+            ""
+        } else {
+            "type Directory, "
+        };
         writeln!(
             out,
-            "  PV {} (uid {}): {} {} (type Directory, Retain) pinned to node {}",
+            "  PV {} (uid {}): {} {} ({ty}Retain) pinned to node {}",
             v.name, v.uid, v.target_kind, v.path, v.node
         )?;
+        if let Some(from) = &v.rewritten_from {
+            let from = if from.is_empty() { "(unset)" } else { from };
+            writeln!(
+                out,
+                "  PV {}: hostPath type {from} rewritten to Directory (fails on a missing \
+                 directory instead of creating it)",
+                v.name
+            )?;
+        }
     }
     Ok(())
 }
