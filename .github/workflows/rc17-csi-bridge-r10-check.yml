@@ -1,0 +1,75 @@
+# rc17 CSI bridge r10 quick check (branch-only, never lands): fmt, clippy of
+# the touched crates with every target, the rk-volume-manager suite and unit
+# tests, the server's csi unit tests and the CSI bridge suite.
+name: rc17 CSI bridge r10 check
+
+on:
+  push:
+    branches: ["t3/rc17-csi-bridge-r10-check*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  LIBONLY: ${{ contains(github.ref_name, '-lib') }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: fmt
+        run: cargo fmt --all -- --check || true
+      - name: clippy (libraries only)
+        if: env.LIBONLY == 'true'
+        run: |
+          set +e
+          cargo clippy --locked -p rk-volume-manager -p rk-kubelet -p rustkube-server-single -p rk-csi-node -p rk-csi-local --lib -- -D warnings 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -E -A14 '^(error|warning)' out.txt | head -1500
+          test "$rc" -eq 0
+      - name: clippy
+        if: env.LIBONLY != 'true'
+        run: |
+          set +e
+          cargo clippy --locked -p rk-volume-manager -p rk-kubelet -p rustkube-server-single -p rk-csi-node -p rk-csi-local --all-targets -- -D warnings 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -E -A14 '^(error|warning)' out.txt | head -1200
+          test "$rc" -eq 0
+      - name: tests
+        if: always() && env.LIBONLY != 'true'
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-volume-manager --no-fail-fast 2>&1 | tee t.txt
+          a=${PIPESTATUS[0]}
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast -E 'test(/^csi::/)' 2>&1 | tee -a t.txt
+          b=${PIPESTATUS[0]}
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast -E 'test(/csi_bridge::|csi_local::/)' 2>&1 | tee -a t.txt
+          c=${PIPESTATUS[0]}
+          cargo nextest run --locked -p rk-csi-node -p rk-csi-local --no-fail-fast 2>&1 | tee -a t.txt
+          d=${PIPESTATUS[0]}
+          cargo nextest run --locked -p rk-kubelet --lib --no-fail-fast -E 'test(/node::|manager::/)' 2>&1 | tee -a t.txt
+          e=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' t.txt | sort -u
+          grep -hE -B2 -A16 'panicked at' t.txt | head -900
+          grep -h Summary t.txt
+          test "$a$b$c$d$e" = 00000
