@@ -790,9 +790,10 @@ impl LayerWorkerCtx {
     /// Every caller validates its **own** `expected_size` and `max_bytes`
     /// against the blob's true verified length, whichever path produced it:
     /// * a cached blob is validated via [`ImageStore::verify_cached_blob_fast`]
-    ///   (full SHA-256 re-hash on first access or any stat `(dev, ino, mode,
-    ///   len, mtime, ctime)` change; fast stat hit when an already-verified
-    ///   blob is unchanged; any corrupt entry is re-downloaded);
+    ///   (full SHA-256 re-hash when no matching verified stamp exists or any
+    ///   stat `(dev, ino, mode, len, mtime, ctime)` change is observed; fast
+    ///   stat hit when an already-verified blob is unchanged; any corrupt entry
+    ///   is re-downloaded);
     /// * the flight is keyed by `(digest, expected_size, max_bytes)` and a
     ///   follower still re-checks the leader's blob against its own
     ///   descriptor size and limit, so a concurrent pull declaring a

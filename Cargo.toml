@@ -523,9 +523,6 @@ opt-level = 3
 [profile.release.package.miniz_oxide]
 opt-level = 3
 
-[profile.release.package.ruzstd]
-opt-level = 3
-
 [profile.release.package.crc32fast]
 opt-level = 3
 

@@ -202,6 +202,13 @@ fn local_host_ips() -> Vec<IpAddr> {
 /// that would recurse back onto `bind_addr` (while keeping remote external
 /// resolvers when binding wildcard `0.0.0.0:53` / `[::]:53`).
 #[cfg(unix)]
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 fn load_upstream_resolvers(
     resolv_conf: Option<&std::path::Path>,
     bind_addr: SocketAddr,
@@ -211,9 +218,11 @@ fn load_upstream_resolvers(
     let Ok(contents) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let wildcard_53 = bind_addr.port() == 53 && bind_addr.ip().is_unspecified();
-    let local_ips = if wildcard_53 {
-        local_host_ips()
+    let bind_ip = canonical_ip(bind_addr.ip());
+    let node_ip = canonical_ip(node_ip);
+    let wildcard_53 = bind_addr.port() == 53 && bind_ip.is_unspecified();
+    let local_ips: Vec<IpAddr> = if wildcard_53 {
+        local_host_ips().into_iter().map(canonical_ip).collect()
     } else {
         Vec::new()
     };
@@ -232,21 +241,21 @@ fn load_upstream_resolvers(
         let Ok(ip) = token.parse::<IpAddr>() else {
             continue;
         };
-        if ip.is_unspecified() {
+        let canon = canonical_ip(ip);
+        if canon.is_unspecified() {
             continue;
         }
         // Avoid recursive forwarding back into the in-process DNS listener
-        // (including any local interface IP when bound on wildcard `:53`)
-        // while preserving remote external resolvers.
-        let addr = SocketAddr::new(ip, 53);
-        let is_self = addr == bind_addr
-            || (bind_addr.port() == 53
-                && (ip == bind_addr.ip()
-                    || (wildcard_53
-                        && (ip.is_loopback() || ip == node_ip || local_ips.contains(&ip)))));
+        // (including IPv4-mapped IPv6 and any local interface IP when bound on
+        // wildcard `:53`) while preserving remote external resolvers.
+        let is_self = bind_addr.port() == 53
+            && (canon == bind_ip
+                || (wildcard_53
+                    && (canon.is_loopback() || canon == node_ip || local_ips.contains(&canon))));
         if is_self {
             continue;
         }
+        let addr = SocketAddr::new(ip, 53);
         if !out.contains(&addr) {
             out.push(addr);
         }
