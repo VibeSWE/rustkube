@@ -249,6 +249,66 @@ async fn f347_rc16_float_bytes_decode_identically_and_rewrite_once() {
     handle.shutdown().await.unwrap();
 }
 
+/// F-347 audit2 A2-1: the server reads back its own Go spelling of a
+/// float64 beyond the integer range (`1e20` is `100000000000000000000`), as
+/// sigs.k8s.io/json decodes it: a merge patch and a JSON Patch of other
+/// fields, a PUT of the raw GET text, and the stored bytes, for `1e20` and
+/// `-1e20`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_a2_1_go_spelled_floats_beyond_int64_are_read_back() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f347-a2-1"))
+        .await
+        .unwrap();
+    let admin = served(&handle).await;
+    for (name, spec, want) in [
+        ("p1e20", r#"{"n":1e20}"#, "100000000000000000000"),
+        ("m1e20", r#"{"n":-1e20}"#, "-100000000000000000000"),
+    ] {
+        admin
+            .send_raw("POST", BASE, &cr_raw(name, spec))
+            .await
+            .expect(201);
+        let path = format!("{BASE}/{name}");
+        let merged = admin
+            .send_typed(
+                "PATCH",
+                &path,
+                "application/merge-patch+json",
+                r#"{"metadata":{"labels":{"a":"b"}}}"#,
+            )
+            .await
+            .expect(200);
+        assert_eq!(spec_field(&merged.text, "n"), Some(want), "{}", merged.text);
+        assert_eq!(merged.json["metadata"]["labels"]["a"], "b");
+        let patched = admin
+            .send_typed(
+                "PATCH",
+                &path,
+                "application/json-patch+json",
+                r#"[{"op":"add","path":"/spec/i","value":3}]"#,
+            )
+            .await
+            .expect(200);
+        assert_eq!(
+            spec_field(&patched.text, "n"),
+            Some(want),
+            "{}",
+            patched.text
+        );
+        assert_eq!(patched.json["spec"]["i"], 3);
+        // The GET text exactly as served, never parsed on the client.
+        let got = admin.get(&path).await.expect(200);
+        let put = admin.send_raw("PUT", &path, &got.text).await.expect(200);
+        assert_eq!(spec_field(&put.text, "n"), Some(want), "{}", put.text);
+        let key = format!("/registry/crds/{GROUP}/floats/default/{name}");
+        let stored =
+            String::from_utf8(stored_value(handle.store(), key.as_bytes()).await.unwrap()).unwrap();
+        assert_eq!(spec_field(&stored, "n"), Some(want), "{stored}");
+    }
+    handle.shutdown().await.unwrap();
+}
+
 /// GETs `path` until it is served at a `resourceVersion` other than `old`
 /// (the watch cache applies a direct store put asynchronously).
 async fn wait_for_rv_change(admin: &Https, path: &str, old: &str) -> super::served_r2::Reply {
