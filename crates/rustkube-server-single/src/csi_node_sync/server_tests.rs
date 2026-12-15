@@ -2890,18 +2890,22 @@ async fn r8_2_a_protected_label_of_one_driver_never_blocks_another() {
     handle.shutdown().await.unwrap();
 }
 
-/// A joined node with a ready built-in driver, no external driver, the
-/// initial scan complete; its `Node` carries the string `{` as nodeid
-/// annotation (valid metadata, unparsable JSON) and its `CSINode` holds
-/// `drivers` (none: no `CSINode`).
+/// A joined node with a ready built-in driver, the external drivers `live`
+/// registered, the initial scan complete; its `Node` carries the string
+/// `{` as nodeid annotation (valid metadata, unparsable JSON) and its
+/// `CSINode` holds `drivers` (none: no `CSINode`).
 async fn builtin_with_bad_annotation(
     dir: &Path,
+    live: &[RegisteredCsiDriver],
     drivers: Option<Vec<CSINodeDriver>>,
 ) -> (ServerHandle, RemoteClient, Arc<Faults>, TestSync) {
     const OTHER: &str = "csi-bad-annotation-node";
     let (handle, remote, _) = Box::pin(start_server_with(dir, true)).await;
     let (faults, registry, sync) = Box::pin(other_node_sync(&handle, &remote, OTHER)).await;
     let sync = sync.with_builtin_driver(BuiltinDriverState::Ready);
+    for d in live {
+        registry.register(d.clone());
+    }
     registry.mark_initial_scan_complete();
     admin_patch_node_named(
         &remote,
@@ -2919,7 +2923,9 @@ async fn builtin_with_bad_annotation(
 /// reported and left alone, and the built-in entry, planned from local
 /// state only, is still published (no `CSINode` before), or converged from
 /// an old `nodeID` (its removal and re-addition, two writes) and never
-/// left absent; an external entry stays.
+/// left absent; a registered external driver's entry stays (R9-1: an
+/// unregistered one is withdrawn, see
+/// `r9_1_a_unparsable_annotation_never_keeps_an_unregistered_driver_advertised`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r8_3_a_unparsable_annotation_never_blocks_the_builtin_entry() {
     const OTHER: &str = "csi-bad-annotation-node";
@@ -2933,8 +2939,9 @@ async fn r8_3_a_unparsable_annotation_never_blocks_the_builtin_entry() {
     for drivers in [None, Some(vec![old, external.clone()])] {
         let dir = TempDir::new().unwrap();
         let had = drivers.is_some();
+        let live = [registered("e.csi.example.com", "e-1", None, &[])];
         let (handle, remote, _faults, sync) =
-            Box::pin(builtin_with_bad_annotation(dir.path(), drivers)).await;
+            Box::pin(builtin_with_bad_annotation(dir.path(), &live, drivers)).await;
         let r = &remote;
         for _ in 0..2 {
             let errors = Box::pin(sync.pass()).await;
@@ -3104,4 +3111,131 @@ async fn r9_unregistering_an_unpublished_name_writes_nothing() {
     assert!(names(&csi_node(&remote).await.unwrap()).contains("y.csi.example.com"));
 
     handle.shutdown().await.unwrap();
+}
+
+// ------------------------------------------------------------------ r10
+
+/// F-321-A2-4-R9-1: with the string `{` as nodeid annotation, an explicitly
+/// unregistered `x` is still withdrawn from the `CSINode` (upstream
+/// uninstalls from the `CSINode` before the annotation is parsed): before
+/// the initial scan (`x` resolved, the unscanned `z` kept) and past it (`z`
+/// registered and kept). The annotation is reported and left byte for
+/// byte; the built-in entry stays canonical.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r9_1_a_unparsable_annotation_never_keeps_an_unregistered_driver_advertised() {
+    const OTHER: &str = "csi-bad-annotation-node";
+    const X: &str = "x.csi.example.com";
+    const Z: &str = "z.csi.example.com";
+    let entry = |name: &str, id: &str| CSINodeDriver {
+        name: name.to_owned(),
+        node_id: id.to_owned(),
+        ..CSINodeDriver::default()
+    };
+    for scanned in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let (handle, remote, _) = Box::pin(start_server_with(dir.path(), true)).await;
+        let r = &remote;
+        let (_faults, registry, sync) = Box::pin(other_node_sync(&handle, r, OTHER)).await;
+        let sync = sync.with_builtin_driver(BuiltinDriverState::Ready);
+        registry.register(registered(X, "x-1", None, &[]));
+        assert!(registry.deregister(X, None), "x explicitly unregistered");
+        if scanned {
+            registry.register(registered(Z, "z-1", None, &[]));
+            registry.mark_initial_scan_complete();
+        }
+        admin_patch_node_named(
+            r,
+            OTHER,
+            serde_json::json!({"metadata": {"annotations": {NODE_ID_KEY: "{"}}}),
+        )
+        .await;
+        let drivers = vec![
+            builtin_driver_entry(OTHER),
+            entry(X, "x-1"),
+            entry(Z, "z-1"),
+        ];
+        Box::pin(admin_replace_csi_node(r, OTHER, drivers)).await;
+        let errors = Box::pin(sync.pass()).await;
+        let e = errors
+            .get(super::reconcile::NODE_KEY)
+            .expect("the Node error");
+        assert!(e.message().contains(NODE_ID_KEY), "{e}");
+        let c = csi_node_named(r, OTHER).await.unwrap();
+        assert_eq!(find(&c, X), None, "x withdrawn (scanned={scanned})");
+        assert_eq!(find(&c, Z), Some(entry(Z, "z-1")), "scanned={scanned}");
+        assert_eq!(find(&c, BUILTIN), Some(builtin_driver_entry(OTHER)));
+        let n = node_named(r, OTHER).await.unwrap();
+        let ann = n
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(NODE_ID_KEY));
+        assert_eq!(ann.map(String::as_str), Some("{"), "left byte for byte");
+        handle.shutdown().await.unwrap();
+    }
+}
+
+/// F-321-A2-4-R9-4: replacing the registered `x-1` by `x-2` (another
+/// `nodeID`: an immutable change) leaves the live `CSINode` entry listed
+/// while the candidate's `Node` patch is in flight (upstream
+/// `InstallCSIDriver` updates the `Node` first): no `CSINode` write before
+/// it. Accepted, both objects carry `x-2`; refused (`403`: a
+/// `NodeRestriction`-protected topology label), the name is unregistered
+/// (R9-A) and the next pass withdraws it from both objects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r9_4_a_a_replacement_keeps_the_live_entry_during_its_node_write() {
+    const X: &str = "x.csi.example.com";
+    const ZONE: &str = "node-restriction.kubernetes.io/zone";
+    for refused in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let (handle, remote, faults, registry, sync) = Box::pin(converged_with_y(dir.path())).await;
+        let r = &remote;
+        let one = registered(X, "x-1", None, &[]);
+        Box::pin(register(&sync, &registry, &one))
+            .await
+            .expect("register x-1");
+        let topology: &[(&str, &str)] = if refused { &[(ZONE, "z1")] } else { &[] };
+        let two = registered(X, "x-2", None, topology);
+        let updates = faults.updates();
+        faults.node_barrier.store(true, Ordering::SeqCst);
+        let hook = tokio::spawn({
+            let (sync, registry, two) = (sync.clone(), registry.clone(), two.clone());
+            async move { Box::pin(register(&sync, &registry, &two)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), faults.barrier_arrived.notified())
+            .await
+            .expect("the candidate's Node patch is held");
+        assert_eq!(
+            faults.updates(),
+            updates,
+            "no CSINode write before the Node patch (refused={refused})"
+        );
+        assert_eq!(
+            find(&csi_node(r).await.unwrap(), X).map(|d| d.node_id),
+            Some("x-1".to_owned()),
+            "the live entry stays listed (refused={refused})"
+        );
+        assert_eq!(release_held(&faults).await, !refused, "the Node patch");
+        let outcome = hook.await.unwrap();
+        let c = if refused {
+            assert!(outcome.is_err(), "{outcome:?}");
+            assert!(registry.get(X).is_none(), "unregistered (R9-A)");
+            pass_ok(&sync).await;
+            let c = csi_node(r).await.unwrap();
+            assert_eq!(find(&c, X), None, "withdrawn from the CSINode");
+            assert!(!node_ids(&node(r).await.unwrap()).contains_key(X));
+            c
+        } else {
+            outcome.expect("x-2 registered");
+            let c = csi_node(r).await.unwrap();
+            assert_eq!(find(&c, X), Some(two.to_csi_node_driver()));
+            assert_eq!(
+                node_ids(&node(r).await.unwrap()).get(X).map(String::as_str),
+                Some("x-2")
+            );
+            c
+        };
+        assert!(names(&c).contains("y.csi.example.com"), "y kept");
+        handle.shutdown().await.unwrap();
+    }
 }
