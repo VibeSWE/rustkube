@@ -42,6 +42,8 @@ pub struct CheckpointDir {
     /// Fault injection (tests): this many more writes of the named
     /// checkpoint succeed, every later one fails.
     fail_named_writes: Mutex<BTreeMap<String, u32>>,
+    /// In-memory double only. Fail one synchronized write after installation.
+    late_failure: Mutex<Option<(String, u32)>>,
     /// How [`Self::open`] found the directory ([`Origin`]).
     origin: Origin,
 }
@@ -142,6 +144,7 @@ impl CheckpointDir {
             write_budget: AtomicU32::new(u32::MAX),
             fail_named_reads: Mutex::new(BTreeMap::new()),
             fail_named_writes: Mutex::new(BTreeMap::new()),
+            late_failure: Mutex::new(None),
             origin: if fresh { Origin::Fresh } else { Origin::Memory },
         }
     }
@@ -175,6 +178,15 @@ impl CheckpointDir {
         } else {
             g.insert(name.to_owned(), n);
         }
+    }
+
+    /// On the in-memory double, allow `n` synchronized writes of `name`,
+    /// then install the next body but return a directory sync error once.
+    pub fn fail_after_install(&self, name: &str, n: u32) {
+        *self
+            .late_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((name.to_owned(), n));
     }
 
     /// Fault injection (tests): the next `n` reads are [`Loaded::Unreadable`].
@@ -286,6 +298,7 @@ impl CheckpointDir {
             write_budget: AtomicU32::new(u32::MAX),
             fail_named_reads: Mutex::new(BTreeMap::new()),
             fail_named_writes: Mutex::new(BTreeMap::new()),
+            late_failure: Mutex::new(None),
             origin,
         })
     }
@@ -385,6 +398,7 @@ impl CheckpointDir {
             write_budget: AtomicU32::new(u32::MAX),
             fail_named_reads: Mutex::new(BTreeMap::new()),
             fail_named_writes: Mutex::new(BTreeMap::new()),
+            late_failure: Mutex::new(None),
             origin: Origin::Present,
         })
     }
@@ -552,6 +566,22 @@ impl CheckpointDir {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(name.to_owned(), body.to_vec());
+            if strict {
+                let mut fault = self
+                    .late_failure
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some((_, left)) = fault.as_mut().filter(|(target, _)| target == name) {
+                    if *left == 0 {
+                        *fault = None;
+                        return Err(err(
+                            ErrorKind::Volume,
+                            format!("checkpoint {name}: injected sync failure after install"),
+                        ));
+                    }
+                    *left -= 1;
+                }
+            }
             return Ok(());
         };
         let io = |e: std::io::Error| err(ErrorKind::Volume, format!("checkpoint {name}: {e}"));

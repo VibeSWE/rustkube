@@ -1435,6 +1435,8 @@ struct RtState {
     fail_removals: HashMap<String, u32>,
     failed_create_delay: Duration,
     successful_create_delay: Duration,
+    remove_reply_delay: Duration,
+    start_requests: Vec<String>,
     outage_on_failed_removal: bool,
     /// F-303: `Some` models a runtime that applies (or definitively lacks,
     /// or cannot yet tell) `Localhost` `AppArmor` and reports each running
@@ -1714,6 +1716,8 @@ impl FakeRuntime {
                     fail_removals: HashMap::new(),
                     failed_create_delay: Duration::ZERO,
                     successful_create_delay: Duration::ZERO,
+                    remove_reply_delay: Duration::ZERO,
+                    start_requests: Vec::new(),
                     outage_on_failed_removal: false,
                     localhost_apparmor: None,
                     apparmor_labels: HashMap::new(),
@@ -2702,6 +2706,16 @@ impl FakeRuntime {
         }
     }
 
+    /// Hold successful removal replies after the record disappears.
+    pub fn delay_remove_replies(&self, delay: Duration) {
+        lock(&self.inner.state).remove_reply_delay = delay;
+    }
+
+    /// Requests received, even when the runtime never launched a payload.
+    pub fn start_requests(&self) -> Vec<String> {
+        lock(&self.inner.state).start_requests.clone()
+    }
+
     /// Delay the create reply after the Created record is visible.
     pub fn delay_successful_creates(&self, delay: Duration) {
         lock(&self.inner.state).successful_create_delay = delay;
@@ -2781,6 +2795,36 @@ impl FakeRuntime {
             .unknown_stop_exits
             .insert(id.to_owned(), code);
     }
+
+    fn remove_container_now(&self, id: &str) -> Result<Duration> {
+        let mut st = lock(&self.inner.state);
+        if let Some(n) = st.fail_removals.get_mut(id).filter(|n| **n > 0) {
+            *n -= 1;
+            RtInner::op(&mut st, format!("remove_failed {id}"));
+            if core::mem::take(&mut st.outage_on_failed_removal) {
+                st.fail_list_containers = u32::MAX;
+            }
+            drop(st);
+            return Err(rt_err(format!("injected remove failure for {id}")));
+        }
+        if st.refuse_remove_running && st.containers.get(id).is_some_and(|c| c.info.is_running()) {
+            RtInner::op(&mut st, format!("remove_refused {id}"));
+            drop(st);
+            return Err(rt_err(format!("container {id} is running; stop it first")));
+        }
+        if let Some(mut c) = st.containers.remove(id) {
+            if let Some(t) = c.exit_task.take() {
+                t.abort();
+            }
+            RtInner::op(
+                &mut st,
+                format!("remove {}#{}", c.info.name, c.info.attempt),
+            );
+            RtInner::emit(&st, &c.info.pod_uid, id, RuntimeEventKind::ContainerRemoved);
+        }
+        Ok(st.remove_reply_delay)
+    }
+
     fn arm_exit(&self, id: &str, script: &ContainerScript, attempt: u32) -> Option<JoinHandle<()>> {
         let after = script.exit_after?;
         let code = script.code_for(attempt);
@@ -3241,6 +3285,7 @@ impl PodRuntime for FakeRuntime {
     fn start_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
         let now = self.inner.now_ns();
         let mut st = lock(&self.inner.state);
+        st.start_requests.push(id.to_owned());
         let name_of = st.containers.get(id).map(|c| c.info.name.clone());
         if let Some(name) = name_of {
             if let Some(n) = st.fail_starts.get_mut(&name).filter(|n| **n > 0) {
@@ -3628,35 +3673,14 @@ impl PodRuntime for FakeRuntime {
     }
 
     fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
-        let mut st = lock(&self.inner.state);
-        if let Some(n) = st.fail_removals.get_mut(id).filter(|n| **n > 0) {
-            *n -= 1;
-            RtInner::op(&mut st, format!("remove_failed {id}"));
-            if core::mem::take(&mut st.outage_on_failed_removal) {
-                st.fail_list_containers = u32::MAX;
+        let result = self.remove_container_now(id);
+        async move {
+            let delay = result?;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
-            drop(st);
-            return ready(Err(rt_err(format!("injected remove failure for {id}"))));
+            Ok(())
         }
-        if st.refuse_remove_running && st.containers.get(id).is_some_and(|c| c.info.is_running()) {
-            RtInner::op(&mut st, format!("remove_refused {id}"));
-            drop(st);
-            return ready(Err(rt_err(format!(
-                "container {id} is running; stop it first"
-            ))));
-        }
-        if let Some(mut c) = st.containers.remove(id) {
-            if let Some(t) = c.exit_task.take() {
-                t.abort();
-            }
-            RtInner::op(
-                &mut st,
-                format!("remove {}#{}", c.info.name, c.info.attempt),
-            );
-            RtInner::emit(&st, &c.info.pod_uid, id, RuntimeEventKind::ContainerRemoved);
-        }
-        drop(st);
-        ready(Ok(()))
     }
 
     fn list_containers(
