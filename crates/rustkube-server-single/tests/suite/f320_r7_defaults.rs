@@ -663,3 +663,142 @@ async fn f320_r8_1_status_patch_same_version() {
     Box::pin(patch_status_map("v1", false)).await;
     Box::pin(patch_status_map("v1", true)).await;
 }
+
+/// Independent rc16 seed where only `v1beta1`'s `status.m` preserves unknown
+/// fields while `v1` (URL and storage) uses `additionalProperties: true`.
+async fn seed_mixed_status_map(dir: &TempDir) -> (ServerHandle, String, String) {
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "map-mixed"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let map = json!({"type":"object","additionalProperties":true});
+    let mut crd = new_crd("maps", &json!({"m":map,"s":{"type":"string"}}));
+    let v = &mut crd["spec"]["versions"][0];
+    v["subresources"] = json!({"status":{}});
+    v["schema"]["openAPIV3Schema"]["properties"]["status"] = json!({
+        "type":"object","properties":{"ready":{"type":"boolean"},"m":map}
+    });
+    let mut alt = v.clone();
+    alt["name"] = json!("v1beta1");
+    alt["storage"] = json!(false);
+    alt["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"]["m"] =
+        json!({"type":"object","x-kubernetes-preserve-unknown-fields":true});
+    crd["spec"]["versions"].as_array_mut().unwrap().push(alt);
+    admin.post(CRDS, &crd).await.expect(201);
+    let base = format!("/apis/{GROUP}/v1/namespaces/default/maps");
+    wait_listable(&admin, &base).await;
+    let obj = json!({"apiVersion":format!("{GROUP}/v1"),"kind":"Maps",
+        "metadata":{"name":"a"},"spec":{"m":{"k":{}},"s":"x"}});
+    admin.post(&base, &obj).await.expect(201);
+    let key = format!("/registry/crds/{GROUP}/maps/default/a");
+    let now = stored_text(&handle, &key).await;
+    let rc16 = now.replacen(r#""k":{}"#, r#""k":{"count":7}"#, 1);
+    assert_ne!(rc16, now, "{now}");
+    let rc16 = format!(
+        r#"{},"status":{{"m":{{"k":{{"count":7}}}}}}}}"#,
+        rc16.strip_suffix('}').unwrap()
+    );
+    handle
+        .store()
+        .txn(TxnRequest::put(key.clone(), rc16.into_bytes()))
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
+    let handle = reopen_map(dir, &base).await;
+    (handle, base, key)
+}
+
+async fn patch_mixed_status_map(version: &str, json_patch: bool, edit_existing: bool) {
+    let dir = TempDir::new().unwrap();
+    let (handle, base, key) = Box::pin(seed_mixed_status_map(&dir)).await;
+    let admin = Https::admin(&handle);
+    let path = format!("{base}/a");
+    let av = format!("{GROUP}/{version}");
+    let (mime, body) = if json_patch {
+        let mut ops = vec![
+            json!({"op":"replace","path":"/apiVersion","value":av}),
+            json!({"op":"add","path":"/status/ready","value":true}),
+        ];
+        if edit_existing {
+            ops.push(json!({"op":"replace","path":"/status/m/k/count","value":8}));
+        } else {
+            ops.push(json!({"op":"add","path":"/status/m/n","value":{"extra":9}}));
+        }
+        ("application/json-patch+json", Value::Array(ops))
+    } else {
+        let m = if edit_existing {
+            json!({"k":{"count":8}})
+        } else {
+            json!({"n":{"extra":9}})
+        };
+        (
+            "application/merge-patch+json",
+            json!({"apiVersion":av,"status":{"ready":true,"m":m}}),
+        )
+    };
+    let resp = admin
+        .send_typed(
+            "PATCH",
+            &format!("{path}/status?fieldValidation=Warn"),
+            mime,
+            &body.to_string(),
+        )
+        .await
+        .expect(200);
+    let want_status_m = if edit_existing {
+        json!({"k":{}})
+    } else {
+        json!({"k":{"count":7},"n":{}})
+    };
+    let check = |v: &Value, where_: &str| {
+        assert_eq!(v["status"]["ready"], true, "{where_}: {v}");
+        assert_eq!(v["spec"]["m"]["k"]["count"], 7, "{where_}: {v}");
+        assert_eq!(v["status"]["m"], want_status_m, "{where_}: {v}");
+    };
+    check(&resp.json, "response");
+    let expected_warn = if edit_existing {
+        "status.m.k.count"
+    } else {
+        "status.m.n.extra"
+    };
+    assert_eq!(
+        resp.warnings.iter().any(|w| w.contains(expected_warn)),
+        version == "v1",
+        "warnings for version={version}: {:?}",
+        resp.warnings
+    );
+    let stored_raw = stored_text(&handle, &key).await;
+    assert!(!stored_raw.contains("extra"), "{stored_raw}");
+    if edit_existing {
+        assert!(!stored_raw.contains(":8"), "{stored_raw}");
+    }
+    check(&serde_json::from_str(&stored_raw).unwrap(), "stored");
+    check(&admin.get(&path).await.expect(200).json, "get");
+    handle.shutdown().await.unwrap();
+    let handle = reopen_map(&dir, &base).await;
+    check(
+        &Https::admin(&handle).get(&path).await.expect(200).json,
+        "after restart",
+    );
+    handle.shutdown().await.unwrap();
+}
+
+/// F-320-A2-R9-1: mixed-schema `/status` merge patch (`v1beta1` preserves
+/// unknown fields under `status.m`, `v1` uses `additionalProperties: true`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r9_1_mixed_schema_status_merge_patch_prunes_new_and_edited_children() {
+    Box::pin(patch_mixed_status_map("v1beta1", false, false)).await;
+    Box::pin(patch_mixed_status_map("v1", false, false)).await;
+    Box::pin(patch_mixed_status_map("v1beta1", false, true)).await;
+    Box::pin(patch_mixed_status_map("v1", false, true)).await;
+}
+
+/// F-320-A2-R9-1: mixed-schema `/status` JSON Patch (`v1beta1` preserves
+/// unknown fields under `status.m`, `v1` uses `additionalProperties: true`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r9_1_mixed_schema_status_json_patch_prunes_new_and_edited_children() {
+    Box::pin(patch_mixed_status_map("v1beta1", true, false)).await;
+    Box::pin(patch_mixed_status_map("v1", true, false)).await;
+    Box::pin(patch_mixed_status_map("v1beta1", true, true)).await;
+    Box::pin(patch_mixed_status_map("v1", true, true)).await;
+}
