@@ -18,28 +18,28 @@ use rk_kubelet::runtime::{
 
 use crate::harness::{Harness, NS, condition, config, container, pod, status_of, wait_until};
 
-fn starts(h: &Harness, name: &str) -> Vec<String> {
+pub(super) fn starts(h: &Harness, name: &str) -> Vec<String> {
     h.ops_matching(&format!("start {name}#"))
         .into_iter()
         .map(|o| o.op)
         .collect()
 }
 
-fn running(h: &Harness, pod: &str, name: &str) -> bool {
+pub(super) fn running(h: &Harness, pod: &str, name: &str) -> bool {
     h.pod(pod)
         .and_then(|p| status_of(&p, name).map(|s| s.state.running.is_some()))
         == Some(true)
 }
 
 /// A kubelet over `store`, started.
-async fn on_store(store: &Arc<CheckpointDir>) -> Harness {
+pub(super) async fn on_store(store: &Arc<CheckpointDir>) -> Harness {
     let mut cfg = config();
     cfg.checkpoints = Some(Arc::clone(store));
     Harness::start_with(cfg).await
 }
 
 /// A new kubelet over the same fakes (the old one is already shut down).
-async fn start_kubelet(h: &mut Harness) {
+pub(super) async fn start_kubelet(h: &mut Harness) {
     h.kubelet = Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
     h.kubelet.start().await.expect("start");
 }
@@ -47,7 +47,11 @@ async fn start_kubelet(h: &mut Harness) {
 /// The node loses power while a sync is blocked: nothing written from here
 /// on is durable (a graceful shutdown would let the blocked sync finish and
 /// write), and the runtime of the next boot knows nothing.
-async fn power_cut(h: &mut Harness, store: &CheckpointDir, release: impl FnOnce(&Harness)) {
+pub(super) async fn power_cut(
+    h: &mut Harness,
+    store: &CheckpointDir,
+    release: impl FnOnce(&Harness),
+) {
     store.set_fail_writes(true);
     release(h);
     h.kubelet.shutdown().await;
@@ -58,7 +62,13 @@ async fn power_cut(h: &mut Harness, store: &CheckpointDir, release: impl FnOnce(
 
 /// A `Created` (never started) record of `name` attempt `attempt`, left
 /// in the runtime while the kubelet is down.
-async fn leave_created(h: &Harness, uid: &str, pod_name: &str, name: &str, attempt: u32) {
+pub(super) async fn leave_created(
+    h: &Harness,
+    uid: &str,
+    pod_name: &str,
+    name: &str,
+    attempt: u32,
+) {
     h.rt.create_container(&ContainerConfig {
         pod_uid: uid.to_owned(),
         pod_name: pod_name.to_owned(),
@@ -225,7 +235,7 @@ async fn f340_r5_2_an_always_service_gets_its_sandbox() {
     }
 }
 
-fn add_debugger(h: &Harness) {
+pub(super) fn add_debugger(h: &Harness) {
     let mut p = h.pod("web").expect("pod");
     p.spec.ephemeral_containers.push(v1::EphemeralContainer {
         ephemeral_container_common: v1::EphemeralContainerCommon {
@@ -452,7 +462,7 @@ async fn f340_r5_5_a_created_replacement_never_finalizes() {
     h.kubelet.shutdown().await;
 }
 
-fn rule(action: &str, code: i32) -> v1::ContainerRestartRule {
+pub(super) fn rule(action: &str, code: i32) -> v1::ContainerRestartRule {
     v1::ContainerRestartRule {
         action: action.to_owned(),
         exit_codes: Some(Box::new(v1::ContainerRestartRuleOnExitCodes {
