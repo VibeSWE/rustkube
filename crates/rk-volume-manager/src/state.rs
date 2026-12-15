@@ -396,6 +396,11 @@ impl ActualStateOfWorld {
         self.volumes.iter()
     }
 
+    /// Mutable iterator over every tracked actual volume.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&UniqueVolumeName, &mut ActualVolume)> {
+        self.volumes.iter_mut()
+    }
+
     /// Whether any actual state still pins `pod` (publication in any state,
     /// or an association with a global stage that has not been released:
     /// in-flight stage, or pending / retrying last-consumer unstage).

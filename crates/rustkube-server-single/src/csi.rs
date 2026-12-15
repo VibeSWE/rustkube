@@ -547,6 +547,10 @@ pub struct NodeCsi {
     root: PathBuf,
     /// Pods published through `manager` by this process.
     known: Mutex<BTreeSet<String>>,
+    /// Whether startup journal reconstruction has completed cleanly
+    /// (`false` acts as a fail-closed hold until reconstruction succeeds,
+    /// `PR52-A2-07`).
+    reconstructed: Mutex<bool>,
     timeout: Duration,
 }
 
@@ -739,6 +743,20 @@ impl NodeCsi {
             Arc::new(NodeMounts(driver.clone())),
         )
         .map_err(|e| format!("start the CSI volume manager: {e}"))?;
+        let reconstructed = match manager.reconstruct_sync() {
+            Ok(_report) => true,
+            Err(e) => {
+                crate::log::warn(
+                    "csi",
+                    "journal_recovery_failed",
+                    format!(
+                        "root={} error={e}; holding teardown until recovery succeeds",
+                        csi_root.display()
+                    ),
+                );
+                false
+            }
+        };
         let watcher = {
             let _entered = runtime.enter();
             let w = PluginWatcher::new(PluginWatcherConfig::new(plugins_dir), registry.clone());
@@ -758,6 +776,7 @@ impl NodeCsi {
             plugins_dir: plugins_dir.to_path_buf(),
             runtime,
             known: Mutex::new(BTreeSet::new()),
+            reconstructed: Mutex::new(reconstructed),
             timeout: CSI_OPERATION_TIMEOUT,
         })
     }
@@ -830,6 +849,23 @@ impl NodeCsi {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Ensures journal reconstruction has completed before any teardown or
+    /// publication proceeds; an incomplete recovery acts as a fail-closed hold
+    /// so no journal can be discarded without confirmed unpublish (`PR52-A2-07`).
+    fn ensure_reconstructed(&self) -> Result<(), Error> {
+        let mut done = self
+            .reconstructed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !*done {
+            self.manager
+                .reconstruct_sync()
+                .map_err(|e| vol_err("CSI journal recovery", e))?;
+            *done = true;
+        }
+        Ok(())
+    }
+
     /// Unpublishes what the built-in driver still has published for the
     /// pod (e.g. publications made before a restart the volume manager
     /// does not know about), unstages volumes no other pod uses, then
@@ -872,13 +908,20 @@ impl NodeCsi {
             }
         }
         remove_empty_pod_dirs(&pod_dir);
+        if has_remaining_csi_journal(&pod_dir) {
+            return Err(vol_err(
+                "CSI teardown",
+                format!("pod {pod_uid} still has an unconfirmed CSI volume journal"),
+            ));
+        }
         Ok(())
     }
 }
 
-/// Removes `<pod>/volumes/<plugin>/<name>/{mount,vol_data.json}` and the
-/// emptied parents, never recursively (a still-mounted target keeps its
-/// directory and every parent).
+/// Removes empty `<pod>/volumes/<plugin>/<name>/{mount}` and emptied parents,
+/// never recursively and **never** removing `vol_data.json` (which only
+/// `VolumeManager` may unlink after confirmed `NodeUnpublishVolume`,
+/// `PR52-A2-07`).
 fn remove_empty_pod_dirs(pod_dir: &Path) {
     let volumes = pod_dir.join("volumes");
     if let Ok(plugins) = std::fs::read_dir(&volumes) {
@@ -886,11 +929,8 @@ fn remove_empty_pod_dirs(pod_dir: &Path) {
             if let Ok(vols) = std::fs::read_dir(plugin.path()) {
                 for v in vols.flatten() {
                     let v = v.path();
-                    for file in [
-                        rk_volume_manager::VOL_DATA_FILE,
-                        rk_volume_manager::VOL_DATA_TMP_FILE,
-                    ] {
-                        std::fs::remove_file(v.join(file)).ok();
+                    if v.join(rk_volume_manager::VOL_DATA_FILE).exists() {
+                        continue;
                     }
                     std::fs::remove_dir(v.join(rk_volume_manager::CSI_MOUNT_DIR)).ok();
                     std::fs::remove_dir(&v).ok();
@@ -903,6 +943,34 @@ fn remove_empty_pod_dirs(pod_dir: &Path) {
     std::fs::remove_dir(pod_dir).ok();
 }
 
+/// Returns `true` if any `vol_data.json` journal remains under
+/// `<pod>/volumes` (or if `<pod>/volumes` cannot be read cleanly).
+fn has_remaining_csi_journal(pod_dir: &Path) -> bool {
+    let volumes = pod_dir.join("volumes");
+    let plugins = match std::fs::read_dir(&volumes) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    for plugin in plugins {
+        let Ok(plugin) = plugin else {
+            return true;
+        };
+        let Ok(vols) = std::fs::read_dir(plugin.path()) else {
+            return true;
+        };
+        for v in vols {
+            let Ok(v) = v else {
+                return true;
+            };
+            if v.path().join(rk_volume_manager::VOL_DATA_FILE).exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl CsiVolumeHost for NodeCsi {
     fn publish(
         &self,
@@ -910,6 +978,7 @@ impl CsiVolumeHost for NodeCsi {
         volumes: &[(&str, &CsiVolume)],
     ) -> Result<BTreeMap<String, PathBuf>, Error> {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
+        self.ensure_reconstructed()?;
         let pod = volumes
             .iter()
             .fold(PodVolumes::new(uid.clone(), "", pod_uid), |p, (name, v)| {
@@ -939,7 +1008,8 @@ impl CsiVolumeHost for NodeCsi {
 
     fn unpublish(&self, pod_uid: &str) -> Result<(), Error> {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
-        if self.known().contains(pod_uid) {
+        self.ensure_reconstructed()?;
+        if self.known().contains(pod_uid) || !self.manager.is_pod_unmounted(&uid) {
             self.manager.remove_pod(&uid);
             let torn = self.runtime.block_on(
                 self.manager
@@ -1912,5 +1982,196 @@ mod tests {
                 && e.detail.contains("pvc-11111111")),
             "opt-in startup must loudly WARN which roots/volumes were adopted: {entries:?}"
         );
+    }
+
+    /// [PR52-A2-07] Restarting `NodeCsi` must reconstruct external inline
+    /// ephemeral journals before teardown so `teardown(old_uid)` (before any
+    /// `add_pod`) sends `NodeUnpublishVolume` with the original handle and
+    /// target, and when the external driver is temporarily unavailable, fails
+    /// closed while preserving `vol_data.json` until the driver recovers.
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pr52_a2_07_restart_teardown_unpublishes_external_inline_volume() {
+        use rk_csi_node::csi::NODE_UNPUBLISH_VOLUME;
+        use rk_csi_node::mock::{MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent};
+
+        const EXT: &str = "inline-restart.csi.example.com";
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let csi_dir = csi_root(&kubelet);
+        let reg_dir = plugins_registry_dir(&kubelet);
+        let ext_dir = tmp.path().join("plugins").join(EXT);
+        std::fs::create_dir_all(&ext_dir).expect("plugin dir");
+        let endpoint = ext_dir.join("csi.sock");
+
+        let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
+        driver.set_mount_hook(|ev| match ev {
+            MountEvent::Published { path, .. } => {
+                std::fs::create_dir_all(path).expect("create target");
+            }
+            MountEvent::Unpublished { path, .. } => {
+                drop(std::fs::remove_dir(path));
+            }
+            MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
+        });
+
+        let start_node_csi = |timeout: Duration| -> Arc<NodeCsi> {
+            let mut cfg = local_driver_config(&data, "node-a", &csi_dir);
+            cfg.local_path_roots.clear();
+            Arc::new(
+                NodeCsi::start(cfg, &csi_dir, &reg_dir, "node-a")
+                    .expect("NodeCsi start")
+                    .with_timeout(timeout),
+            )
+        };
+        let inline_plan = |handle: &str| {
+            vec![VolumePlan {
+                name: "ephem".to_owned(),
+                kind: VolumeKind::Csi(Box::new(CsiVolume {
+                    pv_name: String::new(),
+                    driver: EXT.to_owned(),
+                    volume_handle: handle.to_owned(),
+                    access_modes: vec!["ReadWriteOnce".to_owned()],
+                    ephemeral: true,
+                    ..CsiVolume::default()
+                })),
+            }]
+        };
+
+        // 1. Start host #1 and publish an external inline ephemeral volume.
+        let csi1 = start_node_csi(Duration::from_secs(10));
+        let csi_srv1 = driver.serve(&endpoint).expect("serve CSI");
+        let reg_sock = reg_dir.join(format!("{EXT}-reg.sock"));
+        let registrar1 = MockRegistrar::csi(EXT, &endpoint);
+        let reg_srv1 = registrar1.serve(&reg_sock).expect("serve reg");
+        assert!(
+            csi1.plugin_registry()
+                .wait_for_driver(EXT, Duration::from_secs(15))
+                .await
+                .is_some()
+        );
+
+        let mgr1 = Arc::new(
+            HostVolumeManager::new(&kubelet, false)
+                .with_csi(Arc::clone(&csi1) as Arc<dyn CsiVolumeHost>),
+        );
+        let m = Arc::clone(&mgr1);
+        let vols1 = blocking(move || m.setup("uid-inline-1", &inline_plan("csi-inline-restart-1")))
+            .await
+            .expect("setup inline 1");
+        let target1 = vols1.paths.get("ephem").cloned().expect("target1");
+        let journal1 = target1
+            .parent()
+            .expect("vol dir")
+            .join(rk_volume_manager::VOL_DATA_FILE);
+        assert!(journal1.exists(), "inline journal must exist after publish");
+        assert_eq!(
+            driver
+                .published()
+                .get(target1.to_string_lossy().as_ref())
+                .map(String::as_str),
+            Some("csi-inline-restart-1")
+        );
+
+        // Stop host #1 while retaining the external driver and root on disk.
+        csi1.shutdown();
+        drop(mgr1);
+        drop(csi1);
+
+        // 2. Restart host #2 with the driver still running and tear down the
+        //    old UID BEFORE any add_pod/setup.
+        let csi2 = start_node_csi(Duration::from_secs(10));
+        assert!(
+            csi2.plugin_registry()
+                .wait_for_driver(EXT, Duration::from_secs(15))
+                .await
+                .is_some()
+        );
+        let mgr2 = Arc::new(
+            HostVolumeManager::new(&kubelet, false)
+                .with_csi(Arc::clone(&csi2) as Arc<dyn CsiVolumeHost>),
+        );
+        let m = Arc::clone(&mgr2);
+        blocking(move || m.teardown("uid-inline-1"))
+            .await
+            .expect("teardown after restart must unpublish reconstructed inline volume");
+        let unpub_calls: Vec<_> = driver
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == NODE_UNPUBLISH_VOLUME)
+            .collect();
+        assert_eq!(
+            unpub_calls.len(),
+            1,
+            "expected 1 NodeUnpublishVolume: {unpub_calls:?}"
+        );
+        assert_eq!(unpub_calls[0].volume_id, "csi-inline-restart-1");
+        assert_eq!(unpub_calls[0].path, target1.to_string_lossy());
+        assert!(driver.published().is_empty());
+        assert!(!journal1.exists());
+        assert!(!csi2.root().join("pods/uid-inline-1").exists());
+
+        // 3. Repeat with the external driver temporarily unavailable across restart.
+        let m = Arc::clone(&mgr2);
+        let vols2 = blocking(move || m.setup("uid-inline-2", &inline_plan("csi-inline-restart-2")))
+            .await
+            .expect("setup inline 2");
+        let target2 = vols2.paths.get("ephem").cloned().expect("target2");
+        let journal2 = target2
+            .parent()
+            .expect("vol dir")
+            .join(rk_volume_manager::VOL_DATA_FILE);
+        assert!(journal2.exists());
+
+        csi2.shutdown();
+        drop(mgr2);
+        drop(csi2);
+        drop(reg_srv1);
+        drop(csi_srv1);
+
+        let csi3 = start_node_csi(Duration::from_millis(700));
+        let mgr3 = Arc::new(
+            HostVolumeManager::new(&kubelet, false)
+                .with_csi(Arc::clone(&csi3) as Arc<dyn CsiVolumeHost>),
+        );
+        let m = Arc::clone(&mgr3);
+        assert!(
+            blocking(move || m.teardown("uid-inline-2")).await.is_err(),
+            "teardown must fail closed while external inline driver is unavailable"
+        );
+        assert!(
+            journal2.exists(),
+            "journal must be preserved when NodeUnpublishVolume has not succeeded"
+        );
+        assert_eq!(driver.call_count(NODE_UNPUBLISH_VOLUME), 1);
+
+        // Bring the external driver back online on the same host: teardown now
+        // converges cleanly without discarding the journal prematurely.
+        let _csi_srv2 = driver.serve(&endpoint).expect("re-serve CSI");
+        let registrar2 = MockRegistrar::csi(EXT, &endpoint);
+        let _reg_srv2 = registrar2.serve(&reg_sock).expect("re-serve reg");
+        assert!(
+            csi3.plugin_registry()
+                .wait_for_driver(EXT, Duration::from_secs(15))
+                .await
+                .is_some()
+        );
+        let m = Arc::clone(&mgr3);
+        blocking(move || m.teardown("uid-inline-2"))
+            .await
+            .expect("teardown must succeed once external driver returns");
+        let unpub_calls2: Vec<_> = driver
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == NODE_UNPUBLISH_VOLUME)
+            .collect();
+        assert_eq!(unpub_calls2.len(), 2, "{unpub_calls2:?}");
+        assert_eq!(unpub_calls2[1].volume_id, "csi-inline-restart-2");
+        assert_eq!(unpub_calls2[1].path, target2.to_string_lossy());
+        assert!(driver.published().is_empty());
+        assert!(!journal2.exists());
+        assert!(!csi3.root().join("pods/uid-inline-2").exists());
+        csi3.shutdown();
     }
 }

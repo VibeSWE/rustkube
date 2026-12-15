@@ -1819,7 +1819,8 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// Rebuilds the ASW from journals + mount table after a (crash) restart
     /// and starts actors for every discovered volume. Until
     /// [`Self::mark_desired_state_populated`] is called, reconstructed
-    /// volumes are only ever set up further, never torn down.
+    /// volumes are only ever set up further, never torn down (except for pods
+    /// explicitly removed via [`Self::remove_pod`]).
     ///
     /// # Errors
     /// Mount table read failures.
@@ -1830,6 +1831,24 @@ impl<B: VolumeBackend> VolumeManager<B> {
             Ok(reconstruct(&s.root, &s.paths, &mounts))
         })
         .await?;
+        self.apply_reconstruction(&asw, &report);
+        Ok(report)
+    }
+
+    /// Synchronous variant of [`Self::reconstruct`] for callers initializing
+    /// or recovering outside an async context (e.g. startup or blocking
+    /// teardown hooks, `PR52-A2-07`).
+    ///
+    /// # Errors
+    /// Mount table read failures.
+    pub fn reconstruct_sync(&self) -> Result<ReconstructionReport> {
+        let mounts = self.shared.snapshot_mounts()?;
+        let (asw, report) = reconstruct(&self.shared.root, &self.shared.paths, &mounts);
+        self.apply_reconstruction(&asw, &report);
+        Ok(report)
+    }
+
+    fn apply_reconstruction(&self, asw: &ActualStateOfWorld, report: &ReconstructionReport) {
         let mut st = self.shared.lock();
         st.populated = false;
         let mut upgraded = false;
@@ -1860,7 +1879,6 @@ impl<B: VolumeBackend> VolumeManager<B> {
         ensure_hold_rescanner(&self.shared, &mut st);
         drop(st);
         self.shared.bump();
-        Ok(report)
     }
 
     /// Declares that every pod assigned to this node has been added; allows
@@ -1917,13 +1935,31 @@ impl<B: VolumeBackend> VolumeManager<B> {
     pub fn remove_pod(&self, pod: &PodUid) {
         let mut st = self.shared.lock();
         let keys = st.dsw.remove_pod(pod);
-        // Also wake actors of reconstructed volumes the pod never re-added.
-        let extra: Vec<UniqueVolumeName> = st
-            .asw
-            .iter()
-            .filter(|(_, v)| v.holds_pod(pod))
-            .map(|(k, _)| k.clone())
-            .collect();
+        // Explicit teardown of `pod` authorizes unpublishing its reconstructed
+        // publications (and unstaging a volume for which it is the sole
+        // recorded holder, subject to unresolved holds) even before
+        // `mark_desired_state_populated` (PR52-A2-07).
+        let mut extra = Vec::new();
+        for (key, v) in st.asw.iter_mut() {
+            if !v.holds_pod(pod) {
+                continue;
+            }
+            if let Some(m) = v.pods.get_mut(pod) {
+                m.reconstructed = false;
+            }
+            for ((p, _), m) in &mut v.duplicates {
+                if p == pod {
+                    m.reconstructed = false;
+                }
+            }
+            let sole_holder = v.pods.keys().all(|p| p == pod)
+                && v.duplicates.keys().all(|(p, _)| p == pod)
+                && v.consumers.iter().all(|p| p == pod);
+            if sole_holder {
+                v.reconstructed = false;
+            }
+            extra.push(key.clone());
+        }
         for key in keys.iter().chain(&extra) {
             ensure_actor(&self.shared, &mut st, key);
         }
