@@ -4967,3 +4967,120 @@ async fn csi_bridge_r14_03_unnamed_pending_holder_cannot_choose_another_pv() {
     host.shutdown();
     b.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r15_01_cold_restart_preserves_pv_uid_across_withheld_unstage() {
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("held-cold", "pv-held-cold", REC, "h-held-cold", |_| {})
+        .await;
+    let x = b
+        .create_pod(pod("held-cold-one", NODE, "held-cold", false))
+        .await;
+    let y = b
+        .create_pod(pod("held-cold-two", NODE, "held-cold", false))
+        .await;
+    let first = b.planned_csi(&x).await;
+    let same = b.planned_csi(&y).await;
+    assert!(!first.pv_uid.is_empty());
+    assert_eq!(first.pv_uid, same.pv_uid);
+    let mock = &b.rec.mock;
+    Bridge::publish_direct(&b.node_csi, &x.metadata.uid, &first)
+        .await
+        .unwrap();
+    mock.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+    Bridge::unpublish_direct(&b.node_csi, &x.metadata.uid).await;
+    eventually("withheld unstage before restart", || async {
+        (called(mock, "NodeUnstageVolume", "h-held-cold") > 0).then_some(())
+    })
+    .await;
+    b.node_csi.shutdown();
+
+    // Cold restart with the staged global journal still on disk.
+    let host = b.restart_node_csi(REC).await;
+    let mut changed = same.clone();
+    changed.pv_uid.push_str("-recreated");
+    let err = Bridge::publish_direct(&host, &y.metadata.uid, &changed)
+        .await
+        .unwrap_err();
+    assert!(err.contains("in use"), "{err}");
+    assert_eq!(
+        called(mock, "NodePublishVolume", "h-held-cold"),
+        1,
+        "recreated PV UID published onto held stage after cold restart"
+    );
+
+    // Same-incarnation PV UID still succeeds through the kept stage.
+    Bridge::publish_direct(&host, &y.metadata.uid, &same)
+        .await
+        .unwrap();
+    assert_eq!(called(mock, "NodePublishVolume", "h-held-cold"), 2);
+    mock.clear_faults();
+    Bridge::unpublish_direct(&host, &y.metadata.uid).await;
+    eventually("released after cold restart", || async {
+        (!in_use(&host, REC, "h-held-cold")).then_some(())
+    })
+    .await;
+    host.shutdown();
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r15_02_unnamed_holder_blocks_non_holder_until_departure() {
+    let b = Box::pin(Bridge::start()).await;
+    let plugin = b.install_with_caps(PUB, Vec::new()).await;
+    b.bind("ka2", "pv-ka2", PUB, "h-mixed-nh", |_| {}).await;
+    b.bind("ub2", "pv-ub2", PUB, "h-mixed-nh", |_| {}).await;
+    let x = b.create_pod(pod("mixed-x", NODE, "ka2", false)).await;
+    let y = b.create_pod(pod("mixed-y", NODE, "ub2", false)).await;
+    let z = b.create_pod(pod("mixed-z", NODE, "ka2", false)).await;
+    let a = b.planned_csi(&x).await;
+    let other = b.planned_csi(&y).await;
+    let third = b.planned_csi(&z).await;
+    let target = Bridge::publish_direct(&b.node_csi, &x.metadata.uid, &a)
+        .await
+        .unwrap();
+    b.node_csi.shutdown();
+
+    let mut j = rk_volume_manager::VolData::load(target.parent().unwrap())
+        .unwrap()
+        .unwrap();
+    j.pv_name.clear();
+    j.pv_uid.clear();
+    j.spec_vol_id.clone_from(&other.pv_name);
+    j.pod_uid.clone_from(&y.metadata.uid);
+    j.state = rk_volume_manager::JournalState::Pending;
+    let paths = rk_volume_manager::KubeletPaths::new(csi_root(&b.data.join("kubelet")));
+    let path = paths.csi_publish_target(
+        &rk_volume_manager::PodUid::new(&y.metadata.uid).unwrap(),
+        &other.pv_name,
+    );
+    std::fs::create_dir_all(&path).unwrap();
+    j.store(path.parent().unwrap()).unwrap();
+
+    let host = b.restart_node_csi(PUB).await;
+    // Non-holder z on pv-ka2 must be held while unnamed holder y is live.
+    let err = Bridge::publish_direct(&host, &z.metadata.uid, &third)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("unverified holder") || err.contains("in use"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(called(&plugin.mock, "NodePublishVolume", "h-mixed-nh"), 1);
+    assert!(
+        Bridge::publish_direct(&host, &y.metadata.uid, &other)
+            .await
+            .is_err()
+    );
+
+    // Once unnamed holder y departs, non-holder z on pv-ka2 succeeds.
+    Bridge::unpublish_direct(&host, &y.metadata.uid).await;
+    Bridge::publish_direct(&host, &z.metadata.uid, &third)
+        .await
+        .unwrap();
+    assert_eq!(called(&plugin.mock, "NodePublishVolume", "h-mixed-nh"), 2);
+    Bridge::unpublish_direct(&host, &x.metadata.uid).await;
+    Bridge::unpublish_direct(&host, &z.metadata.uid).await;
+    host.shutdown();
+    b.stop().await;
+}

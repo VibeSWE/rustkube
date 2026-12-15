@@ -13,7 +13,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9018,4 +9018,258 @@ async fn r14_13_first_completion_rechecks_full_identity() {
         mgr.remove_pod(&uid("p"));
         assert!(mgr.wait_for_pod_volumes_torn_down(&uid("p"), T).await);
     }
+}
+
+fn pv_with_uid(driver: &str, handle: &str, pv_uid: &str) -> VolumeSpec {
+    let mut spec = pv(driver, handle);
+    if let VolumeSpec::Csi(c) = &mut spec {
+        c.pv_uid = (!pv_uid.is_empty()).then(|| pv_uid.to_owned());
+    }
+    spec
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r15_01_pv_uid_persists_across_stage_restart_and_lost_intent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("uid.csi", true, &mounts);
+    let start = || manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+    let mgr = start();
+    let key = UniqueVolumeName::csi(d.name(), "h");
+    let gdir = mgr.paths().csi_global_dir(d.name(), "h");
+    let pdir = mgr
+        .paths()
+        .pod_volume_dir(&uid("one"), VolumePlugin::Csi, "pv-h");
+
+    // New journal carries rkPvUID while keeping rkFormat = 1.
+    mgr.add_pod(&pod("one").with_volume("v", pv_with_uid(d.name(), "h", "uid-1")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&uid("one"), T)
+        .await
+        .unwrap();
+    let g = VolData::load(&gdir).unwrap().unwrap();
+    let p = VolData::load(&pdir).unwrap().unwrap();
+    assert_eq!(g.format, 1);
+    assert_eq!(g.pv_uid, "uid-1");
+    assert_eq!(p.pv_uid, "uid-1");
+
+    // Failed unstage + cold restart preserves pv_uid in RecoveredVolume and stage state.
+    d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "busy", 100);
+    mgr.remove_pod(&uid("one"));
+    assert!(mgr.wait_for_pod_volumes_torn_down(&uid("one"), T).await);
+    wait_until("failed unstage", || d.call_count(NODE_UNSTAGE_VOLUME) > 0).await;
+    drop(mgr);
+
+    let mgr = start();
+    let report = mgr.reconstruct().await.unwrap();
+    let rec = report
+        .volumes
+        .iter()
+        .find(|v| v.driver == d.name() && v.volume_handle == "h")
+        .expect("recovered volume");
+    assert_eq!(rec.pv_names, BTreeSet::from(["pv-h".to_owned()]));
+    assert_eq!(rec.pv_uids, BTreeSet::from(["uid-1".to_owned()]));
+    assert!(!rec.unnamed);
+
+    // Lost intent after cold restart recreates TearingDown with rkPvUID intact.
+    assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
+    assert_eq!(mgr.complete_population(&none()), Ok(true));
+    wait_until("failed retry", || d.call_count(NODE_UNSTAGE_VOLUME) > 1).await;
+    std::fs::remove_file(gdir.join("vol_data.json")).unwrap();
+    wait_until("recreated intent", || {
+        VolData::load(&gdir).unwrap().is_some()
+    })
+    .await;
+    let recreated = VolData::load(&gdir).unwrap().unwrap();
+    assert_eq!(recreated.state, JournalState::TearingDown);
+    assert_eq!(recreated.pv_uid, "uid-1");
+
+    // Incompatible PV UID cannot overwrite or reuse the held stage journal.
+    mgr.add_pod(&pod("two").with_volume("v", pv_with_uid(d.name(), "h", "uid-2")))
+        .unwrap();
+    assert!(
+        mgr.wait_for_pod_volumes_mounted(&uid("two"), Duration::from_millis(350))
+            .await
+            .is_err(),
+        "incompatible PV UID reused held stage"
+    );
+    assert_eq!(VolData::load(&gdir).unwrap().unwrap().pv_uid, "uid-1");
+    mgr.remove_pod(&uid("two"));
+
+    d.clear_faults();
+    wait_volume_gone(&mgr, &key).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r15_01_old_format1_without_uid_loads_and_foreign_stays_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("compat.csi", false, &mounts);
+    let mgr = manager(tmp.path(), in_process(&[&d]), &mounts);
+    let p = uid("old");
+    let target = mgr.paths().csi_publish_target(&p, "pv-h");
+    let dir = target.parent().unwrap().to_owned();
+    std::fs::create_dir_all(&target).unwrap();
+    let legacy_json = serde_json::json!({
+        "driverName": d.name(),
+        "volumeHandle": "h",
+        "specVolID": "pv-h",
+        "podUID": "old",
+        "nodeName": "node-a",
+        "volumeLifecycleMode": "Persistent",
+        "specVolumeName": "pv-h",
+        "rkState": "complete",
+        "rkFormat": 1,
+        "rkEverCompleted": true
+    });
+    std::fs::write(dir.join("vol_data.json"), legacy_json.to_string()).unwrap();
+
+    // Also place a foreign format (rkFormat = 0) sibling record to verify it stays held.
+    let foreign_p = uid("foreign");
+    let ftarget = mgr.paths().csi_publish_target(&foreign_p, "pv-f");
+    let fdir = ftarget.parent().unwrap().to_owned();
+    std::fs::create_dir_all(&ftarget).unwrap();
+    let foreign_json = serde_json::json!({
+        "driverName": d.name(),
+        "volumeHandle": "hf",
+        "specVolID": "pv-f",
+        "podUID": "foreign",
+        "volumeLifecycleMode": "Persistent",
+        "specVolumeName": "pv-f",
+        "rkState": "complete",
+        "rkFormat": 0
+    });
+    std::fs::write(fdir.join("vol_data.json"), foreign_json.to_string()).unwrap();
+
+    let report = mgr.reconstruct().await.unwrap();
+    let rec = report
+        .volumes
+        .iter()
+        .find(|v| v.volume_handle == "h")
+        .expect("old format1 recovered");
+    assert_eq!(rec.pv_names, BTreeSet::from(["pv-h".to_owned()]));
+    assert!(rec.pv_uids.is_empty(), "absent UID must not be invented");
+    assert_eq!(report.foreign_records, vec![fdir.clone()]);
+
+    // Empty pv_uid is omitted on serialization.
+    let loaded = VolData::load(&dir).unwrap().unwrap();
+    assert!(loaded.pv_uid.is_empty());
+    let serialized = serde_json::to_string(&loaded).unwrap();
+    assert!(!serialized.contains("rkPvUID"));
+
+    // Live setup with known UID succeeds on the old rkFormat=1 record and records rkPvUID.
+    mgr.add_pod(&pod("old").with_volume("v", pv_with_uid(d.name(), "h", "uid-compat")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(VolData::load(&dir).unwrap().unwrap().pv_uid, "uid-compat");
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r15_02_reconstruct_tracks_unnamed_pods_and_stage_independently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("mix.csi", false, &mounts);
+    let mgr = manager(tmp.path(), in_process(&[&d]), &mounts);
+    let named_p = uid("named");
+    let unnamed_p = uid("unnamed");
+    let n_dir = mgr
+        .paths()
+        .pod_volume_dir(&named_p, VolumePlugin::Csi, "pv-a");
+    let u_dir = mgr
+        .paths()
+        .pod_volume_dir(&unnamed_p, VolumePlugin::Csi, "pv-b");
+    std::fs::create_dir_all(n_dir.join("mount")).unwrap();
+    std::fs::create_dir_all(u_dir.join("mount")).unwrap();
+    VolData {
+        driver_name: d.name().into(),
+        volume_handle: "shared".into(),
+        spec_vol_id: "pv-a".into(),
+        pod_uid: "named".into(),
+        pv_name: "pv-a".into(),
+        pv_uid: "uid-a".into(),
+        volume_lifecycle_mode: "Persistent".into(),
+        state: JournalState::Complete,
+        ..VolData::default()
+    }
+    .store(&n_dir)
+    .unwrap();
+    VolData {
+        driver_name: d.name().into(),
+        volume_handle: "shared".into(),
+        spec_vol_id: "pv-b".into(),
+        pod_uid: "unnamed".into(),
+        pv_name: String::new(),
+        pv_uid: String::new(),
+        volume_lifecycle_mode: "Persistent".into(),
+        state: JournalState::Pending,
+        ..VolData::default()
+    }
+    .store(&u_dir)
+    .unwrap();
+
+    let report = mgr.reconstruct().await.unwrap();
+    let rec = report
+        .volumes
+        .iter()
+        .find(|v| v.volume_handle == "shared")
+        .expect("mixed recovered");
+    assert_eq!(rec.pv_names, BTreeSet::from(["pv-a".to_owned()]));
+    assert_eq!(rec.pv_uids, BTreeSet::from(["uid-a".to_owned()]));
+    assert!(rec.unnamed);
+    assert!(!rec.unnamed_stage);
+    assert_eq!(rec.unnamed_pods, BTreeSet::from([unnamed_p.clone()]));
+    assert_eq!(rec.pods, BTreeSet::from([named_p, unnamed_p]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r15_03_stale_global_retries_after_transient_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("stale.csi", true, &mounts);
+    let mgr = manager(tmp.path(), in_process(&[&d]), &mounts);
+    mgr.reconstruct().await.unwrap();
+
+    // Seed two journal-less global directories on a second (runtime) scan:
+    // one manager-owned layout that suffers a transient unreadable error, and
+    // one with an unexpected foreign file that must be preserved untouched.
+    let stale_dir = mgr.paths().csi_global_dir(d.name(), "stale-retry");
+    let foreign_dir = mgr.paths().csi_global_dir(d.name(), "stale-foreign");
+    std::fs::create_dir_all(stale_dir.join("globalmount")).unwrap();
+    std::fs::write(stale_dir.join(".vol_data.json.tmp"), b"{").unwrap();
+    std::fs::create_dir_all(foreign_dir.join("globalmount")).unwrap();
+    let keep = foreign_dir.join("keep.txt");
+    std::fs::write(&keep, b"preserve").unwrap();
+
+    mgr.reconstruct().await.unwrap();
+
+    // Inject both a transient mount obstruction (works under any UID) and a
+    // transient permission error when non-root before population completes.
+    let stale_mount = stale_dir.join("globalmount");
+    mounts.0.apply(&MountEvent::Staged {
+        volume_id: "stale-retry".into(),
+        path: stale_mount.to_string_lossy().into_owned(),
+    });
+    let root_user =
+        std::fs::metadata("/proc/self").is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0);
+    if !root_user {
+        std::fs::set_permissions(&stale_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    mgr.mark_desired_state_populated();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(stale_dir.exists(), "obstructed dir should still exist");
+    if !root_user {
+        std::fs::set_permissions(&stale_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    }
+    mounts.0.apply(&MountEvent::Unstaged {
+        volume_id: "stale-retry".into(),
+        path: stale_mount.to_string_lossy().into_owned(),
+    });
+
+    // Without another full reconstruct(), the deferred cleanup queue retries
+    // and removes the stale manager layout while preserving the foreign file.
+    wait_until("stale global removed after retry", || !stale_dir.exists()).await;
+    assert_eq!(std::fs::read(&keep).unwrap(), b"preserve");
 }
