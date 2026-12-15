@@ -1,0 +1,159 @@
+# DO NOT LAND: F-326 r13 branch-only verify. Each r13 slice alone: fmt +
+# clippy -D warnings (all targets); the r13 head on MSRV 1.85.0; the r13
+# tests on the head, on the r12c negative control and on nine mutation
+# negative controls in three groups (every test command runs; each prints
+# its sha and exit code; results are listed).
+name: F-326 r13 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-adopt-imported-node-r13-gha-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  slice-clippy:
+    name: clippy ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sha:
+          - 5072fa805963823dfbe39ff9bea04d035826df44
+          - 796218d9a8acdced7ad66659ad7a5a00277ac5fa
+          - 950a4cfd3b58b102d87ed57c0144e8c4919dea35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: HEAD
+        run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rk-api-coordination -p rk-informer -p rk-scheduler-core -p rk-scheduler
+          -p rk-controller-manager -p rk-kubelet -p rk-authn -p rk-apiserver
+          -p rustkube-server-single -p rustkube
+          --no-deps --all-targets -- -D warnings
+
+  msrv:
+    name: MSRV 1.85.0 head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 950a4cfd3b58b102d87ed57c0144e8c4919dea35
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: HEAD
+        run: git log --oneline -1
+      - name: Check workspace on MSRV 1.85.0
+        run: cargo check --locked --workspace --exclude rk-raft-spike --all-targets
+
+  tests:
+    name: tests ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: r13-head
+            shas: 950a4cfd3b58b102d87ed57c0144e8c4919dea35
+            coord: "--skip no-test-is-skipped"
+            inflib: "--skip no-test-is-skipped"
+            infsuite: "--skip no-test-is-skipped"
+            core: "--skip no-test-is-skipped"
+            sched: "--skip no-test-is-skipped"
+            server: "--skip no-test-is-skipped"
+            suite: "d26 d29 d30 fresh_ready_heartbeat_survives_restart"
+          - name: nc-r12c
+            shas: cc8b40f5d87e93b116dcdbe78c90db9f1fa5625b
+            coord: ""
+            inflib: ""
+            infsuite: ""
+            core: ""
+            sched: "r11 r12 r13 held d20"
+            server: ""
+            suite: ""
+          - name: nc-d37-mutations
+            shas: 45a968721dcdd7b1c43ba1ba548ad8138d7e923a 7aec2ea64cf9494e407263a435c8360fd03d8001 8ab2f9cd28f53fe57c61fbdfba9d53be0b5f7c74
+            coord: "heartbeat"
+            inflib: ""
+            infsuite: ""
+            core: ""
+            sched: "r11 r12 r13"
+            server: ""
+            suite: ""
+          - name: nc-d36-mutations
+            shas: 42a8c21bbe2feb6012dce76ea14b9caabd8a9796 254da36f6bbdeed059fd50dcfa349b033516f807
+            coord: ""
+            inflib: ""
+            infsuite: ""
+            core: "held_node"
+            sched: "r11 r12 r13 held d20"
+            server: ""
+            suite: ""
+          - name: nc-d38-mutations
+            shas: 3d545b1cc2c9d98dd743bf336165c46f0ba0ee1d c4a3c0a9991ac537b2949f5e4bb616aad38743a2 ac7c8460b09b8de8664607b9069a34adc9076161 df868bbf73edcdeaadc3596a3a6f89f8c90ba474
+            coord: ""
+            inflib: "feed"
+            infsuite: "watch_failures"
+            core: ""
+            sched: "r13_d38"
+            server: ""
+            suite: ""
+    steps:
+      - name: Free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Run tests per sha
+        env:
+          SHAS: ${{ matrix.shas }}
+          COORD: ${{ matrix.coord }}
+          INFLIB: ${{ matrix.inflib }}
+          INFSUITE: ${{ matrix.infsuite }}
+          CORE: ${{ matrix.core }}
+          SCHED: ${{ matrix.sched }}
+          SERVER: ${{ matrix.server }}
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set +e
+          git fetch -q origin '+refs/heads/t3/*:refs/remotes/origin/t3/*'
+          run() {
+            local log=$1; shift
+            cargo test --locked "$@" > "$log" 2>&1
+            local code=$?
+            echo "sha=$sha $log exit=$code"
+            echo "sha=$sha $log exit=$code" >> results.txt
+            grep -E "^test .* (FAILED|ignored)$|^test result:|panicked at|^error" "$log" || true
+            grep -A6 "panicked at" "$log" | head -150 || true
+          }
+          for sha in $SHAS; do
+            git checkout -q "$sha" || { echo "sha=$sha checkout failed"; continue; }
+            echo "==== $(git log --oneline -1)"
+            [ -n "$COORD" ] && run "coord-$sha.log" -p rk-api-coordination --lib -- $COORD
+            [ -n "$INFLIB" ] && run "inflib-$sha.log" -p rk-informer --lib -- $INFLIB
+            [ -n "$INFSUITE" ] && run "infsuite-$sha.log" -p rk-informer --test suite -- $INFSUITE
+            [ -n "$CORE" ] && run "core-$sha.log" -p rk-scheduler-core --test suite -- $CORE
+            [ -n "$SCHED" ] && run "sched-$sha.log" -p rk-scheduler --test suite -- $SCHED
+            [ -n "$SERVER" ] && run "server-$sha.log" -p rustkube-server-single --lib -- $SERVER
+            [ -n "$SUITE" ] && run "suite-$sha.log" -p rustkube-server-single --test suite -- $SUITE
+          done
+          echo "== results"
+          cat results.txt
