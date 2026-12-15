@@ -1,0 +1,75 @@
+# Temporary verification branch. Only the 2 source-equivalent slices are candidates.
+name: MQ RC17 kubelet endpoint
+on:
+  push:
+    branches: [t3/mq-rc17-kta-r1]
+permissions:
+  contents: read
+env:
+  RUSTKUBE_DEV_TOOL: cargo
+  CANDIDATE: ce15b2251f2b2dec5f11958694b122ed8d30492b
+  BASE: ae990f92319e8ef9f69e46f32d26f5da1d136fb6
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 205
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint, slices]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 84188d1f064a586b813080568a84c5b9ea83e85e
+          test "$(git rev-list --count "$BASE..HEAD")" = 2
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - uses: taiki-e/install-action@v2
+        if: matrix.part == 'slices'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Workspace all targets
+        if: matrix.part == 'workspace'
+        run: cargo check --workspace --all-targets --locked
+      - name: Tier-1 lint and offline harness
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+      - name: Check the two slices, agent and controller
+        if: matrix.part == 'slices'
+        run: |
+          set -euo pipefail
+          for rev in 18f418b5ca9758138b2515c593f963d7ce170da5 "$CANDIDATE"; do
+            git checkout -q --detach "$rev"
+            test "$(git rev-parse HEAD)" = "$rev"
+            cargo fmt --all -- --check
+            cargo xtask ci-fast
+            cargo clippy --locked --no-deps --all-targets -p rk-controller-manager -p rustkube -- -D warnings
+            cargo test --locked -p rk-controller-manager -p rustkube --tests --no-run
+            git diff --exit-code HEAD
+            echo "PASS $rev"
+          done
+          cargo nextest run --locked -p rustkube -p rk-controller-manager --no-fail-fast --no-tests=fail
+          cargo test --locked -p rustkube -p rk-controller-manager --doc
