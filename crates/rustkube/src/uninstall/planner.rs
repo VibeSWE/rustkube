@@ -282,6 +282,11 @@ pub struct Layout {
     /// at, above or below one, and no step acts on one
     /// ([`crate::uninstall::skip_unsafe_targets`]).
     pub unsafe_paths: Vec<(PathBuf, String)>,
+    /// F-324 R9-2: the programs the removed roles' units run (their
+    /// `ExecStart=`), besides [`Self::bin`] and its aliases: a process of
+    /// any of them ([`Self::all_exes`]) is stopped, and one still running
+    /// blocks every destructive step.
+    pub exes: Vec<PathBuf>,
 }
 
 /// The role that stays installed when `--role` removes the other one, as
@@ -390,7 +395,22 @@ impl Layout {
             protect_roots: Vec::new(),
             fixed_layout: false,
             unsafe_paths: Vec::new(),
+            exes: Vec::new(),
         }
+    }
+
+    /// F-324 R9-2: every installed executable path of the removed roles:
+    /// [`Self::bin`], each [`BIN_ALIASES`] name next to it, and
+    /// [`Self::exes`] (deduplicated, in that order).
+    #[must_use]
+    pub fn all_exes(&self) -> Vec<PathBuf> {
+        let dir = self.bin.parent().unwrap_or_else(|| Path::new("/"));
+        let mut out = vec![self.bin.clone()];
+        out.extend(BIN_ALIASES.iter().map(|a| dir.join(a)));
+        out.extend(self.exes.iter().cloned());
+        let mut seen = std::collections::BTreeSet::new();
+        out.retain(|p| seen.insert(p.clone()));
+        out
     }
 
     /// The unit file of `unit`: systemd's, else [`Self::unit_dir`]'s.

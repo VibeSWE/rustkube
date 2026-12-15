@@ -28,19 +28,33 @@ use crate::service;
 pub fn scan(layout: &Layout, handles: &Handles) -> (Scan, Vec<String>) {
     let mut warnings = Vec::new();
     let mut s = Scan::default();
-    for unit in service::ALL_UNITS
+    let units: Vec<&str> = service::ALL_UNITS
         .iter()
         .copied()
         .filter(|u| layout.units.iter().any(|l| l == u))
-    {
+        .collect();
+    // R9-2: the checked manager answer (as discovery reads it); a unit
+    // whose state cannot be established counts as active.
+    let states = if systemd_booted() && !units.is_empty() {
+        crate::hostroles::query_named(&units).map_err(|e| {
+            warnings.push(format!("{e}: every unit to remove is taken for active"));
+        })
+    } else {
+        Ok(Vec::new())
+    };
+    for unit in units {
         if layout.unit_file(unit).symlink_metadata().is_ok() {
             s.unit_files.push(unit.to_owned());
         }
-        if systemd_booted() && unit_active(unit) {
+        let active = match &states {
+            Ok(st) => st.iter().any(|u| u.name == unit && u.active),
+            Err(()) => true,
+        };
+        if active {
             s.active_units.push(unit.to_owned());
         }
     }
-    s.stray_pids = stray_pids(&layout.bin, &layout.spared_cgroups());
+    s.stray_pids = stray_pids(&layout.all_exes(), &layout.spared_cgroups());
     match std::fs::read_to_string("/proc/self/mountinfo") {
         Ok(text) => s.mounts = parse_mountinfo(&text),
         Err(e) => warnings.push(format!("read /proc/self/mountinfo: {e}")),
@@ -139,37 +153,41 @@ pub fn scan(layout: &Layout, handles: &Handles) -> (Scan, Vec<String>) {
 
 pub use crate::service::systemd_booted;
 
-fn unit_active(unit: &str) -> bool {
-    Command::new("systemctl")
-        .args(["is-active", unit])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|o| {
-            matches!(
-                String::from_utf8_lossy(&o.stdout).trim(),
-                "active" | "activating" | "deactivating" | "reloading" | "refreshing"
-            )
-        })
-}
-
-/// PIDs (other than this process) whose executable is `bin` and that do not
-/// run below one of `runtime_cgroups` (container processes: the cgroup kill
-/// takes those). Processes inside RustKube's own units count too: with
+/// PIDs (other than this process) whose executable is one of `exes`
+/// (F-324 R9-2: every installed executable path, [`Layout::all_exes`]; by
+/// path, also after it was replaced or removed, and by file identity, so
+/// a hard link elsewhere counts too) and that do not run below one of
+/// `runtime_cgroups` (container processes: the cgroup kill takes those).
+/// Processes inside RustKube's own units count too: with
 /// `KillMode=process` a stop leaves the detached anchor / rt running there.
 #[must_use]
-pub fn stray_pids(bin: &Path, runtime_cgroups: &[PathBuf]) -> Vec<u32> {
+pub fn stray_pids(exes: &[PathBuf], runtime_cgroups: &[PathBuf]) -> Vec<u32> {
     let me = std::process::id();
     let Ok(rd) = std::fs::read_dir("/proc") else {
         return Vec::new();
+    };
+    let ids: Vec<(u64, u64)> = exes
+        .iter()
+        .filter_map(|e| std::fs::metadata(e).ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|m| {
+            use std::os::unix::fs::MetadataExt as _;
+            (m.dev(), m.ino())
+        })
+        .collect();
+    let ours = |pid: u32| {
+        let link = format!("/proc/{pid}/exe");
+        std::fs::read_link(&link).is_ok_and(|exe| exes.iter().any(|b| is_exe(&exe, b)))
+            || std::fs::metadata(&link).is_ok_and(|m| {
+                use std::os::unix::fs::MetadataExt as _;
+                ids.contains(&(m.dev(), m.ino()))
+            })
     };
     let mut out: Vec<u32> = rd
         .filter_map(Result::ok)
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
         .filter(|&pid| pid != me)
-        .filter(|&pid| {
-            std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| is_exe(&exe, bin))
-        })
+        .filter(|&pid| ours(pid))
         .filter(|&pid| {
             let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
             !in_cgroups(&cg, runtime_cgroups)
