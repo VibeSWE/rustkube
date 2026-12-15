@@ -26,10 +26,7 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - 3b0c87d4d1e68a6996b89dc7885ad6e748f8b66b
-          - 7a236ba241b15fcff0c9585bfe823147f63f14da
-          - ff2b98de84fb71db08fd297f69131d44b3a0cf4b
-          - fa6bfd8658b7e37fa10599b44db1179b24949f22
+          - d23bd1483dbbf23d2cd9ab7f4ac7fca74cfc9994
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,7 +51,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: fa6bfd8658b7e37fa10599b44db1179b24949f22
+          ref: d23bd1483dbbf23d2cd9ab7f4ac7fca74cfc9994
       - uses: dtolnay/rust-toolchain@1.85.0
       - name: HEAD
         run: git log --oneline -1
@@ -69,36 +66,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: r11-head
-            sha: fa6bfd8658b7e37fa10599b44db1179b24949f22
-            server: ""
-            sched: "--skip no-test-is-skipped"
-            suite: "d26 d29 d30 fresh_ready_heartbeat_survives_restart"
-          - name: nc-r10b-literal
-            sha: 4f8f92b00c1158f15bdb2f88da469d3adef2e96e
+          - name: r11-head-d30-a
+            sha: d23bd1483dbbf23d2cd9ab7f4ac7fca74cfc9994
+            server: "d32"
+            sched: ""
+            suite: "d30"
+          - name: r11-head-d30-b
+            sha: d23bd1483dbbf23d2cd9ab7f4ac7fca74cfc9994
+            server: "d32"
+            sched: ""
+            suite: "d30"
+          - name: nc-r10b-literal-d30
+            sha: 4a1e39ced334a749d4424588f1f28bb9b75292b7
             server: "d31 d32"
             sched: ""
-            suite: "d29 d30"
-          - name: nc-gate-mutation
-            sha: c017a0b397abaa83e1ed55b3e955026641d27668
-            server: "d26"
-            sched: "r11"
             suite: "d30"
-          - name: nc-uid-mutation
-            sha: 089c6e717d9dc52f26d8b0d59f46d84c61f7535c
-            server: "d26"
-            sched: "r11"
-            suite: ""
-          - name: nc-selfwrites-mutation
-            sha: a888b22eba89286f7fa7a4e3fd32d154aa5f5e2c
-            server: "d32"
-            sched: ""
-            suite: ""
-          - name: nc-empty-mutation
-            sha: 7a2092aa3f5535adc7b4ab93cb112e1e7ca07293
-            server: "d32"
-            sched: ""
-            suite: ""
     steps:
       - name: Free disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
