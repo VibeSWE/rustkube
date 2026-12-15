@@ -56,9 +56,9 @@ use rk_csi_node::csi::{
     NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest,
 };
 use rk_csi_node::{Code, NodeCapabilities, Status};
-use rk_kubelet::api::{CsiDriverObj, PodObj, PvObj, VolumeAttachmentObj};
+use rk_kubelet::api::{CsiDriverObj, PodObj, PvObj, PvcObj, VolumeAttachmentObj};
 use rk_kubelet::volumes::{
-    CsiVolume, SecretRef, node_affinity_hold, node_secrets, operation_csi_volume,
+    CsiVolume, SecretRef, node_affinity_hold, node_secrets, operation_csi_volume, volume_claim,
 };
 use rk_volume_manager::{
     CsiOperation, CsiVolumeSpec, PodUid, RecoveredVolume, VolumeBackend, redacted_status,
@@ -168,9 +168,20 @@ pub(crate) trait OpResolver: Send + Sync + 'static {
         op: GateOp,
     ) -> BoxFuture<'a, Result<Fresh, Status>>;
 
-    /// UIDs of every pod currently assigned to this node (a fresh list from
-    /// the API, `spec.nodeName=<node>`), or why it could not be read.
-    fn assigned_pods(&self) -> BoxFuture<'_, Result<BTreeSet<String>, String>>;
+    /// Every `(volume handle, PV name)` the pods currently assigned to this
+    /// node name
+    /// (rc17 audit2 r9 R9-2, RC16FC-05-D-sync): one complete, fresh list
+    /// (`spec.nodeName=<node>`), and for each pod that has not terminated
+    /// every claim it references (a `persistentVolumeClaim`, or the derived
+    /// claim of a generic `ephemeral` volume) resolved to its bound PV and
+    /// that PV's volume handle (CSI) or name (an adopted `local` /
+    /// `hostPath` PV). A
+    /// pod waiting between its stage and its first publication, or a new
+    /// UID of the same pod name, wants its handles whether or not its
+    /// worker registered it yet. Anything ambiguous (a partial list, a
+    /// claim or PV that cannot be read, an unbound claim) is an error: the
+    /// whole pass is deferred, nothing is confirmed.
+    fn wanted_handles(&self) -> BoxFuture<'_, Result<BTreeSet<(String, String)>, String>>;
 
     /// Whether the PV `pv_name` exists and still names `driver` /
     /// `volume_id` (`false` also when it cannot be read).
@@ -229,6 +240,39 @@ fn identity_mismatch(
 }
 
 impl<C: RkClient + Send + Sync + 'static> ApiResolver<C> {
+    /// The `(volume handle, PV name)` claim `ns/claim` is bound to (r9
+    /// R9-2): its PV's CSI handle, or the PV name of an adopted `local` /
+    /// `hostPath` PV.
+    async fn claim_handle(&self, ns: &str, claim: &str) -> Result<(String, String), String> {
+        let pvc = Box::pin(self.client.get_typed::<PvcObj>(
+            &self.ctx,
+            NamespaceScope::namespaced(ns),
+            claim,
+            &GetOptions::default(),
+        ))
+        .await
+        .map_err(|e| format!("get persistentvolumeclaim {ns}/{claim}: {e}"))?;
+        let pv_name = pvc.0.spec.volume_name.clone();
+        if pv_name.is_empty() {
+            return Err(format!("persistentvolumeclaim {ns}/{claim} is not bound"));
+        }
+        let pv = Box::pin(self.client.get_typed::<PvObj>(
+            &self.ctx,
+            NamespaceScope::Cluster,
+            &pv_name,
+            &GetOptions::default(),
+        ))
+        .await
+        .map_err(|e| format!("get persistentvolume {pv_name}: {e}"))?;
+        let handle =
+            pv.0.spec
+                .persistent_volume_source
+                .csi
+                .as_deref()
+                .map_or_else(|| pv_name.clone(), |c| c.volume_handle.clone());
+        Ok((handle, pv_name))
+    }
+
     /// The publish context of `driver` / `volume_id` on this node right
     /// now: empty for a driver that needs no attachment, the attached
     /// `VolumeAttachment`'s `attachmentMetadata` otherwise; a missing or
@@ -398,7 +442,7 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
         Box::pin(self.check(driver, volume_id, entry, op))
     }
 
-    fn assigned_pods(&self) -> BoxFuture<'_, Result<BTreeSet<String>, String>> {
+    fn wanted_handles(&self) -> BoxFuture<'_, Result<BTreeSet<(String, String)>, String>> {
         Box::pin(async move {
             let opts = ListOptions {
                 field_selector: format!("spec.nodeName={}", self.node),
@@ -412,15 +456,23 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
             .await
             .map_err(|e| format!("list the pods of node {}: {e}", self.node))?;
             if !list.metadata.continue_.is_empty() {
-                // Never decide "departed" from a partial page.
+                // Never decide "unowned" from a partial page.
                 return Err(format!("the pod list of node {} is incomplete", self.node));
             }
-            Ok(list
-                .items
-                .into_iter()
-                .map(|p| p.0.metadata.uid)
-                .filter(|u| !u.is_empty())
-                .collect())
+            let mut wanted = BTreeSet::new();
+            for pod in list.items.iter().map(|p| &p.0) {
+                if matches!(pod.status.phase.as_str(), "Succeeded" | "Failed") {
+                    continue;
+                }
+                let ns = pod.metadata.namespace.as_str();
+                for vol in &pod.spec.volumes {
+                    let Some((claim, _)) = volume_claim(pod, vol) else {
+                        continue;
+                    };
+                    wanted.insert(self.claim_handle(ns, &claim).await?);
+                }
+            }
+            Ok(wanted)
         })
     }
 
@@ -624,7 +676,7 @@ impl Gate {
                     known => {
                         return Err(format!(
                             "volume {}/{} of persistentvolume {} is still in use on this node \
-                             since before the restart (pods {}) through {}",
+                             (pods {}) through {}",
                             v.driver,
                             v.volume_handle,
                             v.pv_name,
@@ -678,11 +730,28 @@ impl Gate {
         st.entries.extend(previous);
     }
 
-    /// Drops pod `pod`'s entries (once its volumes are torn down). Its
+    /// Drops pod `pod`'s entries (once its own volumes are torn down). Its
     /// reservation holds follow the volume manager
-    /// ([`Self::sync_reservations`]).
-    pub(crate) fn retire(&self, pod: &str) {
-        Self::take(&mut self.lock().entries, pod);
+    /// ([`Self::sync_reservations`]). The gate is keyed on the stage, never
+    /// on the pod (rc17 audit2 r9 R9-1): a volume the manager still holds
+    /// (`held`: [`rk_volume_manager::VolumeManager::csi_holders`], e.g. a
+    /// stage whose unstage is pending or failing) that no other pod's entry
+    /// names keeps the retired entry's PV as a holderless reservation, so
+    /// only that PV may use its handle until the stage is unstaged and
+    /// cleaned up.
+    pub(crate) fn retire(&self, pod: &str, held: &BTreeMap<(String, String), BTreeSet<PodUid>>) {
+        let mut st = self.lock();
+        let GateState { entries, reserved } = &mut *st;
+        for ((_, driver, handle), entry) in Self::take(entries, pod) {
+            let key = (driver, handle);
+            let named = entries.keys().any(|(_, d, h)| *d == key.0 && *h == key.1);
+            if held.contains_key(&key) && !named {
+                reserved.entry(key).or_insert_with(|| Reservation {
+                    pv_name: Some(entry.pv_name),
+                    holders: BTreeSet::new(),
+                });
+            }
+        }
     }
 
     fn take(entries: &mut BTreeMap<EntryKey, GateEntry>, pod: &str) -> Registered {
@@ -997,11 +1066,33 @@ mod tests {
         // The same PV may serve a second pod; retiring pod-a frees the
         // handle for another PV.
         gate.register("pod-c", &[("data", &a)]).unwrap();
-        gate.retire("pod-a");
-        gate.retire("pod-c");
+        let none = BTreeMap::new();
+        gate.retire("pod-a", &none);
+        gate.retire("pod-c", &none);
         let prev = gate.register("pod-b", &[("data", &b)]).unwrap();
         assert!(prev.is_empty());
         gate.restore("pod-b", prev);
         assert!(gate.entry_for(&publish("pod-b"), "d", "h").is_none());
+    }
+
+    /// rc17 audit2 r9 R9-1: a pod retired while its stage is still held
+    /// leaves the stage reserved for its PV: another PV of the handle is
+    /// refused, the same PV is accepted, until the stage is gone.
+    #[tokio::test]
+    async fn a_retired_pod_leaves_its_held_stage_reserved_for_its_pv() {
+        let gate = Gate::new(None);
+        let a = volume("pv-a", "uid-a", "h");
+        let b = volume("pv-b", "uid-b", "h");
+        gate.register("pod-a", &[("data", &a)]).unwrap();
+        let mut held = BTreeMap::new();
+        held.insert(("d".to_owned(), "h".to_owned()), BTreeSet::new());
+        gate.retire("pod-a", &held);
+        gate.sync_reservations(&held);
+        let err = gate.register("pod-b", &[("data", &b)]).unwrap_err();
+        assert!(err.contains("persistentvolume pv-a"), "{err}");
+        let prev = gate.register("pod-c", &[("data", &a)]).unwrap();
+        gate.restore("pod-c", prev);
+        gate.sync_reservations(&BTreeMap::new());
+        gate.register("pod-b", &[("data", &b)]).unwrap();
     }
 }
