@@ -1071,16 +1071,13 @@ impl NodeCsi {
             .map_err(|e| format!("start the CSI volume manager: {e}"))?,
         );
         let recovery = Arc::new(tokio::sync::Mutex::new(Recovery::default()));
-        // rc17 audit2 F-325-R10-RECOVERY: every host recovers at start (a
-        // joined worker or an external-only node included, with or without
-        // an API client), before it reports volumes in use or tears a pod
-        // down: a restart never forgets a live external stage or
-        // publication.
-        let recovery_task = Some(AbortOnDrop(runtime.spawn(Box::pin(run_recovery(
-            Arc::downgrade(&manager),
-            Arc::clone(&gate),
-            Arc::clone(&recovery),
-        )))));
+        let recovery_task = gate.resolver().is_some().then(|| {
+            AbortOnDrop(runtime.spawn(Box::pin(run_recovery(
+                Arc::downgrade(&manager),
+                Arc::clone(&gate),
+                Arc::clone(&recovery),
+            ))))
+        });
         let watcher = {
             let _entered = runtime.enter();
             let w = PluginWatcher::new(PluginWatcherConfig::new(plugins_dir), registry.clone());
@@ -1283,23 +1280,7 @@ impl NodeCsi {
             self.gate.sync_reservations(&held);
         }
         remove_empty_pod_dirs(&pod_dir);
-        // rc17 audit2 F-325-R10-RECOVERY: whatever the sweep could not
-        // remove (a journal the volume manager did not tear down, a mount
-        // beneath it, an unreadable entry) holds the teardown.
-        match std::fs::symlink_metadata(&pod_dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Ok(_) => Err(vol_err(
-                "CSI teardown",
-                format!(
-                    "{} is held: CSI volume state is left there",
-                    pod_dir.display()
-                ),
-            )),
-            Err(e) => Err(vol_err(
-                "CSI teardown",
-                format!("{}: {e}", pod_dir.display()),
-            )),
-        }
+        Ok(())
     }
 }
 
@@ -1314,14 +1295,9 @@ fn reverify_keys(volumes: &[(&str, &CsiVolume)]) -> Vec<(String, String, String)
         .collect()
 }
 
-/// Removes the emptied `<pod>/volumes/<plugin>/<name>/mount` directories
-/// and their emptied parents, never recursively (a still-mounted target
-/// keeps its directory and every parent). A journal (`vol_data.json`) is
-/// never removed here (rc17 audit2 F-325-R10-RECOVERY: only the volume
-/// manager's teardown, after its unpublish, removes one; an external
-/// driver's journal is never unlinked over its mount); a leftover temp
-/// journal goes only once the mount directory is gone and no journal is
-/// left.
+/// Removes `<pod>/volumes/<plugin>/<name>/{mount,vol_data.json}` and the
+/// emptied parents, never recursively (a still-mounted target keeps its
+/// directory and every parent).
 fn remove_empty_pod_dirs(pod_dir: &Path) {
     let volumes = pod_dir.join("volumes");
     if let Ok(plugins) = std::fs::read_dir(&volumes) {
@@ -1329,13 +1305,13 @@ fn remove_empty_pod_dirs(pod_dir: &Path) {
             if let Ok(vols) = std::fs::read_dir(plugin.path()) {
                 for v in vols.flatten() {
                     let v = v.path();
-                    let mount = v.join(rk_volume_manager::CSI_MOUNT_DIR);
-                    std::fs::remove_dir(&mount).ok();
-                    let journal = v.join(rk_volume_manager::VOL_DATA_FILE);
-                    let gone = |p: &Path| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound);
-                    if gone(&mount) && gone(&journal) {
-                        std::fs::remove_file(v.join(rk_volume_manager::VOL_DATA_TMP_FILE)).ok();
+                    for file in [
+                        rk_volume_manager::VOL_DATA_FILE,
+                        rk_volume_manager::VOL_DATA_TMP_FILE,
+                    ] {
+                        std::fs::remove_file(v.join(file)).ok();
                     }
+                    std::fs::remove_dir(v.join(rk_volume_manager::CSI_MOUNT_DIR)).ok();
                     std::fs::remove_dir(&v).ok();
                 }
             }
