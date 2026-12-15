@@ -95,6 +95,7 @@ pub mod native;
 pub mod quiesce;
 pub mod scheduler;
 pub mod server;
+pub mod serverconfig;
 pub mod service;
 pub mod shadow;
 pub mod snapshot;

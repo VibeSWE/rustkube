@@ -253,40 +253,16 @@ case $VERSION in
   *) fatal "$SRC is not a rustkube binary (--version printed: $VERSION)" ;;
 esac
 
-# The default server configuration (written when there is none).
-default_config() {
-  cat <<'CONFIG_EOF'
-# RustKube server configuration: every key is a `rustkube server` flag
-# without the leading `--` (see `rustkube server --help`); a list repeats the
-# flag. Apply changes with `systemctl restart rustkube`.
-#
-# node-name: my-node
-# pod-cidr: 10.244.0.0/16
-# disable: [metrics-api]
-# insecure-registry:
-#   - 10.0.0.5:5000
-CONFIG_EOF
-}
-
-# Sets `enable-agent-join: true` in the configuration file $1.
-enable_join() {
-  if grep -Eq '^enable-agent-join:[[:space:]]*true[[:space:]]*$' "$1"; then
-    :
-  elif grep -Eq '^enable-agent-join:' "$1"; then
-    sed 's/^enable-agent-join:.*/enable-agent-join: true/' "$1" >"$1.new"
-    mv -f "$1.new" "$1"
-  else
-    printf '%s\n' '# Multi-node: rustkube agent workers (new ones also need bootstrap-token-file: PATH).' \
-      'enable-agent-join: true' >>"$1"
-  fi
-}
-
 # --- preflight -----------------------------------------------------------------
 # Every check `install-service` makes before it writes, run by the STAGED
 # binary (`--check`) against the configuration this run will leave, before
 # the binary, the uninstall wrapper or the configuration is replaced: a
 # refused install (e.g. a worker beside a voter outside the default layout)
-# changes nothing on this host.
+# changes nothing on this host. F-324 R9-7: this script never reads or
+# writes the server configuration: the binary reads $CONFIG (checked,
+# bounded, never through a symlink, FIFO or mount), applies
+# --enable-agent-join, validates those exact bytes and, in the install run
+# below, writes exactly them (the default configuration when absent).
 set -- install-service --bin "$BIN"
 if [ "$MODE" = agent ]; then
   set -- "$@" --agent --server "$JOIN" --ca-cert "$CA_CERT"
@@ -298,23 +274,13 @@ if [ "$MODE" = agent ]; then
     fatal "agent mode needs the bootstrap token in a 0600 --token-file PATH (a token listed in the server's \`bootstrap-token-file:\`): sudo install -d -m 0700 /etc/rustkube/agent; sudo sh -c 'umask 077; cat >/etc/rustkube/agent/join-token'; then pass --token-file /etc/rustkube/agent/join-token"
   fi
 fi
-[ "$NO_START" = 1 ] && set -- "$@" --no-start
 if [ "$MODE" = server ]; then
-  CHECK_CFG=$TMP/config.yaml
-  if [ -f "$CONFIG" ]; then
-    cat "$CONFIG" >"$CHECK_CFG"
-  else
-    default_config >"$CHECK_CFG"
-  fi
-  if [ "$ENABLE_JOIN" = 1 ]; then
-    enable_join "$CHECK_CFG"
-  fi
-  "$STAGED" "$@" --check --check-config "$CHECK_CFG" ||
-    fatal "refused before any change (nothing was installed or modified): see above"
-else
-  "$STAGED" "$@" --check ||
-    fatal "refused before any change (nothing was installed or modified): see above"
+  set -- "$@" --config "$CONFIG"
+  if [ "$ENABLE_JOIN" = 1 ]; then set -- "$@" --enable-agent-join; fi
 fi
+[ "$NO_START" = 1 ] && set -- "$@" --no-start
+"$STAGED" "$@" --check ||
+  fatal "refused before any change (nothing was installed or modified): see above"
 
 # The checks passed: from here on this host changes. The installed binary
 # is reused only when it is executable and holds the checked bytes (R5-7);
@@ -362,19 +328,9 @@ chmod 0755 "$BIN_DIR/.rustkube-uninstall.sh.new"
 mv -f "$BIN_DIR/.rustkube-uninstall.sh.new" "$BIN_DIR/rustkube-uninstall.sh"
 
 # --- configuration -------------------------------------------------------------
+# (server: written by install-service itself, from the bytes it checked)
 mkdir -p /etc/rustkube
 chmod 0755 /etc/rustkube
-if [ "$MODE" = server ]; then
-  if [ ! -f "$CONFIG" ]; then
-    info "writing $CONFIG"
-    default_config >"$CONFIG"
-    chmod 0644 "$CONFIG"
-  fi
-  if [ "$ENABLE_JOIN" = 1 ]; then
-    enable_join "$CONFIG"
-    info "agent join enabled in $CONFIG"
-  fi
-fi
 
 # --- service -------------------------------------------------------------------
 # A host with both roles: the role already here restarts too (S3).
@@ -465,7 +421,7 @@ echo "  kubeconfig: $KUBECONFIG_PATH"
 echo "  next: export KUBECONFIG=$KUBECONFIG_PATH && kubectl get nodes"
 command -v kubectl >/dev/null 2>&1 ||
   echo "  (kubectl is not installed: https://kubernetes.io/docs/tasks/tools/)"
-if grep -Eq '^enable-agent-join:[[:space:]]*true' "$CONFIG"; then
+if printf '%s\n' "$OUT" | grep -qx 'agent join: enabled'; then
   echo "  add a worker: put a token [a-z0-9]{6}.[a-z0-9]{16} in a 0600 file, add \`bootstrap-token-file: FILE\` to $CONFIG,"
   echo "    \`systemctl restart rustkube\`, then on the worker put the token in a 0600 file (never on a command line):"
   echo "    sudo install -d -m 0700 /etc/rustkube/agent; sudo sh -c 'umask 077; cat >/etc/rustkube/agent/join-token'"

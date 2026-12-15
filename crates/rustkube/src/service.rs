@@ -153,7 +153,7 @@ pub const USAGE: &str = "\
 usage: rustkube install-service [--agent --server URL --ca-cert PATH [--token-file PATH]
                                  [--node-name NAME] [--data-dir DIR]] [--bin PATH]
                                 [--unit-dir DIR] [--no-start] [--print | --check
-                                [--check-config PATH]]
+                                [--check-config PATH]] [--config PATH [--enable-agent-join]]
 
 Writes the systemd unit(s) for this binary, then enables and (re)starts them
 (run as root). Server mode (default) runs `rustkube server` with flags from
@@ -191,6 +191,10 @@ options:
                       then stop: change nothing (install.sh runs it first)
   --check-config PATH with --check: the server configuration as it will be (in
                       place of /etc/rustkube/config.yaml); it must parse
+  --config PATH       server: install /etc/rustkube/config.yaml (PATH) from its
+                      checked bytes (the default text when absent); install.sh
+                      passes it
+  --enable-agent-join with --config: set `enable-agent-join: true` in it
 
 A voter and a worker share one host only in the fixed default layout: no
 explicit path setting on either role (data, PKI, Raft TLS, run, runtime
@@ -563,6 +567,10 @@ struct Args {
     print: bool,
     check: bool,
     check_config: Option<PathBuf>,
+    /// F-324 R9-7: the server configuration file this install leaves.
+    config: Option<PathBuf>,
+    /// F-324 R9-7: with `config`, `enable-agent-join: true` set in it.
+    enable_agent_join: bool,
 }
 
 fn parse(args: &[String]) -> Result<Option<Args>, String> {
@@ -605,6 +613,8 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
             "--print" => a.print = true,
             "--check" => a.check = true,
             "--check-config" => a.check_config = Some(PathBuf::from(value()?)),
+            "--config" => a.config = Some(PathBuf::from(value()?)),
+            "--enable-agent-join" => a.enable_agent_join = true,
             other => return Err(format!("unexpected argument {other:?}")),
         }
     }
@@ -614,6 +624,22 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
     if a.check_config.is_some() && (!a.check || a.agent) {
         return Err("--check-config goes with --check, for the server role".to_owned());
     }
+    if a.enable_agent_join && a.config.is_none() {
+        return Err("--enable-agent-join goes with --config PATH".to_owned());
+    }
+    if let Some(c) = &a.config {
+        if a.agent || a.print || a.check_config.is_some() {
+            return Err(
+                "--config is for a server install (not with --agent, --print or --check-config)"
+                    .to_owned(),
+            );
+        }
+        if c != Path::new(CONFIG_FILE) {
+            return Err(format!(
+                "--config takes {CONFIG_FILE}, the file the server unit reads"
+            ));
+        }
+    }
     for (flag, p) in [
         ("--ca-cert", &a.ca_cert),
         ("--token-file", &a.token_file),
@@ -621,6 +647,7 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
         ("--bin", &a.bin),
         ("--unit-dir", &a.unit_dir),
         ("--check-config", &a.check_config),
+        ("--config", &a.config),
     ] {
         if let Some(p) = p {
             plain_word(flag, p)?;
@@ -673,20 +700,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         Err(msg) => return crate::usage(err, &msg, USAGE),
     };
     if a.print {
-        for (name, text) in &units {
-            if units.len() > 1 {
-                drop(writeln!(out, "# ==> {name} <=="));
-            }
-            drop(out.write_all(text.as_bytes()));
-        }
-        if let Mode::Agent(join) = &mode {
-            // No secret in it (tokenFile), so it may be shown.
-            if let Ok(kc) = bootstrap_kubeconfig(join) {
-                drop(writeln!(out, "# ==> {BOOTSTRAP_KUBECONFIG} <=="));
-                drop(out.write_all(kc.as_bytes()));
-            }
-        }
-        return 0;
+        return print_units(out, &mode, &units);
     }
     if !rustix::process::geteuid().is_root() {
         drop(writeln!(
@@ -705,28 +719,39 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         );
     }
     if let Err(msg) = type_exec_supported(systemd_version().as_deref()) {
-        drop(writeln!(err, "rustkube: {msg}"));
-        return EXIT_REFUSED;
+        return refuse(err, &msg);
     }
     // F-324 R9-2: one install-service or uninstall at a time, from the
     // first read of the host to the last write.
     let _lock = match crate::quiesce::lock() {
         Ok(l) => l,
-        Err(msg) => {
-            drop(writeln!(err, "rustkube: {msg}"));
-            return EXIT_REFUSED;
-        }
+        Err(msg) => return refuse(err, &msg),
+    };
+    // F-324 R9-7: the configuration this install leaves, read once through
+    // the checked reader and edited here (install.sh never reads it).
+    let config = match a.config.as_deref() {
+        None => None,
+        Some(p) => match crate::serverconfig::prepare(p, a.enable_agent_join) {
+            Ok(c) => Some(c),
+            Err(msg) => return refuse(err, &format!("{msg}: nothing was changed")),
+        },
     };
     let unit_dir = a
         .unit_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_UNIT_DIR));
-    let plan = match preflight(&a, &mode, &bin, &unit_dir, &units, &colocation::Host) {
+    let pre = preflight(
+        &a,
+        &mode,
+        &bin,
+        &unit_dir,
+        &units,
+        config.as_ref(),
+        &colocation::Host,
+    );
+    let plan = match pre {
         Ok(p) => p,
-        Err(Stop::Refused(msg)) => {
-            drop(writeln!(err, "rustkube: {msg}"));
-            return EXIT_REFUSED;
-        }
+        Err(Stop::Refused(msg)) => return refuse(err, &msg),
         Err(Stop::Failed(msg)) => return fail(err, &msg),
     };
     if a.check {
@@ -743,6 +768,11 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             "restarting {other} too: on a host with both roles each role runs from the files \
              this install checked, so the role already here restarts with them"
         ));
+    }
+    // R9-7: the exact bytes checked, before any unit is written (still
+    // under the host lock).
+    if let Some(Err(e)) = config.as_ref().map(crate::serverconfig::install) {
+        return fail(err, &e);
     }
     let rt = match install(&a, &unit_dir, &units, &plan, err, &colocation::Host) {
         Ok(rt) => rt,
@@ -765,7 +795,36 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             kubeconfig: plan.kubeconfig.clone(),
         },
     );
+    if let Some(join) = plan.agent_join {
+        // install.sh reads this line (it never reads the configuration).
+        let state = if join { "enabled" } else { "disabled" };
+        drop(writeln!(out, "agent join: {state}"));
+    }
     0
+}
+
+/// `--print`: the unit(s), and an agent's bootstrap kubeconfig.
+fn print_units(out: &mut dyn Write, mode: &Mode, units: &[(&'static str, String)]) -> u8 {
+    for (name, text) in units {
+        if units.len() > 1 {
+            drop(writeln!(out, "# ==> {name} <=="));
+        }
+        drop(out.write_all(text.as_bytes()));
+    }
+    if let Mode::Agent(join) = mode {
+        // No secret in it (tokenFile), so it may be shown.
+        if let Ok(kc) = bootstrap_kubeconfig(join) {
+            drop(writeln!(out, "# ==> {BOOTSTRAP_KUBECONFIG} <=="));
+            drop(out.write_all(kc.as_bytes()));
+        }
+    }
+    0
+}
+
+/// Reports a refusal ([`EXIT_REFUSED`]).
+fn refuse(err: &mut dyn Write, msg: &str) -> u8 {
+    drop(writeln!(err, "rustkube: {msg}"));
+    EXIT_REFUSED
 }
 
 /// Why [`preflight`] stopped an install.
@@ -799,6 +858,9 @@ struct Plan {
     /// F-324 R8-3: the server's kubeconfig, from its checked configuration
     /// (`None`: an agent install).
     kubeconfig: Option<PathBuf>,
+    /// F-324 R9-7: whether the checked server configuration enables agent
+    /// join (`None`: an agent install).
+    agent_join: Option<bool>,
 }
 
 /// Every check of an install, before anything is written (and all that
@@ -813,6 +875,7 @@ fn preflight(
     bin: &Path,
     unit_dir: &Path,
     units: &[(&'static str, String)],
+    config: Option<&crate::serverconfig::Prepared>,
     probe: &dyn colocation::Probe,
 ) -> Result<Plan, Stop> {
     // With --check the binary is the staged one: --bin names where it
@@ -823,12 +886,20 @@ fn preflight(
     let roles = hostroles::query_units()
         .and_then(|u| hostroles::discover(u, &hostroles::read_file))
         .map_err(Stop::Refused)?;
+    // R9-7: an install's own configuration (`--config`) is the stand-in,
+    // as checked and edited, and never read again.
+    let own = match (mode, config) {
+        (Mode::Server, Some(c)) => Some(
+            own_server_input(units, &hostroles::read_file, None, Some(c)).map_err(Stop::Refused)?,
+        ),
+        _ => None,
+    };
     let inputs = Inputs {
         unit_dir,
         bin,
-        check_config: a.check_config.as_deref(),
+        check_config: config.map_or(a.check_config.as_deref(), |c| Some(c.path.as_path())),
         no_start: a.no_start,
-        server: None,
+        server: own.as_ref(),
     };
     checks(mode, units, roles, &hostroles::read_file, probe, &inputs)
 }
@@ -849,15 +920,22 @@ fn checks(
     // (the --check-config stand-in in place of the default) are read once
     // through the checked reader and parsed from those bytes, alone or
     // beside a worker; check_host and the summary reuse them.
-    let own = match mode {
-        Mode::Server => {
-            Some(own_server_input(units, read, inputs.check_config).map_err(Stop::Refused)?)
+    let own = match (mode, inputs.server) {
+        (Mode::Server, Some(i)) => Some(i.clone()),
+        (Mode::Server, None) => {
+            Some(own_server_input(units, read, inputs.check_config, None).map_err(Stop::Refused)?)
         }
-        Mode::Agent(_) => None,
+        (Mode::Agent(_), _) => None,
     };
-    let kubeconfig = match &own {
-        Some(i) => Some(server_kubeconfig(&i.command().map_err(Stop::Refused)?)),
-        None => None,
+    let (kubeconfig, agent_join) = match &own {
+        Some(i) => {
+            let cmd = i.command().map_err(Stop::Refused)?;
+            (
+                Some(server_kubeconfig(&cmd)),
+                Some(agent_join_enabled(&cmd)),
+            )
+        }
+        None => (None, None),
     };
     let inputs = &Inputs {
         server: own.as_ref(),
@@ -901,42 +979,101 @@ fn checks(
         rt_expected,
         peers,
         kubeconfig,
+        agent_join,
     })
 }
 
 /// F-324 R8-3: the [`hostroles::ServerInput`] of the server unit this
 /// install writes (`units`): its environment files read with `read`, its
-/// configuration through [`hostroles::read_config`] once, with
-/// `check_config` (install.sh's `--check-config`) standing in for the
-/// default file unless the environment or the unit names another one.
+/// configuration once through the checked reader. R9-7 / R9-8: a file
+/// this install was given, `config` (`--config`, read and edited by
+/// [`crate::serverconfig::prepare`]) or `check_config` (`--check-config`,
+/// read here through [`hostroles::read_config`]), is ALWAYS parsed on its
+/// own; it stands in for [`CONFIG_FILE`] when the server reads that file;
+/// when the unit or its environment names another one, that file is
+/// read and parsed too and is the result (`--enable-agent-join` is then
+/// refused: the edit would not reach the server). A configuration the
+/// server would read that cannot be determined refuses the check.
 ///
 /// # Errors
 /// No server unit rendered, or an input that is absent (when named),
-/// unsafe or unreadable.
+/// unsafe, unreadable or does not parse.
 fn own_server_input(
     units: &[(&'static str, String)],
     read: &dyn Fn(&Path) -> std::io::Result<String>,
     check_config: Option<&Path>,
+    config: Option<&crate::serverconfig::Prepared>,
 ) -> Result<hostroles::ServerInput, String> {
     let settings = units
         .iter()
         .find(|(n, _)| *n == SERVER_UNIT)
         .map(|(_, t)| hostroles::unit_settings(core::slice::from_ref(t)))
         .ok_or_else(|| format!("no {SERVER_UNIT} rendered"))?;
-    let env = hostroles::unit_env(&settings, read)?;
+    let given = match (config, check_config) {
+        (Some(c), _) => Some(("--config", c.path.clone(), c.text.clone(), c.enable_join)),
+        (None, Some(c)) => {
+            let (p, t) = hostroles::read_config(&[format!("--config={}", c.display())], None)
+                .map_err(|e| format!("--check-config {e}"))?
+                .ok_or_else(|| format!("--check-config {}: does not exist", c.display()))?;
+            Some(("--check-config", p, t, false))
+        }
+        (None, None) => None,
+    };
+    let flag = given.as_ref().map(|g| g.0);
+    let undetermined = |e: String| match flag {
+        Some(f) => format!(
+            "{f}: the configuration the server would read cannot be determined ({e}): refused"
+        ),
+        None => e,
+    };
+    let env = hostroles::unit_env(&settings, read).map_err(undetermined)?;
     let named = env.get("RUSTKUBE_CONFIG").filter(|c| !c.is_empty());
     let exec = settings.exec_start.as_deref().unwrap_or_default();
-    let args = hostroles::exec_args(exec, "server", &env)?;
+    let args = hostroles::exec_args(exec, "server", &env).map_err(undetermined)?;
     let flagged = args
         .iter()
         .any(|a| a == "--config" || a.starts_with("--config="));
-    match check_config {
-        Some(c) if !flagged && named.is_none_or(|n| Path::new(n) == Path::new(CONFIG_FILE)) => {
-            let config = hostroles::read_config(&[format!("--config={}", c.display())], None)
-                .map_err(|e| format!("--check-config {e}"))?;
-            Ok(hostroles::ServerInput { args, config })
-        }
-        _ => hostroles::server_input(&settings, &env),
+    let Some((flag, path, text, edits)) = given else {
+        return hostroles::server_input(&settings, &env);
+    };
+    let supplied = hostroles::ServerInput {
+        args: Vec::new(),
+        config: Some((path.clone(), text)),
+    };
+    supplied.command().map_err(|e| format!("{flag} {e}"))?;
+    if !flagged && named.is_none_or(|n| Path::new(n) == Path::new(CONFIG_FILE)) {
+        return Ok(hostroles::ServerInput {
+            args,
+            config: supplied.config,
+        });
+    }
+    let other = match named {
+        Some(n) if !flagged => format!("RUSTKUBE_CONFIG={n}"),
+        _ => "the --config in its unit".to_owned(),
+    };
+    if edits {
+        return Err(format!(
+            "--enable-agent-join: the server reads another configuration ({other}), not {}: \
+             set `enable-agent-join: true` there, then rerun without --enable-agent-join; \
+             nothing was changed",
+            path.display()
+        ));
+    }
+    let effective = hostroles::server_input(&settings, &env)
+        .map_err(|e| format!("{flag} {}: the server reads {other}: {e}", path.display()))?;
+    effective
+        .command()
+        .map_err(|e| format!("{flag} {}: the server reads {other}: {e}", path.display()))?;
+    Ok(effective)
+}
+
+/// Whether a parsed server command accepts agents (`enable-agent-join`
+/// or a bootstrap token).
+fn agent_join_enabled(cmd: &rustkube_server_single::cli::Command) -> bool {
+    use rustkube_server_single::cli::Command as Cli;
+    match cmd {
+        Cli::RunSingleNode(cfg) => cfg.agent_join.is_some(),
+        _ => false,
     }
 }
 
@@ -1525,7 +1662,7 @@ fn check_host(
     let own_input = match (mode, inputs.server) {
         (_, Some(i)) => Some(i),
         (Mode::Server, None) => {
-            own = own_server_input(units, host.read, inputs.check_config)?;
+            own = own_server_input(units, host.read, inputs.check_config, None)?;
             own.command()?;
             Some(&own)
         }
@@ -2633,6 +2770,7 @@ mod tests {
 
     use super::*;
 
+    mod r10;
     mod r9;
 
     fn server_unit(detach_adopt: bool) -> String {
@@ -4384,6 +4522,7 @@ mod tests {
             rt_expected: Some(exact.clone()),
             peers: Vec::new(),
             kubeconfig: None,
+            agent_join: None,
         };
         let names = [AGENT_RT_UNIT, AGENT_UNIT];
         let run = |plan: &Plan, live: &[String]| {
