@@ -615,18 +615,29 @@ pub fn expand_outcome(
 /// The `rk-volume-manager` spec of a kubelet [`CsiVolume`].
 #[must_use]
 pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
-    VolumeSpec::Csi(CsiVolumeSpec {
+    VolumeSpec::Csi(Box::new(CsiVolumeSpec {
         driver: v.driver.clone(),
         volume_handle: v.volume_handle.clone(),
-        pv_name: Some(v.pv_name.clone()),
+        pv_name: (!v.pv_name.is_empty()).then(|| v.pv_name.clone()),
         read_only: v.read_only,
         fs_type: v.fs_type.clone(),
         mount_flags: v.mount_options.clone(),
-        access_mode: Some(access_mode(&v.access_modes, v.read_only)),
+        // Upstream inline ephemeral CSI volumes always request
+        // `SINGLE_NODE_WRITER` capability and carry `readonly` separately.
+        access_mode: Some(if v.ephemeral {
+            AccessModeKind::SingleNodeWriter
+        } else {
+            access_mode(&v.access_modes, v.read_only)
+        }),
         volume_attributes: v.volume_attributes.clone(),
+        publish_attributes: v.publish_attributes.clone(),
         publish_context: v.publish_context.clone(),
+        publish_secrets: v.publish_secrets.clone(),
+        ephemeral: v.ephemeral,
+        requires_republish: v.requires_republish,
+        republish_generation: v.republish_generation,
         ..CsiVolumeSpec::default()
-    })
+    }))
 }
 
 impl NodeCsi {
@@ -914,11 +925,12 @@ impl CsiVolumeHost for NodeCsi {
                     .wait_for_pod_volumes_mounted(&uid, self.timeout),
             )
             .map_err(|e| vol_err("mount CSI volumes", e))?;
+        let mut paths = self.manager.pod_volume_paths(&uid);
         volumes
             .iter()
             .map(|(name, _)| {
-                self.manager
-                    .pod_volume_path(&uid, name)
+                paths
+                    .remove(*name)
                     .map(|p| ((*name).to_owned(), p))
                     .ok_or_else(|| vol_err("CSI volume", format!("{name:?} has no published path")))
             })

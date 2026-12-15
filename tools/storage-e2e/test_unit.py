@@ -112,7 +112,7 @@ class TestdriverTest(unittest.TestCase):
     def test_capabilities_match_the_driver_source(self):
         caps = self.rk["caps"]
         ctl = read("crates", "rk-csi-local", "src", "controller.rs")
-        prov = read("crates", "rustkube-server-single", "src", "csi_provisioner.rs")
+        prov = read("crates", "rustkube-server-single", "src", "csi_provisioner.rs").partition("#[cfg(test)]")[0]
         get_caps = ctl[ctl.index("pub fn controller_get_capabilities"):][:900]
         self.assertTrue(caps["controllerExpansion"])
         self.assertIn("ControllerRpcType::ExpandVolume", get_caps)
@@ -120,9 +120,13 @@ class TestdriverTest(unittest.TestCase):
         self.assertIn("ControllerRpcType::SingleNodeMultiWriter", get_caps)
         self.assertFalse(caps["block"])
         self.assertIn("raw block volumes are not supported by local.csi.rustkube.io", ctl)
-        # snapshot + clone exist in the driver, but the in-process provisioner refuses data sources.
-        self.assertFalse(caps["snapshotDataSource"] or caps["pvcDataSource"])
-        self.assertIn("does not support dynamic provisioning from dataSource or dataSourceRef", prov)
+        # Only PVC sources are resolved by the in-process provisioner.
+        self.assertTrue(caps["pvcDataSource"])
+        self.assertIn("ControllerRpcType::CloneVolume", get_caps)
+        self.assertIn("VolumeContentSource::volume(", prov)
+        self.assertIn('kind != "PersistentVolumeClaim"', prov)
+        self.assertFalse(caps["snapshotDataSource"])
+        self.assertNotIn("VolumeContentSource::snapshot(", prov)
         csidriver = prov[prov.index("spec: CSIDriverSpec {"):][:400]
         self.assertFalse(caps["capacity"])
         self.assertIn("storage_capacity: Some(false)", csidriver)

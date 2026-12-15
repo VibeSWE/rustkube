@@ -597,7 +597,11 @@ impl MockCsiDriver {
             Holds(String),
             Applied,
         }
-        let needs_stage = self.has_cap(NodeRpcType::StageUnstageVolume);
+        let ephemeral = req
+            .volume_context
+            .get("csi.storage.k8s.io/ephemeral")
+            .is_some_and(|v| v == "true");
+        let needs_stage = self.has_cap(NodeRpcType::StageUnstageVolume) && !ephemeral;
         let verdict = {
             let mut st = self.lock();
             if needs_stage && st.staged.get(&req.volume_id) != Some(&req.staging_target_path) {
