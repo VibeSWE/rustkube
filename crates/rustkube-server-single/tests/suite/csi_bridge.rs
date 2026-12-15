@@ -5223,24 +5223,20 @@ async fn csi_bridge_r16_01_legacy_global_conserves_pod_uid_across_two_cold_resta
     assert_eq!(g_after.state, rk_volume_manager::JournalState::TearingDown);
     assert_eq!(g_after.pv_uid, orig_uid);
 
-    // Clearing unstage faults after pod z departs releases the held stage so a
-    // fresh pod on the recreated PV can mount cleanly.
-    depart(&b, &["r16-cold-z"]).await;
+    // Clearing unstage faults while pod z (recreated PV uid-2) stays assigned
+    // to the node must still unstage the old uid-1 held stage and let pod z mount.
     mock.clear_faults();
-    eventually("held stage released", || async {
-        (!in_use(&host2, REC, "h-r16-cold")).then_some(())
-    })
+    eventually(
+        "held stage released while recreated pod z is assigned",
+        || async { (!in_use(&host2, REC, "h-r16-cold")).then_some(()) },
+    )
     .await;
-    let w = b
-        .create_pod(pod("r16-cold-w", NODE, "r16-cold-b", false))
-        .await;
-    let fresh = b.planned_csi(&w).await;
-    Bridge::publish_direct(&host2, &w.metadata.uid, &fresh)
+    Bridge::publish_direct(&host2, &z.metadata.uid, &recreated)
         .await
         .unwrap();
     assert_eq!(called(mock, "NodePublishVolume", "h-r16-cold"), 2);
-    depart(&b, &["r16-cold-w"]).await;
-    Bridge::unpublish_direct(&host2, &w.metadata.uid).await;
+    depart(&b, &["r16-cold-z"]).await;
+    Bridge::unpublish_direct(&host2, &z.metadata.uid).await;
     host2.shutdown();
     b.stop().await;
 }
