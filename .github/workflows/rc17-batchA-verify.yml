@@ -73,6 +73,16 @@ jobs:
       - name: Archive the top head's test binaries
         run: |
           if [ "${{ matrix.part }}" = apiserver ]; then
+            # The rk-apiserver suite build has outgrown the runner's 16 GB and lost
+            # the runner (no logs) twice. Cap the build's RAM in its own cgroup
+            # (not ulimit -v): past 12 GB it swaps inside the cgroup while the
+            # runner agent keeps its memory; MEM lines log the pressure.
+            [ -e /sys/fs/cgroup/cgroup.subtree_control ] && grep -qw memory /sys/fs/cgroup/cgroup.subtree_control               || echo +memory | sudo tee /sys/fs/cgroup/cgroup.subtree_control
+            sudo mkdir -p /sys/fs/cgroup/rkbuild
+            echo 12G | sudo tee /sys/fs/cgroup/rkbuild/memory.max
+            echo $$ | sudo tee /sys/fs/cgroup/rkbuild/cgroup.procs
+            cat /proc/self/cgroup
+            ( while sleep 60; do echo "MEM $(date -u +%T) cur=$(cat /sys/fs/cgroup/rkbuild/memory.current) peak=$(cat /sys/fs/cgroup/rkbuild/memory.peak 2>/dev/null) swap=$(cat /sys/fs/cgroup/rkbuild/memory.swap.current)"; done ) &
             # Suite build peaks near the runner's memory: one job at a time.
             cargo nextest archive --locked -p rk-apiserver --build-jobs 1 --archive-file archive.tar.zst
           else
