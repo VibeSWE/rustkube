@@ -8025,4 +8025,350 @@ mod recovery_tests {
         assert_eq!(v1.stage_pv_uid, "uid-1");
         assert!(v1.stage_pv_uid_durable);
     }
+
+    #[derive(Clone, Default)]
+    struct StageStubBackend {
+        stages: Arc<std::sync::atomic::AtomicUsize>,
+        fail_publish: bool,
+        pause_first_stage: Option<(Arc<std::sync::atomic::AtomicBool>, Arc<Notify>, Arc<Notify>)>,
+    }
+    impl VolumeBackend for StageStubBackend {
+        async fn node_capabilities(
+            &self,
+            _: &str,
+        ) -> std::result::Result<NodeCapabilities, rk_csi_node::Status> {
+            Ok(NodeCapabilities::STAGE_UNSTAGE_VOLUME)
+        }
+        async fn node_stage_volume(
+            &self,
+            _: &str,
+            _: NodeStageVolumeRequest,
+        ) -> std::result::Result<(), rk_csi_node::Status> {
+            if let Some((first, started, resume)) = &self.pause_first_stage {
+                if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    started.notify_one();
+                    resume.notified().await;
+                }
+            }
+            self.stages
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn node_unstage_volume(
+            &self,
+            _: &str,
+            _: NodeUnstageVolumeRequest,
+        ) -> std::result::Result<(), rk_csi_node::Status> {
+            Ok(())
+        }
+        async fn node_publish_volume(
+            &self,
+            _: &str,
+            _: NodePublishVolumeRequest,
+        ) -> std::result::Result<(), rk_csi_node::Status> {
+            if self.fail_publish {
+                return Err(rk_csi_node::Status::new(
+                    rk_csi_node::Code::Unavailable,
+                    "publish held",
+                ));
+            }
+            Ok(())
+        }
+        async fn node_unpublish_volume(
+            &self,
+            _: &str,
+            _: NodeUnpublishVolumeRequest,
+        ) -> std::result::Result<(), rk_csi_node::Status> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r16_18_absent_stage_conflict_begin_does_not_seed_identity() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let backend = StageStubBackend::default();
+        let mgr = VolumeManager::new(
+            VolumeManagerConfig::new(tmp.path(), "node"),
+            backend.clone(),
+            Arc::new(StubMounts),
+        )
+        .unwrap();
+        let old = PodUid::new("old").unwrap();
+        let pdir = mgr.paths().pod_volume_dir(&old, VolumePlugin::Csi, "pv-h1");
+        std::fs::create_dir_all(&pdir).unwrap();
+        VolData {
+            driver_name: "d".into(),
+            volume_handle: "h1".into(),
+            pod_uid: old.as_str().into(),
+            spec_vol_id: "pv-h1".into(),
+            pv_name: "pv-h1".into(),
+            pv_uid: "uid-1".into(),
+            pending_pv_uid: "uid-1".into(),
+            staging_path: mgr
+                .paths()
+                .csi_staging_path("d", "h1")
+                .to_string_lossy()
+                .into_owned(),
+            state: JournalState::Complete,
+            ..VolData::default()
+        }
+        .store(&pdir)
+        .unwrap();
+        mgr.reconstruct().await.unwrap();
+        let key = UniqueVolumeName::csi("d", "h1");
+        let gdir = mgr.paths().csi_global_dir("d", "h1");
+        let new_pod = PodVolumes::new(PodUid::new("new").unwrap(), "new", "default")
+            .with_volume("v", test_csi_spec("h1", "pv-h1", "uid-1"));
+        mgr.add_pod(&new_pod).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if mgr.volume_status(&key).is_some_and(|s| {
+                s.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("conflicting stage PV UID"))
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "expected conflict refusal");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(backend.stages.load(std::sync::atomic::Ordering::SeqCst), 0);
+        {
+            let st = mgr.shared.lock();
+            let v = st.asw.volume(&key).unwrap();
+            assert!(
+                v.stage_pv.is_empty(),
+                "begin(Op::Stage) seeded stage_pv on conflict: {:?}",
+                v.stage_pv
+            );
+            assert!(
+                v.stage_pv_uid.is_empty(),
+                "begin(Op::Stage) seeded stage_pv_uid on conflict: {:?}",
+                v.stage_pv_uid
+            );
+            assert!(v.stage_uid_conflict);
+            assert!(VolData::load(&gdir).unwrap().is_none());
+        }
+
+        // Arm 2: clean absent reconstructed stage seeds in begin(Op::Stage), then a
+        // pre-dispatch refusal rolls back spec-seeded stage_pv/stage_pv_uid cleanly.
+        let k2 = UniqueVolumeName::csi("d", "h2");
+        let spec2 = test_csi_spec("h2", "pv-h2", "uid-2")
+            .as_csi()
+            .expect("csi spec")
+            .clone();
+        let op2 = Op::Stage {
+            spec: spec2.clone(),
+            consumers: vec![PodUid::new("p2").unwrap()],
+            mount_group: None,
+            verify: false,
+        };
+        let mut st = mgr.shared.lock();
+        let v2 = st
+            .asw
+            .entry(&k2, VolumePlugin::Csi, Some(csi_identity(&spec2)));
+        v2.reconstructed = true;
+        v2.stage_dispatched = false;
+        v2.global = GlobalMountState::NotStaged;
+        begin(&mut st, &k2, &op2);
+        assert_eq!(st.asw.volume(&k2).unwrap().stage_pv, "pv-h2");
+        assert_eq!(st.asw.volume(&k2).unwrap().stage_pv_uid, "uid-2");
+        complete(
+            &mut st,
+            &k2,
+            &op2,
+            &Err(Error::new(ErrorKind::NotPublished, "pre-dispatch").before_dispatch()),
+        );
+        let v2 = st.asw.volume(&k2).unwrap();
+        assert!(v2.stage_pv.is_empty());
+        assert!(v2.stage_pv_uid.is_empty());
+        assert!(!v2.stage_pv_uid_durable);
+        assert!(!v2.stage_uid_conflict);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r16_20_preexisting_pending_preserves_established_uid_across_hold_restage() {
+        // Preexisting Pending global with established rkPvUID="uid-1", ever_completed=false
+        // + unrelated unreadable hold: restage MUST preserve established rkPvUID on disk
+        // and keep ASW stage_pv_uid_durable=true in sync.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let backend = StageStubBackend {
+            fail_publish: true,
+            ..StageStubBackend::default()
+        };
+        let mgr = VolumeManager::new(
+            VolumeManagerConfig::new(tmp.path(), "node"),
+            backend.clone(),
+            Arc::new(StubMounts),
+        )
+        .unwrap();
+        let g1 = mgr.paths().csi_global_dir("d", "h1");
+        std::fs::create_dir_all(g1.join(crate::paths::CSI_GLOBAL_MOUNT_DIR)).unwrap();
+        VolData {
+            driver_name: "d".into(),
+            volume_handle: "h1".into(),
+            pv_name: "pv-h1".into(),
+            pv_uid: "uid-1".into(),
+            state: JournalState::Pending,
+            ever_completed: false,
+            ..VolData::default()
+        }
+        .store(&g1)
+        .unwrap();
+        let pu_dir =
+            mgr.paths()
+                .pod_volume_dir(&PodUid::new("pu").unwrap(), VolumePlugin::Csi, "pv-u");
+        std::fs::create_dir_all(pu_dir.join("vol_data.json")).unwrap();
+        assert!(!mgr.reconstruct().await.unwrap().unreadable_dirs.is_empty());
+        let k1 = UniqueVolumeName::csi("d", "h1");
+        {
+            let st = mgr.shared.lock();
+            let v = st.asw.volume(&k1).unwrap();
+            assert_eq!(v.stage_pv_uid, "uid-1");
+            assert!(v.stage_pv_uid_durable);
+        }
+        mgr.add_pod(
+            &PodVolumes::new(PodUid::new("p1").unwrap(), "p1", "default")
+                .with_volume("v", test_csi_spec("h1", "pv-h1", "uid-1")),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if backend.stages.load(std::sync::atomic::Ordering::SeqCst) > 0
+                && VolData::load(&g1)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|j| j.state == JournalState::Complete)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "preexisting Pending restage timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let g1_now = VolData::load(&g1).unwrap().unwrap();
+        assert_eq!(
+            g1_now.pv_uid, "uid-1",
+            "preexisting established Pending global lost rkPvUID on restage: {g1_now:?}"
+        );
+        assert!(g1_now.pending_pv_uid.is_empty());
+        let st = mgr.shared.lock();
+        let v = st.asw.volume(&k1).unwrap();
+        assert_eq!(v.stage_pv_uid, "uid-1");
+        assert!(v.stage_pv_uid_durable);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r16_20_absent_stage_rebuild_hold_syncs_asw_and_prepare_none() {
+        // 1) Absent-stage rebuild + concurrent hold during NodeStageVolume: disk demotes
+        // to rkPendingPvUID="uid-2" AND ASW stage_pv_uid_durable stays false in sync.
+        let tmp2 = tempfile::tempdir().expect("tmp2");
+        let started = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let backend2 = StageStubBackend {
+            fail_publish: true,
+            pause_first_stage: Some((
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                Arc::clone(&started),
+                Arc::clone(&resume),
+            )),
+            ..StageStubBackend::default()
+        };
+        let mgr2 = VolumeManager::new(
+            VolumeManagerConfig::new(tmp2.path(), "node"),
+            backend2.clone(),
+            Arc::new(StubMounts),
+        )
+        .unwrap();
+        let p2 = PodUid::new("keep").unwrap();
+        let p2_dir = mgr2.paths().pod_volume_dir(&p2, VolumePlugin::Csi, "pv-h2");
+        std::fs::create_dir_all(&p2_dir).unwrap();
+        VolData {
+            driver_name: "d".into(),
+            volume_handle: "h2".into(),
+            pod_uid: p2.as_str().into(),
+            spec_vol_id: "pv-h2".into(),
+            pv_name: "pv-h2".into(),
+            pv_uid: "uid-2".into(),
+            staging_path: mgr2
+                .paths()
+                .csi_staging_path("d", "h2")
+                .to_string_lossy()
+                .into_owned(),
+            state: JournalState::Complete,
+            ..VolData::default()
+        }
+        .store(&p2_dir)
+        .unwrap();
+        mgr2.reconstruct().await.unwrap();
+        mgr2.add_pod(
+            &PodVolumes::new(p2.clone(), "keep", "default")
+                .with_volume("v", test_csi_spec("h2", "pv-h2", "uid-2")),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("absent-stage NodeStageVolume started");
+        let pu2 =
+            mgr2.paths()
+                .pod_volume_dir(&PodUid::new("pu2").unwrap(), VolumePlugin::Csi, "pv-u2");
+        std::fs::create_dir_all(pu2.join("vol_data.json")).unwrap();
+        assert!(!mgr2.reconstruct().await.unwrap().unreadable_dirs.is_empty());
+        resume.notify_one();
+        let g2 = mgr2.paths().csi_global_dir("d", "h2");
+        let k2 = UniqueVolumeName::csi("d", "h2");
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        loop {
+            if mgr2
+                .shared
+                .lock()
+                .asw
+                .volume(&k2)
+                .is_some_and(|v| v.global == GlobalMountState::Staged)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline2, "absent-stage rebuild timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let g2_now = VolData::load(&g2).unwrap().unwrap();
+        assert!(g2_now.pv_uid.is_empty(), "{g2_now:?}");
+        assert_eq!(g2_now.pending_pv_uid, "uid-2");
+        {
+            let st = mgr2.shared.lock();
+            let v = st.asw.volume(&k2).unwrap();
+            assert_eq!(v.stage_pv_uid, "uid-2");
+            assert!(
+                !v.stage_pv_uid_durable,
+                "ASW stage_pv_uid_durable desynced from provisional disk record"
+            );
+        }
+
+        // 3) Direct check of fsops::prepare_stage None branch with allow_uid_promote=false.
+        let g3 = mgr2.paths().csi_global_dir("d", "h3");
+        let j3 = VolData {
+            driver_name: "d".into(),
+            volume_handle: "h3".into(),
+            pv_name: "pv-h3".into(),
+            pv_uid: "uid-3".into(),
+            state: JournalState::Pending,
+            ..VolData::default()
+        };
+        fsops::prepare_stage(
+            &mgr2.shared.root,
+            &mgr2.shared.paths,
+            &mgr2.shared.durable,
+            &j3,
+            None,
+            false,
+            || {},
+        )
+        .unwrap();
+        let g3_now = VolData::load(&g3).unwrap().unwrap();
+        assert_eq!(g3_now.state, JournalState::Pending);
+        assert!(g3_now.pv_uid.is_empty());
+        assert_eq!(g3_now.pending_pv_uid, "uid-3");
+    }
 }
