@@ -551,8 +551,8 @@ pub const MESSAGE_UNKNOWN_WAS_RUNNING: &str =
     "The container could not be located when the pod was terminated";
 
 /// The previous API status of one container (upstream `oldStatuses`, from
-/// `pod.status`) and whether the pod is being deleted, consulted only for a
-/// container the runtime does not list at all.
+/// `pod.status`) for a missing container, and whether deletion precludes
+/// a pending restart.
 #[derive(Clone, Copy)]
 struct Previous<'a> {
     old: Option<&'a v1::ContainerStatus>,
@@ -732,7 +732,14 @@ fn container_status_inner(
                         .current_carried
                         .clone()
                         .unwrap_or_else(|| terminated(c, &v.current_message));
-                    if let Some((r, m)) = &v.waiting {
+                    // F340-R6-6: a cached setup error must not hide a
+                    // final exit. Only an outstanding restart can move an
+                    // app's termination into lastState.
+                    let waiting = v
+                        .waiting
+                        .as_ref()
+                        .filter(|_| !prev.deleting && (is_init || v.restart_pending));
+                    if let Some((r, m)) = waiting {
                         // Restart pending (back-off): Waiting + lastState = this exit.
                         st.state = waiting_state(r, m);
                         st.last_state = v1::ContainerState {
@@ -2447,6 +2454,30 @@ mod tests {
         };
         assert_eq!(text(&s1).as_deref(), Some("1024"));
         assert_eq!(text(&s2).as_deref(), Some("1Ki"));
+    }
+
+    #[test]
+    fn f340_r6_6_only_pending_restarts_overlay_an_exit() {
+        let mut v = ContainerView {
+            spec: ctr("a"),
+            current: Some(info(ContainerRunState::Exited, Some(0))),
+            waiting: Some(("ErrImagePull".to_owned(), String::new())),
+            ..ContainerView::default()
+        };
+        for (pending, deleting) in [(false, false), (true, false), (true, true)] {
+            v.restart_pending = pending;
+            let s = container_status(
+                &v,
+                "ContainerCreating",
+                Previous {
+                    old: None,
+                    deleting,
+                },
+            );
+            assert_eq!(s.state.waiting.is_some(), pending && !deleting);
+            assert_eq!(s.state.terminated.is_some(), !pending || deleting);
+            assert_eq!(s.last_state.terminated.is_some(), pending && !deleting);
+        }
     }
 
     #[test]

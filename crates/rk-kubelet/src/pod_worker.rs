@@ -306,7 +306,7 @@ enum StartSeen {
     /// It ran and exited, or may have (`rustkube-rt` synthesizes exit 128
     /// once a launcher ran, whatever exit 128 alone would suggest): its
     /// record is kept and the restart policy decides.
-    Exited(Box<ContainerInfo>),
+    Exited,
     /// Listing failed, state unknown, or no record: nothing is removed.
     Inconclusive,
 }
@@ -6860,9 +6860,7 @@ impl<E: KubeletEnv> Worker<E> {
             &format!("Started container {}", c.name),
         )
         .await;
-        self.st.waiting.remove(&c.name);
-        self.st.container_retry.remove(&c.name);
-        self.st.not_ready_attempts = 0;
+        self.clear_start_error(&c.name);
         if self.aborted() {
             // Termination stops it; `postStart` never runs for a deleted pod.
             return Ok(false);
@@ -6932,9 +6930,10 @@ impl<E: KubeletEnv> Worker<E> {
                     self.journal_rollback(&c.name, before);
                 }
             }
-            StartSeen::Exited(x) => {
-                self.journal_merge(core::slice::from_ref(&*x));
-                let _retried = self.persist_journal().is_err();
+            StartSeen::Exited => {
+                // observe_start already made this exit durable.
+                self.st.unconfirmed_starts.remove(&cfg.id);
+                self.clear_start_error(&c.name);
                 return None;
             }
             StartSeen::Running | StartSeen::Inconclusive => {}
@@ -6966,9 +6965,17 @@ impl<E: KubeletEnv> Worker<E> {
         match list.into_iter().find(|x| x.id == id) {
             Some(x) if x.is_running() => StartSeen::Running,
             Some(x) if x.state == ContainerRunState::Created => StartSeen::Created(Box::new(x)),
-            Some(x) if x.state == ContainerRunState::Exited => StartSeen::Exited(Box::new(x)),
+            Some(x) if x.state == ContainerRunState::Exited => StartSeen::Exited,
             Some(_) | None => StartSeen::Inconclusive,
         }
+    }
+
+    /// A confirmed launch (including one that already exited) supersedes
+    /// failures from setup and any inconclusive StartContainer reply.
+    fn clear_start_error(&mut self, name: &str) {
+        self.st.waiting.remove(name);
+        self.st.container_retry.remove(name);
+        self.st.not_ready_attempts = 0;
     }
 
     /// F-119: an incarnation whose `StartContainer` reply was lost and that
@@ -6996,6 +7003,8 @@ impl<E: KubeletEnv> Worker<E> {
                 if cur.state == ContainerRunState::Created {
                     // Not started (yet): the regular start path handles it.
                     self.st.unconfirmed_starts.insert(cur.id.clone(), lost);
+                } else if cur.state == ContainerRunState::Exited {
+                    self.clear_start_error(&cur.name);
                 }
                 continue;
             }
@@ -7016,9 +7025,7 @@ impl<E: KubeletEnv> Worker<E> {
                 self.st.spec_changed.remove(&prev.id);
                 self.st.started_image.remove(&prev.id);
             }
-            self.st.waiting.remove(&cur.name);
-            self.st.container_retry.remove(&cur.name);
-            self.st.not_ready_attempts = 0;
+            self.clear_start_error(&cur.name);
             let running_for = Duration::from_nanos(now_ns.saturating_sub(cur.started_ns));
             match find_spec(&pod, &cur.name) {
                 Some((spec, _)) => self.begin_probes(spec, &cur.id, running_for),
@@ -7150,14 +7157,17 @@ impl<E: KubeletEnv> Worker<E> {
         // hold/restart decision restarts it ([`Self::will_start`]), so the
         // phase and the scheduler never disagree.
         let restart_pending = !terminating
-            && (inc.current.as_ref().is_some_and(|x| {
-                x.state == ContainerRunState::Exited
-                    && (self.st.spec_changed.contains(&x.id)
-                        || (app && self.owes_replacement(&c.name))
-                        || (!never
-                            && (self.st.probe_killed.contains(&x.id)
-                                || self.journal_replace(&x.id))))
-            }) || (app && self.will_start(c, &eff)));
+            && if app {
+                self.will_start(c, &eff)
+            } else {
+                inc.current.as_ref().is_some_and(|x| {
+                    x.state == ContainerRunState::Exited
+                        && (self.st.spec_changed.contains(&x.id)
+                            || (!never
+                                && (self.st.probe_killed.contains(&x.id)
+                                    || self.journal_replace(&x.id))))
+                })
+            };
         let started_image = inc
             .current
             .as_ref()
