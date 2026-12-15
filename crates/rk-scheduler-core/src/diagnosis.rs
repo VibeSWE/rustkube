@@ -192,11 +192,15 @@ pub enum FailReason {
     /// `resourceclaim.ErrClaimNotFound`).
     DraClaimNotCreated = 25,
     /// F-326 (no upstream counterpart): the scheduler awaits this Node's
-    /// Lease renewal ([`crate::NodeInput::held`]).
+    /// Lease renewal ([`crate::NodeHold::LeaseNotRenewed`]).
     NodeLeaseNotRenewed = 26,
+    /// F-326 (no upstream counterpart): the scheduler's own Node, held
+    /// until its in-process kubelet registers
+    /// ([`crate::NodeHold::LocalKubeletPending`]).
+    NodeLocalKubeletPending = 27,
 }
 
-const REASON_COUNT: usize = 27;
+const REASON_COUNT: usize = 28;
 
 impl FailReason {
     /// All reasons.
@@ -228,6 +232,7 @@ impl FailReason {
         Self::DraClaimWriteUnsettled,
         Self::DraClaimNotCreated,
         Self::NodeLeaseNotRenewed,
+        Self::NodeLocalKubeletPending,
     ];
 
     /// Upstream status reason string.
@@ -273,6 +278,9 @@ impl FailReason {
             Self::NodeLeaseNotRenewed => {
                 "node(s) had no Lease renewal since this scheduler started"
             }
+            Self::NodeLocalKubeletPending => {
+                "node(s) were held until their in-process kubelet registers"
+            }
         }
     }
 
@@ -281,7 +289,9 @@ impl FailReason {
     pub const fn plugin(self) -> Plugin {
         match self {
             Self::NodeNameMismatch => Plugin::NodeName,
-            Self::NodeUnschedulable | Self::NodeLeaseNotRenewed => Plugin::NodeUnschedulable,
+            Self::NodeUnschedulable | Self::NodeLeaseNotRenewed | Self::NodeLocalKubeletPending => {
+                Plugin::NodeUnschedulable
+            }
             Self::UntoleratedTaint => Plugin::TaintToleration,
             Self::NodeAffinityMismatch => Plugin::NodeAffinity,
             Self::NodePortsConflict => Plugin::NodePorts,

@@ -238,11 +238,38 @@ pub struct NodeInput {
     pub unschedulable: bool,
     /// `status.allocatable` (milli-units).
     pub allocatable: ResourceList,
-    /// F-326: no candidate for any Pod (an unconditional Filter rejection
-    /// no toleration bypasses, unresolvable by preemption) while the
-    /// scheduler awaits this Node's Lease renewal; the Node, its labels and
-    /// its Pods still count for every cluster-wide plugin. Not a Node field.
-    pub held: bool,
+    /// F-326: why the scheduler holds this Node, if it does
+    /// ([`NodeHold`]). Not a Node field.
+    pub hold: NodeHold,
+}
+
+/// F-326: a scheduler-side hold on a Node. A held Node is no candidate for
+/// any Pod (an unconditional Filter rejection no toleration, nomination or
+/// `spec.nodeName` bypasses, unresolvable by preemption); the Node, its
+/// labels and its Pods still count for every cluster-wide plugin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NodeHold {
+    /// Not held.
+    #[default]
+    None,
+    /// The scheduler awaits this Node's Lease renewal
+    /// ([`crate::FailReason::NodeLeaseNotRenewed`]).
+    LeaseNotRenewed,
+    /// The scheduler's own Node, held until the in-process kubelet
+    /// registers ([`crate::FailReason::NodeLocalKubeletPending`]).
+    LocalKubeletPending,
+}
+
+impl NodeHold {
+    /// The Filter rejection of this hold; `None` when not held.
+    #[must_use]
+    pub const fn reason(self) -> Option<crate::FailReason> {
+        match self {
+            Self::None => None,
+            Self::LeaseNotRenewed => Some(crate::FailReason::NodeLeaseNotRenewed),
+            Self::LocalKubeletPending => Some(crate::FailReason::NodeLocalKubeletPending),
+        }
+    }
 }
 
 impl NodeInput {
@@ -255,7 +282,7 @@ impl NodeInput {
             labels: vec![("kubernetes.io/hostname".to_owned(), name.to_owned())],
             taints: Vec::new(),
             unschedulable: false,
-            held: false,
+            hold: NodeHold::None,
             allocatable: vec![
                 ("cpu".to_owned(), i128::from(cpu_milli)),
                 ("memory".to_owned(), units(memory_bytes)),
@@ -291,10 +318,10 @@ impl NodeInput {
         self
     }
 
-    /// Sets [`Self::held`].
+    /// Sets [`Self::hold`].
     #[must_use]
-    pub fn held(mut self, v: bool) -> Self {
-        self.held = v;
+    pub fn hold(mut self, v: NodeHold) -> Self {
+        self.hold = v;
         self
     }
 

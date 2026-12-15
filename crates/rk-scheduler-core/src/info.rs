@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, ErrorKind, err_cold};
 use crate::input::{
-    ContainerInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PdbInput,
+    ContainerInput, LabelSelectorInput, NodeHold, NodeInput, NodeSelectorTermInput, PdbInput,
     PodAffinityTermInput, PodInput, PreemptionPolicy, ResourceList, TopologySpreadInput,
 };
 use crate::intern::{Interner, Sym};
@@ -480,8 +480,8 @@ pub struct NodeInfo {
     pub taints: Box<[Taint]>,
     /// `spec.unschedulable`.
     pub unschedulable: bool,
-    /// [`NodeInput::held`].
-    pub held: bool,
+    /// [`NodeInput::hold`].
+    pub hold: NodeHold,
     /// `status.allocatable`.
     pub allocatable: ResourceVec,
     /// `status.allocatable.pods`, exact (`0..=`[`MAX_AMOUNT`]; never
@@ -512,7 +512,7 @@ impl NodeInfo {
             labels,
             taints: taints.into_boxed_slice(),
             unschedulable: node.unschedulable,
-            held: node.held,
+            hold: node.hold,
             allocatable,
             allowed_pods,
         })

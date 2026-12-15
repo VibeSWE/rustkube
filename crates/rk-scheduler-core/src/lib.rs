@@ -85,8 +85,8 @@ pub use error::{Error, ErrorKind};
 pub use extension::{ExtVerdict, NoExtension, NodeExtension};
 pub use info::{LABEL_TOPOLOGY_ZONE, MAX_AMOUNT, NodeInfo, PdbInfo, PodInfo, ResourceVec};
 pub use input::{
-    ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PdbInput,
-    PodAffinityInput, PodAffinityTermInput, PodInput, PreemptionPolicy, RequirementInput,
+    ContainerInput, HostPortInput, LabelSelectorInput, NodeHold, NodeInput, NodeSelectorTermInput,
+    PdbInput, PodAffinityInput, PodAffinityTermInput, PodInput, PreemptionPolicy, RequirementInput,
     ResourceList, TaintInput, TolerationInput, TopologySpreadInput, units,
 };
 pub use intern::{Interner, Sym};

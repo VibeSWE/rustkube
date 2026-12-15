@@ -1497,10 +1497,11 @@ async fn e2e_bind_failure_rolls_back_and_retries_after_backoff() {
     assert_eq!(stats.backoff_timer_fires, 1);
 }
 
-/// F-326 D16/D17 through the running scheduler: with the held Node's gate
-/// closed from the start, a Pod selecting it is never bound there (the
-/// first cycle included) while an ordinary Pod binds to the worker;
-/// opening the gate admits the Node and the waiting Pod binds to it.
+/// F-326 D16/D17/D36 through the running scheduler: with the held Node's
+/// gate closed from the start, a Pod selecting it is never bound there (the
+/// first cycle included; the Node is reported with its local reason) while
+/// an ordinary Pod binds to the worker; opening the gate releases the Node
+/// and the waiting Pod binds to it.
 #[tokio::test(start_paused = true)]
 async fn e2e_held_node_gets_no_binding_until_its_gate_opens() {
     let mut want_cp = pod("default", "want-cp", "1", "1Gi");
@@ -1521,7 +1522,14 @@ async fn e2e_held_node_gets_no_binding_until_its_gate_opens() {
     for _ in 0..2 {
         first.push(match next(&mut rx).await {
             SchedulerEvent::Bound { pod, node } => format!("bound {pod} {node}"),
-            SchedulerEvent::Unschedulable { pod, .. } => format!("unschedulable {pod}"),
+            SchedulerEvent::Unschedulable { pod, message } => {
+                assert!(
+                    message
+                        .contains("1 node(s) were held until their in-process kubelet registers"),
+                    "{message}"
+                );
+                format!("unschedulable {pod}")
+            }
             other => panic!("unexpected {other:?}"),
         });
     }
@@ -2309,10 +2317,11 @@ fn core_scoring_strategy_and_system_default_spread() {
     assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
 }
 
-/// F-326 D16/D17: a held Node ([`NodeGate`]) is never a binding
+/// F-326 D16/D17/D36: a held Node ([`NodeGate`]) is never a binding
 /// candidate while its gate is closed, from the first cycle on and however
-/// Ready and untainted it looks; other Nodes schedule normally. Opening the
-/// gate admits it as last seen and the Pod waiting for it binds there.
+/// Ready and untainted it looks, but stays in the snapshot (as held); other
+/// Nodes schedule normally. Opening the gate releases it as last seen and
+/// the Pod waiting for it binds there.
 #[test]
 fn core_held_node_is_excluded_until_its_gate_opens() {
     let gate = NodeGate::closed("cp");
@@ -2325,7 +2334,7 @@ fn core_held_node_is_excluded_until_its_gate_opens() {
     let mut cp = node("cp", "64", "256Gi");
     add_node(&mut c, cp.clone());
     add_node(&mut c, node("w1", "4", "8Gi"));
-    assert_eq!(c.snapshot().num_nodes(), 1, "only w1 is admitted");
+    assert_eq!(c.snapshot().num_nodes(), 2, "D36: cp is admitted as held");
 
     let mut want_cp = pod("ns", "want-cp", "1", "1Gi");
     want_cp.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", "cp")]));
@@ -2334,26 +2343,26 @@ fn core_held_node_is_excluded_until_its_gate_opens() {
     add_pod(&mut c, pod("ns", "anywhere", "1", "1Gi"));
     assert_eq!(cycle(&mut c).as_deref(), Some("w1"));
 
-    // A later update while closed is kept, still not admitted.
+    // A later update while closed is kept, still held.
     cp.metadata.labels = Some(smap(&[("kubernetes.io/hostname", "cp"), ("zone", "a")]));
     cp.metadata.resource_version = next_rv();
     assert!(c.on_node_event(&InformerEvent::Modified {
         old: Arc::new(NodeObject(cp.clone())),
         new: Arc::new(NodeObject(cp)),
     }));
-    assert_eq!(c.snapshot().num_nodes(), 1);
+    assert_eq!(c.snapshot().num_nodes(), 2);
 
     gate.open();
     assert!(c.on_gate_opened());
-    assert_eq!(c.snapshot().num_nodes(), 2, "admitted as last seen");
+    assert_eq!(c.snapshot().num_nodes(), 2, "released as last seen");
     clock.advance(Duration::from_secs(60));
     c.queue_mut().flush_backoff_completed();
     assert_eq!(cycle(&mut c).as_deref(), Some("cp"));
     assert!(!c.on_gate_opened(), "nothing left to admit");
 }
 
-/// A core whose Node `cp` is held by a closed [`NodeGate`], with `cp` held
-/// at its first accepted version.
+/// A core whose Node `cp` is held by a closed [`NodeGate`], with `cp` in
+/// the snapshot (as held) at its first accepted version.
 fn held_core(cp: &Node) -> (Core, Arc<FakeClock>, Arc<NodeGate>) {
     let gate = NodeGate::closed("cp");
     let options = SchedulerOptions {
@@ -2363,7 +2372,7 @@ fn held_core(cp: &Node) -> (Core, Arc<FakeClock>, Arc<NodeGate>) {
     let clock = FakeClock::new();
     let mut c: Core = SchedulerCore::new(&options, Arc::clone(&clock));
     add_node(&mut c, cp.clone());
-    assert_eq!(c.snapshot().num_nodes(), 0);
+    assert_eq!(c.snapshot().num_nodes(), 1);
     (c, clock, gate)
 }
 
@@ -2432,7 +2441,7 @@ fn d20_a_node_deleted_or_replaced_while_gated_opens_as_its_latest_incarnation() 
             add_node(&mut c, replaced.clone());
             assert_eq!(
                 c.snapshot().num_nodes(),
-                0,
+                1,
                 "a replacement of the held Node stays held while the gate is closed"
             );
             gate.open();
@@ -2520,7 +2529,7 @@ fn begin_gate(c: &mut Core, nodes: &[Node], leases: &[&LeaseObject], lease_list_
 /// UID release nothing. A changed `renewTime`, or a Lease created where none
 /// was, releases. A deleted UID leaves the gate, and a re-created Node (a
 /// new UID) is never held; neither is a Node first seen after the LIST, nor
-/// the gated local Node, which its [`NodeGate`] admits.
+/// the gated local Node, which its [`NodeGate`] holds.
 #[test]
 fn r11_renewal_gate_holds_listed_nodes_until_this_scheduler_sees_a_renewal() {
     let now = 1_900_000_000;
@@ -2557,8 +2566,8 @@ fn r11_renewal_gate_holds_listed_nodes_until_this_scheduler_sees_a_renewal() {
     add_node(&mut c, ready_node("w-new", "True"));
     assert_eq!(
         c.snapshot().num_nodes(),
-        7,
-        "r12 (D35): held Nodes stay in the snapshot (cp is out: its own gate)"
+        8,
+        "r12/r13 (D35/D36): held Nodes stay in the snapshot, cp too (its own gate)"
     );
     for n in &listed[..6] {
         assert!(
@@ -2996,6 +3005,59 @@ fn r12_d35_a_held_nodes_pods_count_for_zone_anti_affinity() {
         };
         assert_eq!(message, expected);
     }
+}
+
+/// F-326 r13 (D36): the gated local Node ([`NodeGate`]) is held the way
+/// the renewal gate holds a worker: it stays in the snapshot, its labels and
+/// bound Pods count for inter-Pod anti-affinity, it is reported with its
+/// own reason, and opening the gate alone requeues what it rejected. a and
+/// local b share zone `z`, an `app=db` Pod runs on b, only a is renewed; a
+/// Pod with required zone anti-affinity to `app=db` has no candidate before
+/// the gate opens (a by anti-affinity, b by the local hold) or after it
+/// (both by anti-affinity).
+#[test]
+fn r13_d36_the_gated_local_nodes_pods_count_for_zone_anti_affinity() {
+    let now = 1_900_000_000;
+    let gate = NodeGate::closed("b");
+    let options = SchedulerOptions {
+        held_node: Some(Arc::clone(&gate)),
+        ..SchedulerOptions::default()
+    };
+    let clock = FakeClock::new();
+    let mut c: Core = SchedulerCore::new(&options, Arc::clone(&clock));
+    let zoned = |n: &str| label_node(ready_node(n, "True"), "topology.kubernetes.io/zone", "z");
+    let nodes = [zoned("a"), zoned("b")];
+    let la = node_lease("a", Some("uid-a"), Some(now));
+    begin_gate(&mut c, &nodes, &[&la], &next_rv());
+    for n in &nodes {
+        add_node(&mut c, n.clone());
+    }
+    assert!(!c.is_renewal_held("b"), "b is held by its own gate only");
+    add_pod(
+        &mut c,
+        on_node(labeled(pod("ns", "db", "100m", "64Mi"), "app", "db"), "b"),
+    );
+    assert!(
+        renew_lease(&mut c, &la, now + 10).0,
+        "a's renewal releases a"
+    );
+    add_pod(&mut c, zone_anti_db(pod("ns", "web", "100m", "64Mi")));
+    let unschedulable = |c: &mut Core, what: &str| match c.schedule_one() {
+        Some(CycleOutcome::Unschedulable(r)) => r.message,
+        other => panic!("D36 ({what}): the zone anti-affinity Pod must not bind: {other:?}"),
+    };
+    assert_eq!(
+        unschedulable(&mut c, "gate closed"),
+        "0/2 nodes are available: 1 node(s) didn't match pod anti-affinity rules, 1 node(s) were held until their in-process kubelet registers."
+    );
+    gate.open();
+    assert!(c.on_gate_opened());
+    clock.advance(Duration::from_secs(20));
+    assert_eq!(
+        unschedulable(&mut c, "gate opened"),
+        "0/2 nodes are available: 2 node(s) didn't match pod anti-affinity rules.",
+        "D36: the opening alone requeues web"
+    );
 }
 
 /// Drains observer events for `secs` of (paused) time, panicking with

@@ -65,9 +65,9 @@ use rk_informer::{
 };
 use rk_scheduler_core::{
     ClusterSnapshot, DraPodAllocationPlan, DraPodPreFilter, ExtVerdict, FailReason,
-    GenericScheduler, NodeExtension, NodeId, NodeInput, Plugin, PluginSet, PodInfo, PodInput,
-    PreemptionOutcome, PreemptionPolicy, ScheduleOutcome, ScheduleResult, ScheduleScratch,
-    SchedulerConfig, VictimPod, select_preemption_candidate_with,
+    GenericScheduler, NodeExtension, NodeHold, NodeId, NodeInput, Plugin, PluginSet, PodInfo,
+    PodInput, PreemptionOutcome, PreemptionPolicy, ScheduleOutcome, ScheduleResult,
+    ScheduleScratch, SchedulerConfig, VictimPod, select_preemption_candidate_with,
 };
 use rk_volume_binding::{AssumeOwner, BindPlan, NodeView, PodVolumes};
 use tokio::sync::{mpsc, watch};
@@ -127,15 +127,16 @@ impl Default for PreemptionOptions {
     }
 }
 
-/// A Node held OUT of scheduling until its gate opens
+/// A Node held from scheduling until its gate opens
 /// ([`SchedulerOptions::held_node`]).
 ///
 /// `rustkube-server-single` closes it on its own Node while the embedded
 /// kubelet's outcome is not yet definitive (pod CIDR claim, default CNI
 /// setup, registration), and opens it only once that kubelet registered:
-/// a Node whose kubelet is withheld stays out of this scheduler for the
-/// whole boot, whatever its stored `Ready` condition or taints say and
-/// whether or not marking it through the API succeeded. The gate is local
+/// a Node whose kubelet is withheld is no candidate of this scheduler for
+/// the whole boot (its Pods still count for every cluster-wide plugin),
+/// whatever its stored `Ready` condition or taints say and whether or not
+/// marking it through the API succeeded. The gate is local
 /// to this scheduler: it never writes the API, and worker scheduling,
 /// admin cordons and taints are unchanged.
 #[derive(Debug)]
@@ -315,9 +316,11 @@ pub struct SchedulerOptions {
     /// can never receive a binding after a `--node-name` rename). `None` (the
     /// default) leaves multi-node scheduling completely unchanged.
     pub allowed_node: Option<String>,
-    /// F-326 D16/D17: a Node never admitted into the scheduling snapshot,
-    /// from the first cycle on, until its [`NodeGate`] opens; it is then
-    /// admitted as last seen. `None` (the default) gates nothing.
+    /// F-326 D16/D17/D36: a Node held from the first cycle on until its
+    /// [`NodeGate`] opens: in the snapshot for every cluster-wide plugin
+    /// but no candidate ([`NodeHold::LocalKubeletPending`]); it is then
+    /// re-admitted as last seen, waking the Pods it rejected. `None` (the
+    /// default) gates nothing.
     pub held_node: Option<Arc<NodeGate>>,
     /// F-326 r11: every Node existing at this scheduler's initial LIST is
     /// held out of scheduling until this scheduler observes a renewal of
@@ -1113,9 +1116,9 @@ pub struct SchedulerCore<K: Clock> {
     /// object (past the resourceVersion filter) while this core still
     /// holds it; and whether this core opened the gate
     /// ([`Self::on_gate_opened`]). F-326 D20: the core's own view, not the
-    /// [`NodeGate`]'s, decides admission, so opening and Node events are
+    /// [`NodeGate`]'s, decides the hold, so opening and Node events are
     /// one serialized sequence: every event accepted before the opening
-    /// step updates `held_last`, and the opening admits exactly that.
+    /// step updates `held_last`, and the opening releases exactly that.
     held_node: Option<Arc<NodeGate>>,
     held_last: Option<Arc<NodeObject>>,
     gate_open: bool,
@@ -2465,17 +2468,21 @@ impl<K: Clock> SchedulerCore<K> {
             self.evict_node(&m.name);
             return true;
         }
-        if !self.gate_open && self.held_node.as_ref().is_some_and(|g| g.node() == m.name) {
-            // Gated: the latest accepted object is kept and admitted
-            // by the opening step ([`Self::on_gate_opened`]).
+        if self.local_held(&m.name) {
+            // D36: the latest accepted object is kept for the opening step
+            // ([`Self::on_gate_opened`]) and admitted now as held.
             self.held_last = Some(Arc::clone(obj));
-            self.evict_node(&m.name);
-            return true;
         }
-        // D35: a held Node is admitted too, as no candidate
+        // D35/D36: a held Node is admitted too, as no candidate
         // ([`Self::admit_node`]).
         self.renewal_note(obj);
         self.admit_node(obj)
+    }
+
+    /// `true` while this core still holds Node `name` as its gated local
+    /// Node ([`SchedulerOptions::held_node`], [`Self::on_gate_opened`]).
+    fn local_held(&self, name: &str) -> bool {
+        !self.gate_open && self.held_node.as_ref().is_some_and(|g| g.node() == name)
     }
 
     /// Removes Node `name` from the scheduling snapshot (a candidate no
@@ -2599,9 +2606,10 @@ impl<K: Clock> SchedulerCore<K> {
     /// F-326 D16/D17/D20: the opening step of
     /// [`SchedulerOptions::held_node`], run in the same serialized sequence
     /// as Node events: once the [`NodeGate`] is open, this core stops
-    /// holding the Node and admits its latest accepted object (a cordon or
-    /// taint accepted while held is kept; a deletion while held leaves
-    /// nothing to admit). Later events are admitted as usual. `false`: the
+    /// holding the Node and re-admits its latest accepted object as a
+    /// candidate (a cordon or taint accepted while held is kept; a deletion
+    /// while held leaves nothing to admit). Later events are admitted as
+    /// usual. `false`: the
     /// gate is still closed, already opened here, or nothing was accepted.
     pub fn on_gate_opened(&mut self) -> bool {
         if self.gate_open || !self.held_node.as_ref().is_some_and(|g| g.is_open()) {
@@ -2618,12 +2626,19 @@ impl<K: Clock> SchedulerCore<K> {
     fn admit_node(&mut self, obj: &Arc<NodeObject>) -> bool {
         let m = &obj.0.metadata;
         let mut input = node_to_input(&obj.0);
-        // D35: a Node the renewal gate holds counts for every cluster-wide
-        // plugin but is no candidate.
-        input.held = self
+        // D35/D36: a Node either gate holds counts for every cluster-wide
+        // plugin but is no candidate, with the reason of its gate.
+        input.hold = if self.local_held(&m.name) {
+            NodeHold::LocalKubeletPending
+        } else if self
             .renewal
             .as_ref()
-            .is_some_and(|g| g.held.contains_key(&m.uid));
+            .is_some_and(|g| g.held.contains_key(&m.uid))
+        {
+            NodeHold::LeaseNotRenewed
+        } else {
+            NodeHold::None
+        };
         if self.nodes.get(&m.name) == Some(&input) {
             // Status heartbeat (conditions, images, ...) that leaves
             // every scheduling input unchanged: the snapshot (and the
@@ -3592,7 +3607,7 @@ fn node_update_event(old: &NodeInput, new: Option<&NodeInput>) -> ClusterEvent {
     }
     // F-326: a released (or newly held) Node wakes what its rejection
     // parked, like a cordon change (the `NodeUnschedulable` plugin).
-    if old.taints != new.taints || old.unschedulable != new.unschedulable || old.held != new.held {
+    if old.taints != new.taints || old.unschedulable != new.unschedulable || old.hold != new.hold {
         e = e.union(ClusterEvent::NODE_TAINT);
     }
     if old.allocatable != new.allocatable {
