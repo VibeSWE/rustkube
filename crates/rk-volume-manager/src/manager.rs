@@ -8383,4 +8383,161 @@ mod recovery_tests {
         assert!(g3_now.pv_uid.is_empty());
         assert_eq!(g3_now.pending_pv_uid, "uid-3");
     }
+
+    /// A post-rename fsync failure must be retried before success is reported.
+    #[tokio::test]
+    async fn r16_sync_retry_registration_rechecks_renamed_record() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mgr = VolumeManager::new(
+            VolumeManagerConfig::new(tmp.path(), "node"),
+            StubBackend,
+            Arc::new(StubMounts),
+        )
+        .unwrap();
+        let (key, dir) = seed_legacy_stage_only(&mgr, "h1", "pv-h1", "");
+        let podid = PodUid::new("p").unwrap();
+        let named = |identity| {
+            PodVolumes::new(podid.clone(), "p", "default")
+                .with_volume("data", test_csi_spec("h1", "pv-h1", identity))
+        };
+        mgr.durable_dirs().inject_failure(&dir, 2);
+        for _ in 0..2 {
+            assert_eq!(
+                mgr.add_pod(&named("uid-1")).unwrap_err().kind(),
+                ErrorKind::Io
+            );
+            assert_eq!(VolData::load(&dir).unwrap().unwrap().pv_uid, "uid-1");
+            assert!(mgr.add_pod(&named("uid-2")).is_err());
+            let st = mgr.shared.lock();
+            assert!(!st.dsw.has_pod(&podid));
+            assert!(!st.asw.volume(&key).unwrap().stage_pv_uid_durable);
+            assert!(st.conserving.is_empty() && st.in_flight_regs.is_empty());
+        }
+        mgr.add_pod(&named("uid-1"))
+            .expect("retry failed to make uid-1 durable");
+        let st = mgr.shared.lock();
+        let v = st.asw.volume(&key).unwrap();
+        assert!(st.dsw.has_pod(&podid));
+        assert_eq!(v.stage_pv_uid, "uid-1");
+        assert!(v.stage_pv_uid_durable);
+    }
+
+    /// A hold-clear promotion that fails to sync has the same retry obligation.
+    #[tokio::test]
+    async fn r16_sync_retry_rescanner_rechecks_renamed_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = VolumeManager::new(
+            VolumeManagerConfig::new(tmp.path(), "node"),
+            StubBackend,
+            Arc::new(StubMounts),
+        )
+        .unwrap();
+        let (key, dir) = seed_legacy_stage_only(&mgr, "h2", "pv-h2", "");
+        let mut rec = VolData::load(&dir).unwrap().unwrap();
+        rec.pending_pv_uid = "uid-2".into();
+        rec.store(&dir).unwrap();
+        mgr.shared.lock().asw.volume_mut(&key).unwrap().stage_pv_uid = "uid-2".into();
+        let trace = crate::journal::SyncTrace::default();
+        mgr.durable_dirs().trace_into(trace.clone());
+        mgr.durable_dirs().inject_failure(&dir, 2);
+        // A concurrent volume operation owns the journal on the first pass.
+        mgr.shared.lock().exclusive.insert(key.clone());
+        promote_clean_pending_globals(&mgr.shared).await;
+        assert!(VolData::load(&dir).unwrap().unwrap().pv_uid.is_empty());
+        assert_eq!(mgr.durable_dirs().pending_failures(), 2);
+        assert!(mgr.shared.lock().exclusive.remove(&key));
+        let mut signal = mgr.reconcile_signal();
+        promote_clean_pending_globals(&mgr.shared).await;
+        assert_eq!(VolData::load(&dir).unwrap().unwrap().pv_uid, "uid-2");
+        assert!(
+            !mgr.shared
+                .lock()
+                .asw
+                .volume(&key)
+                .unwrap()
+                .stage_pv_uid_durable
+        );
+        tokio::time::timeout(Duration::from_secs(5), signal.changed())
+            .await
+            .expect("post-rename failure was never retried")
+            .expect("manager running");
+        assert_eq!(mgr.durable_dirs().pending_failures(), 0);
+        let synced: Vec<_> = trace
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.dir.clone())
+            .collect();
+        let expected: Vec<_> = dir
+            .ancestors()
+            .take_while(|d| d.starts_with(tmp.path()))
+            .map(Path::to_path_buf)
+            .collect();
+        assert_eq!(
+            synced, expected,
+            "retry must sync the whole directory chain"
+        );
+        let st = mgr.shared.lock();
+        let v = st.asw.volume(&key).unwrap();
+        assert_eq!(v.stage_pv_uid, "uid-2");
+        assert!(
+            v.stage_pv_uid_durable,
+            "retry must confirm the renamed journal only after successful directory sync"
+        );
+        assert!(!needs_rescanner(&st));
+        assert!(
+            st.rescanned_volumes
+                .iter()
+                .any(|v| v.volume_handle == "h2" && v.pv_uids.contains("uid-2"))
+        );
+    }
+
+    /// An unreadable journal may recover, but retrying the same malformed
+    /// bytes cannot confirm the pending identity.
+    #[tokio::test]
+    async fn r16_sync_retry_stops_on_malformed_or_replaced_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = VolumeManager::new(
+            VolumeManagerConfig::new(tmp.path(), "node"),
+            StubBackend,
+            Arc::new(StubMounts),
+        )
+        .unwrap();
+        let (key, dir) = seed_legacy_stage_only(&mgr, "h3", "pv-h3", "");
+        let mut rec = VolData::load(&dir).unwrap().unwrap();
+        rec.pending_pv_uid = "uid-3".into();
+        mgr.shared.lock().asw.volume_mut(&key).unwrap().stage_pv_uid = "uid-3".into();
+        let file = dir.join(crate::paths::VOL_DATA_FILE);
+        let mut foreign = rec.clone();
+        foreign.format += 1;
+        let mut other = rec.clone();
+        other.pending_pv_uid = "uid-4".into();
+        for bytes in [
+            b"{".to_vec(),
+            serde_json::to_vec(&foreign).unwrap(),
+            serde_json::to_vec(&other).unwrap(),
+        ] {
+            std::fs::write(&file, &bytes).unwrap();
+            promote_clean_pending_globals(&mgr.shared).await;
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+            let st = mgr.shared.lock();
+            assert!(
+                !needs_rescanner(&st),
+                "invalid record scheduled another background sync"
+            );
+            assert!(!st.asw.volume(&key).unwrap().stage_pv_uid_durable);
+            assert!(st.rescanned_volumes.is_empty());
+        }
+        rec.store(&dir).unwrap();
+        promote_clean_pending_globals(&mgr.shared).await;
+        assert!(
+            mgr.shared
+                .lock()
+                .asw
+                .volume(&key)
+                .unwrap()
+                .stage_pv_uid_durable
+        );
+        assert_eq!(VolData::load(&dir).unwrap().unwrap().pv_uid, "uid-3");
+    }
 }

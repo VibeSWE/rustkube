@@ -5340,3 +5340,79 @@ async fn csi_bridge_r16_02_legacy_global_same_uid_successor_and_live_republish()
     host4.shutdown();
     b.stop().await;
 }
+
+/// A clean, holder-free restart must retire a stale reservation even while
+/// an assigned Pod wants the new incarnation of the same PV and handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r16_03_pending_stage_retires_while_only_the_recreated_pv_is_wanted() {
+    const HANDLE: &str = "h-pending-release";
+    const NAME: &str = "pv-pending-release";
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("old-pending", NAME, REC, HANDLE, |_| {}).await;
+    let old = b
+        .create_pod(pod("old-worker", NODE, "old-pending", false))
+        .await;
+    let first = b.planned_csi(&old).await;
+    let driver = &b.rec.mock;
+    Bridge::publish_direct(&b.node_csi, &old.metadata.uid, &first)
+        .await
+        .unwrap();
+    driver.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "retain stage", 100);
+    depart(&b, &["old-worker"]).await;
+    Bridge::unpublish_direct(&b.node_csi, &old.metadata.uid).await;
+    eventually("old stage withheld", || async {
+        (called(driver, "NodeUnstageVolume", HANDLE) > 0).then_some(())
+    })
+    .await;
+    b.node_csi.shutdown();
+
+    // Model a crash after the named legacy stage obtained a provisional UID.
+    // There are no holder journals, and no other unresolved directories at boot.
+    let paths = rk_volume_manager::KubeletPaths::new(csi_root(&b.data.join("kubelet")));
+    let dir = paths.csi_global_dir(REC, HANDLE);
+    let mut stage = rk_volume_manager::VolData::load(&dir).unwrap().unwrap();
+    assert_eq!(stage.pv_uid, first.pv_uid);
+    assert!(!first.pv_uid.is_empty());
+    stage.pending_pv_uid = std::mem::take(&mut stage.pv_uid);
+    stage.state = rk_volume_manager::JournalState::Complete;
+    stage.store(&dir).unwrap();
+    Box::pin(delete_pv_for_recreation(&b, "old-pending", NAME)).await;
+    b.bind("new-pending", NAME, REC, HANDLE, |_| {}).await;
+    let next = b
+        .create_pod(pod("new-worker", NODE, "new-pending", false))
+        .await;
+    let second = b.planned_csi(&next).await;
+    assert_ne!(first.pv_uid, second.pv_uid);
+    assert!(!second.pv_uid.is_empty());
+
+    let host = b.restart_node_csi(REC).await;
+    let err = Bridge::publish_direct(&host, &next.metadata.uid, &second)
+        .await
+        .unwrap_err();
+    assert!(err.contains("in use"), "unexpected refusal: {err}");
+    assert_eq!(called(driver, "NodePublishVolume", HANDLE), 1);
+    assert!(in_use(&host, REC, HANDLE));
+    let attempts = called(driver, "NodeUnstageVolume", HANDLE);
+    driver.clear_faults();
+    eventually(
+        "unowned pending stage to retire while the recreated PV stays wanted",
+        || async {
+            (called(driver, "NodeUnstageVolume", HANDLE) > attempts && !in_use(&host, REC, HANDLE))
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(rk_volume_manager::VolData::load(&dir).unwrap().is_none());
+    assert_eq!(called(driver, "NodePublishVolume", HANDLE), 1);
+    Bridge::publish_direct(&host, &next.metadata.uid, &second)
+        .await
+        .unwrap();
+    assert_eq!(called(driver, "NodePublishVolume", HANDLE), 2);
+    let fresh = rk_volume_manager::VolData::load(&dir).unwrap().unwrap();
+    assert!(fresh.pending_pv_uid.is_empty());
+    assert_eq!(fresh.pv_uid, second.pv_uid);
+    depart(&b, &["new-worker"]).await;
+    Bridge::unpublish_direct(&host, &next.metadata.uid).await;
+    host.shutdown();
+    b.stop().await;
+}
