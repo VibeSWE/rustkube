@@ -333,71 +333,120 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
     s.flush().await.map_err(|e| format!("write: {e}"))?;
     buf.clear();
     let mut chunk = [0u8; 1024];
-    let mut head_end = None;
-    while buf.len() < MAX_HEAD {
-        let want = (MAX_HEAD - buf.len()).min(chunk.len());
-        let Some(slot) = chunk.get_mut(..want) else {
-            break;
-        };
-        let k = s.read(slot).await.map_err(|e| format!("read: {e}"))?;
-        if k == 0 {
-            break;
-        }
-        if let Some(read) = slot.get(..k) {
-            buf.extend_from_slice(read);
-        }
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            head_end = Some(pos + 4);
-            break;
-        }
-    }
-    let head_slice = match head_end {
-        Some(end) => buf.get(..end).unwrap_or(buf.as_slice()),
-        None => buf.as_slice(),
-    };
-    let head = String::from_utf8_lossy(head_slice);
-    let mut lines = head.split("\r\n");
-    let line = lines.next().unwrap_or("");
-    let mut parts = line.split_whitespace();
-    let proto = parts.next().unwrap_or("");
-    if !proto.starts_with("HTTP/1.") {
-        return Err(format!("malformed HTTP response {line:?}"));
-    }
-    let code = parts
-        .next()
-        .and_then(|c| c.parse::<u16>().ok())
-        .ok_or_else(|| format!("malformed HTTP status line {line:?}"))?;
-    let mut location = None;
-    let mut conn_close = false;
-    let mut has_transfer_encoding = false;
-    let mut content_length: Option<usize> = None;
-    for l in lines.take_while(|l| !l.is_empty()) {
-        let Some((k, v)) = l.split_once(':') else {
-            continue;
-        };
-        let k = k.trim();
-        let v = v.trim();
-        if k.eq_ignore_ascii_case("location") && location.is_none() {
-            location = Some(v.to_owned());
-        } else if k.eq_ignore_ascii_case("connection") {
-            if v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")) {
-                conn_close = true;
+    let mut info_responses = 0u8;
+    let (proto, code, head_end, location, conn_close, has_transfer_encoding, content_length, content_length_invalid) = loop {
+        let mut head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+        while head_end.is_none() && buf.len() < MAX_HEAD {
+            let want = (MAX_HEAD - buf.len()).min(chunk.len());
+            let Some(slot) = chunk.get_mut(..want) else {
+                break;
+            };
+            let k = s.read(slot).await.map_err(|e| format!("read: {e}"))?;
+            if k == 0 {
+                break;
             }
-        } else if k.eq_ignore_ascii_case("transfer-encoding") {
-            has_transfer_encoding = true;
-        } else if k.eq_ignore_ascii_case("content-length") {
-            content_length = v.parse::<usize>().ok();
+            if let Some(read) = slot.get(..k) {
+                buf.extend_from_slice(read);
+            }
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                head_end = Some(pos + 4);
+                break;
+            }
         }
-    }
+        let head_slice = match head_end {
+            Some(end) => buf.get(..end).unwrap_or(buf.as_slice()),
+            None => buf.as_slice(),
+        };
+        let head = String::from_utf8_lossy(head_slice);
+        let mut lines = head.split("\r\n");
+        let line = lines.next().unwrap_or("");
+        let mut parts = line.split_whitespace();
+        let proto = parts.next().unwrap_or("").to_owned();
+        if !proto.starts_with("HTTP/1.") {
+            return Err(format!("malformed HTTP response {line:?}"));
+        }
+        let code = parts
+            .next()
+            .and_then(|c| c.parse::<u16>().ok())
+            .ok_or_else(|| format!("malformed HTTP status line {line:?}"))?;
+
+        // RFC 9110 §15.2: skip interim 1xx informational responses (e.g. 100
+        // Continue, 102 Processing, 103 Early Hints) and read the final response
+        // so the next keep-alive probe never consumes this request's final response.
+        if (100..200).contains(&code) && code != 101 {
+            if let Some(end) = head_end {
+                if info_responses < 8 {
+                    info_responses += 1;
+                    buf.drain(..end);
+                    continue;
+                }
+            }
+            // Too many or incomplete 1xx headers: do not reuse socket.
+            return Ok((code, None, false));
+        }
+
+        let mut location = None;
+        let mut conn_close = false;
+        let mut has_transfer_encoding = false;
+        let mut content_length: Option<usize> = None;
+        let mut content_length_invalid = false;
+        for l in lines.take_while(|l| !l.is_empty()) {
+            let Some((k, v)) = l.split_once(':') else {
+                continue;
+            };
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("location") && location.is_none() {
+                location = Some(v.to_owned());
+            } else if k.eq_ignore_ascii_case("connection") {
+                if v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")) {
+                    conn_close = true;
+                }
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                has_transfer_encoding = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                // RFC 9112 §6.3: reject invalid or conflicting Content-Length
+                // values for connection reuse.
+                for part in v.split(',') {
+                    match part.trim().parse::<usize>() {
+                        Ok(n) => {
+                            if let Some(prev) = content_length {
+                                if prev != n {
+                                    content_length_invalid = true;
+                                }
+                            } else {
+                                content_length = Some(n);
+                            }
+                        }
+                        Err(_) => {
+                            content_length_invalid = true;
+                        }
+                    }
+                }
+            }
+        }
+        break (
+            proto,
+            code,
+            head_end,
+            location,
+            conn_close,
+            has_transfer_encoding,
+            content_length,
+            content_length_invalid,
+        );
+    };
 
     let mut reusable = false;
     if allow_keep_alive
         && proto == "HTTP/1.1"
         && !conn_close
         && !has_transfer_encoding
+        && !content_length_invalid
         && head_end.is_some()
+        && !(100..200).contains(&code)
     {
-        let body_len = if matches!(code, 204 | 304) || (100..200).contains(&code) {
+        let body_len = if matches!(code, 204 | 304) {
             Some(0)
         } else {
             content_length.filter(|&n| n <= MAX_KEEPALIVE_DRAIN)

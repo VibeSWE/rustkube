@@ -896,7 +896,14 @@ impl ImageStore {
             self.forget_verified_blob(digest);
             return Ok(None);
         }
-        self.record_verified_blob(digest, stamp);
+        // Re-stat the SAME open file descriptor after hashing so we never
+        // record a verified stamp if the file was mutated while hashing.
+        if let Ok(after_meta) = file.metadata() {
+            let after_stamp = BlobStatStamp::from_metadata(&after_meta);
+            if after_stamp == stamp {
+                self.record_verified_blob(digest, stamp);
+            }
+        }
         Ok(Some((path, len)))
     }
 
@@ -956,17 +963,14 @@ impl ImageStore {
     /// replaced with `tmp` WITHOUT ever being hashed.
     pub fn commit_blob(&self, mut tmp: TempFileGuard, digest: Digest) -> Result<PathBuf> {
         let dst = self.blob_path(digest);
-        let verified_len = fs::metadata(tmp.path())
-            .map_err(|err| Error::io(format!("stat temp blob {}", tmp.path().display()), err))?
-            .len();
-        if existing_blob_intact(&dst, digest, verified_len) {
-            // Existing blob verified intact; drop temp file cleanly.
+        let tmp_meta = fs::symlink_metadata(tmp.path())
+            .map_err(|err| Error::io(format!("stat temp blob {}", tmp.path().display()), err))?;
+        let verified_len = tmp_meta.len();
+        let tmp_stamp = BlobStatStamp::from_metadata(&tmp_meta);
+        if let Some(existing_stamp) = existing_blob_intact(&dst, digest, verified_len) {
+            // Existing blob verified intact on its own open fd; drop temp file cleanly.
             drop(tmp);
-            if let Ok(meta) = fs::symlink_metadata(&dst) {
-                if meta.is_file() {
-                    self.record_verified_blob(digest, BlobStatStamp::from_metadata(&meta));
-                }
-            }
+            self.record_verified_blob(digest, existing_stamp);
             return Ok(dst);
         }
         fs::rename(tmp.path(), &dst).map_err(|err| {
@@ -977,9 +981,17 @@ impl ImageStore {
         })?;
         tmp.disarm();
         sync_parent_dir(&dst)?;
-        if let Ok(meta) = fs::symlink_metadata(&dst) {
-            if meta.is_file() {
-                self.record_verified_blob(digest, BlobStatStamp::from_metadata(&meta));
+        // Only record a verified stamp if `dst` still points to the EXACT
+        // inode we just renamed (prevents pathname TOCTOU if replaced).
+        if let Ok(post_meta) = fs::symlink_metadata(&dst) {
+            if post_meta.is_file() {
+                let post_stamp = BlobStatStamp::from_metadata(&post_meta);
+                if post_stamp.dev == tmp_stamp.dev
+                    && post_stamp.ino == tmp_stamp.ino
+                    && post_stamp.len == verified_len
+                {
+                    self.record_verified_blob(digest, post_stamp);
+                }
             }
         }
         Ok(dst)
@@ -995,7 +1007,7 @@ impl ImageStore {
             ));
         }
         let dst = self.blob_path(digest);
-        if existing_blob_intact(&dst, digest, bytes.len() as u64) {
+        if existing_blob_intact(&dst, digest, bytes.len() as u64).is_some() {
             return Ok(dst);
         }
         let (tmp, mut file) = self.create_temp_file("blob")?;
@@ -1630,37 +1642,40 @@ pub(crate) fn check_blob_len(
 /// the whole file. At most `verified_len + 1` bytes are ever read (a file
 /// growing underneath the check is not intact). Any I/O error is `false`
 /// (the caller atomically replaces the file with its verified copy).
-fn existing_blob_intact(path: &Path, expected: Digest, verified_len: u64) -> bool {
-    let Ok(file) = OpenOptions::new()
+fn existing_blob_intact(path: &Path, expected: Digest, verified_len: u64) -> Option<BlobStatStamp> {
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc_o_nofollow_nonblock())
         .open(path)
-    else {
-        return false;
-    };
-    match file.metadata() {
-        Ok(meta) if meta.is_file() && meta.len() == verified_len => {}
-        _ => return false,
+        .ok()?;
+    let before_meta = file.metadata().ok()?;
+    if !before_meta.is_file() || before_meta.len() != verified_len {
+        return None;
     }
+    let before_stamp = BlobStatStamp::from_metadata(&before_meta);
     let mut limited = file.take(verified_len.saturating_add(1));
     let mut hasher = Sha256Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut read_total: u64 = 0;
     loop {
-        let n = match limited.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => return false,
-        };
+        let n = limited.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
         read_total = read_total.saturating_add(n as u64);
         if read_total > verified_len {
-            return false;
+            return None;
         }
         if let Some(slice) = buf.get(..n) {
             hasher.update(slice);
         }
     }
-    read_total == verified_len && hasher.finalize() == expected
+    if read_total != verified_len || hasher.finalize() != expected {
+        return None;
+    }
+    let after_meta = limited.into_inner().metadata().ok()?;
+    let after_stamp = BlobStatStamp::from_metadata(&after_meta);
+    (after_stamp == before_stamp).then_some(before_stamp)
 }
 
 /// Iteratively (non-recursively) `fsync`s all directories inside `root`

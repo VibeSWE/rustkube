@@ -271,6 +271,9 @@ const RUNTIME_CLASS_TTL: Duration = Duration::from_secs(30);
 struct RuntimeClassCacheState {
     entries: HashMap<String, (String, tokio::time::Instant)>,
     watched: bool,
+    /// Monotonically incremented on every watch event or watch relist/reset so
+    /// an in-flight `GET` never overwrites newer watch state.
+    generation: u64,
     watch_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -312,14 +315,15 @@ impl RuntimeClassCache {
         ctx: &RequestContext,
         name: &str,
     ) -> Result<String> {
-        {
+        let gen_before = {
             let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((handler, fetched_at)) = st.entries.get(name) {
                 if st.watched || fetched_at.elapsed() < self.ttl {
                     return Ok(handler.clone());
                 }
             }
-        }
+            st.generation
+        };
         match client
             .get_typed::<RuntimeClassObj>(
                 ctx,
@@ -333,8 +337,10 @@ impl RuntimeClassCache {
                 let handler = rc.0.handler;
                 let rv = rc.0.metadata.resource_version;
                 let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                st.entries
-                    .insert(name.to_owned(), (handler.clone(), tokio::time::Instant::now()));
+                if st.generation == gen_before {
+                    st.entries
+                        .insert(name.to_owned(), (handler.clone(), tokio::time::Instant::now()));
+                }
                 if st.watch_task.is_none() && !*self.shutdown.borrow() {
                     let inner = Arc::clone(&self.inner);
                     let client = Arc::clone(client);
@@ -347,22 +353,20 @@ impl RuntimeClassCache {
                 Ok(handler)
             }
             Ok(_) => {
-                self.inner
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .entries
-                    .remove(name);
+                let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.generation == gen_before {
+                    st.entries.remove(name);
+                }
                 Err(err(
                     ErrorKind::Config,
                     format!("RuntimeClass {name:?} has empty handler"),
                 ))
             }
             Err(e) if e.is_not_found() => {
-                self.inner
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .entries
-                    .remove(name);
+                let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.generation == gen_before {
+                    st.entries.remove(name);
+                }
                 Err(err(
                     ErrorKind::NotFound,
                     format!("runtimeClass {name:?} not found"),
@@ -381,18 +385,61 @@ async fn run_runtime_class_watch<C: RkClient + 'static>(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut rv = initial_rv;
+    let mut needs_relist = rv.is_empty();
     loop {
         if *stop.borrow() {
             break;
         }
+        if needs_relist {
+            match client
+                .list_typed::<RuntimeClassObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    &rk_client_api::ListOptions::default(),
+                )
+                .await
+            {
+                Ok(list) => {
+                    let now = tokio::time::Instant::now();
+                    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.entries.clear();
+                    for rc in list.items {
+                        if !rc.0.handler.is_empty() {
+                            st.entries.insert(rc.0.metadata.name, (rc.0.handler, now));
+                        }
+                    }
+                    st.generation = st.generation.wrapping_add(1);
+                    rv = list.metadata.resource_version;
+                    needs_relist = false;
+                }
+                Err(_) => {
+                    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.watched = false;
+                    st.entries.clear();
+                    st.generation = st.generation.wrapping_add(1);
+                    drop(st);
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                        _ = stop.changed() => break,
+                    }
+                }
+            }
+        }
         let opts = WatchOptions {
             resource_version: rv.clone(),
+            allow_watch_bookmarks: true,
             ..WatchOptions::default()
         };
         let Ok(mut stream) = client
             .watch_typed::<RuntimeClassObj>(&ctx, NamespaceScope::Cluster, &opts)
             .await
         else {
+            let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+            st.watched = false;
+            st.entries.clear();
+            st.generation = st.generation.wrapping_add(1);
+            drop(st);
+            needs_relist = true;
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(2)) => continue,
                 _ = stop.changed() => break,
@@ -424,16 +471,15 @@ async fn run_runtime_class_watch<C: RkClient + 'static>(
                             (rc.0.handler, tokio::time::Instant::now()),
                         );
                     }
+                    st.generation = st.generation.wrapping_add(1);
                 }
                 Some(Ok(ClientWatchEvent::Deleted(rc))) => {
                     if !rc.0.metadata.resource_version.is_empty() {
                         rv = rc.0.metadata.resource_version;
                     }
-                    inner
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .entries
-                        .remove(&rc.0.metadata.name);
+                    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.entries.remove(&rc.0.metadata.name);
+                    st.generation = st.generation.wrapping_add(1);
                 }
                 Some(Ok(ClientWatchEvent::Bookmark {
                     resource_version, ..
@@ -442,8 +488,20 @@ async fn run_runtime_class_watch<C: RkClient + 'static>(
                         rv = resource_version;
                     }
                 }
+                None if !rv.is_empty() => {
+                    // Clean EOF with a valid resume RV: mark not-watched while reconnecting
+                    // and resume from `rv` without discarding current entries.
+                    break;
+                }
                 _ => {
+                    // Error / 410 Expired / empty RV: invalidate cached entries and relist
+                    // before re-enabling `watched = true`.
+                    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.watched = false;
+                    st.entries.clear();
+                    st.generation = st.generation.wrapping_add(1);
                     rv.clear();
+                    needs_relist = true;
                     break;
                 }
             }

@@ -283,8 +283,16 @@ impl core::fmt::Debug for ConnPool {
 }
 
 impl ConnPool {
+    fn sweep_expired(map: &mut BTreeMap<PoolKey, VecDeque<PooledConn>>) {
+        map.retain(|_, queue| {
+            queue.retain(|c| c.returned_at.elapsed() < IDLE_CONN_TTL && !c.sender.is_closed());
+            !queue.is_empty()
+        });
+    }
+
     fn checkout(&self, key: &PoolKey) -> Option<http1::SendRequest<Full<Bytes>>> {
         let mut map = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::sweep_expired(&mut map);
         let queue = map.get_mut(key)?;
         while let Some(conn) = queue.pop_back() {
             if conn.returned_at.elapsed() < IDLE_CONN_TTL && !conn.sender.is_closed() {
@@ -303,6 +311,7 @@ impl ConnPool {
             return;
         }
         let mut map = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::sweep_expired(&mut map);
         if !map.contains_key(&key) && map.len() >= MAX_POOLED_ORIGINS {
             // Evict the origin whose newest idle connection is oldest.
             let oldest = map
@@ -516,36 +525,21 @@ impl RegistryClient {
             image.registry(),
             &format!("/v2/{}/blobs/{digest}", image.repository()),
         );
-        match self
+        // Always verify using GET (not HEAD): registries may allow anonymous
+        // metadata HEAD requests while requiring credentials for actual blob
+        // downloads. Drop `_returner` without releasing so the connection with
+        // an unread body is closed cleanly rather than returned to the pool.
+        let (resp, _returner, auth) = self
             .request_with_auth_and_redirects(
-                Method::HEAD,
+                Method::GET,
                 &url,
                 image.registry(),
                 image.repository(),
                 None,
             )
-            .await
-        {
-            Ok((resp, returner, auth)) => {
-                drop(resp);
-                returner.release();
-                Ok(auth)
-            }
-            Err(err) if matches!(err.kind(), crate::error::ErrorKind::RegistryStatus { status: 405, .. }) => {
-                let (resp, _returner, auth) = self
-                    .request_with_auth_and_redirects(
-                        Method::GET,
-                        &url,
-                        image.registry(),
-                        image.repository(),
-                        None,
-                    )
-                    .await?;
-                drop(resp);
-                Ok(auth)
-            }
-            Err(err) => Err(err),
-        }
+            .await?;
+        drop(resp);
+        Ok(auth)
     }
 
     /// [`Self::fetch_blob_to_store`] plus the [`PullAuthOutcome`] the

@@ -1208,19 +1208,31 @@ struct InFlightSlot {
 struct CacheState {
     entries: HashMap<SourceKey, CacheEntry>,
     in_flight: HashMap<SourceKey, Arc<InFlightSlot>>,
-    watches: HashMap<SourceKey, tokio::task::JoinHandle<()>>,
+    /// Active background watch per key, paired with its monotonic watch generation
+    /// so an aborted/evicted watch can never resurrect an entry or remove a newer watch.
+    watches: HashMap<SourceKey, (u64, tokio::task::JoinHandle<()>)>,
     /// Per-pod set of referenced `SourceKey`s (keyed by pod UID).
     pod_refs: HashMap<String, HashSet<SourceKey>>,
     /// Reference counts across active pods (`SourceKey -> live pod count`).
     refcounts: HashMap<SourceKey, usize>,
     /// Monotonic revision counter bumped on every cache fill or watch update.
     next_rev: u64,
+    /// Monotonic watch generation counter.
+    next_watch_gen: u64,
+    /// Bumped only by asynchronous watch updates/deletes and refcount evictions
+    /// so callers can detect concurrent mutations during `fetch_volume_sources_cached`.
+    watch_update_seq: u64,
 }
 
 impl CacheState {
     fn bump_rev(&mut self) -> u64 {
         self.next_rev = self.next_rev.saturating_add(1);
         self.next_rev
+    }
+
+    fn bump_watch_gen(&mut self) -> u64 {
+        self.next_watch_gen = self.next_watch_gen.saturating_add(1);
+        self.next_watch_gen
     }
 
     fn dec_ref(&mut self, key: &SourceKey) -> Option<tokio::task::JoinHandle<()>> {
@@ -1234,7 +1246,8 @@ impl CacheState {
         if zero {
             self.refcounts.remove(key);
             self.entries.remove(key);
-            return self.watches.remove(key);
+            self.watch_update_seq = self.watch_update_seq.saturating_add(1);
+            return self.watches.remove(key).map(|(_, h)| h);
         }
         None
     }
@@ -1313,11 +1326,19 @@ impl VolumeSourceCache {
             .unwrap_or_else(PoisonError::into_inner)
             .watches
             .drain()
-            .map(|(_, h)| h)
+            .map(|(_, (_, h))| h)
             .collect();
         for h in handles {
             h.abort();
         }
+    }
+
+    /// Monotonic sequence bumped on every watch update/delete or refcount eviction.
+    pub(crate) fn watch_update_seq(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watch_update_seq
     }
 
     /// Number of currently cached objects (immutable + mutable).
@@ -1609,7 +1630,7 @@ impl VolumeSourceCache {
         if immutable {
             st.entries
                 .insert(key.clone(), CacheEntry::Immutable { payload, rev });
-            if let Some(h) = st.watches.remove(key) {
+            if let Some((_, h)) = st.watches.remove(key) {
                 h.abort();
             }
             return;
@@ -1630,15 +1651,17 @@ impl VolumeSourceCache {
         if already_watched || *stop.borrow() {
             return;
         }
+        let watch_gen = st.bump_watch_gen();
         let handle = tokio::spawn(run_source_watch(
             Arc::clone(&self.inner),
             Arc::clone(client),
             ctx.clone(),
             key.clone(),
             rv,
+            watch_gen,
             stop,
         ));
-        st.watches.insert(key.clone(), handle);
+        st.watches.insert(key.clone(), (watch_gen, handle));
     }
 }
 
@@ -1686,6 +1709,7 @@ async fn run_source_watch<C: RkClient + 'static>(
     ctx: RequestContext,
     key: SourceKey,
     rv: String,
+    watch_gen: u64,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     let opts = WatchOptions {
@@ -1697,7 +1721,9 @@ async fn run_source_watch<C: RkClient + 'static>(
     match key.kind {
         SourceKind::ConfigMap => {
             if let Ok(mut stream) = client.watch_typed::<ConfigMapObj>(&ctx, scope, &opts).await {
-                mark_watched(&inner, &key, true);
+                if !mark_watched(&inner, &key, watch_gen, true) {
+                    return;
+                }
                 loop {
                     let ev = tokio::select! {
                         ev = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next_event(cx)) => ev,
@@ -1707,12 +1733,12 @@ async fn run_source_watch<C: RkClient + 'static>(
                         Some(Ok(ClientWatchEvent::Added(cm) | ClientWatchEvent::Modified(cm))) => {
                             let imm = cm.0.immutable == Some(true);
                             let data = CachedPayload::ConfigMap(config_map_data(cm.0));
-                            if apply_watch_update(&inner, &key, data, imm) {
+                            if apply_watch_update(&inner, &key, watch_gen, data, imm) {
                                 break;
                             }
                         }
                         Some(Ok(ClientWatchEvent::Deleted(_))) => {
-                            apply_watch_delete(&inner, &key);
+                            apply_watch_delete(&inner, &key, watch_gen);
                             break;
                         }
                         Some(Ok(ClientWatchEvent::Bookmark { .. })) => {}
@@ -1723,7 +1749,9 @@ async fn run_source_watch<C: RkClient + 'static>(
         }
         SourceKind::Secret => {
             if let Ok(mut stream) = client.watch_typed::<SecretObj>(&ctx, scope, &opts).await {
-                mark_watched(&inner, &key, true);
+                if !mark_watched(&inner, &key, watch_gen, true) {
+                    return;
+                }
                 loop {
                     let ev = tokio::select! {
                         ev = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next_event(cx)) => ev,
@@ -1733,12 +1761,12 @@ async fn run_source_watch<C: RkClient + 'static>(
                         Some(Ok(ClientWatchEvent::Added(s) | ClientWatchEvent::Modified(s))) => {
                             let imm = s.0.immutable == Some(true);
                             let data = CachedPayload::Secret(secret_data(s.0));
-                            if apply_watch_update(&inner, &key, data, imm) {
+                            if apply_watch_update(&inner, &key, watch_gen, data, imm) {
                                 break;
                             }
                         }
                         Some(Ok(ClientWatchEvent::Deleted(_))) => {
-                            apply_watch_delete(&inner, &key);
+                            apply_watch_delete(&inner, &key, watch_gen);
                             break;
                         }
                         Some(Ok(ClientWatchEvent::Bookmark { .. })) => {}
@@ -1749,29 +1777,41 @@ async fn run_source_watch<C: RkClient + 'static>(
         }
     }
     let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(CacheEntry::Mutable { watched, .. }) = st.entries.get_mut(&key) {
-        *watched = false;
+    if st.watches.get(&key).is_some_and(|(g, _)| *g == watch_gen) {
+        if let Some(CacheEntry::Mutable { watched, .. }) = st.entries.get_mut(&key) {
+            *watched = false;
+        }
+        st.watches.remove(&key);
     }
-    st.watches.remove(&key);
 }
 
-fn mark_watched(inner: &Mutex<CacheState>, key: &SourceKey, flag: bool) {
+fn mark_watched(inner: &Mutex<CacheState>, key: &SourceKey, watch_gen: u64, flag: bool) -> bool {
     let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+    if !st.watches.get(key).is_some_and(|(g, _)| *g == watch_gen) {
+        return false;
+    }
     if let Some(CacheEntry::Mutable { watched, .. }) = st.entries.get_mut(key) {
         *watched = flag;
     }
+    true
 }
 
-/// Applies a watch `Added`/`Modified` event; returns `true` when the object
-/// became immutable and the watch can close permanently.
+/// Applies a watch `Added`/`Modified` event only if `watch_gen` still owns the
+/// key's active watch; returns `true` when the watch should stop (object became
+/// immutable or watch was superseded/evicted).
 fn apply_watch_update(
     inner: &Mutex<CacheState>,
     key: &SourceKey,
+    watch_gen: u64,
     payload: CachedPayload,
     immutable: bool,
 ) -> bool {
     let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+    if !st.watches.get(key).is_some_and(|(g, _)| *g == watch_gen) {
+        return true;
+    }
     let rev = st.bump_rev();
+    st.watch_update_seq = st.watch_update_seq.saturating_add(1);
     if immutable {
         st.entries
             .insert(key.clone(), CacheEntry::Immutable { payload, rev });
@@ -1790,12 +1830,13 @@ fn apply_watch_update(
     }
 }
 
-fn apply_watch_delete(inner: &Mutex<CacheState>, key: &SourceKey) {
-    inner
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entries
-        .remove(key);
+fn apply_watch_delete(inner: &Mutex<CacheState>, key: &SourceKey, watch_gen: u64) {
+    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+    if !st.watches.get(key).is_some_and(|(g, _)| *g == watch_gen) {
+        return;
+    }
+    st.entries.remove(key);
+    st.watch_update_seq = st.watch_update_seq.saturating_add(1);
 }
 
 /// Fetches every ConfigMap / Secret / bound token the pod's volumes and

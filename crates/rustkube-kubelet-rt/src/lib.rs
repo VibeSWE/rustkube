@@ -4014,7 +4014,14 @@ impl PodRuntime for RtPodRuntime {
         if let Some(v) = maybe_ver {
             inner.record_version_capabilities(&v);
         }
-        Ok(status.map(|s| inner.sandbox_info_with_meta(s)))
+        let Some(s) = status else {
+            return Ok(None);
+        };
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.sandbox_info_with_meta(s))
+            .await
+            .map(Some)
+            .map_err(|e| rt_err("pod sandbox meta", &e))
     }
 
     async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
@@ -4039,10 +4046,17 @@ impl PodRuntime for RtPodRuntime {
         if let Some(v) = maybe_ver {
             inner.record_version_capabilities(&v);
         }
-        Ok(list
-            .into_iter()
-            .map(|s| inner.sandbox_info_with_meta(s))
-            .collect())
+        if list.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            list.into_iter()
+                .map(|s| inner.sandbox_info_with_meta(s))
+                .collect()
+        })
+        .await
+        .map_err(|e| rt_err("list sandboxes meta", &e))
     }
 
     async fn create_container(&self, cfg: &ContainerConfig) -> Result<()> {

@@ -265,8 +265,13 @@ pub struct EventRecorder<C> {
     clock: SharedClock,
     seq: AtomicU64,
     tx: mpsc::Sender<SinkMsg>,
-    rx: Mutex<Option<mpsc::Receiver<SinkMsg>>>,
-    sink_task: Mutex<Option<JoinHandle<()>>>,
+    lifecycle: Mutex<SinkLifecycle>,
+}
+
+struct SinkLifecycle {
+    rx: Option<mpsc::Receiver<SinkMsg>>,
+    task: Option<JoinHandle<()>>,
+    closed: bool,
 }
 
 impl<C: RkClient + 'static> EventRecorder<C> {
@@ -299,30 +304,32 @@ impl<C: RkClient + 'static> EventRecorder<C> {
             clock,
             seq: AtomicU64::new(0),
             tx,
-            rx: Mutex::new(Some(rx)),
-            sink_task: Mutex::new(None),
+            lifecycle: Mutex::new(SinkLifecycle {
+                rx: Some(rx),
+                task: None,
+                closed: false,
+            }),
         }
     }
 
-    /// Starts the background sink task if it has not been started yet and a
-    /// Tokio runtime is active (idempotent).
-    pub fn start(&self) {
+    /// Starts the background sink task if it has not been started yet, has not
+    /// been shut down, and a Tokio runtime is active (idempotent).
+    pub fn start(&self) -> bool {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
+            return false;
         };
-        let rx = self
-            .rx
+        let mut lc = self
+            .lifecycle
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(rx) = rx {
-            let inner = Arc::clone(&self.inner);
-            let task = handle.spawn(run_sink(inner, rx));
-            *self
-                .sink_task
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(task);
+            .unwrap_or_else(PoisonError::into_inner);
+        if lc.closed {
+            return false;
         }
+        if let Some(rx) = lc.rx.take() {
+            let inner = Arc::clone(&self.inner);
+            lc.task = Some(handle.spawn(run_sink(inner, rx)));
+        }
+        lc.task.is_some()
     }
 
     /// `(sent, failed)` counters.
@@ -390,31 +397,49 @@ impl<C: RkClient + 'static> EventRecorder<C> {
     /// Enqueues an event for asynchronous background delivery (never blocks on
     /// API writes; errors and full-queue drops are counted, never propagated).
     pub async fn record(&self, target: &EventTarget, ty: EventType, reason: &str, message: &str) {
-        self.start();
+        if !self.start() {
+            let closed = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .closed;
+            if closed {
+                return;
+            }
+        }
         let ev = self.build(target, ty, reason, message);
         if self.tx.try_send(SinkMsg::Event(Box::new(ev))).is_err() {
             self.inner.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Waits until every event enqueued before this call has been processed by
-    /// the background sink task (useful for deterministic assertions in tests).
+    /// Waits (bounded by [`SHUTDOWN_FLUSH_GRACE`]) until every event enqueued
+    /// before this call has been processed by the background sink task.
     pub async fn flush(&self) {
-        self.start();
+        if !self.start() {
+            return;
+        }
         let (ack_tx, ack_rx) = oneshot::channel();
-        if self.tx.send(SinkMsg::Flush(ack_tx)).await.is_ok() {
-            drop(ack_rx.await);
+        if tokio::time::timeout(SHUTDOWN_FLUSH_GRACE, self.tx.send(SinkMsg::Flush(ack_tx)))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            drop(tokio::time::timeout(SHUTDOWN_FLUSH_GRACE, ack_rx).await);
         }
     }
 
     /// Gracefully flushes buffered events (bounded by [`SHUTDOWN_FLUSH_GRACE`])
     /// and stops the background sink task.
     pub async fn shutdown(&self) {
-        let task = self
-            .sink_task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let task = {
+            let mut lc = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            lc.closed = true;
+            lc.rx.take();
+            lc.task.take()
+        };
         let Some(mut task) = task else {
             return;
         };

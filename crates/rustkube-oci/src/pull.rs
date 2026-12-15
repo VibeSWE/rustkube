@@ -7,7 +7,7 @@ use std::future::Future;
 use std::hash::Hash;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
@@ -436,36 +436,93 @@ impl ImagePuller {
             });
         }
 
-        let used_unpacked = AtomicU64::new(0);
+        // Stage 3a: check warm layer cache and download/verify missing blobs
+        // concurrently (`MAX_CONCURRENT_LAYERS`), preserving manifest order.
+        enum PreparedLayer {
+            Warm {
+                dir: PathBuf,
+                unpacked_bytes: u64,
+            },
+            Cold {
+                desc: VerifiedLayerDescriptor,
+                blob_path: PathBuf,
+                blob_auth: Option<PullAuthOutcome>,
+            },
+        }
         let reference_ref = &reference;
-        let used_ref = &used_unpacked;
-        let layer_outcomes = try_run_bounded(
+        let require_privileged = self.unpack_options.require_privileged;
+        let prepared_layers = try_run_bounded(
             verified_layers.iter().copied(),
             MAX_CONCURRENT_LAYERS,
             |_idx, desc| async move {
-                let remaining_budget =
-                    max_total_unpacked.saturating_sub(used_ref.load(Ordering::Acquire));
-                let (layer_dir, layer_unpacked_bytes, layer_auth) = self
-                    .ensure_unpacked_layer(reference_ref, desc, max_layer, remaining_budget)
-                    .await?;
-                let next_total = used_ref
-                    .fetch_add(layer_unpacked_bytes, Ordering::AcqRel)
-                    .saturating_add(layer_unpacked_bytes);
-                if next_total > max_total_unpacked {
-                    return Err(Error::size_limit_exceeded(
-                        "total unpacked OCI image bytes",
-                        max_total_unpacked,
-                        next_total,
-                    ));
+                let store_check = self.store.clone();
+                let already = tokio::task::spawn_blocking(move || {
+                    store_check
+                        .cached_layer_for_blob(&desc, require_privileged)
+                        .map(|(dir, meta)| (dir, meta.uncompressed_bytes))
+                })
+                .await
+                .map_err(|err| Error::http("check layer cache join", err.to_string()))?;
+                if let Some((dir, unpacked_bytes)) = already {
+                    check_unpacked_len(
+                        desc.diff_id,
+                        unpacked_bytes,
+                        self.unpack_options.max_unpacked_bytes,
+                    )?;
+                    return Ok(PreparedLayer::Warm {
+                        dir,
+                        unpacked_bytes,
+                    });
                 }
-                Ok((desc.blob_digest, layer_dir, layer_auth))
+                let (blob_path, blob_auth) = self
+                    .ensure_blob(
+                        reference_ref,
+                        desc.blob_digest,
+                        Some(desc.compressed_size),
+                        max_layer,
+                    )
+                    .await?;
+                Ok(PreparedLayer::Cold {
+                    desc,
+                    blob_path,
+                    blob_auth,
+                })
             },
         )
         .await?;
 
-        let mut layer_dirs = Vec::with_capacity(layer_outcomes.len());
-        for (blob_digest, layer_dir, layer_auth) in layer_outcomes {
-            prov.note(blob_digest, layer_auth);
+        // Stage 3b: unpack cold layers sequentially under an exact, strictly
+        // enforced image-wide byte budget so concurrent cold layers can never
+        // collectively overshoot `max_total_unpacked_bytes`.
+        let mut total_unpacked: u64 = 0;
+        let mut layer_dirs = Vec::with_capacity(prepared_layers.len());
+        for (desc, prepared) in verified_layers.iter().copied().zip(prepared_layers) {
+            let (layer_dir, layer_unpacked_bytes, layer_auth) = match prepared {
+                PreparedLayer::Warm {
+                    dir,
+                    unpacked_bytes,
+                } => (dir, unpacked_bytes, None),
+                PreparedLayer::Cold {
+                    desc,
+                    blob_path,
+                    blob_auth,
+                } => {
+                    let remaining_budget = max_total_unpacked.saturating_sub(total_unpacked);
+                    let (dir, bytes) = self
+                        .unpack_prepared_layer(desc, blob_path, max_layer, remaining_budget)
+                        .await?;
+                    (dir, bytes, blob_auth)
+                }
+            };
+            total_unpacked = total_unpacked.saturating_add(layer_unpacked_bytes);
+            if total_unpacked > max_total_unpacked {
+                return Err(Error::size_limit_exceeded(
+                    "total unpacked OCI image bytes",
+                    max_total_unpacked,
+                    total_unpacked,
+                ));
+            }
+            prov.note(desc.blob_digest, layer_auth);
             layer_dirs.push(layer_dir);
         }
 
@@ -660,13 +717,31 @@ impl ImagePuller {
             .ensure_blob(reference, blob_digest, Some(compressed_size), max_bytes)
             .await?;
 
+        let (dir, bytes) = self
+            .unpack_prepared_layer(desc, blob_path, max_bytes, remaining_image_budget)
+            .await?;
+        Ok((dir, bytes, blob_auth))
+    }
+
+    async fn unpack_prepared_layer(
+        &self,
+        desc: VerifiedLayerDescriptor,
+        blob_path: PathBuf,
+        max_bytes: u64,
+        remaining_image_budget: u64,
+    ) -> Result<(PathBuf, u64)> {
+        let blob_digest = desc.blob_digest;
+        let diff_id = desc.diff_id;
+        let compression = desc.compression;
+        let compressed_size = desc.compressed_size;
+        let require_privileged = self.unpack_options.require_privileged;
+
         // The unpack cap is caller-specific: it is part of the flight key.
         let unpack_cap = self
             .unpack_options
             .max_unpacked_bytes
             .min(remaining_image_budget);
-        let (dir, bytes) = self
-            .layer_flight
+        self.layer_flight
             .do_work((desc, unpack_cap), || async {
                 let store_unpack = self.store.clone();
                 let mut opts = self.unpack_options.clone();
@@ -727,8 +802,7 @@ impl ImagePuller {
                 .await
                 .map_err(|err| Error::http("unpack layer join", err.to_string()))?
             })
-            .await?;
-        Ok((dir, bytes, blob_auth))
+            .await
     }
 }
 

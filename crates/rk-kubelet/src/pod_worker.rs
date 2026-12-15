@@ -1158,8 +1158,18 @@ impl<E: KubeletEnv> Worker<E> {
             // immediately after each sync pass so steady-state workers do not
             // pin fetched payloads in memory for the pod's lifetime.
             self.st.release_source_payloads();
+            // Re-check termination right before sleeping in case a deletion
+            // notification was consumed via `borrow_and_update()` during sync
+            // (e.g. `aborted()` or `StatusWrite::Gone`).
+            if self.should_terminate() {
+                break;
+            }
+            // Only extend to `STEADY_POD_RESYNC` for default-runtime pods when
+            // PLEG is active (pods selecting a `runtimeClassName` may be routed
+            // to a CRI backend without an event stream).
             let effective_resync = if self.st.steady_running
                 && self.sh.pleg_active()
+                && self.pod.spec.runtime_class_name.is_none()
                 && resync >= defaults::POD_RESYNC
             {
                 resync.max(defaults::STEADY_POD_RESYNC)
@@ -1987,8 +1997,15 @@ impl<E: KubeletEnv> Worker<E> {
         } else {
             None
         };
+        let watch_seq_before = self.sh.volume_cache.watch_update_seq();
         let mut pending = self.fetch_sources(true).await?;
-        let stamp_before_setup = self.current_volume_refresh_stamp();
+        let stamp_before_setup = if self.sh.volume_cache.watch_update_seq() == watch_seq_before {
+            self.current_volume_refresh_stamp()
+        } else {
+            // A watch updated/evicted a volume source concurrently with fetch;
+            // leave stamp `None` so the next refresh picks up the new revision.
+            None
+        };
         let plans = plan_volumes(&self.pod, &pending, &self.facts())?;
         let vols = Arc::clone(&self.sh.deps.volumes);
         let before_in_use = vols.volumes_in_use();
@@ -2058,8 +2075,13 @@ impl<E: KubeletEnv> Worker<E> {
         let Some(images) = Box::pin(self.resolve_image_volumes()).await? else {
             return Ok(false);
         };
+        let watch_seq_before = self.sh.volume_cache.watch_update_seq();
         let pending = self.fetch_sources(true).await?;
-        let stamp_before_setup = self.current_volume_refresh_stamp();
+        let stamp_before_setup = if self.sh.volume_cache.watch_update_seq() == watch_seq_before {
+            self.current_volume_refresh_stamp()
+        } else {
+            None
+        };
         let pending = if images.is_empty() {
             pending
         } else {
@@ -3256,6 +3278,10 @@ impl<E: KubeletEnv> Worker<E> {
                 self.st.resize_pending = None;
                 self.st.alloc = self.sh.alloc.allocated(&self.uid);
                 self.st.pod_alloc = self.sh.alloc.pod_level_alloc(&self.uid);
+                // Accepted resource allocations changed without necessarily
+                // changing metadata.generation; invalidate volume refresh stamp
+                // so downward API `resourceFieldRef` files re-materialise.
+                self.st.volume_refresh_stamp = None;
                 self.reproject();
                 self.st.resize_in_progress =
                     Some(self.resize_condition("PodResizeInProgress", None, "", ""));
@@ -4178,24 +4204,29 @@ impl<E: KubeletEnv> Worker<E> {
         if let Some(svc_inf) = self.sh.service_informer().filter(rk_informer::SharedIndexInformer::has_synced) {
             let lister = svc_inf.lister();
             let master = match lister.get("default", "kubernetes") {
-                Some(svc) => crate::lifecycle::service_link_env(&svc.0),
+                Some(svc) => Some(crate::lifecycle::service_link_env(&svc.0)),
                 None => match (
                     self.sh.config.kubernetes_service_host.as_deref(),
                     self.sh.config.kubernetes_service_port,
                 ) {
-                    (Some(host), Some(port)) => kubernetes_service_env(host, port),
-                    _ => Vec::new(),
+                    (Some(host), Some(port)) => Some(kubernetes_service_env(host, port)),
+                    // Master service absent from cache and no static config:
+                    // fall back to a live GET so reconnect/relist gaps never
+                    // silently emit an empty master service environment.
+                    _ => None,
                 },
             };
-            if self.pod.spec.enable_service_links == Some(false) {
-                return Ok(pod_service_env(&self.pod, &[], &master));
+            if let Some(master) = master {
+                if self.pod.spec.enable_service_links == Some(false) {
+                    return Ok(pod_service_env(&self.pod, &[], &master));
+                }
+                let services: Vec<v1::Service> = lister
+                    .list_namespace(self.pod.metadata.namespace.as_str())
+                    .into_iter()
+                    .map(|s| s.0.clone())
+                    .collect();
+                return Ok(pod_service_env(&self.pod, &services, &master));
             }
-            let services: Vec<v1::Service> = lister
-                .list_namespace(self.pod.metadata.namespace.as_str())
-                .into_iter()
-                .map(|s| s.0.clone())
-                .collect();
-            return Ok(pod_service_env(&self.pod, &services, &master));
         }
 
         // Fallback when no Service informer is synced yet (e.g. startup race or

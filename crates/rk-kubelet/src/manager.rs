@@ -1565,15 +1565,19 @@ async fn runtime_pump<E: KubeletEnv>(sh: Arc<Shared<E>>, mut rx: mpsc::Receiver<
     loop {
         let ev = tokio::select! {
             ev = rx.recv() => ev,
-            _ = stop.changed() => return,
+            _ = stop.changed() => break,
         };
-        let Some(ev) = ev else { return };
+        let Some(ev) = ev else { break };
         if ev.kind == RuntimeEventKind::ResyncAll {
             sh.registry.wake_all();
         } else if let Some(w) = sh.registry.waker(&ev.pod_uid) {
             w.notify_one();
         }
     }
+    // Clear `pleg_active` on stream exit and wake workers so healthy pods fall
+    // back to the shorter `POD_RESYNC` interval immediately.
+    sh.pleg_active.store(false, Ordering::Release);
+    sh.registry.wake_all();
 }
 
 async fn probe_pump<E: KubeletEnv>(sh: Arc<Shared<E>>, mut rx: mpsc::Receiver<ProbeEvent>) {
