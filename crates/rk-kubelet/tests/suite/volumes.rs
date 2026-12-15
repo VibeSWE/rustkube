@@ -1005,13 +1005,17 @@ fn local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only() {
     assert!(!gone.exists(), "a local PV path is never created");
 }
 
-/// Astra R1 P1 (rule 2): a pod-supplied `hostPath` root (here a host
-/// directory outside any runtime `--volume-root`) is never written to by the
-/// kubelet: a missing writable `subPath` fails closed instead of being
-/// created on the host, both for a hand-built mount and through
-/// `container_mounts`, while an `emptyDir` of the same pod still gets it.
+/// Upstream parity (`pkg/kubelet/kubelet_pods.go` `makeMounts` ->
+/// `SafeMakeDir`): a missing writable `subPath` beneath a pod-supplied
+/// `hostPath` root is created through the pinned root fd
+/// (`openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`), inheriting the root's
+/// mode; a symlink in the root or `..` still cannot steer creation out of
+/// it, a read-only mount creates nothing, and the `hostPath` root itself
+/// stays non-kubelet-managed (it is staged for the runtime by pinned inode).
 #[test]
-fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
+fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
+    use std::os::unix::fs::MetadataExt;
+
     use rk_kubelet::ErrorKind;
     use rk_kubelet::runtime::Mount;
     use rk_kubelet::volumes::{VolumeKind, VolumePlan, container_mounts};
@@ -1019,7 +1023,7 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
     let root = scratch("hostpath-subpath");
     let host_dir = root.join("host-outside-volume-root");
     std::fs::create_dir_all(&host_dir).expect("host dir");
-    std::fs::set_permissions(&host_dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    std::fs::set_permissions(&host_dir, std::fs::Permissions::from_mode(0o1777)).expect("chmod");
     let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
     let plans = vec![
         VolumePlan {
@@ -1038,9 +1042,21 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
                 fs_group: None,
             },
         },
+        VolumePlan {
+            name: "host-ro".to_owned(),
+            kind: VolumeKind::HostPath {
+                path: host_dir.to_str().expect("utf-8").to_owned(),
+                type_: "Directory".to_owned(),
+                read_only: true,
+            },
+        },
     ];
     let vols = mgr.setup("pod-hostpath-subpath-1", &plans).expect("setup");
+    // The hostPath root is not a kubelet-materialised volume (it is neither
+    // handed over as a private path nor removed on teardown); the creation
+    // allowance comes from `host_paths`, not from `kubelet_managed`.
     assert!(!vols.kubelet_managed.contains("host"));
+    assert!(!vols.managed.contains("host"));
     assert!(vols.kubelet_managed.contains("scratch"));
 
     let mut c = container("app");
@@ -1057,6 +1073,12 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
             sub_path: "created/by/kubelet".to_owned(),
             ..v1::VolumeMount::default()
         },
+        v1::VolumeMount {
+            name: "host-ro".to_owned(),
+            mount_path: "/host-ro".to_owned(),
+            sub_path: "ro-claim/missing".to_owned(),
+            ..v1::VolumeMount::default()
+        },
     ];
     let mounts = container_mounts(
         &c,
@@ -1070,19 +1092,104 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
         .iter()
         .find(|m| m.container_path == "/host")
         .expect("host mount");
-    assert!(!host.read_only && !host.atomic_writer);
+    assert!(!host.read_only && !host.atomic_writer && !host.kubelet_managed);
     assert!(
-        !host.create_missing_sub_path,
-        "hostPath is never kubelet-managed"
+        host.create_missing_sub_path,
+        "a writable hostPath subPath is created like upstream"
     );
-    let e = host.open_source().expect_err("missing hostPath subPath");
+    let fd = host.open_source().expect("hostPath subPath auto-mkdir");
+    let made = host_dir.join("created/by/kubelet");
+    let pinned = std::fs::File::from(fd).metadata().expect("fstat resolved");
+    let on_disk = std::fs::metadata(&made).expect("stat created");
+    assert!(on_disk.is_dir());
+    assert_eq!(
+        on_disk.mode() & 0o7777,
+        0o1777,
+        "root mode inherited (incl. sticky)"
+    );
+    assert_eq!(
+        (pinned.dev(), pinned.ino()),
+        (on_disk.dev(), on_disk.ino()),
+        "the bind source is the created directory"
+    );
+    // The second container of the upstream test mounts the same hostPath
+    // without a subPath and reads what the first wrote through it.
+    std::fs::write(made.join("test-file"), b"mount-tester new file").expect("write");
+    assert_eq!(
+        std::fs::read(host_dir.join("created/by/kubelet/test-file")).expect("read"),
+        b"mount-tester new file"
+    );
+    // A retry adopts the existing subPath (same inode, contents kept).
+    let again = std::fs::File::from(host.open_source().expect("existing subPath"))
+        .metadata()
+        .expect("fstat retry");
+    assert_eq!((again.dev(), again.ino()), (on_disk.dev(), on_disk.ino()));
+    assert_eq!(
+        std::fs::read(made.join("test-file")).expect("kept"),
+        b"mount-tester new file"
+    );
+    // Symlinks planted in the (container-writable) hostPath root never steer
+    // creation or resolution outside it: an absolute target, an in-tree
+    // target and a dangling one all fail under RESOLVE_NO_SYMLINKS.
+    let outside = root.join("outside-target");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::create_dir_all(host_dir.join("real")).expect("real dir");
+    std::os::unix::fs::symlink(&outside, host_dir.join("evil")).expect("symlink");
+    std::os::unix::fs::symlink(host_dir.join("real"), host_dir.join("in-tree")).expect("in-tree");
+    std::os::unix::fs::symlink(host_dir.join("nowhere"), host_dir.join("dangling"))
+        .expect("dangling");
+    for escape in [
+        "evil/rk-never-created",
+        "in-tree/planted",
+        "dangling/x",
+        "../outside",
+    ] {
+        let m = Mount {
+            sub_path: escape.to_owned(),
+            ..host.clone()
+        };
+        let e = m.open_source().expect_err(escape);
+        assert_eq!(e.kind(), ErrorKind::Config, "{escape}: {}", e.detail());
+    }
+    assert!(!outside.join("rk-never-created").exists());
+    assert!(!host_dir.join("real/planted").exists());
+    assert!(!host_dir.join("nowhere").exists());
+    assert!(!root.join("outside").exists());
+    // An intermediate component that is a regular file is a wrong type, not
+    // a directory to create through.
+    std::fs::write(host_dir.join("plain-file"), b"x").expect("plain file");
+    let not_dir = Mount {
+        sub_path: "plain-file/child".to_owned(),
+        ..host.clone()
+    };
+    let e = not_dir.open_source().expect_err("file as intermediate");
     assert_eq!(e.kind(), ErrorKind::Config, "{}", e.detail());
-    assert!(
-        !host_dir.join("created").exists(),
-        "the kubelet must never create a directory beneath a hostPath root"
+    assert!(host_dir.join("plain-file").is_file());
+    // A read-only volume claim still refuses creation (`open_source` is
+    // defense in depth) and the mount flag is already cleared.
+    let host_ro = mounts
+        .iter()
+        .find(|m| m.container_path == "/host-ro")
+        .expect("read-only hostPath mount");
+    assert!(host_ro.read_only && !host_ro.create_missing_sub_path);
+    assert_eq!(
+        host_ro.open_source().map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Config)
     );
+    assert!(!host_dir.join("ro-claim").exists());
+    // A read-only mount never creates a missing subPath.
+    let ro = Mount {
+        sub_path: "read-only/missing".to_owned(),
+        read_only: true,
+        ..host.clone()
+    };
+    assert_eq!(
+        ro.open_source().map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Config)
+    );
+    assert!(!host_dir.join("read-only").exists());
     // Even a hand-built writable mount of the hostPath handle without the
-    // kubelet-managed flag creates nothing.
+    // creation flag creates nothing.
     let hand = Mount {
         host_path: host_dir.clone(),
         root: vols.handles.get("host").cloned(),
@@ -1099,11 +1206,7 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
         hand.open_source().map_err(|e| e.kind()).err(),
         Some(ErrorKind::Config)
     );
-    assert_eq!(
-        std::fs::read_dir(&host_dir).expect("read host dir").count(),
-        0,
-        "host directory untouched"
-    );
+    assert!(!host_dir.join("other").exists());
     // The kubelet-managed emptyDir of the same pod still auto-creates.
     let scratch_mount = mounts
         .iter()
@@ -1133,8 +1236,12 @@ fn nested_writable_sub_path_creation_preserves_setgid() {
 
     assert_eq!(sub_path_dir_mode(0o42770), 0o2770);
     assert_eq!(sub_path_dir_mode(0o40777), 0o777);
+    // Sticky (a `/tmp` hostPath root) survives; setuid never does.
+    assert_eq!(sub_path_dir_mode(0o41777), 0o1777);
+    assert_eq!(sub_path_dir_mode(0o44755), 0o755);
     assert_eq!(sub_path_dir_mode(0o42000), 0o750);
     assert_eq!(sub_path_dir_mode(0o40000), 0o750);
+    assert_eq!(sub_path_dir_mode(0o41000), 0o750);
 
     let root = scratch("setgid-subpath");
     let mgr = HostVolumeManager::new(&root, false);
@@ -1172,6 +1279,185 @@ fn nested_writable_sub_path_creation_preserves_setgid() {
         assert_eq!(md.gid(), root_meta.gid(), "{p}: group inherited");
     }
     mgr.teardown("pod-setgid-1").expect("teardown");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// `Mount::pin_source` resolves `subPath` once via `open_source` and returns a
+/// `Mount` rooted at that resolved `O_PATH` fd (`sub_path == ""`,
+/// `atomic_writer == false`, `create_missing_sub_path == false`), folding the
+/// resolved path into `host_path` (recovering the concrete symlink-free target
+/// beneath `host_path` for `atomic_writer` volumes).
+#[test]
+fn mount_pin_source_reroots_plain_and_atomic_writer_sub_paths() {
+    use std::os::unix::fs::MetadataExt;
+
+    use rk_kubelet::ErrorKind;
+    use rk_kubelet::runtime::Mount;
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan};
+
+    let root = scratch("pin-source");
+    let mgr = HostVolumeManager::new(&root, false);
+    let plans = vec![
+        VolumePlan {
+            name: "data".to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: false,
+                size_limit: None,
+                fs_group: None,
+            },
+        },
+        VolumePlan {
+            name: "cfg".to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: false,
+                size_limit: None,
+                fs_group: None,
+            },
+        },
+    ];
+    let vols = mgr.setup("pod-pin-1", &plans).expect("setup");
+    let data_dir = vols.paths.get("data").cloned().expect("data path");
+    let data_handle = vols.handles.get("data").cloned();
+    std::fs::write(data_dir.join("file.txt"), b"hello").expect("write file");
+    std::os::unix::fs::symlink(data_dir.join("file.txt"), data_dir.join("in-tree-link"))
+        .expect("symlink");
+
+    // 1. Existing file subPath: re-rooted on the file inode, flags cleared.
+    let file_mount = Mount {
+        host_path: data_dir.clone(),
+        root: data_handle.clone(),
+        sub_path: "file.txt".to_owned(),
+        container_path: "/etc/file.txt".to_owned(),
+        read_only: true,
+        atomic_writer: false,
+        kubelet_managed: true,
+        create_missing_sub_path: true,
+        is_host_path: false,
+        propagation: Default::default(),
+    };
+    let pinned_file = file_mount.pin_source().expect("pin existing file");
+    assert!(pinned_file.sub_path.is_empty());
+    assert!(!pinned_file.atomic_writer);
+    assert!(!pinned_file.create_missing_sub_path);
+    assert_eq!(pinned_file.host_path, data_dir.join("file.txt"));
+    let file_md = std::fs::metadata(data_dir.join("file.txt")).expect("stat file");
+    assert_eq!(
+        pinned_file.pinned_id(),
+        Some((file_md.dev(), file_md.ino()))
+    );
+    pinned_file
+        .verify_host_path()
+        .expect("pinned file verify_host_path");
+
+    // 2. Missing writable subPath: created once and pinned to the new dir inode.
+    let rw_missing = Mount {
+        host_path: data_dir.clone(),
+        root: data_handle.clone(),
+        sub_path: "made/nested".to_owned(),
+        container_path: "/work".to_owned(),
+        read_only: false,
+        atomic_writer: false,
+        kubelet_managed: true,
+        create_missing_sub_path: true,
+        is_host_path: false,
+        propagation: Default::default(),
+    };
+    let pinned_dir = rw_missing.pin_source().expect("pin created dir");
+    assert!(pinned_dir.sub_path.is_empty());
+    assert!(!pinned_dir.create_missing_sub_path);
+    assert_eq!(pinned_dir.host_path, data_dir.join("made/nested"));
+    let dir_md = std::fs::metadata(data_dir.join("made/nested")).expect("stat dir");
+    assert_eq!(pinned_dir.pinned_id(), Some((dir_md.dev(), dir_md.ino())));
+    pinned_dir
+        .verify_host_path()
+        .expect("pinned dir verify_host_path");
+
+    // 3. Read-only missing subPath: refused and creates nothing.
+    let ro_missing = Mount {
+        sub_path: "never/created".to_owned(),
+        read_only: true,
+        create_missing_sub_path: true,
+        ..rw_missing.clone()
+    };
+    let e = ro_missing.pin_source().expect_err("ro missing refused");
+    assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+    assert!(!data_dir.join("never").exists());
+
+    // 4. Symlink / escape subPath on non-atomic-writer: refused.
+    for bad in ["../escape", "in-tree-link"] {
+        let m = Mount {
+            sub_path: bad.to_owned(),
+            ..file_mount.clone()
+        };
+        let e = m.pin_source().expect_err(bad);
+        assert_eq!(e.kind(), ErrorKind::Config, "{bad}: {e}");
+    }
+
+    // 5. Empty subPath: host_path preserved, flags cleared, pinned to volume root.
+    let whole = Mount {
+        sub_path: String::new(),
+        atomic_writer: true,
+        create_missing_sub_path: true,
+        ..file_mount.clone()
+    };
+    let pinned_whole = whole.pin_source().expect("pin whole root");
+    assert!(pinned_whole.sub_path.is_empty());
+    assert!(!pinned_whole.atomic_writer);
+    assert!(!pinned_whole.create_missing_sub_path);
+    assert_eq!(pinned_whole.host_path, data_dir);
+    let root_md = std::fs::metadata(&data_dir).expect("stat root");
+    assert_eq!(
+        pinned_whole.pinned_id(),
+        Some((root_md.dev(), root_md.ino()))
+    );
+
+    // 6. Atomic-writer subPath (ConfigMap/Secret `..data` symlink layout):
+    //    recovers the concrete symlink-free target beneath host_path.
+    let cfg_dir = vols.paths.get("cfg").cloned().expect("cfg path");
+    let cfg_handle = vols.handles.get("cfg").cloned();
+    let gen_dir = cfg_dir.join("..2026_12_15_00_00_00.1");
+    std::fs::create_dir(&gen_dir).expect("gen dir");
+    let concrete = gen_dir.join("app.conf");
+    std::fs::write(&concrete, b"k=v\n").expect("write conf");
+    std::os::unix::fs::symlink("..2026_12_15_00_00_00.1", cfg_dir.join("..data"))
+        .expect("..data symlink");
+    std::os::unix::fs::symlink("..data/app.conf", cfg_dir.join("app.conf")).expect("key symlink");
+    let aw = Mount {
+        host_path: cfg_dir.clone(),
+        root: cfg_handle,
+        sub_path: "app.conf".to_owned(),
+        container_path: "/etc/app.conf".to_owned(),
+        read_only: true,
+        atomic_writer: true,
+        kubelet_managed: true,
+        create_missing_sub_path: false,
+        is_host_path: false,
+        propagation: Default::default(),
+    };
+    let pinned_aw = aw.pin_source().expect("pin atomic_writer");
+    assert!(pinned_aw.sub_path.is_empty());
+    assert!(!pinned_aw.atomic_writer);
+    assert!(!pinned_aw.create_missing_sub_path);
+    assert_eq!(pinned_aw.host_path, concrete);
+    let conf_md = std::fs::metadata(&concrete).expect("stat conf");
+    assert_eq!(pinned_aw.pinned_id(), Some((conf_md.dev(), conf_md.ino())));
+    pinned_aw
+        .verify_host_path()
+        .expect("concrete atomic_writer path is symlink-free");
+
+    drop((
+        pinned_file,
+        pinned_dir,
+        pinned_whole,
+        pinned_aw,
+        file_mount,
+        rw_missing,
+        ro_missing,
+        whole,
+        aw,
+        vols,
+    ));
+    mgr.teardown("pod-pin-1").expect("teardown");
     std::fs::remove_dir_all(&root).ok();
 }
 

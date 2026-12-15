@@ -109,53 +109,14 @@ struct TermVolume {
     ident: Option<(u64, u64)>,
 }
 
-/// `m` re-rooted at its resolved bind target `fd` (from
-/// [`Mount::open_source`]): the pinned root becomes that very inode, the
-/// `subPath` is folded into [`Mount::host_path`] and emptied. Every runtime
-/// then verifies the target's own `(st_dev, st_ino)` at bind time
-/// (`rustkube-rt` `root_identity`, CRI staging of the pinned fd) instead of
-/// re-resolving the `subPath` after the kubelet identified it.
-///
-/// For atomic-writer (ConfigMap / Secret / projected) mounts with a non-empty
-/// `subPath`, the concrete symlink-free target path beneath `m.host_path` is
-/// recovered from `fd` so `root_identity` pins that exact file too. A mount
-/// without `subPath` already pins the target via its root handle.
-fn pin_bind_target(m: &Mount, fd: std::os::fd::OwnedFd) -> Result<Mount> {
-    if m.sub_path.is_empty() {
-        return Ok(m.clone());
-    }
-    let host_path = if m.atomic_writer {
-        use std::os::fd::AsRawFd as _;
-        let link =
-            std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).map_err(|e| {
-                err(
-                    ErrorKind::Volume,
-                    format!("resolve pinned atomic-writer mount path: {e}"),
-                )
-            })?;
-        let canon_root =
-            std::fs::canonicalize(&m.host_path).unwrap_or_else(|_| m.host_path.clone());
-        let rel = link
-            .strip_prefix(&canon_root)
-            .or_else(|_| link.strip_prefix(&m.host_path))
-            .map_err(|_err| {
-                err(
-                    ErrorKind::Volume,
-                    "pinned atomic-writer termination-message target escapes volume root",
-                )
-            })?;
-        m.host_path.join(rel)
-    } else {
-        m.host_path.join(&m.sub_path)
-    };
-    Ok(Mount {
-        host_path,
-        root: Some(VolumeHandle::new(fd)),
-        sub_path: String::new(),
-        atomic_writer: false,
-        create_missing_sub_path: false,
-        ..m.clone()
-    })
+/// `m` re-rooted at its resolved bind target ([`Mount::pin_source`]): the
+/// pinned root becomes that very inode, the `subPath` is folded into
+/// [`Mount::host_path`] and emptied. Every runtime then verifies the target's
+/// own `(st_dev, st_ino)` at bind time (`rustkube-rt` `root_identity`, CRI
+/// staging of the pinned fd) instead of re-resolving the `subPath` after the
+/// kubelet identified it.
+fn pin_bind_target(m: &Mount) -> Result<Mount> {
+    m.pin_source()
 }
 
 /// Where an exited incarnation's termination message is read from.
@@ -5139,8 +5100,17 @@ impl<E: KubeletEnv> Worker<E> {
         let uid = self.uid.clone();
         let f = file.clone();
         let (bound, ident) = tokio::task::spawn_blocking(move || {
-            let fd = mount.open_source()?;
-            let ident = crate::termination::ident_of(&fd).map_err(|e| {
+            let pinned = pin_bind_target(&mount)?;
+            let Some(root) = pinned.root.as_ref() else {
+                return Err(err(
+                    ErrorKind::Volume,
+                    format!(
+                        "identify the termination-message mount {:?}: volume root is not pinned",
+                        mount.container_path
+                    ),
+                ));
+            };
+            let ident = crate::termination::ident_of(root).map_err(|e| {
                 err(
                     ErrorKind::Volume,
                     format!(
@@ -5157,7 +5127,6 @@ impl<E: KubeletEnv> Worker<E> {
                 };
                 vols.write_termination_source(&uid, &f, rec.encode().as_bytes())?;
             }
-            let pinned = pin_bind_target(&mount, fd)?;
             Ok::<_, Error>((pinned, ident))
         })
         .await
@@ -5966,7 +5935,12 @@ impl<E: KubeletEnv> Worker<E> {
             &|s| s.to_owned(),
         ) {
             Ok(ms) => match ms.into_iter().next() {
-                Some(mount) => {
+                Some(mut mount) => {
+                    // Reading a termination message must never create
+                    // anything: the subPath existed when the container
+                    // started, and a fresh empty directory cannot hold the
+                    // message. Only resolve what is already there.
+                    mount.create_missing_sub_path = false;
                     let v = TermVolume {
                         mount,
                         ident: rec.ident,

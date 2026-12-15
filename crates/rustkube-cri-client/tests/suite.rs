@@ -1658,13 +1658,19 @@ async fn deadlines_and_errors_propagate() {
     assert!(e.detail().contains("Unauthenticated"), "{e}");
     assert_eq!(srv.mock.count("CreateContainer"), 0);
 
-    // subPath mounts and stray log paths fail closed before the runtime.
+    // Missing read-only subPath mounts and stray log paths fail closed before
+    // the runtime.
     let mut c = container("u1", "app", logs.path());
     if let Some(m) = c.mounts.first_mut() {
         m.sub_path = "nested".to_owned();
+        m.read_only = true;
     }
-    let e = rt.create_container(&c).await.expect_err("subPath");
-    assert_eq!(e.kind(), ErrorKind::Unsupported);
+    let e = rt
+        .create_container(&c)
+        .await
+        .expect_err("ro missing subPath");
+    assert_eq!(e.kind(), ErrorKind::Config);
+    assert!(!volume_dir(logs.path(), "u1", "app").join("nested").exists());
     let mut c = container("u1", "app", logs.path());
     c.log_path = "/elsewhere/0.log".to_owned();
     let e = rt.create_container(&c).await.expect_err("log path");
@@ -2748,6 +2754,327 @@ async fn host_path_volumes_never_take_the_direct_path() {
         volume_dir(logs.path(), "u", "managed")
     );
     // Detach any staged mount before the mock goes (privileged runs).
+    rt.remove_sandbox("u").await.expect("remove sandbox");
+    srv.stop().await;
+}
+
+/// CRI `subPath` support: a non-empty `subPath` is resolved once via
+/// `Mount::pin_source()` and **always** staged from its pinned inode under
+/// `staging_root` (never handed to CRI by joined path, even for
+/// `kubelet_managed` volumes). Read-only missing `subPath`s are refused
+/// without creating anything; symlink / escape `subPath`s are refused;
+/// `subPath` combined with a propagating `mountPropagation` is refused
+/// without creating anything; unproven staging visibility refuses before
+/// creation.
+#[tokio::test]
+async fn sub_path_mounts_are_staged_from_the_pinned_inode() {
+    use rk_kubelet::runtime::MountPropagation as P;
+
+    let mut srv = MockServer::start("subpath").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    rt.create_sandbox(&SandboxConfig {
+        privileged: true,
+        ..sandbox("u", rt.handler())
+    })
+    .await
+    .expect("sandbox");
+
+    // 1. Read-only missing subPath is refused (`Config`) and creates nothing,
+    //    even if `create_missing_sub_path` is set.
+    let mut ro_missing = container("u", "ro-missing", logs.path());
+    let ro_vol = volume_dir(logs.path(), "u", "ro-missing");
+    if let Some(m) = ro_missing.mounts.first_mut() {
+        m.sub_path = "absent/dir".to_owned();
+        m.read_only = true;
+        m.create_missing_sub_path = true;
+    }
+    let e = rt
+        .create_container(&ro_missing)
+        .await
+        .expect_err("ro missing subPath");
+    assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+    assert!(!ro_vol.join("absent").exists(), "must create nothing");
+    assert_nothing_staged(&rt.staging_dir("u", Some(&ro_missing.id)).expect("dir"));
+
+    // 2. Symlink and escape subPaths on non-atomic-writer volumes are refused
+    //    (`Config`) before `CreateContainer` and stage nothing.
+    let outside = TempDir::new("subpath-outside");
+    let escape_target = outside.path().join("secret");
+    std::fs::write(&escape_target, b"nope").expect("outside file");
+    let sym_vol = volume_dir(logs.path(), "u", "sym");
+    std::fs::create_dir_all(sym_vol.join("real")).expect("real dir");
+    std::os::unix::fs::symlink(&escape_target, sym_vol.join("escape-link"))
+        .expect("escape symlink");
+    std::os::unix::fs::symlink(sym_vol.join("real"), sym_vol.join("in-tree-link"))
+        .expect("in-tree symlink");
+    for (label, bad) in [
+        ("dotdot", "../escape"),
+        ("abs", "/etc/passwd"),
+        ("escape-link", "escape-link"),
+        ("in-tree-link", "in-tree-link"),
+    ] {
+        let mut c = container("u", "sym", logs.path());
+        if let Some(m) = c.mounts.first_mut() {
+            m.sub_path = bad.to_owned();
+        }
+        let e = rt.create_container(&c).await.expect_err(label);
+        assert_eq!(e.kind(), ErrorKind::Config, "{label}: {e}");
+        assert_nothing_staged(&rt.staging_dir("u", Some(&c.id)).expect("dir"));
+    }
+
+    // 3. subPath + mountPropagation != None is refused (`Unsupported`) even on
+    //    a privileged writable container where propagation alone is authorized,
+    //    and creates no missing subPath directory.
+    for (name, prop) in [
+        ("prop-h2c", P::HostToContainer),
+        ("prop-bidi", P::Bidirectional),
+    ] {
+        let mut c = container("u", name, logs.path());
+        c.security.privileged = true;
+        let vol = volume_dir(logs.path(), "u", name);
+        if let Some(m) = c.mounts.first_mut() {
+            m.kubelet_managed = false;
+            m.is_host_path = true;
+            m.read_only = false;
+            m.sub_path = "would-not-create".to_owned();
+            m.create_missing_sub_path = true;
+            m.propagation = prop;
+        }
+        let e = rt.create_container(&c).await.expect_err(name);
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "{name}: {e}");
+        assert!(
+            !vol.join("would-not-create").exists(),
+            "{name}: refused subPath+propagation must create nothing"
+        );
+        assert_nothing_staged(&rt.staging_dir("u", Some(&c.id)).expect("dir"));
+    }
+    assert_eq!(
+        srv.mock.count("CreateContainer"),
+        0,
+        "all refused before CreateContainer"
+    );
+
+    // 4. Unproven staging visibility refuses a subPath mount (`Volume`,
+    //    "would not be visible") BEFORE creating a missing writable subPath,
+    //    even for a kubelet-managed volume.
+    let hidden = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path()))
+        .expect("connect")
+        .with_mount_namespace_probe(Arc::new(OtherMountNamespace::new(false, PeerView::Pinned)));
+    hidden
+        .create_sandbox(&sandbox("u-hidden", hidden.handler()))
+        .await
+        .expect("hidden sandbox");
+    let mut c_hidden = container("u-hidden", "sub-hidden", logs.path());
+    let hidden_vol = volume_dir(logs.path(), "u-hidden", "sub-hidden");
+    if let Some(m) = c_hidden.mounts.first_mut() {
+        m.sub_path = "never-created".to_owned();
+        m.create_missing_sub_path = true;
+    }
+    let e = hidden
+        .create_container(&c_hidden)
+        .await
+        .expect_err("unproven visibility");
+    assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+    assert!(e.detail().contains("would not be visible"), "{e}");
+    assert!(
+        !hidden_vol.join("never-created").exists(),
+        "unproven visibility must not create subPath"
+    );
+    assert_nothing_staged(
+        &hidden
+            .staging_dir("u-hidden", Some(&c_hidden.id))
+            .expect("dir"),
+    );
+    hidden
+        .remove_sandbox("u-hidden")
+        .await
+        .expect("remove hidden sandbox");
+
+    // 5. Kubelet-managed volume with existing directory subPath, existing
+    //    read-only file subPath, atomic-writer ConfigMap-style subPath, and
+    //    hostPath writable missing subPath: NEVER handed by joined path;
+    //    always staged from the pinned target inode (or refused with `Volume`
+    //    without `CAP_SYS_ADMIN`).
+    let mut created_idx = 0usize;
+
+    // 5a. Kubelet-managed directory subPath (never handed directly by joined path).
+    let mut km_dir = container("u", "km-dir", logs.path());
+    let km_vol = volume_dir(logs.path(), "u", "km-dir");
+    let km_sub = km_vol.join("nested/dir");
+    std::fs::create_dir_all(&km_sub).expect("km sub dir");
+    if let Some(m) = km_dir.mounts.first_mut() {
+        m.sub_path = "nested/dir".to_owned();
+    }
+    let res = rt.create_container(&km_dir).await;
+    if has_cap_sys_admin() {
+        res.expect("CAP_SYS_ADMIN: km-dir subPath must be staged");
+        let staged = created_mount(&srv, created_idx);
+        created_idx += 1;
+        let dir = rt.staging_dir("u", Some(&km_dir.id)).expect("staging dir");
+        assert_eq!(staged, dir.join("0"), "staged under staging_root");
+        assert_ne!(staged, km_sub, "never the joined subPath");
+        let (a, b, r) = (
+            std::fs::metadata(&staged).expect("staged"),
+            std::fs::metadata(&km_sub).expect("sub"),
+            std::fs::metadata(&km_vol).expect("vol root"),
+        );
+        assert_eq!(
+            (a.dev(), a.ino()),
+            (b.dev(), b.ino()),
+            "pinned subPath inode"
+        );
+        assert_ne!(
+            (a.dev(), a.ino()),
+            (r.dev(), r.ino()),
+            "not the volume root"
+        );
+        rt.start_container(&km_dir.id).await.expect("start km-dir");
+        rt.remove_container(&km_dir.id)
+            .await
+            .expect("remove km-dir");
+        assert!(!staged.exists(), "unstaged on container removal");
+    } else {
+        let e = res.expect_err("no CAP_SYS_ADMIN: refused");
+        assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+        assert!(e.detail().contains("cannot be staged"), "{e}");
+    }
+
+    // 5b. Read-only existing file subPath (kubelet-managed): works via staging
+    //     and preserves read-only on the CRI mount.
+    let mut ro_file = container("u", "ro-file", logs.path());
+    let ro_file_vol = volume_dir(logs.path(), "u", "ro-file");
+    let ro_target = ro_file_vol.join("config.toml");
+    std::fs::write(&ro_target, b"mode = \"strict\"\n").expect("write ro file");
+    if let Some(m) = ro_file.mounts.first_mut() {
+        m.sub_path = "config.toml".to_owned();
+        m.read_only = true;
+        m.create_missing_sub_path = false;
+    }
+    let res = rt.create_container(&ro_file).await;
+    if has_cap_sys_admin() {
+        res.expect("CAP_SYS_ADMIN: ro file subPath must be staged");
+        let staged = created_mount(&srv, created_idx);
+        let cri_mount = srv
+            .mock
+            .st()
+            .create_requests
+            .get(created_idx)
+            .and_then(|r| r.config.as_ref()?.mounts.first().cloned())
+            .expect("cri mount");
+        created_idx += 1;
+        assert!(cri_mount.readonly, "read-only preserved");
+        assert_ne!(staged, ro_target, "never the joined file path");
+        let (a, b) = (
+            std::fs::metadata(&staged).expect("staged"),
+            std::fs::metadata(&ro_target).expect("target"),
+        );
+        assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()), "pinned file inode");
+        rt.start_container(&ro_file.id)
+            .await
+            .expect("start ro-file");
+        rt.remove_container(&ro_file.id)
+            .await
+            .expect("remove ro-file");
+        assert!(!staged.exists(), "unstaged on container removal");
+    } else {
+        let e = res.expect_err("no CAP_SYS_ADMIN: refused");
+        assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+        assert!(e.detail().contains("cannot be staged"), "{e}");
+    }
+
+    // 5c. Atomic-writer (ConfigMap/Secret `..data` symlink) read-only subPath:
+    //     follows internal `..data` symlink once via `pin_source()` and stages
+    //     the concrete target inode.
+    let mut aw = container("u", "aw-cm", logs.path());
+    let aw_vol = volume_dir(logs.path(), "u", "aw-cm");
+    let gen_dir = aw_vol.join("..2026_12_15_00_00_00.1");
+    std::fs::create_dir(&gen_dir).expect("gen dir");
+    let concrete = gen_dir.join("key");
+    std::fs::write(&concrete, b"secret-val").expect("write key");
+    std::os::unix::fs::symlink("..2026_12_15_00_00_00.1", aw_vol.join("..data"))
+        .expect("..data symlink");
+    std::os::unix::fs::symlink("..data/key", aw_vol.join("key")).expect("key symlink");
+    if let Some(m) = aw.mounts.first_mut() {
+        m.sub_path = "key".to_owned();
+        m.read_only = true;
+        m.atomic_writer = true;
+        m.create_missing_sub_path = false;
+    }
+    let res = rt.create_container(&aw).await;
+    if has_cap_sys_admin() {
+        res.expect("CAP_SYS_ADMIN: atomic_writer subPath must be staged");
+        let staged = created_mount(&srv, created_idx);
+        created_idx += 1;
+        assert_ne!(staged, aw_vol.join("key"), "never the symlink path");
+        assert_ne!(staged, concrete, "never the concrete path directly");
+        let (a, b) = (
+            std::fs::metadata(&staged).expect("staged"),
+            std::fs::metadata(&concrete).expect("concrete"),
+        );
+        assert_eq!(
+            (a.dev(), a.ino()),
+            (b.dev(), b.ino()),
+            "pinned atomic_writer inode"
+        );
+        rt.start_container(&aw.id).await.expect("start aw");
+        rt.remove_container(&aw.id).await.expect("remove aw");
+        assert!(!staged.exists(), "unstaged on container removal");
+    } else {
+        let e = res.expect_err("no CAP_SYS_ADMIN: refused");
+        assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+        assert!(e.detail().contains("cannot be staged"), "{e}");
+    }
+
+    // 5d. hostPath with writable missing subPath: created beneath the pinned
+    //     hostPath root and staged from its pinned inode.
+    let shared = TempDir::new("hp-sub-shared");
+    std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o777))
+        .expect("chmod 0777");
+    let hp_vol = shared.path().join("hostpath");
+    let mut hp = container("u", "hp-sub", logs.path());
+    if let Some(m) = hp.mounts.first_mut() {
+        m.root = Some(pinned_volume(&hp_vol));
+        m.host_path.clone_from(&hp_vol);
+        m.kubelet_managed = false;
+        m.is_host_path = true;
+        m.read_only = false;
+        m.sub_path = "created/sub".to_owned();
+        m.create_missing_sub_path = true;
+    }
+    let res = rt.create_container(&hp).await;
+    let hp_created = hp_vol.join("created/sub");
+    if has_cap_sys_admin() {
+        res.expect("CAP_SYS_ADMIN: hostPath subPath must be staged");
+        assert!(hp_created.is_dir(), "writable missing subPath created");
+        let staged = created_mount(&srv, created_idx);
+        let dir = rt.staging_dir("u", Some(&hp.id)).expect("staging dir");
+        assert_eq!(staged, dir.join("0"), "staged under staging_root");
+        assert_ne!(staged, hp_created, "never the joined hostPath");
+        let (a, b) = (
+            std::fs::metadata(&staged).expect("staged"),
+            std::fs::metadata(&hp_created).expect("created subPath"),
+        );
+        assert_eq!(
+            (a.dev(), a.ino()),
+            (b.dev(), b.ino()),
+            "pinned subPath inode"
+        );
+        rt.start_container(&hp.id).await.expect("start hp-sub");
+        rt.remove_container(&hp.id).await.expect("remove hp-sub");
+        assert!(!staged.exists(), "unstaged on container removal");
+    } else {
+        let e = res.expect_err("no CAP_SYS_ADMIN: refused");
+        assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+        assert!(e.detail().contains("cannot be staged"), "{e}");
+        assert_eq!(
+            srv.mock.count("CreateContainer"),
+            0,
+            "nothing created without CAP_SYS_ADMIN"
+        );
+    }
+
     rt.remove_sandbox("u").await.expect("remove sandbox");
     srv.stop().await;
 }

@@ -360,13 +360,18 @@ pub struct PodVolumes {
     pub managed: BTreeSet<String>,
     /// Volumes whose root the kubelet materialised itself beneath its own
     /// pods directory (`emptyDir`, payload volumes, published CSI volumes):
-    /// only beneath these may a missing writable `subPath` be created
+    /// these may have a missing writable `subPath` created beneath them
     /// ([`Mount::create_missing_sub_path`]). A pod-supplied `hostPath` is
-    /// never listed, so the kubelet never writes beneath a host directory
-    /// the runtime has not authorised (`rustkube-rt --volume-root`).
+    /// never listed: it is staged for the runtime by pinned inode, not handed
+    /// over as a private path. Writable `hostPath` mounts may still create a
+    /// missing `subPath` (upstream `makeMounts` -> `SafeMakeDir` does so for
+    /// every volume type), confined by the same strict fd-only walk beneath
+    /// the pinned root.
     pub kubelet_managed: BTreeSet<String>,
     /// Names of volumes backed by `hostPath` (whose source root may live
-    /// outside `--volume-root`).
+    /// outside `--volume-root`): like [`Self::kubelet_managed`] roots, a
+    /// writable mount of one may create a missing `subPath` beneath its
+    /// pinned root (never for a read-only mount).
     pub host_paths: BTreeSet<String>,
     /// `image` volumes ([`VolumeKind::Image`]): always bound read-only and
     /// resolving `subPath` without following any symlink
@@ -3743,7 +3748,17 @@ pub fn container_mounts(
                 read_only: effective_ro,
                 atomic_writer: read_only.contains(&vm.name) && !image,
                 kubelet_managed: vols.managed.contains(&vm.name),
-                create_missing_sub_path: vols.kubelet_managed.contains(&vm.name) && !image,
+                // Upstream `makeMounts` (`pkg/kubelet/kubelet_pods.go`)
+                // creates a missing writable `subPath` for every volume type,
+                // `hostPath` included (`SafeMakeDir` beneath the volume
+                // path). `Mount::open_source` keeps that confined to the
+                // pinned root and still refuses a read-only mount, so the
+                // flag is cleared for one (defense in depth: no mount ever
+                // asks for creation it must not perform).
+                create_missing_sub_path: !effective_ro
+                    && (vols.kubelet_managed.contains(&vm.name)
+                        || vols.host_paths.contains(&vm.name))
+                    && !image,
                 is_host_path: vols.host_paths.contains(&vm.name),
                 propagation,
             })

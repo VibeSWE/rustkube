@@ -403,12 +403,13 @@ pub struct Mount {
     /// container can write — resolves `subPath` with `RESOLVE_NO_SYMLINKS`.
     pub atomic_writer: bool,
     /// The kubelet may create a missing writable `subPath` beneath this
-    /// volume root ([`Mount::open_source`]). Set **only** for roots the
-    /// kubelet materialised itself under its own pods directory (`emptyDir`,
-    /// published CSI volumes) — never for a pod-supplied `hostPath`, whose
-    /// root the out-of-process runtime may still refuse (`--volume-root`):
-    /// the kubelet never writes beneath a host directory before the runtime
-    /// authorised the mount.
+    /// volume root ([`Mount::open_source`]). Set for roots the kubelet
+    /// materialised itself under its own pods directory (`emptyDir`,
+    /// published CSI volumes) and for pod-supplied `hostPath` roots
+    /// (upstream `makeMounts` -> `SafeMakeDir` creates the `subPath` for
+    /// every volume type): creation always goes through the pinned root fd
+    /// with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, never outside it, and
+    /// never for a read-only mount.
     pub create_missing_sub_path: bool,
     /// `true` when backed by a `hostPath` volume (may live outside the
     /// kubelet's `--volume-root`, verified by its pinned `root` identity).
@@ -424,10 +425,14 @@ pub struct Mount {
 }
 
 /// Permission bits a created `subPath` component inherits from its volume
-/// root: rwx for user/group/other **plus `setgid`** (`0o2000`), so the
-/// group inheritance of a volume prepared as `02770` (e.g. `fsGroup`)
-/// survives on every nested component.
-pub const SUB_PATH_INHERITED_MODE_BITS: u32 = 0o2777;
+/// root: rwx for user/group/other plus `setgid` (`0o2000`) and sticky
+/// (`0o1000`). `setgid` keeps the group inheritance of a volume prepared as
+/// `02770` (e.g. `fsGroup`) on every nested component; sticky keeps a
+/// `/tmp`-like `01777` root from producing a non-sticky world-writable
+/// directory (where any host user could unlink the container's files).
+/// `setuid` is deliberately never inherited (meaningless on Linux
+/// directories, and `rk-mount` only ever adds `S_ISGID | S_ISVTX`).
+pub const SUB_PATH_INHERITED_MODE_BITS: u32 = 0o3777;
 
 /// Mode of a created `subPath` component for a volume root mode `root_mode`:
 /// the root's [`SUB_PATH_INHERITED_MODE_BITS`], falling back to `0o750`
@@ -449,13 +454,16 @@ impl Mount {
     /// [`Self::atomic_writer`] volumes drop `RESOLVE_NO_SYMLINKS`, still
     /// failing escapes with `EXDEV`), yielding an `O_PATH` fd the runtime
     /// binds via `open_tree` / `/proc/self/fd`. For writable non-atomic-writer
-    /// mounts on a kubelet-managed root (`!read_only && !atomic_writer &&
-    /// create_missing_sub_path`), a missing `subPath` (`ENOENT`) is created
-    /// safely beneath the pinned root via [`rk_mount::ensure_dir_beneath_strict`]
-    /// (never following symlinks, inheriting the volume root's permission
-    /// and `setgid` bits — [`sub_path_dir_mode`]). A `hostPath` root is never
-    /// written to: a missing `subPath` there fails like any other. The
-    /// out-of-process runtime re-applies the strict open policy at launch time.
+    /// mounts on a kubelet-managed or `hostPath` root (`!read_only &&
+    /// !atomic_writer && create_missing_sub_path`), a missing `subPath`
+    /// (`ENOENT`) is created safely beneath the pinned root via
+    /// [`rk_mount::ensure_dir_beneath_strict`] (never following symlinks,
+    /// inheriting the volume root's permission and `setgid` bits —
+    /// [`sub_path_dir_mode`]). Upstream does the same for every volume type
+    /// (`makeMounts` -> `SafeMakeDir`); confinement is unchanged because the
+    /// walk is fd-only beneath the pinned root. A read-only mount never
+    /// creates anything. The out-of-process runtime re-applies the strict
+    /// open policy at launch time.
     ///
     /// An empty `subPath` binds the pinned root itself (a duplicate of the
     /// pinned fd, never a `"."` lookup), so whole-file volumes such as
@@ -490,8 +498,8 @@ impl Mount {
                 }) if !self.read_only && self.create_missing_sub_path => {
                     // Upstream `pkg/kubelet/kubelet_pods.go` (`makeMounts` ->
                     // `SafeMakeDir`): create a missing `subPath` directory
-                    // beneath a writable kubelet-managed volume root,
-                    // inheriting the root's permission + `setgid` bits
+                    // beneath a writable kubelet-managed or `hostPath` volume
+                    // root, inheriting the root's permission + `setgid` bits
                     // (falling back to `0o750`), without ever following
                     // symlinks or escaping `root`.
                     rk_mount::rustix::fs::fstat(root)
@@ -517,6 +525,64 @@ impl Mount {
                 ErrorKind::Config,
                 format!("subPath {:?}: {e}", self.sub_path),
             )
+        })
+    }
+
+    /// Resolves this mount's source once ([`Self::open_source`]) and returns a
+    /// [`Mount`] re-rooted at that resolved `O_PATH` fd
+    /// (`root = Some(VolumeHandle::new(fd))`, `sub_path = ""`,
+    /// `atomic_writer = false`, `create_missing_sub_path = false`).
+    ///
+    /// For a non-empty `subPath`, the resolved path is folded into
+    /// [`Self::host_path`] for diagnostics: for [`Self::atomic_writer`]
+    /// volumes, the concrete symlink-free target path beneath
+    /// [`Self::host_path`] is recovered from `/proc/self/fd/<fd>` relative to
+    /// the canonicalized root; otherwise `host_path.join(&self.sub_path)`.
+    /// Every runtime then verifies or stages that exact pinned inode instead
+    /// of re-resolving `subPath` after the kubelet identified it.
+    ///
+    /// # Errors
+    /// Any error from [`Self::open_source`], or [`ErrorKind::Volume`] if an
+    /// atomic-writer target's path cannot be resolved beneath the volume root.
+    pub fn pin_source(&self) -> Result<Self> {
+        let fd = self.open_source()?;
+        let host_path = if self.sub_path.is_empty() {
+            self.host_path.clone()
+        } else if self.atomic_writer {
+            use std::os::fd::AsRawFd as _;
+            let link =
+                std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).map_err(|e| {
+                    err(
+                        ErrorKind::Volume,
+                        format!("resolve pinned atomic-writer mount path: {e}"),
+                    )
+                })?;
+            let canon_root =
+                std::fs::canonicalize(&self.host_path).unwrap_or_else(|_| self.host_path.clone());
+            let rel = link
+                .strip_prefix(&canon_root)
+                .or_else(|_| link.strip_prefix(&self.host_path))
+                .map_err(|_err| {
+                    err(
+                        ErrorKind::Volume,
+                        "pinned atomic-writer target escapes volume root",
+                    )
+                })?;
+            if rel.as_os_str().is_empty() {
+                self.host_path.clone()
+            } else {
+                self.host_path.join(rel)
+            }
+        } else {
+            self.host_path.join(&self.sub_path)
+        };
+        Ok(Self {
+            host_path,
+            root: Some(VolumeHandle::new(fd)),
+            sub_path: String::new(),
+            atomic_writer: false,
+            create_missing_sub_path: false,
+            ..self.clone()
         })
     }
 
