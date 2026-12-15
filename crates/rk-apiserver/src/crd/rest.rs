@@ -777,16 +777,55 @@ async fn collect_cr_list_page(
 }
 
 /// JSON-only content negotiation of a custom resource endpoint.
+const CR_SERVED: ServedFormats = ServedFormats::JSON_ONLY.with(WireFormat::Yaml);
+
 fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
+    let served = if endpoint == EndpointKind::Watch {
+        ServedFormats::JSON_ONLY
+    } else {
+        CR_SERVED
+    };
     rk_wire::negotiate_output(
         accept,
         &NegotiationContext {
-            served: ServedFormats::JSON_ONLY,
+            served,
             endpoint,
             tables: true,
         },
     )
     .map_err(|e| ApiError::wire(&e))
+}
+
+fn encode_cr_value(v: &Value, format: WireFormat, pretty: bool) -> ApiResult<Vec<u8>> {
+    if format == WireFormat::Yaml {
+        let j = json(v, false)?;
+        let mut out = Vec::new();
+        crate::yaml_wire::json_to_yaml(&j, &mut out)?;
+        return Ok(out);
+    }
+    json(v, pretty)
+}
+
+fn decode_cr_request_body(
+    ver: &CompiledVersion,
+    req: &RestRequest<'_>,
+    fv: rk_wire::FieldValidation,
+) -> ApiResult<(Value, Vec<String>)> {
+    if req.body.is_empty() {
+        return Err(ApiError::bad_request("the request body must not be empty"));
+    }
+    let format =
+        rk_wire::negotiate_input(req.content_type, CR_SERVED).map_err(|e| ApiError::wire(&e))?;
+    let mut warnings = Vec::new();
+    let yaml_json = if format == WireFormat::Yaml {
+        Some(crate::yaml_wire::yaml_to_json(req.body, fv, &mut warnings)?)
+    } else {
+        None
+    };
+    let raw = yaml_json.as_deref().unwrap_or(req.body);
+    let (obj, mut w2) = decode_body(ver, raw, fv)?;
+    warnings.append(&mut w2);
+    Ok((obj, warnings))
 }
 
 fn json(v: &Value, pretty: bool) -> ApiResult<Vec<u8>> {
@@ -1179,9 +1218,10 @@ where
                 self.cr_object_reply(c, r, n, 200, &obj, Vec::new())
             }
             (Verb::Get, "scale") => {
-                let n = negotiate(c.req.accept, EndpointKind::Other)?;
+                let n = negotiate(c.req.accept, EndpointKind::Get)?;
+                Self::validate_table_opts(c, n)?;
                 let (_, obj) = self.cr_fetch(r, ns, c.name()).await?;
-                scale_reply(c, n, 200, &scale_of(r, &obj, true)?)
+                self.scale_object_reply(c, n, 200, &scale_of(r, &obj, true)?)
             }
             (Verb::List, "") => self.cr_list_reply(c, r).await,
             (Verb::Watch, "") => self.cr_watch_reply(c, r).await,
@@ -1770,7 +1810,7 @@ where
     ) -> ApiResult<RestReply> {
         let pretty = c.pretty(n);
         let body = match n.target {
-            Target::Object => json(obj, pretty)?,
+            Target::Object => encode_cr_value(obj, n.format, pretty)?,
             Target::Table => {
                 let opts = self.cr_table_opts(c, n)?;
                 let meta = TableListMeta {
@@ -1778,11 +1818,13 @@ where
                     ..TableListMeta::default()
                 };
                 let t = rk_crd::table::table(&r.ver, core::iter::once(obj), &meta, &opts);
-                json(&t, pretty)?
+                encode_cr_value(&t, n.format, pretty)?
             }
-            Target::PartialObjectMetadata => {
-                json(&partial(obj, n.meta_version.api_version()), pretty)?
-            }
+            Target::PartialObjectMetadata => encode_cr_value(
+                &partial(obj, n.meta_version.api_version()),
+                n.format,
+                pretty,
+            )?,
             // Upstream `endpoints/handlers/response.go:438`.
             Target::PartialObjectMetadataList => {
                 return Err(ApiError::not_acceptable(
@@ -1840,12 +1882,12 @@ where
                 l.insert("kind".into(), Value::from(r.crd.names.list_kind.clone()));
                 l.insert("metadata".into(), list_meta_json(meta));
                 l.insert("items".into(), Value::Array(items));
-                json(&Value::Object(l), pretty)?
+                encode_cr_value(&Value::Object(l), n.format, pretty)?
             }
             Target::Table => {
                 let opts = self.cr_table_opts(c, n)?;
                 let t = rk_crd::table::table(&r.ver, &items, meta, &opts);
-                json(&t, pretty)?
+                encode_cr_value(&t, n.format, pretty)?
             }
             // Upstream `endpoints/handlers/response.go:418`.
             Target::PartialObjectMetadata => {
@@ -2109,7 +2151,7 @@ where
         check_write_options("CreateOptions", c.q().field_manager)?;
         Self::check_not_terminating(&r.crd, "create")?;
         let fv = c.q().field_validation;
-        let (mut obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
+        let (mut obj, mut warnings) = decode_cr_request_body(&r.ver, c.req, fv)?;
         check_gvk(&obj, &r.crd, &r.ver)?;
         let mut meta = meta_of(&obj, fv, &mut warnings)?;
         if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, false) {
@@ -2357,7 +2399,7 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         check_write_options("UpdateOptions", c.q().field_manager)?;
         let fv = c.q().field_validation;
-        let (mut obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
+        let (mut obj, mut warnings) = decode_cr_request_body(&r.ver, c.req, fv)?;
         check_gvk(&obj, &r.crd, &r.ver)?;
         let mut meta = meta_of(&obj, fv, &mut warnings)?;
         if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, false) {
@@ -3887,10 +3929,15 @@ fn map_cr_patch_decode_err(
 }
 
 fn scale_reply(c: &Call<'_, '_>, n: Negotiated, code: u16, s: &Scale) -> ApiResult<RestReply> {
+    let format = if n.format == WireFormat::Yaml {
+        WireFormat::Yaml
+    } else {
+        WireFormat::Json
+    };
     Ok(RestReply::Response(RestResponse {
         code,
         content_type: n.content_type(),
-        body: encode_msg(s, WireFormat::Json, c.pretty(n))?,
+        body: encode_msg(s, format, c.pretty(n))?,
         resource_version: s.metadata.resource_version.clone(),
         ..RestResponse::default()
     }))

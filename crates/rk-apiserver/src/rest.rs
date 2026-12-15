@@ -47,8 +47,8 @@ use crate::ssa::{
 };
 use crate::watch::{KindWatch, WatchItem, WatchParams, bookmark_object};
 
-/// Served wire formats (JSON + protobuf).
-pub const SERVED: ServedFormats = ServedFormats::DEFAULT;
+/// Served wire formats (JSON + protobuf + YAML, matching upstream `kube-apiserver`).
+pub const SERVED: ServedFormats = ServedFormats::DEFAULT.with(WireFormat::Yaml);
 
 /// One transport-neutral request.
 #[derive(Clone, Copy, Debug)]
@@ -294,18 +294,36 @@ fn encode_staged<M: Message>(
     } else {
         staged.reserve(256);
     }
-    let r = SCRATCH.with(|cell| {
-        let mut fresh = ScratchBuf::new();
-        // Re-entrant use (never expected) falls back to a fresh buffer.
-        let mut guard = cell.try_borrow_mut();
-        let tmp = guard.as_deref_mut().unwrap_or(&mut fresh);
-        let r = rk_wire::encode(m, format, pretty, &mut staged, tmp);
-        tmp.reset();
-        r
-    });
+    let r = if format == WireFormat::Yaml {
+        let mut json_buf = Vec::new();
+        let jr = SCRATCH.with(|cell| {
+            let mut fresh = ScratchBuf::new();
+            let mut guard = cell.try_borrow_mut();
+            let tmp = guard.as_deref_mut().unwrap_or(&mut fresh);
+            let jr = rk_wire::encode(m, WireFormat::Json, false, &mut json_buf, tmp);
+            tmp.reset();
+            jr
+        });
+        match jr {
+            Ok(()) => crate::yaml_wire::json_to_yaml(&json_buf, &mut staged),
+            Err(e) => Err(ApiError::wire(&e)),
+        }
+    } else {
+        SCRATCH
+            .with(|cell| {
+                let mut fresh = ScratchBuf::new();
+                // Re-entrant use (never expected) falls back to a fresh buffer.
+                let mut guard = cell.try_borrow_mut();
+                let tmp = guard.as_deref_mut().unwrap_or(&mut fresh);
+                let r = rk_wire::encode(m, format, pretty, &mut staged, tmp);
+                tmp.reset();
+                r
+            })
+            .map_err(|e| ApiError::wire(&e))
+    };
     if let Err(e) = r {
         restage(staged);
-        return Err(ApiError::wire(&e));
+        return Err(e);
     }
     if staged.len() > STAGE_KEEP_BYTES {
         // The next body on this thread stages into a new buffer.
@@ -337,10 +355,17 @@ pub(crate) fn negotiate_for_review(accept: &str, endpoint: EndpointKind) -> ApiR
 }
 
 pub(crate) fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
+    // Upstream `codec_factory.go`: `application/yaml` has no StreamSerializer,
+    // so watch streams only serve JSON and Protobuf.
+    let served = if endpoint == EndpointKind::Watch {
+        ServedFormats::DEFAULT
+    } else {
+        SERVED
+    };
     rk_wire::negotiate_output(
         accept,
         &NegotiationContext {
-            served: SERVED,
+            served,
             endpoint,
             tables: true,
         },
@@ -352,12 +377,15 @@ pub(crate) fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negot
 #[must_use]
 pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
     let n = negotiate(accept, EndpointKind::Other).unwrap_or_default();
-    let (format, ct) = if matches!(n.format, WireFormat::Protobuf | WireFormat::Json) {
+    let (format, ct) = if matches!(
+        n.format,
+        WireFormat::Protobuf | WireFormat::Json | WireFormat::Yaml
+    ) {
         (n.format, n.content_type())
     } else {
         (WireFormat::Json, "application/json")
     };
-    let body = encode_msg(err.status(), format, false).unwrap_or_default();
+    let body = encode_msg(err.status(), format, n.pretty()).unwrap_or_default();
     let mut headers = vec![("Cache-Control", "no-cache, private".to_owned())];
     if let Some(secs) = err
         .status()
@@ -454,8 +482,14 @@ pub(crate) fn decode_body<M: Message>(
         rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
     let mut warnings = Vec::new();
     let opts = DecodeOptions::with_validation(q.field_validation);
-    let m = rk_wire::decode::<M>(req.body, format, &opts, &mut warnings)
-        .map_err(|e| ApiError::wire(&e))?;
+    let m = if format == WireFormat::Yaml {
+        let json = crate::yaml_wire::yaml_to_json(req.body, q.field_validation, &mut warnings)?;
+        rk_wire::decode::<M>(&json, WireFormat::Json, &opts, &mut warnings)
+            .map_err(|e| ApiError::wire(&e))?
+    } else {
+        rk_wire::decode::<M>(req.body, format, &opts, &mut warnings)
+            .map_err(|e| ApiError::wire(&e))?
+    };
     Ok((m, warnings))
 }
 
@@ -472,8 +506,21 @@ fn decode_object<K: ApiKind>(
         rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
     let mut w = Vec::new();
     let opts = DecodeOptions::with_validation(q.field_validation);
-    let mut obj = rk_wire::decode::<K>(req.body, format, &opts, &mut w)
-        .map_err(|e| transform_decode_error(K::DEF.kind, req.body, format, &e))?;
+    let yaml_json = if format == WireFormat::Yaml {
+        Some(crate::yaml_wire::yaml_to_json(
+            req.body,
+            q.field_validation,
+            &mut w,
+        )?)
+    } else {
+        None
+    };
+    let (decode_bytes, decode_fmt) = match yaml_json.as_deref() {
+        Some(j) => (j, WireFormat::Json),
+        None => (req.body, format),
+    };
+    let mut obj = rk_wire::decode::<K>(decode_bytes, decode_fmt, &opts, &mut w)
+        .map_err(|e| transform_decode_error(K::DEF.kind, decode_bytes, decode_fmt, &e))?;
     obj.check_incoming().map_err(|e| {
         let (kind, version) = (K::DEF.kind, K::DEF.version);
         ApiError::bad_request(format!(
@@ -481,7 +528,7 @@ fn decode_object<K: ApiKind>(
         ))
     })?;
     obj.apply_defaults();
-    mark_managed_fields_reset(&mut obj, req.body);
+    mark_managed_fields_reset(&mut obj, decode_bytes);
     Ok((obj, w))
 }
 
@@ -995,9 +1042,22 @@ fn decode_delete_options_body(
         case_insensitive_fields: true,
         ..DecodeOptions::default()
     };
-    let o = rk_wire::decode::<DeleteOptions>(req.body, format, &opts, &mut warnings)
+    let yaml_json = if format == WireFormat::Yaml {
+        Some(crate::yaml_wire::yaml_to_json(
+            req.body,
+            FieldValidation::Ignore,
+            &mut warnings,
+        )?)
+    } else {
+        None
+    };
+    let (decode_bytes, decode_fmt) = match yaml_json.as_deref() {
+        Some(j) => (j, WireFormat::Json),
+        None => (req.body, format),
+    };
+    let o = rk_wire::decode::<DeleteOptions>(decode_bytes, decode_fmt, &opts, &mut warnings)
         .map_err(|e| ApiError::wire(&e))?;
-    validate_delete_options_type_meta(&o, req.body)?;
+    validate_delete_options_type_meta(&o, decode_bytes)?;
     Ok(o)
 }
 
@@ -1074,11 +1134,26 @@ pub(crate) fn observed_dry_run(
             case_insensitive_fields: true,
             ..DecodeOptions::default()
         };
-        let Ok(opts) = rk_wire::decode::<DeleteOptions>(body, format, &decode_opts, &mut warnings)
+        let yaml_json = if format == WireFormat::Yaml {
+            let Ok(j) =
+                crate::yaml_wire::yaml_to_json(body, FieldValidation::Ignore, &mut warnings)
+            else {
+                return false;
+            };
+            Some(j)
+        } else {
+            None
+        };
+        let (decode_bytes, decode_fmt) = match yaml_json.as_deref() {
+            Some(j) => (j, WireFormat::Json),
+            None => (body, format),
+        };
+        let Ok(opts) =
+            rk_wire::decode::<DeleteOptions>(decode_bytes, decode_fmt, &decode_opts, &mut warnings)
         else {
             return false;
         };
-        if validate_delete_options_type_meta(&opts, body).is_err() {
+        if validate_delete_options_type_meta(&opts, decode_bytes).is_err() {
             return false;
         }
         return !opts.dry_run.is_empty() && opts.dry_run.iter().all(|d| d == "All");
@@ -2338,7 +2413,7 @@ where
     /// small (`clippy::large_futures`).
     async fn resource_kind<K: ApiKind>(&self, c: &Call<'_, '_>) -> ApiResult<RestReply> {
         let ns = scope_ns::<K>(c.ns);
-        match (c.verb, c.info.subresource) {
+        let reply = match (c.verb, c.info.subresource) {
             (Verb::Get, "" | "status" | "approval" | "ephemeralcontainers" | "resize") => {
                 self.get_reply::<K>(c, ns).await
             }
@@ -2357,6 +2432,10 @@ where
                 Box::pin(self.delete_collection_reply::<K>(c, ns)).await
             }
             (_, _) => Err(ApiError::method_not_allowed()),
+        };
+        match K::DEPRECATION_WARNING {
+            Some(w) => with_warnings(reply, vec![w.to_owned()]),
+            None => reply,
         }
     }
 
@@ -2372,9 +2451,57 @@ where
         c: &Call<'_, '_>,
         ns: &str,
     ) -> ApiResult<RestReply> {
-        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        let n = negotiate(c.req.accept, EndpointKind::Get)?;
+        Self::validate_table_opts(c, n)?;
         let s = self.get_scale::<K>(ns, c.name()).await?;
-        message_reply(n, c.pretty(n), 200, &s)
+        self.scale_object_reply(c, n, 200, &s)
+    }
+
+    pub(crate) fn scale_object_reply(
+        &self,
+        c: &Call<'_, '_>,
+        n: Negotiated,
+        code: u16,
+        s: &rk_api_autoscaling::Scale,
+    ) -> ApiResult<RestReply> {
+        let pretty = c.pretty(n);
+        let body = match n.target {
+            Target::Object => encode_msg(s, n.format, pretty)?,
+            Target::Table => {
+                let opts = self.table_opts(c, n)?;
+                let t = crate::table::scale(s, &opts).map_err(|e| ApiError::wire(&e))?;
+                encode_msg(&t, n.format, pretty)?
+            }
+            Target::PartialObjectMetadata => {
+                let mut out = Vec::new();
+                let r = if n.format == WireFormat::Protobuf {
+                    rk_wire::encode_partial_protobuf(s, n.meta_version, &mut out)
+                } else {
+                    rk_wire::encode_partial_json(s, n.meta_version, &mut out)
+                };
+                r.map_err(|e| ApiError::wire(&e))?;
+                if n.format == WireFormat::Yaml {
+                    let mut yaml = Vec::new();
+                    crate::yaml_wire::json_to_yaml(&out, &mut yaml)?;
+                    yaml
+                } else {
+                    out
+                }
+            }
+            Target::PartialObjectMetadataList => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadataList, but the requested object is not a list (*autoscaling.Scale)",
+                ));
+            }
+        };
+        Ok(RestReply::Response(RestResponse {
+            code,
+            content_type: n.content_type(),
+            body,
+            resource_version: s.metadata.resource_version.clone(),
+            headers: vec![("Cache-Control", "no-cache, private".to_owned())],
+            ..RestResponse::default()
+        }))
     }
 
     async fn put_scale_reply<K: ApiKind>(
@@ -2525,7 +2652,13 @@ where
                     rk_wire::encode_partial_json(obj, n.meta_version, &mut out)
                 };
                 r.map_err(|e| ApiError::wire(&e))?;
-                out
+                if n.format == WireFormat::Yaml {
+                    let mut yaml = Vec::new();
+                    crate::yaml_wire::json_to_yaml(&out, &mut yaml)?;
+                    yaml
+                } else {
+                    out
+                }
             }
             // Upstream `endpoints/handlers/response.go:438`.
             Target::PartialObjectMetadataList => {
@@ -2597,7 +2730,13 @@ where
                     rk_wire::encode_partial_list_json(&list, n.meta_version, &mut out)
                 };
                 r.map_err(|e| ApiError::wire(&e))?;
-                out
+                if n.format == WireFormat::Yaml {
+                    let mut yaml = Vec::new();
+                    crate::yaml_wire::json_to_yaml(&out, &mut yaml)?;
+                    yaml
+                } else {
+                    out
+                }
             }
         };
         Ok(RestReply::Response(RestResponse {

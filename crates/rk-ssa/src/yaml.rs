@@ -5,22 +5,25 @@
 //! sequences (compact `- key: v` items, sequences at their key's
 //! indentation), flow collections spanning lines (so every JSON body
 //! parses), plain / single- / double-quoted scalars, literal `|` and folded
-//! `>` block scalars with chomping and indentation indicators, comments.
+//! `>` block scalars with chomping and indentation indicators, comments,
+//! anchors `&`, bounded aliases `*`, merge keys `<<`, and standard YAML 1.1
+//! tags (`!!str`, `!!int`, `!!float`, `!!bool`, `!!null`, `!!map`, `!!seq`,
+//! `!`).
 //! Plain scalars resolve like `yaml.v2` into `interface{}` (`~`/`null`,
 //! YAML 1.1 booleans `yes`/`no`/`on`/`off`/`y`/`n`, `ParseInt(s, 0, 64)`
 //! integers, `yamlStyleFloat` floats; timestamps stay strings).
 //!
-//! Rejected (400, never silently misread): anchors `&`, aliases `*`, tags
-//! `!`, directives `%`, complex keys `?`, merge keys `<<`, multiple
-//! documents, tab indentation, multi-line quoted or plain scalars,
-//! `.inf`/`.nan`, input over the byte / depth / node limits.
+//! Rejected (400, never silently misread): unknown tags, directives `%`,
+//! complex keys `?`, multiple documents, tab indentation, multi-line quoted
+//! or plain scalars, `.inf`/`.nan`, unknown aliases, billion-laughs alias
+//! expansion or input over the byte / depth / node limits.
 //!
 //! Duplicate mapping keys keep the last value (non-strict decoding) and are
 //! reported in [`YamlDoc::duplicates`] for `fieldValidation`, at most
 //! [`YamlLimits::max_duplicates`] of them (none at all — not even allocated
 //! — with a cap of `0`, i.e. `fieldValidation=Ignore`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::smd::Value;
 
@@ -99,12 +102,40 @@ pub fn parse(input: &[u8], limits: &YamlLimits) -> Result<YamlDoc, String> {
         nodes: 0,
         limits: *limits,
         dups: Vec::new(),
+        anchors: BTreeMap::new(),
     };
     let value = p.document()?;
     Ok(YamlDoc {
         value,
         duplicates: p.dups,
     })
+}
+
+/// Standard YAML 1.1 node tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum YamlTag {
+    /// `!` (non-specific tag: forces plain scalar to string, leaves collections as-is).
+    NonSpecific,
+    /// `!!str`
+    Str,
+    /// `!!null`
+    Null,
+    /// `!!bool`
+    Bool,
+    /// `!!int`
+    Int,
+    /// `!!float`
+    Float,
+    /// `!!map`
+    Map,
+    /// `!!seq`
+    Seq,
+}
+
+/// Distinguishes a YAML 1.1 unquoted merge key (`<<`) from an ordinary key.
+enum MapKey {
+    Normal(String),
+    Merge,
 }
 
 struct Parser<'a> {
@@ -116,6 +147,7 @@ struct Parser<'a> {
     nodes: usize,
     limits: YamlLimits,
     dups: Vec<Duplicate>,
+    anchors: BTreeMap<String, Value>,
 }
 
 const fn is_blank(c: u8) -> bool {
@@ -305,18 +337,208 @@ impl Parser<'_> {
         Ok(Value::Null)
     }
 
+    /// Reads `&name` or `*name` (indicator byte already verified).
+    fn read_anchor_name(&mut self) -> Result<String, String> {
+        self.pos += 1;
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if is_blank(c) || is_break(c) || is_flow_indicator(c) {
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(self.err("expected anchor or alias name"));
+        }
+        self.slice(start, self.pos)
+    }
+
+    /// Reads a YAML tag starting at `!` and maps standard YAML 1.1 tags.
+    fn read_tag(&mut self) -> Result<YamlTag, String> {
+        let start = self.pos;
+        self.pos += 1;
+        while let Some(c) = self.peek() {
+            if is_blank(c) || is_break(c) || is_flow_indicator(c) {
+                break;
+            }
+            self.pos += 1;
+        }
+        let raw = self.slice(start, self.pos)?;
+        match raw.as_str() {
+            "!" => Ok(YamlTag::NonSpecific),
+            "!!str" | "!<tag:yaml.org,2002:str>" => Ok(YamlTag::Str),
+            "!!null" | "!<tag:yaml.org,2002:null>" => Ok(YamlTag::Null),
+            "!!bool" | "!<tag:yaml.org,2002:bool>" => Ok(YamlTag::Bool),
+            "!!int" | "!<tag:yaml.org,2002:int>" => Ok(YamlTag::Int),
+            "!!float" | "!<tag:yaml.org,2002:float>" => Ok(YamlTag::Float),
+            "!!map" | "!<tag:yaml.org,2002:map>" => Ok(YamlTag::Map),
+            "!!seq" | "!<tag:yaml.org,2002:seq>" => Ok(YamlTag::Seq),
+            _ => Err(self.err("unsupported tag")),
+        }
+    }
+
+    /// Reads optional `&anchor` and/or `!tag` node properties (in either order)
+    /// in block or flow context.
+    fn read_properties(&mut self, flow: bool) -> Result<(Option<String>, Option<YamlTag>), String> {
+        let mut anchor = None;
+        let mut tag = None;
+        loop {
+            match self.peek() {
+                Some(b'&') => {
+                    if anchor.is_some() {
+                        return Err(self.err("duplicate anchor on node"));
+                    }
+                    anchor = Some(self.read_anchor_name()?);
+                }
+                Some(b'!') => {
+                    if tag.is_some() {
+                        return Err(self.err("duplicate tag on node"));
+                    }
+                    tag = Some(self.read_tag()?);
+                }
+                _ => break,
+            }
+            if flow {
+                self.flow_ws();
+            } else {
+                self.skip_blanks();
+            }
+        }
+        Ok((anchor, tag))
+    }
+
+    /// Resolves `*name`, enforcing `max_nodes` and `max_depth` on the expanded
+    /// clone so exponential alias bombs fail closed in bounded time and memory.
+    fn resolve_alias(&mut self) -> Result<Value, String> {
+        let name = self.read_anchor_name()?;
+        let Some(target) = self.anchors.get(&name) else {
+            return Err(self.err(&format!("unknown anchor {name:?}")));
+        };
+        let mut count = 0_usize;
+        let max_extra = self.limits.max_nodes.saturating_sub(self.nodes);
+        let max_sub_depth = self.limits.max_depth.saturating_sub(self.depth);
+        check_alias_bounds(target, 0, max_sub_depth, &mut count, max_extra)
+            .map_err(|msg| self.err(msg))?;
+        self.nodes += count;
+        Ok(target.clone())
+    }
+
+    /// Applies an explicit YAML tag to a parsed scalar/collection.
+    fn apply_tag(&self, tag: YamlTag, v: Value, raw_scalar: Option<&str>) -> Result<Value, String> {
+        match tag {
+            YamlTag::NonSpecific => match raw_scalar {
+                Some(s) => Ok(Value::Str(s.to_owned())),
+                None => Ok(v),
+            },
+            YamlTag::Str => match raw_scalar {
+                Some(s) => Ok(Value::Str(s.to_owned())),
+                None => match v {
+                    Value::Str(s) => Ok(Value::Str(s)),
+                    Value::Null => Ok(Value::Str(String::new())),
+                    Value::Bool(b) => Ok(Value::Str(b.to_string())),
+                    Value::Int(i) => Ok(Value::Str(i.to_string())),
+                    Value::Float(f) => {
+                        let mut o = Vec::new();
+                        rk_api_meta::write_json_float(f, &mut o);
+                        Ok(Value::Str(String::from_utf8_lossy(&o).into_owned()))
+                    }
+                    _ => Err(self.err("cannot decode collection as !!str")),
+                },
+            },
+            YamlTag::Null => match raw_scalar {
+                Some("" | "~" | "null" | "Null" | "NULL") | None if matches!(v, Value::Null) => {
+                    Ok(Value::Null)
+                }
+                Some("") => Ok(Value::Null),
+                _ => Err(self.err("cannot decode value as !!null")),
+            },
+            YamlTag::Bool => match v {
+                Value::Bool(b) => Ok(Value::Bool(b)),
+                Value::Str(ref s) => match resolve_plain(s).map_err(|e| self.err(&e))? {
+                    Value::Bool(b) => Ok(Value::Bool(b)),
+                    _ => Err(self.err("cannot decode value as !!bool")),
+                },
+                _ => Err(self.err("cannot decode value as !!bool")),
+            },
+            YamlTag::Int => match v {
+                Value::Int(i) => Ok(Value::Int(i)),
+                Value::Str(ref s) => match resolve_plain(s).map_err(|e| self.err(&e))? {
+                    Value::Int(i) => Ok(Value::Int(i)),
+                    _ => Err(self.err("cannot decode value as !!int")),
+                },
+                _ => Err(self.err("cannot decode value as !!int")),
+            },
+            YamlTag::Float => match v {
+                Value::Float(f) => Ok(Value::Float(f)),
+                Value::Int(i) =>
+                {
+                    #[allow(clippy::cast_precision_loss)]
+                    Ok(Value::Float(i as f64))
+                }
+                Value::Str(ref s) => match resolve_plain(s).map_err(|e| self.err(&e))? {
+                    Value::Float(f) => Ok(Value::Float(f)),
+                    Value::Int(i) =>
+                    {
+                        #[allow(clippy::cast_precision_loss)]
+                        Ok(Value::Float(i as f64))
+                    }
+                    _ => Err(self.err("cannot decode value as !!float")),
+                },
+                _ => Err(self.err("cannot decode value as !!float")),
+            },
+            YamlTag::Map => match v {
+                Value::Map(m) => Ok(Value::Map(m)),
+                Value::Null => Ok(Value::Map(BTreeMap::new())),
+                _ => Err(self.err("cannot decode value as !!map")),
+            },
+            YamlTag::Seq => match v {
+                Value::List(l) => Ok(Value::List(l)),
+                Value::Null => Ok(Value::List(Vec::new())),
+                _ => Err(self.err("cannot decode value as !!seq")),
+            },
+        }
+    }
+
     /// A node starting at the cursor. `compact`: a `key:` here starts a
     /// block mapping at this column.
     fn node_here(&mut self, parent: isize, compact: bool) -> Result<Value, String> {
+        let (anchor, tag) = self.read_properties(false)?;
+        if anchor.is_some() || tag.is_some() {
+            let (v, raw_scalar) = if self.at_line_end() {
+                (self.block_value(parent, true, false)?, None)
+            } else {
+                self.node_core(parent, compact, tag.is_some())?
+            };
+            let v = match tag {
+                Some(t) => self.apply_tag(t, v, raw_scalar.as_deref())?,
+                None => v,
+            };
+            if let Some(name) = anchor {
+                self.anchors.insert(name, v.clone());
+            }
+            return Ok(v);
+        }
+        let (v, _) = self.node_core(parent, compact, false)?;
+        Ok(v)
+    }
+
+    /// Core node dispatch after any `&anchor` / `!tag` properties have been consumed.
+    /// Returns `(value, raw_scalar_text)` when `capture_raw` is requested for tag coercion.
+    fn node_core(
+        &mut self,
+        parent: isize,
+        compact: bool,
+        capture_raw: bool,
+    ) -> Result<(Value, Option<String>), String> {
         let col = self.col();
         match self.peek() {
             None => {
                 self.count_node()?;
-                Ok(Value::Null)
+                Ok((Value::Null, capture_raw.then(String::new)))
             }
             Some(b'-') if self.indicator_at(0) => {
                 if compact {
-                    self.block_seq(col)
+                    Ok((self.block_seq(col)?, None))
                 } else {
                     Err(self.err("block sequence entries are not allowed in this context"))
                 }
@@ -327,12 +549,26 @@ impl Parser<'_> {
                 if self.peek() == Some(b':') {
                     return Err(self.err("flow collections as mapping keys are not supported"));
                 }
-                Ok(v)
+                Ok((v, None))
             }
-            Some(b'|' | b'>') => self.block_scalar(parent),
-            Some(b'&') => Err(self.err("anchors are not supported")),
-            Some(b'*') => Err(self.err("aliases are not supported")),
-            Some(b'!') => Err(self.err("tags are not supported")),
+            Some(b'|' | b'>') => {
+                let v = self.block_scalar(parent)?;
+                let raw = if capture_raw {
+                    if let Value::Str(ref s) = v {
+                        Some(s.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Ok((v, raw))
+            }
+            Some(b'*') => {
+                let v = self.resolve_alias()?;
+                Ok((v, None))
+            }
+            Some(b'&' | b'!') => Err(self.err("unexpected node property")),
             Some(b'%') => Err(self.err("directives are not supported")),
             Some(b'?') if self.indicator_at(0) => Err(self.err("complex keys are not supported")),
             Some(b'@' | b'`') => Err(self.err("found character that cannot start any token")),
@@ -345,10 +581,14 @@ impl Parser<'_> {
                         return Err(self.err("mapping values are not allowed in this context"));
                     }
                     self.pos += 1;
-                    return self.block_mapping(col, Some((s, line)));
+                    return Ok((
+                        self.block_mapping(col, Some((MapKey::Normal(s), line)))?,
+                        None,
+                    ));
                 }
                 self.count_node()?;
-                Ok(Value::Str(s))
+                let raw = capture_raw.then(|| s.clone());
+                Ok((Value::Str(s), raw))
             }
             Some(b',' | b']' | b'}') => Err(self.err("did not find expected node content")),
             Some(_) => {
@@ -358,8 +598,8 @@ impl Parser<'_> {
                     if !compact {
                         return Err(self.err("mapping values are not allowed in this context"));
                     }
-                    let key = self.key_string(&text)?;
-                    return self.block_mapping(col, Some((key, line)));
+                    let key = self.map_key(&text)?;
+                    return Ok((self.block_mapping(col, Some((key, line)))?, None));
                 }
                 if self.at_line_end() {
                     // A plain scalar continued on a more-indented line is
@@ -373,7 +613,15 @@ impl Parser<'_> {
                     (self.pos, self.line, self.line_start) = save;
                 }
                 self.count_node()?;
-                resolve_plain(&text).map_err(|e| self.err(&e))
+                let raw = capture_raw.then(|| text.clone());
+                if capture_raw {
+                    // Tag coercion may turn e.g. `!!str .inf` or `!!str 123` into a string;
+                    // defer plain resolution failure when a tag overrides it.
+                    let v = resolve_plain(&text).unwrap_or(Value::Str(text));
+                    Ok((v, raw))
+                } else {
+                    Ok((resolve_plain(&text).map_err(|e| self.err(&e))?, None))
+                }
             }
         }
     }
@@ -412,15 +660,16 @@ impl Parser<'_> {
             .ok_or_else(|| self.err("invalid UTF-8"))
     }
 
-    /// The JSON key of a plain YAML key (resolved like `yamlToJSON`).
-    fn key_string(&self, text: &str) -> Result<String, String> {
+    /// The JSON key of a plain YAML key (resolved like `yamlToJSON`),
+    /// distinguishing unquoted YAML 1.1 merge key `<<`.
+    fn map_key(&self, text: &str) -> Result<MapKey, String> {
         if text == "<<" {
-            return Err(self.err("merge keys are not supported"));
+            return Ok(MapKey::Merge);
         }
         if text.starts_with(['&', '*', '!', '%', '@', '`', '[', '{']) {
             return Err(self.err("unsupported mapping key"));
         }
-        Ok(match resolve_plain(text).map_err(|e| self.err(&e))? {
+        let s = match resolve_plain(text).map_err(|e| self.err(&e))? {
             Value::Null => "null".to_owned(),
             Value::Bool(b) => b.to_string(),
             Value::Int(i) => i.to_string(),
@@ -430,17 +679,61 @@ impl Parser<'_> {
                 String::from_utf8_lossy(&o).into_owned()
             }
             _ => text.to_owned(),
-        })
+        };
+        Ok(MapKey::Normal(s))
     }
 
-    fn insert(&mut self, m: &mut BTreeMap<String, Value>, key: String, line: usize, v: Value) {
-        if self.dups.len() < self.limits.max_duplicates && m.contains_key(&key) {
-            self.dups.push(Duplicate {
-                line,
-                key: key.clone(),
-            });
+    fn insert_entry(
+        &mut self,
+        m: &mut BTreeMap<String, Value>,
+        explicit: &mut Option<BTreeSet<String>>,
+        key: MapKey,
+        line: usize,
+        v: Value,
+    ) -> Result<(), String> {
+        match key {
+            MapKey::Normal(k) => {
+                let is_dup = match explicit.as_mut() {
+                    Some(exp) => !exp.insert(k.clone()),
+                    None => m.contains_key(&k),
+                };
+                if is_dup && self.dups.len() < self.limits.max_duplicates {
+                    self.dups.push(Duplicate {
+                        line,
+                        key: k.clone(),
+                    });
+                }
+                m.insert(k, v);
+                Ok(())
+            }
+            MapKey::Merge => {
+                let exp = explicit.get_or_insert_with(|| m.keys().cloned().collect());
+                match v {
+                    Value::Map(src) => {
+                        for (k, val) in src {
+                            if !exp.contains(&k) {
+                                m.entry(k).or_insert(val);
+                            }
+                        }
+                        Ok(())
+                    }
+                    Value::List(items) => {
+                        for item in items {
+                            let Value::Map(src) = item else {
+                                return Err(self.err("map merge requires map or sequence of maps"));
+                            };
+                            for (k, val) in src {
+                                if !exp.contains(&k) {
+                                    m.entry(k).or_insert(val);
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    _ => Err(self.err("map merge requires map or sequence of maps")),
+                }
+            }
         }
-        m.insert(key, v);
     }
 
     /// `true` at a `---` / `...` document marker line (column 0).
@@ -457,11 +750,12 @@ impl Parser<'_> {
     fn block_mapping(
         &mut self,
         indent: usize,
-        first: Option<(String, usize)>,
+        first: Option<(MapKey, usize)>,
     ) -> Result<Value, String> {
         self.enter()?;
         self.count_node()?;
         let mut m = BTreeMap::new();
+        let mut explicit = None;
         let ind_i = isize::try_from(indent).unwrap_or(isize::MAX);
         let mut pending = first;
         loop {
@@ -470,7 +764,7 @@ impl Parser<'_> {
                 None => self.block_key()?,
             };
             let v = self.block_value(ind_i, true, false)?;
-            self.insert(&mut m, key, line, v);
+            self.insert_entry(&mut m, &mut explicit, key, line, v)?;
             match self.advance()? {
                 None => break,
                 // `...` / `---` ends the (root) mapping; the document
@@ -490,7 +784,7 @@ impl Parser<'_> {
     }
 
     /// A `key:` at the cursor.
-    fn block_key(&mut self) -> Result<(String, usize), String> {
+    fn block_key(&mut self) -> Result<(MapKey, usize), String> {
         let line = self.line;
         match self.peek() {
             Some(b'"' | b'\'') => {
@@ -498,7 +792,7 @@ impl Parser<'_> {
                 self.skip_blanks();
                 if self.peek() == Some(b':') && self.indicator_at(0) {
                     self.pos += 1;
-                    Ok((k, line))
+                    Ok((MapKey::Normal(k), line))
                 } else {
                     Err(self.err("could not find expected ':'"))
                 }
@@ -508,7 +802,7 @@ impl Parser<'_> {
                 Err(self.err("did not find expected key"))
             }
             _ => match self.plain_block()? {
-                (text, true) => Ok((self.key_string(&text)?, line)),
+                (text, true) => Ok((self.map_key(&text)?, line)),
                 (_, false) => Err(self.err("could not find expected ':'")),
             },
         }
@@ -738,7 +1032,9 @@ impl Parser<'_> {
 
     fn flow_value(&mut self) -> Result<Value, String> {
         self.flow_ws();
-        match self.peek() {
+        let (anchor, tag) = self.read_properties(true)?;
+        let capture_raw = tag.is_some();
+        let (v, raw_scalar) = match self.peek() {
             Some(b'[') => {
                 self.enter()?;
                 self.count_node()?;
@@ -764,73 +1060,104 @@ impl Parser<'_> {
                     }
                 }
                 self.depth -= 1;
-                Ok(Value::List(items))
+                (Value::List(items), None)
             }
-            Some(b'{') => {
-                self.enter()?;
-                self.count_node()?;
-                self.pos += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.flow_ws();
-                    if self.peek() == Some(b'}') {
-                        self.pos += 1;
-                        break;
-                    }
-                    let line = self.line;
-                    let (key, quoted) = match self.peek() {
-                        Some(b'"' | b'\'') => (self.quoted()?, true),
-                        Some(b'[' | b'{') => {
-                            return Err(
-                                self.err("flow collections as mapping keys are not supported")
-                            );
-                        }
-                        _ => (self.plain_flow()?, false),
-                    };
-                    let key = if quoted { key } else { self.key_string(&key)? };
-                    self.flow_ws();
-                    let v = if self.peek() == Some(b':') {
-                        self.pos += 1;
-                        self.flow_ws();
-                        if matches!(self.peek(), Some(b',' | b'}')) {
-                            // `{a:}`: an implicit null is a node too.
-                            self.count_node()?;
-                            Value::Null
-                        } else {
-                            self.flow_value()?
-                        }
-                    } else {
-                        self.count_node()?;
-                        Value::Null
-                    };
-                    self.insert(&mut m, key, line, v);
-                    self.flow_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b'}') => {}
-                        _ => return Err(self.err("did not find expected ',' or '}'")),
-                    }
-                }
-                self.depth -= 1;
-                Ok(Value::Map(m))
-            }
+            Some(b'{') => (self.flow_map()?, None),
             Some(b'"' | b'\'') => {
                 self.count_node()?;
-                Ok(Value::Str(self.quoted()?))
+                let s = self.quoted()?;
+                let raw = capture_raw.then(|| s.clone());
+                (Value::Str(s), raw)
             }
-            Some(b'&') => Err(self.err("anchors are not supported")),
-            Some(b'*') => Err(self.err("aliases are not supported")),
-            Some(b'!') => Err(self.err("tags are not supported")),
-            None => Err(self.err("found unexpected end of stream")),
+            Some(b'*') => (self.resolve_alias()?, None),
+            Some(b'&' | b'!') => return Err(self.err("unexpected node property")),
+            None => {
+                if anchor.is_some() || tag.is_some() {
+                    self.count_node()?;
+                    (Value::Null, capture_raw.then(String::new))
+                } else {
+                    return Err(self.err("found unexpected end of stream"));
+                }
+            }
+            Some(b',' | b']' | b'}') if anchor.is_some() || tag.is_some() => {
+                self.count_node()?;
+                (Value::Null, capture_raw.then(String::new))
+            }
             Some(_) => {
                 self.count_node()?;
                 let text = self.plain_flow()?;
                 if text.is_empty() {
                     return Err(self.err("did not find expected node content"));
                 }
-                resolve_plain(&text).map_err(|e| self.err(&e))
+                let raw = capture_raw.then(|| text.clone());
+                if capture_raw {
+                    let v = resolve_plain(&text).unwrap_or(Value::Str(text));
+                    (v, raw)
+                } else {
+                    (resolve_plain(&text).map_err(|e| self.err(&e))?, None)
+                }
+            }
+        };
+        let v = match tag {
+            Some(t) => self.apply_tag(t, v, raw_scalar.as_deref())?,
+            None => v,
+        };
+        if let Some(name) = anchor {
+            self.anchors.insert(name, v.clone());
+        }
+        Ok(v)
+    }
+
+    fn flow_map(&mut self) -> Result<Value, String> {
+        self.enter()?;
+        self.count_node()?;
+        self.pos += 1;
+        let mut m = BTreeMap::new();
+        let mut explicit = None;
+        loop {
+            self.flow_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                break;
+            }
+            let line = self.line;
+            let (key, quoted) = match self.peek() {
+                Some(b'"' | b'\'') => (self.quoted()?, true),
+                Some(b'[' | b'{') => {
+                    return Err(self.err("flow collections as mapping keys are not supported"));
+                }
+                _ => (self.plain_flow()?, false),
+            };
+            let key = if quoted {
+                MapKey::Normal(key)
+            } else {
+                self.map_key(&key)?
+            };
+            self.flow_ws();
+            let v = if self.peek() == Some(b':') {
+                self.pos += 1;
+                self.flow_ws();
+                if matches!(self.peek(), Some(b',' | b'}')) {
+                    // `{a:}`: an implicit null is a node too.
+                    self.count_node()?;
+                    Value::Null
+                } else {
+                    self.flow_value()?
+                }
+            } else {
+                self.count_node()?;
+                Value::Null
+            };
+            self.insert_entry(&mut m, &mut explicit, key, line, v)?;
+            self.flow_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {}
+                _ => return Err(self.err("did not find expected ',' or '}'")),
             }
         }
+        self.depth -= 1;
+        Ok(Value::Map(m))
     }
 
     /// A plain scalar in flow context (ends at a flow indicator, `: `, a
@@ -860,6 +1187,41 @@ impl Parser<'_> {
         }
         self.slice(start, end)
     }
+}
+
+/// Recursively counts nodes and checks nesting depth of an aliased value
+/// before adding it to the document, preventing billion-laughs expansion.
+fn check_alias_bounds(
+    v: &Value,
+    rel_depth: usize,
+    max_sub_depth: usize,
+    count: &mut usize,
+    max_extra: usize,
+) -> Result<(), &'static str> {
+    *count = count.saturating_add(1);
+    if *count > max_extra {
+        return Err("document has too many nodes");
+    }
+    match v {
+        Value::List(items) => {
+            if rel_depth >= max_sub_depth {
+                return Err("exceeded max depth");
+            }
+            for it in items {
+                check_alias_bounds(it, rel_depth + 1, max_sub_depth, count, max_extra)?;
+            }
+        }
+        Value::Map(m) => {
+            if rel_depth >= max_sub_depth {
+                return Err("exceeded max depth");
+            }
+            for val in m.values() {
+                check_alias_bounds(val, rel_depth + 1, max_sub_depth, count, max_extra)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 const fn utf8_len(first: u8) -> usize {
@@ -1043,14 +1405,71 @@ mod tests {
     }
 
     #[test]
+    fn anchors_aliases_merge_keys_and_standard_tags() {
+        // Basic anchor + alias + merge key (explicit keys win over merged keys).
+        assert_eq!(
+            json("defaults: &def\n  a: 1\n  b: 2\nitem:\n  <<: *def\n  b: 9\n  c: 3\n"),
+            r#"{"defaults":{"a":1,"b":2},"item":{"a":1,"b":9,"c":3}}"#
+        );
+        // Merge list precedence: earlier map wins over later map; explicit key wins over both.
+        assert_eq!(
+            json(
+                "m1: &m1\n  a: 1\n  b: 2\nm2: &m2\n  b: 20\n  c: 30\nout:\n  c: 99\n  <<: [*m1, *m2]\n"
+            ),
+            r#"{"m1":{"a":1,"b":2},"m2":{"b":20,"c":30},"out":{"a":1,"b":2,"c":99}}"#
+        );
+        // Flow anchors, aliases, and merge keys.
+        assert_eq!(
+            json("{a: &x {k: 1, m: 2}, b: {<<: *x, m: 3}, c: *x}"),
+            r#"{"a":{"k":1,"m":2},"b":{"k":1,"m":3},"c":{"k":1,"m":2}}"#
+        );
+        // Quoted "<<" is a literal key, not a merge key.
+        assert_eq!(json(r#""<<": {a: 1}"#), r#"{"<<":{"a":1}}"#);
+        // Standard YAML 1.1 tags.
+        assert_eq!(
+            json(
+                "a: !!str 1\nb: !!str true\nc: !!int \"42\"\nd: !!bool \"yes\"\ne: !!null \"\"\nf: ! 123\n"
+            ),
+            r#"{"a":"1","b":"true","c":42,"d":true,"e":null,"f":"123"}"#
+        );
+        // Explicit key overriding a merged key must NOT produce a duplicate diagnostic.
+        let d = parse(
+            b"d: &d\n  a: 1\nx:\n  <<: *d\n  a: 2\n",
+            &YamlLimits::default(),
+        )
+        .unwrap();
+        assert!(
+            d.duplicates.is_empty(),
+            "unexpected dups: {:?}",
+            d.duplicates
+        );
+    }
+
+    #[test]
+    fn alias_billion_laughs_fails_closed_within_node_limit() {
+        use core::fmt::Write as _;
+        let mut bomb = String::from("a0: &a0 [1, 1, 1, 1]\n");
+        for i in 1..20 {
+            let p = i - 1;
+            writeln!(bomb, "a{i}: &a{i} [*a{p}, *a{p}, *a{p}, *a{p}]").unwrap();
+        }
+        let lim = YamlLimits {
+            max_nodes: 2048,
+            ..YamlLimits::default()
+        };
+        let err = parse(bomb.as_bytes(), &lim).unwrap_err();
+        assert!(err.contains("too many nodes"), "unexpected err: {err}");
+    }
+
+    #[test]
     fn unsafe_constructs_fail_closed() {
         let l = YamlLimits::default();
         for bad in [
-            "a: &x 1\nb: *x\n",
-            "a: !!str 1\n",
+            "a: *missing\n",
+            "a: !custom 1\n",
             "a: 1\n---\nb: 2\n",
             "? a\n: b\n",
-            "<<: {a: 1}\n",
+            "<<: 123\n",
             "a:\n\t- 1\n",
             "a: .inf\n",
             "a: b: c\n",
