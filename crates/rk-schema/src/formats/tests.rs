@@ -229,7 +229,9 @@ fn f333_r2_kept_format_type_decisions() {
     }
 }
 
-/// F-333 audit2 A2-02: persisted values skip format checks only.
+/// F-333 audit2 A2-02, as the F-333-A2-R3-1 ruling changes it (deliberate):
+/// a persisted object is never refused for its values; the report-only
+/// findings skip format checks only.
 #[test]
 fn f333_r2_persisted_values_skip_only_format_checks() {
     let s = CompiledSchema::from_json_str(
@@ -241,11 +243,51 @@ fn f333_r2_persisted_values_skip_only_format_checks() {
     let doc = DynDoc::parse_str(r#"{"host":"a b","free":true,"n":1}"#).expect("p");
     assert_eq!(s.validate(&doc).len(), 2);
     assert!(s.validate_persisted(&doc).is_empty());
+    assert!(s.persisted_value_findings(&doc).is_empty());
     let other = DynDoc::parse_str(r#"{"host":5,"n":4}"#).expect("p");
+    assert!(s.validate_persisted(&other).is_empty());
     assert_eq!(
-        s.validate_persisted(&other).len(),
+        s.persisted_value_findings(&other).len(),
         2,
-        "types and bounds stay"
+        "types and bounds are reported"
+    );
+}
+
+/// F-333-A2-R3-1: removing a format is a legal CRD update; a stored
+/// `host: [1]` that `type: string, format: hostname` admitted is still
+/// served, ratchets on an unchanged update, and moves with the store. It
+/// is only a report-only finding under the plain-string schema. Only the
+/// envelope refuses a persisted object.
+#[test]
+fn f333_r3_1_persisted_checks_are_envelope_only() {
+    let p = |j: &str| DynDoc::parse_str(j).expect("p");
+    let kept = CompiledSchema::from_json_str(
+        r#"{"type":"object","properties":{"host":{"type":"string","format":"hostname"}}}"#,
+    )
+    .expect("kept");
+    let plain = CompiledSchema::from_json_str(
+        r#"{"type":"object","properties":{"host":{"type":"string"}}}"#,
+    )
+    .expect("plain");
+    let stored = p(r#"{"host":[1]}"#);
+    assert!(
+        kept.validate(&stored).is_empty(),
+        "admitted by the kept format"
+    );
+    assert_eq!(plain.validate(&stored).len(), 1, "a new write is refused");
+    assert!(
+        plain.validate_update(&stored, &stored).is_empty(),
+        "ratchets"
+    );
+    assert!(plain.validate_persisted(&stored).is_empty(), "moves");
+    assert_eq!(plain.persisted_value_findings(&stored).len(), 1);
+    // The envelope: a non-object root, or a non-object CR `metadata`.
+    assert_eq!(plain.validate_persisted(&p("[1]")).len(), 1);
+    assert_eq!(plain.validate_persisted(&p(r#"{"metadata":1}"#)).len(), 1);
+    assert!(
+        plain
+            .validate_persisted(&p(r#"{"metadata":{},"host":[1]}"#))
+            .is_empty()
     );
 }
 
@@ -274,17 +316,22 @@ fn f333_r3_persisted_validation_omits_format_dependent_combinators() {
     let ok = v(r#"{"n":"a b","o":"example.com","a":"2026-12-14","l":"abc","x":"aa"}"#);
     assert!(s.validate(&ok).is_empty(), "{:?}", s.validate(&ok));
     assert!(
-        s.validate_persisted(&ok).is_empty(),
+        s.persisted_value_findings(&ok).is_empty(),
         "{:?}",
-        s.validate_persisted(&ok)
+        s.persisted_value_findings(&ok)
     );
-    // Values a live write refuses only through a format: kept on import.
+    // Values a live write refuses only through a format: no finding.
     let tightened = v(r#"{"n":"example.com","o":"a b","a":"nope","l":"a b"}"#);
     assert_eq!(fields(s.validate(&tightened)), ["a", "l", "n", "o"]);
-    assert!(s.validate_persisted(&tightened).is_empty());
-    // Format-free constraints stay: the allOf length arm, a plain oneOf.
+    assert!(s.persisted_value_findings(&tightened).is_empty());
+    // Format-free constraints are reported: the allOf length arm, a plain
+    // oneOf. A persisted object is never refused for them
+    // (F-333-A2-R3-1 ruling, deliberate change).
     let bad = v(r#"{"l":"abcd","x":"a"}"#);
-    assert_eq!(fields(s.validate_persisted(&bad)), ["l", "x"]);
+    assert_eq!(fields(s.persisted_value_findings(&bad)), ["l", "x"]);
+    for doc in [&ok, &tightened, &bad] {
+        assert!(s.validate_persisted(doc).is_empty());
+    }
 }
 
 /// F-333 audit2 R2-05/R2-06: the `/status` validator has its own empty
