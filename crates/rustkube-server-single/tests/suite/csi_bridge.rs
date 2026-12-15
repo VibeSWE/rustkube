@@ -1128,6 +1128,28 @@ fn applied(mock: &MockCsiDriver, volume_id: &str) -> (usize, usize) {
     (staged, published)
 }
 
+/// Waits until `volume_id` is neither staged nor published on `mock`: a
+/// pod is released after its own unpublish, and the stage it leaves is
+/// unstaged independently right after (rc17 audit2 r9 R9-1, upstream
+/// `podVolumesExist` / `UnmountDevice`).
+async fn unstaged_eventually(mock: &MockCsiDriver, volume_id: &str) {
+    eventually(&format!("{volume_id} unstaged"), || async {
+        (applied(mock, volume_id) == (0, 0)).then_some(())
+    })
+    .await;
+}
+
+/// Deletes pods from the API before their last teardown, as the kubelet
+/// tears a pod down only once it is gone or terminal: after a restart a
+/// reconstructed stage is unstaged only once the synced pod list no longer
+/// names its volume (rc17 audit2 r9 R9-2), so a pod still assigned keeps
+/// it staged.
+async fn depart(b: &Bridge, names: &[&str]) {
+    for name in names {
+        delete_pod_now(b, name).await;
+    }
+}
+
 /// RC16FC-02-A: the PV's required nodeAffinity is re-checked before every
 /// stage / publish attempt of the volume manager, retries included: labels
 /// that change while the driver is unavailable suspend the pending setup
@@ -1592,12 +1614,9 @@ async fn csi_bridge_keeps_local_volume_ownership_across_a_restart() {
     );
     Bridge::unpublish_direct(&csi2, &uid("e")).await;
     assert_eq!(applied(&b.rec.mock, "pvc-rst"), (1, 1), "d keeps the stage");
+    depart(&b, &["rst-d", "rst-e"]).await;
     Bridge::unpublish_direct(&csi2, &uid("d")).await;
-    assert_eq!(
-        applied(&b.rec.mock, "pvc-rst"),
-        (0, 0),
-        "last user unstaged"
-    );
+    unstaged_eventually(&b.rec.mock, "pvc-rst").await;
     csi2.shutdown();
     b.stop().await;
 }
@@ -1642,8 +1661,9 @@ async fn csi_bridge_restart_never_reowns_a_running_pods_own_volume() {
         2,
         "one idempotent republish"
     );
+    depart(&b, &["own-p"]).await;
     Bridge::unpublish_direct(&csi2, &uid).await;
-    assert_eq!(applied(&b.rec.mock, "pvc-own"), (0, 0));
+    unstaged_eventually(&b.rec.mock, "pvc-own").await;
     csi2.shutdown();
     b.stop().await;
 }
@@ -1672,6 +1692,7 @@ async fn csi_bridge_releases_a_deleted_pod_while_an_unreadded_consumer_holds_the
     Bridge::publish_direct(&csi2, &pb.metadata.uid, &csi)
         .await
         .unwrap();
+    depart(&b, &["hold-b"]).await;
     let started = Instant::now();
     Bridge::unpublish_direct(&csi2, &pb.metadata.uid).await;
     assert!(
@@ -1683,8 +1704,9 @@ async fn csi_bridge_releases_a_deleted_pod_while_an_unreadded_consumer_holds_the
         (1, 1),
         "unstaged (or unpublished a) while a still uses the volume"
     );
+    depart(&b, &["hold-a"]).await;
     Bridge::unpublish_direct(&csi2, &pa.metadata.uid).await;
-    assert_eq!(applied(&b.rec.mock, "h-hold"), (0, 0), "last user unstaged");
+    unstaged_eventually(&b.rec.mock, "h-hold").await;
     csi2.shutdown();
     b.stop().await;
 }
@@ -2196,13 +2218,14 @@ async fn csi_bridge_retires_a_consumer_deleted_before_the_restart() {
 
     let csi2 = b.restart_node_csi(REC).await;
     Bridge::publish_direct(&csi2, &ub, &csi).await.unwrap();
+    depart(&b, &["dep-b"]).await;
     let started = Instant::now();
     Bridge::unpublish_direct(&csi2, &ub).await;
     assert!(
         started.elapsed() < Duration::from_secs(8),
         "b released late"
     );
-    assert_eq!(applied(&b.rec.mock, "h-dep"), (0, 0), "never unstaged");
+    unstaged_eventually(&b.rec.mock, "h-dep").await;
     assert_eq!(
         b.rec.mock.call_count(rk_csi_node::csi::NODE_UNSTAGE_VOLUME),
         1
@@ -2304,9 +2327,10 @@ async fn csi_bridge_reserves_recovered_identities_before_new_registrations() {
         .await
         .expect("the recovered publication is verified");
     assert_eq!(tokens(), ["x-token", "x-token"]);
+    depart(&b, &["rev-a"]).await;
     Bridge::unpublish_direct(&csi2, &px.metadata.uid).await;
     unpublish_eventually(&csi2, &py.metadata.uid).await;
-    assert_eq!(applied(&b.rec.mock, "h-rev"), (0, 0));
+    unstaged_eventually(&b.rec.mock, "h-rev").await;
     csi2.shutdown();
     b.stop().await;
 }
@@ -2667,7 +2691,7 @@ async fn csi_bridge_unstages_a_stage_only_departed_pods_pin_without_any_caller()
     assert_eq!(pod_calls(mock), departed_calls, "a call for a departed pod");
     assert_eq!(mock.call_count(NODE_UNPUBLISH_VOLUME), 1);
     Bridge::unpublish_direct(&csi3, &uc).await;
-    assert_eq!(applied(mock, "h-u1"), (0, 0));
+    unstaged_eventually(mock, "h-u1").await;
     csi3.shutdown();
     b.stop().await;
 }
@@ -2751,16 +2775,25 @@ async fn csi_bridge_releases_only_the_reservation_a_partial_teardown_finished() 
         .expect_err("Y's reservation released with X's");
     assert!(err.contains("in use"), "{err}");
     assert_eq!(applied(mock, "hy"), (1, 1), "A's Y publication torn down");
-    // A's own teardown of Y (the kubelet's orphan sweep) releases Y.
+    // A's own teardown of Y (the kubelet's orphan sweep) releases A; Y's
+    // stage stays reserved for its PV until it is unstaged (rc17 audit2 r9
+    // R9-1: the gate never retires a stage on pod release), then Y's other
+    // PV is admitted.
     Bridge::unpublish_direct(&csi2, &ua).await;
-    Bridge::publish_direct(&csi2, &pby.metadata.uid, &cby)
-        .await
-        .expect("Y's other PV once A released Y");
+    until_ok("Y's other PV once A released Y and Y is unstaged", || {
+        let (csi2, u, c) = (Arc::clone(&csi2), pby.metadata.uid.clone(), cby.clone());
+        async move { Bridge::publish_direct(&csi2, &u, &c).await.map(drop) }
+    })
+    .await;
+    assert!(
+        called(mock, "NodeUnstageVolume", "hy") >= 1,
+        "Y's other PV admitted before Y's stage left"
+    );
     for u in [&pbx.metadata.uid, &pby.metadata.uid] {
         Bridge::unpublish_direct(&csi2, u).await;
     }
-    assert_eq!(applied(mock, "hx"), (0, 0));
-    assert_eq!(applied(mock, "hy"), (0, 0));
+    unstaged_eventually(mock, "hx").await;
+    unstaged_eventually(mock, "hy").await;
     csi2.shutdown();
     b.stop().await;
 }
@@ -3020,8 +3053,9 @@ async fn csi_bridge_refreshes_an_existing_publication_while_another_claim_waits(
         rpb.mock.call_count(rk_csi_node::csi::NODE_UNPUBLISH_VOLUME),
         0
     );
+    depart(&b, &["mixed"]).await;
     Bridge::unpublish_direct(&csi2, &uid).await;
-    assert_eq!(applied(&rpb.mock, "mx-ext"), (0, 0));
+    unstaged_eventually(&rpb.mock, "mx-ext").await;
     csi2.shutdown();
     drop(rpb);
     b.stop().await;
@@ -3455,5 +3489,177 @@ async fn csi_bridge_sets_up_a_lost_target_again_without_requires_republish() {
     assert!(b.mounts.mount_points().contains(&target));
     assert!(target.join("child").exists());
     Bridge::unpublish_direct(&b.node_csi, &uid).await;
+    b.stop().await;
+}
+
+/// Removes every pod journal directory of `uid` under the node's CSI root
+/// (a crash before the pod journal was written).
+fn drop_pod_journals(b: &Bridge, uid: &str) {
+    for f in walk_files(&csi_root(&b.data.join("kubelet"))) {
+        if f.ends_with("vol_data.json") && f.to_string_lossy().contains(uid) {
+            std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
+        }
+    }
+}
+
+/// rc17 audit2 r9 R9-2 (RC16FC-05-D-sync): two pods are staged but their
+/// publications refused, and the crash comes before their pod journals
+/// were written. Pod `sync-b` stays assigned under its UID; `sync-n` is
+/// replaced by a new UID of the same name. After the restart neither
+/// worker registers its pod for a while: the recovery's synced pod list
+/// still names both claims, so neither stage is unstaged. Each late
+/// registration then publishes through the stage it kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_keeps_the_stages_of_assigned_pods_not_registered_yet() {
+    let b = Box::pin(Bridge::start()).await;
+    for (claim, pv, handle) in [("s1", "pv-s1", "h-s1"), ("s2", "pv-s2", "h-s2")] {
+        b.bind(claim, pv, REC, handle, |_| {}).await;
+    }
+    let pb = b.create_pod(pod("sync-b", NODE, "s1", false)).await;
+    let pn = b.create_pod(pod("sync-n", NODE, "s2", false)).await;
+    let mock = &b.rec.mock;
+    for (p, handle) in [(&pb, "h-s1"), (&pn, "h-s2")] {
+        for _ in 0..100_000 {
+            mock.inject_for_volume(
+                NODE_PUBLISH_VOLUME,
+                handle,
+                rk_csi_node::mock::Fault::Fail(Code::Internal, "publish refused".to_owned()),
+            );
+        }
+        let c = b.planned_csi(p).await;
+        Bridge::publish_direct(&b.node_csi, &p.metadata.uid, &c)
+            .await
+            .expect_err("a refused publication");
+        assert_eq!(applied(mock, handle), (1, 0));
+    }
+    b.node_csi.shutdown();
+    drop_pod_journals(&b, &pb.metadata.uid);
+    drop_pod_journals(&b, &pn.metadata.uid);
+    delete_pod_now(&b, "sync-n").await;
+    let pn2 = b.create_pod(pod("sync-n", NODE, "s2", false)).await;
+    assert_ne!(pn2.metadata.uid, pn.metadata.uid);
+    mock.clear_faults();
+
+    let csi2 = Arc::new(start_node_csi(
+        &b.handle,
+        &b.data,
+        b.node_csi.driver().clone(),
+        &b.mounts,
+    ));
+    // Several recovery passes, no registration yet.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for handle in ["h-s1", "h-s2"] {
+        assert_eq!(
+            called(mock, "NodeUnstageVolume", handle),
+            0,
+            "the stage {handle} of an assigned pod was unstaged before its worker registered it"
+        );
+        assert!(in_use(&csi2, REC, handle), "{handle}");
+    }
+    let stages = mock.call_count(NODE_STAGE_VOLUME);
+    for (p, handle) in [(&pb, "h-s1"), (&pn2, "h-s2")] {
+        let c = b.planned_csi(p).await;
+        Bridge::publish_direct(&csi2, &p.metadata.uid, &c)
+            .await
+            .expect("the late registration publishes");
+        assert_eq!(applied(mock, handle), (1, 1), "{handle}");
+    }
+    assert_eq!(called(mock, "NodeUnstageVolume", "h-s1"), 0);
+    assert_eq!(called(mock, "NodeUnstageVolume", "h-s2"), 0);
+    assert!(mock.call_count(NODE_STAGE_VOLUME) >= stages);
+    depart(&b, &["sync-b", "sync-n"]).await;
+    for (p, handle) in [(&pb, "h-s1"), (&pn2, "h-s2")] {
+        Bridge::unpublish_direct(&csi2, &p.metadata.uid).await;
+        unstaged_eventually(mock, handle).await;
+    }
+    csi2.shutdown();
+    b.stop().await;
+}
+
+/// rc17 audit2 r9 R9-1 (RC16FC-05-D-pin): pods A and B publish one staged
+/// volume. A's unpublish is slow; B is removed while it runs; every unstage
+/// fails. Both pods are released after their own unpublish (upstream
+/// `podVolumesExist`), while the stage stays in `volumesInUse` and the
+/// server gate keeps it for its PV: a pod naming the handle through
+/// another PV is refused until the stage is unstaged, and admitted then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_overlapping_removals_release_both_pods_and_keep_the_stage_reserved() {
+    let b = Box::pin(Bridge::start()).await;
+    for (claim, pv) in [("ov", "pv-ov"), ("ovx", "pv-ovx")] {
+        b.bind(claim, pv, REC, "h-ov", |_| {}).await;
+    }
+    let pa = b.create_pod(pod("ov-a", NODE, "ov", false)).await;
+    let pb = b.create_pod(pod("ov-b", NODE, "ov", false)).await;
+    let pc = b.create_pod(pod("ov-c", NODE, "ovx", false)).await;
+    let (ua, ub, uc) = (
+        pa.metadata.uid.clone(),
+        pb.metadata.uid.clone(),
+        pc.metadata.uid.clone(),
+    );
+    let (ca, cb, cc) = (
+        b.planned_csi(&pa).await,
+        b.planned_csi(&pb).await,
+        b.planned_csi(&pc).await,
+    );
+    let mock = &b.rec.mock;
+    Bridge::publish_direct(&b.node_csi, &ua, &ca).await.unwrap();
+    Bridge::publish_direct(&b.node_csi, &ub, &cb).await.unwrap();
+    assert_eq!(applied(mock, "h-ov"), (1, 2));
+    mock.inject_for_volume(
+        NODE_UNPUBLISH_VOLUME,
+        "h-ov",
+        rk_csi_node::mock::Fault::Delay(Duration::from_millis(1500)),
+    );
+    for _ in 0..100_000 {
+        mock.inject_for_volume(
+            NODE_UNSTAGE_VOLUME,
+            "h-ov",
+            rk_csi_node::mock::Fault::Fail(Code::Internal, "unstage refused".to_owned()),
+        );
+    }
+    let release = |uid: &str| {
+        let (host, uid) = (Arc::clone(&b.node_csi), uid.to_owned());
+        tokio::task::spawn_blocking(move || host.unpublish(&uid))
+    };
+    let ta = release(&ua);
+    eventually("a's unpublish in flight", || async {
+        (calls_for(mock, "NodeUnpublishVolume", &ua) == 1).then_some(())
+    })
+    .await;
+    let tb = release(&ub);
+    ta.await
+        .unwrap()
+        .expect("a released after its own unpublish");
+    tb.await
+        .unwrap()
+        .expect("b released after its own unpublish");
+    eventually("the unstage refused", || async {
+        (called(mock, "NodeUnstageVolume", "h-ov") >= 1).then_some(())
+    })
+    .await;
+    assert_eq!(applied(mock, "h-ov"), (1, 0), "the stage left");
+    assert!(
+        in_use(&b.node_csi, REC, "h-ov"),
+        "volumesInUse cleared early"
+    );
+    let err = Bridge::publish_direct(&b.node_csi, &uc, &cc)
+        .await
+        .expect_err("another PV was admitted to a stage still on the node");
+    assert!(err.contains("in use"), "{err}");
+    assert_eq!(applied(mock, "h-ov"), (1, 0));
+
+    mock.clear_faults();
+    unstaged_eventually(mock, "h-ov").await;
+    eventually("the stage out of volumesInUse", || async {
+        (!in_use(&b.node_csi, REC, "h-ov")).then_some(())
+    })
+    .await;
+    until_ok("the other PV, once the stage is gone", || {
+        let (host, uc, cc) = (Arc::clone(&b.node_csi), uc.clone(), cc.clone());
+        async move { Bridge::publish_direct(&host, &uc, &cc).await.map(drop) }
+    })
+    .await;
+    Bridge::unpublish_direct(&b.node_csi, &uc).await;
+    unstaged_eventually(mock, "h-ov").await;
     b.stop().await;
 }
