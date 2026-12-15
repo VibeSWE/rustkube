@@ -45,7 +45,10 @@ class H(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):  # every access line and every error (bad request = maybe a TLS hello)
         with open(H.logf, "a") as f:
-            f.write("%.3f %s %s\n" % (time.time(), self.client_address[0], (fmt % args).replace("\n", " ")[:300]))
+            hd = getattr(self, "headers", None)
+            ua = (hd.get("User-Agent") or "-") if hd is not None else "-"
+            f.write("%.3f %s %s ua=%s\n" % (time.time(), self.client_address[0], (fmt % args).replace("\n", " ")[:300],
+                                              ua.replace(" ", "_")[:80]))
 
     def send(self, code, body=b"", headers=()):
         self.send_response(code)

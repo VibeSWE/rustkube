@@ -71,11 +71,16 @@ for spec in "5005 -" "5006 -" "5007 -" "5008 http://127.0.0.1:5006" "5009 http:/
 sleep 2
 on rkB "sudo -n tail -n 3 $T/reg-*.out" >>"$O/proof.log" 2>&1 || true
 sleep 2
-for p in 5005 5006 5007 5008 5009; do ok=no; for _ in 1 2 3 4 5; do on rkB "curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:$p/v2/" 2>/dev/null | grep -q 200 && { ok=yes; break; }; sleep 1; done
+for p in 5005 5006 5007 5008 5009; do ok=no; for _ in 1 2 3 4 5; do on rkB "curl -sS -A rk-harness-probe -o /dev/null -w '%{http_code}' http://127.0.0.1:$p/v2/" 2>/dev/null | grep -q 200 && { ok=yes; break; }; sleep 1; done
   [ "$ok" = yes ] || die "registry $p not serving: $(on rkB "sudo -n cat $T/reg-$p.out" 2>&1 | tail -n 3 | tr '\n' ' ')"; done
-for p in 5005 5008; do on rkB "curl -fsS -o /dev/null -w '%{http_code}' http://127.0.0.1:$p/v2/rk/busybox/manifests/v1" | grep -q 200 || die "registry $p not serving the manifest"; done
+# r1c: the readiness probes are HEAD requests with their own User-Agent, and every counted case reads only the lines its
+# registries logged after its own mark, without the probe's lines (run 49453375319: the preflight manifest GET was counted)
+for p in 5005 5008; do on rkB "curl -fsS -I -A rk-harness-probe -o /dev/null -w '%{http_code}' http://127.0.0.1:$p/v2/rk/busybox/manifests/v1" | grep -q 200 || die "registry $p not serving the manifest"; done
 reglog() { on rkB "cat $T/reg-$1.log 2>/dev/null" || true; }
-served() { reglog "$1" | grep -c "\"$2 /v2/rk/busybox/$3" | tr -d ' ' || true; }   # port method kind -> request count
+declare -A REGOFF=()
+regmark() { local p; for p in "$@"; do REGOFF[$p]=$(on rkB "wc -l <$T/reg-$p.log 2>/dev/null" 2>/dev/null | tr -dc 0-9); REGOFF[$p]=${REGOFF[$p]:-0}; done; }
+reglog_new() { on rkB "tail -n +$((${REGOFF[$1]:-0} + 1)) $T/reg-$1.log 2>/dev/null" 2>/dev/null | grep -v 'ua=rk-harness-probe' || true; }
+served() { reglog_new "$1" | grep -c "\"$2 /v2/rk/busybox/$3" | tr -d ' ' || true; }   # port method kind -> request count since the mark
 pod() { # name image: a pod pinned to the agent node, imagePullPolicy Always
   ka <<EOF
 apiVersion: v1
@@ -93,17 +98,19 @@ runs() { # name secs -> 0 when Running and its marker is logged
 podwhy() { k get events -n rkol --field-selector "involvedObject.name=$1" -o 'jsonpath={range .items[*]}{.reason}: {.message} | {end}' 2>/dev/null | cut -c1-400 || true; }
 
 log "[3] control: no flag (HTTPS default)"
-pod p-default localhost:5005/rk/busybox:v1
+regmark 5005; pod p-default localhost:5005/rk/busybox:v1
 ok=no; runs p-default 60 || ok=yes; m=$(served 5005 GET manifests)
-why="agent without --insecure-registry: pod p-default (localhost:5005/rk/busybox:v1) after 60 s: $(phase p-default); plain-HTTP manifest GETs served by 5005: $m; registry lines: $(reglog 5005 | tail -n 2 | tr '\n' ' ' | cut -c1-200); events: $(podwhy p-default)"
+why="agent without --insecure-registry: pod p-default (localhost:5005/rk/busybox:v1) after 60 s: $(phase p-default); plain-HTTP manifest GETs served by 5005: $m; registry lines since the mark: $(reglog_new 5005 | tail -n 2 | tr '\n' ' ' | cut -c1-200); events: $(podwhy p-default)"
 if [ "$ok" = yes ] && [ "${m:-0}" -eq 0 ]; then case_line ocilb_default_http_registry_fails PASS "$why"; else case_line ocilb_default_http_registry_fails FAIL "$why (want no pull over plain HTTP)"; fi
 k delete pod -n rkol p-default --grace-period=0 --force >/dev/null 2>&1 || true
+gone=no; for _ in $(seq 1 60); do k get pod -n rkol p-default >/dev/null 2>&1 || { gone=yes; break; }; sleep 1; done
+log "p-default deleted before the agent restart: $gone"
 
 log "[4] control: non-loopback --insecure-registry refused at startup"
 off=$(on rkB "sudo -n stat -c %s $ALOG" 2>/dev/null || echo 0)
 helper stop agent >>"$O/proof.log"; helper start agent "--add=--insecure-registry 10.0.0.1:5005" >>"$O/proof.log" 2>&1 || true
 sleep 15; st=$(agent_active); msg=$(on rkB "sudo -n tail -c +$((off + 1)) $ALOG | grep -i 'insecure-registry' | tail -n 2" 2>/dev/null | tr '\n' ' ' | cut -c1-300 || true)
-why="agent restarted with --insecure-registry 10.0.0.1:5005: unit after 15 s '$st'; log: ${msg:-none}"
+why="agent restarted with --insecure-registry 10.0.0.1:5005 (p-default gone before the restart: $gone): unit after 15 s '$st'; log: ${msg:-none}"
 if [ "$st" != active ] && [ "$st" != activating ] && [ -n "$msg" ]; then case_line ocilb_non_loopback_flag_refused PASS "$why"
 else case_line ocilb_non_loopback_flag_refused FAIL "$why (want refused at startup with a hint naming the flag)"; fi
 
@@ -117,16 +124,16 @@ if [ "$up" != yes ]; then
   for c in ocilb_loopback_http_pull_runs ocilb_redirect_listed_plain_hop_runs ocilb_redirect_unlisted_plain_hop_refused; do
     case_line "$c" FAIL "agent with $FLAGS did not come up (unit '$(agent_active)'; log: ${startmsg:-none})"; done
 else
-  pod p-loop localhost:5005/rk/busybox:v1
+  regmark 5005; pod p-loop localhost:5005/rk/busybox:v1
   ok=no; runs p-loop 120 && ok=yes; mg=$(served 5005 GET manifests); bg=$(served 5005 GET blobs)
   why="agent with $FLAGS: pod p-loop (localhost:5005/rk/busybox:v1): $(phase p-loop), marker logged: $ok; served by 5005 over HTTP: manifest GETs $mg, blob GETs $bg; events: $(podwhy p-loop)"
   if [ "$ok" = yes ] && [ "${mg:-0}" -ge 1 ]; then case_line ocilb_loopback_http_pull_runs PASS "$why"; else case_line ocilb_loopback_http_pull_runs FAIL "$why"; fi
-  pod p-redir localhost:5008/rk/busybox:vr
-  ok=no; runs p-redir 120 && ok=yes; r307=$(reglog 5008 | grep -c '/blobs/.* 307' | tr -d ' ' || true); t200=$(reglog 5006 | grep -c '/blobs/.* 200' | tr -d ' ' || true)
+  regmark 5008 5006; pod p-redir localhost:5008/rk/busybox:vr
+  ok=no; runs p-redir 120 && ok=yes; r307=$(reglog_new 5008 | grep -c '/blobs/.* 307' | tr -d ' ' || true); t200=$(reglog_new 5006 | grep -c '/blobs/.* 200' | tr -d ' ' || true)
   why="localhost:5008 redirects blobs to listed 127.0.0.1:5006: pod p-redir (tag vr, new config blob): $(phase p-redir), marker: $ok; 5008 blob 307s $r307, 5006 blob 200s $t200; events: $(podwhy p-redir)"
   if [ "$ok" = yes ] && [ "${t200:-0}" -ge 1 ]; then case_line ocilb_redirect_listed_plain_hop_runs PASS "$why"; else case_line ocilb_redirect_listed_plain_hop_runs FAIL "$why"; fi
-  pod p-unl localhost:5009/rk/busybox:vu
-  ok=no; runs p-unl 60 || ok=yes; u307=$(reglog 5009 | grep -c '/blobs/.* 307' | tr -d ' ' || true); u7=$(reglog 5007 | grep -c '/blobs/' | tr -d ' ' || true)
+  regmark 5009 5007; pod p-unl localhost:5009/rk/busybox:vu
+  ok=no; runs p-unl 60 || ok=yes; u307=$(reglog_new 5009 | grep -c '/blobs/.* 307' | tr -d ' ' || true); u7=$(reglog_new 5007 | grep -c '/blobs/' | tr -d ' ' || true)
   why="localhost:5009 redirects blobs to UNLISTED 127.0.0.1:5007: pod p-unl (tag vu) after 60 s: $(phase p-unl); 5009 blob 307s $u307, requests at 5007: $u7; events: $(podwhy p-unl)"
   if [ "$ok" = yes ] && [ "${u307:-0}" -ge 1 ] && [ "${u7:-0}" -eq 0 ]; then case_line ocilb_redirect_unlisted_plain_hop_refused PASS "$why"
   elif [ "${u307:-0}" -eq 0 ]; then case_line ocilb_redirect_unlisted_plain_hop_refused FAIL "harness: no redirected blob request reached 5009 ($why)"

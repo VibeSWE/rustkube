@@ -4,7 +4,7 @@
 name: ocilb-proof
 on:
   push:
-    branches: ["t3/ocilb-proof-gha-r1", "t3/ocilb-proof-gha-r1b"]
+    branches: ["t3/ocilb-proof-gha-r1", "t3/ocilb-proof-gha-r1b", "t3/ocilb-proof-gha-r1c"]
 permissions:
   contents: read
 concurrency:
