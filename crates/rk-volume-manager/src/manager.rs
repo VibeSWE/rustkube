@@ -4104,6 +4104,30 @@ impl<B: VolumeBackend> VolumeManager<B> {
         confirmed
     }
 
+    /// The `(volume handle, PV)` of every reconstructed stage that has no
+    /// publication and no desired pod (the PV empty while unknown): the
+    /// stages a synced pass may confirm unowned
+    /// ([`Self::confirm_unowned_stages`]), which the caller keeps wanted
+    /// while a claim that might own them is unresolved (rc17 audit2 r10
+    /// (B), RC16FC-05-R9-05).
+    #[must_use]
+    pub fn unowned_stage_candidates(&self) -> Vec<(String, String)> {
+        let st = self.shared.lock();
+        st.asw
+            .iter()
+            .filter(|(key, v)| {
+                v.reconstructed
+                    && v.global != GlobalMountState::NotStaged
+                    && !v.has_publications()
+                    && st.dsw.volume(key).is_none()
+            })
+            .filter_map(|(_, v)| {
+                let csi = v.csi.as_ref().filter(|c| !c.ephemeral)?;
+                Some((csi.volume_handle.clone(), v.stage_pv.clone()))
+            })
+            .collect()
+    }
+
     /// Every non-ephemeral CSI volume with anything left on this node, by
     /// `(driver, volume handle)`, with the pods holding it: a publication
     /// in any state (duplicates included) or a desired pod (the derived
@@ -4186,6 +4210,60 @@ impl<B: VolumeBackend> VolumeManager<B> {
     #[must_use]
     pub fn pod_has_actual_volumes(&self, pod: &PodUid) -> bool {
         self.shared.lock().asw.pod_has_volumes(pod)
+    }
+
+    /// Hands a released pod's orphan publication to the manager (rc17
+    /// audit2 r10 (C), RC16FC-05-R9-06): a target an in-tree driver still
+    /// records under `pods/<pod>/volumes/kubernetes.io~csi/<dir_name>` whose
+    /// pod journal is gone. It becomes an uncertain reconstructed
+    /// publication of `driver^volume_handle`, torn down by the volume's own
+    /// actor (journaled `NodeUnpublishVolume`), and its stage stays the
+    /// manager's: unstaged only behind the synced desired state, the global
+    /// intent and every hold, never by the caller. An in-memory publication
+    /// of the same pod at the same directory is kept as it is. Returns
+    /// whether the pod now holds the publication.
+    pub fn adopt_orphan_publication(
+        &self,
+        pod: &PodUid,
+        driver: &str,
+        volume_handle: &str,
+        dir_name: &str,
+    ) -> bool {
+        let key = UniqueVolumeName::csi(driver, volume_handle);
+        let mut st = self.shared.lock();
+        let identity = CsiIdentity {
+            driver: driver.to_owned(),
+            volume_handle: volume_handle.to_owned(),
+            ephemeral: false,
+        };
+        let v = st.asw.entry(&key, VolumePlugin::Csi, Some(identity));
+        if v.foreign.is_some() {
+            return false;
+        }
+        v.adopt(
+            pod.clone(),
+            ActualPodMount {
+                dir_name: dir_name.to_owned(),
+                spec_name: dir_name.to_owned(),
+                state: PodMountState::Publishing,
+                applied: None,
+                reconstructed: true,
+                recovered: false,
+                remount: false,
+                root: None,
+                lost: false,
+                refreshing: false,
+                completed_once: true,
+            },
+        );
+        let held = v
+            .publications()
+            .any(|(p, m)| p == pod && m.dir_name == dir_name);
+        st.released.insert(pod.clone());
+        ensure_actor(&self.shared, &mut st, &key);
+        drop(st);
+        self.shared.bump();
+        held
     }
 
     /// Waits until [`Self::is_pod_unmounted`] (`false` on timeout).
