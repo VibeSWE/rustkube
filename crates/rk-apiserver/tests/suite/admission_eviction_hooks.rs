@@ -288,9 +288,9 @@ async fn eviction_mutating_webhook_sees_and_changes_the_eviction() {
 
 /// (d) `dryRun=All` evicts nothing; only hooks whose `sideEffects` allow a
 /// dry run (`None`, `NoneOnDryRun`) are called, with `dryRun: true`, the
-/// dry run in their `CreateOptions` and (`propagateDryRun`) in the
-/// Eviction's `deleteOptions`. A hook with side effects refuses the dry run
-/// without being called.
+/// dry run in their `CreateOptions` and, when present, the Eviction's
+/// `deleteOptions` at validation. A hook with side effects refuses the dry
+/// run without being called.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
 async fn eviction_dry_run_calls_only_side_effect_free_hooks() {
@@ -318,28 +318,47 @@ async fn eviction_dry_run_calls_only_side_effect_free_hooks() {
     )])
     .unwrap();
     with_pod(&api, "d").await;
-    let n = mock.calls().len();
-    let r = evict(&api, "d", "?dryRun=All&fieldManager=evictor").await;
-    assert_eq!(r.code, 201, "{TAG} {}", r.body);
-    for path in ["/m", "/none", "/ondry"] {
-        let calls = reviews(&mock, n, path);
-        assert_eq!(calls.len(), 1, "{TAG} {path} is called once: {calls:?}");
-        let c = calls.first().unwrap();
-        assert_eq!(c["dryRun"], true, "{TAG} {path}: {c}");
-        assert_eq!(
-            c["options"],
-            json!({"apiVersion": "meta.k8s.io/v1", "kind": "CreateOptions",
-                   "dryRun": ["All"], "fieldManager": "evictor"}),
-            "{TAG} {path}: {c}"
-        );
+    let pod_path = format!("{PODS}/d");
+    let before = req(&api, Method::Get, &pod_path, &Value::Null).await;
+    assert_eq!(before.code, 200);
+    let target = format!("{pod_path}/eviction?dryRun=All&fieldManager=evictor");
+    for explicit in [false, true] {
+        let mut body = eviction("d");
+        if explicit {
+            body["deleteOptions"] = json!({});
+        }
+        let n = mock.calls().len();
+        let r = req(&api, Method::Post, &target, &body).await;
+        assert_eq!(r.code, 201, "{TAG} {}", r.body);
+        for path in ["/m", "/none", "/ondry"] {
+            let calls = reviews(&mock, n, path);
+            assert_eq!(calls.len(), 1, "{TAG} {path} is called once: {calls:?}");
+            let c = calls.first().unwrap();
+            assert_eq!(c["dryRun"], true, "{TAG} {path}: {c}");
+            assert_eq!(
+                c["options"],
+                json!({"apiVersion": "meta.k8s.io/v1", "kind": "CreateOptions",
+                       "dryRun": ["All"], "fieldManager": "evictor"}),
+                "{TAG} {path}: {c}"
+            );
+            // Kubernetes v1.37.3 eviction.go:111-117,147-155 returns separate
+            // options for an omitted field. Only an existing object is filled
+            // between mutating and validating admission.
+            let expected = match (explicit, path) {
+                (false, _) => None,
+                (true, "/m") => Some(json!({})),
+                (true, _) => Some(json!({"dryRun": ["All"]})),
+            };
+            assert_eq!(
+                c["object"].get("deleteOptions"),
+                expected.as_ref(),
+                "{TAG} {path} explicit={explicit}: {c}"
+            );
+        }
+        assert_kept(&api, "d", "dry-run eviction").await;
+        let after = req(&api, Method::Get, &pod_path, &Value::Null).await;
+        assert_eq!(after.body, before.body, "{TAG} dry run changed the pod");
     }
-    let v = reviews(&mock, n, "/none");
-    assert_eq!(
-        v.first().unwrap()["object"]["deleteOptions"]["dryRun"],
-        json!(["All"]),
-        "{TAG} propagateDryRun: {v:?}"
-    );
-    assert_kept(&api, "d", "dry-run eviction").await;
 
     // A hook with side effects: the dry run is refused, the hook not called.
     api.set_validating_webhook_configurations(&[validating(
@@ -363,6 +382,8 @@ async fn eviction_dry_run_calls_only_side_effect_free_hooks() {
         "{TAG} a hook with side effects is not called on a dry run"
     );
     assert_kept(&api, "d", "refused dry-run eviction").await;
+    let after = req(&api, Method::Get, &pod_path, &Value::Null).await;
+    assert_eq!(after.body, before.body, "{TAG} refusal changed the pod");
 }
 
 /// (e) A webhook that cannot be reached: `failurePolicy: Fail` refuses the
