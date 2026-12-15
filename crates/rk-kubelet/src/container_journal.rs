@@ -52,8 +52,15 @@
 //!
 //! `kind`: `i` init, `a` app, `e` ephemeral. `flags`: any of `r` (replace),
 //! `f` (forced replace), `h` (held), `u` (definitely unstarted intent,
-//! F340-R4-8); an `s` written by an unreleased r4
-//! build is read and dropped. `phase`: `i`
+//! F340-R4-8), `d` (a final decision on the current attempt, F340-R5-6),
+//! `p` (the current attempt is a published-status hint, F340-R5-7); an `s`
+//! written by an unreleased r4 build is read and dropped. A flag a line
+//! does not carry is unset: a journal of an earlier build (r5, or rc16's
+//! legacy records) reads with `d` and `p` clear. A line carrying a flag this
+//! build does not know is not decoded (the pod's journal is uncertain
+//! history: [`crate::prior_checkpoint`], F340-R2-5), so an older kubelet
+//! never acts on a decision it cannot read; rc16 ignores the journal
+//! altogether (the rollback contract above). `phase`: `i`
 //! intent, `r` running, `x` exited, `u` unknown. A legacy line (the r2
 //! container record: name, id, attempt, started, code, signal, finished,
 //! killed, held, reason) reads as an exited app attempt.
@@ -180,6 +187,18 @@ pub struct Entry {
     /// to retry it. Never recovered as lost while unlisted; ends once the
     /// attempt is observed past its intent, or a newer attempt replaces it.
     pub unstarted: bool,
+    /// F340-R5-6: the kubelet decided the current attempt's outcome
+    /// itself (a CRI-unknown regular init container failed under an
+    /// effective `Never`): final over any later runtime exit of the same
+    /// attempt, never an exit code evaluated against restart rules. Ends
+    /// only with a newer attempt.
+    pub decided: bool,
+    /// F340-R5-7: the current attempt was taken from the published status
+    /// (a pod with no journal, `PodWorker::seed_uninitialized`): a policy
+    /// hint, never rendered as observed and never outranking a runtime
+    /// record. Ends once the runtime's record of it, or a newer attempt,
+    /// replaces it.
+    pub hint: bool,
 }
 
 /// `s` cut to at most [`MAX_REASON`] bytes on a character boundary.
@@ -204,6 +223,8 @@ impl Entry {
             forced: false,
             held: false,
             unstarted: false,
+            decided: false,
+            hint: false,
         }
     }
 
@@ -230,6 +251,8 @@ impl Entry {
             self.replace = carry;
             self.forced &= carry;
             self.held = false;
+            self.decided = false;
+            self.hint = false;
             return true;
         }
         if o.attempt < cur.attempt || o.id != cur.id {
@@ -242,6 +265,7 @@ impl Entry {
         }
         let seed = core::mem::take(&mut self.held);
         let advance = seed
+            || self.hint
             || match (cur.phase, o.phase) {
                 (Phase::Exited, Phase::Exited | Phase::Running) => cur.synthetic,
                 (Phase::Exited, _) | (Phase::Running, Phase::Unknown) => false,
@@ -256,6 +280,7 @@ impl Entry {
             next.started_ns = cur.started_ns;
         }
         self.current = next;
+        self.hint = false;
         true
     }
 
@@ -416,6 +441,8 @@ pub fn encode(e: &Entry) -> String {
         (e.forced, 'f'),
         (e.held, 'h'),
         (e.unstarted, 'u'),
+        (e.decided, 'd'),
+        (e.hint, 'p'),
     ] {
         if on {
             flags.push(c);
@@ -509,6 +536,8 @@ fn decode_legacy(line: &str) -> Option<Entry> {
         forced: false,
         held,
         unstarted: false,
+        decided: false,
+        hint: false,
     })
 }
 
@@ -529,7 +558,7 @@ pub fn decode(line: &str) -> Option<Entry> {
     let flags = p.next()?;
     if !flags
         .chars()
-        .all(|c| matches!(c, 'r' | 'f' | 'h' | 's' | 'u'))
+        .all(|c| matches!(c, 'r' | 'f' | 'h' | 's' | 'u' | 'd' | 'p'))
     {
         return None;
     }
@@ -549,6 +578,8 @@ pub fn decode(line: &str) -> Option<Entry> {
         forced: flags.contains('f'),
         held: flags.contains('h'),
         unstarted: flags.contains('u'),
+        decided: flags.contains('d'),
+        hint: flags.contains('p'),
     };
     (!entry.name.is_empty()).then_some(entry)
 }
@@ -725,6 +756,43 @@ mod tests {
         }
         let dup = vec![encode(&bare_entry("x")), encode(&bare_entry("x"))];
         assert_eq!(decode_all(&dup), None);
+    }
+
+    /// Coordinator r6 (2): the r6 flags round-trip; an r5 line (no `d` /
+    /// `p`) and an rc16 legacy record read with both clear; a flag this
+    /// build does not know is never decoded (uncertain history, F340-R2-5).
+    #[test]
+    fn f340_r6_decision_and_hint_flags_round_trip_and_default_clear() {
+        let mut e = Entry::first("i", Kind::Init, &obs(1, Phase::Exited, Some(137)));
+        e.decided = true;
+        let back = decode(&encode(&e)).expect("decodes");
+        assert!(back.decided && !back.hint);
+        assert_eq!(back, e);
+        let mut h = Entry::first("a", Kind::App, &obs(2, Phase::Exited, Some(1)));
+        h.current.synthetic = true;
+        h.hint = true;
+        assert_eq!(decode(&encode(&h)), Some(h.clone()));
+        let r5 = "@2\ta\ta\tru\t1\tk1-a-1\ti\t0\t0\t0\t0\t0\t\t-";
+        let old = decode(r5).expect("an r5 line decodes");
+        assert!(old.replace && old.unstarted && !old.decided && !old.hint);
+        let legacy = decode("a\tid\t3\t5\t1\t0\t9\t1\t0\tError").expect("legacy");
+        assert!(!legacy.decided && !legacy.hint);
+        assert_eq!(
+            decode("@2\ta\ta\tz\t1\tk1-a-1\ti\t0\t0\t0\t0\t0\t\t-"),
+            None,
+            "an unknown flag is uncertain history"
+        );
+        // A newer attempt ends both; the runtime's record of a hinted
+        // attempt replaces it (even a real exit with the same code).
+        let mut d = e.clone();
+        assert!(d.observe(&obs(2, Phase::Intent, None)));
+        assert!(!d.decided);
+        assert!(h.observe(&obs(2, Phase::Exited, Some(1))));
+        assert!(!h.hint && !h.current.synthetic);
+        // A decision is final over the same attempt's later exit.
+        let mut f = e;
+        assert!(!f.observe(&obs(1, Phase::Exited, Some(0))));
+        assert!(f.decided && f.current.exit.as_ref().is_some_and(|x| x.code == 137));
     }
 
     fn bare_entry(name: &str) -> Entry {
