@@ -16,7 +16,9 @@
 #   f340_a_no_stale_running            the API stops reporting a pre-boot running container (state.running.startedAt
 #                                      before the reboot, ready=true) within 40 s of /readyz
 #   f340_a_restart_evidence            restartCount == the pre-reboot value + 1, a new containerID and lastState.terminated
-#                                      (exitCode 255, reason Unknown) on f340-a/f340-b: upstream's documented behaviour after
+#                                      r5 ruling: 137/ContainerStatusUnknown when the runtime record is gone after the reboot, the
+#                                      record's exit code when it survived (scenario from `ctl ps --all` sampled from ssh-up);
+#                                      (was: exitCode 255, reason Unknown) on f340-a/f340-b: upstream's documented behaviour after
 #                                      a reboot with /var/log/pods intact (kubelet calcRestartCountByLogDir counts the old
 #                                      log files; coordinator ruling), counted against that rule (no kind reboot leg)
 # r2 (coordinator 2026-12-14, head adaae4fdf):
@@ -338,10 +340,18 @@ wait_down "$N" || log "machine $N still not down after 240 s"
 start_m "$N" || die "machinectl start after terminate"
 for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$N" true 2>/dev/null && break; sleep 2; done
 T_SSH1=$(now)
+# r5 restart_evidence scenario (coordinator 2026-12-15): which runtime records survived the reboot. `ctl ps --all -o json`
+# every 0.5 s from ssh-up until 60 s after /readyz (or 200 tries), each capture stamped; read before the kubelet restarts
+rtps_sampler() { local f="$O/rtps-all-1.jsonl" i; : >"$f"
+  for i in $(seq 1 400); do [ -e "$W/stop-rtps" ] && break
+    printf '%s ' "$(now)" >>"$f"; on "/usr/local/bin/rustkube ctl ps --all -o json --runtime-socket $RUN/rt.sock 2>/dev/null | tr -d '\n'; echo" >>"$f" 2>/dev/null || echo >>"$f"
+    sleep 0.5; done; }
+rm -f "$W/stop-rtps"; rtps_sampler & RTPS_PID=$!
 on 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu > /sys/fs/cgroup/cgroup.subtree_control; true' >/dev/null 2>&1 || true
 B1=$(bootid); [ -n "$B1" ] && [ "$B1" != "$B0" ] || die "no new boot id after terminate ($B0 -> ${B1:-none})"
 until_true 300 srv_ready || die "server readyz after reboot 1"
 T_RZ=$(date +%s); T_RZ_E=$(now); log "[3] /readyz back on boot $B1"
+( sleep 60; touch "$W/stop-rtps" ) &
 # sample every 2 s for up to 180 s. A sample is VALID only when the pod list came back and holds f340-a; anything else is
 # logged as MISSING and never counts as fresh (8a9023545 counted a failed sample as "no stale").
 # Every observation is timestamped at response completion (el / *_e after the call returned).
@@ -399,14 +409,44 @@ sev="last valid pre-boot running+ready report at +${stale_last}s after /readyz (
 if [ "$stale_last" -le 40 ] && [ -n "$fresh_at" ] && { [ "$gap_miss" = 0 ] || [ "$fresh_at" -le 40 ]; }; then case_line f340_a_no_stale_running PASS "$sev"
 elif [ "$stale_last" -gt 40 ]; then case_line f340_a_no_stale_running FAIL "pre-boot running+ready still reported (limit 40 s) :: $sev"
 else case_line f340_a_no_stale_running FAIL "freshness not proven by a valid observation within 40 s :: $sev"; fi
-# restart evidence
-why=""
+# restart evidence (r5 ruling): the runtime record of the pre-reboot container decides the expectation.
+#   record GONE after the reboot  -> upstream kubelet writes 137/ContainerStatusUnknown (v1.37.3 kubelet_pods.go:2429-2433)
+#   record PRESENT                -> lastState.terminated.exitCode == the runtime record's exit code (a mismatch is a finding)
+touch "$W/stop-rtps"; wait "$RTPS_PID" 2>/dev/null || true
+why=""; scen=""
 for p in f340-a f340-b; do c0=$(grep "^$p|" "$O/podview-0.txt" | cut -d'|' -f6); r0=$(grep "^$p|" "$O/podview-0.txt" | cut -d'|' -f5); l1=$(grep "^$p|" "$O/podview-1.txt" || true)
   IFS='|' read -r _ _ _ _ rc1 cid1 _ tx1 tr1 _ <<<"$l1"
   [ "${rc1:-x}" = "$(( ${r0:-0} + 1 ))" ] || why+=" $p restartCount ${r0:-?} -> ${rc1:-?} (want +1);"
   [ -n "$cid1" ] && [ "$cid1" != "$c0" ] || why+=" $p containerID unchanged ($c0);"
-  [ "$tx1" = 255 ] && [ "$tr1" = Unknown ] || why+=" $p lastState.terminated ${tx1:-none}/${tr1:-none}, want 255/Unknown;"
+  # first capture that answered at all, and whether the old id is in any capture taken before the new id first appears
+  rec=$(python3 -I - "$O/rtps-all-1.jsonl" "${c0#rustkube://}" "${cid1#rustkube://}" <<'PY'
+import json, sys
+f, old, new = sys.argv[1:4]
+caps = []
+for l in open(f, encoding="utf-8", errors="replace"):
+    t, _, j = l.strip().partition(" ")
+    try: d = json.loads(j)
+    except ValueError: continue
+    if d.get("ok"): caps.append((t, d.get("containers") or []))
+if not caps: print("unknown no ctl ps --all capture answered"); sys.exit()
+first_new = next((t for t, cs in caps if any(c.get("id") == new for c in cs)), None)
+pre = [(t, cs) for t, cs in caps if first_new is None or t < first_new] or caps[:1]
+hit = next(((t, c) for t, cs in pre for c in cs if c.get("id") == old), None)
+if hit:
+    e = hit[1].get("exit") or {}
+    print("present", e.get("code", "none"), f"(record {old} {hit[1].get('state')} exit {json.dumps(e)[:120]} at {hit[0]}; {len(pre)} capture(s) before the new id, first at {pre[0][0]})")
+else:
+    print("gone - ", f"({old} in none of {len(pre)} capture(s) taken before the new id {new} appeared (first {pre[0][0]}, new first seen {first_new}))")
+PY
+)
+  read -r sc rx rdesc <<<"$rec"; scen+=" $p: $sc $rdesc;"
+  case $sc in
+    gone) [ "$tx1" = 137 ] && [ "$tr1" = ContainerStatusUnknown ] || why+=" $p record gone: lastState.terminated ${tx1:-none}/${tr1:-none}, want 137/ContainerStatusUnknown;" ;;
+    present) [ "$tx1" = "$rx" ] || why+=" $p record present (exit $rx): lastState.terminated ${tx1:-none}/${tr1:-none}, want exitCode $rx (FINDING);" ;;
+    *) why+=" $p scenario unknown ($rx $rdesc): lastState.terminated ${tx1:-none}/${tr1:-none};" ;;
+  esac
 done
+bev="scenario:$scen $bev"
 bev="pre-reboot restartCount f340-a=$(grep '^f340-a|' "$O/podview-0.txt" | cut -d'|' -f5) f340-b=$(grep '^f340-b|' "$O/podview-0.txt" | cut -d'|' -f5); $bev"
 [ -z "$why" ] && case_line f340_a_restart_evidence PASS "$bev" || case_line f340_a_restart_evidence FAIL "$why :: $bev"
 
