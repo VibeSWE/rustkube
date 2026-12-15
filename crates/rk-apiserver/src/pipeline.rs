@@ -1078,6 +1078,21 @@ impl<S: KvStore> ApiPipeline<S> {
         self
     }
 
+    /// Shares `other`'s live dynamic admission hook registry (`ValidatingAdmissionPolicy`,
+    /// `MutatingAdmissionPolicy`, `ValidatingWebhookConfiguration`,
+    /// `MutatingWebhookConfiguration`, plus webhook client identity), CRD
+    /// registry/conversion state, and RBAC snapshot sync state so runtime
+    /// updates installed on `other` take effect atomically on this pipeline.
+    #[must_use]
+    pub fn with_shared_runtime(mut self, other: &Self) -> Self {
+        self.hooks = Arc::clone(&other.hooks);
+        self.rbac_sync = Arc::clone(&other.rbac_sync);
+        if let Some(crds) = &other.crds {
+            self.crds = Some(Arc::clone(crds));
+        }
+        self
+    }
+
     /// Advertises `authentication.k8s.io/v1` and `authorization.k8s.io/v1` in
     /// discovery and OpenAPI.
     #[must_use]
@@ -6300,5 +6315,20 @@ mod tests {
             after.mod_rev, rev_before,
             "rejected /scale update must not mutate storage"
         );
+    }
+
+    #[test]
+    fn with_shared_runtime_shares_hooks_crds_and_rbac_sync() {
+        let store = rk_mvcc_cacher::MvccCacher::new();
+        let primary = ApiPipeline::new(store.clone()).with_crds();
+        let secondary = ApiPipeline::new(store)
+            .with_crds()
+            .with_shared_runtime(&primary);
+        assert!(Arc::ptr_eq(&primary.hooks, &secondary.hooks));
+        assert!(Arc::ptr_eq(&primary.rbac_sync, &secondary.rbac_sync));
+        assert!(Arc::ptr_eq(
+            primary.crds.as_ref().unwrap(),
+            secondary.crds.as_ref().unwrap()
+        ));
     }
 }

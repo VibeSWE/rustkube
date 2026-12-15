@@ -350,11 +350,14 @@ fn finish_partial_bytes(format: WireFormat, out: Vec<u8>) -> ApiResult<Vec<u8>> 
     }
 }
 
-/// Zero-allocation RFC 8259 JSON syntax pre-check for PATCH bodies so a
+/// Zero-allocation RFC 8259 JSON + UTF-8 syntax pre-check for PATCH bodies so a
 /// malformed PATCH on a missing resource returns `400 Bad Request` before
 /// hitting storage (`404 NotFound`), without building a throwaway DOM.
 #[inline(never)]
 pub(crate) fn validate_json_patch_syntax(body: &[u8]) -> ApiResult<()> {
+    if core::str::from_utf8(body).is_err() {
+        return Err(ApiError::bad_request("invalid JSON patch: invalid UTF-8"));
+    }
     let Some(end) = rk_wire::json::value_end(body) else {
         return Err(ApiError::bad_request("invalid JSON patch"));
     };
@@ -3811,6 +3814,26 @@ mod tests {
                 (verb, resource),
                 "{target}"
             );
+        }
+    }
+
+    #[test]
+    fn validate_json_patch_syntax_rejects_invalid_utf8_and_trailing_bytes() {
+        assert!(validate_json_patch_syntax(br#"{"spec":{"replicas":2}}"#).is_ok());
+        assert!(
+            validate_json_patch_syntax(b"  [{\"op\":\"add\",\"path\":\"/a\",\"value\":1}] \n")
+                .is_ok()
+        );
+
+        for bad in [
+            b"{\"a\":\"\xff\"}" as &[u8],
+            b"\x80",
+            b"{invalid}",
+            b"{\"a\":1} trailing",
+            b"",
+        ] {
+            let err = validate_json_patch_syntax(bad).unwrap_err();
+            assert_eq!(err.code(), 400, "expected 400 for {bad:?}");
         }
     }
 }

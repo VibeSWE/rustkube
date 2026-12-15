@@ -679,7 +679,7 @@ fn parse_request_inner<'a>(
     } else {
         scope_for(info.kind, info.verb)
     };
-    match raw.convert(scope) {
+    match raw.convert(scope, info.verb == Verb::Watch) {
         Ok(q) => {
             info.query = q;
             Ok((info, None))
@@ -1274,7 +1274,7 @@ impl<'a> RawQuery<'a> {
     }
 
     /// Converts the parameters selected by `scope` (a `bit(P_*)` mask).
-    fn convert(&self, scope: u32) -> Result<QueryOptions<'a>, WireError> {
+    fn convert(&self, scope: u32, is_watch_route: bool) -> Result<QueryOptions<'a>, WireError> {
         let mut opts = QueryOptions::default();
         if scope & bit(P_DRY_RUN) != 0 {
             match self.dry_run {
@@ -1297,9 +1297,10 @@ impl<'a> RawQuery<'a> {
             }
         }
         // Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/filters/request_deadline.go:64-88`:
-        // long-running watch requests are exempt from `?timeout=` validation;
-        // ordinary requests validate signed Go `time.ParseDuration` syntax.
-        if !opts.watch() && !opts.timeout.is_empty() {
+        // long-running watch requests (both `?watch=true` and legacy `/watch/`
+        // paths) are exempt from `?timeout=` validation; ordinary requests
+        // validate signed Go `time.ParseDuration` syntax.
+        if !(is_watch_route || opts.watch()) && !opts.timeout.is_empty() {
             validate_go_duration(opts.timeout)?;
         }
         Ok(opts)
@@ -1312,7 +1313,7 @@ impl<'a> RawQuery<'a> {
 /// are ignored like `url.Request.Query()`. [`parse_request`] instead converts
 /// only what the routed handler decodes ([`parse_query_for`]).
 pub fn parse_query<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> Result<QueryOptions<'a>, WireError> {
-    collect_query(raw, buf).convert(SCOPE_ALL)
+    collect_query(raw, buf).convert(SCOPE_ALL, false)
 }
 
 /// Like [`parse_query`] but converts only the options struct the handler of
@@ -1323,7 +1324,7 @@ pub fn parse_query_for<'a>(
     buf: &'a mut Vec<u8>,
     verb: Verb,
 ) -> Result<QueryOptions<'a>, WireError> {
-    collect_query(raw, buf).convert(scope_for(RequestKind::Resource, verb))
+    collect_query(raw, buf).convert(scope_for(RequestKind::Resource, verb), verb == Verb::Watch)
 }
 
 /// `dryRun` must only ever be `All` (`ValidateDryRun`).
@@ -1982,10 +1983,14 @@ mod tests {
             let e = parse(Method::Get, &target).expect_err(&target);
             assert_eq!(e.http_status(), 400, "{target}: {e}");
         }
-        // Long-running watch requests are exempt from request-deadline `?timeout=` validation.
+        // Long-running watch requests (both `?watch=true` and legacy `/watch/`
+        // paths) are exempt from request-deadline `?timeout=` validation.
         let watch = parse(Method::Get, "/api/v1/pods?timeout=bogus&watch=true").unwrap();
         assert!(watch.query.watch());
         assert_eq!(watch.query.timeout, "bogus");
+        let watch_path = parse(Method::Get, "/api/v1/watch/pods?timeout=bogus").unwrap();
+        assert_eq!(watch_path.verb, Verb::Watch);
+        assert_eq!(watch_path.query.timeout, "bogus");
     }
 
     #[test]

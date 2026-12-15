@@ -1006,7 +1006,7 @@ async fn send_pty_eof_if_canonical(master_io: &FdIo, at_line_start: bool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn pump_pty(
     master: std::os::fd::OwnedFd,
     opts: StreamOptions,
@@ -1130,6 +1130,7 @@ async fn pump_pty(
     let mut ctrl_active = true;
     let mut resize_active = true;
     let mut writer_active = opts.stdin;
+    let mut detach_after_writer = false;
     loop {
         tokio::select! {
             exit_res = &mut done_fut => return exit_res,
@@ -1140,11 +1141,19 @@ async fn pump_pty(
             detached = &mut ctrl_fut, if ctrl_active => {
                 ctrl_active = false;
                 if detached {
-                    return Ok(0);
+                    if !writer_active {
+                        return Ok(0);
+                    }
+                    // Wait for `writer_fut` to drain any already-queued stdin
+                    // chunks (ctrl_fut already closed input without pushing VEOF).
+                    detach_after_writer = true;
                 }
             }
             () = &mut writer_fut, if writer_active => {
                 writer_active = false;
+                if detach_after_writer {
+                    return Ok(0);
+                }
             }
         }
     }
@@ -2325,5 +2334,76 @@ mod tests {
             final_status(&mut wire_rx).await,
             rk_stream::channel::status::failure("container is gone")
         );
+    }
+
+    #[tokio::test]
+    async fn pty_attach_detach_drains_queued_stdin_before_returning() {
+        use rustix::pty::OpenptFlags;
+
+        let master =
+            rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+                .expect("openpt");
+        rustix::pty::grantpt(&master).expect("grantpt");
+        rustix::pty::unlockpt(&master).expect("unlockpt");
+        let slave = rustix::pty::ioctl_tiocgptpeer(
+            &master,
+            OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+        )
+        .expect("tiocgptpeer");
+        // Container runtime holds the PTY master open across attach/detach.
+        let keepalive_master = master.try_clone().expect("clone master");
+        let (tx, _out_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (in_tx, in_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        // Queue stdin data and immediate stdin close back-to-back before pump_pty polls.
+        in_tx
+            .send(ChannelMsg::Data(
+                Channel::Stdin,
+                Bytes::from_static(b"hello-pty\n"),
+            ))
+            .await
+            .expect("send stdin");
+        in_tx
+            .send(ChannelMsg::Close(Channel::Stdin))
+            .await
+            .expect("send close");
+
+        let (_exit_tx, exit_rx) =
+            tokio::sync::oneshot::channel::<Result<i32, crate::error::BackendError>>();
+        let exit: crate::backend::ExitFuture = Box::pin(async move {
+            exit_rx
+                .await
+                .unwrap_or_else(|_| Err(crate::error::BackendError::internal("dropped")))
+        });
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            pump_pty(
+                master,
+                TTY_OPTS,
+                exit,
+                &tx,
+                in_rx,
+                None,
+                None,
+                PTY_STDIN_MIN_QUEUE_BYTES,
+                true,
+            ),
+        )
+        .await
+        .expect("pty detach must complete without waiting for container exit");
+        assert_eq!(res.expect("detach succeeds with exit 0"), 0);
+
+        let line = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut buf = [0u8; 64];
+                let n = rustix::io::read(&slave, &mut buf).expect("read pty slave");
+                buf.get(..n).unwrap_or(&[]).to_vec()
+            }),
+        )
+        .await
+        .expect("queued stdin must reach PTY slave before detach")
+        .expect("join");
+        assert_eq!(line, b"hello-pty\n");
+        drop(keepalive_master);
     }
 }

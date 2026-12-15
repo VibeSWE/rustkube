@@ -812,11 +812,11 @@ where
             // must not break or widen long-running in-process controllers: give them
             // a dedicated Node+RBAC pipeline (no bootstrap phase gate) over the same store.
             let ctrl_pipeline = Arc::new(
-                new_pipeline(
+                new_pipeline_with_admission(
                     &store,
                     service_alloc,
                     AuditingAuthorizer::new(controller_authz, Arc::clone(&audit)),
-                    &config.psa_exemptions,
+                    external_admission_cfg.clone(),
                     config.event_ttl,
                 )
                 .with_internal_write_audit(
@@ -827,7 +827,8 @@ where
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
                 .with_crds()
-                .with_dynamic_resources(),
+                .with_dynamic_resources()
+                .with_shared_runtime(pipeline.as_ref()),
             );
             AuditingLoopback::new(LoopbackClient::new(ctrl_pipeline), Arc::clone(&audit))
         };
@@ -1463,7 +1464,7 @@ where
             pki,
             store,
             pipeline,
-            loopback,
+            loopback: external_loopback,
             audit,
             compaction_metrics,
             rbac_syncer_healthy,
@@ -2443,11 +2444,11 @@ async fn start_ha_control_plane(
             // must not break or widen long-running in-process controllers: give them
             // a dedicated Node+RBAC pipeline (no bootstrap phase gate) over the same store.
             let ctrl_pipeline = Arc::new(
-                new_pipeline(
+                new_pipeline_with_admission(
                     &store,
                     service_alloc,
                     AuditingAuthorizer::new(controller_authz, Arc::clone(&audit)),
-                    &config.psa_exemptions,
+                    ha_admission_cfg.clone(),
                     config.event_ttl,
                 )
                 .with_internal_write_audit(
@@ -2458,7 +2459,8 @@ async fn start_ha_control_plane(
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
                 .with_crds()
-                .with_dynamic_resources(),
+                .with_dynamic_resources()
+                .with_shared_runtime(pipeline.as_ref()),
             );
             AuditingLoopback::new(LoopbackClient::new(ctrl_pipeline), Arc::clone(&audit))
         };
