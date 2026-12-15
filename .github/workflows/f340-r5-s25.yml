@@ -1,0 +1,64 @@
+# DO NOT LAND: F-340 r5 s25 (enum-forwarding test) + its negative control.
+name: F-340 r5 s25
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-r5-s25*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_REV: f6e55d1b55c7f67974e1aa2b6249664d43b1f3db
+
+jobs:
+  s25:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -2
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy (slice alone; server-single incl. cri)
+        run: |
+          cargo clippy --locked -p rustkube-server-single --no-deps --lib --tests -- -D warnings
+          cargo clippy --locked -p rustkube-server-single --features cri --no-deps --lib --tests -- -D warnings
+      - name: shipping binary
+        run: cargo check --locked -p rustkube --bin rustkube
+      - name: the enum-path test passes
+        run: |
+          set -o pipefail
+          cargo test --locked -p rustkube-server-single --lib -- kubelet_env::tests::f340_rt_overrides_are_forwarded_by_the_node_runtime --exact 2>&1 | tee pos.log
+          grep -q "test kubelet_env::tests::f340_rt_overrides_are_forwarded_by_the_node_runtime ... ok" pos.log
+      - name: negative control - the forwards dropped, the test fails
+        run: |
+          python3 - <<'PY'
+          p='crates/rustkube-server-single/src/kubelet_env.rs'
+          s=open(p).read()
+          for a in ['    async fn pod_sandbox(\n        &self,\n        pod_uid: &str,\n        runtime_handler: &str,\n    ) -> Result<Option<SandboxInfo>> {\n        dispatch_rt_async!(self, r => r.pod_sandbox(pod_uid, runtime_handler))\n    }\n\n',
+                    '    async fn runtime_ready(&self) -> bool {\n        dispatch_rt_async!(self, r => r.runtime_ready())\n    }\n\n']:
+              assert s.count(a)==1, a
+              s=s.replace(a,'')
+          open(p,'w').write(s)
+          PY
+          git diff --stat
+          set +e
+          cargo test --locked -p rustkube-server-single --lib -- kubelet_env::tests::f340_rt_overrides_are_forwarded_by_the_node_runtime --exact > neg.log 2>&1
+          rc=$?
+          set -e
+          grep -E -A3 "panicked at|test result" neg.log | head -20
+          test $rc -ne 0
+          grep -q "the runtime reads down (RuntimeReady not forwarded)" neg.log
