@@ -89,6 +89,7 @@ pub mod subresource;
 pub(crate) mod table;
 pub mod watch;
 pub mod webhook;
+pub(crate) mod yaml_wire;
 
 #[cfg(test)]
 mod ca_leaf_tests;

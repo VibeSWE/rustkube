@@ -47,8 +47,8 @@ use crate::ssa::{
 };
 use crate::watch::{KindWatch, WatchItem, WatchParams, bookmark_object};
 
-/// Served wire formats (JSON + protobuf).
-pub const SERVED: ServedFormats = ServedFormats::DEFAULT;
+/// Served wire formats (JSON + protobuf + YAML, matching upstream `kube-apiserver`).
+pub const SERVED: ServedFormats = ServedFormats::DEFAULT.with(WireFormat::Yaml);
 
 /// One transport-neutral request.
 #[derive(Clone, Copy, Debug)]
@@ -294,18 +294,26 @@ fn encode_staged<M: Message>(
     } else {
         staged.reserve(256);
     }
+    let (wire_fmt, wire_pretty) = if format == WireFormat::Yaml {
+        (WireFormat::Json, false)
+    } else {
+        (format, pretty)
+    };
     let r = SCRATCH.with(|cell| {
         let mut fresh = ScratchBuf::new();
         // Re-entrant use (never expected) falls back to a fresh buffer.
         let mut guard = cell.try_borrow_mut();
         let tmp = guard.as_deref_mut().unwrap_or(&mut fresh);
-        let r = rk_wire::encode(m, format, pretty, &mut staged, tmp);
+        let r = rk_wire::encode(m, wire_fmt, wire_pretty, &mut staged, tmp);
         tmp.reset();
         r
     });
     if let Err(e) = r {
         restage(staged);
         return Err(ApiError::wire(&e));
+    }
+    if format == WireFormat::Yaml {
+        return finish_yaml_staged(staged);
     }
     if staged.len() > STAGE_KEEP_BYTES {
         // The next body on this thread stages into a new buffer.
@@ -314,6 +322,53 @@ fn encode_staged<M: Message>(
     let out = staged.as_slice().to_vec();
     restage(staged);
     Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+fn finish_yaml_staged(staged: Vec<u8>) -> ApiResult<Vec<u8>> {
+    let mut yaml = Vec::with_capacity(staged.len());
+    let res = crate::yaml_wire::json_to_yaml(&staged, &mut yaml);
+    restage(staged);
+    res?;
+    Ok(yaml)
+}
+
+#[cold]
+#[inline(never)]
+fn finish_partial_yaml(json_bytes: &[u8]) -> ApiResult<Vec<u8>> {
+    let mut yaml = Vec::with_capacity(json_bytes.len());
+    crate::yaml_wire::json_to_yaml(json_bytes, &mut yaml)?;
+    Ok(yaml)
+}
+
+fn finish_partial_bytes(format: WireFormat, out: Vec<u8>) -> ApiResult<Vec<u8>> {
+    if format == WireFormat::Yaml {
+        finish_partial_yaml(&out)
+    } else {
+        Ok(out)
+    }
+}
+
+/// Zero-allocation RFC 8259 JSON + UTF-8 syntax pre-check for PATCH bodies so a
+/// malformed PATCH on a missing resource returns `400 Bad Request` before
+/// hitting storage (`404 NotFound`), without building a throwaway DOM.
+#[inline(never)]
+pub(crate) fn validate_json_patch_syntax(body: &[u8]) -> ApiResult<()> {
+    if core::str::from_utf8(body).is_err() {
+        return Err(ApiError::bad_request("invalid JSON patch: invalid UTF-8"));
+    }
+    let Some(end) = rk_wire::json::value_end(body) else {
+        return Err(ApiError::bad_request("invalid JSON patch"));
+    };
+    let tail = body.get(end..).unwrap_or(&[]);
+    if !tail
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return Err(ApiError::bad_request("invalid JSON patch: trailing tokens"));
+    }
+    Ok(())
 }
 
 /// Returns the (emptied) staging buffer to this thread, dropping it once its
@@ -337,10 +392,17 @@ pub(crate) fn negotiate_for_review(accept: &str, endpoint: EndpointKind) -> ApiR
 }
 
 pub(crate) fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
+    // Upstream `codec_factory.go`: `application/yaml` has no StreamSerializer,
+    // so watch streams only serve JSON and Protobuf.
+    let served = if endpoint == EndpointKind::Watch {
+        ServedFormats::DEFAULT
+    } else {
+        SERVED
+    };
     rk_wire::negotiate_output(
         accept,
         &NegotiationContext {
-            served: SERVED,
+            served,
             endpoint,
             tables: true,
         },
@@ -351,13 +413,24 @@ pub(crate) fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negot
 /// Encodes `err` as a `Status` response honoring `Accept` (JSON fallback).
 #[must_use]
 pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
+    error_response_for(accept, "", err)
+}
+
+/// Encodes `err` as a `Status` response honoring both `Accept` and `?pretty=`
+/// on the request target (upstream `R2-EK14-pretty-print-errors`).
+#[must_use]
+pub fn error_response_for(accept: &str, target: &str, err: &ApiError) -> RestResponse {
     let n = negotiate(accept, EndpointKind::Other).unwrap_or_default();
-    let (format, ct) = if matches!(n.format, WireFormat::Protobuf | WireFormat::Json) {
+    let (format, ct) = if matches!(
+        n.format,
+        WireFormat::Protobuf | WireFormat::Json | WireFormat::Yaml
+    ) {
         (n.format, n.content_type())
     } else {
         (WireFormat::Json, "application/json")
     };
-    let body = encode_msg(err.status(), format, false).unwrap_or_default();
+    let pretty = n.pretty() || target_wants_pretty(target);
+    let body = encode_msg(err.status(), format, pretty).unwrap_or_default();
     let mut headers = vec![("Cache-Control", "no-cache, private".to_owned())];
     if let Some(secs) = err
         .status()
@@ -378,6 +451,22 @@ pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
         headers,
         ..RestResponse::default()
     }
+}
+
+/// Zero-alloc check for `?pretty=true` / `?pretty=1` / `?pretty` in a request target.
+fn target_wants_pretty(target: &str) -> bool {
+    let Some((_, q)) = target.split_once('?') else {
+        return false;
+    };
+    let mut wants = false;
+    for part in q.split('&') {
+        if let Some(v) = part.strip_prefix("pretty=") {
+            wants = matches!(v, "" | "1" | "t" | "T" | "true" | "TRUE" | "True");
+        } else if part == "pretty" {
+            wants = true;
+        }
+    }
+    wants
 }
 
 pub(crate) fn text(code: u16, body: impl Into<Vec<u8>>, ct: &'static str) -> RestReply {
@@ -454,8 +543,14 @@ pub(crate) fn decode_body<M: Message>(
         rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
     let mut warnings = Vec::new();
     let opts = DecodeOptions::with_validation(q.field_validation);
-    let m = rk_wire::decode::<M>(req.body, format, &opts, &mut warnings)
-        .map_err(|e| ApiError::wire(&e))?;
+    let m = if format == WireFormat::Yaml {
+        let json = crate::yaml_wire::yaml_to_json(req.body, q.field_validation, &mut warnings)?;
+        rk_wire::decode::<M>(&json, WireFormat::Json, &opts, &mut warnings)
+            .map_err(|e| ApiError::wire(&e))?
+    } else {
+        rk_wire::decode::<M>(req.body, format, &opts, &mut warnings)
+            .map_err(|e| ApiError::wire(&e))?
+    };
     Ok((m, warnings))
 }
 
@@ -472,8 +567,21 @@ fn decode_object<K: ApiKind>(
         rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
     let mut w = Vec::new();
     let opts = DecodeOptions::with_validation(q.field_validation);
-    let mut obj = rk_wire::decode::<K>(req.body, format, &opts, &mut w)
-        .map_err(|e| transform_decode_error(K::DEF.kind, req.body, format, &e))?;
+    let yaml_json = if format == WireFormat::Yaml {
+        Some(crate::yaml_wire::yaml_to_json(
+            req.body,
+            q.field_validation,
+            &mut w,
+        )?)
+    } else {
+        None
+    };
+    let (decode_bytes, decode_fmt) = match yaml_json.as_deref() {
+        Some(j) => (j, WireFormat::Json),
+        None => (req.body, format),
+    };
+    let mut obj = rk_wire::decode::<K>(decode_bytes, decode_fmt, &opts, &mut w)
+        .map_err(|e| transform_decode_error(K::DEF.kind, decode_bytes, decode_fmt, &e))?;
     obj.check_incoming().map_err(|e| {
         let (kind, version) = (K::DEF.kind, K::DEF.version);
         ApiError::bad_request(format!(
@@ -481,7 +589,7 @@ fn decode_object<K: ApiKind>(
         ))
     })?;
     obj.apply_defaults();
-    mark_managed_fields_reset(&mut obj, req.body);
+    mark_managed_fields_reset(&mut obj, decode_bytes);
     Ok((obj, w))
 }
 
@@ -995,9 +1103,22 @@ fn decode_delete_options_body(
         case_insensitive_fields: true,
         ..DecodeOptions::default()
     };
-    let o = rk_wire::decode::<DeleteOptions>(req.body, format, &opts, &mut warnings)
+    let yaml_json = if format == WireFormat::Yaml {
+        Some(crate::yaml_wire::yaml_to_json(
+            req.body,
+            FieldValidation::Ignore,
+            &mut warnings,
+        )?)
+    } else {
+        None
+    };
+    let (decode_bytes, decode_fmt) = match yaml_json.as_deref() {
+        Some(j) => (j, WireFormat::Json),
+        None => (req.body, format),
+    };
+    let o = rk_wire::decode::<DeleteOptions>(decode_bytes, decode_fmt, &opts, &mut warnings)
         .map_err(|e| ApiError::wire(&e))?;
-    validate_delete_options_type_meta(&o, req.body)?;
+    validate_delete_options_type_meta(&o, decode_bytes)?;
     Ok(o)
 }
 
@@ -1074,11 +1195,26 @@ pub(crate) fn observed_dry_run(
             case_insensitive_fields: true,
             ..DecodeOptions::default()
         };
-        let Ok(opts) = rk_wire::decode::<DeleteOptions>(body, format, &decode_opts, &mut warnings)
+        let yaml_json = if format == WireFormat::Yaml {
+            let Ok(j) =
+                crate::yaml_wire::yaml_to_json(body, FieldValidation::Ignore, &mut warnings)
+            else {
+                return false;
+            };
+            Some(j)
+        } else {
+            None
+        };
+        let (decode_bytes, decode_fmt) = match yaml_json.as_deref() {
+            Some(j) => (j, WireFormat::Json),
+            None => (body, format),
+        };
+        let Ok(opts) =
+            rk_wire::decode::<DeleteOptions>(decode_bytes, decode_fmt, &decode_opts, &mut warnings)
         else {
             return false;
         };
-        if validate_delete_options_type_meta(&opts, body).is_err() {
+        if validate_delete_options_type_meta(&opts, decode_bytes).is_err() {
             return false;
         }
         return !opts.dry_run.is_empty() && opts.dry_run.iter().all(|d| d == "All");
@@ -1724,7 +1860,7 @@ where
                         match r {
                             Ok(reply) => with_warnings(Ok(reply), warnings),
                             Err(e) => {
-                                let mut resp = error_response(req.accept, &e);
+                                let mut resp = error_response_for(req.accept, req.target, &e);
                                 resp.warnings.extend(warnings);
                                 Ok(RestReply::Response(resp))
                             }
@@ -1736,7 +1872,9 @@ where
                 }
                 Err(e) => Err(ApiError::wire(&e)),
             };
-        let mut reply = res.unwrap_or_else(|e| RestReply::Response(error_response(req.accept, &e)));
+        let mut reply = res.unwrap_or_else(|e| {
+            RestReply::Response(error_response_for(req.accept, req.target, &e))
+        });
         if !req.raw_items {
             if let RestReply::Response(resp) = &mut reply {
                 maybe_gzip_response(resp, req.accept_encoding, req.accept);
@@ -2338,7 +2476,7 @@ where
     /// small (`clippy::large_futures`).
     async fn resource_kind<K: ApiKind>(&self, c: &Call<'_, '_>) -> ApiResult<RestReply> {
         let ns = scope_ns::<K>(c.ns);
-        match (c.verb, c.info.subresource) {
+        let reply = match (c.verb, c.info.subresource) {
             (Verb::Get, "" | "status" | "approval" | "ephemeralcontainers" | "resize") => {
                 self.get_reply::<K>(c, ns).await
             }
@@ -2357,6 +2495,10 @@ where
                 Box::pin(self.delete_collection_reply::<K>(c, ns)).await
             }
             (_, _) => Err(ApiError::method_not_allowed()),
+        };
+        match K::DEPRECATION_WARNING {
+            Some(w) => with_warnings(reply, vec![w.to_owned()]),
+            None => reply,
         }
     }
 
@@ -2372,9 +2514,51 @@ where
         c: &Call<'_, '_>,
         ns: &str,
     ) -> ApiResult<RestReply> {
-        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        let n = negotiate(c.req.accept, EndpointKind::Get)?;
+        Self::validate_table_opts(c, n)?;
         let s = self.get_scale::<K>(ns, c.name()).await?;
-        message_reply(n, c.pretty(n), 200, &s)
+        self.scale_object_reply(c, n, 200, &s)
+    }
+
+    pub(crate) fn scale_object_reply(
+        &self,
+        c: &Call<'_, '_>,
+        n: Negotiated,
+        code: u16,
+        s: &rk_api_autoscaling::Scale,
+    ) -> ApiResult<RestReply> {
+        let pretty = c.pretty(n);
+        let body = match n.target {
+            Target::Object => encode_msg(s, n.format, pretty)?,
+            Target::Table => {
+                let opts = self.table_opts(c, n)?;
+                let t = crate::table::scale(s, &opts).map_err(|e| ApiError::wire(&e))?;
+                encode_msg(&t, n.format, pretty)?
+            }
+            Target::PartialObjectMetadata => {
+                let mut out = Vec::new();
+                let r = if n.format == WireFormat::Protobuf {
+                    rk_wire::encode_partial_protobuf(s, n.meta_version, &mut out)
+                } else {
+                    rk_wire::encode_partial_json(s, n.meta_version, &mut out)
+                };
+                r.map_err(|e| ApiError::wire(&e))?;
+                finish_partial_bytes(n.format, out)?
+            }
+            Target::PartialObjectMetadataList => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadataList, but the requested object is not a list (*autoscaling.Scale)",
+                ));
+            }
+        };
+        Ok(RestReply::Response(RestResponse {
+            code,
+            content_type: n.content_type(),
+            body,
+            resource_version: s.metadata.resource_version.clone(),
+            headers: vec![("Cache-Control", "no-cache, private".to_owned())],
+            ..RestResponse::default()
+        }))
     }
 
     async fn put_scale_reply<K: ApiKind>(
@@ -2434,6 +2618,7 @@ where
         ns: &str,
         kind: PatchKind,
     ) -> ApiResult<(rk_api_autoscaling::Scale, Vec<String>)> {
+        validate_json_patch_syntax(c.req.body)?;
         let fv = c.q().field_validation;
         let opts = DecodeOptions::with_validation(fv);
         let mut budget = PatchRetry::new();
@@ -2525,7 +2710,7 @@ where
                     rk_wire::encode_partial_json(obj, n.meta_version, &mut out)
                 };
                 r.map_err(|e| ApiError::wire(&e))?;
-                out
+                finish_partial_bytes(n.format, out)?
             }
             // Upstream `endpoints/handlers/response.go:438`.
             Target::PartialObjectMetadataList => {
@@ -2597,7 +2782,7 @@ where
                     rk_wire::encode_partial_list_json(&list, n.meta_version, &mut out)
                 };
                 r.map_err(|e| ApiError::wire(&e))?;
-                out
+                finish_partial_bytes(n.format, out)?
             }
         };
         Ok(RestReply::Response(RestResponse {
@@ -2739,6 +2924,10 @@ where
         kind: PatchKind,
         mode: UpdateMode,
     ) -> ApiResult<RestReply> {
+        // Upstream `endpoints/handlers/patch.go`: validate patch JSON syntax
+        // before fetching the object so a malformed PATCH on a missing object
+        // returns `400 Bad Request` rather than `404 NotFound` (`V3-malformed-patch`).
+        validate_json_patch_syntax(c.req.body)?;
         let fv = c.q().field_validation;
         let opts = DecodeOptions::with_validation(fv);
         let mut budget = PatchRetry::new();
@@ -3625,6 +3814,26 @@ mod tests {
                 (verb, resource),
                 "{target}"
             );
+        }
+    }
+
+    #[test]
+    fn validate_json_patch_syntax_rejects_invalid_utf8_and_trailing_bytes() {
+        assert!(validate_json_patch_syntax(br#"{"spec":{"replicas":2}}"#).is_ok());
+        assert!(
+            validate_json_patch_syntax(b"  [{\"op\":\"add\",\"path\":\"/a\",\"value\":1}] \n")
+                .is_ok()
+        );
+
+        for bad in [
+            b"{\"a\":\"\xff\"}" as &[u8],
+            b"\x80",
+            b"{invalid}",
+            b"{\"a\":1} trailing",
+            b"",
+        ] {
+            let err = validate_json_patch_syntax(bad).unwrap_err();
+            assert_eq!(err.code(), 400, "expected 400 for {bad:?}");
         }
     }
 }

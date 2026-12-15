@@ -56,7 +56,8 @@ pub use ca::{
 pub use chain::{
     AuthMethod, AuthOutcome, AuthRequest, AuthenticatorChain, BOOTSTRAP_EXTRA_GROUP_PREFIX,
     BOOTSTRAP_USER_PREFIX, BearerStep, BootstrapToken, BootstrapTokenAuthenticator,
-    GROUP_SYSTEM_BOOTSTRAPPERS, parse_bearer_header, token_review_response,
+    GROUP_SYSTEM_BOOTSTRAPPERS, StaticToken, StaticTokenAuthenticator, parse_bearer_header,
+    token_review_response,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use csr::{

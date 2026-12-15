@@ -594,7 +594,11 @@ impl ScmBackend {
                 }
             }
         });
-        Ok(ProcessIo { stdio, exit })
+        Ok(ProcessIo {
+            stdio,
+            exit,
+            detach_on_stdin_close: false,
+        })
     }
 }
 

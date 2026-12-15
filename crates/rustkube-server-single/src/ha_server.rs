@@ -59,7 +59,7 @@ use rk_store_api::{KvStore as _, Revision};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use crate::admission_sync::run_admission_config_sync;
+use crate::admission_sync::run_admission_config_sync_with_mask;
 use crate::apiserver_leases::{ApiserverLeaseReconciler, run_apiserver_lease_reconciler};
 use crate::audit::{AuditSink, AuditingLoopback};
 use crate::authz::{
@@ -546,12 +546,17 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     }
 
     let (admission_tx, admission_rx) = oneshot::channel();
-    tasks.spawn(run_admission_config_sync(
+    let admission_mask = config.resolved_admission_config().map_or_else(
+        |_| crate::config::DynamicAdmissionMask::all_enabled(),
+        |(_, m)| m,
+    );
+    tasks.spawn(run_admission_config_sync_with_mask(
         store.clone(),
         Arc::clone(&pipeline),
         Arc::clone(&admission_syncer_healthy),
         Some(admission_tx),
         bg_signal.clone(),
+        admission_mask,
     ));
     let admission_ok = tokio::select! {
         () = bg_signal.cancelled() => false,

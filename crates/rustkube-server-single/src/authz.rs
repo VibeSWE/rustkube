@@ -3608,12 +3608,18 @@ pub struct AuthorizerSet {
     pub snapshot_store: Arc<SnapshotStore>,
     /// Switch of the startup-only bootstrap authorizer (inactive).
     pub bootstrap_gate: BootstrapPhaseGate,
-    /// `system:masters` -> node-scoped resource graph -> live gated RBAC.
-    /// Used by the HTTPS listeners (requests AND impersonation checks) and
-    /// by every long-running in-process component. It NEVER contains the
-    /// bootstrap authorizer, so no HTTPS caller (even one presenting or
-    /// impersonating `system:rk-bootstrap`) can ever receive its grants.
+    /// External authorizer chain configured by `--authorization-mode`
+    /// (default: `system:masters` -> `NODE_CONFIG_GUARD` -> node-scoped -> live
+    /// gated RBAC). Used by the HTTPS listeners (requests AND impersonation
+    /// checks) and `ServerHandle::loopback()`. It NEVER contains the bootstrap
+    /// authorizer, so no HTTPS caller can ever receive startup bootstrap grants.
     pub external: ChainAuthorizerAdapter,
+    /// `system:masters` -> `NODE_CONFIG_GUARD` -> node-scoped -> live gated
+    /// RBAC (NO startup bootstrap gate, unaffected by external
+    /// `--authorization-mode`). Used by long-running in-process controllers
+    /// and scheduler so `--authorization-mode=AlwaysDeny` never breaks
+    /// controller startup or readiness.
+    pub internal_controllers: ChainAuthorizerAdapter,
     /// `system:masters` -> startup-only bootstrap -> node-scoped -> live
     /// gated RBAC. Used ONLY by the internal bootstrap `Loopback`.
     pub internal_bootstrap: ChainAuthorizerAdapter,
@@ -3703,6 +3709,45 @@ where
     S: ControlPlaneStore,
     S::Watch: 'static,
 {
+    build_authorizer_with_modes(
+        store,
+        local_node_name,
+        rbac_healthy,
+        bootstrap_reconciled,
+        agent_join,
+        csr_controller,
+        &crate::config::DEFAULT_AUTHORIZATION_MODES,
+    )
+}
+
+/// [`build_authorizer_full`] with configurable external `--authorization-mode`
+/// chain (`Node`, `RBAC`, `AlwaysAllow`, `AlwaysDeny`).
+///
+/// The internal bootstrap authorizer always retains the full `Node` + `RBAC`
+/// chain so startup bootstrap and in-process controllers never lose access.
+///
+/// # Errors
+/// [`ServerError`] if `modes` is empty or authorizer chain construction fails.
+pub fn build_authorizer_with_modes<S>(
+    store: S,
+    local_node_name: String,
+    rbac_healthy: Arc<AtomicBool>,
+    bootstrap_reconciled: Arc<AtomicBool>,
+    agent_join: bool,
+    csr_controller: bool,
+    modes: &[crate::config::AuthorizationMode],
+) -> Result<AuthorizerSet, ServerError>
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
+    use crate::config::AuthorizationMode;
+
+    if modes.is_empty() {
+        return Err(err_auth(
+            "--authorization-mode must contain at least one mode",
+        ));
+    }
     let empty_snapshot = RbacObjectCache::new().compile();
     let snapshot_store = Arc::new(SnapshotStore::new(empty_snapshot));
     let bootstrap_gate = BootstrapPhaseGate::new();
@@ -3730,7 +3775,13 @@ where
     });
 
     // F-157: right after `system:masters`, before any grant.
-    let mut external: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
+    let mut external: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![(
+        NODE_CONFIG_GUARD.to_owned(),
+        Arc::new(NodeConfigGuard {
+            allow_bootstrap: false,
+        }) as _,
+    )];
+    let mut controllers: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
         (
             NODE_CONFIG_GUARD.to_owned(),
             Arc::new(NodeConfigGuard {
@@ -3747,21 +3798,49 @@ where
             }) as _,
         ),
         ("bootstrap".to_owned(), bootstrap_authz as _),
-        ("node".to_owned(), node_authz as _),
+        ("node".to_owned(), Arc::clone(&node_authz) as _),
     ];
+    let mut extra_node_authorizer: Option<(&'static str, Arc<dyn RbacTraitAuthorizer>)> = None;
     if agent_join {
         let join: Arc<dyn RbacTraitAuthorizer> = Arc::new(AgentJoinAuthorizer);
-        external.push(("agent-join".to_owned(), Arc::clone(&join)));
-        internal.push(("agent-join".to_owned(), join));
+        controllers.push(("agent-join".to_owned(), Arc::clone(&join)));
+        internal.push(("agent-join".to_owned(), Arc::clone(&join)));
+        extra_node_authorizer = Some(("agent-join", join));
     } else if csr_controller {
         let csr: Arc<dyn RbacTraitAuthorizer> = Arc::new(CsrControllerAuthorizer);
-        external.push(("certificate-controller".to_owned(), Arc::clone(&csr)));
-        internal.push(("certificate-controller".to_owned(), csr));
+        controllers.push(("certificate-controller".to_owned(), Arc::clone(&csr)));
+        internal.push(("certificate-controller".to_owned(), Arc::clone(&csr)));
+        extra_node_authorizer = Some(("certificate-controller", csr));
     }
-    external.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
-    internal.push(("rbac".to_owned(), rbac_authz as _));
+    controllers.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
+    internal.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
+
+    for &mode in modes {
+        match mode {
+            AuthorizationMode::Node => {
+                external.push(("node".to_owned(), Arc::clone(&node_authz) as _));
+                if let Some((name, ref authz)) = extra_node_authorizer {
+                    external.push((name.to_owned(), Arc::clone(authz)));
+                }
+            }
+            AuthorizationMode::Rbac => {
+                external.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
+            }
+            AuthorizationMode::AlwaysAllow => {
+                external.push((
+                    "AlwaysAllow".to_owned(),
+                    Arc::new(rk_authz::AlwaysAllow) as _,
+                ));
+            }
+            AuthorizationMode::AlwaysDeny => {
+                external.push(("AlwaysDeny".to_owned(), Arc::new(rk_authz::AlwaysDeny) as _));
+            }
+        }
+    }
     let external = AuthorizerChain::with_privileged_group(external)
         .map_err(|e| err_auth(format!("build external AuthorizerChain: {e}")))?;
+    let internal_controllers = AuthorizerChain::with_privileged_group(controllers)
+        .map_err(|e| err_auth(format!("build internal controllers AuthorizerChain: {e}")))?;
     let internal_bootstrap = AuthorizerChain::with_privileged_group(internal)
         .map_err(|e| err_auth(format!("build internal bootstrap AuthorizerChain: {e}")))?;
 
@@ -3769,6 +3848,9 @@ where
         snapshot_store,
         bootstrap_gate,
         external: ChainAuthorizerAdapter { chain: external },
+        internal_controllers: ChainAuthorizerAdapter {
+            chain: internal_controllers,
+        },
         internal_bootstrap: ChainAuthorizerAdapter {
             chain: internal_bootstrap,
         },
@@ -6055,5 +6137,78 @@ mod tests {
             msg.contains("upstream webhook failed"),
             "evaluation error with empty reason must surface: {msg}"
         );
+    }
+
+    #[test]
+    fn authorization_modes_support_rbac_always_allow_and_always_deny() {
+        use crate::config::AuthorizationMode;
+
+        let geo = rk_wal::Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let mem_wal = rk_wal::MemStore::new(geo).expect("mem wal");
+        let (store, _) = rk_raft_store::RaftStore::open(
+            mem_wal,
+            rk_raft_store::MemCheckpointStore::default(),
+            rk_raft_store::RaftConfig::default(),
+        )
+        .expect("open ephemeral store");
+        let healthy = Arc::new(AtomicBool::new(true));
+        let reconciled = Arc::new(AtomicBool::new(true));
+
+        let allow_set = build_authorizer_with_modes(
+            store.clone(),
+            "n1".to_owned(),
+            Arc::clone(&healthy),
+            Arc::clone(&reconciled),
+            false,
+            false,
+            &[AuthorizationMode::Rbac, AuthorizationMode::AlwaysAllow],
+        )
+        .expect("RBAC,AlwaysAllow");
+        let deny_set = build_authorizer_with_modes(
+            store.clone(),
+            "n1".to_owned(),
+            healthy,
+            reconciled,
+            false,
+            false,
+            &[AuthorizationMode::AlwaysDeny],
+        )
+        .expect("AlwaysDeny");
+
+        let alice = Identity::new("alice").with_group("system:authenticated");
+        let attrs = AuthzAttributes {
+            identity: &alice,
+            verb: "get",
+            resource_request: true,
+            api_group: "",
+            api_version: "v1",
+            resource: "pods",
+            subresource: "",
+            namespace: "default",
+            name: "p1",
+            path: "/api/v1/namespaces/default/pods/p1",
+            field_selector: "",
+            label_selector: "",
+        };
+        assert_eq!(allow_set.external.evaluate(&attrs), ApiDecision::Allow);
+        assert!(matches!(
+            deny_set.external.evaluate(&attrs),
+            ApiDecision::Deny(_)
+        ));
+        // Even under external AlwaysDeny, internal_controllers retains Node+RBAC
+        // (and rejects ungranted ordinary users while still allowing RBAC/Node grants).
+        assert!(matches!(
+            deny_set.internal_controllers.evaluate(&attrs),
+            ApiDecision::Deny(_)
+        ));
+        // Under external AlwaysAllow, internal_controllers does NOT grant AlwaysAllow.
+        assert!(matches!(
+            allow_set.internal_controllers.evaluate(&attrs),
+            ApiDecision::Deny(_)
+        ));
+        store.shutdown();
     }
 }

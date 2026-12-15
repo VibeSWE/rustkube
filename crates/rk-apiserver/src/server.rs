@@ -73,7 +73,10 @@ use crate::compaction::{CompactionConfig, CompactionHooks, CompactionStats, run_
 use crate::error::ApiError;
 use crate::node_proxy::{NodeProxy, ProxyRoute};
 use crate::pipeline::ApiPipeline;
-use crate::rest::{RestReply, RestRequest, RestResponse, WatchOut, WatchResponse, error_response};
+use crate::rest::{
+    RestReply, RestRequest, RestResponse, WatchOut, WatchResponse, error_response,
+    error_response_for,
+};
 
 /// Maximum request body (`3 MiB`, upstream `MaxRequestBodyBytes`).
 pub const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
@@ -633,6 +636,15 @@ async fn accept_loop<S>(
     }
 }
 
+/// Maximum HTTP/1.1 request-head buffer and HTTP/2 header-list size (1 MiB
+/// matching upstream Go `http.DefaultMaxHeaderBytes`, plus 64 KiB headroom).
+/// Lifts Hyper's default 8 KiB HTTP/1.1 buffer up to `http::Uri`'s 65,534-byte
+/// request-target ceiling (`u16` offsets in `http 1.6`) plus up to 1 MiB of
+/// HTTP headers, preventing spurious `431 Request Header Fields Too Large` on
+/// large `kubectl` queries and headers.
+const MAX_HTTP_HEAD_BYTES: usize = 1024 * 1024 + 64 * 1024;
+const MAX_HTTP2_HEADER_LIST_BYTES: u32 = 1024 * 1024 + 64 * 1024;
+
 async fn serve_conn<S, I>(
     io: TokioIo<I>,
     peer_addr: SocketAddr,
@@ -646,11 +658,15 @@ async fn serve_conn<S, I>(
     let mut stop = shared.stop.clone();
     let peer = Arc::new(ConnPeer::new(certs));
     let mut builder = AutoBuilder::new(TokioExecutor::new());
-    builder.http1().timer(TokioTimer::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .max_buf_size(MAX_HTTP_HEAD_BYTES);
     builder
         .http2()
         .timer(TokioTimer::new())
         .max_concurrent_streams(1024)
+        .max_header_list_size(MAX_HTTP2_HEADER_LIST_BYTES)
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));
     let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
@@ -1095,7 +1111,10 @@ where
     let identity = match shared.authn.authenticate(&creds).await {
         Ok(caller) => {
             if let Some(e) = imp_err {
-                return (build(error_response(meta.accept, &e), meta.head), false);
+                return (
+                    build(error_response_for(meta.accept, meta.target, &e), meta.head),
+                    false,
+                );
             }
             if imp.is_empty() {
                 caller
@@ -1111,11 +1130,21 @@ where
                     .await
                 {
                     Ok(o) => o.identity,
-                    Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
+                    Err(e) => {
+                        return (
+                            build(error_response_for(meta.accept, meta.target, &e), meta.head),
+                            false,
+                        );
+                    }
                 }
             }
         }
-        Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
+        Err(e) => {
+            return (
+                build(error_response_for(meta.accept, meta.target, &e), meta.head),
+                false,
+            );
+        }
     };
     // Aggregated group-versions (a remote `APIService`): see `proxy_aggregated`.
     // Routes are (re)loaded before a request is routed — at first and after
@@ -1130,7 +1159,10 @@ where
             match Box::pin(shared.pipeline.aggregation_resolve(req.uri().path())).await {
                 Ok(r) => r,
                 Err(e) if req.uri().path().starts_with("/apis") => {
-                    return (build(error_response(meta.accept, &e), meta.head), false);
+                    return (
+                        build(error_response_for(meta.accept, meta.target, &e), meta.head),
+                        false,
+                    );
                 }
                 Err(_) => None,
             }
@@ -1167,7 +1199,7 @@ where
     let body = match read_body(req, shared.body_read_timeout).await {
         Ok(b) => b,
         Err(e) => {
-            let mut resp = build(error_response(meta.accept, &e), meta.head);
+            let mut resp = build(error_response_for(meta.accept, meta.target, &e), meta.head);
             permit.write_http_headers(resp.headers_mut());
             return (resp, false);
         }

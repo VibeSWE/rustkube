@@ -626,7 +626,7 @@ pub struct ApiPipeline<S: KvStore> {
     /// conditional `batch_txn`, see [`crate::quota`]).
     pub(crate) quota_lock: tokio::sync::Mutex<()>,
     /// Served-API catalog behind discovery and OpenAPI.
-    pub(crate) catalog: crate::catalog::ApiCatalog,
+    pub(crate) catalog: Arc<crate::catalog::ApiCatalog>,
     /// Out-of-tree admission plugins (after the built-in chain).
     pub(crate) admission_plugins: Vec<Arc<dyn crate::admission::AdmissionPlugin>>,
     /// Usernames whose RBAC object writes are restricted to removing
@@ -866,7 +866,7 @@ impl<S: KvStore> ApiPipeline<S> {
             service_alloc: crate::alloc::ServiceAllocConfig::default(),
             event_ttl_secs: DEFAULT_EVENT_TTL_SECS,
             quota_lock: tokio::sync::Mutex::new(()),
-            catalog: crate::catalog::ApiCatalog::builtin(),
+            catalog: Arc::new(crate::catalog::ApiCatalog::builtin()),
             admission_plugins: Vec::new(),
             gc_only_rbac_writers: Vec::new(),
             token_issuer: None,
@@ -1075,6 +1075,23 @@ impl<S: KvStore> ApiPipeline<S> {
     #[must_use]
     pub fn with_authorizer(mut self, authz: impl Authorizer + 'static) -> Self {
         self.authz = Box::new(authz);
+        self
+    }
+
+    /// Shares `other`'s live served-API discovery catalog, dynamic admission
+    /// hook registry (`ValidatingAdmissionPolicy`, `MutatingAdmissionPolicy`,
+    /// `ValidatingWebhookConfiguration`, `MutatingWebhookConfiguration`, plus
+    /// webhook client identity), CRD registry/conversion state, and RBAC
+    /// snapshot sync state so runtime updates installed on `other` take effect
+    /// atomically on this pipeline.
+    #[must_use]
+    pub fn with_shared_runtime(mut self, other: &Self) -> Self {
+        self.catalog = Arc::clone(&other.catalog);
+        self.hooks = Arc::clone(&other.hooks);
+        self.rbac_sync = Arc::clone(&other.rbac_sync);
+        if let Some(crds) = &other.crds {
+            self.crds = Some(Arc::clone(crds));
+        }
         self
     }
 
@@ -3878,7 +3895,14 @@ impl<S: KvStore> ApiPipeline<S> {
         let prefix = K::DEF.collection_prefix(ns);
         ApiError::validate_storage_key(&prefix)?;
         let (at, start_from) = self.list_start(p, &prefix).await?;
-        let limit = usize::try_from(p.limit).unwrap_or(0);
+        // Upstream `staging/src/k8s.io/apiserver/pkg/storage/cacher/cacher.go:701-715`:
+        // LIST with `resourceVersion=0` (and no `continue` token) is served from
+        // the watch cache without pagination, ignoring `limit`.
+        let limit = if p.resource_version == "0" && p.continue_token.is_empty() {
+            0
+        } else {
+            usize::try_from(p.limit).unwrap_or(0)
+        };
         let is_continuation = start_from.is_some();
         // Upstream requires an active snapshot/lease only for positive-RV
         // continuations (`continueRV > 0`). Negative-RV (`rv < 0`) inconsistent
@@ -6292,6 +6316,74 @@ mod tests {
         assert_eq!(
             after.mod_rev, rev_before,
             "rejected /scale update must not mutate storage"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_shared_runtime_shares_catalog_hooks_crds_and_rbac_sync() {
+        let store = rk_mvcc_cacher::MvccCacher::new();
+        let primary = ApiPipeline::new(store.clone()).with_crds();
+        let secondary = ApiPipeline::new(store)
+            .with_crds()
+            .with_shared_runtime(&primary);
+        assert!(Arc::ptr_eq(&primary.catalog, &secondary.catalog));
+        assert!(Arc::ptr_eq(&primary.hooks, &secondary.hooks));
+        assert!(Arc::ptr_eq(&primary.rbac_sync, &secondary.rbac_sync));
+        assert!(Arc::ptr_eq(
+            primary.crds.as_ref().unwrap(),
+            secondary.crds.as_ref().unwrap()
+        ));
+
+        // Establishing a CRD through `primary` must immediately appear in
+        // `secondary`'s live discovery catalog (used by namespace/GC controllers).
+        let admin = Identity::new("admin");
+        let crd_json = br#"{
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": "widgets.demo.example.com"},
+            "spec": {
+                "group": "demo.example.com",
+                "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+                "scope": "Namespaced",
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object"}}
+                }]
+            }
+        }"#;
+        let reply = Box::pin(primary.handle(&crate::rest::RestRequest {
+            method: rk_wire::Method::Post,
+            target: "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            accept: "application/json",
+            content_type: "application/json",
+            body: crd_json,
+            identity: &admin,
+            user_agent: "test/1.0",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        }))
+        .await;
+        match reply {
+            crate::rest::RestReply::Response(resp) => {
+                assert_eq!(
+                    resp.code,
+                    201,
+                    "create CRD failed: {}",
+                    String::from_utf8_lossy(&resp.body)
+                );
+            }
+            other => panic!("expected RestReply::Response, got {other:?}"),
+        }
+        assert!(
+            secondary
+                .catalog()
+                .snapshot()
+                .resource("demo.example.com", "v1", "widgets")
+                .is_some(),
+            "secondary pipeline catalog must immediately see established CRD"
         );
     }
 }

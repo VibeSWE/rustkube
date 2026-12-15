@@ -679,7 +679,7 @@ fn parse_request_inner<'a>(
     } else {
         scope_for(info.kind, info.verb)
     };
-    match raw.convert(scope) {
+    match raw.convert(scope, info.verb == Verb::Watch) {
         Ok(q) => {
             info.query = q;
             Ok((info, None))
@@ -1274,7 +1274,7 @@ impl<'a> RawQuery<'a> {
     }
 
     /// Converts the parameters selected by `scope` (a `bit(P_*)` mask).
-    fn convert(&self, scope: u32) -> Result<QueryOptions<'a>, WireError> {
+    fn convert(&self, scope: u32, is_watch_route: bool) -> Result<QueryOptions<'a>, WireError> {
         let mut opts = QueryOptions::default();
         if scope & bit(P_DRY_RUN) != 0 {
             match self.dry_run {
@@ -1296,6 +1296,13 @@ impl<'a> RawQuery<'a> {
                 opts.apply(idx, v?)?;
             }
         }
+        // Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/filters/request_deadline.go:64-88`:
+        // long-running watch requests (both `?watch=true` and legacy `/watch/`
+        // paths) are exempt from `?timeout=` validation; ordinary requests
+        // validate signed Go `time.ParseDuration` syntax.
+        if !(is_watch_route || opts.watch()) && !opts.timeout.is_empty() {
+            validate_go_duration(opts.timeout)?;
+        }
         Ok(opts)
     }
 }
@@ -1306,7 +1313,7 @@ impl<'a> RawQuery<'a> {
 /// are ignored like `url.Request.Query()`. [`parse_request`] instead converts
 /// only what the routed handler decodes ([`parse_query_for`]).
 pub fn parse_query<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> Result<QueryOptions<'a>, WireError> {
-    collect_query(raw, buf).convert(SCOPE_ALL)
+    collect_query(raw, buf).convert(SCOPE_ALL, false)
 }
 
 /// Like [`parse_query`] but converts only the options struct the handler of
@@ -1317,7 +1324,7 @@ pub fn parse_query_for<'a>(
     buf: &'a mut Vec<u8>,
     verb: Verb,
 ) -> Result<QueryOptions<'a>, WireError> {
-    collect_query(raw, buf).convert(scope_for(RequestKind::Resource, verb))
+    collect_query(raw, buf).convert(scope_for(RequestKind::Resource, verb), verb == Verb::Watch)
 }
 
 /// `dryRun` must only ever be `All` (`ValidateDryRun`).
@@ -1470,6 +1477,122 @@ impl<'a> QueryOptions<'a> {
         }
         Ok(())
     }
+}
+
+/// Validates a Go `time.ParseDuration` query value (`?timeout=`).
+///
+/// Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/filters/request_deadline.go:64-88`:
+/// accepts optional leading `+`/`-` sign, bare `"0"`, or one or more
+/// `<digits>[.<digits>]<unit>` terms (`ns`, `us`, `µs`, `μs`, `ms`, `s`, `m`,
+/// `h`) fitting in signed 64-bit nanoseconds. Non-positive values are valid
+/// syntax (upstream falls back to the default deadline). Zero heap allocations.
+fn validate_go_duration(s: &str) -> Result<(), WireError> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0_usize;
+    let mut neg = false;
+    match bytes.first() {
+        Some(&b'+') => i += 1,
+        Some(&b'-') => {
+            neg = true;
+            i += 1;
+        }
+        _ => {}
+    }
+    if bytes.get(i..) == Some(b"0") {
+        return Ok(());
+    }
+    if i >= bytes.len() {
+        return Err(bad_timeout(s));
+    }
+    let mut total_ns: u128 = 0;
+    let max_ns: u128 = if neg {
+        u128::from(i64::MIN.unsigned_abs())
+    } else {
+        i64::MAX as u128
+    };
+    while i < bytes.len() {
+        let mut int_part: u128 = 0;
+        let mut has_int = false;
+        while let Some(&b) = bytes.get(i) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            has_int = true;
+            int_part = int_part
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(u128::from(b - b'0')))
+                .ok_or_else(|| bad_timeout(s))?;
+            i += 1;
+        }
+        let mut frac_part: u128 = 0;
+        let mut frac_scale: u128 = 1;
+        let mut has_frac = false;
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            while let Some(&b) = bytes.get(i) {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                has_frac = true;
+                if frac_scale < 1_000_000_000_000 {
+                    frac_part = frac_part * 10 + u128::from(b - b'0');
+                    frac_scale *= 10;
+                }
+                i += 1;
+            }
+        }
+        if !has_int && !has_frac {
+            return Err(bad_timeout(s));
+        }
+        let rest = s.get(i..).unwrap_or("");
+        let (unit_ns, unit_len): (u128, usize) = if rest.starts_with("ns") {
+            (1, 2)
+        } else if rest.starts_with("us") {
+            (1_000, 2)
+        } else if rest.starts_with("µs") {
+            (1_000, "µs".len())
+        } else if rest.starts_with("μs") {
+            (1_000, "μs".len())
+        } else if rest.starts_with("ms") {
+            (1_000_000, 2)
+        } else if rest.starts_with('s') {
+            (1_000_000_000, 1)
+        } else if rest.starts_with('m') {
+            (60 * 1_000_000_000, 1)
+        } else if rest.starts_with('h') {
+            (3_600 * 1_000_000_000, 1)
+        } else {
+            return Err(bad_timeout(s));
+        };
+        i += unit_len;
+        let whole_ns = int_part
+            .checked_mul(unit_ns)
+            .ok_or_else(|| bad_timeout(s))?;
+        let frac_ns = frac_part
+            .checked_mul(unit_ns)
+            .map(|v| v / frac_scale)
+            .ok_or_else(|| bad_timeout(s))?;
+        total_ns = total_ns
+            .checked_add(whole_ns)
+            .and_then(|v| v.checked_add(frac_ns))
+            .ok_or_else(|| bad_timeout(s))?;
+        if total_ns > max_ns {
+            return Err(bad_timeout(s));
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn bad_timeout(v: &str) -> WireError {
+    err(
+        WireErrorKind::BadQuery,
+        format!("Invalid timeout value: {v:?}"),
+    )
 }
 
 fn parse_rv_match(v: &str) -> Option<ResourceVersionMatch> {
@@ -1832,6 +1955,42 @@ mod tests {
                 "{p}"
             );
         }
+    }
+
+    #[test]
+    fn timeout_query_validates_go_durations() {
+        for (raw, decoded) in [
+            ("", ""),
+            ("0", "0"),
+            ("-0", "-0"),
+            ("%2B0", "+0"),
+            ("-1s", "-1s"),
+            ("%2B5s", "+5s"),
+            ("30s", "30s"),
+            ("1m30s", "1m30s"),
+            ("500ms", "500ms"),
+            ("1.5s", "1.5s"),
+            ("2h", "2h"),
+            ("100us", "100us"),
+            ("50ns", "50ns"),
+        ] {
+            let target = format!("/api/v1/pods?timeout={raw}");
+            let r = parse(Method::Get, &target).unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert_eq!(r.query.timeout, decoded);
+        }
+        for bad in ["bogus", "-", "%2B", "10x", "10", "100000000000h", "s", "."] {
+            let target = format!("/api/v1/pods?timeout={bad}");
+            let e = parse(Method::Get, &target).expect_err(&target);
+            assert_eq!(e.http_status(), 400, "{target}: {e}");
+        }
+        // Long-running watch requests (both `?watch=true` and legacy `/watch/`
+        // paths) are exempt from request-deadline `?timeout=` validation.
+        let watch = parse(Method::Get, "/api/v1/pods?timeout=bogus&watch=true").unwrap();
+        assert!(watch.query.watch());
+        assert_eq!(watch.query.timeout, "bogus");
+        let watch_path = parse(Method::Get, "/api/v1/watch/pods?timeout=bogus").unwrap();
+        assert_eq!(watch_path.verb, Verb::Watch);
+        assert_eq!(watch_path.query.timeout, "bogus");
     }
 
     #[test]
