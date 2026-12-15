@@ -715,7 +715,7 @@ impl ExportPlanner<'_> {
                     }
                 }
             }
-            ResourceId::PersistentVolumes => match export_pv(&kv.value, &self.adopted) {
+            ResourceId::PersistentVolumes => match export_pv(&kv.value, name, &self.adopted) {
                 Ok((val, meta, converted)) => {
                     if let Err(e) = check_meta(&meta, ns, name) {
                         self.reject(key, e, false);
