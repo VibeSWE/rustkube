@@ -362,6 +362,8 @@ where
     S::Watch: 'static,
 {
     let rustls_cfg = build_rustls_server_config(tls)?;
+    // The single-flight CRD refresh runs on the pipeline's own task.
+    pipeline.bind_self();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (stop_tx, stop_rx) = watch::channel(None);
     let shared = Arc::new(Shared {

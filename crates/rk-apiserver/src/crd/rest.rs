@@ -1213,7 +1213,8 @@ where
         // could be waiting on.
         if mutating && c.crd.terminating && out.is_ok() && !request_dry_run(info, req) {
             // Finalization waits on these objects: re-check now.
-            let _ignored = Box::pin(self.reconcile_crds()).await;
+            self.request_crd_reconcile();
+            let _ignored = Box::pin(self.crd_refresh(false)).await;
         }
         match c.deprecation_warning() {
             Some(w) => with_warnings(out, vec![w]),

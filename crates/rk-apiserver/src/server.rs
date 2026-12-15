@@ -416,6 +416,7 @@ where
     /// Plain-HTTP server with anonymous authentication and bootstrap APF.
     #[must_use]
     pub fn new(pipeline: Arc<ApiPipeline<S>>) -> Self {
+        pipeline.bind_self();
         Self {
             pipeline,
             authn: Arc::new(AnonymousAuthenticator),
