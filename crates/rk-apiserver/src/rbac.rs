@@ -106,6 +106,13 @@ impl RbacWriteGuard {
             sync.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
         }
     }
+
+    /// Disarms the guard of a write that was never submitted (its request
+    /// deadline passed first): nothing was written to storage.
+    #[inline]
+    pub(crate) fn settle_unsubmitted(self) {
+        self.disarm_conflict();
+    }
 }
 
 impl Drop for RbacWriteGuard {
