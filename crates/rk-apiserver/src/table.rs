@@ -134,15 +134,31 @@ pub(crate) fn certificate_signing_request(
 // autoscaling/v1 Scale (`/scale` subresource Table view)
 // ===========================================================================
 
-const SCALE_COLUMNS: &[Column] = &[NAME, AGE];
+const SCALE_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "Desired",
+        "integer",
+        "desired number of instances for the scaled object.",
+    ),
+    col(
+        "Available",
+        "integer",
+        "actual number of observed instances of the scaled object.",
+    ),
+    AGE,
+];
 
 fn print_scale(s: &Scale, now_unix: i64, row: &mut Row) {
     row.push_str(&s.metadata.name);
+    row.push_int(i64::from(s.spec.replicas));
+    row.push_int(i64::from(s.status.replicas));
     row.push_str(&since(&s.metadata.creation_timestamp, now_unix));
 }
 
 /// Server-side `Table` for `autoscaling/v1` `Scale` (upstream
-/// `NewDefaultTableConvertor`: `Name`, `Age`).
+/// `pkg/printers/internalversion/printers.go:666-672`: `Name`, `Desired`,
+/// `Available`, `Age`).
 pub(crate) fn scale(s: &Scale, opts: &TableOptions) -> Result<Table, WireError> {
     table_for_object_with(s, SCALE_COLUMNS, opts, print_scale)
 }
@@ -2062,13 +2078,23 @@ mod tests {
                 creation_timestamp: ts,
                 ..ObjectMeta::default()
             },
+            spec: rk_api_autoscaling::ScaleSpec { replicas: 5 },
+            status: rk_api_autoscaling::ScaleStatus {
+                replicas: 3,
+                ..Default::default()
+            },
             ..Scale::default()
         };
         let st = scale(&sc, &opts).unwrap();
         assert_eq!(
             col_summary(&st),
-            [("Name", "string", 0), ("Age", "string", 0)]
+            [
+                ("Name", "string", 0),
+                ("Desired", "integer", 0),
+                ("Available", "integer", 0),
+                ("Age", "string", 0),
+            ]
         );
-        assert_eq!(row_cells(&st), ["\"web\"", "\"60s\""]);
+        assert_eq!(row_cells(&st), ["\"web\"", "5", "3", "\"60s\""]);
     }
 }

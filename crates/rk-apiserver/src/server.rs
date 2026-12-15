@@ -638,8 +638,10 @@ async fn accept_loop<S>(
 
 /// Maximum HTTP/1.1 request-head buffer and HTTP/2 header-list size (1 MiB
 /// matching upstream Go `http.DefaultMaxHeaderBytes`, plus 64 KiB headroom).
-/// Prevents spurious `431 Request Header Fields Too Large` on large `kubectl`
-/// query strings (e.g. long `exec` commands or 70 KB query strings).
+/// Lifts Hyper's default 8 KiB HTTP/1.1 buffer up to `http::Uri`'s 65,534-byte
+/// request-target ceiling (`u16` offsets in `http 1.6`) plus up to 1 MiB of
+/// HTTP headers, preventing spurious `431 Request Header Fields Too Large` on
+/// large `kubectl` queries and headers.
 const MAX_HTTP_HEAD_BYTES: usize = 1024 * 1024 + 64 * 1024;
 const MAX_HTTP2_HEADER_LIST_BYTES: u32 = 1024 * 1024 + 64 * 1024;
 

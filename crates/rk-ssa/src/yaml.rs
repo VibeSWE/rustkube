@@ -353,15 +353,34 @@ impl Parser<'_> {
         self.slice(start, self.pos)
     }
 
-    /// Reads a YAML tag starting at `!` and maps standard YAML 1.1 tags.
+    /// Reads a YAML tag starting at `!` and maps standard YAML 1.1 tags,
+    /// including verbatim `!<tag:yaml.org,2002:...>` tags (which contain commas).
     fn read_tag(&mut self) -> Result<YamlTag, String> {
         let start = self.pos;
         self.pos += 1;
-        while let Some(c) = self.peek() {
-            if is_blank(c) || is_break(c) || is_flow_indicator(c) {
-                break;
-            }
+        if self.peek() == Some(b'<') {
             self.pos += 1;
+            let mut closed = false;
+            while let Some(c) = self.peek() {
+                if is_blank(c) || is_break(c) {
+                    break;
+                }
+                self.pos += 1;
+                if c == b'>' {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return Err(self.err("unclosed verbatim YAML tag"));
+            }
+        } else {
+            while let Some(c) = self.peek() {
+                if is_blank(c) || is_break(c) || is_flow_indicator(c) {
+                    break;
+                }
+                self.pos += 1;
+            }
         }
         let raw = self.slice(start, self.pos)?;
         match raw.as_str() {
@@ -1542,5 +1561,16 @@ mod tests {
         let d = parse(body.as_bytes(), &ignore).unwrap();
         assert!(d.duplicates.is_empty());
         assert_eq!(d.duplicates.capacity(), 0);
+    }
+
+    #[test]
+    fn verbatim_standard_yaml_tags_work_in_block_and_flow() {
+        let input = concat!(
+            "s: !<tag:yaml.org,2002:str> 42\n",
+            "f: [!<tag:yaml.org,2002:int> 7, !<tag:yaml.org,2002:bool> true, !<tag:yaml.org,2002:null> \"\"]\n",
+        );
+        assert_eq!(json(input), r#"{"f":[7,true,null],"s":"42"}"#);
+        let l = YamlLimits::default();
+        assert!(parse(b"bad: !<tag:yaml.org,2002:str 42\n", &l).is_err());
     }
 }

@@ -83,6 +83,21 @@ impl CaBundle {
     /// Enforces `BasicConstraints(CA=true)`, explicit `KeyUsage(keyCertSign)`, and a
     /// non-inverted validity window `[notBefore, notAfter]` on every root CA certificate.
     pub fn from_der_certs(ders: &[&[u8]]) -> AuthResult<Self> {
+        Self::from_der_certs_inner(ders, false)
+    }
+
+    /// Like [`Self::from_der_certs`], but additionally permits legacy RFC 5280
+    /// §6.1.4 self-issued X.509 v1 root trust anchors (which carry no v3
+    /// extensions by definition, matching Go `crypto/x509` and upstream
+    /// Kubernetes `--client-ca-file` fixtures such as `hack/testdata/ca/ca.crt`).
+    ///
+    /// Every X.509 v2/v3 certificate — and every non-self-issued v1 certificate —
+    /// still strictly requires `BasicConstraints(CA=true)` and `KeyUsage(keyCertSign)`.
+    pub fn from_der_certs_allow_v1_roots(ders: &[&[u8]]) -> AuthResult<Self> {
+        Self::from_der_certs_inner(ders, true)
+    }
+
+    fn from_der_certs_inner(ders: &[&[u8]], allow_v1_roots: bool) -> AuthResult<Self> {
         if ders.is_empty() {
             return Err(AuthError::invalid_argument(
                 "CA bundle must contain at least one certificate",
@@ -91,15 +106,19 @@ impl CaBundle {
         let mut cas = Vec::with_capacity(ders.len());
         for &der_bytes in ders {
             let parsed = der::parse_certificate(der_bytes)?;
-            if !parsed.is_ca() {
-                return Err(AuthError::invalid_certificate(
-                    "trust anchor certificate is missing BasicConstraints(CA=true)",
-                ));
-            }
-            if !parsed.has_key_usage_extension() || !parsed.has_key_cert_sign() {
-                return Err(AuthError::invalid_certificate(
-                    "trust anchor certificate is missing KeyUsage(keyCertSign)",
-                ));
+            let is_legacy_v1_root =
+                allow_v1_roots && parsed.x509_version() == 1 && parsed.is_self_issued();
+            if !is_legacy_v1_root {
+                if !parsed.is_ca() {
+                    return Err(AuthError::invalid_certificate(
+                        "trust anchor certificate is missing BasicConstraints(CA=true)",
+                    ));
+                }
+                if !parsed.has_key_usage_extension() || !parsed.has_key_cert_sign() {
+                    return Err(AuthError::invalid_certificate(
+                        "trust anchor certificate is missing KeyUsage(keyCertSign)",
+                    ));
+                }
             }
             if parsed.not_before_unix > parsed.not_after_unix {
                 return Err(AuthError::invalid_certificate(
@@ -1180,5 +1199,101 @@ mod tests {
             assert_eq!(got, reference);
             assert_eq!(got.len(), "X509SHA256=".len() + 64);
         }
+    }
+
+    #[test]
+    fn legacy_x509_v1_root_ca_authenticates_client_leaf_under_allow_v1_roots() {
+        use crate::der::{
+            OID_COMMON_NAME, encode_oid, encode_sequence, encode_set, encode_utf8_string,
+        };
+        let now = 1_750_000_000_i64;
+        let clock = FixedClock::new(now);
+        let rng = SystemRandom::new();
+        let ca_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let ca_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ca_pkcs8.as_ref(), &rng)
+                .unwrap();
+
+        let mut cn_atv = encode_oid(OID_COMMON_NAME);
+        cn_atv.extend_from_slice(&encode_utf8_string("legacy-v1-ca"));
+        let ca_name = encode_sequence(&encode_set(&encode_sequence(&cn_atv)));
+
+        // X.509 v1 root CA: omits [0] version tag (defaults to v1) and has no extensions.
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&der::encode_integer_unsigned(&[0x01, 0x02, 0x03]));
+        tbs_body.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        tbs_body.extend_from_slice(&ca_name);
+        let mut validity = Vec::new();
+        validity.extend_from_slice(&der::encode_x509_time(now - 60).unwrap());
+        validity.extend_from_slice(&der::encode_x509_time(now + 86_400).unwrap());
+        tbs_body.extend_from_slice(&encode_sequence(&validity));
+        tbs_body.extend_from_slice(&ca_name);
+        tbs_body.extend_from_slice(&der::encode_ec_p256_spki(ca_kp.public_key().as_ref()).unwrap());
+        let tbs_der = encode_sequence(&tbs_body);
+        let sig = ca_kp.sign(&rng, &tbs_der).unwrap();
+        let mut cert_body = tbs_der;
+        cert_body.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        cert_body.extend_from_slice(&der::encode_bit_string(sig.as_ref(), 0));
+        let v1_ca_der = encode_sequence(&cert_body);
+
+        // Production strict `from_der_certs` still rejects v1 root CAs.
+        assert!(CaBundle::from_der_certs(&[v1_ca_der.as_slice()]).is_err());
+
+        // `from_der_certs_allow_v1_roots` accepts the self-issued v1 root CA.
+        let bundle = CaBundle::from_der_certs_allow_v1_roots(&[v1_ca_der.as_slice()]).unwrap();
+        let authn = X509Authenticator::new(bundle);
+
+        // Sign a v3 client leaf cert under the v1 root CA and verify authentication succeeds.
+        let leaf_pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let leaf_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, leaf_pkcs8.as_ref(), &rng)
+                .unwrap();
+        let mut leaf_cn = encode_oid(OID_COMMON_NAME);
+        leaf_cn.extend_from_slice(&encode_utf8_string("v1-client"));
+        let leaf_name = encode_sequence(&encode_set(&encode_sequence(&leaf_cn)));
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&der::encode_extension(
+            OID_BASIC_CONSTRAINTS,
+            true,
+            &encode_sequence(&[]),
+        ));
+        exts.extend_from_slice(&der::encode_extension(
+            OID_KEY_USAGE,
+            true,
+            &der::encode_bit_string(&[0x80], 7),
+        ));
+        exts.extend_from_slice(&der::encode_extension(
+            der::OID_EXT_KEY_USAGE,
+            false,
+            &encode_sequence(&der::encode_oid(der::OID_EKU_CLIENT_AUTH)),
+        ));
+        let mut l_tbs = Vec::new();
+        l_tbs.extend_from_slice(&der::encode_tlv(
+            TAG_CTX_EXPLICIT_0,
+            &der::encode_integer_unsigned(&[2]),
+        ));
+        l_tbs.extend_from_slice(&der::encode_integer_unsigned(&[0x04, 0x05]));
+        l_tbs.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        l_tbs.extend_from_slice(&ca_name);
+        l_tbs.extend_from_slice(&encode_sequence(&validity));
+        l_tbs.extend_from_slice(&leaf_name);
+        l_tbs.extend_from_slice(&der::encode_ec_p256_spki(leaf_kp.public_key().as_ref()).unwrap());
+        l_tbs.extend_from_slice(&der::encode_tlv(
+            der::TAG_CTX_EXPLICIT_3,
+            &encode_sequence(&exts),
+        ));
+        let l_tbs_der = encode_sequence(&l_tbs);
+        let l_sig = ca_kp.sign(&rng, &l_tbs_der).unwrap();
+        let mut l_cert = l_tbs_der;
+        l_cert.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+        l_cert.extend_from_slice(&der::encode_bit_string(l_sig.as_ref(), 0));
+        let leaf_der = encode_sequence(&l_cert);
+
+        let id = authn.authenticate_der(&leaf_der, &[], &clock).unwrap();
+        assert_eq!(id.username, "v1-client");
+
+        // A v3 leaf cert is STILL rejected as a trust anchor even under allow_v1_roots.
+        assert!(CaBundle::from_der_certs_allow_v1_roots(&[leaf_der.as_slice()]).is_err());
     }
 }

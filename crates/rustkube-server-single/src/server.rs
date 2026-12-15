@@ -646,6 +646,7 @@ where
         snapshot_store,
         bootstrap_gate,
         external: rbac_authz,
+        internal_controllers: controller_authz,
         internal_bootstrap: bootstrap_authz,
         node_graph,
     } = match build_authorizer_with_modes(
@@ -799,10 +800,37 @@ where
         shutdown_store(store).await;
         return Err(err_server(format!("enable CRD conversion webhooks: {e}")));
     }
-    let loopback = AuditingLoopback::new(
+    let external_loopback = AuditingLoopback::new(
         LoopbackClient::new(Arc::clone(&pipeline)),
         Arc::clone(&audit),
     );
+    let loopback =
+        if config.effective_authorization_modes() == crate::config::DEFAULT_AUTHORIZATION_MODES {
+            external_loopback.clone()
+        } else {
+            // External `--authorization-mode` (e.g. `AlwaysDeny` or `RBAC,AlwaysAllow`)
+            // must not break or widen long-running in-process controllers: give them
+            // a dedicated Node+RBAC pipeline (no bootstrap phase gate) over the same store.
+            let ctrl_pipeline = Arc::new(
+                new_pipeline(
+                    &store,
+                    service_alloc,
+                    AuditingAuthorizer::new(controller_authz, Arc::clone(&audit)),
+                    &config.psa_exemptions,
+                    config.event_ttl,
+                )
+                .with_internal_write_audit(
+                    Arc::clone(&audit) as Arc<dyn rk_apiserver::InternalWriteAudit>
+                )
+                .with_rbac_snapshot_store(Arc::clone(&snapshot_store))
+                .with_admission_plugin(Arc::new(NodeConfigCreateGuard))
+                .with_auth_apis()
+                .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_crds()
+                .with_dynamic_resources(),
+            );
+            AuditingLoopback::new(LoopbackClient::new(ctrl_pipeline), Arc::clone(&audit))
+        };
     // INTERNAL bootstrap pipeline over the SAME store (cross-pipeline write
     // safety comes from conditional `batch_txn`s): the ONLY holder of the
     // bootstrap authorizer, reachable solely through this in-process
@@ -1841,7 +1869,7 @@ where
         pki,
         store,
         pipeline,
-        loopback,
+        loopback: external_loopback,
         audit,
         compaction_metrics,
         rbac_syncer_healthy,
@@ -2292,6 +2320,7 @@ async fn start_ha_control_plane(
         snapshot_store,
         bootstrap_gate,
         external: rbac_authz,
+        internal_controllers: controller_authz,
         internal_bootstrap: bootstrap_authz,
         node_graph,
     } = match build_authorizer_with_modes(
@@ -2402,10 +2431,37 @@ async fn start_ha_control_plane(
         shutdown_store(store).await;
         return Err(err_server(format!("enable CRD conversion webhooks: {e}")));
     }
-    let loopback = AuditingLoopback::new(
+    let external_loopback = AuditingLoopback::new(
         LoopbackClient::new(Arc::clone(&pipeline)),
         Arc::clone(&audit),
     );
+    let loopback =
+        if config.effective_authorization_modes() == crate::config::DEFAULT_AUTHORIZATION_MODES {
+            external_loopback.clone()
+        } else {
+            // External `--authorization-mode` (e.g. `AlwaysDeny` or `RBAC,AlwaysAllow`)
+            // must not break or widen long-running in-process controllers: give them
+            // a dedicated Node+RBAC pipeline (no bootstrap phase gate) over the same store.
+            let ctrl_pipeline = Arc::new(
+                new_pipeline(
+                    &store,
+                    service_alloc,
+                    AuditingAuthorizer::new(controller_authz, Arc::clone(&audit)),
+                    &config.psa_exemptions,
+                    config.event_ttl,
+                )
+                .with_internal_write_audit(
+                    Arc::clone(&audit) as Arc<dyn rk_apiserver::InternalWriteAudit>
+                )
+                .with_rbac_snapshot_store(Arc::clone(&snapshot_store))
+                .with_admission_plugin(Arc::new(NodeConfigCreateGuard))
+                .with_auth_apis()
+                .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_crds()
+                .with_dynamic_resources(),
+            );
+            AuditingLoopback::new(LoopbackClient::new(ctrl_pipeline), Arc::clone(&audit))
+        };
     let bootstrap_pipeline = Arc::new(new_pipeline(
         &store,
         service_alloc,
@@ -2659,7 +2715,7 @@ async fn start_ha_control_plane(
         pki,
         store,
         pipeline,
-        loopback,
+        loopback: external_loopback,
         audit,
         compaction_metrics,
         rbac_syncer_healthy,

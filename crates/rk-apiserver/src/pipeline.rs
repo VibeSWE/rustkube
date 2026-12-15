@@ -3846,19 +3846,9 @@ impl<S: KvStore> ApiPipeline<S> {
         validate_list_params(list)?;
         check_delete_collection_options(opts)?;
         let (meta, mut items) = self.list::<K>(ns, list).await?;
-        // Upstream `staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go`:
-        // `DeleteCollection` ignores `preconditions.resourceVersion` on individual
-        // items (while retaining `preconditions.uid` if supplied).
-        let mut item_opts = opts.clone();
-        if let Some(pre) = item_opts.preconditions.as_mut() {
-            pre.resource_version = None;
-            if pre.uid.is_none() {
-                item_opts.preconditions = None;
-            }
-        }
         for item in &items {
             let (ins, name) = (item.meta().namespace.as_str(), item.meta().name.as_str());
-            match Box::pin(self.delete::<K>(ins, name, &item_opts, w)).await {
+            match Box::pin(self.delete::<K>(ins, name, opts, w)).await {
                 // Upstream `registry/generic/registry/store.go:1353,1431`
                 // (`DeleteCollection`): ignore per-item `NotFound` (concurrent
                 // delete) and return every originally listed item (snapshot RV

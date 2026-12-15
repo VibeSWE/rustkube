@@ -189,12 +189,13 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(rows["run_e_tests"]["rk"], "missing")
         self.assertEqual(rows["run_e_tests"]["class"], "both-fail")
 
-    def test_admission_variant_turns_a_gap_into_venue(self) -> None:
+    def test_admission_variant_keeps_gap_and_records_up_adm(self) -> None:
         adm = pathlib.Path(self.tmp.name) / "adm"
         _shard(adm / "s1", {"run_a_tests": True, "run_b_tests": False, "run_c_tests": True,
                             "run_d_tests": True, "run_e_tests": False}, "")
         rows = {r["junit"]: r for r in compare.compare(self.plan, self.rk, self.up, self.devs, adm)}
-        self.assertEqual(rows["run_b_tests"]["class"], "venue-admission")
+        self.assertEqual(rows["run_b_tests"]["class"], "gap")
+        self.assertEqual(rows["run_b_tests"]["up_adm"], "fail")
         self.assertEqual(rows["run_c_tests"]["class"], "gap")
         self.assertEqual(rows["run_e_tests"]["class"], "both-fail")
 

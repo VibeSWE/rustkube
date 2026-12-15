@@ -1296,6 +1296,12 @@ impl<'a> RawQuery<'a> {
                 opts.apply(idx, v?)?;
             }
         }
+        // Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/filters/request_deadline.go:64-88`:
+        // long-running watch requests are exempt from `?timeout=` validation;
+        // ordinary requests validate signed Go `time.ParseDuration` syntax.
+        if !opts.watch() && !opts.timeout.is_empty() {
+            validate_go_duration(opts.timeout)?;
+        }
         Ok(opts)
     }
 }
@@ -1463,10 +1469,7 @@ impl<'a> QueryOptions<'a> {
                 }
                 None => self.include_object_raw = v,
             },
-            19 => {
-                validate_go_duration(v)?;
-                self.timeout = v;
-            }
+            19 => self.timeout = v,
             20 => self.uid = v,
             21 => self.set(F_IGNORE_READ_ERR_SET, F_IGNORE_READ_ERR, parse_bool(v)),
             _ => {}
@@ -1477,21 +1480,25 @@ impl<'a> QueryOptions<'a> {
 
 /// Validates a Go `time.ParseDuration` query value (`?timeout=`).
 ///
-/// Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/rest.go`
-/// (`parseTimeout`): empty string uses the default; otherwise a non-negative
-/// Go duration (`0`, or `<digits>[.<digits>]<unit>` with units `ns`, `us`,
-/// `µs`, `μs`, `ms`, `s`, `m`, `h`, fitting in signed 64-bit nanoseconds).
-/// Zero heap allocations.
+/// Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/filters/request_deadline.go:64-88`:
+/// accepts optional leading `+`/`-` sign, bare `"0"`, or one or more
+/// `<digits>[.<digits>]<unit>` terms (`ns`, `us`, `µs`, `μs`, `ms`, `s`, `m`,
+/// `h`) fitting in signed 64-bit nanoseconds. Non-positive values are valid
+/// syntax (upstream falls back to the default deadline). Zero heap allocations.
 fn validate_go_duration(s: &str) -> Result<(), WireError> {
     if s.is_empty() {
         return Ok(());
     }
     let bytes = s.as_bytes();
     let mut i = 0_usize;
-    if bytes.first() == Some(&b'+') {
-        i += 1;
-    } else if bytes.first() == Some(&b'-') {
-        return Err(bad_timeout(s));
+    let mut neg = false;
+    match bytes.first() {
+        Some(&b'+') => i += 1,
+        Some(&b'-') => {
+            neg = true;
+            i += 1;
+        }
+        _ => {}
     }
     if bytes.get(i..) == Some(b"0") {
         return Ok(());
@@ -1500,7 +1507,11 @@ fn validate_go_duration(s: &str) -> Result<(), WireError> {
         return Err(bad_timeout(s));
     }
     let mut total_ns: u128 = 0;
-    const MAX_NS: u128 = i64::MAX as u128;
+    let max_ns: u128 = if neg {
+        u128::from(i64::MIN.unsigned_abs())
+    } else {
+        i64::MAX as u128
+    };
     while i < bytes.len() {
         let mut int_part: u128 = 0;
         let mut has_int = false;
@@ -1567,7 +1578,7 @@ fn validate_go_duration(s: &str) -> Result<(), WireError> {
             .checked_add(whole_ns)
             .and_then(|v| v.checked_add(frac_ns))
             .ok_or_else(|| bad_timeout(s))?;
-        if total_ns > MAX_NS {
+        if total_ns > max_ns {
             return Err(bad_timeout(s));
         }
     }
@@ -1947,18 +1958,34 @@ mod tests {
 
     #[test]
     fn timeout_query_validates_go_durations() {
-        for ok in [
-            "", "0", "30s", "1m30s", "500ms", "1.5s", "2h", "100us", "50ns",
+        for (raw, decoded) in [
+            ("", ""),
+            ("0", "0"),
+            ("-0", "-0"),
+            ("%2B0", "+0"),
+            ("-1s", "-1s"),
+            ("%2B5s", "+5s"),
+            ("30s", "30s"),
+            ("1m30s", "1m30s"),
+            ("500ms", "500ms"),
+            ("1.5s", "1.5s"),
+            ("2h", "2h"),
+            ("100us", "100us"),
+            ("50ns", "50ns"),
         ] {
-            let target = format!("/api/v1/pods?timeout={ok}");
+            let target = format!("/api/v1/pods?timeout={raw}");
             let r = parse(Method::Get, &target).unwrap_or_else(|e| panic!("{target}: {e}"));
-            assert_eq!(r.query.timeout, ok);
+            assert_eq!(r.query.timeout, decoded);
         }
-        for bad in ["bogus", "-1s", "10x", "10", "100000000000h", "s", "."] {
+        for bad in ["bogus", "-", "%2B", "10x", "10", "100000000000h", "s", "."] {
             let target = format!("/api/v1/pods?timeout={bad}");
             let e = parse(Method::Get, &target).expect_err(&target);
             assert_eq!(e.http_status(), 400, "{target}: {e}");
         }
+        // Long-running watch requests are exempt from request-deadline `?timeout=` validation.
+        let watch = parse(Method::Get, "/api/v1/pods?timeout=bogus&watch=true").unwrap();
+        assert!(watch.query.watch());
+        assert_eq!(watch.query.timeout, "bogus");
     }
 
     #[test]

@@ -350,10 +350,20 @@ fn finish_partial_bytes(format: WireFormat, out: Vec<u8>) -> ApiResult<Vec<u8>> 
     }
 }
 
+/// Zero-allocation RFC 8259 JSON syntax pre-check for PATCH bodies so a
+/// malformed PATCH on a missing resource returns `400 Bad Request` before
+/// hitting storage (`404 NotFound`), without building a throwaway DOM.
 #[inline(never)]
-fn validate_json_patch_syntax(body: &[u8]) -> ApiResult<()> {
-    if let Err(e) = rk_dyndoc::DynDoc::parse(body) {
-        return Err(ApiError::bad_request(format!("invalid JSON patch: {e}")));
+pub(crate) fn validate_json_patch_syntax(body: &[u8]) -> ApiResult<()> {
+    let Some(end) = rk_wire::json::value_end(body) else {
+        return Err(ApiError::bad_request("invalid JSON patch"));
+    };
+    let tail = body.get(end..).unwrap_or(&[]);
+    if !tail
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return Err(ApiError::bad_request("invalid JSON patch: trailing tokens"));
     }
     Ok(())
 }
@@ -2605,6 +2615,7 @@ where
         ns: &str,
         kind: PatchKind,
     ) -> ApiResult<(rk_api_autoscaling::Scale, Vec<String>)> {
+        validate_json_patch_syntax(c.req.body)?;
         let fv = c.q().field_validation;
         let opts = DecodeOptions::with_validation(fv);
         let mut budget = PatchRetry::new();

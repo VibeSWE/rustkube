@@ -307,7 +307,7 @@ Options:
                                Admission plugins to enable, comma-separated / repeatable
   --disable-admission-plugins <LIST>
                                Admission plugins to disable, comma-separated / repeatable
-                               (takes precedence over --enable-admission-plugins)
+                               (must not overlap --enable-admission-plugins)
   --authorization-mode <LIST>  Ordered external authorization modes: Node, RBAC, AlwaysAllow,
                                AlwaysDeny (comma-separated / repeatable; default: Node,RBAC)
   -h, --help                   Show this help message
@@ -4351,18 +4351,17 @@ mod tests {
         assert!(mask.mutating_policies);
         assert!(mask.validating_policies);
 
-        // Disable wins over enable (matching upstream kube-apiserver).
-        let Command::RunSingleNode(conflict) = parse_args([
-            "server",
-            "--no-agent",
-            "--enable-admission-plugins=ServiceAccount",
-            "--disable-admission-plugins=ServiceAccount",
-        ])
-        .unwrap() else {
-            panic!("expected RunSingleNode");
-        };
-        let (adm2, _) = conflict.resolved_admission_config().unwrap();
-        assert!(!adm2.is_enabled(rk_admission::BuiltinPlugin::ServiceAccount));
+        // Overlapping --enable-admission-plugins and --disable-admission-plugins
+        // must fail closed (matching upstream kube-apiserver options/admission.go:204).
+        assert!(
+            parse_args([
+                "server",
+                "--no-agent",
+                "--enable-admission-plugins=ServiceAccount",
+                "--disable-admission-plugins=ServiceAccount",
+            ])
+            .is_err()
+        );
 
         // Empty --disable-admission-plugins= is an accepted no-op.
         assert!(parse_args(["server", "--no-agent", "--disable-admission-plugins="]).is_ok());

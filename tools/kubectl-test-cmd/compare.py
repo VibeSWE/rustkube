@@ -132,13 +132,16 @@ def load_side(root: pathlib.Path) -> tuple[dict[str, bool], dict[str, list[str]]
     return results, sections
 
 
-def classify(rk: str, up: str | None, up_adm: str | None = None) -> str:
+def classify(rk: str, up: str | None, _up_adm: str | None = None) -> str:
     if up is None:
         return "unknown" if rk != "pass" else "pass"
     if rk == "pass" and up == "pass":
         return "pass"
     if up == "pass":
-        return "venue-admission" if up_adm == "fail" else "gap"
+        # rk-driver.sh now runs the upstream baseline admission flags, so every
+        # upstream-pass / RustKube-fail result is a genuine gap (up_adm stays
+        # recorded on the row as diagnostic context only).
+        return "gap"
     if rk == "pass":
         return "rk-only"
     return "both-fail"

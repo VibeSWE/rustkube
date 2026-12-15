@@ -1905,7 +1905,7 @@ where
                     "items".into(),
                     Value::Array(items.iter().map(|o| partial(o, mav)).collect()),
                 );
-                json(&Value::Object(l), pretty)?
+                encode_cr_value(&Value::Object(l), n.format, pretty)?
             }
         };
         Ok(RestReply::Response(RestResponse {
@@ -2744,9 +2744,7 @@ where
         n: Negotiated,
         kind: PatchKind,
     ) -> ApiResult<RestReply> {
-        if let Err(e) = rk_dyndoc::DynDoc::parse(c.req.body) {
-            return Err(ApiError::bad_request(format!("invalid JSON patch: {e}")));
-        }
+        crate::rest::validate_json_patch_syntax(c.req.body)?;
         let fv = c.q().field_validation;
         let ns = c.ns;
         let w = CrWrite {
@@ -2943,6 +2941,7 @@ where
         let Some(kind) = kind else {
             return self.cr_apply_scale(c, r, n).await;
         };
+        crate::rest::validate_json_patch_syntax(c.req.body)?;
         let fv = c.q().field_validation;
         let opts = rk_wire::DecodeOptions::with_validation(fv);
         let pinned = patch_pinned_rv(kind, c.req.body);
@@ -3554,14 +3553,8 @@ where
         // `DeleteOptions` and before listing.
         let list = list_params(c.q());
         validate_list_params(&list)?;
-        let mut opts = delete_options(c.req, c.q())?;
+        let opts = delete_options(c.req, c.q())?;
         check_delete_collection_options(&opts)?;
-        if let Some(pre) = opts.preconditions.as_mut() {
-            pre.resource_version = None;
-            if pre.uid.is_none() {
-                opts.preconditions = None;
-            }
-        }
         let dry_run = !opts.dry_run.is_empty();
         let (meta, items) = self.cr_list(r, c.ns, &list).await?;
         for it in &items {

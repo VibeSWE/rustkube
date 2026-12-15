@@ -4191,13 +4191,6 @@ api_kind!(PriorityClass, rk_api_scheduling::PriorityClassList, PRIORITYCLASSES {
         crate::table::priority_class(items, list, opts)
     }
 
-    fn spec_eq(&self, other: &Self) -> bool {
-        self.value == other.value
-            && self.global_default == other.global_default
-            && self.description == other.description
-            && self.preemption_policy == other.preemption_policy
-    }
-
     fn to_admission(&self) -> AdmissionObject {
         AdmissionObject::priority_class(priority_class_admission(self))
     }

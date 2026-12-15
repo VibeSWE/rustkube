@@ -760,9 +760,27 @@ pub struct ParsedCertificate {
     /// Parsed X.509 `KeyUsage` extension bits (empty if extension is absent).
     key_usage: KeyUsageBits,
     flags: CertFlags,
+    /// X.509 certificate version (`1`, `2`, or `3`).
+    x509_version: u8,
+    /// `true` when raw DER Issuer `Name` equals raw DER Subject `Name`.
+    self_issued: bool,
 }
 
 impl ParsedCertificate {
+    /// X.509 certificate version (`1`, `2`, or `3`).
+    #[inline]
+    #[must_use]
+    pub const fn x509_version(&self) -> u8 {
+        self.x509_version
+    }
+
+    /// `true` when the raw DER Issuer `Name` equals the raw DER Subject `Name`.
+    #[inline]
+    #[must_use]
+    pub const fn is_self_issued(&self) -> bool {
+        self.self_issued
+    }
+
     /// `true` when `BasicConstraints` sets `cA = TRUE`.
     #[inline]
     #[must_use]
@@ -858,14 +876,17 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
     let mut tbs = DerReader::new(tbs_body);
 
     // Optional explicit [0] Version (defaults to v1 = 0).
+    let mut x509_version = 1_u8;
     if tbs.peek_tag() == Some(TAG_CTX_EXPLICIT_0) {
         let ver_wrap = tbs.expect_tag(TAG_CTX_EXPLICIT_0)?;
         let mut vr = DerReader::new(ver_wrap);
         let ver_bytes = vr.expect_tag(TAG_INTEGER)?;
         vr.ensure_empty()?;
-        if ver_bytes.len() != 1 || ver_bytes.first().copied().unwrap_or(255) > 2 {
+        let raw_ver = ver_bytes.first().copied().unwrap_or(255);
+        if ver_bytes.len() != 1 || raw_ver > 2 {
             return Err(AuthError::invalid_certificate("unsupported X.509 version"));
         }
+        x509_version = raw_ver + 1;
     }
 
     let serial = tbs.expect_tag(TAG_INTEGER)?.to_vec();
@@ -873,13 +894,14 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
         return Err(AuthError::invalid_certificate("empty certificate serial"));
     }
     let _tbs_sig_alg = tbs.expect_tag(TAG_SEQUENCE)?;
-    let issuer_body = tbs.expect_tag(TAG_SEQUENCE)?;
+    let (issuer_body, issuer_raw) = tbs.expect_tag_with_raw(TAG_SEQUENCE)?;
     let validity_body = tbs.expect_tag(TAG_SEQUENCE)?;
     let (subject_body, subject_raw) = tbs.expect_tag_with_raw(TAG_SEQUENCE)?;
     let (spki_body, spki_raw) = tbs.expect_tag_with_raw(TAG_SEQUENCE)?;
 
     let (issuer_cn, _issuer_cn_count, issuer_orgs, _issuer_uid) = parse_name(issuer_body)?;
     let (subject_cn, subject_cn_count, subject_orgs, subject_uid) = parse_name(subject_body)?;
+    let self_issued = issuer_raw == subject_raw;
     let subject_der = subject_raw.to_vec();
     let (not_before_unix, not_after_unix) = parse_validity(validity_body)?;
     let subject_public_key = parse_spki_key_bytes(spki_body)?;
@@ -941,6 +963,8 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
         subject_public_key_info_der,
         key_usage,
         flags,
+        x509_version,
+        self_issued,
     })
 }
 

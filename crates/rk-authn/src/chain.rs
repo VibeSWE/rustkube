@@ -2,7 +2,7 @@
 //! with **anonymous requests denied by default** (HTTP 401).
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use ring::digest::{SHA256, digest};
@@ -422,15 +422,12 @@ impl StaticTokenAuthenticator {
                 "static token file exceeds maximum of {MAX_STATIC_TOKENS} entries"
             )));
         }
-        for (i, a) in tokens.iter().enumerate() {
-            if let Some(rest) = tokens.get(i + 1..) {
-                for b in rest {
-                    if bool::from(a.token_sha256.ct_eq(b.token_sha256.as_ref())) {
-                        return Err(AuthError::invalid_argument(
-                            "duplicate token in static token file",
-                        ));
-                    }
-                }
+        let mut seen = HashSet::with_capacity(tokens.len());
+        for entry in &tokens {
+            if !seen.insert(*entry.token_sha256) {
+                return Err(AuthError::invalid_argument(
+                    "duplicate token in static token file",
+                ));
             }
         }
         Ok(Self {

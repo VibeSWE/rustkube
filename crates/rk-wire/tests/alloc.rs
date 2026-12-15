@@ -1534,3 +1534,19 @@ fn decode_json_into_nested_inline_is_zero_alloc() {
         assert_eq!(ten.a9.val, 10);
     });
 }
+
+#[test]
+fn timeout_query_validation_is_zero_alloc() {
+    let mut scratch = rk_wire::UrlScratch::new();
+    assert_steady_state_zero_allocs("parse_request(timeout=1m30s)", || {
+        scratch.reset();
+        let req = rk_wire::parse_request(
+            rk_wire::Method::Get,
+            "/api/v1/pods?timeout=1m30s&limit=50",
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(req.query.timeout, "1m30s");
+        assert_eq!(req.query.limit, 50);
+    });
+}

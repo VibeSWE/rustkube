@@ -784,6 +784,7 @@ async fn pump_process(
                 stdin_stalled,
                 resize_rx,
                 max_ws_message,
+                detach_on_stdin_close,
             )
             .await
         }
@@ -1015,6 +1016,7 @@ async fn pump_pty(
     stdin_stalled: Option<watch::Sender<bool>>,
     mut resize_rx: Option<watch::Receiver<Option<TerminalSize>>>,
     max_ws_message: usize,
+    detach_on_stdin_close: bool,
 ) -> Result<i32, crate::error::BackendError> {
     let master_io = match FdIo::new(master) {
         Ok(io) => Arc::new(io),
@@ -1049,6 +1051,7 @@ async fn pump_pty(
     let ctrl_io = Arc::clone(&master_io);
     let ctrl_fut = async move {
         let mut stdin_open = opts.stdin;
+        let mut detached = false;
         while let Some(msg) = rx.recv().await {
             match msg {
                 ChannelMsg::Data(Channel::Stdin, data) if stdin_open => {
@@ -1059,6 +1062,10 @@ async fn pump_pty(
                 }
                 ChannelMsg::Close(Channel::Stdin) if stdin_open => {
                     stdin_open = false;
+                    if detach_on_stdin_close {
+                        detached = true;
+                        break;
+                    }
                     ctrl_queue.request_eof();
                 }
                 _ => {}
@@ -1068,6 +1075,7 @@ async fn pump_pty(
             flag.send_replace(false);
         }
         ctrl_queue.finish_input();
+        detached
     };
 
     // Out-of-band resize channel: TIOCSWINSZ preempts full stdin without ever dropping
@@ -1129,8 +1137,11 @@ async fn pump_pty(
             () = &mut resize_fut, if resize_active => {
                 resize_active = false;
             }
-            () = &mut ctrl_fut, if ctrl_active => {
+            detached = &mut ctrl_fut, if ctrl_active => {
                 ctrl_active = false;
+                if detached {
+                    return Ok(0);
+                }
             }
             () = &mut writer_fut, if writer_active => {
                 writer_active = false;
@@ -1925,7 +1936,17 @@ mod tests {
         };
         let code = tokio::time::timeout(
             Duration::from_secs(30),
-            pump_pty(master, opts, exit, &tx, stdin_rx, None, None, 1 << 20),
+            pump_pty(
+                master,
+                opts,
+                exit,
+                &tx,
+                stdin_rx,
+                None,
+                None,
+                1 << 20,
+                false,
+            ),
         )
         .await
         .expect("a tty+stdin-only exec flooding the PTY must not deadlock")

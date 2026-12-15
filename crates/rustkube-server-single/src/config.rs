@@ -719,7 +719,8 @@ pub struct ServerConfig {
     /// Admission plugins explicitly enabled (`--enable-admission-plugins`).
     pub enable_admission_plugins: Vec<String>,
     /// Admission plugins explicitly disabled (`--disable-admission-plugins`;
-    /// takes precedence over `--enable-admission-plugins`, matching upstream).
+    /// overlapping names with `--enable-admission-plugins` are rejected,
+    /// matching upstream `kube-apiserver`).
     pub disable_admission_plugins: Vec<String>,
     /// Ordered external authorization modes (`--authorization-mode`; empty
     /// defaults to `[Node, RBAC]`).
@@ -1533,11 +1534,13 @@ impl ServerConfig {
     }
 
     /// Resolves `--enable-admission-plugins` and `--disable-admission-plugins`
-    /// (disable wins over enable, matching upstream `kube-apiserver`) onto the
-    /// default [`rk_admission::AdmissionConfig`] and [`DynamicAdmissionMask`].
+    /// onto the default [`rk_admission::AdmissionConfig`] and
+    /// [`DynamicAdmissionMask`], rejecting any plugin listed in both flags
+    /// (matching upstream `staging/src/k8s.io/apiserver/pkg/server/options/admission.go:204-209`).
     ///
     /// # Errors
-    /// [`ServerError`] if any plugin name is unrecognized.
+    /// [`ServerError`] if any plugin name is unrecognized or appears in both
+    /// `--enable-admission-plugins` and `--disable-admission-plugins`.
     pub fn resolved_admission_config(
         &self,
     ) -> Result<(rk_admission::AdmissionConfig, DynamicAdmissionMask), ServerError> {
@@ -1547,6 +1550,11 @@ impl ServerConfig {
         }
         let mut mask = DynamicAdmissionMask::all_enabled();
         for name in &self.enable_admission_plugins {
+            if self.disable_admission_plugins.iter().any(|d| d == name) {
+                return Err(err_config(format!(
+                    "admission plugin {name:?} is specified in both --enable-admission-plugins and --disable-admission-plugins"
+                )));
+            }
             match parse_admission_plugin_name(name)? {
                 AdmissionPluginName::Builtin(p) => cfg = cfg.with_plugin(p, true),
                 AdmissionPluginName::MutatingWebhook => mask.mutating_webhooks = true,

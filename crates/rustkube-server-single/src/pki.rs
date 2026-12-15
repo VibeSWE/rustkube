@@ -759,13 +759,25 @@ impl ClusterPki {
         static_tokens: Option<Arc<StaticTokenAuthenticator>>,
         extra_client_cas: &[Vec<u8>],
     ) -> Result<AuthenticatorChain, ServerError> {
-        let mut ca_ders: Vec<&[u8]> = Vec::with_capacity(1 + extra_client_cas.len());
-        ca_ders.push(self.ca.cert_der());
-        for der in extra_client_cas {
-            ca_ders.push(der.as_slice());
-        }
-        let ca_bundle = CaBundle::from_der_certs(&ca_ders)
-            .map_err(|e| err_pki(format!("x509 CA bundle: {e}")))?;
+        // Always validate the cluster's own root CA with strict X.509 v3 rules;
+        // extra `--client-ca-file` trust anchors additionally permit legacy
+        // RFC 5280 §6.1.4 self-issued X.509 v1 root CAs (e.g. upstream
+        // `hack/testdata/ca/ca.crt`), while still strictly enforcing v3 CA
+        // extensions on every v2/v3 certificate.
+        let ca_bundle = if extra_client_cas.is_empty() {
+            CaBundle::from_single_der(self.ca.cert_der())
+                .map_err(|e| err_pki(format!("x509 CA bundle: {e}")))?
+        } else {
+            let _ = CaBundle::from_single_der(self.ca.cert_der())
+                .map_err(|e| err_pki(format!("x509 CA bundle: {e}")))?;
+            let mut ca_ders: Vec<&[u8]> = Vec::with_capacity(1 + extra_client_cas.len());
+            ca_ders.push(self.ca.cert_der());
+            for der in extra_client_cas {
+                ca_ders.push(der.as_slice());
+            }
+            CaBundle::from_der_certs_allow_v1_roots(&ca_ders)
+                .map_err(|e| err_pki(format!("x509 CA bundle: {e}")))?
+        };
         let x509 = Arc::new(X509Authenticator::new(ca_bundle));
         let bootstrap = Arc::new(BootstrapTokenAuthenticator::new(tokens));
 
@@ -1761,7 +1773,7 @@ pub fn load_extra_client_cas(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>, ServerEr
             )));
         }
         let slices: Vec<&[u8]> = parsed.iter().map(Vec::as_slice).collect();
-        CaBundle::from_der_certs(&slices)
+        CaBundle::from_der_certs_allow_v1_roots(&slices)
             .map_err(|e| err_pki(format!("validate --client-ca-file {}: {e}", path.display())))?;
         ders.extend(parsed);
     }

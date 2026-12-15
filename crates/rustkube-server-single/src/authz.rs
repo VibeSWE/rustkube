@@ -3608,12 +3608,18 @@ pub struct AuthorizerSet {
     pub snapshot_store: Arc<SnapshotStore>,
     /// Switch of the startup-only bootstrap authorizer (inactive).
     pub bootstrap_gate: BootstrapPhaseGate,
-    /// `system:masters` -> node-scoped resource graph -> live gated RBAC.
-    /// Used by the HTTPS listeners (requests AND impersonation checks) and
-    /// by every long-running in-process component. It NEVER contains the
-    /// bootstrap authorizer, so no HTTPS caller (even one presenting or
-    /// impersonating `system:rk-bootstrap`) can ever receive its grants.
+    /// External authorizer chain configured by `--authorization-mode`
+    /// (default: `system:masters` -> `NODE_CONFIG_GUARD` -> node-scoped -> live
+    /// gated RBAC). Used by the HTTPS listeners (requests AND impersonation
+    /// checks) and `ServerHandle::loopback()`. It NEVER contains the bootstrap
+    /// authorizer, so no HTTPS caller can ever receive startup bootstrap grants.
     pub external: ChainAuthorizerAdapter,
+    /// `system:masters` -> `NODE_CONFIG_GUARD` -> node-scoped -> live gated
+    /// RBAC (NO startup bootstrap gate, unaffected by external
+    /// `--authorization-mode`). Used by long-running in-process controllers
+    /// and scheduler so `--authorization-mode=AlwaysDeny` never breaks
+    /// controller startup or readiness.
+    pub internal_controllers: ChainAuthorizerAdapter,
     /// `system:masters` -> startup-only bootstrap -> node-scoped -> live
     /// gated RBAC. Used ONLY by the internal bootstrap `Loopback`.
     pub internal_bootstrap: ChainAuthorizerAdapter,
@@ -3775,6 +3781,15 @@ where
             allow_bootstrap: false,
         }) as _,
     )];
+    let mut controllers: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
+        (
+            NODE_CONFIG_GUARD.to_owned(),
+            Arc::new(NodeConfigGuard {
+                allow_bootstrap: false,
+            }) as _,
+        ),
+        ("node".to_owned(), Arc::clone(&node_authz) as _),
+    ];
     let mut internal: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
         (
             NODE_CONFIG_GUARD.to_owned(),
@@ -3788,13 +3803,16 @@ where
     let mut extra_node_authorizer: Option<(&'static str, Arc<dyn RbacTraitAuthorizer>)> = None;
     if agent_join {
         let join: Arc<dyn RbacTraitAuthorizer> = Arc::new(AgentJoinAuthorizer);
+        controllers.push(("agent-join".to_owned(), Arc::clone(&join)));
         internal.push(("agent-join".to_owned(), Arc::clone(&join)));
         extra_node_authorizer = Some(("agent-join", join));
     } else if csr_controller {
         let csr: Arc<dyn RbacTraitAuthorizer> = Arc::new(CsrControllerAuthorizer);
+        controllers.push(("certificate-controller".to_owned(), Arc::clone(&csr)));
         internal.push(("certificate-controller".to_owned(), Arc::clone(&csr)));
         extra_node_authorizer = Some(("certificate-controller", csr));
     }
+    controllers.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
     internal.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
 
     for &mode in modes {
@@ -3821,6 +3839,8 @@ where
     }
     let external = AuthorizerChain::with_privileged_group(external)
         .map_err(|e| err_auth(format!("build external AuthorizerChain: {e}")))?;
+    let internal_controllers = AuthorizerChain::with_privileged_group(controllers)
+        .map_err(|e| err_auth(format!("build internal controllers AuthorizerChain: {e}")))?;
     let internal_bootstrap = AuthorizerChain::with_privileged_group(internal)
         .map_err(|e| err_auth(format!("build internal bootstrap AuthorizerChain: {e}")))?;
 
@@ -3828,6 +3848,9 @@ where
         snapshot_store,
         bootstrap_gate,
         external: ChainAuthorizerAdapter { chain: external },
+        internal_controllers: ChainAuthorizerAdapter {
+            chain: internal_controllers,
+        },
         internal_bootstrap: ChainAuthorizerAdapter {
             chain: internal_bootstrap,
         },
@@ -6173,6 +6196,17 @@ mod tests {
         assert_eq!(allow_set.external.evaluate(&attrs), ApiDecision::Allow);
         assert!(matches!(
             deny_set.external.evaluate(&attrs),
+            ApiDecision::Deny(_)
+        ));
+        // Even under external AlwaysDeny, internal_controllers retains Node+RBAC
+        // (and rejects ungranted ordinary users while still allowing RBAC/Node grants).
+        assert!(matches!(
+            deny_set.internal_controllers.evaluate(&attrs),
+            ApiDecision::Deny(_)
+        ));
+        // Under external AlwaysAllow, internal_controllers does NOT grant AlwaysAllow.
+        assert!(matches!(
+            allow_set.internal_controllers.evaluate(&attrs),
             ApiDecision::Deny(_)
         ));
         store.shutdown();
