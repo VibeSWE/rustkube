@@ -1,0 +1,130 @@
+# DO NOT LAND: WEBHOOK-CA-LEAF r1 branch-only verify. Each slice: fmt + xtask + clippy -D
+# warnings (all targets, and lib+bins). HEAD_SHA: tests of the touched crates. NEG_SHA
+# (e1c17461a + the r1 tests) must FAIL each new test for its intended reason.
+name: WEBHOOK-CA-LEAF r1 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-webhook-ca-leaf-r1-gha-verify*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_SHA: 0b3a580d252880dee7a450dd8723ab1183100b0c
+  NEG_SHA: 3e4292a5ceca19c80999a19cb8be5b97d04c8b71
+  CRATES: -p rk-authn -p rk-apiserver
+  NEW_TESTS: >-
+    test(ca_leaf_tests::) | test(admission_webhooks_serving_a_self_signed_ca_are_called)
+    | test(a_conversion_webhook_serving_a_self_signed_ca_is_called)
+    | test(an_extension_serving_its_own_self_signed_ca_is_trusted)
+
+jobs:
+  lint:
+    name: lint ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [31e3ef892e4c4c2cf64affa3cdfb7d5f87a85a18, 0b3a580d252880dee7a450dd8723ab1183100b0c]
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.sha }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: xtask lints
+        run: cargo xtask ci-fast
+      - name: clippy
+        run: cargo clippy --locked $CRATES --no-deps --all-targets -- -D warnings
+      - name: clippy (lib + bins, no dev-dep feature unification)
+        run: cargo clippy --locked $CRATES --no-deps --lib --bins -- -D warnings
+
+  test-crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: rk-authn (all targets)
+        run: cargo nextest run --locked --no-fail-fast -p rk-authn
+      - name: rk-apiserver lib
+        run: cargo nextest run --locked --no-fail-fast -p rk-apiserver --lib
+      - name: WEBHOOK-CA-LEAF tests (named)
+        run: cargo nextest run --locked --no-fail-fast --success-output immediate -p rk-apiserver --lib --test suite -E "$NEW_TESTS"
+      - name: rk-apiserver suite (webhooks, aggregation, conversion)
+        run: >-
+          cargo nextest run --locked --no-fail-fast -p rk-apiserver --test suite
+          -E 'test(admission_policy_webhooks::) | test(aggregation::) | test(crd)'
+
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NEG_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: build
+        run: cargo nextest run --locked -p rk-apiserver --lib --test suite --no-run
+      - name: WEBHOOK-CA-LEAF tests on e1c17461a
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rk-apiserver --lib --test suite -E "$NEW_TESTS" > nc.log 2>&1
+          rc=$?
+          set -e
+          echo "nextest rc=$rc"
+          grep -nE "^\s+(PASS|FAIL|TIMEOUT|SIGKILL) |panicked|assertion|left:|right:|thread '" nc.log | head -200
+          test "$rc" -ne 0 || { echo "NEGATIVE CONTROL PASSED: tests do not catch it"; exit 1; }
+          if grep -E "^\s+PASS " nc.log; then echo "NC: a new test passed"; exit 1; fi
+          expect_fail() { # <test-name> <intended-reason regex>
+            grep -E "^\s+FAIL .*$1" nc.log || { echo "NC: $1 did not fail"; exit 1; }
+            grep -nE "$2" nc.log | head -3 || true
+            grep -qE "$2" nc.log || { echo "NC: $1 failed for another reason"; exit 1; }
+          }
+          for t in a_self_signed_ca_served_as_its_own_bundle_is_trusted a_different_self_signed_ca_is_refused a_self_signed_ca_for_another_name_is_refused an_expired_or_future_self_signed_ca_is_refused a_self_signed_ca_for_client_auth_only_is_refused a_ca_certificate_not_in_the_bundle_is_refused; do
+            expect_fail "ca_leaf_tests::$t" "CaUsedAsEndEntity"
+          done
+          expect_fail admission_webhooks_serving_a_self_signed_ca_are_called 'left: 500'
+          expect_fail a_conversion_webhook_serving_a_self_signed_ca_is_called 'CaUsedAsEndEntity|left: 500'
+          expect_fail an_extension_serving_its_own_self_signed_ca_is_trusted 'FailedDiscoveryCheck'
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check of the touched crates
+        run: cargo check --locked $CRATES --all-targets
