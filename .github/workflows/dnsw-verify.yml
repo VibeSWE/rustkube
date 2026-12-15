@@ -35,14 +35,14 @@ jobs:
       - name: Exact trees and build the suite binaries
         run: |
           set -euo pipefail
-          [ "$(git -C head rev-parse HEAD)" = "$HEAD_COMMIT" ] && [ "$(git -C head rev-parse 'HEAD^{tree}')" = "$HEAD_TREE" ]
+          [ "$(git -C head rev-parse HEAD)" = "$HEAD_COMMIT" ]
+          [ "$(git -C head rev-parse 'HEAD^{tree}')" = "$HEAD_TREE" ]
           [ "$(git -C base rev-parse HEAD)" = "$BASE_COMMIT" ]
           mkdir -p out
           for s in head base; do
-            (cd "$s" && cargo test --locked -p rk-dns-wire --test suite --no-run) >"out/build-$s.err" 2>&1 || { tail -n 40 "out/build-$s.err"; exit 1; }
-            exe=$(sed -nE 's/.*Executable tests\/suite\.rs \(([^)]+)\).*/\1/p' "out/build-$s.err" | tail -n 1)
-            [ -z "$exe" ] || exe="$s/$exe"
-            [ -n "$exe" ] || { tail -n 40 "out/build-$s.err"; exit 1; }
+            (cd "$s" && cargo test --locked -p rk-dns-wire --test suite --no-run --color never --message-format=json) >"out/build-$s.jsonl" 2>"out/build-$s.err" || { tail -n 40 "out/build-$s.err"; exit 1; }
+            exe=$(jq -ser '[.[] | select(.reason == "compiler-artifact" and .target.name == "suite" and (.target.kind | index("test")) and .executable != null) | .executable] | if length == 1 then .[0] else error("expected one suite test executable") end' "out/build-$s.jsonl")
+            test -x "$exe"
             install -m 0755 "$exe" "out/suite-$s"
             echo "$s $(sha256sum "out/suite-$s" | cut -c1-64) $(git -C "$s" rev-parse HEAD)" | tee -a out/binaries.txt
           done
@@ -52,12 +52,17 @@ jobs:
         run: |
           # the Actions shell is bash -e: record every run
           set +e -uo pipefail
-          cd out; : >reps.txt
+          cd out || exit 1
+          : >reps.txt
+          echo "user uid=$(id -u), root uid=$(sudo -n id -u)" | tee -a reps.txt
+          [[ $(id -u) != 0 && $(sudo -n id -u) == 0 ]] || exit 1
           for s in head base; do
             for who in root user; do
               pass=0; fail=0; : >"fails-$s-$who.txt"
               for i in $(seq 1 "$REPS"); do
                 rc=0
+                # The runner owns rep.log in both modes.
+                # shellcheck disable=SC2024
                 if [ "$who" = root ]; then sudo -n env RUST_BACKTRACE=1 "./suite-$s" --exact "$TEST" --test-threads 1 >"rep.log" 2>&1 || rc=$?
                 else env RUST_BACKTRACE=1 "./suite-$s" --exact "$TEST" --test-threads 1 >"rep.log" 2>&1 || rc=$?; fi
                 ran=$(grep -cE "^test $TEST \.\.\. (ok|FAILED)" rep.log || :)
