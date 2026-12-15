@@ -96,6 +96,44 @@ jobs:
           name: f326-proof-${{ matrix.side }}
           path: out
           retention-days: 14
+  ha:
+    # r11 D29: fresh 3-voter HA control plane, API-created stale worker + Lease, VAP-refused taints; full restart and
+    # scheduler-leader kill; ctl = counted, noctl (--no-controllers) = INFO
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [neg, pos]
+        mode: [ctl, noctl]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-f326-${{ matrix.side }}
+          path: dl
+      - name: Stage bytes
+        run: |
+          set -euo pipefail
+          (cd dl && sha256sum -c SHA256SUMS)
+          sudo install -d -m 0755 /opt/rkf326/bin; sudo install -m 0755 dl/rustkube /opt/rkf326/bin/
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -sfn rustkube /opt/rkf326/bin/$a; done
+      - name: F-326 D29 HA legs (root)
+        run: |
+          set +e -uo pipefail
+          sudo bash wf/.github/f326-proof/d29.sh /opt/rkf326/bin ${{ matrix.side }} "$PWD/out" ${{ matrix.mode }}
+          rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
+          { echo "### HA ${{ matrix.side }} ${{ matrix.mode }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f326-proof-ha-${{ matrix.side }}-${{ matrix.mode }}
+          path: out
+          retention-days: 14
   oracle:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -117,7 +155,7 @@ jobs:
           path: out
           retention-days: 14
   verdict:
-    needs: [proof, oracle]
+    needs: [proof, ha, oracle]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -132,14 +170,16 @@ jobs:
           import sys
           r = sys.argv[1]
           def cases(side):
+              # r11: the single-server import cases plus the D29 HA legs (ctl counted, noctl INFO lines)
               d = {}
-              try:
-                  for l in open(f"{r}/f326-proof-{side}/cases.txt", errors="replace"):
-                      f = l.split(None, 4)
-                      if len(f) >= 3 and f[0] == "CASE":
-                          d[f[1]] = (f[2], f[3] if len(f) > 3 and f[3].startswith("[") else "")
-              except OSError:
-                  pass
+              for sub in (side, f"ha-{side}-ctl", f"ha-{side}-noctl"):
+                  try:
+                      for l in open(f"{r}/f326-proof-{sub}/cases.txt", errors="replace"):
+                          f = l.split(None, 4)
+                          if len(f) >= 3 and f[0] == "CASE":
+                              d[f[1]] = (f[2], f[3] if len(f) > 3 and f[3].startswith("[") else "")
+                  except OSError:
+                      pass
               return d
           def vals(side):
               d = {}
@@ -164,7 +204,7 @@ jobs:
               print(f"| {c} | {tag} | {a} | {b} | {v} |")
           pv, kv = vals("pos"), vals("kind")
           print("\n| D26 value | POS | kind v1.37.3 |\n|---|---|---|")
-          for k in ("d26_taint_unreachable", "d26_pod_bound"):
+          for k in ("d26_taint_unreachable", "d26_pod_bound", "d31_fu_bound_after_renewal"):
               print(f"| {k} | {pv.get(k, '-')} | {kv.get(k, '-')} |")
           sys.exit(1 if bad or not p else 0)
           PY

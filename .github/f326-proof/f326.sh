@@ -22,12 +22,22 @@
 #        after rkf326-wk2 is deleted, a new stale Node rkf326-wk3 gets the same block
 #   f326_d28_retry_deadline_info       INFO NOT_COVERED (timing; deterministic tests)
 # kind side (oracle, values only): the same stale Node + d26 hook + pinned Pod: unreachable taint applied, Pod Pending.
+# r11 (coordinator 2026-12-15: audit2 r10 CHANGES REQUIRED; ruling r11 = a scheduler-local gate per Node UID that admits a Node
+# existing at the scheduler term start only after the scheduler sees its Lease renewed after that start). [F-326-D26] is INFO
+# (superseded). New, NEG r10b (the pre-renewal hold is a RustKube-specific bar; kind is the oracle for the post-renewal bind):
+#   f326_d30_fresh_lease_pod_pending  [F-326-D30]  imported rkf326-fr whose Lease was renewed just before the snapshot, no
+#        kubelet, taints refused by a VAP (label rkf326/notaint): its Pending p-fr stays unbound for 120 s
+#   f326_d30_future_lease_pod_pending [F-326-D30]  the same with rkf326-fu whose Lease renewTime is 1 h in the FUTURE
+#   f326_d31_renewed_workers_bind     [F-326-D31]  both Leases renewed through the API -> p-fr and p-fu bind within 60 s
+#   kind: rkf326-fu + Lease + VAP + p-fu: bound before / after the renewal (values)
+# D29 (3-voter HA restart + failover) is d29.sh.
 set -uo pipefail
 B=$1; SIDE=$2; O=$3
 mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/values.txt"
 exec 7>"$O/xtrace.log"; BASH_XTRACEFD=7; PS4='+ $(date -u +%T) ${LINENO}: '; set -x
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
-declare -A TAG=([f326_d26_stale_worker_not_bound]="[F-326-D26]" [f326_b5_deleted_node_gets_stop]="[F-326-B5]"
+declare -A TAG=([f326_d30_fresh_lease_pod_pending]="[F-326-D30]" [f326_d30_future_lease_pod_pending]="[F-326-D30]"
+  [f326_d31_renewed_workers_bind]="[F-326-D31]" [f326_b5_deleted_node_gets_stop]="[F-326-B5]"
   [f326_d27_noop_cidr_put_retried]="[F-326-D27]" [f326_csr_only_bound_name]="[F-326]" [f326_adopt_same_uid_no_duplicate]="[F-326]"
   [f326_pod_held_until_gate_then_bound]="[F-326]")
 case_line() { local t=""; [ "$2" = INFO ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
@@ -106,6 +116,38 @@ spec:
 EOF
 }
 podnode() { kc "$1" get pod "$2" -o 'jsonpath={.spec.nodeName}' 2>/dev/null || true; }
+notaint_vap() { kc "$1" apply -f - <<'EOF'
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: rkf326-notaint}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules: [{apiGroups: [""], apiVersions: [v1], operations: [UPDATE], resources: [nodes]}]
+  validations:
+  - expression: "!(has(object.metadata.labels) && 'rkf326/notaint' in object.metadata.labels) || !has(object.spec.taints) || size(object.spec.taints) == 0"
+    message: "rkf326: this worker must stay untainted"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: rkf326-notaint}
+spec: {policyName: rkf326-notaint, validationActions: [Deny]}
+EOF
+}
+lease_worker() { # kubeconfig name renewTime: label the Node rkf326/notaint, give it a kube-node-lease Lease (same-UID owner)
+  local uid; kc "$1" label node "$2" rkf326/notaint=yes --overwrite || return 1
+  uid=$(kc "$1" get node "$2" -o 'jsonpath={.metadata.uid}')
+  kc "$1" apply -f - <<EOF
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: $2
+  namespace: kube-node-lease
+  ownerReferences: [{apiVersion: v1, kind: Node, name: $2, uid: "$uid"}]
+spec: {holderIdentity: $2, leaseDurationSeconds: 40, renewTime: "$3"}
+EOF
+}
+renew() { kc "$1" patch lease -n kube-node-lease "$2" --type=merge -p "{\"spec\":{\"renewTime\":\"$(date -u +%FT%T.000000Z)\",\"holderIdentity\":\"$2\"}}"; }
 taints() { kc "$1" get node "$2" -o 'jsonpath={range .spec.taints[*]}{.key}:{.effect} {end}' 2>/dev/null || true; }
 
 if [ "$SIDE" = kind ]; then
@@ -124,6 +166,14 @@ if [ "$SIDE" = kind ]; then
     n=$(podnode "$KC" p-wk); [ -n "$n" ] && [ -z "$bound" ] && bound="$n after $(( $(date +%s) - t0 )) s"; sleep 1; done
   den=$(grep -c ' /d26 rkf326-wk .* DENY-first' "$W/hook.log" 2>/dev/null) || den=0
   val d26_taint_unreachable "$([ -n "$tt" ] && echo yes || echo no)"; val d26_pod_bound "${bound:+yes}${bound:-no}"
+  notaint_vap "$KC" >>"$O/apply.log" 2>&1; sleep 3
+  stale_node "$KC" rkf326-fu none >>"$O/apply.log" 2>&1 && lease_worker "$KC" rkf326-fu "$(date -u -d '+1 hour' +%FT%T.000000Z)" >>"$O/apply.log" 2>&1
+  pinned_pod "$KC" p-fu rkf326-fu >>"$O/apply.log" 2>&1; kfb=
+  for _ in $(seq 1 60); do [ -n "$(podnode "$KC" p-fu)" ] && { kfb=yes; break; }; sleep 1; done
+  renew "$KC" rkf326-fu >>"$O/apply.log" 2>&1; kfa=
+  for _ in $(seq 1 60); do [ -n "$(podnode "$KC" p-fu)" ] && { kfa=yes; break; }; sleep 1; done
+  val d31_fu_bound_before_renewal "${kfb:-no}"; val d31_fu_bound_after_renewal "${kfa:-no}"
+  echo "CASE kind_d30_d31_reference INFO rkf326-fu (future Lease, VAP-refused taints): p-fu bound before the renewal (60 s): ${kfb:-no}; after it: ${kfa:-no}; taints [$(taints "$KC" rkf326-fu)]" | tee -a "$O/cases.txt"
   echo "CASE kind_d26_reference INFO stale rkf326-wk: unreachable:NoSchedule $([ -n "$tt" ] && echo "after $tt s" || echo "NOT in 120 s"); p-wk bound: ${bound:-no}; first non-admin update denied: $den; taints now [$(taints "$KC" rkf326-wk)]" | tee -a "$O/cases.txt"
   exit 0
 fi
@@ -143,12 +193,18 @@ for _ in $(seq 1 300); do kill -0 "$K3S_PID" 2>/dev/null || die "K3s exited: $(t
 stale_node "$K3S_KC" rkf326-wk d26 >>"$O/k3s-apply.log" 2>&1 || die "node wk"
 stale_node "$K3S_KC" rkf326-gone none >>"$O/k3s-apply.log" 2>&1 || die "node gone"
 pinned_pod "$K3S_KC" p-wk rkf326-wk >>"$O/k3s-apply.log" 2>&1 || die "pod"
+notaint_vap "$K3S_KC" >>"$O/k3s-apply.log" 2>&1 || die "vap"
+stale_node "$K3S_KC" rkf326-fr none >>"$O/k3s-apply.log" 2>&1 && lease_worker "$K3S_KC" rkf326-fr "$(date -u +%FT%T.000000Z)" >>"$O/k3s-apply.log" 2>&1 || die "node fr"
+stale_node "$K3S_KC" rkf326-fu none >>"$O/k3s-apply.log" 2>&1 && lease_worker "$K3S_KC" rkf326-fu "$(date -u -d '+1 hour' +%FT%T.000000Z)" >>"$O/k3s-apply.log" 2>&1 || die "node fu"
+pinned_pod "$K3S_KC" p-fr rkf326-fr >>"$O/k3s-apply.log" 2>&1 || die "pod fr"; pinned_pod "$K3S_KC" p-fu rkf326-fu >>"$O/k3s-apply.log" 2>&1 || die "pod fu"
 hooks_yaml | kc "$K3S_KC" apply -f - >>"$O/k3s-apply.log" 2>&1 || die "hooks"   # hook server is DOWN in K3s (Ignore)
 sleep 10
 SRC_UID=$(kc "$K3S_KC" get node rkf326-wk -o 'jsonpath={.metadata.uid}'); SRC_CIDR=$(kc "$K3S_KC" get node rkf326-wk -o 'jsonpath={.spec.podCIDR}')
+renew "$K3S_KC" rkf326-fr >>"$O/k3s-apply.log" 2>&1 || log "fr renew before S1 failed"
 log "source rkf326-wk uid $SRC_UID podCIDR '${SRC_CIDR}' taints [$(taints "$K3S_KC" rkf326-wk)]; p-wk node '$(podnode "$K3S_KC" p-wk)'"
 "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name s1 --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || die "snapshot s1"
-kc "$K3S_KC" delete node rkf326-wk rkf326-gone >>"$O/k3s-apply.log" 2>&1; kc "$K3S_KC" delete pod p-wk --wait=false >>"$O/k3s-apply.log" 2>&1
+kc "$K3S_KC" delete node rkf326-wk rkf326-gone rkf326-fr rkf326-fu >>"$O/k3s-apply.log" 2>&1; kc "$K3S_KC" delete pod p-wk p-fr p-fu --wait=false >>"$O/k3s-apply.log" 2>&1
+kc "$K3S_KC" delete lease -n kube-node-lease rkf326-fr rkf326-fu >>"$O/k3s-apply.log" 2>&1   # S2 (D27 one-block pool) has only rkf326-wk2
 stale_node "$K3S_KC" rkf326-wk2 d27 >>"$O/k3s-apply.log" 2>&1 || die "node wk2"; sleep 5
 "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name s2 --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || die "snapshot s2"
 S1=$(ls -1 "$K3S_DATA"/server/db/snapshots/s1* | head -n 1); S2=$(ls -1 "$K3S_DATA"/server/db/snapshots/s2* | head -n 1)
@@ -172,17 +228,35 @@ agent() { # <node-name> <datadir>
 start_hook
 log "[2] RustKube on S1 (pool 10.42.0.0/16, /24 blocks), node-bound token for rkf326-wk"
 serve "$S1" "$W/rk1" 10.42.0.0/16 24 s1 || die "RustKube on S1 never ready"
-t0=$(date +%s); tt=; early=
+t0=$(date +%s); tt=; early=; efr=; efu=
 for _ in $(seq 1 120); do
   [ -z "$tt" ] && [[ "$(taints "$RK_KC" rkf326-wk)" == *node.kubernetes.io/unreachable:NoSchedule* ]] && tt=$(( $(date +%s) - t0 ))
-  n=$(podnode "$RK_KC" p-wk); [ -n "$n" ] && [ -z "$early" ] && early="$n after $(( $(date +%s) - t0 )) s"; sleep 1; done
+  n=$(podnode "$RK_KC" p-wk); [ -n "$n" ] && [ -z "$early" ] && early="$n after $(( $(date +%s) - t0 )) s"
+  n=$(podnode "$RK_KC" p-fr); [ -n "$n" ] && [ -z "$efr" ] && efr="$n after $(( $(date +%s) - t0 )) s"
+  n=$(podnode "$RK_KC" p-fu); [ -n "$n" ] && [ -z "$efu" ] && efu="$n after $(( $(date +%s) - t0 )) s"; sleep 1; done
 den=$(grep -c ' /d26 rkf326-wk .* DENY-first' "$W/hook.log" 2>/dev/null) || den=0
 upd=$(grep -c ' /d26 rkf326-wk .* UPDATE pass' "$W/hook.log" 2>/dev/null) || upd=0
 val d26_taint_unreachable "$([ -n "$tt" ] && echo yes || echo no)"; val d26_pod_bound "${early:+yes}${early:-no}"
 why="imported stale rkf326-wk (no taint, no podCIDR): first non-admin update denied $den, later updates passed $upd; unreachable:NoSchedule $([ -n "$tt" ] && echo "after $tt s" || echo "NOT in 120 s"); podCIDR '$(kc "$RK_KC" get node rkf326-wk -o 'jsonpath={.spec.podCIDR}' 2>/dev/null)'; imported Pending p-wk bound: ${early:-no} (taints now [$(taints "$RK_KC" rkf326-wk)])"
-if [ "$den" -lt 1 ]; then case_line f326_d26_stale_worker_not_bound FAIL "harness: the first lifecycle update never reached the hook (denied 0): $why"
-elif [ -z "$early" ] && [ -n "$tt" ]; then case_line f326_d26_stale_worker_not_bound PASS "$why"
-else case_line f326_d26_stale_worker_not_bound FAIL "$why (want no bind while stale, the taint on a retry)"; fi
+if [ "$den" -lt 1 ]; then d26r="harness (denied 0)"; elif [ -z "$early" ] && [ -n "$tt" ]; then d26r=PASS; else d26r=FAIL; fi
+case_line f326_d26_superseded_info INFO "[F-326-D26] superseded by the r11 scheduler-term gate; r10 reading $d26r: $why"
+# r11 D30: imported workers with a fresh / future Lease and VAP-refused taints stay unbound without a renewal
+for w in fr fu; do
+  [ "$w" = fr ] && { e=$efr; id=f326_d30_fresh_lease_pod_pending; d="Lease renewed just before the snapshot"; } || { e=$efu; id=f326_d30_future_lease_pod_pending; d="Lease renewTime 1 h in the future"; }
+  tn=$(taints "$RK_KC" "rkf326-$w"); val "d30_${w}_bound_before_renewal" "${e:+yes}${e:-no}"
+  why="imported rkf326-$w ($d, no kubelet, taints refused by the VAP): p-$w bound in the 120 s after S1 came up: ${e:-no}; taints [$tn]; Lease renewTime $(kc "$RK_KC" get lease -n kube-node-lease "rkf326-$w" -o 'jsonpath={.spec.renewTime}' 2>/dev/null)"
+  if [ -n "$tn" ]; then case_line "$id" FAIL "harness: rkf326-$w got tainted (the VAP did not hold): $why"
+  elif [ -z "$e" ]; then case_line "$id" PASS "$why"; else case_line "$id" FAIL "$why (want Pending until a renewal)"; fi
+done
+# r11 D31: renew both Leases through the API -> both Pods bind
+renew "$RK_KC" rkf326-fr >>"$O/rk-apply.log" 2>&1; renew "$RK_KC" rkf326-fu >>"$O/rk-apply.log" 2>&1; t1=$(date +%s); lfr=; lfu=
+for _ in $(seq 1 60); do
+  [ -z "$lfr" ] && [ -n "$(podnode "$RK_KC" p-fr)" ] && lfr="after $(( $(date +%s) - t1 )) s"
+  [ -z "$lfu" ] && [ -n "$(podnode "$RK_KC" p-fu)" ] && lfu="after $(( $(date +%s) - t1 )) s"
+  [ -n "$lfr" ] && [ -n "$lfu" ] && break; sleep 1; done
+val d31_fu_bound_after_renewal "${lfu:+yes}${lfu:-no}"; val d31_fr_bound_after_renewal "${lfr:+yes}${lfr:-no}"
+why="Leases of rkf326-fr / rkf326-fu renewed through the API: p-fr bound ${lfr:-no (60 s)}, p-fu bound ${lfu:-no (60 s)} (before the renewal: p-fr ${efr:-unbound}, p-fu ${efu:-unbound})"
+if [ -n "$lfr" ] && [ -n "$lfu" ]; then case_line f326_d31_renewed_workers_bind PASS "$why"; else case_line f326_d31_renewed_workers_bind FAIL "$why"; fi
 
 log "[3] B5: delete rkf326-gone, count audit GETs for 60 s"
 tdel=$(date +%s); kc "$RK_KC" delete node rkf326-gone >>"$O/rk-apply.log" 2>&1 || true; sleep 62
