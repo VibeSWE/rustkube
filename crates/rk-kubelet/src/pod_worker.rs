@@ -6042,9 +6042,9 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    /// F-340: the intended start definitely did not happen (its creation
-    /// failed, or the never-started record was removed): back to the entry
-    /// before. A failed rollback write leaves the last durable intent,
+    /// F-340: restore the previous entry only if Create was never called
+    /// or the never-started record was removed. An error from the runtime
+    /// cannot establish that. A failed rollback leaves the durable intent,
     /// including any checkpointed proof of nonexecution.
     fn journal_rollback(&mut self, name: &str, before: Option<Entry>) {
         self.journal_restore(name, before);
@@ -6913,13 +6913,17 @@ impl<E: KubeletEnv> Worker<E> {
             }
         };
         let rt = Arc::clone(&self.sh.deps.runtime);
-        let created = match self.localhost_apparmor_refusal(c, &cfg).await {
-            Some(refused) => Err(refused),
-            None => rt.create_container(&cfg).await,
-        };
-        if let Err(e) = created {
+        if let Some(e) = self.localhost_apparmor_refusal(c, &cfg).await {
             self.create_refused(c, &cfg, &fp, &e).await;
             self.journal_rollback(&c.name, before);
+            return Ok(false);
+        }
+        if let Err(e) = rt.create_container(&cfg).await {
+            // F340-R11-1: Create may have committed or may still complete
+            // after an empty listing. We have not issued Start. Keep the
+            // synchronized preparation so a matching Created observation
+            // retains that proof, including any debugger chain or duty.
+            self.create_refused(c, &cfg, &fp, &e).await;
             return Ok(false);
         }
         self.record(
