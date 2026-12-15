@@ -5,7 +5,7 @@
 //! for Bloom-filtered Kubernetes label-selector queries with bounded memory.
 
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rk_client_api::ResourceObject;
@@ -14,6 +14,7 @@ use rk_meta_soa::{
     SymbolTable,
 };
 
+use crate::bucket::{ChunkedBucket, ChunkedSet};
 use crate::error::InformerError;
 use crate::key::ObjectKey;
 
@@ -124,14 +125,18 @@ impl<T: ResourceObject> IndexDef<T> {
 }
 
 /// Shared immutable reverse map published inside a snapshot for one named index.
-pub(crate) type SnapshotReverseIndex = BTreeMap<Arc<str>, Arc<BTreeSet<ObjectKey>>>;
+///
+/// Uses chunked copy-on-write buckets at both the index-value level and the
+/// per-value key-set level so secondary index mutations copy O(`CHUNK_MAX`)
+/// entries instead of cloning full `BTreeMap`/`BTreeSet` trees.
+pub(crate) type SnapshotReverseIndex = ChunkedBucket<ChunkedSet<ObjectKey>>;
 
 /// Mutable writer-side state for one registered secondary index.
 pub(crate) struct RegisteredIndex<T> {
     def: IndexDef<T>,
     /// ObjectKey -> current interned index values (enables O(k log M) update/delete).
     forward: BTreeMap<ObjectKey, Vec<Arc<str>>>,
-    /// Index value -> CoW set of ObjectKeys (shared directly with read snapshots).
+    /// Index value -> CoW chunked set of ObjectKeys (shared directly with read snapshots).
     reverse: Arc<SnapshotReverseIndex>,
 }
 
@@ -140,7 +145,7 @@ impl<T: 'static> RegisteredIndex<T> {
         Self {
             def,
             forward: BTreeMap::new(),
-            reverse: Arc::new(BTreeMap::new()),
+            reverse: Arc::new(ChunkedBucket::default()),
         }
     }
 
@@ -178,12 +183,12 @@ impl<T: 'static> RegisteredIndex<T> {
         }
         let mut new_vals = Vec::with_capacity(values.len());
         for raw in values {
-            let val_arc = intern_reverse_key(reverse, raw.as_str());
-            let bucket = reverse
-                .entry(Arc::clone(&val_arc))
-                .or_insert_with(|| Arc::new(BTreeSet::new()));
-            Arc::make_mut(bucket).insert(key.clone());
-            new_vals.push(val_arc);
+            if let Some((val_arc, bucket)) =
+                reverse.get_or_insert_with(raw.as_str(), || Arc::new(ChunkedSet::default()))
+            {
+                Arc::make_mut(bucket).insert(key.clone());
+                new_vals.push(val_arc);
+            }
         }
         self.forward.insert(key.clone(), new_vals);
     }
@@ -204,7 +209,7 @@ impl<T: 'static> RegisteredIndex<T> {
         entries: impl Iterator<Item = (&'a ObjectKey, &'a [String])>,
     ) {
         let mut next_forward: BTreeMap<ObjectKey, Vec<Arc<str>>> = BTreeMap::new();
-        let mut next_reverse: SnapshotReverseIndex = BTreeMap::new();
+        let mut next_reverse: SnapshotReverseIndex = ChunkedBucket::default();
 
         for (key, values) in entries {
             if values.is_empty() {
@@ -212,12 +217,12 @@ impl<T: 'static> RegisteredIndex<T> {
             }
             let mut vals = Vec::with_capacity(values.len());
             for raw in values {
-                let val_arc = intern_reverse_key(&next_reverse, raw.as_str());
-                let bucket = next_reverse
-                    .entry(Arc::clone(&val_arc))
-                    .or_insert_with(|| Arc::new(BTreeSet::new()));
-                Arc::make_mut(bucket).insert(key.clone());
-                vals.push(val_arc);
+                if let Some((val_arc, bucket)) = next_reverse
+                    .get_or_insert_with(raw.as_str(), || Arc::new(ChunkedSet::default()))
+                {
+                    Arc::make_mut(bucket).insert(key.clone());
+                    vals.push(val_arc);
+                }
             }
             next_forward.insert(key.clone(), vals);
         }
@@ -235,7 +240,7 @@ impl<T: 'static> RegisteredIndex<T> {
         precomputed: &BTreeMap<ObjectKey, Vec<String>>,
     ) {
         let mut next_forward: BTreeMap<ObjectKey, Vec<Arc<str>>> = BTreeMap::new();
-        let mut next_reverse: SnapshotReverseIndex = BTreeMap::new();
+        let mut next_reverse: SnapshotReverseIndex = ChunkedBucket::default();
 
         for (key, retained_old) in next_keys {
             if retained_old {
@@ -247,12 +252,12 @@ impl<T: 'static> RegisteredIndex<T> {
                 }
                 let mut vals = Vec::with_capacity(existing_vals.len());
                 for existing in existing_vals {
-                    let val_arc = intern_reverse_key(&next_reverse, existing.as_ref());
-                    let bucket = next_reverse
-                        .entry(Arc::clone(&val_arc))
-                        .or_insert_with(|| Arc::new(BTreeSet::new()));
-                    Arc::make_mut(bucket).insert(key.clone());
-                    vals.push(val_arc);
+                    if let Some((val_arc, bucket)) = next_reverse
+                        .get_or_insert_with(existing.as_ref(), || Arc::new(ChunkedSet::default()))
+                    {
+                        Arc::make_mut(bucket).insert(key.clone());
+                        vals.push(val_arc);
+                    }
                 }
                 next_forward.insert(key.clone(), vals);
             } else {
@@ -264,12 +269,12 @@ impl<T: 'static> RegisteredIndex<T> {
                 }
                 let mut vals = Vec::with_capacity(values.len());
                 for raw in values {
-                    let val_arc = intern_reverse_key(&next_reverse, raw.as_str());
-                    let bucket = next_reverse
-                        .entry(Arc::clone(&val_arc))
-                        .or_insert_with(|| Arc::new(BTreeSet::new()));
-                    Arc::make_mut(bucket).insert(key.clone());
-                    vals.push(val_arc);
+                    if let Some((val_arc, bucket)) = next_reverse
+                        .get_or_insert_with(raw.as_str(), || Arc::new(ChunkedSet::default()))
+                    {
+                        Arc::make_mut(bucket).insert(key.clone());
+                        vals.push(val_arc);
+                    }
                 }
                 next_forward.insert(key.clone(), vals);
             }
@@ -277,14 +282,6 @@ impl<T: 'static> RegisteredIndex<T> {
 
         self.forward = next_forward;
         self.reverse = Arc::new(next_reverse);
-    }
-}
-
-fn intern_reverse_key(reverse: &SnapshotReverseIndex, raw: &str) -> Arc<str> {
-    if let Some((existing, _)) = reverse.get_key_value(raw) {
-        Arc::clone(existing)
-    } else {
-        Arc::from(raw)
     }
 }
 

@@ -253,15 +253,35 @@ struct HubInner<T> {
     next_id: u64,
     channels: Vec<ChannelEntry<T>>,
     sync_handlers: Vec<SyncEntry<T>>,
+    cached_targets: Arc<DispatchTargets<T>>,
 }
 
-impl<T> Default for HubInner<T> {
-    fn default() -> Self {
+impl<T> HubInner<T> {
+    fn new(empty: &Arc<DispatchTargets<T>>) -> Self {
         Self {
             next_id: 1,
             channels: Vec::new(),
             sync_handlers: Vec::new(),
+            cached_targets: Arc::clone(empty),
         }
+    }
+
+    /// Rebuilds the cached immutable dispatch target snapshot and returns the
+    /// previous snapshot so callers can drop it outside `hub.inner`.
+    fn rebuild_targets(&mut self, empty: &Arc<DispatchTargets<T>>) -> Arc<DispatchTargets<T>> {
+        let next = if self.sync_handlers.is_empty() && self.channels.is_empty() {
+            Arc::clone(empty)
+        } else {
+            Arc::new(DispatchTargets {
+                sync_cbs: self
+                    .sync_handlers
+                    .iter()
+                    .map(|e| Arc::clone(&e.cb))
+                    .collect(),
+                channels: self.channels.clone(),
+            })
+        };
+        core::mem::replace(&mut self.cached_targets, next)
     }
 }
 
@@ -298,6 +318,7 @@ pub(crate) struct PreparedChannel<T> {
 /// Internal fan-out hub shared between reflector writer and subscribers.
 pub(crate) struct EventHub<T> {
     inner: Mutex<HubInner<T>>,
+    empty_targets: Arc<DispatchTargets<T>>,
 }
 
 impl<T> Default for EventHub<T> {
@@ -308,9 +329,16 @@ impl<T> Default for EventHub<T> {
 
 impl<T> EventHub<T> {
     pub(crate) fn new() -> Self {
+        let empty_targets = Arc::new(DispatchTargets::empty());
         Self {
-            inner: Mutex::new(HubInner::default()),
+            inner: Mutex::new(HubInner::new(&empty_targets)),
+            empty_targets,
         }
+    }
+
+    #[inline]
+    pub(crate) fn empty_targets(&self) -> Arc<DispatchTargets<T>> {
+        Arc::clone(&self.empty_targets)
     }
 
     /// Validates `config` and allocates channel + lag state outside any hub or
@@ -334,7 +362,7 @@ impl<T> EventHub<T> {
         prepared: PreparedChannel<T>,
     ) -> EventSubscription<T> {
         let PreparedChannel { tx, rx, lag } = prepared;
-        let id = {
+        let (id, prev_targets) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let id = HandlerId(guard.next_id);
             guard.next_id = guard.next_id.saturating_add(1);
@@ -344,8 +372,10 @@ impl<T> EventHub<T> {
                 policy,
                 lag: Arc::clone(&lag),
             });
-            id
+            let prev = guard.rebuild_targets(&self.empty_targets);
+            (id, prev)
         };
+        drop(prev_targets);
 
         EventSubscription {
             id,
@@ -367,13 +397,15 @@ impl<T> EventHub<T> {
         self: &Arc<Self>,
         callback: SyncCallback<T>,
     ) -> SyncHandlerGuard<T> {
-        let id = {
+        let (id, prev_targets) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let id = HandlerId(guard.next_id);
             guard.next_id = guard.next_id.saturating_add(1);
             guard.sync_handlers.push(SyncEntry { id, cb: callback });
-            id
+            let prev = guard.rebuild_targets(&self.empty_targets);
+            (id, prev)
         };
+        drop(prev_targets);
         SyncHandlerGuard {
             id,
             hub: Arc::downgrade(self),
@@ -381,29 +413,39 @@ impl<T> EventHub<T> {
     }
 
     pub(crate) fn remove_channel(&self, id: HandlerId) {
-        let removed = {
+        let (removed, prev_targets) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
+            let removed = guard
                 .channels
                 .iter()
                 .position(|entry| entry.id == id)
-                .map(|idx| guard.channels.remove(idx))
+                .map(|idx| guard.channels.remove(idx));
+            let prev = removed
+                .as_ref()
+                .map(|_| guard.rebuild_targets(&self.empty_targets));
+            (removed, prev)
         };
         // Drop outside mutex so any destructor re-entering the hub cannot deadlock.
+        drop(prev_targets);
         drop(removed);
     }
 
     pub(crate) fn remove_sync_handler(&self, id: HandlerId) {
-        let removed = {
+        let (removed, prev_targets) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
+            let removed = guard
                 .sync_handlers
                 .iter()
                 .position(|entry| entry.id == id)
-                .map(|idx| guard.sync_handlers.remove(idx))
+                .map(|idx| guard.sync_handlers.remove(idx));
+            let prev = removed
+                .as_ref()
+                .map(|_| guard.rebuild_targets(&self.empty_targets));
+            (removed, prev)
         };
         // Drop callback closure outside mutex so a destructor dropping another
         // SyncHandlerGuard or EventSubscription can never self-deadlock.
+        drop(prev_targets);
         drop(removed);
     }
 
@@ -413,22 +455,11 @@ impl<T> EventHub<T> {
     }
 
     /// Captures the current set of inline callbacks and bounded channel
-    /// subscribers under `hub.inner`.
-    pub(crate) fn snapshot_targets(&self) -> DispatchTargets<T> {
+    /// subscribers under `hub.inner` as a single `Arc::clone` with zero
+    /// heap allocations.
+    pub(crate) fn snapshot_targets(&self) -> Arc<DispatchTargets<T>> {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.sync_handlers.is_empty() && guard.channels.is_empty() {
-            return DispatchTargets {
-                sync_cbs: Vec::new(),
-                channels: Vec::new(),
-            };
-        }
-        let sync_cbs: Vec<SyncCallback<T>> = guard
-            .sync_handlers
-            .iter()
-            .map(|e| Arc::clone(&e.cb))
-            .collect();
-        let channels: Vec<ChannelEntry<T>> = guard.channels.clone();
-        DispatchTargets { sync_cbs, channels }
+        Arc::clone(&guard.cached_targets)
     }
 
     /// Dispatches one event to pre-captured `targets` without holding any lock
@@ -442,28 +473,29 @@ impl<T> EventHub<T> {
     /// committed state.
     pub(crate) async fn dispatch_to(
         &self,
-        targets: DispatchTargets<T>,
+        targets: Arc<DispatchTargets<T>>,
         event: InformerEvent<T>,
         shutdown: &mut ShutdownSignal,
     ) {
         if targets.is_empty() {
             return;
         }
-        let DispatchTargets { sync_cbs, channels } = targets;
-        let mut pending = PendingDeliveryGuard::new(channels, 1);
-        for cb in &sync_cbs {
+        let mut pending = PendingDeliveryGuard::new(targets, 1);
+        for cb in &pending.targets.sync_cbs {
             cb(&event);
         }
 
         // The final channel consumes the event by move: with a single
         // subscriber this removes every `Arc` clone from the dispatch path.
         let mut event = Some(event);
-        for ch_idx in 0..pending.channels.len() {
+        let channel_count = pending.targets.channels.len();
+        for ch_idx in 0..channel_count {
             pending.channel_idx = ch_idx;
-            let Some(ch) = pending.channels.get(ch_idx) else {
+            let Some(ch) = pending.targets.channels.get(ch_idx) else {
                 break;
             };
-            let next = if ch_idx.saturating_add(1) == pending.channels.len() {
+            let ch_id = ch.id;
+            let next = if ch_idx.saturating_add(1) == channel_count {
                 event.take()
             } else {
                 event.clone()
@@ -476,7 +508,7 @@ impl<T> EventHub<T> {
                     pending.channel_idx = ch_idx.saturating_add(1);
                 }
                 DeliveryOutcome::Closed => {
-                    pending.closed_ids.push(ch.id);
+                    pending.closed_ids.push(ch_id);
                     pending.channel_idx = ch_idx.saturating_add(1);
                 }
                 DeliveryOutcome::ShutdownCancelled => {
@@ -505,7 +537,7 @@ impl<T> EventHub<T> {
     /// `needs_resync = true` and the exact count of committed events it missed.
     pub(crate) async fn dispatch_batch_to(
         &self,
-        targets: DispatchTargets<T>,
+        targets: Arc<DispatchTargets<T>>,
         events: Vec<InformerEvent<T>>,
         shutdown: &mut ShutdownSignal,
     ) {
@@ -513,9 +545,9 @@ impl<T> EventHub<T> {
             return;
         }
 
-        let DispatchTargets { sync_cbs, channels } = targets;
         let total_events = events.len();
-        let mut pending = PendingDeliveryGuard::new(channels, total_events);
+        let mut pending = PendingDeliveryGuard::new(targets, total_events);
+        let channel_count = pending.targets.channels.len();
 
         for (ev_idx, event) in events.into_iter().enumerate() {
             pending.event_idx = ev_idx;
@@ -526,22 +558,23 @@ impl<T> EventHub<T> {
                 }
                 return;
             }
-            for cb in &sync_cbs {
+            for cb in &pending.targets.sync_cbs {
                 cb(&event);
             }
             // The final open channel consumes the event by move instead of
             // cloning it; a relist/resync batch is delivered once per event.
             let mut event = Some(event);
-            for ch_idx in 0..pending.channels.len() {
+            for ch_idx in 0..channel_count {
                 pending.channel_idx = ch_idx;
-                let Some(ch) = pending.channels.get(ch_idx) else {
+                let Some(ch) = pending.targets.channels.get(ch_idx) else {
                     break;
                 };
-                if pending.closed_ids.contains(&ch.id) {
+                let ch_id = ch.id;
+                if pending.closed_ids.contains(&ch_id) {
                     pending.channel_idx = ch_idx.saturating_add(1);
                     continue;
                 }
-                let next = if ch_idx.saturating_add(1) == pending.channels.len() {
+                let next = if ch_idx.saturating_add(1) == channel_count {
                     event.take()
                 } else {
                     event.clone()
@@ -554,7 +587,7 @@ impl<T> EventHub<T> {
                         pending.channel_idx = ch_idx.saturating_add(1);
                     }
                     DeliveryOutcome::Closed => {
-                        pending.closed_ids.push(ch.id);
+                        pending.closed_ids.push(ch_id);
                         pending.channel_idx = ch_idx.saturating_add(1);
                     }
                     DeliveryOutcome::ShutdownCancelled => {
@@ -576,7 +609,7 @@ impl<T> EventHub<T> {
 
     fn prune_closed_channels(&self, closed_ids: &[HandlerId]) {
         let mut removed = Vec::new();
-        {
+        let prev_targets = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let mut idx = 0;
             while idx < guard.channels.len() {
@@ -590,7 +623,13 @@ impl<T> EventHub<T> {
                     idx += 1;
                 }
             }
-        }
+            if removed.is_empty() {
+                None
+            } else {
+                Some(guard.rebuild_targets(&self.empty_targets))
+            }
+        };
+        drop(prev_targets);
         drop(removed);
     }
 }
@@ -603,7 +642,7 @@ impl<T> EventHub<T> {
 /// that missed one or more committed events has its drop count incremented and
 /// `needs_resync` set to `true`.
 struct PendingDeliveryGuard<T> {
-    channels: Vec<ChannelEntry<T>>,
+    targets: Arc<DispatchTargets<T>>,
     closed_ids: Vec<HandlerId>,
     total_events: usize,
     event_idx: usize,
@@ -612,9 +651,9 @@ struct PendingDeliveryGuard<T> {
 }
 
 impl<T> PendingDeliveryGuard<T> {
-    fn new(channels: Vec<ChannelEntry<T>>, total_events: usize) -> Self {
+    fn new(targets: Arc<DispatchTargets<T>>, total_events: usize) -> Self {
         Self {
-            channels,
+            targets,
             closed_ids: Vec::new(),
             total_events,
             event_idx: 0,
@@ -637,7 +676,7 @@ impl<T> Drop for PendingDeliveryGuard<T> {
         let remaining_after_current = self
             .total_events
             .saturating_sub(self.event_idx.saturating_add(1));
-        for (idx, ch) in self.channels.iter().enumerate() {
+        for (idx, ch) in self.targets.channels.iter().enumerate() {
             if self.closed_ids.contains(&ch.id) || ch.tx.is_closed() {
                 continue;
             }
@@ -805,5 +844,46 @@ impl<T> Drop for SyncHandlerGuard<T> {
         if let Some(hub) = self.hub.upgrade() {
             hub.remove_sync_handler(self.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{EventHub, SubscriptionConfig};
+
+    #[test]
+    fn snapshot_targets_reuses_cached_arc_until_membership_changes() {
+        let hub = Arc::new(EventHub::<u32>::new());
+        let empty1 = hub.snapshot_targets();
+        let empty2 = hub.snapshot_targets();
+        assert!(empty1.is_empty());
+        assert!(Arc::ptr_eq(&empty1, &empty2));
+
+        let sub = hub
+            .subscribe_unseeded(SubscriptionConfig::new(4))
+            .expect("subscribe");
+        let with_sub1 = hub.snapshot_targets();
+        let with_sub2 = hub.snapshot_targets();
+        assert!(!with_sub1.is_empty());
+        assert!(!Arc::ptr_eq(&empty1, &with_sub1));
+        assert!(Arc::ptr_eq(&with_sub1, &with_sub2));
+
+        let guard = hub.add_sync_handler(Arc::new(|_| {}));
+        let with_both1 = hub.snapshot_targets();
+        let with_both2 = hub.snapshot_targets();
+        assert!(!Arc::ptr_eq(&with_sub1, &with_both1));
+        assert!(Arc::ptr_eq(&with_both1, &with_both2));
+
+        drop(guard);
+        let after_sync_drop = hub.snapshot_targets();
+        assert!(!Arc::ptr_eq(&with_both1, &after_sync_drop));
+        assert!(!after_sync_drop.is_empty());
+
+        drop(sub);
+        let after_all_drop = hub.snapshot_targets();
+        assert!(after_all_drop.is_empty());
+        assert!(Arc::ptr_eq(&empty1, &after_all_drop));
     }
 }

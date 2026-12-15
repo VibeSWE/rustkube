@@ -29,13 +29,14 @@
 //!   undecodable (or UID-less) item aborts the relist without touching the
 //!   graph (no synthesized deletions of known blockers) and is retried with
 //!   backoff;
-//! * EVERY end of a `WATCH` — an in-band `ERROR` event (e.g. `410
-//!   Expired`), an undecodable or UID-less event, a wire-level stream error
-//!   (e.g. a malformed frame surfacing as `ClientError::codec`), or a clean
-//!   end of stream — as well as a failure to open the `WATCH` and any
-//!   failed relist (other than `404` / `405`) re-raise the gate BEFORE
-//!   relisting: objects created meanwhile are invisible until the
-//!   replacement LIST completes, so the graph may be missing a blocker;
+//! * a clean end of a `WATCH` stream (`None`) resumes `watch_metadata` from
+//!   the latest observed event/bookmark `resourceVersion` without re-gating
+//!   or relisting; an in-band `ERROR` event (e.g. `410 Expired`), an
+//!   undecodable or UID-less event, a wire-level stream error (e.g. a
+//!   malformed frame surfacing as `ClientError::codec`), a failure to open
+//!   the `WATCH`, or any failed relist (other than `404` / `405`) re-raises
+//!   the gate BEFORE relisting: objects created meanwhile are invisible until
+//!   the replacement LIST completes, so the graph may be missing a blocker;
 //! * a paged `LIST` must be ONE snapshot: page 1 of a paginated LIST must
 //!   carry a `resourceVersion` and every continuation page must report the
 //!   exact same one, otherwise the partial snapshot is discarded and the
@@ -146,12 +147,28 @@ enum ListFailure {
 
 /// Outcome of applying one watch event.
 enum EventOutcome {
-    Applied,
+    /// Event applied; carries the event/bookmark `resourceVersion` when present.
+    Applied(Option<String>),
     /// Watch-level error event: relist.
     Relist,
     /// Undecodable (or UID-less) event: an observation was lost; re-gate
     /// and relist.
     Corrupt,
+}
+
+/// Advances `current` to `incoming` when `incoming` is a valid non-zero RV
+/// that does not regress numerically.
+fn advance_watch_rv(current: &mut String, incoming: &str) {
+    if incoming.is_empty() || incoming == "0" {
+        return;
+    }
+    match (current.parse::<u64>(), incoming.parse::<u64>()) {
+        (Ok(cur), Ok(inc)) if inc <= cur => {}
+        _ => {
+            current.clear();
+            current.push_str(incoming);
+        }
+    }
 }
 
 struct Monitor<C> {
@@ -162,11 +179,75 @@ struct Monitor<C> {
     source_id: u64,
     state: GcState,
     cache: HashMap<String, ObjectMeta>,
+    /// Secondary `(namespace -> name -> uids)` index for O(1) coordinate lookups
+    /// during watch events.
+    by_coord: HashMap<String, HashMap<String, Vec<String>>>,
     max_seen_rv: Option<u64>,
     synced: bool,
 }
 
 impl<C: RkClient> Monitor<C> {
+    fn coord_uids(&self, ns: &str, name: &str) -> &[String] {
+        self.by_coord
+            .get(ns)
+            .and_then(|by_name| by_name.get(name))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn coord_insert(&mut self, ns: &str, name: &str, uid: &str) {
+        let uids = if let Some(by_name) = self.by_coord.get_mut(ns) {
+            if let Some(uids) = by_name.get_mut(name) {
+                uids
+            } else {
+                by_name.entry(name.to_owned()).or_default()
+            }
+        } else {
+            self.by_coord
+                .entry(ns.to_owned())
+                .or_default()
+                .entry(name.to_owned())
+                .or_default()
+        };
+        if !uids.iter().any(|existing| existing == uid) {
+            uids.push(uid.to_owned());
+        }
+    }
+
+    fn coord_remove(&mut self, ns: &str, name: &str, uid: &str) {
+        let mut ns_empty = false;
+        if let Some(by_name) = self.by_coord.get_mut(ns) {
+            let mut name_empty = false;
+            if let Some(uids) = by_name.get_mut(name) {
+                uids.retain(|existing| existing != uid);
+                name_empty = uids.is_empty();
+            }
+            if name_empty {
+                by_name.remove(name);
+            }
+            ns_empty = by_name.is_empty();
+        }
+        if ns_empty {
+            self.by_coord.remove(ns);
+        }
+    }
+
+    fn rebuild_by_coord(&mut self) {
+        self.by_coord.clear();
+        for (uid, meta) in &self.cache {
+            let by_name = if let Some(m) = self.by_coord.get_mut(meta.namespace.as_str()) {
+                m
+            } else {
+                self.by_coord.entry(meta.namespace.clone()).or_default()
+            };
+            let uids = if let Some(u) = by_name.get_mut(meta.name.as_str()) {
+                u
+            } else {
+                by_name.entry(meta.name.clone()).or_default()
+            };
+            uids.push(uid.clone());
+        }
+    }
+
     fn record_rv(&mut self, rv: &str) {
         if let Ok(n) = rv.parse::<u64>() {
             self.record_rv_num(n);
@@ -184,23 +265,17 @@ impl<C: RkClient> Monitor<C> {
     /// a numeric RV watermark has been established). Applying a stale `LIST`
     /// could roll back a replacement object `B@20` to its predecessor `A@10`
     /// and prematurely reopen GC.
+    ///
+    /// Every item stored in `self.cache` has its numeric RV folded into
+    /// `self.max_seen_rv`, so this check is O(1).
     fn is_stale_list(&self, list_rv: &str) -> bool {
         if list_rv.is_empty() {
-            return self.max_seen_rv.is_some()
-                || self
-                    .cache
-                    .values()
-                    .any(|m| m.resource_version.parse::<u64>().is_ok());
+            return self.max_seen_rv.is_some();
         }
         let Ok(rv) = list_rv.parse::<u64>() else {
             return self.max_seen_rv.is_some();
         };
-        if self.max_seen_rv.is_some_and(|max| rv < max) {
-            return true;
-        }
-        self.cache
-            .values()
-            .any(|m| m.resource_version.parse::<u64>().is_ok_and(|cur| cur > rv))
+        self.max_seen_rv.is_some_and(|max| rv < max)
     }
     /// Lowers this monitor's gate (once per sync) after requeueing every
     /// virtual owner of this kind, so dangling references to owners of a
@@ -339,6 +414,7 @@ impl<C: RkClient> Monitor<C> {
             }
         }
         self.cache = effective_fresh;
+        self.rebuild_by_coord();
         self.state.enqueue_all(keys);
     }
 
@@ -350,7 +426,9 @@ impl<C: RkClient> Monitor<C> {
                 resource_version, ..
             } => {
                 self.record_rv(&resource_version);
-                return EventOutcome::Applied;
+                let next_rv = (!resource_version.is_empty() && resource_version != "0")
+                    .then_some(resource_version);
+                return EventOutcome::Applied(next_rv);
             }
             ClientWatchEvent::Error(_) => return EventOutcome::Relist,
         };
@@ -364,40 +442,87 @@ impl<C: RkClient> Monitor<C> {
         let Some(meta) = decoded else {
             return EventOutcome::Corrupt;
         };
-        let (source_id, api_version, kind) = (self.source_id, &self.api_version, &self.info.kind);
+        let event_rv = rv_num
+            .map(|n| n.to_string())
+            .or_else(|| {
+                (!meta.resource_version.is_empty() && meta.resource_version != "0")
+                    .then(|| meta.resource_version.clone())
+            })
+            .or_else(|| {
+                (!raw.resource_version.is_empty() && raw.resource_version != "0")
+                    .then_some(raw.resource_version)
+            });
         let keys = if deleted {
-            if self.cache.remove(&meta.uid).is_none() {
-                self.cache.retain(|_, m| {
-                    !(m.namespace == meta.namespace
-                        && m.name == meta.name
-                        && !is_stale_rv(&meta.resource_version, &m.resource_version))
-                });
+            if let Some(removed) = self.cache.remove(&meta.uid) {
+                self.coord_remove(&removed.namespace, &removed.name, &removed.uid);
+            } else {
+                let to_remove: Vec<String> = self
+                    .coord_uids(&meta.namespace, &meta.name)
+                    .iter()
+                    .filter(|uid| {
+                        self.cache.get(*uid).is_some_and(|m| {
+                            !is_stale_rv(&meta.resource_version, &m.resource_version)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                for uid in to_remove {
+                    if let Some(removed) = self.cache.remove(&uid) {
+                        self.coord_remove(&removed.namespace, &removed.name, &removed.uid);
+                    }
+                }
             }
+            let (source_id, api_version, kind) =
+                (self.source_id, &self.api_version, &self.info.kind);
             self.state.with_graph(|g| {
                 g.observe_deleted_for_source(source_id, api_version, kind, &meta, None)
             })
         } else {
-            let stale = self.cache.values().any(|existing| {
-                (existing.uid == meta.uid
-                    || (existing.namespace == meta.namespace && existing.name == meta.name))
-                    && is_stale_monitor_item_rv(&meta.resource_version, &existing.resource_version)
+            let stale_by_uid = self.cache.get(&meta.uid).is_some_and(|existing| {
+                is_stale_monitor_item_rv(&meta.resource_version, &existing.resource_version)
             });
-            if stale {
+            let stale_by_coord = !stale_by_uid
+                && self
+                    .coord_uids(&meta.namespace, &meta.name)
+                    .iter()
+                    .any(|uid| {
+                        self.cache.get(uid).is_some_and(|existing| {
+                            is_stale_monitor_item_rv(
+                                &meta.resource_version,
+                                &existing.resource_version,
+                            )
+                        })
+                    });
+            if stale_by_uid || stale_by_coord {
                 Vec::new()
             } else {
-                self.cache.retain(|uid, existing| {
-                    !(uid != &meta.uid
-                        && existing.namespace == meta.namespace
-                        && existing.name == meta.name)
-                });
+                let replaced_uids: Vec<String> = self
+                    .coord_uids(&meta.namespace, &meta.name)
+                    .iter()
+                    .filter(|uid| uid.as_str() != meta.uid.as_str())
+                    .cloned()
+                    .collect();
+                for uid in replaced_uids {
+                    if let Some(removed) = self.cache.remove(&uid) {
+                        self.coord_remove(&removed.namespace, &removed.name, &removed.uid);
+                    }
+                }
                 let old = self.cache.insert(meta.uid.clone(), meta.clone());
+                if let Some(ref prev) = old {
+                    if prev.namespace != meta.namespace || prev.name != meta.name {
+                        self.coord_remove(&prev.namespace, &prev.name, &prev.uid);
+                    }
+                }
+                self.coord_insert(&meta.namespace, &meta.name, &meta.uid);
+                let (source_id, api_version, kind) =
+                    (self.source_id, &self.api_version, &self.info.kind);
                 self.state.with_graph(|g| {
                     g.observe_from_source(source_id, &meta, old.as_ref(), api_version, kind)
                 })
             }
         };
         self.state.enqueue_all(keys);
-        EventOutcome::Applied
+        EventOutcome::Applied(event_rv)
     }
 
     /// One complete paged `LIST`: every page is fetched (following
@@ -501,6 +626,7 @@ impl<C: RkClient> Monitor<C> {
         }
         let (source_id, api_version) = (self.source_id, &self.api_version);
         let cache = core::mem::take(&mut self.cache);
+        self.by_coord.clear();
         let keys = self.state.with_graph(|g| {
             let mut keys = Vec::new();
             for old in cache.values() {
@@ -511,54 +637,89 @@ impl<C: RkClient> Monitor<C> {
         self.state.enqueue_all(keys);
     }
 
-    /// Opens and drains one `WATCH` stream starting at `rv`. Returns `true`
-    /// when stopped by `shutdown` / `retire` (caller should exit), or `false`
-    /// when the watch ended and the caller should re-gate and relist.
+    /// Opens and drains `WATCH` streams starting at `rv`, tracking the latest
+    /// event/bookmark `resourceVersion` and resuming `watch_metadata` from that
+    /// RV on clean watch EOF without re-gating or relisting. Only marks
+    /// unsynced and returns `false` (triggering a full paged relist) on
+    /// `410 Gone` / in-band error, `Corrupt` event, wire-level stream error,
+    /// failed watch open, or missing resume RV. Returns `true` when stopped by
+    /// `shutdown` / `retire`.
     async fn watch_stream(
         &mut self,
         collection: &CollectionRef,
-        rv: String,
+        mut rv: String,
         backoff: Duration,
         shutdown: &mut ShutdownSignal,
         retire: &mut ShutdownSignal,
     ) -> bool {
-        let opts = WatchOptions {
-            resource_version: rv,
-            allow_watch_bookmarks: true,
-            ..WatchOptions::default()
-        };
-        let watched = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => return true,
-            () = retire.cancelled() => return true,
-            w = self.client.watch_metadata(&self.request, collection, &opts) => w,
-        };
-        let Ok(mut stream) = watched else {
-            // Nothing is observed between the LIST and a successful WATCH:
-            // re-gate until the next clean relist.
-            self.mark_unsynced();
-            return !sleep_or_stop(backoff, shutdown, retire).await;
-        };
+        let mut consecutive_empty_eofs = 0u32;
+        let mut eof_backoff = INITIAL_BACKOFF;
         loop {
-            let next = tokio::select! {
+            let opts = WatchOptions {
+                resource_version: rv.clone(),
+                allow_watch_bookmarks: true,
+                ..WatchOptions::default()
+            };
+            let watched = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return true,
                 () = retire.cancelled() => return true,
-                ev = stream.next_event() => ev,
+                w = self.client.watch_metadata(&self.request, collection, &opts) => w,
             };
-            match next {
-                Some(Ok(ev)) => match self.apply_event(ev) {
-                    EventOutcome::Applied => {}
-                    EventOutcome::Relist | EventOutcome::Corrupt => break,
-                },
-                // Wire-level failure (malformed frame, transport reset) or clean EOF.
-                Some(Err(_)) | None => break,
+            let Ok(mut stream) = watched else {
+                // Failed to open watch (e.g. 410 Gone or transport error):
+                // re-gate until the next clean relist.
+                self.mark_unsynced();
+                return !sleep_or_stop(backoff, shutdown, retire).await;
+            };
+            let mut saw_progress = false;
+            let mut clean_eof = false;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return true,
+                    () = retire.cancelled() => return true,
+                    ev = stream.next_event() => ev,
+                };
+                match next {
+                    Some(Ok(ev)) => match self.apply_event(ev) {
+                        EventOutcome::Applied(next_rv) => {
+                            saw_progress = true;
+                            if let Some(next_rv) = next_rv {
+                                advance_watch_rv(&mut rv, &next_rv);
+                            }
+                        }
+                        EventOutcome::Relist | EventOutcome::Corrupt => break,
+                    },
+                    // Wire-level failure (malformed frame, transport reset): re-gate and relist.
+                    Some(Err(_)) => break,
+                    // Clean EOF: resume watch from latest observed RV without relisting.
+                    None => {
+                        clean_eof = true;
+                        break;
+                    }
+                }
             }
+            if clean_eof && !rv.is_empty() && rv != "0" {
+                if saw_progress {
+                    consecutive_empty_eofs = 0;
+                    eof_backoff = INITIAL_BACKOFF;
+                } else {
+                    consecutive_empty_eofs = consecutive_empty_eofs.saturating_add(1);
+                    if consecutive_empty_eofs > 1 {
+                        if !sleep_or_stop(eof_backoff, shutdown, retire).await {
+                            return true;
+                        }
+                        eof_backoff = (eof_backoff * 2).min(MAX_BACKOFF);
+                    }
+                }
+                continue;
+            }
+            // Watch ended due to 410 / Corrupt / wire error / empty RV:
+            // re-gate (and bump the epoch) BEFORE starting the replacement LIST.
+            self.mark_unsynced();
+            return false;
         }
-        // The watch ended for ANY reason: re-gate (and bump the epoch) BEFORE
-        // starting the replacement LIST.
-        self.mark_unsynced();
-        false
     }
 
     async fn run(mut self, mut shutdown: ShutdownSignal, mut retire: ShutdownSignal) {
@@ -845,6 +1006,7 @@ pub(crate) async fn supervise<C>(
                 info,
                 state: state.clone(),
                 cache: HashMap::new(),
+                by_coord: HashMap::new(),
                 max_seen_rv: None,
                 synced: false,
             };

@@ -39,7 +39,7 @@ use rk_api_apps::{ControllerRevision, DaemonSet, DaemonSetStatus};
 use rk_api_core::{
     Node, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, Pod, Toleration,
 };
-use rk_client_api::{CreateOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, NamespaceScope, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ControllerExpectations, ReconcileAction,
     ReconcileContext, Reconciler, RuntimeInstant, WriteSink,
@@ -545,6 +545,8 @@ where
         inf: &DaemonSetInformers,
         expectations: ControllerExpectations<ObjectKey>,
     ) -> Self {
+        crate::util::ensure_owner_uid_index(&inf.pods);
+        crate::util::ensure_owner_uid_index(&inf.revisions);
         let timer = DeadlineTimer::new(ctx.clock.clone());
         Self {
             ctx,
@@ -874,25 +876,32 @@ where
                 key,
                 deletes.iter().map(|p| p.metadata.uid.clone()),
             );
-            for pod in &deletes {
-                let res = self
-                    .ctx
-                    .sink
-                    .delete_typed::<PodObj>(
-                        &self.ctx.request,
-                        NamespaceScope::namespaced(pod.metadata.namespace.clone()),
-                        &pod.metadata.name,
-                        &crate::workloads::common::delete_precondition(&pod.metadata, false),
-                    )
-                    .await;
-                if let Err(e) = res {
-                    self.deletions
-                        .observe(&self.expectations, key, &pod.metadata.uid);
-                    if !is_not_found(&e) && first_err.is_none() {
-                        first_err = Some(e);
+            crate::replicaset::run_bounded(
+                deletes.iter().map(|pod| async move {
+                    let res = self
+                        .ctx
+                        .sink
+                        .delete_typed::<PodObj>(
+                            &self.ctx.request,
+                            NamespaceScope::namespaced(pod.metadata.namespace.clone()),
+                            &pod.metadata.name,
+                            &crate::workloads::common::delete_precondition(&pod.metadata, false),
+                        )
+                        .await;
+                    (pod, res)
+                }),
+                crate::replicaset::MAX_CONCURRENT_BATCH_OPS,
+                |(pod, res)| {
+                    if let Err(e) = res {
+                        self.deletions
+                            .observe(&self.expectations, key, &pod.metadata.uid);
+                        if !is_not_found(&e) && first_err.is_none() {
+                            first_err = Some(e);
+                        }
                     }
-                }
-            }
+                },
+            )
+            .await;
         }
         let creates: Vec<String> = plan.create_on.into_iter().take(self.burst).collect();
         if !creates.is_empty() {
@@ -1007,9 +1016,11 @@ where
         // Upstream order: expectations are read BEFORE the pod snapshot.
         let needs_sync = self.expectations.satisfied_expectations(key);
         let selector = ds.spec.selector.as_deref();
-        let pods = self.pod_lister.list_namespace(key.namespace());
+        let pods =
+            crate::util::claim_candidates(&self.pod_lister, key.namespace(), &ds.metadata.uid, selector);
         let mut pods = claim_children(&self.ctx, &ds.0, selector, pods, |_| true).await?;
-        let crs = self.cr_lister.list_namespace(key.namespace());
+        let crs =
+            crate::util::claim_candidates(&self.cr_lister, key.namespace(), &ds.metadata.uid, selector);
         let crs = claim_children(&self.ctx, &ds.0, selector, crs, |_| true).await?;
         let history = construct_daemon_history(&self.ctx, &ds.0, crs, &mut pods).await?;
         let hash = hash_of(&history.current).to_owned();
@@ -1045,12 +1056,19 @@ where
         }
         let (status, wake) = self.calculate_status(&ds, &nodes, &by_node, &hash);
         if status != ds.status {
-            let mut updated = (*ds).clone();
-            updated.status = status;
-            self.ctx
-                .sink
-                .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
-                .await?;
+            let bytes = crate::patch::status_diff_patch_bytes(&ds.metadata, &ds.status, &status, None)?;
+            crate::patch::send_status_patch::<S, DaemonSet>(
+                &self.ctx.sink,
+                &self.ctx.request,
+                &ds.metadata,
+                bytes,
+                || {
+                    let mut updated = (*ds).clone();
+                    updated.status = status;
+                    updated
+                },
+            )
+            .await?;
         }
         result?;
         for d in [wake, backoff_wake].into_iter().flatten() {

@@ -37,7 +37,7 @@ use rk_api_batch::tz::{self, Location};
 use rk_api_batch::validation::{JOB_COMPLETE, JOB_FAILED, is_job_complete, is_job_finished};
 use rk_api_batch::{CronJob, Job};
 use rk_api_meta::{DeleteOptions, Time};
-use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     RuntimeClock, WriteSink,
@@ -1108,10 +1108,20 @@ where
                 .emit_event(COMPONENT, involved.clone(), type_, e.reason, e.message);
         }
         if cleanup.update_status || outcome.update_status {
-            self.ctx
-                .sink
-                .update_status(&self.ctx.request, &Kube::new(cj), &UpdateOptions::default())
-                .await?;
+            let bytes = crate::patch::status_diff_patch_bytes(
+                &cached.metadata,
+                &cached.status,
+                &cj.status,
+                None,
+            )?;
+            crate::patch::send_status_patch::<S, CronJob>(
+                &self.ctx.sink,
+                &self.ctx.request,
+                &cached.metadata,
+                bytes,
+                || Kube::new(cj),
+            )
+            .await?;
         }
         // A history Job changed between observation and delete: re-evaluate
         // its ownership from fresh state.

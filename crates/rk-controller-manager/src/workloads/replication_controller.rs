@@ -401,25 +401,29 @@ where
                 victims.iter().map(|p| p.metadata.uid.clone()),
             );
             let mut first_err = None;
-            for pod in victims {
-                let opts = DeleteOptions {
-                    preconditions: Some(Box::new(Preconditions {
-                        uid: Some(pod.metadata.uid.clone()),
-                        resource_version: None,
-                    })),
-                    ..DeleteOptions::default()
-                };
-                let res = self
-                    .ctx
-                    .sink
-                    .delete_typed::<PodObj>(
-                        &self.ctx.request,
-                        NamespaceScope::namespaced(pod.metadata.namespace.clone()),
-                        &pod.metadata.name,
-                        &opts,
-                    )
-                    .await;
-                match res {
+            crate::replicaset::run_bounded(
+                victims.into_iter().map(|pod| async move {
+                    let opts = DeleteOptions {
+                        preconditions: Some(Box::new(Preconditions {
+                            uid: Some(pod.metadata.uid.clone()),
+                            resource_version: None,
+                        })),
+                        ..DeleteOptions::default()
+                    };
+                    let res = self
+                        .ctx
+                        .sink
+                        .delete_typed::<PodObj>(
+                            &self.ctx.request,
+                            NamespaceScope::namespaced(pod.metadata.namespace.clone()),
+                            &pod.metadata.name,
+                            &opts,
+                        )
+                        .await;
+                    (pod, res)
+                }),
+                crate::replicaset::MAX_CONCURRENT_BATCH_OPS,
+                |(pod, res)| match res {
                     Ok(_) => {
                         self.ctx.emit_event(
                             EVENT_COMPONENT,
@@ -436,8 +440,9 @@ where
                             first_err = Some(e);
                         }
                     }
-                }
-            }
+                },
+            )
+            .await;
             return first_err.map_or(Ok(()), Err);
         }
         Ok(())
