@@ -3907,7 +3907,7 @@ impl<E: KubeletEnv> Worker<E> {
                     "Container {} definition changed, will be restarted",
                     cur.name
                 );
-                (pod_grace(&pod), msg, true)
+                (pod_grace(&pod), msg, false)
             } else if self.replace_forced(&cur.id) {
                 // F340-R3-12: a replacement decided earlier (this process or
                 // before a restart) whose stop was never confirmed.
