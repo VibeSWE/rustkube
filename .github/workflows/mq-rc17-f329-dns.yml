@@ -1,0 +1,73 @@
+# Temporary verification branch. Only the 20 source-equivalent slices are candidates.
+name: MQ RC17 CRD migration and fixture checks
+on:
+  push:
+    branches: [t3/mq-rc17-f329-dns]
+permissions:
+  contents: read
+env:
+  RUSTKUBE_DEV_TOOL: cargo
+  CANDIDATE: 37eca5fabcdd1234efa04a7fa646c6da47663bdc
+  BASE: 28b4dc330f935f0835f6386d36a31c49136f8687
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 205
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint, server, controller]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 0ca404ecd7f24e829dddad042c8bbc54a7f764bc
+          test "$(git rev-list --count "$BASE..HEAD")" = 20
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - uses: taiki-e/install-action@v2
+        if: matrix.part == 'server' || matrix.part == 'controller'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Workspace all targets
+        if: matrix.part == 'workspace'
+        run: cargo check --workspace --all-targets --locked
+      - name: Tier-1 lint and offline harness
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+      - name: Verify the integrated server
+        if: matrix.part == 'server'
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --all-targets --no-deps -p rustkube-server-single -- -D warnings
+          cargo nextest run --locked -p rustkube-server-single --no-fail-fast --no-tests=fail
+          cargo test --locked -p rustkube-server-single --doc
+
+
+      - name: Controller regression and suite
+        if: matrix.part == 'controller'
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p rk-controller-manager --no-fail-fast --no-tests=fail
