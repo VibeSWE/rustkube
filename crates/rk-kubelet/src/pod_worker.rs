@@ -3705,7 +3705,7 @@ impl<E: KubeletEnv> Worker<E> {
                 .st
                 .journal
                 .get(&cur.name)
-                .filter(|e| e.current.id == cur.id && !e.image.is_empty())
+                .filter(|e| e.current.id == cur.id && !e.image.is_empty() && false)
             {
                 self.st
                     .started_image
