@@ -191,11 +191,11 @@ mod tests {
         a.spec.group = "metrics.k8s.io".to_owned();
         a.spec.version = "v1beta1".to_owned();
         a.spec.insecure_skip_tls_verify = true;
-        a.spec.service = Some(ServiceReference {
+        a.spec.service = Some(Box::new(ServiceReference {
             namespace: "kube-system".to_owned(),
             name: "metrics-server".to_owned(),
             port: Some(443),
-        });
+        }));
         a
     }
 
