@@ -1432,6 +1432,7 @@ struct RtState {
     list_outage_after_lost_start: u32,
     /// `remove_container` refuses a running container (like `rustkube-rt`).
     refuse_remove_running: bool,
+    fail_removals: HashMap<String, u32>,
     /// F-303: `Some` models a runtime that applies (or definitively lacks,
     /// or cannot yet tell) `Localhost` `AppArmor` and reports each running
     /// container's label; `None` = no `Localhost` support, nothing reported.
@@ -1707,6 +1708,7 @@ impl FakeRuntime {
                     exit_after_start_replies: HashMap::new(),
                     list_outage_after_lost_start: 0,
                     refuse_remove_running: false,
+                    fail_removals: HashMap::new(),
                     localhost_apparmor: None,
                     apparmor_labels: HashMap::new(),
                     fail_apparmor_label_reads: 0,
@@ -2371,6 +2373,13 @@ impl FakeRuntime {
             s.1 = false;
         }
         RtInner::emit(&st, pod_uid, "", RuntimeEventKind::SandboxChanged);
+    }
+
+    /// Fail the next `n` removals of this ID without changing its state.
+    pub fn fail_removals(&self, id: &str, n: u32) {
+        lock(&self.inner.state)
+            .fail_removals
+            .insert(id.to_owned(), n);
     }
 
     /// Every lost start reply ([`Self::lose_start_replies`]) also fails the
@@ -3270,6 +3279,7 @@ impl PodRuntime for FakeRuntime {
                 {
                     *n -= 1;
                     RtInner::op(&mut st, format!("start_reply_lost {name}#{attempt}"));
+                    st.fail_list_containers += st.list_outage_after_lost_start;
                     drop(st);
                     self.inner.exit(id, script.code_for(attempt), 0);
                     return ready(Err(err(
@@ -3575,6 +3585,12 @@ impl PodRuntime for FakeRuntime {
 
     fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
         let mut st = lock(&self.inner.state);
+        if let Some(n) = st.fail_removals.get_mut(id).filter(|n| **n > 0) {
+            *n -= 1;
+            RtInner::op(&mut st, format!("remove_failed {id}"));
+            drop(st);
+            return ready(Err(rt_err(format!("injected remove failure for {id}"))));
+        }
         if st.refuse_remove_running && st.containers.get(id).is_some_and(|c| c.info.is_running()) {
             RtInner::op(&mut st, format!("remove_refused {id}"));
             drop(st);

@@ -25,6 +25,7 @@ mod f340_r3;
 mod f340_r4;
 mod f340_r5;
 mod f340_r6;
+mod f340_r7;
 mod f340_wipe;
 mod kubelet_status;
 mod lifecycle;
