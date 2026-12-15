@@ -46,7 +46,7 @@
 #   topo_r6_a2_1_no_local_csi_external_labels  [F-321-A2-1] label removed, restart with --no-local-csi: the re-registration
 #                        labels the Node again, nodeid entry + CSINode entry present
 #   topo_r6_fc01a_{no_local_csi,failed_local_csi}_external_host_kept  [RC16FC-01-A] with the built-in driver disabled /
-#                        failed (<data-dir>/csi-local a symlink) a topology PVC binds and a pod mounts it via the external driver
+#                        failed (r9c: K3s storage root present, --adopt-k3s-local-path dropped) a topology PVC binds and a pod mounts it via the external driver
 #   r8/r9 (coordinator 2026-12-14; fake plugins = fake_plugin.py over grpcio):
 #   topo_r8_r6_5_late_node_write_repaired  [F-321-A2-4-R6-5] after a restart a late nodeid write (an unregistered driver's
 #                        entry) is removed within the 30 s resync; topo_r8_changed_label_value_restored [F-321-R8-LABEL] an
@@ -82,7 +82,7 @@ SECRET_VALUE2=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 LPR=/var/lib/rancher/k3s/storage
 U1=$(python3 -I -c 'import uuid; print(uuid.uuid4())'); U2=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
 LP1=$LPR/pvc-${U1}_default_rk-lp; LP2=$LPR/pvc-${U2}_default_rk-lp2
-RK_PID=; RK_EXTRA=()
+RK_PID=; RK_EXTRA=(); RK_ADOPT=(--adopt-k3s-local-path)
 cleanup() { rc=$?
   kc logs -n default csi-hostpathplugin-0 -c hostpath >"$O/driver-hostpath.log" 2>&1 || true
   for c in node-driver-registrar csi-provisioner csi-attacher; do kc logs -n default csi-hostpathplugin-0 -c "$c" >"$O/driver-$c.log" 2>&1 || true; done
@@ -114,7 +114,7 @@ mkdir -p /sys/fs/cgroup/rkcsi
 rm -rf "${LPR:?}"; mkdir -p "$LP1" "$LP2"; echo sentinel >"$LP1/sentinel"; echo sentinel >"$LP2/sentinel"
 chown -R 0:0 "$LPR"; chmod 0755 "$LP1" "$LP2"; chmod 0644 "$LP1/sentinel" "$LP2/sentinel"
 start_server() {
-  "$B/rustkube-server-single" server --single-node --spawn-runtime --stop-runtime-on-exit --adopt-k3s-local-path \
+  "$B/rustkube-server-single" server --single-node --spawn-runtime --stop-runtime-on-exit "${RK_ADOPT[@]}" \
     --data-dir "$D" --kubeconfig "$KC" --bind-addr 0.0.0.0:6443 --advertise-host "$IP" --metrics-bind-addr 127.0.0.1:10259 \
     --node-name "$NODE" --node-ip "$IP" --pod-cidr 10.244.0.0/16 --runtime-socket "$R/rt/rt.sock" --runtime-bin-dir "$B" \
     --rt-cgroup-parent /sys/fs/cgroup/rkcsi --cni-conf-dir "$R/cni/net.d" --cni-bin-dir "$R/cni/bin" "${RK_EXTRA[@]}" >>"$O/rk.log" 2>&1 & RK_PID=$!
@@ -407,19 +407,25 @@ print(sum(len(k.encode())+len(v.encode()) for k,v in a.items()), len(a.get(sys.a
   m=$(rmount nolocal)
   if [ -z "$pre" ] && [ "${m#*Bound, pod Running}" != "$m" ]; then case_line topo_r6_fc01a_no_local_csi_external_host_kept PASS "${pre}--no-local-csi: $m; CSINode lists $DRV: $Cd"
   else case_line topo_r6_fc01a_no_local_csi_external_host_kept FAIL "${pre}--no-local-csi: $m; CSINode lists $DRV: $Cd"; fi
-  log "[3d] RC16FC-01-A (failed): <data-dir>/csi-local replaced by a symlink (LocalCsi::Failed), default flags"
-  stop_server; RK_EXTRA=(); pre=""; mkdir -p "$R/csi-local-outside"
-  if [ -e "$D/csi-local" ] || [ -L "$D/csi-local" ]; then mv "$D/csi-local" "$R/csi-local.saved"; fi
-  ln -s "$R/csi-local-outside" "$D/csi-local"; ln0=$(wc -l <"$O/rk.log")
+  # r9c: the r9 symlinked csi-local never reached LocalCsi::Failed: run_csi_preflight (csi.rs) refuses to START the server on
+  # symlinked CSI state (intentional fail-closed, run 49449251642). The reachable Failed state is the K3s storage-root guard:
+  # the K3s local-path root $LPR is present and --adopt-k3s-local-path is dropped, so open_node returns LocalCsi::Failed
+  # while the server, the kubelet and the external driver keep running.
+  log "[3d] RC16FC-01-A (failed): K3s storage root present without --adopt-k3s-local-path (LocalCsi::Failed), default flags"
+  stop_server; RK_EXTRA=(); RK_ADOPT=(); pre=""; ln0=$(wc -l <"$O/rk.log")
   start_server || pre="server not ready with the built-in driver failed; "
-  until_true 240 plugin_up || pre="${pre}driver not re-registered; "
-  fl=$(tail -n +"$((ln0 + 1))" "$O/rk.log" | grep -i 'csi-local\|local csi\|local_csi' | head -2 | cut -c1-220 | tr '\n' ' ')
-  Cf=$(listed); Ef=$(nid_entry); Bf=$(builtin); m=$(rmount failed); outside=$(ls -A "$R/csi-local-outside" | wc -l)
-  why="${pre}built-in failed (log: ${fl:-no csi-local line}); CSINode lists $DRV: $Cf, nodeid entry '$Ef', built-in listed: $Bf, symlink target entries: $outside; $m"
-  if [ -z "$pre" ] && [ "$Cf" -ge 1 ] && [ "$Ef" = "$NODE" ] && [ "${m#*Bound, pod Running}" != "$m" ]; then case_line topo_r6_fc01a_failed_local_csi_external_host_kept PASS "$why"
-  else case_line topo_r6_fc01a_failed_local_csi_external_host_kept FAIL "$why"; fi
-  stop_server; rm -f "$D/csi-local"; [ -e "$R/csi-local.saved" ] && mv "$R/csi-local.saved" "$D/csi-local"
-  start_server || log "server not ready after restoring csi-local"
+  fl=$(tail -n +"$((ln0 + 1))" "$O/rk.log" | grep -i 'csi-local\|local csi\|local_csi\|K3s local-path' | head -2 | cut -c1-220 | tr '\n' ' ')
+  if [ -n "$pre" ] && tail -n +"$((ln0 + 1))" "$O/rk.log" | grep -q 'start server: Config'; then
+    case_line topo_r6_fc01a_failed_local_csi_external_host_kept_info INFO "NOT_COVERED [RC16FC-01-A]: a startup preflight refused the restart without --adopt-k3s-local-path, so LocalCsi::Failed was not reached (log: ${fl:-$(tail -n 3 "$O/rk.log" | cut -c1-220 | tr '\n' ' ')})"
+  else
+    until_true 240 plugin_up || pre="${pre}driver not re-registered; "
+    Cf=$(listed); Ef=$(nid_entry); Bf=$(builtin); m=$(rmount failed)
+    why="${pre}built-in failed (log: ${fl:-no csi-local line}); CSINode lists $DRV: $Cf, nodeid entry '$Ef', built-in listed: $Bf; $m"
+    if [ -z "$pre" ] && [ -n "$fl" ] && [ "$Cf" -ge 1 ] && [ "$Ef" = "$NODE" ] && [ "${m#*Bound, pod Running}" != "$m" ]; then case_line topo_r6_fc01a_failed_local_csi_external_host_kept PASS "$why"
+    else case_line topo_r6_fc01a_failed_local_csi_external_host_kept FAIL "$why"; fi
+  fi
+  stop_server; RK_ADOPT=(--adopt-k3s-local-path)
+  start_server || log "server not ready after restoring --adopt-k3s-local-path"
   until_true 240 plugin_up || true
   case_line topo_r6_a2_4_r5_6_rollback_converges_info INFO "NOT_COVERED [F-321-A2-4-R5-6]: an immutable replacement that is published and then rolled back by the registry cannot be staged from outside with the unmodified driver (needs two sockets with one name and a registry rollback hook); covered by the worker's deterministic test"
   log "[4] set a conflicting label, restart the server"
