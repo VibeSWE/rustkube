@@ -2135,6 +2135,7 @@ where
         let Some(st) = &self.aggregation else {
             return Ok(());
         };
+        use rk_client_api::publication::{Operation, Writer, publish as with_publication};
         let data = st.cfg.authentication_data();
         let id = controller_identity();
         let w = WriteOpts::new(&id, false);
@@ -2162,9 +2163,14 @@ where
                     EXTENSION_AUTH_CONFIGMAP.clone_into(&mut cm.metadata.name);
                     EXTENSION_AUTH_NAMESPACE.clone_into(&mut cm.metadata.namespace);
                     cm.data = Some(data.clone());
-                    Box::pin(self.create::<ConfigMap>(EXTENSION_AUTH_NAMESPACE, cm, &w))
-                        .await
-                        .map(drop)
+                    Box::pin(with_publication(
+                        Writer::ExtensionTrust,
+                        Operation::Create,
+                        &cm,
+                        self.create::<ConfigMap>(EXTENSION_AUTH_NAMESPACE, cm.clone(), &w),
+                    ))
+                    .await
+                    .map(drop)
                 }
                 Some(mut cm) => {
                     let next = merged_authentication_data(cm.data.as_ref(), data.clone());
@@ -2172,12 +2178,17 @@ where
                         return Ok(());
                     }
                     cm.data = Some(next);
-                    Box::pin(self.update::<ConfigMap>(
-                        EXTENSION_AUTH_NAMESPACE,
-                        EXTENSION_AUTH_CONFIGMAP,
-                        cm,
-                        UpdateMode::Main,
-                        &w,
+                    Box::pin(with_publication(
+                        Writer::ExtensionTrust,
+                        Operation::Update,
+                        &cm,
+                        self.update::<ConfigMap>(
+                            EXTENSION_AUTH_NAMESPACE,
+                            EXTENSION_AUTH_CONFIGMAP,
+                            cm.clone(),
+                            UpdateMode::Main,
+                            &w,
+                        ),
                     ))
                     .await
                     .map(drop)

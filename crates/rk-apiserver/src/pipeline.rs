@@ -57,6 +57,216 @@ use crate::registry::ResourceId;
 use crate::selector::Selectors;
 use crate::ssa::Tracking;
 
+/// Private ConfigMap publication records used during reverse migration.
+/// Records contain only domain-separated digests. Neither API object shape
+/// nor user-controlled metadata is evidence that a publisher actually ran.
+pub mod publication {
+    use super::{ApiError, ApiKind, ApiResult, qr};
+    use crate::aggregation::EXTENSION_AUTH_MANAGED_KEYS;
+    use bytes::Bytes;
+    use ring::digest::{Context, SHA256};
+    use rk_api_core::ConfigMap;
+    use rk_client_api::publication::{Operation, Writer, capture};
+    use rk_store_api::{BatchOp, ExpectRev, KvStore};
+    use std::any::Any;
+    use std::sync::Arc;
+
+    /// Internal key prefix. Never served as an API resource.
+    pub const PREFIX: &str = "/registry/rustkube.internal/configmap-publication/";
+    const FORMAT: &[u8] = b"rk-cm-v1/";
+    const AMBIGUOUS: &[u8] = b"rk-cm-v1/ambiguous";
+
+    /// Key for the one record belonging to this namespaced ConfigMap.
+    #[must_use]
+    pub fn key(cm: &ConfigMap) -> String {
+        format!("{PREFIX}{}/{}", cm.metadata.namespace, cm.metadata.name)
+    }
+
+    fn writer(cm: &ConfigMap) -> Option<Writer> {
+        match (cm.metadata.namespace.as_str(), cm.metadata.name.as_str()) {
+            ("kube-system", "rustkube-node-config") => Some(Writer::NodeSettings),
+            ("kube-system", "extension-apiserver-authentication") => Some(Writer::ExtensionTrust),
+            (_, "kube-root-ca.crt") => Some(Writer::NamespaceCa),
+            _ => None,
+        }
+    }
+
+    fn part(ctx: &mut Context, value: &[u8]) {
+        ctx.update(&u64::try_from(value.len()).unwrap_or(u64::MAX).to_be_bytes());
+        ctx.update(value);
+    }
+
+    // BTreeMap iteration supplies a deterministic order. Length framing and
+    // section counts distinguish missing values from empty strings/bytes.
+    fn digest(w: Writer, cm: &ConfigMap, uid: &str) -> [u8; 32] {
+        let mut ctx = Context::new(&SHA256);
+        ctx.update(FORMAT);
+        part(&mut ctx, cm.metadata.namespace.as_bytes());
+        part(&mut ctx, cm.metadata.name.as_bytes());
+        part(&mut ctx, uid.as_bytes());
+        let data = cm.data.as_ref();
+        match w {
+            Writer::ExtensionTrust => {
+                for k in EXTENSION_AUTH_MANAGED_KEYS {
+                    if let Some(value) = data.and_then(|d| d.get(k)) {
+                        part(&mut ctx, k.as_bytes());
+                        part(&mut ctx, value.as_bytes());
+                    }
+                }
+            }
+            Writer::NodeSettings | Writer::NamespaceCa => {
+                let label = if w == Writer::NodeSettings {
+                    cm.metadata
+                        .labels
+                        .as_ref()
+                        .and_then(|m| m.get("rustkube.io/addon"))
+                } else {
+                    cm.metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|m| m.get("kubernetes.io/description"))
+                };
+                ctx.update(&[u8::from(label.is_some())]);
+                if let Some(value) = label {
+                    part(&mut ctx, value.as_bytes());
+                }
+                ctx.update(
+                    &u64::try_from(data.map_or(0, std::collections::BTreeMap::len))
+                        .unwrap_or(u64::MAX)
+                        .to_be_bytes(),
+                );
+                for (k, v) in cm.data.iter().flatten() {
+                    part(&mut ctx, k.as_bytes());
+                    part(&mut ctx, v.as_bytes());
+                }
+                if w == Writer::NodeSettings {
+                    for (k, v) in cm.binary_data.iter().flatten() {
+                        part(&mut ctx, k.as_bytes());
+                        part(&mut ctx, v.as_deref().unwrap_or_default());
+                    }
+                }
+            }
+        }
+        let mut result = [0u8; 32];
+        result.copy_from_slice(ctx.finish().as_ref());
+        result
+    }
+
+    /// Construct the versioned record from a successful publication's two
+    /// images. The first predecessor stays fixed across subsequent repairs.
+    /// Never promote an unexplained intermediate edit into publisher history.
+    #[must_use]
+    pub fn record(old: Option<&ConfigMap>, new: &ConfigMap, prior: Option<&[u8]>) -> Vec<u8> {
+        let Some(w) = writer(new) else {
+            return AMBIGUOUS.to_vec();
+        };
+        let origin = old.map_or([0; 32], |cm| digest(w, cm, &cm.metadata.uid));
+        let mut first: &[u8] = &origin;
+        if let (Some(before), Some(previous)) = (old, prior) {
+            let Some((start, end)) = previous
+                .strip_prefix(FORMAT)
+                .and_then(|v| v.split_at_checked(32))
+            else {
+                return AMBIGUOUS.to_vec();
+            };
+            if end != origin || before.metadata.uid != new.metadata.uid {
+                return AMBIGUOUS.to_vec();
+            }
+            first = start;
+        }
+        [FORMAT, first, &digest(w, new, &new.metadata.uid)].concat()
+    }
+
+    /// Verify the actual published fields for this UID and the exact
+    /// predecessor that rollback intends to restore (or proven creation).
+    #[must_use]
+    pub fn proves(old: Option<&ConfigMap>, live: &ConfigMap, receipt: &[u8]) -> bool {
+        !live.metadata.uid.is_empty()
+            && writer(live).is_some()
+            && receipt == record(old, live, None)
+    }
+
+    /// Captured once per storage attempt, before any asynchronous handoff.
+    /// Update intent is bound to the observed UID and exact resourceVersion.
+    pub(super) struct Write<'a> {
+        old: Option<&'a ConfigMap>,
+        live: &'a ConfigMap,
+        intent: Option<(Writer, Arc<ConfigMap>)>,
+        writer: Writer,
+    }
+
+    impl<'a> Write<'a> {
+        pub(super) fn capture<K: ApiKind>(old: Option<&'a K>, obj: &'a K) -> Option<Self> {
+            let live = (obj as &dyn Any).downcast_ref::<ConfigMap>()?;
+            let writer = writer(live)?;
+            let old = old.and_then(|v| (v as &dyn Any).downcast_ref::<ConfigMap>());
+            let op = if old.is_none() {
+                Operation::Create
+            } else {
+                Operation::Update
+            };
+            let intent = capture::<ConfigMap>(op).filter(|(w, cm)| {
+                *w == writer
+                    && cm.metadata.name == live.metadata.name
+                    && cm.metadata.namespace == live.metadata.namespace
+            });
+            Some(Self {
+                old,
+                live,
+                intent,
+                writer,
+            })
+        }
+
+        pub(super) async fn side_op<S: KvStore>(self, store: &S) -> ApiResult<Option<BatchOp>> {
+            let Self {
+                old,
+                live,
+                intent,
+                writer: w,
+            } = self;
+            let uid = &live.metadata.uid;
+            let after = digest(w, live, uid);
+            if let Some((_, want)) = &intent {
+                let predecessor = old.is_none_or(|cm| {
+                    !cm.metadata.resource_version.is_empty()
+                        && cm.metadata.uid == *uid
+                        && want.metadata.uid == *uid
+                        && want.metadata.resource_version == cm.metadata.resource_version
+                });
+                if uid.is_empty() || !predecessor || after != digest(w, want, uid) {
+                    return Err(ApiError::internal(
+                        "ConfigMap publication changed during admission",
+                    ));
+                }
+            }
+            if old.is_some_and(|cm| digest(w, cm, &cm.metadata.uid) == after) {
+                return Ok(None);
+            }
+            let path = key(live);
+            let (previous, _) = store
+                .get(path.as_bytes(), None)
+                .await
+                .map_err(|e| ApiError::store(qr::<ConfigMap>(), &live.metadata.name, &e))?;
+            let expect = previous
+                .as_ref()
+                .map_or(ExpectRev::Absent, |e| ExpectRev::Exact(e.mod_rev));
+            let bytes = if intent.is_some() {
+                record(old, live, previous.as_ref().map(|v| v.value.as_ref()))
+            } else if previous.is_some() {
+                // A managed-field edit invalidates the chain even if another
+                // edit restores the exact same bytes before export.
+                AMBIGUOUS.to_vec()
+            } else {
+                return Ok(None);
+            };
+            Ok(Some(
+                BatchOp::put(Bytes::from(path), bytes).with_expect(expect),
+            ))
+        }
+    }
+}
+
 /// Upper bound of objects counted for `remainingItemCount`; a longer tail
 /// omits the field instead of issuing an unbounded read.
 pub const REMAINING_COUNT_BUDGET: usize = 4096;
@@ -2184,6 +2394,11 @@ impl<S: KvStore> ApiPipeline<S> {
         let value = encode_stored(obj)?;
         let expect = ExpectRev::Absent;
         let mut side = plan.ops.clone();
+        if let Some(write) = publication::Write::capture(None, obj) {
+            if let Some(op) = Box::pin(write.side_op(self.store())).await? {
+                side.push(op);
+            }
+        }
         // Caller-scoped compare-only fence (see `CreatePreconditions`).
         let fence = scoped_create_checks(&key);
         let fenced = fence.as_ref().is_some_and(|c| !c.is_empty());
@@ -3397,16 +3612,25 @@ impl<S: KvStore> ApiPipeline<S> {
             out.stamp_type_meta();
             return Ok(Commit::Done(out));
         }
+        let mut augmented;
+        let mut ops = plan.ops.as_slice();
+        if let Some(write) = publication::Write::capture(Some(old), new) {
+            if let Some(op) = Box::pin(write.side_op(self.store())).await? {
+                augmented = plan.ops.clone();
+                augmented.push(op);
+                ops = &augmented;
+            }
+        }
         let rev = if migrating {
             // Atomically write to the unified primary key and delete the
             // pre-upgrade legacy key in one conditional batch.
-            let mut side = Vec::with_capacity(plan.ops.len() + 1);
+            let mut side = Vec::with_capacity(ops.len() + 1);
             side.push(BatchOp {
                 key: Bytes::copy_from_slice(entry_key.as_bytes()),
                 op: WriteOp::Delete,
                 expect,
             });
-            side.extend_from_slice(&plan.ops);
+            side.extend_from_slice(ops);
             match self
                 .write_with::<K>(name, key, ExpectRev::Absent, self.put_op::<K>(value), &side)
                 .await?
@@ -3416,7 +3640,7 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         } else {
             let Some(rev) = self
-                .write_with::<K>(name, key, expect, self.put_op::<K>(value), &plan.ops)
+                .write_with::<K>(name, key, expect, self.put_op::<K>(value), ops)
                 .await?
             else {
                 return self.diagnose::<K>(name, key, expect, new, plan).await;
@@ -6387,5 +6611,116 @@ mod tests {
             after.mod_rev, rev_before,
             "rejected /scale update must not mutate storage"
         );
+    }
+
+    #[tokio::test]
+    async fn publication_commits_only_with_the_exact_writer_and_predecessor() {
+        use rk_api_core::Namespace;
+        use rk_client_api::publication::{Operation, Writer, publish};
+        let p = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new());
+        let admin = Identity::new("admin").with_group("system:masters");
+        let w = WriteOpts::new(&admin, false);
+        let namespace = "test-window";
+        let mut ns = Namespace::default();
+        namespace.clone_into(&mut ns.metadata.name);
+        Box::pin(p.create("", ns, &w)).await.unwrap();
+        let mut cm = ConfigMap::default();
+        namespace.clone_into(&mut cm.metadata.namespace);
+        "kube-root-ca.crt".clone_into(&mut cm.metadata.name);
+        cm.data = Some([("ca.crt".to_owned(), "published".to_owned())].into());
+        let path = publication::key(&cm);
+        let receipt = || async { p.store().get(path.as_bytes(), None).await.unwrap().0 };
+        let writer = Writer::NamespaceCa;
+        let dry = WriteOpts::new(&admin, true);
+        let create = |obj, opts| {
+            Box::pin(publish(
+                writer,
+                Operation::Create,
+                &cm,
+                p.create(namespace, obj, opts),
+            ))
+        };
+        create(cm.clone(), &dry).await.unwrap();
+        assert!(receipt().await.is_none());
+        let mut different = cm.clone();
+        different.data = None;
+        assert!(create(different, &w).await.is_err());
+        assert!(receipt().await.is_none());
+        let original = create(cm.clone(), &w).await.unwrap();
+        let first = receipt().await.unwrap();
+        assert_eq!(
+            first.mod_rev,
+            parse_rv(&original.metadata.resource_version)
+                .unwrap()
+                .unwrap()
+        );
+        assert!(publication::proves(None, &original, &first.value));
+        assert!(create(cm.clone(), &w).await.is_err());
+        let mut independent = original.clone();
+        independent.metadata.labels =
+            Some([("example.org/team".to_owned(), "test".to_owned())].into());
+        let (mut current, _) = Box::pin(p.update(
+            namespace,
+            &cm.metadata.name,
+            independent,
+            UpdateMode::Main,
+            &w,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(receipt().await.unwrap(), first);
+        assert!(publication::proves(None, &current, &first.value));
+        let mut stale = original.clone();
+        stale.data = None;
+        assert!(
+            Box::pin(publish(
+                writer,
+                Operation::Update,
+                &stale,
+                p.update(
+                    namespace,
+                    &cm.metadata.name,
+                    stale.clone(),
+                    UpdateMode::Main,
+                    &w
+                )
+            ))
+            .await
+            .is_err()
+        );
+        assert_eq!(receipt().await.unwrap(), first);
+        current.data = Some([("ca.crt".to_owned(), "operator".to_owned())].into());
+        let (mut corrected, _) =
+            Box::pin(p.update(namespace, &cm.metadata.name, current, UpdateMode::Main, &w))
+                .await
+                .unwrap();
+        assert!(!publication::proves(
+            None,
+            &corrected,
+            &receipt().await.unwrap().value
+        ));
+        corrected.data.clone_from(&original.data);
+        let (repaired, _) = Box::pin(publish(
+            writer,
+            Operation::Update,
+            &corrected,
+            p.update(
+                namespace,
+                &cm.metadata.name,
+                corrected.clone(),
+                UpdateMode::Main,
+                &w,
+            ),
+        ))
+        .await
+        .unwrap();
+        assert!(!publication::proves(
+            None,
+            &repaired,
+            &receipt().await.unwrap().value
+        ));
+        let mut replacement = original;
+        replacement.metadata.uid = "changed".to_owned();
+        assert!(!publication::proves(None, &replacement, &first.value));
     }
 }
