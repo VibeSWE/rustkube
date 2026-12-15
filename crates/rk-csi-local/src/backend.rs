@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use rk_csi_node::csi::{
     NodeExpandVolumeRequest, NodePublishVolumeRequest, NodeStageVolumeRequest,
@@ -40,6 +41,13 @@ impl VolumeBackend for LocalDriver {
         Ok(NodeCapabilities::from_response(
             &self.node_get_capabilities(),
         ))
+    }
+
+    fn publication_link(&self, driver: &str, volume_id: &str, target: &Path) -> Option<PathBuf> {
+        if driver != self.name() {
+            return None;
+        }
+        self.symlink_publication_source(volume_id, target)
     }
 
     async fn node_stage_volume(
@@ -137,6 +145,16 @@ impl<B: VolumeBackend> VolumeBackend for HybridBackend<B> {
             self.local.node_capabilities(driver).await
         } else {
             self.fallback.node_capabilities(driver).await
+        }
+    }
+
+    /// The built-in driver answers from its own publication record; every
+    /// other driver from the fallback (none publishes by symlink today).
+    fn publication_link(&self, driver: &str, volume_id: &str, target: &Path) -> Option<PathBuf> {
+        if self.is_local(driver) {
+            VolumeBackend::publication_link(&self.local, driver, volume_id, target)
+        } else {
+            self.fallback.publication_link(driver, volume_id, target)
         }
     }
 
