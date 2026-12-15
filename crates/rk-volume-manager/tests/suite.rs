@@ -8165,3 +8165,52 @@ async fn r12_07_a_second_replacement_is_still_foreign() {
 async fn r12_07_teardown_intent_cannot_bless_a_replacement_on_restart() {
     conflicting_stage(false, true).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_11_an_unreadable_pending_record_preserves_the_owed_walk() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let gid = std::fs::metadata(tmp.path()).unwrap().gid();
+    let mounts = FakeMounts::default();
+    let d = owning_driver("own.csi", &mounts);
+    let backend = in_process(&[&d]);
+    let a = uid("a");
+    let mgr1 = manager(&root, backend.clone(), &mounts);
+    mgr1.add_pod(&local_policy_pod_of("a", "h-int", gid))
+        .unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let ta = mgr1.paths().csi_publish_target(&a, "pv-h-int");
+    drop(mgr1);
+
+    // The crash: the bind is live, the walk owed (not started, or only
+    // part done: `child` owned, `private` not yet).
+    interrupt_publication(ta.parent().unwrap());
+    let private = ta.join("private");
+    std::fs::write(&private, b"x").unwrap();
+    set_mode(&private, 0o600);
+    set_mode(&ta.join("child"), 0o600);
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    mgr2.reconstruct().await.unwrap();
+    let file = ta.parent().unwrap().join("vol_data.json");
+    let saved = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"{malformed").unwrap();
+    mgr2.add_pod(&local_policy_pod_of("a", "h-int", gid))
+        .unwrap();
+    assert!(
+        mgr2.wait_for_pod_volumes_mounted(&a, Duration::from_millis(1250))
+            .await
+            .is_err(),
+        "handed off despite unreadable pending ownership"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"{malformed");
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 1);
+    std::fs::write(&file, saved).unwrap();
+    mgr2.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    assert_eq!(
+        (mode_of(&ta.join("child")), mode_of(&private)),
+        (0o660, 0o660),
+        "the owed walk was skipped (its own pending bind counted as sharing)"
+    );
+}

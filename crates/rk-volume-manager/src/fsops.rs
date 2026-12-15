@@ -266,19 +266,14 @@ pub(crate) fn prepare_publish(
     );
     ensure_dir(root, &rel)?;
     let dir = paths.root().join(rel);
-    let before = match VolData::load_classified(&dir) {
-        // rc17 audit2 r10 (D)/(E): a journal of another pod or volume, or a
-        // foreign one, is never overwritten (held).
-        Ok(Ok(Some(j))) if !j.is_current() => {
-            return Err(crate::journal::foreign_record(&dir, j.format));
-        }
-        Ok(Ok(Some(j))) => {
+    // RC16FC-05-R10-11. A failed read cannot prove an earlier
+    // completion. Preserve a pending journal and its ownership debt.
+    let before = match VolData::load(&dir)? {
+        Some(j) => {
             check_record_identity(&dir, &j, &journal)?;
             j.completed_once()
         }
-        Ok(Ok(None)) => target_live,
-        // Unreadable or corrupt: the conservative answer (completed).
-        Ok(Err(_)) | Err(_) => true,
+        None => target_live,
     };
     if before {
         journal.ever_completed = true;
