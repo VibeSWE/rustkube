@@ -740,9 +740,11 @@ fn etcd_snapshot_imports_crds_first_with_exact_revisions_and_server_layout() {
     assert_eq!(head, rv(16));
     assert_eq!(store.compacted_rev(), rv(COMPACTED));
     // 11 imported keys plus the RC16FA-05 secrets-encryption marker
-    // (plaintext: no --kms-* flags), written at the head revision.
-    assert_eq!(m.len(), 12, "{:?}", m.keys().collect::<Vec<_>>());
+    // (plaintext: no --kms-* flags) and the ROLLBACK-RBAC-RESIDUE import
+    // baseline marker, written at the head revision.
+    assert_eq!(m.len(), 13, "{:?}", m.keys().collect::<Vec<_>>());
     assert!(m.contains_key("/registry/rustkube.internal/secrets-encryption"));
+    assert!(m.contains_key("/registry/rustkube.internal/import-baseline-complete"));
 
     // CR re-keyed under the isolated root; JSON bytes, revisions and version kept.
     let w1 = &m["/registry/crds/example.com/widgets/demo/w1"];
@@ -827,7 +829,11 @@ fn reimport_is_refused_with_or_without_force_alone() {
     refused(&["--force"]);
     assert!(!dd.join("rk-import.pending").exists());
     let (head, m) = entries(&open_imported(&dd));
-    assert_eq!((head, m.len()), (rv(16), 12), "11 keys + encryption marker");
+    assert_eq!(
+        (head, m.len()),
+        (rv(16), 13),
+        "11 keys + encryption and baseline markers"
+    );
 
     let (code, again, _) = import(&[s(&snap), "--data-dir", s(&root.join("fresh"))]);
     assert_eq!(code, 0, "{again}");
@@ -1283,7 +1289,7 @@ fn compacted_snapshot_never_moves_the_head_backwards() {
         let (head, m) = entries(&store);
         assert_eq!(head, rv(want));
         assert_eq!(store.compacted_rev(), rv(want));
-        assert_eq!(m.len(), 12, "11 keys + encryption marker");
+        assert_eq!(m.len(), 13, "11 keys + encryption and baseline markers");
         store.shutdown();
     }
 }
