@@ -288,18 +288,6 @@ pub fn success_message(size: &Quantity, quota_enforced: bool) -> String {
 }
 
 impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
-    async fn get_claim(&self, ns: &str, name: &str) -> Result<PersistentVolumeClaim, ClientError> {
-        self.client
-            .get_typed::<Kube<PersistentVolumeClaim>>(
-                &self.ctx,
-                NamespaceScope::namespaced(ns.to_owned()),
-                name,
-                &GetOptions::default(),
-            )
-            .await
-            .map(|k| k.0)
-    }
-
     async fn write_claim_status(
         &self,
         pvc: PersistentVolumeClaim,

@@ -197,8 +197,9 @@ pub enum NodeExpansion {
 /// overwrite another pod's, while the single global stage of the
 /// `(driver, volume_handle)` uses the latest spec.
 ///
-/// `Debug` never prints the values of `stage_secrets` / `publish_secrets`
-/// (only their keys), so a spec can be formatted into errors or logs.
+/// `Debug` never prints `stage_secrets` / `publish_secrets` (only their
+/// lengths) nor projected tokens, so a spec can be formatted into
+/// errors or logs.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct CsiVolumeSpec {
     /// Driver name.
@@ -217,8 +218,13 @@ pub struct CsiVolumeSpec {
     pub block: bool,
     /// CSI access mode.
     pub access_mode: Option<AccessModeKind>,
-    /// `volumeAttributes`.
+    /// `volumeAttributes` (PV-level attributes passed to both `NodeStageVolume`
+    /// and `NodePublishVolume`).
     pub volume_attributes: BTreeMap<String, String>,
+    /// Per-pod `NodePublishVolume`-only context overrides (`podInfoOnMount`,
+    /// `csi.storage.k8s.io/ephemeral`, `csi.storage.k8s.io/serviceAccount.tokens`).
+    /// Never forwarded to global `NodeStageVolume`.
+    pub publish_attributes: BTreeMap<String, String>,
     /// `VolumeAttachment.status.attachmentMetadata`.
     pub publish_context: BTreeMap<String, String>,
     /// Resolved `nodeStageSecretRef`.
@@ -236,11 +242,16 @@ pub struct CsiVolumeSpec {
     /// (not known): [`Self::access_mode`] decides.
     pub pv_access_modes_rwo: Option<bool>,
     /// `CSIDriver.spec.requiresRepublish`: a live publication is published
-    /// again (idempotent `NodePublishVolume` with the current secrets and
-    /// publish context) whenever the kubelet re-processes its pod
-    /// (upstream `csiPlugin.RequiresRemount` + `MarkRemountRequired`),
-    /// while it keeps counting as mounted.
+    /// again (idempotent `NodePublishVolume` with the current secrets,
+    /// publish attributes and publish context) whenever the kubelet
+    /// re-processes its pod (upstream `csiPlugin.RequiresRemount` +
+    /// `MarkRemountRequired`), on each refresh generation, or whenever the
+    /// desired publish spec changes, while it keeps counting as mounted.
     pub requires_republish: bool,
+    /// Monotonic refresh generation for `requiresRepublish` drivers so periodic
+    /// refreshes trigger exactly one `NodePublishVolume` even when attributes
+    /// and tokens are unchanged.
+    pub republish_generation: u64,
     /// Whether the volume is attachable (`CSIDriver.spec.attachRequired`
     /// is not `false`), as the backend resolved it right before a stage
     /// (`None`: not known). An attachable volume is staged only once a
@@ -249,15 +260,20 @@ pub struct CsiVolumeSpec {
     pub attachable: Option<bool>,
 }
 
-/// Secret keys only: CSI node secrets are credentials and their values
-/// never reach a `Debug` rendering.
-struct SecretKeys<'a>(&'a BTreeMap<String, String>);
+/// Attributes with the projected service account tokens redacted.
+struct RedactedAttrs<'a>(&'a BTreeMap<String, String>);
 
-impl fmt::Debug for SecretKeys<'_> {
+impl fmt::Debug for RedactedAttrs<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map()
-            .entries(self.0.keys().map(|k| (k, "<redacted>")))
-            .finish()
+        let mut m = f.debug_map();
+        for (k, v) in self.0 {
+            if k == "csi.storage.k8s.io/serviceAccount.tokens" {
+                m.entry(k, &"[REDACTED]");
+            } else {
+                m.entry(k, v);
+            }
+        }
+        m.finish()
     }
 }
 
@@ -272,14 +288,19 @@ impl fmt::Debug for CsiVolumeSpec {
             .field("mount_flags", &self.mount_flags)
             .field("block", &self.block)
             .field("access_mode", &self.access_mode)
-            .field("volume_attributes", &self.volume_attributes)
+            .field("volume_attributes", &RedactedAttrs(&self.volume_attributes))
+            .field(
+                "publish_attributes",
+                &RedactedAttrs(&self.publish_attributes),
+            )
             .field("publish_context", &self.publish_context)
-            .field("stage_secrets", &SecretKeys(&self.stage_secrets))
-            .field("publish_secrets", &SecretKeys(&self.publish_secrets))
+            .field("stage_secrets_len", &self.stage_secrets.len())
+            .field("publish_secrets_len", &self.publish_secrets.len())
             .field("ephemeral", &self.ephemeral)
             .field("fs_group_policy", &self.fs_group_policy)
             .field("pv_access_modes_rwo", &self.pv_access_modes_rwo)
             .field("requires_republish", &self.requires_republish)
+            .field("republish_generation", &self.republish_generation)
             .field("attachable", &self.attachable)
             .finish()
     }
@@ -313,8 +334,8 @@ impl CsiVolumeSpec {
     /// is `csi-<sha256(podUID + volumeName)>` like upstream.
     #[must_use]
     pub fn from_inline(src: &CSIVolumeSource, pod: &PodUid, volume_name: &str) -> Self {
-        let mut attrs = src.volume_attributes.clone().unwrap_or_default();
-        attrs.insert("csi.storage.k8s.io/ephemeral".to_owned(), "true".to_owned());
+        let publish_attributes =
+            BTreeMap::from([("csi.storage.k8s.io/ephemeral".to_owned(), "true".to_owned())]);
         Self {
             driver: src.driver.clone(),
             volume_handle: format!(
@@ -325,7 +346,8 @@ impl CsiVolumeSpec {
             read_only: src.read_only.unwrap_or(false),
             fs_type: src.fs_type.clone().unwrap_or_default(),
             access_mode: Some(AccessModeKind::SingleNodeWriter),
-            volume_attributes: attrs,
+            volume_attributes: src.volume_attributes.clone().unwrap_or_default(),
+            publish_attributes,
             ephemeral: true,
             ..Self::default()
         }
@@ -418,9 +440,12 @@ pub enum VolumeSpec {
     DownwardApi(PayloadSpec),
     /// `projected`.
     Projected(PayloadSpec),
-    /// CSI (PVC-bound or inline).
-    Csi(CsiVolumeSpec),
+    /// CSI (PVC-bound or inline). Boxed so `VolumeSpec` stays small (`<= 64 B`)
+    /// for every built-in volume variant.
+    Csi(Box<CsiVolumeSpec>),
 }
+
+const _: () = assert!(core::mem::size_of::<VolumeSpec>() <= 64);
 
 impl VolumeSpec {
     /// Plugin.
@@ -463,11 +488,7 @@ impl VolumeSpec {
     #[must_use]
     pub fn dir_name<'a>(&'a self, alias: &'a str) -> &'a str {
         match self {
-            Self::Csi(CsiVolumeSpec {
-                ephemeral: false,
-                pv_name: Some(pv),
-                ..
-            }) => pv,
+            Self::Csi(c) if !c.ephemeral => c.pv_name.as_deref().unwrap_or(alias),
             _ => alias,
         }
     }
@@ -621,9 +642,9 @@ pub fn classify_core_volume<'a>(pod: &PodUid, volume: &'a Volume) -> Result<Core
     }
     if let Some(c) = &src.csi {
         validate_component("CSI driver name", &c.driver)?;
-        return Ok(CoreVolume::Ready(Box::new(VolumeSpec::Csi(
+        return Ok(CoreVolume::Ready(Box::new(VolumeSpec::Csi(Box::new(
             CsiVolumeSpec::from_inline(c, pod, &volume.name),
-        ))));
+        )))));
     }
     if let Some(p) = &src.persistent_volume_claim {
         return Ok(CoreVolume::PersistentVolumeClaim {
@@ -684,11 +705,11 @@ mod tests {
     #[test]
     fn unique_names_and_dirs() {
         let pod = PodUid::new("p1").unwrap();
-        let csi = VolumeSpec::Csi(CsiVolumeSpec {
+        let csi = VolumeSpec::Csi(Box::new(CsiVolumeSpec {
             driver: "d".into(),
             volume_handle: "h".into(),
             ..CsiVolumeSpec::default()
-        });
+        }));
         assert_eq!(csi.unique_name(&pod, "x").as_str(), "kubernetes.io/csi/d^h");
         let ed = VolumeSpec::EmptyDir {
             medium: EmptyDirMedium::Disk,
@@ -714,19 +735,21 @@ mod tests {
         assert!(spec.ephemeral);
         assert!(spec.volume_handle.starts_with("csi-"));
         assert_eq!(
-            VolumeSpec::Csi(spec).unique_name(&pod, "v").as_str(),
+            VolumeSpec::Csi(Box::new(spec))
+                .unique_name(&pod, "v")
+                .as_str(),
             "kubernetes.io/csi/p1-v"
         );
     }
 
     #[test]
     fn dir_name_is_the_pv_name_for_pv_backed_csi() {
-        let pv = VolumeSpec::Csi(CsiVolumeSpec {
+        let pv = VolumeSpec::Csi(Box::new(CsiVolumeSpec {
             driver: "d".into(),
             volume_handle: "h".into(),
             pv_name: Some("pvc-123".into()),
             ..CsiVolumeSpec::default()
-        });
+        }));
         assert_eq!(pv.dir_name("app-data"), "pvc-123");
         let ed = VolumeSpec::EmptyDir {
             medium: EmptyDirMedium::Disk,

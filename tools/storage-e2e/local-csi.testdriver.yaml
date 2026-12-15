@@ -14,8 +14,8 @@
 #   block: false              capability_error refuses raw block volumes
 #   fsGroup: false            CSIDriver leaves fsGroupPolicy at the API default (ReadWriteOnceWithFSType)
 #                             and provisioned PVs carry no fsType, so fsGroup ownership never applies
-#   snapshotDataSource: false the provisioner refuses dataSource / dataSourceRef (the driver itself
-#   pvcDataSource: false      can snapshot and clone; nothing in the cluster drives it)
+#   snapshotDataSource: false the provisioner does not resolve VolumeSnapshot references
+#   pvcDataSource: true       same-namespace filesystem PVC clones on the source node (CLONE_VOLUME)
 #   capacity: false           CSIDriver storageCapacity: false (no CSIStorageCapacity objects)
 #   RWX, volumeLimits: false  node-local; max_volumes_per_node 0 (unlimited)
 #   no InlineVolumes          volumeLifecycleModes: [Persistent] only
@@ -45,7 +45,7 @@ DriverInfo:
     block: false
     fsGroup: false
     snapshotDataSource: false
-    pvcDataSource: false
+    pvcDataSource: true
     capacity: false
     RWX: false
     volumeLimits: false
