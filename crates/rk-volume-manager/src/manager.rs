@@ -581,8 +581,9 @@ enum Outcome {
     /// A stage verify (or a record restore) found the stage lost: recorded
     /// as a mount point, no longer one (or another root is there).
     StageLost,
-    /// A completed stage: whether it is a mount point, and its root.
-    Staged(bool, Option<Root>),
+    /// A completed stage: whether it is a mount point, its root, and whether
+    /// its committed global journal holds an established `rkPvUID`.
+    Staged(bool, Option<Root>, bool),
     /// A completed CSI publish and the root its target opens to.
     Published(Root),
 }
@@ -958,6 +959,11 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
     match op {
         Op::Capabilities { .. } | Op::Restore { .. } => {}
         Op::Stage { spec, verify, .. } => {
+            // rc17 audit2 r10 (D), RC16FC-05-R9-09: the requested verified
+            // PV is the stage's before anything is dispatched, an older
+            // known one kept; a failed or refused stage still tears down
+            // (or refuses to) as this PV's.
+            let holds_empty = st.holds.is_empty();
             let v = st
                 .asw
                 .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
@@ -966,17 +972,27 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
             if !*verify {
                 v.global = GlobalMountState::Staging;
             }
-            // rc17 audit2 r10 (D), RC16FC-05-R9-09: the requested verified
-            // PV is the stage's before anything is dispatched, an older
-            // known one kept; a failed or refused stage still tears down
-            // (or refuses to) as this PV's.
             let had_stage_pv = !v.stage_pv.is_empty();
-            if !had_stage_pv {
+            let spec_pv = spec.pv_name.as_deref().unwrap_or("");
+            let spec_uid = spec.pv_uid.as_deref().unwrap_or("");
+            let can_seed = v.foreign.is_none()
+                && !v.stage_uid_conflict
+                && !(v.reconstructed && v.stage_dispatched)
+                && (!v.reconstructed
+                    || check_absent_stage_publications_compat(
+                        holds_empty,
+                        v,
+                        Path::new(""),
+                        spec_pv,
+                        spec_uid,
+                    )
+                    .is_ok());
+            if can_seed && !had_stage_pv {
                 if let Some(pv) = spec.pv_name.as_ref().filter(|p| !p.is_empty()) {
                     v.stage_pv.clone_from(pv);
                 }
             }
-            if !v.reconstructed && !had_stage_pv && v.stage_pv_uid.is_empty() {
+            if can_seed && !had_stage_pv && v.stage_pv_uid.is_empty() {
                 if let Some(uid) = spec.pv_uid.as_ref().filter(|u| !u.is_empty()) {
                     v.stage_pv_uid.clone_from(uid);
                 }
@@ -1059,11 +1075,12 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
     if result.is_ok() && matches!(op, Op::Stage { .. } | Op::Unstage { .. }) {
         st.unstaging.remove(key);
     }
+    let holds_empty = st.holds.is_empty();
     complete_entry(st, key, op, result);
     let Some(v) = st.asw.volume_mut(key) else {
         return;
     };
-    complete_volume(v, op, result);
+    complete_volume(v, op, result, holds_empty);
     record_result(v, op, result);
 }
 
@@ -1097,41 +1114,49 @@ fn complete_entry(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Resu
     }
 }
 
-fn complete_stage_identity(v: &mut ActualVolume, spec: &CsiVolumeSpec) {
+fn complete_stage_identity(
+    v: &mut ActualVolume,
+    spec: &CsiVolumeSpec,
+    was_reconstructed_stage: bool,
+    uid_durable: bool,
+) {
     let had_named_stage = !v.stage_pv.is_empty();
-    if v.stage_pv.is_empty() && !v.reconstructed {
+    if v.stage_pv.is_empty() && !was_reconstructed_stage {
         if let Some(pv) = spec.pv_name.as_ref().filter(|p| !p.is_empty()) {
             v.stage_pv.clone_from(pv);
         }
     }
     if !v.stage_uid_conflict
         && !v.stage_pv.is_empty()
-        && (!v.reconstructed || had_named_stage)
+        && (!was_reconstructed_stage || had_named_stage)
         && spec.pv_name.as_deref() == Some(v.stage_pv.as_str())
     {
         if let Some(uid) = spec.pv_uid.as_ref().filter(|u| !u.is_empty()) {
             if v.stage_pv_uid.is_empty() {
                 v.stage_pv_uid.clone_from(uid);
-                v.stage_pv_uid_durable = true;
+                v.stage_pv_uid_durable = uid_durable;
             } else if v.stage_pv_uid == *uid {
-                v.stage_pv_uid_durable = true;
+                v.stage_pv_uid_durable = uid_durable;
             }
+        } else if !uid_durable {
+            v.stage_pv_uid_durable = false;
         }
     }
 }
 
 /// Applies an outcome to its volume's actual state.
-fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>) {
+fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>, holds_empty: bool) {
     match (op, result) {
         // Confirmed loss: re-staged as a first stage.
         (Op::Stage { verify: true, .. }, Ok(Outcome::StageLost)) => demote_stage(v),
         (Op::Stage { verify, spec, .. }, Ok(outcome)) => {
+            let was_reconstructed_stage = v.reconstructed && v.stage_dispatched;
             v.global = GlobalMountState::Staged;
             v.stage_verify = false;
             v.stage_dispatched = true;
             v.intent_leftover = false;
-            complete_stage_identity(v, spec);
-            if let Outcome::Staged(mounted, root) = outcome {
+            if let Outcome::Staged(mounted, root, uid_durable) = outcome {
+                complete_stage_identity(v, spec, was_reconstructed_stage, *uid_durable);
                 // A completed stage of another root than the rejected one.
                 v.foreign_root = None;
                 v.stage_mounted = Some(*mounted);
@@ -1150,6 +1175,11 @@ fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>) {
             if e.is_pre_dispatch() && !v.stage_dispatched {
                 v.global = GlobalMountState::NotStaged;
                 v.intent_leftover = true;
+                if v.reconstructed {
+                    v.stage_pv.clear();
+                    v.stage_pv_uid.clear();
+                    v.stage_pv_uid_durable = false;
+                }
             } else {
                 v.stage_dispatched = true;
             }
@@ -1165,12 +1195,20 @@ fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>) {
             // unrecorded stage was cleaned up only).
             reset_stage_state(v);
             v.foreign_root = None;
+            if v.foreign.is_none() && !v.has_publications() {
+                v.reconstructed = false;
+                v.unowned_confirmed = false;
+            }
         }
         (Op::Restore { .. }, Ok(Outcome::StageLost)) => {
             // Nothing left to attribute: the record stays absent (cleanup
             // only) and the volume's publications may be torn down.
             reset_stage_state(v);
             v.stage_verify = false;
+            if v.foreign.is_none() && !v.has_publications() {
+                v.reconstructed = false;
+                v.unowned_confirmed = false;
+            }
         }
         (Op::Restore { .. }, Ok(_)) => v.unrecorded = None,
         (
@@ -1222,8 +1260,25 @@ fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>) {
         }
         (Op::Unpublish { pod, dir_name, .. }, Ok(_)) => {
             v.remove_publication(pod, dir_name);
+            if holds_empty {
+                clear_absent_stage_if_empty(v);
+            }
         }
         _ => {}
+    }
+}
+
+fn clear_absent_stage_if_empty(v: &mut ActualVolume) {
+    if v.global == GlobalMountState::NotStaged
+        && v.reconstructed
+        && !v.stage_dispatched
+        && v.foreign.is_none()
+        && !v.has_publications()
+    {
+        reset_stage_state(v);
+        v.foreign_root = None;
+        v.reconstructed = false;
+        v.unowned_confirmed = false;
     }
 }
 
@@ -2614,7 +2669,7 @@ async fn execute<B: VolumeBackend>(
             }
             stage(shared, key, fresh.unwrap_or(spec), *mount_group)
                 .await
-                .map(|(mounted, root)| Outcome::Staged(mounted, root))
+                .map(|(mounted, root, uid_durable)| Outcome::Staged(mounted, root, uid_durable))
         }
         Op::Unstage { csi } => unstage(shared, csi).await,
         Op::Publish {
@@ -2833,6 +2888,53 @@ async fn restore_record<B: VolumeBackend>(
 ///
 /// rc17 audit2 r9 R9-4 (RC16FC-05-D-identity): the completion is recorded
 /// only in a record of this very volume ([`VolData::set_stage_complete`]).
+fn check_absent_stage_publications_compat(
+    holds_empty: bool,
+    v: &ActualVolume,
+    dir: &Path,
+    spec_pv: &str,
+    spec_uid: &str,
+) -> Result<()> {
+    if !holds_empty {
+        return Err(record_held(
+            dir,
+            "unreadable recovery holds block staging a reconstructed volume",
+        ));
+    }
+    if !v.has_publications() {
+        return Ok(());
+    }
+    let mut pvs: BTreeSet<&str> = BTreeSet::new();
+    let mut uids: BTreeSet<&str> = BTreeSet::new();
+    for (_, m) in v.publications() {
+        let pv = m.journal_pv.as_deref().unwrap_or("");
+        if pv.is_empty() {
+            return Err(record_held(
+                dir,
+                "unnamed surviving pod publication blocks staging",
+            ));
+        }
+        pvs.insert(pv);
+        if let Some(uid) = m.journal_pv_uid.as_deref().filter(|u| !u.is_empty()) {
+            uids.insert(uid);
+        }
+    }
+    if pvs.len() > 1 || uids.len() > 1 {
+        return Err(record_held(dir, "conflicting stage PV UID evidence"));
+    }
+    if let Some(&pv) = pvs.first() {
+        if spec_pv != pv {
+            return Err(record_held(dir, "stage PV name mismatch"));
+        }
+    }
+    if let Some(&uid) = uids.first() {
+        if spec_uid != uid {
+            return Err(record_held(dir, "stage PV UID mismatch"));
+        }
+    }
+    Ok(())
+}
+
 async fn prepare_stage_record<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     spec: &CsiVolumeSpec,
@@ -2847,14 +2949,24 @@ async fn prepare_stage_record<B: VolumeBackend>(
     {
         let st = shared.lock();
         if let Some(v) = st.asw.volume(&key) {
+            if v.reconstructed && v.stage_dispatched && v.stage_pv.is_empty() {
+                return Err(
+                    record_held(&dir, "unnamed legacy stage cannot be restaged").before_dispatch()
+                );
+            }
+            if v.reconstructed && !v.stage_dispatched {
+                check_absent_stage_publications_compat(
+                    st.holds.is_empty(),
+                    v,
+                    &dir,
+                    &journal.pv_name,
+                    &journal.pv_uid,
+                )
+                .map_err(Error::before_dispatch)?;
+            }
             if v.stage_uid_conflict {
                 return Err(
                     record_held(&dir, "conflicting stage PV UID evidence").before_dispatch()
-                );
-            }
-            if v.reconstructed && v.stage_pv.is_empty() {
-                return Err(
-                    record_held(&dir, "unnamed legacy stage cannot be restaged").before_dispatch()
                 );
             }
             if !journal.pv_uid.is_empty()
@@ -2875,13 +2987,20 @@ async fn prepare_stage_record<B: VolumeBackend>(
         )
         .map_err(Error::before_dispatch)?;
         let key = UniqueVolumeName::csi(&journal.driver_name, &journal.volume_handle);
-        let prior = s.lock().unstaging.get(&key).cloned();
+        let (prior, allow_uid_promote) = {
+            let st = s.lock();
+            (
+                st.unstaging.get(&key).cloned(),
+                st.holds.is_empty() || !st.asw.volume(&key).is_some_and(|v| v.reconstructed),
+            )
+        };
         fsops::prepare_stage(
             &s.root,
             &s.paths,
             &s.durable,
             &journal,
             prior.as_ref(),
+            allow_uid_promote,
             || {
                 s.lock().unstaging.remove(&key);
             },
@@ -2916,7 +3035,7 @@ async fn stage<B: VolumeBackend>(
     key: &UniqueVolumeName,
     spec: &CsiVolumeSpec,
     mount_group: Option<u32>,
-) -> Result<(bool, Option<Root>)> {
+) -> Result<(bool, Option<Root>, bool)> {
     let staging = shared
         .paths
         .csi_staging_path(&spec.driver, &spec.volume_handle);
@@ -2939,11 +3058,18 @@ async fn stage<B: VolumeBackend>(
             return Err(not_reported(key).before_dispatch());
         }
     }
-    let (proven, rejected) = shared
-        .lock()
-        .asw
-        .volume(key)
-        .map_or((false, None), |v| (v.mount_proven, v.foreign_root));
+    let (proven, rejected, absent_reconstructed) =
+        shared
+            .lock()
+            .asw
+            .volume(key)
+            .map_or((false, None, false), |v| {
+                (
+                    v.mount_proven,
+                    v.foreign_root,
+                    v.reconstructed && !v.stage_dispatched,
+                )
+            });
     prepare_stage_record(shared, spec, &dir, proven).await?;
     let req = NodeStageVolumeRequest {
         volume_id: spec.volume_handle.clone(),
@@ -2991,8 +3117,27 @@ async fn stage<B: VolumeBackend>(
             ));
         }
         let generation = root.as_ref().map(Root::generation);
-        VolData::set_stage_complete(&dir, &want, mounted, generation, s.paths.root(), &s.durable)?;
-        Ok((mounted, root))
+        let key = UniqueVolumeName::csi(&want.driver_name, &want.volume_handle);
+        let uid_mode = {
+            let st = s.lock();
+            if st.holds.is_empty() || !st.asw.volume(&key).is_some_and(|v| v.reconstructed) {
+                crate::journal::StageUidMode::Promote
+            } else if absent_reconstructed {
+                crate::journal::StageUidMode::DemoteUncompleted
+            } else {
+                crate::journal::StageUidMode::HoldProvisional
+            }
+        };
+        let uid_durable = VolData::set_stage_complete_with(
+            &dir,
+            &want,
+            mounted,
+            generation,
+            uid_mode,
+            s.paths.root(),
+            &s.durable,
+        )?;
+        Ok((mounted, root, uid_durable))
     })
     .await
 }
@@ -3654,6 +3799,9 @@ fn apply_hold_rescan<B: VolumeBackend>(
     let holds_cleared = !holds_before.is_empty() && st.holds.is_empty();
     let holds_changed = st.holds != holds_before || st.pending_orphans != pending_before;
     if holds_cleared {
+        for (_, v) in st.asw.iter_mut() {
+            clear_absent_stage_if_empty(v);
+        }
         for actor in st.actors.values() {
             actor.notify.notify_one();
         }

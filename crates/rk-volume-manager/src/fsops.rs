@@ -93,6 +93,7 @@ pub(crate) fn prepare_stage(
     dirs: &DurableDirs,
     journal: &VolData,
     prior: Option<&VolData>,
+    allow_uid_promote: bool,
     replaced: impl FnOnce(),
 ) -> Result<()> {
     let rel = paths.rel_csi_global_dir(&journal.driver_name, &journal.volume_handle);
@@ -112,8 +113,11 @@ pub(crate) fn prepare_stage(
             }
             if existing.state == JournalState::Complete {
                 let promote_mount = journal.stage_mount_required && !existing.mount_required();
-                let promote_uid = crate::journal::can_promote_uid(&existing, journal);
-                (promote_mount || promote_uid).then(|| VolData {
+                let can_uid = crate::journal::can_promote_uid(&existing, journal);
+                let promote_uid = allow_uid_promote && can_uid;
+                let record_pending =
+                    !allow_uid_promote && can_uid && existing.pending_pv_uid != journal.pv_uid;
+                (promote_mount || promote_uid || record_pending).then(|| VolData {
                     stage_mount_required: existing.stage_mount_required || promote_mount,
                     pv_uid: if promote_uid {
                         journal.pv_uid.clone()
@@ -122,6 +126,8 @@ pub(crate) fn prepare_stage(
                     },
                     pending_pv_uid: if promote_uid {
                         String::new()
+                    } else if record_pending {
+                        journal.pv_uid.clone()
                     } else {
                         existing.pending_pv_uid.clone()
                     },
@@ -133,6 +139,13 @@ pub(crate) fn prepare_stage(
                     j.pv_name.clear();
                     j.pv_uid.clear();
                     j.pending_pv_uid.clear();
+                } else if !allow_uid_promote && existing.pv_uid.is_empty() {
+                    j.pv_uid.clear();
+                    if !journal.pv_uid.is_empty() {
+                        j.pending_pv_uid.clone_from(&journal.pv_uid);
+                    } else {
+                        j.pending_pv_uid.clone_from(&existing.pending_pv_uid);
+                    }
                 } else if j.pv_uid.is_empty() {
                     j.pv_uid.clone_from(&existing.pv_uid);
                     j.pending_pv_uid.clone_from(&existing.pending_pv_uid);
@@ -145,7 +158,13 @@ pub(crate) fn prepare_stage(
                 Some(j)
             }
         }
-        None => Some(journal.clone()),
+        None => {
+            let mut j = journal.clone();
+            if !allow_uid_promote && !j.pv_name.is_empty() && !j.pv_uid.is_empty() {
+                j.pending_pv_uid = std::mem::take(&mut j.pv_uid);
+            }
+            Some(j)
+        }
     };
     if let Some(j) = update {
         j.write_renamed(&dir)?;

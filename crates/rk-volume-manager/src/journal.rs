@@ -192,6 +192,19 @@ const fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// How [`VolData::set_stage_complete_with`] handles PV UID fields on stage completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StageUidMode {
+    /// Promote a matching legacy or pending UID into established `rkPvUID`.
+    Promote,
+    /// Defer promotion of empty `rkPvUID` into `rkPendingPvUID`, preserving any
+    /// preexisting established `rkPvUID` already durable on disk.
+    HoldProvisional,
+    /// Absent-stage rebuild that encountered an active hold before completion:
+    /// demote an uncompleted `Pending` record's `rkPvUID` into `rkPendingPvUID`.
+    DemoteUncompleted,
+}
+
 impl VolData {
     /// Reads `<dir>/vol_data.json` (`Ok(None)` if absent).
     ///
@@ -382,21 +395,54 @@ impl VolData {
         root: &Path,
         dirs: &DurableDirs,
     ) -> Result<()> {
+        Self::set_stage_complete_with(
+            dir,
+            want,
+            mounted,
+            generation,
+            StageUidMode::Promote,
+            root,
+            dirs,
+        )
+        .map(|_| ())
+    }
+
+    pub(crate) fn set_stage_complete_with(
+        dir: &Path,
+        want: &Self,
+        mounted: bool,
+        generation: Option<StageGeneration>,
+        uid_mode: StageUidMode,
+        root: &Path,
+        dirs: &DurableDirs,
+    ) -> Result<bool> {
         let Some(d) = Self::load(dir)? else {
             return Err(absent_record(dir));
         };
         crate::fsops::check_record_identity(dir, &d, want)?;
         let mut next = d.clone();
         if can_promote_uid(&next, want) {
-            next.pv_uid.clone_from(&want.pv_uid);
-            next.pending_pv_uid.clear();
+            if uid_mode == StageUidMode::Promote {
+                next.pv_uid.clone_from(&want.pv_uid);
+                next.pending_pv_uid.clear();
+            } else {
+                next.pending_pv_uid.clone_from(&want.pv_uid);
+            }
+        } else if uid_mode == StageUidMode::DemoteUncompleted
+            && !d.completed_once()
+            && !next.pv_name.is_empty()
+            && !next.pv_uid.is_empty()
+            && next.pv_uid == want.pv_uid
+        {
+            next.pending_pv_uid = std::mem::take(&mut next.pv_uid);
         }
         next.state = JournalState::Complete;
         next.stage_mounted = mounted;
         next.stage_mount_required = d.mount_required() || mounted;
         next.stage_generation = if mounted { generation } else { None };
         let changed = next != d;
-        next.commit(changed, dir, root, dirs)
+        next.commit(changed, dir, root, dirs)?;
+        Ok(!next.pv_uid.is_empty())
     }
 
     /// The global journal's teardown intent (`tearingDown`), written
