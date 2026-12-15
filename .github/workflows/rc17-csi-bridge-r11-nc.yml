@@ -1,0 +1,47 @@
+# CSI r11 S45 controls on S44 with only the two new tests.
+name: rc17 CSI bridge r11 NC
+
+on:
+  push:
+    branches: ["t3/rc17-csi-bridge-r11-nc*", "t3/rc17-csi-bridge-r11-pos*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: r11 tests
+        run: |
+          set -eo pipefail
+          git log --oneline -3
+          check_failure() {
+            local pkg="$1" name="$2" expected="$3"
+            if cargo nextest run --locked -p "$pkg" --test suite -E "test($name)" 2>&1 | tee "$pkg.log"; then return 1; fi
+            grep -F "panicked at" "$pkg.log" | grep -F "$name"
+            grep -F "$expected" "$pkg.log"
+          }
+          check_failure rk-volume-manager r11_a_new_wanted_pass_revokes_an_unstage_retry_after_population 'population bypassed the newer pass and retried a wanted stage'
+          check_failure rustkube-server-single csi_bridge_r11_a_stage_without_a_publication_waits_for_a_complete_scan 'a stage-only journal was released before a clean scan'
