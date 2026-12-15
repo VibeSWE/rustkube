@@ -18,6 +18,9 @@
 #   conversion legs: a CRD conversion webhook served with selfca (caBundle = it) / caleaf control -> GET at v2 converts
 #   aggregation legs: an APIService whose backend serves a self-signed CA:TRUE cert for <svc>.<ns>.svc (caBundle = it) /
 #           a CA+leaf control -> Available and a GET is served
+# pair r2 (coordinator 2026-12-15, HELD until WEBHOOK-CA-LEAF r2 READY): every r1 row + [WEBHOOK-CA-LEAF-R1-01] rows (Go
+#   VerifyHostname on the direct-root path: wildcard SANs dialled as <svc>.<ns>.svc, IPv4-mapped IPv6 SAN vs IPv4 dial and the
+#   reverse), kind = oracle through the VAL comparison
 set -uo pipefail
 B=$1; SIDE=$2; O=$3
 mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/values.txt"
@@ -272,6 +275,91 @@ for c in selfca caleaf; do
   st=FAIL; [ "$oc" = SERVED ] && [ "$av" = True ] && st=PASS
   case_line "$name" "$st" "[WEBHOOK-CA-LEAF:aggregation] APIService v1.$grp Available=${av:-none} ($why); GET outcome=$oc (want Available + SERVED) :: rc=$rc: $(tr '\n' ' ' <<<"$out" | cut -c1-200)"
   val "$name" "$oc available=${av:-none}"
+done
+# --- pair r2 (coordinator 2026-12-15, [WEBHOOK-CA-LEAF-R1-01]: Go VerifyHostname on the direct-root path) -----------------
+# Every serving cert below is a self-signed CA:TRUE root used directly (caBundle = itself), validating webhooks, Fail + Ignore.
+# Hostname rows dial a Service (selectorless, EndpointSlice -> this runner): the server name is <svc>.<ns>.svc.
+#   r101_wild_internal      SAN DNS:*.internal only               -> no match: Fail REJECTED, Ignore ADMITTED, 0 hook calls
+#   r101_wild_multilabel    SAN DNS:*.svc (one label covers 2)     -> no match (a wildcard covers exactly one label)
+#   r101_wild_single_ok     SAN DNS:*.rkwh.svc (control)           -> match: the hook is called (DENIED_BY_HOOK)
+# IP rows dial a URL:
+#   r101_v4mapped_san_ipv4_dial   SAN IP:::ffff:<ip>, url https://<ip>:port         -> Go: net.IP.Equal maps them: called
+#   r101_ipv4_san_v4mapped_dial   SAN IP:<ip>, url https://[::ffff:<ip>]:port        -> Go: called (dial as IPv4)
+# PASS = the predicted Go outcome; the verdict job's VAL comparison (POS == kind) is the oracle for every row.
+declare -A RPORT=([wild_internal]=18460 [wild_multilabel]=18461 [wild_single_ok]=18462 [v4mapped_san]=18463 [ipv4_san]=18464)
+declare -A RSAN=([wild_internal]="DNS:*.internal" [wild_multilabel]="DNS:*.svc" [wild_single_ok]="DNS:*.$NS.svc"
+  [v4mapped_san]="IP:::ffff:$IP" [ipv4_san]="IP:$IP")
+rargs=()
+for r in wild_internal wild_multilabel wild_single_ok v4mapped_san ipv4_san; do
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=rkwh-r101-$r" -addext "subjectAltName=${RSAN[$r]}" \
+    -keyout "$C/r101-$r.key" -out "$C/r101-$r.crt" >>"$O/cert.log" 2>&1 || log "r101 $r cert failed"
+  rargs+=("${RPORT[$r]}:$C/r101-$r.crt:$C/r101-$r.key")
+done
+python3 -I "$HERE/hook.py" "$IP" "$R/hook.log" "${rargs[@]}" >"$O/hook-server-r101.log" 2>&1 & HOOK2_PID=$!
+AGG_PIDS="$AGG_PIDS $HOOK2_PID"; sleep 1
+r101svc() { # svc port: a selectorless Service whose EndpointSlice points at this runner's listener
+  k apply -f - >>"$O/apply.out" 2>&1 <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: $1, namespace: $NS}
+spec: {ports: [{name: https, port: 443, targetPort: $2, protocol: TCP}]}
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata: {name: $1-1, namespace: $NS, labels: {kubernetes.io/service-name: $1, endpointslice.kubernetes.io/managed-by: rkwh-proof}}
+addressType: IPv4
+ports: [{name: https, port: $2, protocol: TCP}]
+endpoints: [{addresses: ["$IP"], conditions: {ready: true}}]
+EOF
+}
+r101cfg() { # case client-config-yaml bundle policy
+  k apply -f - >>"$O/apply.out" 2>&1 <<EOF
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata: {name: rkwh-$1}
+webhooks:
+- name: $1.rkwh.example.com
+  clientConfig: {$2, caBundle: "$(base64 -w0 <"$3")"}
+  rules: [{operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [configmaps]}]
+  objectSelector: {matchLabels: {rkwh-case: $1}}
+  namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $NS}}
+  failurePolicy: $4
+  sideEffects: None
+  timeoutSeconds: 10
+  admissionReviewVersions: [v1]
+EOF
+}
+R101=()
+for r in wild_internal wild_multilabel wild_single_ok v4mapped_san ipv4_san; do
+  case $r in
+    wild_*) s="rkwh-r101-${r//_/-}"; r101svc "$s" "${RPORT[$r]}" || log "r101 service $s failed"; cc="service: {name: $s, namespace: $NS, port: 443, path: /validate}" ;;
+    v4mapped_san) cc="url: \"https://$IP:${RPORT[$r]}/validate\"" ;;
+    ipv4_san) cc="url: \"https://[::ffff:$IP]:${RPORT[$r]}/validate\"" ;;
+  esac
+  for p in fail ignore; do
+    pol=Fail; [ "$p" = ignore ] && pol=Ignore
+    cs="r101-${r//_/-}-$p"
+    r101cfg "$cs" "$cc" "$C/r101-$r.crt" "$pol" || log "r101 config $cs refused: $(tail -c 300 "$O/apply.out" | tr '\n' ' ')"
+    R101+=("$r:$p:$cs")
+  done
+done
+sleep 10   # webhook configurations + Service routing live (the r1 control already proved the admission path)
+for e in "${R101[@]}"; do
+  IFS=: read -r r p cs <<<"$e"
+  n0=$(wc -l <"$R/hook.log"); e0=$(grep -c "^[0-9.]* ${RPORT[$r]} tls-error" "$R/hook.log")
+  out=$(cm "$cs" "obj-$cs"); rc=$?
+  sleep 1; calls=$(tail -n +$((n0 + 1)) "$R/hook.log" | awk -v w="$cs" '$4 == w' | wc -l)
+  tlse=$(( $(grep -c "^[0-9.]* ${RPORT[$r]} tls-error" "$R/hook.log") - e0 ))
+  if grep -q "rkwh-deny $cs" <<<"$out"; then oc=DENIED_BY_HOOK; elif [ $rc -ne 0 ]; then oc=REJECTED; else oc=ADMITTED; fi
+  case $r in
+    wild_internal|wild_multilabel) want=REJECTED; [ "$p" = ignore ] && want=ADMITTED; wantcalls=0 ;;
+    *) want=DENIED_BY_HOOK; wantcalls=1 ;;
+  esac
+  st=FAIL
+  if [ "$wantcalls" = 0 ]; then [ "$oc" = "$want" ] && [ "$calls" -eq 0 ] && st=PASS; else [ "$oc" = "$want" ] && [ "$calls" -ge 1 ] && st=PASS; fi
+  name="whca_r101_${r}_validating_$p"
+  case_line "$name" "$st" "[WEBHOOK-CA-LEAF-R1-01] SAN ${RSAN[$r]}, dial $( [ "${r#wild}" != "$r" ] && echo "service rkwh-r101-${r//_/-}.$NS.svc" || { [ "$r" = ipv4_san ] && echo "url [::ffff:$IP]" || echo "url $IP"; } ): outcome=$oc hook_calls=$calls tls_errors_at_hook=$tlse (predicted Go: $want; the VAL row compares with kind) :: kubectl rc=$rc: $(tr '\n' ' ' <<<"$out" | cut -c1-240)"
+  val "$name" "$oc calls=$([ "$calls" -ge 1 ] && echo yes || echo no)"
 done
 grep "tls-error" "$R/hook.log" | tail -5 | sed 's/^/  hook: /' | tee -a "$O/proof.log"
 exit 0
