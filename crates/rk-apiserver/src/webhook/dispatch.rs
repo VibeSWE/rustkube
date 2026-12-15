@@ -971,7 +971,7 @@ impl<S: KvStore> ApiPipeline<S> {
                         }
                         // Drops the finished future and its `request_json` before
                         // materializing the next queued webhook call.
-                        let _ = active.swap_remove(i);
+                        drop(active.swap_remove(i));
                         while active.len() < MAX_CONCURRENT_VALIDATING_WEBHOOKS
                             && next_launch < total
                         {
