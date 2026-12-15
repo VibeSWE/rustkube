@@ -1,0 +1,63 @@
+# DO NOT LAND: F-330 r5 negative controls on the F-340 r4 base.
+name: F-330 verify r5d NC
+
+on:
+  push:
+    branches:
+      - t3/rc17-f330-verify-r5d*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: nc1-base-r1-r2-r5
+            sha: 42ae797bfc08392b4451ba75194630108aec8c2d
+            filter: test(/stale_status/)
+          - name: nc4a-no-journal-image
+            sha: a12c608845e2570db46357587ce7459876584140
+            filter: test(/stale_status_r5::image/)
+          - name: nc4b-forced-not-carried
+            sha: e39bef7db40b94bb6ff0c873bff7d3c242263927
+            filter: test(/stale_status_r4::owed_replacement/)
+          - name: nc4c-no-last-state-carry
+            sha: 4ca453bf114711eff1fc43683d790e3326b851a9
+            filter: test(/stale_status_r5::present_current/)
+          - name: nc4d-log-count-only
+            sha: cc495df6f664b2781f65cff2805ce3189f53c963
+            filter: test(/stale_status_r4::replacement_continues/) | test(/stale_status_r3::replacement_after_lost/)
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: nextest
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet -E '${{ matrix.filter }}' 2>&1 | tee nt.log
+      - name: failures
+        if: always()
+        run: |
+          grep -E '^\s+(FAIL|PASS)' nt.log | sort -u || true
+          grep -E 'Summary|^error' nt.log || true
+          grep -A6 'panicked at' nt.log | grep -v '^--$' | cut -c1-500 || true
+          grep -B2 -A14 '^error' nt.log | head -150 || true
