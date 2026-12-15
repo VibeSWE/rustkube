@@ -2283,9 +2283,16 @@ where
             &*self.authz,
             &req_target.as_authz_attrs(identity, &req_target.verb),
         )?;
+        // Node-graph-gated requests (`system:nodes`) depend on mutable
+        // Pod/Node/VolumeAttachment graph state outside the RBAC SnapshotStore,
+        // so never skip dispatch-time reauthorization for node identities.
+        let is_node_identity = identity.username.starts_with("system:node:")
+            || identity.groups.iter().any(|g| g == "system:nodes");
         let rbac_generation = match (&self.rbac_store, gen_before) {
             (Some(store), Some(g))
-                if !self.rbac_is_dirty() && store.load_with_generation().1 == g =>
+                if !is_node_identity
+                    && !self.rbac_is_dirty()
+                    && store.load_with_generation().1 == g =>
             {
                 Some(g)
             }
@@ -2506,8 +2513,10 @@ where
                         (Some(store), Some(g)) => {
                             !self.rbac_is_dirty() && store.load_with_generation().1 == g
                         }
-                        (Some(_), None) | (None, Some(_)) => false,
-                        (None, None) => true,
+                        // Conservatively reauthorize whenever no authoritative
+                        // RBAC snapshot generation is bound (e.g. HA or node
+                        // graph authorizer).
+                        _ => false,
                     }
             });
         match info.kind {

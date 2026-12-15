@@ -191,7 +191,7 @@ where
     if crate::node_config::per_leader_term(cfg) {
         crate::node_config::ensure(client, ctx, cfg).await?;
     }
-    if cfg.coredns && cfg.enable_controllers {
+    if enabled(cfg) {
         ensure(client, ctx, cfg).await?;
     }
     Ok(())

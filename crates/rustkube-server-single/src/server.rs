@@ -470,7 +470,33 @@ where
 }
 
 /// What a degraded-boot bringup hands back to [`ServerHandle::shutdown`].
-type BringupOutput<S> = (Vec<JoinHandle<()>>, Addons<S>);
+struct BringupOutput<S>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    tasks: Vec<JoinHandle<()>>,
+    addons: Addons<S>,
+    shared_service_informers: Option<SharedServiceInformerGuard<S>>,
+    #[cfg(unix)]
+    in_process_dns: Option<crate::dns::InProcessDnsHandle>,
+}
+
+impl<S> BringupOutput<S>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    fn empty(tasks: Vec<JoinHandle<()>>, addons: Addons<S>) -> Self {
+        Self {
+            tasks,
+            addons,
+            shared_service_informers: None,
+            #[cfg(unix)]
+            in_process_dns: None,
+        }
+    }
+}
 
 impl<S: ControlPlaneStore> core::fmt::Debug for ServerHandle<S>
 where
@@ -1573,11 +1599,12 @@ where
     let _ = &shared_eps_for_dns;
     #[cfg(unix)]
     let in_process_dns = if want_in_process_dns {
-        let bind_addr = config
-            .in_process_dns_bind
-            .unwrap_or_else(|| SocketAddr::new(config.cluster_dns_ip(), 53));
-        let (Some(svc_inf), Some(eps_inf)) = (shared_svc_for_kubelet.clone(), shared_eps_for_dns)
-        else {
+        let bind_addr = config.effective_in_process_dns_bind();
+        let (Some(svc_inf), Some(eps_inf), Some(ref guard)) = (
+            shared_svc_for_kubelet.clone(),
+            shared_eps_for_dns,
+            shared_service_informers,
+        ) else {
             if let Some(h) = shared_service_informers {
                 h.shutdown_and_join().await;
             }
@@ -1590,10 +1617,15 @@ where
         match crate::dns::start_in_process_dns(
             bind_addr,
             config.cluster_domain.clone(),
+            config.resolv_conf.as_deref(),
             svc_inf,
             eps_inf,
+            &guard.handle,
+            config.startup_timeout,
             bg_shutdown.signal(),
-        ) {
+        )
+        .await
+        {
             Ok(h) => {
                 log::info(
                     "in-process-dns",
@@ -2112,12 +2144,19 @@ where
             step_down_ha_leader(ha).await;
         }
 
-        // 0. Cancel any degraded-boot bringup and adopt the tasks it spawned.
+        // 0. Cancel any degraded-boot bringup and adopt the tasks/handles it spawned.
         if let Some((ctl, task)) = self.bringup.take() {
             ctl.shutdown();
-            if let Ok((spawned, addons)) = task.await {
-                self.bg_tasks.extend(spawned);
-                self.addons = addons;
+            if let Ok(out) = task.await {
+                self.bg_tasks.extend(out.tasks);
+                self.addons = out.addons;
+                if self.shared_service_informers.is_none() {
+                    self.shared_service_informers = out.shared_service_informers;
+                }
+                #[cfg(unix)]
+                if self.in_process_dns.is_none() {
+                    self.in_process_dns = out.in_process_dns;
+                }
             }
         }
 
@@ -2193,6 +2232,12 @@ async fn start_ha_control_plane(
     boot_started: Instant,
     mut shutdown: ShutdownSignal,
 ) -> Result<ServerHandle<ServerStore>, ServerError> {
+    // Reject unsupported in-process DNS mode explicitly in HA control-plane-only mode.
+    if config.dns_mode == crate::dns::DnsMode::InProcess {
+        return Err(crate::error::err_config(
+            "--dns-mode=in-process is not supported in HA control-plane mode; use --dns-mode=coredns",
+        ));
+    }
     // F-043: refuse a restored data dir before the init lock or any store is created.
     crate::restore_gate::refuse_restored_for_ha(&config.data_dir)?;
     // F-060: and a seeded one seeded for another cluster ID, voter set or voter (checked
@@ -2768,10 +2813,10 @@ fn open_restored_retrying(
     let mut backoff = Duration::from_millis(10);
     let mut waiting = false;
     loop {
-        let e = match rk_raft_store_snapshot::open_restored_single_voter(
+        let e = match rk_raft_store_snapshot::open_restored_single_voter_with_options(
             data_dir,
             wal_cfg.clone(),
-            raft_cfg,
+            raft_cfg.with_secondary_index(crate::store::default_secondary_index_config()),
         ) {
             Ok(opened) => return Ok(opened),
             Err(e) => e,
@@ -3404,21 +3449,21 @@ where
         res = rbac_ready_rx => matches!(res, Ok(true)),
     };
     if !rbac_ok {
-        return (tasks, Addons::none());
+        return BringupOutput::empty(tasks, Addons::none());
     }
     let admission_ok = tokio::select! {
         () = cancel.cancelled() => false,
         res = admission_ready_rx => matches!(res, Ok(true)),
     };
     if !admission_ok {
-        return (tasks, Addons::none());
+        return BringupOutput::empty(tasks, Addons::none());
     }
 
     // Stage 1: deferred bootstrap (skipped before HTTPS on a corrupt-RBAC boot)
     // + post-bootstrap RBAC publication + `bootstrap_reconciled = true`.
     if let Some(deferred) = deferred {
         let Some(outcome) = Box::pin(deferred.run(&config, &mut cancel)).await else {
-            return (tasks, Addons::none());
+            return BringupOutput::empty(tasks, Addons::none());
         };
         if let Some(pending) = outcome.pending_kubernetes_slice {
             let slice_loopback = kubernetes_slice_reconciler_loopback(&loopback, &deferred.audit);
@@ -3449,7 +3494,7 @@ where
         && !reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks)
             .await
     {
-        return (tasks, Addons::none());
+        return BringupOutput::empty(tasks, Addons::none());
     }
     let sched_sig = bg_signal.clone();
     let sched_alive = component_health.start_scheduler();
@@ -3486,7 +3531,7 @@ where
             Ok(a) => break a,
             Err(_) => {
                 if !backoff_or_cancel(&mut cancel, &mut backoff).await {
-                    return (tasks, Addons::none());
+                    return BringupOutput::empty(tasks, Addons::none());
                 }
             }
         }
@@ -3495,17 +3540,83 @@ where
         component_health.attach_controller_manager(addons.controller_liveness());
     }
 
+    // Stage 3b: start in-process DNS if configured (`--dns-mode=in-process`)
+    // before marking the node ready so degraded recovery never skips DNS.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut shared_service_informers = None;
+    #[cfg(unix)]
+    let mut in_process_dns = None;
+    #[cfg(unix)]
+    if config.dns_mode == crate::dns::DnsMode::InProcess {
+        let mut dns_backoff = DEGRADED_RETRY_INITIAL;
+        loop {
+            if let Ok(shared) = start_shared_service_informers(&config, &loopback, true) {
+                let bind_addr = config.effective_in_process_dns_bind();
+                if let Some(eps_inf) = shared.endpointslices {
+                    match crate::dns::start_in_process_dns(
+                        bind_addr,
+                        config.cluster_domain.clone(),
+                        config.resolv_conf.as_deref(),
+                        shared.service,
+                        eps_inf,
+                        &shared.handle.handle,
+                        config.startup_timeout,
+                        bg_signal.clone(),
+                    )
+                    .await
+                    {
+                        Ok(dns) => {
+                            log::info(
+                                "in-process-dns",
+                                "started",
+                                format!("udp={}", dns.udp_local_addr()),
+                            );
+                            shared_service_informers = Some(shared.handle);
+                            in_process_dns = Some(dns);
+                            break;
+                        }
+                        Err(_) => {
+                            shared.handle.shutdown_and_join().await;
+                        }
+                    }
+                } else {
+                    shared.handle.shutdown_and_join().await;
+                }
+            }
+            if !backoff_or_cancel(&mut cancel, &mut dns_backoff).await {
+                return BringupOutput {
+                    tasks,
+                    addons,
+                    shared_service_informers,
+                    in_process_dns,
+                };
+            }
+        }
+    }
+
     // Stage 4: kubelet start (Node registration) + Node schedulable (skipped
     // when `--disable-agent` is set).
     let Some(kubelet) = kubelet else {
         pipeline.mark_ready();
-        return (tasks, addons);
+        return BringupOutput {
+            tasks,
+            addons,
+            shared_service_informers,
+            #[cfg(unix)]
+            in_process_dns,
+        };
     };
     let mut backoff = DEGRADED_RETRY_INITIAL;
     let mut logged_kubelet_err = false;
     loop {
         let res = tokio::select! {
-            () = cancel.cancelled() => return (tasks, addons),
+            () = cancel.cancelled() => return BringupOutput {
+                tasks,
+                addons,
+                shared_service_informers,
+                #[cfg(unix)]
+                in_process_dns,
+            },
             res = Box::pin(kubelet.start()) => res,
         };
         match res {
@@ -3533,7 +3644,13 @@ where
             }
         }
         if !backoff_or_cancel(&mut cancel, &mut backoff).await {
-            return (tasks, addons);
+            return BringupOutput {
+                tasks,
+                addons,
+                shared_service_informers,
+                #[cfg(unix)]
+                in_process_dns,
+            };
         }
     }
     while !cancel.is_triggered() {
@@ -3557,7 +3674,13 @@ where
             break;
         }
     }
-    (tasks, addons)
+    BringupOutput {
+        tasks,
+        addons,
+        shared_service_informers,
+        #[cfg(unix)]
+        in_process_dns,
+    }
 }
 
 fn percent_encode_query(input: &str, out: &mut String) {
@@ -4439,7 +4562,7 @@ fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> Kub
     );
     config.node_resources.apply_to(&mut resources);
     kcfg.resources = resources;
-    kcfg.cluster_dns = vec![config.cluster_dns_ip().to_string()];
+    kcfg.cluster_dns = vec![config.effective_cluster_dns_ip().to_string()];
     kcfg.cluster_domain.clone_from(&config.cluster_domain);
     kcfg.resolv_conf_path.clone_from(&config.resolv_conf);
     kcfg.kubernetes_service_host = Some(config.kubernetes_service_ip().to_string());
@@ -5399,7 +5522,7 @@ mod wave2_integration_tests {
         let sel = rk_raft_store::LabelSelector::parse("wave2=indexed").expect("parse selector");
         let selected = handle
             .store()
-            .select(
+            .select_serializable(
                 rk_apiserver::registry::CONFIGMAPS.prefix.as_bytes(),
                 Some("default"),
                 &sel,

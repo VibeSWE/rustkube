@@ -1793,41 +1793,37 @@ async fn try_ensure_default_sa<C: RkClient>(
 /// Strips `Pod` fields unread by the in-process DRA controllers
 /// (`resourceclaim-controller` and `device-taint-eviction-controller`).
 ///
-/// Both controllers only read `metadata.{name,namespace,uid,resource_version,
-/// deletion_timestamp,generation}`, `spec.{node_name,resource_claims}`, and
-/// `status.{phase,resource_claim_statuses,extended_resource_claim_status}`
-/// (plus `status.conditions` on `PUT /pods/<name>/status`). Because
-/// `Pod::STATUS_RESET` discards `spec` on `/status` updates, replacing `spec`
-/// with only `node_name` + `resource_claims` is safe for every pod. Pods with
-/// no DRA claim references are never passed to `update_status`, so their
-/// metadata maps and non-phase status blobs are stripped as well; pods with
-/// DRA claims retain metadata (minus `managed_fields`) and full `status` so
-/// `PUT /pods/<name>/status` never clobbers annotations, labels, finalizers,
-/// or container/condition statuses.
+/// Pods that participate in DRA (carry `spec.resourceClaims`,
+/// `status.resourceClaimStatuses`, or `status.extendedResourceClaimStatus`)
+/// may be submitted back via `PUT /pods/<name>/status`, where mutating
+/// admission sees the submitted `spec` before the status strategy restores the
+/// stored `spec`. Therefore DRA pods retain their complete `spec`, `status`,
+/// and `metadata` (minus `managed_fields`), while the majority non-DRA pods
+/// (never written back by DRA controllers) strip `spec` (except `node_name`),
+/// metadata maps, and non-phase status blobs.
 fn strip_unused_dra_pod_fields(pod: &mut Kube<Pod>) {
     let p = &mut pod.0;
     p.metadata.managed_fields = Vec::new();
-    let node_name = core::mem::take(&mut p.spec.node_name);
-    let resource_claims = core::mem::take(&mut p.spec.resource_claims);
-    p.spec = rk_api_core::PodSpec {
-        node_name,
-        resource_claims,
-        ..rk_api_core::PodSpec::default()
-    };
     let has_dra = !p.spec.resource_claims.is_empty()
         || !p.status.resource_claim_statuses.is_empty()
         || p.status.extended_resource_claim_status.is_some();
-    if !has_dra {
-        p.metadata.annotations = None;
-        p.metadata.labels = None;
-        p.metadata.owner_references = Vec::new();
-        p.metadata.finalizers = Vec::new();
-        let phase = core::mem::take(&mut p.status.phase);
-        p.status = rk_api_core::PodStatus {
-            phase,
-            ..rk_api_core::PodStatus::default()
-        };
+    if has_dra {
+        return;
     }
+    let node_name = core::mem::take(&mut p.spec.node_name);
+    p.spec = rk_api_core::PodSpec {
+        node_name,
+        ..rk_api_core::PodSpec::default()
+    };
+    p.metadata.annotations = None;
+    p.metadata.labels = None;
+    p.metadata.owner_references = Vec::new();
+    p.metadata.finalizers = Vec::new();
+    let phase = core::mem::take(&mut p.status.phase);
+    p.status = rk_api_core::PodStatus {
+        phase,
+        ..rk_api_core::PodStatus::default()
+    };
 }
 
 /// Runs the in-process DRA `ResourceClaim` lifecycle controller
@@ -3860,8 +3856,9 @@ mod publisher_certify_tests {
         assert_eq!(plain.0.status.phase, "Running");
         assert!(plain.0.status.conditions.is_empty());
 
-        // DRA pod: strips spec.containers/volumes (reset on PUT /status) while
-        // preserving resource_claims, annotations/labels, and full status.
+        // DRA pod: preserves full spec (so mutating admission on PUT /status
+        // sees the real containers/volumes/tolerations), annotations/labels,
+        // and full status, stripping only managed_fields.
         let mut dra = Kube(Pod {
             metadata: ObjectMeta {
                 namespace: "default".to_owned(),
@@ -3900,7 +3897,7 @@ mod publisher_certify_tests {
             ..Pod::default()
         });
         strip_unused_dra_pod_fields(&mut dra);
-        assert!(dra.0.spec.containers.is_none());
+        assert_eq!(dra.0.spec.containers.as_deref().map(<[_]>::len), Some(1));
         assert_eq!(dra.0.spec.node_name, "node-b");
         assert_eq!(dra.0.spec.resource_claims.len(), 1);
         assert!(dra.0.metadata.annotations.is_some());

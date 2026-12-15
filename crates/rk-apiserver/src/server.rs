@@ -1529,7 +1529,14 @@ fn stream_watch<S: KvStore>(
     permit: Permit,
 ) -> Response<ResBody> {
     let (compressor, active_encoding) = WatchCompressor::new(encoding);
-    let (tx, rx) = mpsc::channel(WATCH_BUFFER);
+    // Reserve one extra slot for compressed watches so the EOF trailer is
+    // always delivered synchronously without truncation under backpressure.
+    let buf_cap = if compressor.is_identity() {
+        WATCH_BUFFER
+    } else {
+        WATCH_BUFFER + 1
+    };
+    let (tx, rx) = mpsc::channel(buf_cap);
     let mut resp = watch_headers(
         w.content_type,
         active_encoding,
@@ -1842,6 +1849,14 @@ async fn pump(
     tokio::pin!(bm_sleep);
     let mut raw_buf = Vec::new();
     let mut comp = Some(compressor);
+    // Hold one dedicated channel permit for compressed streams so the EOF
+    // trailer can always be sent synchronously when the loop exits, even if
+    // the data buffer is full at deadline or shutdown.
+    let mut trailer_permit = comp
+        .as_ref()
+        .is_some_and(|c| !c.is_identity() && tx.capacity() >= 2)
+        .then(|| tx.try_reserve().ok())
+        .flatten();
     loop {
         let step = tokio::select! {
             ev = core::future::poll_fn(|cx| {
@@ -1896,28 +1911,44 @@ async fn pump(
             }
             Step::Event(None) | Step::Stop => break,
         };
+        // Snapshot whether the stream was still in initial delivery before
+        // coalescing so a hidden initial-events-end boundary consumed during
+        // batching never releases APF watch-init seats before the batch sends.
+        let had_init_before_batch = !w.stream.initial_events_done();
+        if !had_init_before_batch && !ev.initial_events_end {
+            release_init_permit(&mut init_permit);
+        }
+        // Reserve channel capacity BEFORE advancing the compressor so a
+        // deadline or shutdown can never discard a compressed chunk.
+        let send_permit = tokio::select! {
+            r = tx.reserve() => match r {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+            () = &mut deadline, if timer_armed && has_deadline => break,
+            _ = stopped(&mut stop) => break,
+        };
         let Some(batch) = encode_watch_batch(w.format, ev, &mut *w.stream, &mut raw_buf, &mut comp)
         else {
             break;
         };
-        // R5 P1-2: release the watch-init seat before a stalled live frame send
-        // (including when a hidden initial-events-end bookmark was consumed).
-        if !batch.initial_events_end && w.stream.initial_events_done() {
+        send_permit.send(batch.chunk);
+        if batch.initial_events_end || w.stream.initial_events_done() {
             release_init_permit(&mut init_permit);
         }
-        let sent = tokio::select! {
-            r = tx.send(batch.chunk) => r.is_ok(),
-            () = &mut deadline, if timer_armed && has_deadline => false,
-            _ = stopped(&mut stop) => false,
-        };
-        if !sent || batch.terminal || batch.stream_ended {
+        if batch.terminal || batch.stream_ended {
             break;
         }
-        if batch.initial_events_end {
-            release_init_permit(&mut init_permit);
+    }
+    if let Some(c) = comp.take() {
+        if let Some(tp) = trailer_permit.take() {
+            if let Some(trailer) = c.finish() {
+                tp.send(trailer);
+            }
+        } else {
+            flush_watch_trailer(Some(c), &tx, &mut stop).await;
         }
     }
-    flush_watch_trailer(comp.take(), &tx, &mut stop).await;
 }
 
 #[cfg(test)]

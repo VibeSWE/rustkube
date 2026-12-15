@@ -135,8 +135,73 @@ fn collect_cluster_ips(svc: &Service) -> Vec<IpAddr> {
     ips
 }
 
+/// Validates that `name` can be encoded as a DNS wire domain name (total
+/// length `<= 253` bytes, each dot-separated label `1..=63` ASCII bytes).
+fn is_valid_wire_name(name: &str) -> bool {
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.is_ascii() {
+        return false;
+    }
+    trimmed
+        .split('.')
+        .all(|label| !label.is_empty() && label.len() <= 63)
+}
+
+/// Validates a single DNS label (`1..=63` ASCII bytes, no dots).
+fn is_valid_wire_label(label: &str) -> bool {
+    !label.is_empty() && label.len() <= 63 && label.is_ascii() && !label.contains('.')
+}
+
+/// Parses upstream DNS resolver addresses from `resolv_conf` (or
+/// `/etc/resolv.conf`), excluding unspecified addresses and any address that
+/// would recurse back onto `bind_addr`.
+#[cfg(unix)]
+fn load_upstream_resolvers(
+    resolv_conf: Option<&std::path::Path>,
+    bind_addr: SocketAddr,
+) -> Vec<SocketAddr> {
+    let path = resolv_conf.unwrap_or_else(|| std::path::Path::new("/etc/resolv.conf"));
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in contents.lines() {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        let Some(rest) = stripped.strip_prefix("nameserver") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let Some(token) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let Ok(ip) = token.parse::<IpAddr>() else {
+            continue;
+        };
+        if ip.is_unspecified() {
+            continue;
+        }
+        // Avoid recursive forwarding back into the in-process DNS listener.
+        let addr = SocketAddr::new(ip, 53);
+        if addr == bind_addr
+            || (bind_addr.port() == 53 && (bind_addr.ip().is_unspecified() || ip == bind_addr.ip()))
+        {
+            continue;
+        }
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
 /// Builds an immutable [`DnsCatalog`] snapshot from the current informer caches
 /// of `v1/Service` and `discovery.k8s.io/v1/EndpointSlice`.
+///
+/// Unrepresentable individual Service or ExternalName records (e.g. a label
+/// exceeding the 63-byte DNS wire limit) are logged and skipped so a single
+/// malformed object never freezes catalog updates for the rest of the cluster.
 ///
 /// # Errors
 /// [`ServerError`] if `cluster_domain` or catalog construction fails.
@@ -173,13 +238,36 @@ pub fn build_catalog(
 
     for svc_obj in services {
         let svc = &svc_obj.0;
-        if svc.metadata.namespace.is_empty() || svc.metadata.name.is_empty() {
+        if !is_valid_wire_label(&svc.metadata.namespace) || !is_valid_wire_label(&svc.metadata.name)
+        {
+            crate::log::warn(
+                "in-process-dns",
+                "skip_unrepresentable_service",
+                format!(
+                    "namespace={} name={}",
+                    crate::log::quote_value(&svc.metadata.namespace),
+                    crate::log::quote_value(&svc.metadata.name),
+                ),
+            );
             continue;
         }
         let ports = map_service_ports(svc);
         let record = if svc.spec.type_.eq_ignore_ascii_case("ExternalName")
             && !svc.spec.external_name.is_empty()
         {
+            if !is_valid_wire_name(&svc.spec.external_name) {
+                crate::log::warn(
+                    "in-process-dns",
+                    "skip_unrepresentable_external_name",
+                    format!(
+                        "namespace={} name={} target={}",
+                        crate::log::quote_value(&svc.metadata.namespace),
+                        crate::log::quote_value(&svc.metadata.name),
+                        crate::log::quote_value(&svc.spec.external_name),
+                    ),
+                );
+                continue;
+            }
             ServiceRecord::external_name(
                 svc.metadata.namespace.as_str(),
                 svc.metadata.name.as_str(),
@@ -197,7 +285,7 @@ pub fn build_catalog(
                         let hostname = ep
                             .hostname
                             .as_deref()
-                            .filter(|h| !h.is_empty())
+                            .filter(|h| is_valid_wire_label(h))
                             .map(str::to_owned);
                         for raw_addr in ep.addresses.iter().flatten() {
                             let Ok(ip) = raw_addr.parse::<IpAddr>() else {
@@ -296,18 +384,25 @@ impl InProcessDnsHandle {
     }
 }
 
-/// Starts the in-process `rk-dns-wire` server on `bind_addr`, fed by the
-/// shared `Service` and `EndpointSlice` informers until `shutdown` fires.
+/// Starts the in-process `rk-dns-wire` server on `bind_addr`, awaiting initial
+/// `Service` and `EndpointSlice` informer cache synchronization before serving
+/// authoritative answers, and forwarding external queries to configured
+/// upstream resolvers until `shutdown` fires.
 ///
 /// # Errors
-/// [`ServerError`] if socket binding, informer subscription, or initial
-/// catalog construction fails.
+/// [`ServerError`] if informer synchronization times out/cancels, socket
+/// binding fails, informer subscription fails, or initial catalog construction
+/// fails.
 #[cfg(unix)]
-pub fn start_in_process_dns(
+#[allow(clippy::too_many_arguments)]
+pub async fn start_in_process_dns(
     bind_addr: SocketAddr,
     cluster_domain: String,
+    resolv_conf: Option<&std::path::Path>,
     svc_inf: SharedIndexInformer<ServiceObj>,
     eps_inf: SharedIndexInformer<EndpointSliceObj>,
+    factory_handle: &rk_informer::FactoryHandle,
+    sync_timeout: std::time::Duration,
     mut shutdown: ShutdownSignal,
 ) -> Result<InProcessDnsHandle, ServerError> {
     let sub_cfg = SubscriptionConfig::new(256)
@@ -320,6 +415,24 @@ pub fn start_in_process_dns(
         .subscribe(sub_cfg)
         .map_err(|e| err_server(format!("subscribe in-process dns endpointslices: {e}")))?;
 
+    // Wait for both Service and EndpointSlice informers to complete their
+    // initial LIST sync BEFORE binding sockets and serving authoritative
+    // NXDOMAIN answers.
+    let synced = tokio::select! {
+        () = shutdown.cancelled() => {
+            return Err(crate::error::err_cancelled(
+                "startup cancelled waiting for in-process DNS informer sync",
+            ));
+        }
+        () = tokio::time::sleep(sync_timeout) => {
+            return Err(err_server(
+                "timed out waiting for in-process DNS informer cache sync",
+            ));
+        }
+        res = factory_handle.wait_for_cache_sync() => res,
+    };
+    synced.map_err(|e| err_server(format!("in-process DNS informer cache sync failed: {e}")))?;
+
     let initial_services = svc_inf.lister().snapshot().list_all();
     let initial_slices = eps_inf.lister().snapshot().list_all();
     let initial_catalog = build_catalog(&cluster_domain, &initial_services, &initial_slices)?;
@@ -328,6 +441,7 @@ pub fn start_in_process_dns(
     if bind_addr.port() != 0 {
         srv_cfg.tcp_bind = Some(bind_addr);
     }
+    srv_cfg.upstreams = load_upstream_resolvers(resolv_conf, bind_addr);
     let server = DnsServer::start(srv_cfg, initial_catalog)
         .map_err(|e| err_server(format!("start in-process rk-dns-wire on {bind_addr}: {e}")))?;
     let handle = server.catalog_handle();
@@ -519,5 +633,63 @@ mod tests {
                 .any(|w| w == [10, 244, 0, 15]),
             "expected EndpointSlice IP 10.244.0.15 in headless A response"
         );
+    }
+
+    #[test]
+    fn build_catalog_isolates_unrepresentable_external_name_and_filters_self_upstreams() {
+        let bad_ext = Arc::new(rk_kubelet::api::Typed(Service {
+            metadata: ObjectMeta {
+                namespace: "default".to_owned(),
+                name: "bad-ext".to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: ServiceSpec {
+                type_: "ExternalName".to_owned(),
+                // 64-byte label exceeds the 63-byte DNS wire label cap.
+                external_name: format!("{}.example.com", "a".repeat(64)),
+                ..ServiceSpec::default()
+            },
+            ..Service::default()
+        }));
+        let good = make_service("default", "good-svc", "10.96.2.10", 80);
+        let catalog = build_catalog("cluster.local", &[bad_ext, good], &[])
+            .expect("one unrepresentable ExternalName must not freeze the catalog");
+
+        let qname = WireName::from_dotted("good-svc.default.svc.cluster.local").unwrap();
+        let mut qbuf = [0_u8; 512];
+        let mut rbuf = [0_u8; 1232];
+        let qlen = encode_query(0x1111, &qname, RecordType::A, DnsClass::IN, None, &mut qbuf)
+            .expect("encode");
+        let outcome = catalog.resolve_packet(
+            qbuf.get(..qlen).expect("slice"),
+            Transport::Udp,
+            512,
+            false,
+            &mut rbuf,
+        );
+        let ResolveOutcome::Responded { len, rcode, .. } = outcome else {
+            panic!("expected Responded, got {outcome:?}");
+        };
+        assert_eq!(rcode, rk_dns_wire::Rcode::NOERROR);
+        assert!(
+            rbuf.get(..len)
+                .expect("resp")
+                .windows(4)
+                .any(|w| w == [10, 96, 2, 10])
+        );
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let rc = dir.path().join("resolv.conf");
+            std::fs::write(
+                &rc,
+                "# comment\nnameserver 0.0.0.0\nnameserver 10.0.0.2\nnameserver 8.8.8.8\nnameserver 8.8.8.8\n",
+            )
+            .expect("write resolv.conf");
+            let upstreams =
+                load_upstream_resolvers(Some(&rc), "10.0.0.2:53".parse().expect("bind"));
+            assert_eq!(upstreams, vec!["8.8.8.8:53".parse().expect("8.8.8.8")]);
+        }
     }
 }

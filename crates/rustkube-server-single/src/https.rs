@@ -690,6 +690,25 @@ fn strip_head_body(
     resp
 }
 
+fn parse_request_content_encoding_headers(
+    headers: &http::HeaderMap,
+) -> Result<ContentEncoding, ApiError> {
+    let mut coding: Option<ContentEncoding> = None;
+    for val in headers.get_all(http::header::CONTENT_ENCODING) {
+        let raw = val
+            .to_str()
+            .map_err(|_| ApiError::bad_request("invalid non-ASCII Content-Encoding header"))?;
+        let parsed = parse_request_content_encoding(raw)?;
+        if parsed != ContentEncoding::Identity {
+            if coding.is_some() {
+                return Err(unsupported_content_encoding(raw));
+            }
+            coding = Some(parsed);
+        }
+    }
+    Ok(coding.unwrap_or(ContentEncoding::Identity))
+}
+
 fn parse_request_content_encoding(raw: &str) -> Result<ContentEncoding, ApiError> {
     let mut coding: Option<ContentEncoding> = None;
     for part in raw.split(',') {
@@ -716,8 +735,13 @@ fn decompress_request_body(
     encoding: ContentEncoding,
     max_bytes: usize,
 ) -> Result<Bytes, ApiError> {
-    if encoding == ContentEncoding::Identity || raw.is_empty() {
+    if encoding == ContentEncoding::Identity {
         return Ok(raw);
+    }
+    if raw.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty request body for compressed Content-Encoding",
+        ));
     }
     let cap = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
@@ -752,8 +776,7 @@ async fn read_body(
     body: Incoming,
     timeout: Duration,
 ) -> Result<Bytes, ApiError> {
-    let content_encoding = header_list_cow(headers, &http::header::CONTENT_ENCODING);
-    let encoding = parse_request_content_encoding(content_encoding.as_ref())?;
+    let encoding = parse_request_content_encoding_headers(headers)?;
     let declared = headers
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -761,23 +784,39 @@ async fn read_body(
     if declared.is_some_and(|n| n > MAX_BODY_BYTES) {
         return Err(too_large());
     }
-    let raw =
-        match tokio::time::timeout(timeout, Limited::new(body, MAX_BODY_BYTES).collect()).await {
-            Ok(Ok(c)) => c.to_bytes(),
-            Ok(Err(e))
-                if e.downcast_ref::<http_body_util::LengthLimitError>()
-                    .is_some() =>
-            {
-                return Err(too_large());
-            }
-            Ok(Err(e)) => {
-                return Err(ApiError::bad_request(format!(
-                    "error reading request body: {e}"
-                )));
-            }
-            Err(_elapsed) => return Err(body_timeout()),
-        };
-    decompress_request_body(raw, encoding, MAX_BODY_BYTES)
+    let deadline = Instant::now() + timeout;
+    let raw = match tokio::time::timeout_at(deadline, Limited::new(body, MAX_BODY_BYTES).collect())
+        .await
+    {
+        Ok(Ok(c)) => c.to_bytes(),
+        Ok(Err(e))
+            if e.downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some() =>
+        {
+            return Err(too_large());
+        }
+        Ok(Err(e)) => {
+            return Err(ApiError::bad_request(format!(
+                "error reading request body: {e}"
+            )));
+        }
+        Err(_elapsed) => return Err(body_timeout()),
+    };
+    if encoding == ContentEncoding::Identity {
+        return Ok(raw);
+    }
+    match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || decompress_request_body(raw, encoding, MAX_BODY_BYTES)),
+    )
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(ApiError::internal(format!(
+            "request decompression task failed: {e}"
+        ))),
+        Err(_elapsed) => Err(body_timeout()),
+    }
 }
 
 #[cold]
@@ -1827,11 +1866,22 @@ where
         if_none_match: if_none_match.as_ref(),
         accept_encoding: accept_encoding.as_ref(),
     };
-    match shared
-        .pipeline
-        .handle_with_preauth_shared(raw_method, &rest, &pre_auth)
-        .await
-    {
+    // Only reuse the pre-body authorization witness when the live RBAC syncer
+    // health gate is still healthy; if RBAC syncer degraded during body
+    // collection, fall back to full dispatch-time authorization so
+    // `HealthGatedRbacAuthorizer` fails closed.
+    let reply = if shared.rbac_syncer_healthy.load(Ordering::Acquire) {
+        shared
+            .pipeline
+            .handle_with_preauth_shared(raw_method, &rest, &pre_auth)
+            .await
+    } else {
+        shared
+            .pipeline
+            .handle_with_method_shared(raw_method, &rest)
+            .await
+    };
+    match reply {
         RestReply::Response(r) => {
             let code = r.code;
             let reason = if code >= 400 && r.is_status {
@@ -2298,7 +2348,14 @@ fn stream_watch<S: KvStore>(
     permit: Option<Permit>,
 ) -> Response<ResBody> {
     let (compressor, active_encoding) = WatchCompressor::new(encoding);
-    let (tx, rx) = mpsc::channel(WATCH_BUFFER);
+    // Reserve one extra slot for compressed watches so the EOF trailer is
+    // always delivered synchronously without truncation under backpressure.
+    let buf_cap = if compressor.is_identity() {
+        WATCH_BUFFER
+    } else {
+        WATCH_BUFFER + 1
+    };
+    let (tx, rx) = mpsc::channel(buf_cap);
     let mut resp = watch_headers(
         w.content_type,
         active_encoding,
@@ -2349,13 +2406,13 @@ fn watch_headers(
         http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, private"),
     );
+    resp.headers_mut().insert(
+        http::header::VARY,
+        HeaderValue::from_static("Accept-Encoding"),
+    );
     if let Some(ce) = encoding.header_value() {
         resp.headers_mut()
             .insert(http::header::CONTENT_ENCODING, HeaderValue::from_static(ce));
-        resp.headers_mut().insert(
-            http::header::VARY,
-            HeaderValue::from_static("Accept-Encoding"),
-        );
     }
     for w in warnings.iter().take(rk_wire::json::MAX_FIELD_DIAGNOSTICS) {
         if let Some(v) = warning_value(w) {
@@ -2405,6 +2462,14 @@ async fn pump(
     tokio::pin!(bm_sleep);
     let mut raw_buf = Vec::new();
     let mut comp = Some(compressor);
+    // Hold one dedicated channel permit for compressed streams so the EOF
+    // trailer can always be sent synchronously when the loop exits, even if
+    // the data buffer is full at deadline or shutdown.
+    let mut trailer_permit = comp
+        .as_ref()
+        .is_some_and(|c| !c.is_identity() && tx.capacity() >= 2)
+        .then(|| tx.try_reserve().ok())
+        .flatten();
     loop {
         let step = tokio::select! {
             ev = core::future::poll_fn(|cx| match w.stream.poll_out(cx) {
@@ -2463,29 +2528,30 @@ async fn pump(
             }
             Step::Event(None) | Step::Stop => break,
         };
-        let Some(batch) = encode_watch_batch(w.format, ev, &mut *w.stream, &mut raw_buf, &mut comp)
-        else {
-            break;
-        };
-        // A single poll may consume a *hidden* initial-events-end bookmark
-        // and return the first live event; the snapshot is then already
-        // complete, so release the watch-init seat BEFORE that live frame's
-        // (possibly stalled) send. A visible `k8s.io/initial-events-end`
-        // bookmark is delivered first and releases the seat right after its
-        // send below.
-        if !batch.initial_events_end && init_permit.is_some() && w.stream.initial_events_done() {
+        // Snapshot whether the stream was still in initial delivery before
+        // coalescing so a hidden initial-events-end boundary consumed during
+        // batching never releases APF watch-init seats before the batch sends.
+        let had_init_before_batch = !w.stream.initial_events_done();
+        if !had_init_before_batch && !ev.initial_events_end {
             if let Some(permit) = init_permit.take() {
                 permit.finish_watch_init();
             }
         }
-        let sent = tokio::select! {
-            r = tx.send(batch.chunk) => r.is_ok(),
-            () = &mut deadline, if timer_armed && has_deadline => false,
-            _ = stopped(&mut stop) => false,
+        // Reserve channel capacity BEFORE advancing the compressor so a
+        // deadline or shutdown can never discard a compressed chunk.
+        let send_permit = tokio::select! {
+            r = tx.reserve() => match r {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+            () = &mut deadline, if timer_armed && has_deadline => break,
+            _ = stopped(&mut stop) => break,
         };
-        if !sent {
+        let Some(batch) = encode_watch_batch(w.format, ev, &mut *w.stream, &mut raw_buf, &mut comp)
+        else {
             break;
-        }
+        };
+        send_permit.send(batch.chunk);
         if batch.initial_events_end {
             // Include request handling, snapshot delivery and backpressure.
             // A disconnect, hidden bookmark or failed send is not a sample.
@@ -2498,12 +2564,24 @@ async fn pump(
             if let Some(permit) = init_permit.take() {
                 permit.finish_watch_init();
             }
+        } else if init_permit.is_some() && w.stream.initial_events_done() {
+            if let Some(permit) = init_permit.take() {
+                permit.finish_watch_init();
+            }
         }
         if batch.terminal || batch.stream_ended {
             break;
         }
     }
-    flush_watch_trailer(comp.take(), &tx, &mut stop).await;
+    if let Some(c) = comp.take() {
+        if let Some(tp) = trailer_permit.take() {
+            if let Some(trailer) = c.finish() {
+                tp.send(trailer);
+            }
+        } else {
+            flush_watch_trailer(Some(c), &tx, &mut stop).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4993,6 +5071,31 @@ mod tests {
         let err = decompress_request_body(gzip_bomb, ContentEncoding::Gzip, 4096)
             .expect_err("gzip zip bomb rejected");
         assert_eq!(err.code(), 413);
+        // Empty compressed body must be rejected as 400 Bad Request, and
+        // non-ASCII Content-Encoding headers must be rejected as 400 Bad Request.
+        assert_eq!(
+            decompress_request_body(Bytes::new(), ContentEncoding::Zstd, MAX_BODY_BYTES)
+                .expect_err("empty zstd body rejected")
+                .code(),
+            400
+        );
+        assert_eq!(
+            decompress_request_body(Bytes::new(), ContentEncoding::Gzip, MAX_BODY_BYTES)
+                .expect_err("empty gzip body rejected")
+                .code(),
+            400
+        );
+        let mut bad_hdrs = http::HeaderMap::new();
+        bad_hdrs.insert(
+            http::header::CONTENT_ENCODING,
+            HeaderValue::from_bytes(&[0xFF, 0xFE]).expect("non-utf8 header value"),
+        );
+        assert_eq!(
+            parse_request_content_encoding_headers(&bad_hdrs)
+                .expect_err("non-ascii Content-Encoding rejected")
+                .code(),
+            400
+        );
     }
 
     #[test]
@@ -5025,7 +5128,10 @@ mod tests {
                 .headers()
                 .contains_key(http::header::CONTENT_ENCODING)
         );
-        assert!(!id_resp.headers().contains_key(http::header::VARY));
+        assert_eq!(
+            id_resp.headers().get(http::header::VARY),
+            Some(&HeaderValue::from_static("Accept-Encoding"))
+        );
 
         let na = watch_not_acceptable("application/json");
         assert_eq!(na.status(), StatusCode::NOT_ACCEPTABLE);

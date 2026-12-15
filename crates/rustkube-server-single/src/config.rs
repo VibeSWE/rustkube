@@ -1225,6 +1225,30 @@ impl ServerConfig {
             .unwrap_or_else(|| IpAddr::V4(self.service_cidr.nth_host(10)))
     }
 
+    /// Effective socket address the in-process `rk-dns-wire` server binds when
+    /// `dns_mode == DnsMode::InProcess`: explicit `--in-process-dns-bind`, or
+    /// `<node_ip>:53` (a host-bindable IP rather than the virtual Service VIP).
+    #[must_use]
+    pub fn effective_in_process_dns_bind(&self) -> SocketAddr {
+        self.in_process_dns_bind
+            .unwrap_or_else(|| SocketAddr::new(self.node_ip, 53))
+    }
+
+    /// Effective DNS server IP injected into `ClusterFirst` pods'
+    /// `/etc/resolv.conf`: under `DnsMode::InProcess` (without an explicit
+    /// `--cluster-dns` override), advertises the reachable port-53 listener IP
+    /// directly so pods resolve against the bound in-process server.
+    #[must_use]
+    pub fn effective_cluster_dns_ip(&self) -> IpAddr {
+        if self.dns_mode == crate::dns::DnsMode::InProcess && self.cluster_dns.is_none() {
+            let bind = self.effective_in_process_dns_bind();
+            if bind.port() == 53 && !bind.ip().is_unspecified() {
+                return bind.ip();
+            }
+        }
+        self.cluster_dns_ip()
+    }
+
     /// Configured Service ClusterIP CIDR(s) for the default `ServiceCIDR/kubernetes`
     /// object, in IP family priority order (upstream
     /// `pkg/controlplane/controller/defaultservicecidr/default_servicecidr_controller.go:65-68`).

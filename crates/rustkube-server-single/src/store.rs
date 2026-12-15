@@ -1150,6 +1150,11 @@ impl WatchCursor for ServerWatch {
 /// Extracts `metadata.labels` from `k8s\0` protobuf storage envelopes without
 /// decoding `spec`, `status`, or payload fields (tag 1 is `metadata: ObjectMeta`
 /// across all built-in Kubernetes types).
+///
+/// Only wired onto built-in protobuf collections (never `/registry/secrets/` or
+/// JSON CRD storage); callers that require exact error diagnostics on corrupt
+/// storage values must use the full MVCC LIST path rather than serializable
+/// secondary-index acceleration.
 struct ProtoMetaLabelExtractor;
 
 impl LabelExtractor for ProtoMetaLabelExtractor {
@@ -1289,12 +1294,16 @@ impl ServerStore {
     }
 
     /// Queries the `rk-meta-soa` secondary label index on the underlying store
+    /// with **serializable** (local-state) read semantics on HA followers
     /// (returns `Ok(None)` when `resource_prefix` is not indexed or the
     /// selector is unsupported by the secondary index).
     ///
+    /// Callers requiring linearizable quorum reads in HA mode must use the
+    /// linearizable async `KvStore` LIST path instead.
+    ///
     /// # Errors
     /// [`StoreError`] if the underlying store is fenced or closed.
-    pub fn select(
+    pub fn select_serializable(
         &self,
         resource_prefix: &[u8],
         namespace: Option<&str>,

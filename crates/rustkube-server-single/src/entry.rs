@@ -638,12 +638,9 @@ fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
         })
 }
 
-/// Tokio worker thread stack size: 2 MiB in release builds for compact
-/// per-worker memory overhead, and 8 MiB in debug builds where unoptimised
-/// async state machines have larger frames.
-#[cfg(not(debug_assertions))]
-const WORKER_THREAD_STACK_SIZE: usize = 2 * 1024 * 1024;
-#[cfg(debug_assertions)]
+/// Tokio worker thread stack size (8 MiB): Linux demand-pages anonymous stacks
+/// so unused virtual pages consume zero RSS while keeping deep admission,
+/// webhook, and kubelet futures safe against stack overflow.
 const WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Parses `args` (config file applied) into the command and its output
