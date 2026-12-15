@@ -43,6 +43,8 @@
 //!
 //! Unknown history cannot establish that a labelled grant was generated.
 
+mod maps;
+
 use std::collections::BTreeSet;
 
 use rk_api_meta::{ObjectMeta, TypeMeta};
@@ -66,6 +68,8 @@ pub(crate) enum Decision {
     Live,
     /// Exported as its import-baseline bytes.
     Baseline,
+    /// Publisher fields reversed on the live object.
+    Rewrite(Vec<u8>),
     /// Not exported: RustKube's own residue (reported with its kind, name
     /// and reason).
     Drop(&'static Residue),
@@ -229,9 +233,6 @@ fn marked(id: ResourceId, owner: Owner, live: &[u8]) -> bool {
                     .find(|b| b.metadata.name == sc.metadata.name && b.provisioner == p);
                 builtin.is_some_and(|b| comparable(b) == comparable(sc))
             })
-        }
-        (ResourceId::ConfigMaps, Owner::Label(k, v)) => {
-            decode_typed::<ConfigMap>(live).is_ok_and(|(_, d)| has_label(&d.meta, (k, v)))
         }
         _ => false,
     }
@@ -418,8 +419,9 @@ impl RbacRollback {
         };
         match (entry.owner, base) {
             (Owner::ControlPlaneGrant, base) => self.decide_grant(entry, ns, name, base, live),
-            (Owner::ServerTrust, Some(_)) => Decision::Baseline,
-            (Owner::ServerTrust, None) => Decision::Drop(entry),
+            (Owner::ServerTrust | Owner::Label(..), base) => {
+                maps::decide(entry, self.baseline.coverage, base, live, ns, name)
+            }
             (Owner::ClusterCa, _) if self.holds_cluster_ca(live) => Decision::Drop(entry),
             (owner, None) if marked(id, owner, live) => Decision::Drop(entry),
             _ => Decision::Live,
@@ -695,26 +697,17 @@ mod tests {
     }
 
     #[test]
-    fn the_trust_config_map_goes_back_as_its_baseline_or_not_at_all() {
-        let live = br#"{"metadata":{"name":"extension-apiserver-authentication"}}"#;
-        let rb = rollback(&[(EXTENSION_AUTH_KEY.to_owned(), b"{\"k3s\":1}".to_vec())]);
-        let d = rb.decide(
-            ResourceId::ConfigMaps,
-            EXTENSION_AUTH_KEY,
-            "kube-system",
-            "extension-apiserver-authentication",
-            live,
-        );
-        assert_eq!(d, Decision::Baseline);
-        let rb = rollback(&[]);
-        let d = rb.decide(
-            ResourceId::ConfigMaps,
-            EXTENSION_AUTH_KEY,
-            "kube-system",
-            "extension-apiserver-authentication",
-            live,
-        );
-        assert!(matches!(d, Decision::Drop(_)));
+    fn incomplete_trust_is_not_discarded_or_mixed() {
+        let live = br#"{"metadata":{"name":"extension-apiserver-authentication","namespace":"kube-system"},"data":{"client-ca-file":"incomplete"}}"#;
+        for rb in [
+            rollback(&[]),
+            rollback(&[(EXTENSION_AUTH_KEY.to_owned(), b"invalid".to_vec())]),
+        ] {
+            assert!(matches!(
+                decide_ns(&rb, ResourceId::ConfigMaps, EXTENSION_AUTH_KEY, live),
+                Decision::Refuse(_)
+            ));
+        }
     }
 
     const SC: &str = "/registry/storageclasses/local-csi";
@@ -737,16 +730,14 @@ mod tests {
     }
 
     fn node_config(label: Option<(&str, &str)>) -> Vec<u8> {
-        let mut cm = ConfigMap::default();
-        cm.metadata.name = "rustkube-node-config".to_owned();
-        cm.metadata.namespace = "kube-system".to_owned();
-        cm.metadata.labels =
-            label.map(|(k, v)| [(k.to_owned(), v.to_owned())].into_iter().collect());
-        cm.data = Some(
-            [("clusterDNS".to_owned(), "10.43.0.10".to_owned())]
-                .into_iter()
-                .collect(),
-        );
+        let mut cm = rustkube_server_single::node_config::NodeClusterConfig::from_server(
+            &rustkube_server_single::ServerConfig::for_tests("unused"),
+        )
+        .unwrap()
+        .object()
+        .0;
+        cm.metadata.uid = "uid-node-config".to_owned();
+        cm.metadata.labels = label.map(|(k, v)| [(k.to_owned(), v.to_owned())].into());
         json(&cm)
     }
 
@@ -853,10 +844,10 @@ mod tests {
             Decision::Live
         );
         let based = rollback(&[(NODE_CM.to_owned(), node_config(None))]);
-        assert_eq!(
+        assert!(matches!(
             decide_ns(&based, ResourceId::ConfigMaps, NODE_CM, &ours),
-            Decision::Live
-        );
+            Decision::Rewrite(_)
+        ));
     }
 
     const RUSTKUBE_CA: &str =

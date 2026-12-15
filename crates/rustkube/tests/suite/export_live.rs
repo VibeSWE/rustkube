@@ -816,12 +816,12 @@ const NODE_CM: &str = "/registry/configmaps/kube-system/rustkube-node-config";
 /// `kube-system/rustkube-node-config` as the server publishes it for joined
 /// workers (`rustkube_server_single::node_config`).
 fn node_config_map() -> ConfigMap {
-    use rustkube_server_single::node_config::{LABEL, NAME, NAMESPACE};
-    let mut cm = ConfigMap::default();
-    cm.metadata.name = NAME.to_owned();
-    cm.metadata.namespace = NAMESPACE.to_owned();
-    cm.metadata.labels = Some([(LABEL.0.to_owned(), LABEL.1.to_owned())].into());
-    cm.data = Some([("clusterDNS".to_owned(), "10.43.0.10".to_owned())].into());
+    let mut cm = rustkube_server_single::node_config::NodeClusterConfig::from_server(
+        &ServerConfig::for_tests("unused"),
+    )
+    .unwrap()
+    .object()
+    .0;
     cm.stamp_type_meta();
     cm
 }

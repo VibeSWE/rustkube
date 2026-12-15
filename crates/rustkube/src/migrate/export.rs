@@ -843,6 +843,11 @@ impl ExportPlanner<'_> {
                 self.report.rbac_kept_unlabelled.push(key.to_owned());
                 self.as_stored(def.id, &kv.value, key, ns, name)
             }
+            Decision::Rewrite(bytes) => {
+                let out = self.as_stored(def.id, &bytes, key, ns, name)?;
+                self.report.rbac_restored.push(key.to_owned());
+                Some(out)
+            }
             Decision::Baseline => {
                 let base = self.rbac.baseline_value(key).unwrap_or_default().to_vec();
                 let out = self.as_stored(def.id, &base, key, ns, name)?;

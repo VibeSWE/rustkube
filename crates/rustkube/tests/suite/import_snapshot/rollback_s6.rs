@@ -205,3 +205,115 @@ fn value(path: &std::path::Path, key: &str) -> Option<Vec<u8>> {
         .find(|kv| kv.key == key.as_bytes())
         .map(|kv| kv.value)
 }
+
+use rk_api_core::ConfigMap;
+use rustkube::migrate::import_baseline::EXTENSION_AUTH_KEY;
+use rustkube_server_single::node_config::NodeClusterConfig;
+use std::collections::BTreeMap;
+
+fn cm(key: &str) -> ConfigMap {
+    let mut cm = ConfigMap::default();
+    let mut parts = key.rsplit('/');
+    cm.metadata.name = parts.next().unwrap().to_owned();
+    cm.metadata.namespace = parts.next().unwrap().to_owned();
+    cm.metadata.uid = UID.to_owned();
+    cm
+}
+
+fn exported(out: &std::path::Path, key: &str) -> ConfigMap {
+    let Some(raw) = value(out, key) else {
+        panic!("rollback discarded original ConfigMap {key}")
+    };
+    ConfigMap::decode_from_storage(&raw, &rk_wire::DecodeOptions::default()).unwrap()
+}
+
+fn trust_data() -> BTreeMap<String, String> {
+    rk_apiserver::aggregation::EXTENSION_AUTH_MANAGED_KEYS
+        .into_iter()
+        .map(|k| {
+            let val = if k.ends_with("ca-file") {
+                "window-placeholder"
+            } else {
+                "[]"
+            };
+            (k.to_owned(), val.to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn s6_extension_trust_restores_only_managed_keys() {
+    let key = EXTENSION_AUTH_KEY;
+    let mut base = cm(key);
+    base.data = Some([("client-ca-file".to_owned(), "source-placeholder".to_owned())].into());
+    let mut live = base.clone();
+    let mut data = trust_data();
+    data.insert("example-owner".to_owned(), "updated".to_owned());
+    live.data = Some(data);
+    live.metadata.annotations = Some([("example.org/change".to_owned(), "keep".to_owned())].into());
+    let out = rollback(
+        "s6-extension",
+        &[(key, pb(base))],
+        &[(key, pb(live.clone()))],
+        false,
+    );
+    let got = exported(&out, key);
+    assert_eq!(
+        got.metadata.annotations, live.metadata.annotations,
+        "rollback lost operator metadata"
+    );
+    let data = got.data.unwrap();
+    assert_eq!(data["client-ca-file"], "source-placeholder");
+    assert_eq!(data["example-owner"], "updated");
+    assert_eq!(data.len(), 2);
+    let seed = "/registry/configmaps/default/seed";
+    let out = rollback(
+        "s6-extension-new",
+        &[(seed, pb(cm(seed)))],
+        &[(key, pb(live))],
+        false,
+    );
+    let got = exported(&out, key);
+    assert_eq!(
+        got.data.unwrap(),
+        [("example-owner".to_owned(), "updated".to_owned())].into()
+    );
+}
+
+#[test]
+fn s6_node_config_recovers_imported_data_and_operator_metadata() {
+    let key = "/registry/configmaps/kube-system/rustkube-node-config";
+    let mut base = cm(key);
+    base.data = Some([("operator".to_owned(), "keep".to_owned())].into());
+    base.binary_data = Some([("extra".to_owned(), Some(vec![0, 255]))].into());
+    let mut live =
+        NodeClusterConfig::from_server(&rustkube_server_single::ServerConfig::for_tests("unused"))
+            .unwrap()
+            .object()
+            .0;
+    live.metadata.uid = UID.to_owned();
+    live.metadata.annotations =
+        Some([("example.org/operator".to_owned(), "keep".to_owned())].into());
+    let out = rollback(
+        "s6-node",
+        &[(key, pb(base.clone()))],
+        &[(key, pb(live.clone()))],
+        false,
+    );
+    let got = exported(&out, key);
+    assert_eq!(
+        got.data, base.data,
+        "rollback failed to restore imported node settings"
+    );
+    assert_eq!(got.binary_data, base.binary_data);
+    assert_eq!(got.metadata.labels, base.metadata.labels);
+    assert_eq!(got.metadata.annotations, live.metadata.annotations);
+    assert_eq!(got.metadata.uid, UID);
+    let seed = "/registry/configmaps/default/seed";
+    rollback(
+        "s6-node-edited",
+        &[(seed, pb(cm(seed)))],
+        &[(key, pb(live))],
+        true,
+    );
+}
