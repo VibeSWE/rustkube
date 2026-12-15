@@ -1,0 +1,95 @@
+diff --git a/crates/rk-stream/tests/go_interop.rs b/crates/rk-stream/tests/go_interop.rs
+index a12afff8485c10e8f1e2e3b134c30bdde5474d1c..188f2fb7b14b7326c0cadf3e5da64feaf0d34332 100644
+--- a/crates/rk-stream/tests/go_interop.rs
++++ b/crates/rk-stream/tests/go_interop.rs
+@@ -70,17 +70,28 @@ fn go_harness() -> Option<PathBuf> {
+ }
+ 
+ /// Collect a child's stdout lines on a thread, echoing them for the test log.
+-fn lines_of(stdout: std::process::ChildStdout) -> std_mpsc::Receiver<String> {
++// Reproduction only. Park the stdout reader just before forwarding its real final line.
++fn lines_of(
++    stdout: std::process::ChildStdout,
++) -> (std_mpsc::Receiver<String>, std_mpsc::Receiver<std_mpsc::SyncSender<()>>) {
++    let (hold, held) = std_mpsc::sync_channel(1);
+     let (tx, rx) = std_mpsc::sync_channel(256);
+     std::thread::spawn(move || {
+         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+             println!("[go] {line}");
++            if matches!(line.as_str(), "GO-SERVER DONE" | "GO-CLIENT OK") {
++                let (resume, gate) = std_mpsc::sync_channel(1);
++                hold.send(resume).unwrap();
++                if gate.recv_timeout(T).is_err() {
++                    break;
++                }
++            }
+             if tx.send(line).is_err() {
+                 break;
+             }
+         }
+     });
+-    rx
++    (rx, held)
+ }
+ 
+ async fn read_all(stream: &mut SpdyStream) -> Vec<u8> {
+@@ -189,7 +200,7 @@ async fn go_spdystream_client_against_rk_stream_server() {
+         .stdout(Stdio::piped())
+         .spawn()
+         .expect("spawn go client");
+-    let lines = lines_of(child.stdout.take().unwrap());
++    let (lines, held) = lines_of(child.stdout.take().unwrap());
+ 
+     let (tcp, _) = timeout(T, listener.accept()).await.unwrap().unwrap();
+     tcp.set_nodelay(true).unwrap();
+@@ -198,8 +209,11 @@ async fn go_spdystream_client_against_rk_stream_server() {
+     let (push_tx, push_rx) = oneshot::channel();
+     let server = tokio::spawn(rust_server(session, push_tx));
+ 
+-    let status = tokio::task::spawn_blocking(move || child.wait())
+-        .await
++    let status = tokio::task::spawn_blocking(move || child.wait()).await;
++    let resume = held.recv_timeout(T).expect("reader at final marker");
++    // Poll assertions first. Release the real marker only if collection yields.
++    tokio::join!(biased; async {
++    let status = status
+         .unwrap()
+         .unwrap();
+     let output: Vec<String> = lines.try_iter().collect();
+@@ -223,6 +237,7 @@ async fn go_spdystream_client_against_rk_stream_server() {
+     // The Go client sent GOAWAY and closed: the connection future completes cleanly.
+     timeout(T, conn).await.unwrap().unwrap().unwrap();
+     timeout(T, server).await.unwrap().unwrap();
++    }, async { resume.send(()).unwrap() });
+ }
+ 
+ // -------------------------------------------------------------------------------------
+@@ -237,7 +252,7 @@ async fn rk_stream_client_against_go_spdystream_server() {
+         .stdout(Stdio::piped())
+         .spawn()
+         .expect("spawn go server");
+-    let lines = lines_of(child.stdout.take().unwrap());
++    let (lines, held) = lines_of(child.stdout.take().unwrap());
+     let first = lines.recv_timeout(T).expect("LISTENING line");
+     let addr = first
+         .strip_prefix("LISTENING ")
+@@ -392,8 +407,11 @@ async fn rk_stream_client_against_go_spdystream_server() {
+     session.close();
+     drop(session);
+     timeout(T, conn).await.unwrap().unwrap().unwrap();
+-    let status = tokio::task::spawn_blocking(move || child.wait())
+-        .await
++    let status = tokio::task::spawn_blocking(move || child.wait()).await;
++    let resume = held.recv_timeout(T).expect("reader at final marker");
++    // Poll assertions first. Release the real marker only if collection yields.
++    tokio::join!(biased; async {
++    let status = status
+         .unwrap()
+         .unwrap();
+     let output: Vec<String> = lines.try_iter().collect();
+@@ -409,4 +427,5 @@ async fn rk_stream_client_against_go_spdystream_server() {
+             "missing {check}: {output:#?}"
+         );
+     }
++    }, async { resume.send(()).unwrap() });
+ }

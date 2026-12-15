@@ -26,9 +26,9 @@ jobs:
         run: |
           set -euo pipefail
           . wf/.github/goi-verify/params.env
-          if [ "${{ matrix.side }}" = head ]; then c=$HEAD_COMMIT; else c=${NC_COMMIT:-}; fi
+          if [ "${{ matrix.side }}" = head ]; then c=$HEAD_COMMIT; else c=${NC_BASE:-}; fi
           echo "commit=$c" >> "$GITHUB_OUTPUT"
-          [ -n "$c" ] || echo "::notice::no NC_COMMIT set; nc side skipped"
+          [ -n "$c" ] || echo "::notice::no NC_BASE set; nc side skipped"
       - uses: actions/checkout@v4
         if: steps.p.outputs.commit != ''
         with:
@@ -41,6 +41,17 @@ jobs:
           set -euo pipefail
           cd src; got=$(git rev-parse HEAD); echo "### ${{ matrix.side }}: $got" >> "$GITHUB_STEP_SUMMARY"
           case "$got" in "${{ steps.p.outputs.commit }}"*) ;; *) echo "checked out $got, want ${{ steps.p.outputs.commit }}"; exit 1;; esac
+      - name: Recreate the NC tree (nc side)
+        if: steps.p.outputs.commit != '' && matrix.side == 'nc'
+        run: |
+          set -euo pipefail
+          . wf/.github/goi-verify/params.env
+          cd src
+          echo "$NC_PATCH_SHA256  ../wf/.github/goi-verify/nc.patch" | sha256sum -c -
+          git apply --index ../wf/.github/goi-verify/nc.patch
+          t=$(git write-tree); b=$(git ls-files -s crates/rk-stream/tests/go_interop.rs | cut -d' ' -f2)
+          echo "### nc: tree $t (want $NC_TREE), go_interop.rs blob $b (want $NC_BLOB)" >> "$GITHUB_STEP_SUMMARY"
+          [ "$t" = "$NC_TREE" ] && [ "$b" = "$NC_BLOB" ] || { echo "NC tree mismatch"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         if: steps.p.outputs.commit != ''
       - uses: actions/setup-go@v5
