@@ -475,6 +475,7 @@ impl ExportPlanner<'_> {
         let (plural, group) = name.split_once('.').unwrap_or((name, ""));
         let gp = (group.to_owned(), plural.to_owned());
         let res = (|| -> Result<CompiledCrd, String> {
+            super::crd_v1beta1::no_repeated_members(&kv.value)?;
             let (mut crd, d) = decode_typed::<CustomResourceDefinition>(&kv.value)?;
             check_meta(&d.meta, "", name)?;
             rk_crd::validation::set_defaults(&mut crd);

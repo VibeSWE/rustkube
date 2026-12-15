@@ -117,7 +117,20 @@ pub fn v1beta1_to_v1(raw: &[u8]) -> Result<Option<Converted>, String> {
     let root = obj
         .as_object_mut()
         .ok_or_else(|| "not a JSON object".to_owned())?;
-    typed_decode(root)?;
+    // F-329-A2-R7-4: the typed decode reads integers from their token spelling, as
+    // Go's ParseInt does (`-0` is the integer 0, which the float parse above loses).
+    match int_spelled_negative_zero(raw) {
+        None => typed_decode(root)?,
+        Some(probe) => {
+            let super::bundle::Strict(probe) = serde_json::from_slice(&probe)
+                .map_err(|e| format!("{KIND} value is not decodable JSON: {e}"))?;
+            typed_decode(
+                probe
+                    .as_object()
+                    .ok_or_else(|| "not a JSON object".to_owned())?,
+            )?;
+        }
+    }
     apply_v1beta1_defaults(root)?;
     let spec = object_at(root, "spec")?;
     spec_to_v1(spec)?;
@@ -144,11 +157,11 @@ pub fn v1beta1_to_v1(raw: &[u8]) -> Result<Option<Converted>, String> {
 /// `apiextensions.k8s.io/v1beta1` JSON K3s v1.37.3 stores, self-checked by
 /// converting it back.
 pub fn v1_to_v1beta1_storage(raw: &[u8]) -> Result<Vec<u8>, String> {
+    no_repeated_members(raw)?;
     let (crd, _) = decode_typed::<CustomResourceDefinition>(raw)?;
     let mut json = Vec::with_capacity(raw.len() * 2);
     rk_wire::encode_json(&crd, &mut json).map_err(|e| format!("{KIND} JSON encode: {e}"))?;
-    let mut obj: Value =
-        serde_json::from_slice(&json).map_err(|e| format!("{KIND} JSON re-parse: {e}"))?;
+    let mut obj = reparse(&json)?;
     let root = obj
         .as_object_mut()
         .ok_or_else(|| "not a JSON object".to_owned())?;
@@ -176,6 +189,64 @@ pub fn v1_to_v1beta1_storage(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// F-329-A2-R7-3: refuses a repeated member anywhere in a stored JSON CRD value
+/// (no API server writes one), read before the typed decode, which keeps the last
+/// of them. Other values (protobuf, encrypted) are left to that decode.
+pub(crate) fn no_repeated_members(raw: &[u8]) -> Result<(), String> {
+    if raw.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Ok(());
+    }
+    serde_json::from_slice::<super::bundle::Strict>(raw)
+        .map(|_| ())
+        .map_err(|e| format!("{KIND} value cannot be exported faithfully: {e}"))
+}
+
+/// F-329-A2-R7-3: the encoded `v1` JSON of a decoded CRD, parsed duplicate-aware:
+/// raw JSON it carries verbatim (`managedFields[].fieldsV1`, schema `default`,
+/// `example` and `enum` members, also out of a protobuf value) can repeat a member,
+/// which a last-wins parse would drop before the conversion or its self-check.
+fn reparse(json: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice::<super::bundle::Strict>(json)
+        .map(|super::bundle::Strict(v)| v)
+        .map_err(|e| format!("{KIND} cannot be exported faithfully: {e}"))
+}
+
+/// `raw` with every integer-spelled `-0` token (outside strings, with no fraction
+/// or exponent) respelled ` 0`, when it has one: Go's `ParseInt("-0")` is 0, while
+/// the float parse of the duplicate-aware reader makes it `-0.0`, which an integer
+/// field refuses. Only the typed probe reads it; free-form JSON keeps `-0`.
+fn int_spelled_negative_zero(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Option<Vec<u8>> = None;
+    let (mut in_str, mut esc) = (false, false);
+    let mut prev_digit = false;
+    for (i, &b) in raw.iter().enumerate() {
+        if in_str {
+            match (esc, b) {
+                (true, _) => esc = false,
+                (false, b'\\') => esc = true,
+                (false, b'"') => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        }
+        let next = |k: usize| raw.get(i + k).copied();
+        if b == b'-'
+            && !prev_digit
+            && next(1) == Some(b'0')
+            && !matches!(next(2), Some(b'0'..=b'9' | b'.' | b'e' | b'E'))
+        {
+            if let Some(c) = out.get_or_insert_with(|| raw.to_vec()).get_mut(i) {
+                *c = b' ';
+            }
+        }
+        prev_digit = matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-');
+    }
+    out
+}
+
 /// A CRD as upstream sees it after decoding, for comparison: its `v1` JSON
 /// with upstream's decode defaults applied (`apiextensions/v1/defaults.go:30-61`,
 /// plus those a K3s read of the v1beta1 form adds, `v1beta1/defaults.go:30-82`),
@@ -187,8 +258,7 @@ pub fn v1_to_v1beta1_storage(raw: &[u8]) -> Result<Vec<u8>, String> {
 pub(crate) fn v1_view(crd: &CustomResourceDefinition) -> Result<Vec<u8>, String> {
     let mut json = Vec::new();
     rk_wire::encode_json(crd, &mut json).map_err(|e| format!("{KIND} JSON encode: {e}"))?;
-    let mut obj: Value =
-        serde_json::from_slice(&json).map_err(|e| format!("{KIND} JSON re-parse: {e}"))?;
+    let mut obj = reparse(&json)?;
     let root = obj
         .as_object_mut()
         .ok_or_else(|| "not a JSON object".to_owned())?;
@@ -371,6 +441,10 @@ fn unset_slice(v: Option<&Value>) -> bool {
 /// which the typed decoder refuses for an integer field (`9443.0`, `9443e0`).
 /// Free-form JSON (`default`, `example`, `enum`, preserved payloads) is
 /// normalized only afterwards, by the Go encoding of the converted object.
+///
+/// F-329-A2-R7-4: when a value has two type errors, which one is reported first
+/// (and the path named for a top-level field, here `versions[last]`) can differ
+/// from Go's; either way the value is refused.
 fn typed_decode(root: &Map<String, Value>) -> Result<(), String> {
     let mut probe = root.clone();
     probe.insert("apiVersion".to_owned(), Value::from(API_VERSION_V1));
@@ -454,6 +528,10 @@ fn objects<'a>(
         Some(Value::Array(a)) => a
             .iter_mut()
             .map(|v| {
+                // F-329-A2-R7-4: a `null` element is a zero-valued struct, as in Go.
+                if v.is_null() {
+                    *v = Value::Object(Map::new());
+                }
                 v.as_object_mut()
                     .ok_or_else(|| format!("`{k}` item is not a JSON object"))
             })
@@ -513,6 +591,10 @@ fn columns_to_v1(cols: &mut Value) -> Result<(), String> {
         };
     };
     for c in items {
+        // F-329-A2-R7-4: a `null` column is a zero-valued struct, as in Go.
+        if c.is_null() {
+            *c = Value::Object(Map::new());
+        }
         let c = c
             .as_object_mut()
             .ok_or_else(|| "printer column is not a JSON object".to_owned())?;
