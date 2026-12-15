@@ -653,13 +653,28 @@ fn schedule_onto(
     }
 }
 
-/// F-326 D26: at the startup signal the stale worker's barrier write has
-/// failed (every write fails until then) and it is untainted
-/// `Ready=Unknown`; the server's scheduler (held behind the controller's
-/// [`WorkerBarrier`]) has no candidate for a Pod pinned to it, while a live
-/// worker schedules at once. Once the retry lands the worker is released
-/// and filtered by its taint. Both health owners (`--no-controllers` is
-/// [`NodeHealthOwner::Server`]).
+/// Forgets the pending Pod [`schedule_onto`] created as `pod_name`.
+fn forget_pod(
+    core: &mut rk_scheduler::SchedulerCore<Arc<rk_scheduler::FakeClock>>,
+    pod_name: &str,
+) {
+    let mut p = Pod::default();
+    p.metadata.namespace = "default".to_owned();
+    p.metadata.name = pod_name.to_owned();
+    p.metadata.uid = format!("uid-{pod_name}");
+    p.metadata.resource_version = "2".to_owned();
+    core.on_pod_event(&InformerEvent::Deleted(Arc::new(rk_scheduler::PodObject(
+        p,
+    ))));
+}
+
+/// F-326 D26 (r11): at the startup signal the stale worker's barrier write
+/// has failed (every write fails until then) and it is untainted
+/// `Ready=Unknown`. A scheduler run listing both workers (its renewal gate)
+/// has no candidate for a Pod pinned to it; the live worker schedules once
+/// this scheduler observes its Lease renewal, while the stale one, never
+/// renewed, stays out even after its barrier retry lands. Both health
+/// owners (`--no-controllers` is [`NodeHealthOwner::Server`]).
 #[tokio::test(start_paused = true)]
 async fn d26_no_pod_binds_to_an_unproven_worker_while_others_proceed() {
     for health in [NodeHealthOwner::NodeLifecycle, NodeHealthOwner::Server] {
@@ -671,27 +686,36 @@ async fn d26_no_pod_binds_to_an_unproven_worker_while_others_proceed() {
         // an event during its backoff may run it again before the signal.
         client.fail_updates_of("w-pod", u32::MAX, 503);
         let ipam = SharedIpam::new(policy());
-        let barrier = WorkerBarrier::new();
         let (tx, rx) = oneshot::channel();
         let ctl = ShutdownController::new();
-        let task = tokio::spawn(run_node_controller_with_barrier(
+        let task = tokio::spawn(run_node_controller_with_join(
             client.clone(),
             String::new(),
             ipam.clone(),
             Some(Duration::from_secs(40)),
             health,
             Some(tx),
-            Some(Arc::clone(&barrier)),
             ctl.signal(),
         ));
         assert_eq!(within("initial pass", rx).await.ok(), Some(true));
         let opts = rk_scheduler::SchedulerOptions {
-            worker_barrier: Some(Arc::clone(&barrier)),
+            renewal_gate: Some(rk_scheduler::RenewalGateOptions::default()),
             ..rk_scheduler::SchedulerOptions::default()
         };
         let clock = rk_scheduler::FakeClock::new();
         let mut core = rk_scheduler::SchedulerCore::new(&opts, Arc::clone(&clock));
         let stored = api.list::<Node>();
+        let leases = api.list::<rk_api_coordination::Lease>();
+        core.begin_renewal_gate(
+            &stored
+                .iter()
+                .map(|n| Arc::new(rk_scheduler::NodeObject(n.clone())))
+                .collect::<Vec<_>>(),
+            &leases
+                .iter()
+                .map(|l| Arc::new(rk_scheduler::LeaseObject(l.clone())))
+                .collect::<Vec<_>>(),
+        );
         let w = api.get::<Node>("", "w-pod").unwrap();
         assert!(
             w.spec.taints.is_empty(),
@@ -706,10 +730,22 @@ async fn d26_no_pod_binds_to_an_unproven_worker_while_others_proceed() {
             None,
             "{health:?}: w-pod is a candidate at the startup signal"
         );
+        forget_pod(&mut core, "to-w-pod");
+        let ok_lease = leases.iter().find(|l| l.metadata.name == "w-ok").unwrap();
+        let mut renewed = ok_lease.clone();
+        renewed.metadata.resource_version = format!("{}9", ok_lease.metadata.resource_version);
+        renewed.spec.renew_time = Some(MicroTime::from_unix(unix_now() + 1, 0));
+        assert!(
+            core.on_lease_event(&InformerEvent::Modified {
+                old: Arc::new(rk_scheduler::LeaseObject(ok_lease.clone())),
+                new: Arc::new(rk_scheduler::LeaseObject(renewed)),
+            }),
+            "{health:?}: w-ok's renewal releases it"
+        );
         assert_eq!(
             schedule_onto(&mut core, &clock, &[], "to-w-ok", "w-ok").as_deref(),
             Some("w-ok"),
-            "{health:?}: a live worker schedules"
+            "{health:?}: a renewed live worker schedules"
         );
         client.stop_failing_updates();
         let start = tokio::time::Instant::now();
@@ -724,8 +760,9 @@ async fn d26_no_pod_binds_to_an_unproven_worker_while_others_proceed() {
         assert_eq!(
             schedule_onto(&mut core, &clock, &[tainted], "to-w-pod-2", "w-pod"),
             None,
-            "{health:?}: released w-pod is filtered by its taint"
+            "{health:?}: w-pod, never renewed, stays out"
         );
+        assert!(core.is_renewal_held("w-pod"));
         ctl.shutdown();
         within("controller stop", task).await.unwrap();
     }
