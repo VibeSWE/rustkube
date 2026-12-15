@@ -133,10 +133,13 @@ pub(crate) fn export_hpa(raw: &[u8]) -> Result<(Vec<u8>, ObjectMeta, bool), Stri
 
 /// Converts a PersistentVolume for K3s, deriving every node-local volume
 /// from API state alone (RC16FA-11, r11):
-/// - an adopted `rancher.io/local-path` PV ([`is_adopted_local_path`]) goes
-///   back as the ORIGINAL K3s object its import-time record holds, only while
-///   the live PV still is that object ([`check_live`], [`export_original`]);
-///   without a usable record it is refused;
+/// - a PV whose storage name has an import-time adoption record goes back as
+///   the ORIGINAL K3s object that record holds, only while the live PV still
+///   is that object ([`check_live`], [`export_original`]). The record is
+///   looked up first, before any classification by source, class or
+///   annotation (RC16FA-11-R11-01), so a replacement or a lost annotation is
+///   a mismatch; an adopted `rancher.io/local-path` PV
+///   ([`is_adopted_local_path`]) without a usable record is refused;
 /// - a RustKube-provisioned `local.csi.rustkube.io` PV is derived from its
 ///   own immutable spec: the `local.csi.rustkube.io/path` volume attribute
 ///   and the hostname affinity pinning exactly one node (RC16FA-11-C);
@@ -161,9 +164,22 @@ pub(crate) fn export_hpa(raw: &[u8]) -> Result<(Vec<u8>, ObjectMeta, bool), Stri
 /// published).
 pub(crate) fn export_pv(
     raw: &[u8],
+    storage_name: &str,
     adopted: &BTreeMap<String, Result<AdoptedPvRecord, String>>,
 ) -> Result<(Vec<u8>, ObjectMeta, Option<ConvertedLocalPv>), String> {
     let (pv, d) = decode_typed::<PersistentVolume>(raw)?;
+    // RC16FA-11-R11-01: the import record decides first, by the PV's storage
+    // name, whatever the live object now looks like: a lost provisioner
+    // annotation or a same-name replacement with another source is a
+    // mismatch (mandatory), never a reason to skip the record.
+    if let Some(rec) = adopted.get(storage_name) {
+        let rec = rec
+            .as_ref()
+            .map_err(|e| format!("adopted PV `{storage_name}`: {e}"))?;
+        check_live(rec, &pv)?;
+        let (out, info) = export_original(rec)?;
+        return self_checked(out, info);
+    }
     let local_csi = pv
         .spec
         .persistent_volume_source
@@ -173,7 +189,7 @@ pub(crate) fn export_pv(
     if local_csi {
         export_provisioned(&pv, raw.len())
     } else {
-        export_non_csi(&pv, d, adopted)
+        export_non_csi(&pv, d)
     }
 }
 
@@ -181,25 +197,15 @@ pub(crate) fn export_pv(
 fn export_non_csi(
     pv: &PersistentVolume,
     d: super::plan::Decoded,
-    adopted: &BTreeMap<String, Result<AdoptedPvRecord, String>>,
 ) -> Result<(Vec<u8>, ObjectMeta, Option<ConvertedLocalPv>), String> {
     let name = &pv.metadata.name;
+    // A recorded PV was exported by [`export_pv`] already.
     if is_adopted_local_path(pv) {
-        let rec = match adopted.get(name) {
-            Some(Ok(rec)) => rec,
-            Some(Err(e)) => return Err(format!("adopted PV `{name}`: {e}")),
-            None => {
-                return Err(format!(
-                    "adopted PV `{name}` has no adoption record: the store was imported before \
-                     this build recorded each adopted K3s object (or the PV was created on \
-                     RustKube), so its original has no trustworthy rollback form; re-import \
-                     from K3s with this build"
-                ));
-            }
-        };
-        check_live(rec, pv)?;
-        let (out, info) = export_original(rec)?;
-        return self_checked(out, info);
+        return Err(format!(
+            "adopted PV `{name}` has no adoption record: the store was imported before this \
+             build recorded each adopted K3s object (or the PV was created on RustKube), so its \
+             original has no trustworthy rollback form; re-import from K3s with this build"
+        ));
     }
     let marked = pv.metadata.annotations.as_ref().is_some_and(|a| {
         a.contains_key(EXPORTED_LOCAL_PV_ANNOTATION)
