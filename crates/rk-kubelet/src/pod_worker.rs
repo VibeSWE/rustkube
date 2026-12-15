@@ -5413,8 +5413,8 @@ impl<E: KubeletEnv> Worker<E> {
     /// replacement of a stopped attempt the policy restarts, or a recorded
     /// `RestartContainer` resize), whether or not the runtime lists an
     /// incarnation: the pod is not done. The obligation rides on the
-    /// replacement's intent and ends once it is observed past it
-    /// ([`Entry::observe`]).
+    /// replacement's intent until launch ([`Self::consume_retry`]) or a
+    /// runtime observation past that intent.
     fn owes_replacement(&self, name: &str) -> bool {
         let Some(e) = self.st.journal.get(name) else {
             return false;
@@ -6691,33 +6691,25 @@ impl<E: KubeletEnv> Worker<E> {
         true
     }
 
-    /// F340-R5-1 / R5-3 (coordinator r6 (D)): the retry permission of
-    /// attempt `id` of container `name` (a definitely unstarted intent,
-    /// F340-R4-8) is consumed durably right before its `StartContainer`:
-    /// once the start is issued the attempt may run, so a crash from then
-    /// on recovers it as lost and never issues it again. `Err`: the write
-    /// failed, the permission stays and nothing may be started (the
-    /// `Created` record keeps the retry). Only a definite non-execution
-    /// restores it (the rollback of [`Self::start_or_confirm`] to the entry
-    /// from before the intent). A start holding no permission writes
-    /// nothing: the ordinary path gets no extra write.
+    /// F340-R6-1: a replacement still awaiting launch is owed even across
+    /// reboot. Spend that obligation and any definitely-unstarted retry in
+    /// one durable write immediately before StartContainer. After issuance
+    /// the payload may have run even if no subsequent listing survives.
+    /// Only confirmed nonexecution can then restore the previous entry.
     fn consume_retry(&mut self, name: &str, id: &str) -> Result<()> {
-        let Some(e) = self
+        let Some(before) = self
             .st
             .journal
             .get_mut(name)
-            .filter(|e| e.unstarted && e.current.id == id)
+            .and_then(|e| e.consume_start(id))
         else {
             return Ok(());
         };
-        e.unstarted = false;
-        let written = self.persist_journal();
-        if written.is_err() {
-            if let Some(e) = self.st.journal.get_mut(name) {
-                e.unstarted = true;
-            }
+        if let Err(e) = self.persist_journal() {
+            self.journal_restore(name, Some(before));
+            return Err(e);
         }
-        written
+        Ok(())
     }
 
     /// A journal write `start` depends on failed: reported (event and
