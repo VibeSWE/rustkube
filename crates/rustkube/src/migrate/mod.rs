@@ -10,10 +10,13 @@
 //! labels / specs / statuses byte-for-byte and maps revisions deterministically; the
 //! writer ([`write`]) installs the result as the server's checkpoint.
 //!
-//! The import is **deterministic**: the same source always yields the byte-identical
-//! checkpoint (its SHA-256 is reported, also by `--dry-run`), so a re-import is
-//! idempotent and an etcd snapshot and a kine database holding the same history yield
-//! the same store.
+//! The plan is **deterministic**, and so is a **plaintext** import (no `--kms-*`
+//! flags): the same source always yields the byte-identical checkpoint (its SHA-256 is
+//! reported, also by `--dry-run`), so a re-import is idempotent and an etcd snapshot
+//! and a kine database holding the same history yield the same store. A KMS import
+//! seals Secrets and its canary with fresh encryption randomness (RC16FA-05), so its
+//! reported SHA-256 covers that one encoding only: a dry run or a repeat import
+//! reports a different digest (RC16FA-11-R11-03).
 //!
 //! Every write is fail-safe: the checkpoint must fit the server's own
 //! `max_checkpoint_bytes`, a non-forced import never replaces a `store/` (even one
@@ -359,7 +362,8 @@ pub fn import(
         opts.reissue_legacy_sa_tokens,
     );
     // RC16FA-05: Secrets are sealed with the target's KMS (and the durable
-    // encryption marker bound) before the checkpoint is encoded.
+    // encryption marker bound) before the checkpoint is encoded. Sealing is
+    // randomized, so a KMS checkpoint digest covers this one encoding only.
     let enc = import_kms::build(opts.kms.as_ref()).map_err(|e| (e, None))?;
     let sealed = import_kms::seal(&mut plan, enc.as_ref()).map_err(|e| (e, None))?;
     let encoded = write::encode(&plan).map_err(|e| (e, None))?;
