@@ -45,6 +45,7 @@ pub(super) fn decide(
         None
     };
     let result = match entry.owner {
+        Owner::ClusterCa => root_ca(&mut live, original.as_ref(), coverage),
         Owner::ServerTrust => trust(&mut live, original.as_ref(), coverage),
         Owner::Label(..) => node(&mut live, original.as_ref(), coverage),
         _ => Err("unknown publisher"),
@@ -179,4 +180,62 @@ fn node(cm: &mut ConfigMap, base: Option<&ConfigMap>, coverage: Coverage) -> Res
     } else {
         Err("generated node settings carry operator metadata")
     }
+}
+
+fn root_ca(cm: &mut ConfigMap, base: Option<&ConfigMap>, coverage: Coverage) -> ResultAction {
+    use rk_controller_manager::rootca::{DESCRIPTION, DESCRIPTION_ANNOTATION, ROOT_CA_KEY};
+    if coverage != Coverage::All {
+        return Err("namespace CA history unavailable");
+    }
+    let description = cm
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(DESCRIPTION_ANNOTATION));
+    let published = description.is_some_and(|d| d == DESCRIPTION);
+    let data = cm.data.as_ref();
+    if let Some(original) = base {
+        let old = original.data.as_ref();
+        let same_ca = data.and_then(|m| m.get(ROOT_CA_KEY)) == old.and_then(|m| m.get(ROOT_CA_KEY));
+        let description_changed = original
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(DESCRIPTION_ANNOTATION))
+            != description;
+        if same_ca
+            && (!published
+                || (!description_changed && cm.data == original.data)
+                || data.is_some_and(|d| d.len() != 1))
+        {
+            return Ok(Action::Keep);
+        }
+    }
+    // The publisher replaces all data and the description, leaving
+    // everything else alone. Do not guess from optional aggregation trust.
+    if !published
+        || !data.is_some_and(|d| d.len() == 1 && d.get(ROOT_CA_KEY).is_some_and(|v| !v.is_empty()))
+    {
+        return Err("cannot separate namespace CA publication from user changes");
+    }
+    restore_key(
+        &mut cm.metadata.annotations,
+        DESCRIPTION_ANNOTATION,
+        base.and_then(|b| b.metadata.annotations.as_ref()),
+    );
+    if let Some(original) = base {
+        cm.data.clone_from(&original.data);
+        return Ok(Action::Restore);
+    }
+    if disposable(cm)
+        && data.and_then(|d| d.get(ROOT_CA_KEY)).is_some_and(|pem| {
+            let pem = pem.trim();
+            pem.starts_with("-----BEGIN CERTIFICATE-----")
+                && pem.ends_with("-----END CERTIFICATE-----")
+                && pem.matches("-----BEGIN CERTIFICATE-----").count() == 1
+        })
+    {
+        return Ok(Action::Drop);
+    }
+    Err("namespace CA has no original and is not a disposable publisher copy")
 }

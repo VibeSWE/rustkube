@@ -985,14 +985,7 @@ pub fn plan_export(
                 .iter()
                 .map(|kv| (kv.key.as_slice(), kv.value.as_slice())),
         ),
-        rbac: super::export_rbac::RbacRollback::new(
-            baseline.unwrap_or_default(),
-            super::export_rbac::cluster_ca(
-                src.kvs
-                    .iter()
-                    .map(|kv| (kv.key.as_slice(), kv.value.as_slice())),
-            ),
-        ),
+        rbac: super::export_rbac::RbacRollback::new(baseline.unwrap_or_default()),
         report: ExportReport {
             source_rksnap_sha256: rk_raft_store_snapshot::hex(&src.sha256),
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),

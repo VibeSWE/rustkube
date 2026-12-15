@@ -317,3 +317,85 @@ fn s6_node_config_recovers_imported_data_and_operator_metadata() {
         true,
     );
 }
+
+const ROOT: &str = "/registry/configmaps/kube-public/kube-root-ca.crt";
+const SOURCE_CA: &str = "-----BEGIN CERTIFICATE-----\nSzNTLUNB\n-----END CERTIFICATE-----\n";
+const WINDOW_CA: &str =
+    "-----BEGIN CERTIFICATE-----\nUlVTVEtVQkUtQ0E=\n-----END CERTIFICATE-----\n";
+
+fn root_maps() -> (ConfigMap, ConfigMap) {
+    use rk_controller_manager::rootca::{DESCRIPTION, DESCRIPTION_ANNOTATION};
+    let mut source = cm(ROOT);
+    source.data = Some([("ca.crt".to_owned(), SOURCE_CA.to_owned())].into());
+    source.metadata.annotations =
+        Some([("example.org/owner".to_owned(), "keep".to_owned())].into());
+    source.binary_data = Some([("extra".to_owned(), Some(vec![255, 0]))].into());
+    let mut changed = source.clone();
+    changed.data = Some([("ca.crt".to_owned(), WINDOW_CA.to_owned())].into());
+    changed
+        .metadata
+        .annotations
+        .as_mut()
+        .unwrap()
+        .insert(DESCRIPTION_ANNOTATION.to_owned(), DESCRIPTION.to_owned());
+    changed.metadata.labels = Some([("window".to_owned(), "keep".to_owned())].into());
+    (source, changed)
+}
+
+#[test]
+fn s6_root_ca_rollback_without_aggregation() {
+    let (source, changed) = root_maps();
+    for stale in [true, false] {
+        let mut base = vec![(ROOT, pb(source.clone()))];
+        if stale {
+            let mut ext = cm(EXTENSION_AUTH_KEY);
+            ext.metadata.uid = "uid-extension".to_owned();
+            ext.data = Some([("client-ca-file".to_owned(), SOURCE_CA.to_owned())].into());
+            base.push((EXTENSION_AUTH_KEY, pb(ext)));
+        }
+        let out = rollback(
+            &format!("s6-no-aggregation-{stale}"),
+            &base,
+            &[(ROOT, pb(changed.clone()))],
+            false,
+        );
+        assert_eq!(
+            exported(&out, ROOT).data,
+            source.data,
+            "rollback kept window CA with aggregation disabled"
+        );
+    }
+}
+
+#[test]
+fn s6_root_ca_retains_uid_and_operator_bytes() {
+    let (source, changed) = root_maps();
+    let mut ext = cm(EXTENSION_AUTH_KEY);
+    ext.metadata.uid = "uid-extension".to_owned();
+    ext.data = Some([("client-ca-file".to_owned(), WINDOW_CA.to_owned())].into());
+    let base = [(ROOT, pb(source.clone())), (EXTENSION_AUTH_KEY, pb(ext))];
+    let out = rollback(
+        "s6-retain-root",
+        &base,
+        &[(ROOT, pb(changed.clone()))],
+        false,
+    );
+    let restored = exported(&out, ROOT);
+    assert_eq!(restored.metadata.uid, source.metadata.uid);
+    assert_eq!(restored.metadata.annotations, source.metadata.annotations);
+    assert_eq!(restored.metadata.labels, changed.metadata.labels);
+    assert_eq!(restored.binary_data, source.binary_data);
+    assert_eq!(restored.data, source.data);
+    rollback(
+        "s6-legacy-root",
+        &base,
+        &[
+            (
+                BASELINE_COMPLETE_KEY,
+                b"rustkube.io/import-baseline/v1".to_vec(),
+            ),
+            (ROOT, pb(changed)),
+        ],
+        true,
+    );
+}

@@ -805,6 +805,9 @@ const K3S_CA_PEM: &str =
 /// `kube-root-ca.crt` of `ns` as a root-CA publisher writes it.
 fn root_ca_map(ns: &str, pem: &str) -> ConfigMap {
     let mut cm = ConfigMap::default();
+    use rk_controller_manager::rootca::{DESCRIPTION, DESCRIPTION_ANNOTATION};
+    cm.metadata.annotations =
+        Some([(DESCRIPTION_ANNOTATION.to_owned(), DESCRIPTION.to_owned())].into());
     cm.metadata.name = "kube-root-ca.crt".to_owned();
     cm.metadata.namespace = ns.to_owned();
     cm.data = Some([("ca.crt".to_owned(), pem.to_owned())].into());
