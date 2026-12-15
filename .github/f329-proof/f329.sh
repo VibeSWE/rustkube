@@ -73,14 +73,25 @@
 #   r15_03b_checkpointed_copy_control_imported  (r11, [F-329], carried) a real K3s kine/SQLite state.db (stock v1beta1 CRDs)
 #                                         after PRAGMA wal_checkpoint(TRUNCATE) imports (rc 0); the rollback-tail exit-4 leg is INFO
 #   f329_rejects_reported_info            INFO: every reject the strict import reported (NEG: the rc16 CRD rejects)
-# r13 (coordinator 2026-12-15, HELD until r13 READY; audit2 r12 ids; sides NEG wave5 75adf0c20, NEG12 r12 8d601fb99, POS r13):
-#   expectations by SOURCE FORM: bundle input with a repeated member anywhere (envelope, list item, definition, CR) = exit 3,
-#   error.kind corrupt naming the key, every mode (the r11/r12 exit-6 bundle dup rows are renamed *_r13_*_exit3); snapshot
-#   (etcd) values keep the per-CRD mandatory reject, exit 6. [F-329-A2-R8-1] pending listKind rename kept by K3s (conflict)
-#   -> exit 6 everywhere + a bundle CRD without metadata.uid -> exit 6; [F-329-A2-R8-3] item resourceVersion repeated (both
-#   orders) -> 3; [F-329-A2-R8-4] two different marked copies (both orders) -> 3; [F-329-A2-R8-5] literal marker-spelled key
-#   imports and is preserved when served; [F-329-A2-R7-3] reachable on every side via a fixture + clean export control;
-#   INFO: [F-329-A2-R8-2] protobuf CRD with a repeated fieldsV1 f:spec, [F-329-A2-R8-6] bundle generation -0 / -0.0 / -0e0.
+# r13b (coordinator 2026-12-15 READY: audit2 r13 0 blockers; NEG wave5 75adf0c20, NEG12 r12r 8d601fb99, POS r13e 3251a6b61):
+#   bundle input with a repeated member anywhere (envelope, list item, definition, CR) = exit 3, error.kind corrupt naming the
+#   key, every mode; snapshot (etcd / kine) values with a repeated member = per-CRD mandatory reject, exit 6; every
+#   Planner::crd failure is mandatory: exit 6 in --precheck, --precheck --skip-rejects, import and import --skip-rejects, a
+#   mandatory reject naming the CRD key, nothing written. Counted:
+#   [F-329-A2-R5-1] f329_r13_{etcd,kine}_crd_key_{empty,extra_segment,other_name}_exit6: a valid v1 CRD keyns.f329.example.com
+#        under a key whose suffix is empty / keyns.f329.example.com/extra / gizmos.f329.example.com (+ its CR); control
+#        f329_r13_etcd_crd_key_matching_control ([parity]): under its matching key nothing rejects keyns
+#        + bundle form f329_r13_bundle_crd_name_with_a_slash_exit6[_skip_rejects] (metadata.name gadgets.f329b.example.com/extra)
+#   [F-329-A2-R8-1] f329_r13_snapshot_listkind_pending_rename_exit6 (etcd) + f329_r13_kine_listkind_pending_rename_exit6 (the
+#        exact K3s-stored values), f329_r13_{etcd,kine}_crd_missing_uid_exit6, f329_r13_bundle_crd_missing_uid_exit6[_skip_rejects]
+#   [F-329-A2-R8-2] f329_r13_{etcd,kine}_protobuf_crd_{fieldsv1,schema}_duplicate_exit6: a protobuf CRD whose managedFields
+#        fieldsV1 repeats f:spec / whose schema example repeats a member (same-length byte patch of the K3s protobuf)
+#   [F-329-A2-R8-3/4] bundle repeated item resourceVersion / two conflicting repeated copies, both orders: exit 3
+#   [F-329-A2-R8-5] the literal marker-spelled key imports and is preserved when served
+#   [F-329-A2-R8-6] bundle metadata.generation -0 imports (exit 0, zero rejects); -0.0 / -0e0 exit 6
+#   [F-329-A2-R7-3] export fixture reachable on every side + repeated-member export (exit 6)
+#   [F-329-A2-R6-4] f329_r13_kine_crd_value_duplicate_json_member_exit6 (the etcd row is f329_r11_crd_value_duplicate_json_member_exit6)
+#   kine rows ([10]) copy the checkpointed real K3s kine state.db of [9](b) and INSERT the planted rows as kine writes a create.
 # r12 (coordinator 2026-12-15 READY, audit2 r11 ids; NEG = wave5 75adf0c20, POS = r12 8d601fb99):
 #   f329_r12_crd_empty_plural_name_exit6 / f329_r12_crd_254_byte_name_exit6  ([F-329-A2-R7-1]) a K3s snapshot holding a CRD whose
 #        full name is invalid (".f329.example.com" with an empty plural; a 254-byte name): plain import and --skip-rejects both
@@ -131,7 +142,18 @@ declare -A TAG=([f329_bigint_exact_import_export]="[F-329-A2-1]" [f329_r9_decima
   [f329_r13_bundle_two_conflicting_marked_crds_ba_exit3]="[F-329-A2-R8-4]" [f329_r13_bundle_two_conflicting_marked_crds_ba_exit3_skip_rejects]="[F-329-A2-R8-4]"
   [f329_r13_snapshot_listkind_pending_rename_exit6]="[F-329-A2-R8-1]" [f329_r13_bundle_crd_missing_uid_exit6]="[F-329-A2-R8-1]" [f329_r13_bundle_crd_missing_uid_exit6_skip_rejects]="[F-329-A2-R8-1]"
   [f329_r13_bundle_crd_literal_marker_key_imports]="[F-329-A2-R8-5]" [f329_r13_bundle_crd_literal_marker_key_imports_skip_rejects]="[F-329-A2-R8-5]" [f329_r13_bundle_crd_literal_marker_key_preserved]="[F-329-A2-R8-5]"
-  [f329_r13_export_crd_repeated_member_fixture_exit6]="[F-329-A2-R7-3]")
+  [f329_r13_export_crd_repeated_member_fixture_exit6]="[F-329-A2-R7-3]"
+  [f329_r13_bundle_cr_duplicate_member_exit3]="[F-329-A2-R7-2]" [f329_r13_bundle_cr_duplicate_member_exit3_skip_rejects]="[F-329-A2-R7-2]"
+  [f329_r13_bundle_generation_minus_zero_int_imports]="[F-329-A2-R8-6]" [f329_r13_bundle_generation_minus_zero_int_imports_skip_rejects]="[F-329-A2-R8-6]"
+  [f329_r13_bundle_generation_m00_float_exit6]="[F-329-A2-R8-6]" [f329_r13_bundle_generation_m00_float_exit6_skip_rejects]="[F-329-A2-R8-6]"
+  [f329_r13_bundle_generation_m0e0_float_exit6]="[F-329-A2-R8-6]" [f329_r13_bundle_generation_m0e0_float_exit6_skip_rejects]="[F-329-A2-R8-6]"
+  [f329_r13_etcd_protobuf_crd_fieldsv1_duplicate_exit6]="[F-329-A2-R8-2]" [f329_r13_etcd_protobuf_crd_schema_duplicate_exit6]="[F-329-A2-R8-2]"
+  [f329_r13_kine_protobuf_crd_fieldsv1_duplicate_exit6]="[F-329-A2-R8-2]" [f329_r13_kine_protobuf_crd_schema_duplicate_exit6]="[F-329-A2-R8-2]"
+  [f329_r13_etcd_crd_key_empty_exit6]="[F-329-A2-R5-1]" [f329_r13_etcd_crd_key_extra_segment_exit6]="[F-329-A2-R5-1]" [f329_r13_etcd_crd_key_other_name_exit6]="[F-329-A2-R5-1]"
+  [f329_r13_kine_crd_key_empty_exit6]="[F-329-A2-R5-1]" [f329_r13_kine_crd_key_extra_segment_exit6]="[F-329-A2-R5-1]" [f329_r13_kine_crd_key_other_name_exit6]="[F-329-A2-R5-1]"
+  [f329_r13_etcd_crd_missing_uid_exit6]="[F-329-A2-R8-1]" [f329_r13_kine_crd_missing_uid_exit6]="[F-329-A2-R8-1]" [f329_r13_kine_listkind_pending_rename_exit6]="[F-329-A2-R8-1]"
+  [f329_r13_kine_crd_value_duplicate_json_member_exit6]="[F-329-A2-R6-4]"
+  [f329_r13_bundle_crd_name_with_a_slash_exit6]="[F-329-A2-R5-1]" [f329_r13_bundle_crd_name_with_a_slash_exit6_skip_rejects]="[F-329-A2-R5-1]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -317,12 +339,15 @@ ex = v1crd("gadgets.f329b.example.com", False, "32")
 ex["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["example"] = {"\x00rk-migrate:repeated-members": 1}
 exl = json.dumps(ex); assert exl.count('"\\u0000rk-migrate:repeated-members": 1') == 1
 raw("r85-marker.json", [ns, exl, cr, cm])
-# r13 A2-R8-6 (nonblocking, INFO): metadata.generation spelled -0 / -0.0 / -0e0 on a clean v1 CRD
+# r13 A2-R8-6 (counted): metadata.generation spelled -0 (imports) / -0.0 / -0e0 (exit 6) on a clean v1 CRD
 g = json.dumps(v1crd("gadgets.f329b.example.com", False, "33")); assert g.count('"generation": 1') == 1
 for n, tok in (("r86-m0", "-0"), ("r86-m00", "-0.0"), ("r86-m0e0", "-0e0")):
     raw(n + ".json", [ns, g.replace('"generation": 1', '"generation": ' + tok), cr, cm])
+# r13b A2-R5-1 (bundle form): a pruning v1 CRD whose metadata.name has a slash (keys under an extra path segment) + its CR
+sl = v1crd("gadgets.f329b.example.com", False, "34"); sl["metadata"]["name"] = "gadgets.f329b.example.com/extra"
+raw("r51-slash.json", [ns, sl, cr, cm])
 PY
-for v in malformed beta-item duplicate list-untyped dup-member undotted-group list-itemdup list-envdup cr-dup r83-11-9 r83-9-11 r83-ctl r84-ab r84-ba r81-nouid r85-marker r86-m0 r86-m00 r86-m0e0; do
+for v in malformed beta-item duplicate list-untyped dup-member undotted-group list-itemdup list-envdup cr-dup r83-11-9 r83-9-11 r83-ctl r84-ab r84-ba r81-nouid r85-marker r86-m0 r86-m00 r86-m0e0 r51-slash; do
   for m in plain skip-rejects; do
     extra=(); sfx=; [ "$m" = skip-rejects ] && { extra=(--skip-rejects); sfx=_skip_rejects; }
     src=$W/r5/$v.json; dd=$W/r5-dd-$v-$m; before=$(sha256sum "$src" | cut -c1-64)
@@ -368,10 +393,12 @@ sys.exit(0 if e.get("kind") == "corrupt" and sys.argv[2] in json.dumps(e) else 1
                  what="v1 CRD without metadata.uid + its CR + unrelated ConfigMap ($m): want exit 6 mandatory reject, no target (r13 A2-R8-1: every Planner::crd failure is mandatory)" ;;
       r85-marker) cn=f329_r13_bundle_crd_literal_marker_key_imports$sfx; ok=no; [ "$brc" = 0 ] && [ "$nrej" = 0 ] && ok=yes
                  what="one CRD whose schema example holds the literal key \\u0000rk-migrate:repeated-members once + its CR + unrelated ConfigMap ($m): want exit 0, zero rejects (r13 A2-R8-5; preservation checked when served)" ;;
-      r86-m0) cn=f329_r13_bundle_generation_minus_zero_int${sfx}_info; ok=no; [ "$brc" = 0 ] && ok=yes
-                 what="[F-329-A2-R8-6] metadata.generation -0 ($m): would-be PASS when exit 0 (integer zero)" ;;
-      r86-m00|r86-m0e0) cn=f329_r13_bundle_generation_${v#r86-}_float${sfx}_info; ok=no; [ "$brc" != 0 ] && ok=yes
-                 what="[F-329-A2-R8-6] metadata.generation ${v#r86-} ($m): would-be PASS when refused (stays a float)" ;;
+      r86-m0) cn=f329_r13_bundle_generation_minus_zero_int_imports$sfx; ok=no; [ "$brc" = 0 ] && [ "$nrej" = 0 ] && ok=yes
+                 what="clean v1 CRD with metadata.generation spelled -0 (an integer token, 0 as upstream reads it) + its CR + unrelated ConfigMap ($m): want exit 0, zero rejects (r13 A2-R8-6)" ;;
+      r86-m00|r86-m0e0) cn=f329_r13_bundle_generation_${v#r86-}_float_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
+                 what="clean v1 CRD with metadata.generation spelled ${v#r86-} (a float zero) + its CR + unrelated ConfigMap ($m): want exit 6 mandatory reject, refused like any fraction (r13 A2-R8-6)" ;;
+      r51-slash) cn=f329_r13_bundle_crd_name_with_a_slash_exit6$sfx; ok=no; [ "$brc" = 6 ] && grep -q 'gadgets.f329b.example.com/extra\[mandatory\]' <<<"$bsum" && ok=yes
+                 what="pruning v1 CRD whose metadata.name is gadgets.f329b.example.com/extra (keys under an extra path segment) + its CR + unrelated ConfigMap ($m): want exit 6 with a mandatory reject naming that key, no target (r13 A2-R5-1)" ;;
       list-untyped) cn=f329_r6_bundle_untyped_list_nonpruning_crd_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
                  what="apiextensions.k8s.io/v1 CustomResourceDefinitionList whose item omits apiVersion/kind, holding a preserveUnknownFields=true CRD + its CR + unrelated ConfigMap ($m): want exit 6" ;;
     esac
@@ -598,6 +625,11 @@ PY
   kc "$K3S_KC" get crd legacies.f329.example.com >/dev/null 2>&1 && die "legacies.f329.example.com could not be removed from the clean source"
 else PFU_WHY="etcdctl get of $LKEY failed: $(tail -c 200 "$O/etcdctl.err")"; fi
 
+# ec_val <key> <file>: the exact stored value bytes of one key (etcdctl -w json, base64; print-value-only appends a newline)
+ec_val() { ec get "$1" -w json 2>>"$O/etcdctl.err" | python3 -I -c 'import base64, json, sys
+kv = json.load(sys.stdin).get("kvs") or []
+if len(kv) != 1: sys.exit(1)
+sys.stdout.buffer.write(base64.b64decode(kv[0]["value"]))' >"$2"; }
 log "[2b] bad CRD values put straight into etcd (each with a dependent CR), one snapshot each, removed again"
 # kinds: undec = truncated v1beta1 JSON (r3); empty = an empty value (r4); noopen = valid CRD JSON without its opening '{' (r4)
 declare -A BAD_SNAP=() BAD_WHY=()
@@ -708,6 +740,10 @@ else
   if [ -z "$R81_WHY" ] && [ "${R81_NAMES%%/*}" = OldieCollection ] && [ "$(cut -d/ -f2 <<<"$R81_NAMES")" = OldieList ] && [ "$ncr" = 1 ]; then
     "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name r81 --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || R81_WHY="snapshot failed"
     R81_SNAP=$(ls -1 "$K3S_DATA"/server/db/snapshots/r81* 2>/dev/null | head -n 1 || true)
+    # r13b: the exact stored values, reused for the kine copy in [10]
+    { ec_val /registry/apiextensions.k8s.io/customresourcedefinitions/oldies.f329r8.example.com "$W/r81-oldies.val" \
+      && ec_val /registry/apiextensions.k8s.io/customresourcedefinitions/others.f329r8.example.com "$W/r81-others.val" \
+      && ec_val "/registry/f329r8.example.com/oldies/$NS/o1" "$W/r81-o1.val"; } || note "r13b R8-1: stored values not readable for the kine copy"
   else R81_WHY=${R81_WHY:-"K3s did not keep the listKind divergence (spec/accepted/reason $R81_NAMES, CRs $ncr)"}; fi
 fi
 kc "$K3S_KC" delete crd oldies.f329r8.example.com others.f329r8.example.com --ignore-not-found --wait=true --timeout=120s >>"$O/k3s-apply.log" 2>&1 || true
@@ -715,7 +751,7 @@ for _ in $(seq 1 30); do kc "$K3S_KC" get crd oldies.f329r8.example.com others.f
 kc "$K3S_KC" get crd oldies.f329r8.example.com >/dev/null 2>&1 && die "r81 CRDs could not be removed from the clean source"
 kc "$K3S_KC" get crd others.f329r8.example.com >/dev/null 2>&1 && die "r81 CRDs could not be removed from the clean source"
 
-# r13 A2-R8-2 (INFO): a v1 CRD stored as PROTOBUF whose managedFields fieldsV1 repeats f:spec. The bytes come from the K3s
+# r13 A2-R8-2 (counted since r13b): a v1 CRD stored as PROTOBUF whose managedFields fieldsV1 repeats f:spec. The bytes come from the K3s
 # API (Accept: application/vnd.kubernetes.protobuf = the storage envelope k8s\0 + runtime.Unknown); only the fieldsV1 raw
 # JSON is rewritten, then put under the CRD key. Snapshot r82; removed again.
 R82_SNAP=""; R82_WHY=""; R82_DESC="?"
@@ -809,12 +845,113 @@ PY
       || R82_WHY="stored value differs from the planted bytes"
     [ -n "$R82_WHY" ] || { "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name r82 --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || R82_WHY="snapshot failed"; }
     [ -n "$R82_WHY" ] || R82_SNAP=$(ls -1 "$K3S_DATA"/server/db/snapshots/r82* 2>/dev/null | head -n 1 || true)
+    ec_val "/registry/f329r8.example.com/pbdups/$NS/p1" "$W/r82/p1.val" || note "r13b R8-2 fieldsV1: Pbdup p1 not readable for the kine copy"
   fi
 fi
 kc "$K3S_KC" delete crd pbdups.f329r8.example.com --ignore-not-found --wait=true --timeout=120s >>"$O/k3s-apply.log" 2>&1 \
   || { ec del "$PBK" >>"$O/etcdctl.err" 2>&1; ec del --prefix /registry/f329r8.example.com/ >>"$O/etcdctl.err" 2>&1; }
 for _ in $(seq 1 30); do kc "$K3S_KC" get crd pbdups.f329r8.example.com >/dev/null 2>&1 || break; sleep 2; done
 [ -z "$(ec get "$PBK" --keys-only 2>/dev/null)" ] || die "r82 CRD key could not be removed from the clean source"
+# r13b A2-R8-2 (schema): a v1 CRD stored as PROTOBUF whose schema `example` (raw JSON, carried verbatim) repeats a member.
+# Created through the K3s API with example {"spec":{"a":2,"b":1}} (stored as compact sorted JSON), read back as protobuf, and
+# that exact JSON patched to {"spec":{"b":2,"b":1}} (the same length: no protobuf length changes). Snapshot r82s; removed again.
+R82S_SNAP=""; R82S_WHY=""; R82S_DESC="?"
+PBSK=/registry/apiextensions.k8s.io/customresourcedefinitions/pbschemas.f329r8.example.com
+mkdir -p "$W/r82s"
+if ! printf '{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"pbschemas.f329r8.example.com"},"spec":{"group":"f329r8.example.com","scope":"Namespaced","names":{"plural":"pbschemas","singular":"pbschema","kind":"Pbschema","listKind":"PbschemaList"},"versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true,"example":{"spec":{"a":2,"b":1}}}}}]}}' \
+     | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1; then R82S_WHY="CRD create failed (k3s-apply.log)"
+elif ! kc "$K3S_KC" wait --for=condition=Established --timeout=120s crd/pbschemas.f329r8.example.com >>"$O/k3s-apply.log" 2>&1; then R82S_WHY="CRD not Established"
+else
+  for _ in $(seq 1 20); do printf '{"apiVersion":"f329r8.example.com/v1","kind":"Pbschema","metadata":{"name":"s1","namespace":"%s"},"spec":{"a":1}}' "$NS" \
+    | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1 && break; sleep 2; done
+  python3 -I - "$K3S_KC" "$W/r82s" <<'PY' >>"$O/r82s.err" 2>&1 || R82S_WHY="kubeconfig credentials not extractable"
+import base64, os, re, sys
+t = open(sys.argv[1]).read(); d = sys.argv[2]; os.makedirs(d, exist_ok=True)
+for k, f in (("certificate-authority-data", "ca"), ("client-certificate-data", "crt"), ("client-key-data", "key")):
+    open(os.path.join(d, f), "wb").write(base64.b64decode(re.search(k + r":\s*(\S+)", t).group(1)))
+print(re.search(r"server:\s*(\S+)", t).group(1), file=open(os.path.join(d, "server"), "w"))
+PY
+  [ -n "$R82S_WHY" ] || curl -fsS --cacert "$W/r82s/ca" --cert "$W/r82s/crt" --key "$W/r82s/key" -H 'Accept: application/vnd.kubernetes.protobuf' \
+    "$(cat "$W/r82s/server")/apis/apiextensions.k8s.io/v1/customresourcedefinitions/pbschemas.f329r8.example.com" -o "$W/r82s/pb.bin" 2>>"$O/r82s.err" \
+    || R82S_WHY=${R82S_WHY:-"protobuf GET failed: $(tail -c 160 "$O/r82s.err" | tr '\n' ' ')"}
+  if [ -z "$R82S_WHY" ]; then
+    R82S_DESC=$(python3 -I -c 'import sys
+b = open(sys.argv[1], "rb").read(); old, new = b"{\"spec\":{\"a\":2,\"b\":1}}", b"{\"spec\":{\"b\":2,\"b\":1}}"
+assert b[:4] == b"k8s\x00", b[:8]
+n = b.count(old)
+if n != 1: raise SystemExit("the example JSON occurs %d times in the protobuf (want 1)" % n)
+open(sys.argv[2], "wb").write(b.replace(old, new))
+print("protobuf %d bytes; schema example %s -> %s" % (len(b), old.decode(), new.decode()))' "$W/r82s/pb.bin" "$W/r82s/pb-dup.bin" 2>>"$O/r82s.err") \
+      || R82S_WHY="protobuf patch failed: $(tail -c 200 "$O/r82s.err" | tr '\n' ' ')"
+  fi
+  if [ -z "$R82S_WHY" ]; then
+    ec put "$PBSK" <"$W/r82s/pb-dup.bin" >>"$O/etcdctl.err" 2>&1 || R82S_WHY="etcdctl put of the protobuf value failed"
+    note "r13b R8-2 schema planted at $PBSK: $R82S_DESC"
+    [ -n "$R82S_WHY" ] || { ec_val "$PBSK" "$W/r82s/stored.bin" && cmp -s "$W/r82s/stored.bin" "$W/r82s/pb-dup.bin"; } || R82S_WHY=${R82S_WHY:-"stored value differs from the planted bytes"}
+    ec_val "/registry/f329r8.example.com/pbschemas/$NS/s1" "$W/r82s/s1.val" || note "r13b R8-2 schema: Pbschema s1 not readable for the kine copy"
+    [ -n "$R82S_WHY" ] || { "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name r82s --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || R82S_WHY="snapshot failed"; }
+    [ -n "$R82S_WHY" ] || R82S_SNAP=$(ls -1 "$K3S_DATA"/server/db/snapshots/r82s* 2>/dev/null | head -n 1 || true)
+  fi
+fi
+kc "$K3S_KC" delete crd pbschemas.f329r8.example.com --ignore-not-found --wait=true --timeout=120s >>"$O/k3s-apply.log" 2>&1 \
+  || { ec del "$PBSK" >>"$O/etcdctl.err" 2>&1; ec del --prefix /registry/f329r8.example.com/pbschemas/ >>"$O/etcdctl.err" 2>&1; }
+for _ in $(seq 1 30); do kc "$K3S_KC" get crd pbschemas.f329r8.example.com >/dev/null 2>&1 || break; sleep 2; done
+[ -z "$(ec get "$PBSK" --keys-only 2>/dev/null)" ] || die "r82s CRD key could not be removed from the clean source"
+# r13b A2-R5-1: a valid (pruning, Established) v1 CRD keyns.f329.example.com whose etcd key suffix is not exactly its name:
+# kempty (empty suffix), kextra (keyns.f329.example.com/extra), kother (gizmos.f329.example.com); kok = the matching key
+# (control); nouid = a CRD nouids.f329.example.com without metadata.uid under its own key ([F-329-A2-R8-1]). Each with a CR,
+# one snapshot each, removed again. The value files are reused for the kine copies in [10].
+declare -A R51_SNAP=() R51_WHY=() R51_KEY=() R51_CRK=()
+r51_inject() { # kempty | kextra | kother | kok | nouid
+  local k=$1 ck rk pl=keyns
+  [ "$k" = nouid ] && pl=nouids
+  case $k in
+    kempty) ck=/registry/apiextensions.k8s.io/customresourcedefinitions/ ;;
+    kextra) ck=/registry/apiextensions.k8s.io/customresourcedefinitions/keyns.f329.example.com/extra ;;
+    kother) ck=/registry/apiextensions.k8s.io/customresourcedefinitions/gizmos.f329.example.com ;;
+    *) ck=/registry/apiextensions.k8s.io/customresourcedefinitions/$pl.f329.example.com ;;
+  esac
+  rk=/registry/f329.example.com/$pl/$NS/${k}-1; R51_KEY[$k]=$ck; R51_CRK[$k]=$rk
+  python3 -I - "$k" "$pl" "$NS" "$W/r51-$k.crd" "$W/r51-$k.cr" <<'PY' || { R51_WHY[$k]="value generation failed"; return; }
+import json, sys
+k, pl, ns, crdf, crf = sys.argv[1:6]
+Kind = pl[:-1].capitalize()
+names = {"plural": pl, "singular": pl[:-1], "kind": Kind, "listKind": Kind + "List"}
+schema = {"type": "object", "properties": {"spec": {"type": "object", "properties": {"size": {"type": "integer"}}}}}
+meta = {"name": pl + ".f329.example.com", "uid": "f329b000-0000-4000-8000-0000000051%02d" % len(k), "generation": 1,
+        "creationTimestamp": "2026-12-15T00:00:00Z"}
+if k == "nouid": meta.pop("uid")
+crd = {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "metadata": meta,
+       "spec": {"group": "f329.example.com", "scope": "Namespaced", "names": names, "conversion": {"strategy": "None"},
+                "versions": [{"name": "v1", "served": True, "storage": True, "schema": {"openAPIV3Schema": schema}}]},
+       "status": {"acceptedNames": names, "storedVersions": ["v1"],
+                  "conditions": [{"type": "NamesAccepted", "status": "True", "reason": "NoConflicts", "message": "",
+                                  "lastTransitionTime": "2026-12-15T00:00:00Z"},
+                                 {"type": "Established", "status": "True", "reason": "InitialNamesAccepted", "message": "",
+                                  "lastTransitionTime": "2026-12-15T00:00:00Z"}]}}
+open(crdf, "w").write(json.dumps(crd, separators=(",", ":")))
+cr = {"apiVersion": "f329.example.com/v1", "kind": Kind,
+      "metadata": {"name": k + "-1", "namespace": ns, "uid": "f329b000-0000-4000-8000-0000000052%02d" % len(k),
+                   "creationTimestamp": "2026-12-15T00:00:00Z", "generation": 1}, "spec": {"size": 1}}
+open(crf, "w").write(json.dumps(cr, separators=(",", ":")))
+PY
+  ec put "$ck" <"$W/r51-$k.crd" >>"$O/etcdctl.err" 2>&1 || { R51_WHY[$k]="etcdctl put of the CRD value failed"; }
+  ec put "$rk" <"$W/r51-$k.cr" >>"$O/etcdctl.err" 2>&1 || R51_WHY[$k]=${R51_WHY[$k]:-"etcdctl put of the CR failed"}
+  note "r13b $k: CRD $pl.f329.example.com planted at key '$ck', CR at $rk"
+  if [ -z "${R51_WHY[$k]:-}" ]; then
+    "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name "r51-$k" --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || R51_WHY[$k]="snapshot failed"
+    R51_SNAP[$k]=$(ls -1 "$K3S_DATA"/server/db/snapshots/r51-"$k"* 2>/dev/null | head -n 1 || true)
+  fi
+  ec del "$rk" >>"$O/etcdctl.err" 2>&1 || true; ec del "$ck" >>"$O/etcdctl.err" 2>&1 || true
+  # K3s may have reacted to the planted definition: drop anything it wrote under the CRD's own name or group
+  ec del "/registry/apiextensions.k8s.io/customresourcedefinitions/$pl.f329.example.com" >>"$O/etcdctl.err" 2>&1 || true
+  ec del --prefix "/registry/f329.example.com/$pl/" >>"$O/etcdctl.err" 2>&1 || true
+  sleep 2
+  [ -z "$(ec get "$ck" --keys-only 2>/dev/null)" ] && [ -z "$(ec get "$rk" --keys-only 2>/dev/null)" ] \
+    && [ -z "$(ec get "/registry/apiextensions.k8s.io/customresourcedefinitions/$pl.f329.example.com" --keys-only 2>/dev/null)" ] \
+    || die "r51 $k keys could not be removed from the clean source"
+}
+for k in kempty kextra kother kok nouid; do r51_inject "$k"; done
 BIG_SRC=$(bigvals "$K3S_KC"); note "bigints source (K3s API): $BIG_SRC"
 DEC_SRC=$(decvals "$K3S_KC"); note "decimals source (K3s API, raw): $DEC_SRC"
 STORED_SRC=$(stored bigints.f329big.example.com); note "K3s stores its own CRD (bigints) as: $STORED_SRC"
@@ -918,7 +1055,7 @@ print("; ".join(x.get("key", "?")[-60:] + " mandatory=" + str(x.get("mandatory")
   if [ "$plr" = 6 ] && [ "$skr" = 6 ] && [ -z "$wr" ]; then case_line "$cn" PASS "$why"
   else case_line "$cn" FAIL "$why (want exit 6 with and without --skip-rejects, nothing published)"; fi
 done
-# r13 A2-R8-1 (counted) / A2-R8-2 (INFO): snapshot sources -> mandatory reject, exit 6 in every mode, no target
+# r13 A2-R8-1 / A2-R8-2 / A2-R5-1 (all counted): snapshot sources -> mandatory reject, exit 6 in every mode, no target
 r8snap() { # tag snap why cn crd-name-fragment kind(count|info) desc
   local k=$1 snap=$2 swhy=$3 cn=$4 frag=$5 mode=$6 desc=$7
   if [ -z "$snap" ]; then
@@ -933,18 +1070,41 @@ r8snap() { # tag snap why cn crd-name-fragment kind(count|info) desc
   wr=$(find "$W/$k-plain" "$W/$k-skip" -mindepth 1 2>/dev/null | head -n 3 | tr '\n' ' ' || true)
   rj=$(python3 -I -c 'import json, sys
 r = json.loads(sys.argv[1]).get("rejects") or []
-m = [x for x in r if sys.argv[2] in x.get("key", "") and x.get("mandatory") is True]
+f = sys.argv[2]; hit = (lambda k: k == f[1:]) if f.startswith("=") else (lambda k: f in k)
+m = [x for x in r if hit(x.get("key", "")) and x.get("mandatory") is True]
 print("ok" if m else "bad", "; ".join(x.get("key", "?").rsplit("/", 1)[-1] + " mandatory=" + str(x.get("mandatory")) + ": " + x.get("reason", "")[:140] for x in r)[:500] or "none")' "$PJ" "$frag" 2>/dev/null || echo "bad ?")
-  [ "$prc" = 6 ] && [ "$plr" = 6 ] && [ "$skr" = 6 ] && [ "${rj%% *}" = ok ] && [ -z "$wr" ] && ok=yes
+  [ "$prc" = 6 ] && [ "$psr" = 6 ] && [ "$plr" = 6 ] && [ "$skr" = 6 ] && [ "${rj%% *}" = ok ] && [ -z "$wr" ] && ok=yes
   local why="$desc: --precheck rc=$prc (rejects: ${rj#* }), --precheck --skip-rejects rc=$psr, import rc=$plr, import --skip-rejects rc=$skr, written: ${wr:-nothing}"
   if [ "$mode" = info ]; then [ "$ok" = yes ] && case_line "${cn}_info" INFO "$why (would-be PASS)" || case_line "${cn}_info" INFO "$why (would-be FAIL; want exit 6 everywhere, a mandatory reject naming $frag, nothing written)"
   elif [ "$ok" = yes ]; then case_line "$cn" PASS "$why"
-  else case_line "$cn" FAIL "$why (want exit 6 in precheck / import / import --skip-rejects with a mandatory reject naming $frag, nothing written)"; fi
+  else case_line "$cn" FAIL "$why (want exit 6 in precheck / precheck --skip-rejects / import / import --skip-rejects with a mandatory reject naming $frag, nothing written)"; fi
 }
 r8snap r81 "$R81_SNAP" "$R81_WHY" f329_r13_snapshot_listkind_pending_rename_exit6 oldies.f329r8.example.com count \
   "K3s etcd snapshot: CRD oldies.f329r8 with spec.names.listKind OldieCollection but status.acceptedNames.listKind OldieList (K3s spec/accepted/reason: $R81_NAMES) + an Oldie CR + unrelated objects"
-r8snap r82 "$R82_SNAP" "$R82_WHY" f329_r13_snapshot_protobuf_crd_fieldsv1_duplicate pbdups.f329r8.example.com info \
-  "[F-329-A2-R8-2] K3s etcd snapshot: v1 CRD pbdups.f329r8 stored as protobuf whose managedFields fieldsV1 repeats f:spec ($R82_DESC) + a Pbdup CR"
+r8snap r82 "$R82_SNAP" "$R82_WHY" f329_r13_etcd_protobuf_crd_fieldsv1_duplicate_exit6 pbdups.f329r8.example.com count \
+  "K3s etcd snapshot: v1 CRD pbdups.f329r8 stored as protobuf whose managedFields fieldsV1 repeats f:spec ($R82_DESC) + a Pbdup CR"
+r8snap r82s "$R82S_SNAP" "$R82S_WHY" f329_r13_etcd_protobuf_crd_schema_duplicate_exit6 pbschemas.f329r8.example.com count \
+  "K3s etcd snapshot: v1 CRD pbschemas.f329r8 stored as protobuf whose schema example repeats b ($R82S_DESC) + a Pbschema CR"
+# r13b A2-R5-1 (etcd): a CRD key that does not name exactly its definition; A2-R8-1: a CRD without metadata.uid
+r8snap r51-kempty "${R51_SNAP[kempty]:-}" "${R51_WHY[kempty]:-}" f329_r13_etcd_crd_key_empty_exit6 "=${R51_KEY[kempty]}" count \
+  "K3s etcd snapshot: valid v1 CRD keyns.f329.example.com stored under the EMPTY key suffix '${R51_KEY[kempty]}' + its CR + every other K3s object"
+r8snap r51-kextra "${R51_SNAP[kextra]:-}" "${R51_WHY[kextra]:-}" f329_r13_etcd_crd_key_extra_segment_exit6 keyns.f329.example.com/extra count \
+  "K3s etcd snapshot: valid v1 CRD keyns.f329.example.com stored under '${R51_KEY[kextra]}' (an extra path segment) + its CR + every other K3s object"
+r8snap r51-kother "${R51_SNAP[kother]:-}" "${R51_WHY[kother]:-}" f329_r13_etcd_crd_key_other_name_exit6 gizmos.f329.example.com count \
+  "K3s etcd snapshot: valid v1 CRD keyns.f329.example.com stored under '${R51_KEY[kother]}' (another name) + its CR + every other K3s object"
+r8snap r51-nouid "${R51_SNAP[nouid]:-}" "${R51_WHY[nouid]:-}" f329_r13_etcd_crd_missing_uid_exit6 nouids.f329.example.com count \
+  "K3s etcd snapshot: v1 CRD nouids.f329.example.com without metadata.uid under its own key + its CR + every other K3s object"
+# control: the same keyns definition under its matching key is not what any reject names
+if [ -n "${R51_SNAP[kok]:-}" ]; then
+  krc=0; "$B/rustkube" migrate import-snapshot "${R51_SNAP[kok]}" --precheck -o json >"$O/r51-kok-precheck.json" 2>"$O/r51-kok-precheck.err" || krc=$?
+  KJ=$(lastjson "$O/r51-kok-precheck.json"); [ "$KJ" != "{}" ] || KJ=$(lastjson "$O/r51-kok-precheck.err")
+  kr=$(python3 -I -c 'import json, sys
+r = json.loads(sys.argv[1]).get("rejects") or []
+c = [x.get("key", "?")[-48:] + ": " + x.get("reason", "")[:120] for x in r if "keyns" in x.get("key", "")]
+print(len(c), "; ".join(c) or "none")' "$KJ" 2>/dev/null || echo "? unreadable")
+  why="valid v1 CRD keyns.f329.example.com under its matching key + its CR: --precheck rc=$krc, rejects naming keyns: $kr"
+  if [ "${kr%% *}" = 0 ]; then case_line f329_r13_etcd_crd_key_matching_control PASS "$why"; else case_line f329_r13_etcd_crd_key_matching_control FAIL "$why"; fi
+else case_line f329_r13_etcd_crd_key_matching_control FAIL "setup: ${R51_WHY[kok]:-no snapshot}"; fi
 
 log "[6] serve on RustKube (server, no agent) and kubectl get"
 # K3s defaults: the imported Service ClusterIPs live in 10.43.0.0/16 (RustKube refuses to serve them outside --service-cidr)
@@ -1299,5 +1459,78 @@ else
   imp15 r15-crd-strict "$SN_R15"
   note "r15 availability, strict (no --skip-rejects) reference: rc=$R15RC, rejects ${R15REJ:0:300}, error $(emsg15)"
 fi
+log "[10] r13b kine (K3s SQLite) reader: the same refusals in a real K3s kine state.db (both skip settings)"
+# Base: the K3s kine/SQLite state staged in [9](b) after PRAGMA wal_checkpoint(TRUNCATE) (its control imports on POS). Each
+# case copies it and INSERTs the planted rows the way kine writes a create (created=1, create_revision=0, prev_revision=0,
+# lease 0), checkpoints and closes, so no WAL frame is left. The values are the exact bytes planted in etcd in [2b].
+KINE_BASE=$W/sq-ctl/state.db
+# kine_case <tag> <case> <reject-key-fragment> <description> <premise-why> <key> <file> [<key> <file> ...]
+#   the first row (the CRD) is required; later rows (its CR) are added when their file exists
+kine_case() { local tag=$1 cn=$2 frag=$3 desc=$4 pwhy=$5 db=$W/kine-$1/state.db kw="" kd; shift 5
+  if [ -n "$pwhy" ]; then case_line "$cn" FAIL "setup: $pwhy"; return; fi
+  if [ ! -s "$KINE_BASE" ]; then case_line "$cn" FAIL "setup: no clean K3s kine state.db (the [9](b) sqlite staging failed)"; return; fi
+  rm -rf "${W:?}/kine-$tag"; mkdir -p "$W/kine-$tag"
+  kd=$(python3 -I - "$KINE_BASE" "$db" "$@" <<'PY' 2>&1
+import os, shutil, sqlite3, sys
+base, out, rows = sys.argv[1], sys.argv[2], sys.argv[3:]
+shutil.copyfile(base, out)
+if os.path.exists(base + "-wal") and os.path.getsize(base + "-wal"):
+    shutil.copyfile(base + "-wal", out + "-wal")
+c = sqlite3.connect(out, isolation_level=None)
+c.execute("BEGIN")
+done = []
+for i in range(0, len(rows), 2):
+    key, f = rows[i], rows[i + 1]
+    if not (os.path.exists(f) and os.path.getsize(f)):
+        if i == 0: raise SystemExit("the CRD value file %s is missing" % f)
+        done.append("(no %s)" % key.rsplit("/", 1)[-1]); continue
+    v = open(f, "rb").read()
+    c.execute("INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value) "
+              "VALUES (?, 1, 0, 0, 0, 0, ?, ?)", (key, v, b""))
+    done.append("%s (%d bytes, id %d)" % (key, len(v), c.execute("SELECT max(id) FROM kine").fetchone()[0]))
+c.execute("COMMIT")
+ck = c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+c.close()
+for x in ("-wal", "-shm"):
+    if os.path.exists(out + x):
+        if x == "-wal" and os.path.getsize(out + x): raise SystemExit("WAL frames left after the checkpoint %s" % (ck,))
+        os.remove(out + x)
+print("rows: " + "; ".join(done))
+PY
+) || kw="kine copy failed: $(tail -c 200 <<<"$kd" | tr '\n' ' ')"
+  if [ -n "$kw" ]; then case_line "$cn" FAIL "setup: $kw"; return; fi
+  note "r13b kine $tag: $kd"
+  r8snap "k-$tag" "$db" "" "$cn" "$frag" count "K3s kine state.db: $desc"
+}
+CRDK=/registry/apiextensions.k8s.io/customresourcedefinitions
+# A2-R5-1: the key-naming refusals through the kine reader
+kine_case kempty f329_r13_kine_crd_key_empty_exit6 "=${R51_KEY[kempty]:-$CRDK/}" \
+  "valid v1 CRD keyns.f329.example.com under the EMPTY key suffix + its CR + the stock K3s objects" "${R51_WHY[kempty]:-}" \
+  "${R51_KEY[kempty]:-$CRDK/}" "$W/r51-kempty.crd" "${R51_CRK[kempty]:-/registry/f329.example.com/keyns/$NS/kempty-1}" "$W/r51-kempty.cr"
+kine_case kextra f329_r13_kine_crd_key_extra_segment_exit6 keyns.f329.example.com/extra \
+  "valid v1 CRD keyns.f329.example.com under $CRDK/keyns.f329.example.com/extra + its CR + the stock K3s objects" "${R51_WHY[kextra]:-}" \
+  "$CRDK/keyns.f329.example.com/extra" "$W/r51-kextra.crd" "/registry/f329.example.com/keyns/$NS/kextra-1" "$W/r51-kextra.cr"
+kine_case kother f329_r13_kine_crd_key_other_name_exit6 gizmos.f329.example.com \
+  "valid v1 CRD keyns.f329.example.com under $CRDK/gizmos.f329.example.com + its CR + the stock K3s objects" "${R51_WHY[kother]:-}" \
+  "$CRDK/gizmos.f329.example.com" "$W/r51-kother.crd" "/registry/f329.example.com/keyns/$NS/kother-1" "$W/r51-kother.cr"
+# A2-R8-1: every Planner::crd failure is mandatory (no metadata.uid; a pending listKind rename kept by K3s)
+kine_case nouid f329_r13_kine_crd_missing_uid_exit6 nouids.f329.example.com \
+  "v1 CRD nouids.f329.example.com without metadata.uid + its CR + the stock K3s objects" "${R51_WHY[nouid]:-}" \
+  "$CRDK/nouids.f329.example.com" "$W/r51-nouid.crd" "/registry/f329.example.com/nouids/$NS/nouid-1" "$W/r51-nouid.cr"
+r81w=""; [ -n "$R81_SNAP" ] || r81w="the [2b] K3s listKind premise did not hold: ${R81_WHY:-no snapshot}"
+kine_case r81 f329_r13_kine_listkind_pending_rename_exit6 oldies.f329r8.example.com \
+  "the exact K3s-stored CRD oldies.f329r8 (spec.names.listKind OldieCollection, status.acceptedNames.listKind OldieList: $R81_NAMES), others.f329r8 and the Oldie CR + the stock K3s objects" "$r81w" \
+  "$CRDK/oldies.f329r8.example.com" "$W/r81-oldies.val" "$CRDK/others.f329r8.example.com" "$W/r81-others.val" "/registry/f329r8.example.com/oldies/$NS/o1" "$W/r81-o1.val"
+# A2-R8-2: protobuf CRD values with a repeated raw-JSON member (fieldsV1; schema example)
+kine_case r82 f329_r13_kine_protobuf_crd_fieldsv1_duplicate_exit6 pbdups.f329r8.example.com \
+  "v1 CRD pbdups.f329r8 as protobuf whose managedFields fieldsV1 repeats f:spec ($R82_DESC) + a Pbdup CR + the stock K3s objects" "${R82_WHY:-}" \
+  "$PBK" "$W/r82/pb-dup.bin" "/registry/f329r8.example.com/pbdups/$NS/p1" "$W/r82/p1.val"
+kine_case r82s f329_r13_kine_protobuf_crd_schema_duplicate_exit6 pbschemas.f329r8.example.com \
+  "v1 CRD pbschemas.f329r8 as protobuf whose schema example repeats b ($R82S_DESC) + a Pbschema CR + the stock K3s objects" "${R82S_WHY:-}" \
+  "$PBSK" "$W/r82s/pb-dup.bin" "/registry/f329r8.example.com/pbschemas/$NS/s1" "$W/r82s/s1.val"
+# snapshot duplicates are mandatory (exit 6) in kine too: the r11 dupmem JSON value (spec.scope twice)
+kine_case dupmem f329_r13_kine_crd_value_duplicate_json_member_exit6 dupmems.f329.example.com \
+  "v1 CRD JSON value dupmems.f329.example.com whose spec repeats scope + its CR + the stock K3s objects" "${BAD_WHY[dupmem]:-}" \
+  "$CRDK/dupmems.f329.example.com" "$W/bad-dupmem.crd" "/registry/f329.example.com/dupmems/$NS/dupmem-1" "$W/bad-dupmem.cr"
 log "done: $(grep -c ' PASS' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL' "$O/cases.txt" || true) FAIL"
 exit 0
