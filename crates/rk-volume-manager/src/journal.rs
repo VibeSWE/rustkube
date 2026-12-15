@@ -116,6 +116,7 @@ pub struct VolData {
     /// retry instead of completing without it.
     #[serde(rename = "rkOwnershipOwed", default, skip_serializing_if = "is_false")]
     pub ownership_owed: bool,
+    /// Global teardown also retains whether staging completed.
     /// Pod journals: this publication completed at least once (rc17 audit2
     /// r8 S2). Sticky: set by the `complete` record and carried into the
     /// `pending` journal of every later re-setup (repair of a lost target,
@@ -387,6 +388,8 @@ impl VolData {
         };
         crate::fsops::check_record_identity(dir, &d, want)?;
         let changed = d.state != JournalState::TearingDown;
+        // Preserve negative mount evidence across retries and restart.
+        d.ever_completed |= d.state == JournalState::Complete;
         d.state = JournalState::TearingDown;
         d.commit(changed, dir, root, dirs)
     }

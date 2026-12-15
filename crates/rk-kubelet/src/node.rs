@@ -1076,14 +1076,16 @@ pub async fn sync_node_status_volumes<C: RkClient, V: crate::volumes::VolumeMana
     now: SystemTime,
 ) -> (Result<NodeStatusOutcome>, Option<String>) {
     let synced = volumes.volumes_in_use_synced();
-    let in_use = volumes.volumes_in_use();
     let out = reporter
-        .sync_filtered(client, ctx, cfg, health, now, &in_use, |stored, out| {
-            if synced.is_err() {
+        .sync_filtered(client, ctx, cfg, health, now, &[], |stored, out| {
+            if synced.is_err() || volumes.volumes_in_use_synced().is_err() {
                 out.extend_from_slice(stored);
             } else {
                 volumes.retain_unrecorded(stored, out);
             }
+            // Adoption installs named usage before releasing the hash.
+            // Sample in the reverse order on every GET, including conflicts.
+            out.extend(volumes.volumes_in_use());
         })
         .await
         .map(|(outcome, reported)| {

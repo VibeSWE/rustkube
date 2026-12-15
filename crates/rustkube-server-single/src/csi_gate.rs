@@ -645,6 +645,7 @@ fn used_volume_names(pod: &v1::Pod) -> BTreeSet<&str> {
 /// ([`Gate::reserve`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Reservation {
+    conflict: bool,
     /// The journaled PV, verified against the API (`None`: unknown: no
     /// recorded PV name, several, or the PV no longer names this volume).
     pv_name: Option<String>,
@@ -668,6 +669,7 @@ pub(crate) type Registered = Vec<(EntryKey, GateEntry)>;
 
 #[derive(Default)]
 struct GateState {
+    incomplete: bool,
     entries: BTreeMap<EntryKey, GateEntry>,
     /// Recovered identities by `(driver, volume handle)`.
     reserved: BTreeMap<(String, String), Reservation>,
@@ -717,7 +719,7 @@ impl Gate {
     /// recovered stage no pod pins is reserved too, with no holder (rc17
     /// audit2 RC16FC-05-D): until its own unstage and cleanup succeed, only
     /// its verified journaled PV may use the handle.
-    pub(crate) async fn reserve(&self, volumes: &[RecoveredVolume]) {
+    pub(crate) async fn reserve(&self, volumes: &[RecoveredVolume], incomplete: bool) {
         let mut reserved = BTreeMap::new();
         for v in volumes {
             let single = (!v.unnamed && v.pv_names.len() == 1)
@@ -735,17 +737,33 @@ impl Gate {
             reserved.insert(
                 (v.driver.clone(), v.volume_handle.clone()),
                 Reservation {
+                    conflict: v.pv_names.len() > 1,
                     pv_name,
                     candidate,
                     holders: v.pods.iter().map(|p| p.as_str().to_owned()).collect(),
                 },
             );
         }
-        // A repeated (incomplete-scan) pass never replaces a reservation
-        // already kept or learned (rc17 audit2 r10 (A)).
         let mut st = self.lock();
-        for (key, r) in reserved {
-            st.reserved.entry(key).or_insert(r);
+        st.incomplete = incomplete;
+        for (key, mut r) in reserved {
+            if let Some(old) = st.reserved.remove(&key) {
+                r.holders.extend(old.holders);
+                let prior = old.pv_name.as_ref().or(old.candidate.as_ref());
+                let current = r.pv_name.as_ref().or(r.candidate.as_ref());
+                r.conflict |= old.conflict || prior.zip(current).is_some_and(|(a, b)| a != b);
+                if current.is_none() || old.pv_name.is_some() {
+                    r.pv_name = old.pv_name;
+                    r.candidate = old.candidate;
+                }
+            }
+            if let Some(name) = r.pv_name.as_ref().or(r.candidate.as_ref()) {
+                r.conflict |= st
+                    .entries
+                    .iter()
+                    .any(|((_, d, h), e)| *d == key.0 && *h == key.1 && e.pv_name != *name);
+            }
+            st.reserved.insert(key, r);
         }
     }
 
@@ -839,11 +857,32 @@ impl Gate {
         replace: bool,
     ) -> Result<Registered, String> {
         let mut st = self.lock();
-        let GateState { entries, reserved } = &mut *st;
+        let GateState {
+            entries,
+            reserved,
+            incomplete,
+        } = &mut *st;
         let mut next = BTreeMap::new();
         let mut learned = Vec::new();
         for (_, v) in volumes.iter().filter(|(_, v)| !v.pv_name.is_empty()) {
-            if let Some(r) = reserved.get(&(v.driver.clone(), v.volume_handle.clone())) {
+            let key = (v.driver.clone(), v.volume_handle.clone());
+            let entry = GateEntry::of(v);
+            let existing = entries.get(&(pod.to_owned(), key.0.clone(), key.1.clone()));
+            let reservation = reserved.get(&key);
+            if reservation.is_some_and(|r| r.conflict)
+                || (*incomplete
+                    && !existing.is_some_and(|e| e.same_pv(&entry))
+                    && !reservation.is_some_and(|r| {
+                        r.holders.contains(pod)
+                            && r.pv_name.as_ref().or(r.candidate.as_ref()) == Some(&v.pv_name)
+                    }))
+            {
+                return Err(format!(
+                    "volume {}/{} may be in use: incomplete or conflicting recovery evidence",
+                    v.driver, v.volume_handle
+                ));
+            }
+            if let Some(r) = reservation {
                 let holder = r.holders.contains(pod);
                 match &r.pv_name {
                     Some(name) if *name == v.pv_name => {}
@@ -875,7 +914,6 @@ impl Gate {
                     }
                 }
             }
-            let entry = GateEntry::of(v);
             let conflict = entries.iter().find(|((p, d, h), e)| {
                 p != pod && *d == v.driver && *h == v.volume_handle && !e.same_pv(&entry)
             });
@@ -927,12 +965,15 @@ impl Gate {
     /// cleaned up.
     pub(crate) fn retire(&self, pod: &str, held: &BTreeMap<(String, String), BTreeSet<PodUid>>) {
         let mut st = self.lock();
-        let GateState { entries, reserved } = &mut *st;
+        let GateState {
+            entries, reserved, ..
+        } = &mut *st;
         for ((_, driver, handle), entry) in Self::take(entries, pod) {
             let key = (driver, handle);
             let named = entries.keys().any(|(_, d, h)| *d == key.0 && *h == key.1);
             if held.contains_key(&key) && !named {
                 reserved.entry(key).or_insert_with(|| Reservation {
+                    conflict: false,
                     pv_name: Some(entry.pv_name),
                     candidate: None,
                     holders: BTreeSet::new(),
@@ -949,10 +990,29 @@ impl Gate {
         mine.into_iter().collect()
     }
 
+    fn check_conflict(&self, driver: &str, handle: &str, op: GateOp) -> Result<(), Status> {
+        if self
+            .lock()
+            .reserved
+            .get(&(driver.to_owned(), handle.to_owned()))
+            .is_some_and(|r| r.conflict)
+        {
+            return Err(hold(op, "conflicting recovered volume identities"));
+        }
+        Ok(())
+    }
+
     /// The entry `op` runs for: the publishing pod's, or (stage) the first
     /// consumer's (one PV per handle, see [`Self::register`]).
     fn entry_for(&self, op: &CsiOperation, driver: &str, handle: &str) -> Option<GateEntry> {
         let st = self.lock();
+        if st
+            .reserved
+            .get(&(driver.to_owned(), handle.to_owned()))
+            .is_some_and(|r| r.conflict)
+        {
+            return None;
+        }
         let entries = &st.entries;
         let get = |pod: &PodUid| {
             entries
@@ -1012,6 +1072,12 @@ impl Gate {
             };
         };
         let fresh = resolver.resolve(driver, handle, &entry, kind).await?;
+        if !self
+            .entry_for(op, driver, handle)
+            .is_some_and(|current| current.same_pv(&entry))
+        {
+            return Err(hold(kind, "publication changed during lookup".to_owned()));
+        }
         let mut next = spec.clone();
         // The PV's attributes re-read now, filtered like the kubelet's plan
         // (no PV may set the kubelet-managed pod identity or token keys);
@@ -1113,6 +1179,8 @@ impl<B: VolumeBackend> VolumeBackend for GatedBackend<B> {
         driver: &str,
         req: NodeStageVolumeRequest,
     ) -> Result<(), Status> {
+        self.gate
+            .check_conflict(driver, &req.volume_id, GateOp::Stage)?;
         let bearing = !req.secrets.is_empty();
         Box::pin(self.inner.node_stage_volume(driver, req))
             .await
@@ -1132,6 +1200,8 @@ impl<B: VolumeBackend> VolumeBackend for GatedBackend<B> {
         driver: &str,
         req: NodePublishVolumeRequest,
     ) -> Result<(), Status> {
+        self.gate
+            .check_conflict(driver, &req.volume_id, GateOp::Publish)?;
         let bearing = publish_bears_credentials(&req);
         Box::pin(self.inner.node_publish_volume(driver, req))
             .await
@@ -1387,6 +1457,24 @@ mod tests {
             st.stage_secrets,
             BTreeMap::from([("stage-key".to_owned(), "fresh".to_owned())])
         );
+    }
+
+    #[tokio::test]
+    async fn r13_04_a_later_scan_cannot_hide_a_conflicting_holder() {
+        let gate = Gate::new(None);
+        let first = volume("a", "uid-a", "shared");
+        let evidence = |pv: &str, pod: &str| RecoveredVolume {
+            driver: "d".into(),
+            volume_handle: "shared".into(),
+            pv_names: BTreeSet::from([pv.into()]),
+            pods: BTreeSet::from([PodUid::new(pod).unwrap()]),
+            unnamed: false,
+        };
+        gate.reserve(&[evidence("a", "one")], true).await;
+        gate.register("one", &[("data", &first)]).unwrap();
+        gate.reserve(&[evidence("b", "two")], false).await;
+        assert!(gate.register("one", &[("data", &first)]).is_err());
+        assert!(gate.entry_for(&publish("one"), "d", "shared").is_none());
     }
 
     fn volume(pv: &str, uid: &str, handle: &str) -> CsiVolume {

@@ -197,8 +197,30 @@ struct Ctx<'a> {
     /// Re-scan only: unmounted, journal-less pod CSI volume directories
     /// (see [`Rescan::orphans`]).
     orphans: Vec<(PodUid, String)>,
+    globals: Vec<(String, String)>,
     /// Recovered identities by `(driver, handle)`.
     volumes: BTreeMap<(String, String), RecoveredVolume>,
+}
+
+fn conflicting_pod_record(j: &VolData, pod: &PodUid, name: &str, ephemeral: bool) -> bool {
+    (!j.pod_uid.is_empty() && j.pod_uid != pod.as_str())
+        || (!j.spec_vol_id.is_empty() && j.spec_vol_id != name)
+        || (!ephemeral
+            && !j.volume_lifecycle_mode.is_empty()
+            && j.volume_lifecycle_mode != "Persistent")
+        || (ephemeral && !j.pv_name.is_empty())
+        || j.driver_name.is_empty()
+        || j.volume_handle.is_empty()
+}
+
+fn capture_root(path: &Path, report: &mut ReconstructionReport) -> Option<crate::observe::Root> {
+    crate::observe::capture(path)
+        .map_err(|e| {
+            report
+                .errors
+                .push(format!("{}: root capture failed: {e}", path.display()));
+        })
+        .ok()
 }
 
 impl Ctx<'_> {
@@ -320,7 +342,7 @@ impl Ctx<'_> {
                 let mut root = None;
                 let mut foreign_root = None;
                 if global == GlobalMountState::Staged {
-                    root = crate::observe::capture(&staging).ok();
+                    root = capture_root(&staging, &mut self.report);
                     // rc17 audit2 r8 S3: another root than the recorded
                     // generation is a lost stage (staged again first, never
                     // trusted as the old one). r10 (E), RC16FC-05-R9-11: so
@@ -378,6 +400,7 @@ impl Ctx<'_> {
                 self.report.unrecorded_stages.push(dir);
                 self.accounted.insert(staging);
             }
+            Ok(None) if self.rescan => self.globals.push((driver.to_owned(), hash.to_owned())),
             Ok(None) => {
                 let rel = self.paths.rel_csi_driver_dir(driver);
                 self.remove_if_manager_owned(&rel, hash, dir, CSI_GLOBAL_MOUNT_DIR);
@@ -462,6 +485,7 @@ impl Ctx<'_> {
                 root: None,
                 lost: false,
                 refreshing: false,
+                undispatched: false,
                 completed_once: true,
             },
         );
@@ -504,18 +528,30 @@ impl Ctx<'_> {
                 // runs `SetUp` again: a live `complete` publication is
                 // re-published (and re-verified by its driver) before it
                 // counts as `Published`, without any ownership change.
-                let recovered = pod_state(j.state, mounted) == PodMountState::Published;
+                let conflict = conflicting_pod_record(&j, pod, name, ephemeral);
+                if conflict {
+                    self.report.errors.push(format!(
+                        "{}: conflicting pod journal identity",
+                        dir.display()
+                    ));
+                }
+                let recovered =
+                    !conflict && pod_state(j.state, mounted) == PodMountState::Published;
                 // A live target reconstruction trusts: its root is recorded
                 // for the republish's observation and later handoffs.
                 let root = recovered
-                    .then(|| crate::observe::capture(&target).ok())
+                    .then(|| capture_root(&target, &mut self.report))
                     .flatten();
                 let state = if recovered {
                     self.report.published += 1;
                     PodMountState::Publishing
                 } else {
                     self.report.uncertain_publications += 1;
-                    pod_state(j.state, mounted)
+                    if conflict {
+                        PodMountState::Publishing
+                    } else {
+                        pod_state(j.state, mounted)
+                    }
                 };
                 let alias = if !j.alias.is_empty() {
                     j.alias.clone()
@@ -553,7 +589,7 @@ impl Ctx<'_> {
                         v.global = GlobalMountState::Staged;
                         v.stage_required = Some(true);
                         v.stage_mounted = Some(true);
-                        v.stage_root = crate::observe::capture(&staging).ok();
+                        v.stage_root = capture_root(&staging, &mut self.report);
                         v.unrecorded = Some(j.pv_name.clone());
                         v.stage_dispatched = true;
                         v.mount_proven = true;
@@ -577,6 +613,7 @@ impl Ctx<'_> {
                         root,
                         lost: false,
                         refreshing: false,
+                        undispatched: false,
                         completed_once: j.completed_once(),
                     },
                 );
@@ -590,7 +627,10 @@ impl Ctx<'_> {
             // Mounted (at `<dir>`, its target or any path beneath it) without
             // a (readable) journal: left untouched, reported as leaked and
             // held by `find_leaks` (a re-scan's hold sees the same mount).
-            Ok(None) if mounted_any => {}
+            Ok(None) if mounted_any => self.report.errors.push(format!(
+                "{}: unattributed live mount without a journal",
+                dir.display()
+            )),
             // A runtime re-scan may race a publish that has just created the
             // directory but not yet its journal: the caller decides under
             // the state lock (see [`Rescan::orphans`]).
@@ -639,6 +679,7 @@ impl Ctx<'_> {
                 root: None,
                 lost: false,
                 refreshing: false,
+                undispatched: false,
                 completed_once: false,
             },
         );
@@ -751,6 +792,7 @@ pub(crate) fn rescan_pod_tree(
         accounted: BTreeSet::new(),
         rescan: true,
         orphans: Vec::new(),
+        globals: Vec::new(),
         volumes: BTreeMap::new(),
     };
     let pods_dir = paths.pods_dir();
@@ -808,7 +850,8 @@ pub(crate) fn reconstruct(
     root: &File,
     paths: &KubeletPaths,
     mounts: &MountTable,
-) -> (ActualStateOfWorld, ReconstructionReport) {
+    rescan: bool,
+) -> (Rescan, Vec<(String, String)>) {
     let mut ctx = Ctx {
         root,
         paths,
@@ -816,8 +859,9 @@ pub(crate) fn reconstruct(
         asw: ActualStateOfWorld::default(),
         report: ReconstructionReport::default(),
         accounted: BTreeSet::new(),
-        rescan: false,
+        rescan,
         orphans: Vec::new(),
+        globals: Vec::new(),
         volumes: BTreeMap::new(),
     };
     ctx.scan_globals();
@@ -828,7 +872,14 @@ pub(crate) fn reconstruct(
     ctx.report.unreadable_dirs.sort();
     ctx.report.unreadable_dirs.dedup();
     ctx.report.volumes = ctx.volumes.into_values().collect();
-    (ctx.asw, ctx.report)
+    (
+        Rescan {
+            asw: ctx.asw,
+            report: ctx.report,
+            orphans: ctx.orphans,
+        },
+        ctx.globals,
+    )
 }
 
 #[cfg(test)]

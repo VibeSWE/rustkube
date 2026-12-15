@@ -780,7 +780,8 @@ async fn recover(
             .reconstruct()
             .await
             .map_err(|e| vol_err("CSI volume reconstruction", e))?;
-        gate.reserve(&report.volumes).await;
+        gate.reserve(&report.volumes, manager.reconstruction_synced().is_err())
+            .await;
         crate::log::info(
             "csi",
             "volumes_reconstructed",
@@ -1372,6 +1373,9 @@ impl CsiVolumeHost for NodeCsi {
         let pod = pod_volumes(&uid, pod_uid, volumes);
         self.runtime
             .block_on(self.gate.reverify(Some(reverify_keys(volumes).as_slice())));
+        // Serialize the admission and manager update with recovery, never
+        // the wait for a driver or the preceding API lookup.
+        let registration = self.recovery.blocking_lock();
         let previous = self
             .gate
             .register(pod_uid, volumes)
@@ -1381,6 +1385,7 @@ impl CsiVolumeHost for NodeCsi {
             return Err(vol_err("CSI volumes", e));
         }
         self.known().insert(pod_uid.to_owned());
+        drop(registration);
         self.runtime
             .block_on(
                 self.manager
@@ -1513,6 +1518,7 @@ impl CsiVolumeHost for NodeCsi {
             return Ok(());
         }
         let pod = pod_volumes(&uid, pod_uid, &existing);
+        let _registration = self.recovery.blocking_lock();
         let previous = self
             .gate
             .register_more(pod_uid, &existing)

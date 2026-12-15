@@ -8232,3 +8232,362 @@ async fn r12_11_an_unreadable_pending_record_preserves_the_owed_walk() {
         "the owed walk was skipped (its own pending bind counted as sharing)"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r13_01_partial_refresh_keeps_the_other_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("mixed.csi", true, &mounts);
+    let start = || manager(tmp.path(), in_process(&[&d]), &mounts);
+    let partial = pod("p").with_volume("a", pv(d.name(), "a"));
+    let full = partial.clone().with_volume("b", pv(d.name(), "b"));
+    let p = uid("p");
+    let mgr = start();
+    mgr.add_pod(&full).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    let file = mgr
+        .paths()
+        .csi_publish_target(&p, "pv-b")
+        .parent()
+        .unwrap()
+        .join("vol_data.json");
+    let bytes = std::fs::read(&file).unwrap();
+    drop(mgr);
+    for _ in 0..2 {
+        let mgr = start();
+        assert_eq!(mgr.reconstruct().await.unwrap().published, 2);
+        mgr.update_pod_volumes(&partial).unwrap();
+        let wanted = [("a".into(), "pv-a".into()), ("b".into(), "pv-b".into())].into();
+        assert_eq!(mgr.complete_population(&wanted), Ok(true));
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            d.call_count(NODE_UNPUBLISH_VOLUME),
+            0,
+            "partial refresh released B"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    }
+    let mgr = start();
+    mgr.reconstruct().await.unwrap();
+    mgr.add_pod(&full).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r13_02_failed_first_intent_does_not_pin_teardown() {
+    for staging in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("intent.csi", staging, &mounts);
+        let mut cfg = config(tmp.path());
+        cfg.initial_backoff = Duration::from_secs(4);
+        cfg.max_backoff = cfg.initial_backoff;
+        cfg.max_target_backoff = cfg.initial_backoff;
+        let mgr = manager_with(cfg, in_process(&[&d]), &mounts);
+        let p = uid("p");
+        let target = mgr.paths().csi_publish_target(&p, "pv-h");
+        let dir = target.parent().unwrap();
+        let obstruction = dir.join(".vol_data.json.tmp");
+        std::fs::create_dir_all(&obstruction).unwrap();
+        let key = UniqueVolumeName::csi(d.name(), "h");
+        mgr.add_pod(&pod("p").with_volume("v", pv(d.name(), "h")))
+            .unwrap();
+        wait_until("intent failure", || {
+            mgr.volume_status(&key).is_some_and(|s| s.failures > 0)
+        })
+        .await;
+        assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 0);
+        std::fs::remove_dir(obstruction).unwrap();
+        mgr.remove_pod(&p);
+        assert!(
+            mgr.wait_for_pod_volumes_torn_down(&p, Duration::from_secs(1))
+                .await,
+            "undispatched publish pinned pod"
+        );
+        wait_volume_gone(&mgr, &key).await;
+        assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+        assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), usize::from(staging));
+        assert!(!dir.exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r13_05_late_loss_requires_fresh_attachment_preflight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("late.csi", false, &mounts);
+    let faults = TargetFaults::new(in_process(&[&d]));
+    let mgr = manager(tmp.path(), faults.clone(), &mounts);
+    let p = uid("p");
+    let key = UniqueVolumeName::csi(d.name(), "h");
+    let mut c = csi_spec(d.name(), "h", "pv-h");
+    c.requires_republish = true;
+    c.attachable = Some(true);
+    let report = [key.as_str().to_owned()];
+    mgr.mark_volumes_reported_in_use(&report);
+    mgr.add_pod(&pod("p").with_volume("v", VolumeSpec::Csi(Box::new(c.clone()))))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    mgr.mark_volumes_reported_in_use(&[]);
+    faults.pause_preflight(&p, true);
+    c.republish_generation = 1;
+    mgr.add_pod(&pod("p").with_volume("v", VolumeSpec::Csi(Box::new(c))))
+        .unwrap();
+    wait_until("live refresh paused", || faults.pauses() > 0).await;
+    let target = mgr.paths().csi_publish_target(&p, "pv-h");
+    mounts.0.apply(&MountEvent::Unpublished {
+        volume_id: "h".into(),
+        path: target.to_string_lossy().into_owned(),
+    });
+    faults.pause_preflight(&p, false);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        d.call_count(NODE_PUBLISH_VOLUME),
+        1,
+        "live exemption survived target loss"
+    );
+    mgr.mark_volumes_reported_in_use(&report);
+    wait_until("new setup after report", || {
+        d.call_count(NODE_PUBLISH_VOLUME) >= 2
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r13_06_unstage_preserves_replaced_intent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("swap.csi", true, &mounts);
+    let mgr = manager(tmp.path(), in_process(&[&d]), &mounts);
+    let p = uid("p");
+    let key = UniqueVolumeName::csi(d.name(), "h");
+    let dir = mgr.paths().csi_global_dir(d.name(), "h");
+    let file = dir.join("vol_data.json");
+    let mirror = mounts.0.clone();
+    let saved = Arc::new(std::sync::Mutex::new(None));
+    let hold = Arc::clone(&saved);
+    d.set_mount_hook(move |ev| {
+        mirror.apply(ev);
+        if matches!(ev, MountEvent::Unstaged { .. }) {
+            let mut j = VolData::load(&dir).unwrap().unwrap();
+            assert_eq!(j.state, JournalState::TearingDown);
+            *hold.lock().unwrap() = Some(j.clone());
+            j.pv_name = "replacement".into();
+            j.store(&dir).unwrap();
+        }
+    });
+    mgr.add_pod(&pod("p").with_volume("v", pv(d.name(), "h")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    mgr.remove_pod(&p);
+    wait_until("replacement written", || saved.lock().unwrap().is_some()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(file.exists(), "unstage erased replacement journal");
+    assert!(mgr.csi_volumes_in_use().iter().any(|n| n == key.as_str()));
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    saved
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .store(file.parent().unwrap())
+        .unwrap();
+    wait_volume_gone(&mgr, &key).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r13_07_mountless_stage_refuses_a_new_mount_after_failed_unstage() {
+    for restart in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("bare.csi", true, &mounts);
+        let mirror = mounts.0.clone();
+        d.set_mount_hook(move |ev| {
+            if !matches!(ev, MountEvent::Staged { .. }) {
+                mirror.apply(ev);
+            }
+        });
+        let start = || {
+            let mut cfg = config(tmp.path());
+            cfg.initial_backoff = Duration::from_millis(300);
+            cfg.max_backoff = cfg.initial_backoff;
+            manager_with(cfg, in_process(&[&d]), &mounts)
+        };
+        let mut mgr = start();
+        let p = uid("p");
+        let key = UniqueVolumeName::csi(d.name(), "h");
+        mgr.add_pod(&pod("p").with_volume("v", pv(d.name(), "h")))
+            .unwrap();
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        let at = mgr.paths().csi_staging_path(d.name(), "h");
+        let path = at.to_string_lossy().into_owned();
+        d.inject(
+            NODE_UNSTAGE_VOLUME,
+            Fault::Fail(Code::Unavailable, "busy".into()),
+        );
+        mgr.remove_pod(&p);
+        wait_until("first unstage failed", || {
+            last_error_contains(&mgr, &key, "busy")
+        })
+        .await;
+        mounts.0.apply(&MountEvent::Staged {
+            volume_id: "other".into(),
+            path: path.clone(),
+        });
+        if restart {
+            drop(mgr);
+            mgr = start();
+            mgr.reconstruct().await.unwrap();
+            mgr.complete_population(&none()).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            d.call_count(NODE_UNSTAGE_VOLUME),
+            1,
+            "retried against a replacement mount"
+        );
+        mounts.0.apply(&MountEvent::Unstaged {
+            volume_id: "other".into(),
+            path,
+        });
+        wait_volume_gone(&mgr, &key).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r13_08_conflicting_pod_journal_cannot_be_handed_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("uid.csi", false, &mounts);
+    let start = || manager(tmp.path(), in_process(&[&d]), &mounts);
+    let mgr = start();
+    let p = uid("p");
+    let full = pod("p").with_volume("v", pv(d.name(), "h"));
+    mgr.add_pod(&full).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    let target = mgr.paths().csi_publish_target(&p, "pv-h");
+    let dir = target.parent().unwrap();
+    drop(mgr);
+    let old = VolData::load(dir).unwrap().unwrap();
+    let mut wrong = old.clone();
+    wrong.pod_uid = "different".into();
+    wrong.store(dir).unwrap();
+    let mgr = start();
+    mgr.reconstruct().await.unwrap();
+    mgr.add_pod(&full).unwrap();
+    assert!(
+        mgr.wait_for_pod_volumes_mounted(&p, Duration::from_millis(400))
+            .await
+            .is_err(),
+        "wrong UID handed off"
+    );
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 1);
+    assert_eq!(VolData::load(dir).unwrap(), Some(wrong));
+    old.store(dir).unwrap();
+    mgr.reconstruct().await.unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r13_09_repeat_scan_leaves_setup_directories_to_guarded_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("scan.csi", true, &mounts);
+    let mgr = manager(tmp.path(), in_process(&[&d]), &mounts);
+    let bad = mgr.paths().csi_global_dir(d.name(), "bad");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join("vol_data.json"), b"{").unwrap();
+    assert!(!mgr.reconstruct().await.unwrap().errors.is_empty());
+    let p = uid("p");
+    let at = mgr.paths().csi_staging_path(d.name(), "h");
+    let target = mgr.paths().csi_publish_target(&p, "pv-h");
+    for path in [&at, &target] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let scan = mgr.reconstruct().await.unwrap();
+    assert!(
+        scan.removed_stale_dirs.is_empty() && at.exists() && target.exists(),
+        "repeat scan removed setup directories"
+    );
+    std::fs::remove_dir_all(bad).unwrap();
+    mgr.reconstruct().await.unwrap();
+    mgr.complete_population(&none()).unwrap();
+    wait_until("stale directories reclaimed", || {
+        !at.exists() && !target.exists()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r13_11_transient_root_capture_is_retryable() {
+    for stage in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("capture.csi", true, &mounts);
+        let start = || manager(tmp.path(), in_process(&[&d]), &mounts);
+        let mgr = start();
+        let p = uid("p");
+        let full = pod("p").with_volume("v", pv(d.name(), "h"));
+        mgr.add_pod(&full).unwrap();
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        let at = if stage {
+            mgr.paths().csi_staging_path(d.name(), "h")
+        } else {
+            mgr.paths().csi_publish_target(&p, "pv-h")
+        };
+        drop(mgr);
+        let saved = tmp.path().join("saved");
+        std::fs::rename(&at, &saved).unwrap();
+        let mgr = start();
+        mgr.reconstruct().await.unwrap();
+        std::fs::rename(&saved, &at).unwrap();
+        assert!(
+            mgr.reconstruction_synced().is_err(),
+            "unreadable mounted root counted as synced"
+        );
+        mgr.reconstruct().await.unwrap();
+        mgr.reconstruction_synced().unwrap();
+        mgr.add_pod(&full).unwrap();
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 2);
+        assert_eq!(d.call_count(NODE_STAGE_VOLUME), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r13_12_reflection_preserves_stage_retry_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("pace.csi", true, &mounts);
+    let mut cfg = config(tmp.path());
+    cfg.retry_rate = 1;
+    cfg.retry_burst = 1;
+    let mgr = manager_with(cfg, in_process(&[&d]), &mounts);
+    for _ in 0..20 {
+        d.inject(
+            NODE_STAGE_VOLUME,
+            Fault::Fail(Code::Unavailable, "busy".into()),
+        );
+    }
+    let mut names = Vec::new();
+    for i in 0..4 {
+        let h = format!("h{i}");
+        names.push(UniqueVolumeName::csi(d.name(), &h).as_str().to_owned());
+        mgr.add_pod(&pod(&h).with_volume("v", pv(d.name(), &h)))
+            .unwrap();
+    }
+    wait_until("first stage retry", || d.call_count(NODE_STAGE_VOLUME) >= 5).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    mgr.mark_volumes_reported_in_use(&names);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        d.call_count(NODE_STAGE_VOLUME),
+        5,
+        "reflection discarded stage grants"
+    );
+}

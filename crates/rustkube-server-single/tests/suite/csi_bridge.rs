@@ -4683,3 +4683,144 @@ async fn csi_bridge_r12_09_waiting_claim_allows_existing_inline_secret_refresh()
     restarted.shutdown();
     b.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r13_03_missing_journal_keeps_status_until_repaired() {
+    let b = Box::pin(Bridge::start()).await;
+    let plugin = b.install_with_caps(PUB, Vec::new()).await;
+    b.bind("lost", "pv-lost", PUB, "h-lost", |_| {}).await;
+    let p = b.create_pod(pod("lost-a", NODE, "lost", false)).await;
+    let c = b.planned_csi(&p).await;
+    let uid = p.metadata.uid.clone();
+    let target = Bridge::publish_direct(&b.node_csi, &uid, &c).await.unwrap();
+    b.node_csi.shutdown();
+    delete_pod_now(&b, "lost-a").await;
+    let file = target.parent().unwrap().join("vol_data.json");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let name = format!("kubernetes.io/csi/{PUB}^h-lost");
+    Box::pin(seed_status_node(&b, std::slice::from_ref(&name))).await;
+    let h = Arc::new(start_node_csi(
+        &b.handle,
+        &b.data,
+        b.node_csi.driver().clone(),
+        &b.mounts,
+    ));
+    let vm = HostVolumeManager::new(&b.data.join("kubelet"), false)
+        .with_csi(Arc::clone(&h) as Arc<dyn CsiVolumeHost>);
+    let (host, u) = (Arc::clone(&h), uid.clone());
+    let result = tokio::task::spawn_blocking(move || host.unpublish(&u))
+        .await
+        .unwrap();
+    Box::pin(status_sync(&b, &vm)).await;
+    assert_eq!(
+        stored_in_use(&b).await,
+        [name],
+        "dropped usage of unattributed live mount"
+    );
+    assert!(result.is_err());
+    assert_eq!(called(&plugin.mock, "NodeUnpublishVolume", "h-lost"), 0);
+    std::fs::write(&file, bytes).unwrap();
+    let host = &h;
+    eventually("repaired publication", move || async move {
+        host.volumes_in_use_synced().ok()
+    })
+    .await;
+    Bridge::unpublish_direct(&h, &uid).await;
+    assert_eq!(called(&plugin.mock, "NodeUnpublishVolume", "h-lost"), 1);
+    Box::pin(status_sync(&b, &vm)).await;
+    assert!(stored_in_use(&b).await.is_empty());
+    h.shutdown();
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r13_04_incomplete_scan_blocks_a_second_pv() {
+    let b = Box::pin(Bridge::start()).await;
+    let plugin = b.install_with_caps(PUB, Vec::new()).await;
+    b.bind("one", "pv-one", PUB, "shared", |_| {}).await;
+    b.bind("two", "pv-two", PUB, "shared", |_| {}).await;
+    let x = b.create_pod(pod("one-a", NODE, "one", false)).await;
+    let y = b.create_pod(pod("two-b", NODE, "two", false)).await;
+    let a = b.planned_csi(&x).await;
+    let z = b.planned_csi(&y).await;
+    let target = Bridge::publish_direct(&b.node_csi, &x.metadata.uid, &a)
+        .await
+        .unwrap();
+    b.node_csi.shutdown();
+    let file = target.parent().unwrap().join("vol_data.json");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let h = b.restart_node_csi(PUB).await;
+    assert!(
+        Bridge::publish_direct(&h, &y.metadata.uid, &z)
+            .await
+            .is_err(),
+        "second PV admitted during incomplete scan"
+    );
+    assert_eq!(called(&plugin.mock, "NodePublishVolume", "shared"), 1);
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, bytes).unwrap();
+    let host = &h;
+    eventually("repaired reservation", move || async move {
+        host.volumes_in_use_synced().ok()
+    })
+    .await;
+    assert!(
+        Bridge::publish_direct(&h, &y.metadata.uid, &z)
+            .await
+            .is_err()
+    );
+    depart(&b, &["one-a"]).await;
+    Bridge::unpublish_direct(&h, &x.metadata.uid).await;
+    Bridge::publish_direct(&h, &y.metadata.uid, &z)
+        .await
+        .unwrap();
+    Bridge::unpublish_direct(&h, &y.metadata.uid).await;
+    h.shutdown();
+    b.stop().await;
+}
+
+// Model adoption immediately before the status writer asks about unresolved hashes.
+#[derive(Debug, Default)]
+struct AdoptingStage(std::sync::atomic::AtomicBool);
+
+impl CsiVolumeHost for AdoptingStage {
+    fn publish(
+        &self,
+        _: &str,
+        _: &[(&str, &CsiVolume)],
+    ) -> Result<BTreeMap<String, PathBuf>, rk_kubelet::error::Error> {
+        Ok(BTreeMap::new())
+    }
+    fn unpublish(&self, _: &str) -> Result<(), rk_kubelet::error::Error> {
+        Ok(())
+    }
+    fn volumes_in_use(&self) -> Vec<String> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            vec![format!("kubernetes.io/csi/{REC}^adopted")]
+        } else {
+            Vec::new()
+        }
+    }
+    fn retain_unrecorded(&self, _: &[String], _: &mut Vec<String>) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r13_10_adoption_during_status_keeps_the_stage() {
+    let b = Box::pin(Bridge::start()).await;
+    let name = format!("kubernetes.io/csi/{REC}^adopted");
+    Box::pin(seed_status_node(&b, std::slice::from_ref(&name))).await;
+    let vm = HostVolumeManager::new(&b.data.join("kubelet"), false)
+        .with_csi(Arc::new(AdoptingStage::default()));
+    Box::pin(status_sync(&b, &vm)).await;
+    assert_eq!(
+        stored_in_use(&b).await,
+        [name],
+        "lost continuously mounted stage during adoption"
+    );
+    b.stop().await;
+}

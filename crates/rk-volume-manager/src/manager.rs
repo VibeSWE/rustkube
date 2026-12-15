@@ -214,6 +214,7 @@ struct SlotBackoff {
     /// instead ([`RetryBudget::reserve`]): it runs then without drawing
     /// again.
     granted: bool,
+    waiting_report: bool,
 }
 
 /// The retry budget every volume actor draws from
@@ -281,6 +282,7 @@ struct State {
     /// unattributed mount found on one turns it into a [`HoldKind::Mount`]
     /// hold (never released by a mere `Publishing` intent).
     pending_orphans: BTreeSet<(PodUid, String)>,
+    stale_globals: BTreeSet<(String, String)>,
     /// The hold re-scanner task (see [`run_hold_rescanner`]), while any
     /// hold (of either kind) or pending orphan exists.
     rescanner: Option<AbortHandle>,
@@ -331,6 +333,10 @@ struct State {
     /// was not re-added yet (or is temporarily unplannable). Entries leave
     /// once the pod is added again or holds nothing any more.
     released: BTreeSet<PodUid>,
+    /// Only a subset has been refreshed since reconstruction.
+    partial: BTreeSet<PodUid>,
+    /// Keep the exact teardown record across RPC failures and retries.
+    unstaging: BTreeMap<UniqueVolumeName, VolData>,
     /// Per-slot retry back-off (rc17 audit2 RC16FC-05-K, -05-L): a slot in
     /// back-off is skipped when its turn comes; nothing else waits on it.
     backoff: BTreeMap<(UniqueVolumeName, Slot), SlotBackoff>,
@@ -418,6 +424,7 @@ enum Op {
         pod: PodUid,
         plugin: VolumePlugin,
         csi: Option<CsiIdentity>,
+        undispatched: bool,
         journal_pv: Option<String>,
         dir_name: String,
     },
@@ -687,6 +694,7 @@ fn slot_op(
             .filter(|m| want.is_none() && may_release(st, pod, m.reconstructed));
         if let Some(m) = stale {
             return Some(Op::Unpublish {
+                undispatched: m.undispatched,
                 journal_pv: m.journal_pv.clone(),
                 pod: pod.clone(),
                 plugin: a.plugin,
@@ -908,7 +916,9 @@ fn population_ready(
 /// down: always for one this manager made; for a reconstructed one once the
 /// desired state is populated or the kubelet removed that pod explicitly.
 fn may_release(st: &State, pod: &PodUid, reconstructed: bool) -> bool {
-    st.population != Population::Pending || !reconstructed || st.released.contains(pod)
+    !reconstructed
+        || st.released.contains(pod)
+        || (st.population != Population::Pending && !st.partial.contains(pod))
 }
 
 /// Marks the transitional ASW state for `op`.
@@ -968,6 +978,7 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
                 lost: false,
                 refreshing: false,
                 completed_once: false,
+                undispatched: spec.as_csi().is_some(),
             });
             // The planner never retargets an existing publication (its
             // directory is the only record of where it is mounted).
@@ -1000,6 +1011,9 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
 
 /// Records the outcome of `op`.
 fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Outcome>) {
+    if result.is_ok() && matches!(op, Op::Stage { .. } | Op::Unstage { .. }) {
+        st.unstaging.remove(key);
+    }
     complete_entry(st, key, op, result);
     let Some(v) = st.asw.volume_mut(key) else {
         return;
@@ -1252,6 +1266,7 @@ impl<B: VolumeBackend> Shared<B> {
                 failures,
                 until: Instant::now() + delay.saturating_sub(spread),
                 granted: false,
+                waiting_report: false,
             },
         );
     }
@@ -1579,6 +1594,7 @@ async fn run_actor<B: VolumeBackend>(
                         failures: 0,
                         until: Instant::now() + shared.config.max_target_backoff.saturating_mul(6),
                         granted: false,
+                        waiting_report: false,
                     },
                 );
             }
@@ -2130,6 +2146,7 @@ async fn preflight<B: VolumeBackend>(
     let reported = shared.lock().reported.contains(key);
     let refreshed = shared.backend.refresh_spec(request, spec).await;
     let mut st = shared.lock();
+    let mut waiting_report = false;
     let refreshed = refreshed.and_then(|fresh| {
         let current = fresh.as_ref().unwrap_or(spec);
         if first_use
@@ -2139,6 +2156,7 @@ async fn preflight<B: VolumeBackend>(
             let v = st
                 .asw
                 .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
+            waiting_report = true;
             v.attachable = Some(true);
             return Err(rk_csi_node::Status::new(
                 rk_csi_node::Code::Unavailable,
@@ -2165,6 +2183,11 @@ async fn preflight<B: VolumeBackend>(
             if still {
                 let (slot, unpublish) = charge(&op, &turn);
                 shared.record_slot(&mut st, key, &slot, unpublish, false);
+                if waiting_report {
+                    if let Some(b) = st.backoff.get_mut(&(key.clone(), slot)) {
+                        b.waiting_report = true;
+                    }
+                }
             }
             if ends_turn(&op) {
                 st.cursor.insert(key.clone(), turn);
@@ -2179,6 +2202,18 @@ async fn preflight<B: VolumeBackend>(
     begin(&mut st, key, &op);
     st.exclusive.insert(key.clone());
     Preflight::Begun(Box::new(op), turn, refreshed.map(Box::new))
+}
+
+fn discard_empty_publication(dir: PathBuf) -> Result<()> {
+    // Only rmdir, never unlink an unexpected file or symlink.
+    for path in [dir.join(CSI_MOUNT_DIR), dir] {
+        if let Err(e) = std::fs::remove_dir(path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn execute<B: VolumeBackend>(
@@ -2255,8 +2290,23 @@ async fn execute<B: VolumeBackend>(
             plugin,
             csi,
             journal_pv,
+            undispatched,
             dir_name,
         } => match csi {
+            Some(_) if *undispatched => {
+                let s = Arc::clone(shared);
+                let dir = s.paths.pod_volume_dir(pod, VolumePlugin::Csi, dir_name);
+                blocking(move || {
+                    if !s.snapshot_mounts()?.mounts_under(&dir).is_empty()
+                        || VolData::load(&dir)?.is_some()
+                    {
+                        return Err(record_held(&dir, "cannot prove absence of publication"));
+                    }
+                    discard_empty_publication(dir)?;
+                    Ok(Outcome::Done)
+                })
+                .await
+            }
             Some(csi) => unpublish_csi(shared, pod, csi, dir_name, journal_pv.as_deref())
                 .await
                 .map(|()| Outcome::Done),
@@ -2511,6 +2561,13 @@ fn merge_recovered(v: &mut ActualVolume, vol: &ActualVolume) {
     // An earlier pass may have read only the pod side.
     // Keep live target state, and never replace a stage
     // that a running actor already owns.
+    if v.csi.as_ref().is_some_and(|c| c.ephemeral)
+        && v.publications()
+            .all(|(_, m)| m.reconstructed && m.state == PodMountState::Publishing)
+        && vol.publications().any(|(_, m)| m.recovered)
+    {
+        v.csi.clone_from(&vol.csi);
+    }
     if vol.foreign.is_some() {
         v.foreign.clone_from(&vol.foreign);
         v.last_error.clone_from(&vol.foreign);
@@ -2526,10 +2583,36 @@ fn merge_recovered(v: &mut ActualVolume, vol: &ActualVolume) {
         v.foreign_root = vol.foreign_root;
         v.unowned_confirmed = false;
     }
+    if v.reconstructed
+        && v.global == GlobalMountState::Staged
+        && v.stage_root.is_none()
+        && v.stage_pv == vol.stage_pv
+        && v.stage_mounted == Some(true)
+    {
+        if vol.foreign_root.is_some() {
+            v.foreign_root = vol.foreign_root;
+            v.global = GlobalMountState::Staging;
+        } else if vol.global == GlobalMountState::Staged {
+            v.stage_root.clone_from(&vol.stage_root);
+        }
+    }
     v.reconstructed |= vol.reconstructed;
     v.mount_proven |= vol.mount_proven;
     for (pod, m) in vol.publications() {
-        v.adopt(pod.clone(), m.clone());
+        if let Some(old) = v.publication_mut(pod, &m.dir_name) {
+            if old.reconstructed
+                && old.state == PodMountState::Publishing
+                && !old.lost
+                && old.root.is_none()
+                && old.journal_pv == m.journal_pv
+                && m.recovered
+            {
+                old.root.clone_from(&m.root);
+                old.recovered = true;
+            }
+        } else {
+            v.adopt(pod.clone(), m.clone());
+        }
     }
 }
 
@@ -2566,8 +2649,7 @@ fn check_stage_root<B: VolumeBackend>(
     });
     let record = VolData::load(dir)?;
     let stamp = record.as_ref().and_then(|j| j.stage_generation);
-    let mountless =
-        record.is_some_and(|j| j.state == JournalState::Complete && !j.mount_required());
+    let mountless = record.is_some_and(|j| j.completed_once() && !j.mount_required());
     if !conflict && trusted.is_none() && stamp.is_none() && !mountless {
         return Ok(());
     }
@@ -2756,7 +2838,7 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
     let _scan = shared.scan.lock().await;
     let (holds, pending, epoch) = {
         let st = shared.lock();
-        if st.holds.is_empty() && st.pending_orphans.is_empty() {
+        if !needs_rescanner(&st) {
             return Ok(());
         }
         let holds: Vec<(PathBuf, HoldKind)> =
@@ -2797,6 +2879,7 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
     })
     .await?;
     let mut st = shared.lock();
+    settle_stale_globals(shared, &mut st, &mounts);
     let holds_before = st.holds.clone();
     let pending_before = st.pending_orphans.clone();
     let mut reason: Option<String> = None;
@@ -2862,9 +2945,7 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
     }
     removed_orphan |=
         recheck_pending_orphans(shared, &mut st, &mounts, &attributed, pending, &mut reason);
-    if reason.is_none() {
-        reason = hold_left_reason(&st);
-    }
+    let reason = reason.or_else(|| hold_left_reason(&st));
     ensure_hold_rescanner(shared, &mut st);
     touched.sort();
     touched.dedup();
@@ -2882,6 +2963,41 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
             format!("NodeUnstageVolume held: {reason} may still use a staged volume"),
         )),
         None => Ok(()),
+    }
+}
+
+/// Runtime scans only nominate candidates. Under the actor lock check
+/// ownership, mount evidence and the journal again before cleanup.
+fn settle_stale_globals<B>(shared: &Shared<B>, st: &mut State, mounts: &MountTable) {
+    if st.population != Population::Pending {
+        for (driver, hash) in std::mem::take(&mut st.stale_globals) {
+            let dir = shared.paths.csi_plugins_dir().join(&driver).join(&hash);
+            let owned = st.actors.keys().any(|k| {
+                let Some((d, h)) = k
+                    .as_str()
+                    .strip_prefix("kubernetes.io/csi/")
+                    .and_then(|n| n.split_once('^'))
+                else {
+                    return false;
+                };
+                driver == d && crate::paths::sha256_hex(h.as_bytes()) == hash
+            });
+            if !owned
+                && mounts.mounts_under(&dir).is_empty()
+                && matches!(VolData::load(&dir), Ok(None))
+                && matches!(
+                    fsops::has_only_manager_layout(
+                        &dir,
+                        &[crate::paths::CSI_GLOBAL_MOUNT_DIR],
+                        &[VOL_DATA_TMP_FILE]
+                    ),
+                    Ok(true)
+                )
+            {
+                let _absent = std::fs::remove_file(dir.join(VOL_DATA_TMP_FILE));
+                fsops::discard_empty_stage_dirs(&dir);
+            }
+        }
     }
 }
 
@@ -3173,7 +3289,7 @@ fn ensure_hold_rescanner<B: VolumeBackend>(shared: &Arc<Shared<B>>, st: &mut Sta
 /// no `NodeUnstageVolume` ever runs, so its directory becomes a pending
 /// orphan again and is removed.
 fn needs_rescanner(st: &State) -> bool {
-    !st.pending_orphans.is_empty() || !st.holds.is_empty()
+    !st.pending_orphans.is_empty() || !st.holds.is_empty() || !st.stale_globals.is_empty()
 }
 
 /// Reconciler-driven re-scan of [`HoldKind::Unreadable`] holds: on every
@@ -3301,6 +3417,24 @@ async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -
     // rc17 audit2 RC16FC-05-D-unstage: `NodeUnstageVolume` runs only behind
     // a durable teardown intent in a record of this very volume. A lost
     // stage whose record is absent is cleaned up only, with no RPC.
+    let dir = shared.paths.csi_global_dir(&csi.driver, &csi.volume_handle);
+    let prior = shared.lock().unstaging.get(&key).cloned();
+    if let Some(intent) = prior {
+        let at = dir.clone();
+        let absent = blocking(move || {
+            if !at.try_exists()? {
+                return Ok(true);
+            }
+            if VolData::load(&at)?.as_ref() != Some(&intent) {
+                return Err(record_held(&at, "unstage intent was replaced"));
+            }
+            Ok(false)
+        })
+        .await?;
+        if absent {
+            return Ok(Outcome::Done);
+        }
+    }
     if !settle_record(shared, &key, csi, &pv, true).await? {
         let s = Arc::clone(shared);
         let csi = csi.clone();
@@ -3318,16 +3452,21 @@ async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -
     // first completes the record again.
     let s = Arc::clone(shared);
     let expected = record_identity(csi, &pv);
-    blocking(move || {
+    let intent = blocking(move || {
         let dir = s
             .paths
             .csi_global_dir(&expected.driver_name, &expected.volume_handle);
         let have =
             VolData::load(&dir)?.ok_or_else(|| record_held(&dir, "teardown record disappeared"))?;
         fsops::check_record_identity(&dir, &have, &expected)?;
-        check_stage_root(&s, &dir, &expected.driver_name, &expected.volume_handle)
+        check_stage_root(&s, &dir, &expected.driver_name, &expected.volume_handle)?;
+        if have.state != JournalState::TearingDown {
+            return Err(record_held(&dir, "unstage intent changed"));
+        }
+        Ok(have)
     })
     .await?;
+    shared.lock().unstaging.insert(key.clone(), intent.clone());
     unstage_decision(shared, &key)?;
     let req = NodeUnstageVolumeRequest {
         volume_id: csi.volume_handle.clone(),
@@ -3342,6 +3481,9 @@ async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -
     let csi = csi.clone();
     blocking(move || {
         let mounts = s.snapshot_mounts()?;
+        if dir.try_exists()? && VolData::load(&dir)?.as_ref() != Some(&intent) {
+            return Err(record_held(&dir, "unstage intent was replaced"));
+        }
         fsops::cleanup_stage(&s.root, &s.paths, &mounts, &csi.driver, &csi.volume_handle)
     })
     .await
@@ -3427,6 +3569,16 @@ fn pending_journal(
     }
 }
 
+fn check_live_record(dir: &Path, want: &VolData) -> Result<()> {
+    let have =
+        VolData::load(dir)?.ok_or_else(|| record_held(dir, "missing live publication journal"))?;
+    fsops::check_record_identity(dir, &have, want)?;
+    if have.state != JournalState::Complete {
+        return Err(record_held(dir, "incomplete live publication journal"));
+    }
+    Ok(())
+}
+
 /// The projected service-account tokens key (`CSIDriver.spec.tokenRequests`).
 const TOKENS_ATTR: &str = "csi.storage.k8s.io/serviceAccount.tokens";
 
@@ -3482,21 +3634,37 @@ async fn publish_csi<B: VolumeBackend>(
         owed,
         how.completed_once,
     );
-    if !live {
+    if live {
+        let at = dir.clone();
+        blocking(move || check_live_record(&at, &fresh)).await?;
+    } else {
         // The `pending` journal of a first setup is durable before its
         // `NodePublishVolume`: it is what attributes the stage to the pod
         // (rc17 audit2 r8 S1). A journal on disk that shows an earlier
         // completion keeps this setup walk-free (S2).
         let s = Arc::clone(shared);
-        let (pod, name, at) = (pod.clone(), mount.dir_name.clone(), target.clone());
-        let ever = blocking(move || {
+        let (owner, name, at) = (pod.clone(), mount.dir_name.clone(), target.clone());
+        let prepared = blocking(move || {
             // r9 R9-6: a target already showing a publication without a
             // journal is never a first-ever completion.
             let live = s.snapshot_mounts()?.is_mount_point(&at) || fsops::is_symlink(&at);
-            fsops::prepare_publish(&s.root, &s.paths, &s.durable, &pod, &name, fresh, live)
+            fsops::prepare_publish(&s.root, &s.paths, &s.durable, &owner, &name, fresh, live)
         })
-        .await?;
-        owed &= !ever;
+        .await;
+        // A prior publication, an unreadable record or a rename followed
+        // by a failed sync cannot be rolled back as an empty first attempt.
+        let at = dir.clone();
+        if prepared.is_ok() || !matches!(blocking(move || VolData::load(&at)).await, Ok(None)) {
+            if let Some(m) = shared
+                .lock()
+                .asw
+                .volume_mut(key)
+                .and_then(|v| v.pods.get_mut(pod))
+            {
+                m.undispatched = false;
+            }
+        }
+        owed &= !prepared?;
     }
     let group = mount.fs_group.filter(|_| how.mount_group);
     let volume_context = publish_volume_context(spec);
@@ -3547,6 +3715,16 @@ async fn publish_csi<B: VolumeBackend>(
     }
     let (root, fd) = capture_publication(shared, spec, &target).await?;
     if live {
+        let want = pending_journal(
+            &shared.config.node_name,
+            pod,
+            spec,
+            mount,
+            String::new(),
+            false,
+            true,
+        );
+        blocking(move || check_live_record(&dir, &want)).await?;
         // Content refresh only: never an ownership change of a volume in use.
         return Ok(root);
     }
@@ -3610,7 +3788,12 @@ async fn settle_live<B: VolumeBackend>(
         Seen::NotApplicable | Seen::Observed(Observed::Intact) => Ok(live),
         Seen::Observed(Observed::Lost(why)) => {
             mark_target_lost(&mut shared.lock(), key, pod, &mount.dir_name, None, &why);
-            Ok(Live::Lost(mount.runtime_use))
+            Err(unverified_root(
+                &mount.spec_name,
+                pod,
+                &shared.paths.csi_publish_target(pod, &mount.dir_name),
+                &why,
+            ))
         }
         Seen::Observed(Observed::Unknown(why)) => Err(Error::new(
             ErrorKind::NotPublished,
@@ -4017,6 +4200,8 @@ async fn unpublish_csi<B: VolumeBackend>(
     let orphan = journal_pv.is_none();
     let mut want = record_identity(csi, journal_pv.unwrap_or_default());
     want.pod_uid = pod.as_str().to_owned();
+    want.spec_vol_id = dir_name.to_owned();
+    want.volume_lifecycle_mode = lifecycle_mode(csi.ephemeral).into();
     let (dir, want) = blocking(move || {
         fsops::check_unpublish(&dir, &want, orphan, Some((&s.paths, &s.durable)))?;
         fsops::check_unpublish(&dir, &want, orphan, None)?;
@@ -4115,7 +4300,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// Mount table read failures.
     pub async fn reconstruct(&self) -> Result<ReconstructionReport> {
         let s = Arc::clone(&self.shared);
-        let changes = {
+        let (changes, rescan) = {
             let mut st = self.shared.lock();
             if st.scanning.upgrade().is_some() {
                 return Err(Error::new(
@@ -4125,11 +4310,18 @@ impl<B: VolumeBackend> VolumeManager<B> {
             }
             let changes = Arc::new(Mutex::new(st.exclusive.clone()));
             st.scanning = Arc::downgrade(&changes);
-            changes
+            (changes, st.scanned || !st.actors.is_empty())
         };
-        let (asw, mut report) = blocking(move || {
+        let (
+            Rescan {
+                asw,
+                mut report,
+                orphans,
+            },
+            globals,
+        ) = blocking(move || {
             let mounts = s.snapshot_mounts()?;
-            Ok(reconstruct(&s.root, &s.paths, &mounts))
+            Ok(reconstruct(&s.root, &s.paths, &mounts, rescan))
         })
         .await?;
         let mut st = self.shared.lock();
@@ -4147,6 +4339,8 @@ impl<B: VolumeBackend> VolumeManager<B> {
         }
         st.population = Population::Pending;
         st.scanned = true;
+        st.pending_orphans.extend(orphans);
+        st.stale_globals.extend(globals);
         st.scan_hint = scan_hint(&report);
         let mut upgraded = false;
         for path in &report.unresolved_mounts {
@@ -4258,7 +4452,15 @@ impl<B: VolumeBackend> VolumeManager<B> {
                 "volume manager is shut down",
             ));
         }
-        let touched = st.dsw.add_pod(pod)?;
+        let mut touched = st.dsw.add_pod(pod)?;
+        if st.partial.remove(&pod.uid) {
+            touched.extend(
+                st.asw
+                    .iter()
+                    .filter(|(_, v)| v.holds_pod(&pod.uid))
+                    .map(|(k, _)| k.clone()),
+            );
+        }
         st.released.remove(&pod.uid);
         desires_changed(&self.shared, &mut st, &touched);
         mark_remount_required(&mut st, &pod.uid, &touched);
@@ -4337,7 +4539,11 @@ impl<B: VolumeBackend> VolumeManager<B> {
             .iter()
             .map(|v| v.spec.unique_name(&pod.uid, &v.name))
             .collect();
+        let first = !st.dsw.has_pod(&pod.uid);
         let touched = st.dsw.add_pod(&merged)?;
+        if first {
+            st.partial.insert(pod.uid.clone());
+        }
         st.released.remove(&pod.uid);
         desires_changed(&self.shared, &mut st, &touched);
         mark_remount_required(&mut st, &pod.uid, &given);
@@ -4560,6 +4766,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
     pub fn remove_pod(&self, pod: &PodUid) {
         let mut st = self.shared.lock();
         let keys = st.dsw.remove_pod(pod);
+        st.partial.remove(pod);
         // Also wake actors of reconstructed volumes the pod never re-added.
         let extra: Vec<UniqueVolumeName> = st
             .asw
@@ -4653,6 +4860,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
                 lost: false,
                 refreshing: false,
                 completed_once: true,
+                undispatched: false,
             },
         );
         let held = v
@@ -5021,7 +5229,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// [`ErrorKind::InvalidSpec`] for an unknown volume, or an open failure
     /// of a non-CSI volume.
     pub fn pin_published(&self, pod: &PodUid, spec_name: &str) -> Result<(PathBuf, OwnedFd)> {
-        let (path, key, dir, root) = {
+        let (path, key, dir, root, want) = {
             let st = self.shared.lock();
             let found = st.dsw.pod_volumes(pod).iter().find_map(|k| {
                 st.dsw
@@ -5063,7 +5271,26 @@ impl<B: VolumeBackend> VolumeManager<B> {
                     "is not published (verified) yet",
                 ));
             };
-            (target, key.clone(), dm.dir_name.clone(), m.root.clone())
+            let spec = dm
+                .spec
+                .as_csi()
+                .ok_or_else(|| unverified_root(spec_name, pod, &target, "missing CSI identity"))?;
+            let want = pending_journal(
+                &self.shared.config.node_name,
+                pod,
+                spec,
+                dm,
+                String::new(),
+                false,
+                true,
+            );
+            (
+                target,
+                key.clone(),
+                dm.dir_name.clone(),
+                m.root.clone(),
+                want,
+            )
         };
         let mounted = self
             .shared
@@ -5071,7 +5298,13 @@ impl<B: VolumeBackend> VolumeManager<B> {
             .snapshot()
             .map(|t| t.is_mount_point(&path));
         match observe::pin(&path, root.as_ref(), mounted) {
-            Ok(fd) => Ok((path, fd)),
+            Ok(fd) => {
+                let parent = path.parent().ok_or_else(|| {
+                    unverified_root(spec_name, pod, &path, "missing publication directory")
+                })?;
+                check_live_record(parent, &want)?;
+                Ok((path, fd))
+            }
             Err(Observed::Lost(why)) => {
                 let mut st = self.shared.lock();
                 // Only the generation just observed is invalidated.
@@ -5215,8 +5448,12 @@ impl<B: VolumeBackend> VolumeManager<B> {
         let newly: Vec<UniqueVolumeName> = next.difference(&st.reported).cloned().collect();
         st.reported = next;
         for key in &newly {
-            st.backoff
-                .retain(|(k, slot), _| k != key || *slot != Slot::Stage);
+            for ((k, _), b) in &mut st.backoff {
+                if k == key && b.waiting_report && !b.granted {
+                    b.until = Instant::now();
+                    b.waiting_report = false;
+                }
+            }
             if let Some(a) = st.actors.get(key) {
                 a.notify.notify_one();
             }
@@ -5374,6 +5611,7 @@ mod expansion_tests {
                 lost: false,
                 refreshing: false,
                 completed_once: true,
+                undispatched: false,
             },
         );
         let t = check(&st).expect("live publication");

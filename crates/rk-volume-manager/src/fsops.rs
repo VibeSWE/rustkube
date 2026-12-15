@@ -147,6 +147,9 @@ pub(crate) fn check_record_identity(dir: &Path, have: &VolData, want: &VolData) 
         || have.volume_handle != want.volume_handle
         || differs(&have.pv_name, &want.pv_name)
         || differs(&have.pod_uid, &want.pod_uid)
+        || differs(&have.spec_vol_id, &want.spec_vol_id)
+        || differs(&have.volume_lifecycle_mode, &want.volume_lifecycle_mode)
+        || (want.volume_lifecycle_mode == "Ephemeral" && !have.pv_name.is_empty())
     {
         return Err(identity_conflict(dir, have, want));
     }

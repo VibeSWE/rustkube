@@ -251,6 +251,8 @@ pub struct ActualPodMount {
     /// journal is or was `complete`, [`crate::VolData::completed_once`]):
     /// no later setup of it walks ownership again.
     pub(crate) completed_once: bool,
+    /// Created here, with no successful intent or possible dispatch yet.
+    pub(crate) undispatched: bool,
 }
 
 /// An actual volume.
