@@ -3239,3 +3239,90 @@ async fn r9_4_a_a_replacement_keeps_the_live_entry_during_its_node_write() {
         handle.shutdown().await.unwrap();
     }
 }
+
+/// F-321-A2-2-R9-2: `a` and `b` claim `example.com/a` and `example.com/b`
+/// (both `one`), whose values an admin changes to `two`; right before the
+/// restore of `a`, a concurrent write deletes `example.com/b` (`a`'s
+/// patch then conflicts). The restores are planned again from the fresh
+/// `Node`: two passes restore `a=one` and never re-add the removed `b`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r9_2_a_a_conflicting_restore_never_re_adds_a_removed_label() {
+    const A: &str = "a.csi.example.com";
+    const B: &str = "b.csi.example.com";
+    const KA: &str = "example.com/a";
+    const KB: &str = "example.com/b";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, faults, registry, sync) = Box::pin(converged_with_y(dir.path())).await;
+    let r = &remote;
+    for d in [
+        registered(A, "a-1", None, &[(KA, "one")]),
+        registered(B, "b-1", None, &[(KB, "one")]),
+    ] {
+        Box::pin(register(&sync, &registry, &d))
+            .await
+            .expect("register");
+    }
+    admin_patch_node(
+        r,
+        serde_json::json!({"metadata": {"labels": {KA: "two", KB: "two"}}}),
+    )
+    .await;
+    faults.race_node_with(serde_json::json!({"metadata": {"labels": {KB: null}}}));
+    pass_ok(&sync).await;
+    pass_ok(&sync).await;
+    let n = node(r).await.unwrap();
+    assert_eq!(label(&n, KA).as_deref(), Some("one"), "a restored");
+    assert_eq!(label(&n, KB), None, "the removed b is not re-added");
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321-R9-BACKOFF: `x` fully published with its topology label, whose
+/// value alone then drifts; a competing writer changes the `Node` before
+/// every one of the loop's patches (each restore a genuine `409`, each
+/// competing write a watch event). The restore conflicts are backed off
+/// per driver regardless of those wakes: over 6 s at most 8 restore
+/// patches. Once the contention stops, the value is restored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r9_backoff_label_restore_conflicts_are_throttled_per_driver() {
+    const OTHER: &str = "csi-contended-label-node";
+    const X: &str = "x.csi.example.com";
+    const ZONE: &str = "topology.example.com/zone";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server_with(dir.path(), true)).await;
+    let r = &remote;
+    let (faults, registry, sync) = Box::pin(other_node_sync(&handle, r, OTHER)).await;
+    let sync = sync.with_timing(CALL, super::reconcile::RESYNC, BUDGET);
+    registry.mark_initial_scan_complete();
+    let x = registered(X, "x-1", None, &[(ZONE, "z1")]);
+    Box::pin(register(&sync, &registry, &x))
+        .await
+        .expect("x published");
+    admin_patch_node_named(
+        r,
+        OTHER,
+        serde_json::json!({"metadata": {"labels": {ZONE: "z2"}}}),
+    )
+    .await;
+    let before = faults.node_patches();
+    faults.compete.store(true, Ordering::SeqCst);
+    let run = tokio::spawn(sync.clone().run());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    faults.compete.store(false, Ordering::SeqCst);
+    let patches = faults.node_patches() - before;
+    println!(
+        "F-321-R9-BACKOFF: {patches} label restore patches in 6 s against a competing writer \
+         ({} competing writes)",
+        faults.competed.load(Ordering::SeqCst)
+    );
+    assert!(patches <= 8, "throttled: {patches} restore patches in 6 s");
+    eventually("the drifted value restored", move || async move {
+        node_named(r, OTHER)
+            .await
+            .filter(|n| label(n, ZONE).as_deref() == Some("z1"))
+    })
+    .await;
+    run.abort();
+
+    handle.shutdown().await.unwrap();
+}
