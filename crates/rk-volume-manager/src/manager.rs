@@ -819,6 +819,48 @@ fn restore_step(a: &ActualVolume) -> Option<Op> {
     })
 }
 
+/// Whether the synced pass's `wanted` names the stage of `v`: its handle
+/// through its verified PV, or through any PV while that is unknown.
+fn wants_stage(wanted: &BTreeSet<(String, String)>, v: &ActualVolume) -> bool {
+    let Some(csi) = v.csi.as_ref() else {
+        return false;
+    };
+    wanted
+        .iter()
+        .any(|(h, pv)| *h == csi.volume_handle && (v.stage_pv.is_empty() || *pv == v.stage_pv))
+}
+
+/// Why desired-state population cannot complete yet
+/// ([`VolumeManager::complete_population`], rc17 audit2 PR52-A2-07-R2-01):
+/// a reconstructed publication of a pod neither added again nor removed,
+/// or an ownerless reconstructed stage the synced pass still wants.
+fn population_pending(st: &State, wanted: &BTreeSet<(String, String)>) -> Option<String> {
+    for (key, v) in st.asw.iter() {
+        let waiting = v.publications().find(|(pod, m)| {
+            m.reconstructed && !st.dsw.has_pod(pod) && !st.released.contains(*pod)
+        });
+        if let Some((pod, _)) = waiting {
+            return Some(format!(
+                "the reconstructed publication of {} for pod {} waits for that pod to be added or removed",
+                key.as_str(),
+                pod.as_str()
+            ));
+        }
+        let ownerless = v.reconstructed
+            && v.global != GlobalMountState::NotStaged
+            && !v.has_publications()
+            && st.dsw.volume(key).is_none()
+            && v.csi.as_ref().is_some_and(|c| !c.ephemeral);
+        if ownerless && wants_stage(wanted, v) {
+            return Some(format!(
+                "the reconstructed stage of {} is wanted by a pod not added yet",
+                key.as_str()
+            ));
+        }
+    }
+    None
+}
+
 /// Whether a (possibly reconstructed) publication of `pod` may be torn
 /// down: always for one this manager made; for a reconstructed one once the
 /// desired state is populated or the kubelet removed that pod explicitly.
@@ -4127,11 +4169,8 @@ impl<B: VolumeBackend> VolumeManager<B> {
                 let Some(csi) = v.csi.as_ref().filter(|c| !c.ephemeral) else {
                     continue;
                 };
-                let owned = v.has_publications()
-                    || dsw.volume(key).is_some()
-                    || wanted.iter().any(|(h, pv)| {
-                        *h == csi.volume_handle && (v.stage_pv.is_empty() || *pv == v.stage_pv)
-                    });
+                let owned =
+                    v.has_publications() || dsw.volume(key).is_some() || wants_stage(wanted, v);
                 // rc17 audit2 r10 (B), RC16FC-05-R9-03: every complete pass
                 // decides both ways; a stage this pass wants loses an earlier
                 // pass's permission (and [`unstage`] re-checks it after its
@@ -4156,6 +4195,60 @@ impl<B: VolumeBackend> VolumeManager<B> {
             self.shared.bump();
         }
         confirmed
+    }
+
+    /// Completes the server path's desired-state population (rc17 audit2
+    /// PR52-A2-07-R2-01; upstream `HasAddedPods` once the pod sources are
+    /// ready): called after [`Self::confirm_unowned_stages`] with the same
+    /// complete pass's `wanted`. From then on a reconstructed volume nobody
+    /// wants is torn down like one this process set up. It completes only
+    /// once that is safe:
+    ///
+    /// * the reconstruction synced ([`Self::reconstruction_synced`]: a
+    ///   complete scan, no unreadable journal or directory);
+    /// * every reconstructed publication belongs to a pod the kubelet added
+    ///   again or removed explicitly ([`Self::remove_pod`]): a pod neither
+    ///   added nor removed yet (one the kubelet's orphan sweep has not
+    ///   reached) keeps population pending, so such a publication is only
+    ///   ever released by its own pod's removal;
+    /// * no reconstructed stage without a publication or a desired pod is
+    ///   wanted by the pass (a pod not added yet, or an unresolved claim
+    ///   that might own it).
+    ///
+    /// Returns whether this call completed it. Undone only by a new
+    /// reconstruction pass, which never runs once it synced.
+    ///
+    /// # Errors
+    /// Why population cannot complete yet (nothing changed; the caller
+    /// retries with its next pass).
+    pub fn complete_population(
+        &self,
+        wanted: &BTreeSet<(String, String)>,
+    ) -> std::result::Result<bool, String> {
+        let mut st = self.shared.lock();
+        if st.populated {
+            return Ok(false);
+        }
+        if !st.scanned {
+            return Err("CSI volume reconstruction has not completed yet".to_owned());
+        }
+        if let Some(hint) = &st.scan_hint {
+            return Err(hint.clone());
+        }
+        if let Some(why) = population_pending(&st, wanted) {
+            return Err(why);
+        }
+        st.populated = true;
+        let keys: Vec<UniqueVolumeName> = st.asw.iter().map(|(k, _)| k.clone()).collect();
+        for key in &keys {
+            ensure_actor(&self.shared, &mut st, key);
+        }
+        for a in st.actors.values() {
+            a.notify.notify_one();
+        }
+        drop(st);
+        self.shared.bump();
+        Ok(true)
     }
 
     /// The `(volume handle, PV)` of every reconstructed stage that has no

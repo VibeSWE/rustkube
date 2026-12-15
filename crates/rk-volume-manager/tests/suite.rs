@@ -1043,6 +1043,144 @@ async fn multi_pod_shared_volume_unstages_only_after_last_consumer() {
     assert!(mounts.0.mount_points().is_empty());
 }
 
+/// [PR52-A2-07-R2-01] rc17 audit2 pr52-fixes-r2: every node CSI start runs
+/// a reconstruction (here over an empty root), which leaves the desired
+/// state unpopulated. A shared volume's first consumer is still released by
+/// its own removal while the second keeps the stage, and the last
+/// consumer's removal unstages it: nothing this process set up waits for
+/// population.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pr52_a2_07_r2_01_shared_consumers_are_released_after_an_empty_root_reconstruction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("rwx.csi", true, &mounts);
+    let mgr = manager(&tmp.path().join("kubelet"), in_process(&[&d]), &mounts);
+    let report = mgr.reconstruct().await.unwrap();
+    assert_eq!(report.staged + report.published, 0, "{report:?}");
+    let (p1, p2) = (uid("p1"), uid("p2"));
+    for name in ["p1", "p2"] {
+        mgr.add_pod(&pod(name).with_volume("shared", pv("rwx.csi", "rwx-1")))
+            .unwrap();
+    }
+    mgr.wait_for_pod_volumes_mounted(&p1, T).await.unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p2, T).await.unwrap();
+    mgr.remove_pod(&p1);
+    assert!(
+        mgr.wait_for_pod_volumes_torn_down(&p1, T).await,
+        "the first consumer stays pinned while the second uses the stage"
+    );
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert_eq!(mgr.mount_state(&p2, "shared"), MountState::Published);
+    mgr.remove_pod(&p2);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p2, T).await);
+    wait_volume_gone(&mgr, &UniqueVolumeName::csi("rwx.csi", "rwx-1")).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert!(d.staged().is_empty() && d.published().is_empty());
+}
+
+/// [PR52-A2-07-R2-01] rc17 audit2 pr52-fixes-r2: a restart that finds only
+/// the global journal of an interrupted unstage (the pod was released
+/// before the crash, its journal is gone). The kubelet's removal of the pod
+/// (what the node CSI stack forwards) attributes nothing; the synced
+/// population does: refused while the pass still wants the stage, then the
+/// stage's unstage retries and finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pr52_a2_07_r2_01_a_global_journal_only_restart_unstages_once_population_completes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("td.csi", true, &mounts);
+    let backend = in_process(&[&d]);
+    let p = uid("p");
+    let mgr1 = manager(&root, backend.clone(), &mounts);
+    mgr1.add_pod(&pod("p").with_volume("v", pv("td.csi", "h")))
+        .unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    d.inject(NODE_UNSTAGE_VOLUME, Fault::Hang);
+    mgr1.remove_pod(&p);
+    wait_until("unstage to be in flight", || {
+        d.call_count(NODE_UNSTAGE_VOLUME) == 1
+    })
+    .await;
+    drop(mgr1);
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    let report = mgr2.reconstruct().await.unwrap();
+    assert_eq!(report.uncertain_stages, 1, "{report:?}");
+    let key = UniqueVolumeName::csi("td.csi", "h");
+    d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "target is busy", 3);
+    mgr2.remove_pod(&p);
+    let wanted = std::collections::BTreeSet::from([("h".to_owned(), "pv-h".to_owned())]);
+    assert!(
+        mgr2.complete_population(&wanted).is_err(),
+        "a pass that still wants the stage completes nothing"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        d.call_count(NODE_UNSTAGE_VOLUME),
+        1,
+        "unstaged while a pod still wants it"
+    );
+    assert_eq!(mgr2.complete_population(&none()), Ok(true));
+    wait_until("unstage retries", || {
+        mgr2.volume_status(&key).is_some_and(|s| s.failures >= 2)
+    })
+    .await;
+    wait_until("unstage to finish", || mgr2.volume_status(&key).is_none()).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 5);
+    assert_eq!(d.call_count(NODE_STAGE_VOLUME), 1);
+    assert!(mounts.0.mount_points().is_empty());
+    assert!(!mgr2.paths().csi_global_dir("td.csi", "h").exists());
+    assert_eq!(mgr2.complete_population(&none()), Ok(false));
+}
+
+/// [PR52-A2-07-R2-01] rc17 audit2 pr52-fixes-r2, the safety side: a
+/// reconstructed publication of a pod the kubelet neither added again nor
+/// removed keeps population pending, so population never unpublishes it;
+/// the pod's removal does, and population then completes and unstages the
+/// reconstructed stage nobody wants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pr52_a2_07_r2_01_population_waits_for_the_pod_of_a_reconstructed_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("rp.csi", true, &mounts);
+    let backend = in_process(&[&d]);
+    let p = uid("p");
+    let mgr1 = manager(&root, backend.clone(), &mounts);
+    mgr1.add_pod(&pod("p").with_volume("v", pv("rp.csi", "h")))
+        .unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    drop(mgr1);
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    let report = mgr2.reconstruct().await.unwrap();
+    assert_eq!(
+        report.published + report.uncertain_publications,
+        1,
+        "{report:?}"
+    );
+    let why = mgr2
+        .complete_population(&none())
+        .expect_err("the publication's pod was neither added nor removed");
+    assert!(why.contains("pod p"), "{why}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    mgr2.remove_pod(&p);
+    assert!(mgr2.wait_for_pod_volumes_torn_down(&p, T).await);
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+    assert_eq!(
+        d.call_count(NODE_UNSTAGE_VOLUME),
+        0,
+        "the stage waits for population"
+    );
+    assert_eq!(mgr2.complete_population(&none()), Ok(true));
+    wait_volume_gone(&mgr2, &UniqueVolumeName::csi("rp.csi", "h")).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert!(mounts.0.mount_points().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn volume_teardown_blocks_pod_deletion_until_unpublish_succeeds() {
     let tmp = tempfile::tempdir().unwrap();
