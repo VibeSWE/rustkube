@@ -252,7 +252,7 @@ impl UpstreamCache {
             return false;
         }
 
-        let Some(meta) = inspect_reply_for_cache(reply, &self.config) else {
+        let Some(meta) = inspect_reply_for_cache(reply, parsed_q, &self.config) else {
             return false;
         };
 
@@ -274,7 +274,10 @@ impl UpstreamCache {
         // Allocate owned key + wire buffers OUTSIDE the write lock (`perf-lint`: alloc-under-lock).
         let owned_key: Box<[u8]> = Box::from(key_slice);
         let order_key: Box<[u8]> = Box::from(key_slice);
-        let owned_wire: Box<[u8]> = Box::from(reply);
+        let mut owned_wire: Box<[u8]> = Box::from(reply);
+        if meta.is_negative && !normalize_authority_soa_ttls(&mut owned_wire, meta.ttl_secs) {
+            return false;
+        }
         let expires_at = now + Duration::from_secs(u64::from(meta.ttl_secs));
         let qname_wire_len = u16::try_from(parsed_q.qname.wire_bytes().len()).unwrap_or(0);
 
@@ -305,8 +308,7 @@ impl UpstreamCache {
             }
         }
 
-        // Opportunistically trim superseded tombstones at the front of the FIFO ring
-        // so `order` never grows unboundedly under repeated updates to the same key.
+        // Opportunistically trim superseded/expired tombstones at the front of `order`.
         let mut trimmed = 0usize;
         while trimmed < 4 {
             let stale_front = guard.order.front().is_some_and(|(front_gen, front_key)| {
@@ -330,6 +332,19 @@ impl UpstreamCache {
                 }
             }
             trimmed += 1;
+        }
+
+        // Bound FIFO metadata even when a live front entry pins tombstones behind it
+        // (e.g., repeated refreshes of another key): compact once `order` reaches
+        // 2x `max_entries` (amortized O(1) per insert).
+        let compact_threshold = max_entries.saturating_mul(2).max(16);
+        if guard.order.len() >= compact_threshold {
+            let CacheState { entries, order, .. } = &mut *guard;
+            order.retain(|(gen_id, k)| {
+                entries
+                    .get(k.as_ref())
+                    .is_some_and(|e| e.generation == *gen_id)
+            });
         }
 
         let generation = guard.next_gen;
@@ -360,6 +375,15 @@ impl UpstreamCache {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (guard.entries.len(), guard.total_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn order_len_for_test(&self) -> usize {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.order.len()
     }
 }
 
@@ -423,7 +447,9 @@ fn query_opt_has_empty_rdata(packet: &[u8]) -> bool {
     rtype == RecordType::OPT.code() && rdlen == 0
 }
 
-/// Encodes `(lowercased QNAME wire bytes, QTYPE, QCLASS, edns_present)` into `dst`.
+/// Encodes `(lowercased QNAME wire bytes, QTYPE, QCLASS, flags)` into `dst`,
+/// where `flags` separates EDNS0 vs legacy (`bit 0`) and `AD=0` vs `AD=1`
+/// (`bit 1`, RFC 6840 §§5.7–5.8).
 fn encode_cache_key(parsed_q: &ParsedQuery, dst: &mut [u8; MAX_CACHE_KEY_LEN]) -> Option<usize> {
     let qname = parsed_q.qname.wire_bytes();
     let total = qname.len().checked_add(5)?;
@@ -436,8 +462,9 @@ fn encode_cache_key(parsed_q: &ParsedQuery, dst: &mut [u8; MAX_CACHE_KEY_LEN]) -
     }
     let [qt0, qt1] = parsed_q.qtype.code().to_be_bytes();
     let [qc0, qc1] = parsed_q.qclass.code().to_be_bytes();
+    let key_flags = (parsed_q.edns_present & 1) | (u8::from(parsed_q.header.ad()) << 1);
     let tail = dst.get_mut(qname.len()..total)?;
-    tail.copy_from_slice(&[qt0, qt1, qc0, qc1, parsed_q.edns_present]);
+    tail.copy_from_slice(&[qt0, qt1, qc0, qc1, key_flags]);
     Some(total)
 }
 
@@ -446,11 +473,26 @@ struct CacheableMeta {
     ttl_secs: u32,
     rcode: Rcode,
     outcome_flags: u8,
+    is_negative: bool,
 }
 
 /// Walks an upstream DNS response wire buffer without allocating and determines
-/// whether it is safely cacheable plus its clamped TTL in seconds.
-fn inspect_reply_for_cache(reply: &[u8], cfg: &UpstreamCacheConfig) -> Option<CacheableMeta> {
+/// whether it is safely cacheable plus its upper-bounded TTL in seconds.
+///
+/// Guarantees:
+/// * Rejects truncated (`TC=1`), non-response, non-`NOERROR`/`NXDOMAIN`, `TSIG`,
+///   and any response carrying EDNS0 option TLVs (`OPT.RDLEN != 0`) or a non-root
+///   OPT owner (RFC 6891 §§6.1–6.2).
+/// * Never extends an authoritative TTL via `min_ttl_secs`; entries with effective
+///   TTL `< min_ttl_secs` or any zero-TTL constituent RR are bypassed.
+/// * Classifies `NOERROR` with only `CNAME` answers (for non-`CNAME` queries) as
+///   negative NODATA (RFC 2308 §2.2), and bounds every negative entry's lifetime
+///   by `min(neg_soa_ttl, min_rr_ttl)` so constituent CNAMEs never outlive their TTL.
+fn inspect_reply_for_cache(
+    reply: &[u8],
+    parsed_q: &ParsedQuery,
+    cfg: &UpstreamCacheConfig,
+) -> Option<CacheableMeta> {
     let hdr = DnsHeader::parse(reply)?;
     if !hdr.is_response() || hdr.tc() || hdr.qdcount != 1 {
         return None;
@@ -471,14 +513,17 @@ fn inspect_reply_for_cache(reply: &[u8], cfg: &UpstreamCacheConfig) -> Option<Ca
     let ns_count = usize::from(hdr.nscount);
     let ar_count = usize::from(hdr.arcount);
     let total_rrs = an_count.saturating_add(ns_count).saturating_add(ar_count);
+    let qtype_code = parsed_q.qtype.code();
 
     let mut min_rr_ttl: u32 = u32::MAX;
     let mut saw_regular_rr = false;
+    let mut saw_direct_answer = false;
     let mut neg_soa_ttl: u32 = u32::MAX;
     let mut saw_authority_soa = false;
     let mut opt_count: usize = 0;
 
     for rr_idx in 0..total_rrs {
+        let in_answer = rr_idx < an_count;
         let in_authority = rr_idx >= an_count && rr_idx < an_count + ns_count;
         let in_additional = rr_idx >= an_count + ns_count;
 
@@ -497,7 +542,13 @@ fn inspect_reply_for_cache(reply: &[u8], cfg: &UpstreamCacheConfig) -> Option<Ca
         }
 
         if rtype == RecordType::OPT.code() {
-            if !in_additional || opt_count > 0 {
+            // RFC 6891 §6.1.2: OPT MUST be in Additional, appear at most once, have
+            // the root owner name (0x00), version 0, ext_rcode 0, and empty RDATA
+            // (so transaction-specific options like cookies/ECS are never replayed).
+            if !in_additional || opt_count > 0 || parsed_q.edns_present == 0 {
+                return None;
+            }
+            if after_owner != cursor + 1 || reply.get(cursor) != Some(&0) || rdlen != 0 {
                 return None;
             }
             opt_count += 1;
@@ -509,6 +560,9 @@ fn inspect_reply_for_cache(reply: &[u8], cfg: &UpstreamCacheConfig) -> Option<Ca
             saw_regular_rr = true;
             if rr_ttl < min_rr_ttl {
                 min_rr_ttl = rr_ttl;
+            }
+            if in_answer && rtype == qtype_code {
+                saw_direct_answer = true;
             }
             if in_authority && rtype == RecordType::SOA.code() {
                 let soa_min = parse_soa_minimum(reply, rdata_start, rdata_end)?;
@@ -526,38 +580,100 @@ fn inspect_reply_for_cache(reply: &[u8], cfg: &UpstreamCacheConfig) -> Option<Ca
     if cursor != reply.len() {
         return None;
     }
+    if !saw_regular_rr || min_rr_ttl == 0 {
+        return None;
+    }
 
-    let is_positive = base_rcode == Rcode::NOERROR && hdr.ancount > 0;
+    // Positive only when NOERROR carries an answer matching the requested QTYPE
+    // (a NOERROR answer section containing only CNAMEs for e.g. A/AAAA is a
+    // CNAME-terminal NODATA negative response per RFC 2308 §2.2).
+    let is_positive = base_rcode == Rcode::NOERROR && an_count > 0 && saw_direct_answer;
     if is_positive {
-        if !saw_regular_rr || min_rr_ttl == 0 {
+        let effective = min_rr_ttl.min(cfg.max_positive_ttl_secs);
+        if effective == 0 || effective < cfg.min_ttl_secs {
             return None;
         }
-        let max_ttl = cfg.max_positive_ttl_secs.max(cfg.min_ttl_secs);
-        let clamped = min_rr_ttl.clamp(cfg.min_ttl_secs, max_ttl);
         Some(CacheableMeta {
-            ttl_secs: clamped,
+            ttl_secs: effective,
             rcode: Rcode::NOERROR,
             outcome_flags: 0,
+            is_negative: false,
         })
     } else {
-        // RFC 2308: negative caching (`NXDOMAIN` or `NOERROR/NODATA`) requires an
-        // authoritative SOA RR in the Authority section with `min(rr_ttl, minimum) > 0`.
+        // RFC 2308 §§2 & 5: negative caching requires an authoritative SOA RR and
+        // MUST be bounded by BOTH the effective negative SOA TTL and every
+        // included regular RR (e.g. a CNAME chain with a shorter TTL).
         if !saw_authority_soa || neg_soa_ttl == 0 {
             return None;
         }
-        let max_ttl = cfg.max_negative_ttl_secs.max(cfg.min_ttl_secs);
-        let clamped = neg_soa_ttl.clamp(cfg.min_ttl_secs, max_ttl);
+        let effective = neg_soa_ttl.min(min_rr_ttl).min(cfg.max_negative_ttl_secs);
+        if effective == 0 || effective < cfg.min_ttl_secs {
+            return None;
+        }
         let outcome_flags = if base_rcode == Rcode::NOERROR {
             OUTCOME_FLAG_NODATA
         } else {
             0
         };
         Some(CacheableMeta {
-            ttl_secs: clamped,
+            ttl_secs: effective,
             rcode: base_rcode,
             outcome_flags,
+            is_negative: true,
         })
     }
+}
+
+/// Normalizes authority SOA RR TTLs in a cached negative response down to
+/// `max_ttl_secs` (RFC 2308 §5) so downstream resolvers never observe an SOA
+/// TTL exceeding the effective negative lifetime.
+fn normalize_authority_soa_ttls(packet: &mut [u8], max_ttl_secs: u32) -> bool {
+    let Some(hdr) = DnsHeader::parse(packet) else {
+        return false;
+    };
+    let Some(after_qname) = skip_name_unchecked_targets(packet, DNS_HEADER_LEN) else {
+        return false;
+    };
+    let Some(mut cursor) = after_qname.checked_add(4) else {
+        return false;
+    };
+    let an_count = usize::from(hdr.ancount);
+    let ns_count = usize::from(hdr.nscount);
+    let total_rrs = an_count
+        .saturating_add(ns_count)
+        .saturating_add(usize::from(hdr.arcount));
+
+    for rr_idx in 0..total_rrs {
+        let in_authority = rr_idx >= an_count && rr_idx < an_count + ns_count;
+        let Some(after_owner) = skip_name_unchecked_targets(packet, cursor) else {
+            return false;
+        };
+        let Some(rtype) = read_u16_be(packet, after_owner) else {
+            return false;
+        };
+        let Some(rdlen) = read_u16_be(packet, after_owner + 8) else {
+            return false;
+        };
+        let Some(rdata_start) = after_owner.checked_add(10) else {
+            return false;
+        };
+        let Some(rdata_end) = rdata_start.checked_add(usize::from(rdlen)) else {
+            return false;
+        };
+        if rdata_end > packet.len() {
+            return false;
+        }
+        if in_authority && rtype == RecordType::SOA.code() {
+            let Some(orig_ttl) = read_u32_be(packet, after_owner + 4) else {
+                return false;
+            };
+            if orig_ttl > max_ttl_secs {
+                write_u32_be(packet, after_owner + 4, max_ttl_secs);
+            }
+        }
+        cursor = rdata_end;
+    }
+    true
 }
 
 /// Decrements the 32-bit TTL field of every non-OPT RR in `packet` by `elapsed_secs`
@@ -842,7 +958,9 @@ mod tests {
             .expect("negative cache hit before 10s");
         assert_eq!(hit.rcode, Rcode::NXDOMAIN);
         let hit_pkt = out.get(..hit.len).expect("hit slice");
-        assert_eq!(read_first_rr_ttl(hit_pkt), 55);
+        // Effective negative lifetime is min(60, 10) = 10s, so after 5s the
+        // normalized authority SOA TTL MUST advertise 5s (RFC 2308 §5).
+        assert_eq!(read_first_rr_ttl(hit_pkt), 5);
 
         assert!(
             cache
@@ -954,5 +1072,115 @@ mod tests {
             assert!(count <= 4, "entry count {count} exceeded cap 4");
             assert!(bytes <= 512, "byte count {bytes} exceeded cap 512");
         }
+    }
+
+    #[test]
+    fn repeated_replacement_behind_pinned_entry_bounds_fifo_order() {
+        let cfg = UpstreamCacheConfig {
+            max_entries: 4,
+            max_bytes: 8192,
+            ..UpstreamCacheConfig::default()
+        };
+        let cache = UpstreamCache::new(cfg);
+        let t0 = Instant::now();
+
+        let (qa, pqa) = make_query(0x5001, "pinned.example.org", RecordType::A, Some(1232));
+        let ra = make_a_reply(&pqa, 300, Ipv4Addr::new(198, 51, 100, 10), false);
+        assert!(cache.insert(&qa, &pqa, &ra, t0));
+
+        let (qb, pqb) = make_query(0x5002, "churn.example.org", RecordType::A, Some(1232));
+        let rb = make_a_reply(&pqb, 30, Ipv4Addr::new(198, 51, 100, 11), false);
+        for _ in 0..200 {
+            assert!(cache.insert(&qb, &pqb, &rb, t0));
+        }
+
+        assert_eq!(cache.stats_for_test().0, 2);
+        assert!(
+            cache.order_len_for_test() <= 16,
+            "FIFO ring order_len {} grew unbounded behind pinned entry",
+            cache.order_len_for_test()
+        );
+    }
+
+    #[test]
+    fn negative_cache_bounds_by_cname_ttl_and_isolates_ad_and_rejects_opt_options() {
+        let cache = UpstreamCache::new(UpstreamCacheConfig::default());
+        let t0 = Instant::now();
+        let mut out = [0u8; MAX_EDNS_UDP_PAYLOAD];
+
+        // 1. NXDOMAIN with CNAME (ttl=5) + SOA (ttl=300, min=300) MUST expire at 5s.
+        let (q, pq) = make_query(0x6001, "alias.example.org", RecordType::A, Some(1232));
+        let mut pkt = vec![0u8; MAX_EDNS_UDP_PAYLOAD];
+        let mut rb =
+            ResponseBuilder::new(&mut pkt, &pq, Transport::Udp, 1232, true, true).expect("rb");
+        rb.set_rcode(Rcode::NXDOMAIN);
+        let target = WireName::from_dotted("missing.example.org").expect("target");
+        let _ = rb.add_answer_cname(None, 5, target.wire_bytes());
+        let zone = WireName::from_dotted("example.org").expect("zone");
+        let mname = WireName::from_dotted("ns1.example.org").expect("mname");
+        let rname = WireName::from_dotted("hostmaster.example.org").expect("rname");
+        let _ = rb.add_authority_soa(&SoaParams {
+            owner_wire: zone.wire_bytes(),
+            mname_wire: mname.wire_bytes(),
+            rname_wire: rname.wire_bytes(),
+            serial: 1,
+            refresh: 60,
+            retry: 60,
+            expire: 60,
+            minimum: 300,
+            ttl: 300,
+        });
+        let len = rb.finish();
+        assert!(cache.insert(&q, &pq, pkt.get(..len).expect("pkt"), t0));
+        assert!(
+            cache
+                .lookup(
+                    &q,
+                    &pq,
+                    MAX_EDNS_UDP_PAYLOAD,
+                    &mut out,
+                    t0 + Duration::from_secs(5)
+                )
+                .is_none(),
+            "NXDOMAIN with 5s CNAME must expire at 5s"
+        );
+
+        // 2. NOERROR with only a CNAME answer and no SOA must NOT be cached as positive.
+        let mut pkt2 = vec![0u8; MAX_EDNS_UDP_PAYLOAD];
+        let mut rb2 =
+            ResponseBuilder::new(&mut pkt2, &pq, Transport::Udp, 1232, true, true).expect("rb2");
+        rb2.set_rcode(Rcode::NOERROR);
+        let _ = rb2.add_answer_cname(None, 60, target.wire_bytes());
+        let len2 = rb2.finish();
+        assert!(!cache.insert(&q, &pq, pkt2.get(..len2).expect("pkt2"), t0));
+
+        // 3. AD=0 and AD=1 queries MUST NOT share cache entries.
+        let (q_ad0, pq_ad0) = make_query(0x6002, "ad.example.org", RecordType::A, Some(1232));
+        let reply_ad0 = make_a_reply(&pq_ad0, 60, Ipv4Addr::new(198, 51, 100, 42), false);
+        assert!(cache.insert(&q_ad0, &pq_ad0, &reply_ad0, t0));
+        let mut q_ad1 = q_ad0.clone();
+        if let Some(b) = q_ad1.get_mut(3) {
+            *b |= 0x20; // AD bit
+        }
+        let ParseOutcome::Query(pq_ad1) = parse_query(&q_ad1) else {
+            panic!("parse ad1");
+        };
+        assert!(pq_ad1.header.ad());
+        assert!(
+            cache
+                .lookup(&q_ad1, &pq_ad1, MAX_EDNS_UDP_PAYLOAD, &mut out, t0)
+                .is_none(),
+            "AD=1 query must not hit AD=0 cache entry"
+        );
+
+        // 4. Upstream response carrying EDNS0 OPT option TLVs (RDLEN > 0) MUST NOT be cached.
+        let mut opt_reply = reply_ad0;
+        // Append 4-byte fake EDNS0 option TLV to the trailing OPT RR and set RDLEN=4.
+        let rdlen_off = opt_reply.len() - 2;
+        if let Some(dst) = opt_reply.get_mut(rdlen_off..rdlen_off + 2) {
+            dst.copy_from_slice(&4u16.to_be_bytes());
+        }
+        opt_reply.extend_from_slice(&[0x00, 0x0a, 0x00, 0x00]);
+        assert!(!cache.insert(&q_ad0, &pq_ad0, &opt_reply, t0));
     }
 }

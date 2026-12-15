@@ -634,6 +634,7 @@ struct SyncLoopContext {
     health_mgr: Option<HealthCheckServerManager>,
     svc_lister: Lister<ServiceResource>,
     eps_lister: Lister<EndpointSliceResource>,
+    eps_index_verified: bool,
     svc_sub: EventSubscription<ServiceResource>,
     eps_sub: EventSubscription<EndpointSliceResource>,
     current: Option<Box<ProxyState>>,
@@ -668,6 +669,7 @@ pub struct ProxyRunOutcome<B> {
 struct Wiring {
     svc_lister: Lister<ServiceResource>,
     eps_lister: Lister<EndpointSliceResource>,
+    eps_index_verified: bool,
     svc_sub: EventSubscription<ServiceResource>,
     eps_sub: EventSubscription<EndpointSliceResource>,
     factory_handle: rk_informer::FactoryHandle,
@@ -718,11 +720,14 @@ fn wire<C: RkClient + Clone + 'static>(
         let svc_name = extract_eps_service_name(slice)?;
         Some(eps_service_index_key(&slice.0.metadata.namespace, svc_name))
     })?;
-    match eps_informer.add_index(eps_idx) {
-        Ok(()) => {}
-        Err(err) if err.kind() == InformerErrorKind::DuplicateIndex => {}
+    let eps_index_verified = match eps_informer.add_index(eps_idx) {
+        Ok(()) => true,
+        // A pre-existing index with the same name may belong to another shared-factory
+        // consumer with a different key extractor; fall back to full compilation rather
+        // than trusting unverified semantics.
+        Err(err) if err.kind() == InformerErrorKind::DuplicateIndex => false,
         Err(err) => return Err(ProxyError::from(err)),
-    }
+    };
     let sub_cfg = SubscriptionConfig::new(config.subscription_capacity)
         .with_overflow_policy(OverflowPolicy::DropAndFlagResync)
         .with_initial_snapshot(false);
@@ -732,6 +737,7 @@ fn wire<C: RkClient + Clone + 'static>(
     Ok(Wiring {
         svc_lister: svc_informer.lister(),
         eps_lister: eps_informer.lister(),
+        eps_index_verified,
         svc_sub,
         eps_sub,
         factory_handle,
@@ -941,6 +947,7 @@ async fn run_started_mono(
     let Wiring {
         svc_lister,
         eps_lister,
+        eps_index_verified,
         mut svc_sub,
         mut eps_sub,
         factory_handle,
@@ -1012,6 +1019,7 @@ async fn run_started_mono(
         health_mgr,
         svc_lister,
         eps_lister,
+        eps_index_verified,
         svc_sub,
         eps_sub,
         current: Some(initial_state),
@@ -1274,11 +1282,15 @@ fn apply_incremental_from_listers(
         slices: Vec<Arc<EndpointSliceResource>>,
     }
 
+    // Capture both informer snapshots once so all dirty keys are compiled from
+    // a single consistent generation of Services and EndpointSlices.
+    let svc_snap = svc_lister.snapshot();
+    let eps_snap = eps_lister.snapshot();
     let mut owned: Vec<OwnedDirtyRow> = Vec::with_capacity(dirty_keys.len());
     for (ns, name) in dirty_keys {
-        let service = svc_lister.get(ns, name);
+        let service = svc_snap.get(ns, name);
         let idx_key = eps_service_index_key(ns, name);
-        let slices = eps_lister.by_index(INDEX_EPS_BY_SERVICE, &idx_key).ok()?;
+        let slices = eps_snap.by_index(INDEX_EPS_BY_SERVICE, &idx_key).ok()?;
         owned.push(OwnedDirtyRow {
             ns: ns.clone(),
             name: name.clone(),
@@ -1341,7 +1353,7 @@ async fn reconcile_once(ctx: &mut SyncLoopContext) -> Result<(), ProxyError> {
             undo: ProxyStateUndo::default(),
             batch: DirtyBatch::Empty,
         },
-        DirtyBatch::Incremental(keys) if !config_changed => {
+        DirtyBatch::Incremental(keys) if !config_changed && ctx.eps_index_verified => {
             match apply_incremental_from_listers(
                 &mut current,
                 &keys,

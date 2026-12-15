@@ -1111,6 +1111,14 @@ impl UpstreamForwarder {
     }
 }
 
+/// Maximum queued queries admitted per mux loop iteration before servicing
+/// ready responses and deadlines (prevents admission starvation under floods).
+const UDP_MUX_MAX_ADMIT_PER_TICK: usize = 32;
+
+/// Maximum datagrams drained from a single ready upstream socket per poll tick
+/// (prevents one noisy socket from monopolizing the mux thread).
+const UDP_MUX_MAX_RECV_PER_SLOT: usize = 16;
+
 /// One active non-blocking upstream UDP query tracked by [`UdpMuxForwarder`].
 struct InflightUdpQuery {
     sock: UdpSocket,
@@ -1121,7 +1129,7 @@ struct InflightUdpQuery {
     deadline: Instant,
     effective_budget: u16,
     remapped_id: u16,
-    upstream_idx: u16,
+    upstream_idx: usize,
     cacheable: u8,
 }
 
@@ -1144,8 +1152,8 @@ impl UdpMuxForwarder {
 
     fn with_rng(rng: TxidRng) -> Self {
         Self {
-            inflight: Vec::with_capacity(UDP_FORWARD_MAX_INFLIGHT),
-            poll_set: PollSet::with_capacity(UDP_FORWARD_MAX_INFLIGHT + 1),
+            inflight: Vec::with_capacity(16),
+            poll_set: PollSet::with_capacity(17),
             tx_scratch: ScratchBuf::with_capacity(1280),
             rx_scratch: ScratchBuf::with_capacity(UPSTREAM_UDP_RX_BUF_LEN),
             reply_buf: vec![0u8; MAX_EDNS_UDP_PAYLOAD].into_boxed_slice(),
@@ -1155,7 +1163,16 @@ impl UdpMuxForwarder {
 
     #[inline]
     fn retained_bytes(&self) -> usize {
-        self.reply_buf.len() + self.tx_scratch.capacity() + self.rx_scratch.capacity()
+        let inflight_queries: usize = self.inflight.iter().map(|q| q.raw_query.len()).sum();
+        let inflight_vec = self
+            .inflight
+            .capacity()
+            .saturating_mul(core::mem::size_of::<InflightUdpQuery>());
+        self.reply_buf.len()
+            + self.tx_scratch.capacity()
+            + self.rx_scratch.capacity()
+            + inflight_vec
+            + inflight_queries
     }
 
     /// Starts sending `query` to the first reachable upstream starting at
@@ -1244,7 +1261,7 @@ impl UdpMuxForwarder {
                     .fetch_add(1, Ordering::Relaxed);
                 ctx.stats.record_outcome(hit.rcode, hit.outcome_flags);
                 if let Some(payload) = self.reply_buf.get(..hit.len) {
-                    drop(reply_socket.send_to(payload, client_peer));
+                    crate::mmsg::send_udp_nonblocking(reply_socket, payload, client_peer);
                 }
                 return true;
             }
@@ -1270,7 +1287,6 @@ impl UdpMuxForwarder {
 
         let cacheable =
             u8::from(ctx.upstream_cache.is_enabled() && query_is_cacheable(query, &parsed_q));
-        let upstream_idx = u16::try_from(used_idx).unwrap_or(u16::MAX);
         self.inflight.push(InflightUdpQuery {
             sock,
             client_peer,
@@ -1280,7 +1296,7 @@ impl UdpMuxForwarder {
             deadline,
             effective_budget: budget_u16,
             remapped_id,
-            upstream_idx,
+            upstream_idx: used_idx,
             cacheable,
         });
         true
@@ -1303,7 +1319,7 @@ impl UdpMuxForwarder {
             &ctx.stats,
         ) {
             if let Some(payload) = self.reply_buf.get(..len) {
-                drop(reply_socket.send_to(payload, client_peer));
+                crate::mmsg::send_udp_nonblocking(reply_socket, payload, client_peer);
             }
         }
     }
@@ -1314,7 +1330,7 @@ impl UdpMuxForwarder {
         let Some(slot) = self.inflight.get(idx) else {
             return;
         };
-        let next_idx = usize::from(slot.upstream_idx).saturating_add(1);
+        let next_idx = slot.upstream_idx.saturating_add(1);
         if next_idx < ctx.upstreams.len() {
             let parsed_q = slot.parsed_q;
             let budget_u16 = slot.effective_budget;
@@ -1326,7 +1342,7 @@ impl UdpMuxForwarder {
                     mut_slot.sock = sock;
                     mut_slot.upstream = upstream;
                     mut_slot.remapped_id = remapped_id;
-                    mut_slot.upstream_idx = u16::try_from(used_idx).unwrap_or(u16::MAX);
+                    mut_slot.upstream_idx = used_idx;
                     mut_slot.deadline = deadline;
                     return;
                 }
@@ -1352,11 +1368,13 @@ impl UdpMuxForwarder {
         }
     }
 
-    /// Drains readable datagrams on in-flight slot `idx`, returning once no more
-    /// datagrams are pending or the slot completes.
-    fn handle_ready_slot(&mut self, idx: usize, reply_socket: &UdpSocket, ctx: &WorkerCtx) {
+    /// Drains up to [`UDP_MUX_MAX_RECV_PER_SLOT`] readable datagrams on
+    /// in-flight slot `idx`, returning `true` if deferred work remains on the
+    /// socket so the caller polls with zero timeout.
+    #[allow(clippy::too_many_lines)]
+    fn handle_ready_slot(&mut self, idx: usize, reply_socket: &UdpSocket, ctx: &WorkerCtx) -> bool {
         enum SlotAction {
-            Continue,
+            Continue { budget_hit: bool },
             Done,
             Completed {
                 reply_len: usize,
@@ -1373,10 +1391,21 @@ impl UdpMuxForwarder {
                 reply_buf,
                 ..
             } = self;
+            let mut processed = 0usize;
             loop {
+                if ctx.shutdown.load(Ordering::Acquire) {
+                    break SlotAction::Done;
+                }
+                if processed >= UDP_MUX_MAX_RECV_PER_SLOT {
+                    break SlotAction::Continue { budget_hit: true };
+                }
                 let Some(slot) = inflight.get(idx) else {
                     break SlotAction::Done;
                 };
+                if Instant::now() >= slot.deadline {
+                    break SlotAction::FailAdvance;
+                }
+                processed += 1;
                 match slot.sock.recv_from(rx_scratch.as_mut_slice()) {
                     Ok((n, peer)) => {
                         if peer != slot.upstream {
@@ -1400,7 +1429,11 @@ impl UdpMuxForwarder {
                                 if resp_hdr.tc() {
                                     ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
                                 }
-                                drop(reply_socket.send_to(dst, slot.client_peer));
+                                crate::mmsg::send_udp_nonblocking(
+                                    reply_socket,
+                                    dst,
+                                    slot.client_peer,
+                                );
                                 break SlotAction::Completed {
                                     reply_len: n,
                                     cache_insert: slot.cacheable != 0 && !resp_hdr.tc(),
@@ -1426,7 +1459,11 @@ impl UdpMuxForwarder {
                             let len = rb.finish();
                             ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
                             if let Some(payload) = reply_buf.get(..len) {
-                                drop(reply_socket.send_to(payload, slot.client_peer));
+                                crate::mmsg::send_udp_nonblocking(
+                                    reply_socket,
+                                    payload,
+                                    slot.client_peer,
+                                );
                             }
                         }
                         break SlotAction::Completed {
@@ -1435,14 +1472,17 @@ impl UdpMuxForwarder {
                         };
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break SlotAction::Continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        break SlotAction::Continue { budget_hit: false };
+                    }
                     Err(_) => break SlotAction::FailAdvance,
                 }
             }
         };
 
         match action {
-            SlotAction::Continue | SlotAction::Done => {}
+            SlotAction::Continue { budget_hit } => budget_hit,
+            SlotAction::Done => false,
             SlotAction::Completed {
                 reply_len,
                 cache_insert,
@@ -1458,9 +1498,11 @@ impl UdpMuxForwarder {
                         );
                     }
                 }
+                false
             }
             SlotAction::FailAdvance => {
                 self.fail_or_advance_slot(idx, reply_socket, ctx);
+                false
             }
         }
     }
@@ -1699,14 +1741,22 @@ fn run_udp_forward_mux(
     let mut mux = UdpMuxForwarder::new();
     let mut mem_guard = PoolBytesGuard::new(&ctx.retained_pool_bytes, mux.retained_bytes());
 
+    let mut deferred_work = false;
     while !ctx.shutdown.load(Ordering::Acquire) {
-        // 1. Drain all newly queued queries from the zero-alloc handoff pool immediately
-        //    so slots return to the authoritative UDP worker without delay.
+        // 1. Admit a bounded batch of newly queued queries so sustained traffic
+        //    cannot starve ready upstream responses or deadline expiration.
+        let mut admitted = 0usize;
+        let mut admit_budget_hit = false;
         while let Some(lease) = pool.try_pop() {
             if ctx.shutdown.load(Ordering::Acquire) {
                 return;
             }
             mux.admit_query(reply_socket, lease.peer(), lease.query(), ctx);
+            admitted += 1;
+            if admitted >= UDP_MUX_MAX_ADMIT_PER_TICK {
+                admit_budget_hit = true;
+                break;
+            }
         }
 
         // 2. Expire any in-flight queries that have hit their per-upstream timeout.
@@ -1724,7 +1774,12 @@ fn run_udp_forward_mux(
         for entry in &mux.inflight {
             mux.poll_set.push_read(entry.sock.as_raw_fd());
         }
-        let timeout_ms = mux.next_poll_timeout_ms(Instant::now());
+        let timeout_ms = if admit_budget_hit || deferred_work {
+            0
+        } else {
+            mux.next_poll_timeout_ms(Instant::now())
+        };
+        deferred_work = false;
         if mux.poll_set.poll(timeout_ms).is_err() {
             if ctx.shutdown.load(Ordering::Acquire) {
                 break;
@@ -1746,10 +1801,16 @@ fn run_udp_forward_mux(
         while idx > 0 {
             idx -= 1;
             let poll_idx = idx + 1;
-            if mux.poll_set.is_readable(poll_idx) || mux.poll_set.has_error(poll_idx) {
-                mux.handle_ready_slot(idx, reply_socket, ctx);
+            if (mux.poll_set.is_readable(poll_idx) || mux.poll_set.has_error(poll_idx))
+                && mux.handle_ready_slot(idx, reply_socket, ctx)
+            {
+                deferred_work = true;
             }
         }
+        if mux.inflight.is_empty() && mux.inflight.capacity() > 32 {
+            mux.inflight.shrink_to(16);
+        }
+        mem_guard.update(mux.retained_bytes());
     }
 }
 

@@ -828,18 +828,31 @@ impl WakePipe {
         self.read_fd.as_raw_fd()
     }
 
-    /// Signals the reader side without blocking (coalescing redundant wakes).
+    /// Signals the reader side without blocking (retrying `EINTR`, coalescing
+    /// redundant wakes on `EAGAIN`/`EWOULDBLOCK`).
     pub(crate) fn wake(&self) {
         use std::os::fd::AsRawFd;
         let byte: [u8; 1] = [1];
-        // SAFETY: `write_fd` is owned by `self` and `byte` is a valid 1-byte readable buffer.
-        let _ = unsafe {
-            libc::write(
-                self.write_fd.as_raw_fd(),
-                byte.as_ptr().cast::<libc::c_void>(),
-                1,
-            )
-        };
+        loop {
+            // SAFETY: `write_fd` is owned by `self` and `byte` is a valid 1-byte readable buffer.
+            let rc = unsafe {
+                libc::write(
+                    self.write_fd.as_raw_fd(),
+                    byte.as_ptr().cast::<libc::c_void>(),
+                    1,
+                )
+            };
+            if rc >= 0 {
+                return;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            // `WouldBlock` means the pipe already holds unread wake bytes; any other
+            // error (e.g. closed peer during teardown) cannot be retried meaningfully.
+            return;
+        }
     }
 
     /// Drains all pending wake bytes without blocking.
@@ -930,6 +943,42 @@ impl PollSet {
             .get(idx)
             .is_some_and(|p| (p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0)
     }
+}
+
+/// Sends a single UDP datagram with `MSG_DONTWAIT` so a single-threaded forwarder
+/// never blocks on downstream socket send-buffer pressure without mutating the
+/// shared socket's `O_NONBLOCK` flag.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) fn send_udp_nonblocking(sock: &UdpSocket, buf: &[u8], peer: SocketAddr) {
+    use std::os::fd::AsRawFd;
+    let (storage, _family, addr_len) = encode_sockaddr(peer);
+    loop {
+        // SAFETY: `sock` is a valid open UDP fd, `buf` is valid for `buf.len()`, and
+        // `storage` was populated by `encode_sockaddr` with length `addr_len`.
+        let rc = unsafe {
+            libc::sendto(
+                sock.as_raw_fd(),
+                buf.as_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+                (&raw const storage).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        };
+        if rc >= 0 {
+            return;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
+/// Portable non-Unix fallback.
+#[cfg(not(unix))]
+pub(crate) fn send_udp_nonblocking(sock: &UdpSocket, buf: &[u8], peer: SocketAddr) {
+    drop(sock.send_to(buf, peer));
 }
 
 /// Portable single-attempt TCP connect fallback on non-Unix targets.
