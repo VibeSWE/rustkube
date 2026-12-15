@@ -1,0 +1,61 @@
+# Temporary verification branch. Only the 1 test-only slice is a candidate.
+name: MQ RC17 Go interop tests
+on:
+  push:
+    branches: [t3/mq-rc17-go-interop]
+permissions:
+  contents: read
+env:
+  RUSTKUBE_DEV_TOOL: cargo
+  CANDIDATE: 28b4dc330f935f0835f6386d36a31c49136f8687
+  BASE: ce15b2251f2b2dec5f11958694b122ed8d30492b
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: Check interop and integrated workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 205
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = fc52f45374c59bbdec5a73c836dae43c102a8cd2
+          test "$(git rev-list --count "$BASE..HEAD")" = 1
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache: false
+      - name: Compile and test the Go interop suite
+        run: |
+          set -euo pipefail
+          test "$(git diff --name-only "$BASE" HEAD)" = crates/rk-stream/tests/go_interop.rs
+          go version
+          cargo clippy --locked --all-targets --no-deps -p rk-stream -- -D warnings
+          cargo test --locked -p rk-stream --no-fail-fast
+      - name: Workspace all targets
+        run: cargo check --workspace --all-targets --locked
+      - name: Tier 1 lint and offline harness
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
