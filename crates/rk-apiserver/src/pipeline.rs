@@ -1610,12 +1610,19 @@ impl<S: KvStore> ApiPipeline<S> {
             return_flags: NO_RETURN,
         };
         check_txn_object_size(&req).map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
-        // No mutation starts after the request deadline.
-        crate::request_deadline::begin_write()?;
+        // No mutation starts after the request deadline; while it is in
+        // flight the request is not dropped at its deadline.
+        let _submitting = crate::request_deadline::begin_write()?;
         let started = self.commit_clock();
         if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
             let store = Arc::clone(&self.store);
+            // The task checks the deadline again where it submits.
+            let submit_by = crate::request_deadline::submit_deadline();
             let res = tokio::spawn(async move {
+                if crate::request_deadline::passed(submit_by) {
+                    rbac_guard.settle_unsubmitted();
+                    return None;
+                }
                 let res = store.txn(req).await;
                 match &res {
                     Ok(TxnOutcome::Committed { rev, .. }) => rbac_guard.commit(*rev),
@@ -1624,10 +1631,11 @@ impl<S: KvStore> ApiPipeline<S> {
                     }
                     Err(_) => drop(rbac_guard),
                 }
-                res
+                Some(res)
             })
             .await
-            .map_err(|e| ApiError::internal(format!("RBAC write task failed: {e}")))?;
+            .map_err(|e| ApiError::internal(format!("RBAC write task failed: {e}")))?
+            .ok_or_else(ApiError::patch_retry_timeout)?;
             return match res {
                 Ok(TxnOutcome::Committed { rev, .. }) => {
                     self.observe_commit(kind, qr::<K>(), started);
@@ -1739,22 +1747,30 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<Option<Revision>> {
         let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
         check_batch_object_size(&req).map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
-        // No mutation starts after the request deadline.
-        crate::request_deadline::begin_write()?;
+        // No mutation starts after the request deadline; while it is in
+        // flight the request is not dropped at its deadline.
+        let _submitting = crate::request_deadline::begin_write()?;
         let started = self.commit_clock();
         if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
             let store = Arc::clone(&self.store);
+            // The task checks the deadline again where it submits.
+            let submit_by = crate::request_deadline::submit_deadline();
             let res = tokio::spawn(async move {
+                if crate::request_deadline::passed(submit_by) {
+                    rbac_guard.settle_unsubmitted();
+                    return None;
+                }
                 let res = store.batch_txn(req).await;
                 match &res {
                     Ok(r) => rbac_guard.commit(r.rev),
                     Err(StoreError::Conflict { .. }) => rbac_guard.disarm_conflict(),
                     Err(_) => drop(rbac_guard),
                 }
-                res
+                Some(res)
             })
             .await
-            .map_err(|e| ApiError::internal(format!("RBAC batch write task failed: {e}")))?;
+            .map_err(|e| ApiError::internal(format!("RBAC batch write task failed: {e}")))?
+            .ok_or_else(ApiError::patch_retry_timeout)?;
             return match res {
                 Ok(r) => {
                     self.observe_commit(kind, qr::<K>(), started);
