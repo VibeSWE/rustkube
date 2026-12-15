@@ -2791,7 +2791,30 @@ fn fixture_network() -> Scan {
 fn r10_5_filesystem_fixtures_never_plan_network_cleanup() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let layouts = [r10::data_layout(&root, &[]).1, r9::filesystem_layout(&root)];
+    // Exact historical layout inputs. Pure planner only. No call to stop_then_act.
+    fn data_layout(root: &Path, units: &[&str]) -> (PathBuf, Layout) {
+        let data = root.join("data");
+        std::fs::create_dir_all(data.join("pki")).unwrap();
+        std::fs::write(data.join("pki/marker"), b"r10").unwrap();
+        // Every root plain and absolute (an empty one would be refused and
+        // hide the data root's state).
+        let layout = Layout {
+            data_dirs: vec![data.clone()],
+            bin: root.join("bin/rustkube"),
+            etc_dir: root.join("etc"),
+            unit_dir: root.join("units"),
+            units: units.iter().map(|u| (*u).to_owned()).collect(),
+            ..Layout::default()
+        };
+        (data, layout)
+    }
+    let data = root.join("data");
+    let layout = Layout {
+        data_dirs: vec![data.clone()],
+        bin: root.join("bin/rustkube"),
+        ..Layout::default()
+    };
+    let layouts = [data_layout(&root, &[]).1, layout];
     let plans = layouts.map(|layout| plan(&layout, &fixture_network(), Options::default()).steps);
     assert!(
         plans.iter().all(Vec::is_empty),
@@ -2834,3 +2857,6 @@ fn fixture(query: UnitQuery<'_>) -> Execution<'_> {
         },
     }
 }
+
+mod r11;
+mod r11_query;

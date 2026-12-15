@@ -1,0 +1,77 @@
+# DO NOT LAND. Isolated synthetic installer checks only.
+name: rc17 install-service r11 verify
+
+on:
+  push:
+    branches: ["t3/rc17-install-service-agent-flags-r11-nc*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  NC: ${{ contains(github.ref_name, '-r11-nc') }}
+  R2: f483d687d
+  BASE: 474b414bc
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [nc, lock]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -12; rustup default 1.100.1; rustc --version
+      - name: require isolated fixture backend
+        run: |
+          grep -q 'fn fixture_network()' crates/rustkube/src/uninstall/tests.rs
+          grep -q 'keep_node_network: true' crates/rustkube/src/uninstall/tests/r9.rs
+          grep -q 'keep_node_network: true' crates/rustkube/src/uninstall/tests/r10.rs
+      - name: historical controls (no privileged fixtures)
+        if: matrix.leg == 'nc'
+        run: |
+          set +e
+          cargo nextest run --locked -p rustkube --lib --no-fail-fast -E 'test(/::r10_[1-7]_/)' 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          test "$rc" -ne 0 || exit 1
+          bad=0
+          grep -hE 'fn r10_[1-7]_' crates/rustkube/src/{install_sh_tests,uninstall/tests,service/tests/r9,uninstall/tests/r11,uninstall/tests/r11_query}.rs | cut -d' ' -f2 | cut -d'(' -f1 >expected
+          test "$(wc -l <expected)" -eq 11 || exit 1
+          while read -r id; do
+            label="R10-$(echo "$id" | cut -d_ -f2) DEFECT"
+            if ! grep -qE "FAIL \[.*::$id\$" out.txt || ! grep -q "$label" out.txt; then echo "Missing $id $label"; bad=1; continue; fi
+            echo "NC $id: failed with $label"
+          done <expected
+          exit "$bad"
+      - name: real installer competing lock (isolated runner)
+        if: matrix.leg == 'lock'
+        run: |
+          cargo build --locked -p rustkube --bin rustkube
+          set +e
+          sudo bash .github/r11-lock.sh target/debug/rustkube 2>&1 | tee lock.txt
+          rc=${PIPESTATUS[0]}
+          test "$rc" -eq 3 && grep -q 'R10-3 DEFECT' lock.txt

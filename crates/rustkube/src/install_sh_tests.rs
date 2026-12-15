@@ -379,3 +379,40 @@ fn r9_7_install_sh_never_reads_or_writes_the_config() {
         assert!(!INSTALL_SH.contains(gone), "install.sh still has {gone}");
     }
 }
+
+#[test]
+fn r10_3_a_contended_install_leaves_binary_and_wrapper_intact() {
+    let stub = r#"#!/bin/sh
+case $1 in
+  --version) echo 'rustkube 0.0.2'; exit 0 ;;
+  install-service)
+    case " $* " in *" --check "*) echo "preflight passed" >&2; exit 0 ;; esac
+    echo "host lock held" >&2
+    exit 4 ;;
+esac
+exit 99
+"#;
+    let r = run_sh(
+        &[],
+        "--binary @/src/rustkube --bin-dir @/bin --no-start",
+        stub,
+        &|root| {
+            write_exec(&root.join("bin/rustkube"), STUB_OK, 0o755);
+            write_exec(
+                &root.join("bin/rustkube-uninstall.sh"),
+                "#!/bin/sh\nexit 1\n",
+                0o755,
+            );
+        },
+    );
+    assert!(
+        !r.success && !r.blocked && r.stderr.contains("host lock held"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.changed.is_empty(),
+        "R10-3 DEFECT: destinations changed before lock refusal: {:?}",
+        r.changed
+    );
+}

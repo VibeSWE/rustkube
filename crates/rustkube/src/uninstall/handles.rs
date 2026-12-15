@@ -639,6 +639,7 @@ pub(super) fn remove_staged(
 ) -> Result<(), String> {
     crate::testhook::point("u6-stage");
     let staged = stage(parent, name, at)?;
+    crate::testhook::point("u11-staged");
     let back = |why: String| match rustix::fs::renameat_with(
         parent,
         &staged,
@@ -677,6 +678,7 @@ pub(super) fn remove_staged(
             names.join(", ")
         )));
     }
+    crate::testhook::point("u11-rmdir");
     rmdir(parent, &staged, at)
 }
 
