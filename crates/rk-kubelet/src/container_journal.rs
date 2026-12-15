@@ -185,7 +185,7 @@ pub struct Entry {
     /// F340-R4-8: the current attempt (an intent) is definitely not started:
     /// the runtime reported it `Created` when the kubelet removed that record
     /// to retry it. Never recovered as lost while unlisted; ends once the
-    /// attempt is observed past its intent, or a newer attempt replaces it.
+    /// start is issued, observed past its intent, or superseded.
     pub unstarted: bool,
     /// F340-R5-6: the kubelet decided the current attempt's outcome
     /// itself (a CRI-unknown regular init container failed under an
@@ -243,9 +243,8 @@ impl Entry {
                 self.last = Some(old);
             }
             // F-330 (1) / F340-R4-10: a replacement obligation rides on the
-            // replacement's intent (a failed start, or a restart before the
-            // replacement was observed, still owes it) and ends only once
-            // the replacement is observed past its intent.
+            // replacement's intent until launch (consume_start) or evidence
+            // that the replacement already ran.
             self.unstarted = false;
             let carry = o.phase == Phase::Intent && self.replace;
             self.replace = carry;
@@ -333,6 +332,22 @@ impl Entry {
             ..Observed::default()
         };
         self.observe(&o)
+    }
+
+    /// Spend both a retry and any carried replacement before issuing the
+    /// start. Return the old entry for rollback if persistence fails.
+    pub(crate) fn consume_start(&mut self, id: &str) -> Option<Self> {
+        if self.current.id != id
+            || self.current.phase != Phase::Intent
+            || !(self.unstarted || self.replace)
+        {
+            return None;
+        }
+        let before = self.clone();
+        self.unstarted = false;
+        self.replace = false;
+        self.forced = false;
+        Some(before)
     }
 
     /// The kubelet is about to stop the current attempt (teardown, kill for
@@ -633,14 +648,21 @@ mod tests {
         done.replace = false;
         assert!(!done.mark_replace(true));
         // F-330 (1): the obligation rides on the replacement's intent (a
-        // reload included) and ends once the replacement is observed.
+        // reload included) while the start has not been issued.
         assert!(back.intend(2, "k1-a-2"));
         assert!(back.replace && back.forced, "carried by the intent");
         let mut back = decode(&encode(&back)).expect("decodes");
         assert!(back.replace && back.forced);
+        let mut launched = back.clone();
+        assert!(launched.consume_start("k1-a-2").is_some());
+        let mut launched = decode(&encode(&launched)).expect("decodes");
+        assert!(
+            launched.recover_lost(5) && !launched.replace && !launched.forced,
+            "loss after launch cannot force a second replacement"
+        );
         assert!(
             back.recover_lost(5) && back.replace && back.forced,
-            "a lost intent still owes it"
+            "an unissued replacement is still owed"
         );
         let mut fresh = decode(&encode(&done)).expect("decodes");
         assert!(
