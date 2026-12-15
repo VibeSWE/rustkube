@@ -2,13 +2,14 @@
 //! `discovery.k8s.io/v1/EndpointSlice` snapshots into [`ProxyState`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use rk_api_core::{Service, ServicePort};
 use rk_api_discovery::{Endpoint, EndpointPort, EndpointSlice};
 
 use crate::config::{IpCidr, ProxyConfig, validate_port};
+use crate::diff::{DispatchChange, ProxyDiff, service_update};
 use crate::types::{
     BackendEndpoint, DEFAULT_CLIENT_IP_TIMEOUT_SECONDS, DispatchKey, DispatchTarget, IpFamily,
     MAX_CLIENT_IP_TIMEOUT_SECONDS, Protocol, ProxyState, ServicePortId, ServicePortRule,
@@ -40,6 +41,82 @@ impl ServiceKind {
 
 /// Indexed view of `EndpointSlice`s grouped by `(namespace, service_name, IpFamily)`.
 type SliceIndex<'a> = BTreeMap<(&'a str, &'a str, IpFamily), Vec<&'a EndpointSlice>>;
+
+/// Input snapshot for a single dirty `(namespace, service_name)` key during
+/// incremental [`ProxyState::apply_dirty_services`] compilation.
+#[derive(Copy, Clone, Debug)]
+pub struct DirtyServiceInput<'a> {
+    /// Service namespace.
+    pub namespace: &'a str,
+    /// Service name.
+    pub name: &'a str,
+    /// Current `v1/Service` object, or `None` if deleted.
+    pub service: Option<&'a Service>,
+    /// Current `discovery.k8s.io/v1/EndpointSlice` objects belonging to this service.
+    pub slices: &'a [&'a EndpointSlice],
+}
+
+/// Compact `O(Δ)` undo patch capturing the exact pre-update entries overwritten by
+/// [`ProxyState::apply_dirty_services`], allowing instant rollback if a downstream
+/// dataplane commit fails without cloning the entire [`ProxyState`].
+#[derive(Clone, Debug, Default)]
+pub struct ProxyStateUndo {
+    prev_services: Vec<(ServicePortId, Option<ServicePortRule>)>,
+    prev_dispatch_v4: Vec<(DispatchKey, Option<DispatchTarget>)>,
+    prev_dispatch_v6: Vec<(DispatchKey, Option<DispatchTarget>)>,
+    hairpin_v4_added: Vec<Ipv4Addr>,
+    hairpin_v4_removed: Vec<Ipv4Addr>,
+    hairpin_v6_added: Vec<Ipv6Addr>,
+    hairpin_v6_removed: Vec<Ipv6Addr>,
+}
+
+impl ProxyStateUndo {
+    /// Reverts `state` back to the exact pre-update snapshot in `O(Δ)` time.
+    pub fn rollback(self, state: &mut ProxyState) {
+        for (id, prev) in self.prev_services {
+            match prev {
+                Some(rule) => {
+                    state.services.insert(id, rule);
+                }
+                None => {
+                    state.services.remove(&id);
+                }
+            }
+        }
+        for (key, prev) in self.prev_dispatch_v4 {
+            match prev {
+                Some(target) => {
+                    state.dispatch_v4.insert(key, target);
+                }
+                None => {
+                    state.dispatch_v4.remove(&key);
+                }
+            }
+        }
+        for (key, prev) in self.prev_dispatch_v6 {
+            match prev {
+                Some(target) => {
+                    state.dispatch_v6.insert(key, target);
+                }
+                None => {
+                    state.dispatch_v6.remove(&key);
+                }
+            }
+        }
+        for ip in self.hairpin_v4_added {
+            state.hairpin_v4.remove(&ip);
+        }
+        for ip in self.hairpin_v4_removed {
+            state.hairpin_v4.insert(ip);
+        }
+        for ip in self.hairpin_v6_added {
+            state.hairpin_v6.remove(&ip);
+        }
+        for ip in self.hairpin_v6_removed {
+            state.hairpin_v6.insert(ip);
+        }
+    }
+}
 
 impl ProxyState {
     /// Compiles a complete deterministic [`ProxyState`] from `v1/Service` and
@@ -82,12 +159,178 @@ impl ProxyState {
         let mut state = Self::empty(config.clone());
 
         for svc in sorted_svcs {
-            compile_service(config, svc, &slice_index, &mut state);
+            compile_service_into(config, svc, &slice_index, &mut state.services);
         }
 
         // Populate canonical dispatch maps and hairpin sets from sorted `state.services`.
         rebuild_derived_tables(&mut state);
         state
+    }
+
+    /// Incrementally recompiles ONLY the dirty `(namespace, service_name)` keys
+    /// listed in `updates`, mutating `self` in place and returning both the exact
+    /// [`ProxyDiff`] and a compact `O(Δ)` [`ProxyStateUndo`] rollback patch.
+    ///
+    /// Produces bit-for-bit identical [`ProxyState`] and [`ProxyDiff`] output to
+    /// rebuilding the entire cluster via [`Self::from_snapshot_refs`] and calling
+    /// [`crate::diff`], including VIP/NodePort conflict resolution and shared
+    /// hairpin backend IP reference tracking.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_dirty_services(
+        &mut self,
+        updates: &[DirtyServiceInput<'_>],
+    ) -> (ProxyDiff, ProxyStateUndo) {
+        if updates.is_empty() {
+            return (ProxyDiff::default(), ProxyStateUndo::default());
+        }
+
+        // Deduplicate and order dirty `(namespace, name)` keys canonically.
+        let mut unique_updates: BTreeMap<(&str, &str), &DirtyServiceInput<'_>> = BTreeMap::new();
+        for upd in updates {
+            unique_updates.insert((upd.namespace, upd.name), upd);
+        }
+
+        let mut old_dirty_rules: BTreeMap<ServicePortId, ServicePortRule> = BTreeMap::new();
+        let mut new_dirty_rules: BTreeMap<ServicePortId, ServicePortRule> = BTreeMap::new();
+
+        for (&(ns, name), upd) in &unique_updates {
+            // Remove existing rules for `(ns, name)` via O(log N + ports) range scan.
+            let lower = ServicePortId {
+                namespace: Arc::from(ns),
+                name: Arc::from(name),
+                port_name: Arc::from(""),
+                protocol: Protocol::Tcp,
+                port: 0,
+                family: IpFamily::V4,
+            };
+            let existing_ids: Vec<ServicePortId> = self
+                .services
+                .range(lower..)
+                .take_while(|(id, _)| id.namespace.as_ref() == ns && id.name.as_ref() == name)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in existing_ids {
+                if let Some(old_rule) = self.services.remove(&id) {
+                    old_dirty_rules.insert(id, old_rule);
+                }
+            }
+
+            if let Some(svc) = upd.service {
+                if svc.metadata.namespace == ns && svc.metadata.name == name {
+                    let local_slices = build_slice_index(upd.slices.iter().copied());
+                    compile_service_into(&self.config, svc, &local_slices, &mut new_dirty_rules);
+                }
+            }
+        }
+
+        let mut diff = ProxyDiff::default();
+        let mut undo = ProxyStateUndo::default();
+        let mut changed_old_rules: Vec<ServicePortRule> = Vec::new();
+        let mut changed_new_rules: Vec<ServicePortRule> = Vec::new();
+        let mut dirty_changed_ids: BTreeSet<ServicePortId> = BTreeSet::new();
+
+        // Ordered merge-join over `old_dirty_rules` and `new_dirty_rules` mirrors `diff::diff`.
+        let mut old_iter = old_dirty_rules.into_iter();
+        let mut new_iter = new_dirty_rules.into_iter();
+        let mut old_next = old_iter.next();
+        let mut new_next = new_iter.next();
+        loop {
+            match (old_next, new_next) {
+                (Some((old_id, old_rule)), Some((new_id, new_rule))) => match old_id.cmp(&new_id) {
+                    core::cmp::Ordering::Less => {
+                        diff.deleted_services.push(old_id.clone());
+                        dirty_changed_ids.insert(old_id.clone());
+                        undo.prev_services.push((old_id, Some(old_rule.clone())));
+                        changed_old_rules.push(old_rule);
+                        old_next = old_iter.next();
+                        new_next = Some((new_id, new_rule));
+                    }
+                    core::cmp::Ordering::Greater => {
+                        diff.added_services.push(new_rule.clone());
+                        dirty_changed_ids.insert(new_id.clone());
+                        undo.prev_services.push((new_id.clone(), None));
+                        changed_new_rules.push(new_rule.clone());
+                        self.services.insert(new_id, new_rule);
+                        old_next = Some((old_id, old_rule));
+                        new_next = new_iter.next();
+                    }
+                    core::cmp::Ordering::Equal => {
+                        if new_rule == old_rule {
+                            // Unchanged rule: put back untouched without touching derived tables.
+                            self.services.insert(old_id, old_rule);
+                        } else {
+                            diff.updated_services
+                                .push(service_update(&old_id, &old_rule, &new_rule));
+                            dirty_changed_ids.insert(old_id.clone());
+                            undo.prev_services
+                                .push((old_id.clone(), Some(old_rule.clone())));
+                            changed_old_rules.push(old_rule);
+                            changed_new_rules.push(new_rule.clone());
+                            self.services.insert(new_id, new_rule);
+                        }
+                        old_next = old_iter.next();
+                        new_next = new_iter.next();
+                    }
+                },
+                (Some((old_id, old_rule)), None) => {
+                    diff.deleted_services.push(old_id.clone());
+                    dirty_changed_ids.insert(old_id.clone());
+                    undo.prev_services.push((old_id, Some(old_rule.clone())));
+                    changed_old_rules.push(old_rule);
+                    old_next = old_iter.next();
+                    new_next = None;
+                }
+                (None, Some((new_id, new_rule))) => {
+                    diff.added_services.push(new_rule.clone());
+                    dirty_changed_ids.insert(new_id.clone());
+                    undo.prev_services.push((new_id.clone(), None));
+                    changed_new_rules.push(new_rule.clone());
+                    self.services.insert(new_id, new_rule);
+                    old_next = None;
+                    new_next = new_iter.next();
+                }
+                (None, None) => break,
+            }
+        }
+
+        if changed_old_rules.is_empty() && changed_new_rules.is_empty() {
+            return (diff, undo);
+        }
+
+        // Incremental dispatch map reconciliation (IPv4 then IPv6) preserving exact conflict order.
+        update_dispatch_family_incremental(
+            IpFamily::V4,
+            &self.services,
+            &changed_old_rules,
+            &changed_new_rules,
+            &dirty_changed_ids,
+            &mut self.dispatch_v4,
+            &mut diff.dispatch_changes,
+            &mut undo.prev_dispatch_v4,
+        );
+        update_dispatch_family_incremental(
+            IpFamily::V6,
+            &self.services,
+            &changed_old_rules,
+            &changed_new_rules,
+            &dirty_changed_ids,
+            &mut self.dispatch_v6,
+            &mut diff.dispatch_changes,
+            &mut undo.prev_dispatch_v6,
+        );
+
+        // Incremental hairpin IP set reconciliation.
+        update_hairpin_incremental(
+            &self.services,
+            &changed_old_rules,
+            &changed_new_rules,
+            &mut self.hairpin_v4,
+            &mut self.hairpin_v6,
+            &mut diff,
+            &mut undo,
+        );
+
+        (diff, undo)
     }
 }
 
@@ -170,11 +413,11 @@ fn parse_session_affinity(svc: &Service) -> SessionAffinity {
     }
 }
 
-fn compile_service(
+fn compile_service_into(
     config: &ProxyConfig,
     svc: &Service,
     slice_index: &SliceIndex<'_>,
-    state: &mut ProxyState,
+    out_services: &mut BTreeMap<ServicePortId, ServicePortRule>,
 ) {
     if svc.metadata.name.is_empty() {
         return;
@@ -295,7 +538,7 @@ fn compile_service(
         for mut rule in family_rules {
             rule.local_endpoint_count = service_local_count;
             let id = rule.id.clone();
-            state.services.insert(id, rule);
+            out_services.insert(id, rule);
         }
     }
 }
@@ -644,6 +887,325 @@ fn ep_port_protocol_matches(ep: &EndpointPort, want: Protocol) -> bool {
     Protocol::parse(proto_str) == Some(want)
 }
 
+/// Visits every `(DispatchKey, DispatchTarget)` emitted by `(id, rule)` in exact
+/// [`rebuild_derived_tables`] precedence order:
+/// 1. `ClusterIP`, 2. `LoadBalancer` ingress IPs, 3. `externalIPs`, 4. `NodePort`.
+fn for_each_rule_dispatch(
+    id: &ServicePortId,
+    rule: &ServicePortRule,
+    emit: &mut dyn FnMut(DispatchKey, DispatchTarget),
+) {
+    // 1. ClusterIP VIP (Internal traffic class).
+    emit(
+        DispatchKey::Vip {
+            ip: rule.cluster_ip,
+            protocol: id.protocol,
+            port: id.port,
+        },
+        DispatchTarget {
+            service: id.clone(),
+            traffic_class: TrafficClass::Internal,
+            masquerade: rule.should_masquerade(TrafficClass::Internal),
+            source_ranges: Vec::new(),
+        },
+    );
+
+    // 2. LoadBalancer ingress VIPs (External traffic class + optional source ranges).
+    // Inserted BEFORE `externalIPs` so overlapping VIPs preserve `loadBalancerSourceRanges`!
+    for &lb_ip in &rule.load_balancer_ips {
+        emit(
+            DispatchKey::Vip {
+                ip: lb_ip,
+                protocol: id.protocol,
+                port: id.port,
+            },
+            DispatchTarget {
+                service: id.clone(),
+                traffic_class: TrafficClass::External,
+                masquerade: rule.should_masquerade(TrafficClass::External),
+                source_ranges: rule.load_balancer_source_ranges.clone(),
+            },
+        );
+    }
+
+    // 3. ExternalIPs (External traffic class).
+    for &ext_ip in &rule.external_ips {
+        emit(
+            DispatchKey::Vip {
+                ip: ext_ip,
+                protocol: id.protocol,
+                port: id.port,
+            },
+            DispatchTarget {
+                service: id.clone(),
+                traffic_class: TrafficClass::External,
+                masquerade: rule.should_masquerade(TrafficClass::External),
+                source_ranges: Vec::new(),
+            },
+        );
+    }
+
+    // 4. NodePort (External traffic class).
+    if let Some(node_port) = rule.node_port {
+        emit(
+            DispatchKey::NodePort {
+                family: id.family,
+                protocol: id.protocol,
+                port: node_port,
+            },
+            DispatchTarget {
+                service: id.clone(),
+                traffic_class: TrafficClass::External,
+                masquerade: rule.should_masquerade(TrafficClass::External),
+                source_ranges: Vec::new(),
+            },
+        );
+    }
+}
+
+/// Visits every [`DispatchKey`] emitted by `(id, rule)` without allocating [`DispatchTarget`]s.
+fn for_each_rule_dispatch_key(
+    id: &ServicePortId,
+    rule: &ServicePortRule,
+    mut visit: impl FnMut(DispatchKey),
+) {
+    visit(DispatchKey::Vip {
+        ip: rule.cluster_ip,
+        protocol: id.protocol,
+        port: id.port,
+    });
+    for &lb_ip in &rule.load_balancer_ips {
+        visit(DispatchKey::Vip {
+            ip: lb_ip,
+            protocol: id.protocol,
+            port: id.port,
+        });
+    }
+    for &ext_ip in &rule.external_ips {
+        visit(DispatchKey::Vip {
+            ip: ext_ip,
+            protocol: id.protocol,
+            port: id.port,
+        });
+    }
+    if let Some(node_port) = rule.node_port {
+        visit(DispatchKey::NodePort {
+            family: id.family,
+            protocol: id.protocol,
+            port: node_port,
+        });
+    }
+}
+
+/// Reconciles one IP family's dispatch map incrementally for `changed_old_rules` ->
+/// `changed_new_rules`, guaranteeing bit-for-bit equivalence with [`rebuild_derived_tables`].
+#[allow(clippy::too_many_arguments)]
+fn update_dispatch_family_incremental(
+    family: IpFamily,
+    all_services: &BTreeMap<ServicePortId, ServicePortRule>,
+    changed_old_rules: &[ServicePortRule],
+    changed_new_rules: &[ServicePortRule],
+    dirty_changed_ids: &BTreeSet<ServicePortId>,
+    dispatch: &mut BTreeMap<DispatchKey, DispatchTarget>,
+    changes_out: &mut Vec<DispatchChange>,
+    undo_out: &mut Vec<(DispatchKey, Option<DispatchTarget>)>,
+) {
+    let mut dirty_new: BTreeMap<DispatchKey, DispatchTarget> = BTreeMap::new();
+    let mut candidates: BTreeSet<DispatchKey> = BTreeSet::new();
+
+    for rule in changed_new_rules {
+        if rule.id.family != family {
+            continue;
+        }
+        for_each_rule_dispatch(&rule.id, rule, &mut |key, target| {
+            candidates.insert(key);
+            dirty_new.entry(key).or_insert(target);
+        });
+    }
+    for rule in changed_old_rules {
+        if rule.id.family != family {
+            continue;
+        }
+        for_each_rule_dispatch_key(&rule.id, rule, |key| {
+            candidates.insert(key);
+        });
+    }
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut old_snapshot: BTreeMap<DispatchKey, Option<DispatchTarget>> = BTreeMap::new();
+    let mut released_keys: BTreeSet<DispatchKey> = BTreeSet::new();
+
+    for &key in &candidates {
+        let cur_opt = dispatch.get(&key).cloned();
+        let d_new = dirty_new.remove(&key);
+        match (&cur_opt, d_new) {
+            (None, Some(new_target)) => {
+                dispatch.insert(key, new_target);
+            }
+            (None, None) => {}
+            (Some(cur), Some(new_target)) => {
+                if !dirty_changed_ids.contains(&cur.service) {
+                    if new_target.service < cur.service {
+                        dispatch.insert(key, new_target);
+                    }
+                } else if new_target.service <= cur.service {
+                    dispatch.insert(key, new_target);
+                } else {
+                    dispatch.remove(&key);
+                    released_keys.insert(key);
+                }
+            }
+            (Some(cur), None) => {
+                if dirty_changed_ids.contains(&cur.service) {
+                    dispatch.remove(&key);
+                    released_keys.insert(key);
+                }
+            }
+        }
+        old_snapshot.insert(key, cur_opt);
+    }
+
+    // Only when a previously winning dirty rule released a key (or its ServicePortId
+    // increased), scan `all_services` in canonical ascending `ServicePortId` order to
+    // promote any shadowed fallback owner.
+    if !released_keys.is_empty() {
+        for (id, rule) in all_services {
+            if id.family != family {
+                continue;
+            }
+            let mut matched_any = false;
+            for_each_rule_dispatch_key(id, rule, |k| {
+                if released_keys.contains(&k) {
+                    matched_any = true;
+                }
+            });
+            if !matched_any {
+                continue;
+            }
+            for_each_rule_dispatch(id, rule, &mut |k, target| {
+                if released_keys.remove(&k) {
+                    dispatch.entry(k).or_insert(target);
+                }
+            });
+            if released_keys.is_empty() {
+                break;
+            }
+        }
+    }
+
+    // Emit Removes then Upserts in ascending `DispatchKey` order (identical to `diff_dispatch_map`).
+    for (&key, old_opt) in &old_snapshot {
+        if old_opt.is_some() && !dispatch.contains_key(&key) {
+            changes_out.push(DispatchChange::Remove { key });
+            undo_out.push((key, old_opt.clone()));
+        }
+    }
+    for (&key, old_opt) in &old_snapshot {
+        if let Some(new_target) = dispatch.get(&key) {
+            if old_opt.as_ref() != Some(new_target) {
+                changes_out.push(DispatchChange::Upsert {
+                    key,
+                    target: new_target.clone(),
+                });
+                undo_out.push((key, old_opt.clone()));
+            }
+        }
+    }
+}
+
+fn rule_contains_hairpin_candidates(
+    rule: &ServicePortRule,
+    rem_v4: &mut BTreeSet<Ipv4Addr>,
+    rem_v6: &mut BTreeSet<Ipv6Addr>,
+) {
+    let mut scan = |eps: &[BackendEndpoint]| {
+        for ep in eps {
+            match ep.ip {
+                IpAddr::V4(v4) if !rem_v4.is_empty() => {
+                    rem_v4.remove(&v4);
+                }
+                IpAddr::V6(v6) if !rem_v6.is_empty() => {
+                    rem_v6.remove(&v6);
+                }
+                _ => {}
+            }
+        }
+    };
+    scan(&rule.cluster_endpoints);
+    if !Arc::ptr_eq(&rule.internal_endpoints, &rule.cluster_endpoints) {
+        scan(&rule.internal_endpoints);
+    }
+    if !Arc::ptr_eq(&rule.external_endpoints, &rule.cluster_endpoints)
+        && !Arc::ptr_eq(&rule.external_endpoints, &rule.internal_endpoints)
+    {
+        scan(&rule.external_endpoints);
+    }
+}
+
+fn update_hairpin_incremental(
+    all_services: &BTreeMap<ServicePortId, ServicePortRule>,
+    changed_old_rules: &[ServicePortRule],
+    changed_new_rules: &[ServicePortRule],
+    hairpin_v4: &mut BTreeSet<Ipv4Addr>,
+    hairpin_v6: &mut BTreeSet<Ipv6Addr>,
+    diff: &mut ProxyDiff,
+    undo: &mut ProxyStateUndo,
+) {
+    let mut old_v4 = BTreeSet::new();
+    let mut old_v6 = BTreeSet::new();
+    for rule in changed_old_rules {
+        rule.collect_hairpin_v4(&mut old_v4);
+        rule.collect_hairpin_v6(&mut old_v6);
+    }
+
+    let mut new_v4 = BTreeSet::new();
+    let mut new_v6 = BTreeSet::new();
+    for rule in changed_new_rules {
+        rule.collect_hairpin_v4(&mut new_v4);
+        rule.collect_hairpin_v6(&mut new_v6);
+    }
+
+    for &ip in new_v4.difference(&old_v4) {
+        if hairpin_v4.insert(ip) {
+            diff.hairpin_v4_added.push(ip);
+            undo.hairpin_v4_added.push(ip);
+        }
+    }
+    for &ip in new_v6.difference(&old_v6) {
+        if hairpin_v6.insert(ip) {
+            diff.hairpin_v6_added.push(ip);
+            undo.hairpin_v6_added.push(ip);
+        }
+    }
+
+    let mut rem_v4: BTreeSet<Ipv4Addr> = old_v4.difference(&new_v4).copied().collect();
+    let mut rem_v6: BTreeSet<Ipv6Addr> = old_v6.difference(&new_v6).copied().collect();
+
+    if !rem_v4.is_empty() || !rem_v6.is_empty() {
+        for rule in all_services.values() {
+            rule_contains_hairpin_candidates(rule, &mut rem_v4, &mut rem_v6);
+            if rem_v4.is_empty() && rem_v6.is_empty() {
+                break;
+            }
+        }
+        for ip in rem_v4 {
+            if hairpin_v4.remove(&ip) {
+                diff.hairpin_v4_removed.push(ip);
+                undo.hairpin_v4_removed.push(ip);
+            }
+        }
+        for ip in rem_v6 {
+            if hairpin_v6.remove(&ip) {
+                diff.hairpin_v6_removed.push(ip);
+                undo.hairpin_v6_removed.push(ip);
+            }
+        }
+    }
+}
+
 /// Deterministically rebuilds `dispatch_v4`, `dispatch_v6`, `hairpin_v4`, and
 /// `hairpin_v6` from `state.services`.
 pub(crate) fn rebuild_derived_tables(state: &mut ProxyState) {
@@ -657,69 +1219,9 @@ pub(crate) fn rebuild_derived_tables(state: &mut ProxyState) {
             IpFamily::V4 => &mut state.dispatch_v4,
             IpFamily::V6 => &mut state.dispatch_v6,
         };
-
-        // 1. ClusterIP VIP (Internal traffic class).
-        dispatch
-            .entry(DispatchKey::Vip {
-                ip: rule.cluster_ip,
-                protocol: id.protocol,
-                port: id.port,
-            })
-            .or_insert_with(|| DispatchTarget {
-                service: id.clone(),
-                traffic_class: TrafficClass::Internal,
-                masquerade: rule.should_masquerade(TrafficClass::Internal),
-                source_ranges: Vec::new(),
-            });
-
-        // 2. LoadBalancer ingress VIPs (External traffic class + optional source ranges).
-        // Inserted BEFORE `externalIPs` so overlapping VIPs preserve `loadBalancerSourceRanges`!
-        for &lb_ip in &rule.load_balancer_ips {
-            dispatch
-                .entry(DispatchKey::Vip {
-                    ip: lb_ip,
-                    protocol: id.protocol,
-                    port: id.port,
-                })
-                .or_insert_with(|| DispatchTarget {
-                    service: id.clone(),
-                    traffic_class: TrafficClass::External,
-                    masquerade: rule.should_masquerade(TrafficClass::External),
-                    source_ranges: rule.load_balancer_source_ranges.clone(),
-                });
-        }
-
-        // 3. ExternalIPs (External traffic class).
-        for &ext_ip in &rule.external_ips {
-            dispatch
-                .entry(DispatchKey::Vip {
-                    ip: ext_ip,
-                    protocol: id.protocol,
-                    port: id.port,
-                })
-                .or_insert_with(|| DispatchTarget {
-                    service: id.clone(),
-                    traffic_class: TrafficClass::External,
-                    masquerade: rule.should_masquerade(TrafficClass::External),
-                    source_ranges: Vec::new(),
-                });
-        }
-
-        // 4. NodePort (External traffic class).
-        if let Some(node_port) = rule.node_port {
-            dispatch
-                .entry(DispatchKey::NodePort {
-                    family: id.family,
-                    protocol: id.protocol,
-                    port: node_port,
-                })
-                .or_insert_with(|| DispatchTarget {
-                    service: id.clone(),
-                    traffic_class: TrafficClass::External,
-                    masquerade: rule.should_masquerade(TrafficClass::External),
-                    source_ranges: Vec::new(),
-                });
-        }
+        for_each_rule_dispatch(id, rule, &mut |key, target| {
+            dispatch.entry(key).or_insert(target);
+        });
 
         rule.collect_hairpin_v4(&mut state.hairpin_v4);
         rule.collect_hairpin_v6(&mut state.hairpin_v6);

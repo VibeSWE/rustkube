@@ -757,6 +757,181 @@ pub(crate) fn connect_tcp_cancellable(
     Ok(stream)
 }
 
+/// Non-blocking self-pipe for instant zero-latency wakeup of a `poll(2)` loop
+/// (e.g. the multiplexed UDP upstream forwarder).
+///
+/// Both ends are wrapped in [`std::os::fd::OwnedFd`] with `O_NONBLOCK` and
+/// `FD_CLOEXEC`, guaranteeing leak-free teardown on drop.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) struct WakePipe {
+    read_fd: std::os::fd::OwnedFd,
+    write_fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+impl WakePipe {
+    /// Creates a non-blocking, close-on-exec Unix pipe pair.
+    pub(crate) fn new() -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut fds: [libc::c_int; 2] = [-1, -1];
+        #[cfg(target_os = "linux")]
+        // SAFETY: `fds` is a valid writable 2-element `c_int` array for `pipe2(2)`.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: `fds` is a valid writable 2-element `c_int` array for `pipe(2)`.
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `pipe`/`pipe2` succeeded and returned two freshly owned file descriptors.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: `pipe`/`pipe2` succeeded and returned two freshly owned file descriptors.
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+                // SAFETY: `fd` is owned by `read_fd`/`write_fd`; setting `FD_CLOEXEC` and `O_NONBLOCK`.
+                let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                if fd_flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `fd` is owned by `read_fd`/`write_fd`.
+                if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `fd` is owned by `read_fd`/`write_fd`.
+                let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                if fl_flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `fd` is owned by `read_fd`/`write_fd`.
+                if unsafe { libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        let _ = read_fd.as_raw_fd();
+
+        Ok(Self { read_fd, write_fd })
+    }
+
+    /// Returns the raw read descriptor for registration with [`PollSet`].
+    #[inline]
+    pub(crate) fn read_raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.read_fd.as_raw_fd()
+    }
+
+    /// Signals the reader side without blocking (coalescing redundant wakes).
+    pub(crate) fn wake(&self) {
+        use std::os::fd::AsRawFd;
+        let byte: [u8; 1] = [1];
+        // SAFETY: `write_fd` is owned by `self` and `byte` is a valid 1-byte readable buffer.
+        let _ = unsafe {
+            libc::write(
+                self.write_fd.as_raw_fd(),
+                byte.as_ptr().cast::<libc::c_void>(),
+                1,
+            )
+        };
+    }
+
+    /// Drains all pending wake bytes without blocking.
+    pub(crate) fn drain(&self) {
+        use std::os::fd::AsRawFd;
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `read_fd` is owned by `self` and `buf` is a valid 64-byte writable buffer.
+            let rc = unsafe {
+                libc::read(
+                    self.read_fd.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            if rc <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Reusable `poll(2)` descriptor set for zero-allocation single-threaded
+/// multiplexed UDP forwarding while keeping `server.rs` `#![forbid(unsafe_code)]`.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) struct PollSet {
+    fds: Vec<libc::pollfd>,
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+impl PollSet {
+    /// Pre-allocates descriptor storage for up to `cap` file descriptors.
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            fds: Vec::with_capacity(cap),
+        }
+    }
+
+    /// Clears registered descriptors while preserving allocated capacity.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.fds.clear();
+    }
+
+    /// Registers `fd` for `POLLIN` readiness notifications.
+    #[inline]
+    pub(crate) fn push_read(&mut self, fd: std::os::fd::RawFd) {
+        self.fds.push(libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+
+    /// Waits for readiness on registered descriptors for up to `timeout_ms`
+    /// milliseconds (`-1` waits indefinitely until a descriptor becomes ready).
+    ///
+    /// Returns `Ok(0)` on timeout or `EINTR`.
+    pub(crate) fn poll(&mut self, timeout_ms: i32) -> io::Result<usize> {
+        let nfds = libc::nfds_t::try_from(self.fds.len()).unwrap_or(0);
+        // SAFETY: `self.fds` owns `nfds` contiguous valid `libc::pollfd` structs
+        // exclusively borrowed by `&mut self` for the duration of `poll(2)`.
+        let rc = unsafe { libc::poll(self.fds.as_mut_ptr(), nfds, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok(0);
+            }
+            return Err(err);
+        }
+        Ok(usize::try_from(rc).unwrap_or(0))
+    }
+
+    /// Returns `true` if descriptor at `idx` reported `POLLIN`.
+    #[inline]
+    pub(crate) fn is_readable(&self, idx: usize) -> bool {
+        self.fds
+            .get(idx)
+            .is_some_and(|p| (p.revents & libc::POLLIN) != 0)
+    }
+
+    /// Returns `true` if descriptor at `idx` reported `POLLERR`, `POLLHUP`, or `POLLNVAL`.
+    #[inline]
+    pub(crate) fn has_error(&self, idx: usize) -> bool {
+        self.fds
+            .get(idx)
+            .is_some_and(|p| (p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0)
+    }
+}
+
 /// Portable single-attempt TCP connect fallback on non-Unix targets.
 ///
 /// Uses the full remaining deadline in a single `connect_timeout` call instead

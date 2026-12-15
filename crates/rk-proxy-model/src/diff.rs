@@ -334,7 +334,7 @@ impl ProxyState {
 
 /// Builds the [`ServiceUpdate`] for a rule present in both states whose
 /// compiled form changed.
-fn service_update(
+pub(crate) fn service_update(
     id: &ServicePortId,
     old_rule: &ServicePortRule,
     new_rule: &ServicePortRule,

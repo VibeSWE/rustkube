@@ -34,6 +34,7 @@
     )
 )]
 
+pub mod cache;
 pub mod catalog;
 pub mod error;
 #[cfg(unix)]
@@ -42,6 +43,12 @@ pub mod scratch;
 #[cfg(unix)]
 pub mod server;
 pub mod wire;
+
+pub use cache::{
+    DEFAULT_UPSTREAM_CACHE_BYTES, DEFAULT_UPSTREAM_CACHE_ENTRIES,
+    DEFAULT_UPSTREAM_CACHE_MAX_NEGATIVE_TTL_SECS, DEFAULT_UPSTREAM_CACHE_MAX_POSITIVE_TTL_SECS,
+    DEFAULT_UPSTREAM_CACHE_MIN_TTL_SECS, UpstreamCacheConfig,
+};
 
 pub use catalog::{
     CatalogBuilder, CatalogConfig, DEFAULT_CLUSTER_DOMAIN, DEFAULT_NEGATIVE_TTL_SECONDS,
@@ -57,7 +64,7 @@ pub use scratch::ScratchBuf;
 #[cfg(unix)]
 pub use server::{
     CatalogHandle, DnsServer, DnsServerConfig, ServerStats, ServerStatsSnapshot, TCP_RETAIN_BYTES,
-    UDP_FORWARD_SLOTS, UdpForwardLease, UdpForwardPool,
+    UDP_FORWARD_MAX_INFLIGHT, UDP_FORWARD_SLOTS, UdpForwardLease, UdpForwardPool,
 };
 pub use wire::{
     AppendOutcome, DNS_HEADER_LEN, DnsClass, DnsHeader, EDNS_OPT_RR_LEN, EdnsOpt,

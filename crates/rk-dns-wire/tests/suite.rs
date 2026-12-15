@@ -1767,6 +1767,8 @@ fn p1_5_upstream_rfc5452_rejects_mismatched_question_and_qr0() {
     let mut cfg = DnsServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
     cfg.upstreams = vec![upstream_addr];
     cfg.upstream_timeout = Duration::from_secs(2);
+    // Disable upstream cache so all 6 identical queries exercise RFC 5452 wire validation.
+    cfg.upstream_cache = rk_dns_wire::UpstreamCacheConfig::disabled();
     let server = DnsServer::start(cfg, Arc::new(DnsCatalog::empty())).unwrap();
 
     for i in 0u16..6u16 {
@@ -2351,6 +2353,8 @@ fn r3_p1_2_udp_forwarding_randomizes_source_ports_and_csprng_txids() {
     let mut cfg = DnsServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
     cfg.upstreams = vec![upstream_addr];
     cfg.upstream_timeout = Duration::from_secs(2);
+    // Disable upstream cache so all 12 identical queries exercise RFC 5452 source-port & TXID randomization.
+    cfg.upstream_cache = rk_dns_wire::UpstreamCacheConfig::disabled();
     let server = DnsServer::start(cfg, Arc::new(DnsCatalog::empty())).unwrap();
 
     let mut client_ids = Vec::new();

@@ -33,7 +33,7 @@ pub mod diff;
 pub mod error;
 pub mod types;
 
-pub use compile::LABEL_SERVICE_NAME;
+pub use compile::{DirtyServiceInput, LABEL_SERVICE_NAME, ProxyStateUndo};
 pub use config::{
     DEFAULT_NODE_PORT_MAX, DEFAULT_NODE_PORT_MIN, DEFAULT_TAILSCALE_IFACE,
     DEFAULT_TAILSCALE_MSS_V4, DEFAULT_TAILSCALE_MSS_V6, IpCidr, Ipv4Cidr, Ipv6Cidr, ProxyConfig,
