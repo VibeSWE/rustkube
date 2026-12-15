@@ -479,3 +479,156 @@ impl PodNetwork for NodePodNetwork {
         dispatch_net_async!(self, n => n.ready())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use rk_kubelet::runtime::PodRuntime;
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
+    use rustkube_rt::api::{
+        self as rapi, ErrorCode, Frame, Request, Response, SandboxSpec, SandboxState, SandboxStatus,
+    };
+    use rustkube_rt::ids::PodUid;
+
+    use super::NodePodRuntime;
+
+    /// A scripted rt on a unix socket: `rb-a`'s sandbox state could not be
+    /// established (`Unknown` in the scoped list; every unscoped list fails,
+    /// as rustkube-rt answers it), `rb-b`'s is `Ready`.
+    fn scripted_rt(dir: &Path) -> PathBuf {
+        let sock = dir.join("rt.sock");
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socket");
+        rustix::net::bind(&listener, &SocketAddrUnix::new(&sock).expect("addr")).expect("bind");
+        rustix::net::listen(&listener, 8).expect("listen");
+        let sandbox = |pod: &str, state| SandboxStatus {
+            spec: SandboxSpec {
+                pod_uid: PodUid::new(pod).expect("uid"),
+                name: pod.into(),
+                namespace: "ns".into(),
+                hostname: pod.into(),
+                share_pid: false,
+                host_network: false,
+                host_pid: false,
+                host_ipc: false,
+                user_ns: None,
+            },
+            state,
+            created_ns: 1,
+        };
+        let list = vec![
+            sandbox("rb-a", SandboxState::Unknown),
+            sandbox("rb-b", SandboxState::Ready),
+        ];
+        std::thread::spawn(move || {
+            while let Ok(conn) = rustix::net::accept(&listener) {
+                let list = list.clone();
+                std::thread::spawn(move || {
+                    let (mut rbuf, mut wbuf) = (Vec::new(), Vec::new());
+                    while let Ok(Some((n, _))) =
+                        rustkube_rt::transport::recv_frame(&conn, &mut rbuf)
+                    {
+                        let Ok((ver, Frame::Request { req_id, req })) =
+                            rapi::decode_frame_version(rbuf.get(..n).unwrap_or(&[]))
+                        else {
+                            return;
+                        };
+                        let (ver, resp) = match req {
+                            Request::Version => (
+                                rapi::API_VERSION_V1,
+                                Response::Version {
+                                    api: rapi::API_VERSION_V3,
+                                    anchor_proto: 1,
+                                    generation: 1,
+                                    pid: 1,
+                                    exit_info: String::new(),
+                                    resource_update: false,
+                                },
+                            ),
+                            Request::Capabilities => (
+                                ver,
+                                Response::Capabilities {
+                                    bits: rapi::CAP_SANDBOX_UNKNOWN,
+                                },
+                            ),
+                            Request::ListSandboxesV3 => (
+                                ver,
+                                Response::SandboxesV2 {
+                                    list: list.clone(),
+                                    more: false,
+                                },
+                            ),
+                            Request::ListSandboxes | Request::ListSandboxesV2 => (
+                                ver,
+                                Response::Error {
+                                    code: ErrorCode::Unavailable,
+                                    message: "sandbox rb-a state could not be verified: \
+                                              EACCES; retry"
+                                        .into(),
+                                },
+                            ),
+                            _ => (
+                                ver,
+                                Response::Error {
+                                    code: ErrorCode::Unsupported,
+                                    message: "scripted".into(),
+                                },
+                            ),
+                        };
+                        assert!(rapi::encode_frame_version(
+                            &mut wbuf,
+                            ver,
+                            &Frame::Response { req_id, resp }
+                        ));
+                        if rustkube_rt::transport::send_frame(&conn, &wbuf, &[]).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        sock
+    }
+
+    /// F-340 (F340-R3-10) through the enum the node runs: `runtime_ready`
+    /// and `pod_sandbox` reach `RtPodRuntime`'s scoped overrides. A dropped
+    /// forward falls back to the trait defaults, which use the fail-closed
+    /// unscoped list: the runtime would read down and every pod's sandbox
+    /// lookup would fail.
+    #[tokio::test]
+    async fn f340_rt_overrides_are_forwarded_by_the_node_runtime() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: scripted_rt(dir.path()),
+            state_dir: dir.path().to_path_buf(),
+            ..RtRuntimeConfig::default()
+        });
+        let node = NodePodRuntime::Rt(Arc::new(rt));
+        assert!(
+            node.runtime_ready().await,
+            "one unknown sandbox: the runtime reads down (RuntimeReady not forwarded)"
+        );
+        let b = node
+            .pod_sandbox("rb-b", "")
+            .await
+            .expect("rb-b's sandbox lookup (pod_sandbox not forwarded)");
+        assert_eq!(b.map(|s| s.pod_uid).as_deref(), Some("rb-b"));
+        let a = node
+            .pod_sandbox("rb-a", "")
+            .await
+            .expect_err("rb-a's own unknown sandbox is never absent or used");
+        assert!(
+            a.detail().contains("could not be verified; retry"),
+            "{}",
+            a.detail()
+        );
+    }
+}
