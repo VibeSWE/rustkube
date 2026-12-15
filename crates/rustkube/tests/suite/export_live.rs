@@ -19,7 +19,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use rk_apiserver::ApiKind;
-use rk_apiserver::kind::types::APIService;
+use rk_apiserver::kind::types::{
+    APIService, ClusterRole, ClusterRoleBinding, ConfigMap, Role, RoleBinding,
+};
 use rk_client_api::{
     CollectionRef, ContentFormat, CreateOptions, EncodedBody, GroupVersionResource, Identity,
     NamespaceScope, RequestContext, RkClient,
@@ -589,4 +591,314 @@ fn shipped_server_configmap_only_config_keeps_target_policy() {
                 .exists()
         );
     }
+}
+
+const CR: &str = "/registry/clusterroles/";
+const CRB: &str = "/registry/clusterrolebindings/";
+const RB: &str = "/registry/rolebindings/";
+const AUTH_CM: &str = "/registry/configmaps/kube-system/extension-apiserver-authentication";
+
+fn pb<K: ApiKind>(mut obj: K) -> Vec<u8> {
+    obj.meta_mut().resource_version.clear();
+    obj.stamp_type_meta();
+    let mut out = Vec::new();
+    obj.encode_for_storage(&mut out).unwrap();
+    out
+}
+
+/// The RBAC keys (and the trust ConfigMap) of an exported etcd snapshot,
+/// decoded to comparable form (`resourceVersion` cleared).
+fn exported_rbac(out: &Path) -> std::collections::BTreeMap<String, String> {
+    let src = bolt::read_etcd(&std::fs::read(out).unwrap()).unwrap();
+    let mut m = std::collections::BTreeMap::new();
+    for kv in &src.kvs {
+        let key = String::from_utf8(kv.key.clone()).unwrap();
+        let shown = if key.starts_with(CR) {
+            norm::<ClusterRole>(&kv.value)
+        } else if key.starts_with(CRB) {
+            norm::<ClusterRoleBinding>(&kv.value)
+        } else if key.starts_with(RB) {
+            norm::<RoleBinding>(&kv.value)
+        } else if key.starts_with("/registry/roles/") {
+            norm::<Role>(&kv.value)
+        } else if key == AUTH_CM {
+            norm::<ConfigMap>(&kv.value)
+        } else {
+            continue;
+        };
+        m.insert(key, shown);
+    }
+    m
+}
+
+fn norm<K: ApiKind + std::fmt::Debug>(raw: &[u8]) -> String {
+    let mut o = K::decode_from_storage(raw, &storage_opts()).unwrap();
+    o.meta_mut().resource_version.clear();
+    format!("{o:?}")
+}
+
+/// RBAC rollback fixture: imports a K3s keyspace whose RBAC is synthesized
+/// from RustKube's own bootstrap source, reshaped the way K3s differs
+/// (`system:node` with a combined rule of its own and one of RustKube's
+/// missing, `admin` with K3s's aggregation result, a K3s-only role and
+/// binding, the trust ConfigMap with K3s's front-proxy CA); serves it with
+/// the shipped server, whose bootstrap adds its control-plane grants and
+/// rewrites what it owns, and creates the user's window objects through
+/// the API. Returns the root, the server data dir and the baseline.
+#[allow(clippy::too_many_lines)]
+fn rbac_residue_fixture(tag: &str) -> (PathBuf, PathBuf, Vec<(String, Vec<u8>)>) {
+    use rustkube_server_single::authz::bootstrap_cluster_roles;
+
+    use super::import_snapshot::{etcd_snapshot, put};
+
+    let root = test_dir(tag);
+    let roles = bootstrap_cluster_roles();
+    let role = |name: &str| {
+        roles
+            .iter()
+            .find(|r| r.metadata.name == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("RustKube bootstraps {name}"))
+    };
+    // `system:node` as K3s holds it: one of RustKube's rules missing, one
+    // rule of its own (a combined rule RustKube's default splits).
+    let mut node = role("system:node");
+    node.metadata.uid = "74000000-0000-4000-8000-000000000004".to_owned();
+    let rules = node.rules.get_or_insert_with(Vec::new);
+    let mut k3s_rule = rules.pop().unwrap();
+    k3s_rule.resources.push("k3s-combined".to_owned());
+    rules.push(k3s_rule);
+    // An aggregated role with K3s's own aggregation result.
+    let mut admin = role("admin");
+    admin.metadata.uid = "74000000-0000-4000-8000-000000000005".to_owned();
+    assert!(admin.aggregation_rule.is_some());
+    admin.rules.get_or_insert_with(Vec::new).truncate(1);
+    // K3s-only objects RustKube does not own.
+    let mut helper = ClusterRole::default();
+    helper.metadata.name = "k3s-only-helper".to_owned();
+    helper.metadata.uid = "74000000-0000-4000-8000-000000000001".to_owned();
+    helper.rules = node.rules.clone();
+    let mut helper_b = ClusterRoleBinding::default();
+    helper_b.metadata.name = "k3s-only-helper".to_owned();
+    helper_b.metadata.uid = "74000000-0000-4000-8000-000000000002".to_owned();
+    helper_b.role_ref.api_group = "rbac.authorization.k8s.io".to_owned();
+    helper_b.role_ref.kind = "ClusterRole".to_owned();
+    helper_b.role_ref.name = "k3s-only-helper".to_owned();
+    let mut auth = ConfigMap::default();
+    auth.metadata.name = "extension-apiserver-authentication".to_owned();
+    auth.metadata.namespace = "kube-system".to_owned();
+    auth.metadata.uid = "74000000-0000-4000-8000-000000000003".to_owned();
+    auth.data = Some(
+        [(
+            "requestheader-client-ca-file".to_owned(),
+            "K3S-FRONT-PROXY-CA".to_owned(),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let baseline = [
+        (format!("{CR}system:node"), pb(node)),
+        (format!("{CR}admin"), pb(admin)),
+        (format!("{CR}k3s-only-helper"), pb(helper)),
+        (format!("{CRB}k3s-only-helper"), pb(helper_b)),
+        (AUTH_CM.to_owned(), pb(auth)),
+    ];
+    let history: Vec<_> = baseline
+        .iter()
+        .zip(5u64..)
+        .map(|((k, v), rev)| put(rev, k, v.clone()))
+        .collect();
+    let snap = root.join("k3s.db");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&snap, etcd_snapshot(&history)).unwrap();
+    let o = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&snap),
+        "--data-dir",
+        s(&root.join("server")),
+        "--unsafe-allow-volatile",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 0, "{o:?}");
+
+    let users = [
+        (
+            GroupVersionResource::new("rbac.authorization.k8s.io", "v1", "clusterroles"),
+            serde_json::json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+                "metadata": {"name": "window-user-role"},
+                "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]}),
+        ),
+        (
+            GroupVersionResource::new("rbac.authorization.k8s.io", "v1", "clusterroles"),
+            serde_json::json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+                "metadata": {"name": "system:window-user-lookalike"},
+                "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]}]}),
+        ),
+        (
+            GroupVersionResource::new("rbac.authorization.k8s.io", "v1", "rolebindings"),
+            serde_json::json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+                "metadata": {"name": "window-user-rb", "namespace": "default"},
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                    "name": "window-user-role"},
+                "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io",
+                    "name": "window-user"}]}),
+        ),
+    ];
+    let (data_dir, ()) = with_server(&root, async |admin: &RemoteClient| {
+        for (gvr, body) in &users {
+            create_json(admin, gvr.clone(), body).await;
+        }
+    });
+
+    (root, data_dir, baseline.to_vec())
+}
+
+/// Opens the store of a data dir the shipped server wrote in [`with_server`],
+/// with the WAL geometry of that same test configuration (the server's, not
+/// the suite's small-segment default).
+fn open_served_store(data_dir: &Path) -> rk_raft_store::RaftStore {
+    let tuning = ServerConfig::for_tests(data_dir).wal;
+    let store_dir = data_dir.join("store");
+    let cfg = rk_wal::LinuxStoreConfig {
+        dir: store_dir.join("wal"),
+        geometry: rk_wal::Geometry {
+            segment_len: tuning.segment_bytes,
+            slots: tuning.slots,
+        },
+        ..super::wal()
+    };
+    rk_raft_store::RaftStore::open_linux(
+        cfg,
+        store_dir.join("checkpoints"),
+        rk_raft_store::RaftConfig::default(),
+    )
+    .unwrap()
+    .0
+}
+
+/// Saves the stopped server and exports it (`-o json`).
+fn rbac_export(root: &Path, data_dir: &Path, tag: &str) -> (super::Out, PathBuf) {
+    let rksnap = save(root, data_dir);
+    let out = root.join(format!("{tag}.db"));
+    let o = cli(&[
+        "migrate",
+        "export-snapshot",
+        "--fence-rev",
+        "1",
+        s(&rksnap),
+        "--out",
+        s(&out),
+        "--target-provider",
+        "identity",
+        "-o",
+        "json",
+    ]);
+    (o, out)
+}
+
+/// ROLLBACK-RBAC-RESIDUE: the rollback export of an imported, served
+/// cluster holds exactly the import baseline's RBAC (byte-for-byte as
+/// decoded) plus the user's window objects, and the baseline's trust
+/// ConfigMap: RustKube's own grants are left out, and what its bootstrap
+/// rewrote goes back as imported. Before the fix every RustKube grant and
+/// rewrite went back to K3s, which never removes them.
+#[test]
+fn rollback_export_returns_rbac_to_the_import_baseline_plus_user_objects() {
+    super::in_own_process(
+        "export_live::rollback_export_returns_rbac_to_the_import_baseline_plus_user_objects_alone",
+    );
+}
+
+#[test]
+#[ignore = "run in its own process by rollback_export_returns_rbac_to_the_import_baseline_plus_user_objects"]
+fn rollback_export_returns_rbac_to_the_import_baseline_plus_user_objects_alone() {
+    let (root, data_dir, baseline) = rbac_residue_fixture("export-live-rbac-residue");
+    let (ok, out) = rbac_export(&root, &data_dir, "rollback");
+    assert_eq!(ok.code, 0, "{ok:?}");
+    let got = exported_rbac(&out);
+    let mut want: std::collections::BTreeMap<String, String> = baseline
+        .iter()
+        .map(|(k, v)| {
+            let shown = if k.starts_with(CRB) {
+                norm::<ClusterRoleBinding>(v)
+            } else if k == AUTH_CM {
+                norm::<ConfigMap>(v)
+            } else {
+                norm::<ClusterRole>(v)
+            };
+            (k.clone(), shown)
+        })
+        .collect();
+    let user_keys = [
+        format!("{CR}window-user-role"),
+        format!("{CR}system:window-user-lookalike"),
+        format!("{RB}default/window-user-rb"),
+    ];
+    for k in &user_keys {
+        let v = got
+            .get(k)
+            .unwrap_or_else(|| panic!("user object {k} is exported: {:?}", got.keys()));
+        want.insert(k.clone(), v.clone());
+    }
+    let extra: Vec<&String> = got.keys().filter(|k| !want.contains_key(*k)).collect();
+    let missing: Vec<&String> = want.keys().filter(|k| !got.contains_key(*k)).collect();
+    assert!(
+        extra.is_empty() && missing.is_empty(),
+        "exported RBAC must be the baseline plus the user's objects: \
+         {} extra {extra:?}, missing {missing:?}",
+        extra.len()
+    );
+    for (k, v) in &want {
+        assert_eq!(&got[k], v, "{k} differs from the import baseline");
+    }
+}
+
+/// ROLLBACK-RBAC-RESIDUE: a user edit during the window to a built-in role
+/// RustKube's bootstrap also rewrites (a rule RustKube's default does not
+/// hold) is refused with exit 6, naming the object, the field and the way
+/// out; nothing is written. Before the fix the edit went to K3s silently.
+#[test]
+fn rollback_export_refuses_a_user_edit_to_a_built_in_role() {
+    super::in_own_process(
+        "export_live::rollback_export_refuses_a_user_edit_to_a_built_in_role_alone",
+    );
+}
+
+#[test]
+#[ignore = "run in its own process by rollback_export_refuses_a_user_edit_to_a_built_in_role"]
+fn rollback_export_refuses_a_user_edit_to_a_built_in_role_alone() {
+    let (root, data_dir, _) = rbac_residue_fixture("export-live-rbac-edit");
+    // A user edit to a built-in role during the window: refused, naming it.
+    let st = open_served_store(&data_dir);
+    let key = format!("{CR}system:node");
+    let live = st
+        .mvcc()
+        .snapshot()
+        .iter_prefix(key.as_bytes())
+        .find(|e| e.key[..] == *key.as_bytes())
+        .map(|e| e.value.to_vec())
+        .unwrap();
+    let mut edited = ClusterRole::decode_from_storage(&live, &storage_opts()).unwrap();
+    let mut user_rule = edited
+        .rules
+        .as_ref()
+        .and_then(|r| r.first())
+        .cloned()
+        .unwrap();
+    user_rule.resources = vec!["window-user-granted".to_owned()];
+    edited.rules.get_or_insert_with(Vec::new).push(user_rule);
+    super::export_snapshot::put(&st, &key, pb(edited));
+    st.shutdown();
+    let (refused, out) = rbac_export(&root, &data_dir, "edited");
+    assert_eq!(refused.code, 6, "{refused:?}");
+    for want in [
+        "ClusterRole/system:node",
+        "`rules`",
+        "Revert the edit or delete the object",
+    ] {
+        assert!(refused.stdout.contains(want), "{want}: {}", refused.stdout);
+    }
+    assert!(!out.exists(), "nothing written");
 }
