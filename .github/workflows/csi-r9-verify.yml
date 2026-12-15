@@ -1,0 +1,152 @@
+# F-321 r10 verify (branch-only, never lands): every slice alone (fmt, xtask
+# ci-fast, clippy -D warnings, CSI tests), the head (full suites, agent, BACKOFF
+# rates), the r10 tests on the negative control (r9 + tests) and the
+# R9-EVIDENCE control (a skipped repair pass must fail the clocked proofs).
+name: F-321 r10e verify (9f336568d)
+on:
+  push:
+    branches: ["t3/rc17-csi-r10e-ghverify-do-not-land"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  every-commit:
+    # Each commit of the stack alone, incrementally: fmt, xtask ci-fast and
+    # clippy -D warnings over all targets of the three crates it can affect.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chunk: "1"
+            revs: "f3b0d44818db 782a4365055a dbe93fff58e7 c456d2536749 256ee8c35444 66a6cb0b2c34 0b07a1eacd3d 7c3c3cc83aa0 6955c37ba859 e7f132ef5d53"
+          - chunk: "2"
+            revs: "8ebf3e727209 4fee0e94ccaf 87e6093a7163 6fa31a83e493 1ba0064f7b31 959fe5fd1dc0 2920a854113a 50f585f672d7 a2619f9d70a6 b79e950be944"
+          - chunk: "3"
+            revs: "a1b1091afa37 fa3154970dec c6c4079735ad 24e162c10611 71b12b706257 7d0e5472a687 ac420996e595 efded36a8ecf af4ada870b30"
+          - chunk: "4"
+            revs: "8a1634de1137 4f0e3182c3ed db86c03524fc 994c733752de 3282fc81bde4 0b8cef36a704 b6e5d2e2fbe6 615cccf67dd2"
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: csi-r6-slices
+      - name: Every commit
+        run: |
+          : > status.txt
+          for rev in ${{ matrix.revs }}; do
+            git checkout -q "$rev"
+            echo "== $(git log --oneline -1)"
+            cargo fmt --all -- --check > /dev/null 2>&1 || echo "$rev fmt FAILED" >> status.txt
+            cargo --locked xtask ci-fast --ledger conformance/ledger.toml > xtask.txt 2>&1 || { echo "$rev xtask FAILED" >> status.txt; tail -n 20 xtask.txt; }
+            cargo clippy --locked --no-deps -p rk-csi-node -p rustkube-server-single -p rustkube --all-targets -- -D warnings > clippy.txt 2>&1 || { echo "$rev clippy FAILED" >> status.txt; sed 's/\x1b\[[0-9;]*m//g' clippy.txt | grep -E '^(error|warning)' -A8 | head -n 60; }
+          done
+          cat status.txt
+          test ! -s status.txt
+  slice:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: s3-head
+            rev: "615cccf67"
+          - leg: negctl
+            rev: "a90cefbff"
+          - leg: evctl
+            rev: "b57d00dd6"
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out the leg
+        run: git checkout -q "${{ matrix.rev }}" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: csi-r6-slices
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Checks
+        run: |
+          set -o pipefail
+          : > status.txt
+          if [ "${{ matrix.leg }}" = evctl ]; then
+            cargo nextest run --locked -p rustkube-server-single --retries 0 --no-fail-fast --success-output final -E 'test(/r5_3_a_|r5_5_a_|r6_5_a_|r8_4_a_|r9_2_b_/)' > nextest.txt 2>&1 || true
+            grep -B2 -A12 'panicked' nextest.txt | head -n 80 || true
+            grep -E '^\s+(PASS|FAIL|TIMEOUT|SIGSEGV)|Summary|error(\[|:)' nextest.txt | tail -n 20
+            exit 0
+          fi
+          if [ "${{ matrix.leg }}" = negctl ]; then
+            cargo nextest run --locked -p rustkube-server-single --retries 0 --no-fail-fast --success-output final -E 'test(/csi_node_sync::/)' > nextest.txt 2>&1 || true
+            cargo nextest run --locked -p rk-csi-node --retries 0 --no-fail-fast > nextest-csi-node.txt 2>&1 || true
+            grep -B2 -A12 'panicked' nextest-csi-node.txt | head -n 80 || true
+            grep -B2 -A12 'panicked' nextest.txt | head -n 60 || true
+            grep -E 'Summary|^\s+(PASS|FAIL)' nextest-csi-node.txt | tail -n 5
+            grep -E '^\s+(PASS|FAIL|TIMEOUT|SIGSEGV)|Summary|error(\[|:)' nextest.txt | tail -n 80
+            exit 0
+          fi
+          cargo fmt --all -- --check > fmt.txt 2>&1 || echo "fmt FAILED" >> status.txt
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml > xtask.txt 2>&1 || echo "xtask ci-fast FAILED" >> status.txt
+          cargo clippy --locked -p rustkube-server-single --no-deps --all-targets -- -D warnings > clippy.txt 2>&1 || echo "clippy FAILED" >> status.txt
+          case "${{ matrix.leg }}" in
+            s1-registration)
+              cargo clippy --locked -p rk-csi-node --no-deps --all-targets -- -D warnings > clippy-csi-node.txt 2>&1 || echo "rk-csi-node clippy FAILED" >> status.txt
+              cargo nextest run --locked -p rk-csi-node --retries 0 --no-fail-fast > nextest-csi-node.txt 2>&1 || echo "rk-csi-node nextest FAILED" >> status.txt ;;
+            s3-head)
+              cargo clippy --locked -p rk-csi-node --no-deps --all-targets -- -D warnings > clippy-csi-node.txt 2>&1 || echo "rk-csi-node clippy FAILED" >> status.txt
+              cargo nextest run --locked -p rk-csi-node --retries 0 --no-fail-fast > nextest-csi-node.txt 2>&1 || echo "rk-csi-node nextest FAILED" >> status.txt
+              grep -E 'Summary|^\s+FAIL' nextest-csi-node.txt | tail -n 20 || true
+              cargo nextest run --locked -p rustkube --retries 0 --no-fail-fast -E 'test(/agent::tests::.*(csi|volume|local_path).*/)' > nextest-agent.txt 2>&1 || echo "rustkube agent test FAILED" >> status.txt
+              sed 's/\x1b\[[0-9;]*m//g' nextest-agent.txt | grep -E 'Summary|^\s+(PASS|FAIL)|^error' | tail -n 12 || true
+              cargo nextest run --locked -p rustkube-server-single --retries 0 --success-output final -E 'test(/backoff_conflicts_are_throttled|r9_backoff_/)' > nextest-backoff.txt 2>&1 || echo "backoff nextest FAILED" >> status.txt
+              grep -h 'F-321-R6-BACKOFF\|F-321-R9-BACKOFF' nextest-backoff.txt || true ;;
+          esac
+          if [ "${{ matrix.leg }}" = s3-head ]; then filter='all()'; else filter='test(/csi/)'; fi
+          cargo nextest run --locked -p rustkube-server-single --retries 0 --no-fail-fast -E "$filter" > nextest.txt 2>&1 || echo "nextest FAILED" >> status.txt
+          tail -n 30 fmt.txt; tail -n 30 xtask.txt; sed 's/\x1b\[[0-9;]*m//g' clippy.txt | grep -E '^(error|warning)' -A8 | head -n 80
+          grep -E '^\s+(PASS|FAIL|SIGSEGV|TIMEOUT)|Summary' nextest.txt | grep -v '^\s*PASS' | tail -n 60
+          grep -cE '^\s+PASS' nextest.txt || true
+          cat status.txt
+          test ! -s status.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: slice-${{ matrix.leg }}
+          path: |
+            status.txt
+            fmt.txt
+            xtask.txt
+            clippy.txt
+            clippy-csi-node.txt
+            nextest.txt
+            nextest-csi-node.txt
+            nextest-agent.txt
+            nextest-backoff.txt
+          if-no-files-found: ignore
