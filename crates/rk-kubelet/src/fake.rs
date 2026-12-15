@@ -660,6 +660,11 @@ impl FakeApiServer {
             .push_back((verb, resource.to_owned(), error));
     }
 
+    /// Drops every injected fault not taken yet ([`Self::inject_fault`]).
+    pub fn clear_faults(&self) {
+        lock(&self.inner.state).faults.clear();
+    }
+
     /// Delays every `GET` of `resource` by `d` (tokio time; the call is
     /// logged and faults are taken when it arrives, the object is read when
     /// the delay elapsed). `Duration::ZERO` removes the delay.
