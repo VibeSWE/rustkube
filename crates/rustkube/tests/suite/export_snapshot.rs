@@ -35,7 +35,7 @@ use rustkube::migrate::bolt;
 use rustkube_server_single::store::{KmsConfig, build_encryption_config};
 use serde_json::Value;
 
-use super::{SAVE_FLAGS, cli, open, s, test_dir, wal};
+use super::{Gated, SAVE_FLAGS, cli, open, s, test_dir, wal};
 
 fn pb<K: ApiKind>(mut obj: K) -> Vec<u8> {
     obj.stamp_type_meta();
@@ -1028,7 +1028,7 @@ pub(super) fn independent_cbc_decrypt(
     match std::process::Command::new("openssl")
         .args(["enc", "-d", &alg, "-K", &hex(key), "-iv", &hex(iv), "-in"])
         .arg(&ct_path)
-        .output()
+        .gated_output()
     {
         Ok(o) => {
             assert!(
@@ -1511,7 +1511,7 @@ fn bin(args: &[&str], fault: Option<&str>) -> super::Out {
     if let Some(f) = fault {
         cmd.env(rustkube::migrate::export_manifest::PUBLISH_FAULT_ENV, f);
     }
-    let o = cmd.output().unwrap();
+    let o = cmd.gated_output().unwrap();
     super::Out {
         code: u8::try_from(o.status.code().unwrap()).unwrap(),
         stdout: String::from_utf8(o.stdout).unwrap(),
@@ -1794,7 +1794,7 @@ fn cli_export_publication_is_locked_prepared_and_recoverable() {
                 .env_remove(rustkube::migrate::export_manifest::PUBLISH_FAULT_ENV)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .spawn()
+                .gated_spawn()
                 .unwrap()
         };
         let (mut a, mut b) = (run(&identity), run(&secretbox));
