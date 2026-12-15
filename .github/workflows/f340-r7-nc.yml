@@ -1,0 +1,42 @@
+# DO NOT LAND: F-340 r7 negative control (r6 head 4bb4507f2 + r7 tests).
+name: F-340 r7 NC
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-r7-nc*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: r7 tests on r6
+        run: |
+          rc=0
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet \
+            -E 'test(/f340_r6_3_retained_/)' > nc.log 2>&1 || rc=$?
+          grep -E "^\s+(PASS|FAIL|TIMEOUT|SKIP) |Summary|error(\[|:)" nc.log | head -80
+          grep -E -B1 -A5 "panicked at" nc.log | cut -c1-2000 | head -140
+          test "$rc" -ne 0
+          grep -F 'retained attempt replayed, ambiguous=true' nc.log
+          grep -F 'retained attempt replayed, ambiguous=false' nc.log
+          grep -E "2 tests run: 0 passed, 2 failed" nc.log
