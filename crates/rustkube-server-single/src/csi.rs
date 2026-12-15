@@ -863,10 +863,13 @@ async fn reconcile_departed(manager: &VolumeManager<Backend>, gate: &Gate) -> bo
     true
 }
 
-/// The background recovery task (started with an API client): recovers
-/// right away (no publish or teardown needs to come first), retries a
-/// failed pass with back-off, and reconciles departed stage consumers
-/// against the node's pods on every pass, level-triggered: also whenever
+/// The background recovery task (every host, rc17 audit2
+/// F-325-R10-RECOVERY): recovers right away (no publish or teardown needs
+/// to come first; until it completed `volumesInUse` keeps its stored list,
+/// [`VolumeManager::reconstruction_synced`]), retries a failed or
+/// incomplete pass with back-off, and with an API client reconciles
+/// departed stage consumers against the node's pods on every pass,
+/// level-triggered: also whenever
 /// the volume manager signals that an ownerless reconstructed stage lost
 /// its last desire (rc17 audit2 RC16FC-05-D-reconcile). The list runs
 /// without the recovery lock (RC16FC-05-rate); the reservations keep
@@ -1068,13 +1071,16 @@ impl NodeCsi {
             .map_err(|e| format!("start the CSI volume manager: {e}"))?,
         );
         let recovery = Arc::new(tokio::sync::Mutex::new(Recovery::default()));
-        let recovery_task = gate.resolver().is_some().then(|| {
-            AbortOnDrop(runtime.spawn(Box::pin(run_recovery(
-                Arc::downgrade(&manager),
-                Arc::clone(&gate),
-                Arc::clone(&recovery),
-            ))))
-        });
+        // rc17 audit2 F-325-R10-RECOVERY: every host recovers at start (a
+        // joined worker or an external-only node included, with or without
+        // an API client), before it reports volumes in use or tears a pod
+        // down: a restart never forgets a live external stage or
+        // publication.
+        let recovery_task = Some(AbortOnDrop(runtime.spawn(Box::pin(run_recovery(
+            Arc::downgrade(&manager),
+            Arc::clone(&gate),
+            Arc::clone(&recovery),
+        )))));
         let watcher = {
             let _entered = runtime.enter();
             let w = PluginWatcher::new(PluginWatcherConfig::new(plugins_dir), registry.clone());
@@ -1277,7 +1283,23 @@ impl NodeCsi {
             self.gate.sync_reservations(&held);
         }
         remove_empty_pod_dirs(&pod_dir);
-        Ok(())
+        // rc17 audit2 F-325-R10-RECOVERY: whatever the sweep could not
+        // remove (a journal the volume manager did not tear down, a mount
+        // beneath it, an unreadable entry) holds the teardown.
+        match std::fs::symlink_metadata(&pod_dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err(vol_err(
+                "CSI teardown",
+                format!(
+                    "{} is held: CSI volume state is left there",
+                    pod_dir.display()
+                ),
+            )),
+            Err(e) => Err(vol_err(
+                "CSI teardown",
+                format!("{}: {e}", pod_dir.display()),
+            )),
+        }
     }
 }
 
@@ -1292,9 +1314,14 @@ fn reverify_keys(volumes: &[(&str, &CsiVolume)]) -> Vec<(String, String, String)
         .collect()
 }
 
-/// Removes `<pod>/volumes/<plugin>/<name>/{mount,vol_data.json}` and the
-/// emptied parents, never recursively (a still-mounted target keeps its
-/// directory and every parent).
+/// Removes the emptied `<pod>/volumes/<plugin>/<name>/mount` directories
+/// and their emptied parents, never recursively (a still-mounted target
+/// keeps its directory and every parent). A journal (`vol_data.json`) is
+/// never removed here (rc17 audit2 F-325-R10-RECOVERY: only the volume
+/// manager's teardown, after its unpublish, removes one; an external
+/// driver's journal is never unlinked over its mount); a leftover temp
+/// journal goes only once the mount directory is gone and no journal is
+/// left.
 fn remove_empty_pod_dirs(pod_dir: &Path) {
     let volumes = pod_dir.join("volumes");
     if let Ok(plugins) = std::fs::read_dir(&volumes) {
@@ -1302,13 +1329,13 @@ fn remove_empty_pod_dirs(pod_dir: &Path) {
             if let Ok(vols) = std::fs::read_dir(plugin.path()) {
                 for v in vols.flatten() {
                     let v = v.path();
-                    for file in [
-                        rk_volume_manager::VOL_DATA_FILE,
-                        rk_volume_manager::VOL_DATA_TMP_FILE,
-                    ] {
-                        std::fs::remove_file(v.join(file)).ok();
+                    let mount = v.join(rk_volume_manager::CSI_MOUNT_DIR);
+                    std::fs::remove_dir(&mount).ok();
+                    let journal = v.join(rk_volume_manager::VOL_DATA_FILE);
+                    let gone = |p: &Path| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound);
+                    if gone(&mount) && gone(&journal) {
+                        std::fs::remove_file(v.join(rk_volume_manager::VOL_DATA_TMP_FILE)).ok();
                     }
-                    std::fs::remove_dir(v.join(rk_volume_manager::CSI_MOUNT_DIR)).ok();
                     std::fs::remove_dir(&v).ok();
                 }
             }
@@ -2244,6 +2271,17 @@ mod tests {
         csi3.shutdown();
     }
 
+    /// Polls `cond` every 25 ms for up to 10 s; its last answer.
+    async fn poll_until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..400 {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        cond()
+    }
+
     /// Every file under `dir` (recursively).
     fn walk(dir: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
@@ -2366,6 +2404,136 @@ mod tests {
                 .is_none(),
             "a stopped watcher registers nothing"
         );
+    }
+
+    /// [F-325-R10-RECOVERY] rc17 audit2 F-321 r10: an external driver's
+    /// stage and publication survive a restart of the node CSI stack with no
+    /// teardown (a joined worker or an external-only node restarting while
+    /// its pod was deleted), and no new setup follows. The fresh host
+    /// recovers them from the journals and the mount table before anything
+    /// else: `volumesInUse` lists the volume once the pass completed; the
+    /// pod's teardown sends `NodeUnpublishVolume` (the driver keeps serving
+    /// across the restart) before its journal goes; the stage stays staged
+    /// and in use until a synced pass releases it (population), then
+    /// `NodeUnstageVolume` runs and the volume leaves `volumesInUse`. (The
+    /// mock driver's targets are mirrored mounts: unprivileged runners cannot
+    /// bind mount.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn f325_a_restarted_host_recovers_external_volumes_before_teardown_or_reporting() {
+        use rk_csi_node::csi::{NODE_PUBLISH_VOLUME, NODE_UNPUBLISH_VOLUME, NODE_UNSTAGE_VOLUME};
+        use rk_csi_node::mock::{MockCsiDriver, MockRegistrar, MountEvent};
+        const EXT: &str = "ext-rec.csi.example.com";
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let mirror = rk_csi_node::mock::MountMirror::new();
+        let (host, csi) = node_csi_host_mirrored(&data, &kubelet, "node-a", &mirror);
+        let ext_dir = tmp.path().join("plugins").join(EXT);
+        std::fs::create_dir_all(&ext_dir).expect("plugin dir");
+        let endpoint = ext_dir.join("csi.sock");
+        let driver = MockCsiDriver::new(real_targets(EXT));
+        let mirrored = mirror.clone();
+        driver.set_mount_hook(move |ev| {
+            mirrored.apply(ev);
+            match ev {
+                MountEvent::Published { path, .. } => {
+                    std::fs::create_dir_all(path).expect("create target");
+                }
+                MountEvent::Unpublished { path, .. } => {
+                    drop(std::fs::remove_dir(path));
+                }
+                MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
+            }
+        });
+        let _csi_srv = driver.serve(&endpoint).expect("serve CSI");
+        let registrar = MockRegistrar::csi(EXT, &endpoint);
+        let _reg_srv = registrar
+            .serve(&plugins_registry_dir(&kubelet).join(format!("{EXT}-reg.sock")))
+            .expect("serve registration");
+        assert!(
+            csi.plugin_registry()
+                .wait_for_driver(EXT, Duration::from_secs(20))
+                .await
+                .is_some()
+        );
+        let plan = vec![VolumePlan {
+            name: "ctx".to_owned(),
+            kind: VolumeKind::Csi(Box::new(CsiVolume {
+                pv_name: "pv-ctx".to_owned(),
+                driver: EXT.to_owned(),
+                volume_handle: "ctx-vol-1".to_owned(),
+                access_modes: vec!["ReadWriteOnce".to_owned()],
+                ..CsiVolume::default()
+            })),
+        }];
+        let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
+        let m = Arc::clone(&mgr);
+        blocking(move || m.setup("uid-ctx", &plan))
+            .await
+            .expect("setup through the external driver");
+        assert_eq!(driver.published().len(), 1);
+        assert_eq!(driver.staged().len(), 1);
+        let journals = |root: &Path| -> Vec<PathBuf> {
+            walk(&root.join("pods/uid-ctx"))
+                .into_iter()
+                .filter(|f| f.ends_with("vol_data.json"))
+                .collect()
+        };
+        assert_eq!(journals(csi.root()).len(), 1);
+        // Stop without any teardown; the pod is deleted meanwhile and no
+        // new setup comes.
+        csi.shutdown();
+        drop((mgr, csi));
+
+        let (host2, csi2) = node_csi_host_mirrored(&data, &kubelet, "node-a", &mirror);
+        let unique = format!("kubernetes.io/csi/{EXT}^ctx-vol-1");
+        let h = Arc::clone(&csi2);
+        let reported = || h.volumes_in_use_synced().is_ok() && h.volumes_in_use().contains(&unique);
+        assert!(
+            poll_until(reported).await,
+            "the recovered volume is reported in use: {:?}",
+            h.volumes_in_use()
+        );
+        assert!(
+            csi2.plugin_registry()
+                .wait_for_driver(EXT, Duration::from_secs(20))
+                .await
+                .is_some()
+        );
+        let mgr2 = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host2));
+        let m = Arc::clone(&mgr2);
+        blocking(move || m.teardown("uid-ctx"))
+            .await
+            .expect("teardown of the recovered publication");
+        assert_eq!(driver.call_count(NODE_PUBLISH_VOLUME), 1, "no second setup");
+        assert_eq!(
+            driver.call_count(NODE_UNPUBLISH_VOLUME),
+            1,
+            "NodeUnpublishVolume ran"
+        );
+        assert!(driver.published().is_empty());
+        assert!(
+            journals(csi2.root()).is_empty(),
+            "the pod journal went after the unpublish"
+        );
+        assert_eq!(
+            driver.call_count(NODE_UNSTAGE_VOLUME),
+            0,
+            "unstaged before a synced pass"
+        );
+        assert!(
+            csi2.volumes_in_use().contains(&unique),
+            "the stage left volumesInUse"
+        );
+        // A synced pass (the pod is gone) releases the stage.
+        let none = BTreeSet::new();
+        assert!(!csi2.manager.confirm_unowned_stages(&none).is_empty());
+        assert_eq!(csi2.manager.complete_population(&none), Ok(true));
+        poll_until(|| driver.staged().is_empty() && !csi2.volumes_in_use().contains(&unique)).await;
+        assert_eq!(driver.call_count(NODE_UNSTAGE_VOLUME), 1);
+        assert!(driver.staged().is_empty());
+        assert!(!csi2.volumes_in_use().contains(&unique));
+        csi2.shutdown();
     }
 
     #[test]
