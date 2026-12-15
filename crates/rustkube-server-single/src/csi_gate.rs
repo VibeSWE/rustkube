@@ -1131,6 +1131,64 @@ impl<B: VolumeBackend> VolumeBackend for GatedBackend<B> {
 mod tests {
     use super::*;
 
+    // RC16FC-05-R10-02. Freeze the two API observations independently
+    // so the attach controller cannot repair the fixture between GETs.
+    async fn attachment_check(attached_on_node: bool, deleting: bool) -> Result<(), Status> {
+        use rk_client_api::{CreateOptions, mock::MockClient};
+        use rk_kubelet::api::Typed;
+        let api = MockClient::new();
+        let resolver = ApiResolver::new(api.clone(), "node").unwrap();
+        let opts = CreateOptions::default();
+        let mut va = rk_api_storage::VolumeAttachment::default();
+        va.metadata.name = rk_volume_binding::volume_attachment_name("h", "test.csi", "node");
+        if deleting {
+            va.metadata.deletion_timestamp = Some(rk_api_meta::Time::from_unix_seconds(1234));
+            va.metadata.finalizers.push("test.csi/held".to_owned());
+        }
+        va.spec.attacher = "test.csi".into();
+        va.spec.node_name = "node".into();
+        va.spec.source.persistent_volume_name = Some("pv".into());
+        va.status.attached = true;
+        api.enqueue_create_name(va.metadata.name.clone()).unwrap();
+        api.create_typed(&resolver.ctx, &Typed(va), &opts)
+            .await
+            .unwrap();
+        let mut node = v1::Node::default();
+        node.metadata.name = "node".into();
+        if attached_on_node {
+            node.status.volumes_attached.push(v1::AttachedVolume {
+                name: "kubernetes.io/csi/test.csi^h".to_owned(),
+                device_path: String::new(),
+            });
+        }
+        api.enqueue_create_name("node").unwrap();
+        api.create_typed(&resolver.ctx, &Typed(node), &opts)
+            .await
+            .unwrap();
+        resolver
+            .attachment("test.csi", "h", "pv", GateOp::Stage)
+            .await
+            .map(drop)
+    }
+
+    #[tokio::test]
+    async fn r12_02_stage_waits_for_node_attachment() {
+        assert!(
+            attachment_check(false, false).await.is_err(),
+            "stage admitted without Node attachment"
+        );
+        attachment_check(true, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn r12_02_stage_refuses_deleting_attachment() {
+        assert!(
+            attachment_check(true, true).await.is_err(),
+            "stage admitted deleting attachment"
+        );
+        attachment_check(true, false).await.unwrap();
+    }
+
     fn entry() -> GateEntry {
         GateEntry {
             pv_name: "pv-a".into(),
