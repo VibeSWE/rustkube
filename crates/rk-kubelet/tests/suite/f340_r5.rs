@@ -151,18 +151,31 @@ async fn f340_r4_1_an_rc16_directory_never_reruns() {
 }
 
 /// F340-R4-1: a checkpoint directory on `tmpfs` that is absent after the
-/// reboot is no wipe: nothing completed runs again.
+/// reboot is no wipe: nothing completed runs again. F340-R5-8: `/dev/shm`
+/// is verified to be `tmpfs` independently of the kubelet's own probe
+/// (required on CI; skipped elsewhere only when it is not).
 #[tokio::test(start_paused = true)]
 async fn f340_r4_1_a_tmpfs_directory_never_reruns() {
-    let Ok(shm) = tempfile::tempdir_in("/dev/shm") else {
-        eprintln!("skipped: no /dev/shm");
-        return;
-    };
-    let b = open(&shm.path().join("b"));
-    if b.origin() != Origin::Volatile {
+    let tmpfs = rk_mount::rustix::fs::statfs(Path::new("/dev/shm")).is_ok_and(|s| {
+        #[allow(clippy::unnecessary_cast)]
+        let t = s.f_type as i64;
+        t == 0x0102_1994
+    });
+    if !tmpfs {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "/dev/shm is not tmpfs on CI"
+        );
         eprintln!("skipped: /dev/shm is not tmpfs here");
         return;
     }
+    let shm = tempfile::tempdir_in("/dev/shm").expect("shm dir");
+    let b = open(&shm.path().join("b"));
+    assert_eq!(
+        b.origin(),
+        Origin::Volatile,
+        "the kubelet's probe disagrees"
+    );
     let mut h = on_dir(&shm.path().join("a")).await;
     partly_done_never_pod(&h).await;
     reboot(&mut h, Some(b)).await;
