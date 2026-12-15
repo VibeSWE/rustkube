@@ -555,11 +555,17 @@ impl ClusterPki {
             }
         }
         if !missing.is_empty() {
+            let front_proxy_hint = if missing.iter().any(|m| m.starts_with(FRONT_PROXY_DIR)) {
+                " (every voter shares one front-proxy CA: copy front-proxy/ from the ha-pki \
+                 output into this voter's --pki-dir)"
+            } else {
+                ""
+            };
             return Err(err_pki(format!(
                 "HA control-plane voters require the provisioned shared cluster PKI in {} \
                  (mint it once with `rustkube-server-single ha-pki --out <DIR>` and pass the \
                  same directory to every voter via --pki-dir); refusing to generate an \
-                 independent cluster CA / sa.key; missing: {}",
+                 independent cluster CA / sa.key / front-proxy CA; missing: {}{front_proxy_hint}",
                 dir.display(),
                 missing.join(", ")
             )));
@@ -572,6 +578,8 @@ impl ClusterPki {
         validate_public_file(&dir.join("apiserver.crt"))?;
         validate_secret_file(&dir.join("apiserver.key"))?;
         validate_secret_file(&dir.join("sa.key"))?;
+        validate_public_file(&dir.join(FRONT_PROXY_DIR).join("ca.crt"))?;
+        validate_secret_file(&dir.join(FRONT_PROXY_DIR).join("ca.key"))?;
         let clock = SystemClock;
         // Both `ca.crt` and `ca.key` exist (checked above), so this only loads.
         let ca = ClusterCa::load_or_bootstrap(&dir, &CaBootstrapConfig::default(), &clock)
@@ -589,6 +597,9 @@ impl ClusterPki {
         let (webhook_client_cert_der, webhook_client_key_pkcs8_der) =
             load_or_issue_webhook_client(&dir, &ca, clock)?;
         let sa_signing_key = load_existing_sa_key(&dir)?;
+        // The shared front-proxy CA exists (checked above), so this only
+        // loads it, and reuses this voter's client certificate or signs a
+        // new one with it.
         let front_proxy = load_or_bootstrap_front_proxy(&dir, clock)?;
         Ok(Self {
             ca,
@@ -918,7 +929,20 @@ impl ClusterPki {
 
 /// Shared cluster identity files an HA voter requires in `--pki-dir` (written
 /// by `ha-pki`); a voter never generates any of them.
-pub const HA_REQUIRED_PKI_FILES: [&str; 7] = [
+///
+/// MIGRATE-METRICS-APISERVICE: the front-proxy CA (`front-proxy/ca.{crt,key}`)
+/// is part of it. Every voter publishes its front-proxy CA as
+/// `requestheader-client-ca-file` in `kube-system/extension-apiserver-authentication`
+/// and presents a `front-proxy-client` certificate signed by it to extension
+/// API servers. The published value is the union of every voter's CA
+/// (`rk_apiserver::aggregation::union_authentication_data`, upstream
+/// `ClusterAuthenticationTrustController`), so voters briefly on different
+/// CAs (a rolling CA move) all stay trusted; one shared CA keeps that union
+/// a single, stable CA that an extension can pin. A voter
+/// signs its own `front-proxy-client.{crt,key}` with the shared CA when it has
+/// none that verifies against it (a joining voter, or one whose client
+/// certificate came from another CA).
+pub const HA_REQUIRED_PKI_FILES: [&str; 9] = [
     "ca.crt",
     "ca.key",
     "apiserver.crt",
@@ -926,6 +950,8 @@ pub const HA_REQUIRED_PKI_FILES: [&str; 7] = [
     "admin.crt",
     "admin.key",
     "sa.key",
+    "front-proxy/ca.crt",
+    "front-proxy/ca.key",
 ];
 
 /// `true` iff `a` and `b` both exist and resolve to the same directory inode
@@ -1134,9 +1160,11 @@ fn verify_ecdsa_key_matches_cert(key_der: &[u8], subject_public_key: &[u8]) -> b
 }
 
 /// Mints shared cluster PKI material (`ca.{crt,key}`, `admin.{crt,key}`,
-/// `sa.key`, and `apiserver.{crt,key}` with default SANs plus `extra_sans`) into
-/// `dir` for multi-voter HA control planes (`ha-pki`). Refuses to overwrite an
-/// existing `ca.crt`.
+/// `sa.key`, `apiserver.{crt,key}` with default SANs plus `extra_sans`, and the
+/// front-proxy CA `front-proxy/ca.{crt,key}` with a `front-proxy-client`
+/// certificate) into `dir` for multi-voter HA control planes (`ha-pki`); every
+/// file of [`HA_REQUIRED_PKI_FILES`] is distributed to every voter. Refuses to
+/// overwrite an existing `ca.crt`.
 pub(crate) fn write_shared_cluster_pki(
     dir: &Path,
     extra_sans: &[String],
@@ -1837,6 +1865,132 @@ mod tests {
         let err = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap_err();
         assert!(err.to_string().contains("ca.key"), "{err}");
         assert_eq!(fs::read(pki_dir.join("ca.crt")).unwrap(), ca_before);
+    }
+
+    /// Copies exactly the [`HA_REQUIRED_PKI_FILES`] of `src` (an `ha-pki`
+    /// output) into a fresh `dst`, keeping modes: one voter host's copy.
+    fn copy_required_ha_pki(src: &Path, dst: &Path) {
+        for name in HA_REQUIRED_PKI_FILES {
+            let to = dst.join(name);
+            ensure_private_dir(to.parent().unwrap()).unwrap();
+            fs::copy(src.join(name), &to).unwrap();
+        }
+    }
+
+    /// The `front-proxy-client` identity `pki` presents, verified against
+    /// the PEM CA `ca_pem` (an extension server trusting it).
+    fn front_proxy_identity(pki: &ClusterPki, ca_pem: &str) -> Result<String, String> {
+        let authn = X509Authenticator::new(CaBundle::from_pem(ca_pem).map_err(|e| e.to_string())?);
+        let chain = &pki.front_proxy.client_chain_der;
+        let (leaf, rest) = chain.split_first().ok_or("empty chain")?;
+        let rest: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
+        authn
+            .authenticate_der(leaf, &rest, &SystemClock)
+            .map(|id| id.username)
+            .map_err(|e| e.to_string())
+    }
+
+    /// MIGRATE-METRICS-APISERVICE: voters on separate hosts, each given a
+    /// copy of the required `ha-pki` files, publish ONE front-proxy CA, and
+    /// every voter's own client certificate verifies against it. A copy
+    /// without the front-proxy CA fails closed; no voter mints its own.
+    #[test]
+    fn ha_voters_with_per_host_pki_copies_share_one_front_proxy_ca() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let minted = tmp.path().join("ha-pki-out");
+        write_shared_cluster_pki(&minted, &[]).unwrap();
+        let mut pkis = Vec::new();
+        for id in 1..=3 {
+            let pki_dir = tmp.path().join(format!("host-{id}/pki"));
+            copy_required_ha_pki(&minted, &pki_dir);
+            let mut cfg = ServerConfig::for_tests(tmp.path().join(format!("host-{id}/data")));
+            cfg.pki_dir = Some(pki_dir.clone());
+            let pki = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap();
+            // A voter's own client certificate (none was copied).
+            assert!(pki_dir.join("front-proxy-client.crt").is_file());
+            pkis.push(pki);
+        }
+        let published = pkis[0].front_proxy_ca_pem().to_owned();
+        for (i, pki) in pkis.iter().enumerate() {
+            assert_eq!(
+                pki.front_proxy_ca_pem(),
+                published,
+                "voter {} publishes another requestheader-client-ca-file",
+                i + 1
+            );
+            assert_eq!(
+                pki.aggregation_config().requestheader_client_ca_pem,
+                published
+            );
+            assert_eq!(
+                front_proxy_identity(pki, &published).as_deref(),
+                Ok(FRONT_PROXY_CLIENT_CN),
+                "voter {}'s proxy client certificate is refused by an extension trusting the \
+                 published requestheader CA",
+                i + 1
+            );
+        }
+        // Restart: the client certificate is reused, not reissued.
+        let mut cfg = ServerConfig::for_tests(tmp.path().join("host-1/data"));
+        cfg.pki_dir = Some(tmp.path().join("host-1/pki"));
+        let again = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap();
+        assert_eq!(
+            again.front_proxy.client_chain_der,
+            pkis[0].front_proxy.client_chain_der
+        );
+        // A joining voter whose copy lacks the front-proxy CA key: refused,
+        // nothing minted.
+        let pki_dir = tmp.path().join("host-4/pki");
+        copy_required_ha_pki(&minted, &pki_dir);
+        fs::remove_file(pki_dir.join("front-proxy/ca.key")).unwrap();
+        let mut cfg = ServerConfig::for_tests(tmp.path().join("host-4/data"));
+        cfg.pki_dir = Some(pki_dir.clone());
+        let err = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap_err();
+        assert!(err.to_string().contains("front-proxy/ca.key"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("copy front-proxy/ from the ha-pki output"),
+            "{err}"
+        );
+        assert!(!pki_dir.join("front-proxy/ca.key").exists());
+        assert!(!pki_dir.join("front-proxy-client.crt").exists());
+    }
+
+    /// MIGRATE-METRICS-APISERVICE convergence: an rc16 voter minted its own
+    /// front-proxy CA and client certificate. Once the shared
+    /// `front-proxy/ca.{crt,key}` replace its own and it restarts, it
+    /// publishes the shared CA and reissues its client certificate under it.
+    #[test]
+    fn per_voter_front_proxy_ca_converges_to_the_shared_one_on_restart() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let minted = tmp.path().join("ha-pki-out");
+        write_shared_cluster_pki(&minted, &[]).unwrap();
+        let shared_ca = fs::read_to_string(minted.join("front-proxy/ca.crt")).unwrap();
+        let pki_dir = tmp.path().join("host-2/pki");
+        copy_required_ha_pki(&minted, &pki_dir);
+        // The rc16 layout: this voter's own front-proxy CA + client.
+        fs::remove_dir_all(pki_dir.join("front-proxy")).unwrap();
+        let own = load_or_bootstrap_front_proxy(&pki_dir, SystemClock).unwrap();
+        assert_ne!(own.ca_cert_pem, shared_ca);
+        let mut cfg = ServerConfig::for_tests(tmp.path().join("host-2/data"));
+        cfg.pki_dir = Some(pki_dir.clone());
+        let before = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap();
+        assert_eq!(before.front_proxy_ca_pem(), own.ca_cert_pem);
+        assert!(front_proxy_identity(&before, &shared_ca).is_err());
+        // The operator copies the shared CA over and restarts the voter.
+        for name in ["front-proxy/ca.crt", "front-proxy/ca.key"] {
+            fs::copy(minted.join(name), pki_dir.join(name)).unwrap();
+        }
+        let after = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap();
+        assert_eq!(after.front_proxy_ca_pem(), shared_ca);
+        assert_eq!(
+            front_proxy_identity(&after, &shared_ca).as_deref(),
+            Ok(FRONT_PROXY_CLIENT_CN)
+        );
+        assert_ne!(
+            after.front_proxy.client_chain_der,
+            before.front_proxy.client_chain_der
+        );
     }
 
     #[test]
