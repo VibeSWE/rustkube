@@ -8,7 +8,8 @@
 #      regen-surface --check, migration-ledger)
 #   3. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
 #   4. Strict workspace clippy (`cargo clippy --locked --workspace --exclude <quarantined/spikes> --all-targets -- -D warnings`)
-#   5. Workspace unit, property, guardrail, and scoped doc tests (auto-detects `cargo-nextest` + scoped `cargo test --doc`, falls back to `cargo test`)
+#   5. Workspace unit, property, guardrail, and scoped doc tests (Forge for build/test,
+#      scoped `forge test --doc`; see https://github.com/0xtlt/forge)
 #   6. Python & shell harness checks (baseline-harness unittest, record-golden/verify-crate syntax)
 #   7. Binary size budget check (<= 48 MiB full server, <= 25 MiB agent; user decision 2026-12-08)
 set -euo pipefail
@@ -91,6 +92,22 @@ configure_incremental_inner_loop() {
 configure_fast_linker
 configure_incremental_inner_loop
 
+# Plain cargo (xtask, ratchet, clippy) and Forge must not share target/ (Forge
+# docs, issue #1202): each would invalidate the other's units. The CI matrix
+# runs lint and test on separate runners, so only a combined local run needs a
+# sibling target dir; the split parts keep the cache-friendly normal one.
+cargo_target_dir="${CARGO_TARGET_DIR:-target}"
+if [[ "$tier1_part" == "all" ]]; then
+    cargo_target_dir="${cargo_target_dir}-cargo"
+fi
+
+require_forge() {
+    if ! command -v forge >/dev/null 2>&1; then
+        echo "ERROR: forge not found: run scripts/install-forge.sh and add ~/.forge/bin to PATH" >&2
+        exit 1
+    fi
+}
+
 run_step() {
     local label=$1
     shift
@@ -117,14 +134,14 @@ ci_fast_args=(--locked xtask ci-fast --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then
     ci_fast_args+=(--base-ref "$CI_BASE_REF")
 fi
-run_step "xtask ci-fast (doc-lint + dep-lint + perf-lint + apigen --check + ledger-check + regen-surface --check + migration-ledger)" cargo "${ci_fast_args[@]}"
+run_step "xtask ci-fast (doc-lint + dep-lint + perf-lint + apigen --check + ledger-check + regen-surface --check + migration-ledger)" env CARGO_TARGET_DIR="$cargo_target_dir" cargo "${ci_fast_args[@]}"
 
 if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
     ratchet_args=(--locked xtask conformance-ratchet verify --ledger conformance/ledger.toml --report "$CI_CONFORMANCE_REPORT")
     if [[ "${CI_CONFORMANCE_SCOPED:-0}" == "1" ]]; then
         ratchet_args+=(--scoped)
     fi
-    run_step "conformance ratchet report verification" cargo "${ratchet_args[@]}"
+    run_step "conformance ratchet report verification" env CARGO_TARGET_DIR="$cargo_target_dir" cargo "${ratchet_args[@]}"
 fi
 fi
 
@@ -141,20 +158,58 @@ for pkg in "${workspace_exclude_pkgs[@]}"; do
     workspace_excludes+=(--exclude "$pkg")
 done
 
+discover_doctest_pkg_flags() {
+    # Dynamically find non-excluded workspace library crates containing doc-test
+    # code fences (`/// ``` ` or `//! ``` `) so `cargo test --doc` skips empty
+    # crates (and generated `rk-api-*` crates with no doctests) while picking up
+    # any newly added doctest automatically.
+    doctest_pkg_flags=()
+    local manifest crate_dir pkg excluded skip
+    for manifest in crates/*/Cargo.toml; do
+        [[ -f "$manifest" ]] || continue
+        crate_dir=$(dirname "$manifest")
+        pkg=$(awk '
+            /^[[:space:]]*\[/ { in_pkg = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*(#.*)?$/); next }
+            in_pkg && /^[[:space:]]*name[[:space:]]*=/ {
+                val = $0
+                sub(/^[[:space:]]*name[[:space:]]*=[[:space:]]*/, "", val)
+                sub(/[[:space:]]*(#.*)?$/, "", val)
+                gsub(/^["'\'']|["'\'']$/, "", val)
+                print val
+                exit
+            }
+        ' "$manifest")
+        [[ -n "$pkg" ]] || continue
+        skip=0
+        for excluded in "${workspace_exclude_pkgs[@]}"; do
+            if [[ "$pkg" == "$excluded" ]]; then
+                skip=1
+                break
+            fi
+        done
+        (( skip == 0 )) || continue
+        # `cargo test --doc -p <pkg>` errors if the package has no library target.
+        if [[ ! -f "$crate_dir/src/lib.rs" ]] && ! grep -Eq '^[[:space:]]*\[lib\]([[:space:]]*(#.*)?)?$' "$manifest"; then
+            continue
+        fi
+        if [[ -d "$crate_dir/src" ]] && grep -Erq --include='*.rs' '^[[:space:]]*//[/!].*```' "$crate_dir/src"; then
+            doctest_pkg_flags+=(-p "$pkg")
+        fi
+    done
+}
+
+
 if want lint; then
-    run_step "clippy (--locked --workspace --all-targets -D warnings)" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
+    run_step "clippy (--locked --workspace --all-targets -D warnings)" env CARGO_TARGET_DIR="$cargo_target_dir" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
 fi
 if [[ "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
     # Time the build separately. Both phases still count towards the same
-    # budget. Use nextest when available (bounded by RUST_TEST_THREADS) + doctests.
+    # budget. Forge builds and runs the package's tests bounded by RUST_TEST_THREADS.
     pkg=${tier1_part#test-}
-    run_step "compile $pkg tests" cargo test --locked -p "$pkg" --no-run
-    if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
-        run_step "run $pkg tests (nextest)" cargo nextest run --locked -p "$pkg" -j "${RUST_TEST_THREADS:-2}"
-        run_step "run $pkg doctests" cargo test --doc --locked -p "$pkg"
-    else
-        run_step "run $pkg tests and doctests" cargo test --locked -p "$pkg"
-    fi
+    require_forge
+    run_step "compile $pkg tests" forge test --fast --locked -p "$pkg" --no-run
+    run_step "run $pkg tests (forge test --fast)" forge test --fast --locked -p "$pkg" -j "${RUST_TEST_THREADS:-2}"
+    run_step "run $pkg doctests" forge test --doc --locked -p "$pkg"
 elif want test || [[ "$tier1_part" == test-rest ]]; then
 if [[ "$tier1_part" == test-rest ]]; then
     # Exclude isolated packages from both --bins and tests: no test-rest suite
@@ -167,15 +222,14 @@ fi
 # Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
 # before running integration tests so warm snapshots never leak pre-rename binaries.
 rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
-run_step "workspace binaries (--locked --workspace --bins)" cargo build --locked --workspace "${workspace_excludes[@]}" --bins
-if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
-    run_step "workspace tests (nextest)" cargo nextest run --locked --workspace "${workspace_excludes[@]}"
-    # Match the exact `--workspace --exclude ...` package set used by nextest so
-    # Cargo preserves unified feature fingerprints instead of recompiling crates
-    # under a narrower `-p` subset (saved ~275s on hosted runners).
-    run_step "workspace doctests" cargo test --doc --locked --workspace "${workspace_excludes[@]}"
+require_forge
+run_step "workspace binaries (--locked --workspace --bins)" forge build --locked --workspace "${workspace_excludes[@]}" --bins
+run_step "workspace tests (forge test --fast)" forge test --fast --locked --workspace "${workspace_excludes[@]}"
+discover_doctest_pkg_flags
+if (( ${#doctest_pkg_flags[@]} > 0 )); then
+    run_step "workspace doctests ($(( ${#doctest_pkg_flags[@]} / 2 )) crates)" forge test --doc --locked "${doctest_pkg_flags[@]}"
 else
-    run_step "workspace tests (cargo test)" cargo test --locked --workspace "${workspace_excludes[@]}"
+    echo "==> [tier1] workspace doctests (no library crates with doc fences; skipped)"
 fi
 fi # want test
 

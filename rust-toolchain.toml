@@ -1,0 +1,7 @@
+# Forge's codegen backend matches an exact rustc build (see
+# https://github.com/0xtlt/forge). Pin the one the pinned Forge release ships
+# so local builds and CI share its store instead of following floating stable.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
