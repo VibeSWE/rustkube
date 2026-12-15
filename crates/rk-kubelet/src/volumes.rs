@@ -1280,6 +1280,7 @@ async fn resolve_inline_csi<C: RkClient>(
         fs_type: src.fs_type.clone().unwrap_or_default(),
         volume_attributes: src.volume_attributes.clone().unwrap_or_default(),
         access_modes: vec!["ReadWriteOnce".to_owned()],
+        fs_group_policy: driver_fs_group_policy(Some(driver)),
         ephemeral: true,
         publish_secrets,
         ..CsiVolume::default()
@@ -2946,7 +2947,12 @@ pub fn plan_volumes(
                 continue;
             }
             match sources.inline_csi.get(name) {
-                Some(InlineCsiSource::Ready(v)) => VolumeKind::Csi(v.clone()),
+                Some(InlineCsiSource::Ready(v)) => {
+                    let mut v = v.clone();
+                    v.fs_group = fsg;
+                    v.fs_group_change_policy = fs_group_change_policy(pod);
+                    VolumeKind::Csi(v)
+                }
                 Some(InlineCsiSource::Pending(why)) => {
                     return Err(err(ErrorKind::Volume, format!("volume {name:?}: {why}")));
                 }

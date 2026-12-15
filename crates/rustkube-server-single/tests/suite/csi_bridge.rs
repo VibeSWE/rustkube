@@ -4434,3 +4434,147 @@ async fn csi_bridge_r12_01_publish_only_waits_for_reflected_use() {
     assert_eq!(applied(&plugin.mock, "h-first"), (0, 1));
     b.stop().await;
 }
+
+const INLINE_R12: &str = "inline-r12.csi.example.com";
+
+async fn inline_driver(b: &Bridge, policy: &str) -> Plugin {
+    let driver = Kube::new(CSIDriver {
+        metadata: ObjectMeta {
+            name: INLINE_R12.into(),
+            ..ObjectMeta::default()
+        },
+        spec: CSIDriverSpec {
+            attach_required: Some(false),
+            volume_lifecycle_modes: vec!["Ephemeral".into()],
+            fs_group_policy: Some(policy.into()),
+            requires_republish: Some(true),
+            ..CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+    Box::pin(
+        b.remote
+            .create_typed(&admin(), &driver, &CreateOptions::default()),
+    )
+    .await
+    .unwrap();
+    b.install_with_caps(INLINE_R12, Vec::new()).await
+}
+
+fn with_inline(mut p: Pod, secret: bool) -> Pod {
+    p.spec.volumes.insert(
+        0,
+        Volume {
+            name: "inline".into(),
+            volume_source: VolumeSource {
+                csi: Some(Box::new(rk_api_core::CSIVolumeSource {
+                    driver: INLINE_R12.into(),
+                    fs_type: Some("ext4".into()),
+                    node_publish_secret_ref: secret.then(|| {
+                        Box::new(rk_api_core::LocalObjectReference {
+                            name: "inline-pub".into(),
+                        })
+                    }),
+                    ..Default::default()
+                })),
+                ..VolumeSource::default()
+            },
+        },
+    );
+    p.spec.containers.as_mut().unwrap()[0]
+        .volume_mounts
+        .push(VolumeMount {
+            name: "inline".into(),
+            mount_path: "/inline".into(),
+            ..VolumeMount::default()
+        });
+    p
+}
+
+/// RC16FC-05-R10-08. Pod settings are independent of volume order.
+/// A delegated PVC gets its group and the inline driver retains its policy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r12_08_inline_first_preserves_the_delegated_pvc_group() {
+    let b = Box::pin(Bridge::start()).await;
+    let _inline = inline_driver(&b, "None").await;
+    for claim in ["inline-first", "inline-last"] {
+        b.bind(claim, &format!("pv-{claim}"), VMG, claim, |_| {})
+            .await;
+        let mut p = with_inline(
+            with_fs_group(pod(claim, NODE, claim, false), 1234, Some("OnRootMismatch")),
+            false,
+        );
+        if claim == "inline-last" {
+            p.spec.volumes.reverse();
+        }
+        let p = b.create_pod(p).await;
+        let plans = plan_volumes(&p, &b.sources(&p).await, &PodRuntimeFacts::default()).unwrap();
+        let vols = b.setup(&p.metadata.uid, plans).await;
+        let stage = b.vmg.mock.stage_requests();
+        let publish = b.vmg.mock.publish_requests();
+        assert_eq!(applied(&b.vmg.mock, claim), (1, 1));
+        for cap in stage
+            .iter()
+            .filter(|r| r.volume_id == claim)
+            .map(|r| r.volume_capability.as_ref())
+            .chain(
+                publish
+                    .iter()
+                    .filter(|r| r.volume_id == claim)
+                    .map(|r| r.volume_capability.as_ref()),
+            )
+        {
+            assert_eq!(
+                cap.unwrap().as_mount().unwrap().volume_mount_group,
+                "1234",
+                "{claim} lost the delegated group"
+            );
+        }
+        assert_eq!(mode(&vols.paths["inline"].join("child")), 0o600);
+        b.teardown(&p.metadata.uid).await;
+    }
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r12_08_inline_ownership_uses_the_drivers_policy() {
+    let b = Box::pin(Bridge::start()).await;
+    let _inline = inline_driver(&b, "File").await;
+    for (name, policy, read_only, expected) in [
+        ("file", "File", false, 0o660),
+        ("ro", "File", true, 0o600),
+        ("none", "None", false, 0o600),
+    ] {
+        if policy == "None" {
+            Box::pin(set_fs_group_policy(&b, INLINE_R12, policy)).await;
+        }
+        let mut p = with_inline(
+            with_fs_group(
+                pod(name, NODE, "unused", false),
+                rustix::process::getegid().as_raw(),
+                None,
+            ),
+            false,
+        );
+        p.spec.volumes.truncate(1);
+        p.spec.volumes[0]
+            .volume_source
+            .csi
+            .as_mut()
+            .unwrap()
+            .read_only = Some(read_only);
+        p.spec.containers.as_mut().unwrap()[0]
+            .volume_mounts
+            .retain(|m| m.name == "inline");
+        let p = b.create_pod(p).await;
+        let plans = plan_volumes(&p, &b.sources(&p).await, &PodRuntimeFacts::default()).unwrap();
+        let vols = b.setup(&p.metadata.uid, plans).await;
+        assert_eq!(
+            mode(&vols.paths["inline"].join("child")),
+            expected,
+            "inline {name} ownership"
+        );
+        b.teardown(&p.metadata.uid).await;
+    }
+    b.stop().await;
+}
