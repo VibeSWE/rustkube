@@ -5334,8 +5334,8 @@ fn lease_feed<C: RkClient + Clone + Send + Sync + 'static>(
         .map_or_else(|| ctx.clone(), RequestContext::new);
     let mut cfg = InformerConfig::new()
         .with_request_context(lease_ctx)
-        .with_scope(NamespaceScope::namespaced(NODE_LEASE_NAMESPACE))
-        .with_relist_after_watch_failures(LEASE_WATCH_FAILURES_BEFORE_RELIST);
+        .with_scope(NamespaceScope::namespaced(NODE_LEASE_NAMESPACE));
+    let _ = LEASE_WATCH_FAILURES_BEFORE_RELIST;
     if let Some(hook) = &g.on_lease_feed_health {
         cfg = cfg.with_feed_health(hook.clone(), DEFAULT_FEED_WARN_AFTER);
     }
