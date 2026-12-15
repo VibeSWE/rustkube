@@ -3,7 +3,7 @@ name: goi-verify
 # 5 times in a row; the NC side (when NC_COMMIT is set) runs the interop test 5 times and records why each run fails.
 on:
   push:
-    branches: ["t3/goi-verify-r1", "t3/goi-verify-r1b"]
+    branches: ["t3/goi-verify-r1", "t3/goi-verify-r1b", "t3/goi-verify-r1c"]
 permissions:
   contents: read
 concurrency:
@@ -63,29 +63,41 @@ jobs:
         if: steps.p.outputs.commit != '' && matrix.side == 'head'
         working-directory: src
         run: |
-          set -o pipefail
+          set +e -o pipefail
           RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream 2>&1 | tee ../suite.log
           rc=${PIPESTATUS[0]}
-          { echo "### rk-stream suite rc=$rc"; grep -E '^test result:' ../suite.log; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### rk-stream suite rc=$rc"; grep -E '^test result:' ../suite.log || :; } >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
       - name: go_interop x5
         if: steps.p.outputs.commit != ''
         working-directory: src
         run: |
-          set -uo pipefail
+          # the Actions shell is bash -e: turn -e off so a failing run is recorded instead of ending the step
+          set +e -uo pipefail
           RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream --test go_interop --no-run >../build.log 2>&1 || { tail -n 40 ../build.log; exit 1; }
-          fails=0
+          side='${{ matrix.side }}'; good=0; : >../runs.txt
           for i in 1 2 3 4 5; do
-            RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream --test go_interop -- --nocapture >"../run-$i.log" 2>&1
-            rc=$?
-            res=$(grep -E '^test result:' "../run-$i.log" | tail -n 1)
-            why=$(grep -nE 'panicked at|missing|GO-CLIENT|GO-SERVER' "../run-$i.log" | grep -vE '^[0-9]+:GO-(CLIENT OK|SERVER DONE)$' | head -n 6 | tr '\n' ' ' | cut -c1-600)
-            echo "RUN $i rc=$rc $res :: $why" | tee -a ../runs.txt
-            [ "$rc" = 0 ] || fails=$((fails + 1))
+            rc=0
+            RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream --test go_interop -- --nocapture >"../run-$i.log" 2>&1 || rc=$?
+            res=$(grep -E '^test result:' "../run-$i.log" | tail -n 1 || :)
+            # the NC's intended reasons: the client assert at go_interop.rs:221 (no final GO-CLIENT OK) and the server
+            # assert "missing GO-SERVER DONE" (go_interop.rs:425)
+            cm=$(grep -cE 'go_interop\.rs:221:' "../run-$i.log" || :)
+            sm=$(grep -c 'missing GO-SERVER DONE' "../run-$i.log" || :)
+            other=$(grep -E 'panicked at' "../run-$i.log" | grep -vE 'go_interop\.rs:(221|425):' | head -n 3 | tr '\n' ' ' | cut -c1-300 || :)
+            fails=$(grep -E '^test .* FAILED$' "../run-$i.log" | tr '\n' ' ' | cut -c1-300 || :)
+            echo "RUN $i rc=$rc ${res:-no test result} :: client:221 marker ${cm:-0}, server 'missing GO-SERVER DONE' ${sm:-0}; failed: ${fails:-none}; other panics: ${other:-none}" | tee -a ../runs.txt
+            if [ "$side" = head ]; then
+              [ "$rc" = 0 ] && good=$((good + 1))
+            else
+              # an NC run counts only if it fails for the intended reason
+              if [ "$rc" != 0 ] && { [ "${cm:-0}" -gt 0 ] || [ "${sm:-0}" -gt 0 ]; } && [ -z "$other" ]; then good=$((good + 1)); fi
+            fi
           done
-          { echo "### ${{ matrix.side }} go_interop x5: $((5 - fails))/5 passed"; cat ../runs.txt; } >> "$GITHUB_STEP_SUMMARY"
-          echo "PASSED $((5 - fails))/5" >> ../runs.txt
-          if [ "${{ matrix.side }}" = head ]; then [ "$fails" = 0 ]; else [ "$fails" -gt 0 ]; fi
+          if [ "$side" = head ]; then msg="$good/5 passed"; else msg="$good/5 failed for the intended reason (rc!=0, a :221 / GO-SERVER DONE marker, no other panic)"; fi
+          echo "SUMMARY $side $msg" | tee -a ../runs.txt
+          { echo "### $side go_interop x5: $msg"; cat ../runs.txt; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$good" = 5 ]
       - uses: actions/upload-artifact@v4
         if: always() && steps.p.outputs.commit != ''
         with:
