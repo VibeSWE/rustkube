@@ -581,15 +581,28 @@ fn pinned_dir_is_removed(fd: BorrowedFd<'_>) -> io::Result<bool> {
     if rustix::fs::fstat(fd)?.st_nlink == 0 {
         return Ok(true);
     }
+    getdents_says_removed(fd)
+}
+
+/// `true` when `getdents` on a FRESH descriptor of the pinned directory
+/// is refused with `ENOENT` (the VFS dead-directory mark set by `rmdir`).
+///
+/// rustix's [`rustix::fs::Dir::read`] reports a `getdents` `ENOENT` as end
+/// of stream (`None`), not `Some(Err(NOENT))`; `Dir::read_from` reopens
+/// the directory at offset 0, and a live directory always lists `.` first,
+/// so `None` on the first read means removed. Treating `None` as alive made
+/// every cgroupfs pod release report "pinned directory is still alive after
+/// unlinkat" although the directory was gone (RC16FC-07 terminal stop).
+fn getdents_says_removed(fd: BorrowedFd<'_>) -> io::Result<bool> {
     let mut dir = match rustix::fs::Dir::read_from(fd) {
         Ok(d) => d,
         Err(rustix::io::Errno::NOENT) => return Ok(true),
         Err(e) => return Err(e.into()),
     };
     match dir.read() {
-        Some(Err(rustix::io::Errno::NOENT)) => Ok(true),
+        None | Some(Err(rustix::io::Errno::NOENT)) => Ok(true),
         Some(Err(e)) => Err(e.into()),
-        Some(Ok(_)) | None => Ok(false),
+        Some(Ok(_)) => Ok(false),
     }
 }
 
@@ -6763,6 +6776,39 @@ mod tests {
         release_pod_cgroup_at(root_fd.as_fd(), "pod-p2", &mut |_| {}).expect("release");
         assert!(!cg.join("pod-p2").exists());
         release_pod_cgroup_at(root_fd.as_fd(), "pod-p2", &mut |_| {}).expect("idempotent");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// RC16FC-07: the `getdents` liveness probe — the only one cgroupfs /
+    /// kernfs offers, since they keep `st_nlink == 2` after `rmdir` — sees a
+    /// removed pinned directory as removed (rustix reports the `ENOENT` as
+    /// end of stream) and a live or renamed-aside one as alive.
+    #[test]
+    fn getdents_probe_sees_an_rmdired_pinned_directory_as_removed() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-dead-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("pod-p1")).expect("dir");
+        let pinned = rustix::fs::open(
+            dir.join("pod-p1"),
+            pinned_dir_flags(),
+            rustix::fs::Mode::empty(),
+        )
+        .expect("pin");
+        assert!(
+            !getdents_says_removed(pinned.as_fd()).expect("probe"),
+            "live"
+        );
+        std::fs::rename(dir.join("pod-p1"), dir.join("aside")).expect("rename");
+        assert!(
+            !getdents_says_removed(pinned.as_fd()).expect("probe"),
+            "renamed, alive"
+        );
+        std::fs::remove_dir(dir.join("aside")).expect("rmdir");
+        assert!(
+            getdents_says_removed(pinned.as_fd()).expect("probe"),
+            "rmdir'ed"
+        );
+        assert!(pinned_dir_is_removed(pinned.as_fd()).expect("probe"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -26,9 +26,10 @@ use crate::wire::{
     NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_INET, NftExpr, SetElemData, SetSpec,
     TableOwnerProbe, decode_batch_headers, encode_getchain_dump_all_request,
     encode_getchain_dump_request, encode_getgen_request, encode_getset_dump_request,
-    encode_gettable_dump_request, parse_batch_commit_reply, parse_chain_dump_datagram,
-    parse_chain_info_dump_datagram, parse_genid_reply_for_pid, parse_set_dump_datagram,
-    parse_table_dump_datagram, validate_nft_name,
+    encode_getsetelem_dump_request, encode_gettable_dump_request, parse_batch_commit_reply,
+    parse_chain_dump_datagram, parse_chain_info_dump_datagram, parse_genid_reply_for_pid,
+    parse_set_dump_datagram, parse_setelem_dump_datagram, parse_table_dump_datagram,
+    validate_nft_name,
 };
 use crate::wire::{NLMSG_DONE, NLMSG_ERROR, NLMSG_ERROR_MIN_PAYLOAD, NLMSG_HDRLEN, align4};
 
@@ -113,7 +114,6 @@ pub(crate) mod io_fault {
         static NETNS_PATH: RefCell<Option<String>> = const { RefCell::new(None) };
         static CT_SOCKET: RefCell<Option<CtSocketHook>> = const { RefCell::new(None) };
         static GETSOCKNAME: RefCell<Option<GetsocknameHook>> = const { RefCell::new(None) };
-        static ROUTE_SOCKET: RefCell<Option<CtSocketHook>> = const { RefCell::new(None) };
         static REPLY_CAP: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
@@ -165,14 +165,6 @@ pub(crate) mod io_fault {
         GETSOCKNAME.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
     }
 
-    /// R6 P1-2: supplies the `NETLINK_ROUTE` discovery socket the backend's
-    /// [`super::NftBackend::route_socket_opener`] creates on the current
-    /// thread (`None` from the hook fails its creation). Without a hook a
-    /// real `NETLINK_ROUTE` socket is opened.
-    pub(crate) fn install_route_socket(hook: impl FnMut() -> Option<OwnedFd> + 'static) {
-        ROUTE_SOCKET.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
-    }
-
     /// Overrides the per-datagram reply cap (`MAX_REPLY_DATAGRAM_BYTES`) for
     /// the current thread, so over-cap datagrams fit a test socketpair.
     pub(crate) fn set_reply_cap(cap: Option<usize>) {
@@ -187,7 +179,6 @@ pub(crate) mod io_fault {
         NETNS_PATH.with(|p| *p.borrow_mut() = None);
         CT_SOCKET.with(|h| *h.borrow_mut() = None);
         GETSOCKNAME.with(|h| *h.borrow_mut() = None);
-        ROUTE_SOCKET.with(|h| *h.borrow_mut() = None);
         REPLY_CAP.with(|c| c.set(None));
     }
 
@@ -217,11 +208,6 @@ pub(crate) mod io_fault {
     /// overrides this call.
     pub(super) fn getsockname() -> Option<rustix::io::Result<u32>> {
         GETSOCKNAME.with(|h| h.borrow_mut().as_mut().and_then(|hook| hook.as_mut()()))
-    }
-
-    /// `Some(hook result)` when a route-socket hook is installed.
-    pub(super) fn route_socket() -> Option<Option<OwnedFd>> {
-        ROUTE_SOCKET.with(|h| h.borrow_mut().as_mut().map(|hook| hook.as_mut()()))
     }
 
     pub(super) fn reply_cap() -> Option<usize> {
@@ -275,6 +261,18 @@ pub trait NftBackend: Send + Sync {
     /// table whose ownership it could not read.
     fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError>;
 
+    /// RC16FC-07-R4-5: the raw key bytes of every element of set/map `set`
+    /// in `inet <table>` (`NFT_MSG_GETSETELEM`). The default (a backend that
+    /// cannot list elements) fails with [`NftErrorKind::Unsupported`].
+    fn list_set_keys(&self, table: &str, set: &str) -> Result<Vec<Vec<u8>>, NftError> {
+        let _ = (table, set);
+        Err(NftError::new(
+            NftErrorKind::Unsupported,
+            "list_set_keys",
+            "backend cannot list set elements",
+        ))
+    }
+
     /// R5 P1-1: applies `txn` as ONE batch pinned to ruleset generation
     /// `genid` (`NFNL_BATCH_GENID`) with **no** internal genid retry: when
     /// the live generation is no longer `genid` the kernel rejects the
@@ -310,26 +308,7 @@ pub trait NftBackend: Send + Sync {
     fn default_conntrack_cleaner(&self) -> Result<Option<Box<dyn ConntrackCleaner>>, NftError> {
         Ok(None)
     }
-
-    /// R6 P1-2: creator of the raw `NETLINK_ROUTE` sockets that the
-    /// applier's DEFAULT local route ([`crate::discover_local_route_table`])
-    /// and address ([`crate::discover_local_node_port_addrs`]) discovery use
-    /// to scope UDP conntrack eviction.
-    ///
-    /// A backend bound to a network namespace MUST return a creator that
-    /// only yields sockets in THAT namespace (or fails, in which case the
-    /// discovery — and every eviction depending on it — fails closed).
-    /// [`NetlinkNftBackend`] brackets each `socket()` with its pinned
-    /// namespace checks. `None` (the default, e.g. [`FakeNftBackend`]) means
-    /// the backend has no kernel namespace: the calling thread's is used.
-    fn route_socket_opener(&self) -> Option<RouteSocketOpener> {
-        None
-    }
 }
-
-/// R6 P1-2: creates one raw (unbound) `NETLINK_ROUTE` socket in a backend's
-/// network namespace (see [`NftBackend::route_socket_opener`]).
-pub type RouteSocketOpener = Arc<dyn Fn() -> Result<OwnedFd, NftError> + Send + Sync>;
 
 impl<B: NftBackend + ?Sized> NftBackend for Arc<B> {
     fn apply_transaction(&self, txn: &NftTransaction) -> Result<CommitStats, NftError> {
@@ -348,6 +327,10 @@ impl<B: NftBackend + ?Sized> NftBackend for Arc<B> {
         (**self).probe_table_owner(table)
     }
 
+    fn list_set_keys(&self, table: &str, set: &str) -> Result<Vec<Vec<u8>>, NftError> {
+        (**self).list_set_keys(table, set)
+    }
+
     fn apply_transaction_at_genid(
         &self,
         txn: &NftTransaction,
@@ -362,10 +345,6 @@ impl<B: NftBackend + ?Sized> NftBackend for Arc<B> {
 
     fn default_conntrack_cleaner(&self) -> Result<Option<Box<dyn ConntrackCleaner>>, NftError> {
         (**self).default_conntrack_cleaner()
-    }
-
-    fn route_socket_opener(&self) -> Option<RouteSocketOpener> {
-        (**self).route_socket_opener()
     }
 }
 
@@ -642,8 +621,8 @@ pub struct NetlinkNftBackend {
     /// whenever a replacement socket is opened.
     max_datagram_bytes: AtomicUsize,
     /// R4 P1-3 / R5 P1-2: live, pinned reference to the network namespace
-    /// the original socket was opened in (R6 P1-2: shared with the
-    /// [`NftBackend::route_socket_opener`] creators handed out).
+    /// the original socket was opened in (shared with the conntrack
+    /// cleaner's socket opener).
     netns: Arc<NetnsPin>,
 }
 
@@ -1750,32 +1729,6 @@ impl NetlinkNftBackend {
         }
         NetlinkConntrackCleaner::new_socket()
     }
-
-    /// R6 P1-2: creates one `NETLINK_ROUTE` discovery socket, kept only when
-    /// the calling thread is in the pinned namespace `pin` immediately before
-    /// AND immediately after `socket()` (a socket created across a namespace
-    /// switch is closed unused); a mismatch is returned as the error.
-    fn open_route_socket_in(pin: &NetnsPin) -> Result<OwnedFd, NftError> {
-        const CTX: &str = "NetlinkNftBackend: open NETLINK_ROUTE discovery socket";
-        pin.create_bracketed(CTX, Self::route_socket)
-            .map_err(|err| NftError::new(err.kind(), CTX, err.to_string()))
-    }
-
-    /// Creates a raw `NETLINK_ROUTE` socket (test builds may substitute it
-    /// via [`io_fault::install_route_socket`]).
-    fn route_socket() -> Result<OwnedFd, NftError> {
-        #[cfg(test)]
-        if let Some(hooked) = io_fault::route_socket() {
-            return hooked.ok_or_else(|| {
-                NftError::new(
-                    NftErrorKind::Io,
-                    "open NETLINK_ROUTE",
-                    "test build: route socket refused",
-                )
-            });
-        }
-        crate::conntrack::new_route_socket()
-    }
 }
 
 impl NftBackend for NetlinkNftBackend {
@@ -1855,6 +1808,24 @@ impl NftBackend for NetlinkNftBackend {
         self.probe_table_owner_in(NFPROTO_INET, table)
     }
 
+    fn list_set_keys(&self, table: &str, set: &str) -> Result<Vec<Vec<u8>>, NftError> {
+        self.with_sock(|sock| {
+            let (req, seq) = encode_getsetelem_dump_request(NFPROTO_INET, table, set)?;
+            let mut keys = Vec::new();
+            Self::run_dump_locked(
+                sock,
+                &req,
+                seq,
+                "NFT_MSG_GETSETELEM send",
+                "NFT_MSG_GETSETELEM recv",
+                |dgram| {
+                    parse_setelem_dump_datagram(dgram, seq, sock.reply_pid(), table, set, &mut keys)
+                },
+            )?;
+            Ok(keys)
+        })
+    }
+
     fn max_datagram_bytes(&self) -> usize {
         self.max_datagram_bytes()
     }
@@ -1862,20 +1833,14 @@ impl NftBackend for NetlinkNftBackend {
     fn default_conntrack_cleaner(&self) -> Result<Option<Box<dyn ConntrackCleaner>>, NftError> {
         // R4 P1-3 / R5 P1-1: conntrack must target the same (pinned)
         // namespace as nf_tables; its `socket()` is bracketed like ours.
+        // RC16FC-07-R11: so is every replacement socket (R10-3).
         const CTX: &str = "NetlinkNftBackend: open default conntrack cleaner";
-        let cleaner = NetlinkConntrackCleaner::open_via(|| {
-            self.netns
-                .create_bracketed(CTX, Self::conntrack_socket)
-                .map_err(|err| NftError::new(err.kind(), CTX, err.to_string()))
-        })?;
-        Ok(Some(Box::new(cleaner)))
-    }
-
-    fn route_socket_opener(&self) -> Option<RouteSocketOpener> {
-        // R6 P1-2: route/address discovery for conntrack eviction must read
-        // the SAME (pinned) namespace nf_tables and conntrack act on.
         let pin = Arc::clone(&self.netns);
-        Some(Arc::new(move || Self::open_route_socket_in(&pin)))
+        let cleaner = NetlinkConntrackCleaner::open_via(Arc::new(move || {
+            pin.create_bracketed(CTX, Self::conntrack_socket)
+                .map_err(|err| NftError::new(err.kind(), CTX, err.to_string()))
+        }))?;
+        Ok(Some(Box::new(cleaner)))
     }
 }
 
@@ -2316,6 +2281,17 @@ impl NftBackend for FakeNftBackend {
             regular_chains,
             sets,
         })
+    }
+
+    fn list_set_keys(&self, table: &str, set: &str) -> Result<Vec<Vec<u8>>, NftError> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(guard
+            .state
+            .tables
+            .get(&(NFPROTO_INET, table.to_owned()))
+            .and_then(|t| t.sets.get(set))
+            .map(|s| s.elements.keys().cloned().collect())
+            .unwrap_or_default())
     }
 
     fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
@@ -3662,9 +3638,7 @@ mod tests {
 
         let (mut backend, server_fd) = r2_backend(TEST_PORT_ID, false, 0);
         *backend.max_datagram_bytes.get_mut() = 64 * 1024;
-        let mut applier = ProxyNftApplier::new(NoConntrack(backend))
-            .expect("applier")
-            .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
+        let mut applier = ProxyNftApplier::new(NoConntrack(backend)).expect("applier");
         let marker = applier.owner_marker().to_vec();
 
         let server = std::thread::spawn(move || {
@@ -5329,285 +5303,5 @@ mod tests {
                 "no request may follow on the retired socket (inventory={inventory})"
             );
         }
-    }
-
-    /// R6 P1-2 (a): the backend's `NETLINK_ROUTE` discovery socket is kept
-    /// only when the calling thread is in the PINNED namespace immediately
-    /// before AND after `socket()`; otherwise route and address discovery
-    /// fail closed before any request, and a created socket is closed.
-    #[test]
-    fn r6_p1_2_route_socket_opener_is_bracketed_by_pinned_netns() {
-        use crate::conntrack::{
-            discover_local_node_port_addrs_via, discover_local_route_table_via,
-        };
-
-        let original = test_netns();
-        let other = NetnsId {
-            dev: original.dev,
-            ino: original.ino ^ 1,
-        };
-        let (backend, _server_fd) = r2_backend(TEST_PORT_ID, false, 0);
-        let opener = backend
-            .route_socket_opener()
-            .expect("a namespace-pinned backend supplies a route socket opener");
-        assert!(FakeNftBackend::new().route_socket_opener().is_none());
-        let tailscale = rk_proxy_model::TailscaleConfig::default();
-
-        for (before, after) in [(original, other), (other, original)] {
-            for addrs in [false, true] {
-                let samples = Cell::new(0usize);
-                io_fault::install_netns(move || {
-                    let n = samples.get();
-                    samples.set(n + 1);
-                    Some(if n == 0 { before } else { after })
-                });
-                let (client, server) = r4_socketpair();
-                let created = std::rc::Rc::new(Cell::new(false));
-                let flag = created.clone();
-                let mut fresh = Some(client);
-                io_fault::install_route_socket(move || {
-                    flag.set(true);
-                    fresh.take()
-                });
-                let res = if addrs {
-                    discover_local_node_port_addrs_via(&tailscale, opener.as_ref()).map(drop)
-                } else {
-                    discover_local_route_table_via(opener.as_ref()).map(drop)
-                };
-                let peer = if created.get() {
-                    r4_next_request_type(&server)
-                } else {
-                    None
-                };
-                io_fault::clear();
-
-                let when = if before == original {
-                    "after"
-                } else {
-                    "before"
-                };
-                let err = res.expect_err("namespace switch across route socket creation");
-                assert_eq!(err.kind(), NftErrorKind::Io, "{err}");
-                assert!(
-                    err.context().contains("NETLINK_ROUTE discovery socket"),
-                    "{err}"
-                );
-                assert!(
-                    err.detail().contains(&format!("({when} socket creation)")),
-                    "{err}"
-                );
-                assert_eq!(created.get(), before == original, "addrs={addrs}");
-                assert_eq!(peer, None, "route socket closed without any request");
-            }
-        }
-
-        // Both samples in the pinned namespace: the socket is handed out.
-        let (client, _server) = r4_socketpair();
-        let mut fresh = Some(client);
-        io_fault::install_route_socket(move || fresh.take());
-        io_fault::install_netns(move || Some(original));
-        let sock = opener();
-        io_fault::clear();
-        assert!(sock.is_ok(), "same-namespace route socket");
-    }
-
-    /// R6 P1-2 (b): a [`ProxyNftApplier`](crate::applier::ProxyNftApplier)
-    /// over a namespace-pinned backend runs its DEFAULT route/address
-    /// discovery through the backend's opener: after a namespace switch the
-    /// NodePort UDP eviction fails closed — the mismatch is propagated, no
-    /// socket is created, no NodePort flow is evicted and the eviction
-    /// intent stays pending.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn r6_p1_2_applier_default_discovery_fails_closed_on_netns_switch() {
-        use crate::applier::ProxyNftApplier;
-        use crate::conntrack::FakeConntrackCleaner;
-        use rk_api_core::{Service, ServicePort, ServiceSpec};
-        use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
-        use rk_api_meta::{IntOrString, ObjectMeta};
-        use rk_proxy_model::{LABEL_SERVICE_NAME, ProxyConfig, ProxyState, diff};
-
-        /// In-memory nf_tables with a live backend's pinned namespace.
-        struct PinnedFake {
-            fake: FakeNftBackend,
-            netlink: NetlinkNftBackend,
-        }
-        impl NftBackend for PinnedFake {
-            fn apply_transaction(&self, txn: &NftTransaction) -> Result<CommitStats, NftError> {
-                self.fake.apply_transaction(txn)
-            }
-            fn get_genid(&self) -> Result<u32, NftError> {
-                self.fake.get_genid()
-            }
-            fn list_table_objects(&self, table: &str) -> Result<TableInventory, NftError> {
-                self.fake.list_table_objects(table)
-            }
-            fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
-                self.fake.probe_table_owner(table)
-            }
-            fn apply_transaction_at_genid(
-                &self,
-                txn: &NftTransaction,
-                genid: u32,
-            ) -> Result<CommitStats, NftError> {
-                self.fake.apply_transaction_at_genid(txn, genid)
-            }
-            fn max_datagram_bytes(&self) -> usize {
-                self.fake.max_datagram_bytes()
-            }
-            fn route_socket_opener(&self) -> Option<RouteSocketOpener> {
-                self.netlink.route_socket_opener()
-            }
-        }
-
-        const NODE_PORT: u16 = 30_253;
-        let original = test_netns();
-        let other = NetnsId {
-            dev: original.dev,
-            ino: original.ino ^ 1,
-        };
-        let (netlink, _server_fd) = r2_backend(TEST_PORT_ID, false, 0);
-        let cleaner = FakeConntrackCleaner::new();
-        let mut applier = ProxyNftApplier::new(PinnedFake {
-            fake: FakeNftBackend::new(),
-            netlink,
-        })
-        .expect("applier")
-        .with_conntrack_cleaner(cleaner.clone());
-
-        // Empty `node_port_addresses`: NodePort eviction needs discovery.
-        let cfg = ProxyConfig::for_node("node-a");
-        assert!(cfg.node_port_addresses.is_empty());
-        let svc = Service {
-            metadata: ObjectMeta {
-                namespace: "default".to_owned(),
-                name: "udp-np-netns".to_owned(),
-                ..ObjectMeta::default()
-            },
-            spec: ServiceSpec {
-                type_: "NodePort".to_owned(),
-                cluster_ip: "10.96.55.1".to_owned(),
-                ports: vec![ServicePort {
-                    name: "dns".to_owned(),
-                    protocol: "UDP".to_owned(),
-                    port: 53,
-                    target_port: IntOrString::from_int(5353),
-                    node_port: i32::from(NODE_PORT),
-                    ..ServicePort::default()
-                }],
-                ..ServiceSpec::default()
-            },
-            ..Service::default()
-        };
-        let make_eps = |ips: &[&str]| {
-            let mut labels = BTreeMap::new();
-            labels.insert(LABEL_SERVICE_NAME.to_owned(), "udp-np-netns".to_owned());
-            EndpointSlice {
-                metadata: ObjectMeta {
-                    namespace: "default".to_owned(),
-                    name: "udp-np-netns-eps".to_owned(),
-                    labels: Some(labels),
-                    ..ObjectMeta::default()
-                },
-                address_type: "IPv4".to_owned(),
-                ports: Some(vec![EndpointPort {
-                    name: Some("dns".to_owned()),
-                    protocol: Some("UDP".to_owned()),
-                    port: Some(5353),
-                    app_protocol: None,
-                }]),
-                endpoints: Some(
-                    ips.iter()
-                        .map(|ip| Endpoint {
-                            addresses: Some(vec![(*ip).to_owned()]),
-                            conditions: EndpointConditions {
-                                ready: Some(true),
-                                serving: Some(true),
-                                terminating: Some(false),
-                            },
-                            node_name: Some("node-a".to_owned()),
-                            ..Endpoint::default()
-                        })
-                        .collect(),
-                ),
-                ..EndpointSlice::default()
-            }
-        };
-        let st1 = ProxyState::from_snapshots(
-            &cfg,
-            std::slice::from_ref(&svc),
-            &[make_eps(&["10.244.2.10", "10.244.2.11"])],
-        );
-        applier.sync_full(&st1).expect("initial sync");
-        let st2 = ProxyState::from_snapshots(
-            &cfg,
-            std::slice::from_ref(&svc),
-            &[make_eps(&["10.244.2.10"])],
-        );
-
-        // The reconciling thread is now in ANOTHER namespace.
-        let calls = std::rc::Rc::new(Cell::new(0usize));
-        let c = calls.clone();
-        io_fault::install_route_socket(move || {
-            c.set(c.get() + 1);
-            None
-        });
-        io_fault::install_netns(move || Some(other));
-        let res = applier.apply_diff(&diff(&st1, &st2), &st2);
-        io_fault::clear();
-
-        let err = res.expect_err("foreign-namespace discovery must fail closed");
-        assert_eq!(err.kind(), NftErrorKind::Io, "{err}");
-        assert!(
-            err.to_string().contains("NETLINK_ROUTE discovery socket"),
-            "{err}"
-        );
-        assert!(
-            err.to_string().contains("(before socket creation)"),
-            "{err}"
-        );
-        assert!(err.to_string().contains("pinned namespace"), "{err}");
-        assert_eq!(
-            calls.get(),
-            0,
-            "no NETLINK_ROUTE socket may be created in a foreign namespace"
-        );
-        assert!(
-            cleaner
-                .evicted()
-                .iter()
-                .all(|t| t.service_port != NODE_PORT),
-            "no NodePort flow may be evicted from foreign-namespace discovery: {:?}",
-            cleaner.evicted()
-        );
-        assert!(
-            applier.has_pending_udp_evictions(),
-            "the NodePort eviction intent stays pending for a retry"
-        );
-
-        // Back in the pinned namespace, the retry discovers through the
-        // backend's opener (refused here by the hook: still fails closed).
-        let calls = std::rc::Rc::new(Cell::new(0usize));
-        let c = calls.clone();
-        io_fault::install_route_socket(move || {
-            c.set(c.get() + 1);
-            None
-        });
-        io_fault::install_netns(move || Some(original));
-        let res = applier.apply_diff(&diff(&st2, &st2), &st2);
-        io_fault::clear();
-        let err = res.expect_err("refused route socket");
-        assert!(err.to_string().contains("route socket refused"), "{err}");
-        assert!(
-            calls.get() >= 1,
-            "default discovery uses the backend's opener"
-        );
-        assert!(
-            cleaner
-                .evicted()
-                .iter()
-                .all(|t| t.service_port != NODE_PORT)
-        );
-        assert!(applier.has_pending_udp_evictions());
     }
 }

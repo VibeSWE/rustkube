@@ -72,10 +72,13 @@
 //!    ([`rustkube_server_single::proxy_owner`], `0600` + `fsync`), so a
 //!    restart after `SIGKILL` / power loss re-adopts the table its
 //!    predecessor left behind while a table carrying any other marker is
-//!    still refused untouched; and a clean stop (`SIGTERM`, a proxy
-//!    failure) deletes the owned table through the applier that
-//!    programmed it
-//!    ([`rk_proxy::rk_proxy_nft::ProxyNftApplier::teardown_owned_outcome`]).
+//!    still refused untouched. RC16FC-07: every stop (`SIGTERM`, restart,
+//!    upgrade, a proxy failure, a host shutdown) keeps the table for the
+//!    pods the runtime keeps running, and the next start re-adopts it; a
+//!    start without the proxy (`--disable-proxy`, or a fake runtime
+//!    without `--enable-proxy`) retires it ([`AgentProxy::OffRetireStale`]),
+//!    and `rustkube uninstall` removes it. A completed host shutdown
+//!    discards it with the kernel state.
 //! 6. **Kubelet endpoint** ([`kubelet_endpoint`]): `--node-ip`:`--kubelet-port`
 //!    serves `/containerLogs`, `/exec`, `/attach`, `/portForward`,
 //!    `/metrics/resource` and `/stats/summary` with a `kubelet-serving`
@@ -412,6 +415,17 @@ pub enum AgentProxy {
     /// (tests/sandboxes: the dataplane state is inspectable via
     /// [`FakeNftBackend::state_snapshot`]).
     Fake(Arc<FakeNftBackend>),
+    /// RC16FC-07-A2-1 / R3-5: every start without a Service proxy
+    /// (`--disable-proxy`, or a fake runtime without `--enable-proxy`): the
+    /// `inet rustkube_proxy` table a previous run from this `--data-dir`
+    /// kept on the host (its persisted owner marker) is retired before the
+    /// kubelet starts, since nothing reconciles it any more
+    /// ([`rustkube_server_single::proxy_owner::retire_persisted_owner_table`]).
+    /// Without a persisted marker nothing touches the host, so a fresh
+    /// sandbox stays host-free.
+    OffRetireStale,
+    /// [`Self::OffRetireStale`] against an in-memory backend (tests).
+    OffRetireStaleFake(Arc<FakeNftBackend>),
 }
 
 impl core::fmt::Debug for AgentProxy {
@@ -421,15 +435,21 @@ impl core::fmt::Debug for AgentProxy {
             Self::Nftables => "Nftables",
             Self::NftablesInNetns(_) => "NftablesInNetns",
             Self::Fake(_) => "Fake",
+            Self::OffRetireStale => "OffRetireStale",
+            Self::OffRetireStaleFake(_) => "OffRetireStaleFake",
         })
     }
 }
 
 impl AgentProxy {
-    /// `true` unless [`AgentProxy::Off`].
+    /// `true` when a Service proxy runs (not [`AgentProxy::Off`] or a
+    /// retiring variant).
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
-        !matches!(self, Self::Off)
+        !matches!(
+            self,
+            Self::Off | Self::OffRetireStale | Self::OffRetireStaleFake(_)
+        )
     }
 }
 
@@ -1122,10 +1142,13 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
                 .unwrap_or_else(|| PathBuf::from(rustkube_server_single::DEFAULT_RT_CGROUP_PARENT)),
         }
     };
-    cfg.proxy = if f.proxy.unwrap_or(!f.fake) {
-        AgentProxy::Nftables
-    } else {
-        AgentProxy::Off
+    cfg.proxy = match f.proxy {
+        Some(true) => AgentProxy::Nftables,
+        None if !f.fake => AgentProxy::Nftables,
+        // Without the proxy, a table an earlier proxy run from this data
+        // dir kept is retired (RC16FC-07-A2-1), whatever the runtime: a
+        // `--fake-runtime --enable-proxy` run programs the host too (R3-5).
+        _ => AgentProxy::OffRetireStale,
     };
     cfg.network_policy = match f.network_policy {
         // Native by default on a real node (`rk_proxy::NetworkPolicyMode`);
@@ -2884,12 +2907,15 @@ impl AgentHandle {
     }
 
     /// Stops the proxy, the rotator and the kubelet (pods keep running on a
-    /// real runtime). The proxy's owned `inet` table is deleted — through
-    /// the applier that programmed it, under the held [`TableOwnership`] —
-    /// before this returns, so a restart starts from a clean ruleset.
+    /// real runtime). RC16FC-07: the proxy's owned `inet` table stays
+    /// programmed, like the NetworkPolicy table, the routes and the
+    /// conflist, so the pods that keep running keep their Service and
+    /// ClusterIP traffic while no agent runs; a restart on the same
+    /// `--data-dir` re-adopts it under the node's persisted owner marker
+    /// and reconciles it with a generation cutover (never a flush).
+    /// `rustkube uninstall` removes it.
     ///
-    /// Returns the proxy's terminal error (or its table teardown failure),
-    /// if any.
+    /// Returns the proxy's terminal error, if any.
     pub async fn shutdown(self) -> Option<String> {
         self.bg.shutdown();
         if let Some(w) = self.bridge_watch {
@@ -2926,11 +2952,11 @@ impl AgentHandle {
     }
 
     /// Stops the agent the way a crash (`SIGKILL`, power loss) leaves the
-    /// Service dataplane: the proxy task is aborted mid-run, WITHOUT its
-    /// table teardown, releasing its [`TableOwnership`] lock as process
-    /// exit would; the rest stops as in [`Self::shutdown`]. The owned
-    /// `inet` table stays programmed with the node's persisted owner
-    /// marker, which a restart on the same `--data-dir` re-adopts.
+    /// Service dataplane: the proxy task is aborted mid-run (no final
+    /// reconcile), releasing its [`TableOwnership`] lock as process exit
+    /// would; the rest stops as in [`Self::shutdown`]. The owned `inet`
+    /// table stays programmed with the node's persisted owner marker,
+    /// which a restart on the same `--data-dir` re-adopts.
     pub async fn abort(mut self) {
         if let Some((_, task, _)) = self.proxy.take() {
             task.abort();
@@ -3267,8 +3293,8 @@ fn load_existing_cert(data_dir: &Path, node: &str) -> Result<Option<CertInfo>, A
         }))
 }
 
-/// A running Service proxy, its task (run loop, then owned-table
-/// teardown: [`finish_proxy_run`]), and its failure channel
+/// A running Service proxy, its task (run loop, then
+/// [`finish_proxy_run`], which keeps the owned table), and its failure channel
 /// ([`supervised`]).
 type ProxyTask = (
     ProxyHandle,
@@ -3305,11 +3331,10 @@ async fn wait_failure(mut rx: watch::Receiver<Option<String>>) -> String {
     }
 }
 
-/// Runs `controller` until `shutdown` (or a terminal failure), then deletes
-/// its owned table under `ownership` ([`finish_proxy_run`], off the async
-/// workers) before the task resolves. `ownership` lives inside the task, so
-/// aborting it ([`AgentHandle::abort`]) releases the lock with no teardown,
-/// exactly as a crash would.
+/// Runs `controller` until `shutdown` (or a terminal failure), then ends
+/// the run ([`finish_proxy_run`]: the owned table stays programmed).
+/// `ownership` lives inside the task until then, so aborting it
+/// ([`AgentHandle::abort`]) releases the lock exactly as a crash would.
 fn spawn_proxy<B: NftBackend + 'static>(
     controller: ProxyController<B>,
     ownership: TableOwnership,
@@ -3320,47 +3345,34 @@ fn spawn_proxy<B: NftBackend + 'static>(
     let (task, failed) = supervised(async move {
         let factory = SharedInformerFactory::new(client);
         let outcome = Box::pin(controller.run_retaining(&factory, shutdown)).await;
-        tokio::task::spawn_blocking(move || finish_proxy_run(outcome, &ownership))
-            .await
-            .map_err(|e| agent_err(format!("proxy teardown task: {e}")))?
+        let res = finish_proxy_run(outcome);
+        drop(ownership);
+        res
     });
     (handle, task, failed)
 }
 
-/// [`finish_proxy_run`] without the run loop's applier.
-const NO_APPLIER: &str = "proxy run loop exited without its applier: owned nftables table left \
-                          in place (never deleted through a fresh applier)";
-
-/// Ends a stopped proxy run exactly as the embedded node does: deletes the
-/// owned `inet` table through the applier the run loop handed back
-/// (`ProxyNftApplier::teardown_owned_outcome`: only a table carrying our
-/// owner marker, generation-pinned, never a foreign one) **first**,
-/// whatever the run loop returned, and only then reports the run error (a
-/// cancellation this shutdown requested is not one). Without the
-/// programming applier nothing is deleted.
+/// Ends a stopped proxy run (RC16FC-07). The agent never stops the node
+/// runtime (`--spawn-runtime` is refused), so on every exit — `SIGTERM`,
+/// restart, upgrade, or a failed run loop — the pods keep running and the
+/// owned `inet` table stays programmed with its last reconciled state:
+/// dropping the run loop's applier issues nothing. The next start
+/// re-adopts it under the node's persisted owner marker
+/// ([`launch_proxy`]) and reconciles it with a blue/green generation
+/// cutover after its informers synced, so a Service never loses its DNAT.
+/// It is deleted only by a later start without the proxy
+/// ([`AgentProxy::OffRetireStale`]) or `rustkube uninstall`; a completed
+/// host shutdown discards it with the kernel state. A same-named foreign
+/// table was refused at sync and is never touched.
 ///
 /// # Errors
-/// The run error and/or the teardown failure; a missing applier (table
-/// left in place) is always an error.
-fn finish_proxy_run<B: NftBackend>(
-    outcome: ProxyRunOutcome<B>,
-    ownership: &TableOwnership,
-) -> Result<(), AgentError> {
+/// The run error (a cancellation this shutdown requested is not one).
+fn finish_proxy_run<B: NftBackend>(outcome: ProxyRunOutcome<B>) -> Result<(), AgentError> {
     let ProxyRunOutcome { applier, result } = outcome;
-    let teardown = match applier {
-        Some(mut applier) => applier
-            .teardown_owned_outcome(ownership)
-            .map_err(|e| format!("remove proxy nftables table on shutdown: {e}")),
-        None => Err(NO_APPLIER.to_owned()),
-    };
-    let run_err = result
-        .err()
-        .filter(|e| e.kind() != ProxyErrorKind::Cancelled);
-    match (run_err, teardown) {
-        (None, Ok(_)) => Ok(()),
-        (Some(e), Ok(_)) => Err(agent_err(e.to_string())),
-        (None, Err(t)) => Err(agent_err(t)),
-        (Some(e), Err(t)) => Err(agent_err(format!("{e}; {t}"))),
+    drop(applier);
+    match result {
+        Err(e) if e.kind() != ProxyErrorKind::Cancelled => Err(agent_err(e.to_string())),
+        _ => Ok(()),
     }
 }
 
@@ -3635,6 +3647,47 @@ fn spawn_netpol<B: NftBackend + Send + 'static>(
     (handle, task, failed)
 }
 
+/// RC16FC-07-A2-1: with [`AgentProxy::OffRetireStale`] (or its fake),
+/// retires the `inet rustkube_proxy` table a previous proxy run from this
+/// `--data-dir` kept: only a table carrying the persisted owner marker,
+/// under the table lock (a running proxy refuses it), generation-pinned;
+/// foreign and unmarked tables stay. A no-op for every other mode.
+///
+/// # Errors
+/// The retirement failure (the table is then left in place).
+async fn retire_disabled_proxy_table(cfg: &AgentConfig) -> Result<(), AgentError> {
+    use rustkube_server_single::proxy_owner::{Retired, retire_persisted_owner_table};
+    let table = ProxyControllerConfig::for_node(cfg.node_name.clone()).table_name;
+    let dir = cfg.data_dir.clone();
+    let fail =
+        |e: rustkube_server_single::ServerError| agent_err(format!("retire proxy table: {e}"));
+    let retired = match &cfg.proxy {
+        AgentProxy::OffRetireStale => {
+            blocking(move || {
+                retire_persisted_owner_table(&dir, &table, || {
+                    let own = TableOwnership::acquire(&table)?;
+                    Ok((NetlinkNftBackend::open()?, own))
+                })
+                .map_err(fail)
+            })
+            .await?
+        }
+        AgentProxy::OffRetireStaleFake(backend) => {
+            let backend = Arc::clone(backend);
+            retire_persisted_owner_table(&dir, &table, || {
+                let own = backend.acquire_table_ownership(&table)?;
+                Ok((backend, own))
+            })
+            .map_err(fail)?
+        }
+        _ => return Ok(()),
+    };
+    if retired == Retired::Deleted {
+        rustkube_server_single::log::info("agent", "proxy_table_retired", "reason=proxy_disabled");
+    }
+    Ok(())
+}
+
 /// Starts `rk-proxy` over the agent's mTLS client (`None` when disabled):
 /// table ownership first (before any netlink write; a second live proxy
 /// for the same table fails here), then the backend, then the persisted
@@ -3648,7 +3701,9 @@ async fn start_proxy(
     let table = pcfg.table_name.clone();
     let data_dir = cfg.data_dir.as_path();
     let task = match &cfg.proxy {
-        AgentProxy::Off => return Ok(None),
+        AgentProxy::Off | AgentProxy::OffRetireStale | AgentProxy::OffRetireStaleFake(_) => {
+            return Ok(None);
+        }
         AgentProxy::Nftables => {
             let ownership = TableOwnership::acquire(&table)
                 .map_err(|e| agent_err(format!("proxy table ownership: {e}")))?;
@@ -4002,6 +4057,9 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
     if let Some((handle, _, _)) = &netpol {
         netpol_addon::follow_netpol_health(&cfg.node_name, handle, kubelet.health());
     }
+    // RC16FC-07-A2-1: before any pod (re)starts, a disabled proxy's kept
+    // table goes, or the agent does not start.
+    retire_disabled_proxy_table(&cfg).await?;
     kubelet.start().await?;
     if let Some(r) = &route {
         r.learn_from(client.clone(), bg.signal());
@@ -5154,6 +5212,23 @@ mod tests {
         let mut both = base.to_vec();
         both.extend_from_slice(&["--enable-proxy", "--disable-proxy"]);
         assert!(parse_args(&args(&both)).is_err());
+        // RC16FC-07-A2-1 / R3-5: every start without the proxy retires a
+        // kept table (a host operation only when a marker is persisted).
+        let mode = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            match parse_args(&args(&a)) {
+                Ok(AgentCommand::Run(cfg)) => format!("{:?}", cfg.proxy),
+                other => unreachable!("unexpected parse result: {other:?}"),
+            }
+        };
+        assert_eq!(mode(&["--disable-proxy"]), "OffRetireStale");
+        assert_eq!(
+            mode(&["--fake-runtime", "--disable-proxy"]),
+            "OffRetireStale"
+        );
+        assert_eq!(mode(&["--fake-runtime"]), "OffRetireStale");
+        assert_eq!(mode(&["--fake-runtime", "--enable-proxy"]), "Nftables");
     }
 
     #[test]
@@ -6193,14 +6268,13 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// The agent's proxy stop path ([`finish_proxy_run`], run on every
-    /// proxy exit): the owned table is deleted through the run loop's
-    /// applier — also when the run loop failed, whose error is still
-    /// reported after the delete — a requested cancellation is no error, a
-    /// missing applier deletes nothing and is always an error, and a
-    /// refused foreign same-named table is never touched.
+    /// RC16FC-07: the agent's proxy stop path ([`finish_proxy_run`], run on
+    /// every proxy exit) issues nothing: the programmed table stays exactly
+    /// as last reconciled — also when the run loop failed, whose error is
+    /// still reported — a requested cancellation is no error, and a refused
+    /// foreign same-named table is never touched.
     #[test]
-    fn finish_proxy_run_tears_down_only_the_owned_table() {
+    fn finish_proxy_run_keeps_the_owned_table() {
         use rk_proxy::ProxyError;
         use rk_proxy::rk_proxy_model::ProxyConfig;
         use rk_proxy::rk_proxy_nft::{NFPROTO_INET, OWNER_MARKER_PREFIX, ProxyNftApplier};
@@ -6215,44 +6289,29 @@ mod tests {
             )
             .unwrap()
         };
-        let present = || {
-            backend
-                .state_snapshot()
+        let outcome = |applier, result| ProxyRunOutcome { applier, result };
+
+        // Clean stop, the requested cancellation, a failed run loop or a
+        // lost applier: nothing issued, table kept as programmed.
+        let mut a = applier();
+        a.bootstrap().unwrap();
+        let (before, n) = (backend.state_snapshot(), backend.batch_count());
+        assert!(
+            before
                 .tables
                 .contains_key(&(NFPROTO_INET, table.to_owned()))
-        };
-        let outcome = |applier, result| ProxyRunOutcome { applier, result };
-        let own = backend.acquire_table_ownership(table).unwrap();
-
-        // Clean stop, or the cancellation this stop requested: deleted, Ok.
-        for result in [
-            Ok(()),
-            Err(ProxyError::new(ProxyErrorKind::Cancelled, "stop")),
-        ] {
-            let mut a = applier();
-            a.bootstrap().unwrap();
-            assert!(present());
-            finish_proxy_run(outcome(Some(a), result), &own).unwrap();
-            assert!(!present(), "owned table deleted");
-        }
-
-        // A failed run loop: deleted first, then the failure is reported.
-        let mut a = applier();
-        a.bootstrap().unwrap();
+        );
+        finish_proxy_run(outcome(Some(a), Ok(()))).unwrap();
+        let cancelled = Err(ProxyError::new(ProxyErrorKind::Cancelled, "stop"));
+        finish_proxy_run(outcome(Some(applier()), cancelled)).unwrap();
         let failed = Err(ProxyError::new(ProxyErrorKind::Dataplane, "boom"));
-        let e = finish_proxy_run(outcome(Some(a), failed), &own).unwrap_err();
+        let e = finish_proxy_run(outcome(Some(applier()), failed)).unwrap_err();
         assert!(e.to_string().contains("boom"), "{e}");
-        assert!(!present(), "deleted despite the run error");
+        finish_proxy_run::<Arc<FakeNftBackend>>(outcome(None, Ok(()))).unwrap();
+        assert_eq!(backend.batch_count(), n, "a stop issues no batch");
+        assert_eq!(backend.state_snapshot(), before, "table kept");
 
-        // No applier: nothing deleted (never through a fresh applier).
-        let mut a = applier();
-        a.bootstrap().unwrap();
-        let e = finish_proxy_run(outcome(None, Ok(())), &own).unwrap_err();
-        assert!(e.to_string().contains("without its applier"), "{e}");
-        assert!(present(), "left in place");
-        assert!(a.teardown_owned(&own).unwrap().is_some());
-
-        // A foreign same-named table: refused, and untouched by teardown.
+        // A foreign same-named table: refused, and untouched by the stop.
         let foreign = format!("{OWNER_MARKER_PREFIX}another-cluster").into_bytes();
         backend.seed_foreign_table(NFPROTO_INET, table, Some(foreign));
         let before = backend.state_snapshot();
@@ -6263,7 +6322,7 @@ mod tests {
             "{refused}"
         );
         let failed = Err(ProxyError::new(ProxyErrorKind::Dataplane, refused));
-        let e = finish_proxy_run(outcome(Some(a), failed), &own).unwrap_err();
+        let e = finish_proxy_run(outcome(Some(a), failed)).unwrap_err();
         assert!(e.to_string().contains("refuse foreign"), "{e}");
         assert_eq!(backend.state_snapshot(), before, "foreign table untouched");
     }

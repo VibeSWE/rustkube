@@ -2,6 +2,8 @@
 //! `discovery.k8s.io/v1/EndpointSlice` snapshots into [`ProxyState`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write as _};
+use std::hash::{DefaultHasher, Hasher};
 use std::net::IpAddr;
 
 use rk_api_core::{Service, ServicePort};
@@ -11,7 +13,7 @@ use crate::config::{IpCidr, ProxyConfig, validate_port};
 use crate::types::{
     BackendEndpoint, DEFAULT_CLIENT_IP_TIMEOUT_SECONDS, DispatchKey, DispatchTarget, IpFamily,
     MAX_CLIENT_IP_TIMEOUT_SECONDS, Protocol, ProxyState, ServicePortId, ServicePortRule,
-    SessionAffinity, TrafficClass, TrafficPolicy,
+    SessionAffinity, TrafficClass, TrafficPolicy, UdpSliceDigest,
 };
 
 /// Standard Kubernetes label linking an `EndpointSlice` to its owning `Service`.
@@ -69,6 +71,7 @@ impl ProxyState {
         slices: impl IntoIterator<Item = &'e EndpointSlice>,
     ) -> Self {
         let slice_index = build_slice_index(slices);
+        let udp_slices = udp_slice_digest(&slice_index);
 
         // Sort services by `(namespace, name)` so any VIP/NodePort conflict resolves
         // deterministically independent of input order.
@@ -79,9 +82,12 @@ impl ProxyState {
         });
 
         let mut state = Self::empty(config.clone());
+        state.udp_slices = udp_slices;
 
+        // One buffer for every Service port's endpoint entries.
+        let mut scratch = EndpointScratch::new();
         for svc in sorted_svcs {
-            compile_service(config, svc, &slice_index, &mut state);
+            compile_service(config, svc, &slice_index, &mut scratch, &mut state);
         }
 
         // Populate canonical dispatch maps and hairpin sets from sorted `state.services`.
@@ -113,6 +119,58 @@ fn build_slice_index<'a>(slices: impl IntoIterator<Item = &'a EndpointSlice>) ->
             .push(slice);
     }
     index
+}
+
+/// RC16FC-07-R9: the [`UdpSliceDigest`] of the indexed slices (the index
+/// holds exactly upstream's keys: an IPv4 or IPv6 slice with a non-empty
+/// service-name label, `endpointslicecache.go:311-320`).
+fn udp_slice_digest(index: &SliceIndex<'_>) -> UdpSliceDigest {
+    let mut digest = UdpSliceDigest::default();
+    for (&(_, _, family), slices) in index {
+        if !slices.iter().any(|s| slice_has_udp_endpoints(s)) {
+            continue;
+        }
+        let sum = digest.family_mut(family);
+        for slice in slices {
+            // `Debug` of the whole object, streamed into the hasher (which
+            // never fails).
+            let mut hasher = DefaultHasher::new();
+            let _ = write!(HashWriter(&mut hasher), "{slice:?}").ok();
+            *sum = sum.wrapping_add(hasher.finish());
+        }
+    }
+    digest
+}
+
+/// Whether `slice` gives a UDP `ServicePortName` at least one endpoint
+/// (upstream `endpointInfoByServicePort` and `addEndpoints`,
+/// `endpointslicecache.go:168-253`: a port with a non-zero number, any
+/// endpoint with an address; `endpointsMapFromEndpointInfo` drops a port
+/// without endpoints, :291-306). A port without a name counts as the unnamed
+/// port `""`, as this compiler resolves it ([`find_ep_port_by_name`]), and
+/// a missing protocol as the API default `TCP`.
+fn slice_has_udp_endpoints(slice: &EndpointSlice) -> bool {
+    let udp_port = slice.ports.as_deref().unwrap_or_default().iter().any(|p| {
+        ep_port_protocol_matches(p, Protocol::Udp)
+            && p.port.is_some_and(|n| validate_port(n).is_ok())
+    });
+    udp_port
+        && slice
+            .endpoints
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|e| e.addresses.as_deref().is_some_and(|a| !a.is_empty()))
+}
+
+/// Feeds formatted text into a [`Hasher`] without allocating.
+struct HashWriter<'a>(&'a mut DefaultHasher);
+
+impl fmt::Write for HashWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
 }
 
 fn extract_cluster_ips(svc: &Service) -> Vec<IpAddr> {
@@ -169,10 +227,11 @@ fn parse_session_affinity(svc: &Service) -> SessionAffinity {
     }
 }
 
-fn compile_service(
+fn compile_service<'a>(
     config: &ProxyConfig,
     svc: &Service,
-    slice_index: &SliceIndex<'_>,
+    slice_index: &SliceIndex<'a>,
+    scratch: &mut EndpointScratch<'a>,
     state: &mut ProxyState,
 ) {
     if svc.metadata.name.is_empty() {
@@ -246,6 +305,7 @@ fn compile_service(
                 internal_policy,
                 external_policy,
                 family_slices,
+                scratch,
             );
 
             let id = ServicePortId {
@@ -278,6 +338,7 @@ fn compile_service(
                 internal_endpoints: resolved.internal,
                 external_endpoints: resolved.external,
                 cluster_endpoints: resolved.cluster,
+                serving_endpoints: resolved.serving,
                 local_ready_ips: resolved.local_ready_ips,
                 local_endpoint_count: 0,
             });
@@ -388,6 +449,7 @@ struct ResolvedEndpoints {
     internal: Vec<BackendEndpoint>,
     external: Vec<BackendEndpoint>,
     cluster: Vec<BackendEndpoint>,
+    serving: Vec<BackendEndpoint>,
     local_ready_ips: BTreeSet<IpAddr>,
     app_protocol: Option<String>,
 }
@@ -399,6 +461,10 @@ struct EndpointBuckets {
     all_primary_have_zone_hints: bool,
     terminating_all: Vec<BackendEndpoint>,
     terminating_local: Vec<BackendEndpoint>,
+    /// UDP only (`track_serving`): the serving targets (upstream
+    /// `IsServing`), from the same winning entry per target as routing.
+    serving: Vec<BackendEndpoint>,
+    track_serving: bool,
     app_protocol: Option<String>,
 }
 
@@ -411,23 +477,35 @@ impl EndpointBuckets {
             all_primary_have_zone_hints: true,
             terminating_all: Vec::new(),
             terminating_local: Vec::new(),
+            serving: Vec::new(),
+            track_serving: false,
             app_protocol: None,
         }
     }
 }
 
-fn resolve_endpoints(
+/// Every addressed endpoint entry of one Service port and family:
+/// `(target, order seen, entry)`; reused across Service ports.
+type EndpointScratch<'a> = Vec<(BackendEndpoint, usize, &'a Endpoint)>;
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_endpoints<'a>(
     config: &ProxyConfig,
     sp: &ServicePort,
     protocol: Protocol,
     family: IpFamily,
     internal_policy: TrafficPolicy,
     external_policy: TrafficPolicy,
-    slices: &[&EndpointSlice],
+    slices: &[&'a EndpointSlice],
+    entries: &mut EndpointScratch<'a>,
 ) -> ResolvedEndpoints {
     let mut buckets = EndpointBuckets::new();
+    // Only UDP flows are reconciled against the serving set (upstream
+    // `CleanStaleEntries`); other protocols never pay for it.
+    buckets.track_serving = protocol == Protocol::Udp;
+    entries.clear();
 
-    for slice in slices {
+    for &slice in slices {
         let Some((target_port, slice_app_proto)) = resolve_slice_port(sp, protocol, slice) else {
             continue;
         };
@@ -442,8 +520,28 @@ fn resolve_endpoints(
             continue;
         };
         for ep in endpoints {
-            classify_endpoint(config, ep, family, target_port, &mut buckets);
+            if let Some(target) = endpoint_target(ep, family, target_port) {
+                entries.push((target, entries.len(), ep));
+            }
         }
+    }
+    // RC16FC-07-R10-2: upstream `addEndpoints` (endpointslicecache.go:
+    // 235-249) keeps ONE entry per `ip:port` before anything is
+    // categorized: the first seen, replaced by any later non-terminating
+    // one (pod IP reuse, or an endpoint moving between slices). Routing and
+    // the serving set both come from that winner, so a superseded copy can
+    // never route traffic or keep a flow.
+    entries.sort_unstable_by_key(|&(target, seq, _)| (target, seq));
+    for group in entries.chunk_by(|a, b| a.0 == b.0) {
+        let Some(&(target, _, first)) = group.first() else {
+            continue;
+        };
+        let winner = group
+            .iter()
+            .skip(1)
+            .rfind(|(_, _, ep)| !ep.conditions.terminating.unwrap_or(false))
+            .map_or(first, |&(_, _, ep)| ep);
+        classify_endpoint(config, winner, target, &mut buckets);
     }
 
     let has_node_zone = config.node_zone.is_some();
@@ -461,21 +559,38 @@ fn resolve_endpoints(
         }
     };
     let local_ready_ips = collect_unique_local_ips(&buckets);
+    // Already sorted and unique: one winner per target, in target order.
+    let serving = std::mem::take(&mut buckets.serving);
 
     ResolvedEndpoints {
         internal,
         external,
         cluster,
+        serving,
         local_ready_ips,
         app_protocol: buckets.app_protocol,
     }
 }
 
+/// The routing target of `ep` (its first address, kube-proxy's choice,
+/// with `target_port`), if it has one in `family`.
+fn endpoint_target(ep: &Endpoint, family: IpFamily, target_port: u16) -> Option<BackendEndpoint> {
+    // Per discovery.k8s.io/v1 Endpoint: kube-proxy uses ONLY the first address of each
+    // logical Endpoint entry (`endpoint.addresses.first()`).
+    let raw_addr = ep.addresses.as_deref().and_then(<[String]>::first)?;
+    let ip = raw_addr.trim().parse::<IpAddr>().ok()?;
+    if IpFamily::of_ip(ip) != family || ip.is_unspecified() {
+        return None;
+    }
+    Some(BackendEndpoint::new(ip, target_port))
+}
+
+/// Categorizes `ep`, the winning entry for `target`; called once per
+/// target, in target order.
 fn classify_endpoint(
     config: &ProxyConfig,
     ep: &Endpoint,
-    family: IpFamily,
-    target_port: u16,
+    target: BackendEndpoint,
     buckets: &mut EndpointBuckets,
 ) {
     let is_ready = ep.conditions.ready.unwrap_or(true);
@@ -483,14 +598,20 @@ fn classify_endpoint(
     // Per discovery.k8s.io/v1 EndpointConditions: omitted `serving` defaults to `true`
     // independent of `ready`.
     let is_serving = ep.conditions.serving.unwrap_or(true);
-
-    // KEP-1669: non-serving endpoints MUST NEVER receive traffic.
-    if !is_serving {
-        return;
+    if buckets.track_serving && is_serving {
+        buckets.serving.push(target);
     }
 
-    let is_primary = is_ready && !is_terminating;
-    let is_terminating_fallback = is_serving && is_terminating;
+    // RC16FC-07-R12 (audit2 R11-1): categorized as upstream kube-proxy
+    // (Kubernetes v1.37.3 `pkg/proxy/topology.go:60-81,99-122`): a Ready
+    // endpoint routes (`IsReady()`), whatever `serving` and `terminating`
+    // say; a not-Ready one is a fallback only while Serving AND
+    // Terminating (KEP-1669, used when no Ready endpoint exists). A
+    // `publishNotReadyAddresses` replacement (Ready=true with any other
+    // conditions) therefore keeps the route it won in duplicate
+    // resolution. Serving-set membership (above) uses `IsServing()` alone.
+    let is_primary = is_ready;
+    let is_terminating_fallback = !is_ready && is_serving && is_terminating;
     if !is_primary && !is_terminating_fallback {
         return;
     }
@@ -506,18 +627,6 @@ fn classify_endpoint(
             _ => (false, false),
         };
 
-    // Per discovery.k8s.io/v1 Endpoint: kube-proxy uses ONLY the first address of each
-    // logical Endpoint entry (`endpoint.addresses.first()`).
-    let Some(raw_addr) = ep.addresses.as_deref().and_then(<[String]>::first) else {
-        return;
-    };
-    let Ok(ip) = raw_addr.trim().parse::<IpAddr>() else {
-        return;
-    };
-    if IpFamily::of_ip(ip) != family || ip.is_unspecified() {
-        return;
-    }
-    let target = BackendEndpoint::new(ip, target_port);
     if is_primary {
         buckets.primary_all.push(target);
         if is_local {
@@ -576,8 +685,11 @@ fn select_policy_endpoints(
 }
 
 fn collect_unique_local_ips(buckets: &EndpointBuckets) -> BTreeSet<IpAddr> {
-    // KEP-1669: `healthCheckNodePort` counts ONLY distinct ready (non-terminating) local
-    // endpoint target IPs so external load balancers drain traffic away from terminating pods.
+    // `healthCheckNodePort` counts the distinct local Ready endpoint IPs, as upstream
+    // (Kubernetes v1.37.3 `pkg/proxy/endpointschangetracker.go:270-298`
+    // `getLocalReadyEndpointIPs`: `IsReady() && IsLocal()`, squashed by IP). A Ready
+    // terminating endpoint counts (RC16FC-07-R12-2); a node with only not-Ready
+    // (serving terminating) local endpoints reports none, so load balancers drain it.
     buckets.primary_local.iter().map(|ep| ep.ip).collect()
 }
 

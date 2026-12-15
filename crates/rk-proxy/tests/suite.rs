@@ -1927,7 +1927,9 @@ async fn r3_p2_6_graceful_shutdown_propagates_final_flush_error() {
 
 #[tokio::test]
 async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endpoint_returns() {
-    use rk_proxy_nft::{FakeConntrackCleaner, NftError, NftErrorKind, SetElemData};
+    use rk_proxy_nft::{
+        CtEntry, CtTuple, FakeConntrackCleaner, NFPROTO_IPV4, NftError, NftErrorKind, SetElemData,
+    };
 
     let mock = MockClient::with_format(ContentFormat::Protobuf);
     let udp_svc = ServiceResource(build_service(
@@ -2008,12 +2010,47 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
             .expect("sync timeout")
     );
 
-    // Step 1: `{A, B} -> {A}` succeeds in nftables while conntrack eviction FAILS!
-    cleaner.inject_error(NftError::new(
-        NftErrorKind::Io,
-        "ctnetlink",
-        "transient ct eviction failure",
-    ));
+    // Live sessions through the VIP to A, B and C.
+    let flow = |client: u8, backend: u8| {
+        let ip = |o: [u8; 4]| IpAddr::V4(Ipv4Addr::from(o));
+        let (cl, vip, be) = (
+            ip([10, 244, 2, client]),
+            ip([10, 96, 55, 1]),
+            ip([10, 244, 1, backend]),
+        );
+        CtEntry {
+            family: NFPROTO_IPV4,
+            orig: CtTuple {
+                src_ip: cl,
+                dst_ip: vip,
+                proto: 17,
+                src_port: 4000,
+                dst_port: 53,
+            },
+            reply: CtTuple {
+                src_ip: be,
+                dst_ip: cl,
+                proto: 17,
+                src_port: 5353,
+                dst_port: 4000,
+            },
+            id: None,
+        }
+    };
+    let (flow_a, flow_b, flow_c) = (flow(1, 10), flow(2, 11), flow(3, 12));
+    for f in [flow_a, flow_b, flow_c] {
+        cleaner.insert_entry(f);
+    }
+
+    // Step 1: `{A, B, C} -> {A}` succeeds in nftables while conntrack cleanup FAILS!
+    let fail = || {
+        NftError::new(
+            NftErrorKind::Io,
+            "ctnetlink",
+            "transient ct cleanup failure",
+        )
+    };
+    cleaner.inject_reconcile_error(fail());
     let eps_a = make_udp_eps("3", &["10.244.1.10"]);
     assert!(
         eps_watch_tx.push_event(ClientWatchEvent::Modified(encode_raw(
@@ -2046,9 +2083,9 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
 
     // Step 2: BEFORE the 250ms retry fires, `{A, B}` returns (restoring `B` while `C` stays removed)!
     // Because controller advanced its committed baseline to `{A}`, diff(`{A}`, `{A, B}`) MUST
-    // re-add `B` in nftables (moving back to `svc_vmap_v4` with 2 backends) AND drain the
-    // pending UDP conntrack eviction queue cleanly (evicting still-removed `C` while skipping
-    // the stale queued eviction for restored `B`!).
+    // re-add `B` in nftables (moving back to `svc_vmap_v4` with 2 backends) AND retry the
+    // owed UDP conntrack cleanup against that latest state (deleting still-removed `C`'s
+    // flow while keeping restored `B`'s).
     let eps_ab_back = make_udp_eps("4", &["10.244.1.10", "10.244.1.11"]);
     assert!(
         eps_watch_tx.push_event(ClientWatchEvent::Modified(encode_raw(
@@ -2075,10 +2112,7 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
                             && s.elements.values().any(|v| v == &want_b)
                     })
             });
-        let evicted_c = cleaner
-            .evicted()
-            .iter()
-            .any(|t| t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 1, 12)));
+        let evicted_c = !cleaner.entries().contains(&flow_c);
         if has_both_in_nft && evicted_c {
             break;
         }
@@ -2088,12 +2122,10 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert!(
-        !cleaner
-            .evicted()
-            .iter()
-            .any(|t| t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 1, 11))),
-        "restored backend B must NOT be evicted by stale delayed eviction"
+    assert_eq!(
+        cleaner.entries(),
+        vec![flow_a, flow_b],
+        "restored backend B's flow must NOT be deleted by the delayed cleanup"
     );
 
     handle.shutdown();
@@ -2889,24 +2921,28 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
     use rk_proxy_ebpf::{
         BackendVal, BpfPod, EbpfConfig, HybridDataplane, InMemoryBpfMaps, MapKind, NetnsScope,
     };
-    use rk_proxy_nft::{
-        ConntrackCleaner, NftError, NftErrorKind, UdpConntrackEviction, UdpSourceClassifier,
-    };
+    use rk_proxy_nft::{ConntrackCleaner, NftError, NftErrorKind, UdpStaleFilter};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct AlwaysFailCleaner(Arc<AtomicUsize>);
+    /// Fails every UDP cleanup after the initial sync's, with no spacing
+    /// between cleanups.
+    struct AlwaysFailCleaner(Arc<AtomicUsize>, usize);
     impl ConntrackCleaner for AlwaysFailCleaner {
-        fn evict_udp_endpoints(
-            &mut self,
-            _removed: &[UdpConntrackEviction],
-            _classifier: &UdpSourceClassifier,
-        ) -> Result<usize, NftError> {
+        fn reconcile_udp(&mut self, _filter: &UdpStaleFilter) -> Result<usize, NftError> {
+            self.1 += 1;
+            if self.1 == 1 {
+                return Ok(0);
+            }
             self.0.fetch_add(1, Ordering::SeqCst);
             Err(NftError::new(
                 NftErrorKind::Io,
                 "conntrack",
                 "injected persistent post-commit cleanup failure",
             ))
+        }
+
+        fn min_reconcile_interval(&self) -> Duration {
+            Duration::ZERO
         }
     }
 
@@ -2993,7 +3029,7 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
         .with_retry_backoff(Duration::from_millis(25), Duration::from_millis(100));
     let controller = ProxyController::new(cfg, Arc::clone(&backend))
         .expect("controller")
-        .with_conntrack_cleaner(AlwaysFailCleaner(Arc::clone(&cleaner_calls)))
+        .with_conntrack_cleaner(AlwaysFailCleaner(Arc::clone(&cleaner_calls), 0))
         .with_fast_path(HybridDataplane::from_load(Ok(maps.clone()), ebpf_cfg));
     let handle = controller.handle();
 
@@ -3187,7 +3223,10 @@ fn probe_reconcile_lister_compile_allocations() {
         ProxyState::from_snapshots(&cfg, &svcs, &slices)
     });
     assert!(state.service_count() >= 45);
-    const LISTER_COMPILE_ALLOCS_BUDGET: usize = 2_129;
+    // RC16FC-07-R3-2: +2 per UDP rule (7 here) for its serving set.
+    // RC16FC-07-R9: +1 per UDP slice (7 here) formatting it into the UDP
+    // cleanup-trigger digest.
+    const LISTER_COMPILE_ALLOCS_BUDGET: usize = 2_150;
     assert!(
         n <= LISTER_COMPILE_ALLOCS_BUDGET,
         "LISTER_COMPILE_ALLOCS measured {n}"
@@ -3211,7 +3250,10 @@ fn probe_reconcile_lister_refs_compile_allocations() {
     });
     let (services, slices) = build_43_service_homelab_corpus();
     assert_eq!(state, ProxyState::from_snapshots(&cfg, &services, &slices));
-    const LISTER_REFS_COMPILE_ALLOCS_BUDGET: usize = 1_009;
+    // RC16FC-07-R3-2: +2 per UDP rule (7 here) for its serving set.
+    // RC16FC-07-R9: +1 per UDP slice (7 here) formatting it into the UDP
+    // cleanup-trigger digest.
+    const LISTER_REFS_COMPILE_ALLOCS_BUDGET: usize = 1_030;
     assert!(
         n <= LISTER_REFS_COMPILE_ALLOCS_BUDGET,
         "LISTER_REFS_COMPILE_ALLOCS measured {n}"
@@ -3225,7 +3267,10 @@ fn probe_model_compile_allocations() {
     let (services, slices) = build_43_service_homelab_corpus();
     let (n, state) = count_allocs(|| ProxyState::from_snapshots(&cfg, &services, &slices));
     assert!(state.service_count() >= 45);
-    const MODEL_COMPILE_ALLOCS_BUDGET: usize = 1_007;
+    // RC16FC-07-R3-2: +2 per UDP rule (7 here) for its serving set.
+    // RC16FC-07-R9: +1 per UDP slice (7 here) formatting it into the UDP
+    // cleanup-trigger digest.
+    const MODEL_COMPILE_ALLOCS_BUDGET: usize = 1_028;
     assert!(
         n <= MODEL_COMPILE_ALLOCS_BUDGET,
         "MODEL_COMPILE_ALLOCS measured {n}"
@@ -3242,7 +3287,8 @@ fn probe_reconcile_target_clone_allocations() {
     let state = ProxyState::from_snapshots(&cfg, &services, &slices);
     let (n, cloned) = count_allocs(|| state.clone());
     assert_eq!(cloned, state);
-    const TARGET_CLONE_ALLOCS_BUDGET: usize = 728;
+    // RC16FC-07-R3-2: +1 per UDP rule (7 here) for its serving set.
+    const TARGET_CLONE_ALLOCS_BUDGET: usize = 735;
     assert!(
         n <= TARGET_CLONE_ALLOCS_BUDGET,
         "TARGET_CLONE_ALLOCS measured {n}"
@@ -3660,9 +3706,7 @@ fn golden_rules_and_nft_ops_digest() {
             .expect("applier")
             .with_owner_marker(format!("{OWNER_MARKER_PREFIX}golden").into_bytes())
             .expect("owner marker")
-            .with_conntrack_cleaner(cleaner.clone())
-            .with_node_port_addr_discoverer(|_| Ok(Vec::new()))
-            .with_local_route_discoverer(|| Ok(Vec::new()));
+            .with_conntrack_cleaner(cleaner.clone());
 
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut prev = ProxyState::empty(cfg.clone());
@@ -3693,7 +3737,8 @@ fn golden_rules_and_nft_ops_digest() {
             h = fnv1a64(h, format!("{:?}\n", batch.transaction.ops).as_bytes());
         }
         seen_batches = history.len();
-        h = fnv1a64(h, format!("{:?}\n", cleaner.evicted()).as_bytes());
+        let cleanups = cleaner.reconciles().len();
+        h = fnv1a64(h, format!("{cleanups:?}\n").as_bytes());
         prev = next;
     }
     assert!(

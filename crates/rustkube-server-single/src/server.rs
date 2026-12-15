@@ -712,6 +712,15 @@ where
     let owns_runtime = config.tears_down_pods_on_stop();
     let disable_agent = config.disable_agent;
 
+    // RC16FC-07-A2-1 / R3-4: without rk-proxy this run cannot reconcile a
+    // table a previous run kept; retire it before serving anything (the
+    // degraded path below returns its handle without ever starting the
+    // add-ons), failing the start closed.
+    if let Err(e) = crate::addons::retire_disabled_proxy_table(&config) {
+        shutdown_store(store).await;
+        return Err(e);
+    }
+
     // 3. Build empty SnapshotStore + authorizer chains + audit sink + not-yet-ready pipelines.
     //    The live RBAC authorizer FAILS CLOSED (non-superusers denied) whenever
     //    `rbac_syncer_healthy` is `false`; it is raised only once an authoritative
@@ -1424,6 +1433,12 @@ where
             (false, false) => "",
         };
         log::warn("server", "degraded", reason);
+        // RC16FC-07: no rk-proxy runs until the repair; retire a kept table
+        // now (fail closed), see `retire_for_degraded_boot`.
+        if let Err(e) = crate::addons::retire_for_degraded_boot(&config) {
+            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+            return Err(e);
+        }
         // F-158: no new pod is attached until `degraded_bringup` checked the
         // claim and the embedded network watcher confirmed it.
         let add_gate = embedded_add_gate(&config);
@@ -1731,7 +1746,7 @@ where
                     config.pod_cidr,
                     config.node_name
                 ));
-                let _teardown = Box::pin(addons.stop()).await;
+                let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
@@ -1743,7 +1758,7 @@ where
                     Ok(true) => None,
                     Ok(false) => local_pod_cidr,
                     Err(e) => {
-                        let _teardown = Box::pin(addons.stop()).await;
+                        let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                         cleanup_bg_and_listeners(
                             bg_shutdown,
                             bg_tasks,
@@ -1777,7 +1792,7 @@ where
                             log::quote_value(&e.to_string())
                         ),
                     );
-                    let _teardown = Box::pin(addons.stop()).await;
+                    let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                     cleanup_bg_and_listeners(
                         bg_shutdown,
                         bg_tasks,
@@ -1809,7 +1824,7 @@ where
                 );
                 kubelet_endpoint.shutdown().await;
                 let _stopped = kubelet.stop(owns_runtime).await;
-                let _teardown = Box::pin(addons.stop()).await;
+                let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
@@ -1847,7 +1862,7 @@ where
                 );
                 kubelet_endpoint.shutdown().await;
                 let _stopped = kubelet.stop(owns_runtime).await;
-                let _teardown = Box::pin(addons.stop()).await;
+                let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
@@ -1880,7 +1895,7 @@ where
         if let Some(k) = kubelet {
             let _stopped = k.stop(owns_runtime).await;
         }
-        let _teardown = Box::pin(addons.stop()).await;
+        let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
         cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
         return Err(e);
     }
@@ -2230,9 +2245,21 @@ where
             None => Ok(()),
         };
 
-        // 3. Stop the add-ons (controller manager; rk-proxy + removal of its
-        //    owned nftables table), then scheduler and in-process controllers.
-        let addons_stopped = Box::pin(core::mem::take(&mut self.addons).stop()).await;
+        // 3. Stop the add-ons (controller manager, rk-proxy), then scheduler
+        //    and in-process controllers. RC16FC-07: rk-proxy's owned
+        //    nftables table is removed only when the pods go too
+        //    (`--stop-runtime-on-exit`, a dead anchor, a node shutdown); a
+        //    default stop leaves it serving the pods the detached runtime
+        //    keeps running, for the next start to re-adopt.
+        let on_stop = crate::addons::ProxyTableOnStop::for_stop(self.owns_runtime);
+        let held_proxy = self.addons.has_proxy();
+        let mut addons_stopped = Box::pin(core::mem::take(&mut self.addons).stop(on_stop)).await;
+        // R3-4: no run removed the table (bringup never started rk-proxy, or
+        // it was off): a stop taking the pods retires a kept one itself.
+        if on_stop == crate::addons::ProxyTableOnStop::Remove && !held_proxy {
+            addons_stopped =
+                addons_stopped.and(crate::addons::retire_after_terminal_stop(&self.data_dir));
+        }
         self.bg_shutdown.shutdown();
         for task in self.bg_tasks {
             let _joined = task.await;
