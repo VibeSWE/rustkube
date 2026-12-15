@@ -1,0 +1,117 @@
+# DO NOT LAND. Run 10 missed Clippy on oversized test futures.
+# Repeat only the fixture server checks, MSRV and unproven lint/slices.
+# Controls 49556033918, unchanged production tests 49560765280.
+name: rc17-batchA-verify
+on:
+  push:
+    branches: [t3/rc17-batchA-verify-11]
+permissions:
+  contents: read
+env:
+  F320: c44d9d36bf8bbafe845bc0d6540b8c2c6ddaea62
+  F333: f9e2863a906333956b5fc74e1554f3d49225fca3
+  F347: f70ee70c68a9d01f6817dbda9d7a1358870668fa
+  SLICES_A: fc403104d3f5181fbc3b494dc223e22b7bad0a03 d3c4f3673f8b98a8e715fd58c2d89a11c801798d b254d97c02e407586d1769d383c3c5f2c28babaf d5da9f008657e909a32e385d88b5b3a6840c5f7d a1583aa4526a0c00aa62a1102611eacf2aaa610d 42fbc8539a52b0cfced094ec05088929d6e9f10e c43179d0ac3ea99acfea2d98c6254a20a6bc762f ecba30a133b9ad9f840fe7f228841fa1c0dbd5c5 0d718e47fd8b94a493c397455cd362bf8bbb9ee7 c6bfa541d3fc87458197a5b01dfbd5d66fdfbd53 94e620eb2c5785420e393f880e07c5702388d5b3 bb3218aa571128c77c5b00183fd446e7ac470053 449743b5720d3a385b9f1a933f7c9687d96ffa11
+  SLICES_B: 8a3d71c7b73c8156f155041464530e3cf2230718 0b64cc1bc5228522ca6f1c078ea08c27d17388ca 01f0e0d787aba0c473fd926e97505fc2b64776f9 a9c1748c45d17f53ef1901a76a875e4ab76ca400 0ef6d69096632771b9d3212480439b64bb08c0e4 53500129c11f61b49c35f790dd09948e94481a6a 6700cce14ae6d3efe7e9dfcd341e4a736e4a0779 a3b3c93cb9147e58cabe67893f63157cfb811a12 b097afbe2e9128388ab790aa3030fd3a1a28380e ef0d59924776862f1043561347ca505501e5b44b c9448f81cbf9991640c33ef7aae5aa90a3e365e2 655496490c08da1a0f5f6d444c86ef72c1f248d6 5c6f6a62e34373c442639d4c1ceb7e1f7ba95c78
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [server, lint, msrv, slices-a, slices-b]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Confirm input ancestry and reviewed fixture
+        run: |
+          git merge-base --is-ancestor 79de9a0db405cf432d756189b9843f8f90e53f60 "$F320"
+          git merge-base --is-ancestor "$F320" "$F333"
+          git merge-base --is-ancestor "$F333" "$F347"
+          for h in $F320 $F333 $F347; do
+            echo "$h $(git rev-parse "$h^{tree}")"
+            test "$(git rev-parse "$h:crates/rustkube-server-single/tests/suite/f320_int_or_string_crd.rs")" = 0773a2fc1745262ab4b7fd0b09e4280ae62b98d3
+          done
+          check_delta() {
+            test "$(git diff --name-only "$1" "$2")" = crates/rustkube-server-single/tests/suite/f320_r7_defaults.rs
+          }
+          check_delta bbcdea82e295fbc48704c943419ba52c743d1820 "$F320"
+          check_delta e31af9e18960e9a2d697f5aa7a3fa2021ff001f5 "$F333"
+          check_delta 81d4e896231d5c3e52787dff0e708eaa8f4b9a59 "$F347"
+
+      - name: Shipped server suite on changed test inputs
+        if: matrix.leg == 'server'
+        run: |
+          for h in $F320 $F333 $F347; do
+            git checkout -q "$h"; echo "=== head $(git log --oneline -1)"
+            suite=(cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --build-jobs 2 --no-tests=fail)
+            if [ "$h" = "$F347" ]; then
+              "${suite[@]}"
+            else
+              "${suite[@]}" -E 'test(/f333|f320/)'
+            fi
+            for i in {1..10}; do
+              echo "Refusal repeat $i on $h"
+              "${suite[@]}" -E 'test(/::f320_r6_refusal_reports_carry_no_schema_literals$/)'
+            done
+          done
+      - name: Each head - rustfmt + ci-fast + clippy (verify-crate steps 1-3)
+        if: matrix.leg == 'lint'
+        run: |
+          for h in $F320 $F333 $F347; do
+            git checkout -q "$h"; echo "=== head $(git log --oneline -1)"
+            cargo fmt --all -- --check
+            cargo --locked xtask ci-fast
+            cargo clippy --locked -p rk-dyndoc -p rk-api-meta -p rk-schema -p rk-cel -p rk-crd -p rk-admission -p rk-apiserver -p rustkube -p rustkube-server-single --no-deps --all-targets -j 2 -- -D warnings
+            cargo clippy --locked -p rk-dyndoc -p rk-api-meta -p rk-schema -p rk-cel -p rk-crd -p rk-admission -p rk-apiserver -p rustkube -p rustkube-server-single --no-deps --lib --bins -j 2 -- -D warnings
+          done
+
+      - name: Top-head Tier 1 lint and harness checks
+        if: matrix.leg == 'lint'
+        run: |
+          git checkout -q "$F347"
+          CARGO_BUILD_JOBS=2 CI_TIER1_PART=lint CI_CHECK_FMT=1 ./scripts/ci-tier1.sh
+
+      - name: Each head - MSRV 1.85.0 changed server test target
+        if: matrix.leg == 'msrv'
+        run: |
+          for h in $F320 $F333 $F347; do
+            git checkout -q "$h"; echo "=== head $(git log --oneline -1)"
+            cargo +1.85.0 check --locked -p rustkube-server-single --test suite -j 2
+          done
+
+      - name: New or replayed slices compile alone on c33b2ed41 (fmt + clippy --all-targets -D warnings over all 9 changed packages)
+        if: startsWith(matrix.leg, 'slices-')
+        run: |
+          case "${{ matrix.leg }}" in slices-a) list=$SLICES_A ;; slices-b) list=$SLICES_B ;; esac
+          for s in $list; do
+            git checkout -q "$s"; echo "=== slice $(git log --oneline -1)"
+            cargo fmt --all -- --check
+            cargo clippy --locked -p rk-dyndoc -p rk-api-meta -p rk-schema -p rk-cel -p rk-crd -p rk-admission -p rk-apiserver -p rustkube -p rustkube-server-single --no-deps --all-targets -j 2 -- -D warnings
+          done
