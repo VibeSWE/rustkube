@@ -624,7 +624,7 @@ pub enum Step {
     /// FORWARD chain, then flush and delete the chain, through this
     /// iptables tool (backend).
     DeleteForwardAccept(String),
-    /// Lazy (`MNT_DETACH`) unmount of one mount point.
+    /// Unmount of one mount point (R9-3: a plain `umount2`, never lazy).
     Unmount(PathBuf),
     /// `rmdir` of one cgroup (children first).
     RemoveCgroup(PathBuf),

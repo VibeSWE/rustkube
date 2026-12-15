@@ -115,12 +115,23 @@ fn execute_on(
 ) -> Vec<Result<(), String>> {
     crate::testhook::point("u5-plan-act");
     let mut deleted: Vec<String> = Vec::new();
+    // R9-3: mounts left in place; no mount at or above one is unmounted.
+    let mut kept_mounts: Vec<PathBuf> = Vec::new();
     let mut results = Vec::with_capacity(steps.len());
     for (i, st) in steps.iter().enumerate() {
         if !quiet {
             drop(writeln!(err, "{} {}", st.action(), st.target()));
         }
+        let below_kept = match st {
+            Step::Unmount(m) => kept_mounts.iter().find(|k| k.starts_with(m)).cloned(),
+            _ => None,
+        };
         let r = match (st, pins.get(i)) {
+            (Step::Unmount(m), _) if below_kept.is_some() => Err(format!(
+                "skipped: {}: the mount at or below it, {}, was not unmounted: left as it is",
+                m.display(),
+                below_kept.as_deref().unwrap_or(m).display()
+            )),
             (_, Some(Err(why))) if why.starts_with("skipped:") => Err(why.clone()),
             (_, Some(Err(why))) => Err(format!("skipped: {why}")),
             (Step::DeleteLink(l), _) if !deleted.contains(l) => Err(format!(
@@ -131,6 +142,9 @@ fn execute_on(
         };
         if let (Step::CniDel(a), Ok(())) = (st, &r) {
             deleted.extend(a.host_ifaces.iter().cloned());
+        }
+        if let (Step::Unmount(m), Err(_)) = (st, &r) {
+            kept_mounts.push(m.clone());
         }
         results.push(r);
     }
