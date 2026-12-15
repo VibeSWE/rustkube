@@ -27,7 +27,7 @@ jobs:
       matrix:
         sha:
           - 9e1a1b7d527d30c6b8af695047c784348fd26919
-          - 352935edaf1642e8e7fc8874b3ed32c5d872223a
+          - f060df74f7c97c791a6c21e0f55e5ceb5b8346a7
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 352935edaf1642e8e7fc8874b3ed32c5d872223a
+          ref: f060df74f7c97c791a6c21e0f55e5ceb5b8346a7
       - uses: dtolnay/rust-toolchain@1.85.0
       - name: HEAD
         run: git log --oneline -1
@@ -67,44 +67,44 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: r12b-head
-            sha: 352935edaf1642e8e7fc8874b3ed32c5d872223a
+          - name: r12c-head
+            sha: f060df74f7c97c791a6c21e0f55e5ceb5b8346a7
             server: "--skip no-test-is-skipped"
             sched: "--skip no-test-is-skipped"
             core: "--skip no-test-is-skipped"
             suite: "d26 d29 d30 fresh_ready_heartbeat_survives_restart"
           - name: nc-r11-rebased
-            sha: aa373a9f1e2aee0acdc5e05743ed919cfa185144
+            sha: c4abae21c44535f7fca24dd35c8051b3d316a4ae
             server: ""
             sched: "r11 r12"
             core: ""
             suite: ""
           - name: nc-revs-mutation
-            sha: a082d628a3828e9c8c98726d34b74da50bb1f10d
+            sha: 79a2e558557e7983e6b7ccc28f960c057559c6f5
             server: ""
             sched: "r11 r12"
             core: ""
             suite: ""
           - name: nc-none-mutation
-            sha: 159ed855fdbe1065ba54a3b0ea109a7a083423da
+            sha: ba6a2703fa96ece89aa7810efca75b84f623b9f0
             server: ""
             sched: "r11 r12"
             core: ""
             suite: ""
           - name: nc-evict-mutation
-            sha: 3ab21a758ffebc88c9d9eb9a6edda0d63ddfa59d
+            sha: bc0b26be5c41bcfbd0a1c4831efd93ae20ee7fc3
             server: ""
             sched: "r11 r12"
             core: ""
             suite: ""
           - name: nc-kernel-mutation
-            sha: 4ff9ffdb03ec0bbbb6e98ea3d86a07e6cd53356e
+            sha: 0c32f1b1769f5788fc513b2e0cd5d6c434fc34bb
             server: ""
             sched: "r11 r12"
             core: "held_node"
             suite: ""
           - name: nc-requeue-mutation
-            sha: 98110b2fc41e9bd9cce4270c0e53bd3240808adc
+            sha: 71c4a0b162daed87d831e1f322041cdf5def0e59
             server: ""
             sched: "r11 r12"
             core: ""
