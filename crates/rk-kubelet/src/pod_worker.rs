@@ -7206,6 +7206,13 @@ impl<E: KubeletEnv> Worker<E> {
         let restart_pending = !terminating
             && if app {
                 self.will_start(c, &eff)
+            } else if eff.current.is_none() {
+                // Full wipe: the empty-runtime phase already authorized a
+                // new init. Do not turn its folded 137 into a final failure
+                // before the first start, even across a failed image pull.
+                self.pod.metadata.deletion_timestamp.is_none()
+                    && self.st.wiped.contains(&c.name)
+                    && find_spec(&self.pod, &c.name).is_some_and(|(_, init)| init)
             } else {
                 // A forced init replacement survives a lost sandbox and
                 // rides on the successor intent until the launch spend.

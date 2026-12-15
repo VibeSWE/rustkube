@@ -127,6 +127,9 @@ async fn missing_or_exited(init: bool, lost: bool, real: bool) {
     } else {
         h.rt.lose_container_status(&id);
     }
+    // Keep cleanup from releasing the journal until we have inspected
+    // it alongside the terminal API status, then let cleanup complete.
+    h.vols.fail_teardowns_of(&uid, !real);
     start_kubelet(&mut h).await;
     tokio::time::sleep(LIMIT).await;
     let job = h.pod("job").expect("job");
@@ -165,6 +168,15 @@ async fn missing_or_exited(init: bool, lost: bool, real: bool) {
         if !init {
             assert!(regular_containers_done(&job, &job.status));
         }
+        h.vols.fail_teardowns_of(&uid, false);
+        wait_until("released after cleanup", LIMIT, || {
+            PriorCheckpoint::new(Arc::clone(&store))
+                .journal(&uid)
+                .is_empty()
+        })
+        .await;
+        assert_eq!(h.pod("job").expect("job").status.phase, "Failed");
+        assert_eq!(starts(&h, name).len(), usize::from(!lost));
     }
     h.kubelet.shutdown().await;
 }
@@ -184,6 +196,83 @@ async fn f340_r7_2_runtime_unknown_app_finishes() {
 async fn f340_r7_2_missing_init_finishes() {
     missing_or_exited(true, false, true).await;
     missing_or_exited(true, true, false).await;
+}
+
+async fn fresh_init(succeeds: bool) {
+    let mut h = on_store(&Arc::new(CheckpointDir::in_memory_fresh())).await;
+    let mut p = pod("job", vec![container("app")]);
+    p.spec.restart_policy = "OnFailure".to_owned();
+    let mut setup = ruled("setup");
+    setup.image_pull_policy = "Always".to_owned();
+    let image = setup.image.clone();
+    p.spec.init_containers = vec![setup];
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("running init", LIMIT, || running(&h, "job", "setup")).await;
+    h.kubelet.shutdown().await;
+    assert_eq!(starts(&h, "setup"), ["start setup#0"]);
+    let previous = h.pod("job").expect("job");
+    assert_eq!(
+        rk_kubelet::status::phase_over_empty_runtime(&previous),
+        "Pending"
+    );
+
+    let fresh = Arc::new(CheckpointDir::in_memory_fresh());
+    h.config.checkpoints = Some(Arc::clone(&fresh));
+    h.rt = Arc::new(FakeRuntime::new(Arc::clone(&h.clock)));
+    let before = h.images.pulls().len();
+    h.images.fail_pulls(&image, u32::MAX);
+    start_kubelet(&mut h).await;
+    wait_until("replay decision", LIMIT, || {
+        h.images.pulls().len() > before || h.pod("job").is_some_and(|p| p.status.phase == "Failed")
+    })
+    .await;
+    let pending = h.pod("job").expect("job").status.phase;
+    assert_eq!(
+        pending, "Pending",
+        "fresh init replay finalized before launch"
+    );
+    assert!(starts(&h, "setup").is_empty() && starts(&h, "app").is_empty());
+    h.images.fail_pulls(&image, 0);
+    wait_until("replayed init", LIMIT, || running(&h, "job", "setup")).await;
+    assert!(starts(&h, "app").is_empty());
+    assert!(
+        h.api
+            .history::<v1::Pod>(NS, "job")
+            .iter()
+            .all(|p| !matches!(p.status.phase.as_str(), "Failed" | "Succeeded"))
+    );
+    assert_eq!(
+        read_entry(&fresh, &uid, "setup").current.phase,
+        Phase::Running
+    );
+
+    let id = container_id(&uid, "setup", 0);
+    if succeeds {
+        h.rt.crash(&id, 0);
+        wait_until("app after init", LIMIT, || running(&h, "job", "app")).await;
+        assert!(
+            h.op_index("exited setup#0 code=0").expect("exit")
+                < h.op_index("start app#0").expect("app")
+        );
+        assert_eq!(starts(&h, "app"), ["start app#0"]);
+    } else {
+        // The replay exception must already have ended. A new unknown
+        // exit is a failure under Never, despite the rule for real 137.
+        h.rt.lose_container_status(&id);
+        wait_until("new init failed", LIMIT, || {
+            h.pod("job").is_some_and(|p| p.status.phase == "Failed")
+        })
+        .await;
+        assert!(starts(&h, "app").is_empty());
+    }
+    assert_eq!(starts(&h, "setup"), ["start setup#0"]);
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn f340_r7_2_full_wipe_replays_an_eligible_init() {
+    fresh_init(true).await;
+    fresh_init(false).await;
 }
 
 #[test]
