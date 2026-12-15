@@ -211,6 +211,10 @@ log "[1] K3s source: stale workers, pinned Pending Pod, hooks"
   --write-kubeconfig "$K3S_KC" --disable "servicelb,metrics-server,traefik" \
   --kube-controller-manager-arg=controllers=*,-node-ipam-controller,-node-lifecycle-controller >>"$O/k3s.log" 2>&1 & K3S_PID=$!
 for _ in $(seq 1 300); do kill -0 "$K3S_PID" 2>/dev/null || die "K3s exited: $(tail -c 300 "$O/k3s.log")"; [ -s "$K3S_KC" ] && kc "$K3S_KC" get ns default >/dev/null 2>&1 && break; sleep 1; done
+# r11 (r10 run 49433449015: both sides died "pods p-wk is forbidden: serviceaccount default not found"): wait for K3s's
+# default ServiceAccount before any Pod is created
+for _ in $(seq 1 120); do kc "$K3S_KC" get serviceaccount default -n default >/dev/null 2>&1 && break; sleep 1; done
+kc "$K3S_KC" get serviceaccount default -n default >/dev/null 2>&1 || die "K3s default ServiceAccount never appeared"
 stale_node "$K3S_KC" rkf326-wk d26 >>"$O/k3s-apply.log" 2>&1 || die "node wk"
 stale_node "$K3S_KC" rkf326-gone none >>"$O/k3s-apply.log" 2>&1 || die "node gone"
 pinned_pod "$K3S_KC" p-wk rkf326-wk >>"$O/k3s-apply.log" 2>&1 || die "pod"

@@ -110,6 +110,8 @@ spec:
   containers: [{name: c, image: "docker.io/library/busybox:1.37.0", command: ["sleep", "3600"]}]
 EOF
 }
+# the default ServiceAccount must exist before any Pod is created (r10 run 49433449015 raced it on K3s)
+for _ in $(seq 1 120); do kc get serviceaccount default -n default >/dev/null 2>&1 && break; sleep 1; done
 # probe: the VAP must refuse a taint before any worker exists (up to 30 s for the policy to go live)
 mknode rkd29-probe 10.244.200.0/24 >>"$O/apply.log" 2>&1 || die "probe node"
 vap=no; for _ in $(seq 1 30); do out=$(kc taint node rkd29-probe rkd29=probe:NoSchedule 2>&1) || { grep -q 'rkd29' <<<"$out" && { vap=yes; break; }; }
