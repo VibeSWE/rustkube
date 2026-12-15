@@ -5,7 +5,8 @@
 //! audit points that touched this stack are re-proven here: a present
 //! current container keeps its `lastState`, and a completed `OnFailure`
 //! container of a running pod lost by the runtime alone (never a full wipe)
-//! is not run again.
+//! is not run again. A runtime listing that fails publishes nothing: the
+//! previously published status stays byte-identical.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use rk_kubelet::{Kubelet, KubeletConfig};
 
 use crate::harness::{Harness, config, container, pod, wait_until};
 use crate::regressions_r5::set_image;
-use crate::stale_status::app_status;
+use crate::stale_status::{FAILING_SETUPS, app_status, imported_running};
 
 fn phase(h: &Harness) -> Option<String> {
     h.pod("web").map(|p| p.status.phase)
@@ -207,5 +208,95 @@ async fn completed_on_failure_container_lost_by_the_runtime_alone_is_not_rerun()
     check(&h, "after a kubelet restart");
     let b: Vec<v1::ContainerStatus> = app_status(&h, "b").into_iter().collect();
     assert!(b.iter().all(|s| s.state.running.is_some()), "{b:?}");
+    h.kubelet.shutdown().await;
+}
+
+// ------------------------------------------------------- failed listing
+
+/// The imported status a K3s kubelet last published: `app` running, every
+/// condition `True`.
+fn imported_all_true() -> v1::Pod {
+    let mut p = pod("web", vec![container("app")]);
+    p.status.phase = "Running".to_owned();
+    p.status.container_statuses = vec![imported_running("app", 2)];
+    p.status.conditions = [
+        "PodReadyToStartContainers",
+        "Initialized",
+        "Ready",
+        "ContainersReady",
+        "PodScheduled",
+    ]
+    .into_iter()
+    .map(|t| v1::PodCondition {
+        type_: t.to_owned(),
+        status: "True".to_owned(),
+        ..v1::PodCondition::default()
+    })
+    .collect();
+    p
+}
+
+/// Fails the pod's runtime listing for a minute: the published pod must
+/// stay byte-identical (same status, same `resourceVersion`: never
+/// rewritten), then recovers it.
+async fn listing_outage_keeps_the_published_status(h: &Harness, uid: &str, when: &str) {
+    let before = h.pod("web").expect("web");
+    h.rt.fail_container_listing_of(uid, true);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let now = h.pod("web").expect("web");
+    assert_eq!(
+        format!("{:?}", now.status),
+        format!("{:?}", before.status),
+        "{when}: status rewritten while the listing failed"
+    );
+    assert_eq!(
+        now.metadata.resource_version, before.metadata.resource_version,
+        "{when}: pod written while the listing failed"
+    );
+    h.rt.fail_container_listing_of(uid, false);
+}
+
+/// A runtime listing that fails (timeout, runtime error) generates and
+/// publishes no status. Upstream caches the `GetPodStatus` error
+/// (`pleg/generic.go:520-543`) and the pod worker returns before `SyncPod`
+/// (`pod_workers.go:1288-1295`), so neither `generateAPIPodStatus`
+/// (`kubelet.go:2108`) nor `SetPodStatus` (`:2122`, `:2135`) runs: the
+/// previously published status stays byte-identical — for a running pod
+/// (never reported as vanished), and for an imported pod whose volumes
+/// cannot be set up (no sandbox attempted yet) after its corrected status
+/// was published.
+#[tokio::test(start_paused = true)]
+async fn failed_listing_leaves_the_published_status_byte_identical() {
+    let h = Harness::start().await;
+    let uid = h
+        .create_pod(&pod("web", vec![container("app")]))
+        .metadata
+        .uid;
+    wait_until("running and ready", Duration::from_secs(60), || {
+        app_status(&h, "app").is_some_and(|s| s.state.running.is_some() && s.ready)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    listing_outage_keeps_the_published_status(&h, &uid, "running").await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(
+        app_status(&h, "app").is_some_and(|s| s.state.running.is_some() && s.ready),
+        "{:?}",
+        app_status(&h, "app")
+    );
+    h.kubelet.shutdown().await;
+
+    let h = Harness::build(config());
+    let uid = h.create_pod(&imported_all_true()).metadata.uid;
+    h.vols.fail_setups(FAILING_SETUPS);
+    h.kubelet.start().await.expect("start");
+    wait_until(
+        "vanished container reported",
+        Duration::from_secs(60),
+        || app_status(&h, "app").is_some_and(|s| s.state.running.is_none()),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    listing_outage_keeps_the_published_status(&h, &uid, "imported, no sandbox").await;
     h.kubelet.shutdown().await;
 }

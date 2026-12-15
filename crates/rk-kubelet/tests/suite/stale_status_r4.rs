@@ -294,6 +294,20 @@ async fn external_terminal_phase_supersedes_a_pending_running_delivery() {
 /// still starts the new image — never `Succeeded` on the old exit.
 #[tokio::test(start_paused = true)]
 async fn owed_replacement_without_any_delivered_status_starts_the_new_image() {
+    owed_replacement_without_any_delivered_status(false).await;
+}
+
+/// The same with the replacement's image pull failing, so no replacement
+/// record exists at all (no `Created` container to retry): after the
+/// kubelet restart only the durable journal obligation recorded before the
+/// stop says the old clean exit is not final.
+#[tokio::test(start_paused = true)]
+async fn owed_replacement_survives_a_failed_pull_without_any_delivered_status() {
+    owed_replacement_without_any_delivered_status(true).await;
+}
+
+async fn owed_replacement_without_any_delivered_status(fail_pull: bool) {
+    const NEW: &str = "registry.local/app:2.0";
     let (cfg, _store) = durable_config();
     let mut h = Harness::start_with(cfg).await;
     h.rt.script(
@@ -309,14 +323,36 @@ async fn owed_replacement_without_any_delivered_status_starts_the_new_image() {
         !h.ops_matching("start app#0").is_empty()
     })
     .await;
-    h.rt.fail_starts("app", 1);
-    set_image(&h, false, "registry.local/app:2.0");
-    wait_until("replacement start failed", Duration::from_secs(60), || {
-        !h.ops_matching("start_failed app").is_empty()
-    })
-    .await;
+    if fail_pull {
+        h.images.fail_pulls(NEW, u32::MAX);
+    } else {
+        h.rt.fail_starts("app", 1);
+    }
+    set_image(&h, false, NEW);
+    if fail_pull {
+        wait_until("old attempt stopped", Duration::from_secs(60), || {
+            h.containers_named(&uid, "app")
+                .iter()
+                .all(|c| !c.is_running())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            h.containers_named(&uid, "app")
+                .iter()
+                .all(|c| c.attempt == 0),
+            "a replacement was created: {:?}",
+            h.rt.op_names()
+        );
+    } else {
+        wait_until("replacement start failed", Duration::from_secs(60), || {
+            !h.ops_matching("start_failed app").is_empty()
+        })
+        .await;
+    }
     restart(&mut h).await;
     h.api.clear_faults();
+    h.images.fail_pulls(NEW, 0);
     wait_until("replacement running", Duration::from_secs(120), || {
         h.containers_named(&uid, "app")
             .iter()
@@ -325,7 +361,7 @@ async fn owed_replacement_without_any_delivered_status_starts_the_new_image() {
     .await;
     let info = h.containers_named(&uid, "app").pop().expect("container");
     let cfg = h.rt.container_config(&info.id).expect("cfg");
-    assert_eq!(cfg.image.image, "registry.local/app:2.0");
+    assert_eq!(cfg.image.image, NEW);
     assert!(
         web_history(&h)
             .iter()
@@ -496,6 +532,11 @@ async fn successful_drain_survives_an_immediate_restart() {
 /// attempt 3 is counted once (kubelet_pods.go:2660-2676, the F-340 r4
 /// journal rule), so the replacement is attempt 4 — attempt, container id,
 /// log path and `restartCount` agree, also after another kubelet restart.
+/// The state says the same: `lastState` is attempt 3's loss (137
+/// `ContainerStatusUnknown` under attempt 3's container ID, upstream
+/// `convertContainerStatus` carrying the previous termination,
+/// `kubelet_pods.go:2337-2351`), and the surviving `0.log` is left as it
+/// was — no earlier attempt's log is reused.
 #[tokio::test(start_paused = true)]
 async fn replacement_continues_from_the_local_count_not_the_log_fallback() {
     let (mut cfg, _store) = durable_config();
@@ -563,6 +604,21 @@ async fn replacement_continues_from_the_local_count_not_the_log_fallback() {
         );
     };
     check(&h, "replacement");
+    let lost = |h: &Harness, when: &str| {
+        let s = app_status(h, "app").expect("status");
+        let t = s.last_state.terminated.as_deref();
+        assert!(
+            t.is_some_and(|t| t.exit_code == 137
+                && t.reason == "ContainerStatusUnknown"
+                && t.container_id.ends_with(&last)),
+            "{when}: lastState is not attempt 3's loss: {s:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("0.log")).expect("0.log"),
+            b"old\n",
+            "{when}: 0.log reused"
+        );
+    };
     assert!(
         h.ops_matching("create app#1").len() == 1,
         "attempt 1 reused: {:?}",
@@ -575,11 +631,13 @@ async fn replacement_continues_from_the_local_count_not_the_log_fallback() {
         })
     })
     .await;
+    lost(&h, "published");
     restart(&mut h).await;
     tokio::time::sleep(Duration::from_secs(30)).await;
     check(&h, "after another restart");
     let s = app_status(&h, "app").expect("status");
     assert_eq!(s.restart_count, 4, "{s:?}");
+    lost(&h, "after another restart");
     h.kubelet.shutdown().await;
     std::fs::remove_dir_all(&logs).ok();
 }
