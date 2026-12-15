@@ -6011,7 +6011,7 @@ impl<E: KubeletEnv> Worker<E> {
         // (never an id or log reused after a lost or rebuilt history).
         let next = exited
             .attempt
-            .saturating_add(1)
+            .saturating_add(2)
             .max(self.first_attempt(&c.name).await);
         let started = Box::pin(self.start(c, next, init)).await?;
         // A refused create/start already advanced this same backoff in
