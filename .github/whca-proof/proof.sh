@@ -334,7 +334,13 @@ EOF
 R101=()
 for r in wild_internal wild_multilabel wild_single_ok v4mapped_san ipv4_san ip_dns_san; do
   case $r in
-    wild_*) s="rkwh-r101-${r//_/-}"; r101svc "$s" "${RPORT[$r]}" || log "r101 service $s failed"; cc="service: {name: $s, namespace: $NS, port: 443, path: /validate}" ;;
+    wild_*) s="rkwh-r101-${r//_/-}"; r101svc "$s" "${RPORT[$r]}" || log "r101 service $s failed"
+      # r3: the RustKube venue runs --no-proxy, so a Service reference (ClusterIP) never connects (r2: context deadline
+      # exceeded on both sides before any TLS check). RustKube sides dial a url with the SAME name the service form
+      # verifies (<svc>.<ns>.svc), mapped to this runner in /etc/hosts; kind keeps the service form.
+      if [ "$SIDE" = kind ]; then cc="service: {name: $s, namespace: $NS, port: 443, path: /validate}"
+      else grep -q " $s.$NS.svc\$" /etc/hosts || echo "$IP $s.$NS.svc" >>/etc/hosts
+        cc="url: \"https://$s.$NS.svc:${RPORT[$r]}/validate\""; fi ;;
     v4mapped_san|ip_dns_san) cc="url: \"https://$IP:${RPORT[$r]}/validate\"" ;;
     ipv4_san) cc="url: \"https://[::ffff:$IP]:${RPORT[$r]}/validate\"" ;;
   esac
@@ -360,7 +366,10 @@ for e in "${R101[@]}"; do
   st=FAIL
   if [ "$wantcalls" = 0 ]; then [ "$oc" = "$want" ] && [ "$calls" -eq 0 ] && st=PASS; else [ "$oc" = "$want" ] && [ "$calls" -ge 1 ] && st=PASS; fi
   name="whca_r101_${r}_validating_$p"
-  case_line "$name" "$st" "[WEBHOOK-CA-LEAF-R1-01] SAN ${RSAN[$r]}, dial $( [ "${r#wild}" != "$r" ] && echo "service rkwh-r101-${r//_/-}.$NS.svc" || { [ "$r" = ipv4_san ] && echo "url [::ffff:$IP]" || echo "url $IP"; } ): outcome=$oc hook_calls=$calls tls_errors_at_hook=$tlse (predicted Go: $want; the VAL row compares with kind) :: kubectl rc=$rc: $(tr '\n' ' ' <<<"$out" | cut -c1-240)"
+  why=$(tr '\n' ' ' <<<"$out" | sed -n 's/.*failed to call webhook: //p' | cut -c1-400); [ -n "$why" ] || why=$(tr '\n' ' ' <<<"$out" | cut -c1-300)
+  dial="url $IP"; [ "$r" = ipv4_san ] && dial="url [::ffff:$IP]"
+  if [ "${r#wild}" != "$r" ]; then if [ "$SIDE" = kind ]; then dial="service rkwh-r101-${r//_/-}.$NS.svc"; else dial="url https://rkwh-r101-${r//_/-}.$NS.svc (/etc/hosts -> $IP)"; fi; fi
+  case_line "$name" "$st" "[WEBHOOK-CA-LEAF-R1-01] SAN ${RSAN[$r]}, dial $dial: outcome=$oc hook_calls=$calls tls_errors_at_hook=$tlse (predicted Go: $want; the VAL row compares with kind) :: kubectl rc=$rc; refusal: $why"
   val "$name" "$oc calls=$([ "$calls" -ge 1 ] && echo yes || echo no)"
 done
 grep "tls-error" "$R/hook.log" | tail -5 | sed 's/^/  hook: /' | tee -a "$O/proof.log"
