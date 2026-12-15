@@ -507,6 +507,18 @@ fn carried_last_state(pod: &v1::Pod, name: &str, id: &str) -> Option<v1::Contain
     own.or(ps.last_state.terminated.as_deref()).cloned()
 }
 
+/// F-330: the journal's last attempt stands in for the runtime's older
+/// incarnation only when it is the attempt right before the current one
+/// (upstream `kubelet_pods.go:2733-2737`); after a lost attempt in between
+/// (never journaled as exited) `lastState` is carried from the previous
+/// status instead, as upstream does (`kubelet_pods.go:2660-2676`, carried by
+/// `:2339-2350`).
+fn last_is_predecessor(e: &Entry) -> bool {
+    e.last
+        .as_ref()
+        .is_some_and(|l| !l.synthetic && l.attempt.saturating_add(1) == e.current.attempt)
+}
+
 /// F-340: whether a journal attempt's termination has no message to read
 /// back (rebuilt from the published status, or lost with its record).
 fn quiet_attempt(a: &crate::container_journal::Attempt) -> bool {
@@ -7054,13 +7066,9 @@ impl<E: KubeletEnv> Worker<E> {
                 inc.current = Some(e.info(&self.uid));
             }
             let rt_attempt = inc.current.as_ref().map(|x| x.attempt);
-            // F-330: only the attempt right before the current one stands in
-            // for an older incarnation (kubelet_pods.go:2660-2676, :2733-2737).
             if inc.previous.is_none()
                 && rt_attempt == Some(e.current.attempt)
-                && e.last.as_ref().is_some_and(|l| {
-                    !l.synthetic && l.attempt.saturating_add(1) == e.current.attempt
-                })
+                && last_is_predecessor(e)
             {
                 inc.previous = e.last_info(&self.uid);
                 quiet_previous = e.last.as_ref().is_some_and(quiet_attempt);
