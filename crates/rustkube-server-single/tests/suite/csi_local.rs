@@ -365,7 +365,12 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
         .await
         .unwrap()
         .expect("unpublish + unstage");
-    assert!(driver.publications().is_empty());
+    // rc17 audit2 r9 R9-1: the pod's removal completes after its own
+    // unpublish; the stage follows once NodeUnstageVolume completed.
+    eventually("the stage and publication released", || async {
+        driver.publications().is_empty().then_some(())
+    })
+    .await;
     node_csi.shutdown();
 
     // Delete: PV and backing directory are removed.
@@ -2663,7 +2668,12 @@ async fn generic_ephemeral_volume_mounts_through_the_kubelet_and_refuses_a_forei
         .await
         .unwrap()
         .expect("unpublish + unstage");
-    assert!(driver.publications().is_empty());
+    // rc17 audit2 r9 R9-1: the pod's removal completes after its own
+    // unpublish; the stage follows once NodeUnstageVolume completed.
+    eventually("the stage and publication released", || async {
+        driver.publications().is_empty().then_some(())
+    })
+    .await;
 
     // Foreign claim squatting the derived name: never resolved, never mounted.
     create(r, &claim("squat-data", "eph-imm")).await;
