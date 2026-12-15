@@ -349,7 +349,10 @@ impl HaConfig {
             max_snapshot_raw_bytes: 8 << 30,
             chain_break: ChainBreakPolicy::TruncateToPrefix,
             forward_writes: false,
-            mark_slots_from_start: true,
+            // Preserve the F-050 reversible downgrade boundary for existing "HL"
+            // deployments; mark slots still activate on the first WAL v3 entry or
+            // when explicitly opted in for fresh clusters.
+            mark_slots_from_start: false,
             seed_fence: None,
             secondary_index: None,
         }

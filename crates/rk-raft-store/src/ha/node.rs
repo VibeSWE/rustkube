@@ -162,7 +162,10 @@ impl NodeConfig {
             max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
             pre_vote: true,
             check_quorum: true,
-            lease_read: true,
+            // Disabled by default: Raft LeaseRead requires persistent follower-side
+            // restart fencing and bounded clock-rate skew across members. Coalesced
+            // ReadIndex (`ReadBatch`) is strictly linearizable and enabled by default.
+            lease_read: false,
             read_timeout_ticks: 30,
             seed: 0x5eed,
             boot_nonce: 0,
@@ -413,10 +416,8 @@ struct Progress {
     /// In-flight `Append` entries: `(last_index, sent_at_ms)`.
     inflight: VecDeque<(u64, u64)>,
     probe_sent: bool,
-    /// Monotonic `now_ms` when the outstanding probe `Append` was sent.
-    probe_sent_ms: Option<u64>,
-    /// Highest leader-clock `sent_ms` of a current-term `Heartbeat` or `Append` that
-    /// this peer has acknowledged (for monotonic leader `LeaseRead`).
+    /// Highest leader-clock `sent_ms` of a current-term `Heartbeat` that
+    /// this peer has acknowledged (for opt-in monotonic leader `LeaseRead`).
     lease_ack_ms: Option<u64>,
     recent_active: bool,
     /// `recent_active` of the previous check-quorum window.
@@ -445,7 +446,6 @@ impl Progress {
             state: PState::Probe,
             inflight: VecDeque::new(),
             probe_sent: false,
-            probe_sent_ms: None,
             lease_ack_ms: None,
             recent_active: false,
             was_active: false,
@@ -463,7 +463,6 @@ impl Progress {
         self.next = next.max(self.matched + 1);
         self.inflight.clear();
         self.probe_sent = false;
-        self.probe_sent_ms = None;
         self.snap = None;
         self.verify_sent = None;
         self.stuck_rounds = 0;
@@ -573,6 +572,10 @@ pub struct RaftNode {
     hb_sent: VecDeque<(u64, u64)>,
     follower_reads: BTreeMap<u64, u32>,
     transfer: Option<(NodeId, u32)>,
+    /// Term in which `TimeoutNow` was sent; bans opt-in lease reads for the
+    /// remainder of that leadership term so a delayed `TimeoutNow` cannot
+    /// bypass follower election protection while a reacquired lease is active.
+    transfer_sent_term: u64,
     inbound: Option<Assembly>,
     installing: Option<(NodeId, u64, u64)>,
     /// Lightweight metadata of the newest eligible on-disk snapshot send source.
@@ -693,6 +696,7 @@ impl RaftNode {
             hb_sent: VecDeque::new(),
             follower_reads: BTreeMap::new(),
             transfer: None,
+            transfer_sent_term: 0,
             inbound: None,
             installing: None,
             snap_meta: None,
@@ -772,6 +776,7 @@ impl RaftNode {
             && self.commit >= self.term_start
             && self.applied >= self.commit
             && self.transfer.is_none()
+            && self.transfer_sent_term != self.term
             && self.latest_conf_index() <= self.commit
             && self.lease_until_ms.is_some_and(|until| self.now_ms < until)
     }
@@ -781,7 +786,6 @@ impl RaftNode {
         self.hb_sent.clear();
         for p in self.progress.values_mut() {
             p.lease_ack_ms = None;
-            p.probe_sent_ms = None;
         }
     }
 
@@ -1886,9 +1890,15 @@ impl RaftNode {
     /// an `Append` checks it: a heartbeat committing beyond `verified` makes the follower
     /// reject at that index instead, and the leader re-probes from there.
     fn heartbeat_commit(&mut self, from: NodeId, commit: u64) {
+        // Freeze commit advancement while an asynchronous snapshot install is
+        // in flight so the event loop cannot apply a suffix above the snapshot
+        // and then have install completion regress `self.applied` back to `S`.
+        if self.installing.is_some() {
+            return;
+        }
         let bound = self.verified.min(self.log.last_index());
         self.commit_to(commit.min(bound));
-        if commit > self.commit && self.installing.is_none() {
+        if commit > self.commit {
             let body = MsgBody::AppendResp {
                 reject: true,
                 index: commit,
@@ -2203,7 +2213,6 @@ impl RaftNode {
                 }
                 (PState::Probe, _) => {
                     pr.probe_sent = true;
-                    pr.probe_sent_ms = Some(sent_ms);
                 }
                 _ => {}
             }
@@ -2411,11 +2420,9 @@ impl RaftNode {
             pr.next = pr.next.max(index + 1);
             progressed = true;
         }
-        let mut acked_sent_ms: Option<u64> = None;
-        while let Some(&(hi, sent_ms)) = pr.inflight.front() {
+        while let Some(&(hi, _sent_ms)) = pr.inflight.front() {
             if hi <= index {
                 pr.inflight.pop_front();
-                acked_sent_ms = Some(acked_sent_ms.map_or(sent_ms, |a| a.max(sent_ms)));
             } else {
                 break;
             }
@@ -2423,20 +2430,11 @@ impl RaftNode {
         pr.inflight.retain(|&(i, _)| i > index);
         if pr.state == PState::Probe {
             pr.probe_sent = false;
-            if let Some(ms) = pr.probe_sent_ms.take() {
-                acked_sent_ms = Some(acked_sent_ms.map_or(ms, |a| a.max(ms)));
-            }
             if progressed {
                 pr.state = PState::Replicate;
             }
         }
-        if let Some(ms) = acked_sent_ms {
-            pr.lease_ack_ms = Some(pr.lease_ack_ms.map_or(ms, |a| a.max(ms)));
-        }
         let caught_up = pr.matched >= self.log.last_index();
-        if acked_sent_ms.is_some() {
-            self.refresh_lease();
-        }
         if progressed && self.maybe_commit() {
             self.broadcast_append(true);
             self.maybe_step_down_removed_leader();
@@ -2446,6 +2444,8 @@ impl RaftNode {
         }
         if let Some((target, _)) = self.transfer {
             if target == from && caught_up {
+                self.transfer_sent_term = self.term;
+                self.invalidate_lease();
                 self.send(from, self.term, MsgBody::TimeoutNow);
             }
         }
@@ -2787,6 +2787,7 @@ impl RaftNode {
         // forced vote): immediately invalidate the leader lease.
         self.invalidate_lease();
         if self.match_index(target) == Some(self.log.last_index()) {
+            self.transfer_sent_term = self.term;
             self.send(target, self.term, MsgBody::TimeoutNow);
         } else {
             self.send_append(target, true);
@@ -2994,11 +2995,14 @@ impl RaftNode {
             // its partial buffer): rewind the stream to what it really has.
             s.acked = next;
             s.sent = next;
+        } else if next == s.acked && next < s.sent {
+            // Duplicate acknowledgement below our send high-water mark: rewind to
+            // retransmit from the acknowledged offset.
+            s.sent = next;
         } else {
+            // Advancing partial acknowledgement: preserve the send high-water mark
+            // so already in-flight chunks are not needlessly retransmitted.
             s.acked = next;
-            if next < s.sent && next == s.acked {
-                s.sent = next;
-            }
         }
         self.pump_snapshot(from);
     }
@@ -3454,24 +3458,7 @@ mod lease_and_read_tests {
         settle(&mut nodes, 3_000, true);
         assert!(nodes[l].has_valid_lease());
 
-        // 4. Leadership transfer immediately invalidates lease.
-        let peer_id = if nodes[l].id() == 1 { 2 } else { 1 };
-        nodes[l].transfer_leader(peer_id).unwrap();
-        assert!(
-            !nodes[l].has_valid_lease(),
-            "leadership transfer must invalidate leader lease immediately"
-        );
-        // Drop the outgoing TimeoutNow and cancel transfer so we can continue testing this leader.
-        let _ = nodes[l].take_ready();
-        nodes[l].transfer = None;
-        nodes[l].set_now_ms(3_100);
-        for _ in 0..nodes[l].config().heartbeat_ticks {
-            nodes[l].tick();
-        }
-        settle(&mut nodes, 3_100, true);
-        assert!(nodes[l].has_valid_lease());
-
-        // 5. Membership / config change immediately invalidates lease.
+        // 4. Membership / config change immediately invalidates lease.
         let change = ConfChange::AddLearner(4);
         let next_m = nodes[l].membership().apply(change).unwrap();
         let (term, idx) = nodes[l].next_entry_pos();
@@ -3489,6 +3476,26 @@ mod lease_and_read_tests {
         }
         settle(&mut nodes, 3_200, true);
         assert!(nodes[l].has_valid_lease());
+
+        // 5. Leadership transfer (`TimeoutNow`) permanently bans lease for the rest of this term
+        // even after transfer expires and heartbeats continue.
+        let peer_id = if nodes[l].id() == 1 { 2 } else { 1 };
+        nodes[l].transfer_leader(peer_id).unwrap();
+        assert!(
+            !nodes[l].has_valid_lease(),
+            "leadership transfer must invalidate leader lease immediately"
+        );
+        let _ = nodes[l].take_ready();
+        nodes[l].transfer = None;
+        nodes[l].set_now_ms(3_300);
+        for _ in 0..nodes[l].config().heartbeat_ticks {
+            nodes[l].tick();
+        }
+        settle(&mut nodes, 3_300, true);
+        assert!(
+            !nodes[l].has_valid_lease(),
+            "after TimeoutNow, leader lease must stay disabled for the remainder of the term"
+        );
 
         // 6. Step-down (higher term) immediately invalidates lease.
         let higher_term = nodes[l].term() + 1;

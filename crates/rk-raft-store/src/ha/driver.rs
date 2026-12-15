@@ -184,6 +184,10 @@ impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
 
     /// A client request.
     pub fn submit(&mut self, id: ReqId, req: Request) {
+        // Always refresh the monotonic clock BEFORE evaluating any read or
+        // non-mutating proposal outcome so a stalled event loop never reads a
+        // stale timestamp from the previous `poll()`.
+        self.replica.set_now_ms(self.clock.now_ms());
         // Reads never need WAL v3 capability; writes check the lock-free transport
         // generation so `TlsTransport.inner.peers` is never locked on steady-state submits.
         if !matches!(req, Request::Read) {

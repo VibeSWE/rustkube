@@ -1576,7 +1576,9 @@ impl MvccCacher {
 
         drop(snap);
 
-        // 1. History first: push all revisions under a single ring write lock.
+        // 1. History first: push all revisions under a single ring write lock,
+        //    deferring atomic `core.floor` publication until after `core.current`
+        //    exposes the new head so readers never observe `floor > head`.
         let now = self.now();
         let (floor, forced, evicted) = {
             let mut ring = write(&core.ring);
@@ -1594,17 +1596,6 @@ impl MvccCacher {
                 ring.evicted_bytes(),
             )
         };
-        let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
-        if floor > prev_floor {
-            lock(&core.pins).prune_overlay_below(floor);
-            core.note_history_evicted(floor, evicted);
-        }
-        if forced > 0 {
-            report_overflow(Overflow::RingForced {
-                revisions: forced,
-                floor: Revision(floor),
-            });
-        }
 
         // 2. Publish final snapshot atomically with secondary index.
         let next = Arc::new(Snapshot { rev: rev_u64, tree });
@@ -1643,6 +1634,20 @@ impl MvccCacher {
             None => *write(&core.current) = next,
         }
         w.reset_label_scratch();
+
+        // Publish the updated ring floor only after `core.current` exposes
+        // `rev_u64`, so concurrent readers cannot see a floor beyond the head.
+        let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
+        if floor > prev_floor {
+            lock(&core.pins).prune_overlay_below(floor);
+            core.note_history_evicted(floor, evicted);
+        }
+        if forced > 0 {
+            report_overflow(Overflow::RingForced {
+                revisions: forced,
+                floor: Revision(floor),
+            });
+        }
 
         #[cfg(test)]
         if let Some(hook) = lock(&core.before_fanout).as_ref() {

@@ -460,6 +460,10 @@ impl TlsTransport {
             if a.0 != addr {
                 *a = (addr, a.1 + 1);
                 q.addr_gen.store(a.1, Ordering::Release);
+                // Clear capabilities synchronously so immediate proposals never
+                // observe the previous endpoint's WAL v3 advertisement before
+                // the sender loop wakes up.
+                clear_peer_caps(&self.inner, q);
                 drop(a);
                 q.ready.notify_all();
             }
@@ -1055,12 +1059,18 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
                 Ok((d, cap)) => {
                     inner.counters.connects.fetch_add(1, Ordering::Relaxed);
                     backoff = cfg.backoff_min;
-                    let prev = q.wal_v3.swap(cap.wal_v3, Ordering::Release);
-                    q.zstd.store(cap.zstd, Ordering::Release);
-                    if prev != cap.wal_v3 {
-                        inner.wal_v3_gen.fetch_add(1, Ordering::Release);
+                    // Only publish negotiated capabilities if the peer was not
+                    // re-addressed while this handshake was in flight.
+                    if q.addr_gen.load(Ordering::Acquire) == generation {
+                        let prev = q.wal_v3.swap(cap.wal_v3, Ordering::Release);
+                        q.zstd.store(cap.zstd, Ordering::Release);
+                        if prev != cap.wal_v3 {
+                            inner.wal_v3_gen.fetch_add(1, Ordering::Release);
+                        }
+                        conn = Some(d);
+                    } else {
+                        close_dialed(d);
                     }
-                    conn = Some(d);
                 }
                 Err(_unreachable) => {
                     retry_at = Instant::now() + backoff;

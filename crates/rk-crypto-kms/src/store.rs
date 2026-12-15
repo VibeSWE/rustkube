@@ -314,11 +314,6 @@ impl DrainWaiters {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    #[inline]
-    fn has_waiters(&self) -> bool {
-        self.count.load(Ordering::SeqCst) != 0
-    }
-
     /// Registers (or refreshes) drain `id`'s waker until the next wake.
     fn register(&self, id: u64, w: &Waker) {
         let mut ws = self.waiters();
@@ -845,17 +840,12 @@ impl<S: KvStore> EncryptedKvStore<S> {
     /// rule was removed before its data was rotated to identity).
     pub async fn txn_typed(&self, mut req: TxnRequest) -> Result<TxnOutcome, EncStoreError> {
         let (cfg, token) = self.begin_write();
-        let covered = cfg.chain_for(&req.key).is_some();
         let plain = encrypt_op(&cfg, &req.key, &mut req.op)?;
-        // Unencrypted keys with no active rotation drain execute inline (0 `Box::pin`
-        // allocations) while still holding `WriteToken`'s atomic epoch registration.
-        let outcome = if !covered && !self.cell.drains.has_waiters() {
-            let res = self.inner.txn(req).await?;
-            drop(token);
-            res
-        } else {
-            self.fenced_txn(token, req).await?
-        };
+        // Always route through `Fenced` so cancelling the caller future while
+        // the backend transaction is still pending cannot release `WriteToken`
+        // early and allow a concurrently started encryption rotation to miss a
+        // late-committing plaintext write.
+        let outcome = self.fenced_txn(token, req).await?;
         match outcome {
             TxnOutcome::Committed {
                 rev,
@@ -883,23 +873,13 @@ impl<S: KvStore> EncryptedKvStore<S> {
         // Sparse list of `(op_index, plaintext)` kept lazy (`Vec::new()`) so unencrypted
         // batches allocate 0 bytes.
         let mut plains: Vec<(usize, Bytes)> = Vec::new();
-        let mut any_covered = false;
         for (i, op) in req.ops.iter_mut().enumerate() {
-            if cfg.chain_for(&op.key).is_some() {
-                any_covered = true;
-            }
             if let Some(plain) = encrypt_op(&cfg, &op.key, &mut op.op)? {
                 plains.push((i, plain));
             }
         }
-        let mut resp = if !any_covered && !self.cell.drains.has_waiters() {
-            let res = self.inner.batch_txn(req).await?;
-            drop(token);
-            res
-        } else {
-            let inner = Arc::clone(&self.inner);
-            Fenced::new(token, async move { inner.batch_txn(req).await }).await?
-        };
+        let inner = Arc::clone(&self.inner);
+        let mut resp = Fenced::new(token, async move { inner.batch_txn(req).await }).await?;
         let rev = resp.rev;
         let mut plains = plains.into_iter().peekable();
         for (i, r) in resp.results.iter_mut().enumerate() {
