@@ -7,7 +7,7 @@ use crate::compile::CompiledSchema;
 use crate::error::{
     DecodeError, DiagnosticKind, FieldDiagnostic, decode_json_err, decode_strict_err,
 };
-use crate::pruning::{PruneState, field_state, item_state};
+use crate::pruning::{PruneMode, PruneState, field_state, item_state};
 
 /// Maximum number of unknown-field / duplicate-key diagnostics collected in one decode.
 const MAX_FIELD_DIAGNOSTICS: usize = 128;
@@ -38,6 +38,8 @@ pub struct DecodeResult {
 struct SchemaParseGuide<'a> {
     schema: &'a CompiledSchema,
     mode: FieldValidation,
+    /// Request bodies prune upstream's way; stored bytes as rc16 did.
+    prune: PruneMode,
     states: Vec<PruneState>,
     /// Current diagnostic path rendered flat (`.spec.items[0].name`): each step appends
     /// `.key` or `[i]`, so no per-field `String` is ever allocated on the decode path.
@@ -52,7 +54,7 @@ struct SchemaParseGuide<'a> {
 const PATH_INITIAL_CAPACITY: usize = 256;
 
 impl<'a> SchemaParseGuide<'a> {
-    fn new(schema: &'a CompiledSchema, mode: FieldValidation) -> Self {
+    fn new(schema: &'a CompiledSchema, mode: FieldValidation, prune: PruneMode) -> Self {
         let mut states = Vec::with_capacity(16);
         states.push(PruneState::at(schema.root(), schema.crd_root));
         // `Ignore` never records a diagnostic, so it never tracks (or allocates) a path.
@@ -72,6 +74,7 @@ impl<'a> SchemaParseGuide<'a> {
         Self {
             schema,
             mode,
+            prune,
             states,
             path,
             path_marks,
@@ -153,7 +156,7 @@ impl<'a> SchemaParseGuide<'a> {
 impl ParseGuide for SchemaParseGuide<'_> {
     fn enter_object_field(&mut self, key: &str) -> FieldAction {
         let cur = self.states.last().copied().unwrap_or(PruneState::Keep);
-        if let Some(next_state) = field_state(self.schema, cur, key) {
+        if let Some(next_state) = field_state(self.schema, cur, key, self.prune) {
             self.states.push(next_state);
             if self.mode != FieldValidation::Ignore {
                 self.push_path_field(key);
@@ -248,7 +251,32 @@ impl CompiledSchema {
         mode: FieldValidation,
         scratch: &mut ParseScratch,
     ) -> Result<DecodeResult, DecodeError> {
-        let mut guide = SchemaParseGuide::new(self, mode);
+        self.decode_in(json_bytes, limits, mode, PruneMode::Request, scratch)
+    }
+
+    /// **Pass 1** pruning as for already persisted bytes
+    /// ([`PruneMode::Stored`], F-320 audit2 R7-1): what a write then keeps of
+    /// it is decided by [`CompiledSchema::ratchet_stored`] against the stored
+    /// object.
+    pub fn decode_and_prune_stored(
+        &self,
+        json_bytes: &[u8],
+        mode: FieldValidation,
+    ) -> Result<DecodeResult, DecodeError> {
+        let mut scratch = ParseScratch::new();
+        let limits = ParseLimits::default();
+        self.decode_in(json_bytes, limits, mode, PruneMode::Stored, &mut scratch)
+    }
+
+    fn decode_in(
+        &self,
+        json_bytes: &[u8],
+        limits: ParseLimits,
+        mode: FieldValidation,
+        prune: PruneMode,
+        scratch: &mut ParseScratch,
+    ) -> Result<DecodeResult, DecodeError> {
+        let mut guide = SchemaParseGuide::new(self, mode, prune);
         let doc = DynDoc::parse_with_scratch(json_bytes, limits, scratch, &mut guide)
             .map_err(decode_json_err)?;
         if mode == FieldValidation::Strict && !guide.diagnostics.is_empty() {

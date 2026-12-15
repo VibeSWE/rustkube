@@ -49,6 +49,7 @@ pub mod props;
 pub mod prune;
 pub mod prune_defaults;
 pub mod pruning;
+pub mod stored_ratchet;
 pub mod validate;
 
 pub use compile::{
@@ -67,6 +68,8 @@ pub use props::{
 };
 pub use prune::{DecodeResult, FieldValidation};
 pub use prune_defaults::MetaCoercer;
+pub use pruning::PruneMode;
+pub use stored_ratchet::Ratcheted;
 
 #[cfg(test)]
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
