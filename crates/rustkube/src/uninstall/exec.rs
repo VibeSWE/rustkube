@@ -115,6 +115,7 @@ fn execute_on(
 ) -> Vec<Result<(), String>> {
     crate::testhook::point("u5-plan-act");
     let mut deleted: Vec<String> = Vec::new();
+    let mut retry_del = false;
     // R9-3: mounts left in place; no mount at or above one is unmounted.
     let mut kept_mounts: Vec<PathBuf> = Vec::new();
     let mut results = Vec::with_capacity(steps.len());
@@ -127,6 +128,11 @@ fn execute_on(
             _ => None,
         };
         let r = match (st, pins.get(i)) {
+            // Preserve netns mounts, journals, configuration, units and
+            // executables required to retry after even one failed DEL.
+            (Step::Unmount(_) | Step::RemoveTree(_) | Step::RemoveFile(_), _) if retry_del => {
+                Err("skipped: retaining retry inputs after a failed CNI DEL".to_owned())
+            }
             (Step::Unmount(m), _) if below_kept.is_some() => Err(format!(
                 "skipped: {}: the mount at or below it, {}, was not unmounted: left as it is",
                 m.display(),
@@ -140,8 +146,12 @@ fn execute_on(
             (st, Some(Ok(pin))) => act(handles, layout, st, pin, nft),
             (st, None) => run_step(layout, st, nft),
         };
-        if let (Step::CniDel(a), Ok(())) = (st, &r) {
-            deleted.extend(a.host_ifaces.iter().cloned());
+        if let Step::CniDel(a) = st {
+            if r.is_ok() {
+                deleted.extend(a.host_ifaces.iter().cloned());
+            } else {
+                retry_del = true;
+            }
         }
         if let (Step::Unmount(m), Err(_)) = (st, &r) {
             kept_mounts.push(m.clone());
