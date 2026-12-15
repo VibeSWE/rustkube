@@ -8,6 +8,7 @@ The privacy scan of this directory lives in tools/nightly-conformance/test_unit.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import pathlib
@@ -165,7 +166,7 @@ class ColabJobTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn(b"is not defined in Cargo.toml", r.stderr)
 
-    def test_cache_uses_requested_commit_and_effective_builder(self) -> None:
+    def test_cache_requires_explicit_matching_builder(self) -> None:
         repo = self._repo()
         env = self._env_with_repo(repo)
         # Abort before any network call on a cache miss.
@@ -198,27 +199,40 @@ class ColabJobTest(unittest.TestCase):
         git_cmd("add", "scripts")
         git_cmd("commit", "-qm", "use development tool for verification")
         current = git_cmd("rev-parse", "HEAD")
-        dev.unlink()  # The checked-out file is not the requested revision.
+        verify.rename(verify.with_name("verify-real.sh"))
+        verify.symlink_to("verify-real.sh")
+        git_cmd("add", "scripts")
+        git_cmd("commit", "-qm", "linked verifier")
+        linked = git_cmd("rev-parse", "HEAD")
+        git_cmd("replace", current, legacy)
+        dev.unlink()  # The local checkout must not decide if an implicit run can be reused.
         old = pathlib.Path(env["RK_COLAB_CACHE"], "rkc-20000101-000000-x-aaaaaa")
         old.mkdir(parents=True)
-        cases = (
-            (legacy, "crate-test", "forge", False, {}),
-            (legacy, "crate-test", "cargo", True, {}),
-            (inert, "crate-test", "forge", False, {}),
-            (helper_only, "verify-crate", "forge", False, {}),
-            (legacy_verify, "verify-crate", "cargo", True, {}),
-            (current, "verify-crate", "forge", True, {}),
-            (current, "verify-crate", "cargo", False, {}),
-            (current, "crate-test", "forge", True, {}),
-            (current, "crate-test", "cargo", False, {}),
-            (current, "crate-test", "forge", False, {"RUSTKUBE_DEV_TOOL": "cargo"}),
-            (current, "crate-test", "cargo", True, {"RUSTKUBE_DEV_TOOL": "cargo"}),
-            (current, "verify-crate", "cargo", True, {"RUSTKUBE_DEV_TOOL": "cargo"}),
-            (current, "verify-crate", "forge", False, {"RUSTKUBE_DEV_TOOL": "cargo"}),
-            (current, "verify-crate", "cargo", True, {"CI": "true"}),
-            (current, "workspace-test", "forge", False, {}),
-            (current, "ci-tier1", "cargo", True, {}),
-            ("f" * 40, "crate-test", "forge", False, {}),
+        cargo, forge = {"RUSTKUBE_DEV_TOOL": "cargo"}, {"RUSTKUBE_DEV_TOOL": "forge"}
+        # No implicit selection can reuse either kind of result, even with a
+        # legacy commit, a missing object, local replacements or a symlink.
+        implicit = (
+            (legacy, "crate-test"), (inert, "crate-test"), (helper_only, "verify-crate"),
+            (legacy_verify, "verify-crate"), (current, "crate-test"), (current, "verify-crate"),
+            (linked, "verify-crate"), (current, "workspace-test"), (current, "ci-tier1"),
+            ("f" * 40, "crate-test"),
+        )
+        cases = tuple((h, m, t, False, {}) for h, m in implicit for t in ("cargo", "forge")) + (
+            (current, "crate-test", "cargo", True, cargo),
+            (current, "crate-test", "forge", False, cargo),
+            (current, "crate-test", "forge", True, forge),
+            (current, "crate-test", "cargo", False, forge),
+            (current, "verify-crate", "cargo", True, cargo),
+            (current, "verify-crate", "forge", False, cargo),
+            (current, "verify-crate", "forge", True, forge),
+            (current, "verify-crate", "cargo", False, forge),
+            (current, "verify-crate", "cargo", False, {"CI": "true"}),
+            (current, "verify-crate", "forge", False, {**forge, "CI": "true"}),
+            (current, "verify-crate", "cargo", False, {**forge, "CI": "true"}),
+            (current, "verify-crate", "cargo", True, {**cargo, "CI": "true"}),
+            (current, "workspace-test", "forge", False, forge),
+            (current, "ci-tier1", "cargo", True, cargo),
+            (current, "crate-test", "forge", False, {**forge, "RK_COLAB_NO_CACHE": "1"}),
         )
         for head, mode, tool, hit, opts in cases + tuple(
             (h, m, t, expected, {**o, "RK_REPO_DIR": str(verify.parent)})
@@ -260,8 +274,26 @@ class ColabJobTest(unittest.TestCase):
         self.assertEqual(hit("release-server"), "")
         self.assertEqual(hit("verify-crate"), "rkc-3")
 
+    def _launcher_env(self, tmp: pathlib.Path, mode: str, requested: str, host_ci: str) -> list[str]:
+        """Extract the real env command without starting a Colab runtime."""
+        src = SCRIPT.read_text()
+        policy = src[src.index("DEV_REQUEST=cargo\n"):src.index("# Only an explicit")]
+        opener, body = next((k, v) for k, v in heredocs(src).items() if '"$STAGE/launch.py"' in k)
+        script = ('RKJOB_WARM=1 PROFILE=release COMMIT=c0 REPO_URL=url NEED_BUNDLE=0 MAX_SECS=120\n'
+                  'EXTRA=(rk-wire)\n' + policy + opener + "\n" + body + "PY\n")
+        host = {"PATH": "/usr/bin:/bin", "MODE": mode, "RUSTKUBE_DEV_TOOL": requested, "STAGE": str(tmp)}
+        if host_ci:
+            host["CI"] = host_ci
+        subprocess.run(["bash", "-eu", "-c", script], env=host, capture_output=True, check=True)
+        tree = ast.parse((tmp / "launch.py").read_text())
+        args = next(ast.literal_eval(call.args[0]) for call in ast.walk(tree) if isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute) and call.func.attr == "Popen")
+        self.assertEqual(args[args.index("bash") + 1:][:2], ["/content/rkjob/job.sh", mode])
+        return args[args.index("env"):args.index("bash")]
+
     def _run_dev_mode(self, mode: str, args: list[str], forge: bool, *, standard_junit: bool = False,
-                      requested: str = "forge", fail: str = "", real_verify: bool = False) -> tuple[str, str]:
+                      requested: str = "forge", fail: str = "", real_verify: bool = False,
+                      host_ci: str = "", worker_ci: str = "", legacy_verify: bool = False) -> tuple[str, str]:
         """Run the embedded job in a fake warm checkout, including the result serializers."""
         src = SCRIPT.read_text()
         job = re.search(r"<<'JOB'\n(.*?)\nJOB\n", src, re.S).group(1)
@@ -292,6 +324,15 @@ true
         for script in ("ci-tier1", "verify-crate"):
             (repo / "scripts" / (script + ".sh")).write_text(
                 f'#!/bin/sh\nrun_step() {{ :; }}\nrun_step test ./dev nextest run --locked\necho "{script} $RUSTKUBE_DEV_TOOL $*" >> {log}\n[ "$FAIL" != {script} ]\n')
+        if legacy_verify:
+            # A setup-capable ./dev can coexist with an older Cargo-only verifier.
+            (repo / "scripts" / "verify-crate.sh").write_text("""#!/bin/sh
+set -e
+cargo nextest run --locked -p "$1"
+cargo test --doc --locked -p "$1"
+if [ "$2" = --msrv ]; then rustup run 1.85.0 cargo check --locked -p "$1" --all-targets; fi
+""")
+            (bindir / "rustup").write_text(f'#!/bin/sh\necho "rustup $*" >> {log}\n')
         if real_verify:
             subprocess.run(["git", "init", "-q", str(repo)], check=True)
             for rel in ("dev", "scripts/verify-crate.sh", "Cargo.toml"):
@@ -318,18 +359,24 @@ MEMPID=0 T0=$(date +%s) COMMIT=c0 RKJOB_WARM=1
 """ + finish + body + """
 cd "$1"; shift; main "$@"; rc=$?
 echo "rc=$rc dev=${RKJOB_DEV:-} rustc=${RKJOB_RUSTC:-}"
+echo "job-ci=${CI:-unset}"
 (finish "$rc")
 record() {
   local JOB_ID=id STATUS=passed START=$T0 units=null SHAPE=x NEED_BUNDLE=0
   local PHASE=run QUEUED_SECS=0 SID=x COLD=0 PROFILE=release
   local EXTRA=("$@")
 """ + result + '\n}\nrecord "$@"; ls "$OUT"\n')
-        r = subprocess.run(["bash", "-uo", "pipefail", "-c", driver, "job", str(repo), *args],
-                           env={"PATH": f"{bindir}:/usr/bin:/bin", "MODE": mode, "OUT": str(out), "J": str(tmp), "HOME": str(tmp),
-                                "FAIL": fail, "RUSTKUBE_DEV_TOOL": requested},
-                           capture_output=True, text=True, timeout=60)
+        prefix = self._launcher_env(tmp, mode, requested, host_ci)
+        worker = {"PATH": f"{bindir}:/usr/bin:/bin", "MODE": mode, "OUT": str(out), "J": str(tmp),
+                  "HOME": str(tmp), "FAIL": fail, "RUSTKUBE_DEV_TOOL": "incorrect-inherited-value"}
+        if worker_ci:
+            worker["CI"] = worker_ci
+        r = subprocess.run([*prefix, "bash", "-uo", "pipefail", "-c", driver, "job", str(repo), *args],
+                           env=worker, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        tool = "forge" if forge and requested == "forge" and mode in ("crate-test", "verify-crate") else "cargo"
+        scoped = mode in ("crate-test", "verify-crate")
+        local = host_ci in ("", "0", "false")
+        tool = "forge" if scoped and local and forge and requested == "forge" and not legacy_verify else "cargo"
         for filename in ("summary.json", "result.json"):
             data = json.loads((out / filename).read_text())
             self.assertEqual(data["dev_tool"], tool)
@@ -395,12 +442,24 @@ record() {
             if fail == "setup":
                 self.assertEqual(calls, "dev setup\n")
 
-    def test_launch_forwards_cargo_selection(self) -> None:
-        code = next(body for opener, body in heredocs(SCRIPT.read_text()).items() if '"$STAGE/launch.py"' in opener)
-        r = subprocess.run([sys.executable, "-I", "-c", code, "1", "release", "cargo",
-                            "crate-test", "c0", "url", "0", "120", "rk-wire"], capture_output=True, text=True, check=True)
-        compile(r.stdout, "launch.py", "exec")
-        self.assertIn("'RUSTKUBE_DEV_TOOL=cargo', 'bash', '/content/rkjob/job.sh', 'crate-test'", r.stdout)
+    def test_worker_cannot_override_host_ci(self) -> None:
+        for mode in ("crate-test", "verify-crate"):
+            for host in ("", "true"):
+                for worker in ("", "true"):
+                    with self.subTest(mode=mode, host=host, worker=worker):
+                        stdout, calls = self._run_dev_mode(mode, ["rk-wire"], forge=True,
+                                                           host_ci=host, worker_ci=worker)
+                        self.assertIn("job-ci=" + (host or "unset"), stdout)
+                        self.assertEqual("dev setup" in calls, not host)
+
+    def test_legacy_verifier_stays_on_cargo_with_setup_capable_dev(self) -> None:
+        stdout, calls = self._run_dev_mode("verify-crate", ["rk-wire", "--msrv"], forge=True,
+                                           requested="forge", legacy_verify=True)
+        self.assertIn("rc=0 dev=cargo", stdout)
+        self.assertNotIn("dev setup", calls)
+        self.assertIn("cargo nextest run --locked -p rk-wire", calls)
+        self.assertIn("cargo test --doc --locked -p rk-wire", calls)
+        self.assertIn("rustup run 1.85.0 cargo check --locked -p rk-wire --all-targets", calls)
 
     def test_historical_commits_keep_cargo(self) -> None:
         stdout, calls = self._run_dev_mode("crate-test", ["rk-wal", "rk-wire"], forge=False)
