@@ -901,13 +901,16 @@ async fn run_recovery(
             }
         };
         drop(signal.borrow_and_update());
-        let done = reserved && reconcile_departed(&m, &gate).await;
+        // An incomplete scan may still be missing a publication. Even
+        // a stage with no known consumer must wait for the clean rescan
+        // before this host confirms it unowned (PR52-A2-N1-R2).
+        let done =
+            reserved && m.reconstruction_synced().is_ok() && reconcile_departed(&m, &gate).await;
         if done {
             gate.sync_reservations(&m.csi_holders());
         }
-        let complete = m.reconstruction_synced().is_ok();
         drop(m);
-        let pause = if done && complete {
+        let pause = if done {
             retry = RECOVERY_RETRY_MIN;
             RECOVERY_SYNC
         } else {

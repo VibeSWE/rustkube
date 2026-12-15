@@ -250,6 +250,17 @@ impl RetryBudget {
     }
 }
 
+/// A complete API inventory can include pods whose workers have not
+/// registered a desire yet. Only the all-registered contract can use an
+/// empty local desired state as permission to unstage a recovered volume.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Population {
+    #[default]
+    Pending,
+    Inventory,
+    AllRegistered,
+}
+
 #[derive(Default)]
 struct State {
     dsw: DesiredStateOfWorld,
@@ -295,8 +306,7 @@ struct State {
     /// shrink a quota-style driver's volume. Dropped once the volume is
     /// unstaged or gone from the node.
     expanded: BTreeMap<UniqueVolumeName, i64>,
-    /// Teardown of reconstructed state is allowed.
-    populated: bool,
+    population: Population,
     /// Volumes the last successful node status update reported in use
     /// ([`VolumeManager::mark_volumes_reported_in_use`], upstream
     /// `MarkVolumesAsReportedInUse`): an attachable volume is staged only
@@ -768,6 +778,13 @@ fn verify_op(d: &DesiredVolume, a: &ActualVolume) -> Option<Op> {
     staged.then(|| stage_op(d, c, a.mount_group == Some(true), true))
 }
 
+/// [RC16FC-05-R9-03] Use the same decision at planning and dispatch.
+/// Completing inventory never overrides a later pass that revokes the
+/// permission to unstage, including during retry back-off.
+fn may_unstage(st: &State, v: &ActualVolume) -> bool {
+    !v.reconstructed || v.unowned_confirmed || st.population == Population::AllRegistered
+}
+
 /// With every target settled: the unstage of a stage nobody wants or
 /// publishes any more (`ready`: the unstage slot is not backing off), or
 /// the actor's exit. Its owners are derived (rc17 audit2 r8 S1): no desired
@@ -800,7 +817,7 @@ fn unstage_step(
     if a.global == GlobalMountState::NotStaged {
         return Plan::Exit;
     }
-    let releasable = st.populated || !a.reconstructed || a.unowned_confirmed;
+    let releasable = may_unstage(st, a);
     match &a.csi {
         Some(csi) if releasable && ready(&Slot::Unstage) => {
             Plan::Run(Box::new(Op::Unstage { csi: csi.clone() }), Slot::Unstage)
@@ -830,17 +847,21 @@ fn wants_stage(wanted: &BTreeSet<(String, String)>, v: &ActualVolume) -> bool {
         .any(|(h, pv)| *h == csi.volume_handle && (v.stage_pv.is_empty() || *pv == v.stage_pv))
 }
 
-/// Why desired-state population cannot complete yet
+/// Stages a first complete inventory confirms as unowned, or why it must wait
 /// ([`VolumeManager::complete_population`], rc17 audit2 PR52-A2-07-R2-01):
 /// a reconstructed publication of a pod neither added again nor removed,
 /// or an ownerless reconstructed stage the synced pass still wants.
-fn population_pending(st: &State, wanted: &BTreeSet<(String, String)>) -> Option<String> {
+fn population_ready(
+    st: &State,
+    wanted: &BTreeSet<(String, String)>,
+) -> std::result::Result<Vec<UniqueVolumeName>, String> {
+    let mut unowned = Vec::new();
     for (key, v) in st.asw.iter() {
         let waiting = v.publications().find(|(pod, m)| {
             m.reconstructed && !st.dsw.has_pod(pod) && !st.released.contains(*pod)
         });
         if let Some((pod, _)) = waiting {
-            return Some(format!(
+            return Err(format!(
                 "the reconstructed publication of {} for pod {} waits for that pod to be added or removed",
                 key.as_str(),
                 pod.as_str()
@@ -851,21 +872,27 @@ fn population_pending(st: &State, wanted: &BTreeSet<(String, String)>) -> Option
             && !v.has_publications()
             && st.dsw.volume(key).is_none()
             && v.csi.as_ref().is_some_and(|c| !c.ephemeral);
-        if ownerless && wants_stage(wanted, v) {
-            return Some(format!(
+        if !ownerless {
+            continue;
+        }
+        if wants_stage(wanted, v) {
+            return Err(format!(
                 "the reconstructed stage of {} is wanted by a pod not added yet",
                 key.as_str()
             ));
         }
+        if !v.unowned_confirmed {
+            unowned.push(key.clone());
+        }
     }
-    None
+    Ok(unowned)
 }
 
 /// Whether a (possibly reconstructed) publication of `pod` may be torn
 /// down: always for one this manager made; for a reconstructed one once the
 /// desired state is populated or the kubelet removed that pod explicitly.
 fn may_release(st: &State, pod: &PodUid, reconstructed: bool) -> bool {
-    st.populated || !reconstructed || st.released.contains(pod)
+    st.population != Population::Pending || !reconstructed || st.released.contains(pod)
 }
 
 /// Marks the transitional ASW state for `op`.
@@ -2960,7 +2987,7 @@ fn settle_orphan<B: VolumeBackend>(
     if desired {
         return OrphanFate::Desired;
     }
-    if !st.populated && !st.released.contains(pod) {
+    if st.population == Population::Pending && !st.released.contains(pod) {
         return OrphanFate::Wait;
     }
     let dir = shared.paths.pod_volume_dir(pod, VolumePlugin::Csi, name);
@@ -3174,8 +3201,9 @@ fn unstage_decision<B: VolumeBackend>(
 ) -> Result<String> {
     let st = shared.lock();
     let v = st.asw.volume(key);
-    let releasable = v.is_some_and(|v| st.populated || !v.reconstructed || v.unowned_confirmed);
-    if st.dsw.volume(key).is_some() || !releasable {
+    let releasable = v.is_some_and(|v| may_unstage(&st, v));
+    if st.dsw.volume(key).is_some() || !releasable || v.is_some_and(ActualVolume::has_publications)
+    {
         return Err(Error::new(
             ErrorKind::NotPublished,
             format!("NodeUnstageVolume superseded: a pod wants {key} again"),
@@ -3892,7 +3920,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
                 runtime,
                 scan: tokio::sync::Mutex::new(()),
                 state: Mutex::new(State {
-                    populated: true,
+                    population: Population::AllRegistered,
                     ..State::default()
                 }),
                 changed,
@@ -3929,7 +3957,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         })
         .await?;
         let mut st = self.shared.lock();
-        st.populated = false;
+        st.population = Population::Pending;
         st.scanned = true;
         st.scan_hint = scan_hint(&report);
         let mut upgraded = false;
@@ -3986,7 +4014,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// teardown of reconstructed volumes no pod wants.
     pub fn mark_desired_state_populated(&self) {
         let mut st = self.shared.lock();
-        st.populated = true;
+        st.population = Population::AllRegistered;
         for a in st.actors.values() {
             a.notify.notify_one();
         }
@@ -4200,9 +4228,9 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// Completes the server path's desired-state population (rc17 audit2
     /// PR52-A2-07-R2-01; upstream `HasAddedPods` once the pod sources are
     /// ready): called after [`Self::confirm_unowned_stages`] with the same
-    /// complete pass's `wanted`. From then on a reconstructed volume nobody
-    /// wants is torn down like one this process set up. It completes only
-    /// once that is safe:
+    /// complete pass's `wanted`. Recovered stages still need the latest
+    /// pass's confirmation before each unstage attempt. Population
+    /// completes only once that is safe:
     ///
     /// * the reconstruction synced ([`Self::reconstruction_synced`]: a
     ///   complete scan, no unreadable journal or directory);
@@ -4226,7 +4254,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         wanted: &BTreeSet<(String, String)>,
     ) -> std::result::Result<bool, String> {
         let mut st = self.shared.lock();
-        if st.populated {
+        if st.population != Population::Pending {
             return Ok(false);
         }
         if !st.scanned {
@@ -4235,10 +4263,14 @@ impl<B: VolumeBackend> VolumeManager<B> {
         if let Some(hint) = &st.scan_hint {
             return Err(hint.clone());
         }
-        if let Some(why) = population_pending(&st, wanted) {
-            return Err(why);
+        // Commit only after the entire pass validated, under the same
+        // lock. Later passes can revoke each stage independently.
+        for key in population_ready(&st, wanted)? {
+            if let Some(v) = st.asw.volume_mut(&key) {
+                v.unowned_confirmed = true;
+            }
         }
-        st.populated = true;
+        st.population = Population::Inventory;
         let keys: Vec<UniqueVolumeName> = st.asw.iter().map(|(k, _)| k.clone()).collect();
         for key in &keys {
             ensure_actor(&self.shared, &mut st, key);
@@ -4976,7 +5008,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
                 }),
             consumers,
             held: v.foreign.clone().or_else(|| {
-                (!st.populated && awaits_confirmation(st, key)).then(|| {
+                (!may_unstage(st, v) && awaits_confirmation(st, key)).then(|| {
                     "recovered from before the restart: kept staged until the synced desired \
                      state confirms that no pod uses it"
                         .to_owned()
