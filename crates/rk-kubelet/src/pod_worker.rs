@@ -5856,10 +5856,7 @@ impl<E: KubeletEnv> Worker<E> {
         self.sh.probes.stop(&exited.id);
         // F-340: the CRI logs left behind are a floor for the next attempt
         // (never an id or log reused after a lost or rebuilt history).
-        let next = exited
-            .attempt
-            .saturating_add(1)
-            .max(self.first_attempt(&c.name).await);
+        let next = self.first_attempt(&c.name).await;
         let started = Box::pin(self.start(c, next, init)).await?;
         // A refused create/start already advanced this same backoff in
         // gate_container. Count the replacement attempt exactly once.
