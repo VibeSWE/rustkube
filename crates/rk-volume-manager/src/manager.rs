@@ -289,6 +289,9 @@ struct State {
     /// The hold re-scanner task (see [`run_hold_rescanner`]), while any
     /// hold (of either kind) or pending orphan exists.
     rescanner: Option<AbortHandle>,
+    /// A clean hold scan left an ownerless UID waiting for its actor or
+    /// directory sync. Retry against current journals with the scan backoff.
+    retry_pending_promotion: bool,
     /// Bumped whenever [`VolumeManager::reconstruct`] records (or upgrades
     /// to) a [`HoldKind::Unreadable`] hold. `reconstruct()` does not take
     /// [`Shared::scan`], so a hold-check pass whose snapshot predates a bump
@@ -3831,7 +3834,7 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
     let s = Arc::clone(shared);
     let results = read_candidates(s, unreadable, pending, stale_globals).await?;
     let outcome = apply_hold_rescan(shared, holds, epoch, &changes, results)?;
-    if outcome.holds_cleared {
+    if outcome.holds_cleared || shared.lock().retry_pending_promotion {
         promote_clean_pending_globals(shared).await;
     }
     if outcome.rescanned_any || outcome.touched_any || outcome.holds_cleared {
@@ -3851,10 +3854,11 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
 
 async fn promote_clean_pending_globals<B: VolumeBackend>(shared: &Arc<Shared<B>>) {
     let candidates: Vec<(UniqueVolumeName, CsiIdentity, String, String, u64)> = {
-        let st = shared.lock();
+        let mut st = shared.lock();
         if !st.holds.is_empty() || st.closed {
             return;
         }
+        st.retry_pending_promotion = false;
         let epoch = st.hold_epoch;
         st.asw
             .iter()
@@ -3868,8 +3872,6 @@ async fn promote_clean_pending_globals<B: VolumeBackend>(shared: &Arc<Shared<B>>
                     && !v.stage_pv.is_empty()
                     && !v.stage_pv_uid.is_empty()
                     && !v.stage_pv_uid_durable
-                    && !st.exclusive.contains(key)
-                    && !st.conserving.contains(key)
                 {
                     Some((
                         key.clone(),
@@ -3891,8 +3893,6 @@ async fn promote_clean_pending_globals<B: VolumeBackend>(shared: &Arc<Shared<B>>
             let eligible = !st.closed
                 && st.holds.is_empty()
                 && st.hold_epoch == epoch
-                && !st.exclusive.contains(&key)
-                && !st.conserving.contains(&key)
                 && st.asw.volume(&key).is_some_and(|v| {
                     v.reconstructed
                         && v.foreign.is_none()
@@ -3904,6 +3904,11 @@ async fn promote_clean_pending_globals<B: VolumeBackend>(shared: &Arc<Shared<B>>
                         && !v.stage_pv_uid_durable
                 });
             if !eligible {
+                continue;
+            }
+            if st.exclusive.contains(&key) || st.conserving.contains(&key) {
+                st.retry_pending_promotion = true;
+                ensure_hold_rescanner(shared, &mut st);
                 continue;
             }
             mark_conserving(&mut st, &key);
@@ -3923,6 +3928,10 @@ async fn promote_clean_pending_globals<B: VolumeBackend>(shared: &Arc<Shared<B>>
         {
             let mut st = shared.lock();
             guard.release_under(&mut st);
+            if res.as_ref().is_err_and(|e| e.kind() == ErrorKind::Io) {
+                st.retry_pending_promotion = true;
+                ensure_hold_rescanner(shared, &mut st);
+            }
             if matches!(res, Ok(true)) && st.holds.is_empty() && st.hold_epoch == epoch {
                 if let Some(v) = st.asw.volume_mut(&key) {
                     if v.foreign.is_none()
@@ -4301,7 +4310,10 @@ fn ensure_hold_rescanner<B: VolumeBackend>(shared: &Arc<Shared<B>>, st: &mut Sta
 /// no `NodeUnstageVolume` ever runs, so its directory becomes a pending
 /// orphan again and is removed.
 fn needs_rescanner(st: &State) -> bool {
-    !st.pending_orphans.is_empty() || !st.holds.is_empty() || !st.stale_globals.is_empty()
+    st.retry_pending_promotion
+        || !st.pending_orphans.is_empty()
+        || !st.holds.is_empty()
+        || !st.stale_globals.is_empty()
 }
 
 /// Reconciler-driven re-scan of [`HoldKind::Unreadable`] holds: on every
@@ -4314,7 +4326,7 @@ fn needs_rescanner(st: &State) -> bool {
 /// publish-only driver). It also re-checks pending orphans (see
 /// [`State::pending_orphans`]) and [`HoldKind::Mount`] holds (a dropped one
 /// on an unowned pod CSI volume directory becomes a pending orphan again).
-/// Exits once no hold and no pending orphan is left.
+/// Exits when there are no holds, orphan cleanups or pending syncs left.
 async fn run_hold_rescanner<B: VolumeBackend>(shared: Arc<Shared<B>>) {
     let mut tick: u32 = 0;
     loop {

@@ -212,13 +212,14 @@ impl VolData {
     /// I/O failures other than `NotFound`, malformed JSON, or a foreign
     /// record ([`Self::is_current`]: held, never used or rewritten).
     pub fn load(dir: &Path) -> Result<Option<Self>> {
+        Self::load_current(dir, ErrorKind::Io)
+    }
+
+    fn load_current(dir: &Path, malformed: ErrorKind) -> Result<Option<Self>> {
         match Self::load_classified(dir) {
             Ok(Ok(Some(j))) if !j.is_current() => Err(foreign_record(dir, j.format)),
             Ok(Ok(j)) => Ok(j),
-            Ok(Err(corrupt)) => Err(crate::error::Error::new(
-                crate::error::ErrorKind::Io,
-                corrupt,
-            )),
+            Ok(Err(corrupt)) => Err(Error::new(malformed, corrupt)),
             Err(e) => Err(e.into()),
         }
     }
@@ -567,8 +568,9 @@ impl VolData {
     /// Durably promotes an already-recorded `rkPendingPvUID` to `rkPvUID` once
     /// recovery holds have cleared cleanly, preserving all other journal fields.
     ///
-    /// Unlike [`Self::check_and_promote_uid`], this never promotes a record that
-    /// lacks a matching `rkPendingPvUID` on disk (returns `Ok(false)`).
+    /// Only a matching pending UID may be promoted. A previous attempt may
+    /// already have renamed the record before a directory sync failed. In
+    /// that case, re-sync the identical established record before success.
     ///
     /// # Errors
     /// I/O or sync failures, foreign/corrupt records, or identity/UID conflicts.
@@ -578,16 +580,20 @@ impl VolData {
         root: &Path,
         dirs: &DurableDirs,
     ) -> Result<bool> {
-        let Some(mut d) = Self::load(dir)? else {
+        // The hold rescanner retries I/O. Malformed bytes require repair
+        // and must remain untouched without keeping the rescanner alive.
+        let Some(mut d) = Self::load_current(dir, ErrorKind::NotPublished)? else {
             return Ok(false);
         };
         crate::fsops::check_record_identity(dir, &d, want)?;
-        if d.pv_name.is_empty()
-            || d.pv_name != want.pv_name
-            || want.pv_uid.is_empty()
-            || !d.pv_uid.is_empty()
-            || d.pending_pv_uid != want.pv_uid
-        {
+        if d.pv_name.is_empty() || d.pv_name != want.pv_name || want.pv_uid.is_empty() {
+            return Ok(false);
+        }
+        if d.pv_uid == want.pv_uid && d.pending_pv_uid.is_empty() {
+            dirs.sync_chain(dir, root)?;
+            return Ok(true);
+        }
+        if !d.pv_uid.is_empty() || d.pending_pv_uid != want.pv_uid {
             return Ok(false);
         }
         d.pv_uid.clone_from(&want.pv_uid);
