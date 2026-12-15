@@ -139,23 +139,20 @@ fn r8_7_a_live_role_after_the_stop_keeps_its_state() {
     let root = tmp.path().canonicalize().unwrap();
     let data = root.join("data");
     std::fs::create_dir_all(data.join("pki")).unwrap();
-    let layout = Layout {
-        data_dirs: vec![data.clone()],
-        bin: root.join("bin/rustkube"),
-        ..Layout::default()
-    };
+    let layout = filesystem_layout(&root);
     let pl = Plan {
         steps: vec![Step::StopUnit("rk-r87-no-such.service".to_owned())],
         kept: Vec::new(),
         reboot: None,
     };
-    let r = stop_then_act(
+    let r = stop_then_act_with(
         &layout,
         &pl,
         &[],
         Options::default(),
         &mut Vec::<u8>::new(),
         true,
+        super::fixture(&crate::hostroles::query_named),
     );
     let kept = data.join("pki").is_dir();
     assert!(
@@ -198,19 +195,16 @@ fn r8_10_the_execution_scan_reports_its_refused_roots() {
     std::fs::create_dir_all(real.join("pki")).unwrap();
     let data = root.join("data");
     std::os::unix::fs::symlink(&real, &data).unwrap();
-    let layout = Layout {
-        data_dirs: vec![data.clone()],
-        bin: root.join("bin/rustkube"),
-        ..Layout::default()
-    };
+    let layout = filesystem_layout(&root);
     let pl = Plan::default();
-    let (done, results, warnings) = match stop_then_act(
+    let (done, results, warnings) = match stop_then_act_with(
         &layout,
         &pl,
         &[],
         Options::default(),
         &mut Vec::<u8>::new(),
         true,
+        super::fixture(&crate::hostroles::query_named),
     ) {
         Ok(r) => r,
         Err(e) => panic!("refused: {e}"),
@@ -225,4 +219,15 @@ fn r8_10_the_execution_scan_reports_its_refused_roots() {
         data.display()
     );
     assert!(real.join("pki").is_dir());
+}
+
+pub(super) fn filesystem_layout(root: &Path) -> Layout {
+    Layout {
+        keep_node_network: true,
+        data_dirs: vec![root.join("data")],
+        bin: root.join("bin/rustkube"),
+        etc_dir: root.join("etc"),
+        unit_dir: root.join("units"),
+        ..Layout::default()
+    }
 }

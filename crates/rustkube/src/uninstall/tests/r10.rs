@@ -81,13 +81,14 @@ impl Drop for TestUnit {
 
 /// A data root with a `pki` marker under `root`, and a layout that
 /// removes it and the units `units`.
-fn data_layout(root: &Path, units: &[&str]) -> (PathBuf, Layout) {
+pub(super) fn data_layout(root: &Path, units: &[&str]) -> (PathBuf, Layout) {
     let data = root.join("data");
     std::fs::create_dir_all(data.join("pki")).unwrap();
     std::fs::write(data.join("pki/marker"), b"r10").unwrap();
     // Every root plain and absolute (an empty one would be refused and
     // hide the data root's state).
     let layout = Layout {
+        keep_node_network: true,
         data_dirs: vec![data.clone()],
         bin: root.join("bin/rustkube"),
         etc_dir: root.join("etc"),
@@ -139,13 +140,14 @@ fn r9_2_a_unit_started_after_the_stop_cannot_run_during_removal() {
             at_act.set(Some((started, main_pid(name))));
         }
     });
-    let r = stop_then_act(
+    let r = stop_then_act_with(
         &layout,
         &pl,
         &[],
         Options::default(),
         &mut Vec::<u8>::new(),
         true,
+        super::fixture(&crate::hostroles::query_named),
     );
     drop(hook);
     let (started, pid) = seen.get().unwrap_or((false, 0));
@@ -187,7 +189,13 @@ fn r9_2_a_failed_unit_query_after_the_stop_removes_nothing() {
     let root = tmp.path().canonicalize().unwrap();
     let (data, layout) = data_layout(&root, &[name]);
     let pl = stop_and_remove(name, &data);
-    let failing = |_: &[&str]| -> Result<Vec<crate::hostroles::UnitState>, String> {
+    assert!(systemctl(&["start", name]));
+    assert_ne!(main_pid(name), 0);
+    let queried = std::cell::Cell::new(false);
+    let failing = |names: &[&str]| -> Result<Vec<crate::hostroles::UnitState>, String> {
+        assert_eq!(names, &[name]);
+        assert_eq!(main_pid(name), 0, "query must follow the stop");
+        queried.set(true);
         Err("systemctl show: connection refused".to_owned())
     };
     let r = stop_then_act_with(
@@ -197,8 +205,9 @@ fn r9_2_a_failed_unit_query_after_the_stop_removes_nothing() {
         Options::default(),
         &mut Vec::<u8>::new(),
         true,
-        &failing,
+        super::fixture(&failing),
     );
+    assert!(queried.get());
     let kept = data.join("pki/marker").exists();
     assert!(
         r.is_err() && kept,
@@ -262,13 +271,14 @@ fn r9_2_a_process_of_a_second_executable_is_stopped_before_removal() {
             at_act.set(Some(!stat.is_empty() && !zombie));
         }
     });
-    let r = stop_then_act(
+    let r = stop_then_act_with(
         &layout,
         &pl,
         &[],
         Options::default(),
         &mut Vec::<u8>::new(),
         true,
+        super::fixture(&crate::hostroles::query_named),
     );
     drop(hook);
     let running = alive.get().unwrap_or(true);

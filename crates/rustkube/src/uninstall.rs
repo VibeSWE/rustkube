@@ -437,15 +437,36 @@ fn stop_then_act(
     err: &mut dyn Write,
     quiet: bool,
 ) -> Result<Executed, String> {
-    let query = |names: &[&str]| crate::hostroles::query_named(names);
-    stop_then_act_with(layout, pl, problems, opts, err, quiet, &query)
+    let host = Execution {
+        query: &crate::hostroles::query_named,
+        scan: scan::scan,
+        execute: exec::execute,
+    };
+    stop_then_act_with(layout, pl, problems, opts, err, quiet, host)
 }
 
 /// How [`stop_then_act_with`] reads the manager's answer for some units
 /// ([`crate::hostroles::query_named`]; tests stand in).
 type UnitQuery<'a> = &'a dyn Fn(&[&str]) -> Result<Vec<crate::hostroles::UnitState>, String>;
 
-/// [`stop_then_act`] with the manager's answer read by `query` (tests).
+type Execute = fn(
+    &handles::Handles,
+    &handles::Pins,
+    &Layout,
+    &[Step],
+    &mut dyn Write,
+    bool,
+) -> Vec<Result<(), String>>;
+
+/// The execution pass is a fresh scan. Fixtures must supply both halves
+/// so that even a planner regression cannot reach a host network backend.
+#[derive(Clone, Copy)]
+struct Execution<'a> {
+    query: UnitQuery<'a>,
+    scan: fn(&Layout, &handles::Handles) -> (Scan, Vec<String>),
+    execute: Execute,
+}
+
 fn stop_then_act_with(
     layout: &Layout,
     pl: &Plan,
@@ -453,7 +474,7 @@ fn stop_then_act_with(
     opts: Options,
     err: &mut dyn Write,
     quiet: bool,
-    query: UnitQuery<'_>,
+    backend: Execution<'_>,
 ) -> Result<Executed, String> {
     // Disables first: systemd does not act on a masked unit's install
     // links.
@@ -480,13 +501,13 @@ fn stop_then_act_with(
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| stopped(format!("read /proc/self/mountinfo: {e}")))?;
     let handles = handles::Handles::open(&handles::roots(layout), &mountinfo).map_err(stopped)?;
-    let (sc, mut warnings) = scan::scan(layout, &handles);
+    let (sc, mut warnings) = (backend.scan)(layout, &handles);
     warnings.extend(refused_roots(&handles));
     let names: Vec<&str> = units.iter().map(String::as_str).collect();
     let states = if names.is_empty() {
         Ok(Vec::new())
     } else {
-        query(&names)
+        (backend.query)(&names)
     };
     if let Err(e) = quiescent(&stops, &results, &units, &states, &sc.stray_pids) {
         return Err(match mask.unmask() {
@@ -499,7 +520,7 @@ fn stop_then_act_with(
     guard_removals(layout, &act.steps, opts.keep_data).map_err(stopped)?;
     act.steps.retain(|s| !s.is_stop());
     let pins = handles.pin_plan(layout, &act.steps, &mountinfo);
-    results.extend(exec::execute(
+    results.extend((backend.execute)(
         &handles, &pins, layout, &act.steps, err, quiet,
     ));
     if let Err(m) = mask.unmask() {

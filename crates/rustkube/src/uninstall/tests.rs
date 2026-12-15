@@ -2294,7 +2294,7 @@ fn commit_record(dir: &Path, id: &str, iface: &str) {
 /// another between the plan and the act ([`crate::testhook`]
 /// `u5-plan-act`): its `DEL` is dropped as a provenance change, and so is
 /// the deletion of the link only it names; the swapped-in records are not
-/// read. Unswapped, the `DEL` runs (and fails here: no plugins), so R8-4
+/// read. Unswapped, the `DEL` is recorded as failed without invoking plugins, so R8-4
 /// drops the link deletion it alone justified.
 #[test]
 fn a_journal_swapped_between_plan_and_act_drops_its_del_and_links() {
@@ -2777,3 +2777,60 @@ fn r8_3_a_symlinked_default_config_without_a_unit_never_enters_the_plan() {
 
 mod r10;
 mod r9;
+
+/// These entries must never become actions, including on the second scan.
+fn fixture_network() -> Scan {
+    Scan {
+        nft_tables: vec![("inet".to_owned(), "rustkube_proxy".to_owned())],
+        owned_routes: vec![("10.42.2.0".parse().unwrap(), 24)],
+        ..Scan::default()
+    }
+}
+
+#[test]
+fn r10_5_filesystem_fixtures_never_plan_network_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let layouts = [r10::data_layout(&root, &[]).1, r9::filesystem_layout(&root)];
+    let plans = layouts.map(|layout| plan(&layout, &fixture_network(), Options::default()).steps);
+    assert!(
+        plans.iter().all(Vec::is_empty),
+        "R10-5 DEFECT: fixture network actions: {plans:?}"
+    );
+}
+
+/// Only disposable state enters the execution plan. The executor accepts
+/// exactly the fixture's pinned data root. It has no host network backend.
+fn fixture(query: UnitQuery<'_>) -> Execution<'_> {
+    Execution {
+        query,
+        scan: |layout, h| {
+            assert!(layout.keep_node_network);
+            let mut s = fixture_network();
+            s.stray_pids = scan::stray_pids(&layout.all_exes(), &[]);
+            for d in &layout.data_dirs {
+                if matches!(h.dir(&d.join("pki")), Ok(Some(_))) {
+                    s.existing.push(d.clone());
+                    s.data_dirs_with_state.push(d.clone());
+                }
+            }
+            (s, Vec::new())
+        },
+        execute: |h, pins, layout, steps, _, _| {
+            assert!(
+                steps.iter().all(|s| matches!(s, Step::RemoveTree(d)
+                if layout.data_dirs.contains(d))),
+                "unexpected fixture steps: {steps:?}"
+            );
+            crate::testhook::point("u5-plan-act");
+            steps
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    let pin = pins.get(i).expect("fixture data pin").as_ref().unwrap();
+                    h.act_pinned(pin, handles::Op::RemoveTree)
+                })
+                .collect()
+        },
+    }
+}

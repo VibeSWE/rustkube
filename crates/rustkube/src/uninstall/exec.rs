@@ -220,6 +220,14 @@ fn act(
         Step::RemoveCgroup(_) => handles.act_pinned(pin, Op::Rmdir(Duration::from_secs(5))),
         Step::KillCgroup(cg) => handles.act_pinned(pin, Op::InDir(&|fd| kill_cgroup(fd, cg))),
         Step::Unmount(_) => handles.act_pinned(pin, Op::Detach),
+        // Fixture DELs still go through every pin check. Even if a
+        // regression admits one, never open a plugin or touch a real link.
+        Step::CniDel(_) if cfg!(test) => {
+            handles.act_pinned(pin, Op::CniDel(&|_| Err("CNI DEL recorded".to_owned())))
+        }
+        Step::DeleteLink(_) if cfg!(test) => {
+            Err("unexpected link deletion in uninstall fixture".to_owned())
+        }
         Step::CniDel(a) => handles.act_pinned(pin, Op::CniDel(&|dir| cni_del(dir, a))),
         Step::DeleteLink(_) => handles.act_pinned(pin, Op::DeleteLink),
         other => run_step(layout, other, nft),
