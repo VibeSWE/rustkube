@@ -9,6 +9,7 @@
 //! `rk-wire` (Kubernetes protobuf envelope or JSON).
 
 use rk_api_apps::apps_v1::{ReplicaSet, StatefulSet};
+use rk_api_coordination::Lease;
 use rk_api_core::core_v1::{ReplicationController, Service};
 use rk_api_core::{Binding, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_api_meta::ObjectMeta;
@@ -143,6 +144,17 @@ core_object!(
     "namespaces",
     "Namespace",
     false
+);
+typed_object!(
+    /// `coordination.k8s.io/v1` `Lease` (`leases`): the node Leases in
+    /// `kube-node-lease` the renewal gate watches
+    /// ([`crate::SchedulerOptions::renewal_gate`]).
+    LeaseObject(Lease),
+    "coordination.k8s.io",
+    "v1",
+    "leases",
+    "Lease",
+    true
 );
 core_object!(
     /// `core/v1` `Binding` (`pods/binding` request body).
