@@ -41,11 +41,11 @@ use rk_client_api::{
 use rk_informer::{InformerEvent, ShutdownController};
 use rk_scheduler::{
     BackoffPolicy, BindCompletion, BindOutcome, BindVerdict, BindingObject, ClusterEvent,
-    CycleOutcome, EventObject, FakeClock, MAX_ASSUME_TTL, NamespaceObject, NodeGate, NodeObject,
-    PodObject, QueueLocation, ReplicaSetObject, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
-    SchedulerOptions, SchedulingQueue, ServiceObject, SpreadSourceEvent, SpreadSourceKind,
-    WorkerBarrier, bind_error_is_ambiguous, bind_verdict, pod_to_input, quantity_milli,
-    report_is_current,
+    CycleOutcome, EventObject, FakeClock, LeaseObject, MAX_ASSUME_TTL, NamespaceObject, NodeGate,
+    NodeObject, PodObject, QueueLocation, ReplicaSetObject, RunStats, Scheduler, SchedulerCore,
+    SchedulerEvent, SchedulerOptions, SchedulingQueue, ServiceObject, SpreadSourceEvent,
+    SpreadSourceKind, WorkerBarrier, bind_error_is_ambiguous, bind_verdict, pod_to_input,
+    quantity_milli, report_is_current,
 };
 use rk_scheduler_core::{
     ClusterSnapshot, Plugin, PluginSet, ResourceScoringStrategy, SchedulerConfig,
@@ -2520,6 +2520,186 @@ fn d26_a_held_worker_is_excluded_until_a_safe_version_is_seen() {
         cycle(&mut c).as_deref(),
         Some("w-gone"),
         "released by its deletion"
+    );
+}
+
+/// A node Lease in `kube-node-lease` (owned by Node UID `owner`, or
+/// ownerless) renewed at unix `renew`.
+fn node_lease(name: &str, owner: Option<&str>, renew: Option<i64>) -> LeaseObject {
+    let mut l = rk_api_coordination::Lease::default();
+    l.metadata.name = name.to_owned();
+    l.metadata.namespace = "kube-node-lease".to_owned();
+    l.metadata.uid = format!("lease-{name}");
+    l.metadata.resource_version = next_rv();
+    if let Some(uid) = owner {
+        l.metadata.owner_references = vec![OwnerReference {
+            api_version: "v1".to_owned(),
+            kind: "Node".to_owned(),
+            name: name.to_owned(),
+            uid: uid.to_owned(),
+            ..OwnerReference::default()
+        }];
+    }
+    l.spec.renew_time = renew.map(|s| rk_api_meta::MicroTime::from_unix(s, 0));
+    LeaseObject(l)
+}
+
+/// The same Lease, renewed at unix `renew` (a newer `resourceVersion`).
+fn renew_lease(c: &mut Core, old: &LeaseObject, renew: i64) -> (bool, LeaseObject) {
+    let mut new = old.clone();
+    new.0.metadata.resource_version = next_rv();
+    new.0.spec.renew_time = Some(rk_api_meta::MicroTime::from_unix(renew, 0));
+    let admitted = c.on_lease_event(&InformerEvent::Modified {
+        old: Arc::new(old.clone()),
+        new: Arc::new(new.clone()),
+    });
+    (admitted, new)
+}
+
+/// F-326 r11 (D29-D31): the scheduler-local renewal gate. Every Node of
+/// this scheduler's initial LIST is held until THIS scheduler observes a
+/// renewal of its node Lease. A Lease renewed just before the LIST (now, or
+/// in the future), a status heartbeat, an unchanged `renewTime`, the clock
+/// passing a future baseline, a cleared taint and a Lease of another Node
+/// UID release nothing. A changed `renewTime`, or a Lease created where none
+/// was, releases. A deleted UID leaves the gate, and a re-created Node (a
+/// new UID) is never held; neither is a Node first seen after the LIST, nor
+/// the gated local Node, which its [`NodeGate`] admits.
+#[test]
+fn r11_renewal_gate_holds_listed_nodes_until_this_scheduler_sees_a_renewal() {
+    let now = 1_900_000_000;
+    let options = SchedulerOptions {
+        held_node: Some(NodeGate::closed("cp")),
+        ..SchedulerOptions::default()
+    };
+    let clock = FakeClock::new();
+    let mut c: Core = SchedulerCore::new(&options, Arc::clone(&clock));
+    let mut tainted = taint_node(
+        ready_node("w-taint", "Unknown"),
+        "node.kubernetes.io/unreachable",
+        "NoSchedule",
+    );
+    tainted.metadata.resource_version = next_rv();
+    let listed = [
+        ready_node("w-now", "True"),
+        ready_node("w-future", "True"),
+        ready_node("w-none", "True"),
+        ready_node("w-other", "True"),
+        ready_node("w-gone", "True"),
+        tainted.clone(),
+        ready_node("cp", "True"),
+    ];
+    let now_lease = node_lease("w-now", None, Some(now));
+    let future_lease = node_lease("w-future", Some("uid-w-future"), Some(now + 3600));
+    let other_lease = node_lease("w-other", Some("uid-w-other-0"), Some(now));
+    let taint_lease = node_lease("w-taint", None, Some(now - 600));
+    let leases =
+        [&now_lease, &future_lease, &other_lease, &taint_lease].map(|l| Arc::new(l.clone()));
+    let objs: Vec<Arc<NodeObject>> = listed
+        .iter()
+        .map(|n| Arc::new(NodeObject(n.clone())))
+        .collect();
+    c.begin_renewal_gate(&objs, &leases);
+    for n in &listed {
+        add_node(&mut c, n.clone());
+    }
+    add_node(&mut c, ready_node("w-new", "True"));
+    assert_eq!(
+        c.snapshot().num_nodes(),
+        1,
+        "only w-new: every listed Node is held (cp by its own gate)"
+    );
+    assert!(
+        !c.is_renewal_held("cp"),
+        "the gated local Node is its gate's"
+    );
+    let pending = pinned_pod("to-now", "w-now");
+    add_pod(&mut c, pending.clone());
+    assert_eq!(
+        cycle(&mut c),
+        None,
+        "D30: a Lease renewed just before the LIST releases nothing"
+    );
+    c.on_pod_event(&deleted(PodObject(bump(pending))));
+
+    let mut beat = listed[0].clone();
+    beat.metadata.resource_version = next_rv();
+    beat.status.conditions[0].last_heartbeat_time = Time::from_unix_seconds(now + 5);
+    assert!(c.on_node_event(&modified(&listed[0], &beat)));
+    assert!(
+        c.is_renewal_held("w-now"),
+        "a status heartbeat releases nothing"
+    );
+    let mut same = now_lease.clone();
+    same.0.metadata.resource_version = next_rv();
+    same.0.spec.holder_identity = Some("w-now".to_owned());
+    assert!(
+        !c.on_lease_event(&InformerEvent::Modified {
+            old: Arc::new(now_lease.clone()),
+            new: Arc::new(same.clone()),
+        }),
+        "an unchanged renewTime releases nothing"
+    );
+    let (admitted, _) = renew_lease(&mut c, &same, now + 10);
+    assert!(admitted, "a renewal releases w-now");
+    add_pod(&mut c, pinned_pod("to-now-2", "w-now"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("w-now"));
+
+    clock.advance(Duration::from_secs(7200));
+    assert!(
+        c.is_renewal_held("w-future"),
+        "D30: a future baseline is never compared with the clock"
+    );
+    let (admitted, _) = renew_lease(&mut c, &future_lease, now + 20);
+    assert!(admitted, "any change of the baseline renewTime releases");
+
+    assert!(
+        c.on_lease_event(&added(node_lease("w-none", Some("uid-w-none"), Some(now)))),
+        "a Lease created where none was releases"
+    );
+
+    let (admitted, _) = renew_lease(&mut c, &other_lease, now + 30);
+    assert!(
+        !admitted && c.is_renewal_held("w-other"),
+        "a Lease of another Node UID releases nothing"
+    );
+
+    let mut cleared = tainted.clone();
+    cleared.spec.taints.clear();
+    cleared.metadata.resource_version = next_rv();
+    assert!(c.on_node_event(&modified(&tainted, &cleared)));
+    assert!(
+        c.is_renewal_held("w-taint"),
+        "D31: a taint cleared before or after the LIST releases nothing"
+    );
+    let (admitted, _) = renew_lease(&mut c, &taint_lease, now + 40);
+    assert!(admitted, "D31: its renewal releases w-taint, as last seen");
+    add_pod(&mut c, pinned_pod("to-taint", "w-taint"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("w-taint"));
+
+    let mut gone = listed[4].clone();
+    gone.metadata.resource_version = next_rv();
+    assert!(c.on_node_event(&deleted(NodeObject(gone))));
+    assert!(
+        !c.is_renewal_held("w-gone"),
+        "a deleted UID leaves the gate"
+    );
+    let mut again = ready_node("w-gone", "True");
+    again.metadata.uid = "uid-w-gone-2".to_owned();
+    add_node(&mut c, again);
+    add_pod(&mut c, pinned_pod("to-gone", "w-gone"));
+    assert_eq!(
+        cycle(&mut c).as_deref(),
+        Some("w-gone"),
+        "D31: a re-created Node (new UID) is never held"
+    );
+
+    let mut replaced = ready_node("w-other", "True");
+    replaced.metadata.uid = "uid-w-other-2".to_owned();
+    add_node(&mut c, replaced);
+    assert!(
+        !c.is_renewal_held("w-other"),
+        "a new UID under a held name ends the old hold"
     );
 }
 

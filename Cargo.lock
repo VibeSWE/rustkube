@@ -2413,6 +2413,7 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "rk-api-apps",
+ "rk-api-coordination",
  "rk-api-core",
  "rk-api-meta",
  "rk-api-policy",
