@@ -92,6 +92,7 @@ pub mod json;
 pub mod migrate;
 pub mod multicall;
 pub mod native;
+pub mod quiesce;
 pub mod scheduler;
 pub mod server;
 pub mod service;

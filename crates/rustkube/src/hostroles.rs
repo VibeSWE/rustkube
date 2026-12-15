@@ -266,20 +266,29 @@ pub fn check_show(text: &str, names: &[&str]) -> Result<Vec<UnitState>, String> 
 /// # Errors
 /// `systemctl` failed, or its answer is incomplete.
 pub fn query_units() -> Result<Vec<UnitState>, String> {
+    query_named(&ALL_UNITS)
+}
+
+/// F-324 R9-2: the checked manager answer ([`check_show`]) for `names`
+/// (an uninstall's quiescence proof asks for the units it removes).
+///
+/// # Errors
+/// `systemctl` failed, or its answer is incomplete.
+pub fn query_named(names: &[&str]) -> Result<Vec<UnitState>, String> {
     let o = Command::new("systemctl")
         .args(["show", "--no-pager", "-p", SHOW_PROPERTIES])
-        .args(ALL_UNITS)
+        .args(names)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("systemctl show: {e}"))?;
     if !o.status.success() {
         return Err(format!(
             "systemctl show {}: {}",
-            ALL_UNITS.join(" "),
+            names.join(" "),
             String::from_utf8_lossy(&o.stderr).trim()
         ));
     }
-    check_show(&String::from_utf8_lossy(&o.stdout), &ALL_UNITS)
+    check_show(&String::from_utf8_lossy(&o.stdout), names)
 }
 
 /// The RustKube units of `unit_dir` (no systemd: files only, never active).
