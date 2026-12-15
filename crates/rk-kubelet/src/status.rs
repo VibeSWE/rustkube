@@ -2694,9 +2694,7 @@ impl<C: RkClient> StatusManager<C> {
             // eviction decision; everything else (scheduler-owned / foreign)
             // comes from the live object.
             let owned = |ty: &str| {
-                KUBELET_CONDITIONS.contains(&ty)
-                    || RESIZE_CONDITIONS.contains(&ty)
-                    || (owns_disruption_target && ty == "DisruptionTarget")
+                kubelet_owned_condition(ty) || (owns_disruption_target && ty == "DisruptionTarget")
             };
             next.conditions.retain(|c| owned(c.type_.as_str()));
             for c in &fresh.status.conditions {
