@@ -180,14 +180,14 @@ pub struct Desired {
     /// process never resolved (a previous process's drivers whose sockets
     /// were not scanned yet). Before the scan completed, writes a
     /// registration in hand drives (its additions and updates, and the
-    /// removal of that same driver's immutable predecessor), the built-in
+    /// replacement of that same driver's immutable predecessor, after its
+    /// `Node` write: F-321 r10, R9-4), the built-in
     /// entry's publication or removal from the known built-in driver state,
     /// the deletion of a `CSINode` confirmed to belong to an earlier `Node`
     /// (re-read: [`csi_node_owner`]), and the removal of every name this
     /// process resolved that the registry no longer lists
-    /// ([`Desired::absent`]: a registration that failed once the plugin
-    /// was identified, a deregistered driver) all run, as on the upstream
-    /// kubelet.
+    /// ([`Desired::absent`]: a registration that failed once it started, a
+    /// deregistered driver) all run, as on the upstream kubelet.
     pub prune: bool,
     /// Before the start-up fence: the names the registry resolved
     /// ([`rk_csi_node::RegistrySnapshot::resolved`]: registered or
@@ -397,7 +397,9 @@ impl Desired {
 /// one with another `nodeID` or topology key set (immutable) is removed by
 /// this write and appended by the next one, over a fresh read. Past the
 /// start-up fence, entries of drivers the registry does not list are
-/// removed (before it, those of [`Desired::absent`]). Entries of kept and
+/// removed (before it, those of [`Desired::absent`]). Run after the `Node`
+/// write (F-321 r10, R9-4), so a replacement leaves the live entry listed
+/// until the candidate's `Node` patch succeeded. Entries of kept and
 /// `blocked` drivers stay as they are and are never added. The built-in
 /// entry follows [`Desired::builtin`]: left alone, converged to
 /// [`builtin_driver_entry`] of `node`, or removed (from the known built-in
@@ -420,10 +422,14 @@ pub fn plan_csi_drivers(
     csi_write(existing, want, blocked, node, true)
 }
 
-/// The removals of [`plan_csi_drivers`] alone: entries it drops (no longer
-/// desired, an immutable change's old entry, an unavailable built-in
-/// entry) leave, every other entry stays verbatim and nothing is added
-/// (F-321 r8, D2: the first `CSINode` write of a pass).
+/// The genuine withdrawals of [`plan_csi_drivers`] alone: entries of
+/// drivers no longer desired (past the start-up fence, or in
+/// [`Desired::absent`]) and an unavailable built-in entry leave; every
+/// other entry stays verbatim, the old entry of an immutable change
+/// included, and nothing is added (F-321 r8, D2: the first `CSINode` write
+/// of a pass; r10, R9-4: a desired driver's entry, live or a candidate's
+/// predecessor, is replaced only by the addition phase, after the `Node`
+/// write, as upstream `InstallCSIDriver` updates the `Node` first).
 #[must_use]
 pub fn plan_csi_removals(
     existing: &[CSINodeDriver],
@@ -466,7 +472,14 @@ fn csi_write(
             continue;
         };
         if !same_immutable_set(e, &target) {
-            replaced.insert(name);
+            if additions {
+                replaced.insert(name);
+            } else {
+                // F-321 r10 (R9-4): an immutable change is no withdrawal;
+                // the addition phase replaces the entry, after the `Node`
+                // write (upstream `InstallCSIDriver`: `Node` first).
+                out.push(e.clone());
+            }
             continue;
         }
         listed.insert(name);
@@ -1259,7 +1272,8 @@ mod tests {
 
     /// F-321 r6: a changed `nodeID` / topology key set (immutable) is one
     /// write removing the entry, then one adding the new one; other
-    /// entries kept by both.
+    /// entries kept by both. R9-4 (r10): both are writes of the addition
+    /// phase; the removal phase keeps the old entry.
     #[test]
     fn immutable_changes_are_a_removal_then_an_addition() {
         let z = candidate("z.csi", "z", &[]);
@@ -1277,6 +1291,10 @@ mod tests {
             for prune in [false, true] {
                 let desired = [new.clone(), z.clone()];
                 let w = want(&desired, prune, BuiltinDriverState::Unmanaged);
+                assert!(
+                    plan_csi_removals(&existing, &w, &none, "n1").is_none(),
+                    "R9-4: an immutable change is no withdrawal"
+                );
                 let removed = plan_csi_drivers(&existing, &w, &none, "n1").expect("removal");
                 let kept = [existing[0].clone(), existing[2].clone()];
                 assert_eq!(removed, kept);
