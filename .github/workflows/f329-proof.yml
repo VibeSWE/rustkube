@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]   # r12 pair: NEG wave5 75adf0c20, POS r12 8d601fb99 (no NEG10)
+        side: [neg, neg12, pos]   # r13 pair: NEG wave5 75adf0c20, NEG12 r12 8d601fb99 (the audited head), POS r13
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -69,7 +69,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]   # r12 pair: NEG wave5 75adf0c20, POS r12 8d601fb99 (no NEG10)
+        side: [neg, neg12, pos]   # r13 pair: NEG wave5 75adf0c20, NEG12 r12 8d601fb99 (the audited head), POS r13
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -224,7 +224,7 @@ jobs:
       - name: NEG vs POS
         run: |
           set -uo pipefail
-          python3 -I - res/f329-proof-neg/cases.txt res/f329-proof-pos/cases.txt res/f329-proof-neg10/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/f329-proof-neg/cases.txt res/f329-proof-pos/cases.txt res/f329-proof-neg12/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           def load(p):
               d = {}
@@ -236,13 +236,13 @@ jobs:
               except OSError:
                   pass
               return d
-          n, p, n10 = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
+          n, p, n12 = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
           def rd(c, a, b):
               return "info" if "INFO" in (a, b) or c.endswith("_info") else ("disc" if (a != "PASS" and b == "PASS") else ("NON-DISC" if a == b == "PASS" else ("POS FAIL" if b != "PASS" else "?")))
-          print("| case | NEG (wave5 75adf0c20) | NEG10 (unused in r12) | POS | vs NEG | vs NEG10 |\n|---|---|---|---|---|---|")
-          for c in sorted(set(n) | set(p) | set(n10)):
-              a, a10, b = n.get(c, "-"), n10.get(c, "-"), p.get(c, "-")
-              print(f"| {c} | {a} | {a10} | {b} | {rd(c, a, b)} | {rd(c, a10, b)} |")
+          print("| case | NEG (wave5 75adf0c20) | NEG12 (r12 8d601fb99) | POS (r13) | vs NEG | vs NEG12 |\n|---|---|---|---|---|---|")
+          for c in sorted(set(n) | set(p) | set(n12)):
+              a, a12, b = n.get(c, "-"), n12.get(c, "-"), p.get(c, "-")
+              print(f"| {c} | {a} | {a12} | {b} | {rd(c, a, b)} | {rd(c, a12, b)} |")
           PY
       - name: fidelity [FIDELITY-SECRETS] NEG vs POS
         if: ${{ false }}
