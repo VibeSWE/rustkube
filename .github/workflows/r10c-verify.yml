@@ -1,0 +1,160 @@
+# DO NOT LAND: admission chain (r1..r10) rebased onto wave5 bfc9373d9: every commit
+# compiles alone (commits 1-27: GHA 49473571768 on identical SHAs; here S28) (fmt + clippy -D warnings, all targets and lib+bins, the touched crates);
+# HEAD_SHA: the touched crates' tests (rk-apiserver lib + alloc + whole suite) and MSRV.
+name: admission options r10 on bfc9373d9
+
+on:
+  push:
+    branches:
+      - t3/rc17-admission-options-r10-bfc-verify*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_SHA: b91e5e6751c645c9360780755f4149a6ed727277
+  CRATES: -p rk-wire -p rk-admission -p rk-apiserver -p rustkube-server-single
+  NEG_SHA: 79f4ebf5fe032f7aa4f3c31bb95744608b7ad9e4
+  NEW_SUITE: >-
+    test(request_deadline_r10::) | test(a_finalizer_delete_converts_a_stale_stored_object_once)
+    | test(an_aggregated_read_answers_504_at_its_request_deadline)
+    | test(a_read_stalled_after_a_lost_race_answers_at_the_deadline)
+    | test(a_collection_stalled_on_its_second_item_answers_at_the_deadline)
+    | test(write_retry::a_malformed_timeout_keeps_gos_diagnostic)
+  NEW_SERVER: test(deadline_tests::)
+  GUARD: test(options_subresources::)
+
+jobs:
+  lint:
+    name: lint ${{ strategy.job-index }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shas:
+          - "b91e5e6751c645c9360780755f4149a6ed727277"
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - name: xtask lints (head)
+        run: cargo xtask ci-fast
+      - name: fmt + clippy per commit
+        env:
+          SHAS: ${{ matrix.shas }}
+        run: |
+          for c in $SHAS; do
+            git checkout -q "$c"
+            echo "::group::$(git log --oneline -1)"
+            cargo fmt --all -- --check
+            cargo clippy --locked $CRATES --no-deps --all-targets -- -D warnings
+            cargo clippy --locked $CRATES --no-deps --lib --bins -- -D warnings
+            echo "::endgroup::"
+            echo "LINT OK $c"
+          done
+
+  test-apiserver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 20G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: build suite
+        env: { CARGO_BUILD_JOBS: "1" }
+        run: df -h / && cargo nextest run --locked -p rk-apiserver --test suite --no-run && df -h /
+      - name: r10 + PR-49 guard suite tests (named)
+        run: >-
+          cargo nextest run --locked --no-fail-fast --success-output immediate -p rk-apiserver
+          --test suite -E "$NEW_SUITE | $GUARD"
+      - name: rk-apiserver suite
+        run: cargo nextest run --locked --no-fail-fast -p rk-apiserver --test suite
+      - name: build lib + alloc
+        run: cargo nextest run --locked -p rk-apiserver --lib --test alloc --no-run
+      - name: request_deadline unit tests (named)
+        run: cargo nextest run --locked --no-fail-fast --success-output immediate -p rk-apiserver --lib -E 'test(request_deadline::tests::)'
+      - name: rk-apiserver lib + alloc
+        run: cargo nextest run --locked --no-fail-fast -p rk-apiserver --lib --test alloc
+
+  test-others:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - name: rk-wire + rk-admission (all targets)
+        run: cargo nextest run --locked --no-fail-fast -p rk-wire -p rk-admission
+      - name: rustkube-server-single lib
+        run: cargo nextest run --locked --no-fail-fast -p rustkube-server-single --lib
+
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 20G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NEG_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: build
+        env: { CARGO_BUILD_JOBS: "1" }
+        run: cargo nextest run --locked -p rk-apiserver --test suite --no-run && cargo nextest run --locked -p rustkube-server-single --lib --no-run
+      - name: r10 tests on the rebased r9 head (must fail)
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast --failure-output final -p rk-apiserver --test suite -E "$NEW_SUITE" > nc.log 2>&1
+          rc1=$?
+          cargo nextest run --locked --no-fail-fast --failure-output final -p rustkube-server-single --lib -E "$NEW_SERVER" >> nc.log 2>&1
+          rc2=$?
+          set -e
+          echo "nextest rc=$rc1/$rc2"
+          grep -nE "^\s+(PASS|FAIL|TIMEOUT|SIGKILL) " nc.log | head -60
+          grep -nE -A8 "panicked at" nc.log | head -400
+          if grep -E "^\s+PASS " nc.log; then echo "NC: a new test passed"; exit 1; fi
+          test "$rc1" -ne 0 && test "$rc2" -ne 0
+          test "$(grep -cE '^\s+FAIL \[' nc.log)" -eq 22 || { echo "NC: expected exactly 11 failures (each listed twice)"; exit 1; }
+      - name: PR-49 guard on the rebased r9 head (passes there too)
+        run: cargo nextest run --locked --no-fail-fast --success-output immediate -p rk-apiserver --test suite -E "$GUARD"
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check of the touched crates
+        run: cargo check --locked $CRATES --all-targets
