@@ -4383,3 +4383,54 @@ async fn csi_bridge_r12_04_unrecorded_stage_keeps_its_stored_name() {
     h.shutdown();
     b.stop().await;
 }
+
+/// RC16FC-05-R10-01. An attached publish-only device must appear in
+/// a successful in-use report before its first NodePublishVolume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r12_01_publish_only_waits_for_reflected_use() {
+    let b = Box::pin(Bridge::start()).await;
+    create_csi_driver(&b, ATT_IU, true, false).await;
+    let plugin = b.install_with_caps(ATT_IU, Vec::new()).await;
+    b.bind("first", "pv-first", ATT_IU, "h-first", |_| {}).await;
+    let p = b.create_pod(pod("first-app", NODE, "first", false)).await;
+    let va = rk_volume_binding::volume_attachment_name("h-first", ATT_IU, NODE);
+    set_attachment(&b, &va, true, "1").await;
+    let unique = format!("kubernetes.io/csi/{ATT_IU}^h-first");
+    let remote = &b.remote;
+    let name = &unique;
+    eventually("attached on node", move || async move {
+        let n = Box::pin(remote.get_typed::<NodeObj>(
+            &admin(),
+            NamespaceScope::Cluster,
+            NODE,
+            &GetOptions::default(),
+        ))
+        .await
+        .ok()?;
+        n.0.status
+            .volumes_attached
+            .iter()
+            .any(|a| a.name == *name)
+            .then_some(())
+    })
+    .await;
+    let c = b.planned_csi(&p).await;
+    let host = &b.node_csi;
+    host.mark_volumes_reported_in_use(&[]);
+    let (h, uid) = (Arc::clone(host), p.metadata.uid.clone());
+    let first = tokio::spawn(async move { Bridge::publish_direct(&h, &uid, &c).await });
+    eventually("desire reportable", move || async move {
+        in_use(host, ATT_IU, "h-first").then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        called(&plugin.mock, "NodePublishVolume", "h-first"),
+        0,
+        "publish-only device used before reflected report"
+    );
+    host.mark_volumes_reported_in_use(&[unique]);
+    first.await.unwrap().unwrap();
+    assert_eq!(applied(&plugin.mock, "h-first"), (0, 1));
+    b.stop().await;
+}
