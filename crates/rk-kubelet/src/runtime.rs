@@ -528,6 +528,64 @@ impl Mount {
         })
     }
 
+    /// Resolves this mount's source once ([`Self::open_source`]) and returns a
+    /// [`Mount`] re-rooted at that resolved `O_PATH` fd
+    /// (`root = Some(VolumeHandle::new(fd))`, `sub_path = ""`,
+    /// `atomic_writer = false`, `create_missing_sub_path = false`).
+    ///
+    /// For a non-empty `subPath`, the resolved path is folded into
+    /// [`Self::host_path`] for diagnostics: for [`Self::atomic_writer`]
+    /// volumes, the concrete symlink-free target path beneath
+    /// [`Self::host_path`] is recovered from `/proc/self/fd/<fd>` relative to
+    /// the canonicalized root; otherwise `host_path.join(&self.sub_path)`.
+    /// Every runtime then verifies or stages that exact pinned inode instead
+    /// of re-resolving `subPath` after the kubelet identified it.
+    ///
+    /// # Errors
+    /// Any error from [`Self::open_source`], or [`ErrorKind::Volume`] if an
+    /// atomic-writer target's path cannot be resolved beneath the volume root.
+    pub fn pin_source(&self) -> Result<Self> {
+        let fd = self.open_source()?;
+        let host_path = if self.sub_path.is_empty() {
+            self.host_path.clone()
+        } else if self.atomic_writer {
+            use std::os::fd::AsRawFd as _;
+            let link =
+                std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).map_err(|e| {
+                    err(
+                        ErrorKind::Volume,
+                        format!("resolve pinned atomic-writer mount path: {e}"),
+                    )
+                })?;
+            let canon_root =
+                std::fs::canonicalize(&self.host_path).unwrap_or_else(|_| self.host_path.clone());
+            let rel = link
+                .strip_prefix(&canon_root)
+                .or_else(|_| link.strip_prefix(&self.host_path))
+                .map_err(|_err| {
+                    err(
+                        ErrorKind::Volume,
+                        "pinned atomic-writer target escapes volume root",
+                    )
+                })?;
+            if rel.as_os_str().is_empty() {
+                self.host_path.clone()
+            } else {
+                self.host_path.join(rel)
+            }
+        } else {
+            self.host_path.join(&self.sub_path)
+        };
+        Ok(Self {
+            host_path,
+            root: Some(VolumeHandle::new(fd)),
+            sub_path: String::new(),
+            atomic_writer: false,
+            create_missing_sub_path: false,
+            ..self.clone()
+        })
+    }
+
     /// Proves that [`Self::host_path`] still names the pinned volume root:
     /// the absolute path is resolved from `/` with `RESOLVE_NO_SYMLINKS |
     /// RESOLVE_NO_MAGICLINKS` (a symlink anywhere on the walk fails) and the

@@ -92,11 +92,13 @@
 //! Only **kubelet-managed** volumes ([`Mount::kubelet_managed`]: emptyDir,
 //! Secret / ConfigMap / downwardAPI / projected, the pod's `resolv.conf`,
 //! all materialised by the kubelet inside its pod directories, never
-//! exposed through a `hostPath`) under [`CriRuntimeConfig::private_root`]
-//! that satisfy (2) are handed over as is. Every other volume — any
-//! `hostPath` (even one beneath `private_root`, whose parents a workload
-//! may see through another writable volume) and CSI — is **staged**: the
-//! pinned inode itself (never a path lookup) is bind-mounted at
+//! exposed through a `hostPath`) without a `subPath` under
+//! [`CriRuntimeConfig::private_root`] that satisfy (2) are handed over as is.
+//! Every other volume — any `subPath` mount (first resolved and re-rooted via
+//! [`Mount::pin_source`], never handed over by joined path), any `hostPath`
+//! (even one beneath `private_root`, whose parents a workload may see through
+//! another writable volume) and CSI — is **staged**: the pinned inode itself
+//! (never a path lookup) is bind-mounted at
 //! `<staging_root>/<owner>/<pod-uid>/<container-id>/<n>`
 //! ([`Mount::stage_host_path`], `open_tree` + `move_mount`) for the
 //! lifetime of the container, and that staged path is handed over instead.
@@ -136,10 +138,11 @@
 //! that container).
 //!
 //! # Known gaps (documented, fail closed)
-//! * `subPath` mounts are rejected ([`ErrorKind::Unsupported`]): the CRI
-//!   `Mount` only carries a host path, so the fd-pinned `subPath` contract
-//!   ([`rk_kubelet::runtime::Mount::open_source`]) cannot be forwarded
-//!   without a TOCTOU window.
+//! * `subPath` combined with a propagating `mountPropagation`
+//!   (`HostToContainer` / `Bidirectional`) is rejected
+//!   ([`ErrorKind::Unsupported`]): a propagating clone cannot be staged
+//!   (`rprivate`), and a direct path handover cannot preserve fd-pinned
+//!   `subPath` verification.
 //! * No CRI event stream (`GetContainerEvents`): the kubelet relies on its
 //!   periodic pod resync.
 
@@ -1766,10 +1769,13 @@ impl CriPodRuntime {
     }
 
     /// `true` unless mount `m` may be handed to the runtime as is: only a
-    /// kubelet-managed volume ([`Mount::kubelet_managed`]) on a private
-    /// path beneath [`CriRuntimeConfig::private_root`] may.
+    /// kubelet-managed volume ([`Mount::kubelet_managed`]) without a
+    /// `subPath` on a private path beneath [`CriRuntimeConfig::private_root`]
+    /// may.
     fn needs_staging(&self, m: &Mount) -> bool {
-        !m.kubelet_managed || check_private_path(&self.cfg.private_root, &m.host_path).is_err()
+        !m.sub_path.is_empty()
+            || !m.kubelet_managed
+            || check_private_path(&self.cfg.private_root, &m.host_path).is_err()
     }
 
     /// Stages mount `idx` of `cfg` (see the module docs) in the container's
@@ -1840,10 +1846,12 @@ impl CriPodRuntime {
     }
 
     /// The CRI mounts of `cfg`, each satisfying the module's mount
-    /// host-path invariant: a private kubelet-managed path handed over as
-    /// is, or the pinned inode staged under
+    /// host-path invariant: a private kubelet-managed path (without `subPath`)
+    /// handed over as is, or the pinned inode staged under
     /// [`CriRuntimeConfig::staging_root`] (only when `visibility` proves the
-    /// runtime sees staged mounts).
+    /// runtime sees staged mounts). Any non-empty `subPath` is resolved once
+    /// via [`Mount::pin_source`] and **always** staged from its pinned inode
+    /// (never handed over by joined path).
     ///
     /// `mountPropagation` is re-authorized with the policy every layer
     /// shares ([`rk_kubelet::runtime::MountPropagation::authorize`]:
@@ -1851,18 +1859,18 @@ impl CriPodRuntime {
     /// only on a writable mount of a sandbox without a user namespace —
     /// `user_namespaced` is the sandbox's recorded `hostUsers: false`). A
     /// propagating mount is never staged (a staged clone is `rprivate`): a
-    /// propagating `hostPath` that is not a kubelet-private path is handed
-    /// over **directly** by its host path, confined as tightly as a path
-    /// can be — [`Mount::verify_host_path`] (symlink-free from `/`, the
-    /// pinned inode), the CRI runtime itself resolving that path to the
-    /// pinned inode ([`crate::visibility::verify_staged_entry`]), and the
-    /// same proofs again right before `StartContainer`
-    /// ([`reverify_handed_mount`]).
+    /// propagating `hostPath` (without `subPath`) that is not a kubelet-private
+    /// path is handed over **directly** by its host path, confined as tightly
+    /// as a path can be — [`Mount::verify_host_path`] (symlink-free from `/`,
+    /// the pinned inode), the CRI runtime itself resolving that path to the
+    /// pinned inode ([`crate::visibility::verify_staged_entry`]), and the same
+    /// proofs again right before `StartContainer` ([`reverify_handed_mount`]).
     ///
     /// # Errors
-    /// [`ErrorKind::Unsupported`] for a `subPath` mount,
-    /// [`ErrorKind::Config`] for a relative host path or an unauthorized
+    /// [`ErrorKind::Unsupported`] for `subPath` combined with a propagating
     /// `mountPropagation`,
+    /// [`ErrorKind::Config`] for a relative host path, an unauthorized
+    /// `mountPropagation`, or an escaping / missing `subPath`,
     /// [`ErrorKind::Volume`] for a host path that no longer names its
     /// pinned root ([`Mount::verify_host_path`]: unpinned, symlinked,
     /// replaced) or that must be staged and cannot be (visibly).
@@ -1872,19 +1880,10 @@ impl CriPodRuntime {
         visibility: &StagingVisibility,
         user_namespaced: bool,
     ) -> Result<(Vec<CriMount>, Vec<HandedMount>)> {
-        let mut mounts = Vec::with_capacity(cfg.mounts.len());
-        let mut pins = Vec::with_capacity(cfg.mounts.len());
-        let mut dir = None;
-        for (idx, m) in cfg.mounts.iter().enumerate() {
-            if !m.sub_path.is_empty() {
-                return Err(kerr(
-                    ErrorKind::Unsupported,
-                    format!(
-                        "subPath {:?} for {:?} is not supported by the CRI runtime backend",
-                        m.sub_path, m.container_path
-                    ),
-                ));
-            }
+        // First pass: validate static invariants (and staging visibility for
+        // `subPath` mounts, which can never be handed over directly) BEFORE
+        // `pin_source()` can create a missing writable `subPath` on the host.
+        for m in &cfg.mounts {
             if !m.host_path.is_absolute() {
                 return Err(kerr(
                     ErrorKind::Config,
@@ -1907,33 +1906,88 @@ impl CriPodRuntime {
                     ),
                 ));
             }
-            // The path names the pinned root right now, symlink-free.
-            m.verify_host_path()?;
-            let direct = if m.kubelet_managed {
-                check_private_path(&self.cfg.private_root, &m.host_path)
+            if !m.sub_path.is_empty() {
+                if m.propagation != rk_kubelet::runtime::MountPropagation::None {
+                    return Err(kerr(
+                        ErrorKind::Unsupported,
+                        format!(
+                            "subPath {:?} with mountPropagation {} for {:?} is not supported by the CRI runtime backend (a propagating clone cannot be staged, and a path handover cannot be fd-verified)",
+                            m.sub_path,
+                            m.propagation.as_str(),
+                            m.container_path
+                        ),
+                    ));
+                }
+                if let StagingVisibility::Unproven(why) = visibility {
+                    return Err(kerr(
+                        ErrorKind::Volume,
+                        format!(
+                            "subPath {:?} for {:?} cannot be handed over directly by path; its pinned target cannot be staged under {} because staged mounts would not be visible to the CRI runtime: {why}",
+                            m.sub_path,
+                            m.container_path,
+                            self.cfg.staging_root.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut mounts = Vec::with_capacity(cfg.mounts.len());
+        let mut pins = Vec::with_capacity(cfg.mounts.len());
+        let mut dir = None;
+        for (idx, m) in cfg.mounts.iter().enumerate() {
+            let has_sub_path = !m.sub_path.is_empty();
+            let pinned_sub_path;
+            let resolved = if has_sub_path {
+                // Verify the volume root itself before `pin_source()` can
+                // create a missing writable `subPath`, then re-root on the
+                // resolved `O_PATH` fd.
+                m.verify_host_path()?;
+                pinned_sub_path = m.pin_source()?;
+                &pinned_sub_path
+            } else {
+                m
+            };
+            if !resolved.host_path.is_absolute() {
+                return Err(kerr(
+                    ErrorKind::Config,
+                    format!("volume host path {:?} is not absolute", resolved.host_path),
+                ));
+            }
+            // The path names the pinned target right now, symlink-free.
+            resolved.verify_host_path()?;
+            let direct = if has_sub_path {
+                Err(kerr(
+                    ErrorKind::Volume,
+                    format!(
+                        "subPath {:?} for {:?} cannot be handed over directly by path",
+                        m.sub_path, m.container_path
+                    ),
+                ))
+            } else if resolved.kubelet_managed {
+                check_private_path(&self.cfg.private_root, &resolved.host_path)
             } else {
                 Err(kerr(
                     ErrorKind::Volume,
                     format!(
                         "{:?} is not a kubelet-managed volume (hostPath / CSI: its parents may be exposed to workloads)",
-                        m.host_path
+                        resolved.host_path
                     ),
                 ))
             };
-            let propagating = m.propagation != rk_kubelet::runtime::MountPropagation::None;
+            let propagating = resolved.propagation != rk_kubelet::runtime::MountPropagation::None;
             let pin = match direct {
-                Ok(()) => (m.clone(), self.cfg.private_root.clone()),
+                Ok(()) => (resolved.clone(), self.cfg.private_root.clone()),
                 // A propagating `hostPath` cannot be staged (`rprivate`
                 // clone): handed over directly, proven above and in the
                 // runtime's own view here (empty root: see `HandedMount`).
-                Err(_) if propagating && m.is_host_path => {
-                    self.verify_direct_host_path(m, visibility)?;
-                    (m.clone(), PathBuf::new())
+                Err(_) if propagating && resolved.is_host_path => {
+                    self.verify_direct_host_path(resolved, visibility)?;
+                    (resolved.clone(), PathBuf::new())
                 }
                 // Never handed over by path: the pinned inode, staged.
                 Err(why) => {
                     let staged = self
-                        .stage_mount(cfg, idx, m, visibility, &mut dir)
+                        .stage_mount(cfg, idx, resolved, visibility, &mut dir)
                         .map_err(|e| {
                             kerr(
                                 ErrorKind::Volume,
@@ -1948,10 +2002,10 @@ impl CriPodRuntime {
                 }
             };
             mounts.push(CriMount {
-                container_path: m.container_path.clone(),
+                container_path: resolved.container_path.clone(),
                 host_path: pin.0.host_path.to_string_lossy().into_owned(),
-                readonly: m.read_only,
-                propagation: cri_propagation(m.propagation) as i32,
+                readonly: resolved.read_only,
+                propagation: cri_propagation(resolved.propagation) as i32,
                 ..CriMount::default()
             });
             pins.push(pin);

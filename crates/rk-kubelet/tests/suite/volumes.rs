@@ -1282,6 +1282,185 @@ fn nested_writable_sub_path_creation_preserves_setgid() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// `Mount::pin_source` resolves `subPath` once via `open_source` and returns a
+/// `Mount` rooted at that resolved `O_PATH` fd (`sub_path == ""`,
+/// `atomic_writer == false`, `create_missing_sub_path == false`), folding the
+/// resolved path into `host_path` (recovering the concrete symlink-free target
+/// beneath `host_path` for `atomic_writer` volumes).
+#[test]
+fn mount_pin_source_reroots_plain_and_atomic_writer_sub_paths() {
+    use std::os::unix::fs::MetadataExt;
+
+    use rk_kubelet::ErrorKind;
+    use rk_kubelet::runtime::Mount;
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan};
+
+    let root = scratch("pin-source");
+    let mgr = HostVolumeManager::new(&root, false);
+    let plans = vec![
+        VolumePlan {
+            name: "data".to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: false,
+                size_limit: None,
+                fs_group: None,
+            },
+        },
+        VolumePlan {
+            name: "cfg".to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: false,
+                size_limit: None,
+                fs_group: None,
+            },
+        },
+    ];
+    let vols = mgr.setup("pod-pin-1", &plans).expect("setup");
+    let data_dir = vols.paths.get("data").cloned().expect("data path");
+    let data_handle = vols.handles.get("data").cloned();
+    std::fs::write(data_dir.join("file.txt"), b"hello").expect("write file");
+    std::os::unix::fs::symlink(data_dir.join("file.txt"), data_dir.join("in-tree-link"))
+        .expect("symlink");
+
+    // 1. Existing file subPath: re-rooted on the file inode, flags cleared.
+    let file_mount = Mount {
+        host_path: data_dir.clone(),
+        root: data_handle.clone(),
+        sub_path: "file.txt".to_owned(),
+        container_path: "/etc/file.txt".to_owned(),
+        read_only: true,
+        atomic_writer: false,
+        kubelet_managed: true,
+        create_missing_sub_path: true,
+        is_host_path: false,
+        propagation: Default::default(),
+    };
+    let pinned_file = file_mount.pin_source().expect("pin existing file");
+    assert!(pinned_file.sub_path.is_empty());
+    assert!(!pinned_file.atomic_writer);
+    assert!(!pinned_file.create_missing_sub_path);
+    assert_eq!(pinned_file.host_path, data_dir.join("file.txt"));
+    let file_md = std::fs::metadata(data_dir.join("file.txt")).expect("stat file");
+    assert_eq!(
+        pinned_file.pinned_id(),
+        Some((file_md.dev(), file_md.ino()))
+    );
+    pinned_file
+        .verify_host_path()
+        .expect("pinned file verify_host_path");
+
+    // 2. Missing writable subPath: created once and pinned to the new dir inode.
+    let rw_missing = Mount {
+        host_path: data_dir.clone(),
+        root: data_handle.clone(),
+        sub_path: "made/nested".to_owned(),
+        container_path: "/work".to_owned(),
+        read_only: false,
+        atomic_writer: false,
+        kubelet_managed: true,
+        create_missing_sub_path: true,
+        is_host_path: false,
+        propagation: Default::default(),
+    };
+    let pinned_dir = rw_missing.pin_source().expect("pin created dir");
+    assert!(pinned_dir.sub_path.is_empty());
+    assert!(!pinned_dir.create_missing_sub_path);
+    assert_eq!(pinned_dir.host_path, data_dir.join("made/nested"));
+    let dir_md = std::fs::metadata(data_dir.join("made/nested")).expect("stat dir");
+    assert_eq!(pinned_dir.pinned_id(), Some((dir_md.dev(), dir_md.ino())));
+    pinned_dir
+        .verify_host_path()
+        .expect("pinned dir verify_host_path");
+
+    // 3. Read-only missing subPath: refused and creates nothing.
+    let ro_missing = Mount {
+        sub_path: "never/created".to_owned(),
+        read_only: true,
+        create_missing_sub_path: true,
+        ..rw_missing.clone()
+    };
+    let e = ro_missing.pin_source().expect_err("ro missing refused");
+    assert_eq!(e.kind(), ErrorKind::Config, "{e}");
+    assert!(!data_dir.join("never").exists());
+
+    // 4. Symlink / escape subPath on non-atomic-writer: refused.
+    for bad in ["../escape", "in-tree-link"] {
+        let m = Mount {
+            sub_path: bad.to_owned(),
+            ..file_mount.clone()
+        };
+        let e = m.pin_source().expect_err(bad);
+        assert_eq!(e.kind(), ErrorKind::Config, "{bad}: {e}");
+    }
+
+    // 5. Empty subPath: host_path preserved, flags cleared, pinned to volume root.
+    let whole = Mount {
+        sub_path: String::new(),
+        atomic_writer: true,
+        create_missing_sub_path: true,
+        ..file_mount.clone()
+    };
+    let pinned_whole = whole.pin_source().expect("pin whole root");
+    assert!(pinned_whole.sub_path.is_empty());
+    assert!(!pinned_whole.atomic_writer);
+    assert!(!pinned_whole.create_missing_sub_path);
+    assert_eq!(pinned_whole.host_path, data_dir);
+    let root_md = std::fs::metadata(&data_dir).expect("stat root");
+    assert_eq!(
+        pinned_whole.pinned_id(),
+        Some((root_md.dev(), root_md.ino()))
+    );
+
+    // 6. Atomic-writer subPath (ConfigMap/Secret `..data` symlink layout):
+    //    recovers the concrete symlink-free target beneath host_path.
+    let cfg_dir = vols.paths.get("cfg").cloned().expect("cfg path");
+    let cfg_handle = vols.handles.get("cfg").cloned();
+    let gen_dir = cfg_dir.join("..2026_12_15_00_00_00.1");
+    std::fs::create_dir(&gen_dir).expect("gen dir");
+    let concrete = gen_dir.join("app.conf");
+    std::fs::write(&concrete, b"k=v\n").expect("write conf");
+    std::os::unix::fs::symlink("..2026_12_15_00_00_00.1", cfg_dir.join("..data"))
+        .expect("..data symlink");
+    std::os::unix::fs::symlink("..data/app.conf", cfg_dir.join("app.conf")).expect("key symlink");
+    let aw = Mount {
+        host_path: cfg_dir.clone(),
+        root: cfg_handle,
+        sub_path: "app.conf".to_owned(),
+        container_path: "/etc/app.conf".to_owned(),
+        read_only: true,
+        atomic_writer: true,
+        kubelet_managed: true,
+        create_missing_sub_path: false,
+        is_host_path: false,
+        propagation: Default::default(),
+    };
+    let pinned_aw = aw.pin_source().expect("pin atomic_writer");
+    assert!(pinned_aw.sub_path.is_empty());
+    assert!(!pinned_aw.atomic_writer);
+    assert!(!pinned_aw.create_missing_sub_path);
+    assert_eq!(pinned_aw.host_path, concrete);
+    let conf_md = std::fs::metadata(&concrete).expect("stat conf");
+    assert_eq!(pinned_aw.pinned_id(), Some((conf_md.dev(), conf_md.ino())));
+    pinned_aw
+        .verify_host_path()
+        .expect("concrete atomic_writer path is symlink-free");
+
+    drop((
+        pinned_file,
+        pinned_dir,
+        pinned_whole,
+        pinned_aw,
+        file_mount,
+        rw_missing,
+        ro_missing,
+        whole,
+        aw,
+        vols,
+    ));
+    mgr.teardown("pod-pin-1").expect("teardown");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// A recording [`CsiVolumeHost`] publishing every volume as a directory
 /// under `root/<uid>/<name>`.
 struct RecordingCsi {
