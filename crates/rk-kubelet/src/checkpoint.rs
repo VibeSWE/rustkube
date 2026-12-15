@@ -242,10 +242,26 @@ impl CheckpointDir {
     /// The directory cannot be created or opened, or the fresh creation
     /// (marker write, rename, parent `fsync`) failed.
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_with_statfs(dir, &|p| {
+            let s = fs::statfs(p)?;
+            #[allow(clippy::unnecessary_cast)]
+            let t = s.f_type as i64;
+            Ok(t)
+        })
+    }
+
+    /// NC SHIM (r5 semantics): [`Self::open`] with the parent probe supplied.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_with_statfs(
+        dir: &Path,
+        statfs: &dyn Fn(&Path) -> std::io::Result<i64>,
+    ) -> Result<Self> {
         let io = |e: std::io::Error| err(ErrorKind::Volume, format!("checkpoint dir: {e}"));
         let origin = match std::fs::symlink_metadata(dir) {
             Ok(_) => Origin::Present,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::create(dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::create(dir, statfs)?,
             Err(e) => return Err(io(e)),
         };
         let fd = fs::open(
@@ -267,7 +283,7 @@ impl CheckpointDir {
     }
 
     /// Creates the absent directory `dir` ([`Self::open`]).
-    fn create(dir: &Path) -> Result<Origin> {
+    fn create(dir: &Path, statfs: &dyn Fn(&Path) -> std::io::Result<i64>) -> Result<Origin> {
         use std::os::unix::fs::DirBuilderExt as _;
         let io = |e: std::io::Error| err(ErrorKind::Volume, format!("checkpoint dir: {e}"));
         let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
@@ -276,11 +292,7 @@ impl CheckpointDir {
         std::fs::create_dir_all(parent).map_err(io)?;
         let mut mk = std::fs::DirBuilder::new();
         mk.mode(0o700);
-        let volatile = fs::statfs(parent).is_ok_and(|s| {
-            #[allow(clippy::unnecessary_cast)]
-            let t = s.f_type as i64;
-            t == TMPFS_MAGIC || t == RAMFS_MAGIC
-        });
+        let volatile = statfs(parent).is_ok_and(|t| t == TMPFS_MAGIC || t == RAMFS_MAGIC);
         if volatile {
             // Once per process: the directory is opened once, at startup.
             let _ignored = std::io::Write::write_fmt(

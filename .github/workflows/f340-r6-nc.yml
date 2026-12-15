@@ -1,0 +1,48 @@
+# DO NOT LAND: F-340 r6 negative control (r5 head 3527a1ac1 + r6 tests + shims).
+name: F-340 r6 NC
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-r6-nc*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: r6 tests on the r5 head
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet \
+            -E 'test(/f340_r5_5_|f340_r5_a_counted_/)' > nc.log 2>&1
+          rc=$?
+          echo "rc=$rc"
+          set -e
+          grep -E "^\s+(PASS|FAIL|TIMEOUT|SKIP) |Summary|error(\[|:)" nc.log | head -80
+          echo "---- failure text per test"
+          grep -E -B1 -A5 "panicked at" nc.log | cut -c1-3200 | head -400
+          echo "---- skips"
+          grep -E "skipped:" nc.log || true
+          test "$rc" -ne 0
+          grep -F "the old clean exit completed the pod" nc.log
+          grep -F "failed relist restored stale status" nc.log
+          grep -E "2 tests run: 0 passed, 2 failed" nc.log
