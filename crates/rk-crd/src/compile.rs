@@ -701,9 +701,47 @@ pub fn old_has_unpruned_defaults(old: &CustomResourceDefinition) -> bool {
                 admission: SchemaAdmission::Strict,
                 ..CompileOptions::default()
             };
-            CompiledSchema::compile_with_options(&p, &opts)
-                .is_ok_and(|s| s.has_unpruned_defaults(&mut crate::meta_coerce::coerce_object_meta))
+            embedded_invariants_hold(&p, true)
+                && CompiledSchema::compile_with_options(&p, &opts).is_ok_and(|s| {
+                    s.has_unpruned_defaults(&mut crate::meta_coerce::coerce_object_meta)
+                })
         })
+}
+
+/// The invariants of upstream `validateStructuralInvariants`
+/// (`pkg/apiserver/schema/validation.go:107-195`) that strict compilation
+/// does not check (F-320 audit2 R7-2), over every node outside value
+/// validation: at the root and on an embedded resource (`checkMetadata`,
+/// `:174`), a declared `kind` / `apiVersion` is a string and a declared
+/// `metadata` an object (`:177-188,198-200`); an embedded resource without
+/// preserve-unknown-fields declares properties (`:190-192`).
+fn embedded_invariants_hold(p: &JsonSchemaProps, root: bool) -> bool {
+    let embedded = p.x_kubernetes_embedded_resource;
+    if root || embedded {
+        let typed = |key: &str, want: &str| {
+            p.properties
+                .get(key)
+                .is_none_or(|s| s.schema_type.as_deref() == Some(want))
+        };
+        if !(typed("kind", "string")
+            && typed("apiVersion", "string")
+            && typed("metadata", "object"))
+        {
+            return false;
+        }
+    }
+    if embedded && p.x_kubernetes_preserve_unknown_fields != Some(true) && p.properties.is_empty() {
+        return false;
+    }
+    let extra = match p.additional_properties.as_ref() {
+        Some(rk_schema::AdditionalProperties::Schema(s)) => Some(s.as_ref()),
+        _ => None,
+    };
+    p.properties
+        .values()
+        .chain(p.items.as_deref())
+        .chain(extra)
+        .all(|c| embedded_invariants_hold(c, false))
 }
 
 /// Compiles a (previously validated or persisted) CRD with
