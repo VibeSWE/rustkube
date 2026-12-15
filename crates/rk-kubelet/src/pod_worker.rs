@@ -5514,8 +5514,9 @@ impl<E: KubeletEnv> Worker<E> {
     /// a volatile store after a reboot) or whose journal was damaged and
     /// set aside — is seeded from its published status, as upstream's
     /// retained-reboot result, for every container the runtime holds no
-    /// record of (a listed one is decided by the listing). The published-
-    /// state matrix (one-shot: an effective `Never` regular container, or
+    /// record of. For a debugger a strictly older Created orphan does
+    /// not account for a newer published run. The published-state matrix
+    /// (one-shot: an effective `Never` regular container, or
     /// an ephemeral one, [`Self::one_shot`]):
     ///
     /// | published            | one-shot                     | restartable                        |
@@ -5553,12 +5554,20 @@ impl<E: KubeletEnv> Worker<E> {
             let Some(kind) = container_kind(&pod, &ps.name) else {
                 continue;
             };
-            if groups.contains_key(&ps.name) {
-                continue;
-            }
             let Some(o) = published_run(&self.uid, ps) else {
                 continue;
             };
+            if let Some(inc) = groups.get(&ps.name) {
+                // With no journal, a newer published debugger run is
+                // still a one-shot hold. A count alone never creates it.
+                let older_orphan = kind == Kind::Ephemeral
+                    && inc.current.as_ref().is_some_and(|x| {
+                        x.state == ContainerRunState::Created && x.attempt < o.attempt
+                    });
+                if !older_orphan {
+                    continue;
+                }
+            }
             let succeeded = o.exit.as_ref().is_some_and(|x| x.code == 0);
             let e = if self.one_shot(&ps.name) || succeeded {
                 Entry::held_seed(&ps.name, kind, &o)
