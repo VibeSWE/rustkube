@@ -806,7 +806,7 @@ async fn reconcile_departed(manager: &VolumeManager<Backend>, gate: &Gate) -> bo
         crate::log::warn("csi", "consumer_reconcile_deferred", why);
         return false;
     }
-    let confirmed = manager.confirm_unowned_stages();
+    let confirmed = manager.confirm_unowned_stages(&std::collections::BTreeSet::new());
     if !confirmed.is_empty() {
         crate::log::info(
             "csi",
@@ -1817,7 +1817,12 @@ mod tests {
         // stage it recovered is unstaged only behind a synced pod list (rc17
         // audit2 r8 S1), which the server's recovery pass takes with an API
         // client (none here): given directly.
-        assert!(!csi2.manager.confirm_unowned_stages().is_empty());
+        assert!(
+            !csi2
+                .manager
+                .confirm_unowned_stages(&std::collections::BTreeSet::new())
+                .is_empty()
+        );
         for _ in 0..400 {
             if csi2.driver().publications().is_empty() {
                 break;
