@@ -404,6 +404,11 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// HTTPS listen address (`:0` picks an ephemeral port).
     pub bind_addr: SocketAddr,
+    /// Serve the public, embedded HTML app at `/console/` on the API listener.
+    /// Off by default even in a `console` build. Set `--enable-console` or
+    /// `enable-console: true` in YAML. API requests still require normal access.
+    #[cfg(feature = "console")]
+    pub enable_console: bool,
     /// Host written into the admin kubeconfig `server:` URL (default: the
     /// bind IP, or `127.0.0.1` for an unspecified bind IP).
     pub advertise_host: Option<String>,
@@ -1104,6 +1109,8 @@ impl ServerConfig {
         Self {
             data_dir: data_dir.into(),
             bind_addr: DEFAULT_BIND_ADDR,
+            #[cfg(feature = "console")]
+            enable_console: false,
             advertise_host: None,
             metrics_bind_addr: Some(DEFAULT_METRICS_BIND_ADDR),
             node_name: DEFAULT_NODE_NAME.to_owned(),

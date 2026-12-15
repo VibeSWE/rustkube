@@ -3,6 +3,44 @@
 
 use super::*;
 
+#[cfg(feature = "console")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_console_is_opt_in_and_isolated_from_api_and_metrics() {
+    for enabled in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Ephemeral;
+        cfg.anonymous_auth = false;
+        cfg.enable_console = enabled;
+        let handle = SingleNodeServer::start(cfg).await.unwrap();
+        let ca = handle.pki().ca_cert_pem();
+        let api = handle.local_addr();
+        let metrics = handle.metrics_addr().unwrap();
+        let route = "/console/pods/default";
+        let (status, html) = raw_https_get(api, route, ca, None).await;
+        if enabled {
+            assert_eq!(status, 200);
+            assert_eq!(html, include_str!("../../../../console/dist/index.html"));
+            assert!(!handle.audit().any(|event| event.path == route));
+        } else {
+            assert_eq!(status, 401);
+        }
+        for (addr, path) in [
+            (metrics, "/console/"),
+            (api, "/console-api"),
+            (api, "/api/v1/pods"),
+        ] {
+            assert_eq!(raw_https_get(addr, path, ca, None).await.0, 401, "{path}");
+            assert!(
+                handle
+                    .audit()
+                    .any(|event| event.path == path && event.status_code == 401)
+            );
+        }
+        handle.shutdown().await.unwrap();
+    }
+}
+
 /// [N1] Upstream anonymous authentication parity:
 /// - Default (`anonymous_auth: true`): credential-less `/healthz`, `/livez`,
 ///   `/readyz`, `/version`, `/version/` return `200`; RBAC-protected API paths

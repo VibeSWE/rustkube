@@ -1,0 +1,21 @@
+{
+  "name": "rustkube-console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit -p .",
+    "build": "vite build && node scripts/inline-dist.mjs",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@tanstack/query-core": "5.108.7",
+    "preact": "11.3.0"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "2.10.6",
+    "typescript": "5.9.3",
+    "vite": "8.4.2"
+  }
+}

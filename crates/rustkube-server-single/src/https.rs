@@ -1,7 +1,7 @@
 //! HTTPS (HTTP/2 + HTTP/1.1 + rustls mTLS) listeners for the main API server
 //! (`--bind-addr`) and optional dedicated metrics listener (`--metrics-bind-addr`).
 //!
-//! Both listeners enforce the exact same [`Authenticator`] (X.509 mTLS, SA JWT,
+//! API requests on both listeners enforce the exact same [`Authenticator`] (X.509 mTLS, SA JWT,
 //! bootstrap tokens, and optional `system:anonymous` fallback controlled by
 //! `--anonymous-auth`), impersonation checks,
 //! [`Authorizer`] (RBAC + node-scoped graph), `/readyz` `503` readiness gating,
@@ -12,6 +12,9 @@
 //! verified mTLS with the front-proxy client certificate, `X-Remote-*`
 //! identity headers) on the main listener, after authentication and before
 //! any body is read.
+
+#[cfg(feature = "console")]
+mod console;
 
 use core::convert::Infallible;
 use core::pin::Pin;
@@ -109,6 +112,25 @@ impl Body for ResBody {
     }
 }
 
+/// The dedicated metrics listener can never serve console HTML.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListenerKind {
+    Api,
+    #[cfg(feature = "console")]
+    ApiWithConsole,
+    Metrics,
+}
+
+impl ListenerKind {
+    pub(crate) fn api(_config: &crate::config::ServerConfig) -> Self {
+        #[cfg(feature = "console")]
+        if _config.enable_console {
+            return Self::ApiWithConsole;
+        }
+        Self::Api
+    }
+}
+
 struct Shared<S: KvStore> {
     /// Local applied view for authorized scrapes, including encrypted stores.
     storage_snapshot: fn(&S) -> Arc<rk_mvcc_cacher::Snapshot>,
@@ -123,7 +145,7 @@ struct Shared<S: KvStore> {
     /// mutating requests ([`RbacFreshness`]).
     rbac_fresh: Option<Arc<RbacFreshness>>,
     admission_syncer_healthy: Arc<AtomicBool>,
-    metrics_only: bool,
+    kind: ListenerKind,
     /// `Some` on the API listener: where the connect subresources
     /// (`pods/{log,exec,attach,portforward,proxy}`, `services/proxy`,
     /// `nodes/proxy`) are relayed (see [`crate::node_proxy`]).
@@ -361,7 +383,7 @@ pub(crate) fn serve_https<S>(
     ha_store: Option<Arc<HaRaftStore>>,
     rbac_fresh: Option<Arc<RbacFreshness>>,
     admission_syncer_healthy: Arc<AtomicBool>,
-    metrics_only: bool,
+    kind: ListenerKind,
     node_proxy: Option<Arc<NodeProxy>>,
     apf: Option<Arc<ApfController>>,
 ) -> Result<HttpsHandle, ServerError>
@@ -383,7 +405,7 @@ where
         ha_store,
         rbac_fresh,
         admission_syncer_healthy,
-        metrics_only,
+        kind,
         node_proxy,
         apf,
         body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
@@ -454,7 +476,7 @@ async fn accept_loop<S>(
             }
         }
     }
-    if !shared.metrics_only {
+    if shared.kind != ListenerKind::Metrics {
         shared.pipeline.begin_shutdown();
     }
     let deadline = Instant::now() + DRAIN_TIMEOUT;
@@ -1253,7 +1275,7 @@ where
                 let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
                 return rbac_not_fresh(accept.as_ref(), caller, RBAC_REFRESHING);
             }
-            if !shared.metrics_only && !repair_only {
+            if shared.kind != ListenerKind::Metrics && !repair_only {
                 match admission_mutation_gate(
                     shared.admission_syncer_healthy.load(Ordering::Acquire),
                     method,
@@ -1744,7 +1766,7 @@ where
             reason,
         };
     }
-    if decoded_path == "/raft/status" && !shared.metrics_only {
+    if decoded_path == "/raft/status" && shared.kind != ListenerKind::Metrics {
         if let Some(ha) = &shared.ha_store {
             let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
             let (response, status_code, reason) = Box::pin(handle_raft_status(
@@ -1763,7 +1785,7 @@ where
             };
         }
     }
-    if shared.metrics_only && !is_health_path(decoded_path) {
+    if shared.kind == ListenerKind::Metrics && !is_health_path(decoded_path) {
         let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
         let err = ApiError::route_not_found();
         let code = err.code();
@@ -2041,7 +2063,7 @@ where
     // A remote `APIService`'s group-version: proxied to its extension API
     // server (which authorizes, then stamps the front-proxy identity) before
     // any body is read. The metrics-only listener never aggregates.
-    if !shared.metrics_only {
+    if shared.kind != ListenerKind::Metrics {
         match shared.pipeline.aggregated_route(path).await {
             Ok(None) => {}
             // Before admission is installed a repair candidate is served only as a
@@ -2258,6 +2280,9 @@ fn build_audit_completion(
     }
 }
 
+/// Only the opted-in public HTML shell is served before request audit and
+/// authentication. The console cannot dispatch API calls here. Each browser
+/// API request takes the usual authentication, APF, RBAC and audit path.
 async fn handle<S>(
     shared: Arc<Shared<S>>,
     peer: Arc<ConnPeer>,
@@ -2267,6 +2292,21 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
+    #[cfg(feature = "console")]
+    if shared.kind == ListenerKind::ApiWithConsole && console::is_path(req.uri().path()) {
+        if !shared.rbac_authoritative.load(Ordering::Acquire)
+            || readyz_degraded_reason(&shared).is_some()
+            || !shared.admission_syncer_healthy.load(Ordering::Acquire)
+            || (shared.pipeline.flowcontrol_apf().is_some()
+                && !shared.pipeline.flowcontrol_loaded())
+        {
+            let mut response = Response::new(ResBody::Full(None));
+            *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            return response;
+        }
+        return console::response(&req);
+    }
+
     let started = StdInstant::now();
     let (parts, body) = req.into_parts();
     let raw_method = method_cow(&parts.method);
@@ -3665,7 +3705,7 @@ mod tests {
             ha_store: None,
             rbac_fresh,
             admission_syncer_healthy,
-            metrics_only: false,
+            kind: ListenerKind::Api,
             node_proxy: None,
             apf: Some(apf),
             body_read_timeout,
@@ -4528,7 +4568,7 @@ mod tests {
             ha_store: Some(Arc::clone(&ha)),
             rbac_fresh: Some(fresh),
             admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
-            metrics_only: true,
+            kind: ListenerKind::Metrics,
             node_proxy: None,
             apf: None,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
@@ -4743,7 +4783,7 @@ mod tests {
         let mut tasks = Vec::new();
         // The single-node API listener and its dedicated metrics listener: no HA
         // barrier (`rbac_fresh: None`), one shared pipeline and authorizer.
-        for metrics_only in [false, true] {
+        for kind in [ListenerKind::Api, ListenerKind::Metrics] {
             let shared = Arc::new(Shared {
                 storage_snapshot: |store: &FailListStore| store.inner.mvcc_snapshot(),
                 pipeline: Arc::clone(&pipeline),
@@ -4755,7 +4795,7 @@ mod tests {
                 ha_store: None,
                 rbac_fresh: None,
                 admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
-                metrics_only,
+                kind,
                 node_proxy: None,
                 apf: None,
                 body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
