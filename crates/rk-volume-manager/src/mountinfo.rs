@@ -120,6 +120,10 @@ fn parse_line(line: &[u8]) -> Option<MountEntry> {
 pub struct MountTable {
     entries: Vec<MountEntry>,
     points: BTreeSet<PathBuf>,
+    /// Points that are members only ([`Self::with_link_points`]): a node
+    /// driver's symlink publications. They count as mount points for
+    /// membership but never certify a mount identity ([`Self::mount_id_at`]).
+    links: BTreeSet<PathBuf>,
 }
 
 // Hand-written only to feed the test-only deep-copy counter; identical to
@@ -131,6 +135,7 @@ impl Clone for MountTable {
         Self {
             entries: self.entries.clone(),
             points: self.points.clone(),
+            links: self.links.clone(),
         }
     }
 }
@@ -178,7 +183,11 @@ impl MountTable {
                 .filter_map(parse_line),
         );
         let points = entries.iter().map(|e| e.mount_point.clone()).collect();
-        Self { entries, points }
+        Self {
+            entries,
+            points,
+            links: BTreeSet::new(),
+        }
     }
 
     /// Entries in file order.
@@ -195,9 +204,15 @@ impl MountTable {
 
     /// The mount ID of the topmost mount at `path` (the last entry there:
     /// mountinfo lists a mount after the one it covers), `None` when
-    /// `path` is not a mount point.
+    /// `path` is not a mount point, or is one only by membership
+    /// ([`Self::with_link_points`]: rc17 audit2 r9 R9-7,
+    /// RC16FC-05-J-directory: a driver's recorded symlink path never
+    /// certifies whatever directory may be there now).
     #[must_use]
     pub fn mount_id_at(&self, path: &Path) -> Option<u64> {
+        if self.links.contains(path) {
+            return None;
+        }
         self.entries
             .iter()
             .rev()
@@ -215,7 +230,13 @@ impl MountTable {
             .cloned()
             .collect();
         let points = entries.iter().map(|e| e.mount_point.clone()).collect();
-        Self { entries, points }
+        let mut links = self.links.clone();
+        links.remove(point);
+        Self {
+            entries,
+            points,
+            links,
+        }
     }
 
     /// Synthesises a table from bare mount points (tests, simulations, and
@@ -243,7 +264,11 @@ impl MountTable {
             })
             .collect();
         let points = entries.iter().map(|e| e.mount_point.clone()).collect();
-        Self { entries, points }
+        Self {
+            entries,
+            points,
+            links: BTreeSet::new(),
+        }
     }
 
     /// This table plus the bare mount points `extra` (e.g. a node driver's
@@ -255,6 +280,20 @@ impl MountTable {
         self.points.extend(synthetic.points);
         self.entries.extend(synthetic.entries);
         self
+    }
+
+    /// This table plus a node driver's symlink publications `links`: mount
+    /// points by membership only (observation and teardown see them), never
+    /// a certified mount identity ([`Self::mount_id_at`]). A path the
+    /// kernel table already lists keeps its real entry.
+    #[must_use]
+    pub fn with_link_points<I: IntoIterator<Item = PathBuf>>(mut self, links: I) -> Self {
+        let fresh: Vec<PathBuf> = links
+            .into_iter()
+            .filter(|p| !self.points.contains(p))
+            .collect();
+        self.links.extend(fresh.iter().cloned());
+        self.with_mount_points(fresh)
     }
 
     /// Mount points equal to or beneath `dir`.
