@@ -159,11 +159,12 @@ pub fn container_should_restart(c: &v1::Container, pod_policy: &str, code: i32) 
     should_restart(pod_policy, code)
 }
 
-/// F340-R3-11: container `c` may be run more than once after a failure
-/// (`code` `1`): `false` for one-shot work (an effective `Never`).
+/// F340-R6-5: before an exit is observed (a failed probe or uncertain
+/// history), only the policy can authorize a restart. A rule matching
+/// exit 1 says nothing about how a stopped container will actually exit.
 #[must_use]
 pub fn restarts_on_failure(c: &v1::Container, pod_policy: &str) -> bool {
-    container_should_restart(c, pod_policy, 1)
+    policy_restarts(c, pod_policy)
 }
 
 /// F340-R4-12: container `c`'s effective restart policy (its own, else the
