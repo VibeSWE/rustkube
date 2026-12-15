@@ -173,7 +173,8 @@ class ColabJobTest(unittest.TestCase):
         old = pathlib.Path(env["RK_COLAB_CACHE"], "rkc-20000101-000000-x-aaaaaa")
         old.mkdir(parents=True)
         (old / "result.json").write_text(json.dumps({
-            "commit": head, "mode": "crate-test", "args": ["rk-wal"], "status": "passed", "out_dir": str(old)}))
+            "commit": head, "mode": "crate-test", "args": ["rk-wal"], "status": "passed", "out_dir": str(old),
+            "dev_tool": "forge"}))
         r = run(["HEAD", "crate-test", "rk-wal"], env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout.splitlines()[-1])["cached_from"], str(old))
@@ -182,6 +183,77 @@ class ColabJobTest(unittest.TestCase):
         m = re.search(r"<<'PY2'\n(.*?)\nPY2\n", SCRIPT.read_text(), re.S)
         self.assertIsNotNone(m)
         compile(m.group(1) + "\n", "result-cache", "exec")
+
+    def test_dev_mode_cache_needs_dev_tool(self) -> None:
+        # Dev-mode results from before `./dev setup` may have used stable on a Forge commit.
+        m = re.search(r"<<'PY2'\n(.*?)\nPY2\n", SCRIPT.read_text(), re.S)
+        cache = pathlib.Path(self.home, "c")
+        for name, mode, extra in (("rkc-1", "crate-test", {}), ("rkc-2", "release-server", {}),
+                                  ("rkc-3", "verify-crate", {"dev_tool": "cargo"})):
+            (cache / name).mkdir(parents=True)
+            (cache / name / "result.json").write_text(json.dumps(
+                {"commit": "c0", "mode": mode, "args": [], "status": "passed", "out_dir": name, **extra}))
+
+        def hit(mode: str) -> str:
+            r = subprocess.run([sys.executable, "-I", "-c", m.group(1), str(cache), "c0", mode, "0", "600", "release"],
+                               capture_output=True, text=True, check=True)
+            return json.loads(r.stdout)["cached_from"] if r.stdout.strip() else ""
+        self.assertEqual(hit("crate-test"), "")
+        self.assertEqual(hit("release-server"), "rkc-2")
+        self.assertEqual(hit("verify-crate"), "rkc-3")
+
+    def _run_dev_mode(self, mode: str, args: list[str], forge: bool, *,
+                      standard_junit: bool = False) -> tuple[str, str]:
+        """Run the runtime job's dev-tool selection and run_mode in a fake checkout with fake tools."""
+        job = re.search(r"<<'JOB'\n(.*?)\nJOB\n", SCRIPT.read_text(), re.S).group(1)
+        body = job[job.index("collect_junit() {"):job.index("main() {")]
+        tmp = pathlib.Path(self.home)
+        repo, bindir, out = tmp / "co", tmp / "fbin", tmp / "out"
+        for d in (repo, bindir, out):
+            d.mkdir()
+        log = tmp / "calls"
+        junit = "target/nextest/default" if standard_junit else "target/forge/nextest/default"
+        header = "#!/usr/bin/env bash\n#   ./dev setup [--msrv] [--offline]\n" if forge else "#!/usr/bin/env bash\n#   ./dev [cmd]\n"
+        (repo / "dev").write_text(header + f"""echo "dev $*" >> {log}
+[ "$1" = setup ] && {{ echo noise; echo 'rustc 1.100.1 (fake)'; }}
+[ "$1" = nextest ] && mkdir -p {junit} && echo '<testsuites tests="1"/>' > {junit}/junit.xml
+true
+""")
+        (bindir / "cargo").write_text(f"#!/bin/sh\necho \"cargo $*\" >> {log}\n")
+        (bindir / "ssh-keygen").write_text("#!/bin/sh\n")
+        for f in (repo / "dev", bindir / "cargo", bindir / "ssh-keygen"):
+            f.chmod(0o755)
+        driver = ("step() { shift; \"$@\"; }\n" + body +
+                  'cd "$1"; shift; dev_tool; if [ "${RKJOB_DEV:-}" = forge ]; then dev_setup "$@" || exit 3; fi\n'
+                  'run_mode "$@"; echo "rc=$? dev=${RKJOB_DEV:-} rustc=${RKJOB_RUSTC:-}"; ls "$OUT"\n')
+        r = subprocess.run(["bash", "-uo", "pipefail", "-c", driver, "job", str(repo), *args],
+                           env={"PATH": f"{bindir}:/usr/bin:/bin", "MODE": mode, "OUT": str(out)},
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout, log.read_text()
+
+    def test_dev_modes_use_forge_setup(self) -> None:
+        stdout, calls = self._run_dev_mode("crate-test", ["rk-wal"], forge=True)
+        self.assertEqual(calls.splitlines(), ["dev setup", "dev nextest run --locked --no-fail-fast -p rk-wal",
+                                              "dev test --doc --locked -p rk-wal"])
+        self.assertIn("rc=0 dev=forge rustc=rustc 1.100.1 (fake)", stdout)
+        self.assertIn("junit.xml", stdout)
+
+    def test_forge_collects_standard_nextest_report(self) -> None:
+        stdout, _ = self._run_dev_mode("crate-test", ["rk-wal"], forge=True, standard_junit=True)
+        self.assertIn("rc=0 dev=forge", stdout)
+        self.assertIn("junit.xml", stdout)
+
+    def test_verify_crate_msrv_setup(self) -> None:
+        # verify-crate itself calls ./dev; the fake checkout has no scripts/, so only setup is observed.
+        _, calls = self._run_dev_mode("verify-crate", ["rk-wal", "--msrv"], forge=True)
+        self.assertEqual(calls.splitlines()[0], "dev setup --msrv")
+
+    def test_historical_commits_keep_cargo(self) -> None:
+        stdout, calls = self._run_dev_mode("crate-test", ["rk-wal", "rk-wire"], forge=False)
+        self.assertEqual(calls.splitlines(), ["cargo nextest run --locked --no-fail-fast -p rk-wal -p rk-wire",
+                                              "cargo test --doc --locked -p rk-wal -p rk-wire"])
+        self.assertIn("rc=0 dev=cargo rustc=", stdout)
 
     def test_no_hardcoded_peers_or_repo(self) -> None:
         src = SCRIPT.read_text()

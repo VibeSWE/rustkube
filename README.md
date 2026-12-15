@@ -62,6 +62,45 @@ kubectl describe svc NAME             # events: IPAllocated, nodeAssigned, Alloc
 ```
 Workers follow the server's mode; `rustkube agent --lb-interface IFACE` picks the LAN interface when the route to the pool is ambiguous. `--lb-failover-timeout` (default 10s) bounds failover; a node that loses the API server stops answering after half of it. Label a node `node.kubernetes.io/exclude-from-external-load-balancers` to keep addresses off it. `--lb-mode=off` releases every address RustKube handed out; run it once before downgrading to a release without load balancing, or Services keep the `lb.rustkube.io/release` finalizer and deletes wait for it. `allow-shared-ip` keys match across namespaces, as in MetalLB; give tenants separate pools to keep their addresses apart. Use only one load balancer per Service class: Services with another `loadBalancerClass` (MetalLB, Tailscale, a cloud) are never touched.
 
+## Development
+
+Use `./dev` for local and VM development. It runs [Forge v0.2.1](https://github.com/0xtlt/forge/releases/tag/v0.2.1) with the workspace lockfile for the default build. Its default output is `target/forge/debug/rustkube`.
+
+```sh
+./dev setup                     # once on a fresh host with rustup
+./dev                           # build the multicall binary
+./dev run --locked -p rustkube -- --help
+./dev check --locked -p rk-meta-soa
+./dev test --locked -p rk-meta-soa
+./dev bench --locked -p rk-meta-soa --no-run
+./dev xtask ci-fast
+./scripts/verify-crate.sh rk-meta-soa
+```
+
+Forge supports glibc Linux on [x86-64-v2](https://github.com/0xtlt/forge/blob/v0.2.1/docs/cross-compilation.md#linux-glibc-from-a-mac) and ARM64, and macOS on Apple Silicon. On older x86-64 CPUs, use `RUSTKUBE_DEV_TOOL=cargo ./dev`. The wrapper prefers installed Rust 1.100.1, then 1.99.1. With rustup, `./dev setup` adds a supported toolchain, Clippy and rustfmt if needed. Add `--msrv` for Rust 1.85.0 and `./scripts/verify-crate.sh rk-meta-soa --msrv`. Setup preserves existing defaults and directory overrides. On a new installation, rustup can select its first toolchain as the default.
+
+The first Forge command downloads a pinned archive and verifies its SHA-256 and OpenSSH signature before extraction. It needs `curl`, `tar`, `ssh-keygen` and either `sha256sum` or `shasum`. Worktrees share the installation and local cache under `${XDG_CACHE_HOME:-$HOME/.cache}/rustkube/forge/`. To use an existing v0.2.1 installation, specify `RUSTKUBE_FORGE_HOME` or `FORGE_HOME`. Use `FORGE_VERBOSE=1 ./dev` to see cache hits. Cargo can download dependencies. Use `--offline` with a populated cache.
+
+If Forge cannot run, the command stops. For a Cargo/LLVM control, prefix the command with `RUSTKUBE_DEV_TOOL=cargo`. Bare Cargo, formatting, explicit `+toolchain`, `--release` or `--profile` arguments, MSRV, CI, release candidates, conformance and size gates keep their existing tools and profiles.
+
+### Local and VM benchmarks
+
+```sh
+tools/load-test/run.sh --duration 30 --concurrency 8       # build z and measure
+tools/load-test/run.sh --bin-dir target/forge-pgo/release --duration 30  # repeat without rebuilding
+./dev release                   # build z without measuring
+./dev release mixed             # prioritize import and export speed
+RUSTKUBE_DEV_TOOL=cargo ./dev release   # Cargo/LLVM control in target/release/
+```
+
+`./dev release` uses Forge's native profile-guided optimization (PGO). Both modes use `opt-level = "z"` for cold code, preserve the workspace's hot-crate overrides and set level 3 for `rk-raft-store-snapshot` to speed up archive verification. For faster imports and exports, `mixed` also sets level 3 for `rustkube`, `serde_json`, `rk-api-meta`, `bytes` and `rk-ssa`.
+
+Training runs a dry import and a loopback ConfigMap load test. The second pass reuses the libraries and recompiles only the executable. Use independent workloads to confirm any throughput improvement.
+
+The latest build and its metadata are `target/forge-pgo/release/rustkube` and `rustkube.build.json` in the same directory. Load tests record the binary's SHA-256 and check it against the metadata when present. Set `RK_LOAD_TEST_BUILD=forge-mixed` or `RK_LOAD_TEST_BUILD=cargo` to select another build. Allow about 2 GiB of temporary space. Logs, profiles and results stay under `target/forge-pgo/runs/`. Use `./dev release --out NEW_DIR` to keep intermediate builds too.
+
+The Colab `crate-test` and `verify-crate` jobs use Forge on revisions that provide `./dev setup` and report `dev_tool`. Older revisions and the release, workspace and CI jobs retain the runtime's stable Cargo.
+
 ## Architecture Documentation
 Synthesized from 30 independent architectural RFCs (10 tracks × 3 models: Gemini 4 Neon, Claude Fable 5.2, GPT-6.2 Astra):
 

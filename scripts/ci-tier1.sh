@@ -293,6 +293,13 @@ run_step "apiserver-aggregation syntax check" env PYTHONPYCACHEPREFIX="$py_cache
 run_step "apiserver-aggregation self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
 run_step "apiserver-aggregation self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
 run_step "apiserver-aggregation self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
+# Offline tests for the local Forge build and benchmark tools.
+run_step "load-test unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/load-test -p test_load_test.py
+run_step "forge-pgo syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/forge-pgo/forge_pgo.py tools/forge-pgo/test_unit.py
+run_step "forge-pgo unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/forge-pgo -p test_unit.py
+run_step "development and release tool routing" bash scripts/test-dev.sh
+run_step "development toolchain setup" bash scripts/test-dev-setup.sh
+
 run_step "sonobuoy-quick run.sh syntax check" bash -n tools/sonobuoy-quick/run.sh
 run_step "sonobuoy-quick syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/sonobuoy-quick/test_sonobuoy_quick.py tools/sonobuoy-quick/test_unit.py
 run_step "sonobuoy-quick unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/sonobuoy-quick -p test_unit.py

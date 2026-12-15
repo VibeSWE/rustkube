@@ -76,5 +76,5 @@ pub fn apply_batch(op: FilterOp, xs: &[u64], hits: &mut Vec<u32>) {
 
 ## 4. Cloud Sandbox Fast Loop (`gboat`)
 - Start `ID=$(./scripts/gboat-new.sh)` in the background *before* reading/editing code (hides ~80s warm `rustkube-dev-v10-{a,b,c}` boot); delta-sync via `./scripts/gboat-sync.sh "$ID"` (`< 5s`), and always delete on exit (`gboat rm "$ID"`).
-- Run `./scripts/verify-crate.sh <pkg...> [--msrv]` (`--no-deps`) for inner loops and `./scripts/ci-tier1.sh` once pre-commit **synchronously** via `gboat exec "$ID" --timeout 300 -- '...'` (`--timeout 600` for release E2E) — **never** write `sleep` polling loops (`done.sh`/`peek.sh`).
+- Run `./dev setup` on a fresh host or VM. Use `./dev` for Forge development, `./dev release [mixed]` for local/VM benchmarks and `RUSTKUBE_DEV_TOOL=cargo` for LLVM controls. Keep CI, MSRV, conformance and official releases on Cargo. Run `./scripts/verify-crate.sh <pkg...> [--msrv]` for scoped checks and `./scripts/ci-tier1.sh` once pre-commit **synchronously** via `gboat exec "$ID" --timeout 300 -- '...'` (600 for release E2E). Never write sleep polling loops.
 - Consolidate integration tests into 1–2 binaries per crate (e.g. `tests/suite/mod.rs`) rather than many separate `tests/*.rs` ELF binaries.
