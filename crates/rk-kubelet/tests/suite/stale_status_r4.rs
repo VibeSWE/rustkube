@@ -582,6 +582,15 @@ async fn replacement_continues_from_the_local_count_not_the_log_fallback() {
     }
     let next = container_id(&uid, "app", 4);
     wait_until("replacement running", Duration::from_secs(600), || {
+        // A refused journal intent never starts anything: fail with the
+        // refusal instead of waiting out the deadline.
+        if let Some(e) = h
+            .events()
+            .iter()
+            .find(|e| e.message.contains("failed to record container history"))
+        {
+            panic!("replacement refused: {}", e.message);
+        }
         h.containers_named(&uid, "app")
             .iter()
             .any(rk_kubelet::runtime::ContainerInfo::is_running)
