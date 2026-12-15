@@ -7428,8 +7428,14 @@ mod tests {
         let saw_status_srv = Arc::clone(&saw_sandbox_status);
 
         let srv = std::thread::spawn(move || {
-            let Ok(conn) = rustix::net::accept(&listener) else {
-                return;
+            let conn = loop {
+                match rustix::net::accept(&listener) {
+                    Ok(c) => break c,
+                    Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => return,
+                }
             };
             let mut buf = Vec::new();
             let mut out = Vec::new();
