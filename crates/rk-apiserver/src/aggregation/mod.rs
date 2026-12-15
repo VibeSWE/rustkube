@@ -2245,11 +2245,16 @@ where
     }
 
     /// Creates or updates `kube-system/extension-apiserver-authentication`
-    /// ([`AggregationConfig::authentication_data`]); creates the
-    /// `kube-system` namespace when missing. Only the
-    /// [`EXTENSION_AUTH_MANAGED_KEYS`] are written (a managed key the
-    /// configuration no longer produces is removed); keys other components
-    /// added are kept. Writes nothing when current.
+    /// with the UNION of what is stored and this server's
+    /// [`AggregationConfig::authentication_data`]
+    /// ([`union_authentication_data`], upstream
+    /// `ClusterAuthenticationTrustController`); creates the `kube-system`
+    /// namespace when missing. Writes nothing when current.
+    ///
+    /// MIGRATE-METRICS-APISERVICE (MMA-R1-02): HA voters that briefly hold
+    /// different front-proxy CAs (a rolling CA move, an rc16 voter with its
+    /// own CA) are all trusted by an extension following this ConfigMap
+    /// through the transition; a CA leaves it only once expired.
     pub async fn publish_extension_apiserver_authentication(&self) -> ApiResult<()> {
         let Some(st) = &self.aggregation else {
             return Ok(());
@@ -2280,13 +2285,13 @@ where
                     let mut cm = ConfigMap::default();
                     EXTENSION_AUTH_CONFIGMAP.clone_into(&mut cm.metadata.name);
                     EXTENSION_AUTH_NAMESPACE.clone_into(&mut cm.metadata.namespace);
-                    cm.data = Some(data.clone());
+                    cm.data = Some(union_authentication_data(None, &data, unix_now()));
                     Box::pin(self.create::<ConfigMap>(EXTENSION_AUTH_NAMESPACE, cm, &w))
                         .await
                         .map(drop)
                 }
                 Some(mut cm) => {
-                    let next = merged_authentication_data(cm.data.as_ref(), data.clone());
+                    let next = union_authentication_data(cm.data.as_ref(), &data, unix_now());
                     if cm.data.as_ref() == Some(&next) {
                         return Ok(());
                     }
@@ -2427,20 +2432,175 @@ where
     }
 }
 
-/// `managed` (the aggregation layer's keys) over the foreign keys of the
-/// stored `extension-apiserver-authentication` data `cur`.
-fn merged_authentication_data(
+/// [`EXTENSION_AUTH_MANAGED_KEYS`] holding PEM CA bundles.
+const EXTENSION_AUTH_CA_KEYS: [&str; 2] = ["client-ca-file", "requestheader-client-ca-file"];
+/// [`EXTENSION_AUTH_MANAGED_KEYS`] holding JSON string lists, written only
+/// with a `requestheader-client-ca-file` (upstream `getConfigMapDataFor`).
+const EXTENSION_AUTH_LIST_KEYS: [&str; 5] = [
+    "requestheader-allowed-names",
+    "requestheader-username-headers",
+    "requestheader-group-headers",
+    "requestheader-extra-headers-prefix",
+    "requestheader-uid-headers",
+];
+/// A stored CA certificate expired longer ago than this leaves the union
+/// (upstream `filterExpiredCerts`: five minutes of slack).
+const EXPIRED_CA_SLACK_SECS: i64 = 300;
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// The certificates (DER) of a stored PEM bundle; `None` when it holds none
+/// or does not parse.
+fn ca_bundle_ders(pem: &str) -> Option<Vec<Vec<u8>>> {
+    rk_authn::decode_pem_all(pem, "CERTIFICATE")
+        .ok()
+        .filter(|d| !d.is_empty())
+}
+
+/// The JSON string list `raw`; `None` when it does not parse.
+fn string_list(raw: &str) -> Option<Vec<String>> {
+    serde_json::from_str(raw).ok()
+}
+
+/// The `extension-apiserver-authentication` data that keeps everything the
+/// stored data `cur` grants and adds what this server grants (`local`, its
+/// [`AggregationConfig::authentication_data`]): a port of upstream v1.37.3
+/// `ClusterAuthenticationTrustController` (`combinedClusterAuthenticationInfo`,
+/// `combineCertLists`, `combineUniqueStringSlices`, `getConfigMapDataFor`):
+///
+/// * each CA bundle ([`EXTENSION_AUTH_CA_KEYS`]): the stored certificates,
+///   then this server's, without certificates expired longer than
+///   [`EXPIRED_CA_SLACK_SECS`] and without exact (DER) duplicates; absent
+///   when that leaves none;
+/// * each header list ([`EXTENSION_AUTH_LIST_KEYS`]): stored entries, then
+///   this server's, exact duplicates removed, written only alongside a
+///   `requestheader-client-ca-file` (`requestheader-uid-headers` only when
+///   non-empty).
+///
+/// Stable: applied again to its own result it returns the same data, so
+/// voters agreeing on the union write nothing.
+///
+/// [parity] P3: a stored managed value that does not parse (a CA bundle
+/// with no readable certificate, a header list that is not a JSON string
+/// list) counts as absent and is replaced by this server's, where upstream
+/// refuses to write at all and retries forever; startup here waits on this
+/// publication. Dropping an unreadable value only ever narrows trust: no
+/// certificate or name is added that a reader could have honoured.
+/// Likewise a stored certificate whose DER does not parse is dropped.
+///
+/// [parity] P3: keys other than [`EXTENSION_AUTH_MANAGED_KEYS`] are kept;
+/// upstream rewrites the ConfigMap with its managed keys only. They grant
+/// nothing an extension reads.
+#[must_use]
+pub fn union_authentication_data(
     cur: Option<&BTreeMap<String, String>>,
-    managed: BTreeMap<String, String>,
+    local: &BTreeMap<String, String>,
+    now_unix: i64,
 ) -> BTreeMap<String, String> {
+    let stored = |k: &str| cur.and_then(|c| c.get(k));
     let mut next: BTreeMap<String, String> = cur
         .into_iter()
         .flatten()
         .filter(|(k, _)| !EXTENSION_AUTH_MANAGED_KEYS.contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    next.extend(managed);
+    for key in EXTENSION_AUTH_CA_KEYS {
+        let own = local.get(key).filter(|v| !v.is_empty());
+        let Some(own_ders) = own.map(|v| ca_bundle_ders(v)) else {
+            // This server publishes no such bundle: keep what is stored.
+            let held = stored(key).and_then(|v| Some((v, ca_bundle_ders(v)?)));
+            if let Some((raw, ders)) = held {
+                let kept = combined_cas(ders.clone(), Vec::new(), now_unix);
+                if let Some(pem) = bundle_text(&kept, &[(raw, &ders)]) {
+                    next.insert(key.to_owned(), pem);
+                }
+            }
+            continue;
+        };
+        let Some(own_ders) = own_ders else {
+            // This server's own value is not a PEM bundle (configuration
+            // the operator supplied verbatim): published as is, alone.
+            if let Some(v) = own {
+                next.insert(key.to_owned(), v.clone());
+            }
+            continue;
+        };
+        let held = stored(key).and_then(|v| Some((v, ca_bundle_ders(v)?)));
+        let existing = held.as_ref().map(|(_, d)| d.clone()).unwrap_or_default();
+        let kept = combined_cas(existing, own_ders.clone(), now_unix);
+        let mut texts: Vec<(&String, &Vec<Vec<u8>>)> = Vec::new();
+        if let Some(v) = own {
+            texts.push((v, &own_ders));
+        }
+        if let Some((raw, ders)) = &held {
+            texts.push((raw, ders));
+        }
+        if let Some(pem) = bundle_text(&kept, &texts) {
+            next.insert(key.to_owned(), pem);
+        }
+    }
+    if !next.contains_key("requestheader-client-ca-file") {
+        return next;
+    }
+    for key in EXTENSION_AUTH_LIST_KEYS {
+        let mut out: Vec<String> = Vec::new();
+        let lists = [
+            stored(key).and_then(|v| string_list(v)),
+            local.get(key).and_then(|v| string_list(v)),
+        ];
+        for item in lists.into_iter().flatten().flatten() {
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+        if key == "requestheader-uid-headers" && out.is_empty() {
+            continue;
+        }
+        next.insert(
+            key.to_owned(),
+            serde_json::to_string(&out).unwrap_or_default(),
+        );
+    }
     next
+}
+
+/// `existing` then `own` (DER), unexpired (upstream slack) and without
+/// exact duplicates.
+fn combined_cas(existing: Vec<Vec<u8>>, own: Vec<Vec<u8>>, now_unix: i64) -> Vec<Vec<u8>> {
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    for der in existing.into_iter().chain(own) {
+        let Ok(cert) = rk_authn::parse_certificate(&der) else {
+            continue;
+        };
+        if cert.not_after_unix <= now_unix.saturating_sub(EXPIRED_CA_SLACK_SECS) {
+            continue;
+        }
+        if !kept.contains(&der) {
+            kept.push(der);
+        }
+    }
+    kept
+}
+
+/// The PEM text of `kept`: verbatim one of `texts` (raw value, its
+/// certificates) holding exactly those certificates in that order, so an
+/// unchanged set keeps its bytes; else freshly encoded. `None` when empty.
+fn bundle_text(kept: &[Vec<u8>], texts: &[(&String, &Vec<Vec<u8>>)]) -> Option<String> {
+    if kept.is_empty() {
+        return None;
+    }
+    if let Some((raw, _)) = texts.iter().find(|(_, ders)| ders.as_slice() == kept) {
+        return Some((*raw).clone());
+    }
+    Some(
+        kept.iter()
+            .map(|d| rk_authn::encode_pem("CERTIFICATE", d))
+            .collect(),
+    )
 }
 
 /// The remote `APIService` route of one request
@@ -2604,6 +2764,134 @@ mod takeover_tests;
 mod tests {
     use super::*;
 
+    fn ca_pem(cn: &str, valid_secs: u64) -> String {
+        rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig {
+                common_name: cn.to_owned(),
+                organization: None,
+                validity_secs: valid_secs,
+                ..rk_authn::CaBootstrapConfig::default()
+            },
+            &rk_authn::SystemClock,
+        )
+        .unwrap()
+        .cert_pem()
+        .to_owned()
+    }
+
+    fn ders(pem: &str) -> Vec<Vec<u8>> {
+        rk_authn::decode_pem_all(pem, "CERTIFICATE").unwrap()
+    }
+
+    fn local(rh_ca: &str, names: &[&str]) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("requestheader-client-ca-file".to_owned(), rh_ca.to_owned()),
+            (
+                "requestheader-allowed-names".to_owned(),
+                serde_json::to_string(names).unwrap(),
+            ),
+            (
+                "requestheader-username-headers".to_owned(),
+                "[\"X-Remote-User\"]".to_owned(),
+            ),
+            (
+                "requestheader-group-headers".to_owned(),
+                "[\"X-Remote-Group\"]".to_owned(),
+            ),
+            (
+                "requestheader-extra-headers-prefix".to_owned(),
+                "[\"X-Remote-Extra-\"]".to_owned(),
+            ),
+            (
+                "requestheader-uid-headers".to_owned(),
+                "[\"X-Remote-Uid\"]".to_owned(),
+            ),
+        ])
+    }
+
+    /// MMA-R1-02: a voter moved to CA B while others still publish CA A
+    /// keeps A in the union (existing first, then its own), and the voters
+    /// still on A converge on the same data without a write; header lists
+    /// union exactly; an unchanged single CA keeps its bytes.
+    #[test]
+    fn union_keeps_every_voters_ca_through_a_rolling_move() {
+        let (a, b) = (ca_pem("fp-a", 3600), ca_pem("fp-b", 3600));
+        let now = unix_now();
+        let first = union_authentication_data(None, &local(&a, &["front-proxy-client"]), now);
+        assert_eq!(first["requestheader-client-ca-file"], a, "bytes kept");
+        assert_eq!(
+            union_authentication_data(Some(&first), &local(&a, &["front-proxy-client"]), now),
+            first,
+            "stable"
+        );
+        let moved = union_authentication_data(Some(&first), &local(&b, &["fp-b-client"]), now);
+        let rh = ders(&moved["requestheader-client-ca-file"]);
+        assert_eq!(rh, [ders(&a), ders(&b)].concat(), "A then B");
+        assert_eq!(
+            moved["requestheader-allowed-names"],
+            "[\"front-proxy-client\",\"fp-b-client\"]"
+        );
+        assert_eq!(
+            moved["requestheader-username-headers"],
+            "[\"X-Remote-User\"]"
+        );
+        for voter_ca in [&a, &b] {
+            assert_eq!(
+                union_authentication_data(
+                    Some(&moved),
+                    &local(voter_ca, &["front-proxy-client"]),
+                    now
+                )["requestheader-client-ca-file"],
+                moved["requestheader-client-ca-file"],
+                "a voter on either CA writes nothing new"
+            );
+        }
+    }
+
+    /// Upstream `filterExpiredCerts`: a stored CA expired longer than five
+    /// minutes ago leaves; within the slack it stays. Unreadable stored
+    /// values count as absent; foreign keys stay; without a request-header
+    /// CA no header list is written.
+    #[test]
+    fn union_drops_expired_and_unreadable_values_only() {
+        let (old, own) = (ca_pem("fp-old", 3600), ca_pem("fp-own", 7200));
+        let not_after = rk_authn::parse_certificate(&ders(&old)[0])
+            .unwrap()
+            .not_after_unix;
+        let stored = local(&old, &["old"]);
+        let within =
+            union_authentication_data(Some(&stored), &local(&own, &["new"]), not_after + 299);
+        assert_eq!(ders(&within["requestheader-client-ca-file"]).len(), 2);
+        let past =
+            union_authentication_data(Some(&stored), &local(&own, &["new"]), not_after + 301);
+        assert_eq!(past["requestheader-client-ca-file"], own);
+        // Header names are never expired: still unioned.
+        assert_eq!(past["requestheader-allowed-names"], "[\"old\",\"new\"]");
+
+        let mut junk = local("not a certificate", &[]);
+        junk.insert("requestheader-group-headers".to_owned(), "{oops".to_owned());
+        junk.insert("example.com/foreign".to_owned(), "kept".to_owned());
+        let healed = union_authentication_data(Some(&junk), &local(&own, &["new"]), unix_now());
+        assert_eq!(healed["requestheader-client-ca-file"], own);
+        assert_eq!(
+            healed["requestheader-group-headers"],
+            "[\"X-Remote-Group\"]"
+        );
+        assert_eq!(healed["requestheader-allowed-names"], "[\"new\"]");
+        assert_eq!(healed["example.com/foreign"], "kept");
+
+        // A server publishing no client CA keeps a stored readable one.
+        let mut with_client = local(&own, &["new"]);
+        with_client.insert("client-ca-file".to_owned(), old.clone());
+        let kept =
+            union_authentication_data(Some(&with_client), &local(&own, &["new"]), unix_now());
+        assert_eq!(kept["client-ca-file"], old);
+
+        // No request-header CA anywhere: no header list either.
+        let none = union_authentication_data(None, &BTreeMap::new(), unix_now());
+        assert!(none.is_empty(), "{none:?}");
+    }
+
     #[test]
     fn authentication_configmap_data() {
         let cfg = AggregationConfig::generate("CLIENT-CA").unwrap();
@@ -2733,7 +3021,8 @@ mod tests {
 
     /// Astra R1 P1-3: keys other components put into
     /// `extension-apiserver-authentication` survive every publication;
-    /// managed keys are rewritten (and removed once no longer produced).
+    /// managed keys are unioned with this server's (MMA-R1-02), and a stored
+    /// value that does not parse is dropped.
     #[tokio::test]
     async fn extension_auth_configmap_keeps_foreign_keys() {
         let p = pipeline();
@@ -2766,17 +3055,20 @@ mod tests {
             .unwrap();
         let data = got.data.unwrap();
         assert_eq!(data["example.com-foreign"], "keep me");
+        // Upstream union: the stored allowed name first, then this server's.
         assert_eq!(
             data["requestheader-allowed-names"],
-            "[\"front-proxy-client\"]"
+            "[\"x\",\"front-proxy-client\"]"
         );
-        // `pipeline()` publishes no client CA: the stale managed key goes.
+        // `pipeline()` publishes no client CA and the stored one is no
+        // certificate: dropped (narrows trust only).
         assert!(!data.contains_key("client-ca-file"), "{data:?}");
-        let want = merged_authentication_data(
+        let want = union_authentication_data(
             Some(&data),
-            p.aggregation_config().unwrap().authentication_data(),
+            &p.aggregation_config().unwrap().authentication_data(),
+            unix_now(),
         );
-        assert_eq!(data, want);
+        assert_eq!(data, want, "stable");
         // Current: a second publication writes nothing.
         let rv = got.metadata.resource_version;
         Box::pin(p.publish_extension_apiserver_authentication())
