@@ -1759,8 +1759,10 @@ thread_local! {
 
 #[inline]
 fn schema_slot(ptr: usize) -> usize {
-    // Multiplicative hash into 64 slots.
-    ((ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) & (FIELD_INDEX_SLOTS - 1)
+    // Multiplicative hash into 64 slots using u64 arithmetic (32-bit safe).
+    let slot = ((ptr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58)
+        & ((FIELD_INDEX_SLOTS as u64) - 1);
+    usize::try_from(slot).unwrap_or(0)
 }
 
 fn build_sorted_index(schema: &Schema) -> Box<[(u8, u16, u8)]> {

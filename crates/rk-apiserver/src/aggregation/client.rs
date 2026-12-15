@@ -126,9 +126,10 @@ struct PooledH2 {
     sender: http2::SendRequest<ReqBody>,
     authority: String,
     tls_weak: Weak<rustls::ClientConfig>,
-    /// Holds the connection driver alive while pooled; dropping `PooledH2`
-    /// cancels the background driver task.
-    _conn_guard: ConnGuard,
+    /// Shares the connection driver lifetime while pooled; pool eviction only
+    /// drops the pool's handle, keeping in-flight streams alive until their own
+    /// `ConnGuard` handles drop.
+    conn_guard: ConnGuard,
     last_used: StdInstant,
 }
 
@@ -149,7 +150,7 @@ fn take_pooled_h2(
     target: &Target,
     server_name: &ServerName<'static>,
     tls: &Arc<rustls::ClientConfig>,
-) -> Option<(http2::SendRequest<ReqBody>, String)> {
+) -> Option<(http2::SendRequest<ReqBody>, String, ConnGuard)> {
     let key = H2PoolKey {
         host: target.host.clone(),
         port: target.port,
@@ -169,7 +170,11 @@ fn take_pooled_h2(
         return None;
     }
     entry.last_used = now;
-    Some((entry.sender.clone(), entry.authority.clone()))
+    Some((
+        entry.sender.clone(),
+        entry.authority.clone(),
+        entry.conn_guard.share_conn(),
+    ))
 }
 
 fn evict_pooled_h2(
@@ -226,15 +231,10 @@ fn put_pooled_h2(
             sender,
             authority,
             tls_weak: Arc::downgrade(tls),
-            _conn_guard: conn_guard,
+            conn_guard,
             last_used: now,
         },
     );
-}
-
-fn detached_guard() -> ConnGuard {
-    let (cancel, _rx) = oneshot::channel::<()>();
-    ConnGuard::new(cancel)
 }
 
 /// [`connect`] to the first of `targets` (starting at `start`, rotating)
@@ -301,11 +301,11 @@ async fn connect_any_inner(
             let Some(t) = targets.get((start + i) % n) else {
                 continue;
             };
-            if let Some((mut sender, authority)) = take_pooled_h2(t, server_name, tls) {
+            if let Some((mut sender, authority, guard)) = take_pooled_h2(t, server_name, tls) {
                 if sender.ready().await.is_ok() {
                     return Ok(Upstream {
                         sender: Sender::H2(sender),
-                        guard: detached_guard(),
+                        guard,
                         authority,
                     });
                 }
@@ -325,17 +325,16 @@ async fn connect_any_inner(
         };
         let budget = endpoint_budget(rem, attempts - i);
         match Box::pin(connect(t, server_name.clone(), Arc::clone(tls), budget)).await {
-            Ok(mut up) => {
+            Ok(up) => {
                 if use_pool && allows_h2 {
                     if let Sender::H2(ref s) = up.sender {
-                        let real_guard = core::mem::replace(&mut up.guard, detached_guard());
                         put_pooled_h2(
                             t,
                             server_name,
                             tls,
                             s.clone(),
                             up.authority.clone(),
-                            real_guard,
+                            up.guard.share_conn(),
                         );
                     }
                 }

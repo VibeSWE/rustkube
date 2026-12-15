@@ -858,7 +858,7 @@ impl<S: KvStore> ApiPipeline<S> {
         r
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn validate_all(
         &self,
         set: &HookSet,
@@ -876,36 +876,57 @@ impl<S: KvStore> ApiPipeline<S> {
         if !run_webhooks || set.validating_webhooks.is_empty() {
             return Ok(());
         }
-        // Prepare matching webhook calls in deterministic configuration order.
-        let mut pending: Vec<(&CompiledWebhook, Value)> = Vec::new();
+        // Deduplicate version-converted views across webhooks and retain only
+        // lightweight descriptors `(webhook, view_idx)` here; each per-call
+        // `AdmissionReview` request tree is materialized lazily only when a
+        // bounded concurrency slot becomes available.
+        let mut views: Vec<(String, Option<View>)> = Vec::new();
+        let mut pending: Vec<(&CompiledWebhook, usize)> = Vec::new();
         for w in &set.validating_webhooks {
             let Some(version) = Self::webhook_version(w, inp)? else {
                 continue;
             };
-            let view = Self::view_at(req, &version, inp.object, inp.old_object, versions).await?;
-            let (vreq, vobj, vold) = match &view {
+            let view_idx = if let Some(idx) = views.iter().position(|(v, _)| v == &version) {
+                idx
+            } else {
+                let view =
+                    Self::view_at(req, &version, inp.object, inp.old_object, versions).await?;
+                let idx = views.len();
+                views.push((version, view));
+                idx
+            };
+            let (vreq, vobj, vold) = match views.get(view_idx).and_then(|(_, v)| v.as_ref()) {
                 Some(v) => (&v.req, v.object.as_ref(), v.old.as_ref()),
                 None => (req, inp.object, inp.old_object),
             };
-            let request = request_json(vreq, vobj, vold);
             let vinp = MatchInputs {
                 req: vreq,
                 object: vobj,
                 old_object: vold,
                 namespace_labels: ns.labels,
             };
-            if !Self::conditions_hold(w, &vinp, &request, &self.cel_authz(req))? {
+            let cond_req = request_json(vreq, vobj, vold);
+            if !Self::conditions_hold(w, &vinp, &cond_req, &self.cel_authz(req))? {
                 continue;
             }
+            drop(cond_req);
             w.check_dry_run(req).map_err(|e| rejected(&e))?;
-            pending.push((w, request));
+            pending.push((w, view_idx));
         }
         if pending.is_empty() {
             return Ok(());
         }
+        let build_request = |view_idx: usize| -> Value {
+            let (vreq, vobj, vold) = match views.get(view_idx).and_then(|(_, v)| v.as_ref()) {
+                Some(v) => (&v.req, v.object.as_ref(), v.old.as_ref()),
+                None => (req, inp.object, inp.old_object),
+            };
+            request_json(vreq, vobj, vold)
+        };
         // Fast path: 1 matching webhook runs directly inline with zero boxing.
         if pending.len() == 1 {
-            if let Some((w, request)) = pending.pop() {
+            if let Some((w, view_idx)) = pending.pop() {
+                let request = build_request(view_idx);
                 if let Some(resp) = self.call_admission_webhook(w, request).await? {
                     push_warnings(w.warnings(&resp));
                     audit.0.extend(w.audit_annotations(&resp));
@@ -923,35 +944,41 @@ impl<S: KvStore> ApiPipeline<S> {
         type ValidatingFuture<'a> = core::pin::Pin<
             Box<dyn core::future::Future<Output = ApiResult<Option<ReviewResponse>>> + Send + 'a>,
         >;
-        let webhooks: Vec<&CompiledWebhook> = pending.iter().map(|(w, _)| *w).collect();
-        let mut futs: Vec<ValidatingFuture<'_>> = pending
-            .into_iter()
-            .map(|(w, request)| Box::pin(self.call_admission_webhook(w, request)) as _)
-            .collect();
-        let total = futs.len();
+        let total = pending.len();
         let mut results: Vec<Option<ApiResult<Option<ReviewResponse>>>> =
             (0..total).map(|_| None).collect();
         let mut next_launch = 0_usize;
-        let mut active: Vec<usize> =
+        let mut active: Vec<(usize, ValidatingFuture<'_>)> =
             Vec::with_capacity(total.min(MAX_CONCURRENT_VALIDATING_WEBHOOKS));
         core::future::poll_fn(|cx| {
             while active.len() < MAX_CONCURRENT_VALIDATING_WEBHOOKS && next_launch < total {
-                active.push(next_launch);
+                if let Some(&(w, view_idx)) = pending.get(next_launch) {
+                    let request = build_request(view_idx);
+                    active.push((next_launch, Box::pin(self.call_admission_webhook(w, request))));
+                }
                 next_launch += 1;
             }
             let mut i = 0_usize;
             while i < active.len() {
-                let idx = active[i];
-                if let Some(fut) = futs.get_mut(idx) {
+                if let Some((idx, fut)) = active.get_mut(i) {
                     if let core::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
-                        if let Some(slot) = results.get_mut(idx) {
+                        let done_idx = *idx;
+                        if let Some(slot) = results.get_mut(done_idx) {
                             *slot = Some(res);
                         }
+                        // Drops the finished future and its `request_json` before
+                        // materializing the next queued webhook call.
                         let _ = active.swap_remove(i);
                         while active.len() < MAX_CONCURRENT_VALIDATING_WEBHOOKS
                             && next_launch < total
                         {
-                            active.push(next_launch);
+                            if let Some(&(w, view_idx)) = pending.get(next_launch) {
+                                let request = build_request(view_idx);
+                                active.push((
+                                    next_launch,
+                                    Box::pin(self.call_admission_webhook(w, request)),
+                                ));
+                            }
                             next_launch += 1;
                         }
                         continue;
@@ -966,7 +993,7 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         })
         .await;
-        for (w, res) in webhooks.into_iter().zip(results) {
+        for ((w, _), res) in pending.into_iter().zip(results) {
             let Some(res) = res else {
                 continue;
             };

@@ -2509,18 +2509,32 @@ fn extract_proto_bookmark_meta(body: &[u8]) -> Result<(String, bool), ClientErro
                                 "invalid protobuf bookmark annotation entry: {e}"
                             ))
                         })?;
-                        if let (1, WireVal::Bytes(b)) = (etag, eval) {
-                            akey = core::str::from_utf8(b).map_err(|e| {
-                                ClientError::codec(format!(
-                                    "invalid UTF-8 in bookmark annotation key: {e}"
-                                ))
-                            })?;
-                        } else if let (2, WireVal::Bytes(b)) = (etag, eval) {
-                            aval = core::str::from_utf8(b).map_err(|e| {
-                                ClientError::codec(format!(
-                                    "invalid UTF-8 in bookmark annotation value: {e}"
-                                ))
-                            })?;
+                        match etag {
+                            1 => {
+                                let WireVal::Bytes(b) = eval else {
+                                    return Err(ClientError::codec(
+                                        "invalid protobuf bookmark annotation key: expected bytes",
+                                    ));
+                                };
+                                akey = core::str::from_utf8(b).map_err(|e| {
+                                    ClientError::codec(format!(
+                                        "invalid UTF-8 in bookmark annotation key: {e}"
+                                    ))
+                                })?;
+                            }
+                            2 => {
+                                let WireVal::Bytes(b) = eval else {
+                                    return Err(ClientError::codec(
+                                        "invalid protobuf bookmark annotation value: expected bytes",
+                                    ));
+                                };
+                                aval = core::str::from_utf8(b).map_err(|e| {
+                                    ClientError::codec(format!(
+                                        "invalid UTF-8 in bookmark annotation value: {e}"
+                                    ))
+                                })?;
+                            }
+                            _ => {}
                         }
                     }
                     if akey == INITIAL_EVENTS_END_ANNOTATION {
@@ -2687,5 +2701,48 @@ mod tests {
         };
         let out = read_body_bounded_stream(body, 64).await.expect("ok");
         assert_eq!(out.as_ptr(), single_ptr);
+    }
+
+    #[test]
+    fn extract_proto_bookmark_meta_rejects_malformed_annotation_wire_types() {
+        // ObjectMeta (tag 1, wire 2) containing annotations entry (tag 12, wire 2):
+        //   entry key = tag 1, wire 2 ("k8s.io/initial-events-end")
+        //   entry value = tag 2, wire 0 (varint 1 — invalid, must be bytes)
+        let mut entry = Vec::new();
+        entry.push((1 << 3) | 2);
+        let key = INITIAL_EVENTS_END_ANNOTATION.as_bytes();
+        entry.push(u8::try_from(key.len()).expect("len"));
+        entry.extend_from_slice(key);
+        entry.push(2 << 3); // tag 2, wire type 0 (varint)
+        entry.push(1);
+
+        let mut meta = Vec::new();
+        meta.push((12 << 3) | 2);
+        meta.push(u8::try_from(entry.len()).expect("len"));
+        meta.extend_from_slice(&entry);
+
+        let mut body = Vec::new();
+        body.push((1 << 3) | 2);
+        body.push(u8::try_from(meta.len()).expect("len"));
+        body.extend_from_slice(&meta);
+
+        let err = extract_proto_bookmark_meta(&body)
+            .expect_err("must reject varint wire type for annotation value");
+        assert!(err.to_string().contains("annotation value"));
+
+        // Also reject varint wire type for annotation key (tag 1, wire 0).
+        let bad_key_entry = [1 << 3, 1];
+        let bad_key_meta = [(12 << 3) | 2, 2, bad_key_entry[0], bad_key_entry[1]];
+        let bad_key_body = [
+            (1 << 3) | 2,
+            4,
+            bad_key_meta[0],
+            bad_key_meta[1],
+            bad_key_meta[2],
+            bad_key_meta[3],
+        ];
+        let err = extract_proto_bookmark_meta(&bad_key_body)
+            .expect_err("must reject varint wire type for annotation key");
+        assert!(err.to_string().contains("annotation key"));
     }
 }

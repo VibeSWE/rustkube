@@ -357,7 +357,7 @@ impl<S: KvStore> ApiPipeline<S> {
     /// when a `ResourceQuota` or quota generation key changed since the last
     /// check. Falls back to `None` if the store refuses prefix subscription.
     async fn quota_presence_index(&self) -> ApiResult<Option<Arc<QuotaNsIndex>>> {
-        if let Some(hit) = self.quota_cache.inner.get_if_fresh() {
+        if let Some(hit) = self.quota_cache.inner.get_if_fresh(&*self.store) {
             return Ok(Some(hit));
         }
         let (quota_entries, rev) = self

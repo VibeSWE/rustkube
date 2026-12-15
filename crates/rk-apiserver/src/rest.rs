@@ -1187,6 +1187,7 @@ pub(crate) enum WatchCacheSubject {
     Crd {
         crd_uid: [u8; 40],
         crd_uid_len: u8,
+        crd_mod_rev: u64,
         ver: [u8; 24],
         ver_len: u8,
         obj_uid: [u8; 40],
@@ -1209,6 +1210,7 @@ pub(crate) enum WatchCacheSubject {
     CrdBookmark {
         crd_uid: [u8; 40],
         crd_uid_len: u8,
+        crd_mod_rev: u64,
         ver: [u8; 24],
         ver_len: u8,
         rev: u64,
@@ -2169,6 +2171,33 @@ pub enum PreBodyDecision {
     SkipBody,
 }
 
+/// Opaque pre-body authorization witness tying a [`PreBodyDecision`] to the
+/// exact raw HTTP method, request target, effective [`Identity`], and RBAC
+/// policy snapshot generation observed when authorization succeeded.
+///
+/// Passing this witness to [`ApiPipeline::handle_with_preauth`] or
+/// [`ApiPipeline::handle_with_preauth_shared`] avoids redundant dispatch-time
+/// authorization only while the RBAC snapshot generation and request attributes
+/// remain unchanged after `ensure_rbac_fresh()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreAuthToken {
+    decision: PreBodyDecision,
+    rbac_generation: Option<u64>,
+    raw_method: String,
+    target: String,
+    identity: Identity,
+}
+
+impl PreAuthToken {
+    /// Whether the HTTP listener should collect the request body or skip
+    /// straight to dispatch (public probes).
+    #[inline]
+    #[must_use]
+    pub const fn decision(&self) -> PreBodyDecision {
+        self.decision
+    }
+}
+
 const fn is_public_probe_route(info: &RequestInfo<'_>) -> bool {
     matches!(info.kind, RequestKind::NonResource)
         && matches!(
@@ -2212,7 +2241,25 @@ where
         target: &str,
         identity: &Identity,
     ) -> ApiResult<PreBodyDecision> {
+        self.authorize_request_token(raw_method, target, identity)
+            .await
+            .map(|t| t.decision())
+    }
+
+    /// Pre-authorizes `raw_method` + `target` for `identity` and returns an
+    /// opaque [`PreAuthToken`] bound to the request attributes, effective
+    /// identity, and live RBAC policy generation.
+    pub async fn authorize_request_token(
+        &self,
+        raw_method: &str,
+        target: &str,
+        identity: &Identity,
+    ) -> ApiResult<PreAuthToken> {
         self.ensure_rbac_fresh_for(identity).await?;
+        let gen_before = self
+            .rbac_store
+            .as_ref()
+            .map(|s| s.load_with_generation().1);
         let method = Method::parse(raw_method);
         let mut scratch = UrlScratch::new();
         let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
@@ -2239,22 +2286,38 @@ where
             &*self.authz,
             &req_target.as_authz_attrs(identity, &req_target.verb),
         )?;
-        if !info.is_resource_request() && is_public_probe_route(&info) {
-            return Ok(PreBodyDecision::SkipBody);
-        }
-        Ok(PreBodyDecision::Allow)
+        let rbac_generation = match (&self.rbac_store, gen_before) {
+            (Some(store), Some(g))
+                if !self.rbac_is_dirty() && store.load_with_generation().1 == g =>
+            {
+                Some(g)
+            }
+            _ => None,
+        };
+        let decision = if !info.is_resource_request() && is_public_probe_route(&info) {
+            PreBodyDecision::SkipBody
+        } else {
+            PreBodyDecision::Allow
+        };
+        Ok(PreAuthToken {
+            decision,
+            rbac_generation,
+            raw_method: raw_method.to_owned(),
+            target: target.to_owned(),
+            identity: identity.clone(),
+        })
     }
 
     /// Serves one request.
     pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
-        self.handle_with_method_inner(req.method.as_str(), req, false, false)
+        self.handle_with_method_inner(req.method.as_str(), req, None, false, false)
             .await
     }
 
     /// Serves one request while preserving the original raw HTTP method token
     /// for non-resource authorization (`requestinfo.go:132`).
     pub async fn handle_with_method(&self, raw_method: &str, req: &RestRequest<'_>) -> RestReply {
-        self.handle_with_method_inner(raw_method, req, false, false)
+        self.handle_with_method_inner(raw_method, req, None, false, false)
             .await
     }
 
@@ -2265,29 +2328,59 @@ where
         raw_method: &str,
         req: &RestRequest<'_>,
     ) -> RestReply {
-        self.handle_with_method_inner(raw_method, req, false, true)
+        self.handle_with_method_inner(raw_method, req, None, false, true)
             .await
     }
 
-    /// Like [`Self::handle_with_method`], for callers (`https.rs`) that have
-    /// already authorized the request once via [`Self::authorize_request_with_method`].
+    /// Serves one request using a [`PreAuthToken`] obtained from
+    /// [`Self::authorize_request_token`], skipping redundant authorization
+    /// only when the RBAC policy generation and request attributes are
+    /// unchanged after `ensure_rbac_fresh()`.
+    pub async fn handle_with_preauth(
+        &self,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+        pre_auth: &PreAuthToken,
+    ) -> RestReply {
+        self.handle_with_method_inner(raw_method, req, Some(pre_auth), false, false)
+            .await
+    }
+
+    /// Zero-copy counterpart of [`Self::handle_with_preauth`], leaving cached
+    /// response bodies in [`RestResponse::shared_body`].
+    pub async fn handle_with_preauth_shared(
+        &self,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+        pre_auth: &PreAuthToken,
+    ) -> RestReply {
+        self.handle_with_method_inner(raw_method, req, Some(pre_auth), false, true)
+            .await
+    }
+
+    /// Legacy compatibility wrapper for callers that did not pass a
+    /// [`PreAuthToken`]. When an RBAC snapshot store is attached, dispatch
+    /// conservatively re-authorizes after `ensure_rbac_fresh()` so a concurrent
+    /// RBAC revocation can never be bypassed; prefer
+    /// [`Self::authorize_request_token`] + [`Self::handle_with_preauth`].
     pub async fn handle_preauthorized_with_method(
         &self,
         raw_method: &str,
         req: &RestRequest<'_>,
     ) -> RestReply {
-        self.handle_with_method_inner(raw_method, req, true, false)
+        let allow_skip = self.rbac_store.is_none();
+        self.handle_with_method_inner(raw_method, req, None, allow_skip, false)
             .await
     }
 
-    /// Zero-copy counterpart of [`Self::handle_preauthorized_with_method`],
-    /// leaving cached response bodies in [`RestResponse::shared_body`].
+    /// Zero-copy counterpart of [`Self::handle_preauthorized_with_method`].
     pub async fn handle_preauthorized_with_method_shared(
         &self,
         raw_method: &str,
         req: &RestRequest<'_>,
     ) -> RestReply {
-        self.handle_with_method_inner(raw_method, req, true, true)
+        let allow_skip = self.rbac_store.is_none();
+        self.handle_with_method_inner(raw_method, req, None, allow_skip, true)
             .await
     }
 
@@ -2295,7 +2388,8 @@ where
         &self,
         raw_method: &str,
         req: &RestRequest<'_>,
-        pre_authorized: bool,
+        pre_auth: Option<&PreAuthToken>,
+        unchecked_pre_auth: bool,
         zero_copy_body: bool,
     ) -> RestReply {
         let mut scratch = UrlScratch::new();
@@ -2323,7 +2417,14 @@ where
                     let writes = !matches!(req.method, Method::Get | Method::Head);
                     if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
                         let (r, warnings) = Box::pin(crate::webhook::collect_warnings(
-                            self.dispatch(&info, query_err, raw_method, req, pre_authorized),
+                            self.dispatch(
+                                &info,
+                                query_err,
+                                raw_method,
+                                req,
+                                pre_auth,
+                                unchecked_pre_auth,
+                            ),
                         ))
                         .await;
                         match r {
@@ -2335,8 +2436,15 @@ where
                             }
                         }
                     } else {
-                        self.dispatch(&info, query_err, raw_method, req, pre_authorized)
-                            .await
+                        self.dispatch(
+                            &info,
+                            query_err,
+                            raw_method,
+                            req,
+                            pre_auth,
+                            unchecked_pre_auth,
+                        )
+                        .await
                     }
                 }
                 Err(e) => Err(ApiError::wire(&e)),
@@ -2391,9 +2499,23 @@ where
         query_err: Option<WireError>,
         raw_method: &str,
         req: &RestRequest<'_>,
-        pre_authorized: bool,
+        pre_auth: Option<&PreAuthToken>,
+        unchecked_pre_auth: bool,
     ) -> ApiResult<RestReply> {
         self.ensure_rbac_fresh().await?;
+        let pre_authorized = unchecked_pre_auth
+            || pre_auth.is_some_and(|tok| {
+                tok.raw_method == raw_method
+                    && tok.target == req.target
+                    && &tok.identity == req.identity
+                    && match (&self.rbac_store, tok.rbac_generation) {
+                        (Some(store), Some(g)) => {
+                            !self.rbac_is_dirty() && store.load_with_generation().1 == g
+                        }
+                        (Some(_), None) | (None, Some(_)) => false,
+                        (None, None) => true,
+                    }
+            });
         match info.kind {
             RequestKind::NonResource => {
                 let openapi = matches!(

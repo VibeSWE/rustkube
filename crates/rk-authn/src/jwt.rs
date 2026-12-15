@@ -1107,6 +1107,7 @@ pub struct SignatureVerifiedToken {
     matched_audiences: Vec<String>,
     kid: String,
     now: i64,
+    not_before_unix: i64,
 }
 
 impl SignatureVerifiedToken {
@@ -1121,6 +1122,14 @@ impl SignatureVerifiedToken {
     #[must_use]
     pub fn expires_at_unix(&self) -> i64 {
         self.claims.exp
+    }
+
+    /// Effective lower validity boundary (`max(nbf, iat) - clock_skew_secs`)
+    /// in Unix epoch seconds; cache hits reject any reading `< not_before_unix`.
+    #[inline]
+    #[must_use]
+    pub const fn not_before_unix(&self) -> i64 {
+        self.not_before_unix
     }
 }
 
@@ -1150,6 +1159,9 @@ pub struct CachedBoundObjectRev {
 pub struct CachedTokenEntry {
     /// Authenticated identity (shared via `Arc` to avoid per-request clones).
     pub identity: Arc<Identity>,
+    /// Effective lower validity boundary (`max(nbf, iat) - clock_skew_secs`)
+    /// in Unix seconds.
+    pub not_before_unix: i64,
     /// Token `exp` claim in Unix seconds.
     pub expires_at_unix: i64,
     /// `SigningKeyRing::retirement_generation()` observed at verification time.
@@ -1242,6 +1254,7 @@ impl TokenSuccessCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stored = guard.entries.get(token_hash)?;
         if stored.cached_at.elapsed() >= self.ttl
+            || now_unix < stored.entry.not_before_unix
             || now_unix >= stored.entry.expires_at_unix
             || stored.entry.key_retire_gen != key_retire_gen
         {
@@ -1810,12 +1823,15 @@ impl ServiceAccountTokenAuthenticator {
 
         let identity = sa_identity_from_claims(&claims)?;
 
+        let not_before_unix = claims.nbf.max(claims.iat).saturating_sub(skew);
+
         Ok(SignatureVerifiedToken {
             identity,
             claims: Box::new(claims),
             matched_audiences,
             kid: verified_kid,
             now,
+            not_before_unix,
         })
     }
 
@@ -1834,6 +1850,7 @@ impl ServiceAccountTokenAuthenticator {
             matched_audiences,
             kid,
             now,
+            not_before_unix: _,
         } = verified;
         let identity = verify_bound_sa_identity(
             identity,
@@ -2615,5 +2632,25 @@ mod tests {
             }
         }
         assert!(stack_ok > 0 && heap_ok > 0 && rejected > 0);
+    }
+
+    #[test]
+    fn token_success_cache_enforces_not_before_unix() {
+        let cache = TokenSuccessCache::new(Duration::from_secs(60));
+        let key = TokenSuccessCache::hash_token("header.payload.sig");
+        cache.insert(
+            key,
+            CachedTokenEntry {
+                identity: Arc::new(Identity::new("system:serviceaccount:default:app")),
+                not_before_unix: 1_000,
+                expires_at_unix: 2_000,
+                key_retire_gen: 7,
+                bound_revs: Arc::from([]),
+            },
+        );
+        assert!(cache.get(&key, 1_000, 7).is_some());
+        // Clock stepping backward below `not_before_unix` must miss and evict.
+        assert!(cache.get(&key, 999, 7).is_none());
+        assert!(cache.get(&key, 1_500, 7).is_none());
     }
 }

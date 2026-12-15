@@ -566,10 +566,10 @@ impl<W, V: ?Sized> WatchedPrefixCache<W, V> {
         }
     }
 
-    /// Returns the cached snapshot if no non-bookmark event or error has been
-    /// emitted on the watched prefix since it was loaded; otherwise drops the
-    /// cached entry and returns `None`.
-    pub(crate) fn get_if_fresh(&self) -> Option<Arc<V>>
+    /// Returns the cached snapshot if the watched prefix cursor confirms it has
+    /// drained through the current storage head with no non-bookmark event or
+    /// error; otherwise drops any invalidated entry and returns `None`.
+    pub(crate) fn get_if_fresh<S: KvStore<Watch = W>>(&self, store: &S) -> Option<Arc<V>>
     where
         W: rk_store_api::WatchCursor,
     {
@@ -578,10 +578,25 @@ impl<W, V: ?Sized> WatchedPrefixCache<W, V> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = guard.as_mut()?;
+        let head = store.current_revision();
+        let progress = store.watch_progress_revision();
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
         loop {
             match entry.cursor.poll_event(&mut cx) {
-                core::task::Poll::Pending => return Some(Arc::clone(&entry.value)),
+                core::task::Poll::Pending => {
+                    if entry.cursor.is_closed() {
+                        *guard = None;
+                        return None;
+                    }
+                    if entry
+                        .cursor
+                        .confirmed_progress(progress)
+                        .is_some_and(|c| c >= head)
+                    {
+                        return Some(Arc::clone(&entry.value));
+                    }
+                    return None;
+                }
                 core::task::Poll::Ready(Ok(rk_store_api::WatchEvent::Bookmark { .. })) => {}
                 core::task::Poll::Ready(_) => {
                     *guard = None;
@@ -718,27 +733,36 @@ impl<W> PodNodeIndex<W> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let st = guard.as_mut()?;
         for _ in 0..4 {
-            if Self::drain_locked(st).is_err() {
-                *guard = None;
-                return None;
-            }
             let head = store.current_revision();
+            let progress = store.watch_progress_revision();
             match Self::drain_locked(st) {
-                Ok(false) => {
-                    let pin_rev = head.max(st.rev);
-                    let keys = st
-                        .by_node
-                        .get(node_name)
-                        .map(|set| {
-                            set.iter()
-                                .filter(|k| k.starts_with(prefix))
-                                .cloned()
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    return Some((pin_rev, keys));
+                Ok(changed) => {
+                    if st.cursor.is_closed() {
+                        *guard = None;
+                        return None;
+                    }
+                    if st.cursor.rev_has_more() {
+                        continue;
+                    }
+                    if let Some(confirmed) = st.cursor.confirmed_progress(progress) {
+                        if confirmed >= head && confirmed >= st.rev {
+                            let keys = st
+                                .by_node
+                                .get(node_name)
+                                .map(|set| {
+                                    set.iter()
+                                        .filter(|k| k.starts_with(prefix))
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            return Some((confirmed, keys));
+                        }
+                    }
+                    if !changed {
+                        return None;
+                    }
                 }
-                Ok(true) => {}
                 Err(()) => {
                     *guard = None;
                     return None;
@@ -799,9 +823,8 @@ impl<W> PodNodeIndex<W> {
             cursor_key = page.continue_after;
         }
         let snap_rev = pinned?;
-        let next_rev = snap_rev.next()?;
         let cursor = store
-            .subscribe_prefixes(&[PODS_STORAGE_PREFIX], next_rev)
+            .subscribe_prefixes(&[PODS_STORAGE_PREFIX], snap_rev)
             .ok()?;
         {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2943,6 +2966,16 @@ impl<S: KvStore> ApiPipeline<S> {
                     return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
                 }
                 Commit::Changed => {}
+                // The object is unchanged but a side operation (quota gen/usage
+                // or reservation) raced. When `build_update_candidate` moved a
+                // versioned non-Service PATCH/SSA input out of `*obj`, return a
+                // `storage_race` conflict to the outer re-patch loop rather
+                // than retrying internally with a cleared input.
+                Commit::Raced
+                    if !is_put && want.is_some() && K::DEF.id != ResourceId::Services =>
+                {
+                    return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
+                }
                 // The object is unchanged but an auto-allocated value or an
                 // old reservation raced: re-allocate (bounded).
                 Commit::Raced => {
@@ -3016,11 +3049,10 @@ impl<S: KvStore> ApiPipeline<S> {
                         &old.meta().uid,
                     ));
                 }
+                let has_versioned_rv =
+                    matches!(parse_object_rv(&obj.meta().resource_version), Ok(Some(_)));
                 let can_move = w.dry_run
-                    || (!is_put
-                        && !obj.meta().resource_version.is_empty()
-                        && obj.meta().resource_version != "0"
-                        && K::DEF.id != ResourceId::Services);
+                    || (!is_put && has_versioned_rv && K::DEF.id != ResourceId::Services);
                 let mut attempt = if can_move {
                     core::mem::take(*obj)
                 } else {

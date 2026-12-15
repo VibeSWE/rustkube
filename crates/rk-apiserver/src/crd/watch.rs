@@ -685,6 +685,7 @@ impl<W: WatchCursor> CrWatch<W> {
             WatchCacheSubject::CrdBookmark {
                 crd_uid,
                 crd_uid_len,
+                crd_mod_rev: self.r.crd.mod_rev,
                 ver,
                 ver_len,
                 rev: mod_rev,
@@ -699,6 +700,7 @@ impl<W: WatchCursor> CrWatch<W> {
             WatchCacheSubject::Crd {
                 crd_uid,
                 crd_uid_len,
+                crd_mod_rev: self.r.crd.mod_rev,
                 ver,
                 ver_len,
                 obj_uid,

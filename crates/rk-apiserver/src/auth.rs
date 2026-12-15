@@ -357,6 +357,7 @@ impl ChainAuthenticator {
                 Ok(Arc::new(stamp_client_cert(outcome.identity, None)))
             }
             Ok(BearerStep::NeedsBoundObjects(verified)) => {
+                let not_before_unix = verified.not_before_unix();
                 let expires_at_unix = verified.expires_at_unix();
                 let (bound, revs) = self
                     .source
@@ -369,11 +370,12 @@ impl ChainAuthenticator {
                     .map_err(|_auth_err| ApiError::unauthorized("Unauthorized"))?;
                 let identity = Arc::new(stamp_client_cert(outcome.identity, None));
                 if let (Some(hash), Some(revs)) = (jwt_hash, revs) {
-                    if now_unix < expires_at_unix {
+                    if now_unix >= not_before_unix && now_unix < expires_at_unix {
                         self.token_cache.insert(
                             hash,
                             CachedTokenEntry {
                                 identity: Arc::clone(&identity),
+                                not_before_unix,
                                 expires_at_unix,
                                 key_retire_gen: retire_gen,
                                 bound_revs: revs.into(),

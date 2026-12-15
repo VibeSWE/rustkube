@@ -177,7 +177,7 @@ impl<W> NsLimitRangeCache<W> {
         }
     }
 
-    fn get_if_fresh(&self, ns: &str) -> Option<Arc<[LimitRange]>>
+    fn get_if_fresh<S: KvStore<Watch = W>>(&self, store: &S, ns: &str) -> Option<Arc<[LimitRange]>>
     where
         W: rk_store_api::WatchCursor,
     {
@@ -186,10 +186,24 @@ impl<W> NsLimitRangeCache<W> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (cursor, val) = guard.get_mut(ns)?;
+        let head = store.current_revision();
+        let progress = store.watch_progress_revision();
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
         loop {
             match cursor.poll_event(&mut cx) {
-                core::task::Poll::Pending => return Some(Arc::clone(val)),
+                core::task::Poll::Pending => {
+                    if cursor.is_closed() {
+                        guard.remove(ns);
+                        return None;
+                    }
+                    if cursor
+                        .confirmed_progress(progress)
+                        .is_some_and(|c| c >= head)
+                    {
+                        return Some(Arc::clone(val));
+                    }
+                    return None;
+                }
                 core::task::Poll::Ready(Ok(rk_store_api::WatchEvent::Bookmark { .. })) => {}
                 core::task::Poll::Ready(_) => {
                     guard.remove(ns);
@@ -238,6 +252,9 @@ impl<W> AdmissionCache<W> {
 /// Prefetched, read-only cluster state for one admission call.
 #[derive(Debug, Default)]
 pub(crate) struct Snapshot {
+    /// Storage revision observed before prefetching; validating admission only
+    /// reuses storage-derived fields when the store revision has not advanced.
+    captured_rev: Option<rk_store_api::Revision>,
     namespace: Option<(String, NamespaceState)>,
     /// `metadata.labels` of [`Self::namespace`] (`PodSecurity` policy).
     namespace_labels: Option<BTreeMap<String, String>>,
@@ -453,7 +470,11 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     async fn cached_priority_classes(&self) -> ApiResult<Arc<[PriorityClassInfo]>> {
-        if let Some(hit) = self.admission_cache.priority_classes.get_if_fresh() {
+        if let Some(hit) = self
+            .admission_cache
+            .priority_classes
+            .get_if_fresh(&*self.store)
+        {
             return Ok(hit);
         }
         let prefix = PriorityClass::DEF.collection_prefix("");
@@ -476,7 +497,11 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     async fn cached_storage_classes(&self) -> ApiResult<Arc<[StorageClassInfo]>> {
-        if let Some(hit) = self.admission_cache.storage_classes.get_if_fresh() {
+        if let Some(hit) = self
+            .admission_cache
+            .storage_classes
+            .get_if_fresh(&*self.store)
+        {
             return Ok(hit);
         }
         let prefix = StorageClass::DEF.collection_prefix("");
@@ -499,7 +524,11 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     async fn cached_ingress_classes(&self) -> ApiResult<Arc<[IngressClassInfo]>> {
-        if let Some(hit) = self.admission_cache.ingress_classes.get_if_fresh() {
+        if let Some(hit) = self
+            .admission_cache
+            .ingress_classes
+            .get_if_fresh(&*self.store)
+        {
             return Ok(hit);
         }
         let prefix = IngressClass::DEF.collection_prefix("");
@@ -522,7 +551,11 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     async fn cached_limit_ranges(&self, ns: &str) -> ApiResult<Arc<[LimitRange]>> {
-        if let Some(hit) = self.admission_cache.limit_ranges.get_if_fresh(ns) {
+        if let Some(hit) = self
+            .admission_cache
+            .limit_ranges
+            .get_if_fresh(&*self.store, ns)
+        {
             return Ok(hit);
         }
         let prefix = LimitRange::DEF.collection_prefix(ns);
@@ -547,7 +580,7 @@ impl<S: KvStore> ApiPipeline<S> {
     /// populated fields from `snap` (e.g. from the mutating phase into the
     /// validating phase) and serving `PriorityClass` / `LimitRange` /
     /// `StorageClass` / `IngressClass` from watch-backed [`AdmissionCache`].
-    #[allow(clippy::cognitive_complexity)]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     async fn snapshot_into(
         &self,
         mut snap: Snapshot,
@@ -617,19 +650,35 @@ impl<S: KvStore> ApiPipeline<S> {
             snap.storage_classes = Some(Box::pin(self.cached_storage_classes()).await?);
         }
         if let Some(tr) = obj.as_token_request() {
-            if let Some(bound) = tr.spec.bound_object_ref.as_deref() {
-                if bound.kind == "Pod" && !bound.name.is_empty() && !ns.is_empty() {
+            let bound_pod_name = tr
+                .spec
+                .bound_object_ref
+                .as_deref()
+                .filter(|b| b.kind == "Pod" && !b.name.is_empty() && !ns.is_empty())
+                .map(|b| b.name.as_str());
+            match bound_pod_name {
+                Some(pod_name) => {
                     let same_pod = snap
                         .pod
                         .as_ref()
-                        .is_some_and(|(pns, pname, _)| pns == ns && pname == &bound.name);
+                        .is_some_and(|(pns, pname, _)| pns == ns && pname == pod_name);
                     if !same_pod {
-                        if let Some(bound_pod) = self.lookup::<Pod>(ns, &bound.name).await? {
+                        snap.pod = None;
+                        snap.pvcs.clear();
+                        snap.pvs.clear();
+                        snap.csi_driver_audiences.clear();
+                        if let Some(bound_pod) = self.lookup::<Pod>(ns, pod_name).await? {
                             Box::pin(self.populate_pod_csi_audiences(&mut snap, ns, &bound_pod))
                                 .await?;
-                            snap.pod = Some((ns.to_owned(), bound.name.clone(), bound_pod));
+                            snap.pod = Some((ns.to_owned(), pod_name.to_owned(), bound_pod));
                         }
                     }
+                }
+                None => {
+                    snap.pod = None;
+                    snap.pvcs.clear();
+                    snap.pvs.clear();
+                    snap.csi_driver_audiences.clear();
                 }
             }
         }
@@ -669,32 +718,48 @@ impl<S: KvStore> ApiPipeline<S> {
         pod: &Pod,
         needs: StateNeeds,
     ) -> ApiResult<()> {
-        if let Some(rc_name) = pod
-            .spec
-            .runtime_class_name
-            .as_deref()
-            .filter(|_| needs.runtime_class)
-        {
-            if !rc_name.is_empty() && snap.rc_checked.as_deref() != Some(rc_name) {
-                snap.runtime_class = Box::pin(self.lookup::<RuntimeClass>("", rc_name))
-                    .await?
-                    .map(|rc| rc_info(&rc));
-                snap.rc_checked = Some(rc_name.to_owned());
+        if needs.runtime_class {
+            match pod
+                .spec
+                .runtime_class_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                Some(rc_name) => {
+                    if snap.rc_checked.as_deref() != Some(rc_name) {
+                        snap.runtime_class = Box::pin(self.lookup::<RuntimeClass>("", rc_name))
+                            .await?
+                            .map(|rc| rc_info(&rc));
+                        snap.rc_checked = Some(rc_name.to_owned());
+                    }
+                }
+                None => {
+                    snap.runtime_class = None;
+                    snap.rc_checked = None;
+                }
             }
         }
-        if let Some(owner) = pod
-            .metadata
-            .owner_references
-            .iter()
-            .find(|o| needs.owner_node && o.kind == "Node" && !o.name.is_empty())
-        {
-            if snap.node_checked.as_deref() != Some(owner.name.as_str()) {
-                // Boxed: keeps every Pod write future (which awaits this
-                // snapshot) small for the rare mirror-Pod lookup.
-                snap.node = Box::pin(self.lookup::<Node>("", &owner.name))
-                    .await?
-                    .map(Box::new);
-                snap.node_checked = Some(owner.name.clone());
+        if needs.owner_node {
+            match pod
+                .metadata
+                .owner_references
+                .iter()
+                .find(|o| o.kind == "Node" && !o.name.is_empty())
+            {
+                Some(owner) => {
+                    if snap.node_checked.as_deref() != Some(owner.name.as_str()) {
+                        // Boxed: keeps every Pod write future (which awaits this
+                        // snapshot) small for the rare mirror-Pod lookup.
+                        snap.node = Box::pin(self.lookup::<Node>("", &owner.name))
+                            .await?
+                            .map(Box::new);
+                        snap.node_checked = Some(owner.name.clone());
+                    }
+                }
+                None => {
+                    snap.node = None;
+                    snap.node_checked = None;
+                }
             }
         }
         if !needs.service_account {
@@ -888,9 +953,11 @@ impl<S: KvStore> ApiPipeline<S> {
                     .config()
                     .is_enabled(BuiltinPlugin::DefaultIngressClass);
             let needs = chain.state_needs(AdmissionPhase::Mutate, &attrs);
-            let snap =
+            let rev_before = self.store.current_revision();
+            let mut snap =
                 Box::pin(self.snapshot(a.ns, obj, prefetch_ingress_classes, a.ns_pin, needs))
                     .await?;
+            snap.captured_rev = (self.store.current_revision() == rev_before).then_some(rev_before);
             match chain.admit_mutate(&attrs, obj, old, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {
@@ -991,15 +1058,13 @@ impl<S: KvStore> ApiPipeline<S> {
         let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = &self.cfg.admission {
             let needs = chain.state_needs(AdmissionPhase::Validate, &attrs);
-            let snap = Box::pin(self.snapshot_into(
-                reuse.map_or_else(Snapshot::default, |b| *b),
-                a.ns,
-                obj,
-                false,
-                a.ns_pin,
-                needs,
-            ))
-            .await?;
+            let current_rev = self.store.current_revision();
+            let base = match reuse {
+                Some(b) if b.captured_rev == Some(current_rev) => *b,
+                _ => Snapshot::default(),
+            };
+            let snap = Box::pin(self.snapshot_into(base, a.ns, obj, false, a.ns_pin, needs))
+                .await?;
             match chain.admit_validate(&attrs, obj, old, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {
