@@ -4588,30 +4588,8 @@ impl<E: KubeletEnv> Worker<E> {
         for ec in &pod.spec.ephemeral_containers {
             let common = &ec.ephemeral_container_common;
             let c = rk_api_core::validation::ephemeral_as_container(common);
-            let attempt = if let Some(inc) = groups.get(&common.name) {
-                match inc.current.as_ref() {
-                    // Never-started incarnation left by a kubelet crash between
-                    // `create_container` and `start_container` (or a failed
-                    // cleanup after a failed start): remove the orphan record
-                    // and recreate it — F-340: as a new attempt (the log
-                    // count, at least one past the orphan), so neither its id
-                    // nor a log it may have opened is reused. Running or
-                    // exited incarnations are never restarted (one-shot).
-                    Some(x) if x.state == ContainerRunState::Created && inc.previous.is_none() => {
-                        self.sh.deps.runtime.remove_container(&x.id).await?;
-                        self.first_attempt(&common.name)
-                            .await
-                            .max(x.attempt.saturating_add(1))
-                    }
-                    _ => continue,
-                }
-            } else if self.st.journal.contains_key(&common.name) {
-                // F-340: it was started before (the journal records every
-                // start before it is issued) and the runtime lost it:
-                // one-shot.
+            let Some((attempt, orphan)) = self.ephemeral_attempt(&common.name, groups).await else {
                 continue;
-            } else {
-                self.first_attempt(&common.name).await
             };
             // Astra R2 P2-1: upstream PID namespace precedence — `hostPID`
             // (NODE) and `shareProcessNamespace` (POD) win over
@@ -4652,9 +4630,59 @@ impl<E: KubeletEnv> Worker<E> {
             } else {
                 self.st.pid_targets.remove(&common.name);
             }
+            if let Some(id) = orphan {
+                self.st.created_retry.insert(common.name.clone(), id);
+            }
             Box::pin(self.start(&c, attempt, false)).await?;
         }
         Ok(())
+    }
+
+    /// The attempt an ephemeral container is (re)started as, and the
+    /// never-started orphan record it replaces (kept until the replacement
+    /// can be created); `None`: it is not started (one-shot).
+    async fn ephemeral_attempt(
+        &self,
+        name: &str,
+        groups: &HashMap<String, Incarnations>,
+    ) -> Option<(u32, Option<String>)> {
+        let mut orphan = None;
+        let attempt = if let Some(inc) = groups.get(name) {
+            match inc.current.as_ref() {
+                // Never-started incarnation left by a kubelet crash between
+                // `create_container` and `start_container` (or a failed
+                // cleanup after a failed start): recreated — F-340: as a
+                // new attempt (the log count, at least one past the
+                // orphan), so neither its id nor a log it may have opened
+                // is reused. F340-R5-3 (coordinator r6 (D)): the orphan
+                // record is kept through the target, image and config
+                // checks and removed only once the replacement can be
+                // created, its intent marked definitely unstarted first
+                // ([`Self::replace_created_retry`]). Running or exited
+                // incarnations are never restarted (one-shot).
+                Some(x) if x.state == ContainerRunState::Created && inc.previous.is_none() => {
+                    orphan = Some(x.id.clone());
+                    self.first_attempt(name)
+                        .await
+                        .max(x.attempt.saturating_add(1))
+                }
+                _ => return None,
+            }
+        } else if let Some(e) = self.st.journal.get(name) {
+            // F-340: it was started before (the journal records every
+            // start before it is issued) and the runtime lost it:
+            // one-shot — unless its last intent is definitely unstarted
+            // (F340-R5-3: an orphan removed for a replacement whose
+            // creation then failed), its durable retry permission.
+            if !(e.unstarted && e.current.phase == Phase::Intent) {
+                return None;
+            }
+            let floor = e.current.attempt.saturating_add(1);
+            self.first_attempt(name).await.max(floor)
+        } else {
+            self.first_attempt(name).await
+        };
+        Some((attempt, orphan))
     }
 
     /// `true` if an exited container must be restarted: `restartPolicy`, or
@@ -6661,6 +6689,45 @@ impl<E: KubeletEnv> Worker<E> {
         true
     }
 
+    /// F340-R5-1 / R5-3 (coordinator r6 (D)): the retry permission of
+    /// attempt `id` of container `name` (a definitely unstarted intent,
+    /// F340-R4-8) is consumed durably right before its `StartContainer`:
+    /// once the start is issued the attempt may run, so a crash from then
+    /// on recovers it as lost and never issues it again. `Err`: the write
+    /// failed, the permission stays and nothing may be started (the
+    /// `Created` record keeps the retry). Only a definite non-execution
+    /// restores it (the rollback of [`Self::start_or_confirm`] to the entry
+    /// from before the intent). A start holding no permission writes
+    /// nothing: the ordinary path gets no extra write.
+    fn consume_retry(&mut self, name: &str, id: &str) -> Result<()> {
+        let Some(e) = self
+            .st
+            .journal
+            .get_mut(name)
+            .filter(|e| e.unstarted && e.current.id == id)
+        else {
+            return Ok(());
+        };
+        e.unstarted = false;
+        let written = self.persist_journal();
+        if written.is_err() {
+            if let Some(e) = self.st.journal.get_mut(name) {
+                e.unstarted = true;
+            }
+        }
+        written
+    }
+
+    /// A journal write `start` depends on failed: reported (event and
+    /// waiting reason), nothing is started, retried after the F-312 delay.
+    async fn history_not_written(&mut self, c: &v1::Container, fp: &str, e: &Error) {
+        let msg = format!("failed to record container history: {}", e.detail());
+        self.record(fp, EventType::Warning, reason::FAILED, &msg)
+            .await;
+        self.set_waiting(c, "CreateContainerError", msg);
+        self.retry_container();
+    }
+
     async fn start(&mut self, c: &v1::Container, attempt: u32, init: bool) -> Result<bool> {
         if self.aborted() || self.retry_gated(c, init).await {
             return Ok(false);
@@ -6717,11 +6784,7 @@ impl<E: KubeletEnv> Worker<E> {
         let before = match self.journal_intend(&c.name, attempt, &cfg.id) {
             Ok(before) => before,
             Err(e) => {
-                let msg = format!("failed to record container history: {}", e.detail());
-                self.record(&fp, EventType::Warning, reason::FAILED, &msg)
-                    .await;
-                self.set_waiting(c, "CreateContainerError", msg);
-                self.retry_container();
+                self.history_not_written(c, &fp, &e).await;
                 return Ok(false);
             }
         };
@@ -6746,6 +6809,10 @@ impl<E: KubeletEnv> Worker<E> {
             if rt.remove_container(&cfg.id).await.is_ok() {
                 self.journal_rollback(&c.name, before);
             }
+            return Ok(false);
+        }
+        if let Err(e) = self.consume_retry(&c.name, &cfg.id) {
+            self.history_not_written(c, &fp, &e).await;
             return Ok(false);
         }
         let Some(run_post_start) =
