@@ -5443,7 +5443,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// replacement), an unknown one stopped first, a never-started record
     /// that replaces an earlier run (an outstanding replacement intent left
     /// `Created`, a failed retry setup: until it progresses past its
-    /// intent), and, with nothing recorded, a container a full wipe reruns.
+    /// intent), and a full-wipe replay through its unissued retries.
     /// Never while held or done, nor for a pod being deleted. A first
     /// never-started record is `waiting`, as upstream.
     fn will_start(&self, c: &v1::Container, eff: &Effective) -> bool {
@@ -5455,14 +5455,40 @@ impl<E: KubeletEnv> Worker<E> {
             Next::Restart(_) | Next::StopUnknown(_) => true,
             Next::Retry(_) => {
                 eff.previous.is_some()
-                    || self
-                        .st
-                        .journal
-                        .get(&c.name)
-                        .is_some_and(|e| e.replace || e.forced || e.last.is_some())
+                    || self.st.journal.get(&c.name).is_some_and(|e| {
+                        e.replace
+                            || e.forced
+                            || e.last.is_some()
+                            || (eff.from_journal && self.pending_over_old_status(e))
+                    })
             }
             Next::Keep | Next::Held | Next::Done => false,
         }
+    }
+
+    /// F340-R12-1: a missing, unissued attempt is still owed even if
+    /// Create returned an error. The journal preserves that decision
+    /// across worker restarts. Consult status only to keep an old exit
+    /// (including a folded running state) from finalizing a retry that
+    /// the worker already selected. A first preparation with no earlier
+    /// run still counts as Waiting.
+    fn pending_over_old_status(&self, e: &Entry) -> bool {
+        if self.st.sandbox_withheld
+            || e.held
+            || e.hint
+            || e.decided
+            || !e.unstarted
+            || e.current.phase != Phase::Intent
+        {
+            return false;
+        }
+        self.st.wiped.contains(&e.name)
+            || self.pod.status.container_statuses.iter().any(|s| {
+                s.name == e.name
+                    && (s.state.running.is_some()
+                        || s.state.terminated.is_some()
+                        || s.last_state.terminated.is_some())
+            })
     }
 
     /// F340-R4-10: a replacement of app container `name` is still owed by
