@@ -1751,3 +1751,184 @@ async fn d26_no_pod_binds_to_an_imported_worker_whose_barrier_failed() {
         drop(open_durable_store_direct(dir.path()));
     }
 }
+
+/// F-326 D30, through the shipped server under both health owners: a
+/// joined worker imported from before a restart, untainted with
+/// `Ready=True` ten minutes old, whose Lease `renewTime` alone is fresh
+/// (now, or an hour in the future) and that no kubelet writes after the
+/// restart. A `renewTime` read at startup proves nothing: a Pod pinned to
+/// it stays pending until the Lease is renewed after the scheduler
+/// started, then binds there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d30_a_fresh_lease_read_at_startup_is_no_renewal() {
+    let unix_now = || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        i64::try_from(now).unwrap()
+    };
+    for (controllers, ahead) in [(false, 0), (true, 0), (false, 3600), (true, 3600)] {
+        let case = format!("controllers={controllers} renewTime=now+{ahead}s");
+        let dir = TempDir::new().unwrap();
+        let cfg = || {
+            let mut c = durable_cfg(dir.path(), "d30-cp");
+            c.agent_join = Some(rustkube_server_single::AgentJoin::default());
+            c.enable_controllers = controllers;
+            c.coredns = false;
+            c
+        };
+        let admin = RequestContext::new(Identity::default());
+        let first = SingleNodeServer::start(cfg()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(first.kubeconfig_path()).unwrap();
+        let old = unix_now() - 600;
+        let mut w = Node::default();
+        w.metadata.name = "d30-w".to_owned();
+        w.metadata.labels = Some(BTreeMap::from([(
+            "kubernetes.io/hostname".to_owned(),
+            "d30-w".to_owned(),
+        )]));
+        remote
+            .create_typed(&admin, &Typed(w), &CreateOptions::default())
+            .await
+            .unwrap();
+        let mut lease = Lease::default();
+        lease.metadata.name = "d30-w".to_owned();
+        lease.metadata.namespace = "kube-node-lease".to_owned();
+        lease.spec.holder_identity = Some("d30-w".to_owned());
+        lease.spec.lease_duration_seconds = Some(40);
+        lease.spec.renew_time = Some(rk_api_meta::MicroTime::from_unix(unix_now() + ahead, 0));
+        remote
+            .create_typed(&admin, &Typed(lease), &CreateOptions::default())
+            .await
+            .unwrap();
+        // The node controller writes the new Node too: conflicts retried.
+        for attempt in 0.. {
+            let mut w = get_node(&first.loopback(), "d30-w").await.unwrap();
+            w.status.conditions = vec![rk_api_core::NodeCondition {
+                type_: "Ready".to_owned(),
+                status: "True".to_owned(),
+                last_heartbeat_time: rk_api_meta::Time::from_unix_seconds(old),
+                last_transition_time: rk_api_meta::Time::from_unix_seconds(old),
+                reason: "KubeletReady".to_owned(),
+                message: "kubelet is posting ready status".to_owned(),
+            }];
+            w.status.allocatable = Some(BTreeMap::from([
+                ("cpu".to_owned(), Quantity::parse("4").unwrap()),
+                ("memory".to_owned(), Quantity::parse("8Gi").unwrap()),
+                ("pods".to_owned(), Quantity::parse("110").unwrap()),
+            ]));
+            w.status.capacity = w.status.allocatable.clone();
+            match remote
+                .update_status(&admin, &Typed(w), &UpdateOptions::default())
+                .await
+            {
+                Ok(_) => break,
+                Err(e) if e.is_conflict() && attempt < 20 => {}
+                Err(e) => panic!("{case}: d30-w status: {e:?}"),
+            }
+        }
+        // `TaintNodesByCondition` tainted the new Node `not-ready`; a live
+        // imported worker from before the restart is untainted.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut w = get_node(&first.loopback(), "d30-w").await.unwrap();
+            if w.spec.taints.is_empty() {
+                break;
+            }
+            w.spec.taints.clear();
+            match remote
+                .update_typed(&admin, &Typed(w), &UpdateOptions::default())
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if e.is_conflict() => {}
+                Err(e) => panic!("{case}: untaint d30-w: {e:?}"),
+            }
+            assert!(Instant::now() < deadline, "{case}: d30-w stays tainted");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        first.shutdown().await.unwrap();
+
+        let handle = SingleNodeServer::start(cfg()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+        let mut pod = Pod::default();
+        pod.metadata.name = "to-d30-w".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.spec.node_selector = Some(BTreeMap::from([(
+            "kubernetes.io/hostname".to_owned(),
+            "d30-w".to_owned(),
+        )]));
+        pod.spec.automount_service_account_token = Some(false);
+        pod.spec.containers = Some(vec![Container {
+            name: "app".to_owned(),
+            image: "registry.k8s.io/pause:3.10".to_owned(),
+            ..Container::default()
+        }]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Err(e) = remote
+            .create_typed(&admin, &Typed(pod.clone()), &CreateOptions::default())
+            .await
+        {
+            assert!(Instant::now() < deadline, "{case}: create the Pod: {e}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let bound_to = || async {
+            remote
+                .get_typed::<PodObj>(
+                    &admin,
+                    NamespaceScope::namespaced("default"),
+                    "to-d30-w",
+                    &GetOptions::default(),
+                )
+                .await
+                .map(|p| p.0.spec.node_name)
+                .unwrap_or_default()
+        };
+        let watch_until = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < watch_until {
+            let node = bound_to().await;
+            assert!(
+                node.is_empty(),
+                "D30 {case}: the Pod bound to {node} before any Lease renewal"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // A renewal: the Lease's renewTime changes (any change counts).
+        for _ in 0..20 {
+            let mut lease = remote
+                .get_typed::<LeaseObj>(
+                    &admin,
+                    NamespaceScope::namespaced("kube-node-lease"),
+                    "d30-w",
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap();
+            lease.0.spec.renew_time =
+                Some(rk_api_meta::MicroTime::from_unix(unix_now(), 500_000_000));
+            match remote
+                .update_typed(&admin, &lease, &UpdateOptions::default())
+                .await
+            {
+                Ok(_) => break,
+                Err(e) if e.is_conflict() => {}
+                Err(e) => panic!("{case}: renew the Lease: {e:?}"),
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let node = bound_to().await;
+            if node == "d30-w" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "D30 {case}: the Pod never bound to d30-w after its renewal ({node:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        handle.shutdown().await.unwrap();
+        drop(open_durable_store_direct(dir.path()));
+    }
+}
