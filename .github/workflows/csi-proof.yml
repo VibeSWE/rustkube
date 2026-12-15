@@ -7,7 +7,7 @@
 name: csi-proof
 on:
   push:
-    branches: ["t3/csi-proof-gha", "t3/csi-proof-gha-r3", "t3/csi-proof-gha-r4", "t3/csi-proof-gha-r5", "t3/csi-proof-gha-r6", "t3/csi-proof-gha-r6p", "t3/csi-proof-gha-r7", "t3/csi-proof-gha-r9"]
+    branches: ["t3/csi-proof-gha", "t3/csi-proof-gha-r3", "t3/csi-proof-gha-r4", "t3/csi-proof-gha-r5", "t3/csi-proof-gha-r6", "t3/csi-proof-gha-r6p", "t3/csi-proof-gha-r7", "t3/csi-proof-gha-r9", "t3/csi-proof-gha-r10"]
 permissions:
   contents: read
 concurrency:
