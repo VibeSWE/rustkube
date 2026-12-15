@@ -42,6 +42,7 @@ pub mod export_bolt;
 pub mod export_cli;
 pub mod export_convert;
 pub mod export_manifest;
+mod export_rbac;
 pub mod export_secrets;
 pub mod hpa;
 pub mod import_baseline;
