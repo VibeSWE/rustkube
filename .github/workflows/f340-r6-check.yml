@@ -1,0 +1,58 @@
+# DO NOT LAND: F-340 r6 quick check (fmt of stack files, clippy, shipping binary, tests).
+name: F-340 r6 check
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-r6-check*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_REV: 026d24ca2
+  TEST_FILTER: "package(rk-kubelet)"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: fmt (files this stack touches)
+        run: |
+          cargo fmt --all -- --check > fmt.log 2>&1 || true
+          sed -n 's|^Diff in '"$PWD"'/\(.*\):[0-9]*:$|\1|p' fmt.log | sort -u > diffs.txt
+          git diff --name-only 9f336568d HEAD -- '*.rs' | sort -u > touched.txt
+          ours=$(comm -12 diffs.txt touched.txt)
+          if [ -n "$ours" ]; then echo "fmt diffs in stack files:"; echo "$ours"; exit 1; fi
+      - name: clippy
+        if: always()
+        run: cargo clippy --locked -p rk-kubelet -p rustkube-rt -p rustkube-kubelet-rt --no-deps --all-targets -- -D warnings
+      - name: shipping binary compiles
+        if: always()
+        run: cargo check --locked -p rustkube --bin rustkube
+      - name: tests
+        if: always()
+        run: |
+          set -o pipefail
+          rc=0
+          cargo nextest run --locked --no-fail-fast --status-level fail --final-status-level fail \
+            --success-output never --failure-output final \
+            -p rk-kubelet -p rustkube-kubelet-rt -E "${TEST_FILTER:-not binary(privileged_e2e)}" 2>&1 | tail -600 || rc=1
+          cargo nextest run --locked --no-fail-fast --status-level fail --final-status-level fail \
+            --success-output never --failure-output final -p rustkube-rt --lib 2>&1 | tail -300 || rc=1
+          exit $rc
