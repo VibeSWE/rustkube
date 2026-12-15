@@ -46,7 +46,10 @@ pub fn stop(
             match st {
                 Step::StopUnit(u) => systemctl(&["stop", u]),
                 Step::DisableUnit(u) => systemctl(&["disable", "--quiet", u]),
-                Step::StopProcesses { exe, .. } => stop_processes(exe, &layout.spared_cgroups()),
+                // R9-2: every installed executable, not only `exe`.
+                Step::StopProcesses { .. } => {
+                    stop_processes(&layout.all_exes(), &layout.spared_cgroups())
+                }
                 other => Err(format!("{} is not a stop step", other.target())),
             }
         })
@@ -215,7 +218,7 @@ fn run_step(layout: &Layout, st: &Step, nft: &mut dyn NftCleanup) -> Result<(), 
         Step::StopUnit(u) => systemctl(&["stop", u]),
         Step::DisableUnit(u) => systemctl(&["disable", "--quiet", u]),
         Step::DaemonReload => systemctl(&["daemon-reload"]),
-        Step::StopProcesses { exe, .. } => stop_processes(exe, &layout.spared_cgroups()),
+        Step::StopProcesses { .. } => stop_processes(&layout.all_exes(), &layout.spared_cgroups()),
         Step::DeleteHostportRules(h) => delete_hostport(h),
         Step::DeleteForwardAccept(tool) => {
             rustkube_server_single::forward_accept::remove(tool).map(|_| ())
@@ -318,8 +321,8 @@ fn wait_gone(pids: &[u32], within: Duration) -> Vec<u32> {
     }
 }
 
-fn stop_processes(exe: &Path, runtime_cgroups: &[PathBuf]) -> Result<(), String> {
-    let pids = scan::stray_pids(exe, runtime_cgroups);
+fn stop_processes(exes: &[PathBuf], runtime_cgroups: &[PathBuf]) -> Result<(), String> {
+    let pids = scan::stray_pids(exes, runtime_cgroups);
     signal_all(&pids, Signal::TERM);
     let left = wait_gone(&pids, PROCESS_GRACE);
     signal_all(&left, Signal::KILL);

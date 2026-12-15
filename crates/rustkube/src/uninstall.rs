@@ -244,6 +244,17 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
              (add --dry-run to only list what would be removed)",
         );
     }
+    // F-324 R9-2: no install-service or other uninstall runs from the
+    // first read of the host to the last change (a dry run changes
+    // nothing and takes no lock).
+    let _lock = if a.dry_run {
+        None
+    } else {
+        match crate::quiesce::lock() {
+            Ok(l) => Some(l),
+            Err(msg) => return refuse(out, err, as_json, &msg),
+        }
+    };
     let mut layout = Layout::defaults();
     if let Some(b) = a.bin {
         layout.bin = b;
@@ -402,17 +413,22 @@ fn refused_roots(h: &handles::Handles) -> impl Iterator<Item = String> + '_ {
 /// opens the fixed roots, scans, plans and acts in ONE pass through those
 /// handles (nothing is re-resolved by name after this plan). R8 (r9): the
 /// plan's destructive targets are pinned right after it is made
-/// ([`handles::Handles::pin_plan`]). R8-7: destructive execution needs
-/// every stop to have succeeded AND the second scan to show no active unit
-/// and no stray process of the binary ([`quiescent`]); otherwise nothing
-/// is removed, each stop's result is reported and the run fails. Returns
-/// the steps run (stops, then the rest) with their results, and the
-/// execution scan's warnings and refused roots (R8-10).
+/// ([`handles::Handles::pin_plan`]). R9-2: the removed roles' units are
+/// disabled, then runtime-masked ([`crate::quiesce::mask`]: no start,
+/// restart or install of them can run until this returns; the links go in
+/// before the stop and take effect after it, so the stop runs with each
+/// unit's own `ExecStop=`/`KillMode=`), then stopped; destructive execution needs every stop to have succeeded AND positive
+/// proof of inactivity ([`quiescent`]); otherwise nothing is removed, each
+/// stop's result is reported and the run fails. The units of a role that
+/// stays are never masked. The mask is removed before this returns (also
+/// on every refusal). Returns the steps run (stops, then the rest) with
+/// their results, and the execution scan's warnings and refused roots
+/// (R8-10).
 ///
 /// # Errors
-/// The roots cannot be opened, the host is not quiescent after the stops,
-/// or the new plan fails the guard (the units were stopped, nothing was
-/// removed).
+/// The units cannot be masked, the roots cannot be opened, the host is
+/// not quiescent after the stops, or the new plan fails the guard (the
+/// units were stopped, nothing was removed).
 fn stop_then_act(
     layout: &Layout,
     pl: &Plan,
@@ -421,15 +437,63 @@ fn stop_then_act(
     err: &mut dyn Write,
     quiet: bool,
 ) -> Result<Executed, String> {
-    let stops: Vec<Step> = pl.steps.iter().filter(|s| s.is_stop()).cloned().collect();
+    let query = |names: &[&str]| crate::hostroles::query_named(names);
+    stop_then_act_with(layout, pl, problems, opts, err, quiet, &query)
+}
+
+/// How [`stop_then_act_with`] reads the manager's answer for some units
+/// ([`crate::hostroles::query_named`]; tests stand in).
+type UnitQuery<'a> = &'a dyn Fn(&[&str]) -> Result<Vec<crate::hostroles::UnitState>, String>;
+
+/// [`stop_then_act`] with the manager's answer read by `query` (tests).
+fn stop_then_act_with(
+    layout: &Layout,
+    pl: &Plan,
+    problems: &[(PathBuf, String)],
+    opts: Options,
+    err: &mut dyn Write,
+    quiet: bool,
+    query: UnitQuery<'_>,
+) -> Result<Executed, String> {
+    // Disables first: systemd does not act on a masked unit's install
+    // links.
+    let (mut stops, halts): (Vec<Step>, Vec<Step>) = pl
+        .steps
+        .iter()
+        .filter(|s| s.is_stop())
+        .cloned()
+        .partition(|s| matches!(s, Step::DisableUnit(_)));
     let mut results = exec::stop(layout, &stops, err, quiet);
+    let units: Vec<String> = if scan::systemd_booted() {
+        layout.units.clone()
+    } else {
+        Vec::new()
+    };
+    // The links go in before the stop and take effect after it (see
+    // [`crate::quiesce`]): the stop runs with each unit's own settings.
+    // Every exit from here unmasks ([`crate::quiesce::RuntimeMask`]'s drop).
+    let mut mask = crate::quiesce::mask(&units)?;
+    results.extend(exec::stop(layout, &halts, err, quiet));
+    stops.extend(halts);
     let stopped = |msg: String| format!("{msg}: the units were stopped, nothing was removed");
+    mask.apply().map_err(stopped)?;
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| stopped(format!("read /proc/self/mountinfo: {e}")))?;
     let handles = handles::Handles::open(&handles::roots(layout), &mountinfo).map_err(stopped)?;
     let (sc, mut warnings) = scan::scan(layout, &handles);
     warnings.extend(refused_roots(&handles));
-    quiescent(&stops, &results, &sc)?;
+    let names: Vec<&str> = units.iter().map(String::as_str).collect();
+    let states = if names.is_empty() {
+        Ok(Vec::new())
+    } else {
+        query(&names)
+    };
+    if let Err(e) = quiescent(&stops, &results, &units, &states, &sc.stray_pids) {
+        return Err(match mask.unmask() {
+            Ok(()) => e,
+            Err(m) => format!("{e}; {m}"),
+        });
+    }
     let mut act = plan(layout, &sc, opts);
     skip_unsafe_targets(&mut act, problems);
     guard_removals(layout, &act.steps, opts.keep_data).map_err(stopped)?;
@@ -438,6 +502,9 @@ fn stop_then_act(
     results.extend(exec::execute(
         &handles, &pins, layout, &act.steps, err, quiet,
     ));
+    if let Err(m) = mask.unmask() {
+        warnings.push(m);
+    }
     let mut kept = pl.kept.clone();
     kept.extend(act.kept.into_iter().filter(|k| !pl.kept.contains(k)));
     let mut steps = stops;
@@ -455,16 +522,53 @@ fn stop_then_act(
     ))
 }
 
-/// F-324 R8-7: the quiescence gate before any destructive step: every stop
-/// (`stops`, with `results`) succeeded, and the scan after them (`sc`)
-/// shows no active RustKube unit and no stray process of the binary. A
-/// unit FILE left behind is not a live unit (it is removed later).
+/// F-324 R8-7 / R9-2: the quiescence gate before any destructive step:
+/// every stop (`stops`, with `results`) succeeded; for each of `units`
+/// (the masked units of the removed roles) the checked manager answer
+/// (`states`, [`crate::hostroles::query_named`]) proves it inactive
+/// (`ActiveState` `inactive` or `failed`, `MainPID` 0, so no transitional
+/// or maintenance state: [`crate::hostroles::UnitState::active`]) and
+/// masked (`LoadState=masked`: no start can follow); and no process of an
+/// installed executable is left (`stray`, [`Layout::all_exes`]). A query
+/// that fails, or that has no answer for a unit, proves nothing. A unit
+/// FILE left behind is not a live unit (it is removed later).
 ///
 /// # Errors
-/// Each stop's result and what is still live: nothing is removed.
-pub fn quiescent(stops: &[Step], results: &[Result<(), String>], sc: &Scan) -> Result<(), String> {
+/// Each stop's result and what is live or unproven: nothing is removed.
+pub fn quiescent(
+    stops: &[Step],
+    results: &[Result<(), String>],
+    units: &[String],
+    states: &Result<Vec<crate::hostroles::UnitState>, String>,
+    stray: &[u32],
+) -> Result<(), String> {
+    let mut unproven: Vec<String> = Vec::new();
+    match states {
+        Err(e) if !units.is_empty() => {
+            unproven.push(format!("the units' state could not be established ({e})"));
+        }
+        Err(_) => {}
+        Ok(st) => {
+            for u in units {
+                match st.iter().find(|s| &s.name == u) {
+                    None => unproven.push(format!("systemd gave no answer for {u}")),
+                    Some(s) if s.active => unproven.push(format!(
+                        "{u} is still active (ActiveState={}, SubState={}, MainPID={})",
+                        s.active_state,
+                        s.sub_state,
+                        s.main_pid.unwrap_or(0)
+                    )),
+                    Some(s) if s.load_state != "masked" => unproven.push(format!(
+                        "{u} is not masked (LoadState={}): a start could follow",
+                        s.load_state
+                    )),
+                    Some(_) => {}
+                }
+            }
+        }
+    }
     let failed = results.iter().any(Result::is_err);
-    if !failed && sc.active_units.is_empty() && sc.stray_pids.is_empty() {
+    if !failed && unproven.is_empty() && stray.is_empty() {
         return Ok(());
     }
     let mut lines: Vec<String> = stops
@@ -475,16 +579,11 @@ pub fn quiescent(stops: &[Step], results: &[Result<(), String>], sc: &Scan) -> R
             Err(e) => format!("{} {}: failed: {e}", st.action(), st.target()),
         })
         .collect();
-    if !sc.active_units.is_empty() {
+    lines.extend(unproven);
+    if !stray.is_empty() {
+        let pids: Vec<String> = stray.iter().map(u32::to_string).collect();
         lines.push(format!(
-            "still active after the stop: {}",
-            sc.active_units.join(", ")
-        ));
-    }
-    if !sc.stray_pids.is_empty() {
-        let pids: Vec<String> = sc.stray_pids.iter().map(u32::to_string).collect();
-        lines.push(format!(
-            "processes of the binary still running: {}",
+            "processes of an installed executable still running: {}",
             pids.join(",")
         ));
     }
@@ -583,7 +682,9 @@ pub fn resolve_roles(
         }
     }
     if dual {
-        return fixed_layout(layout, &roles, read, probe, warnings);
+        fixed_layout(layout, &roles, read, probe, warnings)?;
+        layout.exes = unit_exes(layout, &roles, read);
+        return Ok(());
     }
     // The server: its unit's config, else (no unit) the default config file.
     let server_cmd = match &roles.server {
@@ -644,7 +745,52 @@ pub fn resolve_roles(
             theirs.display()
         ));
     }
+    layout.exes = unit_exes(layout, &roles, read);
     Ok(())
+}
+
+/// F-324 R9-2: the program each present unit of `layout.units` runs (its
+/// last `ExecStart=`'s first word, without systemd's `@-:+!` prefixes;
+/// absolute paths only): with the binary and its aliases, the executables
+/// whose processes block removal ([`Layout::all_exes`]).
+fn unit_exes(
+    layout: &Layout,
+    roles: &crate::hostroles::Roles,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for u in roles
+        .units
+        .iter()
+        .filter(|u| u.present() && layout.units.contains(&u.name))
+    {
+        let settings = match u.name.as_str() {
+            crate::service::SERVER_UNIT => roles.server.clone(),
+            crate::service::AGENT_UNIT => roles.agent.clone(),
+            _ => u.fragment.as_ref().and_then(|f| {
+                let texts: std::io::Result<Vec<String>> = core::iter::once(f)
+                    .chain(&u.dropins)
+                    .map(|p| read(p.as_path()))
+                    .collect();
+                texts.ok().map(|t| crate::hostroles::unit_settings(&t))
+            }),
+        };
+        let program = settings
+            .and_then(|s| s.exec_start)
+            .and_then(|e| {
+                e.split_whitespace()
+                    .next()
+                    .map(|w| w.trim_start_matches(['@', '-', ':', '+', '!']).to_owned())
+            })
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        if let Some(p) = program {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
 }
 
 /// F-324 R6-1: whether each role `(server, agent)` shows any sign of being
