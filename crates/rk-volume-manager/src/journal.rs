@@ -88,6 +88,17 @@ pub struct VolData {
     /// continuity; absent in older `rkFormat = 1` records and never invented.
     #[serde(rename = "rkPvUID", default, skip_serializing_if = "String::is_empty")]
     pub pv_uid: String,
+    /// Provisional backing PV UID persisted on a legacy named stage-only global
+    /// journal while an active recovery hold defers promotion to [`Self::pv_uid`].
+    /// Never promotes unnamed/foreign records and never authorizes ambiguous
+    /// non-holder publishing; cleared once established in [`Self::pv_uid`] or on
+    /// conflicted teardown.
+    #[serde(
+        rename = "rkPendingPvUID",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub pending_pv_uid: String,
     /// RustKube progress marker.
     #[serde(rename = "rkState", default)]
     pub state: JournalState,
@@ -328,6 +339,7 @@ impl VolData {
             d.state != JournalState::Complete || d.ownership_owed || !d.ever_completed;
         if can_promote_uid(&d, want) {
             d.pv_uid.clone_from(&want.pv_uid);
+            d.pending_pv_uid.clear();
             changed = true;
         }
         d.state = JournalState::Complete;
@@ -377,6 +389,7 @@ impl VolData {
         let mut next = d.clone();
         if can_promote_uid(&next, want) {
             next.pv_uid.clone_from(&want.pv_uid);
+            next.pending_pv_uid.clear();
         }
         next.state = JournalState::Complete;
         next.stage_mounted = mounted;
@@ -395,6 +408,16 @@ impl VolData {
     /// # Errors
     /// I/O failures, an absent journal, or one naming another volume.
     pub fn set_unstaging(dir: &Path, want: &Self, root: &Path, dirs: &DurableDirs) -> Result<()> {
+        Self::set_unstaging_with(dir, want, false, root, dirs)
+    }
+
+    pub(crate) fn set_unstaging_with(
+        dir: &Path,
+        want: &Self,
+        clear_pending_on_conflict: bool,
+        root: &Path,
+        dirs: &DurableDirs,
+    ) -> Result<()> {
         let Some(mut d) = Self::load(dir)? else {
             return Err(absent_record(dir));
         };
@@ -402,6 +425,13 @@ impl VolData {
         let mut changed = d.state != JournalState::TearingDown;
         if can_promote_uid(&d, want) {
             d.pv_uid.clone_from(&want.pv_uid);
+            d.pending_pv_uid.clear();
+            changed = true;
+        } else if clear_pending_on_conflict
+            && want.pv_uid.is_empty()
+            && !d.pending_pv_uid.is_empty()
+        {
+            d.pending_pv_uid.clear();
             changed = true;
         }
         // Preserve negative mount evidence across retries and restart.
@@ -447,10 +477,44 @@ impl VolData {
         }
         if can_promote_uid(&d, want) {
             d.pv_uid.clone_from(&want.pv_uid);
+            d.pending_pv_uid.clear();
             d.store_durable(dir, root, dirs)?;
         } else if sync {
             dirs.sync_chain(dir, root)?;
         }
+        Ok(true)
+    }
+
+    /// Durably records a provisional `rkPendingPvUID` on an existing current-format
+    /// named legacy global journal while an active recovery hold defers promotion to
+    /// `rkPvUID`. Preserves all other fields and refuses foreign, corrupt, unnamed,
+    /// contradictory, or conflicting-UID records unchanged.
+    ///
+    /// Returns `Ok(false)` when absent or ineligible (unnamed/empty UID), `Ok(true)`
+    /// when a matching established or pending UID is now durable on disk.
+    ///
+    /// # Errors
+    /// I/O or sync failures, foreign/corrupt records, or identity/UID conflicts.
+    pub fn record_pending_pv_uid(
+        dir: &Path,
+        want: &Self,
+        root: &Path,
+        dirs: &DurableDirs,
+    ) -> Result<bool> {
+        let Some(mut d) = Self::load(dir)? else {
+            return Ok(false);
+        };
+        crate::fsops::check_record_identity(dir, &d, want)?;
+        if d.pv_name.is_empty() || d.pv_name != want.pv_name || want.pv_uid.is_empty() {
+            return Ok(false);
+        }
+        if !d.pv_uid.is_empty() {
+            dirs.sync_chain(dir, root)?;
+            return Ok(true);
+        }
+        let changed = d.pending_pv_uid != want.pv_uid;
+        d.pending_pv_uid.clone_from(&want.pv_uid);
+        d.commit(changed, dir, root, dirs)?;
         Ok(true)
     }
 }
@@ -463,6 +527,7 @@ pub(crate) fn can_promote_uid(have: &VolData, want: &VolData) -> bool {
         && !want.pv_uid.is_empty()
         && !have.pv_name.is_empty()
         && have.pv_name == want.pv_name
+        && (have.pending_pv_uid.is_empty() || have.pending_pv_uid == want.pv_uid)
 }
 
 /// A record with another format than [`RECORD_FORMAT`] (rc17 audit2 r10

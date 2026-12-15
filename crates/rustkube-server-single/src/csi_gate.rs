@@ -700,9 +700,14 @@ fn used_volume_names(pod: &v1::Pod) -> BTreeSet<&str> {
 /// ([`Gate::reserve`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Reservation {
-    /// Known PV UID (from a registered entry or durable `rkPvUID` journal
-    /// record; empty when absent in an older journal — never invented).
+    /// Known PV UID (from a registered entry, durable `rkPvUID`, or provisional
+    /// `rkPendingPvUID`; empty when absent in an older journal — never invented).
     uid: String,
+    /// Whether [`Self::uid`] is established (from a durable `rkPvUID` journal or
+    /// an accepted registration) rather than only provisional `rkPendingPvUID`.
+    /// Pending UIDs still reject mismatched UIDs and detect conflicts, but do
+    /// not authorize non-holder publishing while recovery is incomplete.
+    uid_established: bool,
     conflict: bool,
     /// The journaled PV, verified against the API (`None`: unknown: no
     /// recorded PV name, several, or the PV no longer names this volume).
@@ -752,6 +757,9 @@ impl Reservation {
         }
         if !entry.pv_uid.is_empty() {
             self.uid.clone_from(&entry.pv_uid);
+            if !self.has_unknown_holder() {
+                self.uid_established = true;
+            }
         }
     }
 
@@ -856,6 +864,7 @@ impl Gate {
                     }
                     matched_res = true;
                     if r.uid.is_empty()
+                        || !r.uid_established
                         || r.uid == w.pv_uid
                         || !r.holders.is_empty()
                         || r.has_unknown_holder()
@@ -901,13 +910,23 @@ impl Gate {
                     unnamed_holders = v.pods.iter().map(|p| p.as_str().to_owned()).collect();
                 }
             }
+            let all_uids: BTreeSet<String> = v
+                .pv_uids
+                .iter()
+                .chain(v.pending_pv_uids.iter())
+                .cloned()
+                .collect();
+            let conflict = v.pv_names.len() > 1
+                || all_uids.len() > 1
+                || (v.unnamed && !v.pending_pv_uids.is_empty());
             let mut r = Reservation {
-                uid: if v.pv_uids.len() == 1 {
-                    v.pv_uids.first().cloned().unwrap_or_default()
+                uid: if all_uids.len() == 1 {
+                    all_uids.first().cloned().unwrap_or_default()
                 } else {
                     String::new()
                 },
-                conflict: v.pv_names.len() > 1 || v.pv_uids.len() > 1,
+                uid_established: !conflict && v.pv_uids.len() == 1 && all_uids.len() == 1,
+                conflict,
                 pv_name: None,
                 candidate: v.pv_names.first().cloned(),
                 holders: v.pods.iter().map(|p| p.as_str().to_owned()).collect(),
@@ -925,14 +944,17 @@ impl Gate {
                 if r.uid.is_empty() {
                     r.uid = old.uid;
                 }
+                r.uid_established |= old.uid_established;
                 let prior = old.pv_name.as_ref().or(old.candidate.as_ref());
                 let current = r.pv_name.as_ref().or(r.candidate.as_ref());
                 r.conflict |= old.conflict || prior.zip(current).is_some_and(|(a, b)| a != b);
+                if r.conflict {
+                    r.uid_established = false;
+                }
                 if current.is_none() || old.pv_name.is_some() {
                     if old.pv_name.is_some() && !old_had_uid && !r.uid.is_empty() {
-                        // Newly learned durable UID requires re-verification
-                        // against the API rather than keeping a weaker name-only
-                        // verification.
+                        // Newly learned UID requires re-verification against the
+                        // API rather than keeping a weaker name-only verification.
                         r.pv_name = None;
                         r.candidate = old.pv_name;
                     } else {
@@ -1115,7 +1137,8 @@ impl Gate {
                         // can also re-register.
                         (!r.has_unknown_holder()
                             && r.pv_name.as_ref() == Some(&v.pv_name)
-                            && !r.uid.is_empty())
+                            && !r.uid.is_empty()
+                            && r.uid_established)
                             || (r.holders.contains(pod)
                                 && r.known_name() == Some(v.pv_name.as_str()))
                     }))
@@ -1238,6 +1261,7 @@ impl Gate {
                     .entry(key)
                     .or_insert_with(|| Reservation {
                         uid: String::new(),
+                        uid_established: false,
                         conflict: false,
                         pv_name: None,
                         candidate: None,

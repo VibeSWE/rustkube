@@ -132,6 +132,9 @@ pub struct RecoveredVolume {
     pub pv_names: BTreeSet<String>,
     /// PV UIDs (`rkPvUID`) recorded by its journals (when present on disk).
     pub pv_uids: BTreeSet<String>,
+    /// Provisional PV UIDs (`rkPendingPvUID`) recorded on a legacy global stage
+    /// while an active hold deferred promotion to `rkPvUID`.
+    pub pending_pv_uids: BTreeSet<String>,
     /// Some journal recorded no PV name (written before it was recorded):
     /// the PV behind it is not known from disk.
     pub unnamed: bool,
@@ -211,7 +214,8 @@ struct Ctx<'a> {
 }
 
 fn conflicting_pod_record(j: &VolData, pod: &PodUid, name: &str, ephemeral: bool) -> bool {
-    (!j.pod_uid.is_empty() && j.pod_uid != pod.as_str())
+    !j.pending_pv_uid.is_empty()
+        || (!j.pod_uid.is_empty() && j.pod_uid != pod.as_str())
         || (!j.spec_vol_id.is_empty() && j.spec_vol_id != name)
         || (!ephemeral
             && !j.volume_lifecycle_mode.is_empty()
@@ -261,6 +265,18 @@ impl Ctx<'_> {
         }
         if !j.pv_uid.is_empty() {
             v.pv_uids.insert(j.pv_uid.clone());
+        }
+        if !j.pending_pv_uid.is_empty() {
+            if !is_stage
+                || j.pv_name.is_empty()
+                || (!j.pv_uid.is_empty() && j.pv_uid != j.pending_pv_uid)
+            {
+                self.conflicting_volumes
+                    .insert((j.driver_name.clone(), j.volume_handle.clone()));
+            }
+            if j.pv_uid.is_empty() || j.pv_uid != j.pending_pv_uid {
+                v.pending_pv_uids.insert(j.pending_pv_uid.clone());
+            }
         }
         v.pods.extend(pods);
     }
@@ -363,6 +379,9 @@ impl Ctx<'_> {
                 let proven = j.mount_required() || mounted;
                 let pv = j.pv_name.clone();
                 let pv_uid = j.pv_uid.clone();
+                let pending_pv_uid = j.pending_pv_uid.clone();
+                let malformed_pending = !pending_pv_uid.is_empty()
+                    && (pv.is_empty() || (!pv_uid.is_empty() && pv_uid != pending_pv_uid));
                 let mut global = global_state(j.state, mounted);
                 if j.state == JournalState::Pending
                     && j.mount_required()
@@ -416,8 +435,28 @@ impl Ctx<'_> {
                 v.stage_dispatched = true;
                 v.mount_proven = proven;
                 v.stage_pv = pv;
-                v.stage_pv_uid_durable = !pv_uid.is_empty();
-                v.stage_pv_uid = pv_uid;
+                if malformed_pending {
+                    self.conflicting_volumes.insert((
+                        v.csi
+                            .as_ref()
+                            .map_or_else(String::new, |c| c.driver.clone()),
+                        v.csi
+                            .as_ref()
+                            .map_or_else(String::new, |c| c.volume_handle.clone()),
+                    ));
+                    v.stage_uid_conflict = true;
+                    v.stage_pv_uid_durable = !pv_uid.is_empty();
+                    v.stage_pv_uid = pv_uid;
+                } else if !pv_uid.is_empty() {
+                    v.stage_pv_uid_durable = true;
+                    v.stage_pv_uid = pv_uid;
+                } else if !pending_pv_uid.is_empty() {
+                    v.stage_pv_uid_durable = false;
+                    v.stage_pv_uid = pending_pv_uid;
+                } else {
+                    v.stage_pv_uid_durable = false;
+                    v.stage_pv_uid = String::new();
+                }
                 v.foreign_root = foreign_root;
                 if global == GlobalMountState::Staged || root.is_some() {
                     // A `Staged` stage is a live mount point of its recorded
@@ -827,9 +866,14 @@ impl Ctx<'_> {
             {
                 continue;
             }
+            let all_uids: BTreeSet<&String> = rec
+                .pv_uids
+                .iter()
+                .chain(rec.pending_pv_uids.iter())
+                .collect();
             let conflicting = rec.unnamed
                 || rec.pv_names.len() > 1
-                || rec.pv_uids.len() > 1
+                || all_uids.len() > 1
                 || self
                     .conflicting_volumes
                     .contains(&(driver.clone(), handle.clone()));

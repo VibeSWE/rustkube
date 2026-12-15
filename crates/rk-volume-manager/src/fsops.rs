@@ -120,12 +120,24 @@ pub(crate) fn prepare_stage(
                     } else {
                         existing.pv_uid.clone()
                     },
+                    pending_pv_uid: if promote_uid {
+                        String::new()
+                    } else {
+                        existing.pending_pv_uid.clone()
+                    },
                     ..existing
                 })
             } else {
                 let mut j = journal.clone();
-                if j.pv_uid.is_empty() {
+                if existing.pv_name.is_empty() {
+                    j.pv_name.clear();
+                    j.pv_uid.clear();
+                    j.pending_pv_uid.clear();
+                } else if j.pv_uid.is_empty() {
                     j.pv_uid.clone_from(&existing.pv_uid);
+                    j.pending_pv_uid.clone_from(&existing.pending_pv_uid);
+                } else {
+                    j.pending_pv_uid.clear();
                 }
                 j.ever_completed |= existing.completed_once();
                 j.stage_mount_required |= existing.mount_required();
@@ -159,11 +171,18 @@ pub(crate) fn check_record_identity(dir: &Path, have: &VolData, want: &VolData) 
         || have.volume_handle != want.volume_handle
         || differs(&have.pv_name, &want.pv_name)
         || differs(&have.pv_uid, &want.pv_uid)
+        || differs(&have.pv_uid, &have.pending_pv_uid)
+        || (have.pv_name.is_empty() && !have.pending_pv_uid.is_empty())
+        || differs(&have.pending_pv_uid, &want.pv_uid)
+        || differs(&have.pv_uid, &want.pending_pv_uid)
+        || differs(&have.pending_pv_uid, &want.pending_pv_uid)
         || differs(&have.pod_uid, &want.pod_uid)
         || differs(&have.spec_vol_id, &want.spec_vol_id)
         || differs(&have.volume_lifecycle_mode, &want.volume_lifecycle_mode)
         || (want.volume_lifecycle_mode == "Ephemeral"
-            && (!have.pv_name.is_empty() || !have.pv_uid.is_empty()))
+            && (!have.pv_name.is_empty()
+                || !have.pv_uid.is_empty()
+                || !have.pending_pv_uid.is_empty()))
     {
         return Err(identity_conflict(dir, have, want));
     }

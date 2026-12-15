@@ -52,13 +52,13 @@ pub struct DesiredStateOfWorld {
 }
 
 impl DesiredStateOfWorld {
-    /// Adds or replaces `pod`; returns every volume key whose desired state
-    /// changed (old and new).
+    /// Validates `pod` without mutating the DSW and returns its ordered volume
+    /// keys on success.
     ///
     /// # Errors
-    /// [`ErrorKind::InvalidSpec`] for duplicate / invalid volume names or CSI
-    /// driver names (the DSW is left unchanged).
-    pub fn add_pod(&mut self, pod: &PodVolumes) -> Result<Vec<UniqueVolumeName>> {
+    /// [`ErrorKind::InvalidSpec`] on invalid or colliding names, handles, or
+    /// driver names.
+    pub fn validate_pod(&self, pod: &PodVolumes) -> Result<Vec<UniqueVolumeName>> {
         let mut names = BTreeSet::new();
         let mut dirs = BTreeSet::new();
         let mut keys = Vec::with_capacity(pod.volumes.len());
@@ -104,6 +104,17 @@ impl DesiredStateOfWorld {
                 ),
             ));
         }
+        Ok(keys)
+    }
+
+    /// Adds or replaces `pod`'s desired volumes. Returns the affected volume
+    /// keys (added, updated, or removed from this pod).
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidSpec`] on invalid or colliding names, handles, or
+    /// driver names (the DSW is left unchanged).
+    pub fn add_pod(&mut self, pod: &PodVolumes) -> Result<Vec<UniqueVolumeName>> {
+        let keys = self.validate_pod(pod)?;
         let mut touched = self.remove_pod(&pod.uid);
         for (v, key) in pod.volumes.iter().zip(&keys) {
             let entry = self
