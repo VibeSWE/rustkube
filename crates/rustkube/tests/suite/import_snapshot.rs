@@ -1306,6 +1306,11 @@ fn f320_typed_int_or_string_crd_and_its_objects_import() {
             Some(json!({"phase": "Ready", "restoreSize": size})),
         )
     };
+    let as_bool = snap(
+        "as-bool",
+        "b0000000-0000-4000-8000-000000000323",
+        json!(true),
+    );
     let p = plan::plan(&source(vec![
         skv(
             b"/registry/apiextensions.k8s.io/customresourcedefinitions/volumesnapshots.snapshot.storage.k8s.io",
@@ -1325,7 +1330,7 @@ fn f320_typed_int_or_string_crd_and_its_objects_import() {
         skv(
             b"/registry/snapshot.storage.k8s.io/volumesnapshots/default/as-bool",
             5,
-            snap("as-bool", "b0000000-0000-4000-8000-000000000323", json!(true)),
+            as_bool.clone(),
         ),
     ]));
     // A boolean is neither: the server's schema refuses it on a write, but
@@ -1363,6 +1368,9 @@ fn f320_typed_int_or_string_crd_and_its_objects_import() {
     ] {
         let key = format!("/registry/crds/{group}/volumesnapshots/default/{name}");
         let (bytes, _) = plan_value(&p, key.as_bytes()).unwrap_or_else(|| panic!("{key}"));
+        if name == "as-bool" {
+            assert_eq!(bytes, as_bool, "reporting must not rewrite the value");
+        }
         let obj: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(obj["status"]["restoreSize"], size, "{name}");
     }
