@@ -80,6 +80,15 @@ fn ready(h: &Harness) -> Option<String> {
     cond(h, "Ready")
 }
 
+/// Latest committed `Ready` condition from the fake API's write log — never
+/// goes through `RkClient` and never consumes injected faults.
+fn committed_ready(h: &Harness) -> Option<String> {
+    h.api
+        .history::<v1::Pod>("default", "web")
+        .last()
+        .and_then(|p| condition(p, "Ready"))
+}
+
 async fn wait_ready(h: &Harness, want: &str, what: &str) {
     wait_until(what, Duration::from_secs(15), || {
         ready(h).as_deref() == Some(want)
@@ -160,6 +169,13 @@ async fn a_committed_write_whose_response_was_lost_is_reconciled() {
     healthy.store(false, Ordering::SeqCst);
     wait_ready(&h, "False", "acknowledged Ready=False").await;
 
+    let get_faults_before = h.api.faults_taken(FakeVerb::Get, "pods");
+    let get_calls_before = h
+        .api
+        .calls()
+        .iter()
+        .filter(|c| c.verb == FakeVerb::Get && c.resource == "pods" && c.name == "web")
+        .count();
     h.api
         .lose_next_response(FakeVerb::UpdateStatus, "pods", boom());
     // Armed with the lost response itself: the next retries fail on their
@@ -169,14 +185,43 @@ async fn a_committed_write_whose_response_was_lost_is_reconciled() {
             .fault_after_lost_response(FakeVerb::Get, "pods", boom());
     }
     healthy.store(true, Ordering::SeqCst);
-    wait_ready(&h, "True", "recovery committed (response lost)").await;
+    wait_until(
+        "recovery committed (response lost)",
+        Duration::from_secs(15),
+        || committed_ready(&h).as_deref() == Some("True"),
+    )
+    .await;
+    // Confirm a real publisher retry GET failed before reversing the probe
+    // (the test's own snapshot reads committed history and consumes no fault).
+    wait_until(
+        "publisher retry GET failed before reversal",
+        Duration::from_secs(5),
+        || h.api.faults_taken(FakeVerb::Get, "pods") > get_faults_before,
+    )
+    .await;
+    assert!(
+        h.api
+            .calls()
+            .iter()
+            .filter(|c| c.verb == FakeVerb::Get && c.resource == "pods" && c.name == "web")
+            .count()
+            > get_calls_before,
+        "publisher never issued a retry GET before reversal"
+    );
+    assert_eq!(committed_ready(&h).as_deref(), Some("True"));
+
     healthy.store(false, Ordering::SeqCst);
     wait_until(
         "Ready=False after a lost response",
         Duration::from_secs(15),
-        || ready(&h).as_deref() == Some("False"),
+        || committed_ready(&h).as_deref() == Some("False"),
     )
     .await;
+    assert_eq!(
+        h.api.faults_taken(FakeVerb::Get, "pods"),
+        get_faults_before + 3,
+        "all three publisher retry GET faults should have been taken"
+    );
     hold_ready(&h, "False", Duration::from_secs(5), "Ready flipped back").await;
     assert!(h.ops_matching("stop app#0").is_empty(), "still in preStop");
     wait_removed(&h).await;

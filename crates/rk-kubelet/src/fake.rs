@@ -225,6 +225,8 @@ struct ApiState {
     /// Faults armed the moment a lost response fires
     /// ([`FakeApiServer::fault_after_lost_response`]).
     after_lost: Vec<(FakeVerb, String, ClientError)>,
+    /// Injected faults consumed by `RkClient` calls (`(verb, resource)`).
+    faults_taken: Vec<(FakeVerb, String)>,
     calls: Vec<FakeCall>,
     watch_epoch: u64,
     open_watches: usize,
@@ -329,7 +331,9 @@ impl ApiState {
             .faults
             .iter()
             .position(|(v, r, _)| *v == verb && (r.is_empty() || r == resource))?;
-        self.faults.remove(i).map(|(_, _, e)| e)
+        let (_, _, err) = self.faults.remove(i)?;
+        self.faults_taken.push((verb, resource.to_owned()));
+        Some(err)
     }
 
     fn record(&mut self, verb: FakeVerb, resource: &str, namespace: &str, name: &str) {
@@ -712,6 +716,18 @@ impl FakeApiServer {
         lock(&self.inner.state)
             .after_lost
             .push((verb, resource.to_owned(), error));
+    }
+
+    /// Number of injected faults consumed by `RkClient` calls matching
+    /// `(verb, resource)` (test-side snapshots such as [`Self::history`] never
+    /// consume faults).
+    #[must_use]
+    pub fn faults_taken(&self, verb: FakeVerb, resource: &str) -> usize {
+        lock(&self.inner.state)
+            .faults_taken
+            .iter()
+            .filter(|(v, r)| *v == verb && r == resource)
+            .count()
     }
 
     /// Delays every `GET` of `resource` by `d` (tokio time; the call is

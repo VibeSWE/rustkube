@@ -308,6 +308,74 @@ async fn a_terminating_pod_that_fails_readiness_stops_serving() {
     stop(handle).await;
 }
 
+/// Terminating readiness recovery through the shipped server: a terminating
+/// pod whose readiness fails (`serving=false, terminating=true`) and then
+/// recovers while `preStop` still runs returns to `Ready=True` and
+/// `EndpointSlice` `ready=false, serving=true, terminating=true` before the
+/// container stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_terminating_pod_that_recovers_readiness_resumes_serving() {
+    let (_dir, handle, remote, ctx) = boot().await;
+    let healthy = Arc::new(AtomicBool::new(true));
+    script(&handle, "app", &healthy);
+    remote
+        .create_typed(&ctx, &service(), &CreateOptions::default())
+        .await
+        .unwrap();
+    remote
+        .create_typed(&ctx, &pod(), &CreateOptions::default())
+        .await
+        .unwrap();
+    wait_for_pod_running(&remote, &ctx, NS, POD, Duration::from_secs(30)).await;
+    eventually("endpoint ready", Duration::from_secs(30), || async {
+        (endpoint(&remote, &ctx).await? == conds(true, true, false)).then_some(())
+    })
+    .await;
+
+    delete_pod(&remote, &ctx).await;
+    let deleted = Instant::now();
+    eventually(
+        "endpoint serving + terminating",
+        Duration::from_secs(30),
+        || async { (endpoint(&remote, &ctx).await? == conds(false, true, true)).then_some(()) },
+    )
+    .await;
+
+    // Fail readiness mid-preStop: pod becomes Ready=False, endpoint serving=false.
+    healthy.store(false, Ordering::SeqCst);
+    let bound = Duration::from_secs(u64::from((PERIOD * FAILURES).unsigned_abs()) + 12);
+    eventually("pod unready during preStop", bound, || async {
+        let p = get_pod(&remote, &ctx).await?;
+        (!pod_is_ready(&p)).then_some(())
+    })
+    .await;
+    eventually("endpoint not serving", bound, || async {
+        (endpoint(&remote, &ctx).await? == conds(false, false, true)).then_some(())
+    })
+    .await;
+
+    // Recover readiness while preStop still runs: endpoint returns to
+    // ready=false, serving=true, terminating=true.
+    healthy.store(true, Ordering::SeqCst);
+    eventually("pod ready again during preStop", bound, || async {
+        let p = get_pod(&remote, &ctx).await?;
+        (pod_is_ready(&p) && p.status.container_statuses[0].ready).then_some(())
+    })
+    .await;
+    eventually(
+        "endpoint resumes serving while terminating",
+        bound,
+        || async { (endpoint(&remote, &ctx).await? == conds(false, true, true)).then_some(()) },
+    )
+    .await;
+    let p = get_pod(&remote, &ctx).await.expect("pod still terminating");
+    assert_eq!(p.status.phase, "Running");
+    assert!(p.status.container_statuses[0].state.running.is_some());
+    assert!(deleted.elapsed() < PRE_STOP);
+    wait_removed(&remote, &ctx).await;
+    stop(handle).await;
+}
+
 /// Audit F334-2: stopping liveness / startup on deletion never promotes a
 /// container whose startup probe has not passed. Its readiness stays gated
 /// (upstream `worker.go:335-345` checks the reported `Started`) even with a
