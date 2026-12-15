@@ -185,8 +185,55 @@ fn history(with_rejects: bool) -> Vec<Ev> {
                 None,
             ),
         ));
+        // F-320 audit2 R7-3 ruling: only the envelope rejects a custom
+        // resource (undecodable JSON, a wrong kind, a name that does not
+        // match its key, no uid); `bad` above only fails a value check.
         h.push(put(
             18,
+            "/registry/example.com/widgets/demo/bad-json",
+            b"{not json".to_vec(),
+        ));
+        h.push(put(
+            19,
+            "/registry/example.com/widgets/demo/bad-kind",
+            cr(
+                "example.com/v1",
+                "Gadget",
+                Some("demo"),
+                "bad-kind",
+                "b0000000-0000-4000-8000-000000000019",
+                json!({"size": 1}),
+                None,
+            ),
+        ));
+        h.push(put(
+            20,
+            "/registry/example.com/widgets/demo/bad-name",
+            cr(
+                "example.com/v1",
+                "Widget",
+                Some("demo"),
+                "other",
+                "b0000000-0000-4000-8000-000000000020",
+                json!({"size": 1}),
+                None,
+            ),
+        ));
+        h.push(put(
+            21,
+            "/registry/example.com/widgets/demo/bad-uid",
+            cr(
+                "example.com/v1",
+                "Widget",
+                Some("demo"),
+                "bad-uid",
+                "",
+                json!({"size": 1}),
+                None,
+            ),
+        ));
+        h.push(put(
+            22,
             "/registry/unknown.io/things/demo/x",
             b"{}".to_vec(),
         ));
@@ -877,25 +924,68 @@ fn rejects_fail_closed_and_are_listed() {
         .iter()
         .map(|i| i["key"].as_str().unwrap())
         .collect();
+    // F-320 audit2 R7-3 (ruling, deliberate change): a value-check failure
+    // (`bad`: `size: "big"` against `type: integer`) no longer rejects; only
+    // the envelope does.
     assert_eq!(
         rejects,
         [
-            "/registry/example.com/widgets/demo/bad",
+            "/registry/example.com/widgets/demo/bad-json",
+            "/registry/example.com/widgets/demo/bad-kind",
+            "/registry/example.com/widgets/demo/bad-name",
+            "/registry/example.com/widgets/demo/bad-uid",
             "/registry/unknown.io/things/demo/x"
         ]
     );
-    assert!(
-        v["rejects"][0]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("schema"),
-        "{v}"
-    );
+    let reasons: Vec<&str> = v["rejects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["reason"].as_str().unwrap())
+        .collect();
+    for (reason, want) in reasons.iter().zip([
+        "stored as JSON",
+        "kind `Gadget` is not `Widget`",
+        "does not match its key",
+        "missing metadata.uid",
+    ]) {
+        assert!(reason.contains(want), "{reason} lacks {want}: {v}");
+    }
     assert!(!dd.exists());
 
-    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd), "--skip-rejects"]);
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd), "--skip-rejects"]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!(v["custom_resources"], 3);
+    assert_eq!(v["custom_resources"], 4);
+    assert_eq!(v["rejected"], 5, "{v}");
+    // `bad` is imported byte for byte and listed, without its value.
+    assert_eq!(v["value_findings_total"], 1, "{v}");
+    assert_eq!(
+        v["value_findings"],
+        json!([{"resource": "widgets.example.com", "namespace": "demo", "name": "bad",
+            "field": "spec.size", "reason": "FieldValueTypeInvalid"}]),
+        "{v}"
+    );
+    assert!(
+        err.contains("1 value check finding(s)")
+            && err.contains("widgets.example.com demo/bad spec.size: FieldValueTypeInvalid")
+            && !err.contains("big"),
+        "{err}"
+    );
+    let store = open_imported(&dd);
+    let (_, m) = entries(&store);
+    store.shutdown();
+    let (_, src) = history(true)
+        .into_iter()
+        .filter(|e| e.key == "/registry/example.com/widgets/demo/bad")
+        .find_map(|e| match e.op {
+            Op::Put(v) => Some((e.rev, v)),
+            Op::Del => None,
+        })
+        .unwrap();
+    let got = m
+        .get("/registry/crds/example.com/widgets/demo/bad")
+        .unwrap();
+    assert_eq!(&got.value[..], &src[..]);
 }
 
 #[test]
@@ -1238,16 +1328,36 @@ fn f320_typed_int_or_string_crd_and_its_objects_import() {
             snap("as-bool", "b0000000-0000-4000-8000-000000000323", json!(true)),
         ),
     ]));
-    // A boolean is neither: the import validates with the server's schema.
-    let rejected: Vec<&str> = p.report.rejects.iter().map(|r| r.key.as_str()).collect();
-    assert_eq!(
-        rejected,
-        ["/registry/snapshot.storage.k8s.io/volumesnapshots/default/as-bool"]
+    // A boolean is neither: the server's schema refuses it on a write, but
+    // the import copies it unchanged and lists it (F-320 audit2 R7-3 ruling,
+    // deliberate change: upstream keeps serving such a stored object).
+    assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
+    assert_eq!((p.report.crds.len(), p.report.custom_resources), (1, 3));
+    let f = &p.report.value_findings;
+    let at = |v: &plan::ValueFinding| {
+        (
+            v.resource.clone(),
+            v.namespace.clone(),
+            v.name.clone(),
+            v.field.clone(),
+        )
+    };
+    let want = (
+        "volumesnapshots.snapshot.storage.k8s.io".to_owned(),
+        "default".to_owned(),
+        "as-bool".to_owned(),
+        "status.restoreSize".to_owned(),
     );
-    assert_eq!((p.report.crds.len(), p.report.custom_resources), (1, 2));
+    assert!(
+        f.total >= 1
+            && f.total == u64::try_from(f.items.len()).unwrap()
+            && f.items.iter().all(|v| at(v) == want),
+        "{f:?}"
+    );
     for (name, size) in [
         ("as-int", json!(1_073_741_824_i64)),
         ("as-string", json!("10Gi")),
+        ("as-bool", json!(true)),
     ] {
         let key = format!("/registry/crds/{group}/volumesnapshots/default/{name}");
         let (bytes, _) = plan_value(&p, key.as_bytes()).unwrap_or_else(|| panic!("{key}"));

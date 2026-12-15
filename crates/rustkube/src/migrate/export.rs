@@ -35,7 +35,8 @@ use super::export_manifest::{
 };
 use super::export_secrets::SecretPipeline;
 use super::plan::{
-    HEALTH_PROBE_KEY, Item, builtin_def, check_meta, decode_builtin, decode_typed, split_rest,
+    HEALTH_PROBE_KEY, Item, ValueFindings, builtin_def, check_meta, decode_builtin, decode_typed,
+    split_rest,
 };
 use super::source::SourceKv;
 use super::{Error, ErrorKind, bolt};
@@ -194,6 +195,9 @@ pub struct ExportReport {
     pub skipped: Vec<Item>,
     /// Rejected keys (fail closed).
     pub rejects: Vec<Item>,
+    /// Custom resources exported unchanged that fail current value checks
+    /// (report-only).
+    pub value_findings: ValueFindings,
 }
 
 /// The planned etcd keyspace ready to encode.
@@ -587,15 +591,12 @@ impl ExportPlanner<'_> {
                 .schema
                 .decode_and_prune(&kv.value, rk_schema::FieldValidation::Ignore)
                 .map_err(|e| format!("fails `{ver}` schema decode: {e}"))?;
+            // Report-only (F-320 audit2 R7-3): the bytes are exported unchanged.
+            let resource = format!("{}.{}", crd.spec_plural, crd.group);
             let errs = version.schema.validate(&doc.doc);
-            if !errs.is_empty() {
-                let detail: Vec<String> = errs.iter().map(ToString::to_string).collect();
-                return Err(format!(
-                    "fails `{}/{ver}` schema validation: {}",
-                    crd.name,
-                    detail.join("; ")
-                ));
-            }
+            self.report
+                .value_findings
+                .note(&resource, (ns, name), &errs);
             let Some(value) = self.encode(
                 key,
                 (&crd.group, &crd.spec_plural),

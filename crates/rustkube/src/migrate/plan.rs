@@ -5,7 +5,10 @@
 //!   server's own storage codec, defaulted, validated (`rk_crd::validation`) and
 //!   compiled (`rk_crd::compile`) before any custom resource is looked at; a custom
 //!   resource is only accepted for a CRD that compiled, under one of its declared
-//!   versions, and when it validates against that version's structural schema.
+//!   versions, with its kind, name, namespace and `uid` matching its key, and
+//!   when it decodes against that version's structural schema. Value checks
+//!   (type, enum, format, range) are report-only ([`ValueFinding`]): upstream
+//!   keeps serving such a stored object, so its bytes move unchanged.
 //! * **Built-ins** are decoded with the served kind's own `ApiKind` storage codec
 //!   (protobuf envelopes pass through byte-for-byte; JSON-stored objects —
 //!   `--storage-media-type=application/json` or a bundle — are transcoded to the
@@ -113,6 +116,63 @@ pub struct Item {
     pub mandatory: bool,
 }
 
+/// Most value findings one report lists; [`ValueFindings::total`] counts
+/// every one.
+pub const MAX_VALUE_FINDINGS: usize = 1000;
+
+/// A field of a custom resource that fails the current value checks of its
+/// schema (type, enum, format, range, …). Report-only (F-320 audit2 R7-3,
+/// F-333-A2-R3-1, F-347-A2-1): both migration directions copy the bytes
+/// unchanged and never reject or skip the object for it, as upstream keeps
+/// serving such a stored object (it never validates on read, and a write
+/// that leaves the value unchanged ratchets it). Names no values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValueFinding {
+    /// `<plural>.<group>`.
+    pub resource: String,
+    /// Namespace (empty for a cluster-scoped resource).
+    pub namespace: String,
+    /// Name.
+    pub name: String,
+    /// The field path of the finding.
+    pub field: String,
+    /// The upstream reason (`FieldValueTypeInvalid`, …).
+    pub reason: String,
+}
+
+/// The report-only value findings of a migration ([`ValueFinding`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ValueFindings {
+    /// The listed findings (at most [`MAX_VALUE_FINDINGS`]).
+    pub items: Vec<ValueFinding>,
+    /// Every finding, listed or not.
+    pub total: u64,
+}
+
+impl ValueFindings {
+    /// Records the findings `errs` of the custom resource `namespace/name`
+    /// of `resource`.
+    pub(crate) fn note(
+        &mut self,
+        resource: &str,
+        (namespace, name): (&str, &str),
+        errs: &rk_schema::ErrorList,
+    ) {
+        for e in errs.iter() {
+            self.total = self.total.saturating_add(1);
+            if self.items.len() < MAX_VALUE_FINDINGS {
+                self.items.push(ValueFinding {
+                    resource: resource.to_owned(),
+                    namespace: namespace.to_owned(),
+                    name: name.to_owned(),
+                    field: e.field.clone(),
+                    reason: e.kind.as_k8s_reason().to_owned(),
+                });
+            }
+        }
+    }
+}
+
 /// One `ClusterTrustBundle` converted from `certificates.k8s.io/v1beta1` to
 /// `certificates.k8s.io/v1` during import planning.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,6 +266,9 @@ pub struct Report {
     pub skipped: Vec<Item>,
     /// Not importable faithfully (with reasons).
     pub rejects: Vec<Item>,
+    /// Custom resources imported unchanged that fail current value checks
+    /// (report-only).
+    pub value_findings: ValueFindings,
     /// PersistentVolumes failing the local-path adoption precheck guard
     /// (sorted by PV name).
     pub pv_adoption_issues: Vec<PvAdoptionIssue>,
@@ -1084,15 +1147,12 @@ impl Planner {
             .schema
             .decode_and_prune(&kv.value, rk_schema::FieldValidation::Ignore)
             .map_err(|e| format!("does not decode against the `{ver}` schema: {e}"))?;
+        // Report-only (F-320 audit2 R7-3): the bytes are imported unchanged.
+        let resource = format!("{}.{}", crd.spec_plural, crd.group);
         let errs = version.schema.validate(&doc.doc);
-        if !errs.is_empty() {
-            let detail: Vec<String> = errs.iter().map(ToString::to_string).collect();
-            return Err(format!(
-                "fails `{}/{ver}` schema validation: {}",
-                crd.name,
-                detail.join("; ")
-            ));
-        }
+        self.report
+            .value_findings
+            .note(&resource, (ns, name), &errs);
         let mut new_key = rk_crd::storage_prefix(&crd.group, &crd.spec_plural);
         new_key.push_str(tail);
         self.report.passthrough += 1;
