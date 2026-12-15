@@ -51,7 +51,8 @@
 //! ```
 //!
 //! `kind`: `i` init, `a` app, `e` ephemeral. `flags`: any of `r` (replace),
-//! `f` (forced replace), `h` (held); an `s` written by an unreleased r4
+//! `f` (forced replace), `h` (held), `u` (definitely unstarted intent,
+//! F340-R4-8); an `s` written by an unreleased r4
 //! build is read and dropped. `phase`: `i`
 //! intent, `r` running, `x` exited, `u` unknown. A legacy line (the r2
 //! container record: name, id, attempt, started, code, signal, finished,
@@ -174,6 +175,11 @@ pub struct Entry {
     /// not run again unless the container always restarts, until the
     /// runtime's own record of it, or a newer attempt, replaces the seed.
     pub held: bool,
+    /// F340-R4-8: the current attempt (an intent) is definitely not started:
+    /// the runtime reported it `Created` when the kubelet removed that record
+    /// to retry it. Never recovered as lost while unlisted; ends once the
+    /// attempt is observed past its intent, or a newer attempt replaces it.
+    pub unstarted: bool,
 }
 
 /// `s` cut to at most [`MAX_REASON`] bytes on a character boundary.
@@ -197,6 +203,7 @@ impl Entry {
             replace: false,
             forced: false,
             held: false,
+            unstarted: false,
         }
     }
 
@@ -218,6 +225,7 @@ impl Entry {
             // replacement's intent (a failed start, or a restart before the
             // replacement was observed, still owes it) and ends only once
             // the replacement is observed past its intent.
+            self.unstarted = false;
             let carry = o.phase == Phase::Intent && self.replace;
             self.replace = carry;
             self.forced &= carry;
@@ -230,6 +238,7 @@ impl Entry {
         if cur.phase == Phase::Intent && o.phase > Phase::Intent {
             self.replace = false;
             self.forced = false;
+            self.unstarted = false;
         }
         let seed = core::mem::take(&mut self.held);
         let advance = seed
@@ -264,7 +273,9 @@ impl Entry {
     /// newer one). An attempt intended, running or unknown is exited `255` /
     /// `Unknown`, finished `now_ns`; `true` if it changed.
     pub fn recover_lost(&mut self, now_ns: u64) -> bool {
-        if self.current.phase == Phase::Exited {
+        if self.current.phase == Phase::Exited
+            || (self.current.phase == Phase::Intent && self.unstarted)
+        {
             return false;
         }
         self.current.phase = Phase::Exited;
@@ -400,7 +411,12 @@ pub fn encode(e: &Entry) -> String {
         Kind::Ephemeral => "e",
     };
     let mut flags = String::new();
-    for (on, c) in [(e.replace, 'r'), (e.forced, 'f'), (e.held, 'h')] {
+    for (on, c) in [
+        (e.replace, 'r'),
+        (e.forced, 'f'),
+        (e.held, 'h'),
+        (e.unstarted, 'u'),
+    ] {
         if on {
             flags.push(c);
         }
@@ -492,6 +508,7 @@ fn decode_legacy(line: &str) -> Option<Entry> {
         replace,
         forced: false,
         held,
+        unstarted: false,
     })
 }
 
@@ -510,7 +527,10 @@ pub fn decode(line: &str) -> Option<Entry> {
         _ => return None,
     };
     let flags = p.next()?;
-    if !flags.chars().all(|c| matches!(c, 'r' | 'f' | 'h' | 's')) {
+    if !flags
+        .chars()
+        .all(|c| matches!(c, 'r' | 'f' | 'h' | 's' | 'u'))
+    {
         return None;
     }
     let current = parse_attempt(&mut p)?;
@@ -528,6 +548,7 @@ pub fn decode(line: &str) -> Option<Entry> {
         replace: flags.contains('r') || flags.contains('f'),
         forced: flags.contains('f'),
         held: flags.contains('h'),
+        unstarted: flags.contains('u'),
     };
     (!entry.name.is_empty()).then_some(entry)
 }
@@ -627,6 +648,27 @@ mod tests {
         assert!(e.observe(&obs(2, Phase::Running, None)));
         assert!(!e.replace, "discharged once observed");
         assert!(!e.observe(&obs(2, Phase::Intent, None)));
+    }
+
+    /// F340-R4-8: a `Created` #1 (after #0 exited) is the same attempt's
+    /// intent: retried as #1, `last` #0 kept; marked definitely unstarted it
+    /// is never recovered as lost (also after a reload), until observed.
+    #[test]
+    fn f340_r4_8_a_created_retry_is_never_recovered_as_lost() {
+        let mut e = Entry::first("a", Kind::App, &obs(0, Phase::Exited, Some(1)));
+        assert!(e.observe(&obs(1, Phase::Intent, None)));
+        assert_eq!(e.last.as_ref().map(|l| l.attempt), Some(0));
+        assert!(e.intend(1, "k1-a-1"), "the same attempt's retry");
+        assert!(!e.intend(0, "k1-a-0"), "never an older one");
+        e.unstarted = true;
+        let mut back = decode(&encode(&e)).expect("decodes");
+        assert!(back.unstarted);
+        assert!(!back.recover_lost(9), "definitely unstarted");
+        assert!(back.observe(&obs(1, Phase::Running, None)));
+        assert!(
+            !back.unstarted && back.recover_lost(9),
+            "observed: lost again"
+        );
     }
 
     #[test]
