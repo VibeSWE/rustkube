@@ -89,12 +89,25 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # `scripts/ci-tier1.sh` auto-detects `clang` + `lld` via `configure_fast_linker`.
+      - name: Install fast linker (clang + lld)
+        if: matrix.part != 'harness'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      # `scripts/ci-tier1.sh` auto-detects `cargo-nextest` for `test-rest`,
+      # running tests in parallel across crates + scoped doctests only.
+      - name: Install cargo-nextest
+        if: matrix.part == 'test-rest'
+        uses: taiki-e/install-action@nextest
+
       - name: Cache lint dependencies
         if: matrix.part == 'lint'
         id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: tier1-${{ matrix.part }}
+          key: tier1-lld-${{ matrix.part }}
 
       # Dependency-only hits still rebuilt 54-158 workspace targets in
       # run 49110952916. Keep the integration binaries and fingerprints
@@ -110,7 +123,7 @@ jobs:
             ~/.cargo/git/db
             target/debug
             ${{ runner.temp }}/tier1-inputs
-          key: tier1-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
+          key: tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
 
       - name: Restore timestamps of identical Cargo inputs
         if: startsWith(matrix.part, 'test-')
@@ -123,15 +136,16 @@ jobs:
           CI_CONFORMANCE_SCOPED: ${{ inputs.conformance_scoped && '1' || vars.CI_CONFORMANCE_SCOPED || '0' }}
           CI_CHECK_FMT: "1"
           CI_TIER1_PART: ${{ matrix.part }}
-          # Isolated suites compile one large test target at a time.
-          CARGO_BUILD_JOBS: ${{ matrix.isolated && '1' || '2' }}
+          # Isolated suites compile one large test target at a time; test-rest
+          # uses all 4 runner vCPUs once the memory-heavy suites are excluded.
+          CARGO_BUILD_JOBS: ${{ matrix.isolated && '1' || (matrix.part == 'test-rest' && '4' || '2') }}
           # The gate does not need debuginfo: dropping it cuts rustc memory and the
           # target size (the 16 GB runner lost communication at 75 min on 4da7335a).
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
-          # cargo test is the fallback here (nextest is not installed); cap the
-          # per-binary test threads so a heavy suite cannot OOM the runner.
+          # Cap per-binary cargo test threads on isolated suites so heavy suites
+          # cannot OOM the runner; test-rest uses cargo-nextest (.config/nextest.toml).
           RUST_TEST_THREADS: "2"
           # Always enforce the budget for the Rust-independent harnesses.
           # Rust jobs enforce it on a cache hit.
