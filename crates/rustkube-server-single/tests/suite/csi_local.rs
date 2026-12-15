@@ -12,6 +12,7 @@
 //! * `Delete` removes the PV and its directory, `Retain` keeps both;
 //! * a `WaitForFirstConsumer` `local-path` claim is provisioned only once a
 //!   pod is scheduled with it;
+//! * a scheduled PVC clone gets its own volume populated from the source;
 //! * a symlink planted at a volume's future path is never followed, and a
 //!   forged PV cannot delete another volume's data;
 //! * growing a bound claim of an expandable class expands the volume, the
@@ -250,6 +251,7 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().to_path_buf();
     let mut cfg = ServerConfig::for_tests(&data);
+    cfg.k3s_storage_root = dir.path().join("absent-k3s-storage");
     cfg.storage = StorageMode::Ephemeral;
     cfg.node_name = NODE.to_owned();
     cfg.enable_controllers = true;
@@ -727,8 +729,8 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
     assert_eq!(optout_now.0.status.phase, "Pending");
     assert!(optout_now.0.spec.volume_name.is_empty());
 
-    // Astra R1 P1-7: claims with dataSource or selector are rejected with
-    // ProvisioningFailed and stay unbound (no empty volume bound).
+    // A missing clone source or unsupported selector must never yield an
+    // empty volume.
     let mut ds_claim = claim("c-datasource", "imm-delete");
     ds_claim.0.spec.data_source = Some(Box::new(rk_api_core::TypedLocalObjectReference {
         api_group: None,
@@ -744,7 +746,7 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
     create(r, &sel_claim).await;
     for bad_name in ["c-datasource", "c-selector"] {
         eventually(
-            "ProvisioningFailed for unsupported claim",
+            "ProvisioningFailed for missing source or unsupported selector",
             move || async move {
                 events_for(r, bad_name)
                     .await
@@ -772,6 +774,50 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
     })
     .await;
 
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_local_clones_a_bound_pvc_on_the_selected_node() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.k3s_storage_root = dir.path().join("absent-k3s-storage");
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = NODE.to_owned();
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let driver = handle.local_csi_driver().expect("built-in driver");
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let r = &remote;
+    create(r, &claim("original", "local-csi")).await;
+    create(r, &consumer("writer", "original")).await;
+    let source = bound(r, "original").await;
+    let source_id = &source.0.spec.volume_name;
+    let original = driver.volume(source_id).unwrap().path.join("data");
+    std::fs::write(&original, b"source content").unwrap();
+
+    let mut target = claim("copy", "local-csi");
+    target.0.spec.data_source = Some(Box::new(rk_api_core::TypedLocalObjectReference {
+        api_group: None,
+        kind: "PersistentVolumeClaim".to_owned(),
+        name: "original".to_owned(),
+    }));
+    create(r, &target).await;
+    create(r, &consumer("reader", "copy")).await;
+    let copy = bound(r, "copy").await;
+    let id = &copy.0.spec.volume_name;
+    assert_eq!(*id, format!("pvc-{}", copy.0.metadata.uid));
+    let pv = get::<LcPvObj>(r, id).await.unwrap();
+    assert_eq!(csi_volume(&pv.0).volume_handle, *id);
+    let record = driver.volume(id).unwrap();
+    assert_eq!(
+        record.source,
+        Some(rk_csi_local::state::SourceRef::Volume(source_id.clone()))
+    );
+    let cloned = record.path.join("data");
+    assert_eq!(std::fs::read(&cloned).unwrap(), b"source content");
+    std::fs::write(cloned, b"new content").unwrap();
+    assert_eq!(std::fs::read(original).unwrap(), b"source content");
     handle.shutdown().await.unwrap();
 }
 

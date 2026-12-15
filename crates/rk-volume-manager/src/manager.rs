@@ -3232,7 +3232,7 @@ async fn publish_csi<B: VolumeBackend>(
         volume_capability: Some(spec.capability(group)),
         readonly: spec.read_only,
         secrets: spec.publish_secrets.clone(),
-        volume_context: spec.volume_attributes.clone(),
+        volume_context,
     };
     let secret_bearing = !req.secrets.is_empty();
     if how.staged {
@@ -4300,6 +4300,8 @@ impl<B: VolumeBackend> VolumeManager<B> {
                                 && m.state == PodMountState::Published
                                 && !m.refreshing
                                 && m.dir_name == w.dir_name
+                                && (!w.spec.as_csi().is_some_and(|c| c.requires_republish)
+                                    || m.applied.as_deref() == Some(w.spec.as_ref()))
                         }),
                         _ => false,
                     }
@@ -4894,7 +4896,7 @@ mod expansion_tests {
         let dm = DesiredMount {
             spec_name: "data".to_owned(),
             dir_name: "pv".to_owned(),
-            spec: Arc::new(VolumeSpec::Csi(spec.clone())),
+            spec: Arc::new(VolumeSpec::Csi(Box::new(spec.clone()))),
             fs_group: None,
             fs_group_change_policy: crate::types::FsGroupChangePolicy::Always,
             pod_name: String::new(),
@@ -4947,7 +4949,7 @@ mod expansion_tests {
             with_volume(&st, &key, |v| v.csi = Some(csi_identity(&other))),
             with_volume(&st, &key, |v| {
                 set_publication(v, |m| {
-                    m.applied = Some(Arc::new(VolumeSpec::Csi(other.clone())));
+                    m.applied = Some(Arc::new(VolumeSpec::Csi(Box::new(other.clone()))));
                 });
             }),
         ];
@@ -4974,7 +4976,7 @@ mod expansion_tests {
         let mount = DesiredMount {
             spec_name: "v".to_owned(),
             dir_name: "pv".to_owned(),
-            spec: Arc::new(VolumeSpec::Csi(CsiVolumeSpec::default())),
+            spec: Arc::new(VolumeSpec::Csi(Box::default())),
             fs_group: None,
             fs_group_change_policy: crate::types::FsGroupChangePolicy::Always,
             pod_name: String::new(),
