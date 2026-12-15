@@ -667,6 +667,10 @@ pub struct VolumeSources {
     /// `CSIDriver.spec.requiresRepublish: true` volumes trigger periodic
     /// `NodePublishVolume` calls even when attributes/tokens did not change.
     pub csi_republish_generation: u64,
+    /// Non-fatal CSI refresh errors isolated from unrelated volume refreshes
+    /// (e.g. projected SA tokens) while the previously established CSI mount
+    /// remains pinned (PR52-A2-04).
+    pub csi_refresh_errors: Vec<String>,
     /// `ClusterTrustBundle` PEMs fetched by explicit `name` (`None` = not found).
     pub cluster_trust_bundles_by_name: BTreeMap<String, Option<String>>,
     /// Cluster-wide `ClusterTrustBundle` list (fetched when any source selects
@@ -690,6 +694,7 @@ impl core::fmt::Debug for VolumeSources {
             .field("claims", &self.claims)
             .field("inline_csi", &self.inline_csi)
             .field("csi_republish_generation", &self.csi_republish_generation)
+            .field("csi_refresh_errors", &self.csi_refresh_errors)
             .field(
                 "cluster_trust_bundles_by_name_len",
                 &self.cluster_trust_bundles_by_name.len(),
@@ -721,15 +726,25 @@ impl VolumeSources {
     }
 }
 
-/// Claims the pod's volumes reference: every `persistentVolumeClaim` name
-/// plus the derived `<pod>-<volume>` claim of every generic `ephemeral`
-/// volume (upstream `ephemeral.VolumeClaimName`). The value is `true` when
-/// some ephemeral volume derives that name, so the claim must be controlled
-/// by this pod ([`rk_volume_binding::claim_is_for_pod`]).
-fn claim_names(pod: &v1::Pod) -> BTreeMap<String, bool> {
+/// Claims referenced by at least one container (`containers`, `initContainers`,
+/// or `ephemeralContainers` via `volumeMounts` / `volumeDevices`): every used
+/// `persistentVolumeClaim` name plus the derived `<pod>-<volume>` claim of
+/// every used generic `ephemeral` volume (upstream `ephemeral.VolumeClaimName`,
+/// `PR52-A2-02`). The value is `true` when some ephemeral volume derives that
+/// name, so the claim must be controlled by this pod
+/// ([`rk_volume_binding::claim_is_for_pod`]).
+fn claim_names(pod: &v1::Pod, used_vols: &BTreeSet<&str>) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
-    for c in rk_volume_binding::pod_claim_names(pod) {
-        *out.entry(c.claim).or_insert(false) |= c.ephemeral;
+    for v in &pod.spec.volumes {
+        if !used_vols.contains(v.name.as_str()) {
+            continue;
+        }
+        if let Some(src) = v.volume_source.persistent_volume_claim.as_deref() {
+            out.entry(src.claim_name.clone()).or_insert(false);
+        } else if v.volume_source.ephemeral.is_some() {
+            *out.entry(format!("{}-{}", pod.metadata.name, v.name))
+                .or_insert(false) = true;
+        }
     }
     out
 }
@@ -916,12 +931,10 @@ async fn apply_csi_driver_attributes<C: RkClient>(
 ) -> Result<()> {
     // Strip all reserved kubelet-managed keys from PV / pod attributes so
     // neither persistent PVs nor inline pods can spoof pod identity or tokens.
+    // `csi.storage.k8s.io/ephemeral` is injected below strictly under
+    // `podInfoOnMount == Some(true)` (K8s v1.37.3 `csi_mounter.go`, PR52-A2-06).
     strip_reserved_csi_attrs(&mut csi.volume_attributes);
     csi.publish_secrets.remove(CSI_ATTR_SERVICE_ACCOUNT_TOKENS);
-    if csi.ephemeral {
-        csi.publish_attributes
-            .insert(CSI_ATTR_EPHEMERAL.to_owned(), "true".to_owned());
-    }
     let Some(driver) = driver else {
         csi.requires_republish = false;
         csi.republish_generation = 0;
@@ -1749,31 +1762,54 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
         now,
         refresh_tokens,
     };
+    fetch_csi_volumes(client, ctx, &fetch_ctx, &mut out).await?;
+    for (audience, exp) in tokens {
+        ensure_token(client, ctx, &fetch_ctx, &audience, exp, &mut out).await?;
+    }
+    fetch_cluster_trust_bundles(client, ctx, pod, &mut out).await?;
+    fetch_pod_certificates(client, ctx, pod, sa, prev, now, refresh_tokens, &mut out).await?;
+    Ok(out)
+}
+
+async fn fetch_csi_volumes<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    fetch_ctx: &CsiFetchCtx<'_>,
+    out: &mut VolumeSources,
+) -> Result<()> {
+    let pod = fetch_ctx.pod;
+    let prev = fetch_ctx.prev;
     let mut driver_cache: BTreeMap<String, Option<rk_api_storage::CSIDriver>> = BTreeMap::new();
-    for (claim, ephemeral) in claim_names(pod) {
-        // Retain already-resolved non-republishing CSI claims across periodic
-        // refreshes so a transient lookup failure never blocks projected-token
-        // rotation and unchanged CSI claims incur zero extra API calls.
-        if let Some(ClaimSource::Csi(prev_csi)) = prev.and_then(|p| p.claims.get(&claim)) {
-            if !prev_csi.requires_republish {
-                out.claims.insert(claim, ClaimSource::Csi(prev_csi.clone()));
-                continue;
-            }
-        }
+    let used_vols = referenced_volume_names(pod);
+    for (claim, ephemeral) in claim_names(pod, &used_vols) {
         let owner = ephemeral.then_some(pod);
+        if let Some(ClaimSource::Csi(prev_csi)) = prev.and_then(|p| p.claims.get(&claim)) {
+            let refreshed = refresh_csi_claim(
+                client,
+                ctx,
+                fetch_ctx,
+                &claim,
+                owner,
+                prev_csi,
+                &mut driver_cache,
+                out,
+            )
+            .await;
+            out.claims.insert(claim, refreshed);
+            continue;
+        }
         let resolved = resolve_claim(
             client,
             ctx,
-            &fetch_ctx,
+            fetch_ctx,
             &claim,
             owner,
             &mut driver_cache,
-            &mut out,
+            out,
         )
         .await?;
         out.claims.insert(claim, resolved);
     }
-    let used_vols = referenced_volume_names(pod);
     for vol in &pod.spec.volumes {
         if let Some(csi_src) = vol.volume_source.csi.as_deref() {
             if !used_vols.contains(vol.name.as_str()) {
@@ -1782,31 +1818,114 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             if let Some(InlineCsiSource::Ready(prev_csi)) =
                 prev.and_then(|p| p.inline_csi.get(&vol.name))
             {
-                if !prev_csi.requires_republish {
-                    out.inline_csi
-                        .insert(vol.name.clone(), InlineCsiSource::Ready(prev_csi.clone()));
-                    continue;
-                }
+                let refreshed = refresh_inline_csi(
+                    client,
+                    ctx,
+                    fetch_ctx,
+                    &vol.name,
+                    csi_src,
+                    prev_csi,
+                    &mut driver_cache,
+                    out,
+                )
+                .await;
+                out.inline_csi.insert(vol.name.clone(), refreshed);
+                continue;
             }
             let resolved = resolve_inline_csi(
                 client,
                 ctx,
-                &fetch_ctx,
+                fetch_ctx,
                 &vol.name,
                 csi_src,
                 &mut driver_cache,
-                &mut out,
+                out,
             )
             .await?;
             out.inline_csi.insert(vol.name.clone(), resolved);
         }
     }
-    for (audience, exp) in tokens {
-        ensure_token(client, ctx, &fetch_ctx, &audience, exp, &mut out).await?;
+    Ok(())
+}
+
+/// Refreshes an already-established CSI claim, consulting live `CSIDriver`
+/// policy (`PR52-A2-05`) and isolating transient lookup / secret / token errors
+/// so unrelated projected tokens keep rotating (`PR52-A2-04`).
+#[allow(clippy::too_many_arguments)]
+async fn refresh_csi_claim<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    fetch_ctx: &CsiFetchCtx<'_>,
+    claim: &str,
+    owner: Option<&v1::Pod>,
+    prev_csi: &CsiVolume,
+    driver_cache: &mut BTreeMap<String, Option<rk_api_storage::CSIDriver>>,
+    out: &mut VolumeSources,
+) -> ClaimSource {
+    let live_republish = match get_csi_driver(client, ctx, &prev_csi.driver, driver_cache).await {
+        Ok(drv) => drv.and_then(|d| d.spec.requires_republish).unwrap_or(false),
+        Err(e) => {
+            out.csi_refresh_errors
+                .push(format!("persistentvolumeclaim {claim}: {e}"));
+            return ClaimSource::Csi(Box::new(prev_csi.clone()));
+        }
+    };
+    if !prev_csi.requires_republish && !live_republish {
+        return ClaimSource::Csi(Box::new(prev_csi.clone()));
     }
-    fetch_cluster_trust_bundles(client, ctx, pod, &mut out).await?;
-    fetch_pod_certificates(client, ctx, pod, sa, prev, now, refresh_tokens, &mut out).await?;
-    Ok(out)
+    match resolve_claim(client, ctx, fetch_ctx, claim, owner, driver_cache, out).await {
+        Ok(ClaimSource::Csi(updated)) => ClaimSource::Csi(updated),
+        Ok(ClaimSource::Pending(why) | ClaimSource::Unsupported(why)) => {
+            out.csi_refresh_errors
+                .push(format!("persistentvolumeclaim {claim}: {why}"));
+            ClaimSource::Csi(Box::new(prev_csi.clone()))
+        }
+        Ok(other) => other,
+        Err(e) => {
+            out.csi_refresh_errors
+                .push(format!("persistentvolumeclaim {claim}: {e}"));
+            ClaimSource::Csi(Box::new(prev_csi.clone()))
+        }
+    }
+}
+
+/// Refreshes an already-established inline CSI volume with live `CSIDriver`
+/// policy lookup (`PR52-A2-05`) and per-volume error isolation (`PR52-A2-04`).
+#[allow(clippy::too_many_arguments)]
+async fn refresh_inline_csi<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    fetch_ctx: &CsiFetchCtx<'_>,
+    vol_name: &str,
+    csi_src: &v1::CSIVolumeSource,
+    prev_csi: &CsiVolume,
+    driver_cache: &mut BTreeMap<String, Option<rk_api_storage::CSIDriver>>,
+    out: &mut VolumeSources,
+) -> InlineCsiSource {
+    let live_republish = match get_csi_driver(client, ctx, &prev_csi.driver, driver_cache).await {
+        Ok(drv) => drv.and_then(|d| d.spec.requires_republish).unwrap_or(false),
+        Err(e) => {
+            out.csi_refresh_errors
+                .push(format!("volume {vol_name:?}: {e}"));
+            return InlineCsiSource::Ready(Box::new(prev_csi.clone()));
+        }
+    };
+    if !prev_csi.requires_republish && !live_republish {
+        return InlineCsiSource::Ready(Box::new(prev_csi.clone()));
+    }
+    match resolve_inline_csi(client, ctx, fetch_ctx, vol_name, csi_src, driver_cache, out).await {
+        Ok(InlineCsiSource::Ready(updated)) => InlineCsiSource::Ready(updated),
+        Ok(InlineCsiSource::Pending(why)) => {
+            out.csi_refresh_errors
+                .push(format!("volume {vol_name:?}: {why}"));
+            InlineCsiSource::Ready(Box::new(prev_csi.clone()))
+        }
+        Err(e) => {
+            out.csi_refresh_errors
+                .push(format!("volume {vol_name:?}: {e}"));
+            InlineCsiSource::Ready(Box::new(prev_csi.clone()))
+        }
+    }
 }
 
 fn ctb_refs(pod: &v1::Pod) -> (BTreeSet<String>, bool) {
@@ -2504,6 +2623,7 @@ pub fn plan_volumes(
     facts: &PodRuntimeFacts,
 ) -> Result<Vec<VolumePlan>> {
     let mut plans = Vec::with_capacity(pod.spec.volumes.len());
+    let used_vols = referenced_volume_names(pod);
     let fsu = fs_user(pod);
     let fsg = fs_group(pod);
     for vol in &pod.spec.volumes {
@@ -2584,6 +2704,9 @@ pub fn plan_volumes(
                 memory: true,
             }
         } else if let Some((claim_name, read_only)) = volume_claim(pod, vol) {
+            if !used_vols.contains(name) {
+                continue;
+            }
             match sources.claims.get(&claim_name) {
                 Some(ClaimSource::Csi(v)) => {
                     let mut v = v.clone();
@@ -2614,7 +2737,7 @@ pub fn plan_volumes(
                 }
             }
         } else if src.csi.is_some() {
-            if !referenced_volume_names(pod).contains(name) {
+            if !used_vols.contains(name) {
                 continue;
             }
             match sources.inline_csi.get(name) {

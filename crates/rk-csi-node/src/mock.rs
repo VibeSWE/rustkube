@@ -164,6 +164,10 @@ pub struct MockCsiConfig {
     pub topology: BTreeMap<String, String>,
     /// Node RPC capabilities.
     pub capabilities: Vec<NodeRpcType>,
+    /// Whether `NodePublishVolume` accepts inline ephemeral publishes without
+    /// a prior `NodeStageVolume` (empty `staging_target_path`), independently
+    /// of `csi.storage.k8s.io/ephemeral` in `volume_context` (PR52-A2-06).
+    pub allow_ephemeral: bool,
 }
 
 impl MockCsiConfig {
@@ -181,6 +185,7 @@ impl MockCsiConfig {
                 NodeRpcType::GetVolumeStats,
                 NodeRpcType::ExpandVolume,
             ],
+            allow_ephemeral: true,
         }
     }
 }
@@ -597,11 +602,12 @@ impl MockCsiDriver {
             Holds(String),
             Applied,
         }
-        let ephemeral = req
-            .volume_context
-            .get("csi.storage.k8s.io/ephemeral")
-            .is_some_and(|v| v == "true");
-        let needs_stage = self.has_cap(NodeRpcType::StageUnstageVolume) && !ephemeral;
+        // Inline ephemeral publishes carry an empty `staging_target_path`
+        // (and omit `csi.storage.k8s.io/ephemeral` when `podInfoOnMount` is
+        // disabled, PR52-A2-06), so staging bypass depends on the driver's
+        // ephemeral capability and empty staging path rather than that key.
+        let needs_stage = self.has_cap(NodeRpcType::StageUnstageVolume)
+            && !(self.inner.config.allow_ephemeral && req.staging_target_path.is_empty());
         let verdict = {
             let mut st = self.lock();
             if needs_stage && st.staged.get(&req.volume_id) != Some(&req.staging_target_path) {

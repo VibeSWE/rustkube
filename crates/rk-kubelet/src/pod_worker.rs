@@ -780,6 +780,7 @@ struct PodState {
     expansion_error: HashMap<String, String>,
     /// Back-off after a failed bound-token refresh (`None` = no failure).
     token_retry: Option<(Instant, Duration)>,
+    csi_refresh_retry: Option<(Instant, Duration)>,
     /// Containers killed by a failed liveness / startup probe (restarted
     /// unless `restartPolicy: Never`, whatever their exit code).
     probe_killed: HashSet<String>,
@@ -2192,9 +2193,28 @@ impl<E: KubeletEnv> Worker<E> {
         // A failed refresh is retried with back-off, never in a tight loop.
         let retry_ok = self.st.token_retry.is_none_or(|(at, _)| now >= at);
         let token_due = retry_ok && token_at.is_some_and(|t| wall >= t);
-        if periodic_due || token_due {
+        let csi_retry_ok = self.st.csi_refresh_retry.is_none_or(|(at, _)| now >= at);
+        let csi_retry_due = csi_retry_ok
+            && self
+                .st
+                .sources
+                .as_ref()
+                .is_some_and(|s| !s.csi_refresh_errors.is_empty());
+        if periodic_due || token_due || csi_retry_due {
             match Box::pin(self.refresh_volumes()).await {
-                Ok(()) => self.st.token_retry = None,
+                Ok(csi_errors) => {
+                    self.st.token_retry = None;
+                    if csi_errors.is_empty() {
+                        self.st.csi_refresh_retry = None;
+                    } else {
+                        let d = next_token_retry(self.st.csi_refresh_retry.map(|(_, d)| d));
+                        self.st.csi_refresh_retry = Some((now + d, d));
+                        let detail = csi_errors.join("; ");
+                        let msg = mount_failed_message("MountVolume.SetUp failed", &detail);
+                        self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                            .await;
+                    }
+                }
                 Err(e) => {
                     if token_at.is_some_and(|t| wall >= t) {
                         let d = next_token_retry(self.st.token_retry.map(|(_, d)| d));
@@ -2216,6 +2236,9 @@ impl<E: KubeletEnv> Worker<E> {
         }
         if let Some(at) = self.st.volumes_refresh_at {
             self.set_wake(at.saturating_duration_since(now));
+        }
+        if let Some((at, _)) = self.st.csi_refresh_retry {
+            self.set_wake(at.saturating_duration_since(Instant::now()));
         }
         let wall = self.sh.deps.clock.now();
         if let Some(t) = self
@@ -2244,7 +2267,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// refresh deadline) are committed **only after** `vols.setup`
     /// succeeded, so a failed write keeps the old, due deadline and the
     /// refresh is retried with the short back-off.
-    async fn refresh_volumes(&mut self) -> Result<()> {
+    async fn refresh_volumes(&mut self) -> Result<Vec<String>> {
         // A refresh may (re)publish an image volume: shared image-GC gate.
         let sh = Arc::clone(&self.sh);
         let _publication = if has_image_volumes(&self.pod) {
@@ -2259,10 +2282,11 @@ impl<E: KubeletEnv> Worker<E> {
         let v = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans)).await;
         self.sh.volumes_changed.notify_one();
         let v = v.map_err(|e| err(ErrorKind::Volume, format!("volume refresh task: {e}")))??;
+        let csi_errors = pending.csi_refresh_errors.clone();
         self.st.volumes = Some(v);
         self.st.sources = Some(pending);
         self.st.sources_stale = false;
-        Ok(())
+        Ok(csi_errors)
     }
 
     /// Delay of the next consecutive "not ready yet" retry
