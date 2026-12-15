@@ -75,9 +75,12 @@ enum BindOutcome {
 /// pre-bound PVs grouped by `(claim_namespace, claim_name)` used by
 /// [`PersistentVolumeController::sync_pending_claims`] to avoid
 /// `O(N_unbound_pvcs * N_pvs)` scans.
+type PvByClassMap = HashMap<String, Vec<Arc<PvObj>>>;
+type PvByClaimMap = HashMap<(String, String), Vec<Arc<PvObj>>>;
+
 struct PendingPvIndex {
-    available_by_class: HashMap<String, Vec<Arc<PvObj>>>,
-    prebound_by_claim: HashMap<(String, String), Vec<Arc<PvObj>>>,
+    available_by_class: PvByClassMap,
+    prebound_by_claim: PvByClaimMap,
     pvs_gen: u64,
     default_class: Option<Arc<ClassObj>>,
     classes_gen: u64,
@@ -85,14 +88,9 @@ struct PendingPvIndex {
 }
 
 impl PendingPvIndex {
-    fn index_pvs(
-        pvs: &[Arc<PvObj>],
-    ) -> (
-        HashMap<String, Vec<Arc<PvObj>>>,
-        HashMap<(String, String), Vec<Arc<PvObj>>>,
-    ) {
-        let mut available_by_class: HashMap<String, Vec<Arc<PvObj>>> = HashMap::new();
-        let mut prebound_by_claim: HashMap<(String, String), Vec<Arc<PvObj>>> = HashMap::new();
+    fn index_pvs(pvs: &[Arc<PvObj>]) -> (PvByClassMap, PvByClaimMap) {
+        let mut available_by_class: PvByClassMap = HashMap::new();
+        let mut prebound_by_claim: PvByClaimMap = HashMap::new();
         for pv in pvs {
             if pv.metadata.deletion_timestamp.is_some() {
                 continue;
