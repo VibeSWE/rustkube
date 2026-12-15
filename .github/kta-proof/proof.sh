@@ -203,7 +203,17 @@ if [ -s "$W/pki/ca.key" ]; then
 fi
 
 # ------------------------------------------------------------------------------------------------- cases
-code() { curl -sk -o "$W/body" -w '%{http_code}' --max-time 15 "$@" 2>/dev/null || true; }
+# r1b: run 49455505655 got 000 for every request on both sides with curl's error discarded; keep each error, and probe
+# every kubelet endpoint from the runner and from inside its node (listeners, loopback, node IP) before the cases
+code() { echo "--- $(date -u +%T) ${*: -1}" >>"$O/curl.err"; curl -sSk -o "$W/body" -w '%{http_code}' --max-time 15 "$@" 2>>"$O/curl.err" || true; }
+for L in default kubeconfig; do
+  [ -n "${KPORT[$L]}" ] || continue
+  { echo "=== leg $L ${KNODE[$L]} ${KIP[$L]}:${KPORT[$L]}"
+    curl -vk --max-time 10 -o /dev/null "https://${KIP[$L]}:${KPORT[$L]}/healthz" 2>&1 | tail -n 25
+    in_node "${KNODE[$L]}" "ss -ltnp | grep -E ':${KPORT[$L]}\\b|rustkube' || true; curl -sk -o /dev/null -w 'in-node loopback %{http_code}\\n' --max-time 10 https://127.0.0.1:${KPORT[$L]}/healthz || true; curl -sk -o /dev/null -w 'in-node node-ip %{http_code}\\n' --max-time 10 https://${KIP[$L]}:${KPORT[$L]}/healthz || true" 2>&1
+  } >>"$O/kubelet-reach.txt" 2>&1
+done
+note "kubelet reachability: $(grep -E 'Connected to|Connection refused|timed out|in-node|SSL|alert' "$O/kubelet-reach.txt" 2>/dev/null | tr '\n' ' ' | cut -c1-400)"
 for L in default kubeconfig; do
   for c in metrics_resource_token stats_summary_token; do TAG[kta_${L}_$c]="[KUBELET-TOKEN-AUTHN]"; done
   for c in no_credentials_401 garbage_jwt_401 tampered_jwt_401 basic_auth_401 norbac_token_403 metrics_sa_run_403 metrics_sa_exec_403 deleted_sa_token_401_within_ttl; do
