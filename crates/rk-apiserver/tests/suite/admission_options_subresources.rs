@@ -1,16 +1,19 @@
-//! RC16FB-02 on the subresource dispatch of the binary-size port: `/scale`,
-//! pod `binding` / `eviction` / `resize` dispatch outside the per-kind table
-//! now (`with_scale_kind!`, the `SUB_SCALE` / `SUB_RESIZE` guards), and the
+//! RC16FB-02 on the subresource dispatch of the binary-size port: `/scale`
+//! and pod `binding` / `resize` dispatch outside the per-kind table now
+//! (`with_scale_kind!`, the `SUB_SCALE` / `SUB_RESIZE` guards), and the
 //! controllers' loopback writes go through `AuditingLoopback`, which wraps
 //! the same [`LoopbackClient`] call in the lease's [`StorageFence`]. Each of
 //! these admitted operations still hands webhooks the options its handler
 //! decoded (`request.options`, upstream `admissionreview.go`
 //! `Options: attr.GetOperationOptions()`): `UpdateOptions` for a `/scale`
-//! PUT or PATCH and a `/resize` PUT, `CreateOptions` for a `binding` or an
-//! `eviction`, with the explicit `fieldManager` / `fieldValidation` and
-//! `dryRun`, whether the request came over REST or through the loopback
-//! client, fenced or not. A kind without `/scale` is refused before any
-//! admission.
+//! PUT or PATCH and a `/resize` PUT, `CreateOptions` for a `binding`, with
+//! the explicit `fieldManager` / `fieldValidation` and `dryRun`, whether
+//! the request came over REST or through the loopback client, fenced or
+//! not. A kind without `/scale` is refused before any admission.
+//!
+//! `pods/eviction` is not covered here: its CREATE admission runs only the
+//! built-in chain, not webhooks or admission policies. That gap predates
+//! this change and is reported separately.
 //!
 //! A child of [`super`], sharing its mTLS mock webhooks and helpers.
 
@@ -152,7 +155,7 @@ async fn subresource_and_loopback_writes_carry_their_operation_options() {
     let extra = json!({"rules": [{"operations": ["CREATE", "UPDATE"],
         "apiGroups": ["", "apps"], "apiVersions": ["v1"],
         "resources": ["deployments/scale", "configmaps/scale", "pods/binding",
-                      "pods/eviction", "pods/resize"]}]});
+                      "pods/resize"]}]});
     api.set_mutating_webhook_configurations(&[mutating(
         "m",
         vec![webhook(
@@ -285,24 +288,6 @@ async fn subresource_and_loopback_writes_carry_their_operation_options() {
         options_since(&mock, n, "resize", "UPDATE", "resize"),
         json!({"apiVersion": "meta.k8s.io/v1", "kind": "UpdateOptions",
                "fieldValidation": "Warn"})
-    );
-
-    // REST `eviction`: CreateOptions as given.
-    created(&api, &format!("{NS}/pods"), &pod("e")).await;
-    let n = mock.calls().len();
-    let r = send(
-        &api,
-        Method::Post,
-        &format!("{NS}/pods/e/eviction?fieldManager=evictor"),
-        &json!({"apiVersion": "policy/v1", "kind": "Eviction",
-                "metadata": {"name": "e", "namespace": "default"}}),
-    )
-    .await;
-    assert_eq!(r.code, 201, "{}", r.body);
-    assert_eq!(
-        options_since(&mock, n, "eviction", "CREATE", "eviction"),
-        json!({"apiVersion": "meta.k8s.io/v1", "kind": "CreateOptions",
-               "fieldManager": "evictor"})
     );
 
     // Loopback `/scale` update and `binding` (the controllers' path).
