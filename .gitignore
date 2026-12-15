@@ -1,5 +1,6 @@
 # Rust build outputs
 /target/
+/target-cargo/
 **/*.rs.bk
 
 # Secrets, keys, certificates, and cluster configs
