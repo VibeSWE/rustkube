@@ -45,6 +45,10 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use rk_api_meta::ObjectMeta;
 use rk_apiserver::ApiKind;
+use rk_apiserver::aggregation::EXTENSION_AUTH_MANAGED_KEYS;
+use rk_apiserver::aggregation::imported_trust::{
+    self, IMPORTED_INSECURE_PREFIX, ImportedInsecureApiService,
+};
 use rk_apiserver::alloc::{owner_token, reservation_keys};
 use rk_apiserver::kind::types::{
     APIService, CSIDriver, CSINode, CSIStorageCapacity, CertificateSigningRequest, ClusterRole,
@@ -246,6 +250,16 @@ pub struct Report {
     /// ROLLBACK-RBAC-RESIDUE: import baseline records this import writes
     /// ([`super::import_baseline`]).
     pub import_baseline_records: u64,
+    /// MIGRATE-METRICS-APISERVICE: imported `insecureSkipTLSVerify: true`
+    /// APIServices whose import record this import writes, so the aggregator
+    /// still dials them ([`imported_trust`]; sorted). Each needs
+    /// [`imported_trust::REMEDY`].
+    pub imported_insecure_api_services: Vec<String>,
+    /// MIGRATE-METRICS-APISERVICE: the source API server's own trust keys
+    /// ([`EXTENSION_AUTH_MANAGED_KEYS`]) this import dropped from a non-RustKube
+    /// source's `kube-system/extension-apiserver-authentication` (sorted). Its
+    /// import baseline keeps the original for the rollback export.
+    pub dropped_source_trust_keys: Vec<String>,
 }
 
 /// The planned keyspace.
@@ -845,6 +859,33 @@ pub(crate) fn check_meta(meta: &ObjectMeta, ns: &str, name: &str) -> Result<(), 
     Ok(())
 }
 
+/// MIGRATE-METRICS-APISERVICE: `value` (a stored
+/// `kube-system/extension-apiserver-authentication`) without the source API
+/// server's own trust ([`EXTENSION_AUTH_MANAGED_KEYS`]), and the keys dropped.
+/// Every RustKube voter publishes the union of the stored and its own trust
+/// (as upstream's `ClusterAuthenticationTrustController` does), so a K3s
+/// request-header or client CA left here would stay trusted by every
+/// aggregated API server after cutover. Other keys are kept.
+fn strip_source_trust(value: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
+    let (mut cm, _) = decode_typed::<ConfigMap>(value)?;
+    let mut dropped = Vec::new();
+    if let Some(data) = cm.data.as_mut() {
+        data.retain(|k, _| {
+            let managed = EXTENSION_AUTH_MANAGED_KEYS.contains(&k.as_str());
+            if managed {
+                dropped.push(k.clone());
+            }
+            !managed
+        });
+    }
+    cm.metadata.resource_version.clear();
+    cm.stamp_type_meta();
+    let mut buf = Vec::with_capacity(value.len());
+    cm.encode_for_storage(&mut buf)
+        .map_err(|e| format!("protobuf encode: {e}"))?;
+    Ok((buf, dropped))
+}
+
 /// Maps source revisions into RustKube's fixed-width revision space.
 fn map_revs(kv: &SourceKv, offset: u64) -> Result<(Revision, Revision, u64), String> {
     let (Some(c), Some(m)) = (
@@ -896,6 +937,13 @@ struct Planner {
     /// record key, and its complete marker (a RustKube source carries them).
     source_baseline: BTreeMap<Vec<u8>, SourceKv>,
     source_baseline_complete: Option<SourceKv>,
+    /// MIGRATE-METRICS-APISERVICE: the source's own imported-insecure records
+    /// by APIService name (a RustKube source carries them).
+    source_imported_insecure: BTreeMap<String, SourceKv>,
+    /// MIGRATE-METRICS-APISERVICE: every imported APIService the import
+    /// records, with its revisions; written once the source kind is known
+    /// ([`Planner::record_imported_insecure`]).
+    insecure_api_services: Vec<(ImportedInsecureApiService, (Revision, Revision, u64))>,
 }
 
 impl Planner {
@@ -1027,7 +1075,7 @@ impl Planner {
         let rest = key.get(def.prefix.len()..).unwrap_or_default();
         let (ns, name) = split_rest(rest, def.namespaced)?;
         let (c, m, v) = map_revs(kv, self.offset)?;
-        let d = if def.id == ResourceId::PersistentVolumes {
+        let mut d = if def.id == ResourceId::PersistentVolumes {
             let (pv, mut d) = decode_typed::<PersistentVolume>(&kv.value)?;
             check_meta(&d.meta, ns, name)?;
             let local_node = self.local_node.as_deref();
@@ -1080,6 +1128,7 @@ impl Planner {
             check_meta(&d.meta, ns, name)?;
             d
         };
+        let original = self.drop_source_trust(def.id, key, &mut d)?;
         if def.id == ResourceId::Services {
             self.reserve(&d.value, c, m)?;
         }
@@ -1095,7 +1144,8 @@ impl Planner {
         }
         self.note_value(d.transcoded);
         if import_baseline::is_baselined(def.id, key) {
-            self.record_baseline(key, &d.value, (c, m, v));
+            // The source's own bytes: a rollback export restores them.
+            self.record_baseline(key, original.as_deref().unwrap_or(&d.value), (c, m, v));
         }
         self.entries.push(entry(kv.key.clone(), d.value, c, m, v));
         self.report.builtin_objects += 1;
@@ -1106,6 +1156,28 @@ impl Planner {
         };
         self.count(res);
         Ok(())
+    }
+
+    /// MIGRATE-METRICS-APISERVICE: drops a non-RustKube source's own trust
+    /// keys from `kube-system/extension-apiserver-authentication` (decoded as
+    /// `d`; see [`strip_source_trust`]). Returns the original value, for the
+    /// import baseline, when it did.
+    fn drop_source_trust(
+        &mut self,
+        id: ResourceId,
+        key: &str,
+        d: &mut Decoded,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if id != ResourceId::ConfigMaps
+            || key != import_baseline::EXTENSION_AUTH_KEY
+            || self.rustkube_source
+        {
+            return Ok(None);
+        }
+        let (value, dropped) = strip_source_trust(&d.value)?;
+        self.report.dropped_source_trust_keys = dropped;
+        d.transcoded = true;
+        Ok(Some(core::mem::replace(&mut d.value, value)))
     }
 
     /// RC16FA-11: writes the adoption record of the adopted local-path PV
@@ -1155,6 +1227,32 @@ impl Planner {
         };
         self.entries.push(e);
         self.report.import_baseline_records += 1;
+    }
+
+    /// MIGRATE-METRICS-APISERVICE: writes the import record of every imported
+    /// `insecureSkipTLSVerify: true` APIService next to it, in this import's
+    /// checkpoint ([`imported_trust`]). A RustKube source carries the record it
+    /// holds and mints none: an APIService it registered or changed since its
+    /// own import keeps its server's policy.
+    fn record_imported_insecure(&mut self) {
+        for (rec, (c, m, v)) in core::mem::take(&mut self.insecure_api_services) {
+            if self.rustkube_source {
+                let Some(kv) = self.source_imported_insecure.get(&rec.name) else {
+                    continue;
+                };
+                let (c, m, v) = map_revs(kv, self.offset).unwrap_or((c, m, v));
+                self.entries
+                    .push(entry(kv.key.clone(), kv.value.clone(), c, m, v));
+                // Preserve the original bytes, but never report a stale or
+                // unreadable record as allowing a replacement registration.
+                if ImportedInsecureApiService::parse(&kv.key, &kv.value).as_ref() != Ok(&rec) {
+                    continue;
+                }
+            } else {
+                self.entries.push(entry(rec.key(), rec.to_json(), c, m, v));
+            }
+            self.report.imported_insecure_api_services.push(rec.name);
+        }
     }
 
     /// Records the ClusterIP / NodePort reservations of an imported Service.
@@ -1325,6 +1423,15 @@ impl Planner {
             );
         } else if let Err(e) = self.builtin(kv, &key, &registry::APISERVICES) {
             self.reject_mandatory(&key, format!("APIService: {e}"));
+        } else if imported_trust::qualifies(&a)
+            && a.spec.ca_bundle.as_ref().is_none_or(Vec::is_empty)
+        {
+            // MIGRATE-METRICS-APISERVICE: upstream dials it without
+            // verification; the record keeps that for exactly this object.
+            if let Ok(revs) = map_revs(kv, self.offset) {
+                self.insecure_api_services
+                    .push((ImportedInsecureApiService::new(&a), revs));
+            }
         }
     }
 
@@ -1496,6 +1603,8 @@ pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_token
         rustkube_source: false,
         source_baseline: BTreeMap::new(),
         source_baseline_complete: None,
+        source_imported_insecure: BTreeMap::new(),
+        insecure_api_services: Vec::new(),
         report: Report {
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),
             revision_offset: offset,
@@ -1560,6 +1669,9 @@ pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_token
             p.source_baseline_complete = Some(kv.clone());
         } else if key.starts_with(BASELINE_PREFIX) {
             p.source_baseline.insert(kv.key.clone(), kv.clone());
+        } else if let Some(name) = key.strip_prefix(IMPORTED_INSECURE_PREFIX) {
+            p.source_imported_insecure
+                .insert(name.to_owned(), kv.clone());
         } else if let Some(reason) = static_skip(key) {
             p.skip(key, reason);
         } else if kv.lease != 0 {
@@ -1574,7 +1686,9 @@ pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_token
     }
     p.rustkube_source = !p.markers.is_empty()
         || !p.source_adopted.is_empty()
-        || p.source_baseline_complete.is_some();
+        || p.source_baseline_complete.is_some()
+        || !p.source_imported_insecure.is_empty();
+    p.record_imported_insecure();
     for (kv, key) in rest {
         p.other(kv, key);
     }
@@ -1677,6 +1791,7 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
     p.report.restored_exported_pvs.sort();
     p.report.reissued_legacy_sa_tokens.sort();
     p.report.adopted_pv_records.sort();
+    p.report.imported_insecure_api_services.sort();
     p.report
         .exported_pvs_pending_node_verification
         .sort_by(|a, b| a.name.cmp(&b.name));

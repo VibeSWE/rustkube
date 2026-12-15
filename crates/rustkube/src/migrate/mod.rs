@@ -629,6 +629,45 @@ fn pending_pvs_json(items: &[plan::PendingExportedPv]) -> String {
     }))
 }
 
+fn trust_json(obj: Obj, r: &plan::Report) -> Obj {
+    obj.raw(
+        "imported_insecure_api_services",
+        &json::array(
+            r.imported_insecure_api_services
+                .iter()
+                .map(|n| json::string(n)),
+        ),
+    )
+    .str(
+        "imported_insecure_api_service_remedy",
+        rk_apiserver::aggregation::imported_trust::REMEDY,
+    )
+    .raw(
+        "dropped_source_trust_keys",
+        &json::array(r.dropped_source_trust_keys.iter().map(|n| json::string(n))),
+    )
+}
+
+fn write_import_trust(out: &mut dyn Write, r: &plan::Report) -> std::io::Result<()> {
+    for a in &r.imported_insecure_api_services {
+        writeln!(
+            out,
+            "  APIService {a} requests insecureSkipTLSVerify without caBundle. The import \
+             record allows only this object. To enable verification, {}",
+            rk_apiserver::aggregation::imported_trust::REMEDY
+        )?;
+    }
+    if !r.dropped_source_trust_keys.is_empty() {
+        writeln!(
+            out,
+            "  RustKube replaces the source trust keys ({}) in kube-system/extension-apiserver-authentication. \
+             Rollback export restores the source values.",
+            r.dropped_source_trust_keys.join(", ")
+        )?;
+    }
+    Ok(())
+}
+
 fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error>) -> String {
     let r = &o.plan.report;
     let mut res = Obj::new();
@@ -646,7 +685,7 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
             || "null".to_owned(),
             |p| json::string(&p.display().to_string()),
         );
-    Obj::new()
+    let obj = Obj::new()
         .bool("ok", failed.is_none())
         .str("command", "import-snapshot")
         .bool("dry_run", written.is_none())
@@ -739,7 +778,8 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         .int(
             "import_baseline_records",
             i64::try_from(r.import_baseline_records).unwrap_or(i64::MAX),
-        )
+        );
+    trust_json(obj, r)
         .raw(
             "reissued_legacy_sa_tokens",
             &json::array(r.reissued_legacy_sa_tokens.iter().map(|n| json::string(n))),
@@ -914,6 +954,7 @@ fn print_outcome(
         }
     }
     write_helm_charts(out, &r.helm_charts)?;
+    write_import_trust(out, r)?;
     for pv in &r.restored_exported_pvs {
         writeln!(
             out,

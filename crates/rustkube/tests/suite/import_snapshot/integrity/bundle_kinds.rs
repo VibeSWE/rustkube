@@ -338,6 +338,12 @@ fn api_services_and_their_list_are_resources_of_the_bundle() {
         if v["resources"]["apiservices.apiregistration.k8s.io"] != 2 {
             fails.push(format!("{label}: the two remote ones imported: {v}"));
         }
+        // MIGRATE-METRICS-APISERVICE: both are insecureSkipTLSVerify without a
+        // caBundle: each gets its import record.
+        let recorded = json!(["v1beta1.custom.metrics.k8s.io", "v1beta1.metrics.k8s.io"]);
+        if v["imported_insecure_api_services"] != recorded {
+            fails.push(format!("{label}: both recorded: {v}"));
+        }
         let local_skipped = v["skipped_keys"]
             .as_array()
             .map(Vec::as_slice)
@@ -346,6 +352,27 @@ fn api_services_and_their_list_are_resources_of_the_bundle() {
             .any(|k| k["key"].as_str() == Some(key("v1.apps").as_str()));
         if !local_skipped {
             fails.push(format!("{label}: the local one skipped: {v}"));
+        }
+    }
+    // The checkpoint holds each one's record (name and imported uid), next to
+    // the registration itself.
+    let (_, m) = entries(&open_imported(&root.join("dd-plain")));
+    for (name, rv) in [
+        ("v1beta1.custom.metrics.k8s.io", "31"),
+        ("v1beta1.metrics.k8s.io", "30"),
+    ] {
+        let rec = format!(
+            "{}{name}",
+            rk_apiserver::aggregation::imported_trust::IMPORTED_INSECURE_PREFIX
+        );
+        let got = m.get(&rec).map(|e| {
+            rk_apiserver::aggregation::imported_trust::ImportedInsecureApiService::parse(
+                &e.key, &e.value,
+            )
+        });
+        let uid = format!("c2000000-0000-4000-8000-0000000000{rv}");
+        if !matches!(&got, Some(Ok(r)) if r.uid == uid) || !m.contains_key(&key(name)) {
+            fails.push(format!("plain: record of {name} with uid {uid}: {got:?}"));
         }
     }
     // Only the local registration: it is skipped and the import succeeds.
@@ -657,4 +684,65 @@ fn unkeyable_and_conflicting_api_services_are_mandatory_rejects() {
         }
     }
     assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// A RustKube reimport never mints a new grant. A carried record must
+/// still name the current uid to appear in the report.
+#[test]
+fn reimport_preserves_the_original_apiservice_record_without_regranting() {
+    use super::super::{etcd_snapshot, put};
+    use rk_apiserver::aggregation::imported_trust::ImportedInsecureApiService;
+    use rustkube::migrate::{bolt, plan};
+
+    let name = "v1beta1.metrics.k8s.io";
+    let key = format!("/registry/apiregistration.k8s.io/apiservices/{name}");
+    let original = api_service(name, "metrics.k8s.io", "30");
+    let rec = ImportedInsecureApiService {
+        name: name.to_owned(),
+        uid: original["metadata"]["uid"].as_str().unwrap().to_owned(),
+    };
+    let record_key = String::from_utf8(rec.key()).unwrap();
+    for (rv, carry, allowed) in [
+        ("30", true, true),
+        ("31", true, false),
+        ("30", false, false),
+    ] {
+        let mut rows = vec![
+            put(
+                3,
+                std::str::from_utf8(plan::BOOTSTRAP_MARKER_KEY).unwrap(),
+                plan::BOOTSTRAP_MARKER_IN_PROGRESS.to_vec(),
+            ),
+            put(
+                4,
+                &key,
+                serde_json::to_vec(&api_service(name, "metrics.k8s.io", rv)).unwrap(),
+            ),
+        ];
+        if carry {
+            rows.push(put(5, &record_key, rec.to_json()));
+        }
+        let src = bolt::read_etcd(&etcd_snapshot(&rows)).unwrap();
+        let planned = plan::plan(&src);
+        assert!(
+            planned.report.rejects.is_empty(),
+            "{:?}",
+            planned.report.rejects
+        );
+        assert_eq!(
+            planned
+                .report
+                .imported_insecure_api_services
+                .contains(&rec.name),
+            allowed
+        );
+        let record = planned
+            .entries
+            .iter()
+            .find(|e| e.key.as_ref() == record_key.as_bytes());
+        assert_eq!(
+            record.map(|e| e.value.to_vec()),
+            carry.then(|| rec.to_json())
+        );
+    }
 }
