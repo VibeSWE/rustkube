@@ -214,13 +214,22 @@ impl Entry {
             if old.phase == Phase::Exited {
                 self.last = Some(old);
             }
-            self.replace = false;
-            self.forced = false;
+            // F-330 (1) / F340-R4-10: a replacement obligation rides on the
+            // replacement's intent (a failed start, or a restart before the
+            // replacement was observed, still owes it) and ends only once
+            // the replacement is observed past its intent.
+            let carry = o.phase == Phase::Intent && self.replace;
+            self.replace = carry;
+            self.forced &= carry;
             self.held = false;
             return true;
         }
         if o.attempt < cur.attempt || o.id != cur.id {
             return false;
+        }
+        if cur.phase == Phase::Intent && o.phase > Phase::Intent {
+            self.replace = false;
+            self.forced = false;
         }
         let seed = core::mem::take(&mut self.held);
         let advance = seed
@@ -571,8 +580,28 @@ mod tests {
         done.forced = false;
         done.replace = false;
         assert!(!done.mark_replace(true));
+        // F-330 (1): the obligation rides on the replacement's intent (a
+        // reload included) and ends once the replacement is observed.
         assert!(back.intend(2, "k1-a-2"));
-        assert!(!back.replace && !back.forced);
+        assert!(back.replace && back.forced, "carried by the intent");
+        let mut back = decode(&encode(&back)).expect("decodes");
+        assert!(back.replace && back.forced);
+        assert!(
+            back.recover_lost(5) && back.replace && back.forced,
+            "a lost intent still owes it"
+        );
+        let mut fresh = decode(&encode(&done)).expect("decodes");
+        assert!(
+            fresh.intend(2, "k1-a-2") && !fresh.replace,
+            "nothing owed, nothing carried"
+        );
+        let mut started = decode(&encode(&e)).expect("decodes");
+        assert!(started.intend(2, "k1-a-2"));
+        assert!(started.observe(&obs(2, Phase::Running, None)));
+        assert!(
+            !started.replace && !started.forced,
+            "discharged once observed"
+        );
     }
 
     #[test]
@@ -590,9 +619,13 @@ mod tests {
         assert_eq!(e.current.attempt, 1);
         // A proven newer attempt advances; the exited one is `last`.
         assert!(e.intend(2, "k1-a-2"));
-        assert!(!e.replace && e.current.phase == Phase::Intent);
+        assert!(
+            e.replace && e.current.phase == Phase::Intent,
+            "carried by the intent"
+        );
         assert_eq!(e.last.as_ref().unwrap().attempt, 1);
         assert!(e.observe(&obs(2, Phase::Running, None)));
+        assert!(!e.replace, "discharged once observed");
         assert!(!e.observe(&obs(2, Phase::Intent, None)));
     }
 
