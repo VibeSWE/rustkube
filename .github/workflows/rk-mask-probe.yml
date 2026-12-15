@@ -13,58 +13,32 @@ jobs:
     steps:
       - run: |
           set +e -x
-          systemctl --version | head -1
-          u=rkx.service
-          printf '[Unit]\nDescription=probe\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' | sudo tee /etc/systemd/system/$u
+          u=rky.service
+          printf '[Unit]\nDescription=probe\n[Service]\nKillMode=process\nExecStart=/bin/sh -c "setsid sleep 7777 & exec sleep infinity"\nExecStop=/bin/sh -c "echo stopped > /run/rky-execstop"\n' | sudo tee /etc/systemd/system/$u
           sudo systemctl daemon-reload
-          sudo systemctl enable $u || true
-          sudo systemctl start $u; systemctl show -p ActiveState,MainPID,LoadState,UnitFileState $u
-          echo "== A: mask --runtime while running (file in /etc)"
-          sudo systemctl mask --runtime $u; echo "mask rc=$?"
-          ls -l /run/systemd/system/$u || true
-          systemctl show -p ActiveState,MainPID,LoadState,UnitFileState $u
-          sudo systemctl stop $u; echo "stop rc=$?"
-          systemctl show -p ActiveState,MainPID,LoadState,UnitFileState $u
-          sudo systemctl start $u; echo "start-after-runtime-mask rc=$?"
-          systemctl show -p ActiveState,MainPID,LoadState,UnitFileState $u
-          sudo systemctl daemon-reload
-          sudo systemctl start $u; echo "start-after-reload rc=$?"
-          systemctl show -p ActiveState,MainPID,LoadState,UnitFileState $u
-          sudo systemctl stop $u
-          sudo systemctl unmask --runtime $u; echo "unmask rc=$?"
-          ls -l /run/systemd/system/$u || true
-          echo "== B: unit file only in /run? control: unit in /usr/lib"
-          sudo mv /etc/systemd/system/$u /usr/lib/systemd/system/$u
-          sudo systemctl daemon-reload
-          sudo systemctl mask --runtime $u; echo "mask rc=$?"
-          sudo systemctl start $u; echo "start-masked-usrlib rc=$?"
-          sudo systemctl unmask --runtime $u
-          sudo mv /usr/lib/systemd/system/$u /etc/systemd/system/$u
-          sudo systemctl daemon-reload
-          echo "== C: mask link in /run/systemd/system.control"
-          sudo mkdir -p /run/systemd/system.control
-          sudo ln -s /dev/null /run/systemd/system.control/$u
-          sudo systemctl daemon-reload
-          systemctl show -p ActiveState,LoadState,UnitFileState $u
-          sudo systemctl start $u; echo "start-control-mask rc=$?"
-          sudo rm /run/systemd/system.control/$u; sudo systemctl daemon-reload
-          echo "== D: mask --runtime is refused?"
-          sudo systemctl start $u
-          sudo systemctl mask --runtime --now $u; echo "mask-now rc=$?"
-          systemctl show -p ActiveState,LoadState,UnitFileState $u
-          sudo systemctl unmask --runtime $u
-          echo "== F: two-unit control mask + is it visible to list-unit-files / install?"
+          echo "== G1: control mask + reload while running"
+          sudo systemctl start $u; sleep 1
+          systemctl show -p ActiveState,MainPID,KillMode,LoadState $u
           sudo ln -s /dev/null /run/systemd/system.control/$u; sudo systemctl daemon-reload
-          systemctl is-enabled $u; echo "is-enabled rc=$?"
-          sudo systemctl enable $u; echo "enable-while-control-masked rc=$?"
-          sudo systemctl restart $u; echo "restart rc=$?"
+          systemctl show -p ActiveState,MainPID,KillMode,LoadState,ExecStop $u
+          sudo systemctl stop $u; echo "stop-masked rc=$?"
+          systemctl show -p ActiveState,MainPID,LoadState $u
+          pgrep -x sleep -a; cat /run/rky-execstop; sudo rm -f /run/rky-execstop
+          sudo pkill -x -f "sleep 7777"
           sudo rm /run/systemd/system.control/$u; sudo systemctl daemon-reload
-          systemctl show -p LoadState,UnitFileState $u
-          echo "== E: rename unit file away while running"
-          sudo systemctl start $u
-          sudo mv /etc/systemd/system/$u /root/$u.staged; sudo systemctl daemon-reload
-          systemctl show -p ActiveState,LoadState,MainPID $u
+          echo "== G2: control link created (no reload), stop, then reload"
+          sudo systemctl start $u; sleep 1
+          sudo ln -s /dev/null /run/systemd/system.control/$u
+          systemctl show -p KillMode,LoadState $u
           sudo systemctl stop $u; echo "stop rc=$?"
-          sudo systemctl start $u; echo "start-after-move rc=$?"
-          systemctl show -p ActiveState,LoadState $u
+          pgrep -x sleep -a; cat /run/rky-execstop
+          sudo systemctl daemon-reload
+          systemctl show -p ActiveState,MainPID,LoadState $u
+          sudo systemctl start $u; echo "start rc=$?"
+          echo "== G3: a start racing in before the reload is visible after it"
+          sudo rm /run/systemd/system.control/$u; sudo systemctl daemon-reload
+          sudo ln -s /dev/null /run/systemd/system.control/$u
+          sudo systemctl start $u; echo "racing start rc=$?"
+          sudo systemctl daemon-reload
+          systemctl show -p ActiveState,MainPID,LoadState,SubState $u
           true
