@@ -295,13 +295,27 @@ enum Encode<'a> {
         obj: &'a Value,
         part: Splice,
     },
+    /// [`Self::Splice`] already encoded against the CRD the write was
+    /// resolved with: `bytes`, the candidate compared with the stored
+    /// bytes, is exactly what the first attempt commits (one encoding, so
+    /// one storage conversion, as upstream's single encoded value,
+    /// `etcd3/store.go:555-562,588,606`); a retry against a changed CRD
+    /// splices again.
+    Encoded {
+        bytes: &'a [u8],
+        raw: &'a [u8],
+        obj: &'a Value,
+        part: Splice,
+    },
 }
 
 impl Encode<'_> {
     fn bytes(self, crd: &CompiledCrd, ver: &CompiledVersion) -> ApiResult<Vec<u8>> {
         match self {
             Self::Full(o) => encode_storage(o, crd),
-            Self::Splice { raw, obj, part } => splice_storage(raw, obj, part, crd, (ver, ver)),
+            Self::Splice { raw, obj, part } | Self::Encoded { raw, obj, part, .. } => {
+                splice_storage(raw, obj, part, crd, (ver, ver))
+            }
         }
     }
 }
@@ -1324,6 +1338,9 @@ where
             // the quota lock (taken just below, released after the commit).
             let op = match (enc, &redone) {
                 (Some(_), Some(d)) => Self::put(with_conversions(|| d.bytes(&crd)).await?),
+                (Some(Encode::Encoded { bytes, .. }), None) if Arc::ptr_eq(&crd, &r.crd) => {
+                    Self::put(bytes.to_vec())
+                }
                 (Some(e), None) => Self::put(with_conversions(|| e.bytes(&crd, &ver)).await?),
                 (None, _) => WriteOp::Delete,
             };
@@ -1427,14 +1444,16 @@ where
                     obj: with_conversions(|| revalidate(&crd, &ver, o, old, expect)).await?,
                     bytes: None,
                 }),
-                Some(Encode::Splice { raw, obj, part }) if part != Splice::Metadata => Some(
+                Some(
+                    Encode::Splice { raw, obj, part } | Encode::Encoded { raw, obj, part, .. },
+                ) if part != Splice::Metadata => Some(
                     with_conversions(|| {
                         revalidate_splice(r, name, &crd, &ver, (raw, obj, part), expect)
                     })
                     .await?,
                 ),
                 // Metadata-only bookkeeping is never schema-validated.
-                Some(Encode::Splice { .. }) | None => None,
+                Some(Encode::Splice { .. } | Encode::Encoded { .. }) | None => None,
             };
         }
         Err(ApiError::conflict_modified(r.gr(), name).storage_race())
@@ -3572,6 +3591,13 @@ where
         // `etcd3/store.go:555-585`: only a candidate whose storage bytes
         // equal the stored ones is not written.
         let candidate = with_conversions(|| enc.bytes(&d.r.crd, &d.r.ver)).await?;
+        // The compared bytes are the ones committed (no second encoding).
+        let enc = Encode::Encoded {
+            bytes: &candidate,
+            raw: &entry.value,
+            obj: &obj,
+            part: Splice::Metadata,
+        };
         if candidate == entry.value {
             match self.cr_confirm_unchanged(d, entry, flow).await? {
                 Some(rev) => set_rv(&mut obj, &rv_string(rev)),
