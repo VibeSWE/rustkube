@@ -182,7 +182,10 @@ options:
   --node-name NAME    Node name (default: this host's lowercased hostname)
   --data-dir DIR      agent state root, also the runtime's log/volume root
                       (default: /var/lib/rustkube-agent)
-  --bin PATH          binary the units run (default: this executable)
+  --bin PATH          binary the units run (default: this executable). Moving
+                      it to another directory is safe with the single binary
+                      (the server adopts its running runtime and pods); a
+                      server with --runtime-bin-dir restarts its runtime then
   --unit-dir DIR      unit directory (default: /etc/systemd/system)
   --no-start          enable only; do not (re)start (refused on a host with
                       both roles while the other role runs)
