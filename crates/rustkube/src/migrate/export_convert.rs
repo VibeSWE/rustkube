@@ -142,7 +142,9 @@ pub(crate) fn export_hpa(raw: &[u8]) -> Result<(Vec<u8>, ObjectMeta, bool), Stri
 ///   ([`is_adopted_local_path`]) without a usable record is refused;
 /// - a RustKube-provisioned `local.csi.rustkube.io` PV is derived from its
 ///   own immutable spec: the `local.csi.rustkube.io/path` volume attribute
-///   and the hostname affinity pinning exactly one node (RC16FA-11-C);
+///   and the hostname affinity pinning exactly one node (RC16FA-11-C), only
+///   with origin `provisioned` and the path the provisioner's layout gives
+///   its volume handle (RC16FA-11-R11-02, [`check_provisioned_path`]);
 ///   it keeps `uid`, `claimRef`, `nodeAffinity`, `capacity`, `accessModes`
 ///   and `status`, and (F-036) carries `rustkube.io/exported-local-pv:
 ///   "<node>:<path>"` plus `rustkube.io/exported-local-pv-uid` when it has a
@@ -259,6 +261,7 @@ fn export_provisioned(
              could mount on a node without its data"
         )
     })?;
+    check_provisioned_path(pv, attrs, path)?;
 
     // F-036: only a PV with a uid can carry a verifiable marker (every one
     // exported is pinned to one node); one without exports unmarked.
@@ -332,6 +335,57 @@ fn export_provisioned(
         rancher: false,
     };
     self_checked(out, info)
+}
+
+/// RC16FA-11-R11-02: the path attribute of a `local.csi.rustkube.io` PV is
+/// authoritative only for a volume the built-in provisioner created: origin
+/// `provisioned` and the path its layout gives the volume handle,
+/// `<data-dir>/csi-local/volumes/<handle>` (the driver stages and publishes
+/// such a volume by handle, and checks the path only for that origin). Any
+/// other origin, a missing one, or a path that is not the handle's directory
+/// could hand K3s a different directory than the one RustKube wrote to, so
+/// it is refused (mandatory).
+fn check_provisioned_path(
+    pv: &PersistentVolume,
+    attrs: Option<&BTreeMap<String, String>>,
+    path: &str,
+) -> Result<(), String> {
+    const HINT: &str = "reconcile the volume on the source, or recreate it through the \
+                        built-in provisioner, then export again";
+    let name = &pv.metadata.name;
+    let origin = attrs
+        .and_then(|m| m.get(LOCAL_CSI_ORIGIN_ATTR))
+        .map(String::as_str);
+    if origin != Some("provisioned") {
+        return Err(format!(
+            "local.csi.rustkube.io PV `{name}` has origin {}: only a volume the built-in \
+             provisioner created (origin provisioned) has an authoritative \
+             `{LOCAL_CSI_PATH_ATTR}`; {HINT}",
+            origin.map_or_else(|| "(none)".to_owned(), |o| format!("{o:?}"))
+        ));
+    }
+    let handle = pv
+        .spec
+        .persistent_volume_source
+        .csi
+        .as_ref()
+        .map_or("", |c| c.volume_handle.as_str());
+    let p = std::path::Path::new(path);
+    let canonical = !handle.is_empty()
+        && handle != "."
+        && handle != ".."
+        && !handle.contains('/')
+        && p.file_name() == Some(std::ffi::OsStr::new(handle))
+        && p.parent().is_some_and(|d| d.ends_with("csi-local/volumes"));
+    if !canonical {
+        return Err(format!(
+            "local.csi.rustkube.io PV `{name}`: `{LOCAL_CSI_PATH_ATTR}` {path} is not the built-in \
+             provisioner's directory for volume handle {handle:?} \
+             (<data-dir>/csi-local/volumes/{handle}), so it does not say where the volume's data \
+             is; {HINT}"
+        ));
+    }
+    Ok(())
 }
 
 /// Decodes a converted PV back (self-check) for its metadata.
