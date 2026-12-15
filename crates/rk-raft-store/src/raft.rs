@@ -956,6 +956,27 @@ impl<S: BlockStore> RaftCore<S> {
         &self.wal
     }
 
+    /// `true` while [`Self::prepare_wal_step`] has work to do.
+    #[must_use]
+    pub fn wal_needs_prepare(&self) -> bool {
+        !self.poisoned && self.wal.needs_prepare()
+    }
+
+    /// One bounded step of WAL next-slot preparation ([`WalEngine::prepare_step`]: at most
+    /// one durable 1 MiB clearing write), for the writer's idle time; `false` once nothing is
+    /// left. A store error poisons the store exactly like a failed commit write (every later
+    /// write is refused until reopen).
+    pub fn prepare_wal_step(&mut self) -> bool {
+        match self.wal.prepare_step() {
+            Ok(more) => more,
+            // No waiter to hand the error to: fail-stop, like a commit that failed in flight.
+            Err(_wal_failure) => {
+                self.poisoned = true;
+                false
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ writes
 
     /// Pre-evaluates every unanswered slot against the tentative state and stages the

@@ -833,8 +833,9 @@ impl ServerConfig {
     /// Without agent-join nothing is ever auto-approved for a bootstrap
     /// token (there are none); the controller still signs every **approved**
     /// `kubernetes.io/kubelet-serving` /
-    /// `kubernetes.io/kube-apiserver-client-kubelet` request that is valid
-    /// for its signer (upstream `csrsigning`), approves a node's own client
+    /// `kubernetes.io/kube-apiserver-client-kubelet` /
+    /// `kubernetes.io/kube-apiserver-client` request that is valid for its
+    /// signer (upstream `csrsigning`, cluster signing CA), approves a node's own client
     /// renewal (`selfnodeclient`), and garbage-collects old requests
     /// (`csrcleaner`).
     #[must_use]
@@ -844,6 +845,9 @@ impl ServerConfig {
             return None;
         }
         Some(rk_controller_manager::csr::CsrControllerConfig {
+            // `--kubelet-cert-ttl-secs` caps the kubelet signers only;
+            // `kube-apiserver-client` keeps the default
+            // `client_max_duration` (upstream `--cluster-signing-duration`).
             max_duration: join.map_or(rk_controller_manager::csr::DEFAULT_MAX_DURATION, |j| {
                 j.kubelet_cert_ttl
             }),
@@ -1806,6 +1810,32 @@ mod tests {
                 ServerConfig::socket_lb_loader_pin_dir(&cfg),
                 "the trait delegates to the inherent rule"
             );
+        }
+    }
+
+    /// RC16FB-01-A: agent join (24 h default kubelet TTL, or
+    /// `--kubelet-cert-ttl-secs`) caps only the kubelet signers; ordinary
+    /// `kube-apiserver-client` certificates keep the cluster signing
+    /// duration (upstream `--cluster-signing-duration`, 1 y).
+    #[test]
+    fn rc17_fb01a_agent_join_caps_only_kubelet_certificates() {
+        use rk_controller_manager::csr::DEFAULT_MAX_DURATION;
+        let mut c = ServerConfig::new("/var/lib/rk");
+        c.enable_controllers = true;
+        let off = c.csr_controller_config().unwrap();
+        assert_eq!(off.max_duration, DEFAULT_MAX_DURATION);
+        assert_eq!(off.client_max_duration, DEFAULT_MAX_DURATION);
+        for ttl in [DEFAULT_KUBELET_CERT_TTL, Duration::from_secs(7200)] {
+            c.agent_join = Some(AgentJoin {
+                kubelet_cert_ttl: ttl,
+                ..AgentJoin::default()
+            });
+            let on = c.csr_controller_config().unwrap();
+            assert_eq!(
+                on.max_duration, ttl,
+                "kubelet signers follow the kubelet TTL"
+            );
+            assert_eq!(on.client_max_duration, DEFAULT_MAX_DURATION);
         }
     }
 
