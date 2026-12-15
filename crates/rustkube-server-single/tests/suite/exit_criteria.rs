@@ -357,56 +357,75 @@ async fn loopback_authz_admission_and_audit_enforcement() {
         )
         .await
         .unwrap();
-    let _running = wait_for_pod_running(
+    let running = wait_for_pod_running(
         &remote,
         &remote_ctx,
         "default",
         "audited-pod",
-        Duration::from_secs(5),
+        Duration::from_secs(10),
     )
     .await;
+    assert_eq!(running.status.phase, "Running");
+    assert!(pod_is_ready(&running));
 
-    let audit = handle.audit().snapshot();
+    // A GET can see the committed Pod before the writer's Loopback request
+    // finishes and appends its audit record. Share one deadline across all writes.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let audited = async |matches: fn(&rustkube_server_single::AuditRecord) -> bool| {
+        while !handle.audit().any(matches) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    };
     assert!(
-        audit.iter().any(|r| r.username == "system:rk-bootstrap"
+        audited(|r| r.username == "system:rk-bootstrap"
             && r.verb == "create"
             && r.resource == "namespaces"
             && r.decision == AuditDecision::Allow
-            && r.status_code == 201),
+            && r.status_code == 201)
+        .await,
         "bootstrap writes must be audited under least-privilege system:rk-bootstrap"
     );
     assert!(
-        audit.iter().any(|r| r.username == "system:node:audit-node"
+        audited(|r| r.username == "system:node:audit-node"
             && r.resource == "nodes"
             && r.verb == "create"
-            && r.decision == AuditDecision::Allow),
+            && r.decision == AuditDecision::Allow)
+        .await,
         "kubelet node registration must be audited under system:node:audit-node"
     );
     assert!(
-        audit.iter().any(|r| r.username == "system:node:audit-node"
+        audited(|r| r.username == "system:node:audit-node"
             && r.resource == "leases"
-            && r.decision == AuditDecision::Allow),
+            && r.decision == AuditDecision::Allow)
+        .await,
         "kubelet lease heartbeat must be audited under system:node:audit-node"
     );
     assert!(
-        audit.iter().any(|r| r.username == "system:node:audit-node"
+        audited(|r| r.username == "system:node:audit-node"
             && r.resource == "pods"
             && r.subresource == "status"
-            && r.decision == AuditDecision::Allow),
+            && r.decision == AuditDecision::Allow)
+        .await,
         "kubelet pod status update must be audited under system:node:audit-node"
     );
     assert!(
-        audit.iter().any(|r| r.username == "system:kube-scheduler"
+        audited(|r| r.username == "system:kube-scheduler"
             && r.resource == "pods"
             && r.subresource == "binding"
             && r.verb == "create"
-            && r.decision == AuditDecision::Allow),
+            && r.decision == AuditDecision::Allow)
+        .await,
         "scheduler pods/binding write must be audited under system:kube-scheduler"
     );
     assert!(
-        audit.iter().any(|r| r.username == "unprivileged-bob"
+        audited(|r| r.username == "unprivileged-bob"
             && r.resource == "pods"
-            && r.decision == AuditDecision::Deny),
+            && r.decision == AuditDecision::Deny)
+        .await,
         "unauthorized Loopback request must be audited with Deny"
     );
     // Verify JSON-lines audit log file was written.
