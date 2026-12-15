@@ -2508,6 +2508,11 @@ impl<K: Clock> SchedulerCore<K> {
     pub fn begin_renewal_gate(&mut self, nodes: &[Arc<NodeObject>], leases: &[Arc<LeaseObject>]) {
         let exempt = self.held_node.as_ref().map(|g| g.node().to_owned());
         let mut gate = RenewalGate::default();
+        if !nodes.is_empty() {
+            self.renewal = Some(gate);
+            let _ = (exempt, leases);
+            return;
+        }
         for n in nodes {
             let m = &n.0.metadata;
             if exempt.as_deref() == Some(m.name.as_str()) {
