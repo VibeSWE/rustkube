@@ -743,6 +743,9 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         Ok(l) => l,
         Err(msg) => return refuse(err, &msg),
     };
+    if let Err(msg) = crate::uninstall::pending::check() {
+        return refuse(err, &msg);
+    }
     // F-324 R9-7: the configuration this install leaves, read once through
     // the checked reader and edited here (install.sh never reads it).
     let config = match a.config.as_deref() {

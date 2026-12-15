@@ -638,63 +638,87 @@ pub(super) fn remove_staged(
     still_here: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     crate::testhook::point("u6-stage");
-    let staged = stage(parent, name, at)?;
-    let back = |why: String| match rustix::fs::renameat_with(
+    let (staged, record) = stage(parent, name, at, id)?;
+    crate::testhook::point("u11-staged");
+    let back = |why: String, record: super::pending::Record| match rustix::fs::renameat_with(
         parent,
         &staged,
         parent,
         name,
         rustix::fs::RenameFlags::NOREPLACE,
     ) {
-        Ok(()) => why,
+        Ok(()) => match record.finish(parent) {
+            Ok(()) => why,
+            Err(e) => format!("{why}; {e}"),
+        },
         Err(e) => format!(
             "{why}; it could not be put back ({e}): it is at {}",
             at.with_file_name(&staged).display()
         ),
     };
     if let Err(e) = still_here() {
-        return Err(back(e));
+        return Err(back(e, record));
     }
     let fd = match open_dir(parent, Path::new(&staged), strict()) {
         Ok(f) => f,
-        Err(e) => return Err(back(below(at, e))),
+        Err(e) => return Err(back(below(at, e), record)),
     };
     if ident(fd.as_fd()).is_none_or(|now| now.dev != id.dev || now.ino != id.ino) {
-        return Err(back(format!(
-            "skipped: {} was replaced since the plan: left as it is",
-            at.display()
-        )));
+        return Err(back(
+            format!(
+                "skipped: {} was replaced since the plan: left as it is",
+                at.display()
+            ),
+            record,
+        ));
     }
     let mut skipped = Vec::new();
     if let Err(e) = remove_contents(fd.as_fd(), at, &mut skipped) {
-        return Err(back(e));
+        return Err(back(e, record));
     }
     if !skipped.is_empty() {
         let names: Vec<String> = skipped.iter().map(|p| p.display().to_string()).collect();
-        return Err(back(format!(
-            "kept (a mount point below {}, never emptied): {}",
-            at.display(),
-            names.join(", ")
-        )));
+        return Err(back(
+            format!(
+                "kept (a mount point below {}, never emptied): {}",
+                at.display(),
+                names.join(", ")
+            ),
+            record,
+        ));
     }
-    rmdir(parent, &staged, at)
+    crate::testhook::point("u11-rmdir");
+    if let Err(e) = rmdir(parent, &staged, at) {
+        return Err(back(e, record));
+    }
+    record.finish(parent)
 }
 
 /// Moves entry `name` of `dir` to a fresh staging name in `dir`.
-fn stage(dir: BorrowedFd<'_>, name: &OsStr, at: &Path) -> Result<OsString, String> {
+fn stage(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    at: &Path,
+    id: &Ident,
+) -> Result<(OsString, super::pending::Record), String> {
     for n in 0..64_u32 {
         let staged = OsString::from(format!(".rk-uninstall-{}-{n}", std::process::id()));
-        match rustix::fs::renameat_with(dir, name, dir, &staged, rustix::fs::RenameFlags::NOREPLACE)
-        {
-            Ok(()) => return Ok(staged),
-            Err(Errno::EXIST) => {}
-            Err(Errno::NOENT) => {
+        let record = super::pending::Record::prepare(at, &at.with_file_name(&staged), id)?;
+        let moved =
+            rustix::fs::renameat_with(dir, name, dir, &staged, rustix::fs::RenameFlags::NOREPLACE);
+        let Err(reason) = moved else {
+            return Ok((staged, record));
+        };
+        record.cancel()?;
+        match reason {
+            Errno::EXIST => {}
+            Errno::NOENT => {
                 return Err(format!(
                     "skipped: {} is gone since the plan: left as it is",
                     at.display()
                 ));
             }
-            Err(e) => return Err(format!("stage {} for removal: {e}", at.display())),
+            e => return Err(format!("stage {} for removal: {e}", at.display())),
         }
     }
     Err(format!(
