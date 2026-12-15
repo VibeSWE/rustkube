@@ -1918,3 +1918,94 @@ fn cli_export_refuses_a_crd_it_cannot_export_even_with_skip_rejects() {
         );
     }
 }
+
+/// A valid v1 CRD `widgets.example.com` as JSON text, `scope` written `scope`
+/// and `extra` members added to its metadata.
+fn widgets_crd_text(scope: &str, extra: &str) -> String {
+    format!(
+        r#"{{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{{"name":"widgets.example.com","uid":"uid-crd-dup"{extra}}},"spec":{{"group":"example.com","names":{{"plural":"widgets","singular":"widget","kind":"Widget","listKind":"WidgetList"}},{scope},"versions":[{{"name":"v1","served":true,"storage":true,"schema":{{"openAPIV3Schema":{{"type":"object"}}}}}}]}},"status":{{"storedVersions":["v1"]}}}}"#
+    )
+}
+
+/// F-329 A2-R7-3: a store holding the CRD value `crd` next to an unrelated
+/// ConfigMap exports to nothing: with or without `--skip-rejects`, exit 6 for a
+/// mandatory reject (its reason is checked by the export planner's unit tests;
+/// the CLI's JSON error names only the count).
+fn assert_export_refuses_crd(label: &str, crd: Vec<u8>) {
+    let root = test_dir(label);
+    let dir = root.join("src-store");
+    let store = open(&dir);
+    put(
+        &store,
+        "/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com",
+        crd,
+    );
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "unrelated".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-cm-dup".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..ConfigMap::default()
+    };
+    put(&store, "/registry/configmaps/default/unrelated", pb(cm));
+    store.shutdown();
+    let rksnap = root.join("crd.rksnap");
+    let mut save = vec!["ctl", "snapshot", "save", s(&rksnap), "--data-dir", s(&dir)];
+    save.extend(SAVE_FLAGS);
+    let save = cli(&save);
+    assert_eq!(save.code, 0, "{label}: save stderr={}", save.stderr);
+    for (tag, extra) in [("strict", None), ("skip", Some("--skip-rejects"))] {
+        let out = root.join(format!("{tag}.db"));
+        let mut args = vec!["migrate", "export-snapshot", "--fence-rev", "1", s(&rksnap)];
+        args.extend([
+            "--out",
+            s(&out),
+            "--target-provider",
+            "identity",
+            "-o",
+            "json",
+        ]);
+        args.extend(extra);
+        let exp = cli(&args);
+        assert!(
+            exp.code == 6 && exp.stdout.contains("mandatory"),
+            "{label}/{tag}: exited {}: stdout={} stderr={}",
+            exp.code,
+            exp.stdout,
+            exp.stderr
+        );
+        assert!(
+            fs::symlink_metadata(&out).is_err(),
+            "{label}/{tag}: no snapshot"
+        );
+    }
+}
+
+/// F-329 A2-R7-3: a native protobuf CRD whose `managedFields[0].fieldsV1` (raw
+/// JSON, carried verbatim) repeats `f:spec`.
+#[test]
+fn cli_export_refuses_a_protobuf_crd_with_a_repeated_fields_v1_member() {
+    let managed = r#","managedFields":[{"manager":"kubectl","operation":"Update","apiVersion":"apiextensions.k8s.io/v1","time":"2026-01-02T03:04:05Z","fieldsType":"FieldsV1","fieldsV1":{"f:spec":{"f:group":{}},"f:spec":{"f:names":{}}}}]"#;
+    let text = widgets_crd_text(r#""scope":"Namespaced""#, managed);
+    let mut warnings = Vec::new();
+    let crd: CustomResourceDefinition =
+        rk_wire::decode_json(text.as_bytes(), &storage_opts(), &mut warnings).unwrap();
+    let raw = crd.metadata.managed_fields[0]
+        .fields_v1
+        .as_ref()
+        .unwrap()
+        .raw()
+        .to_vec();
+    assert_eq!(raw.windows(8).filter(|w| *w == b"\"f:spec\"").count(), 2);
+    assert_export_refuses_crd("export-crd-dup-fieldsv1", pb(crd));
+}
+
+/// F-329 A2-R7-3: a JSON CRD value with `scope` twice (the typed decode keeps
+/// the last one).
+#[test]
+fn cli_export_refuses_a_json_crd_with_a_repeated_typed_member() {
+    let text = widgets_crd_text(r#""scope":"Namespaced","scope":"Cluster""#, "");
+    assert_export_refuses_crd("export-crd-dup-scope", text.into_bytes());
+}
