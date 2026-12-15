@@ -145,8 +145,11 @@ pub const DEFAULT_AMBIGUOUS_CREATE_FENCE: Duration = Duration::from_secs(65);
 const _: () = assert!(DEFAULT_AMBIGUOUS_CREATE_FENCE.as_secs() > 60);
 
 /// Pre-indexed attachments & node volume reports on nodes other than the one
-/// currently syncing.
+/// currently syncing, tagged with informer snapshot generations so awaited
+/// operations never consult stale placement data.
 struct ElsewhereIndex {
+    attachments_gen: u64,
+    nodes_gen: u64,
     va_pvs: HashSet<(String, String)>,
     va_ids: BTreeSet<VolumeId>,
     unresolved_by_driver: HashMap<String, Vec<Arc<VaObj>>>,
@@ -1292,10 +1295,14 @@ where
     /// to avoid O(V * (N_nodes + N_vas)) `list_all()` scans inside the
     /// per-volume loop.
     fn build_elsewhere_index(&self, node: &str) -> ElsewhereIndex {
+        let va_snap = self.attachments.snapshot();
+        let node_snap = self.nodes.snapshot();
+        let attachments_gen = va_snap.generation();
+        let nodes_gen = node_snap.generation();
         let mut va_pvs: HashSet<(String, String)> = HashSet::new();
         let mut va_ids: BTreeSet<VolumeId> = BTreeSet::new();
         let mut unresolved_by_driver: HashMap<String, Vec<Arc<VaObj>>> = HashMap::new();
-        for va in self.attachments.list_all() {
+        for va in va_snap.list_all() {
             if va.spec.node_name == node {
                 continue;
             }
@@ -1312,7 +1319,7 @@ where
             }
         }
         let mut node_volumes: HashSet<String> = HashSet::new();
-        for n in self.nodes.list_all() {
+        for n in node_snap.list_all() {
             if n.metadata.name == node {
                 continue;
             }
@@ -1324,6 +1331,8 @@ where
             }
         }
         ElsewhereIndex {
+            attachments_gen,
+            nodes_gen,
             va_pvs,
             va_ids,
             unresolved_by_driver,
@@ -1442,7 +1451,16 @@ where
                 continue;
             }
             let attempt_gen = if d.single_node {
-                let idx = elsewhere_idx.get_or_insert_with(|| self.build_elsewhere_index(node));
+                let cur_va_gen = self.attachments.snapshot().generation();
+                let cur_node_gen = self.nodes.snapshot().generation();
+                let stale = elsewhere_idx.as_ref().is_none_or(|idx| {
+                    idx.attachments_gen != cur_va_gen || idx.nodes_gen != cur_node_gen
+                });
+                if stale {
+                    elsewhere_idx = Some(self.build_elsewhere_index(node));
+                }
+                let idx = elsewhere_idx
+                    .get_or_insert_with(|| self.build_elsewhere_index(node));
                 match Box::pin(self.attached_elsewhere(node, name, d, idx)).await? {
                     Placement::Blocked => {
                         blocked = true;

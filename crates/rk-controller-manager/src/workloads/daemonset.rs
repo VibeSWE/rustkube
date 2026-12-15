@@ -1056,19 +1056,17 @@ where
         }
         let (status, wake) = self.calculate_status(&ds, &nodes, &by_node, &hash);
         if status != ds.status {
-            let bytes = crate::patch::status_diff_patch_bytes(&ds.metadata, &ds.status, &status, None)?;
-            crate::patch::send_status_patch::<S, DaemonSet>(
-                &self.ctx.sink,
-                &self.ctx.request,
-                &ds.metadata,
-                bytes,
-                || {
-                    let mut updated = (*ds).clone();
-                    updated.status = status;
-                    updated
-                },
-            )
-            .await?;
+            let mut updated = (*ds).clone();
+            updated.status = status;
+            // Upstream daemon-set-controller RBAC grants `update` without `patch`.
+            self.ctx
+                .sink
+                .update_status(
+                    &self.ctx.request,
+                    &updated,
+                    &rk_client_api::UpdateOptions::default(),
+                )
+                .await?;
         }
         result?;
         for d in [wake, backoff_wake].into_iter().flatten() {

@@ -714,20 +714,16 @@ where
         let outcome = sync_resource_quota(&source, &quota.0, now).await;
         let mut errors = outcome.errors;
         if let Some(usage) = outcome.update {
-            let bytes = crate::patch::status_diff_patch_bytes(
-                &quota.metadata,
-                &quota.status,
-                &usage.status,
-                None,
-            )?;
-            match crate::patch::send_status_patch::<S, ResourceQuota>(
-                &self.ctx.sink,
-                &self.ctx.request,
-                &quota.metadata,
-                bytes,
-                || Kube::new(usage),
-            )
-            .await
+            // Upstream resourcequota-controller RBAC grants `update` without `patch`.
+            match self
+                .ctx
+                .sink
+                .update_status(
+                    &self.ctx.request,
+                    &Kube::new(usage),
+                    &rk_client_api::UpdateOptions::default(),
+                )
+                .await
             {
                 Ok(_) => {}
                 Err(e) if is_not_found(&e) => return Ok(ReconcileAction::Done),

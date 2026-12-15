@@ -64,6 +64,13 @@ const PV_AVAILABLE_CLASS_INDEX: &str = "rk-pv-available-class";
 /// Secondary index mapping `namespace/name` -> non-deleting PVs pre-bound to that claim.
 const PV_PREBOUND_CLAIM_INDEX: &str = "rk-pv-prebound-claim";
 
+/// Outcome of [`PersistentVolumeController::bind`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BindOutcome {
+    Bound,
+    Skipped,
+}
+
 /// Snapshot index of unbound/available PVs grouped by `storageClassName` and
 /// pre-bound PVs grouped by `(claim_namespace, claim_name)` used by
 /// [`PersistentVolumeController::sync_pending_claims`] to avoid
@@ -72,11 +79,12 @@ struct PendingPvIndex {
     available_by_class: HashMap<String, Vec<Arc<PvObj>>>,
     prebound_by_claim: HashMap<(String, String), Vec<Arc<PvObj>>>,
     default_class: Option<Arc<ClassObj>>,
+    classes_gen: u64,
     bound_pvs: HashSet<String>,
 }
 
 impl PendingPvIndex {
-    fn build(pvs: &[Arc<PvObj>], classes: &[Arc<ClassObj>]) -> Self {
+    fn build(pvs: &[Arc<PvObj>], classes: &[Arc<ClassObj>], classes_gen: u64) -> Self {
         let mut available_by_class: HashMap<String, Vec<Arc<PvObj>>> = HashMap::new();
         let mut prebound_by_claim: HashMap<(String, String), Vec<Arc<PvObj>>> = HashMap::new();
         for pv in pvs {
@@ -103,8 +111,23 @@ impl PendingPvIndex {
             available_by_class,
             prebound_by_claim,
             default_class,
+            classes_gen,
             bound_pvs: HashSet::new(),
         }
+    }
+
+    fn refresh_default_class(&mut self, classes: &Lister<ClassObj>) {
+        let snap = classes.snapshot();
+        let cur_gen = snap.generation();
+        if cur_gen == self.classes_gen {
+            return;
+        }
+        let all_classes = snap.list_all();
+        self.default_class = default_storage_class(all_classes.iter().map(|c| &c.0))
+            .map(|sc| sc.metadata.name.as_str())
+            .and_then(|name| all_classes.iter().find(|c| c.metadata.name == name))
+            .cloned();
+        self.classes_gen = cur_gen;
     }
 
     fn candidates_for<'a>(&'a self, pvc: &PersistentVolumeClaim) -> Vec<&'a PersistentVolume> {
@@ -343,15 +366,18 @@ where
     fn candidate_pvs_indexed(&self, pvc: &PersistentVolumeClaim) -> Vec<Arc<PvObj>> {
         let class = claim_class(pvc);
         let claim_key = format!("{}/{}", pvc.metadata.namespace, pvc.metadata.name);
+        // Query both indexes against a single snapshot so a concurrent prebind
+        // transition cannot hide a PV between the two lookups.
+        let snap = self.pvs.snapshot();
         match (
-            self.pvs.by_index(PV_PREBOUND_CLAIM_INDEX, &claim_key),
-            self.pvs.by_index(PV_AVAILABLE_CLASS_INDEX, class),
+            snap.by_index(PV_PREBOUND_CLAIM_INDEX, &claim_key),
+            snap.by_index(PV_AVAILABLE_CLASS_INDEX, class),
         ) {
             (Ok(mut prebound), Ok(avail)) => {
                 prebound.extend(avail);
                 prebound
             }
-            _ => self.pvs.list_all(),
+            _ => snap.list_all(),
         }
     }
 
@@ -386,8 +412,9 @@ where
             return Ok(ReconcileAction::Done);
         }
         let all_pvs = self.pvs.list_all();
-        let all_classes = self.classes.list_all();
-        let mut index = PendingPvIndex::build(&all_pvs, &all_classes);
+        let class_snap = self.classes.snapshot();
+        let all_classes = class_snap.list_all();
+        let mut index = PendingPvIndex::build(&all_pvs, &all_classes, class_snap.generation());
         let mut first_err = None;
         for pvc in pvcs {
             if let Err(e) = Box::pin(self.sync_unbound_claim(&pvc, Some(&mut index))).await {
@@ -412,7 +439,10 @@ where
             // and reclaim (delete) that PV once the PVC's finalizers clear.
             return Ok(ReconcileAction::Done);
         }
-        let cached_default = pending_index.as_ref().map(|i| &i.default_class);
+        if let Some(index) = pending_index.as_deref_mut() {
+            index.refresh_default_class(&self.classes);
+        }
+        let cached_default = pending_index.as_deref().map(|i| &i.default_class);
         let (class, mode) = self.class_of_with_default(pvc, cached_default);
         // RetroactiveDefaultStorageClass: persist the resolved effective
         // default StorageClass onto unbound claims created with omitted
@@ -455,11 +485,13 @@ where
                 return match matched {
                     Some(pv) => {
                         let pv_name = pv.metadata.name.clone();
-                        let res = self.bind(&pv, pvc).await;
-                        if res.is_ok() {
-                            index.bound_pvs.insert(pv_name);
+                        match self.bind(&pv, pvc).await? {
+                            BindOutcome::Bound => {
+                                index.bound_pvs.insert(pv_name);
+                                Ok(ReconcileAction::Done)
+                            }
+                            BindOutcome::Skipped => Ok(ReconcileAction::Done),
                         }
-                        res
                     }
                     None => {
                         self.no_match(pvc, class.as_deref().map(|c| &c.0), delay)
@@ -470,7 +502,7 @@ where
             let pvs = self.candidate_pvs_indexed(pvc);
             let refs: Vec<&PersistentVolume> = pvs.iter().map(|p| &p.0).collect();
             return match find_best_match_for_claim(pvc, &refs, delay) {
-                Some(pv) => self.bind(pv, pvc).await,
+                Some(pv) => self.bind(pv, pvc).await.map(|_| ReconcileAction::Done),
                 None => {
                     self.no_match(pvc, class.as_deref().map(|c| &c.0), delay)
                         .await
@@ -488,7 +520,7 @@ where
                 Some(_) => is_volume_bound_to_claim(&pv, pvc),
             };
         if bindable {
-            self.bind(&pv, pvc).await
+            self.bind(&pv, pvc).await.map(|_| ReconcileAction::Done)
         } else {
             // Mismatching volume, or bound to another claim: wait.
             self.set_claim_phase(pvc, CLAIM_PENDING).await?;
@@ -557,8 +589,10 @@ where
             // because clearing the PVC's finalizers would then cause
             // `syncVolume` to release and reclaim (Delete) the PV.
             None if pvc.metadata.deletion_timestamp.is_some() => Ok(ReconcileAction::Done),
-            None => self.bind(&pv, pvc).await,
-            Some(r) if !r.uid.is_empty() && r.uid == pvc.metadata.uid => self.bind(&pv, pvc).await,
+            None => self.bind(&pv, pvc).await.map(|_| ReconcileAction::Done),
+            Some(r) if !r.uid.is_empty() && r.uid == pvc.metadata.uid => {
+                self.bind(&pv, pvc).await.map(|_| ReconcileAction::Done)
+            }
             // Two claims are bound to the same volume; this one incorrectly.
             Some(_) => {
                 self.set_claim_phase(pvc, CLAIM_LOST).await?;
@@ -609,7 +643,7 @@ where
         &self,
         pv: &PersistentVolume,
         pvc: &PersistentVolumeClaim,
-    ) -> Result<ReconcileAction, ControllerError> {
+    ) -> Result<BindOutcome, ControllerError> {
         let opts = UpdateOptions::default();
         let (mut new_pv, dirty) = bind_volume_to_claim(pv, pvc);
         if dirty {
@@ -617,12 +651,12 @@ where
                 .live_claim(&pvc.metadata.namespace, &pvc.metadata.name)
                 .await?
             else {
-                return Ok(ReconcileAction::Done);
+                return Ok(BindOutcome::Skipped);
             };
             if live_pvc.metadata.uid != pvc.metadata.uid
                 || live_pvc.metadata.deletion_timestamp.is_some()
             {
-                return Ok(ReconcileAction::Done);
+                return Ok(BindOutcome::Skipped);
             }
             new_pv = self
                 .ctx
@@ -642,7 +676,7 @@ where
                 .0;
         }
         self.set_claim_bound(&new_pvc, &new_pv).await?;
-        Ok(ReconcileAction::Done)
+        Ok(BindOutcome::Bound)
     }
 
     /// The live claim `claimRef` points at: the cache when it holds the

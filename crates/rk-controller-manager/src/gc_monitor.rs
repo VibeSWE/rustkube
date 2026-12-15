@@ -156,21 +156,6 @@ enum EventOutcome {
     Corrupt,
 }
 
-/// Advances `current` to `incoming` when `incoming` is a valid non-zero RV
-/// that does not regress numerically.
-fn advance_watch_rv(current: &mut String, incoming: &str) {
-    if incoming.is_empty() || incoming == "0" {
-        return;
-    }
-    match (current.parse::<u64>(), incoming.parse::<u64>()) {
-        (Ok(cur), Ok(inc)) if inc <= cur => {}
-        _ => {
-            current.clear();
-            current.push_str(incoming);
-        }
-    }
-}
-
 struct Monitor<C> {
     client: C,
     request: RequestContext,
@@ -637,89 +622,54 @@ impl<C: RkClient> Monitor<C> {
         self.state.enqueue_all(keys);
     }
 
-    /// Opens and drains `WATCH` streams starting at `rv`, tracking the latest
-    /// event/bookmark `resourceVersion` and resuming `watch_metadata` from that
-    /// RV on clean watch EOF without re-gating or relisting. Only marks
-    /// unsynced and returns `false` (triggering a full paged relist) on
-    /// `410 Gone` / in-band error, `Corrupt` event, wire-level stream error,
-    /// failed watch open, or missing resume RV. Returns `true` when stopped by
+    /// Opens and drains a `WATCH` starting at `rv`. On any watch termination
+    /// (including clean EOF, `410 Gone`, `Corrupt`, or wire error), immediately
+    /// re-gates GC (`mark_unsynced`) and returns `false` so foreground deletion
+    /// can never drop `foregroundDeletion` while the monitor is disconnected
+    /// between watch streams (R4 P1-2). Returns `true` when stopped by
     /// `shutdown` / `retire`.
     async fn watch_stream(
         &mut self,
         collection: &CollectionRef,
-        mut rv: String,
+        rv: String,
         backoff: Duration,
         shutdown: &mut ShutdownSignal,
         retire: &mut ShutdownSignal,
     ) -> bool {
-        let mut consecutive_empty_eofs = 0u32;
-        let mut eof_backoff = INITIAL_BACKOFF;
+        let opts = WatchOptions {
+            resource_version: rv,
+            allow_watch_bookmarks: true,
+            ..WatchOptions::default()
+        };
+        let watched = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return true,
+            () = retire.cancelled() => return true,
+            w = self.client.watch_metadata(&self.request, collection, &opts) => w,
+        };
+        let Ok(mut stream) = watched else {
+            self.mark_unsynced();
+            return !sleep_or_stop(backoff, shutdown, retire).await;
+        };
         loop {
-            let opts = WatchOptions {
-                resource_version: rv.clone(),
-                allow_watch_bookmarks: true,
-                ..WatchOptions::default()
-            };
-            let watched = tokio::select! {
+            let next = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return true,
                 () = retire.cancelled() => return true,
-                w = self.client.watch_metadata(&self.request, collection, &opts) => w,
+                ev = stream.next_event() => ev,
             };
-            let Ok(mut stream) = watched else {
-                // Failed to open watch (e.g. 410 Gone or transport error):
-                // re-gate until the next clean relist.
-                self.mark_unsynced();
-                return !sleep_or_stop(backoff, shutdown, retire).await;
-            };
-            let mut saw_progress = false;
-            let mut clean_eof = false;
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => return true,
-                    () = retire.cancelled() => return true,
-                    ev = stream.next_event() => ev,
-                };
-                match next {
-                    Some(Ok(ev)) => match self.apply_event(ev) {
-                        EventOutcome::Applied(next_rv) => {
-                            saw_progress = true;
-                            if let Some(next_rv) = next_rv {
-                                advance_watch_rv(&mut rv, &next_rv);
-                            }
-                        }
-                        EventOutcome::Relist | EventOutcome::Corrupt => break,
-                    },
-                    // Wire-level failure (malformed frame, transport reset): re-gate and relist.
-                    Some(Err(_)) => break,
-                    // Clean EOF: resume watch from latest observed RV without relisting.
-                    None => {
-                        clean_eof = true;
-                        break;
-                    }
-                }
+            match next {
+                Some(Ok(ev)) => match self.apply_event(ev) {
+                    EventOutcome::Applied(_) => {}
+                    EventOutcome::Relist | EventOutcome::Corrupt => break,
+                },
+                Some(Err(_)) | None => break,
             }
-            if clean_eof && !rv.is_empty() && rv != "0" {
-                if saw_progress {
-                    consecutive_empty_eofs = 0;
-                    eof_backoff = INITIAL_BACKOFF;
-                } else {
-                    consecutive_empty_eofs = consecutive_empty_eofs.saturating_add(1);
-                    if consecutive_empty_eofs > 1 {
-                        if !sleep_or_stop(eof_backoff, shutdown, retire).await {
-                            return true;
-                        }
-                        eof_backoff = (eof_backoff * 2).min(MAX_BACKOFF);
-                    }
-                }
-                continue;
-            }
-            // Watch ended due to 410 / Corrupt / wire error / empty RV:
-            // re-gate (and bump the epoch) BEFORE starting the replacement LIST.
-            self.mark_unsynced();
-            return false;
         }
+        // R4 P1-2: re-gate (and bump the epoch) BEFORE starting the replacement
+        // LIST so foreground deletion cannot run against an incomplete graph.
+        self.mark_unsynced();
+        false
     }
 
     async fn run(mut self, mut shutdown: ShutdownSignal, mut retire: ShutdownSignal) {

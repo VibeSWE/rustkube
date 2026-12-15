@@ -1108,20 +1108,15 @@ where
                 .emit_event(COMPONENT, involved.clone(), type_, e.reason, e.message);
         }
         if cleanup.update_status || outcome.update_status {
-            let bytes = crate::patch::status_diff_patch_bytes(
-                &cached.metadata,
-                &cached.status,
-                &cj.status,
-                None,
-            )?;
-            crate::patch::send_status_patch::<S, CronJob>(
-                &self.ctx.sink,
-                &self.ctx.request,
-                &cached.metadata,
-                bytes,
-                || Kube::new(cj),
-            )
-            .await?;
+            // Upstream cronjob-controller RBAC grants `update` without `patch`.
+            self.ctx
+                .sink
+                .update_status(
+                    &self.ctx.request,
+                    &Kube::new(cj),
+                    &rk_client_api::UpdateOptions::default(),
+                )
+                .await?;
         }
         // A history Job changed between observation and delete: re-evaluate
         // its ownership from fresh state.

@@ -780,54 +780,6 @@ where
         slice
     }
 
-    async fn patch_slice(
-        &self,
-        current: &SliceObj,
-        svc: &Service,
-        want: &DesiredSlice,
-        labels: &BTreeMap<String, String>,
-    ) -> Result<SliceObj, ControllerError> {
-        let desired_refs = vec![new_controller_ref(svc)];
-        let mut meta = crate::patch::meta_precondition(&current.metadata);
-        if let Some(diff) =
-            crate::patch::string_map_diff(current.metadata.labels.as_ref(), Some(labels))
-        {
-            meta.insert("labels".to_owned(), serde_json::Value::Object(diff));
-        }
-        if current.metadata.owner_references != desired_refs {
-            meta.insert(
-                "ownerReferences".to_owned(),
-                crate::patch::encode_message_array(&desired_refs)?,
-            );
-        }
-        let mut root = serde_json::Map::new();
-        root.insert("metadata".to_owned(), serde_json::Value::Object(meta));
-        root.insert(
-            "endpoints".to_owned(),
-            crate::patch::encode_message_array(&want.endpoints)?,
-        );
-        root.insert(
-            "ports".to_owned(),
-            crate::patch::encode_message_array(&want.ports)?,
-        );
-        let bytes = crate::patch::encode_root(root)?;
-        crate::patch::send_object_patch::<S, EndpointSlice>(
-            &self.ctx.sink,
-            &self.ctx.request,
-            &current.metadata,
-            bytes,
-            || {
-                let mut updated = current.clone();
-                updated.metadata.labels = Some(labels.clone());
-                updated.metadata.owner_references = desired_refs;
-                updated.endpoints = Some(want.endpoints.clone());
-                updated.ports = Some(want.ports.clone());
-                updated
-            },
-        )
-        .await
-    }
-
     async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
         let existing = self.existing_slices(key.namespace(), key.name());
         let svc = self
@@ -899,7 +851,21 @@ where
             match reuse {
                 Some(pos) => {
                     let current = unmatched_existing.swap_remove(pos);
-                    let written = self.patch_slice(&current, &svc.0, want, &labels).await?;
+                    let mut updated = (*current).clone();
+                    updated.metadata.labels = Some(labels.clone());
+                    updated.metadata.owner_references = vec![new_controller_ref(&svc)];
+                    updated.endpoints = Some(want.endpoints.clone());
+                    updated.ports = Some(want.ports.clone());
+                    // Upstream controller bootstrap RBAC grants `update` without `patch`.
+                    let written = self
+                        .ctx
+                        .sink
+                        .update_typed(
+                            &self.ctx.request,
+                            &updated,
+                            &rk_client_api::UpdateOptions::default(),
+                        )
+                        .await?;
                     self.tracker.wrote(key, &written);
                 }
                 None => to_create.push(want),

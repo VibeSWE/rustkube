@@ -358,19 +358,20 @@ fn read_bounded<R: io::Read>(
     Ok(Bytes::from(out))
 }
 
-impl MetricsSource for KubeletHttpsSource {
-    fn node_name(&self) -> &str {
-        &self.node
-    }
-
-    fn scrape(&self) -> BoxFuture<'_, Result<ResourceSample>> {
+impl KubeletHttpsSource {
+    fn scrape_inner(&self, permit: Option<crate::source::ScrapePermit>) -> BoxFuture<'_, Result<ResourceSample>> {
         Box::pin(async move {
             let limits = self.limits;
             tokio::time::timeout(self.timeout, async move {
                 let (raw_body, encoding) = self.fetch_raw().await?;
+                // Move the concurrency permit into the blocking decode task so
+                // a scrape timeout cannot free the slot while decompression and
+                // Prometheus parsing are still running on the blocking pool.
                 tokio::task::spawn_blocking(move || {
-                    let body = decompress_body(raw_body, encoding, limits.max_bytes)?;
-                    parse_resource_metrics(&body, &limits)
+                    let res = decompress_body(raw_body, encoding, limits.max_bytes)
+                        .and_then(|body| parse_resource_metrics(&body, &limits));
+                    drop(permit);
+                    res
                 })
                 .await
                 .map_err(|e| {
@@ -388,6 +389,23 @@ impl MetricsSource for KubeletHttpsSource {
                 )
             })?
         })
+    }
+}
+
+impl MetricsSource for KubeletHttpsSource {
+    fn node_name(&self) -> &str {
+        &self.node
+    }
+
+    fn scrape(&self) -> BoxFuture<'_, Result<ResourceSample>> {
+        self.scrape_inner(None)
+    }
+
+    fn scrape_with_permit(
+        &self,
+        permit: crate::source::ScrapePermit,
+    ) -> BoxFuture<'_, Result<ResourceSample>> {
+        self.scrape_inner(Some(permit))
     }
 }
 

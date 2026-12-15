@@ -353,7 +353,7 @@ async fn r3_p1_3_malformed_list_response_regates_gc() {
     })
     .await;
     server.codec_list("batch", "jobs", true);
-    server.error_watches("batch", "jobs");
+    server.end_watches("batch", "jobs");
     eventually(&server, "mlr", "malformed LIST re-gates the GC", || {
         !state.monitors_synced()
     })
@@ -402,7 +402,7 @@ async fn r3_p1_4_uid_less_relist_keeps_known_blocker() {
     })
     .await;
     server.blank_uid("batch", "jobs", "blocker", true);
-    server.error_watches("batch", "jobs");
+    server.end_watches("batch", "jobs");
     eventually(&server, "nouid", "UID-less relist re-gates the GC", || {
         !state.monitors_synced()
     })

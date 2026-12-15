@@ -25,9 +25,7 @@ use rk_api_core::{
     ServicePort,
 };
 use rk_api_meta::{DeleteOptions, Preconditions};
-#[cfg(test)]
-use rk_client_api::UpdateOptions;
-use rk_client_api::{CreateOptions, NamespaceScope, RkClient};
+use rk_client_api::{CreateOptions, NamespaceScope, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -651,37 +649,6 @@ where
         Ok(ctrl)
     }
 
-    async fn patch_endpoints(&self, cur: &EpObj, next: &EpObj) -> Result<EpObj, ControllerError> {
-        let mut meta = crate::patch::meta_precondition(&cur.metadata);
-        if let Some(diff) = crate::patch::string_map_diff(
-            cur.metadata.labels.as_ref(),
-            next.metadata.labels.as_ref(),
-        ) {
-            meta.insert("labels".to_owned(), serde_json::Value::Object(diff));
-        }
-        if let Some(diff) = crate::patch::string_map_diff(
-            cur.metadata.annotations.as_ref(),
-            next.metadata.annotations.as_ref(),
-        ) {
-            meta.insert("annotations".to_owned(), serde_json::Value::Object(diff));
-        }
-        let mut root = serde_json::Map::new();
-        root.insert("metadata".to_owned(), serde_json::Value::Object(meta));
-        root.insert(
-            "subsets".to_owned(),
-            crate::patch::encode_message_array(&next.subsets)?,
-        );
-        let bytes = crate::patch::encode_root(root)?;
-        crate::patch::send_object_patch::<S, Endpoints>(
-            &self.ctx.sink,
-            &self.ctx.request,
-            &cur.metadata,
-            bytes,
-            || next.clone(),
-        )
-        .await
-    }
-
     /// Reconciles one `namespace/name` Service/Endpoints key.
     pub async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
         let Some(svc) = self.svc_lister.get(key.namespace(), key.name()) else {
@@ -782,12 +749,17 @@ where
             }
         }
 
-        let res = if let Some(cur) = current.as_ref() {
-            self.patch_endpoints(cur, &next).await
-        } else {
+        // Upstream controller bootstrap RBAC grants `update` (without `patch`)
+        // on Endpoints, so retain PUT/update for RBAC parity.
+        let res = if create {
             self.ctx
                 .sink
                 .create_typed(&self.ctx.request, &next, &CreateOptions::default())
+                .await
+        } else {
+            self.ctx
+                .sink
+                .update_typed(&self.ctx.request, &next, &UpdateOptions::default())
                 .await
         };
 

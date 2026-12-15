@@ -806,21 +806,19 @@ where
         if status == pdb.status {
             return Ok(());
         }
-        let bytes =
-            crate::patch::status_diff_patch_bytes(&pdb.metadata, &pdb.status, &status, None)?;
-        crate::patch::send_status_patch::<S, PodDisruptionBudget>(
-            &self.ctx.sink,
-            &self.ctx.request,
-            &pdb.metadata,
-            bytes,
-            || {
-                let mut updated = pdb.clone();
-                updated.status = status;
-                updated
-            },
-        )
-        .await
-        .map(|_| ())
+        let mut updated = pdb.clone();
+        updated.status = status;
+        // Upstream disruption-controller RBAC grants `update` (without `patch`)
+        // on `poddisruptionbudgets/status`.
+        self.ctx
+            .sink
+            .update_status(
+                &self.ctx.request,
+                &updated,
+                &rk_client_api::UpdateOptions::default(),
+            )
+            .await
+            .map(|_| ())
     }
 
     /// Upstream `syncStalePodDisruption`

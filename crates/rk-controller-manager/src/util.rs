@@ -511,6 +511,9 @@ pub fn labels_contain(
 #[must_use]
 pub(crate) fn meta_selector_to_soa(sel: Option<&LabelSelector>) -> Option<SoaLabelSelector> {
     let sel = sel?;
+    // Enforce the same qualified-name & label-value validation as
+    // `LabelSelector::matches` so invalid selectors never match via Bloom scan.
+    sel.validate().ok()?;
     let mut reqs = Vec::with_capacity(
         sel.match_labels.as_ref().map_or(0, BTreeMap::len) + sel.match_expressions.len(),
     );
@@ -627,14 +630,22 @@ pub(crate) fn claim_candidates<T: ApiKind>(
     if owner_uid.is_empty() {
         return lister.list_namespace(ns);
     }
-    let Ok(by_uid) = lister.by_index(INDEX_BY_OWNER_UID, owner_uid) else {
-        return lister.list_namespace(ns);
+    let snap = lister.snapshot();
+    let snap_gen = snap.generation();
+    let Ok(by_uid) = snap.by_index(INDEX_BY_OWNER_UID, owner_uid) else {
+        return snap.list_namespace(ns);
     };
     let mut owned: Vec<Arc<Kube<T>>> = by_uid
         .into_iter()
         .filter(|obj| obj.metadata().namespace == ns)
         .collect();
     let matching = list_namespace_by_meta_selector(lister, ns, selector);
+    // If the informer updated/relisted between the owner-UID snapshot and the
+    // selector lookup, fall back to the single consistent snapshot so the union
+    // never mixes two incompatible generations (e.g. an atomic pod replacement).
+    if lister.snapshot().generation() != snap_gen {
+        return snap.list_namespace(ns);
+    }
     if owned.is_empty() {
         return matching;
     }

@@ -800,21 +800,16 @@ where
         if ns.status == status {
             return Ok(ns.clone());
         }
-        let bytes =
-            crate::patch::status_diff_patch_bytes(&ns.metadata, &ns.status, &status, None)?;
-        let patched = crate::patch::send_status_patch::<S, Namespace>(
-            &self.ctx.sink,
-            &self.ctx.request,
-            &ns.metadata,
-            bytes,
-            || {
-                let mut updated = ns.clone();
-                updated.status = status;
-                Kube::new(updated)
-            },
-        )
-        .await?;
-        Ok(patched.into_inner())
+        let mut updated = ns.clone();
+        updated.status = status;
+        let obj = Kube::new(updated);
+        // Upstream namespace-controller bootstrap RBAC grants `update` without `patch`.
+        let written = self
+            .ctx
+            .sink
+            .update_status(&self.ctx.request, &obj, &UpdateOptions::default())
+            .await?;
+        Ok(written.into_inner())
     }
 
     async fn finalize(&self, ns: &Namespace) -> Result<(), ControllerError> {
