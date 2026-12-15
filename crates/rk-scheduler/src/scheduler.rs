@@ -2488,10 +2488,8 @@ impl<K: Clock> SchedulerCore<K> {
         let Some(g) = self.renewal.as_mut() else {
             return false;
         };
-        if let Some(old) = g.uid_of.get(&m.name).filter(|u| **u != m.uid).cloned() {
-            let _replaced = g.release(&old);
-        }
-        match g.held.get_mut(&m.uid) {
+        let key = g.uid_of.get(&m.name).cloned().unwrap_or_else(|| m.uid.clone());
+        match g.held.get_mut(&key) {
             Some(h) => {
                 h.last = Some(Arc::clone(obj));
                 true
