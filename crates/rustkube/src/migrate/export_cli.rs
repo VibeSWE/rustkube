@@ -371,6 +371,19 @@ fn export_ok_json(
             "skipped",
             u64::try_from(r.skipped.len()).unwrap_or(u64::MAX),
         )
+        .bool("import_baseline", r.import_baseline)
+        .raw(
+            "rbac_restored",
+            &crate::json::array(r.rbac_restored.iter().map(|k| crate::json::string(k))),
+        )
+        .raw(
+            "rbac_kept_unlabelled",
+            &crate::json::array(
+                r.rbac_kept_unlabelled
+                    .iter()
+                    .map(|k| crate::json::string(k)),
+            ),
+        )
         .num("head_rev", m.head_rev)
         .num("compacted_rev", m.compacted_rev)
         .num("snapshot_bytes", m.snapshot_bytes)
@@ -459,6 +472,24 @@ fn print_export_ok(
         "  revisions: head {}, compacted {}; {} bytes, sha256 {}",
         m.head_rev, m.compacted_rev, m.snapshot_bytes, m.snapshot_sha256
     )?;
+    // ROLLBACK-RBAC-RESIDUE: RBAC goes back as the import baseline plus the
+    // window's changes; RustKube's own grants are in the skipped list.
+    writeln!(
+        out,
+        "  rbac: {} restored to the import baseline{}",
+        r.rbac_restored.len(),
+        if r.import_baseline {
+            ""
+        } else {
+            " (no import baseline: RustKube's grants left out, K3s recreates its defaults)"
+        }
+    )?;
+    for k in &r.rbac_kept_unlabelled {
+        writeln!(
+            out,
+            "  warning: {k} is named like a RustKube grant but lacks its bootstrap label: kept"
+        )?;
+    }
     // RC16FA-11: every node-local PV goes back pinned to one node, as a source
     // K3s refuses to mount where its directory is missing instead of creating
     // an empty one. ROLLBACK-PV-LOCAL-SPEC: an adopted `spec.local` PV goes back unchanged
