@@ -403,12 +403,13 @@ pub struct Mount {
     /// container can write — resolves `subPath` with `RESOLVE_NO_SYMLINKS`.
     pub atomic_writer: bool,
     /// The kubelet may create a missing writable `subPath` beneath this
-    /// volume root ([`Mount::open_source`]). Set **only** for roots the
-    /// kubelet materialised itself under its own pods directory (`emptyDir`,
-    /// published CSI volumes) — never for a pod-supplied `hostPath`, whose
-    /// root the out-of-process runtime may still refuse (`--volume-root`):
-    /// the kubelet never writes beneath a host directory before the runtime
-    /// authorised the mount.
+    /// volume root ([`Mount::open_source`]). Set for roots the kubelet
+    /// materialised itself under its own pods directory (`emptyDir`,
+    /// published CSI volumes) and for pod-supplied `hostPath` roots
+    /// (upstream `makeMounts` -> `SafeMakeDir` creates the `subPath` for
+    /// every volume type): creation always goes through the pinned root fd
+    /// with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, never outside it, and
+    /// never for a read-only mount.
     pub create_missing_sub_path: bool,
     /// `true` when backed by a `hostPath` volume (may live outside the
     /// kubelet's `--volume-root`, verified by its pinned `root` identity).
@@ -449,13 +450,16 @@ impl Mount {
     /// [`Self::atomic_writer`] volumes drop `RESOLVE_NO_SYMLINKS`, still
     /// failing escapes with `EXDEV`), yielding an `O_PATH` fd the runtime
     /// binds via `open_tree` / `/proc/self/fd`. For writable non-atomic-writer
-    /// mounts on a kubelet-managed root (`!read_only && !atomic_writer &&
-    /// create_missing_sub_path`), a missing `subPath` (`ENOENT`) is created
-    /// safely beneath the pinned root via [`rk_mount::ensure_dir_beneath_strict`]
-    /// (never following symlinks, inheriting the volume root's permission
-    /// and `setgid` bits — [`sub_path_dir_mode`]). A `hostPath` root is never
-    /// written to: a missing `subPath` there fails like any other. The
-    /// out-of-process runtime re-applies the strict open policy at launch time.
+    /// mounts on a kubelet-managed or `hostPath` root (`!read_only &&
+    /// !atomic_writer && create_missing_sub_path`), a missing `subPath`
+    /// (`ENOENT`) is created safely beneath the pinned root via
+    /// [`rk_mount::ensure_dir_beneath_strict`] (never following symlinks,
+    /// inheriting the volume root's permission and `setgid` bits —
+    /// [`sub_path_dir_mode`]). Upstream does the same for every volume type
+    /// (`makeMounts` -> `SafeMakeDir`); confinement is unchanged because the
+    /// walk is fd-only beneath the pinned root. A read-only mount never
+    /// creates anything. The out-of-process runtime re-applies the strict
+    /// open policy at launch time.
     ///
     /// An empty `subPath` binds the pinned root itself (a duplicate of the
     /// pinned fd, never a `"."` lookup), so whole-file volumes such as
@@ -490,8 +494,8 @@ impl Mount {
                 }) if !self.read_only && self.create_missing_sub_path => {
                     // Upstream `pkg/kubelet/kubelet_pods.go` (`makeMounts` ->
                     // `SafeMakeDir`): create a missing `subPath` directory
-                    // beneath a writable kubelet-managed volume root,
-                    // inheriting the root's permission + `setgid` bits
+                    // beneath a writable kubelet-managed or `hostPath` volume
+                    // root, inheriting the root's permission + `setgid` bits
                     // (falling back to `0o750`), without ever following
                     // symlinks or escaping `root`.
                     rk_mount::rustix::fs::fstat(root)

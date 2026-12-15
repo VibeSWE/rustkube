@@ -1005,13 +1005,17 @@ fn local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only() {
     assert!(!gone.exists(), "a local PV path is never created");
 }
 
-/// Astra R1 P1 (rule 2): a pod-supplied `hostPath` root (here a host
-/// directory outside any runtime `--volume-root`) is never written to by the
-/// kubelet: a missing writable `subPath` fails closed instead of being
-/// created on the host, both for a hand-built mount and through
-/// `container_mounts`, while an `emptyDir` of the same pod still gets it.
+/// Upstream parity (`pkg/kubelet/kubelet_pods.go` `makeMounts` ->
+/// `SafeMakeDir`): a missing writable `subPath` beneath a pod-supplied
+/// `hostPath` root is created through the pinned root fd
+/// (`openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`), inheriting the root's
+/// mode; a symlink in the root or `..` still cannot steer creation out of
+/// it, a read-only mount creates nothing, and the `hostPath` root itself
+/// stays non-kubelet-managed (it is staged for the runtime by pinned inode).
 #[test]
-fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
+fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
+    use std::os::unix::fs::MetadataExt;
+
     use rk_kubelet::ErrorKind;
     use rk_kubelet::runtime::Mount;
     use rk_kubelet::volumes::{VolumeKind, VolumePlan, container_mounts};
@@ -1040,6 +1044,9 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
         },
     ];
     let vols = mgr.setup("pod-hostpath-subpath-1", &plans).expect("setup");
+    // The hostPath root is not a kubelet-materialised volume (it is neither
+    // handed over as a private path nor removed on teardown); the creation
+    // allowance comes from `host_paths`, not from `kubelet_managed`.
     assert!(!vols.kubelet_managed.contains("host"));
     assert!(vols.kubelet_managed.contains("scratch"));
 
@@ -1072,17 +1079,53 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
         .expect("host mount");
     assert!(!host.read_only && !host.atomic_writer);
     assert!(
-        !host.create_missing_sub_path,
-        "hostPath is never kubelet-managed"
+        host.create_missing_sub_path,
+        "a writable hostPath subPath is created like upstream"
     );
-    let e = host.open_source().expect_err("missing hostPath subPath");
-    assert_eq!(e.kind(), ErrorKind::Config, "{}", e.detail());
-    assert!(
-        !host_dir.join("created").exists(),
-        "the kubelet must never create a directory beneath a hostPath root"
+    let fd = host.open_source().expect("hostPath subPath auto-mkdir");
+    let made = host_dir.join("created/by/kubelet");
+    let pinned = std::fs::File::from(fd).metadata().expect("fstat resolved");
+    let on_disk = std::fs::metadata(&made).expect("stat created");
+    assert!(on_disk.is_dir());
+    assert_eq!(on_disk.mode() & 0o7777, 0o777, "root mode inherited");
+    assert_eq!(
+        (pinned.dev(), pinned.ino()),
+        (on_disk.dev(), on_disk.ino()),
+        "the bind source is the created directory"
     );
+    // The second container of the upstream test mounts the same hostPath
+    // without a subPath and reads what the first wrote through it.
+    std::fs::write(made.join("test-file"), b"mount-tester new file").expect("write");
+    assert_eq!(
+        std::fs::read(host_dir.join("created/by/kubelet/test-file")).expect("read"),
+        b"mount-tester new file"
+    );
+    // A symlink planted in the (container-writable) hostPath root never
+    // steers creation or resolution outside it.
+    std::os::unix::fs::symlink("/etc", host_dir.join("evil")).expect("symlink");
+    for escape in ["evil/rk-never-created", "../outside"] {
+        let m = Mount {
+            sub_path: escape.to_owned(),
+            ..host.clone()
+        };
+        let e = m.open_source().expect_err(escape);
+        assert_eq!(e.kind(), ErrorKind::Config, "{escape}: {}", e.detail());
+    }
+    assert!(!std::path::Path::new("/etc/rk-never-created").exists());
+    assert!(!root.join("outside").exists());
+    // A read-only mount never creates a missing subPath.
+    let ro = Mount {
+        sub_path: "read-only/missing".to_owned(),
+        read_only: true,
+        ..host.clone()
+    };
+    assert_eq!(
+        ro.open_source().map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Config)
+    );
+    assert!(!host_dir.join("read-only").exists());
     // Even a hand-built writable mount of the hostPath handle without the
-    // kubelet-managed flag creates nothing.
+    // creation flag creates nothing.
     let hand = Mount {
         host_path: host_dir.clone(),
         root: vols.handles.get("host").cloned(),
@@ -1099,11 +1142,7 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
         hand.open_source().map_err(|e| e.kind()).err(),
         Some(ErrorKind::Config)
     );
-    assert_eq!(
-        std::fs::read_dir(&host_dir).expect("read host dir").count(),
-        0,
-        "host directory untouched"
-    );
+    assert!(!host_dir.join("other").exists());
     // The kubelet-managed emptyDir of the same pod still auto-creates.
     let scratch_mount = mounts
         .iter()

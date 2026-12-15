@@ -4738,12 +4738,16 @@ mod tests {
         assert!(spec.unmasked_proc_mount);
     }
 
-    /// Astra R1 P1 (rule 2): mapping a writable `hostPath` mount whose
-    /// `subPath` is missing fails before the runtime is contacted and never
-    /// creates the directory on the host (the kubelet only auto-creates
-    /// beneath kubelet-managed roots).
+    /// Upstream parity: mapping a writable `hostPath` mount whose `subPath`
+    /// is missing has it created strictly beneath the pinned root
+    /// (`Mount::open_source`) before the runtime is contacted; `mount_spec`
+    /// then hands the resolved inode over by fd (`source_fd`, `host_path`, an
+    /// empty `sub_path` and a matching `root_identity`). A hand-built mount
+    /// that does not allow creation still fails and creates nothing.
     #[test]
-    fn host_path_mount_spec_never_creates_a_missing_sub_path() {
+    fn host_path_mount_spec_creates_a_missing_sub_path_by_fd() {
+        use std::os::unix::fs::MetadataExt as _;
+
         let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-hp-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("host dir");
@@ -4761,13 +4765,27 @@ mod tests {
             read_only: false,
             atomic_writer: false,
             kubelet_managed: false,
-            create_missing_sub_path: false,
+            create_missing_sub_path: true,
             is_host_path: true,
             propagation: Default::default(),
         };
-        let e = mount_spec(&m).expect_err("missing hostPath subPath");
+        let spec = mount_spec(&m).expect("hostPath subPath is created");
+        assert!(spec.source_fd && spec.host_path);
+        assert!(spec.sub_path.is_empty());
+        let made = dir.join("made/by/kubelet");
+        let on_disk = std::fs::metadata(&made).expect("created");
+        assert!(on_disk.is_dir());
+        assert_eq!(
+            spec.root_identity,
+            Some((on_disk.dev(), on_disk.ino())),
+            "the passed fd is the created directory"
+        );
+        let mut hand = m.clone();
+        hand.sub_path = "other".to_owned();
+        hand.create_missing_sub_path = false;
+        let e = mount_spec(&hand).expect_err("missing hostPath subPath");
         assert_eq!(e.kind(), ErrorKind::Config);
-        assert!(!dir.join("made").exists(), "nothing created on the host");
+        assert!(!dir.join("other").exists(), "nothing created on the host");
         std::fs::remove_dir_all(&dir).ok();
     }
 
