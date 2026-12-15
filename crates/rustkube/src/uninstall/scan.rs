@@ -162,8 +162,16 @@ pub use crate::service::systemd_booted;
 /// `KillMode=process` a stop leaves the detached anchor / rt running there.
 #[must_use]
 pub fn stray_pids(exes: &[PathBuf], runtime_cgroups: &[PathBuf]) -> Vec<u32> {
+    stray_pids_at(Path::new("/proc"), exes, runtime_cgroups)
+}
+
+pub(super) fn stray_pids_at(
+    procfs: &Path,
+    exes: &[PathBuf],
+    runtime_cgroups: &[PathBuf],
+) -> Vec<u32> {
     let me = std::process::id();
-    let Ok(rd) = std::fs::read_dir("/proc") else {
+    let Ok(rd) = std::fs::read_dir(procfs) else {
         return Vec::new();
     };
     let ids: Vec<(u64, u64)> = exes
@@ -176,7 +184,7 @@ pub fn stray_pids(exes: &[PathBuf], runtime_cgroups: &[PathBuf]) -> Vec<u32> {
         })
         .collect();
     let ours = |pid: u32| {
-        let link = format!("/proc/{pid}/exe");
+        let link = procfs.join(format!("{pid}/exe"));
         std::fs::read_link(&link).is_ok_and(|exe| exes.iter().any(|b| is_exe(&exe, b)))
             || std::fs::metadata(&link).is_ok_and(|m| {
                 use std::os::unix::fs::MetadataExt as _;
@@ -189,7 +197,8 @@ pub fn stray_pids(exes: &[PathBuf], runtime_cgroups: &[PathBuf]) -> Vec<u32> {
         .filter(|&pid| pid != me)
         .filter(|&pid| ours(pid))
         .filter(|&pid| {
-            let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+            let cg =
+                std::fs::read_to_string(procfs.join(format!("{pid}/cgroup"))).unwrap_or_default();
             !in_cgroups(&cg, runtime_cgroups)
         })
         .collect();
