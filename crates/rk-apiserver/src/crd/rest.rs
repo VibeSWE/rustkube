@@ -42,9 +42,9 @@ use serde_json::{Map, Value};
 
 use super::convert_ctx::with_conversions;
 use super::object::{
-    CrRetype, Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, encode_storage,
-    field_of, get_path, meta_of, put_status, set_meta, set_path, set_rv, spec_view, splice_storage,
-    status_replays, stored_meta, validate,
+    CrRetype, Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, decode_write,
+    encode_storage, field_of, get_path, meta_of, put_status, ratchet_applied, set_meta, set_path,
+    set_rv, spec_view, splice_storage, status_replays, stored_meta, validate,
 };
 use super::terminating_error;
 use super::watch::WatchTarget;
@@ -2109,7 +2109,14 @@ where
         check_write_options("CreateOptions", c.q().field_manager)?;
         Self::check_not_terminating(&r.crd, "create")?;
         let fv = c.q().field_validation;
-        let (mut obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
+        // F-320 audit2 R7-1: stored data the body leaves unchanged survives
+        // (only schemas where request pruning can differ read it first).
+        let old = if r.ver.schema.has_stored_relaxation() {
+            self.cr_fetch(r, c.ns, c.name()).await.ok().map(|(_, v)| v)
+        } else {
+            None
+        };
+        let (mut obj, mut warnings) = decode_write(&r.ver, c.req.body, fv, old.as_ref())?;
         check_gvk(&obj, &r.crd, &r.ver)?;
         let mut meta = meta_of(&obj, fv, &mut warnings)?;
         if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, false) {
@@ -2716,7 +2723,10 @@ where
             } else {
                 r.ver.as_ref()
             };
-            let (mut obj, w2) = decode_body(decode_ver, &patched, fv).map_err(|e| {
+            // F-320 audit2 R7-1: stored data the patch leaves unchanged
+            // survives the request pruning of the patched object.
+            let old = (decode_ver.name == r.ver.name).then_some(&cur);
+            let (mut obj, w2) = decode_write(decode_ver, &patched, fv, old).map_err(|e| {
                 map_cr_patch_decode_err(c.req.body, "failed to decode patched object", e)
             })?;
             warnings.extend(w2);
@@ -2833,7 +2843,8 @@ where
             };
             let obj: Value = serde_json::from_slice(&applied.json)
                 .map_err(|e| ApiError::internal(format!("failed to decode applied object: {e}")))?;
-            let mut obj = with_conversions(|| convert(obj.clone(), &r.crd, &r.ver)).await?;
+            let obj = with_conversions(|| convert(obj.clone(), &r.crd, &r.ver)).await?;
+            let mut obj = ratchet_applied(obj, &r.ver, live.as_ref().map(|(_, v)| v))?;
             check_gvk(&obj, &r.crd, &r.ver)?;
             let mut meta = stored_meta(&obj)?;
             meta.managed_fields = applied.managed;
