@@ -7935,3 +7935,282 @@ async fn r10_a_republish_of_an_attachable_volume_never_waits_on_the_report_gate(
     .await;
     assert_eq!(d.call_count(NODE_STAGE_VOLUME), 1);
 }
+
+/// RC16FC-05-R10-03. The same actor first discovers the publication,
+/// then the global journal. The second pass must retain both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_03_repaired_global_journal_joins_the_recovered_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("rescan.csi", true, &mounts);
+    let p = uid("a");
+    let first = manager(&root, in_process(&[&d]), &mounts);
+    first
+        .add_pod(&pod("a").with_volume("data", pv("rescan.csi", "h")))
+        .unwrap();
+    first.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    let dir = first.paths().csi_global_dir("rescan.csi", "h");
+    drop(first);
+    let file = dir.join("vol_data.json");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"{bad").unwrap();
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    assert_eq!(mgr.reconstruct().await.unwrap().published, 1);
+    assert!(mgr.reconstruction_synced().is_err());
+    std::fs::write(&file, bytes).unwrap();
+    assert_eq!(mgr.reconstruct().await.unwrap().staged, 1);
+    mgr.reconstruction_synced().unwrap();
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    let key = UniqueVolumeName::csi("rescan.csi", "h");
+    assert!(
+        mgr.csi_volumes_in_use().contains(&key.as_str().to_owned()),
+        "clean rescan forgot the stage after unpublish"
+    );
+    assert!(
+        mgr.csi_holders()
+            .contains_key(&("rescan.csi".into(), "h".into()))
+    );
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
+    wait_volume_gone(&mgr, &key).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert!(d.staged().is_empty());
+}
+
+/// RC16FC-05-R10-05. Suspend the successor's lookup across the last
+/// unpublish. An unresolved claim cannot match a PV omitted from the pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_05_a_stage_becoming_ownerless_mid_lookup_waits_for_a_fresh_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("pass.csi", true, &mounts);
+    let p = uid("a");
+    let first = manager(&root, in_process(&[&d]), &mounts);
+    first
+        .add_pod(&pod("a").with_volume("data", pv("pass.csi", "h")))
+        .unwrap();
+    first.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    drop(first);
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    assert_eq!(mgr.reconstruct().await.unwrap().published, 1);
+    assert!(mgr.unowned_stage_candidates().is_empty());
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    assert!(
+        mgr.confirm_unowned_stages(&none()).is_empty(),
+        "stale pass authorized a newly ownerless stage"
+    );
+    assert!(mgr.complete_population(&none()).is_err());
+    assert_eq!(
+        mgr.unowned_stage_candidates(),
+        vec![("h".to_owned(), "pv-h".to_owned())]
+    );
+    let wanted = [("pass.csi".to_owned(), "h".to_owned())]
+        .into_iter()
+        .collect();
+    assert!(mgr.confirm_unowned_stages(&wanted).is_empty());
+    assert!(mgr.complete_population(&wanted).is_err());
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert_eq!(mgr.unowned_stage_candidates().len(), 1);
+    assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
+    wait_volume_gone(&mgr, &UniqueVolumeName::csi("pass.csi", "h")).await;
+}
+
+async fn teardown_replacement(during: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("conflict.csi", true, &mounts);
+    let p = uid("a");
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    let target = mgr.paths().csi_publish_target(&p, "pv-h");
+    let dir = target.parent().unwrap().to_owned();
+    let mirror = mounts.0.clone();
+    let saved = Arc::new(std::sync::Mutex::new(None));
+    let hold = Arc::clone(&saved);
+    d.set_mount_hook(move |ev| {
+        mirror.apply(ev);
+        if matches!(
+            (during, ev),
+            (false, MountEvent::Published { .. }) | (true, MountEvent::Unpublished { .. })
+        ) {
+            let mut j = VolData::load(&dir).unwrap().unwrap();
+            if during {
+                j.pv_name = "other-pv".into();
+            } else {
+                j.volume_handle = "h-other".into();
+            }
+            j.store(&dir).unwrap();
+            *hold.lock().unwrap() = Some(std::fs::read(dir.join("vol_data.json")).unwrap());
+        }
+    });
+    mgr.add_pod(&pod("a").with_volume("data", pv("conflict.csi", "h")))
+        .unwrap();
+    let key = UniqueVolumeName::csi("conflict.csi", "h");
+    if during {
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    } else {
+        wait_until("completion refused the conflicting handle", || {
+            last_error_contains(&mgr, &key, "h-other")
+        })
+        .await;
+    }
+    mgr.remove_pod(&p);
+    assert!(
+        !mgr.wait_for_pod_volumes_torn_down(&p, Duration::from_millis(1250))
+            .await,
+        "cleanup acknowledged a conflicting journal"
+    );
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), usize::from(during));
+    assert_eq!(
+        std::fs::read(target.parent().unwrap().join("vol_data.json")).unwrap(),
+        saved.lock().unwrap().clone().unwrap()
+    );
+    assert!(last_error_contains(
+        &mgr,
+        &key,
+        if during { "other-pv" } else { "h-other" }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_06_a_refused_journal_is_preserved_on_removal() {
+    teardown_replacement(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_06_a_replacement_during_unpublish_is_preserved() {
+    teardown_replacement(true).await;
+}
+
+/// RC16FC-05-R10-07. The first replacement does not make a second
+/// replacement safe, even after a restart with a durable teardown intent.
+async fn conflicting_stage(replace_again: bool, restart: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("guard.csi", true, &mounts);
+    let spec = |p: &str| pod(p).with_volume("data", pv("guard.csi", "h"));
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    mgr.add_pod(&spec("a")).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&uid("a"), T)
+        .await
+        .unwrap();
+    let dir = mgr.paths().csi_global_dir("guard.csi", "h");
+    let at = mgr.paths().csi_staging_path("guard.csi", "h");
+    let key = UniqueVolumeName::csi("guard.csi", "h");
+    let mut record = VolData::load(&dir).unwrap().unwrap();
+    let replace = |name: &str| {
+        std::fs::rename(&at, dir.join(name)).unwrap();
+        std::fs::create_dir(&at).unwrap();
+        std::fs::write(at.join("sentinel"), b"other").unwrap();
+    };
+    replace("original");
+    mgr.add_pod(&spec("b")).unwrap();
+    wait_until("initial root rejected", || {
+        last_error_contains(&mgr, &key, "rejected")
+    })
+    .await;
+    if replace_again {
+        replace("x");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            d.call_count(NODE_STAGE_VOLUME),
+            1,
+            "restaged onto a second conflicting root"
+        );
+        assert_eq!(
+            VolData::load(&dir).unwrap().unwrap().stage_generation,
+            record.stage_generation
+        );
+    }
+    let mgr = if restart {
+        drop(mgr);
+        record.state = JournalState::TearingDown;
+        record.store(&dir).unwrap();
+        let mgr = manager(&root, in_process(&[&d]), &mounts);
+        mgr.reconstruct().await.unwrap();
+        mgr
+    } else {
+        mgr
+    };
+    mgr.remove_pod(&uid("b"));
+    mgr.remove_pod(&uid("a"));
+    assert!(mgr.wait_for_pod_volumes_torn_down(&uid("a"), T).await);
+    drop(mgr.confirm_unowned_stages(&none()));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        d.call_count(NODE_UNSTAGE_VOLUME),
+        0,
+        "unstaged a foreign mounted root"
+    );
+    assert_eq!(std::fs::read(at.join("sentinel")).unwrap(), b"other");
+    assert!(last_error_contains(&mgr, &key, "rejected"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_07_unstage_never_uses_a_rejected_root() {
+    conflicting_stage(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_07_a_second_replacement_is_still_foreign() {
+    conflicting_stage(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_07_teardown_intent_cannot_bless_a_replacement_on_restart() {
+    conflicting_stage(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_11_an_unreadable_pending_record_preserves_the_owed_walk() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let gid = std::fs::metadata(tmp.path()).unwrap().gid();
+    let mounts = FakeMounts::default();
+    let d = owning_driver("own.csi", &mounts);
+    let backend = in_process(&[&d]);
+    let a = uid("a");
+    let mgr1 = manager(&root, backend.clone(), &mounts);
+    mgr1.add_pod(&local_policy_pod_of("a", "h-int", gid))
+        .unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let ta = mgr1.paths().csi_publish_target(&a, "pv-h-int");
+    drop(mgr1);
+
+    // The crash: the bind is live, the walk owed (not started, or only
+    // part done: `child` owned, `private` not yet).
+    interrupt_publication(ta.parent().unwrap());
+    let private = ta.join("private");
+    std::fs::write(&private, b"x").unwrap();
+    set_mode(&private, 0o600);
+    set_mode(&ta.join("child"), 0o600);
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    mgr2.reconstruct().await.unwrap();
+    let file = ta.parent().unwrap().join("vol_data.json");
+    let saved = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"{malformed").unwrap();
+    mgr2.add_pod(&local_policy_pod_of("a", "h-int", gid))
+        .unwrap();
+    assert!(
+        mgr2.wait_for_pod_volumes_mounted(&a, Duration::from_millis(1250))
+            .await
+            .is_err(),
+        "handed off despite unreadable pending ownership"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"{malformed");
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 1);
+    std::fs::write(&file, saved).unwrap();
+    mgr2.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    assert_eq!(
+        (mode_of(&ta.join("child")), mode_of(&private)),
+        (0o660, 0o660),
+        "the owed walk was skipped (its own pending bind counted as sharing)"
+    );
+}
