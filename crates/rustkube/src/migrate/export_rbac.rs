@@ -69,6 +69,7 @@ pub(crate) enum Decision {
 pub(crate) struct RbacRollback {
     baseline: Baseline,
     owned: ControlPlaneRbac,
+    converged: BTreeSet<String>,
 }
 
 enum Obj {
@@ -349,6 +350,7 @@ fn rustkube_delta(
     live: &View<'_>,
     exp: &View<'_>,
     generated: bool,
+    converged: bool,
 ) -> Result<(), String> {
     use rustkube_server_single::authz::{ROLE_BOOTSTRAP, ROLE_RBAC_SYNCER};
     if live.meta.name != exp.meta.name
@@ -396,7 +398,7 @@ fn rustkube_delta(
         let rewrite = cluster
             && matches!(name, "system:node" | ROLE_RBAC_SYNCER | ROLE_BOOTSTRAP)
             && set(l) == set(e);
-        let aggregate = cluster && live.agg.is_some() && live.agg == exp.agg;
+        let aggregate = id == ResourceId::ClusterRoles && live.agg.is_some() && converged;
         let unchanged = if generated { set(b) == set(l) } else { b == l };
         if !unchanged && !rewrite && !aggregate && !additive() {
             return Err("rules".to_owned());
@@ -404,13 +406,18 @@ fn rustkube_delta(
     }
     if base.subjects != live.subjects {
         let binding = id == ResourceId::ClusterRoleBindings && live.role_ref == exp.role_ref;
-        let mut added = live.subjects.iter().filter(|s| !base.subjects.contains(s));
+        // The node writer strips ALL node users, then appends at most one.
+        // An imported removal is ambiguous. Only allow the zero-to-one case
+        // after the entire, unchanged non-node sequence.
         let node = binding
             && name == "system:node"
-            && base.subjects.iter().all(|s| live.subjects.contains(s))
-            && added.clone().count() <= 1
-            && added.all(|s| {
-                s.kind == "User"
+            && !base
+                .subjects
+                .iter()
+                .any(|s| s.kind == "User" && s.name.starts_with("system:node:"))
+            && live.subjects.split_last().is_some_and(|(s, rest)| {
+                rest == base.subjects
+                    && s.kind == "User"
                     && s.namespace.is_empty()
                     && s.api_group == "rbac.authorization.k8s.io"
                     && s.name
@@ -429,6 +436,39 @@ impl RbacRollback {
         Self {
             baseline,
             owned: control_plane_rbac(),
+            converged: BTreeSet::new(),
+        }
+    }
+
+    /// Compute from the entire live graph, before filtering generated roles.
+    /// An incomplete graph cannot prove convergence. Use the controller's
+    /// ordered expansion, including nested selectors and user contributors.
+    pub(super) fn index_roles(&mut self, src: &super::export::RkSnapSource) {
+        use rk_controller_manager::clusterroleaggregation::rules_to_write;
+        let mut roles = Vec::new();
+        for kv in &src.kvs {
+            let Some(name) = kv.key.strip_prefix(b"/registry/clusterroles/") else {
+                continue;
+            };
+            let Ok((role, _)) = decode_typed::<ClusterRole>(&kv.value) else {
+                return;
+            };
+            if role.metadata.name.as_bytes() != name
+                || !role.metadata.namespace.is_empty()
+                || src.ttls.contains_key(&kv.key)
+            {
+                return;
+            }
+            roles.push(role);
+        }
+        for role in &roles {
+            let name = &role.metadata.name;
+            if role.aggregation_rule.is_some()
+                && self.owned.cluster_roles.contains_key(name)
+                && rules_to_write(&roles, name).is_none()
+            {
+                self.converged.insert(name.clone());
+            }
         }
     }
 
@@ -511,8 +551,15 @@ impl RbacRollback {
                     entry.kind
                 ));
             }
-            return match rustkube_delta(id, name, &exp.view(), &live_obj.view(), &exp.view(), true)
-            {
+            return match rustkube_delta(
+                id,
+                name,
+                &exp.view(),
+                &live_obj.view(),
+                &exp.view(),
+                true,
+                self.converged.contains(name),
+            ) {
                 Ok(()) => Decision::Drop(entry),
                 Err(field) => Decision::Refuse(format!(
                     "{} {name}: {field} differs from the generated grant; reconcile this edit before rollback",
@@ -530,6 +577,7 @@ impl RbacRollback {
             &live_obj.view(),
             &exp.view(),
             false,
+            self.converged.contains(name),
         ) {
             Ok(()) => Decision::Baseline,
             Err(field) => {
@@ -747,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregated_roles_ignore_controller_owned_rules() {
+    fn aggregate_changes_require_convergence() {
         let key = format!("{CR}admin");
         let mut base = owned_role("admin");
         assert!(base.aggregation_rule.is_some());
@@ -755,10 +803,10 @@ mod tests {
         let rb = rollback(&[(key.clone(), json(&base))]);
         let mut live = owned_role("admin");
         live.rules = Some(vec![rule("list", "secrets"), rule("get", "nodes")]);
-        assert_eq!(
+        assert!(matches!(
             decide(&rb, ResourceId::ClusterRoles, &key, &json(&live)),
-            Decision::Baseline
-        );
+            Decision::Refuse(_)
+        ));
     }
 
     #[test]

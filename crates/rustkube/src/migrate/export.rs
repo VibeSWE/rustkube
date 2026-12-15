@@ -182,9 +182,11 @@ pub struct ExportReport {
     /// ROLLBACK-RBAC-RESIDUE: whether the source carries a complete import
     /// baseline. Missing history cannot establish ownership of listed grants.
     pub import_baseline: bool,
-    /// RBAC objects (and the trust ConfigMap) exported as their
+    /// RBAC objects exported as their
     /// import-baseline bytes instead of RustKube's version.
     pub rbac_restored: Vec<String>,
+    /// ConfigMaps exported after reversing publisher-owned fields.
+    pub configmaps_rewritten: Vec<String>,
     /// Objects named like a RustKube control-plane grant but without its
     /// bootstrap label: kept as an administrator's object.
     pub rbac_kept_unlabelled: Vec<String>,
@@ -845,7 +847,7 @@ impl ExportPlanner<'_> {
             }
             Decision::Rewrite(bytes) => {
                 let out = self.as_stored(def.id, &bytes, key, ns, name)?;
-                self.report.rbac_restored.push(key.to_owned());
+                self.report.configmaps_rewritten.push(key.to_owned());
                 Some(out)
             }
             Decision::Baseline => {
@@ -998,6 +1000,7 @@ pub fn plan_export(
         },
     };
 
+    p.rbac.index_roles(src);
     let mut rest: Vec<(&ExportKv, &str)> = Vec::with_capacity(src.kvs.len());
     for kv in &src.kvs {
         let Ok(key) = core::str::from_utf8(&kv.key) else {

@@ -377,6 +377,14 @@ fn export_ok_json(
             &crate::json::array(r.rbac_restored.iter().map(|k| crate::json::string(k))),
         )
         .raw(
+            "configmaps_rewritten",
+            &crate::json::array(
+                r.configmaps_rewritten
+                    .iter()
+                    .map(|k| crate::json::string(k)),
+            ),
+        )
+        .raw(
             "rbac_kept_unlabelled",
             &crate::json::array(
                 r.rbac_kept_unlabelled
@@ -482,17 +490,17 @@ fn print_export_ok(
         "  revisions: head {}, compacted {}; {} bytes, sha256 {}",
         m.head_rev, m.compacted_rev, m.snapshot_bytes, m.snapshot_sha256
     )?;
-    // ROLLBACK-RBAC-RESIDUE: RBAC goes back as the import baseline plus the
-    // window's changes; RustKube's own grants are in the skipped list.
+    let history = if r.import_baseline {
+        "import history present"
+    } else {
+        "import history unavailable"
+    };
     writeln!(
         out,
-        "  rbac: {} restored to the import baseline{}",
+        "  rollback ({history}): {} RBAC objects restored, {} ConfigMaps rewritten, {} dropped",
         r.rbac_restored.len(),
-        if r.import_baseline {
-            ""
-        } else {
-            " (no import baseline: RustKube's grants left out, K3s recreates its defaults)"
-        }
+        r.configmaps_rewritten.len(),
+        r.residue_dropped.len(),
     )?;
     for d in &r.residue_dropped {
         writeln!(out, "  dropped {} {}: {}", d.kind, d.name, d.reason)?;

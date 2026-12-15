@@ -55,13 +55,12 @@ pub(super) fn decide(
         Ok(Action::Keep) => Decision::Live,
         Ok(Action::Drop) => Decision::Drop(entry),
         Ok(Action::Restore) => {
-            if live
-                .data
-                .iter()
-                .flat_map(|m| m.keys())
-                .any(|k| live.binary_data.as_ref().is_some_and(|m| m.contains_key(k)))
-            {
-                return refuse("restored data conflicts with binaryData");
+            // Each input may be valid even when their combination is not.
+            // Apply the same validation as create before target encoding.
+            if !rk_api_core::validation::validate_config_map(&live).is_empty() {
+                return refuse(
+                    "restored ConfigMap is invalid; check metadata, key collisions and the combined 1 MiB data and binaryData limit",
+                );
             }
             live.metadata.resource_version.clear();
             live.stamp_type_meta();
