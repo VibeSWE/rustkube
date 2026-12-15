@@ -42,9 +42,9 @@ use serde_json::{Map, Value};
 
 use super::convert_ctx::with_conversions;
 use super::object::{
-    CrRetype, Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, encode_storage,
-    field_of, get_path, meta_of, put_status, set_meta, set_path, set_rv, spec_view, splice_storage,
-    status_replays, stored_meta, validate,
+    CrRetype, Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, decode_write,
+    encode_storage, field_of, get_path, meta_of, put_status, ratchet_applied, set_meta, set_path,
+    set_rv, spec_view, splice_storage, status_replays, stored_meta, validate,
 };
 use super::terminating_error;
 use super::watch::WatchTarget;
@@ -2353,28 +2353,6 @@ where
     // UPDATE
     // -----------------------------------------------------------------------
 
-    async fn cr_update_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
-        let n = negotiate(c.req.accept, EndpointKind::Other)?;
-        check_write_options("UpdateOptions", c.q().field_manager)?;
-        let fv = c.q().field_validation;
-        let (mut obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
-        check_gvk(&obj, &r.crd, &r.ver)?;
-        let mut meta = meta_of(&obj, fv, &mut warnings)?;
-        if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, false) {
-            warnings.push(w_msg);
-            set_meta(&mut obj, &meta)?;
-        }
-        let w = CrWrite {
-            dry_run: c.q().dry_run(),
-            tracking: Tracking::Update(&c.manager),
-            identity: Some(c.req.identity),
-        };
-        let out = self
-            .cr_update_put(r, c.ns, c.name(), obj, meta, c.info.subresource, w)
-            .await?;
-        self.cr_object_reply(c, r, n, 200, &out, warnings)
-    }
-
     /// HTTP PUT on the main resource or `/status`: runs the `GuaranteedUpdate`
     /// loop (`is_put = true`, upstream
     /// `apiextensions-apiserver/pkg/registry/customresource/etcd.go:46-142`,
@@ -2384,19 +2362,66 @@ where
     /// non-empty body `metadata.uid` as the storage UID precondition (`409`),
     /// running mutating admission before the RV check, and retrying from the
     /// original input on CAS conflict.
-    #[allow(clippy::too_many_arguments)]
-    async fn cr_update_put(
-        &self,
+    async fn cr_update_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
+        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        check_write_options("UpdateOptions", c.q().field_manager)?;
+        let fv = c.q().field_validation;
+        let w = CrWrite {
+            dry_run: c.q().dry_run(),
+            tracking: Tracking::Update(&c.manager),
+            identity: Some(c.req.identity),
+        };
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
+            // F-320 R7-1: compare the original body with the same object
+            // used for admission and CAS. On a lost CAS retry both together.
+            let live = if r.ver.schema.has_stored_relaxation() {
+                Some(self.cr_fetch(r, c.ns, c.name()).await?)
+            } else {
+                None
+            };
+            let old = live.as_ref().map(|(_, obj)| obj);
+            let (mut obj, mut warnings) = decode_write(&r.ver, c.req.body, fv, old)?;
+            check_gvk(&obj, &r.crd, &r.ver)?;
+            let mut meta = meta_of(&obj, fv, &mut warnings)?;
+            if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, false) {
+                warnings.push(w_msg);
+                set_meta(&mut obj, &meta)?;
+            }
+            Self::cr_check_update_name(r, c.ns, c.name(), &mut meta)?;
+            if let Some(out) = Box::pin(self.cr_update_attempt(
+                r,
+                c.ns,
+                c.name(),
+                obj,
+                meta,
+                c.info.subresource,
+                w,
+                None,
+                live,
+            ))
+            .await?
+            {
+                return self.cr_object_reply(c, r, n, 200, &out, warnings);
+            }
+        }
+        Err(ApiError::patch_retry_timeout())
+    }
+
+    fn cr_check_update_name(
         r: &CrRef,
         ns: &str,
         name: &str,
-        new: Value,
-        nmeta: ObjectMeta,
-        sub: &str,
-        w: CrWrite<'_>,
-    ) -> ApiResult<Value> {
-        self.cr_update_with(r, ns, name, new, nmeta, sub, w, true)
-            .await
+        nmeta: &mut ObjectMeta,
+    ) -> ApiResult<()> {
+        ensure_ns(&r.crd, ns, nmeta)?;
+        if nmeta.name != name {
+            return Err(ApiError::bad_request(format!(
+                "the name of the object ({}) does not match the name on the URL ({name})",
+                nmeta.name
+            )));
+        }
+        Ok(())
     }
 
     /// Non-PUT update on the main resource, `/status`, or `/scale` (PATCH /
@@ -2409,59 +2434,17 @@ where
         ns: &str,
         name: &str,
         new: Value,
-        nmeta: ObjectMeta,
-        sub: &str,
-        w: CrWrite<'_>,
-    ) -> ApiResult<Value> {
-        self.cr_update_with(r, ns, name, new, nmeta, sub, w, false)
-            .await
-    }
-
-    /// Shared `GuaranteedUpdate` loop for CR main and `/status` PUTs
-    /// (`is_put = true`, upstream `registry/generic/registry/store.go:709-860`,
-    /// `storage/etcd3/store.go:510, 617`) and single-attempt non-PUT callers
-    /// (`is_put = false`).
-    #[allow(clippy::too_many_arguments)]
-    async fn cr_update_with(
-        &self,
-        r: &CrRef,
-        ns: &str,
-        name: &str,
-        new: Value,
         mut nmeta: ObjectMeta,
         sub: &str,
         w: CrWrite<'_>,
-        is_put: bool,
     ) -> ApiResult<Value> {
-        ensure_ns(&r.crd, ns, &mut nmeta)?;
-        if nmeta.name != name {
-            return Err(ApiError::bad_request(format!(
-                "the name of the object ({}) does not match the name on the URL ({name})",
-                nmeta.name
-            )));
-        }
-        if !is_put {
-            let Some(want) = parse_rv(&nmeta.resource_version)? else {
-                return Err(cr_unconditional_update_invalid(r, name));
-            };
-            return self
-                .cr_update_attempt(r, ns, name, new, nmeta, sub, w, Some(want), false)
-                .await?
-                .ok_or_else(|| ApiError::conflict_modified(r.gr(), name).storage_race());
-        }
-        // F-308: a lost CAS re-runs the PUT against the winning object
-        // (its resourceVersion check then decides) until the request
-        // deadline, like upstream `GuaranteedUpdate`.
-        let mut budget = PatchRetry::new();
-        while budget.next_round().await {
-            if let Some(out) = self
-                .cr_update_attempt(r, ns, name, new.clone(), nmeta.clone(), sub, w, None, true)
-                .await?
-            {
-                return Ok(out);
-            }
-        }
-        Err(ApiError::patch_retry_timeout())
+        Self::cr_check_update_name(r, ns, name, &mut nmeta)?;
+        let Some(want) = parse_rv(&nmeta.resource_version)? else {
+            return Err(cr_unconditional_update_invalid(r, name));
+        };
+        self.cr_update_attempt(r, ns, name, new, nmeta, sub, w, Some(want), None)
+            .await?
+            .ok_or_else(|| ApiError::conflict_modified(r.gr(), name).storage_race())
     }
 
     /// Executes one CR `GuaranteedUpdate` attempt. Returns `Ok(None)` on a CAS
@@ -2479,20 +2462,27 @@ where
         sub: &str,
         w: CrWrite<'_>,
         pre_want: Option<Revision>,
-        is_put: bool,
+        live: Option<(KvEntry, Value)>,
     ) -> ApiResult<Option<Value>> {
+        let is_put = pre_want.is_none();
         let key = r.key(ns, name);
-        let entry = self
-            .cr_entry(r, &key, name)
-            .await?
-            .ok_or_else(|| ApiError::not_found(r.gr(), name).storage_race())?;
-        if let Some(want) = pre_want {
-            if entry.mod_rev != want {
-                return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+        let (entry, old) = if let Some(live) = live {
+            live
+        } else {
+            let entry = self
+                .cr_entry(r, &key, name)
+                .await?
+                .ok_or_else(|| ApiError::not_found(r.gr(), name).storage_race())?;
+            if let Some(want) = pre_want {
+                if entry.mod_rev != want {
+                    return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+                }
             }
-        }
-        let rv = rv_string(entry.mod_rev);
-        let old = with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv)).await?;
+            let rv = rv_string(entry.mod_rev);
+            let old =
+                with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv)).await?;
+            (entry, old)
+        };
         let ometa = stored_meta(&old)?;
         if is_put && !nmeta.uid.is_empty() && nmeta.uid != ometa.uid {
             return Err(ApiError::update_precondition_uid(
@@ -2716,7 +2706,10 @@ where
             } else {
                 r.ver.as_ref()
             };
-            let (mut obj, w2) = decode_body(decode_ver, &patched, fv).map_err(|e| {
+            // F-320 audit2 R7-1: stored data the patch leaves unchanged
+            // survives the request pruning of the patched object.
+            let old = (decode_ver.name == r.ver.name).then_some(&cur);
+            let (mut obj, w2) = decode_write(decode_ver, &patched, fv, old).map_err(|e| {
                 map_cr_patch_decode_err(c.req.body, "failed to decode patched object", e)
             })?;
             warnings.extend(w2);
@@ -2833,7 +2826,8 @@ where
             };
             let obj: Value = serde_json::from_slice(&applied.json)
                 .map_err(|e| ApiError::internal(format!("failed to decode applied object: {e}")))?;
-            let mut obj = with_conversions(|| convert(obj.clone(), &r.crd, &r.ver)).await?;
+            let obj = with_conversions(|| convert(obj.clone(), &r.crd, &r.ver)).await?;
+            let mut obj = ratchet_applied(obj, &r.ver, live.as_ref().map(|(_, v)| v))?;
             check_gvk(&obj, &r.crd, &r.ver)?;
             let mut meta = stored_meta(&obj)?;
             meta.managed_fields = applied.managed;
