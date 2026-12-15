@@ -900,49 +900,41 @@ impl Planner {
         *self.report.resources.entry(resource).or_insert(0) += 1;
     }
 
-    /// Imports a CRD (or records its reject). F-329: a CRD value that cannot be
-    /// read as a CRD (whatever its form: upstream's `v1beta1` JSON, `v1` JSON
-    /// or protobuf, a bundle item; empty, damaged or undecodable), or that is
-    /// a legacy non-pruning CRD, is a mandatory reject: skipping it would
-    /// silently drop the CRD and every object of it.
+    /// Imports a CRD (or records its reject). F-329: every failure here is a
+    /// mandatory reject (A2-R8-1), through a successful compile and insert: a value
+    /// that cannot be read as a CRD (whatever its form: upstream's `v1beta1` JSON,
+    /// `v1` JSON or protobuf, a bundle item; empty, damaged or undecodable), a
+    /// legacy non-pruning CRD, a bad name or key, missing metadata, divergent
+    /// accepted names (a pending rename included), a validation or compile
+    /// failure. Skipping one would silently drop the CRD and every object of it,
+    /// so `--skip-rejects` never publishes a target without a rejected CRD.
     fn crd(&mut self, kv: &SourceKv, key: &str) {
         let name = key.strip_prefix(rk_crd::CRD_PREFIX).unwrap_or_default();
         let (plural, group) = name.split_once('.').unwrap_or((name, ""));
         let gp = (group.to_owned(), plural.to_owned());
-        let mut mandatory = true;
-        let r = self.crd_inner(kv, name, &mut mandatory);
+        let r = self.crd_inner(kv, name);
         self.crds.insert(
             gp,
             r.clone()
                 .map_err(|e| format!("its CustomResourceDefinition `{name}` was rejected: {e}")),
         );
-        match r {
-            Err(e) if mandatory => self.reject_mandatory(key, e),
-            Err(e) => self.reject(key, e),
-            Ok(_) => {}
+        if let Err(e) = r {
+            self.reject_mandatory(key, e);
         }
     }
 
-    fn crd_inner(
-        &mut self,
-        kv: &SourceKv,
-        name: &str,
-        mandatory: &mut bool,
-    ) -> Result<CompiledCrd, String> {
-        // `*mandatory` is set by the caller and stays set until the value has
-        // decoded (and transcoded) as a CRD RustKube can serve and its name rules
-        // and key pass.
+    fn crd_inner(&mut self, kv: &SourceKv, name: &str) -> Result<CompiledCrd, String> {
         let (c, m, v) = map_revs(kv, self.offset)?;
         let converted = super::crd_v1beta1::v1beta1_to_v1(&kv.value)
             .map_err(|e| format!("cannot convert from upstream storage: {e}"))?;
         let raw = converted.as_ref().map_or(kv.value.as_slice(), |c| &c.json);
         let (mut crd, d) = decode_typed::<CustomResourceDefinition>(raw)?;
+        super::crd_v1beta1::encoded_v1_has_no_repeated_members(&crd)?;
         // Whatever the source form (v1beta1, v1 JSON or protobuf, bundle).
         if crd.spec.preserve_unknown_fields {
             return Err(super::crd_v1beta1::PRESERVE_UNKNOWN_FIELDS_REASON.to_owned());
         }
-        // F-329-A2-R5-1/R6-1: still mandatory, the definition's identity by
-        // rk-crd's own rules (`metadata.name` = `<plural>.<group>`, a DNS-1035
+        // F-329-A2-R5-1/R6-1: the definition's identity by rk-crd's own rules (`metadata.name` = `<plural>.<group>`, a DNS-1035
         // plural, a dotted DNS-1123 group) and the key naming exactly it.
         let errs = rk_crd::validation::validate_identity(&crd);
         if !errs.is_empty() {
@@ -954,7 +946,6 @@ impl Planner {
                 crd.metadata.name
             ));
         }
-        *mandatory = false;
         check_meta(&d.meta, "", name)?;
         // RC16FA-04-T/U/V: the bundle reader's accepted-names check.
         let (spec, accepted) = (&crd.spec.names, &crd.status.accepted_names);
