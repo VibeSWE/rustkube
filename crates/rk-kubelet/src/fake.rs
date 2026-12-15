@@ -1434,6 +1434,8 @@ struct RtState {
     refuse_remove_running: bool,
     fail_removals: HashMap<String, u32>,
     failed_create_delay: Duration,
+    successful_create_delay: Duration,
+    outage_on_failed_removal: bool,
     /// F-303: `Some` models a runtime that applies (or definitively lacks,
     /// or cannot yet tell) `Localhost` `AppArmor` and reports each running
     /// container's label; `None` = no `Localhost` support, nothing reported.
@@ -1711,6 +1713,8 @@ impl FakeRuntime {
                     refuse_remove_running: false,
                     fail_removals: HashMap::new(),
                     failed_create_delay: Duration::ZERO,
+                    successful_create_delay: Duration::ZERO,
+                    outage_on_failed_removal: false,
                     localhost_apparmor: None,
                     apparmor_labels: HashMap::new(),
                     fail_apparmor_label_reads: 0,
@@ -2698,6 +2702,17 @@ impl FakeRuntime {
         }
     }
 
+    /// Delay the create reply after the Created record is visible.
+    pub fn delay_successful_creates(&self, delay: Duration) {
+        lock(&self.inner.state).successful_create_delay = delay;
+    }
+
+    /// Prevent further observations after the next failed removal until
+    /// the test restores listings at the simulated process boundary.
+    pub fn outage_on_failed_removal(&self) {
+        lock(&self.inner.state).outage_on_failed_removal = true;
+    }
+
     /// Hold failed creates before replying, with no runtime record.
     pub fn delay_failed_creates(&self, delay: Duration) {
         lock(&self.inner.state).failed_create_delay = delay;
@@ -3209,10 +3224,14 @@ impl PodRuntime for FakeRuntime {
             );
             Ok(())
         };
-        let delay = st.failed_create_delay;
+        let delay = if out.is_err() {
+            st.failed_create_delay
+        } else {
+            st.successful_create_delay
+        };
         drop(st);
         async move {
-            if out.is_err() && !delay.is_zero() {
+            if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
             out
@@ -3613,6 +3632,9 @@ impl PodRuntime for FakeRuntime {
         if let Some(n) = st.fail_removals.get_mut(id).filter(|n| **n > 0) {
             *n -= 1;
             RtInner::op(&mut st, format!("remove_failed {id}"));
+            if core::mem::take(&mut st.outage_on_failed_removal) {
+                st.fail_list_containers = u32::MAX;
+            }
             drop(st);
             return ready(Err(rt_err(format!("injected remove failure for {id}"))));
         }
