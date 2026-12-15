@@ -23,7 +23,7 @@ use rk_csi_node::grpc::UdsChannel;
 use rk_csi_node::mock::{
     Fault, GrpcHandler, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent, serve_uds,
 };
-use rk_csi_node::registration::{DEVICE_PLUGIN_TYPE, PluginInfo};
+use rk_csi_node::registration::{CSI_PLUGIN_TYPE, DEVICE_PLUGIN_TYPE, PluginInfo};
 use rk_csi_node::{
     Code, CsiNodeClient, CsiPluginRegistry, HookFuture, NodeCapabilities, PluginWatcher,
     PluginWatcherConfig, RegisteredCsiDriver, RegistrationHook, Status, WatcherEvent,
@@ -58,6 +58,18 @@ fn watcher_config(dir: &Path) -> PluginWatcherConfig {
     c.retry_initial_backoff = Duration::from_millis(20);
     c.retry_max_backoff = Duration::from_millis(200);
     c
+}
+
+/// A registrar announcing `name` at `endpoint` with CSI `version` alone
+/// (F-321 r10, R9-3: a second socket of a registered name passes upstream
+/// `ValidatePlugin` only with a strictly newer highest version).
+fn registrar_v(name: &str, endpoint: &Path, version: &str) -> MockRegistrar {
+    MockRegistrar::new(PluginInfo {
+        r#type: CSI_PLUGIN_TYPE.to_owned(),
+        name: name.to_owned(),
+        endpoint: endpoint.to_string_lossy().into_owned(),
+        supported_versions: vec![version.to_owned()],
+    })
 }
 
 fn mock_driver(name: &str) -> MockCsiDriver {
@@ -940,8 +952,8 @@ async fn permanent_hook_failure_is_not_acknowledged_nor_retried() {
 /// Astra R1 P1-1, reversed by the F-321 r9 ruling (upstream v1.37.3
 /// `csi_plugin.go` `RegisterPlugin` calls `unregisterDriver(name)` on any
 /// `InstallCSIDriver` error): a re-registration of a working driver (new
-/// socket, new node id) whose hook rejects it unregisters the name, the
-/// working entry included.
+/// socket, new node id, a newer CSI version: it passes validation, R9-3)
+/// whose hook rejects it unregisters the name, the working entry included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_replacement_unregisters_the_driver() {
     let e = env();
@@ -964,7 +976,7 @@ async fn rejected_replacement_unregisters_the_driver() {
     let working = registry.get("w.csi").expect("working driver");
     assert_eq!(working.node_id, "node-a");
 
-    let bad = MockRegistrar::csi("w.csi", &bad_sock);
+    let bad = registrar_v("w.csi", &bad_sock, "1.1.0");
     let _bad_reg = bad.serve(&e.reg_dir.join("w-bad.sock")).unwrap();
     let st = bad.wait_for_status(T).await.unwrap();
     assert!(!st.plugin_registered, "{st:?}");
@@ -972,8 +984,9 @@ async fn rejected_replacement_unregisters_the_driver() {
     handle.shutdown().await;
 }
 
-/// F-321 r9 (R8-5): a `NodeGetInfo` failure once the plugin is identified
-/// unregisters its name, a working registration included (upstream
+/// F-321 r9 (R8-5): a `NodeGetInfo` failure once registration started (the
+/// second socket announces a newer CSI version, so it passes validation,
+/// R9-3) unregisters its name, a working registration included (upstream
 /// `RegisterPlugin` → `unregisterDriver(name)`), and is reported.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_get_info_failure_unregisters_the_driver() {
@@ -990,7 +1003,7 @@ async fn node_get_info_failure_unregisters_the_driver() {
     let _good_reg = good.serve(&e.reg_dir.join("g-good.sock")).unwrap();
     assert!(good.wait_for_status(T).await.unwrap().plugin_registered);
     assert!(registry.get("g.csi").is_some());
-    let bad = MockRegistrar::csi("g.csi", &bad_sock);
+    let bad = registrar_v("g.csi", &bad_sock, "1.1.0");
     let _bad_reg = bad.serve(&e.reg_dir.join("g-bad.sock")).unwrap();
     let st = bad.wait_for_status(T).await.unwrap();
     assert!(!st.plugin_registered, "{st:?}");
@@ -999,9 +1012,67 @@ async fn node_get_info_failure_unregisters_the_driver() {
     handle.shutdown().await;
 }
 
+/// F-321-A2-4-R9-3 (upstream `ValidatePlugin`, before `RegisterPlugin`): a
+/// second registrar of a working driver through another socket that
+/// announces a lower or equal highest CSI version is refused at validation,
+/// before any CSI call, and nothing is cleaned up: the incumbent stays
+/// registered. One announcing a strictly newer version passes validation;
+/// its `NodeGetInfo` failure then unregisters the name (R9-A).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_without_a_newer_version_is_refused_before_registration() {
+    let e = env();
+    let good_sock = e.plugin_dir.join("good.sock");
+    let _good = mock_driver("v.csi").serve(&good_sock).unwrap();
+    let bad_sock = e.plugin_dir.join("bad.sock");
+    let bad_driver = mock_driver("v.csi");
+    bad_driver.fail_next(NODE_GET_INFO, Code::FailedPrecondition, "no node info", 64);
+    let _bad = bad_driver.serve(&bad_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone()).spawn();
+    let good = registrar_v("v.csi", &good_sock, "1.1.0");
+    let good_reg = e.reg_dir.join("v-good.sock");
+    let _good_srv = good.serve(&good_reg).unwrap();
+    assert!(good.wait_for_status(T).await.unwrap().plugin_registered);
+    let mut servers = Vec::new();
+    for version in ["1.0.0", "1.1.0"] {
+        let dup = registrar_v("v.csi", &bad_sock, version);
+        servers.push(
+            dup.serve(&e.reg_dir.join(format!("v-dup-{version}.sock")))
+                .unwrap(),
+        );
+        let st = dup.wait_for_status(T).await.unwrap();
+        assert!(!st.plugin_registered, "{st:?}");
+        assert!(
+            st.error.contains("validation failed"),
+            "{version}: {}",
+            st.error
+        );
+        assert_eq!(
+            bad_driver.call_count(NODE_GET_INFO),
+            0,
+            "refused before any CSI call ({version})"
+        );
+        let kept = registry.get("v.csi").expect("the incumbent stays");
+        assert_eq!(kept.registration_socket, good_reg, "{version}");
+    }
+    let newer = registrar_v("v.csi", &bad_sock, "1.2.0");
+    servers.push(newer.serve(&e.reg_dir.join("v-newer.sock")).unwrap());
+    let st = newer.wait_for_status(T).await.unwrap();
+    assert!(!st.plugin_registered, "{st:?}");
+    assert!(st.error.contains("no node info"), "{}", st.error);
+    assert!(bad_driver.call_count(NODE_GET_INFO) > 0);
+    assert!(
+        registry.get("v.csi").is_none(),
+        "unregistered once registration started (R9-A)"
+    );
+    drop(servers);
+    handle.shutdown().await;
+}
+
 /// Astra R1 P2-4: a stalled hook is cut off by `hook_timeout` (transient,
-/// retried) and other plugins still register meanwhile. The committed
-/// driver is unregistered (the F-321 r9 ruling reverses the earlier
+/// retried) and other plugins still register meanwhile (the slow second
+/// socket announces a newer CSI version: it passes validation, R9-3). The
+/// committed driver is unregistered (the F-321 r9 ruling reverses the earlier
 /// "preserved": upstream unregisters the name on any registration error).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hook_timeout_unregisters_the_driver() {
@@ -1027,7 +1098,7 @@ async fn hook_timeout_unregisters_the_driver() {
     assert!(good.wait_for_status(T).await.unwrap().plugin_registered);
     assert!(registry.get("t.csi").is_some());
 
-    let slow = MockRegistrar::csi("t.csi", &slow_sock);
+    let slow = registrar_v("t.csi", &slow_sock, "1.1.0");
     let _slow_reg = slow.serve(&e.reg_dir.join("t-slow.sock")).unwrap();
     let error = match wait_event(
         &mut rx,

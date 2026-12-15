@@ -207,6 +207,19 @@ struct Plugin {
     _csi: GrpcServerHandle,
 }
 
+/// A registrar announcing `name` at `endpoint` with CSI version `1.1.0`
+/// (newer than [`MockRegistrar::csi`]'s `1.0.0`): a re-registration
+/// through another socket then passes upstream `ValidatePlugin` (F-321
+/// r10, R9-3) and fails, if at all, during registration.
+fn newer_registrar(name: &str, endpoint: &Path) -> MockRegistrar {
+    MockRegistrar::new(rk_csi_node::registration::PluginInfo {
+        r#type: rk_csi_node::registration::CSI_PLUGIN_TYPE.to_owned(),
+        name: name.to_owned(),
+        endpoint: endpoint.to_string_lossy().into_owned(),
+        supported_versions: vec!["1.1.0".to_owned()],
+    })
+}
+
 fn install_plugin(
     plugins: &Path,
     reg_dir: &Path,
@@ -479,9 +492,10 @@ async fn r8b_failed_reregistration_ack_deregisters_the_name_outright() {
     assert_eq!(node_ids(&n).get(X).map(String::as_str), Some("x-1"));
     assert_eq!(label(&n, KEY).as_deref(), Some("z1"));
 
-    // 2. x re-registers through a new registrar socket; the plugin never
-    //    takes the acknowledgement.
-    let again = MockRegistrar::csi(X, &plugins.join(X).join("csi.sock"));
+    // 2. x re-registers through a new registrar socket (a newer CSI version:
+    //    it passes validation, R9-3); the plugin never takes the
+    //    acknowledgement.
+    let again = newer_registrar(X, &plugins.join(X).join("csi.sock"));
     again.fail_notify(usize::MAX);
     let again_srv = again
         .serve(&reg_dir.join(format!("{X}-reg-2.sock")))
@@ -574,7 +588,7 @@ async fn r8_1_refused_re_registration_unregisters_the_driver_everywhere() {
     cfg.node_id = "x-2".to_owned();
     cfg.topology = BTreeMap::from([(ZONE.to_owned(), "z1".to_owned())]);
     let _csi2 = MockCsiDriver::new(cfg).serve(&endpoint).unwrap();
-    let again = MockRegistrar::csi(X, &endpoint);
+    let again = newer_registrar(X, &endpoint);
     let again_srv = again
         .serve(&reg_dir.join(format!("{X}-reg-2.sock")))
         .unwrap();
@@ -611,6 +625,30 @@ async fn r8_1_refused_re_registration_unregisters_the_driver_everywhere() {
 /// running; the unscanned `z` stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r8_5_node_get_info_failure_unpublishes_before_the_scan() {
+    Box::pin(node_get_info_failure_before_the_scan(false)).await;
+}
+
+/// F-321-A2-4-R9-1: as [`r8_5_node_get_info_failure_unpublishes_before_the_scan`]
+/// with the string `{` as nodeid annotation (unparsable): `x` is still
+/// withdrawn from the `CSINode` before the scan completed (upstream
+/// uninstalls from the `CSINode` before parsing the annotation), the
+/// unscanned `z` and the built-in entry stay, and the annotation is left
+/// byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r9_1_unparsable_annotation_never_keeps_a_failed_driver_advertised() {
+    Box::pin(node_get_info_failure_before_the_scan(true)).await;
+}
+
+/// The raw nodeid annotation of `n`.
+fn raw_node_ids(n: &Node) -> Option<String> {
+    n.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get("csi.volume.kubernetes.io/nodeid"))
+        .cloned()
+}
+
+async fn node_get_info_failure_before_the_scan(malformed: bool) {
     const X: &str = "x.csi.example.com";
     const Z: &str = "z.csi.example.com";
     let dir = TempDir::new().unwrap();
@@ -631,7 +669,11 @@ async fn r8_5_node_get_info_failure_unpublishes_before_the_scan() {
         .update_typed(&admin(), &Kube::new(live), &UpdateOptions::default())
         .await
         .expect("seed the CSINode entries");
-    let ids = serde_json::json!({X: "x-0", Z: "z-1"}).to_string();
+    let ids = if malformed {
+        "{".to_owned()
+    } else {
+        serde_json::json!({X: "x-0", Z: "z-1"}).to_string()
+    };
     let patch = serde_json::json!({"metadata": {"annotations": {
         "csi.volume.kubernetes.io/nodeid": ids,
     }}});
@@ -680,14 +722,15 @@ async fn r8_5_node_get_info_failure_unpublishes_before_the_scan() {
     let unpublished = async {
         loop {
             let c = csi_node(r).await.unwrap();
-            let ids = node_ids(&node(r).await.unwrap());
-            if find(&c, X).is_none() && !ids.contains_key(X) {
-                return (c, ids);
+            let n = node(r).await.unwrap();
+            let id_gone = malformed || !node_ids(&n).contains_key(X);
+            if find(&c, X).is_none() && id_gone {
+                return (c, n);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
-    let (c, ids) = tokio::time::timeout(Duration::from_secs(8), unpublished)
+    let (c, n) = tokio::time::timeout(Duration::from_secs(8), unpublished)
         .await
         .expect("x unpublished before the scan completed");
     assert!(
@@ -695,7 +738,12 @@ async fn r8_5_node_get_info_failure_unpublishes_before_the_scan() {
         "still before the scan"
     );
     assert_eq!(find(&c, Z).map(|d| d.node_id).as_deref(), Some("z-1"));
-    assert_eq!(ids.get(Z).map(String::as_str), Some("z-1"));
+    assert!(names(&c).contains(BUILTIN), "the built-in entry stays");
+    if malformed {
+        assert_eq!(raw_node_ids(&n).as_deref(), Some("{"), "left byte for byte");
+    } else {
+        assert_eq!(node_ids(&n).get(Z).map(String::as_str), Some("z-1"));
+    }
 
     csi.shutdown();
     drop((x, hung));

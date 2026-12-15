@@ -1259,7 +1259,8 @@ mod tests {
 
     /// F-321 r6: a changed `nodeID` / topology key set (immutable) is one
     /// write removing the entry, then one adding the new one; other
-    /// entries kept by both.
+    /// entries kept by both. R9-4 (r10): both are writes of the addition
+    /// phase; the removal phase keeps the old entry.
     #[test]
     fn immutable_changes_are_a_removal_then_an_addition() {
         let z = candidate("z.csi", "z", &[]);
@@ -1277,6 +1278,10 @@ mod tests {
             for prune in [false, true] {
                 let desired = [new.clone(), z.clone()];
                 let w = want(&desired, prune, BuiltinDriverState::Unmanaged);
+                assert!(
+                    plan_csi_removals(&existing, &w, &none, "n1").is_none(),
+                    "R9-4: an immutable change is no withdrawal"
+                );
                 let removed = plan_csi_drivers(&existing, &w, &none, "n1").expect("removal");
                 let kept = [existing[0].clone(), existing[2].clone()];
                 assert_eq!(removed, kept);
