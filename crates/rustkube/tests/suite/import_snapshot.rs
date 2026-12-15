@@ -3941,6 +3941,91 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
     );
 }
 
+/// ROLLBACK-PV-LOCAL-SPEC: an adopted `rancher.io/local-path` PV stored by
+/// K3s with `spec.local` survives a real import (kept in source form, its
+/// original recorded) and the rollback export of that store hands K3s the
+/// same object byte for byte: `spec.local` unchanged, never a `hostPath`
+/// (upstream's local plugin already fails a mount whose source is missing,
+/// `pkg/volume/local/local.go` `SetUpAt`). The export reports it as a
+/// `local` rollback volume with no type rewrite. Before the fix it went back
+/// as a `Directory` hostPath without `spec.local`.
+#[test]
+fn adopted_local_spec_pv_round_trips_byte_identical() {
+    use rk_apiserver::kind::types::PersistentVolume;
+
+    const KEY: &str = "/registry/persistentvolumes/pvc-ls1";
+    let root = test_dir("import-local-spec-rollback");
+    let vol = root.join("k3s-storage").join("pvc-ls1_default_data");
+    fs::create_dir_all(&vol).unwrap();
+    let pv_json = serde_json::to_vec(&json!({
+        "apiVersion": "v1", "kind": "PersistentVolume",
+        "metadata": {"name": "pvc-ls1", "uid": "75000000-0000-4000-8000-000000000001",
+            "annotations": {"pv.kubernetes.io/provisioned-by": "rancher.io/local-path"}},
+        "spec": {
+            "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
+            "persistentVolumeReclaimPolicy": "Retain",
+            "storageClassName": "local-path",
+            "local": {"path": s(&vol)},
+            "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "kubernetes.io/hostname", "operator": "In", "values": ["node-1"]}]}]}},
+            "claimRef": {"kind": "PersistentVolumeClaim", "namespace": "default",
+                "name": "data", "uid": "75000000-0000-4000-8000-000000000002"}},
+        "status": {"phase": "Bound"}}))
+    .unwrap();
+    let mut warnings = Vec::new();
+    let opts = rk_wire::DecodeOptions::default();
+    let mut pv: PersistentVolume = rk_wire::decode_json(&pv_json, &opts, &mut warnings).unwrap();
+    pv.stamp_type_meta();
+    let mut source = Vec::new();
+    pv.encode_for_storage(&mut source).unwrap();
+    let snap = write_fixture(
+        &root,
+        "local-spec.db",
+        &etcd_snapshot(&[put(5, KEY, source.clone())]),
+    );
+    let dd = root.join("data");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["adopted_pv_records"], json!(["pvc-ls1"]), "{v}");
+
+    // A just-imported store holds only its import checkpoint (no WAL until
+    // a server first opens it): saved read-only from that checkpoint.
+    let rksnap = root.join("rollback.rksnap");
+    let o = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&dd),
+        "--from-checkpoint",
+        "--created-unix-secs=1700000000",
+    ]);
+    assert_eq!(o.code, 0, "{o:?}");
+    let out = root.join("rollback.db");
+    let ex = cli(&[
+        "migrate",
+        "export-snapshot",
+        "--fence-rev",
+        "1",
+        s(&rksnap),
+        "--out",
+        s(&out),
+        "--target-provider",
+        "identity",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(ex.code, 0, "{ex:?}");
+    let db = rustkube::migrate::bolt::read_etcd(&fs::read(&out).unwrap()).unwrap();
+    let back = db.kvs.iter().find(|k| k.key == KEY.as_bytes()).unwrap();
+    assert_eq!(back.value, source, "the K3s object, byte for byte");
+    let j: Value = serde_json::from_str(ex.stdout.trim()).unwrap();
+    assert_eq!(j["rollback_volumes"][0]["name"], "pvc-ls1", "{j}");
+    assert_eq!(j["rollback_volumes"][0]["kind"], "local", "{j}");
+    assert_eq!(j["rewritten_pv_types"], json!([]), "{j}");
+}
+
 /// RC16FA-10 / RC16FC-04: a bound non-local-path `hostPath` PV
 /// (`DirectoryOrCreate`, its directory absent here) is refused by a real
 /// import even with `--skip-rejects`: it is never served as stored, so no

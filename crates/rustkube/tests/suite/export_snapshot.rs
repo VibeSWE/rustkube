@@ -2392,8 +2392,10 @@ fn exported_pv(out: &std::path::Path, name: &str) -> PersistentVolume {
 /// keeps the source form and records the original next to it; only the
 /// kubelet adopts it, in memory) is rolled back by the real binary only as
 /// its recorded original, as an existing directory with `Retain` pinned to
-/// one node: `DirectoryOrCreate` becomes `Directory`, a `spec.local` source
-/// becomes a `Directory` hostPath, and `Delete`, a hostPath of another type,
+/// one node: `DirectoryOrCreate` becomes `Directory` (listed in the report as
+/// a rewrite), a `spec.local` source goes back unchanged, byte for byte
+/// (ROLLBACK-PV-LOCAL-SPEC: it fails closed on K3s already; r11 turned it
+/// into a hostPath), and `Delete`, a hostPath of another type,
 /// a multi-node or partly unpinned affinity and a directory named for another
 /// PV or claim refuse the export (nothing written). The report names every
 /// rolled-back volume (uid, node, path); an unrelated `hostPath` passes
@@ -2466,20 +2468,14 @@ fn cli_export_rancher_local_path_pv_only_as_a_pinned_existing_directory() {
     let r2 = exported_pv(&out, "pvc-r2");
     assert_eq!(r2.spec, pvs[1].spec);
     let r3 = exported_pv(&out, "pvc-r3");
-    assert_eq!(
-        r3.spec,
-        {
-            let mut want = pvs[2].spec.clone();
-            let local = want.persistent_volume_source.local.take().unwrap();
-            want.persistent_volume_source.host_path =
-                Some(Box::new(rk_api_core::HostPathVolumeSource {
-                    path: local.path,
-                    type_: Some("Directory".to_owned()),
-                }));
-            want
-        },
-        "a local PV goes back as a Directory hostPath"
-    );
+    assert_eq!(r3.spec, pvs[2].spec, "a local PV goes back as spec.local");
+    let db = bolt::read_etcd(&fs::read(&out).unwrap()).unwrap();
+    let r3_raw = db
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/persistentvolumes/pvc-r3")
+        .unwrap();
+    assert_eq!(r3_raw.value, pb(pvs[2].clone()), "byte for byte");
     let manual = exported_pv(&out, "pv-manual");
     assert_eq!(manual.spec, unrelated.spec, "unrelated hostPath untouched");
     let j: Value = serde_json::from_str(ok.stdout.trim()).unwrap();
@@ -2499,7 +2495,12 @@ fn cli_export_rancher_local_path_pv_only_as_a_pinned_existing_directory() {
     assert_eq!(vols[0]["path"], format!("{lp}/pvc-r1_default_data"));
     assert_eq!(vols[0]["rancher_local_path"], true);
     assert_eq!(vols[2]["node"], "node-2");
-    assert_eq!(vols[2]["kind"], "hostPath");
+    assert_eq!(vols[2]["kind"], "local");
+    assert_eq!(
+        j["rewritten_pv_types"],
+        serde_json::json!([{"name": "pvc-r1", "from": "DirectoryOrCreate", "to": "Directory"}]),
+        "every hostPath type change is listed"
+    );
     assert_eq!(vols[3]["kind"], "hostPath");
 
     // The text report names each volume's directory and its one node.
@@ -2513,7 +2514,13 @@ fn cli_export_rancher_local_path_pv_only_as_a_pinned_existing_directory() {
         text.stdout.contains(&format!(
             "PV pvc-r1 (uid uid-pvc-r1): hostPath {lp}/pvc-r1_default_data (type Directory, \
              Retain) pinned to node node-1"
-        )),
+        )) && text
+            .stdout
+            .contains("PV pvc-r1: hostPath type DirectoryOrCreate rewritten to Directory")
+            && text.stdout.contains(&format!(
+                "PV pvc-r3 (uid uid-pvc-r3): local {lp}/pvc-r3_default_data (Retain) pinned to \
+             node node-2"
+            )),
         "stdout={}",
         text.stdout
     );
