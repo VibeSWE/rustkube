@@ -457,6 +457,13 @@ impl ImagePuller {
             verified_layers.iter().copied(),
             MAX_CONCURRENT_LAYERS,
             |_idx, desc| async move {
+                if desc.compressed_size > max_layer {
+                    return Err(Error::size_limit_exceeded(
+                        format!("blob {}", desc.blob_digest),
+                        max_layer,
+                        desc.compressed_size,
+                    ));
+                }
                 let store_check = self.store.clone();
                 let already = tokio::task::spawn_blocking(move || {
                     store_check
