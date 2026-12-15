@@ -78,9 +78,10 @@ pub(crate) fn cleanup_dir(
 
 /// Creates the global dir + staging path and records the stage intent
 /// *before* `NodeStageVolume` (stage state only: no owners, rc17 audit2 r8
-/// S1). A `complete` record of the same volume is kept as it is; any other
-/// is replaced by the intent, keeping its sticky mount requirement. A
-/// record naming another volume is refused (held). Every path (fresh journal *or* a retry reusing an
+/// S1). A `complete` record of the same volume is kept as it is (an older
+/// one's mount proof made sticky, r9 R9-5); any other is replaced by the
+/// intent, keeping its sticky mount requirement (`journal` carries the
+/// actor's own). A record naming another volume is refused (held). Every path (fresh journal *or* a retry reusing an
 /// existing one, rewritten or not) `fsync`s the global dir and its whole
 /// ancestor chain through `dirs` before returning (zero cache, see
 /// [`DurableDirs`]), so neither a failed `fsync` of an earlier attempt nor
@@ -101,11 +102,16 @@ pub(crate) fn prepare_stage(
         Some(existing) => {
             check_record_identity(&dir, &existing, journal)?;
             if existing.state == JournalState::Complete {
-                // Rewritten only to drop an inherited owner list.
-                (!existing.consumers.is_empty()).then_some(existing)
+                // Rewritten only to drop an inherited owner list, or to
+                // make an earlier record's mount proof sticky (r9 R9-5).
+                let promote = existing.stage_mounted && !existing.stage_mount_required;
+                (!existing.consumers.is_empty() || promote).then(|| VolData {
+                    stage_mount_required: existing.mount_required(),
+                    ..existing
+                })
             } else {
                 let mut j = journal.clone();
-                j.stage_mount_required |= existing.stage_mount_required;
+                j.stage_mount_required |= existing.mount_required();
                 Some(j)
             }
         }
@@ -115,6 +121,20 @@ pub(crate) fn prepare_stage(
         Some(j) => j.store_durable(&dir, paths.root(), dirs),
         None => dirs.sync_chain(&dir, paths.root()),
     }
+}
+
+/// Whether `path` itself is a symlink (never followed).
+pub(crate) fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Removes the staging path and the global dir `dir` of a stage whose
+/// intent was never recorded, each only if empty (rc17 audit2 r9 R9-1:
+/// only known manager-owned leftovers, never anything someone put there;
+/// best effort, reconstruction removes what is left).
+pub(crate) fn discard_empty_stage_dirs(dir: &Path) {
+    let _not_empty = std::fs::remove_dir(dir.join(crate::paths::CSI_GLOBAL_MOUNT_DIR));
+    let _not_empty = std::fs::remove_dir(dir);
 }
 
 /// Refuses a global record whose identity (driver, volume handle, and the
@@ -144,25 +164,25 @@ pub(crate) fn check_record_identity(dir: &Path, have: &VolData, want: &VolData) 
     Ok(())
 }
 
-/// Records completion (or teardown intent) in a journal directory.
-pub(crate) fn set_journal_state(dir: &Path, state: JournalState) -> Result<()> {
-    VolData::set_state(dir, state)
-}
-
-/// Records a completed publication (no ownership owed any more).
-pub(crate) fn set_journal_complete(dir: &Path) -> Result<()> {
-    VolData::set_complete(dir)
-}
-
-/// Records a completed stage, whether its staging path is a mount point
-/// and its root generation ([`VolData::set_stage_complete`]; the record
-/// must exist).
-pub(crate) fn set_stage_complete(
+/// Records completion (or teardown intent) in a journal directory,
+/// durably ([`VolData::set_state`]).
+pub(crate) fn set_journal_state(
+    paths: &KubeletPaths,
+    dirs: &DurableDirs,
     dir: &Path,
-    mounted: bool,
-    generation: Option<crate::journal::StageGeneration>,
+    state: JournalState,
 ) -> Result<()> {
-    VolData::set_stage_complete(dir, mounted, generation)
+    VolData::set_state(dir, state, paths.root(), dirs)
+}
+
+/// Records a completed publication (no ownership owed any more), durably;
+/// the pod journal must exist ([`VolData::set_complete`]).
+pub(crate) fn set_journal_complete(
+    paths: &KubeletPaths,
+    dirs: &DurableDirs,
+    dir: &Path,
+) -> Result<()> {
+    VolData::set_complete(dir, paths.root(), dirs)
 }
 
 /// Removes the global dir after a successful unstage.
@@ -189,7 +209,11 @@ pub(crate) fn cleanup_stage(
 /// [`VolData::ever_completed`] makes this setup walk-free whatever the
 /// caller believed (`rkEverCompleted` set, nothing owed). An existing
 /// journal that cannot be read counts as completed: the conservative
-/// answer never changes ownership.
+/// answer never changes ownership. So does a target that already shows a
+/// publication (`target_live`: a mount point or a symlink there) with no
+/// journal at all (rc17 audit2 r9 R9-6, RC16FC-05-I-complete): a live
+/// unattributed target may have been handed off before its journal was
+/// lost, so it is never taken for a first-ever completion and never walked.
 pub(crate) fn prepare_publish(
     root: &File,
     paths: &KubeletPaths,
@@ -197,6 +221,7 @@ pub(crate) fn prepare_publish(
     pod: &PodUid,
     dir_name: &str,
     mut journal: VolData,
+    target_live: bool,
 ) -> Result<bool> {
     let rel = format!(
         "{}/{dir_name}",
@@ -204,7 +229,10 @@ pub(crate) fn prepare_publish(
     );
     ensure_dir(root, &rel)?;
     let dir = paths.root().join(rel);
-    let before = VolData::load(&dir).map_or(true, |j| j.is_some_and(|j| j.completed_once()));
+    let before = VolData::load(&dir).map_or(true, |j| match j {
+        Some(j) => j.completed_once(),
+        None => target_live,
+    });
     if before {
         journal.ever_completed = true;
         journal.ownership_owed = false;
