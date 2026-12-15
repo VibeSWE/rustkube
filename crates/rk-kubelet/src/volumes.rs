@@ -345,6 +345,12 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     fn volumes_in_use(&self) -> Vec<String> {
         Vec::new()
     }
+    /// NC shim (inert): no reportedInUse protocol on r9.
+    fn volumes_in_use_synced(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    /// NC shim (inert).
+    fn mark_volumes_reported_in_use(&self, _names: &[String]) {}
     /// CSI `NodeExpandVolume` of the published volume `volume_name` of
     /// `pod_uid` to `required_bytes` with the resolved `nodeExpandSecretRef`
     /// `secrets` (see [`crate::volume_expansion`]); hosts that cannot expand
@@ -605,6 +611,12 @@ pub trait VolumeManager: Send + Sync + 'static {
     fn volumes_in_use(&self) -> Vec<String> {
         Vec::new()
     }
+    /// NC shim (inert): no reportedInUse protocol on r9.
+    fn volumes_in_use_synced(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    /// NC shim (inert).
+    fn mark_volumes_reported_in_use(&self, _names: &[String]) {}
     /// The `image` volumes (KEP-4639) of `pod_uid` the node still records
     /// as mounted, by volume name: a restarted kubelet adopts exactly these
     /// generations instead of re-pulling (and replacing) them under the

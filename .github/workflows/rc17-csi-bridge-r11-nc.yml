@@ -1,0 +1,53 @@
+# rc17 CSI bridge r11 negative controls / positives (branch-only, never lands):
+# the r11 tests (PR52-A2-07-R2-01, -R2-02, PR52-A2-N1-R2) on the pushed tree.
+name: rc17 CSI bridge r11 NC
+
+on:
+  push:
+    branches: ["t3/rc17-csi-bridge-r11-nc*", "t3/rc17-csi-bridge-r11-pos*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: r11 tests
+        run: |
+          set +e
+          git log --oneline -3
+          rc=0
+          run() {
+            cargo nextest run --locked --no-fail-fast --no-tests=warn "$@" 2>&1 | tee -a out.txt
+            [ "${PIPESTATUS[0]}" -eq 0 ] || rc=1
+          }
+          run -p rk-volume-manager --test suite -E 'test(/pr52_a2_07_r2_01/)'
+          run -p rustkube-server-single --lib -E 'test(/pr52_a2_07_r2_02/)'
+          run -p rustkube-server-single --test suite -E 'test(/pr52_a2_n1_r2|csi_bridge_r10_volumes_in_use_never_shrinks/)'
+          echo "================ results"
+          grep -hE '^\s+(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE -B2 -A12 'panicked at' out.txt | head -300
+          grep -h Summary out.txt
+          exit $rc
