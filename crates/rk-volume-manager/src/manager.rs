@@ -1567,7 +1567,7 @@ async fn observe_first<B: VolumeBackend>(
             live,
             ..
         } => {
-            let existing = live == Live::Yes;
+            let existing = *live == Live::Yes;
             (
                 *staged,
                 existing.then(|| (pod.clone(), mount.dir_name.clone())),
@@ -3115,24 +3115,6 @@ struct PublishHow {
     completed_once: bool,
 }
 
-/// rc17 audit2 RC16FC-05-J: a live republish (recovered, `requiresRepublish`
-/// whose target is no longer mounted is a first setup again, in
-/// memory as durably (its `pending` journal with ownership owed is written
-/// next): the live shortcut is dropped, so a retry after a bound but failed
-/// `NodePublishVolume` runs the whole setup, walk included, before the
-/// publication counts as mounted.
-fn forget_live(st: &mut State, key: &UniqueVolumeName, pod: &PodUid, dir: &str) {
-    if let Some(m) = st
-        .asw
-        .volume_mut(key)
-        .and_then(|v| v.publication_mut(pod, dir))
-    {
-        m.recovered = false;
-        m.remount = false;
-        m.state = PodMountState::Publishing;
-    }
-}
-
 /// A confirmed-lost target whose pod's runtime use is unknown: held (its
 /// first setup's ownership walk cannot be decided).
 #[cold]
@@ -3212,9 +3194,6 @@ async fn publish_csi<B: VolumeBackend>(
     let walk = fs_group.is_some() && !how.completed_once;
     let settled = settle_live(shared, key, pod, mount, how.live).await?;
     let (live, mut owed) = publish_decision(settled, walk, &target)?;
-    if !live && settled == Live::Yes {
-        forget_live(&mut shared.lock(), key, pod, &mount.dir_name);
-    }
     let fresh = pending_journal(
         &shared.config.node_name,
         pod,

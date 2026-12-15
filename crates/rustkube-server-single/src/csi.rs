@@ -1323,7 +1323,7 @@ impl CsiVolumeHost for NodeCsi {
         self.ensure_reconstructed()?;
         let pod = pod_volumes(&uid, pod_uid, volumes);
         self.runtime
-            .block_on(self.gate.reverify(Some(&reverify_keys(volumes))));
+            .block_on(self.gate.reverify(Some(reverify_keys(volumes).as_slice())));
         let previous = self
             .gate
             .register(pod_uid, volumes)

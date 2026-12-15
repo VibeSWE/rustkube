@@ -3713,7 +3713,7 @@ const STATUS_NODE: &str = "csi-status-node";
 
 /// Registers [`STATUS_NODE`] with `in_use` as its stored `volumesInUse`.
 async fn seed_status_node(b: &Bridge, in_use: &[String]) {
-    let node = rk_kubelet::api::NodeObj(rk_api_core::Node {
+    let node = Typed(rk_api_core::Node {
         type_meta: rk_api_core::Node::type_meta(),
         metadata: ObjectMeta {
             name: STATUS_NODE.to_owned(),

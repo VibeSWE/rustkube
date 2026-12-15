@@ -297,8 +297,8 @@ impl<C: RkClient + Send + Sync + 'static> ApiResolver<C> {
     }
 
     /// The candidate stages an unresolved claim (`ns/name` in `claims`)
-    /// might own (r10 R9-05): a PV that is unknown, cannot be read, or
-    /// whose `claimRef` names one of them.
+    /// might own (r10 R9-05): a PV that is unknown, cannot be read (a
+    /// refusal or absence aside), or whose `claimRef` names one of them.
     async fn kept_candidates(
         &self,
         candidates: &[(String, String)],
@@ -321,7 +321,11 @@ impl<C: RkClient + Send + Sync + 'static> ApiResolver<C> {
                         Ok(pv) => pv.0.spec.claim_ref.as_deref().is_some_and(|r| {
                             claims.contains(&(r.namespace.clone(), r.name.clone()))
                         }),
-                        Err(_) => true,
+                        // The node authorizer admits the PV of every claim a
+                        // pod of this node names: one it refuses (or that is
+                        // gone) is no unresolved claim's. Any other failure
+                        // keeps it.
+                        Err(e) => !(e.is_forbidden() || e.is_not_found()),
                     }
                 };
             if keep {

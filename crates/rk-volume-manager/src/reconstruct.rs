@@ -415,6 +415,59 @@ impl Ctx<'_> {
         self.accounted.insert(dir.join(CSI_GLOBAL_MOUNT_DIR));
     }
 
+    /// A pod journal with a foreign format (rc17 audit2 r10 (E)): its
+    /// volume is held whole; its live mount stays unattributed (an
+    /// unresolved hold).
+    fn hold_foreign_publication(
+        &mut self,
+        j: &VolData,
+        pod: &PodUid,
+        name: &str,
+        dir: PathBuf,
+        mounted: bool,
+    ) {
+        let key = if j.volume_lifecycle_mode == "Ephemeral" {
+            UniqueVolumeName::pod_scoped(VolumePlugin::Csi, pod, name)
+        } else {
+            UniqueVolumeName::csi(&j.driver_name, &j.volume_handle)
+        };
+        let v = self.asw.entry(
+            &key,
+            VolumePlugin::Csi,
+            Some(CsiIdentity {
+                driver: j.driver_name.clone(),
+                volume_handle: j.volume_handle.clone(),
+                ephemeral: j.volume_lifecycle_mode == "Ephemeral",
+            }),
+        );
+        if v.global == GlobalMountState::NotStaged && !j.staging_path.is_empty() {
+            v.global = GlobalMountState::Staging;
+            v.stage_required = Some(true);
+            v.stage_dispatched = true;
+        }
+        v.reconstructed = true;
+        v.foreign = Some(crate::journal::foreign_record(&dir, j.format).to_string());
+        v.last_error.clone_from(&v.foreign);
+        v.adopt(
+            pod.clone(),
+            ActualPodMount {
+                dir_name: name.to_owned(),
+                spec_name: name.to_owned(),
+                state: pod_state(j.state, mounted),
+                applied: None,
+                reconstructed: true,
+                recovered: false,
+                remount: false,
+                root: None,
+                lost: false,
+                refreshing: false,
+                completed_once: true,
+            },
+        );
+        self.report.uncertain_publications += 1;
+        self.report.foreign_records.push(dir);
+    }
+
     fn scan_pod_csi(&mut self, pod: &PodUid, name: &str) {
         let dir = self.paths.pod_volume_dir(pod, VolumePlugin::Csi, name);
         let target = self.paths.csi_publish_target(pod, name);
@@ -434,46 +487,7 @@ impl Ctx<'_> {
             // rc17 audit2 r10 (E): a foreign pod journal holds its volume;
             // its live mount stays unattributed (an unresolved hold).
             Ok(Some(j)) if !j.is_current() => {
-                let key = if j.volume_lifecycle_mode == "Ephemeral" {
-                    UniqueVolumeName::pod_scoped(VolumePlugin::Csi, pod, name)
-                } else {
-                    UniqueVolumeName::csi(&j.driver_name, &j.volume_handle)
-                };
-                let v = self.asw.entry(
-                    &key,
-                    VolumePlugin::Csi,
-                    Some(CsiIdentity {
-                        driver: j.driver_name.clone(),
-                        volume_handle: j.volume_handle.clone(),
-                        ephemeral: j.volume_lifecycle_mode == "Ephemeral",
-                    }),
-                );
-                if v.global == GlobalMountState::NotStaged && !j.staging_path.is_empty() {
-                    v.global = GlobalMountState::Staging;
-                    v.stage_required = Some(true);
-                    v.stage_dispatched = true;
-                }
-                v.reconstructed = true;
-                v.foreign = Some(crate::journal::foreign_record(&dir, j.format).to_string());
-                v.last_error.clone_from(&v.foreign);
-                v.adopt(
-                    pod.clone(),
-                    ActualPodMount {
-                        dir_name: name.to_owned(),
-                        spec_name: name.to_owned(),
-                        state: pod_state(j.state, mounted),
-                        applied: None,
-                        reconstructed: true,
-                        recovered: false,
-                        remount: false,
-                        root: None,
-                        lost: false,
-                        refreshing: false,
-                        completed_once: true,
-                    },
-                );
-                self.report.uncertain_publications += 1;
-                self.report.foreign_records.push(dir);
+                self.hold_foreign_publication(&j, pod, name, dir, mounted)
             }
             Ok(Some(j)) => {
                 let ephemeral = j.volume_lifecycle_mode == "Ephemeral";
