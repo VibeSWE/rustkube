@@ -2028,9 +2028,8 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(Outcome::Continue);
         }
         if is_terminal_phase(&status.phase)
-            || (regular_containers_done_with(&self.pod, &status, |name| {
-                find_spec(&self.pod, name).is_some_and(|(c, _)| self.final_loss(c))
-            }) && !self.restart_in_flight(&status))
+            || (regular_containers_done_with(&self.pod, &status, |s| self.attempt_done(&s.name))
+                && !self.restart_in_flight(&status))
         {
             self.st.terminal = true;
             return Ok(Outcome::Terminate);
@@ -4689,6 +4688,19 @@ impl<E: KubeletEnv> Worker<E> {
             }
             _ => restarts_on_failure(c, policy),
         }
+    }
+
+    /// The status write just reconciled and flushed the latest listing.
+    /// Its API projection can still show an older exit or no exit at all.
+    /// A pending intent, a live attempt or a retryable loss keeps sidecars
+    /// alive. Held and hinted entries supply no worker evidence.
+    fn attempt_done(&self, name: &str) -> Option<bool> {
+        let e = self.st.journal.get(name)?;
+        if e.held || e.hint || e.kind != Kind::App {
+            return None;
+        }
+        let (c, _) = find_spec(&self.pod, name)?;
+        Some(e.current.phase == Phase::Exited && !self.wants_restart(c, &e.info(&self.uid)))
     }
 
     /// A lost run can still have a real predecessor in API lastState.

@@ -490,24 +490,34 @@ pub fn phase_over_empty_runtime(pod: &v1::Pod) -> &'static str {
 pub fn regular_containers_done(pod: &v1::Pod, status: &v1::PodStatus) -> bool {
     // Once terminal, a missing app with a retained lastState has no
     // future launch. Before that, only the worker can decide its loss.
-    regular_containers_done_with(pod, status, |_| status.phase == "Failed")
+    regular_containers_done_with(pod, status, |s| {
+        (status.phase == "Failed"
+            && s.state.waiting.is_some()
+            && s.container_id.is_empty()
+            && s.last_state.terminated.is_some())
+        .then_some(true)
+    })
 }
 
-/// The worker supplies the current decision even while a running sidecar
-/// keeps the API phase nonterminal.
+/// A worker decision on the current attempt takes precedence over the
+/// rendered exit, which may belong to a predecessor. Without that evidence
+/// use the ordinary status-only restart rule.
 pub(crate) fn regular_containers_done_with(
     pod: &v1::Pod,
     status: &v1::PodStatus,
-    final_loss: impl Fn(&str) -> bool,
+    completion: impl Fn(&v1::ContainerStatus) -> Option<bool>,
 ) -> bool {
     let spec_len = pod.spec.containers.as_ref().map_or(0, Vec::len);
     spec_len > 0
         && status.container_statuses.len() == spec_len
         && status.container_statuses.iter().all(|s| {
-            let missing = s.state.waiting.is_some() && s.container_id.is_empty();
-            if missing && final_loss(&s.name) && s.last_state.terminated.is_some() {
-                return true;
+            if s.state.running.is_some() {
+                return false;
             }
+            if let Some(done) = completion(s) {
+                return done;
+            }
+            let missing = s.state.waiting.is_some() && s.container_id.is_empty();
             s.state
                 .terminated
                 .as_deref()
