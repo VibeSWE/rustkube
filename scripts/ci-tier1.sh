@@ -158,6 +158,31 @@ for pkg in "${workspace_exclude_pkgs[@]}"; do
     workspace_excludes+=(--exclude "$pkg")
 done
 
+# Optional package shards for the test part (CI matrix): the shard's packages
+# replace --workspace for test/doctest selection. The workspace bins build
+# stays whole: integration tests spawn binaries from other packages
+# (rustkube-rt -> rustkube-launch / rustkube-anchor).
+shard_pkgs=()
+shard_pkg_flags=()
+if [[ -n "${CI_TIER1_SHARD:-}" ]]; then
+    shard_count=${CI_TIER1_SHARDS:-1}
+    if ! [[ "$shard_count" =~ ^[1-9][0-9]*$ && "$CI_TIER1_SHARD" =~ ^[0-9]+$ ]] \
+        || (( CI_TIER1_SHARD >= shard_count )); then
+        echo "ERROR: CI_TIER1_SHARD=$CI_TIER1_SHARD must be in 0..$((shard_count - 1)) (CI_TIER1_SHARDS=$shard_count)" >&2
+        exit 2
+    fi
+    metadata=$(mktemp)
+    cargo metadata --locked --format-version 1 --no-deps > "$metadata"
+    read -r -a shard_pkgs < <(python3 scripts/tier1-shard.py --metadata "$metadata" \
+        --shard "$CI_TIER1_SHARD" --shards "$shard_count" --exclude "${workspace_exclude_pkgs[@]}")
+    rm -f "$metadata"
+    (( ${#shard_pkgs[@]} > 0 )) || { echo "ERROR: shard $CI_TIER1_SHARD/$shard_count is empty" >&2; exit 2; }
+    for pkg in "${shard_pkgs[@]}"; do
+        shard_pkg_flags+=(-p "$pkg")
+    done
+    echo "==> [tier1] test shard $((CI_TIER1_SHARD + 1))/$shard_count: ${#shard_pkgs[@]} packages"
+fi
+
 discover_doctest_pkg_flags() {
     # Dynamically find non-excluded workspace library crates containing doc-test
     # code fences (`/// ``` ` or `//! ``` `) so `cargo test --doc` skips empty
@@ -224,8 +249,24 @@ fi
 rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
 require_forge
 run_step "workspace binaries (--locked --workspace --bins)" forge build --locked --workspace "${workspace_excludes[@]}" --bins
-run_step "workspace tests (forge test --fast)" forge test --fast --locked --workspace "${workspace_excludes[@]}"
+if (( ${#shard_pkg_flags[@]} > 0 )); then
+    test_selection=("${shard_pkg_flags[@]}")
+else
+    test_selection=(--workspace "${workspace_excludes[@]}")
+fi
+run_step "workspace tests (forge test --fast)" forge test --fast --locked "${test_selection[@]}"
 discover_doctest_pkg_flags
+if (( ${#shard_pkgs[@]} > 0 )); then
+    # Keep only the doctest packages of this shard (pairs of -p <pkg>).
+    sharded_doctest_flags=()
+    for ((i = 0; i < ${#doctest_pkg_flags[@]}; i += 2)); do
+        pkg=${doctest_pkg_flags[i + 1]}
+        if [[ " ${shard_pkgs[*]} " == *" $pkg "* ]]; then
+            sharded_doctest_flags+=("${doctest_pkg_flags[i]}" "$pkg")
+        fi
+    done
+    doctest_pkg_flags=("${sharded_doctest_flags[@]}")
+fi
 if (( ${#doctest_pkg_flags[@]} > 0 )); then
     run_step "workspace doctests ($(( ${#doctest_pkg_flags[@]} / 2 )) crates)" forge test --doc --locked "${doctest_pkg_flags[@]}"
 else
