@@ -1053,7 +1053,7 @@ pub async fn sync_node_status_volumes<C: RkClient, V: crate::volumes::VolumeMana
     let synced = volumes.volumes_in_use_synced();
     let in_use = volumes.volumes_in_use();
     let out = reporter
-        .sync_volumes_in_use(client, ctx, cfg, health, now, &in_use, synced.is_err())
+        .sync_volumes_in_use(client, ctx, cfg, health, now, &in_use, false /* NC2: union reverted */)
         .await
         .map(|(outcome, reported)| {
             volumes.mark_volumes_reported_in_use(&reported);

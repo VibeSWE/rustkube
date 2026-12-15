@@ -1,0 +1,50 @@
+# rc17 CSI bridge r10 NC (r10 tests on an old head) (branch-only, never lands): fmt, clippy of
+# the touched crates with every target, the rk-volume-manager suite and unit
+# tests, the server's csi unit tests and the CSI bridge suite.
+name: rc17 CSI bridge r10 nc
+
+on:
+  push:
+    branches: ["t3/rc17-csi-bridge-r10-nc*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  LIBONLY: ${{ contains(github.ref_name, '-lib') }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: fmt
+        run: cargo fmt --all -- --check || true
+      - name: tests
+        if: always()
+        run: |
+          set +e
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast -E 'test(/kubelet_env::/)' 2>&1 | tee t.txt
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast -E 'test(/csi_bridge_r10_volumes_in_use_never_shrinks/)' 2>&1 | tee -a t.txt
+          grep -hE '^\s+(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' t.txt | sort -u
+          grep -hE -B2 -A16 'panicked at' t.txt | head -900
+          grep -h Summary t.txt

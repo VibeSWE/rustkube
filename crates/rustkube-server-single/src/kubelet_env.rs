@@ -409,22 +409,6 @@ impl VolumeManager for NodeVolumeManager {
         dispatch_vol!(self, v => v.volumes_in_use())
     }
 
-    fn volumes_in_use_synced(&self) -> core::result::Result<(), String> {
-        dispatch_vol!(self, v => v.volumes_in_use_synced())
-    }
-
-    fn mark_volumes_reported_in_use(&self, names: &[String]) {
-        dispatch_vol!(self, v => v.mark_volumes_reported_in_use(names));
-    }
-
-    fn csi_published(&self, pod_uid: &str, volume_name: &str, volume: &CsiVolume) -> bool {
-        dispatch_vol!(self, v => v.csi_published(pod_uid, volume_name, volume))
-    }
-
-    fn refresh_csi(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<()> {
-        dispatch_vol!(self, v => v.refresh_csi(pod_uid, plans))
-    }
-
     fn recorded_image_volumes(&self, pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {
         dispatch_vol!(self, v => v.recorded_image_volumes(pod_uid))
     }
