@@ -10,6 +10,11 @@ echo "$*" >> "$CALLS"
 case "$*" in
   'test --locked -p rk-dst --no-run') exit "${BUILD_RC:-0}" ;;
   'test --locked -p rk-dst') exit "${RUN_RC:-0}" ;;
+  'nextest --version') exit "${NEXTEST_RC:-1}" ;;
+  'build --locked --workspace '*--bins) exit "${BUILD_RC:-0}" ;;
+  'nextest run --locked --workspace '*) exit "${RUN_RC:-0}" ;;
+  'test --doc --locked '*) exit "${DOC_RC:-0}" ;;
+  'test --locked --workspace '*) exit "${RUN_RC:-0}" ;;
   *) exit 99 ;;
 esac
 CARGO
@@ -37,6 +42,15 @@ check_shard 1 CI_TIER1_MAX_SECS=0
 grep -q 'ERROR: .*checks passed but took' "$tmp/log"
 check_shard 0 CI_TIER1_MAX_SECS=0 CI_ENFORCE_BUDGET=0
 grep -q 'WARNING: .*checks passed but took' "$tmp/log"
+
+# test-rest must exclude isolated packages from BOTH --bins and test execution,
+# and record step timings in GITHUB_STEP_SUMMARY.
+check_shard 0 CI_TIER1_PART=test-rest NEXTEST_RC=0
+grep -q -- 'build --locked --workspace .*--exclude rustkube-server-single .*--bins' "$tmp/calls"
+grep -q -- 'build --locked --workspace .*--exclude rk-dst .*--bins' "$tmp/calls"
+grep -q -- 'nextest run --locked --workspace .*--exclude rustkube-server-single' "$tmp/calls"
+grep -q 'workspace binaries (.*--bins) passed' "$tmp/summary"
+grep -q 'workspace tests (nextest) passed' "$tmp/summary"
 
 # A new checkout makes every input look newer than the cache. Restore only
 # identical files, including fixtures with spaces, and leave symlinks alone.

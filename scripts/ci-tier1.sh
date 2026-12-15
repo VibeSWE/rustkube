@@ -102,7 +102,7 @@ run_step() {
     elapsed=$((step_end - step_start))
     if (( rc != 0 )); then result="failed (exit $rc)"; fi
     echo "    [tier1] $label $result (${elapsed}s)"
-    if [[ -n "${GITHUB_STEP_SUMMARY:-}" && "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
+    if [[ -n "${GITHUB_STEP_SUMMARY:-}" && "$tier1_part" == test-* ]]; then
         echo "- $label $result in ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
     fi
     return "$rc"
@@ -191,17 +191,18 @@ if [[ "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
     run_step "compile $pkg tests" cargo test --locked -p "$pkg" --no-run
     run_step "run $pkg tests and doctests" cargo test --locked -p "$pkg"
 elif want test || [[ "$tier1_part" == test-rest ]]; then
-# Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
-# before running integration tests so warm snapshots never leak pre-rename binaries.
-rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
-run_step "workspace binaries (--locked --workspace --bins)" cargo build --locked --workspace "${workspace_excludes[@]}" --bins
 if [[ "$tier1_part" == test-rest ]]; then
-    # Exclude only from tests. Other suites still need the workspace binaries.
+    # Exclude isolated packages from both --bins and tests: no test-rest suite
+    # invokes isolated binaries (rustkube-server-single, rk-linearizability).
     workspace_exclude_pkgs+=("${isolated_test_pkgs[@]}")
     for pkg in "${isolated_test_pkgs[@]}"; do
         workspace_excludes+=(--exclude "$pkg")
     done
 fi
+# Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
+# before running integration tests so warm snapshots never leak pre-rename binaries.
+rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
+run_step "workspace binaries (--locked --workspace --bins)" cargo build --locked --workspace "${workspace_excludes[@]}" --bins
 if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
     run_step "workspace tests (nextest)" cargo nextest run --locked --workspace "${workspace_excludes[@]}"
     discover_doctest_pkg_flags
