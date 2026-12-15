@@ -256,7 +256,7 @@ struct SyncInner<C> {
 /// `resourceVersion` it read, so it only lands over an unchanged object,
 /// and is then undone like any drift; F-321 r8: no write is prevented,
 /// every stale one is repaired once observed), a stale removal, a failed
-/// or timed-out pass, a rolled-back or deregistered registration, an admin
+/// or timed-out pass, a failed or deregistered registration, an admin
 /// edit or deletion. Exceptions, as upstream: topology labels are written
 /// by a driver's registration only, never re-added nor removed by a pass
 /// (F-321-A2-2; a changed value of a registered driver's key is restored

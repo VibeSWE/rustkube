@@ -5,7 +5,7 @@
 //! entries; invalid candidates and topology collisions are refused with
 //! nothing of them written; the `Node` owner reference is reconciled. F-321
 //! r6: after every race (held, late and cancelled writes, a restart, a
-//! recreated `Node`, a rolled-back registration, an expired hook, a hung
+//! recreated `Node`, a replaced or unregistered registration, an expired hook, a hung
 //! call) one pass converges both objects to the registry, unrelated entries
 //! kept. (Crate-internal: [`CsiNodeSync::new`] only accepts arbitrary
 //! clients inside the crate.)
@@ -2462,11 +2462,11 @@ async fn late_topology_patch_is_repaired(watch_up: bool) {
 }
 
 /// F-321-A2-4-R6-6: a pass planned while `x-2` was registered has its
-/// repair write held; meanwhile `x-2` is rolled back to `x-1` and `x-1`
-/// republished on both objects. The held write conflicts and the pass
+/// repair write held; meanwhile `x-1` registers again (replacing `x-2`)
+/// and is republished on both objects. The held write conflicts and the pass
 /// drops its stale plan: when it returns both objects still carry `x-1`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r6_6_a_rollback_during_a_conflict_retry_keeps_the_restored_driver() {
+async fn r6_6_a_re_registration_during_a_conflict_retry_keeps_the_current_driver() {
     const X: &str = "x.csi.example.com";
     let dir = TempDir::new().unwrap();
     let (handle, remote, faults, registry, sync) = Box::pin(converged_with_y(dir.path())).await;
@@ -2494,7 +2494,7 @@ async fn r6_6_a_rollback_during_a_conflict_retry_keeps_the_restored_driver() {
     tokio::time::timeout(Duration::from_secs(5), faults.barrier_arrived.notified())
         .await
         .expect("the repair write is held");
-    assert!(registry.rollback(&two, Some(one)));
+    assert!(registry.register_arc(one).is_some(), "x-1 replaces x-2");
     Box::pin(replace_with(r, X, "x-1")).await;
     assert!(!release_held(&faults).await, "the held write conflicts");
     let _failures = pass.await.unwrap();
@@ -2646,12 +2646,12 @@ async fn quiet_node(r: &RemoteClient, name: &str) {
     }
 }
 
-/// F-321-A2-4-R7-3: the registry is rolled back while a pass planned from
-/// the replacement waits for its first `CSINode` read: the pass is
+/// F-321-A2-4-R7-3: `x-1` registers again (replacing `x-2`) while a pass
+/// planned from `x-2` waits for its first `CSINode` read: the pass is
 /// discarded before any write (no `CSINode` `PUT`, no `Node` patch of the
-/// stale plan); both objects keep the restored `x-1`.
+/// stale plan); both objects keep `x-1`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r7_3_a_a_rollback_before_the_first_write_discards_the_stale_pass() {
+async fn r7_3_a_a_registry_change_before_the_first_write_discards_the_stale_pass() {
     const X: &str = "x.csi.example.com";
     let dir = TempDir::new().unwrap();
     let (handle, remote, faults, registry, sync) = Box::pin(converged_with_y(dir.path())).await;
@@ -2672,7 +2672,7 @@ async fn r7_3_a_a_rollback_before_the_first_write_discards_the_stale_pass() {
     tokio::time::timeout(Duration::from_secs(5), faults.barrier_arrived.notified())
         .await
         .expect("the pass's first CSINode read is held");
-    assert!(registry.rollback(&two, Some(one)));
+    assert!(registry.register_arc(one).is_some(), "x-1 replaces x-2");
     faults.barrier_release.notify_one();
     let _failures = pass.await.unwrap();
     assert_eq!(
