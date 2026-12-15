@@ -1,13 +1,13 @@
-# DO NOT LAND: F-326 r11 branch-only verify. Each r11 slice alone: fmt +
-# clippy -D warnings (all targets); the r11 head on MSRV 1.85.0; the r11
-# tests on the head, on the literal r10b negative control and on the four
-# mutation negative controls (every test command runs; results are listed).
-name: F-326 r11 verify
+# DO NOT LAND: F-326 r12 branch-only verify. Each r12 slice alone: fmt +
+# clippy -D warnings (all targets); the r12 head on MSRV 1.85.0; the r12
+# tests on the head, on the r11b negative control and on the five mutation
+# negative controls (every test command runs; results are listed).
+name: F-326 r12 verify
 
 on:
   push:
     branches:
-      - t3/rc17-adopt-imported-node-r11-gha-verify
+      - t3/rc17-adopt-imported-node-r12-gha-verify
 
 permissions:
   contents: read
@@ -26,10 +26,8 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - c4a0d17a3a6e6a7c1337820b50d5c41962413ea5
-          - 3e9bd33c59b466a6e8fa7712e981c968e41e9556
-          - 85308aa2fb1059c260a43d549d15620aea6451d6
-          - c61d86cacf667eadfbeefcb10bd90fc1d922e1a5
+          - b0f20002a42322f709fe48c243ad38633d2d6bae
+          - c8da31569bd047cfc2f1aba04cd1f6c664d1034e
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,8 +41,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: clippy
         run: >-
-          cargo clippy --locked -p rk-authn -p rk-apiserver -p rk-controller-manager
-          -p rk-kubelet -p rk-scheduler -p rustkube-server-single -p rustkube
+          cargo clippy --locked -p rk-scheduler-core -p rk-scheduler -p rk-controller-manager
+          -p rustkube-server-single -p rustkube
           --no-deps --all-targets -- -D warnings
 
   msrv:
@@ -54,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c61d86cacf667eadfbeefcb10bd90fc1d922e1a5
+          ref: c8da31569bd047cfc2f1aba04cd1f6c664d1034e
       - uses: dtolnay/rust-toolchain@1.85.0
       - name: HEAD
         run: git log --oneline -1
@@ -69,35 +67,47 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: r11b-head
-            sha: c61d86cacf667eadfbeefcb10bd90fc1d922e1a5
-            server: ""
+          - name: r12-head
+            sha: c8da31569bd047cfc2f1aba04cd1f6c664d1034e
+            server: "--skip no-test-is-skipped"
             sched: "--skip no-test-is-skipped"
+            core: "--skip no-test-is-skipped"
             suite: "d26 d29 d30 fresh_ready_heartbeat_survives_restart"
-          - name: nc-r10b-literal
-            sha: 4a1e39ced334a749d4424588f1f28bb9b75292b7
-            server: "d31 d32"
-            sched: ""
-            suite: "d29 d30"
-          - name: nc-gate-mutation
-            sha: 9665c56866d572f5e8a2f6f006a782a35168b344
-            server: "d26"
-            sched: "r11"
-            suite: "d30"
-          - name: nc-uid-mutation
-            sha: 2570de316771b5b728b593e8e73a221820cb5072
+          - name: nc-r11b-literal
+            sha: 1ffaf58cc029e57b653783e72394d444e0a05760
             server: ""
-            sched: "r11"
+            sched: "r11 r12"
+            core: ""
             suite: ""
-          - name: nc-selfwrites-mutation
-            sha: ab407596bc525af5bfd248c1f2a5069411291de1
-            server: "d32"
-            sched: ""
+          - name: nc-revs-mutation
+            sha: 1e04c8602d63a1de5eaa137053ad3c93453300d4
+            server: ""
+            sched: "r11 r12"
+            core: ""
             suite: ""
-          - name: nc-empty-mutation
-            sha: 83397ee6dfeeb78c98a8a87be06d8ccdb98c4aa8
-            server: "d32"
-            sched: ""
+          - name: nc-none-mutation
+            sha: a90c7b8315625d8f34ae84d4e66e7db243f43b89
+            server: ""
+            sched: "r11 r12"
+            core: ""
+            suite: ""
+          - name: nc-evict-mutation
+            sha: 6ea7628fd969ae92a81e6b38de04abdb55a794d0
+            server: ""
+            sched: "r11 r12"
+            core: ""
+            suite: ""
+          - name: nc-kernel-mutation
+            sha: b256c44e728cef08b701e8e3ce7b3ef8c4c7ea76
+            server: ""
+            sched: "r11 r12"
+            core: "held_node"
+            suite: ""
+          - name: nc-requeue-mutation
+            sha: ffcbb42aec6044b61e97fbb3420645f08e319904
+            server: ""
+            sched: "r11 r12"
+            core: ""
             suite: ""
     steps:
       - name: Free disk
@@ -109,16 +119,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: HEAD
         run: git log --oneline -1
-      - name: rustkube-server-single lib tests
+      - name: rk-scheduler-core suite
+        if: matrix.core != ''
         run: |
           set +e
-          cargo test --locked -p rustkube-server-single --lib -- ${{ matrix.server }} 2>&1 | tee server.log
+          cargo test --locked -p rk-scheduler-core --test suite -- ${{ matrix.core }} 2>&1 | tee core.log
           echo "exit=${PIPESTATUS[0]}"
       - name: rk-scheduler suite
         if: matrix.sched != ''
         run: |
           set +e
           cargo test --locked -p rk-scheduler --test suite -- ${{ matrix.sched }} 2>&1 | tee sched.log
+          echo "exit=${PIPESTATUS[0]}"
+      - name: rustkube-server-single lib tests
+        if: matrix.server != ''
+        run: |
+          set +e
+          cargo test --locked -p rustkube-server-single --lib -- ${{ matrix.server }} 2>&1 | tee server.log
           echo "exit=${PIPESTATUS[0]}"
       - name: rustkube-server-single suite
         if: matrix.suite != ''
@@ -129,9 +146,9 @@ jobs:
       - name: Results
         if: always()
         run: |
-          for f in server.log sched.log suite.log; do
+          for f in core.log sched.log server.log suite.log; do
             [ -f "$f" ] || continue
             echo "== $f"
-            grep -E "^test .* (ok|FAILED|ignored)$|^test result:|panicked at|^failures:" "$f" | grep -v " ok$" || true
+            grep -E "^test .* (ok|FAILED|ignored)$|^test result:|panicked at|^failures:|^error" "$f" | grep -v " ok$" || true
             grep -A6 "panicked at" "$f" | head -150 || true
           done
