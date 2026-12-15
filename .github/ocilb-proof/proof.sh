@@ -65,9 +65,15 @@ k create namespace rkol >/dev/null
 log "[2] registries on the agent loopback: 5005 plain, 5006 / 5007 blob targets, 5008 -> 5006, 5009 -> 5007"
 on rkB "sudo -n python3 -I $T/oci_registry.py make $T/img $R v1= vr=r vu=u" | tee -a "$O/proof.log"
 for spec in "5005 -" "5006 -" "5007 -" "5008 http://127.0.0.1:5006" "5009 http://127.0.0.1:5007"; do set -- $spec
-  on rkB "sudo -n setsid python3 -I $T/oci_registry.py $1 $R $T/reg-$1.log $([ "$2" = - ] || echo "$2") >$T/reg-$1.out 2>&1 </dev/null & echo \$! | sudo -n tee -a $T/reg.pids >/dev/null"; done
+  # r1b: the redirect and the pid file are opened by the root shell that starts the registry ($T is root-owned; run
+  # 49445307630 died on "reg-5005.out: Permission denied" because the ssh user's shell opened them)
+  on rkB "sudo -n sh -c 'setsid python3 -I $T/oci_registry.py $1 $R $T/reg-$1.log $([ "$2" = - ] || echo "$2") >$T/reg-$1.out 2>&1 </dev/null & echo \$! >>$T/reg.pids'"; done
 sleep 2
-for p in 5005 5008; do on rkB "curl -fsS -o /dev/null -w '%{http_code}' http://127.0.0.1:$p/v2/rk/busybox/manifests/v1" | grep -q 200 || die "registry $p not serving"; done
+on rkB "sudo -n tail -n 3 $T/reg-*.out" >>"$O/proof.log" 2>&1 || true
+sleep 2
+for p in 5005 5006 5007 5008 5009; do ok=no; for _ in 1 2 3 4 5; do on rkB "curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:$p/v2/" 2>/dev/null | grep -q 200 && { ok=yes; break; }; sleep 1; done
+  [ "$ok" = yes ] || die "registry $p not serving: $(on rkB "sudo -n cat $T/reg-$p.out" 2>&1 | tail -n 3 | tr '\n' ' ')"; done
+for p in 5005 5008; do on rkB "curl -fsS -o /dev/null -w '%{http_code}' http://127.0.0.1:$p/v2/rk/busybox/manifests/v1" | grep -q 200 || die "registry $p not serving the manifest"; done
 reglog() { on rkB "cat $T/reg-$1.log 2>/dev/null" || true; }
 served() { reglog "$1" | grep -c "\"$2 /v2/rk/busybox/$3" | tr -d ' ' || true; }   # port method kind -> request count
 pod() { # name image: a pod pinned to the agent node, imagePullPolicy Always
