@@ -7,8 +7,11 @@
 //! admission / conversion webhooks ([`WebhookClient::tls_config`]) and
 //! aggregated `APIService` backends ([`client_tls`]).
 //!
-//! Every refusal case also shows the bundle's own certificate accepted
-//! (the case it narrows), and asserts Go's own error for it.
+//! Each refusal case asserts only its own refusal, typed: Go's error for
+//! the checks Go makes on its one-certificate chain, or, marked as such,
+//! the unchanged WebPKI outcome where Go itself would decide otherwise
+//! (see [`crate::server_trust`]'s `[parity]` note). The accepted case they
+//! narrow is [`a_self_signed_ca_served_as_its_own_bundle_is_trusted`].
 
 use std::sync::Arc;
 
@@ -62,8 +65,34 @@ fn assert_refused(bundle: &str, served: &Minted, name: &str, why: &dyn Fn(&Error
     }
 }
 
+/// The WebPKI verifier's typed `CaUsedAsEndEntity` refusal.
 fn ca_used_as_end_entity(e: &Error) -> bool {
-    format!("{e:?}").contains("CaUsedAsEndEntity")
+    let Error::InvalidCertificate(CertificateError::Other(other)) = e else {
+        return false;
+    };
+    matches!(
+        other.0.downcast_ref::<webpki::Error>(),
+        Some(webpki::Error::CaUsedAsEndEntity)
+    )
+}
+
+/// Go's `HostnameError`.
+fn not_valid_for_name(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::InvalidCertificate(
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. }
+        )
+    )
+}
+
+/// The bundle's own `cA: TRUE` certificate with only these SANs.
+fn named(dns: &[&str], ips: &[std::net::IpAddr]) -> Minted {
+    self_signed(&Spec {
+        dns: dns.iter().map(|d| (*d).to_owned()).collect(),
+        ips: ips.to_vec(),
+        ..Spec::ca_leaf("hook")
+    })
 }
 
 /// The accepted case: a self-signed `cA: TRUE` certificate served with
@@ -87,12 +116,12 @@ fn a_self_signed_ca_served_as_its_own_bundle_is_trusted() {
     }
 }
 
-/// A different self-signed `cA: TRUE` certificate (same subject) is not
-/// the bundle's: refused as before.
+/// WebPKI outcome, unchanged (not Go parity: Go reports an unknown
+/// authority): a different self-signed `cA: TRUE` certificate (same
+/// subject) is not the bundle's, so WebPKI's `CaUsedAsEndEntity` stands.
 #[test]
-fn a_different_self_signed_ca_is_refused() {
+fn a_different_self_signed_ca_stays_a_webpki_refusal() {
     let trusted = self_signed(&Spec::ca_leaf("hook"));
-    assert_accepted(&trusted.pem, &trusted, "localhost");
     let served = self_signed(&Spec::ca_leaf("hook"));
     assert_refused(&trusted.pem, &served, "localhost", &ca_used_as_end_entity);
 }
@@ -102,32 +131,67 @@ fn a_different_self_signed_ca_is_refused() {
 #[test]
 fn a_self_signed_ca_for_another_name_is_refused() {
     let c = self_signed(&Spec::ca_leaf("hook"));
-    assert_accepted(&c.pem, &c, "localhost");
-    let not_for_name = |e: &Error| {
-        matches!(
-            e,
-            Error::InvalidCertificate(
-                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. }
-            )
-        )
-    };
     for name in ["elsewhere.example", "10.0.0.1"] {
-        assert_refused(&c.pem, &c, name, &not_for_name);
+        assert_refused(&c.pem, &c, name, &not_valid_for_name);
     }
     let cn_only = self_signed(&Spec {
         dns: Vec::new(),
         ips: Vec::new(),
         ..Spec::ca_leaf("cn.example")
     });
-    assert_refused(&cn_only.pem, &cn_only, "cn.example", &not_for_name);
+    assert_refused(&cn_only.pem, &cn_only, "cn.example", &not_valid_for_name);
+}
+
+/// Go's `matchHostnames`: a leftmost `*` label matches any one label,
+/// however few labels follow it, case-insensitively, after one trailing
+/// dot is removed from the host.
+#[test]
+fn a_whole_leftmost_wildcard_matches_as_in_go() {
+    let c = named(&["*.internal"], &[]);
+    assert_accepted(&c.pem, &c, "hooks.internal");
+    // One trailing dot on the host is removed before matching.
+    assert_accepted(&c.pem, &c, "hooks.internal.");
+    let upper = named(&["*.INTERNAL"], &[]);
+    assert_accepted(&upper.pem, &upper, "hooks.internal");
+}
+
+/// `net.IP.Equal`: an IPv4 host equals its `::ffff:`-mapped 16-byte SAN,
+/// and an IPv4 SAN equals the mapped IPv6 host.
+#[test]
+fn a_mapped_ipv4_san_matches_its_ipv4_host() {
+    let mapped: std::net::IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+    let v4: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+    let c = named(&[], &[mapped]);
+    assert_accepted(&c.pem, &c, "192.0.2.7");
+    let c = named(&[], &[v4]);
+    assert_accepted(&c.pem, &c, "::ffff:192.0.2.7");
+}
+
+/// Names Go's `VerifyHostname` refuses next to those two matches: a
+/// wildcard covers exactly one label and only as the leftmost label, an IP
+/// host matches only an equal IP SAN, never a DNS SAN of the same text.
+#[test]
+fn names_go_refuses_next_to_its_matches_are_refused() {
+    let wild = named(&["*.internal"], &[]);
+    for name in ["a.b.internal", "internal"] {
+        assert_refused(&wild.pem, &wild, name, &not_valid_for_name);
+    }
+    for pattern in ["a.*.internal", "h*.internal"] {
+        let c = named(&[pattern], &[]);
+        assert_refused(&c.pem, &c, "a.b.internal", &not_valid_for_name);
+        assert_refused(&c.pem, &c, "hooks.internal", &not_valid_for_name);
+    }
+    let other: std::net::IpAddr = "::ffff:192.0.2.8".parse().unwrap();
+    let c = named(&[], &[other]);
+    assert_refused(&c.pem, &c, "192.0.2.7", &not_valid_for_name);
+    let text = named(&["192.0.2.7"], &[]);
+    assert_refused(&text.pem, &text, "192.0.2.7", &not_valid_for_name);
 }
 
 /// The bundle's own certificate outside its validity window: Go's
 /// `isValid` refusal.
 #[test]
 fn an_expired_or_future_self_signed_ca_is_refused() {
-    let c = self_signed(&Spec::ca_leaf("hook"));
-    assert_accepted(&c.pem, &c, "localhost");
     let now = now_unix();
     for (from, to, expired) in [
         (now - 7200, now - 3600, true),
@@ -161,8 +225,6 @@ fn an_expired_or_future_self_signed_ca_is_refused() {
 /// `checkChainForKeyUsage` refusal.
 #[test]
 fn a_self_signed_ca_for_client_auth_only_is_refused() {
-    let c = self_signed(&Spec::ca_leaf("hook"));
-    assert_accepted(&c.pem, &c, "localhost");
     let client_only = self_signed(&Spec {
         eku: vec![EKU_CLIENT_AUTH.to_vec()],
         ..Spec::ca_leaf("hook")
@@ -177,15 +239,22 @@ fn a_self_signed_ca_for_client_auth_only_is_refused() {
     });
 }
 
-/// A `cA: TRUE` certificate the bundle's CA issued is not in the bundle:
-/// refused as before. An ordinary leaf of that CA stays the WebPKI
-/// verifier's case.
+/// WebPKI outcome, unchanged (not Go parity: Go can chain a CA-marked
+/// certificate its trusted root issued): a `cA: TRUE` certificate the
+/// bundle's CA issued is not in the bundle, so WebPKI's
+/// `CaUsedAsEndEntity` stands.
 #[test]
-fn a_ca_certificate_not_in_the_bundle_is_refused() {
+fn a_ca_certificate_issued_by_the_root_stays_a_webpki_refusal() {
     let root = self_signed(&Spec::ca_leaf("root"));
-    assert_accepted(&root.pem, &root, "localhost");
     let issued = issued_by(&Spec::ca_leaf("issued"), &root);
     assert_refused(&root.pem, &issued, "localhost", &ca_used_as_end_entity);
+}
+
+/// An ordinary leaf the bundle's CA issued stays the WebPKI verifier's
+/// case: trusted.
+#[test]
+fn an_ordinary_leaf_of_the_bundle_ca_is_trusted() {
+    let root = self_signed(&Spec::ca_leaf("root"));
     let leaf = issued_by(
         &Spec {
             ca: false,
