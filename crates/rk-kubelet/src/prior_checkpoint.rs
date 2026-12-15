@@ -87,7 +87,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::checkpoint::{CheckpointDir, Loaded};
+use crate::checkpoint::{CheckpointDir, INVENTORY_FILE, Loaded, inventory_marker};
 use crate::error::{ErrorKind, Result, err};
 use crate::eviction_checkpoint::{escape_field, unescape_field};
 
@@ -105,7 +105,9 @@ pub const MAX_REASON: usize = 256;
 /// Largest opaque section (its lines, `\n` included); never applied to
 /// [`HISTORY`], which is bounded by the pod's container names.
 pub const MAX_SECTION: usize = 256 << 10;
-/// Largest encoded checkpoint, [`HISTORY`] sections not counted.
+/// Largest total of the header and the complete encoded rows of every
+/// non-[`HISTORY`] section (F340-R4-14: history rows, framing included,
+/// are never charged).
 pub const MAX_FILE: usize = 4 << 20;
 
 /// One container's newest exited attempt.
@@ -163,6 +165,9 @@ struct Inner {
     uncertain: BTreeSet<String>,
     /// The name the damaged file was set aside as.
     damaged: Option<String>,
+    /// No inventory marker yet: written (`origin=upgrade`) before the
+    /// first history write.
+    marker_absent: bool,
 }
 
 /// The durable per-pod records of every pod on the node.
@@ -170,8 +175,43 @@ struct Inner {
 pub struct PriorCheckpoint {
     store: Arc<CheckpointDir>,
     inner: Mutex<Inner>,
-    /// [`Self::empty_at_open`].
-    empty_at_open: bool,
+    /// [`Self::fresh_inventory`].
+    fresh: bool,
+}
+
+/// What the inventory marker ([`INVENTORY_FILE`]) says.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Inventory {
+    /// `origin=fresh`: the directory was created, atomically with this
+    /// marker, where none existed.
+    Fresh,
+    /// `origin=upgrade`: written by this kubelet into a directory that held
+    /// no marker (an earlier release's, or a volatile one).
+    Upgrade,
+    /// No marker yet.
+    Absent,
+    /// Unreadable, torn or of an unknown form: not fresh, never rewritten.
+    Unknown,
+}
+
+fn read_inventory(store: &CheckpointDir) -> Inventory {
+    match store.load_classified(INVENTORY_FILE) {
+        Loaded::Missing => Inventory::Absent,
+        Loaded::Body(raw) => {
+            let text = core::str::from_utf8(&raw).unwrap_or_default();
+            let mut f = text.trim_end_matches('\n').split(' ');
+            match (f.next(), f.next(), f.next(), f.next()) {
+                (Some("v1"), Some(g), Some("origin=fresh"), None) if !g.is_empty() => {
+                    Inventory::Fresh
+                }
+                (Some("v1"), Some(g), Some("origin=upgrade"), None) if !g.is_empty() => {
+                    Inventory::Upgrade
+                }
+                _ => Inventory::Unknown,
+            }
+        }
+        Loaded::Corrupt | Loaded::Unreadable(_) => Inventory::Unknown,
+    }
 }
 
 /// A history record as a [`HISTORY`] line.
@@ -228,6 +268,22 @@ fn decode_history(lines: &[String]) -> Option<Vec<PriorRecord>> {
         out.push(r);
     }
     Some(out)
+}
+
+/// F340-R4-14: the bytes [`MAX_FILE`] charges — the header and every
+/// complete encoded row of a non-[`HISTORY`] section (tag, escaped uid,
+/// line, separators and newline). [`HISTORY`] rows, framing included, are
+/// never charged: they are bounded by the pods' container names.
+fn charged_bytes(entries: &BTreeMap<String, Sections>) -> usize {
+    let header = format!("v{VERSION}\n").len();
+    entries.iter().fold(header, |acc, (uid, sections)| {
+        let uid = escape_field(uid).len();
+        sections
+            .iter()
+            .filter(|(tag, _)| **tag != HISTORY)
+            .flat_map(|(tag, lines)| lines.iter().map(move |l| (tag.len_utf8(), l.len())))
+            .fold(acc, |a, (t, l)| a.saturating_add(t + 1 + uid + 1 + l + 1))
+    })
 }
 
 fn section_bytes(lines: &[String]) -> usize {
@@ -410,17 +466,14 @@ impl PriorCheckpoint {
     #[must_use]
     pub fn new(store: Arc<CheckpointDir>) -> Self {
         let read = read_files(&store);
-        let empty_at_open = store.existed()
-            && read.state == FileState::Ready
-            && !read.aside
-            && read.uncertain.is_empty()
-            && read.entries.values().all(|s| !s.contains_key(&HISTORY));
+        let inventory = read_inventory(&store);
         let mut inner = Inner {
             entries: read.entries,
             state: read.state,
             aside_pending: read.aside,
             uncertain: read.uncertain,
             damaged: None,
+            marker_absent: inventory == Inventory::Absent,
         };
         if read.aside {
             inner.entries.clear();
@@ -428,22 +481,24 @@ impl PriorCheckpoint {
         Self {
             store,
             inner: Mutex::new(inner),
-            empty_at_open,
+            fresh: inventory == Inventory::Fresh,
         }
     }
 
     /// The kubelet half of the F-340 full-wipe determination (the whole
-    /// determination is `PodWorker::total_loss`): when this process opened
-    /// it, the checkpoint directory already existed
-    /// ([`CheckpointDir::existed`]), both files were read successfully (a
-    /// missing file reads as absent, never an error) and no pod had any
-    /// container history: positive evidence that the retained history is
-    /// gone. Decided once, at open, from that successful read: never from a
-    /// failed, corrupt or retried read, and never for a directory this
-    /// process had to create or for the non-durable in-memory default.
+    /// determination is `PodWorker::total_loss`; user decision, rc17): the
+    /// durable inventory marker ([`INVENTORY_FILE`]) says `origin=fresh` —
+    /// the checkpoint directory was absent on persistent storage and was
+    /// created atomically with the marker
+    /// ([`crate::checkpoint::CheckpointDir::open`]). Read once, at open.
+    /// Never fresh: a directory without a marker (an earlier release's
+    /// directory, or one left by a non-atomic path), one marked
+    /// `origin=upgrade`, an unreadable or unknown marker, a directory on
+    /// `tmpfs` / `ramfs`, and the in-memory default — every open of those
+    /// is conservative.
     #[must_use]
-    pub fn empty_at_open(&self) -> bool {
-        self.empty_at_open
+    pub fn fresh_inventory(&self) -> bool {
+        self.fresh
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -707,17 +762,26 @@ impl PriorCheckpoint {
         } else {
             next.insert(uid.to_owned(), sections);
         }
-        let body = encode(&next);
-        let history: usize = next
-            .values()
-            .filter_map(|s| s.get(&HISTORY))
-            .map(|h| section_bytes(h))
-            .sum();
-        if body.len().saturating_sub(history) > MAX_FILE {
+        let charged = charged_bytes(&next);
+        if charged > MAX_FILE {
             return Err(err(
                 ErrorKind::Invalid,
-                format!("{PRIOR_FILE} would be {} bytes", body.len()),
+                format!("{PRIOR_FILE}: its non-history rows would be {charged} bytes"),
             ));
+        }
+        let body = encode(&next);
+        if g.marker_absent {
+            // Records only that this kubelet adopted a directory without a
+            // marker; `origin=upgrade` is as conservative as no marker, so
+            // a failed write is retried on the next write, never fatal.
+            let marker = inventory_marker("upgrade");
+            if self
+                .store
+                .store_synced(INVENTORY_FILE, marker.as_bytes())
+                .is_ok()
+            {
+                g.marker_absent = false;
+            }
         }
         self.store.store_synced(PRIOR_FILE, body.as_bytes())?;
         g.entries = next;
@@ -1101,44 +1165,206 @@ mod tests {
         assert_eq!(PriorCheckpoint::new(store).journal("u").len(), 1000);
     }
 
-    /// F-340 full wipe (user decision, rc17 2026-12-14): the kubelet half
-    /// is a positive determination made from one successful read at open —
-    /// never a created directory, the in-memory default, a failed or
-    /// corrupt read, or a store that holds any pod's history.
-    #[test]
-    fn f340_wipe_empty_at_open_is_positive_evidence_only() {
-        assert!(PriorCheckpoint::new(Arc::new(CheckpointDir::in_memory_present())).empty_at_open());
-        assert!(!PriorCheckpoint::new(Arc::new(CheckpointDir::in_memory())).empty_at_open());
-        let dir = std::env::temp_dir().join(format!(
-            "rk-prior-wipe-{}-{}",
+    fn scratch(tag: &str, base: &std::path::Path) -> std::path::PathBuf {
+        base.join(format!(
+            "rk-prior-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
-        ));
-        let created = Arc::new(CheckpointDir::open(&dir).unwrap());
-        assert!(!created.existed(), "this process created it");
-        assert!(!PriorCheckpoint::new(Arc::clone(&created)).empty_at_open());
-        let present = Arc::new(CheckpointDir::open(&dir).unwrap());
-        assert!(present.existed());
-        assert!(PriorCheckpoint::new(Arc::clone(&present)).empty_at_open());
-        PriorCheckpoint::new(Arc::clone(&present))
-            .record("u1", &[rec("a", 0)])
+        ))
+    }
+
+    fn reopen(dir: &std::path::Path) -> (Arc<CheckpointDir>, PriorCheckpoint) {
+        let store = Arc::new(CheckpointDir::open(dir).unwrap());
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        (store, c)
+    }
+
+    /// F340-R4-1 (coordinator ruling r5 (2)): an absent directory on
+    /// persistent storage is created atomically with `origin=fresh` before
+    /// any pod work, so every later open — after a crash before the first
+    /// seed, after two interrupted boots — is still fresh; a crash before
+    /// the rename leaves only the staging sibling, and the next open is
+    /// fresh again. Writes keep the marker.
+    #[test]
+    fn f340_r4_1_an_absent_directory_is_fresh_across_reopens() {
+        let root = scratch("fresh", &std::env::temp_dir());
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("checkpoints");
+        // A crash while staging: the sibling holds a partial directory.
+        let staging = root.join(".checkpoints.rk-new");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("partial"), b"x").unwrap();
+        let (store, c) = reopen(&dir);
+        assert_eq!(store.origin(), crate::checkpoint::Origin::Fresh);
+        assert!(c.fresh_inventory());
+        assert!(!staging.exists(), "the staging sibling is consumed");
+        assert!(dir.join(INVENTORY_FILE).exists(), "durable before pod work");
+        drop((store, c));
+        // Two interrupted boots: nothing was seeded, still fresh.
+        for _ in 0..2 {
+            let (store, c) = reopen(&dir);
+            assert_eq!(store.origin(), crate::checkpoint::Origin::Present);
+            assert!(c.fresh_inventory(), "a crash before the seed stays fresh");
+        }
+        let (_s, c) = reopen(&dir);
+        c.record("u1", &[rec("a", 0)]).unwrap();
+        let (_s, c) = reopen(&dir);
+        assert!(c.fresh_inventory(), "a write never changes the origin");
+        assert_eq!(c.get("u1").len(), 1);
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    /// F340-R4-1: an earlier release's directory (present, no marker) is
+    /// conservative on every open; the first write marks it
+    /// `origin=upgrade`, which is never fresh either.
+    #[test]
+    fn f340_r4_1_an_rc16_directory_is_never_fresh() {
+        let root = scratch("rc16", &std::env::temp_dir());
+        let dir = root.join("checkpoints");
+        std::fs::create_dir_all(&dir).unwrap();
+        // rc16 left other checkpoints and no container history.
+        CheckpointDir::open(&dir)
+            .unwrap()
+            .store("resource_allocations", b"v1\n")
             .unwrap();
-        let kept = Arc::new(CheckpointDir::open(&dir).unwrap());
-        assert!(!PriorCheckpoint::new(kept).empty_at_open(), "history kept");
-        drop(std::fs::remove_dir_all(&dir));
-        let unreadable = Arc::new(CheckpointDir::in_memory_present());
-        unreadable.fail_reads_of(PRIOR_FILE, 1);
-        let c = PriorCheckpoint::new(Arc::clone(&unreadable));
-        assert!(c.blocked() && !c.empty_at_open(), "a failed read");
-        c.complete_recovery(Vec::new()).unwrap();
-        assert!(!c.blocked() && !c.empty_at_open(), "never later, either");
-        let torn = Arc::new(CheckpointDir::in_memory_present());
-        torn.store(PRIOR_FILE, b"v2\ntorn\n").unwrap();
-        assert!(
-            !PriorCheckpoint::new(torn).empty_at_open(),
-            "a damaged file"
+        for _ in 0..2 {
+            let (store, c) = reopen(&dir);
+            assert_eq!(store.origin(), crate::checkpoint::Origin::Present);
+            assert!(!c.fresh_inventory(), "no marker: conservative");
+            assert!(!dir.join(INVENTORY_FILE).exists(), "nothing written yet");
+        }
+        let (_s, c) = reopen(&dir);
+        c.record("u1", &[rec("a", 0)]).unwrap();
+        let marker = std::fs::read_to_string(dir.join(INVENTORY_FILE)).unwrap();
+        assert!(marker.contains("origin=upgrade"), "{marker}");
+        for _ in 0..2 {
+            let (_s, c) = reopen(&dir);
+            assert!(!c.fresh_inventory(), "upgrade is never fresh");
+        }
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    /// F340-R4-1: on `tmpfs` an absent directory is an ordinary reboot:
+    /// created without a marker, never fresh.
+    #[test]
+    fn f340_r4_1_a_tmpfs_store_is_never_fresh() {
+        let shm = std::path::Path::new("/dev/shm");
+        let tmpfs = rk_mount::rustix::fs::statfs(shm).is_ok_and(|s| {
+            #[allow(clippy::unnecessary_cast)]
+            let t = s.f_type as i64;
+            t == 0x0102_1994
+        });
+        if !tmpfs {
+            eprintln!("skipped: /dev/shm is not tmpfs here");
+            return;
+        }
+        let root = scratch("tmpfs", shm);
+        let dir = root.join("checkpoints");
+        let (store, c) = reopen(&dir);
+        assert_eq!(store.origin(), crate::checkpoint::Origin::Volatile);
+        assert!(!c.fresh_inventory());
+        assert!(!dir.join(INVENTORY_FILE).exists());
+        let (_s, c) = reopen(&dir);
+        assert!(!c.fresh_inventory());
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    /// F340-R4-1: the marker is positive evidence only — the in-memory
+    /// default, an unreadable or torn marker are never fresh, and an
+    /// unknown marker is never rewritten.
+    #[test]
+    fn f340_r4_1_only_a_readable_fresh_marker_is_fresh() {
+        assert!(PriorCheckpoint::new(Arc::new(CheckpointDir::in_memory_fresh())).fresh_inventory());
+        assert!(!PriorCheckpoint::new(Arc::new(CheckpointDir::in_memory())).fresh_inventory());
+        let unreadable = Arc::new(CheckpointDir::in_memory_fresh());
+        unreadable.fail_reads_of(INVENTORY_FILE, 1);
+        assert!(!PriorCheckpoint::new(Arc::clone(&unreadable)).fresh_inventory());
+        let torn = Arc::new(CheckpointDir::in_memory());
+        torn.store(INVENTORY_FILE, b"v1 origin=fresh\n").unwrap();
+        let c = PriorCheckpoint::new(Arc::clone(&torn));
+        assert!(!c.fresh_inventory());
+        c.record("u1", &[rec("a", 0)]).unwrap();
+        assert_eq!(
+            torn.load(INVENTORY_FILE).unwrap().as_deref(),
+            Some(&b"v1 origin=fresh\n"[..]),
+            "an unknown marker is kept"
         );
+    }
+
+    /// F340-R4-14: history rows, framing included, are never charged:
+    /// 1000 names for each of 110 pods with 36-byte UIDs are written and
+    /// read back whole, next to opaque sections.
+    #[test]
+    fn f340_r4_14_history_framing_is_never_charged() {
+        use crate::container_journal::{Entry, Kind, Observed};
+        let store = Arc::new(CheckpointDir::in_memory());
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        let names: Vec<Entry> = (0..1000)
+            .map(|i| {
+                let o = Observed {
+                    attempt: 0,
+                    id: format!("k{i}-0"),
+                    ..Observed::default()
+                };
+                Entry::first(&format!("c{i}"), Kind::App, &o, false)
+            })
+            .collect();
+        let uid = |p: usize| format!("{p:08x}-0000-4000-8000-000000000000");
+        for p in 0..110 {
+            assert_eq!(uid(p).len(), 36);
+            c.record_journal(&uid(p), &names)
+                .unwrap_or_else(|e| panic!("pod {p}: {e}"));
+            if p % 10 == 0 {
+                c.record_section(&uid(p), 'f', &lines(&["opaque"])).unwrap();
+            }
+        }
+        let back = PriorCheckpoint::new(store);
+        for p in 0..110 {
+            assert_eq!(back.journal(&uid(p)).len(), 1000, "pod {p}");
+        }
+        assert_eq!(back.section(&uid(0), 'f'), lines(&["opaque"]));
+    }
+
+    /// F340-R4-14: opaque rows are charged whole (header, tag, uid,
+    /// separators, newline): a file filled to within a few bytes of
+    /// [`MAX_FILE`] takes any history row, and refuses one more opaque row.
+    #[test]
+    fn f340_r4_14_opaque_rows_are_charged_whole() {
+        use crate::container_journal::{Entry, Kind, Observed};
+        let c = PriorCheckpoint::new(Arc::new(CheckpointDir::in_memory()));
+        let uid = "0000000a-0000-4000-8000-000000000000";
+        // Each row: "f\t<uid>\t<line>\n" = 1 + 1 + 36 + 1 + line + 1.
+        let line = "x".repeat(4096 - 40);
+        let per_row = 4096;
+        let header = "v2\n".len();
+        let mut pods = 0usize;
+        let mut used = header;
+        while used + (MAX_SECTION / per_row) * per_row <= MAX_FILE - 64 {
+            let rows = vec![line.clone(); MAX_SECTION / per_row];
+            c.record_section(
+                &format!("{pods:08x}-0000-4000-8000-000000000000"),
+                'f',
+                &rows,
+            )
+            .unwrap();
+            used += rows.len() * per_row;
+            pods += 1;
+        }
+        assert_eq!(charged_bytes(&c.lock().entries), used);
+        let o = Observed {
+            attempt: 0,
+            id: "k-0".to_owned(),
+            ..Observed::default()
+        };
+        c.record_journal(uid, &[Entry::first("a", Kind::App, &o, false)])
+            .expect("a history row is never charged");
+        let left = MAX_FILE - used;
+        let over = vec!["y".repeat(left.saturating_sub(40) + 1)];
+        assert!(c.record_section(uid, 'g', &over).is_err(), "one byte over");
+        let fits = vec!["y".repeat(left - 40)];
+        c.record_section(uid, 'g', &fits)
+            .expect("exactly at the cap");
     }
 }

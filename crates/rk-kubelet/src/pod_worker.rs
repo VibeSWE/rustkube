@@ -5101,9 +5101,13 @@ impl<E: KubeletEnv> Worker<E> {
     /// `SyncPod` returns first (checked by the caller). A positive
     /// determination, all of:
     ///
-    /// * the kubelet's history store was read successfully and held no
-    ///   container history of any pod, in a directory that already existed
-    ///   ([`crate::prior_checkpoint::PriorCheckpoint::empty_at_open`]);
+    /// * the kubelet's checkpoint directory carries the durable inventory
+    ///   marker `origin=fresh`: it was absent on persistent storage and
+    ///   created atomically with the marker before any pod work
+    ///   ([`crate::prior_checkpoint::PriorCheckpoint::fresh_inventory`],
+    ///   F340-R4-1) — an earlier release's directory, one on `tmpfs` and
+    ///   the in-memory default never are;
+    /// * this pod's history is not uncertain (a damaged file);
     /// * this pod has no journal entry (nothing was recorded by this
     ///   process either);
     /// * the runtime's listing of the pod succeeded and holds no record of
@@ -5111,8 +5115,8 @@ impl<E: KubeletEnv> Worker<E> {
     ///
     /// Never a wipe: runtime-only loss (an ordinary reboot that clears the
     /// runtime's run directory while the kubelet history survives), a
-    /// missing inventory (a directory this process created, the non-durable
-    /// in-memory store), a damaged history (held: `hold_uncertain`), and
+    /// directory without a fresh marker (an rc16 upgrade, `tmpfs`, the
+    /// non-durable in-memory store), a damaged history (held: `hold_uncertain`), and
     /// any read or listing error (nothing is decided until a read
     /// succeeds; a failed open read never becomes a wipe later).
     fn total_loss(
@@ -5120,7 +5124,10 @@ impl<E: KubeletEnv> Worker<E> {
         journal: &BTreeMap<String, Entry>,
         groups: &HashMap<String, Incarnations>,
     ) -> bool {
-        self.sh.prior_ckpt.empty_at_open() && journal.is_empty() && groups.is_empty()
+        self.sh.prior_ckpt.fresh_inventory()
+            && !self.sh.prior_ckpt.uncertain(&self.uid)
+            && journal.is_empty()
+            && groups.is_empty()
     }
 
     /// F-340 full wipe ([`Self::total_loss`]): one Warning naming the
