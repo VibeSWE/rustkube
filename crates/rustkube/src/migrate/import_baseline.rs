@@ -18,6 +18,10 @@
 //! absent (ROLLBACK-RESIDUE-STORAGECLASS, ROLLBACK-RESIDUE-NODECONFIG): K3s
 //! has no reconciler that removes a `StorageClass` or a ConfigMap it does not
 //! define. [`RESIDUES`] lists them all, with what marks each as RustKube's.
+//! It also lists every namespace's `kube-root-ca.crt` that carries
+//! RustKube's cluster CA (ROLLBACK-RESIDUE-KUBE-ROOT-CA), which needs no
+//! baseline: K3s's root-CA publisher rewrites it anyway, only too late for a
+//! client that read the wrong CA first.
 //!
 //! So import keeps, in the same checkpoint as the objects themselves, the
 //! exact stored bytes of every imported `ClusterRole`, `ClusterRoleBinding`,
@@ -70,7 +74,17 @@ pub enum Owner {
     BuiltinStorageClass(&'static str),
     /// An object carrying this label.
     Label(&'static str, &'static str),
+    /// A ConfigMap whose `data["ca.crt"]` holds exactly the certificates of
+    /// RustKube's cluster CA, as RustKube's root-CA publisher writes it. The
+    /// export learns that CA from the source's own
+    /// `extension-apiserver-authentication` (`client-ca-file`, the same
+    /// cluster CA); without it nothing matches and every copy is kept. Never
+    /// baselined, and dropped whether or not the baseline holds the name.
+    ClusterCa,
 }
+
+/// `Residue::name` namespace matching every namespace.
+pub const ANY_NAMESPACE: &str = "*";
 
 /// One kind of object RustKube's bootstrap leaves on a K3s cluster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +93,8 @@ pub struct Residue {
     pub id: ResourceId,
     /// Its kind, as reported.
     pub kind: &'static str,
-    /// Its `(namespace, name)`; `None` for every object of the resource.
+    /// Its `(namespace, name)` (namespace [`ANY_NAMESPACE`] for that name in
+    /// every namespace); `None` for every object of the resource.
     pub name: Option<(&'static str, &'static str)>,
     /// What marks a stored copy as RustKube's.
     pub owner: Owner,
@@ -99,10 +114,10 @@ const fn rbac(id: ResourceId, kind: &'static str) -> Residue {
 }
 
 /// Every object RustKube's bootstrap creates or edits on a cluster it
-/// serves. Import records the baseline of each; the rollback export drops a
-/// copy only when its [`Owner`] marks it RustKube's AND the baseline does
-/// not hold it (see `export_rbac`).
-pub const RESIDUES: [Residue; 7] = {
+/// serves. Import records the baseline of each (but [`Owner::ClusterCa`]);
+/// the rollback export drops a copy only when its [`Owner`] marks it
+/// RustKube's AND the baseline does not hold it (see `export_rbac`).
+pub const RESIDUES: [Residue; 8] = {
     use rustkube_server_single::{csi_provisioner, node_config};
     [
         rbac(ResourceId::ClusterRoles, "ClusterRole"),
@@ -133,6 +148,15 @@ pub const RESIDUES: [Residue; 7] = {
             owner: Owner::Label(node_config::LABEL.0, node_config::LABEL.1),
             reason: "RustKube's agent cluster settings, absent from the import baseline",
         },
+        // Published in every namespace by the root-CA publisher.
+        Residue {
+            id: ResourceId::ConfigMaps,
+            kind: "ConfigMap",
+            name: Some((ANY_NAMESPACE, "kube-root-ca.crt")),
+            owner: Owner::ClusterCa,
+            reason: "RustKube's cluster CA bundle; K3s's root-ca-cert-publisher recreates it \
+                     with its own CA within seconds",
+        },
     ]
 };
 
@@ -149,7 +173,9 @@ impl Residue {
             .rsplit_once('/')
             .map(|(dir, n)| (dir.rsplit_once('/'), n));
         match rest {
-            Some((Some((_, k_ns)), k_name)) if !ns.is_empty() => k_ns == ns && k_name == name,
+            Some((Some((_, k_ns)), k_name)) if !ns.is_empty() => {
+                (ns == ANY_NAMESPACE || k_ns == ns) && k_name == name
+            }
             Some((_, k_name)) => ns.is_empty() && k_name == name,
             None => false,
         }
@@ -166,7 +192,7 @@ pub fn residue(id: ResourceId, key: &str) -> Option<&'static Residue> {
 /// Whether the object stored at `key` (of resource `id`) is baselined.
 #[must_use]
 pub fn is_baselined(id: ResourceId, key: &str) -> bool {
-    residue(id, key).is_some()
+    residue(id, key).is_some_and(|r| r.owner != Owner::ClusterCa)
 }
 
 /// The baseline record key of the object stored at `object_key`.
@@ -263,6 +289,35 @@ mod tests {
         assert_eq!(
             residue(ResourceId::ConfigMaps, EXTENSION_AUTH_KEY).map(|r| r.owner),
             Some(Owner::ServerTrust)
+        );
+    }
+
+    #[test]
+    fn every_kube_root_ca_is_a_residue_but_none_is_baselined() {
+        for key in [
+            "/registry/configmaps/default/kube-root-ca.crt",
+            "/registry/configmaps/team-a/kube-root-ca.crt",
+        ] {
+            assert_eq!(
+                residue(ResourceId::ConfigMaps, key).map(|r| r.owner),
+                Some(Owner::ClusterCa),
+                "{key}"
+            );
+            assert!(!is_baselined(ResourceId::ConfigMaps, key), "{key}");
+        }
+        assert_eq!(
+            residue(
+                ResourceId::ConfigMaps,
+                "/registry/configmaps/default/root-ca"
+            ),
+            None
+        );
+        assert_eq!(
+            residue(
+                ResourceId::Secrets,
+                "/registry/secrets/default/kube-root-ca.crt"
+            ),
+            None
         );
     }
 
