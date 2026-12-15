@@ -663,3 +663,106 @@ async fn f320_r8_1_status_patch_same_version() {
     patch_status_map("v1", false).await;
     patch_status_map("v1", true).await;
 }
+
+/// The float is exactly 1000000000000000128 in binary64, but the Go wire
+/// token is a different exact signed integer. One more than that token
+/// would round to the very same float, yet is a genuine edit.
+const LEGACY_FLOAT: &str = "1.0000000000000001e+18";
+const GO_INTEGER: &str = "1000000000000000100";
+
+async fn write_old_float(op: &str) {
+    let dir = TempDir::new().unwrap();
+    let (handle, base, key) = seed_map(&dir, LEGACY_FLOAT).await;
+    let admin = Https::admin(&handle);
+    let path = format!("{base}/a");
+    let got = admin.get(&path).await.expect(200);
+    let token = format!(r#""count":{GO_INTEGER}}}"#);
+    assert!(
+        got.text.contains(&token),
+        "unexpected GET spelling: {}",
+        got.text
+    );
+    assert!(stored_text(&handle, &key).await.contains(LEGACY_FLOAT));
+    let resp = match op {
+        "merge" => {
+            admin
+                .send_typed(
+                    "PATCH",
+                    &path,
+                    "application/merge-patch+json",
+                    r#"{"metadata":{"labels":{"a":"b"}}}"#,
+                )
+                .await
+        }
+        "json" => {
+            admin
+                .send_typed(
+                    "PATCH",
+                    &path,
+                    "application/json-patch+json",
+                    r#"[{"op":"replace","path":"/spec/s","value":"z"}]"#,
+                )
+                .await
+        }
+        "put" => admin.send_raw("PUT", &path, &got.text).await,
+        "edit" => {
+            let edit = got.text.replacen(GO_INTEGER, "1000000000000000101", 1);
+            assert_ne!(edit, got.text);
+            admin
+                .send_raw("PUT", &format!("{path}?fieldValidation=Strict"), &edit)
+                .await
+                .expect(400);
+            assert!(stored_text(&handle, &key).await.contains(LEGACY_FLOAT));
+            admin
+                .send_raw("PUT", &format!("{path}?fieldValidation=Warn"), &edit)
+                .await
+        }
+        _ => panic!("unknown test operation {op}"),
+    }
+    .expect(200);
+    let check = |text: &str| {
+        let v: Value = serde_json::from_str(text).unwrap();
+        if op == "edit" {
+            assert_eq!(v["spec"]["m"]["k"], json!({}), "{text}");
+        } else {
+            assert!(text.contains(&token), "{op} lost wire token: {text}");
+        }
+        if op == "merge" {
+            assert_eq!(v["metadata"]["labels"]["a"], "b", "{text}");
+        }
+        if op == "json" {
+            assert_eq!(v["spec"]["s"], "z", "{text}");
+        }
+        assert_eq!(v["status"]["m"]["k"]["count"], 7, "{text}");
+    };
+    check(&resp.text);
+    assert_eq!(
+        resp.warnings.iter().any(|w| w.contains("spec.m.k.count")),
+        op == "edit",
+        "{:?}",
+        resp.warnings
+    );
+    check(&stored_text(&handle, &key).await);
+    check(&admin.get(&path).await.expect(200).text);
+    handle.shutdown().await.unwrap();
+    let handle = reopen_map(&dir, &base).await;
+    check(&Https::admin(&handle).get(&path).await.expect(200).text);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_a2_2_legacy_float_label_merge() {
+    write_old_float("merge").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_a2_2_legacy_float_json_patch() {
+    write_old_float("json").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_a2_2_legacy_float_raw_put() {
+    write_old_float("put").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_a2_2_legacy_float_one_unit_edit() {
+    write_old_float("edit").await;
+}

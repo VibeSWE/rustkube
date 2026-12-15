@@ -372,6 +372,24 @@ impl DynDoc {
         path::subtree_eq(self, a, other, b, true)
     }
 
+    /// Like [`Self::subtree_eq_json_numeric`], with a directional comparison
+    /// for signed integer tokens in this document against original floats
+    /// in `other`. This allows a caller to recognize the integer spelling
+    /// emitted by its wire encoder, including in nested lists and objects.
+    #[must_use]
+    pub fn subtree_eq_with_int_float(
+        &self,
+        a: NodeId,
+        other: &Self,
+        b: NodeId,
+        int_float: impl Fn(i64, f64) -> bool,
+    ) -> bool {
+        path::subtree_eq_by(self, a, other, b, |x, y| match (x, y) {
+            (DynNode::Int(i), DynNode::Float(f)) => int_float(i, f),
+            _ => path::numbers_eq(x, y, true),
+        })
+    }
+
     /// Clones a subtree from `src[src_id]` into `self`'s arena and returns the new [`NodeId`].
     pub fn clone_subtree_from(&mut self, src: &Self, src_id: NodeId) -> Result<NodeId, Error> {
         path::clone_subtree_iterative(self, src, src_id)
