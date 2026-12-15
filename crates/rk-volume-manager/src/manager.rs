@@ -1121,6 +1121,11 @@ fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>) {
         }
         (Op::Restore { .. }, Ok(_)) => v.unrecorded = None,
         (Op::Publish { pod, mount, .. }, Ok(outcome)) => {
+            // An inline key is scoped to the pod and directory. Only the
+            // verified driver response can supersede a repaired handle.
+            if let Some(c) = mount.spec.as_csi().filter(|c| c.ephemeral) {
+                v.csi = Some(csi_identity(c));
+            }
             if let Some(m) = v.pods.get_mut(pod) {
                 m.state = PodMountState::Published;
                 m.applied = Some(Arc::clone(&mount.spec));
@@ -2561,13 +2566,6 @@ fn merge_recovered(v: &mut ActualVolume, vol: &ActualVolume) {
     // An earlier pass may have read only the pod side.
     // Keep live target state, and never replace a stage
     // that a running actor already owns.
-    if v.csi.as_ref().is_some_and(|c| c.ephemeral)
-        && v.publications()
-            .all(|(_, m)| m.reconstructed && m.state == PodMountState::Publishing)
-        && vol.publications().any(|(_, m)| m.recovered)
-    {
-        v.csi.clone_from(&vol.csi);
-    }
     if vol.foreign.is_some() {
         v.foreign.clone_from(&vol.foreign);
         v.last_error.clone_from(&vol.foreign);
@@ -3350,7 +3348,15 @@ async fn settle_record<B: VolumeBackend>(
                 check_stage_root(&s, &dir, &want.driver_name, &want.volume_handle)?;
             }
             match VolData::load(&dir)? {
-                Some(_) if teardown => {
+                Some(have) if teardown => {
+                    let key = UniqueVolumeName::csi(&want.driver_name, &want.volume_handle);
+                    if s.lock()
+                        .unstaging
+                        .get(&key)
+                        .is_some_and(|prior| *prior != have)
+                    {
+                        return Err(record_held(&dir, "unstage intent was replaced"));
+                    }
                     VolData::set_unstaging(&dir, &want, root, dirs).map(|()| true)
                 }
                 Some(have) => {
@@ -3377,9 +3383,19 @@ async fn settle_record<B: VolumeBackend>(
             } else {
                 JournalState::Complete
             };
-            let record = proven_record(shared, csi, pv, root.as_ref(), state);
+            // Absence is recoverable only behind this intact root. Reuse
+            // the exact intent so a failed directory sync can retry it.
+            let prior = shared.lock().unstaging.get(key).cloned();
+            let record =
+                prior.unwrap_or_else(|| proven_record(shared, csi, pv, root.as_ref(), state));
             let s = Arc::clone(shared);
-            blocking(move || record.store_durable(&dir, s.paths.root(), &s.durable)).await?;
+            blocking(move || {
+                if VolData::load(&dir)?.is_some() {
+                    return Err(record_held(&dir, "journal appeared during recovery"));
+                }
+                record.store_durable(&dir, s.paths.root(), &s.durable)
+            })
+            .await?;
             Ok(true)
         }
         Seen::Observed(Observed::Lost(_)) => Ok(false),
@@ -3418,23 +3434,6 @@ async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -
     // a durable teardown intent in a record of this very volume. A lost
     // stage whose record is absent is cleaned up only, with no RPC.
     let dir = shared.paths.csi_global_dir(&csi.driver, &csi.volume_handle);
-    let prior = shared.lock().unstaging.get(&key).cloned();
-    if let Some(intent) = prior {
-        let at = dir.clone();
-        let absent = blocking(move || {
-            if !at.try_exists()? {
-                return Ok(true);
-            }
-            if VolData::load(&at)?.as_ref() != Some(&intent) {
-                return Err(record_held(&at, "unstage intent was replaced"));
-            }
-            Ok(false)
-        })
-        .await?;
-        if absent {
-            return Ok(Outcome::Done);
-        }
-    }
     if !settle_record(shared, &key, csi, &pv, true).await? {
         let s = Arc::clone(shared);
         let csi = csi.clone();

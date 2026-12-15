@@ -4824,3 +4824,55 @@ async fn csi_bridge_r13_10_adoption_during_status_keeps_the_stage() {
     );
     b.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r13_01_pending_pvc_stays_mounted_during_inline_refresh() {
+    let b = Box::pin(Bridge::start()).await;
+    let plugin = inline_driver(&b, "None").await;
+    b.put_secret("inline-pub", &[("token", "first")]).await;
+    b.bind("waiting", "pv-waiting", REC, "mixed", |_| {}).await;
+    let p = b
+        .create_pod(with_inline(pod("mixed-app", NODE, "waiting", false), true))
+        .await;
+    let uid = p.metadata.uid.clone();
+    let inline = planned_volume(&b, &p, "inline").await;
+    let pvc = planned_volume(&b, &p, "data").await;
+    let all = [("inline", &inline), ("data", &pvc)];
+    publish_all(&b.node_csi, &uid, &all).await.unwrap();
+    let h = b.restart_node_csi(INLINE_R12).await;
+    b.put_secret("inline-pub", &[("token", "second")]).await;
+    // Only the fresh worker's PVC lookup is pending. Inventory still
+    // observes the original pod and the bound volume.
+    let mut sources = b.sources(&p).await;
+    sources.claims.insert(
+        "waiting".into(),
+        ClaimSource::Pending("waiting for binding".into()),
+    );
+    let plans =
+        rk_kubelet::volumes::plan_resolved_csi_volumes(&p, &sources, &PodRuntimeFacts::default())
+            .unwrap();
+    let vm = HostVolumeManager::new(&b.data.join("kubelet"), false)
+        .with_csi(Arc::clone(&h) as Arc<dyn CsiVolumeHost>);
+    let owner = uid.clone();
+    tokio::task::spawn_blocking(move || vm.refresh_csi(&owner, &plans))
+        .await
+        .unwrap()
+        .unwrap();
+    eventually("inline refresh", || async {
+        plugin
+            .mock
+            .publish_requests()
+            .last()
+            .is_some_and(|r| r.secrets.get("token").is_some_and(|v| v == "second"))
+            .then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(called(&b.rec.mock, "NodeUnpublishVolume", "mixed"), 0);
+    publish_all(&h, &uid, &all).await.unwrap();
+    depart(&b, &["mixed-app"]).await;
+    unpublish_eventually(&h, &uid).await;
+    assert_eq!(called(&b.rec.mock, "NodeUnpublishVolume", "mixed"), 1);
+    h.shutdown();
+    b.stop().await;
+}

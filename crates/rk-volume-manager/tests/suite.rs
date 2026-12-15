@@ -8591,3 +8591,48 @@ async fn r13_12_reflection_preserves_stage_retry_budget() {
         "reflection discarded stage grants"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r13_08_inline_full_setup_rejects_a_different_recovered_handle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("inline.csi", false, &mounts);
+    let start = || manager(tmp.path(), in_process(&[&d]), &mounts);
+    let p = uid("p");
+    let inline = CsiVolumeSpec::from_inline(
+        &rk_api_core::CSIVolumeSource {
+            driver: d.name().to_owned(),
+            ..Default::default()
+        },
+        &p,
+        "v",
+    );
+    let full = pod("p").with_volume("v", VolumeSpec::Csi(Box::new(inline)));
+    let mgr = start();
+    mgr.add_pod(&full).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    let target = mgr.paths().csi_publish_target(&p, "v");
+    let dir = target.parent().unwrap();
+    drop(mgr);
+    let good = VolData::load(dir).unwrap().unwrap();
+    let mut changed = good.clone();
+    changed.volume_handle.push_str("-other");
+    changed.store(dir).unwrap();
+    let mgr = start();
+    mgr.reconstruct().await.unwrap();
+    mgr.add_pod(&full).unwrap();
+    assert!(
+        mgr.wait_for_pod_volumes_mounted(&p, Duration::from_millis(350))
+            .await
+            .is_err()
+    );
+    assert!(mgr.pin_published(&p, "v").is_err());
+    assert_eq!(VolData::load(dir).unwrap(), Some(changed));
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 1);
+    good.store(dir).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    mgr.pin_published(&p, "v").unwrap();
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+}

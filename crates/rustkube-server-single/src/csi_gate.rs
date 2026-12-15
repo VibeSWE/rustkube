@@ -873,8 +873,10 @@ impl Gate {
                 || (*incomplete
                     && !existing.is_some_and(|e| e.same_pv(&entry))
                     && !reservation.is_some_and(|r| {
-                        r.holders.contains(pod)
-                            && r.pv_name.as_ref().or(r.candidate.as_ref()) == Some(&v.pv_name)
+                        // A verified stage can serve a successor through
+                        // the same PV even while another journal is held.
+                        r.pv_name.as_ref() == Some(&v.pv_name)
+                            || (r.holders.contains(pod) && r.candidate.as_ref() == Some(&v.pv_name))
                     }))
             {
                 return Err(format!(
