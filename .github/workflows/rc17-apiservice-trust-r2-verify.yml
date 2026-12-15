@@ -1,12 +1,12 @@
-# MIGRATE-METRICS-APISERVICE (A) verify (branch-only, never lands).
-# t3/rc17-apiservice-trust-r1-verify*: fmt, xtask ci-fast, clippy, lib tests,
-#   the aggregation / HA front-proxy suites, every slice alone, MSRV.
-# t3/rc17-apiservice-trust-r1-ncv*: the same (A) tests on 75adf0c20 (NC).
-name: rc17 apiservice trust r1 verify
+# MIGRATE-METRICS-APISERVICE (A) r2 verify on bfc9373d9 (branch-only, never lands).
+# t3/rc17-apiservice-trust-r2-verify*: fmt, xtask ci-fast, clippy, lib tests,
+#   the aggregation / HA front-proxy suites, every test target built, every slice alone, MSRV.
+# t3/rc17-apiservice-trust-r2-ncv*: the (A) tests without the product change (NC).
+name: rc17 apiservice trust r2 verify
 
 on:
   push:
-    branches: ["t3/rc17-apiservice-trust-r1-verify*", "t3/rc17-apiservice-trust-r1-ncv*"]
+    branches: ["t3/rc17-apiservice-trust-r2-verify*", "t3/rc17-apiservice-trust-r2-ncv*"]
 
 permissions:
   contents: read
@@ -17,6 +17,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   SUITE_FILTER: "test(/^aggregation::|^ha_server::ha_front_proxy::|^metrics_remote::/)"
+  BASE: "bfc9373d9"
   NC_UNIT: "test(/pki::tests::(ha_voters_with_per_host_pki_copies_share_one_front_proxy_ca|per_voter_front_proxy_ca_converges_to_the_shared_one_on_restart)|aggregation::imported_trust::/)"
   NC_SUITE: "test(/aggregation::imported_insecure::|ha_server::ha_front_proxy::/)"
 
@@ -28,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [lint, unit, suite, apiserver-suite, slices, msrv]
+        leg: [lint, unit, suite, apiserver-suite, test-targets, slices, msrv]
     name: ${{ matrix.leg }}
     steps:
       - name: Free runner disk and add swap
@@ -57,7 +58,7 @@ jobs:
           cargo fmt --all -- --check
           cargo --locked xtask ci-fast
           cargo clippy --locked -p rk-apiserver -p rustkube-server-single -p rustkube --no-deps --all-targets -- -D warnings
-          cargo clippy --locked -p rk-apiserver -p rustkube-server-single --no-deps --lib --bins -- -D warnings
+          cargo clippy --locked -p rk-apiserver -p rustkube-server-single -p rustkube --no-deps --lib --bins -- -D warnings
           (cd tools/shadow-soak && python3 -m unittest test_unit.R7HaVoterCliTests)
       - name: lib tests (rk-apiserver, rustkube-server-single)
         if: matrix.leg == 'unit'
@@ -91,16 +92,22 @@ jobs:
           grep -hE -B2 -A20 'panicked at' out.txt | head -300
           grep -h Summary out.txt
           test "$rc" -eq 0
+      - name: every workspace test target builds on the merged tree
+        if: matrix.leg == 'test-targets'
+        run: |
+          set -e
+          cargo test --locked --workspace --all-targets --no-run
+          echo "test targets OK"
       - name: every slice compiles and is clippy-clean alone
         if: matrix.leg == 'slices'
         run: |
           set -e
           tip=$(git rev-parse HEAD)
-          for c in $(git rev-list --reverse "75adf0c20103a6f3f30f1e2a8642e3b6c9adecf4..$tip" | head -n -1); do
+          for c in $(git rev-list --reverse "$BASE..$tip" | head -n -1); do
             git checkout -q "$c"
             echo "::group::$(git log -1 --format='%h %s')"
             cargo fmt --all -- --check
-            cargo clippy --locked -p rk-apiserver -p rustkube-server-single --no-deps --all-targets -- -D warnings
+            cargo clippy --locked -p rk-apiserver -p rustkube-server-single -p rustkube --no-deps --all-targets -- -D warnings
             echo "::endgroup::"
           done
           git checkout -q "$tip"
@@ -109,7 +116,7 @@ jobs:
         if: matrix.leg == 'msrv'
         run: |
           rustup toolchain install 1.85.0 --profile minimal
-          cargo +1.85.0 check --locked -p rk-apiserver -p rustkube-server-single --all-targets
+          cargo +1.85.0 check --locked -p rk-apiserver -p rustkube-server-single -p rustkube --all-targets
 
   negative-control:
     if: contains(github.ref_name, '-ncv')
