@@ -91,7 +91,7 @@ use crate::bootstrap::{NamespaceObj, ServiceAccountObj, default_service_account}
 use crate::error::ServerError;
 use crate::log;
 use crate::node_ipam::{Assignment, SharedIpam};
-use crate::node_queue::NodeQueue;
+use crate::node_queue::{NodeQueue, SelfWrites};
 use crate::store::{HaStoreHandle, ServerStore};
 
 /// Upstream node-lifecycle `TaintNodesByCondition`: pressure condition →
@@ -1098,6 +1098,7 @@ async fn reconcile_node<C: RkClient>(
         lease_grace,
         health,
         initial,
+        &mut Vec::new(),
     ))
     .await
     .0 != Reconciled::Retry
@@ -1157,6 +1158,7 @@ async fn reconcile_node_outcome<C: RkClient>(
     lease_grace: LeaseGrace,
     health: NodeHealthOwner,
     barrier: bool,
+    wrote: &mut Vec<String>,
 ) -> (Reconciled, Safety) {
     // A joined worker whose newest valid Lease AND Ready heartbeat expired
     // (powered off, partitioned) is `unreachable`. With NodeLifecycle owning
@@ -1195,6 +1197,7 @@ async fn reconcile_node_outcome<C: RkClient>(
         lease_grace.is_some(),
         health,
         check_grace,
+        wrote,
     ))
     .await;
     let outcome = match spec {
@@ -1368,6 +1371,7 @@ async fn reconcile_node_spec<C: RkClient>(
         agent_join,
         health,
         check_grace,
+        &mut Vec::new(),
     ))
     .await
     .0 != Reconciled::Retry
@@ -1375,7 +1379,9 @@ async fn reconcile_node_spec<C: RkClient>(
 
 /// [`reconcile_node_spec`] reporting what is left to do, and the
 /// [`Safety`] of the Node version its health pass read or wrote (D26: the
-/// returned taint state, not the write's success).
+/// returned taint state, not the write's success). D32: the
+/// `resourceVersion` each of its successful Node writes (fence, assignment,
+/// spec pass) returned is pushed to `wrote`.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn reconcile_node_spec_outcome<C: RkClient>(
     client: &C,
@@ -1387,6 +1393,7 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
     agent_join: bool,
     health: NodeHealthOwner,
     check_grace: Option<Duration>,
+    wrote: &mut Vec<String>,
 ) -> (Reconciled, Safety) {
     let is_local = node_name == local_node_name;
     // Agent-join mode: every Node is a live cluster member (a joined
@@ -1473,6 +1480,7 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
                 // an elided or reverted update keeps the write pending (a
                 // snapshot settles it) and the Node backs off.
                 Ok(n) => {
+                    wrote.push(n.0.metadata.resource_version.clone());
                     if guard.fenced(node_name, fenced_rv, &n.0.metadata.resource_version) {
                         continue;
                     }
@@ -1518,10 +1526,23 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
         }
         let unapplied = outcome == Some(crate::node_ipam::WriteOutcome::Rejected);
         drop(turn);
+        if let Ok(n) = &written {
+            wrote.push(n.0.metadata.resource_version.clone());
+        }
         match written {
             Err(e) if e.is_conflict() => {}
             Ok(n) if unapplied => {
-                if !crate::node_ipam::fence_committed(&target_rv, &n.0.metadata.resource_version) {
+                // D27: an elided assignment applied nothing; D32: one that
+                // advanced but left the Node naming no range is a failure
+                // too (backoff). One that committed something else is
+                // recomputed from a fresh snapshot.
+                let empty = n.0.spec.pod_cidr.is_empty() && n.0.spec.pod_cidrs.is_empty();
+                if empty
+                    || !crate::node_ipam::fence_committed(
+                        &target_rv,
+                        &n.0.metadata.resource_version,
+                    )
+                {
                     return (Reconciled::Retry, barrier_safety(&n.0, pass));
                 }
             }
@@ -1550,6 +1571,24 @@ fn node_event_names(tracker: &HeartbeatTracker, ev: &InformerEvent<NodeObj>) -> 
         InformerEvent::Deleted(n) => {
             tracker.forget(&n.0.metadata.name, &n.0.metadata.uid);
             Vec::new()
+        }
+    }
+}
+
+impl SelfWrites {
+    /// D32: `true` when `ev` carries a revision this controller wrote
+    /// ([`SelfWrites::is_own`]); a deletion forgets the Node's revisions.
+    fn is_own_event(&mut self, ev: &InformerEvent<NodeObj>) -> bool {
+        match ev {
+            InformerEvent::Added(n)
+            | InformerEvent::Resync(n)
+            | InformerEvent::Modified { new: n, .. } => {
+                self.is_own(&n.0.metadata.name, &n.0.metadata.resource_version)
+            }
+            InformerEvent::Deleted(n) => {
+                self.forget(&n.0.metadata.name);
+                false
+            }
         }
     }
 }
@@ -1836,6 +1875,8 @@ pub async fn run_node_controller_with_join<C>(
         None => BTreeSet::new(),
     };
     let mut queue = NodeQueue::new();
+    // D32: this controller's own Node writes coming back as events.
+    let mut own_writes = SelfWrites::default();
     let mut first_pass: BTreeSet<String> = names.iter().cloned().collect();
     queue.enqueue_all(names);
     if first_pass.is_empty() {
@@ -1870,7 +1911,12 @@ pub async fn run_node_controller_with_join<C>(
             () = shutdown.cancelled() => break,
             Some(ev) = node_sub.recv() => {
                 let deleted = matches!(ev, InformerEvent::Deleted(_));
-                queue.enqueue_all(node_event_names(&tracker, &ev));
+                // D32: an event carrying exactly a revision this controller
+                // wrote neither runs the Node now nor clears its backoff;
+                // every other event queues it (upstream `Add`).
+                if !own_writes.is_own_event(&ev) {
+                    queue.enqueue_all(node_event_names(&tracker, &ev));
+                }
                 if deleted {
                     // D23: a deletion may free a block.
                     queue.wake_waiters(lacking(&node_inf));
@@ -1904,6 +1950,7 @@ pub async fn run_node_controller_with_join<C>(
                 let name: String = item.clone();
                 let first = first_pass.remove(&name);
                 let behind = held.contains(&name);
+                let mut wrote = Vec::new();
                 let (outcome, safety) = Box::pin(reconcile_node_outcome(
                     &client,
                     &ctx,
@@ -1914,8 +1961,10 @@ pub async fn run_node_controller_with_join<C>(
                     lease_grace,
                     health,
                     behind,
+                    &mut wrote,
                 ))
                 .await;
+                own_writes.record(&name, wrote);
                 // D26: a held worker leaves the barrier only once safe or
                 // gone; until then it is retried, whatever the IPAM outcome.
                 let outcome = match (behind, outcome, safety) {

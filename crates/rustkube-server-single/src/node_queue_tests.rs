@@ -166,6 +166,86 @@ async fn d27_an_elided_assignment_frees_its_block() {
     );
 }
 
+/// F-326 D32: a mutating admission that, while on, takes the block out of
+/// every Node assignment and marks the Node instead, so the update still
+/// commits (a newer resourceVersion) naming no range. Counts assignments.
+#[derive(Default)]
+struct DropBlock {
+    on: std::sync::atomic::AtomicBool,
+    assignments: std::sync::atomic::AtomicUsize,
+}
+
+impl rk_apiserver::AdmissionPlugin for DropBlock {
+    fn admit(
+        &self,
+        attrs: &rk_admission::AdmissionAttributes,
+        obj: &mut rk_admission::AdmissionObject,
+        _old: Option<&rk_admission::AdmissionObject>,
+    ) -> Result<(), rk_admission::AdmissionError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let spec_update = attrs.gvr.resource == "nodes"
+            && attrs.subresource.is_none()
+            && attrs.operation == rk_admission::AdmissionOperation::Update;
+        if let (true, rk_admission::AdmissionObject::Node(n)) = (spec_update, obj) {
+            if !n.spec.pod_cidr.is_empty() {
+                let count = self.assignments.fetch_add(1, SeqCst) + 1;
+                if self.on.load(SeqCst) {
+                    n.spec.pod_cidr.clear();
+                    n.spec.pod_cidrs.clear();
+                    n.metadata
+                        .annotations
+                        .get_or_insert_default()
+                        .insert("d32.example/dropped".to_owned(), count.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// F-326 D32 through the real pipeline: an assignment whose response
+/// advanced but names no range is a failure for backoff, never retried
+/// at once from a fresh snapshot: one reconcile sends ONE assignment.
+/// Once the mutator stops, the next reconcile assigns the block.
+#[tokio::test]
+async fn d32_an_advanced_assignment_naming_no_range_backs_off() {
+    let plugin = Arc::new(DropBlock::default());
+    plugin.on.store(true, std::sync::atomic::Ordering::SeqCst);
+    let client = pipeline_client_with(Some(
+        Arc::clone(&plugin) as Arc<dyn rk_apiserver::AdmissionPlugin>
+    ));
+    let ctx = RequestContext::new(node_controller_identity());
+    client
+        .create_typed(
+            &ctx,
+            &Typed(node("a", 1, "", &[])),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let ipam = SharedIpam::new(one_block());
+    assert!(
+        !reconcile(&client, &ipam, "a", true).await,
+        "an advanced assignment naming no range is retried"
+    );
+    let sent = plugin.assignments.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        sent, 1,
+        "assignments of one reconcile whose response named no range: {sent}"
+    );
+    plugin.on.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(reconcile(&client, &ipam, "a", true).await);
+    let a = client
+        .get_typed::<NodeObj>(&ctx, NamespaceScope::Cluster, "a", &GetOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        (a.0.spec.pod_cidr, a.0.spec.pod_cidrs),
+        block("10.244.0.0/24"),
+        "a once the mutator stopped"
+    );
+}
+
 /// F-326 D19 through the real pipeline (identical updates elided): an
 /// imported Node already carries, as its fence annotation, the
 /// resourceVersion its write produced, so a fence naming only that
@@ -766,4 +846,45 @@ async fn d26_no_pod_binds_to_an_unproven_worker_while_others_proceed() {
         ctl.shutdown();
         within("controller stop", task).await.unwrap();
     }
+}
+
+/// F-326 D32: a's assignments keep failing `503` while the fences that
+/// settle them succeed. The first retry fences and fails its assignment;
+/// that fence's own event never runs a again past its backoff, so in the
+/// next 500 ms no further assignment is sent (two in all). Once the fault
+/// clears, a is assigned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d32_a_successful_fence_never_retriggers_a_failing_assignment() {
+    let api = seeded();
+    let client = GateClient::new(api.clone());
+    let ipam = SharedIpam::new(policy());
+    let (tx, rx) = oneshot::channel();
+    let (ctl, task) = run(&client, &ipam, Some(tx));
+    assert_eq!(within("initial pass", rx).await.ok(), Some(true));
+    client.fail_assignments_of("a", 503);
+    api.create(&node("a", 1, "", &[])).unwrap();
+    within("a's first retry", async {
+        while client.assignments_of("a") < 2 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let sent = client.assignments_of("a");
+    assert_eq!(
+        sent, 2,
+        "a's assignments 500 ms after its first retry (its own fence must not retrigger it): {sent}"
+    );
+    client.stop_failing_updates();
+    let start = tokio::time::Instant::now();
+    while spec_of(&api, "a").0.is_empty() && start.elapsed() < Duration::from_secs(15) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !spec_of(&api, "a").0.is_empty(),
+        "a unassigned 15 s after the fault cleared ({} assignments)",
+        client.assignments_of("a")
+    );
+    ctl.shutdown();
+    within("controller stop", task).await.unwrap();
 }
