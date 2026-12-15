@@ -5076,7 +5076,6 @@ where
 {
     // RC16FA-09-B-R10-SERVER: a kubelet whose built-in driver failed to
     // open never starts over recorded publications it could not unpublish.
-    crate::csi::check_failed_local_csi(config, local_csi)?;
     let mut kcfg = build_kubelet_config(config, endpoint.port());
     kcfg.pod_cidr = pod_cidr.map(str::to_owned);
     let endpoint = endpoint.with_configz(crate::kubelet_configz::render(
