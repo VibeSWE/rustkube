@@ -1,0 +1,86 @@
+name: goi-verify
+# [TEST-GO-INTEROP-STDOUT-RACE] verifier run (DO NOT LAND): the exact head's rk-stream suite once, then the Go interop test
+# 5 times in a row; the NC side (when NC_COMMIT is set) runs the interop test 5 times and records why each run fails.
+on:
+  push:
+    branches: ["t3/goi-verify-r1", "t3/goi-verify-r1b"]
+permissions:
+  contents: read
+concurrency:
+  group: goi-verify-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [head, nc]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: Params
+        id: p
+        run: |
+          set -euo pipefail
+          . wf/.github/goi-verify/params.env
+          if [ "${{ matrix.side }}" = head ]; then c=$HEAD_COMMIT; else c=${NC_COMMIT:-}; fi
+          echo "commit=$c" >> "$GITHUB_OUTPUT"
+          [ -n "$c" ] || echo "::notice::no NC_COMMIT set; nc side skipped"
+      - uses: actions/checkout@v4
+        if: steps.p.outputs.commit != ''
+        with:
+          ref: ${{ steps.p.outputs.commit }}
+          path: src
+          fetch-depth: 0
+      - name: Exact commit
+        if: steps.p.outputs.commit != ''
+        run: |
+          set -euo pipefail
+          cd src; got=$(git rev-parse HEAD); echo "### ${{ matrix.side }}: $got" >> "$GITHUB_STEP_SUMMARY"
+          case "$got" in "${{ steps.p.outputs.commit }}"*) ;; *) echo "checked out $got, want ${{ steps.p.outputs.commit }}"; exit 1;; esac
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.p.outputs.commit != ''
+      - uses: actions/setup-go@v5
+        if: steps.p.outputs.commit != ''
+        with:
+          go-version: "1.24.x"
+          cache-dependency-path: src/crates/rk-stream/tests/interop_go/go.sum
+      - name: rk-stream suite (head only)
+        if: steps.p.outputs.commit != '' && matrix.side == 'head'
+        working-directory: src
+        run: |
+          set -o pipefail
+          RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream 2>&1 | tee ../suite.log
+          rc=${PIPESTATUS[0]}
+          { echo "### rk-stream suite rc=$rc"; grep -E '^test result:' ../suite.log; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: go_interop x5
+        if: steps.p.outputs.commit != ''
+        working-directory: src
+        run: |
+          set -uo pipefail
+          RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream --test go_interop --no-run >../build.log 2>&1 || { tail -n 40 ../build.log; exit 1; }
+          fails=0
+          for i in 1 2 3 4 5; do
+            RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream --test go_interop -- --nocapture >"../run-$i.log" 2>&1
+            rc=$?
+            res=$(grep -E '^test result:' "../run-$i.log" | tail -n 1)
+            why=$(grep -nE 'panicked at|missing|GO-CLIENT|GO-SERVER' "../run-$i.log" | grep -vE '^[0-9]+:GO-(CLIENT OK|SERVER DONE)$' | head -n 6 | tr '\n' ' ' | cut -c1-600)
+            echo "RUN $i rc=$rc $res :: $why" | tee -a ../runs.txt
+            [ "$rc" = 0 ] || fails=$((fails + 1))
+          done
+          { echo "### ${{ matrix.side }} go_interop x5: $((5 - fails))/5 passed"; cat ../runs.txt; } >> "$GITHUB_STEP_SUMMARY"
+          echo "PASSED $((5 - fails))/5" >> ../runs.txt
+          if [ "${{ matrix.side }}" = head ]; then [ "$fails" = 0 ]; else [ "$fails" -gt 0 ]; fi
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.p.outputs.commit != ''
+        with:
+          name: goi-${{ matrix.side }}
+          path: |
+            suite.log
+            run-*.log
+            runs.txt
+          retention-days: 14
