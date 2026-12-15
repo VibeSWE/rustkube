@@ -239,8 +239,11 @@ async fn f340_r4_15_damaged_history_holds_a_completed_init() {
         }
         assert!(
             held(&h),
-            "round {round}: setup not held: conditions {:?}, setup {:?}, app {:?}, \
+            "round {round}: setup not held: journal {:?}, conditions {:?}, setup {:?}, app {:?}, \
              status writes {}, events {:?}, ops {:?}",
+            store
+                .load(rk_kubelet::prior_checkpoint::PRIOR_FILE)
+                .map(|b| b.map(|b| String::from_utf8_lossy(&b).into_owned())),
             h.pod("init").map(|p| p.status.conditions),
             h.pod("init").and_then(|p| status_of(&p, "setup").cloned()),
             h.pod("init").and_then(|p| status_of(&p, "app").cloned()),
