@@ -5725,7 +5725,9 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// F340-R3-7: `rustkube.io/ContainerHistoryUncertain` while any
     /// container is held ([`Self::held`]); `False` once the last hold is
-    /// released (only for a pod that reported it). [parity] upstream has no
+    /// released (only for a pod that reported it; kept `False` from then
+    /// on, as the condition is the kubelet's own on every write,
+    /// [`crate::status::StatusManager`]). [parity] upstream has no
     /// such condition: it is informational, never part of `Ready` /
     /// `ContainersReady` and never a readiness gate unless a pod names it.
     fn history_condition(&self) -> Option<v1::PodCondition> {
@@ -5741,7 +5743,7 @@ impl<E: KubeletEnv> Worker<E> {
             .status
             .conditions
             .iter()
-            .any(|c| c.type_ == HISTORY_CONDITION && c.status == "True");
+            .any(|c| c.type_ == HISTORY_CONDITION);
         if held.is_empty() && !reported {
             return None;
         }

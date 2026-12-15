@@ -1704,10 +1704,14 @@ impl<C: RkClient> StatusManager<C> {
             // from the computed status (absent = cleared); `DisruptionTarget`
             // is only claimed when the kubelet made an explicit local
             // eviction decision; everything else (scheduler-owned / foreign)
-            // comes from the live object.
+            // comes from the live object. F340-R4-15: the kubelet's own
+            // history condition ([`HISTORY_CONDITION`]) is the kubelet's
+            // too — taken from the computed status, never dropped for the
+            // live object's (absent) copy.
             let owned = |ty: &str| {
                 KUBELET_CONDITIONS.contains(&ty)
                     || RESIZE_CONDITIONS.contains(&ty)
+                    || ty == HISTORY_CONDITION
                     || (owns_disruption_target && ty == "DisruptionTarget")
             };
             next.conditions.retain(|c| owned(c.type_.as_str()));
