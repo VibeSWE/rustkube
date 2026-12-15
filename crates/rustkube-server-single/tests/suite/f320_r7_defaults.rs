@@ -200,6 +200,39 @@ async fn f320_r7_typed_int_or_string_default_meets_its_declared_type() {
     handle.shutdown().await.unwrap();
 }
 
+/// F-320 audit2 R7-4: a fractional default of an untyped int-or-string
+/// node with a kept format is refused naming the decoded value's Go kind,
+/// `float64` (kube-openapi `type.go:102-104,160-162`), never `double`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r7_4_fractional_default_names_float64() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-r7-4"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let p = json!({"x-kubernetes-int-or-string": true, "format": "ipv4", "default": 2.5});
+    let reply = admin
+        .post(CRDS, &new_crd("fractions", &json!({"p": p})))
+        .await;
+    assert_refused(
+        "create",
+        &reply,
+        "FieldValueTypeInvalid",
+        "properties[p].default",
+    );
+    let message = reply.json["details"]["causes"][0]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    println!("F320-R7-4 cause: {message}");
+    assert!(
+        message.contains(r#"must be of type ipv4: "float64""#) && !message.contains("double"),
+        "{}",
+        reply.text
+    );
+    handle.shutdown().await.unwrap();
+}
+
 /// audit2 R6-3: a metadata-only update checks the default with the field's
 /// CEL rules (old = default, then old = nil) and decodes embedded
 /// `metadata` without dropping invalid fields. Both CRDs stay loadable.
