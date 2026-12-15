@@ -69,7 +69,9 @@ pub fn check_plain(
     }
     let settings: UnitSettings = unit_settings(&texts);
     for (path, _) in &settings.env_files {
-        let Ok(text) = crate::colocation::read_input(path, probe, read) else {
+        // NEGATIVE CONTROL M14 (U6): the env file is read by path, unchecked.
+        let _ = probe;
+        let Ok(text) = read(path) else {
             // Missing, unsafe or unreadable: `hostroles::unit_env` decides.
             continue;
         };
