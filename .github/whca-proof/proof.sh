@@ -18,7 +18,7 @@
 #   conversion legs: a CRD conversion webhook served with selfca (caBundle = it) / caleaf control -> GET at v2 converts
 #   aggregation legs: an APIService whose backend serves a self-signed CA:TRUE cert for <svc>.<ns>.svc (caBundle = it) /
 #           a CA+leaf control -> Available and a GET is served
-# pair r2 (coordinator 2026-12-15, HELD until WEBHOOK-CA-LEAF r2 READY): every r1 row + [WEBHOOK-CA-LEAF-R1-01] rows (Go
+# pair r2 (coordinator 2026-12-15, RELEASED at r2 READY 4997e8682): every r1 row + [WEBHOOK-CA-LEAF-R1-01] rows (Go
 #   VerifyHostname on the direct-root path: wildcard SANs dialled as <svc>.<ns>.svc, IPv4-mapped IPv6 SAN vs IPv4 dial and the
 #   reverse), kind = oracle through the VAL comparison
 set -uo pipefail
@@ -285,12 +285,14 @@ done
 # IP rows dial a URL:
 #   r101_v4mapped_san_ipv4_dial   SAN IP:::ffff:<ip>, url https://<ip>:port         -> Go: net.IP.Equal maps them: called
 #   r101_ipv4_san_v4mapped_dial   SAN IP:<ip>, url https://[::ffff:<ip>]:port        -> Go: called (dial as IPv4)
+#   r101_ip_dns_san               SAN DNS:<ip> (an IP literal as a DNS name), url https://<ip>:port -> Go: IP hosts match only
+#                                 IP SANs: Fail REJECTED, Ignore ADMITTED, 0 hook calls (worker note, r2 READY)
 # PASS = the predicted Go outcome; the verdict job's VAL comparison (POS == kind) is the oracle for every row.
-declare -A RPORT=([wild_internal]=18460 [wild_multilabel]=18461 [wild_single_ok]=18462 [v4mapped_san]=18463 [ipv4_san]=18464)
+declare -A RPORT=([wild_internal]=18460 [wild_multilabel]=18461 [wild_single_ok]=18462 [v4mapped_san]=18463 [ipv4_san]=18464 [ip_dns_san]=18465)
 declare -A RSAN=([wild_internal]="DNS:*.internal" [wild_multilabel]="DNS:*.svc" [wild_single_ok]="DNS:*.$NS.svc"
-  [v4mapped_san]="IP:::ffff:$IP" [ipv4_san]="IP:$IP")
+  [v4mapped_san]="IP:::ffff:$IP" [ipv4_san]="IP:$IP" [ip_dns_san]="DNS:$IP")
 rargs=()
-for r in wild_internal wild_multilabel wild_single_ok v4mapped_san ipv4_san; do
+for r in wild_internal wild_multilabel wild_single_ok v4mapped_san ipv4_san ip_dns_san; do
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=rkwh-r101-$r" -addext "subjectAltName=${RSAN[$r]}" \
     -keyout "$C/r101-$r.key" -out "$C/r101-$r.crt" >>"$O/cert.log" 2>&1 || log "r101 $r cert failed"
   rargs+=("${RPORT[$r]}:$C/r101-$r.crt:$C/r101-$r.key")
@@ -330,10 +332,10 @@ webhooks:
 EOF
 }
 R101=()
-for r in wild_internal wild_multilabel wild_single_ok v4mapped_san ipv4_san; do
+for r in wild_internal wild_multilabel wild_single_ok v4mapped_san ipv4_san ip_dns_san; do
   case $r in
     wild_*) s="rkwh-r101-${r//_/-}"; r101svc "$s" "${RPORT[$r]}" || log "r101 service $s failed"; cc="service: {name: $s, namespace: $NS, port: 443, path: /validate}" ;;
-    v4mapped_san) cc="url: \"https://$IP:${RPORT[$r]}/validate\"" ;;
+    v4mapped_san|ip_dns_san) cc="url: \"https://$IP:${RPORT[$r]}/validate\"" ;;
     ipv4_san) cc="url: \"https://[::ffff:$IP]:${RPORT[$r]}/validate\"" ;;
   esac
   for p in fail ignore; do
@@ -352,7 +354,7 @@ for e in "${R101[@]}"; do
   tlse=$(( $(grep -c "^[0-9.]* ${RPORT[$r]} tls-error" "$R/hook.log") - e0 ))
   if grep -q "rkwh-deny $cs" <<<"$out"; then oc=DENIED_BY_HOOK; elif [ $rc -ne 0 ]; then oc=REJECTED; else oc=ADMITTED; fi
   case $r in
-    wild_internal|wild_multilabel) want=REJECTED; [ "$p" = ignore ] && want=ADMITTED; wantcalls=0 ;;
+    wild_internal|wild_multilabel|ip_dns_san) want=REJECTED; [ "$p" = ignore ] && want=ADMITTED; wantcalls=0 ;;
     *) want=DENIED_BY_HOOK; wantcalls=1 ;;
   esac
   st=FAIL
