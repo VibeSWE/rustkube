@@ -812,11 +812,15 @@ where
     }
 
     /// One reconcile pass over fresh reads of both objects: removals first
-    /// (`CSINode` entries, then `nodeID`s: upstream's uninstall order),
+    /// (`CSINode` withdrawals, then `nodeID`s: upstream's uninstall order),
     /// then additions (`nodeID`s and the candidate's labels, then `CSINode`
-    /// entries: its install order); a registration ends with a fresh read
+    /// entries, an immutable replacement included: its install order, the
+    /// `Node` first, F-321 r10, R9-4); a registration ends with a fresh read
     /// of the `Node` (R6-3). The first failing phase ends the pass (the
-    /// next one repairs; a generation change discards it, D3).
+    /// next one repairs; a generation change discards it, D3), except that
+    /// the `CSINode` withdrawals do not depend on a readable nodeid
+    /// annotation and the built-in entry not on the `Node` part (R9-1,
+    /// R9-C).
     /// `candidate`: a registration in progress, desired as if registered.
     async fn pass_once(
         &self,
@@ -849,14 +853,19 @@ where
             .get_csi_node(deadline)
             .await
             .map_err(at(CSI_NODE_KEY))?;
+        // Genuine withdrawals only (R9-4): a replacement is the addition
+        // phase's, after the `Node` write.
+        let removed = self.converge_csi_node(want, Phase::Remove, node, csi, deadline);
+        let (node, csi) = Box::pin(removed).await.map_err(at(CSI_NODE_KEY))?;
         if let Err(e) = node_id_map(&node.metadata) {
-            // R9-C: an unparsable nodeid annotation (upstream refuses to
-            // rewrite it) leaves every external entry as it is.
+            // R9-C / R9-1: an unparsable nodeid annotation (upstream refuses
+            // to rewrite it) is left as it is and reported; the `CSINode`
+            // withdrawals above ran regardless (upstream uninstalls from the
+            // `CSINode` before the annotation is parsed), and the built-in
+            // entry is still converged.
             Box::pin(self.builtin_only(want, node, csi, out, deadline)).await;
             return Err((NODE_KEY, sync_err(false, e)));
         }
-        let removed = self.converge_csi_node(want, Phase::Remove, node, csi, deadline);
-        let (node, csi) = Box::pin(removed).await.map_err(at(CSI_NODE_KEY))?;
         let node = match Box::pin(self.node_phases(candidate, want, node.clone(), deadline)).await {
             Ok(node) => node,
             Err(e) => {
