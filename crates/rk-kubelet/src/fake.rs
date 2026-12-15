@@ -1334,6 +1334,7 @@ struct RtState {
     leaked: BTreeSet<String>,
     /// Remaining injected `start_container` failures per container name.
     fail_starts: HashMap<String, u32>,
+    rolled_back_starts: HashMap<String, u32>,
     /// F-301: remaining device-cgroup start refusals per container name.
     devcg_refusals: HashMap<String, u32>,
     /// F-301: the reported device cgroup answer (`None` = not reported).
@@ -1341,6 +1342,10 @@ struct RtState {
     /// Remaining `start_container` calls per container name that start the
     /// container but then lose the reply (F-119).
     lose_start_replies: HashMap<String, u32>,
+    /// F-340: like `lose_start_replies`, and the container already exited
+    /// (its script's code) when the reply is lost.
+    exit_before_lost_start_replies: HashMap<String, u32>,
+    exit_after_start_replies: HashMap<String, u32>,
     /// `list_containers` failures armed by every lost start reply (the
     /// runtime is still unreachable right after it).
     list_outage_after_lost_start: u32,
@@ -1581,9 +1586,12 @@ impl FakeRuntime {
                     events: None,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
+                    rolled_back_starts: HashMap::new(),
                     devcg_refusals: HashMap::new(),
                     device_cgroup: None,
                     lose_start_replies: HashMap::new(),
+                    exit_before_lost_start_replies: HashMap::new(),
+                    exit_after_start_replies: HashMap::new(),
                     list_outage_after_lost_start: 0,
                     refuse_remove_running: false,
                     localhost_apparmor: None,
@@ -2059,10 +2067,23 @@ impl FakeRuntime {
         self.race_sandbox_on_next_create(pod_uid, handler);
     }
 
-    /// Fails the next `n` `start_container` calls of containers named `name`.
+    /// Fails the next `n` `start_container` calls of containers named `name`;
+    /// the container stays `Created`: the runtime's definite never-launched
+    /// result (`rustkube-rt`: the launcher was never spawned, F340-R3-4).
     pub fn fail_starts(&self, name: &str, n: u32) {
         lock(&self.inner.state)
             .fail_starts
+            .insert(name.to_owned(), n);
+    }
+
+    /// F340-R3-4: the next `n` `start_container` calls of containers named
+    /// `name` fail like `rustkube-rt`'s launch rollback once a launcher ran
+    /// (a payload may have run): no `ContainerStarted`, the container is
+    /// `Exited` with the synthesized start-failure code 128 and no start
+    /// time, and the call fails.
+    pub fn roll_back_starts(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .rolled_back_starts
             .insert(name.to_owned(), n);
     }
 
@@ -2090,6 +2111,36 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .lose_start_replies
             .insert(name.to_owned(), n);
+    }
+
+    /// F-340: the next `n` `start_container` calls of containers named
+    /// `name` really start the container, which exits at once with its
+    /// script's code; then the reply is lost ([`ErrorKind::Timeout`]): the
+    /// next listing reports it exited.
+    pub fn exit_before_lost_start_replies(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .exit_before_lost_start_replies
+            .insert(name.to_owned(), n);
+    }
+
+    /// F340-R3-1: the next `n` `start_container` calls of containers named
+    /// `name` succeed, and the container has already exited with its
+    /// script's code when the reply arrives: the end-of-sync listing is the
+    /// first to report the exit.
+    pub fn exit_after_start_replies(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .exit_after_start_replies
+            .insert(name.to_owned(), n);
+    }
+
+    /// F-340: the sandbox of `pod_uid` turns not-ready (e.g. its namespace
+    /// pins are gone) while its containers keep running.
+    pub fn fail_sandbox_keeping_containers(&self, pod_uid: &str) {
+        let mut st = lock(&self.inner.state);
+        if let Some(s) = st.sandboxes.get_mut(pod_uid) {
+            s.1 = false;
+        }
+        RtInner::emit(&st, pod_uid, "", RuntimeEventKind::SandboxChanged);
     }
 
     /// Every lost start reply ([`Self::lose_start_replies`]) also fails the
@@ -2926,6 +2977,28 @@ impl PodRuntime for FakeRuntime {
                 drop(st);
                 return ready(Err(rt_err(format!("injected start failure for {name:?}"))));
             }
+            if let Some(n) = st.rolled_back_starts.get_mut(&name).filter(|n| **n > 0) {
+                *n -= 1;
+                RtInner::op(&mut st, format!("start_rolled_back {name}"));
+                if let Some(c) = st
+                    .containers
+                    .get_mut(id)
+                    .filter(|c| c.info.state == ContainerRunState::Created)
+                {
+                    c.info.state = ContainerRunState::Exited;
+                    c.info.logs_drained = Some(true);
+                    c.info.exit = Some(ContainerExit {
+                        code: 128,
+                        signal: 0,
+                        reason: "Error".to_owned(),
+                        finished_ns: now,
+                    });
+                    let uid = c.info.pod_uid.clone();
+                    RtInner::emit(&st, &uid, id, RuntimeEventKind::ContainerExited);
+                }
+                drop(st);
+                return ready(Err(rt_err(format!("launch failed for {name:?}"))));
+            }
             if let Some(n) = st.devcg_refusals.get_mut(&name).filter(|n| **n > 0) {
                 *n -= 1;
                 RtInner::op(&mut st, format!("start_failed {name}"));
@@ -2970,6 +3043,20 @@ impl PodRuntime for FakeRuntime {
                 if let Some(c) = st.containers.get_mut(id) {
                     c.exit_task = task;
                 }
+                if let Some(n) = st
+                    .exit_before_lost_start_replies
+                    .get_mut(&name)
+                    .filter(|n| **n > 0)
+                {
+                    *n -= 1;
+                    RtInner::op(&mut st, format!("start_reply_lost {name}#{attempt}"));
+                    drop(st);
+                    self.inner.exit(id, script.code_for(attempt), 0);
+                    return ready(Err(err(
+                        ErrorKind::Timeout,
+                        format!("injected lost start reply for {name:?}"),
+                    )));
+                }
                 if let Some(n) = st.lose_start_replies.get_mut(&name).filter(|n| **n > 0) {
                     *n -= 1;
                     RtInner::op(&mut st, format!("start_reply_lost {name}#{attempt}"));
@@ -2979,6 +3066,15 @@ impl PodRuntime for FakeRuntime {
                         ErrorKind::Timeout,
                         format!("injected lost start reply for {name:?}"),
                     )));
+                }
+                if let Some(n) = st
+                    .exit_after_start_replies
+                    .get_mut(&name)
+                    .filter(|n| **n > 0)
+                {
+                    *n -= 1;
+                    drop(st);
+                    self.inner.exit(id, script.code_for(attempt), 0);
                 }
                 return ready(Ok(()));
             }

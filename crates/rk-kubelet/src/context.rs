@@ -314,6 +314,9 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) drain_cordon: crate::node_drain::CordonSlot,
     /// Persisted eviction decisions (survive kubelet restarts).
     pub(crate) eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint,
+    /// F-340: durable container history of re-created sandboxes, and the
+    /// other per-pod record sections ([`crate::prior_checkpoint`]).
+    pub(crate) prior_ckpt: crate::prior_checkpoint::PriorCheckpoint,
     /// Count of API-less teardowns where CNI `DEL` was skipped because neither
     /// the allocation checkpoint nor the runtime's on-host marker recorded a
     /// pod network ([`crate::runtime::SandboxNetworkMode::Unknown`]).
