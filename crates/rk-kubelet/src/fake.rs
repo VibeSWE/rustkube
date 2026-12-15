@@ -4469,6 +4469,10 @@ impl VolumeManager for FakeVolumes {
         lock(&self.live_handles_at_teardown).insert(pod_uid.to_owned(), live);
         lock(&self.active).remove(pod_uid);
         lock(&self.image_records).remove(pod_uid);
+        // Like `HostVolumeManager`, which removes the whole pod directory:
+        // the termination-message files and their recorded sources go too.
+        lock(&self.termination_logs).retain(|(uid, _), _| uid != pod_uid);
+        lock(&self.termination_sources).retain(|(uid, _), _| uid != pod_uid);
         lock(&self.teardowns).push(pod_uid.to_owned());
         Ok(())
     }
