@@ -825,6 +825,27 @@ struct Effective {
     renderable: bool,
 }
 
+/// Coordinator r6 (C): what this worker does next with one container
+/// ([`PodWorker::next_action`]).
+#[derive(Clone, Debug)]
+enum Next {
+    /// Nothing is recorded of it: its first start.
+    Start,
+    /// Running: nothing to do.
+    Keep,
+    /// A never-started record (`Created`, or a definitely unstarted
+    /// intent): started again as the same attempt.
+    Retry(ContainerInfo),
+    /// Exited, and its restart policy or an owed replacement runs it again.
+    Restart(ContainerInfo),
+    /// In the CRI unknown state: stopped before anything else.
+    StopUnknown(ContainerInfo),
+    /// Not run again: its history is uncertain ([`PodWorker::held`]).
+    Held,
+    /// Exited for good.
+    Done,
+}
+
 /// F-312: a container whose create or start the runtime refused is not
 /// tried again before `at`. The runtime events of that attempt (create,
 /// remove) wake the worker at once, so pacing by the wake-up delay alone
@@ -4909,41 +4930,66 @@ impl<E: KubeletEnv> Worker<E> {
         Ok(true)
     }
 
-    /// App containers (`restartPolicy`, CrashLoopBackOff).
+    /// App containers (`restartPolicy`, CrashLoopBackOff), each acted on
+    /// by [`Self::next_action`] at its effective attempt.
     async fn sync_app(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
         let pod = Arc::clone(&self.pod);
         for c in app_containers(&pod) {
-            // F-340: the journal's attempt when the runtime lost it (or holds
-            // only an older one): decided like an exited container
-            // (`restartPolicy`; a successful `OnFailure` or any `Never`
-            // container is not run again).
-            match self.effective(groups, &c.name).current {
-                Some(x) if x.is_running() => {}
-                Some(x) if x.state == ContainerRunState::Unknown => self.stop_unknown(&x).await,
-                Some(x) if x.state == ContainerRunState::Exited => {
-                    if self.wants_restart(c, &x) && !self.held(&c.name).await {
-                        Box::pin(self.restart(c, &x, false)).await?;
-                    }
+            let eff = self.effective(groups, &c.name);
+            match self.next_action(c, &eff) {
+                Next::Keep | Next::Done => {}
+                Next::Held => {
+                    // Reported once.
+                    let _held = self.held(&c.name).await;
                 }
-                // F340-R4-7 (coordinator ruling r5, upstream parity): a
-                // `Created` record is retried whatever the restart policy —
-                // upstream `ShouldContainerBeRestarted` restarts a created
-                // (and an unknown) container regardless of policy
-                // (container/helpers.go:106-109), and containerd keeps the
-                // same window between its create and a payload's exec. A
-                // native launch the runtime cannot prove unlaunched is not
-                // `Created` (F340-R3-4): it is a run.
-                Some(x) => {
+                Next::StopUnknown(x) => self.stop_unknown(&x).await,
+                Next::Restart(x) => {
+                    Box::pin(self.restart(c, &x, false)).await?;
+                }
+                Next::Retry(x) => {
                     self.st.created_retry.insert(c.name.clone(), x.id.clone());
                     Box::pin(self.start(c, x.attempt, false)).await?;
                 }
-                None => {
+                Next::Start => {
                     let first = self.first_attempt(&c.name).await;
                     Box::pin(self.start(c, first, false)).await?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Coordinator r6 (C): the one hold/restart decision for app container
+    /// `c` at its effective attempt `eff` ([`Self::effective`]: the
+    /// journal's attempt when the runtime lost it or holds only an older
+    /// one, decided like an exited container). Running: kept. CRI unknown:
+    /// stopped first. Exited: restarted when its effective restart policy
+    /// or an owed replacement wants it ([`Self::wants_restart`]) unless it
+    /// is held ([`Self::held_now`]); else done.
+    ///
+    /// F340-R4-7 (coordinator ruling r5, upstream parity): a `Created`
+    /// record is retried whatever the restart policy — upstream
+    /// `ShouldContainerBeRestarted` restarts a created (and an unknown)
+    /// container regardless of policy (container/helpers.go:106-109), and
+    /// containerd keeps the same window between its create and a payload's
+    /// exec. A native launch the runtime cannot prove unlaunched is not
+    /// `Created` (F340-R3-4): it is a run.
+    fn next_action(&self, c: &v1::Container, eff: &Effective) -> Next {
+        match eff.current.as_ref() {
+            None => Next::Start,
+            Some(x) if x.is_running() => Next::Keep,
+            Some(x) if x.state == ContainerRunState::Unknown => Next::StopUnknown(x.clone()),
+            Some(x) if x.state == ContainerRunState::Exited => {
+                if !self.wants_restart(c, x) {
+                    Next::Done
+                } else if self.held_now(&c.name) {
+                    Next::Held
+                } else {
+                    Next::Restart(x.clone())
+                }
+            }
+            Some(x) => Next::Retry(x.clone()),
+        }
     }
 
     /// F-340: upstream `computePodActions` when the sandbox must be
@@ -5229,7 +5275,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// [`crate::prior_checkpoint`]) and it does not always restart: it is
     /// not run again; reported once.
     async fn held(&mut self, name: &str) -> bool {
-        let held = self.st.journal.get(name).is_some_and(|e| e.held) && !self.always_restarts(name);
+        let held = self.held_now(name);
         if held && self.st.held_reported.insert(name.to_owned()) {
             let msg = format!(
                 "no container history for this pod (a damaged checkpoint, or a pod from before \
@@ -5240,6 +5286,12 @@ impl<E: KubeletEnv> Worker<E> {
                 .await;
         }
         held
+    }
+
+    /// The hold itself ([`Self::held`] reports it): `name` is held and does
+    /// not always restart.
+    fn held_now(&self, name: &str) -> bool {
+        self.st.journal.get(name).is_some_and(|e| e.held) && !self.always_restarts(name)
     }
 
     /// F-340: durably writes the journal (nothing when unchanged).
