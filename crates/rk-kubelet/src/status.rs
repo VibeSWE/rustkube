@@ -116,7 +116,7 @@ pub struct ContainerView {
     /// ([`volume_mount_statuses`]).
     pub supports_recursive_read_only: bool,
     /// The runtime may still have this container but the worker has not
-    /// observed it yet (before adoption, or the runtime listing failed):
+    /// adopted it yet:
     /// without an incarnation it reports the default `waiting` state, never
     /// one derived from its previous API status (F-330: only a container
     /// the runtime provably does not list is reported as gone).

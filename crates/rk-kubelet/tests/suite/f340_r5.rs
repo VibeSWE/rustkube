@@ -826,6 +826,9 @@ async fn f340_r5_a_counted_lost_attempt_is_never_seeded_as_an_exit() {
     }];
     let uid = h.create_pod(&p).metadata.uid;
     h.vols.fail_setups(1_000_000);
+    // Hold this sync between its first publication and the status write
+    // after failed setup. The worker still has the imported Running pod.
+    h.vols.block_setups(true);
     h.kubelet.start().await.expect("start");
     let app = |h: &Harness| h.pod("web").and_then(|p| status_of(&p, "app").cloned());
     let counted = |h: &Harness| {
@@ -838,11 +841,29 @@ async fn f340_r5_a_counted_lost_attempt_is_never_seeded_as_an_exit() {
                     .is_some_and(|t| t.exit_code == 137 && t.reason == "ContainerStatusUnknown")
         })
     };
-    wait_until("the lost attempt counted", Duration::from_secs(60), || {
-        counted(&h)
+    for _ in 0..60 {
+        if h.vols.setups_blocked() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let paused_after_count = h.vols.setups_blocked() > 0 && counted(&h);
+    let failures = h.rt.list_containers_failures();
+    h.rt.fail_container_listing_of(&uid, true);
+    h.vols.block_setups(false);
+    assert!(
+        paused_after_count,
+        "the lost attempt was not counted before setup"
+    );
+    wait_until("post-setup listing failed", Duration::from_secs(60), || {
+        h.rt.list_containers_failures() > failures
     })
     .await;
-    h.rt.fail_container_listing_of(&uid, true);
+    assert!(
+        counted(&h),
+        "failed relist restored stale status: {:?}",
+        app(&h)
+    );
     h.restart_kubelet().await;
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert!(counted(&h), "listing failing: {:?}", app(&h));
