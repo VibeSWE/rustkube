@@ -1007,7 +1007,14 @@ impl<S: KvStore> ApiPipeline<S> {
         if self.hooks.active() {
             let req = self.eviction_hook_request(&a, w);
             let mut v = eviction_value(&ev)?;
-            Box::pin(self.hooks_mutate(&req, &mut v, None, None)).await?;
+            // Each mutator and reinvocation sees the typed result of the
+            // preceding change. Eviction has no defaults. In particular,
+            // do not allocate an omitted deleteOptions before propagation.
+            let retype: &dyn Retype = &TypedRetype::<Eviction> {
+                default: |_| {},
+                encode: eviction_value,
+            };
+            Box::pin(self.hooks_mutate_retyped(&req, &mut v, None, None, Some(retype))).await?;
             ev = from_value(&v).map_err(|e| {
                 ApiError::internal(format!(
                     "mutating admission produced an invalid Eviction: {e}"

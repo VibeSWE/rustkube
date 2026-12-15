@@ -264,11 +264,17 @@ fn ensure_scale_namespace<K: ApiKind>(ns: &str, scale: &mut Scale) -> ApiResult<
         scale.metadata.namespace.clear();
         return Ok(());
     }
-    if scale.metadata.namespace.is_empty() {
-        ns.clone_into(&mut scale.metadata.namespace);
+    ensure_request_namespace(ns, &mut scale.metadata.namespace)
+}
+
+/// Namespaced branch of `EnsureObjectNamespaceMatchesRequestNamespace`
+/// (v1.37.3 registry/rest/meta.go). Run before mutating admission.
+fn ensure_request_namespace(ns: &str, namespace: &mut String) -> ApiResult<()> {
+    if namespace.is_empty() {
+        ns.clone_into(namespace);
         return Ok(());
     }
-    if scale.metadata.namespace != ns {
+    if namespace != ns {
         return Err(ApiError::bad_request(
             "the namespace of the provided object does not match the namespace sent on the request",
         ));
@@ -778,8 +784,12 @@ impl<S: KvStore> ApiPipeline<S> {
         // name check and `propagateDryRun`; then validating admission over
         // the post-mutation Eviction. The eviction acts on the admitted
         // Eviction's `deleteOptions`.
-        let mut ev = Box::pin(self.admit_eviction_mutate(ns, name, ev.clone(), w)).await?;
-        if !ev.metadata.name.is_empty() && ev.metadata.name != name {
+        let mut ev = ev.clone();
+        ensure_request_namespace(ns, &mut ev.metadata.namespace)?;
+        let mut ev = Box::pin(self.admit_eviction_mutate(ns, name, ev, w)).await?;
+        // Storage compares the resulting name, including an empty name.
+        // A mutating hook can supply it first (eviction.go:130-147).
+        if ev.metadata.name != name {
             return Err(ApiError::bad_request(
                 "name in URL does not match name in Eviction object",
             ));
