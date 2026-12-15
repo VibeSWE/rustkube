@@ -1433,6 +1433,7 @@ struct RtState {
     /// `remove_container` refuses a running container (like `rustkube-rt`).
     refuse_remove_running: bool,
     fail_removals: HashMap<String, u32>,
+    failed_create_delay: Duration,
     /// F-303: `Some` models a runtime that applies (or definitively lacks,
     /// or cannot yet tell) `Localhost` `AppArmor` and reports each running
     /// container's label; `None` = no `Localhost` support, nothing reported.
@@ -1709,6 +1710,7 @@ impl FakeRuntime {
                     list_outage_after_lost_start: 0,
                     refuse_remove_running: false,
                     fail_removals: HashMap::new(),
+                    failed_create_delay: Duration::ZERO,
                     localhost_apparmor: None,
                     apparmor_labels: HashMap::new(),
                     fail_apparmor_label_reads: 0,
@@ -2684,6 +2686,23 @@ impl FakeRuntime {
         self.inner.exit(id, code, 0);
     }
 
+    /// Report the runtime's loss of a container as an unknown exit 137.
+    pub fn lose_container_status(&self, id: &str) {
+        self.inner.exit(id, 137, 0);
+        if let Some(exit) = lock(&self.inner.state)
+            .containers
+            .get_mut(id)
+            .and_then(|c| c.info.exit.as_mut())
+        {
+            exit.reason = crate::status::REASON_STATUS_UNKNOWN.to_owned();
+        }
+    }
+
+    /// Hold failed creates before replying, with no runtime record.
+    pub fn delay_failed_creates(&self, delay: Duration) {
+        lock(&self.inner.state).failed_create_delay = delay;
+    }
+
     /// Causes `id` to report `logs_drained = Some(false)` after exiting until
     /// [`Self::finish_log_drain`] is called (simulates runtime pipe drain after exit).
     pub fn hold_log_drain(&self, id: &str) {
@@ -3190,8 +3209,14 @@ impl PodRuntime for FakeRuntime {
             );
             Ok(())
         };
+        let delay = st.failed_create_delay;
         drop(st);
-        ready(out)
+        async move {
+            if out.is_err() && !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            out
+        }
     }
 
     fn start_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
