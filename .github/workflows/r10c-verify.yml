@@ -1,0 +1,116 @@
+# DO NOT LAND: admission chain (r1..r10) rebased onto wave5 bfc9373d9: every commit
+# compiles alone (fmt + clippy -D warnings, all targets and lib+bins, the touched crates);
+# HEAD_SHA: the touched crates' tests (rk-apiserver lib + alloc + whole suite) and MSRV.
+name: admission options r10 on bfc9373d9
+
+on:
+  push:
+    branches:
+      - t3/rc17-admission-options-r10-bfc-verify*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_SHA: 43d553e4deada2be1f218237bfe06aaa685238aa
+  CRATES: -p rk-wire -p rk-admission -p rk-apiserver -p rustkube-server-single
+
+jobs:
+  lint:
+    name: lint ${{ strategy.job-index }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shas:
+          - "6fb19b8832c9d8afb4fc3066cfa53c75dfbd5ba4 004ee5e4634f2b6ad74d2b256dd454b18b98c0ff 6f5671d49e681761032014e580900a6273476d8b 5f3b5f8d485dc44863b16273080b62a4f278be7e 04b1a2580321411658089d5d06d8049a3eacce09"
+          - "58f2df60c90970a54331ec9da68bd7e0a6f094cc 9eae225be94911f117dfefb315b85b1e00a2b0a3 0dc6bd248ec77de886d4d97597f30e931c6dfb1e eb86039177ce32309ff5119b707711b9f42ad4f2 de93bb1abe4b3475b393ad691a3fac588378b556"
+          - "875c234344ef0f51b13ea4d297da1f1a44cb5cea fab398404c36e9b92f0084449fd38e97d0820139 6dedbefd2eeea4e51c8d2f75d218b879d2d443eb a1da645d86e5af19292a0adf89a26f5bb7111aca 0f692aa73cdd6deb753025c5c4fdc6fe1a8e3be9"
+          - "c05154813b2e0433c025c0f39f786f615596c59e 3c28a315dc5506444de857ca570efae25b7b2b4f 27be78e689bbc92973abaca6b28f60d2c3e8cc41 b7126ee3eb5434ffa8eec95324c0b26c936d12cd 33ef664a644061e3207f85231a57bd262813e1f7"
+          - "7ae2dc1d6c76651155e5751d346278f1258be655 c3c4cee67a85f25113fe288529a112b453e0af0d be4c2d9aa73012fdd79265f4a480a6c284c72bb0 458e7897cd0fab03d322188da830a3740392a633 e1588bbff1a11002636396e29035821d7327aedb"
+          - "678eabf068e4ba6925841eb8a1e4e9afef87eb05 43d553e4deada2be1f218237bfe06aaa685238aa"
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - name: xtask lints (head)
+        run: cargo xtask ci-fast
+      - name: fmt + clippy per commit
+        env:
+          SHAS: ${{ matrix.shas }}
+        run: |
+          for c in $SHAS; do
+            git checkout -q "$c"
+            echo "::group::$(git log --oneline -1)"
+            cargo fmt --all -- --check
+            cargo clippy --locked $CRATES --no-deps --all-targets -- -D warnings
+            cargo clippy --locked $CRATES --no-deps --lib --bins -- -D warnings
+            echo "::endgroup::"
+            echo "LINT OK $c"
+          done
+
+  test-apiserver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 20G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: build lib + alloc
+        run: cargo nextest run --locked -p rk-apiserver --lib --test alloc --no-run
+      - name: rk-apiserver lib + alloc
+        run: cargo nextest run --locked --no-fail-fast -p rk-apiserver --lib --test alloc
+      - name: build suite
+        env: { CARGO_BUILD_JOBS: "1" }
+        run: cargo nextest run --locked -p rk-apiserver --test suite --no-run
+      - name: rk-apiserver suite
+        run: cargo nextest run --locked --no-fail-fast -p rk-apiserver --test suite
+
+  test-others:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - name: rk-wire + rk-admission (all targets)
+        run: cargo nextest run --locked --no-fail-fast -p rk-wire -p rk-admission
+      - name: rustkube-server-single lib
+        run: cargo nextest run --locked --no-fail-fast -p rustkube-server-single --lib
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check of the touched crates
+        run: cargo check --locked $CRATES --all-targets
