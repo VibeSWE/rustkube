@@ -17,6 +17,8 @@ pub enum Writer {
     ExtensionTrust,
     /// Per-namespace cluster CA.
     NamespaceCa,
+    /// Bootstrap and steady-state `ClusterRoleBinding/system:node` reconciliation.
+    SystemNodeBinding,
 }
 
 /// An actual write, never a lookup or an entire reconciliation loop.

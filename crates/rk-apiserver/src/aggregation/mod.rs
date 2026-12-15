@@ -3492,6 +3492,26 @@ mod tests {
                 "detached proposal dropped",
             )))
         }
+
+        async fn detached_batch(
+            &self,
+            req: rk_store_api::BatchTxnRequest,
+            key: bytes::Bytes,
+        ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
+            let inner = self.inner.clone();
+            let gate = Arc::clone(&self.detached_txn);
+            let reply = Arc::clone(&self.detached_reply);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            drop(tokio::spawn(async move {
+                pause_if(&gate, &key).await;
+                let out = inner.batch_txn(req).await;
+                pause_if(&reply, &key).await;
+                let _caller_gone = tx.send(out);
+            }));
+            rx.await.unwrap_or(Err(rk_store_api::StoreError::Transient(
+                "detached proposal dropped",
+            )))
+        }
     }
 
     impl KvStore for HookedStore {
@@ -3562,7 +3582,33 @@ mod tests {
             &self,
             req: rk_store_api::BatchTxnRequest,
         ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
-            self.inner.batch_txn(req).await
+            let keys: Vec<bytes::Bytes> = req.ops.iter().map(|op| op.key.clone()).collect();
+            if let Some(key) = keys
+                .iter()
+                .find(|key| Self::armed_for(&self.detached_txn, key))
+                .cloned()
+            {
+                return self.detached_batch(req, key).await;
+            }
+            if let Some(key) = keys
+                .iter()
+                .find(|key| Self::armed_for(&self.before_txn, key))
+            {
+                pause_if(&self.before_txn, key).await;
+            }
+            let out = self.inner.batch_txn(req).await;
+            if matches!(out, Err(rk_store_api::StoreError::Conflict { .. })) {
+                self.conflicts.fetch_add(1, Ordering::AcqRel);
+            }
+            if matches!(out, Ok(ref res) if res.mutated) {
+                if let Some(key) = keys
+                    .iter()
+                    .find(|key| Self::armed_for(&self.after_txn, key))
+                {
+                    pause_if(&self.after_txn, key).await;
+                }
+            }
+            out
         }
 
         async fn compact(

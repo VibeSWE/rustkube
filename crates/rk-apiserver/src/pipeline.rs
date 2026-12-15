@@ -57,24 +57,38 @@ use crate::registry::ResourceId;
 use crate::selector::Selectors;
 use crate::ssa::Tracking;
 
-/// Private ConfigMap publication records used during reverse migration.
-/// Records contain only domain-separated digests. Neither API object shape
-/// nor user-controlled metadata is evidence that a publisher actually ran.
+/// Private publication records used during reverse migration (ConfigMaps and
+/// `ClusterRoleBinding/system:node`). Records contain only domain-separated
+/// digests. Neither API object shape nor user-controlled metadata is evidence
+/// that a publisher actually ran.
 pub mod publication {
     use super::{ApiError, ApiKind, ApiResult, qr};
     use crate::aggregation::EXTENSION_AUTH_MANAGED_KEYS;
     use bytes::Bytes;
     use ring::digest::{Context, SHA256};
     use rk_api_core::ConfigMap;
+    use rk_api_rbac::ClusterRoleBinding;
     use rk_client_api::publication::{Operation, Writer, capture};
     use rk_store_api::{BatchOp, ExpectRev, KvStore};
     use std::any::Any;
     use std::sync::Arc;
 
-    /// Internal key prefix. Never served as an API resource.
+    /// Internal key prefix for ConfigMap publication records. Never served as an API resource.
     pub const PREFIX: &str = "/registry/rustkube.internal/configmap-publication/";
+    /// Internal key for `ClusterRoleBinding/system:node` publication records.
+    /// Never served as an API resource.
+    pub const NODE_BINDING_KEY: &str =
+        "/registry/rustkube.internal/system-node-binding-publication";
     const FORMAT: &[u8] = b"rk-cm-v1/";
     const AMBIGUOUS: &[u8] = b"rk-cm-v1/ambiguous";
+    const NODE_BINDING_FORMAT: &[u8] = b"rk-node-binding-v1/";
+    const NODE_BINDING_AMBIGUOUS: &[u8] = b"rk-node-binding-v1/ambiguous";
+
+    /// Whether `key` is a private publication record carried across RustKube re-imports.
+    #[must_use]
+    pub fn is_record_key(key: &str) -> bool {
+        key.starts_with(PREFIX) || key == NODE_BINDING_KEY
+    }
 
     /// Key for the one record belonging to this namespaced ConfigMap.
     #[must_use]
@@ -82,11 +96,30 @@ pub mod publication {
         format!("{PREFIX}{}/{}", cm.metadata.namespace, cm.metadata.name)
     }
 
-    fn writer(cm: &ConfigMap) -> Option<Writer> {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    pub(super) enum ConfigMapWriter {
+        NodeSettings,
+        ExtensionTrust,
+        NamespaceCa,
+    }
+
+    impl ConfigMapWriter {
+        fn as_writer(self) -> Writer {
+            match self {
+                Self::NodeSettings => Writer::NodeSettings,
+                Self::ExtensionTrust => Writer::ExtensionTrust,
+                Self::NamespaceCa => Writer::NamespaceCa,
+            }
+        }
+    }
+
+    fn writer(cm: &ConfigMap) -> Option<ConfigMapWriter> {
         match (cm.metadata.namespace.as_str(), cm.metadata.name.as_str()) {
-            ("kube-system", "rustkube-node-config") => Some(Writer::NodeSettings),
-            ("kube-system", "extension-apiserver-authentication") => Some(Writer::ExtensionTrust),
-            (_, "kube-root-ca.crt") => Some(Writer::NamespaceCa),
+            ("kube-system", "rustkube-node-config") => Some(ConfigMapWriter::NodeSettings),
+            ("kube-system", "extension-apiserver-authentication") => {
+                Some(ConfigMapWriter::ExtensionTrust)
+            }
+            (_, "kube-root-ca.crt") => Some(ConfigMapWriter::NamespaceCa),
             _ => None,
         }
     }
@@ -98,7 +131,7 @@ pub mod publication {
 
     // BTreeMap iteration supplies a deterministic order. Length framing and
     // section counts distinguish missing values from empty strings/bytes.
-    fn digest(w: Writer, cm: &ConfigMap, uid: &str) -> [u8; 32] {
+    fn digest(w: ConfigMapWriter, cm: &ConfigMap, uid: &str) -> [u8; 32] {
         let mut ctx = Context::new(&SHA256);
         ctx.update(FORMAT);
         part(&mut ctx, cm.metadata.namespace.as_bytes());
@@ -106,7 +139,7 @@ pub mod publication {
         part(&mut ctx, uid.as_bytes());
         let data = cm.data.as_ref();
         match w {
-            Writer::ExtensionTrust => {
+            ConfigMapWriter::ExtensionTrust => {
                 for k in EXTENSION_AUTH_MANAGED_KEYS {
                     if let Some(value) = data.and_then(|d| d.get(k)) {
                         part(&mut ctx, k.as_bytes());
@@ -114,8 +147,8 @@ pub mod publication {
                     }
                 }
             }
-            Writer::NodeSettings | Writer::NamespaceCa => {
-                let label = if w == Writer::NodeSettings {
+            ConfigMapWriter::NodeSettings | ConfigMapWriter::NamespaceCa => {
+                let label = if w == ConfigMapWriter::NodeSettings {
                     cm.metadata
                         .labels
                         .as_ref()
@@ -139,7 +172,7 @@ pub mod publication {
                     part(&mut ctx, k.as_bytes());
                     part(&mut ctx, v.as_bytes());
                 }
-                if w == Writer::NodeSettings {
+                if w == ConfigMapWriter::NodeSettings {
                     for (k, v) in cm.binary_data.iter().flatten() {
                         part(&mut ctx, k.as_bytes());
                         part(&mut ctx, v.as_deref().unwrap_or_default());
@@ -186,83 +219,229 @@ pub mod publication {
             && receipt == record(old, live, None)
     }
 
+    fn is_system_node_binding(crb: &ClusterRoleBinding) -> bool {
+        crb.metadata.name == "system:node" && crb.metadata.namespace.is_empty()
+    }
+
+    fn node_binding_digest(crb: &ClusterRoleBinding, uid: &str) -> [u8; 32] {
+        let mut ctx = Context::new(&SHA256);
+        ctx.update(NODE_BINDING_FORMAT);
+        part(&mut ctx, crb.metadata.name.as_bytes());
+        part(&mut ctx, uid.as_bytes());
+        part(&mut ctx, crb.role_ref.api_group.as_bytes());
+        part(&mut ctx, crb.role_ref.kind.as_bytes());
+        part(&mut ctx, crb.role_ref.name.as_bytes());
+        ctx.update(
+            &u64::try_from(crb.subjects.len())
+                .unwrap_or(u64::MAX)
+                .to_be_bytes(),
+        );
+        for subject in &crb.subjects {
+            part(&mut ctx, subject.kind.as_bytes());
+            part(&mut ctx, subject.api_group.as_bytes());
+            part(&mut ctx, subject.name.as_bytes());
+            part(&mut ctx, subject.namespace.as_bytes());
+        }
+        let mut result = [0u8; 32];
+        result.copy_from_slice(ctx.finish().as_ref());
+        result
+    }
+
+    /// Construct the versioned record for `ClusterRoleBinding/system:node` from
+    /// a successful writer publication's two images. The first predecessor stays
+    /// fixed across subsequent writer runs (restarts, node-name changes, or
+    /// `--disable-agent`). Never promote an unexplained edit into writer history.
+    #[must_use]
+    pub fn record_node_binding(
+        old: Option<&ClusterRoleBinding>,
+        new: &ClusterRoleBinding,
+        prior: Option<&[u8]>,
+    ) -> Vec<u8> {
+        if !is_system_node_binding(new) || old.is_some_and(|b| !is_system_node_binding(b)) {
+            return NODE_BINDING_AMBIGUOUS.to_vec();
+        }
+        let origin = old.map_or([0; 32], |b| node_binding_digest(b, &b.metadata.uid));
+        let mut first: &[u8] = &origin;
+        if let (Some(before), Some(previous)) = (old, prior) {
+            let Some((start, end)) = previous
+                .strip_prefix(NODE_BINDING_FORMAT)
+                .and_then(|v| v.split_at_checked(32))
+            else {
+                return NODE_BINDING_AMBIGUOUS.to_vec();
+            };
+            if end != origin || before.metadata.uid != new.metadata.uid {
+                return NODE_BINDING_AMBIGUOUS.to_vec();
+            }
+            first = start;
+        }
+        [
+            NODE_BINDING_FORMAT,
+            first,
+            &node_binding_digest(new, &new.metadata.uid),
+        ]
+        .concat()
+    }
+
+    /// Verify the actual published `ClusterRoleBinding/system:node` state for
+    /// this UID and exact predecessor (or proven creation).
+    #[must_use]
+    pub fn proves_node_binding(
+        old: Option<&ClusterRoleBinding>,
+        live: &ClusterRoleBinding,
+        receipt: &[u8],
+    ) -> bool {
+        !live.metadata.uid.is_empty()
+            && is_system_node_binding(live)
+            && old.is_none_or(|b| !b.metadata.uid.is_empty() && b.metadata.uid == live.metadata.uid)
+            && receipt == record_node_binding(old, live, None)
+    }
+
     /// Captured once per storage attempt, before any asynchronous handoff.
     /// Update intent is bound to the observed UID and exact resourceVersion.
-    pub(super) struct Write<'a> {
-        old: Option<&'a ConfigMap>,
-        live: &'a ConfigMap,
-        intent: Option<(Writer, Arc<ConfigMap>)>,
-        writer: Writer,
+    pub(super) enum Write<'a> {
+        ConfigMap {
+            old: Option<&'a ConfigMap>,
+            live: &'a ConfigMap,
+            intent: Option<Arc<ConfigMap>>,
+            writer: ConfigMapWriter,
+        },
+        SystemNodeBinding {
+            old: Option<&'a ClusterRoleBinding>,
+            live: &'a ClusterRoleBinding,
+            intent: Option<Arc<ClusterRoleBinding>>,
+        },
     }
 
     impl<'a> Write<'a> {
         pub(super) fn capture<K: ApiKind>(old: Option<&'a K>, obj: &'a K) -> Option<Self> {
-            let live = (obj as &dyn Any).downcast_ref::<ConfigMap>()?;
-            let writer = writer(live)?;
-            let old = old.and_then(|v| (v as &dyn Any).downcast_ref::<ConfigMap>());
             let op = if old.is_none() {
                 Operation::Create
             } else {
                 Operation::Update
             };
-            let intent = capture::<ConfigMap>(op).filter(|(w, cm)| {
-                *w == writer
-                    && cm.metadata.name == live.metadata.name
-                    && cm.metadata.namespace == live.metadata.namespace
-            });
-            Some(Self {
-                old,
-                live,
-                intent,
-                writer,
-            })
+            if let Some(live) = (obj as &dyn Any).downcast_ref::<ConfigMap>() {
+                let writer = writer(live)?;
+                let old = old.and_then(|v| (v as &dyn Any).downcast_ref::<ConfigMap>());
+                let intent = capture::<ConfigMap>(op)
+                    .filter(|(w, cm)| {
+                        *w == writer.as_writer()
+                            && cm.metadata.name == live.metadata.name
+                            && cm.metadata.namespace == live.metadata.namespace
+                    })
+                    .map(|(_, cm)| cm);
+                return Some(Self::ConfigMap {
+                    old,
+                    live,
+                    intent,
+                    writer,
+                });
+            }
+            if let Some(live) = (obj as &dyn Any).downcast_ref::<ClusterRoleBinding>() {
+                if !is_system_node_binding(live) {
+                    return None;
+                }
+                let old = old.and_then(|v| (v as &dyn Any).downcast_ref::<ClusterRoleBinding>());
+                let intent = capture::<ClusterRoleBinding>(op)
+                    .filter(|(w, crb)| {
+                        *w == Writer::SystemNodeBinding && is_system_node_binding(crb)
+                    })
+                    .map(|(_, crb)| crb);
+                return Some(Self::SystemNodeBinding { old, live, intent });
+            }
+            None
         }
 
         pub(super) async fn side_op<S: KvStore>(self, store: &S) -> ApiResult<Option<BatchOp>> {
-            let Self {
-                old,
-                live,
-                intent,
-                writer: w,
-            } = self;
-            let uid = &live.metadata.uid;
-            let after = digest(w, live, uid);
-            if let Some((_, want)) = &intent {
-                let predecessor = old.is_none_or(|cm| {
-                    !cm.metadata.resource_version.is_empty()
-                        && cm.metadata.uid == *uid
-                        && want.metadata.uid == *uid
-                        && want.metadata.resource_version == cm.metadata.resource_version
-                });
-                if uid.is_empty() || !predecessor || after != digest(w, want, uid) {
-                    return Err(ApiError::internal(
-                        "ConfigMap publication changed during admission",
-                    ));
+            match self {
+                Self::ConfigMap {
+                    old,
+                    live,
+                    intent,
+                    writer: w,
+                } => {
+                    let uid = &live.metadata.uid;
+                    let after = digest(w, live, uid);
+                    if let Some(want) = &intent {
+                        let predecessor = old.is_none_or(|cm| {
+                            !cm.metadata.resource_version.is_empty()
+                                && cm.metadata.uid == *uid
+                                && want.metadata.uid == *uid
+                                && want.metadata.resource_version == cm.metadata.resource_version
+                        });
+                        if uid.is_empty() || !predecessor || after != digest(w, want, uid) {
+                            return Err(ApiError::internal(
+                                "ConfigMap publication changed during admission",
+                            ));
+                        }
+                    }
+                    if old.is_some_and(|cm| digest(w, cm, &cm.metadata.uid) == after) {
+                        return Ok(None);
+                    }
+                    let path = key(live);
+                    let (previous, _) = store
+                        .get(path.as_bytes(), None)
+                        .await
+                        .map_err(|e| ApiError::store(qr::<ConfigMap>(), &live.metadata.name, &e))?;
+                    let expect = previous
+                        .as_ref()
+                        .map_or(ExpectRev::Absent, |e| ExpectRev::Exact(e.mod_rev));
+                    let bytes = if intent.is_some() {
+                        record(old, live, previous.as_ref().map(|v| v.value.as_ref()))
+                    } else if previous.is_some() {
+                        // A managed-field edit invalidates the chain even if another
+                        // edit restores the exact same bytes before export.
+                        AMBIGUOUS.to_vec()
+                    } else {
+                        return Ok(None);
+                    };
+                    Ok(Some(
+                        BatchOp::put(Bytes::from(path), bytes).with_expect(expect),
+                    ))
+                }
+                Self::SystemNodeBinding { old, live, intent } => {
+                    let uid = &live.metadata.uid;
+                    let after = node_binding_digest(live, uid);
+                    if let Some(want) = &intent {
+                        let predecessor = old.is_none_or(|b| {
+                            !b.metadata.resource_version.is_empty()
+                                && b.metadata.uid == *uid
+                                && want.metadata.uid == *uid
+                                && want.metadata.resource_version == b.metadata.resource_version
+                        });
+                        if uid.is_empty() || !predecessor || after != node_binding_digest(want, uid)
+                        {
+                            return Err(ApiError::internal(
+                                "ClusterRoleBinding/system:node publication changed during admission",
+                            ));
+                        }
+                    }
+                    if old.is_some_and(|b| node_binding_digest(b, &b.metadata.uid) == after) {
+                        return Ok(None);
+                    }
+                    let (previous, _) = store
+                        .get(NODE_BINDING_KEY.as_bytes(), None)
+                        .await
+                        .map_err(|e| {
+                            ApiError::store(qr::<ClusterRoleBinding>(), &live.metadata.name, &e)
+                        })?;
+                    let expect = previous
+                        .as_ref()
+                        .map_or(ExpectRev::Absent, |e| ExpectRev::Exact(e.mod_rev));
+                    let bytes = if intent.is_some() {
+                        record_node_binding(old, live, previous.as_ref().map(|v| v.value.as_ref()))
+                    } else if previous.is_some() {
+                        // An operator subject edit invalidates the chain even if a
+                        // later writer run restores the exact same subjects.
+                        NODE_BINDING_AMBIGUOUS.to_vec()
+                    } else {
+                        return Ok(None);
+                    };
+                    Ok(Some(
+                        BatchOp::put(Bytes::from_static(NODE_BINDING_KEY.as_bytes()), bytes)
+                            .with_expect(expect),
+                    ))
                 }
             }
-            if old.is_some_and(|cm| digest(w, cm, &cm.metadata.uid) == after) {
-                return Ok(None);
-            }
-            let path = key(live);
-            let (previous, _) = store
-                .get(path.as_bytes(), None)
-                .await
-                .map_err(|e| ApiError::store(qr::<ConfigMap>(), &live.metadata.name, &e))?;
-            let expect = previous
-                .as_ref()
-                .map_or(ExpectRev::Absent, |e| ExpectRev::Exact(e.mod_rev));
-            let bytes = if intent.is_some() {
-                record(old, live, previous.as_ref().map(|v| v.value.as_ref()))
-            } else if previous.is_some() {
-                // A managed-field edit invalidates the chain even if another
-                // edit restores the exact same bytes before export.
-                AMBIGUOUS.to_vec()
-            } else {
-                return Ok(None);
-            };
-            Ok(Some(
-                BatchOp::put(Bytes::from(path), bytes).with_expect(expect),
-            ))
         }
     }
 }
@@ -6722,5 +6901,233 @@ mod tests {
         let mut replacement = original;
         replacement.metadata.uid = "changed".to_owned();
         assert!(!publication::proves(None, &replacement, &first.value));
+    }
+
+    fn system_node_binding_fixture(
+        subjects: Vec<rk_api_rbac::Subject>,
+    ) -> rk_api_rbac::ClusterRoleBinding {
+        let mut crb = rk_api_rbac::ClusterRoleBinding::default();
+        "system:node".clone_into(&mut crb.metadata.name);
+        crb.role_ref = rk_api_rbac::RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: "system:node".to_owned(),
+        };
+        crb.subjects = subjects;
+        crb
+    }
+
+    fn system_node_user(name: &str) -> rk_api_rbac::Subject {
+        rk_api_rbac::Subject {
+            kind: "User".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: format!("system:node:{name}"),
+            namespace: String::new(),
+        }
+    }
+
+    async fn node_binding_receipt(
+        p: &ApiPipeline<rk_mvcc_cacher::MvccCacher>,
+    ) -> Option<rk_store_api::KvEntry> {
+        p.store()
+            .get(publication::NODE_BINDING_KEY.as_bytes(), None)
+            .await
+            .unwrap()
+            .0
+    }
+
+    #[tokio::test]
+    async fn node_binding_publication_commits_only_with_exact_writer_and_predecessor() {
+        use rk_client_api::publication::{Operation, Writer, publish};
+
+        let p = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new());
+        let admin = Identity::new("admin").with_group("system:masters");
+        let w = WriteOpts::new(&admin, false);
+        let dry = WriteOpts::new(&admin, true);
+        let crb = system_node_binding_fixture(vec![system_node_user("node-a")]);
+
+        // Dry-run and mismatched intent write no receipt.
+        Box::pin(publish(
+            Writer::SystemNodeBinding,
+            Operation::Create,
+            &crb,
+            p.create("", crb.clone(), &dry),
+        ))
+        .await
+        .unwrap();
+        assert!(node_binding_receipt(&p).await.is_none());
+        let different = system_node_binding_fixture(vec![system_node_user("node-b")]);
+        assert!(
+            Box::pin(publish(
+                Writer::SystemNodeBinding,
+                Operation::Create,
+                &crb,
+                p.create("", different, &w),
+            ))
+            .await
+            .is_err()
+        );
+        assert!(node_binding_receipt(&p).await.is_none());
+
+        // Real writer create commits binding and receipt at the same revision.
+        let original = Box::pin(publish(
+            Writer::SystemNodeBinding,
+            Operation::Create,
+            &crb,
+            p.create("", crb.clone(), &w),
+        ))
+        .await
+        .unwrap();
+        let first = node_binding_receipt(&p).await.unwrap();
+        assert_eq!(
+            first.mod_rev,
+            parse_rv(&original.metadata.resource_version)
+                .unwrap()
+                .unwrap()
+        );
+        assert!(publication::proves_node_binding(
+            None,
+            &original,
+            &first.value
+        ));
+
+        // Metadata-only update preserves the receipt.
+        let mut labelled = original.clone();
+        labelled.metadata.labels = Some([("example.org/team".to_owned(), "ops".to_owned())].into());
+        let (labelled, _) = Box::pin(p.update("", "system:node", labelled, UpdateMode::Main, &w))
+            .await
+            .unwrap();
+        assert_eq!(node_binding_receipt(&p).await.unwrap(), first);
+        assert!(publication::proves_node_binding(
+            None,
+            &labelled,
+            &first.value
+        ));
+
+        // Chained writer update (node-a -> node-b) keeps creation origin.
+        let mut rotated = labelled;
+        rotated.subjects = vec![system_node_user("node-b")];
+        let (rotated, _) = Box::pin(publish(
+            Writer::SystemNodeBinding,
+            Operation::Update,
+            &rotated,
+            p.update("", "system:node", rotated.clone(), UpdateMode::Main, &w),
+        ))
+        .await
+        .unwrap();
+        let second = node_binding_receipt(&p).await.unwrap();
+        assert!(publication::proves_node_binding(
+            None,
+            &rotated,
+            &second.value
+        ));
+        assert!(!publication::proves_node_binding(
+            None,
+            &original,
+            &second.value
+        ));
+
+        // Operator subject replacement poisons receipt; later writer repair cannot heal it.
+        let mut op_edit = rotated;
+        op_edit.subjects = vec![system_node_user("node-c")];
+        let (op_edit, _) = Box::pin(p.update("", "system:node", op_edit, UpdateMode::Main, &w))
+            .await
+            .unwrap();
+        let poisoned = node_binding_receipt(&p).await.unwrap().value;
+        assert!(!publication::proves_node_binding(None, &op_edit, &poisoned));
+        let mut repaired = op_edit;
+        repaired.subjects = vec![system_node_user("node-b")];
+        let (repaired, _) = Box::pin(publish(
+            Writer::SystemNodeBinding,
+            Operation::Update,
+            &repaired,
+            p.update("", "system:node", repaired.clone(), UpdateMode::Main, &w),
+        ))
+        .await
+        .unwrap();
+        let after = node_binding_receipt(&p).await.unwrap().value;
+        assert!(!publication::proves_node_binding(None, &repaired, &after));
+    }
+
+    #[tokio::test]
+    async fn node_binding_publication_chains_from_imported_predecessor() {
+        use rk_api_rbac::Subject;
+        use rk_client_api::publication::{Operation, Writer, publish};
+
+        let p = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new());
+        let admin = Identity::new("admin").with_group("system:masters");
+        let w = WriteOpts::new(&admin, false);
+        let group = Subject {
+            kind: "Group".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: "system:nodes".to_owned(),
+            namespace: String::new(),
+        };
+        let imported = system_node_binding_fixture(vec![group.clone()]);
+        let base = Box::pin(p.create("", imported, &w)).await.unwrap();
+        assert!(node_binding_receipt(&p).await.is_none());
+
+        let mut live_a = base.clone();
+        live_a.subjects = vec![group.clone(), system_node_user("node-a")];
+        let (live_a, _) = Box::pin(publish(
+            Writer::SystemNodeBinding,
+            Operation::Update,
+            &live_a,
+            p.update("", "system:node", live_a.clone(), UpdateMode::Main, &w),
+        ))
+        .await
+        .unwrap();
+        let r1 = node_binding_receipt(&p).await.unwrap();
+        assert!(publication::proves_node_binding(
+            Some(&base),
+            &live_a,
+            &r1.value
+        ));
+        assert!(!publication::proves_node_binding(None, &live_a, &r1.value));
+
+        // Stale resourceVersion update fails without mutating the receipt.
+        let mut stale = base.clone();
+        stale.subjects = vec![group.clone(), system_node_user("node-b")];
+        assert!(
+            Box::pin(publish(
+                Writer::SystemNodeBinding,
+                Operation::Update,
+                &stale,
+                p.update("", "system:node", stale.clone(), UpdateMode::Main, &w),
+            ))
+            .await
+            .is_err()
+        );
+        assert_eq!(node_binding_receipt(&p).await.unwrap(), r1);
+
+        // Chained writer update (node-a -> node-b) keeps the original base predecessor.
+        let mut live_b = live_a.clone();
+        live_b.subjects = vec![group, system_node_user("node-b")];
+        let (live_b, _) = Box::pin(publish(
+            Writer::SystemNodeBinding,
+            Operation::Update,
+            &live_b,
+            p.update("", "system:node", live_b.clone(), UpdateMode::Main, &w),
+        ))
+        .await
+        .unwrap();
+        let r2 = node_binding_receipt(&p).await.unwrap();
+        assert!(publication::proves_node_binding(
+            Some(&base),
+            &live_b,
+            &r2.value
+        ));
+        assert!(!publication::proves_node_binding(
+            Some(&base),
+            &live_a,
+            &r2.value
+        ));
+        let mut wrong_uid = live_b;
+        wrong_uid.metadata.uid = "changed".to_owned();
+        assert!(!publication::proves_node_binding(
+            Some(&base),
+            &wrong_uid,
+            &r2.value
+        ));
     }
 }

@@ -2728,6 +2728,8 @@ async fn reconcile_system_node_binding<C: RkClient>(
     desired: ClusterRoleBinding,
     create_if_missing: bool,
 ) -> Result<(), ServerError> {
+    use rk_client_api::publication::{Operation, Writer, publish as with_publication};
+
     let existing = match client
         .get_typed::<ClusterRoleBindingObj>(
             ctx,
@@ -2751,9 +2753,13 @@ async fn reconcile_system_node_binding<C: RkClient>(
             return Ok(());
         }
         let obj = ClusterRoleBindingObj(desired);
-        return match client
-            .create_typed(ctx, &obj, &CreateOptions::default())
-            .await
+        return match with_publication(
+            Writer::SystemNodeBinding,
+            Operation::Create,
+            &obj.0,
+            client.create_typed(ctx, &obj, &CreateOptions::default()),
+        )
+        .await
         {
             Ok(_) => Ok(()),
             Err(e) if e.is_already_exists() => Ok(()),
@@ -2779,10 +2785,14 @@ async fn reconcile_system_node_binding<C: RkClient>(
     }
     if reconciled != existing.0.subjects {
         existing.0.subjects = reconciled;
-        client
-            .update_typed(ctx, &existing, &UpdateOptions::default())
-            .await
-            .map_err(|e| err_bootstrap(format!("update ClusterRoleBinding/system:node: {e}")))?;
+        with_publication(
+            Writer::SystemNodeBinding,
+            Operation::Update,
+            &existing.0,
+            client.update_typed(ctx, &existing, &UpdateOptions::default()),
+        )
+        .await
+        .map_err(|e| err_bootstrap(format!("update ClusterRoleBinding/system:node: {e}")))?;
     }
     Ok(())
 }
