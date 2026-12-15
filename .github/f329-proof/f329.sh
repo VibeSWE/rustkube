@@ -725,10 +725,17 @@ for k in emptypl longname; do r71_inject "$k"; done
 # when oldies.f329r8 renames spec.names.listKind OldieList -> OldieCollection, K3s keeps status.acceptedNames.listKind
 # OldieList (ListKindConflict). Snapshot r81 = that divergence + an Oldie CR + the unrelated objects; removed again.
 R81_SNAP=""; R81_WHY=""; R81_NAMES="?"
-crd8() { printf '{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"%s.f329r8.example.com"},"spec":{"group":"f329r8.example.com","scope":"Namespaced","names":{"plural":"%s","singular":"%s","kind":"%s","listKind":"%s"},"versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}]}}' "$@"; }
+crd8() { printf '{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"%s.f329r8.example.com"},"spec":{"group":"f329r8.example.com","scope":"Namespaced","names":{"plural":"%s","singular":"%s","kind":"%s","listKind":"%s"},"versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}]}}' "$1" "$1" "$3" "$4" "$5"; }
+# r13c: metadata.name must be <plural>.<group>, so the plural is the name argument (r13 passed "pbdup" for "pbdups": K3s
+# refused the CRD and the R8-1 listKind + R8-2 fieldsV1 fixtures never existed). kubectl wait errors at once while the new
+# CRD has no status.conditions yet ("accessor error: <nil>"), so poll the condition instead.
+k3s_established() { local c ok; for _ in $(seq 1 120); do ok=yes
+    for c in "$@"; do [ "$(kc "$K3S_KC" get crd "$c" -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ] || ok=no; done
+    [ "$ok" = yes ] && return 0; sleep 1; done
+  for c in "$@"; do echo "not Established: $c $(kc "$K3S_KC" get crd "$c" -o 'jsonpath={.status.conditions}' 2>&1 | cut -c1-300)"; done; return 1; }
 if ! crd8 others other other OldieCollection OldieCollectionList | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1 \
    || ! crd8 oldies oldie oldie Oldie OldieList | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1; then R81_WHY="CRD create failed (k3s-apply.log)"
-elif ! kc "$K3S_KC" wait --for=condition=Established --timeout=120s crd/others.f329r8.example.com crd/oldies.f329r8.example.com >>"$O/k3s-apply.log" 2>&1; then R81_WHY="CRDs not Established"
+elif ! k3s_established others.f329r8.example.com oldies.f329r8.example.com >>"$O/k3s-apply.log" 2>&1; then R81_WHY="CRDs not Established"
 else
   for _ in $(seq 1 20); do printf '{"apiVersion":"f329r8.example.com/v1","kind":"Oldie","metadata":{"name":"o1","namespace":"%s"},"spec":{"a":1}}' "$NS" \
     | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1 && break; sleep 2; done
@@ -757,7 +764,7 @@ kc "$K3S_KC" get crd others.f329r8.example.com >/dev/null 2>&1 && die "r81 CRDs 
 R82_SNAP=""; R82_WHY=""; R82_DESC="?"
 PBK=/registry/apiextensions.k8s.io/customresourcedefinitions/pbdups.f329r8.example.com
 if ! crd8 pbdups pbdup pbdup Pbdup PbdupList | kc "$K3S_KC" apply --server-side --field-manager=f329-r82 -f - >>"$O/k3s-apply.log" 2>&1; then R82_WHY="CRD apply failed"
-elif ! kc "$K3S_KC" wait --for=condition=Established --timeout=120s crd/pbdups.f329r8.example.com >>"$O/k3s-apply.log" 2>&1; then R82_WHY="CRD not Established"
+elif ! k3s_established pbdups.f329r8.example.com >>"$O/k3s-apply.log" 2>&1; then R82_WHY="CRD not Established"
 else
   for _ in $(seq 1 20); do printf '{"apiVersion":"f329r8.example.com/v1","kind":"Pbdup","metadata":{"name":"p1","namespace":"%s"},"spec":{"a":1}}' "$NS" \
     | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1 && break; sleep 2; done
@@ -860,7 +867,7 @@ PBSK=/registry/apiextensions.k8s.io/customresourcedefinitions/pbschemas.f329r8.e
 mkdir -p "$W/r82s"
 if ! printf '{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"pbschemas.f329r8.example.com"},"spec":{"group":"f329r8.example.com","scope":"Namespaced","names":{"plural":"pbschemas","singular":"pbschema","kind":"Pbschema","listKind":"PbschemaList"},"versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true,"example":{"spec":{"a":2,"b":1}}}}}]}}' \
      | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1; then R82S_WHY="CRD create failed (k3s-apply.log)"
-elif ! kc "$K3S_KC" wait --for=condition=Established --timeout=120s crd/pbschemas.f329r8.example.com >>"$O/k3s-apply.log" 2>&1; then R82S_WHY="CRD not Established"
+elif ! k3s_established pbschemas.f329r8.example.com >>"$O/k3s-apply.log" 2>&1; then R82S_WHY="CRD not Established"
 else
   for _ in $(seq 1 20); do printf '{"apiVersion":"f329r8.example.com/v1","kind":"Pbschema","metadata":{"name":"s1","namespace":"%s"},"spec":{"a":1}}' "$NS" \
     | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1 && break; sleep 2; done
