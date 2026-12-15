@@ -7233,13 +7233,15 @@ impl<E: KubeletEnv> Worker<E> {
                 !eff.decided
                     && self.pod.metadata.deletion_timestamp.is_none()
                     && eff.current.as_ref().is_some_and(|x| {
-                        matches!(
-                            x.state,
-                            ContainerRunState::Exited | ContainerRunState::Created
-                        ) && (self.replace_forced(&x.id)
-                            || (!never
-                                && (self.st.probe_killed.contains(&x.id)
-                                    || self.journal_replace(&x.id))))
+                        // sync_init retries a Created successor even after
+                        // a definite refusal spent the original force flag.
+                        // Its predecessor's exit cannot finish this init.
+                        x.state == ContainerRunState::Created
+                            || (x.state == ContainerRunState::Exited
+                                && (self.replace_forced(&x.id)
+                                    || (!never
+                                        && (self.st.probe_killed.contains(&x.id)
+                                            || self.journal_replace(&x.id)))))
                     })
             };
         let started_image = inc
