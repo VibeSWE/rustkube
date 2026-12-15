@@ -1,0 +1,73 @@
+# DO-NOT-LAND: branch-only check of the TEST-FB03A-AUDIT-RACE test fix.
+name: rc17-fb03a-audit-race
+on:
+  push:
+    branches: [t3/rc17-fb03a-race-verify-*]
+permissions:
+  contents: read
+env:
+  FIX: 0837a6165
+  BASE: 75adf0c20
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, loop-fix, loop-base]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          if [ "${{ matrix.leg }}" = loop-base ]; then git checkout -q "$BASE"; else git checkout -q "$FIX"; fi
+          git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + clippy on the suite
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked -p rustkube-server-single --no-deps --all-targets -j 2 -- -D warnings
+      - name: 20 runs of each test under CPU contention
+        if: matrix.leg != 'lint'
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-run --build-jobs 2
+          # Contention like a full workspace run: one busy loop per CPU.
+          for _ in $(seq "$(nproc)"); do (while :; do :; done) & done
+          fail=0
+          for t in rc17_csr_vap::rc17_fb03a_vap_status_publishes_type_checking_per_generation \
+                   ha_server::ha_csr_vap::ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_takeover; do
+            n=0
+            for i in $(seq 20); do
+              if cargo nextest run --locked -p rustkube-server-single --test suite --no-tests=fail -E "test(=$t)" >"run-$i.log" 2>&1; then
+                echo "PASS $i $t"
+              else
+                n=$((n + 1)); echo "FAIL $i $t"; grep -E "panicked at|assertion|left:|right:|timed out" "run-$i.log" | head -6
+              fi
+            done
+            echo "FLAKES $n/20 $t"
+            [ "$n" -eq 0 ] || fail=1
+          done
+          kill $(jobs -p) 2>/dev/null || true
+          # The base leg is informational: it shows whether the old snapshot reproduces.
+          if [ "${{ matrix.leg }}" = loop-fix ]; then exit $fail; fi
