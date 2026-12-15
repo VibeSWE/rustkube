@@ -175,6 +175,14 @@ struct Pending {
     since: Instant,
 }
 
+/// F-321 r10 (R9-BACKOFF): when a driver's label restore may run again,
+/// and the wait that led there (doubled by each further conflict).
+#[derive(Clone, Copy, Debug)]
+struct RestoreBackoff {
+    wait: Duration,
+    until: Instant,
+}
+
 /// Which half of a pass a write belongs to (D2: removals first).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -231,9 +239,10 @@ struct SyncInner<C> {
     /// One pass at a time (the loop's, or a registration's).
     pass: AsyncMutex<()>,
     pending: Mutex<BTreeMap<String, Pending>>,
-    /// R9-B: when each driver's label restore last failed (retried at
-    /// most once per resync).
-    restore_failed: Mutex<BTreeMap<String, Instant>>,
+    /// R9-B / R9-BACKOFF: drivers whose label restore failed (retried
+    /// after a resync) or kept conflicting (retried after a wait doubling
+    /// from [`PASS_RETRY_INITIAL`] to the resync), until it succeeds.
+    restore_backoff: Mutex<BTreeMap<String, RestoreBackoff>>,
     wake: tokio::sync::Notify,
     timing: Timing,
 }
@@ -260,7 +269,8 @@ struct SyncInner<C> {
 /// edit or deletion. Exceptions, as upstream: topology labels are written
 /// by a driver's registration only, never re-added nor removed by a pass
 /// (F-321-A2-2; a changed value of a registered driver's key is restored
-/// best effort, one patch per driver, R9-B), and before the initial scan completed no name this
+/// best effort, one patch per driver planned from the revision it patches,
+/// conflicts backed off per driver, R9-B, R9-2, R9-BACKOFF), and before the initial scan completed no name this
 /// process never resolved is pruned (D4, [`Desired::prune`]). Every write
 /// is planned from one registry generation and refused once it changed
 /// (D3). Every API call has a deadline ([`CALL_TIMEOUT`]); a hung call
@@ -343,7 +353,7 @@ where
                 builtin: AtomicU8::new(BuiltinDriverState::Unmanaged.to_u8()),
                 pass: AsyncMutex::new(()),
                 pending: Mutex::new(BTreeMap::new()),
-                restore_failed: Mutex::new(BTreeMap::new()),
+                restore_backoff: Mutex::new(BTreeMap::new()),
                 wake: tokio::sync::Notify::new(),
                 timing: Timing {
                     call: CALL_TIMEOUT,
@@ -589,26 +599,39 @@ where
 
     /// R9-B: restores changed values of registered drivers' topology labels
     /// ([`plan_label_restores`]), one `resourceVersion`-guarded patch per
-    /// driver after the generation check (D3). Best effort: a refused or
-    /// failed restore is logged against that driver and retried at most
-    /// once per resync; it never fails the pass nor blocks another driver.
-    /// Returns the `Node` as last seen (a stale generation ends the pass).
+    /// driver after the generation check (D3). R9-2: each patch is planned
+    /// from the very revision it is guarded by: after every answer or
+    /// re-read the remaining restores are planned again from the latest
+    /// `Node` (a label removed meanwhile is never re-added). Best effort: a
+    /// refused or failed restore is logged against that driver and retried
+    /// after a resync; a driver whose restore conflicts twice in one pass
+    /// waits (R9-BACKOFF: doubling from [`PASS_RETRY_INITIAL`], capped at
+    /// the resync, regardless of wakes); neither fails the pass nor blocks
+    /// another driver. Returns the `Node` as last seen (a stale generation
+    /// ends the pass).
     async fn restore_labels(
         &self,
         want: &Desired,
         mut node: Node,
         deadline: Instant,
     ) -> Result<Node, SyncError> {
-        let restores = plan_label_restores(&node.metadata, want);
-        let now = Instant::now();
         let resync = self.inner.timing.resync;
         let opts = PatchOptions::default();
-        lock(&self.inner.restore_failed)
-            .retain(|name, at| restores.contains_key(name) && now.duration_since(*at) < resync);
-        for (name, labels) in restores {
-            if lock(&self.inner.restore_failed).contains_key(&name) {
-                continue;
-            }
+        lock(&self.inner.restore_backoff).retain(|name, _| want.drivers.contains_key(name));
+        let (mut conflicted, mut done) = (BTreeSet::new(), BTreeSet::new());
+        for _ in 0..STEPS + want.drivers.len() {
+            let now = Instant::now();
+            let next = {
+                let backoff = lock(&self.inner.restore_backoff);
+                plan_label_restores(&node.metadata, want)
+                    .into_iter()
+                    .find(|(name, _)| {
+                        !done.contains(name) && backoff.get(name).is_none_or(|b| b.until <= now)
+                    })
+            };
+            let Some((name, labels)) = next else {
+                break;
+            };
             self.check_generation(want)?;
             let change = NodeInfoChange {
                 labels,
@@ -622,24 +645,39 @@ where
                 PatchBody::merge_patch(body),
                 &opts,
             );
-            let failure = match self
+            let wait = match self
                 .call(deadline, "patch Node labels", Box::pin(patch))
                 .await
             {
                 Ok(Ok(n)) => {
                     node = n.0;
+                    lock(&self.inner.restore_backoff).remove(&name);
                     continue;
                 }
-                // Changed meanwhile: the next pass plans it again.
+                // Changed meanwhile: planned again from a fresh read; a
+                // second conflict in this pass backs this driver off.
                 Ok(Err(e)) if e.is_conflict() => {
                     node = self.require_node(deadline).await?;
-                    continue;
+                    if conflicted.insert(name.clone()) {
+                        continue;
+                    }
+                    let last = lock(&self.inner.restore_backoff)
+                        .get(&name)
+                        .map_or(Duration::ZERO, |b| b.wait);
+                    (last * 2).max(PASS_RETRY_INITIAL).min(resync)
                 }
-                Ok(Err(e)) => api_err("restore topology labels", &e),
-                Err(e) => e,
+                Ok(Err(e)) => {
+                    self.warn_failed(&name, &api_err("restore topology labels", &e));
+                    resync
+                }
+                Err(e) => {
+                    self.warn_failed(&name, &e);
+                    resync
+                }
             };
-            self.warn_failed(&name, &failure);
-            lock(&self.inner.restore_failed).insert(name, Instant::now());
+            let until = Instant::now() + wait;
+            lock(&self.inner.restore_backoff).insert(name.clone(), RestoreBackoff { wait, until });
+            done.insert(name);
         }
         Ok(node)
     }
