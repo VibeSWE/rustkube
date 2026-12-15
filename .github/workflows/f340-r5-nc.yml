@@ -43,10 +43,15 @@ jobs:
           import subprocess,sys,re
           final=sys.argv[1]
           def fn(src,name):
-              i=src.index('fn '+name+'(')
-              i=src.rindex('\n#[',0,i)
-              j=src.find('\n}\n',i)
-              return src[i:j+3]
+              # One function with its doc comments and attributes, ended at
+              # the closing brace of its own indentation (works in mod tests).
+              ls=src.split('\n')
+              k=next(n for n,l in enumerate(ls) if re.match(r'\s*(pub )?(async )?fn '+name+r'\(',l))
+              ind=re.match(r'\s*',ls[k]).group(0)
+              a=k
+              while a>0 and (ls[a-1].startswith(ind+'///') or ls[a-1].startswith(ind+'#[')): a-=1
+              e=next(n for n in range(k,len(ls)) if ls[n]==ind+'}')
+              return '\n'.join(ls[a:e+1])
           checks=[('crates/rk-kubelet/tests/suite/f340_r4.rs','f340_r4_b_a_published_status_is_only_a_hint'),
                   ('crates/rk-kubelet/tests/suite/restart.rs','f340_power_cut_history_comes_from_the_published_status_not_logs'),
                   ('crates/rk-kubelet/tests/suite/advanced.rs','f340_r4_10_a_failed_replacement_keeps_the_obligation'),
@@ -58,10 +63,12 @@ jobs:
               a=fn(subprocess.check_output(['git','show',final+':'+path]).decode(),name)
               b=fn(open(path).read(),name)
               if name=='f340_r4_14_history_framing_is_never_charged':
-                  b=b.replace('Entry::first(&format!("c{i}"), Kind::App, &o, false)','Entry::first(&format!("c{i}"), Kind::App, &o)')
+                  b=re.sub(r',\s*false\)',')',b)
                   print('note: r4 Entry::first takes a 4th from_status arg (false); compared modulo it')
               same=a==b
-              print(('SAME ' if same else 'DIFF ')+name)
+              print(('SAME ' if same else 'DIFF ')+name+' (%d lines)'%a.count('\n'))
+              if not same:
+                  import difflib; print(''.join(difflib.unified_diff(a.splitlines(True),b.splitlines(True))))
               bad|=not same
           sys.exit(bad)
           PY
