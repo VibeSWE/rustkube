@@ -1934,7 +1934,12 @@ where
         let (at, start_from) = self.list_start(p, &prefix).await?;
         let is_continuation = start_from.is_some();
         let mut require_lease = at.is_some() && is_continuation;
-        let limit = usize::try_from(p.limit).unwrap_or(0);
+        // Upstream `cacher.go:701-715`: `resourceVersion=0` without `continue` ignores `limit`.
+        let limit = if p.resource_version == "0" && p.continue_token.is_empty() {
+            0
+        } else {
+            usize::try_from(p.limit).unwrap_or(0)
+        };
         let desired_api_version = r.crd.api_version(&r.ver.name);
         // Upstream `registry/generic/registry/store.go:474-489`: narrow an
         // exact-name LIST without a continue token to a single storage key
@@ -2739,6 +2744,9 @@ where
         n: Negotiated,
         kind: PatchKind,
     ) -> ApiResult<RestReply> {
+        if let Err(e) = rk_dyndoc::DynDoc::parse(c.req.body) {
+            return Err(ApiError::bad_request(format!("invalid JSON patch: {e}")));
+        }
         let fv = c.q().field_validation;
         let ns = c.ns;
         let w = CrWrite {
@@ -3546,8 +3554,14 @@ where
         // `DeleteOptions` and before listing.
         let list = list_params(c.q());
         validate_list_params(&list)?;
-        let opts = delete_options(c.req, c.q())?;
+        let mut opts = delete_options(c.req, c.q())?;
         check_delete_collection_options(&opts)?;
+        if let Some(pre) = opts.preconditions.as_mut() {
+            pre.resource_version = None;
+            if pre.uid.is_none() {
+                opts.preconditions = None;
+            }
+        }
         let dry_run = !opts.dry_run.is_empty();
         let (meta, items) = self.cr_list(r, c.ns, &list).await?;
         for it in &items {

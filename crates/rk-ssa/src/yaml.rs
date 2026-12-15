@@ -1423,8 +1423,8 @@ mod tests {
             json("{a: &x {k: 1, m: 2}, b: {<<: *x, m: 3}, c: *x}"),
             r#"{"a":{"k":1,"m":2},"b":{"k":1,"m":3},"c":{"k":1,"m":2}}"#
         );
-        // Quoted "<<" is a literal key, not a merge key.
-        assert_eq!(json(r#""<<": {a: 1}"#), r#"{"<<":{"a":1}}"#);
+        // Quoted "<<" is a literal key, not a merge key (Go JSON escapes `<` as `\u003c`).
+        assert_eq!(json(r#""<<": {a: 1}"#), r#"{"\u003c\u003c":{"a":1}}"#);
         // Standard YAML 1.1 tags.
         assert_eq!(
             json(

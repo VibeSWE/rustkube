@@ -1463,13 +1463,124 @@ impl<'a> QueryOptions<'a> {
                 }
                 None => self.include_object_raw = v,
             },
-            19 => self.timeout = v,
+            19 => {
+                validate_go_duration(v)?;
+                self.timeout = v;
+            }
             20 => self.uid = v,
             21 => self.set(F_IGNORE_READ_ERR_SET, F_IGNORE_READ_ERR, parse_bool(v)),
             _ => {}
         }
         Ok(())
     }
+}
+
+/// Validates a Go `time.ParseDuration` query value (`?timeout=`).
+///
+/// Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/rest.go`
+/// (`parseTimeout`): empty string uses the default; otherwise a non-negative
+/// Go duration (`0`, or `<digits>[.<digits>]<unit>` with units `ns`, `us`,
+/// `µs`, `μs`, `ms`, `s`, `m`, `h`, fitting in signed 64-bit nanoseconds).
+/// Zero heap allocations.
+fn validate_go_duration(s: &str) -> Result<(), WireError> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0_usize;
+    if bytes.first() == Some(&b'+') {
+        i += 1;
+    } else if bytes.first() == Some(&b'-') {
+        return Err(bad_timeout(s));
+    }
+    if bytes.get(i..) == Some(b"0") {
+        return Ok(());
+    }
+    if i >= bytes.len() {
+        return Err(bad_timeout(s));
+    }
+    let mut total_ns: u128 = 0;
+    const MAX_NS: u128 = i64::MAX as u128;
+    while i < bytes.len() {
+        let mut int_part: u128 = 0;
+        let mut has_int = false;
+        while let Some(&b) = bytes.get(i) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            has_int = true;
+            int_part = int_part
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(u128::from(b - b'0')))
+                .ok_or_else(|| bad_timeout(s))?;
+            i += 1;
+        }
+        let mut frac_part: u128 = 0;
+        let mut frac_scale: u128 = 1;
+        let mut has_frac = false;
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            while let Some(&b) = bytes.get(i) {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                has_frac = true;
+                if frac_scale < 1_000_000_000_000 {
+                    frac_part = frac_part * 10 + u128::from(b - b'0');
+                    frac_scale *= 10;
+                }
+                i += 1;
+            }
+        }
+        if !has_int && !has_frac {
+            return Err(bad_timeout(s));
+        }
+        let rest = s.get(i..).unwrap_or("");
+        let (unit_ns, unit_len): (u128, usize) = if rest.starts_with("ns") {
+            (1, 2)
+        } else if rest.starts_with("us") {
+            (1_000, 2)
+        } else if rest.starts_with("µs") {
+            (1_000, "µs".len())
+        } else if rest.starts_with("μs") {
+            (1_000, "μs".len())
+        } else if rest.starts_with("ms") {
+            (1_000_000, 2)
+        } else if rest.starts_with('s') {
+            (1_000_000_000, 1)
+        } else if rest.starts_with('m') {
+            (60 * 1_000_000_000, 1)
+        } else if rest.starts_with('h') {
+            (3_600 * 1_000_000_000, 1)
+        } else {
+            return Err(bad_timeout(s));
+        };
+        i += unit_len;
+        let whole_ns = int_part
+            .checked_mul(unit_ns)
+            .ok_or_else(|| bad_timeout(s))?;
+        let frac_ns = frac_part
+            .checked_mul(unit_ns)
+            .map(|v| v / frac_scale)
+            .ok_or_else(|| bad_timeout(s))?;
+        total_ns = total_ns
+            .checked_add(whole_ns)
+            .and_then(|v| v.checked_add(frac_ns))
+            .ok_or_else(|| bad_timeout(s))?;
+        if total_ns > MAX_NS {
+            return Err(bad_timeout(s));
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn bad_timeout(v: &str) -> WireError {
+    err(
+        WireErrorKind::BadQuery,
+        format!("Invalid timeout value: {v:?}"),
+    )
 }
 
 fn parse_rv_match(v: &str) -> Option<ResourceVersionMatch> {
@@ -1831,6 +1942,22 @@ mod tests {
                 (RequestKind::NonResource, want, Verb::Get),
                 "{p}"
             );
+        }
+    }
+
+    #[test]
+    fn timeout_query_validates_go_durations() {
+        for ok in [
+            "", "0", "30s", "1m30s", "500ms", "1.5s", "2h", "100us", "50ns",
+        ] {
+            let target = format!("/api/v1/pods?timeout={ok}");
+            let r = parse(Method::Get, &target).unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert_eq!(r.query.timeout, ok);
+        }
+        for bad in ["bogus", "-1s", "10x", "10", "100000000000h", "s", "."] {
+            let target = format!("/api/v1/pods?timeout={bad}");
+            let e = parse(Method::Get, &target).expect_err(&target);
+            assert_eq!(e.http_status(), 400, "{target}: {e}");
         }
     }
 

@@ -1198,6 +1198,18 @@ api_kind!(Secret, rk_api_core::SecretList, SECRETS {
     }
 });
 
+/// Canonicalizes `ServiceAccount.secrets[]` entries to `{name}` only,
+/// matching upstream `pkg/registry/core/serviceaccount/strategy.go` (`Canonicalize`).
+fn canonicalize_service_account_secrets(sa: &mut ServiceAccount) {
+    for secret in &mut sa.secrets {
+        let name = core::mem::take(&mut secret.name);
+        *secret = rk_api_core::ObjectReference {
+            name,
+            ..rk_api_core::ObjectReference::default()
+        };
+    }
+}
+
 api_kind!(ServiceAccount, rk_api_core::ServiceAccountList, SERVICEACCOUNTS {
     validators!(
         rk_api_core::validation::validate_service_account,
@@ -1205,6 +1217,14 @@ api_kind!(ServiceAccount, rk_api_core::ServiceAccountList, SERVICEACCOUNTS {
     );
     printer_table!();
     admission_variant!(ServiceAccount);
+
+    fn prepare_for_create(&mut self) {
+        canonicalize_service_account_secrets(self);
+    }
+
+    fn prepare_for_update(&mut self, _old: &Self) {
+        canonicalize_service_account_secrets(self);
+    }
 });
 
 api_kind!(Namespace, rk_api_core::NamespaceList, NAMESPACES {
@@ -4169,6 +4189,13 @@ api_kind!(PriorityClass, rk_api_scheduling::PriorityClassList, PRIORITYCLASSES {
         opts: &TableOptions,
     ) -> Result<Table, WireError> {
         crate::table::priority_class(items, list, opts)
+    }
+
+    fn spec_eq(&self, other: &Self) -> bool {
+        self.value == other.value
+            && self.global_default == other.global_default
+            && self.description == other.description
+            && self.preemption_policy == other.preemption_policy
     }
 
     fn to_admission(&self) -> AdmissionObject {

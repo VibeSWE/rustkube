@@ -73,7 +73,10 @@ use crate::compaction::{CompactionConfig, CompactionHooks, CompactionStats, run_
 use crate::error::ApiError;
 use crate::node_proxy::{NodeProxy, ProxyRoute};
 use crate::pipeline::ApiPipeline;
-use crate::rest::{RestReply, RestRequest, RestResponse, WatchOut, WatchResponse, error_response};
+use crate::rest::{
+    RestReply, RestRequest, RestResponse, WatchOut, WatchResponse, error_response,
+    error_response_for,
+};
 
 /// Maximum request body (`3 MiB`, upstream `MaxRequestBodyBytes`).
 pub const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
@@ -1106,7 +1109,10 @@ where
     let identity = match shared.authn.authenticate(&creds).await {
         Ok(caller) => {
             if let Some(e) = imp_err {
-                return (build(error_response(meta.accept, &e), meta.head), false);
+                return (
+                    build(error_response_for(meta.accept, meta.target, &e), meta.head),
+                    false,
+                );
             }
             if imp.is_empty() {
                 caller
@@ -1122,11 +1128,21 @@ where
                     .await
                 {
                     Ok(o) => o.identity,
-                    Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
+                    Err(e) => {
+                        return (
+                            build(error_response_for(meta.accept, meta.target, &e), meta.head),
+                            false,
+                        );
+                    }
                 }
             }
         }
-        Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
+        Err(e) => {
+            return (
+                build(error_response_for(meta.accept, meta.target, &e), meta.head),
+                false,
+            );
+        }
     };
     // Aggregated group-versions (a remote `APIService`): see `proxy_aggregated`.
     // Routes are (re)loaded before a request is routed — at first and after
@@ -1141,7 +1157,10 @@ where
             match Box::pin(shared.pipeline.aggregation_resolve(req.uri().path())).await {
                 Ok(r) => r,
                 Err(e) if req.uri().path().starts_with("/apis") => {
-                    return (build(error_response(meta.accept, &e), meta.head), false);
+                    return (
+                        build(error_response_for(meta.accept, meta.target, &e), meta.head),
+                        false,
+                    );
                 }
                 Err(_) => None,
             }
@@ -1178,7 +1197,7 @@ where
     let body = match read_body(req, shared.body_read_timeout).await {
         Ok(b) => b,
         Err(e) => {
-            let mut resp = build(error_response(meta.accept, &e), meta.head);
+            let mut resp = build(error_response_for(meta.accept, meta.target, &e), meta.head);
             permit.write_http_headers(resp.headers_mut());
             return (resp, false);
         }

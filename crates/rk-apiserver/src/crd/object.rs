@@ -81,18 +81,152 @@ pub(crate) fn decode_body(
     ver.schema
         .apply_defaults(&mut doc)
         .map_err(|e| internal("defaulting failed", e.message()))?;
-    let warnings = if fv == FieldValidation::Ignore {
+    let mut warnings = if fv == FieldValidation::Ignore {
         Vec::new()
     } else {
         r.warnings.iter().map(diagnostic).collect()
     };
-    let v = doc_value(&doc)?;
+    let mut v = doc_value(&doc)?;
     if !v.is_object() {
         return Err(ApiError::bad_request(
             "the body of the request must be a JSON object",
         ));
     }
+    if ver.schema.has_embedded_resources() {
+        let mut path = String::new();
+        coerce_embedded_metadata(
+            &ver.schema,
+            ver.schema.root(),
+            &mut v,
+            &mut path,
+            fv,
+            &mut warnings,
+            0,
+        )?;
+    }
     Ok((v, warnings))
+}
+
+/// Coerces `metadata` inside every nested `x-kubernetes-embedded-resource: true`
+/// node via typed `ObjectMeta` decoding (F-361), matching upstream
+/// `apiextensions-apiserver/pkg/apiserver/schema/objectmeta/coerce.go`.
+///
+/// Cold-annotated and gated behind `schema.has_embedded_resources()` so CRDs
+/// without embedded resources pay a single boolean check.
+#[cold]
+#[inline(never)]
+fn coerce_embedded_metadata(
+    schema: &rk_schema::CompiledSchema,
+    node_id: rk_schema::SchemaNodeId,
+    val: &mut Value,
+    path: &mut String,
+    fv: FieldValidation,
+    warnings: &mut Vec<String>,
+    depth: usize,
+) -> ApiResult<()> {
+    const MAX_DEPTH: usize = 128;
+    if depth >= MAX_DEPTH {
+        return Ok(());
+    }
+    let Some(node) = schema.node(node_id) else {
+        return Ok(());
+    };
+    match val {
+        Value::Object(map) => {
+            if node.is_embedded_resource() && !path.is_empty() {
+                if let Some(meta_val) = map.get_mut("metadata") {
+                    if meta_val.is_object() {
+                        let bytes = serde_json::to_vec(meta_val)
+                            .map_err(|e| internal("failed to encode embedded metadata", e))?;
+                        // Use Warn when Ignore is requested so we detect if unknown
+                        // fields were stripped and re-encode the coerced ObjectMeta
+                        // without emitting client warnings.
+                        let decode_fv = match fv {
+                            FieldValidation::Strict => FieldValidation::Strict,
+                            FieldValidation::Warn | FieldValidation::Ignore => {
+                                FieldValidation::Warn
+                            }
+                        };
+                        let mut w = Vec::new();
+                        let prefix_unknown = format!("unknown field \"{path}.metadata.");
+                        let prefix_dup = format!("duplicate field \"{path}.metadata.");
+                        let meta: ObjectMeta = rk_wire::decode_json(
+                            &bytes,
+                            &DecodeOptions::with_validation(decode_fv),
+                            &mut w,
+                        )
+                        .map_err(|e| {
+                            let msg = e
+                                .to_string()
+                                .replace("unknown field \"", &prefix_unknown)
+                                .replace("duplicate field \"", &prefix_dup);
+                            ApiError::bad_request(msg)
+                        })?;
+                        if !w.is_empty() {
+                            if fv == FieldValidation::Warn {
+                                warnings.extend(w.into_iter().map(|s| {
+                                    s.replace("unknown field \"", &prefix_unknown)
+                                        .replace("duplicate field \"", &prefix_dup)
+                                }));
+                            }
+                            let mut out = Vec::with_capacity(256);
+                            rk_wire::encode_json(&meta, &mut out)
+                                .map_err(|e| internal("failed to encode embedded metadata", e))?;
+                            *meta_val = serde_json::from_slice(&out)
+                                .map_err(|e| internal("failed to encode embedded metadata", e))?;
+                        }
+                    }
+                }
+            }
+            let saved = path.len();
+            for (k, child_val) in map.iter_mut() {
+                if k == "metadata" && (node.is_embedded_resource() || saved == 0) {
+                    continue;
+                }
+                let Some(child_node) = schema
+                    .property(node_id, k)
+                    .or_else(|| schema.additional_properties_schema(node_id))
+                else {
+                    continue;
+                };
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(k);
+                coerce_embedded_metadata(
+                    schema,
+                    child_node,
+                    child_val,
+                    path,
+                    fv,
+                    warnings,
+                    depth + 1,
+                )?;
+                path.truncate(saved);
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_node) = schema.items(node_id) {
+                let saved = path.len();
+                for (idx, elem) in items.iter_mut().enumerate() {
+                    use core::fmt::Write as _;
+                    let _ignored = write!(path, "[{idx}]");
+                    coerce_embedded_metadata(
+                        schema,
+                        item_node,
+                        elem,
+                        path,
+                        fv,
+                        warnings,
+                        depth + 1,
+                    )?;
+                    path.truncate(saved);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn diagnostic(d: &rk_schema::FieldDiagnostic) -> String {
@@ -926,5 +1060,111 @@ pub(crate) fn field_of(ver: &CompiledVersion, obj: &Value, label: &str) -> Optio
             Some(v) => v.to_string(),
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_resource_metadata_coerces_and_validates_strict() {
+        let schema_json = r#"{
+            "type": "object",
+            "properties": {
+                "spec": {
+                    "type": "object",
+                    "properties": {
+                        "embedded": {
+                            "type": "object",
+                            "x-kubernetes-embedded-resource": true
+                        }
+                    }
+                }
+            }
+        }"#;
+        let schema = rk_schema::CompiledSchema::from_json_str(schema_json).expect("compile");
+        assert!(schema.has_embedded_resources());
+        let raw = br#"{
+            "apiVersion": "example.io/v1",
+            "kind": "Wrapper",
+            "metadata": {"name": "w1"},
+            "spec": {
+                "embedded": {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": "inner", "labels": {"a": "b"}, "unknownMetaField": 1}
+                }
+            }
+        }"#;
+
+        let mut v_strict: Value = serde_json::from_slice(raw).expect("json");
+        let mut warnings = Vec::new();
+        let err = coerce_embedded_metadata(
+            &schema,
+            schema.root(),
+            &mut v_strict,
+            &mut String::new(),
+            FieldValidation::Strict,
+            &mut warnings,
+            0,
+        )
+        .expect_err("strict must reject unknown embedded metadata field");
+        assert_eq!(err.code(), 400);
+        assert!(
+            err.message()
+                .contains("unknown field \"spec.embedded.metadata.unknownMetaField\""),
+            "unexpected error: {}",
+            err.message()
+        );
+
+        let mut v_warn: Value = serde_json::from_slice(raw).expect("json");
+        let mut warn_list = Vec::new();
+        coerce_embedded_metadata(
+            &schema,
+            schema.root(),
+            &mut v_warn,
+            &mut String::new(),
+            FieldValidation::Warn,
+            &mut warn_list,
+            0,
+        )
+        .expect("warn must prune unknown embedded metadata field");
+        assert!(
+            warn_list
+                .iter()
+                .any(|w| w.contains("unknown field \"spec.embedded.metadata.unknownMetaField\"")),
+            "missing warning: {warn_list:?}"
+        );
+        let embedded_meta = v_warn
+            .pointer("/spec/embedded/metadata")
+            .and_then(Value::as_object)
+            .expect("embedded metadata object");
+        assert_eq!(
+            embedded_meta.get("name").and_then(Value::as_str),
+            Some("inner")
+        );
+        assert!(!embedded_meta.contains_key("unknownMetaField"));
+
+        let mut v_ignore: Value = serde_json::from_slice(raw).expect("json");
+        let mut ignore_list = Vec::new();
+        coerce_embedded_metadata(
+            &schema,
+            schema.root(),
+            &mut v_ignore,
+            &mut String::new(),
+            FieldValidation::Ignore,
+            &mut ignore_list,
+            0,
+        )
+        .expect("ignore must silently prune unknown embedded metadata field");
+        assert!(ignore_list.is_empty());
+        assert!(
+            !v_ignore
+                .pointer("/spec/embedded/metadata")
+                .and_then(Value::as_object)
+                .expect("embedded metadata object")
+                .contains_key("unknownMetaField")
+        );
     }
 }

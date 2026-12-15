@@ -316,15 +316,19 @@ impl ApiError {
     }
 
     /// The generic `404 the server could not find the requested resource`.
+    /// Includes an empty `details: {}` object (upstream `errors.NewGenericServerResponse` /
+    /// `K2-404-details`) so clients such as `kubectl debug` never nil-deref `Status.Details`.
     #[cold]
     #[inline(never)]
     #[must_use]
     pub fn route_not_found() -> Self {
-        boxed(Status::failure(
+        let mut s = Status::failure(
             404,
             "NotFound",
             "the server could not find the requested resource",
-        ))
+        );
+        s.details = Some(Box::new(StatusDetails::default()));
+        boxed(s)
     }
 
     /// `errors.NewForbidden`.
