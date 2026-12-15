@@ -121,8 +121,9 @@ declare -A TAG=([csi_r6_slow_failing_publish_does_not_block_healthy_pod]="[RC16F
   [fc02_drift_restart_token]="[RC16FC-02-B]" [csi_r4_projections_refresh_while_claim_waits]="[RC16FC-02-B]"
   [csi_r6_s5_waiting_claim_token_rotates_across_restart]="[RC16FC-02-B]" [csi_r6_d_unpinned_successor_stage_unstaged]="[RC16FC-05-D]"
   [csi_r7_j_lost_target_never_empty_to_container]="[RC16FC-05-J]" [csi_r7_j_replaced_target_never_handed]="[RC16FC-05-J]"
-  [csi_r7_j_repair_lost_target_republished]="[RC16FC-05-J-repair]"
-  [csi_p1b_pod_released_volumesinuse_until_unstage]="[P1-1b]" [csi_p1b_shared_volume_unstaged_after_last_user]="[P1-1b]")
+  [csi_r7_j_repair_lost_target_republished]="[RC16FC-05-J-repair][RC16FC-05-I-restart]"
+  [csi_p1b_pod_released_volumesinuse_until_unstage]="[P1-1b]" [csi_p1b_shared_volume_unstaged_after_last_user]="[P1-1b][RC16FC-05-D-pin]"
+  [csi_r4_pod_deleted_while_down_single_unstage]="[RC16FC-05-D-sync]" [csi_r5_crash_after_unpublish_before_unstage]="[RC16FC-05-D-unstage]")
 case_line() { local t=""; [ "$2" = INFO ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 die() { log "SETUP FAILED: $*"
@@ -1469,6 +1470,8 @@ kc delete pod jr-1 --wait=false >/dev/null 2>&1 || true
 case_line csi_r7_l_loss_stage_secret_absent_info INFO "NOT_COVERED [RC16FC-05-L-loss]: needs the journaled stage lost while the driver keeps its staged record and a stage hold + FAILED_PRECONDITION on A before B is added; not stageable with the unmodified driver (the r6 proxy answers per call, not per staging state)"
 case_line csi_r7_d_journal_absent_info INFO "NOT_COVERED [RC16FC-05-D-journal]: needs B's stage preflight held between removing the global vol_data.json and A's removal + restart; no external hold point"
 case_line csi_r7_d_record_reconcile_info INFO "NOT_COVERED [RC16FC-05-D-record]/[RC16FC-05-D-reconcile]: need a paused owner write (journal trace sink) / a seeded ownerless TearingDown journal with a held preflight; deterministic tests only"
+case_line csi_r9_d_adopt_info INFO "NOT_COVERED [RC16FC-05-D-adopt]: needs a mounted stage whose global journal is gone while a pod journal survives, adopted across a restart; no external hold point with the unmodified driver (unit/server suite)"
+case_line csi_r9_l_preflight_info INFO "NOT_COVERED [RC16FC-05-L-preflight] (coordinator r9: INFO): needs the stage lost during the API preflight of a new publish; no external hold point"
 
 log "[16] r9 P1-1b controls: pod released after its own unpublish, volumesInUse keeps the stage until NodeUnstage; shared volume unstaged after the last user (kind reference in csi-j-kind.sh)"
 p1b_drvlog() { drv_raw; }; p1b_out() { case_line "$@"; }; P1B_NODE=$NODE; P1B_SC=rk-hp; P1B_BUSY=$BUSY

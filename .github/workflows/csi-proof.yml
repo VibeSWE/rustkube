@@ -7,7 +7,7 @@
 name: csi-proof
 on:
   push:
-    branches: ["t3/csi-proof-gha", "t3/csi-proof-gha-r3", "t3/csi-proof-gha-r4", "t3/csi-proof-gha-r5", "t3/csi-proof-gha-r6", "t3/csi-proof-gha-r6p", "t3/csi-proof-gha-r7"]
+    branches: ["t3/csi-proof-gha", "t3/csi-proof-gha-r3", "t3/csi-proof-gha-r4", "t3/csi-proof-gha-r5", "t3/csi-proof-gha-r6", "t3/csi-proof-gha-r6p", "t3/csi-proof-gha-r7", "t3/csi-proof-gha-r9"]
 permissions:
   contents: read
 concurrency:
@@ -233,7 +233,7 @@ jobs:
               d = {}
               for p in ps.split(","):
                   try:
-                      for l in open(p):
+                      for l in open(p, encoding="utf-8", errors="replace"):
                           f = l.split(None, 4)
                           if len(f) >= 3 and f[0] == "CASE":
                               d[f[1]] = f[2]
