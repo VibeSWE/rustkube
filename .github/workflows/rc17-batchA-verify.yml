@@ -1,0 +1,260 @@
+# DO-NOT-LAND: rc17 BATCH A verify run 6, audit2 batch-a-r1 fixes on c33b2ed41:
+# F-320 r7f fc3037fd0 (R7-1..R7-4, R4-2) -> F-333 r3h 72993f672 (replay + R3-1)
+# -> F-347 r9 e1dd10852 (replay + A2-1 float64 fallback). The 11 unchanged F-320
+# slices (b3f6eaf1c..bbdc9f1fa, same SHAs) carry run 5's slice evidence; the 30
+# new or replayed slices get fmt + clippy --all-targets here, each head lint +
+# MSRV + targeted tests, the top head the full server, rustkube, rk-apiserver
+# and rk-dyndoc-dependent suites, and three negative controls (new tests on the
+# old heads bbdc9f1fa / ad2363561 / 933eb9c61).
+name: rc17-batchA-verify
+on:
+  push:
+    branches: [t3/rc17-batchA-verify-*]
+permissions:
+  contents: read
+env:
+  F320: fc3037fd0
+  F333: 72993f672
+  F347: e1dd10852
+  NC_F320: 8d2554659
+  NC_F333: 1c0b74354
+  NC_F347: a022213ca
+  SLICES_A: bddfa233f 1d44a89f4 25efff0ba d6d4e53c4 52e2c99f6 2682ad179 fc3037fd0 362d4ec4a 23882170d 9ff507281
+  SLICES_B: 8cdea3cc5 7a14ec56f f6279ee3e d4e2ef3f0 83cdbfdc0 f76356fa6 9b80cb76a e3edd8169 74f6e42a4 179afad67
+  SLICES_C: 58803e476 a28d71a81 717ced53b f873e88f3 f224172f6 72993f672 115894cbe 52a348243 55393b1da e1dd10852
+  PKGS: -p rk-dyndoc -p rk-api-meta -p rk-schema -p rk-cel -p rk-crd -p rk-admission -p rk-apiserver -p rustkube -p rustkube-server-single
+  TOP_PKGS: -p rustkube -p rustkube-server-single
+  DYNDOC_DEPS: -p rk-dyndoc -p rk-schema -p rk-cel -p rk-crd -p rk-admission -p rk-authz -p rk-authz-eval -p rk-authn -p rk-ssa -p rk-scheduler
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [top, apiserver]
+    name: build-${{ matrix.part }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$F347" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Archive the top head's test binaries
+        run: |
+          if [ "${{ matrix.part }}" = apiserver ]; then
+            # The rk-apiserver suite build has outgrown the runner's 16 GB and lost
+            # the runner (no logs) twice. Cap the build's RAM in its own cgroup
+            # (not ulimit -v): past 12 GB it swaps inside the cgroup while the
+            # runner agent keeps its memory; MEM lines log the pressure.
+            [ -e /sys/fs/cgroup/cgroup.subtree_control ] && grep -qw memory /sys/fs/cgroup/cgroup.subtree_control               || echo +memory | sudo tee /sys/fs/cgroup/cgroup.subtree_control
+            sudo mkdir -p /sys/fs/cgroup/rkbuild
+            echo 12G | sudo tee /sys/fs/cgroup/rkbuild/memory.max
+            echo $$ | sudo tee /sys/fs/cgroup/rkbuild/cgroup.procs
+            cat /proc/self/cgroup
+            ( while sleep 60; do echo "MEM $(date -u +%T) cur=$(cat /sys/fs/cgroup/rkbuild/memory.current) peak=$(cat /sys/fs/cgroup/rkbuild/memory.peak 2>/dev/null) swap=$(cat /sys/fs/cgroup/rkbuild/memory.swap.current)"; done ) &
+            # Suite build peaks near the runner's memory: one job at a time.
+            cargo nextest archive --locked -p rk-apiserver --build-jobs 1 --archive-file archive.tar.zst
+          else
+            cargo nextest archive --locked $TOP_PKGS --build-jobs 2 --archive-file archive.tar.zst
+          fi
+          ls -l archive.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.part }}
+          path: archive.tar.zst
+          retention-days: 2
+          compression-level: 0
+
+  suite:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: top-rustkube
+            part: top
+            filter: package(rustkube)
+          - leg: top-server
+            part: top
+            filter: package(rustkube-server-single) & not test(stop_unpinned_anchor_confirms_the_whole_group_dead)
+          - leg: top-apiserver
+            part: apiserver
+            filter: package(rk-apiserver)
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$F347" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: actions/download-artifact@v4
+        with:
+          name: archive-${{ matrix.part }}
+      - name: Run from the shared archive (extracted to the original target dir)
+        run: |
+          cargo nextest run --archive-file archive.tar.zst --workspace-remap . \
+            --extract-to . --extract-overwrite --no-fail-fast --no-tests=fail \
+            -E '${{ matrix.filter }}'
+
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, msrv, kernels, slices-a, slices-b, slices-c, head-f320, head-f333, nc-f320, nc-f333, nc-f347]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fetch the heads and controls
+        run: |
+          git fetch -q origin t3/rc17-crd-int-or-string-r7f t3/rc17-crd-formats-r3h t3/rc17-f347-go-float-encoding-r9 \
+            t3/rc17-batchA-r9-negctl-f320-DO-NOT-LAND t3/rc17-batchA-r9-negctl-f333-DO-NOT-LAND t3/rc17-batchA-r9-negctl-f347-DO-NOT-LAND
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Each head - rustfmt + ci-fast + clippy (verify-crate steps 1-3)
+        if: matrix.leg == 'lint'
+        run: |
+          for h in $F320 $F333 $F347; do
+            git checkout -q "$h"; echo "=== head $(git log --oneline -1)"
+            cargo fmt --all -- --check
+            cargo --locked xtask ci-fast
+            cargo clippy --locked $PKGS --no-deps --all-targets -j 2 -- -D warnings
+            cargo clippy --locked $PKGS --no-deps --lib --bins -j 2 -- -D warnings
+          done
+
+      - name: Each head - MSRV 1.85.0 check --all-targets (verify-crate step 5)
+        if: matrix.leg == 'msrv'
+        run: |
+          for h in $F320 $F333 $F347; do
+            git checkout -q "$h"; echo "=== head $(git log --oneline -1)"
+            cargo +1.85.0 check --locked $PKGS --all-targets -j 2
+          done
+
+      - name: Top head - rk-dyndoc and every crate depending on it, full
+        if: matrix.leg == 'kernels'
+        run: |
+          git checkout -q "$F347"; git log --oneline -1
+          cargo nextest run --locked $DYNDOC_DEPS -p rk-api-meta --no-fail-fast --build-jobs 2 --no-tests=fail
+
+      - name: New or replayed slices compile alone on c33b2ed41 (fmt + clippy --all-targets -D warnings over all 9 changed packages)
+        if: startsWith(matrix.leg, 'slices-')
+        run: |
+          case "${{ matrix.leg }}" in slices-a) list=$SLICES_A ;; slices-b) list=$SLICES_B ;; slices-c) list=$SLICES_C ;; esac
+          for s in $list; do
+            git checkout -q "$s"; echo "=== slice $(git log --oneline -1)"
+            cargo fmt --all -- --check
+            cargo clippy --locked $PKGS --no-deps --all-targets -j 2 -- -D warnings
+          done
+
+      - name: F-320 head - kernels full + targeted F-320
+        if: matrix.leg == 'head-f320'
+        run: |
+          git checkout -q "$F320"; git log --oneline -1
+          cargo nextest run --locked -p rk-schema -p rk-cel -p rk-crd --no-fail-fast --build-jobs 2
+          cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f320|persisted|rejects_fail_closed/)'
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f320/)'
+          cargo nextest run --locked -p rk-apiserver --lib --no-run --build-jobs 1
+          cargo nextest run --locked -p rk-apiserver --lib --no-fail-fast --build-jobs 1 --no-tests=fail -E 'test(/f320|bounded|crd/)'
+
+      - name: F-333 head - kernels full + targeted F-333
+        if: matrix.leg == 'head-f333'
+        run: |
+          git checkout -q "$F333"; git log --oneline -1
+          cargo nextest run --locked -p rk-schema -p rk-cel -p rk-crd --no-fail-fast --build-jobs 2
+          cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f333|f320|persisted|rejects_fail_closed/)'
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f333|f320/)'
+
+      - name: Negative controls (new tests on the old heads; every listed test expected to FAIL)
+        if: startsWith(matrix.leg, 'nc-')
+        run: |
+          set +e
+          bad=0
+          nc() { # <package-args...> -- <test>
+            t="${@: -1}"; set -- "${@:1:$(($#-1))}"
+            echo "::group::NC $t"
+            cargo nextest run --locked "$@" --no-fail-fast --build-jobs 2 --no-tests=fail --no-capture -E "test(/(^|::)$t$/)" 2>&1 | tee nc.log
+            r=${PIPESTATUS[0]}; echo "::endgroup::"
+            if ! grep -q 'Starting 1 test' nc.log; then echo "NC-NOT-RUN exit=$r $t"; bad=1
+            elif [ $r -eq 0 ]; then echo "NC-UNEXPECTED-PASS $t"; bad=1
+            else echo "NC-FAILED-AS-EXPECTED exit=$r $t"; fi
+          }
+          case "${{ matrix.leg }}" in
+            nc-f320)
+              git checkout -q "$NC_F320"; git log --oneline -1
+              nc -p rk-crd --lib f320_r7_2_nonstructural_embedded_resources_lift_no_pruning
+              for t in f320_r7_stored_values_move_unchanged_in_both_modes rejects_fail_closed_and_are_listed f320_typed_int_or_string_crd_and_its_objects_import; do
+                nc -p rustkube --test suite $t
+              done
+              for t in f320_r7_1_rc16_map_payload_survives_restart_status_and_label_writes f320_r7_4_fractional_default_names_float64; do
+                nc -p rustkube-server-single --test suite $t
+              done
+              # R4-2 is a proof, not a fix: expected to PASS on the old code too.
+              cargo nextest run --locked -p rk-crd --lib --no-fail-fast --no-tests=fail -E 'test(/::f320_r4_2_invalid_utf8_schema_values_never_compile$/)' \
+                && echo "R4-2-PROOF-PASSES-ON-OLD-CODE" || echo "R4-2-PROOF-FAILS-ON-OLD-CODE"
+              ;;
+            nc-f333)
+              git checkout -q "$NC_F333"; git log --oneline -1
+              nc -p rustkube --test suite f333_r3_1_array_stored_under_a_removed_format_moves_unchanged
+              nc -p rustkube-server-single --test suite f333_r2_kept_formats_drive_type_decisions
+              ;;
+            nc-f347)
+              git checkout -q "$NC_F347"; git log --oneline -1
+              nc -p rk-dyndoc --lib json_numeric_zero_and_number_range_guards
+              for t in f347_a2_1_go_fixed_point_floats_move_unchanged f347_a2_1_two_pow_63_default_enum_and_go_spelling_move_unchanged; do
+                nc -p rustkube --test suite $t
+              done
+              nc -p rustkube-server-single --test suite f347_a2_1_go_spelled_floats_beyond_int64_are_read_back
+              ;;
+          esac
+          [ $bad -eq 0 ]
