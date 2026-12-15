@@ -182,7 +182,14 @@ fn checks_with_probe(
         no_start: false,
         server: None,
     };
-    checks(mode, &units, roles, &read, probe, &inputs)
+    checks(
+        mode,
+        &units,
+        discovered(roles, probe),
+        &read,
+        probe,
+        &inputs,
+    )
 }
 
 /// F-324 R8-9 proof hint: a server install beside a running legacy worker

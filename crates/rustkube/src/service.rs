@@ -951,7 +951,7 @@ fn checks(
     };
     let restart_other = check_host(mode, units, &host, inputs).map_err(Stop::Refused)?;
     let rt_expected = host.rt_want.map_err(Stop::Refused)?;
-    let peers = peer_units(mode, &roles, probe).map_err(Stop::Refused)?;
+    let peers = peer_units(mode, &roles).map_err(Stop::Refused)?;
     let rt = rt_plan(mode, units, &roles, &rt_obs, probe, &peers).map_err(Stop::Refused)?;
     let files = match mode {
         Mode::Server => None,
@@ -1095,12 +1095,14 @@ fn server_kubeconfig(cmd: &rustkube_server_single::cli::Command) -> PathBuf {
 /// from another generator) is refused with the upgrade sequence. Empty: a
 /// single-role host, or the units are current.
 ///
+/// F-324 R9-9: each unit file is the text discovery read through the
+/// checked reader ([`hostroles::Roles::fragments`]), never read again.
+///
 /// # Errors
-/// An unrecognized or unreadable unit of the other role.
+/// An unrecognized or unread unit of the other role.
 fn peer_units(
     mode: &Mode,
     roles: &hostroles::Roles,
-    probe: &dyn colocation::Probe,
 ) -> Result<Vec<(&'static str, String)>, String> {
     let (expected, fix) = match mode {
         Mode::Agent(_) => {
@@ -1151,9 +1153,10 @@ fn peer_units(
         if roles.unit(name).and_then(|u| u.fragment.as_deref()) != Some(file.as_path()) {
             return Err(refuse("is not the unit file systemd loads for it"));
         }
-        let text = probe
-            .read(&file)
-            .map_err(|e| refuse(&format!("cannot be read ({e})")))?;
+        let text = roles
+            .fragments
+            .get(name)
+            .ok_or_else(|| refuse("was not read when this install discovered the roles"))?;
         let exec = text.replacen("\nType=simple\n", "\nType=exec\n", 1);
         let current = this_release_header(&exec);
         if !expected.iter().any(|(n, t)| *n == name && *t == current) {
@@ -1162,7 +1165,7 @@ fn peer_units(
                  from another release)",
             ));
         }
-        if exec != text {
+        if exec != *text {
             out.push((name, exec));
         }
     }
@@ -4414,7 +4417,26 @@ mod tests {
             no_start: false,
             server: None,
         };
-        checks(mode, &units, roles, &read, probe, &inputs)
+        checks(
+            mode,
+            &units,
+            discovered(roles, probe),
+            &read,
+            probe,
+            &inputs,
+        )
+    }
+
+    /// `roles` as [`hostroles::discover`] returns them: each present
+    /// unit's unit file read with `probe` (F-324 R9-9: [`peer_units`]
+    /// reuses that text).
+    fn discovered(mut roles: hostroles::Roles, probe: &dyn colocation::Probe) -> hostroles::Roles {
+        for u in roles.units.iter().filter(|u| u.present()) {
+            if let Some(t) = u.fragment.as_deref().and_then(|f| probe.read(f).ok()) {
+                roles.fragments.insert(u.name.clone(), t);
+            }
+        }
+        roles
     }
 
     fn refusal(r: Result<Plan, Stop>) -> String {
@@ -4637,7 +4659,7 @@ mod tests {
         let etc = Path::new(DEFAULT_UNIT_DIR);
         for mode in [&agent_mode, &Mode::Server] {
             assert_eq!(
-                peer_units(mode, &roles, &TestProbe::default()),
+                peer_units(mode, &discovered(roles.clone(), &TestProbe::default())),
                 Ok(Vec::new())
             );
         }
@@ -4646,7 +4668,7 @@ mod tests {
             probe.files.insert(etc.join(n), legacy(t));
         }
         for (mode, peers) in [(&agent_mode, &server_units), (&Mode::Server, &agent_units)] {
-            let got = peer_units(mode, &roles, &probe).unwrap();
+            let got = peer_units(mode, &discovered(roles.clone(), &probe)).unwrap();
             let names: Vec<&str> = got.iter().map(|(n, _)| *n).collect();
             let want: Vec<&str> = peers.iter().map(|(n, _)| *n).collect();
             assert_eq!(names, want);
@@ -4691,7 +4713,7 @@ mod tests {
             let f = etc.join(unit);
             let t = edited.files[&f].replace("[Service]\n", "[Service]\nNice=5\n");
             edited.files.insert(f, t);
-            let e = peer_units(mode, &roles, &edited).unwrap_err();
+            let e = peer_units(mode, &discovered(roles.clone(), &edited)).unwrap_err();
             assert!(
                 e.contains(unit)
                     && e.contains("is not a unit file")
