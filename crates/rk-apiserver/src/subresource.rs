@@ -574,7 +574,8 @@ impl<S: KvStore> ApiPipeline<S> {
         let mut out = scale.clone();
         if self.static_admits() {
             let mut ao = AdmissionObject::scale(out);
-            self.admit_mutate_raw(K::DEF, &a, &mut ao, Some(&old_ao), w)
+            let _ = self
+                .admit_mutate_raw(K::DEF, &a, &mut ao, Some(&old_ao), w)
                 .await?;
             out = scale_of_admission(&ao)?;
         }

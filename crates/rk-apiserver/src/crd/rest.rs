@@ -1053,6 +1053,7 @@ where
         query_err: Option<WireError>,
         req: &RestRequest<'_>,
         c: CrRef,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
         let sub_ok = match info.subresource {
             "" => true,
@@ -1075,29 +1076,31 @@ where
         }
         let verb = info.verb;
         let ns = if c.crd.namespaced { info.namespace } else { "" };
-        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
-        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
-            info.path,
-            verb.as_str(),
-            no_frag.split_once('?').map(|(_, q)| q),
-        );
-        check(
-            &*self.authz,
-            &AuthzAttributes {
-                identity: req.identity,
-                verb: verb.as_str(),
-                resource_request: true,
-                api_group: &c.crd.group,
-                api_version: info.api_version,
-                resource: &c.crd.names.plural,
-                subresource: info.subresource,
-                namespace: ns,
-                name: &info.name,
-                path: info.path,
-                field_selector: &field_selector,
-                label_selector: &label_selector,
-            },
-        )?;
+        if !pre_authorized {
+            let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+            let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+                info.path,
+                verb.as_str(),
+                no_frag.split_once('?').map(|(_, q)| q),
+            );
+            check(
+                &*self.authz,
+                &AuthzAttributes {
+                    identity: req.identity,
+                    verb: verb.as_str(),
+                    resource_request: true,
+                    api_group: &c.crd.group,
+                    api_version: info.api_version,
+                    resource: &c.crd.names.plural,
+                    subresource: info.subresource,
+                    namespace: ns,
+                    name: &info.name,
+                    path: info.path,
+                    field_selector: &field_selector,
+                    label_selector: &label_selector,
+                },
+            )?;
+        }
         let verb_sub_ok = matches!(
             (verb, info.subresource),
             (
@@ -1518,7 +1521,8 @@ where
                 Some((o, m)) => Some(custom_admission(r, o, m)?),
                 None => None,
             };
-            self.admit_mutate_gvr(gvr(r), a, &mut ao, old_ao.as_ref(), &w.opts(id))
+            let _ = self
+                .admit_mutate_gvr(gvr(r), a, &mut ao, old_ao.as_ref(), &w.opts(id))
                 .await?;
             if ao != before {
                 let (o, m) = from_custom_admission(r, &ao)?;
@@ -1608,9 +1612,10 @@ where
         if self.static_admits() {
             let old = custom_admission(r, obj, meta)?;
             let mut cur = old.clone();
-            self.admit_mutate_gvr(gvr(r), &a, &mut cur, Some(&old), &opts)
+            let snap = self
+                .admit_mutate_gvr(gvr(r), &a, &mut cur, Some(&old), &opts)
                 .await?;
-            self.admit_validate_gvr(gvr(r), &a, &old, Some(&old), &opts)
+            self.admit_validate_gvr_with_snap(gvr(r), &a, &old, Some(&old), &opts, snap)
                 .await?;
         }
         if self.hooks.active() {
@@ -1660,7 +1665,8 @@ where
         let mut scale = new.clone();
         if self.static_admits() {
             let mut ao = AdmissionObject::scale(scale);
-            self.admit_mutate_gvr(gvr(r), &a, &mut ao, Some(&old_ao), &opts)
+            let _ = self
+                .admit_mutate_gvr(gvr(r), &a, &mut ao, Some(&old_ao), &opts)
                 .await?;
             scale = crate::subresource::scale_of_admission(&ao)?;
         }

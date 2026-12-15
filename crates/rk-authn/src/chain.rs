@@ -451,6 +451,24 @@ impl AuthenticatorChain {
         self.allow_anonymous
     }
 
+    /// Returns `true` if a ServiceAccount JWT authenticator is configured.
+    #[inline]
+    #[must_use]
+    pub fn has_service_account(&self) -> bool {
+        self.service_account.is_some()
+    }
+
+    /// Returns the ServiceAccount signing key ring's retirement generation, or
+    /// `0` when no ServiceAccount authenticator is configured.
+    #[inline]
+    #[must_use]
+    pub fn sa_key_retirement_generation(&self) -> u64 {
+        self.service_account.as_deref().map_or(
+            0,
+            ServiceAccountTokenAuthenticator::key_retirement_generation,
+        )
+    }
+
     /// Authenticates `req` against the configured chain.
     pub fn authenticate(
         &self,

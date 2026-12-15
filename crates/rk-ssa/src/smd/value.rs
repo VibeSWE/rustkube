@@ -11,7 +11,7 @@
 use core::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use rk_dyndoc::{DynDoc, ParseLimits, ValueKind, ValueRef};
+use rk_dyndoc::{DynDoc, KeepAllGuide, ParseLimits, ParseScratch, ValueKind, ValueRef};
 
 /// One unstructured value.
 #[derive(Clone, Debug, Default)]
@@ -223,13 +223,24 @@ impl Value {
         Ok(Self::from_dyn(doc.root_ref()))
     }
 
+    /// Parses JSON reusing caller-provided `scratch` across calls.
+    pub fn from_json_with_scratch(
+        bytes: &[u8],
+        limits: ParseLimits,
+        scratch: &mut ParseScratch,
+    ) -> Result<Self, rk_dyndoc::Error> {
+        let mut guide = KeepAllGuide;
+        let doc = DynDoc::parse_with_scratch(bytes, limits, scratch, &mut guide)?;
+        Ok(Self::from_dyn(doc.root_ref()))
+    }
+
     /// Appends the compact JSON encoding (map keys sorted, Go escaping).
     pub fn write_json(&self, out: &mut Vec<u8>) {
         match self {
             Self::Null => out.extend_from_slice(b"null"),
             Self::Bool(true) => out.extend_from_slice(b"true"),
             Self::Bool(false) => out.extend_from_slice(b"false"),
-            Self::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
+            Self::Int(i) => write_i64(*i, out),
             Self::Float(f) => rk_api_meta::write_json_float(*f, out),
             Self::Str(s) => rk_api_meta::write_json_string(s, out),
             Self::List(l) => {
@@ -290,6 +301,29 @@ impl Value {
                 format!("{{{}}}", parts.join(", "))
             }
         }
+    }
+}
+
+fn write_i64(n: i64, out: &mut Vec<u8>) {
+    let neg = n < 0;
+    let mut v = n.unsigned_abs();
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        if let Some(slot) = buf.get_mut(i) {
+            *slot = b'0' + u8::try_from(v % 10).unwrap_or(0);
+        }
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if neg {
+        out.push(b'-');
+    }
+    if let Some(digits) = buf.get(i..) {
+        out.extend_from_slice(digits);
     }
 }
 

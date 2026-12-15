@@ -23,8 +23,8 @@ use rk_api_meta::schema::Message;
 use crate::error::{WireError, WireErrorKind, err, err_limit, err_value};
 use crate::json::{encode_json, scan_string, skip_value, skip_ws};
 use crate::protobuf::{
-    MAGIC, WT_LEN, WireVal, begin_nested, encode_protobuf, end_nested, next_field, parse_unknown,
-    put_bytes, put_key,
+    MAGIC, WT_LEN, WireVal, encode_protobuf, encode_protobuf_len, next_field, parse_unknown,
+    put_bytes, put_key, put_varint, varint_len,
 };
 
 /// Default maximum frame size accepted by the decoders (16 MiB).
@@ -127,60 +127,69 @@ pub fn write_json_event<M: Message>(
     Ok(())
 }
 
-/// Reserves the 4-byte frame header; returns the body start.
-fn begin_frame(out: &mut Vec<u8>) -> usize {
-    out.extend_from_slice(&[0; 4]);
-    out.len()
-}
-
-/// Back-patches the big-endian frame length.
-fn end_frame(out: &mut [u8], start: usize) -> Result<(), WireError> {
-    let n = out.len().saturating_sub(start);
-    let Ok(n32) = u32::try_from(n) else {
-        return Err(err_limit(
-            WireErrorKind::TooLarge,
-            "watch frame too large",
-            usize::MAX,
-            n,
-        ));
-    };
-    if let Some(h) = out.get_mut(start.saturating_sub(4)..start) {
-        h.copy_from_slice(&n32.to_be_bytes());
-    }
-    Ok(())
-}
-
-/// Appends one protobuf watch frame for an already-encoded `k8s\0` object.
+/// Appends one protobuf watch frame for an already-encoded `k8s\0` object
+/// without any intermediate `copy_within` shifts.
 pub fn write_proto_event_raw(
     event: EventType,
     envelope: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
-    let start = begin_frame(out);
-    put_bytes(out, 1, event.as_str().as_bytes());
+    let ev_bytes = event.as_str().as_bytes();
+    let ev_len_u64 = u64::try_from(ev_bytes.len()).unwrap_or(u64::MAX);
+    let env_len_u64 = u64::try_from(envelope.len()).unwrap_or(u64::MAX);
+    let raw_ext_len = 1 + varint_len(env_len_u64) + envelope.len();
+    let raw_ext_len_u64 = u64::try_from(raw_ext_len).unwrap_or(u64::MAX);
+    let frame_len = (1 + varint_len(ev_len_u64) + ev_bytes.len())
+        + (1 + varint_len(raw_ext_len_u64) + raw_ext_len);
+    let Ok(n32) = u32::try_from(frame_len) else {
+        return Err(err_limit(
+            WireErrorKind::TooLarge,
+            "watch frame too large",
+            usize::MAX,
+            frame_len,
+        ));
+    };
+    out.reserve(4 + frame_len);
+    out.extend_from_slice(&n32.to_be_bytes());
+    put_bytes(out, 1, ev_bytes);
     put_key(out, 2, WT_LEN);
-    let raw_ext = begin_nested(out);
+    put_varint(out, raw_ext_len_u64);
     put_bytes(out, 1, envelope);
-    end_nested(out, raw_ext);
-    end_frame(out, start)
+    Ok(())
 }
 
-/// Appends one protobuf watch frame (length + `WatchEvent`) for `obj`.
+/// Appends one protobuf watch frame (length + `WatchEvent`) for `obj` without
+/// any intermediate `copy_within` shifts.
 pub fn write_proto_event<M: Message>(
     event: EventType,
     obj: &M,
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
-    let start = begin_frame(out);
-    put_bytes(out, 1, event.as_str().as_bytes());
+    let env_len = encode_protobuf_len(obj)?;
+    let ev_bytes = event.as_str().as_bytes();
+    let ev_len_u64 = u64::try_from(ev_bytes.len()).unwrap_or(u64::MAX);
+    let env_len_u64 = u64::try_from(env_len).unwrap_or(u64::MAX);
+    let raw_ext_len = 1 + varint_len(env_len_u64) + env_len;
+    let raw_ext_len_u64 = u64::try_from(raw_ext_len).unwrap_or(u64::MAX);
+    let frame_len = (1 + varint_len(ev_len_u64) + ev_bytes.len())
+        + (1 + varint_len(raw_ext_len_u64) + raw_ext_len);
+    let Ok(n32) = u32::try_from(frame_len) else {
+        return Err(err_limit(
+            WireErrorKind::TooLarge,
+            "watch frame too large",
+            usize::MAX,
+            frame_len,
+        ));
+    };
+    out.reserve(4 + frame_len);
+    out.extend_from_slice(&n32.to_be_bytes());
+    put_bytes(out, 1, ev_bytes);
     put_key(out, 2, WT_LEN);
-    let raw_ext = begin_nested(out);
+    put_varint(out, raw_ext_len_u64);
     put_key(out, 1, WT_LEN);
-    let raw = begin_nested(out);
+    put_varint(out, env_len_u64);
     encode_protobuf(obj, out)?;
-    end_nested(out, raw);
-    end_nested(out, raw_ext);
-    end_frame(out, start)
+    Ok(())
 }
 
 // ===========================================================================
@@ -524,6 +533,12 @@ impl JsonWatchDecoder {
         }
     }
 
+    /// True when no buffered bytes are waiting in the decoder.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fb.pending().is_empty() && !self.st.in_frame
+    }
+
     /// Consumes the complete event `pending[..len]` and parses it.
     fn take(&mut self, len: usize) -> Result<WatchFrame<'_>, WireError> {
         let begin = self.fb.start;
@@ -650,6 +665,77 @@ impl ProtoWatchDecoder {
             Err(frame_err("stream ended inside a frame"))
         }
     }
+
+    /// True when no buffered bytes are waiting in the decoder.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fb.pending().is_empty()
+    }
+}
+
+/// Parses one complete length-delimited protobuf watch frame directly from
+/// `buf` without copying, returning `(frame, bytes_consumed)`. Returns
+/// `Ok(None)` when `buf` holds fewer bytes than the full frame.
+pub fn parse_proto_frame_slice(
+    buf: &[u8],
+    max_frame: usize,
+) -> Result<Option<(WatchFrame<'_>, usize)>, WireError> {
+    let Some(&[a, b, c, d]) = buf.get(..4) else {
+        return Ok(None);
+    };
+    let n = usize::try_from(u32::from_be_bytes([a, b, c, d])).unwrap_or(usize::MAX);
+    if n > max_frame {
+        return Err(err_limit(
+            WireErrorKind::TooLarge,
+            "watch frame too large",
+            max_frame,
+            n,
+        ));
+    }
+    if buf.len() - 4 < n {
+        return Ok(None);
+    }
+    let frame = buf.get(4..4 + n).unwrap_or_default();
+    let parsed = parse_proto_event(frame)?;
+    Ok(Some((parsed, 4 + n)))
+}
+
+/// Parses one complete JSON watch frame directly from `buf` without copying,
+/// returning `(frame, bytes_consumed)` (including leading whitespace). Returns
+/// `Ok(None)` when `buf` holds only whitespace or an incomplete JSON object.
+pub fn parse_json_frame_slice(
+    buf: &[u8],
+    max_frame: usize,
+) -> Result<Option<(WatchFrame<'_>, usize)>, WireError> {
+    let Some(ws) = buf.iter().position(|&c| !is_json_ws(c)) else {
+        return Ok(None);
+    };
+    let rest = buf.get(ws..).unwrap_or_default();
+    if rest.first() != Some(&b'{') {
+        return Err(frame_err("event is not a JSON object"));
+    }
+    let cap = rest.len().min(max_frame.saturating_add(1));
+    let mut st = ScanState {
+        in_frame: true,
+        ..ScanState::default()
+    };
+    let slice = rest.get(..cap).unwrap_or_default();
+    let done = scan_event(slice, &mut st)?;
+    let size = done.unwrap_or(rest.len());
+    if size > max_frame {
+        return Err(err_limit(
+            WireErrorKind::TooLarge,
+            "watch frame too large",
+            max_frame,
+            size,
+        ));
+    }
+    let Some(len) = done else {
+        return Ok(None);
+    };
+    let frame = rest.get(..len).unwrap_or_default();
+    let parsed = parse_json_event(frame)?;
+    Ok(Some((parsed, ws + len)))
 }
 
 fn len_val(v: WireVal<'_>) -> Result<&[u8], WireError> {

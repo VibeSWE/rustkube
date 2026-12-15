@@ -343,7 +343,13 @@ fn uncertain_and_cancelled_service_writes_are_all_or_nothing() {
             assert_eq!(req(&a, Method::Post, SVCS, s).0, 201, "{fault:?}");
         }
         let (_, mut cur) = get(&a, &name);
-        cur["spec"]["ports"][0]["nodePort"] = json!(32000);
+        let mut new_port = 32000;
+        while new_port == cur["spec"]["ports"][0]["nodePort"].as_i64().unwrap_or(0)
+            || new_port == cur["spec"]["healthCheckNodePort"].as_i64().unwrap_or(0)
+        {
+            new_port += 1;
+        }
+        cur["spec"]["ports"][0]["nodePort"] = json!(new_port);
         store.inject(svc_prefix(), fault);
         if fault == Fault::Hang {
             poll_once_then_drop(&a, Method::Put, &path, &cur);

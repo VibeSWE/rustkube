@@ -220,6 +220,7 @@ where
         info: &RequestInfo<'_>,
         query_err: Option<rk_wire::WireError>,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
         let Some(api) = self.metrics_api.clone() else {
             return Err(ApiError::route_not_found());
@@ -236,29 +237,31 @@ where
         // even with `?watch=true`, and collection `list` / `watch` forwards
         // `fieldSelector` / `labelSelector` to the authorizer.
         let verb = info.verb;
-        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
-        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
-            info.path,
-            verb.as_str(),
-            no_frag.split_once('?').map(|(_, q)| q),
-        );
-        check(
-            &*self.authz,
-            &AuthzAttributes {
-                identity: req.identity,
-                verb: verb.as_str(),
-                resource_request: true,
-                api_group: GROUP,
-                api_version: info.api_version,
-                resource: info.resource,
-                subresource: "",
-                namespace: if namespaced { info.namespace } else { "" },
-                name: &info.name,
-                path: info.path,
-                field_selector: &field_selector,
-                label_selector: &label_selector,
-            },
-        )?;
+        if !pre_authorized {
+            let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+            let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+                info.path,
+                verb.as_str(),
+                no_frag.split_once('?').map(|(_, q)| q),
+            );
+            check(
+                &*self.authz,
+                &AuthzAttributes {
+                    identity: req.identity,
+                    verb: verb.as_str(),
+                    resource_request: true,
+                    api_group: GROUP,
+                    api_version: info.api_version,
+                    resource: info.resource,
+                    subresource: "",
+                    namespace: if namespaced { info.namespace } else { "" },
+                    name: &info.name,
+                    path: info.path,
+                    field_selector: &field_selector,
+                    label_selector: &label_selector,
+                },
+            )?;
+        }
         if verb == Verb::Get {
             if let Some(err) = ApiError::invalid_name_param(&info.name) {
                 return Err(err);
