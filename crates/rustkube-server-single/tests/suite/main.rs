@@ -284,6 +284,7 @@ mod runtime_pins;
 // StorageVersionMigrations (KEP-4192) over HTTPS; uses the helpers below.
 mod storage_version_migrations;
 mod store_recovery;
+mod terminating_readiness;
 mod verb_safety;
 mod watch_semantics;
 
