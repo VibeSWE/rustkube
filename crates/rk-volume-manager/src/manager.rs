@@ -1005,6 +1005,20 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
             if m.journal_pv.is_none() {
                 m.journal_pv = spec.as_csi().map(|c| c.pv_name.clone().unwrap_or_default());
                 m.journal_pv_uid = spec.as_csi().map(|c| c.pv_uid.clone().unwrap_or_default());
+            } else if v.foreign.is_none() && !v.stage_uid_conflict {
+                if let Some(c) = spec.as_csi().filter(|c| !c.ephemeral) {
+                    let spec_pv = c.pv_name.as_deref().unwrap_or("");
+                    let spec_uid = c.pv_uid.as_deref().unwrap_or("");
+                    if !spec_pv.is_empty()
+                        && !spec_uid.is_empty()
+                        && (v.global == GlobalMountState::NotStaged || v.stage_pv == spec_pv)
+                        && (v.stage_pv_uid.is_empty() || v.stage_pv_uid == spec_uid)
+                        && m.journal_pv.as_deref() == Some(spec_pv)
+                        && m.journal_pv_uid.as_deref().unwrap_or("").is_empty()
+                    {
+                        m.journal_pv_uid = Some(spec_uid.to_owned());
+                    }
+                }
             }
             m.spec_name.clone_from(&mount.spec_name);
             // A `requiresRepublish` republish keeps counting as mounted
@@ -1087,17 +1101,18 @@ fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>) {
                     v.stage_pv.clone_from(pv);
                 }
             }
-            if v.stage_pv_uid.is_empty()
-                && !v.stage_uid_conflict
+            if !v.stage_uid_conflict
                 && !v.stage_pv.is_empty()
                 && spec.pv_name.as_deref() == Some(v.stage_pv.as_str())
             {
                 if let Some(uid) = spec.pv_uid.as_ref().filter(|u| !u.is_empty()) {
-                    v.stage_pv_uid.clone_from(uid);
-                    v.stage_pv_uid_durable = true;
+                    if v.stage_pv_uid.is_empty() {
+                        v.stage_pv_uid.clone_from(uid);
+                        v.stage_pv_uid_durable = true;
+                    } else if v.stage_pv_uid == *uid {
+                        v.stage_pv_uid_durable = true;
+                    }
                 }
-            } else if !v.stage_pv_uid.is_empty() {
-                v.stage_pv_uid_durable = true;
             }
             if let Outcome::Staged(mounted, root) = outcome {
                 // A completed stage of another root than the rejected one.
@@ -1759,6 +1774,102 @@ enum Seen {
     Observed(Observed),
 }
 
+fn remember_desired_pod_uids(st: &mut State, pod: &PodUid, keys: &[UniqueVolumeName]) {
+    for key in keys {
+        let Some(dm) = st.dsw.volume(key).and_then(|d| d.pods.get(pod)) else {
+            continue;
+        };
+        let Some(spec) = dm.spec.as_csi().filter(|c| !c.ephemeral) else {
+            continue;
+        };
+        let spec_pv = spec.pv_name.as_deref().unwrap_or("");
+        let spec_uid = spec.pv_uid.as_deref().unwrap_or("");
+        if spec_pv.is_empty() || spec_uid.is_empty() {
+            continue;
+        }
+        let Some(v) = st.asw.volume_mut(key) else {
+            continue;
+        };
+        if v.foreign.is_some()
+            || v.stage_uid_conflict
+            || (v.global != GlobalMountState::NotStaged && v.stage_pv != spec_pv)
+        {
+            continue;
+        }
+        if !v.stage_pv_uid.is_empty() && v.stage_pv_uid != spec_uid {
+            continue;
+        }
+        let mut updated = false;
+        if let Some(m) = v.pods.get_mut(pod).filter(|m| m.dir_name == dm.dir_name) {
+            if m.journal_pv.as_deref() == Some(spec_pv)
+                && m.journal_pv_uid.as_deref().unwrap_or("").is_empty()
+            {
+                m.journal_pv_uid = Some(spec_uid.to_owned());
+                updated = true;
+            }
+        }
+        if updated {
+            reconcile_stage_uid_from_publications(v);
+        }
+    }
+}
+
+async fn conserve_held_legacy_pod_uid<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    key: &UniqueVolumeName,
+    op: &Op,
+) {
+    let Op::Publish { pod, mount, .. } = op else {
+        return;
+    };
+    let Some(spec) = mount.spec.as_csi().filter(|c| !c.ephemeral) else {
+        return;
+    };
+    let spec_pv = spec.pv_name.as_deref().unwrap_or("");
+    let spec_uid = spec.pv_uid.as_deref().unwrap_or("");
+    if spec_pv.is_empty() || spec_uid.is_empty() {
+        return;
+    }
+    let eligible = {
+        let st = shared.lock();
+        st.holds.is_empty()
+            && st.asw.volume(key).is_some_and(|v| {
+                v.foreign.is_none()
+                    && !v.stage_uid_conflict
+                    && (v.global == GlobalMountState::NotStaged || v.stage_pv == spec_pv)
+                    && (v.stage_pv_uid.is_empty() || v.stage_pv_uid == spec_uid)
+                    && v.pods.get(pod).is_some_and(|m| {
+                        m.dir_name == mount.dir_name && m.journal_pv.as_deref() == Some(spec_pv)
+                    })
+            })
+    };
+    if !eligible {
+        return;
+    }
+    let dir = shared
+        .paths
+        .pod_volume_dir(pod, VolumePlugin::Csi, &mount.dir_name);
+    let want = pending_journal(
+        &shared.config.node_name,
+        pod,
+        spec,
+        mount,
+        String::new(),
+        false,
+        false,
+    );
+    let s = Arc::clone(shared);
+    // Best-effort durable conservation while a pre-prepare hold blocks publish;
+    // foreign/unnamed/conflicting/unreadable records are left untouched.
+    drop(
+        blocking(move || {
+            VolData::check_and_promote_uid(&dir, &want, false, true, s.paths.root(), &s.durable)
+                .map(|_| ())
+        })
+        .await,
+    );
+}
+
 /// rc17 audit2 r7 R1: before any API preflight of a stage-dependent
 /// publish, a refresh or a stage verify, the stage (and then an existing
 /// target) is observed locally. A confirmed stage loss demotes the stage
@@ -1804,6 +1915,7 @@ async fn observe_first<B: VolumeBackend>(
                 return Before::Replan;
             }
             Seen::Observed(Observed::Unknown(why)) => {
+                conserve_held_legacy_pod_uid(shared, key, op).await;
                 hold_op(
                     shared,
                     key,
@@ -1825,6 +1937,7 @@ async fn observe_first<B: VolumeBackend>(
             Before::Replan
         }
         Seen::Observed(Observed::Unknown(why)) => {
+            conserve_held_legacy_pod_uid(shared, key, op).await;
             hold_op(
                 shared,
                 key,
@@ -2240,63 +2353,73 @@ async fn preflight<B: VolumeBackend>(
     );
     let reported = shared.lock().reported.contains(key);
     let refreshed = shared.backend.refresh_spec(request, spec).await;
-    let mut st = shared.lock();
-    let mut waiting_report = false;
-    let refreshed = refreshed.and_then(|fresh| {
-        let current = fresh.as_ref().unwrap_or(spec);
-        if first_use
-            && current.attachable == Some(true)
-            && (!reported || !st.reported.contains(key))
-        {
-            let v = st
-                .asw
-                .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
-            waiting_report = true;
-            v.attachable = Some(true);
-            return Err(rk_csi_node::Status::new(
-                rk_csi_node::Code::Unavailable,
-                not_reported(key).to_string(),
-            ));
-        }
-        Ok(fresh)
-    });
-    let refreshed = match refreshed {
-        Ok(r) => r,
-        Err(status) => {
-            let identity = csi_identity(spec);
-            let v = st.asw.entry(key, VolumePlugin::Csi, Some(identity));
-            v.failures = v.failures.saturating_add(1);
-            v.last_error = Some(Error::csi(name, status).to_string());
-            let still = match &turn {
-                Slot::Target(pod, dir) => st
-                    .dsw
-                    .volume(key)
-                    .and_then(|d| d.pods.get(pod))
-                    .is_some_and(|m| m.dir_name == *dir),
-                _ => true,
-            };
-            if still {
-                let (slot, unpublish) = charge(&op, &turn);
-                shared.record_slot(&mut st, key, &slot, unpublish, false);
-                if waiting_report {
-                    if let Some(b) = st.backoff.get_mut(&(key.clone(), slot)) {
-                        b.waiting_report = true;
+    let outcome = {
+        let mut st = shared.lock();
+        let mut waiting_report = false;
+        let refreshed = refreshed.and_then(|fresh| {
+            let current = fresh.as_ref().unwrap_or(spec);
+            if first_use
+                && current.attachable == Some(true)
+                && (!reported || !st.reported.contains(key))
+            {
+                let v = st
+                    .asw
+                    .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
+                waiting_report = true;
+                v.attachable = Some(true);
+                return Err(rk_csi_node::Status::new(
+                    rk_csi_node::Code::Unavailable,
+                    not_reported(key).to_string(),
+                ));
+            }
+            Ok(fresh)
+        });
+        match refreshed {
+            Err(status) => {
+                let identity = csi_identity(spec);
+                let v = st.asw.entry(key, VolumePlugin::Csi, Some(identity));
+                v.failures = v.failures.saturating_add(1);
+                v.last_error = Some(Error::csi(name, status).to_string());
+                let still = match &turn {
+                    Slot::Target(pod, dir) => st
+                        .dsw
+                        .volume(key)
+                        .and_then(|d| d.pods.get(pod))
+                        .is_some_and(|m| m.dir_name == *dir),
+                    _ => true,
+                };
+                if still {
+                    let (slot, unpublish) = charge(&op, &turn);
+                    shared.record_slot(&mut st, key, &slot, unpublish, false);
+                    if waiting_report {
+                        if let Some(b) = st.backoff.get_mut(&(key.clone(), slot)) {
+                            b.waiting_report = true;
+                        }
                     }
                 }
+                if ends_turn(&op) {
+                    st.cursor.insert(key.clone(), turn);
+                }
+                None
             }
-            if ends_turn(&op) {
-                st.cursor.insert(key.clone(), turn);
-            }
-            return Preflight::Replan;
+            Ok(r) => match plan(&st, key, Instant::now(), Some(&turn)) {
+                Plan::Run(again, _) if same_op(&op, &again) && !st.expanding.contains(key) => {
+                    let op = *again;
+                    begin(&mut st, key, &op);
+                    st.exclusive.insert(key.clone());
+                    Some(Preflight::Begun(Box::new(op), turn, r.map(Box::new)))
+                }
+                _ => Some(Preflight::Replan),
+            },
         }
     };
-    let op = match plan(&st, key, Instant::now(), Some(&turn)) {
-        Plan::Run(again, _) if same_op(&op, &again) && !st.expanding.contains(key) => *again,
-        _ => return Preflight::Replan,
-    };
-    begin(&mut st, key, &op);
-    st.exclusive.insert(key.clone());
-    Preflight::Begun(Box::new(op), turn, refreshed.map(Box::new))
+    match outcome {
+        Some(res) => res,
+        None => {
+            conserve_held_legacy_pod_uid(shared, key, &op).await;
+            Preflight::Replan
+        }
+    }
 }
 
 fn remove_empty_layout(dir: &Path, leaf: &str, rollback: bool) -> Result<()> {
@@ -3369,7 +3492,13 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
     for key in &touched {
         ensure_actor(shared, &mut st, key);
     }
+    let holds_cleared = !holds_before.is_empty() && st.holds.is_empty();
     let holds_changed = st.holds != holds_before || st.pending_orphans != pending_before;
+    if holds_cleared {
+        for actor in st.actors.values() {
+            actor.notify.notify_one();
+        }
+    }
     drop(st);
     if rescanned_any || !touched.is_empty() {
         shared.reconcile.send_modify(|n| *n = n.wrapping_add(1));
@@ -4757,10 +4886,10 @@ struct LastStageProbe<'a> {
 async fn resolve_last_stage_identity<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     probe: &LastStageProbe<'_>,
-) -> Option<(String, String)> {
+) -> Result<Option<(String, String)>> {
     let info = {
         let st = shared.lock();
-        let has_unreadable_hold = st.holds.values().any(|k| *k == HoldKind::Unreadable);
+        let has_holds = !st.holds.is_empty();
         st.asw
             .volume(probe.key)
             .filter(|v| {
@@ -4776,38 +4905,51 @@ async fn resolve_last_stage_identity<B: VolumeBackend>(
                     v.stage_pv.clone(),
                     v.stage_pv_uid.clone(),
                     v.stage_pv_uid_durable,
-                    v.stage_uid_conflict || has_unreadable_hold,
+                    v.stage_uid_conflict,
+                    has_holds,
                 )
             })
     };
-    let (stage_pv, stage_pv_uid, durable, conflict) = info?;
+    let Some((stage_pv, stage_pv_uid, durable, conflict, has_holds)) = info else {
+        return Ok(None);
+    };
     if conflict {
-        return Some((stage_pv, if durable { stage_pv_uid } else { String::new() }));
+        return Ok(Some((
+            stage_pv,
+            if durable { stage_pv_uid } else { String::new() },
+        )));
     }
-    if !stage_pv_uid.is_empty() {
-        return Some((stage_pv, stage_pv_uid));
+    if durable && !stage_pv_uid.is_empty() {
+        return Ok(Some((stage_pv, stage_pv_uid)));
     }
-    if stage_pv.is_empty() {
-        return Some((stage_pv, String::new()));
-    }
-    let mut candidate = if probe.journal_pv == Some(stage_pv.as_str()) {
+    let mut candidate = if !stage_pv_uid.is_empty() {
+        stage_pv_uid
+    } else if !stage_pv.is_empty() && probe.journal_pv == Some(stage_pv.as_str()) {
         probe.journal_pv_uid.unwrap_or_default().to_owned()
     } else {
         String::new()
     };
-    let at = probe.dir.to_path_buf();
-    if let Ok(Some(d)) = blocking(move || VolData::load(&at)).await {
-        if d.pv_name.is_empty() || d.pv_name != stage_pv {
-            return Some((stage_pv, String::new()));
-        }
-        if !d.pv_uid.is_empty() {
-            if !candidate.is_empty() && candidate != d.pv_uid {
-                return Some((stage_pv, String::new()));
+    if !stage_pv.is_empty() {
+        let at = probe.dir.to_path_buf();
+        if let Ok(Some(d)) = blocking(move || VolData::load(&at)).await {
+            if d.pv_name.is_empty() || d.pv_name != stage_pv {
+                return Ok(Some((stage_pv, String::new())));
             }
-            candidate = d.pv_uid;
+            if !d.pv_uid.is_empty() {
+                if !candidate.is_empty() && candidate != d.pv_uid {
+                    return Ok(Some((stage_pv, String::new())));
+                }
+                candidate = d.pv_uid;
+            }
         }
     }
-    Some((stage_pv, candidate))
+    if !candidate.is_empty() && has_holds {
+        return Err(record_held(
+            probe.dir,
+            "unresolved holds remain before promoting legacy stage PV UID",
+        ));
+    }
+    Ok(Some((stage_pv, candidate)))
 }
 
 async fn unpublish_csi<B: VolumeBackend>(
@@ -4842,10 +4984,10 @@ async fn unpublish_csi<B: VolumeBackend>(
             journal_pv_uid,
         },
     )
-    .await;
+    .await?;
     if let Some((pv, pv_uid)) = &last {
-        settle_record(shared, &key, csi, pv, pv_uid, false).await?;
-        if !pv_uid.is_empty() {
+        let settled = settle_record(shared, &key, csi, pv, pv_uid, false).await?;
+        if settled && !pv_uid.is_empty() {
             if let Some(v) = shared.lock().asw.volume_mut(&key) {
                 if !v.stage_uid_conflict
                     && !v.stage_pv.is_empty()
@@ -5146,6 +5288,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         st.released.remove(&pod.uid);
         desires_changed(&self.shared, &mut st, &touched);
         mark_remount_required(&mut st, &pod.uid, &touched);
+        remember_desired_pod_uids(&mut st, &pod.uid, &touched);
         // A kubelet sync makes the pod's held publish targets eligible at
         // once (still a retry: the shared retry budget paces it). A retry
         // that already holds a budget reservation keeps its reserved time:
@@ -5229,6 +5372,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         st.released.remove(&pod.uid);
         desires_changed(&self.shared, &mut st, &touched);
         mark_remount_required(&mut st, &pod.uid, &given);
+        remember_desired_pod_uids(&mut st, &pod.uid, &touched);
         for key in &touched {
             ensure_actor(&self.shared, &mut st, key);
         }
