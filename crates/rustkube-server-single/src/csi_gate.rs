@@ -2241,4 +2241,64 @@ mod tests {
         gate.register("three", &[("v", &volume("a", "uid-a", "h"))])
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn r16_06_pending_pv_uid_rejects_mismatch_without_unlocking_incomplete_publish() {
+        let gate = Gate::new(Some(Arc::new(SpoofingResolver)));
+        let pending_only = RecoveredVolume {
+            driver: "d".into(),
+            volume_handle: "h".into(),
+            pv_names: BTreeSet::from(["a".into()]),
+            pending_pv_uids: BTreeSet::from(["uid-a".into()]),
+            ..RecoveredVolume::default()
+        };
+        // Pending UID alone must NOT unlock incomplete-scan non-holder publish,
+        // and must still reject a changed UID and keep wanted handles for unstage.
+        gate.reserve(std::slice::from_ref(&pending_only), true)
+            .await;
+        assert!(
+            gate.register("two", &[("v", &volume("a", "uid-a", "h"))])
+                .is_err(),
+            "pending UID unlocked publish while ownership was ambiguous"
+        );
+        assert!(
+            gate.register("two", &[("v", &volume("a", "uid-b", "h"))])
+                .is_err(),
+            "pending UID admitted changed UID"
+        );
+        let recreated = BTreeSet::from([WantedHandle {
+            handle: "h".into(),
+            pv_name: "a".into(),
+            pv_uid: "uid-b".into(),
+        }]);
+        assert!(
+            !gate.filter_wanted_for_unstage(recreated).is_empty(),
+            "pending-only UID dropped wanted handle before UID was established"
+        );
+
+        // Once recovery is clean, pending UID still rejects uid-b and admits uid-a.
+        gate.reserve(&[pending_only], false).await;
+        assert!(
+            gate.register("two", &[("v", &volume("a", "uid-b", "h"))])
+                .is_err(),
+            "pending UID admitted changed UID after hold cleared"
+        );
+        let prev = gate
+            .register("two", &[("v", &volume("a", "uid-a", "h"))])
+            .unwrap();
+        gate.restore("two", prev);
+
+        // A rescanned conflicting pod UID turns the pending reservation into conflict.
+        let mut hidden_conflict = r14_volume("a", "hidden");
+        hidden_conflict.pv_uids.insert("uid-b".into());
+        gate.merge(&[hidden_conflict], false);
+        assert!(
+            gate.register("two", &[("v", &volume("a", "uid-a", "h"))])
+                .is_err()
+        );
+        assert!(
+            gate.register("two", &[("v", &volume("a", "uid-b", "h"))])
+                .is_err()
+        );
+    }
 }

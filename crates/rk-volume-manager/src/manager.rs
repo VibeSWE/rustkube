@@ -7186,4 +7186,152 @@ mod recovery_tests {
             "hold snapshot revived publication"
         );
     }
+
+    #[derive(Clone, Default)]
+    struct StubBackend;
+    impl VolumeBackend for StubBackend {
+        async fn node_capabilities(
+            &self,
+            _: &str,
+        ) -> std::result::Result<NodeCapabilities, rk_csi_node::Status> {
+            Ok(NodeCapabilities::default())
+        }
+        async fn node_stage_volume(
+            &self,
+            _: &str,
+            _: NodeStageVolumeRequest,
+        ) -> std::result::Result<(), rk_csi_node::Status> {
+            Ok(())
+        }
+        async fn node_unstage_volume(
+            &self,
+            _: &str,
+            _: NodeUnstageVolumeRequest,
+        ) -> std::result::Result<(), rk_csi_node::Status> {
+            Ok(())
+        }
+        async fn node_publish_volume(
+            &self,
+            _: &str,
+            _: NodePublishVolumeRequest,
+        ) -> std::result::Result<(), rk_csi_node::Status> {
+            Ok(())
+        }
+        async fn node_unpublish_volume(
+            &self,
+            _: &str,
+            _: NodeUnpublishVolumeRequest,
+        ) -> std::result::Result<(), rk_csi_node::Status> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct StubMounts;
+    impl MountInfoSource for StubMounts {
+        fn snapshot(&self) -> std::io::Result<MountTable> {
+            Ok(MountTable::default())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r16_12_conserving_reservation_serializes_actor_and_wakes_on_release() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cfg = VolumeManagerConfig::new(tmp.path(), "node");
+        let mgr = VolumeManager::new(cfg, StubBackend, Arc::new(StubMounts)).unwrap();
+        let k1 = UniqueVolumeName::csi("d", "h1");
+        let k2 = UniqueVolumeName::csi("d", "h2");
+        let g1 = mgr.paths().csi_global_dir("d", "h1");
+        let g2 = mgr.paths().csi_global_dir("d", "h2");
+        std::fs::create_dir_all(g1.join(crate::paths::CSI_GLOBAL_MOUNT_DIR)).unwrap();
+        std::fs::create_dir_all(g2.join(crate::paths::CSI_GLOBAL_MOUNT_DIR)).unwrap();
+        for (h, pv, dir) in [("h1", "pv-h1", &g1), ("h2", "pv-h2", &g2)] {
+            VolData {
+                driver_name: "d".into(),
+                volume_handle: h.into(),
+                pv_name: pv.into(),
+                state: JournalState::Complete,
+                ..VolData::default()
+            }
+            .store(dir)
+            .unwrap();
+        }
+        let notify1 = Arc::new(Notify::new());
+        {
+            let mut st = mgr.shared.lock();
+            for (k, h, pv) in [(&k1, "h1", "pv-h1"), (&k2, "h2", "pv-h2")] {
+                let v = st.asw.entry(
+                    k,
+                    VolumePlugin::Csi,
+                    Some(CsiIdentity {
+                        driver: "d".into(),
+                        volume_handle: h.into(),
+                        ephemeral: false,
+                    }),
+                );
+                v.global = GlobalMountState::Staged;
+                v.stage_required = Some(true);
+                v.reconstructed = true;
+                v.stage_pv = pv.into();
+            }
+            st.actors.insert(
+                k1.clone(),
+                ActorEntry {
+                    notify: Arc::clone(&notify1),
+                    abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+                },
+            );
+            st.exclusive.insert(k2.clone());
+        }
+        let make_spec = |h: &str, pv: &str, uid: &str| {
+            let mut c = crate::types::CsiVolumeSpec::from_persistent_volume(
+                pv,
+                &rk_api_core::CSIPersistentVolumeSource {
+                    driver: "d".into(),
+                    volume_handle: h.into(),
+                    ..Default::default()
+                },
+                rk_csi_node::csi::AccessModeKind::SingleNodeWriter,
+                &[],
+                false,
+            );
+            c.pv_uid = Some(uid.into());
+            VolumeSpec::Csi(Box::new(c))
+        };
+        let pod = PodVolumes::new(PodUid::new("p1").unwrap(), "p1", "default")
+            .with_volume("v1", make_spec("h1", "pv-h1", "uid-1"))
+            .with_volume("v2", make_spec("h2", "pv-h2", "uid-2"));
+
+        // 1) Multi-volume contention: k2 busy in `exclusive` -> NotPublished,
+        // rolls back k1's `conserving` reservation, wakes k1's actor, leaves disk untouched.
+        let woke = notify1.notified();
+        let err = mgr.add_pod(&pod).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotPublished);
+        tokio::time::timeout(Duration::from_millis(200), woke)
+            .await
+            .expect("rollback woke k1 actor");
+        assert!(mgr.shared.lock().conserving.is_empty());
+        assert!(VolData::load(&g1).unwrap().unwrap().pv_uid.is_empty());
+
+        // 2) Active `conserving` reservation rejects concurrent add_pod and
+        // wakes actor on ConserveGuard drop (error/cancellation path).
+        let woke2 = notify1.notified();
+        {
+            mgr.shared.lock().conserving.insert(k1.clone());
+            let _guard = ConserveGuard {
+                shared: &mgr.shared,
+                keys: vec![k1.clone()],
+            };
+            let p_one = PodVolumes::new(PodUid::new("p1").unwrap(), "p1", "default")
+                .with_volume("v1", make_spec("h1", "pv-h1", "uid-1"));
+            assert_eq!(
+                mgr.add_pod(&p_one).unwrap_err().kind(),
+                ErrorKind::NotPublished
+            );
+        }
+        tokio::time::timeout(Duration::from_millis(200), woke2)
+            .await
+            .expect("ConserveGuard drop woke k1 actor");
+        assert!(mgr.shared.lock().conserving.is_empty());
+    }
 }
