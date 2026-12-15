@@ -238,6 +238,14 @@ impl Entry {
     pub fn observe(&mut self, o: &Observed) -> bool {
         let cur = &self.current;
         if o.attempt > cur.attempt {
+            // A later never-started debugger cannot undo evidence that
+            // this one-shot container already ran (or may still run).
+            if self.kind == Kind::Ephemeral
+                && cur.phase != Phase::Intent
+                && o.phase == Phase::Intent
+            {
+                return false;
+            }
             let old = core::mem::replace(&mut self.current, attempt_of(o));
             if old.phase == Phase::Exited {
                 self.last = Some(old);
@@ -676,6 +684,17 @@ mod tests {
             !started.replace && !started.forced,
             "discharged once observed"
         );
+    }
+
+    #[test]
+    fn f340_r6_3_created_cannot_reset_a_used_debugger() {
+        for phase in [Phase::Running, Phase::Unknown, Phase::Exited] {
+            let code = (phase == Phase::Exited).then_some(0);
+            let mut e = Entry::first("debug", Kind::Ephemeral, &obs(1, phase, code));
+            assert!(!e.observe(&obs(2, Phase::Intent, None)));
+            assert_eq!(e.current.phase, phase);
+            assert_eq!(e.current.attempt, 1);
+        }
     }
 
     #[test]
