@@ -5298,3 +5298,5 @@ async fn r12_adoption_survives_pv_metadata_updates() {
     }
     Box::pin(server.shutdown()).await.unwrap();
 }
+
+mod rollback_s6;

@@ -1107,4 +1107,8 @@ fn native_baseline_requires_fresh_directory_and_survives_restart() {
     assert!(marker(&dir).is_none());
     with_server(&interrupted, async |_| {});
     assert!(marker(&dir).is_none());
+    let (refused, out) = rbac_export(&interrupted, &dir, "missing-history");
+    assert_eq!(refused.code, 6, "{refused:?}");
+    assert!(refused.stdout.contains("baseline"), "{refused:?}");
+    assert!(!out.exists());
 }

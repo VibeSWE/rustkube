@@ -10,13 +10,12 @@
 //!
 //! * **RustKube's own grant** — listed in
 //!   [`rustkube_server_single::control_plane_rbac`], absent from the baseline,
-//!   and labelled `kubernetes.io/bootstrapping=rbac-defaults` as bootstrap
+//!   matching its generated contents and labelled as bootstrap
 //!   creates it: dropped. A listed name without the label is an object an
 //!   administrator created: kept, and reported.
 //! * **A built-in object RustKube's bootstrap edited** — listed and in the
 //!   baseline, changed only in ways RustKube's bootstrap changes it (rules or
-//!   subjects its own default holds, rules its default leaves out removed,
-//!   its labels and annotations): exported as its baseline bytes. Any other
+//!   subjects added by a reconciling writer, or an exact managed rewrite): exported as its baseline bytes. Any other
 //!   change is an administrator's edit RustKube cannot tell apart from its
 //!   own, so the export refuses, naming the object and the field.
 //! * **Everything else** (an object the baseline holds unchanged, one an
@@ -42,10 +41,7 @@
 //!
 //! Every drop is reported with its kind, name and reason.
 //!
-//! A source without a complete baseline (a cluster RustKube created, never
-//! imported) is decided against an empty one: RustKube's labelled grants and
-//! the trust ConfigMap are left out, and K3s creates its own defaults on
-//! start (`ensureRBACPolicy`, storage_rbac.go:209-212).
+//! Unknown history cannot establish that a labelled grant was generated.
 
 use std::collections::BTreeSet;
 
@@ -57,7 +53,7 @@ use rustkube_server_single::control_plane_rbac::{
     RoleBinding, RoleRef, Subject, control_plane_rbac,
 };
 
-use super::import_baseline::{Baseline, EXTENSION_AUTH_KEY, Owner, Residue, residue};
+use super::import_baseline::{Baseline, Coverage, EXTENSION_AUTH_KEY, Owner, Residue, residue};
 use super::plan::decode_typed;
 
 /// Label every control-plane grant is created with.
@@ -258,78 +254,105 @@ fn rule_key(r: &PolicyRule) -> String {
     )
 }
 
-fn subject_key(s: &Subject) -> String {
-    format!("{}|{}|{}|{}", s.kind, s.api_group, s.namespace, s.name)
-}
-
-/// Whether `live` differs from `base` only as RustKube's bootstrap changes
-/// a built-in object whose default is `exp`; else the first field that
-/// differs otherwise.
+/// Match the writer, including what it cannot remove. Namespaced bootstrap
+/// grants and ordinary cluster grants are create-only.
 fn rustkube_delta(
+    id: ResourceId,
     name: &str,
     base: &View<'_>,
     live: &View<'_>,
     exp: &View<'_>,
+    generated: bool,
 ) -> Result<(), String> {
-    for (field, b, l, e) in [
-        (
-            "labels",
-            &base.meta.labels,
-            &live.meta.labels,
-            &exp.meta.labels,
-        ),
+    use rustkube_server_single::authz::{
+        ROLE_BOOTSTRAP, ROLE_NETWORK_POLICY_AGENT, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER,
+        ROLE_RESOURCE_CLAIM_CONTROLLER, ROLE_SA_CONTROLLER,
+    };
+    if live.meta.name != exp.meta.name
+        || live.meta.namespace != exp.meta.namespace
+        || base.meta.name != live.meta.name
+        || base.meta.namespace != live.meta.namespace
+        || live.meta.uid.is_empty()
+        || (!generated && base.meta.uid != live.meta.uid)
+    {
+        return Err("metadata identity or UID".to_owned());
+    }
+    for (field, b, l) in [
+        ("labels", &base.meta.labels, &live.meta.labels),
         (
             "annotations",
             &base.meta.annotations,
             &live.meta.annotations,
-            &exp.meta.annotations,
         ),
     ] {
-        let (b, l, e) = (b.as_ref(), l.as_ref(), e.as_ref());
-        let get = |m: Option<&std::collections::BTreeMap<String, String>>, k: &str| {
-            m.and_then(|m| m.get(k)).cloned()
-        };
-        let keys: BTreeSet<&String> = b.into_iter().chain(l).flat_map(|m| m.keys()).collect();
-        for k in keys {
-            let lv = get(l, k);
-            if get(b, k) != lv && (lv.is_none() || get(e, k) != lv) {
+        let (b, l) = (b.as_ref(), l.as_ref());
+        for k in b.into_iter().chain(l).flat_map(|m| m.keys()) {
+            if b.and_then(|m| m.get(k)) != l.and_then(|m| m.get(k)) {
                 return Err(format!("metadata.{field}[{k}]"));
             }
         }
     }
-    if base.meta.owner_references != live.meta.owner_references {
-        return Err("metadata.ownerReferences".to_owned());
+    if base.meta.owner_references != live.meta.owner_references
+        || base.meta.finalizers != live.meta.finalizers
+        || base.meta.generate_name != live.meta.generate_name
+        || base.meta.deletion_timestamp != live.meta.deletion_timestamp
+        || base.meta.deletion_grace_period_seconds != live.meta.deletion_grace_period_seconds
+    {
+        return Err("metadata".to_owned());
     }
-    if base.meta.finalizers != live.meta.finalizers {
-        return Err("metadata.finalizers".to_owned());
-    }
-    if base.agg != live.agg && live.agg != exp.agg {
+    if base.agg != live.agg {
         return Err("aggregationRule".to_owned());
     }
-    // An aggregated role's rules belong to the aggregation controller
-    // (upstream recomputes them from the selectors on K3s as well).
-    let aggregated = base.agg.is_some() && live.agg.is_some();
-    if let (Some(b), Some(l), Some(e), false) = (base.rules, live.rules, exp.rules, aggregated) {
-        let set = |v: &[PolicyRule]| v.iter().map(rule_key).collect::<BTreeSet<_>>();
+    if base.role_ref != live.role_ref {
+        return Err("roleRef".to_owned());
+    }
+    let reconcile = !generated
+        && matches!(
+            name,
+            ROLE_NODE_CONTROLLER
+                | ROLE_SA_CONTROLLER
+                | ROLE_RESOURCE_CLAIM_CONTROLLER
+                | ROLE_NETWORK_POLICY_AGENT
+        )
+        && !base
+            .meta
+            .annotations
+            .as_ref()
+            .and_then(|m| m.get("rbac.authorization.kubernetes.io/autoupdate"))
+            .is_some_and(|v| v == "false");
+    if let (Some(b), Some(l), Some(e)) = (base.rules, live.rules, exp.rules) {
+        let set = |rules: &[PolicyRule]| rules.iter().map(rule_key).collect::<BTreeSet<_>>();
         let (b, l, e) = (set(b), set(l), set(e));
-        if l.difference(&b).any(|r| !e.contains(r)) || b.difference(&l).any(|r| e.contains(r)) {
+        let cluster = id == ResourceId::ClusterRoles && !generated;
+        let rewrite =
+            cluster && matches!(name, "system:node" | ROLE_RBAC_SYNCER | ROLE_BOOTSTRAP) && l == e;
+        let aggregate = cluster && live.agg.is_some() && live.agg == exp.agg;
+        let additive =
+            cluster && reconcile && b.is_subset(&l) && l.difference(&b).all(|r| e.contains(r));
+        if b != l && !rewrite && !aggregate && !additive {
             return Err("rules".to_owned());
         }
     }
-    let set = |v: &[Subject]| v.iter().map(subject_key).collect::<BTreeSet<_>>();
-    let (b, l, e) = (set(base.subjects), set(live.subjects), set(exp.subjects));
-    // `system:node` is bound to the local node's user, which the list
-    // leaves out (it is per node).
-    let node_user = |s: &String| {
-        name == "system:node" && s.starts_with("User|rbac.authorization.k8s.io||system:node:")
-    };
-    if l.difference(&b).any(|s| !e.contains(s) && !node_user(s))
-        || b.difference(&l).any(|s| e.contains(s))
-    {
-        return Err("subjects".to_owned());
-    }
-    if base.role_ref != live.role_ref && live.role_ref != exp.role_ref {
-        return Err("roleRef".to_owned());
+    if base.subjects != live.subjects {
+        let binding = id == ResourceId::ClusterRoleBindings && live.role_ref == exp.role_ref;
+        let node = binding && name == "system:node";
+        let mut added = live.subjects.iter().filter(|s| !base.subjects.contains(s));
+        if !binding
+            || !base.subjects.iter().all(|s| live.subjects.contains(s))
+            || (node && added.clone().count() > 1)
+            || !added.all(|s| {
+                (reconcile && exp.subjects.contains(s))
+                    || (node
+                        && s.kind == "User"
+                        && s.namespace.is_empty()
+                        && s.api_group == "rbac.authorization.k8s.io"
+                        && s.name
+                            .strip_prefix("system:node:")
+                            .is_some_and(|n| !n.is_empty()))
+            })
+        {
+            return Err("subjects".to_owned());
+        }
     }
     Ok(())
 }
@@ -413,21 +436,45 @@ impl RbacRollback {
         live: &[u8],
     ) -> Decision {
         let id = entry.id;
-        let (Some(live_obj), Some(exp)) = (Obj::decode(id, live), self.expected(id, ns, name))
-        else {
+        let Some(exp) = self.expected(id, ns, name) else {
             return Decision::Live;
         };
+        let Some(live_obj) = Obj::decode(id, live) else {
+            return Decision::Refuse(format!(
+                "{} {name}: unreadable grant; repair before rollback",
+                entry.kind
+            ));
+        };
         let Some(base) = base else {
-            return if has_label(live_obj.view().meta, BOOTSTRAPPING) {
-                Decision::Drop(entry)
-            } else {
-                Decision::KeepUnlabelled
+            if !has_label(live_obj.view().meta, BOOTSTRAPPING) {
+                return Decision::KeepUnlabelled;
+            }
+            if self.baseline.coverage == Coverage::Unknown {
+                return Decision::Refuse(format!(
+                    "{} {name}: missing or incomplete rollback baseline; recover the original import history before exporting",
+                    entry.kind
+                ));
+            }
+            return match rustkube_delta(id, name, &exp.view(), &live_obj.view(), &exp.view(), true)
+            {
+                Ok(()) => Decision::Drop(entry),
+                Err(field) => Decision::Refuse(format!(
+                    "{} {name}: {field} differs from the generated grant; reconcile this edit before rollback",
+                    entry.kind
+                )),
             };
         };
         let Some(base_obj) = Obj::decode(id, base) else {
             return Decision::Refuse("its import baseline record does not decode".to_owned());
         };
-        match rustkube_delta(name, &base_obj.view(), &live_obj.view(), &exp.view()) {
+        match rustkube_delta(
+            id,
+            name,
+            &base_obj.view(),
+            &live_obj.view(),
+            &exp.view(),
+            false,
+        ) {
             Ok(()) => Decision::Baseline,
             Err(field) => {
                 let obj = if ns.is_empty() {
@@ -482,11 +529,13 @@ mod tests {
     }
 
     fn owned_role(name: &str) -> ClusterRole {
-        control_plane_rbac()
+        let mut role = control_plane_rbac()
             .cluster_roles
             .get(name)
             .unwrap()
-            .clone()
+            .clone();
+        role.metadata.uid = "uid-role".to_owned();
+        role
     }
 
     /// `name` as K3s would have stored it: without one of RustKube's rules
@@ -591,11 +640,12 @@ mod tests {
     #[test]
     fn the_node_binding_may_gain_the_local_node_user() {
         let key = format!("{CRB}system:node");
-        let owned = control_plane_rbac()
+        let mut owned = control_plane_rbac()
             .cluster_role_bindings
             .get("system:node")
             .cloned()
             .expect("RustKube writes a system:node binding");
+        owned.metadata.uid = "uid-binding".to_owned();
         let mut base = owned.clone();
         base.subjects.clear();
         let rb = rollback(&[(key.clone(), json(&base))]);

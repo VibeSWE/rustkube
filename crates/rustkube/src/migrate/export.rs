@@ -180,7 +180,7 @@ pub struct ExportReport {
     /// Node-local PVs exported as `Retain` `hostPath` of type `Directory` (RC16FA-11).
     pub converted_local_pvs: Vec<ConvertedLocalPv>,
     /// ROLLBACK-RBAC-RESIDUE: whether the source carries a complete import
-    /// baseline (without one, RBAC is decided against an empty baseline).
+    /// baseline. Missing history cannot establish ownership of listed grants.
     pub import_baseline: bool,
     /// RBAC objects (and the trust ConfigMap) exported as their
     /// import-baseline bytes instead of RustKube's version.
