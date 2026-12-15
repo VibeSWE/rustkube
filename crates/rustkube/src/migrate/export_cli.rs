@@ -384,6 +384,16 @@ fn export_ok_json(
                     .map(|k| crate::json::string(k)),
             ),
         )
+        .raw(
+            "residue_dropped",
+            &crate::json::array(r.residue_dropped.iter().map(|d| {
+                Obj::new()
+                    .str("kind", d.kind)
+                    .str("name", &d.name)
+                    .str("reason", d.reason)
+                    .finish()
+            })),
+        )
         .num("head_rev", m.head_rev)
         .num("compacted_rev", m.compacted_rev)
         .num("snapshot_bytes", m.snapshot_bytes)
@@ -484,6 +494,9 @@ fn print_export_ok(
             " (no import baseline: RustKube's grants left out, K3s recreates its defaults)"
         }
     )?;
+    for d in &r.residue_dropped {
+        writeln!(out, "  dropped {} {}: {}", d.kind, d.name, d.reason)?;
+    }
     for k in &r.rbac_kept_unlabelled {
         writeln!(
             out,

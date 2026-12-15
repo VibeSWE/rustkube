@@ -188,6 +188,10 @@ pub struct ExportReport {
     /// Objects named like a RustKube control-plane grant but without its
     /// bootstrap label: kept as an administrator's object.
     pub rbac_kept_unlabelled: Vec<String>,
+    /// ROLLBACK-RBAC-RESIDUE / ROLLBACK-RESIDUE-STORAGECLASS /
+    /// ROLLBACK-RESIDUE-NODECONFIG: every object left out as RustKube's own
+    /// residue (also in [`Self::skipped`]).
+    pub residue_dropped: Vec<ResidueDrop>,
     /// K3s `/bootstrap/...` keys copied from an optional pre-cutover snapshot.
     pub k3s_bootstrap_keys: u64,
     /// Secrets decrypted from RustKube KMS.
@@ -205,6 +209,17 @@ pub struct ExportReport {
     pub skipped: Vec<Item>,
     /// Rejected keys (fail closed).
     pub rejects: Vec<Item>,
+}
+
+/// One object a rollback export left out as RustKube's own residue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResidueDrop {
+    /// Its kind (`ClusterRole`, `StorageClass`, …).
+    pub kind: &'static str,
+    /// `<namespace>/<name>`, or `<name>` when cluster-scoped.
+    pub name: String,
+    /// Why it was left out.
+    pub reason: &'static str,
 }
 
 /// The planned etcd keyspace ready to encode.
@@ -777,9 +792,12 @@ impl ExportPlanner<'_> {
             },
             // F-123: every other built-in, every StorageClass included, is
             // exported as stored. The built-in `local-csi` class is not left
-            // out either: bootstrap only creates it when absent, so a restored
-            // copy (with its UID, finalizers and owner references) is kept on
-            // a later return to RustKube.
+            // out either once edited or held: bootstrap only creates it when
+            // absent, so a restored copy (with its UID, finalizers and owner
+            // references) is kept on a later return to RustKube. Only the
+            // class exactly as bootstrap made it, absent from the import
+            // baseline, is left out (ROLLBACK-RESIDUE-STORAGECLASS, in
+            // `rbac_value`).
             _ => self.as_stored(def.id, &kv.value, key, ns, name)?,
         })
     }
@@ -831,8 +849,17 @@ impl ExportPlanner<'_> {
                 self.report.rbac_restored.push(key.to_owned());
                 Some(out)
             }
-            Decision::Drop(reason) => {
-                self.skip(key, reason);
+            Decision::Drop(residue) => {
+                self.skip(key, residue.reason);
+                self.report.residue_dropped.push(ResidueDrop {
+                    kind: residue.kind,
+                    name: if ns.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{ns}/{name}")
+                    },
+                    reason: residue.reason,
+                });
                 None
             }
             Decision::Refuse(reason) => {

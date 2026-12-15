@@ -20,11 +20,11 @@ use std::path::{Path, PathBuf};
 
 use rk_apiserver::ApiKind;
 use rk_apiserver::kind::types::{
-    APIService, ClusterRole, ClusterRoleBinding, ConfigMap, Role, RoleBinding,
+    APIService, ClusterRole, ClusterRoleBinding, ConfigMap, Role, RoleBinding, StorageClass,
 };
 use rk_client_api::{
-    CollectionRef, ContentFormat, CreateOptions, EncodedBody, GroupVersionResource, Identity,
-    NamespaceScope, RequestContext, RkClient,
+    CollectionRef, ContentFormat, CreateOptions, DeleteOptions, EncodedBody, GroupVersionResource,
+    Identity, NamespaceScope, ObjectRef, RequestContext, RkClient,
 };
 use rk_client_remote::RemoteClient;
 use rk_wire::{DecodeOptions, FieldValidation};
@@ -644,9 +644,14 @@ fn norm<K: ApiKind + std::fmt::Debug>(raw: &[u8]) -> String {
 /// binding, the trust ConfigMap with K3s's front-proxy CA); serves it with
 /// the shipped server, whose bootstrap adds its control-plane grants and
 /// rewrites what it owns, and creates the user's window objects through
-/// the API. Returns the root, the server data dir and the baseline.
+/// the API. Its bootstrap also creates the `local-csi` StorageClass, and the
+/// window adds `kube-system/rustkube-node-config` as a server with joined
+/// workers publishes it. With `operator`, the baseline already holds that
+/// ConfigMap and the operator replaces `local-csi` with a class of their own
+/// during the window instead. Returns the root, the server data dir and the
+/// baseline.
 #[allow(clippy::too_many_lines)]
-fn rbac_residue_fixture(tag: &str) -> (PathBuf, PathBuf, Vec<(String, Vec<u8>)>) {
+fn rbac_residue_fixture(tag: &str, operator: bool) -> (PathBuf, PathBuf, Vec<(String, Vec<u8>)>) {
     use rustkube_server_single::authz::bootstrap_cluster_roles;
 
     use super::import_snapshot::{etcd_snapshot, put};
@@ -696,13 +701,18 @@ fn rbac_residue_fixture(tag: &str) -> (PathBuf, PathBuf, Vec<(String, Vec<u8>)>)
         .into_iter()
         .collect(),
     );
-    let baseline = [
+    let mut baseline = vec![
         (format!("{CR}system:node"), pb(node)),
         (format!("{CR}admin"), pb(admin)),
         (format!("{CR}k3s-only-helper"), pb(helper)),
         (format!("{CRB}k3s-only-helper"), pb(helper_b)),
         (AUTH_CM.to_owned(), pb(auth)),
     ];
+    if operator {
+        let mut cm = node_config_map();
+        cm.metadata.uid = "74000000-0000-4000-8000-000000000006".to_owned();
+        baseline.push((NODE_CM.to_owned(), pb(cm)));
+    }
     let history: Vec<_> = baseline
         .iter()
         .zip(5u64..)
@@ -750,9 +760,73 @@ fn rbac_residue_fixture(tag: &str) -> (PathBuf, PathBuf, Vec<(String, Vec<u8>)>)
         for (gvr, body) in &users {
             create_json(admin, gvr.clone(), body).await;
         }
+        let sc = GroupVersionResource::new("storage.k8s.io", "v1", "storageclasses");
+        if operator {
+            let target = ObjectRef::new(sc.clone(), NamespaceScope::Cluster, "local-csi");
+            let ctx = RequestContext::new(Identity::default());
+            admin
+                .delete(&ctx, &target, &DeleteOptions::default())
+                .await
+                .expect("bootstrap created the local-csi StorageClass");
+            let body = serde_json::json!({"apiVersion": "storage.k8s.io/v1",
+                "kind": "StorageClass", "metadata": {"name": "local-csi"},
+                "provisioner": "example.com/nfs"});
+            create_json(admin, sc, &body).await;
+        } else {
+            let mut raw = Vec::new();
+            rk_wire::encode_json(&node_config_map(), &mut raw).unwrap();
+            let cm: Value = serde_json::from_slice(&raw).unwrap();
+            create_json(
+                admin,
+                GroupVersionResource::new("", "v1", "configmaps"),
+                &cm,
+            )
+            .await;
+        }
     });
 
-    (root, data_dir, baseline.to_vec())
+    (root, data_dir, baseline)
+}
+
+const SC_LOCAL_CSI: &str = "/registry/storageclasses/local-csi";
+const NODE_CM: &str = "/registry/configmaps/kube-system/rustkube-node-config";
+
+/// `kube-system/rustkube-node-config` as the server publishes it for joined
+/// workers (`rustkube_server_single::node_config`).
+fn node_config_map() -> ConfigMap {
+    use rustkube_server_single::node_config::{LABEL, NAME, NAMESPACE};
+    let mut cm = ConfigMap::default();
+    cm.metadata.name = NAME.to_owned();
+    cm.metadata.namespace = NAMESPACE.to_owned();
+    cm.metadata.labels = Some([(LABEL.0.to_owned(), LABEL.1.to_owned())].into());
+    cm.data = Some([("clusterDNS".to_owned(), "10.43.0.10".to_owned())].into());
+    cm.stamp_type_meta();
+    cm
+}
+
+/// The stored value of `key` in an exported etcd snapshot.
+fn exported_value(out: &Path, key: &str) -> Option<Vec<u8>> {
+    let src = bolt::read_etcd(&std::fs::read(out).unwrap()).unwrap();
+    src.kvs
+        .iter()
+        .find(|kv| kv.key == key.as_bytes())
+        .map(|kv| kv.value.clone())
+}
+
+/// `(kind, name)` of every `residue_dropped` entry of an export's JSON.
+fn residue_dropped(o: &super::Out) -> Vec<(String, String)> {
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    v["residue_dropped"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no residue_dropped: {}", o.stdout))
+        .iter()
+        .map(|d| {
+            (
+                d["kind"].as_str().unwrap().to_owned(),
+                d["name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
 }
 
 /// Opens the store of a data dir the shipped server wrote in [`with_server`],
@@ -814,9 +888,33 @@ fn rollback_export_returns_rbac_to_the_import_baseline_plus_user_objects() {
 #[test]
 #[ignore = "run in its own process by rollback_export_returns_rbac_to_the_import_baseline_plus_user_objects"]
 fn rollback_export_returns_rbac_to_the_import_baseline_plus_user_objects_alone() {
-    let (root, data_dir, baseline) = rbac_residue_fixture("export-live-rbac-residue");
+    let (root, data_dir, baseline) = rbac_residue_fixture("export-live-rbac-residue", false);
     let (ok, out) = rbac_export(&root, &data_dir, "rollback");
     assert_eq!(ok.code, 0, "{ok:?}");
+    // ROLLBACK-RESIDUE-STORAGECLASS / -NODECONFIG: RustKube's class and its
+    // agent settings are left out and reported; K3s's default class stays.
+    // Both checked before failing, so a leak names every id at once.
+    let leaked: Vec<&str> = [SC_LOCAL_CSI, NODE_CM]
+        .into_iter()
+        .filter(|k| exported_value(&out, k).is_some())
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "RustKube residue exported to K3s: {leaked:?}"
+    );
+    assert!(exported_value(&out, "/registry/storageclasses/local-path").is_some());
+    let dropped = residue_dropped(&ok);
+    for want in [
+        ("StorageClass", "local-csi"),
+        ("ConfigMap", "kube-system/rustkube-node-config"),
+    ] {
+        assert!(
+            dropped
+                .iter()
+                .any(|(k, n)| (k.as_str(), n.as_str()) == want),
+            "{want:?} reported dropped: {dropped:?}"
+        );
+    }
     let got = exported_rbac(&out);
     let mut want: std::collections::BTreeMap<String, String> = baseline
         .iter()
@@ -869,7 +967,7 @@ fn rollback_export_refuses_a_user_edit_to_a_built_in_role() {
 #[test]
 #[ignore = "run in its own process by rollback_export_refuses_a_user_edit_to_a_built_in_role"]
 fn rollback_export_refuses_a_user_edit_to_a_built_in_role_alone() {
-    let (root, data_dir, _) = rbac_residue_fixture("export-live-rbac-edit");
+    let (root, data_dir, _) = rbac_residue_fixture("export-live-rbac-edit", false);
     // A user edit to a built-in role during the window: refused, naming it.
     let st = open_served_store(&data_dir);
     let key = format!("{CR}system:node");
@@ -901,4 +999,43 @@ fn rollback_export_refuses_a_user_edit_to_a_built_in_role_alone() {
         assert!(refused.stdout.contains(want), "{want}: {}", refused.stdout);
     }
     assert!(!out.exists(), "nothing written");
+}
+
+/// ROLLBACK-RESIDUE-STORAGECLASS / -NODECONFIG: a residue name the export
+/// does not own goes back as stored: an operator's `local-csi` class with
+/// another provisioner (made during the window), and a labelled
+/// `rustkube-node-config` the import baseline already held.
+#[test]
+fn rollback_export_keeps_an_operator_class_and_a_baselined_node_config() {
+    super::in_own_process(
+        "export_live::rollback_export_keeps_an_operator_class_and_a_baselined_node_config_alone",
+    );
+}
+
+#[test]
+#[ignore = "run in its own process by rollback_export_keeps_an_operator_class_and_a_baselined_node_config"]
+fn rollback_export_keeps_an_operator_class_and_a_baselined_node_config_alone() {
+    let (root, data_dir, baseline) = rbac_residue_fixture("export-live-residue-kept", true);
+    let (ok, out) = rbac_export(&root, &data_dir, "kept");
+    assert_eq!(ok.code, 0, "{ok:?}");
+    let sc = exported_value(&out, SC_LOCAL_CSI).expect("the operator's class is exported");
+    let sc = StorageClass::decode_from_storage(&sc, &storage_opts()).unwrap();
+    assert_eq!(sc.provisioner, "example.com/nfs");
+    let base_cm = baseline
+        .iter()
+        .find(|(k, _)| k == NODE_CM)
+        .map(|(_, v)| norm::<ConfigMap>(v));
+    let got_cm = exported_value(&out, NODE_CM).map(|v| norm::<ConfigMap>(&v));
+    assert_eq!(
+        got_cm, base_cm,
+        "the baselined node-config goes back as imported"
+    );
+    let dropped = residue_dropped(&ok);
+    assert!(
+        !dropped.iter().any(|(k, _)| k == "StorageClass")
+            && !dropped
+                .iter()
+                .any(|(_, n)| n.ends_with("rustkube-node-config")),
+        "{dropped:?}"
+    );
 }

@@ -14,9 +14,15 @@
 //! (`pkg/controlplane/controller/clusterauthenticationtrust`
 //! `combinedClusterAuthenticationInfo`).
 //!
+//! The same holds for the other objects RustKube's bootstrap creates when
+//! absent (ROLLBACK-RESIDUE-STORAGECLASS, ROLLBACK-RESIDUE-NODECONFIG): K3s
+//! has no reconciler that removes a `StorageClass` or a ConfigMap it does not
+//! define. [`RESIDUES`] lists them all, with what marks each as RustKube's.
+//!
 //! So import keeps, in the same checkpoint as the objects themselves, the
 //! exact stored bytes of every imported `ClusterRole`, `ClusterRoleBinding`,
-//! `Role` and `RoleBinding` and of that ConfigMap under [`BASELINE_PREFIX`],
+//! `Role` and `RoleBinding` and of every other [`RESIDUES`] object under
+//! [`BASELINE_PREFIX`],
 //! plus [`BASELINE_COMPLETE_KEY`] proving the baseline is whole. The rollback
 //! export restores RustKube-edited objects from it and drops RustKube's own
 //! additions. A RustKube source carries its records verbatim and mints none.
@@ -44,16 +50,123 @@ pub const BASELINE_FORMAT: &[u8] = b"rustkube.io/import-baseline/v1";
 pub const EXTENSION_AUTH_KEY: &str =
     "/registry/configmaps/kube-system/extension-apiserver-authentication";
 
+/// What marks a stored object as RustKube's own residue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// Named in RustKube's control-plane RBAC list and labelled
+    /// `kubernetes.io/bootstrapping=rbac-defaults`, as bootstrap creates it
+    /// (`rustkube_server_single::control_plane_rbac`); a listed object the
+    /// baseline holds is restored to it when RustKube only edited it.
+    ControlPlaneGrant,
+    /// Every stored copy: it carries the serving API server's own trust.
+    ServerTrust,
+    /// A `StorageClass` that is RustKube's built-in of its name, unchanged:
+    /// the provisioner given here, and spec, labels and annotations equal to
+    /// `csi_provisioner::default_storage_classes`, without finalizers or
+    /// owner references (server-filled fields and create defaults ignored).
+    /// F-099/F-123: an operator's class of that name, or the built-in once
+    /// edited or held, is the operator's and goes back as stored; so is a
+    /// version-drifted built-in an older RustKube made (fail-safe residue).
+    BuiltinStorageClass(&'static str),
+    /// An object carrying this label.
+    Label(&'static str, &'static str),
+}
+
+/// One kind of object RustKube's bootstrap leaves on a K3s cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Residue {
+    /// Its resource.
+    pub id: ResourceId,
+    /// Its kind, as reported.
+    pub kind: &'static str,
+    /// Its `(namespace, name)`; `None` for every object of the resource.
+    pub name: Option<(&'static str, &'static str)>,
+    /// What marks a stored copy as RustKube's.
+    pub owner: Owner,
+    /// Why the export leaves a matching copy out.
+    pub reason: &'static str,
+}
+
+/// An RBAC resource's entry: every object, owned when listed and labelled.
+const fn rbac(id: ResourceId, kind: &'static str) -> Residue {
+    Residue {
+        id,
+        kind,
+        name: None,
+        owner: Owner::ControlPlaneGrant,
+        reason: "RustKube control-plane RBAC, absent from the import baseline",
+    }
+}
+
+/// Every object RustKube's bootstrap creates or edits on a cluster it
+/// serves. Import records the baseline of each; the rollback export drops a
+/// copy only when its [`Owner`] marks it RustKube's AND the baseline does
+/// not hold it (see `export_rbac`).
+pub const RESIDUES: [Residue; 7] = {
+    use rustkube_server_single::{csi_provisioner, node_config};
+    [
+        rbac(ResourceId::ClusterRoles, "ClusterRole"),
+        rbac(ResourceId::ClusterRoleBindings, "ClusterRoleBinding"),
+        rbac(ResourceId::Roles, "Role"),
+        rbac(ResourceId::RoleBindings, "RoleBinding"),
+        Residue {
+            id: ResourceId::ConfigMaps,
+            kind: "ConfigMap",
+            name: Some(("kube-system", "extension-apiserver-authentication")),
+            owner: Owner::ServerTrust,
+            reason: "RustKube's front-proxy trust; K3s publishes its own on start",
+        },
+        // Created by bootstrap's `create_local_csi_objects`; useless on K3s,
+        // whose export leaves its CSIDriver out as well.
+        Residue {
+            id: ResourceId::StorageClasses,
+            kind: "StorageClass",
+            name: Some(("", csi_provisioner::STORAGE_CLASS_LOCAL_CSI)),
+            owner: Owner::BuiltinStorageClass(rk_csi_local::DRIVER_NAME),
+            reason: "RustKube's built-in local CSI StorageClass, absent from the import baseline",
+        },
+        // Published for joined workers (`node_config`, F-124).
+        Residue {
+            id: ResourceId::ConfigMaps,
+            kind: "ConfigMap",
+            name: Some((node_config::NAMESPACE, node_config::NAME)),
+            owner: Owner::Label(node_config::LABEL.0, node_config::LABEL.1),
+            reason: "RustKube's agent cluster settings, absent from the import baseline",
+        },
+    ]
+};
+
+impl Residue {
+    /// Whether this entry covers the object stored at `key`.
+    fn covers(&self, id: ResourceId, key: &str) -> bool {
+        if self.id != id {
+            return false;
+        }
+        let Some((ns, name)) = self.name else {
+            return true;
+        };
+        let rest = key
+            .rsplit_once('/')
+            .map(|(dir, n)| (dir.rsplit_once('/'), n));
+        match rest {
+            Some((Some((_, k_ns)), k_name)) if !ns.is_empty() => k_ns == ns && k_name == name,
+            Some((_, k_name)) => ns.is_empty() && k_name == name,
+            None => false,
+        }
+    }
+}
+
+/// The [`RESIDUES`] entry covering the object stored at `key` (of resource
+/// `id`).
+#[must_use]
+pub fn residue(id: ResourceId, key: &str) -> Option<&'static Residue> {
+    RESIDUES.iter().find(|r| r.covers(id, key))
+}
+
 /// Whether the object stored at `key` (of resource `id`) is baselined.
 #[must_use]
 pub fn is_baselined(id: ResourceId, key: &str) -> bool {
-    matches!(
-        id,
-        ResourceId::ClusterRoles
-            | ResourceId::ClusterRoleBindings
-            | ResourceId::Roles
-            | ResourceId::RoleBindings
-    ) || key == EXTENSION_AUTH_KEY
+    residue(id, key).is_some()
 }
 
 /// The baseline record key of the object stored at `object_key`.
@@ -125,7 +238,36 @@ mod tests {
     }
 
     #[test]
-    fn only_rbac_and_the_authentication_configmap_are_baselined() {
+    fn the_storage_class_and_node_config_residues_are_baselined_by_exact_name() {
+        let sc = residue(
+            ResourceId::StorageClasses,
+            "/registry/storageclasses/local-csi",
+        );
+        assert_eq!(
+            sc.map(|r| r.owner),
+            Some(Owner::BuiltinStorageClass("local.csi.rustkube.io"))
+        );
+        assert!(!is_baselined(
+            ResourceId::StorageClasses,
+            "/registry/storageclasses/local-path"
+        ));
+        let cm = "/registry/configmaps/kube-system/rustkube-node-config";
+        assert_eq!(
+            residue(ResourceId::ConfigMaps, cm).map(|r| r.owner),
+            Some(Owner::Label("rustkube.io/addon", "node-config"))
+        );
+        assert!(!is_baselined(
+            ResourceId::ConfigMaps,
+            "/registry/configmaps/default/rustkube-node-config"
+        ));
+        assert_eq!(
+            residue(ResourceId::ConfigMaps, EXTENSION_AUTH_KEY).map(|r| r.owner),
+            Some(Owner::ServerTrust)
+        );
+    }
+
+    #[test]
+    fn nothing_outside_the_residue_table_is_baselined() {
         assert!(is_baselined(
             ResourceId::ClusterRoles,
             "/registry/clusterroles/x"
