@@ -2803,6 +2803,7 @@ fn r10_5_filesystem_fixtures_never_plan_network_cleanup() {
 /// exactly the fixture's pinned data root. It has no host network backend.
 fn fixture(query: UnitQuery<'_>) -> Execution<'_> {
     Execution {
+        stop: exec::stop,
         query,
         scan: |layout, h| {
             assert!(layout.keep_node_network);

@@ -141,7 +141,7 @@ fn r8_7_a_live_role_after_the_stop_keeps_its_state() {
     std::fs::create_dir_all(data.join("pki")).unwrap();
     let layout = filesystem_layout(&root);
     let pl = Plan {
-        steps: vec![Step::StopUnit("rk-r87-no-such.service".to_owned())],
+        steps: vec![Step::StopUnit("synthetic-stop.service".to_owned())],
         kept: Vec::new(),
         reboot: None,
     };
@@ -152,7 +152,18 @@ fn r8_7_a_live_role_after_the_stop_keeps_its_state() {
         Options::default(),
         &mut Vec::<u8>::new(),
         true,
-        super::fixture(&crate::hostroles::query_named),
+        Execution {
+            stop: |_, steps, _, _| {
+                steps
+                    .iter()
+                    .map(|s| {
+                        assert!(matches!(s, Step::StopUnit(n) if n == "synthetic-stop.service"));
+                        Err("injected stop failure".to_owned())
+                    })
+                    .collect()
+            },
+            ..super::fixture(&|_| panic!("no manager query for synthetic stops"))
+        },
     );
     let kept = data.join("pki").is_dir();
     assert!(
@@ -164,7 +175,9 @@ fn r8_7_a_live_role_after_the_stop_keeps_its_state() {
         panic!("accepted after a failed stop");
     };
     assert!(
-        e.contains("stop-unit rk-r87-no-such.service: failed") && e.contains("nothing was removed"),
+        e.contains("stop-unit synthetic-stop.service: failed")
+            && e.contains("injected stop failure")
+            && e.contains("nothing was removed"),
         "{e}"
     );
     // R9-2: the gate reads the checked manager answer, not the scan.

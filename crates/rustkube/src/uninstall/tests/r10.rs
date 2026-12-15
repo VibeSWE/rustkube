@@ -14,7 +14,7 @@ use super::as_root;
 /// e.g. a root container without systemd, the test is skipped).
 #[cfg(test)]
 fn systemd_root(test: &str) -> bool {
-    if !as_root(test) {
+    if !as_root(test) || std::env::var_os("RK_REQUIRE_PRIVILEGED").is_none() {
         return false;
     }
     if crate::service::systemd_booted() {
@@ -44,39 +44,106 @@ fn main_pid(unit: &str) -> u32 {
         .unwrap_or(0)
 }
 
-/// A disposable unit `/etc/systemd/system/<name>` running `exec`
-/// (removed, stopped and unmasked again on drop).
+/// Only the explicit privileged job on a disposable systemd runner may
+/// create a unit. Keep its original file open through cleanup, and leave
+/// mask ownership exclusively to RuntimeMask.
 struct TestUnit {
     name: String,
+    file: PathBuf,
+    owned: std::fs::File,
 }
 
 impl TestUnit {
-    fn new(name: &str, exec: &str) -> Self {
-        let file = Path::new("/etc/systemd/system").join(name);
-        std::fs::write(
-            &file,
-            format!("[Unit]\nDescription=r10 fixture\n[Service]\nExecStart={exec}\n"),
+    fn reserve(dir: &Path, masks: &Path, name: &str) -> std::io::Result<Self> {
+        match masks.join(name).symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(std::io::ErrorKind::AlreadyExists.into()),
+        }
+        let file = dir.join(name);
+        let owned = std::fs::File::create_new(&file)?;
+        Ok(Self {
+            name: name.to_owned(),
+            file,
+            owned,
+        })
+    }
+
+    fn new() -> Self {
+        use std::io::Write as _;
+        let nonce = tempfile::Builder::new()
+            .prefix("rk-r92-")
+            .rand_bytes(16)
+            .tempdir()
+            .unwrap();
+        let name = format!(
+            "{}.service",
+            nonce.path().file_name().unwrap().to_str().unwrap()
+        );
+        let states = crate::hostroles::query_named(&[&name]).unwrap();
+        assert!(matches!(states.as_slice(), [u] if u.load_state == "not-found" && !u.evidenced()));
+        let mut unit = Self::reserve(
+            Path::new("/etc/systemd/system"),
+            Path::new(crate::quiesce::MASK_DIR),
+            &name,
         )
         .unwrap();
+        unit.owned
+            .write_all(
+                b"[Unit]\nDescription=r12 fixture\n[Service]\nExecStart=/bin/sleep infinity\n",
+            )
+            .unwrap();
         assert!(systemctl(&["daemon-reload"]));
-        Self {
-            name: name.to_owned(),
-        }
+        unit
+    }
+
+    fn ours(&self) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        matches!((self.file.symlink_metadata(),self.owned.metadata()),
+            (Ok(a),Ok(b)) if a.dev()==b.dev() && a.ino()==b.ino())
     }
 }
 
 impl Drop for TestUnit {
     fn drop(&mut self) {
-        drop(std::fs::remove_file(
-            Path::new(crate::quiesce::MASK_DIR).join(&self.name),
-        ));
-        drop(std::fs::remove_file(
-            Path::new("/etc/systemd/system").join(&self.name),
-        ));
-        systemctl(&["daemon-reload"]);
-        systemctl(&["stop", &self.name]);
-        systemctl(&["reset-failed", &self.name]);
+        if !self.ours() {
+            return;
+        }
+        let real = self.file.parent() == Some(Path::new("/etc/systemd/system"));
+        if real {
+            systemctl(&["stop", &self.name]);
+            systemctl(&["reset-failed", &self.name]);
+        }
+        if self.ours() {
+            drop(std::fs::remove_file(&self.file));
+        }
+        if real {
+            systemctl(&["daemon-reload"]);
+        }
     }
+}
+
+#[test]
+fn r11_4_fixture_does_not_take_over_files_or_masks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let masks = dir.join("masks");
+    std::fs::create_dir(&masks).unwrap();
+    let name = "synthetic.service";
+    std::os::unix::fs::symlink("/dev/null", masks.join(name)).unwrap();
+    assert!(TestUnit::reserve(dir, &masks, name).is_err());
+    std::fs::remove_file(masks.join(name)).unwrap();
+    let unit = TestUnit::reserve(dir, &masks, name).unwrap();
+    assert!(TestUnit::reserve(dir, &masks, name).is_err());
+    std::fs::rename(dir.join(name), dir.join("original")).unwrap();
+    std::fs::write(dir.join(name), b"replacement").unwrap();
+    std::os::unix::fs::symlink("/dev/null", masks.join(name)).unwrap();
+    drop(unit);
+    assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"replacement");
+    assert_eq!(
+        std::fs::read_link(masks.join(name)).unwrap(),
+        Path::new("/dev/null")
+    );
 }
 
 /// A data root with a `pki` marker under `root`, and a layout that
@@ -124,8 +191,8 @@ fn r9_2_a_unit_started_after_the_stop_cannot_run_during_removal() {
     if !systemd_root("r9_2_a_unit_started_after_the_stop_cannot_run_during_removal") {
         return;
     }
-    let name = "rk-r92-live.service";
-    let unit = TestUnit::new(name, "/bin/sleep infinity");
+    let unit = TestUnit::new();
+    let name = unit.name.as_str();
     assert!(systemctl(&["start", name]));
     assert_ne!(main_pid(name), 0);
     let tmp = tempfile::tempdir().unwrap();
@@ -134,8 +201,10 @@ fn r9_2_a_unit_started_after_the_stop_cannot_run_during_removal() {
     let pl = stop_and_remove(name, &data);
     let seen = std::rc::Rc::new(std::cell::Cell::new(None));
     let at_act = seen.clone();
+    let start_name = name.to_owned();
     let hook = crate::testhook::set(move |p| {
         if p == "u5-plan-act" {
+            let name = start_name.as_str();
             let started = systemctl(&["start", name]);
             at_act.set(Some((started, main_pid(name))));
         }
@@ -183,8 +252,8 @@ fn r9_2_a_failed_unit_query_after_the_stop_removes_nothing() {
     if !systemd_root("r9_2_a_failed_unit_query_after_the_stop_removes_nothing") {
         return;
     }
-    let name = "rk-r92-query.service";
-    let unit = TestUnit::new(name, "/bin/sleep infinity");
+    let unit = TestUnit::new();
+    let name = unit.name.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let (data, layout) = data_layout(&root, &[name]);

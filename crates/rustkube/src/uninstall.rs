@@ -448,6 +448,7 @@ fn stop_then_act(
     quiet: bool,
 ) -> Result<Executed, String> {
     let host = Execution {
+        stop: exec::stop,
         query: &crate::hostroles::query_named,
         scan: scan::scan,
         execute: exec::execute,
@@ -458,6 +459,8 @@ fn stop_then_act(
 /// How [`stop_then_act_with`] reads the manager's answer for some units
 /// ([`crate::hostroles::query_named`]; tests stand in).
 type UnitQuery<'a> = &'a dyn Fn(&[&str]) -> Result<Vec<crate::hostroles::UnitState>, String>;
+
+type StopSteps = fn(&Layout, &[Step], &mut dyn Write, bool) -> Vec<Result<(), String>>;
 
 type Execute = fn(
     &handles::Handles,
@@ -472,6 +475,7 @@ type Execute = fn(
 /// so that even a planner regression cannot reach a host network backend.
 #[derive(Clone, Copy)]
 struct Execution<'a> {
+    stop: StopSteps,
     query: UnitQuery<'a>,
     scan: fn(&Layout, &handles::Handles) -> (Scan, Vec<String>),
     execute: Execute,
@@ -494,7 +498,7 @@ fn stop_then_act_with(
         .filter(|s| s.is_stop())
         .cloned()
         .partition(|s| matches!(s, Step::DisableUnit(_)));
-    let mut results = exec::stop(layout, &stops, err, quiet);
+    let mut results = (backend.stop)(layout, &stops, err, quiet);
     let units: Vec<String> = if scan::systemd_booted() {
         layout.units.clone()
     } else {
@@ -504,7 +508,7 @@ fn stop_then_act_with(
     // [`crate::quiesce`]): the stop runs with each unit's own settings.
     // Every exit from here unmasks ([`crate::quiesce::RuntimeMask`]'s drop).
     let mut mask = crate::quiesce::mask(&units)?;
-    results.extend(exec::stop(layout, &halts, err, quiet));
+    results.extend((backend.stop)(layout, &halts, err, quiet));
     stops.extend(halts);
     let stopped = |msg: String| format!("{msg}: the units were stopped, nothing was removed");
     mask.apply().map_err(stopped)?;
