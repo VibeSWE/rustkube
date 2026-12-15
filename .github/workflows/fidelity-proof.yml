@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg, neg11, pos]   # r12: NEG wave5 75adf0c20, NEG11 r11 69c6feba1 (audited head), POS r12
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -88,7 +88,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg, neg11, pos]   # r12: NEG wave5 75adf0c20, NEG11 r11 69c6feba1 (audited head), POS r12
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -148,13 +148,13 @@ jobs:
       - name: Pair verdict
         run: |
           set -uo pipefail
-          python3 -I - res/fidelity-proof-neg/cases.txt res/fidelity-proof-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/fidelity-proof-neg/cases.txt res/fidelity-proof-pos/cases.txt res/fidelity-proof-neg11/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           from collections import defaultdict
           def load(p):
               d = {}
               try:
-                  for l in open(p):
+                  for l in open(p, encoding="utf-8", errors="replace"):
                       f = l.rstrip("\n").split(None, 4)
                       if len(f) >= 3 and f[0] == "CASE":
                           tag = f[3] if len(f) > 3 and f[3].startswith("[") and f[3].endswith("]") else "(untagged)"
@@ -162,13 +162,13 @@ jobs:
               except OSError:
                   pass
               return d
-          neg, pos = load(sys.argv[1]), load(sys.argv[2])
-          print("| case | tag | neg (wave5) | pos (r11) | pair |\n|---|---|---|---|---|")
+          neg, pos, n11 = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
+          print("| case | tag | neg (wave5) | neg11 (r11) | pos (r12) | pair vs neg | vs neg11 |\n|---|---|---|---|---|---|---|")
           bad, counted = 0, 0
           per_tag = defaultdict(lambda: defaultdict(int))
-          for c in sorted(set(neg) | set(pos)):
-              n, p = neg.get(c, ("-", ""))[0], pos.get(c, ("-", ""))[0]
-              tag = (pos.get(c) or neg.get(c))[1]
+          for c in sorted(set(neg) | set(pos) | set(n11)):
+              n, p, m = neg.get(c, ("-", ""))[0], pos.get(c, ("-", ""))[0], n11.get(c, ("-", ""))[0]
+              tag = (pos.get(c) or neg.get(c) or n11.get(c))[1]
               if c.endswith("_info"):
                   v = "INFO"
               elif p == "-" and c + "_agent_unavailable_info" in pos:
@@ -184,7 +184,8 @@ jobs:
                   else:
                       v = "UNPROVEN (NEG did not run)"
               per_tag[tag][v.split(" (")[0]] += 1
-              print(f"| {c} | {tag} | {n} | {p} | {v} |")
+              v11 = "-" if c.endswith("_info") else ("PROVEN" if p == "PASS" and m == "FAIL" else ("NOT DISCRIMINATING" if p == m == "PASS" else ("POS FAIL" if p != "PASS" else "UNPROVEN")))
+              print(f"| {c} | {tag} | {n} | {m} | {p} | {v} | {v11} |")
           print("\n| tag | results |\n|---|---|")
           for tag in sorted(per_tag):
               print(f"| {tag} | " + ", ".join(f"{k} {v}" for k, v in sorted(per_tag[tag].items())) + " |")

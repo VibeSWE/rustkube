@@ -33,6 +33,13 @@
 #                                               (not counted; the verdict shows it as INFO)
 #   *_info                                      raw evidence (import / export JSON, rejects, sha lists, PV JSON)
 #
+# r12 rows (coordinator 2026-12-15, HELD until fidelity r12 READY; audit2 r11 CHANGES REQUIRED): a third adoptable PV
+#   ($PVC_, storage class fast-local) in the K3s source; scenario copies of the imported data dir, one mutation each:
+#   [RC16FA-11-R11-01] provisioned-by annotation removed (uid/spec kept) -> export exit 6 + nothing written (fresh --out),
+#   and exit 6 with the published good pair byte-identical under --force and --force --skip-rejects; a same-name
+#   replacement with another hostPath source -> exit 6; control: an unrelated unrecorded hostPath PV exports (exit 0, not
+#   converted) and comes back unchanged from a K3s restore. [RC16FA-11-R11-02] local CSI PV, origin unset, handle pvc-a,
+#   path .../pvc-b -> exit 6; control: origin provisioned with the canonical path exports (converted, path kept).
 # ASSUMPTIONS (r11 is not pushed; flags and semantics are read from r10b 01859da5f and wave5 1105fe6be):
 #   A1 export-snapshot flags: <RKSNAP> --fence-rev R --out FILE [--force] --target-provider identity
 #      --k3s-bootstrap-from SNAP -o json (both r10b and wave5 accept them); r11 keeps them.
@@ -48,7 +55,11 @@ set -uo pipefail
 SIDE=$1; BIN=$2; O=$3; K=$4; K3S=$5; POD_IMAGE=${6:-registry.k8s.io/e2e-test-images/busybox:1.36.1-1}
 # audit2 ledger ids (coordinator 2026-12-14); [parity] = general evidence; INFO / *_info lines carry no tag
 declare -A TAG=([fid_same_name_recreated_pv_refused]="[RC16FA-11-B]" [fid_refused_export_keeps_previous_restore_pair]="[RC16FA-11-F]"
-  [fid_unchanged_adopted_pv_exports_directory]="[parity]" [fid_k3s_restore_missing_dir_fails_mount]="[parity]")
+  [fid_unchanged_adopted_pv_exports_directory]="[parity]" [fid_k3s_restore_missing_dir_fails_mount]="[parity]"
+  [fid_r12_annotation_removed_refused_default]="[RC16FA-11-R11-01]" [fid_r12_annotation_removed_refused_force_pair_kept]="[RC16FA-11-R11-01]"
+  [fid_r12_annotation_removed_refused_force_skip_rejects_pair_kept]="[RC16FA-11-R11-01]" [fid_r12_same_name_replacement_other_source_refused]="[RC16FA-11-R11-01]"
+  [fid_r12_unrecorded_hostpath_exports]="[RC16FA-11-R11-01]" [fid_r12_unrecorded_hostpath_restored_unchanged]="[RC16FA-11-R11-01]"
+  [fid_r12_local_csi_no_origin_path_mismatch_refused]="[RC16FA-11-R11-02]" [fid_r12_local_csi_provisioned_canonical_exports]="[RC16FA-11-R11-02]")
 mkdir -p "$O"; : >"$O/cases.txt"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/fid.log"; }
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
@@ -59,8 +70,13 @@ NODE=fid-node
 LPROOT=/var/lib/rancher/k3s/storage   # K3s's default local-path root; K3s here runs with its own --data-dir
 PVA=pvc-f1d0a000-0000-4000-8000-00000000000a; PVCA=data-a; DIRA=$LPROOT/${PVA}_default_$PVCA
 PVB=pvc-f1d0b000-0000-4000-8000-00000000000b; PVCB=data-b; DIRB=$LPROOT/${PVB}_default_$PVCB
+PVC_=pvc-f1d0c000-0000-4000-8000-00000000000c; PVCC=data-c; DIRC=$LPROOT/${PVC_}_default_$PVCC   # r12: custom class fast-local
+R12_CASES=(fid_r12_annotation_removed_refused_default fid_r12_annotation_removed_refused_force_pair_kept
+  fid_r12_annotation_removed_refused_force_skip_rejects_pair_kept fid_r12_same_name_replacement_other_source_refused
+  fid_r12_local_csi_no_origin_path_mismatch_refused fid_r12_local_csi_provisioned_canonical_exports
+  fid_r12_unrecorded_hostpath_exports fid_r12_unrecorded_hostpath_restored_unchanged)
 CASES=(fid_same_name_recreated_pv_refused fid_unchanged_adopted_pv_exports_directory
-  fid_refused_export_keeps_previous_restore_pair fid_k3s_restore_missing_dir_fails_mount)
+  fid_refused_export_keeps_previous_restore_pair fid_k3s_restore_missing_dir_fails_mount "${R12_CASES[@]}")
 fail_all() { local c; for c in "${CASES[@]}"; do case_line "$c" FAIL "$*"; done; }
 DIR=""   # data dir of the running RustKube server (k() reads its admin.kubeconfig)
 k() { sudo "$K" --kubeconfig "$DIR/admin.kubeconfig" --request-timeout=20s "$@"; }
@@ -131,17 +147,18 @@ log "[setup] K3s v1.37.3 source (embedded etcd, no agent)"
 if ! start_k3s k3s-source --cluster-init --disable-agent; then
   fail_all "setup: K3s source did not start (k3s-source.log)"; exit 0
 fi
-mkpair() { # <pv> <pvc> <dir>
+mkpair() { # <pv> <pvc> <dir> [storage class, default local-path]
+  local sc=${4:-local-path}
   kk create -f - >>"$O/k3s-source-setup.txt" 2>&1 <<EOF || return 1
 {"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"$2","namespace":"default"},
- "spec":{"accessModes":["ReadWriteOnce"],"storageClassName":"local-path","volumeName":"$1","resources":{"requests":{"storage":"1Gi"}}}}
+ "spec":{"accessModes":["ReadWriteOnce"],"storageClassName":"$sc","volumeName":"$1","resources":{"requests":{"storage":"1Gi"}}}}
 EOF
   local uid; uid=$(kk get pvc "$2" -n default -o 'jsonpath={.metadata.uid}') || return 1
   kk create -f - >>"$O/k3s-source-setup.txt" 2>&1 <<EOF
 {"apiVersion":"v1","kind":"PersistentVolume","metadata":{"name":"$1",
   "annotations":{"pv.kubernetes.io/provisioned-by":"rancher.io/local-path","local.path.provisioner/selected-node":"$NODE"}},
  "spec":{"capacity":{"storage":"1Gi"},"accessModes":["ReadWriteOnce"],"persistentVolumeReclaimPolicy":"Retain",
-  "storageClassName":"local-path","volumeMode":"Filesystem","hostPath":{"path":"$3","type":"DirectoryOrCreate"},
+  "storageClassName":"$sc","volumeMode":"Filesystem","hostPath":{"path":"$3","type":"DirectoryOrCreate"},
   "claimRef":{"apiVersion":"v1","kind":"PersistentVolumeClaim","namespace":"default","name":"$2","uid":"$uid"},
   "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["$NODE"]}]}]}}}}
 EOF
@@ -149,8 +166,9 @@ EOF
 src_ok=1
 mkpair "$PVA" "$PVCA" "$DIRA" || src_ok=0
 mkpair "$PVB" "$PVCB" "$DIRB" || src_ok=0
+mkpair "$PVC_" "$PVCC" "$DIRC" fast-local || src_ok=0
 for _ in $(seq 1 60); do
-  [ "$(kk get pv "$PVA" "$PVB" -o 'jsonpath={.items[*].status.phase}' 2>/dev/null)" = "Bound Bound" ] && break; sleep 1
+  [ "$(kk get pv "$PVA" "$PVB" "$PVC_" -o 'jsonpath={.items[*].status.phase}' 2>/dev/null)" = "Bound Bound Bound" ] && break; sleep 1
 done
 kk get pv,pvc -A -o json >"$O/k3s-source-pv.json" 2>&1
 SRC_UID_A=$(kk get pv "$PVA" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
@@ -176,6 +194,7 @@ case_line rk_imported_pvs_info PASS "on RustKube after import: $(jq -c '[.items[
 stop_srv
 FR_GOOD=$(save_snap "$RK" "$W/good.rksnap" "$O/save-good.json")
 if ! [[ "$FR_GOOD" =~ ^[0-9]+$ ]]; then fail_all "setup: ctl snapshot save (good) failed: $(tail -2 "$O/save-good.err" | oneline 160)"; exit 0; fi
+sudo cp -a "$RK" "$W/rk-base" || log "r12: copy of the imported data dir failed"   # r12 scenarios start from here
 
 # Recreate pvB with the same name: everything but server-assigned metadata and status is kept (assumption A2).
 BAD_OK=0
@@ -231,6 +250,121 @@ else
   why="first export exit 0 ($(grep -c '^entry' "$O/c3-before.txt") entries, $(grep -c '^sha256' "$O/c3-before.txt") files); --force export of the recreated-pvB snapshot to the same --out exit $x3b; file set + sha256 + link targets unchanged: $same"
   if [ $x3b != 0 ] && [ $same = yes ]; then case_line "$id" PASS "$why"
   else case_line "$id" FAIL "$why (want nonzero and byte-identical previous pair; diff: $(diff "$O/c3-before.txt" "$O/c3-after.txt" | oneline 300))"; fi
+fi
+
+# ---------------------------------------------------------------- r12 rows (coordinator 2026-12-15, audit2 r11 R11-01 / R11-02)
+# Each scenario: a copy of the imported data dir taken right after good.rksnap (rk-base), booted with the side bytes,
+# one API mutation, stopped, saved; exported on its own so no other refusal can be the reason.
+scen() { # <name> <mutator> -> prints the fence rev of $W/<name>.rksnap (empty on failure)
+  local d=$W/rk-$1 mrc
+  sudo rm -rf "${d:?}"; sudo cp -a "$W/rk-base" "$d" || return 1
+  start_srv "$BIN" "$d" "rk-$1" >/dev/null || return 1
+  "$2" >"$O/$1-mutate.txt" 2>&1; mrc=$?
+  stop_srv >/dev/null
+  [ "$mrc" = 0 ] || return 1
+  save_snap "$d" "$W/$1.rksnap" "$O/save-$1.json"
+}
+recreate() { # <pv-json-file> : delete the live PV (finalizers cleared) and create the given object under the same name
+  local n; n=$(jq -r '.metadata.name' "$1")
+  k delete pv "$n" --wait=false; k patch pv "$n" --type=merge -p '{"metadata":{"finalizers":null}}'
+  for _ in $(seq 1 30); do k get pv "$n" >/dev/null 2>&1 || break; sleep 1; done
+  k create -f "$1"
+}
+strip_srv() { jq 'del(.status, .metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.managedFields,
+  .metadata.finalizers, .metadata.deletionTimestamp, .metadata.deletionGracePeriodSeconds, .metadata.generation, .metadata.selfLink)'; }
+m_annot() {   # R11-01 (a): remove ONLY pv.kubernetes.io/provisioned-by from the recorded custom-class adopted PV
+  k get pv "$PVC_" -o json >"$O/annot-before.json"
+  k annotate pv "$PVC_" pv.kubernetes.io/provisioned-by- || return 1
+  k get pv "$PVC_" -o json >"$O/annot-after.json"
+  [ "$(jq -r '.metadata.uid' "$O/annot-before.json")" = "$(jq -r '.metadata.uid' "$O/annot-after.json")" ] || return 1
+  [ "$(jq -r '.metadata.annotations["pv.kubernetes.io/provisioned-by"] // "absent"' "$O/annot-after.json")" = absent ] || return 1
+  [ "$(jq -c '.spec' "$O/annot-before.json")" = "$(jq -c '.spec' "$O/annot-after.json")" ]
+}
+m_replace() { # R11-01 (b): same-name replacement with a different source (other host directory), outside the predicate
+  k get pv "$PVC_" -o json | strip_srv | jq --arg p "$LPROOT/fid-other-dir" \
+    'del(.metadata.annotations["pv.kubernetes.io/provisioned-by"]) | .spec.hostPath.path = $p' >"$O/replace-new.json" || return 1
+  recreate "$O/replace-new.json" || return 1
+  k get pv "$PVC_" -o json >"$O/replace-after.json"
+  [ "$(jq -r '.spec.hostPath.path' "$O/replace-after.json")" = "$LPROOT/fid-other-dir" ]
+}
+csipv() { # <name> <handle> <path> [origin]
+  local attrs; attrs=$(jq -cn --arg p "$3" --arg o "${4:-}" '{"local.csi.rustkube.io/path": $p} + (if $o == "" then {} else {"local.csi.rustkube.io/origin": $o} end)')
+  k create -f - <<EOF
+{"apiVersion":"v1","kind":"PersistentVolume","metadata":{"name":"$1"},
+ "spec":{"capacity":{"storage":"1Gi"},"accessModes":["ReadWriteOnce"],"persistentVolumeReclaimPolicy":"Retain","volumeMode":"Filesystem",
+  "csi":{"driver":"local.csi.rustkube.io","volumeHandle":"$2","volumeAttributes":$attrs},
+  "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["$NODE"]}]}]}}}}
+EOF
+}
+CSIV=/var/lib/rustkube/csi-local/volumes
+m_csi_noorigin() { csipv fid-csi-a pvc-a "$CSIV/pvc-b"; }               # R11-02: origin unset, handle pvc-a, path .../pvc-b
+m_csi_prov() { csipv fid-csi-c pvc-c "$CSIV/pvc-c" provisioned; }       # R11-02 control: provisioned, canonical path
+m_plain() {   # an unrelated, unrecorded hostPath PV (no provisioner annotation, its own class): passes through unchanged
+  k create -f - <<EOF || return 1
+{"apiVersion":"v1","kind":"PersistentVolume","metadata":{"name":"fid-plain","labels":{"fid":"plain"}},
+ "spec":{"capacity":{"storage":"1Gi"},"accessModes":["ReadWriteOnce"],"persistentVolumeReclaimPolicy":"Retain","storageClassName":"manual",
+  "volumeMode":"Filesystem","hostPath":{"path":"/srv/fid-plain","type":"DirectoryOrCreate"}}}
+EOF
+  k get pv fid-plain -o json >"$O/plain-rk.json"
+}
+expect6_fresh() { # <id> <snap> <fr> <pv-name> <what>
+  local id=$1 d=$W/x-$1 x left named=no
+  sudo rm -rf "${d:?}"; sudo mkdir -p "$d"
+  export_snap "$2" "$3" "$d/k3s.db" "$O/$1-export.json"; x=$?
+  left=$(sudo find "$d" -mindepth 1 -printf '%y %P\n' | sort)
+  cat "$O/$1-export.json" "$O/$1-export.err" | grep -qF "$4" && named=yes
+  local why="$5: export (fresh --out) exit $x; names $4: $named; entries left: $(printf '%s' "$left" | grep -c .) ($(printf '%s' "$left" | oneline 120)); $(jq -c '.error // empty' "$O/$1-export.json" 2>/dev/null | cut -c1-200)"
+  if [ "$x" = 6 ] && [ $named = yes ] && [ -z "$left" ]; then case_line "$id" PASS "$why"; else case_line "$id" FAIL "$why (want exit 6, $4 named, nothing written)"; fi
+}
+expect6_pair() { # <id> <snap> <fr> <what> <flags...> : onto a published good pair; want exit 6 and the pair byte-identical
+  local id=$1 snap=$2 fr=$3 what=$4 d=$W/p-$1 xa x same=no; shift 4
+  sudo rm -rf "${d:?}"; sudo mkdir -p "$d"
+  export_snap "$W/good.rksnap" "$FR_GOOD" "$d/k3s.db" "$O/$id-good.json"; xa=$?
+  if [ "$xa" != 0 ]; then case_line "$id" FAIL "setup: the good export to publish the pair failed exit $xa: $(tail -2 "$O/$id-good.err" | oneline 160)"; return; fi
+  tree_sums "$d" >"$O/$id-before.txt"
+  export_snap "$snap" "$fr" "$d/k3s.db" "$O/$id-export.json" "$@"; x=$?
+  tree_sums "$d" >"$O/$id-after.txt"; cmp -s "$O/$id-before.txt" "$O/$id-after.txt" && same=yes
+  local why="$what: good pair published ($(grep -c '^entry' "$O/$id-before.txt") entries), then export $* exit $x; pair byte-identical: $same; $(jq -c '.error // empty' "$O/$id-export.json" 2>/dev/null | cut -c1-200)"
+  if [ "$x" = 6 ] && [ $same = yes ]; then case_line "$id" PASS "$why"
+  else case_line "$id" FAIL "$why (want exit 6, pair unchanged; diff: $(diff "$O/$id-before.txt" "$O/$id-after.txt" | oneline 200))"; fi
+}
+expect0() { # <id> <snap> <fr> <pv-name> <what> <jq check on the export JSON, true = ok>
+  local id=$1 d=$W/x-$1 x chk
+  sudo rm -rf "${d:?}"; sudo mkdir -p "$d"
+  export_snap "$2" "$3" "$d/k3s.db" "$O/$1-export.json"; x=$?
+  chk=$(jq -r "$6" "$O/$1-export.json" 2>/dev/null || echo false)
+  local why="$5: export exit $x; check ($6) = $chk; converted: $(jq -c '[.converted_local_pvs[]? | {name, path, target_kind}]' "$O/$1-export.json" 2>/dev/null | cut -c1-240) $(tail -2 "$O/$1-export.err" | oneline 160)"
+  if [ "$x" = 0 ] && [ "$chk" = true ] && sudo test -e "$d/k3s.db"; then case_line "$id" PASS "$why"; else case_line "$id" FAIL "$why (want exit 0 and the check true)"; fi
+}
+if ! sudo test -d "$W/rk-base"; then
+  for c in "${R12_CASES[@]}"; do case_line "$c" FAIL "setup: no copy of the imported data dir"; done
+else
+  FR=$(scen annot m_annot)
+  if [[ "$FR" =~ ^[0-9]+$ ]]; then
+    W1="recorded adopted local-path PV $PVC_ (class fast-local, Retain, DirectoryOrCreate) with only pv.kubernetes.io/provisioned-by removed (uid + spec unchanged)"
+    expect6_fresh fid_r12_annotation_removed_refused_default "$W/annot.rksnap" "$FR" "$PVC_" "$W1"
+    expect6_pair fid_r12_annotation_removed_refused_force_pair_kept "$W/annot.rksnap" "$FR" "$W1" --force
+    expect6_pair fid_r12_annotation_removed_refused_force_skip_rejects_pair_kept "$W/annot.rksnap" "$FR" "$W1" --force --skip-rejects
+  else for c in fid_r12_annotation_removed_refused_default fid_r12_annotation_removed_refused_force_pair_kept fid_r12_annotation_removed_refused_force_skip_rejects_pair_kept; do
+    case_line "$c" FAIL "setup: annotation removal scenario failed ($(oneline 200 <"$O/annot-mutate.txt" 2>/dev/null))"; done; fi
+  FR=$(scen replace m_replace)
+  if [[ "$FR" =~ ^[0-9]+$ ]]; then expect6_fresh fid_r12_same_name_replacement_other_source_refused "$W/replace.rksnap" "$FR" "$PVC_" \
+      "same-name replacement of $PVC_ (new uid, no provisioner annotation, hostPath $LPROOT/fid-other-dir)"
+  else case_line fid_r12_same_name_replacement_other_source_refused FAIL "setup: replacement scenario failed ($(oneline 200 <"$O/replace-mutate.txt" 2>/dev/null))"; fi
+  FR=$(scen csinoorigin m_csi_noorigin)
+  if [[ "$FR" =~ ^[0-9]+$ ]]; then expect6_fresh fid_r12_local_csi_no_origin_path_mismatch_refused "$W/csinoorigin.rksnap" "$FR" fid-csi-a \
+      "local.csi.rustkube.io PV fid-csi-a, origin unset, volumeHandle pvc-a, path $CSIV/pvc-b, pinned to $NODE"
+  else case_line fid_r12_local_csi_no_origin_path_mismatch_refused FAIL "setup: CSI PV create failed ($(oneline 200 <"$O/csinoorigin-mutate.txt" 2>/dev/null))"; fi
+  FR=$(scen csiprov m_csi_prov)
+  if [[ "$FR" =~ ^[0-9]+$ ]]; then expect0 fid_r12_local_csi_provisioned_canonical_exports "$W/csiprov.rksnap" "$FR" fid-csi-c \
+      "control: local.csi.rustkube.io PV fid-csi-c, origin provisioned, volumeHandle pvc-c, path $CSIV/pvc-c" \
+      "[.converted_local_pvs[]? | select(.name == \"fid-csi-c\" and .path == \"$CSIV/pvc-c\")] | length == 1"
+  else case_line fid_r12_local_csi_provisioned_canonical_exports FAIL "setup: CSI PV create failed ($(oneline 200 <"$O/csiprov-mutate.txt" 2>/dev/null))"; fi
+  FR_PLAIN=$(scen plain m_plain)
+  if [[ "$FR_PLAIN" =~ ^[0-9]+$ ]]; then expect0 fid_r12_unrecorded_hostpath_exports "$W/plain.rksnap" "$FR_PLAIN" fid-plain \
+      "unrelated unrecorded hostPath PV fid-plain (/srv/fid-plain, DirectoryOrCreate, class manual)" \
+      "[.converted_local_pvs[]? | select(.name == \"fid-plain\")] | length == 0"
+  else case_line fid_r12_unrecorded_hostpath_exports FAIL "setup: plain PV create failed ($(oneline 200 <"$O/plain-mutate.txt" 2>/dev/null))"; fi
 fi
 
 # ---------------------------------------------------------------- cases 2 + 4: restore the good export into K3s
@@ -306,4 +440,19 @@ EOF
   fi
 fi
 stop_k3s
+# ---------------------------------------------------------------- r12: the unrecorded hostPath PV restored into K3s unchanged
+id=fid_r12_unrecorded_hostpath_restored_unchanged
+if [[ "${FR_PLAIN:-}" =~ ^[0-9]+$ ]] && sudo test -e "$W/x-fid_r12_unrecorded_hostpath_exports/k3s.db"; then
+  sudo timeout 600 "$K3S" server --data-dir "$KD" --https-listen-port "$K3S_PORT" --cluster-reset \
+    --cluster-reset-restore-path "$W/x-fid_r12_unrecorded_hostpath_exports/k3s.db" --disable-agent \
+    --disable traefik,servicelb,metrics-server,coredns,local-storage >"$O/k3s-reset-plain.log" 2>&1; rp=$?
+  if [ $rp = 0 ] && start_k3s k3s-restored-plain --disable-agent; then
+    kk get pv fid-plain -o json >"$O/plain-k3s.json" 2>&1
+    want=$(jq -c '{uid: .metadata.uid, labels: .metadata.labels, spec: (.spec | {hostPath, persistentVolumeReclaimPolicy, storageClassName, capacity, accessModes})}' "$O/plain-rk.json" 2>/dev/null)
+    got=$(jq -c '{uid: .metadata.uid, labels: .metadata.labels, spec: (.spec | {hostPath, persistentVolumeReclaimPolicy, storageClassName, capacity, accessModes})}' "$O/plain-k3s.json" 2>/dev/null)
+    why="fid-plain on RustKube: $(cut -c1-220 <<<"$want") | on the restored K3s: $(cut -c1-220 <<<"$got")"
+    if [ -n "$want" ] && [ "$want" = "$got" ]; then case_line "$id" PASS "$why"; else case_line "$id" FAIL "$why (want identical)"; fi
+  else case_line "$id" FAIL "setup: K3s restore of the plain export failed (cluster-reset exit $rp; k3s-reset-plain.log, k3s-restored-plain.log)"; fi
+  stop_k3s
+else case_line "$id" FAIL "setup: no plain export to restore (fid_r12_unrecorded_hostpath_exports)"; fi
 exit 0
