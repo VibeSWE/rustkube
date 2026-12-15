@@ -2406,13 +2406,15 @@ fn watch_headers(
         http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, private"),
     );
-    resp.headers_mut().insert(
-        http::header::VARY,
-        HeaderValue::from_static("Accept-Encoding"),
-    );
     if let Some(ce) = encoding.header_value() {
         resp.headers_mut()
             .insert(http::header::CONTENT_ENCODING, HeaderValue::from_static(ce));
+        // Match upstream kube-apiserver / rest.rs: only emit `Vary: Accept-Encoding`
+        // when the watch stream is actually compressed (not on identity watches).
+        resp.headers_mut().insert(
+            http::header::VARY,
+            HeaderValue::from_static("Accept-Encoding"),
+        );
     }
     for w in warnings.iter().take(rk_wire::json::MAX_FIELD_DIAGNOSTICS) {
         if let Some(v) = warning_value(w) {
@@ -5132,10 +5134,7 @@ mod tests {
                 .headers()
                 .contains_key(http::header::CONTENT_ENCODING)
         );
-        assert_eq!(
-            id_resp.headers().get(http::header::VARY),
-            Some(&HeaderValue::from_static("Accept-Encoding"))
-        );
+        assert!(!id_resp.headers().contains_key(http::header::VARY));
 
         let na = watch_not_acceptable("application/json");
         assert_eq!(na.status(), StatusCode::NOT_ACCEPTABLE);
