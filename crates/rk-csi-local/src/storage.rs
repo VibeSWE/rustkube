@@ -4,7 +4,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::ffi::CStr;
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -100,7 +101,7 @@ impl CloneMethod {
 /// Statistics of one [`clone_tree_fd`] run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CloneStats {
-    /// Regular files cloned.
+    /// Regular files cloned (one per distinct inode).
     pub files: u64,
     /// Of which shared via `FICLONE`.
     pub reflinked: u64,
@@ -108,7 +109,7 @@ pub struct CloneStats {
     pub copied: u64,
     /// Apparent bytes.
     pub bytes: u64,
-    /// Special files (sockets, fifos, devices) skipped.
+    /// Always zero for successful clones. Unsupported entries abort the walk.
     pub skipped: u64,
     /// Order-independent fingerprint of the source tree as it was read
     /// (path, inode, size, mode and `ctime` of every entry): compare with a
@@ -241,6 +242,35 @@ fn reopen_dir(fd: BorrowedFd<'_>) -> Result<OwnedFd, Status> {
         .map_err(|e| error::io("reopen directory", &e.into()))
 }
 
+/// First destination name for a multiply linked inode. Keep names instead
+/// of open files so a tree with many hard links cannot exhaust the fd limit.
+struct HardLink {
+    parent: Vec<u8>,
+    name: CString,
+}
+
+impl HardLink {
+    fn link(&self, root: BorrowedFd<'_>, dir: BorrowedFd<'_>, name: &CStr) -> Result<(), Status> {
+        use rfs::ResolveFlags;
+        let parent = rfs::openat2(
+            root,
+            self.parent.as_slice(),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )
+        .map_err(|e| error::io("open cloned hard link parent", &e.into()))?;
+        rfs::linkat(
+            &parent,
+            self.name.as_c_str(),
+            dir,
+            name,
+            rfs::AtFlags::empty(),
+        )
+        .map_err(|e| error::io("link cloned file", &e.into()))
+    }
+}
+
 /// Walks `src` (and, with `dst`, clones it). Every entry is reached with
 /// `*at` syscalls relative to its already-verified parent directory fd and
 /// opened with `O_NOFOLLOW`: a directory swapped for a symlink (or moved)
@@ -257,6 +287,7 @@ fn walk(
         Some(d) => Some(reopen_dir(d)?),
         None => None,
     };
+    let mut links = BTreeMap::<(u64, u64), HardLink>::new();
     let mut path: Vec<u8> = Vec::new();
     let mut stack = vec![Frame::open(reopen_dir(src)?, dst_root, 0, None)?];
     loop {
@@ -266,8 +297,12 @@ fn walk(
         };
         let Some(entry) = top.dir.read() else {
             if let Some(done) = stack.pop() {
-                if let (Some(d), Some(st)) = (&done.dst, &done.attrs) {
-                    copy_attrs_fd(d, st);
+                if let Some(d) = done.dst {
+                    if let Some(st) = done.attrs {
+                        copy_attrs_fd(&d, &st)?;
+                    }
+                    // Postorder includes the staged root, which has no attrs.
+                    rfs::fsync(&d).map_err(|e| error::io("fsync clone directory", &e.into()))?;
                 }
             }
             continue;
@@ -321,11 +356,46 @@ fn walk(
             }
             rfs::FileType::RegularFile => {
                 scan.bytes = scan.bytes.saturating_add(size_of_stat(&st));
-                if let Some(d) = ddir {
+                if let (Some(root), Some(d)) = (dst, ddir) {
+                    if st.st_nlink > 1 {
+                        if let Some(first) = links.get(&dev_ino(&st)) {
+                            first.link(root, d, name)?;
+                            continue;
+                        }
+                        // Fingerprint paths have a leading slash. Keep the
+                        // parent relative to the pinned destination root.
+                        links.insert(
+                            dev_ino(&st),
+                            HardLink {
+                                parent: path.get(1..top.plen).unwrap_or(b".").to_vec(),
+                                name: name.to_owned(),
+                            },
+                        );
+                    }
                     clone_file_at(sdir, d, name, &st, allow_copy, stats)?;
                 }
             }
-            _ => stats.skipped += 1,
+            rfs::FileType::Fifo => {
+                if let Some(d) = ddir {
+                    rfs::mkfifoat(d, name, Mode::RUSR)
+                        .map_err(|e| error::io("create cloned FIFO", &e.into()))?;
+                    let fifo = rfs::openat(
+                        d,
+                        name,
+                        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| error::io("open cloned FIFO", &e.into()))?;
+                    copy_attrs_fd(&fifo, &st)?;
+                }
+            }
+            kind if ddir.is_some() => {
+                return Err(error::status(
+                    Code::FailedPrecondition,
+                    format!("cannot clone unsupported {kind:?} entry {name:?}"),
+                ));
+            }
+            _ => {} // Usage and fingerprint scans still count special entries.
         }
     }
     Ok(())
@@ -383,6 +453,7 @@ fn clone_file_at(
         Mode::from_raw_mode(0o600),
     )
     .map_err(|e| error::io("create clone", &e.into()))?;
+    let mut dst = File::from(dst);
     let len = size_of_stat(&fst);
     stats.files += 1;
     stats.bytes += len;
@@ -405,38 +476,54 @@ fn clone_file_at(
                     ),
                 ));
             } else {
-                let (mut s, mut d) = (File::from(src), File::from(dst));
-                io::copy(&mut s, &mut d).map_err(|e| error::io("copy", &e))?;
-                d.sync_all().map_err(|e| error::io("fsync clone", &e))?;
+                io::copy(&mut File::from(src), &mut dst).map_err(|e| error::io("copy", &e))?;
                 stats.copied += 1;
-                copy_attrs_fd(&d, &fst);
-                return Ok(());
             }
         }
     }
-    copy_attrs_fd(&dst, &fst);
-    Ok(())
+    copy_attrs_fd(&dst, &fst)?;
+    dst.sync_all().map_err(|e| error::io("fsync clone", &e))
 }
 
-fn copy_attrs_fd(fd: impl AsFd, st: &rfs::Stat) {
+fn copy_attrs_fd(fd: impl AsFd, st: &rfs::Stat) -> Result<(), Status> {
     // Best effort: an unprivileged driver cannot chown to other users.
     drop(std::os::unix::fs::fchown(
         &fd,
         Some(st.st_uid),
         Some(st.st_gid),
     ));
-    rfs::fchmod(&fd, Mode::from_raw_mode(st.st_mode & 0o7777)).ok();
+    rfs::fchmod(&fd, Mode::from_raw_mode(st.st_mode & 0o7777))
+        .map_err(|e| error::io("chmod clone", &e.into()))?;
+    let times = rfs::Timestamps {
+        last_access: rfs::Timespec {
+            tv_sec: st.st_atime,
+            tv_nsec: st
+                .st_atime_nsec
+                .try_into()
+                .map_err(|e| error::internal("clone atime", e))?,
+        },
+        last_modification: rfs::Timespec {
+            tv_sec: st.st_mtime,
+            tv_nsec: st
+                .st_mtime_nsec
+                .try_into()
+                .map_err(|e| error::internal("clone mtime", e))?,
+        },
+    };
+    rfs::futimens(fd, &times).map_err(|e| error::io("set clone timestamps", &e.into()))
 }
 
 /// Clones the directory tree pinned by `src` into the (existing, empty)
 /// directory pinned by `dst` without following symlinks: regular files via
 /// `FICLONE` (falling back to a byte copy only when `allow_copy`),
-/// directories recreated, symlinks recreated verbatim, modes preserved,
+/// regular hard links preserved, directories and FIFOs recreated,
+/// symlinks recreated verbatim, modes preserved,
 /// ownership preserved best-effort. Both fds may be `O_PATH`.
 ///
 /// # Errors
 /// I/O failures; `FAILED_PRECONDITION` when a reflink is impossible and
-/// `allow_copy` is false; `ABORTED` when the source changed under the walk.
+/// `allow_copy` is false or an entry is unsupported; `ABORTED` when
+/// the source changed under the walk.
 pub fn clone_tree_fd(
     src: BorrowedFd<'_>,
     dst: BorrowedFd<'_>,
