@@ -1512,6 +1512,10 @@ impl CsiVolumeHost for NodeCsi {
     fn mark_volumes_reported_in_use(&self, names: &[String]) {
         self.manager.mark_volumes_reported_in_use(names);
     }
+
+    fn pod_uids_with_state(&self) -> Result<Vec<String>, Error> {
+        csi_pod_uids(&self.root)
+    }
 }
 
 /// Upstream `local` `WarnAlreadyMountedVolume`: a pod joining an adopted
@@ -1562,11 +1566,94 @@ fn warn_shared_fs_group_conflicts(
     }
 }
 
-/// Stand-in host when the driver could not start: CSI volumes fail with
-/// the start-up reason (retried by the pod worker); teardown has nothing
-/// to do.
+/// UIDs of the pods with a directory under `<csi_root>/pods` (rc17 audit2
+/// PR52-A2-07-R2-02): the CSI state the kubelet's orphan sweep must keep
+/// tearing down. A missing directory is no pods; any other error is
+/// propagated (the sweep stays pending).
+fn csi_pod_uids(csi_root: &Path) -> Result<Vec<String>, Error> {
+    let dir = csi_root.join("pods");
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(vol_err(&format!("list {}", dir.display()), e)),
+    };
+    let mut out = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|e| vol_err(&format!("list {}", dir.display()), e))?;
+        if let Ok(name) = entry.file_name().into_string() {
+            if !name.starts_with('.') {
+                out.push(name);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `<csi_root>` still holds CSI volume state: a pod directory or a
+/// global (stage) record of any driver (`Err` when that cannot be read).
+fn has_csi_state(csi_root: &Path) -> Result<bool, Error> {
+    if !csi_pod_uids(csi_root)?.is_empty() {
+        return Ok(true);
+    }
+    let plugins = rk_volume_manager::KubeletPaths::new(csi_root.to_path_buf()).csi_plugins_dir();
+    match std::fs::read_dir(&plugins) {
+        Ok(mut rd) => rd
+            .next()
+            .transpose()
+            .map(|e| e.is_some())
+            .map_err(|e| vol_err(&format!("list {}", plugins.display()), e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(vol_err(&format!("list {}", plugins.display()), e)),
+    }
+}
+
+/// Stand-in host when the node CSI stack could not start: CSI volumes fail
+/// with the start-up reason (retried by the pod worker).
+///
+/// rc17 audit2 PR52-A2-07-R2-02: nothing CSI is acknowledged as torn down
+/// while it cannot be. Over a CSI root ([`Self::over`]), a pod with CSI
+/// state left there (or an unreadable one) fails its teardown, stays an
+/// orphan candidate ([`CsiVolumeHost::pod_uids_with_state`]) until a
+/// healthy start tears it down, and `volumesInUse` keeps its stored list
+/// ([`CsiVolumeHost::volumes_in_use_synced`]) while any CSI state is left.
 #[derive(Debug)]
-pub struct UnavailableCsi(pub String);
+pub struct UnavailableCsi {
+    why: String,
+    root: Option<PathBuf>,
+}
+
+impl UnavailableCsi {
+    /// A stand-in with no CSI state to keep (no CSI root).
+    #[must_use]
+    pub fn new(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            root: None,
+        }
+    }
+
+    /// A stand-in over `csi_root`, whose surviving CSI state it keeps.
+    #[must_use]
+    pub fn over(why: impl Into<String>, csi_root: &Path) -> Self {
+        Self {
+            why: why.into(),
+            root: Some(csi_root.to_path_buf()),
+        }
+    }
+
+    /// Why the node CSI stack did not start.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.why
+    }
+
+    fn down(&self, what: &str) -> Error {
+        Error::new(
+            ErrorKind::Volume,
+            format!("{what}: the node CSI stack failed to start: {}", self.why),
+        )
+    }
+}
 
 impl CsiVolumeHost for UnavailableCsi {
     fn publish(
@@ -1575,26 +1662,52 @@ impl CsiVolumeHost for UnavailableCsi {
         volumes: &[(&str, &CsiVolume)],
     ) -> Result<BTreeMap<String, PathBuf>, Error> {
         let drivers: Vec<&str> = volumes.iter().map(|(_, v)| v.driver.as_str()).collect();
-        Err(Error::new(
-            ErrorKind::Volume,
-            format!(
-                "CSI volumes ({drivers:?}) are unavailable: the node CSI stack failed to start: {}",
-                self.0
-            ),
-        ))
+        Err(self.down(&format!("CSI volumes ({drivers:?}) are unavailable")))
     }
 
-    fn unpublish(&self, _pod_uid: &str) -> Result<(), Error> {
-        Ok(())
+    fn unpublish(&self, pod_uid: &str) -> Result<(), Error> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
+        let dir = root.join("pods").join(pod_uid);
+        match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err(self.down(&format!(
+                "the CSI volumes of pod {pod_uid} are kept until it starts ({})",
+                dir.display()
+            ))),
+            Err(e) => Err(self.down(&format!(
+                "the CSI state of pod {pod_uid} cannot be read ({}: {e})",
+                dir.display()
+            ))),
+        }
+    }
+
+    fn volumes_in_use_synced(&self) -> std::result::Result<(), String> {
+        match &self.root {
+            None => Ok(()),
+            Some(root) => match has_csi_state(root) {
+                Ok(false) => Ok(()),
+                Ok(true) => Err(self
+                    .down("CSI volumes in use are unknown")
+                    .detail()
+                    .to_owned()),
+                Err(e) => Err(self.down(e.detail()).detail().to_owned()),
+            },
+        }
+    }
+
+    fn pod_uids_with_state(&self) -> Result<Vec<String>, Error> {
+        self.root
+            .as_deref()
+            .map_or_else(|| Ok(Vec::new()), csi_pod_uids)
     }
 
     fn expand_supported(&self, _pod_uid: &str, _volume_name: &str) -> Result<bool, Error> {
         // Unknown, not "unsupported": a recovery-mode claim must not be
         // marked failed while the node CSI stack is down.
-        Err(Error::new(
-            ErrorKind::Volume,
-            format!("the node CSI stack failed to start: {}", self.0),
-        ))
+        Err(self.down("volume expansion support is unknown"))
     }
 }
 
@@ -1639,7 +1752,7 @@ fn node_csi_host_from_driver_config(
             let csi = Arc::new(csi);
             (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))
         }
-        Err(why) => (Arc::new(UnavailableCsi(why)), None),
+        Err(why) => (Arc::new(UnavailableCsi::over(why, &root)), None),
     }
 }
 
@@ -1674,7 +1787,10 @@ where
             let csi = Arc::new(csi);
             (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))
         }
-        Err(why) => (Arc::new(UnavailableCsi(why)), None),
+        Err(why) => (
+            Arc::new(UnavailableCsi::over(why, &csi_root(kubelet_root))),
+            None,
+        ),
     }
 }
 
@@ -1701,7 +1817,10 @@ pub fn node_csi_host_with(
             let csi = Arc::new(csi);
             (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))
         }
-        Err(why) => (Arc::new(UnavailableCsi(why)), None),
+        Err(why) => (
+            Arc::new(UnavailableCsi::over(why, &csi_root(kubelet_root))),
+            None,
+        ),
     }
 }
 
@@ -2031,6 +2150,100 @@ mod tests {
         csi2.shutdown();
     }
 
+    /// [PR52-A2-07-R2-02] rc17 audit2 pr52-fixes-r2: after a restart the
+    /// node CSI stack cannot start (the built-in driver failed to open).
+    /// The stand-in host keeps a pod's surviving CSI publication pending
+    /// instead of acknowledging its teardown; the pod stays an orphan
+    /// candidate although the kubelet has no directory for it, and
+    /// `volumesInUse` keeps its stored list. A pod without CSI state is not
+    /// held. A healthy restart then tears it down (`NodeUnpublishVolume`)
+    /// and the pod leaves the inventory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pr52_a2_07_r2_02_a_failed_csi_start_keeps_teardown_pending_and_the_orphan_listed() {
+        use rk_csi_local::PublicationKind;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
+        let csi = csi.expect("the node CSI stack starts unprivileged");
+        csi.driver()
+            .create_volume(&CreateVolumeRequest {
+                name: "pvc-down".to_owned(),
+                capacity_range: Some(CapacityRange {
+                    required_bytes: 1 << 20,
+                    limit_bytes: 0,
+                }),
+                volume_capabilities: vec![VolumeCapability::mount(
+                    "",
+                    Vec::new(),
+                    AccessModeKind::SingleNodeWriter,
+                )],
+                ..CreateVolumeRequest::default()
+            })
+            .expect("CreateVolume");
+        let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
+        let m = Arc::clone(&mgr);
+        blocking(move || m.setup("uid-down", &csi_plan("pvc-down")))
+            .await
+            .expect("setup");
+        csi.shutdown();
+        drop(mgr);
+        let publishes = |c: &NodeCsi| {
+            c.driver()
+                .publication_records()
+                .iter()
+                .filter(|p| p.kind == PublicationKind::Publish)
+                .count()
+        };
+        assert_eq!(publishes(&csi), 1);
+        drop(csi);
+        // The kubelet's own directory of the pod is gone (an earlier
+        // teardown removed it); only the CSI state survives.
+        if let Err(e) = std::fs::remove_dir_all(kubelet.join("pods/uid-down")) {
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "remove: {e}");
+        }
+        let listed = |m: &HostVolumeManager| {
+            m.list_pods()
+                .expect("inventory")
+                .contains(&"uid-down".to_owned())
+        };
+
+        let (down, started) = node_csi_host_with(
+            &LocalCsi::Failed(Arc::from("storage root unusable")),
+            &kubelet,
+            "node-a",
+        );
+        assert!(started.is_none());
+        let mgr2 = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(down));
+        let m = Arc::clone(&mgr2);
+        let e = blocking(move || m.teardown("uid-down"))
+            .await
+            .expect_err("teardown stays pending while the node CSI stack cannot start");
+        assert!(e.detail().contains("storage root unusable"), "{e}");
+        assert!(listed(&mgr2), "the CSI-only pod stays an orphan candidate");
+        assert!(
+            mgr2.volumes_in_use_synced().is_err(),
+            "volumesInUse keeps its stored list"
+        );
+        let m = Arc::clone(&mgr2);
+        blocking(move || m.teardown("uid-other"))
+            .await
+            .expect("a pod without CSI state is not held");
+        drop(mgr2);
+
+        let (host3, csi3) = node_csi_host(&data, &kubelet, "node-a");
+        let csi3 = csi3.expect("a healthy restart");
+        let mgr3 = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host3));
+        assert!(listed(&mgr3), "the orphan is still discoverable");
+        let m = Arc::clone(&mgr3);
+        blocking(move || m.teardown("uid-down"))
+            .await
+            .expect("teardown after a healthy restart");
+        assert_eq!(publishes(&csi3), 0, "NodeUnpublishVolume ran");
+        assert!(!listed(&mgr3), "a torn-down pod leaves the inventory");
+        csi3.shutdown();
+    }
+
     /// Every file under `dir` (recursively).
     fn walk(dir: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
@@ -2157,7 +2370,7 @@ mod tests {
 
     #[test]
     fn unavailable_host_fails_publish_with_the_reason_and_tears_down_cleanly() {
-        let host = UnavailableCsi("storage root unusable".to_owned());
+        let host = UnavailableCsi::new("storage root unusable");
         let v = CsiVolume {
             driver: DRIVER_NAME.to_owned(),
             ..CsiVolume::default()
