@@ -36,6 +36,9 @@ mod options_delete;
 #[path = "admission_options_convert_once.rs"]
 mod options_convert_once;
 
+#[path = "admission_options_subresources.rs"]
+mod options_subresources;
+
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
