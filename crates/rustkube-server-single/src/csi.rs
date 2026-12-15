@@ -821,10 +821,13 @@ async fn recover(
 /// every reconstructed stage nobody publishes, wants or names is confirmed
 /// unowned ([`VolumeManager::confirm_unowned_stages`], rc17 audit2 r8 S1:
 /// stage owners are derived from pod journals and the desired state,
-/// never from a journaled list); `false` while the pass cannot complete
-/// (retried, nothing confirmed). Without an API client nothing is
-/// confirmed: such a stage stays staged and reported until the kubelet
-/// wants it again.
+/// never from a journaled list), and the desired-state population
+/// completes once that is safe ([`VolumeManager::complete_population`],
+/// rc17 audit2 PR52-A2-07-R2-01: a synced scan, every reconstructed
+/// publication's pod added again or removed, no ownerless stage still
+/// wanted); `false` while the pass cannot complete (retried, nothing
+/// confirmed). Without an API client nothing is confirmed: such a stage
+/// stays staged and reported until the kubelet wants it again.
 async fn reconcile_departed(manager: &VolumeManager<Backend>, gate: &Gate) -> bool {
     let Some(resolver) = gate.resolver() else {
         return true;
@@ -851,6 +854,11 @@ async fn reconcile_departed(manager: &VolumeManager<Backend>, gate: &Gate) -> bo
                 .collect::<Vec<_>>()
                 .join(","),
         );
+    }
+    // Pending (`Err`) is retried by the next pass; reconstructed volumes
+    // stay held meanwhile.
+    if matches!(manager.complete_population(&wanted), Ok(true)) {
+        crate::log::info("csi", "desired_state_populated", String::new());
     }
     true
 }
