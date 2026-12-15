@@ -1,6 +1,6 @@
 # DO NOT LAND: F-326 r12 branch-only verify. Each r12 slice alone: fmt +
 # clippy -D warnings (all targets); the r12 head on MSRV 1.85.0; the r12
-# tests on the head, on the r11b negative control and on the five mutation
+# tests on the head, on the rebased r11 negative control and on the five mutation
 # negative controls (every test command runs; results are listed).
 name: F-326 r12 verify
 
@@ -26,8 +26,8 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - b0f20002a42322f709fe48c243ad38633d2d6bae
-          - c8da31569bd047cfc2f1aba04cd1f6c664d1034e
+          - 9e1a1b7d527d30c6b8af695047c784348fd26919
+          - 352935edaf1642e8e7fc8874b3ed32c5d872223a
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,7 +41,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: clippy
         run: >-
-          cargo clippy --locked -p rk-scheduler-core -p rk-scheduler -p rk-controller-manager
+          cargo clippy --locked -p rk-scheduler-core -p rk-scheduler -p rk-controller-manager -p rk-kubelet -p rk-authn -p rk-apiserver
           -p rustkube-server-single -p rustkube
           --no-deps --all-targets -- -D warnings
 
@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c8da31569bd047cfc2f1aba04cd1f6c664d1034e
+          ref: 352935edaf1642e8e7fc8874b3ed32c5d872223a
       - uses: dtolnay/rust-toolchain@1.85.0
       - name: HEAD
         run: git log --oneline -1
@@ -67,44 +67,44 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: r12-head
-            sha: c8da31569bd047cfc2f1aba04cd1f6c664d1034e
+          - name: r12b-head
+            sha: 352935edaf1642e8e7fc8874b3ed32c5d872223a
             server: "--skip no-test-is-skipped"
             sched: "--skip no-test-is-skipped"
             core: "--skip no-test-is-skipped"
             suite: "d26 d29 d30 fresh_ready_heartbeat_survives_restart"
-          - name: nc-r11b-literal
-            sha: 1ffaf58cc029e57b653783e72394d444e0a05760
+          - name: nc-r11-rebased
+            sha: aa373a9f1e2aee0acdc5e05743ed919cfa185144
             server: ""
             sched: "r11 r12"
             core: ""
             suite: ""
           - name: nc-revs-mutation
-            sha: 1e04c8602d63a1de5eaa137053ad3c93453300d4
+            sha: a082d628a3828e9c8c98726d34b74da50bb1f10d
             server: ""
             sched: "r11 r12"
             core: ""
             suite: ""
           - name: nc-none-mutation
-            sha: a90c7b8315625d8f34ae84d4e66e7db243f43b89
+            sha: 159ed855fdbe1065ba54a3b0ea109a7a083423da
             server: ""
             sched: "r11 r12"
             core: ""
             suite: ""
           - name: nc-evict-mutation
-            sha: 6ea7628fd969ae92a81e6b38de04abdb55a794d0
+            sha: 3ab21a758ffebc88c9d9eb9a6edda0d63ddfa59d
             server: ""
             sched: "r11 r12"
             core: ""
             suite: ""
           - name: nc-kernel-mutation
-            sha: b256c44e728cef08b701e8e3ce7b3ef8c4c7ea76
+            sha: 4ff9ffdb03ec0bbbb6e98ea3d86a07e6cd53356e
             server: ""
             sched: "r11 r12"
             core: "held_node"
             suite: ""
           - name: nc-requeue-mutation
-            sha: ffcbb42aec6044b61e97fbb3420645f08e319904
+            sha: 98110b2fc41e9bd9cce4270c0e53bd3240808adc
             server: ""
             sched: "r11 r12"
             core: ""
