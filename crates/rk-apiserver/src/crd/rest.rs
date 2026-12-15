@@ -2706,10 +2706,28 @@ where
             } else {
                 r.ver.as_ref()
             };
-            // F-320 audit2 R7-1: stored data the patch leaves unchanged
-            // survives the request pruning of the patched object.
-            let old = (decode_ver.name == r.ver.name).then_some(&cur);
-            let (mut obj, w2) = decode_write(decode_ver, &patched, fv, old).map_err(|e| {
+            // A /status patch can select a different declared version.
+            // Compare against that version's view of the same revision,
+            // including its defaults. A conversion failure has the same
+            // redacted decode error in either direction.
+            let submitted_old;
+            let old = if decode_ver.name != r.ver.name && decode_ver.schema.has_stored_relaxation()
+            {
+                let rv = rv_string(entry.mod_rev);
+                submitted_old =
+                    with_conversions(|| decode_storage(&entry.value, &r.crd, decode_ver, &rv))
+                        .await
+                        .map_err(|_conversion_err| {
+                            crate::rest::patch_decode_invalid(
+                                c.req.body,
+                                STATUS_PATCH_CONVERT_FAILED,
+                            )
+                        })?;
+                &submitted_old
+            } else {
+                &cur
+            };
+            let (mut obj, w2) = decode_write(decode_ver, &patched, fv, Some(old)).map_err(|e| {
                 map_cr_patch_decode_err(c.req.body, "failed to decode patched object", e)
             })?;
             warnings.extend(w2);
