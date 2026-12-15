@@ -1,0 +1,85 @@
+# DO NOT LAND: F-330 r6 TRIAL restack on F-340 r5 r5 ed059bfce:
+# head fmt + clippy + full rk-kubelet nextest, and the r6 negative controls.
+name: F-330 verify r6z
+
+on:
+  push:
+    branches:
+      - t3/rc17-f330-verify-r6z*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  head:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: 352b7ee505227a6bb21082310efa43bdd7e71c34
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked -p rk-kubelet --no-deps --all-targets -- -D warnings 2>&1 | tail -200; exit ${PIPESTATUS[0]}
+      - name: nextest rk-kubelet
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet 2>&1 | tee nt.log
+      - name: failures
+        if: always()
+        run: |
+          grep -E '^\s+FAIL' nt.log | sort -u || true
+          grep -E 'Summary|^error' nt.log || true
+          grep -A6 'panicked at' nt.log | grep -v '^--$' | cut -c1-500 || true
+
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: nc10a-r310-log-fallback-unguarded
+            sha: 935e05400984bb57919b645eb4252aaedb3c1174
+            filter: test(/stale_status_r4::replacement_continues/)
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: nextest
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet -E '${{ matrix.filter }}' 2>&1 | tee nt.log
+      - name: failures
+        if: always()
+        run: |
+          grep -E '^\s+(FAIL|PASS)' nt.log | sort -u || true
+          grep -E 'Summary|^error' nt.log || true
+          grep -A6 'panicked at' nt.log | grep -v '^--$' | cut -c1-500 || true
+          grep -B2 -A14 '^error' nt.log | head -150 || true
