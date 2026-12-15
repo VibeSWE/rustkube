@@ -301,6 +301,11 @@ impl Ctx<'_> {
                 // Stage owners are never read from the record (rc17 audit2
                 // r8 S1): the pod journals scanned next attribute it.
                 self.record_volume(&j, []);
+                // rc17 audit2 r9 R9-5: a record that proves a mount (also an
+                // r7 one with only `rkStageMounted`), or a mount observed
+                // there now, makes the requirement sticky in actor state.
+                let proven = j.mount_required() || mounted;
+                let pv = j.pv_name.clone();
                 let mut global = global_state(j.state, mounted);
                 let mut root = None;
                 if global == GlobalMountState::Staged {
@@ -334,6 +339,9 @@ impl Ctx<'_> {
                 v.global = global;
                 v.stage_required = Some(true);
                 v.reconstructed = true;
+                v.stage_dispatched = true;
+                v.mount_proven = proven;
+                v.stage_pv = pv;
                 if global == GlobalMountState::Staged {
                     // A `Staged` stage is a live mount point of its recorded
                     // generation: trusted, and its root recorded for every
@@ -452,6 +460,9 @@ impl Ctx<'_> {
                         v.stage_mounted = Some(true);
                         v.stage_root = crate::observe::capture(&staging).ok();
                         v.unrecorded = Some(j.pv_name.clone());
+                        v.stage_dispatched = true;
+                        v.mount_proven = true;
+                        v.stage_pv.clone_from(&j.pv_name);
                     }
                 }
                 // Never overwrites another publication of this pod (e.g. an

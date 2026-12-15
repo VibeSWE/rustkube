@@ -136,7 +136,8 @@ pub(crate) fn capture(path: &Path) -> io::Result<Root> {
 ///
 /// * A symlink is accepted only when the driver reported it as this very
 ///   publication (`link_source`, [`crate::VolumeBackend::publication_link`])
-///   and its text is exactly that source; the destination is opened.
+///   and its text is exactly that source; the destination is opened. A
+///   publication the driver reports as a link must be one (r9 R9-7).
 /// * Anything else must be a mount point (`mount_id`: the mount table's
 ///   topmost entry at the path) whose mount ID is the descriptor's own:
 ///   a directory swapped in under or over the driver's mount is refused.
@@ -149,13 +150,24 @@ pub(crate) fn capture_publication(
     link_source: Option<&Path>,
 ) -> Result<(Root, OwnedFd), String> {
     let link = read_link(path).map_err(|e| format!("readlink: {e}"))?;
-    if let Some(text) = &link {
-        if link_source != Some(text.as_path()) {
+    match (&link, link_source) {
+        (Some(text), Some(source)) if text == source => {}
+        (Some(text), _) => {
             return Err(format!(
                 "a symlink to {} that the driver does not report as this publication",
                 text.display()
             ));
         }
+        // rc17 audit2 r9 R9-7 (RC16FC-05-J-directory): a declared link
+        // publication must be that link; a directory swapped in for it is
+        // never certified as a mount instead.
+        (None, Some(source)) => {
+            return Err(format!(
+                "the driver reports a symlink to {} but the path is not one",
+                source.display()
+            ));
+        }
+        (None, None) => {}
     }
     let fd = open_dir(path, link.is_some()).map_err(|e| format!("open: {e}"))?;
     let (dev, ino, mnt_id) = identity(fd.as_fd()).map_err(|e| format!("statx: {e}"))?;
@@ -327,5 +339,31 @@ mod tests {
         assert!(capture_publication(&target, Some(own.wrapping_add(1)), None).is_err());
         let (root, _fd) = capture_publication(&target, Some(own), None).expect("own mount");
         assert!(!root.is_link());
+    }
+
+    /// rc17 audit2 r9 R9-7 (RC16FC-05-J-directory): a directory that
+    /// replaced the driver's declared symlink publication is refused, even
+    /// with the mount ID a synthetic mount-point entry derives from it; a
+    /// node driver's link membership never certifies a mount ID at all.
+    #[test]
+    fn a_directory_in_place_of_a_declared_link_is_refused() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let source = tmp.path().join("source");
+        std::fs::create_dir(&source).expect("mkdir source");
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).expect("a directory replaced the link");
+        let synthetic = crate::mountinfo::MountTable::default()
+            .with_mount_points([target.clone()])
+            .mount_id_at(&target);
+        let own = identity(open_dir(&target, false).expect("open").as_fd())
+            .expect("identity")
+            .2;
+        for id in [synthetic, Some(own)] {
+            let err = capture_publication(&target, id, Some(&source)).expect_err("certified");
+            assert!(err.contains("not one"), "{err}");
+        }
+        let linked = crate::mountinfo::MountTable::default().with_link_points([target.clone()]);
+        assert!(linked.is_mount_point(&target), "membership kept");
+        assert_eq!(linked.mount_id_at(&target), None, "a link point certified");
     }
 }

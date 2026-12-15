@@ -20,6 +20,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// No volume handle wanted by a listed pod (the synced pod list names none
+/// of the stages a test confirms: [`VolumeManager::confirm_unowned_stages`]).
+fn none() -> std::collections::BTreeSet<(String, String)> {
+    std::collections::BTreeSet::new()
+}
+
 use bytes::Bytes;
 use rk_api_core::CSIPersistentVolumeSource;
 use rk_csi_node::csi::{
@@ -5225,7 +5231,7 @@ async fn a_departed_last_consumer_stage_stays_in_use_until_the_unstage() {
         mgr.reconstruct().await.unwrap();
         assert!(!mgr.pod_has_actual_volumes(&a), "round {round}: pinned");
         assert!(
-            !mgr.confirm_unowned_stages().is_empty(),
+            !mgr.confirm_unowned_stages(&none()).is_empty(),
             "round {round}: the unowned stage was not found"
         );
         let unstages = d.call_count(NODE_UNSTAGE_VOLUME);
@@ -5248,7 +5254,7 @@ async fn a_departed_last_consumer_stage_stays_in_use_until_the_unstage() {
     d.clear_faults();
     let mgr = manager(&root, backend.clone(), &mounts);
     mgr.reconstruct().await.unwrap();
-    assert!(!mgr.confirm_unowned_stages().is_empty());
+    assert!(!mgr.confirm_unowned_stages(&none()).is_empty());
     wait_until("unstage to finish", || mgr.volume_status(&key).is_none()).await;
     assert!(d.staged().is_empty(), "never unstaged");
     assert!(!in_use(&mgr));
@@ -5528,7 +5534,7 @@ async fn a_held_successor_desire_keeps_the_stage_after_the_last_user_goes() {
             assert!(mgr3.csi_volumes_in_use().contains(&key.as_str().to_owned()));
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert!(d.staged().contains_key(&h), "unstaged unconfirmed");
-            assert!(!mgr3.confirm_unowned_stages().is_empty());
+            assert!(!mgr3.confirm_unowned_stages(&none()).is_empty());
             mgr3
         } else {
             mgr2.remove_pod(&b);
@@ -5589,7 +5595,7 @@ async fn an_ownerless_recovered_stage_is_unstaged_only_behind_every_gate() {
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0, "unstaged unconfirmed");
     assert!(reserved(&mgr2), "the ownerless stage lost its reservation");
     // Confirmed unowned, but a live mount of unknown owner holds it.
-    assert!(!mgr2.confirm_unowned_stages().is_empty());
+    assert!(!mgr2.confirm_unowned_stages(&none()).is_empty());
     wait_until("the unstage held by the live mount", || {
         last_error_contains(&mgr2, &key, "NodeUnstageVolume held")
     })
@@ -5850,7 +5856,7 @@ async fn seeded_stage_record_invariant() {
                     }
                     // The server confirms only with a synced desired state:
                     // every live pod is added again (the restart arm).
-                    _ => drop(mgr.confirm_unowned_stages()),
+                    _ => drop(mgr.confirm_unowned_stages(&none())),
                 }
                 tokio::time::sleep(Duration::from_millis(rng.below(40))).await;
             }
@@ -5860,7 +5866,7 @@ async fn seeded_stage_record_invariant() {
             }
             wait_until("every pod gone, the stage unstaged", || {
                 // The server confirms on every pass (level-triggered).
-                drop(mgr.confirm_unowned_stages());
+                drop(mgr.confirm_unowned_stages(&none()));
                 !d.staged().contains_key("vol-s1")
             })
             .await;
@@ -6303,7 +6309,10 @@ async fn r7_an_ownerless_stage_is_reconciled_again_when_its_last_desire_goes() {
     drop(signal.borrow_and_update());
     mgr.add_pod(&on("b")).unwrap();
     wait_until("b's stage held", || faults.stage_holds() >= 1).await;
-    assert!(mgr.confirm_unowned_stages().is_empty(), "b desires it");
+    assert!(
+        mgr.confirm_unowned_stages(&none()).is_empty(),
+        "b desires it"
+    );
     let unstages = d.call_count(NODE_UNSTAGE_VOLUME);
     mgr.remove_pod(&b);
     faults.hold_stage(false);
@@ -6311,7 +6320,7 @@ async fn r7_an_ownerless_stage_is_reconciled_again_when_its_last_desire_goes() {
         .await
         .expect("no reconcile signal once the stage's last desire went")
         .unwrap();
-    assert!(!mgr.confirm_unowned_stages().is_empty());
+    assert!(!mgr.confirm_unowned_stages(&none()).is_empty());
     wait_until("the ownerless stage unstaged and released", || {
         d.call_count(NODE_UNSTAGE_VOLUME) > unstages
             && !d.staged().contains_key("h-rc")
