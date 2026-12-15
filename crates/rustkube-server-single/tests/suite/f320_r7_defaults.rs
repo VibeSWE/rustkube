@@ -905,3 +905,108 @@ async fn f347_a2_2_legacy_float_raw_put() {
 async fn f347_a2_2_legacy_float_one_unit_edit() {
     Box::pin(write_old_float("edit")).await;
 }
+
+async fn write_exact_int_unchanged(sign: &str) {
+    let exact = format!("{sign}1000000000000000128");
+    let dir = TempDir::new().unwrap();
+    let (handle, base, key) = Box::pin(seed_map(&dir, &exact)).await;
+    let admin = Https::admin(&handle);
+    let path = format!("{base}/a");
+    let got = admin.get(&path).await.expect(200);
+    let exact_token = format!(r#""count":{exact}}}"#);
+    assert!(got.text.contains(&exact_token), "{}", got.text);
+    let ok = admin
+        .send_raw("PUT", &format!("{path}?fieldValidation=Strict"), &got.text)
+        .await
+        .expect(200);
+    assert!(ok.text.contains(&exact_token), "{}", ok.text);
+    assert!(stored_text(&handle, &key).await.contains(&exact_token));
+    assert!(
+        admin
+            .get(&path)
+            .await
+            .expect(200)
+            .text
+            .contains(&exact_token)
+    );
+    handle.shutdown().await.unwrap();
+    let handle = reopen_map(&dir, &base).await;
+    let after = Https::admin(&handle).get(&path).await.expect(200);
+    assert!(after.text.contains(&exact_token), "{}", after.text);
+    handle.shutdown().await.unwrap();
+}
+
+async fn write_reverse_float_edit(sign: &str, replacement: &str) {
+    let exact = format!("{sign}1000000000000000128");
+    let dir = TempDir::new().unwrap();
+    let (handle, base, key) = Box::pin(seed_map(&dir, &exact)).await;
+    let admin = Https::admin(&handle);
+    let path = format!("{base}/a");
+    let got = admin.get(&path).await.expect(200);
+    let exact_token = format!(r#""count":{exact}}}"#);
+    assert!(got.text.contains(&exact_token), "{}", got.text);
+    assert!(stored_text(&handle, &key).await.contains(&exact_token));
+
+    let edited = got.text.replacen(&exact, replacement, 1);
+    assert_ne!(edited, got.text, "{exact} -> {replacement}");
+
+    // Strict mode must reject without altering stored exact integer bytes.
+    admin
+        .send_raw("PUT", &format!("{path}?fieldValidation=Strict"), &edited)
+        .await
+        .expect(400);
+    assert!(stored_text(&handle, &key).await.contains(&exact_token));
+    assert!(
+        admin
+            .get(&path)
+            .await
+            .expect(200)
+            .text
+            .contains(&exact_token)
+    );
+
+    // Warn mode must prune spec.m.k to {} with the count path warning and never commit ...100.
+    let resp = admin
+        .send_raw("PUT", &format!("{path}?fieldValidation=Warn"), &edited)
+        .await
+        .expect(200);
+    assert!(
+        resp.warnings.iter().any(|w| w.contains("spec.m.k.count")),
+        "{:?}",
+        resp.warnings
+    );
+    let bad_wire = format!("{sign}1000000000000000100");
+    let check_pruned = |text: &str, stage: &str| {
+        let v: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v["spec"]["m"]["k"], json!({}), "{stage}: {text}");
+        assert!(!text.contains(&bad_wire), "{stage}: {text}");
+        assert_eq!(v["status"]["m"]["k"]["count"], 7, "{stage}: {text}");
+    };
+    check_pruned(&resp.text, "response");
+    check_pruned(&stored_text(&handle, &key).await, "stored");
+    check_pruned(&admin.get(&path).await.expect(200).text, "get");
+    handle.shutdown().await.unwrap();
+    let handle = reopen_map(&dir, &base).await;
+    check_pruned(
+        &Https::admin(&handle).get(&path).await.expect(200).text,
+        "restart",
+    );
+    handle.shutdown().await.unwrap();
+}
+
+/// F-347-A2-3: incoming floats whose binary64 value equals an exact stored
+/// signed integer (`±1000000000000000128`) but whose Go wire spelling commits
+/// a different integer (`±1000000000000000100`) must be treated as changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_a2_3_reverse_float_edit_cannot_alter_exact_stored_integer() {
+    for sign in ["", "-"] {
+        Box::pin(write_exact_int_unchanged(sign)).await;
+        for repl in [
+            format!("{sign}1000000000000000100.0"),
+            format!("{sign}1.0000000000000001e+18"),
+            format!("{sign}1000000000000000100"),
+        ] {
+            Box::pin(write_reverse_float_edit(sign, &repl)).await;
+        }
+    }
+}

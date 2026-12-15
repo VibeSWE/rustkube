@@ -321,3 +321,411 @@ async fn wait_for_rv_change(admin: &Https, path: &str, old: &str) -> super::serv
     }
     panic!("{path} still at resourceVersion {old}");
 }
+
+const A2_4_ENUM_EXACT: &str = "1000000000000000128";
+const A2_4_RC16_FLOAT: &str = "1.0000000000000001e+18";
+const A2_4_GO_TOKEN: &str = "1000000000000000100";
+const A2_4_GO_NEIGHBOR: &str = "1000000000000000101";
+
+async fn seed_enum_float_cr(
+    dir: &TempDir,
+    plural: &str,
+    kind: &str,
+    with_status: bool,
+    seed_status_kind: bool,
+) -> (ServerHandle, String, String) {
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f347-a2-4"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let enum_num = json!({"type": "number", "enum": [1_000_000_000_000_000_128_i64]});
+    let mut props = json!({
+        "spec": {"type": "object", "properties": {
+            "n": enum_num,
+            "nested": {"type": "object", "properties": {"n": enum_num}},
+            "s": {"type": "string"},
+        }}
+    });
+    let mut ver = json!({
+        "name": "v1",
+        "served": true,
+        "storage": true,
+        "schema": {"openAPIV3Schema": {"type": "object", "properties": props}}
+    });
+    if with_status {
+        props["status"] = json!({
+            "type": "object",
+            "properties": {
+                "ready": {"type": "boolean"},
+                "n": enum_num,
+                "kind": enum_num,
+            }
+        });
+        ver["subresources"] = json!({"status": {}});
+        ver["schema"]["openAPIV3Schema"]["properties"] = props;
+    }
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": format!("{plural}.{GROUP}")},
+        "spec": {
+            "group": GROUP,
+            "scope": "Namespaced",
+            "names": {"plural": plural, "kind": kind, "listKind": format!("{kind}List")},
+            "versions": [ver],
+        }
+    });
+    admin.post(CRDS, &crd).await.expect(201);
+    let base = format!("/apis/{GROUP}/v1/namespaces/default/{plural}");
+    let a = &admin;
+    let b = &base;
+    wait_until(
+        "a2-4 served",
+        move || async move { a.get(b).await.code == 200 },
+    )
+    .await;
+
+    // Fresh CREATE with the Go-rounded token must still fail exact enum validation.
+    let bad_create = format!(
+        r#"{{"apiVersion":"{GROUP}/v1","kind":"{kind}","metadata":{{"name":"bad"}},"spec":{{"n":{A2_4_GO_TOKEN}}}}}"#
+    );
+    admin.send_raw("POST", &base, &bad_create).await.expect(422);
+
+    // Create with the exact allowed integer, then seed raw rc16 exponent bytes.
+    let good_create = format!(
+        r#"{{"apiVersion":"{GROUP}/v1","kind":"{kind}","metadata":{{"name":"a"}},"spec":{{"n":{A2_4_ENUM_EXACT},"nested":{{"n":{A2_4_ENUM_EXACT}}},"s":"x"}}}}"#
+    );
+    admin
+        .send_raw("POST", &base, &good_create)
+        .await
+        .expect(201);
+    let key = format!("/registry/crds/{GROUP}/{plural}/default/a");
+    let now =
+        String::from_utf8(stored_value(handle.store(), key.as_bytes()).await.unwrap()).unwrap();
+    let mut rc16 = now.replace(A2_4_ENUM_EXACT, A2_4_RC16_FLOAT);
+    assert_ne!(rc16, now, "{now}");
+    if with_status {
+        let st_body = if seed_status_kind {
+            format!(r#","status":{{"ready":false,"kind":{A2_4_RC16_FLOAT}}}}}"#)
+        } else {
+            format!(r#","status":{{"ready":false,"n":{A2_4_RC16_FLOAT}}}}}"#)
+        };
+        rc16 = format!("{}{st_body}", rc16.strip_suffix('}').unwrap());
+    }
+    handle
+        .store()
+        .txn(TxnRequest::put(key.clone(), rc16.into_bytes()))
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
+
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f347-a2-4"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let a = &admin;
+    let b = &base;
+    wait_until("a2-4 reopened", move || async move {
+        a.get(b).await.code == 200
+    })
+    .await;
+    (handle, base, key)
+}
+
+async fn apply_a2_4_spec_op(
+    admin: &Https,
+    path: &str,
+    got_text: &str,
+    op: &str,
+) -> super::served_r2::Reply {
+    match op {
+        "merge" => {
+            admin
+                .send_typed(
+                    "PATCH",
+                    path,
+                    "application/merge-patch+json",
+                    r#"{"metadata":{"labels":{"a":"b"}}}"#,
+                )
+                .await
+        }
+        "json" => {
+            admin
+                .send_typed(
+                    "PATCH",
+                    path,
+                    "application/json-patch+json",
+                    r#"[{"op":"replace","path":"/spec/s","value":"z"}]"#,
+                )
+                .await
+        }
+        "put" => admin.send_raw("PUT", path, got_text).await,
+        _ => panic!("unknown op {op}"),
+    }
+    .expect(200)
+}
+
+async fn run_a2_4_enum_op(op: &str) {
+    let dir = TempDir::new().unwrap();
+    let (handle, base, key) = Box::pin(seed_enum_float_cr(
+        &dir, "enumnums", "EnumNum", false, false,
+    ))
+    .await;
+    let admin = Https::admin(&handle);
+    let path = format!("{base}/a");
+    let got = admin.get(&path).await.expect(200);
+    assert!(got.text.contains(A2_4_GO_TOKEN), "{}", got.text);
+    let raw_before =
+        String::from_utf8(stored_value(handle.store(), key.as_bytes()).await.unwrap()).unwrap();
+    assert!(raw_before.contains(A2_4_RC16_FLOAT), "{raw_before}");
+
+    // One-unit edit of the returned token must fail validation before rewrite.
+    let edited = got.text.replacen(A2_4_GO_TOKEN, A2_4_GO_NEIGHBOR, 1);
+    assert_ne!(edited, got.text);
+    admin.send_raw("PUT", &path, &edited).await.expect(422);
+
+    let resp = apply_a2_4_spec_op(&admin, &path, &got.text, op).await;
+    assert_eq!(resp.text.matches(A2_4_GO_TOKEN).count(), 2, "{}", resp.text);
+    assert_eq!(resp.json["metadata"]["generation"].as_i64(), Some(2));
+    let stored =
+        String::from_utf8(stored_value(handle.store(), key.as_bytes()).await.unwrap()).unwrap();
+    assert_eq!(stored.matches(A2_4_GO_TOKEN).count(), 2, "{stored}");
+    let after = admin.get(&path).await.expect(200);
+    assert_eq!(
+        after.text.matches(A2_4_GO_TOKEN).count(),
+        2,
+        "{}",
+        after.text
+    );
+
+    // Subsequent unchanged PUT is a no-op; one-unit edit still fails with 422.
+    let noop = admin.send_raw("PUT", &path, &after.text).await.expect(200);
+    assert_eq!(
+        noop.json["metadata"]["resourceVersion"],
+        after.json["metadata"]["resourceVersion"]
+    );
+    let post_edit = after.text.replacen(A2_4_GO_TOKEN, A2_4_GO_NEIGHBOR, 1);
+    admin.send_raw("PUT", &path, &post_edit).await.expect(422);
+
+    handle.shutdown().await.unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f347-a2-4"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let a = &admin;
+    let b = &base;
+    wait_until("a2-4 restarted", move || async move {
+        a.get(b).await.code == 200
+    })
+    .await;
+    let reread = admin.get(&path).await.expect(200);
+    assert_eq!(
+        reread.text.matches(A2_4_GO_TOKEN).count(),
+        2,
+        "{}",
+        reread.text
+    );
+    handle.shutdown().await.unwrap();
+}
+
+/// F-347-A2-4: a valid rc16 float matching an exact signed enum survives
+/// label merge PATCH, unrelated JSON Patch and raw GET-to-PUT before any
+/// rewrite, while one-unit edits and fresh creates with the rounded token fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_a2_4_legacy_enum_float_survives_patch_and_raw_put() {
+    for op in ["merge", "json", "put"] {
+        Box::pin(run_a2_4_enum_op(op)).await;
+    }
+}
+
+async fn run_a2_4_int32_op(op: &str) {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f347-a2-4-i32"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let crd_name = format!("tightints.{GROUP}");
+    let mut crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": crd_name},
+        "spec": {
+            "group": GROUP,
+            "scope": "Namespaced",
+            "names": {"plural": "tightints", "kind": "TightInt", "listKind": "TightIntList"},
+            "versions": [{"name": "v1", "served": true, "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                    "spec": {"type": "object", "properties": {
+                        "n": {"type": "number"},
+                        "s": {"type": "string"},
+                    }}
+                }}}}],
+        }
+    });
+    admin.post(CRDS, &crd).await.expect(201);
+    let base = format!("/apis/{GROUP}/v1/namespaces/default/tightints");
+    let a = &admin;
+    let b = &base;
+    wait_until("tightints served", move || async move {
+        a.get(b).await.code == 200
+    })
+    .await;
+    let obj = format!(
+        r#"{{"apiVersion":"{GROUP}/v1","kind":"TightInt","metadata":{{"name":"a"}},"spec":{{"n":3000000000,"s":"x"}}}}"#
+    );
+    admin.send_raw("POST", &base, &obj).await.expect(201);
+    // Tighten schema to integer/int32 and seed rc16 float bytes `3000000000.0`.
+    let live_crd = admin
+        .get(&format!("{CRDS}/{crd_name}"))
+        .await
+        .expect(200)
+        .json;
+    crd["metadata"]["resourceVersion"] = live_crd["metadata"]["resourceVersion"].clone();
+    crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["n"] =
+        json!({"type": "integer", "format": "int32"});
+    admin
+        .put(&format!("{CRDS}/{crd_name}"), &crd)
+        .await
+        .expect(200);
+    let key = format!("/registry/crds/{GROUP}/tightints/default/a");
+    let now =
+        String::from_utf8(stored_value(handle.store(), key.as_bytes()).await.unwrap()).unwrap();
+    let rc16 = now.replacen("3000000000", "3000000000.0", 1);
+    assert_ne!(rc16, now, "{now}");
+    handle
+        .store()
+        .txn(TxnRequest::put(key.clone(), rc16.into_bytes()))
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
+
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f347-a2-4-i32"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let a = &admin;
+    let b = &base;
+    wait_until("tightints reopened", move || async move {
+        a.get(b).await.code == 200
+    })
+    .await;
+    let path = format!("{base}/a");
+    let got = admin.get(&path).await.expect(200);
+    assert!(got.text.contains("3000000000"), "{}", got.text);
+    let edited = got.text.replacen("3000000000", "3000000001", 1);
+    admin.send_raw("PUT", &path, &edited).await.expect(422);
+
+    let resp = match op {
+        "merge" => {
+            admin
+                .send_typed(
+                    "PATCH",
+                    &path,
+                    "application/merge-patch+json",
+                    r#"{"metadata":{"labels":{"a":"b"}}}"#,
+                )
+                .await
+        }
+        "json" => {
+            admin
+                .send_typed(
+                    "PATCH",
+                    &path,
+                    "application/json-patch+json",
+                    r#"[{"op":"replace","path":"/spec/s","value":"z"}]"#,
+                )
+                .await
+        }
+        "put" => admin.send_raw("PUT", &path, &got.text).await,
+        _ => panic!("unknown op {op}"),
+    }
+    .expect(200);
+    assert!(resp.text.contains("3000000000"), "{}", resp.text);
+    handle.shutdown().await.unwrap();
+}
+
+async fn run_a2_4_status_op(op: &str) {
+    let dir = TempDir::new().unwrap();
+    let (handle, base, _key) = Box::pin(seed_enum_float_cr(
+        &dir,
+        "enumstats",
+        "EnumStat",
+        true,
+        false,
+    ))
+    .await;
+    let admin = Https::admin(&handle);
+    let path = format!("{base}/a");
+    let st_path = format!("{path}/status");
+    let got = admin.get(&path).await.expect(200);
+    assert!(got.text.contains(A2_4_GO_TOKEN), "{}", got.text);
+    let resp = match op {
+        "merge" => {
+            admin
+                .send_typed(
+                    "PATCH",
+                    &st_path,
+                    "application/merge-patch+json",
+                    r#"{"status":{"ready":true}}"#,
+                )
+                .await
+        }
+        "json" => {
+            admin
+                .send_typed(
+                    "PATCH",
+                    &st_path,
+                    "application/json-patch+json",
+                    r#"[{"op":"replace","path":"/status/ready","value":true}]"#,
+                )
+                .await
+        }
+        "put" => admin.send_raw("PUT", &st_path, &got.text).await,
+        _ => panic!("unknown op {op}"),
+    }
+    .expect(200);
+    assert!(resp.text.contains(A2_4_GO_TOKEN), "{}", resp.text);
+    // One-unit edit of status.n must fail validation.
+    admin
+        .send_typed(
+            "PATCH",
+            &st_path,
+            "application/merge-patch+json",
+            &format!(r#"{{"status":{{"n":{A2_4_GO_NEIGHBOR}}}}}"#),
+        )
+        .await
+        .expect(422);
+    handle.shutdown().await.unwrap();
+}
+
+/// F-347-A2-4: tightened `int32` legacy floats and `/status` legacy enum
+/// floats ratchet on unchanged writes while preserving status-root `kind`
+/// non-ratcheting and exact one-unit rejections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_a2_4_tightened_int32_and_status_legacy_floats_ratchet() {
+    for op in ["merge", "json", "put"] {
+        Box::pin(run_a2_4_int32_op(op)).await;
+        Box::pin(run_a2_4_status_op(op)).await;
+    }
+    // Status-root exception: changing `status.ready` must NOT ratchet `status.kind`.
+    let dir = TempDir::new().unwrap();
+    let (handle, base, _key) = Box::pin(seed_enum_float_cr(
+        &dir,
+        "enumkinds",
+        "EnumKind",
+        true,
+        true,
+    ))
+    .await;
+    let admin = Https::admin(&handle);
+    admin
+        .send_typed(
+            "PATCH",
+            &format!("{base}/a/status"),
+            "application/merge-patch+json",
+            r#"{"status":{"ready":true}}"#,
+        )
+        .await
+        .expect(422);
+    handle.shutdown().await.unwrap();
+}

@@ -289,6 +289,8 @@ mod tests {
                 (&old, &old, true),
                 (&old, &edit, false),
                 (&old, &exact, false),
+                (&exact, &old, false),
+                (&wire, &old, false),
                 (&wire, &edit, false),
                 (&edit, &wire, false),
             ] {
@@ -302,6 +304,60 @@ mod tests {
                     assert_eq!(result.doc, doc(r#"{"spec":{"m":{"k":{}}}}"#));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn f347_a2_3_reverse_float_cannot_alter_exact_stored_integer() {
+        let s = CompiledSchema::from_json_str(SCHEMA).expect("compile");
+        let map = |n: &str| {
+            doc(&format!(
+                r#"{{"spec":{{"m":{{"k":{{"a":[{{"n":{n}}}]}}}}}}}}"#
+            ))
+        };
+        for sign in ["", "-"] {
+            let exact = map(&format!("{sign}1000000000000000128"));
+            let float_dot0 = map(&format!("{sign}1000000000000000100.0"));
+            let float_exp = map(&format!("{sign}1.0000000000000001e+18"));
+            let wire_int = map(&format!("{sign}1000000000000000100"));
+            // Normal JSON Schema numeric equality stays mathematical.
+            assert!(float_dot0.subtree_eq_json_numeric(float_dot0.root(), &exact, exact.root()));
+            assert!(float_exp.subtree_eq_json_numeric(float_exp.root(), &exact, exact.root()));
+            for (after, keep) in [
+                (&exact, true),
+                (&float_dot0, false),
+                (&float_exp, false),
+                (&wire_int, false),
+            ] {
+                let result = s
+                    .ratchet_stored(after, &exact, FieldValidation::Warn)
+                    .expect("prune");
+                assert_eq!(result.unknown.is_empty(), keep, "sign={sign:?}");
+                if keep {
+                    assert_eq!(&result.doc, after);
+                } else {
+                    assert_eq!(result.doc, doc(r#"{"spec":{"m":{"k":{}}}}"#));
+                }
+            }
+        }
+        // Genuinely equivalent representations persist as the identical signed token.
+        for (stored, incoming, keep) in [
+            ("7", "7.0", true),
+            ("-7", "-7.0", true),
+            ("0", "0.0", true),
+            ("0", "-0.0", false),
+            ("-9223372036854775808", "-9223372036854775808.0", false),
+        ] {
+            let before = map(stored);
+            let after = map(incoming);
+            let result = s
+                .ratchet_stored(&after, &before, FieldValidation::Warn)
+                .expect("prune");
+            assert_eq!(
+                result.unknown.is_empty(),
+                keep,
+                "stored={stored} incoming={incoming}"
+            );
         }
     }
 

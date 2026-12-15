@@ -2052,4 +2052,149 @@ mod openapi_tests {
             ]
         );
     }
+
+    fn a2_4_ratchet_schema() -> CompiledSchema {
+        CompiledSchema::from_json_str(
+            r#"{
+                "type": "object",
+                "properties": {
+                    "spec": {
+                        "type": "object",
+                        "properties": {
+                            "n": {"type": "number", "enum": [1000000000000000128, -1000000000000000128]},
+                            "nested": {
+                                "type": "object",
+                                "properties": {
+                                    "n": {"type": "number", "enum": [1000000000000000128, -1000000000000000128]},
+                                    "items": {
+                                        "type": "array",
+                                        "x-kubernetes-list-type": "map",
+                                        "x-kubernetes-list-map-keys": ["id"],
+                                        "items": {
+                                            "type": "object",
+                                            "required": ["id"],
+                                            "properties": {
+                                                "id": {"type": "number", "enum": [1000000000000000128, 2]},
+                                                "v": {"type": "number", "enum": [1000000000000000128, 2]}
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            "i32v": {"type": "integer", "format": "int32"},
+                            "tag": {"type": "string"}
+                        }
+                    },
+                    "status": {
+                        "type": "object",
+                        "properties": {
+                            "ready": {"type": "boolean"},
+                            "n": {"type": "number", "enum": [1000000000000000128, -1000000000000000128]},
+                            "kind": {"type": "number", "enum": [1000000000000000128]}
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("compile")
+    }
+
+    #[test]
+    fn f347_a2_4_update_ratcheting_correlates_legacy_float_wire_integer() {
+        let schema = a2_4_ratchet_schema();
+
+        for sign in ["", "-"] {
+            let old_doc = DynDoc::parse_str(&format!(
+                r#"{{"spec":{{"n":{sign}1.0000000000000001e+18,"nested":{{"n":{sign}1.0000000000000001e+18}},"i32v":3000000000.0,"tag":"a"}}}}"#
+            ))
+            .expect("old");
+            let wire_doc = DynDoc::parse_str(&format!(
+                r#"{{"spec":{{"n":{sign}1000000000000000100,"nested":{{"n":{sign}1000000000000000100}},"i32v":3000000000,"tag":"b"}}}}"#
+            ))
+            .expect("wire");
+            // Unchanged legacy float served as its Go signed integer token ratchets.
+            assert!(
+                schema.validate_update(&wire_doc, &old_doc).is_empty(),
+                "sign={sign:?}: {:?}",
+                schema.validate_update(&wire_doc, &old_doc)
+            );
+            // New-object validation still requires exact mathematical enum match and int32 range.
+            assert!(!schema.validate(&wire_doc).is_empty());
+            // Persisted value findings are not loosened: original float matches enum, rewritten int does not.
+            assert!(schema.persisted_value_findings(&old_doc).is_empty());
+            assert!(!schema.persisted_value_findings(&wire_doc).is_empty());
+
+            // One-unit neighbors on spec.n or i32v must fail validation.
+            for bad_n in [
+                format!("{sign}1000000000000000101"),
+                format!("{sign}1000000000000000099"),
+            ] {
+                let edit_doc = DynDoc::parse_str(&format!(
+                    r#"{{"spec":{{"n":{bad_n},"nested":{{"n":{sign}1000000000000000100}},"i32v":3000000000,"tag":"b"}}}}"#
+                ))
+                .expect("edit");
+                assert!(
+                    !schema.validate_update(&edit_doc, &old_doc).is_empty(),
+                    "neighbor {bad_n} must fail"
+                );
+            }
+            let edit_i32 = DynDoc::parse_str(&format!(
+                r#"{{"spec":{{"n":{sign}1000000000000000100,"nested":{{"n":{sign}1000000000000000100}},"i32v":3000000001,"tag":"b"}}}}"#
+            ))
+            .expect("edit i32");
+            assert!(!schema.validate_update(&edit_i32, &old_doc).is_empty());
+        }
+
+        // Reverse direction (old Int, new Float) must NOT falsely ratchet.
+        let old_int = DynDoc::parse_str(r#"{"spec":{"i32v":3000000000}}"#).expect("old int");
+        let new_flt = DynDoc::parse_str(r#"{"spec":{"i32v":3000000000.0}}"#).expect("new flt");
+        assert!(!schema.validate_update(&new_flt, &old_int).is_empty());
+
+        // list-type=map correlation with a legacy float key when another item is added.
+        let old_list = DynDoc::parse_str(
+            r#"{"spec":{"nested":{"items":[{"id":1.0000000000000001e+18,"v":1.0000000000000001e+18}]}}}"#,
+        )
+        .expect("old list");
+        let new_list = DynDoc::parse_str(
+            r#"{"spec":{"nested":{"items":[{"id":1000000000000000100,"v":1000000000000000100},{"id":2,"v":2}]}}}"#,
+        )
+        .expect("new list");
+        assert!(
+            schema.validate_update(&new_list, &old_list).is_empty(),
+            "{:?}",
+            schema.validate_update(&new_list, &old_list)
+        );
+
+        // /status counterpart and status-root exception for `kind`.
+        let old_st = DynDoc::parse_str(r#"{"status":{"ready":false,"n":1.0000000000000001e+18}}"#)
+            .expect("old st");
+        let new_st = DynDoc::parse_str(r#"{"status":{"ready":true,"n":1000000000000000100}}"#)
+            .expect("new st");
+        assert!(
+            schema
+                .validate_update_property("status", &new_st, Some(&old_st))
+                .is_empty()
+        );
+        let old_st_kind =
+            DynDoc::parse_str(r#"{"status":{"ready":false,"kind":1.0000000000000001e+18}}"#)
+                .expect("old st kind");
+        let new_st_kind_same =
+            DynDoc::parse_str(r#"{"status":{"ready":false,"kind":1000000000000000100}}"#)
+                .expect("new st kind same");
+        // Whole unchanged status ratchets.
+        assert!(
+            schema
+                .validate_update_property("status", &new_st_kind_same, Some(&old_st_kind))
+                .is_empty()
+        );
+        // Once status changes, `status.kind` is exempt from ratcheting at the status root.
+        let new_st_kind_changed =
+            DynDoc::parse_str(r#"{"status":{"ready":true,"kind":1000000000000000100}}"#)
+                .expect("new st kind changed");
+        assert!(
+            !schema
+                .validate_update_property("status", &new_st_kind_changed, Some(&old_st_kind))
+                .is_empty()
+        );
+    }
 }
