@@ -3591,7 +3591,7 @@ fn node_update_event(old: &NodeInput, new: Option<&NodeInput>) -> ClusterEvent {
     }
     // F-326: a released (or newly held) Node wakes what its rejection
     // parked, like a cordon change (the `NodeUnschedulable` plugin).
-    if old.taints != new.taints || old.unschedulable != new.unschedulable || old.held != new.held {
+    if old.taints != new.taints || old.unschedulable != new.unschedulable {
         e = e.union(ClusterEvent::NODE_TAINT);
     }
     if old.allocatable != new.allocatable {
