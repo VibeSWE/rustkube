@@ -206,6 +206,34 @@ fi
 # r1b: run 49455505655 got 000 for every request on both sides with curl's error discarded; keep each error, and probe
 # every kubelet endpoint from the runner and from inside its node (listeners, loopback, node IP) before the cases
 code() { echo "--- $(date -u +%T) ${*: -1}" >>"$O/curl.err"; curl -sSk -o "$W/body" -w '%{http_code}' --max-time 15 "$@" 2>>"$O/curl.err" || true; }
+# r1c: run 49467169297 showed every request fail in the TLS handshake (server alert internal_error) on both sides: the
+# kubelet endpoint has no serving certificate until its kubelet-serving CSR is approved (agent log: serving_csr_pending
+# node-serving-<node>-…). Upstream kubelet with serverTLSBootstrap behaves the same, and kube-controller-manager never
+# auto-approves kubernetes.io/kubelet-serving. Approve it as an admin would, after recording signer / requester / SANs,
+# then wait for the handshake before any case runs.
+log "[4a] approve the workers' kubelet-serving CSRs"
+for L in default kubeconfig; do
+  n=${KNODE[$L]}; csr=""
+  for _ in $(seq 1 90); do
+    csr=$(rk get csr -o json 2>/dev/null | python3 -I -c 'import json,sys
+n=sys.argv[1]
+for c in json.load(sys.stdin).get("items",[]):
+    s=c.get("spec",{})
+    if s.get("signerName")=="kubernetes.io/kubelet-serving" and s.get("username")=="system:node:"+n and not c.get("status",{}).get("certificate"):
+        print(c["metadata"]["name"]); break' "$n" || true)
+    [ -n "$csr" ] && break; sleep 2
+  done
+  if [ -z "$csr" ]; then note "leg $L: no pending kubelet-serving CSR for $n (the endpoint may already be serving)"; continue; fi
+  rk get csr "$csr" -o yaml >"$O/csr-$n.yaml" 2>&1 || true
+  sans=$(rk get csr "$csr" -o 'jsonpath={.spec.request}' 2>/dev/null | base64 -d 2>/dev/null | openssl req -noout -text 2>/dev/null | grep -A1 'Subject Alternative Name' | tail -n 1 | tr -d ' ' || true)
+  rk certificate approve "$csr" >>"$O/kta.log" 2>&1 || note "leg $L: approve $csr failed"
+  t0=$(date +%s); hs=000
+  for _ in $(seq 1 60); do
+    hs=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "https://${KIP[$L]}:${KPORT[$L]}/healthz" 2>/dev/null || true)
+    [ "$hs" != 000 ] && break; sleep 2
+  done
+  note "leg $L: approved $csr (requester system:node:$n, SANs ${sans:-unread}); first TLS answer /healthz=$hs after $(( $(date +%s) - t0 )) s"
+done
 for L in default kubeconfig; do
   [ -n "${KPORT[$L]}" ] || continue
   { echo "=== leg $L ${KNODE[$L]} ${KIP[$L]}:${KPORT[$L]}"

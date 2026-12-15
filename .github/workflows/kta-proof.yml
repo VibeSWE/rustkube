@@ -5,7 +5,7 @@
 name: kta-proof
 on:
   push:
-    branches: ["t3/kta-proof-gha-r1", "t3/kta-proof-gha-r1b"]
+    branches: ["t3/kta-proof-gha-r1", "t3/kta-proof-gha-r1b", "t3/kta-proof-gha-r1c"]
 permissions:
   contents: read
 concurrency:
