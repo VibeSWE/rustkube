@@ -35,6 +35,14 @@ jobs:
           sudo systemctl daemon-reload
           systemctl show -p ActiveState,MainPID,LoadState $u
           sudo systemctl start $u; echo "start rc=$?"
+          echo "== H: disable while control-masked"
+          printf '[Install]\nWantedBy=multi-user.target\n' | sudo tee -a /etc/systemd/system/$u
+          sudo rm -f /run/systemd/system.control/$u; sudo systemctl daemon-reload; sudo systemctl enable $u
+          ls -l /etc/systemd/system/multi-user.target.wants/$u
+          sudo ln -s /dev/null /run/systemd/system.control/$u; sudo systemctl daemon-reload
+          sudo systemctl disable $u; echo "disable-masked rc=$?"
+          ls -l /etc/systemd/system/multi-user.target.wants/$u; echo "wants-left rc=$?"
+          systemctl show -p LoadState,UnitFileState $u
           echo "== G3: a start racing in before the reload is visible after it"
           sudo rm /run/systemd/system.control/$u; sudo systemctl daemon-reload
           sudo ln -s /dev/null /run/systemd/system.control/$u
