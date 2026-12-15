@@ -4578,3 +4578,86 @@ async fn csi_bridge_r12_08_inline_ownership_uses_the_drivers_policy() {
     }
     b.stop().await;
 }
+
+async fn refresh_inline(b: &Bridge, p: &Pod, host: &Arc<NodeCsi>) {
+    let sources = b.sources(p).await;
+    assert!(matches!(
+        sources.claims.get("waiting"),
+        Some(ClaimSource::Pending(_))
+    ));
+    let plans =
+        rk_kubelet::volumes::plan_resolved_csi_volumes(p, &sources, &PodRuntimeFacts::default())
+            .unwrap();
+    let uid = p.metadata.uid.clone();
+    let vm = HostVolumeManager::new(&b.data.join("kubelet"), false)
+        .with_csi(Arc::clone(host) as Arc<dyn CsiVolumeHost>);
+    tokio::task::spawn_blocking(move || vm.refresh_csi(&uid, &plans))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// RC16FC-05-R10-09. A waiting PVC cannot suppress an existing inline
+/// publication's independent refresh. The fallback never starts a mount.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r12_09_waiting_claim_allows_existing_inline_secret_refresh() {
+    let b = Box::pin(Bridge::start()).await;
+    let plugin = inline_driver(&b, "File").await;
+    b.put_secret("inline-pub", &[("token", "first")]).await;
+    let p = b
+        .create_pod(with_inline(
+            pod("waiting-app", NODE, "waiting", false),
+            true,
+        ))
+        .await;
+    let uid = &p.metadata.uid;
+    let host = &b.node_csi;
+    refresh_inline(&b, &p, host).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        plugin.mock.publish_requests().is_empty(),
+        "fallback made a first publication"
+    );
+    let mut only = p.clone();
+    only.spec.volumes.truncate(1);
+    let inline = planned_volume(&b, &only, "inline").await;
+    publish_all(host, uid, &[("inline", &inline)])
+        .await
+        .unwrap();
+    let rotated = |expected: &str| {
+        plugin
+            .mock
+            .publish_requests()
+            .last()
+            .and_then(|req| req.secrets.get("token"))
+            .is_some_and(|s| s == expected)
+    };
+    assert!(rotated("first"));
+    b.put_secret("inline-pub", &[("token", "second")]).await;
+    refresh_inline(&b, &p, host).await;
+    eventually("existing inline refresh while a claim waits", || async {
+        rotated("second").then_some(())
+    })
+    .await;
+    let restarted = b.restart_node_csi(INLINE_R12).await;
+    assert!(restarted.has_publication(uid, "inline", &inline));
+    let mut other = inline.clone();
+    other.volume_handle.push_str("-other");
+    assert!(!restarted.has_publication(uid, "inline", &other));
+    other = inline.clone();
+    other.driver.push_str("-other");
+    assert!(!restarted.has_publication(uid, "inline", &other));
+    b.put_secret("inline-pub", &[("token", "third")]).await;
+    refresh_inline(&b, &p, &restarted).await;
+    eventually("reconstructed inline refresh", || async {
+        rotated("third").then_some(())
+    })
+    .await;
+    assert_eq!(applied(&plugin.mock, &inline.volume_handle), (0, 1));
+    assert_eq!(
+        called(&plugin.mock, "NodeUnpublishVolume", &inline.volume_handle),
+        0
+    );
+    restarted.shutdown();
+    b.stop().await;
+}

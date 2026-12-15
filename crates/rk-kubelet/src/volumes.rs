@@ -2785,7 +2785,7 @@ pub fn plan_independent_volumes(
     plan_volumes(&only, sources, facts)
 }
 
-/// The plans of `pod`'s claims that resolved to a CSI volume (none of them
+/// The plans of `pod`'s resolved persistent and inline CSI volumes (none
 /// waits): with [`plan_independent_volumes`], what a running pod whose
 /// OTHER claim must wait still refreshes, through
 /// [`VolumeManager::refresh_csi`] and only where a publication already
@@ -2800,6 +2800,12 @@ pub fn plan_resolved_csi_volumes(
 ) -> Result<Vec<VolumePlan>> {
     let mut only = pod.clone();
     only.spec.volumes.retain(|v| {
+        if v.volume_source.csi.is_some() {
+            return matches!(
+                sources.inline_csi.get(&v.name),
+                Some(InlineCsiSource::Ready(_))
+            );
+        }
         volume_claim(pod, v).is_some_and(|(claim, _)| {
             matches!(sources.claims.get(&claim), Some(ClaimSource::Csi(_)))
         })

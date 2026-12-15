@@ -1496,6 +1496,7 @@ impl CsiVolumeHost for NodeCsi {
             &volume.driver,
             &volume.volume_handle,
             spec.dir_name(volume_name),
+            volume.ephemeral,
         )
     }
 
