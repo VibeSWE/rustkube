@@ -1381,6 +1381,96 @@ mod tests {
         );
     }
 
+    /// [PR52-A2-07-R2-02] rc17 audit2 pr52-fixes-r2: after a restart the
+    /// node CSI stack cannot start (the built-in driver failed to open).
+    /// The stand-in host keeps a pod's surviving CSI publication pending
+    /// instead of acknowledging its teardown; the pod stays an orphan
+    /// candidate although the kubelet has no directory for it, and
+    /// `volumesInUse` keeps its stored list. A pod without CSI state is not
+    /// held. A healthy restart then tears it down (`NodeUnpublishVolume`)
+    /// and the pod leaves the inventory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pr52_a2_07_r2_02_a_failed_csi_start_keeps_teardown_pending_and_the_orphan_listed() {
+        use rk_csi_local::PublicationKind;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
+        let csi = csi.expect("the node CSI stack starts unprivileged");
+        csi.driver()
+            .create_volume(&CreateVolumeRequest {
+                name: "pvc-down".to_owned(),
+                capacity_range: Some(CapacityRange {
+                    required_bytes: 1 << 20,
+                    limit_bytes: 0,
+                }),
+                volume_capabilities: vec![VolumeCapability::mount(
+                    "",
+                    Vec::new(),
+                    AccessModeKind::SingleNodeWriter,
+                )],
+                ..CreateVolumeRequest::default()
+            })
+            .expect("CreateVolume");
+        let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
+        let m = Arc::clone(&mgr);
+        blocking(move || m.setup("uid-down", &csi_plan("pvc-down")))
+            .await
+            .expect("setup");
+        csi.shutdown();
+        drop(mgr);
+        let publishes = |c: &NodeCsi| {
+            c.driver()
+                .publication_records()
+                .iter()
+                .filter(|p| p.kind == PublicationKind::Publish)
+                .count()
+        };
+        assert_eq!(publishes(&csi), 1);
+        drop(csi);
+        // The kubelet's own directory of the pod is gone (an earlier
+        // teardown removed it); only the CSI state survives.
+        if let Err(e) = std::fs::remove_dir_all(kubelet.join("pods/uid-down")) {
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "remove: {e}");
+        }
+        let listed = |m: &HostVolumeManager| {
+            m.list_pods()
+                .expect("inventory")
+                .contains(&"uid-down".to_owned())
+        };
+
+        let (down, started) = node_csi_host_with(
+            &LocalCsi::Failed(Arc::from("storage root unusable")),
+            &kubelet,
+            "node-a",
+        );
+        assert!(started.is_none());
+        let mgr2 = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(down));
+        let m = Arc::clone(&mgr2);
+        let e = blocking(move || m.teardown("uid-down"))
+            .await
+            .expect_err("teardown stays pending while the node CSI stack cannot start");
+        assert!(e.detail().contains("storage root unusable"), "{e}");
+        assert!(listed(&mgr2), "the CSI-only pod stays an orphan candidate");
+        let m = Arc::clone(&mgr2);
+        blocking(move || m.teardown("uid-other"))
+            .await
+            .expect("a pod without CSI state is not held");
+        drop(mgr2);
+
+        let (host3, csi3) = node_csi_host(&data, &kubelet, "node-a");
+        let csi3 = csi3.expect("a healthy restart");
+        let mgr3 = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host3));
+        assert!(listed(&mgr3), "the orphan is still discoverable");
+        let m = Arc::clone(&mgr3);
+        blocking(move || m.teardown("uid-down"))
+            .await
+            .expect("teardown after a healthy restart");
+        assert_eq!(publishes(&csi3), 0, "NodeUnpublishVolume ran");
+        assert!(!listed(&mgr3), "a torn-down pod leaves the inventory");
+        csi3.shutdown();
+    }
+
     #[test]
     fn unavailable_host_fails_publish_with_the_reason_and_tears_down_cleanly() {
         let host = UnavailableCsi("storage root unusable".to_owned());

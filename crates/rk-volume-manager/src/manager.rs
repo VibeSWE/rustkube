@@ -1779,6 +1779,22 @@ impl<B: VolumeBackend> VolumeManager<B> {
         Ok(report)
     }
 
+    /// NC shim (inert): this base has no server-path population; it
+    /// reports the requested outcome and changes nothing.
+    ///
+    /// # Errors
+    /// While the pass still wants a stage.
+    pub fn complete_population(
+        &self,
+        wanted: &BTreeSet<(String, String)>,
+    ) -> std::result::Result<bool, String> {
+        if wanted.is_empty() {
+            Ok(true)
+        } else {
+            Err("NC shim".to_owned())
+        }
+    }
+
     /// Declares that every pod assigned to this node has been added; allows
     /// teardown of reconstructed volumes no pod wants.
     pub fn mark_desired_state_populated(&self) {
