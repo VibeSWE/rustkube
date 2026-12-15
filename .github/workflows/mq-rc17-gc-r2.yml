@@ -1,0 +1,87 @@
+# Temporary verification branch. Only the 2 source-equivalent slices are candidates.
+name: MQ RC17 GC integration
+on:
+  push:
+    branches: [t3/mq-rc17-gc-r2]
+permissions:
+  contents: read
+env:
+  RUSTKUBE_DEV_TOOL: cargo
+  CANDIDATE: 421a7c9120df09c6e4484e53966dad88b0620b1c
+  BASE: 37eca5fabcdd1234efa04a7fa646c6da47663bdc
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 205
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [test, workspace, lint]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 737ca97d361a11c0cdb87ca725d8ba62fa91716d
+          test "$(git rev-list --count "$BASE..HEAD")" = 2
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - name: Provide memory and disk for the full suite
+        if: matrix.part == 'test'
+        run: |
+          sudo mkdir -p /mnt/target && sudo chown "$(id -u):$(id -g)" /mnt/target
+          sudo fallocate -l 20G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap -q /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          ln -s /mnt/target target
+          df -h / /mnt
+          free -m
+      - uses: taiki-e/install-action@v2
+        if: matrix.part == 'test'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Workspace all targets
+        if: matrix.part == 'workspace'
+        run: cargo check --workspace --all-targets --locked
+      - name: Tier-1 lint and offline harness
+        if: matrix.part == 'lint'
+        env:
+          CI_BASE_REF: ${{ env.BASE }}
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+          CI_TIER1_MAX_SECS: "480"
+        run: ./scripts/ci-tier1.sh
+      - name: Tier-1 tests including streaming and controller regressions
+        if: matrix.part == 'test'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: test
+          CI_TIER1_MAX_SECS: "480"
+          NEXTEST_HIDE_PROGRESS_BAR: "1"
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          cargo nextest --version
+          ./scripts/ci-tier1.sh 2>&1 | tee "$RUNNER_TEMP/tier.log"
+          for t in summary::tests::bounded_du_counts_blocks_and_refuses_oversized_trees summary::tests::collector_reads_node_pods_containers_and_rates gc_propagation_dst::gc_propagation_matches_the_upstream_model exit_criteria::loopback_authz_admission_and_audit_enforcement probe_relist_allocs rbac_semantics::rb3_and_rb4_shipped_server_rbac_semantics; do
+            grep -F "$t" "$RUNNER_TEMP/tier.log" | grep 'PASS'
+          done
