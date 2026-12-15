@@ -2669,7 +2669,7 @@ impl<K: Clock> SchedulerCore<K> {
         // D35/D36: a Node either gate holds counts for every cluster-wide
         // plugin but is no candidate, with the reason of its gate.
         input.hold = if self.local_held(&m.name) {
-            NodeHold::LocalKubeletPending
+            NodeHold::LeaseNotRenewed
         } else if self
             .renewal
             .as_ref()
