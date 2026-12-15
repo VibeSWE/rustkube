@@ -780,3 +780,65 @@ async fn f340_r4_13_a_restart_all_rule_is_a_restart() {
     );
     h.kubelet.shutdown().await;
 }
+
+/// F340-R5-FAILED-LISTING-SEED: an imported `Always` pod whose sandbox is
+/// never created here (its volume setup keeps failing) is reported as
+/// upstream reports a vanished running container: `waiting`, `lastState`
+/// 137 `ContainerStatusUnknown`, `restartCount` 3. A kubelet restart with
+/// no durable history, first over a failing runtime listing, then a
+/// working one, never turns that counted lost attempt into an observed
+/// exit (`terminated` 137, `restartCount` 2): upstream keeps a non-
+/// terminated old status's `restartCount` and `lastState`
+/// (kubelet_pods.go:2582-2590) and leaves it `waiting` (:2642).
+#[tokio::test(start_paused = true)]
+async fn f340_r5_a_counted_lost_attempt_is_never_seeded_as_an_exit() {
+    use rk_api_meta::wellknown::Time;
+    let mut h = Harness::build(config());
+    let mut p = pod("web", vec![container("app")]);
+    p.status.phase = "Running".to_owned();
+    p.status.container_statuses = vec![v1::ContainerStatus {
+        name: "app".to_owned(),
+        image: "registry.local/app:1.0".to_owned(),
+        container_id: "containerd://0123456789abcdef".to_owned(),
+        restart_count: 2,
+        ready: true,
+        started: Some(true),
+        state: v1::ContainerState {
+            running: Some(Box::new(v1::ContainerStateRunning {
+                started_at: Time::from_unix(1_600_000_000, 0),
+            })),
+            ..v1::ContainerState::default()
+        },
+        ..v1::ContainerStatus::default()
+    }];
+    let uid = h.create_pod(&p).metadata.uid;
+    h.vols.fail_setups(1_000_000);
+    h.kubelet.start().await.expect("start");
+    let app = |h: &Harness| h.pod("web").and_then(|p| status_of(&p, "app").cloned());
+    let counted = |h: &Harness| {
+        app(h).is_some_and(|s| {
+            s.restart_count == 3
+                && s.state.waiting.is_some()
+                && s.last_state
+                    .terminated
+                    .as_ref()
+                    .is_some_and(|t| t.exit_code == 137 && t.reason == "ContainerStatusUnknown")
+        })
+    };
+    wait_until("the lost attempt counted", Duration::from_secs(60), || {
+        counted(&h)
+    })
+    .await;
+    h.rt.fail_container_listing_of(&uid, true);
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(counted(&h), "listing failing: {:?}", app(&h));
+    h.rt.fail_container_listing_of(&uid, false);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(counted(&h), "listing recovered: {:?}", app(&h));
+    assert_eq!(
+        h.pod("web").map(|p| p.status.phase).as_deref(),
+        Some("Running")
+    );
+    h.kubelet.shutdown().await;
+}
