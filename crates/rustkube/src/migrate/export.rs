@@ -718,7 +718,7 @@ impl ExportPlanner<'_> {
         ns: &str,
         name: &str,
     ) -> Option<Vec<u8>> {
-        if super::import_baseline::is_baselined(def.id, key) {
+        if super::import_baseline::residue(def.id, key).is_some() {
             return self.rbac_value(kv, key, def, ns, name);
         }
         Some(match def.id {
@@ -980,7 +980,14 @@ pub fn plan_export(
                 .iter()
                 .map(|kv| (kv.key.as_slice(), kv.value.as_slice())),
         ),
-        rbac: super::export_rbac::RbacRollback::new(baseline.unwrap_or_default()),
+        rbac: super::export_rbac::RbacRollback::new(
+            baseline.unwrap_or_default(),
+            super::export_rbac::cluster_ca(
+                src.kvs
+                    .iter()
+                    .map(|kv| (kv.key.as_slice(), kv.value.as_slice())),
+            ),
+        ),
         report: ExportReport {
             source_rksnap_sha256: rk_raft_store_snapshot::hex(&src.sha256),
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),

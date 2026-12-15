@@ -646,10 +646,12 @@ fn norm<K: ApiKind + std::fmt::Debug>(raw: &[u8]) -> String {
 /// rewrites what it owns, and creates the user's window objects through
 /// the API. Its bootstrap also creates the `local-csi` StorageClass, and the
 /// window adds `kube-system/rustkube-node-config` as a server with joined
-/// workers publishes it. With `operator`, the baseline already holds that
-/// ConfigMap and the operator replaces `local-csi` with a class of their own
-/// during the window instead. Returns the root, the server data dir and the
-/// baseline.
+/// workers publishes it, and `kube-root-ca.crt` with RustKube's cluster CA
+/// in two namespaces as its root-CA publisher writes them (the suite's
+/// server runs no controllers). With `operator`, the baseline already holds
+/// that ConfigMap and a `kube-root-ca.crt` with K3s's CA, and the operator
+/// replaces `local-csi` with a class of their own during the window
+/// instead. Returns the root, the server data dir and the baseline.
 #[allow(clippy::too_many_lines)]
 fn rbac_residue_fixture(tag: &str, operator: bool) -> (PathBuf, PathBuf, Vec<(String, Vec<u8>)>) {
     use rustkube_server_single::authz::bootstrap_cluster_roles;
@@ -712,6 +714,9 @@ fn rbac_residue_fixture(tag: &str, operator: bool) -> (PathBuf, PathBuf, Vec<(St
         let mut cm = node_config_map();
         cm.metadata.uid = "74000000-0000-4000-8000-000000000006".to_owned();
         baseline.push((NODE_CM.to_owned(), pb(cm)));
+        let mut ca = root_ca_map("kube-public", K3S_CA_PEM);
+        ca.metadata.uid = "74000000-0000-4000-8000-000000000007".to_owned();
+        baseline.push((K3S_ROOT_CA.to_owned(), pb(ca)));
     }
     let history: Vec<_> = baseline
         .iter()
@@ -776,12 +781,16 @@ fn rbac_residue_fixture(tag: &str, operator: bool) -> (PathBuf, PathBuf, Vec<(St
             let mut raw = Vec::new();
             rk_wire::encode_json(&node_config_map(), &mut raw).unwrap();
             let cm: Value = serde_json::from_slice(&raw).unwrap();
-            create_json(
-                admin,
-                GroupVersionResource::new("", "v1", "configmaps"),
-                &cm,
-            )
-            .await;
+            let cms = GroupVersionResource::new("", "v1", "configmaps");
+            create_json(admin, cms.clone(), &cm).await;
+            let ca = std::fs::read_to_string(root.join("server").join("pki").join("ca.crt"))
+                .expect("the server's cluster CA");
+            for ns in ["default", "kube-system"] {
+                let mut raw = Vec::new();
+                rk_wire::encode_json(&root_ca_map(ns, &ca), &mut raw).unwrap();
+                let cm: Value = serde_json::from_slice(&raw).unwrap();
+                create_json(admin, cms.clone(), &cm).await;
+            }
         }
     });
 
@@ -789,6 +798,19 @@ fn rbac_residue_fixture(tag: &str, operator: bool) -> (PathBuf, PathBuf, Vec<(St
 }
 
 const SC_LOCAL_CSI: &str = "/registry/storageclasses/local-csi";
+const K3S_ROOT_CA: &str = "/registry/configmaps/kube-public/kube-root-ca.crt";
+const K3S_CA_PEM: &str =
+    "-----BEGIN CERTIFICATE-----\nSzNTLUNMVVNURVItQ0E=\n-----END CERTIFICATE-----\n";
+
+/// `kube-root-ca.crt` of `ns` as a root-CA publisher writes it.
+fn root_ca_map(ns: &str, pem: &str) -> ConfigMap {
+    let mut cm = ConfigMap::default();
+    cm.metadata.name = "kube-root-ca.crt".to_owned();
+    cm.metadata.namespace = ns.to_owned();
+    cm.data = Some([("ca.crt".to_owned(), pem.to_owned())].into());
+    cm.stamp_type_meta();
+    cm
+}
 const NODE_CM: &str = "/registry/configmaps/kube-system/rustkube-node-config";
 
 /// `kube-system/rustkube-node-config` as the server publishes it for joined
@@ -894,10 +916,15 @@ fn rollback_export_returns_rbac_to_the_import_baseline_plus_user_objects_alone()
     // ROLLBACK-RESIDUE-STORAGECLASS / -NODECONFIG: RustKube's class and its
     // agent settings are left out and reported; K3s's default class stays.
     // Both checked before failing, so a leak names every id at once.
-    let leaked: Vec<&str> = [SC_LOCAL_CSI, NODE_CM]
-        .into_iter()
-        .filter(|k| exported_value(&out, k).is_some())
-        .collect();
+    let leaked: Vec<&str> = [
+        SC_LOCAL_CSI,
+        NODE_CM,
+        "/registry/configmaps/default/kube-root-ca.crt",
+        "/registry/configmaps/kube-system/kube-root-ca.crt",
+    ]
+    .into_iter()
+    .filter(|k| exported_value(&out, k).is_some())
+    .collect();
     assert!(
         leaked.is_empty(),
         "RustKube residue exported to K3s: {leaked:?}"
@@ -907,6 +934,8 @@ fn rollback_export_returns_rbac_to_the_import_baseline_plus_user_objects_alone()
     for want in [
         ("StorageClass", "local-csi"),
         ("ConfigMap", "kube-system/rustkube-node-config"),
+        ("ConfigMap", "default/kube-root-ca.crt"),
+        ("ConfigMap", "kube-system/kube-root-ca.crt"),
     ] {
         assert!(
             dropped
@@ -1030,6 +1059,13 @@ fn rollback_export_keeps_an_operator_class_and_a_baselined_node_config_alone() {
         got_cm, base_cm,
         "the baselined node-config goes back as imported"
     );
+    // ROLLBACK-RESIDUE-KUBE-ROOT-CA: a copy with K3s's own CA goes back.
+    let base_ca = baseline
+        .iter()
+        .find(|(k, _)| k == K3S_ROOT_CA)
+        .map(|(_, v)| norm::<ConfigMap>(v));
+    let got_ca = exported_value(&out, K3S_ROOT_CA).map(|v| norm::<ConfigMap>(&v));
+    assert_eq!(got_ca, base_ca, "a foreign-CA kube-root-ca.crt is kept");
     let dropped = residue_dropped(&ok);
     assert!(
         !dropped.iter().any(|(k, _)| k == "StorageClass")
