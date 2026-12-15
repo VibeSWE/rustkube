@@ -13,7 +13,7 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_BUILD_JOBS: "2"
-  FINAL: ed059bfce2
+  FINAL: ed059bfcef02ba03c44ba3f449eefb1de348a71a
   FINAL_REF: t3/rc17-f340-verify-r5d
 
 jobs:
