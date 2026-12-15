@@ -95,22 +95,24 @@ impl GateEntry {
 pub(crate) enum GateOp {
     /// `NodeStageVolume`.
     Stage,
-    /// `NodePublishVolume`.
+    /// `NodePublishVolume` for new device use.
     Publish,
+    /// An existing live target.
+    Republish,
 }
 
 impl GateOp {
     const fn rpc(self) -> &'static str {
         match self {
             Self::Stage => "NodeStageVolume",
-            Self::Publish => "NodePublishVolume",
+            Self::Publish | Self::Republish => "NodePublishVolume",
         }
     }
 
     const fn field(self) -> &'static str {
         match self {
             Self::Stage => "nodeStageSecretRef",
-            Self::Publish => "nodePublishSecretRef",
+            Self::Publish | Self::Republish => "nodePublishSecretRef",
         }
     }
 }
@@ -391,6 +393,9 @@ impl<C: RkClient + Send + Sync + 'static> ApiResolver<C> {
                 format!("volumeattachment {name} does not attach persistentvolume {pv_name} here"),
             ));
         }
+        if va.metadata.deletion_timestamp.is_some() {
+            return Err(hold(op, format!("volumeattachment {name} is deleting")));
+        }
         if !va.status.attached {
             let detail = va
                 .status
@@ -403,6 +408,31 @@ impl<C: RkClient + Send + Sync + 'static> ApiResolver<C> {
                     "volumeattachment {name} of persistentvolume {pv_name} is not attached{detail}"
                 ),
             ));
+        }
+        // RC16FC-05-R10-02. An attached VA can outlive the Node's
+        // current attachment. New use requires both observations.
+        if !matches!(op, GateOp::Republish) {
+            let node = Box::pin(self.client.get_typed::<rk_kubelet::api::NodeObj>(
+                &self.ctx,
+                NamespaceScope::Cluster,
+                &self.node,
+                &GetOptions::default(),
+            ))
+            .await
+            .map_err(|e| hold(op, format!("read node {}: {e}", self.node)))?;
+            let unique = rk_volume_manager::UniqueVolumeName::csi(driver, volume_id);
+            if !node
+                .0
+                .status
+                .volumes_attached
+                .iter()
+                .any(|a| a.name == unique.as_str())
+            {
+                return Err(hold(
+                    op,
+                    format!("{} missing from node volumesAttached", unique.as_str()),
+                ));
+            }
         }
         Ok((true, va.status.attachment_metadata.unwrap_or_default()))
     }
@@ -463,7 +493,7 @@ impl<C: RkClient + Send + Sync + 'static> ApiResolver<C> {
         let src = pv.spec.persistent_volume_source.csi.as_deref();
         let reference = src.and_then(|c| match op {
             GateOp::Stage => c.node_stage_secret_ref.as_deref(),
-            GateOp::Publish => c.node_publish_secret_ref.as_deref(),
+            GateOp::Publish | GateOp::Republish => c.node_publish_secret_ref.as_deref(),
         });
         let secrets = match Box::pin(node_secrets(
             &self.client,
@@ -934,7 +964,7 @@ impl Gate {
                 .cloned()
         };
         match op {
-            CsiOperation::Publish { pod } => get(pod),
+            CsiOperation::Publish { pod, .. } => get(pod),
             CsiOperation::Stage { consumers } => consumers.iter().find_map(get),
         }
     }
@@ -951,6 +981,7 @@ impl Gate {
         }
         let kind = match op {
             CsiOperation::Stage { .. } => GateOp::Stage,
+            CsiOperation::Publish { live: true, .. } => GateOp::Republish,
             CsiOperation::Publish { .. } => GateOp::Publish,
         };
         let (driver, handle) = (spec.driver.as_str(), spec.volume_handle.as_str());
@@ -963,7 +994,7 @@ impl Gate {
         let Some(resolver) = &self.resolver else {
             let reference = match kind {
                 GateOp::Stage => entry.stage_ref.as_ref(),
-                GateOp::Publish => entry.publish_ref.as_ref(),
+                GateOp::Publish | GateOp::Republish => entry.publish_ref.as_ref(),
             };
             return match reference {
                 Some(r) => Err(hold(
@@ -999,7 +1030,7 @@ impl Gate {
                 next.stage_secrets = fresh.secrets;
                 next.publish_secrets.clear();
             }
-            GateOp::Publish => {
+            GateOp::Publish | GateOp::Republish => {
                 // The node publish secrets are re-resolved; the projected
                 // service account tokens the kubelet minted for this
                 // publication (`serviceAccountTokenInSecrets`) stay.
@@ -1130,6 +1161,64 @@ impl<B: VolumeBackend> VolumeBackend for GatedBackend<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // RC16FC-05-R10-02. Freeze the two API observations independently
+    // so the attach controller cannot repair the fixture between GETs.
+    async fn attachment_check(attached_on_node: bool, deleting: bool) -> Result<(), Status> {
+        use rk_client_api::{CreateOptions, mock::MockClient};
+        use rk_kubelet::api::Typed;
+        let api = MockClient::new();
+        let resolver = ApiResolver::new(api.clone(), "node").unwrap();
+        let opts = CreateOptions::default();
+        let mut va = rk_api_storage::VolumeAttachment::default();
+        va.metadata.name = rk_volume_binding::volume_attachment_name("h", "test.csi", "node");
+        if deleting {
+            va.metadata.deletion_timestamp = Some(rk_api_meta::Time::from_unix_seconds(1234));
+            va.metadata.finalizers.push("test.csi/held".to_owned());
+        }
+        va.spec.attacher = "test.csi".into();
+        va.spec.node_name = "node".into();
+        va.spec.source.persistent_volume_name = Some("pv".into());
+        va.status.attached = true;
+        api.enqueue_create_name(va.metadata.name.clone()).unwrap();
+        api.create_typed(&resolver.ctx, &Typed(va), &opts)
+            .await
+            .unwrap();
+        let mut node = v1::Node::default();
+        node.metadata.name = "node".into();
+        if attached_on_node {
+            node.status.volumes_attached.push(v1::AttachedVolume {
+                name: "kubernetes.io/csi/test.csi^h".to_owned(),
+                device_path: String::new(),
+            });
+        }
+        api.enqueue_create_name("node").unwrap();
+        api.create_typed(&resolver.ctx, &Typed(node), &opts)
+            .await
+            .unwrap();
+        resolver
+            .attachment("test.csi", "h", "pv", GateOp::Stage)
+            .await
+            .map(drop)
+    }
+
+    #[tokio::test]
+    async fn r12_02_stage_waits_for_node_attachment() {
+        assert!(
+            Box::pin(attachment_check(false, false)).await.is_err(),
+            "stage admitted without Node attachment"
+        );
+        Box::pin(attachment_check(true, false)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn r12_02_stage_refuses_deleting_attachment() {
+        assert!(
+            Box::pin(attachment_check(true, true)).await.is_err(),
+            "stage admitted deleting attachment"
+        );
+        Box::pin(attachment_check(true, false)).await.unwrap();
+    }
 
     fn entry() -> GateEntry {
         GateEntry {
@@ -1322,6 +1411,7 @@ mod tests {
     fn publish(pod: &str) -> CsiOperation {
         CsiOperation::Publish {
             pod: PodUid::new(pod).unwrap(),
+            live: false,
         }
     }
 

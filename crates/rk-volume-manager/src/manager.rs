@@ -2037,10 +2037,15 @@ fn refresh_request(op: &Op) -> Option<(&'static str, CsiOperation, &CsiVolumeSpe
             },
             spec,
         )),
-        Op::Publish { pod, mount, .. } => match &*mount.spec {
+        Op::Publish {
+            pod, mount, live, ..
+        } => match &*mount.spec {
             VolumeSpec::Csi(c) => Some((
                 "NodePublishVolume",
-                CsiOperation::Publish { pod: pod.clone() },
+                CsiOperation::Publish {
+                    pod: pod.clone(),
+                    live: *live == Live::Yes,
+                },
                 &**c,
             )),
             _ => None,

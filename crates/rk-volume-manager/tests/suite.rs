@@ -5053,7 +5053,7 @@ impl VolumeBackend for TargetFaults {
                     return Err(Status::new(Code::Unavailable, "stage secret missing"));
                 }
             }
-            CsiOperation::Publish { pod } => {
+            CsiOperation::Publish { pod, .. } => {
                 let held = self.held_pods.lock().unwrap().get(pod.as_str()).copied();
                 if let Some(delay) = held {
                     tokio::time::sleep(delay).await;
