@@ -4045,24 +4045,6 @@ fn log_aggregation_notice(n: &rk_apiserver::aggregation::AggregationNotice) {
             "invalid_imported_insecure_record",
             format!("detail={}", log::quote_value(why)),
         ),
-        AggregationNotice::RequestheaderCaReplaced {
-            previous_sha256,
-            own_sha256,
-        } => log::warn(
-            "aggregation",
-            "requestheader_ca_replaced",
-            format!(
-                "configmap=kube-system/extension-apiserver-authentication previous_sha256={} \
-                 own_sha256={} hint={}",
-                previous_sha256,
-                own_sha256,
-                log::quote_value(
-                    "expected once after a migration import; if it repeats, HA voters disagree \
-                     on the front-proxy CA: copy front-proxy/ from the ha-pki output (--out DIR) \
-                     into every voter's --pki-dir and restart the voters one at a time"
-                ),
-            ),
-        ),
     }
 }
 

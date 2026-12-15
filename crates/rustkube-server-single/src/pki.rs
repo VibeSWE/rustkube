@@ -934,8 +934,11 @@ impl ClusterPki {
 /// is part of it. Every voter publishes its front-proxy CA as
 /// `requestheader-client-ca-file` in `kube-system/extension-apiserver-authentication`
 /// and presents a `front-proxy-client` certificate signed by it to extension
-/// API servers; with one CA per voter the last voter to publish wins and an
-/// extension server accepts proxied requests from that voter only. A voter
+/// API servers. The published value is the union of every voter's CA
+/// (`rk_apiserver::aggregation::union_authentication_data`, upstream
+/// `ClusterAuthenticationTrustController`), so voters briefly on different
+/// CAs (a rolling CA move) all stay trusted; one shared CA keeps that union
+/// a single, stable CA that an extension can pin. A voter
 /// signs its own `front-proxy-client.{crt,key}` with the shared CA when it has
 /// none that verifies against it (a joining voter, or one whose client
 /// certificate came from another CA).
