@@ -42,10 +42,12 @@
 //!   treated as absent (fail closed: re-verify).
 //! * `tmp/` — `0o700` staging directory with `getrandom` nonces for atomic write + `fsync` + `rename` commits
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -397,12 +399,49 @@ pub struct LayerSyncCounts {
     pub tree_dir_fsyncs: u64,
 }
 
+/// Maximum number of verified-blob stat stamps kept in memory per [`ImageStore`].
+const MAX_VERIFIED_BLOB_STAMPS: usize = 4096;
+
+/// On-disk identity of an already-verified immutable blob file.
+///
+/// Any replacement, truncation, chmod, or overwrite updates one or more of
+/// `(dev, ino, mode, len, mtime, ctime)` and forces a full SHA-256 re-hash.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct BlobStatStamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl BlobStatStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mode: meta.mode(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
 /// Content-addressed OCI image store rooted at a local directory.
 #[derive(Clone, Debug)]
 pub struct ImageStore {
     root: PathBuf,
     durability: LayerDurability,
     sync_counters: Arc<LayerSyncCounters>,
+    verified_blobs: Arc<Mutex<HashMap<Digest, BlobStatStamp>>>,
+    blob_fast_hits: Arc<AtomicU64>,
+    blob_full_hashes: Arc<AtomicU64>,
 }
 
 impl ImageStore {
@@ -417,6 +456,9 @@ impl ImageStore {
             root,
             durability: LayerDurability::PerFile,
             sync_counters: Arc::default(),
+            verified_blobs: Arc::new(Mutex::new(HashMap::new())),
+            blob_fast_hits: Arc::new(AtomicU64::new(0)),
+            blob_full_hashes: Arc::new(AtomicU64::new(0)),
         };
         store.ensure_layout()?;
         store.durability = probe_layer_durability(&[&store.root, &store.tmp_dir()]);
@@ -729,28 +771,77 @@ impl ImageStore {
         Ok(data)
     }
 
+    /// `(fast_stat_hits, full_rehashes)` performed by [`Self::verify_cached_blob_fast`]
+    /// and [`Self::verify_cached_blob`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn blob_verify_counts(&self) -> (u64, u64) {
+        (
+            self.blob_fast_hits.load(Ordering::Relaxed),
+            self.blob_full_hashes.load(Ordering::Relaxed),
+        )
+    }
+
+    fn record_verified_blob(&self, digest: Digest, stamp: BlobStatStamp) {
+        let mut map = self
+            .verified_blobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= MAX_VERIFIED_BLOB_STAMPS && !map.contains_key(&digest) {
+            map.clear();
+        }
+        map.insert(digest, stamp);
+    }
+
+    fn forget_verified_blob(&self, digest: Digest) {
+        self.verified_blobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&digest);
+    }
+
+    fn is_verified_stamp(&self, digest: Digest, stamp: BlobStatStamp) -> bool {
+        self.verified_blobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&digest)
+            .copied()
+            == Some(stamp)
+    }
+
     /// Re-verifies a blob already present in the content store before it is
     /// reused without a matching verified descriptor.
     ///
-    /// Opens the blob once (`O_NOFOLLOW`; non-regular files are a miss),
-    /// checks its length, then streams the **open descriptor** through
-    /// SHA-256. Returns:
-    /// * `Ok(None)` — absent, not a regular file, an on-disk length that
-    ///   exceeds `max_bytes` or differs from `expected_size` (truncated or
-    ///   oversized), or bytes that no longer hash to `digest`: a corrupt
-    ///   local cache entry is a **miss**, never a terminal error — the caller
-    ///   re-downloads it (the registry download enforces `expected_size` and
-    ///   `max_bytes` on the bytes actually received, so a descriptor
-    ///   declaring the wrong size is still rejected exactly like a cold
-    ///   download), and [`Self::commit_blob`] replaces the bad file;
-    /// * `Ok(Some((path, len)))` — intact, `len <= max_bytes`, and `len`
-    ///   equals `expected_size` when given;
-    /// * `Err` — only I/O failures while reading an open regular file.
+    /// Always streams the open descriptor through SHA-256 (explicit verify path).
     pub fn verify_cached_blob(
         &self,
         digest: Digest,
         expected_size: Option<u64>,
         max_bytes: u64,
+    ) -> Result<Option<(PathBuf, u64)>> {
+        self.verify_cached_blob_inner(digest, expected_size, max_bytes, false)
+    }
+
+    /// Fast-path cached blob check used by `ensure_blob`: when this store
+    /// already verified the exact on-disk `(dev, ino, mode, len, mtime, ctime)`
+    /// stamp (e.g. on initial `commit_blob` or an earlier verification), avoids
+    /// re-reading & re-hashing the multi-100 MiB compressed blob from disk.
+    /// Any stat mismatch falls back to full SHA-256 verification.
+    pub fn verify_cached_blob_fast(
+        &self,
+        digest: Digest,
+        expected_size: Option<u64>,
+        max_bytes: u64,
+    ) -> Result<Option<(PathBuf, u64)>> {
+        self.verify_cached_blob_inner(digest, expected_size, max_bytes, true)
+    }
+
+    fn verify_cached_blob_inner(
+        &self,
+        digest: Digest,
+        expected_size: Option<u64>,
+        max_bytes: u64,
+        allow_fast_stat: bool,
     ) -> Result<Option<(PathBuf, u64)>> {
         let path = self.blob_path(digest);
         let Ok(mut file) = OpenOptions::new()
@@ -758,20 +849,29 @@ impl ImageStore {
             .custom_flags(libc_o_nofollow_nonblock())
             .open(&path)
         else {
+            self.forget_verified_blob(digest);
             return Ok(None);
         };
         let meta = file
             .metadata()
             .map_err(|err| Error::io(format!("stat blob {}", path.display()), err))?;
         if !meta.is_file() {
+            self.forget_verified_blob(digest);
             return Ok(None);
         }
         let len = meta.len();
         if len > max_bytes || expected_size.is_some_and(|exp| len != exp) {
             // Truncated / oversized local copy: corrupt cache entry, never
             // proof that the descriptor is wrong. Re-download.
+            self.forget_verified_blob(digest);
             return Ok(None);
         }
+        let stamp = BlobStatStamp::from_metadata(&meta);
+        if allow_fast_stat && self.is_verified_stamp(digest, stamp) {
+            self.blob_fast_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some((path, len)));
+        }
+        self.blob_full_hashes.fetch_add(1, Ordering::Relaxed);
         let mut hasher = Sha256Hasher::new();
         let mut buf = vec![0u8; 64 * 1024];
         let mut read_total: u64 = 0;
@@ -785,6 +885,7 @@ impl ImageStore {
             read_total = read_total.saturating_add(n as u64);
             if read_total > len {
                 // Grew underneath us: not the immutable blob we stat'ed.
+                self.forget_verified_blob(digest);
                 return Ok(None);
             }
             if let Some(slice) = buf.get(..n) {
@@ -792,8 +893,10 @@ impl ImageStore {
             }
         }
         if read_total != len || hasher.finalize() != digest {
+            self.forget_verified_blob(digest);
             return Ok(None);
         }
+        self.record_verified_blob(digest, stamp);
         Ok(Some((path, len)))
     }
 
@@ -859,6 +962,11 @@ impl ImageStore {
         if existing_blob_intact(&dst, digest, verified_len) {
             // Existing blob verified intact; drop temp file cleanly.
             drop(tmp);
+            if let Ok(meta) = fs::symlink_metadata(&dst) {
+                if meta.is_file() {
+                    self.record_verified_blob(digest, BlobStatStamp::from_metadata(&meta));
+                }
+            }
             return Ok(dst);
         }
         fs::rename(tmp.path(), &dst).map_err(|err| {
@@ -869,6 +977,11 @@ impl ImageStore {
         })?;
         tmp.disarm();
         sync_parent_dir(&dst)?;
+        if let Ok(meta) = fs::symlink_metadata(&dst) {
+            if meta.is_file() {
+                self.record_verified_blob(digest, BlobStatStamp::from_metadata(&meta));
+            }
+        }
         Ok(dst)
     }
 
@@ -1987,6 +2100,49 @@ mod load_tests {
         drop(gc);
         drop(pin);
         assert!(pin_files().is_empty(), "pin removed on drop");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_cached_blob_fast_skips_rehash_until_stat_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "rk-oci-fast-blob-{}-{}",
+            std::process::id(),
+            random_nonce_u64()
+        ));
+        let store = ImageStore::open(&root).expect("open");
+        let payload = b"cached compressed layer payload for fast stat verify";
+        let digest = Digest::sha256(payload);
+        let path = store.write_blob_bytes(digest, payload).expect("write");
+
+        // `commit_blob` recorded the verified stat stamp: first fast verify
+        // hits without re-hashing.
+        assert_eq!(store.blob_verify_counts(), (0, 0));
+        let hit = store
+            .verify_cached_blob_fast(digest, Some(payload.len() as u64), u64::MAX)
+            .expect("fast verify");
+        assert_eq!(hit, Some((path.clone(), payload.len() as u64)));
+        assert_eq!(store.blob_verify_counts(), (1, 0));
+
+        // Explicit `verify_cached_blob` always performs a full SHA-256 hash.
+        let explicit = store
+            .verify_cached_blob(digest, Some(payload.len() as u64), u64::MAX)
+            .expect("explicit verify");
+        assert_eq!(explicit, Some((path.clone(), payload.len() as u64)));
+        assert_eq!(store.blob_verify_counts(), (1, 1));
+
+        // Replacing the file (new inode) invalidates the stamp and detects corruption.
+        let bad_tmp = root.join("bad-blob");
+        let mut tampered = payload.to_vec();
+        tampered[0] ^= 0xff;
+        fs::write(&bad_tmp, &tampered).expect("write tampered");
+        fs::rename(&bad_tmp, &path).expect("replace inode");
+        let miss = store
+            .verify_cached_blob_fast(digest, Some(payload.len() as u64), u64::MAX)
+            .expect("tampered verify");
+        assert_eq!(miss, None, "replaced corrupt inode must miss");
+        assert_eq!(store.blob_verify_counts(), (1, 2));
+
         fs::remove_dir_all(&root).ok();
     }
 }

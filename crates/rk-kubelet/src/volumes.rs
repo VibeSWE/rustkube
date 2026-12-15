@@ -24,7 +24,7 @@
 //! (`rustkube-server-single` wires the built-in `local.csi.rustkube.io`
 //! driver behind `rk-volume-manager`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -1096,14 +1096,83 @@ fn referenced(pod: &v1::Pod) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<(S
     (cms, secrets, tokens)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum SourceKind {
+/// ConfigMap / Secret keys referenced specifically by `pod.spec.volumes`
+/// (excluding env-only references, which are not re-materialized on disk).
+fn volume_referenced_keys(pod: &v1::Pod) -> Vec<SourceKey> {
+    let mut keys = BTreeSet::new();
+    let ns = pod.metadata.namespace.as_str();
+    for vol in &pod.spec.volumes {
+        let src = &vol.volume_source;
+        if let Some(cm) = &src.config_map {
+            keys.insert(SourceKey {
+                kind: SourceKind::ConfigMap,
+                namespace: ns.to_owned(),
+                name: cm.local_object_reference.name.clone(),
+            });
+        }
+        if let Some(s) = &src.secret {
+            keys.insert(SourceKey {
+                kind: SourceKind::Secret,
+                namespace: ns.to_owned(),
+                name: s.secret_name.clone(),
+            });
+        }
+        if let Some(p) = &src.projected {
+            for proj in p.sources.iter().flatten() {
+                if let Some(cm) = &proj.config_map {
+                    keys.insert(SourceKey {
+                        kind: SourceKind::ConfigMap,
+                        namespace: ns.to_owned(),
+                        name: cm.local_object_reference.name.clone(),
+                    });
+                }
+                if let Some(s) = &proj.secret {
+                    keys.insert(SourceKey {
+                        kind: SourceKind::Secret,
+                        namespace: ns.to_owned(),
+                        name: s.local_object_reference.name.clone(),
+                    });
+                }
+            }
+        }
+    }
+    keys.into_iter().collect()
+}
+
+/// `true` when `pod.spec.volumes` references any `downwardAPI` source.
+pub(crate) fn pod_has_downward_api_volumes(pod: &v1::Pod) -> bool {
+    pod.spec.volumes.iter().any(|vol| {
+        vol.volume_source.downward_api.is_some()
+            || vol.volume_source.projected.as_ref().is_some_and(|p| {
+                p.sources
+                    .iter()
+                    .flatten()
+                    .any(|s| s.downward_api.is_some())
+            })
+    })
+}
+
+/// `true` when `pod.spec.volumes` references any dynamic projected source not
+/// tracked by [`VolumeSourceCache`] (`clusterTrustBundle` or `podCertificate`).
+pub(crate) fn pod_has_uncached_dynamic_volumes(pod: &v1::Pod) -> bool {
+    pod.spec.volumes.iter().any(|vol| {
+        vol.volume_source.projected.as_ref().is_some_and(|p| {
+            p.sources
+                .iter()
+                .flatten()
+                .any(|s| s.cluster_trust_bundle.is_some() || s.pod_certificate.is_some())
+        })
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub(crate) enum SourceKind {
     ConfigMap,
     Secret,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-struct SourceKey {
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub(crate) struct SourceKey {
     kind: SourceKind,
     namespace: String,
     name: String,
@@ -1117,8 +1186,8 @@ enum CachedPayload {
 
 #[derive(Clone, Debug)]
 enum CacheEntry {
-    /// `immutable == Some(true)`: permanently cached (zero subsequent GETs).
-    Immutable(CachedPayload),
+    /// `immutable == Some(true)`: cached while referenced (zero subsequent GETs).
+    Immutable { payload: CachedPayload, rev: u64 },
     /// Mutable object cached with fetch timestamp; when `watched == true`, a
     /// scoped `fieldSelector=metadata.name=<name>` watch keeps the entry
     /// current and removes it on `Deleted`.
@@ -1126,6 +1195,7 @@ enum CacheEntry {
         payload: CachedPayload,
         fetched_at: tokio::time::Instant,
         watched: bool,
+        rev: u64,
     },
 }
 
@@ -1139,6 +1209,35 @@ struct CacheState {
     entries: HashMap<SourceKey, CacheEntry>,
     in_flight: HashMap<SourceKey, Arc<InFlightSlot>>,
     watches: HashMap<SourceKey, tokio::task::JoinHandle<()>>,
+    /// Per-pod set of referenced `SourceKey`s (keyed by pod UID).
+    pod_refs: HashMap<String, HashSet<SourceKey>>,
+    /// Reference counts across active pods (`SourceKey -> live pod count`).
+    refcounts: HashMap<SourceKey, usize>,
+    /// Monotonic revision counter bumped on every cache fill or watch update.
+    next_rev: u64,
+}
+
+impl CacheState {
+    fn bump_rev(&mut self) -> u64 {
+        self.next_rev = self.next_rev.saturating_add(1);
+        self.next_rev
+    }
+
+    fn dec_ref(&mut self, key: &SourceKey) -> Option<tokio::task::JoinHandle<()>> {
+        let zero = match self.refcounts.get_mut(key) {
+            Some(c) => {
+                *c = c.saturating_sub(1);
+                *c == 0
+            }
+            None => false,
+        };
+        if zero {
+            self.refcounts.remove(key);
+            self.entries.remove(key);
+            return self.watches.remove(key);
+        }
+        None
+    }
 }
 
 struct InFlightGuard {
@@ -1231,10 +1330,116 @@ impl VolumeSourceCache {
             .len()
     }
 
+    /// Number of active background watch tasks.
+    #[must_use]
+    pub fn watch_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watches
+            .len()
+    }
+
     /// `true` when no objects are cached.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Registers (or updates) the set of `ConfigMap` / `Secret` keys referenced
+    /// by `pod` (idempotent per pod UID). Any key no longer referenced by any
+    /// pod has its background watch aborted and cached payload evicted.
+    pub fn retain_pod(&self, pod: &v1::Pod) {
+        let uid = pod.metadata.uid.as_str();
+        if uid.is_empty() {
+            return;
+        }
+        let (cms, secrets, _) = referenced(pod);
+        let ns = pod.metadata.namespace.as_str();
+        let mut new_keys = HashSet::with_capacity(cms.len() + secrets.len());
+        for name in cms {
+            new_keys.insert(SourceKey {
+                kind: SourceKind::ConfigMap,
+                namespace: ns.to_owned(),
+                name,
+            });
+        }
+        for name in secrets {
+            new_keys.insert(SourceKey {
+                kind: SourceKind::Secret,
+                namespace: ns.to_owned(),
+                name,
+            });
+        }
+        let mut to_abort = Vec::new();
+        {
+            let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let old_keys = st.pod_refs.remove(uid).unwrap_or_default();
+            for key in new_keys.difference(&old_keys) {
+                *st.refcounts.entry(key.clone()).or_insert(0) += 1;
+            }
+            for key in old_keys.difference(&new_keys) {
+                if let Some(h) = st.dec_ref(key) {
+                    to_abort.push(h);
+                }
+            }
+            if !new_keys.is_empty() {
+                st.pod_refs.insert(uid.to_owned(), new_keys);
+            }
+        }
+        for h in to_abort {
+            h.abort();
+        }
+    }
+
+    /// Releases all source references held by `pod_uid`. When a ConfigMap or
+    /// Secret's reference count drops to zero, its background watch is aborted
+    /// and its cached payload is evicted.
+    pub fn release_pod(&self, pod_uid: &str) {
+        if pod_uid.is_empty() {
+            return;
+        }
+        let mut to_abort = Vec::new();
+        {
+            let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(old_keys) = st.pod_refs.remove(pod_uid) {
+                for key in &old_keys {
+                    if let Some(h) = st.dec_ref(key) {
+                        to_abort.push(h);
+                    }
+                }
+            }
+        }
+        for h in to_abort {
+            h.abort();
+        }
+    }
+
+    /// Returns the current monotonic revision vector for every `ConfigMap` and
+    /// `Secret` mounted in `pod.spec.volumes`, ONLY if every such key is
+    /// currently cached and fresh (immutable, actively watched, or within TTL).
+    /// Returns `None` if any referenced volume source is uncached, deleted, or
+    /// expired (signalling that `refresh_volumes()` must run).
+    pub(crate) fn volume_source_revisions(&self, pod: &v1::Pod) -> Option<Vec<(SourceKey, u64)>> {
+        let keys = volume_referenced_keys(pod);
+        if keys.is_empty() {
+            return Some(Vec::new());
+        }
+        let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            match st.entries.get(&key) {
+                Some(CacheEntry::Immutable { rev, .. }) => out.push((key, *rev)),
+                Some(CacheEntry::Mutable {
+                    fetched_at,
+                    watched,
+                    rev,
+                    ..
+                }) if *watched || fetched_at.elapsed() < self.ttl => out.push((key, *rev)),
+                _ => return None,
+            }
+        }
+        Some(out)
     }
 
     /// Fetches `ConfigMap` `ns/name` through the node cache (`Ok(None)` = `404`).
@@ -1248,12 +1453,24 @@ impl VolumeSourceCache {
         ns: &str,
         name: &str,
     ) -> Result<Option<ConfigMapData>> {
+        self.get_config_map_tracked(client, ctx, ns, name, false)
+            .await
+    }
+
+    async fn get_config_map_tracked<C: RkClient + 'static>(
+        &self,
+        client: &Arc<C>,
+        ctx: &RequestContext,
+        ns: &str,
+        name: &str,
+        pod_tracked: bool,
+    ) -> Result<Option<ConfigMapData>> {
         let key = SourceKey {
             kind: SourceKind::ConfigMap,
             namespace: ns.to_owned(),
             name: name.to_owned(),
         };
-        match self.get_or_fetch(client, ctx, key).await? {
+        match self.get_or_fetch(client, ctx, key, pod_tracked).await? {
             Some(CachedPayload::ConfigMap(d)) => Ok(Some(d)),
             _ => Ok(None),
         }
@@ -1270,12 +1487,23 @@ impl VolumeSourceCache {
         ns: &str,
         name: &str,
     ) -> Result<Option<SecretData>> {
+        self.get_secret_tracked(client, ctx, ns, name, false).await
+    }
+
+    async fn get_secret_tracked<C: RkClient + 'static>(
+        &self,
+        client: &Arc<C>,
+        ctx: &RequestContext,
+        ns: &str,
+        name: &str,
+        pod_tracked: bool,
+    ) -> Result<Option<SecretData>> {
         let key = SourceKey {
             kind: SourceKind::Secret,
             namespace: ns.to_owned(),
             name: name.to_owned(),
         };
-        match self.get_or_fetch(client, ctx, key).await? {
+        match self.get_or_fetch(client, ctx, key, pod_tracked).await? {
             Some(CachedPayload::Secret(d)) => Ok(Some(d)),
             _ => Ok(None),
         }
@@ -1286,16 +1514,18 @@ impl VolumeSourceCache {
         client: &Arc<C>,
         ctx: &RequestContext,
         key: SourceKey,
+        pod_tracked: bool,
     ) -> Result<Option<CachedPayload>> {
         loop {
             let follower = {
                 let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 match st.entries.get(&key) {
-                    Some(CacheEntry::Immutable(p)) => return Ok(Some(p.clone())),
+                    Some(CacheEntry::Immutable { payload, .. }) => return Ok(Some(payload.clone())),
                     Some(CacheEntry::Mutable {
                         payload,
                         fetched_at,
                         watched,
+                        ..
                     }) if *watched || fetched_at.elapsed() < self.ttl => {
                         return Ok(Some(payload.clone()));
                     }
@@ -1332,7 +1562,15 @@ impl VolumeSourceCache {
             let fetched = fetch_single_source(&**client, ctx, &key).await?;
             let result = match fetched {
                 Some((payload, immutable, rv)) => {
-                    self.store_and_watch(client, ctx, &key, payload.clone(), immutable, rv);
+                    self.store_and_watch(
+                        client,
+                        ctx,
+                        &key,
+                        payload.clone(),
+                        immutable,
+                        rv,
+                        pod_tracked,
+                    );
                     Some(payload)
                 }
                 None => None,
@@ -1349,6 +1587,7 @@ impl VolumeSourceCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn store_and_watch<C: RkClient + 'static>(
         &self,
         client: &Arc<C>,
@@ -1357,11 +1596,19 @@ impl VolumeSourceCache {
         payload: CachedPayload,
         immutable: bool,
         rv: String,
+        pod_tracked: bool,
     ) {
         let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        // If this fetch was initiated for a tracked pod that already finished
+        // while the fetch was in flight (refcount dropped to 0), do not retain
+        // the payload or spawn a leaked watch.
+        if pod_tracked && st.refcounts.get(key).copied().unwrap_or(0) == 0 {
+            return;
+        }
+        let rev = st.bump_rev();
         if immutable {
             st.entries
-                .insert(key.clone(), CacheEntry::Immutable(payload));
+                .insert(key.clone(), CacheEntry::Immutable { payload, rev });
             if let Some(h) = st.watches.remove(key) {
                 h.abort();
             }
@@ -1374,6 +1621,7 @@ impl VolumeSourceCache {
                 payload,
                 fetched_at: tokio::time::Instant::now(),
                 watched: already_watched,
+                rev,
             },
         );
         let Some(stop) = self.shutdown.clone() else {
@@ -1523,9 +1771,10 @@ fn apply_watch_update(
     immutable: bool,
 ) -> bool {
     let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+    let rev = st.bump_rev();
     if immutable {
         st.entries
-            .insert(key.clone(), CacheEntry::Immutable(payload));
+            .insert(key.clone(), CacheEntry::Immutable { payload, rev });
         true
     } else {
         st.entries.insert(
@@ -1534,6 +1783,7 @@ fn apply_watch_update(
                 payload,
                 fetched_at: tokio::time::Instant::now(),
                 watched: true,
+                rev,
             },
         );
         false
@@ -1660,6 +1910,10 @@ pub async fn fetch_volume_sources_cached<C: RkClient + 'static>(
     refresh_tokens: bool,
     cache: &VolumeSourceCache,
 ) -> Result<VolumeSources> {
+    let tracked = !pod.metadata.uid.is_empty();
+    if tracked {
+        cache.retain_pod(pod);
+    }
     let (cms, secrets, tokens) = referenced(pod);
     let ns = pod.metadata.namespace.as_str();
     let mut out = VolumeSources::default();
@@ -1667,11 +1921,15 @@ pub async fn fetch_volume_sources_cached<C: RkClient + 'static>(
         out.images.clone_from(&p.images);
     }
     for name in cms {
-        let got = cache.get_config_map(client, ctx, ns, &name).await?;
+        let got = cache
+            .get_config_map_tracked(client, ctx, ns, &name, tracked)
+            .await?;
         out.config_maps.insert(name, got);
     }
     for name in secrets {
-        let got = cache.get_secret(client, ctx, ns, &name).await?;
+        let got = cache
+            .get_secret_tracked(client, ctx, ns, &name, tracked)
+            .await?;
         out.secrets.insert(name, got);
     }
     fetch_claims_and_dynamic_sources(
@@ -6210,5 +6468,106 @@ mod shutdown_release_tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stdout}\n{stderr}");
         assert!(stdout.contains("1 passed"), "child ran the test: {stdout}");
+    }
+
+    #[tokio::test]
+    async fn volume_source_cache_refcounts_evicts_and_tracks_revisions() {
+        use crate::clock::{SharedClock, SystemClock};
+        use crate::fake::FakeApiServer;
+        use rk_client_api::Identity;
+
+        let clock: SharedClock = Arc::new(SystemClock);
+        let server = FakeApiServer::new(clock);
+        let api = Arc::new(server.clone());
+        let ctx = RequestContext::new(Identity::node("n1").expect("id"));
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let cache = VolumeSourceCache::with_ttl(Duration::from_secs(60)).with_shutdown(stop_rx);
+
+        let mut cm = v1::ConfigMap::default();
+        cm.metadata.namespace = "default".to_owned();
+        cm.metadata.name = "shared-cfg".to_owned();
+        cm.data = Some(BTreeMap::from([("k".to_owned(), "v1".to_owned())]));
+        server.create(&cm).expect("create cm");
+
+        let mk_pod = |uid: &str| {
+            let mut p = v1::Pod::default();
+            p.metadata.namespace = "default".to_owned();
+            p.metadata.name = format!("pod-{uid}");
+            p.metadata.uid = uid.to_owned();
+            p.spec.volumes.push(v1::Volume {
+                name: "cfg".to_owned(),
+                volume_source: v1::VolumeSource {
+                    config_map: Some(Box::new(v1::ConfigMapVolumeSource {
+                        local_object_reference: v1::LocalObjectReference {
+                            name: "shared-cfg".to_owned(),
+                        },
+                        ..v1::ConfigMapVolumeSource::default()
+                    })),
+                    ..v1::VolumeSource::default()
+                },
+            });
+            p
+        };
+
+        let p1 = mk_pod("u1");
+        let p2 = mk_pod("u2");
+
+        let _ = Box::pin(fetch_volume_sources_cached(
+            &api,
+            &ctx,
+            &p1,
+            None,
+            SystemTime::now(),
+            false,
+            &cache,
+        ))
+        .await
+        .expect("fetch p1");
+        let _ = Box::pin(fetch_volume_sources_cached(
+            &api,
+            &ctx,
+            &p2,
+            None,
+            SystemTime::now(),
+            false,
+            &cache,
+        ))
+        .await
+        .expect("fetch p2");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.watch_count(), 1);
+
+        let rev1 = cache.volume_source_revisions(&p1).expect("rev1");
+        assert_eq!(rev1.len(), 1);
+
+        // Updating the ConfigMap pushes through the watch and advances the revision.
+        let mut cm2 = server
+            .get::<v1::ConfigMap>("default", "shared-cfg")
+            .expect("get cm");
+        cm2.data = Some(BTreeMap::from([("k".to_owned(), "v2".to_owned())]));
+        server.force_update(&cm2).expect("update cm");
+        for _ in 0..32 {
+            if cache.volume_source_revisions(&p1) != Some(rev1.clone()) {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let rev2 = cache.volume_source_revisions(&p1).expect("rev2");
+        assert_ne!(rev1, rev2, "watch update must bump revision");
+
+        // Releasing pod 1 keeps the entry and watch alive for pod 2.
+        cache.release_pod("u1");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.watch_count(), 1);
+
+        // Releasing pod 2 (last referencing pod) evicts payload and aborts watch.
+        cache.release_pod("u2");
+        assert_eq!(cache.len(), 0, "payload evicted when refcount reaches 0");
+        assert_eq!(
+            cache.watch_count(),
+            0,
+            "watch aborted when refcount reaches 0"
+        );
     }
 }

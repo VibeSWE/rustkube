@@ -26,14 +26,15 @@
 //! * **Zero blocking I/O on Tokio worker threads:** All filesystem writes and
 //!   `fsync` calls execute inside `tokio::task::spawn_blocking`.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, USER_AGENT,
+    ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, USER_AGENT,
     WWW_AUTHENTICATE,
 };
 use http::{Method, Request, StatusCode, Uri};
@@ -75,6 +76,14 @@ pub const DEFAULT_MAX_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_SAFE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// Bounded channel capacity between async HTTP frame reader and `spawn_blocking` disk writer.
 const STREAM_CHANNEL_CAPACITY: usize = 8;
+/// Maximum idle keep-alive HTTP/1.1 connections retained per origin.
+const MAX_IDLE_CONNS_PER_ORIGIN: usize = 4;
+/// Maximum distinct origins tracked in the keep-alive connection pool.
+const MAX_POOLED_ORIGINS: usize = 32;
+/// Maximum idle time before a pooled keep-alive connection is discarded.
+const IDLE_CONN_TTL: Duration = Duration::from_secs(60);
+/// Maximum bytes drained from small redirect/401 bodies to allow keep-alive reuse.
+const MAX_DRAIN_FOR_REUSE: usize = 8 * 1024;
 /// HTTP User-Agent string sent to OCI registries.
 const OCI_USER_AGENT: &str = "rustkube-oci/0.1";
 /// OAuth2 client identifier for Docker Registry Token Auth v2 `refresh_token` grants.
@@ -227,7 +236,132 @@ type SelectedCreds<'a> = Option<(&'a RegistryCredentials, CredentialSource)>;
 
 struct RedirectResponse {
     response: http::Response<Incoming>,
+    returner: ConnReturner,
     crossed_origin: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct PoolKey {
+    is_https: bool,
+    host: String,
+    port: u16,
+}
+
+impl PoolKey {
+    fn of(target: &ParsedUrl) -> Self {
+        Self {
+            is_https: target.is_https,
+            host: target.host.clone(),
+            port: target.port,
+        }
+    }
+}
+
+struct PooledConn {
+    sender: http1::SendRequest<Full<Bytes>>,
+    returned_at: Instant,
+}
+
+#[derive(Default)]
+struct ConnPool {
+    idle: Mutex<HashMap<PoolKey, VecDeque<PooledConn>>>,
+}
+
+impl core::fmt::Debug for ConnPool {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let count: usize = self
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(VecDeque::len)
+            .sum();
+        f.debug_struct("ConnPool")
+            .field("idle_conns", &count)
+            .finish()
+    }
+}
+
+impl ConnPool {
+    fn checkout(&self, key: &PoolKey) -> Option<http1::SendRequest<Full<Bytes>>> {
+        let mut map = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let queue = map.get_mut(key)?;
+        while let Some(conn) = queue.pop_back() {
+            if conn.returned_at.elapsed() < IDLE_CONN_TTL && !conn.sender.is_closed() {
+                if queue.is_empty() {
+                    map.remove(key);
+                }
+                return Some(conn.sender);
+            }
+        }
+        map.remove(key);
+        None
+    }
+
+    fn checkin(&self, key: PoolKey, sender: http1::SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut map = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if !map.contains_key(&key) && map.len() >= MAX_POOLED_ORIGINS {
+            // Evict the origin whose newest idle connection is oldest.
+            let oldest = map
+                .iter()
+                .filter_map(|(k, q)| q.back().map(|c| (k.clone(), c.returned_at)))
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k);
+            if let Some(evict) = oldest {
+                map.remove(&evict);
+            }
+        }
+        let queue = map.entry(key).or_default();
+        while queue.len() >= MAX_IDLE_CONNS_PER_ORIGIN {
+            queue.pop_front();
+        }
+        queue.push_back(PooledConn {
+            sender,
+            returned_at: Instant::now(),
+        });
+    }
+}
+
+/// Holds a keep-alive HTTP/1.1 `SendRequest` until the response body has been
+/// cleanly drained to EOF (or has no body, e.g. `HEAD`). Dropping without
+/// calling [`Self::release`] discards the connection safely.
+struct ConnReturner {
+    pool: Arc<ConnPool>,
+    key: PoolKey,
+    sender: Option<http1::SendRequest<Full<Bytes>>>,
+    keep_alive: bool,
+}
+
+impl ConnReturner {
+    fn new(
+        pool: Arc<ConnPool>,
+        key: PoolKey,
+        sender: http1::SendRequest<Full<Bytes>>,
+        headers: &http::HeaderMap,
+    ) -> Self {
+        let wants_close = headers.get_all(CONNECTION).iter().any(|v| {
+            v.to_str()
+                .ok()
+                .is_some_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")))
+        });
+        Self {
+            pool,
+            key,
+            sender: Some(sender),
+            keep_alive: !wants_close,
+        }
+    }
+
+    fn release(mut self) {
+        if self.keep_alive {
+            if let Some(sender) = self.sender.take() {
+                self.pool.checkin(self.key, sender);
+            }
+        }
+    }
 }
 
 /// Streaming OCI Distribution v1.1 HTTP/HTTPS client.
@@ -236,6 +370,7 @@ pub struct RegistryClient {
     config: Arc<RegistryConfig>,
     tls_config: Arc<ClientConfig>,
     token_cache: Arc<TokenCache>,
+    conn_pool: Arc<ConnPool>,
 }
 
 impl RegistryClient {
@@ -263,6 +398,7 @@ impl RegistryClient {
             config: Arc::new(config),
             tls_config: Arc::new(tls_cfg),
             token_cache: Arc::new(TokenCache::new()),
+            conn_pool: Arc::new(ConnPool::default()),
         })
     }
 
@@ -292,8 +428,9 @@ impl RegistryClient {
             &format!("/v2/{}/manifests/{ref_seg}", image.repository()),
         );
 
-        let (resp, auth) = self
-            .get_with_auth_and_redirects(
+        let (resp, returner, auth) = self
+            .request_with_auth_and_redirects(
+                Method::GET,
                 &url,
                 image.registry(),
                 image.repository(),
@@ -316,6 +453,7 @@ impl RegistryClient {
             req_timeout,
         )
         .await?;
+        returner.release();
 
         let actual_digest = Digest::sha256(&raw_bytes);
         if let Some(expected) = expected_digest {
@@ -378,11 +516,36 @@ impl RegistryClient {
             image.registry(),
             &format!("/v2/{}/blobs/{digest}", image.repository()),
         );
-        let (resp, auth) = self
-            .get_with_auth_and_redirects(&url, image.registry(), image.repository(), None)
-            .await?;
-        drop(resp);
-        Ok(auth)
+        match self
+            .request_with_auth_and_redirects(
+                Method::HEAD,
+                &url,
+                image.registry(),
+                image.repository(),
+                None,
+            )
+            .await
+        {
+            Ok((resp, returner, auth)) => {
+                drop(resp);
+                returner.release();
+                Ok(auth)
+            }
+            Err(err) if matches!(err.kind(), crate::error::ErrorKind::RegistryStatus { status: 405, .. }) => {
+                let (resp, _returner, auth) = self
+                    .request_with_auth_and_redirects(
+                        Method::GET,
+                        &url,
+                        image.registry(),
+                        image.repository(),
+                        None,
+                    )
+                    .await?;
+                drop(resp);
+                Ok(auth)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// [`Self::fetch_blob_to_store`] plus the [`PullAuthOutcome`] the
@@ -409,8 +572,14 @@ impl RegistryClient {
             image.registry(),
             &format!("/v2/{}/blobs/{digest}", image.repository()),
         );
-        let (resp, auth) = self
-            .get_with_auth_and_redirects(&url, image.registry(), image.repository(), None)
+        let (resp, returner, auth) = self
+            .request_with_auth_and_redirects(
+                Method::GET,
+                &url,
+                image.registry(),
+                image.repository(),
+                None,
+            )
             .await?;
 
         let (tx, rx) = mpsc::channel::<Bytes>(STREAM_CHANNEL_CAPACITY);
@@ -425,6 +594,7 @@ impl RegistryClient {
 
         let mut body = resp.into_body();
         let mut stream_err: Option<Error> = None;
+        let mut body_eof = false;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -443,6 +613,7 @@ impl RegistryClient {
                 break;
             };
             let Some(frame_res) = frame_opt else {
+                body_eof = true;
                 break;
             };
             match frame_res {
@@ -462,6 +633,10 @@ impl RegistryClient {
                     break;
                 }
             }
+        }
+        drop(body);
+        if body_eof && stream_err.is_none() {
+            returner.release();
         }
         // Drop `tx` immediately so the `spawn_blocking` writer exits and cleans up
         // its `TempFileGuard` promptly on both EOF and timeout/error!
@@ -512,24 +687,25 @@ impl RegistryClient {
         self.config.is_explicitly_trusted_realm(realm)
     }
 
-    async fn get_with_auth_and_redirects(
+    async fn request_with_auth_and_redirects(
         &self,
+        method: Method,
         url: &str,
         registry: &str,
         repository: &str,
         accept: Option<&str>,
-    ) -> Result<(http::Response<Incoming>, PullAuthOutcome)> {
+    ) -> Result<(http::Response<Incoming>, ConnReturner, PullAuthOutcome)> {
         let allow_insecure_downgrade = self.config.is_insecure(registry);
         let err_timeout = safe_timeout_duration(self.config.request_timeout);
 
         // Attempt 1: send without auth (or challenge-response on 401).
         let first = self
-            .send_get_following_redirects(url, accept, None, allow_insecure_downgrade)
+            .send_following_redirects(method.clone(), url, accept, None, allow_insecure_downgrade)
             .await?;
 
         if first.response.status().is_success() {
             // Served without any credential being sent.
-            return Ok((first.response, PullAuthOutcome::Anonymous));
+            return Ok((first.response, first.returner, PullAuthOutcome::Anonymous));
         }
         if first.response.status() != StatusCode::UNAUTHORIZED {
             return Err(response_status_error(first.response, url, err_timeout).await);
@@ -546,7 +722,7 @@ impl RegistryClient {
             return Err(response_status_error(first.response, url, err_timeout).await);
         }
         let crossed_origin = first.crossed_origin;
-        drop(first);
+        drain_for_reuse(method == Method::HEAD, first.response, first.returner).await;
 
         let challenge =
             select_www_authenticate_challenge(www_auth_headers.iter().map(String::as_str))?;
@@ -601,16 +777,22 @@ impl RegistryClient {
         };
 
         let second = self
-            .send_get_following_redirects(url, accept, Some(&auth_header), allow_insecure_downgrade)
+            .send_following_redirects(
+                method.clone(),
+                url,
+                accept,
+                Some(&auth_header),
+                allow_insecure_downgrade,
+            )
             .await?;
         if second.response.status().is_success() {
-            return Ok((second.response, outcome));
+            return Ok((second.response, second.returner, outcome));
         }
 
         // If a cached Bearer token was rejected with 401, invalidate and refresh once.
         if second.response.status() == StatusCode::UNAUTHORIZED {
             if let Some((bearer, cred_fp)) = used_bearer_cache {
-                drop(second);
+                drain_for_reuse(method == Method::HEAD, second.response, second.returner).await;
                 self.token_cache.invalidate(registry, cred_fp, &bearer);
                 let (realm_parsed, selected, _) =
                     self.resolve_bearer_creds(&bearer, registry, repository, allow_credentials)?;
@@ -627,7 +809,8 @@ impl RegistryClient {
                     .await?;
                 let retry_auth = format!("Bearer {fresh}");
                 let third = self
-                    .send_get_following_redirects(
+                    .send_following_redirects(
+                        method,
                         url,
                         accept,
                         Some(&retry_auth),
@@ -635,7 +818,7 @@ impl RegistryClient {
                     )
                     .await?;
                 if third.response.status().is_success() {
-                    return Ok((third.response, outcome));
+                    return Ok((third.response, third.returner, outcome));
                 }
                 return Err(response_status_error(third.response, url, err_timeout).await);
             }
@@ -713,16 +896,18 @@ impl RegistryClient {
         let req_timeout = safe_timeout_duration(self.config.request_timeout);
         let token_url = challenge.token_url();
 
-        let resp = if let Some(creds) = creds {
+        let (resp, returner) = if let Some(creds) = creds {
             if let Some(basic_auth) = creds.try_basic_authorization_header() {
-                self.send_get_following_redirects(
-                    &token_url,
-                    Some("application/json"),
-                    Some(&basic_auth),
-                    registry_is_insecure,
-                )
-                .await?
-                .response
+                let r = self
+                    .send_following_redirects(
+                        Method::GET,
+                        &token_url,
+                        Some("application/json"),
+                        Some(&basic_auth),
+                        registry_is_insecure,
+                    )
+                    .await?;
+                (r.response, r.returner)
             } else if let Some(refresh_tok) = creds.non_empty_identity_token() {
                 // OAuth2 `refresh_token` POST exchange (Docker Registry Token Auth v2).
                 let form_body = challenge.oauth_refresh_form_body(OAUTH_CLIENT_ID, refresh_tok);
@@ -735,24 +920,28 @@ impl RegistryClient {
                 )
                 .await?
             } else {
-                self.send_get_following_redirects(
+                let r = self
+                    .send_following_redirects(
+                        Method::GET,
+                        &token_url,
+                        Some("application/json"),
+                        None,
+                        registry_is_insecure,
+                    )
+                    .await?;
+                (r.response, r.returner)
+            }
+        } else {
+            let r = self
+                .send_following_redirects(
+                    Method::GET,
                     &token_url,
                     Some("application/json"),
                     None,
                     registry_is_insecure,
                 )
-                .await?
-                .response
-            }
-        } else {
-            self.send_get_following_redirects(
-                &token_url,
-                Some("application/json"),
-                None,
-                registry_is_insecure,
-            )
-            .await?
-            .response
+                .await?;
+            (r.response, r.returner)
         };
 
         if !resp.status().is_success() {
@@ -766,6 +955,7 @@ impl RegistryClient {
             req_timeout,
         )
         .await?;
+        returner.release();
         let parsed: TokenResponse = serde_json::from_slice(&body).map_err(|err| {
             Error::invalid_auth(format!("failed to parse token server JSON: {err}"))
         })?;
@@ -777,8 +967,9 @@ impl RegistryClient {
         Ok(token)
     }
 
-    async fn send_get_following_redirects(
+    async fn send_following_redirects(
         &self,
+        method: Method,
         initial_url: &str,
         accept: Option<&str>,
         initial_auth: Option<&str>,
@@ -790,9 +981,9 @@ impl RegistryClient {
         let mut crossed_origin = false;
 
         for hop in 0..=self.config.max_redirects {
-            let resp = self
+            let (resp, returner) = self
                 .send_single_request(
-                    Method::GET,
+                    method.clone(),
                     &current_parsed,
                     accept,
                     current_auth.as_deref(),
@@ -818,7 +1009,7 @@ impl RegistryClient {
                         "redirect response missing valid `Location` header",
                     ));
                 };
-                drop(resp);
+                drain_for_reuse(method == Method::HEAD, resp, returner).await;
 
                 let next_url = resolve_redirect_url(&current_parsed, &loc_raw)?;
                 let next_parsed = ParsedUrl::parse(&next_url)?;
@@ -850,6 +1041,7 @@ impl RegistryClient {
 
             return Ok(RedirectResponse {
                 response: resp,
+                returner,
                 crossed_origin,
             });
         }
@@ -864,34 +1056,62 @@ impl RegistryClient {
         accept: Option<&str>,
         authorization: Option<&str>,
         body_payload: Option<(&str, Bytes)>,
-    ) -> Result<http::Response<Incoming>> {
-        let host_header = target.host_header();
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(&target.path_and_query)
-            .header(HOST, host_header)
-            .header(USER_AGENT, OCI_USER_AGENT);
-        if let Some(acc) = accept {
-            builder = builder.header(ACCEPT, acc);
-        }
-        if let Some(auth) = authorization {
-            builder = builder.header(AUTHORIZATION, auth);
-        }
-        let body = if let Some((content_type, bytes)) = body_payload {
-            builder = builder
-                .header(CONTENT_TYPE, content_type)
-                .header(CONTENT_LENGTH, bytes.len());
-            Full::new(bytes)
-        } else {
-            Full::new(Bytes::new())
-        };
-        let req = builder
-            .body(body)
-            .map_err(|err| Error::http("build HTTP request", err.to_string()))?;
-
-        let connect_timeout = safe_timeout_duration(self.config.connect_timeout);
+    ) -> Result<(http::Response<Incoming>, ConnReturner)> {
         let request_timeout = safe_timeout_duration(self.config.request_timeout);
+        let pool_key = PoolKey::of(target);
+        let can_reuse_pool = matches!(method, Method::GET | Method::HEAD) && body_payload.is_none();
 
+        if can_reuse_pool {
+            while let Some(mut sender) = self.conn_pool.checkout(&pool_key) {
+                let ready = tokio::time::timeout(Duration::from_millis(250), sender.ready()).await;
+                if !matches!(ready, Ok(Ok(()))) {
+                    continue;
+                }
+                let req = build_http_request(&method, target, accept, authorization, None)?;
+                match tokio::time::timeout(request_timeout, sender.send_request(req)).await {
+                    Ok(Ok(resp)) => {
+                        let returner = ConnReturner::new(
+                            Arc::clone(&self.conn_pool),
+                            pool_key,
+                            sender,
+                            resp.headers(),
+                        );
+                        return Ok((resp, returner));
+                    }
+                    // Stale idle keep-alive socket closed by server: retry cleanly on a fresh dial.
+                    Ok(Err(_)) => break,
+                    Err(elapsed) => {
+                        return Err(Error::http(
+                            "HTTP request",
+                            format!("timed out waiting for response headers: {elapsed}"),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let req = build_http_request(&method, target, accept, authorization, body_payload)?;
+        let mut sender = Box::pin(self.dial_http1(target, request_timeout)).await?;
+        let resp = tokio::time::timeout(request_timeout, sender.send_request(req))
+            .await
+            .map_err(|elapsed| {
+                Error::http(
+                    "HTTP request",
+                    format!("timed out waiting for response headers: {elapsed}"),
+                )
+            })?
+            .map_err(|err| Error::http("HTTP send_request", err.to_string()))?;
+        let returner =
+            ConnReturner::new(Arc::clone(&self.conn_pool), pool_key, sender, resp.headers());
+        Ok((resp, returner))
+    }
+
+    async fn dial_http1(
+        &self,
+        target: &ParsedUrl,
+        request_timeout: Duration,
+    ) -> Result<http1::SendRequest<Full<Bytes>>> {
+        let connect_timeout = safe_timeout_duration(self.config.connect_timeout);
         let connect_addr = format!("{}:{}", target.connect_host(), target.port);
         let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(&connect_addr))
             .await
@@ -929,15 +1149,73 @@ impl RegistryClient {
                 )
             })?;
 
-            Box::pin(send_over_http1(
-                TokioIo::new(tls_stream),
-                req,
-                request_timeout,
-            ))
-            .await
+            handshake_http1(TokioIo::new(tls_stream), request_timeout).await
         } else {
-            Box::pin(send_over_http1(TokioIo::new(tcp), req, request_timeout)).await
+            handshake_http1(TokioIo::new(tcp), request_timeout).await
         }
+    }
+}
+
+fn build_http_request(
+    method: &Method,
+    target: &ParsedUrl,
+    accept: Option<&str>,
+    authorization: Option<&str>,
+    body_payload: Option<(&str, Bytes)>,
+) -> Result<Request<Full<Bytes>>> {
+    let host_header = target.host_header();
+    let mut builder = Request::builder()
+        .method(method.clone())
+        .uri(&target.path_and_query)
+        .header(HOST, host_header)
+        .header(USER_AGENT, OCI_USER_AGENT);
+    if let Some(acc) = accept {
+        builder = builder.header(ACCEPT, acc);
+    }
+    if let Some(auth) = authorization {
+        builder = builder.header(AUTHORIZATION, auth);
+    }
+    let body = if let Some((content_type, bytes)) = body_payload {
+        builder = builder
+            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_LENGTH, bytes.len());
+        Full::new(bytes)
+    } else {
+        Full::new(Bytes::new())
+    };
+    builder
+        .body(body)
+        .map_err(|err| Error::http("build HTTP request", err.to_string()))
+}
+
+async fn drain_for_reuse(is_head: bool, resp: http::Response<Incoming>, returner: ConnReturner) {
+    if is_head {
+        drop(resp);
+        returner.release();
+        return;
+    }
+    let mut body = resp.into_body();
+    let mut drained = 0usize;
+    let deadline = Duration::from_millis(250);
+    let eof = tokio::time::timeout(deadline, async {
+        while let Some(frame_res) = body.frame().await {
+            let Ok(frame) = frame_res else {
+                return false;
+            };
+            if let Ok(data) = frame.into_data() {
+                drained = drained.saturating_add(data.len());
+                if drained > MAX_DRAIN_FOR_REUSE {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    drop(body);
+    if eof {
+        returner.release();
     }
 }
 
@@ -952,16 +1230,15 @@ fn safe_deadline(now: Instant, d: Duration) -> Instant {
         .unwrap_or(now)
 }
 
-async fn send_over_http1<IO>(
+async fn handshake_http1<IO>(
     io: IO,
-    req: Request<Full<Bytes>>,
     timeout: Duration,
-) -> Result<http::Response<Incoming>>
+) -> Result<http1::SendRequest<Full<Bytes>>>
 where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
     let safe_to = safe_timeout_duration(timeout);
-    let (mut sender, conn) = tokio::time::timeout(safe_to, http1::handshake(io))
+    let (sender, conn) = tokio::time::timeout(safe_to, http1::handshake(io))
         .await
         .map_err(|elapsed| {
             Error::http(
@@ -974,15 +1251,7 @@ where
         // Connection I/O failures surface through `sender.send_request` and body reads.
         drop(conn.await);
     });
-    tokio::time::timeout(safe_to, sender.send_request(req))
-        .await
-        .map_err(|elapsed| {
-            Error::http(
-                "HTTP request",
-                format!("timed out waiting for response headers: {elapsed}"),
-            )
-        })?
-        .map_err(|err| Error::http("HTTP send_request", err.to_string()))
+    Ok(sender)
 }
 
 fn write_and_verify_blob_blocking(
@@ -1322,5 +1591,113 @@ mod tests {
         let now = Instant::now();
         let dl = safe_deadline(now, Duration::MAX);
         assert!(dl >= now);
+    }
+
+    #[tokio::test]
+    async fn http1_pool_reuses_connections_and_retries_stale_socket() {
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let close_next = Arc::new(AtomicBool::new(false));
+        let accepts_srv = Arc::clone(&accepts);
+        let close_srv = Arc::clone(&close_next);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let close_flag = Arc::clone(&close_srv);
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |_req: Request<Incoming>| {
+                        let drop_after = close_flag.swap(false, Ordering::SeqCst);
+                        async move {
+                            let mut builder = http::Response::builder().status(StatusCode::OK);
+                            if drop_after {
+                                builder = builder.header(CONNECTION, "close");
+                            }
+                            Ok::<_, Infallible>(
+                                builder
+                                    .body(Full::new(Bytes::from_static(b"ok")))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    drop(
+                        hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await,
+                    );
+                });
+            }
+        });
+
+        let client = RegistryClient::new(
+            RegistryConfig::default().with_insecure_registry(addr.to_string()),
+        )
+        .expect("client");
+        let target = ParsedUrl::parse(&format!("http://{addr}/v2/")).expect("url");
+
+        // 3 sequential GETs should reuse a single TCP connection.
+        for _ in 0..3 {
+            let (resp, ret) = client
+                .send_single_request(Method::GET, &target, None, None, None)
+                .await
+                .expect("get");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = read_bounded_body(
+                resp.into_body(),
+                1024,
+                "test",
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("body");
+            assert_eq!(body, b"ok");
+            ret.release();
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "all 3 keep-alive GETs should reuse 1 TCP connection"
+        );
+
+        // Next response sends Connection: close, so the subsequent GET dials a fresh connection.
+        close_next.store(true, Ordering::SeqCst);
+        let (resp, ret) = client
+            .send_single_request(Method::GET, &target, None, None, None)
+            .await
+            .expect("get close");
+        let _ = read_bounded_body(
+            resp.into_body(),
+            1024,
+            "test",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("body");
+        ret.release();
+
+        let (resp, ret) = client
+            .send_single_request(Method::GET, &target, None, None, None)
+            .await
+            .expect("get after close");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = read_bounded_body(
+            resp.into_body(),
+            1024,
+            "test",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("body");
+        ret.release();
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        srv.abort();
     }
 }

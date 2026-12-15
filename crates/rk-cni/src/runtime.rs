@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::config::{
-    NetworkConfigList, discover_default_network, discover_default_network_strict,
+    NetworkConfigList, PluginConfig, discover_default_network, discover_default_network_strict,
     discover_network_configs,
 };
 use crate::error::{CniError, CniErrorKind};
@@ -273,6 +273,7 @@ impl CniRuntime {
                 &pending_att,
                 &pending_cni_args,
                 existing_pending.result.as_ref(),
+                &existing_pending.skipped_plugins,
                 DelErrorMode::BestEffortContinue,
                 FailPoint::None,
             )?;
@@ -306,6 +307,7 @@ impl CniRuntime {
                 attachment,
                 &cni_args,
                 Some(&final_result),
+                &journal_entry.skipped_plugins,
                 DelErrorMode::BestEffortContinue,
                 FailPoint::None,
             );
@@ -353,6 +355,17 @@ impl CniRuntime {
     ) -> Result<CniResult, CniError> {
         let mut prev_result: Option<CniResult> = None;
         for (idx, plugin) in effective_config.plugins.iter().enumerate() {
+            if can_skip_portmap_add(plugin, attachment, prev_result.as_ref()) {
+                journal_entry.skipped_plugins.push(idx);
+                journal_entry.completed_plugins = idx + 1;
+                if failpoint == FailPoint::AfterPluginAdd(idx) {
+                    self.journal.write_pending(journal_entry)?;
+                    return Err(CniError::new(CniErrorKind::SimulatedCrash {
+                        point: "AfterPluginAdd",
+                    }));
+                }
+                continue;
+            }
             let step_res: Result<CniResult, CniError> = (|| {
                 let stdin_bytes = effective_config.build_plugin_stdin(
                     plugin,
@@ -401,6 +414,7 @@ impl CniRuntime {
                         attachment,
                         cni_args,
                         prev_result.as_ref(),
+                        &journal_entry.skipped_plugins,
                         DelErrorMode::BestEffortContinue,
                         FailPoint::None,
                     );
@@ -509,11 +523,15 @@ impl CniRuntime {
 
         // Persist durable `.deleting` intent BEFORE executing reverse DEL so an
         // interrupted DEL is always replayed by `recover_pending()`.
+        let skipped_plugins = journaled
+            .map(|e| e.skipped_plugins.clone())
+            .unwrap_or_default();
         let deleting_entry = JournalEntry::new_deleting(
             effective_config,
             &effective_attachment,
             prev_result.cloned(),
-        );
+        )
+        .with_skipped_plugins(skipped_plugins);
         self.journal.write_deleting(&deleting_entry)?;
         // The attachment is now `PendingDel`: drop the committed marker so a
         // crash mid-DEL never leaves a live-looking committed result behind
@@ -543,6 +561,7 @@ impl CniRuntime {
             &effective_attachment,
             &cni_args,
             prev_result,
+            &deleting_entry.skipped_plugins,
             DelErrorMode::StopOnFirstError,
             failpoint,
         )?;
@@ -613,7 +632,10 @@ impl CniRuntime {
         let cni_args = effective_attachment.pod_args.to_cni_args()?;
         let netns_str = effective_attachment.netns.to_string_lossy().into_owned();
 
-        for plugin in &effective_config.plugins {
+        for (idx, plugin) in effective_config.plugins.iter().enumerate() {
+            if can_skip_portmap_del(idx, plugin, &effective_attachment, &cached.skipped_plugins) {
+                continue;
+            }
             let stdin_bytes = effective_config.build_plugin_stdin(
                 plugin,
                 Some(prev_result),
@@ -698,7 +720,8 @@ impl CniRuntime {
             };
 
             let deleting_entry =
-                JournalEntry::new_deleting(&entry.config_list, &att, entry.result.clone());
+                JournalEntry::new_deleting(&entry.config_list, &att, entry.result.clone())
+                    .with_skipped_plugins(entry.skipped_plugins.clone());
             if let Err(err) = self.journal.write_deleting(&deleting_entry) {
                 errors.push(err);
                 continue;
@@ -711,6 +734,7 @@ impl CniRuntime {
                 &att,
                 &cni_args,
                 entry.result.as_ref(),
+                &entry.skipped_plugins,
                 DelErrorMode::BestEffortContinue,
                 FailPoint::None,
             ) {
@@ -846,6 +870,7 @@ impl CniRuntime {
             &attachment,
             &cni_args,
             current.result.as_ref(),
+            &current.skipped_plugins,
             DelErrorMode::BestEffortContinue,
             FailPoint::None,
         ) {
@@ -945,6 +970,7 @@ impl CniRuntime {
             &attachment,
             &cni_args,
             current.result.as_ref(),
+            &current.skipped_plugins,
             DelErrorMode::BestEffortContinue,
             FailPoint::None,
         ) {
@@ -1022,6 +1048,7 @@ impl CniRuntime {
         attachment: &Attachment,
         cni_args: &str,
         prev_result: Option<&CniResult>,
+        skipped_plugins: &[usize],
         mode: DelErrorMode,
         failpoint: FailPoint,
     ) -> Result<(), CniError> {
@@ -1046,6 +1073,14 @@ impl CniRuntime {
 
         // Strict reverse order: max_idx down to 0!
         for (idx, plugin) in config.plugins[..=max_idx].iter().enumerate().rev() {
+            if can_skip_portmap_del(idx, plugin, attachment, skipped_plugins) {
+                if failpoint == FailPoint::AfterPluginDel(idx) {
+                    return Err(CniError::new(CniErrorKind::SimulatedCrash {
+                        point: "AfterPluginDel",
+                    }));
+                }
+                continue;
+            }
             let step_res = (|| {
                 let stdin_bytes = config.build_plugin_stdin(
                     plugin,
@@ -1132,6 +1167,35 @@ fn validate_attachment_ids(attachment: &Attachment) -> Result<(), CniError> {
     Ok(())
 }
 
+fn has_port_mappings(attachment: &Attachment) -> bool {
+    !attachment.runtime_config.port_mappings.is_empty()
+        || attachment.runtime_config.extra.contains_key("portMappings")
+}
+
+/// Short-circuit chained `portmap` `ADD` when the attachment declares no
+/// `portMappings`: upstream `portmap` is a pure no-op that echoes `prevResult`.
+fn can_skip_portmap_add(
+    plugin: &PluginConfig,
+    attachment: &Attachment,
+    prev_result: Option<&CniResult>,
+) -> bool {
+    plugin.plugin_type == "portmap" && prev_result.is_some() && !has_port_mappings(attachment)
+}
+
+/// Short-circuit `portmap` `DEL` / `CHECK` only when our own journal positively
+/// recorded that `ADD` skipped this exact plugin index and no `portMappings`
+/// exist; if `ADD` ran `portmap` or no journal record exists, `DEL` still runs.
+fn can_skip_portmap_del(
+    idx: usize,
+    plugin: &PluginConfig,
+    attachment: &Attachment,
+    skipped_plugins: &[usize],
+) -> bool {
+    plugin.plugin_type == "portmap"
+        && skipped_plugins.contains(&idx)
+        && !has_port_mappings(attachment)
+}
+
 fn validate_attachment_for_add(attachment: &Attachment) -> Result<(), CniError> {
     validate_attachment_ids(attachment)?;
     if attachment.netns.as_os_str().is_empty() {
@@ -1140,4 +1204,166 @@ fn validate_attachment_for_add(attachment: &Attachment) -> Result<(), CniError> 
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{PortMapping, RuntimeConfigInput};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rk-cni-portmap-test-{}-{}-{id}",
+            prefix,
+            std::process::id()
+        ));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_exec_script(path: &Path, body: &str) {
+        fs::write(path, body).expect("write plugin script");
+        let mut perms = fs::metadata(path).expect("stat script").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).expect("chmod script");
+    }
+
+    fn make_mock_runtime(root: &Path, log_file: &Path) -> (CniRuntime, NetworkConfigList) {
+        let bin_dir = root.join("bin");
+        let conf_dir = root.join("conf");
+        let state_dir = root.join("state");
+        let netns_dir = root.join("netns");
+        let sysfs_dir = root.join("sysfs");
+        for d in [&bin_dir, &conf_dir, &state_dir, &netns_dir, &sysfs_dir] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        let log = log_file.display();
+        let bridge_script = format!(
+            "#!/bin/sh\n\
+             echo \"bridge:$CNI_COMMAND\" >> \"{log}\"\n\
+             if [ \"$CNI_COMMAND\" = \"VERSION\" ]; then\n\
+               printf '{{\"cniVersion\":\"1.0.0\",\"supportedVersions\":[\"1.0.0\",\"1.1.0\"]}}'\n\
+             elif [ \"$CNI_COMMAND\" = \"ADD\" ]; then\n\
+               printf '{{\"cniVersion\":\"1.0.0\",\"interfaces\":[{{\"name\":\"eth0\",\"sandbox\":\"/run/netns/s1\"}}],\"ips\":[{{\"interface\":0,\"address\":\"10.244.0.2/24\"}}]}}'\n\
+             fi\n"
+        );
+        let portmap_script = format!(
+            "#!/bin/sh\n\
+             echo \"portmap:$CNI_COMMAND\" >> \"{log}\"\n\
+             if [ \"$CNI_COMMAND\" = \"VERSION\" ]; then\n\
+               printf '{{\"cniVersion\":\"1.0.0\",\"supportedVersions\":[\"1.0.0\",\"1.1.0\"]}}'\n\
+             elif [ \"$CNI_COMMAND\" = \"ADD\" ]; then\n\
+               printf '{{\"cniVersion\":\"1.0.0\",\"interfaces\":[{{\"name\":\"eth0\",\"sandbox\":\"/run/netns/s1\"}}],\"ips\":[{{\"interface\":0,\"address\":\"10.244.0.2/24\"}}]}}'\n\
+             fi\n"
+        );
+        write_exec_script(&bin_dir.join("bridge"), &bridge_script);
+        write_exec_script(&bin_dir.join("portmap"), &portmap_script);
+
+        let cfg = NetworkConfigList::from_json_str(
+            r#"{
+                "cniVersion": "1.0.0",
+                "name": "test-net",
+                "plugins": [
+                    { "type": "bridge" },
+                    { "type": "portmap", "capabilities": { "portMappings": true } }
+                ]
+            }"#,
+            true,
+        )
+        .expect("parse config");
+
+        let rt = CniRuntime::new(CniRuntimeConfig {
+            conf_dir,
+            bin_dirs: vec![bin_dir],
+            state_dir,
+            netns_dir,
+            mtu_policy: MtuPolicy::Disabled,
+            sysfs_net_dir: sysfs_dir,
+            ..CniRuntimeConfig::default()
+        });
+        (rt, cfg)
+    }
+
+    #[test]
+    fn portmap_short_circuits_when_port_mappings_empty_and_runs_when_present() {
+        let root = temp_dir("short-circuit");
+        let log_file = root.join("invocations.log");
+        let (rt, cfg) = make_mock_runtime(&root, &log_file);
+        let netns = root.join("fake-netns");
+        fs::write(&netns, b"").expect("touch fake netns");
+
+        // 1. Empty port_mappings: portmap ADD, CHECK, and DEL are all skipped
+        //    (VERSION runs once for chain negotiation and is then cached).
+        let att_no_ports = Attachment::new("cid-no-ports", &netns).with_ifname("eth0");
+        let res = rt.add(&cfg, &att_no_ports).expect("add without ports");
+        assert_eq!(res.pod_ips("eth0", false).len(), 1);
+        rt.check(&cfg, &att_no_ports).expect("check without ports");
+        rt.del(&cfg, &att_no_ports).expect("del without ports");
+
+        let lines: Vec<String> = fs::read_to_string(&log_file)
+            .expect("read log")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l == "portmap:ADD" || l == "portmap:CHECK" || l == "portmap:DEL"),
+            "portmap should be skipped on ADD/CHECK/DEL when port_mappings is empty: {lines:?}"
+        );
+        assert!(lines.iter().any(|l| l == "bridge:ADD"));
+        assert!(lines.iter().any(|l| l == "bridge:DEL"));
+
+        // 2. Non-empty port_mappings: portmap runs on ADD, CHECK, and DEL.
+        fs::write(&log_file, b"").expect("clear log");
+        let att_with_ports = Attachment::new("cid-with-ports", &netns)
+            .with_ifname("eth0")
+            .with_runtime_config(RuntimeConfigInput {
+                port_mappings: vec![PortMapping {
+                    host_port: 8080,
+                    container_port: 80,
+                    protocol: "tcp".to_owned(),
+                    host_ip: String::new(),
+                }],
+                ..RuntimeConfigInput::default()
+            });
+        rt.add(&cfg, &att_with_ports).expect("add with ports");
+        rt.check(&cfg, &att_with_ports).expect("check with ports");
+        rt.del(&cfg, &att_with_ports).expect("del with ports");
+
+        let lines: Vec<String> = fs::read_to_string(&log_file)
+            .expect("read log")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(lines.iter().any(|l| l == "portmap:ADD"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "portmap:CHECK"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "portmap:DEL"), "{lines:?}");
+
+        // 3. Journal-less DEL (no record of skipped_plugins): portmap DEL STILL runs
+        //    so any pre-existing portmap state is safely torn down.
+        fs::write(&log_file, b"").expect("clear log");
+        let att_no_journal = Attachment::new("cid-unknown", &netns).with_ifname("eth0");
+        rt.del(&cfg, &att_no_journal)
+            .expect("journal-less del should run portmap");
+        let lines: Vec<String> = fs::read_to_string(&log_file)
+            .expect("read log")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(
+            lines.iter().any(|l| l == "portmap:DEL"),
+            "journal-less DEL must still invoke portmap: {lines:?}"
+        );
+
+        drop(fs::remove_dir_all(&root));
+    }
 }

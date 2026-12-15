@@ -2,12 +2,14 @@
 //! [`Singleflight`] deduplication at the image-reference, blob-digest, and
 //! unpacked-layer levels.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::Hash;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use tokio::sync::watch;
 
@@ -419,35 +421,51 @@ impl ImagePuller {
         let pull_pin =
             pin_layer_digests(pull_pin, &manifest.layers, &config.rootfs.diff_ids).await?;
 
-        // 3. Download and unpack each layer (deduplicated by blob digest & diff_id)
-        //    while enforcing total unpacked bytes across the entire image.
+        // 3. Download and unpack layers with bounded concurrency (deduplicated by
+        //    blob digest & diff_id) while preserving exact manifest order and
+        //    enforcing total unpacked bytes across the entire image.
         let max_layer = self.client.config().max_layer_bytes;
         let max_total_unpacked = self.unpack_options.max_total_unpacked_bytes;
-        let mut total_unpacked_bytes: u64 = 0;
-        let mut layer_dirs = Vec::with_capacity(manifest.layers.len());
         let mut verified_layers = Vec::with_capacity(manifest.layers.len());
-
         for (layer_desc, &diff_id) in manifest.layers.iter().zip(config.rootfs.diff_ids.iter()) {
-            let desc = VerifiedLayerDescriptor {
+            verified_layers.push(VerifiedLayerDescriptor {
                 blob_digest: layer_desc.digest,
                 diff_id,
                 compression: layer_compression_from_media_type(&layer_desc.media_type)?,
                 compressed_size: layer_desc.size,
-            };
-            let remaining_budget = max_total_unpacked.saturating_sub(total_unpacked_bytes);
-            let (layer_dir, layer_unpacked_bytes, layer_auth) = self
-                .ensure_unpacked_layer(&reference, desc, max_layer, remaining_budget)
-                .await?;
-            verified_layers.push(desc);
-            prov.note(layer_desc.digest, layer_auth);
-            total_unpacked_bytes = total_unpacked_bytes.saturating_add(layer_unpacked_bytes);
-            if total_unpacked_bytes > max_total_unpacked {
-                return Err(Error::size_limit_exceeded(
-                    "total unpacked OCI image bytes",
-                    max_total_unpacked,
-                    total_unpacked_bytes,
-                ));
-            }
+            });
+        }
+
+        let used_unpacked = AtomicU64::new(0);
+        let reference_ref = &reference;
+        let used_ref = &used_unpacked;
+        let layer_outcomes = try_run_bounded(
+            verified_layers.iter().copied(),
+            MAX_CONCURRENT_LAYERS,
+            |_idx, desc| async move {
+                let remaining_budget =
+                    max_total_unpacked.saturating_sub(used_ref.load(Ordering::Acquire));
+                let (layer_dir, layer_unpacked_bytes, layer_auth) = self
+                    .ensure_unpacked_layer(reference_ref, desc, max_layer, remaining_budget)
+                    .await?;
+                let next_total = used_ref
+                    .fetch_add(layer_unpacked_bytes, Ordering::AcqRel)
+                    .saturating_add(layer_unpacked_bytes);
+                if next_total > max_total_unpacked {
+                    return Err(Error::size_limit_exceeded(
+                        "total unpacked OCI image bytes",
+                        max_total_unpacked,
+                        next_total,
+                    ));
+                }
+                Ok((desc.blob_digest, layer_dir, layer_auth))
+            },
+        )
+        .await?;
+
+        let mut layer_dirs = Vec::with_capacity(layer_outcomes.len());
+        for (blob_digest, layer_dir, layer_auth) in layer_outcomes {
+            prov.note(blob_digest, layer_auth);
             layer_dirs.push(layer_dir);
         }
 
@@ -502,9 +520,18 @@ impl ImagePuller {
         reference: &ImageReference,
         prov: Provenance,
     ) -> Result<PullAuthOutcome> {
+        let mut seen = HashSet::with_capacity(prov.unverified.len());
+        let unique: Vec<Digest> = prov
+            .unverified
+            .into_iter()
+            .filter(|d| seen.insert(*d))
+            .collect();
+        let outcomes = try_run_bounded(unique, MAX_CONCURRENT_LAYERS, |_idx, digest| async move {
+            self.client.verify_blob_access(reference, digest).await
+        })
+        .await?;
         let mut auth = prov.auth;
-        for digest in prov.unverified {
-            let observed = self.client.verify_blob_access(reference, digest).await?;
+        for observed in outcomes {
             auth = auth.strongest(observed);
         }
         Ok(auth)
@@ -542,7 +569,7 @@ impl ImagePuller {
         }
         let store_check = self.store.clone();
         let already = tokio::task::spawn_blocking(move || {
-            store_check.verify_cached_blob(digest, expected_size, max_bytes)
+            store_check.verify_cached_blob_fast(digest, expected_size, max_bytes)
         })
         .await
         .map_err(|err| Error::http("check blob cache join", err.to_string()))??;
@@ -703,6 +730,57 @@ impl ImagePuller {
             .await?;
         Ok((dir, bytes, blob_auth))
     }
+}
+
+/// Maximum concurrent layer downloads/unpacks and blob-access HEAD checks per pull.
+const MAX_CONCURRENT_LAYERS: usize = 4;
+
+/// Runs `make_fut` over `items` with at most `concurrency` futures active at
+/// once, preserving input order and cancelling remaining work on the first error.
+async fn try_run_bounded<I, T, F, Fut>(
+    items: I,
+    concurrency: usize,
+    mut make_fut: F,
+) -> Result<Vec<T>>
+where
+    I: IntoIterator,
+    I::IntoIter: ExactSizeIterator,
+    F: FnMut(usize, I::Item) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut iter = items.into_iter().enumerate();
+    let total = iter.len();
+    let limit = concurrency.max(1).min(total.max(1));
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+    let mut active: Vec<(usize, Pin<Box<Fut>>)> = Vec::with_capacity(limit);
+
+    loop {
+        while active.len() < limit {
+            let Some((idx, item)) = iter.next() else {
+                break;
+            };
+            active.push((idx, Box::pin(make_fut(idx, item))));
+        }
+        if active.is_empty() {
+            break;
+        }
+        let (done_slot, outcome) = std::future::poll_fn(|cx| {
+            for (slot, (_, fut)) in active.iter_mut().enumerate() {
+                if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                    return Poll::Ready((slot, res));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        let (idx, _) = active.swap_remove(done_slot);
+        let val = outcome?;
+        if let Some(slot) = results.get_mut(idx) {
+            *slot = Some(val);
+        }
+    }
+
+    Ok(results.into_iter().flatten().collect())
 }
 
 /// `Err` ([`Error::size_limit_exceeded`]) when a cached layer's recorded

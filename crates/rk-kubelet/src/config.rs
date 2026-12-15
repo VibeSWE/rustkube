@@ -28,8 +28,11 @@ pub mod defaults {
     pub const TERMINATION_GRACE_SECONDS: i64 = 30;
     /// Minimum grace given to each sidecar after the app containers exit.
     pub const MIN_SIDECAR_GRACE: Duration = Duration::from_secs(2);
-    /// Pod worker safety resync when nothing else wakes it.
+    /// Pod worker safety resync when nothing else wakes it (starting / unready pods).
     pub const POD_RESYNC: Duration = Duration::from_secs(10);
+    /// Steady-state safety resync for healthy, Ready running pods when
+    /// event-driven PLEG is active.
+    pub const STEADY_POD_RESYNC: Duration = Duration::from_secs(60);
     /// Period of mutable-volume rematerialisation (ConfigMap / Secret /
     /// downwardAPI / projected; upstream `syncFrequency`).
     pub const VOLUME_REFRESH: Duration = Duration::from_secs(60);
