@@ -75,7 +75,6 @@ use rk_informer::{
 };
 use rk_kubelet::api::{LeaseObj, NodeObj, Typed};
 use rk_raft_store::RaftStore;
-use rk_scheduler::WorkerBarrier;
 use rk_store_api::{KvStore, Revision, StoreError, WatchCursor};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -1700,55 +1699,26 @@ pub async fn run_node_controller_with_ready<C>(
 /// With [`NodeHealthOwner::Server`] a worker's heartbeat age advances on the
 /// monotonic clock while its heartbeat is unchanged (`HeartbeatTracker`),
 /// so a future-dated heartbeat cannot keep a dead worker schedulable.
+///
+/// F-326 D26: with `lease_grace` (agent join), every worker found at
+/// startup (every Node but `local_node_name`) stays behind its health
+/// barrier until a pass establishes it is safe on the version it read or
+/// wrote back ([`Safety`]): tainted `unreachable` / `not-ready`
+/// `NoSchedule`, or a fresh heartbeat with `Ready=True`, or gone. Until then
+/// each pass applies [`TaintPass::Barrier`] (or the server's own taint
+/// pass) and an unsafe outcome is retried through the work queue, whatever
+/// the IPAM outcome; other Nodes and the allocation queue proceed. This
+/// gates no scheduling: each scheduler run holds the Nodes it listed until
+/// it observes their Lease renewals itself (F-326 r11,
+/// `rk_scheduler::RenewalGateOptions`).
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub async fn run_node_controller_with_join<C>(
     client: C,
     local_node_name: String,
     ipam: SharedIpam,
     lease_grace: LeaseGrace,
     health: NodeHealthOwner,
-    initial_reconcile_tx: Option<oneshot::Sender<bool>>,
-    shutdown: ShutdownSignal,
-) where
-    C: RkClient + Clone + Send + Sync + 'static,
-{
-    Box::pin(run_node_controller_with_barrier(
-        client,
-        local_node_name,
-        ipam,
-        lease_grace,
-        health,
-        initial_reconcile_tx,
-        None,
-        shutdown,
-    ))
-    .await;
-}
-
-/// [`run_node_controller_with_join`] with the in-process scheduler's
-/// [`WorkerBarrier`] (F-326 D26).
-///
-/// With `lease_grace` (agent join), every worker found at startup (every
-/// Node but `local_node_name`) stays behind its health barrier until a
-/// pass establishes it is safe on the version it read or wrote back
-/// ([`Safety`]): tainted `unreachable` / `not-ready` `NoSchedule`, or a
-/// fresh heartbeat with `Ready=True` (attested on `barrier`), or gone.
-/// Until then each pass applies [`TaintPass::Barrier`] (or the server's own
-/// taint pass) and an unsafe outcome is retried through the work queue,
-/// whatever the IPAM outcome. `barrier` holds those workers out of the
-/// scheduler meanwhile; other Nodes and the allocation queue proceed.
-#[allow(
-    clippy::cognitive_complexity,
-    clippy::too_many_arguments,
-    clippy::too_many_lines
-)]
-pub async fn run_node_controller_with_barrier<C>(
-    client: C,
-    local_node_name: String,
-    ipam: SharedIpam,
-    lease_grace: LeaseGrace,
-    health: NodeHealthOwner,
     mut initial_reconcile_tx: Option<oneshot::Sender<bool>>,
-    barrier: Option<Arc<WorkerBarrier>>,
     mut shutdown: ShutdownSignal,
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
@@ -1855,8 +1825,8 @@ pub async fn run_node_controller_with_barrier<C>(
     // that Node's own backoff and never stops the controller. The startup
     // signal (`initial_reconcile_tx`) is sent once the first pass processed
     // every listed Node (done, waiting for a block, or queued for a
-    // retry). D26: a worker whose barrier is not yet safe stays held out of
-    // the scheduler (`barrier`) and is retried until it is safe or gone.
+    // retry). D26: a worker whose barrier is not yet safe is retried until
+    // it is safe or gone.
     let mut held: BTreeSet<String> = match lease_grace {
         Some(_) => names
             .iter()
@@ -1865,9 +1835,6 @@ pub async fn run_node_controller_with_barrier<C>(
             .collect(),
         None => BTreeSet::new(),
     };
-    if let Some(b) = &barrier {
-        b.hold(held.iter().cloned());
-    }
     let mut queue = NodeQueue::new();
     let mut first_pass: BTreeSet<String> = names.iter().cloned().collect();
     queue.enqueue_all(names);
@@ -1959,11 +1926,6 @@ pub async fn run_node_controller_with_barrier<C>(
                     }
                     (true, o, Safety::Tainted | Safety::Live) => {
                         held.remove(&name);
-                        if safety == Safety::Live {
-                            if let Some(b) = &barrier {
-                                b.attest_live(&name);
-                            }
-                        }
                         o
                     }
                     (true, _, Safety::Unsafe | Safety::Unchecked) => Reconciled::Retry,

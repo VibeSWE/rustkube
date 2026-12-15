@@ -222,6 +222,9 @@ pub(crate) fn build_ha_electors(
         (!config.disable_agent && config.agent_join.is_none()).then(|| config.node_name.clone());
     let scheduler_options = SchedulerOptions {
         allowed_node,
+        // F-326 r11 (D29): every scheduler term of an agent-join cluster
+        // builds its own renewal gate.
+        renewal_gate: crate::server::renewal_gate(config),
         volume_binding: Some(VolumeBindingOptions::default()),
         preemption: Some(PreemptionOptions {
             watch_pdbs: true,
