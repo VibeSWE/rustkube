@@ -14,8 +14,8 @@
 //!
 //! * its validity window at the verification time (`isValid`:
 //!   `notBefore <= now <= notAfter`);
-//! * the server name (`VerifyHostname`: DNS names against the DNS SANs,
-//!   IP addresses against the IP SANs, no Common Name fallback);
+//! * the server name (`VerifyHostname`, ported rule for rule:
+//!   [`go_verify_hostname`]);
 //! * its extended key usage (`checkChainForKeyUsage`: none listed,
 //!   `anyExtendedKeyUsage`, or `serverAuth`).
 //!
@@ -25,6 +25,16 @@
 //! `NotValidYet` / `Expired`, `NotValidForName`, `InvalidPurpose`). Every
 //! other outcome of the WebPKI verifier stands. The handshake signature is verified by the
 //! WebPKI verifier's own path (it proves the server holds the key).
+//!
+//! [parity] The ordinary chain path (a leaf the bundle's CA issued) is the
+//! WebPKI verifier's, unchanged, and keeps its pre-existing hostname
+//! differences from Go: a leftmost wildcard needs at least two labels
+//! after it (`*.internal` does not match `hooks.internal`), and an IP
+//! SAN matches only an address of the same length (a 16-byte
+//! `::ffff:192.0.2.7` SAN does not match `192.0.2.7`). Its refusals of an
+//! unrelated self-signed CA and of a CA-marked certificate the root issued
+//! are WebPKI outcomes too (Go reports an unknown authority for the first
+//! and can chain the second).
 
 use std::sync::Arc;
 
@@ -100,12 +110,121 @@ fn go_single_chain(
     if now > parsed.not_after_unix {
         return Err(Error::InvalidCertificate(CertificateError::Expired));
     }
-    let cert = rustls::server::ParsedCertificate::try_from(end_entity)?;
-    rustls::client::verify_server_name(&cert, server_name)?;
+    go_verify_hostname(&parsed.dns_names, &parsed.ip_addresses, server_name)?;
     if !parsed.allows_server_auth() {
         return Err(Error::InvalidCertificate(CertificateError::InvalidPurpose));
     }
     Ok(ServerCertVerified::assertion())
+}
+
+/// Go's `Certificate.VerifyHostname` (`crypto/x509/verify.go`) of a
+/// certificate with these SANs, for `server_name`; `NotValidForName` is
+/// Go's `HostnameError`.
+///
+/// * A host that parses as an IP address (optionally in `[ ]`) matches only
+///   an IP SAN, by `net.IP.Equal`: an IPv4 address equals its
+///   `::ffff:`-mapped 16-byte form. It never matches a DNS SAN.
+/// * Otherwise the host is lowercased (ASCII). When it is a valid hostname
+///   and the SAN a valid pattern, they match label by label after one
+///   trailing dot is removed from the host, a leftmost `*` label matching
+///   any one label (`matchHostnames`); else only an exact, case-insensitive
+///   match counts (`matchExactly`).
+/// * The Common Name is never used.
+fn go_verify_hostname(
+    dns_names: &[String],
+    ip_addresses: &[std::net::IpAddr],
+    server_name: &ServerName<'_>,
+) -> Result<(), Error> {
+    let matched = match server_name {
+        ServerName::IpAddress(ip) => go_ip_matches(ip_addresses, std::net::IpAddr::from(*ip)),
+        ServerName::DnsName(dns) => {
+            let h = dns.as_ref();
+            let candidate_ip = h
+                .strip_prefix('[')
+                .and_then(|x| x.strip_suffix(']'))
+                .unwrap_or(h);
+            match candidate_ip.parse::<std::net::IpAddr>() {
+                Ok(ip) => go_ip_matches(ip_addresses, ip),
+                Err(_) => go_dns_matches(dns_names, h),
+            }
+        }
+        _ => false,
+    };
+    if matched {
+        Ok(())
+    } else {
+        Err(Error::InvalidCertificate(CertificateError::NotValidForName))
+    }
+}
+
+/// `VerifyHostname`'s IP arm: some IP SAN `net.IP.Equal` to `ip`.
+fn go_ip_matches(sans: &[std::net::IpAddr], ip: std::net::IpAddr) -> bool {
+    let as16 = |ip: std::net::IpAddr| match ip {
+        std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        std::net::IpAddr::V6(v6) => v6.octets(),
+    };
+    sans.iter().any(|&san| as16(san) == as16(ip))
+}
+
+/// `VerifyHostname`'s DNS arm.
+fn go_dns_matches(sans: &[String], host: &str) -> bool {
+    let candidate = host.to_ascii_lowercase();
+    let valid_candidate = go_valid_hostname(&candidate, false);
+    sans.iter().any(|pattern| {
+        if valid_candidate && go_valid_hostname(pattern, true) {
+            go_match_hostnames(pattern, &candidate)
+        } else {
+            go_match_exactly(pattern, &candidate)
+        }
+    })
+}
+
+/// Go's `matchExactly`.
+fn go_match_exactly(a: &str, b: &str) -> bool {
+    if a.is_empty() || a == "." || b.is_empty() || b == "." {
+        return false;
+    }
+    a.eq_ignore_ascii_case(b)
+}
+
+/// Go's `matchHostnames`: equal label counts, a leftmost `*` matching any
+/// one label.
+fn go_match_hostnames(pattern: &str, host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if pattern.is_empty() || host.is_empty() {
+        return false;
+    }
+    if pattern.split('.').count() != host.split('.').count() {
+        return false;
+    }
+    pattern
+        .split('.')
+        .zip(host.split('.'))
+        .enumerate()
+        .all(|(i, (p, h))| (i == 0 && p == "*") || p.eq_ignore_ascii_case(h))
+}
+
+/// Go's `validHostname` (`validHostnamePattern` when `is_pattern`, else
+/// `validHostnameInput`).
+fn go_valid_hostname(host: &str, is_pattern: bool) -> bool {
+    let host = if is_pattern {
+        host
+    } else {
+        host.strip_suffix('.').unwrap_or(host)
+    };
+    if host.is_empty() || host == "*" {
+        return false;
+    }
+    host.split('.').enumerate().all(|(i, part)| {
+        if part.is_empty() {
+            return false;
+        }
+        if is_pattern && i == 0 && part == "*" {
+            return true;
+        }
+        part.char_indices()
+            .all(|(j, c)| c.is_ascii_alphanumeric() || (c == '-' && j != 0) || c == '_')
+    })
 }
 
 /// Whether the WebPKI verifier refused a CA certificate as the end entity.
