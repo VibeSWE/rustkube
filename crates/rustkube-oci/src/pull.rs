@@ -356,6 +356,7 @@ impl ImagePuller {
         Ok((manifest, manifest_digest, auth))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn pull_inner(
         &self,
         reference: ImageReference,
@@ -450,7 +451,8 @@ impl ImagePuller {
             },
         }
         let reference_ref = &reference;
-        let require_privileged = self.unpack_options.require_privileged;
+        let require_privileged =
+            self.unpack_options.privilege_mode == UnpackPrivilegeMode::StrictPrivileged;
         let prepared_layers = try_run_bounded(
             verified_layers.iter().copied(),
             MAX_CONCURRENT_LAYERS,
@@ -666,63 +668,6 @@ impl ImagePuller {
         Ok((path, led.then_some(auth)))
     }
 
-    async fn ensure_unpacked_layer(
-        &self,
-        reference: &ImageReference,
-        desc: VerifiedLayerDescriptor,
-        max_bytes: u64,
-        remaining_image_budget: u64,
-    ) -> Result<(PathBuf, u64, Option<PullAuthOutcome>)> {
-        let require_privileged =
-            self.unpack_options.privilege_mode == UnpackPrivilegeMode::StrictPrivileged;
-        let VerifiedLayerDescriptor {
-            blob_digest,
-            diff_id,
-            compression,
-            compressed_size,
-        } = desc;
-
-        // `max_layer_bytes` applies to EVERY path (warm verified-layer hit,
-        // in-flight follower, cold download) — a verified descriptor's
-        // `compressed_size` is the blob's true length.
-        if compressed_size > max_bytes {
-            return Err(Error::size_limit_exceeded(
-                format!("blob {blob_digest}"),
-                max_bytes,
-                compressed_size,
-            ));
-        }
-
-        // Reuse requires the unpacked `diff_id` bundle AND a verified
-        // `blob_diff_links` record matching the manifest descriptor in every
-        // field (diff_id, compression, compressed size); registry access to
-        // `blob_digest` is re-verified by `settle_provenance`.
-        let store_check = self.store.clone();
-        let already = tokio::task::spawn_blocking(move || {
-            store_check
-                .cached_layer_for_blob(&desc, require_privileged)
-                .map(|(dir, meta)| (dir, meta.uncompressed_bytes))
-        })
-        .await
-        .map_err(|err| Error::http("check layer cache join", err.to_string()))?;
-        if let Some((dir, bytes)) = already {
-            // A warm layer is held to THIS caller's per-layer unpack cap
-            // exactly like a cold unpack (the image total is checked by the
-            // caller).
-            check_unpacked_len(diff_id, bytes, self.unpack_options.max_unpacked_bytes)?;
-            return Ok((dir, bytes, None));
-        }
-
-        let (blob_path, blob_auth) = self
-            .ensure_blob(reference, blob_digest, Some(compressed_size), max_bytes)
-            .await?;
-
-        let (dir, bytes) = self
-            .unpack_prepared_layer(desc, blob_path, max_bytes, remaining_image_budget)
-            .await?;
-        Ok((dir, bytes, blob_auth))
-    }
-
     async fn unpack_prepared_layer(
         &self,
         desc: VerifiedLayerDescriptor,
@@ -734,7 +679,8 @@ impl ImagePuller {
         let diff_id = desc.diff_id;
         let compression = desc.compression;
         let compressed_size = desc.compressed_size;
-        let require_privileged = self.unpack_options.require_privileged;
+        let require_privileged =
+            self.unpack_options.privilege_mode == UnpackPrivilegeMode::StrictPrivileged;
 
         // The unpack cap is caller-specific: it is part of the flight key.
         let unpack_cap = self

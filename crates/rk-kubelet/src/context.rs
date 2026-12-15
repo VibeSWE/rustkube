@@ -377,6 +377,7 @@ impl RuntimeClassCache {
     }
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 async fn run_runtime_class_watch<C: RkClient + 'static>(
     inner: Arc<Mutex<RuntimeClassCacheState>>,
     client: Arc<C>,
@@ -413,11 +414,12 @@ async fn run_runtime_class_watch<C: RkClient + 'static>(
                     needs_relist = false;
                 }
                 Err(_) => {
-                    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.watched = false;
-                    st.entries.clear();
-                    st.generation = st.generation.wrapping_add(1);
-                    drop(st);
+                    {
+                        let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                        st.watched = false;
+                        st.entries.clear();
+                        st.generation = st.generation.wrapping_add(1);
+                    }
                     tokio::select! {
                         () = tokio::time::sleep(Duration::from_secs(2)) => continue,
                         _ = stop.changed() => break,
@@ -434,11 +436,12 @@ async fn run_runtime_class_watch<C: RkClient + 'static>(
             .watch_typed::<RuntimeClassObj>(&ctx, NamespaceScope::Cluster, &opts)
             .await
         else {
-            let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
-            st.watched = false;
-            st.entries.clear();
-            st.generation = st.generation.wrapping_add(1);
-            drop(st);
+            {
+                let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                st.watched = false;
+                st.entries.clear();
+                st.generation = st.generation.wrapping_add(1);
+            }
             needs_relist = true;
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(2)) => continue,

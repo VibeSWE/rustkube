@@ -268,6 +268,7 @@ pub struct EventRecorder<C> {
     lifecycle: Mutex<SinkLifecycle>,
 }
 
+#[derive(Debug)]
 struct SinkLifecycle {
     rx: Option<mpsc::Receiver<SinkMsg>>,
     task: Option<JoinHandle<()>>,

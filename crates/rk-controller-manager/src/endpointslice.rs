@@ -853,7 +853,7 @@ where
                     let current = unmatched_existing.swap_remove(pos);
                     let mut updated = (*current).clone();
                     updated.metadata.labels = Some(labels.clone());
-                    updated.metadata.owner_references = vec![new_controller_ref(&svc)];
+                    updated.metadata.owner_references = vec![new_controller_ref(&svc.0)];
                     updated.endpoints = Some(want.endpoints.clone());
                     updated.ports = Some(want.ports.clone());
                     // Upstream controller bootstrap RBAC grants `update` without `patch`.

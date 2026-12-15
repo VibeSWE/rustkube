@@ -4268,6 +4268,8 @@ async fn recv_dra(subs: &mut Option<Box<DraSubs>>) -> Option<DraEvent> {
     }
 }
 
+type PendingPodMap = HashMap<String, HashMap<String, Arc<PodObject>>>;
+
 /// Compact concurrent map of currently pending (unassigned, non-terminating,
 /// non-terminal) pods maintained synchronously at Pod informer ingestion so
 /// `preempt_report` and `failure_report` freshness checks reflect committed
@@ -4275,7 +4277,7 @@ async fn recv_dra(subs: &mut Option<Box<DraSubs>>) -> Option<DraEvent> {
 /// backlog) without retaining bound/running pods in memory.
 #[derive(Clone, Debug, Default)]
 struct PendingPodStore {
-    inner: Arc<std::sync::RwLock<HashMap<String, HashMap<String, Arc<PodObject>>>>>,
+    inner: Arc<std::sync::RwLock<PendingPodMap>>,
 }
 
 impl PendingPodStore {
@@ -4714,6 +4716,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         Box::pin(self.run_inner(shutdown)).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_inner(self, mut shutdown: ShutdownSignal) -> Result<RunStats, InformerError> {
         let Self {
             client,

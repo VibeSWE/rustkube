@@ -147,8 +147,8 @@ enum ListFailure {
 
 /// Outcome of applying one watch event.
 enum EventOutcome {
-    /// Event applied; carries the event/bookmark `resourceVersion` when present.
-    Applied(Option<String>),
+    /// Event applied.
+    Applied,
     /// Watch-level error event: relist.
     Relist,
     /// Undecodable (or UID-less) event: an observation was lost; re-gate
@@ -411,9 +411,7 @@ impl<C: RkClient> Monitor<C> {
                 resource_version, ..
             } => {
                 self.record_rv(&resource_version);
-                let next_rv = (!resource_version.is_empty() && resource_version != "0")
-                    .then_some(resource_version);
-                return EventOutcome::Applied(next_rv);
+                return EventOutcome::Applied;
             }
             ClientWatchEvent::Error(_) => return EventOutcome::Relist,
         };
@@ -427,16 +425,6 @@ impl<C: RkClient> Monitor<C> {
         let Some(meta) = decoded else {
             return EventOutcome::Corrupt;
         };
-        let event_rv = rv_num
-            .map(|n| n.to_string())
-            .or_else(|| {
-                (!meta.resource_version.is_empty() && meta.resource_version != "0")
-                    .then(|| meta.resource_version.clone())
-            })
-            .or_else(|| {
-                (!raw.resource_version.is_empty() && raw.resource_version != "0")
-                    .then_some(raw.resource_version)
-            });
         let keys = if deleted {
             if let Some(removed) = self.cache.remove(&meta.uid) {
                 self.coord_remove(&removed.namespace, &removed.name, &removed.uid);
@@ -507,7 +495,7 @@ impl<C: RkClient> Monitor<C> {
             }
         };
         self.state.enqueue_all(keys);
-        EventOutcome::Applied(event_rv)
+        EventOutcome::Applied
     }
 
     /// One complete paged `LIST`: every page is fetched (following
@@ -660,7 +648,7 @@ impl<C: RkClient> Monitor<C> {
             };
             match next {
                 Some(Ok(ev)) => match self.apply_event(ev) {
-                    EventOutcome::Applied(_) => {}
+                    EventOutcome::Applied => {}
                     EventOutcome::Relist | EventOutcome::Corrupt => break,
                 },
                 Some(Err(_)) | None => break,

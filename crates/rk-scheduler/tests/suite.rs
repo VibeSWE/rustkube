@@ -1146,7 +1146,7 @@ impl RkClient for Router {
         let mock = self.route(&target.gvr).clone();
         let (ctx, target, opts) = (ctx.clone(), target.clone(), opts.clone());
         async move {
-            use std::sync::atomic::Ordering;
+            use std::sync::atomic::{AtomicUsize, Ordering};
             struct InflightGuard {
                 counter: Arc<AtomicUsize>,
                 active: bool,

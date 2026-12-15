@@ -283,7 +283,7 @@ impl core::fmt::Debug for ConnPool {
 }
 
 impl ConnPool {
-    fn sweep_expired(map: &mut BTreeMap<PoolKey, VecDeque<PooledConn>>) {
+    fn sweep_expired(map: &mut HashMap<PoolKey, VecDeque<PooledConn>>) {
         map.retain(|_, queue| {
             queue.retain(|c| c.returned_at.elapsed() < IDLE_CONN_TTL && !c.sender.is_closed());
             !queue.is_empty()

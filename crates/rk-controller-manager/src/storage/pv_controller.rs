@@ -429,7 +429,7 @@ where
     async fn sync_unbound_claim(
         &self,
         pvc: &PersistentVolumeClaim,
-        pending_index: Option<&mut PendingPvIndex>,
+        mut pending_index: Option<&mut PendingPvIndex>,
     ) -> Result<ReconcileAction, ControllerError> {
         if pvc.metadata.deletion_timestamp.is_some() {
             // Never retroactively assign a default StorageClass, bind an

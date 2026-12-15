@@ -1616,7 +1616,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                     .dispatch_batch_to(targets, deltas, shutdown)
                     .await;
                 if !shutdown.is_triggered() {
-                    let _ = self.inner.initial_dispatch_rv.set(rv.to_owned());
+                    let _ = self.inner.initial_dispatch_rv.get_or_init(|| rv.to_owned());
                 }
                 backoff.reset();
                 ReflectorPhase::OpenWatch { rv: rv.to_owned() }

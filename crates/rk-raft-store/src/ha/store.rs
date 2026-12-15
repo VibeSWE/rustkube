@@ -1701,25 +1701,24 @@ fn drain_jobs<S: BlockStore, C: CheckpointStore>(
         // batch: an empty non-final job contributes 0 WAL records, so its reported
         // `wal_last` would otherwise alias the next job's first entry LSN and could
         // advance the WAL floor past an uncovered entry.
-        while first_has_records {
-            let Some(next) = queue.front() else {
-                break;
-            };
-            if next.reset.is_some()
-                || next.entries.is_empty()
-                || next.hard_state.term != hs0.term
-                || next.hard_state.vote != hs0.vote
-                || next.hard_state.lineage_id != hs0.lineage_id
-            {
-                break;
-            }
-            let next_bytes: usize = next.entries.iter().map(|e| e.raw.len()).sum();
-            if bytes.saturating_add(next_bytes) > MAX_COALESCE_BYTES {
-                break;
-            }
-            bytes = bytes.saturating_add(next_bytes);
-            if let Some(j) = queue.pop_front() {
-                group.push(j);
+        if first_has_records {
+            while let Some(next) = queue.front() {
+                if next.reset.is_some()
+                    || next.entries.is_empty()
+                    || next.hard_state.term != hs0.term
+                    || next.hard_state.vote != hs0.vote
+                    || next.hard_state.lineage_id != hs0.lineage_id
+                {
+                    break;
+                }
+                let next_bytes: usize = next.entries.iter().map(|e| e.raw.len()).sum();
+                if bytes.saturating_add(next_bytes) > MAX_COALESCE_BYTES {
+                    break;
+                }
+                bytes = bytes.saturating_add(next_bytes);
+                if let Some(j) = queue.pop_front() {
+                    group.push(j);
+                }
             }
         }
         match w.write_batch(&group) {

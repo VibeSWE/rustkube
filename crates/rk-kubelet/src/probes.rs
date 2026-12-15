@@ -321,6 +321,7 @@ fn build_request(url: &ProbeUrl, headers: &[v1::HTTPHeader]) -> String {
     build_request_with_connection(url, headers, false).0
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     req_bytes: &[u8],
@@ -382,7 +383,13 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             // Too many or incomplete 1xx headers: do not reuse socket.
-            return Ok((code, None, false));
+            return Ok((
+                HttpResponse {
+                    code,
+                    location: None,
+                },
+                false,
+            ));
         }
 
         let mut location = None;

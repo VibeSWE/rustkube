@@ -572,7 +572,7 @@ pub(crate) async fn drain_event_recorder(
     pending: &AtomicU64,
 ) {
     let unfinished = match tokio::time::timeout(timeout, &mut task).await {
-        Ok(Ok(())) | Ok(Err(_)) => pending.swap(0, Ordering::AcqRel),
+        Ok(Ok(()) | Err(_)) => pending.swap(0, Ordering::AcqRel),
         Err(_) => {
             task.abort();
             drop(task.await);

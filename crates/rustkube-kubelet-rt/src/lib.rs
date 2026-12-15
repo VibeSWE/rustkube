@@ -4021,7 +4021,7 @@ impl PodRuntime for RtPodRuntime {
         tokio::task::spawn_blocking(move || inner.sandbox_info_with_meta(s))
             .await
             .map(Some)
-            .map_err(|e| rt_err("pod sandbox meta", &e))
+            .map_err(|e| rt_err("pod sandbox meta", &io::Error::other(e)))
     }
 
     async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
@@ -4056,7 +4056,7 @@ impl PodRuntime for RtPodRuntime {
                 .collect()
         })
         .await
-        .map_err(|e| rt_err("list sandboxes meta", &e))
+        .map_err(|e| rt_err("list sandboxes meta", &io::Error::other(e)))
     }
 
     async fn create_container(&self, cfg: &ContainerConfig) -> Result<()> {
