@@ -253,14 +253,19 @@ fn first_difference(a: &Value, b: &Value, path: String) -> Option<(String, Value
 }
 
 /// The rollback form of an adopted PV: its recorded ORIGINAL K3s object,
-/// changed only where K3s needs it to fail closed: a `hostPath` of type
-/// `Directory` (`DirectoryOrCreate` / unset rewritten, a `spec.local` source
-/// re-expressed as one), which K3s's kubelet refuses to mount when the
-/// directory is missing on its node. Data identity at mount after rollback is
-/// then K3s's responsibility, exactly as upstream's hostPath plugin checks the
-/// path type before mounting (`pkg/volume/hostpath/host_path.go:481-489`);
-/// the RustKube driver's inode / subvolume checks protect RustKube's own
-/// mounts. The record bytes go out verbatim when nothing needs changing.
+/// changed only where K3s needs it to fail closed. A recorded `hostPath` of
+/// type `DirectoryOrCreate` or unset becomes type `Directory`, which K3s's
+/// kubelet refuses to mount when the directory is missing on its node
+/// (upstream's hostPath plugin checks the path type before mounting,
+/// `pkg/volume/hostpath/host_path.go:481-489`); the rewrite is reported
+/// ([`ConvertedLocalPv::rewritten_from`]). A recorded `spec.local` source
+/// already fails closed and goes out unchanged (ROLLBACK-PV-LOCAL-SPEC):
+/// upstream's local plugin only creates the pod's target directory and
+/// bind-mounts the global path, which fails when the source is missing
+/// (`pkg/volume/local/local.go` `SetUpAt`, :576 and :590). Data identity at
+/// mount after rollback is then K3s's responsibility; the RustKube driver's
+/// inode / subvolume checks protect RustKube's own mounts. The record bytes
+/// go out verbatim when nothing needs changing.
 ///
 /// # Errors
 /// Why the original cannot be rolled back (no `Retain`, no single-node pin,
@@ -281,10 +286,11 @@ pub(crate) fn export_original(
     let node = single_hostname_node(&pv)
         .map_err(|why| format!("adopted PV `{name}` {why}: refusing to export it"))?;
     let src = &mut pv.spec.persistent_volume_source;
-    let (path, rewrite) = if let Some(hp) = src.host_path.as_mut() {
-        let rewrite = match hp.type_.as_deref().unwrap_or_default() {
-            "Directory" => false,
-            "" | "DirectoryOrCreate" => true,
+    let (path, kind, rewritten_from) = if let Some(hp) = src.host_path.as_mut() {
+        let from = hp.type_.clone().unwrap_or_default();
+        let rewritten_from = match from.as_str() {
+            "Directory" => None,
+            "" | "DirectoryOrCreate" => Some(from),
             other => {
                 return Err(format!(
                     "adopted PV `{name}` has hostPath type {other:?} (only a directory volume \
@@ -293,13 +299,9 @@ pub(crate) fn export_original(
             }
         };
         hp.type_ = Some("Directory".to_owned());
-        (hp.path.clone(), rewrite)
-    } else if let Some(local) = src.local.take() {
-        src.host_path = Some(Box::new(rk_api_core::HostPathVolumeSource {
-            path: local.path.clone(),
-            type_: Some("Directory".to_owned()),
-        }));
-        (local.path, true)
+        (hp.path.clone(), "hostPath", rewritten_from)
+    } else if let Some(local) = src.local.as_ref() {
+        (local.path.clone(), "local", None)
     } else {
         return Err(format!(
             "adopted PV `{name}` was recorded with neither spec.hostPath nor spec.local"
@@ -311,7 +313,7 @@ pub(crate) fn export_original(
         ));
     }
     check_local_path_identity(&pv, &path)?;
-    let out = if rewrite {
+    let out = if rewritten_from.is_some() {
         pv.metadata.resource_version.clear();
         pv.stamp_type_meta();
         let mut out = Vec::with_capacity(rec.value.len());
@@ -328,10 +330,11 @@ pub(crate) fn export_original(
         ConvertedLocalPv {
             name: name.clone(),
             uid: rec.uid.clone(),
-            target_kind: "hostPath".to_owned(),
+            target_kind: kind.to_owned(),
             path,
             node,
             rancher: true,
+            rewritten_from,
         },
     ))
 }

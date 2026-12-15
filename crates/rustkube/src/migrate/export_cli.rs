@@ -324,6 +324,89 @@ fn print_cli_error(
     e.kind().exit_code()
 }
 
+/// The `-o json` result of a successful export.
+fn export_ok_json(
+    opts: &ExportCliOpts,
+    exp: &ExportedSnapshot,
+    written: bool,
+    source: &str,
+) -> String {
+    let r = &exp.plan.report;
+    let m = &exp.manifest;
+    let mut res = Obj::new();
+    for (k, v) in &r.resources {
+        res = res.num(k, *v);
+    }
+    Obj::new()
+        .bool("ok", true)
+        .str("command", "export-snapshot")
+        .bool("dry_run", !written)
+        .str("source", &opts.rksnap.display().to_string())
+        .str("out", &opts.out_path.display().to_string())
+        .str("manifest", &opts.manifest_path.display().to_string())
+        .num("fence_rev", opts.fence_rev)
+        .num("source_head_rev", r.source_head_rev)
+        .num("source_keys", r.source_keys)
+        .num("exported_keys", m.exported_keys)
+        .num("builtin_objects", r.builtin_objects)
+        .num("custom_resources", r.custom_resources)
+        .num("k3s_bootstrap_keys", r.k3s_bootstrap_keys)
+        .num("secrets_decrypted", r.secrets_decrypted)
+        .num("leased_events", r.leased_events)
+        .str("secrets_encryption_mode", &m.secrets_encryption_mode)
+        .str("secrets_target_source", source)
+        .num(
+            "converted_ctbs",
+            u64::try_from(r.converted_ctbs.len()).unwrap_or(u64::MAX),
+        )
+        .num(
+            "converted_hpas",
+            u64::try_from(r.converted_hpas.len()).unwrap_or(u64::MAX),
+        )
+        .num(
+            "converted_local_pvs",
+            u64::try_from(r.converted_local_pvs.len()).unwrap_or(u64::MAX),
+        )
+        .num(
+            "skipped",
+            u64::try_from(r.skipped.len()).unwrap_or(u64::MAX),
+        )
+        .num("head_rev", m.head_rev)
+        .num("compacted_rev", m.compacted_rev)
+        .num("snapshot_bytes", m.snapshot_bytes)
+        .str("snapshot_sha256", &m.snapshot_sha256)
+        .str("snapshot_db_sha256", &m.snapshot_db_sha256)
+        .raw("resources", &res.finish())
+        .raw(
+            "rollback_volumes",
+            &crate::json::array(r.converted_local_pvs.iter().map(|v| {
+                Obj::new()
+                    .str("name", &v.name)
+                    .str("uid", &v.uid)
+                    .str("kind", &v.target_kind)
+                    .str("path", &v.path)
+                    .str("node", &v.node)
+                    .bool("rancher_local_path", v.rancher)
+                    .finish()
+            })),
+        )
+        // ROLLBACK-PV-LOCAL-SPEC: every recorded hostPath whose type the
+        // export changed (to fail closed on a missing directory).
+        .raw(
+            "rewritten_pv_types",
+            &crate::json::array(r.converted_local_pvs.iter().filter_map(|v| {
+                v.rewritten_from.as_ref().map(|from| {
+                    Obj::new()
+                        .str("name", &v.name)
+                        .str("from", from)
+                        .str("to", "Directory")
+                        .finish()
+                })
+            })),
+        )
+        .finish()
+}
+
 fn print_export_ok(
     out: &mut dyn Write,
     opts: &ExportCliOpts,
@@ -333,64 +416,7 @@ fn print_export_ok(
     let r = &exp.plan.report;
     let m = &exp.manifest;
     if opts.as_json {
-        let mut res = Obj::new();
-        for (k, v) in &r.resources {
-            res = res.num(k, *v);
-        }
-        let o = Obj::new()
-            .bool("ok", true)
-            .str("command", "export-snapshot")
-            .bool("dry_run", !written)
-            .str("source", &opts.rksnap.display().to_string())
-            .str("out", &opts.out_path.display().to_string())
-            .str("manifest", &opts.manifest_path.display().to_string())
-            .num("fence_rev", opts.fence_rev)
-            .num("source_head_rev", r.source_head_rev)
-            .num("source_keys", r.source_keys)
-            .num("exported_keys", m.exported_keys)
-            .num("builtin_objects", r.builtin_objects)
-            .num("custom_resources", r.custom_resources)
-            .num("k3s_bootstrap_keys", r.k3s_bootstrap_keys)
-            .num("secrets_decrypted", r.secrets_decrypted)
-            .num("leased_events", r.leased_events)
-            .str("secrets_encryption_mode", &m.secrets_encryption_mode)
-            .str("secrets_target_source", source)
-            .num(
-                "converted_ctbs",
-                u64::try_from(r.converted_ctbs.len()).unwrap_or(u64::MAX),
-            )
-            .num(
-                "converted_hpas",
-                u64::try_from(r.converted_hpas.len()).unwrap_or(u64::MAX),
-            )
-            .num(
-                "converted_local_pvs",
-                u64::try_from(r.converted_local_pvs.len()).unwrap_or(u64::MAX),
-            )
-            .num(
-                "skipped",
-                u64::try_from(r.skipped.len()).unwrap_or(u64::MAX),
-            )
-            .num("head_rev", m.head_rev)
-            .num("compacted_rev", m.compacted_rev)
-            .num("snapshot_bytes", m.snapshot_bytes)
-            .str("snapshot_sha256", &m.snapshot_sha256)
-            .str("snapshot_db_sha256", &m.snapshot_db_sha256)
-            .raw("resources", &res.finish())
-            .raw(
-                "rollback_volumes",
-                &crate::json::array(r.converted_local_pvs.iter().map(|v| {
-                    Obj::new()
-                        .str("name", &v.name)
-                        .str("uid", &v.uid)
-                        .str("kind", &v.target_kind)
-                        .str("path", &v.path)
-                        .str("node", &v.node)
-                        .bool("rancher_local_path", v.rancher)
-                        .finish()
-                })),
-            )
-            .finish();
+        let o = export_ok_json(opts, exp, written, source);
         return writeln!(out, "{o}");
     }
     let verb = if written {
@@ -433,15 +459,30 @@ fn print_export_ok(
         "  revisions: head {}, compacted {}; {} bytes, sha256 {}",
         m.head_rev, m.compacted_rev, m.snapshot_bytes, m.snapshot_sha256
     )?;
-    // RC16FA-11: every node-local PV goes back as a `Directory` hostPath
-    // pinned to one node, so K3s refuses to mount it where its directory is
-    // missing instead of creating an empty one.
+    // RC16FA-11: every node-local PV goes back pinned to one node, as a source
+    // K3s refuses to mount where its directory is missing instead of creating
+    // an empty one. ROLLBACK-PV-LOCAL-SPEC: an adopted `spec.local` PV goes back unchanged
+    // (it fails closed already), and every hostPath type change is listed.
     for v in &r.converted_local_pvs {
+        let ty = if v.target_kind == "local" {
+            ""
+        } else {
+            "type Directory, "
+        };
         writeln!(
             out,
-            "  PV {} (uid {}): {} {} (type Directory, Retain) pinned to node {}",
+            "  PV {} (uid {}): {} {} ({ty}Retain) pinned to node {}",
             v.name, v.uid, v.target_kind, v.path, v.node
         )?;
+        if let Some(from) = &v.rewritten_from {
+            let from = if from.is_empty() { "(unset)" } else { from };
+            writeln!(
+                out,
+                "  PV {}: hostPath type {from} rewritten to Directory (fails on a missing \
+                 directory instead of creating it)",
+                v.name
+            )?;
+        }
     }
     Ok(())
 }
