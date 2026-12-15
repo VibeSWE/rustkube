@@ -72,7 +72,7 @@ use crate::runtime::{
 };
 use crate::status::{
     ContainerView, HISTORY_CONDITION, PodStatusInput, PodStatusMemo, is_sidecar, is_terminal_phase,
-    regular_containers_done, rejected_pod_status, restart_policy,
+    regular_containers_done_with, rejected_pod_status, restart_policy,
 };
 use crate::termination_order::TerminationOrdering;
 use crate::volume_expansion::{
@@ -2028,7 +2028,9 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(Outcome::Continue);
         }
         if is_terminal_phase(&status.phase)
-            || (regular_containers_done(&self.pod, &status) && !self.restart_in_flight(&status))
+            || (regular_containers_done_with(&self.pod, &status, |name| {
+                find_spec(&self.pod, name).is_some_and(|(c, _)| self.final_loss(c))
+            }) && !self.restart_in_flight(&status))
         {
             self.st.terminal = true;
             return Ok(Outcome::Terminate);
@@ -4689,6 +4691,18 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// A lost run can still have a real predecessor in API lastState.
+    /// Only the current run decides whether the worker has finished.
+    fn final_loss(&self, c: &v1::Container) -> bool {
+        self.st.journal.get(&c.name).is_some_and(|e| {
+            e.current.synthetic
+                && !e.hint
+                && !e.held
+                && e.kind != Kind::Ephemeral
+                && !self.wants_restart(c, &e.info(&self.uid))
+        })
+    }
+
     /// Real exits can match restart rules independently of a probe stop.
     /// The stop itself only obliges a restart under a restartable policy.
     fn wants_restart(&self, c: &v1::Container, x: &ContainerInfo) -> bool {
@@ -7279,8 +7293,9 @@ impl<E: KubeletEnv> Worker<E> {
             restart_pending,
             supports_recursive_read_only: self.supports_recursive_read_only(),
             unobserved: false,
-            decided_failed: eff.decided
-                && find_spec(&self.pod, &c.name).is_some_and(|(_, init)| init),
+            decided_failed: (eff.decided
+                && find_spec(&self.pod, &c.name).is_some_and(|(_, init)| init))
+                || (eff.from_journal && !restart_pending && self.final_loss(c)),
         }
     }
 

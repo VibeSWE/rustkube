@@ -119,11 +119,9 @@ pub struct ContainerView {
     /// one derived from its previous API status (F-330: only a container
     /// the runtime provably does not list is reported as gone).
     pub unobserved: bool,
-    /// F340-R5-6: the kubelet's persisted final decision on this regular
-    /// init container: it failed (a CRI-unknown attempt under an effective
-    /// `Never`, upstream kuberuntime_container.go:1244-1262, which ignores
-    /// restart rules for an unknown state). The pod fails; its rendered
-    /// exit code is presentation only and never matched against a rule.
+    /// The current attempt failed for good: a persisted CRI-unknown
+    /// init decision or a lost run the worker will not restart. Its API
+    /// lastState can still describe a different, earlier attempt.
     pub decided_failed: bool,
 }
 
@@ -251,14 +249,12 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
             )
         })
         .collect();
-    let app: Vec<v1::ContainerStatus> = input
+    let app: Vec<(bool, v1::ContainerStatus)> = input
         .app
         .iter()
         .map(|v| {
-            restarting(
-                v,
-                container_status(v, app_default, Previous::app(pod, v, input.terminating)),
-            )
+            let status = container_status(v, app_default, Previous::app(pod, v, input.terminating));
+            (v.decided_failed, restarting(v, status))
         })
         .collect();
     let phase = get_phase(
@@ -348,7 +344,7 @@ fn regular_init_counts(
 fn get_phase(
     pod: &v1::Pod,
     init: &[(bool, v1::ContainerStatus)],
-    app: &[v1::ContainerStatus],
+    app: &[(bool, v1::ContainerStatus)],
     pod_is_terminal: bool,
     regular_started: bool,
     source: PhaseSource,
@@ -376,8 +372,11 @@ fn get_phase(
         }
     }
     let mut stopped_not_restartable = 0u32;
-    for s in app {
-        if s.state.running.is_some() {
+    for (final_failure, s) in app {
+        if *final_failure {
+            stopped += 1;
+            stopped_not_restartable += 1;
+        } else if s.state.running.is_some() {
             running += 1;
         } else if let Some(t) = &s.state.terminated {
             stopped += 1;
@@ -473,12 +472,12 @@ pub fn phase_over_empty_runtime(pod: &v1::Pod) -> &'static str {
             )
         })
         .collect();
-    let app: Vec<v1::ContainerStatus> = pod
+    let app: Vec<(bool, v1::ContainerStatus)> = pod
         .spec
         .containers
         .iter()
         .flatten()
-        .map(|c| fold(&c.name, &pod.status.container_statuses))
+        .map(|c| (false, fold(&c.name, &pod.status.container_statuses)))
         .collect();
     get_phase(pod, &init, &app, false, false, PhaseSource::EmptyRuntime)
 }
@@ -489,21 +488,35 @@ pub fn phase_over_empty_runtime(pod: &v1::Pod) -> &'static str {
 /// must never keep a finished Job pod alive.
 #[must_use]
 pub fn regular_containers_done(pod: &v1::Pod, status: &v1::PodStatus) -> bool {
+    // Once terminal, a missing app with a retained lastState has no
+    // future launch. Before that, only the worker can decide its loss.
+    regular_containers_done_with(pod, status, |_| status.phase == "Failed")
+}
+
+/// The worker supplies the current decision even while a running sidecar
+/// keeps the API phase nonterminal.
+pub(crate) fn regular_containers_done_with(
+    pod: &v1::Pod,
+    status: &v1::PodStatus,
+    final_loss: impl Fn(&str) -> bool,
+) -> bool {
     let spec_len = pod.spec.containers.as_ref().map_or(0, Vec::len);
     spec_len > 0
         && status.container_statuses.len() == spec_len
         && status.container_statuses.iter().all(|s| {
-            let missing = || {
-                s.last_state.terminated.as_deref().filter(|t| {
-                    s.state.waiting.is_some()
-                        && s.container_id.is_empty()
-                        && t.reason == REASON_STATUS_UNKNOWN
-                })
-            };
+            let missing = s.state.waiting.is_some() && s.container_id.is_empty();
+            if missing && final_loss(&s.name) && s.last_state.terminated.is_some() {
+                return true;
+            }
             s.state
                 .terminated
                 .as_deref()
-                .or_else(missing)
+                .or_else(|| {
+                    s.last_state
+                        .terminated
+                        .as_deref()
+                        .filter(|t| missing && t.reason == REASON_STATUS_UNKNOWN)
+                })
                 .is_some_and(|t| !restartable(pod, &s.name, t, PhaseSource::Reconciled))
         })
 }
