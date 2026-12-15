@@ -51,29 +51,82 @@ proto_message! {
     RegistrationStatusResponse {}
 }
 
-/// Picks the highest supported CSI version with major version `1` from a
-/// plugin's `supported_versions` (accepting `1`, `1.x`, `1.x.y`, with an
-/// optional `v` prefix), mirroring upstream `highestSupportedVersion`.
-#[must_use]
-pub fn highest_supported_csi_version(versions: &[String]) -> Option<(u32, u32, u32)> {
-    versions
-        .iter()
-        .filter_map(|v| parse_version(v))
-        .filter(|&(major, _, _)| major == 1)
-        .max()
+/// A version parsed with Kubernetes `version.ParseGeneric` semantics
+/// (apimachinery v0.37.3 `pkg/util/version`): two or more dot-separated
+/// numeric components (the first without a leading zero), optionally
+/// preceded by whitespace and a `v`, followed by uninterpreted data such as
+/// build metadata (`1.2.0+vendor.1` is `1.2.0`). Ordered as upstream's
+/// `compareInternal` for generic versions: component by component, a
+/// missing component counting as zero (`1.2` equals `1.2.0`; `1.2.1` is
+/// newer). Stored without trailing zero components, so the derived
+/// equality and order are exactly that comparison.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CsiVersion(Vec<u64>);
+
+impl CsiVersion {
+    /// Parses `v` as `version.ParseGeneric` does; `None` where it fails.
+    #[must_use]
+    pub fn parse_generic(v: &str) -> Option<Self> {
+        // `^\s*v?([0-9]+(?:\.[0-9]+)*)(.*)*$`, where RE2's `\s` is ASCII
+        // whitespace and `.` never matches a newline.
+        let rest = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let rest = rest.strip_prefix('v').unwrap_or(rest);
+        let mut components = Vec::new();
+        let mut tail = rest;
+        loop {
+            let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+            let (number, after) = tail.split_at(digits);
+            if number.is_empty() {
+                // The first component is mandatory; a dot followed by no
+                // digit belongs to the uninterpreted tail.
+                if components.is_empty() {
+                    return None;
+                }
+                break;
+            }
+            if components.is_empty() && number.len() > 1 && number.starts_with('0') {
+                return None;
+            }
+            components.push(number.parse::<u64>().ok()?);
+            tail = after;
+            match tail.strip_prefix('.') {
+                Some(next) if next.bytes().next().is_some_and(|b| b.is_ascii_digit()) => {
+                    tail = next;
+                }
+                _ => break,
+            }
+        }
+        if components.len() < 2 || tail.contains('\n') {
+            return None;
+        }
+        while components.last() == Some(&0) {
+            components.pop();
+        }
+        Some(Self(components))
+    }
+
+    /// The major version (`0` for an all-zero version).
+    #[must_use]
+    pub fn major(&self) -> u64 {
+        self.0.first().copied().unwrap_or(0)
+    }
 }
 
-fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
-    let v = v.trim();
-    let v = v.strip_prefix('v').unwrap_or(v);
-    let mut parts = v.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next().map_or(Some(0), |p| p.parse().ok())?;
-    let patch = parts.next().map_or(Some(0), |p| p.parse().ok())?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch))
+/// Kubernetes `version.HighestSupportedVersion` (used by v1.37.3
+/// `csi_plugin.go` `validateVersions` for admission and for ordering a
+/// duplicate registration): the highest entry of `supported_versions` that
+/// parses with [`CsiVersion::parse_generic`] and has major version at most
+/// `1`; `None` when there is none or the highest is not `1.x` (CSI `0.x` is
+/// unsupported since Kubernetes v1.17). Unparsable entries are skipped, so a
+/// mixed list such as `["1.0.0", "1.2.0+vendor.1"]` is `1.2.0`.
+#[must_use]
+pub fn highest_supported_csi_version(versions: &[String]) -> Option<CsiVersion> {
+    let highest = versions
+        .iter()
+        .filter_map(|v| CsiVersion::parse_generic(v))
+        .filter(|v| v.major() <= 1)
+        .max()?;
+    (highest.major() == 1).then_some(highest)
 }
 
 #[cfg(test)]
@@ -95,16 +148,46 @@ mod tests {
     #[test]
     fn version_selection() {
         let v = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let h = |s: &[&str]| highest_supported_csi_version(&v(s));
+        let g = |s: &str| CsiVersion::parse_generic(s).expect(s);
+        assert_eq!(h(&["1.0.0"]), Some(g("1.0.0")));
+        assert_eq!(h(&["0.3.0", "v1.2", "1.10.1"]), Some(g("1.10.1")));
+        assert_eq!(h(&["0.3.0", "2.0.0"]), None);
+        assert_eq!(h(&["garbage", "1.x"]), None);
+        assert_eq!(h(&[]), None);
+        // F-321-A2-4-R9-3-R10: ParseGeneric keeps the numeric prefix and
+        // ignores trailing build metadata, in any list position.
+        assert_eq!(h(&["1.0.0", "1.2.0+vendor.1"]), Some(g("1.2.0")));
+        assert_eq!(h(&["1.2.0+vendor.1", "1.0.0"]), Some(g("1.2")));
+        assert_eq!(h(&["1.3.0-rc.1", "1.2.9"]), Some(g("1.3")));
+        assert_eq!(h(&["1.2.0.1", "1.2.0"]), Some(g("1.2.0.1")));
+        assert_eq!(h(&[" v1.4.0 ", "1.1.0"]), Some(g("1.4")));
+        assert_eq!(h(&["0.3.0"]), None, "highest must be 1.x");
+        assert_eq!(h(&["1", "1.1.0"]), Some(g("1.1")), "one component fails");
+    }
+
+    #[test]
+    fn parse_generic_matches_apimachinery() {
+        let p = CsiVersion::parse_generic;
+        // Numeric component comparison, not lexical.
+        assert!(p("1.10.0") > p("1.9.0"));
+        assert!(p("1.2.1") > p("1.2"));
+        assert_eq!(p("1.2"), p("1.2.0"));
         assert_eq!(
-            highest_supported_csi_version(&v(&["1.0.0"])),
-            Some((1, 0, 0))
+            p("1.02.0"),
+            p("1.2.0"),
+            "only the first component is zero-checked"
         );
-        assert_eq!(
-            highest_supported_csi_version(&v(&["0.3.0", "v1.2", "1.10.1"])),
-            Some((1, 10, 1))
-        );
-        assert_eq!(highest_supported_csi_version(&v(&["0.3.0", "2.0.0"])), None);
-        assert_eq!(highest_supported_csi_version(&v(&["garbage", "1.x"])), None);
-        assert_eq!(highest_supported_csi_version(&[]), None);
+        assert_eq!(p("1.2.0+vendor.1"), p("1.2.0"));
+        assert_eq!(p("1.2a.3"), p("1.2"), "a non-digit ends the numbers");
+        assert_eq!(p("1.2."), p("1.2"));
+        assert_eq!(p("0.0"), p("0.0.0"));
+        assert_eq!(p("01.2"), None);
+        assert_eq!(p("1"), None);
+        assert_eq!(p("V1.2"), None);
+        assert_eq!(p(".1.2"), None);
+        assert_eq!(p("1.2\nx"), None);
+        assert_eq!(p("1.18446744073709551616"), None, "overflow");
+        assert_eq!(p("1.2").map(|v| v.major()), Some(1));
     }
 }
