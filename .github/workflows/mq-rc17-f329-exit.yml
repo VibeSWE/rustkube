@@ -1,0 +1,84 @@
+# Temporary verification branch. Only the 21 source-equivalent slices are candidates.
+name: MQ RC17 CRD migration and fixture checks
+on:
+  push:
+    branches: [t3/mq-rc17-f329-exit]
+permissions:
+  contents: read
+env:
+  RUSTKUBE_DEV_TOOL: cargo
+  CANDIDATE: aef65554672c366673a790e1ff148c0de02a05d3
+  BASE: 28b4dc330f935f0835f6386d36a31c49136f8687
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 205
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint, server, migration]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 15962355856ef637b174302e6a9989768639ae0b
+          test "$(git rev-list --count "$BASE..HEAD")" = 21
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - uses: taiki-e/install-action@v2
+        if: matrix.part == 'server' || matrix.part == 'migration'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: DNS fixture in its own slice
+        if: matrix.part == 'workspace'
+        run: |
+          set -euo pipefail
+          git checkout --detach 37eca5fabcdd1234efa04a7fa646c6da47663bdc
+          test "$(git rev-parse 'HEAD:crates/rk-dns-wire')" = aefe39fc4d33dc2339768c53480735afc2e07b21
+          cargo clippy --locked --all-targets --no-deps -p rk-dns-wire -- -D warnings
+          cargo test --locked -p rk-dns-wire --no-fail-fast
+          git checkout --detach "$CANDIDATE"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+      - name: Workspace all targets
+        if: matrix.part == 'workspace'
+        run: cargo check --workspace --all-targets --locked
+      - name: Tier-1 lint and offline harness
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+      - name: Verify the integrated server
+        if: matrix.part == 'server'
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --all-targets --no-deps -p rustkube-server-single -- -D warnings
+          cargo nextest run --locked -p rustkube-server-single --no-fail-fast --no-tests=fail
+          cargo test --locked -p rustkube-server-single --doc
+
+
+      - name: Migration and CRD suites
+        if: matrix.part == 'migration'
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p rustkube -p rk-crd --no-fail-fast --no-tests=fail
+          cargo test --locked -p rustkube -p rk-crd --doc
