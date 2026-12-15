@@ -68,7 +68,7 @@ impl RenewProgress {
         if self.high == Some(r) {
             return false;
         }
-        let advanced = self.candidate.is_some_and(|c| r > c);
+        let advanced = self.candidate.is_some_and(|c| r > c) || self.high.is_none();
         if advanced && self.high.is_none() {
             self.high = Some(r);
         }
