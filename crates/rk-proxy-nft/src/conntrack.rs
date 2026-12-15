@@ -6,7 +6,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use rk_proxy_model::{DispatchKey, IpCidr, IpFamily, Ipv4Cidr, Ipv6Cidr, Protocol, ProxyState};
+use rk_proxy_model::{
+    DispatchKey, DispatchTarget, IpCidr, IpFamily, Ipv4Cidr, Ipv6Cidr, Protocol, ProxyState,
+    TrafficClass, TrafficPolicy,
+};
 use rustix::fd::OwnedFd;
 use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::sockopt::{self, Timeout};
@@ -287,9 +290,13 @@ pub struct CtEntry {
 /// `ClusterIP`, LoadBalancer VIP or external IP at the Service port, and its
 /// reply source is in that frontend's serving set) is final, never matched
 /// against a NodePort of the same port number, only when its reply source
-/// is also a CURRENT endpoint of that frontend's Service: one the Service
-/// routes new connections to for some traffic class (cluster, internal or
-/// external endpoints, the terminating fallback included). Our applier runs
+/// is also a CURRENT endpoint of that frontend: one the dispatch of that
+/// exact address routes new connections to (R13b, by its traffic class: a
+/// `ClusterIP` its internal endpoints, an external IP or LoadBalancer VIP
+/// its external endpoints plus, under `externalTrafficPolicy: Local`, the
+/// cluster endpoints pod and host traffic is short-circuited to; the
+/// terminating fallback included). A backend another address of the same
+/// Service routes to shields nothing here. Our applier runs
 /// the VIP NAT rules before the NodePort NAT rules, so such a VIP still
 /// translates packets to that backend and owns the session. Upstream
 /// (cleanup.go:143-147, no `continue` for a kept entry) falls through and
@@ -341,9 +348,10 @@ pub struct CtEntry {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UdpStaleFilter {
     ip_frontends: BTreeMap<(IpAddr, u16), BTreeSet<(IpAddr, u16)>>,
-    /// RC16FC-07-R13: per `ip:port` frontend, the backends its Service
-    /// currently routes to (see [`UdpStaleFilter`]): a kept entry to one of
-    /// them is final. Claimed like `ip_frontends`.
+    /// RC16FC-07-R13/R13b: per `ip:port` frontend, the backends the
+    /// dispatch of that address currently routes to (see
+    /// [`UdpStaleFilter`]): a kept entry to one of them is final. Claimed
+    /// like `ip_frontends`.
     routed: BTreeMap<(IpAddr, u16), BTreeSet<(IpAddr, u16)>>,
     /// Keyed `(is_ipv6, node_port)`.
     node_ports: BTreeMap<(bool, u16), BTreeSet<(IpAddr, u16)>>,
@@ -382,13 +390,14 @@ impl UdpStaleFilter {
     #[must_use]
     pub fn for_state(state: &ProxyState) -> Self {
         let mut filter = Self::default();
-        let owner = |key: &DispatchKey| {
+        let target = |key: &DispatchKey| -> Option<&DispatchTarget> {
             let map = match key.family() {
                 IpFamily::V4 => &state.dispatch_v4,
                 IpFamily::V6 => &state.dispatch_v6,
             };
-            map.get(key).map(|target| &target.service)
+            map.get(key)
         };
+        let owner = |key: &DispatchKey| target(key).map(|target| &target.service);
         for rule in state.services.values() {
             // cleanup.go:68-71: only UDP Services.
             if rule.id.protocol != Protocol::Udp {
@@ -399,14 +408,27 @@ impl UdpStaleFilter {
                 .iter()
                 .map(|e| (e.ip, e.port))
                 .collect();
-            // R13: every backend the Service routes new connections to.
-            let routed: BTreeSet<(IpAddr, u16)> = rule
-                .cluster_endpoints
-                .iter()
-                .chain(&rule.internal_endpoints)
-                .chain(&rule.external_endpoints)
-                .map(|e| (e.ip, e.port))
-                .collect();
+            // R13b: the backends the dispatch of one address routes new
+            // connections to, by its traffic class (upstream
+            // serviceport.go:163-178, topology.go:57-126): a `ClusterIP`
+            // its internal endpoints; an external IP or LoadBalancer VIP its
+            // external endpoints, plus, under `externalTrafficPolicy:
+            // Local`, the cluster endpoints pod and host traffic is
+            // short-circuited to (nftables/proxier.go:1376-1475,1642-1706;
+            // `queue_install_external_local_dispatch`).
+            let routed_for = |class: TrafficClass| -> BTreeSet<(IpAddr, u16)> {
+                let mut routed: BTreeSet<(IpAddr, u16)> = rule
+                    .endpoints_for(class)
+                    .iter()
+                    .map(|e| (e.ip, e.port))
+                    .collect();
+                if class == TrafficClass::External
+                    && rule.external_traffic_policy == TrafficPolicy::Local
+                {
+                    routed.extend(rule.cluster_endpoints.iter().map(|e| (e.ip, e.port)));
+                }
+                routed
+            };
             let port = rule.id.port;
             let ips = std::iter::once(rule.cluster_ip)
                 .chain(rule.load_balancer_ips.iter().copied())
@@ -419,8 +441,15 @@ impl UdpStaleFilter {
                 };
                 let is_owner = owner(&key) == Some(&rule.id);
                 if is_owner || owner(&key).is_none() {
+                    // The winning dispatch target's class; an address no
+                    // dispatch installs goes by its kind.
+                    let class = match target(&key) {
+                        Some(t) if is_owner => t.traffic_class,
+                        _ if ip == rule.cluster_ip => TrafficClass::Internal,
+                        _ => TrafficClass::External,
+                    };
                     claim(&mut filter.ip_frontends, (ip, port), &serving, is_owner);
-                    claim(&mut filter.routed, (ip, port), &routed, is_owner);
+                    claim(&mut filter.routed, (ip, port), &routed_for(class), is_owner);
                 }
             }
             if let Some(node_port) = rule.node_port {
