@@ -1,4 +1,4 @@
-# DO NOT LAND: F-322 + F-342 r5 (6 slices) on install-service r9b 09203e4c5, branch-only verify.
+# DO NOT LAND: F-322 + F-342 r5 (6 slices) on install-service r9c 095aa9533, branch-only verify.
 # Each slice: fmt + clippy -D warnings (all targets). Head: xtask ci-fast, the touched crates'
 # tests (every F-322/F-342 test and every r9 test must run and pass), the uninstall suite, the
 # root-gated uninstall tests as root in a private mount namespace, MSRV.
@@ -19,7 +19,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_BUILD_JOBS: "2"
-  HEAD_SHA: 959bc0487f5904bff675f06a1bad0056595b87af
+  HEAD_SHA: 0cff249bfa6342046441577671733963e2f0fba3
 
 jobs:
   slice-clippy:
@@ -30,12 +30,12 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - 8707cf6df5b4cd554f9a7e40ef3ad69feaf9abc1
-          - bb4fbfa6dccc101fe8f8d3977ee66c11aa90073e
-          - 40bfd18d43d60d3c2759cdfc252c837a22437fe2
-          - 803dbb887aa619d8b1a54fa5085d99548a76fd85
-          - 940513ebfd0150977bbca43e97accd98b6a76a81
-          - 959bc0487f5904bff675f06a1bad0056595b87af
+          - 612a62ed4d4b9ac0e78c51d24710badcaa89f1b8
+          - 645cde20f5f375ff69d2dbaed56c93708799bfca
+          - 6571e0a5b792b429c7292d63078a3b2ddd2f7283
+          - 692a0b16414bf6138326f279bcd87aed8a74632a
+          - cfea68427cf34dd9a91c886b6f204d580f18752c
+          - 0cff249bfa6342046441577671733963e2f0fba3
     steps:
       - uses: actions/checkout@v4
         with:
@@ -157,7 +157,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: e49e91d06354fe8eb21d8f26f0efe785b9d40db6
+          ref: 9cb55c0a6482a80299823e8a731e121c7765c607
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -215,22 +215,22 @@ jobs:
       matrix:
         include:
           - leg: A2-2 custom worker data dir not scanned
-            ref: 92fecc35033aef9896f94ab2998acef577040637
+            ref: 506082be32a0e4180d76adf96d1cf4019cdb6a5c
             target: --test suite
             test: uninstall_cni::f322_new_units_without_persistence_use_each_roles_own_unit_config
             expect: "failed: agent"
           - leg: A2-3 env-file config selector ignored
-            ref: c8d827b74bd0932dcbf1c85b6812943eaace8cc2
+            ref: 4bab86646c5b3b47000b556eca51aa634b242542
             target: --test suite
             test: uninstall_cni::f322_new_units_without_persistence_use_each_roles_own_unit_config
             expect: "failed: server"
           - leg: M11 plugin dir handles not inherited
-            ref: f068624301a48efb9971591dd49be8af271f62e2
+            ref: 41093dc264cd97feaaf011794b68d97499c67496
             target: --test suite
             test: uninstall_cni::f322_del_runs_plugins_through_the_plugin_dir_handles
             expect: "CNI DEL"
           - leg: M14 U6 env file read by path in check_plain
-            ref: b307e8e1ff35a49760037464579e26704171fa77
+            ref: 1f6ca42c38f7bdf5bffbf7810773e7fc01dab4d3
             target: --lib
             test: uninstall::tests::an_unsafe_agent_env_is_never_read_in_a_fixed_uninstall
             expect: "read: "
