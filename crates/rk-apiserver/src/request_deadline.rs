@@ -1,49 +1,55 @@
 //! The request deadline: upstream v1.37.3's request context, ported as one
 //! task-scoped deadline per request.
 //!
-//! * `filters/request_deadline.go:69-99` gives every request that is not
+//! * `filters/request_deadline.go:64-99` gives every request that is not
 //!   long-running (`filters/longrunning.go:28-41` with the kube-apiserver
 //!   sets, `controlplane/apiserver/config.go:198-201`: the `watch` and
 //!   `proxy` verbs, the `attach`, `exec`, `proxy`, `log` and `portforward`
-//!   subresources, `/debug/pprof/`) a deadline anchored when it is
-//!   received: the `timeout` query parameter when it is positive and below
-//!   `--request-timeout` (60 s), else 60 s. A malformed, nonempty `timeout`
-//!   is `400` before dispatch ([`Bound::start`]).
+//!   subresources, `/debug/pprof/`) a deadline anchored at the request's
+//!   RECEIPT (`config.go:1048-1111`): the `timeout` query parameter when it
+//!   is positive and below `--request-timeout` (60 s), else 60 s. A
+//!   malformed, nonempty `timeout` is `400` at once, with Go's
+//!   `time.ParseDuration` diagnostic. The HTTP listeners start it when a
+//!   request arrives ([`Received`]), so authentication, priority-and-
+//!   fairness queueing, the body read, routing and an aggregated API's
+//!   remote response all spend the one budget. Direct pipeline calls start
+//!   it when the pipeline receives them ([`Bound::start`]).
 //! * The create, update, patch and delete handlers bound their context
-//!   further by `requestTimeoutUpperBound`, 34 s
+//!   further by `requestTimeoutUpperBound`, 34 s from entering the handler
 //!   (`handlers/rest.go:54`, `create.go:77-80`, `update.go`, `patch.go`,
 //!   `delete.go:72-74`); a collection DELETE keeps the request deadline
 //!   (`delete.go:225-226`).
-//! * Everything the request does runs under that deadline
-//!   ([`Started::run`]):
-//!   reads, list pages, conversion and admission webhooks (each call
-//!   bounded by the remaining budget, [`bound`]), quota and storage. Until
-//!   the request starts its first storage mutation, reaching the deadline
-//!   abandons it at once and answers `504 Timeout`
-//!   (`handlers/finisher/finisher.go:124-146`,
-//!   `server/filters/timeout.go:38-62`).
-//! * No mutation STARTS after the deadline ([`begin_write`]; every store
-//!   write of the pipeline and of custom resources goes through it). One
-//!   that started before it is never abandoned midway: its atomic batch,
-//!   the quota recount and any synchronous reconciliation that follow it
-//!   complete, later mutations are refused, and a request that finishes
-//!   after its deadline answers `504 Timeout` whatever it did, like
-//!   upstream's finisher. So a write that commits just before expiry
-//!   stays committed, and its client sees `504` if the request completes
-//!   after the deadline (upstream answers `504` at the deadline while the
-//!   handler goroutine finishes; here the `504` is sent when the request's
-//!   in-flight work has finished).
+//! * At the deadline the client is answered `504 Timeout`, independently
+//!   of the handler (`server/filters/timeout.go:96-147`,
+//!   `handlers/finisher/finisher.go:124-146`). The handler itself:
+//!   - with no mutation in flight and nothing owed, is dropped there;
+//!   - otherwise keeps running until the submitted commit settled and the
+//!     follow-ups it owes ran ([`owed`], e.g. the quota recount of a
+//!     committed Pod change, whose writes start even after the deadline),
+//!     then the rest of it is dropped. Where the listener owns the request
+//!     it runs detached from the response ([`Received::serve_detached`]:
+//!     boxed, spawned only at the deadline, so a request that finishes in
+//!     time allocates nothing for it); a direct pipeline call (borrowed)
+//!     answers once that work settled.
+//!
+//!   Every NEW mutation is refused once the deadline passed
+//!   ([`begin_write`]); the client contract is the `504` at the deadline,
+//!   GET and watch show whatever committed.
+//! * Storage writes submitted from a spawned task (RBAC, `APIService`)
+//!   check the deadline again at the actual submission
+//!   ([`submit_deadline`]).
 //!
 //! The scope is task-local (`tokio::task_local!`), like Go's context it is
 //! inherited by everything the request awaits on its own task and by
 //! nothing it spawns.
 
+use core::cell::Cell;
 use core::future::Future;
+use core::pin::Pin;
 use core::task::Poll;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rk_wire::{RequestInfo, Verb};
+use rk_wire::{Method, RequestInfo, UrlScratch, Verb};
 use tokio::time::Instant;
 
 use crate::error::{ApiError, ApiResult};
@@ -53,12 +59,38 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// `requestTimeoutUpperBound` (`endpoints/handlers/rest.go:54`).
 pub(crate) const UPPER_BOUND: Duration = Duration::from_secs(34);
 
+/// One request's deadline state (only ever touched by its own task).
 #[derive(Debug)]
 struct Scope {
-    deadline: Instant,
-    /// A storage mutation started: the request is no longer abandoned at
-    /// its deadline.
-    writing: AtomicBool,
+    /// Tightened (never extended) by a handler's own bound.
+    deadline: Cell<Instant>,
+    /// A create / update / patch / delete handler: its timeout message.
+    finisher: bool,
+    /// Mutations submitted and not settled, plus owed follow-ups running.
+    busy: Cell<u32>,
+    /// Owed follow-ups running: their writes start after the deadline.
+    exempt: Cell<u32>,
+}
+
+impl Scope {
+    const fn new(deadline: Instant, finisher: bool) -> Self {
+        Self {
+            deadline: Cell::new(deadline),
+            finisher,
+            busy: Cell::new(0),
+            exempt: Cell::new(0),
+        }
+    }
+
+    /// The same state, for the task a timed-out handler moves to.
+    fn copy(&self) -> Self {
+        Self {
+            deadline: Cell::new(self.deadline.get()),
+            finisher: self.finisher,
+            busy: Cell::new(self.busy.get()),
+            exempt: Cell::new(self.exempt.get()),
+        }
+    }
 }
 
 tokio::task_local! {
@@ -103,8 +135,10 @@ impl Bound {
         Self::Deadline { finisher, upper }
     }
 
-    /// The deadline of a request received now with `timeout` (the raw
-    /// query parameter).
+    /// The deadline of a request entering its handler now with `timeout`
+    /// (the raw query parameter). Inside a request a listener received
+    /// ([`Received`]) the receipt deadline stands, tightened by the
+    /// handler bound ([`Started::run`]).
     ///
     /// # Errors
     /// `400` for a malformed, nonempty `timeout`
@@ -124,18 +158,106 @@ impl Bound {
 }
 
 impl Started {
-    /// Runs the request's handler, built by `make`, under its deadline
-    /// ([`scoped`]). The handler future is built in place, inside the one
-    /// slot that polls it: it is held once, not copied through each layer.
+    /// Runs the request's handler, built by `make`, under its deadline.
+    /// Inside a listener's request scope the handler bound only tightens
+    /// that scope (the listener answers at the deadline); a direct
+    /// pipeline call gets its own scope ([`scoped`]). The handler future is
+    /// built in place, inside the one slot that polls it.
     pub(crate) async fn run<T, F, M>(self, make: M) -> ApiResult<T>
     where
         M: FnOnce() -> F,
         F: Future<Output = ApiResult<T>>,
     {
-        match self.deadline {
-            None => make().await,
-            Some((deadline, finisher)) => scoped(deadline, finisher, make).await,
+        let Some((deadline, finisher)) = self.deadline else {
+            return make().await;
+        };
+        let inside = SCOPE
+            .try_with(|s| s.deadline.set(s.deadline.get().min(deadline)))
+            .is_ok();
+        if inside {
+            make().await
+        } else {
+            scoped(deadline, finisher, make).await
         }
+    }
+}
+
+/// A request's deadline, started by an HTTP listener when the request is
+/// received (`filters/request_deadline.go:64-99`).
+#[derive(Clone, Copy, Debug)]
+pub struct Received {
+    deadline: Option<(Instant, bool)>,
+}
+
+impl Received {
+    /// The deadline of a request received now: classified as the pipeline
+    /// classifies it ([`Bound::of`]), from its method and target alone
+    /// (before any header, queue or body work).
+    ///
+    /// # Errors
+    /// `400` for a malformed, nonempty `timeout` query parameter.
+    pub fn at(method: Method, target: &str) -> ApiResult<Self> {
+        let mut scratch = UrlScratch::new();
+        let parsed = rk_wire::parse_request_with_body_allow_dots_lenient(
+            method,
+            target,
+            false,
+            &mut scratch,
+        );
+        let (bound, timeout) = match parsed {
+            Ok((info, _)) => (Bound::of(&info), info.query.timeout),
+            // An unroutable target is refused by the handler: bounded like
+            // any ordinary request meanwhile.
+            Err(_) => (
+                Bound::Deadline {
+                    finisher: false,
+                    upper: false,
+                },
+                "",
+            ),
+        };
+        let deadline = match bound {
+            Bound::LongRunning => None,
+            Bound::Deadline { finisher, .. } => {
+                Some((Instant::now() + request_timeout(timeout)?, finisher))
+            }
+        };
+        Ok(Self { deadline })
+    }
+
+    /// Whether the request has a deadline (it is not long-running).
+    #[must_use]
+    pub const fn is_bounded(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    /// Serves the request `fut` under its deadline: at the deadline
+    /// `on_timeout` answers (`504`) and `fut` is dropped — once the work in
+    /// flight settled when it is busy (see the module docs).
+    pub async fn serve<T, F>(self, fut: F, on_timeout: impl FnOnce(ApiError) -> T) -> T
+    where
+        F: Future<Output = T>,
+    {
+        let Some((deadline, finisher)) = self.deadline else {
+            return fut.await;
+        };
+        let fut = core::pin::pin!(fut);
+        let raced = race_in_place(fut, on_timeout);
+        SCOPE.scope(Scope::new(deadline, finisher), raced).await
+    }
+
+    /// [`Self::serve`] answering `504` AT the deadline even while work is
+    /// in flight: the busy handler moves to a task of its own until it
+    /// settled (boxed here, spawned only at the deadline).
+    pub async fn serve_detached<T, F>(self, fut: F, on_timeout: impl FnOnce(ApiError) -> T) -> T
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
+        let Some((deadline, finisher)) = self.deadline else {
+            return fut.await;
+        };
+        let raced = race_detached(Box::pin(fut), on_timeout);
+        SCOPE.scope(Scope::new(deadline, finisher), raced).await
     }
 }
 
@@ -145,14 +267,117 @@ fn request_timeout(raw: &str) -> ApiResult<Duration> {
     if raw.is_empty() {
         return Ok(REQUEST_TIMEOUT);
     }
-    let d = rk_api_meta::Duration::parse(raw).map_err(|e| {
-        ApiError::bad_request(format!(
-            "invalid timeout specified in the request URL - {e}"
-        ))
-    })?;
+    let Ok(d) = rk_api_meta::Duration::parse(raw) else {
+        return Err(ApiError::bad_request(format!(
+            "invalid timeout specified in the request URL - {}",
+            go_duration_error(raw)
+        )));
+    };
     Ok(d.to_std()
         .filter(|d| !d.is_zero() && *d < REQUEST_TIMEOUT)
         .unwrap_or(REQUEST_TIMEOUT))
+}
+
+/// Go's `time.ParseDuration` error for `orig`, a string it refuses
+/// (`time/format.go`): `missing unit`, `unknown unit` or, for anything
+/// else (syntax, overflow), `invalid duration` — the first error in
+/// Go's order.
+fn go_duration_error(orig: &str) -> String {
+    let invalid = || format!("time: invalid duration {}", go_quote(orig));
+    let mut s = orig.strip_prefix(['-', '+']).unwrap_or(orig);
+    if s.is_empty() {
+        return invalid();
+    }
+    let mut total = 0u128;
+    while let Some(c) = s.bytes().next() {
+        if !(c == b'.' || c.is_ascii_digit()) {
+            return invalid();
+        }
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        // `leadingInt` overflows past 2^63.
+        let int = s.get(..digits).unwrap_or_default();
+        let Some(v) = int.bytes().try_fold(0u128, |x, d| {
+            let y = x * 10 + u128::from(d - b'0');
+            (y <= 1 << 63).then_some(y)
+        }) else {
+            return invalid();
+        };
+        s = s.get(digits..).unwrap_or_default();
+        let (mut frac, mut scale, mut post) = (0u128, 1u128, false);
+        if let Some(rest) = s.strip_prefix('.') {
+            let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+            post = n > 0;
+            // `leadingFraction` stops adding precision before overflowing.
+            for d in rest.bytes().take(n.min(18)) {
+                frac = frac * 10 + u128::from(d - b'0');
+                scale *= 10;
+            }
+            s = rest.get(n..).unwrap_or_default();
+        }
+        if digits == 0 && !post {
+            return invalid();
+        }
+        let i = s
+            .bytes()
+            .take_while(|c| !(*c == b'.' || c.is_ascii_digit()))
+            .count();
+        if i == 0 {
+            return format!("time: missing unit in duration {}", go_quote(orig));
+        }
+        let u = s.get(..i).unwrap_or_default();
+        let Some(unit) = go_unit(u) else {
+            return format!(
+                "time: unknown unit {} in duration {}",
+                go_quote(u),
+                go_quote(orig)
+            );
+        };
+        if v > (1u128 << 63) / unit {
+            return invalid();
+        }
+        total += v * unit + frac * unit / scale;
+        if total > 1 << 63 {
+            return invalid();
+        }
+        s = s.get(i..).unwrap_or_default();
+    }
+    invalid()
+}
+
+/// Nanoseconds of a Go duration unit (`time.unitMap`).
+fn go_unit(u: &str) -> Option<u128> {
+    Some(match u {
+        "ns" => 1,
+        "us" | "\u{b5}s" | "\u{3bc}s" => 1_000,
+        "ms" => 1_000_000,
+        "s" => 1_000_000_000,
+        "m" => 60_000_000_000,
+        "h" => 3_600_000_000_000,
+        _ => return None,
+    })
+}
+
+/// Go's `time.quote`: `"`-quoted, `"` and `\` escaped, every byte of a
+/// non-ASCII character or of a control character below space as `\xNN`.
+fn go_quote(s: &str) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        if c.is_ascii() && c >= ' ' {
+            if c == '"' || c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        } else {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                let _infallible = write!(out, "\\x{b:02x}");
+            }
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// [`scoped`] of a built future (tests).
@@ -173,32 +398,74 @@ where
     M: FnOnce() -> F,
     F: Future<Output = ApiResult<T>>,
 {
-    let scope = Scope {
-        deadline,
-        writing: AtomicBool::new(false),
-    };
-    SCOPE.scope(scope, race(deadline, finisher, make)).await
+    let fut = core::pin::pin!(make());
+    let raced = race_in_place(fut, Err);
+    SCOPE.scope(Scope::new(deadline, finisher), raced).await
 }
 
-/// [`scoped`] inside the scope: the handler against `deadline`.
-async fn race<T, F, M>(deadline: Instant, finisher: bool, make: M) -> ApiResult<T>
+/// The handler `fut` against the scope's deadline (inside the scope); a
+/// handler busy at the deadline is driven here until it settled.
+async fn race_in_place<F: Future>(
+    mut fut: Pin<&mut F>,
+    on_timeout: impl FnOnce(ApiError) -> F::Output,
+) -> F::Output {
+    let first = until_deadline(fut.as_mut()).await;
+    match first {
+        Some(out) if !past_deadline() => return out,
+        Some(_) => {}
+        None => settle(fut).await,
+    }
+    on_timeout(timed_out())
+}
+
+/// [`race_in_place`] of an owned handler: one busy at the deadline moves
+/// to a task of its own (spawned only then) and the timeout answers now.
+async fn race_detached<F>(
+    mut fut: Pin<Box<F>>,
+    on_timeout: impl FnOnce(ApiError) -> F::Output,
+) -> F::Output
 where
-    M: FnOnce() -> F,
-    F: Future<Output = ApiResult<T>>,
+    F: Future + Send + 'static,
 {
-    let mut fut = core::pin::pin!(make());
-    // Without a runtime timer (a test's polling executor) the deadline is
-    // checked whenever the request yields.
+    let first = until_deadline(fut.as_mut()).await;
+    match first {
+        Some(out) if !past_deadline() => return out,
+        Some(_) => {}
+        None if busy() == 0 => {}
+        None if tokio::runtime::Handle::try_current().is_ok() => {
+            let scope = SCOPE.with(Scope::copy);
+            drop(tokio::spawn(SCOPE.scope(scope, async move {
+                settle(fut.as_mut()).await;
+            })));
+        }
+        None => settle(fut.as_mut()).await,
+    }
+    on_timeout(timed_out())
+}
+
+/// `Some(output)` of `fut`, or `None` once the scope's deadline passed
+/// first. Without a runtime timer (a test's polling executor) the deadline
+/// is checked whenever the request yields.
+async fn until_deadline<F: Future + ?Sized>(mut fut: Pin<&mut F>) -> Option<F::Output> {
+    let mut armed = SCOPE.with(|s| s.deadline.get());
     let timer = tokio::runtime::Handle::try_current()
         .ok()
-        .map(|_| tokio::time::sleep_until(deadline));
+        .map(|_| tokio::time::sleep_until(armed));
     let mut timer = core::pin::pin!(timer);
-    let first = core::future::poll_fn(|cx| {
+    core::future::poll_fn(|cx| {
         if let Poll::Ready(out) = fut.as_mut().poll(cx) {
             return Poll::Ready(Some(out));
         }
+        // The handler bound may have tightened the deadline meanwhile.
+        let deadline = SCOPE.with(|s| s.deadline.get());
         let due = match timer.as_mut().as_pin_mut() {
-            Some(t) => t.poll(cx).is_ready(),
+            Some(mut t) => {
+                if deadline < armed {
+                    armed = deadline;
+                    t.as_mut().reset(deadline);
+                }
+                t.poll(cx).is_ready()
+            }
             None => Instant::now() >= deadline,
         };
         if due {
@@ -207,29 +474,34 @@ where
             Poll::Pending
         }
     })
-    .await;
-    match first {
-        Some(out) if Instant::now() < deadline => out,
-        Some(_) => Err(timed_out(finisher)),
-        None if !writing() => Err(timed_out(finisher)),
-        None => {
-            // A mutation started before the deadline: it completes, with
-            // every later one refused ([`begin_write`]).
-            drop(fut.await);
-            Err(timed_out(finisher))
+    .await
+}
+
+/// Drives a timed-out handler while it has work in flight or owed; the
+/// rest of it is dropped.
+async fn settle<F: Future + ?Sized>(mut fut: Pin<&mut F>) {
+    core::future::poll_fn(|cx| {
+        if busy() == 0 || fut.as_mut().poll(cx).is_ready() || busy() == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
         }
-    }
+    })
+    .await;
 }
 
-/// Whether the current request started a storage mutation.
-fn writing() -> bool {
-    SCOPE
-        .try_with(|s| s.writing.load(Ordering::Acquire))
-        .unwrap_or(false)
+fn past_deadline() -> bool {
+    SCOPE.with(|s| Instant::now() >= s.deadline.get())
 }
 
-fn timed_out(finisher: bool) -> ApiError {
-    if finisher {
+/// Mutations in flight plus owed follow-ups running in this request.
+fn busy() -> u32 {
+    SCOPE.try_with(|s| s.busy.get()).unwrap_or(0)
+}
+
+/// The scope's `504` (inside the scope).
+fn timed_out() -> ApiError {
+    if SCOPE.with(|s| s.finisher) {
         ApiError::patch_retry_timeout()
     } else {
         ApiError::allotted_timeout()
@@ -239,7 +511,7 @@ fn timed_out(finisher: bool) -> ApiError {
 /// The current request's deadline (`None` outside a request: internal
 /// callers).
 pub(crate) fn deadline() -> Option<Instant> {
-    SCOPE.try_with(|s| s.deadline).ok()
+    SCOPE.try_with(|s| s.deadline.get()).ok()
 }
 
 /// Whether the current request's deadline has passed.
@@ -256,20 +528,85 @@ pub(crate) fn check() -> ApiResult<()> {
     Ok(())
 }
 
-/// Called right before a storage mutation starts: `Err(504 Timeout)` (and
-/// nothing proposed) once the request's deadline has passed; otherwise the
-/// request is marked as writing, so its deadline no longer abandons it
-/// midway.
-pub(crate) fn begin_write() -> ApiResult<()> {
+/// A storage mutation in flight ([`begin_write`]): hold it until the store
+/// answered.
+#[derive(Debug)]
+#[must_use = "the mutation is in flight while this is held"]
+pub(crate) struct Submitting(bool);
+
+impl Drop for Submitting {
+    fn drop(&mut self) {
+        if self.0 {
+            let _outside = SCOPE.try_with(|s| s.busy.set(s.busy.get().saturating_sub(1)));
+        }
+    }
+}
+
+/// Called right before a storage mutation is submitted: `Err(504
+/// Timeout)` (and nothing proposed) once the request's deadline has
+/// passed, unless an owed follow-up submits it ([`owed`]). While the
+/// returned guard is held the request is not dropped at its deadline.
+pub(crate) fn begin_write() -> ApiResult<Submitting> {
     SCOPE
-        .try_with(|scope| {
-            if Instant::now() >= scope.deadline {
+        .try_with(|s| {
+            if s.exempt.get() == 0 && Instant::now() >= s.deadline.get() {
                 return Err(ApiError::patch_retry_timeout());
             }
-            scope.writing.store(true, Ordering::Release);
-            Ok(())
+            s.busy.set(s.busy.get() + 1);
+            Ok(Submitting(true))
         })
-        .unwrap_or(Ok(()))
+        .unwrap_or(Ok(Submitting(false)))
+}
+
+/// The deadline a storage write submitted from a spawned task checks right
+/// before submitting (`None`: outside a request, or an owed follow-up).
+pub(crate) fn submit_deadline() -> Option<Instant> {
+    SCOPE
+        .try_with(|s| (s.exempt.get() == 0).then(|| s.deadline.get()))
+        .ok()
+        .flatten()
+}
+
+/// Whether `deadline` ([`submit_deadline`]) has passed: the spawned write
+/// settles as definitely unsubmitted.
+pub(crate) fn passed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// An owed follow-up running ([`owed`]).
+struct Owed(bool);
+
+impl Owed {
+    fn enter() -> Self {
+        Self(
+            SCOPE
+                .try_with(|s| {
+                    s.busy.set(s.busy.get() + 1);
+                    s.exempt.set(s.exempt.get() + 1);
+                })
+                .is_ok(),
+        )
+    }
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        if self.0 {
+            let _outside = SCOPE.try_with(|s| {
+                s.busy.set(s.busy.get().saturating_sub(1));
+                s.exempt.set(s.exempt.get().saturating_sub(1));
+            });
+        }
+    }
+}
+
+/// Runs `fut`, a follow-up a committed mutation owes (the quota recount of
+/// a committed Pod change): a timed-out request keeps running until it
+/// finished, and its own writes start even after the deadline. Enter it
+/// in the poll the commit returned in (no `.await` in between).
+pub(crate) async fn owed<F: Future>(fut: F) -> F::Output {
+    let _owed = Owed::enter();
+    fut.await
 }
 
 /// `own` (a call's own deadline, e.g. a webhook's `timeoutSeconds`)
@@ -280,71 +617,5 @@ pub(crate) fn bound(own: Instant) -> Instant {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-
-    #[test]
-    fn the_request_timeout_is_the_query_parameter_below_the_maximum() {
-        let t = |raw| request_timeout(raw).unwrap();
-        assert_eq!(t(""), REQUEST_TIMEOUT);
-        assert_eq!(t("1.5s"), Duration::from_millis(1500));
-        assert_eq!(t("0s"), REQUEST_TIMEOUT, "0: no user timeout");
-        assert_eq!(t("-1s"), REQUEST_TIMEOUT);
-        assert_eq!(t("2m"), REQUEST_TIMEOUT, "above the maximum");
-        let e = request_timeout("x").unwrap_err();
-        assert_eq!(e.code(), 400);
-        assert!(
-            e.to_string()
-                .contains("invalid timeout specified in the request URL - time: invalid duration"),
-            "{e}"
-        );
-    }
-
-    #[tokio::test]
-    async fn the_deadline_abandons_a_request_that_wrote_nothing() {
-        let started = Instant::now();
-        let out: ApiResult<()> = run(started + Duration::from_millis(50), true, async {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            Ok(())
-        })
-        .await;
-        assert_eq!(out.unwrap_err().code(), 504);
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    #[tokio::test]
-    async fn a_started_mutation_completes_and_later_ones_are_refused() {
-        let done = Arc::new(AtomicBool::new(false));
-        let d = Arc::clone(&done);
-        let out: ApiResult<()> = run(
-            Instant::now() + Duration::from_millis(50),
-            true,
-            async move {
-                begin_write()?;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                d.store(true, Ordering::SeqCst);
-                assert!(expired());
-                assert_eq!(begin_write().unwrap_err().code(), 504, "no later write");
-                Ok(())
-            },
-        )
-        .await;
-        assert!(
-            done.load(Ordering::SeqCst),
-            "the started work ran to its end"
-        );
-        assert_eq!(out.unwrap_err().code(), 504);
-    }
-
-    #[tokio::test]
-    async fn calls_are_bounded_by_the_request_deadline() {
-        let far = Instant::now() + Duration::from_secs(600);
-        assert_eq!(bound(far), far, "outside a request");
-        let near = Instant::now() + Duration::from_secs(5);
-        let out = run(near, false, async move { Ok(bound(far)) }).await;
-        assert_eq!(out.unwrap(), near);
-        assert!(deadline().is_none() && begin_write().is_ok() && check().is_ok());
-    }
-}
+#[path = "request_deadline_tests.rs"]
+mod tests;
