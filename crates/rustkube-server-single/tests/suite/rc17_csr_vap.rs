@@ -347,6 +347,28 @@ pub(super) fn status_writes(audit: &AuditSink, name: &str) -> usize {
         .count()
 }
 
+/// [`status_writes`] for a write the caller has just observed: waits
+/// (10 s deadline) until at least `want` are audited and returns the count,
+/// which the caller asserts equals `want`. A write's audit record is
+/// appended when the writer's request completes (`AuditingLoopback::
+/// run_audited` records after the write future resolves), which is after
+/// the commit a reader's GET can already observe; upstream's audit backends
+/// likewise record at `ResponseComplete`, behind the commit, and its
+/// webhook backend batches. So the audit trail is eventually consistent
+/// with the API, and a snapshot taken right after observing the status
+/// can miss the record; only polling with a deadline is a sound oracle.
+pub(super) async fn audited_status_writes(audit: &AuditSink, name: &str, want: usize) -> usize {
+    eventually(
+        "the observed status write is audited",
+        Duration::from_secs(10),
+        || async {
+            let n = status_writes(audit, name);
+            (n >= want).then_some(n)
+        },
+    )
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rc16fb_01_approved_kube_apiserver_client_csr_is_signed_and_authenticates() {
     let dir = TempDir::new().unwrap();
@@ -879,7 +901,11 @@ async fn rc17_fb03a_vap_status_publishes_type_checking_per_generation() {
     for (name, _, _, want) in &cases {
         let v = observed(&api, name, 1).await;
         assert_eq!(&v["status"]["typeChecking"], want, "{name}: {v}");
-        assert_eq!(status_writes(h.audit(), name), 1, "{name}: one write");
+        assert_eq!(
+            audited_status_writes(h.audit(), name, 1).await,
+            1,
+            "{name}: one write"
+        );
     }
 
     // A corrective edit is a new generation whose result has no warnings;
@@ -897,7 +923,10 @@ async fn rc17_fb03a_vap_status_publishes_type_checking_per_generation() {
     );
 
     // Once per generation, never again while the generation stays observed.
-    assert_eq!(status_writes(h.audit(), "rc17-confused"), 3);
+    assert_eq!(
+        audited_status_writes(h.audit(), "rc17-confused", 3).await,
+        3
+    );
     tokio::time::sleep(Duration::from_millis(1500)).await;
     for (name, _, _, _) in &cases {
         let want = if *name == "rc17-confused" { 3 } else { 1 };
@@ -953,7 +982,7 @@ async fn rc17_fb03a_vap_status_publishes_type_checking_per_generation() {
                 fixed["status"]["conditions"][0]["reason"], "KeptByTheController",
                 "{fixed}"
             );
-            assert_eq!(status_writes(h.audit(), "rc17-two"), 2);
+            assert_eq!(audited_status_writes(h.audit(), "rc17-two", 2).await, 2);
             continue;
         };
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -1194,7 +1223,7 @@ async fn rc17_fb03f_vap_status_stays_storable() {
     assert_eq!(generation, 2);
     let v = observed(&api, "rc17-heavy", 2).await;
     assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
-    assert_eq!(status_writes(h.audit(), "rc17-heavy"), 2);
+    assert_eq!(audited_status_writes(h.audit(), "rc17-heavy", 2).await, 2);
     h.shutdown().await.unwrap();
 }
 

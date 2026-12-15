@@ -31,11 +31,11 @@ use super::ha_coredns::{boot, hand_over, leading};
 use super::*;
 use crate::AuditSink;
 use crate::rc17_csr_vap::{
-    Api, CONFUSED_WARNING, LARGE_MESSAGE_BYTES, OUTPUT_WARNING, check_authenticates,
-    check_client_cert, check_incomplete, create_largest_policy, create_policy_for,
-    create_policy_with, create_widget_crd, ha_too_large_events_across_takeovers, heavy_validations,
-    issue_client_cert, large_message, observed, refused_status_writes, set_expression,
-    set_validations, status_writes, type_checking,
+    Api, CONFUSED_WARNING, LARGE_MESSAGE_BYTES, OUTPUT_WARNING, audited_status_writes,
+    check_authenticates, check_client_cert, check_incomplete, create_largest_policy,
+    create_policy_for, create_policy_with, create_widget_crd, ha_too_large_events_across_takeovers,
+    heavy_validations, issue_client_cert, large_message, observed, refused_status_writes,
+    set_expression, set_validations, status_writes, type_checking,
 };
 
 const VAPS: &str = "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies";
@@ -84,7 +84,7 @@ async fn large_policies_after_takeover(api: &Api, audit: &AuditSink, large_rv: &
         type_checking(&[("spec.validations[0].expression", OUTPUT_WARNING)]),
         "{v}"
     );
-    assert_eq!(status_writes(audit, "rc17-ha-large"), 1);
+    assert_eq!(audited_status_writes(audit, "rc17-ha-large", 1).await, 1);
     let generation = set_validations(api, "rc17-ha-full", large_message("true", 10)).await;
     let v = observed(api, "rc17-ha-full", generation).await;
     assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
@@ -122,7 +122,10 @@ async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_ta
     .await;
     let v = observed(&api(first), "rc17-ha-policy", 1).await;
     assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
-    assert_eq!(status_writes(hs[first].audit(), "rc17-ha-policy"), 1);
+    assert_eq!(
+        audited_status_writes(hs[first].audit(), "rc17-ha-policy", 1).await,
+        1
+    );
 
     // 3. A policy on a kind that is not served yet: complete at `{}`.
     create_policy_for(
@@ -173,7 +176,7 @@ async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_ta
         "{v}"
     );
     assert_eq!(
-        status_writes(hs[follower].audit(), "rc17-ha-policy"),
+        audited_status_writes(hs[follower].audit(), "rc17-ha-policy", before + 1).await,
         before + 1,
         "generation 2 is observed by the new controller term"
     );
@@ -195,7 +198,10 @@ async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_ta
     assert_eq!(generation, 2);
     let v = observed(&api(follower), "rc17-ha-heavy", 2).await;
     assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
-    assert_eq!(status_writes(hs[follower].audit(), "rc17-ha-heavy"), 2);
+    assert_eq!(
+        audited_status_writes(hs[follower].audit(), "rc17-ha-heavy", 2).await,
+        2
+    );
 
     // 5 (second half). The new term rewrites neither large policy, then
     // observes their edits.
