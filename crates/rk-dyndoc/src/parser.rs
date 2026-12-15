@@ -847,11 +847,10 @@ impl<G: ParseGuide> Parser<'_, G> {
                     return Ok(DynNode::Uint(v));
                 }
             }
-            return Err(err_at_cold(
-                ErrorKind::InvalidNumber,
-                start,
-                "JSON integer literal overflows 64-bit integer range",
-            ));
+            // F-347 audit2 A2-1: an integer literal outside the 64-bit
+            // range is a float64, as sigs.k8s.io/json decodes it
+            // (`decode.go:928-941`: `ParseInt`, else `ParseFloat`). Go
+            // writes float64 1e20 as `100000000000000000000`.
         }
         let f = raw
             .parse::<f64>()
@@ -1213,11 +1212,7 @@ impl<G: ParseGuide> Parser<'_, G> {
             if !raw.starts_with('-') && raw.parse::<u64>().is_ok() {
                 return Ok(());
             }
-            return Err(err_at_cold(
-                ErrorKind::InvalidNumber,
-                start,
-                "JSON integer literal overflows 64-bit integer range",
-            ));
+            // Outside the 64-bit range: a float64, as in `parse_number`.
         }
         let f = raw
             .parse::<f64>()

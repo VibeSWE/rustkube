@@ -1376,19 +1376,49 @@ mod tests {
         assert!(DynDoc::parse_str("0e-400").is_ok());
         assert!(DynDoc::parse_str("5e-324").is_ok());
 
-        // Overflowing integer literals rejected.
+        // F-347 audit2 A2-1: an integer literal outside the 64-bit range is
+        // a float64 (sigs.k8s.io/json `decode.go:928-941`), parsed and
+        // skipped alike; 64-bit integers stay exact.
+        let num = |raw: &str| {
+            let d = DynDoc::parse_str(raw).expect(raw);
+            match d.get(d.root()).map(ValueRef::raw) {
+                Some(DynNode::Float(f)) => format!("f{f:.0}"),
+                Some(DynNode::Int(i)) => format!("i{i}"),
+                Some(DynNode::Uint(u)) => format!("u{u}"),
+                _ => String::new(),
+            }
+        };
+        assert_eq!(num("18446744073709551616"), "f18446744073709551616");
+        assert_eq!(num("-9223372036854775809"), "f-9223372036854775808");
+        assert_eq!(num("100000000000000000000"), "f100000000000000000000");
+        assert_eq!(num("-100000000000000000000"), "f-100000000000000000000");
+        assert_eq!(num("9223372036854775807"), "i9223372036854775807");
+        assert_eq!(num("-9223372036854775808"), "i-9223372036854775808");
+        assert_eq!(num("18446744073709551615"), "u18446744073709551615");
+        let mut huge = String::from("1");
+        huge.push_str(&"0".repeat(309));
         assert_eq!(
-            DynDoc::parse_str("18446744073709551616")
-                .expect_err("u64 overflow")
-                .kind(),
-            ErrorKind::InvalidNumber
+            DynDoc::parse_str(&huge).expect_err("f64 overflow").kind(),
+            ErrorKind::NonFiniteFloat
         );
-        assert_eq!(
-            DynDoc::parse_str("-9223372036854775809")
-                .expect_err("i64 underflow")
-                .kind(),
-            ErrorKind::InvalidNumber
-        );
+        struct SkipAll;
+        impl ParseGuide for SkipAll {
+            fn enter_object_field(&mut self, _key: &str) -> FieldAction {
+                FieldAction::Prune
+            }
+            fn exit_object_field(&mut self) {}
+            fn enter_array_element(&mut self, _index: usize) {}
+            fn exit_array_element(&mut self) {}
+            fn on_duplicate_key(&mut self, _key: &str) {}
+        }
+        let skipped = DynDoc::parse_with_scratch(
+            b"{\"n\":100000000000000000000,\"m\":-100000000000000000000}",
+            ParseLimits::default(),
+            &mut ParseScratch::new(),
+            &mut SkipAll,
+        )
+        .expect("skipped");
+        assert_eq!(skipped.to_canonical_json(), "{}");
         assert_eq!(
             DynDoc::parse_str("1e309").expect_err("f64 overflow").kind(),
             ErrorKind::NonFiniteFloat
