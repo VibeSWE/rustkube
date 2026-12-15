@@ -195,6 +195,32 @@ pub(super) fn round_trip(label: &str, crds: &[StoredCrd<'_>], crs: &[StoredCr<'_
     findings.unwrap_or_default()
 }
 
+// Every diagnostic on these fixtures must also appear on stderr.
+fn check_stderr(report: &Value, stderr: &str) {
+    let findings = report["value_findings"].as_array().unwrap();
+    if findings.is_empty() {
+        assert!(!stderr.contains("value check finding(s)"), "{stderr}");
+        return;
+    }
+    assert!(
+        stderr.contains(&format!("{} value check finding(s)", findings.len())),
+        "{stderr}"
+    );
+    for item in findings {
+        let field = |key: &str| item[key].as_str().unwrap();
+        let line = format!(
+            "{} {} {}/{} {}: {}",
+            field("kind"),
+            field("resource"),
+            field("namespace"),
+            field("name"),
+            field("field"),
+            field("reason")
+        );
+        assert!(stderr.contains(&line), "{line} absent from {stderr}");
+    }
+}
+
 fn export(
     root: &std::path::Path,
     rksnap: &std::path::Path,
@@ -225,6 +251,7 @@ fn export(
     );
     let j: Value = serde_json::from_str(&exp.stdout).unwrap();
     assert_eq!(j["ok"], true, "{label} {mode} {j}");
+    check_stderr(&j, &exp.stderr);
     j
 }
 
@@ -255,6 +282,7 @@ fn import(
     );
     let ij: Value = serde_json::from_str(&imp.stdout).unwrap();
     assert_eq!(ij["ok"], true, "{label} {mode} {ij}");
+    check_stderr(&ij, &imp.stderr);
     assert_eq!(ij["crds"], crds, "{label} {mode} {ij}");
     assert_eq!(ij["custom_resources"], crs, "{label} {mode} {ij}");
     assert_eq!(ij["rejected"], 0, "{label} {mode} {ij}");
