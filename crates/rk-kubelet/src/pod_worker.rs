@@ -486,6 +486,27 @@ fn exit_restarts(c: &v1::Container, policy: &str, x: &ContainerInfo) -> bool {
     }
 }
 
+/// F-330: upstream `convertContainerStatus` with
+/// `RestartAllContainersOnContainerExits` (`kubelet_pods.go:2345-2350`): the
+/// `lastState.terminated` of container `name`, now running as `id`, taken
+/// from its previous status — that status's own termination when it named
+/// another container, else its `lastState`.
+fn carried_last_state(pod: &v1::Pod, name: &str, id: &str) -> Option<v1::ContainerStateTerminated> {
+    let s = &pod.status;
+    let ps = s
+        .init_container_statuses
+        .iter()
+        .chain(&s.container_statuses)
+        .chain(&s.ephemeral_container_statuses)
+        .find(|ps| ps.name == name)?;
+    let same = ps
+        .container_id
+        .strip_prefix(crate::status::CONTAINER_ID_PREFIX)
+        .is_some_and(|p| p == id);
+    let own = ps.state.terminated.as_deref().filter(|_| !same);
+    own.or(ps.last_state.terminated.as_deref()).cloned()
+}
+
 /// F-340: whether a journal attempt's termination has no message to read
 /// back (rebuilt from the published status, or lost with its record).
 fn quiet_attempt(a: &crate::container_journal::Attempt) -> bool {
@@ -6887,6 +6908,22 @@ impl<E: KubeletEnv> Worker<E> {
                 inc.previous = e.last_info(&self.uid);
                 quiet_previous = e.last.as_ref().is_some_and(quiet_attempt);
                 last_state_carried = published_last_state(&self.pod, &c.name, &e.current.id);
+            }
+        }
+        // F-330: neither the runtime nor the journal knows an older attempt
+        // of the current container: its `lastState` comes from the previous
+        // status (the local one when there is one), as upstream
+        // `convertContainerStatus` does (`kubelet_pods.go:2337-2351`,
+        // `RestartAllContainersOnContainerExits`, beta and on by default in
+        // v1.37). Never for a container run again after a full wipe, which
+        // starts as never run.
+        if inc.previous.is_none()
+            && last_state_carried.is_none()
+            && !self.st.wiped.contains(&c.name)
+        {
+            if let Some(cur) = inc.current.as_ref() {
+                let pod = self.status_pod();
+                last_state_carried = carried_last_state(&pod, &c.name, &cur.id);
             }
         }
         let running = inc.current.as_ref().filter(|x| x.is_running());
