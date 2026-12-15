@@ -583,8 +583,7 @@ pub fn resolve_roles(
         }
     }
     if dual {
-        fixed_layout(layout, &roles, read, probe, warnings);
-        return Ok(());
+        return fixed_layout(layout, &roles, read, probe, warnings);
     }
     // The server: its unit's config, else (no unit) the default config file.
     let server_cmd = match &roles.server {
@@ -669,30 +668,37 @@ pub const DUAL_ROLE_SCOPE: &str = "dual-role host: run `rustkube uninstall --rol
 /// already in `layout` ([`Layout::defaults`]): nothing is added from
 /// configuration. The agent's facts are kept for the steps that need its
 /// own settings (F-322), never for its paths; a deviation from the fixed
-/// layout, or an agent unit this binary cannot read, is a warning (only
-/// the fixed paths are removed).
+/// layout is a warning (only the fixed paths are removed).
+///
+/// # Errors
+/// F-324 R9-1 (R3-3): an agent unit whose settings do not resolve (an
+/// unsafe environment file is never read, so its data root and CNI plugin
+/// dirs are unknown) refuses before any plan, under every `--keep-data`.
 fn fixed_layout(
     layout: &mut Layout,
     roles: &crate::hostroles::Roles,
     read: &dyn Fn(&Path) -> std::io::Result<String>,
     probe: &dyn crate::colocation::Probe,
     warnings: &mut Vec<String>,
-) {
+) -> Result<(), String> {
     layout.fixed_layout = true;
     layout.server_data_dir = Some(PathBuf::from(crate::colocation::VOTER_DATA_DIR));
     layout.agent_data_dir = Some(PathBuf::from(crate::service::AGENT_DATA_DIR));
-    // R7-7 (U6): an unsafe environment or configuration file is not read
-    // (a warning; only the fixed paths are removed).
+    // R7-7 (U6): an unsafe environment or configuration file is not read;
+    // R9-1: for the agent's unit that refuses (its settings are unknown).
     let read = &|p: &Path| crate::colocation::read_input(p, probe, read);
     if let Some(settings) = &roles.agent {
-        match crate::hostroles::unit_env(settings, read)
-            .and_then(|env| crate::hostroles::agent_facts(settings, &env))
-        {
+        let env =
+            crate::hostroles::unit_env(settings, read).map_err(|e| unresolved_agent(&e, roles))?;
+        match crate::hostroles::agent_facts(settings, &env) {
             Ok(f) => layout.agent = Some(f),
-            Err(e) => warnings.push(format!(
-                "{}: {e}: only the fixed default paths are removed",
+            // The rc16 worker unit (its environment read, its data root
+            // the fixed one): a warning, the fixed paths (S6 / R5-9).
+            Err(e) if rc16_worker(settings, &env) => warnings.push(format!(
+                "{}: {e}: an rc16 worker unit: only the fixed default paths are removed",
                 crate::service::AGENT_UNIT
             )),
+            Err(e) => return Err(unresolved_agent(&e, roles)),
         }
     }
     if let Err(e) = colocated_layout(roles, read, probe) {
@@ -700,6 +706,46 @@ fn fixed_layout(
             "{e}: only the fixed default paths are removed (nothing is read from configuration)"
         ));
     }
+    Ok(())
+}
+
+/// The rc16 generated worker unit: `agent --join URL ... --data-dir`
+/// [`crate::service::AGENT_DATA_DIR`], with at most a pod network backend
+/// in `RUSTKUBE_AGENT_ARGS` (`env`): its data root and plugin dirs are the
+/// fixed ones although this release's agent refuses its argv.
+fn rc16_worker(
+    settings: &crate::hostroles::UnitSettings,
+    env: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let words: Vec<&str> = settings
+        .exec_start
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    let fixed_root = words
+        .windows(2)
+        .any(|w| w == ["--data-dir", crate::service::AGENT_DATA_DIR]);
+    let extra: Vec<&str> = env
+        .get("RUSTKUBE_AGENT_ARGS")
+        .map(|a| a.split_whitespace().collect())
+        .unwrap_or_default();
+    let extra_ok =
+        extra.is_empty() || (extra.len() == 2 && extra.first() == Some(&"--pod-network-backend"));
+    words.get(1) == Some(&"agent") && words.get(2) == Some(&"--join") && fixed_root && extra_ok
+}
+
+/// F-324 R9-1 (F-322 R3-3): an agent unit whose settings do not resolve
+/// would hide its data root and plugin dirs, so a dual-role uninstall
+/// refuses, naming the sequence that removes the worker's units.
+fn unresolved_agent(e: &str, roles: &crate::hostroles::Roles) -> String {
+    format!(
+        "{}: {e}: its settings cannot be read, so its data root and CNI plugin dirs are \
+         unknown: nothing was changed. Fix what is named above (an environment file must be a \
+         regular file at that path, with plain values), then rerun; or {}",
+        crate::service::AGENT_UNIT,
+        crate::service::remove_worker_units(roles)
+    )
 }
 
 /// S2 / R6-3 / R6-4: removes from `pl` every step that acts on a path
