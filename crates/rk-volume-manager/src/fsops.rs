@@ -92,6 +92,8 @@ pub(crate) fn prepare_stage(
     paths: &KubeletPaths,
     dirs: &DurableDirs,
     journal: &VolData,
+    prior: Option<&VolData>,
+    replaced: impl FnOnce(),
 ) -> Result<()> {
     let rel = paths.rel_csi_global_dir(&journal.driver_name, &journal.volume_handle);
     ensure_dir(
@@ -102,6 +104,12 @@ pub(crate) fn prepare_stage(
     let update = match VolData::load(&dir)? {
         Some(existing) => {
             check_record_identity(&dir, &existing, journal)?;
+            if prior.is_some_and(|saved| saved != &existing) {
+                return Err(Error::new(
+                    ErrorKind::StillMounted,
+                    "unstage intent was replaced",
+                ));
+            }
             if existing.state == JournalState::Complete {
                 let promote = journal.stage_mount_required && !existing.mount_required();
                 promote.then_some(VolData {
@@ -117,10 +125,13 @@ pub(crate) fn prepare_stage(
         }
         None => Some(journal.clone()),
     };
-    match update {
-        Some(j) => j.store_durable(&dir, paths.root(), dirs),
-        None => dirs.sync_chain(&dir, paths.root()),
+    if let Some(j) = update {
+        j.write_renamed(&dir)?;
+        // The previous intent is no longer the comparison point, even
+        // when the mandatory ancestor sync or the driver fails next.
+        replaced();
     }
+    dirs.sync_chain(&dir, paths.root())
 }
 
 /// Whether `path` itself is a symlink (never followed).

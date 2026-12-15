@@ -8636,3 +8636,386 @@ async fn r13_08_inline_full_setup_rejects_a_different_recovered_handle() {
     assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
     assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r14_05_deleted_inline_waits_for_derived_handle() {
+    for setup in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("inline.csi", false, &mounts);
+        let start = || manager(tmp.path(), in_process(&[&d]), &mounts);
+        let p = uid("p");
+        let inline = CsiVolumeSpec::from_inline(
+            &rk_api_core::CSIVolumeSource {
+                driver: d.name().to_owned(),
+                ..Default::default()
+            },
+            &p,
+            "v",
+        );
+        let full = pod("p").with_volume("v", VolumeSpec::Csi(Box::new(inline)));
+        let mgr = start();
+        mgr.add_pod(&full).unwrap();
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        let target = mgr.paths().csi_publish_target(&p, "v");
+        let dir = target.parent().unwrap();
+        drop(mgr);
+        let good = VolData::load(dir).unwrap().unwrap();
+        let mut changed = good.clone();
+        changed.volume_handle.push_str("-other");
+        changed.store(dir).unwrap();
+        let mgr = start();
+        mgr.reconstruct().await.unwrap();
+        if setup {
+            mgr.add_pod(&full).unwrap();
+            assert!(
+                mgr.wait_for_pod_volumes_mounted(&p, Duration::from_millis(350))
+                    .await
+                    .is_err()
+            );
+        }
+        mgr.remove_pod(&p);
+        assert!(
+            !mgr.wait_for_pod_volumes_torn_down(&p, Duration::from_millis(350))
+                .await
+        );
+        assert_eq!(
+            d.call_count(NODE_UNPUBLISH_VOLUME),
+            0,
+            "wrong inline ID dispatched"
+        );
+        assert_eq!(VolData::load(dir).unwrap(), Some(changed));
+        good.store(dir).unwrap();
+        assert!(
+            mgr.wait_for_pod_volumes_torn_down(&p, T).await,
+            "inline repair pinned a deleted pod"
+        );
+        assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+        assert!(!dir.exists());
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r14_06_partial_temp_file_does_not_pin_teardown() {
+    for staging in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("intent.csi", staging, &mounts);
+        let mut cfg = config(tmp.path());
+        cfg.initial_backoff = Duration::from_millis(400);
+        cfg.max_backoff = cfg.initial_backoff;
+        cfg.max_target_backoff = cfg.initial_backoff;
+        let mgr = manager_with(cfg, in_process(&[&d]), &mounts);
+        let p = uid("p");
+        let target = mgr.paths().csi_publish_target(&p, "pv-h");
+        let dir = target.parent().unwrap();
+        let obstruction = dir.join(".vol_data.json.tmp");
+        std::fs::create_dir_all(&obstruction).unwrap();
+        let key = UniqueVolumeName::csi(d.name(), "h");
+        mgr.add_pod(&pod("p").with_volume("v", pv(d.name(), "h")))
+            .unwrap();
+        wait_until("intent failure", || {
+            mgr.volume_status(&key).is_some_and(|s| s.failures > 0)
+        })
+        .await;
+        assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 0);
+        std::fs::remove_dir(&obstruction).unwrap();
+        // Reproduce the partial layout left after create and a short write.
+        std::fs::write(&obstruction, b"{").unwrap();
+        let foreign = dir.join("unknown");
+        std::fs::write(&foreign, b"keep").unwrap();
+        mgr.remove_pod(&p);
+        assert!(
+            !mgr.wait_for_pod_volumes_torn_down(&p, Duration::from_millis(150))
+                .await
+        );
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"keep");
+        std::fs::remove_file(foreign).unwrap();
+        assert!(
+            mgr.wait_for_pod_volumes_torn_down(&p, Duration::from_secs(2))
+                .await,
+            "partial temporary file pinned pod"
+        );
+        wait_volume_gone(&mgr, &key).await;
+        assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+        assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), usize::from(staging));
+        assert!(!dir.exists());
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r14_10_capture_then_loss_converges() {
+    for stage in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("capture.csi", true, &mounts);
+        let faults = TargetFaults::new(in_process(&[&d]));
+        let start = || manager(tmp.path(), faults.clone(), &mounts);
+        let mgr = start();
+        let p = uid("p");
+        let full = pod("p").with_volume("v", pv(d.name(), "h"));
+        mgr.add_pod(&full).unwrap();
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        let at = if stage {
+            mgr.paths().csi_staging_path(d.name(), "h")
+        } else {
+            mgr.paths().csi_publish_target(&p, "pv-h")
+        };
+        drop(mgr);
+        let saved = tmp.path().join("saved");
+        std::fs::rename(&at, &saved).unwrap();
+        let mgr = start();
+        mgr.reconstruct().await.unwrap();
+        faults.remount_stages(&mounts);
+        mounts.0.apply(&MountEvent::Unpublished {
+            volume_id: "h".into(),
+            path: at.to_string_lossy().into_owned(),
+        });
+        std::fs::create_dir_all(&at).unwrap();
+        assert!(
+            mgr.reconstruction_synced().is_err(),
+            "unreadable mounted root counted as synced"
+        );
+        mgr.reconstruct().await.unwrap();
+        mgr.reconstruction_synced().unwrap();
+        mgr.add_pod(&full).unwrap();
+        assert!(
+            mgr.wait_for_pod_volumes_mounted(&p, Duration::from_secs(2))
+                .await
+                .is_ok(),
+            "lost root still unknown stage={stage}"
+        );
+        assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 2);
+        assert_eq!(d.call_count(NODE_STAGE_VOLUME), 1 + usize::from(stage));
+    }
+}
+
+fn r14_config(path: &Path) -> VolumeManagerConfig {
+    let mut cfg = config(path);
+    cfg.initial_backoff = Duration::from_millis(350);
+    cfg.max_backoff = cfg.initial_backoff;
+    cfg
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r14_07_failed_restage_supersedes_old_teardown() {
+    for sync in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("again.csi", true, &mounts);
+        let mgr = manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+        let key = UniqueVolumeName::csi(d.name(), "h");
+        let dir = mgr.paths().csi_global_dir(d.name(), "h");
+        mgr.add_pod(&pod("one").with_volume("v", pv(d.name(), "h")))
+            .unwrap();
+        mgr.wait_for_pod_volumes_mounted(&uid("one"), T)
+            .await
+            .unwrap();
+        d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "busy", 100);
+        mgr.remove_pod(&uid("one"));
+        wait_until("failed unstage", || d.call_count(NODE_UNSTAGE_VOLUME) > 0).await;
+        if sync {
+            mgr.durable_dirs().inject_failure(&dir, 1);
+        }
+        d.fail_next(NODE_STAGE_VOLUME, Code::Internal, "down", 100);
+        mgr.add_pod(&pod("two").with_volume("v", pv(d.name(), "h")))
+            .unwrap();
+        wait_until("new stage intent", || {
+            VolData::load(&dir)
+                .unwrap()
+                .is_some_and(|j| j.state == JournalState::Pending)
+        })
+        .await;
+        mgr.remove_pod(&uid("two"));
+        d.clear_faults();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), wait_volume_gone(&mgr, &key))
+                .await
+                .is_ok(),
+            "pending restage rejected as replacement"
+        );
+        assert!(!dir.exists());
+        assert!(d.call_count(NODE_UNSTAGE_VOLUME) >= 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r14_08_lost_stage_cleanup_preserves_late_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = HookedMounts::default();
+    let d = driver("late.csi", true, &mounts.inner);
+    let mgr = VolumeManager::new(
+        r14_config(tmp.path()),
+        in_process(&[&d]),
+        Arc::new(mounts.clone()),
+    )
+    .unwrap();
+    let key = UniqueVolumeName::csi(d.name(), "h");
+    let dir = mgr.paths().csi_global_dir(d.name(), "h");
+    let file = dir.join("vol_data.json");
+    mgr.add_pod(&pod("one").with_volume("v", pv(d.name(), "h")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&uid("one"), T)
+        .await
+        .unwrap();
+    d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "busy", 100);
+    mgr.remove_pod(&uid("one"));
+    wait_until("failed unstage", || d.call_count(NODE_UNSTAGE_VOLUME) > 0).await;
+    reboot(&mounts.inner);
+    std::fs::remove_file(&file).unwrap();
+    let changed = file.clone();
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = ran.clone();
+    mounts.arm(2, move || {
+        std::fs::write(&changed, b"new record").unwrap();
+        done.store(true, std::sync::atomic::Ordering::Release);
+    });
+    d.clear_faults();
+    wait_until("last mount read", || {
+        ran.load(std::sync::atomic::Ordering::Acquire)
+    })
+    .await;
+    wait_until("cleanup attempted", || {
+        mgr.volume_status(&key).is_none_or(|s| s.failures >= 2)
+    })
+    .await;
+    assert!(file.exists(), "lost-stage cleanup erased late record");
+    assert_eq!(std::fs::read(&file).unwrap(), b"new record");
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert!(mgr.csi_volumes_in_use().contains(&key.as_str().to_owned()));
+    std::fs::remove_file(&file).unwrap();
+    wait_volume_gone(&mgr, &key).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r14_11_first_stage_requires_a_captured_generation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("first.csi", true, &mounts);
+    let mgr = manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+    let key = UniqueVolumeName::csi(d.name(), "h");
+    let dir = mgr.paths().csi_global_dir(d.name(), "h");
+    let path = mgr.paths().csi_staging_path(d.name(), "h");
+    let saved = tmp.path().join("saved");
+    let (from, to, mirror) = (path.clone(), saved.clone(), mounts.0.clone());
+    d.set_mount_hook(move |ev| {
+        mirror.apply(ev);
+        if matches!(ev, MountEvent::Staged { .. }) && !to.exists() {
+            std::fs::rename(&from, &to).unwrap();
+        }
+    });
+    mgr.add_pod(&pod("p").with_volume("v", pv(d.name(), "h")))
+        .unwrap();
+    wait_until("capture attempted", || {
+        mgr.volume_status(&key)
+            .is_some_and(|s| s.failures > 0 || s.global == GlobalMountState::Staged)
+    })
+    .await;
+    assert_ne!(
+        VolData::load(&dir).unwrap().unwrap().state,
+        JournalState::Complete,
+        "unstamped mount completed"
+    );
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 0);
+    let mirror = mounts.0.clone();
+    d.set_mount_hook(move |ev| mirror.apply(ev));
+    std::fs::rename(saved, path).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&uid("p"), T)
+        .await
+        .unwrap();
+    assert!(
+        VolData::load(&dir)
+            .unwrap()
+            .unwrap()
+            .stage_generation
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r14_12_restarted_unstage_recovers_lost_intent() {
+    for lost in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("retry.csi", true, &mounts);
+        let start = || manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+        let mgr = start();
+        let key = UniqueVolumeName::csi(d.name(), "h");
+        let dir = mgr.paths().csi_global_dir(d.name(), "h");
+        mgr.add_pod(&pod("one").with_volume("v", pv(d.name(), "h")))
+            .unwrap();
+        mgr.wait_for_pod_volumes_mounted(&uid("one"), T)
+            .await
+            .unwrap();
+        d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "busy", 100);
+        mgr.remove_pod(&uid("one"));
+        wait_until("failed unstage", || d.call_count(NODE_UNSTAGE_VOLUME) > 0).await;
+        drop(mgr);
+        let mgr = start();
+        mgr.reconstruct().await.unwrap();
+        assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
+        assert_eq!(mgr.complete_population(&none()), Ok(true));
+        wait_until("failed retry", || d.call_count(NODE_UNSTAGE_VOLUME) > 1).await;
+        if lost {
+            reboot(&mounts);
+        } else {
+            mgr.durable_dirs().inject_failure(&dir, 1);
+        }
+        std::fs::remove_file(dir.join("vol_data.json")).unwrap();
+        d.clear_faults();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), wait_volume_gone(&mgr, &key))
+                .await
+                .is_ok(),
+            "restarted teardown stranded after journal loss"
+        );
+        assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), if lost { 2 } else { 3 });
+        assert!(!dir.exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r14_13_first_completion_rechecks_full_identity() {
+    for lifecycle in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("id.csi", false, &mounts);
+        let mgr = manager(tmp.path(), in_process(&[&d]), &mounts);
+        let target = mgr.paths().csi_publish_target(&uid("p"), "pv-h");
+        let dir = target.parent().unwrap().to_owned();
+        let (mirror, at) = (mounts.0.clone(), dir.clone());
+        let saved = Arc::new(std::sync::Mutex::new(None));
+        let hold = saved.clone();
+        d.set_mount_hook(move |ev| {
+            mirror.apply(ev);
+            if matches!(ev, MountEvent::Published { .. }) && hold.lock().unwrap().is_none() {
+                let mut j = VolData::load(&at).unwrap().unwrap();
+                let original = j.clone();
+                if lifecycle {
+                    j.volume_lifecycle_mode = "Ephemeral".into();
+                } else {
+                    j.spec_vol_id = "wrong".into();
+                }
+                j.store(&at).unwrap();
+                *hold.lock().unwrap() = Some((original, j));
+            }
+        });
+        mgr.add_pod(&pod("p").with_volume("v", pv(d.name(), "h")))
+            .unwrap();
+        wait_until("record changed", || saved.lock().unwrap().is_some()).await;
+        assert!(
+            mgr.wait_for_pod_volumes_mounted(&uid("p"), Duration::from_millis(300))
+                .await
+                .is_err(),
+            "contradictory first journal completed"
+        );
+        assert!(mgr.pin_published(&uid("p"), "v").is_err());
+        let (original, changed) = saved.lock().unwrap().clone().unwrap();
+        assert_eq!(VolData::load(&dir).unwrap(), Some(changed));
+        original.store(&dir).unwrap();
+        mgr.wait_for_pod_volumes_mounted(&uid("p"), T)
+            .await
+            .unwrap();
+        mgr.pin_published(&uid("p"), "v").unwrap();
+        mgr.remove_pod(&uid("p"));
+        assert!(mgr.wait_for_pod_volumes_torn_down(&uid("p"), T).await);
+    }
+}

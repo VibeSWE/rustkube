@@ -237,7 +237,7 @@ impl VolData {
 
     /// Writes + `fsync`s `vol_data.json.tmp` and renames it over the
     /// journal; the directory `fsync` is the caller's.
-    fn write_renamed(&self, dir: &Path) -> Result<()> {
+    pub(crate) fn write_renamed(&self, dir: &Path) -> Result<()> {
         let stamped = Self {
             format: RECORD_FORMAT,
             ..self.clone()

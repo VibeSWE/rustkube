@@ -306,6 +306,13 @@ impl fmt::Debug for CsiVolumeSpec {
     }
 }
 
+pub(crate) fn inline_handle(pod: &PodUid, name: &str) -> String {
+    format!(
+        "csi-{}",
+        crate::paths::sha256_hex(format!("{}{name}", pod.as_str()).as_bytes())
+    )
+}
+
 impl CsiVolumeSpec {
     /// A spec from a bound PV's `spec.csi` (`access_mode` from the PV/PVC).
     #[must_use]
@@ -338,10 +345,7 @@ impl CsiVolumeSpec {
             BTreeMap::from([("csi.storage.k8s.io/ephemeral".to_owned(), "true".to_owned())]);
         Self {
             driver: src.driver.clone(),
-            volume_handle: format!(
-                "csi-{}",
-                crate::paths::sha256_hex(format!("{}{volume_name}", pod.as_str()).as_bytes())
-            ),
+            volume_handle: inline_handle(pod, volume_name),
             pv_name: None,
             read_only: src.read_only.unwrap_or(false),
             fs_type: src.fs_type.clone().unwrap_or_default(),

@@ -208,7 +208,8 @@ fn conflicting_pod_record(j: &VolData, pod: &PodUid, name: &str, ephemeral: bool
         || (!ephemeral
             && !j.volume_lifecycle_mode.is_empty()
             && j.volume_lifecycle_mode != "Persistent")
-        || (ephemeral && !j.pv_name.is_empty())
+        || (ephemeral
+            && (!j.pv_name.is_empty() || j.volume_handle != crate::types::inline_handle(pod, name)))
         || j.driver_name.is_empty()
         || j.volume_handle.is_empty()
 }
@@ -339,9 +340,19 @@ impl Ctx<'_> {
                 let proven = j.mount_required() || mounted;
                 let pv = j.pv_name.clone();
                 let mut global = global_state(j.state, mounted);
+                if j.state == JournalState::Pending
+                    && j.mount_required()
+                    && j.stage_generation.is_none()
+                {
+                    global = GlobalMountState::Staging;
+                }
                 let mut root = None;
                 let mut foreign_root = None;
-                if global == GlobalMountState::Staged {
+                if global == GlobalMountState::Staged
+                    || (global == GlobalMountState::Unstaging
+                        && mounted
+                        && j.stage_generation.is_some())
+                {
                     root = capture_root(&staging, &mut self.report);
                     // rc17 audit2 r8 S3: another root than the recorded
                     // generation is a lost stage (staged again first, never
@@ -356,7 +367,9 @@ impl Ctx<'_> {
                     };
                     if moved {
                         foreign_root = root.take().map(|r| r.generation());
-                        global = GlobalMountState::Staging;
+                        if global == GlobalMountState::Staged {
+                            global = GlobalMountState::Staging;
+                        }
                     }
                 }
                 if global == GlobalMountState::Staged {
@@ -380,7 +393,7 @@ impl Ctx<'_> {
                 v.mount_proven = proven;
                 v.stage_pv = pv;
                 v.foreign_root = foreign_root;
-                if global == GlobalMountState::Staged {
+                if global == GlobalMountState::Staged || root.is_some() {
                     // A `Staged` stage is a live mount point of its recorded
                     // generation: trusted, and its root recorded for every
                     // later observation.
@@ -565,7 +578,13 @@ impl Ctx<'_> {
                     VolumePlugin::Csi,
                     Some(CsiIdentity {
                         driver: j.driver_name.clone(),
-                        volume_handle: j.volume_handle.clone(),
+                        // The path determines an inline identity even when
+                        // a deleted pod cannot run setup to repair it.
+                        volume_handle: if ephemeral {
+                            crate::types::inline_handle(pod, name)
+                        } else {
+                            j.volume_handle.clone()
+                        },
                         ephemeral,
                     }),
                 );
@@ -611,7 +630,7 @@ impl Ctx<'_> {
                         recovered,
                         remount: false,
                         root,
-                        lost: false,
+                        lost: !conflict && !mounted && j.state == JournalState::Complete,
                         refreshing: false,
                         undispatched: false,
                         completed_once: j.completed_once(),
