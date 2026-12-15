@@ -195,7 +195,7 @@ fn run_sh(other: &[&str], args: &str, stub: &str, setup: &dyn Fn(&Path)) -> ShRu
 }
 
 /// [`run_sh`] with the refusing [`STUB`]: asserts nothing changed and that
-/// it refused at the stub's `--check`.
+/// it refused at the staged command.
 fn refused(id: &str, case: &str, other: &[&str], args: &str, setup: &dyn Fn(&Path)) {
     let r = run_sh(other, args, STUB, setup);
     let (stderr, calls) = (&r.stderr, &r.calls);
@@ -207,9 +207,9 @@ fn refused(id: &str, case: &str, other: &[&str], args: &str, setup: &dyn Fn(&Pat
     assert!(!r.success && !r.blocked, "{case}: {stderr}");
     let checked = calls
         .lines()
-        .any(|l| l.starts_with("stub install-service") && l.contains(" --check"));
+        .any(|l| l.starts_with("stub install-service") && l.ends_with(" --install-staged"));
     assert!(
-        checked && stderr.contains("refused before any change"),
+        checked && stderr.contains("stub refusal"),
         "{case}: not refused by the stub's preflight:\n{calls}\n{stderr}"
     );
 }
@@ -284,7 +284,7 @@ fn docs_and_install_sh_state_the_dual_role_rules() {
         "R6-7 DEFECT: README.md still promises scoped removal on a dual-role host"
     );
     let notice = INSTALL_SH.find("$OTHER restarts too");
-    let call = INSTALL_SH.find("  \"$BIN\" \"$@\"\n");
+    let call = INSTALL_SH.find("  \"$STAGED\" \"$@\" --install-staged\n");
     assert!(
         matches!((notice, call), (Some(n), Some(c)) if n < c),
         "R6-7 DEFECT: install.sh does not announce the peer restart before install-service"
@@ -341,8 +341,8 @@ fn install_sh_refuses_a_special_config_before_any_change() {
 }
 
 /// F-324 R9-7: install.sh never opens the server configuration: it passes
-/// its path (and `--enable-agent-join`) to the staged binary's `--check`
-/// and to the install run, which read, edit, check and write it. A
+/// its path (and `--enable-agent-join`) to one staged install command
+/// which reads, edits, checks and writes it. A
 /// configuration this shell cannot read (mode 0000, unprivileged test)
 /// installs, unchanged by the shell.
 #[test]
@@ -353,18 +353,19 @@ fn r9_7_install_sh_never_reads_or_writes_the_config() {
     };
     let args = "--binary @/src/rustkube --bin-dir @/bin --no-start --enable-agent-join";
     let r = run_sh(&[], args, STUB_OK, &unreadable);
-    let passed = |check: bool| {
-        r.calls.lines().any(|l| {
-            l.starts_with("stub install-service")
-                && l.contains("/etc/rustkube/config.yaml --enable-agent-join")
-                && l.ends_with(" --check") == check
-        })
-    };
+    let mut installs = r
+        .calls
+        .lines()
+        .filter(|l| l.starts_with("stub install-service"));
+    let passed = installs.next().is_some_and(|l| {
+        l.contains("/etc/rustkube/config.yaml --enable-agent-join")
+            && l.ends_with(" --install-staged")
+    }) && installs.next().is_none();
     let config_changed = r.changed.iter().any(|p| p.ends_with("config.yaml"));
     assert!(
-        r.success && !r.blocked && passed(true) && passed(false) && !config_changed,
+        r.success && !r.blocked && passed && !config_changed,
         "R9-7 DEFECT: install.sh read or edited the configuration itself instead of passing \
-         --config to the staged check and the install (success: {}, config changed: \
+         --config to the staged install (success: {}, config changed: \
          {config_changed})\n{}\n{}",
         r.success,
         r.stderr,
@@ -378,4 +379,43 @@ fn r9_7_install_sh_never_reads_or_writes_the_config() {
     ] {
         assert!(!INSTALL_SH.contains(gone), "install.sh still has {gone}");
     }
+}
+
+/// Model a successful old --check followed by a busy host lock. A single
+/// staged command sees the busy lock before it can place anything.
+#[test]
+fn r10_3_a_contended_install_leaves_binary_and_wrapper_intact() {
+    let stub = r#"#!/bin/sh
+case $1 in
+  --version) echo 'rustkube 0.0.2'; exit 0 ;;
+  install-service)
+    case " $* " in *" --check "*) echo "preflight passed" >&2; exit 0 ;; esac
+    echo "host lock held" >&2
+    exit 4 ;;
+esac
+exit 99
+"#;
+    let r = run_sh(
+        &[],
+        "--binary @/src/rustkube --bin-dir @/bin --no-start",
+        stub,
+        &|root| {
+            write_exec(&root.join("bin/rustkube"), STUB_OK, 0o755);
+            write_exec(
+                &root.join("bin/rustkube-uninstall.sh"),
+                "#!/bin/sh\nexit 1\n",
+                0o755,
+            );
+        },
+    );
+    assert!(
+        !r.success && !r.blocked && r.stderr.contains("host lock held"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.changed.is_empty(),
+        "R10-3 DEFECT: destinations changed before lock refusal: {:?}",
+        r.changed
+    );
 }
