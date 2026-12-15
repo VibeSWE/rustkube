@@ -648,6 +648,49 @@ impl core::fmt::Debug for PendingPodCert {
     }
 }
 
+/// Tracks whether CSI entries in [`VolumeSources`] have actually been
+/// published by `VolumeManager::setup` (`PR52-A2-04-R2-01`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum CsiMaterialization {
+    /// Direct caller without a pod worker: resolved entries in `prev`
+    /// are treated as established.
+    #[default]
+    AssumeEstablished,
+    /// Fetched by a pod worker before initial volume setup succeeded:
+    /// no CSI entry is established yet (never reuse cached plans for
+    /// first publication; initial setup remains fail-closed).
+    Unmounted,
+    /// Pod volumes have been materialized at least once; only volume
+    /// names in this set are established CSI mounts. Newly referenced
+    /// volumes not in this set are never first-published from cache
+    /// and their pending/error states are isolated during refresh.
+    Mounted(BTreeSet<String>),
+}
+
+impl CsiMaterialization {
+    fn is_established(&self, vol_name: &str) -> bool {
+        match self {
+            Self::AssumeEstablished => true,
+            Self::Unmounted => false,
+            Self::Mounted(mounted) => mounted.contains(vol_name),
+        }
+    }
+
+    fn is_claim_established(&self, pod: &v1::Pod, claim: &str) -> bool {
+        match self {
+            Self::AssumeEstablished => true,
+            Self::Unmounted => false,
+            Self::Mounted(mounted) => pod.spec.volumes.iter().any(|v| {
+                mounted.contains(&v.name) && volume_claim(pod, v).is_some_and(|(c, _)| c == claim)
+            }),
+        }
+    }
+
+    const fn isolate_new_csi(&self) -> bool {
+        matches!(self, Self::Mounted(_))
+    }
+}
+
 /// API objects referenced by a pod's volumes and container environment.
 #[derive(Clone, Default)]
 pub struct VolumeSources {
@@ -671,6 +714,9 @@ pub struct VolumeSources {
     /// (e.g. projected SA tokens) while the previously established CSI mount
     /// remains pinned (PR52-A2-04).
     pub csi_refresh_errors: Vec<String>,
+    /// Which CSI volumes in this snapshot have actually been published by
+    /// `VolumeManager::setup` (`PR52-A2-04-R2-01`).
+    pub csi_materialization: CsiMaterialization,
     /// `ClusterTrustBundle` PEMs fetched by explicit `name` (`None` = not found).
     pub cluster_trust_bundles_by_name: BTreeMap<String, Option<String>>,
     /// Cluster-wide `ClusterTrustBundle` list (fetched when any source selects
@@ -695,6 +741,7 @@ impl core::fmt::Debug for VolumeSources {
             .field("inline_csi", &self.inline_csi)
             .field("csi_republish_generation", &self.csi_republish_generation)
             .field("csi_refresh_errors", &self.csi_refresh_errors)
+            .field("csi_materialization", &self.csi_materialization)
             .field(
                 "cluster_trust_bundles_by_name_len",
                 &self.cluster_trust_bundles_by_name.len(),
@@ -1137,12 +1184,14 @@ async fn resolve_inline_csi<C: RkClient>(
 /// `owner` is the pod when the claim backs a generic ephemeral volume: such
 /// a claim must be controlled by that pod (upstream `VolumeIsForPod`), so a
 /// foreign PVC that merely has the derived name is never mounted.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_claim<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     fetch: &CsiFetchCtx<'_>,
     claim: &str,
     owner: Option<&v1::Pod>,
+    expected_identity: Option<&CsiVolume>,
     driver_cache: &mut BTreeMap<String, Option<rk_api_storage::CSIDriver>>,
     out: &mut VolumeSources,
 ) -> Result<ClaimSource> {
@@ -1199,9 +1248,45 @@ async fn resolve_claim<C: RkClient>(
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
     let mut csi = match claim_source(&pv_name, &pv) {
         ClaimSource::Csi(c) => *c,
-        other => return Ok(other),
+        other => {
+            if let Some(prev) = expected_identity {
+                return Ok(ClaimSource::Pending(format!(
+                    "persistentvolumeclaim {ns}/{claim} changed source kind after mount \
+                     (expected CSI {}/{}); retaining existing publication",
+                    prev.driver, prev.volume_handle
+                )));
+            }
+            return Ok(other);
+        }
     };
     csi.pvc_uid.clone_from(&pvc.metadata.uid);
+    // PR52-A2-05-R2-01: validate established PVC/PV/driver/handle identity
+    // BEFORE issuing replacement credentials or altering the desired CSI plan.
+    if let Some(prev) = expected_identity {
+        if csi.pvc_uid != prev.pvc_uid
+            || csi.pv_uid != prev.pv_uid
+            || csi.pv_name != prev.pv_name
+            || csi.driver != prev.driver
+            || csi.volume_handle != prev.volume_handle
+        {
+            return Ok(ClaimSource::Pending(format!(
+                "persistentvolumeclaim {ns}/{claim} identity changed \
+                 (was pvc_uid={:?} pv={:?} pv_uid={:?} driver={:?} handle={:?}, \
+                  now pvc_uid={:?} pv={:?} pv_uid={:?} driver={:?} handle={:?}); \
+                 retaining existing publication",
+                prev.pvc_uid,
+                prev.pv_name,
+                prev.pv_uid,
+                prev.driver,
+                prev.volume_handle,
+                csi.pvc_uid,
+                csi.pv_name,
+                csi.pv_uid,
+                csi.driver,
+                csi.volume_handle,
+            )));
+        }
+    }
     if !is_csi_pv {
         // Adopted Rancher `local-path` `hostPath` / `local` PVs are
         // non-attachable volume plugins (upstream `pkg/volume/hostpath`,
@@ -1705,6 +1790,7 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
     let mut out = VolumeSources::default();
     if let Some(p) = prev {
         out.images.clone_from(&p.images);
+        out.csi_materialization.clone_from(&p.csi_materialization);
         out.csi_republish_generation = if refresh_tokens {
             p.csi_republish_generation.saturating_add(1)
         } else {
@@ -1779,11 +1865,15 @@ async fn fetch_csi_volumes<C: RkClient>(
 ) -> Result<()> {
     let pod = fetch_ctx.pod;
     let prev = fetch_ctx.prev;
+    let isolate_new = prev.is_some_and(|p| p.csi_materialization.isolate_new_csi());
     let mut driver_cache: BTreeMap<String, Option<rk_api_storage::CSIDriver>> = BTreeMap::new();
     let used_vols = referenced_volume_names(pod);
     for (claim, ephemeral) in claim_names(pod, &used_vols) {
         let owner = ephemeral.then_some(pod);
-        if let Some(ClaimSource::Csi(prev_csi)) = prev.and_then(|p| p.claims.get(&claim)) {
+        if let Some(ClaimSource::Csi(prev_csi)) = prev
+            .filter(|p| p.csi_materialization.is_claim_established(pod, &claim))
+            .and_then(|p| p.claims.get(&claim))
+        {
             let refreshed = refresh_csi_claim(
                 client,
                 ctx,
@@ -1798,16 +1888,37 @@ async fn fetch_csi_volumes<C: RkClient>(
             out.claims.insert(claim, refreshed);
             continue;
         }
-        let resolved = resolve_claim(
+        let resolved = match resolve_claim(
             client,
             ctx,
             fetch_ctx,
             &claim,
             owner,
+            None,
             &mut driver_cache,
             out,
         )
-        .await?;
+        .await
+        {
+            Ok(ClaimSource::Pending(why)) if isolate_new => {
+                out.csi_refresh_errors
+                    .push(format!("persistentvolumeclaim {claim}: {why}"));
+                ClaimSource::Pending(why)
+            }
+            Ok(ClaimSource::Unsupported(why)) if isolate_new => {
+                out.csi_refresh_errors
+                    .push(format!("persistentvolumeclaim {claim}: {why}"));
+                ClaimSource::Unsupported(why)
+            }
+            Ok(r) => r,
+            Err(e) if isolate_new => {
+                let why = e.to_string();
+                out.csi_refresh_errors
+                    .push(format!("persistentvolumeclaim {claim}: {why}"));
+                ClaimSource::Pending(why)
+            }
+            Err(e) => return Err(e),
+        };
         out.claims.insert(claim, resolved);
     }
     for vol in &pod.spec.volumes {
@@ -1815,8 +1926,9 @@ async fn fetch_csi_volumes<C: RkClient>(
             if !used_vols.contains(vol.name.as_str()) {
                 continue;
             }
-            if let Some(InlineCsiSource::Ready(prev_csi)) =
-                prev.and_then(|p| p.inline_csi.get(&vol.name))
+            if let Some(InlineCsiSource::Ready(prev_csi)) = prev
+                .filter(|p| p.csi_materialization.is_established(&vol.name))
+                .and_then(|p| p.inline_csi.get(&vol.name))
             {
                 let refreshed = refresh_inline_csi(
                     client,
@@ -1832,7 +1944,7 @@ async fn fetch_csi_volumes<C: RkClient>(
                 out.inline_csi.insert(vol.name.clone(), refreshed);
                 continue;
             }
-            let resolved = resolve_inline_csi(
+            let resolved = match resolve_inline_csi(
                 client,
                 ctx,
                 fetch_ctx,
@@ -1841,7 +1953,22 @@ async fn fetch_csi_volumes<C: RkClient>(
                 &mut driver_cache,
                 out,
             )
-            .await?;
+            .await
+            {
+                Ok(InlineCsiSource::Pending(why)) if isolate_new => {
+                    out.csi_refresh_errors
+                        .push(format!("volume {:?}: {why}", vol.name));
+                    InlineCsiSource::Pending(why)
+                }
+                Ok(r) => r,
+                Err(e) if isolate_new => {
+                    let why = e.to_string();
+                    out.csi_refresh_errors
+                        .push(format!("volume {:?}: {why}", vol.name));
+                    InlineCsiSource::Pending(why)
+                }
+                Err(e) => return Err(e),
+            };
             out.inline_csi.insert(vol.name.clone(), resolved);
         }
     }
@@ -1849,8 +1976,10 @@ async fn fetch_csi_volumes<C: RkClient>(
 }
 
 /// Refreshes an already-established CSI claim, consulting live `CSIDriver`
-/// policy (`PR52-A2-05`) and isolating transient lookup / secret / token errors
-/// so unrelated projected tokens keep rotating (`PR52-A2-04`).
+/// policy (`PR52-A2-05`), verifying PVC/PV/driver/handle identity before
+/// credential issuance (`PR52-A2-05-R2-01`), and isolating transient lookup /
+/// secret / token errors so unrelated projected tokens keep rotating
+/// (`PR52-A2-04`).
 #[allow(clippy::too_many_arguments)]
 async fn refresh_csi_claim<C: RkClient>(
     client: &C,
@@ -1873,14 +2002,31 @@ async fn refresh_csi_claim<C: RkClient>(
     if !prev_csi.requires_republish && !live_republish {
         return ClaimSource::Csi(Box::new(prev_csi.clone()));
     }
-    match resolve_claim(client, ctx, fetch_ctx, claim, owner, driver_cache, out).await {
+    match resolve_claim(
+        client,
+        ctx,
+        fetch_ctx,
+        claim,
+        owner,
+        Some(prev_csi),
+        driver_cache,
+        out,
+    )
+    .await
+    {
         Ok(ClaimSource::Csi(updated)) => ClaimSource::Csi(updated),
         Ok(ClaimSource::Pending(why) | ClaimSource::Unsupported(why)) => {
             out.csi_refresh_errors
                 .push(format!("persistentvolumeclaim {claim}: {why}"));
             ClaimSource::Csi(Box::new(prev_csi.clone()))
         }
-        Ok(other) => other,
+        Ok(ClaimSource::HostPath { .. }) => {
+            out.csi_refresh_errors.push(format!(
+                "persistentvolumeclaim {claim}: source changed from CSI to hostPath; \
+                 retaining existing publication"
+            ));
+            ClaimSource::Csi(Box::new(prev_csi.clone()))
+        }
         Err(e) => {
             out.csi_refresh_errors
                 .push(format!("persistentvolumeclaim {claim}: {e}"));
@@ -2616,13 +2762,40 @@ fn plan_projected(
 /// # Errors
 /// [`ErrorKind::Volume`] for missing non-optional sources / bad items, and
 /// [`ErrorKind::Unsupported`] for volume types outside Phase 1.
-#[allow(clippy::too_many_lines)]
 pub fn plan_volumes(
     pod: &v1::Pod,
     sources: &VolumeSources,
     facts: &PodRuntimeFacts,
 ) -> Result<Vec<VolumePlan>> {
+    plan_volumes_inner(pod, sources, facts, false).map(|(plans, _)| plans)
+}
+
+/// Plans volumes during a running pod's periodic / token refresh
+/// (`PR52-A2-04-R2-01`): unresolved newly-referenced CSI claims or inline CSI
+/// volumes (e.g. from an appended `ephemeralContainer`) are held out of the
+/// returned plan and reported in the secondary error vector so independent
+/// projected / ConfigMap / Secret volumes keep refreshing and no stale
+/// unpublished CSI plan is ever first-published.
+///
+/// # Errors
+/// Fails closed on any non-CSI volume error.
+pub fn plan_volumes_for_refresh(
+    pod: &v1::Pod,
+    sources: &VolumeSources,
+    facts: &PodRuntimeFacts,
+) -> Result<(Vec<VolumePlan>, Vec<String>)> {
+    plan_volumes_inner(pod, sources, facts, true)
+}
+
+#[allow(clippy::too_many_lines)]
+fn plan_volumes_inner(
+    pod: &v1::Pod,
+    sources: &VolumeSources,
+    facts: &PodRuntimeFacts,
+    isolate_pending_csi: bool,
+) -> Result<(Vec<VolumePlan>, Vec<String>)> {
     let mut plans = Vec::with_capacity(pod.spec.volumes.len());
+    let mut csi_errors = Vec::new();
     let used_vols = referenced_volume_names(pod);
     let fsu = fs_user(pod);
     let fsg = fs_group(pod);
@@ -2719,21 +2892,31 @@ pub fn plan_volumes(
                     read_only,
                 },
                 Some(ClaimSource::Unsupported(why)) => {
+                    if isolate_pending_csi {
+                        csi_errors.push(format!("volume {name:?}: {why}"));
+                        continue;
+                    }
                     return Err(err(
                         ErrorKind::Unsupported,
                         format!("volume {name:?}: {why}"),
                     ));
                 }
                 Some(ClaimSource::Pending(why)) => {
+                    if isolate_pending_csi {
+                        csi_errors.push(format!("volume {name:?}: {why}"));
+                        continue;
+                    }
                     return Err(err(ErrorKind::Volume, format!("volume {name:?}: {why}")));
                 }
                 None => {
-                    return Err(err(
-                        ErrorKind::Volume,
-                        format!(
-                            "volume {name:?}: persistentvolumeclaim {claim_name} not resolved yet"
-                        ),
-                    ));
+                    let msg = format!(
+                        "volume {name:?}: persistentvolumeclaim {claim_name} not resolved yet"
+                    );
+                    if isolate_pending_csi {
+                        csi_errors.push(msg);
+                        continue;
+                    }
+                    return Err(err(ErrorKind::Volume, msg));
                 }
             }
         } else if src.csi.is_some() {
@@ -2743,13 +2926,19 @@ pub fn plan_volumes(
             match sources.inline_csi.get(name) {
                 Some(InlineCsiSource::Ready(v)) => VolumeKind::Csi(v.clone()),
                 Some(InlineCsiSource::Pending(why)) => {
+                    if isolate_pending_csi {
+                        csi_errors.push(format!("volume {name:?}: {why}"));
+                        continue;
+                    }
                     return Err(err(ErrorKind::Volume, format!("volume {name:?}: {why}")));
                 }
                 None => {
-                    return Err(err(
-                        ErrorKind::Volume,
-                        format!("volume {name:?}: inline CSI volume not resolved yet"),
-                    ));
+                    let msg = format!("volume {name:?}: inline CSI volume not resolved yet");
+                    if isolate_pending_csi {
+                        csi_errors.push(msg);
+                        continue;
+                    }
+                    return Err(err(ErrorKind::Volume, msg));
                 }
             }
         } else if let Some(iv) = &src.image {
@@ -2779,7 +2968,7 @@ pub fn plan_volumes(
             kind,
         });
     }
-    Ok(plans)
+    Ok((plans, csi_errors))
 }
 
 /// Validates a `subPath` (relative, no `..`, no NUL).
