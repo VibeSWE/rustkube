@@ -2318,6 +2318,20 @@ enum AgentKubelet {
     Rt(Kubelet<AgentRtEnv>),
 }
 
+/// Pre-creates the standard kubelet subdirectories (`pods`, `plugins`,
+/// `plugins_registry`) beneath `root_dir`, matching upstream kubelet
+/// `setupDataDirs` (`pkg/kubelet/kubelet.go`).
+///
+/// Idempotent: existing directories, mounts, and files are untouched.
+fn ensure_kubelet_dirs(root_dir: &Path) -> Result<(), AgentError> {
+    for sub in ["pods", "plugins", "plugins_registry"] {
+        let dir = root_dir.join(sub);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| agent_err(format!("create kubelet directory {}: {e}", dir.display())))?;
+    }
+    Ok(())
+}
+
 /// Opens the agent's durable kubelet checkpoint directory and constructs the
 /// `rustkube-rt` runtime adapter with `Request::Version` capability negotiation.
 fn init_agent_rt(
@@ -2331,6 +2345,7 @@ fn init_agent_rt(
     ),
     AgentError,
 > {
+    ensure_kubelet_dirs(kubelet_root)?;
     let checkpoints =
         rk_kubelet::checkpoint::CheckpointDir::open(&kubelet_root.join("checkpoints"))
             .map_err(|e| agent_err(format!("open kubelet checkpoint directory: {e}")))?;
@@ -6152,6 +6167,66 @@ mod tests {
         // Before `rustkube-rt` reports `--isolation full` via `Version`,
         // resource_update stays fail-closed (`false`).
         assert!(!rt.supports_resource_update());
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_rt_precreates_kubelet_csi_dirs_idempotently() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p =
+                std::env::temp_dir().join(format!("rk-agent-rt-kdirs-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        let sock = root.join("missing-rt.sock");
+        let mut cfg = AgentConfig::new(
+            BootstrapSource::Kubeconfig(root.join("boot.yaml")),
+            "worker-1",
+        );
+        cfg.data_dir = root.clone();
+        let kubelet_root = root.join("kubelet");
+
+        // Fresh boot: standard kubelet CSI hostPath mount roots must exist.
+        let (_cp, _rt) = init_agent_rt(&cfg, &kubelet_root, &sock).unwrap();
+        for sub in ["pods", "plugins", "plugins_registry"] {
+            assert!(
+                kubelet_root.join(sub).is_dir(),
+                "init_agent_rt must pre-create kubelet/{sub} for CSI hostPath type: Directory mounts"
+            );
+        }
+
+        // Restart over existing data: volume/plugin contents remain untouched.
+        let sentinels = [
+            (
+                kubelet_root.join("pods/existing-pod/volumes/marker"),
+                b"pod-vol-data".as_slice(),
+            ),
+            (
+                kubelet_root.join("plugins/existing-driver/marker"),
+                b"plugin-data".as_slice(),
+            ),
+            (
+                kubelet_root.join("plugins_registry/marker"),
+                b"registry-data".as_slice(),
+            ),
+        ];
+        for (path, bytes) in &sentinels {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let (_cp2, _rt2) = init_agent_rt(&cfg, &kubelet_root, &sock).unwrap();
+        for (path, bytes) in &sentinels {
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                *bytes,
+                "restart must not alter existing file {}",
+                path.display()
+            );
+        }
         drop(std::fs::remove_dir_all(&root));
     }
 
