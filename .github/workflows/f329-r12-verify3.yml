@@ -1,0 +1,108 @@
+# DO NOT LAND: F-329 r12 S15 branch-only verify. S15 (test-only fork gate):
+# fmt + clippy -D warnings, xtask ci-fast, the whole rustkube suite, MSRV 1.85.0,
+# and the lock-race measurement: the export/import suites looped 10x on S14
+# (no gate) and on S15 (gate), counting "parent directory is locked" refusals.
+name: F-329 r12 S15 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-import-crd-v1beta1-r12-verify3
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  clippy:
+    name: clippy S15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout c81ee7a85e76ed3c5a079949911b44437c9149af && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked -p rustkube -p rk-crd --no-deps --all-targets -- -D warnings
+
+  tests:
+    name: tests S15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout c81ee7a85e76ed3c5a079949911b44437c9149af && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2 && sudo swapon /swapfile2 && free -g
+      - name: xtask ci-fast
+        run: cargo --locked xtask ci-fast
+      - name: whole rustkube suite
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p rustkube --test suite
+
+  lock-race:
+    name: lock-race loop ${{ matrix.label }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: S14-no-gate
+            sha: c323689157a39f4ffca4a5cbc9ac5593299208b4
+          - label: S15-gate
+            sha: c81ee7a85e76ed3c5a079949911b44437c9149af
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout ${{ matrix.sha }} && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2 && sudo swapon /swapfile2 && free -g
+      - name: build
+        run: cargo test --locked -p rustkube --test suite --no-run
+      - name: loop 10x
+        run: |
+          fails=0; busy=0
+          for i in $(seq 1 10); do
+            if cargo test --locked -p rustkube --test suite -- export_snapshot import_snapshot > "$RUNNER_TEMP/run-$i.txt" 2>&1; then r=PASS; else r=FAIL; fails=$((fails+1)); fi
+            b=$(grep -c 'parent directory is locked' "$RUNNER_TEMP/run-$i.txt" || true)
+            [ "$b" -gt 0 ] && busy=$((busy+1))
+            echo "LOCKRACE ${{ matrix.label }} run $i: $r busy-lines=$b $(grep -E '^test result' "$RUNNER_TEMP/run-$i.txt" | tail -1)"
+            grep -E '\.\.\. FAILED' "$RUNNER_TEMP/run-$i.txt" || true
+          done
+          echo "LOCKRACE ${{ matrix.label }} SUMMARY: failing runs $fails/10, runs with a busy refusal $busy/10"
+
+  msrv:
+    name: MSRV 1.85.0 S15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout c81ee7a85e76ed3c5a079949911b44437c9149af
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: check rustkube on MSRV
+        run: cargo check --locked -p rustkube -p rk-crd --all-targets
