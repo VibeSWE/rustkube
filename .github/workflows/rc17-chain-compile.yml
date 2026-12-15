@@ -1,0 +1,57 @@
+# DO-NOT-LAND: every rebased F-329 r12r commit under fidelity r12 / RBAC, built alone on
+# wave5 tip 9f336568d: `cargo build --bin rustkube` plus every test target checked.
+name: rc17-chain-compile
+on:
+  push:
+    branches: [t3/rc17-fidelity-verify-*]
+permissions:
+  contents: read
+env:
+  F329_A: 9c61791c708cbb563080b41438e11900b66e8f38 97337b6941ab9d14205c76137ba217264f4f5944 fce55870b18e390903e2b094374f3ef5dbcd22a6 ecd7117e0671e252485d332577ee31dcb91b0009 a1c0db135e2b5394f113e3b07a4c08a9f9f40b19 ab2fa5af81212ecf5af9f45e69153c4b184eb944 30c58ba0ce92a939ff9d5f8c07700e60b8075e99 eaccf942291615df8604c3faca4cc764d6291e1e
+  F329_B: 5670c165b69ab096947afaba168f1fa7cef57b97 0d0684ed685f8bf24f8d425a094e00789797043d 70af38755911dbd427644ef7bd76f4004957f029 491366b603c5e78c0205cafc014a4387bc8bcf95 d7f7cc57f279db85ed2ffc9c96e711d4316ef6dd ff00608f0839afb552a5ee28c9f33bdfdd80e2d4 4c8b0567b4f364a82d5b4217e84da19651a53443
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [F329_A, F329_B]
+    name: compile ${{ matrix.group }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Build and check every commit
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          list="${!GROUP}"
+          rc=0
+          for c in $list; do
+            git checkout -q "$c"
+            echo "::group::$(git log --oneline -1)"
+            ok=1
+            cargo build --locked -p rustkube --bin rustkube -j 4 || ok=0
+            cargo check --locked -p rustkube -p rustkube-server-single --all-targets -j 4 || ok=0
+            echo "::endgroup::"
+            echo "COMMIT $c ok=$ok" | tee -a "$RUNNER_TEMP/compile.txt"
+            [ "$ok" = 1 ] || rc=1
+          done
+          cat "$RUNNER_TEMP/compile.txt" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+        env:
+          GROUP: ${{ matrix.group }}
