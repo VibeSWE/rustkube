@@ -6891,6 +6891,149 @@ mod tests {
         assert!(USAGE.contains("--adopt-k3s-local-path") && USAGE.contains("--no-local-csi"));
     }
 
+    /// F-321 A2-1 x RC16FA-09-B (the r10e restack's merge of the two in
+    /// [`agent_volume_manager`]), on the combined code: (1) with
+    /// `--no-local-csi`, and with a built-in driver that failed to open (the
+    /// K3s root without `--adopt-k3s-local-path`) on a node with nothing
+    /// recorded, the external-driver stack still runs: the plugin watcher
+    /// handshakes a plugin registered under `plugins_registry`, as on the
+    /// upstream kubelet; (2) a built-in driver that failed to open while
+    /// `<data-dir>/csi-local/state` records a publication refuses the start
+    /// with drain and recovery steps (nothing could unpublish it); after
+    /// teardown the same start runs the external stack again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::unreachable, clippy::too_many_lines)]
+    async fn builtin_driver_off_keeps_external_drivers_but_never_abandons_publications() {
+        use rk_csi_node::csi::NODE_GET_INFO;
+        use rk_csi_node::mock::{MockCsiConfig, MockCsiDriver, MockRegistrar};
+        use rk_kubelet::volumes::VolumeManager;
+
+        const EXT: &str = "x.csi.example.com";
+        let tmp = tempfile::tempdir().expect("tmp");
+        let k3s = tmp.path().join("k3s-storage");
+        let vol = k3s.join("pvc-0a1b_default_data");
+        std::fs::create_dir_all(&vol).expect("k3s volume");
+        std::fs::write(vol.join("payload"), b"f321").expect("payload");
+        let WorkerClaim {
+            server,
+            client,
+            plan,
+            uid,
+        } = Box::pin(WorkerClaim::create(tmp.path(), &vol)).await;
+        let cfg_for = |name: &str, adopt: bool, local_csi: bool| {
+            let mut cfg = AgentConfig::new(
+                BootstrapSource::NodeKubeconfig(PathBuf::from("/nonexistent")),
+                "worker-1",
+            );
+            cfg.data_dir = tmp.path().join(name);
+            cfg.k3s_storage_root.clone_from(&k3s);
+            cfg.adopt_k3s_local_path = adopt;
+            cfg.local_csi = local_csi;
+            cfg
+        };
+        // (1) The watcher of this volume manager reaches an external plugin
+        // registered after it started (registrar `GetInfo`, then the
+        // driver's `NodeGetInfo`). The registry directory is created here so
+        // a manager without the external stack fails on the handshake, not
+        // on the socket path.
+        let external_stack_runs = |cfg: AgentConfig, key: &str, tag: &'static str| {
+            let kubelet_root = cfg.data_dir.join("kubelet");
+            let mgr = agent_volume_manager(&cfg, &kubelet_root, &client)
+                .unwrap_or_else(|e| unreachable!("{tag}: nothing recorded blocks it: {e}"));
+            let reg_dir = rustkube_server_single::csi::plugins_registry_dir(&kubelet_root);
+            let drv_dir = tmp.path().join(format!("drv-{key}"));
+            async move {
+                std::fs::create_dir_all(&reg_dir).expect("registry dir");
+                std::fs::create_dir_all(&drv_dir).expect("driver dir");
+                let endpoint = drv_dir.join("csi.sock");
+                let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
+                let _csi = driver.serve(&endpoint).expect("serve driver");
+                let registrar = MockRegistrar::csi(EXT, &endpoint);
+                let _reg = registrar
+                    .serve(&reg_dir.join(format!("{EXT}-reg.sock")))
+                    .expect("serve registrar");
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                while registrar.get_info_calls() == 0 || driver.call_count(NODE_GET_INFO) == 0 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "[F-321-A2-1] {tag}: the external-driver watcher never reached the \
+                         plugin (registrar GetInfo {}, NodeGetInfo {})",
+                        registrar.get_info_calls(),
+                        driver.call_count(NODE_GET_INFO)
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let status = registrar
+                    .wait_for_status(Duration::from_secs(20))
+                    .await
+                    .expect("registration status");
+                assert!(status.plugin_registered, "{tag}: {status:?}");
+                drop(mgr);
+            }
+        };
+        Box::pin(external_stack_runs(
+            cfg_for("nocsi", true, false),
+            "a",
+            "--no-local-csi",
+        ))
+        .await;
+        Box::pin(external_stack_runs(
+            cfg_for("failed", false, true),
+            "b",
+            "failed built-in driver",
+        ))
+        .await;
+
+        // (2) Publish an adopted volume, then start on that data dir with the
+        // built-in driver failing to open (no opt-in, K3s root present).
+        let adopt = cfg_for("pub", true, true);
+        let mgr = Arc::new(
+            agent_volume_manager(&adopt, &adopt.data_dir.join("kubelet"), &client)
+                .expect("a fresh node starts"),
+        );
+        let m = Arc::clone(&mgr);
+        let pod = uid.clone();
+        tokio::task::spawn_blocking(move || m.setup(&pod, &plan))
+            .await
+            .expect("join")
+            .expect("the adopted volume is published");
+        let failed = cfg_for("pub", false, true);
+        let blocked = agent_volume_manager(&failed, &failed.data_dir.join("kubelet"), &client)
+            .map(drop)
+            .expect_err(
+                "[RC16FA-09-B] a failed built-in driver must not abandon the recorded publication",
+            )
+            .to_string();
+        for needle in [
+            "startup blocked",
+            "the built-in CSI driver failed to open",
+            "K3s local-path storage exists",
+            "pvc-0a1b",
+            "drain",
+            "csi-clear-stale-publication",
+        ] {
+            assert!(blocked.contains(needle), "missing {needle:?}: {blocked}");
+        }
+        let m = Arc::clone(&mgr);
+        tokio::task::spawn_blocking(move || m.teardown(&uid))
+            .await
+            .expect("join")
+            .expect("teardown");
+        until("stage released after unpublish", || {
+            mgr.volumes_in_use().is_empty()
+        })
+        .await;
+        drop(mgr);
+        Box::pin(external_stack_runs(
+            failed,
+            "c",
+            "failed built-in driver after teardown",
+        ))
+        .await;
+        assert_eq!(std::fs::read(vol.join("payload")).expect("kept"), b"f321");
+        Box::pin(server.shutdown()).await.expect("server shutdown");
+    }
+
     /// RC16FA-09-A: `--no-local-csi` and `--adopt-k3s-local-path` take the
     /// server's strict booleans on both bootstrap paths (static kubeconfig
     /// and token enrolment): bare and `=true` are on, `=false` is off, and a
