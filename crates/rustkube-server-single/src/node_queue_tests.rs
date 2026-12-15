@@ -786,6 +786,14 @@ async fn d26_no_pod_binds_to_an_unproven_worker_while_others_proceed() {
         let mut core = rk_scheduler::SchedulerCore::new(&opts, Arc::clone(&clock));
         let stored = api.list::<Node>();
         let leases = api.list::<rk_api_coordination::Lease>();
+        // r12 (D33): the Lease LIST's resourceVersion seals the gate's
+        // revision filter (here: the newest listed Lease).
+        let lease_list_rv = leases
+            .iter()
+            .filter_map(|l| l.metadata.resource_version.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            .to_string();
         core.begin_renewal_gate(
             &stored
                 .iter()
@@ -795,6 +803,7 @@ async fn d26_no_pod_binds_to_an_unproven_worker_while_others_proceed() {
                 .iter()
                 .map(|l| Arc::new(rk_scheduler::LeaseObject(l.clone())))
                 .collect::<Vec<_>>(),
+            &lease_list_rv,
         );
         let w = api.get::<Node>("", "w-pod").unwrap();
         assert!(
