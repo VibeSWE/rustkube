@@ -93,7 +93,7 @@ fn r8_2_the_live_runtime_is_compared_with_the_admitted_workers_command() {
 }
 
 /// [`TestProbe`] whose read of the installed runtime unit fails.
-struct NoRtRead(TestProbe);
+struct NoRtRead(TestProbe, std::cell::Cell<u32>);
 
 impl colocation::Probe for NoRtRead {
     fn meta(&self, p: &Path) -> Option<colocation::Meta> {
@@ -104,6 +104,7 @@ impl colocation::Probe for NoRtRead {
     }
     fn read(&self, p: &Path) -> std::io::Result<String> {
         if p == Path::new(DEFAULT_UNIT_DIR).join(AGENT_RT_UNIT) {
+            self.1.set(self.1.get() + 1);
             return Err(std::io::Error::other("transient read error"));
         }
         self.0.read(p)
@@ -131,8 +132,8 @@ impl colocation::Probe for NoRtRead {
 #[test]
 fn r8_2_a_runtime_command_that_cannot_be_established_refuses() {
     let (roles, probe, _) = running_rt_dual(None);
-    let probe = NoRtRead(probe);
-    let e = match checks_with_probe(roles.clone(), &Mode::Server, &probe) {
+    let probe = NoRtRead(probe, std::cell::Cell::new(0));
+    let e = match checks_with_probe(discovered(roles.clone(), &probe), &Mode::Server, &probe) {
         Err(Stop::Refused(e)) => e,
         Err(Stop::Failed(e)) => panic!("failed, not refused: {e}"),
         Ok(plan) => panic!(
@@ -182,14 +183,7 @@ fn checks_with_probe(
         no_start: false,
         server: None,
     };
-    checks(
-        mode,
-        &units,
-        discovered(roles, probe),
-        &read,
-        probe,
-        &inputs,
-    )
+    checks(mode, &units, roles, &read, probe, &inputs)
 }
 
 /// F-324 R8-9 proof hint: a server install beside a running legacy worker
@@ -233,4 +227,20 @@ fn r8_9_rewriting_a_live_legacy_runtime_unit_reports_restart_pending() {
     );
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("runtime restart pending"), "{out}");
+}
+
+#[test]
+fn r10_6_runtime_checks_use_the_captured_fragment() {
+    let (roles, probe, _) = running_rt_dual(None);
+    let roles = discovered(roles, &probe);
+    let probe = NoRtRead(probe, std::cell::Cell::new(0));
+    let result = checks_with_probe(roles, &Mode::Server, &probe);
+    assert_eq!(
+        probe.1.get(),
+        0,
+        "R10-6 DEFECT: checked runtime fragment reopened"
+    );
+    if let Err(Stop::Refused(e) | Stop::Failed(e)) = result {
+        panic!("cached fragment refused: {e}");
+    }
 }

@@ -955,7 +955,7 @@ fn checks(
     let restart_other = check_host(mode, units, &host, inputs).map_err(Stop::Refused)?;
     let rt_expected = host.rt_want.map_err(Stop::Refused)?;
     let peers = peer_units(mode, &roles).map_err(Stop::Refused)?;
-    let rt = rt_plan(mode, units, &roles, &rt_obs, probe, &peers).map_err(Stop::Refused)?;
+    let rt = rt_plan(mode, units, &roles, &rt_obs, &peers).map_err(Stop::Refused)?;
     let files = match mode {
         Mode::Server => None,
         Mode::Agent(join) => {
@@ -1535,7 +1535,6 @@ fn rt_plan(
     units: &[(&'static str, String)],
     roles: &hostroles::Roles,
     obs: &RtObs,
-    probe: &dyn colocation::Probe,
     peers: &[(&'static str, String)],
 ) -> Result<RtUnit, String> {
     let Mode::Agent(_) = mode else {
@@ -1558,10 +1557,9 @@ fn rt_plan(
     let proposed =
         unit_rt_args(text).ok_or_else(|| format!("the rendered {AGENT_RT_UNIT} runs no `__rt`"))?;
     let old = roles
-        .unit(AGENT_RT_UNIT)
-        .and_then(|u| u.fragment.as_deref())
-        .and_then(|f| probe.read(f).ok())
-        .unwrap_or_default();
+        .fragments
+        .get(AGENT_RT_UNIT)
+        .ok_or_else(|| format!("{AGENT_RT_UNIT}: missing checked runtime fragment"))?;
     let running = colocation::rt_args_of(argv).ok_or_else(|| {
         format!(
             "{AGENT_RT_UNIT} is running but runs no `rustkube __rt`: stop the agent and its \
@@ -1573,7 +1571,7 @@ fn rt_plan(
     // Stale: its unit file differs from the new one. A rerun after an
     // earlier rewrite finds the live arguments differ (R4-4: never file
     // times).
-    let stale = unit_body(&old) != unit_body(text);
+    let stale = unit_body(old) != unit_body(text);
     Ok(rt_unit_state(
         Some(running.as_slice()),
         stale,
@@ -1596,21 +1594,16 @@ fn unit_rt_args(text: &str) -> Option<Vec<String>> {
 ///
 /// # Errors
 /// A mismatch, or a runtime unit file without `__rt` arguments.
-fn installed_rt_matches(
-    roles: &hostroles::Roles,
-    data: &Path,
-    probe: &dyn colocation::Probe,
-) -> Result<(), String> {
-    let Some(unit) = roles.unit(AGENT_RT_UNIT) else {
+fn installed_rt_matches(roles: &hostroles::Roles, data: &Path) -> Result<(), String> {
+    if roles.unit(AGENT_RT_UNIT).is_none() {
         return Ok(());
-    };
+    }
     let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
     let expected = words(&rt_args(DEFAULT_BIN, &data.display().to_string()));
-    let installed = unit
-        .fragment
-        .as_deref()
-        .and_then(|f| probe.read(f).ok())
-        .and_then(|t| unit_rt_args(&t))
+    let installed = roles
+        .fragments
+        .get(AGENT_RT_UNIT)
+        .and_then(|t| unit_rt_args(t))
         .ok_or_else(|| format!("{AGENT_RT_UNIT}: its unit file runs no `rustkube __rt`"))?;
     colocation::rt_compatible(&installed, &expected)
 }
@@ -1758,7 +1751,9 @@ fn check_host(
     peers_can_start(mode, roles, (&server, &agent), inputs.bin, host.probe)?;
     colocation::no_node_on_voter_paths(
         roles.unit(SERVER_UNIT),
-        roles.unit(AGENT_RT_UNIT),
+        roles
+            .unit(AGENT_RT_UNIT)
+            .zip(roles.fragments.get(AGENT_RT_UNIT).map(String::as_str)),
         host.probe,
     )?;
     // R8-2: the one runtime command this install admits ([`rt_want`]).
@@ -1769,7 +1764,7 @@ fn check_host(
     running_rt_is_rendered(host.rt, &want)?;
     voter_runs_worker_binary(mode, host.rt, &want, inputs.bin)?;
     if let Mode::Server = mode {
-        installed_rt_matches(roles, &agent_facts.data_dir, host.probe)?;
+        installed_rt_matches(roles, &agent_facts.data_dir)?;
     }
     if !inputs.no_start {
         return Ok(Some(other));
@@ -1877,10 +1872,9 @@ fn peers_can_start(
         Mode::Server => {
             peers.extend(exe(units.1).map(|p| (AGENT_UNIT, p)));
             let rt = roles
-                .unit(AGENT_RT_UNIT)
-                .and_then(|u| u.fragment.as_deref())
-                .and_then(|f| probe.read(f).ok())
-                .map(|t| hostroles::unit_settings(core::slice::from_ref(&t)));
+                .fragments
+                .get(AGENT_RT_UNIT)
+                .map(|t| hostroles::unit_settings(core::slice::from_ref(t)));
             if let Some(command) = rt.and_then(|s| s.exec_start) {
                 let words: Vec<&str> = command.split_whitespace().collect();
                 let launch = words.iter().skip_while(|w| **w != "--launch").nth(1);
@@ -3622,7 +3616,7 @@ mod tests {
             roles: &hostroles::Roles,
             p: &TestProbe,
         ) -> Result<RtUnit, String> {
-            observe_rt(roles, p).and_then(|o| rt_plan(m, u, roles, &o, p, &[]))
+            observe_rt(roles, p).and_then(|o| rt_plan(m, u, &discovered(roles.clone(), p), &o, &[]))
         }
         let mut probe = TestProbe::default();
         probe
@@ -3815,7 +3809,7 @@ mod tests {
             }
         };
         let host = HostView {
-            roles,
+            roles: &discovered(roles.clone(), &TestProbe::default()),
             read: &read,
             probe: &TestProbe::default(),
             rt: &observe_rt(roles, &TestProbe::default()).unwrap(),
@@ -4143,7 +4137,7 @@ mod tests {
                 Mode::Agent(_) => &agent_units,
             };
             let host = HostView {
-                roles,
+                roles: &discovered(roles.clone(), &probe),
                 read: &read,
                 probe: &probe,
                 rt: &observe_rt(roles, &probe).unwrap(),
@@ -4201,7 +4195,7 @@ mod tests {
         };
         let rt = observe_rt(roles, probe)?;
         let host = HostView {
-            roles,
+            roles: &discovered(roles.clone(), probe),
             read: &read,
             probe,
             rt: &rt,
