@@ -3261,11 +3261,12 @@ async fn publish_csi<B: VolumeBackend>(
     } else {
         None
     };
+    // Per-pod publish attributes (podInfoOnMount, tokenRequests, the
+    // inline ephemeral flag) reach `NodePublishVolume` only, never the
+    // global `NodeStageVolume`.
     let mut volume_context = spec.volume_attributes.clone();
-    if !spec.publish_attributes.is_empty() {
-        for (k, v) in &spec.publish_attributes {
-            volume_context.insert(k.clone(), v.clone());
-        }
+    for (k, v) in &spec.publish_attributes {
+        volume_context.insert(k.clone(), v.clone());
     }
     let req = NodePublishVolumeRequest {
         volume_id: spec.volume_handle.clone(),

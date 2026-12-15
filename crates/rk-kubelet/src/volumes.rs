@@ -191,21 +191,23 @@ pub struct CsiVolume {
     /// The consuming pod's `securityContext.fsGroupChangePolicy` (set by
     /// [`plan_volumes`]; empty: `Always`).
     pub fs_group_change_policy: String,
+    /// `CSIDriver.spec.requiresRepublish`: the CSI host publishes the live
+    /// volume again whenever the pod is re-processed (upstream
+    /// `RequiresRemount`), on each refresh generation, or when the publish
+    /// spec changes, with the current secrets, tokens and publish context.
+    pub requires_republish: bool,
+    /// Whether the pod's containers may be using the volume (set by the pod
+    /// worker before each setup, [`RuntimeUse`]).
+    pub runtime_use: RuntimeUse,
     /// Inline CSI ephemeral volume (`pod.spec.volumes[].csi`): pod-scoped,
     /// never attached or staged.
     pub ephemeral: bool,
     /// Resolved `nodePublishSecretRef` (and `csi.storage.k8s.io/serviceAccount.tokens`
     /// when `CSIDriver.spec.serviceAccountTokenInSecrets: true`).
     pub publish_secrets: BTreeMap<String, String>,
-    /// `CSIDriver.spec.requiresRepublish`: re-invoke `NodePublishVolume` on
-    /// periodic refresh and whenever the publish spec changes.
-    pub requires_republish: bool,
     /// Monotonic refresh generation propagated to `rk-volume-manager` when
     /// `requires_republish` is true.
     pub republish_generation: u64,
-    /// Whether the pod's containers may be using the volume (set by the pod
-    /// worker before each setup, [`RuntimeUse`]).
-    pub runtime_use: RuntimeUse,
 }
 
 impl core::fmt::Debug for CsiVolume {
@@ -1041,7 +1043,12 @@ async fn ensure_token<C: RkClient>(
     Ok(())
 }
 
-fn strip_reserved_csi_attrs(attrs: &mut BTreeMap<String, String>) {
+/// Removes the kubelet-managed keys (pod identity, the ephemeral flag,
+/// projected tokens) from PV or pod attributes, so neither can spoof them:
+/// the kubelet alone sets them, per pod, in `publish_attributes`. The CSI
+/// host applies the same filter to the PV attributes it re-reads right
+/// before each operation (rc17 audit2 PR52-A2-N1).
+pub fn strip_reserved_csi_attrs(attrs: &mut BTreeMap<String, String>) {
     attrs.remove(CSI_ATTR_POD_NAME);
     attrs.remove(CSI_ATTR_POD_NAMESPACE);
     attrs.remove(CSI_ATTR_POD_UID);
@@ -1284,7 +1291,6 @@ async fn resolve_claim<C: RkClient>(
     out: &mut VolumeSources,
 ) -> Result<ClaimSource> {
     let ns = fetch.ns;
-    let node_name = fetch.pod.spec.node_name.as_str();
     let pvc = match client
         .get_typed::<PvcObj>(
             ctx,
@@ -1341,6 +1347,7 @@ async fn resolve_claim<C: RkClient>(
         // stage / publish (upstream `checkNodeAffinity` is part of the mount
         // operation), never in planning, so drift never stalls a running pod.
         host @ ClaimSource::HostPath { .. } => {
+            let node_name = fetch.pod.spec.node_name.as_str();
             if let Some(why) = node_affinity_hold(client, ctx, &pv_name, &pv, node_name).await? {
                 return Ok(ClaimSource::Pending(why));
             }
