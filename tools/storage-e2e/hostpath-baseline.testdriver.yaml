@@ -7,7 +7,8 @@
 # capability sets identical. install-csi-hostpath.sh applies the class and appends `ClientNodeName:`
 # (the node of the single csi-hostpathplugin replica, as the driver's own CI does: its volumes live in
 # that pod's host directory). RustKube needs no ClientNodeName: its scheduler only places a pod with a
-# local-csi claim on a node whose CSINode lists the driver.
+# local-csi claim on a node whose CSINode lists the driver. Both sides exercise PVC cloning
+# on the source node, without a VolumeSnapshot controller.
 StorageClass:
   FromExistingClassName: csi-hostpath-wffc
 DriverInfo:
@@ -30,7 +31,7 @@ DriverInfo:
     block: false
     fsGroup: false
     snapshotDataSource: false
-    pvcDataSource: false
+    pvcDataSource: true
     capacity: false
     RWX: false
     volumeLimits: false
