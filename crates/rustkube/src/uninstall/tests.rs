@@ -2772,4 +2772,5 @@ fn r8_3_a_symlinked_default_config_without_a_unit_never_enters_the_plan() {
     );
 }
 
+mod r10_nc_uninstall;
 mod r9;

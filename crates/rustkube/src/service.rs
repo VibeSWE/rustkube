@@ -2624,6 +2624,7 @@ mod tests {
 
     use super::*;
 
+    mod r10_nc_service;
     mod r9;
 
     fn server_unit(detach_adopt: bool) -> String {

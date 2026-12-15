@@ -765,3 +765,5 @@ fn cgroup_parents_and_journal_dirs_are_checked() {
         assert!(e.contains(dir) && e.contains("symlink"), "{e}");
     }
 }
+
+mod r10_nc_colocation;
