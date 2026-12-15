@@ -511,6 +511,7 @@ fn converted_ctbs_json(items: &[plan::ConvertedClusterTrustBundle]) -> String {
 pub(crate) fn value_findings_json(f: &plan::ValueFindings) -> String {
     json::array(f.items.iter().map(|v| {
         Obj::new()
+            .str("kind", &v.kind)
             .str("resource", &v.resource)
             .str("namespace", &v.namespace)
             .str("name", &v.name)
@@ -540,13 +541,9 @@ pub(crate) fn write_value_findings(
     for v in &f.items {
         writeln!(
             w,
-            "  {} {}/{} {}: {}",
-            v.resource, v.namespace, v.name, v.field, v.reason
+            "  {} {} {}/{} {}: {}",
+            v.kind, v.resource, v.namespace, v.name, v.field, v.reason
         )?;
-    }
-    let listed = u64::try_from(f.items.len()).unwrap_or(u64::MAX);
-    if f.total > listed {
-        writeln!(w, "  ({} more not listed)", f.total - listed)?;
     }
     Ok(())
 }

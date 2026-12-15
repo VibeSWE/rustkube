@@ -116,10 +116,6 @@ pub struct Item {
     pub mandatory: bool,
 }
 
-/// Most value findings one report lists; [`ValueFindings::total`] counts
-/// every one.
-pub const MAX_VALUE_FINDINGS: usize = 1000;
-
 /// A field of a custom resource that fails the current value checks of its
 /// schema (type, enum, format, range, …). Report-only (F-320 audit2 R7-3,
 /// F-333-A2-R3-1, F-347-A2-1): both migration directions copy the bytes
@@ -128,6 +124,8 @@ pub const MAX_VALUE_FINDINGS: usize = 1000;
 /// that leaves the value unchanged ratchets it). Names no values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValueFinding {
+    /// The custom resource's kind.
+    pub kind: String,
     /// `<plural>.<group>`.
     pub resource: String,
     /// Namespace (empty for a cluster-scoped resource).
@@ -143,9 +141,9 @@ pub struct ValueFinding {
 /// The report-only value findings of a migration ([`ValueFinding`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ValueFindings {
-    /// The listed findings (at most [`MAX_VALUE_FINDINGS`]).
+    /// The findings of every affected custom resource.
     pub items: Vec<ValueFinding>,
-    /// Every finding, listed or not.
+    /// Number of findings.
     pub total: u64,
 }
 
@@ -155,20 +153,20 @@ impl ValueFindings {
     pub(crate) fn note(
         &mut self,
         resource: &str,
+        kind: &str,
         (namespace, name): (&str, &str),
         errs: &rk_schema::ErrorList,
     ) {
         for e in errs.iter() {
             self.total = self.total.saturating_add(1);
-            if self.items.len() < MAX_VALUE_FINDINGS {
-                self.items.push(ValueFinding {
-                    resource: resource.to_owned(),
-                    namespace: namespace.to_owned(),
-                    name: name.to_owned(),
-                    field: e.field.clone(),
-                    reason: e.kind.as_k8s_reason().to_owned(),
-                });
-            }
+            self.items.push(ValueFinding {
+                kind: kind.to_owned(),
+                resource: resource.to_owned(),
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+                field: e.field.clone(),
+                reason: e.kind.as_k8s_reason().to_owned(),
+            });
         }
     }
 }
@@ -1145,14 +1143,14 @@ impl Planner {
         }
         let doc = version
             .schema
-            .decode_and_prune(&kv.value, rk_schema::FieldValidation::Ignore)
+            .decode_and_prune_stored(&kv.value, rk_schema::FieldValidation::Ignore)
             .map_err(|e| format!("does not decode against the `{ver}` schema: {e}"))?;
         // Report-only (F-320 audit2 R7-3): the bytes are imported unchanged.
         let resource = format!("{}.{}", crd.spec_plural, crd.group);
         let errs = version.schema.validate(&doc.doc);
         self.report
             .value_findings
-            .note(&resource, (ns, name), &errs);
+            .note(&resource, kind, (ns, name), &errs);
         let mut new_key = rk_crd::storage_prefix(&crd.group, &crd.spec_plural);
         new_key.push_str(tail);
         self.report.passthrough += 1;

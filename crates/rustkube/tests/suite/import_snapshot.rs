@@ -961,13 +961,13 @@ fn rejects_fail_closed_and_are_listed() {
     assert_eq!(v["value_findings_total"], 1, "{v}");
     assert_eq!(
         v["value_findings"],
-        json!([{"resource": "widgets.example.com", "namespace": "demo", "name": "bad",
+        json!([{"kind": "Widget", "resource": "widgets.example.com", "namespace": "demo", "name": "bad",
             "field": "spec.size", "reason": "FieldValueTypeInvalid"}]),
         "{v}"
     );
     assert!(
         err.contains("1 value check finding(s)")
-            && err.contains("widgets.example.com demo/bad spec.size: FieldValueTypeInvalid")
+            && err.contains("Widget widgets.example.com demo/bad spec.size: FieldValueTypeInvalid")
             && !err.contains("big"),
         "{err}"
     );
@@ -1351,7 +1351,9 @@ fn f320_typed_int_or_string_crd_and_its_objects_import() {
     assert!(
         f.total >= 1
             && f.total == u64::try_from(f.items.len()).unwrap()
-            && f.items.iter().all(|v| at(v) == want),
+            && f.items
+                .iter()
+                .all(|v| v.kind == "VolumeSnapshot" && at(v) == want),
         "{f:?}"
     );
     for (name, size) in [

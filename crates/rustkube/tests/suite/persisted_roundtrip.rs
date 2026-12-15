@@ -160,7 +160,9 @@ pub(super) fn round_trip(label: &str, crds: &[StoredCrd<'_>], crs: &[StoredCr<'_
         assert_eq!(j["exported_keys"], total, "{label} {mode} {j}");
         assert_eq!(j["custom_resources"], crs.len(), "{label} {mode} {j}");
         assert_eq!(j["skipped"], 0, "{label} {mode} {j}");
-        findings.get_or_insert(j["value_findings_total"].as_u64().unwrap());
+        let count = j["value_findings_total"].as_u64().unwrap();
+        assert_eq!(*findings.get_or_insert(count), count);
+        assert_eq!(j["value_findings"].as_array().unwrap().len() as u64, count);
         let etcd = root.join(format!("k3s-{mode}.db"));
         let exported = bolt::read_etcd(&fs::read(&etcd).unwrap()).unwrap();
         assert!(exported.rejects.is_empty(), "{label} {mode}");
@@ -182,7 +184,9 @@ pub(super) fn round_trip(label: &str, crds: &[StoredCrd<'_>], crs: &[StoredCr<'_
             got, source,
             "{label} {mode}: export keeps keys, bytes and revisions"
         );
-        let back = import(&root, &etcd, mode, extra, (label, crds.len(), crs.len()));
+        let (back, report) = import(&root, &etcd, mode, extra, (label, crds.len(), crs.len()));
+        assert_eq!(report["value_findings_total"], count);
+        assert_eq!(report["value_findings"], j["value_findings"]);
         assert_eq!(
             back, source,
             "{label} {mode}: import keeps keys, bytes and revisions"
@@ -230,7 +234,7 @@ fn import(
     mode: &str,
     extra: Option<&str>,
     (label, crds, crs): (&str, usize, usize),
-) -> Keyspace {
+) -> (Keyspace, Value) {
     let dd = root.join(format!("reimport-{mode}"));
     let mut args = vec![
         "migrate",
@@ -274,7 +278,7 @@ fn import(
             .collect()
     };
     imported.shutdown();
-    back
+    (back, ij)
 }
 
 /// F-320 audit2 R7-3: a `type: number` enum member and a stored value both

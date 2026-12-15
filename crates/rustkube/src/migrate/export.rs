@@ -589,14 +589,14 @@ impl ExportPlanner<'_> {
             }
             let doc = version
                 .schema
-                .decode_and_prune(&kv.value, rk_schema::FieldValidation::Ignore)
+                .decode_and_prune_stored(&kv.value, rk_schema::FieldValidation::Ignore)
                 .map_err(|e| format!("fails `{ver}` schema decode: {e}"))?;
             // Report-only (F-320 audit2 R7-3): the bytes are exported unchanged.
             let resource = format!("{}.{}", crd.spec_plural, crd.group);
             let errs = version.schema.validate(&doc.doc);
             self.report
                 .value_findings
-                .note(&resource, (ns, name), &errs);
+                .note(&resource, kind, (ns, name), &errs);
             let Some(value) = self.encode(
                 key,
                 (&crd.group, &crd.spec_plural),
