@@ -3,7 +3,7 @@
 //!
 //! Sources ([`source`]): an etcd v3 snapshot (`etcdctl snapshot save`,
 //! `k3s etcd-snapshot save`; bbolt, SHA-256 trailer verified when present —
-//! [`bolt`]), a K3s / kine SQLite `state.db` with its `-wal` sidecar ([`sqlite`]), or a
+//! [`bolt`]), a K3s / kine SQLite `state.db` without WAL frames ([`sqlite`]), or a
 //! JSON bundle of `kubectl get -o json` Lists ([`bundle`]). The planner ([`plan`])
 //! orders CRDs before custom resources, validates every object with the API server's
 //! own codecs and the CRDs' structural schemas, preserves `uid`s / owner references /
@@ -49,12 +49,15 @@ pub const USAGE: &str = "\
 usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
 
   Imports a cluster snapshot into a fresh rustkube-server-single data dir
-  (<DIR>/store), then start the server with `--data-dir DIR`.
+  (<DIR>/store plus a sealed <DIR>/rk-cluster.manifest binding its checkpoint), then
+  start the server with `--data-dir DIR`: its first start verifies the imported
+  checkpoint exactly as after `ctl snapshot restore`, and an HA start refuses DIR.
 
   SOURCE is one of (detected from its contents, or --format):
     etcd     etcd v3 snapshot (etcdctl snapshot save, k3s etcd-snapshot save);
              an appended SHA-256 trailer is verified
-    sqlite   K3s / kine state.db (its state.db-wal sidecar is applied)
+    sqlite   K3s / kine state.db; refused while state.db-wal may contain frames
+             (stop K3s, copy state.db with state.db-wal, checkpoint the COPY)
     bundle   JSON: objects, arrays or Lists (kubectl get <types> -A -o json)
 
   CustomResourceDefinitions are imported before custom resources; every object is
@@ -74,9 +77,12 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 nothing (exit 0 if clean, 6 if any check fails)
       --dry-run                 read, validate and report (incl. the checkpoint SHA-256);
                                 write nothing
-      --force                   replace the store of a non-empty DIR (the previous one
-                                is kept as DIR/store.pre-import-*; PKI is kept); refused
-                                while a server runs on DIR
+      --force                   only finish an interrupted import: DIR may then hold just
+                                its rk-import.pending marker (and the manifest it placed)
+                                and .rk-import-* staging dirs (left in place and listed:
+                                inspect and remove them); never replaces a store or any
+                                other content (move DIR aside or pass a fresh
+                                --data-dir); refused while busy
       --skip-rejects            import even when some keys are rejected (default: refuse)
       --node-name NODE          the node this import runs on: an exported RustKube volume
                                 (rustkube.io/exported-local-pv) pinned to NODE must exist
@@ -572,6 +578,12 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         || "null".to_owned(),
         |p| json::string(&p.display().to_string()),
     );
+    let replaced_manifest = written
+        .and_then(|w| w.replaced_manifest.as_ref())
+        .map_or_else(
+            || "null".to_owned(),
+            |p| json::string(&p.display().to_string()),
+        );
     Obj::new()
         .bool("ok", failed.is_none())
         .str("command", "import-snapshot")
@@ -616,6 +628,16 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
             &json::array(r.preserved_markers.iter().map(|c| json::string(c))),
         )
         .raw("replaced_store", &replaced)
+        .raw("replaced_manifest", &replaced_manifest)
+        .raw(
+            "leftover_staging",
+            &json::array(
+                written
+                    .iter()
+                    .flat_map(|w| &w.leftover_staging)
+                    .map(|p| json::string(&p.display().to_string())),
+            ),
+        )
         .bool(
             "previous_identical",
             written.is_some_and(|w| w.previous_identical),
@@ -678,6 +700,24 @@ fn write_converted_ctbs(
         }
     }
     writeln!(out)
+}
+
+/// Where a forced import kept the previous store and manifest.
+fn write_kept(out: &mut dyn Write, w: &write::Written) -> std::io::Result<()> {
+    if let Some(p) = &w.replaced {
+        writeln!(out, "  previous store kept as {}", p.display())?;
+    }
+    if let Some(p) = &w.replaced_manifest {
+        writeln!(out, "  previous manifest kept as {}", p.display())?;
+    }
+    for p in &w.leftover_staging {
+        writeln!(
+            out,
+            "  left in place: {} (an interrupted attempt's staging dir: inspect and remove it)",
+            p.display()
+        )?;
+    }
+    Ok(())
 }
 
 fn print_outcome(
@@ -761,8 +801,8 @@ fn print_outcome(
         rk_raft_store_snapshot::hex(&o.encoded.sha256),
         o.encoded.bytes.len()
     )?;
-    if let Some(p) = o.written.as_ref().and_then(|w| w.replaced.as_ref()) {
-        writeln!(out, "  previous store kept as {}", p.display())?;
+    if let Some(w) = o.written.as_ref() {
+        write_kept(out, w)?;
     }
     for i in &r.skipped {
         writeln!(out, "  skipped {}: {}", i.key, i.reason)?;
