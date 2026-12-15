@@ -1,0 +1,100 @@
+# DO-NOT-LAND proof workflow for TEST-GC-PROPAGATION-DST-SEED0.
+# Builds the rustkube-server-single test suite once per leg and runs
+# gc_propagation_dst::gc_propagation_matches_the_upstream_model 20 times
+# under load (3 concurrent test processes, each its own server, plus
+# stress-ng CPU / IO / VM pressure), seeds 0..11 per process.
+# Leg "fix" = the pushed head (fix commit + this file), leg "base" = the
+# pre-fix base commit with the same harness.
+name: rc17 GC DST proof
+
+on:
+  push:
+    branches:
+      - "t3/rc17-gc-dst-proof"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  dst:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [fix, base]
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq stress-ng protobuf-compiler >/dev/null
+          df -h /; nproc; free -g
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select leg commit
+        run: |
+          if [ "${{ matrix.leg }}" = base ]; then
+            git checkout --detach c33b2ed41758936a53fc4e2a818e50d5520949b5
+          fi
+          git log -1 --format='LEG ${{ matrix.leg }} HEAD %H %s'
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+      - name: Build suite
+        run: |
+          cargo test --locked -p rustkube-server-single --test suite --no-run --message-format=json \
+            | jq -r 'select(.reason=="compiler-artifact" and .target.name=="suite" and .executable!=null) | .executable' \
+            | tail -n 1 > suite-path.txt
+          cat suite-path.txt
+          test -x "$(cat suite-path.txt)"
+      - name: Run DST x20 under load
+        run: |
+          BIN=$(cat suite-path.txt)
+          mkdir -p logs
+          fail=0
+          runs=0
+          for i in $(seq 1 20); do
+            stress-ng --cpu 2 --io 1 --vm 1 --vm-bytes 1G --timeout 600s --quiet &
+            SP=$!
+            pids=()
+            for p in 1 2 3; do
+              W5A_GC_SEED=0 W5A_GC_ITERS=12 "$BIN" --exact \
+                gc_propagation_dst::gc_propagation_matches_the_upstream_model \
+                --test-threads 1 > "logs/run-$i-$p.log" 2>&1 &
+              pids+=($!)
+            done
+            for idx in 0 1 2; do
+              runs=$((runs+1))
+              if wait "${pids[$idx]}" && grep -q "test result: ok. 1 passed" "logs/run-$i-$((idx+1)).log"; then
+                echo "iter $i proc $((idx+1)) PASS"
+              else
+                echo "iter $i proc $((idx+1)) FAIL"
+                fail=$((fail+1))
+                grep -n "panicked\|timed out\|assert" "logs/run-$i-$((idx+1)).log" | head -n 20 || true
+              fi
+            done
+            kill "$SP" 2>/dev/null || true
+            wait "$SP" 2>/dev/null || true
+          done
+          echo "LEG ${{ matrix.leg }} SUMMARY runs=$runs failures=$fail"
+          [ "$fail" -eq 0 ]
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dst-logs-${{ matrix.leg }}
+          path: logs/
+          retention-days: 7
