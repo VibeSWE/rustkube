@@ -1,0 +1,45 @@
+# DO NOT LAND: F-329 r13e slice gates rerun. wave5 9f336568d itself fails
+# `cargo fmt --all --check` (CSI files, not F-329's), so fmt is checked on the
+# files the F-329 stack changes, then clippy -D warnings per slice.
+name: F-329 r13e slice clippy
+
+on:
+  push:
+    branches:
+      - t3/rc17-import-crd-v1beta1-r13e-verify2
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  slice-clippy:
+    name: clippy ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [e13fe7dc38ae240ded9708d4bdd0346ac1ab11ba, d578ec438ee0a070286cd7c73cf21cddc84c1d72, c18ab17ea660c8050a25460ef52b796f97ebe8ea, 07f595f5fb6d47da66c426c438750973d5a67717, 16a1a84521af1e4bdde23409e211bc13850171f4, 3251a6b6198151a38f5a704ae831e27b1f62294f]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: checkout slice
+        run: git checkout ${{ matrix.sha }} && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: fmt (files the F-329 stack changes)
+        run: |
+          files=$(git diff --name-only --diff-filter=AM 9f336568dd9318218bd30b33b609235bcaf925da HEAD -- '*.rs')
+          echo "$files"
+          rustfmt --edition 2024 --config-path rustfmt.toml --check $files
+      - name: base fmt (informational)
+        continue-on-error: true
+        run: cargo fmt --all -- --check > /dev/null 2>&1 && echo "BASEFMT clean" || echo "BASEFMT dirty (wave5 base files)"
+      - name: clippy
+        run: cargo clippy --locked -p rustkube -p rk-crd --no-deps --all-targets -- -D warnings
