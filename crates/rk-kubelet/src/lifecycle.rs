@@ -134,12 +134,19 @@ pub fn should_restart(policy: &str, code: i32) -> bool {
 /// restarts after exiting with `code`. A container-level `restartPolicy`
 /// wins over the pod's `pod_policy` (its first matching
 /// `restartPolicyRules` entry with action `Restart` first); without one the
-/// pod's policy decides. `RestartAllContainers` (gate off by default) falls
-/// back to the container's policy, as upstream.
+/// pod's policy decides.
+///
+/// F340-R4-13: a matching `RestartAllContainers` rule is a restart here,
+/// never a final exit. [parity] RustKube does not implement upstream's
+/// whole-pod reset for it (`RestartingAllContainers`: every other
+/// container removed and the pod re-initialized); only the matching
+/// container restarts (filed separately).
 #[must_use]
 pub fn container_should_restart(c: &v1::Container, pod_policy: &str, code: i32) -> bool {
     if let Some(policy) = c.restart_policy.as_deref() {
-        if matching_restart_rule(c, code).is_some_and(|r| r.action == "Restart") {
+        if matching_restart_rule(c, code)
+            .is_some_and(|r| r.action == "Restart" || r.action == "RestartAllContainers")
+        {
             return true;
         }
         match policy {
@@ -157,6 +164,15 @@ pub fn container_should_restart(c: &v1::Container, pod_policy: &str, code: i32) 
 #[must_use]
 pub fn restarts_on_failure(c: &v1::Container, pod_policy: &str) -> bool {
     container_should_restart(c, pod_policy, 1)
+}
+
+/// F340-R4-12: container `c`'s effective restart policy (its own, else the
+/// pod's) restarts it after some failure — decided from the policy alone,
+/// for an attempt with no exit code (the CRI unknown state), so no rule is
+/// ever matched against a fabricated code.
+#[must_use]
+pub fn policy_restarts(c: &v1::Container, pod_policy: &str) -> bool {
+    c.restart_policy.as_deref().unwrap_or(pod_policy) != "Never"
 }
 
 /// F340-R3-11: container `c` succeeds once and for all: its effective
