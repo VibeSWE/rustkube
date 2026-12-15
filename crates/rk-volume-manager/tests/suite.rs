@@ -2177,6 +2177,17 @@ async fn publishing_intent_never_resolves_an_unattributed_mount_hold() {
     d.fail_next(NODE_PUBLISH_VOLUME, Code::Internal, "publish fails", 1_000);
     let publishes = d.call_count(NODE_PUBLISH_VOLUME);
     mgr2.add_pod(&spec_p).unwrap();
+    // R10-11. First establish that an unreadable journal holds the
+    // operation. Only confirmed absence permits writing a new intent.
+    let journal = target.parent().unwrap().join("vol_data.json");
+    let key = UniqueVolumeName::csi("ph.csi", "h");
+    wait_until("unreadable record held", || {
+        last_error_contains(&mgr2, &key, "corrupt")
+    })
+    .await;
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), publishes);
+    assert_eq!(std::fs::read(&journal).unwrap(), b"{corrupt");
+    std::fs::remove_file(journal).unwrap();
     wait_until("publish attempts at the held path", || {
         d.call_count(NODE_PUBLISH_VOLUME) >= publishes + 2
     })
@@ -2471,13 +2482,22 @@ async fn pending_journal_on_live_mount_keeps_unattributed_hold_across_restart() 
     let pdir = target.parent().unwrap().to_path_buf();
     std::fs::write(pdir.join("vol_data.json"), b"{corrupt").unwrap();
 
-    // Restart 1: `b`'s intent replaces the corrupt journal; the driver
-    // refuses to publish `b` over stage `a`'s live mount.
+    // Restart 1. The driver sees no intent until the fixture removes
+    // the corrupt record, then refuses to publish over stage A's live mount.
     {
         let mgr2 = manager(&root, backend.clone(), &mounts);
         let report = mgr2.reconstruct().await.unwrap();
         assert_eq!(report.unresolved_mounts, vec![target.clone()], "{report:?}");
         mgr2.add_pod(&wants("b")).unwrap();
+        let key = UniqueVolumeName::csi("pj.csi", "b");
+        wait_until("the corrupt journal held before intent", || {
+            last_error_contains(&mgr2, &key, "corrupt")
+        })
+        .await;
+        let file = pdir.join("vol_data.json");
+        assert_eq!(std::fs::read(&file).unwrap(), b"{corrupt");
+        assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 1);
+        std::fs::remove_file(file).unwrap();
         wait_until("b's pending journal over a's live mount", || {
             d.call_count(NODE_PUBLISH_VOLUME) >= 2
                 && VolData::load(&pdir)
@@ -8008,9 +8028,7 @@ async fn r12_05_a_stage_becoming_ownerless_mid_lookup_waits_for_a_fresh_pass() {
         mgr.unowned_stage_candidates(),
         vec![("h".to_owned(), "pv-h".to_owned())]
     );
-    let wanted = [("pass.csi".to_owned(), "h".to_owned())]
-        .into_iter()
-        .collect();
+    let wanted = [("h".to_owned(), "pv-h".to_owned())].into_iter().collect();
     assert!(mgr.confirm_unowned_stages(&wanted).is_empty());
     assert!(mgr.complete_population(&wanted).is_err());
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
