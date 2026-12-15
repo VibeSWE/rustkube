@@ -5670,3 +5670,99 @@ mod dra_tests {
         );
     }
 }
+
+/// F-326 D35: a held Node ([`NodeInput::held`]) stays in the snapshot for
+/// every cluster-wide plugin but is never a candidate.
+mod held_node_tests {
+    use super::*;
+    use rk_scheduler_core::{PreemptionOutcome, select_preemption_candidate};
+
+    #[test]
+    fn a_held_node_is_never_a_candidate_whatever_the_pod_tolerates() {
+        let mut s = snap_with(&[node("held").held(true), node("free")]);
+        let all = PodInput::new("ns", "p").toleration("", "Exists", "", "");
+        assert_eq!(
+            feas(&mut s, &all),
+            vec!["free"],
+            "no toleration bypasses it"
+        );
+        let pinned = PodInput::new("ns", "p").node_selector(HOST, "held");
+        let r = run(&mut s, &pinned);
+        assert_eq!(r.outcome, ScheduleOutcome::Unschedulable);
+        assert_eq!(
+            r.scratch.diagnosis().count(FailReason::NodeLeaseNotRenewed),
+            1
+        );
+        assert!(
+            message(&s, &r).contains("1 node(s) had no Lease renewal since this scheduler started"),
+            "{}",
+            message(&s, &r)
+        );
+        s.upsert_node(&node("held")).unwrap();
+        assert_eq!(pick(&mut s, &pinned).as_deref(), Some("held"), "released");
+    }
+
+    #[test]
+    fn a_held_nodes_pods_count_for_required_zone_anti_affinity() {
+        let mut s = snap_with(&[zoned("a", "z"), zoned("b", "z").held(true)]);
+        bind(&mut s, PodInput::new("ns", "db").label("app", "db"), "b");
+        let mut p = PodInput::new("ns", "web");
+        p.pod_anti_affinity.required.push(PodAffinityTermInput::new(
+            ZONE,
+            LabelSelectorInput::labels(&[("app", "db")]),
+        ));
+        let r = run(&mut s, &p);
+        assert_eq!(
+            r.outcome,
+            ScheduleOutcome::Unschedulable,
+            "a shares zone z with the db Pod on held b"
+        );
+        assert_eq!(
+            r.scratch
+                .diagnosis()
+                .count(FailReason::AntiAffinityRulesNotMatch),
+            1
+        );
+        s.verify_indexes().unwrap();
+    }
+
+    #[test]
+    fn preemption_never_picks_a_held_node() {
+        let mut s = snap_with(&[NodeInput::new("n1", 2000, 4 * GI, 110).held(true)]);
+        bind(
+            &mut s,
+            PodInput::new("ns", "low").request(1500, GI).priority(10),
+            "n1",
+        );
+        let hi = s
+            .compile_pod(&PodInput::new("ns", "hi").request(1500, GI).priority(100))
+            .unwrap();
+        assert_eq!(
+            select_preemption_candidate(&s, &hi),
+            PreemptionOutcome::NoCandidate {
+                clear_nomination: false
+            }
+        );
+        let nominated = s
+            .compile_pod(
+                &PodInput::new("ns", "hi2")
+                    .request(1500, GI)
+                    .priority(100)
+                    .nominated_on("n1"),
+            )
+            .unwrap();
+        assert_eq!(
+            select_preemption_candidate(&s, &nominated),
+            PreemptionOutcome::NoCandidate {
+                clear_nomination: true
+            },
+            "a nomination onto a held node is unresolvable"
+        );
+        s.upsert_node(&NodeInput::new("n1", 2000, 4 * GI, 110))
+            .unwrap();
+        assert!(matches!(
+            select_preemption_candidate(&s, &hi),
+            PreemptionOutcome::Preempt(_)
+        ));
+    }
+}

@@ -191,9 +191,12 @@ pub enum FailReason {
     /// not published in `pod.status.resourceClaimStatuses` yet (upstream
     /// `resourceclaim.ErrClaimNotFound`).
     DraClaimNotCreated = 25,
+    /// F-326 (no upstream counterpart): the scheduler awaits this Node's
+    /// Lease renewal ([`crate::NodeInput::held`]).
+    NodeLeaseNotRenewed = 26,
 }
 
-const REASON_COUNT: usize = 26;
+const REASON_COUNT: usize = 27;
 
 impl FailReason {
     /// All reasons.
@@ -224,6 +227,7 @@ impl FailReason {
         Self::DraClaimNotAvailable,
         Self::DraClaimWriteUnsettled,
         Self::DraClaimNotCreated,
+        Self::NodeLeaseNotRenewed,
     ];
 
     /// Upstream status reason string.
@@ -266,6 +270,9 @@ impl FailReason {
                 "resource claim has a status write whose outcome is still being settled"
             }
             Self::DraClaimNotCreated => "ResourceClaim not created yet",
+            Self::NodeLeaseNotRenewed => {
+                "node(s) had no Lease renewal since this scheduler started"
+            }
         }
     }
 
@@ -274,7 +281,7 @@ impl FailReason {
     pub const fn plugin(self) -> Plugin {
         match self {
             Self::NodeNameMismatch => Plugin::NodeName,
-            Self::NodeUnschedulable => Plugin::NodeUnschedulable,
+            Self::NodeUnschedulable | Self::NodeLeaseNotRenewed => Plugin::NodeUnschedulable,
             Self::UntoleratedTaint => Plugin::TaintToleration,
             Self::NodeAffinityMismatch => Plugin::NodeAffinity,
             Self::NodePortsConflict => Plugin::NodePorts,
