@@ -339,7 +339,15 @@ impl Entry {
             id: id.to_owned(),
             ..Observed::default()
         };
-        self.observe(&o)
+        // Only this local transition proves that StartContainer has
+        // not been issued for the successor. A higher external observation
+        // still clears the proof. consume_start spends it before launch.
+        let unstarted = self.unstarted;
+        let advanced = self.observe(&o);
+        if advanced {
+            self.unstarted = unstarted;
+        }
+        advanced
     }
 
     /// Spend both a retry and any carried replacement before issuing the
