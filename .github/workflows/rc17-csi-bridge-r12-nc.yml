@@ -1,0 +1,40 @@
+name: rc17 CSI bridge r12 NC
+
+on:
+  push:
+    branches: ["t3/rc17-csi-bridge-r12-nc*", "t3/rc17-csi-bridge-r12-pos*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: r12 tests
+        run: |
+          set -eo pipefail
+          git log --oneline -3
+          cargo nextest run --locked --no-fail-fast -p rustkube-server-single --lib --test suite -E 'test(/r12_/)' 2>&1 | tee control.log && exit 1
+          test "$(grep -c 'panicked at crates/' control.log)" -eq 8
