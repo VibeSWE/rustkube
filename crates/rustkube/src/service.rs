@@ -918,7 +918,10 @@ fn preflight(
         return Err(Stop::Failed(format!("{} does not exist", bin.display())));
     }
     let roles = hostroles::query_units()
-        .and_then(|u| hostroles::discover(u, &hostroles::read_file))
+        .and_then(|u| {
+            hostroles::reject_masks(&u)?;
+            hostroles::discover(u, &hostroles::read_file)
+        })
         .map_err(Stop::Refused)?;
     // R9-7: an install's own configuration (`--config`) is the stand-in,
     // as checked and edited, and never read again.
@@ -2010,6 +2013,9 @@ pub fn remove_worker_units(roles: &hostroles::Roles) -> String {
         .iter()
         .filter_map(|n| roles.unit(n).filter(|u| u.present()))
         .collect();
+    if present.is_empty() {
+        return "no worker unit file could be identified. Inspect the worker units and their masks, preserve masks set by others and retry after recovery".to_owned();
+    }
     let names: Vec<&str> = present.iter().map(|u| u.name.as_str()).collect();
     let files: Vec<String> = present
         .iter()

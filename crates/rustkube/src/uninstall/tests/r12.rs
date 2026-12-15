@@ -59,3 +59,42 @@ fn r11_3_proxy_pin_root_stages_without_a_dot_and_retries() {
         pending::check().unwrap();
     }
 }
+
+#[test]
+fn r11_5_retry_reports_surviving_masks_without_empty_removal_commands() {
+    let worker = service::AGENT_UNIT;
+    let units = crate::hostroles::parse_show(
+        &format!(
+            "Id={worker}\nLoadState=masked\nActiveState=inactive\nMainPID=0\nFragmentPath=/dev/null\n"
+        ),
+        &[worker],
+    );
+    let record = pending::Record::prepare(
+        Path::new("/fixture/original"),
+        Path::new("/fixture/staged"),
+        &handles::Ident {
+            dev: 1,
+            ino: 2,
+            mnt: 3,
+        },
+    )
+    .unwrap();
+    assert!(pending::check().is_err());
+    // Simulate the manual reconciliation of a record before the rename.
+    record.cancel().unwrap();
+    pending::check().unwrap();
+    for keep in [false, true] {
+        let (r, _) = resolved(Role::All, keep, Ok((units.clone(), Default::default())));
+        let message = r.unwrap_err();
+        assert!(
+            message.contains("reboot")
+                && message.contains(crate::quiesce::MASK_DIR)
+                && message.contains("masks set by others")
+                && !message.contains("rm -f")
+                && !message.contains("disable --now"),
+            "R11-5 DEFECT: masked worker recovery guidance: {message}"
+        );
+    }
+    let guidance = service::remove_worker_units(&crate::hostroles::Roles::default());
+    assert!(!guidance.contains("disable --now") && !guidance.contains("rm -f"));
+}

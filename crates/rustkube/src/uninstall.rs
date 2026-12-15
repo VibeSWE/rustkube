@@ -140,7 +140,9 @@ options:
 An interrupted tree removal blocks retries, including --keep-data. Inspect
 /var/lib/.rustkube-uninstall.pending for the original and staged paths and
 identity. Resolve that entry before clearing the record. Never remove other
-similarly named paths.
+similarly named paths. A stopped uninstall may leave masks under
+/run/systemd/system.control. After reconciliation a reboot clears runtime
+masks. Preserve masks set by others and consult their owner before retrying.
 
 rollback to an older release (or a move to K3s): run this release's
 `rustkube uninstall --keep-data`, then REBOOT the host, then install the
@@ -687,6 +689,7 @@ fn removal_roles(
 ) -> Result<(crate::hostroles::Roles, bool), String> {
     use crate::hostroles::discover;
     let units = units.map_err(|e| format!("{e}: worker units unknown: nothing was changed"))?;
+    crate::hostroles::reject_masks(&units)?;
     let (voter, worker): (Vec<_>, Vec<_>) = units
         .into_iter()
         .partition(|u| u.name == crate::service::SERVER_UNIT);

@@ -159,6 +159,24 @@ pub fn role_evidence(
     }
 }
 
+/// A runtime mask can outlive an interrupted uninstall. Never infer
+/// which invocation owns a pre-existing mask or remove it on retry.
+///
+/// # Errors
+/// Any role was masked before this install or uninstall began.
+pub fn reject_masks(units: &[UnitState]) -> Result<(), String> {
+    if let Some(u) = units.iter().find(|u| u.load_state == "masked") {
+        return Err(format!(
+            "{} is masked: nothing was changed. Inspect {} and the unit's FragmentPath. \
+             After resolving any pending removal, a reboot clears runtime masks. \
+             Preserve masks set by others and consult their owner before retrying",
+            u.name,
+            crate::quiesce::MASK_DIR
+        ));
+    }
+    Ok(())
+}
+
 /// The `systemctl show` properties [`parse_show`] reads.
 pub const SHOW_PROPERTIES: &str =
     "Id,LoadState,ActiveState,SubState,FragmentPath,DropInPaths,ControlGroup,MainPID";
