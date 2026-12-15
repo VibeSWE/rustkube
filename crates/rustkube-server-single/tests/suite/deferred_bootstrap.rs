@@ -1802,25 +1802,32 @@ async fn d30_a_fresh_lease_read_at_startup_is_no_renewal() {
             .create_typed(&admin, &Typed(lease), &CreateOptions::default())
             .await
             .unwrap();
-        let mut w = get_node(&first.loopback(), "d30-w").await.unwrap();
-        w.status.conditions = vec![rk_api_core::NodeCondition {
-            type_: "Ready".to_owned(),
-            status: "True".to_owned(),
-            last_heartbeat_time: rk_api_meta::Time::from_unix_seconds(old),
-            last_transition_time: rk_api_meta::Time::from_unix_seconds(old),
-            reason: "KubeletReady".to_owned(),
-            message: "kubelet is posting ready status".to_owned(),
-        }];
-        w.status.allocatable = Some(BTreeMap::from([
-            ("cpu".to_owned(), Quantity::parse("4").unwrap()),
-            ("memory".to_owned(), Quantity::parse("8Gi").unwrap()),
-            ("pods".to_owned(), Quantity::parse("110").unwrap()),
-        ]));
-        w.status.capacity = w.status.allocatable.clone();
-        remote
-            .update_status(&admin, &Typed(w), &UpdateOptions::default())
-            .await
-            .unwrap();
+        // The node controller writes the new Node too: conflicts retried.
+        for attempt in 0.. {
+            let mut w = get_node(&first.loopback(), "d30-w").await.unwrap();
+            w.status.conditions = vec![rk_api_core::NodeCondition {
+                type_: "Ready".to_owned(),
+                status: "True".to_owned(),
+                last_heartbeat_time: rk_api_meta::Time::from_unix_seconds(old),
+                last_transition_time: rk_api_meta::Time::from_unix_seconds(old),
+                reason: "KubeletReady".to_owned(),
+                message: "kubelet is posting ready status".to_owned(),
+            }];
+            w.status.allocatable = Some(BTreeMap::from([
+                ("cpu".to_owned(), Quantity::parse("4").unwrap()),
+                ("memory".to_owned(), Quantity::parse("8Gi").unwrap()),
+                ("pods".to_owned(), Quantity::parse("110").unwrap()),
+            ]));
+            w.status.capacity = w.status.allocatable.clone();
+            match remote
+                .update_status(&admin, &Typed(w), &UpdateOptions::default())
+                .await
+            {
+                Ok(_) => break,
+                Err(e) if e.is_conflict() && attempt < 20 => {}
+                Err(e) => panic!("{case}: d30-w status: {e:?}"),
+            }
+        }
         // `TaintNodesByCondition` tainted the new Node `not-ready`; a live
         // imported worker from before the restart is untainted.
         let deadline = Instant::now() + Duration::from_secs(20);
