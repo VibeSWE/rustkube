@@ -145,7 +145,9 @@ jobs:
         id: forge-store
         uses: actions/cache/restore@v4
         with:
-          path: ~/.forge/store
+          path: |
+            ~/.forge/store
+            ~/.forge/native-cache
           key: forge-store-${{ env.FORGE_VERSION }}-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             forge-store-${{ env.FORGE_VERSION }}-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
@@ -162,6 +164,11 @@ jobs:
           # Post-#54 de-monomorphization + crate splits + DEBUG=0 keep 2 parallel
           # rustc jobs within isolated runner RAM+swap; lint and test-rest use all 4 vCPUs.
           CARGO_BUILD_JOBS: ${{ matrix.isolated && '2' || '4' }}
+          # 16 GB runner: give Forge's memory-aware scheduler an explicit budget
+          # and cap per-rustc optimizer/codegen threads, so it throttles instead
+          # of spiking into swap while still using the parallel frontend.
+          FORGE_MAX_MEMORY: "12G"
+          FORGE_CODEGEN_THREADS: "2"
           # The gate does not need debuginfo: dropping it cuts rustc memory and the
           # target size (the 16 GB runner lost communication at 75 min on 4da7335a).
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -186,7 +193,9 @@ jobs:
         if: matrix.part != 'harness' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
         with:
-          path: ~/.forge/store
+          path: |
+            ~/.forge/store
+            ~/.forge/native-cache
           key: ${{ steps.forge-store.outputs.cache-primary-key }}
 
   # MSRV — Minimum Supported Rust Version (1.87.0)
