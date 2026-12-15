@@ -31,6 +31,9 @@ struct Inner {
     kind: ErrorKind,
     detail: String,
     status: Option<Status>,
+    /// Proven to have failed before anything was dispatched: no record was
+    /// renamed into place and no CSI RPC was sent (rc17 audit2 r9 R9-1).
+    pre_dispatch: bool,
 }
 
 /// Volume-manager error (8 bytes; details boxed on the cold path).
@@ -52,6 +55,7 @@ impl Error {
             kind,
             detail: detail.into(),
             status: None,
+            pre_dispatch: false,
         }))
     }
 
@@ -64,6 +68,7 @@ impl Error {
             kind: ErrorKind::Csi,
             detail: format!("{op}: {status}"),
             status: Some(status),
+            pre_dispatch: false,
         }))
     }
 
@@ -89,6 +94,20 @@ impl Error {
     #[must_use]
     pub fn detail(&self) -> &str {
         &self.0.detail
+    }
+
+    /// Marks a failure proven to precede any dispatch (no record renamed
+    /// into place, no CSI RPC sent): a first stage rolls back to absent.
+    #[must_use]
+    pub(crate) fn before_dispatch(mut self) -> Self {
+        self.0.pre_dispatch = true;
+        self
+    }
+
+    /// Whether [`Self::before_dispatch`] marked this failure.
+    #[must_use]
+    pub(crate) fn is_pre_dispatch(&self) -> bool {
+        self.0.pre_dispatch
     }
 
     /// The gRPC status of a [`ErrorKind::Csi`] error.

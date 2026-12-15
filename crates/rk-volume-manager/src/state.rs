@@ -310,13 +310,29 @@ pub struct ActualVolume {
     /// and its publications are never torn down while the stage may
     /// still be there.
     pub(crate) unrecorded: Option<String>,
-    /// Pods removed while they were this stage's last user, held "not yet
-    /// unmounted" until the stage is unstaged and cleaned up, so the
-    /// kubelet's pod teardown still covers the device unmount (historic
-    /// P1-1b). In memory only: never journaled, never an owner (it never
-    /// holds or delays the unstage, rc17 audit2 r8 S1), and dropped as soon
-    /// as any pod wants the volume again.
-    pub(crate) releasing: BTreeSet<PodUid>,
+    /// A stage intent may exist for this volume (rc17 audit2 r9 R9-1,
+    /// RC16FC-05-D-before-intent): its global record was renamed into
+    /// place, a `NodeStageVolume` may have been sent, or it was found or
+    /// staged before. Only a first stage that fails with neither (proven
+    /// before any dispatch) rolls back to `NotStaged`; anything else stays
+    /// staging (uncertain), reported until it is unstaged behind the
+    /// synced desired state, as upstream treats an uncertain device mount.
+    pub(crate) stage_dispatched: bool,
+    /// A first stage rolled back before any dispatch may have left its
+    /// empty directories: removed (only if empty) when the actor exits.
+    pub(crate) intent_leftover: bool,
+    /// The PV the stage was verified for (staged through, or found in its
+    /// record; empty when unknown): kept for teardown and for recreating
+    /// an absent record (rc17 audit2 r9 R9-4, RC16FC-05-D-identity).
+    pub(crate) stage_pv: String,
+    /// The stage was once proven a mount point: a record saying so (the
+    /// sticky `rkStageMountRequired`, or an older `rkStageMounted`), a mount
+    /// observed at reconstruction or adoption, or a mounted completion
+    /// (rc17 audit2 r9 R9-5, RC16FC-05-L-restage). Kept through demotion
+    /// and every re-preparation (carried into the new intent record), so a
+    /// re-stage completes only once a verifiable mount is observed again;
+    /// it goes only with a successful unstage.
+    pub(crate) mount_proven: bool,
     /// Last operation error.
     pub last_error: Option<String>,
     /// Consecutive failed operations.
@@ -341,7 +357,10 @@ impl ActualVolume {
             stage_mounted: None,
             stage_root: None,
             unrecorded: None,
-            releasing: BTreeSet::new(),
+            stage_dispatched: false,
+            intent_leftover: false,
+            stage_pv: String::new(),
+            mount_proven: false,
             last_error: None,
             failures: 0,
         }
@@ -465,16 +484,14 @@ impl ActualStateOfWorld {
         self.volumes.iter_mut()
     }
 
-    /// Whether any actual state still pins `pod`: a publication of it in
+    /// Whether any actual state still holds `pod`: a publication of it in
     /// any state (each backed by its pod journal, which is what attributes
-    /// a stage to the pod: rc17 audit2 r8 S1), or a stage it was the last
-    /// user of that is not unstaged yet ([`ActualVolume::releasing`]).
+    /// a stage to the pod: rc17 audit2 r8 S1). A stage never holds a pod
+    /// (rc17 audit2 r9 R9-1, upstream `podVolumesExist`): it stays
+    /// reported by itself until its unstage and cleanup succeed.
     #[must_use]
     pub fn pod_has_volumes(&self, pod: &PodUid) -> bool {
-        self.volumes.values().any(|v| {
-            v.holds_pod(pod)
-                || (v.global != GlobalMountState::NotStaged && v.releasing.contains(pod))
-        })
+        self.volumes.values().any(|v| v.holds_pod(pod))
     }
 
     /// Mount state of `pod`'s volume `key`.
@@ -495,12 +512,6 @@ impl ActualStateOfWorld {
             };
         }
         if !desired {
-            if v.global != GlobalMountState::NotStaged && v.releasing.contains(pod) {
-                return match v.global {
-                    GlobalMountState::Staging => MountState::Staging,
-                    _ => MountState::Unstaging,
-                };
-            }
             return MountState::TornDown;
         }
         match v.global {
