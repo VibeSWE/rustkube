@@ -697,7 +697,7 @@ fn parse_request_content_encoding_headers(
     for val in headers.get_all(http::header::CONTENT_ENCODING) {
         let raw = val
             .to_str()
-            .map_err(|_| ApiError::bad_request("invalid non-ASCII Content-Encoding header"))?;
+            .map_err(|_err| ApiError::bad_request("invalid non-ASCII Content-Encoding header"))?;
         let parsed = parse_request_content_encoding(raw)?;
         if parsed != ContentEncoding::Identity {
             if coding.is_some() {
@@ -2435,7 +2435,11 @@ enum Step {
 /// is released as soon as the initial events are done (handling both hidden
 /// and visible `k8s.io/initial-events-end` bookmarks even when live events are
 /// already buffered), or when the stream ends.
-#[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 async fn pump(
     mut w: WatchResponse,
     compressor: WatchCompressor,
