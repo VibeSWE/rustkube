@@ -955,7 +955,13 @@ fn apply_ha_cluster_flag(
     Ok(true)
 }
 
-fn apply_eviction_flag(
+/// Records one kubelet eviction option for either `server` or `agent`.
+/// Returns `false` for other flags. Call [`rk_kubelet::eviction::EvictionFlags::build`]
+/// once all flags are present to validate thresholds and their grace periods.
+///
+/// # Errors
+/// `--eviction-max-pod-grace-period` must be a non-negative number of seconds.
+pub fn apply_eviction_flag(
     eviction: &mut rk_kubelet::eviction::EvictionFlags,
     flag: &str,
     value: &str,
