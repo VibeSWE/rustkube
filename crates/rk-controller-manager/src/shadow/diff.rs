@@ -234,7 +234,25 @@ impl IntendedWrite {
                 target.name.as_str(),
                 None,
             ),
-            DryRunOp::Patch { target, .. } | DryRunOp::PatchSubresource { target, .. } => (
+            DryRunOp::Patch { target, patch, .. } => {
+                let mut out = Self {
+                    seq: w.seq,
+                    op: WriteOp::Patch,
+                    gvr: target.gvr.clone(),
+                    namespace: target.namespace.as_deref().unwrap_or_default().to_owned(),
+                    name: target.name.clone(),
+                    body: None,
+                    error: None,
+                };
+                if patch.patch_type == rk_client_api::PatchType::MergePatch {
+                    match serde_json::from_slice::<Value>(patch.bytes.as_ref()) {
+                        Ok(v) => out.body = Some(v),
+                        Err(e) => out.error = Some(e.to_string()),
+                    }
+                }
+                return out;
+            }
+            DryRunOp::PatchSubresource { target, .. } => (
                 WriteOp::Patch,
                 &target.gvr,
                 target.namespace.as_deref().unwrap_or_default(),
@@ -1108,8 +1126,29 @@ fn service_of(iw: &IntendedWrite, before: &ObservedState) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn apply_json_merge_patch(target: &mut Value, patch: &Value) {
+    match patch {
+        Value::Object(patch_map) => {
+            if !target.is_object() {
+                *target = Value::Object(serde_json::Map::new());
+            }
+            if let Some(target_map) = target.as_object_mut() {
+                for (k, v) in patch_map {
+                    if v.is_null() {
+                        target_map.remove(k);
+                    } else {
+                        let entry = target_map.entry(k.clone()).or_insert(Value::Null);
+                        apply_json_merge_patch(entry, v);
+                    }
+                }
+            }
+        }
+        other => *target = other.clone(),
+    }
+}
+
 /// RustKube's resulting slice set for one Service: the settled slices with
-/// its updates / deletes / creates applied (normalized).
+/// its updates / patches / deletes / creates applied (normalized).
 fn rk_slice_set(
     before: &ObservedState,
     ns: &str,
@@ -1124,6 +1163,11 @@ fn rk_slice_set(
         match (iw.op, &iw.body) {
             (WriteOp::Delete, _) => {
                 rk.remove(&iw.name);
+            }
+            (WriteOp::Patch, Some(patch)) => {
+                if let Some(existing) = rk.get_mut(&iw.name) {
+                    apply_json_merge_patch(existing, patch);
+                }
             }
             (_, Some(b)) => {
                 // A dry-run create never becomes visible, so a re-reconcile
@@ -1198,9 +1242,12 @@ fn eval_slices(
 ) {
     let mut per_svc: BTreeMap<(String, String), Vec<&IntendedWrite>> = BTreeMap::new();
     for iw in writes {
-        if let Some(d) = unverifiable(iw) {
-            c.push(d);
-            continue;
+        let is_merge_patch = iw.op == WriteOp::Patch && iw.body.is_some() && iw.error.is_none();
+        if !is_merge_patch {
+            if let Some(d) = unverifiable(iw) {
+                c.push(d);
+                continue;
+            }
         }
         match service_of(iw, before) {
             Some(svc) => per_svc

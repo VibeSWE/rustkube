@@ -135,10 +135,51 @@ async fn r4_p1_2_watch_error_event_regates_gc_before_relist() {
     watch_exit_regates("werr", |s| s.error_watches("batch", "jobs")).await;
 }
 
-/// R4 P1-2: a clean end of the watch stream (`None`).
+/// Clean end of the watch stream (`None`) resumes `watch_metadata` from the
+/// latest observed RV without triggering a full relist or re-gating GC, while
+/// still observing blockers created across the reconnect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r4_p1_2_clean_watch_eof_regates_gc_before_relist() {
-    watch_exit_regates("weof", |s| s.end_watches("batch", "jobs")).await;
+async fn r4_p1_2_clean_watch_eof_resumes_from_rv_without_relist() {
+    let server = FakeServer::new();
+    let ns = "weof";
+    make_ns(&server, ns).await;
+    let h = start(&server, gc_config()).await;
+    let state = gc(&h);
+    let owner = server.create_obj(cm_with_owner(ns, "owner", &[])).await;
+    eventually(&server, ns, "monitors synced", || state.monitors_synced()).await;
+    let lists_before = server.list_log("batch", "jobs").len();
+    let epoch = state.sync_epoch();
+    server.end_watches("batch", "jobs");
+    // Blocker created right as the watch reconnects is still delivered via RV resume.
+    let b = server
+        .create_generic(
+            "batch",
+            "v1",
+            "jobs",
+            blocker("batch/v1", "Job", ns, "blocker", &owner),
+        )
+        .await;
+    eventually(&server, ns, "blocker observed via resumed watch", || {
+        in_graph(&state, &b.uid)
+    })
+    .await;
+    assert!(
+        state.monitors_synced(),
+        "clean EOF resume must not stall GC"
+    );
+    assert_eq!(
+        state.sync_epoch(),
+        epoch,
+        "clean EOF resume must not bump sync epoch"
+    );
+    assert_eq!(
+        server.list_log("batch", "jobs").len(),
+        lists_before,
+        "clean EOF resume must not issue a full relist"
+    );
+    finish_foreground(&server, ns, Duration::from_millis(800)).await;
+    release_job_blocker(&server, ns).await;
+    stop(h).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -174,7 +215,7 @@ async fn r4_p1_3_mixed_revision_pages_never_sync_the_monitor() {
     server.page_kind("batch", "jobs", 1, false);
     server.stale_continue_pages("batch", "jobs", Some(stale));
     server.delay_list("batch", "jobs", Duration::from_millis(1_000));
-    server.end_watches("batch", "jobs");
+    server.error_watches("batch", "jobs");
     eventually(&server, "mixrv", "relist pending, gated", || {
         !state.monitors_synced()
     })

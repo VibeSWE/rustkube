@@ -184,7 +184,7 @@ impl KubeletHttpsSource {
         Ok((conn, resp))
     }
 
-    async fn fetch(&self) -> Result<Bytes> {
+    async fn fetch_raw(&self) -> Result<(Bytes, ResponseEncoding)> {
         let scrape = |msg: String| err_cold(ErrorKind::Scrape, msg);
         let (status, encoding, body) = {
             let mut guard = self.conn.lock().await;
@@ -238,7 +238,7 @@ impl KubeletHttpsSource {
             )));
         }
 
-        decompress_body(body, encoding, self.limits.max_bytes)
+        Ok((body, encoding))
     }
 }
 
@@ -279,7 +279,18 @@ fn parse_content_encoding(headers: &http::HeaderMap) -> Result<ResponseEncoding>
     Ok(found.unwrap_or(ResponseEncoding::Identity))
 }
 
+/// Upper bound on initial decompression buffer pre-allocation (256 KiB) so
+/// small compressed responses avoid repeated Vec growth without over-allocating
+/// for hostile payloads before streaming bounds kick in.
+const MAX_INITIAL_DECOMPRESS_CAP: usize = 256 * 1024;
+
 fn decompress_body(body: Bytes, encoding: ResponseEncoding, max_bytes: usize) -> Result<Bytes> {
+    let initial_cap = body
+        .len()
+        .saturating_mul(4)
+        .max(DECOMPRESS_CHUNK_BYTES)
+        .min(max_bytes)
+        .min(MAX_INITIAL_DECOMPRESS_CAP);
     match encoding {
         ResponseEncoding::Identity => Ok(body),
         ResponseEncoding::Zstd => {
@@ -299,7 +310,7 @@ fn decompress_body(body: Bytes, encoding: ResponseEncoding, max_bytes: usize) ->
                     format!("configuring zstd window limit: {e}"),
                 )
             })?;
-            read_bounded(dec, max_bytes, "zstd")
+            read_bounded(dec, max_bytes, initial_cap, "zstd")
         }
         ResponseEncoding::Gzip => {
             if body.is_empty() {
@@ -309,17 +320,22 @@ fn decompress_body(body: Bytes, encoding: ResponseEncoding, max_bytes: usize) ->
                 ));
             }
             let dec = flate2::read::MultiGzDecoder::new(io::Cursor::new(body.as_ref()));
-            read_bounded(dec, max_bytes, "gzip")
+            read_bounded(dec, max_bytes, initial_cap, "gzip")
         }
     }
 }
 
-fn read_bounded<R: io::Read>(reader: R, max_bytes: usize, encoding: &str) -> Result<Bytes> {
+fn read_bounded<R: io::Read>(
+    reader: R,
+    max_bytes: usize,
+    initial_cap: usize,
+    encoding: &str,
+) -> Result<Bytes> {
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     let mut limited = reader.take(limit);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(initial_cap);
     let mut chunk = [0u8; DECOMPRESS_CHUNK_BYTES];
     loop {
         let n = limited.read(&mut chunk).map_err(|e| {
@@ -349,15 +365,28 @@ impl MetricsSource for KubeletHttpsSource {
 
     fn scrape(&self) -> BoxFuture<'_, Result<ResourceSample>> {
         Box::pin(async move {
-            let body = tokio::time::timeout(self.timeout, self.fetch())
+            let limits = self.limits;
+            tokio::time::timeout(self.timeout, async move {
+                let (raw_body, encoding) = self.fetch_raw().await?;
+                tokio::task::spawn_blocking(move || {
+                    let body = decompress_body(raw_body, encoding, limits.max_bytes)?;
+                    parse_resource_metrics(&body, &limits)
+                })
                 .await
-                .map_err(|_elapsed| {
+                .map_err(|e| {
                     err_cold(
                         ErrorKind::Scrape,
-                        format!("scraping node {} timed out", self.node),
+                        format!("metrics decode task failed for node {}: {e}", self.node),
                     )
-                })??;
-            parse_resource_metrics(&body, &self.limits)
+                })?
+            })
+            .await
+            .map_err(|_elapsed| {
+                err_cold(
+                    ErrorKind::Scrape,
+                    format!("scraping node {} timed out", self.node),
+                )
+            })?
         })
     }
 }

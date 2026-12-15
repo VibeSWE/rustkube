@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rk_api_core::{ConfigMap, Namespace};
-use rk_client_api::{CreateOptions, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -140,17 +140,38 @@ where
             Some(cm) => {
                 // Upstream repair: replace `data` with exactly `{ca.crt}` and
                 // leave every other field — including `binaryData` — intact.
-                let mut cm = (*cm).clone().into_inner();
-                cm.data = Some(self.desired_data());
-                cm.metadata
-                    .annotations
-                    .get_or_insert_with(BTreeMap::new)
-                    .insert(DESCRIPTION_ANNOTATION.to_owned(), DESCRIPTION.to_owned());
-                self.ctx
-                    .sink
-                    .update_typed(&self.ctx.request, &Kube::new(cm), &UpdateOptions::default())
-                    .await
-                    .map(|_| ())
+                let desired_data = self.desired_data();
+                let mut desired_ann = cm.metadata.annotations.clone().unwrap_or_default();
+                desired_ann.insert(DESCRIPTION_ANNOTATION.to_owned(), DESCRIPTION.to_owned());
+                let mut meta = crate::patch::meta_precondition(&cm.metadata);
+                if let Some(diff) = crate::patch::string_map_diff(
+                    cm.metadata.annotations.as_ref(),
+                    Some(&desired_ann),
+                ) {
+                    meta.insert("annotations".to_owned(), serde_json::Value::Object(diff));
+                }
+                let mut root = serde_json::Map::new();
+                root.insert("metadata".to_owned(), serde_json::Value::Object(meta));
+                if let Some(diff) =
+                    crate::patch::string_map_diff(cm.data.as_ref(), Some(&desired_data))
+                {
+                    root.insert("data".to_owned(), serde_json::Value::Object(diff));
+                }
+                let bytes = crate::patch::encode_root(root)?;
+                crate::patch::send_object_patch::<S, ConfigMap>(
+                    &self.ctx.sink,
+                    &self.ctx.request,
+                    &cm.metadata,
+                    bytes,
+                    || {
+                        let mut updated = (*cm).clone().into_inner();
+                        updated.data = Some(desired_data);
+                        updated.metadata.annotations = Some(desired_ann);
+                        Kube::new(updated)
+                    },
+                )
+                .await
+                .map(|_| ())
             }
         };
         match res {
