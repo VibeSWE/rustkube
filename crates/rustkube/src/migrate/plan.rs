@@ -1344,7 +1344,7 @@ impl Planner {
 }
 
 /// `type` of a legacy ServiceAccount token Secret.
-const LEGACY_TOKEN_TYPE: &str = "kubernetes.io/service-account-token";
+pub(super) const LEGACY_TOKEN_TYPE: &str = "kubernetes.io/service-account-token";
 /// Its `data` key holding the source-signed JWT.
 const LEGACY_TOKEN_KEY: &str = "token";
 /// RC16FA-07: why a populated legacy token Secret is refused by default.
@@ -1377,7 +1377,7 @@ fn normalize_secret(sec: &mut Secret) -> bool {
 }
 
 /// A `kubernetes.io/service-account-token` Secret carrying a token.
-fn legacy_sa_token(sec: &Secret) -> bool {
+pub(super) fn legacy_sa_token(sec: &Secret) -> bool {
     sec.type_ == LEGACY_TOKEN_TYPE
         && sec
             .data

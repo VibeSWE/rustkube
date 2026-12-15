@@ -231,6 +231,40 @@ fn export_non_csi(
     Ok((d.value, d.meta, None))
 }
 
+/// Exercise the same marker and identity checks as a later import.
+fn verify_reimport(
+    pv: &PersistentVolume,
+    out_pv: &PersistentVolume,
+    path: &str,
+    pinned: &str,
+) -> Result<(), String> {
+    let name = &pv.metadata.name;
+    let restored = rk_csi_local::local_path::restore_exported_pv(out_pv, LOCAL_CSI_DRIVER)
+        .map_err(|e| format!("PV `{name}` cannot be re-imported: {e}"))?;
+    if restored.metadata.uid != pv.metadata.uid
+        || restored
+            .spec
+            .persistent_volume_source
+            .csi
+            .as_ref()
+            .is_none_or(|csi| {
+                let attrs = csi.volume_attributes.as_ref();
+                csi.volume_handle != *name
+                    || attrs
+                        .and_then(|m| m.get(LOCAL_CSI_PATH_ATTR))
+                        .map(String::as_str)
+                        != Some(path)
+                    || attrs
+                        .and_then(|m| m.get(rk_csi_local::local_path::CTX_RESTORED_NODE))
+                        .map(String::as_str)
+                        != Some(pinned)
+            })
+    {
+        return Err(format!("PV `{name}` changes volume identity on re-import"));
+    }
+    Ok(())
+}
+
 /// [`export_pv`] for a `local.csi.rustkube.io` PV: only a RustKube-provisioned
 /// one, derived from its own path attribute and single-node affinity.
 fn export_provisioned(
@@ -271,9 +305,9 @@ fn export_provisioned(
     })?;
     check_provisioned_path(pv, attrs, path)?;
 
-    // F-036: only a PV with a uid can carry a verifiable marker (every one
-    // exported is pinned to one node); one without exports unmarked.
-    let export_node = (!pv.metadata.uid.is_empty()).then_some(pinned.as_str());
+    if pv.metadata.uid.is_empty() {
+        return Err(format!("PV `{name}` has no UID to verify on re-import"));
+    }
 
     let mut json_buf = Vec::new();
     rk_wire::encode_json(pv, &mut json_buf).map_err(|e| format!("PV JSON encode: {e}"))?;
@@ -287,22 +321,20 @@ fn export_provisioned(
                 meta.remove("finalizers");
             }
         }
-        if let Some(node) = export_node {
-            let anns = meta
-                .entry("annotations".to_owned())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(amap) = anns.as_object_mut() {
-                // F-036: a truthful RustKube marker (never local-path's
-                // provisioned-by) so a later re-cutover can restore this PV.
-                amap.insert(
-                    EXPORTED_LOCAL_PV_ANNOTATION.to_owned(),
-                    Value::String(exported_marker_value(node, path)),
-                );
-                amap.insert(
-                    EXPORTED_LOCAL_PV_UID_ANNOTATION.to_owned(),
-                    Value::String(pv.metadata.uid.clone()),
-                );
-            }
+        let anns = meta
+            .entry("annotations".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(amap) = anns.as_object_mut() {
+            // F-036: a truthful RustKube marker (never local-path's
+            // provisioned-by) so a later re-cutover can restore this PV.
+            amap.insert(
+                EXPORTED_LOCAL_PV_ANNOTATION.to_owned(),
+                Value::String(exported_marker_value(&pinned, path)),
+            );
+            amap.insert(
+                EXPORTED_LOCAL_PV_UID_ANNOTATION.to_owned(),
+                Value::String(pv.metadata.uid.clone()),
+            );
         }
     }
 
@@ -330,6 +362,7 @@ fn export_provisioned(
         .map_err(|e| format!("converted PV JSON decode: {e}"))?;
     out_pv.metadata.resource_version.clear();
     out_pv.stamp_type_meta();
+    verify_reimport(pv, &out_pv, path, &pinned)?;
     let mut out = Vec::with_capacity(raw_len);
     out_pv
         .encode_for_storage(&mut out)
@@ -379,6 +412,11 @@ fn check_provisioned_path(
         .csi
         .as_ref()
         .map_or("", |c| c.volume_handle.as_str());
+    if handle != name {
+        return Err(format!(
+            "PV `{name}` differs from its volume handle, which re-import would replace with the PV name; reconcile the source volume before rollback"
+        ));
+    }
     let p = std::path::Path::new(path);
     let canonical = !handle.is_empty()
         && handle != "."

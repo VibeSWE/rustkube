@@ -3254,3 +3254,135 @@ fn cli_export_every_local_csi_volume_needs_a_single_node_pin() {
     assert_eq!(exported_pv(&out, "pv-hp").spec, manual.spec);
     assert_eq!(exported_pv(&out, "pv-ext").spec, external.spec);
 }
+
+// Exercise real publication, including the links and every retained generation.
+fn assert_reverse_refusal(tag: &str, key: &str, value: Vec<u8>, reason: &str) {
+    let root = test_dir(tag);
+    let (dir, kek) = seed_store_with_kms(&root);
+    let pair = root.join("pair.db");
+    let save = |name: &str| {
+        let snap = root.join(name);
+        let saved = cli(&[
+            "ctl",
+            "snapshot",
+            "save",
+            s(&snap),
+            "--data-dir",
+            s(&dir),
+            SAVE_FLAGS[0],
+            SAVE_FLAGS[1],
+            SAVE_FLAGS[2],
+        ]);
+        assert_eq!(saved.code, 0, "{saved:?}");
+        snap
+    };
+    let export = |snap: &std::path::Path, more: &[&str]| {
+        let mut args = vec![
+            "migrate",
+            "export-snapshot",
+            "--fence-rev",
+            "1",
+            s(snap),
+            "--out",
+            s(&pair),
+            "--kms-key-file",
+            s(&kek),
+            "--target-provider",
+            "identity",
+            "-o",
+            "json",
+        ];
+        args.extend_from_slice(more);
+        bin(&args, None)
+    };
+    let good = export(&save("good.rksnap"), &[]);
+    assert_eq!(good.code, 0, "{good:?}");
+    let published = published_state(&root, "pair.db");
+    assert!(published.len() >= 4);
+    let store = open(&dir);
+    put(&store, key, value);
+    store.shutdown();
+    let bad = save("bad.rksnap");
+    for more in [
+        &["--force", "--skip-rejects"][..],
+        &[],
+        &["--force"],
+        &["--skip-rejects"],
+    ] {
+        let r = export(&bad, more);
+        assert_eq!(
+            r.code, 6,
+            "{tag} must refuse incompatible rollback {more:?}"
+        );
+        let report = format!("{} {}", r.stdout, r.stderr);
+        assert!(
+            report.contains(key.rsplit('/').next().unwrap()) && report.contains(reason),
+            "{report}"
+        );
+        assert!(!report.contains("inert-example"));
+        assert_eq!(published_state(&root, "pair.db"), published);
+    }
+}
+
+#[test]
+fn r12_reverse_pv_handle_must_survive_reimport() {
+    let mut pv = adopted_csi_pv(
+        "pvc-a",
+        "/var/lib/rustkube/csi-local/volumes/pvc-a",
+        "Delete",
+        Some("node-1"),
+    );
+    pv.spec.storage_class_name = "rustkube-local".to_owned();
+    pv.spec
+        .persistent_volume_source
+        .csi
+        .as_mut()
+        .unwrap()
+        .volume_attributes
+        .as_mut()
+        .unwrap()
+        .insert(
+            "local.csi.rustkube.io/origin".to_owned(),
+            "provisioned".to_owned(),
+        );
+    pv.metadata.name = "pv-alias".to_owned();
+    assert_reverse_refusal(
+        "r12-pv-alias",
+        "/registry/persistentvolumes/pv-alias",
+        pb(pv),
+        "volume handle",
+    );
+}
+
+#[test]
+fn r12_reverse_legacy_token_blocks_publication() {
+    for (tag, immutable, strings) in [
+        ("mutable", false, false),
+        ("immutable", true, false),
+        ("strings", false, true),
+    ] {
+        let mut secret = Secret::default();
+        secret.metadata.name = "runner-token".to_owned();
+        secret.metadata.namespace = "default".to_owned();
+        secret.metadata.uid = "uid-runner-token".to_owned();
+        secret.type_ = "kubernetes.io/service-account-token".to_owned();
+        secret.immutable = Some(immutable);
+        if strings {
+            secret.string_data = Some(BTreeMap::from([(
+                "token".to_owned(),
+                "inert-example".to_owned(),
+            )]));
+        } else {
+            secret.data = Some(BTreeMap::from([(
+                "token".to_owned(),
+                Some(b"inert-example".to_vec()),
+            )]));
+        }
+        assert_reverse_refusal(
+            &format!("r12-legacy-{tag}"),
+            "/registry/secrets/default/runner-token",
+            pb(secret),
+            "roll out",
+        );
+    }
+}

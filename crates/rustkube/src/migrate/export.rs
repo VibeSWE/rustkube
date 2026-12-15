@@ -646,7 +646,7 @@ impl ExportPlanner<'_> {
                 return None;
             }
         };
-        let (_, d) = match decode_typed::<Secret>(&plain) {
+        let (secret, d) = match decode_typed::<Secret>(&plain) {
             Ok(v) => v,
             Err(e) => {
                 self.reject(key, e, true);
@@ -655,6 +655,19 @@ impl ExportPlanner<'_> {
         };
         if let Err(e) = check_meta(&d.meta, ns, name) {
             self.reject(key, e, true);
+            return None;
+        }
+        // A restored controller will not replace a populated token signed
+        // by the other cluster. Check both stored forms before encryption.
+        if super::plan::legacy_sa_token(&secret)
+            || (secret.type_ == super::plan::LEGACY_TOKEN_TYPE
+                && secret
+                    .string_data
+                    .as_ref()
+                    .and_then(|data| data.get("token"))
+                    .is_some_and(|value| !value.is_empty()))
+        {
+            self.reject(key, format!("legacy ServiceAccount token Secret {ns}/{name} blocks rollback: replace it with projected credentials, roll out consumers and remove the populated Secret before exporting again"), true);
             return None;
         }
         if was_enc {
