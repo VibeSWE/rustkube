@@ -186,6 +186,9 @@ options:
   --node-labels <LIST>            extra Node labels KEY=VALUE[,…] (only labels upstream
                                   NodeRestriction lets a kubelet set)
   --fake-runtime                  in-memory fake container runtime (tests/sandboxes)
+  --insecure-registry <HOST:PORT> use HTTP for this loopback registry only (localhost,
+                                  127.0.0.0/8 or [::1], explicit port, repeatable).
+                                  Image pulls use HTTPS by default.
   --runtime-socket <PATH>         rustkube-rt API socket (default: /run/rustkube/rt.sock);
                                   run that rustkube-rt with --volume-root <data-dir>/kubelet/pods
                                   (hostPath volumes are passed as pinned SCM_RIGHTS fds)
@@ -501,6 +504,8 @@ pub struct AgentConfig {
     pub labels: BTreeMap<String, String>,
     /// Kubelet runtime.
     pub runtime: AgentRuntime,
+    /// Exact loopback registry authorities explicitly configured for HTTP.
+    pub insecure_registries: Vec<String>,
     /// Use the default pod network when the CNI conf dir has no config
     /// ([`default_network`]; cleared by `--cni-conf-dir` / `--no-default-cni`).
     pub default_cni: bool,
@@ -591,6 +596,7 @@ impl AgentConfig {
             lease_renew_interval: None,
             pod_overlay: PodNetworkSettings::default(),
             pod_overlay_given: cluster_settings::OverlayGiven::default(),
+            insecure_registries: Vec::new(),
             cluster_dns: Vec::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
             cluster_domain_explicit: false,
@@ -611,11 +617,17 @@ impl AgentConfig {
         self.data_dir.join("pki").join(CLIENT_CERT_FILE)
     }
 
+    fn registry_config(&self) -> Result<RegistryConfig, AgentError> {
+        RegistryConfig::for_loopback_http(&self.insecure_registries)
+            .map_err(|e| agent_err(e.to_string()))
+    }
+
     /// Validates the configuration.
     ///
     /// # Errors
     /// A human-readable reason.
     pub fn validate(&self) -> Result<(), AgentError> {
+        self.registry_config()?;
         if Identity::node(&self.node_name).is_err()
             || self.node_name.is_empty()
             || !self
@@ -728,6 +740,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut socket = None;
     let mut cni_conf = None;
     let mut cni_bin = None;
+    let mut insecure_registries = Vec::new();
     let mut fraction = None;
     let mut expiration = None;
     let mut cluster_dns = Vec::new();
@@ -851,6 +864,11 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 overlay_given.port = true;
             }
             "--vxlan-device" => pod_overlay.vxlan.device = pod_overlay::parse_device(&value)?,
+            "--insecure-registry" => {
+                if !insecure_registries.contains(&value) {
+                    insecure_registries.push(value);
+                }
+            }
             "--cluster-dns" => {
                 for ip in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
                     if ip.parse::<IpAddr>().is_err() {
@@ -963,6 +981,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 socket,
                 cni_conf,
                 cni_bin,
+                insecure_registries,
                 cluster_dns,
                 cluster_domain,
                 resolv_conf,
@@ -1024,6 +1043,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             socket,
             cni_conf,
             cni_bin,
+            insecure_registries,
             cluster_dns,
             cluster_domain,
             resolv_conf,
@@ -1054,6 +1074,7 @@ struct CommonFlags {
     socket: Option<PathBuf>,
     cni_conf: Option<PathBuf>,
     cni_bin: Option<PathBuf>,
+    insecure_registries: Vec<String>,
     cluster_dns: Vec<String>,
     cluster_domain: Option<String>,
     resolv_conf: Option<PathBuf>,
@@ -1080,6 +1101,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     cfg.pod_overlay_given = f.overlay_given;
     cfg.taints = f.taints;
     cfg.labels = f.labels;
+    cfg.insecure_registries = f.insecure_registries;
     cfg.cluster_dns = f.cluster_dns;
     cfg.cluster_domain_explicit = f.cluster_domain.is_some();
     if let Some(d) = f.cluster_domain {
@@ -2470,7 +2492,7 @@ impl AgentKubelet {
                     .clone()
                     .map(rk_kubelet::devices::DevicePluginsHandle::serve_dir);
                 let images = Arc::new(
-                    OciImageService::new(cfg.data_dir.join("images"), RegistryConfig::default())
+                    OciImageService::new(cfg.data_dir.join("images"), cfg.registry_config()?)
                         .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
                 );
                 let volumes = Arc::new(HostVolumeManager::new(&kcfg.root_dir, true));
@@ -5049,6 +5071,155 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[allow(clippy::unreachable)]
+    fn worker_registry(mode: &str, extra: &[&str]) -> RegistryConfig {
+        let mut argv = args(&[mode, "k", "--node-name", "worker"]);
+        argv.extend(args(extra));
+        match parse_args(&argv) {
+            Ok(AgentCommand::Run(cfg)) => cfg.registry_config().expect("validated registry"),
+            other => unreachable!("unexpected parse result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn insecure_registry_is_explicit_and_repeatable_in_both_worker_modes() {
+        for mode in ["--kubeconfig", "--bootstrap-kubeconfig"] {
+            assert!(worker_registry(mode, &[]).insecure_registries.is_empty());
+            let cfg = worker_registry(
+                mode,
+                &[
+                    "--insecure-registry=localhost:1",
+                    "--insecure-registry",
+                    "127.0.0.1:65535",
+                    "--insecure-registry",
+                    "[::1]:8080",
+                    "--insecure-registry",
+                    "localhost:1",
+                ],
+            );
+            assert_eq!(
+                cfg.insecure_registries,
+                ["localhost:1", "127.0.0.1:65535", "[::1]:8080"]
+            );
+        }
+    }
+
+    #[test]
+    fn insecure_registry_rejects_non_loopback_and_malformed_authorities() {
+        for invalid in [
+            "",
+            "localhost",
+            "localhost:",
+            "localhost:0",
+            "localhost:+1",
+            "localhost:65536",
+            "localhost:443/path",
+            "http://localhost:80",
+            "localhost.example:80",
+            "0.0.0.0:80",
+            "10.0.0.1:80",
+            "user:registry-secret@127.0.0.1:80",
+            "::1:80",
+            "[::]:80",
+        ] {
+            let parsed = parse_args(&args(&[
+                "--kubeconfig",
+                "k",
+                "--node-name",
+                "worker",
+                "--insecure-registry",
+                invalid,
+            ]));
+            assert!(
+                matches!(parsed, Err(e) if e.contains("--insecure-registry") && !e.contains("registry-secret")),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn insecure_registry_fetches_http_only_on_the_exact_worker_authority() {
+        use rustkube_oci::{ImageReference, MEDIA_TYPE_OCI_MANIFEST_V1, RegistryClient};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let ip = addr.to_string();
+        let localhost = format!("localhost:{}", addr.port());
+        let other_port = format!("localhost:{}", if addr.port() == 1 { 2 } else { 1 });
+        let manifest = r#"{
+            "schemaVersion": 2,
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "size": 2
+            },
+            "layers": []
+        }"#;
+        for (authority, selection, http) in [
+            (&localhost, None, false),
+            (&localhost, Some(&ip), false),
+            (&localhost, Some(&other_port), false),
+            (&localhost, Some(&localhost), true),
+            (&ip, Some(&ip), true),
+        ] {
+            let image = ImageReference::parse(&format!("{authority}/demo:v1")).expect("image");
+            let cfg = match selection {
+                None => worker_registry("--kubeconfig", &[]),
+                Some(host) => worker_registry("--kubeconfig", &["--insecure-registry", host]),
+            };
+            let client = RegistryClient::new(cfg).expect("registry client");
+            let serve = async {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                if !http {
+                    // TLS handshake record. Closing here must fail the fetch.
+                    assert_eq!(stream.read_u8().await.expect("TLS record"), 0x16);
+                    return;
+                }
+                let mut lines = BufReader::new(&mut stream).lines();
+                assert_eq!(
+                    lines.next_line().await.expect("request").as_deref(),
+                    Some("GET /v2/demo/manifests/v1 HTTP/1.1")
+                );
+                let mut saw_host = false;
+                loop {
+                    let line = lines
+                        .next_line()
+                        .await
+                        .expect("header")
+                        .expect("end of headers");
+                    if line.is_empty() {
+                        break;
+                    }
+                    saw_host |= line.eq_ignore_ascii_case(&format!("host: {authority}"));
+                }
+                assert!(saw_host, "expected the original Host header");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {MEDIA_TYPE_OCI_MANIFEST_V1}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}",
+                    manifest.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("respond");
+            };
+            let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(serve, client.fetch_manifest(&image, None))
+            })
+            .await
+            .expect("registry exchange timed out");
+            if http {
+                assert_eq!(
+                    result.expect("HTTP manifest").raw_bytes,
+                    manifest.as_bytes()
+                );
+            } else {
+                assert!(result.is_err());
+            }
+        }
     }
 
     #[test]

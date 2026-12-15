@@ -122,7 +122,9 @@ Options:
   --vxlan-port <PORT>          Its UDP port, open between Nodes (default: 8472); vxlan refuses
                                to start when a vxlan device (K3s flannel.1) holds it on our VNI
   --vxlan-device <NAME>        Its device (default: rk.vxlan)
-  --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
+  --insecure-registry <HOST:PORT>
+                               HTTP only for this loopback registry (localhost, 127.0.0.0/8
+                               or [::1], explicit port, repeatable). Defaults to HTTPS.
   --device-plugin-dir <PATH>   Device plugin dir: kubelet.sock is served there while the
                                runtime can create device nodes (default:
                                /var/lib/kubelet/device-plugins; empty: no device plugins)

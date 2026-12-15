@@ -27,6 +27,7 @@
 //!   `fsync` calls execute inside `tokio::task::spawn_blocking`.
 
 use std::io::Write as _;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -93,8 +94,8 @@ pub struct RegistryConfig {
     /// separate so the client can report **which** store's credential
     /// actually authenticated a pull ([`PullAuthOutcome`]).
     pub pod_auth: AuthStore,
-    /// Registry `host[:port]` entries allowed to use plaintext HTTP instead of HTTPS
-    /// (for local/air-gapped/test registries, e.g. `127.0.0.1:5000`, `localhost:5000`).
+    /// Exact loopback `host:port` entries allowed to use plaintext HTTP.
+    /// Each HTTP redirect or token endpoint must also be explicitly listed.
     pub insecure_registries: Vec<String>,
     /// Additional explicitly trusted token-server `host[:port]` entries permitted
     /// to receive Basic credentials or OAuth `identitytoken` refresh grants when
@@ -137,7 +138,52 @@ impl Default for RegistryConfig {
     }
 }
 
+/// Parse without DNS, including for localhost. Never echo invalid input because
+/// a mistakenly pasted URL may contain credentials.
+fn loopback_addresses(authority: &str) -> Result<Vec<SocketAddr>> {
+    let invalid = || {
+        Error::http(
+            "registry configuration",
+            "--insecure-registry requires a loopback HOST:PORT (localhost, 127.0.0.0/8 or [::1], port 1 to 65535)",
+        )
+    };
+    let (host, port) = authority.rsplit_once(':').ok_or_else(invalid)?;
+    if port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let port = port.parse::<u16>().map_err(|_err| invalid())?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(vec![
+            (Ipv4Addr::LOCALHOST, port).into(),
+            (Ipv6Addr::LOCALHOST, port).into(),
+        ]);
+    }
+    if host == "[::1]" {
+        return Ok(vec![(Ipv6Addr::LOCALHOST, port).into()]);
+    }
+    let ip = host
+        .parse::<Ipv4Addr>()
+        .ok()
+        .filter(Ipv4Addr::is_loopback)
+        .ok_or_else(invalid)?;
+    Ok(vec![(ip, port).into()])
+}
+
 impl RegistryConfig {
+    /// Build a node's HTTPS-default registry configuration. Only exact loopback
+    /// authorities with an explicit port may opt into HTTP.
+    pub fn for_loopback_http(registries: &[String]) -> Result<Self> {
+        let mut config = Self::default();
+        for registry in registries {
+            loopback_addresses(registry)?;
+            let registry = registry.to_ascii_lowercase();
+            if !config.insecure_registries.contains(&registry) {
+                config.insecure_registries.push(registry);
+            }
+        }
+        Ok(config)
+    }
+
     /// Marks a registry host (e.g. `127.0.0.1:5000` or `localhost:5000`) as plaintext HTTP.
     #[must_use]
     pub fn with_insecure_registry(mut self, registry: impl Into<String>) -> Self {
@@ -242,6 +288,10 @@ impl RegistryClient {
     /// Creates a new [`RegistryClient`] initialized with the `ring` TLS crypto
     /// provider and Mozilla `webpki-roots` trust anchors.
     pub fn new(config: RegistryConfig) -> Result<Self> {
+        // Public fields and the builder also allow callers to supply entries directly.
+        for registry in &config.insecure_registries {
+            loopback_addresses(registry)?;
+        }
         let mut root_store =
             RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for der in &config.extra_root_certs_der {
@@ -892,8 +942,27 @@ impl RegistryClient {
         let connect_timeout = safe_timeout_duration(self.config.connect_timeout);
         let request_timeout = safe_timeout_duration(self.config.request_timeout);
 
-        let connect_addr = format!("{}:{}", target.connect_host(), target.port);
-        let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(&connect_addr))
+        let connect_addr = format!("{}:{}", target.host, target.port);
+        // Check every plaintext hop, including redirects and token requests.
+        // Keep the requested Host header but bypass name resolution for HTTP.
+        let addresses = if target.is_https {
+            None
+        } else {
+            if !target.explicit_port || !self.config.is_insecure(&connect_addr) {
+                return Err(Error::http(
+                    "registry request",
+                    "HTTP destination is not explicitly allowed by --insecure-registry",
+                ));
+            }
+            Some(loopback_addresses(&connect_addr)?)
+        };
+        let connect = async {
+            match addresses.as_deref() {
+                Some(loopback) => TcpStream::connect(loopback).await,
+                None => TcpStream::connect(&connect_addr).await,
+            }
+        };
+        let tcp = tokio::time::timeout(connect_timeout, connect)
             .await
             .map_err(|elapsed| {
                 Error::http(
@@ -1241,10 +1310,6 @@ impl ParsedUrl {
         self.is_https == other.is_https && self.host == other.host && self.port == other.port
     }
 
-    fn connect_host(&self) -> &str {
-        self.host.as_str()
-    }
-
     fn tls_server_name(&self) -> &str {
         self.host
             .strip_prefix('[')
@@ -1254,7 +1319,7 @@ impl ParsedUrl {
 
     fn host_header(&self) -> String {
         let default_port = if self.is_https { 443 } else { 80 };
-        if self.explicit_port && self.port != default_port {
+        if self.explicit_port && (!self.is_https || self.port != default_port) {
             format!("{}:{}", self.host, self.port)
         } else {
             self.host.clone()
@@ -1298,6 +1363,35 @@ pub(crate) fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plaintext_registry_targets_are_numeric_loopback_only() {
+        assert_eq!(
+            loopback_addresses("localhost:80").unwrap(),
+            [
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 80)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 80))
+            ]
+        );
+        for host in ["127.1.2.3:1234", "[::1]:65535"] {
+            assert_eq!(
+                loopback_addresses(host).unwrap(),
+                [host.parse::<SocketAddr>().unwrap()]
+            );
+        }
+        for bad in [
+            "registry.example:80",
+            "localhost",
+            "[::]:80",
+            "localhost:0",
+            "127.0.0.1:+2",
+            "localhost:00080",
+        ] {
+            assert!(
+                RegistryClient::new(RegistryConfig::default().with_insecure_registry(bad)).is_err()
+            );
+        }
+    }
 
     #[test]
     fn parsed_url_rejects_invalid_ports_and_handles_query_relative_redirect() {
