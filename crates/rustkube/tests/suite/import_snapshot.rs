@@ -3464,42 +3464,44 @@ fn name_254() -> Refusal {
     slim_things(&group, "must be no more than 253 characters")
 }
 
-/// F-329 A2-R7-2: a v1 CRD bundle document with `scope` twice.
-fn bundle_scope_twice() -> Refusal {
-    let text = String::from_utf8(things_crd()).unwrap();
-    assert!(text.contains(r#""scope":"Cluster""#));
-    let raw = text.replacen(
-        r#""scope":"Cluster""#,
-        r#""scope":"Cluster","scope":"Namespaced""#,
-        1,
+/// F-329 A2-R8-1: upstream's stored v1beta1 CRD with a pending listKind rename
+/// (`spec.names.listKind` set, `status.acceptedNames.listKind` still the old one).
+fn beta_pending_list_kind() -> Refusal {
+    let raw = fixture_text_with(
+        "oldies.stored.json",
+        r#""names":{"plural":"oldies","kind":"Oldie"}"#,
+        r#""names":{"plural":"oldies","kind":"Oldie","listKind":"OldieCollection"}"#,
     );
-    let mut r = Refusal::new(
-        "things.example.com",
-        raw.into_bytes(),
-        "duplicate member `scope`",
-    )
-    .cr(("/registry/example.com/things/t1", thing_cr()));
-    // The definition registers no kind, so its custom resource is unkeyed.
-    r.bundle_keys_cr = false;
-    r
+    let reason = "status.acceptedNames.listKind `OldieList` is not spec.names.listKind";
+    Refusal::new("oldies.example.com", raw, reason).cr(oldie_cr())
 }
 
-/// F-329 A2-R7-2: the same, as the untyped item of a typed list.
-fn typed_list_item_scope_twice() -> Refusal {
-    let item = without_type_meta(serde_json::from_slice(&things_crd()).unwrap()).to_string();
-    let item = item.replacen(
-        r#""scope":"Cluster""#,
-        r#""scope":"Cluster","scope":"Namespaced""#,
-        1,
-    );
-    let list = format!(
-        r#"{{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinitionList","metadata":{{}},"items":[{item}]}}"#
-    );
+/// F-329 A2-R8-1: a v1 CRD without `metadata.uid`.
+fn crd_without_uid() -> Refusal {
+    let mut v: Value = serde_json::from_slice(&things_crd()).unwrap();
+    v["metadata"].as_object_mut().unwrap().remove("uid");
+    let raw = serde_json::to_vec(&v).unwrap();
+    Refusal::new("things.example.com", raw, "missing metadata.uid")
+        .cr(("/registry/example.com/things/t1", thing_cr()))
+}
+
+/// The `things` CRD bundle text with `metadata.generation` spelled `spelling`.
+fn things_generation(spelling: &str) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(&things_crd()).unwrap();
+    v["metadata"]["generation"] = json!("GENERATION");
+    let text = serde_json::to_string(&v).unwrap();
+    text.replacen(r#""GENERATION""#, spelling, 1).into_bytes()
+}
+
+/// F-329 A2-R8-6: a v1 bundle CRD with `metadata.generation` spelled as a float
+/// zero (`-0.0`, `-0e0`): refused like any fraction, never read as an integer.
+fn bundle_generation_float_zero(spelling: &str) -> Refusal {
     Refusal::new(
         "things.example.com",
-        list.into_bytes(),
-        "duplicate member `scope`",
+        things_generation(spelling),
+        "cannot unmarshal number",
     )
+    .cr(("/registry/example.com/things/t1", thing_cr()))
 }
 
 crd_refusals! {
@@ -3539,8 +3541,13 @@ crd_refusals! {
     crd_name_of_254_bytes_bundle => name_254(), Bundle;
     crd_name_of_254_bytes_etcd => name_254(), Etcd;
     crd_name_of_254_bytes_kine => name_254(), Kine;
-    bundle_crd_with_scope_twice => bundle_scope_twice(), Bundle;
-    bundle_typed_list_item_with_scope_twice => typed_list_item_scope_twice(), Bundle;
+    beta_crd_pending_list_kind_rename_etcd => beta_pending_list_kind(), Etcd;
+    beta_crd_pending_list_kind_rename_kine => beta_pending_list_kind(), Kine;
+    crd_without_uid_bundle => crd_without_uid(), Bundle;
+    crd_without_uid_etcd => crd_without_uid(), Etcd;
+    crd_without_uid_kine => crd_without_uid(), Kine;
+    bundle_crd_generation_negative_zero_fraction => bundle_generation_float_zero("-0.0"), Bundle;
+    bundle_crd_generation_negative_zero_exponent => bundle_generation_float_zero("-0e0"), Bundle;
 }
 
 /// F-329 A2-R7-1 control: a 253-byte name (the most a DNS-1123 subdomain holds)
@@ -3563,51 +3570,215 @@ fn crd_name_of_253_bytes_imports() {
     }
 }
 
-/// F-329 A2-R7-2 controls: a repeated member in a list envelope, in the own
-/// `kind` of a definition (not identifiable), in an unrelated ConfigMap, and a
-/// definition with a repeated member next to another copy of it, are corrupt
-/// input (exit 3) with or without `--skip-rejects`, and nothing is installed.
-#[test]
-fn bundle_duplicates_outside_one_definition_are_corrupt() {
-    let root = test_dir("import-crd-dup-corrupt");
-    let things = String::from_utf8(things_crd()).unwrap();
-    let twice = things.replacen(
-        r#""scope":"Cluster""#,
-        r#""scope":"Cluster","scope":"Namespaced""#,
-        1,
-    );
-    let kind = r#""kind":"CustomResourceDefinition""#;
-    let cases = [
-        (
-            "envelope",
-            format!(
-                r#"{{"apiVersion":"v1","kind":"List","metadata":{{}},"metadata":{{}},"items":[{things}]}}"#
-            ),
-        ),
-        (
-            "own-kind",
-            things.replacen(kind, &format!("{kind},{kind}"), 1),
-        ),
-        (
-            "configmap",
-            format!(
-                "{things}\n{}",
-                KEEP_CM.replacen(r#""a":"b""#, r#""a":"b","a":"c""#, 1)
-            ),
-        ),
-        ("conflicting-copy", format!("{things}\n{twice}")),
-    ];
-    for (label, text) in cases {
-        let file = write_fixture(&root, &format!("{label}.json"), text.as_bytes());
-        for (mode, flags) in [("import", &[][..]), ("skip", &["--skip-rejects"][..])] {
-            let dd = root.join(format!("dd-{label}-{mode}"));
-            let mut args = vec![s(&file), "--data-dir", s(&dd)];
-            args.extend_from_slice(flags);
-            let (code, v, err) = import(&args);
-            assert!(
-                code == 3 && !dd.exists(),
-                "{label}/{mode}: exited {code}: {v} {err}"
-            );
-        }
+/// F-329 r13 (A): `text` as a bundle is corrupt input (exit 3, kind `corrupt`)
+/// with or without `--skip-rejects`, nothing installed, the error holding `want`
+/// (the document, the path and the key). Returns the message without serde's
+/// position suffix.
+fn assert_bundle_corrupt(label: &str, text: &str, want: &str) -> String {
+    let root = test_dir(label);
+    let file = write_fixture(&root, "src.json", text.as_bytes());
+    let mut msg = String::new();
+    for (mode, flags) in [("import", &[][..]), ("skip", &["--skip-rejects"][..])] {
+        let dd = root.join(format!("dd-{mode}"));
+        let mut args = vec![s(&file), "--data-dir", s(&dd)];
+        args.extend_from_slice(flags);
+        let (code, v, err) = import(&args);
+        let m = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            code == 3 && v["error"]["kind"] == "corrupt" && !dd.exists() && m.contains(want),
+            "{label}/{mode}: exited {code}: {v} {err}"
+        );
+        msg = m
+            .rsplit_once(" at line ")
+            .map_or(m, |(head, _)| head)
+            .to_owned();
     }
+    msg
+}
+
+/// The `things` CRD bundle text with `from` replaced by `to` (once).
+fn things_text(from: &str, to: &str) -> String {
+    let text = String::from_utf8(things_crd()).unwrap();
+    assert!(text.contains(from), "{from}");
+    text.replacen(from, to, 1)
+}
+
+/// The `things` CRD with a schema `example` spelled `example` (raw JSON text).
+fn things_with_example(example: &str) -> String {
+    let mut v: Value = serde_json::from_slice(&things_crd()).unwrap();
+    v["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["example"] = json!("EXAMPLE");
+    let text = serde_json::to_string(&v).unwrap();
+    text.replacen(r#""EXAMPLE""#, example, 1)
+}
+
+/// A `List` document (collection revision `rv`) holding `items`.
+fn list_of(rv: &str, items: &str) -> String {
+    format!(
+        r#"{{"apiVersion":"v1","kind":"List","metadata":{{"resourceVersion":"{rv}"}},"items":[{items}]}}"#
+    )
+}
+
+const SCOPE: &str = r#""scope":"Cluster""#;
+const SCOPE_TWICE: &str = r#""scope":"Cluster","scope":"Namespaced""#;
+const SCOPE_TWICE_SWAPPED: &str = r#""scope":"Namespaced","scope":"Cluster""#;
+
+/// One `#[test]` per bundle-duplicate case: corrupt, naming document, path, key.
+macro_rules! bundle_corrupt {
+    ($($test:ident => $text:expr, $want:expr;)*) => {$(
+        #[test]
+        fn $test() {
+            assert_bundle_corrupt(stringify!($test), &$text, $want);
+        }
+    )*};
+}
+
+bundle_corrupt! {
+    bundle_dup_in_a_list_envelope => format!(
+        r#"{{"apiVersion":"v1","kind":"List","metadata":{{}},"metadata":{{}},"items":[{}]}}"#,
+        String::from_utf8(things_crd()).unwrap()
+    ), "JSON bundle document 1: duplicate key `metadata` in one object at the top level";
+    bundle_dup_own_kind_of_a_crd => things_text(
+        r#""kind":"CustomResourceDefinition""#,
+        r#""kind":"CustomResourceDefinition","kind":"CustomResourceDefinition""#,
+    ), "JSON bundle document 1: duplicate key `kind` in one object at the top level";
+    bundle_dup_in_a_crd => format!("{}\n{KEEP_CM}", things_text(SCOPE, SCOPE_TWICE)),
+        "JSON bundle document 1: duplicate key `scope` in one object at spec ";
+    bundle_dup_in_a_typed_list_crd_item => {
+        let item = without_type_meta(serde_json::from_slice(&things_crd()).unwrap())
+            .to_string()
+            .replacen(SCOPE, SCOPE_TWICE, 1);
+        let list = r#"{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinitionList","metadata":{},"items":[ITEM]}"#
+            .replacen("ITEM", &item, 1);
+        format!("{list}\n{KEEP_CM}")
+    }, "JSON bundle document 1: duplicate key `scope` in one object at items[0].spec ";
+    bundle_dup_deep_in_a_crd_example => format!(
+        "{}\n{KEEP_CM}",
+        things_with_example(r#"{"spec":{"size":1,"size":2}}"#)
+    ), "JSON bundle document 1: duplicate key `size` in one object at spec.versions[0].schema.openAPIV3Schema.example.spec ";
+    bundle_dup_in_a_custom_resource => format!(
+        "{}\n{}\n{KEEP_CM}",
+        String::from_utf8(things_crd()).unwrap(),
+        String::from_utf8(thing_cr()).unwrap().replacen(r#""name":"t1""#, r#""name":"t1","name":"t1""#, 1)
+    ), "JSON bundle document 2: duplicate key `name` in one object at metadata ";
+    bundle_dup_in_a_configmap => format!(
+        "{}\n{}",
+        String::from_utf8(things_crd()).unwrap(),
+        KEEP_CM.replacen(r#""a":"b""#, r#""a":"b","a":"c""#, 1)
+    ), "JSON bundle document 2: duplicate key `a` in one object at data ";
+    bundle_dup_crd_next_to_a_clean_copy => format!(
+        "{}\n{}",
+        String::from_utf8(things_crd()).unwrap(),
+        things_text(SCOPE, SCOPE_TWICE)
+    ), "JSON bundle document 2: duplicate key `scope` in one object at spec ";
+}
+
+/// F-329 A2-R8-3/R8-4 and r13 (A): swapping the two values of a repeated member
+/// never changes the result: a definition's `scope`, a list item's revision
+/// (`11` above the list's `10` first, or `9` first), and two conflicting
+/// definitions that both repeat `scope`.
+#[test]
+fn bundle_duplicate_order_never_changes_the_result() {
+    let item = |rvs: &str| {
+        things_text(
+            r#""generation":1"#,
+            &format!(r#""generation":1,"resourceVersion":{rvs}"#),
+        )
+    };
+    // `resourceVersion` goes inside `metadata`, next to `generation`.
+    let rv_first = list_of("10", &item(r#""11","resourceVersion":"9""#));
+    let rv_second = list_of("10", &item(r#""9","resourceVersion":"11""#));
+    let other_uid = |t: String| {
+        t.replacen(
+            "c0000000-0000-4000-8000-0000000000f1",
+            "c0000000-0000-4000-8000-0000000000ff",
+            1,
+        )
+    };
+    let pairs = [
+        (
+            "scope",
+            format!("{}\n{KEEP_CM}", things_text(SCOPE, SCOPE_TWICE)),
+            format!("{}\n{KEEP_CM}", things_text(SCOPE, SCOPE_TWICE_SWAPPED)),
+            "JSON bundle document 1: duplicate key `scope` in one object at spec ",
+        ),
+        (
+            "item-rv",
+            format!("{rv_first}\n{KEEP_CM}"),
+            format!("{rv_second}\n{KEEP_CM}"),
+            "JSON bundle document 1: duplicate key `resourceVersion` in one object at items[0].metadata ",
+        ),
+        (
+            "two-marked-copies",
+            format!(
+                "{}\n{}\n{KEEP_CM}",
+                things_text(SCOPE, SCOPE_TWICE),
+                other_uid(things_text(SCOPE, SCOPE_TWICE))
+            ),
+            format!(
+                "{}\n{}\n{KEEP_CM}",
+                other_uid(things_text(SCOPE, SCOPE_TWICE)),
+                things_text(SCOPE, SCOPE_TWICE)
+            ),
+            "JSON bundle document 1: duplicate key `scope` in one object at spec ",
+        ),
+    ];
+    for (label, a, b, want) in pairs {
+        let first = assert_bundle_corrupt(&format!("import-dup-order-{label}-a"), &a, want);
+        let second = assert_bundle_corrupt(&format!("import-dup-order-{label}-b"), &b, want);
+        assert_eq!(first, second, "{label}: the order changed the result");
+    }
+}
+
+/// F-329 A2-R8-3 control: a unique item revision above its list's collection
+/// revision stays corrupt (an inconsistent export).
+#[test]
+fn bundle_item_above_its_list_revision_stays_corrupt() {
+    let item = things_text(
+        r#""generation":1"#,
+        r#""generation":1,"resourceVersion":"11""#,
+    );
+    let text = format!("{}\n{KEEP_CM}", list_of("10", &item));
+    assert_bundle_corrupt(
+        "import-item-rv-above-list",
+        &text,
+        "resourceVersion is above its list's collection resourceVersion 10",
+    );
+}
+
+/// F-329 A2-R8-5: a literal `\u0000rk-migrate:repeated-members` key, once, in a
+/// schema `example` is ordinary JSON: the bundle imports and keeps it.
+#[test]
+fn bundle_crd_with_a_literal_marker_like_example_key_imports() {
+    let root = test_dir("import-crd-literal-marker-key");
+    let text = format!(
+        "{}\n{KEEP_CM}",
+        things_with_example(r#"{"\u0000rk-migrate:repeated-members":1}"#)
+    );
+    let file = write_fixture(&root, "src.json", text.as_bytes());
+    let dd = root.join("dd");
+    let (code, v, err) = import(&[s(&file), "--data-dir", s(&dd)]);
+    assert!(code == 0 && dd.exists(), "exited {code}: {v} {err}");
+    let (_, kvs) = entries(&open_imported(&dd));
+    let crd = &kvs[&format!("{CRD_KEY}things.example.com")];
+    assert!(
+        crd.value
+            .windows(27)
+            .any(|w| w == b"rk-migrate:repeated-members"),
+        "the example key was dropped"
+    );
+}
+
+/// F-329 A2-R8-6: a v1 bundle CRD with `metadata.generation` spelled `-0` (an
+/// integer token, 0 as upstream reads it) imports.
+#[test]
+fn bundle_crd_generation_negative_zero_imports() {
+    let root = test_dir("import-crd-generation-negative-zero");
+    let mut text = things_generation("-0");
+    assert!(text.windows(15).any(|w| w == br#""generation":-0"#));
+    text.push(b'\n');
+    text.extend_from_slice(KEEP_CM.as_bytes());
+    let file = write_fixture(&root, "src.json", &text);
+    let dd = root.join("dd");
+    let (code, v, err) = import(&[s(&file), "--data-dir", s(&dd)]);
+    assert!(code == 0 && dd.exists(), "exited {code}: {v} {err}");
 }
