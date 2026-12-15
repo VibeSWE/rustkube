@@ -667,3 +667,84 @@ async fn f340_r4_8_an_unstarted_orphan_keeps_its_retry() {
     );
     h.kubelet.shutdown().await;
 }
+
+fn rule(action: &str, code: i32) -> v1::ContainerRestartRule {
+    v1::ContainerRestartRule {
+        action: action.to_owned(),
+        exit_codes: Some(Box::new(v1::ContainerRestartRuleOnExitCodes {
+            operator: "In".to_owned(),
+            values: vec![code],
+        })),
+    }
+}
+
+/// F340-R4-12: an `OnFailure` pod's regular init container overridden to
+/// `Never` turns CRI-unknown; on the stop it exits 0 at once. Upstream
+/// counts the unknown init as failed (kuberuntime_container.go:1244-1262):
+/// the app never starts and the pod fails — also with a `Restart` rule for
+/// code 1 (no exit code is fabricated for the rule).
+#[tokio::test(start_paused = true)]
+async fn f340_r4_12_an_unknown_never_init_never_authorizes_the_app() {
+    for with_rule in [false, true] {
+        let h = Harness::start().await;
+        let mut setup = container("setup");
+        setup.restart_policy = Some("Never".to_owned());
+        if with_rule {
+            setup.restart_policy_rules = vec![rule("Restart", 1)];
+        }
+        let mut p = pod("init", vec![container("app")]);
+        p.spec.restart_policy = "OnFailure".to_owned();
+        p.spec.init_containers = vec![setup];
+        let uid = h.create_pod(&p).metadata.uid;
+        wait_until("setup running", Duration::from_secs(60), || {
+            h.containers_named(&uid, "setup")
+                .iter()
+                .any(ContainerInfo::is_running)
+        })
+        .await;
+        let id = h.containers_named(&uid, "setup")[0].id.clone();
+        h.rt.set_unknown(&id);
+        wait_until("unknown setup stopped", Duration::from_secs(60), || {
+            !h.ops_matching("stop_unknown setup#0").is_empty()
+        })
+        .await;
+        h.rt.resolve_unknown(&id, 0);
+        wait_until("pod failed", Duration::from_secs(120), || {
+            h.pod("init").is_some_and(|p| p.status.phase == "Failed")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(
+            starts(&h, "app").is_empty() && starts(&h, "setup") == ["start setup#0"],
+            "rule={with_rule}: {:?}",
+            h.rt.op_names()
+        );
+        h.kubelet.shutdown().await;
+    }
+}
+
+/// F340-R4-13: a pod-`Always` app overridden to `Never` with a
+/// `RestartAllContainers` rule for exit 42 exits 42: never a final exit —
+/// it runs again and the pod never fails. ([parity] the whole-pod reset is
+/// not implemented: filed separately.)
+#[tokio::test(start_paused = true)]
+async fn f340_r4_13_a_restart_all_rule_is_a_restart() {
+    let h = Harness::start().await;
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(1), 42),
+    );
+    let mut app = container("app");
+    app.restart_policy = Some("Never".to_owned());
+    app.restart_policy_rules = vec![rule("RestartAllContainers", 42)];
+    h.create_pod(&pod("svc", vec![app]));
+    wait_until("app ran again", Duration::from_secs(300), || {
+        starts(&h, "app").iter().any(|s| s == "start app#1")
+    })
+    .await;
+    assert_ne!(
+        h.pod("svc").map(|p| p.status.phase),
+        Some("Failed".to_owned())
+    );
+    h.kubelet.shutdown().await;
+}

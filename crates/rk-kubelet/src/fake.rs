@@ -3007,7 +3007,8 @@ impl PodRuntime for FakeRuntime {
                     c.info.exit = Some(ContainerExit {
                         code: 128,
                         signal: 0,
-                        reason: "Error".to_owned(),
+                        // As the rt adapter renders it (F340-R4-9).
+                        reason: "StartError".to_owned(),
                         finished_ns: now,
                     });
                     let uid = c.info.pod_uid.clone();
