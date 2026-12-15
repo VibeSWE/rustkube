@@ -1931,8 +1931,11 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(outcome);
         }
         // F-340: the journal is seeded (and durable) before any status is
-        // published, any sandbox created, anything started or stopped.
-        Box::pin(self.ensure_journal()).await?;
+        // published, any sandbox created, anything started or stopped
+        // (`Self::no_start_gate` seeds it first).
+        if let Some(outcome) = Box::pin(self.no_start_gate()).await? {
+            return Ok(outcome);
+        }
         if let Some(since) = self.st.sandbox_ready_since {
             Box::pin(self.reconcile_sandbox(since)).await?;
         }
@@ -2024,6 +2027,12 @@ impl<E: KubeletEnv> Worker<E> {
     /// not done even if every container is currently terminated.
     fn restart_in_flight(&self, status: &v1::PodStatus) -> bool {
         let policy = restart_policy(&self.pod);
+        if app_containers(&self.pod)
+            .iter()
+            .any(|c| self.owes_replacement(&c.name))
+        {
+            return true;
+        }
         status.container_statuses.iter().any(|s| {
             let one_shot =
                 find_spec(&self.pod, &s.name).is_none_or(|(c, _)| !restarts_on_failure(c, policy));
@@ -5012,6 +5021,84 @@ impl<E: KubeletEnv> Worker<E> {
         self.sh.prior_ckpt.record_journal(&self.uid, &entries)
     }
 
+    /// F340-R4-2 / R4-4 (after the journal is seeded and durable,
+    /// [`Self::ensure_journal`]): upstream `SyncPod` generates the pod status first
+    /// and returns, before any sandbox or container work, when its phase is
+    /// terminal (kubelet.go:2107-2125). Before a sandbox is ready, a pod
+    /// that ran before (a journal, or a published container status) has
+    /// its status generated from the runtime listing, the journal (a
+    /// durable real exit renders as observed, [`Self::view`]) and the
+    /// published status (a missing container folded as upstream does), with
+    /// every container this worker will start counted as restarting
+    /// ([`Self::will_start`]); a terminal phase is published and the worker
+    /// terminates: nothing is created or started. Any other phase is
+    /// published too when the runtime lists none of the pod's containers
+    /// (upstream `SetPodStatus` precedes the runtime's `SyncPod`: a
+    /// vanished running container is reported, 137
+    /// `ContainerStatusUnknown`, before its replacement starts); like
+    /// upstream's asynchronous status manager, a failed write of a
+    /// non-terminal status never holds back the container work.
+    async fn no_start_gate(&mut self) -> Result<Option<Outcome>> {
+        Box::pin(self.ensure_journal()).await?;
+        if self.st.sandbox_ready_since.is_some()
+            || (self.st.journal.is_empty() && published_statuses(&self.pod).next().is_none())
+        {
+            return Ok(None);
+        }
+        let status = Box::pin(self.generate_status(false)).await?;
+        if !is_terminal_phase(&status.phase) {
+            // Only over a runtime that holds none of the pod's containers:
+            // a listed one is reported once adopted (readiness seeded,
+            // its state reconciled), never from this pre-adoption status.
+            if self.list_groups().await.is_ok_and(|g| g.is_empty()) {
+                Box::pin(self.write_status(false)).await.ok();
+            }
+            return Ok(None);
+        }
+        let status = Box::pin(self.write_status(false)).await?;
+        if !is_terminal_phase(&status.phase) {
+            return Ok(None);
+        }
+        self.st.terminal = true;
+        Ok(Some(Outcome::Terminate))
+    }
+
+    /// F-330 (2) / F340-R4-10: app container `c`, which the runtime holds no
+    /// record of, is (re)started by this worker — the phase counts it as
+    /// restarting, never as a final exit: a full wipe reruns it, or its
+    /// journal attempt is not final (a start in progress, a lost attempt the
+    /// policy restarts, a durable replacement obligation: [`Self::wants_restart`]),
+    /// unless it is held ([`Self::held`]) or the pod is being deleted.
+    fn will_start(&self, c: &v1::Container) -> bool {
+        if self.pod.metadata.deletion_timestamp.is_some() {
+            return false;
+        }
+        match self.st.journal.get(&c.name) {
+            None => self.st.wiped.contains(&c.name),
+            Some(e) if e.held && !self.always_restarts(&c.name) => false,
+            Some(e) => {
+                let x = e.info(&self.uid);
+                x.state != ContainerRunState::Exited || self.wants_restart(c, &x)
+            }
+        }
+    }
+
+    /// F340-R4-10: a replacement of app container `name` is still owed by
+    /// its durable journal obligation (forced whatever the policy, or a
+    /// replacement of a stopped attempt the policy restarts, or a recorded
+    /// `RestartContainer` resize), whether or not the runtime lists an
+    /// incarnation: the pod is not done. The obligation rides on the
+    /// replacement's intent and ends once it is observed past it
+    /// ([`Entry::observe`]).
+    fn owes_replacement(&self, name: &str) -> bool {
+        let Some(e) = self.st.journal.get(name) else {
+            return false;
+        };
+        let restarts = find_spec(&self.pod, name)
+            .is_some_and(|(c, _)| restarts_on_failure(c, restart_policy(&self.pod)));
+        e.forced || (e.replace && restarts) || self.replace_forced(&e.current.id)
+    }
+
     /// F-340: before this worker publishes a status, creates a sandbox, or
     /// starts or stops anything: the pod's journal is loaded, reconciled
     /// with a successful runtime listing, seeded when the pod has none
@@ -5044,7 +5131,8 @@ impl<E: KubeletEnv> Worker<E> {
         // Upstream `SyncPod` starts nothing for a pod whose API phase, or
         // whose phase generated over the empty runtime, is terminal
         // (kubelet.go:2121-2124): that pod keeps its history.
-        let wiped = self.total_loss(&journal, &groups)
+        let lost = self.total_loss(&journal, &groups);
+        let wiped = lost
             && !is_terminal_phase(&pod.status.phase)
             && !is_terminal_phase(crate::status::phase_over_empty_runtime(&pod));
         let uncertain = self.sh.prior_ckpt.uncertain(&self.uid);
@@ -5063,11 +5151,14 @@ impl<E: KubeletEnv> Worker<E> {
                 }
                 rerun.push(ps.name.clone());
             }
-        } else if journal.is_empty() {
+        } else if journal.is_empty() && !lost {
             restarting = self
                 .seed_uninitialized(&mut journal, &groups, uncertain)
                 .await;
         }
+        // A full wipe whose generated phase is terminal seeds nothing: the
+        // no-start gate publishes that phase before any sandbox or
+        // container work (F340-R4-2, `Self::no_start_gate`).
         self.st.journal = journal;
         self.reconcile_entries(&groups);
         self.st.journal_ready = true;
@@ -6588,6 +6679,18 @@ impl<E: KubeletEnv> Worker<E> {
         let (current_carried, mut last_state_carried) = (None, None);
         let (quiet_current, mut quiet_previous) = (false, false);
         if let Some(e) = self.st.journal.get(&c.name) {
+            // F340-R4-4: a durably observed real exit (never a recovery
+            // guess, never a held seed) of an attempt the runtime no longer
+            // lists renders as observed, so a delayed publication converges
+            // on the terminal result; a truly unknown loss keeps upstream's
+            // 137 rendering from the published status.
+            if inc.current.is_none()
+                && e.current.phase == Phase::Exited
+                && !quiet_attempt(&e.current)
+                && !e.held
+            {
+                inc.current = Some(e.info(&self.uid));
+            }
             let rt_attempt = inc.current.as_ref().map(|x| x.attempt);
             if inc.previous.is_none()
                 && rt_attempt == Some(e.current.attempt)
@@ -6609,14 +6712,19 @@ impl<E: KubeletEnv> Worker<E> {
         // A stale waiting reason never masks a running container.
         let waiting = waiting.filter(|_| running.is_none());
         let never = !restarts_on_failure(c, restart_policy(&self.pod));
+        let app = find_spec(&self.pod, &c.name).is_some_and(|(_, init)| !init);
         let restart_pending = !terminating
-            && inc.current.as_ref().is_some_and(|x| {
-                x.state == ContainerRunState::Exited
-                    && (self.st.spec_changed.contains(&x.id)
-                        || (!never
-                            && (self.st.probe_killed.contains(&x.id)
-                                || self.journal_replace(&x.id))))
-            });
+            && match inc.current.as_ref() {
+                Some(x) => {
+                    x.state == ContainerRunState::Exited
+                        && (self.st.spec_changed.contains(&x.id)
+                            || (app && self.owes_replacement(&c.name))
+                            || (!never
+                                && (self.st.probe_killed.contains(&x.id)
+                                    || self.journal_replace(&x.id))))
+                }
+                None => app && self.will_start(c),
+            };
         let started_image = inc
             .current
             .as_ref()
@@ -6843,6 +6951,29 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     async fn write_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
+        let status = Box::pin(self.generate_status(terminating)).await?;
+        if self.st.term_pending && (terminating || is_terminal_phase(&status.phase)) {
+            // Never publish a terminal phase — nor the final status of a
+            // terminating pod — with a message that is not final yet
+            // (bounded: see `TERM_LOG_DRAIN_WAIT`; cleanup waits for it in
+            // `write_terminating_status`).
+            return Ok(status);
+        }
+        let owns_disruption = self.kubelet_disruption().is_some();
+        if let crate::status::StatusWrite::Gone = self
+            .sh
+            .status
+            .sync_with_disruption_target(&self.pod, &status, owns_disruption)
+            .await?
+        {
+            self.removed = true;
+        }
+        Ok(status)
+    }
+
+    /// The pod status this worker would publish now (upstream
+    /// `generateAPIPodStatus`), nothing published.
+    async fn generate_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
         self.st.term_pending = false;
         let observed = self.st.sandbox_attempted || self.kubelet_disruption().is_some();
         let groups = if observed {
@@ -6945,22 +7076,6 @@ impl<E: KubeletEnv> Worker<E> {
             && !self.st.sandbox_withheld
         {
             preserve_unobserved_container_statuses(&pod.status, &mut status, &unobserved);
-        }
-        if self.st.term_pending && (terminating || is_terminal_phase(&status.phase)) {
-            // Never publish a terminal phase — nor the final status of a
-            // terminating pod — with a message that is not final yet
-            // (bounded: see `TERM_LOG_DRAIN_WAIT`; cleanup waits for it in
-            // `write_terminating_status`).
-            return Ok(status);
-        }
-        let owns_disruption = self.kubelet_disruption().is_some();
-        if let crate::status::StatusWrite::Gone = self
-            .sh
-            .status
-            .sync_with_disruption_target(&pod, &status, owns_disruption)
-            .await?
-        {
-            self.removed = true;
         }
         Ok(status)
     }
