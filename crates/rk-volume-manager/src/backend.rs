@@ -25,6 +25,9 @@ pub enum CsiOperation {
     Publish {
         /// Pod the publication is for.
         pod: PodUid,
+        /// Refresh of a confirmed live publication, independent of
+        /// the first device use gate.
+        live: bool,
     },
 }
 
