@@ -50,14 +50,18 @@ if [[ -n "$cflag" ]]; then
     done
 fi
 
-# Linux ELF linker hygiene: section GC, safe ICF, RELR compact relative relocs,
-# and hot/cold .text prefix preservation for minimal RssFile page working sets.
+# Linux ELF linker hygiene: section GC, safe ICF, optional RELR compact relative
+# relocs (decoupled from lld via RUSTKUBE_USE_RELR so glibc 2.35 builds still
+# get lld + safe ICF + text-section-prefix ordering), and hot/cold .text prefix
+# preservation for minimal RssFile page working sets.
 if [[ "$target" == *-linux-* ]]; then
     append_rustflag "-Clink-arg=-Wl,--gc-sections"
     if [[ "${RUSTKUBE_USE_LLD:-1}" == "1" ]] && command -v ld.lld >/dev/null 2>&1; then
         append_rustflag "-Clink-arg=-fuse-ld=lld"
         append_rustflag "-Clink-arg=-Wl,--icf=safe"
-        append_rustflag "-Clink-arg=-Wl,-z,pack-relative-relocs"
+        if [[ "${RUSTKUBE_USE_RELR:-1}" == "1" ]]; then
+            append_rustflag "-Clink-arg=-Wl,-z,pack-relative-relocs"
+        fi
         append_rustflag "-Clink-arg=-Wl,-z,keep-text-section-prefix"
     fi
 fi

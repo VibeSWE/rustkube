@@ -975,34 +975,44 @@ fn multi_frame_zstd_with_skippable_frame_extracts_all_frames_and_matches_diff_id
     drop(std::fs::remove_dir_all(&work));
 }
 
-/// Encodes `payload` as a multi-segment zstd frame whose header declares a window of
-/// `1 << window_log` bytes (Window_Descriptor exponent = `window_log - 10`, mantissa 0).
-fn encode_zstd_frame_with_window(window_log: u8, payload: &[u8]) -> Vec<u8> {
+/// Encodes `payload` as a multi-segment zstd frame with explicit RFC 8878
+/// `Window_Descriptor` `(window_log, mantissa)` and optional 4-byte FCS.
+fn encode_zstd_frame_with_window_desc(
+    window_log: u8,
+    mantissa: u8,
+    with_fcs: bool,
+    payload: &[u8],
+) -> Vec<u8> {
     assert!((10..=41).contains(&window_log));
-    let mut out = Vec::with_capacity(payload.len() + 16);
+    assert!(mantissa <= 7);
+    let mut out = Vec::with_capacity(payload.len() + 20);
     out.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-    // Frame_Header_Descriptor: FCS_Flag=0, Single_Segment=0, no checksum, no dictionary.
-    out.push(0x00);
-    out.push((window_log - 10) << 3);
+    // Frame_Header_Descriptor: Single_Segment=0, optional FCS_Flag=2 (4-byte FCS).
+    out.push(if with_fcs { 0x80 } else { 0x00 });
+    out.push(((window_log - 10) << 3) | mantissa);
+    if with_fcs {
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    }
     let hdr = 1u32 | ((payload.len() as u32) << 3); // Last_Block=1, Raw block.
     out.extend_from_slice(&hdr.to_le_bytes()[..3]);
     out.extend_from_slice(payload);
     out
 }
 
-fn unpack_zstd_with_window(label: &str, window_log: u8) -> rustkube_oci::Result<()> {
-    let mut tb = TarBuilder::new();
-    tb.add_file("w.txt", 0o644, b"window");
-    let raw_tar = tb.finish();
+fn unpack_zstd_bytes(
+    label: &str,
+    zst: &[u8],
+    expected_diff_id: Option<Digest>,
+) -> rustkube_oci::Result<()> {
     let work = make_temp_dir(label);
     let blob = work.join("layer.tar.zst");
-    std::fs::write(&blob, encode_zstd_frame_with_window(window_log, &raw_tar)).unwrap();
+    std::fs::write(&blob, zst).unwrap();
     let out = work.join("unpacked");
     std::fs::create_dir_all(&out).unwrap();
     let res = unpack_layer_file(
         &blob,
         LayerCompression::Zstd,
-        Some(Digest::sha256(&raw_tar)),
+        expected_diff_id,
         &out,
         &UnpackOptions::default(),
     )
@@ -1011,35 +1021,133 @@ fn unpack_zstd_with_window(label: &str, window_log: u8) -> rustkube_oci::Result<
     res
 }
 
-/// RUSTSEC-2026-0344 / allocation bound: a 30-byte frame that declares a huge window
-/// must be rejected from its header, before the decoder sizes its buffer for it.
-/// 128 MiB is the case that pins the cap: ruzstd 0.9's own default (128 MiB) would
-/// accept it, so this fails unless `MAX_ZSTD_WINDOW_BYTES` (100 MiB) is applied.
+fn unpack_zstd_with_window_desc(
+    label: &str,
+    window_log: u8,
+    mantissa: u8,
+    with_fcs: bool,
+) -> rustkube_oci::Result<()> {
+    let mut tb = TarBuilder::new();
+    tb.add_file("w.txt", 0o644, b"window");
+    let raw_tar = tb.finish();
+    let zst = encode_zstd_frame_with_window_desc(window_log, mantissa, with_fcs, &raw_tar);
+    unpack_zstd_bytes(label, &zst, Some(Digest::sha256(&raw_tar)))
+}
+
+/// RUSTSEC-2026-0344 / header-window bound: every ordinary zstd frame's RFC 8878
+/// declared window size is validated in pure Rust against `MAX_ZSTD_WINDOW_BYTES`
+/// (100 MiB) *before* instantiating `zstd::stream::read::Decoder` (zero native
+/// `libzstd` allocation on rejection, and immune to `libzstd`'s single-pass
+/// small-frame shortcut). Intermediate 72–96 MiB windows remain accepted while
+/// 104 MiB, 128 MiB (`--long=27`), and larger windows are rejected.
 #[test]
 fn zstd_frame_declaring_huge_window_is_rejected_without_allocating() {
     assert_eq!(
         rustkube_oci::unpack::MAX_ZSTD_WINDOW_BYTES,
         100 * 1024 * 1024
     );
-    for window_log in [27u8, 32, 41] {
-        let label = format!("zstd-window-{window_log}");
-        let (res, _calls, bytes) = count_allocs(|| unpack_zstd_with_window(&label, window_log));
+    for (window_log, mantissa, with_fcs) in [
+        (26u8, 5u8, false), // 64 + 40 = 104 MiB (> 100 MiB)
+        (27, 0, false),     // 128 MiB
+        (27, 0, true),      // 128 MiB with small known FCS (libzstd single-pass shortcut case)
+        (32, 0, false),     // 4 GiB
+        (41, 0, false),     // 2 TiB
+    ] {
+        let label = format!("zstd-window-{window_log}-m{mantissa}-fcs{with_fcs}");
+        let (res, _calls, bytes) =
+            count_allocs(|| unpack_zstd_with_window_desc(&label, window_log, mantissa, with_fcs));
         let msg = res
             .expect_err("a frame declaring a window above 100 MiB must be rejected")
             .to_string();
         assert!(
             msg.contains("window"),
-            "window_log {window_log}: unexpected error {msg}"
+            "window_log {window_log} m={mantissa}: unexpected error {msg}"
         );
-        // Everything this thread allocated (tar fixture, paths, buffered reader) stays
-        // far below the declared window: nothing was sized from the header.
+        // `count_allocs` observes Rust-allocator bytes only (not native C `malloc`);
+        // native decoder allocation is prevented structurally because the pure-Rust
+        // frame-header check rejects oversized windows before `libzstd` is opened.
         assert!(
             bytes < 8 * 1024 * 1024,
-            "window_log {window_log}: {bytes} B allocated before rejecting"
+            "window_log {window_log}: {bytes} B Rust-side allocations before rejecting"
         );
     }
-    // A 64 MiB window (`zstd --long=26`) stays accepted.
-    unpack_zstd_with_window("zstd-window-26", 26).expect("64 MiB window is within the cap");
+    // Single-segment frame with no Window_Descriptor whose declared FCS exceeds 100 MiB
+    // must also be rejected before invoking the native decoder.
+    let mut single_seg_oversized = Vec::new();
+    single_seg_oversized.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    single_seg_oversized.push((2u8 << 6) | 0x20); // FCS_Field_Size=4 bytes, Single_Segment=1
+    let over_cap: u32 = u32::try_from(rustkube_oci::unpack::MAX_ZSTD_WINDOW_BYTES).unwrap() + 1;
+    single_seg_oversized.extend_from_slice(&over_cap.to_le_bytes());
+    single_seg_oversized.extend_from_slice(&[0x01, 0x00, 0x00]); // empty Last_Block
+    let err = unpack_zstd_bytes(
+        "zstd-single-segment-oversized-fcs",
+        &single_seg_oversized,
+        None,
+    )
+    .expect_err("single-segment frame declaring FCS > 100 MiB must be rejected")
+    .to_string();
+    assert!(
+        err.contains("window"),
+        "single-segment oversized FCS: unexpected error {err}"
+    );
+
+    // 64, 72, 80, 88, and 96 MiB windows (`window_log=26`, mantissa 0..=4) stay accepted.
+    for (mantissa, mib) in [(0u8, 64), (1, 72), (2, 80), (3, 88), (4, 96)] {
+        unpack_zstd_with_window_desc(&format!("zstd-window-{mib}m"), 26, mantissa, false)
+            .unwrap_or_else(|e| panic!("{mib} MiB window must be within the 100 MiB cap: {e}"));
+    }
+}
+
+#[test]
+fn zstd_rejects_oversized_concatenated_frame_skippable_only_truncated_and_trailing_garbage() {
+    let mut tb = TarBuilder::new();
+    tb.add_file("a.txt", 0o644, b"hello");
+    let raw_tar = tb.finish();
+    let split = raw_tar.len() / 2;
+
+    // 1. Concatenated second frame declaring a 128 MiB window must be rejected.
+    let mut concat_oversized = encode_zstd_raw_frame(&raw_tar[..split]);
+    concat_oversized.extend_from_slice(&encode_zstd_frame_with_window_desc(
+        27,
+        0,
+        true,
+        &raw_tar[split..],
+    ));
+    let err = unpack_zstd_bytes("zstd-concat-oversized", &concat_oversized, None)
+        .expect_err("concatenated oversized window must be rejected")
+        .to_string();
+    assert!(err.contains("window"), "unexpected error: {err}");
+
+    // 2. Skippable-only stream (no ordinary frame) must be rejected.
+    let skip_only = encode_zstd_skippable_frame(b"metadata-only");
+    let err = unpack_zstd_bytes("zstd-skip-only", &skip_only, None)
+        .expect_err("skippable-only stream must be rejected")
+        .to_string();
+    assert!(err.contains("empty zstd"), "unexpected error: {err}");
+
+    // 3. Truncated skippable frame must be rejected.
+    let mut trunc_skip = encode_zstd_skippable_frame(b"metadata-payload");
+    trunc_skip.truncate(trunc_skip.len() - 3);
+    assert!(
+        unpack_zstd_bytes("zstd-trunc-skip", &trunc_skip, None).is_err(),
+        "truncated skippable frame must be rejected"
+    );
+
+    // 4. Truncated final ordinary frame must be rejected.
+    let mut trunc_frame = encode_zstd_raw_frame(&raw_tar);
+    trunc_frame.truncate(trunc_frame.len() - 5);
+    assert!(
+        unpack_zstd_bytes("zstd-trunc-frame", &trunc_frame, None).is_err(),
+        "truncated final zstd frame must be rejected"
+    );
+
+    // 5. Trailing garbage after a valid frame must be rejected.
+    let mut trailing = encode_zstd_raw_frame(&raw_tar);
+    trailing.extend_from_slice(b"JUNK");
+    assert!(
+        unpack_zstd_bytes("zstd-trailing-garbage", &trailing, None).is_err(),
+        "trailing garbage after valid zstd frame must be rejected"
+    );
 }
 
 #[test]

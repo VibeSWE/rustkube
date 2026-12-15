@@ -60,6 +60,7 @@ pub mod ha_voter;
 pub mod heap_trim;
 pub mod history;
 mod https;
+pub mod kubelet_env;
 mod lease_fence;
 pub mod log;
 #[cfg(unix)]
@@ -109,6 +110,10 @@ pub use config::{
 pub use error::{ErrorCode, ErrorKind, ServerError};
 pub use ha_server::{CONTROLLER_MANAGER_LEASE_NAME, SCHEDULER_LEASE_NAME};
 pub use ha_voter::{HaVoter, HaVoterConfig};
+pub use kubelet_env::{
+    NodeClient, NodeImageService, NodeKubeletEnv, NodePodNetwork, NodePodRuntime,
+    NodeVolumeManager, UnifiedKubeletEnv,
+};
 pub use node_proxy::{NodeKubeletSources, node_kubelet_server};
 pub use node_stream::NodeRuntime;
 pub use pki::ClusterPki;

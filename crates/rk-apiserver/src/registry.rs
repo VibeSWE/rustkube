@@ -1245,9 +1245,42 @@ macro_rules! with_kind {
     }};
 }
 
+/// Statically dispatches on a [`ResourceId`] that supports the `/scale`
+/// subresource ([`SUB_SCALE`]), avoiding dead `/scale` monomorphizations across
+/// the 60+ non-scalable built-in kinds.
+///
+/// Exhaustiveness against [`ALL`] (`d.has(SUB_SCALE)`) is pinned by
+/// `registry::tests::registry_is_consistent`.
+#[macro_export]
+macro_rules! with_scale_kind {
+    ($id:expr, |$K:ident| $body:expr, _ => $fallback:expr) => {{
+        use $crate::registry::ResourceId as __Rid;
+        match $id {
+            __Rid::ReplicationControllers => {
+                type $K = $crate::kind::types::ReplicationController;
+                $body
+            }
+            __Rid::Deployments => {
+                type $K = $crate::kind::types::Deployment;
+                $body
+            }
+            __Rid::ReplicaSets => {
+                type $K = $crate::kind::types::ReplicaSet;
+                $body
+            }
+            __Rid::StatefulSets => {
+                type $K = $crate::kind::types::StatefulSet;
+                $body
+            }
+            _ => $fallback,
+        }
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kind::ApiKind;
 
     #[test]
     fn registry_is_consistent() {
@@ -1285,6 +1318,15 @@ mod tests {
             "",
             "validatingwebhookconfigurations"
         ));
+        for d in ALL {
+            let dispatched = crate::with_scale_kind!(d.id, |K| Some(K::DEF.id), _ => None);
+            assert_eq!(
+                dispatched,
+                d.has(SUB_SCALE).then_some(d.id),
+                "with_scale_kind! must match SUB_SCALE for {}",
+                d.resource
+            );
+        }
     }
 
     /// DL6: exactly the stores upstream builds with `ReturnDeletedObject:

@@ -2660,11 +2660,39 @@ where
             .await
     }
 
-    /// Static per-kind dispatch (35-arm macro table), awaited inline (no
-    /// future box per request; see [`Self::resource_kind`]).
+    /// Static per-kind dispatch, awaited inline (no future box per request;
+    /// see [`Self::resource_kind`]). Subresources that belong to a small fixed
+    /// subset of kinds (`/scale`, pod `binding`/`eviction`, ServiceAccount
+    /// `token`) dispatch before `with_kind!` so they are not monomorphized
+    /// across all 64 built-in kinds.
     #[allow(clippy::cognitive_complexity)]
     async fn dispatch_kind(&self, id: ResourceId, call: &Call<'_, '_>) -> ApiResult<RestReply> {
-        crate::with_kind!(id, |K| self.resource_kind::<K>(call).await)
+        match (call.verb, call.info.subresource) {
+            (_, "scale") => {
+                crate::with_scale_kind!(
+                    id,
+                    |K| self.scale_kind::<K>(call).await,
+                    _ => Err(ApiError::method_not_allowed())
+                )
+            }
+            (Verb::Create, "binding" | "eviction") if id == ResourceId::Pods => {
+                Box::pin(self.pod_subresource(call, call.ns)).await
+            }
+            (Verb::Create, "token") if id == ResourceId::ServiceAccounts => {
+                Box::pin(self.sa_token_reply(call, call.ns)).await
+            }
+            _ => crate::with_kind!(id, |K| self.resource_kind::<K>(call).await),
+        }
+    }
+
+    async fn scale_kind<K: ApiKind>(&self, c: &Call<'_, '_>) -> ApiResult<RestReply> {
+        let ns = scope_ns::<K>(c.ns);
+        match c.verb {
+            Verb::Get => self.get_scale_reply::<K>(c, ns).await,
+            Verb::Update => Box::pin(self.put_scale_reply::<K>(c, ns)).await,
+            Verb::Patch => Box::pin(self.patch_scale_reply::<K>(c, ns)).await,
+            _ => Err(ApiError::method_not_allowed()),
+        }
     }
 
     /// One built-in request, awaited inline from [`Self::handle`]: reads
@@ -2679,23 +2707,16 @@ where
             (Verb::Get, "" | "status" | "approval" | "ephemeralcontainers" | "resize") => {
                 self.get_reply::<K>(c, ns).await
             }
-            (Verb::Get, "scale") => self.get_scale_reply::<K>(c, ns).await,
             (Verb::List, "") => self.list_reply::<K>(c, ns).await,
             (Verb::Watch, "") => self.watch_reply::<K>(c, ns).await,
             (Verb::Create, "") => Box::pin(self.create_reply::<K>(c, ns)).await,
-            (Verb::Create, "binding" | "eviction") => Box::pin(self.pod_subresource(c, ns)).await,
-            (Verb::Create, "token") if K::DEF.id == ResourceId::ServiceAccounts => {
-                Box::pin(self.sa_token_reply(c, ns)).await
-            }
             (
                 Verb::Update,
                 "" | "status" | "finalize" | "approval" | "ephemeralcontainers" | "resize",
             ) => Box::pin(self.update_reply::<K>(c, ns)).await,
-            (Verb::Update, "scale") => Box::pin(self.put_scale_reply::<K>(c, ns)).await,
             (Verb::Patch, "" | "status" | "approval" | "ephemeralcontainers" | "resize") => {
                 self.patch_reply::<K>(c, ns).await
             }
-            (Verb::Patch, "scale") => Box::pin(self.patch_scale_reply::<K>(c, ns)).await,
             (Verb::Delete, "") => Box::pin(self.delete_reply::<K>(c, ns)).await,
             (Verb::DeleteCollection, "") => {
                 Box::pin(self.delete_collection_reply::<K>(c, ns)).await
