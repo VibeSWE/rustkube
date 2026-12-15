@@ -9,7 +9,8 @@ r7: an entry "<name>!<n>" DENIES (403) the n-th validating review of that name; 
 oldObject's metadata.finalizers ("oldFinalizers") so a case can see which stored object an admission review got.
 r8b: an entry "<name>~<ms>" holds EVERY validating DELETE review of that name for <ms> milliseconds (endless contention).
 r9 (R8-02): path /convert answers a CRD ConversionReview (apiVersion set to desiredAPIVersion, nothing else changed); while
-the file <slow-file>.conv exists it holds each review for the milliseconds it contains (a slow conversion = a slow LIST)."""
+the file <slow-file>.conv exists it holds each review for the milliseconds it contains (a slow conversion = a slow LIST).
+r10 (R9-06): convert records also log the converted objects' names."""
 import json, os, ssl, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -85,7 +86,7 @@ class H(BaseHTTPRequestHandler):
                 ms = 0
         objs = req.get("objects") or []
         with open(logp, "a") as f:
-            f.write(json.dumps({"hook": "convert", "n": len(objs), "to": req.get("desiredAPIVersion"), "held_ms": ms, "t": time.time()}, sort_keys=True) + "\n")
+            f.write(json.dumps({"hook": "convert", "n": len(objs), "to": req.get("desiredAPIVersion"), "held_ms": ms, "names": [((o.get("metadata") or {}).get("name")) for o in objs], "t": time.time()}, sort_keys=True) + "\n")
         if ms:
             time.sleep(ms / 1000.0)
         out = []

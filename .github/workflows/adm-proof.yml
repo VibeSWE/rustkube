@@ -178,11 +178,14 @@ jobs:
                  ("r9_webhook_sleeps_past_timeout_delete", "[RC16FB-02-A2-R8-01]"), ("r9_deletecollection_budget", "[RC16FB-02-A2-R8-01]"),
                  ("r9_cr_deletecollection_conversion_slow", "[RC16FB-02-A2-R8-02]"),
                  ("r9_eviction_timeout_1s", "[RC16FB-02-A2-R8-03]"), ("r9_bad_timeout_get", "[RC16FB-02-A2-R8-05]"), ("r9_bad_timeout_delete", "[RC16FB-02-A2-R8-05]"),
-                 # r10 (HELD): ids are placeholders until r10 READY names the audit2 blockers
-                 ("r10_body_trickle_control", "[R10-BODY]"), ("r10_body_trickle_past_deadline", "[R10-BODY]"),
-                 ("r10_body_then_webhook_past_deadline", "[R10-BODY]"), ("r10_agg_get_fast_control", "[R10-AGG]"),
-                 ("r10_agg_get_timeout_1s", "[R10-AGG]"), ("r10_agg_list_timeout_1s", "[R10-AGG]"),
-                 ("r10_quota_after_deletecollection_timeout", "[R10-QUOTA]"), ("r10_quota_after_raced_delete_timeout", "[R10-QUOTA]")]
+                 # r10 (coordinator 2026-12-15, audit2 on r9): R9-01 receipt-anchored deadline incl. body read + aggregated leg;
+                 # R9-03 the response does not wait for the handler; R9-04 quota; R9-06 one conversion per finalizer DELETE
+                 ("r10_body_trickle_control", "[RC16FB-02-A2-R9-01]"), ("r10_body_trickle_past_deadline", "[RC16FB-02-A2-R9-01]"),
+                 ("r10_body_then_webhook_past_deadline", "[RC16FB-02-A2-R9-01]"), ("r10_body_then_webhook_past_deadline", "[RC16FB-02-A2-R9-03]"),
+                 ("r10_agg_get_fast_control", "[RC16FB-02-A2-R9-01]"), ("r10_agg_get_timeout_1s", "[RC16FB-02-A2-R9-01]"),
+                 ("r10_agg_list_timeout_1s", "[RC16FB-02-A2-R9-01]"),
+                 ("r10_quota_after_deletecollection_timeout", "[RC16FB-02-A2-R9-04]"), ("r10_quota_after_raced_delete_timeout", "[RC16FB-02-A2-R9-04]"),
+                 ("r10_r9_06_finalizer_delete_conversions_v1", "[RC16FB-02-A2-R9-06]"), ("r10_r9_06_finalizer_delete_conversions_v2", "[RC16FB-02-A2-R9-06]")]
           print("\n| value (counted) | ledger id | pos == kind | neg == kind |\n|---|---|---|---|")
           per = {}
           for k, t in R7P:

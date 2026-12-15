@@ -1072,6 +1072,50 @@ wait "$apid" || true; sleep 6; sed -i '/^rk-r10-qa@1$/d' "$R/slow.txt"
 ael=$(cat "$R/r10-qa-A.el" 2>/dev/null || echo 0)
 echo "VAL r10_quota_race_info A elapsed ${ael}s; B $(sbody "$O/r10-qa-B.json" | cut -c1-120)" >>"$O/r10-detail.txt"
 val r10_quota_after_raced_delete_timeout "A=$(normst "$(cat "$R/r10-qa-A.code" 2>/dev/null || echo '?')" "$O/r10-qa-A.json") A-elapsed=$(eld "$ael" 2) B=$cb after=$(afterst "$QP/rk-r10-qa") quota=$(qok)"
+# [RC16FB-02-A2-R9-06] double conversion: a CR stored at v1, then the CRD's storage version switches to v2, then a DELETE that
+#   only sets deletionTimestamp (finalizer held). Count the conversion webhook calls carrying that CR from the DELETE until
+#   3 s after it (coordinator: expect 1), plus each call's target version. Once through v1, once through v2; POS == kind.
+log "[r10-r906] conversions per finalizer DELETE of a CR stored at v1 after the storage version switched to v2"
+k apply -f - >/dev/null 2>>"$O/ops.err" <<EOF || log "dconvs CRD apply failed"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: dconvs.rkadm.example.com}
+spec:
+  group: rkadm.example.com
+  scope: Namespaced
+  names: {plural: dconvs, singular: dconv, kind: Dconv, listKind: DconvList}
+  conversion:
+    strategy: Webhook
+    webhook: {conversionReviewVersions: [v1], clientConfig: {url: "https://$WH_IP:$PORT/convert", caBundle: "$CA"}}
+  versions:
+  - {name: v1, served: true, storage: true, schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}}
+  - {name: v2, served: true, storage: false, schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}}
+EOF
+for _ in $(seq 1 30); do [ "$(k get crd dconvs.rkadm.example.com -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ] && break; sleep 1; done
+DCP1=/apis/rkadm.example.com/v1/namespaces/$NS/dconvs; DCP2=/apis/rkadm.example.com/v2/namespaces/$NS/dconvs
+for n in rk-r10-dcv1 rk-r10-dcv2; do
+  for _ in $(seq 1 20); do printf 'apiVersion: rkadm.example.com/v1\nkind: Dconv\nmetadata: {name: %s, namespace: %s, finalizers: [example.com/hold]}\nspec: {k: v}\n' "$n" "$NS" | k apply -f - >/dev/null 2>>"$O/ops.err" && break; sleep 1; done
+done
+k patch crd dconvs.rkadm.example.com --type=json -p '[{"op":"replace","path":"/spec/versions/0/storage","value":false},{"op":"replace","path":"/spec/versions/1/storage","value":true}]' >/dev/null 2>>"$O/ops.err" || log "dconvs storage switch failed"
+for _ in $(seq 1 30); do [ "$(k get crd dconvs.rkadm.example.com -o 'jsonpath={.status.storedVersions}' 2>/dev/null | tr -d ' ')" = '["v1","v2"]' ] && break; sleep 1; done
+sleep 3
+r906() { # <value-name> <path> <cr-name>
+  local m c; m=$(mark)
+  c=$(rawreq DELETE "$2/$3" '{"kind":"DeleteOptions","apiVersion":"v1"}' "$O/r10-$1.json"); sleep 3
+  local calls; calls=$(python3 -I - "$WL" "$m" "$3" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]).read().splitlines()[int(sys.argv[2]):] if l.strip()]
+hit = [r for r in recs if r.get("hook") == "convert" and sys.argv[3] in (r.get("names") or [])]
+print("calls=%d to=%s" % (len(hit), json.dumps([r.get("to") for r in hit], separators=(",", ":"))))
+PY
+)
+  val "$1" "http=$c $calls after=$(afterst "$2/$3")"; }
+r906 r10_r9_06_finalizer_delete_conversions_v1 "$DCP1" rk-r10-dcv1
+r906 r10_r9_06_finalizer_delete_conversions_v2 "$DCP2" rk-r10-dcv2
+echo "VAL r10_r906_info storedVersions=$(k get crd dconvs.rkadm.example.com -o 'jsonpath={.status.storedVersions}' 2>&1 | tr -d ' ')" >>"$O/r10-detail.txt"
+for n in rk-r10-dcv1 rk-r10-dcv2; do k patch dconvs.rkadm.example.com "$n" -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true; done
+k delete crd dconvs.rkadm.example.com --wait=false >/dev/null 2>&1 || true
+echo "CASE r10_r9_02_r9_05_info INFO [RC16FB-02-A2-R9-02] CRD notification and [RC16FB-02-A2-R9-05] spawned txn: NOT_COVERED on the binary (no external trigger forces them deterministically); unit-level evidence only" | tee -a "$O/cases.txt"
 echo "CASE r10_detail_info INFO $(tr '\n' ' ' <"$O/r10-detail.txt" 2>/dev/null | cut -c1-900)" | tee -a "$O/cases.txt"
 k delete namespace "$QNS" --wait=false >/dev/null 2>&1 || true
 echo "CASE r7_03_detail_info INFO $(tr '\n' ' ' <"$O/r8b-detail.txt" 2>/dev/null | cut -c1-400)" | tee -a "$O/cases.txt"
