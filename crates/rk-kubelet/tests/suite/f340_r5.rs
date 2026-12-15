@@ -6,9 +6,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rk_api_core::core_v1 as v1;
+use rk_api_meta::Status;
+use rk_client_api::ClientError;
 use rk_kubelet::Kubelet;
 use rk_kubelet::checkpoint::{CheckpointDir, Origin};
-use rk_kubelet::fake::{ContainerScript, FakeRuntime};
+use rk_kubelet::fake::{ContainerScript, FakeRuntime, FakeVerb};
+use rk_kubelet::runtime::ContainerInfo;
 
 use crate::harness::{Harness, config, container, pod, status_of, wait_until};
 
@@ -323,5 +327,192 @@ async fn f340_r5_matrix_published_exits_by_policy() {
         "a failed Never container ran again: {:?} (before: again {before_again}, loop {before_loop})",
         h.rt.op_names()
     );
+    h.kubelet.shutdown().await;
+}
+
+/// A container that restarts whatever it exits with (a sidecar).
+fn sidecar(name: &str) -> v1::Container {
+    let mut c = container(name);
+    c.restart_policy = Some("Always".to_owned());
+    c
+}
+
+/// Publishes `phase` and the given container states for pod `name`.
+fn publish(h: &Harness, name: &str, phase: &str, states: &[(&str, v1::ContainerState)]) {
+    let mut p = h.pod(name).expect("pod");
+    p.status.phase = phase.to_owned();
+    for s in p
+        .status
+        .init_container_statuses
+        .iter_mut()
+        .chain(p.status.container_statuses.iter_mut())
+    {
+        if let Some((_, st)) = states.iter().find(|(n, _)| *n == s.name) {
+            s.state = st.clone();
+        }
+    }
+    h.api.force_update_status(&p).expect("publish");
+}
+
+fn terminated(code: i32) -> v1::ContainerState {
+    v1::ContainerState {
+        terminated: Some(Box::new(v1::ContainerStateTerminated {
+            exit_code: code,
+            reason: if code == 0 { "Completed" } else { "Error" }.to_owned(),
+            ..v1::ContainerStateTerminated::default()
+        })),
+        ..v1::ContainerState::default()
+    }
+}
+
+/// F340-R4-2: an `OnFailure` pod published `Running` whose only app
+/// completed (0) and whose sidecar ran: with an empty runtime, its
+/// generated phase is `Succeeded` — published before any sandbox or
+/// container work, and nothing starts. Both with a fresh store (a full
+/// wipe) and with a store without a marker (no journal for the pod).
+#[tokio::test(start_paused = true)]
+async fn f340_r4_2_a_generated_terminal_phase_starts_nothing() {
+    for fresh in [true, false] {
+        let mut h = Harness::start().await;
+        let mut p = pod("job", vec![container("a")]);
+        p.spec.restart_policy = "OnFailure".to_owned();
+        p.spec.init_containers = vec![sidecar("side")];
+        h.create_pod(&p);
+        wait_until("a and side running", Duration::from_secs(60), || {
+            running(&h, "job", "a") && running(&h, "job", "side")
+        })
+        .await;
+        h.kubelet.shutdown().await;
+        publish(&h, "job", "Running", &[("a", terminated(0))]);
+        let store = if fresh {
+            CheckpointDir::in_memory_fresh()
+        } else {
+            CheckpointDir::in_memory()
+        };
+        h.rt = Arc::new(FakeRuntime::new(Arc::clone(&h.clock)));
+        h.config.checkpoints = Some(Arc::new(store));
+        h.kubelet = Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
+        h.kubelet.start().await.expect("start");
+        wait_until("job succeeded", Duration::from_secs(120), || {
+            h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(
+            h.ops_matching("start ").is_empty() && h.ops_matching("create_sandbox").is_empty(),
+            "fresh={fresh}: work started under a terminal phase: {:?}",
+            h.rt.op_names()
+        );
+        h.kubelet.shutdown().await;
+    }
+}
+
+/// F340-R4-3: a full wipe of a `Never` pod with a running sidecar, a
+/// completed `done` and a never started `slow` (generated phase
+/// `Pending`): the sandbox is created afresh, the sidecar and `done` run
+/// once more.
+#[tokio::test(start_paused = true)]
+async fn f340_r4_3_a_sidecar_never_stalls_a_full_wipe() {
+    let mut h = Harness::start_with({
+        let mut cfg = config();
+        cfg.checkpoints = Some(Arc::new(CheckpointDir::in_memory_fresh()));
+        cfg
+    })
+    .await;
+    h.rt.script(
+        "done",
+        ContainerScript::exits_after(Duration::from_secs(1), 0),
+    );
+    h.images.fail_pulls("registry.local/slow:1.0", u32::MAX);
+    let mut p = pod("job", vec![container("done"), container("slow")]);
+    p.spec.restart_policy = "Never".to_owned();
+    p.spec.init_containers = vec![sidecar("side")];
+    h.create_pod(&p);
+    wait_until(
+        "done completed, side running",
+        Duration::from_secs(60),
+        || {
+            running(&h, "job", "side")
+                && h.pod("job").is_some_and(|p| {
+                    status_of(&p, "done").is_some_and(|s| s.state.terminated.is_some())
+                })
+        },
+    )
+    .await;
+    reboot(&mut h, Some(CheckpointDir::in_memory_fresh())).await;
+    h.rt.script(
+        "done",
+        ContainerScript::exits_after(Duration::from_secs(600), 0),
+    );
+    wait_until("side and done ran again", Duration::from_secs(300), || {
+        !starts(&h, "side").is_empty() && !starts(&h, "done").is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        starts(&h, "done"),
+        ["start done#0"],
+        "{:?}",
+        h.rt.op_names()
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// F340-R4-4: an `OnFailure` job's exit 0 was journaled but its status
+/// update failed; then the node lost power. With the API back and an empty
+/// runtime, the durable real exit converges: `Succeeded`, nothing restarts.
+#[tokio::test(start_paused = true)]
+async fn f340_r4_4_a_durable_exit_converges_after_a_lost_publication() {
+    let store = Arc::new(CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&store));
+    let mut h = Harness::start_with(cfg).await;
+    h.rt.script(
+        "done",
+        ContainerScript::exits_after(Duration::from_secs(5), 0),
+    );
+    let mut p = pod("job", vec![container("done")]);
+    p.spec.restart_policy = "OnFailure".to_owned();
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("done running, published", Duration::from_secs(60), || {
+        running(&h, "job", "done")
+    })
+    .await;
+    for _ in 0..20_000 {
+        h.api.inject_fault(
+            FakeVerb::UpdateStatus,
+            "pods",
+            ClientError::from_status(Status::internal_error("status blocked")),
+        );
+    }
+    let writes = h.api.count(FakeVerb::UpdateStatus, "pods");
+    wait_until(
+        "exit listed, a write tried",
+        Duration::from_secs(60),
+        || {
+            h.containers_named(&uid, "done")
+                .iter()
+                .any(ContainerInfo::succeeded)
+                && h.api.count(FakeVerb::UpdateStatus, "pods") > writes + 1
+        },
+    )
+    .await;
+    assert!(running(&h, "job", "done"), "the exit was published");
+    h.kubelet.shutdown().await;
+    h.api.clear_faults();
+    reboot(&mut h, None).await;
+    wait_until("job succeeded", Duration::from_secs(120), || {
+        h.pod("job").is_some_and(|p| {
+            p.status.phase == "Succeeded"
+                && status_of(&p, "done").is_some_and(|s| {
+                    s.state
+                        .terminated
+                        .as_ref()
+                        .is_some_and(|t| t.exit_code == 0)
+                })
+        })
+    })
+    .await;
+    assert!(starts(&h, "done").is_empty(), "{:?}", h.rt.op_names());
     h.kubelet.shutdown().await;
 }
