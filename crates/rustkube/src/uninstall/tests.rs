@@ -533,12 +533,12 @@ fn install_sh_exit_trap_keeps_a_successful_exit_status() {
 }
 
 #[test]
-fn install_sh_embeds_the_marked_uninstall_wrapper_verbatim() {
+fn staged_install_uses_the_marked_uninstall_wrapper() {
     let wrapper = include_str!("../../../../install/rustkube-uninstall.sh");
     let installer = include_str!("../../../../install/install.sh");
     assert!(
-        installer.contains(wrapper),
-        "install.sh drifted from rustkube-uninstall.sh"
+        installer.contains("--install-staged") && !installer.contains("UNINSTALL_EOF"),
+        "the staged binary must own wrapper placement"
     );
     assert_eq!(wrapper.lines().nth(1), Some(UNINSTALL_SCRIPT_MARKER));
     assert!(wrapper.contains("exec \"$BIN\" uninstall --bin \"$BIN\" \"$@\""));

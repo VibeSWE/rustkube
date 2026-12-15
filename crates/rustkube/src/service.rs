@@ -182,6 +182,8 @@ options:
   --node-name NAME    Node name (default: this host's lowercased hostname)
   --data-dir DIR      agent state root, also the runtime's log/volume root
                       (default: /var/lib/rustkube-agent)
+  --install-staged    install.sh only: place this binary and wrapper at --bin
+                      after preflight under the same host lock
   --bin PATH          binary the units run (default: this executable). Moving
                       it to another directory is safe with the single binary
                       (the server adopts its running runtime and pods); a
@@ -191,7 +193,7 @@ options:
                       both roles while the other role runs)
   --print             print the unit(s) to stdout; change nothing (no root needed)
   --check             run every check install-service runs before it writes,
-                      then stop: change nothing (install.sh runs it first)
+                      then stop: change nothing
   --check-config PATH with --check: the server configuration as it will be (in
                       place of /etc/rustkube/config.yaml); it must parse
   --config PATH       server: install /etc/rustkube/config.yaml (PATH) from its
@@ -556,8 +558,11 @@ fn check_rt_args(rt_args: &str) -> Result<(), String> {
         .map_err(|e| format!("the agent runtime would refuse its unit's arguments: {e}"))
 }
 
+mod staged;
+
 #[derive(Default)]
 struct Args {
+    staged: bool,
     agent: bool,
     server: Option<String>,
     ca_cert: Option<PathBuf>,
@@ -615,11 +620,19 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
             "--no-start" => a.no_start = true,
             "--print" => a.print = true,
             "--check" => a.check = true,
+            "--install-staged" if inline.is_none() => a.staged = true,
             "--check-config" => a.check_config = Some(PathBuf::from(value()?)),
             "--config" => a.config = Some(PathBuf::from(value()?)),
             "--enable-agent-join" => a.enable_agent_join = true,
             other => return Err(format!("unexpected argument {other:?}")),
         }
+    }
+    if a.staged
+        && (a.check
+            || a.print
+            || a.bin.as_deref().and_then(Path::file_name) != Some(std::ffi::OsStr::new("rustkube")))
+    {
+        return Err("--install-staged requires --bin DIR/rustkube and a real install".to_owned());
     }
     if a.print && a.check {
         return Err("give --print or --check, not both".to_owned());
@@ -726,7 +739,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     }
     // F-324 R9-2: one install-service or uninstall at a time, from the
     // first read of the host to the last write.
-    let _lock = match crate::quiesce::lock() {
+    let lock = match crate::quiesce::lock() {
         Ok(l) => l,
         Err(msg) => return refuse(err, &msg),
     };
@@ -763,6 +776,12 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             "install-service --check: every check passed; nothing was written"
         ));
         return 0;
+    }
+    if a.staged {
+        if let Err(e) = staged::place(&lock, Path::new("/proc/self/exe"), &bin, Path::new(ETC_DIR))
+        {
+            return fail(err, &e);
+        }
     }
     let roles = &plan.roles;
     if let Some(other) = plan.restart_other {
@@ -881,9 +900,9 @@ fn preflight(
     config: Option<&crate::serverconfig::Prepared>,
     probe: &dyn colocation::Probe,
 ) -> Result<Plan, Stop> {
-    // With --check the binary is the staged one: --bin names where it
-    // will be installed (install.sh runs the check before it copies).
-    if !a.check && !bin.is_file() {
+    // Both --check and --install-staged validate the intended destination
+    // before a missing or non-executable binary can be repaired.
+    if !a.check && !a.staged && !bin.is_file() {
         return Err(Stop::Failed(format!("{} does not exist", bin.display())));
     }
     let roles = hostroles::query_units()
@@ -2616,12 +2635,19 @@ pub const JOIN_TOKEN_ENV: &str = "RUSTKUBE_JOIN_TOKEN";
 /// Writes `bytes` to `path` via a same-directory temp file + rename, with
 /// `mode` set before any byte is written.
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    write_with(path, mode, |f| f.write_all(bytes))
+}
+
+fn write_with(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("bad path {}", path.display()))?;
-    let tmp = path.with_file_name(format!(".{name}.rk-tmp"));
-    drop(std::fs::remove_file(&tmp));
+    let tmp = path.with_file_name(format!(".{name}.rk-tmp-{}", std::process::id()));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2629,7 +2655,7 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
         .open(&tmp)
         .map_err(|e| format!("create {}: {e}", tmp.display()))?;
     f.set_permissions(std::fs::Permissions::from_mode(mode))
-        .and_then(|()| f.write_all(bytes))
+        .and_then(|()| write(&mut f))
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))?;

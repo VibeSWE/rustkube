@@ -209,7 +209,7 @@ trap 'exit 130' INT TERM
 
 # The binary is staged in a PRIVATE temporary directory: nothing on this
 # host (not --bin-dir, not the installed binary's mode) changes before the
-# staged binary's `install-service --check` has passed (R4-9).
+# staged binary's install-service preflight has passed (R4-9).
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/rustkube-stage.XXXXXX") || fatal "cannot create a staging directory under ${TMPDIR:-/tmp}"
 STAGED=$TMP/rustkube
 if [ -n "$URL" ]; then
@@ -254,15 +254,9 @@ case $VERSION in
 esac
 
 # --- preflight -----------------------------------------------------------------
-# Every check `install-service` makes before it writes, run by the STAGED
-# binary (`--check`) against the configuration this run will leave, before
-# the binary, the uninstall wrapper or the configuration is replaced: a
-# refused install (e.g. a worker beside a voter outside the default layout)
-# changes nothing on this host. F-324 R9-7: this script never reads or
-# writes the server configuration: the binary reads $CONFIG (checked,
-# bounded, never through a symlink, FIFO or mount), applies
-# --enable-agent-join, validates those exact bytes and, in the install run
-# below, writes exactly them (the default configuration when absent).
+# The staged image holds the host lock from preflight through placing
+# itself and the uninstall wrapper, configuration, units and restart.
+# No shell writes to any installed path, even between competing installs.
 set -- install-service --bin "$BIN"
 if [ "$MODE" = agent ]; then
   set -- "$@" --agent --server "$JOIN" --ca-cert "$CA_CERT"
@@ -279,59 +273,6 @@ if [ "$MODE" = server ]; then
   if [ "$ENABLE_JOIN" = 1 ]; then set -- "$@" --enable-agent-join; fi
 fi
 [ "$NO_START" = 1 ] && set -- "$@" --no-start
-"$STAGED" "$@" --check ||
-  fatal "refused before any change (nothing was installed or modified): see above"
-
-# The checks passed: from here on this host changes. The installed binary
-# is reused only when it is executable and holds the checked bytes (R5-7);
-# otherwise (a 0644 copy, given in place or with equal bytes from elsewhere)
-# the staged copy replaces it atomically with mode 0755.
-mkdir -p "$BIN_DIR"
-if [ -f "$BIN" ] && [ -x "$BIN" ] && [ "$(sha256_of "$BIN")" = "$GOT" ]; then
-  info "$BIN is already $VERSION ($GOT)"
-else
-  if [ -f "$BIN" ] && [ "$(sha256_of "$BIN")" = "$GOT" ]; then
-    info "$BIN is $VERSION but not executable: installing it with mode 0755"
-  elif [ -f "$BIN" ]; then
-    info "upgrading $BIN: $("$BIN" --version 2>/dev/null || echo unknown) -> $VERSION"
-  else
-    info "installing $VERSION to $BIN"
-  fi
-  NEW=$(mktemp "$BIN_DIR/.rustkube.new.XXXXXX")
-  cp "$STAGED" "$NEW"
-  chmod 0755 "$NEW"
-  # Atomic: a running server keeps its old inode until the restart below.
-  mv -f "$NEW" "$BIN"
-fi
-
-# The uninstall wrapper (`rustkube uninstall` recognises it by its marker line).
-cat >"$BIN_DIR/.rustkube-uninstall.sh.new" <<'UNINSTALL_EOF'
-#!/bin/sh
-# rustkube-uninstall.sh: installed by RustKube
-# Removes RustKube from this host. The work is done by `rustkube uninstall`
-# (the same command on every platform); this wrapper only finds the binary.
-#   sudo rustkube-uninstall.sh [--dry-run] [--keep-data] [-o json]
-# RUSTKUBE_BIN overrides the binary (default: `rustkube` next to this script).
-set -eu
-BIN=${RUSTKUBE_BIN:-$(cd "$(dirname "$0")" && pwd)/rustkube}
-if [ "$(id -u)" -ne 0 ]; then
-  echo "rustkube-uninstall.sh: run as root: sudo $0 $*" >&2
-  exit 4
-fi
-if [ ! -x "$BIN" ]; then
-  echo "rustkube-uninstall.sh: $BIN not found (set RUSTKUBE_BIN=/path/to/rustkube)" >&2
-  exit 1
-fi
-exec "$BIN" uninstall --bin "$BIN" "$@"
-UNINSTALL_EOF
-chmod 0755 "$BIN_DIR/.rustkube-uninstall.sh.new"
-mv -f "$BIN_DIR/.rustkube-uninstall.sh.new" "$BIN_DIR/rustkube-uninstall.sh"
-
-# --- configuration -------------------------------------------------------------
-# (server: written by install-service itself, from the bytes it checked)
-mkdir -p /etc/rustkube
-chmod 0755 /etc/rustkube
-
 # --- service -------------------------------------------------------------------
 # A host with both roles: the role already here restarts too (S3).
 if [ "$NO_START" != 1 ]; then
@@ -343,7 +284,7 @@ fi
 # The arguments the preflight checked (set above). Its output is shown as
 # it runs (its restart notices come before the restarts).
 {
-  "$BIN" "$@"
+  "$STAGED" "$@" --install-staged
   echo $? >"$TMP/install-service.rc"
 } | tee "$TMP/install-service.out"
 [ "$(cat "$TMP/install-service.rc" 2>/dev/null)" = 0 ] || fatal "\`$BIN $*\` failed"
