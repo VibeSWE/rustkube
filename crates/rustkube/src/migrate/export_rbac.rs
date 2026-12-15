@@ -208,6 +208,138 @@ fn rule_key(r: &PolicyRule) -> String {
     )
 }
 
+/// Mirror bootstrap::policy_rule_covered. Each atomic permission may be
+/// covered by a different rule, including a rule appended earlier in the pass.
+fn policy_rule_covered(existing: &[PolicyRule], desired: &PolicyRule) -> bool {
+    if existing.contains(desired) {
+        return true;
+    }
+    let verbs = desired.verbs.as_deref().unwrap_or_default();
+    let resources = !desired.api_groups.is_empty() && !desired.resources.is_empty();
+    if verbs.is_empty() || (!resources && desired.non_resource_urls.is_empty()) {
+        return false;
+    }
+    let covers = |values: &[String], value: &str| values.iter().any(|v| v == "*" || v == value);
+    for verb in verbs {
+        let grants = || {
+            existing
+                .iter()
+                .filter(|r| covers(r.verbs.as_deref().unwrap_or_default(), verb))
+        };
+        for group in &desired.api_groups {
+            for resource in &desired.resources {
+                let sub = resource.split_once('/').map(|(_, sub)| sub);
+                let owners = || {
+                    grants().filter(|r| {
+                        covers(&r.api_groups, group)
+                            && (covers(&r.resources, resource)
+                                || sub.is_some_and(|sub| {
+                                    r.resources
+                                        .iter()
+                                        .any(|v| v.strip_prefix("*/") == Some(sub))
+                                }))
+                    })
+                };
+                if desired.resource_names.is_empty() {
+                    if !owners().any(|r| r.resource_names.is_empty()) {
+                        return false;
+                    }
+                } else if !desired.resource_names.iter().all(|name| {
+                    owners().any(|r| r.resource_names.is_empty() || r.resource_names.contains(name))
+                }) {
+                    return false;
+                }
+            }
+        }
+        for url in &desired.non_resource_urls {
+            if !grants().any(|r| {
+                r.non_resource_urls.iter().any(|v| {
+                    v == url
+                        || v.strip_suffix('*')
+                            .is_some_and(|prefix| url.starts_with(prefix))
+                })
+            }) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Replay the additive writer, preserving the operator's original entries
+/// and their order. A subset of the desired additions is insufficient.
+fn reconciled(base: &View<'_>, live: &View<'_>, desired: &View<'_>) -> bool {
+    if let (Some(original), Some(current), Some(stock)) = (base.rules, live.rules, desired.rules) {
+        let mut merged = original.to_vec();
+        for rule in stock {
+            if !policy_rule_covered(&merged, rule) {
+                merged.push(rule.clone());
+            }
+        }
+        return current == merged;
+    }
+    if live.role_ref != desired.role_ref {
+        return false;
+    }
+    let mut merged = base.subjects.to_vec();
+    for subject in desired.subjects {
+        if !merged.contains(subject) {
+            merged.push(subject.clone());
+        }
+    }
+    live.subjects == merged
+}
+
+/// Use the actual migration constructors. A grant, fenced grant or verified
+/// binding alone never authorizes an edit to an imported object.
+fn additive_delta(
+    id: ResourceId,
+    name: &str,
+    base: &View<'_>,
+    live: &View<'_>,
+    exp: &View<'_>,
+) -> bool {
+    use rustkube_server_single::authz::{
+        ROLE_NETWORK_POLICY_AGENT, ROLE_NODE_CONTROLLER, ROLE_RESOURCE_CLAIM_CONTROLLER,
+        ROLE_SA_CONTROLLER,
+    };
+    use rustkube_server_single::rbac_migration::{MIGRATIONS, Step};
+    if !matches!(
+        id,
+        ResourceId::ClusterRoles | ResourceId::ClusterRoleBindings
+    ) || base
+        .meta
+        .annotations
+        .as_ref()
+        .and_then(|m| m.get("rbac.authorization.kubernetes.io/autoupdate"))
+        .is_some_and(|v| v == "false")
+    {
+        return false;
+    }
+    if matches!(
+        name,
+        ROLE_NODE_CONTROLLER
+            | ROLE_SA_CONTROLLER
+            | ROLE_RESOURCE_CLAIM_CONTROLLER
+            | ROLE_NETWORK_POLICY_AGENT
+    ) && reconciled(base, live, exp)
+    {
+        return true;
+    }
+    MIGRATIONS.iter().flat_map(|row| row.steps).any(|step| {
+        let Step::Reconcile { role, binding } = step else {
+            return false;
+        };
+        let desired = if id == ResourceId::ClusterRoles {
+            Obj::Cr(role())
+        } else {
+            Obj::Crb(binding())
+        };
+        let view = desired.view();
+        view.meta.name == name && reconciled(base, live, &view)
+    })
+}
+
 /// Match the writer, including what it cannot remove. Namespaced bootstrap
 /// grants and ordinary cluster grants are create-only.
 fn rustkube_delta(
@@ -218,10 +350,7 @@ fn rustkube_delta(
     exp: &View<'_>,
     generated: bool,
 ) -> Result<(), String> {
-    use rustkube_server_single::authz::{
-        ROLE_BOOTSTRAP, ROLE_NETWORK_POLICY_AGENT, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER,
-        ROLE_RESOURCE_CLAIM_CONTROLLER, ROLE_SA_CONTROLLER,
-    };
+    use rustkube_server_single::authz::{ROLE_BOOTSTRAP, ROLE_RBAC_SYNCER};
     if live.meta.name != exp.meta.name
         || live.meta.namespace != exp.meta.namespace
         || base.meta.name != live.meta.name
@@ -260,51 +389,35 @@ fn rustkube_delta(
     if base.role_ref != live.role_ref {
         return Err("roleRef".to_owned());
     }
-    let reconcile = !generated
-        && matches!(
-            name,
-            ROLE_NODE_CONTROLLER
-                | ROLE_SA_CONTROLLER
-                | ROLE_RESOURCE_CLAIM_CONTROLLER
-                | ROLE_NETWORK_POLICY_AGENT
-        )
-        && !base
-            .meta
-            .annotations
-            .as_ref()
-            .and_then(|m| m.get("rbac.authorization.kubernetes.io/autoupdate"))
-            .is_some_and(|v| v == "false");
+    let additive = || !generated && additive_delta(id, name, base, live, exp);
     if let (Some(b), Some(l), Some(e)) = (base.rules, live.rules, exp.rules) {
         let set = |rules: &[PolicyRule]| rules.iter().map(rule_key).collect::<BTreeSet<_>>();
-        let (b, l, e) = (set(b), set(l), set(e));
         let cluster = id == ResourceId::ClusterRoles && !generated;
-        let rewrite =
-            cluster && matches!(name, "system:node" | ROLE_RBAC_SYNCER | ROLE_BOOTSTRAP) && l == e;
+        let rewrite = cluster
+            && matches!(name, "system:node" | ROLE_RBAC_SYNCER | ROLE_BOOTSTRAP)
+            && set(l) == set(e);
         let aggregate = cluster && live.agg.is_some() && live.agg == exp.agg;
-        let additive =
-            cluster && reconcile && b.is_subset(&l) && l.difference(&b).all(|r| e.contains(r));
-        if b != l && !rewrite && !aggregate && !additive {
+        let unchanged = if generated { set(b) == set(l) } else { b == l };
+        if !unchanged && !rewrite && !aggregate && !additive() {
             return Err("rules".to_owned());
         }
     }
     if base.subjects != live.subjects {
         let binding = id == ResourceId::ClusterRoleBindings && live.role_ref == exp.role_ref;
-        let node = binding && name == "system:node";
         let mut added = live.subjects.iter().filter(|s| !base.subjects.contains(s));
-        if !binding
-            || !base.subjects.iter().all(|s| live.subjects.contains(s))
-            || (node && added.clone().count() > 1)
-            || !added.all(|s| {
-                (reconcile && exp.subjects.contains(s))
-                    || (node
-                        && s.kind == "User"
-                        && s.namespace.is_empty()
-                        && s.api_group == "rbac.authorization.k8s.io"
-                        && s.name
-                            .strip_prefix("system:node:")
-                            .is_some_and(|n| !n.is_empty()))
-            })
-        {
+        let node = binding
+            && name == "system:node"
+            && base.subjects.iter().all(|s| live.subjects.contains(s))
+            && added.clone().count() <= 1
+            && added.all(|s| {
+                s.kind == "User"
+                    && s.namespace.is_empty()
+                    && s.api_group == "rbac.authorization.k8s.io"
+                    && s.name
+                        .strip_prefix("system:node:")
+                        .is_some_and(|n| !n.is_empty())
+            });
+        if !node && !additive() {
             return Err("subjects".to_owned());
         }
     }
@@ -493,6 +606,75 @@ mod tests {
     fn decide(rb: &RbacRollback, id: ResourceId, key: &str, live: &[u8]) -> Decision {
         let name = key.rsplit('/').next().unwrap();
         rb.decide(id, key, "", name, live)
+    }
+
+    #[test]
+    fn reconciliation_distinguishes_grant_fenced_and_v19_rows() {
+        use rustkube_server_single::authz::{
+            ROLE_CONTROLLER_MANAGER_REST, ROLE_STORAGE_PROTECTION, ROLE_VAP_STATUS_CONTROLLER,
+        };
+        for name in [
+            ROLE_STORAGE_PROTECTION,
+            ROLE_CONTROLLER_MANAGER_REST,
+            ROLE_VAP_STATUS_CONTROLLER,
+        ] {
+            let stock = owned_role(name);
+            let mut base = stock.clone();
+            base.rules = Some(vec![rule("get", "user-granted")]);
+            let key = format!("{CR}{name}");
+            let rb = rollback(&[(key.clone(), json(&base))]);
+            let check =
+                |live: &ClusterRole| decide(&rb, ResourceId::ClusterRoles, &key, &json(live));
+            let mut live = base;
+            live.rules.as_mut().unwrap().extend(stock.rules.unwrap());
+            if name == ROLE_VAP_STATUS_CONTROLLER {
+                assert_eq!(check(&live), Decision::Baseline);
+                let mut partial = live.clone();
+                partial.rules.as_mut().unwrap().pop();
+                assert!(matches!(check(&partial), Decision::Refuse(_)));
+                live.rules
+                    .as_mut()
+                    .unwrap()
+                    .push(rule("patch", "user-granted"));
+            }
+            assert!(matches!(check(&live), Decision::Refuse(_)), "{name}");
+            let mut binding = control_plane_rbac()
+                .cluster_role_bindings
+                .remove(name)
+                .unwrap();
+            binding.metadata.uid = "uid-binding".to_owned();
+            let mut source = binding.clone();
+            source.subjects.clear();
+            let key = format!("{CRB}{name}");
+            let rb = rollback(&[(key.clone(), json(&source))]);
+            let result = decide(&rb, ResourceId::ClusterRoleBindings, &key, &json(&binding));
+            if name == ROLE_VAP_STATUS_CONTROLLER {
+                assert_eq!(result, Decision::Baseline);
+            } else {
+                assert!(matches!(result, Decision::Refuse(_)), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn reconciliation_checks_names_subresources_and_url_prefixes() {
+        let mut desired = rule("get", "pods/status");
+        desired.resource_names = vec!["one".to_owned(), "two".to_owned()];
+        desired.non_resource_urls = vec!["/example/check".to_owned()];
+        let mut owner = rule("*", "*/status");
+        owner.api_groups = vec!["*".to_owned()];
+        owner.resource_names = vec!["one".to_owned()];
+        owner.non_resource_urls = vec!["/example/*".to_owned()];
+        let mut other = owner.clone();
+        other.resource_names = vec!["two".to_owned()];
+        assert!(!policy_rule_covered(std::slice::from_ref(&owner), &desired));
+        let owners = [owner, other];
+        assert!(policy_rule_covered(&owners, &desired));
+        desired.non_resource_urls.push("/other".to_owned());
+        assert!(!policy_rule_covered(&owners, &desired));
+        desired.non_resource_urls.clear();
+        desired.resource_names.clear();
+        assert!(!policy_rule_covered(&owners, &desired));
     }
 
     #[test]

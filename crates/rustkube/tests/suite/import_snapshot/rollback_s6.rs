@@ -399,3 +399,116 @@ fn s6_root_ca_retains_uid_and_operator_bytes() {
         true,
     );
 }
+
+/// V13/V14 add the storage-version controller's informer rule to the
+/// upstream role. No existing permission may disappear in that operation.
+#[test]
+fn rollback_reverses_only_additive_migrator_reconciliation() {
+    use rustkube_server_single::authz::storage_version_migrator_controller_cluster_role;
+    use rustkube_server_single::control_plane_rbac::ClusterRole;
+    let mut current = storage_version_migrator_controller_cluster_role();
+    current.metadata.uid = UID.to_owned();
+    let key = format!("/registry/clusterroles/{}", current.metadata.name);
+    let mut source = current.clone();
+    let rules = source.rules.as_mut().unwrap();
+    let informer = rules.pop().unwrap();
+    assert!(
+        informer
+            .resources
+            .iter()
+            .any(|s| s == "storageversionmigrations")
+    );
+    let mut operator = informer.clone();
+    operator.resources = vec!["examples".to_owned()];
+    rules.push(operator);
+    // The existing *.* list grant only covers one of the three verbs.
+    current.rules = source.rules.clone();
+    current.rules.as_mut().unwrap().push(informer.clone());
+    let check = |tag: &str, old: &ClusterRole, live: &ClusterRole, refuse: bool| {
+        rollback(
+            tag,
+            &[(&key, pb(old.clone()))],
+            &[(&key, pb(live.clone()))],
+            refuse,
+        )
+    };
+    let out = check("migrator-additive", &source, &current, false);
+    let back = ClusterRole::decode_from_storage(
+        &value(&out, &key).unwrap(),
+        &rk_wire::DecodeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(back.rules, source.rules);
+    assert_eq!(back.metadata.uid, source.metadata.uid);
+    let mut removed = source.clone();
+    removed.rules.as_mut().unwrap().pop();
+    removed.rules.as_mut().unwrap().push(informer.clone());
+    check("migrator-operator-removal", &source, &removed, true);
+    let mut covered = source.clone();
+    for verb in ["get", "watch"] {
+        let mut part = informer.clone();
+        part.verbs = Some(vec![verb.to_owned()]);
+        covered.rules.as_mut().unwrap().push(part);
+    }
+    let mut redundant = covered.clone();
+    redundant.rules.as_mut().unwrap().push(informer);
+    check("migrator-already-covered", &covered, &redundant, true);
+    let mut changed = current.clone();
+    changed.metadata.uid = "77000000-0000-4000-8000-000000000002".to_owned();
+    check("migrator-replaced", &source, &changed, true);
+    for role in [&mut source, &mut current] {
+        role.metadata.annotations.get_or_insert_default().insert(
+            "rbac.authorization.kubernetes.io/autoupdate".to_owned(),
+            "false".to_owned(),
+        );
+    }
+    check("migrator-autoupdate-disabled", &source, &current, true);
+}
+
+#[test]
+fn rollback_replays_v19_binding_without_losing_operator_subjects() {
+    use rustkube_server_single::authz::vap_status_controller_cluster_role_binding;
+    use rustkube_server_single::control_plane_rbac::ClusterRoleBinding;
+    let mut source = vap_status_controller_cluster_role_binding();
+    source.metadata.uid = UID.to_owned();
+    let key = format!("/registry/clusterrolebindings/{}", source.metadata.name);
+    let stock = source.subjects.pop().unwrap();
+    let mut operator = stock.clone();
+    operator.name = "custom-observer".to_owned();
+    source.subjects.push(operator.clone());
+    let mut current = source.clone();
+    current.subjects.push(stock);
+    let check = |tag: &str, old: &ClusterRoleBinding, live: &ClusterRoleBinding, refuse: bool| {
+        rollback(
+            tag,
+            &[(&key, pb(old.clone()))],
+            &[(&key, pb(live.clone()))],
+            refuse,
+        )
+    };
+    let out = check("v19-additive", &source, &current, false);
+    let back = ClusterRoleBinding::decode_from_storage(
+        &value(&out, &key).unwrap(),
+        &rk_wire::DecodeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(back.subjects, source.subjects);
+    assert_eq!(back.metadata.uid, source.metadata.uid);
+    let mut removed = current.clone();
+    removed.subjects.remove(0);
+    check("v19-removal", &source, &removed, true);
+    let mut extra = current.clone();
+    operator.name = "second-observer".to_owned();
+    extra.subjects.push(operator);
+    check("v19-extra", &source, &extra, true);
+    let mut wrong = current.clone();
+    wrong.role_ref.name = "another-role".to_owned();
+    check("v19-ref", &source, &wrong, true);
+    for binding in [&mut source, &mut current] {
+        binding.metadata.annotations.get_or_insert_default().insert(
+            "rbac.authorization.kubernetes.io/autoupdate".to_owned(),
+            "false".to_owned(),
+        );
+    }
+    check("v19-disabled", &source, &current, true);
+}
