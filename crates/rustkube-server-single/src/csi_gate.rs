@@ -1,0 +1,1256 @@
+//! Operation-time gate of the node CSI stack (rc16 shard C RC16FC-02,
+//! RC16FC-05, RC16FC-06; rc17 audit2 rounds 1 and 2).
+//!
+//! The volume manager retries `NodeStageVolume` / `NodePublishVolume` on
+//! its own (backoff, driver outages) from the spec it was handed. Upstream
+//! re-derives the inputs inside **every** mount attempt
+//! (`operationGenerator` `checkNodeAffinity`, `csiAttacher.MountDevice` /
+//! `csiMountMgr.SetUpAt` `getFSGroupPolicy` and
+//! `getCredentialsFromSecret`), so [`GatedBackend::refresh_spec`] re-derives
+//! the **whole** decision from current state right before each of those
+//! operations of a kubelet PVC publication, retries included:
+//!
+//! * the publication is looked up per **pod and volume** (a stage uses one
+//!   of its consumers): two PVs naming one volume handle on this node are
+//!   refused when the second pod registers, so one pod's retry can never
+//!   run with another PV's identity or Secret;
+//! * the bound PV is re-read as the node: it must still be the PV (UID)
+//!   the kubelet resolved, and the kubelet's own derivation
+//!   ([`operation_csi_volume`]) must still yield a CSI volume of this
+//!   driver / handle. An adopted local-path PV that left `Retain` holds;
+//!   the local volume context (with the ownership handoff the PV
+//!   **currently** carries), the `fsGroupPolicy` (current `CSIDriver`) and
+//!   the access modes replace the planned ones;
+//! * its required `nodeAffinity` must admit this node's **current** labels
+//!   (only new stages / publications are gated: one already in place is
+//!   never re-run, so drift never touches a running pod);
+//! * only the Secret of the operation is read, from the PV's current
+//!   reference: `nodeStageSecretRef` for an actual stage,
+//!   `nodePublishSecretRef` for each publication attempt;
+//! * the publish context is the CURRENT attachment's (upstream
+//!   `csiAttacher.MountDevice` / `csiMountMgr.SetUpAt` read the
+//!   `VolumeAttachment` in every attempt): for a driver that requires
+//!   attachment, a missing or detached `VolumeAttachment` holds the
+//!   attempt (an existing mount is kept), and its current
+//!   `attachmentMetadata` replaces the planned context (rc17 audit2
+//!   RC16FC-06-C).
+//!
+//! A failed check fails only that attempt (`UNAVAILABLE`, retried with the
+//! manager's backoff, the message carrying no Secret value) before anything
+//! is written or sent: nothing already staged or published is touched.
+//!
+//! Driver errors of a request that carried node secrets are reduced to the
+//! RPC name and gRPC code ([`redacted_status`]) before the volume manager
+//! stores them: a driver may echo a rejected credential, and these errors
+//! reach `last_error`, mount timeouts and `FailedMount` events.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rk_api_core::core_v1 as v1;
+use rk_client_api::{GetOptions, Identity, ListOptions, NamespaceScope, RequestContext, RkClient};
+use rk_csi_node::csi::{
+    NodeExpandVolumeRequest, NodePublishVolumeRequest, NodeStageVolumeRequest,
+    NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest,
+};
+use rk_csi_node::{Code, NodeCapabilities, Status};
+use rk_kubelet::api::{CsiDriverObj, PodObj, PvObj, PvcObj, VolumeAttachmentObj};
+use rk_kubelet::volumes::{
+    CsiVolume, SecretRef, node_affinity_hold, node_secrets, operation_csi_volume, volume_claim,
+};
+use rk_volume_manager::{
+    CsiOperation, CsiVolumeSpec, PodUid, RecoveredVolume, VolumeBackend, redacted_status,
+};
+
+/// What the kubelet resolved one pod's PV-backed CSI publication from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GateEntry {
+    pv_name: String,
+    pv_uid: String,
+    stage_ref: Option<SecretRef>,
+    publish_ref: Option<SecretRef>,
+}
+
+impl GateEntry {
+    fn of(volume: &CsiVolume) -> Self {
+        Self {
+            pv_name: volume.pv_name.clone(),
+            pv_uid: volume.pv_uid.clone(),
+            stage_ref: volume.node_stage_secret_ref.clone(),
+            publish_ref: volume.node_publish_secret_ref.clone(),
+        }
+    }
+
+    /// Same PV identity (name, and UID when both are known).
+    fn same_pv(&self, other: &Self) -> bool {
+        self.pv_name == other.pv_name
+            && (self.pv_uid.is_empty() || other.pv_uid.is_empty() || self.pv_uid == other.pv_uid)
+    }
+}
+
+/// The gated RPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GateOp {
+    /// `NodeStageVolume`.
+    Stage,
+    /// `NodePublishVolume`.
+    Publish,
+}
+
+impl GateOp {
+    const fn rpc(self) -> &'static str {
+        match self {
+            Self::Stage => "NodeStageVolume",
+            Self::Publish => "NodePublishVolume",
+        }
+    }
+
+    const fn field(self) -> &'static str {
+        match self {
+            Self::Stage => "nodeStageSecretRef",
+            Self::Publish => "nodePublishSecretRef",
+        }
+    }
+}
+
+/// A held attempt: `UNAVAILABLE` (retried by the volume manager; never the
+/// `FAILED_PRECONDITION` that makes a publish re-stage).
+#[cold]
+#[inline(never)]
+fn hold(op: GateOp, why: impl core::fmt::Display) -> Status {
+    Status::new(Code::Unavailable, format!("{} held: {why}", op.rpc()))
+}
+
+/// The decision of one operation, re-derived from current state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Fresh {
+    /// The volume context (for an adopted local-path PV: path, origin and
+    /// the ownership handoff the PV carries now).
+    volume_attributes: BTreeMap<String, String>,
+    /// `CSIDriver.spec.fsGroupPolicy`, or the adopted `local` policy.
+    fs_group_policy: String,
+    /// The PV's current `accessModes`.
+    access_modes: Vec<String>,
+    /// The node secrets of this operation only.
+    secrets: BTreeMap<String, String>,
+    /// The current attachment's `attachmentMetadata` (`None`: an adopted
+    /// local PV, never attached).
+    publish_context: Option<BTreeMap<String, String>>,
+    /// Whether the driver requires attachment (`CSIDriver.spec.
+    /// attachRequired` not `false`): the volume's stage then waits for a
+    /// node status update reporting it in use (rc17 audit2 r10 (A)).
+    attach_required: bool,
+}
+
+#[cfg(test)]
+impl Fresh {
+    /// A decision with no context, policy or secrets and these access
+    /// modes (unit tests of the node CSI stack).
+    pub(crate) fn for_tests(access_modes: &[&str]) -> Self {
+        Self {
+            volume_attributes: BTreeMap::new(),
+            fs_group_policy: String::new(),
+            access_modes: access_modes.iter().map(|m| (*m).to_owned()).collect(),
+            secrets: BTreeMap::new(),
+            publish_context: None,
+            attach_required: false,
+        }
+    }
+}
+
+pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Re-validates a PV publication and re-derives one operation's inputs.
+pub(crate) trait OpResolver: Send + Sync + 'static {
+    /// The current decision for `op` on `driver` / `volume_id`, or the hold.
+    fn resolve<'a>(
+        &'a self,
+        driver: &'a str,
+        volume_id: &'a str,
+        entry: &'a GateEntry,
+        op: GateOp,
+    ) -> BoxFuture<'a, Result<Fresh, Status>>;
+
+    /// Every `(volume handle, PV name)` the pods currently assigned to this
+    /// node name
+    /// (rc17 audit2 r9 R9-2, RC16FC-05-D-sync): one complete, fresh list
+    /// (`spec.nodeName=<node>`), and for each pod that has not terminated
+    /// every claim it references (a `persistentVolumeClaim`, or the derived
+    /// claim of a generic `ephemeral` volume) resolved to its bound PV and
+    /// that PV's volume handle (CSI) or name (an adopted `local` /
+    /// `hostPath` PV). A
+    /// pod waiting between its stage and its first publication, or a new
+    /// UID of the same pod name, wants its handles whether or not its
+    /// worker registered it yet. A partial or failed list is an error: the
+    /// whole pass is deferred, nothing is confirmed.
+    ///
+    /// Per volume, like upstream population (rc17 audit2 r10 (B),
+    /// RC16FC-05-R9-05; `desired_state_of_world_populator.go:287-305`
+    /// skips a volume no container uses and one whose claim fails, and
+    /// completes the pass): a volume no container mounts or attaches is
+    /// skipped, and a claim that is authoritatively unbound, or cannot be
+    /// read, does not fail the pass. [parity] Stricter than upstream: such
+    /// an unresolved claim keeps (returns as wanted) every `candidates`
+    /// stage `(volume handle, PV)` it might own: one whose PV's `claimRef`
+    /// names it, whose PV cannot be read, or whose PV is unknown (empty).
+    /// Every other volume proceeds.
+    fn wanted_handles<'a>(
+        &'a self,
+        candidates: &'a [(String, String)],
+    ) -> BoxFuture<'a, Result<BTreeSet<(String, String)>, String>>;
+
+    /// Whether the PV `pv_name` exists and still names `driver` /
+    /// `volume_id` (`false` also when it cannot be read).
+    fn names_volume<'a>(
+        &'a self,
+        pv_name: &'a str,
+        driver: &'a str,
+        volume_id: &'a str,
+    ) -> BoxFuture<'a, bool>;
+}
+
+/// [`OpResolver`] over the API, as `system:node:<node>` (the node
+/// authorizer admits exactly the PVs and Secrets of this node's pods).
+pub(crate) struct ApiResolver<C> {
+    client: C,
+    ctx: RequestContext,
+    node: String,
+}
+
+impl<C> ApiResolver<C> {
+    /// Resolver for `node` through `client`.
+    ///
+    /// # Errors
+    /// `node` is not a valid identity component.
+    pub(crate) fn new(client: C, node: &str) -> Result<Self, String> {
+        let identity = Identity::node(node).map_err(|e| format!("CSI gate identity: {e}"))?;
+        Ok(Self {
+            client,
+            ctx: RequestContext::new(identity),
+            node: node.to_owned(),
+        })
+    }
+}
+
+/// Why `pv` is no longer the PV of `entry` serving `driver` / `volume_id`.
+fn identity_mismatch(
+    entry: &GateEntry,
+    driver: &str,
+    volume_id: &str,
+    pv: &v1::PersistentVolume,
+) -> Option<String> {
+    let name = &entry.pv_name;
+    if !entry.pv_uid.is_empty() && pv.metadata.uid != entry.pv_uid {
+        return Some(format!(
+            "persistentvolume {name} was replaced (uid {} is not {})",
+            pv.metadata.uid, entry.pv_uid
+        ));
+    }
+    let src = &pv.spec.persistent_volume_source;
+    let same = match src.csi.as_deref() {
+        Some(csi) => csi.driver == driver && csi.volume_handle == volume_id,
+        // An adopted local-path PV: served under its own name.
+        None => volume_id == name && (src.local.is_some() || src.host_path.is_some()),
+    };
+    (!same).then(|| format!("persistentvolume {name} no longer names volume {driver}/{volume_id}"))
+}
+
+impl<C: RkClient + Send + Sync + 'static> ApiResolver<C> {
+    /// The `(volume handle, PV name)` claim `ns/claim` is bound to (r9
+    /// R9-2): its PV's CSI handle, or the PV name of an adopted `local` /
+    /// `hostPath` PV. `Ok(None)`: the claim is authoritatively unbound (r10
+    /// R9-05).
+    async fn claim_handle(
+        &self,
+        ns: &str,
+        claim: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let pvc = Box::pin(self.client.get_typed::<PvcObj>(
+            &self.ctx,
+            NamespaceScope::namespaced(ns),
+            claim,
+            &GetOptions::default(),
+        ))
+        .await
+        .map_err(|e| format!("get persistentvolumeclaim {ns}/{claim}: {e}"))?;
+        let pv_name = pvc.0.spec.volume_name.clone();
+        if pv_name.is_empty() {
+            return Ok(None);
+        }
+        let pv = Box::pin(self.client.get_typed::<PvObj>(
+            &self.ctx,
+            NamespaceScope::Cluster,
+            &pv_name,
+            &GetOptions::default(),
+        ))
+        .await
+        .map_err(|e| format!("get persistentvolume {pv_name}: {e}"))?;
+        let handle =
+            pv.0.spec
+                .persistent_volume_source
+                .csi
+                .as_deref()
+                .map_or_else(|| pv_name.clone(), |c| c.volume_handle.clone());
+        Ok(Some((handle, pv_name)))
+    }
+
+    /// The candidate stages an unresolved claim (`ns/name` in `claims`)
+    /// might own (r10 R9-05): a PV that is unknown, cannot be read (a
+    /// refusal or absence aside), or whose `claimRef` names one of them.
+    async fn kept_candidates(
+        &self,
+        candidates: &[(String, String)],
+        claims: &BTreeSet<(String, String)>,
+    ) -> BTreeSet<(String, String)> {
+        let mut kept = BTreeSet::new();
+        for (handle, pv_name) in candidates {
+            let keep =
+                if pv_name.is_empty() {
+                    true
+                } else {
+                    match Box::pin(self.client.get_typed::<PvObj>(
+                        &self.ctx,
+                        NamespaceScope::Cluster,
+                        pv_name,
+                        &GetOptions::default(),
+                    ))
+                    .await
+                    {
+                        Ok(pv) => pv.0.spec.claim_ref.as_deref().is_some_and(|r| {
+                            claims.contains(&(r.namespace.clone(), r.name.clone()))
+                        }),
+                        // The node authorizer admits the PV of every claim a
+                        // pod of this node names: one it refuses (or that is
+                        // gone) is no unresolved claim's. Any other failure
+                        // keeps it.
+                        Err(e) => !(e.is_forbidden() || e.is_not_found()),
+                    }
+                };
+            if keep {
+                kept.insert((handle.clone(), pv_name.clone()));
+            }
+        }
+        kept
+    }
+
+    /// The publish context of `driver` / `volume_id` on this node right
+    /// now: empty for a driver that needs no attachment, the attached
+    /// `VolumeAttachment`'s `attachmentMetadata` otherwise; a missing or
+    /// detached attachment holds the attempt (rc17 audit2 RC16FC-06-C).
+    /// Also returns whether the driver requires attachment.
+    async fn attachment(
+        &self,
+        driver: &str,
+        volume_id: &str,
+        pv_name: &str,
+        op: GateOp,
+    ) -> Result<(bool, BTreeMap<String, String>), Status> {
+        let got = Box::pin(self.client.get_typed::<CsiDriverObj>(
+            &self.ctx,
+            NamespaceScope::Cluster,
+            driver,
+            &GetOptions::default(),
+        ))
+        .await;
+        let csi_driver = match got {
+            Ok(d) => Some(d.0),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => return Err(hold(op, format!("read csidriver {driver}: {e}"))),
+        };
+        if !rk_volume_binding::attach_required(csi_driver.as_ref()) {
+            return Ok((false, BTreeMap::new()));
+        }
+        let name = rk_volume_binding::volume_attachment_name(volume_id, driver, &self.node);
+        let got = Box::pin(self.client.get_typed::<VolumeAttachmentObj>(
+            &self.ctx,
+            NamespaceScope::Cluster,
+            &name,
+            &GetOptions::default(),
+        ))
+        .await;
+        let va = match got {
+            Ok(va) => va.0,
+            Err(e) if e.is_not_found() => {
+                return Err(hold(
+                    op,
+                    format!(
+                        "volumeattachment {name} of persistentvolume {pv_name} not found: the \
+                         volume is not attached to this node"
+                    ),
+                ));
+            }
+            Err(e) => return Err(hold(op, format!("read volumeattachment {name}: {e}"))),
+        };
+        let spec_pv = va.spec.source.persistent_volume_name.as_deref();
+        if va.spec.attacher != driver || va.spec.node_name != self.node || spec_pv != Some(pv_name)
+        {
+            return Err(hold(
+                op,
+                format!("volumeattachment {name} does not attach persistentvolume {pv_name} here"),
+            ));
+        }
+        if !va.status.attached {
+            let detail = va
+                .status
+                .attach_error
+                .as_ref()
+                .map_or_else(String::new, |err| format!(": {}", err.message));
+            return Err(hold(
+                op,
+                format!(
+                    "volumeattachment {name} of persistentvolume {pv_name} is not attached{detail}"
+                ),
+            ));
+        }
+        Ok((true, va.status.attachment_metadata.unwrap_or_default()))
+    }
+
+    async fn check(
+        &self,
+        driver: &str,
+        volume_id: &str,
+        entry: &GateEntry,
+        op: GateOp,
+    ) -> Result<Fresh, Status> {
+        let pv_name = entry.pv_name.as_str();
+        let got = Box::pin(self.client.get_typed::<PvObj>(
+            &self.ctx,
+            NamespaceScope::Cluster,
+            pv_name,
+            &GetOptions::default(),
+        ))
+        .await;
+        let pv = match got {
+            Ok(pv) => pv.0,
+            Err(e) if e.is_not_found() => {
+                return Err(hold(op, format!("persistentvolume {pv_name} not found")));
+            }
+            Err(e) => return Err(hold(op, format!("read persistentvolume {pv_name}: {e}"))),
+        };
+        if let Some(why) = identity_mismatch(entry, driver, volume_id, &pv) {
+            return Err(hold(op, why));
+        }
+        let derived =
+            match Box::pin(operation_csi_volume(&self.client, &self.ctx, pv_name, &pv)).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(why)) => return Err(hold(op, why)),
+                Err(e) => return Err(hold(op, e)),
+            };
+        // An adopted local-path PV is identified by its name and source kind
+        // (checked above); a CSI PV also by its driver.
+        let csi_pv = pv.spec.persistent_volume_source.csi.is_some();
+        if derived.volume_handle != volume_id || (csi_pv && derived.driver != driver) {
+            return Err(hold(
+                op,
+                format!("persistentvolume {pv_name} no longer names volume {driver}/{volume_id}"),
+            ));
+        }
+        match Box::pin(node_affinity_hold(
+            &self.client,
+            &self.ctx,
+            pv_name,
+            &pv,
+            &self.node,
+        ))
+        .await
+        {
+            Ok(None) => {}
+            Ok(Some(why)) => return Err(hold(op, why)),
+            Err(e) => return Err(hold(op, e)),
+        }
+        let src = pv.spec.persistent_volume_source.csi.as_deref();
+        let reference = src.and_then(|c| match op {
+            GateOp::Stage => c.node_stage_secret_ref.as_deref(),
+            GateOp::Publish => c.node_publish_secret_ref.as_deref(),
+        });
+        let secrets = match Box::pin(node_secrets(
+            &self.client,
+            &self.ctx,
+            pv_name,
+            op.field(),
+            reference,
+        ))
+        .await
+        {
+            Ok(Ok(secrets)) => secrets.0,
+            Ok(Err(why)) => return Err(hold(op, why)),
+            Err(e) => return Err(hold(op, e)),
+        };
+        // An adopted local PV is never attached.
+        let (attach_required, publish_context) = if csi_pv {
+            let (required, context) =
+                Box::pin(self.attachment(driver, volume_id, pv_name, op)).await?;
+            (required, Some(context))
+        } else {
+            (false, None)
+        };
+        Ok(Fresh {
+            volume_attributes: derived.volume_attributes,
+            fs_group_policy: derived.fs_group_policy,
+            access_modes: derived.access_modes,
+            secrets,
+            publish_context,
+            attach_required,
+        })
+    }
+}
+
+impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
+    fn resolve<'a>(
+        &'a self,
+        driver: &'a str,
+        volume_id: &'a str,
+        entry: &'a GateEntry,
+        op: GateOp,
+    ) -> BoxFuture<'a, Result<Fresh, Status>> {
+        Box::pin(self.check(driver, volume_id, entry, op))
+    }
+
+    fn wanted_handles<'a>(
+        &'a self,
+        candidates: &'a [(String, String)],
+    ) -> BoxFuture<'a, Result<BTreeSet<(String, String)>, String>> {
+        Box::pin(async move {
+            let opts = ListOptions {
+                field_selector: format!("spec.nodeName={}", self.node),
+                ..ListOptions::default()
+            };
+            let list = Box::pin(self.client.list_typed::<PodObj>(
+                &self.ctx,
+                NamespaceScope::Cluster,
+                &opts,
+            ))
+            .await
+            .map_err(|e| format!("list the pods of node {}: {e}", self.node))?;
+            if !list.metadata.continue_.is_empty() {
+                // Never decide "unowned" from a partial page.
+                return Err(format!("the pod list of node {} is incomplete", self.node));
+            }
+            let mut wanted = BTreeSet::new();
+            let mut unresolved = BTreeSet::new();
+            for pod in list.items.iter().map(|p| &p.0) {
+                if matches!(pod.status.phase.as_str(), "Succeeded" | "Failed") {
+                    continue;
+                }
+                let ns = pod.metadata.namespace.as_str();
+                let used = used_volume_names(pod);
+                for vol in &pod.spec.volumes {
+                    if !used.contains(vol.name.as_str()) {
+                        continue;
+                    }
+                    let Some((claim, _)) = volume_claim(pod, vol) else {
+                        continue;
+                    };
+                    match self.claim_handle(ns, &claim).await {
+                        Ok(Some(pair)) => {
+                            wanted.insert(pair);
+                        }
+                        Ok(None) => {
+                            unresolved.insert((ns.to_owned(), claim));
+                        }
+                        Err(why) => {
+                            crate::log::warn("csi", "consumer_claim_unresolved", why);
+                            unresolved.insert((ns.to_owned(), claim));
+                        }
+                    }
+                }
+            }
+            if !unresolved.is_empty() {
+                wanted.extend(self.kept_candidates(candidates, &unresolved).await);
+            }
+            Ok(wanted)
+        })
+    }
+
+    fn names_volume<'a>(
+        &'a self,
+        pv_name: &'a str,
+        driver: &'a str,
+        volume_id: &'a str,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let got = Box::pin(self.client.get_typed::<PvObj>(
+                &self.ctx,
+                NamespaceScope::Cluster,
+                pv_name,
+                &GetOptions::default(),
+            ))
+            .await;
+            let entry = GateEntry {
+                pv_name: pv_name.to_owned(),
+                pv_uid: String::new(),
+                stage_ref: None,
+                publish_ref: None,
+            };
+            got.is_ok_and(|pv| identity_mismatch(&entry, driver, volume_id, &pv.0).is_none())
+        })
+    }
+}
+
+/// Names of the volumes some (init, regular or ephemeral) container of
+/// `pod` mounts or attaches as a device (upstream `GetPodVolumeNames`;
+/// the populator skips every other volume).
+fn used_volume_names(pod: &v1::Pod) -> BTreeSet<&str> {
+    let spec = &pod.spec;
+    let mut names = BTreeSet::new();
+    for c in spec
+        .init_containers
+        .iter()
+        .chain(spec.containers.iter().flatten())
+    {
+        names.extend(c.volume_mounts.iter().map(|m| m.name.as_str()));
+        names.extend(c.volume_devices.iter().map(|d| d.name.as_str()));
+    }
+    for e in &spec.ephemeral_containers {
+        let c = &e.ephemeral_container_common;
+        names.extend(c.volume_mounts.iter().map(|m| m.name.as_str()));
+        names.extend(c.volume_devices.iter().map(|d| d.name.as_str()));
+    }
+    names
+}
+
+/// A recovered volume identity reserved before new registrations
+/// ([`Gate::reserve`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Reservation {
+    /// The journaled PV, verified against the API (`None`: unknown: no
+    /// recorded PV name, several, or the PV no longer names this volume).
+    pv_name: Option<String>,
+    /// The single journaled PV while it is not verified (rc17 audit2 r10
+    /// (B), RC16FC-05-R9-04): re-verified against the driver and handle
+    /// ([`Gate::reverify`]) until it is, then it becomes [`Self::pv_name`];
+    /// any other PV is refused meanwhile.
+    candidate: Option<String>,
+    /// Pods holding it (publication or stage pin) when recovered, as long
+    /// as the volume manager still holds the volume for them
+    /// ([`Gate::sync_reservations`]).
+    holders: BTreeSet<String>,
+}
+
+/// `(pod uid, driver, volume handle)`.
+type EntryKey = (String, String, String);
+
+/// A pod's registered entries, kept to restore them when the volume
+/// manager refuses the pod ([`Gate::restore`]).
+pub(crate) type Registered = Vec<(EntryKey, GateEntry)>;
+
+#[derive(Default)]
+struct GateState {
+    entries: BTreeMap<EntryKey, GateEntry>,
+    /// Recovered identities by `(driver, volume handle)`.
+    reserved: BTreeMap<(String, String), Reservation>,
+}
+
+/// The kubelet PV publications the node CSI stack serves, per pod and
+/// volume, and how to re-derive their operations.
+pub(crate) struct Gate {
+    state: Mutex<GateState>,
+    resolver: Option<Arc<dyn OpResolver>>,
+}
+
+impl core::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Gate")
+            .field("api", &self.resolver.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Gate {
+    /// A gate re-validating through `resolver` (`None`: no API client; a
+    /// configured node Secret reference then holds its operation).
+    pub(crate) fn new(resolver: Option<Arc<dyn OpResolver>>) -> Self {
+        Self {
+            state: Mutex::new(GateState::default()),
+            resolver,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The resolver, if this gate re-validates through the API.
+    pub(crate) fn resolver(&self) -> Option<&Arc<dyn OpResolver>> {
+        self.resolver.as_ref()
+    }
+
+    /// Reserves every recovered PV-backed volume (live stages and
+    /// publications found at startup) for the pods holding it, before any
+    /// new registration is accepted: a pod that is not a holder may only
+    /// register the same handle through the journaled PV, and only once
+    /// that PV is verified to still name the volume. An unknown or
+    /// conflicting identity holds every other pod conservatively until the
+    /// reservation's last holder is gone ([`Self::sync_reservations`]). A
+    /// recovered stage no pod pins is reserved too, with no holder (rc17
+    /// audit2 RC16FC-05-D): until its own unstage and cleanup succeed, only
+    /// its verified journaled PV may use the handle.
+    pub(crate) async fn reserve(&self, volumes: &[RecoveredVolume]) {
+        let mut reserved = BTreeMap::new();
+        for v in volumes {
+            let single = (!v.unnamed && v.pv_names.len() == 1)
+                .then(|| v.pv_names.iter().next().cloned())
+                .flatten();
+            let verified = match (&single, &self.resolver) {
+                (Some(name), Some(r)) => r.names_volume(name, &v.driver, &v.volume_handle).await,
+                _ => false,
+            };
+            let (pv_name, candidate) = if verified {
+                (single, None)
+            } else {
+                (None, single)
+            };
+            reserved.insert(
+                (v.driver.clone(), v.volume_handle.clone()),
+                Reservation {
+                    pv_name,
+                    candidate,
+                    holders: v.pods.iter().map(|p| p.as_str().to_owned()).collect(),
+                },
+            );
+        }
+        // A repeated (incomplete-scan) pass never replaces a reservation
+        // already kept or learned (rc17 audit2 r10 (A)).
+        let mut st = self.lock();
+        for (key, r) in reserved {
+            st.reserved.entry(key).or_insert(r);
+        }
+    }
+
+    /// Verifies again every reservation's unverified journaled PV (rc17
+    /// audit2 r10 (B), RC16FC-05-R9-04): one that names the driver and
+    /// handle now resolves it (a later registration through that PV is
+    /// accepted); one that does not stays unverified and is retried.
+    /// `only`: just these `(driver, handle, PV)` (a registration about to
+    /// be checked), `None`: all.
+    pub(crate) async fn reverify(&self, only: Option<&[(String, String, String)]>) {
+        let Some(r) = &self.resolver else {
+            return;
+        };
+        let pending: Vec<((String, String), String)> = self
+            .lock()
+            .reserved
+            .iter()
+            .filter(|(_, res)| res.pv_name.is_none())
+            .filter_map(|(k, res)| res.candidate.clone().map(|c| (k.clone(), c)))
+            .filter(|((d, h), c)| {
+                only.is_none_or(|o| o.iter().any(|(od, oh, op)| od == d && oh == h && op == c))
+            })
+            .collect();
+        for ((driver, handle), name) in pending {
+            if r.names_volume(&name, &driver, &handle).await {
+                if let Some(res) = self.lock().reserved.get_mut(&(driver, handle)) {
+                    if res.candidate.as_deref() == Some(name.as_str()) {
+                        res.pv_name = Some(name);
+                        res.candidate = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keeps each reservation only for what the volume manager still holds
+    /// (`holders`: [`rk_volume_manager::VolumeManager::csi_holders`]): a
+    /// pod leaves a reservation once its own teardown of THAT volume
+    /// succeeded, and a reservation goes once its volume is gone from the
+    /// node (unstaged and cleaned up). Never released earlier, never by a
+    /// pod's teardown of another volume (rc17 audit2 RC16FC-05-D, -02-C).
+    /// A volume the manager still holds for nobody (an unowned stage)
+    /// keeps its reservation: no registration owns the handle meanwhile.
+    pub(crate) fn sync_reservations(&self, holders: &BTreeMap<(String, String), BTreeSet<PodUid>>) {
+        let mut st = self.lock();
+        st.reserved.retain(|key, r| {
+            let Some(live) = holders.get(key) else {
+                return false;
+            };
+            r.holders.retain(|p| live.iter().any(|l| l.as_str() == p));
+            !r.holders.is_empty() || live.is_empty()
+        });
+    }
+
+    /// Replaces pod `pod`'s entries with the PVs of `volumes` (before they
+    /// are handed to the volume manager) and returns the previous ones.
+    /// Inline volumes (no PV) are not gated.
+    ///
+    /// # Errors
+    /// Another pod on this node uses one of these volume handles through a
+    /// different PV (upstream would serve two PVs of one handle as one
+    /// device; here they could not be told apart per operation), or a
+    /// volume recovered at startup is reserved for its holders through
+    /// another (or an unknown) PV ([`Self::reserve`]): nothing changes.
+    pub(crate) fn register(
+        &self,
+        pod: &str,
+        volumes: &[(&str, &CsiVolume)],
+    ) -> Result<Registered, String> {
+        self.register_with(pod, volumes, true)
+    }
+
+    /// [`Self::register`] of `volumes` only: the pod's other entries stay
+    /// (a refresh of some of its publications, rc17 audit2 RC16FC-06-D).
+    /// Returns all of the pod's previous entries.
+    ///
+    /// # Errors
+    /// As [`Self::register`].
+    pub(crate) fn register_more(
+        &self,
+        pod: &str,
+        volumes: &[(&str, &CsiVolume)],
+    ) -> Result<Registered, String> {
+        self.register_with(pod, volumes, false)
+    }
+
+    fn register_with(
+        &self,
+        pod: &str,
+        volumes: &[(&str, &CsiVolume)],
+        replace: bool,
+    ) -> Result<Registered, String> {
+        let mut st = self.lock();
+        let GateState { entries, reserved } = &mut *st;
+        let mut next = BTreeMap::new();
+        let mut learned = Vec::new();
+        for (_, v) in volumes.iter().filter(|(_, v)| !v.pv_name.is_empty()) {
+            if let Some(r) = reserved.get(&(v.driver.clone(), v.volume_handle.clone())) {
+                let holder = r.holders.contains(pod);
+                match &r.pv_name {
+                    Some(name) if *name == v.pv_name => {}
+                    // A returning holder names the PV of an unknown identity
+                    // (never against an unverified journaled one).
+                    None if holder && r.candidate.as_ref().is_none_or(|c| *c == v.pv_name) => {
+                        learned.push((
+                            v.driver.clone(),
+                            v.volume_handle.clone(),
+                            v.pv_name.clone(),
+                        ));
+                    }
+                    known => {
+                        return Err(format!(
+                            "volume {}/{} of persistentvolume {} is still in use on this node \
+                             (pods {}) through {}",
+                            v.driver,
+                            v.volume_handle,
+                            v.pv_name,
+                            r.holders.iter().cloned().collect::<Vec<_>>().join(", "),
+                            known.as_ref().map_or_else(
+                                || r.candidate.as_ref().map_or_else(
+                                    || "a persistentvolume that is not verified".to_owned(),
+                                    |c| format!("persistentvolume {c}, not verified yet")
+                                ),
+                                |n| format!("persistentvolume {n}")
+                            ),
+                        ));
+                    }
+                }
+            }
+            let entry = GateEntry::of(v);
+            let conflict = entries.iter().find(|((p, d, h), e)| {
+                p != pod && *d == v.driver && *h == v.volume_handle && !e.same_pv(&entry)
+            });
+            if let Some(((other, _, _), e)) = conflict {
+                return Err(format!(
+                    "volume {}/{} of persistentvolume {} is already in use on this node by \
+                     pod {other} through persistentvolume {}",
+                    v.driver, v.volume_handle, v.pv_name, e.pv_name
+                ));
+            }
+            next.insert(
+                (pod.to_owned(), v.driver.clone(), v.volume_handle.clone()),
+                entry,
+            );
+        }
+        for (driver, handle, name) in learned {
+            if let Some(r) = reserved.get_mut(&(driver, handle)) {
+                r.pv_name = Some(name);
+            }
+        }
+        let previous = if replace {
+            Self::take(entries, pod)
+        } else {
+            entries
+                .iter()
+                .filter(|((p, _, _), _)| p == pod)
+                .map(|(k, e)| (k.clone(), e.clone()))
+                .collect()
+        };
+        entries.extend(next);
+        Ok(previous)
+    }
+
+    /// Puts back what [`Self::register`] replaced.
+    pub(crate) fn restore(&self, pod: &str, previous: Registered) {
+        let mut st = self.lock();
+        Self::take(&mut st.entries, pod);
+        st.entries.extend(previous);
+    }
+
+    /// Drops pod `pod`'s entries (once its own volumes are torn down). Its
+    /// reservation holds follow the volume manager
+    /// ([`Self::sync_reservations`]). The gate is keyed on the stage, never
+    /// on the pod (rc17 audit2 r9 R9-1): a volume the manager still holds
+    /// (`held`: [`rk_volume_manager::VolumeManager::csi_holders`], e.g. a
+    /// stage whose unstage is pending or failing) that no other pod's entry
+    /// names keeps the retired entry's PV as a holderless reservation, so
+    /// only that PV may use its handle until the stage is unstaged and
+    /// cleaned up.
+    pub(crate) fn retire(&self, pod: &str, held: &BTreeMap<(String, String), BTreeSet<PodUid>>) {
+        let mut st = self.lock();
+        let GateState { entries, reserved } = &mut *st;
+        for ((_, driver, handle), entry) in Self::take(entries, pod) {
+            let key = (driver, handle);
+            let named = entries.keys().any(|(_, d, h)| *d == key.0 && *h == key.1);
+            if held.contains_key(&key) && !named {
+                reserved.entry(key).or_insert_with(|| Reservation {
+                    pv_name: Some(entry.pv_name),
+                    candidate: None,
+                    holders: BTreeSet::new(),
+                });
+            }
+        }
+    }
+
+    fn take(entries: &mut BTreeMap<EntryKey, GateEntry>, pod: &str) -> Registered {
+        let (mine, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = core::mem::take(entries)
+            .into_iter()
+            .partition(|((p, _, _), _)| p == pod);
+        *entries = rest;
+        mine.into_iter().collect()
+    }
+
+    /// The entry `op` runs for: the publishing pod's, or (stage) the first
+    /// consumer's (one PV per handle, see [`Self::register`]).
+    fn entry_for(&self, op: &CsiOperation, driver: &str, handle: &str) -> Option<GateEntry> {
+        let st = self.lock();
+        let entries = &st.entries;
+        let get = |pod: &PodUid| {
+            entries
+                .get(&(
+                    pod.as_str().to_owned(),
+                    driver.to_owned(),
+                    handle.to_owned(),
+                ))
+                .cloned()
+        };
+        match op {
+            CsiOperation::Publish { pod } => get(pod),
+            CsiOperation::Stage { consumers } => consumers.iter().find_map(get),
+        }
+    }
+
+    /// `spec` re-derived for `op` (`Ok(None)`: an inline volume, sent
+    /// unchanged), or the hold.
+    pub(crate) async fn refresh(
+        &self,
+        op: &CsiOperation,
+        spec: &CsiVolumeSpec,
+    ) -> Result<Option<CsiVolumeSpec>, Status> {
+        if spec.ephemeral || spec.pv_name.as_deref().is_none_or(str::is_empty) {
+            return Ok(None);
+        }
+        let kind = match op {
+            CsiOperation::Stage { .. } => GateOp::Stage,
+            CsiOperation::Publish { .. } => GateOp::Publish,
+        };
+        let (driver, handle) = (spec.driver.as_str(), spec.volume_handle.as_str());
+        let Some(entry) = self.entry_for(op, driver, handle) else {
+            return Err(hold(
+                kind,
+                format!("volume {driver}/{handle} has no current kubelet publication"),
+            ));
+        };
+        let Some(resolver) = &self.resolver else {
+            let reference = match kind {
+                GateOp::Stage => entry.stage_ref.as_ref(),
+                GateOp::Publish => entry.publish_ref.as_ref(),
+            };
+            return match reference {
+                Some(r) => Err(hold(
+                    kind,
+                    format!(
+                        "{} {}/{} of persistentvolume {} cannot be resolved: this node CSI \
+                         stack has no API client",
+                        kind.field(),
+                        r.namespace,
+                        r.name,
+                        entry.pv_name
+                    ),
+                )),
+                None => Ok(None),
+            };
+        };
+        let fresh = resolver.resolve(driver, handle, &entry, kind).await?;
+        let mut next = spec.clone();
+        next.volume_attributes = fresh.volume_attributes;
+        next.fs_group_policy = crate::csi::fs_group_policy(&fresh.fs_group_policy);
+        next.pv_access_modes_rwo = Some(crate::csi::has_read_write_once(&fresh.access_modes));
+        if let Some(context) = fresh.publish_context {
+            next.publish_context = context;
+        }
+        next.attachable = Some(fresh.attach_required);
+        match kind {
+            GateOp::Stage => {
+                next.stage_secrets = fresh.secrets;
+                next.publish_secrets.clear();
+            }
+            GateOp::Publish => {
+                next.publish_secrets = fresh.secrets;
+                next.stage_secrets.clear();
+            }
+        }
+        Ok(Some(next))
+    }
+}
+
+/// `status`, reduced to the RPC name and code when the request carried
+/// node secrets.
+fn scrub(rpc: &str, status: Status, secret_bearing: bool) -> Status {
+    if secret_bearing {
+        redacted_status(rpc, &status)
+    } else {
+        status
+    }
+}
+
+/// [`VolumeBackend`] that runs every `NodeStageVolume` /
+/// `NodePublishVolume` of a gated PV publication through [`Gate`] (see the
+/// module docs); every other call goes to `inner` unchanged.
+pub(crate) struct GatedBackend<B> {
+    inner: B,
+    gate: Arc<Gate>,
+}
+
+impl<B> GatedBackend<B> {
+    pub(crate) fn new(inner: B, gate: Arc<Gate>) -> Self {
+        Self { inner, gate }
+    }
+}
+
+impl<B: VolumeBackend> VolumeBackend for GatedBackend<B> {
+    async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
+        Box::pin(self.inner.node_capabilities(driver)).await
+    }
+
+    fn publication_link(
+        &self,
+        driver: &str,
+        volume_id: &str,
+        target: &std::path::Path,
+    ) -> Option<std::path::PathBuf> {
+        self.inner.publication_link(driver, volume_id, target)
+    }
+
+    async fn refresh_spec(
+        &self,
+        op: CsiOperation,
+        spec: &CsiVolumeSpec,
+    ) -> Result<Option<CsiVolumeSpec>, Status> {
+        Box::pin(self.gate.refresh(&op, spec)).await
+    }
+
+    async fn node_stage_volume(
+        &self,
+        driver: &str,
+        req: NodeStageVolumeRequest,
+    ) -> Result<(), Status> {
+        let bearing = !req.secrets.is_empty();
+        Box::pin(self.inner.node_stage_volume(driver, req))
+            .await
+            .map_err(|s| scrub(GateOp::Stage.rpc(), s, bearing))
+    }
+
+    async fn node_unstage_volume(
+        &self,
+        driver: &str,
+        req: NodeUnstageVolumeRequest,
+    ) -> Result<(), Status> {
+        Box::pin(self.inner.node_unstage_volume(driver, req)).await
+    }
+
+    async fn node_publish_volume(
+        &self,
+        driver: &str,
+        req: NodePublishVolumeRequest,
+    ) -> Result<(), Status> {
+        let bearing = !req.secrets.is_empty();
+        Box::pin(self.inner.node_publish_volume(driver, req))
+            .await
+            .map_err(|s| scrub(GateOp::Publish.rpc(), s, bearing))
+    }
+
+    async fn node_unpublish_volume(
+        &self,
+        driver: &str,
+        req: NodeUnpublishVolumeRequest,
+    ) -> Result<(), Status> {
+        Box::pin(self.inner.node_unpublish_volume(driver, req)).await
+    }
+
+    async fn node_expand_volume(
+        &self,
+        driver: &str,
+        req: NodeExpandVolumeRequest,
+    ) -> Result<i64, Status> {
+        let bearing = !req.secrets.is_empty();
+        Box::pin(self.inner.node_expand_volume(driver, req))
+            .await
+            .map_err(|s| scrub("NodeExpandVolume", s, bearing))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry() -> GateEntry {
+        GateEntry {
+            pv_name: "pv-a".into(),
+            pv_uid: "uid-1".into(),
+            stage_ref: None,
+            publish_ref: None,
+        }
+    }
+
+    fn csi_pv(uid: &str, driver: &str, handle: &str) -> v1::PersistentVolume {
+        let mut pv = v1::PersistentVolume::default();
+        pv.metadata.uid = uid.into();
+        pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+            driver: driver.into(),
+            volume_handle: handle.into(),
+            ..v1::CSIPersistentVolumeSource::default()
+        }));
+        pv
+    }
+
+    #[test]
+    fn identity_follows_pv_uid_driver_and_handle() {
+        let e = entry();
+        assert_eq!(
+            identity_mismatch(&e, "d", "h", &csi_pv("uid-1", "d", "h")),
+            None
+        );
+        assert!(identity_mismatch(&e, "d", "h", &csi_pv("uid-2", "d", "h")).is_some());
+        assert!(identity_mismatch(&e, "d", "h", &csi_pv("uid-1", "d", "other")).is_some());
+        assert!(identity_mismatch(&e, "d", "h", &csi_pv("uid-1", "x", "h")).is_some());
+        let mut local = v1::PersistentVolume::default();
+        local.metadata.uid = "uid-1".into();
+        local.spec.persistent_volume_source.local = Some(Box::default());
+        assert_eq!(identity_mismatch(&e, "d", "pv-a", &local), None);
+        assert!(identity_mismatch(&e, "d", "pv-b", &local).is_some());
+    }
+
+    #[test]
+    fn scrubbed_errors_keep_the_code_only() {
+        let s = Status::new(Code::PermissionDenied, "rejected password hunter2");
+        let kept = scrub("NodeStageVolume", s.clone(), false);
+        assert!(kept.to_string().contains("hunter2"));
+        let scrubbed = scrub("NodeStageVolume", s, true);
+        assert_eq!(scrubbed.code(), Code::PermissionDenied);
+        assert!(!scrubbed.to_string().contains("hunter2"), "{scrubbed}");
+    }
+
+    fn volume(pv: &str, uid: &str, handle: &str) -> CsiVolume {
+        CsiVolume {
+            pv_name: pv.into(),
+            pv_uid: uid.into(),
+            driver: "d".into(),
+            volume_handle: handle.into(),
+            ..CsiVolume::default()
+        }
+    }
+
+    fn spec(pv: &str, handle: &str) -> CsiVolumeSpec {
+        CsiVolumeSpec {
+            driver: "d".into(),
+            volume_handle: handle.into(),
+            pv_name: Some(pv.into()),
+            ..CsiVolumeSpec::default()
+        }
+    }
+
+    fn publish(pod: &str) -> CsiOperation {
+        CsiOperation::Publish {
+            pod: PodUid::new(pod).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn without_an_api_client_a_secret_reference_holds_its_operation_only() {
+        let gate = Gate::new(None);
+        let mut v = volume("pv-a", "uid-1", "h");
+        v.node_stage_secret_ref = Some(SecretRef {
+            namespace: "ns".into(),
+            name: "stage".into(),
+        });
+        gate.register("pod-a", &[("data", &v)]).unwrap();
+        let stage = CsiOperation::Stage {
+            consumers: vec![PodUid::new("pod-a").unwrap()],
+        };
+        let held = gate.refresh(&stage, &spec("pv-a", "h")).await.unwrap_err();
+        assert_eq!(held.code(), Code::Unavailable);
+        assert_eq!(
+            gate.refresh(&publish("pod-a"), &spec("pv-a", "h"))
+                .await
+                .unwrap(),
+            None
+        );
+        let mut inline = spec("", "inline");
+        inline.pv_name = None;
+        assert_eq!(gate.refresh(&stage, &inline).await.unwrap(), None);
+    }
+
+    /// rc17 audit2 RC16FC-02-C: entries are per pod; a second PV naming a
+    /// handle already registered by another pod is refused without
+    /// changing anything, and an unregistered pod's operation holds.
+    #[tokio::test]
+    async fn entries_are_per_pod_and_conflicting_pvs_are_refused() {
+        let gate = Gate::new(None);
+        let a = volume("pv-a", "uid-a", "h");
+        let b = volume("pv-b", "uid-b", "h");
+        gate.register("pod-a", &[("data", &a)]).unwrap();
+        let err = gate.register("pod-b", &[("data", &b)]).unwrap_err();
+        assert!(err.contains("pv-a"), "{err}");
+        assert!(gate.entry_for(&publish("pod-b"), "d", "h").is_none());
+        assert_eq!(
+            gate.entry_for(&publish("pod-a"), "d", "h").unwrap().pv_name,
+            "pv-a"
+        );
+        let held = gate
+            .refresh(&publish("pod-b"), &spec("pv-b", "h"))
+            .await
+            .unwrap_err();
+        assert_eq!(held.code(), Code::Unavailable);
+        // The same PV may serve a second pod; retiring pod-a frees the
+        // handle for another PV.
+        gate.register("pod-c", &[("data", &a)]).unwrap();
+        let none = BTreeMap::new();
+        gate.retire("pod-a", &none);
+        gate.retire("pod-c", &none);
+        let prev = gate.register("pod-b", &[("data", &b)]).unwrap();
+        assert!(prev.is_empty());
+        gate.restore("pod-b", prev);
+        assert!(gate.entry_for(&publish("pod-b"), "d", "h").is_none());
+    }
+
+    /// rc17 audit2 r9 R9-1: a pod retired while its stage is still held
+    /// leaves the stage reserved for its PV: another PV of the handle is
+    /// refused, the same PV is accepted, until the stage is gone.
+    #[tokio::test]
+    async fn a_retired_pod_leaves_its_held_stage_reserved_for_its_pv() {
+        let gate = Gate::new(None);
+        let a = volume("pv-a", "uid-a", "h");
+        let b = volume("pv-b", "uid-b", "h");
+        gate.register("pod-a", &[("data", &a)]).unwrap();
+        let mut held = BTreeMap::new();
+        held.insert(("d".to_owned(), "h".to_owned()), BTreeSet::new());
+        gate.retire("pod-a", &held);
+        gate.sync_reservations(&held);
+        let err = gate.register("pod-b", &[("data", &b)]).unwrap_err();
+        assert!(err.contains("persistentvolume pv-a"), "{err}");
+        let prev = gate.register("pod-c", &[("data", &a)]).unwrap();
+        gate.restore("pod-c", prev);
+        gate.sync_reservations(&BTreeMap::new());
+        gate.register("pod-b", &[("data", &b)]).unwrap();
+    }
+}

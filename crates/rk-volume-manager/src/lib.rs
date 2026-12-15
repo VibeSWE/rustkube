@@ -49,13 +49,14 @@ mod fsops;
 mod journal;
 mod manager;
 mod mountinfo;
+mod observe;
 mod paths;
 mod reconstruct;
 mod state;
 mod types;
 
-pub use backend::{CsiRegistryBackend, VolumeBackend};
-pub use error::{Error, ErrorKind, Result};
+pub use backend::{CsiOperation, CsiRegistryBackend, VolumeBackend};
+pub use error::{Error, ErrorKind, Result, redacted_status};
 pub use fsops::MemoryBacking;
 pub use journal::{DurableDirs, JournalState, SyncRecord, SyncTrace, VolData};
 pub use manager::{VolumeManager, VolumeManagerConfig};
@@ -64,12 +65,13 @@ pub use paths::{
     CSI_GLOBAL_MOUNT_DIR, CSI_MOUNT_DIR, KubeletPaths, VOL_DATA_FILE, VOL_DATA_TMP_FILE,
     sha256_hex, validate_component,
 };
-pub use reconstruct::ReconstructionReport;
+pub use reconstruct::{ReconstructionReport, RecoveredVolume};
 pub use state::{
     ActualPodMount, ActualStateOfWorld, ActualVolume, CsiIdentity, DesiredMount,
     DesiredStateOfWorld, DesiredVolume, GlobalMountState, PodMountState, VolumeStatus,
 };
 pub use types::{
-    CoreVolume, CsiVolumeSpec, FsGroupPolicy, MountState, NodeExpansion, PayloadSpec, PodUid,
-    PodVolume, PodVolumes, UniqueVolumeName, VolumePlugin, VolumeSpec, classify_core_volume,
+    CoreVolume, CsiVolumeSpec, FsGroupChangePolicy, FsGroupPolicy, MountState, NodeExpansion,
+    PayloadSpec, PodUid, PodVolume, PodVolumes, RuntimeUse, UniqueVolumeName, VolumePlugin,
+    VolumeSpec, classify_core_volume,
 };

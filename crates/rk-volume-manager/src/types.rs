@@ -9,6 +9,7 @@ use rk_api_core::{
     ProjectedVolumeSource, SecretVolumeSource, Volume,
 };
 use rk_csi_node::csi::{AccessModeKind, VolumeCapability};
+pub use rk_mount::FsGroupChangePolicy;
 use rk_projected::{EmptyDirMedium, HostPathType, Payload};
 
 use crate::error::{Error, ErrorKind, Result};
@@ -165,6 +166,13 @@ pub enum FsGroupPolicy {
     /// and a single-node-writer access mode (inline volumes always qualify).
     #[default]
     ReadWriteOnceWithFsType,
+    /// Upstream `pkg/volume/local` semantics (an adopted `local` PV served
+    /// by the built-in driver): ownership is applied only by the **first**
+    /// writable publication of the volume on this node. While any other
+    /// pod holds a publication of it (live, or recovered from its on-disk
+    /// journal after a restart; the global stage does not count), a new
+    /// publication never walks the shared backing tree.
+    LocalVolume,
 }
 
 /// Outcome of [`crate::VolumeManager::expand_pod_volume`].
@@ -188,7 +196,10 @@ pub enum NodeExpansion {
 /// `publish_secrets`, `access_mode`, `mount_flags`, ...) of one pod never
 /// overwrite another pod's, while the single global stage of the
 /// `(driver, volume_handle)` uses the latest spec.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// `Debug` never prints the values of `stage_secrets` / `publish_secrets`
+/// (only their keys), so a spec can be formatted into errors or logs.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CsiVolumeSpec {
     /// Driver name.
     pub driver: String,
@@ -218,6 +229,60 @@ pub struct CsiVolumeSpec {
     pub ephemeral: bool,
     /// `CSIDriver.spec.fsGroupPolicy`.
     pub fs_group_policy: FsGroupPolicy,
+    /// Whether the PV's full `accessModes` list contains `ReadWriteOnce` or
+    /// `ReadWriteOncePod` (upstream `hasReadWriteOnce`), which decides
+    /// `ReadWriteOnceWithFSType` eligibility independently of the single
+    /// CSI capability [`Self::access_mode`] sent to the driver. `None`
+    /// (not known): [`Self::access_mode`] decides.
+    pub pv_access_modes_rwo: Option<bool>,
+    /// `CSIDriver.spec.requiresRepublish`: a live publication is published
+    /// again (idempotent `NodePublishVolume` with the current secrets and
+    /// publish context) whenever the kubelet re-processes its pod
+    /// (upstream `csiPlugin.RequiresRemount` + `MarkRemountRequired`),
+    /// while it keeps counting as mounted.
+    pub requires_republish: bool,
+    /// Whether the volume is attachable (`CSIDriver.spec.attachRequired`
+    /// is not `false`), as the backend resolved it right before a stage
+    /// (`None`: not known). An attachable volume is staged only once a
+    /// node status update reporting it in use has succeeded (rc17 audit2
+    /// r10 (A), upstream `waitForVolumeAttach` / `ReportedInUse`).
+    pub attachable: Option<bool>,
+}
+
+/// Secret keys only: CSI node secrets are credentials and their values
+/// never reach a `Debug` rendering.
+struct SecretKeys<'a>(&'a BTreeMap<String, String>);
+
+impl fmt::Debug for SecretKeys<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|k| (k, "<redacted>")))
+            .finish()
+    }
+}
+
+impl fmt::Debug for CsiVolumeSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CsiVolumeSpec")
+            .field("driver", &self.driver)
+            .field("volume_handle", &self.volume_handle)
+            .field("pv_name", &self.pv_name)
+            .field("read_only", &self.read_only)
+            .field("fs_type", &self.fs_type)
+            .field("mount_flags", &self.mount_flags)
+            .field("block", &self.block)
+            .field("access_mode", &self.access_mode)
+            .field("volume_attributes", &self.volume_attributes)
+            .field("publish_context", &self.publish_context)
+            .field("stage_secrets", &SecretKeys(&self.stage_secrets))
+            .field("publish_secrets", &SecretKeys(&self.publish_secrets))
+            .field("ephemeral", &self.ephemeral)
+            .field("fs_group_policy", &self.fs_group_policy)
+            .field("pv_access_modes_rwo", &self.pv_access_modes_rwo)
+            .field("requires_republish", &self.requires_republish)
+            .field("attachable", &self.attachable)
+            .finish()
+    }
 }
 
 impl CsiVolumeSpec {
@@ -285,10 +350,14 @@ impl CsiVolumeSpec {
     /// (upstream `supportsFSGroup`): none when the driver took it via
     /// `VOLUME_MOUNT_GROUP`, for raw block, or when the [`FsGroupPolicy`]
     /// excludes this volume (`ReadWriteOnceWithFSType` needs an `fsType`
-    /// and a single-node-writer access mode, so RWX volumes are skipped).
+    /// and `ReadWriteOnce` / `ReadWriteOncePod` anywhere in the PV's
+    /// `accessModes` ([`Self::pv_access_modes_rwo`]), whatever their order;
+    /// a PV with only RWX / ROX modes is skipped).
     /// Read-only publications are never chowned / chmodded locally (upstream
     /// `supportsFSGroup`): the target is mounted `ro`, so it would only fail
-    /// with `EROFS` and retry forever.
+    /// with `EROFS` and retry forever. [`FsGroupPolicy::LocalVolume`] is
+    /// eligible here; the manager additionally skips it while the volume is
+    /// shared.
     #[must_use]
     pub fn local_fs_group(&self, fs_group: Option<u32>, driver_mount_group: bool) -> Option<u32> {
         let gid = fs_group?;
@@ -297,20 +366,20 @@ impl CsiVolumeSpec {
         }
         match self.fs_group_policy {
             FsGroupPolicy::None => None,
-            FsGroupPolicy::File => Some(gid),
+            FsGroupPolicy::File | FsGroupPolicy::LocalVolume => Some(gid),
             FsGroupPolicy::ReadWriteOnceWithFsType => {
                 if self.fs_type.is_empty() {
                     return None;
                 }
                 let rwo = self.ephemeral
-                    || matches!(
+                    || self.pv_access_modes_rwo.unwrap_or(matches!(
                         self.access_mode,
                         Some(
                             AccessModeKind::SingleNodeWriter
                                 | AccessModeKind::SingleNodeSingleWriter
                                 | AccessModeKind::SingleNodeMultiWriter
                         )
-                    );
+                    ));
                 rwo.then_some(gid)
             }
         }
@@ -424,6 +493,23 @@ impl PodVolume {
     }
 }
 
+/// Whether the pod's containers may be using its volumes right now, as the
+/// kubelet observed the runtime (rc17 audit2 RC16FC-05-I): decides an
+/// ambiguous `pending` publication found live at startup that predates
+/// `rkOwnershipOwed` (an rc16 republish interrupted mid-way, or an rc16
+/// first bind).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RuntimeUse {
+    /// Not known (no runtime answer): an ambiguous publication holds.
+    #[default]
+    Unknown,
+    /// The pod's sandbox runs: its existing ownership is kept (no walk).
+    InUse,
+    /// No sandbox of the pod exists: nothing can use the volume yet, so a
+    /// first bind's owed ownership is applied.
+    NotInUse,
+}
+
 /// A pod's volume requirements (the DSW populator's input).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PodVolumes {
@@ -435,6 +521,12 @@ pub struct PodVolumes {
     pub name: String,
     /// `securityContext.fsGroup`.
     pub fs_group: Option<u32>,
+    /// `securityContext.fsGroupChangePolicy` for the ownership change the
+    /// kubelet applies itself (upstream `SetVolumeOwnership`).
+    pub fs_group_change_policy: FsGroupChangePolicy,
+    /// Whether the pod's containers may be using its volumes
+    /// ([`RuntimeUse`]).
+    pub runtime_use: RuntimeUse,
     /// Volumes.
     pub volumes: Vec<PodVolume>,
 }
@@ -448,6 +540,8 @@ impl PodVolumes {
             namespace: namespace.to_owned(),
             name: name.to_owned(),
             fs_group: None,
+            fs_group_change_policy: FsGroupChangePolicy::Always,
+            runtime_use: RuntimeUse::Unknown,
             volumes: Vec::new(),
         }
     }
@@ -678,6 +772,60 @@ mod tests {
         assert_eq!(ro.local_fs_group(Some(7), false), None, "readonly skipped");
         let block = CsiVolumeSpec { block: true, ..rwo };
         assert_eq!(block.local_fs_group(Some(7), false), None);
+    }
+
+    /// RC16FC-05-C: `ReadWriteOnceWithFSType` eligibility follows the PV's
+    /// whole `accessModes` list, not the single CSI capability.
+    #[test]
+    fn rwo_with_fs_type_eligibility_uses_the_whole_pv_access_mode_list() {
+        let base = CsiVolumeSpec {
+            fs_type: "ext4".into(),
+            access_mode: Some(AccessModeKind::MultiNodeMultiWriter),
+            pv_access_modes_rwo: Some(true),
+            ..CsiVolumeSpec::default()
+        };
+        assert_eq!(base.local_fs_group(Some(7), false), Some(7), "RWX + RWO");
+        let single = CsiVolumeSpec {
+            access_mode: Some(AccessModeKind::SingleNodeWriter),
+            pv_access_modes_rwo: Some(false),
+            ..base.clone()
+        };
+        assert_eq!(single.local_fs_group(Some(7), false), None, "no RWO mode");
+        let no_fs = CsiVolumeSpec {
+            fs_type: String::new(),
+            ..base.clone()
+        };
+        assert_eq!(no_fs.local_fs_group(Some(7), false), None, "empty fsType");
+        let ro = CsiVolumeSpec {
+            read_only: true,
+            ..base.clone()
+        };
+        assert_eq!(ro.local_fs_group(Some(7), false), None, "read-only");
+        let local = CsiVolumeSpec {
+            fs_group_policy: FsGroupPolicy::LocalVolume,
+            fs_type: String::new(),
+            pv_access_modes_rwo: Some(false),
+            ..base
+        };
+        assert_eq!(local.local_fs_group(Some(7), false), Some(7));
+    }
+
+    #[test]
+    fn csi_spec_debug_never_prints_node_secret_values() {
+        let spec = CsiVolumeSpec {
+            stage_secrets: BTreeMap::from([("password".into(), "stage-value-1".into())]),
+            publish_secrets: BTreeMap::from([("token".into(), "publish-value-2".into())]),
+            ..CsiVolumeSpec::default()
+        };
+        let shown = format!("{spec:?}");
+        assert!(
+            shown.contains("password") && shown.contains("token"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("stage-value-1") && !shown.contains("publish-value-2"),
+            "{shown}"
+        );
     }
 
     #[test]
