@@ -3676,20 +3676,6 @@ impl<E: KubeletEnv> Worker<E> {
                     self.st.spec_changed.insert(cur.id.clone());
                 }
             }
-            // F-330: the journal's record of the image this very attempt was
-            // started from wins: it is known also when no status ever named
-            // the container (a spec change made while the kubelet was down,
-            // upstream's container hash label).
-            if let Some(e) = self
-                .st
-                .journal
-                .get(&cur.name)
-                .filter(|e| e.current.id == cur.id && !e.image.is_empty())
-            {
-                self.st
-                    .started_image
-                    .insert(cur.id.clone(), e.image.clone());
-            }
             if !cur.is_running() {
                 continue;
             }
@@ -5437,17 +5423,11 @@ impl<E: KubeletEnv> Worker<E> {
         self.persist_journal()
     }
 
-    /// F-340: durably records that `attempt` of container `name` (as `id`,
-    /// from the spec's `image`: F-330 [`Entry::image`]) is about to be
-    /// started, before anything is created; the attempt never goes back.
-    /// Returns the entry before it, for [`Self::journal_rollback`].
-    fn journal_intend(
-        &mut self,
-        name: &str,
-        attempt: u32,
-        id: &str,
-        image: &str,
-    ) -> Result<Option<Entry>> {
+    /// F-340: durably records that `attempt` of container `name` (as `id`)
+    /// is about to be started, before anything is created; the attempt
+    /// never goes back. Returns the entry before it, for
+    /// [`Self::journal_rollback`].
+    fn journal_intend(&mut self, name: &str, attempt: u32, id: &str) -> Result<Option<Entry>> {
         let before = self.st.journal.get(name).cloned();
         let kind = container_kind(&self.pod, name).unwrap_or_default();
         let newer = match self.st.journal.get_mut(name) {
@@ -5472,9 +5452,6 @@ impl<E: KubeletEnv> Worker<E> {
                     before.as_ref().map_or(0, |e| e.current.attempt)
                 ),
             ));
-        }
-        if let Some(e) = self.st.journal.get_mut(name) {
-            image.clone_into(&mut e.image);
         }
         if let Err(e) = self.persist_journal() {
             self.journal_restore(name, before);
@@ -6288,7 +6265,7 @@ impl<E: KubeletEnv> Worker<E> {
         };
         // F-340 (R2-7): the attempt is durably recorded before anything is
         // created, so a crash after the start never runs it twice.
-        let before = match self.journal_intend(&c.name, attempt, &cfg.id, &c.image) {
+        let before = match self.journal_intend(&c.name, attempt, &cfg.id) {
             Ok(before) => before,
             Err(e) => {
                 let msg = format!("failed to record container history: {}", e.detail());
