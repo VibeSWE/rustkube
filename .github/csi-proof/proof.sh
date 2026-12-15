@@ -323,7 +323,11 @@ print(json.dumps(d))' >"$R/plugin-sts.json" || true
   # driver cannot produce. The watcher handshakes the sockets of its first scan one by one (BTreeMap order, 10 s RPC
   # deadline), so twelve "hold" sockets whose NodeGetInfo outlives the deadline keep the initial scan open ~120 s.
   FP=$(cd "$(dirname "$0")" && pwd)/fake_plugin.py; FPIDS=(); GRPC_OK=no
-  python3 -m pip install --quiet --break-system-packages grpcio==1.86.1 >"$O/pip-grpcio.log" 2>&1 && python3 -I -c 'import grpc' 2>>"$O/pip-grpcio.log" && GRPC_OK=yes
+  # r9c: the runner image's debian typing_extensions cannot be uninstalled by pip, so pip gets --ignore-installed (and the
+  # distro package is tried first)
+  { python3 -I -c 'import grpc' 2>/dev/null || { sudo -n apt-get install -y -q python3-grpcio && python3 -I -c 'import grpc'; } ||
+    python3 -m pip install --quiet --break-system-packages --ignore-installed grpcio==1.86.1; } >"$O/pip-grpcio.log" 2>&1
+  python3 -I -c 'import grpc' 2>>"$O/pip-grpcio.log" && GRPC_OK=yes
   fake() { # mode name node-id tag
     HOLD_S=${HOLD_S:-100} python3 -I "$FP" "$1" "$2" "$3" "$KR/plugins_registry/$4-reg.sock" "$KR/plugins/$4/csi.sock" "$O/fake-$4.log" >>"$O/fake-$4.out" 2>&1 & FPIDS+=($!); }
   fakes_stop() { local p; for p in "${FPIDS[@]}"; do kill "$p" 2>/dev/null || true; done; for p in "${FPIDS[@]}"; do wait "$p" 2>/dev/null || true; done; FPIDS=()
