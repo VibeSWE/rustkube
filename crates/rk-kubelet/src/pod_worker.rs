@@ -5113,8 +5113,9 @@ impl<E: KubeletEnv> Worker<E> {
     /// * The journal's attempt when the runtime lists no incarnation of the
     ///   container, or only a strictly older one (a partial removal, a
     ///   stale snapshot: the journal never goes back) — unless it is a
-    ///   published hint or a held seed, which never outrank a runtime
-    ///   record. The newer of its real `last` and the older listed exit is
+    ///   published hint or a held seed. A held debugger run does outrank
+    ///   a strictly older unstarted orphan, just as when seeding the hold.
+    ///   The newer of its real `last` and the older listed exit is
     ///   the attempt before it.
     /// * Else the runtime's current incarnation.
     ///
@@ -5142,7 +5143,10 @@ impl<E: KubeletEnv> Worker<E> {
             };
         }
         let rt = inc.current.as_ref();
-        if rt.is_some_and(|x| x.attempt >= e.current.attempt || e.hint || e.held) {
+        if rt.is_some_and(|x| {
+            let orphan = e.kind == Kind::Ephemeral && x.state == ContainerRunState::Created;
+            x.attempt >= e.current.attempt || e.hint || (e.held && !orphan)
+        }) {
             return listed;
         }
         let mut previous = e
@@ -7143,6 +7147,11 @@ impl<E: KubeletEnv> Worker<E> {
         if eff.renderable && (eff.decided || eff.from_journal) {
             inc.current.clone_from(&eff.current);
             inc.previous.clone_from(&eff.previous);
+        } else if eff.from_journal && self.st.journal.get(&c.name).is_some_and(|e| e.held) {
+            // The held debugger is missing. Rendering an older Created
+            // orphan here would erase the only published proof of its run
+            // on a second recovery without a persistent journal.
+            inc = Incarnations::default();
         }
         // F-340 rule 1: rendering is keyed on runtime evidence. A container
         // the runtime does not list is reported from its previous API status
