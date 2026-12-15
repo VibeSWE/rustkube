@@ -346,3 +346,23 @@ fn f320_r7_stored_values_move_unchanged_in_both_modes() {
     let findings = round_trip("persisted-f320-r7", &crds, &crs);
     assert!(findings <= 1, "{findings}");
 }
+
+/// F-333-A2-R3-1: a `host: [1]` stored while `host` was
+/// `type: string, format: hostname` (the kept format admits arrays) moves
+/// unchanged after the format was removed, in both modes, with zero skips
+/// and identical bytes; it is listed as a finding.
+#[test]
+fn f333_r3_1_array_stored_under_a_removed_format_moves_unchanged() {
+    let crds = [StoredCrd {
+        plural: "hosts",
+        kind: "Host",
+        spec_props: json!({"host": {"type": "string"}}),
+    }];
+    let crs = [StoredCr {
+        plural: "hosts",
+        kind: "Host",
+        name: "array",
+        spec: r#"{"host":[1]}"#,
+    }];
+    assert_eq!(round_trip("persisted-f333-r3-1", &crds, &crs), 1);
+}
