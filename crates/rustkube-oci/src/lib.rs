@@ -84,15 +84,16 @@ pub use overlay::{
     mount_image_rootfs_with_options, mount_overlayfs, mount_overlayfs_with_options,
     unmount_overlayfs, validate_overlay_path,
 };
-pub use pull::{ImagePuller, Singleflight, platform_record_key};
+pub use pull::{DEFAULT_MAX_CONCURRENT_LAYERS, ImagePuller, Singleflight, platform_record_key};
 pub use reference::{
     DEFAULT_TAG, DOCKER_HUB_DEFAULT_NAMESPACE, DOCKER_HUB_REGISTRY, ImageReference,
     is_docker_hub_alias,
 };
 pub use registry::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_CONFIG_BYTES, DEFAULT_MAX_LAYER_BYTES,
-    DEFAULT_MAX_MANIFEST_BYTES, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_TRANSFER_TIMEOUT,
-    DEFAULT_REQUEST_TIMEOUT, FetchedManifest, RegistryClient, RegistryConfig,
+    DEFAULT_MAX_MANIFEST_BYTES, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_TRANSFER_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, DEFAULT_RETRY_BASE_DELAY,
+    DEFAULT_RETRY_MAX_DELAY, FetchedManifest, RegistryClient, RegistryConfig,
 };
 pub use store::{
     BLOB_DIFF_LINK_VERSION, BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, GcLockGuard, ImageStore,
