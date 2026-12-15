@@ -36,6 +36,7 @@ mod ha_coredns;
 // RC16FB-01 / RC16FB-03 in the elected controller term.
 mod ha_csr_vap;
 mod ha_pod_cidr;
+mod ha_renewal;
 mod ha_seed;
 
 const BIN: &str = env!("CARGO_BIN_EXE_rustkube-server-single");
