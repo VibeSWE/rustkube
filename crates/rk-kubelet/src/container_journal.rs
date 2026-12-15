@@ -226,7 +226,7 @@ impl Entry {
             // replacement was observed, still owes it) and ends only once
             // the replacement is observed past its intent.
             self.unstarted = false;
-            let carry = o.phase == Phase::Intent && self.replace;
+            let carry = false;
             self.replace = carry;
             self.forced &= carry;
             self.held = false;
