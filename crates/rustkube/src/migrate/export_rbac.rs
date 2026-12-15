@@ -33,6 +33,13 @@
 //!   operator's class of that name, the built-in once edited or held by a
 //!   finalizer or owner, or anything the baseline holds).
 //!
+//! * **Every namespace's `kube-root-ca.crt`** (ROLLBACK-RESIDUE-KUBE-ROOT-CA):
+//!   dropped when its `ca.crt` is exactly RustKube's cluster CA, baseline or
+//!   not, so no pod on K3s builds its in-cluster config (client-go reads
+//!   `ca.crt` once) from a CA K3s does not serve; K3s's root-CA publisher
+//!   recreates it within seconds, and a pod mounting it before then waits in
+//!   `ContainerCreating`. A copy with any other CA goes back as stored.
+//!
 //! Every drop is reported with its kind, name and reason.
 //!
 //! A source without a complete baseline (a cluster RustKube created, never
@@ -50,7 +57,7 @@ use rustkube_server_single::control_plane_rbac::{
     RoleBinding, RoleRef, Subject, control_plane_rbac,
 };
 
-use super::import_baseline::{Baseline, Owner, Residue, residue};
+use super::import_baseline::{Baseline, EXTENSION_AUTH_KEY, Owner, Residue, residue};
 use super::plan::decode_typed;
 
 /// Label every control-plane grant is created with.
@@ -72,10 +79,43 @@ pub(crate) enum Decision {
     Refuse(String),
 }
 
-/// The baseline and the control-plane list a rollback export decides by.
+/// The baseline, the control-plane list and RustKube's cluster CA a
+/// rollback export decides by.
 pub(crate) struct RbacRollback {
     baseline: Baseline,
     owned: ControlPlaneRbac,
+    cluster_ca: Option<BTreeSet<String>>,
+}
+
+/// The certificates of a PEM bundle, each as its base64 body without
+/// whitespace (so wrapping and line endings do not matter).
+fn pem_certs(pem: &str) -> BTreeSet<String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut out = BTreeSet::new();
+    let mut rest = pem;
+    while let Some((_, after)) = rest.split_once(BEGIN) {
+        let Some((body, tail)) = after.split_once(END) else {
+            break;
+        };
+        out.insert(body.split_whitespace().collect());
+        rest = tail;
+    }
+    out
+}
+
+/// ROLLBACK-RESIDUE-KUBE-ROOT-CA: RustKube's cluster CA, from the source's
+/// live `kube-system/extension-apiserver-authentication` `client-ca-file`
+/// (every RustKube API server publishes its cluster CA there; the root-CA
+/// publisher writes the same CA into `kube-root-ca.crt`). `None` when the
+/// source has no such ConfigMap or no certificate in it.
+pub(crate) fn cluster_ca<'a>(
+    mut kvs: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+) -> Option<BTreeSet<String>> {
+    let (_, value) = kvs.find(|(key, _)| *key == EXTENSION_AUTH_KEY.as_bytes())?;
+    let (cm, _) = decode_typed::<ConfigMap>(value).ok()?;
+    let certs = pem_certs(cm.data.as_ref()?.get("client-ca-file")?);
+    (!certs.is_empty()).then_some(certs)
 }
 
 enum Obj {
@@ -295,11 +335,26 @@ fn rustkube_delta(
 }
 
 impl RbacRollback {
-    pub(crate) fn new(baseline: Baseline) -> Self {
+    pub(crate) fn new(baseline: Baseline, cluster_ca: Option<BTreeSet<String>>) -> Self {
         Self {
             baseline,
             owned: control_plane_rbac(),
+            cluster_ca,
         }
+    }
+
+    /// Whether the ConfigMap `live` carries exactly RustKube's cluster CA as
+    /// its `ca.crt`.
+    fn holds_cluster_ca(&self, live: &[u8]) -> bool {
+        let Some(ca) = &self.cluster_ca else {
+            return false;
+        };
+        decode_typed::<ConfigMap>(live).is_ok_and(|(cm, _)| {
+            cm.data
+                .as_ref()
+                .and_then(|d| d.get("ca.crt"))
+                .is_some_and(|pem| pem_certs(pem) == *ca)
+        })
     }
 
     /// The import-baseline bytes of the object at `key`.
@@ -342,6 +397,7 @@ impl RbacRollback {
             (Owner::ControlPlaneGrant, base) => self.decide_grant(entry, ns, name, base, live),
             (Owner::ServerTrust, Some(_)) => Decision::Baseline,
             (Owner::ServerTrust, None) => Decision::Drop(entry),
+            (Owner::ClusterCa, _) if self.holds_cluster_ca(live) => Decision::Drop(entry),
             (owner, None) if marked(id, owner, live) => Decision::Drop(entry),
             _ => Decision::Live,
         }
@@ -395,7 +451,6 @@ impl RbacRollback {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::super::import_baseline::EXTENSION_AUTH_KEY;
     use super::*;
 
     const CR: &str = "/registry/clusterroles/";
@@ -408,9 +463,12 @@ mod tests {
     }
 
     fn rollback(base: &[(String, Vec<u8>)]) -> RbacRollback {
-        RbacRollback::new(Baseline {
-            objects: base.iter().cloned().collect(),
-        })
+        RbacRollback::new(
+            Baseline {
+                objects: base.iter().cloned().collect(),
+            },
+            None,
+        )
     }
 
     fn rule(verb: &str, resource: &str) -> PolicyRule {
@@ -748,5 +806,84 @@ mod tests {
             decide_ns(&based, ResourceId::ConfigMaps, NODE_CM, &ours),
             Decision::Live
         );
+    }
+
+    const RUSTKUBE_CA: &str =
+        "-----BEGIN CERTIFICATE-----\nUlVTVEtVQkUt\nQ0E=\n-----END CERTIFICATE-----\n";
+    const K3S_CA: &str = "-----BEGIN CERTIFICATE-----\nSzNTLUNB\n-----END CERTIFICATE-----\n";
+
+    fn config_map(ns: &str, name: &str, data: &[(&str, &str)]) -> Vec<u8> {
+        let mut cm = ConfigMap::default();
+        cm.metadata.name = name.to_owned();
+        cm.metadata.namespace = ns.to_owned();
+        cm.data = Some(
+            data.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        );
+        json(&cm)
+    }
+
+    /// ROLLBACK-RESIDUE-KUBE-ROOT-CA: a `kube-root-ca.crt` holding exactly
+    /// RustKube's cluster CA (learned from the trust ConfigMap) is dropped
+    /// in every namespace, baseline or not; another CA, a bundle with more
+    /// than RustKube's CA, another ConfigMap name, or a source whose CA is
+    /// unknown, is kept as stored.
+    #[test]
+    fn a_kube_root_ca_with_rustkube_s_cluster_ca_is_dropped_in_any_namespace() {
+        let trust = config_map(
+            "kube-system",
+            "extension-apiserver-authentication",
+            &[("client-ca-file", RUSTKUBE_CA)],
+        );
+        let ca = cluster_ca([(EXTENSION_AUTH_KEY.as_bytes(), trust.as_slice())].into_iter());
+        assert_eq!(ca.as_ref().map(BTreeSet::len), Some(1));
+        let decide_cm = |rb: &RbacRollback, ns: &str, name: &str, pem: &str| {
+            let key = format!("/registry/configmaps/{ns}/{name}");
+            rb.decide(
+                ResourceId::ConfigMaps,
+                &key,
+                ns,
+                name,
+                &config_map(ns, name, &[("ca.crt", pem)]),
+            )
+        };
+        let rb = RbacRollback::new(Baseline::default(), ca.clone());
+        let rewrapped = RUSTKUBE_CA.replace('\n', "\r\n");
+        for ns in ["default", "team-a"] {
+            let Decision::Drop(r) = decide_cm(&rb, ns, "kube-root-ca.crt", &rewrapped) else {
+                panic!("{ns}: RustKube's CA must not go back to K3s");
+            };
+            assert_eq!(r.kind, "ConfigMap");
+        }
+        let both = format!("{RUSTKUBE_CA}{K3S_CA}");
+        for pem in [K3S_CA, both.as_str(), ""] {
+            assert_eq!(
+                decide_cm(&rb, "default", "kube-root-ca.crt", pem),
+                Decision::Live,
+                "{pem:?}"
+            );
+        }
+        assert_eq!(
+            decide_cm(&rb, "default", "operator-ca", RUSTKUBE_CA),
+            Decision::Live
+        );
+        let unknown = RbacRollback::new(Baseline::default(), None);
+        assert_eq!(
+            decide_cm(&unknown, "default", "kube-root-ca.crt", RUSTKUBE_CA),
+            Decision::Live
+        );
+        let key = "/registry/configmaps/default/kube-root-ca.crt".to_owned();
+        let k3s_copy = config_map("default", "kube-root-ca.crt", &[("ca.crt", K3S_CA)]);
+        let based = RbacRollback::new(
+            Baseline {
+                objects: [(key, k3s_copy)].into_iter().collect(),
+            },
+            ca,
+        );
+        assert!(matches!(
+            decide_cm(&based, "default", "kube-root-ca.crt", RUSTKUBE_CA),
+            Decision::Drop(_)
+        ));
     }
 }
