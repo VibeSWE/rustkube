@@ -923,9 +923,34 @@ impl NodeStatusReporter {
         now: SystemTime,
         volumes_in_use: &[String],
     ) -> Result<NodeStatusOutcome> {
-        let mut in_use = volumes_in_use.to_vec();
-        in_use.sort();
-        in_use.dedup();
+        self.sync_volumes_in_use(client, ctx, cfg, health, now, volumes_in_use, false)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::sync_with_volumes`] that also returns the `volumesInUse` the
+    /// stored `Node` now has (upstream `markVolumesFromNode`, rc17 audit2
+    /// r10 (A)): the written list after a successful update, or the
+    /// fetched node's list when no update was due. `keep_stored`: the
+    /// volume manager's state has not synced yet (upstream sets
+    /// `volumesInUse` only once `ReconcilerStatesHasBeenSynced`), so every
+    /// volume the stored `Node` already lists is kept beside
+    /// `volumes_in_use`: the list never shrinks before the sync, while a
+    /// newly desired volume is still reported (and may then be staged).
+    ///
+    /// # Errors
+    /// API failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sync_volumes_in_use<C: RkClient>(
+        &mut self,
+        client: &C,
+        ctx: &RequestContext,
+        cfg: &KubeletConfig,
+        health: HealthSnapshot,
+        now: SystemTime,
+        volumes_in_use: &[String],
+        keep_stored: bool,
+    ) -> Result<(NodeStatusOutcome, Vec<String>)> {
         let mut last_err = None;
         for _ in 0..5 {
             let mut node: NodeObj = client
@@ -938,6 +963,12 @@ impl NodeStatusReporter {
                 .await
                 .map_err(|e| Error::api("get node", e))?;
             let prior_rv = node.0.metadata.resource_version.clone();
+            let mut in_use = volumes_in_use.to_vec();
+            if keep_stored {
+                in_use.extend(node.0.status.volumes_in_use.iter().cloned());
+            }
+            in_use.sort();
+            in_use.dedup();
             let (cap, alloc) = self.resources(cfg);
             let mut status = node.0.status.clone();
             status.capacity = Some(merge_resources(status.capacity.take(), cap));
@@ -955,7 +986,10 @@ impl NodeStatusReporter {
                 status_changed(prev, &status) || at.elapsed() >= cfg.node_status_report_frequency
             });
             if !due {
-                return Ok(NodeStatusOutcome::Skipped);
+                return Ok((
+                    NodeStatusOutcome::Skipped,
+                    node.0.status.volumes_in_use.clone(),
+                ));
             }
             node.0.status = status;
             match client
@@ -966,11 +1000,12 @@ impl NodeStatusReporter {
                     let returned_rv = written.0.metadata.resource_version.as_str();
                     let committed =
                         prior_rv.is_empty() || (!returned_rv.is_empty() && returned_rv != prior_rv);
+                    let reported = written.0.status.volumes_in_use.clone();
                     if committed {
                         self.last = Some((tokio::time::Instant::now(), written.0.status));
-                        return Ok(NodeStatusOutcome::Updated);
+                        return Ok((NodeStatusOutcome::Updated, reported));
                     }
-                    return Ok(NodeStatusOutcome::Skipped);
+                    return Ok((NodeStatusOutcome::Skipped, reported));
                 }
                 // Upstream `NodeRestriction` runs its mutating admission
                 // BEFORE the store's resourceVersion check and compares the
@@ -996,6 +1031,35 @@ impl NodeStatusReporter {
             |e| Error::api("update node status", e),
         ))
     }
+}
+
+/// One node status sync carrying the volume manager's in-use report (the
+/// kubelet's node status loop; rc17 audit2 r10 (A)): until `volumes` has
+/// synced ([`crate::volumes::VolumeManager::volumes_in_use_synced`]) the
+/// stored `volumesInUse` is kept beside the current list (upstream sets it
+/// only once `ReconcilerStatesHasBeenSynced`), and what the stored Node
+/// then reports in use is handed back to `volumes` (upstream
+/// `markVolumesFromNode`). Returns the outcome and, while `volumes` has not
+/// synced, its operator hint.
+pub async fn sync_node_status_volumes<C: RkClient, V: crate::volumes::VolumeManager + ?Sized>(
+    reporter: &mut NodeStatusReporter,
+    volumes: &V,
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &KubeletConfig,
+    health: HealthSnapshot,
+    now: SystemTime,
+) -> (Result<NodeStatusOutcome>, Option<String>) {
+    let synced = volumes.volumes_in_use_synced();
+    let in_use = volumes.volumes_in_use();
+    let out = reporter
+        .sync_volumes_in_use(client, ctx, cfg, health, now, &in_use, synced.is_err())
+        .await
+        .map(|(outcome, reported)| {
+            volumes.mark_volumes_reported_in_use(&reported);
+            outcome
+        });
+    (out, synced.err())
 }
 
 /// Reasons the kubelet itself uses for `NetworkUnavailable`.
