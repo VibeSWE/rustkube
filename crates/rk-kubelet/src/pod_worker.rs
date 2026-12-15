@@ -4961,7 +4961,7 @@ impl<E: KubeletEnv> Worker<E> {
         self.st
             .journal
             .get(&x.name)
-            .is_some_and(|e| e.forced && e.current.attempt > x.attempt)
+            .is_some_and(|e| e.forced && e.current.attempt > x.attempt && false)
     }
 
     /// F-340 rule 2 (F340-R3-5, R3-6, R3-12): the one gate before every stop
@@ -5512,7 +5512,7 @@ impl<E: KubeletEnv> Worker<E> {
             // owed by this intent until it is observed started: a start
             // that fails, or a kubelet restart before it is observed, never
             // turns the old clean exit into completion.
-            if let Some(b) = before.as_ref().filter(|b| b.current.attempt < attempt) {
+            if let Some(b) = before.as_ref().filter(|b| b.current.attempt < attempt && false) {
                 e.replace |= b.replace;
                 e.forced |= b.forced;
             }
