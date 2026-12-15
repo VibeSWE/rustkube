@@ -218,3 +218,44 @@ fn r10_4_final_rmdir_failure_restores_the_directory() {
     );
     remove_data(&layout, data).unwrap();
 }
+
+#[test]
+fn failed_del_preserves_retry_inputs_through_a_fresh_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().canonicalize().unwrap().join("data");
+    let cni = data.join("cni");
+    commit_record(&cni, "0123456789abcdef", "fixture-veth0");
+    let config = data.join("worker.env");
+    std::fs::write(&config, b"fixture").unwrap();
+    let (h, found, warnings) = r9::scan_cni(&data);
+    assert_eq!(found.len(), 1, "{warnings:?}");
+    let mut steps: Vec<_> = found.into_iter().map(Step::CniDel).collect();
+    steps.extend([
+        Step::RemoveFile(config.clone()),
+        Step::RemoveTree(data.clone()),
+    ]);
+    let layout = Layout {
+        keep_node_network: true,
+        ..Layout::default()
+    };
+    let pins = h.pin_plan(&layout, &steps, &mountinfo());
+    let results = exec::execute(&h, &pins, &layout, &steps, &mut Vec::new(), true);
+    assert!(
+        results
+            .first()
+            .unwrap()
+            .as_ref()
+            .is_err_and(|e| e.contains("CNI DEL recorded")),
+        "{results:?}"
+    );
+    assert!(
+        results.iter().skip(1).all(|r| r
+            .as_ref()
+            .is_err_and(|e| e.contains("retaining retry inputs"))),
+        "{results:?}"
+    );
+    drop(h);
+    let (_, again, warnings) = r9::scan_cni(&data);
+    assert_eq!(again.len(), 1, "{warnings:?}");
+    assert_eq!(std::fs::read(config).unwrap(), b"fixture");
+}
