@@ -97,6 +97,22 @@ trap cleanup EXIT
 log "[0] $SIDE: $(sha256sum "$B/rustkube" | cut -c1-64), nspawn venue"
 env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" bash "$REPO/tools/bench-vs-k3s-baseline/venue/nspawn-setup.sh" >"$O/nspawn-setup.log" 2>&1 || true
 grep -q '^SETUP_NSPAWN_OK' "$O/nspawn-setup.log" || die "nspawn venue: $(grep -m1 VENUE_BROKEN "$O/nspawn-setup.log" || tail -n 1 "$O/nspawn-setup.log")"
+# r4b (run 49433917143: `machinectl start` refused on all 3 sides, "systemd-nspawn@<node>.service has 'stop' job queued":
+# the terminated node was still tearing down after the 60 s wait): wait for the machine AND its unit to be gone (<= 240 s,
+# the unit SIGKILLed at 120 s, still ungraceful), and retry the start; the down time is logged as evidence.
+wait_down() { # machine
+  local i st u=systemd-nspawn@$1.service t=$(date +%s)
+  for i in $(seq 1 240); do
+    if ! machinectl show "$1" >/dev/null 2>&1; then
+      st=$(systemctl is-active "$u" 2>/dev/null || true)
+      case $st in inactive|failed|unknown|"") log "machine $1 down after $(( $(date +%s) - t )) s (unit $st)"; return 0 ;; esac
+    fi
+    if [ "$i" = 120 ]; then log "machine $1 still up after 120 s (unit $(systemctl is-active "$u" 2>/dev/null || true)): SIGKILL $u"
+      systemctl kill -s KILL "$u" >>"$O/reboot.log" 2>&1 || true; fi
+    sleep 1; done
+  return 1; }
+start_m() { # machine: machinectl start, 3 tries 5 s apart
+  local i; for i in 1 2 3; do machinectl start "$1" 2>>"$O/reboot.log" && return 0; log "machinectl start $1 try $i failed"; sleep 5; done; return 1; }
 for m in rkn2 rkn3; do machinectl poweroff "$m" >/dev/null 2>&1 || true; done   # one node is the subject
 KV=v1.37.3; curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/$KV/bin/linux/amd64/kubectl"
 echo "$(curl -fsSL "https://dl.k8s.io/release/$KV/bin/linux/amd64/kubectl.sha256")  /usr/local/bin/kubectl" | sha256sum -c --quiet - || die "kubectl sha"
@@ -318,8 +334,8 @@ cst f340-of >"$O/cst-of-0.txt"; cst f340-init >"$O/cst-init-0.txt"
 log "[2] reboot 1: ungraceful machinectl terminate + start (boot $B0)"
 T_CUT=$(date -u +%FT%TZ); T_CUT_E=$(now); machinectl terminate "$N" >/dev/null 2>&1 || true
 start_samplers 1 "$B0"
-for _ in $(seq 1 60); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
-machinectl start "$N" || die "machinectl start after terminate"
+wait_down "$N" || log "machine $N still not down after 240 s"
+start_m "$N" || die "machinectl start after terminate"
 for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$N" true 2>/dev/null && break; sleep 2; done
 T_SSH1=$(now)
 on 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu > /sys/fs/cgroup/cgroup.subtree_control; true' >/dev/null 2>&1 || true
@@ -545,9 +561,9 @@ cnt() { grep -o "$1=[0-9]*" <<<"$2" | cut -d= -f2; }
 phase() { kc get pod "$1" -o 'jsonpath={.status.phase}' 2>/dev/null || true; }
 k0=$w0; BK0=$(bootid); log "[k] keep-state reboot: power cut + start, runtime run dir kept (boot $BK0; counts $k0)"
 machinectl terminate "$N" >/dev/null 2>&1 || true
-for _ in $(seq 1 60); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
+wait_down "$N" || log "machine $N still not down after 240 s"
 ksetup=""; [ -d "$NR$RUN" ] || ksetup="runtime run dir missing before the keep-state start"
-machinectl start "$N" || ksetup+=" machinectl start (keep-state reboot)"
+start_m "$N" || ksetup+=" machinectl start (keep-state reboot)"
 for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$N" true 2>/dev/null && break; sleep 2; done
 on 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu > /sys/fs/cgroup/cgroup.subtree_control; true' >/dev/null 2>&1 || true
 BK=$(bootid); [ -n "$BK" ] && [ "$BK" != "$BK0" ] || ksetup+=" no new boot id ($BK0 -> ${BK:-none})"
@@ -574,9 +590,9 @@ else ok=no; [ "$ksig" = "$kref" ] && ok=yes; kcase f340_k_onfailure_like_kind "$
 w0=$k1; for p in f340-nv f340-ni f340-oc f340-o3 f340-bd f340-of f340-init; do cst "$p" | sed "s/^/$p /"; done >"$O/cst-w-0.txt"
 BW0=$(bootid); log "[w] runtime-only loss (COUNTED control, kubelet history kept): power cut, rm -rf $RUN, start (boot $BW0; counts $w0)"
 machinectl terminate "$N" >/dev/null 2>&1 || true
-for _ in $(seq 1 60); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
+wait_down "$N" || log "machine $N still not down after 240 s"
 wsetup=""; rm -rf "${NR:?}${RUN:?}" && [ ! -e "$NR$RUN" ] || wsetup="runtime run dir not removed"
-machinectl start "$N" || wsetup="machinectl start after the wipe"
+start_m "$N" || wsetup="machinectl start after the wipe"
 for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$N" true 2>/dev/null && break; sleep 2; done
 on 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu > /sys/fs/cgroup/cgroup.subtree_control; true' >/dev/null 2>&1 || true
 BW=$(bootid); [ -n "$BW" ] && [ "$BW" != "$BW0" ] || wsetup+=" no new boot id ($BW0 -> ${BW:-none})"
@@ -608,14 +624,14 @@ owarn() { kc get events -A -o 'jsonpath={range .items[*]}{.involvedObject.name}{
 owarn >"$O/tw-warn-before.txt"
 t0=$w1; BT0=$(bootid); log "[tw] total loss: power cut, rm -rf $RUN + every container_history_state, start (boot $BT0; counts $t0)"
 machinectl terminate "$N" >/dev/null 2>&1 || true
-for _ in $(seq 1 60); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
+wait_down "$N" || log "machine $N still not down after 240 s"
 tsetup=""; rm -rf "${NR:?}${RUN:?}" && [ ! -e "$NR$RUN" ] || tsetup="runtime run dir not removed"
 HIST=$(find "$NR/var/lib/rkf340" -name 'container_history_state*' 2>/dev/null | sed "s#^$NR##" | tr '\n' ' ')
 [ -n "$HIST" ] || tsetup+=" no container_history_state under /var/lib/rkf340 (nothing kubelet-side to remove)"
 find "$NR/var/lib/rkf340" -name 'container_history_state*' -exec rm -f {} + 2>/dev/null || true
 left=$(find "$NR/var/lib/rkf340" -name 'container_history_state*' 2>/dev/null | wc -l)
 [ "$left" = 0 ] || tsetup+=" $left history file(s) left"
-machinectl start "$N" || tsetup+=" machinectl start after the total wipe"
+start_m "$N" || tsetup+=" machinectl start after the total wipe"
 for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$N" true 2>/dev/null && break; sleep 2; done
 on 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu > /sys/fs/cgroup/cgroup.subtree_control; true' >/dev/null 2>&1 || true
 BT=$(bootid); [ -n "$BT" ] && [ "$BT" != "$BT0" ] || tsetup+=" no new boot id ($BT0 -> ${BT:-none})"
@@ -641,8 +657,8 @@ case_line f340_r211_cri_kubelet_history_info INFO "NOT_COVERED [F340-R2-11]: the
 log "[4] reboot 2 (INFO): graceful machinectl poweroff + start"
 T_CUT2_E=$(now); machinectl poweroff "$N" >/dev/null 2>&1 || true
 start_samplers 2 "$B1"
-for _ in $(seq 1 90); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
-if machinectl show "$N" >/dev/null 2>&1 || ! machinectl start "$N"; then
+wait_down "$N" || log "machine $N still not down after 240 s (graceful)"
+if machinectl show "$N" >/dev/null 2>&1 || ! start_m "$N"; then
   case_line f340_b_graceful_info INFO "NOT_COVERED: poweroff/start failed"
 else
   for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$N" true 2>/dev/null && break; sleep 2; done
@@ -666,8 +682,8 @@ on "systemctl daemon-reload" >/dev/null 2>&1 || d3="daemon-reload failed"
 B2b=$(bootid)
 if [ -z "$d3" ]; then
   machinectl terminate "$N" >/dev/null 2>&1 || true
-  for _ in $(seq 1 60); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
-  machinectl start "$N" || d3="machinectl start after terminate (reboot 3)"
+  wait_down "$N" || log "machine $N still not down after 240 s"
+  start_m "$N" || d3="machinectl start after terminate (reboot 3)"
 fi
 if [ -z "$d3" ]; then
   for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$N" true 2>/dev/null && break; sleep 2; done
