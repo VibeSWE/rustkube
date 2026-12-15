@@ -459,7 +459,7 @@ pub fn suggest_flag(flag: &str) -> Option<&'static str> {
 }
 
 /// `true` when `flag` is documented in the usage text.
-pub(crate) fn is_known_flag(flag: &str) -> bool {
+pub fn is_known_flag(flag: &str) -> bool {
     known_flags().contains(&flag)
 }
 
@@ -955,19 +955,19 @@ fn apply_ha_cluster_flag(
     Ok(true)
 }
 
-fn apply_eviction_flag(
+/// Records one kubelet eviction option for either `server` or `agent`.
+/// Returns `false` for other flags. Call [`rk_kubelet::eviction::EvictionFlags::build`]
+/// once all flags are present to validate thresholds and their grace periods.
+///
+/// # Errors
+/// Reject invalid map entries and durations immediately and require a non-negative
+/// number of seconds for `--eviction-max-pod-grace-period`.
+pub fn apply_eviction_flag(
     eviction: &mut rk_kubelet::eviction::EvictionFlags,
     flag: &str,
     value: &str,
 ) -> Result<bool, ServerError> {
     match flag {
-        "--eviction-hard" => eviction.hard = Some(value.to_owned()),
-        "--eviction-soft" => eviction.soft = value.to_owned(),
-        "--eviction-soft-grace-period" => eviction.soft_grace_period = value.to_owned(),
-        "--eviction-minimum-reclaim" => eviction.minimum_reclaim = value.to_owned(),
-        "--eviction-pressure-transition-period" => {
-            eviction.pressure_transition_period = Some(value.to_owned());
-        }
         "--eviction-max-pod-grace-period" => {
             let secs = value
                 .parse::<i64>()
@@ -978,10 +978,13 @@ fn apply_eviction_flag(
                 })?;
             eviction.max_pod_grace_period = Some(secs);
         }
-        "--eviction-monitoring-period" => eviction.monitoring_interval = Some(value.to_owned()),
         "--eviction-psi-accelerate" => eviction.psi_accelerate = Some(value.to_owned()),
         "--eviction-psi-min" => eviction.psi_min = Some(value.to_owned()),
-        _ => return Ok(false),
+        _ => {
+            return eviction
+                .apply_map_or_period_flag(flag, value)
+                .map_err(|e| err_config(format!("invalid {flag}: {e}")));
+        }
     }
     Ok(true)
 }
@@ -2757,8 +2760,10 @@ mod tests {
             "--eviction-soft",
             "memory.available<2Gi",
             "--eviction-soft-grace-period=memory.available=30s",
+            "--eviction-pressure-transition-period=1m",
             "--eviction-pressure-transition-period=20s",
             "--eviction-max-pod-grace-period=5",
+            "--eviction-monitoring-period=5s",
             "--eviction-monitoring-period=2s",
             "--eviction-psi-accelerate=memory=25,io=off",
             "--eviction-psi-min=memory=5",
@@ -2784,6 +2789,282 @@ mod tests {
         assert!(parse(&["--eviction-max-pod-grace-period=-1"]).is_err());
         assert!(parse(&["--eviction-psi-accelerate=cpu=10"]).is_err());
         assert!(parse(&["--eviction-psi-min=memory=150"]).is_err());
+    }
+
+    mod eviction_parser {
+        use std::time::{Duration, SystemTime};
+
+        use rk_kubelet::eviction::{
+            EvictionConfig, EvictionFlags, EvictionManager, Observation, Signal, Summary,
+            Threshold, ThresholdValue,
+        };
+
+        use super::{Command, ServerError, apply_eviction_flag, parse_args};
+
+        const IMAGE: Threshold = Threshold {
+            signal: Signal::ImageFsAvailable,
+            value: ThresholdValue::Percentage(0.05),
+            grace: Duration::ZERO,
+            min_reclaim: None,
+        };
+        const NODE: Threshold = Threshold {
+            signal: Signal::NodeFsAvailable,
+            ..IMAGE
+        };
+
+        fn parse(args: &[&str]) -> Result<EvictionConfig, ServerError> {
+            let args = ["server", "--single-node"]
+                .into_iter()
+                .chain(args.iter().copied());
+            let Command::RunSingleNode(cfg) = parse_args(args)? else {
+                panic!("expected RunSingleNode");
+            };
+            Ok(cfg.eviction)
+        }
+
+        fn check_disk_thresholds(args: &[&str], expected: &[Threshold]) {
+            let config = parse(args).unwrap();
+            let manager = EvictionManager::new(config.clone());
+            let eleven_percent = Observation {
+                available: 11,
+                capacity: 100,
+                time: None,
+            };
+            let mut sample = Summary::default();
+            for signal in [Signal::NodeFsAvailable, Signal::ImageFsAvailable] {
+                sample.observations.insert(signal, eleven_percent);
+            }
+            let due = manager.evaluate(SystemTime::UNIX_EPOCH, &sample);
+            assert_eq!((config.thresholds.as_slice(), due), (expected, None));
+            // A real crossing still selects the right filesystem.
+            for threshold in expected {
+                let mut low = sample.clone();
+                low.observations
+                    .get_mut(&threshold.signal)
+                    .unwrap()
+                    .available = 4;
+                assert_eq!(
+                    manager.evaluate(SystemTime::UNIX_EPOCH, &low),
+                    Some(*threshold)
+                );
+            }
+        }
+
+        #[test]
+        fn duplicate_imagefs_in_one_list_at_eleven_percent_free() {
+            check_disk_thresholds(
+                &["--eviction-hard=imagefs.available<15%,imagefs.available<5%"],
+                &[IMAGE],
+            );
+        }
+
+        #[test]
+        fn distinct_filesystems_across_flags_at_eleven_percent_free() {
+            check_disk_thresholds(
+                &[
+                    "--eviction-hard=nodefs.available<5%",
+                    "--eviction-hard=imagefs.available<5%",
+                ],
+                &[NODE, IMAGE],
+            );
+        }
+
+        #[test]
+        fn hard_soft_grace_and_reclaim_each_merge_by_signal() {
+            let config = parse(&[
+                "--eviction-hard=imagefs.available<15%,nodefs.available<5%",
+                "--eviction-hard",
+                "imagefs.available < 5%",
+                "--eviction-soft=imagefs.available<25%,imagefs.available<19%",
+                "--eviction-soft=nodefs.available<20%,imagefs.available<10%",
+                "--eviction-soft-grace-period=imagefs.available=1m,nodefs.available=2m",
+                "--eviction-soft-grace-period=imagefs.available=3m,imagefs.available=4m",
+                "--eviction-minimum-reclaim=nodefs.available=2Gi,imagefs.available=1Gi",
+                "--eviction-minimum-reclaim=imagefs.available=3Gi,imagefs.available=4Gi",
+            ])
+            .unwrap();
+            let image = Threshold {
+                min_reclaim: Some(ThresholdValue::Quantity(4 << 30)),
+                ..IMAGE
+            };
+            let node = Threshold {
+                min_reclaim: Some(ThresholdValue::Quantity(2 << 30)),
+                ..NODE
+            };
+            assert_eq!(
+                config.thresholds,
+                [
+                    image,
+                    node,
+                    Threshold {
+                        value: ThresholdValue::Percentage(0.1),
+                        grace: Duration::from_secs(240),
+                        ..image
+                    },
+                    Threshold {
+                        value: ThresholdValue::Percentage(0.2),
+                        grace: Duration::from_secs(120),
+                        ..node
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn disabled_last_value_removes_the_signal_before_grace_validation() {
+            let config = parse(&[
+                "--eviction-hard=imagefs.available<15%,imagefs.available<0%",
+                "--eviction-soft=nodefs.available<15%",
+                "--eviction-soft=nodefs.available<100%",
+            ])
+            .unwrap();
+            assert!(config.thresholds.is_empty());
+            assert!(parse(&["--eviction-hard="]).unwrap().thresholds.is_empty());
+        }
+
+        #[test]
+        fn malformed_map_entries_fail_when_read() {
+            for (flag, bad) in [
+                ("--eviction-hard", "imagefs.available=5%"),
+                ("--eviction-hard", "imagefs.available<oops"),
+                ("--eviction-hard", "unknown.available<5%"),
+                ("--eviction-soft", "nodefs.available<"),
+                ("--eviction-soft", "nodefs.available<101%"),
+                ("--eviction-soft-grace-period", "nodefs.available<1m"),
+                ("--eviction-soft-grace-period", "nodefs.available=soon"),
+                ("--eviction-minimum-reclaim", "nodefs.available=-1Gi"),
+                ("--eviction-minimum-reclaim", "nodefs.available==1Gi"),
+            ] {
+                let mut flags = EvictionFlags::default();
+                let error = apply_eviction_flag(&mut flags, flag, bad).unwrap_err();
+                assert!(
+                    error.message().starts_with("invalid --eviction-"),
+                    "{error}"
+                );
+                assert_eq!(flags, EvictionFlags::default(), "{bad}");
+            }
+        }
+
+        #[test]
+        fn a_valid_override_cannot_hide_an_invalid_quantity() {
+            for args in [
+                &["--eviction-hard=imagefs.available<oops,imagefs.available<5%"][..],
+                &[
+                    "--eviction-hard=imagefs.available<oops",
+                    "--eviction-hard=imagefs.available<5%",
+                ],
+            ] {
+                let error = parse(args).unwrap_err();
+                let msg = error.message();
+                assert!(msg.contains("invalid eviction value"), "{msg}");
+                assert!(msg.contains("oops"), "{msg}");
+            }
+        }
+
+        #[test]
+        fn a_later_valid_flag_cannot_hide_an_earlier_error() {
+            for (bad, good) in [
+                (
+                    "--eviction-hard=broken",
+                    "--eviction-hard=nodefs.available<5%",
+                ),
+                ("--eviction-soft=bad", "--eviction-soft=nodefs.available<0%"),
+                (
+                    "--eviction-soft-grace-period=nodefs.available=bad",
+                    "--eviction-soft-grace-period=nodefs.available=30s",
+                ),
+                (
+                    "--eviction-minimum-reclaim=nodefs.available=bad",
+                    "--eviction-minimum-reclaim=nodefs.available=1Gi",
+                ),
+            ] {
+                let error = parse(&[bad, good]).unwrap_err();
+                assert!(
+                    error.message().starts_with("invalid --eviction-"),
+                    "{error}"
+                );
+            }
+        }
+
+        fn check_invalid_duration(value: &str) {
+            for (flag, detail) in [
+                (
+                    "--eviction-pressure-transition-period",
+                    "invalid eviction pressure transition period",
+                ),
+                (
+                    "--eviction-monitoring-period",
+                    "invalid eviction monitoring period",
+                ),
+                (
+                    "--eviction-soft-grace-period=imagefs.available",
+                    "invalid grace period",
+                ),
+            ] {
+                let error = parse(&[&format!("{flag}={value}")]).unwrap_err();
+                let message = error.message();
+                assert!(message.starts_with("invalid --eviction-"), "{message}");
+                assert!(
+                    message.contains(detail) && message.contains(value),
+                    "{message}"
+                );
+            }
+        }
+
+        #[test]
+        fn every_repeated_duration_is_checked() {
+            for flag in [
+                "--eviction-pressure-transition-period",
+                "--eviction-monitoring-period",
+            ] {
+                for bad in ["9223372037s", "soon", "0s"] {
+                    let error = parse(&[flag, bad, &format!("{flag}=20s")]).unwrap_err();
+                    let msg = error.message();
+                    assert!(msg.contains(flag) && msg.contains(bad), "{msg}");
+                }
+            }
+        }
+
+        #[test]
+        fn two_components_of_two_to_the_63_seconds_return_an_error() {
+            check_invalid_duration("9223372036854775808s9223372036854775808s");
+        }
+
+        #[test]
+        fn durations_outside_go_range_return_an_error() {
+            for value in [
+                "9223372037s",
+                "9223372036.854775808s",
+                "2562047h47m16.854775808s",
+                "9223372036854775807ns1ns",
+                "9223372036854775808ns9223372036854775808ns",
+                "-9223372036854775809ns",
+            ] {
+                check_invalid_duration(value);
+            }
+        }
+
+        #[test]
+        fn maximum_go_duration_is_preserved_to_the_nanosecond() {
+            let config = parse(&[
+                "--eviction-pressure-transition-period=9223372036.854775807s",
+                "--eviction-monitoring-period=2562047h47m16.854775807s",
+                "--eviction-hard=",
+                "--eviction-soft=imagefs.available<5%",
+                "--eviction-soft-grace-period=imagefs.available=9223372036854775807ns",
+            ])
+            .unwrap();
+            let max = Duration::from_nanos(i64::MAX.unsigned_abs());
+            assert_eq!(config.pressure_transition_period, max);
+            assert_eq!(config.monitoring_interval, max);
+            assert_eq!(
+                config.thresholds,
+                [Threshold {
+                    grace: max,
+                    ..IMAGE
+                }]
+            );
+        }
     }
 
     #[test]
