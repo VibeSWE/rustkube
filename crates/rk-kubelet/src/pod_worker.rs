@@ -7054,11 +7054,8 @@ impl<E: KubeletEnv> Worker<E> {
                 inc.current = Some(e.info(&self.uid));
             }
             let rt_attempt = inc.current.as_ref().map(|x| x.attempt);
-            // F-330: only the attempt right before the current one stands
-            // in for the runtime's older incarnation (upstream
-            // `kubelet_pods.go:2733-2737`); after a lost attempt in between
-            // (never journaled as exited) `lastState` is carried from the
-            // previous status below, as upstream does.
+            // F-330: only the attempt right before the current one stands in
+            // for an older incarnation (kubelet_pods.go:2660-2676, :2733-2737).
             if inc.previous.is_none()
                 && rt_attempt == Some(e.current.attempt)
                 && e.last.as_ref().is_some_and(|l| {
