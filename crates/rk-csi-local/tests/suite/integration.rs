@@ -103,6 +103,21 @@ impl VolumeBackend for OverUds {
     }
 }
 
+/// rc17 audit2 r9 R9-1: a pod's teardown completes after its own
+/// unpublish; its stage (and the driver's record of it) goes once
+/// `NodeUnstageVolume` and its cleanup completed.
+async fn stage_released(d: &LocalDriver) {
+    let deadline = std::time::Instant::now() + T;
+    while !d.publications().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stage left after the pod's teardown: {:?}",
+            d.publications()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn vm_config(root: &Path) -> VolumeManagerConfig {
     let mut c = VolumeManagerConfig::new(root, "node-a");
     c.initial_backoff = Duration::from_millis(20);
@@ -264,7 +279,7 @@ async fn uds_driver_registers_and_volume_manager_mounts_it() {
 
     mgr.remove_pod(&p);
     assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
-    assert!(d.publications().is_empty());
+    stage_released(&d).await;
     assert_eq!(std::fs::read(vol_path.join("from-pod")).unwrap(), b"hi");
     ctl.delete_volume(&DeleteVolumeRequest {
         volume_id: "pvc-uds".into(),
@@ -343,7 +358,7 @@ async fn hybrid_backend_mounts_adopted_local_path_pv_in_process_without_copy() {
     assert!(d.volume("pvc-9c2").unwrap().origin.is_adopted());
     mgr.remove_pod(&p);
     assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    stage_released(&d).await;
     assert_eq!(fingerprint(&dir), before);
-    assert!(d.publications().is_empty());
     mgr.shutdown();
 }
