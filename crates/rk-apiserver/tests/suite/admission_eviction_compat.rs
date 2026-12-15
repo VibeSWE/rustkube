@@ -362,3 +362,166 @@ async fn denied_live_eviction_keeps_budget() {
     .await;
     f.check(&eviction("a"), "", 403, &["/first", "/v"]).await;
 }
+
+// R3-01. RustKube must refuse an invalid effective delete before the
+// first persistent eviction effect. These are local consistency checks,
+// not a claim about the upstream timing of semantic validation.
+#[derive(Clone, Copy)]
+enum Source {
+    Direct,
+    Mutated,
+    Pinned,
+}
+
+impl Source {
+    fn options(self) -> Value {
+        match self {
+            Self::Direct | Self::Mutated => json!({"propagationPolicy":"Bogus"}),
+            // The request has no preconditions. Eviction adds them before
+            // the inner delete, making this combination invalid.
+            Self::Pinned => json!({"ignoreStoreReadErrorWithClusterBreakingPotential":true}),
+        }
+    }
+}
+
+async fn with_effective_options(source: Source, options: Value, query: &str) -> (Fixture, Resp) {
+    let mut obj = eviction("a");
+    let handler: Handler = match source {
+        Source::Direct | Source::Pinned => {
+            obj["deleteOptions"] = options.clone();
+            Arc::new(|_, r| ok(allow(r)))
+        }
+        Source::Mutated => {
+            let ops = json!([{"op":"add","path":"/deleteOptions","value":options}]);
+            Arc::new(move |path, r| match path {
+                "/first" => ok(patch(r, &ops)),
+                _ => ok(allow(r)),
+            })
+        }
+    };
+    let f = Fixture::new(handler, false, "Fail", "None").await;
+    let r = req(
+        &f.api,
+        Method::Post,
+        &format!("{PODS}/a/eviction{query}"),
+        &obj,
+    )
+    .await;
+    let calls = f.mock.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        ["/first", "/v"]
+    );
+    let m = f.review("/first");
+    let v = f.review("/v");
+    assert_eq!(m["object"].get("deleteOptions"), obj.get("deleteOptions"));
+    let mut expected = options;
+    if query == PREVIEW {
+        expected["dryRun"] = json!(["All"]);
+    }
+    assert_eq!(v["object"]["deleteOptions"], expected);
+    assert_eq!(v["dryRun"], query == PREVIEW);
+    (f, r)
+}
+
+async fn invalid_response(source: Source) {
+    let (_, r) = with_effective_options(source, source.options(), "").await;
+    assert_eq!(r.code, 422, "{}", r.body);
+    let field = match source {
+        Source::Pinned => ".preconditions",
+        Source::Direct | Source::Mutated => "propagationPolicy",
+    };
+    assert!(message(&r).contains(field), "{}", r.body);
+}
+
+async fn invalid_keeps_pod(source: Source) {
+    let (f, r) = with_effective_options(source, source.options(), "").await;
+    let pod = req(&f.api, Method::Get, &format!("{PODS}/a"), &Value::Null).await;
+    assert_eq!(pod.code, 200, "{}", pod.body);
+    assert!(f.before.0["metadata"]["resourceVersion"].is_string());
+    assert_eq!(pod.body, f.before.0, "Pod changed after status {}", r.code);
+}
+
+async fn invalid_keeps_budget(source: Source) {
+    let (f, r) = with_effective_options(source, source.options(), "").await;
+    let b = req(&f.api, Method::Get, &format!("{BUDGETS}/b"), &Value::Null).await;
+    assert_eq!(b.code, 200, "{}", b.body);
+    assert!(f.before.1["metadata"]["resourceVersion"].is_string());
+    assert_eq!(b.body, f.before.1, "PDB changed after status {}", r.code);
+}
+
+#[tokio::test]
+async fn direct_invalid_delete_returns_422() {
+    invalid_response(Source::Direct).await;
+}
+#[tokio::test]
+async fn direct_invalid_delete_preserves_pod() {
+    invalid_keeps_pod(Source::Direct).await;
+}
+#[tokio::test]
+async fn direct_invalid_delete_preserves_budget() {
+    invalid_keeps_budget(Source::Direct).await;
+}
+#[tokio::test]
+async fn mutated_invalid_delete_returns_422() {
+    invalid_response(Source::Mutated).await;
+}
+#[tokio::test]
+async fn mutated_invalid_delete_preserves_pod() {
+    invalid_keeps_pod(Source::Mutated).await;
+}
+#[tokio::test]
+async fn mutated_invalid_delete_preserves_budget() {
+    invalid_keeps_budget(Source::Mutated).await;
+}
+#[tokio::test]
+async fn injected_preconditions_return_422() {
+    invalid_response(Source::Pinned).await;
+}
+#[tokio::test]
+async fn injected_preconditions_preserve_pod() {
+    invalid_keeps_pod(Source::Pinned).await;
+}
+#[tokio::test]
+async fn injected_preconditions_preserve_budget() {
+    invalid_keeps_budget(Source::Pinned).await;
+}
+
+#[tokio::test]
+async fn valid_mutated_delete_charges_once_and_evicts() {
+    let (f, r) = with_effective_options(
+        Source::Mutated,
+        json!({"propagationPolicy":"Background"}),
+        "",
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let b = req(&f.api, Method::Get, &format!("{BUDGETS}/b"), &Value::Null).await;
+    assert_eq!(b.code, 200, "{}", b.body);
+    assert_eq!(b.body["status"]["disruptionsAllowed"], 0);
+    assert!(
+        b.body["status"]["disruptedPods"]["a"].is_string(),
+        "{}",
+        b.body
+    );
+    assert_ne!(
+        b.body["metadata"]["resourceVersion"],
+        f.before.1["metadata"]["resourceVersion"]
+    );
+    assert_evicted(&f.api, "a", "valid policy").await;
+}
+
+#[tokio::test]
+async fn valid_mutated_delete_preview_keeps_both_objects() {
+    let (f, r) = with_effective_options(
+        Source::Mutated,
+        json!({"propagationPolicy":"Background"}),
+        PREVIEW,
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    assert_eq!(snapshot(&f.api).await, f.before);
+}
