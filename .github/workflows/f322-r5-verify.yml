@@ -1,12 +1,15 @@
-# DO NOT LAND: F-322 + F-342 r5 (6 slices) on install-service r8 ca6fcdc7 branch-only verify (+ A2-2/A2-3/M11 single-revert NC legs). Each slice: fmt + clippy -D warnings (all targets). Head:
-# xtask ci-fast, the touched crates' tests, the uninstall suite, MSRV.
-# Negative control: every new guarantee reverted; each new test must fail.
-name: F-322 r4 verify
+# DO NOT LAND: F-322 + F-342 r5 (6 slices) on install-service r9b 09203e4c5, branch-only verify.
+# Each slice: fmt + clippy -D warnings (all targets). Head: xtask ci-fast, the touched crates'
+# tests (every F-322/F-342 test and every r9 test must run and pass), the uninstall suite, the
+# root-gated uninstall tests as root in a private mount namespace, MSRV.
+# Negative controls: the main NC (every new guarantee reverted; each new test must fail with its
+# own message) and single-revert legs (A2-2, A2-3, M11, M14/U6).
+name: F-322 r5 verify
 
 on:
   push:
     branches:
-      - t3/rc17-uninstall-cni-bin-dir-r4-verify
+      - t3/rc17-uninstall-cni-bin-dir-r5-verify
 
 permissions:
   contents: read
@@ -14,7 +17,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_BUILD_JOBS: "2"
+  HEAD_SHA: 959bc0487f5904bff675f06a1bad0056595b87af
 
 jobs:
   slice-clippy:
@@ -25,10 +30,12 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - 9a1aba2d90d47090f428939921a4691a37002dbd
-          - 1bd6f3e8284290753882b182916f623e2576460e
-          - 9c95dca006de46bcd6319bfd0af346cc03c57506
-          - 5be3cdec75a118d3e678d209385cca115f4a2143
+          - 8707cf6df5b4cd554f9a7e40ef3ad69feaf9abc1
+          - bb4fbfa6dccc101fe8f8d3977ee66c11aa90073e
+          - 40bfd18d43d60d3c2759cdfc252c837a22437fe2
+          - 803dbb887aa619d8b1a54fa5085d99548a76fd85
+          - 940513ebfd0150977bbca43e97accd98b6a76a81
+          - 959bc0487f5904bff675f06a1bad0056595b87af
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,7 +62,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 5be3cdec75a118d3e678d209385cca115f4a2143
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 0
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -63,14 +71,84 @@ jobs:
         run: git log --oneline -1
       - name: xtask ci-fast
         run: cargo --locked xtask ci-fast
-      - name: rustkube-server-single node_cni_settings tests
-        run: cargo test --locked -p rustkube-server-single --lib node_cni_settings
-      - name: rk-kubelet logind tests
-        run: cargo test --locked -p rk-kubelet --lib logind
-      - name: rustkube lib tests
-        run: cargo test --locked -p rustkube --lib
-      - name: rustkube suite uninstall tests
-        run: cargo test --locked -p rustkube --test suite -- uninstall
+      - name: tests (each intended test must run and pass)
+        run: |
+          set +e
+          cargo test --locked -p rustkube-server-single --lib node_cni_settings 2>&1 | tee a.txt; ra=${PIPESTATUS[0]}
+          cargo test --locked -p rk-kubelet --lib logind 2>&1 | tee b.txt; rb=${PIPESTATUS[0]}
+          cargo test --locked -p rustkube --lib 2>&1 | tee c.txt; rc=${PIPESTATUS[0]}
+          cargo test --locked -p rustkube --test suite -- uninstall 2>&1 | tee d.txt; rd=${PIPESTATUS[0]}
+          set -e
+          cat a.txt b.txt c.txt d.txt > all.txt
+          grep -E "^test .* \.\.\. FAILED$" all.txt || true
+          grep -A6 "panicked at" all.txt | head -150 || true
+          grep -h "^test result:" all.txt
+          bad=0
+          for t in $(grep -ohE "^(fn|    fn) (f322_|f342_|an_unsafe_agent_env_is_never_read_in_a_fixed_uninstall)[a-z0-9_]*\(\)" \
+                crates/rustkube/src/uninstall/tests.rs crates/rustkube/tests/suite/uninstall_cni.rs \
+                | sed -E 's/^ *fn ([a-z0-9_]*)\(\)/\1/' | grep -v '^f322_node_with_one_attachment$' | sort -u) \
+              $(grep -ohE "fn (r8_[0-9]+_[a-z0-9_]*)\(\)" crates/rustkube/src/uninstall/tests/r9.rs crates/rustkube/src/uninstall/handles/tests/r9.rs | sed -E 's/fn ([a-z0-9_]*)\(\)/\1/' | sort -u) \
+              a_failed_replacement_yields_no_runtime_and_keeps_the_old_record an_unreadable_earlier_record_refuses_the_write; do
+            if grep -qE "^test (.*::)?$t \.\.\. ok$" all.txt; then echo "RAN+PASSED: $t"; else echo "NOT RUN OR NOT PASSED: $t"; bad=1; fi
+          done
+          echo "rc: $ra $rb $rc $rd"
+          test "$bad" -eq 0 && test "$ra$rb$rc$rd" = 0000
+
+  root:
+    name: root-gated uninstall tests head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 0
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: root-gated uninstall tests as root (private mount namespace)
+        run: |
+          set +e
+          cargo nextest run --locked -p rustkube --lib --no-run || exit 1
+          python3 scripts/root-gated-tests.py crates/rustkube src/uninstall | sort -u > expected.txt
+          awk '$1 == "rustkube-uninstall" { print $2 }' scripts/root-gated-tests.expected | sort -u > recorded.txt
+          if ! cmp -s recorded.txt expected.txt; then
+            echo "ROOT: lister and expected list differ: $(comm -3 recorded.txt expected.txt | tr '\n' ' ')"; exit 1
+          fi
+          filter=$(python3 scripts/root-gated-tests.py --nextest-filter crates/rustkube src/uninstall)
+          echo "expected root tests ($(wc -l < expected.txt)):"; cat expected.txt
+          [ -s expected.txt ] || { echo "ROOT: no root tests found"; exit 1; }
+          sudo -E env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            RK_REQUIRE_PRIVILEGED=1 unshare -m --propagation private \
+            cargo nextest run --locked --offline -p rustkube --lib --no-fail-fast --no-capture \
+              --test-threads 1 -E "$filter" > root.raw 2>&1
+          rc=$?
+          sed 's/\x1b\[[0-9;]*m//g' root.raw > root.log
+          grep -E '^\s+(PASS|FAIL|SIGSEGV|SIGABRT|TIMEOUT) \[' root.log | sort -u
+          grep -E -A8 'panicked at' root.log | head -120
+          name() { awk '{print $NF}' | sed 's/.*:://' | sort -u; }
+          grep -E '^\s+PASS \[' root.log | name > passed.txt
+          grep -E '^\s+(FAIL|SIGSEGV|SIGABRT|TIMEOUT) \[' root.log | name > failed.txt
+          skipped=$(grep -ciE ': skipped \(set RK_REQUIRE_PRIVILEGED' root.log)
+          echo "ROOT TESTS: expected=$(wc -l < expected.txt) passed=$(wc -l < passed.txt) failed=$(wc -l < failed.txt) skipped=$skipped nextest_rc=$rc"
+          test "$rc" -eq 0 && [ "$skipped" -eq 0 ] && cmp -s expected.txt passed.txt
+
+  msrv:
+    name: MSRV 1.85.0 head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_SHA }}
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Check on MSRV 1.85.0
+        run: cargo check --locked -p rk-kubelet -p rustkube-server-single -p rustkube --all-targets
 
   negative-control:
     name: negative control
@@ -79,7 +157,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 42cb2dbbfd3d22213ffe9351664e61a1f29809c8
+          ref: e49e91d06354fe8eb21d8f26f0efe785b9d40db6
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -128,21 +206,7 @@ jobs:
           grep -A2 "f322_del_runs_plugins_through_the_plugin_dir_handles' .*panicked" all.txt | grep -q "the plugins did not run through the plugin dir handles" || { echo "M10 negative control did not fail on the handle paths"; bad=1; }
           test "$bad" -eq 0
 
-  msrv:
-    name: MSRV 1.85.0 head
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 5be3cdec75a118d3e678d209385cca115f4a2143
-      - name: swap
-        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
-      - uses: dtolnay/rust-toolchain@1.85.0
-      - name: Check on MSRV 1.85.0
-        run: cargo check --locked -p rk-kubelet -p rustkube-server-single -p rustkube --all-targets
-
-  negative-control-a2:
+  negative-control-legs:
     name: negative control ${{ matrix.leg }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -151,17 +215,25 @@ jobs:
       matrix:
         include:
           - leg: A2-2 custom worker data dir not scanned
-            ref: bb67a327efbc75f56ba4a09270d091e1fcd1f2b9
+            ref: 92fecc35033aef9896f94ab2998acef577040637
+            target: --test suite
             test: uninstall_cni::f322_new_units_without_persistence_use_each_roles_own_unit_config
             expect: "failed: agent"
           - leg: A2-3 env-file config selector ignored
-            ref: 212325cc319ee97be64d879b7d385f84c37e5451
+            ref: c8d827b74bd0932dcbf1c85b6812943eaace8cc2
+            target: --test suite
             test: uninstall_cni::f322_new_units_without_persistence_use_each_roles_own_unit_config
             expect: "failed: server"
           - leg: M11 plugin dir handles not inherited
-            ref: e3de2c7d40817b20d19c8b95c436117faa96b0c5
+            ref: f068624301a48efb9971591dd49be8af271f62e2
+            target: --test suite
             test: uninstall_cni::f322_del_runs_plugins_through_the_plugin_dir_handles
             expect: "CNI DEL"
+          - leg: M14 U6 env file read by path in check_plain
+            ref: b307e8e1ff35a49760037464579e26704171fa77
+            target: --lib
+            test: uninstall::tests::an_unsafe_agent_env_is_never_read_in_a_fixed_uninstall
+            expect: "read: "
     steps:
       - uses: actions/checkout@v4
         with:
@@ -175,9 +247,10 @@ jobs:
         env:
           EXPECT: ${{ matrix.expect }}
           TEST: ${{ matrix.test }}
+          TARGET: ${{ matrix.target }}
         run: |
           set +e
-          cargo test --locked -p rustkube --test suite -- --exact "$TEST" 2>&1 | tee c.txt
+          cargo test --locked -p rustkube $TARGET -- --exact "$TEST" 2>&1 | tee c.txt
           set -e
           grep -E "^test .* \.\.\. (ok|FAILED)$" c.txt
           grep -A4 "panicked at" c.txt || true
