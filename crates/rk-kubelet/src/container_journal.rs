@@ -34,14 +34,15 @@
 //! Line format (fields escaped, tab-joined; opaque to the section store):
 //!
 //! ```text
-//! @2 name kind flags  attempt id phase started code signal finished synth reason  [last: 9 fields | -]
+//! @2 name kind flags  attempt id phase started code signal finished synth reason  [last: 9 fields | -]  [img:image]
 //! ```
 //!
 //! `kind`: `i` init, `a` app, `e` ephemeral. `flags`: any of `r` (replace),
 //! `f` (forced replace), `h` (held), `s` (current from the published status). `phase`: `i`
 //! intent, `r` running, `x` exited, `u` unknown. A legacy line (the r2
 //! container record: name, id, attempt, started, code, signal, finished,
-//! killed, held, reason) reads as an exited app attempt.
+//! killed, held, reason) reads as an exited app attempt. The optional
+//! trailing `img:` field is [`Entry::image`] (absent when unknown).
 
 use crate::eviction_checkpoint::{escape_field, unescape_field};
 use crate::runtime::{ContainerExit, ContainerInfo, ContainerRunState};
@@ -55,6 +56,9 @@ pub const LOST_REASON: &str = "Unknown";
 pub const MAX_REASON: usize = 256;
 /// Line format marker (never a container name: not a DNS label).
 const FORMAT: &str = "@2";
+/// Prefix of the optional trailing [`Entry::image`] field (never an
+/// attempt number or `-`).
+const IMAGE_TAG: &str = "img:";
 
 /// Which list of the pod spec a container is in.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -160,6 +164,13 @@ pub struct Entry {
     pub held: bool,
     /// [`Self::current`] rests on the published status alone.
     pub from_status: bool,
+    /// F-330: the spec image the kubelet started [`Self::current`] from
+    /// (recorded with its intent); empty when unknown (an attempt only
+    /// observed). It detects a spec change made while the kubelet was down
+    /// for a container whose status never named its image (upstream reads
+    /// the container's hash label from the runtime). Bounded by the pod's
+    /// own spec, like the names.
+    pub image: String,
 }
 
 /// `s` cut to at most [`MAX_REASON`] bytes on a character boundary.
@@ -184,6 +195,7 @@ impl Entry {
             forced: false,
             held: false,
             from_status,
+            image: String::new(),
         }
     }
 
@@ -205,6 +217,7 @@ impl Entry {
             self.forced = false;
             self.held = false;
             self.from_status = from_status;
+            self.image.clear();
             return true;
         }
         if o.attempt < cur.attempt || o.id != cur.id {
@@ -405,6 +418,9 @@ pub fn encode(e: &Entry) -> String {
         Some(l) => push_attempt(&mut f, l),
         None => f.push("-".to_owned()),
     }
+    if !e.image.is_empty() {
+        f.push(format!("{IMAGE_TAG}{}", escape_field(&e.image)));
+    }
     f.join("\t")
 }
 
@@ -482,6 +498,7 @@ fn decode_legacy(line: &str) -> Option<Entry> {
         forced: false,
         held,
         from_status: held,
+        image: String::new(),
     })
 }
 
@@ -504,7 +521,15 @@ pub fn decode(line: &str) -> Option<Entry> {
         return None;
     }
     let current = parse_attempt(&mut p)?;
-    let rest: Vec<&str> = p.collect();
+    let mut rest: Vec<&str> = p.collect();
+    let image = match rest.last().and_then(|f| f.strip_prefix(IMAGE_TAG)) {
+        Some(f) => {
+            let image = unescape_field(f)?;
+            rest.pop();
+            image
+        }
+        None => String::new(),
+    };
     let last = match rest.as_slice() {
         ["-"] => None,
         fields if fields.len() == 9 => Some(parse_attempt(&mut fields.iter().copied())?),
@@ -519,6 +544,7 @@ pub fn decode(line: &str) -> Option<Entry> {
         forced: flags.contains('f'),
         held: flags.contains('h'),
         from_status: flags.contains('s'),
+        image,
     };
     (!entry.name.is_empty()).then_some(entry)
 }
@@ -645,6 +671,27 @@ mod tests {
         }
         let dup = vec![encode(&bare_entry("x")), encode(&bare_entry("x"))];
         assert_eq!(decode_all(&dup), None);
+    }
+
+    #[test]
+    fn f330_the_started_image_round_trips_and_a_newer_attempt_drops_it() {
+        let mut e = Entry::first("a", Kind::App, &obs(1, Phase::Running, None), false);
+        e.image = "reg.example/app:v1\twith tab".to_owned();
+        let line = encode(&e);
+        assert_eq!(decode(&line), Some(e.clone()));
+        e.last = Some(attempt_of(&obs(0, Phase::Exited, Some(1))));
+        assert_eq!(decode(&encode(&e)), Some(e.clone()));
+        // Same attempt advancing keeps it; an observed newer attempt (not
+        // started from a known spec) drops it.
+        assert!(e.observe(&obs(1, Phase::Exited, Some(0)), false));
+        assert_eq!(e.image, "reg.example/app:v1\twith tab");
+        assert!(e.observe(&obs(2, Phase::Running, None), false));
+        assert!(e.image.is_empty());
+        assert!(!encode(&e).contains(IMAGE_TAG));
+        assert_eq!(
+            decode("@2\ta\ta\t\t0\tid\tr\t0\t0\t0\t0\t0\t\t-\timg:x\ty"),
+            None
+        );
     }
 
     fn bare_entry(name: &str) -> Entry {
