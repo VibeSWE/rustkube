@@ -301,10 +301,8 @@ impl CsiVolumeSpec {
     /// is `csi-<sha256(podUID + volumeName)>` like upstream.
     #[must_use]
     pub fn from_inline(src: &CSIVolumeSource, pod: &PodUid, volume_name: &str) -> Self {
-        let publish_attributes = BTreeMap::from([(
-            "csi.storage.k8s.io/ephemeral".to_owned(),
-            "true".to_owned(),
-        )]);
+        let publish_attributes =
+            BTreeMap::from([("csi.storage.k8s.io/ephemeral".to_owned(), "true".to_owned())]);
         Self {
             driver: src.driver.clone(),
             volume_handle: format!(
@@ -675,7 +673,9 @@ mod tests {
         assert!(spec.ephemeral);
         assert!(spec.volume_handle.starts_with("csi-"));
         assert_eq!(
-            VolumeSpec::Csi(Box::new(spec)).unique_name(&pod, "v").as_str(),
+            VolumeSpec::Csi(Box::new(spec))
+                .unique_name(&pod, "v")
+                .as_str(),
             "kubernetes.io/csi/p1-v"
         );
     }

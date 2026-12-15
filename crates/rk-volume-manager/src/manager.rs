@@ -951,7 +951,12 @@ async fn stage<B: VolumeBackend>(
         .backend
         .node_stage_volume(&spec.driver, req)
         .await
-        .map_err(|s| Error::csi("NodeStageVolume", scrub_csi_status(s, &spec.stage_secrets, None)))?;
+        .map_err(|s| {
+            Error::csi(
+                "NodeStageVolume",
+                scrub_csi_status(s, &spec.stage_secrets, None),
+            )
+        })?;
     let dir = shared
         .paths
         .csi_global_dir(&spec.driver, &spec.volume_handle);

@@ -3359,9 +3359,15 @@ async fn csi_pod_info_on_mount_and_token_requests_persistent_volume() {
         .publish_attributes
         .get(CSI_ATTR_SERVICE_ACCOUNT_TOKENS)
         .expect("tokenRequests JSON");
-    assert!(tokens_json.contains("\"vault\":{\"token\":\""), "{tokens_json}");
+    assert!(
+        tokens_json.contains("\"vault\":{\"token\":\""),
+        "{tokens_json}"
+    );
     assert!(tokens_json.contains("\"\":{\"token\":\""), "{tokens_json}");
-    assert!(tokens_json.contains("\"expirationTimestamp\":\""), "{tokens_json}");
+    assert!(
+        tokens_json.contains("\"expirationTimestamp\":\""),
+        "{tokens_json}"
+    );
     // Token cache populated & refresh scheduled at 80% TTL.
     assert!(src1.next_token_refresh().is_some());
     // Debug redacts tokens on both CsiVolume and VolumeSources.
@@ -3619,7 +3625,11 @@ async fn inline_csi_ephemeral_volumes_validate_driver_secrets_and_readonly() {
         .await
         .unwrap();
     let plans = plan_volumes(&p, &s3, &PodRuntimeFacts::default()).unwrap();
-    assert_eq!(plans.len(), 1, "unused inline CSI volume must not be planned");
+    assert_eq!(
+        plans.len(),
+        1,
+        "unused inline CSI volume must not be planned"
+    );
     let VolumeKind::Csi(v) = &plans[0].kind else {
         panic!("expected VolumeKind::Csi, got {:?}", plans[0].kind);
     };

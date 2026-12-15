@@ -545,7 +545,10 @@ impl core::fmt::Debug for NodeStageVolumeRequest {
             .field("staging_target_path", &self.staging_target_path)
             .field("volume_capability", &self.volume_capability)
             .field("secrets_len", &self.secrets.len())
-            .field("volume_context", &RedactedVolumeContext(&self.volume_context))
+            .field(
+                "volume_context",
+                &RedactedVolumeContext(&self.volume_context),
+            )
             .finish()
     }
 }
@@ -603,7 +606,10 @@ impl core::fmt::Debug for NodePublishVolumeRequest {
             .field("volume_capability", &self.volume_capability)
             .field("readonly", &self.readonly)
             .field("secrets_len", &self.secrets.len())
-            .field("volume_context", &RedactedVolumeContext(&self.volume_context))
+            .field(
+                "volume_context",
+                &RedactedVolumeContext(&self.volume_context),
+            )
             .finish()
     }
 }

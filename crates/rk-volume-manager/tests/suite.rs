@@ -2115,10 +2115,11 @@ async fn reconstructed_alias_publication_is_never_overwritten() {
         .unwrap();
     let report = mgr.reconstruct().await.unwrap();
     assert_eq!(report.published, 1, "{report:?}");
-    mgr.add_pod(
-        &pod("p").with_volume("v", VolumeSpec::Csi(Box::new(csi_spec("al.csi", "h", "pv-h")))),
-    )
-        .unwrap();
+    mgr.add_pod(&pod("p").with_volume(
+        "v",
+        VolumeSpec::Csi(Box::new(csi_spec("al.csi", "h", "pv-h"))),
+    ))
+    .unwrap();
     // Not populated yet: the alias publication is neither overwritten nor
     // mistaken for the desired (PV-named) target.
     let err = mgr
@@ -2423,7 +2424,7 @@ async fn reconstructed_duplicate_alias_and_pv_dirs_both_unpublish_before_unstage
             "v",
             VolumeSpec::Csi(Box::new(csi_spec("dp.csi", "h", "pv-h"))),
         ))
-            .unwrap();
+        .unwrap();
         mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
     }
     let paths = canonical_paths(&root);
@@ -3997,15 +3998,16 @@ async fn csi_requires_republish_republishes_on_spec_change_and_ephemeral_skips_s
     spec.publish_secrets
         .insert("secret-key".to_owned(), "super-secret-val".to_owned());
     let dbg = format!("{spec:?}");
-    assert!(!dbg.contains("sentinel-tok-1"), "token leaked in Debug: {dbg}");
+    assert!(
+        !dbg.contains("sentinel-tok-1"),
+        "token leaked in Debug: {dbg}"
+    );
     assert!(
         !dbg.contains("super-secret-val"),
         "publish secret leaked in Debug: {dbg}"
     );
 
-    mgr.add_pod(
-        &pod("pod-repub-1").with_volume("data", VolumeSpec::Csi(Box::new(spec.clone()))),
-    )
+    mgr.add_pod(&pod("pod-repub-1").with_volume("data", VolumeSpec::Csi(Box::new(spec.clone()))))
         .unwrap();
     mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
     assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
@@ -4026,7 +4028,8 @@ async fn csi_requires_republish_republishes_on_spec_change_and_ephemeral_skips_s
     // without triggering a second NodeStageVolume.
     let p2 = uid("pod-repub-2");
     let mut spec2 = csi_spec("repub.csi.example.com", "vol-tok", "pv-tok");
-    spec2.volume_attributes
+    spec2
+        .volume_attributes
         .insert("pv-attr".to_owned(), "shared-val".to_owned());
     spec2.publish_attributes.insert(
         "csi.storage.k8s.io/pod.uid".to_owned(),
@@ -4065,7 +4068,11 @@ async fn csi_requires_republish_republishes_on_spec_change_and_ephemeral_skips_s
     );
     assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 4);
     let in_use = mgr.csi_volumes_in_use();
-    assert_eq!(in_use.len(), 1, "only persistent PV should be in_use: {in_use:?}");
+    assert_eq!(
+        in_use.len(),
+        1,
+        "only persistent PV should be in_use: {in_use:?}"
+    );
     assert!(in_use[0].contains("vol-tok"));
 
     mgr.remove_pod(&ep_uid);

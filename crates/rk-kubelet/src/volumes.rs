@@ -934,8 +934,10 @@ async fn apply_csi_driver_attributes<C: RkClient>(
         0
     };
     if driver.spec.pod_info_on_mount == Some(true) {
-        csi.publish_attributes
-            .insert(CSI_ATTR_POD_NAME.to_owned(), fetch.pod.metadata.name.clone());
+        csi.publish_attributes.insert(
+            CSI_ATTR_POD_NAME.to_owned(),
+            fetch.pod.metadata.name.clone(),
+        );
         csi.publish_attributes.insert(
             CSI_ATTR_POD_NAMESPACE.to_owned(),
             fetch.pod.metadata.namespace.clone(),
@@ -1256,12 +1258,11 @@ async fn resolve_csi_attachment<C: RkClient>(
             Err(e) => return Err(Error::api("get volumeattachment", e)),
         };
         if !va.0.status.attached {
-            let detail = va
-                .0
-                .status
-                .attach_error
-                .as_deref()
-                .map_or_else(String::new, |err| format!(": {}", err.message));
+            let detail =
+                va.0.status
+                    .attach_error
+                    .as_deref()
+                    .map_or_else(String::new, |err| format!(": {}", err.message));
             return Ok(ClaimSource::Pending(format!(
                 "volumeattachment {va_name} for persistentvolume {} is not attached yet{detail}",
                 csi.pv_name
@@ -1755,8 +1756,7 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
         // rotation and unchanged CSI claims incur zero extra API calls.
         if let Some(ClaimSource::Csi(prev_csi)) = prev.and_then(|p| p.claims.get(&claim)) {
             if !prev_csi.requires_republish {
-                out.claims
-                    .insert(claim, ClaimSource::Csi(prev_csi.clone()));
+                out.claims.insert(claim, ClaimSource::Csi(prev_csi.clone()));
                 continue;
             }
         }
