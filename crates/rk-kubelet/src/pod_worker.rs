@@ -6789,13 +6789,13 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     /// A journal write `start` depends on failed: reported (event and
-    /// waiting reason), nothing is started, retried after the F-312 delay.
+    /// waiting reason). The caller chooses the retry delay based on
+    /// whether the runtime already created a container.
     async fn history_not_written(&mut self, c: &v1::Container, fp: &str, e: &Error) {
         let msg = format!("failed to record container history: {}", e.detail());
         self.record(fp, EventType::Warning, reason::FAILED, &msg)
             .await;
         self.set_waiting(c, "CreateContainerError", msg);
-        self.retry_container();
     }
 
     /// Pull → create → start → postStart → probes. `Ok(true)` if running.
@@ -6864,6 +6864,7 @@ impl<E: KubeletEnv> Worker<E> {
             Ok(before) => before,
             Err(e) => {
                 self.history_not_written(c, &fp, &e).await;
+                self.retry_container();
                 return Ok(false);
             }
         };
@@ -6892,6 +6893,10 @@ impl<E: KubeletEnv> Worker<E> {
         }
         if let Err(e) = self.consume_retry(&c.name, &cfg.id) {
             self.history_not_written(c, &fp, &e).await;
+            // The Created record and the durable unissued intent stay
+            // available for retry. Gate removal and re-creation as well:
+            // each removal wakes this worker even during a write outage.
+            self.gate_container(c, false);
             return Ok(false);
         }
         let Some(run_post_start) =
