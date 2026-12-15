@@ -359,6 +359,41 @@ async fn f333_r2_kept_formats_drive_type_decisions() {
         let reply = post(bad.clone()).await;
         assert_eq!(reply.code, 422, "{bad}: {}", reply.text);
     }
+
+    // F-333-A2-R3-1: removing only `host.format` is a legal CRD update. The
+    // stored `host: [1]` (t1) is still served and an unchanged-field relabel
+    // ratchets it, while a new write of it is refused.
+    let crd_path = format!("{CRDS}/types.{GROUP}");
+    let mut def = admin.get(&crd_path).await.expect(200).json;
+    def["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["host"]
+        .as_object_mut()
+        .unwrap()
+        .remove("format");
+    admin.put(&crd_path, &def).await.expect(200);
+    let mut refused = false;
+    for i in 0..100 {
+        let probe = admin
+            .post(
+                &base,
+                &cr("Type", &format!("probe{i}"), &json!({"host": [1]})),
+            )
+            .await;
+        if probe.code == 422 {
+            refused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(refused, "the plain-string schema never served");
+    let t1 = format!("{base}/t1");
+    let got = admin.get(&t1).await.expect(200);
+    assert_eq!(got.json["spec"]["host"], json!([1]));
+    let mut relabeled = got.json.clone();
+    relabeled["metadata"]["labels"] = json!({"r3": "1"});
+    let put = admin.put(&t1, &relabeled).await.expect(200);
+    assert_eq!(put.json["spec"]["host"], json!([1]));
+    assert_eq!(put.json["metadata"]["labels"]["r3"], "1");
     handle.shutdown().await.unwrap();
 }
 
