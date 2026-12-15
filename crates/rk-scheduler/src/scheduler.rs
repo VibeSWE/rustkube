@@ -46,15 +46,15 @@
 //! * Unassigned pods with a `deletionTimestamp` leave the queue and release
 //!   any assumption immediately.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use rk_api_coordination::heartbeat::RenewProgress;
+use rk_api_coordination::heartbeat::{RenewProgress, is_valid_heartbeat};
 use rk_api_core::core_v1::Pod;
-use rk_api_meta::{Preconditions, Status};
+use rk_api_meta::{MicroTime, Preconditions, Status};
 use rk_client_api::{
     ClientError, CreateOptions, DeleteOptions, GetOptions, NamespaceScope, ObjectRef, PatchBody,
     PatchOptions, RequestContext, ResourceObject, RkClient, Subresource, USER_AGENT_KUBE_SCHEDULER,
@@ -206,7 +206,7 @@ const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 /// LIST) or after a backward jump, a value is only a candidate, and the
 /// next advancing sample releases. An epoch or cleared time, an older or
 /// restored value, a re-created Lease with a seen time, any sample of a
-/// Lease owned by another Node (the baseline is kept) and a
+/// Lease owned by another Node (even if replayed under eligible ownership) and a
 /// resourceVersion-only edit never qualify (D34). Times are never compared
 /// with the clock: an imported or future timestamp releases nothing. A Node
 /// status heartbeat releases nothing, and nothing outside this scheduler
@@ -248,6 +248,12 @@ struct RenewalHeld {
     name: String,
     /// Its latest ACCEPTED object, re-admitted on release.
     last: Option<Arc<NodeObject>>,
+    /// D37: eligible heartbeat progress since the LIST.
+    progress: RenewProgress,
+    /// D40: exact foreign times seen during this hold. They survive Lease
+    /// replacement and relists, and leave with the held Node UID. A foreign
+    /// clock ahead of the worker must not raise its eligible baseline.
+    foreign_times: BTreeSet<MicroTime>,
 }
 
 /// The renewal gate of one scheduler run ([`RenewalGateOptions`]).
@@ -257,8 +263,6 @@ struct RenewalGate {
     held: BTreeMap<String, RenewalHeld>,
     /// The held UID of each held Node name.
     uid_of: BTreeMap<String, String>,
-    /// D37: per Lease name, its heartbeat progress since the LIST.
-    progress: BTreeMap<String, RenewProgress>,
     /// D33: node Lease revisions, sealed at the Lease LIST.
     revs: RvTracker,
     /// D38: the Lease LIST landed ([`SchedulerCore::seed_renewal_leases`]);
@@ -291,13 +295,18 @@ impl RenewalGate {
 
     /// The UID this (revision-admitted) Lease version shows heartbeat
     /// progress of ([`RenewProgress`]), if any.
-    fn renewed(&mut self, lease: &LeaseObject) -> Option<String> {
-        let name = &lease.0.metadata.name;
-        let uid = self.uid_of.get(name)?;
-        let eligible = lease_of_node(lease, uid);
-        let progress = self.progress.entry(name.clone()).or_default();
-        progress
-            .observe(lease.0.spec.renew_time, eligible)
+    fn renewed(&mut self, lease: &LeaseObject, deleted: bool) -> Option<String> {
+        let uid = self.uid_of.get(&lease.0.metadata.name)?;
+        let held = self.held.get_mut(uid)?;
+        let time = lease.0.spec.renew_time.filter(is_valid_heartbeat)?;
+        if !lease_of_node(lease, uid) {
+            // A tombstone can be the first sighting of a foreign time.
+            held.foreign_times.insert(time);
+            return None;
+        }
+        let eligible = !deleted && !held.foreign_times.contains(&time);
+        held.progress
+            .observe(Some(time), eligible)
             .then(|| uid.clone())
     }
 }
@@ -2566,6 +2575,8 @@ impl<K: Clock> SchedulerCore<K> {
                 RenewalHeld {
                     name: m.name.clone(),
                     last: Some(Arc::clone(n)),
+                    progress: RenewProgress::default(),
+                    foreign_times: BTreeSet::new(),
                 },
             );
         }
@@ -2590,8 +2601,15 @@ impl<K: Clock> SchedulerCore<K> {
                 continue;
             }
             let _seeded = gate.revs.admit_upsert(&m.name, &m.uid, &m.resource_version);
-            gate.progress
-                .insert(m.name.clone(), RenewProgress::new(l.0.spec.renew_time));
+            if let Some(held) = gate
+                .uid_of
+                .get(&m.name)
+                .and_then(|uid| gate.held.get_mut(uid))
+            {
+                // Even an inherited LIST time is a baseline. Restoring it
+                // can never count as progress.
+                held.progress = RenewProgress::new(l.0.spec.renew_time);
+            }
         }
         gate.revs.seal(lease_list_rv);
         gate.seeded = true;
@@ -2609,23 +2627,25 @@ impl<K: Clock> SchedulerCore<K> {
         let Some(g) = self.renewal.as_mut().filter(|g| g.seeded) else {
             return false;
         };
-        let lease = match event {
+        let (lease, deleted) = match event {
             InformerEvent::Added(l)
             | InformerEvent::Resync(l)
-            | InformerEvent::Modified { new: l, .. } => l,
-            InformerEvent::Deleted(l) => {
-                let m = &l.0.metadata;
-                let _gone = g.revs.admit_delete(&m.name, &m.uid, &m.resource_version);
-                return false;
-            }
+            | InformerEvent::Modified { new: l, .. } => (l, false),
+            InformerEvent::Deleted(l) => (l, true),
         };
         let m = &lease.0.metadata;
-        if m.namespace != NODE_LEASE_NAMESPACE
-            || !g.revs.admit_upsert(&m.name, &m.uid, &m.resource_version)
-        {
+        if m.namespace != NODE_LEASE_NAMESPACE {
             return false;
         }
-        let Some(uid) = g.renewed(lease) else {
+        let admitted = if deleted {
+            g.revs.admit_delete(&m.name, &m.uid, &m.resource_version)
+        } else {
+            g.revs.admit_upsert(&m.name, &m.uid, &m.resource_version)
+        };
+        if !admitted {
+            return false;
+        }
+        let Some(uid) = g.renewed(lease, deleted) else {
             return false;
         };
         match g.release(&uid) {

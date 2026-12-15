@@ -2570,8 +2570,8 @@ fn begin_gate(c: &mut Core, nodes: &[Node], leases: &[&LeaseObject], lease_list_
 /// renewal of its node Lease. A Lease renewed just before the LIST (now, or
 /// in the future), a status heartbeat, an unchanged `renewTime`, the clock
 /// passing a future baseline, a cleared taint and a Lease of another Node
-/// UID release nothing. A changed `renewTime`, or a Lease created where none
-/// was, releases. A deleted UID leaves the gate, and a re-created Node (a
+/// UID release nothing. Without a baseline the first valid sample needs a
+/// subsequent advance. A deleted UID leaves the gate, and a re-created Node (a
 /// new UID) is never held; neither is a Node first seen after the LIST, nor
 /// the gated local Node, which its [`NodeGate`] holds.
 #[test]
@@ -21182,4 +21182,76 @@ fn core_unchanged_node_heartbeat_is_a_noop_and_changes_still_apply() {
     clock.advance(Duration::from_secs(1));
     assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
     c.snapshot().verify_indexes().unwrap();
+}
+
+/// D40: the same foreign time remains ineligible even through a relist,
+/// owner removal, metadata edit, or deletion and recreation. Only a new
+/// eligible heartbeat may wake the pinned Pod.
+fn d40_foreign_time(event: &str) {
+    let name = "w-own";
+    let now = 1_900_000_000;
+    let own = node_lease(name, Some("uid-w-own"), Some(now));
+    let (mut core, clock) = gated_worker(name, Some(&own));
+    let foreign = node_lease(name, Some("uid-old"), Some(now + 10));
+    assert!(!core.on_lease_event(&lease_modified(&own, &foreign)));
+    let mut repaired = node_lease(name, Some("uid-w-own"), Some(now + 10));
+    let change = match event {
+        "remove" => {
+            repaired.0.metadata.owner_references.clear();
+            lease_modified(&foreign, &repaired)
+        }
+        "recreate" => {
+            assert!(!core.on_lease_event(&InformerEvent::Deleted(Arc::new(foreign.clone()))));
+            repaired.0.metadata.uid = "lease-replacement".into();
+            InformerEvent::Added(Arc::new(repaired.clone()))
+        }
+        "relist" => InformerEvent::Resync(Arc::new(repaired.clone())),
+        "replay" => {
+            let later = lease_at(&foreign, Some(now + 30));
+            assert!(!core.on_lease_event(&lease_modified(&foreign, &later)));
+            let original = lease_at(&own, Some(now));
+            assert!(!core.on_lease_event(&lease_modified(&later, &original)));
+            repaired = lease_at(&original, Some(now + 10));
+            lease_modified(&original, &repaired)
+        }
+        _ => lease_modified(&foreign, &repaired),
+    };
+    assert!(
+        !core.on_lease_event(&change),
+        "D40: {event} credited the foreign timestamp"
+    );
+    assert_still_held(&mut core, &clock, name, event);
+    let edit = lease_at(&repaired, Some(now + 10));
+    assert!(!core.on_lease_event(&lease_modified(&repaired, &edit)));
+    let relisted = lease_at(&edit, Some(now + 10));
+    assert!(!core.on_lease_event(&InformerEvent::Resync(Arc::new(relisted.clone()))));
+    assert_still_held(&mut core, &clock, name, "same timestamp on relist");
+    let next = lease_at(&relisted, Some(now + 20));
+    assert!(core.on_lease_event(&lease_modified(&relisted, &next)));
+    assert_released(&mut core, &clock, name);
+}
+
+#[test]
+fn d40_owner_repair_is_not_a_renewal() {
+    d40_foreign_time("repair");
+}
+
+#[test]
+fn d40_owner_removal_is_not_a_renewal() {
+    d40_foreign_time("remove");
+}
+
+#[test]
+fn d40_recreation_is_not_a_renewal() {
+    d40_foreign_time("recreate");
+}
+
+#[test]
+fn d40_relist_is_not_a_renewal() {
+    d40_foreign_time("relist");
+}
+
+#[test]
+fn d40_replay_of_a_previous_foreign_time_is_not_a_renewal() {
+    d40_foreign_time("replay");
 }

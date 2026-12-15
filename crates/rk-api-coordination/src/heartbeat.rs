@@ -3,7 +3,8 @@
 //! [`RenewProgress`] decides whether a node Lease's `spec.renewTime` is
 //! evidence that the Node's kubelet is still renewing. NodeLifecycle, the
 //! server's `--no-controllers` health monitor and the scheduler's renewal
-//! gate all use it, so a write one of them credits is credited by all.
+//! gate use the same time comparisons. The gate also checks ownership
+//! and excludes timestamps previously seen under a foreign owner.
 //!
 //! - An invalid time (the zero `0001-01-01`, the Unix epoch or earlier) is
 //!   never a heartbeat ([`is_valid_heartbeat`]).

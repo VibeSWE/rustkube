@@ -735,49 +735,56 @@ struct Phase3Outcome {
 
 /// Outcome of the live Lease read guarding an `Unknown` decision.
 enum LeaseCheck {
-    /// Live Lease is ahead of (or deleted vs) the informer cache: trip the
+    /// Live Lease is ahead of the informer cache: trip the
     /// controller-wide consistency gate until the Lease informer catches up.
     Lagging,
-    /// Informer cache already moved ahead of the in-flight GET response:
+    /// The observation changed during the pass or the GET is stale:
     /// defer this node without tripping the controller-wide gate.
     StaleGet,
     /// No newer renewal (or no Lease at all): the node is unresponsive.
     Confirmed,
 }
 
-/// `true` when the informer's `cached` Lease carries a renewal newer than
-/// the pre-GET heartbeat `pre_renew` or than the `live` GET response, or a
-/// `resourceVersion` strictly ahead of the live response: the live read is
-/// stale and must not confirm an unresponsive node.
-fn cached_lease_moved_on(pre_renew: Option<MicroTime>, live: &Lease, cached: &Lease) -> bool {
-    let cached_renew = cached.spec.renew_time;
-    let newer = |base: Option<MicroTime>| cached_renew.is_some_and(|c| base.is_none_or(|b| b < c));
-    newer(pre_renew)
-        || newer(live.spec.renew_time)
-        || is_stale_rv(
-            &live.metadata.resource_version,
-            &cached.metadata.resource_version,
-        )
+/// D39: retain the raw observation, including invalid times and candidates.
+/// A missing Lease differs from one with an absent `renewTime`. The progress
+/// high-water mark can outlive (or lag) both, especially after clock rollback.
+fn lease_sample(l: &Lease) -> (&str, &str, Option<MicroTime>) {
+    (
+        &l.metadata.uid,
+        &l.metadata.resource_version,
+        l.spec.renew_time,
+    )
 }
 
-/// The decision on the FINAL cache read after the live GET: only a cached
-/// Lease identical to the live response (same `resourceVersion`, no newer
-/// renewal) confirms; none at all, one behind (informer lagging) or one
-/// ahead / renewed meanwhile defers.
+/// A change after observation needs another health pass, even if the
+/// post-GET cache and live response already agree on the new version.
+/// A live 404 confirms expiry against an unchanged cache without installing
+/// an unreachable revision fence (upstream node_lifecycle_controller.go:987).
 fn final_lease_check(
-    pre_renew: Option<MicroTime>,
-    live: &Lease,
+    before: Option<&Lease>,
+    live: Option<&Lease>,
     cached: Option<&Lease>,
 ) -> LeaseCheck {
-    match cached {
-        Some(c)
-            if c.metadata.resource_version == live.metadata.resource_version
-                && !cached_lease_moved_on(pre_renew, live, c) =>
-        {
-            LeaseCheck::Confirmed
+    if let Some(live) = live {
+        let Some(cached) = cached else {
+            return LeaseCheck::Lagging;
+        };
+        let live_rv = &live.metadata.resource_version;
+        let cached_rv = &cached.metadata.resource_version;
+        if is_stale_rv(live_rv, cached_rv) {
+            return LeaseCheck::StaleGet;
         }
-        _ => LeaseCheck::Lagging,
+        if live_rv != cached_rv {
+            return LeaseCheck::Lagging;
+        }
+        if lease_sample(live) != lease_sample(cached) {
+            return LeaseCheck::StaleGet;
+        }
     }
+    if before.map(lease_sample) != cached.map(lease_sample) {
+        return LeaseCheck::StaleGet;
+    }
+    LeaseCheck::Confirmed
 }
 
 impl<C, S> NodeLifecycleController<C, S>
@@ -930,7 +937,7 @@ where
     }
 
     /// Refreshes the probe time; returns `(time since probe, grace)`.
-    fn observe(&self, node: &Node) -> (Duration, Duration) {
+    fn observe(&self, node: &Node, renew: Option<MicroTime>) -> (Duration, Duration) {
         let now = self.ctx.clock.now_monotonic();
         let ready = node_condition(node, "Ready");
         let heartbeat = ready.map(|c| c.last_heartbeat_time).unwrap_or_default();
@@ -940,10 +947,6 @@ where
         } else {
             self.cfg.startup_grace_period
         };
-        let renew = self
-            .leases
-            .get(NODE_LEASE_NAMESPACE, &node.metadata.name)
-            .and_then(|l| l.spec.renew_time);
         let mut health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = health
             .entry(node.metadata.name.clone())
@@ -1011,20 +1014,15 @@ where
 
     /// Upstream v1.37 circuit breaker (`node_lifecycle_controller.go:963-990`):
     /// a quorum read of `kube-node-lease/<node>` before an expired cached
-    /// heartbeat is trusted. Whenever the live Lease's `resourceVersion`
-    /// disagrees with the Lease informer cache (or the cache lags behind a
-    /// live deletion), this trips the controller-wide consistency gate
-    /// ([`Self::trip_lease_gate`]) so ALL health decisions suspend until the
-    /// Lease informer catches up. If the informer moved ahead while the GET
-    /// was in flight, the stale GET is ignored for this pass.
-    async fn live_lease_check(&self, node: &str) -> Result<LeaseCheck, ControllerError> {
-        let pre_renew = self
-            .health
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(node)
-            .and_then(|e| e.renew.high());
-        let live: Kube<Lease> = match self
+    /// heartbeat is trusted. If the cache trails a live Lease, suspend
+    /// health decisions until the informer catches up. An in-flight change
+    /// or stale response defers this Node alone.
+    async fn live_lease_check(
+        &self,
+        node: &str,
+        before: Option<&Lease>,
+    ) -> Result<LeaseCheck, ControllerError> {
+        let live: Option<Kube<Lease>> = match self
             .ctx
             .client
             .get_typed(
@@ -1036,40 +1034,31 @@ where
             .await
             .map_err(client_err)
         {
-            Ok(l) => l,
-            Err(e) if is_not_found(&e) => {
-                // Upstream `node_lifecycle_controller.go:987`: a 404 live
-                // Lease GET confirms no newer server renewal exists and is
-                // accepted immediately without tripping the consistency gate
-                // (so delete + same-name recreate never wedges the gate).
-                return Ok(LeaseCheck::Confirmed);
-            }
+            Ok(l) => Some(l),
+            Err(e) if is_not_found(&e) => None,
             Err(e) => return Err(e),
         };
         let cached = self.leases.get(NODE_LEASE_NAMESPACE, node);
-        if cached
-            .as_ref()
-            .is_some_and(|c| cached_lease_moved_on(pre_renew, &live, c))
-        {
-            return Ok(LeaseCheck::StaleGet);
-        }
-        match final_lease_check(pre_renew, &live, cached.as_deref().map(|c| &c.0)) {
-            LeaseCheck::Confirmed => Ok(LeaseCheck::Confirmed),
-            LeaseCheck::StaleGet => Ok(LeaseCheck::StaleGet),
-            LeaseCheck::Lagging => {
-                if !live.metadata.resource_version.is_empty() {
-                    self.trip_lease_gate(LeaseGate::MinRv {
-                        min_rv: live.metadata.resource_version.clone(),
-                    });
-                }
-                Ok(LeaseCheck::Lagging)
+        let check = final_lease_check(
+            before,
+            live.as_ref().map(|l| &l.0),
+            cached.as_deref().map(|l| &l.0),
+        );
+        if let (LeaseCheck::Lagging, Some(l)) = (&check, live) {
+            if !l.metadata.resource_version.is_empty() {
+                self.trip_lease_gate(LeaseGate::MinRv {
+                    min_rv: l.0.metadata.resource_version,
+                });
             }
         }
+        Ok(check)
     }
 
     /// Grace-period pass for one node: may write `Unknown` conditions.
     async fn health_pass(&self, node: Arc<NodeObj>) -> Result<HealthOutcome, ControllerError> {
-        let (since, grace) = self.observe(&node);
+        let lease = self.leases.get(NODE_LEASE_NAMESPACE, &node.metadata.name);
+        let before = lease.as_deref().map(|l| &l.0);
+        let (since, grace) = self.observe(&node, before.and_then(|l| l.spec.renew_time));
         if since < grace {
             return Ok(HealthOutcome::Unchanged(
                 node,
@@ -1080,7 +1069,7 @@ where
         if !mark_conditions_unknown(&mut updated, self.ctx.now()) {
             return Ok(HealthOutcome::Unchanged(node, None));
         }
-        match self.live_lease_check(&node.metadata.name).await {
+        match self.live_lease_check(&node.metadata.name, before).await {
             Ok(LeaseCheck::Lagging) => return Ok(HealthOutcome::GateTripped(node)),
             Ok(LeaseCheck::StaleGet) | Err(_) => return Ok(HealthOutcome::ShortCircuit(node)),
             Ok(LeaseCheck::Confirmed) => {}
@@ -1990,23 +1979,57 @@ mod tests {
     /// `Unknown` decision; only an identical one confirms.
     #[test]
     fn final_cache_read_defers_on_an_ahead_resource_version() {
-        let pre = Some(MicroTime::from_unix(1_000, 0));
         let live = lease("10", 1_000);
-        assert!(!cached_lease_moved_on(pre, &live, &lease("10", 1_000)));
-        assert!(cached_lease_moved_on(pre, &live, &lease("11", 1_000)));
-        assert!(cached_lease_moved_on(pre, &live, &lease("10", 1_001)));
-        assert!(!cached_lease_moved_on(pre, &live, &lease("9", 1_000)));
-        assert!(cached_lease_moved_on(None, &live, &lease("10", 1_000)));
-        let confirmed =
-            |c: Option<&Lease>| matches!(final_lease_check(pre, &live, c), LeaseCheck::Confirmed);
-        assert!(confirmed(Some(&lease("10", 1_000))));
-        assert!(!confirmed(Some(&lease("11", 1_000))), "ahead RV must defer");
-        assert!(
-            !confirmed(Some(&lease("9", 1_000))),
-            "lagging RV must defer"
-        );
-        assert!(!confirmed(Some(&lease("10", 1_001))));
-        assert!(!confirmed(None));
+        let check = |c: Option<&Lease>| final_lease_check(Some(&live), Some(&live), c);
+        assert!(matches!(check(Some(&live)), LeaseCheck::Confirmed));
+        assert!(matches!(
+            check(Some(&lease("11", 1_000))),
+            LeaseCheck::StaleGet
+        ));
+        assert!(matches!(
+            check(Some(&lease("9", 1_000))),
+            LeaseCheck::Lagging
+        ));
+        assert!(matches!(
+            check(Some(&lease("10", 1_001))),
+            LeaseCheck::StaleGet
+        ));
+        assert!(matches!(check(None), LeaseCheck::Lagging));
+    }
+
+    #[test]
+    fn d39_get_rechecks_the_actual_observation_including_absence() {
+        let original = lease("10", 1_000);
+        let before = Some(&original);
+        for changed in [lease("11", 1_000), lease("11", 990), lease("10", 1_010)] {
+            let after = Some(&changed);
+            assert!(matches!(
+                final_lease_check(before, after, after),
+                LeaseCheck::StaleGet
+            ));
+            assert!(matches!(
+                final_lease_check(None, after, after),
+                LeaseCheck::StaleGet
+            ));
+            assert!(matches!(
+                final_lease_check(after, after, after),
+                LeaseCheck::Confirmed
+            ));
+        }
+        assert!(matches!(
+            final_lease_check(before, None, before),
+            LeaseCheck::Confirmed
+        ));
+        assert!(matches!(
+            final_lease_check(None, None, before),
+            LeaseCheck::StaleGet
+        ));
+        let mut empty = lease("10", 0);
+        empty.spec.renew_time = None;
+        assert!(matches!(
+            final_lease_check(None, Some(&empty), Some(&empty)),
+            LeaseCheck::StaleGet
+        ));
     }
 
     /// Astra R1 P1-2 (rk-controllers-workloads): a node that never posted

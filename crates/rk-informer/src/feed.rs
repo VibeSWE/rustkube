@@ -17,18 +17,17 @@ use crate::informer::InformerConfig;
 /// failures).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeedHealth {
-    /// No progress for `failing_for` (at least
-    /// [`InformerConfig::feed_warn_after`]), across `errors` consecutive
-    /// LIST / watch errors.
+    /// Failures spanning at least [`InformerConfig::feed_warn_after`].
+    /// Forced relists may have delivered updates during this episode.
     Failing {
-        /// Consecutive errors so far.
+        /// LIST and watch errors so far in the episode.
         errors: u64,
         /// Time since the episode's first error.
         failing_for: Duration,
     },
     /// Progress again after a reported [`Self::Failing`].
     Recovered {
-        /// Consecutive errors of the episode.
+        /// LIST and watch errors during the episode.
         errors: u64,
         /// Time from the episode's first error to its recovery.
         failing_for: Duration,

@@ -3188,9 +3188,8 @@ pub(crate) fn renewal_gate(config: &ServerConfig) -> Option<RenewalGateOptions> 
     })
 }
 
-/// F-326 r13 (D38): one warning when the renewal gate's node Lease feed
-/// made no progress for a while (the Nodes it holds stay held), and one
-/// line on its recovery.
+/// D38/D41: one warning per prolonged failure episode and one recovery.
+/// Forced LISTs may still deliver renewals while the watch keeps failing.
 fn log_lease_feed_health(health: rk_informer::FeedHealth) {
     match health {
         rk_informer::FeedHealth::Failing {
@@ -3200,8 +3199,8 @@ fn log_lease_feed_health(health: rk_informer::FeedHealth) {
             "scheduler",
             "node-lease-feed-failing",
             format!(
-                "no node Lease list/watch progress for {}s ({errors} consecutive errors); \
-                 Nodes awaiting a Lease renewal stay held",
+                "node Lease observation degraded for {}s ({errors} errors). \
+                 Scheduling on Nodes awaiting renewal may be delayed",
                 failing_for.as_secs()
             ),
         ),

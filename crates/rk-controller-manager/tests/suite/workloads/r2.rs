@@ -1309,3 +1309,115 @@ async fn r2_node_lifecycle_excluded_nodes_do_not_count_in_zones() {
     assert!(tainted, "counted peer: NoExecute taint");
     stop(h).await;
 }
+
+/// D39: an unchanged raw sample must eventually confirm expiry, even when
+/// it could never advance the heartbeat high-water mark. Keep another Node
+/// healthy so the all-zones disruption guard cannot mask the taints.
+async fn d39_expire_static_lease(seed_epoch: bool) {
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    let clock = manual_clock();
+    for name in ["n1", "n2"] {
+        let mut n = node(name, &[(ZONE, "z1")]);
+        n.status.conditions = vec![node_cond("Ready", "True", wall(&clock))];
+        server.create_now(n);
+    }
+    if seed_epoch {
+        server.create_now(lease("n1", 0));
+    }
+    let h = start_lifecycle(&server, &clock, |_| {}).await;
+    let mut peer = Peer {
+        server: &server,
+        clock: &clock,
+        node: "n2",
+        pressure: false,
+    };
+    // Observe a complete pass (n2 pressure taint) before creating n1's
+    // single sample. No further writes to n1 or its Lease.
+    peer.heartbeat().await;
+    if !seed_epoch {
+        server.create_now(lease("n1", 1_000));
+    }
+    peer.advance(80).await;
+    peer.heartbeat().await;
+    let status = cond_of(&server, "n1", "Ready").map(|(s, _)| s);
+    assert_eq!(
+        status.as_deref(),
+        Some("Unknown"),
+        "D39: unchanged Lease kept n1 Ready, seed_epoch={seed_epoch}"
+    );
+    eventually(&server, "", "both unreachable taints", || {
+        node_has(&server, "n1", TAINT_UNREACHABLE, NO_SCHEDULE)
+            && node_has(&server, "n1", TAINT_UNREACHABLE, NO_EXECUTE)
+    })
+    .await;
+    assert!(cond_of(&server, "n2", "Ready").is_some_and(|(s, _)| s == "True"));
+    stop(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d39_one_lease_sample_after_absence_expires() {
+    d39_expire_static_lease(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d39_epoch_lease_at_startup_expires() {
+    d39_expire_static_lease(true).await;
+}
+
+/// After a clock correction, the informer and live GET may agree on a
+/// newer sample below the old high. It must defer expiry for this pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d39_advancing_correction_during_live_get_defers_unknown() {
+    let server = FakeServer::new();
+    make_ns(&server, NODE_LEASE_NAMESPACE).await;
+    let clock = manual_clock();
+    for name in ["n1", "n2"] {
+        let mut n = node(name, &[(ZONE, "z1")]);
+        n.status.conditions = vec![node_cond("Ready", "True", wall(&clock))];
+        server.create_now(n);
+    }
+    server.create_now(lease("n1", 5_000));
+    let h = start_lifecycle(&server, &clock, |_| {}).await;
+    let mut peer = Peer {
+        server: &server,
+        clock: &clock,
+        node: "n2",
+        pressure: false,
+    };
+    peer.heartbeat().await;
+    let set = |t| {
+        server.mutate_lease(NODE_LEASE_NAMESPACE, "n1", |l| {
+            l.spec.renew_time = Some(MicroTime::from_unix(t, 0));
+        });
+    };
+    set(1_000);
+    peer.advance(30).await;
+    peer.heartbeat().await;
+    // Park before reading, unlike r4's parked stale response.
+    let healthy = || {
+        cond_of(&server, "n1", "Ready").is_some_and(|(s, _)| s == "True")
+            && !node_has(&server, "n1", TAINT_UNREACHABLE, NO_SCHEDULE)
+            && !node_has(&server, "n1", TAINT_UNREACHABLE, NO_EXECUTE)
+    };
+    let release = server.pause_get("coordination.k8s.io", "leases", "n1");
+    clock.advance(Duration::from_secs(10));
+    eventually(&server, "", "D39 expiry GET parked", || {
+        server.hung_gets.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+    set(1_010);
+    consistently("renewal delivered during GET", SHORT, healthy).await;
+    release.notify_one();
+    peer.heartbeat().await;
+    consistently(
+        "D39: corrected renewal lost during expiry GET",
+        SHORT,
+        healthy,
+    )
+    .await;
+    peer.advance(20).await;
+    peer.heartbeat().await;
+    assert!(healthy(), "D39: corrected renewal must refresh grace");
+    stop(h).await;
+}
