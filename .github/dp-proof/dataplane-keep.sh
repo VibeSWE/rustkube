@@ -76,8 +76,10 @@ declare -A TAG=([r9_restart_udp_slice_down]="[RC16FC-07-R8-2]" [r9_endpoint_remo
   [r12_r11_1_pna_dr_first_udp]="[RC16FC-07-R11-1]" [r12_r11_1_pna_dr_first_tcp]="[RC16FC-07-R11-1]" [r12_r11_1_pna_rep_first_udp]="[RC16FC-07-R11-1]"
   [r12_r11_1_pna_rep_first_tcp]="[RC16FC-07-R11-1]" [r12_r9_1_extip_agent_live_kept]="[RC16FC-07-R9-1]" [r12_r9_1_lb_agent_live_kept]="[RC16FC-07-R9-1]"
   [r12_r9_1_extip_server_live_kept]="[RC16FC-07-R9-1]" [r12_r9_1_lb_server_live_kept]="[RC16FC-07-R9-1]"
-  [udp_reject_vip_nodeport_collision]="[RC16FC07-R12-REJVIP]" [udp_overlap_externalip_kept_same_backend]="[RC16FC-07-R9-1]"
-  [r13_extip_backend_removed_destroy]="[RC16FC-07-R9-1]")
+  [udp_reject_vip_nodeport_collision]="[RC16FC07-R12-REJVIP]" [udp_overlap_externalip_falls_through]="[FC07-USER-SVCPROT]"
+  [r13_extip_backend_removed_destroy]="[RC16FC-07-R9-1]" [r13b_1_itp_local_no_local_endpoint]="[RC16FC-07-R13-1]"
+  [r13b_2_itp_local_fallback_no_external_shield]="[RC16FC-07-R13-1]" [r13b_3_etp_local_fallback_shields_only_its_vip]="[RC16FC-07-R13-1]"
+  [r13b_nodeport_flow_not_shielded_by_extip]="[RC16FC-07-R13-1]")
 GUARDS=" r9_restart_no_udp_slice_down r9_service_only_change_live r9_service_emptied_down udp_reject_vip_nodeport_collision udp_disable_reenable_reconciles live_anchor_death_removes agent_fake_runtime_proxy_removes server_stop_runtime_removes rollback_rc16_proxy_off rollback_rc16_proxy_on_after_reboot "
 case_line() { # id PASS|FAIL text; with CASE_INFO set (the superseded r7/r8 semantics) the line is INFO, never counted
   local t="${TAG[$1]:-[parity]}"; [ "${GUARDS/ $1 /}" != "$GUARDS" ] && t="[parity] guard"
@@ -461,13 +463,15 @@ ct_case() {
   read -r fy ly lb lt < <(stat_of 40022 dr-x); d=$(dcount 40022)
   why="flow 40022 -> $DRIP:5353, dr-x deleted while the agent was down (EndpointSlice serving/terminating: ${term:-?}): after ready last 10 s dr-x=$ly other=$lb, no-answer $lt; conntrack DESTROY for it: $d"
   if [ "$term" = "true/true" ] && [ "$d" -eq 0 ] && [ "$ly" -ge 5 ] && [ "$lb" -eq 0 ]; then case_line udp_draining_flow_kept PASS "$why"; else case_line udp_draining_flow_kept FAIL "$why"; fi
+  # r13b (coordinator 2026-12-15): named udp_overlap_externalip_falls_through again (audit2's name) but KEPT is the expectation,
+  # tagged [FC07-USER-SVCPROT] (user Service-IP protection decision), not a kind-parity row: kind deletes it by design.
   # r13 (coordinator ruling on the r12 pair, R9-1 + user decision): an ExternalIP on a port equal to a NodePort whose
   # endpoints changed keeps its live flow on the same backend (no DESTROY); the r6 "falls through" expectation is superseded.
   read -r fy ly lb lt < <(stat_of 40023 ov-x); d=$(dcount 40023)
   why="flow 40023 -> 10.77.0.207:$NP (ExternalIP of rkdp-ovx, port = the NodePort number, backend ov-x unchanged): conntrack DESTROY for it: $d; after ready last 10 s ov-x=$ly other=$lb, no-answer $lt"
-  if [ "$p4" != ov-x ]; then case_line udp_overlap_externalip_kept_same_backend FAIL "setup: one-shot probe to the ExternalIP before the downtime answered '${p4:-nothing}' (want ov-x; $why)"
-  elif [ "$d" -eq 0 ] && [ "$ly" -ge 5 ] && [ "$lb" -eq 0 ]; then case_line udp_overlap_externalip_kept_same_backend PASS "$why"
-  else case_line udp_overlap_externalip_kept_same_backend FAIL "$why (want kept: no DESTROY, same backend)"; fi
+  if [ "$p4" != ov-x ]; then case_line udp_overlap_externalip_falls_through FAIL "setup: one-shot probe to the ExternalIP before the downtime answered '${p4:-nothing}' (want ov-x; $why)"
+  elif [ "$d" -eq 0 ] && [ "$ly" -ge 5 ] && [ "$lb" -eq 0 ]; then case_line udp_overlap_externalip_falls_through PASS "$why"
+  else case_line udp_overlap_externalip_falls_through FAIL "$why (want kept: no DESTROY, same backend)"; fi
 }
 ct_case || true
 k delete pod -n rkdp dr-x --grace-period=0 --force >/dev/null 2>&1 || true
@@ -1058,6 +1062,141 @@ EOF
 }
 log "[4r13] r13: ExternalIP backend removed under a live UDP flow (R9-1 boundary: DESTROY)"
 r13_extip_backend_removed || true
+# r13b (coordinator 2026-12-15, audit2 R13-1): the protected UDP backends of a Service IP come from that address's own
+# dispatch (ClusterIP: internal endpoints; ExternalIP / LB VIP: external endpoints, + cluster endpoints under
+# externalTrafficPolicy Local), as upstream. Live host flows (fixed source ports) on the joined agent rkB; every change
+# happens while the agent is down, then the agent adopts its kept table and reconciles. A Service-IP flow whose backend
+# is not in that address's dispatch falls through to the same-port NodePort (whose endpoints moved) and is deleted.
+r13b_pod() { # name app node [drain] -> Pod YAML (drain: Terminating keeps serving for 300 s)
+  local g="" l=""; [ -n "${4:-}" ] && { g=" terminationGracePeriodSeconds: 400,"; l=', lifecycle: {preStop: {exec: {command: ["sleep", "300"]}}}'; }
+  printf -- '---\napiVersion: v1\nkind: Pod\nmetadata: {name: %s, namespace: rkdp, labels: {app: %s}}\nspec: {nodeName: %s,%s containers: [{name: c, image: %s, command: ["udpsvd", "0", "5353", "echo", "%s"]%s}]}\n' \
+    "$1" "$2" "$3" "$g" "$BUSY" "$1" "$l"; }
+r13b_np() { # prefix nodeport -> NodePort Service rkdp-<prefix>-n (UDP 5353, selector rkdp-<prefix>-a) + pods <prefix>-a/-a2 on the server node
+  printf -- '---\napiVersion: v1\nkind: Service\nmetadata: {name: rkdp-%s-n, namespace: rkdp}\nspec: {type: NodePort, selector: {app: rkdp-%s-a}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353, nodePort: %s}]}\n' "$1" "$1" "$2"
+  r13b_pod "$1-a" "rkdp-$1-a" "$CP"; r13b_pod "$1-a2" "rkdp-$1-a2" "$CP"; }
+r13b_vip() { # prefix port itp etp extip|- -> LoadBalancer Service rkdp-<prefix>-v (foreign class, no node ports) on UDP <port>
+  local x=""; [ "$5" != - ] && x=", externalIPs: [$5]"
+  printf -- '---\napiVersion: v1\nkind: Service\nmetadata: {name: rkdp-%s-v, namespace: rkdp}\nspec: {type: LoadBalancer, loadBalancerClass: rkdp.example/none, allocateLoadBalancerNodePorts: false, internalTrafficPolicy: %s, externalTrafficPolicy: %s%s, selector: {app: rkdp-%s-v}, ports: [{name: u, protocol: UDP, port: %s, targetPort: 5353}]}\n' \
+    "$1" "$3" "$4" "$x" "$1" "$2"; }
+r13b_ing() { k patch svc "rkdp-$1-v" -n rkdp --subresource=status --type=merge -p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$2\"}]}}}" >/dev/null 2>&1 || true; }
+r13b_epset() { eps "$1" | tr ' ' '\n' | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ $//'; }
+r13b_cond() { k get endpointslices -n rkdp -l "kubernetes.io/service-name=$1" -o 'jsonpath={range .items[*].endpoints[*]}{.targetRef.name}={.conditions.serving}/{.conditions.terminating} {end}' 2>/dev/null; }
+r13b_mode() { # sport -> the reply seen most often so far in that live flow's log (none = no reply)
+  on rkB "cat /var/tmp/rkdp-f$1.log 2>/dev/null" | awk '$2 != "T" {n[$2]++} END {m = 0; b = "none"; for (k in n) if (n[k] > m) {m = n[k]; b = k}; print b}'; }
+r13b_judge() { # ctlog sport kept|moved|dropped pod from to -> "ok|bad <sport> <want>:<pod> d=<destroys> last10=<pod>/<other>/<none>"
+  local d x o t ok=bad; d=$(destroys "$1" "$2" "$5" "$6"); read -r x o t < <(answers "$2" "$4" $(($6 - 10)) "$6")
+  case $3 in
+    kept) [ "$d" -eq 0 ] && [ "$x" -ge 5 ] && [ "$o" -eq 0 ] && ok=ok ;;
+    moved) [ "$d" -ge 1 ] && [ "$x" -ge 5 ] && [ "$o" -eq 0 ] && ok=ok ;;
+    dropped) [ "$d" -ge 1 ] && [ "$x" -eq 0 ] && [ "$o" -eq 0 ] && ok=ok ;;
+  esac
+  echo "$ok $2 $3:$4 d=$d last10=$x/$o/$t"; }
+r13b_cycle() { # np-prefix wait-cond-cmd... : agent down, move the NodePort's backend a -> a2, run the caller's change, wait, agent up
+  local pf=$1; shift
+  helper stop agent >>"$O/dp.log"; R13B_TDOWN=$(date +%s)
+  k label pod -n rkdp "$pf-a" "app=rkdp-$pf-retired" --overwrite >/dev/null; k label pod -n rkdp "$pf-a2" "app=rkdp-$pf-a" --overwrite >/dev/null
+  "$@"
+  R13B_DOWNSTATE=""; for _ in $(seq 1 30); do [ "$(eps "rkdp-$pf-n")" = "$pf-a2" ] && r13b_ready_cond && break; sleep 1; done
+  R13B_DOWNSTATE="np eps '$(eps "rkdp-$pf-n")', vip eps '$(r13b_cond "rkdp-$pf-v")'"; sleep 2
+  helper start agent >>"$O/dp.log"; agent_ready || log "r13b: agent not Ready after its start"
+  sleep 20; R13B_TEND=$(date +%s); }
+r13b_verdict() { # case-id why judge-lines... -> PASS when every judge line is ok
+  local id=$1 why=$2 all=ok l; shift 2
+  for l in "$@"; do [ "${l%% *}" = ok ] || all=bad; done
+  if [ "$all" = ok ]; then case_line "$id" PASS "$why; flows: $*"; else case_line "$id" FAIL "$why; flows: $* (want every flow ok)"; fi; }
+r13b_clean() { k delete svc -n rkdp "rkdp-$1-n" "rkdp-$1-v" --wait=false >/dev/null 2>&1 || true
+  k delete pod -n rkdp "${@:2}" --grace-period=0 --force >/dev/null 2>&1 || true; }
+
+r13b_1() { # ITP Cluster -> Local with no local endpoint: the ClusterIP routes nothing, ExternalIP + LB VIP still route to remote V
+  local pf=r13b1 np=31564 ex=10.77.0.246 lb=10.77.0.247 cip c=40380 x=40381 l=40382 j=()
+  { r13b_np $pf $np; r13b_vip $pf $np Cluster Cluster $ex; r13b_pod $pf-v rkdp-$pf-v "$CP"; } | ka; r13b_ing $pf $lb
+  for _ in $(seq 1 60); do [ "$(eps rkdp-$pf-n)" = $pf-a ] && [ "$(eps rkdp-$pf-v)" = $pf-v ] && [ -n "$(podip $pf-a2)" ] && break; sleep 2; done; sleep 5
+  cip=$(k get svc rkdp-$pf-v -n rkdp -o 'jsonpath={.spec.clusterIP}')
+  ctlog_start $pf "-p udp"; flow_start $c "$cip" $np; flow_start $x $ex $np; flow_start $l $lb $np; sleep 6
+  local m; m="$(r13b_mode $c)/$(r13b_mode $x)/$(r13b_mode $l)"
+  if [ "$m" != "$pf-v/$pf-v/$pf-v" ]; then ctlog_stop $pf; flow_stop $c; flow_stop $x; flow_stop $l
+    case_line r13b_1_itp_local_no_local_endpoint FAIL "setup: ClusterIP $cip:$np / ExternalIP $ex:$np / LB $lb:$np answered $m (want $pf-v x3, internal+external policy Cluster)"; r13b_clean $pf $pf-a $pf-a2 $pf-v; return; fi
+  r13b_ready_cond() { k get svc rkdp-$pf-v -n rkdp -o 'jsonpath={.spec.internalTrafficPolicy}' | grep -qx Local; }
+  r13b_cycle $pf k patch svc rkdp-$pf-v -n rkdp --type=merge -p '{"spec":{"internalTrafficPolicy":"Local"}}'
+  ctlog_stop $pf; flow_stop $c; flow_stop $x; flow_stop $l
+  j+=("$(r13b_judge $pf $c dropped $pf-v "$R13B_TDOWN" "$R13B_TEND")" "$(r13b_judge $pf $x kept $pf-v "$R13B_TDOWN" "$R13B_TEND")" "$(r13b_judge $pf $l kept $pf-v "$R13B_TDOWN" "$R13B_TEND")")
+  r13b_verdict r13b_1_itp_local_no_local_endpoint "agent down: rkdp-$pf-v internalTrafficPolicy Cluster -> Local (its only endpoint $pf-v is on the server node), rkdp-$pf-n NodePort $np backend $pf-a -> $pf-a2 ($R13B_DOWNSTATE); flow $c ClusterIP $cip:$np must be DESTROYed and get no reply (upstream: the ClusterIP routes nothing, the NodePort lacks $pf-v), flows $x ExternalIP $ex:$np and $l LB $lb:$np kept on $pf-v" "${j[@]}"
+  r13b_clean $pf $pf-a $pf-a2 $pf-v; }
+
+r13b_2() { # ITP Local + ETP Cluster: local T (Ready -> Terminating, the internal Local fallback) + remote Ready B
+  local pf=r13b2 np=31565 ex=10.77.0.248 lb=10.77.0.249 cip s m j=() cs=(40390 40391) xs=(40392 40393 40394 40395 40396 40397 40398 40399) ls=(40400 40401 40402 40403 40404 40405 40406 40407)
+  { r13b_np $pf $np; r13b_vip $pf $np Local Cluster $ex; r13b_pod $pf-t rkdp-$pf-v "$WK" drain; r13b_pod $pf-b rkdp-$pf-v "$CP"; } | ka; r13b_ing $pf $lb
+  for _ in $(seq 1 60); do [ "$(eps rkdp-$pf-n)" = $pf-a ] && [ "$(r13b_epset rkdp-$pf-v)" = "$pf-b $pf-t" ] && [ -n "$(podip $pf-a2)" ] && break; sleep 2; done; sleep 5
+  cip=$(k get svc rkdp-$pf-v -n rkdp -o 'jsonpath={.spec.clusterIP}')
+  ctlog_start $pf "-p udp"; for s in "${cs[@]}"; do flow_start "$s" "$cip" $np; done
+  for s in "${xs[@]}"; do flow_start "$s" $ex $np; done; for s in "${ls[@]}"; do flow_start "$s" $lb $np; done; sleep 6
+  local -A ini=(); local nt=0 nb=0 cbad=""
+  for s in "${cs[@]}" "${xs[@]}" "${ls[@]}"; do ini[$s]=$(r13b_mode "$s"); done
+  for s in "${cs[@]}"; do [ "${ini[$s]}" = $pf-t ] || cbad="$cbad $s=${ini[$s]}"; done
+  for s in "${xs[@]}" "${ls[@]}"; do case ${ini[$s]} in "$pf"-t) nt=$((nt + 1)) ;; "$pf"-b) nb=$((nb + 1)) ;; *) cbad="$cbad $s=${ini[$s]}" ;; esac; done
+  if [ -n "$cbad" ] || [ $nt -eq 0 ] || [ $nb -eq 0 ]; then
+    for s in "${cs[@]}" "${xs[@]}" "${ls[@]}"; do flow_stop "$s"; done; ctlog_stop $pf
+    if [ -n "$cbad" ]; then case_line r13b_2_itp_local_fallback_no_external_shield FAIL "setup: replies before the change:$cbad (want ClusterIP flows on the local $pf-t, external flows on $pf-t or $pf-b)"
+    else case_line r13b_2_itp_local_fallback_no_external_shield_info INFO "NOT_COVERED: the 16 external flows landed $nt on $pf-t / $nb on $pf-b (need both)"; fi
+    r13b_clean $pf $pf-a $pf-a2 $pf-t $pf-b; return; fi
+  r13b_ready_cond() { r13b_cond rkdp-$pf-v | grep -q "$pf-t=true/true"; }
+  r13b_cycle $pf k delete pod -n rkdp $pf-t --wait=false
+  for s in "${cs[@]}" "${xs[@]}" "${ls[@]}"; do flow_stop "$s"; done; ctlog_stop $pf
+  for s in "${cs[@]}"; do j+=("$(r13b_judge $pf "$s" kept $pf-t "$R13B_TDOWN" "$R13B_TEND")"); done
+  for s in "${xs[@]}" "${ls[@]}"; do if [ "${ini[$s]}" = $pf-t ]; then m=moved; else m=kept; fi; j+=("$(r13b_judge $pf "$s" $m $pf-b "$R13B_TDOWN" "$R13B_TEND")"); done
+  r13b_verdict r13b_2_itp_local_fallback_no_external_shield "rkdp-$pf-v internalTrafficPolicy Local, externalTrafficPolicy Cluster; agent down: local $pf-t deleted (Terminating, still serving: the ClusterIP's Local fallback), remote $pf-b Ready, rkdp-$pf-n NodePort $np $pf-a -> $pf-a2 ($R13B_DOWNSTATE); ClusterIP $cip flows stay on $pf-t; ExternalIP $ex / LB $lb flows on $pf-t ($nt) are DESTROYed and move to $pf-b (upstream), those on $pf-b ($nb) kept" "${j[@]}"
+  r13b_clean $pf $pf-a $pf-a2 $pf-t $pf-b; }
+
+r13b_3() { # LB, ETP Local: local D (Ready -> Terminating, the external Local fallback) + remote Ready B; host traffic to the VIP
+  # is short-circuited to the cluster endpoints
+  local pf=r13b3 np=31566 lb=10.77.0.250 cip s m j=() ls=(40410 40411 40412 40413 40414 40415 40416 40417) cs=(40420 40421 40422 40423 40424 40425 40426 40427)
+  { r13b_np $pf $np; r13b_vip $pf $np Cluster Local -; r13b_pod $pf-d rkdp-$pf-v "$WK" drain; r13b_pod $pf-b rkdp-$pf-v "$CP"; } | ka; r13b_ing $pf $lb
+  for _ in $(seq 1 60); do [ "$(eps rkdp-$pf-n)" = $pf-a ] && [ "$(r13b_epset rkdp-$pf-v)" = "$pf-b $pf-d" ] && [ -n "$(podip $pf-a2)" ] && break; sleep 2; done; sleep 5
+  cip=$(k get svc rkdp-$pf-v -n rkdp -o 'jsonpath={.spec.clusterIP}')
+  ctlog_start $pf "-p udp"; for s in "${ls[@]}"; do flow_start "$s" $lb $np; done; for s in "${cs[@]}"; do flow_start "$s" "$cip" $np; done; sleep 6
+  local -A ini=(); local ld=0 lbb=0 cd=0 cb=0 bad=""
+  for s in "${ls[@]}" "${cs[@]}"; do ini[$s]=$(r13b_mode "$s"); done
+  for s in "${ls[@]}"; do case ${ini[$s]} in "$pf"-d) ld=$((ld + 1)) ;; "$pf"-b) lbb=$((lbb + 1)) ;; *) bad="$bad $s=${ini[$s]}" ;; esac; done
+  for s in "${cs[@]}"; do case ${ini[$s]} in "$pf"-d) cd=$((cd + 1)) ;; "$pf"-b) cb=$((cb + 1)) ;; *) bad="$bad $s=${ini[$s]}" ;; esac; done
+  if [ -n "$bad" ] || [ $cd -eq 0 ] || [ $cb -eq 0 ]; then
+    for s in "${ls[@]}" "${cs[@]}"; do flow_stop "$s"; done; ctlog_stop $pf
+    if [ -n "$bad" ]; then case_line r13b_3_etp_local_fallback_shields_only_its_vip FAIL "setup: replies before the change:$bad (want $pf-d or $pf-b)"
+    else case_line r13b_3_etp_local_fallback_shields_only_its_vip_info INFO "NOT_COVERED: the 8 ClusterIP flows landed $cd on $pf-d / $cb on $pf-b (need both)"; fi
+    r13b_clean $pf $pf-a $pf-a2 $pf-d $pf-b; return; fi
+  r13b_ready_cond() { r13b_cond rkdp-$pf-v | grep -q "$pf-d=true/true"; }
+  r13b_cycle $pf k delete pod -n rkdp $pf-d --wait=false
+  for s in "${ls[@]}" "${cs[@]}"; do flow_stop "$s"; done; ctlog_stop $pf
+  for s in "${ls[@]}"; do j+=("$(r13b_judge $pf "$s" kept "${ini[$s]}" "$R13B_TDOWN" "$R13B_TEND")"); done
+  for s in "${cs[@]}"; do if [ "${ini[$s]}" = $pf-d ]; then m=moved; else m=kept; fi; j+=("$(r13b_judge $pf "$s" $m $pf-b "$R13B_TDOWN" "$R13B_TEND")"); done
+  local lcov="LB flows on $pf-d $ld / on $pf-b $lbb"; [ $ld -eq 0 ] || [ $lbb -eq 0 ] && lcov="$lcov (partial: one LB backend class not exercised)"
+  r13b_verdict r13b_3_etp_local_fallback_shields_only_its_vip "LoadBalancer rkdp-$pf-v externalTrafficPolicy Local; agent down: local $pf-d deleted (Terminating, still serving: the VIP's external Local fallback), remote $pf-b Ready, rkdp-$pf-n NodePort $np $pf-a -> $pf-a2 ($R13B_DOWNSTATE); every LB $lb flow kept on its backend ($lcov); ClusterIP $cip flows on $pf-d ($cd) are DESTROYed and move to $pf-b (upstream), those on $pf-b ($cb) kept" "${j[@]}"
+  r13b_clean $pf $pf-a $pf-a2 $pf-d $pf-b; }
+
+r13b_np_side() { # the NodePort's backend moves while an ExternalIP on the same port still selects the old pod: the NodePort flow
+  # is not shielded by the other frontend's backend (DESTROY, moves), the ExternalIP flow is kept
+  local pf=r13b4 np=31567 ex=10.77.0.251 n=40430 x=40431 j=() m
+  { r13b_np $pf $np; printf -- '---\napiVersion: v1\nkind: Service\nmetadata: {name: rkdp-%s-v, namespace: rkdp}\nspec: {selector: {app: rkdp-%s-a}, externalIPs: [%s], ports: [{name: u, protocol: UDP, port: %s, targetPort: 5353}]}\n' $pf $pf $ex $np; } | ka
+  for _ in $(seq 1 60); do [ "$(eps rkdp-$pf-n)" = $pf-a ] && [ "$(eps rkdp-$pf-v)" = $pf-a ] && [ -n "$(podip $pf-a2)" ] && break; sleep 2; done; sleep 5
+  ctlog_start $pf "-p udp"; flow_start $n "$WKIP" $np; flow_start $x $ex $np; sleep 6
+  m="$(r13b_mode $n)/$(r13b_mode $x)"
+  if [ "$m" != "$pf-a/$pf-a" ]; then flow_stop $n; flow_stop $x; ctlog_stop $pf
+    case_line r13b_nodeport_flow_not_shielded_by_extip FAIL "setup: NodePort $WKIP:$np / ExternalIP $ex:$np answered $m (want $pf-a x2)"; r13b_clean $pf $pf-a $pf-a2; return; fi
+  # the ExternalIP Service keeps selecting the OLD pod: pin it to the original label before the cycle relabels the pods
+  k label pod -n rkdp $pf-a rkdp-r13b4-x=1 --overwrite >/dev/null
+  k patch svc rkdp-$pf-v -n rkdp --type=merge -p '{"spec":{"selector":{"app":null,"rkdp-r13b4-x":"1"}}}' >/dev/null
+  for _ in $(seq 1 30); do [ "$(eps rkdp-$pf-v)" = $pf-a ] && break; sleep 1; done
+  r13b_ready_cond() { [ "$(eps rkdp-$pf-v)" = $pf-a ]; }
+  r13b_cycle $pf true
+  flow_stop $n; flow_stop $x; ctlog_stop $pf
+  j+=("$(r13b_judge $pf $n moved $pf-a2 "$R13B_TDOWN" "$R13B_TEND")" "$(r13b_judge $pf $x kept $pf-a "$R13B_TDOWN" "$R13B_TEND")")
+  r13b_verdict r13b_nodeport_flow_not_shielded_by_extip "agent down: rkdp-$pf-n NodePort $np backend $pf-a -> $pf-a2 while ExternalIP $ex:$np (rkdp-$pf-v) still routes to $pf-a ($R13B_DOWNSTATE); NodePort flow $n ($WKIP:$np) must be DESTROYed and move to $pf-a2, ExternalIP flow $x kept on $pf-a" "${j[@]}"
+  r13b_clean $pf $pf-a $pf-a2; }
+log "[4r13b] r13b: per-address protected UDP backends (ITP Local / ETP Local / NodePort side) through agent restart adoption (RC16FC-07-R13-1)"
+r13b_1 || true
+r13b_2 || true
+r13b_3 || true
+r13b_np_side || true
+echo "CASE r13b_policy_ipv6_info INFO NOT_COVERED [RC16FC-07-R13-1]: the r13b policy legs run IPv4 only (single-stack venue); IPv6 is owed by the worker unit tests (udp_r13.rs, both families)" | tee -a "$O/cases.txt"
 echo "CASE r12_r9_1_r11_1_ipv6_gap INFO COVERAGE GAP (not a pass): NOT RUN, IPv4 single-stack venue; the IPv6 R9-1 / R11-1 legs are owed by worker unit/netns tests" | tee -a "$O/cases.txt"
 echo "CASE r12_r9_1_three_voter_ha_worker_info INFO NOT_COVERED: one-server venue; the joined worker leg is rkB of a one-voter cluster, no three-voter HA" | tee -a "$O/cases.txt"
 echo "CASE r12_r11_1_local_itp_info INFO NOT_COVERED: R11-1 is probed with internalTrafficPolicy Cluster only (client on rkB, backend on the server node)" | tee -a "$O/cases.txt"
