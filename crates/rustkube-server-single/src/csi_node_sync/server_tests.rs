@@ -3353,3 +3353,103 @@ async fn r9_backoff_label_restore_conflicts_are_throttled_per_driver() {
 
     handle.shutdown().await.unwrap();
 }
+
+/// F-321-A2-2-R9-2 under a stalled `Node` watch (no event delivered; the
+/// verifier cannot stall it outside the binary): `a` and `b` claim
+/// `example.com/a` and `example.com/b` (both `one`), an admin changes both
+/// to `two`, and the loop's next periodic pass restores. While `a`'s
+/// restore patch is in flight the admin removes `example.com/b` (`a`'s
+/// patch then conflicts). Exactly that pass (its next sleep held through
+/// the reads, the loop stopped before it is released) restores `a=one`
+/// and never recreates `b`. Once the watch recovers, a new drift of `a` is
+/// repaired on its watch event (no sleep released), `b` still absent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r9_2_b_label_contention_under_a_stalled_watch() {
+    const OTHER: &str = "csi-stalled-label-node";
+    const A: &str = "a.csi.example.com";
+    const B: &str = "b.csi.example.com";
+    const KA: &str = "example.com/a";
+    const KB: &str = "example.com/b";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, _) = Box::pin(start_server_with(dir.path(), true)).await;
+    let r = &remote;
+    let (faults, registry, sync) = Box::pin(other_node_sync(&handle, r, OTHER)).await;
+    let sync = sync.with_timing(CALL, EVIDENCE_RESYNC, BUDGET);
+    registry.mark_initial_scan_complete();
+    for d in [
+        registered(A, "a-1", None, &[(KA, "one")]),
+        registered(B, "b-1", None, &[(KB, "one")]),
+    ] {
+        Box::pin(register(&sync, &registry, &d))
+            .await
+            .expect("register");
+    }
+    faults.watch_stall.store(true, Ordering::SeqCst);
+    let (looping, mut clock) = run_clocked(&sync);
+    let held = Box::pin(observe(async {
+        let idle = clock.idle(EVIDENCE_RESYNC).await;
+        admin_patch_node_named(
+            r,
+            OTHER,
+            serde_json::json!({"metadata": {"labels": {KA: "two", KB: "two"}}}),
+        )
+        .await;
+        faults.node_barrier.store(true, Ordering::SeqCst);
+        assert!(idle.release.send(()).is_ok(), "the loop still sleeps");
+        tokio::time::timeout(Duration::from_secs(5), faults.barrier_arrived.notified())
+            .await
+            .expect("the periodic pass's restore patch is held");
+        admin_patch_node_named(
+            r,
+            OTHER,
+            serde_json::json!({"metadata": {"labels": {KB: null}}}),
+        )
+        .await;
+        assert!(!release_held(&faults).await, "the restore conflicts");
+        let next = clock.nap().await;
+        assert_eq!(next.dur, EVIDENCE_RESYNC, "a clean pass");
+        let n = node_named(r, OTHER).await.unwrap();
+        assert_eq!(
+            label(&n, KB),
+            None,
+            "[F-321-A2-2-R9-2] the removed label is never recreated"
+        );
+        assert_eq!(label(&n, KA).as_deref(), Some("one"), "a restored");
+
+        // The watch recovers: repairs follow its events again.
+        let opens = faults.watch_opens.load(Ordering::SeqCst);
+        faults.watch_stall.store(false, Ordering::SeqCst);
+        while faults.watch_opens.load(Ordering::SeqCst) == opens {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        admin_patch_node_named(
+            r,
+            OTHER,
+            serde_json::json!({"metadata": {"labels": {KA: "three"}}}),
+        )
+        .await;
+        // No sleep is released from here on: only watch events start
+        // passes; each one's next sleep is held.
+        let mut held = vec![next];
+        let n = loop {
+            let n = node_named(r, OTHER).await.unwrap();
+            if label(&n, KA).as_deref() == Some("one") {
+                break n;
+            }
+            let woken = clock.nap().await;
+            assert_eq!(woken.dur, EVIDENCE_RESYNC, "a clean, event-driven pass");
+            held.push(woken);
+        };
+        assert_eq!(
+            label(&n, KB),
+            None,
+            "[F-321-A2-2-R9-2] the removed label is never recreated"
+        );
+        held
+    }))
+    .await;
+    stop_clocked(looping, held).await;
+
+    handle.shutdown().await.unwrap();
+}
