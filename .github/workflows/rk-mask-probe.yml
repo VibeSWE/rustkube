@@ -14,6 +14,7 @@ jobs:
       - run: |
           set +e -x
           u=rky.service
+          sudo mkdir -p /run/systemd/system.control
           printf '[Unit]\nDescription=probe\n[Service]\nKillMode=process\nExecStart=/bin/sh -c "setsid sleep 7777 & exec sleep infinity"\nExecStop=/bin/sh -c "echo stopped > /run/rky-execstop"\n' | sudo tee /etc/systemd/system/$u
           sudo systemctl daemon-reload
           echo "== G1: control mask + reload while running"
