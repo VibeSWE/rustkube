@@ -46,12 +46,13 @@
 //! * Unassigned pods with a `deletionTimestamp` leave the queue and release
 //!   any assumption immediately.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+use rk_api_coordination::heartbeat::RenewProgress;
 use rk_api_core::core_v1::Pod;
 use rk_api_meta::{Preconditions, Status};
 use rk_client_api::{
@@ -59,14 +60,15 @@ use rk_client_api::{
     PatchOptions, RequestContext, ResourceObject, RkClient, Subresource, USER_AGENT_KUBE_SCHEDULER,
 };
 use rk_informer::{
-    EventSubscription, InformerConfig, InformerError, InformerEvent, Lister, OverflowPolicy,
-    SharedIndexInformer, SharedInformerFactory, ShutdownSignal, SubscriptionConfig,
+    DEFAULT_FEED_WARN_AFTER, EventSubscription, FactoryHandle, FeedHealthHook, InformerConfig,
+    InformerError, InformerEvent, Lister, OverflowPolicy, SharedIndexInformer,
+    SharedInformerFactory, ShutdownSignal, SubscriptionConfig,
 };
 use rk_scheduler_core::{
     ClusterSnapshot, DraPodAllocationPlan, DraPodPreFilter, ExtVerdict, FailReason,
-    GenericScheduler, NodeExtension, NodeId, NodeInput, Plugin, PluginSet, PodInfo, PodInput,
-    PreemptionOutcome, PreemptionPolicy, ScheduleOutcome, ScheduleResult, ScheduleScratch,
-    SchedulerConfig, VictimPod, select_preemption_candidate_with,
+    GenericScheduler, NodeExtension, NodeHold, NodeId, NodeInput, Plugin, PluginSet, PodInfo,
+    PodInput, PreemptionOutcome, PreemptionPolicy, ScheduleOutcome, ScheduleResult,
+    ScheduleScratch, SchedulerConfig, VictimPod, select_preemption_candidate_with,
 };
 use rk_volume_binding::{AssumeOwner, BindPlan, NodeView, PodVolumes};
 use tokio::sync::{mpsc, watch};
@@ -81,9 +83,9 @@ use crate::dra::{
 };
 use crate::objects::{
     CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, DeviceClassObject,
-    DeviceTaintRuleObject, NamespaceObject, NodeObject, PdbObject, PodObject, PriorityClassObject,
-    PvObject, PvcObject, ReplicaSetObject, ReplicationControllerObject, ResourceClaimObject,
-    ResourceSliceObject, ServiceObject, StatefulSetObject, StorageClassObject,
+    DeviceTaintRuleObject, LeaseObject, NamespaceObject, NodeObject, PdbObject, PodObject,
+    PriorityClassObject, PvObject, PvcObject, ReplicaSetObject, ReplicationControllerObject,
+    ResourceClaimObject, ResourceSliceObject, ServiceObject, StatefulSetObject, StorageClassObject,
     VolumeAttachmentObject,
 };
 use crate::queue::{BackoffPolicy, Clock, ClusterEvent, SchedulingQueue, TokioClock};
@@ -126,6 +128,180 @@ impl Default for PreemptionOptions {
     }
 }
 
+/// A Node held from scheduling until its gate opens
+/// ([`SchedulerOptions::held_node`]).
+///
+/// `rustkube-server-single` closes it on its own Node while the embedded
+/// kubelet's outcome is not yet definitive (pod CIDR claim, default CNI
+/// setup, registration), and opens it only once that kubelet registered:
+/// a Node whose kubelet is withheld is no candidate of this scheduler for
+/// the whole boot (its Pods still count for every cluster-wide plugin),
+/// whatever its stored `Ready` condition or taints say and whether or not
+/// marking it through the API succeeded. The gate is local
+/// to this scheduler: it never writes the API, and worker scheduling,
+/// admin cordons and taints are unchanged.
+#[derive(Debug)]
+pub struct NodeGate {
+    node: String,
+    open: watch::Sender<bool>,
+}
+
+impl NodeGate {
+    /// A closed gate on Node `node`.
+    #[must_use]
+    pub fn closed(node: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            node: node.into(),
+            open: watch::Sender::new(false),
+        })
+    }
+
+    /// The gated Node's name.
+    #[must_use]
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    /// Opens the gate (for good): the scheduler admits the Node as last
+    /// seen.
+    pub fn open(&self) {
+        self.open.send_replace(true);
+    }
+
+    /// `true` once [`Self::open`] ran.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        *self.open.borrow()
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.open.subscribe()
+    }
+}
+
+/// The namespace of the node Leases ([`SchedulerOptions::renewal_gate`]).
+const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
+
+/// F-326 r11-r13 (D29-D37): the scheduler-local renewal gate
+/// ([`SchedulerOptions::renewal_gate`]).
+///
+/// Each scheduler run (a standalone boot, every HA term) builds its own
+/// gate from its OWN initial LISTs: every Node of its initial Node LIST
+/// (keyed by `metadata.uid`) is held from its first cycle on, and the
+/// `renewTime` of the same-name node Lease (`kube-node-lease`) in its own
+/// Lease LIST is the Node's baseline, whatever the Lease's UID or owner.
+/// The node Leases sync on their own (D38): the first cycle never waits for
+/// them, so a Node no renewal gate holds (the local Node, once its
+/// [`NodeGate`] opens) schedules at once, while every listed Node stays
+/// held, unverified, until the Lease LIST lands. The Lease LIST's
+/// `resourceVersion` seals a per-name revision filter: an event the LIST
+/// already covers (a buffered initial `Added`, a superseded value) is
+/// dropped before anything else, also for names absent from it (D33).
+///
+/// A held Node is released only when this scheduler observes heartbeat
+/// PROGRESS of its Lease, by the one rule NodeLifecycle and the server's
+/// fallback monitor also apply ([`RenewProgress`], D37): a valid
+/// `renewTime` of a Lease owned by that Node's UID (or by no Node) strictly
+/// beyond every value seen so far. Without a baseline (no Lease in the
+/// LIST) or after a backward jump, a value is only a candidate, and the
+/// next advancing sample releases. An epoch or cleared time, an older or
+/// restored value, a re-created Lease with a seen time, any sample of a
+/// Lease owned by another Node (the baseline is kept) and a
+/// resourceVersion-only edit never qualify (D34). Times are never compared
+/// with the clock: an imported or future timestamp releases nothing. A Node
+/// status heartbeat releases nothing, and nothing outside this scheduler
+/// does.
+///
+/// A held Node stays in the scheduling snapshot (its labels and Pods count
+/// for every cluster-wide plugin: inter-Pod affinity, topology spread) but
+/// is no candidate: an unconditional Filter rejection no toleration
+/// bypasses, unresolvable by preemption (D35). Its release wakes the Pods
+/// that rejection parked, even when the Node object is unchanged. A Node
+/// first seen after the LISTs (a new UID) is never held; a deleted UID
+/// leaves the gate. The Node of [`SchedulerOptions::held_node`] is not held
+/// here: its [`NodeGate`] opens only once the in-process kubelet
+/// registered. Once released, a Node is scheduled as usual (taints,
+/// cordon, Ready).
+///
+/// A Lease watch that fails [`LEASE_WATCH_FAILURES_BEFORE_RELIST`] times in
+/// a row without progress falls back to the informer's own relist, with a
+/// bounded backoff, until a watch makes progress (D38); the revision filter
+/// and the baselines carry over, so a relisted newer value is an ordinary
+/// sample. A prolonged Lease feed failure, and the recovery after it, are
+/// reported once each ([`Self::on_lease_feed_health`]).
+#[derive(Clone, Debug, Default)]
+pub struct RenewalGateOptions {
+    /// The identity this scheduler watches node Leases as (`None`: its own
+    /// request context).
+    pub lease_identity: Option<rk_client_api::Identity>,
+    /// Receives the node Lease feed's health changes (`None`: unreported).
+    pub on_lease_feed_health: Option<FeedHealthHook>,
+}
+
+/// Consecutive node Lease watch failures without progress after which the
+/// renewal gate's informer relists ([`RenewalGateOptions`]).
+pub const LEASE_WATCH_FAILURES_BEFORE_RELIST: u32 = 3;
+
+/// One Node the renewal gate holds.
+#[derive(Debug)]
+struct RenewalHeld {
+    name: String,
+    /// Its latest ACCEPTED object, re-admitted on release.
+    last: Option<Arc<NodeObject>>,
+}
+
+/// The renewal gate of one scheduler run ([`RenewalGateOptions`]).
+#[derive(Debug, Default)]
+struct RenewalGate {
+    /// Held Nodes by `metadata.uid`.
+    held: BTreeMap<String, RenewalHeld>,
+    /// The held UID of each held Node name.
+    uid_of: BTreeMap<String, String>,
+    /// D37: per Lease name, its heartbeat progress since the LIST.
+    progress: BTreeMap<String, RenewProgress>,
+    /// D33: node Lease revisions, sealed at the Lease LIST.
+    revs: RvTracker,
+    /// D38: the Lease LIST landed ([`SchedulerCore::seed_renewal_leases`]);
+    /// until then every Lease event is dropped (the LIST covers it).
+    seeded: bool,
+}
+
+/// `true` when `lease` is the node Lease of the Node with UID `node_uid`:
+/// owned by that UID, or by no Node at all.
+fn lease_of_node(lease: &LeaseObject, node_uid: &str) -> bool {
+    let mut node_owners = lease
+        .0
+        .metadata
+        .owner_references
+        .iter()
+        .filter(|o| o.kind == "Node")
+        .peekable();
+    node_owners.peek().is_none() || node_owners.any(|o| o.uid == node_uid)
+}
+
+impl RenewalGate {
+    /// Stops holding UID `uid`; its last accepted object, if any.
+    fn release(&mut self, uid: &str) -> Option<Arc<NodeObject>> {
+        let held = self.held.remove(uid)?;
+        if self.uid_of.get(&held.name).is_some_and(|u| u == uid) {
+            self.uid_of.remove(&held.name);
+        }
+        held.last
+    }
+
+    /// The UID this (revision-admitted) Lease version shows heartbeat
+    /// progress of ([`RenewProgress`]), if any.
+    fn renewed(&mut self, lease: &LeaseObject) -> Option<String> {
+        let name = &lease.0.metadata.name;
+        let uid = self.uid_of.get(name)?;
+        let eligible = lease_of_node(lease, uid);
+        let progress = self.progress.entry(name.clone()).or_default();
+        progress
+            .observe(lease.0.spec.renew_time, eligible)
+            .then(|| uid.clone())
+    }
+}
+
 /// Scheduler configuration.
 #[derive(Clone, Debug)]
 pub struct SchedulerOptions {
@@ -161,6 +337,17 @@ pub struct SchedulerOptions {
     /// can never receive a binding after a `--node-name` rename). `None` (the
     /// default) leaves multi-node scheduling completely unchanged.
     pub allowed_node: Option<String>,
+    /// F-326 D16/D17/D36: a Node held from the first cycle on until its
+    /// [`NodeGate`] opens: in the snapshot for every cluster-wide plugin
+    /// but no candidate ([`NodeHold::LocalKubeletPending`]); it is then
+    /// re-admitted as last seen, waking the Pods it rejected. `None` (the
+    /// default) gates nothing.
+    pub held_node: Option<Arc<NodeGate>>,
+    /// F-326 r11: every Node existing at this scheduler's initial LIST is
+    /// held out of scheduling until this scheduler observes a renewal of
+    /// its node Lease ([`RenewalGateOptions`]). `None` (the default) holds
+    /// nothing and watches no Lease.
+    pub renewal_gate: Option<RenewalGateOptions>,
     /// Track 09 `VolumeBinding` + `NodeVolumeLimits` plugins (PVC-aware
     /// Filter / Score / Reserve / PreBind, `WaitForFirstConsumer`). Requires
     /// the API server to serve `persistentvolumeclaims`, `persistentvolumes`
@@ -209,6 +396,8 @@ impl Default for SchedulerOptions {
             status_patch_attempts: 3,
             default_spread: true,
             allowed_node: None,
+            held_node: None,
+            renewal_gate: None,
             volume_binding: None,
             decline_volume_claims: false,
             shadow: None,
@@ -944,6 +1133,19 @@ pub struct SchedulerCore<K: Clock> {
     defaults: DefaultSpreadSources,
     default_spread: bool,
     allowed_node: Option<String>,
+    /// [`SchedulerOptions::held_node`]; the gated Node's latest ACCEPTED
+    /// object (past the resourceVersion filter) while this core still
+    /// holds it; and whether this core opened the gate
+    /// ([`Self::on_gate_opened`]). F-326 D20: the core's own view, not the
+    /// [`NodeGate`]'s, decides the hold, so opening and Node events are
+    /// one serialized sequence: every event accepted before the opening
+    /// step updates `held_last`, and the opening releases exactly that.
+    held_node: Option<Arc<NodeGate>>,
+    held_last: Option<Arc<NodeObject>>,
+    gate_open: bool,
+    /// F-326 r11: the renewal gate, once begun
+    /// ([`Self::begin_renewal_gate`]).
+    renewal: Option<RenewalGate>,
     invalid_objects: u64,
     last_invalid: Option<(String, String)>,
     /// `(attempt, uid)` of binds the Pod watch confirmed whose
@@ -1045,6 +1247,10 @@ impl<K: Clock> SchedulerCore<K> {
             defaults: DefaultSpreadSources::default(),
             default_spread: options.default_spread,
             allowed_node: options.allowed_node.clone(),
+            held_node: options.held_node.clone(),
+            held_last: None,
+            gate_open: false,
+            renewal: None,
             invalid_objects: 0,
             last_invalid: None,
             confirmed_binds: Vec::new(),
@@ -2228,6 +2434,17 @@ impl<K: Clock> SchedulerCore<K> {
                     return false;
                 }
                 self.nodes.remove(&m.name);
+                if self
+                    .held_last
+                    .as_ref()
+                    .is_some_and(|h| h.0.metadata.name == m.name)
+                {
+                    self.held_last = None;
+                }
+                if let Some(g) = self.renewal.as_mut() {
+                    // A deleted UID leaves the renewal gate.
+                    let _gone = g.release(&m.uid);
+                }
                 if let Some(sh) = self.shadow.as_mut() {
                     sh.remove_node(&m.name);
                 }
@@ -2252,55 +2469,249 @@ impl<K: Clock> SchedulerCore<K> {
                 if let Some(sh) = self.shadow.as_mut() {
                     sh.upsert_node(obj);
                 }
-                if self
-                    .allowed_node
-                    .as_deref()
-                    .is_some_and(|allowed| allowed != m.name)
-                {
-                    // Not the single allowed binding candidate: never admit it
-                    // (and evict it if it was somehow admitted before).
-                    let had = self.nodes.remove(&m.name).is_some();
-                    if self.snapshot.remove_node(&m.name) || had {
-                        self.queue.on_event(ClusterEvent::NODE_DELETE);
-                    }
-                    return true;
-                }
-                let input = node_to_input(&obj.0);
-                if self.nodes.get(&m.name) == Some(&input) {
-                    // Status heartbeat (conditions, images, ...) that leaves
-                    // every scheduling input unchanged: the snapshot (and the
-                    // volume plugin's labels) already hold exactly this node
-                    // -- `self.nodes` only keeps successfully upserted
-                    // inputs -- and `node_update_event` would be empty, so
-                    // re-compiling it would change nothing.
-                    return true;
-                }
-                if self.snapshot.upsert_node(&input).is_err() {
-                    // Invalid (negative) allocatable: never schedule onto it.
-                    self.invalid_objects += 1;
-                    self.nodes.remove(&m.name);
-                    self.snapshot.remove_node(&m.name);
-                    return true;
-                }
-                if let Some(v) = self.volumes.as_mut() {
-                    let labels = obj.0.metadata.labels.clone().unwrap_or_default();
-                    v.set_node_labels(&m.name, Some(labels));
-                }
-                // Replace in place: no key `String` for a known node.
-                let event = match self.nodes.get_mut(&m.name) {
-                    None => {
-                        self.nodes.insert(input.name.clone(), input);
-                        ClusterEvent::NODE_ADD
-                    }
-                    Some(slot) => {
-                        let old = std::mem::replace(slot, input);
-                        node_update_event(&old, Some(&*slot))
-                    }
-                };
-                self.queue.on_event(event);
-                true
+                self.upsert_accepted(obj)
             }
         }
+    }
+
+    /// Admits an ACCEPTED Node version (past the resourceVersion filter)
+    /// unless a gate holds it: not the allowed Node, the gated local Node,
+    /// or a Node the renewal gate holds.
+    fn upsert_accepted(&mut self, obj: &Arc<NodeObject>) -> bool {
+        let m = &obj.0.metadata;
+        if self
+            .allowed_node
+            .as_deref()
+            .is_some_and(|allowed| allowed != m.name)
+        {
+            // Not the single allowed binding candidate: never admit it
+            // (and evict it if it was somehow admitted before).
+            self.evict_node(&m.name);
+            return true;
+        }
+        if self.local_held(&m.name) {
+            // D36: the latest accepted object is kept for the opening step
+            // ([`Self::on_gate_opened`]) and admitted now as held.
+            self.held_last = Some(Arc::clone(obj));
+        }
+        // D35/D36: a held Node is admitted too, as no candidate
+        // ([`Self::admit_node`]).
+        self.renewal_note(obj);
+        self.admit_node(obj)
+    }
+
+    /// `true` while this core still holds Node `name` as its gated local
+    /// Node ([`SchedulerOptions::held_node`], [`Self::on_gate_opened`]).
+    fn local_held(&self, name: &str) -> bool {
+        !self.gate_open && self.held_node.as_ref().is_some_and(|g| g.node() == name)
+    }
+
+    /// Removes Node `name` from the scheduling snapshot (a candidate no
+    /// longer), waking the queue when it was there.
+    fn evict_node(&mut self, name: &str) {
+        let had = self.nodes.remove(name).is_some();
+        if self.snapshot.remove_node(name) || had {
+            self.queue.on_event(ClusterEvent::NODE_DELETE);
+        }
+    }
+
+    /// Keeps this accepted version as the latest object of a held UID. A
+    /// version of the same name under a new UID ends the old UID's hold (a
+    /// re-created Node is never held).
+    fn renewal_note(&mut self, obj: &Arc<NodeObject>) {
+        let m = &obj.0.metadata;
+        let Some(g) = self.renewal.as_mut() else {
+            return;
+        };
+        if let Some(old) = g.uid_of.get(&m.name).filter(|u| **u != m.uid).cloned() {
+            let _replaced = g.release(&old);
+        }
+        if let Some(h) = g.held.get_mut(&m.uid) {
+            h.last = Some(Arc::clone(obj));
+        }
+    }
+
+    /// F-326 r11/r12: begins this run's renewal gate in one step
+    /// ([`Self::hold_listed_nodes`], then [`Self::seed_renewal_leases`]).
+    pub fn begin_renewal_gate(
+        &mut self,
+        nodes: &[Arc<NodeObject>],
+        leases: &[Arc<LeaseObject>],
+        lease_list_rv: &str,
+    ) {
+        self.hold_listed_nodes(nodes);
+        self.seed_renewal_leases(leases, lease_list_rv);
+    }
+
+    /// F-326 r11-r13: begins this run's renewal gate
+    /// ([`RenewalGateOptions`]) from its initial Node LIST, before the first
+    /// cycle: every listed Node (but the [`SchedulerOptions::held_node`]
+    /// one) is held, unverified until [`Self::seed_renewal_leases`]. A Node
+    /// already admitted is re-admitted as held.
+    pub fn hold_listed_nodes(&mut self, nodes: &[Arc<NodeObject>]) {
+        let exempt = self.held_node.as_ref().map(|g| g.node().to_owned());
+        let mut gate = RenewalGate::default();
+        let mut admitted = Vec::new();
+        for n in nodes {
+            let m = &n.0.metadata;
+            if exempt.as_deref() == Some(m.name.as_str()) {
+                continue;
+            }
+            if self.nodes.contains_key(&m.name) {
+                admitted.push(Arc::clone(n));
+            }
+            gate.uid_of.insert(m.name.clone(), m.uid.clone());
+            gate.held.insert(
+                m.uid.clone(),
+                RenewalHeld {
+                    name: m.name.clone(),
+                    last: Some(Arc::clone(n)),
+                },
+            );
+        }
+        self.renewal = Some(gate);
+        for n in admitted {
+            let _held = self.admit_node(&n);
+        }
+    }
+
+    /// F-326 r12/r13 (D33, D38): seeds the renewal gate from its own Lease
+    /// LIST, once: each same-name Lease's `renewTime` in `leases` is its
+    /// baseline, and `lease_list_rv` (the `resourceVersion` of that same
+    /// Lease snapshot) seals the Lease revision filter. Lease events are
+    /// applied from then on. No-op without a gate or once seeded.
+    pub fn seed_renewal_leases(&mut self, leases: &[Arc<LeaseObject>], lease_list_rv: &str) {
+        let Some(gate) = self.renewal.as_mut().filter(|g| !g.seeded) else {
+            return;
+        };
+        for l in leases {
+            let m = &l.0.metadata;
+            if m.namespace != NODE_LEASE_NAMESPACE {
+                continue;
+            }
+            let _seeded = gate.revs.admit_upsert(&m.name, &m.uid, &m.resource_version);
+            gate.progress
+                .insert(m.name.clone(), RenewProgress::new(l.0.spec.renew_time));
+        }
+        gate.revs.seal(lease_list_rv);
+        gate.seeded = true;
+    }
+
+    /// F-326 r11-r13: applies a node Lease informer event to the renewal
+    /// gate, in the same serialized sequence as Node events. Before the
+    /// gate's Lease LIST is seeded every event is dropped (D38: that LIST,
+    /// taken later, covers it). An event the Lease LIST covers, or older
+    /// than one applied, is dropped first (D33);
+    /// a renewal of a held Node's Lease (D34) releases it, and its latest
+    /// accepted object is re-admitted as a candidate. `true` when a Node
+    /// was released.
+    pub fn on_lease_event(&mut self, event: &InformerEvent<LeaseObject>) -> bool {
+        let Some(g) = self.renewal.as_mut().filter(|g| g.seeded) else {
+            return false;
+        };
+        let lease = match event {
+            InformerEvent::Added(l)
+            | InformerEvent::Resync(l)
+            | InformerEvent::Modified { new: l, .. } => l,
+            InformerEvent::Deleted(l) => {
+                let m = &l.0.metadata;
+                let _gone = g.revs.admit_delete(&m.name, &m.uid, &m.resource_version);
+                return false;
+            }
+        };
+        let m = &lease.0.metadata;
+        if m.namespace != NODE_LEASE_NAMESPACE
+            || !g.revs.admit_upsert(&m.name, &m.uid, &m.resource_version)
+        {
+            return false;
+        }
+        let Some(uid) = g.renewed(lease) else {
+            return false;
+        };
+        match g.release(&uid) {
+            Some(obj) => self.upsert_accepted(&obj),
+            None => false,
+        }
+    }
+
+    /// `true` while the renewal gate holds Node `name`
+    /// ([`Self::begin_renewal_gate`]).
+    #[must_use]
+    pub fn is_renewal_held(&self, name: &str) -> bool {
+        self.renewal
+            .as_ref()
+            .is_some_and(|g| g.uid_of.contains_key(name))
+    }
+
+    /// F-326 D16/D17/D20: the opening step of
+    /// [`SchedulerOptions::held_node`], run in the same serialized sequence
+    /// as Node events: once the [`NodeGate`] is open, this core stops
+    /// holding the Node and re-admits its latest accepted object as a
+    /// candidate (a cordon or taint accepted while held is kept; a deletion
+    /// while held leaves nothing to admit). Later events are admitted as
+    /// usual. `false`: the
+    /// gate is still closed, already opened here, or nothing was accepted.
+    pub fn on_gate_opened(&mut self) -> bool {
+        if self.gate_open || !self.held_node.as_ref().is_some_and(|g| g.is_open()) {
+            return false;
+        }
+        self.gate_open = true;
+        match self.held_last.take() {
+            Some(obj) => self.admit_node(&obj),
+            None => false,
+        }
+    }
+
+    /// Admits (or updates) an accepted Node in the scheduling snapshot.
+    fn admit_node(&mut self, obj: &Arc<NodeObject>) -> bool {
+        let m = &obj.0.metadata;
+        let mut input = node_to_input(&obj.0);
+        // D35/D36: a Node either gate holds counts for every cluster-wide
+        // plugin but is no candidate, with the reason of its gate.
+        input.hold = if self.local_held(&m.name) {
+            NodeHold::LocalKubeletPending
+        } else if self
+            .renewal
+            .as_ref()
+            .is_some_and(|g| g.held.contains_key(&m.uid))
+        {
+            NodeHold::LeaseNotRenewed
+        } else {
+            NodeHold::None
+        };
+        if self.nodes.get(&m.name) == Some(&input) {
+            // Status heartbeat (conditions, images, ...) that leaves
+            // every scheduling input unchanged: the snapshot (and the
+            // volume plugin's labels) already hold exactly this node
+            // -- `self.nodes` only keeps successfully upserted
+            // inputs -- and `node_update_event` would be empty, so
+            // re-compiling it would change nothing.
+            return true;
+        }
+        if self.snapshot.upsert_node(&input).is_err() {
+            // Invalid (negative) allocatable: never schedule onto it.
+            self.invalid_objects += 1;
+            self.nodes.remove(&m.name);
+            self.snapshot.remove_node(&m.name);
+            return true;
+        }
+        if let Some(v) = self.volumes.as_mut() {
+            let labels = obj.0.metadata.labels.clone().unwrap_or_default();
+            v.set_node_labels(&m.name, Some(labels));
+        }
+        // Replace in place: no key `String` for a known node.
+        let event = match self.nodes.get_mut(&m.name) {
+            None => {
+                self.nodes.insert(input.name.clone(), input);
+                ClusterEvent::NODE_ADD
+            }
+            Some(slot) => {
+                let old = std::mem::replace(slot, input);
+                node_update_event(&old, Some(&*slot))
+            }
+        };
+        self.queue.on_event(event);
+        true
     }
 
     /// Applies a Namespace informer event; `false` when dropped as stale.
@@ -3234,7 +3645,9 @@ fn node_update_event(old: &NodeInput, new: Option<&NodeInput>) -> ClusterEvent {
     if old.labels != new.labels {
         e = e.union(ClusterEvent::NODE_LABEL);
     }
-    if old.taints != new.taints || old.unschedulable != new.unschedulable {
+    // F-326: a released (or newly held) Node wakes what its rejection
+    // parked, like a cordon change (the `NodeUnschedulable` plugin).
+    if old.taints != new.taints || old.unschedulable != new.unschedulable || old.hold != new.hold {
         e = e.union(ClusterEvent::NODE_TAINT);
     }
     if old.allocatable != new.allocatable {
@@ -4200,6 +4613,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         let ns_inf = factory.informer::<NamespaceObject>()?;
         let pod_inf = factory.informer::<PodObject>()?;
         let nodes = node_inf.subscribe(sub)?;
+        let lease = lease_feed(&client, &ctx, options.renewal_gate.as_ref(), sub)?;
         let namespaces = ns_inf.subscribe(sub)?;
         let pods = pod_inf.subscribe(sub)?;
         let (spread_inf, spread) = if options.default_spread {
@@ -4245,23 +4659,23 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             options.max_in_flight_binds.max(1),
             options.max_in_flight_reports,
         );
-        drop(options);
-        let handle = factory.start()?;
-        let synced = tokio::select! {
-            () = shutdown.cancelled() => None,
-            r = handle.wait_for_cache_sync() => Some(r),
+        // Subscribed before seeding: an opening after it always wakes the loop.
+        let gated = lease.is_some();
+        let (lease_factory, lease_sync, leases) = match lease {
+            Some((f, i, l)) => (Some(f), Some(i), Some(l)),
+            None => (None, None, None),
         };
-        match synced {
-            None => {
-                handle.shutdown_and_join().await;
-                return Ok(RunStats::default());
-            }
-            Some(Err(e)) => {
-                handle.shutdown_and_join().await;
-                return Err(e);
-            }
-            Some(Ok(())) => {}
-        }
+        let mut gates = Gates {
+            node: options.held_node.as_ref().map(|g| g.subscribe()),
+            lease_sync,
+            leases,
+        };
+        drop(options);
+        let Some((handle, lease_handle)) =
+            start_and_sync(&factory, lease_factory.as_ref(), &mut shutdown).await?
+        else {
+            return Ok(RunStats::default());
+        };
         // Seed the full listed state before the first cycle: every bound pod
         // is accounted before any pending pod is considered.
         if let Some(v) = &volume_inf {
@@ -4273,7 +4687,12 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         if let Some(d) = &dra_inf {
             d.seed(&mut core);
         }
-        seed_core(&mut core, &ns_inf, &node_inf, spread_inf.as_ref(), &io.pods);
+        seed_core(
+            &mut core,
+            (&ns_inf, &node_inf, gated),
+            spread_inf.as_ref(),
+            &io.pods,
+        );
 
         let mut subs = LiveSubs {
             nodes,
@@ -4290,13 +4709,130 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             &io,
             &clock,
             &mut subs,
+            &mut gates,
             &mut shutdown,
             limits,
         ))
         .await;
         handle.shutdown_and_join().await;
+        stop_handle(lease_handle).await;
         Ok(stats)
     }
+}
+
+/// Starts `factory` and, under its own handle, `lease_factory` (D38: the
+/// node Lease informer stays outside the cache sync the first cycle waits
+/// for), then waits for `factory`'s sync. `None`: `shutdown` fired first;
+/// both handles are joined on `None` and on an error.
+async fn start_and_sync<C: RkClient + Clone + Send + Sync + 'static>(
+    factory: &SharedInformerFactory<C>,
+    lease_factory: Option<&SharedInformerFactory<C>>,
+    shutdown: &mut ShutdownSignal,
+) -> Result<Option<(FactoryHandle, Option<FactoryHandle>)>, InformerError> {
+    let lease_handle = lease_factory
+        .map(SharedInformerFactory::start)
+        .transpose()?;
+    let handle = factory.start()?;
+    let synced = tokio::select! {
+        () = shutdown.cancelled() => None,
+        r = handle.wait_for_cache_sync() => Some(r),
+    };
+    match synced {
+        Some(Ok(())) => Ok(Some((handle, lease_handle))),
+        failed => {
+            handle.shutdown_and_join().await;
+            stop_handle(lease_handle).await;
+            failed.transpose().map(|_| None)
+        }
+    }
+}
+
+/// Shuts down and joins an optional informer handle.
+async fn stop_handle(handle: Option<FactoryHandle>) {
+    if let Some(h) = handle {
+        h.shutdown_and_join().await;
+    }
+}
+
+/// Resolves once the [`NodeGate`] opens (then `gate` is cleared: it never
+/// closes again); `None` at once when there is no gate (the branch stays
+/// disabled) or it can no longer open.
+async fn gate_opened(gate: &mut Option<watch::Receiver<bool>>) -> Option<()> {
+    let opened = {
+        let rx = gate.as_mut()?;
+        rx.wait_for(|open| *open).await.is_ok()
+    };
+    *gate = None;
+    opened.then_some(())
+}
+
+/// The scheduling gates [`event_loop`] watches: the [`NodeGate`]'s opening,
+/// the renewal gate's node Lease LIST (D38: awaited here, not before the
+/// first cycle) and its node Lease events.
+struct Gates {
+    node: Option<watch::Receiver<bool>>,
+    lease_sync: Option<SharedIndexInformer<LeaseObject>>,
+    leases: Option<EventSubscription<LeaseObject>>,
+}
+
+/// What [`Gates::changed`] saw.
+enum GateChange {
+    NodeOpened,
+    /// The node Lease snapshot and its `resourceVersion`.
+    LeaseSynced(Vec<Arc<LeaseObject>>, String),
+    Lease(InformerEvent<LeaseObject>),
+}
+
+impl Gates {
+    /// Resolves on the next gate change; `None` at once when neither gate
+    /// can change any more (the branch stays disabled).
+    async fn changed(&mut self) -> Option<GateChange> {
+        tokio::select! {
+            Some(()) = gate_opened(&mut self.node) => Some(GateChange::NodeOpened),
+            Some((l, rv)) = lease_synced(&mut self.lease_sync) => Some(GateChange::LeaseSynced(l, rv)),
+            Some(e) = recv_lease(&mut self.leases) => Some(GateChange::Lease(e)),
+            else => None,
+        }
+    }
+}
+
+/// Applies one [`GateChange`] ([`event_loop`]).
+fn on_gate_change(core: &mut SchedulerCore<TokioClock>, change: GateChange) {
+    match change {
+        GateChange::NodeOpened => {
+            core.on_gate_opened();
+        }
+        GateChange::LeaseSynced(leases, rv) => core.seed_renewal_leases(&leases, &rv),
+        GateChange::Lease(e) => {
+            core.on_lease_event(&e);
+        }
+    }
+}
+
+/// The node Lease snapshot once the renewal gate's Lease informer synced
+/// (then `sync` is cleared); `None` at once without one (the branch stays
+/// disabled) or when it stopped before syncing (the listed Nodes stay
+/// held).
+async fn lease_synced(
+    sync: &mut Option<SharedIndexInformer<LeaseObject>>,
+) -> Option<(Vec<Arc<LeaseObject>>, String)> {
+    let synced = sync.as_ref()?.wait_for_sync().await;
+    let inf = sync.take()?;
+    synced.ok()?;
+    let snap = inf.lister().snapshot();
+    Some((snap.list_all(), snap.last_resource_version().to_owned()))
+}
+
+/// The next node Lease event; `None` at once when the renewal gate watches
+/// none (the branch stays disabled) or its subscription ended.
+async fn recv_lease(
+    sub: &mut Option<EventSubscription<LeaseObject>>,
+) -> Option<InformerEvent<LeaseObject>> {
+    let ev = sub.as_mut()?.recv().await;
+    if ev.is_none() {
+        *sub = None;
+    }
+    ev
 }
 
 /// Live informer subscriptions multiplexed by [`event_loop`].
@@ -4313,6 +4849,18 @@ struct LiveSubs {
 /// Most claim recovery tasks (start-up fences included) running at once.
 const MAX_RECOVERY_TASKS: usize = 64;
 
+/// Applies one PDB / PriorityClass informer event ([`event_loop`]).
+fn on_preemption_event(core: &mut SchedulerCore<TokioClock>, e: &PreemptionEvent) {
+    match e {
+        PreemptionEvent::Pdb(ev) => {
+            core.on_pdb_event(ev);
+        }
+        PreemptionEvent::PriorityClass(ev) => {
+            core.on_priority_class_event(ev);
+        }
+    }
+}
+
 /// The run loop proper: multiplexes informer events, bounded bind / report
 /// task completions, the timer and scheduling cycles until `shutdown`, then
 /// settles the outstanding DRA attempts ([`settle_on_stop`]) and cancels and
@@ -4323,6 +4871,7 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
     io: &Io<C>,
     clock: &TokioClock,
     subs: &mut LiveSubs,
+    gates: &mut Gates,
     shutdown: &mut ShutdownSignal,
     limits: (usize, usize),
 ) -> RunStats {
@@ -4349,6 +4898,7 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
                 stats.informer_events += 1;
                 core.on_node_event(&e);
             }
+            Some(change) = gates.changed() => on_gate_change(core, change),
             Some(e) = subs.namespaces.recv() => {
                 stats.informer_events += 1;
                 core.on_namespace_event(&e);
@@ -4366,14 +4916,7 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
             }
             Some(e) = recv_preemption(&mut subs.preemption) => {
                 stats.informer_events += 1;
-                match e {
-                    PreemptionEvent::Pdb(ev) => {
-                        core.on_pdb_event(&ev);
-                    }
-                    PreemptionEvent::PriorityClass(ev) => {
-                        core.on_priority_class_event(&ev);
-                    }
-                }
+                on_preemption_event(core, &e);
             }
             Some(e) = recv_dra(&mut subs.dra) => {
                 stats.informer_events += 1;
@@ -4732,20 +5275,74 @@ fn report_watch_confirmed<C: RkClient + Clone + Send + Sync + 'static, K: Clock>
 /// then pods.
 fn seed_core<K: Clock>(
     core: &mut SchedulerCore<K>,
-    ns_inf: &SharedIndexInformer<NamespaceObject>,
-    node_inf: &SharedIndexInformer<NodeObject>,
+    (ns_inf, node_inf, gated): SeedFeeds<'_>,
     spread_inf: Option<&SpreadInformers>,
     pods: &Lister<PodObject>,
 ) {
     let ns_snap = ns_inf.lister().snapshot();
     core.seed_namespaces(&ns_snap.list_all(), ns_snap.last_resource_version());
     let node_snap = node_inf.lister().snapshot();
+    if gated {
+        // F-326 r11-r13: this run's renewal gate holds every Node of its
+        // initial LIST before the Nodes are seeded and before the first
+        // cycle; its Lease LIST seeds it later ([`Gates`], D38).
+        core.hold_listed_nodes(&node_snap.list_all());
+    }
     core.seed_nodes(&node_snap.list_all(), node_snap.last_resource_version());
     if let Some(i) = spread_inf {
         seed_spread(core, i);
     }
     let pod_snap = pods.snapshot();
     core.seed_pods(&pod_snap.list_all(), pod_snap.last_resource_version());
+}
+
+/// The informers [`seed_core`] seeds from: Namespaces and Nodes, and
+/// whether a renewal gate holds the listed Nodes.
+type SeedFeeds<'a> = (
+    &'a SharedIndexInformer<NamespaceObject>,
+    &'a SharedIndexInformer<NodeObject>,
+    bool,
+);
+
+/// A node Lease informer, its own factory and its live subscription
+/// ([`lease_feed`]).
+type LeaseFeed<C> = (
+    SharedInformerFactory<C>,
+    SharedIndexInformer<LeaseObject>,
+    EventSubscription<LeaseObject>,
+);
+
+/// F-326 r11-r13: the renewal gate's node Lease informer
+/// (`kube-node-lease` only, read as [`RenewalGateOptions::lease_identity`],
+/// else as `ctx`), in a factory of its own so the first cycle never waits
+/// for its sync (D38), relisting after
+/// [`LEASE_WATCH_FAILURES_BEFORE_RELIST`] watch failures, reporting to
+/// [`RenewalGateOptions::on_lease_feed_health`]; and its live subscription.
+/// `None` without a gate.
+fn lease_feed<C: RkClient + Clone + Send + Sync + 'static>(
+    client: &C,
+    ctx: &RequestContext,
+    gate: Option<&RenewalGateOptions>,
+    sub: SubscriptionConfig,
+) -> Result<Option<LeaseFeed<C>>, InformerError> {
+    let Some(g) = gate else {
+        return Ok(None);
+    };
+    let lease_ctx = g
+        .lease_identity
+        .clone()
+        .map_or_else(|| ctx.clone(), RequestContext::new);
+    let mut cfg = InformerConfig::new()
+        .with_request_context(lease_ctx)
+        .with_scope(NamespaceScope::namespaced(NODE_LEASE_NAMESPACE))
+        .with_relist_after_watch_failures(LEASE_WATCH_FAILURES_BEFORE_RELIST);
+    if let Some(hook) = &g.on_lease_feed_health {
+        cfg = cfg.with_feed_health(hook.clone(), DEFAULT_FEED_WARN_AFTER);
+    }
+    let factory = SharedInformerFactory::new(client.clone());
+    let inf = factory.informer_with::<LeaseObject>(cfg)?;
+    let live = inf.subscribe(sub)?;
+    Ok(Some((factory, inf, live)))
 }
 
 /// One scheduling cycle plus its follow-up task.

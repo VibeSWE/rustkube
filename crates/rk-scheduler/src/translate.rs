@@ -12,8 +12,8 @@ use rk_api_core::core_v1::{
 use rk_api_meta::{LabelSelector, Quantity};
 use rk_api_policy::PodDisruptionBudget;
 use rk_scheduler_core::{
-    ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PdbInput,
-    PodAffinityInput, PodAffinityTermInput, PodInput, PreemptionPolicy, RequirementInput,
+    ContainerInput, HostPortInput, LabelSelectorInput, NodeHold, NodeInput, NodeSelectorTermInput,
+    PdbInput, PodAffinityInput, PodAffinityTermInput, PodInput, PreemptionPolicy, RequirementInput,
     ResourceList, TaintInput, TolerationInput, TopologySpreadInput,
 };
 
@@ -351,6 +351,7 @@ pub fn node_to_input(node: &Node) -> NodeInput {
         labels: pairs(node.metadata.labels.as_ref()),
         taints: node.spec.taints.iter().map(taint).collect(),
         unschedulable: node.spec.unschedulable,
+        hold: NodeHold::None,
         allocatable: quantities(node.status.allocatable.as_ref()),
     }
 }

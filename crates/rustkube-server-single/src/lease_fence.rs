@@ -589,6 +589,155 @@ mod tests {
         );
     }
 
+    /// F-326 (c): a leadership transfer between the old leader's occupancy
+    /// snapshot and its pod-CIDR write. The old leader computed the lowest
+    /// free block for `a-new` from a snapshot taken under its term; the new
+    /// leader then hands that same block to `b-new`. The old leader's write
+    /// carries the storage fence on its Lease revision, so it aborts
+    /// (`409`) and no Node ever holds an overlapping block: the new leader
+    /// later gives `a-new` the next free one from its own snapshot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn a_leadership_transfer_between_snapshot_and_write_never_double_assigns() {
+        use rk_api_core::Node;
+        use rk_kubelet::api::{NodeObj, Typed};
+
+        use crate::node_ipam::{NodeCidrPolicy, SharedIpam};
+
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (raft, _) = RaftStore::open(
+            MemStore::new(geo).unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let pause: Arc<StdMutex<PauseSlot>> = Arc::new(StdMutex::new(None));
+        let store = PausingStore {
+            inner: raft,
+            pause: Arc::clone(&pause),
+            get_pause: Arc::default(),
+        };
+        let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
+        let ctx = RequestContext::new(Identity::kube_controller_manager());
+        let create = |name: &'static str| {
+            let client = client.clone();
+            let ctx = ctx.clone();
+            async move {
+                let mut n = Node::default();
+                n.metadata.name = name.to_owned();
+                client
+                    .create_typed(&ctx, &Typed(n), &CreateOptions::default())
+                    .await
+                    .unwrap();
+            }
+        };
+        let spec = |name: &'static str| {
+            let client = client.clone();
+            let ctx = ctx.clone();
+            async move {
+                let n: NodeObj = client
+                    .get_typed(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+                    .await
+                    .unwrap();
+                (n.0.spec.pod_cidr.clone(), n.0.spec.pod_cidrs.clone())
+            }
+        };
+        let policy = || NodeCidrPolicy::new("10.244.0.0/16".parse().unwrap(), 24).unwrap();
+        Box::pin(create("a-new")).await;
+
+        let elector = LeaseElector::new(
+            client.clone(),
+            LeaderElectionConfig::kube_system("kube-controller-manager", "node-1-test"),
+        )
+        .unwrap();
+        let ElectionStep::Acquired(term) = elector.try_acquire_or_renew().await else {
+            panic!("expected to acquire the controller-manager Lease");
+        };
+        let sink = Arc::new(AuditSink::new(64, None).unwrap());
+        let old_leader = AuditingLoopback::new(client.clone(), sink).with_lease_fence(
+            term.clone(),
+            "kube-system",
+            "kube-controller-manager",
+        );
+
+        // 1. The old leader snapshots (only `a-new`: 10.244.0.0/24 is free)
+        //    and its fenced Node write pauses before the store.
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *pause.lock().unwrap() = Some((reached_tx, release_rx));
+        let old_ipam = SharedIpam::new(policy());
+        let delayed = tokio::spawn({
+            let old_ipam = old_ipam.clone();
+            async move {
+                crate::controllers::reconcile_spec_for_test(&old_leader, "a-new", &old_ipam).await
+            }
+        });
+        tokio::time::timeout(core::time::Duration::from_secs(10), reached_rx)
+            .await
+            .expect("the old leader's Node write must reach the store")
+            .unwrap();
+        assert_eq!(
+            old_ipam.with(|a| a.assigned("a-new").map(str::to_owned)),
+            Some("10.244.0.0/24".to_owned()),
+            "the old leader computed the lowest block from its snapshot"
+        );
+
+        // 2. Leadership moves; the new leader assigns that block to a Node
+        //    that joined meanwhile.
+        let lease = ObjectRef::new(
+            GroupVersionResource::new("coordination.k8s.io", "v1", "leases"),
+            NamespaceScope::Namespaced("kube-system".to_owned()),
+            "kube-controller-manager",
+        );
+        client
+            .patch(
+                &ctx,
+                &lease,
+                PatchBody::merge_patch(Bytes::from_static(
+                    br#"{"spec":{"holderIdentity":"node-2-new-leader"}}"#,
+                )),
+                &PatchOptions::default(),
+            )
+            .await
+            .unwrap();
+        Box::pin(create("b-new")).await;
+        let new_ipam = SharedIpam::new(policy());
+        assert!(
+            Box::pin(crate::controllers::reconcile_spec_for_test(
+                &client, "b-new", &new_ipam
+            ))
+            .await
+        );
+        let b = Box::pin(spec("b-new")).await;
+        assert_eq!(
+            b,
+            ("10.244.0.0/24".to_owned(), vec!["10.244.0.0/24".to_owned()])
+        );
+
+        // 3. The old leader's write resumes and is fenced: `a-new` keeps no
+        //    range from it.
+        release_tx.send(()).unwrap();
+        let _old_result = delayed.await.unwrap();
+        assert_eq!(Box::pin(spec("a-new")).await, (String::new(), Vec::new()));
+
+        // 4. The new leader gives `a-new` the next block from a new snapshot.
+        assert!(
+            Box::pin(crate::controllers::reconcile_spec_for_test(
+                &client, "a-new", &new_ipam
+            ))
+            .await
+        );
+        let a = Box::pin(spec("a-new")).await;
+        assert_eq!(
+            a,
+            ("10.244.1.0/24".to_owned(), vec!["10.244.1.0/24".to_owned()])
+        );
+        assert_eq!(Box::pin(spec("b-new")).await, b);
+    }
+
     /// Astra R3 P1 (Rule 1): the term EXPIRES while the Lease revision stays
     /// UNCHANGED (no other holder writes it, e.g. a quorum stall). The
     /// `mod_rev` fence alone would still match, so the live-term probe the

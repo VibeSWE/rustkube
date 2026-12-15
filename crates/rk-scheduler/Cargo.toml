@@ -10,6 +10,7 @@ publish.workspace = true
 # Tier 2: zero `rk-store-*` (talks to the apiserver only through `RkClient`).
 [dependencies]
 rk-api-apps.workspace = true
+rk-api-coordination.workspace = true
 rk-api-core.workspace = true
 rk-api-meta.workspace = true
 rk-api-policy.workspace = true

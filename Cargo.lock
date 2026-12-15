@@ -2414,6 +2414,7 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "rk-api-apps",
+ "rk-api-coordination",
  "rk-api-core",
  "rk-api-meta",
  "rk-api-policy",
@@ -2860,6 +2861,7 @@ dependencies = [
  "rk-volume-manager",
  "rk-wal",
  "rk-wire",
+ "rk-workqueue",
  "rustix 1.1.6",
  "rustkube-cri-client",
  "rustkube-kubelet-rt",

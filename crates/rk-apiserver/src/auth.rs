@@ -611,7 +611,7 @@ impl Authenticator for ChainAuthenticator {
             // storage failure details to unauthenticated callers.
             finish_with_live_bound_objects(&self.chain, &*self.source, step)
                 .await
-                .map(|o| stamp_client_cert(o.identity, None))
+                .map(|o| stamp_client_cert(bootstrap_binding_only(o), None))
                 .map_err(|_auth_err| ApiError::unauthorized("Unauthorized"))
         })
     }
@@ -637,6 +637,10 @@ impl Authenticator for ChainAuthenticator {
 /// CSR's `spec.extra`, they prove WHICH certificate and key pair created
 /// the request); any other caller (`leaf = None`) never carries either key.
 fn stamp_client_cert(mut identity: Identity, leaf: Option<&&[u8]>) -> Identity {
+    if leaf.is_some() {
+        // F-326: an X.509 caller never carries a bootstrap-token binding.
+        identity.extra.remove(rk_authn::EXTRA_BOOTSTRAP_NODE_NAME);
+    }
     identity.extra.remove(rk_authn::EXTRA_CLIENT_CERT_SHA256);
     identity
         .extra
@@ -657,6 +661,26 @@ fn stamp_client_cert(mut identity: Identity, leaf: Option<&&[u8]>) -> Identity {
     }
     identity
 }
+
+/// F-326: the bearer identity of `outcome`, keeping
+/// `extra[`[`rk_authn::EXTRA_BOOTSTRAP_NODE_NAME`]`]` ONLY when a bootstrap
+/// token authenticated it (defence in depth: no other authenticator stamps
+/// the key, and impersonating it is refused, [`RESERVED_BOOTSTRAP_EXTRAS`]).
+fn bootstrap_binding_only(outcome: rk_authn::AuthOutcome) -> Identity {
+    let mut identity = outcome.identity;
+    if outcome.method != rk_authn::AuthMethod::BootstrapToken {
+        identity.extra.remove(rk_authn::EXTRA_BOOTSTRAP_NODE_NAME);
+    }
+    identity
+}
+
+/// RustKube-specific bootstrap-token provenance `UserInfo.extra` keys that
+/// ONLY bootstrap-token authentication may stamp (never impersonation):
+/// [`rk_authn::EXTRA_BOOTSTRAP_NODE_NAME`] authorizes a node-bound
+/// bootstrap token to re-join an EXISTING Node (F-326), so asserting it via
+/// `Impersonate-Extra-*` would forge that authorization. Rejected exactly
+/// like [`RESERVED_CLIENT_CERT_EXTRAS`] (same deviation from upstream).
+pub const RESERVED_BOOTSTRAP_EXTRAS: [&str; 1] = [rk_authn::EXTRA_BOOTSTRAP_NODE_NAME];
 
 /// RustKube-specific client-certificate provenance `UserInfo.extra` keys that
 /// ONLY X.509 authentication may stamp (never bearer tokens, never
@@ -2596,6 +2620,7 @@ fn authorize_imp_extra(
     }
     if let Some(key) = RESERVED_CLIENT_CERT_EXTRAS
         .into_iter()
+        .chain(RESERVED_BOOTSTRAP_EXTRAS)
         .find(|k| extra.contains_key(*k))
     {
         let attrs = AuthzAttributes {
@@ -2614,10 +2639,7 @@ fn authorize_imp_extra(
         };
         return Err(forbidden(
             &attrs,
-            &format!(
-                "impersonating reserved client-certificate provenance key in extra is not \
-                 allowed: {key:?}"
-            ),
+            &format!("impersonating reserved provenance key in extra is not allowed: {key:?}"),
         ));
     }
     if constrained {
@@ -3305,7 +3327,10 @@ mod tests {
         let caller = Identity::new("root");
         let list_pods =
             request_target_from_http(rk_wire::Method::Get, "/api/v1/namespaces/cimp/pods");
-        for key in RESERVED_CLIENT_CERT_EXTRAS {
+        for key in RESERVED_CLIENT_CERT_EXTRAS
+            .into_iter()
+            .chain(RESERVED_BOOTSTRAP_EXTRAS)
+        {
             let mut r = ImpersonationRequest {
                 user: "carol".into(),
                 ..ImpersonationRequest::default()
@@ -3378,6 +3403,91 @@ mod tests {
                 .iter()
                 .all(|k| !bearer.extra.contains_key(*k))
         );
+    }
+
+    /// F-326: only a bootstrap-token authentication keeps the node binding.
+    #[test]
+    fn bootstrap_node_binding_survives_only_bootstrap_authentication() {
+        let mut id = Identity::new("system:bootstrap:abcdef");
+        id.extra.insert(
+            rk_authn::EXTRA_BOOTSTRAP_NODE_NAME.to_owned(),
+            vec!["n1".into()],
+        );
+        let outcome = |method| rk_authn::AuthOutcome {
+            identity: id.clone(),
+            method,
+            audiences: Vec::new(),
+        };
+        let kept = bootstrap_binding_only(outcome(rk_authn::AuthMethod::BootstrapToken));
+        assert_eq!(kept.extra[rk_authn::EXTRA_BOOTSTRAP_NODE_NAME], ["n1"]);
+        for m in [
+            rk_authn::AuthMethod::ServiceAccountJwt,
+            rk_authn::AuthMethod::X509,
+            rk_authn::AuthMethod::Anonymous,
+        ] {
+            let dropped = bootstrap_binding_only(outcome(m));
+            assert!(
+                !dropped
+                    .extra
+                    .contains_key(rk_authn::EXTRA_BOOTSTRAP_NODE_NAME)
+            );
+        }
+        let x509 = stamp_client_cert(id, Some(&b"der".as_slice()));
+        assert!(!x509.extra.contains_key(rk_authn::EXTRA_BOOTSTRAP_NODE_NAME));
+    }
+
+    /// F-326 T1: at the header-parser boundary, every wire spelling of the
+    /// reserved binding key (`%2F` or `%2f` for its `/`, any letter case)
+    /// decodes to that exact key through both entry points (the raw
+    /// `add_header` suffix and the `http::HeaderMap` hyper hands over,
+    /// whose names are already lowercase), and impersonating it is refused
+    /// in legacy and constrained mode.
+    #[test]
+    fn bootstrap_binding_extra_header_spellings_decode_to_the_reserved_key() {
+        let key = rk_authn::EXTRA_BOOTSTRAP_NODE_NAME;
+        let caller = Identity::new("root");
+        let list_pods =
+            request_target_from_http(rk_wire::Method::Get, "/api/v1/namespaces/cimp/pods");
+        let suffixes = [
+            "authentication.rustkube.io%2Fbootstrap-token-node-name",
+            "authentication.rustkube.io%2fbootstrap-token-node-name",
+            "Authentication.RustKube.IO%2Fbootstrap-token-node-name",
+        ];
+        assert_ne!(suffixes[0], suffixes[1], "distinct wire spellings");
+        for suffix in suffixes {
+            assert_eq!(
+                unescape_extra_key_bytes(suffix),
+                Ok(key.to_owned()),
+                "{suffix}"
+            );
+            let mut raw = ImpersonationRequest::default();
+            assert!(raw.add_header(IMPERSONATE_USER, "carol").unwrap());
+            let name = format!("{IMPERSONATE_EXTRA_PREFIX}{suffix}");
+            assert!(raw.add_header(&name, "node-a").unwrap(), "{name}");
+            assert_eq!(
+                raw.extra.get(key),
+                Some(&vec!["node-a".to_owned()]),
+                "{suffix}"
+            );
+
+            let mut h = http::HeaderMap::new();
+            h.insert(IMPERSONATE_USER, http::HeaderValue::from_static("carol"));
+            h.insert(
+                http::HeaderName::from_bytes(format!("Impersonate-Extra-{suffix}").as_bytes())
+                    .unwrap(),
+                http::HeaderValue::from_static("node-a"),
+            );
+            let parsed = ImpersonationRequest::from_http_headers(&h).unwrap();
+            assert_eq!(parsed.extra, raw.extra, "{suffix}");
+
+            for r in [&raw, &parsed] {
+                let e = impersonate(&AlwaysAllow, &caller, r).unwrap_err();
+                assert_eq!(e.code(), 403, "{suffix}: {}", e.message());
+                assert!(e.message().contains(key), "{}", e.message());
+                let e = impersonate_constrained(&AlwaysAllow, &caller, r, &list_pods).unwrap_err();
+                assert_eq!(e.code(), 403, "{suffix}: {}", e.message());
+            }
+        }
     }
 
     struct FnAuthz<F>(F);

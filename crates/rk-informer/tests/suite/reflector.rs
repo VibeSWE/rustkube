@@ -19,9 +19,10 @@ use rk_client_api::{
     UpdateOptions, WatchOptions, watch_typed_mapped,
 };
 use rk_informer::{
-    BackoffConfig, INDEX_BY_OWNER_UID, IndexDef, InformerClock, InformerConfig, InformerErrorKind,
-    InformerEvent, MAX_SUBSCRIPTION_CAPACITY, ManualClock, OverflowPolicy, SharedIndexInformer,
-    SharedInformerFactory, ShutdownController, SubscriptionConfig, SyncMode,
+    BackoffConfig, FeedHealth, FeedHealthHook, INDEX_BY_OWNER_UID, IndexDef, InformerClock,
+    InformerConfig, InformerErrorKind, InformerEvent, MAX_SUBSCRIPTION_CAPACITY, ManualClock,
+    OverflowPolicy, SharedIndexInformer, SharedInformerFactory, ShutdownController,
+    SubscriptionConfig, SyncMode,
 };
 use rk_meta_soa::LabelSelector;
 
@@ -459,6 +460,106 @@ async fn transient_errors_reconnect_without_relist_and_respect_retry_after() {
     let sleeps = clock.recorded_sleeps();
     assert!(sleeps.iter().any(|d| *d >= Duration::from_secs(3)));
 
+    shutdown.shutdown();
+    handle.await.unwrap().expect("clean shutdown");
+}
+
+/// F-326 r13 (D38): with `relist_after_watch_failures(3)`, three watch
+/// failures in a row without progress relist (the fresh LIST picks up a
+/// version the failing watches never delivered); while forced, every
+/// further failure relists and the backoff keeps growing; a watch event
+/// ends it. The prolonged failure and the recovery are reported once each.
+#[tokio::test]
+async fn watch_failures_fall_back_to_relists_until_a_watch_makes_progress() {
+    let mock = MockClient::new();
+    TestPod::new("default", "p1", "1").seed_into(&mock);
+    let mut failing = Vec::new();
+    for _ in 0..5 {
+        let (tx, rx) = MockWatchStream::pair();
+        mock.enqueue_watch(rx);
+        failing.push(tx);
+    }
+    let (healthy_tx, healthy_rx) = MockWatchStream::pair();
+    mock.enqueue_watch(healthy_rx);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let (cfg, clock) = fast_config();
+    let cfg = cfg.with_relist_after_watch_failures(3).with_feed_health(
+        FeedHealthHook::new(move |h| sink.lock().unwrap().push(h)),
+        Duration::from_millis(500),
+    );
+    let informer = SharedIndexInformer::<TestPod>::new(cfg).expect("new informer");
+    let lister = informer.lister();
+    let shutdown = ShutdownController::new();
+    let run_inf = informer.clone();
+    let run_client = mock.clone();
+    let run_sig = shutdown.signal();
+    let handle = tokio::spawn(async move { run_inf.run(&run_client, run_sig).await });
+    informer.wait_for_sync().await.expect("sync");
+
+    TestPod::new("default", "p1", "2").seed_into(&mock);
+    for tx in &failing {
+        tx.push_error(ClientError::transport("503 Service Unavailable"));
+    }
+    for _ in 0..500 {
+        if informer.stats().watches >= 6 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let stats = informer.stats();
+    assert_eq!(
+        (stats.watches, stats.lists, stats.relists),
+        (6, 4, 3),
+        "the 3rd, 4th and 5th failures relist: {stats:?}"
+    );
+    assert_eq!(
+        lister
+            .get("default", "p1")
+            .expect("p1")
+            .meta
+            .resource_version,
+        "2",
+        "the relist observed what the watches never delivered"
+    );
+    let sleeps = clock.recorded_sleeps();
+    assert!(
+        sleeps
+            .iter()
+            .rev()
+            .take(2)
+            .all(|d| *d >= Duration::from_millis(320)),
+        "a forced relist never resets the backoff: {sleeps:?}"
+    );
+    assert!(
+        matches!(
+            seen.lock().unwrap().as_slice(),
+            [FeedHealth::Failing { errors: 5, .. }]
+        ),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+
+    healthy_tx.push_event(ClientWatchEvent::Modified(
+        TestPod::new("default", "p1", "3").to_raw(),
+    ));
+    for _ in 0..500 {
+        if seen.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        matches!(
+            seen.lock().unwrap().as_slice(),
+            [
+                FeedHealth::Failing { .. },
+                FeedHealth::Recovered { errors: 5, .. }
+            ]
+        ),
+        "{:?}",
+        seen.lock().unwrap()
+    );
     shutdown.shutdown();
     handle.await.unwrap().expect("clean shutdown");
 }

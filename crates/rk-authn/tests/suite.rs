@@ -19,13 +19,13 @@ use rk_authn::{
     AuthMethod, AuthRequest, AuthenticatorChain, BearerStep, BootstrapToken,
     BootstrapTokenAuthenticator, BoundObjectKind, BoundObjectRecord, CaBootstrapConfig, CaBundle,
     ClusterCa, DEFAULT_ADMIN_CN, DEFAULT_DELETION_GRACE_PERIOD_SECS, DEFAULT_TOKEN_EXPIRATION_SECS,
-    EXTRA_CREDENTIAL_ID, EXTRA_NODE_NAME, EXTRA_NODE_UID, EXTRA_POD_NAME, EXTRA_POD_UID,
-    FixedClock, GROUP_SYSTEM_BOOTSTRAPPERS, InMemoryBoundObjectStore, IssueTokenParams,
-    JwksDocument, LeafCertSpec, LeafKeyUsage, MAX_TOKEN_EXPIRATION_SECS, MIN_TOKEN_EXPIRATION_SECS,
-    NodeRef, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, ObjectRef, OidcDiscoveryDocument,
-    ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, VerificationKey,
-    X509Authenticator, decode_pem_all, key_id_from_spki_der, parse_bearer_header,
-    parse_certificate,
+    EXTRA_BOOTSTRAP_NODE_NAME, EXTRA_CREDENTIAL_ID, EXTRA_NODE_NAME, EXTRA_NODE_UID,
+    EXTRA_POD_NAME, EXTRA_POD_UID, FixedClock, GROUP_SYSTEM_BOOTSTRAPPERS,
+    InMemoryBoundObjectStore, IssueTokenParams, JwksDocument, LeafCertSpec, LeafKeyUsage,
+    MAX_TOKEN_EXPIRATION_SECS, MIN_TOKEN_EXPIRATION_SECS, NodeRef, OIDC_DISCOVERY_PATH,
+    OIDC_JWKS_PATH, ObjectRef, OidcDiscoveryDocument, ServiceAccountTokenAuthenticator, SigningKey,
+    SigningKeyRing, VerificationKey, X509Authenticator, decode_pem_all, key_id_from_spki_der,
+    parse_bearer_header, parse_certificate,
 };
 use rk_client_api::{
     GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_MASTERS, GROUP_SYSTEM_SERVICE_ACCOUNTS, Identity,
@@ -967,6 +967,46 @@ fn bootstrap_token_constant_time_and_expiry() {
         )
         .expect_err("expired bootstrap token must fail");
     assert_eq!(err.kind(), AuthErrorKind::ExpiredToken);
+}
+
+/// F-326: a token spec `<id>.<secret> node=<name>` binds the token to one
+/// node name, stamped server-side into `extra[EXTRA_BOOTSTRAP_NODE_NAME]`;
+/// the plain format stays unbound (no extra) and malformed specs fail.
+#[test]
+fn node_bound_bootstrap_token_spec_stamps_the_binding() {
+    let clock = FixedClock::new(BASE_TIME);
+    let bound = BootstrapToken::parse_spec("abc123.0123456789abcdef  node=worker-1.lan")
+        .expect("bound spec");
+    assert_eq!(bound.node_binding(), Some("worker-1.lan"));
+    assert!(format!("{bound:?}").contains("worker-1.lan"));
+    assert!(!format!("{bound:?}").contains("0123456789abcdef"));
+    let plain = BootstrapToken::parse_spec("def456.0123456789abcdef").expect("plain spec");
+    assert_eq!(plain.node_binding(), None);
+    for bad in [
+        "",
+        "abc123.0123456789abcdef node=",
+        "abc123.0123456789abcdef node=Worker_1",
+        "abc123.0123456789abcdef nod=worker-1",
+        "abc123.0123456789abcdef node=a node=b",
+        "abc123.0123456789abcdef node=a extra",
+    ] {
+        let err = BootstrapToken::parse_spec(bad).expect_err(bad);
+        assert!(!err.to_string().contains("0123456789abcdef"), "{err}");
+    }
+    let auth = BootstrapTokenAuthenticator::new(vec![bound.clone(), plain.clone()]);
+    let id = auth
+        .authenticate(bound.as_token_str(), &clock)
+        .expect("bound auth");
+    assert_eq!(id.username, "system:bootstrap:abc123");
+    assert!(id.in_group(GROUP_SYSTEM_BOOTSTRAPPERS));
+    assert_eq!(
+        id.extra.get(EXTRA_BOOTSTRAP_NODE_NAME),
+        Some(&vec!["worker-1.lan".to_owned()])
+    );
+    let id = auth
+        .authenticate(plain.as_token_str(), &clock)
+        .expect("plain auth");
+    assert!(!id.extra.contains_key(EXTRA_BOOTSTRAP_NODE_NAME));
 }
 
 #[test]
