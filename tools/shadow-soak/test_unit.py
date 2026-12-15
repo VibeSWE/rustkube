@@ -6972,9 +6972,8 @@ class R7UnitNameRuleTests(WatchdogHelpers):
 # Astra R8 P1 blockers (shadow soak #3)
 # ---------------------------------------------------------------------------
 
-#: The merged ``rustkube-server-ha`` CLI as of the latest wave5-batch ``cli.rs`` USAGE change
-#: (rebased R10): the commit whose USAGE the fixture copies.
-HA_CLI_COMMIT = "252f7489"
+#: Pin the commit that introduced the loopback registry help in the HA CLI.
+HA_CLI_COMMIT = "543b6d78a6ca727bf8d0c718cfc1a5277e352b80"
 USAGE_OPEN = 'pub const USAGE: &str = "\\\n'
 
 
@@ -7000,7 +6999,7 @@ class R8HaUsageFixtureTests(unittest.TestCase):
     def test_fixture_is_byte_identical_to_the_merged_ha_usage(self) -> None:
         usage = usage_from_cli_rs(self.shipped_cli_rs())
         self.assertIn("--ha-cluster", usage)
-        self.assertEqual(len(usage.splitlines()), 254)
+        self.assertEqual(len(usage.splitlines()), 256)
         self.assertEqual(SERVER_HELP, usage)
         self.assertEqual(set(ss.VOTER_REQUIRED_SERVER_FLAGS) - ss.parse_usage_flags(usage), set())
 

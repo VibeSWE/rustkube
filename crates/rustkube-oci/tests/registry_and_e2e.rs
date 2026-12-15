@@ -1572,6 +1572,79 @@ where
     addr
 }
 
+/// The initial registry and the forbidden final path share the exact opted-in
+/// HTTP authority. Only the change in transport should block the last hop.
+async fn assert_loopback_downgrade_refused(token_request: bool) {
+    let final_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&final_hits);
+    let tls_addr = Arc::new(std::sync::OnceLock::<SocketAddr>::new());
+    let tls = Arc::clone(&tls_addr);
+    let registry = start_http_server(move |req| {
+        let hits = Arc::clone(&hits);
+        let tls = *tls.get().expect("TLS fixture ready");
+        async move {
+            if req.uri().path() == "/final" {
+                hits.fetch_add(1, Ordering::SeqCst);
+                return Response::new(Full::new(Bytes::from_static(br#"{"token":"fixture"}"#)));
+            }
+            if token_request {
+                return Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(
+                        WWW_AUTHENTICATE,
+                        format!(r#"Bearer realm="https://{tls}/token",service="fixture""#),
+                    )
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::TEMPORARY_REDIRECT)
+                .header(LOCATION, format!("https://{tls}/blob"))
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        }
+    })
+    .await;
+    let https = start_https_server(move |req| async move {
+        assert_eq!(
+            req.uri().path(),
+            if token_request { "/token" } else { "/blob" }
+        );
+        Response::builder()
+            .status(StatusCode::TEMPORARY_REDIRECT)
+            .header(LOCATION, format!("http://{registry}/final"))
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    })
+    .await;
+    tls_addr.set(https).unwrap();
+
+    let mut cfg = RegistryConfig::default().with_insecure_registry(registry.to_string());
+    cfg.extra_root_certs_der.push(TEST_TLS_CA_DER.to_vec());
+    let client = RegistryClient::new(cfg).unwrap();
+    let image = ImageReference::parse(&format!("{registry}/org/app:v1")).unwrap();
+    let result = client
+        .verify_blob_access(&image, Digest::sha256(b"fixture"))
+        .await;
+    assert_eq!(final_hits.load(Ordering::SeqCst), 0, "followed a downgrade");
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err.kind(), ErrorKind::Http { .. })
+            && err.to_string().contains("HTTPS->HTTP redirect downgrade"),
+        "expected downgrade refusal, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn loopback_http_registry_refuses_https_blob_redirect_downgrade() {
+    assert_loopback_downgrade_refused(false).await;
+}
+
+#[tokio::test]
+async fn loopback_http_registry_refuses_https_token_redirect_downgrade() {
+    assert_loopback_downgrade_refused(true).await;
+}
+
 #[tokio::test]
 async fn https_registry_refuses_http_redirect_downgrade_and_http_token_realm() {
     let plaintext_hits = Arc::new(AtomicUsize::new(0));
