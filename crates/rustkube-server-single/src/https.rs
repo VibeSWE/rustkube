@@ -3083,7 +3083,7 @@ mod tests {
         pump_task.await.expect("pump task finished");
     }
 
-    struct FixedTokenAuthn;
+    pub(super) struct FixedTokenAuthn;
 
     impl Authenticator for FixedTokenAuthn {
         fn authenticate<'a>(
@@ -4196,9 +4196,10 @@ mod tests {
     /// the pipeline's post-commit refresh (and every later one) fails, leaving the
     /// published RBAC snapshot behind a committed revocation (F-105).
     #[derive(Clone)]
-    struct FailListStore {
-        inner: rk_raft_store::RaftStore,
-        fail_lists: Arc<AtomicBool>,
+    pub(super) struct FailListStore {
+        pub(super) inner: rk_raft_store::RaftStore,
+        pub(super) fail_lists: Arc<AtomicBool>,
+        pub(super) delay_commit: Arc<AtomicBool>,
     }
 
     impl KvStore for FailListStore {
@@ -4244,14 +4245,22 @@ mod tests {
             &self,
             req: rk_store_api::TxnRequest,
         ) -> Result<rk_store_api::TxnOutcome, rk_store_api::StoreError> {
-            self.inner.txn(req).await
+            let result = self.inner.txn(req).await;
+            if self.delay_commit.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            result
         }
 
         async fn batch_txn(
             &self,
             req: rk_store_api::BatchTxnRequest,
         ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
-            self.inner.batch_txn(req).await
+            let result = self.inner.batch_txn(req).await;
+            if self.delay_commit.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            result
         }
 
         async fn compact(
@@ -4284,7 +4293,9 @@ mod tests {
     }
 
     /// Serves `shared` on a loopback port (test accept loop).
-    async fn serve_test_listener<S>(shared: Arc<Shared<S>>) -> (SocketAddr, JoinHandle<()>)
+    pub(super) async fn serve_test_listener<S>(
+        shared: Arc<Shared<S>>,
+    ) -> (SocketAddr, JoinHandle<()>)
     where
         S: KvStore + 'static,
         S::Watch: 'static,
@@ -4328,6 +4339,7 @@ mod tests {
         let store = FailListStore {
             inner: raft.clone(),
             fail_lists: Arc::clone(&fail_lists),
+            delay_commit: Arc::default(),
         };
         let snapshots = Arc::new(rk_authz::SnapshotStore::new(
             rk_authz::RbacObjectCache::new().compile(),

@@ -430,6 +430,17 @@ impl ExtState {
                             "timestamp": "2026-12-05T00:00:00Z", "value": "42"}]}),
                 )
             }
+            (Flavor::Wardle, "GET", p) if p.strip_prefix(FLUNDERS) == Some("/partial") => {
+                let (tx, rx) = mpsc::channel(1);
+                tx.send(Bytes::from_static(b"{")).await.unwrap();
+                tokio::spawn(async move {
+                    let _closed = timeout(Duration::from_secs(6), tx.closed()).await;
+                });
+                Response::builder()
+                    .header("content-type", "application/json")
+                    .body(ChanBody(rx).boxed())
+                    .unwrap()
+            }
             // A remote that answers an ordinary read after 1.5 s.
             (Flavor::Wardle, "GET", p) if p.strip_prefix(FLUNDERS) == Some("/slow") => {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -2359,3 +2370,38 @@ async fn a_discovery_upgrade_never_outwaits_the_header_timeout() {
 }
 
 mod metrics_api;
+
+/// R10-03. A partial ordinary response has already committed its 200.
+/// The body must fail at the request deadline and free the only slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partial_aggregated_response_expires_and_releases_its_slot() {
+    let mut rig = Rig::start_with(|c| c.with_max_in_flight(1)).await;
+    let _ext = available_wardle(&mut rig).await;
+    let started = std::time::Instant::now();
+    let r = rig
+        .send(
+            "admin",
+            false,
+            "GET",
+            &format!("{FLUNDERS}/partial?timeout=1s"),
+            &[],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let mut body = r.into_body();
+    let frame = timeout(T, body.frame()).await.unwrap().unwrap().unwrap();
+    assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"{"));
+    let end = timeout(Duration::from_secs(2), body.frame()).await;
+    let elapsed = started.elapsed();
+    let (code, _) = rig.call("admin", "GET", FLUNDERS, &Value::Null).await;
+    assert!(
+        matches!(end, Ok(Some(Err(_)))),
+        "body still pending or clean EOF at {elapsed:?}, next GET {code}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(850) && elapsed < Duration::from_secs(2),
+        "{elapsed:?}"
+    );
+    assert_eq!(code, StatusCode::OK, "slot still held");
+}

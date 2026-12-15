@@ -1752,6 +1752,19 @@ mod tests {
     }
 
     #[test]
+    fn deferred_delete_options_keep_the_first_decoded_timeout() {
+        let mut scratch = UrlScratch::new();
+        let target = "/api/v1/namespaces/ns/pods/a?propagationPolicy=&time%6fut=1%73&timeout=2s";
+        for has_body in [false, true] {
+            let (info, error) =
+                parse_request_with_body_lenient(Method::Delete, target, has_body, &mut scratch)
+                    .unwrap();
+            assert_eq!(error.is_some(), !has_body);
+            assert_eq!(info.query.timeout, "1s", "body={has_body}");
+        }
+    }
+
+    #[test]
     fn resource_paths() {
         let r = parse(
             Method::Get,

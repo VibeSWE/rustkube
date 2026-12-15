@@ -44,6 +44,9 @@ struct GateStore {
 struct GateState {
     list_gate: Mutex<Option<(Vec<u8>, Arc<Notify>)>>,
     held_lists: AtomicUsize,
+    delay_quota_read: std::sync::atomic::AtomicBool,
+    quota_committed: std::sync::atomic::AtomicBool,
+    delayed_reads: AtomicUsize,
     late_commit: Mutex<Option<(Vec<u8>, Duration)>>,
     submissions: AtomicUsize,
 }
@@ -75,6 +78,11 @@ impl GateStore {
     }
 
     async fn after_commit(&self, keys: &[&[u8]]) {
+        if keys.contains(&QUOTA_KEY.as_bytes())
+            && self.st.delay_quota_read.swap(false, Ordering::SeqCst)
+        {
+            self.st.quota_committed.store(true, Ordering::SeqCst);
+        }
         let delay = {
             let mut late = self.st.late_commit.lock().unwrap();
             match late.as_ref() {
@@ -112,6 +120,10 @@ impl KvStore for GateStore {
         key: &[u8],
         at: Option<Revision>,
     ) -> Result<(Option<KvEntry>, Revision), StoreError> {
+        if key == QUOTA_KEY.as_bytes() && self.st.quota_committed.swap(false, Ordering::SeqCst) {
+            self.st.delayed_reads.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
         self.inner.get(key, at).await
     }
 
@@ -538,4 +550,83 @@ fn a_spawned_api_service_write_checks_its_deadline_where_it_submits() {
             "unchanged: {got}"
         );
     });
+}
+
+const QUOTA_KEY: &str = "/registry/resourcequotas/fin/q";
+
+/// R10-05. No controller or later charge may initialize the status for us.
+async fn quota_initialization(update: bool, delay_read: bool) {
+    let store = GateStore::new();
+    let api = Arc::new(quota_api(store.clone(), &Arc::new(AtomicI64::new(T0))));
+    let (code, ns) = send(
+        &api,
+        Method::Post,
+        "/api/v1/namespaces",
+        &json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"fin"}}),
+    )
+    .await;
+    assert_eq!(code, 201, "{ns}");
+    let quotas = "/api/v1/namespaces/fin/resourcequotas";
+    let named = format!("{quotas}/q");
+    let mut q = json!({"apiVersion":"v1","kind":"ResourceQuota","metadata":{"name":"q"},
+        "spec":{"hard":{"pods":"9"}}});
+    if update {
+        let (code, created) = send(&api, Method::Post, quotas, &q).await;
+        assert_eq!(code, 201, "{created}");
+        q = created;
+    }
+    q["spec"]["hard"]["pods"] = json!("10");
+    let (method, path) = if update {
+        (Method::Put, named.as_str())
+    } else {
+        (Method::Post, quotas)
+    };
+    let target = format!("{path}?timeout=100ms");
+    if delay_read {
+        store.st.delay_quota_read.store(true, Ordering::SeqCst);
+    } else {
+        store.deliver_late(QUOTA_KEY, Duration::from_millis(250));
+    }
+    let received = rk_apiserver::Received::at(method, &target).unwrap();
+    let handler = Arc::clone(&api);
+    let (code, _) = received
+        .serve_detached(
+            async move { send(&handler, method, &target, &q).await },
+            |e| (e.code(), Value::Null),
+        )
+        .await;
+    assert_eq!(code, 504);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(
+        store.st.delayed_reads.load(Ordering::SeqCst),
+        usize::from(delay_read)
+    );
+    let (code, persisted) = send(&api, Method::Get, &named, &Value::Null).await;
+    assert_eq!(code, 200, "{persisted}");
+    assert_eq!(persisted["spec"]["hard"]["pods"], "10");
+    assert_eq!(
+        persisted["status"]["hard"]["pods"], "10",
+        "committed quota left uninitialized: {persisted}"
+    );
+    assert_eq!(persisted["status"]["used"]["pods"], "0");
+}
+
+#[tokio::test]
+async fn quota_create_owes_initialization_after_late_commit() {
+    quota_initialization(false, false).await;
+}
+
+#[tokio::test]
+async fn quota_update_owes_initialization_after_late_commit() {
+    quota_initialization(true, false).await;
+}
+
+#[tokio::test]
+async fn quota_create_owes_initialization_across_stalled_read() {
+    quota_initialization(false, true).await;
+}
+
+#[tokio::test]
+async fn quota_update_owes_initialization_across_stalled_read() {
+    quota_initialization(true, true).await;
 }
