@@ -372,10 +372,11 @@ impl DynDoc {
         path::subtree_eq(self, a, other, b, true)
     }
 
-    /// Like [`Self::subtree_eq_json_numeric`], with a directional comparison
-    /// for signed integer tokens in this document against original floats
-    /// in `other`. This allows a caller to recognize the integer spelling
-    /// emitted by its wire encoder, including in nested lists and objects.
+    /// Like [`Self::subtree_eq_json_numeric`], with directional comparisons
+    /// for mixed `(Int, Float)` and `(Float, Int)` pairs between this document
+    /// and `other`. This allows a caller to match wire-encoded integer tokens
+    /// against stored floats without letting incoming floats silently alter an
+    /// exact stored signed integer.
     #[must_use]
     pub fn subtree_eq_with_int_float(
         &self,
@@ -383,9 +384,11 @@ impl DynDoc {
         other: &Self,
         b: NodeId,
         int_float: impl Fn(i64, f64) -> bool,
+        float_int: impl Fn(f64, i64) -> bool,
     ) -> bool {
         path::subtree_eq_by(self, a, other, b, |x, y| match (x, y) {
             (DynNode::Int(i), DynNode::Float(f)) => int_float(i, f),
+            (DynNode::Float(f), DynNode::Int(i)) => float_int(f, i),
             _ => path::numbers_eq(x, y, true),
         })
     }

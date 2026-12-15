@@ -60,17 +60,43 @@ fn arena(e: &rk_dyndoc::Error) -> SchemaError {
     )
 }
 
-/// A legacy float can be served as a signed integer token whose final
-/// digits differ from the exact mathematical integer held in binary64.
-/// Compare that token exactly. Casting the submitted integer to f64
-/// would also admit edits to neighboring integers above 2^53.
-fn same_wire_integer(submitted: i64, stored: f64) -> bool {
+/// The signed integer token written by Go's `encoding/json` for `stored`, if
+/// its shortest round-trip spelling is a bare signed integer.
+pub(crate) fn wire_integer(stored: f64) -> Option<i64> {
     rk_api_meta::with_json_float(stored, |token| {
         core::str::from_utf8(token)
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
-            == Some(submitted)
     })
+}
+
+/// A legacy float can be served as a signed integer token whose final
+/// digits differ from the exact mathematical integer held in binary64.
+/// Compare that token exactly. Casting the submitted integer to f64
+/// would also admit edits to neighboring integers above 2^53.
+pub(crate) fn same_wire_integer(submitted: i64, stored: f64) -> bool {
+    wire_integer(stored) == Some(submitted)
+}
+
+/// Reverse direction (F-347-A2-3): an incoming float matches an exact stored
+/// signed integer only when both its exact mathematical value and its
+/// persisted Go JSON token equal `stored` (excluding `-0.0` against `0`,
+/// which Go would write as `-0`).
+fn float_persists_as_stored_int(submitted: f64, stored: i64) -> bool {
+    if !submitted.is_finite()
+        || submitted.fract().to_bits() != 0
+        || submitted.to_bits() == (-0.0f64).to_bits()
+    {
+        return false;
+    }
+    const MIN_I64_F64: f64 = f64::from_bits(0xc3e0_0000_0000_0000);
+    const MAX_I64_EXCL_F64: f64 = f64::from_bits(0x43e0_0000_0000_0000);
+    if !(MIN_I64_F64..MAX_I64_EXCL_F64).contains(&submitted) {
+        return false;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let exact = submitted as i64;
+    exact == stored && same_wire_integer(stored, submitted)
 }
 
 impl Walk<'_> {
@@ -178,7 +204,13 @@ impl Walk<'_> {
             let oc = old_val.and_then(|o| o.field(k)).map(ValueRef::node_id);
             let unchanged = || {
                 oc.is_some_and(|o| {
-                    new.subtree_eq_with_int_float(child.node_id(), old_doc, o, same_wire_integer)
+                    new.subtree_eq_with_int_float(
+                        child.node_id(),
+                        old_doc,
+                        o,
+                        same_wire_integer,
+                        float_persists_as_stored_int,
+                    )
                 })
             };
             let next = match uk {
