@@ -7389,42 +7389,26 @@ impl<E: KubeletEnv> Worker<E> {
     async fn generate_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
         self.st.term_pending = false;
         let observed = self.st.sandbox_attempted || self.kubelet_disruption().is_some();
-        // F-340 rule 1: the listing behind this status is merged into the
-        // journal and durable before the status is built
-        // ([`Self::observe`]). F-330: before any sandbox was attempted the
-        // runtime is still listed read-only, so a container it no longer
-        // has is reported as gone; one it lists stays unobserved until
-        // adoption; a failed listing leaves every container unobserved.
-        let (groups, listing) = if observed {
-            let g = self.observe(true).await?;
-            (g.clone(), Some(g))
-        } else {
-            (HashMap::new(), self.observe(false).await.ok())
-        };
-        if self.st.journal_ready {
-            // F340-R4-6: nothing is published from evidence that is not
-            // durable: anything an earlier failed write left pending in
-            // memory is written first, and a failed write publishes
-            // nothing (retried).
-            self.persist_journal()?;
+        // A failed pre-adoption relist must not undo a loss already
+        // published earlier in this sync. The worker's pod snapshot can
+        // still say Running. As in upstream pod_workers.go:1288-1295,
+        // an observation error yields no new status. observe also flushes
+        // the journal before returning a listing (F340-R4-6).
+        let listing = self.observe(observed).await?;
+        let empty = HashMap::new();
+        let groups = if observed { &listing } else { &empty };
+        // Before adoption keep listed containers' saved statuses, except
+        // where a newer durable exit supersedes the listing (F340-R5-7).
+        let mut unadopted = HashSet::new();
+        if !observed {
+            for name in listing.keys() {
+                let e = self.effective(&listing, name);
+                if !e.from_journal || !e.renderable || e.decided {
+                    unadopted.insert(name.as_str());
+                }
+            }
         }
-        // F340-R5-7: a container whose effective attempt is a durable real
-        // exit newer than anything listed is observed (rendered from the
-        // journal), never restored from its pre-adoption API status.
-        let journal_rendered: HashSet<String> = listing.as_ref().map_or_else(HashSet::new, |l| {
-            l.keys()
-                .filter(|n| {
-                    let e = self.effective(l, n);
-                    e.from_journal && e.renderable && !e.decided
-                })
-                .cloned()
-                .collect()
-        });
-        let unobserved = |name: &str| {
-            !observed
-                && listing.as_ref().is_none_or(|l| l.contains_key(name))
-                && !journal_rendered.contains(name)
-        };
+        let unobserved = |name: &str| unadopted.contains(name);
         let pod = Arc::clone(&self.pod);
         let mut input = PodStatusInput {
             sandbox_ready: self.st.sandbox_ready_since.is_some() && !terminating,
@@ -7436,18 +7420,18 @@ impl<E: KubeletEnv> Worker<E> {
             ..PodStatusInput::default()
         };
         for c in &pod.spec.init_containers {
-            let mut v = self.view(c, &groups, terminating).await;
+            let mut v = self.view(c, groups, terminating).await;
             v.unobserved = unobserved(&c.name);
             input.init.push(v);
         }
         for c in app_containers(&pod) {
-            let mut v = self.view(c, &groups, terminating).await;
+            let mut v = self.view(c, groups, terminating).await;
             v.unobserved = unobserved(&c.name);
             input.app.push(v);
         }
         for ec in &pod.spec.ephemeral_containers {
             let c = rk_api_core::validation::ephemeral_as_container(&ec.ephemeral_container_common);
-            let mut v = self.view(&c, &groups, terminating).await;
+            let mut v = self.view(&c, groups, terminating).await;
             v.unobserved = unobserved(&c.name);
             // Ephemeral containers have no probes and are never `ready`.
             v.ready = false;
@@ -8062,7 +8046,7 @@ fn preserve_unobserved_container_statuses(
     unobserved: &dyn Fn(&str) -> bool,
 ) {
     // F-340 rule 1 (F340-R3-2): only a container not reliably observed (the
-    // runtime lists it but it is not adopted yet, or the listing failed)
+    // runtime lists it but it is not adopted yet)
     // keeps its saved status; one the runtime provably no longer lists is
     // reported as gone.
     let mut kept = false;
